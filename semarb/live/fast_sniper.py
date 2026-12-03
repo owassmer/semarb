@@ -489,13 +489,13 @@ def evaluate_fast_signals(
                 edge_yes = p_fair - fee_ask
                 # Allow 1c IOC buffer on PMUS if edge STILL clears bar after buffer!
                 use_taker = edge_yes >= (min_edge_ioc + (0.01 if c.venue is VenueKind.PMUS else 0.0)) and 0.07 <= float(raw_ask) <= 0.85
-                use_kalshi_maker = (
+                # Passive 0%-fee resting limit 1c inside best ask works on BOTH Kalshi (post_only) AND PMUS (resting GTC)!
+                use_passive_maker = (
                     (not use_taker)
-                    and c.venue is VenueKind.KALSHI
                     and 0.10 <= float(raw_ask) <= 0.85
-                    and (p_fair - (float(raw_ask) - 0.01)) >= 0.055
+                    and (p_fair - (float(raw_ask) - 0.01)) >= 0.048
                 )
-                if use_taker or use_kalshi_maker:
+                if use_taker or use_passive_maker:
                     if use_taker:
                         lim_px = min(Fraction(88, 100), raw_ask + (Fraction(1, 100) if c.venue is VenueKind.PMUS else Fraction(0)))
                         eval_cost = fee_ask + (0.01 if c.venue is VenueKind.PMUS else 0.0)
@@ -503,7 +503,7 @@ def evaluate_fast_signals(
                     else:
                         lim_px = max(Fraction(8, 100), raw_ask - Fraction(1, 100))
                         eval_cost = float(lim_px)
-                        tif, po = "gtc", True
+                        tif, po = "gtc", (c.venue is VenueKind.KALSHI)
                     eff_edge = p_fair - eval_cost
                     if eff_edge >= 0.045:
                         stake = min(
@@ -561,13 +561,12 @@ def evaluate_fast_signals(
                 raw_no_cost = 1.0 - float(raw_bid)
                 edge_no = p_no - no_fee_cost
                 use_taker = edge_no >= (min_edge_ioc + (0.01 if c.venue is VenueKind.PMUS else 0.0)) and 0.07 <= raw_no_cost <= 0.85
-                use_kalshi_maker = (
+                use_passive_maker = (
                     (not use_taker)
-                    and c.venue is VenueKind.KALSHI
                     and 0.10 <= raw_no_cost <= 0.85
-                    and (p_no - (raw_no_cost - 0.01)) >= 0.055
+                    and (p_no - (raw_no_cost - 0.01)) >= 0.048
                 )
-                if use_taker or use_kalshi_maker:
+                if use_taker or use_passive_maker:
                     if use_taker:
                         lim_yes = max(Fraction(12, 100), raw_bid - (Fraction(1, 100) if c.venue is VenueKind.PMUS else Fraction(0)))
                         eval_no = no_fee_cost + (0.01 if c.venue is VenueKind.PMUS else 0.0)
@@ -575,7 +574,7 @@ def evaluate_fast_signals(
                     else:
                         lim_yes = min(Fraction(92, 100), raw_bid + Fraction(1, 100))
                         eval_no = 1.0 - float(lim_yes)
-                        tif, po = "gtc", True
+                        tif, po = "gtc", (c.venue is VenueKind.KALSHI)
                     eff_edge = p_no - eval_no
                     no_px_lim = 1.0 - float(lim_yes)
                     if eff_edge >= 0.045:
@@ -829,6 +828,60 @@ class FastDualWSSniper:
                         break
                 except Exception:
                     continue
+
+        # 1B. Polymarket US: ATM hourly BTC & ETH `above-hr` contracts (unlocks PMUS <-> Kalshi KXBTCD/KXETHD hourly cross-arb & passive maker!)
+        for sym, q_above in (("BTC", "Bitcoin price"), ("ETH", "Ethereum price")):
+            try:
+                spot = self.live_spots.get(sym, 0.0)
+                if spot <= 0:
+                    continue
+                for e in self.pmus.search_events(q_above, limit=8):
+                    eslug = str(e.get("slug") or "")
+                    if "-above-hr-" not in eslug:
+                        continue
+                    end_iso = str(e.get("endDate") or "")
+                    end_ms = _parse_iso_ms(end_iso)
+                    if end_ms is None or not (30_000 <= end_ms - now_ms <= 5_400_000):
+                        continue
+                    cands_p: list[tuple[float, dict[str, Any], AssetPriceTerms]] = []
+                    for m in e.get("markets") or []:
+                        t = _infer_pmus_price_terms(m, end_iso)
+                        if t is None or t.lower is None:
+                            continue
+                        dist = abs(float(t.lower) - spot) / spot
+                        if dist <= 0.03:
+                            cands_p.append((dist, m, t))
+                    cands_p.sort(key=lambda x: x[0])
+                    for _, m, t in cands_p[:3]:
+                        slug = str(m.get("slug") or "")
+                        if not slug:
+                            continue
+                        fc = _frac(m.get("feeCoefficient")) or Fraction(95, 1000)
+                        existing = self.contracts.get((VenueKind.PMUS, slug))
+                        tc = TrackedContract(
+                            venue=VenueKind.PMUS,
+                            instrument_id=slug,
+                            event_id=eslug,
+                            asset=sym,
+                            horizon_tag="1h",
+                            strike=float(t.lower),
+                            expiry_ms=end_ms,
+                            fee_coeff=fc,
+                            exchange_index=0,
+                            price_terms=t,
+                            book=(existing.book if existing else None),
+                            last_book_mono=(existing.last_book_mono if existing else 0.0),
+                        )
+                        if tc.book is None:
+                            try:
+                                tc.book = self.pmus.fetch_market_book(slug, event_id=eslug, title=slug, fee_coeff=fc, price_terms=t)
+                                tc.last_book_mono = time.monotonic()
+                            except Exception:
+                                pass
+                        found[(VenueKind.PMUS, slug)] = tc
+                    break
+            except Exception:
+                continue
 
         # 2. Kalshi: KXBTC15M, KXETH15M, KXSOL15M (exact 15m cross-arb pairs!) + ATM hourly KXBTCD/KXETHD/KXSOLD!
         k_meta_to_seed: dict[str, dict[str, Any]] = {}
