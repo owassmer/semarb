@@ -1335,6 +1335,128 @@ def test_wave15_ladder_interpolation_mm_and_subsecond_shield() -> None:
     assert any(oid == "pi-1" and "adverse_interp_ask" in rsn for oid, _, rsn in stale_p)
 
 
+def test_wave16_xvenue_triangle_delta_aware_mm_and_opra_isolation() -> None:
+    """Verify Wave 16 Vector 1 + Regression Purge:
+    1. Equity OPRA stress (SPY/QQQ=1.67) NEVER triggers tier2_spring_coil_wing on crypto when crypto OPRA=1.0!
+    2. Portfolio-delta-aware MM blocks same-sign bids when XRP delta >= +$12/1% while allowing delta-reducing asks!
+    3. Emergency |delta| >= $25/1% fires aggressive IOC neutralizer in evaluate_portfolio_delta_hedges!
+    4. Cross-venue Kalshi Range[K1, K2) + PMUS Above(K1)/Above(K2) 3-leg exact triangle arb!
+    """
+    from datetime import datetime, timezone
+    from semarb.live.fast_sniper import (
+        detect_cross_venue_triangle_arb,
+        detect_ladder_interpolation_mm,
+        detect_pmus_kalshi_anchored_mm,
+        evaluate_fast_signals,
+        evaluate_portfolio_delta_hedges,
+    )
+
+    now_dt = datetime(2026, 12, 3, 12, 48, 0, tzinfo=timezone.utc)
+    now_ms = int(now_dt.timestamp() * 1000)
+    exp_ms = now_ms + 720_000  # 12 min left
+
+    # 1. OPRA Isolation: SPY/QQQ opra_stress_equity=1.70 MUST NOT trigger tier2_spring_coil_wing on ETH crypto!
+    p_eth_wing = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpceth-eth-above-hr-1515", event_id="pmus-eth-hr",
+        asset="ETH", horizon_tag="1h", strike=1515.0, expiry_ms=exp_ms,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpceth-eth-above-hr-1515", "pmus-eth-hr", bid=0.06, ask=0.09),
+    )
+    sigs_iso = evaluate_fast_signals(
+        contracts=[p_eth_wing],
+        live_spots={"ETH": 1502.0},
+        live_vols={"ETH": 1.50},
+        fresh_spot_mono={"ETH": 100.0},
+        twap_1s_buffers={},
+        free_cash={VenueKind.PMUS: Fraction(80)},
+        venue_equity={VenueKind.PMUS: Fraction(200)},
+        kalshi_shard_cash={},
+        positions={},
+        event_exposures={},
+        now_ms=now_ms,
+        now_mono=100.5,
+        opra_stress=1.70,
+        opra_stress_crypto=1.0,
+        opra_stress_equity=1.70,
+    )
+    assert not any(s.pillar == "tier2_spring_coil_wing" for s in sigs_iso)
+
+    # 2. Portfolio-Delta-Aware MM: XRP delta = +$35/1% -> blocks buy_yes on tier1_pmus_kalshi_mm, ONLY emits sell_yes!
+    p_xrp = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpcxrp-xrp-updown-15m", event_id="pmus-xrp-15m",
+        asset="XRP", horizon_tag="15m", strike=0.86, expiry_ms=exp_ms,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpcxrp-xrp-updown-15m", "pmus-xrp-15m", bid=0.30, ask=0.70),
+    )
+    k_xrp = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXXRP15M-TEST", event_id="KXXRP15M",
+        asset="XRP", horizon_tag="15m", strike=0.86, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXXRP15M-TEST", "KXXRP15M", bid=0.49, ask=0.51, exchange_index=2),
+    )
+    mm_xrp = detect_pmus_kalshi_anchored_mm(
+        [p_xrp, k_xrp],
+        free_cash={VenueKind.PMUS: Fraction(80)},
+        venue_equity={VenueKind.PMUS: Fraction(210)},
+        positions={}, event_exposures={}, now_ms=now_ms,
+        live_vols={"XRP": 1.45},
+        portfolio_delta_1pct={"XRP": 35.0},
+    )
+    assert len(mm_xrp) == 1
+    assert all(o.side == "sell_yes" for o in mm_xrp[0].orders)
+
+    # 3. Emergency |delta| >= $25/1% fires aggressive IOC neutralizer!
+    p_xrp_liq = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpcxrp-xrp-updown-15m", event_id="pmus-xrp-15m",
+        asset="XRP", horizon_tag="15m", strike=0.86, expiry_ms=exp_ms,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpcxrp-xrp-updown-15m", "pmus-xrp-15m", bid=0.48, ask=0.52),
+    )
+    deltas, dh_ioc = evaluate_portfolio_delta_hedges(
+        contracts=[p_xrp_liq],
+        positions={(VenueKind.PMUS, "cpcxrp-xrp-updown-15m"): Fraction(120)},
+        locked_above_qty={}, locked_range_qty={},
+        live_spots={"XRP": 0.86}, live_vols={"XRP": 1.40},
+        kalshi_shard_cash={}, free_cash={VenueKind.PMUS: Fraction(80)},
+        now_ms=now_ms,
+    )
+    assert deltas.get("XRP", 0.0) >= 25.0
+    assert len(dh_ioc) == 1 and dh_ioc[0].orders[0].time_in_force == "ioc" and dh_ioc[0].orders[0].side == "sell_yes"
+
+    # 4. Cross-Venue 3-Leg Triangle Arb: Kalshi Range[1510, 1520) @ 0.11 + PMUS A2(1520) @ 0.28 + PMUS NO A1(1510) @ 0.48 = $0.87 gross (+8c net after fees!)
+    k_rng = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETH-B1515", event_id="KXETH",
+        asset="ETH", horizon_tag="1h", strike=1510.0, cap_strike=1519.99, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="range",
+        book=_snap(VenueKind.KALSHI, "KXETH-B1515", "KXETH", bid=0.09, ask=0.11, bid_qty=25.0, ask_qty=25.0, exchange_index=2),
+    )
+    p_a1 = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpceth-1510", event_id="pmus-eth-hr",
+        asset="ETH", horizon_tag="1h", strike=1510.0, expiry_ms=exp_ms,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpceth-1510", "pmus-eth-hr", bid=0.52, ask=0.55, bid_qty=60.0, ask_qty=60.0),
+    )
+    p_a2 = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpceth-1520", event_id="pmus-eth-hr",
+        asset="ETH", horizon_tag="1h", strike=1520.0, expiry_ms=exp_ms,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpceth-1520", "pmus-eth-hr", bid=0.26, ask=0.28, bid_qty=40.0, ask_qty=40.0),
+    )
+    xtri = detect_cross_venue_triangle_arb(
+        [k_rng, p_a1, p_a2],
+        free_cash={VenueKind.PMUS: Fraction(100), VenueKind.KALSHI: Fraction(60)},
+        kalshi_shard_cash={2: Fraction(60)},
+        now_ms=now_ms,
+    )
+    assert len(xtri) == 1 and xtri[0].pillar == "tier1_xvenue_triangle"
+    assert len(xtri[0].orders) == 3
+    # Thinnest leg (Kalshi Range, size=25) MUST execute first!
+    assert xtri[0].orders[0].instrument_id == "KXETH-B1515" and xtri[0].orders[0].side == "buy_yes"
+    assert any(o.venue is VenueKind.PMUS and o.instrument_id == "cpceth-1520" and o.side == "buy_yes" for o in xtri[0].orders)
+    assert any(o.venue is VenueKind.PMUS and o.instrument_id == "cpceth-1510" and o.side == "sell_yes" for o in xtri[0].orders)
+
+
+
 
 
 
