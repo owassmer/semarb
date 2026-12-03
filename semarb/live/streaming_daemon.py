@@ -565,8 +565,8 @@ async def run_streaming_paper_daemon(
 
         # Compute exact session deadline: either fixed duration OR until expiry + 5s post-settlement!
         if until_expiry:
-            rem_to_exp = max(10.0, (exp_ms - _now_ms()) / 1000.0 + 5.0)
-            effective_duration = min(rem_to_exp, max(duration_seconds, 600.0))
+            rem_to_exp = max(10.0, (exp_ms - _now_ms()) / 1000.0 + 6.0)
+            effective_duration = min(rem_to_exp, max(duration_seconds, 4200.0))
         else:
             effective_duration = float(duration_seconds)
 

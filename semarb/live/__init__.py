@@ -31,6 +31,10 @@ from .feeds import (
     kalshi_taker_fee_per_contract,
     pmus_fee_adjusted_ladder,
 )
+from .options_feed import (
+    CrossAssetMarketDataFeed,
+    LiveOptionChainESReport,
+)
 from .paper_broker import (
     GraduationGateReport,
     PaperExecutionRecord,
@@ -51,6 +55,11 @@ from .settlement import (
     compute_cfbenchmarks_60s_settlement_avg,
     fetch_official_venue_settlement,
     reconcile_expiry_settlement,
+)
+from .supervisor import (
+    CumulativeScorecard,
+    PersistentPaperLedger,
+    run_paper_supervisor,
 )
 from .tape import (
     FreshnessCheck,
@@ -104,4 +113,9 @@ __all__ = [
     "compute_cfbenchmarks_60s_settlement_avg",
     "fetch_official_venue_settlement",
     "reconcile_expiry_settlement",
+    "LiveOptionChainESReport",
+    "CrossAssetMarketDataFeed",
+    "CumulativeScorecard",
+    "PersistentPaperLedger",
+    "run_paper_supervisor",
 ]

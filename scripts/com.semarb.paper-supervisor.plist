@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.semarb.paper-supervisor</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/owenwassmer/dev/semarb/.venv/bin/python</string>
+    <string>-u</string>
+    <string>-m</string>
+    <string>semarb.live.supervisor</string>
+    <string>--max-sessions</string>
+    <string>0</string>
+    <string>--latency-ms</string>
+    <string>350</string>
+    <string>--max-notional</string>
+    <string>250</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/owenwassmer/dev/semarb</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/owenwassmer/dev/semarb/data/supervisor.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/owenwassmer/dev/semarb/data/supervisor.log</string>
+</dict>
+</plist>

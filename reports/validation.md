@@ -1,6 +1,6 @@
-# Wave 1 – Wave 4B Validation Report
+# Wave 1 – Wave 4C Validation Report
 
-This report records the verified implementation, Lean 4 formal proofs, Python test results, benchmark measurements, and live multi-venue streaming paper-trading telemetry for the exact semantic arbitrage core through Wave 4B.
+This report records the verified implementation, Lean 4 formal proofs, Python test results, benchmark measurements, and live multi-venue streaming paper-trading telemetry for the exact semantic arbitrage core through Wave 4C.
 
 ## 1. Formal Verification (Lean 4.12.0 + Mathlib v4.12.0)
 
@@ -42,7 +42,7 @@ This report records the verified implementation, Lean 4 formal proofs, Python te
 
 - **Environment:** Python 3.12.13, HiGHS 1.16.1, python-flint 0.9.0, z3-solver 5.4.1, pytest 9.2.0.
 - **Command:** `python -m pytest -q`
-- **Result:** **255 passed, 0 failed** (211 base + 7 Wave 1 + 7 Wave 2A + 4 Wave 2B + 5 Wave 2C + 5 Wave 3A + 7 Wave 3B + 6 Wave 4A + 3 Wave 4B tests in `tests/test_wave4b.py`).
+- **Result:** **257 passed, 0 failed** (211 base + 7 Wave 1 + 7 Wave 2A + 4 Wave 2B + 5 Wave 2C + 5 Wave 3A + 7 Wave 3B + 6 Wave 4A + 3 Wave 4B + 2 Wave 4C tests in `tests/test_wave4c.py`).
 
 ## 3. Measured Benchmarks
 
@@ -182,3 +182,12 @@ Strictly separated train → held-out test splits; **100%** of neural outputs in
     - Surfaced two critical real-world execution bugs *before risking live capital* (both immediately fixed & regression-tested in `tests/test_wave4b.py`):
       1. **Pin-gamma perp churn:** ATM digital delta near $T \to 0$ triggered `24` nano BTC perp trades (`-$8.05` fees) hedging a `$1` binary → fixed via `min_binary_exposure_usd = $250`, exposure-capped contract ceiling, and `min_tau_seconds_to_hedge = 600 s` pin-gamma cutoff.
       2. **LP-vertex fair distortion:** blending an arbitrary non-unique dual vertex `p*` (`0.2678`) 50/50 with live `BRTI` digital fair (`0.8201`) distorted quotes in wide spreads → fixed to anchor passive quotes directly to the live 5Hz `BRTI` digital surface clamped inside live no-arb book spreads.
+
+### 3.11 Wave 4C Autonomous Multi-Expiry Rollover Supervisor & Live OPRA/FRED Option-Chain ES Monitor (`reports/wave4c_supervisor_smoke.json`)
+
+- **Live FRED + Massive US OPRA Nonparametric Option-Chain ES Certification (zero Black–Scholes):**
+  - Live FRED `DGS3MO` yield: **`4.32%`**.
+  - **Live `IBIT` (`2026-12-07`, `62` OPRA put quotes, spot `$31.53`):** exact rational 95% ES upper bound **`8.98%`** (`$2.8309`/share, binding strike `$30.50`) at $\bar{\Lambda}=1.0$, rising monotonically to **`10.41%`** ($\bar{\Lambda}=1.25$) and **`11.52%`** ($\bar{\Lambda}=1.50$).
+  - **Live `SPY` (`2026-12-07`, `161` OPRA put quotes, spot `$737.16`):** exact rational 95% ES upper bound **`3.82%`** (`$28.1643`/share, binding strike `$718.00`) at $\bar{\Lambda}=1.0$, rising monotonically to **`4.13%`** ($\bar{\Lambda}=1.25$) and **`4.37%`** ($\bar{\Lambda}=1.50$).
+- **Autonomous Multi-Expiry Rollover Supervisor Smoke Cycle (`20 s` live session, `PAPER_ONLY`):**
+  - Ingested **`1,474` live events**, ran **`35` exact `ClashMarket` cert cycles**, executed **`0` churn perp hedges** (confirming Wave 4B's anti-churn fix), wrote persistent `data/paper_ledger.sqlite` + live `reports/live_paper_scorecard.{md,json}`, with **`gate1_safety_clean: true`** (`0` crashes, `0` `PM_INTL` violations, `0` equity-floor breaches).

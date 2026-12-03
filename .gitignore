@@ -11,5 +11,7 @@ semarb.egg-info/
 .env.*
 *.pem
 *api_key*.json
-data/tapes/
+data/
 reports/live_sessions/
+reports/live_paper_scorecard.json
+reports/live_paper_scorecard.md
