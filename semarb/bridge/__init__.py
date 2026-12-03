@@ -1,5 +1,13 @@
 """Live multi-venue 7-way order-symmetric discovery bridge into exact N4 & dated arbitrage (Wave 3A)."""
 
+from .live_catalog_scanner import (
+    CalendarLadderCluster,
+    CatalogEventSummary,
+    CrossVenueCandidatePair,
+    LiveCatalogScanReport,
+    RangeAboveCluster,
+    scan_live_catalog,
+)
 from .venue_discovery import (
     DEFAULT_KNEE_BARS,
     SEVEN_KEYS,
@@ -28,4 +36,10 @@ __all__ = [
     "compile_relation_pair_market",
     "audit_seven_way_pair",
     "inspect_scenario_ledger_catalog",
+    "CatalogEventSummary",
+    "RangeAboveCluster",
+    "CalendarLadderCluster",
+    "CrossVenueCandidatePair",
+    "LiveCatalogScanReport",
+    "scan_live_catalog",
 ]

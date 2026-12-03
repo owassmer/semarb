@@ -27,3 +27,7 @@
 'SemArb.executable_subset_monotone' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SemArb.dynamic_filtration_weak_duality' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SemArb.dynamic_dominates_static' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SemArb.model_free_option_es_bound' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SemArb.finite_depth_conjugate_hedge_upper' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SemArb.adapted_snell_le_clairvoyant' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SemArb.pqd_submodular_step_inequality' depends on axioms: [propext, Classical.choice, Quot.sound]

@@ -302,3 +302,49 @@ positive economic contribution from using the detector as an execution gate.
   cross-contract shadow quoting (`CombinatorialMarketMaker`), fragility-ordered
   partial-fill legging with emergency unwind (`SequentialLegger`), and exact
   early-unwind capital-velocity recycling (`CapitalVelocityAllocator`).
+
+## Wave 3B separate-\((P, Q)\) cross-asset risk transfer, option-chain bounds, and PQD floors
+
+- **Model-free option-chain Expected Shortfall bound (`semarb/cross_asset/separate_pq.py`):**
+  Under any physical law \(P\) and option-pricing law \(Q\) satisfying a
+  Radon–Nikodym ceiling \(\|dP/dQ\|_\infty \le \bar{\Lambda}\) and tail level
+  \(\beta = 1 - \alpha \in (0, 1]\), every dual-feasible tail allocation
+  \(r \in \mathcal{R}_\beta(P)\) satisfies
+  \[
+  \sum_\omega r(\omega)(S_0 - S_T(\omega))
+  \le (S_0 - K) + \frac{\bar{\Lambda}}{\beta}\sum_\omega Q(\omega)(K - S_T(\omega))_+
+  \]
+  for every strike \(K\), yielding the exact rational nonparametric put-strip
+  upper bound `model_free_option_es_bound` (formalized in
+  `lean/SemArb/CrossAssetRisk.lean`, `model_free_option_es_bound`) with zero
+  Black–Scholes or jump-law assumptions.
+- **Separated-measure \((P, Q)\) saddle-point hedge sizing & finite-depth conjugate duality:**
+  Maximizing worst-case Mean–ES improvement
+  \(\max_{h}\min_{(P,Q)\in\mathcal{P}\times\mathcal{Q}}
+  [\rho_\eta(\ell_0(Q);P) - \rho_\eta(\ell_0(Q)+C(h)-Hh;P)]\)
+  over finite-depth order books \(C(h)\) via exact rational Rockafellar–Uryasev
+  LP (`solve_separated_pq_hedge`) pairs primal fills with an independent
+  finite-depth conjugate dual upper certificate
+  \(\sum_m \alpha_m(\rho_m - u_m^\top\ell_{0,m}) + C^*(\sum_m \alpha_m H^\top u_m)\)
+  attaining exact zero duality gap (`finite_depth_conjugate_hedge_upper`) and
+  eliminating the sizing/value overstatement of naive diagonal \(Q = P\)
+  optimization.
+- **Floor-free binomial calibration, adapted dated American Snell, and survival odds:**
+  `forward_centered_binomial_put` eliminates CRR artificial volatility floors
+  using direct-`exp` nodes (\(-K\,\mathrm{expm1}(\cdot)\)) and coherent
+  continuous-American zero-volatility clamping. Before an event revelation time
+  \(t_{\mathrm{rev}} > 0\), `adapted_snell_american_put` enforces
+  nonanticipative exercise
+  \(\max(e_0, \sum_\omega Q(\omega)V_1(\omega)) \le \sum_\omega Q(\omega)\max(e_0, V_1(\omega))\)
+  (`adapted_snell_le_clairvoyant`), removing clairvoyant per-world averaging
+  bias; `survival_deadline_odds` computes exact hitting-time survival updates
+  \(Q(\text{event}\mid\tau > t) = q(1-F(t))/(1-qF(t))\).
+- **PQD hinge submodularity & exact \(O(n_M \log n_X)\) continuous-mark integration:**
+  Because the tail-excess kernel \(f(x, y) = (x + c - hy - t)_+\) is submodular
+  for every \(h \ge 0\) (`pqd_submodular_step_inequality`), conditional
+  independence \(X \perp H \mid W\) supplies the sharp conservative lower bound
+  over all Positively Quadrant Dependent escalation couplings. Evaluating
+  `pqd_continuous_mark_es_gain` via sorted-prefix product-profile integration
+  eliminates finite-permutation concavity bias and isolates the Jensen ES lift
+  from marking/unwinding continuous pre-settlement contracts \(V_H \in [0, 1]\)
+  relative to noisy binary expiry settlement.

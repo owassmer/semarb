@@ -1,0 +1,336 @@
+{
+  "benchmark_1_model_free_option_es": {
+    "beta": 0.05,
+    "spot": 100.0,
+    "regimes": [
+      {
+        "regime": "RN_1.00_P_eq_Q",
+        "lambda_bar": 1.0,
+        "exact_es_per_share": 27.2,
+        "model_free_upper_bound": 27.2,
+        "tightness_ratio": 1.0,
+        "binding_otm_strike": 80.0,
+        "atm_k100_bound": 66.2,
+        "itm_k110_bound": 186.2
+      },
+      {
+        "regime": "RN_1.25_mild_stress",
+        "lambda_bar": 1.25,
+        "exact_es_per_share": 29.0,
+        "model_free_upper_bound": 29.0,
+        "tightness_ratio": 1.0,
+        "binding_otm_strike": 80.0,
+        "atm_k100_bound": 82.75,
+        "itm_k110_bound": 235.25
+      },
+      {
+        "regime": "RN_1.50_tail_stress",
+        "lambda_bar": 1.5,
+        "exact_es_per_share": 30.8,
+        "model_free_upper_bound": 30.8,
+        "tightness_ratio": 1.0,
+        "binding_otm_strike": 80.0,
+        "atm_k100_bound": 99.3,
+        "itm_k110_bound": 284.3
+      }
+    ]
+  },
+  "benchmark_2_separated_pq_hedge": {
+    "separated_deep": {
+      "hedge_quantities": [
+        0.0,
+        9920.6349
+      ],
+      "hedge_cost_usd": 3472.2222,
+      "certified_min_improvement_usd": 4464.2857,
+      "conjugate_upper_bound_usd": 4464.2857,
+      "exact_duality_gap_is_zero": true,
+      "solve_ms": 25.426
+    },
+    "diagonal_naive_deep": {
+      "hedge_quantities": [
+        0.0,
+        11484.3526
+      ],
+      "hedge_cost_usd": 4019.5234,
+      "claimed_diagonal_improvement_usd": 5167.9587,
+      "true_worst_separated_improvement_usd": 4229.7281,
+      "diagonal_overstatement_usd": 938.2306,
+      "diagonal_overstatement_pct": 22.18,
+      "separated_robustness_gain_vs_naive_usd": 234.5576,
+      "cash_saved_by_separated_usd": 547.3012,
+      "exact_duality_gap_is_zero": true
+    },
+    "separated_thin_depth_5000": {
+      "hedge_quantities": [
+        5000.0,
+        5000.0
+      ],
+      "hedge_cost_usd": 2500.0,
+      "certified_min_improvement_usd": 3166.6667,
+      "conjugate_upper_bound_usd": 3166.6667,
+      "exact_duality_gap_is_zero": true
+    },
+    "regime_switching": {
+      "calm_only_improvement_usd": 5167.9587,
+      "calm_only_cost_usd": 4019.5234,
+      "alert_only_improvement_usd": 22358.631,
+      "alert_only_cost_usd": 5468.75
+    }
+  },
+  "benchmark_3_snell_binomial_and_pqd": {
+    "forward_centered_binomial": [
+      {
+        "sigma": 0.0,
+        "price": 0.0,
+        "zero_vol_floor": 0.0
+      },
+      {
+        "sigma": 1e-06,
+        "price": 0.0,
+        "zero_vol_floor": 0.0
+      },
+      {
+        "sigma": 0.001,
+        "price": 0.0,
+        "zero_vol_floor": 0.0
+      },
+      {
+        "sigma": 0.003871,
+        "price": 0.017954,
+        "zero_vol_floor": 0.0
+      },
+      {
+        "sigma": 0.01,
+        "price": 0.174573,
+        "zero_vol_floor": 0.0
+      },
+      {
+        "sigma": 0.05,
+        "price": 4.10494,
+        "zero_vol_floor": 0.0
+      },
+      {
+        "sigma": 0.2,
+        "price": 30.467781,
+        "zero_vol_floor": 0.0
+      }
+    ],
+    "adapted_snell_vs_clairvoyant": [
+      {
+        "jump_size": 1,
+        "adapted_snell": 1.0,
+        "clairvoyant_average": 1.5,
+        "overstatement_usd": 0.5,
+        "overstatement_pct": 50.0
+      },
+      {
+        "jump_size": 2,
+        "adapted_snell": 2.0,
+        "clairvoyant_average": 3.0,
+        "overstatement_usd": 1.0,
+        "overstatement_pct": 50.0
+      },
+      {
+        "jump_size": 4,
+        "adapted_snell": 4.0,
+        "clairvoyant_average": 6.0,
+        "overstatement_usd": 2.0,
+        "overstatement_pct": 50.0
+      },
+      {
+        "jump_size": 8,
+        "adapted_snell": 8.0,
+        "clairvoyant_average": 12.0,
+        "overstatement_usd": 4.0,
+        "overstatement_pct": 50.0
+      }
+    ],
+    "survival_deadline_curve": [
+      {
+        "F_elapsed": 0.0,
+        "Q_remaining": 0.5
+      },
+      {
+        "F_elapsed": 0.25,
+        "Q_remaining": 0.428571
+      },
+      {
+        "F_elapsed": 0.5,
+        "Q_remaining": 0.333333
+      },
+      {
+        "F_elapsed": 0.75,
+        "Q_remaining": 0.2
+      },
+      {
+        "F_elapsed": 1.0,
+        "Q_remaining": 0.0
+      }
+    ],
+    "pqd_continuous_mark": {
+      "draws_per_regime": 8000,
+      "baseline_es_usd": 64658.58,
+      "binary_expiry_es_gain_usd": 3834.59,
+      "continuous_mark_es_gain_usd": 18306.82,
+      "jensen_lift_ratio": 4.7741,
+      "runtime_ms": 4.93
+    }
+  },
+  "benchmark_4_live_catalog_scan": {
+    "status": "ok",
+    "db_path": "/Users/owenwassmer/dev/scenario-ledger/observations/catalog.sqlite",
+    "scan_seconds": 2.1521,
+    "total_events": 45249,
+    "executable_events": 28344,
+    "signal_only_events": 16905,
+    "range_above_cluster_count": 12,
+    "top_range_above_clusters": [
+      {
+        "stem": "btc-{range|above}-hr-2026-12-02-0700z",
+        "end_date": "2026-12-02",
+        "total_legs": 243,
+        "venue": "pmus"
+      },
+      {
+        "stem": "btc-{range|above}-wk-2026-12-04",
+        "end_date": "2026-12-04",
+        "total_legs": 175,
+        "venue": "pmus"
+      },
+      {
+        "stem": "eth-{range|above}-wk-2026-12-04",
+        "end_date": "2026-12-04",
+        "total_legs": 155,
+        "venue": "pmus"
+      },
+      {
+        "stem": "sol-{range|above}-wk-2026-12-04",
+        "end_date": "2026-12-04",
+        "total_legs": 143,
+        "venue": "pmus"
+      },
+      {
+        "stem": "eth-{range|above}-hr-2026-12-02-0700z",
+        "end_date": "2026-12-02",
+        "total_legs": 139,
+        "venue": "pmus"
+      }
+    ],
+    "calendar_ladder_count": 25,
+    "top_calendar_ladders": [
+      {
+        "venue": "kalshi",
+        "series_id": "KX10YRRATEEVENT",
+        "title_sample": "US 10Y Treasury yield at 10:45am ET \u00b7 Dallas Fed manufacturing",
+        "expiry_count": 19,
+        "total_markets": 1199
+      },
+      {
+        "venue": "kalshi",
+        "series_id": "KX2YRRATEEVENT",
+        "title_sample": "US 2Y Treasury yield at 10:45am ET \u00b7 Dallas Fed manufacturing",
+        "expiry_count": 19,
+        "total_markets": 1148
+      },
+      {
+        "venue": "kalshi",
+        "series_id": "KX30YRRATEEVENT",
+        "title_sample": "US 30Y Treasury yield at 8:30am ET \u00b7 ADP employment",
+        "expiry_count": 18,
+        "total_markets": 1097
+      },
+      {
+        "venue": "kalshi",
+        "series_id": "KXUSDJPYEVENT",
+        "title_sample": "USD/JPY at 9:15am ET \u00b7 ADP employment",
+        "expiry_count": 18,
+        "total_markets": 451
+      },
+      {
+        "venue": "kalshi",
+        "series_id": "KXGBPUSDEVENT",
+        "title_sample": "GBP/USD at 9:15am ET \u00b7 ADP employment",
+        "expiry_count": 17,
+        "total_markets": 493
+      }
+    ],
+    "executable_cross_venue_pair_count": 25,
+    "top_executable_cross_venue_pairs": [
+      {
+        "event_a": "pmus:TIME Person of the Year 2026",
+        "event_b": "kalshi:Time's Person of the Year for 2026",
+        "token_jaccard": 1.0,
+        "same_end_date": true,
+        "both_executable": true
+      },
+      {
+        "event_a": "pmus:New Jersey Gas Prices This Week",
+        "event_b": "kalshi:New Jersey gas prices this week",
+        "token_jaccard": 0.7143,
+        "same_end_date": true,
+        "both_executable": true
+      },
+      {
+        "event_a": "pmus:US Gas Prices This Week",
+        "event_b": "kalshi:US gas prices this week",
+        "token_jaccard": 0.6667,
+        "same_end_date": true,
+        "both_executable": true
+      },
+      {
+        "event_a": "pmus:Top Spotify Artist by Monthly Listeners: December 2026?",
+        "event_b": "kalshi:Top artist on Spotify in 2026?",
+        "token_jaccard": 0.5714,
+        "same_end_date": true,
+        "both_executable": true
+      },
+      {
+        "event_a": "pmus:Who Will Announce a Presidential Run Before 2028?",
+        "event_b": "kalshi:When will the first listed Republican announce a 2028 presidential run?",
+        "token_jaccard": 0.5,
+        "same_end_date": true,
+        "both_executable": true
+      }
+    ],
+    "signal_cross_venue_pair_count": 25,
+    "top_signal_cross_venue_pairs": [
+      {
+        "event_a": "kalshi:Which companies will be added to the S&P 500 in Q4?",
+        "event_b": "pm_intl_signal:Which companies added to S&P 500 in Q4 2026?",
+        "token_jaccard": 1.0,
+        "same_end_date": true,
+        "signal_leg_executable": false
+      },
+      {
+        "event_a": "kalshi:Who will leave the Trump administration before 2028?",
+        "event_b": "pm_intl_signal:Who will leave Trump Administration before 2028?",
+        "token_jaccard": 0.8,
+        "same_end_date": true,
+        "signal_leg_executable": false
+      },
+      {
+        "event_a": "kalshi:Which bills will become law in 2026?",
+        "event_b": "pm_intl_signal:Which bills will become law in 2026?",
+        "token_jaccard": 0.6667,
+        "same_end_date": true,
+        "signal_leg_executable": false
+      },
+      {
+        "event_a": "kalshi:Who will Trump pardon in 2026?",
+        "event_b": "pm_intl_signal:Who will Trump pardon before 2027?",
+        "token_jaccard": 0.6,
+        "same_end_date": true,
+        "signal_leg_executable": false
+      },
+      {
+        "event_a": "kalshi:Who will leave their role in the Trump administration in 2026?",
+        "event_b": "pm_intl_signal:Who will leave Trump Administration before 2027?",
+        "token_jaccard": 0.5714,
+        "same_end_date": true,
+        "signal_leg_executable": false
+      }
+    ],
+    "pm_intl_executable_violations": 0
+  }
+}

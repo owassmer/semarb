@@ -1,11 +1,11 @@
-# Wave 1 + Wave 2A + Wave 2B + Wave 2C + Wave 3A Validation Report
+# Wave 1 + Wave 2A + Wave 2B + Wave 2C + Wave 3A + Wave 3B Validation Report
 
-This report records the verified implementation, Lean 4 formal proofs, Python test results, and benchmark measurements for the exact semantic arbitrage core through Wave 3A.
+This report records the verified implementation, Lean 4 formal proofs, Python test results, and benchmark measurements for the exact semantic arbitrage core through Wave 3B.
 
 ## 1. Formal Verification (Lean 4.12.0 + Mathlib v4.12.0)
 
 - **Build command:** `lake build` in `lean/` — **0 errors, 0 warnings, 0 `sorry`s**.
-- **Axiom audit** (`reports/lean_duality_verification.txt`): Every core theorem across all six modules (29 theorems total) depends solely on `[propext, Classical.choice, Quot.sound]` with **zero `sorryAx`**:
+- **Axiom audit** (`reports/lean_duality_verification.txt`): Every core theorem across all seven modules (33 theorems total) depends solely on `[propext, Classical.choice, Quot.sound]` with **zero `sorryAx`**:
   - **Normative Clash (`lean/SemArb/NormativeClash.lean`):**
     - `SemArb.theorem_10_5_weak_duality`
     - `SemArb.theorem_10_5_clash_superhedging_duality` — **unconditional general Fenchel strong duality in `EReal`**
@@ -31,13 +31,18 @@ This report records the verified implementation, Lean 4 formal proofs, Python te
     - `SemArb.executable_subset_monotone` — **enforcing `w_i = 0` on non-executable venues (`PM_INTL_SIGNAL`) preserves soundness and monotonicity**
     - `SemArb.dynamic_filtration_weak_duality` — **Dynamic Credal FTAP weak duality bounding adapted filtration profit by root + `Q`-weighted atom conjugates**
     - `SemArb.dynamic_dominates_static` — **dynamic filtration arbitrage value in `EReal` dominates static buy-and-hold whenever `C₁ a 0 = 0`**
+  - **Cross-Asset Separate-`(P, Q)` Risk Transfer (`lean/SemArb/CrossAssetRisk.lean`):**
+    - `SemArb.model_free_option_es_bound` — **nonparametric put-strip ES upper bound under Radon–Nikodym ceiling `P ω ≤ Λ_bar * Q ω` (zero parametric assumptions)**
+    - `SemArb.finite_depth_conjugate_hedge_upper` — **finite-depth conjugate dual upper certificate bounding ES improvement by `es0 - u^T X + U_C`**
+    - `SemArb.adapted_snell_le_clairvoyant` — **nonanticipative pre-revelation American exercise `max e₀ (∑ Q ω * V₁ ω) ≤ ∑ Q ω * max e₀ (V₁ ω)`**
+    - `SemArb.pqd_submodular_step_inequality` — **exact submodularity kernel of the hinge tail excess `max 0 (x + c - h * y - t)` grounding PQD conservative floors**
 - **Finite algebra table sync:** `lean/tools/export_tables.py` matches `tests/fixtures/lean_tables.json` on all 648+ operator entries (verified by `tests/test_lean_sync.py`).
 
 ## 2. Python Test Suite
 
 - **Environment:** Python 3.12.13, HiGHS 1.16.1, python-flint 0.9.0, z3-solver 5.4.1, pytest 9.2.0.
 - **Command:** `python -m pytest -q`
-- **Result:** **239 passed, 0 failed** (211 base + 7 Wave 1 + 7 Wave 2A + 4 Wave 2B + 5 Wave 2C + 5 Wave 3A tests in `tests/test_wave3a.py`).
+- **Result:** **246 passed, 0 failed** (211 base + 7 Wave 1 + 7 Wave 2A + 4 Wave 2B + 5 Wave 2C + 5 Wave 3A + 7 Wave 3B tests in `tests/test_wave3b.py`).
 
 ## 3. Measured Benchmarks
 
@@ -138,3 +143,19 @@ Strictly separated train → held-out test splits; **100%** of neural outputs in
   - `SequentialLegger`: lifts worst-case P&L from **`-$39.78`** (simultaneous naive taker) to **`+$10.82`** (`6` emergency unwinds, **`0` equity-floor breaches**).
   - `CombinatorialMarketMaker`: assembles **`+$0.80`** zero-taker-fee passive synthetic arbs across `20` cycles (`0` floor breaches).
   - `CapitalVelocityAllocator`: early-unwind recycling lifts net wealth **`$236.50 → $1,083.50` (`+358.14%`)**.
+
+### 3.8 Wave 3B Separate-`(P, Q)` Cross-Asset Risk Transfer & Live 45k-Event 3-Venue Catalog Scan (`reports/wave3b_benchmark.json`)
+
+- **Model-Free Option-Chain ES Upper Bound (`beta = 0.05`, `S_0 = 100`, 9-strike put strip `K in [70..110]`):**
+  - Across all three Radon–Nikodym regimes (`lambda_bar in {1.00, 1.25, 1.50}`), the nonparametric OTM put bound at `K* = 80.0` achieves **`1.0000×` exact tightness** (`27.20`, `29.00`, `30.80`/share vs. `66.20–99.30` at ATM `K = 100` and `186.20–284.30` at ITM `K = 110`).
+- **Separated-`(P, Q)` vs. Naive Diagonal `Q = P` Finite-Depth Hedge Sizing (`$100,000` portfolio, 4-world credal set):**
+  - **Deep books (`solve_separated_pq_hedge`):** exact **`0` duality gap** (`$4,464.2857` primal = `$4,464.2857` conjugate upper bound, **`25.43 ms`**).
+  - **Naive diagonal `Q = P` overstatement:** over-sizes hedge (`11,484.35` vs. `9,920.63`), claims `$5,167.96`, but drops to `$4,229.73` on the off-diagonal `(P=l_drift, Q=l_barbell)` (**`+$938.23` / `+22.18%` overstatement**); separated sizing delivers **`+$234.56` higher true worst-case ES reduction** while spending **`$547.30` less cash**.
+  - **Truncated finite-depth cap (`5,000` units/instrument):** cleanly allocates `[5000, 5000]` at `$2,500.00` cost, certifying `$3,166.6667` with exact **`0` duality gap**.
+- **Floor-Free Binomial, Adapted Dated American Snell & PQD Continuous-Mark Jensen Lift:**
+  - `forward_centered_binomial_put` calibrates monotonically from `sigma = 0.0` through `1e-6, 0.001, 0.003871` with zero CRR volatility floor failures.
+  - `adapted_snell_american_put` quantifies exact **`+50.0%` clairvoyant per-world overstatement** (`1.0 vs. 1.5` up through `8.0 vs. 12.0`).
+  - Exact `O(n_M log n_X)` PQD product-profile integration (`8,000` draws/regime, **`4.93 ms`**) achieves a **`4.7741×` Jensen lift** (`$18,306.82` continuous pre-settlement mark ES reduction vs. `$3,834.59` binary expiry settlement at identical conditional means).
+- **Live Read-Only 3-Venue 45,249-Event Catalog Discovery Scan (`scenario-ledger/observations/catalog.sqlite`, `?mode=ro`):**
+  - Scanned all **`45,249` live open events** (`28,344` US-executable Kalshi + PMUS, `16,905` PM Intl `signal_only`) in **`2.1521 s`** with **`0` `PM_INTL` executable violations**.
+  - Discovered **`12` PMUS Range-vs-Above structural ladders** (up to `243` legs on `btc-{range|above}-hr`, `175` weekly BTC, `155` ETH, `143` SOL), **`25` top staggered-deadline Kalshi macro/rates/FX calendar ladders** (`KX10YRRATEEVENT` 19 expiries / `1,199` markets, `KX2YRRATEEVENT` 19 / `1,148`, `KX30YRRATEEVENT` 18 / `1,097`), **`25` US-executable `PMUS × KALSHI` pairs** (top Jaccard `1.0000`), and **`25` `KALSHI × PM_INTL_SIGNAL` read-only pairs** (all strictly `executable=False`).
