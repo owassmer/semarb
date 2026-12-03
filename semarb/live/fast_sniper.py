@@ -726,6 +726,8 @@ class FastDualWSSniper:
             min_order_notional_usd=Fraction(1),
         )
         self.router = UnifiedExecutionRouter(self.creds, self.risk, execution_mode=self.mode, arm_token=self.arm)
+        # Dedicated read-only sync router so background balance/position polling NEVER shares an httpx.Client with hot execution!
+        self.sync_router = UnifiedExecutionRouter(self.creds, self.risk, execution_mode=ExecutionMode.PAPER_ONLY)
         self.pmus = PolymarketUSFeed(self.creds.pmus)
         self.kalshi = KalshiFeed(self.creds.kalshi)
         self.opt_feed = CrossAssetMarketDataFeed()
@@ -1261,29 +1263,35 @@ class FastDualWSSniper:
                         submitted_by_venue[sig.venue] = submitted_by_venue.get(sig.venue, 0) + 1
 
     async def _background_sync_loop(self) -> None:
-        """Non-blocking 12-second sync of balances, positions, vols, rollovers, OPRA, and live dashboard!"""
-        last_vol_ts = 0.0
-        last_opra_ts = 0.0
-        last_intl_ts = 0.0
-        last_disc_ts = 0.0
-        deadline = time.monotonic() + self.hours * 3600.0
+        """Non-blocking 10-second sync of balances, positions, vols, rollovers, OPRA, and live dashboard!"""
+        boot_mono = time.monotonic()
+        # Boot already seeded vols & contracts — don't stall cycle #1 re-fetching them!
+        last_vol_ts = boot_mono
+        last_disc_ts = boot_mono
+        last_opra_ts = boot_mono - 285.0  # Run OPRA ~15s after cycle #1 writes dashboard!
+        last_intl_ts = boot_mono - 110.0  # Run PM_INTL ~10s after cycle #1 writes dashboard!
+        deadline = boot_mono + self.hours * 3600.0
 
         while not self.stop_flag and time.monotonic() < deadline:
             self.dashboard_cycle += 1
             now_mono = time.monotonic()
 
-            # 1. Sync live M2M balances, positions, event exposures, and open orders in worker thread!
+            # 1. Sync live M2M balances, positions, event exposures, and open orders on dedicated sync_router!
             try:
-                self.bals = await asyncio.to_thread(self.router.sync_live_balances)
-                self.positions = await asyncio.to_thread(self.router.fetch_positions)
-                self.event_exposures = await asyncio.to_thread(self.router.fetch_event_exposures)
-                self.open_orders = await asyncio.to_thread(self.router.fetch_open_orders)
-            except Exception:
-                pass
+                self.bals = await asyncio.to_thread(self.sync_router.sync_live_balances)
+                self.router.free_cash_by_venue = dict(self.sync_router.free_cash_by_venue)
+                if self.sync_router.kalshi_shard_balances:
+                    self.router.kalshi_shard_balances = dict(self.sync_router.kalshi_shard_balances)
+                self.positions = await asyncio.to_thread(self.sync_router.fetch_positions)
+                self.event_exposures = await asyncio.to_thread(self.sync_router.fetch_event_exposures)
+                self.open_orders = await asyncio.to_thread(self.sync_router.fetch_open_orders)
+            except Exception as exc:
+                print(f"[bg_sync] sync error: {exc}", flush=True)
 
             cur_total = float(sum(self.bals.values(), Fraction(0)))
             if self.risk.kill_switch_tripped or (self.baseline_total > 0 and cur_total <= float(self.risk.hard_equity_floor)):
-                await asyncio.to_thread(self.router.cancel_all_open_orders, dry_run=(not self.router.is_live_armed))
+                async with self.exec_lock:
+                    await asyncio.to_thread(self.router.cancel_all_open_orders, dry_run=(not self.router.is_live_armed))
                 self.stop_flag = True
                 break
 
@@ -1305,19 +1313,20 @@ class FastDualWSSniper:
                 try:
                     self.contracts = await asyncio.to_thread(self._discover_contracts_sync)
                     self.eval_event.set()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"[bg_sync] discover error: {exc}", flush=True)
                 last_disc_ts = now_mono
 
-            # 4. Stale resting quote cancel hygiene every 4th sync (~48s) so 5Hz moves never pick off stale MM quotes!
+            # 4. Stale resting quote cancel hygiene every 4th sync (~40s) so 5Hz moves never pick off stale MM quotes!
             if self.router.is_live_armed and self.dashboard_cycle % 4 == 0 and (
                 self.open_orders.get(VenueKind.PMUS) or self.open_orders.get(VenueKind.KALSHI) or self.router._tracked_kalshi_orders
             ):
                 try:
-                    await asyncio.to_thread(self.router.cancel_all_open_orders, dry_run=False)
+                    async with self.exec_lock:
+                        await asyncio.to_thread(self.router.cancel_all_open_orders, dry_run=False)
                     self.open_orders = {VenueKind.PMUS: [], VenueKind.KALSHI: []}
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"[bg_sync] cancel error: {exc}", flush=True)
 
             # 5. Refresh live OPRA IBIT + SPY 95% ES every 5 minutes!
             if now_mono - last_opra_ts >= 300.0:
@@ -1460,7 +1469,7 @@ class FastDualWSSniper:
                 "order_log": self.order_log[-80:],
             }
             _write_live_dashboard(state, self.dash_dir)
-            await asyncio.sleep(12.0)
+            await asyncio.sleep(10.0)
 
         self.stop_flag = True
 
@@ -1526,6 +1535,7 @@ class FastDualWSSniper:
             if self.router.is_live_armed:
                 await asyncio.to_thread(self.router.cancel_all_open_orders, dry_run=False)
             self.router.close()
+            self.sync_router.close()
             self.pmus.close()
             self.kalshi.close()
             self.opt_feed.close()
