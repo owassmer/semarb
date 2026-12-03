@@ -220,6 +220,29 @@ class TrackedContract:
     price_terms: AssetPriceTerms | None = None
     book: LiveBookSnapshot | None = None
     last_book_mono: float = 0.0
+    # Live market-anchored reference for model-free 5Hz Delta-Impulse latency sniping!
+    anchor_mid: float | None = None
+    anchor_spot: float | None = None
+    anchor_mono: float = 0.0
+
+
+def digital_delta_per_dollar(
+    *,
+    strike: float,
+    spot: float,
+    sigma_ann: float,
+    secs_left: float,
+) -> float:
+    """Exact Black-Scholes binary digital delta `dP/dS` (probability points per $1 spot move)."""
+    if strike <= 0 or spot <= 0 or secs_left <= 5.0:
+        return 0.0
+    eff_s = max(10.0, secs_left - 30.0)
+    tau_y = eff_s / SECONDS_PER_YEAR
+    sig = max(0.25, sigma_ann)
+    vol_rt = sig * math.sqrt(tau_y)
+    d2 = (math.log(spot / strike) - 0.5 * sig * sig * tau_y) / max(1e-9, vol_rt)
+    pdf = math.exp(-0.5 * d2 * d2) / math.sqrt(2.0 * math.pi)
+    return pdf / max(1e-9, spot * vol_rt)
 
 
 @dataclass(frozen=True, slots=True)
@@ -547,156 +570,165 @@ def evaluate_fast_signals(
         if has_pos or ev_used >= v_tot * 0.18:
             continue
 
-        # ---- PILLAR 2B: SUB-SECOND 5Hz CFB IMPULSE SNIPER (strictly secs_left >= 70s; final 70s reserved for Tier-1 TWAP-60s & X-Arb!) ----
-        if secs_left >= 70.0:
-            # Vol-adaptive edge bar: demand cleaner edge in lower-vol chop (<1.30) to avoid noise fills!
-            vol_bump = 0.010 if vol < 1.30 else 0.0
-            min_edge_ioc = (0.050 if secs_left <= 180.0 else 0.062) + vol_bump
-            maker_min_edge = 0.048 + vol_bump
-            if c.venue is VenueKind.KALSHI:
-                min_edge_ioc += 0.015  # Extra edge bar for Kalshi taker IOC (else use 0%-fee maker!)
-
-            # BUY YES snipe
-            if b.fee_adjusted_ladder.asks and b.best_ask is not None:
-                fee_ask = float(b.fee_adjusted_ladder.asks[0].price)
-                raw_ask = b.best_ask
-                edge_yes = p_fair - fee_ask
-                # Allow 1c IOC buffer on PMUS if edge STILL clears bar after buffer!
-                use_taker = edge_yes >= (min_edge_ioc + (0.01 if c.venue is VenueKind.PMUS else 0.0)) and 0.07 <= float(raw_ask) <= 0.85
-                # Passive 0%-fee resting limit 1c inside best ask works on BOTH Kalshi (post_only) AND PMUS (resting GTC)!
-                use_passive_maker = (
-                    (not use_taker)
-                    and 0.10 <= float(raw_ask) <= 0.85
-                    and (p_fair - (float(raw_ask) - 0.01)) >= maker_min_edge
+        # ---- PILLAR 2B: MODEL-FREE LIVE-ANCHORED 5Hz DELTA-IMPULSE LATENCY SNIPER (ZERO STATIC VOL-MISMATCH CHURN!) ----
+        # Instead of hallucinating edges on static books when RV != IV, anchor to the contract's own recent
+        # market mid (`anchor_mid` at `anchor_spot`) and fire ONLY when a live 5Hz impulse (`spot - anchor_spot`)
+        # shifts true probability by `delta * dS >= +4.5c` while the orderbook STILL sits at the stale pre-impulse quote!
+        if secs_left >= 70.0 and c.anchor_mid is not None and c.anchor_spot is not None and c.anchor_spot > 0:
+            anchor_age = now_mono - c.anchor_mono
+            if 0.05 <= anchor_age <= 15.0:
+                delta_bs = digital_delta_per_dollar(
+                    strike=c.strike,
+                    spot=c.anchor_spot,
+                    sigma_ann=max(0.50, vol),
+                    secs_left=secs_left,
                 )
-                if use_taker or use_passive_maker:
-                    if use_taker:
-                        lim_px = min(Fraction(88, 100), raw_ask + (Fraction(1, 100) if c.venue is VenueKind.PMUS else Fraction(0)))
-                        eval_cost = fee_ask + (0.01 if c.venue is VenueKind.PMUS else 0.0)
-                        tif, po = "ioc", False
-                    else:
-                        lim_px = max(Fraction(8, 100), raw_ask - Fraction(1, 100))
-                        eval_cost = float(lim_px)
-                        tif, po = "gtc", (c.venue is VenueKind.KALSHI)
-                    eff_edge = p_fair - eval_cost
-                    if eff_edge >= 0.045:
-                        stake = min(
-                            avail_cash * 0.16,
-                            max(0.0, v_tot * 0.18 - ev_used),
-                            kelly_binary_stake_usd(
-                                model_prob=p_fair,
-                                entry_price=eval_cost,
-                                venue_equity_usd=avail_cash,
-                                kelly_fraction=kelly_fraction,
-                                max_single_trade_fraction=0.16,
-                                opra_tail_stress_mult=opra_stress,
-                            ),
-                        )
-                        if stake >= 1.50:
-                            avail_q = float(b.raw_ladder.asks[0].quantity) if use_taker else 50.0
-                            qty_n = int(min(avail_q, stake / float(lim_px)))
-                            if qty_n >= 2 and qty_n * float(lim_px) >= 1.05:
-                                cap = qty_n * float(lim_px)
-                                vel = (qty_n * eff_edge) / (max(0.1, cap) * hrs)
-                                out.append(
-                                    FastSignal(
-                                        pillar="tier2_5hz_snipe",
-                                        tier=2,
-                                        venue=c.venue,
-                                        instrument_id=c.instrument_id,
-                                        event_id=c.event_id,
-                                        description=f"5Hz {'0%-Maker ' if po else 'IOC '}BUY YES@{float(lim_px):.2f} vs fair {p_fair:.2f} (+{eff_edge*100:.1f}c, {c.horizon_tag})",
-                                        hours_to_expiry=hrs,
-                                        capital_usd=round(cap, 2),
-                                        velocity_score=vel,
-                                        orders=(
-                                            LiveOrderRequest(
-                                                venue=c.venue,
-                                                instrument_id=c.instrument_id,
-                                                side="buy_yes",
-                                                quantity=Fraction(qty_n),
-                                                limit_price=lim_px,
-                                                time_in_force=tif,
-                                                post_only=po,
-                                                strategy_tag="tier2_5hz_snipe",
-                                                exchange_index=c.exchange_index,
-                                            ),
-                                        ),
-                                        metadata={"event_id": c.event_id, "fair": round(p_fair, 4), "spot": spot},
-                                    )
-                                )
+                d_prob = delta_bs * (spot - c.anchor_spot)
+                p_imp = max(0.02, min(0.98, c.anchor_mid + d_prob))
+                min_edge_ioc = 0.048 if secs_left <= 180.0 else 0.055
+                if c.venue is VenueKind.KALSHI:
+                    min_edge_ioc += 0.010  # Account for Kalshi taker fee; else route 0%-fee maker!
+                maker_min_edge = 0.038
 
-            # BUY NO (= SELL YES) snipe
-            if b.fee_adjusted_ladder.bids and b.best_bid is not None:
-                fee_bid = float(b.fee_adjusted_ladder.bids[0].price)
-                raw_bid = b.best_bid
-                p_no = 1.0 - p_fair
-                no_fee_cost = 1.0 - fee_bid
-                raw_no_cost = 1.0 - float(raw_bid)
-                edge_no = p_no - no_fee_cost
-                use_taker = edge_no >= (min_edge_ioc + (0.01 if c.venue is VenueKind.PMUS else 0.0)) and 0.07 <= raw_no_cost <= 0.85
-                use_passive_maker = (
-                    (not use_taker)
-                    and 0.10 <= raw_no_cost <= 0.85
-                    and (p_no - (raw_no_cost - 0.01)) >= maker_min_edge
-                )
-                if use_taker or use_passive_maker:
-                    if use_taker:
-                        lim_yes = max(Fraction(12, 100), raw_bid - (Fraction(1, 100) if c.venue is VenueKind.PMUS else Fraction(0)))
-                        eval_no = no_fee_cost + (0.01 if c.venue is VenueKind.PMUS else 0.0)
-                        tif, po = "ioc", False
-                    else:
-                        lim_yes = min(Fraction(92, 100), raw_bid + Fraction(1, 100))
-                        eval_no = 1.0 - float(lim_yes)
-                        tif, po = "gtc", (c.venue is VenueKind.KALSHI)
-                    eff_edge = p_no - eval_no
-                    no_px_lim = 1.0 - float(lim_yes)
-                    if eff_edge >= 0.045:
-                        stake = min(
-                            avail_cash * 0.16,
-                            max(0.0, v_tot * 0.18 - ev_used),
-                            kelly_binary_stake_usd(
-                                model_prob=p_no,
-                                entry_price=eval_no,
-                                venue_equity_usd=avail_cash,
-                                kelly_fraction=kelly_fraction,
-                                max_single_trade_fraction=0.16,
-                                opra_tail_stress_mult=opra_stress,
-                            ),
-                        )
-                        if stake >= 1.50:
-                            avail_q = float(b.raw_ladder.bids[0].quantity) if use_taker else 50.0
-                            qty_n = int(min(avail_q, stake / max(0.02, no_px_lim)))
-                            if qty_n >= 2 and qty_n * no_px_lim >= 1.05:
-                                cap = qty_n * no_px_lim
-                                vel = (qty_n * eff_edge) / (max(0.1, cap) * hrs)
-                                out.append(
-                                    FastSignal(
-                                        pillar="tier2_5hz_snipe",
-                                        tier=2,
-                                        venue=c.venue,
-                                        instrument_id=c.instrument_id,
-                                        event_id=c.event_id,
-                                        description=f"5Hz {'0%-Maker ' if po else 'IOC '}BUY NO@{no_px_lim:.2f} vs fair {p_no:.2f} (+{eff_edge*100:.1f}c, {c.horizon_tag})",
-                                        hours_to_expiry=hrs,
-                                        capital_usd=round(cap, 2),
-                                        velocity_score=vel,
-                                        orders=(
-                                            LiveOrderRequest(
-                                                venue=c.venue,
-                                                instrument_id=c.instrument_id,
-                                                side="sell_yes",
-                                                quantity=Fraction(qty_n),
-                                                limit_price=lim_yes,
-                                                time_in_force=tif,
-                                                post_only=po,
-                                                strategy_tag="tier2_5hz_snipe",
-                                                exchange_index=c.exchange_index,
+                # BUY YES latency snipe (only when 5Hz spot ACTUALLY jumped UP: d_prob >= +3.5c!)
+                if d_prob >= 0.035 and b.fee_adjusted_ladder.asks and b.best_ask is not None:
+                    fee_ask = float(b.fee_adjusted_ladder.asks[0].price)
+                    raw_ask = b.best_ask
+                    edge_yes = p_imp - fee_ask
+                    use_taker = edge_yes >= (min_edge_ioc + (0.01 if c.venue is VenueKind.PMUS else 0.0)) and 0.08 <= float(raw_ask) <= 0.85
+                    use_passive_maker = (
+                        (not use_taker)
+                        and 0.10 <= float(raw_ask) <= 0.85
+                        and (p_imp - (float(raw_ask) - 0.01)) >= maker_min_edge
+                    )
+                    if use_taker or use_passive_maker:
+                        if use_taker:
+                            lim_px = min(Fraction(88, 100), raw_ask + (Fraction(1, 100) if c.venue is VenueKind.PMUS else Fraction(0)))
+                            eval_cost = fee_ask + (0.01 if c.venue is VenueKind.PMUS else 0.0)
+                            tif, po = "ioc", False
+                        else:
+                            lim_px = max(Fraction(8, 100), raw_ask - Fraction(1, 100))
+                            eval_cost = float(lim_px)
+                            tif, po = "gtc", (c.venue is VenueKind.KALSHI)
+                        eff_edge = p_imp - eval_cost
+                        if eff_edge >= 0.035:
+                            stake = min(
+                                avail_cash * 0.16,
+                                max(0.0, v_tot * 0.22 - ev_used),
+                                kelly_binary_stake_usd(
+                                    model_prob=p_imp,
+                                    entry_price=eval_cost,
+                                    venue_equity_usd=avail_cash,
+                                    kelly_fraction=kelly_fraction,
+                                    max_single_trade_fraction=0.16,
+                                    opra_tail_stress_mult=opra_stress,
+                                ),
+                            )
+                            if stake >= 1.50:
+                                avail_q = float(b.raw_ladder.asks[0].quantity) if use_taker else 50.0
+                                qty_n = int(min(avail_q, stake / float(lim_px)))
+                                if qty_n >= 2 and qty_n * float(lim_px) >= 1.05:
+                                    cap = qty_n * float(lim_px)
+                                    vel = (qty_n * eff_edge) / (max(0.1, cap) * hrs)
+                                    out.append(
+                                        FastSignal(
+                                            pillar="tier2_5hz_snipe",
+                                            tier=2,
+                                            venue=c.venue,
+                                            instrument_id=c.instrument_id,
+                                            event_id=c.event_id,
+                                            description=f"5Hz IMPULSE {'0%-Maker ' if po else 'IOC '}BUY YES@{float(lim_px):.2f} (dP={d_prob*100:+.1f}c -> imp {p_imp:.2f}, +{eff_edge*100:.1f}c, {c.horizon_tag})",
+                                            hours_to_expiry=hrs,
+                                            capital_usd=round(cap, 2),
+                                            velocity_score=vel,
+                                            orders=(
+                                                LiveOrderRequest(
+                                                    venue=c.venue,
+                                                    instrument_id=c.instrument_id,
+                                                    side="buy_yes",
+                                                    quantity=Fraction(qty_n),
+                                                    limit_price=lim_px,
+                                                    time_in_force=tif,
+                                                    post_only=po,
+                                                    strategy_tag="tier2_5hz_snipe",
+                                                    exchange_index=c.exchange_index,
+                                                ),
                                             ),
-                                        ),
-                                        metadata={"event_id": c.event_id, "fair_no": round(p_no, 4), "spot": spot},
+                                            metadata={"event_id": c.event_id, "imp_fair": round(p_imp, 4), "d_prob": round(d_prob, 4), "spot": spot},
+                                        )
                                     )
-                                )
+
+                # BUY NO (= SELL YES) latency snipe (only when 5Hz spot ACTUALLY dropped DOWN: d_prob <= -3.5c!)
+                if d_prob <= -0.035 and b.fee_adjusted_ladder.bids and b.best_bid is not None:
+                    fee_bid = float(b.fee_adjusted_ladder.bids[0].price)
+                    raw_bid = b.best_bid
+                    p_no = 1.0 - p_imp
+                    no_fee_cost = 1.0 - fee_bid
+                    raw_no_cost = 1.0 - float(raw_bid)
+                    edge_no = p_no - no_fee_cost
+                    use_taker = edge_no >= (min_edge_ioc + (0.01 if c.venue is VenueKind.PMUS else 0.0)) and 0.08 <= raw_no_cost <= 0.85
+                    use_passive_maker = (
+                        (not use_taker)
+                        and 0.10 <= raw_no_cost <= 0.85
+                        and (p_no - (raw_no_cost - 0.01)) >= maker_min_edge
+                    )
+                    if use_taker or use_passive_maker:
+                        if use_taker:
+                            lim_yes = max(Fraction(12, 100), raw_bid - (Fraction(1, 100) if c.venue is VenueKind.PMUS else Fraction(0)))
+                            eval_no = no_fee_cost + (0.01 if c.venue is VenueKind.PMUS else 0.0)
+                            tif, po = "ioc", False
+                        else:
+                            lim_yes = min(Fraction(92, 100), raw_bid + Fraction(1, 100))
+                            eval_no = 1.0 - float(lim_yes)
+                            tif, po = "gtc", (c.venue is VenueKind.KALSHI)
+                        eff_edge = p_no - eval_no
+                        no_px_lim = 1.0 - float(lim_yes)
+                        if eff_edge >= 0.035:
+                            stake = min(
+                                avail_cash * 0.16,
+                                max(0.0, v_tot * 0.22 - ev_used),
+                                kelly_binary_stake_usd(
+                                    model_prob=p_no,
+                                    entry_price=eval_no,
+                                    venue_equity_usd=avail_cash,
+                                    kelly_fraction=kelly_fraction,
+                                    max_single_trade_fraction=0.16,
+                                    opra_tail_stress_mult=opra_stress,
+                                ),
+                            )
+                            if stake >= 1.50:
+                                avail_q = float(b.raw_ladder.bids[0].quantity) if use_taker else 50.0
+                                qty_n = int(min(avail_q, stake / max(0.02, no_px_lim)))
+                                if qty_n >= 2 and qty_n * no_px_lim >= 1.05:
+                                    cap = qty_n * no_px_lim
+                                    vel = (qty_n * eff_edge) / (max(0.1, cap) * hrs)
+                                    out.append(
+                                        FastSignal(
+                                            pillar="tier2_5hz_snipe",
+                                            tier=2,
+                                            venue=c.venue,
+                                            instrument_id=c.instrument_id,
+                                            event_id=c.event_id,
+                                            description=f"5Hz IMPULSE {'0%-Maker ' if po else 'IOC '}BUY NO@{no_px_lim:.2f} (dP={d_prob*100:+.1f}c -> imp {p_no:.2f}, +{eff_edge*100:.1f}c, {c.horizon_tag})",
+                                            hours_to_expiry=hrs,
+                                            capital_usd=round(cap, 2),
+                                            velocity_score=vel,
+                                            orders=(
+                                                LiveOrderRequest(
+                                                    venue=c.venue,
+                                                    instrument_id=c.instrument_id,
+                                                    side="sell_yes",
+                                                    quantity=Fraction(qty_n),
+                                                    limit_price=lim_yes,
+                                                    time_in_force=tif,
+                                                    post_only=po,
+                                                    strategy_tag="tier2_5hz_snipe",
+                                                    exchange_index=c.exchange_index,
+                                                ),
+                                            ),
+                                            metadata={"event_id": c.event_id, "imp_no": round(p_no, 4), "d_prob": round(d_prob, 4), "spot": spot},
+                                        )
+                                    )
 
         # ---- PILLAR 3: LIQUID ATM 0%-FEE MAKER MM (ONLY ON LIQUID 15m/1h ATM CONTRACTS, 0.15<=fair<=0.85!) ----
         if secs_left >= 90.0 and c.horizon_tag in ("15m", "1h") and 0.15 <= p_fair <= 0.85:
@@ -856,11 +888,11 @@ def evaluate_dynamic_exits(
         pillar = ""
         reason = ""
 
-        # E1: Strictly +EV Edge-Flip Exit (live market pays >= +2.5c ABOVE true fair!)
-        if exit_proceeds >= p_held + 0.025 and exit_proceeds >= 0.08:
+        # E1: PROFIT-ONLY +EV Edge-Flip Exit (STRICTLY requires >= +20% profit `mult >= 1.20` — NEVER panic-dumps at a loss!)
+        if mult >= 1.20 and exit_proceeds >= p_held + 0.025 and exit_proceeds >= 0.12:
             close_qty = min(abs_qty, avail_exit_qty)
             pillar = "exit_edge_flip"
-            reason = f"EDGE-FLIP +EV EXIT @ ${raw_proceeds:.2f} (net ${exit_proceeds:.2f} vs fair {p_held:.2f}, {mult:.2f}x cost)"
+            reason = f"PROFIT EDGE-FLIP +EV EXIT @ ${raw_proceeds:.2f} (net ${exit_proceeds:.2f} vs fair {p_held:.2f}, {mult:.2f}x cost)"
 
         # E2: Early Settlement Cash-Recycling (>= 95c with >= 3 min remaining & <= 3.5c discount to fair!)
         elif exit_proceeds >= 0.95 and secs_left >= 180.0 and exit_proceeds >= p_held - 0.035:
@@ -1399,6 +1431,13 @@ class FastDualWSSniper:
                                 exchange_index=tc.exchange_index,
                             )
                             tc.last_book_mono = mono
+                            # Refresh anchor when book reprices on quiet ticks (every 10s or first seen!)
+                            if tc.book.best_bid is not None and tc.book.best_ask is not None:
+                                sp_now = self.live_spots.get(tc.asset)
+                                if sp_now and (tc.anchor_mono == 0.0 or (mono - tc.anchor_mono) >= 10.0):
+                                    tc.anchor_mid = float((tc.book.best_bid + tc.book.best_ask) / 2)
+                                    tc.anchor_spot = sp_now
+                                    tc.anchor_mono = mono
                             self.eval_event.set()
             except Exception:
                 await asyncio.sleep(1.5)
@@ -1480,6 +1519,12 @@ class FastDualWSSniper:
                             exchange_index=0,
                         )
                         tc.last_book_mono = mono
+                        if tc.book.best_bid is not None and tc.book.best_ask is not None:
+                            sp_now = self.live_spots.get(tc.asset)
+                            if sp_now and (tc.anchor_mono == 0.0 or (mono - tc.anchor_mono) >= 10.0):
+                                tc.anchor_mid = float((tc.book.best_bid + tc.book.best_ask) / 2)
+                                tc.anchor_spot = sp_now
+                                tc.anchor_mono = mono
                         self.ws_frames_pmus += 1
                         self.eval_event.set()
             except Exception:
@@ -1548,11 +1593,18 @@ class FastDualWSSniper:
                         continue
                     if self.error_cooldown_until.get(key, 0.0) > now_mono:
                         continue
-                    # Pre-reserve lock immediately so overlapping 200ms ticks NEVER double-fire!
-                    if sig.tier == 0:
+                    # High-frequency cooldowns on pure structural/latency alpha (spam-ready!):
+                    # Tier-1 X-Arb: 8s | Tier-1 60s TWAP: 12s | Tier-0 Profit Exits: 15s | True 5Hz Impulse: 20s | Maker MM: 45s
+                    if sig.pillar == "tier1_xvenue_arb":
+                        self.in_flight_until[key] = now_mono + 8.0
+                    elif sig.pillar == "tier1_twap_60s":
+                        self.in_flight_until[key] = now_mono + 12.0
+                    elif sig.tier == 0:
+                        self.in_flight_until[key] = now_mono + 15.0
+                    elif sig.pillar == "tier2_5hz_snipe":
                         self.in_flight_until[key] = now_mono + 20.0
                     else:
-                        self.in_flight_until[key] = now_mono + (45.0 if sig.pillar == "tier2_maker_mm" else 180.0)
+                        self.in_flight_until[key] = now_mono + 45.0
 
                     any_ok = False
                     # Exact Fill-Matched Sequential Cross-Venue Legging for 2-leg `tier1_xvenue_arb`!

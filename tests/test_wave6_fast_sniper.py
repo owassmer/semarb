@@ -315,3 +315,81 @@ def test_cross_asset_btc_lead_lag_and_fill_qty_extraction() -> None:
     assert _extract_filled_qty(VenueKind.KALSHI, {"fill_count": "6.00"}, Fraction(30)) == Fraction(6)
     assert _extract_filled_qty(VenueKind.KALSHI, {"fill_count": "0.00"}, Fraction(30)) == Fraction(0)
     assert _extract_filled_qty(VenueKind.PMUS, {"cumQuantity": "14"}, Fraction(30)) == Fraction(14)
+
+
+def test_wave7_model_free_impulse_snipe_and_profit_only_edge_flip() -> None:
+    """Static books emit ZERO vol-mismatch churn; live 5Hz impulse fires; losing positions are NEVER edge-flip dumped."""
+    from semarb.live.executors import PositionDetail
+    from semarb.live.fast_sniper import evaluate_dynamic_exits
+
+    now_ms = 1_700_000_000_000
+    exp_ms = now_ms + 600_000  # 10 min left
+    c_btc = TrackedContract(
+        venue=VenueKind.KALSHI,
+        instrument_id="KXBTC15M-TEST",
+        event_id="KXBTC15M-EV",
+        asset="BTC",
+        horizon_tag="15m",
+        strike=53_000.0,
+        expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100),
+        exchange_index=2,
+        book=_snap(VenueKind.KALSHI, "KXBTC15M-TEST", "KXBTC15M-EV", bid=0.49, ask=0.51, exchange_index=2),
+        anchor_mid=0.50,
+        anchor_spot=53_000.0,
+        anchor_mono=98.0,
+    )
+    # 1. Static spot (spot == anchor_spot) -> ZERO fake 5Hz snipe churn even if vol != market IV!
+    sigs_static = evaluate_fast_signals(
+        contracts=[c_btc],
+        live_spots={"BTC": 53_000.0},
+        live_vols={"BTC": 1.20},
+        fresh_spot_mono={"BTC": 100.0},
+        twap_1s_buffers={},
+        free_cash={VenueKind.KALSHI: Fraction(90)},
+        venue_equity={VenueKind.KALSHI: Fraction(130)},
+        kalshi_shard_cash={2: Fraction(90)},
+        positions={},
+        event_exposures={},
+        now_ms=now_ms,
+        now_mono=100.0,
+    )
+    assert not any(s.pillar == "tier2_5hz_snipe" for s in sigs_static)
+
+    # 2. Live 5Hz BTC jump (+$120 in 2 seconds!) while book still sits at 0.49/0.51 -> FIRES 5Hz IMPULSE SNIPE!
+    sigs_jump = evaluate_fast_signals(
+        contracts=[c_btc],
+        live_spots={"BTC": 53_120.0},
+        live_vols={"BTC": 1.20},
+        fresh_spot_mono={"BTC": 100.0},
+        twap_1s_buffers={},
+        free_cash={VenueKind.KALSHI: Fraction(90)},
+        venue_equity={VenueKind.KALSHI: Fraction(130)},
+        kalshi_shard_cash={2: Fraction(90)},
+        positions={},
+        event_exposures={},
+        now_ms=now_ms,
+        now_mono=100.0,
+    )
+    assert any(s.pillar == "tier2_5hz_snipe" and s.orders[0].side == "buy_yes" for s in sigs_jump)
+
+    # 3. Profit-only exit_edge_flip: NEVER panic-dump a position at 0.60x loss!
+    pos_losing = PositionDetail(
+        venue=VenueKind.KALSHI,
+        instrument_id="KXBTC15M-TEST",
+        event_id="KXBTC15M-EV",
+        net_qty=Fraction(10),
+        avg_entry_price=Fraction(80, 100),  # Paid 80c, now bid is 49c (0.61x cost!)
+        m2m_value_usd=Fraction(5),
+        exchange_index=2,
+    )
+    ex_loss = evaluate_dynamic_exits(
+        contracts=[c_btc],
+        position_details={(VenueKind.KALSHI, "KXBTC15M-TEST"): pos_losing},
+        live_spots={"BTC": 52_700.0},  # Model fair ~0.25 vs bid 0.49, yet 0.61x loss -> MUST NOT DUMP!
+        live_vols={"BTC": 1.20},
+        twap_1s_buffers={},
+        venue_equity={VenueKind.KALSHI: Fraction(130)},
+        now_ms=now_ms,
+    )
+    assert ex_loss == []
