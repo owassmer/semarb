@@ -943,7 +943,10 @@ function renderState(payload) {
   $('kpi-clock').innerHTML = `${elap.toFixed(2)}h <span style="font-size:15px;color:var(--text-2)">/ ${tgtH.toFixed(1)}h</span>`;
   $('bar-time').style.width = Math.min(100, (elap / Math.max(0.1, tgtH)) * 100).toFixed(1) + '%';
   $('kpi-cycle').textContent = 'Cycle #' + (st.cycle ?? 0);
-  $('kpi-cands').textContent = `${st.candidates_evaluated_last_cycle ?? 0} candidates`;
+  const wsTel = st.ws_telemetry || null;
+  $('kpi-cands').textContent = wsTel
+    ? `${wsTel.tracked_contracts ?? 0} live · ${wsTel.cfb_5hz_ticks ?? 0} 5Hz · ${wsTel.last_eval_ms ?? 0}ms`
+    : `${st.candidates_evaluated_last_cycle ?? 0} candidates`;
   $('kpi-updated').textContent = (st.updated_at_utc || '--').slice(11);
 
   const sent = Number(st.orders_sent || 0);
