@@ -393,3 +393,44 @@ def test_wave7_model_free_impulse_snipe_and_profit_only_edge_flip() -> None:
         now_ms=now_ms,
     )
     assert ex_loss == []
+
+
+def test_wave7b_empty_book_pmus_monopoly_mm_anchored_to_kalshi() -> None:
+    """When PMUS 15m book is completely empty, quote ±7c around identical live 1c-wide Kalshi 15m fair."""
+    now_ms = 1_700_000_000_000
+    exp_ms = now_ms + 600_000
+    empty_l = OrderBookLadder(asks=(), bids=())
+    empty_snap = LiveBookSnapshot(
+        venue=VenueKind.PMUS, market_id="cpc-btc-updown-15m-empty", event_id="btc-15m",
+        title="btc-15m", raw_ladder=empty_l, fee_adjusted_ladder=empty_l,
+        venue_ts_ms=now_ms, recv_ts_ms=now_ms, mono_ns=1, executable=True,
+    )
+    c_pmus = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-updown-15m-empty", event_id="btc-15m",
+        asset="BTC", horizon_tag="15m", strike=52_800.0, expiry_ms=exp_ms,
+        fee_coeff=Fraction(95, 1000), book=empty_snap,
+    )
+    c_kalshi = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXBTC15M-LIVE", event_id="KXBTC15M-EV",
+        asset="BTC", horizon_tag="15m", strike=52_800.0, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2,
+        book=_snap(VenueKind.KALSHI, "KXBTC15M-LIVE", "KXBTC15M-EV", bid=0.47, ask=0.49, exchange_index=2),
+    )
+    sigs = evaluate_fast_signals(
+        contracts=[c_pmus, c_kalshi],
+        live_spots={"BTC": 52_800.0},
+        live_vols={"BTC": 1.05},
+        fresh_spot_mono={"BTC": 100.0},
+        twap_1s_buffers={},
+        free_cash={VenueKind.PMUS: Fraction(145), VenueKind.KALSHI: Fraction(70)},
+        venue_equity={VenueKind.PMUS: Fraction(145), VenueKind.KALSHI: Fraction(132)},
+        kalshi_shard_cash={2: Fraction(70)},
+        positions={},
+        event_exposures={},
+        now_ms=now_ms,
+        now_mono=100.2,
+    )
+    pmus_mm = [s for s in sigs if s.venue is VenueKind.PMUS and s.pillar == "tier2_maker_mm"]
+    assert len(pmus_mm) == 1
+    assert pmus_mm[0].orders[0].limit_price == Fraction(41, 100)  # 0.48 - 0.07
+    assert pmus_mm[0].orders[1].limit_price == Fraction(55, 100)  # 0.48 + 0.07

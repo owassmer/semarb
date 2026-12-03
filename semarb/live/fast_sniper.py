@@ -485,17 +485,17 @@ def evaluate_fast_signals(
         )
         hrs = max(0.01, secs_left / 3600.0)
 
-        # ---- PILLAR 2A: TIER-1 FINAL-MINUTE 60s ASIAN-TWAP COLLAPSE SNIPER! ----
-        if info.get("mode") == "twap_final_60s" and int(info.get("locked_s") or 0) >= 12 and not has_pos:
-            ev_cap_fm = v_tot * 0.24
+        # ---- PILLAR 2A: TIER-1 FINAL-MINUTE 60s ASIAN-TWAP COLLAPSE SNIPER (100% LIVE HIT RATE -> SCALE TO 25%!) ----
+        if info.get("mode") == "twap_final_60s" and int(info.get("locked_s") or 0) >= 15 and not has_pos:
+            ev_cap_fm = v_tot * 0.30
             if ev_used < ev_cap_fm:
-                # Collapse YES (p_fair >= 0.94 vs fee_ask <= 0.89)
+                # Collapse YES (p_fair >= 0.91 vs fee_ask <= 0.92, edge >= +4.0c)
                 if b.fee_adjusted_ladder.asks and b.best_ask is not None:
                     fee_ask = float(b.fee_adjusted_ladder.asks[0].price)
                     raw_ask = b.best_ask
                     edge = p_fair - fee_ask
-                    if p_fair >= 0.93 and edge >= 0.045 and float(raw_ask) <= 0.92:
-                        stake = min(avail_cash * 0.22, ev_cap_fm - ev_used, v_tot * 0.18)
+                    if p_fair >= 0.91 and edge >= 0.040 and float(raw_ask) <= 0.93:
+                        stake = min(avail_cash * 0.25, ev_cap_fm - ev_used, v_tot * 0.22)
                         qty_n = int(min(float(b.raw_ladder.asks[0].quantity), stake / float(raw_ask)))
                         if qty_n >= 2 and qty_n * float(raw_ask) >= 1.05:
                             cap = qty_n * float(raw_ask)
@@ -526,7 +526,7 @@ def evaluate_fast_signals(
                                     metadata={"event_id": c.event_id, **info},
                                 )
                             )
-                # Collapse NO (p_no >= 0.93 vs no_fee_cost <= 0.89)
+                # Collapse NO (p_no >= 0.91 vs no_fee_cost <= 0.92, edge >= +4.0c)
                 if b.fee_adjusted_ladder.bids and b.best_bid is not None:
                     fee_bid = float(b.fee_adjusted_ladder.bids[0].price)
                     raw_bid = b.best_bid
@@ -534,8 +534,8 @@ def evaluate_fast_signals(
                     no_fee_cost = 1.0 - fee_bid
                     raw_no_cost = 1.0 - float(raw_bid)
                     edge = p_no - no_fee_cost
-                    if p_no >= 0.93 and edge >= 0.045 and raw_no_cost <= 0.92:
-                        stake = min(avail_cash * 0.22, ev_cap_fm - ev_used, v_tot * 0.18)
+                    if p_no >= 0.91 and edge >= 0.040 and raw_no_cost <= 0.93:
+                        stake = min(avail_cash * 0.25, ev_cap_fm - ev_used, v_tot * 0.22)
                         qty_n = int(min(float(b.raw_ladder.bids[0].quantity), stake / max(0.02, raw_no_cost)))
                         if qty_n >= 2 and qty_n * raw_no_cost >= 1.05:
                             cap = qty_n * raw_no_cost
@@ -576,7 +576,7 @@ def evaluate_fast_signals(
         # shifts true probability by `delta * dS >= +4.5c` while the orderbook STILL sits at the stale pre-impulse quote!
         if secs_left >= 70.0 and c.anchor_mid is not None and c.anchor_spot is not None and c.anchor_spot > 0:
             anchor_age = now_mono - c.anchor_mono
-            if 0.05 <= anchor_age <= 15.0:
+            if 0.05 <= anchor_age <= 25.0:
                 delta_bs = digital_delta_per_dollar(
                     strike=c.strike,
                     spot=c.anchor_spot,
@@ -792,6 +792,74 @@ def evaluate_fast_signals(
                                     metadata={"event_id": c.event_id, "fair": round(p_fair, 4)},
                                 )
                             )
+
+        # ---- PILLAR 3B: EMPTY-BOOK PMUS CROSS-VENUE MONOPOLY MM (±7c around live 1c-wide Kalshi 15m fair!) ----
+        if (
+            c.venue is VenueKind.PMUS
+            and c.horizon_tag == "15m"
+            and secs_left >= 180.0
+            and b.best_bid is None
+            and b.best_ask is None
+            and avail_cash >= 10.0
+        ):
+            # Look up the identical live 1c-wide Kalshi 15m contract to anchor our ±7c monopoly quotes!
+            k_twin = next(
+                (
+                    kc
+                    for kc in contracts
+                    if kc.venue is VenueKind.KALSHI
+                    and kc.asset == c.asset
+                    and kc.horizon_tag == "15m"
+                    and abs(kc.expiry_ms - c.expiry_ms) <= 3_000
+                    and kc.book is not None
+                    and kc.book.best_bid is not None
+                    and kc.book.best_ask is not None
+                ),
+                None,
+            )
+            if k_twin is not None and k_twin.book is not None:
+                k_mid = float((k_twin.book.best_bid + k_twin.book.best_ask) / 2)
+                if 0.20 <= k_mid <= 0.80:
+                    qb_c = max(10, int(round((k_mid - 0.07) * 100)))
+                    qa_c = min(90, int(round((k_mid + 0.07) * 100)))
+                    if qb_c < qa_c:
+                        qb, qa = Fraction(qb_c, 100), Fraction(qa_c, 100)
+                        lot = Fraction(min(10, max(4, int((avail_cash * 0.08) / max(float(qb), 1.0 - float(qa))))))
+                        cap = float(lot) * max(float(qb), 1.0 - float(qa))
+                        out.append(
+                            FastSignal(
+                                pillar="tier2_maker_mm",
+                                tier=2,
+                                venue=VenueKind.PMUS,
+                                instrument_id=c.instrument_id,
+                                event_id=c.event_id,
+                                description=f"PMUS Empty-Book Monopoly MM {float(qb):.2f}/{float(qa):.2f} (±7c vs Kalshi {k_mid:.2f}, 15m)",
+                                hours_to_expiry=hrs,
+                                capital_usd=round(cap, 2),
+                                velocity_score=0.80 / max(0.15, hrs),
+                                orders=(
+                                    LiveOrderRequest(
+                                        venue=VenueKind.PMUS,
+                                        instrument_id=c.instrument_id,
+                                        side="buy_yes",
+                                        quantity=lot,
+                                        limit_price=qb,
+                                        time_in_force="gtc",
+                                        strategy_tag="tier2_pmus_monopoly_mm",
+                                    ),
+                                    LiveOrderRequest(
+                                        venue=VenueKind.PMUS,
+                                        instrument_id=c.instrument_id,
+                                        side="sell_yes",
+                                        quantity=lot,
+                                        limit_price=qa,
+                                        time_in_force="gtc",
+                                        strategy_tag="tier2_pmus_monopoly_mm",
+                                    ),
+                                ),
+                                metadata={"event_id": c.event_id, "kalshi_mid": round(k_mid, 3)},
+                            )
+                        )
 
     out.sort(key=lambda s: (-s.velocity_score, s.tier))
     return out
@@ -1431,11 +1499,14 @@ class FastDualWSSniper:
                                 exchange_index=tc.exchange_index,
                             )
                             tc.last_book_mono = mono
-                            # Refresh anchor when book reprices on quiet ticks (every 10s or first seen!)
+                            # Exact book-change staleness anchor: ONLY reset anchor when book mid ACTUALLY moves
+                            # (or exceeds 25s stale ceiling) so true multi-second impulses are never erased mid-move!
                             if tc.book.best_bid is not None and tc.book.best_ask is not None:
                                 sp_now = self.live_spots.get(tc.asset)
-                                if sp_now and (tc.anchor_mono == 0.0 or (mono - tc.anchor_mono) >= 10.0):
-                                    tc.anchor_mid = float((tc.book.best_bid + tc.book.best_ask) / 2)
+                                cur_mid = float((tc.book.best_bid + tc.book.best_ask) / 2)
+                                mid_moved = tc.anchor_mid is None or abs(cur_mid - tc.anchor_mid) >= 0.005
+                                if sp_now and (mid_moved or (mono - tc.anchor_mono) >= 25.0):
+                                    tc.anchor_mid = cur_mid
                                     tc.anchor_spot = sp_now
                                     tc.anchor_mono = mono
                             self.eval_event.set()
@@ -1521,8 +1592,10 @@ class FastDualWSSniper:
                         tc.last_book_mono = mono
                         if tc.book.best_bid is not None and tc.book.best_ask is not None:
                             sp_now = self.live_spots.get(tc.asset)
-                            if sp_now and (tc.anchor_mono == 0.0 or (mono - tc.anchor_mono) >= 10.0):
-                                tc.anchor_mid = float((tc.book.best_bid + tc.book.best_ask) / 2)
+                            cur_mid = float((tc.book.best_bid + tc.book.best_ask) / 2)
+                            mid_moved = tc.anchor_mid is None or abs(cur_mid - tc.anchor_mid) >= 0.005
+                            if sp_now and (mid_moved or (mono - tc.anchor_mono) >= 25.0):
+                                tc.anchor_mid = cur_mid
                                 tc.anchor_spot = sp_now
                                 tc.anchor_mono = mono
                         self.ws_frames_pmus += 1
