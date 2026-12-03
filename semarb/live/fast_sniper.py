@@ -777,7 +777,7 @@ def detect_pmus_kalshi_anchored_mm(
         if float(kb.best_ask - kb.best_bid) > 0.03:
             continue
         p_k_mid = float((kb.best_bid + kb.best_ask) / 2)
-        if not (0.08 <= p_k_mid <= 0.92):
+        if not (0.02 <= p_k_mid <= 0.98):
             continue
 
         p_bid_c = int(round(float(pb.best_bid) * 100))
@@ -786,7 +786,7 @@ def detect_pmus_kalshi_anchored_mm(
         hrs = max(0.01, (pc.expiry_ms - now_ms) / 3_600_000.0)
         pos_q = float(positions.get((VenueKind.PMUS, pc.instrument_id), Fraction(0)))
 
-        # Mode B: 0%-Fee PMUS Inventory Profit-Taking Exit MM anchored to Kalshi live mid!
+        # Mode B (Wave 12/21): 0%-Fee PMUS Inventory Profit-Taking & Deep-Winner Cash-Recycle Exit MM (2c..98c)!
         if abs(pos_q) >= 1.0:
             pdet = pdetails.get((VenueKind.PMUS, pc.instrument_id))
             if pdet is None:
@@ -796,9 +796,14 @@ def detect_pmus_kalshi_anchored_mm(
             if pos_q > 0:
                 if (pc.instrument_id, "sell_yes") in active_sides:
                     continue
-                min_exit_c = max(p_bid_c + 1, int(round(entry_cost * 100)) + 3, k_mid_c + 2)
-                q_exit_c = max(min_exit_c, min(p_ask_c - 1, k_mid_c + 5))
-                if p_bid_c < q_exit_c <= 94 and tranche_q >= 1:
+                is_deep_win = p_k_mid >= 0.93 and entry_cost <= 0.90
+                min_exit_c = (
+                    max(p_bid_c + 1, 94, k_mid_c)
+                    if is_deep_win
+                    else max(p_bid_c + 1, int(round(entry_cost * 100)) + 3, k_mid_c + 2)
+                )
+                q_exit_c = max(min_exit_c, min(p_ask_c - 1, min(98, k_mid_c + (2 if is_deep_win else 5))))
+                if p_bid_c < q_exit_c <= 98 and tranche_q >= 1:
                     qx = Fraction(q_exit_c, 100)
                     signals.append(
                         FastSignal(
@@ -825,9 +830,14 @@ def detect_pmus_kalshi_anchored_mm(
                 if (pc.instrument_id, "buy_yes") in active_sides:
                     continue
                 entry_yes_c = int(round((1.0 - entry_cost) * 100))
-                max_exit_c = min(p_ask_c - 1, entry_yes_c - 3, k_mid_c - 2)
-                q_exit_c = min(max_exit_c, max(p_bid_c + 1, k_mid_c - 5))
-                if 5 <= q_exit_c < p_ask_c and tranche_q >= 1:
+                is_deep_win = p_k_mid <= 0.07 and entry_cost <= 0.90
+                max_exit_c = (
+                    min(p_ask_c - 1, 6, k_mid_c)
+                    if is_deep_win
+                    else min(p_ask_c - 1, entry_yes_c - 3, k_mid_c - 2)
+                )
+                q_exit_c = min(max_exit_c, max(p_bid_c + 1, max(2, k_mid_c - (2 if is_deep_win else 5))))
+                if 2 <= q_exit_c < p_ask_c and tranche_q >= 1:
                     qx = Fraction(q_exit_c, 100)
                     signals.append(
                         FastSignal(
@@ -852,7 +862,9 @@ def detect_pmus_kalshi_anchored_mm(
                     )
             continue
 
-        # Mode A: New 0%-Fee Kalshi-Anchored Cross-Venue Entry Quoting on PMUS!
+        # Mode A: New 0%-Fee Kalshi-Anchored Cross-Venue Entry Quoting on PMUS (strictly 0.08..0.92 interior!)
+        if not (0.08 <= p_k_mid <= 0.92):
+            continue
         if pmus_cash < 3.0:
             continue
         ev_used = float(event_exposures.get((VenueKind.PMUS, pc.event_id), Fraction(0)))
@@ -884,6 +896,9 @@ def detect_pmus_kalshi_anchored_mm(
         eff_mult = max(0.0, min(1.35, float(size_mult)))
         if eff_mult <= 0.01:
             continue
+        # Wave 21 Closed-Loop Scorecard Feedback: when PillarScorecard throttles size (<1.0), ALSO widen cushion +1c!
+        if eff_mult < 0.99 and not macro_shock:
+            min_edge_c += 1
         max_tranche_q = max(2, int(round(max_tranche_q * eff_mult)))
         cash_frac = cash_frac * eff_mult
         # Wave 16/17/18 Portfolio-Delta-Aware Guard + Gentle Avellaneda-Stoikov Skew (clamped ±2c) + Max 2/asset/side!
@@ -3441,91 +3456,103 @@ def evaluate_fast_signals(
         )
         hrs = max(0.01, secs_left / 3600.0)
 
-        # ---- PILLAR 2A: TIER-1 FINAL-MINUTE 60s ASIAN-TWAP COLLAPSE SNIPER (100% LIVE HIT RATE -> SCALE TO 25-36%!) ----
-        if info.get("mode") == "twap_final_60s" and int(info.get("locked_s") or 0) >= 15 and not has_pos:
+        # ---- PILLAR 2A (Wave 21 Multi-Strike Final-60s TWAP Turbo): 100% Live Hit Rate Asian-TWAP Collapse! ----
+        # Excludes PMUS `-updown-1h-` (single-timestamp BRTI, NOT 60s TWAP!).
+        # When >=98% mathematically locked with >=28s observed (`is_math_lock`), lifts per-event cap to 75% so ALL
+        # locked strikes across an 8-strike hourly ladder can be swept simultaneously in the final 32 seconds!
+        if (
+            info.get("mode") == "twap_final_60s"
+            and int(info.get("locked_s") or 0) >= 15
+            and not has_pos
+            and "-updown-1h-" not in c.instrument_id
+        ):
             is_1h_lock = (c.horizon_tag == "1h")
-            ev_cap_fm = v_tot * (0.36 if is_1h_lock else 0.30)
             locked_n = int(info.get("locked_s") or 0)
-            if ev_used < ev_cap_fm:
-                # Collapse YES (hourly multi-strike turbo: >=3.0c edge when p_fair>=0.94 & locked_s>=22, else >=4.0c!)
-                if b.fee_adjusted_ladder.asks and b.best_ask is not None:
-                    fee_ask = float(b.fee_adjusted_ladder.asks[0].price)
-                    raw_ask = b.best_ask
-                    edge = p_fair - fee_ask
-                    min_twap_edge = 0.030 if (is_1h_lock and p_fair >= 0.94 and locked_n >= 22) else 0.040
-                    if p_fair >= 0.91 and edge >= min_twap_edge and float(raw_ask) <= 0.94:
-                        stake = min(avail_cash * 0.25, ev_cap_fm - ev_used, v_tot * 0.22)
-                        qty_n = int(min(float(b.raw_ladder.asks[0].quantity), stake / float(raw_ask)))
-                        if qty_n >= 2 and qty_n * float(raw_ask) >= 1.05:
-                            cap = qty_n * float(raw_ask)
-                            vel = (qty_n * edge) / (max(0.1, cap) * hrs) + 1500.0
-                            out.append(
-                                FastSignal(
-                                    pillar="tier1_twap_60s",
-                                    tier=1,
-                                    venue=c.venue,
-                                    instrument_id=c.instrument_id,
-                                    event_id=c.event_id,
-                                    description=f"60s TWAP LOCK ({info['locked_s']}s locked, z={info['z']}): BUY YES@{float(raw_ask):.2f} vs fair {p_fair:.3f} (+{edge*100:.1f}c)",
-                                    hours_to_expiry=hrs,
-                                    capital_usd=round(cap, 2),
-                                    velocity_score=vel,
-                                    orders=(
-                                        LiveOrderRequest(
-                                            venue=c.venue,
-                                            instrument_id=c.instrument_id,
-                                            side="buy_yes",
-                                            quantity=Fraction(qty_n),
-                                            limit_price=min(Fraction(96, 100), raw_ask + Fraction(1, 100)),
-                                            time_in_force="ioc",
-                                            strategy_tag="tier1_twap_60s",
-                                            exchange_index=c.exchange_index,
-                                        ),
+            # Collapse YES
+            if b.fee_adjusted_ladder.asks and b.best_ask is not None:
+                fee_ask = float(b.fee_adjusted_ladder.asks[0].price)
+                raw_ask = b.best_ask
+                edge = p_fair - fee_ask
+                is_math_lock_y = p_fair >= 0.98 and locked_n >= 28
+                ev_cap_y = v_tot * (0.75 if is_math_lock_y else (0.36 if is_1h_lock else 0.30))
+                min_twap_edge = 0.020 if is_math_lock_y else (0.030 if (is_1h_lock and p_fair >= 0.94 and locked_n >= 22) else 0.040)
+                max_ask_y = 0.96 if is_math_lock_y else 0.94
+                if ev_used < ev_cap_y and p_fair >= 0.91 and edge >= min_twap_edge and float(raw_ask) <= max_ask_y:
+                    stake = min(avail_cash * (0.30 if is_math_lock_y else 0.25), ev_cap_y - ev_used, v_tot * 0.24)
+                    qty_n = int(min(float(b.raw_ladder.asks[0].quantity), stake / float(raw_ask)))
+                    if qty_n >= 2 and qty_n * float(raw_ask) >= 1.05:
+                        cap = qty_n * float(raw_ask)
+                        vel = (qty_n * edge) / (max(0.1, cap) * hrs) + (1800.0 if is_math_lock_y else 1500.0)
+                        out.append(
+                            FastSignal(
+                                pillar="tier1_twap_60s",
+                                tier=1,
+                                venue=c.venue,
+                                instrument_id=c.instrument_id,
+                                event_id=c.event_id,
+                                description=f"60s TWAP {'MATH-LOCK' if is_math_lock_y else 'LOCK'} ({info['locked_s']}s locked, z={info['z']}): BUY YES@{float(raw_ask):.2f} vs fair {p_fair:.3f} (+{edge*100:.1f}c)",
+                                hours_to_expiry=hrs,
+                                capital_usd=round(cap, 2),
+                                velocity_score=vel,
+                                orders=(
+                                    LiveOrderRequest(
+                                        venue=c.venue,
+                                        instrument_id=c.instrument_id,
+                                        side="buy_yes",
+                                        quantity=Fraction(qty_n),
+                                        limit_price=min(Fraction(97, 100), raw_ask + Fraction(1, 100)),
+                                        time_in_force="ioc",
+                                        strategy_tag="tier1_twap_60s",
+                                        exchange_index=c.exchange_index,
                                     ),
-                                    metadata={"event_id": c.event_id, **info},
-                                )
+                                ),
+                                metadata={"event_id": c.event_id, **info},
                             )
-                # Collapse NO (hourly multi-strike turbo: >=3.0c edge when p_no>=0.94 & locked_s>=22, else >=4.0c!)
-                if b.fee_adjusted_ladder.bids and b.best_bid is not None:
-                    fee_bid = float(b.fee_adjusted_ladder.bids[0].price)
-                    raw_bid = b.best_bid
-                    p_no = 1.0 - p_fair
-                    no_fee_cost = 1.0 - fee_bid
-                    raw_no_cost = 1.0 - float(raw_bid)
-                    edge = p_no - no_fee_cost
-                    min_twap_edge = 0.030 if (is_1h_lock and p_no >= 0.94 and locked_n >= 22) else 0.040
-                    if p_no >= 0.91 and edge >= min_twap_edge and raw_no_cost <= 0.94:
-                        stake = min(avail_cash * 0.25, ev_cap_fm - ev_used, v_tot * 0.22)
-                        qty_n = int(min(float(b.raw_ladder.bids[0].quantity), stake / max(0.02, raw_no_cost)))
-                        if qty_n >= 2 and qty_n * raw_no_cost >= 1.05:
-                            cap = qty_n * raw_no_cost
-                            vel = (qty_n * edge) / (max(0.1, cap) * hrs) + 1500.0
-                            out.append(
-                                FastSignal(
-                                    pillar="tier1_twap_60s",
-                                    tier=1,
-                                    venue=c.venue,
-                                    instrument_id=c.instrument_id,
-                                    event_id=c.event_id,
-                                    description=f"60s TWAP LOCK ({info['locked_s']}s locked, z={info['z']}): BUY NO@{raw_no_cost:.2f} vs fair {p_no:.3f} (+{edge*100:.1f}c)",
-                                    hours_to_expiry=hrs,
-                                    capital_usd=round(cap, 2),
-                                    velocity_score=vel,
-                                    orders=(
-                                        LiveOrderRequest(
-                                            venue=c.venue,
-                                            instrument_id=c.instrument_id,
-                                            side="sell_yes",
-                                            quantity=Fraction(qty_n),
-                                            limit_price=max(Fraction(4, 100), raw_bid - Fraction(1, 100)),
-                                            time_in_force="ioc",
-                                            strategy_tag="tier1_twap_60s",
-                                            exchange_index=c.exchange_index,
-                                        ),
+                        )
+            # Collapse NO
+            if b.fee_adjusted_ladder.bids and b.best_bid is not None:
+                fee_bid = float(b.fee_adjusted_ladder.bids[0].price)
+                raw_bid = b.best_bid
+                p_no = 1.0 - p_fair
+                no_fee_cost = 1.0 - fee_bid
+                raw_no_cost = 1.0 - float(raw_bid)
+                edge = p_no - no_fee_cost
+                is_math_lock_n = p_no >= 0.98 and locked_n >= 28
+                ev_cap_n = v_tot * (0.75 if is_math_lock_n else (0.36 if is_1h_lock else 0.30))
+                min_twap_edge = 0.020 if is_math_lock_n else (0.030 if (is_1h_lock and p_no >= 0.94 and locked_n >= 22) else 0.040)
+                max_no_c = 0.96 if is_math_lock_n else 0.94
+                if ev_used < ev_cap_n and p_no >= 0.91 and edge >= min_twap_edge and raw_no_cost <= max_no_c:
+                    stake = min(avail_cash * (0.30 if is_math_lock_n else 0.25), ev_cap_n - ev_used, v_tot * 0.24)
+                    qty_n = int(min(float(b.raw_ladder.bids[0].quantity), stake / max(0.02, raw_no_cost)))
+                    if qty_n >= 2 and qty_n * raw_no_cost >= 1.05:
+                        cap = qty_n * raw_no_cost
+                        vel = (qty_n * edge) / (max(0.1, cap) * hrs) + (1800.0 if is_math_lock_n else 1500.0)
+                        out.append(
+                            FastSignal(
+                                pillar="tier1_twap_60s",
+                                tier=1,
+                                venue=c.venue,
+                                instrument_id=c.instrument_id,
+                                event_id=c.event_id,
+                                description=f"60s TWAP {'MATH-LOCK' if is_math_lock_n else 'LOCK'} ({info['locked_s']}s locked, z={info['z']}): BUY NO@{raw_no_cost:.2f} vs fair {p_no:.3f} (+{edge*100:.1f}c)",
+                                hours_to_expiry=hrs,
+                                capital_usd=round(cap, 2),
+                                velocity_score=vel,
+                                orders=(
+                                    LiveOrderRequest(
+                                        venue=c.venue,
+                                        instrument_id=c.instrument_id,
+                                        side="sell_yes",
+                                        quantity=Fraction(qty_n),
+                                        limit_price=max(Fraction(3, 100), raw_bid - Fraction(1, 100)),
+                                        time_in_force="ioc",
+                                        strategy_tag="tier1_twap_60s",
+                                        exchange_index=c.exchange_index,
                                     ),
-                                    metadata={"event_id": c.event_id, **info},
-                                )
+                                ),
+                                metadata={"event_id": c.event_id, **info},
                             )
+                        )
 
         if has_pos or ev_used >= v_tot * 0.18:
             continue

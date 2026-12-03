@@ -1857,6 +1857,96 @@ def test_wave20_pillar_scorecard_circuit_breaker_and_calm_cushion() -> None:
     assert s_paused == []
 
 
+def test_wave21_twap_multistrike_turbo_deep_winner_recycle_and_scorecard_cushion() -> None:
+    """Verify Wave 21 Vector-1:
+    1. Multi-strike final-60s TWAP MATH-LOCK (>=98% locked, >=28s observed) lifts event cap to 75% & excludes updown-1h!
+    2. Deep-winner 0%-fee cash-recycle exit MM fires on 95-98c ITM longs & 2-5c OTM shorts (previously blocked by 0.08..0.92 gate!).
+    3. Closed-loop PillarScorecard feedback automatically widens cushion +1c when size_mult < 1.0!
+    """
+    from semarb.live.executors import PositionDetail
+    from semarb.live.fast_sniper import detect_pmus_kalshi_anchored_mm, evaluate_fast_signals
+
+    now_ms = 1_700_000_000_000
+    exp_twap = now_ms + 25_000  # 25s left -> 35s observed inside final 60s!
+    exp_1h = now_ms + 900_000
+
+    # 1. Final-60s TWAP MATH-LOCK fires even when event already has 45% exposure (up to 75% cap), & skips updown-1h!
+    twap_buf = deque((exp_twap - 60_000 + i * 1000, 51_900.0) for i in range(36))
+    c_ab = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-above-hr-51500", event_id="btc-hr",
+        asset="BTC", horizon_tag="1h", strike=51_500.0, expiry_ms=exp_twap,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-btc-above-hr-51500", "btc-hr", bid=0.92, ask=0.95),
+    )
+    c_ud = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-updown-1h-1300z", event_id="btc-ud",
+        asset="BTC", horizon_tag="1h", strike=51_500.0, expiry_ms=exp_twap,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-btc-updown-1h-1300z", "btc-ud", bid=0.92, ask=0.95),
+    )
+    tw_sigs = evaluate_fast_signals(
+        contracts=[c_ab, c_ud],
+        live_spots={"BTC": 51_900.0}, live_vols={"BTC": 1.20}, fresh_spot_mono={"BTC": 100.0},
+        twap_1s_buffers={"BTC": twap_buf},
+        free_cash={VenueKind.PMUS: Fraction(100)}, venue_equity={VenueKind.PMUS: Fraction(200)},
+        kalshi_shard_cash={}, positions={},
+        event_exposures={(VenueKind.PMUS, "btc-hr"): Fraction(90)},  # 45% event exposure!
+        now_ms=now_ms, now_mono=100.0,
+    )
+    tw_ids = [s.instrument_id for s in tw_sigs if s.pillar == "tier1_twap_60s"]
+    assert "cpc-btc-above-hr-51500" in tw_ids
+    assert "cpc-btc-updown-1h-1300z" not in tw_ids
+
+    # 2. Deep-winner 0%-fee cash-recycle exit MM on p_k_mid = 0.96 long (cost 0.55) -> offers 96-98c!
+    p_win = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpceth-1515", event_id="eth-hr",
+        asset="ETH", horizon_tag="1h", strike=1515.0, expiry_ms=exp_1h,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpceth-1515", "eth-hr", bid=0.94, ask=0.99),
+    )
+    k_win = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETHD-1515", event_id="KXETHD",
+        asset="ETH", horizon_tag="1h", strike=1515.0, expiry_ms=exp_1h,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXETHD-1515", "KXETHD", bid=0.95, ask=0.97, exchange_index=2),
+    )
+    pdet = PositionDetail(
+        venue=VenueKind.PMUS, instrument_id="cpceth-1515", event_id="eth-hr",
+        net_qty=Fraction(20), avg_entry_price=Fraction(55, 100), m2m_value_usd=Fraction(19), exchange_index=0,
+    )
+    ex_deep = detect_pmus_kalshi_anchored_mm(
+        [p_win, k_win],
+        free_cash={VenueKind.PMUS: Fraction(100)}, venue_equity={VenueKind.PMUS: Fraction(200)},
+        positions={(VenueKind.PMUS, "cpceth-1515"): Fraction(20)},
+        position_details={(VenueKind.PMUS, "cpceth-1515"): pdet},
+        event_exposures={}, now_ms=now_ms,
+    )
+    assert len(ex_deep) == 1 and ex_deep[0].pillar == "tier0_pmus_kalshi_exit_mm"
+    assert Fraction(95, 100) <= ex_deep[0].orders[0].limit_price <= Fraction(98, 100)
+
+    # 3. Closed-loop PillarScorecard feedback: size_mult=0.70 widens calm-vol cushion from 3c -> 4c (46c / 54c)!
+    p_fb = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpceth-1525", event_id="eth-hr",
+        asset="ETH", horizon_tag="1h", strike=1525.0, expiry_ms=exp_1h,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpceth-1525", "eth-hr", bid=0.35, ask=0.65),
+    )
+    k_fb = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETHD-1525", event_id="KXETHD",
+        asset="ETH", horizon_tag="1h", strike=1525.0, expiry_ms=exp_1h,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXETHD-1525", "KXETHD", bid=0.49, ask=0.51, exchange_index=2),
+    )
+    s_fb = detect_pmus_kalshi_anchored_mm(
+        [p_fb, k_fb],
+        free_cash={VenueKind.PMUS: Fraction(100)}, venue_equity={VenueKind.PMUS: Fraction(200)},
+        positions={}, event_exposures={}, now_ms=now_ms, live_vols={"ETH": 1.05}, size_mult=0.70,
+    )
+    fb_px = {o.side: o.limit_price for o in s_fb[0].orders}
+    assert fb_px["buy_yes"] == Fraction(46, 100) and fb_px["sell_yes"] == Fraction(54, 100)
+
+
+
 
 
 
