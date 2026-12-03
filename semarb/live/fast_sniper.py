@@ -1054,8 +1054,24 @@ class FastDualWSSniper:
         self.events_file = self.hist_file.parent / "order_events.jsonl"
 
         self.creds = load_credentials(execution_mode=self.mode)
+        # Read last known live balances from disk so a transient venue 503 at boot NEVER fakes a -$45 drop!
+        prev_state_bals: dict[VenueKind, Fraction] = {
+            VenueKind.PMUS: Fraction(100),
+            VenueKind.KALSHI: Fraction(100),
+            VenueKind.PERP: Fraction(20),
+        }
+        try:
+            prev_path = self.dash_dir / "live_trading_state.json"
+            if prev_path.exists():
+                prev_raw = json.loads(prev_path.read_text(encoding="utf-8")).get("live_balances_usd") or {}
+                for vk in (VenueKind.PMUS, VenueKind.KALSHI, VenueKind.PERP):
+                    pv = prev_raw.get(vk.value)
+                    if isinstance(pv, (int, float)) and pv > 0:
+                        prev_state_bals[vk] = Fraction(str(round(float(pv), 4)))
+        except Exception:
+            pass
         self.risk = LiveRiskController(
-            starting_equity_by_venue={VenueKind.PMUS: Fraction(100), VenueKind.KALSHI: Fraction(100), VenueKind.PERP: Fraction(20)},
+            starting_equity_by_venue=prev_state_bals,
             reserve_floor_fraction=self.params.reserve_floor_fraction,
             max_single_trade_fraction=Fraction(24, 100),
             min_order_notional_usd=Fraction(1),
@@ -1098,6 +1114,8 @@ class FastDualWSSniper:
         self.exec_lock = asyncio.Lock()
         self.in_flight_until: dict[tuple[VenueKind, str], float] = {}
         self.error_cooldown_until: dict[tuple[VenueKind, str], float] = {}
+        # Global correlated-crypto impulse cooldown: NEVER stack 5 simultaneous BUY NO bets across BTC/ETH/SOL/XRP/DOGE on one tick!
+        self.correlated_impulse_until: dict[str, float] = {}
         self.ws_ticks_cfb = 0
         self.ws_frames_pmus = 0
         self.ws_frames_kalshi = 0
@@ -1666,8 +1684,13 @@ class FastDualWSSniper:
                         continue
                     if self.error_cooldown_until.get(key, 0.0) > now_mono:
                         continue
+                    # Correlated-crypto guard: allow AT MOST ONE directional 5Hz impulse entry per direction ("up"/"down") every 90s across ALL 5 correlated cryptos!
+                    if sig.pillar == "tier2_5hz_snipe":
+                        imp_dir = "up" if sig.orders[0].side == "buy_yes" else "down"
+                        if self.correlated_impulse_until.get(imp_dir, 0.0) > now_mono:
+                            continue
                     # High-frequency cooldowns on pure structural/latency alpha (spam-ready!):
-                    # Tier-1 X-Arb: 8s | Tier-1 60s TWAP: 12s | Tier-0 Profit Exits: 15s | True 5Hz Impulse: 20s | Maker MM: 45s
+                    # Tier-1 X-Arb: 8s | Tier-1 60s TWAP: 12s | Tier-0 Profit Exits: 15s | True 5Hz Impulse: 45s (90s correlated) | Maker MM: 45s
                     if sig.pillar == "tier1_xvenue_arb":
                         self.in_flight_until[key] = now_mono + 8.0
                     elif sig.pillar == "tier1_twap_60s":
@@ -1675,7 +1698,9 @@ class FastDualWSSniper:
                     elif sig.tier == 0:
                         self.in_flight_until[key] = now_mono + 15.0
                     elif sig.pillar == "tier2_5hz_snipe":
-                        self.in_flight_until[key] = now_mono + 20.0
+                        self.in_flight_until[key] = now_mono + 45.0
+                        imp_dir = "up" if sig.orders[0].side == "buy_yes" else "down"
+                        self.correlated_impulse_until[imp_dir] = now_mono + 90.0
                     else:
                         self.in_flight_until[key] = now_mono + 45.0
 
