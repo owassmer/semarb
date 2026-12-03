@@ -75,9 +75,73 @@ from semarb.live.options_feed import CrossAssetMarketDataFeed
 from semarb.live.unified_engine import PROFILE_CONFIGS, RiskProfile, kelly_binary_stake_usd
 
 
-INDEX_TO_ASSET = {"BRTI": "BTC", "ETHUSD_RTI": "ETH", "SOLUSD_RTI": "SOL"}
+INDEX_TO_ASSET = {
+    "BRTI": "BTC",
+    "ETHUSD_RTI": "ETH",
+    "SOLUSD_RTI": "SOL",
+    "XRPUSD_RTI": "XRP",
+    "DOGEUSD_RTI": "DOGE",
+}
 ASSET_TO_INDEX = {v: k for k, v in INDEX_TO_ASSET.items()}
+ALT_BTC_BETAS = {"ETH": 1.05, "SOL": 1.15, "XRP": 1.15, "DOGE": 1.25}
 SECONDS_PER_YEAR = 365.0 * 86400.0
+
+
+def compute_cross_asset_lead_lag_spot(
+    asset: str,
+    spot: float,
+    impulse_buffers: dict[str, deque[tuple[float, float]]] | None,
+    *,
+    now_mono: float,
+    lookback_sec: float = 4.0,
+) -> float:
+    """Apply conservative BTC->Alt 5Hz lead-lag spot projection when BTC fires a >=12bp 4s impulse."""
+    if not impulse_buffers or asset not in ALT_BTC_BETAS or spot <= 0:
+        return spot
+    btc_buf = impulse_buffers.get("BTC")
+    alt_buf = impulse_buffers.get(asset)
+    if not btc_buf or not alt_buf:
+        return spot
+    cutoff = now_mono - lookback_sec
+    btc_ref = next((px for ts, px in btc_buf if ts >= cutoff), None)
+    alt_ref = next((px for ts, px in alt_buf if ts >= cutoff), None)
+    if not btc_ref or not alt_ref or btc_ref <= 0 or alt_ref <= 0:
+        return spot
+    btc_now = btc_buf[-1][1]
+    btc_ret = (btc_now - btc_ref) / btc_ref
+    if abs(btc_ret) < 0.0012:  # Trigger only on sharp >=12bp 4-second BTC impulses!
+        return spot
+    alt_ret = (spot - alt_ref) / alt_ref
+    residual = ALT_BTC_BETAS[asset] * btc_ret - alt_ret
+    # Only project when the alt is genuinely lagging in the SAME direction as BTC!
+    if residual * btc_ret <= 0:
+        return spot
+    adj = max(-0.0030, min(0.0030, 0.45 * residual))
+    return spot * (1.0 + adj)
+
+
+def _extract_filled_qty(venue: VenueKind, body: dict[str, Any], requested_qty: Fraction) -> Fraction:
+    """Parse exact filled contract count from Kalshi V2 / PMUS IOC response for fill-matched legging."""
+    if not isinstance(body, dict):
+        return requested_qty
+    if venue is VenueKind.KALSHI:
+        fc = _frac(body.get("fill_count"))
+        if fc is None:
+            fc = _frac((body.get("order") or {}).get("fill_count"))
+        if fc is not None:
+            return max(Fraction(0), fc)
+    else:
+        for k in ("cumQuantity", "filledQty", "filledQuantity", "executedQuantity"):
+            val = _frac(body.get(k))
+            if val is not None:
+                return max(Fraction(0), val)
+        ord_sub = body.get("order")
+        if isinstance(ord_sub, dict):
+            for k in ("cumQuantity", "filledQty", "filledQuantity"):
+                val = _frac(ord_sub.get(k))
+                if val is not None:
+                    return max(Fraction(0), val)
+    return requested_qty
 
 
 def _norm_cdf(x: float) -> float:
@@ -325,6 +389,7 @@ def evaluate_fast_signals(
     live_vols: dict[str, float],
     fresh_spot_mono: dict[str, float],
     twap_1s_buffers: dict[str, deque[tuple[int, float]]],
+    impulse_buffers: dict[str, deque[tuple[float, float]]] | None = None,
     free_cash: dict[VenueKind, Fraction],
     venue_equity: dict[VenueKind, Fraction],
     kalshi_shard_cash: dict[int, Fraction],
@@ -338,7 +403,7 @@ def evaluate_fast_signals(
     """Pure sub-millisecond in-memory hot evaluator across ALL 4 high-velocity pillars."""
     out: list[FastSignal] = []
 
-    # 1. Tier-1 Exact Cross-Venue Arbitrage (PMUS 15M/1h <-> Kalshi 15M/1h!)
+    # 1. Tier-1 Exact Cross-Venue Arbitrage (PMUS 15M/1h <-> Kalshi 15M/1h across BTC/ETH/SOL/XRP!)
     kalshi_s2 = kalshi_shard_cash.get(2, free_cash.get(VenueKind.KALSHI, Fraction(0)))
     x_free = {VenueKind.PMUS: free_cash.get(VenueKind.PMUS, Fraction(0)), VenueKind.KALSHI: kalshi_s2}
     out.extend(detect_cross_venue_exact_arb(contracts, free_cash=x_free, now_ms=now_ms))
@@ -351,10 +416,16 @@ def evaluate_fast_signals(
         secs_left = (c.expiry_ms - now_ms) / 1000.0
         if secs_left < 4.0 or secs_left > 5400.0:
             continue
-        spot = live_spots.get(c.asset)
+        raw_spot = live_spots.get(c.asset)
         vol = live_vols.get(c.asset)
-        if not spot or not vol:
+        if not raw_spot or not vol:
             continue
+        # Apply BTC->Alt 5Hz lead-lag projection outside the final 60s TWAP lock window!
+        spot = (
+            compute_cross_asset_lead_lag_spot(c.asset, raw_spot, impulse_buffers, now_mono=now_mono)
+            if (secs_left > 60.0 and c.horizon_tag in ("5m", "15m"))
+            else raw_spot
+        )
         # Require live 5Hz spot tick within last 6 seconds for 5m/15m trading!
         spot_age = now_mono - fresh_spot_mono.get(c.asset, 0.0)
         if c.horizon_tag in ("5m", "15m") and spot_age > 6.0:
@@ -908,15 +979,17 @@ class FastDualWSSniper:
         self.event_exposures: dict[tuple[VenueKind, str], Fraction] = {}
         self.open_orders: dict[VenueKind, list[dict[str, Any]]] = {VenueKind.PMUS: [], VenueKind.KALSHI: []}
         self.contracts: dict[tuple[VenueKind, str], TrackedContract] = {}
-        self.live_spots: dict[str, float] = {"BTC": 53_500.0, "ETH": 1_530.0, "SOL": 65.3}
-        self.live_vols: dict[str, float] = {"BTC": 1.50, "ETH": 1.35, "SOL": 1.40}
+        self.live_spots: dict[str, float] = {"BTC": 52_800.0, "ETH": 1_520.0, "SOL": 64.5, "XRP": 0.88, "DOGE": 0.054}
+        self.live_vols: dict[str, float] = {"BTC": 1.50, "ETH": 1.35, "SOL": 1.40, "XRP": 1.55, "DOGE": 1.65}
         self.fresh_spot_mono: dict[str, float] = {}
         self.twap_1s_buffers: dict[str, deque[tuple[int, float]]] = {
-            "BTC": deque(maxlen=180),
-            "ETH": deque(maxlen=180),
-            "SOL": deque(maxlen=180),
+            sym: deque(maxlen=180) for sym in ("BTC", "ETH", "SOL", "XRP", "DOGE")
+        }
+        self.impulse_buffers: dict[str, deque[tuple[float, float]]] = {
+            sym: deque(maxlen=60) for sym in ("BTC", "ETH", "SOL", "XRP", "DOGE")
         }
         self._last_1s_sec: dict[str, int] = {}
+        self._equity_open_rebalanced = False
 
         # Execution locks & telemetry
         self.eval_event = asyncio.Event()
@@ -945,11 +1018,12 @@ class FastDualWSSniper:
         now_ms = _now_ms()
         found: dict[tuple[VenueKind, str], TrackedContract] = {}
 
-        # 1. Polymarket US: 5m, 15m, 1h UpDown across BTC, ETH, SOL (9 core high-turnover markets!)
+        # 1. Polymarket US: 5m, 15m, 1h UpDown across BTC, ETH, SOL, XRP (high-turnover markets!)
         for sym, queries in (
             ("BTC", (("btc-updown-5m", "5m"), ("btc-updown-15m", "15m"), ("btc-updown-1h", "1h"))),
             ("ETH", (("eth-updown-5m", "5m"), ("eth-updown-15m", "15m"), ("eth-updown-1h", "1h"))),
             ("SOL", (("sol-updown-5m", "5m"), ("sol-updown-15m", "15m"), ("sol-updown-1h", "1h"))),
+            ("XRP", (("xrp-updown-5m", "5m"), ("xrp-updown-15m", "15m"))),
         ):
             for q, htag in queries:
                 try:
@@ -993,8 +1067,13 @@ class FastDualWSSniper:
                 except Exception:
                     continue
 
-        # 1B. Polymarket US: ATM hourly BTC & ETH `above-hr` contracts (unlocks PMUS <-> Kalshi KXBTCD/KXETHD hourly cross-arb & passive maker!)
-        for sym, q_above in (("BTC", "Bitcoin price"), ("ETH", "Ethereum price")):
+        # 1B. Polymarket US: ATM hourly BTC, ETH, SOL, XRP `above-hr` contracts (unlocks 4-asset hourly PMUS<->Kalshi cross-arb!)
+        for sym, q_above in (
+            ("BTC", "btc-above-hr"),
+            ("ETH", "eth-above-hr"),
+            ("SOL", "sol-above-hr"),
+            ("XRP", "xrp-above-hr"),
+        ):
             try:
                 spot = self.live_spots.get(sym, 0.0)
                 if spot <= 0:
@@ -1047,15 +1126,18 @@ class FastDualWSSniper:
             except Exception:
                 continue
 
-        # 2. Kalshi: KXBTC15M, KXETH15M, KXSOL15M (exact 15m cross-arb pairs!) + ATM hourly KXBTCD/KXETHD/KXSOLD!
+        # 2. Kalshi Shard 2: 5-Asset 15m (exact cross-arb pairs!) + ATM hourly (KXBTCD/KXETHD/KXSOLD/KXXRPD)!
         k_meta_to_seed: dict[str, dict[str, Any]] = {}
         for sym, series, htag, max_atm in (
             ("BTC", "KXBTC15M", "15m", 1),
             ("ETH", "KXETH15M", "15m", 1),
             ("SOL", "KXSOL15M", "15m", 1),
-            ("BTC", "KXBTCD", "1h", 4),
-            ("ETH", "KXETHD", "1h", 4),
-            ("SOL", "KXSOLD", "1h", 4),
+            ("XRP", "KXXRP15M", "15m", 1),
+            ("DOGE", "KXDOGE15M", "15m", 1),
+            ("BTC", "KXBTCD", "1h", 3),
+            ("ETH", "KXETHD", "1h", 3),
+            ("SOL", "KXSOLD", "1h", 3),
+            ("XRP", "KXXRPD", "1h", 2),
         ):
             try:
                 evs = self.kalshi.fetch_series_events(series, limit=1)
@@ -1178,7 +1260,10 @@ class FastDualWSSniper:
                         json.dumps({
                             "id": msg_id,
                             "cmd": "subscribe",
-                            "params": {"channels": ["cfbenchmarks_value_5hz"], "index_ids": ["BRTI", "ETHUSD_RTI", "SOLUSD_RTI"]},
+                            "params": {
+                                "channels": ["cfbenchmarks_value_5hz"],
+                                "index_ids": ["BRTI", "ETHUSD_RTI", "SOLUSD_RTI", "XRPUSD_RTI", "DOGEUSD_RTI"],
+                            },
                         })
                     )
                     msg_id += 1
@@ -1224,6 +1309,7 @@ class FastDualWSSniper:
                                 self.live_spots[sym] = fv
                                 self.fresh_spot_mono[sym] = mono
                                 self.ws_ticks_cfb += 1
+                                self.impulse_buffers[sym].append((mono, fv))
                                 # Record 1 sample per whole UTC second for exact 60s TWAP lock-in!
                                 ts_ms = _parse_iso_ms(body.get("source_ts_ms") or body.get("ts") or body.get("timestamp")) or recv_ms
                                 sec_bucket = ts_ms // 1000
@@ -1410,6 +1496,7 @@ class FastDualWSSniper:
                 live_vols=self.live_vols,
                 fresh_spot_mono=self.fresh_spot_mono,
                 twap_1s_buffers=self.twap_1s_buffers,
+                impulse_buffers=self.impulse_buffers,
                 free_cash=self.router.free_cash_by_venue or self.bals,
                 venue_equity=self.bals,
                 kalshi_shard_cash=self.router.kalshi_shard_balances,
@@ -1445,7 +1532,32 @@ class FastDualWSSniper:
                         self.in_flight_until[key] = now_mono + (45.0 if sig.pillar == "tier2_maker_mm" else 180.0)
 
                     any_ok = False
-                    for oreq in sig.orders:
+                    # Exact Fill-Matched Sequential Cross-Venue Legging for 2-leg `tier1_xvenue_arb`!
+                    leg1_filled_qty: Fraction | None = None
+                    is_xarb = sig.pillar == "tier1_xvenue_arb" and len(sig.orders) == 2
+                    for leg_idx, oreq in enumerate(sig.orders):
+                        if is_xarb and leg_idx == 1:
+                            if leg1_filled_qty is None or leg1_filled_qty < 1:
+                                break  # Leg 1 did not fill -> skip Leg 2 cleanly (zero unhedged skew!)
+                            # Resize Leg 2 to exact Leg-1 filled qty & add +1c tolerance when net_edge >= 2.0c!
+                            adj_px = oreq.limit_price
+                            if float((sig.metadata or {}).get("net_edge") or 0.0) >= 0.02:
+                                if oreq.side == "buy_yes":
+                                    adj_px = min(Fraction(98, 100), oreq.limit_price + Fraction(1, 100))
+                                elif oreq.side == "sell_yes":
+                                    adj_px = max(Fraction(2, 100), oreq.limit_price - Fraction(1, 100))
+                            oreq = LiveOrderRequest(
+                                venue=oreq.venue,
+                                instrument_id=oreq.instrument_id,
+                                side=oreq.side,
+                                quantity=leg1_filled_qty,
+                                limit_price=adj_px,
+                                time_in_force=oreq.time_in_force,
+                                post_only=oreq.post_only,
+                                strategy_tag=oreq.strategy_tag,
+                                exchange_index=oreq.exchange_index,
+                                reduce_only=oreq.reduce_only,
+                            )
                         try:
                             res = await asyncio.to_thread(
                                 self.router.submit_order,
@@ -1478,6 +1590,8 @@ class FastDualWSSniper:
                         if res.accepted:
                             any_ok = True
                             self.orders_accepted += 1
+                            if is_xarb and leg_idx == 0:
+                                leg1_filled_qty = _extract_filled_qty(oreq.venue, res.response_body, oreq.quantity)
                             if sig.tier == 0:
                                 # Optimistically reduce tracked position immediately until next 10s sync!
                                 self.position_details.pop((oreq.venue, oreq.instrument_id), None)
@@ -1547,9 +1661,9 @@ class FastDualWSSniper:
                 self.stop_flag = True
                 break
 
-            # 2. Refresh 60s realized vol every 150 seconds!
-            if now_mono - last_vol_ts >= 150.0:
-                for sym, cid in (("BTC", "BRTI"), ("ETH", "ETHUSD_RTI"), ("SOL", "SOLUSD_RTI")):
+            # 2. Refresh 60s realized vol every 180 seconds across all 5 crypto assets!
+            if now_mono - last_vol_ts >= 180.0:
+                for sym, cid in (("BTC", "BRTI"), ("ETH", "ETHUSD_RTI"), ("SOL", "SOLUSD_RTI"), ("XRP", "XRPUSD_RTI"), ("DOGE", "DOGEUSD_RTI")):
                     try:
                         v, px = await asyncio.to_thread(compute_blended_cfb_vol, self.kalshi, cid, fallback_sigma=self.live_vols[sym])
                         self.live_vols[sym] = v
@@ -1557,11 +1671,39 @@ class FastDualWSSniper:
                             self.live_spots[sym] = px
                     except Exception:
                         pass
-                    await asyncio.sleep(0.30)
+                    await asyncio.sleep(0.35)
                 last_vol_ts = now_mono
 
-            # 3. Refresh active 5m/15m/1h contracts every 45 seconds (catches every 5m & 15m rollover promptly!)
-            if now_mono - last_disc_ts >= 45.0 or not self.contracts:
+            # 2B. Auto-rebalance 30% of Kalshi Shard 2 cash -> Shard 0 at 14:20 UTC (9:20 AM EST) ahead of US Equity open!
+            now_utc_dt = datetime.now(timezone.utc)
+            utc_hr_now = now_utc_dt.hour + now_utc_dt.minute / 60.0
+            if (
+                not self._equity_open_rebalanced
+                and self.router.is_live_armed
+                and 14.33 <= utc_hr_now <= 15.0
+            ):
+                s2_cash = float(self.router.kalshi_shard_balances.get(2, Fraction(0)))
+                s0_cash = float(self.router.kalshi_shard_balances.get(0, Fraction(0)))
+                if s2_cash >= 40.0 and s0_cash < 25.0:
+                    move_amt = round(min(40.0, s2_cash * 0.30), 2)
+                    try:
+                        async with self.exec_lock:
+                            await asyncio.to_thread(
+                                self.router.transfer_kalshi_shard,
+                                move_amt,
+                                source_shard=2,
+                                destination_shard=0,
+                                dry_run=False,
+                            )
+                        self._equity_open_rebalanced = True
+                        print(f"[bg_sync] Auto-rebalanced ${move_amt:.2f} Kalshi Shard 2 -> Shard 0 for US equity open!", flush=True)
+                    except Exception as exc:
+                        print(f"[bg_sync] shard rebalance err: {exc}", flush=True)
+
+            # 3. Instant boundary rollover rediscovery (within 5s of ANY contract expiring!) OR every 40s!
+            now_ms_bg = _now_ms()
+            has_expired_contract = any(c.expiry_ms <= now_ms_bg for c in self.contracts.values())
+            if has_expired_contract or (now_mono - last_disc_ts >= 40.0) or not self.contracts:
                 try:
                     self.contracts = await asyncio.to_thread(self._discover_contracts_sync)
                     self.eval_event.set()
@@ -1750,8 +1892,8 @@ class FastDualWSSniper:
                 sc = Fraction(str(round(self.baseline_total, 4))) / sum(start_bals.values(), Fraction(0))
                 self.risk.starting_equity_by_venue = {k: v * sc for k, v in start_bals.items()}
 
-            # Seed initial vols & spots & active contracts
-            for sym, cid in (("BTC", "BRTI"), ("ETH", "ETHUSD_RTI"), ("SOL", "SOLUSD_RTI")):
+            # Seed initial vols & spots across ALL 5 crypto assets (BTC, ETH, SOL, XRP, DOGE)!
+            for sym, cid in (("BTC", "BRTI"), ("ETH", "ETHUSD_RTI"), ("SOL", "SOLUSD_RTI"), ("XRP", "XRPUSD_RTI"), ("DOGE", "DOGEUSD_RTI")):
                 try:
                     v, px = await asyncio.to_thread(compute_blended_cfb_vol, self.kalshi, cid, fallback_sigma=self.live_vols[sym])
                     self.live_vols[sym] = v
@@ -1759,7 +1901,7 @@ class FastDualWSSniper:
                         self.live_spots[sym] = px
                 except Exception:
                     pass
-                await asyncio.sleep(0.25)
+                await asyncio.sleep(0.30)
 
             # Seed initial positions BEFORE discovering contracts so ALL held positions are pinned on WS!
             self.positions = await asyncio.to_thread(self.sync_router.fetch_positions)

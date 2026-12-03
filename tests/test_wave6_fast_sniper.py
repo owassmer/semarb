@@ -296,3 +296,22 @@ def test_dynamic_alpha_exits_edge_flip_kelly_harvest_and_recycle() -> None:
         now_ms=now_ms,
     )
     assert len(ex3) == 1 and ex3[0].pillar == "exit_kelly_harvest" and ex3[0].orders[0].quantity >= Fraction(50)
+
+
+def test_cross_asset_btc_lead_lag_and_fill_qty_extraction() -> None:
+    """BTC 5Hz impulse projects lagging alt spot; Kalshi/PMUS fill_count parser prevents Leg-2 skew."""
+    from semarb.live.fast_sniper import _extract_filled_qty, compute_cross_asset_lead_lag_spot
+
+    bufs = {
+        "BTC": deque([(97.0, 52_800.0), (100.0, 52_960.0)]),  # +30.3 bps 3s BTC jump!
+        "XRP": deque([(97.0, 0.8770), (100.0, 0.8770)]),     # XRP hasn't reacted yet!
+    }
+    proj = compute_cross_asset_lead_lag_spot("XRP", 0.8770, bufs, now_mono=100.0)
+    assert proj > 0.8770 * 1.0010  # Conservative forward projection on lagging XRP!
+    # BTC itself is untouched
+    assert compute_cross_asset_lead_lag_spot("BTC", 52_960.0, bufs, now_mono=100.0) == 52_960.0
+
+    # Exact fill_count extraction for sequential fill-matched Leg-1 -> Leg-2 cross-arb!
+    assert _extract_filled_qty(VenueKind.KALSHI, {"fill_count": "6.00"}, Fraction(30)) == Fraction(6)
+    assert _extract_filled_qty(VenueKind.KALSHI, {"fill_count": "0.00"}, Fraction(30)) == Fraction(0)
+    assert _extract_filled_qty(VenueKind.PMUS, {"cumQuantity": "14"}, Fraction(30)) == Fraction(14)
