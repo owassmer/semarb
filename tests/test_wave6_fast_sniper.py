@@ -466,3 +466,143 @@ def test_wave8_kalshi_structural_monotonicity_triangle_and_replication_range() -
         now_ms=now_ms,
     )
     assert any(s.pillar == "tier1_kalshi_monotonicity" and len(s.orders) == 2 for s in sigs_mono)
+
+
+def test_wave9_range_inventory_auto_hedge_exit_mm_and_stale_quote_shield() -> None:
+    """Verify Wave 9 Range auto-hedger (H1 locked triangle, H3 0%-fee exit MM, already_locked netting, Range bug fix, and sub-second stale-quote cancel shield)."""
+    from semarb.live.executors import PositionDetail
+    from semarb.live.fast_sniper import (
+        _find_range_above_pair,
+        evaluate_dynamic_exits,
+        evaluate_range_inventory_hedges,
+        find_stale_resting_range_quotes,
+    )
+
+    now_ms = 1_700_000_000_000
+    exp_ms = now_ms + 1_500_000  # 25 min left
+
+    # Exact A1(1519.99) = 0.45/0.46, A2(1524.99) = 0.20/0.21 -> p_rep = 0.25!
+    a1 = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETHD-T1519.99", event_id="KXETHD",
+        asset="ETH", horizon_tag="1h", strike=1519.99, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXETHD-T1519.99", "KXETHD", bid=0.45, ask=0.46, exchange_index=2),
+    )
+    a2 = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETHD-T1524.99", event_id="KXETHD",
+        asset="ETH", horizon_tag="1h", strike=1524.99, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXETHD-T1524.99", "KXETHD", bid=0.20, ask=0.21, exchange_index=2),
+    )
+    r_eth = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETH-B1522", event_id="KXETH",
+        asset="ETH", horizon_tag="1h", strike=1520.00, cap_strike=1524.99, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="range",
+        book=_snap(VenueKind.KALSHI, "KXETH-B1522", "KXETH", bid=0.09, ask=0.31, exchange_index=2),
+    )
+
+    # 1. H1 Risk-Free Triangle Lock: Long +7 Range filled cheap @ 0.19 -> 0.19 + fee_ask(A2~0.221) + NO_fee(A1~0.567) = $0.978 <= $0.992!
+    pos_long = PositionDetail(
+        venue=VenueKind.KALSHI, instrument_id="KXETH-B1522", event_id="KXETH",
+        net_qty=Fraction(7), avg_entry_price=Fraction(19, 100), m2m_value_usd=Fraction(133, 100), exchange_index=2,
+    )
+    h1 = evaluate_range_inventory_hedges(
+        contracts=[a1, a2, r_eth],
+        position_details={(VenueKind.KALSHI, "KXETH-B1522"): pos_long},
+        positions={(VenueKind.KALSHI, "KXETH-B1522"): Fraction(7)},
+        kalshi_shard_cash={2: Fraction(80)},
+        now_ms=now_ms,
+    )
+    assert len(h1) == 1 and h1[0].pillar == "tier0_range_triangle_lock" and len(h1[0].orders) == 2
+
+    # 2. Algebraic already_locked netting: if we ALREADY hold -7 on A1 and +7 on A2 -> ZERO duplicate hedges!
+    h1_locked = evaluate_range_inventory_hedges(
+        contracts=[a1, a2, r_eth],
+        position_details={(VenueKind.KALSHI, "KXETH-B1522"): pos_long},
+        positions={
+            (VenueKind.KALSHI, "KXETH-B1522"): Fraction(7),
+            (VenueKind.KALSHI, "KXETHD-T1519.99"): Fraction(-7),
+            (VenueKind.KALSHI, "KXETHD-T1524.99"): Fraction(7),
+        },
+        kalshi_shard_cash={2: Fraction(80)},
+        now_ms=now_ms,
+    )
+    assert h1_locked == []
+
+    # 3. H3 0%-Fee post_only reduce_only Exit MM when A1/A2 taker fees prevent immediate lock:
+    # A1=0.41/0.42, A2=0.20/0.21 -> p_rep=0.21; entry=0.19; book=0.09/0.26 -> posts sell_yes 7 @ 0.25 (+6c at 0% fee!)
+    a1_tight = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETHD-T1519.99", event_id="KXETHD",
+        asset="ETH", horizon_tag="1h", strike=1519.99, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXETHD-T1519.99", "KXETHD", bid=0.41, ask=0.42, exchange_index=2),
+    )
+    r_eth_live = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETH-B1522", event_id="KXETH",
+        asset="ETH", horizon_tag="1h", strike=1520.00, cap_strike=1524.99, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="range",
+        book=_snap(VenueKind.KALSHI, "KXETH-B1522", "KXETH", bid=0.09, ask=0.26, exchange_index=2),
+    )
+    h3 = evaluate_range_inventory_hedges(
+        contracts=[a1_tight, a2, r_eth_live],
+        position_details={(VenueKind.KALSHI, "KXETH-B1522"): pos_long},
+        positions={(VenueKind.KALSHI, "KXETH-B1522"): Fraction(7)},
+        kalshi_shard_cash={2: Fraction(80)},
+        now_ms=now_ms,
+    )
+    assert len(h3) == 1 and h3[0].pillar == "tier0_range_exit_mm"
+    assert h3[0].orders[0].side == "sell_yes" and h3[0].orders[0].limit_price == Fraction(25, 100)
+    assert h3[0].orders[0].post_only is True and h3[0].orders[0].reduce_only is True
+
+    # 4. Bug #1 fix: evaluate_dynamic_exits MUST skip Range contracts (never misprice them with Above strike!)
+    dyn_range = evaluate_dynamic_exits(
+        contracts=[r_eth_live],
+        position_details={(VenueKind.KALSHI, "KXETH-B1522"): pos_long},
+        live_spots={"ETH": 1521.0},
+        live_vols={"ETH": 1.0},
+        twap_1s_buffers={},
+        venue_equity={VenueKind.KALSHI: Fraction(120)},
+        now_ms=now_ms,
+    )
+    assert dyn_range == []
+
+    # 5. Sub-Second Adverse-Selection Shield: resting sell_yes @ 0.22 when p_rep jumped to 0.21 (cushion < 1.5c!) -> CANCEL!
+    cmap = {(c.venue, c.instrument_id): c for c in (a1_tight, a2, r_eth_live)}
+    resting = {
+        "ord-adverse": {
+            "instrument_id": "KXETH-B1522", "side": "sell_yes", "limit_price": 0.22,
+            "exchange_index": 2, "tag": "tier1_replication_range_mm",
+            "a1": "KXETHD-T1519.99", "a2": "KXETHD-T1524.99", "created_mono": 95.0,
+        },
+        "ord-safe": {
+            "instrument_id": "KXETH-B1522", "side": "buy_yes", "limit_price": 0.17,
+            "exchange_index": 2, "tag": "tier1_replication_range_mm",
+            "a1": "KXETHD-T1519.99", "a2": "KXETHD-T1524.99", "created_mono": 95.0,
+        },
+    }
+    stale = find_stale_resting_range_quotes(
+        resting_quotes=resting, contracts=cmap, positions={}, now_ms=now_ms, now_mono=100.0,
+    )
+    stale_ids = {oid for oid, _, _ in stale}
+    assert "ord-adverse" in stale_ids and "ord-safe" not in stale_ids
+
+    # 6. Exact 0.0001 quantum pairing on XRP Range [0.88, 0.8999] (never mis-pairs 0.8700!)
+    x_wrong = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXXRPD-T0.8699", event_id="KXXRPD",
+        asset="XRP", horizon_tag="1h", strike=0.8699, expiry_ms=exp_ms, fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+    )
+    x_a1 = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXXRPD-T0.8799", event_id="KXXRPD",
+        asset="XRP", horizon_tag="1h", strike=0.8799, expiry_ms=exp_ms, fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+    )
+    x_a2 = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXXRPD-T0.8999", event_id="KXXRPD",
+        asset="XRP", horizon_tag="1h", strike=0.8999, expiry_ms=exp_ms, fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+    )
+    x_rng = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXXRP-B0.88995", event_id="KXXRP",
+        asset="XRP", horizon_tag="1h", strike=0.8800, cap_strike=0.8999, expiry_ms=exp_ms, fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="range",
+    )
+    matched = _find_range_above_pair(x_rng, [x_wrong, x_a1, x_a2])
+    assert matched is not None and matched[0].instrument_id == "KXXRPD-T0.8799" and matched[1].instrument_id == "KXXRPD-T0.8999"
+

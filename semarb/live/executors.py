@@ -739,6 +739,28 @@ class UnifiedExecutionRouter:
                 pass
         return exp
 
+    def cancel_kalshi_order(self, order_id: str, *, exchange_index: int = 2, dry_run: bool = True) -> bool:
+        """Cancel a single resting Kalshi V2 order by order_id + exchange_index (sub-second quote hygiene!)."""
+        self._tracked_kalshi_orders.pop(order_id, None)
+        if dry_run or not self._armed or self.creds.kalshi is None or not order_id:
+            return False
+        try:
+            p_v2 = f"/trade-api/v2/portfolio/events/orders/{order_id}"
+            rd = self.http.delete(
+                f"{KALSHI_BASE}{p_v2}",
+                params={"exchange_index": int(exchange_index)},
+                headers={**self.creds.kalshi.sign_headers("DELETE", p_v2), "User-Agent": USER_AGENT},
+            )
+            if rd.status_code in (200, 204):
+                return True
+            rd2 = self.http.delete(
+                f"{KALSHI_BASE}{p_v2}",
+                headers={**self.creds.kalshi.sign_headers("DELETE", p_v2), "User-Agent": USER_AGENT},
+            )
+            return rd2.status_code in (200, 204)
+        except Exception:
+            return False
+
     def cancel_all_open_orders(self, *, dry_run: bool = True) -> dict[str, Any]:
         """Emergency cancel-all across all live venues (no-op when dry_run or unarmed)."""
         if dry_run or not self._armed:
