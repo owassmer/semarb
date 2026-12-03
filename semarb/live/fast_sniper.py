@@ -447,27 +447,55 @@ def compute_cross_asset_lead_lag_spot(
 
 
 def _extract_filled_qty(venue: VenueKind, body: dict[str, Any], requested_qty: Fraction) -> Fraction:
-    """Parse exact filled contract count from Kalshi V2 / PMUS IOC response for fill-matched legging."""
+    """Wave 29 P0 #2: Strict filled-quantity parser — NEVER invents a fill on ack-only or unknown responses!
+
+    Returns `Fraction(0)` whenever an acknowledgement omits explicit fill counts so multi-leg arb loops
+    never fire hedge legs at full requested size on an unfilled or unknown Leg-1 acknowledgement.
+    """
     if not isinstance(body, dict):
-        return requested_qty
+        return Fraction(0)
+    containers: list[dict[str, Any]] = [body]
+    ord_sub = body.get("order")
+    if isinstance(ord_sub, dict):
+        containers.append(ord_sub)
     if venue is VenueKind.KALSHI:
-        fc = _frac(body.get("fill_count"))
-        if fc is None:
-            fc = _frac((body.get("order") or {}).get("fill_count"))
-        if fc is not None:
-            return max(Fraction(0), fc)
-    else:
-        for k in ("cumQuantity", "filledQty", "filledQuantity", "executedQuantity"):
-            val = _frac(body.get(k))
+        for obj in containers:
+            for k in ("fill_count", "filled_count", "fill_count_fp", "filled_count_fp"):
+                fc = _frac(obj.get(k))
+                if fc is not None:
+                    return max(Fraction(0), min(requested_qty, fc))
+            init_c = _frac(obj.get("initial_count"))
+            rem_c = _frac(obj.get("remaining_count"))
+            if init_c is not None and rem_c is not None:
+                return max(Fraction(0), min(requested_qty, init_c - rem_c))
+        return Fraction(0)
+    for obj in containers:
+        for k in ("cumQuantity", "filledQty", "filledQuantity", "executedQuantity", "fillQty"):
+            val = _frac(obj.get(k))
             if val is not None:
-                return max(Fraction(0), val)
-        ord_sub = body.get("order")
-        if isinstance(ord_sub, dict):
-            for k in ("cumQuantity", "filledQty", "filledQuantity"):
-                val = _frac(ord_sub.get(k))
-                if val is not None:
-                    return max(Fraction(0), val)
-    return requested_qty
+                return max(Fraction(0), min(requested_qty, val))
+        orig_q = _frac(obj.get("quantity") or obj.get("origQty"))
+        leaves_q = _frac(obj.get("leavesQty") or obj.get("remainingQty"))
+        if orig_q is not None and leaves_q is not None:
+            return max(Fraction(0), min(requested_qty, orig_q - leaves_q))
+    return Fraction(0)
+
+
+def _effective_above_threshold(c: TrackedContract) -> float:
+    """Wave 29 P0 #1: Exact `>=` settlement threshold accounting for Kalshi strict-`>` `.99`/`.9999` strikes!"""
+    if c.price_terms is not None and c.price_terms.lower is not None:
+        val = float(c.price_terms.lower)
+        if not c.price_terms.lower_inclusive:
+            step = 0.0001 if val < 10.0 else 0.01
+            return round(val + step, 6)
+        return val
+    val = float(c.strike)
+    if c.venue is VenueKind.KALSHI and c.horizon_tag == "1h":
+        step = 0.0001 if val < 10.0 else 0.01
+        frac_part = abs(val - round(val))
+        if abs(frac_part - step) <= step * 0.25 and val < round(val):
+            return round(val + step, 6)
+    return val
 
 
 def _norm_cdf(x: float) -> float:
@@ -692,13 +720,24 @@ def detect_cross_venue_exact_arb(
                 continue
             if abs(pc.expiry_ms - kc.expiry_ms) > 3_000:
                 continue
-            if pc.strike <= 0 or abs(pc.strike - kc.strike) / pc.strike > 0.00015:
+            if pc.strike <= 0 or kc.strike <= 0:
+                continue
+            # Wave 29 P0 #1: Exact directional no-arb threshold verification!
+            # Buy YES(K_yes) + Buy NO(K_no) has payoff floor >= $1.00 across ALL settlements S iff K_yes <= K_no!
+            # Eliminates Codex's 53,005 vs 53,000 counterexample (which pays $0 at 53,002!).
+            k_p_eff = _effective_above_threshold(pc)
+            k_k_eff = _effective_above_threshold(kc)
+            if abs(k_p_eff - k_k_eff) / max(1.0, min(k_p_eff, k_k_eff)) > 0.005:
                 continue
 
             hrs = max(0.01, (pc.expiry_ms - now_ms) / 3_600_000.0)
 
-            # Direction A: BUY YES on PMUS + BUY NO (= SELL YES) on Kalshi
-            if pb.fee_adjusted_ladder.asks and pb.best_ask is not None and kb.fee_adjusted_ladder.bids and kb.best_bid is not None:
+            # Direction A: BUY YES on PMUS (K_p) + BUY NO on Kalshi (K_k) -> guaranteed >= $1.00 IFF k_p_eff <= k_k_eff!
+            if (
+                k_p_eff <= k_k_eff + 1e-9
+                and pb.fee_adjusted_ladder.asks and pb.best_ask is not None
+                and kb.fee_adjusted_ladder.bids and kb.best_bid is not None
+            ):
                 p_yes_cost = float(pb.fee_adjusted_ladder.asks[0].price)
                 k_no_cost = 1.0 - float(kb.fee_adjusted_ladder.bids[0].price)
                 total_cost = p_yes_cost + k_no_cost
@@ -759,8 +798,12 @@ def detect_cross_venue_exact_arb(
                             )
                         )
 
-            # Direction B: BUY YES on Kalshi + BUY NO (= SELL YES) on PMUS
-            if kb.fee_adjusted_ladder.asks and kb.best_ask is not None and pb.fee_adjusted_ladder.bids and pb.best_bid is not None:
+            # Direction B: BUY YES on Kalshi (K_k) + BUY NO on PMUS (K_p) -> guaranteed >= $1.00 IFF k_k_eff <= k_p_eff!
+            if (
+                k_k_eff <= k_p_eff + 1e-9
+                and kb.fee_adjusted_ladder.asks and kb.best_ask is not None
+                and pb.fee_adjusted_ladder.bids and pb.best_bid is not None
+            ):
                 k_yes_cost = float(kb.fee_adjusted_ladder.asks[0].price)
                 p_no_cost = 1.0 - float(pb.fee_adjusted_ladder.bids[0].price)
                 total_cost = k_yes_cost + p_no_cost
@@ -839,6 +882,7 @@ def detect_pmus_kalshi_anchored_mm(
     portfolio_delta_1pct: dict[str, float] | None = None,
     size_mult: float = 1.0,
     breakout_paused_sides: dict[str, set[str]] | None = None,
+    entry_cost_band: tuple[float, float] = (0.08, 0.92),
 ) -> list[FastSignal]:
     """Wave 12 Vector-2: Model-Free 0%-Fee PMUS Cross-Venue Market Maker Anchored Off Kalshi's 1c-Wide Live Books!
 
@@ -1082,9 +1126,19 @@ def detect_pmus_kalshi_anchored_mm(
         allow_sell = d_asset > -12.0 and crypto_sum > -12.0 and ("sell_yes" not in p_brk) and asset_side_counts.get((pc.asset, "sell_yes"), 0) < 2
         eq_open_panic = is_equity_open_panic_window(now_ms)
         wide_for_l2 = (p_ask_c - p_bid_c) >= 18 and (eq_open_panic or asset_vol >= 1.80) and not macro_shock and bool(sp_a and sp_a > 0)
-        # Passive Bid >= +min_edge_c below dual-anchor bid_mid & strictly below PMUS ask!
-        q_bid_c = min(p_ask_c - 1, adj_bid_mid_c - min_edge_c)
-        if allow_buy and (pc.instrument_id, "buy_yes") not in active_sides and q_bid_c >= max(7, p_bid_c) and q_bid_c < p_ask_c:
+        # Passive Bid >= +min_edge_c below dual-anchor bid_mid & strictly non-crossing (-2c buffer on >=4c spreads!)
+        # Wave 29 Codex FIFO Cut: enforce entry_cost_band (35-65c live -> +$24.69 post-shield, avoids -$7.25 65-85c trap!)
+        lo_cost_c = int(round(entry_cost_band[0] * 100))
+        hi_cost_c = int(round(entry_cost_band[1] * 100))
+        nc_gap = 2 if (p_ask_c - p_bid_c) >= 4 else 1
+        q_bid_c = min(p_ask_c - nc_gap, adj_bid_mid_c - min_edge_c)
+        if (
+            allow_buy
+            and (pc.instrument_id, "buy_yes") not in active_sides
+            and q_bid_c >= max(7, lo_cost_c, p_bid_c)
+            and q_bid_c <= min(93, hi_cost_c)
+            and q_bid_c < p_ask_c
+        ):
             qb = Fraction(q_bid_c, 100)
             qty_b = min(max_tranche_q, max(2, int((pmus_cash * cash_frac) / float(qb))))
             if qty_b * float(qb) >= 1.05 and qty_b * float(qb) <= pmus_cash * 0.12:
@@ -1099,7 +1153,7 @@ def detect_pmus_kalshi_anchored_mm(
                 # Wave 25 L2 Deep Panic-Catcher Wall (separate signal so PillarScorecard tracks L2 independently!)
                 if wide_for_l2:
                     q_bid_l2 = max(6, adj_bid_mid_c - 11)
-                    if p_bid_c <= q_bid_l2 <= q_bid_c - 4:
+                    if p_bid_c <= q_bid_l2 <= q_bid_c - 4 and q_bid_l2 <= hi_cost_c:
                         qb2 = Fraction(q_bid_l2, 100)
                         qty_b2 = min(10, max(2, int((pmus_cash * 0.04) / float(qb2))))
                         if qty_b2 * float(qb2) >= 1.05:
@@ -1110,9 +1164,17 @@ def detect_pmus_kalshi_anchored_mm(
                                     post_only=False, strategy_tag="tier1_pmus_kalshi_mm_l2",
                                 )
                             )
-        # Passive Ask >= +min_edge_c above dual-anchor ask_mid & strictly above PMUS bid!
-        q_ask_c = max(p_bid_c + 1, adj_ask_mid_c + min_edge_c)
-        if allow_sell and (pc.instrument_id, "sell_yes") not in active_sides and q_ask_c <= min(93, p_ask_c) and q_ask_c > p_bid_c and (not mm_orders or q_ask_c > q_bid_c):
+        # Passive Ask >= +min_edge_c above dual-anchor ask_mid & strictly non-crossing (-2c buffer on >=4c spreads!)
+        q_ask_c = max(p_bid_c + nc_gap, adj_ask_mid_c + min_edge_c)
+        ask_no_cost_c = 100 - q_ask_c
+        if (
+            allow_sell
+            and (pc.instrument_id, "sell_yes") not in active_sides
+            and lo_cost_c <= ask_no_cost_c <= hi_cost_c
+            and q_ask_c <= min(93, p_ask_c)
+            and q_ask_c > p_bid_c
+            and (not mm_orders or q_ask_c > q_bid_c)
+        ):
             qa = Fraction(q_ask_c, 100)
             qty_a = min(max_tranche_q, max(2, int((pmus_cash * cash_frac) / (1.0 - float(qa)))))
             if qty_a * (1.0 - float(qa)) >= 1.05 and qty_a * (1.0 - float(qa)) <= pmus_cash * 0.12:
@@ -2119,11 +2181,13 @@ def detect_same_expiry_15m_1h_arb(
             cash1h = _avail(c1h)
             if cash1h < 2.0:
                 continue
-            tol = c15.strike * 0.00015
+            # Wave 29 P0 #1: Exact directional threshold inequality (NEVER accept K_yes > K_no!)
+            k15_eff = _effective_above_threshold(c15)
+            k1h_eff = _effective_above_threshold(c1h)
 
             # M1: K_15m <= K_1h -> Buy YES(15m) + Buy NO(1h) pays >= $1.00 guaranteed!
             if (
-                c15.strike <= c1h.strike + tol
+                k15_eff <= k1h_eff + 1e-9
                 and b15.fee_adjusted_ladder.asks and b15.best_ask is not None
                 and b1h.fee_adjusted_ladder.bids and b1h.best_bid is not None
             ):
@@ -2173,7 +2237,7 @@ def detect_same_expiry_15m_1h_arb(
 
             # M2: K_1h <= K_15m -> Buy YES(1h) + Buy NO(15m) pays >= $1.00 guaranteed!
             if (
-                c1h.strike <= c15.strike + tol
+                k1h_eff <= k15_eff + 1e-9
                 and b1h.fee_adjusted_ladder.asks and b1h.best_ask is not None
                 and b15.fee_adjusted_ladder.bids and b15.best_bid is not None
             ):
@@ -2239,6 +2303,7 @@ def detect_same_expiry_convergence_mm(
     portfolio_delta_1pct: dict[str, float] | None = None,
     size_mult: float = 1.0,
     breakout_paused_sides: dict[str, set[str]] | None = None,
+    entry_cost_band: tuple[float, float] = (0.08, 0.92),
 ) -> list[FastSignal]:
     """Wave 27 Vector-1: 0%-Fee Same-Expiry (`15m/5m <-> 1h` Ladder) Passive Convergence Maker on PMUS!
 
@@ -4214,6 +4279,7 @@ def evaluate_fast_signals(
     opra_stress_crypto: float | None = None,
     opra_stress_equity: float | None = None,
     active_range_quote_sides: set[tuple[str, str]] | None = None,
+    allow_kalshi_snipe: bool = True,
 ) -> list[FastSignal]:
     """Pure sub-millisecond in-memory hot evaluator across ALL 4 high-velocity pillars."""
     out: list[FastSignal] = []
@@ -4302,12 +4368,13 @@ def evaluate_fast_signals(
         ):
             is_1h_lock = (c.horizon_tag == "1h")
             locked_n = int(info.get("locked_s") or 0)
-            # Collapse YES
+            # Collapse YES (Wave 29 Codex FIFO Fix: lower 3-level walk threshold to >=94% & >=18s where all 7 real winners lived!)
             if b.fee_adjusted_ladder.asks and b.best_ask is not None:
-                is_math_lock_y = p_fair >= 0.98 and locked_n >= 26
-                ev_cap_y = v_tot * (0.75 if is_math_lock_y else (0.36 if is_1h_lock else 0.30))
-                min_twap_edge = 0.020 if is_math_lock_y else (0.030 if (is_1h_lock and p_fair >= 0.94 and locked_n >= 22) else 0.040)
-                max_ask_y = 0.96 if is_math_lock_y else 0.94
+                is_ultra_lock_y = p_fair >= 0.98 and locked_n >= 26
+                is_math_lock_y = p_fair >= 0.94 and locked_n >= 18
+                ev_cap_y = v_tot * (0.75 if is_ultra_lock_y else (0.45 if is_math_lock_y else (0.36 if is_1h_lock else 0.30)))
+                min_twap_edge = 0.020 if is_ultra_lock_y else (0.025 if is_math_lock_y else (0.030 if (is_1h_lock and p_fair >= 0.94 and locked_n >= 22) else 0.040))
+                max_ask_y = 0.96 if is_ultra_lock_y else (0.95 if is_math_lock_y else 0.94)
                 max_lvls_y = 3 if is_math_lock_y else 1
                 walk_qty_y = 0.0
                 worst_raw_ask = b.best_ask
@@ -4360,13 +4427,14 @@ def evaluate_fast_signals(
                                 metadata={"event_id": c.event_id, "is_math_lock": is_math_lock_y, "levels_walked": lvls_used_y, **info},
                             )
                         )
-            # Collapse NO
+            # Collapse NO (Wave 29 Codex FIFO Fix: lower 3-level walk threshold to >=94% & >=18s where all 7 real winners lived!)
             if b.fee_adjusted_ladder.bids and b.best_bid is not None:
                 p_no = 1.0 - p_fair
-                is_math_lock_n = p_no >= 0.98 and locked_n >= 26
-                ev_cap_n = v_tot * (0.75 if is_math_lock_n else (0.36 if is_1h_lock else 0.30))
-                min_twap_edge = 0.020 if is_math_lock_n else (0.030 if (is_1h_lock and p_no >= 0.94 and locked_n >= 22) else 0.040)
-                max_no_c = 0.96 if is_math_lock_n else 0.94
+                is_ultra_lock_n = p_no >= 0.98 and locked_n >= 26
+                is_math_lock_n = p_no >= 0.94 and locked_n >= 18
+                ev_cap_n = v_tot * (0.75 if is_ultra_lock_n else (0.45 if is_math_lock_n else (0.36 if is_1h_lock else 0.30)))
+                min_twap_edge = 0.020 if is_ultra_lock_n else (0.025 if is_math_lock_n else (0.030 if (is_1h_lock and p_no >= 0.94 and locked_n >= 22) else 0.040))
+                max_no_c = 0.96 if is_ultra_lock_n else (0.95 if is_math_lock_n else 0.94)
                 max_lvls_n = 3 if is_math_lock_n else 1
                 walk_qty_n = 0.0
                 worst_raw_bid = b.best_bid
@@ -4519,7 +4587,9 @@ def evaluate_fast_signals(
                         )
 
         # ---- PILLAR 2B: REGIME-GATED MODEL-FREE 5Hz DELTA-IMPULSE LATENCY SNIPER! ----
-        # Wave 10 Vector-1 Kill-Switch: BLOCKS directional 5Hz snipes in normal-vol (<1.15) or choppy (<0.12 eff) regimes!
+        # Wave 10/29 Kill-Switch: BLOCKS normal-vol/chop AND retires Kalshi 5Hz sniping (-$30.06 FIFO!) when allow_kalshi_snipe=False!
+        if c.venue is VenueKind.KALSHI and not allow_kalshi_snipe:
+            continue
         asset_eff = compute_kaufman_efficiency(twap_1s_buffers.get(c.asset))
         if not is_directional_regime_allowed(vol=vol, kaufman_eff=asset_eff, asset=c.asset):
             continue
@@ -4801,8 +4871,11 @@ def evaluate_dynamic_exits(
             reason = f"CASH RECYCLE @ ${raw_proceeds:.2f} ({secs_left/60:.1f}m left -> free ${close_qty*exit_proceeds:.2f} to re-compound!)"
 
         # E3: Optimal Kelly Variance-Harvesting / House-Money Gamma Lock
+        # Wave 29 Codex FIFO Fix: Kelly harvest gave away -$116.40 vs holding (-$37.39 PMUS, -$79.01 Kalshi) on ordinary
+        # 1.45-2.5x winners! Restrict strictly to extreme >= 3.0x lottery multi-baggers (e.g. 7.6x BTC 5m), letting
+        # 0%-fee tier0_pmus_kalshi_exit_mm (+$121.35 vs hold!) manage ordinary winners!
         else:
-            min_mult = 1.45 if secs_left <= 900.0 else 1.80
+            min_mult = 3.00
             if mult >= min_mult and exit_proceeds >= p_held - 0.035 and m2m_usd >= 3.00:
                 if p_held > exit_proceeds + 0.005:
                     target_kelly = kelly_binary_stake_usd(
@@ -5666,11 +5739,12 @@ class FastDualWSSniper:
                 opra_stress_crypto=self.opra_stress_crypto,
                 opra_stress_equity=self.opra_stress_equity,
                 active_range_quote_sides=active_range_sides,
+                allow_kalshi_snipe=False,
             )
-            # Wave 22 5Hz Velocity Breakout Circuit-Breaker (blocks counter-trend passive MM during >=35bp/90s rips!)
-            # Wave 24 Regression Purge: REMOVED tier1_pmus_kalshi_dislocation_snipe (0% WR, -8.75c, -$11.56 on lagging Kalshi)!
+            # Wave 22/26/28 5Hz Velocity + 30bp/5m Drift Circuit-Breaker (blocks counter-trend passive MM during slides!)
+            # Wave 24 Regression Purge: REMOVED tier1_pmus_kalshi_dislocation_snipe!
             breakout_paused = compute_breakout_pause_sides(self.twap_1s_buffers, now_ms)
-            # Tier-1C: Wave 12/13/16/20/22/24 Dual-Anchor (Kalshi + 5Hz CFB!) Correlated-Delta + Breakout-Guarded PMUS MM!
+            # Tier-1C: Wave 12-29 Dual-Anchor PMUS MM — strictly 35-65c sweet spot (+$24.69 post-W18 FIFO, cuts 65-85c trap!)
             pmus_x_mm_sigs = detect_pmus_kalshi_anchored_mm(
                 contracts_list,
                 free_cash=self.router.free_cash_by_venue or self.bals,
@@ -5685,40 +5759,32 @@ class FastDualWSSniper:
                 portfolio_delta_1pct=self.portfolio_delta_1pct,
                 size_mult=self.scorecard.size_multiplier("tier1_pmus_kalshi_mm", now_mono),
                 breakout_paused_sides=breakout_paused,
+                entry_cost_band=(0.35, 0.65),
             )
-            # Tier-1D: Wave 13/16/17/22 PMUS-Internal Monotonicity Arbs + 0%-Fee 5m Exit MM & Breakout-Guarded 5m MM!
-            pmus_w13_sigs = detect_pmus_monotonicity_and_5m_mm(
-                contracts_list,
-                free_cash=self.router.free_cash_by_venue or self.bals,
-                venue_equity=self.bals,
-                positions=self.positions,
-                event_exposures=self.event_exposures,
-                live_spots=self.live_spots,
-                live_vols=self.live_vols,
-                fresh_spot_mono=self.fresh_spot_mono,
-                now_ms=now_ms,
-                now_mono=now_mono,
-                active_pmus_quote_sides=active_pmus_sides,
-                portfolio_delta_1pct=self.portfolio_delta_1pct,
-                position_details=self.position_details,
-                breakout_paused_sides=breakout_paused,
-            )
-            # Tier-1F: Wave 15/16/22/25/26 Dual-Anchor + Correlated-Delta + Breakout-Guarded + Scorecard-Scaled Ladder Interp MM!
-            interp_mm_sigs = detect_ladder_interpolation_mm(
-                contracts_list,
-                free_cash=self.router.free_cash_by_venue or self.bals,
-                kalshi_shard_cash=self.router.kalshi_shard_balances,
-                venue_equity=self.bals,
-                positions=self.positions,
-                event_exposures=self.event_exposures,
-                live_vols=self.live_vols,
-                live_spots=self.live_spots,
-                now_ms=now_ms,
-                active_quote_sides=(active_range_sides | active_pmus_sides),
-                portfolio_delta_1pct=self.portfolio_delta_1pct,
-                size_mult=self.scorecard.size_multiplier("tier1_ladder_interp_mm", now_mono),
-                breakout_paused_sides=breakout_paused,
-            )
+            # Tier-1D: Wave 13/16/17/29 PMUS-Internal Monotonicity Arbs + 0%-Fee 5m Exit MM!
+            # Wave 29 Codex FIFO Purge: RETIRED `tier1_pmus_5m_mm` (-$21.88 FIFO, negative in ALL 3 eras!) to shadow!
+            pmus_w13_sigs = [
+                s
+                for s in detect_pmus_monotonicity_and_5m_mm(
+                    contracts_list,
+                    free_cash=self.router.free_cash_by_venue or self.bals,
+                    venue_equity=self.bals,
+                    positions=self.positions,
+                    event_exposures=self.event_exposures,
+                    live_spots=self.live_spots,
+                    live_vols=self.live_vols,
+                    fresh_spot_mono=self.fresh_spot_mono,
+                    now_ms=now_ms,
+                    now_mono=now_mono,
+                    active_pmus_quote_sides=active_pmus_sides,
+                    portfolio_delta_1pct=self.portfolio_delta_1pct,
+                    position_details=self.position_details,
+                    breakout_paused_sides=breakout_paused,
+                )
+                if s.pillar != "tier1_pmus_5m_mm"
+            ]
+            # Tier-1F (Wave 29 Codex FIFO Purge): RETIRED `tier1_ladder_interp_mm` (-$16.86 PMUS / -$2.64 Kalshi FIFO!) to shadow!
+            interp_mm_sigs: list[FastSignal] = []
             # Tier-1H: Wave 27 Vector-1 0%-Fee Same-Expiry (`15m/5m <-> 1h` Ladder) Passive Convergence MM!
             same_exp_conv_sigs = detect_same_expiry_convergence_mm(
                 contracts_list,
@@ -5840,14 +5906,30 @@ class FastDualWSSniper:
                         self.in_flight_until[key] = now_mono + 45.0
 
                     any_ok = False
-                    # Exact Fill-Matched Sequential Multi-Leg Execution for 2-leg, 3-leg & multi-bucket structural arbs!
-                    leg1_filled_qty: Fraction | None = None
+                    # Wave 29 P0 #2 & P1 #5: Exact Per-Leg Residual Multi-Leg Execution + Shared bundle_id + Strict reduce_only Guard!
+                    bundle_id = f"b-{now_ms}-{sig.pillar[:10]}"
+                    matched_qty: Fraction | None = None
                     is_multi_leg_arb = sig.pillar in ("tier1_xvenue_arb", "tier1_xvenue_triangle", "tier1_kalshi_monotonicity", "tier1_pmus_monotonicity", "tier1_same_expiry_15m_1h_arb", "tier1_kalshi_triangle", "tier1_kalshi_multibucket_arb", "tier0_range_triangle_lock") and len(sig.orders) >= 2
                     for leg_idx, oreq in enumerate(sig.orders):
+                        # Wave 29 P1 #5: Strict local reduce_only enforcement (PMUS lacks native reduce_only; never flip/open inventory!)
+                        if oreq.reduce_only:
+                            cur_pos_q = float(self.positions.get((oreq.venue, oreq.instrument_id), Fraction(0)))
+                            valid_dir = (cur_pos_q > 0 and oreq.side == "sell_yes") or (cur_pos_q < 0 and oreq.side == "buy_yes")
+                            reducible = int(abs(cur_pos_q))
+                            if (not valid_dir) or reducible < 1:
+                                continue
+                            if float(oreq.quantity) > reducible:
+                                oreq = LiveOrderRequest(
+                                    venue=oreq.venue, instrument_id=oreq.instrument_id, side=oreq.side,
+                                    quantity=Fraction(reducible), limit_price=oreq.limit_price,
+                                    time_in_force=oreq.time_in_force, post_only=oreq.post_only,
+                                    strategy_tag=oreq.strategy_tag, exchange_index=oreq.exchange_index,
+                                    reduce_only=True,
+                                )
                         if is_multi_leg_arb and leg_idx >= 1:
-                            if leg1_filled_qty is None or leg1_filled_qty < 1:
-                                break  # Leg 1 did not fill -> skip hedge legs cleanly (zero unhedged skew!)
-                            # Resize hedge legs to exact Leg-1 filled qty & add +1c tolerance when net_edge >= 2.0c!
+                            if matched_qty is None or matched_qty < 1:
+                                break  # Prior leg filled 0 or unknown -> abort hedge legs cleanly (zero unhedged skew!)
+                            # Resize hedge legs to exact min-matched filled qty & add +1c tolerance when net_edge >= 2.0c!
                             adj_px = oreq.limit_price
                             if float((sig.metadata or {}).get("net_edge") or 0.0) >= 0.02:
                                 if oreq.side == "buy_yes":
@@ -5858,7 +5940,7 @@ class FastDualWSSniper:
                                 venue=oreq.venue,
                                 instrument_id=oreq.instrument_id,
                                 side=oreq.side,
-                                quantity=leg1_filled_qty,
+                                quantity=matched_qty,
                                 limit_price=adj_px,
                                 time_in_force=oreq.time_in_force,
                                 post_only=oreq.post_only,
@@ -5907,8 +5989,8 @@ class FastDualWSSniper:
                                 now_mono=now_mono,
                             )
                             filled_leg = _extract_filled_qty(oreq.venue, res.response_body, oreq.quantity) if oreq.time_in_force == "ioc" else Fraction(0)
-                            if is_multi_leg_arb and leg_idx == 0:
-                                leg1_filled_qty = filled_leg
+                            if is_multi_leg_arb:
+                                matched_qty = filled_leg if leg_idx == 0 else min(matched_qty or Fraction(0), filled_leg)
                             # Track resting 0%-fee Kalshi quotes (Range + Maker-Lock + Delta-Hedge + Ladder-Interp) for sub-second shield!
                             if (
                                 oreq.venue is VenueKind.KALSHI
@@ -5978,6 +6060,7 @@ class FastDualWSSniper:
                                     + Fraction(str(round(sig.capital_usd, 2)))
                                 )
                         else:
+                            filled_leg = Fraction(0)
                             self.orders_rejected += 1
                             err_s = str(res.error or "").lower()
                             if "insufficient_balance" in err_s or "insufficient" in err_s:
@@ -5989,6 +6072,8 @@ class FastDualWSSniper:
                             "ts": datetime.now(timezone.utc).strftime("%H:%M:%SZ"),
                             "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                             "cycle": self.dashboard_cycle,
+                            "bundle_id": bundle_id,
+                            "filled_qty": float(filled_leg),
                             "venue": res.venue.value,
                             "pillar": sig.pillar,
                             "instrument_id": res.instrument_id,

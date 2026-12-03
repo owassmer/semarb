@@ -2634,6 +2634,146 @@ def test_wave28_rebalance_arb_multilevel_twap_walk_and_standalone_1h_exit_mm() -
     assert any(oid == "sa-ask" and ("cfb_5hz_lead_ask" in rsn or "adverse_standalone_exit_ask" in rsn) for oid, _, rsn in stale_sa)
 
 
+def test_wave29_p0_payoff_floor_strict_fill_parser_and_fifo_alpha_cuts() -> None:
+    """Verify Wave 29 (Codex P0 Safety + Fill-Proven FIFO Alpha Upgrades):
+    1. P0 #1: Exact directional strike verification REJECTS Codex's 53,005 vs 53,000 losing pair (pays $0 at 53,002!),
+       while STILL accepting valid Kalshi `.99` strict-> tick equivalents (`52,699.99` == `>= 52,700.00`) & safe one-way pairs!
+    2. P0 #2: Strict `_extract_filled_qty` returns `0` on ack-only / unknown responses (NEVER invents full requested_qty!).
+    3. P1 #5: LiveRiskController rejects opening entries whose full loss would breach the 25% hard reserve floor!
+    4. Codex FIFO Cuts: `35-65c` entry_cost_band blocks 75c passive MM trap while keeping 45/55 ATM; TWAP 3-level book
+       walking activates at `p_fair >= 0.94 & locked >= 18s` (where all 7 winning TWAP fills lived!); Kalshi 5Hz snipe blocked
+       when `allow_kalshi_snipe=False`; `exit_kelly_harvest` skips premature 1.8x winner dumps (< 3.0x)!
+    """
+    from semarb.live.executors import LiveOrderRequest, LiveRiskController, PositionDetail
+    from semarb.live.fast_sniper import (
+        _extract_filled_qty,
+        detect_cross_venue_exact_arb,
+        detect_pmus_kalshi_anchored_mm,
+        evaluate_dynamic_exits,
+        evaluate_fast_signals,
+    )
+
+    now_ms = 1_700_000_000_000
+    exp_1h = now_ms + 1_200_000
+    exp_twap = now_ms + 38_000  # 22s locked inside final 60s!
+
+    # 1A. Codex P0 #1 Counterexample: Buy Kalshi YES @ 53,005 + Buy PMUS NO @ 53,000 -> pays $0 at 53,002 -> MUST BE BLOCKED!
+    k_53005 = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXBTC15M-53005", event_id="KXBTC15M",
+        asset="BTC", horizon_tag="15m", strike=53_005.0, expiry_ms=exp_1h,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXBTC15M-53005", "KXBTC15M", bid=0.40, ask=0.42, exchange_index=2),
+    )
+    p_53000 = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-15m-53000", event_id="btc-15m",
+        asset="BTC", horizon_tag="15m", strike=53_000.0, expiry_ms=exp_1h,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-btc-15m-53000", "btc-15m", bid=0.55, ask=0.57),
+    )
+    bad_pair = detect_cross_venue_exact_arb(
+        [p_53000, k_53005], free_cash={VenueKind.PMUS: Fraction(150), VenueKind.KALSHI: Fraction(100)}, now_ms=now_ms,
+    )
+    assert bad_pair == []
+
+    # 1B. Valid Kalshi strict-> `.99` pair (`T52699.99` == `>= 52,700.00`) + PMUS `52,700.00` STILL ACCEPTED!
+    k_52699 = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXBTCD-T52699.99", event_id="KXBTCD",
+        asset="BTC", horizon_tag="1h", strike=52_699.99, expiry_ms=exp_1h,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXBTCD-T52699.99", "KXBTCD", bid=0.40, ask=0.42, exchange_index=2),
+    )
+    p_52700 = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-above-hr-52700", event_id="btc-hr",
+        asset="BTC", horizon_tag="1h", strike=52_700.0, expiry_ms=exp_1h,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-btc-above-hr-52700", "btc-hr", bid=0.55, ask=0.57),
+    )
+    good_pair = detect_cross_venue_exact_arb(
+        [p_52700, k_52699], free_cash={VenueKind.PMUS: Fraction(150), VenueKind.KALSHI: Fraction(100)}, now_ms=now_ms,
+    )
+    assert len(good_pair) == 1 and good_pair[0].orders[0].venue is VenueKind.KALSHI
+
+    # 2. Codex P0 #2: Ack-only / unknown fill responses MUST return 0 (NEVER invent full requested_qty!)
+    assert _extract_filled_qty(VenueKind.PMUS, {"id": "E3ACKONLY", "status": "OPEN"}, Fraction(10)) == Fraction(0)
+    assert _extract_filled_qty(VenueKind.KALSHI, {"order": {"order_id": "abc", "status": "resting"}}, Fraction(10)) == Fraction(0)
+    assert _extract_filled_qty(VenueKind.KALSHI, {"order": {"initial_count": 10, "remaining_count": 4}}, Fraction(10)) == Fraction(6)
+
+    # 3. P1 #5: LiveRiskController blocks opening entry whose worst-case loss breaches the 25% reserve floor!
+    rc_fl = LiveRiskController({VenueKind.PMUS: Fraction(100)})
+    rc_fl.update_venue_equity(VenueKind.PMUS, Fraction(30))  # $5 headroom above $25 floor
+    ok_fl, err_fl = rc_fl.check_pre_trade(
+        LiveOrderRequest(venue=VenueKind.PMUS, instrument_id="cpc-fl", side="buy_yes", quantity=Fraction(12), limit_price=Fraction(50, 100)),
+        estimated_notional_usd=Fraction(6),
+    )
+    assert ok_fl is False and "breaches_floor_headroom" in (err_fl or "")
+
+    # 4A. 35-65c entry_cost_band blocks 75c ITM passive MM trap while keeping 45/55 ATM!
+    p_75 = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-75", event_id="btc-hr",
+        asset="BTC", horizon_tag="1h", strike=52_000.0, expiry_ms=exp_1h,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-btc-75", "btc-hr", bid=0.68, ask=0.86),
+    )
+    k_75 = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXBTCD-75", event_id="KXBTCD",
+        asset="BTC", horizon_tag="1h", strike=52_000.0, expiry_ms=exp_1h,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXBTCD-75", "KXBTCD", bid=0.77, ask=0.79, exchange_index=2),
+    )
+    s_75 = detect_pmus_kalshi_anchored_mm(
+        [p_75, k_75], free_cash={VenueKind.PMUS: Fraction(150)}, venue_equity={VenueKind.PMUS: Fraction(200)},
+        positions={}, event_exposures={}, now_ms=now_ms, live_vols={"BTC": 1.10}, live_spots={"BTC": 52_600.0},
+        entry_cost_band=(0.35, 0.65),
+    )
+    assert s_75 == []  # 73c bid (>65c) and 18c NO ask (<35c) both cleanly excluded!
+
+    # 4B. TWAP 3-level book walking now activates at p_fair ~ 0.95 & 22s locked (where all 7 real winners occurred!)
+    raw_tw = OrderBookLadder(
+        bids=(PriceLevel(Fraction(87, 100), Fraction(20)),),
+        asks=(
+            PriceLevel(Fraction(89, 100), Fraction(10)),
+            PriceLevel(Fraction(91, 100), Fraction(15)),
+            PriceLevel(Fraction(92, 100), Fraction(15)),
+        ),
+    )
+    snap_tw = LiveBookSnapshot(
+        venue=VenueKind.PMUS, market_id="cpc-btc-5m-95", event_id="btc-5m", title="cpc-btc-5m-95",
+        raw_ladder=raw_tw, fee_adjusted_ladder=pmus_fee_adjusted_ladder(raw_tw, Fraction(95, 1000)),
+        venue_ts_ms=now_ms, recv_ts_ms=now_ms, mono_ns=1, executable=True, exchange_index=0,
+    )
+    c_tw95 = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-5m-95", event_id="btc-5m",
+        asset="BTC", horizon_tag="5m", strike=52_000.0, expiry_ms=exp_twap,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above", book=snap_tw,
+    )
+    tw_buf95 = deque((exp_twap - 60_000 + i * 1000, 52_200.0) for i in range(23))
+    sigs_tw95 = evaluate_fast_signals(
+        contracts=[c_tw95], live_spots={"BTC": 52_200.0}, live_vols={"BTC": 1.10}, fresh_spot_mono={"BTC": 100.0},
+        twap_1s_buffers={"BTC": tw_buf95}, free_cash={VenueKind.PMUS: Fraction(200)}, venue_equity={VenueKind.PMUS: Fraction(220)},
+        kalshi_shard_cash={}, positions={}, event_exposures={}, now_ms=now_ms, now_mono=100.0, allow_kalshi_snipe=False,
+    )
+    tw95 = [s for s in sigs_tw95 if s.pillar == "tier1_twap_60s"]
+    assert len(tw95) == 1 and tw95[0].metadata.get("is_math_lock") is True and tw95[0].metadata.get("levels_walked", 0) >= 2
+
+    # 4C. exit_kelly_harvest stops dumping ordinary 1.8x winners (< 3.0x)!
+    c_18x = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-18x", event_id="btc-hr",
+        asset="BTC", horizon_tag="1h", strike=52_000.0, expiry_ms=now_ms + 600_000,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-btc-18x", "btc-hr", bid=0.82, ask=0.86),
+    )
+    pos_18x = PositionDetail(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-18x", event_id="btc-hr",
+        net_qty=Fraction(30), avg_entry_price=Fraction(45, 100), m2m_value_usd=Fraction(24), exchange_index=0,
+    )
+    ex_18x = evaluate_dynamic_exits(
+        contracts=[c_18x], position_details={(VenueKind.PMUS, "cpc-btc-18x"): pos_18x},
+        live_spots={"BTC": 52_400.0}, live_vols={"BTC": 1.00}, twap_1s_buffers={},
+        venue_equity={VenueKind.PMUS: Fraction(200)}, now_ms=now_ms,
+    )
+    assert not any(s.pillar == "exit_kelly_harvest" for s in ex_18x)
+
+
 
 
 

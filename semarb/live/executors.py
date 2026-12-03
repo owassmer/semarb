@@ -154,6 +154,9 @@ class LiveRiskController:
         notional = as_fraction(estimated_notional_usd)
         if notional < self.min_order_notional_usd:
             return False, f"below_min_notional:{float(notional):.2f}"
+        # Wave 29 P1 #5: NEVER admit an opening entry whose worst-case full loss breaches the 25% hard reserve floor!
+        if self.total_current_equity - notional <= self.hard_equity_floor:
+            return False, f"breaches_floor_headroom:{float(self.total_current_equity - notional):.2f}<={float(self.hard_equity_floor):.2f}"
         venue_eq = self.current_equity_by_venue.get(req.venue, Fraction(0))
         max_notional = venue_eq * self.max_single_trade_fraction
         # Wave 25/28 Micro-Venue Unlock: when a secondary venue holds <$15 (<=25% of total multi-venue portfolio,
