@@ -1,11 +1,11 @@
-# Wave 1 + Wave 2A + Wave 2B + Wave 2C Validation Report
+# Wave 1 + Wave 2A + Wave 2B + Wave 2C + Wave 3A Validation Report
 
-This report records the verified implementation, Lean 4 formal proofs, Python test results, and benchmark measurements for the exact semantic arbitrage core through Wave 2C.
+This report records the verified implementation, Lean 4 formal proofs, Python test results, and benchmark measurements for the exact semantic arbitrage core through Wave 3A.
 
 ## 1. Formal Verification (Lean 4.12.0 + Mathlib v4.12.0)
 
 - **Build command:** `lake build` in `lean/` — **0 errors, 0 warnings, 0 `sorry`s**.
-- **Axiom audit** (`reports/lean_duality_verification.txt`): Every core theorem across all five modules (25 theorems total) depends solely on `[propext, Classical.choice, Quot.sound]` with **zero `sorryAx`**:
+- **Axiom audit** (`reports/lean_duality_verification.txt`): Every core theorem across all six modules (29 theorems total) depends solely on `[propext, Classical.choice, Quot.sound]` with **zero `sorryAx`**:
   - **Normative Clash (`lean/SemArb/NormativeClash.lean`):**
     - `SemArb.theorem_10_5_weak_duality`
     - `SemArb.theorem_10_5_clash_superhedging_duality` — **unconditional general Fenchel strong duality in `EReal`**
@@ -26,13 +26,18 @@ This report records the verified implementation, Lean 4 formal proofs, Python te
     - `SemArb.payoff_widening_monotone` — **widening world payoff boxes enlarges `P_N` and lowers primal/dual arbitrage values**
     - `SemArb.world_widening_monotone` — **retracting factual constraints (`Ω₁ ↪ Ω₂`) enlarges `P_N` and lowers primal/dual arbitrage values**
     - `SemArb.cross_eval_phantom_profit_bound` — **single distinguishing witness world under true spec bounds every certified surplus and exposes phantom-profit traps**
+  - **Dated Calendar Funding, Executable Restrictions & Dynamic Filtration Duality (`lean/SemArb/DynamicFiltration.lean`):**
+    - `SemArb.dated_calendar_funded_npv_sound` — **exact 100%-collateral calendar arbitrage (`n = 1/R_min`, `y = 1` over `E₂ = false`) guarantees payoff `≥ 1` and strictly positive funded NPV**
+    - `SemArb.executable_subset_monotone` — **enforcing `w_i = 0` on non-executable venues (`PM_INTL_SIGNAL`) preserves soundness and monotonicity**
+    - `SemArb.dynamic_filtration_weak_duality` — **Dynamic Credal FTAP weak duality bounding adapted filtration profit by root + `Q`-weighted atom conjugates**
+    - `SemArb.dynamic_dominates_static` — **dynamic filtration arbitrage value in `EReal` dominates static buy-and-hold whenever `C₁ a 0 = 0`**
 - **Finite algebra table sync:** `lean/tools/export_tables.py` matches `tests/fixtures/lean_tables.json` on all 648+ operator entries (verified by `tests/test_lean_sync.py`).
 
 ## 2. Python Test Suite
 
 - **Environment:** Python 3.12.13, HiGHS 1.16.1, python-flint 0.9.0, z3-solver 5.4.1, pytest 9.2.0.
 - **Command:** `python -m pytest -q`
-- **Result:** **234 passed, 0 failed** (211 base + 7 Wave 1 reconciled tests in `tests/test_wave1_reconciled.py` + 7 Wave 2A tests in `tests/test_wave2a.py` + 4 Wave 2B tests in `tests/test_wave2b.py` + 5 Wave 2C tests in `tests/test_wave2c.py`).
+- **Result:** **239 passed, 0 failed** (211 base + 7 Wave 1 + 7 Wave 2A + 4 Wave 2B + 5 Wave 2C + 5 Wave 3A tests in `tests/test_wave3a.py`).
 
 ## 3. Measured Benchmarks
 
@@ -117,3 +122,19 @@ Strictly separated train → held-out test splits; **100%** of neural outputs in
 
 - **Leave-One-External-Domain-Out Zero-Shot Transfer:** Training on any 3 external domains (ISDA, SEC/M&A, Exchange/Macro, Statutory/CFR) and evaluating zero-shot on the held-out 4th achieves **`100.0%`** exact `N4` equivalence across all 4 domains (`invariant_vocab_size = 512`).
 - **`GovernanceWorkspace` Incremental Amendment Invalidation (`200` contracts, `20` governance patches):** **`95.0%`** cache hit rate (`3,800` reused / `200` invalidated), **`10.90×`** speedup (`0.0943 s` incremental vs. `1.0281 s` cold recompile), and **`0`** verdict or payoff mismatches vs. cold recomputation.
+
+### 3.7 Wave 3A Dated Calendar Funding, Dynamic Filtration, 3-Venue Bridge & Execution Control (`reports/wave3a_benchmark.json`)
+
+- **Dated Calendar-Arbitrage Funding (`40` staggered Kalshi deadline ladders, 100% zero-yield collateral + state-contingent reinvestment):**
+  - Equal-unit naive trader: `5` trades, `+$0.1833` funded NPV.
+  - **Exact `DatedClashMarket` solver:** **`22` trades**, **`+$3.0900` funded NPV (`16.86×` multiplier)**, **`40/40` exact zero-gap certificates** at **`1.174 ms`/ladder**.
+- **Dynamic Fact-Collapse Filtration (`30` staggered CPI → FOMC catalyst chains):**
+  - Static buy-and-hold: **`$0.000`**; single-leg naive dynamic unwind: `+$16.200`.
+  - **Exact $\mathcal{F}$-adapted `FactCollapseFiltration` solver:** **`+$24.234`** (**`+49.59%` cross-instrument equalizer lift**), **`30/30` exact zero-gap Martingale duals** at **`3.093 ms`/chain**.
+- **3-Venue 7-Way Discovery Bridge (`60` `KALSHI` × `PMUS` × `PM_INTL_SIGNAL` pairs):**
+  - Raw `KNEE` auto-trader: **`-$101.00`** (`15` residual tail traps, `10` illegal US `PM_INTL` fill attempts).
+  - **Wave 3A Credible-Set + Venue Policy Guard:** **`+$28.00`** (**`0` phantom traps**, **`0` illegal `PM_INTL` fills**, `20/20` clean arbs certified, `15/15` subtle 9.5% tail traps isolated as `SourceInquiryTicket`s, `10/10` `PM_INTL` pairs cleanly routed to `signal_only`).
+- **Execution Control (`50` partial-fill legging episodes + `20` passive MM cycles + early-unwind capital allocator):**
+  - `SequentialLegger`: lifts worst-case P&L from **`-$39.78`** (simultaneous naive taker) to **`+$10.82`** (`6` emergency unwinds, **`0` equity-floor breaches**).
+  - `CombinatorialMarketMaker`: assembles **`+$0.80`** zero-taker-fee passive synthetic arbs across `20` cycles (`0` floor breaches).
+  - `CapitalVelocityAllocator`: early-unwind recycling lifts net wealth **`$236.50 → $1,083.50` (`+358.14%`)**.

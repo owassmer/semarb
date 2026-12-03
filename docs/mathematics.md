@@ -271,3 +271,34 @@ positive economic contribution from using the detector as an execution gate.
   screens every plausible rival in the extractor's posterior credible set and
   emits prioritized `SourceInquiryTicket`s strictly when exact economic impact
   exceeds `materiality_threshold`, skipping provably immaterial ambiguities.
+
+## Wave 3A dated calendar funding, dynamic filtration arbitrage, and execution control
+
+- **Dated calendar-arbitrage funding (`semarb/dynamic/dated_filtration.py`):**
+  Under 100% zero-yield collateral on nested events \(E_1 \Rightarrow E_2\)
+  settling at \(T_1 < T_2\) with state-contingent reinvestment \(R_{12}(\omega) > 0\),
+  early NO collateral \(c_{\mathrm{NO1}} = 1 - b_1\) and late YES \(c_{\mathrm{YES2}} = a_2\)
+  satisfy terminal payoff \(n R_{12}(\omega)\mathbf{1}_{E_1^c} + y\mathbf{1}_{E_2} \ge 1\)
+  at \(y = 1, n = 1/\inf_{\omega: E_2(\omega)=0} R_{12}(\omega)\), certifying
+  positive funded NPV whenever \(c_{\mathrm{NO1}}/\inf_{E_2=0} R_{12} + c_{\mathrm{YES2}} < d_{02}\)
+  (formalized in `lean/SemArb/DynamicFiltration.lean`, `dated_calendar_funded_npv_sound`).
+  Signed perpetual swaps (with periodic funding accrual) and atomic multi-leg
+  OPRA Complex Order Books (COBs) enter the same exact rational LP, while
+  non-executable signal venues (`PM_INTL_SIGNAL`) are hard-restricted to
+  \(w_i \equiv 0\) (`executable_subset_monotone`).
+- **Dynamic fact-collapse filtration arbitrage (`FactCollapseFiltration`):**
+  Lifting static portfolios to \(\mathcal{F}\)-adapted strategies
+  \(\theta = (\theta_0, \{\theta_t(A)\}_{A \in \mathcal{F}_t})\) over a finite
+  refining filtration yields exact zero-gap duality against a Consistent Credal
+  Martingale System \((Q^*, \{p^*_A\})\) whose conditional conjugate sum
+  \(\sum_A Q^*(A) C_A^*(p^*_A)\) equals optimal dynamic surplus
+  (`dynamic_filtration_weak_duality`, `dynamic_dominates_static`), unlocking
+  adapted dynamic Dutch books and cross-instrument equalizers even when every
+  static time slice is individually arbitrage-free.
+- **3-venue 7-way bridge & execution control (`venue_discovery.py`, `combinatorial_mm.py`):**
+  Pools order-symmetric 7-way entailment distributions geometrically and screens
+  every rival relation carrying \(\ge 5\%\) mass plus venue dispute-clause
+  asymmetries before certifying fills; couples discovered clusters to exact
+  cross-contract shadow quoting (`CombinatorialMarketMaker`), fragility-ordered
+  partial-fill legging with emergency unwind (`SequentialLegger`), and exact
+  early-unwind capital-velocity recycling (`CapitalVelocityAllocator`).

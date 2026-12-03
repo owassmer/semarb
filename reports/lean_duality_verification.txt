@@ -23,3 +23,7 @@
 'SemArb.payoff_widening_monotone' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SemArb.world_widening_monotone' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SemArb.cross_eval_phantom_profit_bound' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SemArb.dated_calendar_funded_npv_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SemArb.executable_subset_monotone' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SemArb.dynamic_filtration_weak_duality' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SemArb.dynamic_dominates_static' depends on axioms: [propext, Classical.choice, Quot.sound]
