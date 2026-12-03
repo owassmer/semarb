@@ -156,6 +156,12 @@ class LiveRiskController:
             return False, f"below_min_notional:{float(notional):.2f}"
         venue_eq = self.current_equity_by_venue.get(req.venue, Fraction(0))
         max_notional = venue_eq * self.max_single_trade_fraction
+        # Wave 25 Micro-Venue Unlock: when a secondary venue holds <$15 (<=25% of total multi-venue portfolio,
+        # e.g., Kalshi $5.38 inside $237 total), prevent $1.00 min-notional deadlock while strictly capping <=3% total equity!
+        if venue_eq < Fraction(15) and self.total_current_equity >= venue_eq * 4:
+            micro_cap = min(venue_eq * Fraction(70, 100), self.total_current_equity * Fraction(3, 100))
+            if micro_cap > max_notional:
+                max_notional = micro_cap
         if notional > max_notional:
             return False, f"exceeds_max_trade_notional:{float(notional):.2f}>{float(max_notional):.2f}"
         return True, None

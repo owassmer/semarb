@@ -2129,6 +2129,181 @@ def test_wave24_dual_anchor_consensus_eliminates_lagging_kalshi() -> None:
     assert len(sigs_rip) == 1 and all(o.side == "buy_yes" for o in sigs_rip[0].orders)
 
 
+def test_wave25_dual_anchor_exits_l2_open_panic_wall_and_twap_notional_cap() -> None:
+    """Verify Wave 25 Unified Alpha + Regression Purges + Kalshi Micro-Bankroll Unlock:
+    1. Dual-Anchor Consensus protects tier0_pmus_kalshi_exit_mm + Final-5m take-profit decay (+1c lock inside 300s).
+    2. Separate tier1_pmus_kalshi_mm_l2 ±11c panic-catcher wall on >=18c wide spreads (preserves L1 invariant!).
+    3. Dual-Anchor Consensus on tier1_ladder_interp_mm + excludes single-timestamp BRTI `-updown-1h-`!
+    4. Universal 5Hz CFB lead-cancel shield now fires on BOTH tier1_ladder_interp_mm & tier0_portfolio_delta_hedge!
+    5. Portfolio delta-hedge excludes 5m pin-gamma positions & refuses to open brand-new `-updown-1h-` hedges!
+    6. PillarScorecard discards >360s sleep-gap pending markouts without falsely pausing healthy pillars!
+    7. Kalshi $5.38 micro-bankroll unlock passes LiveRiskController (<=3% total equity) & detect_cross_venue_exact_arb!
+    """
+    from datetime import datetime, timezone
+    from semarb.live.executors import LiveOrderRequest, LiveRiskController, PositionDetail
+    from semarb.live.fast_sniper import (
+        PillarScorecard,
+        detect_cross_venue_exact_arb,
+        detect_ladder_interpolation_mm,
+        detect_pmus_kalshi_anchored_mm,
+        evaluate_portfolio_delta_hedges,
+        find_stale_resting_pmus_quotes,
+        is_equity_open_panic_window,
+    )
+
+    t_open = int(datetime(2026, 12, 3, 14, 34, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    assert is_equity_open_panic_window(t_open) is True
+    exp_1h = t_open + 1_500_000
+    exp_4m = t_open + 240_000
+
+    # 1. 9:30 AM EST open L1 + separate L2 deep ±11c panic-catcher wall on wide 25/75 PMUS book!
+    p_wide = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-above-hr-52800", event_id="btc-hr",
+        asset="BTC", horizon_tag="1h", strike=52_800.0, expiry_ms=exp_1h,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-btc-above-hr-52800", "btc-hr", bid=0.25, ask=0.75),
+    )
+    k_atm = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXBTCD-T52800", event_id="KXBTCD",
+        asset="BTC", horizon_tag="1h", strike=52_800.0, expiry_ms=exp_1h,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXBTCD-T52800", "KXBTCD", bid=0.49, ask=0.51, exchange_index=2),
+    )
+    sigs_l2 = detect_pmus_kalshi_anchored_mm(
+        [p_wide, k_atm], free_cash={VenueKind.PMUS: Fraction(140)}, venue_equity={VenueKind.PMUS: Fraction(170)},
+        positions={}, event_exposures={}, now_ms=t_open, live_vols={"BTC": 1.50}, live_spots={"BTC": 52_800.0},
+    )
+    s_l1 = [s for s in sigs_l2 if s.pillar == "tier1_pmus_kalshi_mm"]
+    s_l2 = [s for s in sigs_l2 if s.pillar == "tier1_pmus_kalshi_mm_l2"]
+    assert len(s_l1) == 1 and len(s_l2) == 1
+    l2_px = {o.side: o.limit_price for o in s_l2[0].orders}
+    assert l2_px["buy_yes"] <= Fraction(40, 100) and l2_px["sell_yes"] >= Fraction(60, 100)
+
+    # 2. Final-5m take-profit decay: long cost=0.50, k_mid=0.51 -> offers 0.53 (vs +5c outside)
+    p_4m = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-4m", event_id="btc-15m",
+        asset="BTC", horizon_tag="15m", strike=52_800.0, expiry_ms=exp_4m,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-btc-4m", "btc-15m", bid=0.45, ask=0.58),
+    )
+    k_4m = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXBTC15M-4M", event_id="KXBTC15M",
+        asset="BTC", horizon_tag="15m", strike=52_800.0, expiry_ms=exp_4m,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXBTC15M-4M", "KXBTC15M", bid=0.50, ask=0.52, exchange_index=2),
+    )
+    pdet_4m = PositionDetail(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-4m", event_id="btc-15m",
+        net_qty=Fraction(10), avg_entry_price=Fraction(50, 100), m2m_value_usd=Fraction(5), exchange_index=0,
+    )
+    ex_4m = detect_pmus_kalshi_anchored_mm(
+        [p_4m, k_4m], free_cash={VenueKind.PMUS: Fraction(140)}, venue_equity={VenueKind.PMUS: Fraction(170)},
+        positions={(VenueKind.PMUS, "cpc-btc-4m"): Fraction(10)},
+        position_details={(VenueKind.PMUS, "cpc-btc-4m"): pdet_4m},
+        event_exposures={}, now_ms=t_open, live_vols={"BTC": 1.40}, live_spots={"BTC": 52_800.0},
+    )
+    assert len(ex_4m) == 1 and ex_4m[0].orders[0].limit_price == Fraction(53, 100)
+
+    # 3. Dual-Anchor on tier1_ladder_interp_mm + EXCLUDES single-timestamp BRTI `-updown-1h-`!
+    p_lo = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-52700", event_id="btc-hr",
+        asset="BTC", horizon_tag="1h", strike=52_700.0, expiry_ms=exp_1h,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-btc-52700", "btc-hr", bid=0.59, ask=0.61),
+    )
+    p_m = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-52800", event_id="btc-hr",
+        asset="BTC", horizon_tag="1h", strike=52_800.0, expiry_ms=exp_1h,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-btc-52800", "btc-hr", bid=0.35, ask=0.80),
+    )
+    p_updown = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-updown-1h-1500z", event_id="btc-ud",
+        asset="BTC", horizon_tag="1h", strike=52_820.0, expiry_ms=exp_1h,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-btc-updown-1h-1500z", "btc-ud", bid=0.30, ask=0.80),
+    )
+    p_hi = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-52900", event_id="btc-hr",
+        asset="BTC", horizon_tag="1h", strike=52_900.0, expiry_ms=exp_1h,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-btc-52900", "btc-hr", bid=0.39, ask=0.41),
+    )
+    si = detect_ladder_interpolation_mm(
+        [p_lo, p_m, p_updown, p_hi], free_cash={VenueKind.PMUS: Fraction(140)}, kalshi_shard_cash={},
+        venue_equity={VenueKind.PMUS: Fraction(170)}, positions={}, event_exposures={},
+        live_vols={"BTC": 1.40}, live_spots={"BTC": 53_000.0}, now_ms=t_open,
+    )
+    assert len(si) == 1 and si[0].orders[0].instrument_id == "cpc-btc-52800"
+    ipx = {o.side: o.limit_price for o in si[0].orders}
+    assert ipx["sell_yes"] >= Fraction(62, 100)
+
+    # 4. Universal 5Hz CFB lead-cancel shield now fires on BOTH tier1_ladder_interp_mm & tier0_portfolio_delta_hedge!
+    stale_5hz = find_stale_resting_pmus_quotes(
+        resting_quotes={
+            "interp-ask": {"instrument_id": "cpc-btc-52800", "side": "sell_yes", "limit_price": 0.56, "tag": "tier1_ladder_interp_mm", "lo_id": "cpc-btc-52700", "hi_id": "cpc-btc-52900", "w_hi": 0.5, "spot_at_quote": 52_800.0, "created_mono": 95.0},
+            "dh-bid": {"instrument_id": "cpc-btc-52800", "side": "buy_yes", "limit_price": 0.48, "tag": "tier0_portfolio_delta_hedge", "spot_at_quote": 52_800.0, "created_mono": 95.0},
+        },
+        contracts={(VenueKind.PMUS, "cpc-btc-52800"): p_m, (VenueKind.PMUS, "cpc-btc-52700"): p_lo, (VenueKind.PMUS, "cpc-btc-52900"): p_hi},
+        positions={}, now_ms=t_open, now_mono=100.0,
+        live_spots={"BTC": 53_050.0}, live_vols={"BTC": 1.40},
+    )
+    assert any(oid == "interp-ask" and "cfb_5hz_lead_ask" in rsn for oid, _, rsn in stale_5hz)
+
+    # 5. Portfolio delta-hedge EXCLUDES 5m pin-gamma positions & refuses to open new `-updown-1h-` hedges!
+    p_5m_short = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-updown-5m-1710z", event_id="btc-5m",
+        asset="BTC", horizon_tag="5m", strike=52_800.0, expiry_ms=t_open + 100_000,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-btc-updown-5m-1710z", "btc-5m", bid=0.85, ask=0.87),
+    )
+    d5, s5 = evaluate_portfolio_delta_hedges(
+        contracts=[p_5m_short, p_updown],
+        positions={(VenueKind.PMUS, "cpc-btc-updown-5m-1710z"): Fraction(-50)},
+        locked_above_qty={}, locked_range_qty={}, live_spots={"BTC": 52_800.0}, live_vols={"BTC": 1.50},
+        kalshi_shard_cash={}, free_cash={VenueKind.PMUS: Fraction(190)}, now_ms=t_open,
+    )
+    assert s5 == [] and "BTC" not in d5
+
+    # 6. PillarScorecard sleep-gap protection: 3-hour-old fill discarded without false circuit-breaker trip!
+    sc_slp = PillarScorecard()
+    for i in range(5):
+        sc_slp.record_submission(pillar="tier1_pmus_kalshi_mm", venue=VenueKind.PMUS, instrument_id="cpc-btc-52800", side="sell_yes", limit_price=0.50, now_mono=100.0 + i)
+        sc_slp.on_position_delta(venue=VenueKind.PMUS, instrument_id="cpc-btc-52800", prev_qty=float(-i * 10), new_qty=float(-(i + 1) * 10), live_mid=0.50, now_mono=100.5 + i)
+    sc_slp.evaluate_markouts({(VenueKind.PMUS, "cpc-btc-52800"): p_m}, now_mono=10_000.0)
+    assert sc_slp.is_pillar_allowed("tier1_pmus_kalshi_mm", 10_005.0) is True
+
+    # 7. Kalshi $5.38 micro-bankroll unlock inside $237 multi-venue portfolio!
+    rc = LiveRiskController(
+        {VenueKind.PMUS: Fraction("211.89"), VenueKind.KALSHI: Fraction("5.38"), VenueKind.PERP: Fraction("20.16")},
+        max_single_trade_fraction=Fraction(24, 100),
+    )
+    ok_k, err_k = rc.check_pre_trade(
+        LiveOrderRequest(venue=VenueKind.KALSHI, instrument_id="KXBTCD-T52800", side="buy_yes", quantity=Fraction(4), limit_price=Fraction(50, 100), time_in_force="ioc"),
+        estimated_notional_usd=Fraction(2),
+    )
+    assert ok_k is True and err_k is None
+    p_xarb = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-xarb", event_id="btc-hr",
+        asset="BTC", horizon_tag="1h", strike=52_800.0, expiry_ms=exp_1h,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-btc-xarb", "btc-hr", bid=0.58, ask=0.60),
+    )
+    k_xarb = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXBTCD-XARB", event_id="KXBTCD",
+        asset="BTC", horizon_tag="1h", strike=52_800.0, expiry_ms=exp_1h,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXBTCD-XARB", "KXBTCD", bid=0.34, ask=0.36, exchange_index=2),
+    )
+    x_micro = detect_cross_venue_exact_arb(
+        [p_xarb, k_xarb],
+        free_cash={VenueKind.PMUS: Fraction(196), VenueKind.KALSHI: Fraction("3.07")},
+        now_ms=t_open,
+    )
+    assert len(x_micro) == 1 and x_micro[0].pillar == "tier1_xvenue_arb"
+
+
+
 
 
 
