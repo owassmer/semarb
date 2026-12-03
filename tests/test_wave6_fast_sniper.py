@@ -1702,6 +1702,88 @@ def test_wave18_cfb_5hz_lead_shield_macro_buffer_and_anti_regressions() -> None:
     assert len(x515) == 1 and x515[0].pillar == "tier1_same_expiry_15m_1h_arb"
 
 
+def test_wave19_orphan_reconciler_and_queue_priority_shield() -> None:
+    """Verify Wave 19 Vector-1:
+    1. find_orphan_exchange_orders catches untracked exchange GTC orders on BOTH PMUS & Kalshi while preserving healthy tracked quotes!
+    2. Prunes dead tracked quotes (>12s old & no longer open on exchange) while sparing newly placed quotes (<12s grace)!
+    3. Queue-priority age ceiling keeps healthy 5Hz-shielded tier0_pmus_kalshi_exit_mm alive at 60s (vs old 40s nuke) while still cancelling at 125s!
+    """
+    from datetime import datetime, timezone
+    from semarb.live.fast_sniper import (
+        find_orphan_exchange_orders,
+        find_stale_resting_pmus_quotes,
+    )
+
+    now_dt = datetime(2026, 12, 3, 13, 24, 0, tzinfo=timezone.utc)
+    now_ms = int(now_dt.timestamp() * 1000)
+    exp_ms = now_ms + 1_800_000
+
+    p_btc = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-above-hr-51800", event_id="pmus-btc-hr",
+        asset="BTC", horizon_tag="1h", strike=51_800.0, expiry_ms=exp_ms,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-btc-above-hr-51800", "pmus-btc-hr", bid=0.40, ask=0.60),
+    )
+    k_btc = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXBTCD-T51800", event_id="KXBTCD",
+        asset="BTC", horizon_tag="1h", strike=51_800.0, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXBTCD-T51800", "KXBTCD", bid=0.49, ask=0.51, exchange_index=2),
+    )
+    cmap = {(VenueKind.PMUS, p_btc.instrument_id): p_btc, (VenueKind.KALSHI, k_btc.instrument_id): k_btc}
+
+    # 1. Orphan detection + dead-quote pruning + fresh-quote grace period
+    pm_orph, k_orph, dead_pm, dead_k = find_orphan_exchange_orders(
+        open_orders={
+            VenueKind.PMUS: [
+                {"id": "pm-tracked-live", "marketSlug": p_btc.instrument_id},
+                {"id": "pm-orphan-1", "marketSlug": "cpceth-orphan"},
+            ],
+            VenueKind.KALSHI: [
+                {"order_id": "k-tracked-live", "ticker": k_btc.instrument_id},
+                {"order_id": "k-orphan-1", "ticker": k_btc.instrument_id},
+            ],
+        },
+        tracked_pmus_quotes={
+            "pm-tracked-live": {"created_mono": 50.0},
+            "pm-dead-filled": {"created_mono": 70.0},   # 30s old, gone from exchange -> PRUNE!
+            "pm-brand-new": {"created_mono": 96.0},     # 4s old -> SPARE (within 12s grace)!
+        },
+        tracked_kalshi_quotes={
+            "k-tracked-live": {"created_mono": 50.0},
+            "k-dead-filled": {"created_mono": 60.0},
+        },
+        contracts=cmap,
+        now_mono=100.0,
+    )
+    assert pm_orph == [("pm-orphan-1", "cpceth-orphan")]
+    assert k_orph == [("k-orphan-1", 2)]
+    assert dead_pm == ["pm-dead-filled"]
+    assert dead_k == ["k-dead-filled"]
+
+    # 2. Healthy 5Hz-shielded tier0_pmus_kalshi_exit_mm survives 60s (keeps front-of-book queue priority!), cancels at 125s!
+    stale_60 = find_stale_resting_pmus_quotes(
+        resting_quotes={
+            "ex-healthy": {
+                "instrument_id": p_btc.instrument_id, "side": "sell_yes", "limit_price": 0.56,
+                "tag": "tier0_pmus_kalshi_exit_mm", "k_anchor": k_btc.instrument_id,
+                "spot_at_quote": 51_800.0, "created_mono": 40.0,
+            },
+            "ex-old": {
+                "instrument_id": p_btc.instrument_id, "side": "sell_yes", "limit_price": 0.56,
+                "tag": "tier0_pmus_kalshi_exit_mm", "k_anchor": k_btc.instrument_id,
+                "spot_at_quote": 51_800.0, "created_mono": -25.0,
+            },
+        },
+        contracts=cmap,
+        positions={(VenueKind.PMUS, p_btc.instrument_id): Fraction(10)},
+        now_ms=now_ms, now_mono=100.0, live_spots={"BTC": 51_800.0}, live_vols={"BTC": 1.50},
+    )
+    stale_ids = {oid for oid, _, _ in stale_60}
+    assert "ex-healthy" not in stale_ids and "ex-old" in stale_ids
+
+
+
 
 
 

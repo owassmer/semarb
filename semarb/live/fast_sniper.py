@@ -1056,7 +1056,15 @@ def find_stale_resting_pmus_quotes(
         k_anchor = str(q.get("k_anchor") or "")
         created_mono = float(q.get("created_mono") or 0.0)
 
-        age_lim = 25.0 if tag in ("tier1_pmus_5m_mm", "tier0_pmus_5m_exit_mm") else max_age_sec
+        # Wave 19 Queue-Priority-Preserving Age Ceilings (healthy 5Hz-shielded quotes keep front-of-book queue priority!)
+        if tag in ("tier1_pmus_5m_mm", "tier0_pmus_5m_exit_mm"):
+            age_lim = 35.0
+        elif tag == "tier0_pmus_kalshi_exit_mm":
+            age_lim = max(max_age_sec, 120.0)
+        elif tag == "tier1_pmus_kalshi_mm":
+            age_lim = max(max_age_sec, 75.0)
+        else:
+            age_lim = max_age_sec
         if now_mono - created_mono >= age_lim:
             to_cancel.append((oid, slug, "max_age"))
             continue
@@ -1159,6 +1167,65 @@ def find_stale_resting_pmus_quotes(
             to_cancel.append((oid, slug, f"adverse_pmus_ask({px:.2f}<{p_k_mid + min_cushion:.2f})"))
 
     return to_cancel
+
+
+def find_orphan_exchange_orders(
+    *,
+    open_orders: dict[VenueKind, list[dict[str, Any]]],
+    tracked_pmus_quotes: dict[str, dict[str, Any]],
+    tracked_kalshi_quotes: dict[str, dict[str, Any]],
+    contracts: dict[tuple[VenueKind, str], TrackedContract],
+    now_mono: float,
+    prune_grace_sec: float = 12.0,
+) -> tuple[list[tuple[str, str]], list[tuple[str, int]], list[str], list[str]]:
+    """Wave 19 Vector-1: Surgical Exchange-Reconciled Orphan Sweeper & Dead-Quote Pruner!
+
+    Replaces the blunt 40-second `cancel_all_open_orders` nuke (which destroyed queue priority on healthy
+    5Hz-shielded quotes and left boot-time orphans unshielded for 40s!):
+      - Returns `(pmus_orphans, kalshi_orphans, dead_pmus_ids, dead_kalshi_ids)`:
+        * `pmus_orphans`: `[(order_id, market_slug), ...]` open on PMUS but NOT in `tracked_pmus_quotes`
+        * `kalshi_orphans`: `[(order_id, exchange_index), ...]` open on Kalshi but NOT in `tracked_kalshi_quotes`
+        * `dead_pmus_ids` / `dead_kalshi_ids`: tracked quotes >= `prune_grace_sec` old that are NO LONGER open
+          on the exchange (filled/expired -> free up `active_*_sides` slots cleanly!).
+    """
+    pmus_open = open_orders.get(VenueKind.PMUS) or []
+    kalshi_open = open_orders.get(VenueKind.KALSHI) or []
+
+    live_pmus_ids: set[str] = set()
+    pmus_orphans: list[tuple[str, str]] = []
+    for o in pmus_open:
+        oid = str(o.get("id") or o.get("orderId") or o.get("order_id") or "")
+        mslug = str(o.get("marketSlug") or o.get("market_slug") or "")
+        if not oid:
+            continue
+        live_pmus_ids.add(oid)
+        if oid not in tracked_pmus_quotes:
+            pmus_orphans.append((oid, mslug))
+
+    live_kalshi_ids: set[str] = set()
+    kalshi_orphans: list[tuple[str, int]] = []
+    for o in kalshi_open:
+        oid = str(o.get("order_id") or o.get("id") or "")
+        tkr = str(o.get("ticker") or "")
+        if not oid:
+            continue
+        live_kalshi_ids.add(oid)
+        if oid not in tracked_kalshi_quotes:
+            tc = contracts.get((VenueKind.KALSHI, tkr))
+            ex_idx = int(tc.exchange_index) if tc is not None else int(o.get("exchange_index") or 2)
+            kalshi_orphans.append((oid, ex_idx))
+
+    dead_pmus = [
+        oid
+        for oid, q in tracked_pmus_quotes.items()
+        if oid not in live_pmus_ids and (now_mono - float(q.get("created_mono") or 0.0)) >= prune_grace_sec
+    ]
+    dead_kalshi = [
+        oid
+        for oid, q in tracked_kalshi_quotes.items()
+        if oid not in live_kalshi_ids and (now_mono - float(q.get("created_mono") or 0.0)) >= prune_grace_sec
+    ]
+    return pmus_orphans, kalshi_orphans, dead_pmus, dead_kalshi
 
 
 def detect_ladder_interpolation_mm(
@@ -3809,6 +3876,7 @@ class FastDualWSSniper:
         self.ws_frames_kalshi = 0
         self.eval_runs = 0
         self.last_eval_ms = 0.0
+        self.shield_cancels_by_reason: dict[str, int] = {}
         self.last_top_signals: list[FastSignal] = []
         self.orders_sent = 0
         self.orders_accepted = 0
@@ -4371,8 +4439,10 @@ class FastDualWSSniper:
                 )
                 if stale_quotes:
                     async with self.exec_lock:
-                        for oid, ex_idx, _reason in stale_quotes:
+                        for oid, ex_idx, reason in stale_quotes:
                             self.resting_range_quotes.pop(oid, None)
+                            rkey = reason.split("(")[0]
+                            self.shield_cancels_by_reason[rkey] = self.shield_cancels_by_reason.get(rkey, 0) + 1
                             if self.router.is_live_armed:
                                 try:
                                     await asyncio.to_thread(
@@ -4384,7 +4454,7 @@ class FastDualWSSniper:
                                 except Exception:
                                     pass
 
-            # Wave 12 Sub-Second Adverse-Selection Shield on resting Kalshi-anchored PMUS quotes!
+            # Wave 12/18/19 Sub-Second Adverse-Selection & 5Hz CFB Lead Shield on resting PMUS quotes!
             if self.resting_pmus_quotes:
                 stale_pmus = find_stale_resting_pmus_quotes(
                     resting_quotes=self.resting_pmus_quotes,
@@ -4397,8 +4467,10 @@ class FastDualWSSniper:
                 )
                 if stale_pmus:
                     async with self.exec_lock:
-                        for oid, mslug, _reason in stale_pmus:
+                        for oid, mslug, reason in stale_pmus:
                             self.resting_pmus_quotes.pop(oid, None)
+                            rkey = reason.split("(")[0]
+                            self.shield_cancels_by_reason[rkey] = self.shield_cancels_by_reason.get(rkey, 0) + 1
                             if self.router.is_live_armed:
                                 try:
                                     await asyncio.to_thread(
@@ -4876,18 +4948,47 @@ class FastDualWSSniper:
                     print(f"[bg_sync] discover error: {exc}", flush=True)
                 last_disc_ts = now_mono
 
-            # 4. Stale resting quote cancel hygiene every 4th sync (~40s) so 5Hz moves never pick off stale MM quotes!
-            if self.router.is_live_armed and self.dashboard_cycle % 4 == 0 and (
-                self.open_orders.get(VenueKind.PMUS) or self.open_orders.get(VenueKind.KALSHI) or self.router._tracked_kalshi_orders
-            ):
-                try:
-                    async with self.exec_lock:
-                        await asyncio.to_thread(self.router.cancel_all_open_orders, dry_run=False)
-                        self.resting_range_quotes.clear()
-                        self.resting_pmus_quotes.clear()
-                    self.open_orders = {VenueKind.PMUS: [], VenueKind.KALSHI: []}
-                except Exception as exc:
-                    print(f"[bg_sync] cancel error: {exc}", flush=True)
+            # 4. Wave 19 Surgical Exchange-Reconciled Orphan Sweeper & Dead-Quote Pruner (replaces blunt 40s cancel_all nuke!)
+            # Preserves front-of-book queue priority on healthy 5Hz-shielded quotes while guaranteeing ZERO untracked orphans!
+            if self.router.is_live_armed:
+                pm_orphans, k_orphans, dead_pm, dead_k = find_orphan_exchange_orders(
+                    open_orders=self.open_orders,
+                    tracked_pmus_quotes=self.resting_pmus_quotes,
+                    tracked_kalshi_quotes=self.resting_range_quotes,
+                    contracts=self.contracts,
+                    now_mono=now_mono,
+                )
+                if pm_orphans or k_orphans or dead_pm or dead_k:
+                    try:
+                        async with self.exec_lock:
+                            for oid in dead_pm:
+                                self.resting_pmus_quotes.pop(oid, None)
+                            for oid in dead_k:
+                                self.resting_range_quotes.pop(oid, None)
+                            for oid, mslug in pm_orphans:
+                                self.shield_cancels_by_reason["orphan_pmus"] = self.shield_cancels_by_reason.get("orphan_pmus", 0) + 1
+                                try:
+                                    await asyncio.to_thread(
+                                        self.router.cancel_pmus_order,
+                                        oid,
+                                        market_slug=mslug,
+                                        dry_run=False,
+                                    )
+                                except Exception:
+                                    pass
+                            for oid, ex_idx in k_orphans:
+                                self.shield_cancels_by_reason["orphan_kalshi"] = self.shield_cancels_by_reason.get("orphan_kalshi", 0) + 1
+                                try:
+                                    await asyncio.to_thread(
+                                        self.router.cancel_kalshi_order,
+                                        oid,
+                                        exchange_index=ex_idx,
+                                        dry_run=False,
+                                    )
+                                except Exception:
+                                    pass
+                    except Exception as exc:
+                        print(f"[bg_sync] orphan reconcile error: {exc}", flush=True)
 
             # 5. Refresh live OPRA IBIT + SPY + QQQ 95% ES every 5 minutes (wires equity crash stress into opra_stress!)
             if now_mono - last_opra_ts >= 300.0:
@@ -5035,6 +5136,8 @@ class FastDualWSSniper:
                     "hot_eval_runs": self.eval_runs,
                     "last_eval_ms": self.last_eval_ms,
                     "tracked_contracts": len(self.contracts),
+                    "shield_cancels": dict(self.shield_cancels_by_reason),
+                    "tracked_resting_pmus": len(self.resting_pmus_quotes),
                 },
                 "opra_tail_stress_mult": round(self.opra_stress, 4),
                 "opra_stress_crypto": round(self.opra_stress_crypto, 4),
@@ -5097,6 +5200,13 @@ class FastDualWSSniper:
                 except Exception:
                     pass
                 await asyncio.sleep(0.30)
+
+            # Wave 19 Boot-Time Clean Sweep: cancel ANY stale GTC orders inherited from prior daemon BEFORE starting trading!
+            if self.router.is_live_armed:
+                try:
+                    await asyncio.to_thread(self.router.cancel_all_open_orders, dry_run=False)
+                except Exception as exc:
+                    print(f"[boot] clean sweep warning: {exc}", flush=True)
 
             # Seed initial positions BEFORE discovering contracts so ALL held positions are pinned on WS!
             self.positions = await asyncio.to_thread(self.sync_router.fetch_positions)
