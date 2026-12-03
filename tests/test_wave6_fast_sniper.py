@@ -1946,6 +1946,89 @@ def test_wave21_twap_multistrike_turbo_deep_winner_recycle_and_scorecard_cushion
     assert fb_px["buy_yes"] == Fraction(46, 100) and fb_px["sell_yes"] == Fraction(54, 100)
 
 
+def test_wave22_breakout_pause_correlated_sum_delta_and_horizon_shield() -> None:
+    """Verify Wave 22 Vector 1 + Vector 2 Combined:
+    1. 5Hz Velocity Breakout Circuit-Breaker pauses sell_yes across ALL correlated cryptos when BTC jumps >= +35bp in 90s!
+    2. Correlated cross-asset sum-delta cap blocks sell_yes on ETH even when ETH delta is -$4 if BTC+ETH+SOL sum <= -$12/1%!
+    3. Horizon-isolated 1h delta fires hedge when -40 SOL 1h is masked by an expiring +35 SOL 15m long!
+    4. Fast 4-markout PillarScorecard circuit-breaker trips on severe -12c/contract adverse selection!
+    """
+    from semarb.live.fast_sniper import (
+        PillarScorecard,
+        compute_breakout_pause_sides,
+        detect_pmus_kalshi_anchored_mm,
+        evaluate_portfolio_delta_hedges,
+    )
+
+    now_ms = 1_700_000_000_000
+    exp_1h = now_ms + 1_800_000
+    exp_15m = now_ms + 180_000
+
+    # 1. BTC jumps +50bp in 60s -> pauses sell_yes across BTC, ETH, SOL, XRP, DOGE!
+    btc_rip = deque([(now_ms - 60_000, 52_000.0), (now_ms - 1_000, 52_260.0)])
+    p_brk = compute_breakout_pause_sides({"BTC": btc_rip}, now_ms)
+    assert "sell_yes" in p_brk.get("BTC", set()) and "sell_yes" in p_brk.get("ETH", set()) and "sell_yes" in p_brk.get("SOL", set())
+    assert "buy_yes" not in p_brk.get("ETH", set())
+
+    # 2. Correlated sum-delta (-$16 total across BTC -$7, ETH -$4, SOL -$5) blocks sell_yes on ETH!
+    p_eth = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpceth-1550", event_id="eth-hr",
+        asset="ETH", horizon_tag="1h", strike=1550.0, expiry_ms=exp_1h,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpceth-1550", "eth-hr", bid=0.35, ask=0.65),
+    )
+    k_eth = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETHD-1550", event_id="KXETHD",
+        asset="ETH", horizon_tag="1h", strike=1550.0, expiry_ms=exp_1h,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXETHD-1550", "KXETHD", bid=0.49, ask=0.51, exchange_index=2),
+    )
+    s_sum = detect_pmus_kalshi_anchored_mm(
+        [p_eth, k_eth], free_cash={VenueKind.PMUS: Fraction(100)}, venue_equity={VenueKind.PMUS: Fraction(200)},
+        positions={}, event_exposures={}, now_ms=now_ms, live_vols={"ETH": 1.40},
+        portfolio_delta_1pct={"BTC": -7.0, "ETH": -4.0, "SOL": -5.0},
+    )
+    assert len(s_sum) == 1 and all(o.side == "buy_yes" for o in s_sum[0].orders)
+
+    # 3. Horizon-isolated 1h delta: -40 SOL 1h masked by +15 SOL 15m -> still triggers buy_yes hedge!
+    sol_1h = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpcsol-65-1h", event_id="sol-hr",
+        asset="SOL", horizon_tag="1h", strike=65.0, expiry_ms=exp_1h,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpcsol-65-1h", "sol-hr", bid=0.48, ask=0.52),
+    )
+    sol_15m = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpcsol-65-15m", event_id="sol-15m",
+        asset="SOL", horizon_tag="15m", strike=65.0, expiry_ms=exp_15m,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpcsol-65-15m", "sol-15m", bid=0.48, ask=0.52),
+    )
+    deltas_h, dh_sigs = evaluate_portfolio_delta_hedges(
+        contracts=[sol_1h, sol_15m],
+        positions={(VenueKind.PMUS, "cpcsol-65-1h"): Fraction(-60), (VenueKind.PMUS, "cpcsol-65-15m"): Fraction(20)},
+        locked_above_qty={}, locked_range_qty={},
+        live_spots={"SOL": 65.0}, live_vols={"SOL": 1.50},
+        kalshi_shard_cash={}, free_cash={VenueKind.PMUS: Fraction(100)}, now_ms=now_ms,
+    )
+    assert "CRYPTO_SUM" in deltas_h
+    assert len(dh_sigs) == 1 and dh_sigs[0].orders[0].side == "buy_yes"
+
+    # 4. Fast 4-markout PillarScorecard circuit-breaker trips on severe -12c adverse selection!
+    sc4 = PillarScorecard()
+    c_bad = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-bad4", event_id="ev-b4",
+        asset="BTC", horizon_tag="1h", strike=52_500.0, expiry_ms=exp_1h,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-bad4", "ev-b4", bid=0.61, ask=0.63),
+    )
+    for i in range(4):
+        sc4.record_submission(pillar="tier1_ladder_interp_mm", venue=VenueKind.PMUS, instrument_id="cpc-bad4", side="sell_yes", limit_price=0.50, now_mono=100.0 + i)
+        sc4.on_position_delta(venue=VenueKind.PMUS, instrument_id="cpc-bad4", prev_qty=float(-i * 10), new_qty=float(-(i + 1) * 10), live_mid=0.50, now_mono=100.5 + i)
+    sc4.evaluate_markouts({(VenueKind.PMUS, "cpc-bad4"): c_bad}, now_mono=180.0)
+    assert sc4.is_pillar_allowed("tier1_ladder_interp_mm", 185.0) is False
+
+
+
 
 
 

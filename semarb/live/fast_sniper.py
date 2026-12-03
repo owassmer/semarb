@@ -139,6 +139,48 @@ def is_macro_shock_buffer_window(now_ms: int) -> bool:
     return (13.475 <= utc_hr <= 13.542) or (14.483 <= utc_hr <= 14.533)
 
 
+def compute_breakout_pause_sides(
+    twap_1s_buffers: dict[str, deque[tuple[int, float]]] | None,
+    now_ms: int,
+    *,
+    threshold_bps: float = 35.0,
+    lookback_ms: int = 90_000,
+) -> dict[str, set[str]]:
+    """Wave 22 Vector-2: 5Hz Velocity Breakout Circuit-Breaker for passive crypto MM!
+
+    If BTC or an individual crypto asset moves >= +35bp in <= 90s, pauses counter-trend `sell_yes` entry
+    quotes across correlated crypto (never accumulate short gamma into a vertical squeeze!). If <= -35bp
+    in <= 90s, pauses counter-trend `buy_yes` entry quotes across correlated crypto!
+    """
+    if not twap_1s_buffers:
+        return {}
+    crypto_syms = ("BTC", "ETH", "SOL", "XRP", "DOGE")
+    cutoff = now_ms - lookback_ms
+    paused: dict[str, set[str]] = {}
+    btc_dir = 0
+    for sym in crypto_syms:
+        buf = twap_1s_buffers.get(sym)
+        if not buf or len(buf) < 2:
+            continue
+        pts = [px for ts, px in buf if ts >= cutoff and px > 0]
+        if len(pts) < 2:
+            continue
+        ret_bps = (pts[-1] / pts[0] - 1.0) * 10_000.0
+        if ret_bps >= threshold_bps:
+            paused.setdefault(sym, set()).add("sell_yes")
+            if sym == "BTC":
+                btc_dir = 1
+        elif ret_bps <= -threshold_bps:
+            paused.setdefault(sym, set()).add("buy_yes")
+            if sym == "BTC":
+                btc_dir = -1
+    if btc_dir != 0:
+        b_side = "sell_yes" if btc_dir > 0 else "buy_yes"
+        for sym in crypto_syms:
+            paused.setdefault(sym, set()).add(b_side)
+    return paused
+
+
 @dataclass
 class FillMarkoutEntry:
     pillar: str
@@ -262,11 +304,14 @@ class PillarScorecard:
     def _record_score(self, pillar: str, cents: float, usd: float, now_mono: float) -> None:
         dq = self._markouts.setdefault(pillar, deque(maxlen=self._max_hist))
         dq.append((cents, usd))
-        if pillar in self.THROTTLEABLE_PILLARS and len(dq) >= 5:
-            mean_c = sum(x[0] for x in dq) / len(dq)
-            tot_usd = sum(x[1] for x in dq)
-            if mean_c <= -1.5 and tot_usd <= -1.50:
-                self._paused_until[pillar] = max(self._paused_until.get(pillar, 0.0), now_mono + 900.0)
+        if pillar in self.THROTTLEABLE_PILLARS:
+            n = len(dq)
+            if n >= 4:
+                mean_c = sum(x[0] for x in dq) / n
+                tot_usd = sum(x[1] for x in dq)
+                # Wave 22 Fast Circuit-Breaker: trips at 4 markouts if severe (<= -2.0c & <= -$2.00) or 5 markouts (<= -1.5c & <= -$1.50)!
+                if (n >= 5 and mean_c <= -1.5 and tot_usd <= -1.50) or (mean_c <= -2.0 and tot_usd <= -2.00):
+                    self._paused_until[pillar] = max(self._paused_until.get(pillar, 0.0), now_mono + 900.0)
 
     def is_pillar_allowed(self, pillar: str, now_mono: float) -> bool:
         if pillar not in self.THROTTLEABLE_PILLARS:
@@ -699,6 +744,7 @@ def detect_pmus_kalshi_anchored_mm(
     live_vols: dict[str, float] | None = None,
     portfolio_delta_1pct: dict[str, float] | None = None,
     size_mult: float = 1.0,
+    breakout_paused_sides: dict[str, set[str]] | None = None,
 ) -> list[FastSignal]:
     """Wave 12 Vector-2: Model-Free 0%-Fee PMUS Cross-Venue Market Maker Anchored Off Kalshi's 1c-Wide Live Books!
 
@@ -901,12 +947,15 @@ def detect_pmus_kalshi_anchored_mm(
             min_edge_c += 1
         max_tranche_q = max(2, int(round(max_tranche_q * eff_mult)))
         cash_frac = cash_frac * eff_mult
-        # Wave 16/17/18 Portfolio-Delta-Aware Guard + Gentle Avellaneda-Stoikov Skew (clamped ±2c) + Max 2/asset/side!
-        d_asset = float((portfolio_delta_1pct or {}).get(pc.asset, 0.0))
+        # Wave 16/17/18/22 Correlated Sum-Delta Cap (±$12/1% total crypto!) + Velocity Breakout Pause + Max 2/asset/side!
+        pd_map = portfolio_delta_1pct or {}
+        d_asset = float(pd_map.get(pc.asset, 0.0))
+        crypto_sum = sum(float(pd_map.get(sym, 0.0)) for sym in ("BTC", "ETH", "SOL", "XRP", "DOGE")) if pc.asset in ("BTC", "ETH", "SOL", "XRP", "DOGE") else d_asset
+        p_brk = (breakout_paused_sides or {}).get(pc.asset, set())
         skew_c = max(-2, min(2, int(round(d_asset / 6.0))))
         adj_mid_c = max(8, min(92, k_mid_c - skew_c))
-        allow_buy = d_asset < 12.0 and asset_side_counts.get((pc.asset, "buy_yes"), 0) < 2
-        allow_sell = d_asset > -12.0 and asset_side_counts.get((pc.asset, "sell_yes"), 0) < 2
+        allow_buy = d_asset < 12.0 and crypto_sum < 12.0 and ("buy_yes" not in p_brk) and asset_side_counts.get((pc.asset, "buy_yes"), 0) < 2
+        allow_sell = d_asset > -12.0 and crypto_sum > -12.0 and ("sell_yes" not in p_brk) and asset_side_counts.get((pc.asset, "sell_yes"), 0) < 2
         # Passive Bid >= +min_edge_c below skewed Kalshi mid & strictly below PMUS ask!
         q_bid_c = min(p_ask_c - 1, adj_mid_c - min_edge_c)
         if allow_buy and (pc.instrument_id, "buy_yes") not in active_sides and q_bid_c >= max(7, p_bid_c) and q_bid_c < p_ask_c:
@@ -973,6 +1022,7 @@ def detect_pmus_monotonicity_and_5m_mm(
     max_trade_frac: float = 0.22,
     portfolio_delta_1pct: dict[str, float] | None = None,
     position_details: dict[tuple[VenueKind, str], PositionDetail] | None = None,
+    breakout_paused_sides: dict[str, set[str]] | None = None,
 ) -> list[FastSignal]:
     """Wave 13 Vector-1: Zero-Kalshi-Dependency PMUS Structural & 5m Micro-Spread Factory!
 
@@ -1175,9 +1225,12 @@ def detect_pmus_monotonicity_and_5m_mm(
         anc_c = int(round(p_anchor * 100))
         edge_c = 10 if is_macro_shock_buffer_window(now_ms) else (5 if vol >= 1.80 else 4)
         orders_5m: list[LiveOrderRequest] = []
-        d_asset = float((portfolio_delta_1pct or {}).get(c.asset, 0.0))
-        allow_buy = d_asset < 12.0
-        allow_sell = d_asset > -12.0
+        pd_map5 = portfolio_delta_1pct or {}
+        d_asset = float(pd_map5.get(c.asset, 0.0))
+        c_sum5 = sum(float(pd_map5.get(sym, 0.0)) for sym in ("BTC", "ETH", "SOL", "XRP", "DOGE")) if c.asset in ("BTC", "ETH", "SOL", "XRP", "DOGE") else d_asset
+        p_brk5 = (breakout_paused_sides or {}).get(c.asset, set())
+        allow_buy = d_asset < 12.0 and c_sum5 < 12.0 and ("buy_yes" not in p_brk5)
+        allow_sell = d_asset > -12.0 and c_sum5 > -12.0 and ("sell_yes" not in p_brk5)
         q_bid_c = min(p_ask_c - 1, anc_c - edge_c)
         if allow_buy and (c.instrument_id, "buy_yes") not in active_sides and q_bid_c >= max(8, p_bid_c) and q_bid_c < p_ask_c:
             qb = Fraction(q_bid_c, 100)
@@ -1437,6 +1490,8 @@ def detect_ladder_interpolation_mm(
     now_ms: int,
     active_quote_sides: set[tuple[str, str]] | None = None,
     portfolio_delta_1pct: dict[str, float] | None = None,
+    size_mult: float = 1.0,
+    breakout_paused_sides: dict[str, set[str]] | None = None,
 ) -> list[FastSignal]:
     """Wave 15 Model-Free Cross-Strike Linear-Interpolation 0%-Fee Ladder MM (`tier1_ladder_interp_mm`).
 
@@ -1483,8 +1538,13 @@ def detect_ladder_interpolation_mm(
         aboves = sorted(cl, key=lambda x: x.strike)
         vol = float(live_vols.get(asset, 1.0))
         macro_shk = is_macro_shock_buffer_window(now_ms)
+        eff_im = max(0.0, min(1.35, float(size_mult)))
+        if eff_im <= 0.01:
+            continue
         edge_c = 10 if macro_shk else (5 if (asset not in ("SPX", "NDX") and vol >= 1.70) else 4)
-        max_interp_q = 8 if macro_shk else (10 if vol >= 1.70 else 14)
+        if eff_im < 0.99 and not macro_shk:
+            edge_c += 1
+        max_interp_q = max(2, int(round((8 if macro_shk else (10 if vol >= 1.70 else 14)) * eff_im)))
 
         for i in range(1, len(aboves) - 1):
             c_mid = aboves[i]
@@ -1524,11 +1584,14 @@ def detect_ladder_interpolation_mm(
             ba_c = int(round(float(b_m.best_ask) * 100))
             int_c = int(round(p_interp * 100))
             mm_orders: list[LiveOrderRequest] = []
-            d_asset = float((portfolio_delta_1pct or {}).get(asset, 0.0))
+            pd_i = portfolio_delta_1pct or {}
+            d_asset = float(pd_i.get(asset, 0.0))
+            c_sum_i = sum(float(pd_i.get(sym, 0.0)) for sym in ("BTC", "ETH", "SOL", "XRP", "DOGE")) if asset in ("BTC", "ETH", "SOL", "XRP", "DOGE") else d_asset
+            p_brk_i = (breakout_paused_sides or {}).get(asset, set())
             skew_i = max(-3, min(3, int(round(d_asset / 5.0))))
             adj_int_c = max(8, min(92, int_c - skew_i))
-            allow_buy = d_asset < 12.0
-            allow_sell = d_asset > -12.0
+            allow_buy = d_asset < 12.0 and c_sum_i < 12.0 and ("buy_yes" not in p_brk_i)
+            allow_sell = d_asset > -12.0 and c_sum_i > -12.0 and ("sell_yes" not in p_brk_i)
 
             q_bid_c = min(ba_c - 1, adj_int_c - edge_c)
             if allow_buy and (c_mid.instrument_id, "buy_yes") not in active_sides and q_bid_c >= max(7, bb_c) and q_bid_c < ba_c:
@@ -2584,6 +2647,7 @@ def evaluate_portfolio_delta_hedges(
 
     contract_map = {(c.venue, c.instrument_id): c for c in contracts}
     delta_1pct: dict[str, float] = defaultdict(float)
+    delta_1h_1pct: dict[str, float] = defaultdict(float)
 
     for (v, tkr), raw_q in positions.items():
         q_f = float(raw_q)
@@ -2615,9 +2679,38 @@ def evaluate_portfolio_delta_hedges(
             d_unit = d_lo - d_hi
         else:
             d_unit = d_lo
-        delta_1pct[c.asset] += signed_unlocked * d_unit * (0.01 * spot)
+        contrib = signed_unlocked * d_unit * (0.01 * spot)
+        delta_1pct[c.asset] += contrib
+        if c.horizon_tag == "1h":
+            delta_1h_1pct[c.asset] += contrib
 
+    # Wave 22 Horizon-Isolated & Correlated Cross-Asset Sum-Delta Protection:
+    #   - Never let expiring 5m/15m positions mask massive 1h short/long gamma!
+    #   - Trigger hedge on highest same-sign contributor if summed crypto delta breaches ±$14/1%!
     rounded_deltas = {k: round(v, 2) for k, v in sorted(delta_1pct.items()) if abs(v) >= 0.05}
+    crypto_syms = ("BTC", "ETH", "SOL", "XRP", "DOGE")
+    crypto_sum = sum(delta_1pct.get(s, 0.0) for s in crypto_syms)
+    if abs(crypto_sum) >= 0.05:
+        rounded_deltas["CRYPTO_SUM"] = round(crypto_sum, 2)
+    hedge_targets: dict[str, float] = {}
+    for asset in set(delta_1pct) | set(delta_1h_1pct):
+        d_all = delta_1pct.get(asset, 0.0)
+        d_1h = delta_1h_1pct.get(asset, 0.0)
+        # Use whichever has larger magnitude (catches 1h gamma masked by expiring 15m positions!)
+        eff_d = d_1h if (abs(d_1h) >= delta_threshold_usd_per_1pct and abs(d_1h) > abs(d_all)) else d_all
+        if abs(eff_d) >= delta_threshold_usd_per_1pct:
+            hedge_targets[asset] = eff_d
+    if abs(crypto_sum) >= 14.0 and not hedge_targets:
+        same_sign = [
+            (abs(delta_1pct.get(s, 0.0)), s, delta_1pct.get(s, 0.0))
+            for s in crypto_syms
+            if delta_1pct.get(s, 0.0) * crypto_sum > 0 and abs(delta_1pct.get(s, 0.0)) >= 3.0
+        ]
+        if same_sign:
+            same_sign.sort(reverse=True)
+            _, top_s, _ = same_sign[0]
+            hedge_targets[top_s] = crypto_sum
+
     active_sides = active_quote_sides or set()
     fc_map = free_cash or {}
     signals: list[FastSignal] = []
@@ -2627,9 +2720,7 @@ def evaluate_portfolio_delta_hedges(
             return float(kalshi_shard_cash.get(c.exchange_index, fc_map.get(VenueKind.KALSHI, Fraction(0))))
         return float(fc_map.get(c.venue, Fraction(0)))
 
-    for asset, d_usd in delta_1pct.items():
-        if abs(d_usd) < delta_threshold_usd_per_1pct:
-            continue
+    for asset, d_usd in hedge_targets.items():
         spot = live_spots.get(asset)
         vol = live_vols.get(asset)
         if not spot or not vol or spot <= 0:
@@ -4786,7 +4877,9 @@ class FastDualWSSniper:
                 opra_stress_equity=self.opra_stress_equity,
                 active_range_quote_sides=active_range_sides,
             )
-            # Tier-1C: Wave 12/13/16/20 Portfolio-Delta-Aware & Scorecard-Scaled Kalshi-Anchored 0%-Fee PMUS MM!
+            # Wave 22 5Hz Velocity Breakout Circuit-Breaker (blocks counter-trend passive MM during >=35bp/90s rips!)
+            breakout_paused = compute_breakout_pause_sides(self.twap_1s_buffers, now_ms)
+            # Tier-1C: Wave 12/13/16/20/22 Correlated-Delta + Breakout-Guarded + Scorecard-Scaled Kalshi-Anchored PMUS MM!
             pmus_x_mm_sigs = detect_pmus_kalshi_anchored_mm(
                 contracts_list,
                 free_cash=self.router.free_cash_by_venue or self.bals,
@@ -4799,8 +4892,9 @@ class FastDualWSSniper:
                 live_vols=self.live_vols,
                 portfolio_delta_1pct=self.portfolio_delta_1pct,
                 size_mult=self.scorecard.size_multiplier("tier1_pmus_kalshi_mm", now_mono),
+                breakout_paused_sides=breakout_paused,
             )
-            # Tier-1D: Wave 13/16/17 PMUS-Internal Monotonicity Arbs + 0%-Fee 5m Exit MM & Micro-Spread Factory!
+            # Tier-1D: Wave 13/16/17/22 PMUS-Internal Monotonicity Arbs + 0%-Fee 5m Exit MM & Breakout-Guarded 5m MM!
             pmus_w13_sigs = detect_pmus_monotonicity_and_5m_mm(
                 contracts_list,
                 free_cash=self.router.free_cash_by_venue or self.bals,
@@ -4815,8 +4909,9 @@ class FastDualWSSniper:
                 active_pmus_quote_sides=active_pmus_sides,
                 portfolio_delta_1pct=self.portfolio_delta_1pct,
                 position_details=self.position_details,
+                breakout_paused_sides=breakout_paused,
             )
-            # Tier-1F: Wave 15/16 Portfolio-Delta-Aware Cross-Strike Ladder Interpolation 0%-Fee MM!
+            # Tier-1F: Wave 15/16/22 Correlated-Delta + Breakout-Guarded + Scorecard-Scaled Ladder Interp MM!
             interp_mm_sigs = detect_ladder_interpolation_mm(
                 contracts_list,
                 free_cash=self.router.free_cash_by_venue or self.bals,
@@ -4828,6 +4923,8 @@ class FastDualWSSniper:
                 now_ms=now_ms,
                 active_quote_sides=(active_range_sides | active_pmus_sides),
                 portfolio_delta_1pct=self.portfolio_delta_1pct,
+                size_mult=self.scorecard.size_multiplier("tier1_ladder_interp_mm", now_mono),
+                breakout_paused_sides=breakout_paused,
             )
             sigs = range_hedge_sigs + exit_sigs + delta_hedge_sigs + xvenue_tri_sigs + same_exp_sigs + pmus_w13_sigs + pmus_x_mm_sigs + interp_mm_sigs + entry_sigs
             self.last_eval_ms = round((time.perf_counter() - t0) * 1000.0, 3)
