@@ -2774,6 +2774,149 @@ def test_wave29_p0_payoff_floor_strict_fill_parser_and_fifo_alpha_cuts() -> None
     assert not any(s.pillar == "exit_kelly_harvest" for s in ex_18x)
 
 
+def test_wave30_dedicated_cfb_ws_twap_fail_closed_flock_and_crypto_wing_retire(tmp_path: Any) -> None:
+    """Verify Wave 30 P0 hotfix IN FULL:
+    1. Missing-seconds gap (>2s) in final 60s widens TWAP std AND blocks tier1_twap_60s (prevents -$22.56 ETH 5m bug!).
+    2. Staleness guard blocks tier1_twap_60s when spot_age > 2.0s even if missing_s == 0.
+    3. Orderbook-sanity gate blocks <72c / >22c model-vs-book disagreement on marginal |z| < 3.5, while allowing valid >=72c locks with 10% risk-tiered cap for |z| < 2.2.
+    4. OS fcntl.flock single-instance lock writes os.getpid() and rejects concurrent live instances cleanly.
+    5. Crypto tier2_spring_coil_wing is retired even at high vol=2.20 & OPRA=2.50.
+    6. Dedicated _cfb_5hz_ws_loop is cleanly isolated from _kalshi_ws_loop (zero cfbenchmarks_value_5hz in _kalshi_ws_loop!).
+    """
+    import inspect
+    import os
+    from semarb.live.fast_sniper import (
+        FastDualWSSniper,
+        acquire_single_instance_lock,
+        release_single_instance_lock,
+    )
+
+    now_ms = 1_700_000_000_000
+    exp_12s = now_ms + 12_000  # 48s elapsed inside final 60s window!
+
+    # 1. Replicate exact ETH 5m 1850z missing-9s scenario: only 39 ticks out of 48 elapsed seconds!
+    p_full, info_full = asian_twap_binary_fair_prob(
+        strike=1577.70, spot=1576.15, sigma_ann=1.00, secs_left=12.0, observed_final_60s=[1577.50] * 48,
+    )
+    p_gap, info_gap = asian_twap_binary_fair_prob(
+        strike=1577.70, spot=1576.15, sigma_ann=1.00, secs_left=12.0, observed_final_60s=[1577.50] * 39,
+    )
+    assert info_full["missing_s"] == 0
+    assert info_gap["missing_s"] == 9
+    assert info_gap["twap_std"] > info_full["twap_std"]  # Missing-second uncertainty widens std in quadrature!
+
+    # Missing 9s buffer -> tier1_twap_60s MUST be hard-blocked!
+    gap_buf = deque((exp_12s - 60_000 + (9 + i) * 1000, 1577.50) for i in range(39))
+    c_eth_sane = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpceth-eth-updown-5m-gap", event_id="eth-5m",
+        asset="ETH", horizon_tag="5m", strike=1577.70, expiry_ms=exp_12s,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpceth-eth-updown-5m-gap", "eth-5m", bid=0.14, ask=0.18),  # NO @ 86c (sane book)
+    )
+    sigs_gap = evaluate_fast_signals(
+        contracts=[c_eth_sane], live_spots={"ETH": 1576.15}, live_vols={"ETH": 1.00},
+        fresh_spot_mono={"ETH": 100.0}, twap_1s_buffers={"ETH": gap_buf},
+        free_cash={VenueKind.PMUS: Fraction(200)}, venue_equity={VenueKind.PMUS: Fraction(200)},
+        kalshi_shard_cash={}, positions={}, event_exposures={}, now_ms=now_ms, now_mono=100.1,
+    )
+    assert not any(s.pillar == "tier1_twap_60s" for s in sigs_gap)
+
+    # 2. Zero-gap buffer (48/48 ticks) with STALE CFB spot (age = 2.4s > 2.0s) -> MUST be blocked!
+    full_buf = deque((exp_12s - 60_000 + i * 1000, 1577.50) for i in range(48))
+    sigs_stale = evaluate_fast_signals(
+        contracts=[c_eth_sane], live_spots={"ETH": 1576.15}, live_vols={"ETH": 1.00},
+        fresh_spot_mono={"ETH": 97.6}, twap_1s_buffers={"ETH": full_buf},
+        free_cash={VenueKind.PMUS: Fraction(200)}, venue_equity={VenueKind.PMUS: Fraction(200)},
+        kalshi_shard_cash={}, positions={}, event_exposures={}, now_ms=now_ms, now_mono=100.0,
+    )
+    assert not any(s.pillar == "tier1_twap_60s" for s in sigs_stale)
+
+    # 3A. Zero-gap fresh buffer on SUSPICIOUS 60c NO book (+37c disagreement, |z| < 3.5) -> MUST be blocked by book-sanity!
+    c_eth_bad_book = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpceth-eth-updown-5m-badbook", event_id="eth-5m",
+        asset="ETH", horizon_tag="5m", strike=1577.70, expiry_ms=exp_12s,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpceth-eth-updown-5m-badbook", "eth-5m", bid=0.40, ask=0.44),  # NO @ 60c (<72c!)
+    )
+    sigs_bad_book = evaluate_fast_signals(
+        contracts=[c_eth_bad_book], live_spots={"ETH": 1576.95}, live_vols={"ETH": 1.00},
+        fresh_spot_mono={"ETH": 100.0}, twap_1s_buffers={"ETH": deque((exp_12s - 60_000 + i * 1000, 1577.52) for i in range(48))},
+        free_cash={VenueKind.PMUS: Fraction(200)}, venue_equity={VenueKind.PMUS: Fraction(200)},
+        kalshi_shard_cash={}, positions={}, event_exposures={}, now_ms=now_ms, now_mono=100.1,
+    )
+    assert not any(s.pillar == "tier1_twap_60s" for s in sigs_bad_book)
+
+    # 3B. Same zero-gap fresh buffer on SANE 86c NO book -> ALLOWED and risk-tiered to <=10% venue equity when |z| < 2.2!
+    c_eth_ok_book = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpceth-eth-updown-5m-okbook", event_id="eth-5m",
+        asset="ETH", horizon_tag="5m", strike=1577.70, expiry_ms=exp_12s,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpceth-eth-updown-5m-okbook", "eth-5m", bid=0.14, ask=0.18, bid_qty=50, ask_qty=50),
+    )
+    sigs_ok_mod = evaluate_fast_signals(
+        contracts=[c_eth_ok_book], live_spots={"ETH": 1577.25}, live_vols={"ETH": 1.00},
+        fresh_spot_mono={"ETH": 100.0}, twap_1s_buffers={"ETH": deque((exp_12s - 60_000 + i * 1000, 1577.58) for i in range(48))},
+        free_cash={VenueKind.PMUS: Fraction(200)}, venue_equity={VenueKind.PMUS: Fraction(200)},
+        kalshi_shard_cash={}, positions={}, event_exposures={}, now_ms=now_ms, now_mono=100.1,
+    )
+    tw_mod = [s for s in sigs_ok_mod if s.pillar == "tier1_twap_60s"]
+    assert len(tw_mod) == 1
+    assert tw_mod[0].metadata.get("missing_s") == 0
+    assert abs(float(tw_mod[0].metadata.get("z", 0.0))) < 2.2
+    assert tw_mod[0].capital_usd <= 20.5  # <= 10% of $200 equity when |z| < 2.2!
+
+    # 3C. Zero-gap high-conviction |z| >= 2.5 unlocks full 19% tier!
+    sigs_ok_hi = evaluate_fast_signals(
+        contracts=[c_eth_ok_book], live_spots={"ETH": 1576.95}, live_vols={"ETH": 1.00},
+        fresh_spot_mono={"ETH": 100.0}, twap_1s_buffers={"ETH": deque((exp_12s - 60_000 + i * 1000, 1577.52) for i in range(48))},
+        free_cash={VenueKind.PMUS: Fraction(200)}, venue_equity={VenueKind.PMUS: Fraction(200)},
+        kalshi_shard_cash={}, positions={}, event_exposures={}, now_ms=now_ms, now_mono=100.1,
+    )
+    tw_hi = [s for s in sigs_ok_hi if s.pillar == "tier1_twap_60s"]
+    assert len(tw_hi) == 1 and abs(float(tw_hi[0].metadata.get("z", 0.0))) >= 2.5
+    assert tw_hi[0].capital_usd >= 35.0  # Up to 19% ($38) on zero-gap |z| >= 2.5!
+
+    # 4. OS fcntl.flock single-instance lock writes PID and rejects second acquisition!
+    lock_p = tmp_path / "fast_sniper.lock"
+    fd1 = acquire_single_instance_lock(lock_p)
+    try:
+        assert lock_p.read_text(encoding="ascii").strip() == str(os.getpid())
+        try:
+            acquire_single_instance_lock(lock_p)
+            raise AssertionError("Second concurrent acquire_single_instance_lock MUST fail!")
+        except RuntimeError as exc:
+            assert str(os.getpid()) in str(exc)
+    finally:
+        release_single_instance_lock(fd1)
+    # After release, re-acquisition succeeds cleanly!
+    fd2 = acquire_single_instance_lock(lock_p)
+    release_single_instance_lock(fd2)
+
+    # 5. Crypto tier2_spring_coil_wing is RETIRED even at extreme vol=2.20 & OPRA=2.50!
+    c_wing_eth = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpceth-eth-above-hr-1700", event_id="eth-hr",
+        asset="ETH", horizon_tag="1h", strike=1700.0, expiry_ms=now_ms + 3_000_000,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpceth-eth-above-hr-1700", "eth-hr", bid=0.06, ask=0.09),
+    )
+    sigs_cw = evaluate_fast_signals(
+        contracts=[c_wing_eth], live_spots={"ETH": 1580.0}, live_vols={"ETH": 2.20},
+        fresh_spot_mono={"ETH": 100.0}, twap_1s_buffers={},
+        free_cash={VenueKind.PMUS: Fraction(200)}, venue_equity={VenueKind.PMUS: Fraction(200)},
+        kalshi_shard_cash={}, positions={}, event_exposures={},
+        now_ms=now_ms, now_mono=100.0, opra_stress=2.50, opra_stress_crypto=2.50,
+    )
+    assert not any(s.pillar == "tier2_spring_coil_wing" for s in sigs_cw)
+
+    # 6. Dedicated _cfb_5hz_ws_loop isolation verification!
+    cfb_src = inspect.getsource(FastDualWSSniper._cfb_5hz_ws_loop)
+    kalshi_src = inspect.getsource(FastDualWSSniper._kalshi_ws_loop)
+    assert "cfbenchmarks_value_5hz" in cfb_src
+    assert "_kalshi_sub_set" not in cfb_src
+    assert "cfbenchmarks_value_5hz" not in kalshi_src
+
+
+
 
 
 

@@ -29,10 +29,16 @@ from datetime import datetime, timezone
 from fractions import Fraction
 import json
 import math
+import os
 from pathlib import Path
 import signal
 import time
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 import httpx
 import websockets
@@ -86,6 +92,52 @@ INDEX_TO_ASSET = {
 ASSET_TO_INDEX = {v: k for k, v in INDEX_TO_ASSET.items()}
 ALT_BTC_BETAS = {"ETH": 1.05, "SOL": 1.15, "XRP": 1.15, "DOGE": 1.25}
 SECONDS_PER_YEAR = 365.0 * 86400.0
+
+
+def acquire_single_instance_lock(lock_path: Path) -> int:
+    """Wave 30 OS-level single-instance lock (`fcntl.flock` `LOCK_EX | LOCK_NB`) writing `os.getpid()`.
+
+    Guarantees two live `FastDualWSSniper` processes can NEVER run concurrently against the same accounts.
+    Because `flock` is held by the OS kernel, a crash or `SIGKILL` automatically releases the lock.
+    """
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    if fcntl is not None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            owner_pid = "unknown"
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                raw = os.read(fd, 64).decode("ascii", errors="ignore").strip()
+                if raw:
+                    owner_pid = raw
+            except Exception:
+                pass
+            os.close(fd)
+            raise RuntimeError(
+                f"Another live FastDualWSSniper instance is already running (PID {owner_pid}, lock={lock_path})"
+            ) from exc
+    os.ftruncate(fd, 0)
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+    os.fsync(fd)
+    return fd
+
+
+def release_single_instance_lock(fd: int | None) -> None:
+    """Release and close an OS-level single-instance lock file descriptor safely."""
+    if fd is None:
+        return
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except Exception:
+        pass
+    try:
+        os.close(fd)
+    except Exception:
+        pass
 
 
 def compute_kaufman_efficiency(
@@ -530,7 +582,9 @@ def asian_twap_binary_fair_prob(
 
     # Final 60-second Asian TWAP lock-in regime!
     if secs_left <= 60.0 and observed_final_60s:
+        elapsed_s = max(0.0, 60.0 - secs_left)
         k = min(59, len(observed_final_60s))
+        missing_s = max(0, int(elapsed_s) - k)
         r = max(0.5, min(60.0 - k, secs_left))
         obs_sum = sum(observed_final_60s[-k:])
         # Expected final 60-second average using locked ticks + current spot over remaining seconds
@@ -538,11 +592,18 @@ def asian_twap_binary_fair_prob(
         # Exact Brownian-bridge TWAP std over remaining `r` seconds: (r / (k + r)) * S * sig * sqrt(r / (3 * Year))
         sigma_1s = sig / math.sqrt(SECONDS_PER_YEAR)
         std_twap = (r / (k + r)) * spot * sigma_1s * math.sqrt(r / 3.0)
+        # Wave 30 Fail-Closed Gap Uncertainty: any missing seconds inside [expiry-60s, now] widen std in quadrature
+        # so dropped ticks NEVER artificially inflate |z|!
+        if missing_s > 0:
+            missing_std = (missing_s / 60.0) * spot * sigma_1s * math.sqrt(max(1.0, elapsed_s / 3.0))
+            std_twap = math.hypot(std_twap, missing_std)
         z = (mu_twap - strike) / max(1e-9, std_twap)
         p = max(0.0001, min(0.9999, _norm_cdf(z)))
         return p, {
             "mode": "twap_final_60s",
             "locked_s": k,
+            "missing_s": missing_s,
+            "elapsed_s": round(elapsed_s, 1),
             "rem_s": round(r, 1),
             "twap_est": round(mu_twap, 4),
             "twap_std": round(std_twap, 4),
@@ -4338,13 +4399,21 @@ def evaluate_fast_signals(
         has_pos = abs(float(positions.get((c.venue, c.instrument_id), Fraction(0)))) >= 1.0
         ev_used = float(event_exposures.get((c.venue, c.event_id), Fraction(0)))
 
-        # Extract exact 1-second CFB ticks inside `[expiry - 60s, now]` for Asian-TWAP collapse!
+        # Extract exact distinct integer-second CFB ticks inside `[expiry - 60s, now]` for Asian-TWAP collapse!
         obs_60s: list[float] | None = None
+        newest_obs_ms: int | None = None
         if secs_left <= 60.0:
             win_start_ms = c.expiry_ms - 60_000
             buf = twap_1s_buffers.get(c.asset)
             if buf:
-                obs_60s = [px for ts_ms, px in buf if win_start_ms <= ts_ms <= now_ms]
+                by_sec: dict[int, float] = {}
+                for ts_ms, px in buf:
+                    if win_start_ms <= ts_ms <= now_ms and ts_ms < c.expiry_ms:
+                        by_sec[ts_ms // 1000] = px
+                        if newest_obs_ms is None or ts_ms > newest_obs_ms:
+                            newest_obs_ms = ts_ms
+                if by_sec:
+                    obs_60s = [by_sec[s] for s in sorted(by_sec)]
 
         p_fair, info = asian_twap_binary_fair_prob(
             strike=c.strike,
@@ -4356,21 +4425,37 @@ def evaluate_fast_signals(
         )
         hrs = max(0.01, secs_left / 3600.0)
 
-        # ---- PILLAR 2A (Wave 21/28 Multi-Strike + 3-Level Book-Walking Final-60s TWAP Turbo): 100% Live Hit Rate! ----
-        # Excludes PMUS `-updown-1h-` (single-timestamp BRTI, NOT 60s TWAP!).
-        # Wave 28 Item-2: when mathematically locked (`p_fair >= 0.98`, `locked_n >= 26`), walks levels 0..2 of the
-        # book up to 96c (capturing 2-3x more locked contracts in one atomic sweep!) with a 4s re-sweep micro-cooldown!
+        # ---- PILLAR 2A (Wave 21/28/30 Fail-Closed Final-60s TWAP Turbo) ----
+        # Excludes PMUS `-updown-1h-` (single-timestamp / non-60s-TWAP terms).
+        # Wave 30 Fail-Closed Guards (eliminating the -$22.56 missing-9s ETH 5m sweep bug):
+        #   1. Hard-block if `missing_s > 2` (dropped CFB 1s ticks corrupt Asian TWAP mean!)
+        #   2. Hard-block if CFB 5Hz spot is stale (`spot_age > 2.0s` or `newest_obs_ms` older than `2.5s`)
+        #   3. Orderbook-sanity gate: reject levels priced `< $0.72` or with `> 22c` model-vs-book disagreement
+        #      unless zero-gap ultra-locked (`missing_s == 0` AND `|z| >= 3.5` AND `locked_s >= 30`)
+        #   4. Risk-tiered sizing: cap stake at `10%` of venue equity when `|z| < 2.2` or `missing_s > 0`
+        #      (reserving `19%` strictly for zero-gap `|z| >= 2.5` locks).
+        twap_missing_s = int(info.get("missing_s") or 0)
+        twap_abs_z = abs(float(info.get("z") or 0.0))
+        twap_obs_stale_ms = (now_ms - newest_obs_ms) if newest_obs_ms is not None else 999_999
+        twap_feed_ok = (
+            spot_age <= 2.0
+            and twap_missing_s <= 2
+            and twap_obs_stale_ms <= 2_500
+        )
         if (
             info.get("mode") == "twap_final_60s"
             and int(info.get("locked_s") or 0) >= 15
+            and twap_feed_ok
             and not has_pos
             and "-updown-1h-" not in c.instrument_id
         ):
             is_1h_lock = (c.horizon_tag == "1h")
             locked_n = int(info.get("locked_s") or 0)
-            # Collapse YES (Wave 29 Codex FIFO Fix: lower 3-level walk threshold to >=94% & >=18s where all 7 real winners lived!)
+            zero_gap_extreme = (twap_missing_s == 0 and twap_abs_z >= 3.5 and locked_n >= 30)
+            max_twap_v_frac = 0.19 if (twap_missing_s == 0 and twap_abs_z >= 2.5) else (0.14 if (twap_missing_s == 0 and twap_abs_z >= 2.2) else 0.10)
+            # Collapse YES
             if b.fee_adjusted_ladder.asks and b.best_ask is not None:
-                is_ultra_lock_y = p_fair >= 0.98 and locked_n >= 26
+                is_ultra_lock_y = p_fair >= 0.98 and locked_n >= 26 and twap_missing_s == 0
                 is_math_lock_y = p_fair >= 0.94 and locked_n >= 18
                 ev_cap_y = v_tot * (0.75 if is_ultra_lock_y else (0.45 if is_math_lock_y else (0.36 if is_1h_lock else 0.30)))
                 min_twap_edge = 0.020 if is_ultra_lock_y else (0.025 if is_math_lock_y else (0.030 if (is_1h_lock and p_fair >= 0.94 and locked_n >= 22) else 0.040))
@@ -4381,8 +4466,10 @@ def evaluate_fast_signals(
                 edge_sum_y = 0.0
                 lvls_used_y = 0
                 for flvl, rlvl in zip(b.fee_adjusted_ladder.asks[:max_lvls_y], b.raw_ladder.asks[:max_lvls_y]):
+                    raw_ask_f = float(rlvl.price)
                     e_l = p_fair - float(flvl.price)
-                    if e_l >= min_twap_edge and float(rlvl.price) <= max_ask_y and float(rlvl.quantity) > 0:
+                    book_sane_y = zero_gap_extreme or (raw_ask_f >= 0.72 and (p_fair - raw_ask_f) <= 0.22)
+                    if book_sane_y and e_l >= min_twap_edge and raw_ask_f <= max_ask_y and float(rlvl.quantity) > 0:
                         q_l = float(rlvl.quantity)
                         walk_qty_y += q_l
                         edge_sum_y += q_l * e_l
@@ -4395,7 +4482,7 @@ def evaluate_fast_signals(
                     if v_tot < 15.0 and is_math_lock_y:
                         stake = min(avail_cash * 0.85, v_tot * 0.80)
                     else:
-                        stake = min(avail_cash * (0.30 if is_math_lock_y else 0.25), ev_cap_y - ev_used, v_tot * 0.19)
+                        stake = min(avail_cash * (0.30 if is_math_lock_y else 0.25), ev_cap_y - ev_used, v_tot * max_twap_v_frac)
                     qty_n = int(min(walk_qty_y, stake / float(worst_raw_ask)))
                     if qty_n >= 2 and qty_n * float(worst_raw_ask) >= 1.05:
                         cap = qty_n * float(worst_raw_ask)
@@ -4408,7 +4495,7 @@ def evaluate_fast_signals(
                                 venue=c.venue,
                                 instrument_id=c.instrument_id,
                                 event_id=c.event_id,
-                                description=f"60s TWAP {'MATH-LOCK' if is_math_lock_y else 'LOCK'}{lvl_tag} ({info['locked_s']}s locked, z={info['z']}): BUY YES@{float(worst_raw_ask):.2f} vs fair {p_fair:.3f} (+{edge*100:.1f}c)",
+                                description=f"60s TWAP {'MATH-LOCK' if is_math_lock_y else 'LOCK'}{lvl_tag} ({info['locked_s']}s locked, miss={twap_missing_s}s, z={info['z']}): BUY YES@{float(worst_raw_ask):.2f} vs fair {p_fair:.3f} (+{edge*100:.1f}c)",
                                 hours_to_expiry=hrs,
                                 capital_usd=round(cap, 2),
                                 velocity_score=vel,
@@ -4424,13 +4511,13 @@ def evaluate_fast_signals(
                                         exchange_index=c.exchange_index,
                                     ),
                                 ),
-                                metadata={"event_id": c.event_id, "is_math_lock": is_math_lock_y, "levels_walked": lvls_used_y, **info},
+                                metadata={"event_id": c.event_id, "is_math_lock": is_math_lock_y, "levels_walked": lvls_used_y, "spot_age_s": round(spot_age, 3), **info},
                             )
                         )
-            # Collapse NO (Wave 29 Codex FIFO Fix: lower 3-level walk threshold to >=94% & >=18s where all 7 real winners lived!)
+            # Collapse NO
             if b.fee_adjusted_ladder.bids and b.best_bid is not None:
                 p_no = 1.0 - p_fair
-                is_ultra_lock_n = p_no >= 0.98 and locked_n >= 26
+                is_ultra_lock_n = p_no >= 0.98 and locked_n >= 26 and twap_missing_s == 0
                 is_math_lock_n = p_no >= 0.94 and locked_n >= 18
                 ev_cap_n = v_tot * (0.75 if is_ultra_lock_n else (0.45 if is_math_lock_n else (0.36 if is_1h_lock else 0.30)))
                 min_twap_edge = 0.020 if is_ultra_lock_n else (0.025 if is_math_lock_n else (0.030 if (is_1h_lock and p_no >= 0.94 and locked_n >= 22) else 0.040))
@@ -4444,7 +4531,8 @@ def evaluate_fast_signals(
                     no_fc = 1.0 - float(flvl.price)
                     no_rc = 1.0 - float(rlvl.price)
                     e_l = p_no - no_fc
-                    if e_l >= min_twap_edge and no_rc <= max_no_c and float(rlvl.quantity) > 0:
+                    book_sane_n = zero_gap_extreme or (no_rc >= 0.72 and (p_no - no_rc) <= 0.22)
+                    if book_sane_n and e_l >= min_twap_edge and no_rc <= max_no_c and float(rlvl.quantity) > 0:
                         q_l = float(rlvl.quantity)
                         walk_qty_n += q_l
                         edge_sum_n += q_l * e_l
@@ -4458,7 +4546,7 @@ def evaluate_fast_signals(
                     if v_tot < 15.0 and is_math_lock_n:
                         stake = min(avail_cash * 0.85, v_tot * 0.80)
                     else:
-                        stake = min(avail_cash * (0.30 if is_math_lock_n else 0.25), ev_cap_n - ev_used, v_tot * 0.19)
+                        stake = min(avail_cash * (0.30 if is_math_lock_n else 0.25), ev_cap_n - ev_used, v_tot * max_twap_v_frac)
                     qty_n = int(min(walk_qty_n, stake / max(0.02, raw_no_cost)))
                     if qty_n >= 2 and qty_n * raw_no_cost >= 1.05:
                         cap = qty_n * raw_no_cost
@@ -4471,7 +4559,7 @@ def evaluate_fast_signals(
                                 venue=c.venue,
                                 instrument_id=c.instrument_id,
                                 event_id=c.event_id,
-                                description=f"60s TWAP {'MATH-LOCK' if is_math_lock_n else 'LOCK'}{lvl_tag} ({info['locked_s']}s locked, z={info['z']}): BUY NO@{raw_no_cost:.2f} vs fair {p_no:.3f} (+{edge*100:.1f}c)",
+                                description=f"60s TWAP {'MATH-LOCK' if is_math_lock_n else 'LOCK'}{lvl_tag} ({info['locked_s']}s locked, miss={twap_missing_s}s, z={info['z']}): BUY NO@{raw_no_cost:.2f} vs fair {p_no:.3f} (+{edge*100:.1f}c)",
                                 hours_to_expiry=hrs,
                                 capital_usd=round(cap, 2),
                                 velocity_score=vel,
@@ -4487,17 +4575,16 @@ def evaluate_fast_signals(
                                         exchange_index=c.exchange_index,
                                     ),
                                 ),
-                                metadata={"event_id": c.event_id, "is_math_lock": is_math_lock_n, "levels_walked": lvls_used_n, **info},
+                                metadata={"event_id": c.event_id, "is_math_lock": is_math_lock_n, "levels_walked": lvls_used_n, "spot_age_s": round(spot_age, 3), **info},
                             )
                         )
 
         if has_pos or ev_used >= v_tot * 0.18:
             continue
 
-        # ---- PILLAR 2C (Wave 10/16/26): Pre-Catalyst / Asset-Class-Isolated Spring-Coil Wings ----
-        # Wave 26 Regression Purge: Live Window #27 caught a noisy IBIT OPRA spike (26.18% ES95 -> opra_stress=2.18)
-        # spamming ~$20 of 6-11c crypto lottery tickets in dead 0.55-0.92 normal vol!
-        # Require live crypto realized vol >= 1.60 before buying crypto convex wings & cap vol mult <= 1.50!
+        # ---- PILLAR 2C (Wave 10/16/26/30): Equity-Only Pre-Catalyst Spring-Coil Wings ----
+        # Wave 30 Codex/Live Purge: RETIRED on crypto (-$28.94 realized across today's session);
+        # retained strictly for equity index macro catalysts (SPX/NDX).
         now_dt_eval = datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc)
         utc_hr_eval = now_dt_eval.hour + now_dt_eval.minute / 60.0
         asset_opra = (
@@ -4505,7 +4592,7 @@ def evaluate_fast_signals(
             if c.asset in ("SPX", "NDX")
             else (opra_stress_crypto if opra_stress_crypto is not None else opra_stress)
         )
-        crypto_vol_ok = (c.asset in ("SPX", "NDX")) or (vol >= 1.60)
+        crypto_vol_ok = c.asset in ("SPX", "NDX")
         if (
             secs_left >= 600.0
             and c.horizon_tag == "1h"
@@ -4945,6 +5032,7 @@ class FastDualWSSniper:
         session_baseline_usd: float | None = None,
         out_dir: Path | None = None,
         history_path: Path | None = None,
+        lock_path: Path | None = None,
     ) -> None:
         self.profile = profile
         self.params = PROFILE_CONFIGS[profile]
@@ -4957,6 +5045,8 @@ class FastDualWSSniper:
         self.dash_dir = out_dir or (root / "reports")
         self.hist_file = history_path or (root / "data" / "equity_history.jsonl")
         self.events_file = self.hist_file.parent / "order_events.jsonl"
+        self.lock_file = lock_path or (self.hist_file.parent / "fast_sniper.lock")
+        self._instance_lock_fd: int | None = None
 
         self.creds = load_credentials(execution_mode=self.mode)
         # Read last known live balances from disk so a transient venue 503 at boot NEVER fakes a -$45 drop!
@@ -5033,6 +5123,8 @@ class FastDualWSSniper:
         self.delta_hedge_asset_until: dict[str, float] = {}
         self.delta_hedge_last_side: dict[str, tuple[str, float]] = {}
         self.ws_ticks_cfb = 0
+        self.ws_cfb_reconnects = 0
+        self.ws_cfb_last_downtime_s = 0.0
         self.ws_frames_pmus = 0
         self.ws_frames_kalshi = 0
         self.eval_runs = 0
@@ -5337,56 +5429,46 @@ class FastDualWSSniper:
 
         return found
 
-    async def _kalshi_ws_loop(self) -> None:
-        """Persistent Kalshi WebSocket: 5Hz CF Benchmarks (BRTI/ETH/SOL) + live orderbook_delta!"""
+    async def _cfb_5hz_ws_loop(self) -> None:
+        """Wave 30 Dedicated Static CF Benchmarks 5Hz WebSocket (zero rollover teardowns, isolated from 4k/s orderbook delta!)."""
+        backoff_s = 0.5
+        disconnected_mono: float | None = None
         while not self.stop_flag:
             if self.creds.kalshi is None:
                 await asyncio.sleep(5.0)
                 return
-            tickers = sorted(c.instrument_id for (v, _), c in self.contracts.items() if v is VenueKind.KALSHI)
-            self._kalshi_sub_set = set(tickers)
-            yes_books: dict[str, dict[Fraction, Fraction]] = {}
-            no_books: dict[str, dict[Fraction, Fraction]] = {}
             try:
                 headers = self.creds.kalshi.sign_headers("GET", "/trade-api/ws/v2")
                 headers["User-Agent"] = USER_AGENT
-                async with websockets.connect(KALSHI_WS, additional_headers=headers, open_timeout=10.0, ping_interval=20.0) as ws:
-                    msg_id = 1
+                async with websockets.connect(
+                    KALSHI_WS,
+                    additional_headers=headers,
+                    open_timeout=10.0,
+                    ping_interval=15.0,
+                    ping_timeout=10.0,
+                ) as ws:
                     await ws.send(
                         json.dumps({
-                            "id": msg_id,
+                            "id": 1,
                             "cmd": "subscribe",
                             "params": {
                                 "channels": ["cfbenchmarks_value_5hz"],
-                                "index_ids": ["BRTI", "ETHUSD_RTI", "SOLUSD_RTI", "XRPUSD_RTI", "DOGEUSD_RTI"],
+                                "index_ids": list(INDEX_TO_ASSET.keys()),
                             },
                         })
                     )
-                    msg_id += 1
-                    if tickers:
-                        await ws.send(
-                            json.dumps({
-                                "id": msg_id,
-                                "cmd": "subscribe",
-                                "params": {"channels": ["orderbook_delta"], "market_tickers": tickers},
-                            })
-                        )
-                        msg_id += 1
-
-                    frame_counter = 0
-                    last_rebuild_mono: dict[str, float] = {}
+                    if disconnected_mono is not None:
+                        dt_s = max(0.0, time.monotonic() - disconnected_mono)
+                        self.ws_cfb_reconnects += 1
+                        self.ws_cfb_last_downtime_s = dt_s
+                        print(f"[cfb_5hz_ws] reconnected after {dt_s:.2f}s downtime (reconnect #{self.ws_cfb_reconnects})", flush=True)
+                        disconnected_mono = None
+                    backoff_s = 0.5
                     while not self.stop_flag:
-                        # If new contracts rolled over, reconnect cleanly to refresh subscriptions!
-                        cur_tickers = {c.instrument_id for (v, _), c in self.contracts.items() if v is VenueKind.KALSHI}
-                        if cur_tickers and cur_tickers != self._kalshi_sub_set:
-                            break
                         try:
-                            raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
+                            raw = await asyncio.wait_for(ws.recv(), timeout=5.0)
                         except asyncio.TimeoutError:
                             continue
-                        frame_counter += 1
-                        if frame_counter % 25 == 0:
-                            await asyncio.sleep(0)  # Never starve hot_eval or bg_sync during 1k msg/s bursts!
                         mono = time.monotonic()
                         recv_ms = _now_ms()
                         try:
@@ -5395,7 +5477,6 @@ class FastDualWSSniper:
                             continue
                         mtype = str(frame.get("type") or "")
                         body = frame.get("msg") if isinstance(frame.get("msg"), dict) else frame
-
                         if mtype in ("cfbenchmarks_value", "cfbenchmarks_value_5hz") or "index_id" in body:
                             idx_id = str(body.get("index_id") or body.get("id") or "")
                             sym = INDEX_TO_ASSET.get(idx_id)
@@ -5406,15 +5487,69 @@ class FastDualWSSniper:
                                 self.fresh_spot_mono[sym] = mono
                                 self.ws_ticks_cfb += 1
                                 self.impulse_buffers[sym].append((mono, fv))
-                                # Record 1 sample per whole UTC second for exact 60s TWAP lock-in!
+                                # Bucket by exact integer UTC second (monotonic, immune to out-of-order replays!)
                                 ts_ms = _parse_iso_ms(body.get("source_ts_ms") or body.get("ts") or body.get("timestamp")) or recv_ms
                                 sec_bucket = ts_ms // 1000
-                                if self._last_1s_sec.get(sym) != sec_bucket:
+                                if sec_bucket > self._last_1s_sec.get(sym, -1):
                                     self._last_1s_sec[sym] = sec_bucket
-                                    self.twap_1s_buffers[sym].append((ts_ms, fv))
+                                    self.twap_1s_buffers[sym].append((sec_bucket * 1000, fv))
                                 self.eval_event.set()
+            except Exception as exc:
+                if disconnected_mono is None:
+                    disconnected_mono = time.monotonic()
+                    print(f"[cfb_5hz_ws] disconnected ({exc}); retrying in {backoff_s:.1f}s", flush=True)
+                await asyncio.sleep(backoff_s)
+                backoff_s = min(5.0, backoff_s * 2.0)
 
-                        elif mtype in ("orderbook_snapshot", "orderbook_delta"):
+    async def _kalshi_ws_loop(self) -> None:
+        """Persistent Kalshi Orderbook WebSocket (`orderbook_delta` ONLY — CFB 5Hz runs on dedicated `_cfb_5hz_ws_loop`!)."""
+        while not self.stop_flag:
+            if self.creds.kalshi is None:
+                await asyncio.sleep(5.0)
+                return
+            tickers = sorted(c.instrument_id for (v, _), c in self.contracts.items() if v is VenueKind.KALSHI)
+            if not tickers:
+                await asyncio.sleep(1.0)
+                continue
+            self._kalshi_sub_set = set(tickers)
+            yes_books: dict[str, dict[Fraction, Fraction]] = {}
+            no_books: dict[str, dict[Fraction, Fraction]] = {}
+            try:
+                headers = self.creds.kalshi.sign_headers("GET", "/trade-api/ws/v2")
+                headers["User-Agent"] = USER_AGENT
+                async with websockets.connect(KALSHI_WS, additional_headers=headers, open_timeout=10.0, ping_interval=20.0) as ws:
+                    await ws.send(
+                        json.dumps({
+                            "id": 1,
+                            "cmd": "subscribe",
+                            "params": {"channels": ["orderbook_delta"], "market_tickers": tickers},
+                        })
+                    )
+
+                    frame_counter = 0
+                    last_rebuild_mono: dict[str, float] = {}
+                    while not self.stop_flag:
+                        # If new contracts rolled over, reconnect cleanly to refresh orderbook subscriptions (never affects CFB 5Hz!)
+                        cur_tickers = {c.instrument_id for (v, _), c in self.contracts.items() if v is VenueKind.KALSHI}
+                        if cur_tickers and cur_tickers != self._kalshi_sub_set:
+                            break
+                        try:
+                            raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
+                        except asyncio.TimeoutError:
+                            continue
+                        frame_counter += 1
+                        if frame_counter % 25 == 0:
+                            await asyncio.sleep(0)  # Never starve hot_eval, cfb_5hz_ws, or bg_sync during 4k msg/s bursts!
+                        mono = time.monotonic()
+                        recv_ms = _now_ms()
+                        try:
+                            frame = json.loads(raw)
+                        except Exception:
+                            continue
+                        mtype = str(frame.get("type") or "")
+                        body = frame.get("msg") if isinstance(frame.get("msg"), dict) else frame
+
+                        if mtype in ("orderbook_snapshot", "orderbook_delta"):
                             tkr = str(body.get("market_ticker") or "")
                             tc = self.contracts.get((VenueKind.KALSHI, tkr))
                             if tc is None:
@@ -6424,7 +6559,10 @@ class FastDualWSSniper:
                     if sym in self.live_vols
                 },
                 "ws_telemetry": {
+                    "pid": os.getpid(),
                     "cfb_5hz_ticks": self.ws_ticks_cfb,
+                    "cfb_ws_reconnects": self.ws_cfb_reconnects,
+                    "cfb_last_downtime_s": round(self.ws_cfb_last_downtime_s, 3),
                     "pmus_book_frames": self.ws_frames_pmus,
                     "kalshi_book_frames": self.ws_frames_kalshi,
                     "hot_eval_runs": self.eval_runs,
@@ -6499,6 +6637,10 @@ class FastDualWSSniper:
             pass
 
         try:
+            # Wave 30 OS-level single-instance lock: prevent two live engines from EVER running concurrently!
+            if self.router.is_live_armed and self.lock_file is not None:
+                self._instance_lock_fd = acquire_single_instance_lock(self.lock_file)
+
             # Initial synchronous balance + contract bootstrap before firing WS tasks
             start_bals = await asyncio.to_thread(self.router.sync_live_balances)
             self.bals = dict(start_bals)
@@ -6543,6 +6685,7 @@ class FastDualWSSniper:
             )
 
             tasks = [
+                asyncio.create_task(self._cfb_5hz_ws_loop(), name="cfb_5hz_ws"),
                 asyncio.create_task(self._kalshi_ws_loop(), name="kalshi_ws"),
                 asyncio.create_task(self._pmus_ws_loop(), name="pmus_ws"),
                 asyncio.create_task(self._equity_futures_loop(), name="eq_futures"),
@@ -6567,6 +6710,8 @@ class FastDualWSSniper:
             self.kalshi.close()
             self.opt_feed.close()
             self.pm_intl.close()
+            release_single_instance_lock(self._instance_lock_fd)
+            self._instance_lock_fd = None
 
 
 def main() -> None:
