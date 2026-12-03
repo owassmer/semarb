@@ -17,6 +17,13 @@ from .engines import (
     certify_live_calendar_ladder,
     certify_numeric_partition_cluster,
 )
+from .executors import (
+    LIVE_ARM_TOKEN,
+    LiveOrderRequest,
+    LiveOrderResult,
+    LiveRiskController,
+    UnifiedExecutionRouter,
+)
 from .feeds import (
     AssetPriceTerms,
     CoinbaseFeed,
@@ -30,6 +37,11 @@ from .feeds import (
     kalshi_fee_adjusted_ladder,
     kalshi_taker_fee_per_contract,
     pmus_fee_adjusted_ladder,
+)
+from .lead_lag_bridge import (
+    ClarificationAlert,
+    LeadLagDivergence,
+    PMIntlLeadLagBridge,
 )
 from .options_feed import (
     CrossAssetMarketDataFeed,
@@ -60,6 +72,16 @@ from .supervisor import (
     CumulativeScorecard,
     PersistentPaperLedger,
     run_paper_supervisor,
+)
+from .unified_engine import (
+    PROFILE_CONFIGS,
+    ProfileParams,
+    RiskProfile,
+    UnifiedTradeCandidate,
+    evaluate_unified_opportunities,
+    fast_dual_upper_prune,
+    kelly_binary_stake_usd,
+    run_unified_scan_and_execute,
 )
 from .tape import (
     FreshnessCheck,
@@ -118,4 +140,20 @@ __all__ = [
     "CumulativeScorecard",
     "PersistentPaperLedger",
     "run_paper_supervisor",
+    "LIVE_ARM_TOKEN",
+    "LiveOrderRequest",
+    "LiveOrderResult",
+    "LiveRiskController",
+    "UnifiedExecutionRouter",
+    "RiskProfile",
+    "ProfileParams",
+    "PROFILE_CONFIGS",
+    "UnifiedTradeCandidate",
+    "fast_dual_upper_prune",
+    "kelly_binary_stake_usd",
+    "evaluate_unified_opportunities",
+    "run_unified_scan_and_execute",
+    "LeadLagDivergence",
+    "ClarificationAlert",
+    "PMIntlLeadLagBridge",
 ]

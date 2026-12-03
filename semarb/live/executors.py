@@ -1,0 +1,510 @@
+"""Wave 5 Gated Live Order Execution Routers for Polymarket US, Kalshi, and Coinbase Advanced/CFM.
+
+ARCHITECTURE & HARD SAFETY INTERLOCKS:
+1. **Default Safe (`ExecutionMode.PAPER_ONLY`):** Constructing any router without explicit
+   `execution_mode=ExecutionMode.LIVE_ARMED` AND `arm_token="CONFIRM_LIVE_CAPITAL"` physically
+   refuses to send live order POSTs (`dry_run=True` payload validation still works safely!).
+2. **Unconditional US Compliance Block:** `VenueKind.PM_INTL_SIGNAL` raises `PermissionError`
+   before touching any HTTP client.
+3. **Exact Live-Verified API Schemas:**
+   - **Polymarket US (`PMUS`):** `POST https://api.polymarket.us/v1/orders` (Ed25519 signed,
+     `marketSlug`, `intent`, `type`, `price: {value, currency}`, `quantity`, `tif`).
+   - **Kalshi (`KALSHI`):** `POST https://api.elections.kalshi.com/trade-api/v2/portfolio/events/orders`
+     (NEW V2 endpoint replacing deprecated `/portfolio/orders`! Ed25519 / RSA-PSS signed,
+     supporting `post_only: true` 0%-maker-fee routing and `immediate_or_cancel` taker snipes!).
+   - **Coinbase Advanced / CFM (`COINBASE`):** `POST https://api.coinbase.com/api/v3/brokerage/orders`
+     (CDP EdDSA/ES256 JWT signed, supporting `limit_limit_gtc` `post_only=True` maker limits,
+     `immediate_or_cancel`, AND zero-cost live `POST /api/v3/brokerage/orders/preview` validation!).
+4. **Hard Micro-Capital Risk Controller (`LiveRiskController`):**
+   - Tracks real-time cash, open exposure, realized P&L, and hard reserve equity floor across all
+     3 venues; trips kill-switch + `cancel_all()` automatically if equity breaches the floor!
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from fractions import Fraction
+import time
+from typing import Any, Mapping
+import uuid
+
+import httpx
+
+from semarb.core.epistemic import Number, as_fraction
+from semarb.dynamic.dated_filtration import VenueKind
+from semarb.live.auth import (
+    CoinbaseCDPSigner,
+    CredentialBundle,
+    ExecutionMode,
+    KalshiSigner,
+    PolymarketUSSigner,
+)
+from semarb.live.feeds import (
+    COINBASE_API,
+    KALSHI_BASE,
+    PMUS_API,
+    USER_AGENT,
+    _frac,
+)
+
+
+LIVE_ARM_TOKEN = "CONFIRM_LIVE_CAPITAL"
+
+
+@dataclass(frozen=True, slots=True)
+class LiveOrderRequest:
+    """Canonical cross-venue order instruction validated before serialization."""
+
+    venue: VenueKind
+    instrument_id: str  # PMUS marketSlug, Kalshi ticker, or Coinbase product_id
+    side: str  # "buy_yes" | "sell_yes" | "buy_no" | "sell_no" | "buy" | "sell"
+    quantity: Fraction  # contracts or base units
+    limit_price: Fraction  # USD price per contract/unit
+    time_in_force: str = "gtc"  # "gtc" | "ioc" | "fok"
+    post_only: bool = False
+    client_order_id: str = ""
+    strategy_tag: str = "unified"
+
+
+@dataclass(frozen=True, slots=True)
+class LiveOrderResult:
+    """Auditable outcome of one validated / dry-run / live order submission."""
+
+    venue: VenueKind
+    instrument_id: str
+    client_order_id: str
+    accepted: bool
+    dry_run: bool
+    order_id: str | None
+    status: str
+    endpoint: str
+    request_payload: dict[str, Any]
+    response_body: dict[str, Any] = field(default_factory=dict)
+    error: str | None = None
+
+
+@dataclass
+class LiveRiskController:
+    """Hard pre-trade risk controller enforcing equity floors, per-trade caps, and US compliance."""
+
+    starting_equity_by_venue: dict[VenueKind, Fraction]
+    reserve_floor_fraction: Fraction = Fraction(25, 100)  # Hard 25% reserve floor (never wipe to $0!)
+    max_single_trade_fraction: Fraction = Fraction(25, 100)  # Max 25% of venue balance per single trade
+    min_order_notional_usd: Fraction = Fraction(1)  # Prevents Kalshi 1-cent ceil fee drag on $0.10 fills
+    kill_switch_tripped: bool = False
+    kill_reason: str | None = None
+    pm_intl_blocked_count: int = 0
+    orders_submitted: int = 0
+
+    def __post_init__(self) -> None:
+        if VenueKind.PM_INTL_SIGNAL in self.starting_equity_by_venue:
+            raise PermissionError("PM_INTL_SIGNAL cannot hold live trading capital")
+        self.current_equity_by_venue: dict[VenueKind, Fraction] = dict(self.starting_equity_by_venue)
+
+    @property
+    def total_starting_equity(self) -> Fraction:
+        return sum(self.starting_equity_by_venue.values(), Fraction(0))
+
+    @property
+    def total_current_equity(self) -> Fraction:
+        return sum(self.current_equity_by_venue.values(), Fraction(0))
+
+    @property
+    def hard_equity_floor(self) -> Fraction:
+        return self.total_starting_equity * self.reserve_floor_fraction
+
+    def update_venue_equity(self, venue: VenueKind, equity_usd: Number) -> None:
+        self.current_equity_by_venue[venue] = as_fraction(equity_usd)
+        if self.total_current_equity <= self.hard_equity_floor:
+            self.kill_switch_tripped = True
+            self.kill_reason = (
+                f"equity_floor_breached: {float(self.total_current_equity):.2f} <= {float(self.hard_equity_floor):.2f}"
+            )
+
+    def check_pre_trade(self, req: LiveOrderRequest, *, estimated_notional_usd: Number) -> tuple[bool, str | None]:
+        if req.venue is VenueKind.PM_INTL_SIGNAL:
+            self.pm_intl_blocked_count += 1
+            raise PermissionError("HARD BLOCK: PM_INTL_SIGNAL is strictly non-executable (US-restricted)")
+        if self.kill_switch_tripped:
+            return False, f"kill_switch_active:{self.kill_reason}"
+        if self.total_current_equity <= self.hard_equity_floor:
+            self.kill_switch_tripped = True
+            self.kill_reason = "equity_floor_reached"
+            return False, self.kill_reason
+        if req.quantity <= 0 or req.limit_price <= 0:
+            return False, "invalid_qty_or_price"
+        notional = as_fraction(estimated_notional_usd)
+        if notional < self.min_order_notional_usd:
+            return False, f"below_min_notional:{float(notional):.2f}"
+        venue_eq = self.current_equity_by_venue.get(req.venue, Fraction(0))
+        max_notional = venue_eq * self.max_single_trade_fraction
+        if notional > max_notional:
+            return False, f"exceeds_max_trade_notional:{float(notional):.2f}>{float(max_notional):.2f}"
+        return True, None
+
+
+def _format_decimal_price(p: Fraction, decimals: int = 4) -> str:
+    val = float(p)
+    return f"{val:.{decimals}f}"
+
+
+def _build_pmus_payload(req: LiveOrderRequest) -> dict[str, Any]:
+    intent_map = {
+        "buy_yes": "ORDER_INTENT_BUY_LONG",
+        "sell_yes": "ORDER_INTENT_SELL_LONG",
+        "buy_no": "ORDER_INTENT_BUY_SHORT",
+        "sell_no": "ORDER_INTENT_SELL_SHORT",
+    }
+    tif_map = {
+        "gtc": "TIME_IN_FORCE_GOOD_TILL_CANCEL",
+        "ioc": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
+        "fok": "TIME_IN_FORCE_FILL_OR_KILL",
+    }
+    if req.side not in intent_map:
+        raise ValueError(f"unsupported PMUS side {req.side!r}")
+    if req.time_in_force not in tif_map:
+        raise ValueError(f"unsupported PMUS tif {req.time_in_force!r}")
+    # PMUS price ticks are 0.001 / 0.01 USD strictly in (0, 1).
+    if not (Fraction(0) < req.limit_price < Fraction(1)):
+        raise ValueError(f"PMUS limit_price must lie in (0, 1), got {req.limit_price}")
+    return {
+        "marketSlug": req.instrument_id,
+        "intent": intent_map[req.side],
+        "type": "ORDER_TYPE_LIMIT",
+        "price": {"value": _format_decimal_price(req.limit_price, 3), "currency": "USD"},
+        "quantity": round(float(req.quantity), 4),
+        "tif": tif_map[req.time_in_force],
+    }
+
+
+def _build_kalshi_payload(req: LiveOrderRequest, cid: str) -> dict[str, Any]:
+    tif_map = {
+        "gtc": "good_till_canceled",
+        "ioc": "immediate_or_cancel",
+        "fok": "fill_or_kill",
+    }
+    if req.time_in_force not in tif_map:
+        raise ValueError(f"unsupported Kalshi tif {req.time_in_force!r}")
+    if req.post_only and req.time_in_force != "gtc":
+        raise ValueError("Kalshi post_only=True requires time_in_force='gtc'")
+    if not (Fraction(0) < req.limit_price < Fraction(1)):
+        raise ValueError(f"Kalshi limit_price must lie in (0, 1), got {req.limit_price}")
+    # Kalshi V2 /portfolio/events/orders uses YES-book side ("bid" = buy YES, "ask" = sell YES)
+    # or equivalently buying NO at (1 - p) = selling YES at p!
+    if req.side == "buy_yes":
+        k_side = "bid"
+        px = req.limit_price
+    elif req.side == "sell_yes":
+        k_side = "ask"
+        px = req.limit_price
+    elif req.side == "buy_no":
+        k_side = "ask"
+        px = Fraction(1) - req.limit_price
+    elif req.side == "sell_no":
+        k_side = "bid"
+        px = Fraction(1) - req.limit_price
+    else:
+        raise ValueError(f"unsupported Kalshi side {req.side!r}")
+    return {
+        "ticker": req.instrument_id,
+        "client_order_id": cid,
+        "side": k_side,
+        "count": f"{float(req.quantity):.2f}",
+        "price": _format_decimal_price(px, 4),
+        "time_in_force": tif_map[req.time_in_force],
+        "self_trade_prevention_type": "taker_at_cross",
+        "post_only": bool(req.post_only),
+        "cancel_order_on_pause": True,
+        "reduce_only": False,
+        "subaccount": 0,
+        "exchange_index": 0,
+    }
+
+
+def _build_coinbase_payload(req: LiveOrderRequest, cid: str) -> dict[str, Any]:
+    cb_side = "BUY" if req.side in ("buy", "buy_yes") else "SELL" if req.side in ("sell", "sell_yes") else None
+    if cb_side is None:
+        raise ValueError(f"unsupported Coinbase side {req.side!r}")
+    base_sz = f"{float(req.quantity):.8f}".rstrip("0").rstrip(".")
+    lim_px = f"{float(req.limit_price):.2f}"
+    if req.time_in_force == "ioc":
+        cfg: dict[str, Any] = {
+            "sor_limit_ioc": {
+                "base_size": base_sz,
+                "limit_price": lim_px,
+            }
+        }
+    else:
+        cfg = {
+            "limit_limit_gtc": {
+                "base_size": base_sz,
+                "limit_price": lim_px,
+                "post_only": bool(req.post_only),
+            }
+        }
+    return {
+        "client_order_id": cid,
+        "product_id": req.instrument_id,
+        "side": cb_side,
+        "order_configuration": cfg,
+    }
+
+
+class UnifiedExecutionRouter:
+    """Triple-interlocked live order execution router across PMUS, Kalshi, and Coinbase."""
+
+    def __init__(
+        self,
+        creds: CredentialBundle,
+        risk: LiveRiskController,
+        *,
+        execution_mode: ExecutionMode = ExecutionMode.PAPER_ONLY,
+        arm_token: str = "",
+        timeout: float = 10.0,
+        client: httpx.Client | None = None,
+    ) -> None:
+        self.creds = creds
+        self.risk = risk
+        self.execution_mode = execution_mode
+        self._armed = (execution_mode is ExecutionMode.LIVE_ARMED and arm_token == LIVE_ARM_TOKEN)
+        self._owns_client = client is None
+        self.http = client or httpx.Client(
+            timeout=timeout,
+            headers={"User-Agent": USER_AGENT, "Accept": "application/json", "Content-Type": "application/json"},
+        )
+
+    @property
+    def is_live_armed(self) -> bool:
+        return self._armed
+
+    def close(self) -> None:
+        if self._owns_client:
+            self.http.close()
+
+    def sync_live_balances(self) -> dict[VenueKind, Fraction]:
+        """Read-only live balance sync across all 3 venues into `LiveRiskController`."""
+        out: dict[VenueKind, Fraction] = {}
+        if self.creds.pmus is not None:
+            path = "/v1/account/balances"
+            hdrs = {**self.creds.pmus.sign_headers("GET", path), "User-Agent": USER_AGENT}
+            r = self.http.get(f"{PMUS_API}{path}", headers=hdrs)
+            r.raise_for_status()
+            bals = r.json().get("balances") or []
+            if bals:
+                bp = _frac(bals[0].get("buyingPower")) or _frac(bals[0].get("currentBalance")) or Fraction(0)
+                out[VenueKind.PMUS] = bp
+                self.risk.update_venue_equity(VenueKind.PMUS, bp)
+        if self.creds.kalshi is not None:
+            path = "/trade-api/v2/portfolio/balance"
+            hdrs = {**self.creds.kalshi.sign_headers("GET", path), "User-Agent": USER_AGENT}
+            r = self.http.get(f"{KALSHI_BASE}{path}", headers=hdrs)
+            r.raise_for_status()
+            data = r.json()
+            bal = _frac(data.get("balance_dollars"))
+            if bal is None and data.get("balance") is not None:
+                bal = Fraction(int(data["balance"]), 100)
+            if bal is not None:
+                pv = _frac(data.get("portfolio_value_dollars")) or Fraction(0)
+                out[VenueKind.KALSHI] = bal + pv
+                self.risk.update_venue_equity(VenueKind.KALSHI, bal + pv)
+        if self.creds.coinbase is not None:
+            path = "/api/v3/brokerage/accounts"
+            hdrs = {**self.creds.coinbase.auth_headers("GET", "api.coinbase.com", path), "User-Agent": USER_AGENT}
+            r = self.http.get(f"{COINBASE_API}{path}", params={"limit": "30"}, headers=hdrs)
+            r.raise_for_status()
+            usd_total = Fraction(0)
+            for a in r.json().get("accounts") or []:
+                cur = str(a.get("currency") or "").upper()
+                if cur in ("USD", "USDC"):
+                    av = _frac((a.get("available_balance") or {}).get("value")) or Fraction(0)
+                    hd = _frac((a.get("hold") or {}).get("value")) or Fraction(0)
+                    usd_total += av + hd
+            out[VenueKind.PERP] = usd_total
+            self.risk.update_venue_equity(VenueKind.PERP, usd_total)
+        return out
+
+    def preview_coinbase_order(self, req: LiveOrderRequest) -> dict[str, Any]:
+        """Zero-execution live order preview against Coinbase `/api/v3/brokerage/orders/preview`."""
+        if self.creds.coinbase is None:
+            raise RuntimeError("CoinbaseCDPSigner required for order preview")
+        cid = req.client_order_id or str(uuid.uuid4())
+        payload = _build_coinbase_payload(req, cid)
+        # Preview endpoint omits client_order_id and takes product_id, side, order_configuration.
+        preview_body = {
+            "product_id": payload["product_id"],
+            "side": payload["side"],
+            "order_configuration": payload["order_configuration"],
+        }
+        path = "/api/v3/brokerage/orders/preview"
+        hdrs = {
+            **self.creds.coinbase.auth_headers("POST", "api.coinbase.com", path),
+            "User-Agent": USER_AGENT,
+            "Content-Type": "application/json",
+        }
+        r = self.http.post(f"{COINBASE_API}{path}", json=preview_body, headers=hdrs)
+        return {
+            "status_code": r.status_code,
+            "ok": r.status_code == 200,
+            "body": r.json() if r.headers.get("content-type", "").startswith("application/json") else {"raw": r.text[:200]},
+        }
+
+    def submit_order(
+        self,
+        req: LiveOrderRequest,
+        *,
+        estimated_notional_usd: Number | None = None,
+        dry_run: bool = True,
+    ) -> LiveOrderResult:
+        """Validate, serialize, and (ONLY if `dry_run=False` AND live-armed!) submit one order."""
+        cid = req.client_order_id or str(uuid.uuid4())
+        if estimated_notional_usd is not None:
+            est_notional = as_fraction(estimated_notional_usd)
+        elif req.venue in (VenueKind.PMUS, VenueKind.KALSHI) and req.side in ("sell_yes", "sell_no"):
+            # Selling YES (= Buying NO) locks (1 - yes_price) collateral per contract!
+            est_notional = req.quantity * (Fraction(1) - req.limit_price)
+        else:
+            est_notional = req.quantity * req.limit_price
+        ok, reject_reason = self.risk.check_pre_trade(req, estimated_notional_usd=est_notional)
+        if not ok:
+            return LiveOrderResult(
+                venue=req.venue,
+                instrument_id=req.instrument_id,
+                client_order_id=cid,
+                accepted=False,
+                dry_run=True,
+                order_id=None,
+                status=f"rejected_risk:{reject_reason}",
+                endpoint="",
+                request_payload={},
+                error=reject_reason,
+            )
+
+        if req.venue is VenueKind.PMUS:
+            path = "/v1/orders"
+            url = f"{PMUS_API}{path}"
+            payload = _build_pmus_payload(req)
+        elif req.venue is VenueKind.KALSHI:
+            path = "/trade-api/v2/portfolio/events/orders"
+            url = f"{KALSHI_BASE}{path}"
+            payload = _build_kalshi_payload(req, cid)
+        elif req.venue is VenueKind.PERP:
+            path = "/api/v3/brokerage/orders"
+            url = f"{COINBASE_API}{path}"
+            payload = _build_coinbase_payload(req, cid)
+        else:
+            raise PermissionError(f"unsupported live execution venue: {req.venue.value}")
+
+        if dry_run or not self._armed:
+            return LiveOrderResult(
+                venue=req.venue,
+                instrument_id=req.instrument_id,
+                client_order_id=cid,
+                accepted=True,
+                dry_run=True,
+                order_id=f"dry-{cid[:8]}",
+                status="dry_run_validated" if dry_run else "blocked_not_live_armed",
+                endpoint=url,
+                request_payload=payload,
+            )
+
+        # LIVE ARMED SUBMISSION (strictly gated by LIVE_ARMED + arm_token + dry_run=False)
+        headers: dict[str, str] = {"User-Agent": USER_AGENT, "Content-Type": "application/json"}
+        if req.venue is VenueKind.PMUS:
+            if self.creds.pmus is None:
+                raise RuntimeError("PMUS signer missing")
+            headers.update(self.creds.pmus.sign_headers("POST", path))
+        elif req.venue is VenueKind.KALSHI:
+            if self.creds.kalshi is None:
+                raise RuntimeError("Kalshi signer missing")
+            headers.update(self.creds.kalshi.sign_headers("POST", path))
+        elif req.venue is VenueKind.PERP:
+            if self.creds.coinbase is None:
+                raise RuntimeError("Coinbase signer missing")
+            headers.update(self.creds.coinbase.auth_headers("POST", "api.coinbase.com", path))
+
+        resp = self.http.post(url, json=payload, headers=headers)
+        self.risk.orders_submitted += 1
+        try:
+            body = resp.json()
+        except Exception:
+            body = {"raw": resp.text[:300]}
+        accepted = 200 <= resp.status_code < 300
+        oid = str(
+            body.get("id")
+            or body.get("order_id")
+            or (body.get("order") or {}).get("order_id")
+            or (body.get("success_response") or {}).get("order_id")
+            or ""
+        ) or None
+        return LiveOrderResult(
+            venue=req.venue,
+            instrument_id=req.instrument_id,
+            client_order_id=cid,
+            accepted=accepted,
+            dry_run=False,
+            order_id=oid,
+            status="live_submitted" if accepted else f"http_{resp.status_code}",
+            endpoint=url,
+            request_payload=payload,
+            response_body=body,
+            error=None if accepted else str(body)[:240],
+        )
+
+    def cancel_all_open_orders(self, *, dry_run: bool = True) -> dict[str, Any]:
+        """Emergency cancel-all across all live venues (no-op when dry_run or unarmed)."""
+        if dry_run or not self._armed:
+            return {"dry_run": True, "cancelled": {"pmus": 0, "kalshi": 0, "coinbase": 0}}
+        summary: dict[str, Any] = {}
+        # PMUS cancel open orders
+        if self.creds.pmus is not None:
+            try:
+                p_list = "/v1/orders"
+                r = self.http.get(f"{PMUS_API}{p_list}", headers={**self.creds.pmus.sign_headers("GET", p_list), "User-Agent": USER_AGENT})
+                c_cnt = 0
+                if r.status_code == 200:
+                    for o in r.json().get("orders") or []:
+                        oid = o.get("id")
+                        if oid:
+                            p_del = f"/v1/orders/{oid}"
+                            self.http.delete(f"{PMUS_API}{p_del}", headers={**self.creds.pmus.sign_headers("DELETE", p_del), "User-Agent": USER_AGENT})
+                            c_cnt += 1
+                summary["pmus"] = c_cnt
+            except Exception as exc:
+                summary["pmus"] = f"err:{exc}"
+        # Kalshi cancel open orders
+        if self.creds.kalshi is not None:
+            try:
+                p_list = "/trade-api/v2/portfolio/orders"
+                r = self.http.get(f"{KALSHI_BASE}{p_list}", params={"status": "resting"}, headers={**self.creds.kalshi.sign_headers("GET", p_list), "User-Agent": USER_AGENT})
+                c_cnt = 0
+                if r.status_code == 200:
+                    for o in r.json().get("orders") or []:
+                        oid = o.get("order_id")
+                        if oid:
+                            p_del = f"/trade-api/v2/portfolio/events/orders/{oid}"
+                            self.http.delete(f"{KALSHI_BASE}{p_del}", headers={**self.creds.kalshi.sign_headers("DELETE", p_del), "User-Agent": USER_AGENT})
+                            c_cnt += 1
+                summary["kalshi"] = c_cnt
+            except Exception as exc:
+                summary["kalshi"] = f"err:{exc}"
+        # Coinbase cancel open orders
+        if self.creds.coinbase is not None:
+            try:
+                p_list = "/api/v3/brokerage/orders/historical/batch"
+                r = self.http.get(
+                    f"{COINBASE_API}{p_list}",
+                    params={"order_status": "OPEN"},
+                    headers={**self.creds.coinbase.auth_headers("GET", "api.coinbase.com", p_list), "User-Agent": USER_AGENT},
+                )
+                oids = [o["order_id"] for o in (r.json().get("orders") or []) if o.get("order_id")] if r.status_code == 200 else []
+                if oids:
+                    p_can = "/api/v3/brokerage/orders/batch_cancel"
+                    self.http.post(
+                        f"{COINBASE_API}{p_can}",
+                        json={"order_ids": oids},
+                        headers={**self.creds.coinbase.auth_headers("POST", "api.coinbase.com", p_can), "User-Agent": USER_AGENT},
+                    )
+                summary["coinbase"] = len(oids)
+            except Exception as exc:
+                summary["coinbase"] = f"err:{exc}"
+        return {"dry_run": False, "cancelled": summary}

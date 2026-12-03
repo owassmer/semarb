@@ -1,0 +1,340 @@
+{
+  "timestamp_utc": "2026-12-03T09:32:46Z",
+  "execution_mode": "paper_only",
+  "live_armed": false,
+  "profile": "aggressive",
+  "elapsed_seconds": 6.086,
+  "live_balances_usd": {
+    "pmus": 35.0,
+    "kalshi": 24.85,
+    "perp": 20.1603
+  },
+  "aggregate_capital_usd": 80.0103,
+  "hard_reserve_floor_usd": 32.0041,
+  "live_spots": {
+    "BTC": 55219.23,
+    "ETH": 1560.48,
+    "SOL": 66.27
+  },
+  "fred_3m_apy_pct": 4.32,
+  "opra_tail_stress_mult": 1.0,
+  "ibit_opra_es": {
+    "underlying": "IBIT",
+    "expiration_date": "2026-12-07",
+    "spot_usd": 31.2197,
+    "risk_free_apy_pct": 4.32,
+    "quotes_used": 62,
+    "beta": 0.05,
+    "es95_bound_rn_100_usd": 2.5206,
+    "es95_bound_rn_100_pct": 8.07,
+    "binding_strike_rn_100": 30.5,
+    "es95_bound_rn_125_pct": 9.51,
+    "es95_bound_rn_150_pct": 10.64,
+    "retrieved_at_utc": "2026-12-03T09:32:41Z"
+  },
+  "spy_opra_es": {
+    "underlying": "SPY",
+    "expiration_date": "2026-12-07",
+    "spot_usd": 737.97,
+    "risk_free_apy_pct": 4.32,
+    "quotes_used": 161,
+    "beta": 0.05,
+    "es95_bound_rn_100_usd": 28.9743,
+    "es95_bound_rn_100_pct": 3.93,
+    "binding_strike_rn_100": 718.0,
+    "es95_bound_rn_125_pct": 4.23,
+    "es95_bound_rn_150_pct": 4.48,
+    "retrieved_at_utc": "2026-12-03T09:32:41Z"
+  },
+  "coinbase_live_order_preview": {
+    "ok": true,
+    "status_code": 200,
+    "preview_keys": [
+      "available_buying_power",
+      "base_size",
+      "best_ask",
+      "best_bid",
+      "commission_detail_total",
+      "commission_total",
+      "compliance_limit_data",
+      "current_liquidation_buffer",
+      "equity_order_metadata",
+      "errs",
+      "est_average_filled_price",
+      "fill_likelihood",
+      "is_max",
+      "leverage",
+      "long_leverage",
+      "margin_ratio_data",
+      "max_leverage",
+      "max_loss",
+      "max_notional_at_requested_leverage",
+      "option_collateral",
+      "option_contract_limit",
+      "option_gross_contract_limit",
+      "option_gross_contracts_held",
+      "option_max_allowed_contracts",
+      "option_premium_limit_usd",
+      "order_margin_total",
+      "order_total",
+      "pnl_configuration",
+      "position_notional_limit",
+      "predicted_liquidation_price",
+      "prediction_order_metadata",
+      "preview_id",
+      "projected_liquidation_buffer",
+      "quote_size",
+      "scaled_metadata",
+      "short_leverage",
+      "slippage",
+      "subaccount_uuid",
+      "twap_bucket_metadata",
+      "warning"
+    ]
+  },
+  "clusters_scanned": 6,
+  "clusters_pruned_0_oracle": 4,
+  "cluster_telemetry": [
+    {
+      "cluster_id": "btc-updown-1h-2026-12-03-0900z",
+      "pruned_0_oracle": false,
+      "dual_upper_u": 215.528366,
+      "exact_lp_invoked": false,
+      "n_candidates": 1,
+      "eval_ms": 0.074
+    },
+    {
+      "cluster_id": "eth-range-hr-2026-12-03-1000z",
+      "pruned_0_oracle": true,
+      "dual_upper_u": 0.0,
+      "exact_lp_invoked": false,
+      "n_candidates": 0,
+      "eval_ms": 0.024
+    },
+    {
+      "cluster_id": "sol-range-hr-2026-12-03-1000z",
+      "pruned_0_oracle": true,
+      "dual_upper_u": 0.0,
+      "exact_lp_invoked": false,
+      "n_candidates": 0,
+      "eval_ms": 0.022
+    },
+    {
+      "cluster_id": "btc-{range|above}-hr-2026-12-03-1000z",
+      "pruned_0_oracle": true,
+      "dual_upper_u": 0.0,
+      "exact_lp_invoked": false,
+      "n_candidates": 0,
+      "eval_ms": 0.138
+    },
+    {
+      "cluster_id": "kalshi-KXBTC+KXBTCD",
+      "pruned_0_oracle": true,
+      "dual_upper_u": 0.0,
+      "exact_lp_invoked": false,
+      "n_candidates": 3,
+      "eval_ms": 0.225
+    },
+    {
+      "cluster_id": "kalshi-KXETH+KXETHD",
+      "pruned_0_oracle": false,
+      "dual_upper_u": 0.2484,
+      "exact_lp_invoked": true,
+      "n_candidates": 2,
+      "eval_ms": 9.297
+    }
+  ],
+  "total_candidates_found": 6,
+  "top_candidates": [
+    {
+      "pillar": "tier2_5hz_snipe",
+      "tier": 2,
+      "venue": "pmus",
+      "instrument_id": "cpc-btc-updown-1h-2026-12-03-0900z",
+      "hours_to_expiry": 0.455,
+      "capital_required_usd": 8.19,
+      "expected_edge_pct": 6.33,
+      "velocity_score": 0.1403,
+      "description": "5Hz BRTI BUY NO @ 0.91 vs fair 0.98 (+5.8c)"
+    },
+    {
+      "pillar": "tier2_maker_mm",
+      "tier": 2,
+      "venue": "kalshi",
+      "instrument_id": "KXETHD-26DEC0317-T1569.99",
+      "hours_to_expiry": 12.455,
+      "capital_required_usd": 3.18,
+      "expected_edge_pct": 12.16,
+      "velocity_score": 0.0068,
+      "description": "Zero-fee Maker MM 0.37/0.47 (spread 49c, fair 0.42)"
+    },
+    {
+      "pillar": "tier2_maker_mm",
+      "tier": 2,
+      "venue": "kalshi",
+      "instrument_id": "KXETHD-26DEC0317-T1609.99",
+      "hours_to_expiry": 12.455,
+      "capital_required_usd": 4.68,
+      "expected_edge_pct": 37.5,
+      "velocity_score": 0.0046,
+      "description": "Zero-fee Maker MM 0.12/0.22 (spread 66c, fair 0.17)"
+    },
+    {
+      "pillar": "tier2_maker_mm",
+      "tier": 2,
+      "venue": "kalshi",
+      "instrument_id": "KXBTC-26DEC0317-B55125",
+      "hours_to_expiry": 12.455,
+      "capital_required_usd": 5.34,
+      "expected_edge_pct": 72.0,
+      "velocity_score": 0.0032,
+      "description": "Zero-fee Maker MM 0.03/0.11 (spread 55c, fair 0.06)"
+    },
+    {
+      "pillar": "tier2_maker_mm",
+      "tier": 2,
+      "venue": "kalshi",
+      "instrument_id": "KXBTC-26DEC0317-B55625",
+      "hours_to_expiry": 12.455,
+      "capital_required_usd": 5.34,
+      "expected_edge_pct": 63.0,
+      "velocity_score": 0.0028,
+      "description": "Zero-fee Maker MM 0.04/0.11 (spread 54c, fair 0.06)"
+    },
+    {
+      "pillar": "tier2_maker_mm",
+      "tier": 2,
+      "venue": "kalshi",
+      "instrument_id": "KXBTC-26DEC0317-B56125",
+      "hours_to_expiry": 12.455,
+      "capital_required_usd": 5.4,
+      "expected_edge_pct": 45.0,
+      "velocity_score": 0.002,
+      "description": "Zero-fee Maker MM 0.05/0.10 (spread 53c, fair 0.05)"
+    }
+  ],
+  "order_validations": [
+    {
+      "pillar": "tier2_5hz_snipe",
+      "tier": 2,
+      "venue": "pmus",
+      "instrument_id": "cpc-btc-updown-1h-2026-12-03-0900z",
+      "status": "dry_run_validated",
+      "dry_run": true,
+      "accepted": true,
+      "velocity_score": 0.1403,
+      "description": "5Hz BRTI BUY NO @ 0.91 vs fair 0.98 (+5.8c)"
+    },
+    {
+      "pillar": "tier2_maker_mm",
+      "tier": 2,
+      "venue": "kalshi",
+      "instrument_id": "KXETHD-26DEC0317-T1569.99",
+      "status": "dry_run_validated",
+      "dry_run": true,
+      "accepted": true,
+      "velocity_score": 0.0068,
+      "description": "Zero-fee Maker MM 0.37/0.47 (spread 49c, fair 0.42)"
+    },
+    {
+      "pillar": "tier2_maker_mm",
+      "tier": 2,
+      "venue": "kalshi",
+      "instrument_id": "KXETHD-26DEC0317-T1569.99",
+      "status": "dry_run_validated",
+      "dry_run": true,
+      "accepted": true,
+      "velocity_score": 0.0068,
+      "description": "Zero-fee Maker MM 0.37/0.47 (spread 49c, fair 0.42)"
+    },
+    {
+      "pillar": "tier2_maker_mm",
+      "tier": 2,
+      "venue": "kalshi",
+      "instrument_id": "KXETHD-26DEC0317-T1609.99",
+      "status": "rejected_risk:below_min_notional:0.72",
+      "dry_run": true,
+      "accepted": false,
+      "velocity_score": 0.0046,
+      "description": "Zero-fee Maker MM 0.12/0.22 (spread 66c, fair 0.17)"
+    },
+    {
+      "pillar": "tier2_maker_mm",
+      "tier": 2,
+      "venue": "kalshi",
+      "instrument_id": "KXETHD-26DEC0317-T1609.99",
+      "status": "dry_run_validated",
+      "dry_run": true,
+      "accepted": true,
+      "velocity_score": 0.0046,
+      "description": "Zero-fee Maker MM 0.12/0.22 (spread 66c, fair 0.17)"
+    },
+    {
+      "pillar": "tier2_maker_mm",
+      "tier": 2,
+      "venue": "kalshi",
+      "instrument_id": "KXBTC-26DEC0317-B55125",
+      "status": "rejected_risk:below_min_notional:0.18",
+      "dry_run": true,
+      "accepted": false,
+      "velocity_score": 0.0032,
+      "description": "Zero-fee Maker MM 0.03/0.11 (spread 55c, fair 0.06)"
+    },
+    {
+      "pillar": "tier2_maker_mm",
+      "tier": 2,
+      "venue": "kalshi",
+      "instrument_id": "KXBTC-26DEC0317-B55125",
+      "status": "dry_run_validated",
+      "dry_run": true,
+      "accepted": true,
+      "velocity_score": 0.0032,
+      "description": "Zero-fee Maker MM 0.03/0.11 (spread 55c, fair 0.06)"
+    },
+    {
+      "pillar": "tier2_maker_mm",
+      "tier": 2,
+      "venue": "kalshi",
+      "instrument_id": "KXBTC-26DEC0317-B55625",
+      "status": "rejected_risk:below_min_notional:0.24",
+      "dry_run": true,
+      "accepted": false,
+      "velocity_score": 0.0028,
+      "description": "Zero-fee Maker MM 0.04/0.11 (spread 54c, fair 0.06)"
+    },
+    {
+      "pillar": "tier2_maker_mm",
+      "tier": 2,
+      "venue": "kalshi",
+      "instrument_id": "KXBTC-26DEC0317-B55625",
+      "status": "dry_run_validated",
+      "dry_run": true,
+      "accepted": true,
+      "velocity_score": 0.0028,
+      "description": "Zero-fee Maker MM 0.04/0.11 (spread 54c, fair 0.06)"
+    },
+    {
+      "pillar": "tier2_maker_mm",
+      "tier": 2,
+      "venue": "kalshi",
+      "instrument_id": "KXBTC-26DEC0317-B56125",
+      "status": "rejected_risk:below_min_notional:0.30",
+      "dry_run": true,
+      "accepted": false,
+      "velocity_score": 0.002,
+      "description": "Zero-fee Maker MM 0.05/0.10 (spread 53c, fair 0.05)"
+    },
+    {
+      "pillar": "tier2_maker_mm",
+      "tier": 2,
+      "venue": "kalshi",
+      "instrument_id": "KXBTC-26DEC0317-B56125",
+      "status": "dry_run_validated",
+      "dry_run": true,
+      "accepted": true,
+      "velocity_score": 0.002,
+      "description": "Zero-fee Maker MM 0.05/0.10 (spread 53c, fair 0.05)"
+    }
+  ],
+  "pm_intl_blocked_count": 0
+}

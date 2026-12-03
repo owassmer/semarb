@@ -39,6 +39,7 @@ class ExecutionMode(str, enum.Enum):
 
     READ_ONLY = "read_only"
     PAPER_ONLY = "paper_only"
+    LIVE_ARMED = "live_armed"  # Requires explicit dual opt-in; NEVER default!
 
 
 def _parse_dotenv(path: Path) -> dict[str, str]:

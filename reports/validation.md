@@ -1,6 +1,6 @@
-# Wave 1 – Wave 4C Validation Report
+# Wave 1 – Wave 5 Validation Report
 
-This report records the verified implementation, Lean 4 formal proofs, Python test results, benchmark measurements, and live multi-venue streaming paper-trading telemetry for the exact semantic arbitrage core through Wave 4C.
+This report records the verified implementation, Lean 4 formal proofs, Python test results, benchmark measurements, and live multi-venue execution-readiness verification for the exact semantic arbitrage core through Wave 5.
 
 ## 1. Formal Verification (Lean 4.12.0 + Mathlib v4.12.0)
 
@@ -42,7 +42,7 @@ This report records the verified implementation, Lean 4 formal proofs, Python te
 
 - **Environment:** Python 3.12.13, HiGHS 1.16.1, python-flint 0.9.0, z3-solver 5.4.1, pytest 9.2.0.
 - **Command:** `python -m pytest -q`
-- **Result:** **257 passed, 0 failed** (211 base + 7 Wave 1 + 7 Wave 2A + 4 Wave 2B + 5 Wave 2C + 5 Wave 3A + 7 Wave 3B + 6 Wave 4A + 3 Wave 4B + 2 Wave 4C tests in `tests/test_wave4c.py`).
+- **Result:** **260 passed, 0 failed** (211 base + 7 Wave 1 + 7 Wave 2A + 4 Wave 2B + 5 Wave 2C + 5 Wave 3A + 7 Wave 3B + 6 Wave 4A + 3 Wave 4B + 2 Wave 4C + 3 Wave 5 tests in `tests/test_wave5.py`).
 
 ## 3. Measured Benchmarks
 
@@ -191,3 +191,15 @@ Strictly separated train → held-out test splits; **100%** of neural outputs in
   - **Live `SPY` (`2026-12-07`, `161` OPRA put quotes, spot `$737.16`):** exact rational 95% ES upper bound **`3.82%`** (`$28.1643`/share, binding strike `$718.00`) at $\bar{\Lambda}=1.0$, rising monotonically to **`4.13%`** ($\bar{\Lambda}=1.25$) and **`4.37%`** ($\bar{\Lambda}=1.50$).
 - **Autonomous Multi-Expiry Rollover Supervisor Smoke Cycle (`20 s` live session, `PAPER_ONLY`):**
   - Ingested **`1,474` live events**, ran **`35` exact `ClashMarket` cert cycles**, executed **`0` churn perp hedges** (confirming Wave 4B's anti-churn fix), wrote persistent `data/paper_ledger.sqlite` + live `reports/live_paper_scorecard.{md,json}`, with **`gate1_safety_clean: true`** (`0` crashes, `0` `PM_INTL` violations, `0` equity-floor breaches).
+
+### 3.12 Wave 5 Unified 10-Initiative Multi-Alpha Engine & Live Dry-Run Execution Verification (`reports/wave5_unified_readiness.json`, `reports/wave5_8h_projection.json`)
+
+- **Live Multi-Venue Account & Schema Verification (`5.95 s`, `PAPER_ONLY` dry-run — zero real orders submitted):**
+  - Synced live balances across all 3 accounts (`$35.00` PMUS + `$24.85` Kalshi + `$20.16` Coinbase = **`$80.01`** aggregate capital).
+  - Verified live Coinbase CDP `POST /api/v3/brokerage/orders/preview` returned **`HTTP 200 OK`** (`41` preview fields, zero-risk order auth & payload proof), alongside offline mocked-HTTP verification of Kalshi V2 `POST /trade-api/v2/portfolio/events/orders` (`post_only=True`) and PMUS `POST /v1/orders`.
+  - **0-Oracle Dual-Upper Pruning Speedup (`fast_dual_upper_prune`):** Pruned **`4/6`** live clusters (`btc-{range|above}-hr`, `eth-range-hr`, `sol-range-hr`, `kalshi-KXBTC+KXBTCD`) in **`0.022–0.235 ms`** with **`0` LP solves**, invoking exact FLINT rational `ClashMarket` only on `kalshi-KXETH+KXETHD` (`6.86 ms`).
+  - Surfaced live velocity-ranked opportunities across `5Hz BRTI` (`cpc-btc-updown-1h`, `+4.3¢` net edge) and zero-fee Kalshi maker MM (`KXETHD`, `49¢` spread), with **`0` `PM_INTL_SIGNAL` violations**.
+- **Honest 20,000-Path 8-Hour Compounding Reality Analysis (`$80.01` starting capital, `reports/wave5_8h_projection.json`):**
+  - `conservative` (`75%` reserve floor = `$60.01`): mean `$88.09`, median `$87.97`, `P(>= 2x) = 0.0%`, `P(>= 10x) = 0.0%`, `P(hit floor) = 0.0%`.
+  - `aggressive` (`40%` reserve floor = `$32.00`): mean `$150.53`, median `$85.70`, `p90 = $334.10`, `P(>= 2x) = 28.43%`, `P(>= 5x) = 7.44%`, `P(>= 10x) = 1.59%`, `P(hit floor) = 28.71%`.
+  - `moonshot_10x` (`25%` reserve floor = `$20.00`): mean `$972.67`, median `$20.00`, `p90 = $213.33`, `p99 = $8,439.61`, `P(>= 5x) = 7.51%`, `P(>= 10x) = 5.32%`, `P(hit floor) = 81.34%`.
