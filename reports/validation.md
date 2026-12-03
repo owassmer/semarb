@@ -1,6 +1,6 @@
-# Wave 1 + Wave 2A + Wave 2B + Wave 2C + Wave 3A + Wave 3B Validation Report
+# Wave 1 – Wave 4A Validation Report
 
-This report records the verified implementation, Lean 4 formal proofs, Python test results, and benchmark measurements for the exact semantic arbitrage core through Wave 3B.
+This report records the verified implementation, Lean 4 formal proofs, Python test results, benchmark measurements, and live multi-venue paper burn-in telemetry for the exact semantic arbitrage core through Wave 4A.
 
 ## 1. Formal Verification (Lean 4.12.0 + Mathlib v4.12.0)
 
@@ -42,7 +42,7 @@ This report records the verified implementation, Lean 4 formal proofs, Python te
 
 - **Environment:** Python 3.12.13, HiGHS 1.16.1, python-flint 0.9.0, z3-solver 5.4.1, pytest 9.2.0.
 - **Command:** `python -m pytest -q`
-- **Result:** **246 passed, 0 failed** (211 base + 7 Wave 1 + 7 Wave 2A + 4 Wave 2B + 5 Wave 2C + 5 Wave 3A + 7 Wave 3B tests in `tests/test_wave3b.py`).
+- **Result:** **252 passed, 0 failed** (211 base + 7 Wave 1 + 7 Wave 2A + 4 Wave 2B + 5 Wave 2C + 5 Wave 3A + 7 Wave 3B + 6 Wave 4A tests in `tests/test_wave4a.py`).
 
 ## 3. Measured Benchmarks
 
@@ -159,3 +159,15 @@ Strictly separated train → held-out test splits; **100%** of neural outputs in
 - **Live Read-Only 3-Venue 45,249-Event Catalog Discovery Scan (`scenario-ledger/observations/catalog.sqlite`, `?mode=ro`):**
   - Scanned all **`45,249` live open events** (`28,344` US-executable Kalshi + PMUS, `16,905` PM Intl `signal_only`) in **`2.1521 s`** with **`0` `PM_INTL` executable violations**.
   - Discovered **`12` PMUS Range-vs-Above structural ladders** (up to `243` legs on `btc-{range|above}-hr`, `175` weekly BTC, `155` ETH, `143` SOL), **`25` top staggered-deadline Kalshi macro/rates/FX calendar ladders** (`KX10YRRATEEVENT` 19 expiries / `1,199` markets, `KX2YRRATEEVENT` 19 / `1,148`, `KX30YRRATEEVENT` 18 / `1,097`), **`25` US-executable `PMUS × KALSHI` pairs** (top Jaccard `1.0000`), and **`25` `KALSHI × PM_INTL_SIGNAL` read-only pairs** (all strictly `executable=False`).
+
+### 3.9 Wave 4A Live Multi-Venue Authenticated Read-Only Burn-In & Paper Harness (`reports/wave4a_live_burnin.json`)
+
+- **Authenticated Live Connectivity (strict `PAPER_ONLY` read-only — zero real orders placed):**
+  - **Polymarket US (`Ed25519`):** authenticated REST `/v1/account/balances` + `wss://api.polymarket.us/v1/ws/markets` batch L2 snapshots (`36` live books/cluster in one WS round trip).
+  - **Kalshi (`Ed25519`):** authenticated REST `/trade-api/v2/portfolio/balance` + batch 100-ticker orderbooks + **`cfbenchmarks_value_5hz` live WebSocket** (`12` ticks captured: `BRTI = $56,112.86` at `-3.74 bps` vs. Coinbase live `BTC-USD = $56,133.86`).
+  - **Coinbase CDP (`EdDSA` JWT):** authenticated `/api/v3/brokerage/accounts` + live discovery of US-regulated CFM perpetual/futures (`BIP-20DEC30-CDE`, `ETP-20DEC30-CDE`, `BIT-24DEC26-CDE`, `GOL-27JAN27-CDE`).
+- **Live Exact Rational Certification & Shadow-Quote MM Discovery (`9.798 s` total, `182` live L2 books + `14` index ticks recorded to replayable SQLite WAL tape):**
+  - **PMUS hourly `btc-{range|above}-hr-2026-12-03-0900z` (`36` legs, `19` exact cent-partition worlds):** certified exact `0.0` taker arb in **`30.93–48.30 ms`** and surfaced **`5` live passive MM spreads (`6.0–7.0¢`)** straddling exact dual shadow prices $p^* \in P_N$ (`bid 0.80 / ask 0.87` at `$55,900`, `bid 0.05 / ask 0.11` at `$56,500`).
+  - **Unified Cross-Venue `PMUS × Kalshi` daily `btc-{range|above}-day-2026-12-03` (`22:00Z`, `BRTI` — `36` PMUS + `16` Kalshi `KXBTC` = `52` legs, `34` worlds):** certified exact `0.0` taker arb in **`1.20 s`** with `verify_certificate` and surfaced **`4.0¢` passive MM spreads** around exact dual shadow prices.
+  - **Live 6-Expiry Kalshi 10Y Treasury Calendar Ladder (`KX10YRRATEEVENT_strike_5.1`):** certified via Wave 3A `DatedClashMarket` (`3.50% APY` carry) in **`3.125 ms`** with **`exact_zero_gap: true`**.
+- **Graduation Gate 1 Safety Invariants:** **`passed_all_safety_gates: true`** (`pm_intl_violations = 0`, `equity_floor_breaches = 0`, `stale_rejections = 0`, `kill_switch_tripped = false`).

@@ -7,3 +7,9 @@ __pycache__/
 lean/.lake/
 lean/lake-manifest.json
 semarb.egg-info/
+.env
+.env.*
+*.pem
+*api_key*.json
+data/tapes/
+reports/live_sessions/

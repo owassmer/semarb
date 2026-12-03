@@ -1,0 +1,83 @@
+"""Wave 4A Live Multi-Venue Read-Only Feeds, Tape Recorder, Exact Arb Engines & Paper Broker."""
+
+from .auth import (
+    CoinbaseCDPSigner,
+    CredentialBundle,
+    ExecutionMode,
+    KalshiSigner,
+    PolymarketUSSigner,
+    load_credentials,
+)
+from .engines import (
+    CalendarArbSignal,
+    CertifiedLegPlan,
+    FinalMinuteSettlementFilter,
+    NumericArbSignal,
+    SettlementWindowState,
+    certify_live_calendar_ladder,
+    certify_numeric_partition_cluster,
+)
+from .feeds import (
+    AssetPriceTerms,
+    CoinbaseFeed,
+    KalshiFeed,
+    LiveBookSnapshot,
+    LiveClarification,
+    LiveIndexTick,
+    LiveTradePrint,
+    PolymarketIntlSignalFeed,
+    PolymarketUSFeed,
+    kalshi_fee_adjusted_ladder,
+    kalshi_taker_fee_per_contract,
+    pmus_fee_adjusted_ladder,
+)
+from .paper_broker import (
+    GraduationGateReport,
+    PaperExecutionRecord,
+    PaperTradingBroker,
+    PendingTakerTrade,
+    RestingPassiveOrder,
+)
+from .tape import (
+    FreshnessCheck,
+    LiveTapeRecorder,
+    LiveTapeReplayer,
+    ThreeClockGuard,
+)
+
+__all__ = [
+    "ExecutionMode",
+    "PolymarketUSSigner",
+    "KalshiSigner",
+    "CoinbaseCDPSigner",
+    "CredentialBundle",
+    "load_credentials",
+    "AssetPriceTerms",
+    "LiveBookSnapshot",
+    "LiveIndexTick",
+    "LiveTradePrint",
+    "LiveClarification",
+    "pmus_fee_adjusted_ladder",
+    "kalshi_taker_fee_per_contract",
+    "kalshi_fee_adjusted_ladder",
+    "PolymarketUSFeed",
+    "KalshiFeed",
+    "CoinbaseFeed",
+    "PolymarketIntlSignalFeed",
+    "FreshnessCheck",
+    "ThreeClockGuard",
+    "LiveTapeRecorder",
+    "LiveTapeReplayer",
+    "CertifiedLegPlan",
+    "NumericArbSignal",
+    "SettlementWindowState",
+    "FinalMinuteSettlementFilter",
+    "CalendarArbSignal",
+    "certify_numeric_partition_cluster",
+    "certify_live_calendar_ladder",
+    "PaperExecutionRecord",
+    "PendingTakerTrade",
+    "RestingPassiveOrder",
+    "GraduationGateReport",
+    "PaperTradingBroker",
+]

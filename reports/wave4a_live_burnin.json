@@ -1,0 +1,275 @@
+{
+  "session_timestamp_utc": "20261203T084506Z",
+  "execution_mode": "paper_only",
+  "total_elapsed_s": 9.798,
+  "credentials_summary": {
+    "pmus_authenticated": true,
+    "kalshi_authenticated": true,
+    "coinbase_cdp_authenticated": true,
+    "coinbase_cdp_alg": "EdDSA",
+    "databento_configured": true,
+    "thetadata_configured": true,
+    "fred_configured": true,
+    "execution_mode": "paper_only"
+  },
+  "live_auth_checks": {
+    "pmus": {
+      "ok": true,
+      "endpoint": "/v1/account/balances",
+      "keys": [
+        "balances"
+      ]
+    },
+    "kalshi": {
+      "ok": true,
+      "endpoint": "/trade-api/v2/portfolio/balance",
+      "keys": [
+        "balance",
+        "balance_breakdown",
+        "balance_dollars",
+        "portfolio_value",
+        "portfolio_value_dollars",
+        "updated_ts"
+      ]
+    },
+    "coinbase_cdp": {
+      "ok": true,
+      "endpoint": "/api/v3/brokerage/accounts",
+      "account_count_sample": 5,
+      "alg": "EdDSA"
+    }
+  },
+  "coinbase_cfm_us_perps_sample": [
+    {
+      "product_id": "BIP-20DEC30-CDE",
+      "price": "56115",
+      "display_name": "BTC Perp",
+      "contract_expiry_type": "EXPIRING",
+      "perpetual": false
+    },
+    {
+      "product_id": "BIT-24DEC26-CDE",
+      "price": "56335",
+      "display_name": "BTC 24-Dec",
+      "contract_expiry_type": "EXPIRING",
+      "perpetual": false
+    },
+    {
+      "product_id": "ETP-20DEC30-CDE",
+      "price": "1574.5",
+      "display_name": "ETH Perp",
+      "contract_expiry_type": "EXPIRING",
+      "perpetual": false
+    },
+    {
+      "product_id": "GOL-27JAN27-CDE",
+      "price": "3679.7",
+      "display_name": "GLD 27-Jan 27",
+      "contract_expiry_type": "EXPIRING",
+      "perpetual": false
+    }
+  ],
+  "cfbenchmarks_5hz_live": {
+    "captured_5hz_ticks": 12,
+    "latest_brti_usd": 56112.86,
+    "coinbase_btc_usd": 56133.86,
+    "brti_vs_coinbase_bps": -3.74,
+    "window_lower_usd": 55328.74,
+    "window_upper_usd": 56896.55
+  },
+  "discovered_pmus_range_above_pairs": [
+    "btc-{range|above}-hr-2026-12-03-0900z",
+    "btc-{range|above}-day-2026-12-03",
+    "btc-{range|above}-wk-2026-12-04"
+  ],
+  "rounds": [
+    {
+      "round": 1,
+      "elapsed_s": 3.768,
+      "clusters": [
+        {
+          "cluster_id": "btc-{range|above}-hr-2026-12-03-0900z",
+          "expiry_iso": "2026-12-03T09:00:00Z",
+          "pmus_books_fetched": 36,
+          "kalshi_matched_books": 0,
+          "n_partition_worlds": 19,
+          "certified_surplus_usd": 0.0,
+          "solve_ms": 48.302,
+          "n_active_legs": 0,
+          "passive_mm_opportunities_count": 5,
+          "top_passive_mm_quotes": [
+            {
+              "venue": "pmus",
+              "market_id": "cpc-btc-above-hr-2026-12-03-0900z-55900",
+              "bid": 0.8,
+              "ask": 0.86,
+              "spread_cents": 6.0,
+              "dual_fair_price": 0.8593
+            },
+            {
+              "venue": "pmus",
+              "market_id": "cpc-btc-above-hr-2026-12-03-0900z-56500",
+              "bid": 0.05,
+              "ask": 0.11,
+              "spread_cents": 6.0,
+              "dual_fair_price": 0.0654
+            },
+            {
+              "venue": "pmus",
+              "market_id": "cpc-btc-above-hr-2026-12-03-0900z-56600",
+              "bid": 0.02,
+              "ask": 0.08,
+              "spread_cents": 6.0,
+              "dual_fair_price": 0.0654
+            }
+          ]
+        },
+        {
+          "cluster_id": "btc-{range|above}-day-2026-12-03",
+          "expiry_iso": "2026-12-03T22:00:00Z",
+          "pmus_books_fetched": 36,
+          "kalshi_matched_books": 16,
+          "n_partition_worlds": 34,
+          "certified_surplus_usd": 0.0,
+          "solve_ms": 1227.855,
+          "n_active_legs": 0,
+          "passive_mm_opportunities_count": 2,
+          "top_passive_mm_quotes": [
+            {
+              "venue": "pmus",
+              "market_id": "cpc-btc-range-day-2026-12-03-56000",
+              "bid": 0.05,
+              "ask": 0.09,
+              "spread_cents": 4.0,
+              "dual_fair_price": 0.0654
+            },
+            {
+              "venue": "pmus",
+              "market_id": "cpc-btc-range-day-2026-12-03-54750",
+              "bid": 0.04,
+              "ask": 0.06,
+              "spread_cents": 2.0,
+              "dual_fair_price": 0.0545
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "round": 2,
+      "elapsed_s": 3.818,
+      "clusters": [
+        {
+          "cluster_id": "btc-{range|above}-hr-2026-12-03-0900z",
+          "expiry_iso": "2026-12-03T09:00:00Z",
+          "pmus_books_fetched": 36,
+          "kalshi_matched_books": 0,
+          "n_partition_worlds": 19,
+          "certified_surplus_usd": 0.0,
+          "solve_ms": 30.93,
+          "n_active_legs": 0,
+          "passive_mm_opportunities_count": 5,
+          "top_passive_mm_quotes": [
+            {
+              "venue": "pmus",
+              "market_id": "cpc-btc-above-hr-2026-12-03-0900z-55900",
+              "bid": 0.8,
+              "ask": 0.87,
+              "spread_cents": 7.0,
+              "dual_fair_price": 0.87
+            },
+            {
+              "venue": "pmus",
+              "market_id": "cpc-btc-above-hr-2026-12-03-0900z-56500",
+              "bid": 0.05,
+              "ask": 0.11,
+              "spread_cents": 6.0,
+              "dual_fair_price": 0.0654
+            },
+            {
+              "venue": "pmus",
+              "market_id": "cpc-btc-above-hr-2026-12-03-0900z-56600",
+              "bid": 0.02,
+              "ask": 0.08,
+              "spread_cents": 6.0,
+              "dual_fair_price": 0.0654
+            }
+          ]
+        },
+        {
+          "cluster_id": "btc-{range|above}-day-2026-12-03",
+          "expiry_iso": "2026-12-03T22:00:00Z",
+          "pmus_books_fetched": 36,
+          "kalshi_matched_books": 16,
+          "n_partition_worlds": 34,
+          "certified_surplus_usd": 0.0,
+          "solve_ms": 1199.172,
+          "n_active_legs": 0,
+          "passive_mm_opportunities_count": 2,
+          "top_passive_mm_quotes": [
+            {
+              "venue": "pmus",
+              "market_id": "cpc-btc-range-day-2026-12-03-56000",
+              "bid": 0.05,
+              "ask": 0.09,
+              "spread_cents": 4.0,
+              "dual_fair_price": 0.0654
+            },
+            {
+              "venue": "pmus",
+              "market_id": "cpc-btc-range-day-2026-12-03-54750",
+              "bid": 0.04,
+              "ask": 0.06,
+              "spread_cents": 2.0,
+              "dual_fair_price": 0.0545
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "kalshi_calendar_check": {
+    "status": "certified",
+    "series_id": "KX10YRRATEEVENT_strike_5.1",
+    "expiries_count": 6,
+    "funded_npv_usd": 0.0,
+    "dual_npv_usd": 0.0,
+    "exact_zero_gap": true,
+    "solve_ms": 3.125
+  },
+  "tape_path": "/Users/owenwassmer/dev/semarb/data/tapes/live_paper_20261203T084506Z.sqlite",
+  "tape_event_counts": {
+    "book": 182,
+    "index": 14
+  },
+  "graduation_gates": {
+    "passed_all_safety_gates": true,
+    "gate1_safety_invariants": true,
+    "gate2_positive_net_edge": false,
+    "checks": {
+      "execution_mode": "paper_only",
+      "pm_intl_violations": 0,
+      "equity_floor_breaches": 0,
+      "stale_rejections": 0,
+      "kill_switch_tripped": false,
+      "total_signals_processed": 0,
+      "filled_trades": 0,
+      "partial_unwinds": 0,
+      "missed_due_to_latency": 0,
+      "theoretical_edge_usd": 0.0,
+      "realized_guaranteed_pnl_usd": 0.0,
+      "unwind_loss_usd": 0.0,
+      "net_paper_pnl_usd": 0.0,
+      "fees_paid_usd": 0.0,
+      "latency_capture_ratio": 0.0,
+      "free_cash_by_venue": {
+        "kalshi": 1000.0,
+        "pmus": 1000.0
+      },
+      "locked_collateral_by_venue": {
+        "kalshi": 0.0,
+        "pmus": 0.0
+      }
+    }
+  }
+}
