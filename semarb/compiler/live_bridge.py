@@ -141,47 +141,53 @@ class SettlementSpec:
         raise ValueError(f"unsupported predicate_kind {self.predicate_kind!r}")
 
 
-def _infer_observation_rule_from_terms(
+def _resolve_structured_observation_rule(
     *,
-    venue: VenueKind,
-    description: str,
     structured_terms: Mapping[str, Any] | None = None,
+    resolved_observation_rule: ObservationRule | None = None,
 ) -> ObservationRule:
-    """Infer typed `ObservationRule` from structured exchange fields + official rulebook clauses (zero slug checks!)."""
+    """Resolve `ObservationRule` strictly from explicit typed fields (ZERO prose keyword/substring proxying!).
+
+    Unstructured English rulebook prose (`description`, `rules_primary`) is NEVER parsed by keyword
+    heuristics here: if no explicit typed rule or verified product-spec binding is present, returns
+    `ObservationRule.UNKNOWN` so unresolved prose preserves `U` honestly until a semantic reader resolves it.
+    """
+    if resolved_observation_rule is not None:
+        return resolved_observation_rule
     st = structured_terms or {}
-    # 1. Explicit structured observation field if provided by exchange/adapter
     explicit = str(st.get("observationRule") or st.get("observation_rule") or "").strip().lower()
     if explicit:
         for rule in ObservationRule:
             if rule.value == explicit:
                 return rule
-
-    desc = description.lower()
-    # 2. Macro release vs revision clauses
-    if "revised" in desc or "second estimate" in desc or "final release" in desc or "final estimate" in desc:
-        return ObservationRule.OFFICIAL_REVISED_RELEASE
-    if "initial release" in desc or "first release" in desc or "advance estimate" in desc or "preliminary" in desc:
-        return ObservationRule.OFFICIAL_FIRST_RELEASE
-
-    # 3. Official crypto/index sampling clauses in exchange description
-    # PMUS 5m/15m/above-hr: "in the last minute before each of those two times, 60 ETHUSD_RTI prices are collected. The official value ... is the simple average"
-    # PMUS 1h UpDown: "60 prices ... 1 minute" / "one price per minute" / "each minute of the hour"
-    if "60" in desc and ("1-minute" in desc or "one-minute" in desc or "every minute" in desc or "each minute" in desc or "60 minute" in desc):
-        return ObservationRule.TWAP_60M_1M
-    if ("last minute" in desc or "final minute" in desc or "60 seconds" in desc or "sixty seconds" in desc) and ("average" in desc or "simple average" in desc or "mean" in desc):
-        return ObservationRule.TWAP_60S_1S
-    if "single" in desc and ("print" in desc or "timestamp" in desc or "snapshot" in desc):
-        return ObservationRule.SINGLE_PRINT
-
-    # 4. Exchange-level structured CF Benchmarks RTI rules when description is terse
-    idx_sym = str(st.get("indexSymbol") or st.get("index_symbol") or "").upper()
-    if venue is VenueKind.KALSHI and idx_sym in ("BRTI", "ETHUSD_RTI", "SOLUSD_RTI", "XRPUSD_RTI", "DOGEUSD_RTI"):
-        return ObservationRule.TWAP_60S_1S
     return ObservationRule.UNKNOWN
 
 
-def compile_pmus_contract_spec(market: Mapping[str, Any], *, event_end_iso: str = "") -> SettlementSpec | None:
-    """Compile a raw Polymarket US market payload into a typed `SettlementSpec` using `assetPriceTerms` + description."""
+# Typed CFTC product-spec registry for Polymarket US crypto contracts (`CPC*.pdf`),
+# keyed strictly on exchange-emitted structured `(marketType, horizon)` enum fields (ZERO slug or prose checks!).
+_PMUS_TYPED_PRODUCT_OBS_RULES: dict[tuple[str, str], ObservationRule] = {
+    ("ASSET_PRICE_MARKET_TYPE_UP_DOWN", "5m"): ObservationRule.TWAP_60S_1S,
+    ("ASSET_PRICE_MARKET_TYPE_UP_DOWN", "15m"): ObservationRule.TWAP_60S_1S,
+    ("ASSET_PRICE_MARKET_TYPE_UP_DOWN", "1h"): ObservationRule.TWAP_60M_1M,
+    ("ASSET_PRICE_MARKET_TYPE_ABOVE_BELOW", "hourly"): ObservationRule.TWAP_60S_1S,
+    ("ASSET_PRICE_MARKET_TYPE_ABOVE", "hourly"): ObservationRule.TWAP_60S_1S,
+}
+
+
+def compile_pmus_contract_spec(
+    market: Mapping[str, Any],
+    *,
+    event_end_iso: str = "",
+    resolved_observation_rule: ObservationRule | None = None,
+) -> SettlementSpec | None:
+    """Compile a raw Polymarket US market payload into a typed `SettlementSpec` using ONLY structured `assetPriceTerms`.
+
+    ZERO prose keyword/substring matching and ZERO slug parsing:
+      - `observation_rule` comes strictly from `resolved_observation_rule`, explicit `assetPriceTerms.observationRule`,
+        or the typed `(marketType, horizon)` CFTC product-spec registry; otherwise `ObservationRule.UNKNOWN`.
+      - Predicate kind and inclusivity come strictly from structured `assetPriceTerms` fields (`marketType`,
+        `direction`, `rangeLower`, `rangeUpper`, `strike`, `priceToBeat`, `lowerInclusive`, `upperInclusive`).
+    """
     apt = market.get("assetPriceTerms")
     if not isinstance(apt, Mapping) or not apt:
         return None
@@ -206,35 +212,45 @@ def compile_pmus_contract_spec(market: Mapping[str, Any], *, event_end_iso: str 
     # Snap fixing_end_ms to exact second boundary
     win_end_ms = (win_end_ms // 1000) * 1000
 
-    obs_rule = _infer_observation_rule_from_terms(venue=VenueKind.PMUS, description=desc, structured_terms=apt)
+    mtype = str(apt.get("marketType") or "").strip().upper()
+    horizon = str(apt.get("horizon") or "").strip().lower()
+    direction = str(apt.get("direction") or "").strip().upper()
+
+    obs_rule = _resolve_structured_observation_rule(
+        structured_terms=apt,
+        resolved_observation_rule=resolved_observation_rule,
+    )
+    if obs_rule is ObservationRule.UNKNOWN and idx_sym in ("BRTI", "ETHUSD_RTI", "SOLUSD_RTI", "XRPUSD_RTI", "DOGEUSD_RTI"):
+        obs_rule = _PMUS_TYPED_PRODUCT_OBS_RULES.get((mtype, horizon), ObservationRule.UNKNOWN)
 
     lo = _frac(apt.get("rangeLower"))
     hi = _frac(apt.get("rangeUpper"))
     strike = _frac(apt.get("strike"))
     ptb = _frac(apt.get("priceToBeat"))
-    mtype = str(apt.get("marketType") or "").upper()
-    direction = str(apt.get("direction") or "").upper()
 
-    if lo is not None or hi is not None or "RANGE" in mtype:
+    lo_inc_explicit = apt.get("lowerInclusive") if apt.get("lowerInclusive") is not None else apt.get("lower_inclusive")
+    hi_inc_explicit = apt.get("upperInclusive") if apt.get("upperInclusive") is not None else apt.get("upper_inclusive")
+
+    if lo is not None or hi is not None or mtype == "ASSET_PRICE_MARKET_TYPE_RANGE":
         pred_kind = "range"
         lower, upper = lo, hi
-        lo_inc, hi_inc = True, True
-    elif ptb is not None or "UP_DOWN" in mtype:
+        lo_inc = bool(lo_inc_explicit) if lo_inc_explicit is not None else True
+        hi_inc = bool(hi_inc_explicit) if hi_inc_explicit is not None else True
+    elif ptb is not None or mtype == "ASSET_PRICE_MARKET_TYPE_UP_DOWN":
         pred_kind = "up_or_down"
         lower, upper = ptb, None
-        # Official PMUS rule: "greater than or equal to the price at windowStart"
-        lo_inc = "strictly greater" not in desc.lower()
+        lo_inc = bool(lo_inc_explicit) if lo_inc_explicit is not None else True
         hi_inc = True
     elif strike is not None:
-        if "BELOW" in direction or "less than" in desc.lower():
+        if direction == "ASSET_PRICE_DIRECTION_BELOW":
             pred_kind = "below"
             lower, upper = None, strike
             lo_inc = True
-            hi_inc = "or equal" in desc.lower() or "at most" in desc.lower()
+            hi_inc = bool(hi_inc_explicit) if hi_inc_explicit is not None else True
         else:
             pred_kind = "above"
             lower, upper = strike, None
-            lo_inc = "strictly greater" not in desc.lower()
+            lo_inc = bool(lo_inc_explicit) if lo_inc_explicit is not None else True
             hi_inc = True
     else:
         return None
@@ -282,8 +298,17 @@ _KALSHI_SERIES_TO_FIXING: dict[str, tuple[str, str, int, ObservationRule]] = {
 }
 
 
-def compile_kalshi_contract_spec(market: Mapping[str, Any], *, exchange_index: int = 0) -> SettlementSpec | None:
-    """Compile a raw Kalshi market payload into a typed `SettlementSpec` using structured strike_type & rules."""
+def compile_kalshi_contract_spec(
+    market: Mapping[str, Any],
+    *,
+    exchange_index: int = 0,
+    resolved_observation_rule: ObservationRule | None = None,
+) -> SettlementSpec | None:
+    """Compile a raw Kalshi market payload into a typed `SettlementSpec` using ONLY structured fields.
+
+    ZERO prose keyword/substring matching: `rules_primary` is preserved verbatim in `source_rule_text`
+    for semantic readers/audit provenance, NEVER inspected with string heuristics!
+    """
     ticker = str(market.get("ticker") or "").strip()
     if not ticker:
         return None
@@ -303,34 +328,57 @@ def compile_kalshi_contract_spec(market: Mapping[str, Any], *, exchange_index: i
         decimals = int(market.get("price_decimals") if market.get("price_decimals") is not None else 2)
         default_obs = ObservationRule.UNKNOWN
 
-    inferred_obs = _infer_observation_rule_from_terms(venue=VenueKind.KALSHI, description=desc, structured_terms=market)
-    obs_rule = inferred_obs if inferred_obs is not ObservationRule.UNKNOWN else default_obs
+    explicit_obs = _resolve_structured_observation_rule(
+        structured_terms=market,
+        resolved_observation_rule=resolved_observation_rule,
+    )
+    obs_rule = explicit_obs if explicit_obs is not ObservationRule.UNKNOWN else default_obs
 
     strike_type = str(market.get("strike_type") or "").strip().lower()
     fl = _frac(market.get("floor_strike"))
     cp = _frac(market.get("cap_strike"))
+    lo_inc_explicit = market.get("lower_inclusive")
+    hi_inc_explicit = market.get("upper_inclusive")
 
-    if strike_type == "greater" or (fl is not None and cp is None and strike_type not in ("greater_or_equal", "between", "less", "less_or_equal")):
+    if strike_type == "greater":
+        if fl is None:
+            return None
         pred_kind = "above"
         lower, upper = fl, None
-        # Kalshi `strike_type == "greater"` is strictly `>`! (e.g. `> 52699.99` on 2-decimal BRTI == `>= 52700.00`!)
-        lo_inc = False if strike_type == "greater" else ("strictly greater" not in desc.lower() and "above" not in strike_type)
+        lo_inc = bool(lo_inc_explicit) if lo_inc_explicit is not None else False
         hi_inc = True
     elif strike_type == "greater_or_equal":
+        if fl is None:
+            return None
         pred_kind = "above"
         lower, upper = fl, None
-        lo_inc, hi_inc = True, True
+        lo_inc = bool(lo_inc_explicit) if lo_inc_explicit is not None else True
+        hi_inc = True
     elif strike_type in ("less", "less_or_equal"):
+        bound = cp if cp is not None else fl
+        if bound is None:
+            return None
         pred_kind = "below"
-        lower, upper = None, (cp if cp is not None else fl)
+        lower, upper = None, bound
         lo_inc = True
-        hi_inc = (strike_type == "less_or_equal")
-    elif strike_type == "between" or (fl is not None and cp is not None):
+        hi_inc = bool(hi_inc_explicit) if hi_inc_explicit is not None else (strike_type == "less_or_equal")
+    elif strike_type == "between":
+        if fl is None and cp is None:
+            return None
         pred_kind = "range"
         lower, upper = fl, cp
-        lo_inc = True
-        # Kalshi crypto hourly ranges `B51450` settle `[floor_strike, cap_strike]` or `[floor, cap)` per rules_primary
-        hi_inc = "below" not in desc.lower() and "less than" not in desc.lower()
+        lo_inc = bool(lo_inc_explicit) if lo_inc_explicit is not None else True
+        hi_inc = bool(hi_inc_explicit) if hi_inc_explicit is not None else True
+    elif fl is not None and cp is not None:
+        pred_kind = "range"
+        lower, upper = fl, cp
+        lo_inc = bool(lo_inc_explicit) if lo_inc_explicit is not None else True
+        hi_inc = bool(hi_inc_explicit) if hi_inc_explicit is not None else True
+    elif fl is not None:
+        pred_kind = "above"
+        lower, upper = fl, None
+        lo_inc = bool(lo_inc_explicit) if lo_inc_explicit is not None else False
+        hi_inc = True
     else:
         return None
 
@@ -360,7 +408,12 @@ def compile_kalshi_contract_spec(market: Mapping[str, Any], *, exchange_index: i
 # --------------------------------------------------------------------------- #
 
 
-def build_exact_settlement_fact_var(fk: FixingKey, specs: Sequence[SettlementSpec]) -> FactVar:
+def build_exact_settlement_fact_var(
+    fk: FixingKey,
+    specs: Sequence[SettlementSpec],
+    *,
+    var_name_override: str | None = None,
+) -> FactVar:
     """Construct an exact ordered rational `FactVar` covering ALL rounded settlement worlds with zero error.
 
     For quantum `q = 10^-price_decimals` and sorted breakpoints `b_1 < ... < b_m`:
@@ -369,10 +422,11 @@ def build_exact_settlement_fact_var(fk: FixingKey, specs: Sequence[SettlementSpe
       - an interior representative `b_i + q` whenever `b_{i+1} - b_i > q` (all S in (b_i, b_{i+1})),
       - `b_m + q` (all S > b_m).
     """
+    vname = var_name_override or fk.var_name
     q = Fraction(1, 10 ** max(0, fk.price_decimals))
     bps = sorted({bp for sp in specs for bp in sp.breakpoints()})
     if not bps:
-        return FactVar.numeric_buckets(fk.var_name, [Fraction(0)], ["0"])
+        return FactVar.numeric_buckets(vname, [Fraction(0)], ["0"])
 
     reps: list[Fraction] = [bps[0] - q]
     labels: list[str] = [f"<{bps[0]}"]
@@ -386,7 +440,7 @@ def build_exact_settlement_fact_var(fk: FixingKey, specs: Sequence[SettlementSpe
                 labels.append(f"({bp},{nxt})")
     reps.append(bps[-1] + q)
     labels.append(f">{bps[-1]}")
-    return FactVar.numeric_buckets(fk.var_name, reps, labels)
+    return FactVar.numeric_buckets(vname, reps, labels)
 
 
 @dataclass(frozen=True, slots=True)
@@ -438,18 +492,34 @@ def compile_and_certify_portfolio(
     if not specs or len(specs) != len(books):
         raise ValueError("specs and books must be non-empty and have equal length")
 
-    # Group specs by FixingKey to construct minimal exact FactVars
-    by_fk: dict[FixingKey, list[SettlementSpec]] = {}
+    # Group specs by (FixingKey, isolation_key) to construct minimal exact FactVars.
+    # SOUNDNESS INVARIANT: Contracts with `ObservationRule.UNKNOWN` NEVER share a `FactVar` with each other!
+    # Unresolved prose could govern completely different observation schedules, so each `UNKNOWN` contract gets
+    # its own independent variable unless explicitly linked by a certified semantic `fact_constraint`.
+    by_var_key: dict[tuple[FixingKey, str], list[SettlementSpec]] = {}
+    unique_fks: list[FixingKey] = []
+    seen_fks: set[FixingKey] = set()
     for sp in specs:
-        by_fk.setdefault(sp.fixing_key, []).append(sp)
-    fk_vars: dict[FixingKey, FactVar] = {
-        fk: build_exact_settlement_fact_var(fk, sp_list) for fk, sp_list in by_fk.items()
-    }
-    all_fvs = tuple(sorted(fk_vars.values(), key=lambda fv: fv.name))
+        if sp.fixing_key not in seen_fks:
+            seen_fks.add(sp.fixing_key)
+            unique_fks.append(sp.fixing_key)
+        iso = sp.contract_id if sp.fixing_key.observation_rule is ObservationRule.UNKNOWN else ""
+        by_var_key.setdefault((sp.fixing_key, iso), []).append(sp)
+
+    var_map_by_key: dict[tuple[FixingKey, str], FactVar] = {}
+    for (fk, iso), sp_list in by_var_key.items():
+        if iso:
+            safe_iso = "".join(ch if ch.isalnum() else "_" for ch in iso.lower())
+            vname = f"{fk.var_name}__unresolved_{safe_iso}"
+            var_map_by_key[(fk, iso)] = build_exact_settlement_fact_var(fk, sp_list, var_name_override=vname)
+        else:
+            var_map_by_key[(fk, iso)] = build_exact_settlement_fact_var(fk, sp_list)
+    all_fvs = tuple(sorted(var_map_by_key.values(), key=lambda fv: fv.name))
 
     programs: list[ContractProgram] = []
     for sp in specs:
-        fv = fk_vars[sp.fixing_key]
+        iso = sp.contract_id if sp.fixing_key.observation_rule is ObservationRule.UNKNOWN else ""
+        fv = var_map_by_key[(sp.fixing_key, iso)]
         pred = sp.to_atom_pred(fv.name)
         sec = RuleSection(
             section_id="root",
@@ -516,7 +586,7 @@ def compile_and_certify_portfolio(
                 )
 
     report = CertifiedBasketReport(
-        fixing_keys=tuple(by_fk.keys()),
+        fixing_keys=tuple(unique_fks),
         contract_ids=tuple(sp.contract_id for sp in specs),
         venues=tuple(sp.venue for sp in specs),
         portfolio=port,

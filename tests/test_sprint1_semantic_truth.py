@@ -181,9 +181,10 @@ def test_live_settlement_compiler_bridge_exact_equivalence_counterexamples_and_m
             "slug": "cpc-btc-above-hr-2026-12-03-2000z-52700",
             "description": "In the last minute before 3:00PM ET, 60 BRTI prices are collected; simple average >= 52700.00.",
             "assetPriceTerms": {
-                "marketType": "ASSET_PRICE_MARKET_TYPE_ABOVE",
+                "marketType": "ASSET_PRICE_MARKET_TYPE_ABOVE_BELOW",
                 "asset": {"symbol": "btc"},
                 "indexSymbol": "BRTI",
+                "horizon": "hourly",
                 "windowEnd": "2026-12-03T20:00:00Z",
                 "strike": {"value": "52700.00"},
                 "priceDecimals": 2,
@@ -219,9 +220,10 @@ def test_live_settlement_compiler_bridge_exact_equivalence_counterexamples_and_m
             "slug": "cpc-btc-above-2000z-53000",
             "description": "In the last minute, 60 BRTI prices simple average >= 53000.",
             "assetPriceTerms": {
-                "marketType": "ASSET_PRICE_MARKET_TYPE_ABOVE",
+                "marketType": "ASSET_PRICE_MARKET_TYPE_ABOVE_BELOW",
                 "asset": {"symbol": "btc"},
                 "indexSymbol": "BRTI",
+                "horizon": "hourly",
                 "windowEnd": "2026-12-03T20:00:00Z",
                 "strike": {"value": "53000.00"},
                 "priceDecimals": 2,
@@ -234,15 +236,17 @@ def test_live_settlement_compiler_bridge_exact_equivalence_counterexamples_and_m
     assert rep_bad.has_certified_arb is False
     assert rep_bad.complete_net_arb_usd == Fraction(0)
 
-    # 3. Zero-slug-check separation of PMUS 60m 1-minute average (`TWAP_60M_1M`) vs Kalshi 60s 1-second average (`TWAP_60S_1S`)!
+    # 3. Zero-slug-check & zero-prose-keyword separation of PMUS 1h (`TWAP_60M_1M`) vs Kalshi hourly (`TWAP_60S_1S`)
+    #    purely from typed structured `assetPriceTerms.horizon == "1h"`!
     p_1h_60m = compile_pmus_contract_spec(
         {
             "slug": "completely-arbitrary-name-no-slug-pattern",
-            "description": "Official value is the simple average of 60 prices collected one-minute apart across the hour.",
+            "description": "Unparsed verbatim prose preserved only for audit provenance.",
             "assetPriceTerms": {
                 "marketType": "ASSET_PRICE_MARKET_TYPE_UP_DOWN",
                 "asset": {"symbol": "btc"},
                 "indexSymbol": "BRTI",
+                "horizon": "1h",
                 "windowEnd": "2026-12-03T20:00:00Z",
                 "priceToBeat": {"value": "52700.00"},
                 "priceDecimals": 2,
@@ -254,6 +258,67 @@ def test_live_settlement_compiler_bridge_exact_equivalence_counterexamples_and_m
     assert p_1h_60m.fixing_key != k_spec.fixing_key
     _, rep_diff_obs = compile_and_certify_portfolio([k_spec, p_1h_60m], [k_book, p_book])
     assert rep_diff_obs.has_certified_arb is False  # Distinct FactVars -> ZERO false equivalence!
+
+    # 3B. Codex Prose-Proxy Regression Test: adding "Subsequent revised estimates are disregarded." MUST NEVER
+    #     invert an unregistered contract's observation rule via substring matching! Both stay UNKNOWN and
+    #     receive isolated FactVars (zero phantom arb) until a semantic reader resolves them explicitly!
+    u1 = compile_kalshi_contract_spec(
+        {
+            "ticker": "KXNEWMACRO-26DEC-T3.0",
+            "series_ticker": "KXNEWMACRO",
+            "strike_type": "greater_or_equal",
+            "floor_strike": 3.0,
+            "close_time": "2026-12-10T13:30:00Z",
+            "rules_primary": "Settlement uses the first release.",
+        }
+    )
+    u2 = compile_kalshi_contract_spec(
+        {
+            "ticker": "KXNEWMACRO-26DEC-T3.0-ALT",
+            "series_ticker": "KXNEWMACRO",
+            "strike_type": "greater_or_equal",
+            "floor_strike": 3.0,
+            "close_time": "2026-12-10T13:30:00Z",
+            "rules_primary": "Settlement uses the first release. Subsequent revised estimates are disregarded.",
+        }
+    )
+    assert u1 is not None and u2 is not None
+    assert u1.fixing_key.observation_rule is ObservationRule.UNKNOWN
+    assert u2.fixing_key.observation_rule is ObservationRule.UNKNOWN
+    # Even though both are UNKNOWN on the same ticker family/date, they MUST NOT share a FactVar or emit phantom arb!
+    _, rep_unk = compile_and_certify_portfolio([u1, u2], [k_book, p_book])
+    assert rep_unk.has_certified_arb is False
+    assert len(rep_unk.receipt.var_names) == 2
+    # Once a semantic reader explicitly supplies `resolved_observation_rule`, both share one FactVar and certify!
+    r1 = compile_kalshi_contract_spec(
+        {
+            "ticker": "KXNEWMACRO-26DEC-T3.0",
+            "series_ticker": "KXNEWMACRO",
+            "strike_type": "greater_or_equal",
+            "floor_strike": 3.0,
+            "close_time": "2026-12-10T13:30:00Z",
+            "rules_primary": "Settlement uses the first release.",
+        },
+        resolved_observation_rule=ObservationRule.OFFICIAL_FIRST_RELEASE,
+    )
+    r2 = compile_kalshi_contract_spec(
+        {
+            "ticker": "KXNEWMACRO-26DEC-T3.0-ALT",
+            "series_ticker": "KXNEWMACRO",
+            "strike_type": "greater_or_equal",
+            "floor_strike": 3.0,
+            "close_time": "2026-12-10T13:30:00Z",
+            "rules_primary": "Settlement uses the first release. Subsequent revised estimates are disregarded.",
+        },
+        resolved_observation_rule=ObservationRule.OFFICIAL_FIRST_RELEASE,
+    )
+    assert r1 is not None and r2 is not None and r1.fixing_key == r2.fixing_key
+    _, rep_res = compile_and_certify_portfolio([r1, r2], [k_book, p_book])
+    assert rep_res.has_certified_arb is True and rep_res.complete_net_arb_usd == Fraction(14, 10)
+    # Static hygiene check: live_bridge.py MUST contain ZERO prose keyword heuristics!
+    lb_src = Path("semarb/compiler/live_bridge.py").read_text(encoding="utf-8")
+    for banned in ('"revised" in desc', '"first release" in desc', '"strictly greater" in desc', '"last minute" in desc'):
+        assert banned not in lb_src
 
     # 4. Transfer to SECOND semantic family: Macro CPI First Release vs. Revised Release!
     fk_first = FixingKey("BLS:CPI_YOY", ObservationRule.OFFICIAL_FIRST_RELEASE, 1_796_400_000_000, 1)
