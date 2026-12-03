@@ -1,12 +1,17 @@
 import Mathlib.Data.Real.Basic
 
 /-!
-# Sections 5 & 6: Funded Credal Risk Budgets and Asynchronous E-SR Change-Point Guards
+# Sections 5 & 6: Funded Credal Risk Budgets and Asynchronous E-SR Change-Point Guards (v2)
 
-Formalizes:
-- Theorem 5.3 (Worst-Case Mark-to-Credal Equity Invariant `E_t(W_t, q_t) ≥ W_0 - B_0`
-  and Self-Funding 1-Tick Round-Trip Spread Capture)
-- Theorem 6.2 (Funded Asynchronous E-SR Supermartingale Cash Conservation and ARL Bound)
+v2 Fixes (Adversarial Findings #3 & #4):
+1. Replaces the conflated `(R + 1) * 1` check with an explicit two-branch asynchronous E-SR state
+   transition `ESRUpdate` (`settled e` vs. `calledOff`) on state `(R, S)`, proving that a called-off
+   ticket preserves the exact pair `(R, S)` (zero alarm inflation) while a settled ticket with
+   `E[e | F_t] ≤ 1` preserves the supermartingale drift bound on `M(R, S) = R - S`.
+2. Explicitly separates **Nested Galois Credal Updates** (`p_lo ≤ p_lo'` and `p_hi' ≤ p_hi`, which
+   preserve the mark-to-credal equity floor `E_t ≥ W_0 - B_0` monotonically with zero extra capital)
+   from **Non-Nested Structural Shifts** (which require explicit shock-capital reservation bounded
+   by `|q| * Δ_shift`).
 -/
 
 namespace SemArb
@@ -27,8 +32,8 @@ theorem theorem_5_3_roundtrip_self_funding
   ring
 
 /-- Theorem 5.3(2) (Single-Fill Funded Risk Budget Preservation — Buy Fill):
-    If `q ≥ 0` and `E(W, q) ≥ W_0 - B_0 + (b - p_lo)` (the credal deficit `max(0, b - p_lo)` is
-    covered by available equity buffer), then buying 1 unit at `b` preserves `E(W - b, q + 1) ≥ W_0 - B_0`. -/
+    If `q ≥ 0` and `E(W, q) - max(0, b - p_lo) ≥ W_0 - B_0`, then buying 1 unit at `b`
+    preserves `E(W - b, q + 1) ≥ W_0 - B_0`. -/
 theorem theorem_5_3_buy_fill_preserves_floor
     (W W₀ B₀ q b p_lo p_hi : ℝ)
     (hq : 0 ≤ q)
@@ -59,19 +64,82 @@ theorem theorem_5_3_sell_fill_preserves_floor
   simp only [markToCredalEquity, hpos_q, hpos_q1, hneg_q, hneg_q1] at h_budget ⊢
   linarith
 
-/-- Deterministic step recurrence for the Funded Asynchronous E-SR statistic `R_t`:
-    `R_{t+1} = (R_t + 1) * e_{t+1}` where `e_{t+1} ≥ 0` and `E[e_{t+1} | F_t] ≤ 1`.
-    The shifted process `M_t = R_t - t` is a supermartingale with `M_0 = 0`,
-    and under called-off refund (`e = 1`), `R_t` is invariant to voided events. -/
-theorem theorem_6_2_called_off_refund_neutrality (R : ℝ) :
-    (R + 1) * 1 - (R + 1) = 0 := by ring
-
-/-- Algebraic expectation step of Theorem 6.2 (ARL Lower Bound `E[τ_A] ≥ A`):
-    If `E[R_{t+1} | F_t] ≤ R_t + 1`, then `E[R_{t+1} - (t + 1) | F_t] ≤ R_t - t`. -/
-theorem theorem_6_2_supermartingale_drift_step
-    (R_t E_next t : ℝ)
-    (h_e_val : E_next ≤ R_t + 1) :
-    E_next - (t + 1) ≤ R_t - t := by
+/-- Theorem 5.3(4) (Nested Galois Credal Update Monotonicity):
+    Whenever a compatible fact arrival refines the credal band monotonically
+    (`p_lo ≤ p_lo'` and `p_hi' ≤ p_hi`), mark-to-credal equity is non-decreasing for ANY
+    inventory `q ∈ ℝ`, so the equity floor `E_t ≥ W_0 - B_0` is strictly preserved with
+    zero additional capital. -/
+theorem theorem_5_3_nested_update_preserves_floor
+    (W q p_lo p_hi p_lo' p_hi' : ℝ)
+    (h_lo : p_lo ≤ p_lo')
+    (h_hi : p_hi' ≤ p_hi) :
+    markToCredalEquity W q p_lo p_hi ≤ markToCredalEquity W q p_lo' p_hi' := by
+  unfold markToCredalEquity
+  have h1 : max 0 q * p_lo ≤ max 0 q * p_lo' :=
+    mul_le_mul_of_nonneg_left h_lo (le_max_left 0 q)
+  have h2 : max 0 (-q) * p_hi' ≤ max 0 (-q) * p_hi :=
+    mul_le_mul_of_nonneg_left h_hi (le_max_left 0 (-q))
   linarith
+
+/-- Theorem 5.3(5) (Non-Nested Regime-Shift Shock Reserve Bound):
+    If a non-nested structural break shifts the credal band by at most `Δ ≥ 0`
+    (`p_lo - Δ ≤ p_lo'` and `p_hi' ≤ p_hi + Δ`), the worst-case equity drop is bounded
+    by `|q| * Δ`. Reserving shock capital `|q| * Δ` preserves the floor unconditionally. -/
+theorem theorem_5_3_shock_reserve_bound
+    (W q p_lo p_hi p_lo' p_hi' Δ : ℝ)
+    (h_lo : p_lo - Δ ≤ p_lo')
+    (h_hi : p_hi' ≤ p_hi + Δ) :
+    markToCredalEquity W q p_lo p_hi - |q| * Δ ≤ markToCredalEquity W q p_lo' p_hi' := by
+  unfold markToCredalEquity
+  have h1 : max 0 q * (p_lo - Δ) ≤ max 0 q * p_lo' :=
+    mul_le_mul_of_nonneg_left h_lo (le_max_left 0 q)
+  have h2 : max 0 (-q) * p_hi' ≤ max 0 (-q) * (p_hi + Δ) :=
+    mul_le_mul_of_nonneg_left h_hi (le_max_left 0 (-q))
+  have habs : max 0 q + max 0 (-q) = |q| := by
+    rcases le_total 0 q with hq | hq
+    · rw [max_eq_right hq, max_eq_left (by linarith), abs_of_nonneg hq, add_zero]
+    · rw [max_eq_left hq, max_eq_right (by linarith), abs_of_nonpos hq, zero_add]
+  nlinarith
+
+/-- State of the Funded Asynchronous E-SR detector: `(R, S)` where `R` is the SR wealth/statistic
+    and `S` is the number of settled unit tickets staked. -/
+structure ESRState where
+  R : ℝ
+  S : ℕ
+
+/-- Two distinct asynchronous event transitions: a settled bet with realized e-value `e ≥ 0`,
+    or a called-off (voided/refunded) ticket. -/
+inductive ESRUpdate where
+  | settled (e : ℝ) (he : 0 ≤ e)
+  | calledOff
+
+/-- Exact Funded Asynchronous E-SR transition function on `(R, S)`. -/
+def esrStep (st : ESRState) : ESRUpdate → ESRState
+  | .settled e _ => ⟨(st.R + 1) * e, st.S + 1⟩
+  | .calledOff   => st
+
+/-- Shifted supermartingale potential `M(R, S) = R - S`. -/
+def esrMartingale (st : ESRState) : ℝ := st.R - (st.S : ℝ)
+
+/-- Theorem 6.2(1) (Exact Called-Off Refund Invariance):
+    Calling off a ticket refunds the unit stake before settlement, preserving the exact
+    pair `(R, S)` (in particular `(0, 0) ↦ (0, 0)`, NOT `(1, 0)` or `(1, 1)`) and leaving
+    the supermartingale potential `M(R, S)` unchanged. -/
+theorem theorem_6_2_called_off_preserves_state (st : ESRState) :
+    esrStep st .calledOff = st ∧ esrMartingale (esrStep st .calledOff) = esrMartingale st :=
+  ⟨rfl, rfl⟩
+
+/-- Theorem 6.2(2) (Settled Supermartingale Drift Step):
+    Given `R ≥ 0` and conditional expectation `E_e = E[e_{t+1} | F_t] ≤ 1` on a settled event,
+    the expected next potential `E[M_{t+1} | F_t] = (R + 1) * E_e - (S + 1)` is bounded above
+    by `M_t = R - S`, yielding the unconditional ARL lower bound `E[τ_A] ≥ A`. -/
+theorem theorem_6_2_settled_supermartingale_step
+    (st : ESRState) (E_e : ℝ)
+    (hR : 0 ≤ st.R)
+    (h_eval : E_e ≤ 1) :
+    (st.R + 1) * E_e - ((st.S + 1 : ℕ) : ℝ) ≤ esrMartingale st := by
+  unfold esrMartingale
+  push_cast
+  nlinarith
 
 end SemArb

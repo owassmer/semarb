@@ -170,7 +170,7 @@ def or5 : V5 → V5 → V5
   | .D, _ => .D
   | .bot, y => y
   | .U, .top => .top
-  | .U, .bot => .U
+  | .U, .bot => .bot
   | .U, .U => .U
   | .U, .D => .D
 

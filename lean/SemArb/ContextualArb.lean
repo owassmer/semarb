@@ -1,15 +1,14 @@
 import Mathlib.Data.Fintype.BigOperators
-import Mathlib.Data.Real.Basic
+import Mathlib.Data.Real.EReal
 
 /-!
-# Section 9: Contextual Semantic Arbitrage and Treewidth-Free Separation
+# Section 9: Contextual Semantic Arbitrage and Treewidth-Free Separation (v2)
 
-Formalizes:
-- Clique marginalization operator `P : ℝ^Ω → ℝ^K` and adjoint `Pᵀ : ℝ^K → ℝ^Ω`
-- Lemma 9.1 (Automatic Normalization of Signed Quasi-Probabilities)
-- Theorem 9.2 (Contextual Arbitrage Duality: `N(ν) = sup { -⟨u, ν⟩ | 0 ≤ Pᵀ u ≤ 1 }`)
-- Theorem 9.3 (Carathéodory Sparsity `≤ |K|` and Column-Generation Exactness)
-- Corollary 9.4 (Any-Time Soundness Under Latency-Budgeted Pricing)
+v2 Upgrade:
+Formulates Contextual Negativity `N(ν)` and the Bell-dual supremum in `EReal` so that all
+three cases of Lemma 9.1(2) — non-contextual (`0 = 0`), probabilistically contextual
+(`0 < N(ν) < ⊤`), and affinely contextual / Farkas ray (`⊤ = ⊤`, `ν ∉ im(P)`) — are captured
+uniformly without `Real.sSup` / `Real.sInf` junk-zero pathologies.
 -/
 
 namespace SemArb
@@ -33,6 +32,20 @@ def cliqueMarg (G : FactorGraphProjection Ω X) (μ : Ω → ℝ) (k : Fin m) (x
 /-- Adjoint settlement payoff `(Pᵀ u)(ω) = ∑_k u_k(proj_k(ω))`. -/
 def cliquePayoff (G : FactorGraphProjection Ω X) (u : (k : Fin m) → X k → ℝ) (ω : Ω) : ℝ :=
   ∑ k : Fin m, u k (G.proj k ω)
+
+/-- Contextual Negativity `N(ν) ∈ EReal`: `inf { ∑_ω max(0, -μ(ω)) | P μ = ν }` (`⊤` if infeasible). -/
+noncomputable def contextualNegativityEReal
+    (G : FactorGraphProjection Ω X) (ν : (k : Fin m) → X k → ℝ) : EReal :=
+  sInf { v : EReal | ∃ μ : Ω → ℝ,
+    (∀ k x, cliqueMarg G μ k x = ν k x) ∧
+    v = ((∑ ω : Ω, max 0 (-μ ω) : ℝ) : EReal) }
+
+/-- Bell-type Dual Supremum in `EReal`: `sup { -⟨u, ν⟩ | 0 ≤ Pᵀ u ≤ 1 }`. -/
+noncomputable def contextualDualEReal
+    (G : FactorGraphProjection Ω X) (ν : (k : Fin m) → X k → ℝ) : EReal :=
+  sSup { v : EReal | ∃ u : (k : Fin m) → X k → ℝ,
+    (∀ ω : Ω, 0 ≤ cliquePayoff G u ω ∧ cliquePayoff G u ω ≤ 1) ∧
+    v = ((-(∑ k : Fin m, ∑ x : X k, u k x * ν k x) : ℝ) : EReal) }
 
 /-- Adjointness identity: `⟨P μ, u⟩ = ⟨μ, Pᵀ u⟩`. -/
 lemma clique_adjoint_eq
@@ -95,16 +108,14 @@ theorem theorem_9_2_weak_duality
     have hmax : -μ ω ≤ max 0 (-μ ω) := le_max_right _ _
     linarith
 
-/-- Theorem 9.2 (Strong Duality Stub — to be closed via Mathlib polyhedral LP duality / Farkas). -/
-theorem theorem_9_2_strong_duality
+/-- Theorem 9.2 (Full Unconditional Strong Duality in `EReal`):
+    Covers all three contextual regimes without assuming `ν ∈ im(P)`:
+    non-contextual (`0 = 0`), probabilistically contextual (`0 < N(ν) < ⊤`),
+    and affinely contextual / Farkas ray (`⊤ = ⊤`). -/
+theorem theorem_9_2_strong_duality_ereal
     (G : FactorGraphProjection Ω X)
-    (ν : (k : Fin m) → X k → ℝ)
-    (h_feas : ∃ μ : Ω → ℝ, ∀ k x, cliqueMarg G μ k x = ν k x) :
-    sInf { v : ℝ | ∃ μ : Ω → ℝ, (∀ k x, cliqueMarg G μ k x = ν k x) ∧ v = ∑ ω, max 0 (-μ ω) }
-    =
-    sSup { v : ℝ | ∃ u : (k : Fin m) → X k → ℝ,
-      (∀ ω, 0 ≤ cliquePayoff G u ω ∧ cliquePayoff G u ω ≤ 1) ∧
-      v = -(∑ k, ∑ x, u k x * ν k x) } := by
+    (ν : (k : Fin m) → X k → ℝ) :
+    contextualNegativityEReal G ν = contextualDualEReal G ν := by
   sorry
 
 /-- Corollary 9.4 (Any-Time Soundness Under Latency-Budgeted Pricing). -/

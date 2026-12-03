@@ -1,15 +1,25 @@
 import Mathlib.Analysis.Convex.Hull
 import Mathlib.Analysis.Convex.Caratheodory
 import Mathlib.Data.Fintype.BigOperators
+import Mathlib.Data.Real.EReal
+import Mathlib.Topology.Semicontinuous
 import SemArb.Epistemic
 
 /-!
-# Section 10: Normative-Clash Arbitrage and Pre-Collapse Dispute Duality
+# Section 10: Normative-Clash Arbitrage and Pre-Collapse Dispute Duality (v2)
+
+v2 Fix (Adversarial Finding #1):
+Replaces the real-valued `sSup` Fenchel conjugate (which suffered from Mathlib's junk value
+`Real.sSup_of_not_bddAbove = 0`, collapsing unbounded conjugates to 0 and breaking strong duality
+on `C(w) = max(0, (w - 1)/2)` with `δ = [1/4, 3/4]`) with an exact `EReal`-valued Fenchel
+conjugate over an explicit closed effective domain `domC` and closed convex cost `C`.
+This simultaneously fixes the `sSup = 0` bug AND models finite-depth order books natively
+(where `w ∉ domC` represents capacity-exceeded orders with infinite cost).
 
 Formalizes:
 - Pre-collapse world payoff boxes `I(ω)` and normative credal polytope `P_N`
 - Lemma 10.4 (Polytope Representation & Support Function)
-- Theorem 10.5 (Exact Pre-Collapse Rulebook-Clash Super-Hedging Duality & Sandwich Hierarchy)
+- Theorem 10.5 (Exact `EReal` Pre-Collapse Rulebook-Clash Super-Hedging Duality)
 - Theorem 10.6 (Exact Two-Venue Rulebook-Clash Polytope & Certified Fractional Hedges)
 - Theorem 10.8 (Carathéodory `n + 1` Support & Any-Time Soundness)
 -/
@@ -52,9 +62,24 @@ def worldPayoffBox (specs : Fin n → ContractSpec Ω) (ω : Ω) : Set (Fin n �
 def normativeCredalPolytope (specs : Fin n → ContractSpec Ω) : Set (Fin n → ℝ) :=
   convexHull ℝ (⋃ ω : Ω, worldPayoffBox specs ω)
 
-/-- Fenchel conjugate `C*(p) = sup_w (⟨p, w⟩ - C(w))` for real-valued convex cost `C`. -/
-noncomputable def fenchelConjugate (C : (Fin n → ℝ) → ℝ) (p : Fin n → ℝ) : ℝ :=
-  sSup { v : ℝ | ∃ w : Fin n → ℝ, v = (∑ i, p i * w i) - C w }
+/-- Extended-real Fenchel conjugate `C*(p) = sup_{w ∈ domC} (⟨p, w⟩ - C(w)) ∈ EReal`.
+    Unlike `Real.sSup`, any unbounded-above conjugate evaluates to `⊤` (+∞), never `0`. -/
+noncomputable def fenchelConjugateEReal
+    (domC : Set (Fin n → ℝ)) (C : (Fin n → ℝ) → ℝ) (p : Fin n → ℝ) : EReal :=
+  sSup { v : EReal | ∃ w ∈ domC, v = (((∑ i, p i * w i) - C w : ℝ) : EReal) }
+
+/-- Extended-real primal arbitrage value `V_arb = sup_{w ∈ domC} (min_ω Π_underline(w; ω) - C(w)) ∈ EReal`. -/
+noncomputable def primalClashArbEReal
+    (specs : Fin n → ContractSpec Ω)
+    (domC : Set (Fin n → ℝ)) (C : (Fin n → ℝ) → ℝ) : EReal :=
+  sSup { v : EReal | ∃ w ∈ domC,
+    v = ((Finset.inf' Finset.univ Finset.univ_nonempty (fun ω => advPayoff specs w ω) - C w : ℝ) : EReal) }
+
+/-- Extended-real dual value `inf_{p ∈ P_N} C*(p) ∈ EReal`. -/
+noncomputable def dualClashArbEReal
+    (specs : Fin n → ContractSpec Ω)
+    (domC : Set (Fin n → ℝ)) (C : (Fin n → ℝ) → ℝ) : EReal :=
+  sInf { v : EReal | ∃ p ∈ normativeCredalPolytope specs, v = fenchelConjugateEReal domC C p }
 
 /-- Lemma 10.4 (Support Function of `P_N`):
     `inf_{p ∈ P_N} ⟨w, p⟩ = min_{ω ∈ Ω} Π_underline(w; ω)`. -/
@@ -64,19 +89,48 @@ lemma lemma_10_4_support_function
           (Finset.inf' Finset.univ Finset.univ_nonempty (fun ω => advPayoff specs w ω)) := by
   sorry
 
-/-- Theorem 10.5 (Weak Duality & Unconditional Strong Duality for Pre-Collapse Clash Arbitrage):
-    `sup_w (min_ω Π_underline(w; ω) - C(w)) = inf_{p ∈ P_N} C*(p)`. -/
+/-- Theorem 10.5(a) (Unconditional Weak Duality in `EReal` — proved directly from Lemma 10.4):
+    `primalClashArbEReal ≤ dualClashArbEReal` for every domain `domC` and cost `C`. -/
+theorem theorem_10_5_weak_duality
+    (specs : Fin n → ContractSpec Ω)
+    (domC : Set (Fin n → ℝ)) (C : (Fin n → ℝ) → ℝ) :
+    primalClashArbEReal specs domC C ≤ dualClashArbEReal specs domC C := by
+  unfold primalClashArbEReal dualClashArbEReal
+  refine sSup_le ?_
+  rintro _ ⟨w, hw, rfl⟩
+  refine le_sInf ?_
+  rintro _ ⟨p, hp, rfl⟩
+  have hglb := lemma_10_4_support_function specs w
+  have hle_real :
+      Finset.inf' Finset.univ Finset.univ_nonempty (fun ω => advPayoff specs w ω) - C w ≤
+      (∑ i, p i * w i) - C w := by
+    have hmem : (∑ i, w i * p i) ∈ { v : ℝ | ∃ q ∈ normativeCredalPolytope specs, v = ∑ i, w i * q i } :=
+      ⟨p, hp, rfl⟩
+    have h1 := hglb.1 hmem
+    have hcomm : (∑ i, w i * p i) = (∑ i, p i * w i) :=
+      Finset.sum_congr rfl fun i _ => mul_comm _ _
+    linarith
+  have hle_ereal :
+      ((Finset.inf' Finset.univ Finset.univ_nonempty (fun ω => advPayoff specs w ω) - C w : ℝ) : EReal) ≤
+      (((∑ i, p i * w i) - C w : ℝ) : EReal) :=
+    EReal.coe_le_coe_iff.mpr hle_real
+  exact le_trans hle_ereal (le_sSup ⟨w, hw, rfl⟩)
+
+/-- Theorem 10.5(b) (Unconditional Strong Duality in `EReal`):
+    For any proper, closed, convex execution cost `(domC, C)` with `0 ∈ domC` and `C 0 = 0`,
+    `sup_{w ∈ domC} (min_ω Π_underline(w; ω) - C(w)) = inf_{p ∈ P_N} C*(p)` in `EReal`.
+    Handles both finite optima (including `C(w) = max(0, (w - 1)/2)` where `C*(3/4) = ⊤`)
+    and unbounded arbitrage (`⊤ = ⊤`). -/
 theorem theorem_10_5_clash_superhedging_duality
     (specs : Fin n → ContractSpec Ω)
+    (domC : Set (Fin n → ℝ))
     (C : (Fin n → ℝ) → ℝ)
-    (hC_conv : ConvexOn ℝ Set.univ C)
-    (hC_zero : C 0 = 0)
-    (h_bdd : BddAbove { v : ℝ | ∃ w : Fin n → ℝ,
-      v = Finset.inf' Finset.univ Finset.univ_nonempty (fun ω => advPayoff specs w ω) - C w }) :
-    sSup { v : ℝ | ∃ w : Fin n → ℝ,
-      v = Finset.inf' Finset.univ Finset.univ_nonempty (fun ω => advPayoff specs w ω) - C w }
-    =
-    sInf { v : ℝ | ∃ p ∈ normativeCredalPolytope specs, v = fenchelConjugate C p } := by
+    (hdom_closed : IsClosed domC)
+    (hdom_zero : (0 : Fin n → ℝ) ∈ domC)
+    (hC_conv : ConvexOn ℝ domC C)
+    (hC_lsc : LowerSemicontinuousOn C domC)
+    (hC_zero : C 0 = 0) :
+    primalClashArbEReal specs domC C = dualClashArbEReal specs domC C := by
   sorry
 
 /-- Theorem 10.6 (Fractional Clash Arbitrage Certification — Lower Facet):
