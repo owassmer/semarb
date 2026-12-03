@@ -395,42 +395,74 @@ def test_wave7_model_free_impulse_snipe_and_profit_only_edge_flip() -> None:
     assert ex_loss == []
 
 
-def test_wave7b_empty_book_pmus_monopoly_mm_anchored_to_kalshi() -> None:
-    """When PMUS 15m book is completely empty, quote ±7c around identical live 1c-wide Kalshi 15m fair."""
+def test_wave8_kalshi_structural_monotonicity_triangle_and_replication_range() -> None:
+    """Verify Wave 8 Kalshi-internal exact structural arbs (S1 mono, S2 3-leg triangle, S3 model-free A1-A2 Range MM)."""
+    from semarb.live.fast_sniper import detect_kalshi_structural_arb
+
     now_ms = 1_700_000_000_000
-    exp_ms = now_ms + 600_000
-    empty_l = OrderBookLadder(asks=(), bids=())
-    empty_snap = LiveBookSnapshot(
-        venue=VenueKind.PMUS, market_id="cpc-btc-updown-15m-empty", event_id="btc-15m",
-        title="btc-15m", raw_ladder=empty_l, fee_adjusted_ladder=empty_l,
-        venue_ts_ms=now_ms, recv_ts_ms=now_ms, mono_ns=1, executable=True,
+    exp_ms = now_ms + 1_800_000  # 30 min left
+
+    # 1. Exact 3-leg Triangle Arb A: Range[1520,1524.99]@0.13 + Above(1524.99)@0.47 + NO Above(1519.99)@0.32 = $0.92 << $1.00!
+    a1 = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETHD-T1519.99", event_id="KXETHD",
+        asset="ETH", horizon_tag="1h", strike=1519.99, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXETHD-T1519.99", "KXETHD", bid=0.68, ask=0.69, exchange_index=2),
     )
-    c_pmus = TrackedContract(
-        venue=VenueKind.PMUS, instrument_id="cpc-btc-updown-15m-empty", event_id="btc-15m",
-        asset="BTC", horizon_tag="15m", strike=52_800.0, expiry_ms=exp_ms,
-        fee_coeff=Fraction(95, 1000), book=empty_snap,
+    a2 = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETHD-T1524.99", event_id="KXETHD",
+        asset="ETH", horizon_tag="1h", strike=1524.99, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXETHD-T1524.99", "KXETHD", bid=0.46, ask=0.47, exchange_index=2),
     )
-    c_kalshi = TrackedContract(
-        venue=VenueKind.KALSHI, instrument_id="KXBTC15M-LIVE", event_id="KXBTC15M-EV",
-        asset="BTC", horizon_tag="15m", strike=52_800.0, expiry_ms=exp_ms,
-        fee_coeff=Fraction(7, 100), exchange_index=2,
-        book=_snap(VenueKind.KALSHI, "KXBTC15M-LIVE", "KXBTC15M-EV", bid=0.47, ask=0.49, exchange_index=2),
+    r_cheap = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETH-B1522", event_id="KXETH",
+        asset="ETH", horizon_tag="1h", strike=1520.00, cap_strike=1524.99, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="range",
+        book=_snap(VenueKind.KALSHI, "KXETH-B1522", "KXETH", bid=0.08, ask=0.13, exchange_index=2),
     )
-    sigs = evaluate_fast_signals(
-        contracts=[c_pmus, c_kalshi],
-        live_spots={"BTC": 52_800.0},
-        live_vols={"BTC": 1.05},
-        fresh_spot_mono={"BTC": 100.0},
-        twap_1s_buffers={},
-        free_cash={VenueKind.PMUS: Fraction(145), VenueKind.KALSHI: Fraction(70)},
-        venue_equity={VenueKind.PMUS: Fraction(145), VenueKind.KALSHI: Fraction(132)},
-        kalshi_shard_cash={2: Fraction(70)},
+    # 2. Exact Model-Free Replication Range MM: Range[1515,1519.99] book 0.04/0.15 vs exact A0-A1 = 0.815-0.685 = 0.13!
+    a0 = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETHD-T1514.99", event_id="KXETHD",
+        asset="ETH", horizon_tag="1h", strike=1514.99, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXETHD-T1514.99", "KXETHD", bid=0.81, ask=0.82, exchange_index=2),
+    )
+    r_wide = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETH-B1517", event_id="KXETH",
+        asset="ETH", horizon_tag="1h", strike=1515.00, cap_strike=1519.99, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="range",
+        book=_snap(VenueKind.KALSHI, "KXETH-B1517", "KXETH", bid=0.04, ask=0.15, exchange_index=2),
+    )
+    sigs = detect_kalshi_structural_arb(
+        [a0, a1, a2, r_cheap, r_wide],
+        kalshi_shard_cash={2: Fraction(90)},
+        venue_equity={VenueKind.KALSHI: Fraction(120)},
         positions={},
         event_exposures={},
         now_ms=now_ms,
-        now_mono=100.2,
     )
-    pmus_mm = [s for s in sigs if s.venue is VenueKind.PMUS and s.pillar == "tier2_maker_mm"]
-    assert len(pmus_mm) == 1
-    assert pmus_mm[0].orders[0].limit_price == Fraction(41, 100)  # 0.48 - 0.07
-    assert pmus_mm[0].orders[1].limit_price == Fraction(55, 100)  # 0.48 + 0.07
+    tri = [s for s in sigs if s.pillar == "tier1_kalshi_triangle"]
+    rep = [s for s in sigs if s.pillar == "tier1_replication_range_mm" and s.instrument_id == "KXETH-B1517"]
+    assert len(tri) == 1 and len(tri[0].orders) == 3
+    assert tri[0].orders[0].instrument_id == "KXETH-B1522"  # Thinnest Range leg FIRST!
+    assert len(rep) == 1
+    assert rep[0].orders[0].side == "buy_yes" and rep[0].orders[0].limit_price == Fraction(10, 100)  # 0.13 - 0.03 = 0.10!
+    assert rep[0].orders[0].post_only is True
+
+    # 3. Exact Monotonicity Violation: Above(1524.99) bid 0.75 > Above(1519.99) ask 0.69 -> risk-free 2-leg arb!
+    a2_inv = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETHD-T1524.99", event_id="KXETHD",
+        asset="ETH", horizon_tag="1h", strike=1524.99, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXETHD-T1524.99", "KXETHD", bid=0.76, ask=0.78, exchange_index=2),
+    )
+    sigs_mono = detect_kalshi_structural_arb(
+        [a1, a2_inv],
+        kalshi_shard_cash={2: Fraction(90)},
+        venue_equity={VenueKind.KALSHI: Fraction(120)},
+        positions={},
+        event_exposures={},
+        now_ms=now_ms,
+    )
+    assert any(s.pillar == "tier1_kalshi_monotonicity" and len(s.orders) == 2 for s in sigs_mono)
