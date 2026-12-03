@@ -269,6 +269,7 @@ class UnifiedExecutionRouter:
         self.execution_mode = execution_mode
         self._armed = (execution_mode is ExecutionMode.LIVE_ARMED and arm_token == LIVE_ARM_TOKEN)
         self._owns_client = client is None
+        self.free_cash_by_venue: dict[VenueKind, Fraction] = {}
         self.kalshi_shard_balances: dict[int, Fraction] = {}
         self._tracked_kalshi_orders: dict[str, int] = {}
         self.http = client or httpx.Client(
@@ -295,9 +296,29 @@ class UnifiedExecutionRouter:
                 if r.status_code == 200:
                     bals = r.json().get("balances") or []
                     if bals:
-                        bp = _frac(bals[0].get("buyingPower")) or _frac(bals[0].get("currentBalance")) or Fraction(0)
-                        out[VenueKind.PMUS] = bp
-                        self.risk.update_venue_equity(VenueKind.PMUS, bp)
+                        bp = _frac(bals[0].get("buyingPower")) or Fraction(0)
+                        self.free_cash_by_venue[VenueKind.PMUS] = bp
+                        # Add live M2M cashValue of open non-expired PMUS positions so equity never dips falsely on buys!
+                        open_m2m = Fraction(0)
+                        try:
+                            p_pos = "/v1/portfolio/positions"
+                            rp = self.http.get(
+                                f"{PMUS_API}{p_pos}",
+                                headers={**self.creds.pmus.sign_headers("GET", p_pos), "User-Agent": USER_AGENT},
+                            )
+                            if rp.status_code == 200:
+                                raw_pos = rp.json().get("positions") or {}
+                                if isinstance(raw_pos, dict):
+                                    for entry in raw_pos.values():
+                                        if isinstance(entry, dict) and not entry.get("expired"):
+                                            cv = _frac(entry.get("cashValue"))
+                                            if cv is not None and cv > 0:
+                                                open_m2m += cv
+                        except Exception:
+                            pass
+                        pmus_eq = bp + open_m2m
+                        out[VenueKind.PMUS] = pmus_eq
+                        self.risk.update_venue_equity(VenueKind.PMUS, pmus_eq)
             except Exception:
                 pass
         if self.creds.kalshi is not None:
@@ -311,6 +332,7 @@ class UnifiedExecutionRouter:
                     if bal is None and data.get("balance") is not None:
                         bal = Fraction(int(data["balance"]), 100)
                     if bal is not None:
+                        self.free_cash_by_venue[VenueKind.KALSHI] = bal
                         pv = _frac(data.get("portfolio_value_dollars")) or Fraction(0)
                         out[VenueKind.KALSHI] = bal + pv
                         self.risk.update_venue_equity(VenueKind.KALSHI, bal + pv)
@@ -599,12 +621,47 @@ class UnifiedExecutionRouter:
                 if r.status_code == 200:
                     for entry in r.json().get("market_positions") or []:
                         tkr = str(entry.get("ticker") or "")
-                        cnt = _frac(entry.get("position")) or Fraction(0)
+                        # Kalshi V2 uses `position_fp` string ("-107.00"); fallback to legacy `position`!
+                        cnt = _frac(entry.get("position_fp"))
+                        if cnt is None:
+                            cnt = _frac(entry.get("position")) or Fraction(0)
                         if tkr and cnt != 0:
                             pos[(VenueKind.KALSHI, tkr)] = cnt
             except Exception:
                 pass
         return pos
+
+    def fetch_event_exposures(self) -> dict[tuple[VenueKind, str], Fraction]:
+        """Read-only per-event dollar exposure across PMUS and Kalshi to prevent strike-stacking concentration."""
+        exp: dict[tuple[VenueKind, str], Fraction] = {}
+        if self.creds.pmus is not None:
+            try:
+                p = "/v1/portfolio/positions"
+                r = self.http.get(f"{PMUS_API}{p}", headers={**self.creds.pmus.sign_headers("GET", p), "User-Agent": USER_AGENT})
+                if r.status_code == 200:
+                    raw = r.json().get("positions") or {}
+                    if isinstance(raw, dict):
+                        for slug, entry in raw.items():
+                            if isinstance(entry, dict) and not entry.get("expired"):
+                                ev_slug = str((entry.get("marketMetadata") or {}).get("eventSlug") or slug)
+                                cost = _frac(entry.get("cost")) or Fraction(0)
+                                if cost > 0:
+                                    exp[(VenueKind.PMUS, ev_slug)] = exp.get((VenueKind.PMUS, ev_slug), Fraction(0)) + cost
+            except Exception:
+                pass
+        if self.creds.kalshi is not None:
+            try:
+                p = "/trade-api/v2/portfolio/positions"
+                r = self.http.get(f"{KALSHI_BASE}{p}", headers={**self.creds.kalshi.sign_headers("GET", p), "User-Agent": USER_AGENT})
+                if r.status_code == 200:
+                    for entry in r.json().get("event_positions") or []:
+                        et = str(entry.get("event_ticker") or "")
+                        ev_exp = _frac(entry.get("event_exposure_dollars")) or _frac(entry.get("total_cost_dollars")) or Fraction(0)
+                        if et and ev_exp > 0:
+                            exp[(VenueKind.KALSHI, et)] = ev_exp
+            except Exception:
+                pass
+        return exp
 
     def cancel_all_open_orders(self, *, dry_run: bool = True) -> dict[str, Any]:
         """Emergency cancel-all across all live venues (no-op when dry_run or unarmed)."""

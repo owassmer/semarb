@@ -74,16 +74,18 @@ def compute_blended_cfb_vol(kalshi: KalshiFeed, index_id: str, *, fallback_sigma
     if len(pts) < 120:
         return fallback_sigma, (pts[-1] if pts else None)
 
-    def _vol_over(series: list[float], step: int = 10) -> float:
+    def _vol_over(series: list[float], step: int = 60) -> float:
+        # Use 60s return intervals to strip out 1s/10s bid-ask bounce microstructure noise!
         rets = [math.log(series[i] / series[i - step]) for i in range(step, len(series), step) if series[i - step] > 0]
-        if len(rets) < 5:
+        if len(rets) < 4:
             return fallback_sigma
         var_step = sum(r * r for r in rets) / len(rets)
         return math.sqrt(var_step * (365.0 * 86400.0 / float(step)))
 
-    v15 = _vol_over(pts[-900:], step=10)
-    v60 = _vol_over(pts[-3600:], step=15)
-    blended = max(0.35, min(3.50, 0.55 * v15 + 0.45 * v60))
+    v15 = _vol_over(pts[-900:], step=60)
+    v60 = _vol_over(pts[-3600:], step=60)
+    # Apply conservative 0.85x microstructure-noise haircut and cap at 2.60 annualized vol.
+    blended = max(0.35, min(2.60, (0.50 * v15 + 0.50 * v60) * 0.85))
     return blended, pts[-1]
 
 
@@ -95,15 +97,23 @@ def _convex_moonshot_candidates(
     hours_to_expiry: float,
     venue_equity: dict[VenueKind, Fraction],
     existing_positions: dict[tuple[VenueKind, str], Fraction],
+    existing_event_exposures: dict[tuple[VenueKind, str], Fraction] | None = None,
     max_per_market_usd: float,
+    max_per_event_usd: float | None = None,
     kelly_fraction: float,
     opra_stress: float,
 ) -> list[UnifiedTradeCandidate]:
-    """Hunt asymmetric CONVEX OTM mispricings (`$0.05–$0.38` paying `2.6×–20×`) driven by live realized vol!
+    """Hunt asymmetric CONVEX OTM mispricings (`$0.08–$0.38` paying `2.6×–12.5×`) driven by live realized vol!
 
-    Explicitly REFUSES high-price short-vol pennies (`entry > $0.75`) when realized vol > 1.20!
+    Key anti-bleed safeguards:
+    1. Strictly skips any market where we ALREADY hold a position OR any event exceeding `max_per_event_usd`.
+    2. Uses conservative `0.85×` vol haircut (`sigma_pricing`) so vol estimation noise never buys negative-EV lottery tickets.
+    3. On Kalshi, routes convex buys as **0%-fee `post_only=True` passive limit bids** inside/at top-of-book
+       (eliminating the 6–7% Kalshi taker fee drag!), requiring >= +7c net edge & >= 1.45× fair/cost ratio.
     """
     tau_y = max(1e-7, hours_to_expiry / (365.0 * 24.0))
+    sigma_pricing = max(0.30, sigma_ann * 0.85)
+    ev_exp_map = existing_event_exposures or {}
     out: list[UnifiedTradeCandidate] = []
     for b in books:
         if not b.executable or b.venue is VenueKind.PM_INTL_SIGNAL or b.price_terms is None:
@@ -113,31 +123,51 @@ def _convex_moonshot_candidates(
         v_eq = float(venue_equity.get(b.venue, Fraction(0)))
         if v_eq < 3.0:
             continue
+        ev_cap = max_per_event_usd if max_per_event_usd is not None else (v_eq * 0.18)
+        if b.event_id and float(ev_exp_map.get((b.venue, b.event_id), Fraction(0))) >= ev_cap:
+            continue  # Hard per-event concentration cap prevents strike-stacking!
 
-        p_mod, _ = terms_fair_prob_and_delta(b.price_terms, spot_price, sigma_ann, tau_y)
+        p_mod, _ = terms_fair_prob_and_delta(b.price_terms, spot_price, sigma_pricing, tau_y)
 
-        # 1. Convex BUY YES ($0.04 .. $0.40 paying 2.5x .. 25x!) when live vol implies >= 1.35x edge ratio & >= +4c edge!
+        # 1. Convex BUY YES ($0.08 .. $0.40 paying 2.5x .. 12.5x!) requiring >= +7c edge & >= 1.45x fair/cost!
         if b.fee_adjusted_ladder.asks and b.best_ask is not None:
             fee_ask = float(b.fee_adjusted_ladder.asks[0].price)
             raw_ask = b.best_ask
-            if 0.04 <= float(raw_ask) <= 0.42 and p_mod >= fee_ask + 0.045 and p_mod >= fee_ask * 1.30:
+            # On Kalshi, place 0%-fee passive maker bid 1c below ask (zero 7% taker fee drag!)
+            if b.venue is VenueKind.KALSHI:
+                entry_px = max(Fraction(8, 100), raw_ask - Fraction(1, 100))
+                if b.best_bid is not None:
+                    entry_px = max(b.best_bid, entry_px)
+                if entry_px >= raw_ask:
+                    entry_px = raw_ask - Fraction(1, 100)
+                eval_cost = float(entry_px)
+                tif = "gtc"
+                post_only = True
+            else:
+                entry_px = raw_ask
+                eval_cost = fee_ask
+                tif = "ioc"
+                post_only = False
+
+            if 0.08 <= float(entry_px) <= 0.40 and p_mod >= eval_cost + 0.07 and p_mod >= eval_cost * 1.45:
                 stake = min(
                     max_per_market_usd,
+                    max(0.0, ev_cap - float(ev_exp_map.get((b.venue, b.event_id), Fraction(0)))),
                     kelly_binary_stake_usd(
                         model_prob=p_mod,
-                        entry_price=fee_ask,
+                        entry_price=eval_cost,
                         venue_equity_usd=v_eq,
-                        kelly_fraction=kelly_fraction,
-                        max_single_trade_fraction=0.22,
+                        kelly_fraction=kelly_fraction * 0.75,
+                        max_single_trade_fraction=0.14,
                         opra_tail_stress_mult=opra_stress,
                     ),
                 )
                 if stake >= 1.50:
                     avail_qty = float(b.raw_ladder.asks[0].quantity)
-                    qty = Fraction(min(int(avail_qty), max(2, int(stake / float(raw_ask)))))
-                    if qty >= 2:
-                        cap = qty * raw_ask
-                        edge = p_mod - fee_ask
+                    qty = Fraction(min(int(max(avail_qty, 10)), max(2, int(stake / float(entry_px)))))
+                    if qty >= 2 and float(qty * entry_px) >= 1.05:
+                        cap = qty * entry_px
+                        edge = p_mod - eval_cost
                         vel = (float(qty) * edge) / (max(0.01, float(cap)) * max(0.083, hours_to_expiry))
                         out.append(
                             UnifiedTradeCandidate(
@@ -145,9 +175,9 @@ def _convex_moonshot_candidates(
                                 tier=2,
                                 venue=b.venue,
                                 instrument_id=b.market_id,
-                                description=f"Convex BUY YES @ {float(raw_ask):.2f} vs vol={sigma_ann:.2f} fair {p_mod:.2f} ({1.0/float(raw_ask):.1f}x payout)",
+                                description=f"Convex {'0%-fee Maker ' if post_only else ''}BUY YES @ {float(entry_px):.2f} vs vol={sigma_pricing:.2f} fair {p_mod:.2f} ({1.0/float(entry_px):.1f}x)",
                                 hours_to_expiry=hours_to_expiry,
-                                expected_edge_per_dollar=edge / max(0.01, fee_ask),
+                                expected_edge_per_dollar=edge / max(0.01, eval_cost),
                                 capital_required_usd=cap,
                                 velocity_score=vel,
                                 orders=(
@@ -156,42 +186,59 @@ def _convex_moonshot_candidates(
                                         instrument_id=b.market_id,
                                         side="buy_yes",
                                         quantity=qty,
-                                        limit_price=raw_ask,
-                                        time_in_force="ioc",
-                                        post_only=False,
+                                        limit_price=entry_px,
+                                        time_in_force=tif,
+                                        post_only=post_only,
                                         strategy_tag="tier2_convex_vol_otm",
                                         exchange_index=b.exchange_index,
                                     ),
                                 ),
-                                metadata={"sigma_live": round(sigma_ann, 3), "model_fair": round(p_mod, 4), "payout_mult": round(1.0 / float(raw_ask), 2)},
+                                metadata={"event_id": b.event_id, "sigma_live": round(sigma_pricing, 3), "model_fair": round(p_mod, 4), "payout_mult": round(1.0 / float(entry_px), 2)},
                             )
                         )
 
-        # 2. Convex BUY NO ($0.04 .. $0.40 NO cost = YES bid $0.60 .. $0.96, paying 2.5x .. 25x!)
+        # 2. Convex BUY NO ($0.08 .. $0.40 NO cost = YES sell $0.60 .. $0.92, paying 2.5x .. 12.5x!)
         if b.fee_adjusted_ladder.bids and b.best_bid is not None:
             fee_bid = float(b.fee_adjusted_ladder.bids[0].price)
             raw_bid = b.best_bid
-            no_fee_cost = 1.0 - fee_bid
-            raw_no_cost = Fraction(1) - raw_bid
             p_no = 1.0 - p_mod
-            if 0.04 <= float(raw_no_cost) <= 0.42 and p_no >= no_fee_cost + 0.045 and p_no >= no_fee_cost * 1.30:
+            if b.venue is VenueKind.KALSHI:
+                # Passive 0%-fee YES ask 1c above best bid -> buys NO at (1 - entry_yes_px) with $0 fee!
+                entry_yes_px = min(Fraction(92, 100), raw_bid + Fraction(1, 100))
+                if b.best_ask is not None:
+                    entry_yes_px = min(b.best_ask, entry_yes_px)
+                if entry_yes_px <= raw_bid:
+                    entry_yes_px = raw_bid + Fraction(1, 100)
+                raw_no_cost = Fraction(1) - entry_yes_px
+                eval_no_cost = float(raw_no_cost)
+                tif = "gtc"
+                post_only = True
+            else:
+                entry_yes_px = raw_bid
+                raw_no_cost = Fraction(1) - raw_bid
+                eval_no_cost = 1.0 - fee_bid
+                tif = "ioc"
+                post_only = False
+
+            if 0.08 <= float(raw_no_cost) <= 0.40 and p_no >= eval_no_cost + 0.07 and p_no >= eval_no_cost * 1.45:
                 stake = min(
                     max_per_market_usd,
+                    max(0.0, ev_cap - float(ev_exp_map.get((b.venue, b.event_id), Fraction(0)))),
                     kelly_binary_stake_usd(
                         model_prob=p_no,
-                        entry_price=no_fee_cost,
+                        entry_price=eval_no_cost,
                         venue_equity_usd=v_eq,
-                        kelly_fraction=kelly_fraction,
-                        max_single_trade_fraction=0.22,
+                        kelly_fraction=kelly_fraction * 0.75,
+                        max_single_trade_fraction=0.14,
                         opra_tail_stress_mult=opra_stress,
                     ),
                 )
                 if stake >= 1.50:
                     avail_qty = float(b.raw_ladder.bids[0].quantity)
-                    qty = Fraction(min(int(avail_qty), max(2, int(stake / float(raw_no_cost)))))
-                    if qty >= 2:
+                    qty = Fraction(min(int(max(avail_qty, 10)), max(2, int(stake / float(raw_no_cost)))))
+                    if qty >= 2 and float(qty * raw_no_cost) >= 1.05:
                         cap = qty * raw_no_cost
-                        edge = p_no - no_fee_cost
+                        edge = p_no - eval_no_cost
                         vel = (float(qty) * edge) / (max(0.01, float(cap)) * max(0.083, hours_to_expiry))
                         out.append(
                             UnifiedTradeCandidate(
@@ -199,9 +246,9 @@ def _convex_moonshot_candidates(
                                 tier=2,
                                 venue=b.venue,
                                 instrument_id=b.market_id,
-                                description=f"Convex BUY NO @ {float(raw_no_cost):.2f} vs vol={sigma_ann:.2f} fair {p_no:.2f} ({1.0/float(raw_no_cost):.1f}x payout)",
+                                description=f"Convex {'0%-fee Maker ' if post_only else ''}BUY NO @ {float(raw_no_cost):.2f} vs vol={sigma_pricing:.2f} fair {p_no:.2f} ({1.0/float(raw_no_cost):.1f}x)",
                                 hours_to_expiry=hours_to_expiry,
-                                expected_edge_per_dollar=edge / max(0.01, no_fee_cost),
+                                expected_edge_per_dollar=edge / max(0.01, eval_no_cost),
                                 capital_required_usd=cap,
                                 velocity_score=vel,
                                 orders=(
@@ -210,14 +257,14 @@ def _convex_moonshot_candidates(
                                         instrument_id=b.market_id,
                                         side="sell_yes",
                                         quantity=qty,
-                                        limit_price=raw_bid,
-                                        time_in_force="ioc",
-                                        post_only=False,
+                                        limit_price=entry_yes_px,
+                                        time_in_force=tif,
+                                        post_only=post_only,
                                         strategy_tag="tier2_convex_vol_otm",
                                         exchange_index=b.exchange_index,
                                     ),
                                 ),
-                                metadata={"sigma_live": round(sigma_ann, 3), "model_no_fair": round(p_no, 4), "payout_mult": round(1.0 / float(raw_no_cost), 2)},
+                                metadata={"event_id": b.event_id, "sigma_live": round(sigma_pricing, 3), "model_no_fair": round(p_no, 4), "payout_mult": round(1.0 / float(raw_no_cost), 2)},
                             )
                         )
     out.sort(key=lambda c: -c.velocity_score)
@@ -329,6 +376,7 @@ async def run_live_8h_trader(
     orders_rejected = 0
     kalshi_write_disabled_due_to_403 = not enable_kalshi_writes
     error_cooldown_until: dict[tuple[VenueKind, str], float] = {}
+    entered_market_cooldown: dict[tuple[VenueKind, str], float] = {}
 
     try:
         # Sync initial real live balances!
@@ -373,9 +421,10 @@ async def run_live_8h_trader(
             now_mono = time.monotonic()
             now_dt = datetime.now(timezone.utc)
 
-            # 1. Live balance, position & open-order sync EVERY cycle (skip redundant balance call on cycle 1)!
+            # 1. Live balance (true M2M!), position, per-event exposure & open-order sync EVERY cycle!
             bals = start_bals if cycle == 1 else router.sync_live_balances()
             positions = router.fetch_positions()
+            event_exposures = router.fetch_event_exposures()
             open_orders = router.fetch_open_orders()
             cur_total = float(sum(bals.values(), Fraction(0)))
 
@@ -393,20 +442,22 @@ async def run_live_8h_trader(
                     await asyncio.sleep(0.35)
                 last_vol_ts = now_mono
 
-            # 3. Refresh live 5Hz ticks for ultra-fresh spot!
+            # 3. Refresh ALL THREE live 5Hz indices (BRTI, ETHUSD_RTI, SOLUSD_RTI) — never break on BTC alone!
+            fresh_spots: set[str] = set()
             if creds.kalshi is not None:
                 try:
-                    got = 0
-                    async for ev in kalshi.stream_ws(cf_index_ids=("BRTI", "ETHUSD_RTI", "SOLUSD_RTI"), use_5hz=True, duration_seconds=1.2):
+                    async for ev in kalshi.stream_ws(cf_index_ids=("BRTI", "ETHUSD_RTI", "SOLUSD_RTI"), use_5hz=True, duration_seconds=2.2):
                         if isinstance(ev, LiveIndexTick):
                             if ev.index_id == "BRTI":
                                 live_spots["BTC"] = float(ev.value)
+                                fresh_spots.add("BTC")
                             elif ev.index_id == "ETHUSD_RTI":
                                 live_spots["ETH"] = float(ev.value)
+                                fresh_spots.add("ETH")
                             elif ev.index_id == "SOLUSD_RTI":
                                 live_spots["SOL"] = float(ev.value)
-                            got += 1
-                            if got >= 3:
+                                fresh_spots.add("SOL")
+                            if len(fresh_spots) >= 3:
                                 break
                 except Exception:
                     pass
@@ -514,15 +565,18 @@ async def run_live_8h_trader(
                             opra_tail_stress_mult=opra_stress,
                         )
                         all_cands.extend([c for c in c_t1 if c.tier == 1 or c.pillar == "tier2_maker_mm"])
-                        # Tier-2 Convex OTM Vol-Exploitation (using REAL live CFB vol!)
+                        # Tier-2 Convex OTM Vol-Exploitation (using REAL live CFB vol + event concentration guard!)
+                        pmus_cash = float(router.free_cash_by_venue.get(VenueKind.PMUS, bals.get(VenueKind.PMUS, Fraction(0))))
                         c_cvx = _convex_moonshot_candidates(
                             snaps,
                             spot_price=live_spots[sym],
                             sigma_ann=live_vols[sym],
                             hours_to_expiry=hrs,
-                            venue_equity=bals,
+                            venue_equity={**bals, VenueKind.PMUS: Fraction(str(round(pmus_cash, 2)))},
                             existing_positions=positions,
-                            max_per_market_usd=float(bals.get(VenueKind.PMUS, Fraction(0))) * 0.18,
+                            existing_event_exposures=event_exposures,
+                            max_per_market_usd=pmus_cash * 0.12,
+                            max_per_event_usd=float(bals.get(VenueKind.PMUS, Fraction(0))) * 0.18,
                             kelly_fraction=params.kelly_fraction,
                             opra_stress=opra_stress,
                         )
@@ -548,6 +602,9 @@ async def run_live_8h_trader(
                             hrs = (dt - now_dt).total_seconds() / 3600.0
                             if not (0.01 <= hrs <= 1.2):
                                 continue
+                            # Only trade short 5m/15m UpDown if we received a LIVE 5Hz spot tick for this asset in this cycle!
+                            if hrs <= 0.30 and sym not in fresh_spots:
+                                continue
                             m = (e.get("markets") or [{}])[0]
                             mslug = str(m.get("slug") or "")
                             if not mslug:
@@ -555,14 +612,17 @@ async def run_live_8h_trader(
                             terms = _infer_pmus_price_terms(m, end_iso)
                             fc = _frac(m.get("feeCoefficient")) or Fraction(95, 1000)
                             snap = pmus.fetch_market_book(mslug, event_id=str(e.get("slug") or ""), title=mslug, fee_coeff=fc, price_terms=terms)
+                            pmus_cash = float(router.free_cash_by_venue.get(VenueKind.PMUS, bals.get(VenueKind.PMUS, Fraction(0))))
                             c_cvx = _convex_moonshot_candidates(
                                 [snap],
                                 spot_price=live_spots[sym],
                                 sigma_ann=live_vols[sym],
                                 hours_to_expiry=hrs,
-                                venue_equity=bals,
+                                venue_equity={**bals, VenueKind.PMUS: Fraction(str(round(pmus_cash, 2)))},
                                 existing_positions=positions,
-                                max_per_market_usd=float(bals.get(VenueKind.PMUS, Fraction(0))) * 0.18,
+                                existing_event_exposures=event_exposures,
+                                max_per_market_usd=pmus_cash * 0.12,
+                                max_per_event_usd=float(bals.get(VenueKind.PMUS, Fraction(0))) * 0.18,
                                 kelly_fraction=params.kelly_fraction,
                                 opra_stress=opra_stress,
                             )
@@ -629,7 +689,9 @@ async def run_live_8h_trader(
                             hours_to_expiry=hrs,
                             venue_equity=k_bals_s2,
                             existing_positions=positions,
-                            max_per_market_usd=float(shard2_eq) * 0.18,
+                            existing_event_exposures=event_exposures,
+                            max_per_market_usd=float(shard2_eq) * 0.12,
+                            max_per_event_usd=float(bals.get(VenueKind.KALSHI, Fraction(0))) * 0.18,
                             kelly_fraction=params.kelly_fraction,
                             opra_stress=opra_stress,
                         )
@@ -683,7 +745,7 @@ async def run_live_8h_trader(
             open_pmus_slugs = {str(o.get("marketSlug") or "") for o in open_orders.get(VenueKind.PMUS, [])}
             open_kalshi_tickers = {str(o.get("ticker") or "") for o in open_orders.get(VenueKind.KALSHI, [])}
             submitted_by_venue: dict[VenueKind, int] = {VenueKind.PMUS: 0, VenueKind.KALSHI: 0}
-            max_per_venue_per_cycle = 3
+            max_per_venue_per_cycle = 2
 
             for cand in all_cands:
                 if submitted_by_venue.get(cand.venue, 0) >= max_per_venue_per_cycle:
@@ -692,11 +754,19 @@ async def run_live_8h_trader(
                     continue
                 if error_cooldown_until.get((cand.venue, cand.instrument_id), 0.0) > now_mono:
                     continue
+                if cand.tier != 1 and entered_market_cooldown.get((cand.venue, cand.instrument_id), 0.0) > now_mono:
+                    continue
+                # Hard per-event concentration check inside execution loop too!
+                ev_id = str((cand.metadata or {}).get("event_id") or "")
+                if ev_id and cand.tier != 1:
+                    v_tot = float(bals.get(cand.venue, Fraction(0)))
+                    if float(event_exposures.get((cand.venue, ev_id), Fraction(0))) >= v_tot * 0.18:
+                        continue
                 # Skip duplicate resting maker quotes or already-held positions
                 if cand.pillar == "tier2_maker_mm":
-                    if cand.venue is VenueKind.KALSHI and (cand.instrument_id in open_kalshi_tickers or len(open_kalshi_tickers) >= 6):
+                    if cand.venue is VenueKind.KALSHI and (cand.instrument_id in open_kalshi_tickers or len(open_kalshi_tickers) >= 4):
                         continue
-                    if cand.venue is VenueKind.PMUS and (cand.instrument_id in open_pmus_slugs or len(open_pmus_slugs) >= 6):
+                    if cand.venue is VenueKind.PMUS and (cand.instrument_id in open_pmus_slugs or len(open_pmus_slugs) >= 4):
                         continue
                 if abs(float(positions.get((cand.venue, cand.instrument_id), Fraction(0)))) >= 1.0 and cand.tier != 1:
                     continue
@@ -753,6 +823,10 @@ async def run_live_8h_trader(
                     _append_equity_history(ev_rec, events_file)
                 if any_accepted:
                     submitted_by_venue[cand.venue] = submitted_by_venue.get(cand.venue, 0) + 1
+                    if cand.tier != 1:
+                        entered_market_cooldown[(cand.venue, cand.instrument_id)] = now_mono + 300.0
+                        if ev_id:
+                            event_exposures[(cand.venue, ev_id)] = event_exposures.get((cand.venue, ev_id), Fraction(0)) + cand.capital_required_usd
 
             # 7. Append persistent time-series equity point + write rich JSON/Markdown state for live web dashboard!
             now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

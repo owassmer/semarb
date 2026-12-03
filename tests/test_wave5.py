@@ -420,3 +420,87 @@ def test_webapp_endpoints_and_isolated_window_analyzer(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_kalshi_position_fp_pmus_m2m_and_event_cap() -> None:
+    """Regression: Kalshi V2 position_fp parsing, PMUS true M2M equity, and 0%-fee Kalshi convex maker + event cap."""
+    from semarb.live.auth import KalshiSigner, PolymarketUSSigner
+    from semarb.live.live_trader import _convex_moonshot_candidates
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+    from cryptography.hazmat.primitives import serialization
+    import base64
+
+    priv_p = ed25519.Ed25519PrivateKey.generate()
+    seed_p = priv_p.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())
+    pub_p = priv_p.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    pmus_signer = PolymarketUSSigner("k-p", base64.b64encode(seed_p + pub_p).decode())
+
+    priv_k = ed25519.Ed25519PrivateKey.generate()
+    pem_k = priv_k.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode()
+    kalshi_signer = KalshiSigner("k-k", pem_k)
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/account/balances":
+            return httpx.Response(200, json={"balances": [{"buyingPower": 95.25, "currentBalance": 119.25}]})
+        if req.url.path == "/v1/portfolio/positions":
+            return httpx.Response(200, json={"positions": {"slug-1": {"netPosition": "-24", "expired": False, "cashValue": {"value": "3.36"}, "cost": {"value": "5.82"}, "marketMetadata": {"eventSlug": "ev-btc-1h"}}}})
+        if req.url.path == "/trade-api/v2/portfolio/balance":
+            return httpx.Response(200, json={"balance_dollars": "58.08", "portfolio_value_dollars": "37.23", "balance_breakdown": [{"exchange_index": 0, "balance": "30.31"}, {"exchange_index": 2, "balance": "27.77"}]})
+        if req.url.path == "/trade-api/v2/portfolio/positions":
+            return httpx.Response(200, json={"event_positions": [{"event_ticker": "KXSOLD-26DEC0306", "event_exposure_dollars": "39.85"}], "market_positions": [{"ticker": "KXSOLD-26DEC0306-T64.4999", "position_fp": "-107.00"}]})
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    router = UnifiedExecutionRouter(
+        CredentialBundle(pmus=pmus_signer, kalshi=kalshi_signer),
+        LiveRiskController({VenueKind.PMUS: Fraction(100), VenueKind.KALSHI: Fraction(100)}),
+        client=client,
+    )
+    bals = router.sync_live_balances()
+    # PMUS true M2M = 95.25 buyingPower + 3.36 open cashValue = 98.61!
+    assert bals[VenueKind.PMUS] == Fraction("98.61")
+    assert router.free_cash_by_venue[VenueKind.PMUS] == Fraction("95.25")
+    assert bals[VenueKind.KALSHI] == Fraction("95.31")
+    assert router.kalshi_shard_balances[2] == Fraction("27.77")
+
+    pos = router.fetch_positions()
+    assert pos[(VenueKind.KALSHI, "KXSOLD-26DEC0306-T64.4999")] == Fraction(-107)
+    assert pos[(VenueKind.PMUS, "slug-1")] == Fraction(-24)
+
+    ev_exp = router.fetch_event_exposures()
+    assert ev_exp[(VenueKind.KALSHI, "KXSOLD-26DEC0306")] == Fraction("39.85")
+    assert ev_exp[(VenueKind.PMUS, "ev-btc-1h")] == Fraction("5.82")
+
+    # Verify Kalshi convex OTM routes 0%-fee post_only GTC AND stops when event cap is hit!
+    b_k = LiveBookSnapshot(
+        venue=VenueKind.KALSHI,
+        market_id="KXETH-NEW-T1600",
+        event_id="KXETH-NEW",
+        title="KXETH-NEW",
+        raw_ladder=OrderBookLadder(asks=(PriceLevel(Fraction(12, 100), Fraction(30)),), bids=(PriceLevel(Fraction(9, 100), Fraction(30)),)),
+        fee_adjusted_ladder=OrderBookLadder(asks=(PriceLevel(Fraction(13, 100), Fraction(30)),), bids=(PriceLevel(Fraction(8, 100), Fraction(30)),)),
+        venue_ts_ms=1, recv_ts_ms=1, mono_ns=1, executable=True,
+        price_terms=AssetPriceTerms(kind="above", lower=Fraction(1560), asset="ETH"),
+        exchange_index=2,
+    )
+    cands_ok = _convex_moonshot_candidates(
+        [b_k], spot_price=1540.0, sigma_ann=2.2, hours_to_expiry=0.75,
+        venue_equity={VenueKind.KALSHI: Fraction(95)}, existing_positions={},
+        existing_event_exposures={}, max_per_market_usd=10.0, max_per_event_usd=15.0,
+        kelly_fraction=0.5, opra_stress=1.0,
+    )
+    assert len(cands_ok) == 1
+    assert cands_ok[0].orders[0].post_only is True
+    assert cands_ok[0].orders[0].time_in_force == "gtc"
+    assert cands_ok[0].orders[0].exchange_index == 2
+
+    # Same book blocked cleanly once event exposure hits cap!
+    cands_capped = _convex_moonshot_candidates(
+        [b_k], spot_price=1540.0, sigma_ann=2.2, hours_to_expiry=0.75,
+        venue_equity={VenueKind.KALSHI: Fraction(95)}, existing_positions={},
+        existing_event_exposures={(VenueKind.KALSHI, "KXETH-NEW"): Fraction(16)},
+        max_per_market_usd=10.0, max_per_event_usd=15.0,
+        kelly_fraction=0.5, opra_stress=1.0,
+    )
+    assert cands_capped == []
+    client.close()
