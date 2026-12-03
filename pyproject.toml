@@ -1,0 +1,26 @@
+[project]
+name = "semarb"
+version = "0.1.0"
+description = "Combinatorial semantic arbitrage: exact epistemic algebra, clash/contextual duality, and funded execution guards"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.0",
+    "highspy>=1.16",
+    "python-flint>=0.9",
+    "z3-solver>=5.4",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=9", "hypothesis>=6.170"]
+
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["semarb*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = ["slow: long-running statistical or scale gates"]
