@@ -61,8 +61,8 @@ def brute_force_check(graph: SemanticFactorGraph, nu, certificate: ContextualCer
         assert graph.marginalize(measure) == tuple(nu)
         assert len(measure) <= graph.num_states
         return
-    payoffs = [graph.settle(certificate.portfolio, w) for w in worlds]
-    price = sum(u * p for u, p in zip(certificate.portfolio, nu))
+    payoffs = [graph.settle(certificate.portfolio, w) + certificate.bond_position for w in worlds]
+    price = sum(u * p for u, p in zip(certificate.portfolio, nu)) + certificate.bond_position
     assert price == certificate.price < 0
     assert min(payoffs) == certificate.payoff_min and max(payoffs) == certificate.payoff_max
     if certificate.regime is ContextualRegime.AFFINELY_CONTEXTUAL:
@@ -145,11 +145,10 @@ def test_frustrated_cycles_are_separated_from_a_sliver_of_the_world_set(n):
     nu = frustrated_family(graph, Fr(1))
     assert is_locally_consistent(graph, nu)
     assert pairwise_relaxation_negativity(graph, nu) == 0
-    oracle = CliqueAdditiveOracle(graph)
-    certificate = separate(graph, nu, oracle=oracle)
+    certificate = separate(graph, nu)
     assert certificate.regime is ContextualRegime.PROBABILISTICALLY_CONTEXTUAL
     assert certificate.negativity == Fr(1, n - 2)
-    verify_certificate(graph, nu, certificate, oracle=oracle)
+    verify_certificate(graph, nu, certificate)
     # The certificate proves itself: a signed extension of cost N and a portfolio of value N.
     signed = dict(certificate.extension_plus)
     for world, mass in certificate.extension_minus:

@@ -1,6 +1,7 @@
 import Mathlib.Data.Finset.Basic
 import Mathlib.Data.Fintype.Basic
 import Mathlib.Data.Real.Basic
+import Mathlib.Tactic.DeriveFintype
 
 /-!
 # Pre-Collapse Epistemic Algebra (`N4`, `B3`, `B3Subset`, `V5`, and `kand5`)

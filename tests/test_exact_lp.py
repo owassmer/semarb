@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 import z3
 
+import semarb.core.exact_lp as exact_lp
 from semarb.core.exact_lp import (
     LPCertificateError,
     LPSolution,
@@ -70,7 +71,6 @@ def z3_outcome(lp: StandardFormLP):
 def test_random_programs_match_z3_exactly_and_carry_verified_certificates():
     rng = random.Random(41)
     seen = {status: 0 for status in LPStatus}
-    routes = set()
     for _ in range(300):
         lp = random_lp(rng)
         solution = solve(lp)
@@ -81,9 +81,27 @@ def test_random_programs_match_z3_exactly_and_carry_verified_certificates():
             assert solution.objective == objective
             assert abs(float(solution.objective) - solution.highs_objective) < 1e-7
         seen[solution.status] += 1
-        routes.add(solution.route)
     assert all(count > 20 for count in seen.values()), seen
-    assert {"highs-basis", "exact-simplex"} <= routes
+
+
+def test_exact_simplex_without_a_numerical_proposal_matches_z3(monkeypatch):
+    """Exercise exact recovery directly, independently of numerical route labels."""
+    monkeypatch.setattr(
+        exact_lp._FloatMaster,
+        "hint",
+        lambda self: exact_lp._Hint("no numerical proposal", (), (), None, 0.0),
+    )
+    rng = random.Random(41)
+    seen = {status: 0 for status in LPStatus}
+    for _ in range(100):
+        lp = random_lp(rng)
+        solution = solve(lp)
+        status, objective = z3_outcome(lp)
+        assert solution.status is status
+        assert solution.objective == objective
+        check_solution(lp, solution)
+        seen[status] += 1
+    assert all(count > 5 for count in seen.values()), seen
 
 
 def test_every_column_is_unbounded_above_in_the_highs_model():

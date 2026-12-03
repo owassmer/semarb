@@ -6,12 +6,13 @@ is exact (``Fraction``), so the floor is an inequality between rationals with
 no tolerance.
 
 ``QueueCancelPolicy`` (Prop. 5.6) solves the cancel-or-hold stopping problem
-for a resting order on the state ``(q, Q, L, t)`` in exact integer arithmetic
-and returns the cancel threshold ``Q*(L, t)``.
+on physical FIFO states in exact rational arithmetic.  Its horizon counts
+discrete decision transitions, not seconds.  Cache coverage is independent
+of the physical model's explicitly specified capacity.
 
 ``DualESRMonitor`` (Def. 6.1, Thm. 6.2) runs funded Shiryaev-Roberts
 e-processes with two transitions: a settled ticket maps ``(R, S)`` to
-``((R + 1) e, S + 1)`` and a called-off ticket leaves ``(R, S)`` untouched.
+``((R + w) e, S + w)`` and a called-off ticket leaves ``(R, S)`` untouched.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ __all__ = [
     "INFORMED",
     "UNINFORMED",
     "QueueKernel",
+    "PhysicalQueueKernel",
     "MonotoneQueueKernel",
     "KernelMonotonicityError",
     "first_order_dominates",
@@ -47,6 +49,8 @@ __all__ = [
     "FundedESR",
     "Channel",
     "DualESRMonitor",
+    "OpenTicket",
+    "FundedTicketLedger",
     "depletion_fraction",
     "betting_e_value",
     "calibration_e_values",
@@ -122,7 +126,7 @@ class InadmissibleFill(ValueError):
 
 
 class EquityFloorBreach(RuntimeError):
-    """A band shift larger than the reserve took worst-case equity below the floor."""
+    """A band update created or increased a worst-case equity deficit."""
 
     def __init__(self, receipt: CredalUpdateReceipt) -> None:
         super().__init__(
@@ -226,6 +230,11 @@ class FundedCredalRiskBudget:
         """``B_t = E_t - F_0``."""
         return self.equity - self.floor
 
+    @property
+    def reserve_depleted(self) -> bool:
+        """Reserved equity is below the original floor after a model update."""
+        return self.reserved_equity < self.floor
+
     # -- admissibility -------------------------------------------------------
 
     def _after(self, cash: Fraction, inventory: Fraction) -> tuple[Fraction, Fraction]:
@@ -236,8 +245,10 @@ class FundedCredalRiskBudget:
         equity, reserved = self._after(cash, inventory)
         if reserved >= self.floor:
             return True
-        # Reserve already spent (only after a shock): accept what does not make
-        # the reserved worst case worse and does not take equity below the floor.
+        if not self.reserve_depleted:
+            return False
+        # Recovery is defined by actual downside, not inventory direction:
+        # even a larger position can improve both equity measures at a good price.
         return reserved >= self.reserved_equity and equity >= min(self.equity, self.floor)
 
     def bid_admissible(self, price: Number, size: Number) -> bool:
@@ -258,7 +269,7 @@ class FundedCredalRiskBudget:
 
     def quote_admissible(self, quote: Quote) -> bool:
         """Each side admissible on its own; by concavity (Lemma 5.2(3)) both may then fill."""
-        return self.bid_admissible(quote.bid, quote.bid_size) and self.ask_admissible(
+        return quote.bid <= quote.ask and self.bid_admissible(quote.bid, quote.bid_size) and self.ask_admissible(
             quote.ask, quote.ask_size
         )
 
@@ -274,12 +285,14 @@ class FundedCredalRiskBudget:
         funded = _sup_superlevel(reserved, slopes[0], cover, slopes[1], self.floor)
         if funded is None:
             return None
-        not_worse = _sup_superlevel(reserved, slopes[0], cover, slopes[1], reserved)
-        above = _sup_superlevel(equity, slopes[2], cover, slopes[3], min(equity, self.floor))
-        if not_worse is None and above is None:
-            return None
-        repair = min(x for x in (not_worse, above) if x is not None)
-        return repair if funded is False else max(funded, repair)
+        if self.reserve_depleted:
+            not_worse = _sup_superlevel(reserved, slopes[0], cover, slopes[1], reserved)
+            above = _sup_superlevel(equity, slopes[2], cover, slopes[3], min(equity, self.floor))
+            if not_worse is None and above is None:
+                return None
+            repair = min(value for value in (not_worse, above) if value is not None)
+            return repair if funded is False else max(repair, funded)
+        return Fraction(0) if funded is False else funded
 
     def max_bid_size(self, price: Number) -> Fraction | None:
         """Largest admissible bid size at ``price``; ``None`` if every size is admissible."""
@@ -290,30 +303,71 @@ class FundedCredalRiskBudget:
         p = as_fraction(price)
         return Fraction(0) if p < self.adv_band.hi else self._max_size(p, False)
 
-    def quote(self, best_bid: Number, best_ask: Number, size: Number, tick: Number) -> Quote:
-        """The most aggressive admissible quote of ``size`` per side, no better than the touch.
+    def max_admissible_bid_price(self, size: Number) -> Fraction:
+        """Exact bid ceiling for a fixed size, including a fill that restores funding."""
+        s = as_fraction(size)
+        if s <= 0:
+            raise ValueError("size must be positive")
+        new_inventory = self.inventory + s
+        wide = self.sym_band.widened(self.delta_shock)
+        mark = self.cash + _equity(Fraction(0), new_inventory, wide)
+        bound = (mark - self.floor) / s
+        if self.reserve_depleted:
+            repair = (mark - self.reserved_equity) / s
+            actual = (self.cash + _equity(Fraction(0), new_inventory, self.sym_band)
+                      - min(self.equity, self.floor)) / s
+            bound = max(bound, min(repair, actual))
+        return min(bound, self.adv_band.lo)
 
-        Each side starts at the touch, capped by the adversarial clamp, and
-        steps away one tick at a time until ``size`` is funded.
+    def min_admissible_ask_price(self, size: Number) -> Fraction:
+        """Exact ask floor for a fixed size, including a fill that restores funding."""
+        s = as_fraction(size)
+        if s <= 0:
+            raise ValueError("size must be positive")
+        new_inventory = self.inventory - s
+        wide = self.sym_band.widened(self.delta_shock)
+        mark = self.cash + _equity(Fraction(0), new_inventory, wide)
+        bound = (self.floor - mark) / s
+        if self.reserve_depleted:
+            repair = (self.reserved_equity - mark) / s
+            actual = (min(self.equity, self.floor) - self.cash
+                      - _equity(Fraction(0), new_inventory, self.sym_band)) / s
+            bound = min(bound, max(repair, actual))
+        return max(bound, self.adv_band.hi)
+
+    def quote(
+        self, best_bid: Number, best_ask: Number, size: Number, tick: Number,
+        *, fixed_size: bool = False,
+    ) -> Quote:
+        """Choose a funded quote using a fixed amount of rational arithmetic.
+
+        The default policy posts the largest funded size up to ``size`` at
+        the touch, subject to the adversarial price limit.  If no positive
+        size is funded there, it computes the price for the requested size.
+        ``fixed_size=True`` always computes that price.  This is a specified
+        execution policy, not a claim that touch-first quoting maximizes P&L.
         """
         bb, ba, s, step = (as_fraction(v) for v in (best_bid, best_ask, size, tick))
         if step <= 0 or s <= 0:
             raise ValueError("tick and size must be positive")
+        if bb > ba:
+            raise ValueError("best_bid must not exceed best_ask")
         bid = min(bb, self.adv_band.lo)
         bid = step * math.floor(bid / step)
         ask = max(ba, self.adv_band.hi)
         ask = step * math.ceil(ask / step)
-        wide = self.sym_band.widened(self.delta_shock)
-        while not self.bid_admissible(bid, s) and bid > wide.lo - step:
-            bid -= step
-        while not self.ask_admissible(ask, s) and ask < wide.hi + step:
-            ask += step
-        return Quote(
-            bid,
-            s if self.bid_admissible(bid, s) else Fraction(0),
-            ask,
-            s if self.ask_admissible(ask, s) else Fraction(0),
-        )
+        bid_max, ask_max = self.max_bid_size(bid), self.max_ask_size(ask)
+        bid_size = s if bid_max is None else min(s, bid_max)
+        ask_size = s if ask_max is None else min(s, ask_max)
+        if fixed_size or bid_size == 0:
+            bound = self.max_admissible_bid_price(s)
+            bid_size = s
+            bid = step * math.floor(min(bid, bound) / step)
+        if fixed_size or ask_size == 0:
+            bound = self.min_admissible_ask_price(s)
+            ask_size = s
+            ask = step * math.ceil(max(ask, bound) / step)
+        return Quote(bid, bid_size, ask, ask_size)
 
     # -- fills ---------------------------------------------------------------
 
@@ -361,7 +415,7 @@ class FundedCredalRiskBudget:
             kind = CredalUpdateKind.SHOCK_BEYOND_RESERVE
         self.sym_band, self.adv_band = sym_band, adv_band
         receipt = CredalUpdateReceipt(kind, shift, before, self.equity, self.floor)
-        if not receipt.floor_held and before >= self.floor:
+        if not receipt.floor_held and receipt.equity_after < before:
             raise EquityFloorBreach(receipt)
         return receipt
 
@@ -384,16 +438,18 @@ Outcome = object  # INFORMED, UNINFORMED or a QueueState
 
 
 class QueueKernel(Protocol):
-    """One-step law of a resting order.
+    """One discrete decision-step law of a unit resting order.
 
     ``transitions(t, queue_ahead, depth)`` lists ``(outcome, probability)``
     with exact probabilities summing to one.  An outcome is ``INFORMED`` (the
     order is filled by informed flow), ``UNINFORMED`` (filled by uninformed
     flow) or the next ``(queue_ahead, depth)``.
+
+    ``physical_depth_cap`` belongs to the physical model, not a DP table.
+    All transient states satisfy ``0 <= Q < L <= physical_depth_cap``.
     """
 
-    max_queue: int
-    max_depth: int
+    physical_depth_cap: int
 
     def transitions(self, t: int, queue_ahead: int, depth: int) -> Sequence[tuple[Outcome, Fraction]]: ...
 
@@ -478,10 +534,12 @@ def _law(kernel: QueueKernel, t: int, queue_ahead: int, depth: int) -> dict[Outc
         p = as_fraction(probability)
         if p < 0:
             raise ValueError("negative transition probability")
+        if p == 0:
+            continue
         if outcome is not INFORMED and outcome is not UNINFORMED:
             q, l = outcome  # type: ignore[misc]
-            if not (0 <= q <= kernel.max_queue and 0 <= l <= kernel.max_depth):
-                raise ValueError(f"transition leaves the state grid: {outcome}")
+            if not (type(q) is int and type(l) is int and 0 <= q < l <= kernel.physical_depth_cap):
+                raise ValueError(f"transition is outside the physical FIFO domain: {outcome}")
             outcome = (q, l)
         if p > 0:
             law[outcome] = law.get(outcome, Fraction(0)) + p
@@ -496,8 +554,8 @@ def _step_laws(kernel: QueueKernel, horizon: int) -> list[dict[QueueState, dict[
     for t in range(horizon):
         laws = {
             (q, l): _law(kernel, t, q, l)
-            for q in range(kernel.max_queue + 1)
-            for l in range(kernel.max_depth + 1)
+            for l in range(1, kernel.physical_depth_cap + 1)
+            for q in range(l)
         }
         steps.append(steps[-1] if steps and steps[-1] == laws else laws)
     return steps
@@ -528,83 +586,111 @@ def _verify_step_laws(steps: list[dict[QueueState, dict[Outcome, Fraction]]]) ->
 
 
 @dataclass(frozen=True, slots=True)
-class MonotoneQueueKernel:
-    """A queue-reactive kernel that satisfies Assumption 5.5 by construction.
+class PhysicalQueueKernel:
+    """Uniformized FIFO law on an explicitly capacity-limited physical level.
 
-    Per step, from ``(Q, L)``: an informed sweep fills the order with
-    probability ``sweep[L]``; an uninformed market order takes the front of
-    the queue (filling the order when ``Q = 0``); an order ahead cancels; depth
-    behind cancels; depth joins behind; otherwise nothing happens.  ``sweep``
-    must be non-increasing in ``L``: a thinner level is swept more readily.
+    ``physical_depth_cap`` is a model assumption: arrivals at that capacity
+    are blocked.  It is never inferred from a cache size.  ``market_order``,
+    ``cancel_per_lot``, ``join`` and ``sweep[L]`` are rates; division by the
+    fixed ``uniformization_rate`` gives one-step probabilities.  A policy's
+    horizon counts these discrete steps, not elapsed wall-clock time.
+
+    Independent per-lot cancellation gives rates ``Q * cancel_per_lot``
+    ahead and ``(L - Q - 1) * cancel_per_lot`` behind.  Sweep rates must be
+    non-increasing in depth.  Together with the uniformization bound, these
+    rules imply stochastic monotonicity in queue quality.
     """
 
-    max_queue: int
-    max_depth: int
+    physical_depth_cap: int
     market_order: Fraction
-    cancel_ahead: Fraction
-    cancel_behind: Fraction
+    cancel_per_lot: Fraction
     join: Fraction
     sweep: tuple[Fraction, ...]
+    uniformization_rate: Fraction
 
     def __init__(
         self,
-        max_queue: int,
-        max_depth: int,
+        physical_depth_cap: int,
         market_order: Number,
-        cancel_ahead: Number,
-        cancel_behind: Number,
+        cancel_per_lot: Number,
         join: Number,
         sweep: Sequence[Number],
+        uniformization_rate: Number = 1,
     ) -> None:
-        rates = [as_fraction(v) for v in (market_order, cancel_ahead, cancel_behind, join)]
+        if type(physical_depth_cap) is not int or physical_depth_cap < 1:
+            raise ValueError("physical_depth_cap must be a positive integer")
+        market, cancel, replenish, rate = (
+            as_fraction(v) for v in (market_order, cancel_per_lot, join, uniformization_rate)
+        )
         hazards = tuple(as_fraction(v) for v in sweep)
-        if len(hazards) != max_depth + 1:
-            raise ValueError("sweep needs one hazard per depth 0..max_depth")
-        if any(v < 0 for v in rates) or any(v < 0 for v in hazards):
-            raise ValueError("probabilities must be non-negative")
-        if any(a < b for a, b in zip(hazards, hazards[1:])):
-            raise KernelMonotonicityError("sweep hazard must be non-increasing in depth")
-        if sum(rates, Fraction(0)) + max(hazards) > 1:
-            raise ValueError("event probabilities exceed one")
-        object.__setattr__(self, "max_queue", max_queue)
-        object.__setattr__(self, "max_depth", max_depth)
-        object.__setattr__(self, "market_order", rates[0])
-        object.__setattr__(self, "cancel_ahead", rates[1])
-        object.__setattr__(self, "cancel_behind", rates[2])
-        object.__setattr__(self, "join", rates[3])
+        if len(hazards) != physical_depth_cap + 1:
+            raise ValueError("sweep needs one rate per depth 0..physical_depth_cap; depth 0 is unused")
+        if rate <= 0 or min(market, cancel, replenish, *hazards) < 0:
+            raise ValueError("event rates must be non-negative and uniformization_rate positive")
+        if any(a < b for a, b in zip(hazards[1:], hazards[2:])):
+            raise KernelMonotonicityError("sweep rate must be non-increasing in physical depth")
+        if market + (physical_depth_cap - 1) * cancel + replenish + hazards[1] > rate:
+            raise ValueError("uniformization_rate is smaller than the maximum physical exit rate")
+        object.__setattr__(self, "physical_depth_cap", physical_depth_cap)
+        object.__setattr__(self, "market_order", market)
+        object.__setattr__(self, "cancel_per_lot", cancel)
+        object.__setattr__(self, "join", replenish)
         object.__setattr__(self, "sweep", hazards)
+        object.__setattr__(self, "uniformization_rate", rate)
+
+    @property
+    def max_depth(self) -> int:
+        """Physical capacity; this compatibility property does not size a cache."""
+        return self.physical_depth_cap
+
+    @property
+    def max_queue(self) -> int:
+        return self.physical_depth_cap - 1
+
+    def validate_state(self, queue_ahead: int, depth: int) -> None:
+        if not (type(queue_ahead) is int and type(depth) is int
+                and 0 <= queue_ahead < depth <= self.physical_depth_cap):
+            raise ValueError("FIFO state must satisfy 0 <= Q < L <= physical_depth_cap")
 
     def transitions(self, t: int, queue_ahead: int, depth: int) -> list[tuple[Outcome, Fraction]]:
+        self.validate_state(queue_ahead, depth)
         q, l = queue_ahead, depth
-        thinner, deeper = max(l - 1, 0), min(l + 1, self.max_depth)
-        hazard = self.sweep[l]
-        stay = 1 - hazard - self.market_order - self.cancel_ahead - self.cancel_behind - self.join
-        return [
-            (INFORMED, hazard),
-            (UNINFORMED if q == 0 else (q - 1, thinner), self.market_order),
-            ((q - 1, thinner) if q > 0 else (q, l), self.cancel_ahead),
-            ((q, thinner), self.cancel_behind),
-            ((q, deeper), self.join),
-            ((q, l), stay),
+        ahead = q * self.cancel_per_lot
+        behind = (l - q - 1) * self.cancel_per_lot
+        rate = self.uniformization_rate
+        raw = [
+            (INFORMED, self.sweep[l]),
+            (UNINFORMED if q == 0 else (q - 1, l - 1), self.market_order),
+            ((q - 1, l - 1), ahead),
+            ((q, l - 1), behind),
+            ((q, l + 1) if l < self.physical_depth_cap else (q, l), self.join),
+            ((q, l), rate - self.sweep[l] - self.market_order - ahead - behind - self.join),
         ]
+        law: dict[Outcome, Fraction] = {}
+        for outcome, weight in raw:
+            if weight > 0:
+                law[outcome] = law.get(outcome, Fraction(0)) + weight / rate
+        return list(law.items())
+
+
+# The old name remains importable, but construction now requires the physical
+# model parameters above.  Independent ahead/behind rates are not the same law.
+MonotoneQueueKernel = PhysicalQueueKernel
 
 
 class QueueCancelPolicy:
-    """Optimal cancel-or-hold policy for a resting order (Prop. 5.6).
+    """Exact finite-step optimal stopping, computed over reachable FIFO states.
 
-    State ``(q, Q, L, t)``: our inventory ``q``, volume ahead ``Q``, resting
-    depth ``L`` and step ``t``.  The inventory enters through the terminal
-    payoffs: ``payoffs[q] = (gain if filled by uninformed flow, loss if filled
-    by informed flow)``.  For each ``q`` the excess value is
+    A hold earns ``gain`` on an uninformed fill, loses ``loss`` on an informed
+    fill, and otherwise continues.  Cancellation and unfilled expiry earn
+    zero.  Thus ``V_t = max(0, expected hold payoff)``.  The selected action
+    maximizes this model's expected net payoff, including good fills forfeited
+    by cancellation; an always-cancel policy is not an acceptable substitute.
 
-        V_T = 0,   V_t(x) = max(0, K(uninf|x) gain - K(inf|x) loss + sum_x' K(x'|x) V_{t+1}(x'))
-
-    and the order is cancelled where ``V_t = 0``.  Values are kept as integers
-    over a common denominator, so the comparison with zero is exact.
-
-    Construction verifies Assumption 5.5 on the kernel and then checks the
-    computed cancel region directly: it is the set ``Q > Q*(L, t)`` with
-    ``Q*`` non-decreasing in ``L``.
+    ``horizon`` counts discrete transitions of the supplied fixed kernel.
+    It is not a wall-clock deadline.  ``cache_depth`` only chooses optional
+    eager work; any valid physical state is solved on demand using precisely
+    the same rates, capacity and horizon.  No state is clamped into the cache.
     """
 
     def __init__(
@@ -612,93 +698,104 @@ class QueueCancelPolicy:
         kernel: QueueKernel,
         horizon: int,
         payoffs: Mapping[int, tuple[Number, Number]],
+        *,
+        cache_depth: int = 0,
     ) -> None:
-        if horizon < 1:
-            raise ValueError("horizon must be at least one step")
+        if type(horizon) is not int or horizon < 1:
+            raise ValueError("horizon must be a positive number of discrete transitions")
+        if type(cache_depth) is not int or cache_depth < 0:
+            raise ValueError("cache_depth must be a non-negative integer")
         self.kernel = kernel
         self.horizon = horizon
-        self.max_queue = kernel.max_queue
-        self.max_depth = kernel.max_depth
-        laws = _step_laws(kernel, horizon)
-        _verify_step_laws(laws)
+        self.max_depth = kernel.physical_depth_cap
+        self.max_queue = self.max_depth - 1
+        self._payoffs = {q: (as_fraction(gain), as_fraction(loss))
+                         for q, (gain, loss) in payoffs.items()}
+        if any(gain <= 0 or loss < 0 for gain, loss in self._payoffs.values()):
+            raise ValueError("need gain > 0 and loss >= 0")
+        self._values: dict[int, dict[tuple[int, int, int], Fraction]] = {
+            inventory: {} for inventory in self._payoffs
+        }
+        self._laws: dict[tuple[int, int, int], dict[Outcome, Fraction]] = {}
+        # PhysicalQueueKernel has a constructive coupling proof.  Other
+        # kernels must establish the threshold premise over their own domain.
+        if type(kernel) is not PhysicalQueueKernel:
+            verify_monotone_kernel(kernel, horizon)
+        for inventory in self._payoffs:
+            for depth in range(1, min(cache_depth, self.max_depth) + 1):
+                for ahead in range(depth):
+                    self.value(inventory, 0, ahead, depth)
 
-        states = [(q, l) for q in range(self.max_queue + 1) for l in range(self.max_depth + 1)]
-        scale = 1
-        for step in laws:
-            for law in step.values():
-                for p in law.values():
-                    scale = math.lcm(scale, p.denominator)
-        self._scale = scale
-        integer_laws = [
-            {x: [(o, int(p * scale)) for o, p in law.items()] for x, law in step.items()} for step in laws
-        ]
-
-        self._payoffs: dict[int, tuple[Fraction, Fraction]] = {}
-        self._payoff_denominator: dict[int, int] = {}
-        self._values: dict[int, list[dict[QueueState, int]]] = {}
-        self._threshold: dict[int, list[list[int]]] = {}
-        for inventory, (gain, loss) in payoffs.items():
-            gain_f, loss_f = as_fraction(gain), as_fraction(loss)
-            if gain_f <= 0 or loss_f < 0:
-                raise ValueError("need gain > 0 and loss >= 0")
-            denominator = math.lcm(gain_f.denominator, loss_f.denominator)
-            gain_i, loss_i = int(gain_f * denominator), int(loss_f * denominator)
-            # values[t][x] * (denominator * scale ** (horizon - t)) is an integer
-            values: list[dict[QueueState, int]] = [dict() for _ in range(horizon + 1)]
-            values[horizon] = {x: 0 for x in states}
-            power = 1
-            for t in range(horizon - 1, -1, -1):
-                following = values[t + 1]
-                for x in states:
-                    hold = 0
-                    for outcome, weight in integer_laws[t][x]:
-                        if outcome is UNINFORMED:
-                            hold += weight * gain_i * power
-                        elif outcome is INFORMED:
-                            hold -= weight * loss_i * power
-                        else:
-                            hold += weight * following[outcome]
-                    values[t][x] = hold if hold > 0 else 0
-                power *= scale
-            self._payoffs[inventory] = (gain_f, loss_f)
-            self._payoff_denominator[inventory] = denominator
-            self._values[inventory] = values
-            self._threshold[inventory] = self._extract_threshold(values)
-
-    def _extract_threshold(self, values: list[dict[QueueState, int]]) -> list[list[int]]:
-        table = []
-        for t in range(self.horizon):
-            row = []
-            for l in range(self.max_depth + 1):
-                holding = [q for q in range(self.max_queue + 1) if values[t][(q, l)] > 0]
-                threshold = max(holding, default=-1)
-                if holding != list(range(threshold + 1)):
-                    raise KernelMonotonicityError(f"hold region at t={t}, L={l} is not an interval from 0")
-                row.append(threshold)
-            if any(a > b for a, b in zip(row, row[1:])):
-                raise KernelMonotonicityError(f"cancel threshold at t={t} decreases in depth")
-            for (q, l), value in values[t].items():
-                for worse in ((q + 1, l), (q, l - 1)):
-                    if worse in values[t] and values[t][worse] > value:
-                        raise KernelMonotonicityError(f"value at t={t} is not monotone at {(q, l)}")
-            table.append(row)
-        return table
+    def _validate(self, inventory: int, t: int, queue_ahead: int, depth: int) -> None:
+        if inventory not in self._payoffs:
+            raise KeyError(f"no payoff model for inventory {inventory}")
+        if type(t) is not int or not 0 <= t <= self.horizon:
+            raise ValueError("t must lie between 0 and the discrete horizon")
+        if not (type(queue_ahead) is int and type(depth) is int
+                and 0 <= queue_ahead < depth <= self.max_depth):
+            raise ValueError("FIFO state is outside the stated physical model")
 
     def value(self, inventory: int, t: int, queue_ahead: int, depth: int) -> Fraction:
-        """``V_t(Q, L)`` at inventory ``q`` as an exact rational."""
-        if t == self.horizon:
-            return Fraction(0)
-        denominator = self._payoff_denominator[inventory] * self._scale ** (self.horizon - t)
-        return Fraction(self._values[inventory][t][(queue_ahead, depth)], denominator)
+        """Exact optimal expected net payoff; cache coverage never changes it."""
+        self._validate(inventory, t, queue_ahead, depth)
+        cache = self._values[inventory]
+        start = (t, queue_ahead, depth)
+        gain, loss = self._payoffs[inventory]
+        stack = [(start, False)]
+        while stack:
+            state, ready = stack.pop()
+            if state in cache:
+                continue
+            step, q, l = state
+            # The reachability shortcut uses the proved unit-advance law,
+            # not a numerical depth boundary.  Generic kernels do not inherit it.
+            if step == self.horizon or (
+                type(self.kernel) is PhysicalQueueKernel and q >= self.horizon - step
+            ):
+                cache[state] = Fraction(0)
+                continue
+            law = self._laws.get(state)
+            if law is None:
+                law = _law(self.kernel, step, q, l)
+                self._laws[state] = law
+            if not ready:
+                stack.append((state, True))
+                for outcome in law:
+                    if outcome is not INFORMED and outcome is not UNINFORMED:
+                        child = (step + 1, outcome[0], outcome[1])
+                        if child not in cache:
+                            stack.append((child, False))
+                continue
+            hold = Fraction(0)
+            for outcome, probability in law.items():
+                if outcome is UNINFORMED:
+                    hold += probability * gain
+                elif outcome is INFORMED:
+                    hold -= probability * loss
+                else:
+                    hold += probability * cache[(step + 1, outcome[0], outcome[1])]
+            cache[state] = max(Fraction(0), hold)
+        return cache[start]
 
     def threshold(self, inventory: int, t: int, depth: int) -> int:
-        """``Q*(L, t)``: hold iff ``Q <= Q*``; ``-1`` means cancel at every queue position."""
-        if t >= self.horizon:
+        """Largest queue position worth retaining; ``-1`` means cancel all."""
+        self._validate(inventory, t, 0, depth)
+        if t == self.horizon:
             return -1
-        return self._threshold[inventory][t][min(depth, self.max_depth)]
+        lo, hi = -1, depth - 1
+        if type(self.kernel) is PhysicalQueueKernel:
+            hi = min(hi, self.horizon - t - 1)
+        while lo < hi:
+            middle = (lo + hi + 1) // 2
+            if self.value(inventory, t, middle, depth) > 0:
+                lo = middle
+            else:
+                hi = middle - 1
+        return lo
 
     def should_cancel(self, inventory: int, queue_ahead: int, depth: int, t: int) -> bool:
-        return queue_ahead > self.threshold(inventory, t, depth)
+        """Choose cancellation exactly when its value zero is optimal."""
+        return self.value(inventory, t, queue_ahead, depth) == 0
 
 
 # --------------------------------------------------------------------------- #
@@ -713,44 +810,65 @@ def _log_add_exp(x: float, y: float) -> float:
     return hi + math.log1p(math.exp(lo - hi))
 
 
+def _scaled_fraction(value: Fraction) -> tuple[float, int]:
+    """A bounded binary64 mantissa and unbounded exponent for a positive rational."""
+    if value == 0:
+        return 0.0, 0
+    exponent = value.numerator.bit_length() - value.denominator.bit_length()
+    scaled = value / (1 << exponent) if exponent >= 0 else value * (1 << -exponent)
+    mantissa, shift = math.frexp(float(scaled))
+    return mantissa, exponent + shift
+
+
 class FundedESR:
-    """State ``(R, S)`` of one funded Shiryaev-Roberts e-process with unit stakes.
+    """One funded Shiryaev-Roberts stream with predictable nonnegative stakes.
 
-    ``settled(e)`` maps ``(R, S)`` to ``((R + 1) e, S + 1)``.  ``called_off()``
-    leaves ``(R, S)`` exactly as it was: a refunded ticket is not a settled
-    ticket with ``e = 1``, which would add one to ``R``.
+    ``settled(e, stake=w)`` updates ``R <- (R+w)e`` and ``S <- S+w``.
+    A refunded ticket leaves both unchanged.  Under the common history,
+    ``E[I(e-1) | F_previous] <= 0`` and predictable stakes imply that ``R-S``
+    is a supermartingale in the mathematical process.
 
-    ``R`` is carried as ``mantissa * 2**exponent`` with an unbounded integer
-    exponent, so it can neither underflow nor overflow.  Wherever the value
-    fits a double, each step is the IEEE result of ``(R + 1.0) * e``.  The
-    ``+ 1`` means ``R`` after a settled ticket is at least ``e``, so a long
-    stationary stretch leaves no deficit to work off (Thm. 6.2(3)).
+    Stake accounting is exact rational arithmetic.  ``R`` uses a binary64
+    mantissa with an unbounded exponent for numerical stability, not an exact
+    rational representation of every accumulated statistical value.  The
+    representation avoids underflow after long stationary runs and overflow
+    on growth; it does not replace the conditional null-model assumption.
     """
 
-    __slots__ = ("_mantissa", "_exponent", "_settled", "_called_off")
+    __slots__ = ("_mantissa", "_exponent", "_stake", "_settled", "_called_off")
 
     def __init__(self) -> None:
         self._mantissa = 0.0
         self._exponent = 0
+        self._stake = Fraction(0)
         self._settled = 0
         self._called_off = 0
 
-    def settled(self, e: float) -> None:
+    def settled(self, e: float, stake: Number = 1) -> None:
         e = float(e)
+        w = as_fraction(stake)
         if not (0.0 <= e < math.inf):
             raise ValueError(f"an e-value must be finite and non-negative, got {e!r}")
+        if w < 0:
+            raise ValueError("funded stake must be non-negative")
         if e == 0.0:
             self._mantissa, self._exponent = 0.0, 0
         else:
-            if self._exponent > 1000:
-                # R >= 2**999: adding one does not change a double of that size.
+            wm, we = _scaled_fraction(w)
+            if self._mantissa == 0.0:
+                mantissa, exponent = wm, we
+            elif wm == 0.0:
                 mantissa, exponent = self._mantissa, self._exponent
             else:
-                # Below the double range ldexp rounds toward zero, and R + 1.0 is 1.0 either way.
-                mantissa, exponent = math.frexp(math.ldexp(self._mantissa, self._exponent) + 1.0)
-            e_mantissa, e_exponent = math.frexp(e)
-            self._mantissa, shift = math.frexp(mantissa * e_mantissa)
-            self._exponent = exponent + e_exponent + shift
+                exponent = max(self._exponent, we)
+                combined = (math.ldexp(self._mantissa, self._exponent - exponent)
+                            + math.ldexp(wm, we - exponent))
+                mantissa, shift = math.frexp(combined)
+                exponent += shift
+            em, ee = math.frexp(e)
+            self._mantissa, shift = math.frexp(mantissa * em)
+            self._exponent = exponent + ee + shift
+        self._stake += w
         self._settled += 1
 
     def called_off(self) -> None:
@@ -764,16 +882,16 @@ class FundedESR:
 
     @property
     def R(self) -> float:
-        """``R`` as a double; ``math.inf`` if it exceeds the double range."""
+        """Statistic as a double; infinity only when its exponent exceeds that format."""
         try:
             return math.ldexp(self._mantissa, self._exponent)
         except OverflowError:
             return math.inf
 
     @property
-    def S(self) -> int:
-        """Settled unit stakes."""
-        return self._settled
+    def S(self) -> Fraction:
+        """Exact total settled stake, rather than number of settlement callbacks."""
+        return self._stake
 
     @property
     def tickets_called_off(self) -> int:
@@ -790,11 +908,12 @@ class DualESRMonitor:
     """Queue-toxicity and semantic-calibration E-SR channels with one alarm.
 
     Each channel is a ``FundedESR``.  The monitor's ``R`` is the sum of the
-    channel statistics, its ``S`` the total number of settled tickets, and the
+    channel statistics, its ``S`` the exact total settled stake, and the
     alarm fires, and stays fired, once ``R >= threshold``.  If every settled
-    e-value has conditional expectation at most one under the null, ``R - S``
-    is a supermartingale and the expected number of settled tickets before a
-    false alarm is at least ``threshold`` (Thm. 6.2(2)).
+    e-value obeys the refund condition conditional on the common filtration,
+    ``R - S`` is a supermartingale.  The expected total stake at alarm is at
+    least ``threshold * P(alarm ever)``.  This does not assert a detection
+    delay or elapsed-time false-alarm rate.
 
     Channels are summed rather than multiplied into one statistic so that a
     quiet channel cannot dilute evidence in another.  For the same reason
@@ -803,18 +922,21 @@ class DualESRMonitor:
     """
 
     def __init__(self, threshold: float) -> None:
-        if not threshold > 0:
-            raise ValueError("alarm threshold A must be positive")
+        if not math.isfinite(threshold) or not threshold > 0:
+            raise ValueError("alarm threshold A must be finite and positive")
         self.threshold = float(threshold)
         self._channels = {channel: FundedESR() for channel in Channel}
-        self._alarm_stake: int | None = None
+        self._alarm_stake: Fraction | None = None
 
     def channel(self, channel: Channel) -> FundedESR:
         return self._channels[channel]
 
-    def settled(self, e: float, channel: Channel = Channel.TOXICITY) -> bool:
+    def settled(self, e: float, channel: Channel = Channel.TOXICITY, stake: Number = 1) -> bool:
         """Settle one ticket with e-value ``e``; returns whether the alarm is on."""
-        self._channels[channel].settled(e)
+        self._channels[channel].settled(e, stake)
+        return self._record_alarm()
+
+    def _record_alarm(self) -> bool:
         if self._alarm_stake is None and self.R >= self.threshold:
             self._alarm_stake = self.S
         return self.alarmed
@@ -836,37 +958,339 @@ class DualESRMonitor:
         return sum(process.R for process in self._channels.values())
 
     @property
-    def S(self) -> int:
-        return sum(process.S for process in self._channels.values())
+    def S(self) -> Fraction:
+        return sum((process.S for process in self._channels.values()), Fraction(0))
 
     @property
     def alarmed(self) -> bool:
         return self._alarm_stake is not None
 
     @property
-    def alarm_stake(self) -> int | None:
+    def alarm_stake(self) -> Fraction | None:
         """``S`` at the moment the alarm fired."""
         return self._alarm_stake
 
     def observe_depletion(
-        self, depth_before: float, depth_after: float, null_mean: float, bet: float
+        self, depth_before: float, depth_after: float, null_mean: float, bet: float,
+        stake: Number = 1,
     ) -> bool:
         """Settle a toxicity ticket on one book tick at our level."""
         score = depletion_fraction(depth_before, depth_after)
-        return self.settled(betting_e_value(score, null_mean, bet), Channel.TOXICITY)
+        return self.settled(betting_e_value(score, null_mean, bet), Channel.TOXICITY, stake)
 
     def observe_resolution(
-        self, outcome: float, band_lo: float, band_hi: float, bet_above: float, bet_below: float
+        self, outcome: float, band_lo: float, band_hi: float, bet_above: float, bet_below: float,
+        stake: Number = 1,
     ) -> bool:
-        """Settle one ticket per calibration channel on a realized outcome in ``[0, 1]``."""
+        """Settle one resolution, routing stake only to directions capable of evidence.
+
+        Above-band evidence is active when ``band_hi < 1`` and ``bet_above > 0``;
+        below-band evidence is active when ``band_lo > 0`` and ``bet_below > 0``.
+        When both are active, each receives half the stake; when only one is active,
+        it receives the full stake and the inactive direction's wealth is preserved
+        untouched. When neither is active, no new stake is admitted.
+        Both active channels settle before the aggregate alarm is read.
+        """
         above, below = calibration_e_values(outcome, band_lo, band_hi, bet_above, bet_below)
-        self.settled(above, Channel.SEMANTIC_ABOVE)
-        return self.settled(below, Channel.SEMANTIC_BELOW)
+        total_stake = as_fraction(stake)
+        if total_stake < 0:
+            raise ValueError("funded stake must be non-negative")
+        above_active = band_hi < 1.0 and bet_above > 0.0
+        below_active = band_lo > 0.0 and bet_below > 0.0
+        if above_active and below_active:
+            half = total_stake / 2
+            self._channels[Channel.SEMANTIC_ABOVE].settled(above, half)
+            self._channels[Channel.SEMANTIC_BELOW].settled(below, half)
+        elif above_active:
+            self._channels[Channel.SEMANTIC_ABOVE].settled(above, total_stake)
+        elif below_active:
+            self._channels[Channel.SEMANTIC_BELOW].settled(below, total_stake)
+        return self._record_alarm()
 
     def void_resolution(self) -> bool:
         """The contract was voided before resolving: both calibration tickets are called off."""
         self.called_off(Channel.SEMANTIC_ABOVE)
         return self.called_off(Channel.SEMANTIC_BELOW)
+
+
+# --------------------------------------------------------------------------- #
+# Opening-time funding escrow ledger for overlapping asynchronous tickets
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True, slots=True)
+class _ScaledReal:
+    """Non-negative number represented as ``mantissa * 2**exponent`` (zero underflow/overflow)."""
+
+    mantissa: float
+    exponent: int
+
+    @classmethod
+    def zero(cls) -> "_ScaledReal":
+        return cls(0.0, 0)
+
+    @classmethod
+    def from_fraction(cls, value: Fraction) -> "_ScaledReal":
+        if value < 0:
+            raise ValueError("wealth cannot be negative")
+        if value == 0:
+            return cls.zero()
+        m, e = _scaled_fraction(value)
+        return cls(m, e)
+
+    @classmethod
+    def from_float(cls, value: float) -> "_ScaledReal":
+        value = float(value)
+        if not (0.0 <= value < math.inf):
+            raise ValueError(f"factor must be finite and non-negative, got {value!r}")
+        if value == 0.0:
+            return cls.zero()
+        m, e = math.frexp(value)
+        return cls(m, e)
+
+    def add(self, other: "_ScaledReal") -> "_ScaledReal":
+        if self.mantissa == 0.0:
+            return other
+        if other.mantissa == 0.0:
+            return self
+        exp = max(self.exponent, other.exponent)
+        combined = (
+            math.ldexp(self.mantissa, self.exponent - exp)
+            + math.ldexp(other.mantissa, other.exponent - exp)
+        )
+        m, shift = math.frexp(combined)
+        return _ScaledReal(m, exp + shift)
+
+    def mul(self, other: "_ScaledReal") -> "_ScaledReal":
+        if self.mantissa == 0.0 or other.mantissa == 0.0:
+            return _ScaledReal.zero()
+        m, shift = math.frexp(self.mantissa * other.mantissa)
+        return _ScaledReal(m, self.exponent + other.exponent + shift)
+
+    def split(self, fraction: Fraction) -> tuple["_ScaledReal", "_ScaledReal"]:
+        """Split exactly into ``(fraction * self, (1 - fraction) * self)`` without subtraction loss."""
+        if not (0 <= fraction <= 1):
+            raise ValueError("reserve_fraction must lie in [0, 1]")
+        if self.mantissa == 0.0 or fraction == 0:
+            return _ScaledReal.zero(), self
+        if fraction == 1:
+            return self, _ScaledReal.zero()
+        return self.mul(_ScaledReal.from_fraction(fraction)), self.mul(_ScaledReal.from_fraction(1 - fraction))
+
+    def to_float(self) -> float:
+        if self.mantissa == 0.0:
+            return 0.0
+        try:
+            return math.ldexp(self.mantissa, self.exponent)
+        except OverflowError:
+            return math.inf
+
+    def log(self) -> float:
+        if self.mantissa == 0.0:
+            return -math.inf
+        return math.log(self.mantissa) + self.exponent * math.log(2.0)
+
+
+@dataclass(frozen=True, slots=True)
+class OpenTicket:
+    """Immutable opening-time contract for one asynchronous evidence ticket.
+
+    ``reserved`` (``r_k``) left the available pool at opening; ``new_funding``
+    (``w_k``) was admitted into gross funding ``G`` at opening; ``committed``
+    equals ``r_k + w_k``. Terms remain fixed if bands change before settlement.
+    """
+
+    ticket_id: int
+    channel: Channel
+    reserved: float
+    new_funding: Fraction
+    committed: float
+    metadata: object = None
+
+
+class FundedTicketLedger:
+    """Opening-time escrow ledger for overlapping, correlated, refundable tickets.
+
+    Each ticket opened under ``F_{open, k}`` reserves ``r_k`` from already
+    available settled wealth and admits new funding ``w_k >= 0``, committing
+    ``c_k = r_k + w_k``. Reserved wealth leaves the available pool immediately,
+    so simultaneously open tickets divide pre-batch wealth additively and can
+    never compound capital earned by another ticket after their own opening.
+
+    Accounting separates:
+    - ``G`` (``gross_funding``): external funding admitted when tickets open
+      (retained after refunds so ``A * P(tau <= T) <= E_P[G_{tau ^ T}]`` holds
+      via the supermartingale ``V_t^P - G_t``).
+    - ``S`` (``settled_stake``): external funding of completed, scored tickets.
+
+    The alarm triggers strictly on ``available_wealth >= threshold``, never on
+    the face value of unresolved pending tickets.
+    """
+
+    def __init__(self, threshold: float) -> None:
+        if not math.isfinite(threshold) or not threshold > 0:
+            raise ValueError("alarm threshold A must be finite and positive")
+        self.threshold = float(threshold)
+        self._available = _ScaledReal.zero()
+        self._gross_funding = Fraction(0)
+        self._settled_stake = Fraction(0)
+        self._next_id = 1
+        self._pending: dict[int, tuple[OpenTicket, _ScaledReal, _ScaledReal]] = {}
+        self._alarm_gross_funding: Fraction | None = None
+        self._settled_count = 0
+        self._refunded_count = 0
+
+    @property
+    def available_wealth(self) -> float:
+        return self._available.to_float()
+
+    @property
+    def log_available_wealth(self) -> float:
+        return self._available.log()
+
+    @property
+    def gross_funding(self) -> Fraction:
+        """``G``: total external funding admitted at ticket opening."""
+        return self._gross_funding
+
+    @property
+    def settled_stake(self) -> Fraction:
+        """``S``: total external funding of completed, scored tickets."""
+        return self._settled_stake
+
+    @property
+    def pending_tickets(self) -> tuple[OpenTicket, ...]:
+        return tuple(item[0] for item in self._pending.values())
+
+    @property
+    def alarmed(self) -> bool:
+        return self._alarm_gross_funding is not None
+
+    @property
+    def alarm_gross_funding(self) -> Fraction | None:
+        """``G`` at the moment ``available_wealth`` first reached ``threshold``."""
+        return self._alarm_gross_funding
+
+    @property
+    def settled_count(self) -> int:
+        return self._settled_count
+
+    @property
+    def refunded_count(self) -> int:
+        return self._refunded_count
+
+    def _record_alarm(self) -> bool:
+        if self._alarm_gross_funding is None and self.available_wealth >= self.threshold:
+            self._alarm_gross_funding = self._gross_funding
+        return self.alarmed
+
+    def open_ticket(
+        self,
+        new_funding: Number = 1,
+        *,
+        reserve_fraction: Number = 1,
+        channel: Channel = Channel.TOXICITY,
+        metadata: object = None,
+    ) -> OpenTicket:
+        """Commit ``r_k`` from available wealth plus ``w_k`` new funding at opening."""
+        w = as_fraction(new_funding)
+        frac = as_fraction(reserve_fraction)
+        if w < 0:
+            raise ValueError("new_funding must be non-negative")
+        if not (0 <= frac <= 1):
+            raise ValueError("reserve_fraction must lie in [0, 1]")
+        reserved_s, remaining_s = self._available.split(frac)
+        committed_s = reserved_s.add(_ScaledReal.from_fraction(w))
+        ticket_id = self._next_id
+        self._next_id += 1
+        self._available = remaining_s
+        self._gross_funding += w
+        ticket = OpenTicket(
+            ticket_id=ticket_id,
+            channel=channel,
+            reserved=reserved_s.to_float(),
+            new_funding=w,
+            committed=committed_s.to_float(),
+            metadata=metadata,
+        )
+        self._pending[ticket_id] = (ticket, reserved_s, committed_s)
+        return ticket
+
+    def open_batch(
+        self,
+        specs: Sequence[tuple[Channel, Number, Number]],
+        *,
+        metadata: Sequence[object] | None = None,
+    ) -> tuple[OpenTicket, ...]:
+        """Open concurrent tickets dividing pre-batch available wealth additively.
+
+        Each entry in ``specs`` is ``(channel, new_funding, reserve_share)``
+        where ``reserve_share >= 0`` and ``sum(reserve_share) <= 1``.
+        """
+        parsed = [(ch, as_fraction(w), as_fraction(sh)) for ch, w, sh in specs]
+        if any(w < 0 or sh < 0 for _, w, sh in parsed):
+            raise ValueError("new_funding and reserve_share must be non-negative")
+        total_share = sum((sh for _, _, sh in parsed), Fraction(0))
+        if total_share > 1:
+            raise ValueError("batch reserve shares cannot exceed 1")
+        if metadata is not None and len(metadata) != len(parsed):
+            raise ValueError("metadata length must match batch size")
+        pool = self._available
+        _, leftover = pool.split(total_share)
+        self._available = leftover
+        tickets: list[OpenTicket] = []
+        for idx, (ch, w, sh) in enumerate(parsed):
+            reserved_s, _ = pool.split(sh)
+            committed_s = reserved_s.add(_ScaledReal.from_fraction(w))
+            ticket_id = self._next_id
+            self._next_id += 1
+            self._gross_funding += w
+            meta = None if metadata is None else metadata[idx]
+            ticket = OpenTicket(
+                ticket_id=ticket_id,
+                channel=ch,
+                reserved=reserved_s.to_float(),
+                new_funding=w,
+                committed=committed_s.to_float(),
+                metadata=meta,
+            )
+            self._pending[ticket_id] = (ticket, reserved_s, committed_s)
+            tickets.append(ticket)
+        return tuple(tickets)
+
+    def settle_ticket(self, ticket_id: int, e: float) -> bool:
+        """Credit ``c_k * e`` to available settled wealth and book ``w_k`` in ``S``."""
+        return self.settle_batch(((ticket_id, e),))
+
+    def settle_batch(self, settlements: Sequence[tuple[int, float]]) -> bool:
+        """Process genuinely simultaneous settlements atomically before checking alarm."""
+        seen: set[int] = set()
+        validated: list[tuple[int, _ScaledReal]] = []
+        for ticket_id, e in settlements:
+            if ticket_id in seen:
+                raise ValueError(f"duplicate ticket_id {ticket_id} in settlement batch")
+            if ticket_id not in self._pending:
+                raise KeyError(f"ticket {ticket_id} is not pending")
+            seen.add(ticket_id)
+            validated.append((ticket_id, _ScaledReal.from_float(e)))
+        for ticket_id, factor in validated:
+            ticket, _, committed_s = self._pending.pop(ticket_id)
+            self._available = self._available.add(committed_s.mul(factor))
+            self._settled_stake += ticket.new_funding
+            self._settled_count += 1
+        return self._record_alarm()
+
+    def refund_ticket(self, ticket_id: int) -> bool:
+        """Return reserved ``r_k`` to available wealth; refund ``w_k`` externally.
+
+        Gross admitted funding ``G`` is retained unchanged; ``S`` does not increase.
+        """
+        if ticket_id not in self._pending:
+            raise KeyError(f"ticket {ticket_id} is not pending")
+        _, reserved_s, _ = self._pending.pop(ticket_id)
+        self._available = self._available.add(reserved_s)
+        self._refunded_count += 1
+        return self._record_alarm()
 
 
 def depletion_fraction(depth_before: float, depth_after: float) -> float:

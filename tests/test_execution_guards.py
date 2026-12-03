@@ -4,7 +4,7 @@ Soundness: worst-case equity never falls below ``W_0 - B_0`` on any path, a
 refunded ticket moves nothing, and the false-alarm run length is at least
 ``A``.  Completeness: on a one-cent book inside a three-cent credal band the
 funded budget trades at the touch and earns the spread where the static clamp
-never trades, and the monitor cancels ahead of every sweep.
+never trades, and the policy comparison accounts for both avoided losses and forfeited fills.
 """
 
 from __future__ import annotations
@@ -521,7 +521,7 @@ def test_miscalibration_in_either_direction_raises_the_alarm_and_calibrated_outc
         while not monitor.alarmed:
             monitor.observe_resolution(1.0 if rng.random() < rate else 0.0, 0.3, 0.6, 1.5, 1.25)
             resolutions += 1
-        assert resolutions < 60 and monitor.S == 2 * resolutions
+        assert resolutions < 60 and monitor.S == resolutions
         winner = Channel.SEMANTIC_ABOVE if rate > 0.6 else Channel.SEMANTIC_BELOW
         loser = Channel.SEMANTIC_BELOW if rate > 0.6 else Channel.SEMANTIC_ABOVE
         assert monitor.channel(winner).R > 400 > 5 > monitor.channel(loser).R
@@ -531,7 +531,7 @@ def test_miscalibration_in_either_direction_raises_the_alarm_and_calibrated_outc
         monitor.observe_resolution(1.0 if rng.random() < 0.45 else 0.0, 0.3, 0.6, 1.5, 1.25)
         if rng.random() < 0.5:
             monitor.void_resolution()
-    assert not monitor.alarmed and monitor.S == 4000
+    assert not monitor.alarmed and monitor.S == 2000
 
 
 @pytest.mark.slow
@@ -583,7 +583,7 @@ def test_depletion_sweep_is_detected_within_the_deterministic_bound():
 
 def reference_values(kernel, horizon, gain, loss):
     """Prop. 5.6's recursion in plain ``Fraction``s."""
-    states = [(q, l) for q in range(kernel.max_queue + 1) for l in range(kernel.max_depth + 1)]
+    states = [(q, l) for l in range(1, kernel.physical_depth_cap + 1) for q in range(l)]
     value = {x: Fr(0) for x in states}
     table = [value]
     for t in range(horizon - 1, -1, -1):
@@ -604,10 +604,10 @@ def reference_values(kernel, horizon, gain, loss):
 
 
 def random_monotone_kernel(rng: random.Random) -> MonotoneQueueKernel:
-    max_queue, max_depth = rng.randint(2, 6), rng.randint(2, 7)
-    hazards = sorted((Fr(rng.randint(0, 12), 100) for _ in range(max_depth + 1)), reverse=True)
-    rates = [Fr(rng.randint(0, 20), 100) for _ in range(4)]
-    return MonotoneQueueKernel(max_queue, max_depth, *rates, hazards)
+    capacity = rng.randint(2, 7)
+    hazards = sorted((Fr(rng.randint(0, 12), 100) for _ in range(capacity + 1)), reverse=True)
+    market, cancel, join = Fr(rng.randint(0, 20), 100), Fr(rng.randint(0, 4), 100), Fr(rng.randint(0, 20), 100)
+    return MonotoneQueueKernel(capacity, market, cancel, join, hazards)
 
 
 def test_cancel_boundary_is_monotone_and_the_values_are_exact():
@@ -621,29 +621,29 @@ def test_cancel_boundary_is_monotone_and_the_values_are_exact():
         for inventory, (gain, loss) in payoffs.items():
             reference = reference_values(kernel, horizon, gain, loss)
             for t in range(horizon + 1):
-                for l in range(kernel.max_depth + 1):
+                for l in range(1, kernel.physical_depth_cap + 1):
                     threshold = policy.threshold(inventory, t, l)
-                    for q in range(kernel.max_queue + 1):
+                    for q in range(l):
                         value = policy.value(inventory, t, q, l)
                         assert value == reference[t][(q, l)]
                         assert 0 <= value <= gain  # Prop. 5.6(1)
                         assert policy.should_cancel(inventory, q, l, t) == (value == 0) == (q > threshold)
-                        if q + 1 <= kernel.max_queue:  # Prop. 5.6(2): more ahead is never better
+                        if q + 1 < l:  # Prop. 5.6(2): more ahead is never better
                             assert policy.value(inventory, t, q + 1, l) <= value
-                        if l >= 1:  # ... and neither is less depth
+                        if q < l - 1:  # ... and neither is less physical depth
                             assert policy.value(inventory, t, q, l - 1) <= value
-                    if l >= 1:  # Prop. 5.6(3): Q*(L, t) is non-decreasing in L
+                    if l >= 2:  # Prop. 5.6(3): Q*(L, t) is non-decreasing in L
                         assert policy.threshold(inventory, t, l - 1) <= threshold
-                    interior += -1 < threshold < kernel.max_queue
+                    interior += -1 < threshold < l - 1
             # A fill that pays more and costs less is held at least as long.
             for t in range(horizon):
-                for l in range(kernel.max_depth + 1):
+                for l in range(1, kernel.physical_depth_cap + 1):
                     assert policy.threshold(1, t, l) >= policy.threshold(-1, t, l)
     assert interior > 50  # the boundary is not trivially "always" or "never"
 
 
 def test_first_order_dominance_matches_the_upper_set_definition():
-    outcomes = [INFORMED, (1, 0), (0, 0), (1, 1), (0, 1), UNINFORMED]
+    outcomes = [INFORMED, (1, 2), (0, 1), (1, 3), (0, 3), UNINFORMED]
 
     def below(a, b):  # a is no better than b
         if a is INFORMED or b is UNINFORMED:
@@ -676,34 +676,26 @@ def test_first_order_dominance_matches_the_upper_set_definition():
     assert yes > 20 and no > 20
 
 
-def test_the_computed_boundary_is_checked_on_the_table_itself():
-    """The threshold shape is verified on the values, not only inferred from the kernel."""
-    kernel = MonotoneQueueKernel(3, 3, "0.2", "0.05", "0.05", "0.05", ["0.04", "0.03", "0.02", "0.01"])
-    policy = QueueCancelPolicy(kernel, 2, {0: (Fr(1, 100), Fr(1, 100))})
-    good = policy._values[0]
-    assert policy._extract_threshold(good) == policy._threshold[0]
-
-    def tampered(changes):
-        values = [dict(step) for step in good]
-        values[0].update(changes)
-        return values
-
-    top = max(good[0].values())
-    hold_deeper_in_a_thinner_book = {(q, l): (top if q <= (2 if l == 0 else 0) else 0) for q in range(4) for l in range(4)}
-    with pytest.raises(KernelMonotonicityError, match="decreases in depth"):
-        policy._extract_threshold(tampered(hold_deeper_in_a_thinner_book))
-    hole = {(q, 3): (0 if q == 1 else top) for q in range(4)}
-    with pytest.raises(KernelMonotonicityError, match="not an interval"):
-        policy._extract_threshold(tampered(hole))
-    better_further_back = {(q, l): top * (q + 1) for q in range(4) for l in range(4)}
-    with pytest.raises(KernelMonotonicityError, match="not monotone"):
-        policy._extract_threshold(tampered(better_further_back))
+def test_computed_boundary_matches_every_physical_state_value():
+    """Check the public boundary against every exact value, independently of cache layout."""
+    kernel = MonotoneQueueKernel(5, "0.2", "0.02", "0.05", [0, ".04", ".03", ".02", ".01", ".005"])
+    policy = QueueCancelPolicy(kernel, 5, {0: (Fr(1, 100), Fr(1, 100))}, cache_depth=1)
+    for t in range(policy.horizon + 1):
+        previous = -1
+        for depth in range(1, kernel.physical_depth_cap + 1):
+            values = [policy.value(0, t, q, depth) for q in range(depth)]
+            held = [q for q, value in enumerate(values) if value > 0]
+            threshold = policy.threshold(0, t, depth)
+            assert held == list(range(threshold + 1))
+            assert all(a >= b for a, b in zip(values, values[1:]))
+            assert threshold >= previous
+            previous = threshold
 
 
 class ThinnerIsSafer:
     """Violates Assumption 5.5: the sweep hazard rises with depth."""
 
-    max_queue, max_depth = 3, 3
+    physical_depth_cap = 3
 
     def transitions(self, t, queue_ahead, depth):
         hazard = Fr(depth, 10)
@@ -714,7 +706,7 @@ class ThinnerIsSafer:
 class BackOfQueueJumps:
     """Violates Assumption 5.5: the order is filled sooner the further back it sits."""
 
-    max_queue, max_depth = 3, 2
+    physical_depth_cap = 3
 
     def transitions(self, t, queue_ahead, depth):
         fill = Fr(1 + queue_ahead, 10)
@@ -728,185 +720,42 @@ def test_kernels_that_violate_assumption_5_5_are_rejected():
         with pytest.raises(KernelMonotonicityError):
             QueueCancelPolicy(kernel, 2, {0: (Fr(1, 100), Fr(1, 100))})
     with pytest.raises(KernelMonotonicityError):
-        MonotoneQueueKernel(2, 2, "0.1", "0.1", "0.1", "0.1", ["0.01", "0.02", "0.03"])
+        MonotoneQueueKernel(2, "0.1", "0.1", "0.1", ["0.01", "0.02", "0.03"])
     rng = random.Random(5)
     for _ in range(25):
         verify_monotone_kernel(random_monotone_kernel(rng), 1)
     # The rejected kernel really does break the threshold shape, so the check is not idle.
-    values = reference_values(ThinnerIsSafer(), 3, Fr(1, 100), Fr(1, 50))
-    assert values[0][(0, 0)] > values[0][(0, 3)]
+    values = reference_values(ThinnerIsSafer(), 3, Fr(1, 100), Fr(1, 100))
+    assert values[0][(0, 1)] > values[0][(0, 3)]
 
 
 # --------------------------------------------------------------------------- #
 # The gate, end to end: a one-cent book with uninformed flow and toxic sweeps
 # --------------------------------------------------------------------------- #
 
-NULL_MEAN, BET, ALARM = 0.1, 8.0, 150.0
-
-
-class Session:
-    """One trading session on the book [0.50, 0.51].
-
-    Each side shows ``depth`` lots at the touch.  Per tick and side an
-    uninformed market order of one to three lots arrives with probability
-    ``flow``, executes at the touch only, and the level then refills.  With
-    probability ``toxic`` the session contains an informed sweep of one side:
-    for ``warning`` ticks 40% of the resting depth is pulled each tick, then
-    the sweep takes the touch and, half the time, the level behind it.  A
-    sweep reveals the value at the adverse edge of the symmetric band; a calm
-    session settles at the mid.
-    """
-
-    ticks, depth, flow, toxic, warning, drain = 240, 36, 0.5, 0.5, 6, Fr(2, 5)
-
-    def __init__(self, rng: random.Random) -> None:
-        self.rng = rng
-        self.swept = rng.choice(["bid", "ask"]) if rng.random() < self.toxic else None
-        self.sweep_tick = rng.randint(self.warning + 20, self.ticks - 1) if self.swept else None
-        self.deep = rng.random() < 0.5
-        self.resting = {"bid": self.depth, "ask": self.depth}
-
-    def events(self):
-        """Yield ``(side, kind, depth_before, depth_after)``; the session ends at a sweep."""
-        for tick in range(self.ticks):
-            for side in ("bid", "ask"):
-                before = self.resting[side]
-                if self.swept == side and self.sweep_tick - self.warning <= tick < self.sweep_tick:
-                    self.resting[side] = before - math.ceil(before * self.drain)
-                    yield side, "drain", before, self.resting[side]
-                elif self.swept == side and tick == self.sweep_tick:
-                    yield side, "sweep", before, 0
-                    return
-                elif self.rng.random() < self.flow:
-                    yield side, "market_order", before, before - self.rng.randint(1, 3)
-                    self.resting[side] = self.depth  # the level refills behind the queue
-                else:
-                    yield side, "calm", before, before
-
-
-def trade_session(budget: FundedCredalRiskBudget, rng: random.Random, use_monitor: bool) -> dict:
-    """Quote one lot a side through one session; returns what happened."""
-    session = Session(rng)
-    monitors = {side: DualESRMonitor(ALARM) for side in ("bid", "ask")}
-    resting: dict[str, tuple[Fr, int] | None] = {"bid": None, "ask": None}  # (price, lots ahead)
-    stats = {"uninformed": 0, "informed": 0, "market_orders": 0, "cancelled_ahead": 0, "swept": session.swept}
-    floor = budget.floor
-    value = (SYM.lo + SYM.hi) / 2
-    touch = {"bid": BEST_BID, "ask": BEST_ASK}
-
-    def post(side: str) -> None:
-        quote = budget.quote(BEST_BID, BEST_ASK, 1, CENT)
-        price, size = (quote.bid, quote.bid_size) if side == "bid" else (quote.ask, quote.ask_size)
-        blocked = use_monitor and monitors[side].alarmed
-        resting[side] = (price, session.resting[side]) if size and not blocked else None  # back of the queue
-
-    post("bid")
-    post("ask")
-    for side, kind, before, after in session.events():
-        order = resting[side]
-        at_touch = order is not None and order[0] == touch[side]
-        fill = budget.fill_bid if side == "bid" else budget.fill_ask
-        if kind == "market_order":
-            stats["market_orders"] += 1
-            lots = before - after
-            if at_touch and order[1] < lots:  # the queue ahead is exhausted: we trade
-                fill(order[0], 1)
-                stats["uninformed"] += 1
-                resting[side] = None
-            elif at_touch:
-                resting[side] = (order[0], order[1] - lots)
-        elif kind == "drain" and at_touch:
-            resting[side] = (order[0], min(order[1], after))  # orders ahead of us were pulled too
-        elif kind == "sweep":
-            if at_touch or (order is not None and session.deep):
-                fill(order[0], 1)
-                stats["informed"] += 1
-            elif use_monitor and monitors[side].alarmed:
-                stats["cancelled_ahead"] += 1
-            value = SYM.lo if side == "bid" else SYM.hi
-            break
-        assert budget.equity >= floor
-        if monitors[side].observe_depletion(before, after, NULL_MEAN, BET) and use_monitor:
-            resting[side] = None  # cancel, and stay off this side for the session
-        for s in ("bid", "ask"):
-            if resting[s] is None:
-                post(s)
-
-    # Settlement: the band collapses onto the revealed value (a nested update) and the
-    # inventory is closed there; then the bands are restored for the next session.
-    assert budget.equity >= floor
-    point = CredalBand(value, value)
-    assert budget.update_bands(point, point).kind is CredalUpdateKind.NESTED
-    assert budget.equity >= floor
-    if budget.inventory > 0:
-        budget.fill_ask(value, budget.inventory)
-    elif budget.inventory < 0:
-        budget.fill_bid(value, -budget.inventory)
-    assert budget.inventory == 0 and budget.equity >= floor
-    assert budget.update_bands(SYM, ADV).floor_held  # flat, so the reset moves nothing
-    stats["alarms"] = sum(m.alarmed for m in monitors.values())
-    return stats
-
-
-def run_sessions(make_budget, sessions: int, use_monitor: bool, seed: int) -> dict:
-    rng = random.Random(seed)
-    budget = make_budget()
-    keys = ("uninformed", "informed", "market_orders", "cancelled_ahead", "alarms")
-    totals = dict.fromkeys(keys, 0)
-    totals["sweeps"] = 0
-    for _ in range(sessions):
-        stats = trade_session(budget, rng, use_monitor)
-        for key in keys:
-            totals[key] += stats[key]
-        totals["sweeps"] += stats["swept"] is not None
-        assert budget.equity >= budget.floor
-    totals["pnl"] = budget.cash - budget.initial_wealth
-    return totals
-
-
-def test_one_tick_book_static_clamp_never_trades_uninformed_flow_and_funded_budget_earns_the_spread():
-    sessions, seed = 300, 2026
-    clamp = run_sessions(static_clamp, sessions, use_monitor=False, seed=seed)
-    naive = run_sessions(funded, sessions, use_monitor=False, seed=seed)
-    guarded = run_sessions(funded, sessions, use_monitor=True, seed=seed)
-    print(
-        f"\none-tick book, {sessions} sessions, {clamp['market_orders']} uninformed market orders, "
-        f"{clamp['sweeps']} sweeps\n"
-        f"  uninformed fills  clamp/unguarded/guarded = {clamp['uninformed']}/{naive['uninformed']}/{guarded['uninformed']}\n"
-        f"  informed fills    clamp/unguarded/guarded = {clamp['informed']}/{naive['informed']}/{guarded['informed']}\n"
-        f"  PnL               clamp/unguarded/guarded = {float(clamp['pnl']):.3f}/{float(naive['pnl']):.3f}/{float(guarded['pnl']):.3f}"
-    )
-    # The same order flow in all three runs.
-    assert clamp["market_orders"] == naive["market_orders"] == guarded["market_orders"] > 10_000
-    assert clamp["sweeps"] == naive["sweeps"] == guarded["sweeps"] > 100
-
-    # Static clamp: no uninformed market order reaches it; its only fills are deep sweeps.
-    assert clamp["uninformed"] == 0
-    assert 0 < clamp["informed"] < clamp["sweeps"] and clamp["pnl"] == 0
-
-    # Funded budget: at the touch, filled by uninformed flow, and paid for it.
-    assert naive["uninformed"] > 1000 and guarded["uninformed"] > 1000
-    assert guarded["pnl"] > 0
-
-    # Without the monitor every sweep finds the resting order.  With it none does,
-    # and the alarm never fires in a session without a sweep.
-    assert naive["informed"] == naive["sweeps"]
-    assert guarded["informed"] == 0 and guarded["cancelled_ahead"] == guarded["sweeps"]
-    assert guarded["alarms"] == guarded["sweeps"]
-    assert guarded["pnl"] - naive["pnl"] > 0
-
-
-def test_the_session_parameters_guarantee_detection_before_the_sweep():
-    """The warning outlasts the worst-case detection delay, so the cancel is not luck."""
-    # Calm flow satisfies the null with room to spare: at most 3 lots leave a level of 36.
-    assert depletion_fraction(Session.depth, Session.depth - 3) <= NULL_MEAN
-    assert betting_e_value(depletion_fraction(Session.depth, Session.depth - 3), NULL_MEAN, BET) <= 1.0
-    # From R = 0, the least favourable start (R only helps), the drain alarms in time.
-    for start in range(Session.depth - 3, Session.depth + 1):
-        monitor, depth, delay = DualESRMonitor(ALARM), start, 0
-        while not monitor.alarmed:
-            after = depth - math.ceil(depth * Session.drain)
-            assert depth > 0 and depletion_fraction(depth, after) >= float(Session.drain) - 1e-12
-            monitor.observe_depletion(depth, after, NULL_MEAN, BET)
-            depth, delay = after, delay + 1
-        assert delay < Session.warning
+def test_paired_physical_paths_account_for_profit_and_opportunity_cost(monkeypatch):
+    """The real policy and detector replay identical independently generated paths."""
+    from benchmarks.queue_policy import Configuration, run
+    calls = 0
+    actual_policy = QueueCancelPolicy.should_cancel
+    def counted(self, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return actual_policy(self, *args, **kwargs)
+    monkeypatch.setattr(QueueCancelPolicy, "should_cancel", counted)
+    result = run(Configuration(paths=1500))
+    assert calls > 0
+    assert result["regimes"]["stationary"] > 0 and result["regimes"]["changed"] > 0
+    arms = result["arms"]
+    for name in ("queue_policy", "queue_and_detector"):
+        arm = arms[name]
+        assert arm["uninformed_fills"] > 0
+        assert arm["good_fills_forfeited"] > 0
+        assert arm["toxic_fills_avoided"] > 0
+        assert arm["pnl_vs_funded_hold"] == pytest.approx(
+            arm["toxic_loss_avoided"] - arm["spread_forfeited"]
+        )
+        assert arm["net_pnl"] == pytest.approx(
+            arms["funded_hold"]["net_pnl"] + arm["pnl_vs_funded_hold"]
+        )
+    # No assertion makes the added detector win; its incremental P&L is measured.

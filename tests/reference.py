@@ -43,13 +43,13 @@ def random_graph(rng: random.Random, max_vars: int = 6, max_alphabet: int = 3, k
 
 
 def dense_negativity(graph: SemanticFactorGraph, nu) -> Fraction | None:
-    """``N(nu)`` from the LP over every world at once; ``None`` when no signed extension exists."""
+    """Normalized signed negativity over every world; ``None`` if infeasible."""
     worlds = enumerate_worlds(graph)
     one = Fraction(1)
-    columns = [{i: one for i in graph.column(w)} for w in worlds]
-    columns += [{i: -one for i in graph.column(w)} for w in worlds]
+    columns = [{**{i: one for i in graph.column(w)}, graph.num_states: one} for w in worlds]
+    columns += [{**{i: -one for i in graph.column(w)}, graph.num_states: -one} for w in worlds]
     cost = [0] * len(worlds) + [1] * len(worlds)
-    solution = solve(StandardFormLP.build(graph.num_states, columns, list(nu), cost))
+    solution = solve(StandardFormLP.build(graph.num_states + 1, columns, list(nu) + [one], cost))
     return None if solution.status is LPStatus.INFEASIBLE else solution.objective
 
 

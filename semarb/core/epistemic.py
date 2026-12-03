@@ -27,7 +27,7 @@ import datetime as _dt
 import enum
 import itertools
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from fractions import Fraction
 from typing import Callable, Iterable, Mapping, Sequence, Union
@@ -79,6 +79,9 @@ __all__ = [
     "FiniteSet",
     "Family",
     "Observation",
+    "CalendarDate",
+    "Timestamp",
+    "observation_witness",
     "family",
     "intersect_observations",
     "observation_contains",
@@ -603,16 +606,111 @@ UNKNOWN = Unknown()
 K_FACT = Contradiction()
 
 
-def _domain(value: object) -> str:
-    if isinstance(value, bool):
-        return "atom"
+@dataclass(frozen=True, slots=True, order=True)
+class CalendarDate:
+    """An exact Gregorian calendar date, represented by its integer ordinal.
+
+    Python dates are accepted at ingestion.  Keeping the ordinal internally
+    makes calendar arithmetic independent of the host date type's year limits.
+    ``to_date`` returns a Python date when it is representable there.
+    """
+
+    ordinal: int
+
+    def __init__(self, value: _dt.date | int) -> None:
+        if isinstance(value, _dt.datetime):
+            raise TypeError("a timestamp is not a calendar date")
+        ordinal = value.toordinal() if isinstance(value, _dt.date) else value
+        if type(ordinal) is not int:
+            raise TypeError("a calendar date needs an integer ordinal")
+        object.__setattr__(self, "ordinal", ordinal)
+
+    def to_date(self) -> _dt.date:
+        """Return a Python date without rounding or clipping its ordinal."""
+        return _dt.date.fromordinal(self.ordinal)
+
+
+@dataclass(frozen=True, slots=True)
+class Timestamp:
+    """An exact point on a dense time line, in rational seconds from the epoch.
+
+    Aware datetimes are normalized to UTC; naive datetimes retain a separate
+    domain.  Rational seconds can describe points between adjacent Python
+    datetime values.  ``to_datetime`` never rounds such a point to another one.
+    """
+
+    seconds: Fraction
+    aware: bool
+
+    def __init__(self, value: _dt.datetime | Timestamp | Number, *, aware: bool | None = None) -> None:
+        if aware is not None and type(aware) is not bool:
+            raise TypeError("aware must be a bool")
+        if isinstance(value, Timestamp):
+            seconds, inferred = value.seconds, value.aware
+        elif isinstance(value, _dt.datetime):
+            offset = value.utcoffset()
+            inferred = value.tzinfo is not None and offset is not None
+            seconds = Fraction((value.toordinal() - _dt.date(1970, 1, 1).toordinal()) * 86400)
+            seconds += value.hour * 3600 + value.minute * 60 + value.second
+            seconds += Fraction(value.microsecond, 1_000_000)
+            if inferred:
+                seconds -= Fraction(offset.days * 86400 + offset.seconds)
+                seconds -= Fraction(offset.microseconds, 1_000_000)
+        else:
+            seconds, inferred = as_fraction(value), False if aware is None else aware
+        if aware is not None and aware != inferred:
+            raise TypeError("timestamp awareness disagrees with its value")
+        object.__setattr__(self, "seconds", seconds)
+        object.__setattr__(self, "aware", inferred)
+
+    def to_datetime(self) -> _dt.datetime:
+        """Return a datetime only when the exact point is representable."""
+        micros = self.seconds * 1_000_000
+        if micros.denominator != 1:
+            raise ValueError("timestamp lies between datetime's representable points")
+        epoch = _dt.datetime(1970, 1, 1, tzinfo=_dt.timezone.utc if self.aware else None)
+        return epoch + _dt.timedelta(microseconds=micros.numerator)
+
+    def _other(self, other: object) -> Timestamp | None:
+        if isinstance(other, _dt.datetime):
+            other = Timestamp(other)
+        if not isinstance(other, Timestamp):
+            return None
+        if self.aware != other.aware:
+            raise TypeError("naive and aware timestamps have different domains")
+        return other
+
+    def __lt__(self, other: object) -> bool:
+        point = self._other(other)
+        return NotImplemented if point is None else self.seconds < point.seconds
+
+    def __le__(self, other: object) -> bool:
+        point = self._other(other)
+        return NotImplemented if point is None else self.seconds <= point.seconds
+
+    def __gt__(self, other: object) -> bool:
+        point = self._other(other)
+        return NotImplemented if point is None else self.seconds > point.seconds
+
+    def __ge__(self, other: object) -> bool:
+        point = self._other(other)
+        return NotImplemented if point is None else self.seconds >= point.seconds
+
+
+# Ordered domains have named coordinates; atoms retain their actual Python type
+# as the domain, so equality between values in different types cannot merge them.
+_Domain = Union[str, type]
+_ORDERED_DOMAINS = frozenset({"number", "date", "datetime-naive", "datetime-aware", "any-ordered"})
+
+
+def _domain(value: object) -> _Domain:
     if isinstance(value, Fraction):
         return "number"
-    if isinstance(value, _dt.datetime):
-        return "datetime"
-    if isinstance(value, _dt.date):
+    if isinstance(value, Timestamp):
+        return "datetime-aware" if value.aware else "datetime-naive"
+    if isinstance(value, CalendarDate):
         return "date"
-    return "atom"
+    return type(value)
 
 
 def _normalize_value(value: object) -> object:
@@ -620,49 +718,86 @@ def _normalize_value(value: object) -> object:
         return value
     if isinstance(value, (int, Fraction, Decimal, float)):
         return as_fraction(value)
+    if isinstance(value, _dt.datetime):
+        return Timestamp(value)
+    if isinstance(value, _dt.date):
+        return CalendarDate(value)
     hash(value)
     return value
+
+
+def _join_domains(domains: Sequence[_Domain]) -> _Domain:
+    concrete = {d for d in domains if d not in ("any-ordered", "empty")}
+    if len(concrete) > 1:
+        raise TypeError(f"observations from different domains: {sorted(map(str, concrete))}")
+    if concrete:
+        domain = next(iter(concrete))
+        if isinstance(domain, type) and "any-ordered" in domains:
+            raise TypeError("an interval cannot be combined with atoms")
+        return domain
+    return "any-ordered" if "any-ordered" in domains else "empty"
 
 
 @dataclass(frozen=True, slots=True)
 class Scalar:
     value: object
+    domain: _Domain
 
     def __init__(self, value: object) -> None:
-        object.__setattr__(self, "value", _normalize_value(value))
+        normalized = _normalize_value(value)
+        object.__setattr__(self, "value", normalized)
+        object.__setattr__(self, "domain", _domain(normalized))
 
 
 @dataclass(frozen=True, slots=True)
 class Interval:
-    """Interval over an ordered domain; ``None`` is an infinite endpoint."""
+    """Interval over an ordered domain; ``None`` is an infinite endpoint.
+
+    A fully unbounded interval still states an ordered domain; it is not
+    ``UNKNOWN``.  ``domain`` can specify that domain when neither endpoint does.
+    """
 
     lo: object
     hi: object
     lo_closed: bool
     hi_closed: bool
+    domain: _Domain
 
-    def __init__(self, lo: object, hi: object, lo_closed: bool = True, hi_closed: bool = True) -> None:
+    def __init__(
+        self, lo: object, hi: object, lo_closed: bool = True, hi_closed: bool = True,
+        *, domain: str | None = None,
+    ) -> None:
         _require(lo_closed, bool, "lo_closed")
         _require(hi_closed, bool, "hi_closed")
         lo_n = None if lo is None else _normalize_value(lo)
         hi_n = None if hi is None else _normalize_value(hi)
-        domains = {_domain(v) for v in (lo_n, hi_n) if v is not None}
-        if "atom" in domains:
+        endpoint_domains = [_domain(v) for v in (lo_n, hi_n) if v is not None]
+        if any(d not in _ORDERED_DOMAINS for d in endpoint_domains):
             raise TypeError("intervals need an ordered domain (exact numbers or dates)")
-        if len(domains) > 1:
-            raise TypeError(f"interval endpoints from different domains: {sorted(domains)}")
+        if domain is not None and domain not in _ORDERED_DOMAINS:
+            raise TypeError(f"invalid ordered interval domain: {domain!r}")
+        resolved = _join_domains(endpoint_domains + ([domain] if domain is not None else []))
+        if resolved == "empty":
+            resolved = "any-ordered"
         object.__setattr__(self, "lo", lo_n)
         object.__setattr__(self, "hi", hi_n)
         object.__setattr__(self, "lo_closed", lo_closed and lo_n is not None)
         object.__setattr__(self, "hi_closed", hi_closed and hi_n is not None)
+        object.__setattr__(self, "domain", resolved)
 
 
 @dataclass(frozen=True, slots=True)
 class FiniteSet:
     values: frozenset
+    domain: _Domain
 
     def __init__(self, values: Iterable[object]) -> None:
-        object.__setattr__(self, "values", frozenset(_normalize_value(v) for v in values))
+        normalized = [_normalize_value(v) for v in values]
+        # Validate before constructing a frozenset: Python equality can identify
+        # values from different domains before their types can be recovered.
+        domain = _join_domains([_domain(v) for v in normalized])
+        object.__setattr__(self, "values", frozenset(normalized))
+        object.__setattr__(self, "domain", domain)
 
 
 @dataclass(frozen=True, slots=True)
@@ -671,9 +806,28 @@ class Family:
 
     Use ``family(...)`` to build one: it expands the members into sorted,
     disjoint, merged pieces, so equal sets have equal representations.
+    Direct construction also validates and normalizes its pieces.
     """
 
     pieces: tuple[Union[Scalar, Interval], ...]
+    domain: _Domain
+
+    def __init__(self, pieces: Iterable[Scalar | Interval], *, domain: str | None = None) -> None:
+        members = tuple(pieces)
+        if any(not isinstance(p, (Scalar, Interval)) for p in members):
+            raise TypeError("Family pieces must be scalars or intervals")
+        parts = [_decompose(p) for p in members]
+        domains = [d for d, _ in parts]
+        if domain is not None:
+            if domain not in _ORDERED_DOMAINS:
+                raise TypeError(f"invalid ordered family domain: {domain!r}")
+            domains.append(domain)
+        resolved = _join_domains(domains)
+        if isinstance(resolved, type):
+            raise TypeError("a Family is a union over an ordered domain")
+        merged = _merge([p for _, content in parts for p in content], resolved)
+        object.__setattr__(self, "pieces", tuple(_piece_observation(p, resolved) for p in merged))
+        object.__setattr__(self, "domain", resolved)
 
 
 Observation = Union[Unknown, Contradiction, Scalar, Interval, FiniteSet, Family]
@@ -695,71 +849,36 @@ def _upper_key(piece: _Piece) -> tuple:
 
 def _piece_nonempty(piece: _Piece) -> bool:
     lo, lo_closed, hi, hi_closed = piece
-    if lo is None or hi is None:
-        return True
-    if lo < hi:
-        return True
-    return lo == hi and lo_closed and hi_closed
+    return lo is None or hi is None or lo < hi or (lo == hi and lo_closed and hi_closed)
 
 
-def _touches(left: _Piece, right: _Piece) -> bool:
+def _normalize_piece(piece: _Piece, domain: _Domain) -> _Piece | None:
+    lo, lo_closed, hi, hi_closed = piece
+    if domain == "date":
+        if lo is not None and not lo_closed:
+            lo, lo_closed = CalendarDate(lo.ordinal + 1), True
+        if hi is not None and not hi_closed:
+            hi, hi_closed = CalendarDate(hi.ordinal - 1), True
+    normalized = (lo, lo_closed, hi, hi_closed)
+    return normalized if _piece_nonempty(normalized) else None
+
+
+def _touches(left: _Piece, right: _Piece, domain: _Domain) -> bool:
     """``right`` starts no later than where ``left`` ends, with no gap between them."""
     hi, hi_closed = left[2], left[3]
     lo, lo_closed = right[0], right[1]
     if hi is None or lo is None:
         return True
-    if lo < hi:
+    if lo < hi or (lo == hi and (lo_closed or hi_closed)):
         return True
-    return lo == hi and (lo_closed or hi_closed)
+    return domain == "date" and lo.ordinal == hi.ordinal + 1
 
 
-def _decompose(obs: Observation) -> tuple[str, object]:
-    """Return ``(domain, content)``: sorted disjoint pieces, or a frozenset of atoms."""
-    if isinstance(obs, Scalar):
-        domain = _domain(obs.value)
-        if domain == "atom":
-            return domain, frozenset({obs.value})
-        return domain, [(obs.value, True, obs.value, True)]
-    if isinstance(obs, Interval):
-        anchor = obs.lo if obs.lo is not None else obs.hi
-        domain = "any-ordered" if anchor is None else _domain(anchor)
-        piece = (obs.lo, obs.lo_closed, obs.hi, obs.hi_closed)
-        return domain, [piece] if _piece_nonempty(piece) else []
-    if isinstance(obs, FiniteSet):
-        domains = {_domain(v) for v in obs.values}
-        if len(domains) > 1:
-            raise TypeError(f"finite set mixes domains: {sorted(domains)}")
-        if not domains:
-            return "empty", []
-        (domain,) = domains
-        if domain == "atom":
-            return domain, obs.values
-        return domain, _merge([(v, True, v, True) for v in obs.values])
-    if isinstance(obs, Family):
-        parts = [_decompose(p) for p in obs.pieces]
-        domain = _join_domains([d for d, _ in parts])
-        if domain == "atom":
-            raise TypeError("a Family is a union over an ordered domain")
-        return domain, _merge([piece for _, pieces in parts for piece in pieces])
-    raise TypeError(f"not an observation: {obs!r}")
-
-
-def _join_domains(domains: Sequence[str]) -> str:
-    concrete = {d for d in domains if d not in ("any-ordered", "empty")}
-    if len(concrete) > 1:
-        raise TypeError(f"observations from different domains: {sorted(concrete)}")
-    if concrete:
-        (domain,) = concrete
-        if domain == "atom" and "any-ordered" in domains:
-            raise TypeError("an interval cannot be combined with atoms")
-        return domain
-    return "any-ordered" if "any-ordered" in domains else "empty"
-
-
-def _merge(pieces: list[_Piece]) -> list[_Piece]:
+def _merge(pieces: list[_Piece], domain: _Domain) -> list[_Piece]:
+    normalized = [p for raw in pieces if (p := _normalize_piece(raw, domain)) is not None]
     out: list[_Piece] = []
-    for piece in sorted((p for p in pieces if _piece_nonempty(p)), key=_lower_key):
-        if out and _touches(out[-1], piece):
+    for piece in sorted(normalized, key=_lower_key):
+        if out and _touches(out[-1], piece, domain):
             last = out[-1]
             if _upper_key(piece) > _upper_key(last):
                 out[-1] = (last[0], last[1], piece[2], piece[3])
@@ -768,58 +887,75 @@ def _merge(pieces: list[_Piece]) -> list[_Piece]:
     return out
 
 
-def _from_pieces(pieces: list[_Piece]) -> Observation:
+def _decompose(obs: Observation) -> tuple[_Domain, object]:
+    """Return ``(domain, content)``: sorted disjoint pieces, or a frozenset of atoms."""
+    if isinstance(obs, Scalar):
+        if isinstance(obs.domain, type):
+            return obs.domain, frozenset({obs.value})
+        return obs.domain, [(obs.value, True, obs.value, True)]
+    if isinstance(obs, Interval):
+        return obs.domain, _merge([(obs.lo, obs.lo_closed, obs.hi, obs.hi_closed)], obs.domain)
+    if isinstance(obs, FiniteSet):
+        if isinstance(obs.domain, type):
+            return obs.domain, obs.values
+        return obs.domain, _merge([(v, True, v, True) for v in obs.values], obs.domain)
+    if isinstance(obs, Family):
+        pieces = [piece for member in obs.pieces for piece in _decompose(member)[1]]
+        return obs.domain, pieces
+    raise TypeError(f"not an observation: {obs!r}")
+
+
+def _piece_observation(piece: _Piece, domain: _Domain) -> Scalar | Interval:
+    lo, lo_closed, hi, hi_closed = piece
+    if lo is not None and lo == hi:
+        return Scalar(lo)
+    return Interval(lo, hi, lo_closed, hi_closed, domain=domain)
+
+
+def _from_pieces(pieces: list[_Piece], domain: _Domain) -> Observation:
+    pieces = _merge(pieces, domain)
     if not pieces:
         return K_FACT
-
-    def is_point(p: _Piece) -> bool:
-        return p[0] is not None and p[2] is not None and p[0] == p[2]
-
-    if all(is_point(p) for p in pieces):
-        if len(pieces) == 1:
-            return Scalar(pieces[0][0])
-        return FiniteSet(p[0] for p in pieces)
+    points = [p[0] is not None and p[0] == p[2] for p in pieces]
+    if all(points):
+        return Scalar(pieces[0][0]) if len(pieces) == 1 else FiniteSet(p[0] for p in pieces)
     if len(pieces) == 1:
-        lo, lo_closed, hi, hi_closed = pieces[0]
-        if lo is None and hi is None:
-            return UNKNOWN
-        return Interval(lo, hi, lo_closed, hi_closed)
-    return Family(
-        tuple(Scalar(p[0]) if is_point(p) else Interval(p[0], p[2], p[1], p[3]) for p in pieces)
-    )
+        return _piece_observation(pieces[0], domain)
+    return Family((_piece_observation(p, domain) for p in pieces), domain=domain)
 
 
 def _from_atoms(atoms: frozenset) -> Observation:
     if not atoms:
         return K_FACT
-    if len(atoms) == 1:
-        (only,) = atoms
-        return Scalar(only)
-    return FiniteSet(atoms)
+    return Scalar(next(iter(atoms))) if len(atoms) == 1 else FiniteSet(atoms)
 
 
 def _canonical(obs: Observation) -> Observation:
     if isinstance(obs, (Unknown, Contradiction)):
         return obs
     domain, content = _decompose(obs)
-    if domain == "atom":
-        return _from_atoms(content)  # type: ignore[arg-type]
-    return _from_pieces(content)  # type: ignore[arg-type]
+    if isinstance(domain, type):
+        return _from_atoms(content)
+    return _from_pieces(content, domain)
 
 
 def family(*members: Observation) -> Observation:
     """The union of ``members`` in canonical form."""
+    if any(not isinstance(m, (Unknown, Contradiction, Scalar, Interval, FiniteSet, Family)) for m in members):
+        raise TypeError("family members must be observations")
     if any(isinstance(m, Unknown) for m in members):
         return UNKNOWN
-    live = [m for m in members if not isinstance(m, Contradiction)]
-    parts = [_decompose(m) for m in live]
+    parts = [_decompose(m) for m in members if not isinstance(m, Contradiction)]
     domain = _join_domains([d for d, _ in parts])
-    if domain == "atom":
+    if isinstance(domain, type):
         return _from_atoms(frozenset().union(*(content for _, content in parts)))
-    return _from_pieces(_merge([piece for _, pieces in parts for piece in pieces]))
+    return _from_pieces([p for _, content in parts for p in content], domain)
 
 
 def _intersect_two(a: Observation, b: Observation) -> Observation:
+    kinds = (Unknown, Contradiction, Scalar, Interval, FiniteSet, Family)
+    if not isinstance(a, kinds) or not isinstance(b, kinds):
+        raise TypeError("intersection arguments must be observations")
     if isinstance(a, Contradiction) or isinstance(b, Contradiction):
         return K_FACT
     if isinstance(a, Unknown):
@@ -829,23 +965,22 @@ def _intersect_two(a: Observation, b: Observation) -> Observation:
     domain_a, content_a = _decompose(a)
     domain_b, content_b = _decompose(b)
     domain = _join_domains([domain_a, domain_b])
-    if domain == "atom":
-        return _from_atoms(frozenset(content_a) & frozenset(content_b))  # type: ignore[call-overload]
+    if isinstance(domain, type):
+        return _from_atoms(frozenset(content_a) & frozenset(content_b))
     out: list[_Piece] = []
     i = j = 0
-    pieces_a, pieces_b = content_a, content_b  # sorted and disjoint
-    while i < len(pieces_a) and j < len(pieces_b):  # type: ignore[arg-type]
-        pa, pb = pieces_a[i], pieces_b[j]  # type: ignore[index]
+    while i < len(content_a) and j < len(content_b):
+        pa, pb = content_a[i], content_b[j]
         lower = pa if _lower_key(pa) >= _lower_key(pb) else pb
         upper = pa if _upper_key(pa) <= _upper_key(pb) else pb
-        candidate = (lower[0], lower[1], upper[2], upper[3])
-        if _piece_nonempty(candidate):
+        candidate = _normalize_piece((lower[0], lower[1], upper[2], upper[3]), domain)
+        if candidate is not None:
             out.append(candidate)
         if _upper_key(pa) <= _upper_key(pb):
             i += 1
         else:
             j += 1
-    return _from_pieces(out)
+    return _from_pieces(out, domain)
 
 
 def intersect_observations(*observations: Observation) -> Observation:
@@ -862,23 +997,67 @@ def intersect_observations(*observations: Observation) -> Observation:
 
 
 def observation_contains(obs: Observation, value: object) -> bool:
-    """Whether ``value`` is among the values ``obs`` leaves possible."""
+    """Whether ``value`` is among the values ``obs`` leaves possible.
+
+    Values from another domain are not members, even when Python compares
+    their underlying representations equal.
+    """
     if isinstance(obs, Unknown):
         return True
     if isinstance(obs, Contradiction):
         return False
     v = _normalize_value(value)
     domain, content = _decompose(obs)
-    if domain == "atom":
-        return v in content  # type: ignore[operator]
-    if domain not in ("any-ordered", "empty") and _domain(v) != domain:
-        raise TypeError(f"value {value!r} is not in the observation's domain ({domain})")
-    for lo, lo_closed, hi, hi_closed in content:  # type: ignore[union-attr]
+    actual = _domain(v)
+    if domain == "any-ordered":
+        if actual not in _ORDERED_DOMAINS:
+            return False
+    elif domain != actual:
+        return False
+    if isinstance(domain, type):
+        return v in content
+    for lo, lo_closed, hi, hi_closed in content:
         above = lo is None or lo < v or (lo == v and lo_closed)
         below = hi is None or v < hi or (hi == v and hi_closed)
         if above and below:
             return True
     return False
+
+
+def observation_witness(obs: Observation) -> object:
+    """Return an exact member, raising ``FactualContradiction`` for the empty set.
+
+    Dense timestamp witnesses use ``Timestamp`` and may be finer than a host
+    datetime tick.  This operation never rounds a witness onto an open endpoint.
+    """
+    canonical = _canonical(obs)
+    if isinstance(canonical, Contradiction):
+        raise FactualContradiction("the observation has no value")
+    if isinstance(canonical, Unknown):
+        return Fraction(0)
+    if isinstance(canonical, Scalar):
+        return canonical.value
+    domain, content = _decompose(canonical)
+    if isinstance(domain, type):
+        return min(content, key=repr)
+    lo, lo_closed, hi, hi_closed = content[0]
+    if lo is not None and lo_closed:
+        return lo
+    if hi is not None and hi_closed:
+        return hi
+    if domain == "date":
+        # Calendar intervals were normalized to closed, integer day endpoints.
+        return CalendarDate(0)
+    if domain in ("datetime-naive", "datetime-aware"):
+        low = None if lo is None else lo.seconds
+        high = None if hi is None else hi.seconds
+        point = Fraction(0) if low is None and high is None else (
+            high - 1 if low is None else low + 1 if high is None else (low + high) / 2
+        )
+        return Timestamp(point, aware=domain == "datetime-aware")
+    return Fraction(0) if lo is None and hi is None else (
+        hi - 1 if lo is None else lo + 1 if hi is None else (lo + hi) / 2
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -1211,15 +1390,71 @@ def _feasible_point(constraints: list[_LinCon], variables: Sequence[str]) -> dic
 
 
 @dataclass(frozen=True, slots=True)
+class _FactComponent:
+    names: tuple[str, ...]
+    alternatives: tuple[tuple[tuple[_LinCon, ...], ...], ...]
+
+
+def _solve_component(component: _FactComponent) -> tuple[tuple[str, Fraction], ...] | None:
+    """Solve one connected conjunction of disjunctions, without unrelated choices."""
+    for choice in itertools.product(*component.alternatives):
+        point = _feasible_point([con for branch in choice for con in branch], component.names)
+        if point is not None:
+            return tuple(sorted(point.items()))
+    return None
+
+
+@dataclass(frozen=True, slots=True)
 class RelationalFacts:
     """The factual record over numeric quantities: observations and relational assertions.
 
     Nothing is assumed beyond what is stated; in particular no quantity is
     taken to be positive or non-negative because of its dimension.
+
+    Immutable revisions share exact component solutions.  A change to one
+    connected component does not resolve the independent components again.
+    Cache keys contain the complete constraints, not an assertion of validity.
     """
 
     observations: tuple[tuple[Quantity, Observation], ...] = ()
     assertions: tuple[RelationalAssertion, ...] = ()
+    _declared: tuple[Quantity, ...] = field(init=False, repr=False, compare=False)
+    _components: tuple[_FactComponent, ...] | None = field(init=False, default=None, repr=False, compare=False)
+    _witness_cache: dict[_FactComponent, tuple[tuple[str, Fraction], ...] | None] = field(
+        init=False, default_factory=dict, repr=False, compare=False, hash=False
+    )
+
+    def __post_init__(self) -> None:
+        declarations: dict[str, Quantity] = {}
+
+        def declare(quantity: Quantity) -> None:
+            _require(quantity, Quantity, "quantity")
+            if declarations.setdefault(quantity.name, quantity) != quantity:
+                raise DimensionError(f"{quantity.name} is used with two dimensions")
+
+        observations: dict[Quantity, Observation] = {}
+        for quantity, observation in self.observations:
+            declare(quantity)
+            # Validate the incoming assertion before contradiction absorption can
+            # hide a malformed binding to the quantity's numeric domain.
+            _observation_branches(quantity.name, observation)
+            canonical = intersect_observations(observations.get(quantity, UNKNOWN), observation)
+            observations[quantity] = canonical
+        assertions = tuple(dict.fromkeys(self.assertions))
+        for assertion in assertions:
+            _require(assertion, RelationalAssertion, "assertion")
+            for quantity in assertion.quantities():
+                declare(quantity)
+        object.__setattr__(self, "observations", tuple(sorted(observations.items(), key=lambda pair: pair[0].name)))
+        object.__setattr__(self, "assertions", assertions)
+        object.__setattr__(self, "_declared", tuple(declarations[name] for name in sorted(declarations)))
+
+    def _revision(
+        self, observations: tuple[tuple[Quantity, Observation], ...], assertions: tuple[RelationalAssertion, ...]
+    ) -> RelationalFacts:
+        revised = RelationalFacts(observations, assertions)
+        object.__setattr__(revised, "_witness_cache", self._witness_cache)
+        return revised
 
     def observe(self, quantity: Quantity, measurement: Measurement) -> "RelationalFacts":
         """Accumulate a stated value, range or set for ``quantity``.
@@ -1234,41 +1469,89 @@ class RelationalFacts:
                 f"a [{measurement.dimension}] measurement cannot be bound to "
                 f"{quantity.name} [{quantity.dimension}]"
             )
-        current = dict(self.observations)
-        for known in current:
+        for known in self._declared:
             if known.name == quantity.name and known != quantity:
                 raise DimensionError(f"{quantity.name} is already declared as [{known.dimension}]")
+        _observation_branches(quantity.name, measurement.observation)
+        current = dict(self.observations)
         merged = intersect_observations(current.get(quantity, UNKNOWN), measurement.observation)
+        if quantity in current and merged == current[quantity]:
+            return self
         current[quantity] = merged
-        return RelationalFacts(tuple(current.items()), self.assertions)
+        return self._revision(tuple(current.items()), self.assertions)
 
     def relate(self, assertion: RelationalAssertion) -> "RelationalFacts":
         _require(assertion, RelationalAssertion, "assertion")
-        return RelationalFacts(self.observations, self.assertions + (assertion,))
+        if assertion in self.assertions:
+            return self
+        return self._revision(self.observations, self.assertions + (assertion,))
 
     def quantities(self) -> tuple[Quantity, ...]:
-        seen: dict[str, Quantity] = {}
-        candidates = [q for q, _ in self.observations]
-        candidates += [q for a in self.assertions for q in a.quantities()]
-        for q in candidates:
-            if seen.setdefault(q.name, q) != q:
-                raise DimensionError(f"{q.name} is used with two dimensions")
-        return tuple(seen.values())
+        return self._declared
+
+    def _partition(self) -> tuple[_FactComponent, ...]:
+        """Partition on the variables actually coupled by nonzero coefficients."""
+        if self._components is not None:
+            return self._components
+        parents = {q.name: q.name for q in self._declared}
+
+        def find(name: str) -> str:
+            root = name
+            while parents[root] != root:
+                root = parents[root]
+            while parents[name] != name:
+                previous = parents[name]
+                parents[name] = root
+                name = previous
+            return root
+
+        def union(left: str, right: str) -> None:
+            a, b = find(left), find(right)
+            if a != b:
+                parents[max(a, b)] = min(a, b)
+
+        factors: list[tuple[tuple[str, ...], tuple[tuple[_LinCon, ...], ...]]] = []
+        for quantity, observation in self.observations:
+            branches = _observation_branches(quantity.name, observation)
+            factors.append(((quantity.name,), tuple(tuple(branch) for branch in branches)))
+        for assertion in self.assertions:
+            branches = _assertion_branches(assertion)
+            names = tuple(sorted({name for branch in branches for con in branch for name, _ in con[0]}))
+            for name in names[1:]:
+                union(names[0], name)
+            factors.append((names, tuple(tuple(branch) for branch in branches)))
+        variables: dict[str | None, list[str]] = {}
+        alternatives: dict[str | None, list[tuple[tuple[_LinCon, ...], ...]]] = {}
+        for name in parents:
+            variables.setdefault(find(name), []).append(name)
+        for names, branches in factors:
+            root = find(names[0]) if names else None
+            alternatives.setdefault(root, []).append(branches)
+        roots = sorted(set(variables) | set(alternatives), key=lambda root: "" if root is None else root)
+        components = tuple(
+            _FactComponent(tuple(sorted(variables.get(root, ()))), tuple(alternatives.get(root, ())))
+            for root in roots
+        )
+        object.__setattr__(self, "_components", components)
+        return components
 
     def witness(self, *extra: RelationalAssertion) -> dict[str, Fraction] | None:
-        """A rational assignment satisfying the record and ``extra``, or ``None``."""
-        quantities = RelationalFacts(self.observations, self.assertions + tuple(extra)).quantities()
-        names = [q.name for q in quantities]
-        alternatives: list[list[list[_LinCon]]] = []
-        for q, obs in self.observations:
-            alternatives.append(_observation_branches(q.name, obs))
-        for a in self.assertions + tuple(extra):
-            alternatives.append(_assertion_branches(a))
-        for choice in itertools.product(*alternatives):
-            point = _feasible_point([c for cons in choice for c in cons], names)
-            if point is not None:
-                return point
-        return None
+        """A rational assignment satisfying the record and ``extra``, or ``None``.
+
+        Each connected component is solved independently.  Exact cached
+        witnesses are reused across queries and compatible factual revisions;
+        the returned dictionary is a copy so callers cannot alter that cache.
+        """
+        target = self if not extra else self._revision(self.observations, self.assertions + tuple(extra))
+        point: dict[str, Fraction] = {}
+        for component in target._partition():
+            if component not in self._witness_cache:
+                self._witness_cache[component] = _solve_component(component)
+            cached = self._witness_cache[component]
+            if cached is None:
+                return None
+            point.update(cached)
+        return point
 
 
 @dataclass(frozen=True, slots=True)

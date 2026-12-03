@@ -1,0 +1,206 @@
+# Mathematical contracts
+
+## Exact LP certificates
+
+For the standard-form problem
+
+\[
+\min\{c^\top x:Ax=b,\ x\ge0\},
+\]
+
+an optimality certificate supplies primal feasibility, dual feasibility
+\(A^\top y\le c\), and equality \(c^\top x=b^\top y\). An infeasibility
+certificate supplies \(A^\top y\le0\) and \(b^\top y>0\). An unboundedness
+certificate supplies a feasible \(x\) and a nonnegative direction \(d\)
+with \(Ad=0\) and \(c^\top d<0\). Each claim follows directly by taking
+the corresponding inner products. Both the problem data and the submitted
+certificate are exact rational values during verification.
+
+Appending a nonnegative variable preserves an existing feasible solution by
+padding it with zero. An optimal dual remains feasible exactly when its new
+reduced cost is nonnegative. A Farkas vector remains valid exactly when its
+new column inequality holds. A feasible improving ray remains valid by zero
+padding. These are the reasons retained certificates can avoid reoptimization.
+
+## Complete fills and global payoff support
+
+For instrument \(i\), let \(x^+_{ik}\) and \(x^-_{il}\) be the quantities
+filled at its ask and bid levels. The resulting position and acquisition cost
+are
+
+\[
+w_i=\sum_k x^+_{ik}-\sum_l x^-_{il},\qquad
+K=\sum_{i,k}a_{ik}x^+_{ik}-\sum_{i,l}b_{il}x^-_{il}.
+\]
+
+Every fill must lie within the submitted book level's capacity. The minimum
+book cost \(C(w)\) is an optimization over fill plans; it cannot be substituted
+for the cash paid by an arbitrary plan. Under common settlement \(y\), buying
+and selling the same instrument at the same settlement price yields identical
+net payoff \((B - S)y\), so opposing fills do not change settlement algebra;
+however, canonical one-sided fill plans prohibit simultaneous positive ask and
+bid quantities on the same book to eliminate unnecessary gross turnover. The
+optimum certificate checks \(K=C(w)\), canonical one-sided fills, independently
+recomputes the global payoff bound and verifies equality with the dual value.
+
+Every world used for payoff evaluation or a supporting measure must satisfy
+all clique constraints. Local validity in the instrument's own clique does
+not establish global admissibility.
+
+If there are \(n\) instruments, Caratheodory's theorem permits a dual price
+in the payoff hull to be represented using at most \(n+1\) realized payoff
+points. This is an existence and compression result. Feasibility and matching
+objective values establish validity regardless of whether a supplied support
+has already been compressed.
+
+## The numeraire
+
+The contextual master uses
+
+\[
+N_b(\nu)=\inf\{\mathbf1^\top\mu^-:
+P(\mu^+-\mu^-)=\nu,
+\mathbf1^\top(\mu^+-\mu^-)=1,
+\mu^\pm\ge0\}.
+\]
+
+Its dual is
+
+\[
+\sup\{-u^\top\nu-u_0:
+0\le(P^\top u)(\omega)+u_0\le1\quad\forall\omega\in\Omega\}.
+\]
+
+The scalar \(u_0\) is a bond that costs and pays one. A normalized clique
+makes the mass row redundant. The bond can be absorbed into the coefficients
+of that same normalized clique, preserving both payoff and price. Redundancy
+preserves the optimization value; it does not require a solver to choose an
+identical basis or witness.
+
+Any quoted clique whose total differs from one contradicts the mass row.
+This gives a zero-payoff complete-set Farkas portfolio with negative cost.
+Equal clique totals alone do not establish a global nonnegative extension.
+
+Every admissible world column \(A_\omega\) also satisfies structural linear
+identities \(R A_\omega = 0\) independent of which columns are generated:
+clique normalization sums equal the mass row, and overlapping cliques agree on
+shared-variable marginals. If \(R b \ne 0\), the violated row of \(R\) yields
+a zero-payoff Farkas ray in zero LP solves (once factual feasibility
+\(\Omega \ne \emptyset\) is confirmed). If \(R b = 0\), solving over a full
+row-rank subset of rows and zero-padding the dual preserves the exact primal
+set, dual feasible set, and certificate validity.
+
+Over the nonempty finite factual world set,
+\(N_b(\nu)=0\) exactly when \(\nu\) is the marginalization of a probability
+measure. General strong duality in `EReal` (covering both finite optima and
+infeasible instances) is formally proved with zero `sorryAx` in
+`lean/SemArb/ContextualArb.lean` (`theorem_9_2_strong_duality_ereal`), and
+general Fenchel clash superhedging strong duality is formally proved with zero
+`sorryAx` in `lean/SemArb/NormativeClash.lean`
+(`theorem_10_5_clash_superhedging_duality`).
+
+## Certified relaxation bounds
+
+For a clique-additive objective \(\sum_k\psi_k(\omega_{C_k})\), give each
+overlapping clique pair a rational separator message. Add that message to
+one clique and subtract it from the other. The two contributions cancel in
+every global world. If \(\widetilde\psi_k\) are the reparameterized costs,
+
+\[
+L=\sum_k\min_{x\in\Omega_k}\widetilde\psi_k(x)
+\le\min_{\omega\in\Omega}\sum_k\psi_k(\omega_{C_k}).
+\]
+
+Thus every finite message vector is a feasible dual certificate. Verification
+reconstructs the messages and clique minima directly. It does not need a
+solver status or a purported optimal world.
+
+For one separator assignment let \(l_a,r_a\) be its two current
+min-marginals. Where both sides admit the assignment, transferring
+\((r_a-l_a)/2\) equalizes them. Put
+\(h=\tfrac12\min_a(l_a+r_a)\) over common assignments. Where only one
+side admits an assignment, transfer enough to bring that side's min-marginal
+to \(h\). The new sum of the two clique minima is
+\(\min_a(l_a+r_a)\), which is at least their previous sum. This proves
+monotonicity of each completed coordinate update, including unequal local
+supports. If the common support is empty, the two cliques already prove
+factual contradiction.
+
+A retained continuation state (`PricingBound`, passed explicitly via
+`warm_start`) ensures repeated short refinement calls eventually visit every
+separator without mutating `SemanticFactorGraph`. A finite work budget always
+leaves a valid bound. Soundness of local separator-message reparameterization
+is formally proved in `lean/SemArb/ContextualArb.lean`
+(`pricing_bound_reparam_exact`, `pricing_bound_sound`). When branch-and-bound
+splits variables under a finite node budget, the certified global lower bound
+is \(L = \min(U, \min_{b \in \mathcal{O}} L_b)\), combining the best valid
+incumbent value \(U\) across pruned/exact leaves with the minimum open-leaf
+relaxation bound. For bounded-treewidth graphs, exact pricing compiles a sparse
+integer-scaled min-sum variable-elimination plan with an exact rational check
+and automatic fallback to Z3 when intermediate tables exceed the budget.
+
+## Quote admissibility and recovery
+
+Reserved equity is a concave piecewise-affine function of inventory. At a
+fixed positive size, the funding constraint is affine in quote price and can
+be solved directly; at a fixed price, at most one inventory-sign breakpoint
+is needed to determine the admissible size range. Tick rounding is applied
+once in the conservative direction.
+
+These inequalities determine the feasible quote set. The execution policy
+chooses within it. Touch priority is a policy choice whose profitability
+depends on fill dynamics and opportunity cost, not a consequence of funding
+feasibility alone.
+
+After a band shock, a fully funded resulting state remains admissible. While
+the reserve remains depleted, an admitted recovery fill must leave reserved
+equity at least at its pre-fill value and actual equity at least at the
+smaller of its pre-fill value and the original floor. Inventory direction is
+not a substitute for these financial inequalities. Band updates report new
+or worsening actual deficits; improving updates remain usable during recovery.
+
+## FIFO stopping
+
+A physical queue state is \(Q\) lots ahead, one resting lot of our own, and
+\(L-Q-1\) lots behind. Independent per-lot cancellation determines the two
+cancellation rates. A fixed uniformization rate must dominate total event
+intensity throughout the explicitly capacity-limited model. Replenishment
+is blocked at that physical capacity, independent of memoization coverage.
+
+The stopping value satisfies
+\(V_t=\max(0,\mathbb E[\text{hold payoff at }t])\), with cancellation and
+unfilled expiry valued at zero. The physical coupling establishes stochastic
+monotonicity in queue quality, so the retaining region at fixed depth has a
+queue-position boundary. Exact Bellman recursion determines the policy and
+counts profitable fills forfeited by cancellation.
+
+With \(H\) discrete transitions remaining, an ordinary fill needs \(Q\)
+queue advances and a subsequent fill transition. If each transition advances
+the queue by at most one lot, \(Q\ge H\) makes ordinary fill unreachable.
+Nonpositive informed-fill payoffs then give value zero. This boundary is
+about transition count; it is not a statement about a fixed wall-clock
+deadline for a continuous-time process.
+
+## Funded evidence streams
+
+With predictable nonnegative stake \(w_n\), a settled update is
+\(R_n=(R_{n-1}+w_n)E_n\) and \(S_n=S_{n-1}+w_n\). A voided update changes
+neither. Under the common-filtration conditional e-factor/refund condition,
+\(R-S\) is a supermartingale. Sums of such processes remain supermartingales;
+independence between streams is unnecessary.
+
+Splitting one semantic stake equally between the two directional detectors
+preserves total funded semantic stake. At degenerate credal boundaries
+(\(p_{\mathrm{hi}} = 1\) or \(p_{\mathrm{lo}} = 0\)), new stake is routed
+strictly to active directions while leaving inactive-direction wealth
+untouched. For overlapping asynchronous tickets, `FundedTicketLedger` reserves
+\(r_k\) from available settled wealth and commits fresh funding \(w_k\) at
+ticket opening (\(c_k = r_k + w_k\)), separates gross funding \(G\) from
+completed stake \(S\), retains \(G\) upon refund (returning only \(r_k\) to
+available wealth), and triggers alarms strictly on available settled wealth
+(formalized in `lean/SemArb/ExecutionGuards.lean`, `ESREscrowState`). Updating
+the aggregate alarm after both directions settle avoids an artificial
+intermediate decision. Separate book and semantic clocks prevent one stream's
+updates from multiplying the other's accumulated evidence. Cash conservation
+alone does not establish a uniform post-change detection-delay bound or a
+positive economic contribution from using the detector as an execution gate.

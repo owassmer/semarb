@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import Iterable, Sequence
 
@@ -44,8 +44,8 @@ from .epistemic import (
     as_fraction,
     world_payoff,
 )
-from .exact_lp import LPStatus, StandardFormLP, solve
-from .factor_graph import CliqueAdditiveOracle, SemanticFactorGraph, World
+from .exact_lp import IncrementalRationalLP, LPStatus
+from .factor_graph import CliqueAdditiveOracle, PricingBound, SemanticFactorGraph, World, verify_pricing_bound
 
 __all__ = [
     "PriceLevel",
@@ -53,9 +53,12 @@ __all__ = [
     "Instrument",
     "ClashMarket",
     "PortfolioCertificate",
+    "PortfolioBound",
     "ClashTelemetry",
     "ClashCertificate",
     "certify_portfolio",
+    "bound_portfolio",
+    "verify_portfolio_bound",
     "solve_clash",
     "verify_certificate",
     "caratheodory_reduce",
@@ -94,6 +97,9 @@ class OrderBookLadder:
     bids: tuple[PriceLevel, ...]
 
     def __init__(self, asks: Iterable[PriceLevel] = (), bids: Iterable[PriceLevel] = ()) -> None:
+        asks, bids = tuple(asks), tuple(bids)
+        if any(not isinstance(level, PriceLevel) for level in asks + bids):
+            raise TypeError("book levels must be PriceLevel values")
         ask_levels = tuple(level for level in asks if level.quantity != 0)
         bid_levels = tuple(level for level in bids if level.quantity != 0)
         if any(x.price > y.price for x, y in zip(ask_levels, ask_levels[1:])):
@@ -142,6 +148,56 @@ class OrderBookLadder:
                 total += level.quantity * (level.price - p)
         return total
 
+    def evaluate_fills(
+        self, ask_fills: Sequence[Fraction], bid_fills: Sequence[Fraction],
+    ) -> tuple[Fraction, Fraction]:
+        """Return net position and actual cash paid by a complete fill plan.
+
+        This is distinct from ``cost(position)``, which minimizes acquisition
+        cost over all fills attaining that position. A certificate must pay
+        for its submitted fills, including any simultaneous buys and sells.
+        """
+        if len(ask_fills) != len(self.asks) or len(bid_fills) != len(self.bids):
+            raise ValueError("one fill quantity is required per book level")
+        if any(type(f) is not Fraction for f in (*ask_fills, *bid_fills)):
+            raise ValueError("fill quantities must be exact Fractions")
+        for fills, levels in ((ask_fills, self.asks), (bid_fills, self.bids)):
+            if any(f < 0 or f > level.quantity for f, level in zip(fills, levels)):
+                raise ValueError("fill quantity exceeds its level capacity")
+        position = sum(ask_fills, Fraction(0)) - sum(bid_fills, Fraction(0))
+        cash = sum((f * level.price for f, level in zip(ask_fills, self.asks)), Fraction(0))
+        cash -= sum((f * level.price for f, level in zip(bid_fills, self.bids)), Fraction(0))
+        return position, cash
+
+    def canonical_fills(self, position: Number) -> tuple[tuple[Fraction, ...], tuple[Fraction, ...]]:
+        """Build the canonical one-sided minimum-cost fill plan for ``position``.
+
+        Sweeps asks greedily for positive positions, bids greedily for negative
+        positions, and emits zero fills for a zero position.
+        """
+        z = as_fraction(position)
+        if z > self.max_buy or -z > self.max_sell:
+            raise ValueError("portfolio exceeds available book depth")
+        ask_fills = [Fraction(0)] * len(self.asks)
+        bid_fills = [Fraction(0)] * len(self.bids)
+        if z > 0:
+            remaining = z
+            for k, level in enumerate(self.asks):
+                if remaining == 0:
+                    break
+                take = min(remaining, level.quantity)
+                ask_fills[k] = take
+                remaining -= take
+        elif z < 0:
+            remaining = -z
+            for k, level in enumerate(self.bids):
+                if remaining == 0:
+                    break
+                take = min(remaining, level.quantity)
+                bid_fills[k] = take
+                remaining -= take
+        return tuple(ask_fills), tuple(bid_fills)
+
 
 # --------------------------------------------------------------------------- #
 # Instruments and the market
@@ -160,6 +216,13 @@ class Instrument:
     clique: int
     payoffs: tuple[PayoffInterval, ...]
     book: OrderBookLadder
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "payoffs", tuple(self.payoffs))
+        if type(self.clique) is not int or self.clique < 0:
+            raise ValueError("instrument clique must be a non-negative integer")
+        if not isinstance(self.book, OrderBookLadder) or any(not isinstance(p, PayoffInterval) for p in self.payoffs):
+            raise TypeError("instrument needs exact payoff intervals and an order book")
 
     @classmethod
     def from_rulebook(
@@ -196,9 +259,12 @@ class ClashMarket:
 
     def restrict(self, clique: int, keep) -> "ClashMarket":
         """The market after a fact rules out the rows of ``clique`` failing ``keep``."""
+        self.graph._validate_clique(clique)
         table = self.graph.tables[clique]
         kept = [i for i, row in enumerate(table) if keep(row)]
-        graph = self.graph.restrict(clique, keep)
+        tables = list(self.graph.tables)
+        tables[clique] = tuple(table[i] for i in kept)
+        graph = SemanticFactorGraph(self.graph.alphabet_sizes, self.graph.cliques, tuple(tables))
         instruments = tuple(
             Instrument(x.instrument_id, x.clique, tuple(x.payoffs[i] for i in kept), x.book)
             if x.clique == clique
@@ -208,7 +274,9 @@ class ClashMarket:
         return ClashMarket(graph, instruments)
 
     def payoff_box(self, world: World) -> tuple[PayoffInterval, ...]:
-        """``I(world)``: one interval per instrument."""
+        """``I(world)``: one interval per instrument in a globally valid world."""
+        if not self.graph.contains(world):
+            raise ValueError("payoff evaluation requires a globally admissible world")
         out = []
         for instrument in self.instruments:
             row = self.graph.project(world, instrument.clique)
@@ -218,6 +286,7 @@ class ClashMarket:
 
     def adversarial_payoff(self, portfolio: Sequence[Fraction], world: World) -> Fraction:
         """``Pi(w; world)``: longs settle at the low end, shorts at the high end."""
+        self._validate_vector(portfolio)
         total = Fraction(0)
         for position, interval in zip(portfolio, self.payoff_box(world)):
             total += position * (interval.lo if position > 0 else interval.hi)
@@ -225,6 +294,7 @@ class ClashMarket:
 
     def execution_cost(self, portfolio: Sequence[Fraction]) -> Fraction | float:
         """``C(w)``, or ``math.inf`` if some leg exceeds its book."""
+        self._validate_vector(portfolio)
         total: Fraction | float = Fraction(0)
         for position, instrument in zip(portfolio, self.instruments):
             total = total + instrument.book.cost(position)
@@ -232,12 +302,14 @@ class ClashMarket:
 
     def conjugate(self, prices: Sequence[Fraction]) -> Fraction:
         """``C*(p) = sum_i phi_i*(p_i)``."""
+        self._validate_vector(prices)
         return sum(
             (instrument.book.conjugate(p) for p, instrument in zip(prices, self.instruments)), Fraction(0)
         )
 
     def pricing_objective(self, portfolio: Sequence[Fraction]) -> tuple[Fraction, ...]:
         """``Pi(w; .)`` as a clique-additive function on clique states."""
+        self._validate_vector(portfolio)
         psi = [Fraction(0)] * self.graph.num_states
         for position, instrument in zip(portfolio, self.instruments):
             if position == 0:
@@ -246,6 +318,18 @@ class ClashMarket:
             for local, interval in enumerate(instrument.payoffs):
                 psi[base + local] += position * (interval.lo if position > 0 else interval.hi)
         return tuple(psi)
+
+    def canonical_fills(
+        self, portfolio: Sequence[Number],
+    ) -> tuple[tuple[tuple[Fraction, ...], tuple[Fraction, ...]], ...]:
+        """Canonical one-sided minimum-cost fill plan across all instruments."""
+        w = tuple(as_fraction(v) for v in portfolio)
+        self._validate_vector(w)
+        return tuple(instrument.book.canonical_fills(pos) for pos, instrument in zip(w, self.instruments))
+
+    def _validate_vector(self, values: Sequence[Fraction]) -> None:
+        if len(values) != len(self.instruments) or any(type(v) is not Fraction for v in values):
+            raise ValueError("one exact Fraction is required per instrument")
 
 
 # --------------------------------------------------------------------------- #
@@ -276,17 +360,106 @@ class PortfolioCertificate:
 
 
 def certify_portfolio(
-    market: ClashMarket, portfolio: Sequence[Number], *, oracle: CliqueAdditiveOracle | None = None
+    market: ClashMarket, portfolio: Sequence[Number],
 ) -> PortfolioCertificate:
     """Price ``portfolio`` against every world in exact arithmetic."""
+    return _certify_portfolio(market, portfolio, market.graph.oracle())
+
+
+def _certify_portfolio(
+    market: ClashMarket, portfolio: Sequence[Number], oracle: CliqueAdditiveOracle,
+) -> PortfolioCertificate:
     w = tuple(as_fraction(v) for v in portfolio)
     if len(w) != len(market.instruments):
         raise ValueError("one position per instrument")
-    oracle = oracle or CliqueAdditiveOracle(market.graph)
     worst = oracle.minimize(market.pricing_objective(w))
     if worst.value != market.adversarial_payoff(w, worst.world):
         raise RuntimeError("pricing objective disagrees with the adversarial payoff")
     return PortfolioCertificate(w, market.execution_cost(w), worst.value, worst.world)
+
+
+@dataclass(frozen=True, slots=True)
+class PortfolioBound:
+    """Executable fill plan with a certified, possibly conservative payoff bound.
+
+    ``fills`` records the complete per-level ask/bid quantities verified against
+    book capacities and actual cash flow. ``feasible_world`` proves that the
+    factual model is nonempty. The pricing dual proves the bound over all its
+    worlds. Positive surplus certifies an opportunity; nonpositive surplus says
+    only that this bound has not certified one.
+    """
+
+    portfolio: tuple[Fraction, ...]
+    fills: tuple[tuple[tuple[Fraction, ...], tuple[Fraction, ...]], ...]
+    execution_cost: Fraction
+    feasible_world: World
+    pricing: PricingBound
+
+    @property
+    def payoff_lower_bound(self) -> Fraction:
+        return self.pricing.lower_bound
+
+    @property
+    def surplus(self) -> Fraction:
+        return self.payoff_lower_bound - self.execution_cost
+
+    @property
+    def is_arbitrage(self) -> bool:
+        return self.surplus > 0
+
+
+def bound_portfolio(
+    market: ClashMarket, portfolio: Sequence[Number], *, feasible_world: World,
+    max_updates: int = 100, time_limit_seconds: float | None = None,
+    warm_start: PricingBound | None = None,
+) -> PortfolioBound:
+    """Certify a payoff lower bound with a complete one-sided fill plan.
+
+    A supplied global feasibility witness can come from compilation or prior
+    exact pricing and is checked against this graph. The operation performs
+    no global optimization, including for an uncached objective or graph.
+    """
+    w = tuple(as_fraction(v) for v in portfolio)
+    market._validate_vector(w)
+    if not market.graph.contains(feasible_world):
+        raise ValueError("a globally admissible feasibility witness is required")
+    fills = market.canonical_fills(w)
+    cost = Fraction(0)
+    for pos, (ask_fills, bid_fills), instrument in zip(w, fills, market.instruments):
+        net_pos, leg_cash = instrument.book.evaluate_fills(ask_fills, bid_fills)
+        if net_pos != pos:
+            raise RuntimeError("canonical fills do not net to target position")
+        cost += leg_cash
+    pricing = market.graph.lower_bound(
+        market.pricing_objective(w), max_updates=max_updates,
+        time_limit_seconds=time_limit_seconds, warm_start=warm_start,
+    )
+    return PortfolioBound(w, fills, cost, tuple(feasible_world), pricing)
+
+
+def verify_portfolio_bound(market: ClashMarket, certificate: PortfolioBound) -> None:
+    """Recompute submitted fill cash flow and the relaxation dual without a global solve."""
+    market._validate_vector(certificate.portfolio)
+    if type(certificate.execution_cost) is not Fraction:
+        raise ValueError("portfolio bound execution cost must be an exact Fraction")
+    if len(certificate.fills) != len(market.instruments):
+        raise ValueError("portfolio bound needs one fill vector per instrument")
+    cash_flow = Fraction(0)
+    for pos, (ask_fills, bid_fills), instrument in zip(certificate.portfolio, certificate.fills, market.instruments):
+        net_pos, leg_cash = instrument.book.evaluate_fills(ask_fills, bid_fills)
+        if net_pos != pos:
+            raise ValueError("portfolio bound fills do not net to its portfolio")
+        cash_flow += leg_cash
+    if cash_flow != certificate.execution_cost:
+        raise ValueError("portfolio bound execution cost differs from actual fill cash flow")
+    if market.execution_cost(certificate.portfolio) != certificate.execution_cost:
+        raise ValueError("portfolio bound has an incorrect execution cost")
+    for ask_fills, bid_fills in certificate.fills:
+        if any(f > 0 for f in ask_fills) and any(f > 0 for f in bid_fills):
+            raise ValueError("canonical fill plan cannot execute both sides of the same book")
+    if not market.graph.contains(certificate.feasible_world):
+        raise ValueError("portfolio bound has no valid global feasibility witness")
+    verify_pricing_bound(market.graph, market.pricing_objective(certificate.portfolio), certificate.pricing)
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,7 +481,8 @@ class ClashCertificate:
     gives, per instrument, the quantity taken at each ask level and each bid
     level.  Dual: ``fair_price = sum_w measure(w) * realizations(w)`` lies in
     ``P_N`` and ``C*(fair_price) == V_arb``.  ``measure`` is supported on at
-    most ``n + 1`` worlds.
+    most ``n + 1`` worlds by the solver's compression step. A larger feasible
+    support remains a valid optimality certificate.
     """
 
     primal: PortfolioCertificate
@@ -350,8 +524,14 @@ def caratheodory_reduce(
     Returns ``(index, weight)`` pairs with positive weights and the same
     barycenter and total weight.
     """
-    active = [(i, w) for i, w in enumerate(weights) if w > 0]
+    if len(points) != len(weights):
+        raise ValueError("one weight is required per point")
     dimension = len(points[0]) if points else 0
+    if any(len(point) != dimension or any(type(v) is not Fraction for v in point) for point in points):
+        raise ValueError("points must be exact vectors of the same dimension")
+    if any(type(w) is not Fraction or w < 0 for w in weights):
+        raise ValueError("weights must be non-negative exact Fractions")
+    active = [(i, w) for i, w in enumerate(weights) if w > 0]
     while len(active) > dimension + 1:
         rows = [[fmpq(p.numerator, p.denominator) for p in (points[i][d] for i, _ in active)] for d in range(dimension)]
         rows.append([fmpq(1)] * len(active))
@@ -380,8 +560,10 @@ def caratheodory_reduce(
 # --------------------------------------------------------------------------- #
 
 
-def _master(market: ClashMarket, worlds: Sequence[World]) -> tuple[StandardFormLP, list[tuple[int, str, int]]]:
-    """The restricted Fenchel dual over ``worlds`` and the meaning of rows ``1..``.
+def _init_master(
+    market: ClashMarket,
+) -> tuple[IncrementalRationalLP, list[tuple[int, str, int]], dict[int, list[tuple[int, str]]]]:
+    """The fixed rows of the restricted Fenchel dual and their book levels.
 
     Columns: one ``mu`` per world, then per level a slack ``s`` (cost = level
     quantity) and a surplus ``e`` (cost 0).  Row 0 is ``sum mu = 1``; each ask
@@ -395,38 +577,41 @@ def _master(market: ClashMarket, worlds: Sequence[World]) -> tuple[StandardFormL
     rows_of: dict[int, list[tuple[int, str]]] = {}
     for r, (i, side, _) in enumerate(levels, start=1):
         rows_of.setdefault(i, []).append((r, side))
-    columns: list[tuple[tuple[int, Fraction], ...]] = []
+    columns: list[dict[int, Fraction]] = []
     cost: list[Fraction] = []
-    for world in worlds:
-        entries = [(0, one)]
-        for i, interval in enumerate(market.payoff_box(world)):
-            for r, side in rows_of.get(i, ()):
-                value = -interval.lo if side == "ask" else interval.hi
-                if value != 0:
-                    entries.append((r, value))
-        columns.append(tuple(sorted(entries)))
-        cost.append(Fraction(0))
     rhs = [one]
     for r, (i, side, k) in enumerate(levels, start=1):
         book = market.instruments[i].book
         level = book.asks[k] if side == "ask" else book.bids[k]
-        columns.append(((r, one),))
+        columns.append({r: one})
         cost.append(level.quantity)
-        columns.append(((r, -one),))
+        columns.append({r: -one})
         cost.append(Fraction(0))
         rhs.append(-level.price if side == "ask" else level.price)
-    return StandardFormLP(1 + len(levels), tuple(columns), tuple(rhs), tuple(cost)), levels
+    return IncrementalRationalLP(1 + len(levels), rhs, columns, cost), levels, rows_of
+
+
+def _add_world(
+    master: IncrementalRationalLP, market: ClashMarket,
+    rows_of: dict[int, list[tuple[int, str]]], world: World,
+) -> int:
+    entries = {0: Fraction(1)}
+    for i, interval in enumerate(market.payoff_box(world)):
+        for row, side in rows_of.get(i, ()):
+            value = -interval.lo if side == "ask" else interval.hi
+            if value:
+                entries[row] = value
+    return master.add_column(entries, Fraction(0))
 
 
 def solve_clash(
     market: ClashMarket,
     *,
-    oracle: CliqueAdditiveOracle | None = None,
     initial_worlds: Iterable[World] = (),
 ) -> ClashCertificate:
     """Compute ``V_arb`` exactly with its primal and dual witnesses."""
     started = time.perf_counter()
-    oracle = oracle or CliqueAdditiveOracle(market.graph)
+    oracle = market.graph.oracle()
     calls_before, oracle_before = oracle.calls, oracle.seconds
     worlds: list[World] = list(dict.fromkeys(tuple(w) for w in initial_worlds))
     for world in worlds:
@@ -438,10 +623,11 @@ def solve_clash(
         worlds.append(seed)
 
     n = len(market.instruments)
+    master, levels, rows_of = _init_master(market)
+    world_columns = [_add_world(master, market, rows_of, world) for world in worlds]
     lp_seconds, routes, solves = 0.0, [], 0
     while True:
-        lp, levels = _master(market, worlds)
-        solution = solve(lp)
+        solution = master.solve()
         solves += 1
         lp_seconds += solution.highs_seconds + solution.exact_seconds
         routes.append(solution.route)
@@ -452,17 +638,22 @@ def solve_clash(
         bids = [[Fraction(0)] * len(x.book.bids) for x in market.instruments]
         for r, (i, side, k) in enumerate(levels, start=1):
             (asks if side == "ask" else bids)[i][k] = solution.y[r]
-        portfolio = tuple(sum(asks[i], Fraction(0)) - sum(bids[i], Fraction(0)) for i in range(n))
-        primal = certify_portfolio(market, portfolio, oracle=oracle)
+        executions = [instrument.book.evaluate_fills(asks[i], bids[i]) for i, instrument in enumerate(market.instruments)]
+        portfolio = tuple(position for position, _ in executions)
+        actual_cash = sum((cash for _, cash in executions), Fraction(0))
+        primal = _certify_portfolio(market, portfolio, oracle)
+        if actual_cash != primal.execution_cost:
+            raise RuntimeError("optimal master fills do not attain their portfolio's acquisition cost")
         if primal.surplus == solution.objective:
             break
         if primal.surplus > solution.objective or primal.worst_world in worlds:
             raise RuntimeError("restricted master is not an upper bound on the certified surplus")
         worlds.append(primal.worst_world)
+        world_columns.append(_add_world(master, market, rows_of, primal.worst_world))
 
     # Dual witness.  E[y_lo] and E[y_hi] come from the master's measure; the fair
     # price of each instrument is the point of [E[y_lo], E[y_hi]] nearest its spread.
-    support = [(w, solution.x[j]) for j, w in enumerate(worlds) if solution.x[j] > 0]
+    support = [(w, solution.x[j]) for w, j in zip(worlds, world_columns) if solution.x[j] > 0]
     boxes = {w: market.payoff_box(w) for w, _ in support}
     fair_price, blend = [], []
     for i, instrument in enumerate(market.instruments):
@@ -480,9 +671,10 @@ def solve_clash(
     }
     reduced = caratheodory_reduce([realized[w] for w, _ in support], [m for _, m in support])
     measure = tuple((support[j][0], mass) for j, mass in reduced)
+    canonical_fills = market.canonical_fills(portfolio)
     certificate = ClashCertificate(
         primal=primal,
-        fills=tuple((tuple(asks[i]), tuple(bids[i])) for i in range(n)),
+        fills=canonical_fills,
         fair_price=tuple(fair_price),
         measure=measure,
         realizations=tuple((w, realized[w]) for w, _ in measure),
@@ -498,41 +690,51 @@ def solve_clash(
             lp_routes=tuple(routes),
         ),
     )
-    verify_certificate(market, certificate, oracle=oracle)
-    return certificate
+    _check_algebraic_invariants(market, certificate)
+    return replace(certificate, telemetry=replace(certificate.telemetry, total_seconds=time.perf_counter() - started))
 
 
-def verify_certificate(
-    market: ClashMarket, certificate: ClashCertificate, *, oracle: CliqueAdditiveOracle | None = None
-) -> None:
-    """Re-derive both sides of the duality from the market; raise ``ValueError`` on any mismatch."""
+def _check_algebraic_invariants(market: ClashMarket, certificate: ClashCertificate) -> None:
+    """Check the submitted fills, global support, and exact primal-dual equality."""
 
     def require(condition: bool, message: str) -> None:
         if not condition:
             raise ValueError(f"clash certificate rejected: {message}")
 
     n = len(market.instruments)
-    fresh = certify_portfolio(market, certificate.portfolio, oracle=oracle)
-    require(fresh.payoff_lower_bound == certificate.primal.payoff_lower_bound, "payoff lower bound")
-    require(fresh.execution_cost == certificate.primal.execution_cost, "execution cost")
+    market._validate_vector(certificate.portfolio)
+    require(all(type(v) is Fraction for v in (
+        certificate.primal.payoff_lower_bound, certificate.primal.execution_cost, certificate.dual_value,
+    )), "certificate values must be exact Fractions")
+    require(market.graph.contains(certificate.primal.worst_world), "worst world is globally inadmissible")
+    require(market.adversarial_payoff(certificate.portfolio, certificate.primal.worst_world)
+            == certificate.primal.payoff_lower_bound, "worst world does not attain its claimed payoff")
     require(certificate.surplus >= 0, "negative surplus")
+    require(len(certificate.fills) == n, "one fill vector is required per instrument")
+    cash_flow = Fraction(0)
     for i, instrument in enumerate(market.instruments):
         ask_fills, bid_fills = certificate.fills[i]
+        position, cash = instrument.book.evaluate_fills(ask_fills, bid_fills)
+        require(position == certificate.portfolio[i], "fills do not net to the position")
+        cash_flow += cash
+    require(cash_flow == certificate.primal.execution_cost, "execution cost differs from actual fill cash flow")
+    for ask_fills, bid_fills in certificate.fills:
         require(
-            all(0 <= f <= level.quantity for f, level in zip(ask_fills, instrument.book.asks))
-            and all(0 <= f <= level.quantity for f, level in zip(bid_fills, instrument.book.bids)),
-            "fill outside a level's quantity",
+            not (any(f > 0 for f in ask_fills) and any(f > 0 for f in bid_fills)),
+            "canonical fill plan cannot execute both sides of the same book",
         )
-        require(
-            sum(ask_fills, Fraction(0)) - sum(bid_fills, Fraction(0)) == certificate.portfolio[i],
-            "fills do not net to the position",
-        )
+    require(all(type(mass) is Fraction and mass > 0 for _, mass in certificate.measure),
+            "measure weights must be positive exact Fractions")
     total = sum((mass for _, mass in certificate.measure), Fraction(0))
-    require(total == 1 and all(mass > 0 for _, mass in certificate.measure), "measure is not a probability")
-    require(len(certificate.measure) <= n + 1, "measure has more than n + 1 worlds")
+    require(total == 1, "measure is not a probability")
+    market._validate_vector(certificate.fair_price)
     realized = dict(certificate.realizations)
+    require(len(realized) == len(certificate.realizations), "duplicate realization records")
+    require(set(realized) == {w for w, _ in certificate.measure}, "realizations must match the measure's support")
     price = [Fraction(0)] * n
     for world, mass in certificate.measure:
+        require(market.graph.contains(world), "support world is globally inadmissible")
+        market._validate_vector(realized[world])
         box = market.payoff_box(world)
         for i in range(n):
             require(box[i].lo <= realized[world][i] <= box[i].hi, "realization outside its payoff box")
@@ -540,3 +742,17 @@ def verify_certificate(
     require(tuple(price) == certificate.fair_price, "fair price is not the measure's expectation")
     require(market.conjugate(certificate.fair_price) == certificate.dual_value, "dual value")
     require(certificate.dual_value == certificate.surplus, "duality gap is not zero")
+
+
+def verify_certificate(market: ClashMarket, certificate: ClashCertificate) -> None:
+    """Independently re-derive the exact optimum from this immutable market.
+
+    Fresh pricing state is constructed internally. Support size is an output
+    compression choice, not a condition of mathematical validity.
+    """
+    _check_algebraic_invariants(market, certificate)
+    fresh = _certify_portfolio(market, certificate.portfolio, market.graph.fresh_oracle())
+    if fresh.payoff_lower_bound != certificate.primal.payoff_lower_bound:
+        raise ValueError("clash certificate rejected: global payoff lower bound")
+    if fresh.execution_cost != certificate.primal.execution_cost:
+        raise ValueError("clash certificate rejected: minimum acquisition cost")

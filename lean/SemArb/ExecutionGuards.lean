@@ -1,18 +1,17 @@
 import Mathlib.Data.Real.Basic
+import Mathlib.Tactic
 
 /-!
-# Sections 5 & 6: Funded Credal Risk Budgets and Asynchronous E-SR Change-Point Guards (v2)
+# Funded equity and asynchronous E-SR accounting
 
-v2 Fixes (Adversarial Findings #3 & #4):
-1. Replaces the conflated `(R + 1) * 1` check with an explicit two-branch asynchronous E-SR state
-   transition `ESRUpdate` (`settled e` vs. `calledOff`) on state `(R, S)`, proving that a called-off
-   ticket preserves the exact pair `(R, S)` (zero alarm inflation) while a settled ticket with
-   `E[e | F_t] ≤ 1` preserves the supermartingale drift bound on `M(R, S) = R - S`.
-2. Explicitly separates **Nested Galois Credal Updates** (`p_lo ≤ p_lo'` and `p_hi' ≤ p_hi`, which
-   preserve the mark-to-credal equity floor `E_t ≥ W_0 - B_0` monotonically with zero extra capital)
-   from **Non-Nested Structural Shifts** (which require explicit shock-capital reservation bounded
-   by `|q| * Δ_shift`).
+This module proves mark-to-credal equity identities, nested-update and shock
+bounds, affine quote feasibility, and weighted-stream cash-flow identities.
+The E-SR state records cumulative settled stake.  Conditional-drift results
+state their conditional-mean assumptions explicitly; their formal scope is
+algebraic accounting and finite aggregation.
 -/
+
+noncomputable section
 
 namespace SemArb
 
@@ -22,7 +21,7 @@ def markToCredalEquity (W q p_lo p_hi : ℝ) : ℝ :=
 
 /-- Theorem 5.3(1) (Measure-Invariant Round-Trip Self-Funding):
     Buying 1 unit at `b` and selling 1 unit at `a` inside any credal band `[p_lo, p_hi]`
-    returns inventory to `q = 0` and strictly increases mark-to-credal equity by `a - b`
+    returns inventory to `q = 0` and changes mark-to-credal equity by `a - b`
     under every measure in the credal set. -/
 theorem theorem_5_3_roundtrip_self_funding
     (W b a p_lo p_hi : ℝ) :
@@ -99,47 +98,208 @@ theorem theorem_5_3_shock_reserve_bound
     rcases le_total 0 q with hq | hq
     · rw [max_eq_right hq, max_eq_left (by linarith), abs_of_nonneg hq, add_zero]
     · rw [max_eq_left hq, max_eq_right (by linarith), abs_of_nonpos hq, zero_add]
-  nlinarith
+  rw [← habs]
+  nlinarith only [h1, h2]
 
-/-- State of the Funded Asynchronous E-SR detector: `(R, S)` where `R` is the SR wealth/statistic
-    and `S` is the number of settled unit tickets staked. -/
+/-- Fixed-size buy admissibility is an affine price bound.  This establishes
+    feasibility, not dominance of one quoting policy over another. -/
+theorem affine_bid_admissible_iff
+    (W q p_lo p_hi floor price size : ℝ) (hs : 0 < size) :
+    floor ≤ markToCredalEquity (W - price * size) (q + size) p_lo p_hi ↔
+    price ≤ (markToCredalEquity W (q + size) p_lo p_hi - floor) / size := by
+  rw [le_div_iff₀ hs]
+  unfold markToCredalEquity
+  constructor <;> intro h <;> linarith
+
+/-- The corresponding affine price floor for a fixed sell size. -/
+theorem affine_ask_admissible_iff
+    (W q p_lo p_hi floor price size : ℝ) (hs : 0 < size) :
+    floor ≤ markToCredalEquity (W + price * size) (q - size) p_lo p_hi ↔
+    (floor - markToCredalEquity W (q - size) p_lo p_hi) / size ≤ price := by
+  rw [div_le_iff₀ hs]
+  unfold markToCredalEquity
+  constructor <;> intro h <;> linarith
+
+/-- State of a funded E-SR stream.  `S` is cumulative settled stake, not
+    callback count.  Real-valued stakes include fractional directional funding. -/
 structure ESRState where
   R : ℝ
-  S : ℕ
+  S : ℝ
 
-/-- Two distinct asynchronous event transitions: a settled bet with realized e-value `e ≥ 0`,
-    or a called-off (voided/refunded) ticket. -/
+/-- A settled funded bet, or a refunded ticket. -/
 inductive ESRUpdate where
-  | settled (e : ℝ) (he : 0 ≤ e)
+  | settled (e stake : ℝ) (he : 0 ≤ e) (hw : 0 ≤ stake)
   | calledOff
 
-/-- Exact Funded Asynchronous E-SR transition function on `(R, S)`. -/
+/-- The exact mathematical transition; numerical implementation of `R` is separate. -/
 def esrStep (st : ESRState) : ESRUpdate → ESRState
-  | .settled e _ => ⟨(st.R + 1) * e, st.S + 1⟩
-  | .calledOff   => st
+  | .settled e w _ _ => ⟨(st.R + w) * e, st.S + w⟩
+  | .calledOff => st
 
-/-- Shifted supermartingale potential `M(R, S) = R - S`. -/
-def esrMartingale (st : ESRState) : ℝ := st.R - (st.S : ℝ)
+/-- The potential whose conditional drift is nonpositive under the stated null. -/
+def esrMartingale (st : ESRState) : ℝ := st.R - st.S
 
-/-- Theorem 6.2(1) (Exact Called-Off Refund Invariance):
-    Calling off a ticket refunds the unit stake before settlement, preserving the exact
-    pair `(R, S)` (in particular `(0, 0) ↦ (0, 0)`, NOT `(1, 0)` or `(1, 1)`) and leaving
-    the supermartingale potential `M(R, S)` unchanged. -/
+/-- A refunded ticket preserves the full pair and its potential. -/
 theorem theorem_6_2_called_off_preserves_state (st : ESRState) :
     esrStep st .calledOff = st ∧ esrMartingale (esrStep st .calledOff) = esrMartingale st :=
   ⟨rfl, rfl⟩
 
-/-- Theorem 6.2(2) (Settled Supermartingale Drift Step):
-    Given `R ≥ 0` and conditional expectation `E_e = E[e_{t+1} | F_t] ≤ 1` on a settled event,
-    the expected next potential `E[M_{t+1} | F_t] = (R + 1) * E_e - (S + 1)` is bounded above
-    by `M_t = R - S`, yielding the unconditional ARL lower bound `E[τ_A] ≥ A`. -/
+/-- Pathwise accounting identity for any settled stake. -/
+theorem esr_weighted_drift_identity
+    (st : ESRState) (e w : ℝ) (he : 0 ≤ e) (hw : 0 ≤ w) :
+    esrMartingale (esrStep st (.settled e w he hw)) - esrMartingale st =
+    (st.R + w) * (e - 1) := by
+  unfold esrMartingale esrStep
+  ring
+
+/-- A settled update keeps wealth and cumulative stake nonnegative. -/
+theorem esr_weighted_step_nonnegative
+    (st : ESRState) (e w : ℝ) (he : 0 ≤ e) (hw : 0 ≤ w)
+    (hR : 0 ≤ st.R) (hS : 0 ≤ st.S) :
+    0 ≤ (esrStep st (.settled e w he hw)).R ∧
+    0 ≤ (esrStep st (.settled e w he hw)).S := by
+  exact ⟨mul_nonneg (add_nonneg hR hw) he, add_nonneg hS hw⟩
+
+/-- Algebraic conditional-drift step for a predictable funded stake.
+    `E_e` denotes the conditional mean under the null.  This lemma is not
+    itself an optional-stopping or detection-delay theorem. -/
 theorem theorem_6_2_settled_supermartingale_step
-    (st : ESRState) (E_e : ℝ)
-    (hR : 0 ≤ st.R)
-    (h_eval : E_e ≤ 1) :
-    (st.R + 1) * E_e - ((st.S + 1 : ℕ) : ℝ) ≤ esrMartingale st := by
+    (st : ESRState) (E_e w : ℝ)
+    (hR : 0 ≤ st.R) (hw : 0 ≤ w) (h_eval : E_e ≤ 1) :
+    (st.R + w) * E_e - (st.S + w) ≤ esrMartingale st := by
   unfold esrMartingale
-  push_cast
+  have hmul := mul_le_mul_of_nonneg_left h_eval (add_nonneg hR hw)
   nlinarith
+
+/-- Refund-aware conditional drift: the supplied moment is
+    `E[I * (e - 1) | common history]`, not an independence assumption. -/
+theorem esr_refund_drift_nonpositive
+    (st : ESRState) (w conditionalMoment : ℝ)
+    (hR : 0 ≤ st.R) (hw : 0 ≤ w) (hMoment : conditionalMoment ≤ 0) :
+    (st.R + w) * conditionalMoment ≤ 0 :=
+  mul_nonpos_of_nonneg_of_nonpos (add_nonneg hR hw) hMoment
+
+/-- Sum of independently funded streams; dependence between observations is allowed. -/
+def esrAggregate {ι : Type*} [Fintype ι] (streams : ι → ESRState) : ESRState :=
+  ⟨∑ j, (streams j).R, ∑ j, (streams j).S⟩
+
+theorem esr_aggregate_potential {ι : Type*} [Fintype ι] (streams : ι → ESRState) :
+    esrMartingale (esrAggregate streams) = ∑ j, esrMartingale (streams j) := by
+  simp only [esrMartingale, esrAggregate, Finset.sum_sub_distrib]
+
+/-- Finite-sum closure of the conditional drift inequalities. -/
+theorem esr_aggregate_conditional_drift
+    {ι : Type*} [Fintype ι] (streams : ι → ESRState) (mean stake : ι → ℝ)
+    (hR : ∀ j, 0 ≤ (streams j).R) (hw : ∀ j, 0 ≤ stake j)
+    (hMean : ∀ j, mean j ≤ 1) :
+    (∑ j : ι, (((streams j).R + stake j) * mean j - ((streams j).S + stake j))) ≤
+    esrMartingale (esrAggregate streams) := by
+  rw [esr_aggregate_potential]
+  exact Finset.sum_le_sum fun j _ =>
+    theorem_6_2_settled_supermartingale_step (streams j) (mean j) (stake j)
+      (hR j) (hw j) (hMean j)
+
+/-- Sum of refund-aware drift bounds, conditional on the same history. -/
+theorem esr_aggregate_refund_drift
+    {ι : Type*} [Fintype ι] (streams : ι → ESRState) (stake moment : ι → ℝ)
+    (hR : ∀ j, 0 ≤ (streams j).R) (hw : ∀ j, 0 ≤ stake j)
+    (hMoment : ∀ j, moment j ≤ 0) :
+    (∑ j : ι, ((streams j).R + stake j) * moment j) ≤ 0 := by
+  exact Finset.sum_nonpos fun j _ =>
+    esr_refund_drift_nonpositive (streams j) (stake j) (moment j)
+      (hR j) (hw j) (hMoment j)
+
+/-- One semantic resolution funds both directions with half the same stake. -/
+def esrDirectionalStep (above below : ESRState) (eAbove eBelow stake : ℝ)
+    (hAbove : 0 ≤ eAbove) (hBelow : 0 ≤ eBelow) (hw : 0 ≤ stake) : ESRState × ESRState :=
+  (esrStep above (.settled eAbove (stake / 2) hAbove (by positivity)),
+   esrStep below (.settled eBelow (stake / 2) hBelow (by positivity)))
+
+/-- Two directional callbacks consume one stake in total. -/
+theorem esr_directional_stake_conservation
+    (above below : ESRState) (eAbove eBelow stake : ℝ)
+    (hAbove : 0 ≤ eAbove) (hBelow : 0 ≤ eBelow) (hw : 0 ≤ stake) :
+    let next := esrDirectionalStep above below eAbove eBelow stake hAbove hBelow hw
+    next.1.S + next.2.S = above.S + below.S + stake := by
+  dsimp [esrDirectionalStep, esrStep]
+  ring
+
+/-- Aggregation adds directional wealth; it does not average opposing factors
+    into one factor before multiplication. -/
+theorem esr_directional_wealth_sum
+    (above below : ESRState) (eAbove eBelow stake : ℝ)
+    (hAbove : 0 ≤ eAbove) (hBelow : 0 ≤ eBelow) (hw : 0 ≤ stake) :
+    let next := esrDirectionalStep above below eAbove eBelow stake hAbove hBelow hw
+    next.1.R + next.2.R =
+      (above.R + stake / 2) * eAbove + (below.R + stake / 2) * eBelow := by
+  rfl
+
+/-- A book tick acts only on the toxicity stream. -/
+def esrBookStep (toxicity above below : ESRState) (update : ESRUpdate) :
+    ESRState × ESRState × ESRState := (esrStep toxicity update, above, below)
+
+theorem esr_book_tick_preserves_semantic_streams
+    (toxicity above below : ESRState) (update : ESRUpdate) :
+    (esrBookStep toxicity above below update).2 = (above, below) := rfl
+
+/-- Voiding a resolution leaves the directional pair unchanged. -/
+theorem esr_void_resolution_preserves_pair (above below : ESRState) :
+    (esrStep above .calledOff, esrStep below .calledOff) = (above, below) := rfl
+
+/-- Opening-time funded ticket escrow state matching `FundedTicketLedger`:
+    `avail` is available settled wealth, `locked` is total reserved settled wealth across
+    currently open tickets, `gross` is cumulative gross funding `G`, and `settled` is
+    cumulative completed stake `S`. -/
+structure ESREscrowState where
+  avail : ℝ
+  locked : ℝ
+  gross : ℝ
+  settled : ℝ
+
+/-- Total wealth potential `V - G = (avail + locked) - gross`. -/
+def esrEscrowPotential (st : ESREscrowState) : ℝ :=
+  (st.avail + st.locked) - st.gross
+
+/-- Opening a ticket reserves `r` from `avail` and commits fresh funding `w`,
+    recording total stake `c = r + w` in escrow while increasing `gross` by `w`. -/
+def esrEscrowOpen (st : ESREscrowState) (r w : ℝ) : ESREscrowState :=
+  ⟨st.avail - r, st.locked + (r + w), st.gross + w, st.settled⟩
+
+/-- Opening a ticket preserves `V - G` identically. -/
+theorem esr_escrow_open_preserves_potential (st : ESREscrowState) (r w : ℝ) :
+    esrEscrowPotential (esrEscrowOpen st r w) = esrEscrowPotential st := by
+  unfold esrEscrowPotential esrEscrowOpen
+  ring
+
+/-- Settling a ticket with stake `r + w` and nonnegative e-value `e` unlocks `r + w`,
+    credits `(r + w) * e` to available wealth, and increments settled stake by `w`. -/
+def esrEscrowSettle (st : ESREscrowState) (r w e : ℝ) : ESREscrowState :=
+  ⟨st.avail + (r + w) * e, st.locked - (r + w), st.gross, st.settled + w⟩
+
+/-- Refunding a ticket unlocks `r + w` and returns the reserved wealth `r` to `avail`
+    while keeping `gross` unchanged (so `G` is never decremented after refunds). -/
+def esrEscrowRefund (st : ESREscrowState) (r w : ℝ) : ESREscrowState :=
+  ⟨st.avail + r, st.locked - (r + w), st.gross, st.settled⟩
+
+/-- Pathwise escrow potential increment for ticket outcome indicator `I ∈ {0, 1}`:
+    settlement shifts `V - G` by `(r + w) * (e - 1)`; refund shifts `V - G` by `-w ≤ 0`. -/
+theorem esr_escrow_outcome_potential_change
+    (st : ESREscrowState) (r w e : ℝ) :
+    (esrEscrowPotential (esrEscrowSettle st r w e) - esrEscrowPotential st =
+      (r + w) * (e - 1)) ∧
+    (esrEscrowPotential (esrEscrowRefund st r w) - esrEscrowPotential st = -w) := by
+  unfold esrEscrowPotential esrEscrowSettle esrEscrowRefund
+  constructor <;> ring
+
+/-- Conditional supermartingale step for opening-time funded escrow:
+    under `0 ≤ r`, `0 ≤ w`, and `E[I * (e - 1) | F] ≤ 0`, the expected change in `V - G`
+    is `(r + w) * E[I * (e - 1) | F] - (1 - p_settle) * w ≤ 0`. -/
+theorem esr_escrow_conditional_drift_nonpositive
+    (r w pSettle condMoment : ℝ)
+    (hr : 0 ≤ r) (hw : 0 ≤ w) (hp : pSettle ≤ 1) (hm : condMoment ≤ 0) :
+    (r + w) * condMoment - (1 - pSettle) * w ≤ 0 := by
+  have h1 : (r + w) * condMoment ≤ 0 := mul_nonpos_of_nonneg_of_nonpos (add_nonneg hr hw) hm
+  have h2 : 0 ≤ (1 - pSettle) * w := mul_nonneg (sub_nonneg.mpr hp) hw
+  linarith
 
 end SemArb
