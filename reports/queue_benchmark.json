@@ -17,6 +17,27 @@
     "quiet_guard_satisfied": true,
     "dev_net_pnl": 2.93
   },
+  "frozen_lr_esr_policy": {
+    "generic_alt_multipliers": [
+      2,
+      4,
+      6
+    ],
+    "shrinkage_weight": 1.0,
+    "threshold": 240.0,
+    "cooldown_steps": 16,
+    "quiet_session_R_bound": 136.2988,
+    "quiet_guard_satisfied": true,
+    "dev_net_pnl": 2.75
+  },
+  "information_relaxation_upper_bound": {
+    "total_upper_bound": 8.992167,
+    "total_upper_se": 0.180284,
+    "belief_pomdp_raw_pnl": 9.38,
+    "belief_pomdp_cv_pnl": 8.942269,
+    "pathwise_duality_gap": 0.049898,
+    "pathwise_duality_gap_se": 0.009549
+  },
   "arms": {
     "funded_hold": {
       "net_pnl": -6.71,
@@ -53,6 +74,18 @@
       "spread_forfeited": 6.3,
       "toxic_loss_avoided": 19.52,
       "pnl_vs_funded_hold": 13.22
+    },
+    "queue_and_lr_esr": {
+      "net_pnl": 7.02,
+      "uninformed_fills": 1726,
+      "informed_fills": 256,
+      "cancellations": 3371,
+      "cooldown_skips": 900,
+      "good_fills_forfeited": 747,
+      "toxic_fills_avoided": 530,
+      "spread_forfeited": 7.47,
+      "toxic_loss_avoided": 21.2,
+      "pnl_vs_funded_hold": 13.73
     },
     "belief_pomdp": {
       "net_pnl": 9.38,

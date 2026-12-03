@@ -752,6 +752,14 @@ class IncrementalRationalLP:
     def statistics(self) -> LPStatistics:
         return self._statistics
 
+    def basis_snapshot(self) -> tuple[tuple[int, ...], fmpq_mat, fmpq_mat | None, tuple[Fraction, ...]] | None:
+        """Return ``(basis_columns, B_matrix, B_inverse_or_None, y)`` for the current optimal basis."""
+        if self._state is None or self._last_solution is None or self._last_solution.status is not LPStatus.OPTIMAL:
+            return None
+        state = self._state
+        basis_mat = state._basis_matrix(self._model) if state.inverse is None else _assemble_basis(self._model, state.basis)
+        return tuple(state.basis), basis_mat, state.inverse, tuple(_fr(v) for v in state.y)
+
     def snapshot(self) -> StandardFormLP:
         if self._snapshot is None:
             self._snapshot = StandardFormLP(self.num_rows, tuple(self._columns), self._rhs, tuple(self._cost))

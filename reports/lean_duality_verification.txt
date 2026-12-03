@@ -1,5 +1,6 @@
 'SemArb.theorem_10_5_weak_duality' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SemArb.theorem_10_5_clash_superhedging_duality' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SemArb.primal_dual_bracket_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SemArb.theorem_10_6_lower_facet_fractional_hedge' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SemArb.theorem_10_6_upper_facet_fractional_hedge' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SemArb.theorem_10_8_anytime_soundness' depends on axioms: [propext, Classical.choice, Quot.sound]
@@ -16,3 +17,5 @@
 'SemArb.esr_escrow_open_preserves_potential' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SemArb.esr_escrow_outcome_potential_change' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SemArb.esr_escrow_conditional_drift_nonpositive' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SemArb.likelihood_ratio_evalue_valid' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SemArb.info_relaxation_weak_duality' depends on axioms: [propext, Classical.choice, Quot.sound]

@@ -710,6 +710,42 @@ theorem theorem_10_8_anytime_soundness
   intro ω
   linarith [h_lb ω]
 
+/-- Soundness of simultaneous Primal-Dual Bracket `L <= V_arb <= U(p)`:
+    any feasible portfolio `w ∈ domC` with certified payoff lower bound `v_LB`,
+    paired with any finite simplex mixture of globally admissible world-box
+    realizations `p = ∑ α_j y_j`, lies in `P_N` and brackets `primalClashArbEReal`. -/
+theorem primal_dual_bracket_sound
+    {ι : Type*} [Fintype ι]
+    (specs : Fin n → ContractSpec Ω)
+    (domC : Set (Fin n → ℝ)) (C : (Fin n → ℝ) → ℝ)
+    (w : Fin n → ℝ) (hw : w ∈ domC) (v_LB : ℝ)
+    (h_lb : ∀ ω : Ω, v_LB ≤ advPayoff specs w ω)
+    (α : ι → ℝ) (ω_sup : ι → Ω) (y : ι → Fin n → ℝ)
+    (hα_nonneg : ∀ j, 0 ≤ α j)
+    (hα_sum : ∑ j : ι, α j = 1)
+    (hy_box : ∀ j, y j ∈ worldPayoffBox specs (ω_sup j)) :
+    let p : Fin n → ℝ := fun i => ∑ j : ι, α j * y j i
+    p ∈ normativeCredalPolytope specs ∧
+    ((v_LB - C w : ℝ) : EReal) ≤ primalClashArbEReal specs domC C ∧
+    primalClashArbEReal specs domC C ≤ fenchelConjugateEReal domC C p := by
+  intro p
+  have hp_cm : p = Finset.univ.centerMass α y := by
+    ext i
+    simp [p, Finset.centerMass, hα_sum, Finset.sum_apply, Pi.smul_apply, smul_eq_mul]
+  have hp_mem : p ∈ normativeCredalPolytope specs := by
+    rw [hp_cm]
+    refine Finset.centerMass_mem_convexHull _ (fun j _ => hα_nonneg j)
+      (by rw [hα_sum]; exact zero_lt_one) ?_
+    intro j _
+    exact Set.mem_iUnion.mpr ⟨ω_sup j, hy_box j⟩
+  have h_inf_ge : v_LB ≤ Finset.inf' Finset.univ Finset.univ_nonempty (fun ω => advPayoff specs w ω) :=
+    Finset.le_inf' Finset.univ_nonempty (fun ω => advPayoff specs w ω) (fun ω _ => h_lb ω)
+  have h_lower : ((v_LB - C w : ℝ) : EReal) ≤ primalClashArbEReal specs domC C :=
+    le_trans (EReal.coe_le_coe_iff.mpr (by linarith)) (le_sSup ⟨w, hw, rfl⟩)
+  have h_upper : primalClashArbEReal specs domC C ≤ fenchelConjugateEReal domC C p :=
+    le_trans (theorem_10_5_weak_duality specs domC C) (sInf_le ⟨p, hp_mem, rfl⟩)
+  exact ⟨hp_mem, h_lower, h_upper⟩
+
 end MultiContract
 
 end SemArb

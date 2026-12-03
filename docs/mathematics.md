@@ -204,3 +204,34 @@ intermediate decision. Separate book and semantic clocks prevent one stream's
 updates from multiplying the other's accumulated evidence. Cash conservation
 alone does not establish a uniform post-change detection-delay bound or a
 positive economic contribution from using the detector as an execution gate.
+
+## Wave 2A primal–dual brackets, basis reuse, and information-relaxation bounds
+
+- **Primal–dual brackets & Tier-1/Tier-2 admissibility (`clash_duality.py`):**
+  Any globally admissible world-box mixture \(p=\sum_j\alpha_j y_j\in P_N\)
+  yields an exact rational upper bound \(U(p)=C_t^*(p)\ge V_t^*\) checked in
+  zero global oracle calls (`DualUpperCertificate`), proved in
+  `lean/SemArb/NormativeClash.lean` (`primal_dual_bracket_sound`). Paired with
+  an executable `PortfolioBound` lower bound \(L\), the bracket \([L, U]\)
+  supports immediate execution, provable pruning (`U <= prune_threshold`), and
+  gap-guided refinement. `classify_action` separates Tier-1 certified arbitrage
+  (\(\underline{\pi}_t(w) > 0\)) from Tier-2 risk-budgeted statistical actions
+  whose worst-case drawdown fits inside `FundedCredalRiskBudget`.
+- **Certified basis-region reuse & clique merging (`contextual_sep.py`, `factor_graph.py`):**
+  On a fixed graph \((A, c)\), any globally optimal reduced basis \(B\) retains
+  a fixed dual \(y=B^{-\top}c_B\) feasible over all worlds. Under a new
+  structurally consistent quote vector \(b'\), checking \(x_B'=B^{-1}b'_{\mathrm{red}}\ge0\)
+  certifies optimality in zero oracle calls and zero LP solves
+  (`PersistentContextualSession`). When cyclic local-polytope gaps survive
+  pairwise message passing, `merge_cliques` and `propose_merges` join frustrated
+  clique regions into exact world-preserving higher-order factors ranked by
+  bound gain per second.
+- **Mixture likelihood-ratio E-SR & Brown–Smith–Sun duality (`execution_guards.py`):**
+  Shrunk likelihood-ratio e-values \((1-\eta)+\eta\,p_1/p_0\) have null
+  expectation \(\le 1\) (`lean/SemArb/ExecutionGuards.lean`,
+  `likelihood_ratio_evalue_valid`) and combine additively across a finite
+  alternative bank in `MixtureESRMonitor`. For finite-horizon stopping, exact
+  conditional-expectation martingale penalties generate valid Brown–Smith–Sun
+  information-relaxation upper bounds (`info_relaxation_weak_duality`,
+  `exact_bss_stopping_tree`, `bss_stopping_path_bound`) achieving exact
+  pathwise zero-variance equality when evaluated at \(V^*\).

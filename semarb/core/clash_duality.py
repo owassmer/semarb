@@ -26,11 +26,12 @@ as objective coefficients, never as variable bounds.
 
 from __future__ import annotations
 
+import enum
 import math
 import time
 from dataclasses import dataclass, replace
 from fractions import Fraction
-from typing import Iterable, Sequence
+from typing import Iterable, Mapping, Sequence
 
 from flint import fmpq, fmpq_mat
 
@@ -54,11 +55,20 @@ __all__ = [
     "ClashMarket",
     "PortfolioCertificate",
     "PortfolioBound",
+    "DualUpperCertificate",
+    "PrimalDualBracket",
+    "ActionTier",
+    "ActionAdmissibility",
     "ClashTelemetry",
     "ClashCertificate",
     "certify_portfolio",
     "bound_portfolio",
     "verify_portfolio_bound",
+    "build_dual_upper_certificate",
+    "verify_dual_upper_certificate",
+    "bracket_portfolio",
+    "verify_primal_dual_bracket",
+    "classify_action",
     "solve_clash",
     "verify_certificate",
     "caratheodory_reduce",
@@ -463,6 +473,301 @@ def verify_portfolio_bound(market: ClashMarket, certificate: PortfolioBound) -> 
 
 
 @dataclass(frozen=True, slots=True)
+class DualUpperCertificate:
+    """Sparse admissible world-mixture certificate upper-bounding ``V_arb``.
+
+    Each support world ``w_j`` is checked globally against every clique of the
+    factor graph, each realization ``y_j`` lies in ``I(w_j)``, and the simplex
+    weights ``alpha_j > 0`` sum to ``1``. Hence ``fair_price = sum_j alpha_j y_j``
+    lies in ``P_N``, and by weak duality (Thm. 10.5(a)) ``V_arb <= C*(fair_price)``
+    with zero global oracle calls required for verification.
+    """
+
+    fair_price: tuple[Fraction, ...]
+    measure: tuple[tuple[World, Fraction], ...]
+    realizations: tuple[tuple[World, tuple[Fraction, ...]], ...]
+    upper_bound: Fraction
+
+    @property
+    def certifies_no_arbitrage(self) -> bool:
+        return self.upper_bound == 0
+
+
+def _optimal_box_realizations(
+    market: ClashMarket, support: Sequence[tuple[World, Fraction]],
+) -> tuple[tuple[Fraction, ...], dict[World, tuple[Fraction, ...]]]:
+    """Choose exact realizations ``y_w in I(w)`` minimizing ``C*(E[y])`` for fixed weights."""
+    n = len(market.instruments)
+    boxes = {w: market.payoff_box(w) for w, _ in support}
+    fair_price: list[Fraction] = []
+    blend: list[Fraction] = []
+    for i, instrument in enumerate(market.instruments):
+        low = sum((m * boxes[w][i].lo for w, m in support), Fraction(0))
+        high = sum((m * boxes[w][i].hi for w, m in support), Fraction(0))
+        price = low
+        if instrument.book.bids:
+            price = max(price, min(high, instrument.book.bids[0].price))
+        if instrument.book.asks:
+            price = min(price, max(low, instrument.book.asks[0].price))
+        fair_price.append(price)
+        blend.append((price - low) / (high - low) if high > low else Fraction(0))
+    realized = {
+        w: tuple(boxes[w][i].lo + blend[i] * boxes[w][i].width for i in range(n)) for w, _ in support
+    }
+    return tuple(fair_price), realized
+
+
+def build_dual_upper_certificate(
+    market: ClashMarket,
+    worlds: Sequence[World],
+    weights: Sequence[Number] | None = None,
+    *,
+    realizations: Mapping[World, Sequence[Number]] | None = None,
+    compress: bool = True,
+) -> DualUpperCertificate:
+    """Construct a verified upper bound ``U(p) = C*(p) >= V_arb`` from candidate worlds.
+
+    If ``weights`` is omitted, solves the small restricted dual master strictly over
+    ``worlds`` (zero global oracle calls) to obtain the tightest upper bound supported
+    on that pool. If ``realizations`` is omitted, selects optimal within-box payouts.
+    """
+    unique_worlds: list[World] = []
+    seen_worlds: set[World] = set()
+    for raw_world in worlds:
+        w = tuple(raw_world)
+        if not market.graph.contains(w):
+            raise ValueError(f"dual upper support world {w} is globally inadmissible")
+        if w not in seen_worlds:
+            seen_worlds.add(w)
+            unique_worlds.append(w)
+    if not unique_worlds:
+        raise ValueError("dual upper certificate requires at least one admissible world")
+
+    if weights is None:
+        if realizations is not None:
+            raise ValueError("explicit realizations require explicit weights")
+        master, _, rows_of = _init_master(market)
+        world_cols = [_add_world(master, market, rows_of, w) for w in unique_worlds]
+        solution = master.solve()
+        if solution.status is not LPStatus.OPTIMAL:
+            raise RuntimeError(f"restricted dual pool LP returned {solution.status.value}")
+        support = [(w, solution.x[col]) for w, col in zip(unique_worlds, world_cols) if solution.x[col] > 0]
+        fair_price, realized_map = _optimal_box_realizations(market, support)
+    else:
+        if len(weights) != len(worlds):
+            raise ValueError("one weight is required per world")
+        agg_weights: dict[World, Fraction] = {}
+        for raw_world, raw_w in zip(worlds, weights):
+            w = tuple(raw_world)
+            wf = as_fraction(raw_w)
+            if wf < 0:
+                raise ValueError("dual upper weights must be non-negative")
+            if wf > 0:
+                agg_weights[w] = agg_weights.get(w, Fraction(0)) + wf
+        if sum(agg_weights.values(), Fraction(0)) != 1:
+            raise ValueError("dual upper weights must sum to one")
+        support = list(agg_weights.items())
+        if realizations is None:
+            fair_price, realized_map = _optimal_box_realizations(market, support)
+        else:
+            n = len(market.instruments)
+            realized_map = {}
+            price_acc = [Fraction(0)] * n
+            for w, mass in support:
+                if w not in realizations:
+                    raise ValueError(f"missing realization for support world {w}")
+                vec = tuple(as_fraction(v) for v in realizations[w])
+                market._validate_vector(vec)
+                box = market.payoff_box(w)
+                for i in range(n):
+                    if not (box[i].lo <= vec[i] <= box[i].hi):
+                        raise ValueError("realization lies outside its world payoff box")
+                    price_acc[i] += mass * vec[i]
+                realized_map[w] = vec
+            fair_price = tuple(price_acc)
+
+    if compress and len(support) > len(market.instruments) + 1:
+        reduced = caratheodory_reduce([realized_map[w] for w, _ in support], [m for _, m in support])
+        measure = tuple((support[idx][0], mass) for idx, mass in reduced)
+    else:
+        measure = tuple(support)
+    cert = DualUpperCertificate(
+        fair_price=fair_price,
+        measure=measure,
+        realizations=tuple((w, realized_map[w]) for w, _ in measure),
+        upper_bound=market.conjugate(fair_price),
+    )
+    verify_dual_upper_certificate(market, cert)
+    return cert
+
+
+def verify_dual_upper_certificate(market: ClashMarket, certificate: DualUpperCertificate) -> None:
+    """Independently verify ``p in P_N`` and ``U = C*(p)`` in exact rationals (0 oracle calls)."""
+
+    def require(condition: bool, message: str) -> None:
+        if not condition:
+            raise ValueError(f"dual upper certificate rejected: {message}")
+
+    n = len(market.instruments)
+    require(bool(certificate.measure), "empty support measure")
+    require(type(certificate.upper_bound) is Fraction, "upper bound must be an exact Fraction")
+    seen_measure: set[World] = set()
+    total = Fraction(0)
+    for world, mass in certificate.measure:
+        require(world not in seen_measure, "duplicate support world")
+        seen_measure.add(world)
+        require(type(mass) is Fraction and mass > 0, "measure weights must be positive exact Fractions")
+        total += mass
+    require(total == 1, "measure weights do not sum to one")
+    market._validate_vector(certificate.fair_price)
+    realized = dict(certificate.realizations)
+    require(len(realized) == len(certificate.realizations), "duplicate realization records")
+    require(set(realized) == seen_measure, "realizations must match the measure support")
+    price = [Fraction(0)] * n
+    for world, mass in certificate.measure:
+        require(market.graph.contains(world), "support world is globally inadmissible")
+        vec = realized[world]
+        market._validate_vector(vec)
+        box = market.payoff_box(world)
+        for i in range(n):
+            require(box[i].lo <= vec[i] <= box[i].hi, "realization outside its payoff box")
+            price[i] += mass * vec[i]
+    require(tuple(price) == certificate.fair_price, "fair price is not the measure expectation")
+    require(market.conjugate(certificate.fair_price) == certificate.upper_bound, "upper bound differs from C*(p)")
+
+
+@dataclass(frozen=True, slots=True)
+class PrimalDualBracket:
+    """Simultaneous certified lower and upper bracket ``L <= V_arb <= U``.
+
+    Combines an executable one-sided fill plan + separator-message lower bound
+    with a sparse admissible world-mixture upper bound. Supports immediate
+    execution (when ``L > exec_threshold``), provable pruning without calling
+    the global solver (when ``U <= prune_threshold``), and gap-guided refinement.
+    """
+
+    primal: PortfolioBound
+    dual: DualUpperCertificate
+
+    @property
+    def lower_bound(self) -> Fraction:
+        return self.primal.surplus
+
+    @property
+    def upper_bound(self) -> Fraction:
+        return self.dual.upper_bound
+
+    @property
+    def gap(self) -> Fraction:
+        return self.upper_bound - self.lower_bound
+
+    @property
+    def is_exact(self) -> bool:
+        return self.gap == 0
+
+    def decision(
+        self,
+        *,
+        exec_threshold: Number = 0,
+        prune_threshold: Number = 0,
+    ) -> str:
+        """Return ``'executable'``, ``'pruned'``, or ``'refinable'`` from the exact bracket."""
+        exec_t = as_fraction(exec_threshold)
+        prune_t = as_fraction(prune_threshold)
+        if self.lower_bound > exec_t:
+            return "executable"
+        if self.upper_bound <= prune_t:
+            return "pruned"
+        return "refinable"
+
+
+def bracket_portfolio(
+    market: ClashMarket,
+    portfolio: Sequence[Number],
+    *,
+    upper_worlds: Sequence[World],
+    upper_weights: Sequence[Number] | None = None,
+    upper_realizations: Mapping[World, Sequence[Number]] | None = None,
+    feasible_world: World | None = None,
+    max_updates: int = 100,
+    time_limit_seconds: float | None = None,
+    warm_start: PricingBound | None = None,
+    compress_dual: bool = True,
+) -> PrimalDualBracket:
+    """Build and verify a simultaneous ``[L, U]`` primal-dual bracket with zero global oracle calls."""
+    dual = build_dual_upper_certificate(
+        market, upper_worlds, upper_weights, realizations=upper_realizations, compress=compress_dual,
+    )
+    witness = dual.measure[0][0] if feasible_world is None else tuple(feasible_world)
+    primal = bound_portfolio(
+        market, portfolio, feasible_world=witness,
+        max_updates=max_updates, time_limit_seconds=time_limit_seconds, warm_start=warm_start,
+    )
+    bracket = PrimalDualBracket(primal, dual)
+    verify_primal_dual_bracket(market, bracket)
+    return bracket
+
+
+def verify_primal_dual_bracket(market: ClashMarket, bracket: PrimalDualBracket) -> None:
+    """Independently verify both sides of ``L <= V_arb <= U`` without a global solve."""
+    verify_portfolio_bound(market, bracket.primal)
+    verify_dual_upper_certificate(market, bracket.dual)
+    if bracket.lower_bound > bracket.upper_bound:
+        raise ValueError("primal-dual bracket rejected: lower bound exceeds upper bound")
+
+
+class ActionTier(enum.Enum):
+    """Explicit separation between certified arbitrage and risk-budgeted statistical actions."""
+
+    TIER_1_CERTIFIED_ARB = "tier-1-certified-arbitrage"
+    TIER_2_RISK_BUDGETED = "tier-2-risk-budgeted"
+    INADMISSIBLE = "inadmissible"
+
+
+@dataclass(frozen=True, slots=True)
+class ActionAdmissibility:
+    """Funded admissibility classification of a certified candidate portfolio bound."""
+
+    tier: ActionTier
+    worst_case_surplus: Fraction
+    required_risk_budget: Fraction
+    available_risk_budget: Fraction
+    expected_net_value: Fraction | None = None
+
+    @property
+    def admissible(self) -> bool:
+        return self.tier is not ActionTier.INADMISSIBLE
+
+
+def classify_action(
+    bound: PortfolioBound,
+    *,
+    available_risk_budget: Number,
+    expected_net_value: Number | None = None,
+) -> ActionAdmissibility:
+    """Classify an executable ``PortfolioBound`` under the two-tier funding boundary.
+
+    - ``TIER_1_CERTIFIED_ARB``: ``surplus > 0`` (guaranteed positive profit in every world;
+      requires zero risk-budget draw).
+    - ``TIER_2_RISK_BUDGETED``: ``surplus <= 0`` but ``-surplus <= available_risk_budget``
+      (worst-case loss across all admissible worlds stays inside the hard equity floor;
+      never labeled as a guaranteed-profit certificate).
+    - ``INADMISSIBLE``: worst-case loss exceeds ``available_risk_budget``.
+    """
+    budget = as_fraction(available_risk_budget)
+    if budget < 0:
+        raise ValueError("available risk budget cannot be negative")
+    ev = None if expected_net_value is None else as_fraction(expected_net_value)
+    surplus = bound.surplus
+    if surplus > 0:
+        return ActionAdmissibility(ActionTier.TIER_1_CERTIFIED_ARB, surplus, Fraction(0), budget, ev)
+    draw = -surplus
+    if draw <= budget:
+        return ActionAdmissibility(ActionTier.TIER_2_RISK_BUDGETED, surplus, draw, budget, ev)
+    return ActionAdmissibility(ActionTier.INADMISSIBLE, surplus, draw, budget, ev)
+
+
+@dataclass(frozen=True, slots=True)
 class ClashTelemetry:
     master_solves: int
     worlds_generated: int
@@ -509,6 +814,15 @@ class ClashCertificate:
     @property
     def duality_gap(self) -> Fraction:
         return self.dual_value - self.surplus
+
+    def to_dual_upper(self) -> DualUpperCertificate:
+        """Extract the optimal dual witness as a standalone ``DualUpperCertificate``."""
+        return DualUpperCertificate(
+            fair_price=self.fair_price,
+            measure=self.measure,
+            realizations=self.realizations,
+            upper_bound=self.dual_value,
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -654,28 +968,14 @@ def solve_clash(
     # Dual witness.  E[y_lo] and E[y_hi] come from the master's measure; the fair
     # price of each instrument is the point of [E[y_lo], E[y_hi]] nearest its spread.
     support = [(w, solution.x[j]) for w, j in zip(worlds, world_columns) if solution.x[j] > 0]
-    boxes = {w: market.payoff_box(w) for w, _ in support}
-    fair_price, blend = [], []
-    for i, instrument in enumerate(market.instruments):
-        low = sum((m * boxes[w][i].lo for w, m in support), Fraction(0))
-        high = sum((m * boxes[w][i].hi for w, m in support), Fraction(0))
-        price = low
-        if instrument.book.bids:
-            price = max(price, min(high, instrument.book.bids[0].price))
-        if instrument.book.asks:
-            price = min(price, max(low, instrument.book.asks[0].price))
-        fair_price.append(price)
-        blend.append((price - low) / (high - low) if high > low else Fraction(0))
-    realized = {
-        w: tuple(boxes[w][i].lo + blend[i] * boxes[w][i].width for i in range(n)) for w, _ in support
-    }
+    fair_price, realized = _optimal_box_realizations(market, support)
     reduced = caratheodory_reduce([realized[w] for w, _ in support], [m for _, m in support])
     measure = tuple((support[j][0], mass) for j, mass in reduced)
     canonical_fills = market.canonical_fills(portfolio)
     certificate = ClashCertificate(
         primal=primal,
         fills=canonical_fills,
-        fair_price=tuple(fair_price),
+        fair_price=fair_price,
         measure=measure,
         realizations=tuple((w, realized[w]) for w, _ in measure),
         dual_value=market.conjugate(fair_price),

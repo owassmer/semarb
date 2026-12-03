@@ -31,7 +31,8 @@ import random
 
 from semarb.core.execution_guards import (
     CredalBand, DualESRMonitor, FundedCredalRiskBudget, INFORMED,
-    PhysicalQueueKernel, QueueCancelPolicy, UNINFORMED,
+    MixtureESRMonitor, PhysicalQueueKernel, QueueCancelPolicy, UNINFORMED,
+    bss_stopping_path_bound, shrunk_likelihood_ratio_evalue, verify_likelihood_ratio_law,
 )
 
 
@@ -136,14 +137,62 @@ def _build_tables(
     return norm_f, tox_f, mu0
 
 
+def _generic_alt_kernels(normal: PhysicalQueueKernel) -> tuple[PhysicalQueueKernel, ...]:
+    """Generic 3-point bank of elevated-toxicity alternatives constructed solely from ``normal``.
+
+    Uses fixed hazard/cancel multipliers ``(2x, 4x, 6x)`` and mildly reduced join intensity
+    on the exact same uniformization clock ``normal.uniformization_rate``, with zero access
+    to the true hidden ``toxic`` kernel parameters. Because every alternative strictly
+    increases total exit intensity at every state, quiet self-loops always have ratio < 1.
+    """
+    cap = normal.physical_depth_cap
+    alts: list[PhysicalQueueKernel] = []
+    for mult in (2, 4, 6):
+        cancel = normal.cancel_per_lot * mult
+        join = normal.join * F(3, 4)
+        sweep = [F(0)] + [normal.sweep[d] * mult for d in range(1, cap + 1)]
+        alts.append(PhysicalQueueKernel(
+            cap, normal.market_order, cancel, join, sweep,
+            uniformization_rate=normal.uniformization_rate,
+        ))
+    return tuple(alts)
+
+
+def _build_lr_tables(
+    normal: PhysicalQueueKernel,
+    alts: tuple[PhysicalQueueKernel, ...],
+) -> tuple[tuple[dict[tuple[int, int], dict[object, float]], ...], float]:
+    """Build exact-verified likelihood-ratio alternative tables and quiet-step max factor."""
+    cap = normal.physical_depth_cap
+    alt_tables: list[dict[tuple[int, int], dict[object, float]]] = [{} for _ in alts]
+    max_quiet_ratio = 0.0
+    for d in range(1, cap + 1):
+        for q in range(d):
+            ln = _law(normal, q, d)
+            p0_quiet = float(ln.get((q, d), F(0)))
+            for idx, alt in enumerate(alts):
+                la = _law(alt, q, d)
+                # Verify exact rational null expectation <= 1 for unit weight.
+                assert verify_likelihood_ratio_law(ln, la, weight=F(1)) <= 1
+                alt_tables[idx][(q, d)] = {o: float(p) for o, p in la.items()}
+                if p0_quiet > 0.0:
+                    ratio_q = float(la.get((q, d), F(0))) / p0_quiet
+                    if ratio_q > max_quiet_ratio:
+                        max_quiet_ratio = ratio_q
+    return tuple(alt_tables), max_quiet_ratio
+
+
+def _quiet_horizon_max_from_e(e_quiet: float, horizon: int) -> float:
+    if e_quiet <= 0.0:
+        return 0.0
+    if abs(1.0 - e_quiet) < 1e-12:
+        return float(horizon)
+    return e_quiet * (1.0 - e_quiet ** horizon) / (1.0 - e_quiet)
+
+
 def _quiet_horizon_max(mu0_min: float, bet: float, horizon: int) -> float:
     """Exact R_H along a constant quiet path with e = 1 - bet * mu0_min, starting at R_0 = 0."""
-    e = max(1.0 - bet * mu0_min, 0.0)
-    if e == 0.0:
-        return 0.0
-    if abs(1.0 - e) < 1e-12:
-        return float(horizon)
-    return e * (1.0 - e ** horizon) / (1.0 - e)
+    return _quiet_horizon_max_from_e(max(1.0 - bet * mu0_min, 0.0), horizon)
 
 
 class _BeliefPOMDP:
@@ -218,6 +267,105 @@ class _BeliefPOMDP:
         denom = (1.0 - belief) * pn + belief * pt
         b_post = (belief * pt) / denom if denom > 0.0 else belief
         return b_post * (1.0 - self.p10) + (1.0 - b_post) * self.p01
+
+    def expected_hold_value(self, t_order: int, ahead: int, depth: int, belief: float) -> float:
+        """Exact causal conditional expectation E[W_{t+1} | F_t, HOLD] under belief b."""
+        ln = self.norm_f[(ahead, depth)]
+        lt = self.tox_f[(ahead, depth)]
+        nxt = self.values[t_order + 1]
+        expected = 0.0
+        for o in set(ln) | set(lt):
+            pn = ln.get(o, 0.0)
+            pt = lt.get(o, 0.0)
+            p_obs = (1.0 - belief) * pn + belief * pt
+            if p_obs <= 0.0:
+                continue
+            if o is UNINFORMED:
+                expected += p_obs * self.gain
+            elif o is INFORMED:
+                expected -= p_obs * self.loss
+            else:
+                b_post = (belief * pt) / p_obs
+                b_next = b_post * (1.0 - self.p10) + (1.0 - b_post) * self.p01
+                expected += p_obs * self._interp(nxt[o], b_next)  # type: ignore[index]
+        return expected
+
+    def continuation_value(self, t_order: int, ahead: int, depth: int, belief: float) -> float:
+        if t_order >= self.config.order_horizon:
+            return 0.0
+        return self._interp(self.values[t_order][(ahead, depth)], belief)
+
+
+def _evaluate_bss_upper_bound(
+    sessions: list[list[tuple[int, int, int, list[tuple[int, int, int, object]], object]]],
+    pomdp: _BeliefPOMDP,
+) -> dict[str, float]:
+    """Compute exact-penalty Brown-Smith-Sun information-relaxation upper bound across sessions.
+
+    Because the dual penalty ``Z(tau_pomdp)`` has exact conditional mean zero under the
+    causal filtration, ``R(tau_pomdp) - Z(tau_pomdp)`` is an unbiased control-variate
+    estimator of ``E[R(tau_pomdp)]`` and satisfies ``U_i - (R_i - Z_i) >= 0`` pathwise
+    on every order and session.
+    """
+    session_uppers: list[float] = []
+    session_causal: list[float] = []
+    session_cv_causal: list[float] = []
+    for orders in sessions:
+        belief = 0.0
+        s_upper = 0.0
+        s_causal = 0.0
+        s_cv = 0.0
+        for _, _, _, events, terminal in orders:
+            stop_rewards = [0.0]
+            hold_post: list[float] = []
+            hold_exp: list[float] = []
+            stop_tau: int | None = None
+            for ot, q, l, outcome in events:
+                if stop_tau is None and pomdp.should_cancel(ot, q, l, belief):
+                    stop_tau = ot
+                exp_val = pomdp.expected_hold_value(ot, q, l, belief)
+                b_next = pomdp.update_belief(belief, q, l, outcome)
+                if outcome is UNINFORMED:
+                    post_val = pomdp.gain
+                    stop_rewards.append(pomdp.gain)
+                elif outcome is INFORMED:
+                    post_val = -pomdp.loss
+                    stop_rewards.append(-pomdp.loss)
+                else:
+                    post_val = pomdp.continuation_value(ot + 1, outcome[0], outcome[1], b_next)  # type: ignore[index]
+                    stop_rewards.append(0.0)
+                hold_post.append(post_val)
+                hold_exp.append(exp_val)
+                belief = b_next
+            tau = len(events) if stop_tau is None else stop_tau
+            pen_tau = sum(hold_post[s] - hold_exp[s] for s in range(tau))
+            r_tau = stop_rewards[tau]
+            u_ord = bss_stopping_path_bound(stop_rewards, hold_post, hold_exp)
+            assert u_ord + 1e-12 >= r_tau - pen_tau
+            s_upper += u_ord
+            s_causal += r_tau
+            s_cv += r_tau - pen_tau
+        session_uppers.append(s_upper)
+        session_causal.append(s_causal)
+        session_cv_causal.append(s_cv)
+    n = len(session_uppers)
+    total_upper = sum(session_uppers)
+    mean_upper = total_upper / n
+    var_upper = sum((x - mean_upper) ** 2 for x in session_uppers) / max(n - 1, 1)
+    se_total = math.sqrt(var_upper * n)
+    total_cv = sum(session_cv_causal)
+    gaps = [u - cv for u, cv in zip(session_uppers, session_cv_causal)]
+    mean_gap = sum(gaps) / n
+    var_gap = sum((g - mean_gap) ** 2 for g in gaps) / max(n - 1, 1)
+    se_gap_total = math.sqrt(var_gap * n)
+    return {
+        "total_upper_bound": round(total_upper, 6),
+        "total_upper_se": round(se_total, 6),
+        "belief_pomdp_raw_pnl": round(sum(session_causal), 6),
+        "belief_pomdp_cv_pnl": round(total_cv, 6),
+        "pathwise_duality_gap": round(total_upper - total_cv, 6),
+        "pathwise_duality_gap_se": round(se_gap_total, 6),
+    }
 
 
 def _generate_sessions(
@@ -294,6 +442,9 @@ def _evaluate_arm(
     bet: float = 6.0,
     threshold: float = 20.0,
     cooldown: int = 8,
+    norm_f: dict[tuple[int, int], dict[object, float]] | None = None,
+    alt_tables: tuple[dict[tuple[int, int], dict[object, float]], ...] = (),
+    lr_weight: float = 0.5,
 ) -> dict[str, object]:
     net_pnl = F(0)
     uninformed_fills = 0
@@ -305,14 +456,17 @@ def _evaluate_arm(
     spread_forfeited = F(0)
     toxic_loss_avoided = F(0)
     stationary_belief = config.p_normal_to_toxic / (config.p_normal_to_toxic + config.p_toxic_to_normal)
+    lr_priors = tuple(F(1, len(alt_tables)) for _ in alt_tables) if alt_tables else ()
 
     for orders in sessions:
         monitor = DualESRMonitor(threshold)
+        lr_monitor = MixtureESRMonitor(threshold, lr_priors) if arm == "queue_and_lr_esr" else None
         cooldown_until = -1
         belief = 0.0  # session begins in NORMAL
         for start_step, _, _, events, terminal in orders:
             # Determine if this entire order window is skipped due to active post-alarm cooldown.
-            in_cooldown = arm == "queue_and_detector" and start_step < cooldown_until
+            is_esr_arm = arm in ("queue_and_detector", "queue_and_lr_esr")
+            in_cooldown = is_esr_arm and start_step < cooldown_until
             cancelled = False
             if in_cooldown:
                 cooldown_skips += 1
@@ -322,14 +476,18 @@ def _evaluate_arm(
                     belief = pomdp.update_belief(belief, q, l, outcome)
             else:
                 if arm == "queue_and_detector" and monitor.alarmed and start_step >= cooldown_until:
-                    # Cooldown expired: resume posting with a fresh persistent detection epoch.
                     monitor = DualESRMonitor(threshold)
+                elif arm == "queue_and_lr_esr" and lr_monitor is not None and lr_monitor.alarmed and start_step >= cooldown_until:
+                    lr_monitor = MixtureESRMonitor(threshold, lr_priors)
                 for ot, q, l, outcome in events:
                     if not cancelled:
-                        if arm in ("queue_policy", "queue_and_detector") and policy.should_cancel(0, q, l, ot):
+                        if arm in ("queue_policy", "queue_and_detector", "queue_and_lr_esr") and policy.should_cancel(0, q, l, ot):
                             cancelled = True
                             cancellations += 1
                         elif arm == "queue_and_detector" and monitor.alarmed:
+                            cancelled = True
+                            cancellations += 1
+                        elif arm == "queue_and_lr_esr" and lr_monitor is not None and lr_monitor.alarmed:
                             cancelled = True
                             cancellations += 1
                         elif arm == "belief_pomdp" and pomdp.should_cancel(ot, q, l, belief):
@@ -339,7 +497,15 @@ def _evaluate_arm(
                     belief = pomdp.update_belief(belief, q, l, outcome)
                     if arm == "queue_and_detector" and not monitor.alarmed:
                         if monitor.observe_depletion(l, _next_depth(l, outcome), mu0[(q, l)], bet):
-                            # Trigger cooldown immediately upon alarm, even if this tick was terminal.
+                            cooldown_until = start_step + ot + 1 + cooldown
+                    elif arm == "queue_and_lr_esr" and lr_monitor is not None and not lr_monitor.alarmed:
+                        assert norm_f is not None
+                        p0 = norm_f[(q, l)].get(outcome, 0.0)
+                        ratios = [
+                            shrunk_likelihood_ratio_evalue(p0, tbl[(q, l)].get(outcome, 0.0), weight=lr_weight)
+                            for tbl in alt_tables
+                        ]
+                        if lr_monitor.observe_ratios(ratios):
                             cooldown_until = start_step + ot + 1 + cooldown
             if cancelled:
                 if terminal is UNINFORMED:
@@ -379,6 +545,8 @@ def run(config: SessionConfig = SessionConfig()) -> dict[str, object]:
     )
     assert funding.bid_admissible(F(1, 2), 1)
     norm_f, tox_f, mu0 = _build_tables(normal, toxic)
+    alt_kernels = _generic_alt_kernels(normal)
+    alt_tables, max_quiet_lr = _build_lr_tables(normal, alt_kernels)
     pomdp = _BeliefPOMDP(config, norm_f, tox_f)
 
     # Generate separate development and held-out evaluation sessions.
@@ -389,7 +557,7 @@ def run(config: SessionConfig = SessionConfig()) -> dict[str, object]:
     mu0_max = max(mu0.values())
     max_valid_bet = 1.0 / mu0_max
 
-    # Select (bet, threshold, cooldown) strictly on dev sessions subject to quiet-horizon safety R_H < A.
+    # Select (bet, threshold, cooldown) for depletion E-SR strictly on dev sessions.
     best_cfg: tuple[float, float, int] | None = None
     best_dev_pnl: F | None = None
     for bet in (2.0, 4.0, 6.0, 8.0):
@@ -413,13 +581,41 @@ def run(config: SessionConfig = SessionConfig()) -> dict[str, object]:
     chosen_bet, chosen_threshold, chosen_cooldown = best_cfg
     quiet_r_h = _quiet_horizon_max(mu0_min, chosen_bet, config.session_steps)
 
-    # Evaluate frozen policies on held-out test sessions.
+    # Select (weight, threshold, cooldown) for generic mixture LR E-SR strictly on dev sessions.
+    best_lr_cfg: tuple[float, float, int] | None = None
+    best_lr_dev_pnl: F | None = None
+    for weight in (0.25, 0.5, 0.75, 1.0):
+        e_quiet_lr = (1.0 - weight) + weight * max_quiet_lr
+        r_quiet_lr = _quiet_horizon_max_from_e(e_quiet_lr, config.session_steps)
+        for threshold in (15.0, 30.0, 60.0, 120.0, 240.0):
+            if threshold <= r_quiet_lr * 1.1:
+                continue
+            for cooldown in (4, 8, 16, 24):
+                dev_res = _evaluate_arm(
+                    "queue_and_lr_esr", dev_sessions, config, policy, pomdp, mu0,
+                    threshold=threshold, cooldown=cooldown,
+                    norm_f=norm_f, alt_tables=alt_tables, lr_weight=weight,
+                )
+                pnl = dev_res["net_pnl"]
+                assert isinstance(pnl, F)
+                if best_lr_dev_pnl is None or pnl > best_lr_dev_pnl:
+                    best_lr_dev_pnl = pnl
+                    best_lr_cfg = (weight, threshold, cooldown)
+    assert best_lr_cfg is not None
+    lr_weight, lr_threshold, lr_cooldown = best_lr_cfg
+    lr_quiet_r_h = _quiet_horizon_max_from_e((1.0 - lr_weight) + lr_weight * max_quiet_lr, config.session_steps)
+
+    # Evaluate all frozen policies on held-out test sessions.
     arms: dict[str, dict[str, object]] = {}
-    for arm in ("funded_hold", "queue_policy", "queue_and_detector", "belief_pomdp"):
+    for arm in ("funded_hold", "queue_policy", "queue_and_detector", "queue_and_lr_esr", "belief_pomdp"):
         arms[arm] = _evaluate_arm(
             arm, eval_sessions, config, policy, pomdp, mu0,
-            bet=chosen_bet, threshold=chosen_threshold, cooldown=chosen_cooldown,
+            bet=chosen_bet,
+            threshold=lr_threshold if arm == "queue_and_lr_esr" else chosen_threshold,
+            cooldown=lr_cooldown if arm == "queue_and_lr_esr" else chosen_cooldown,
+            norm_f=norm_f, alt_tables=alt_tables, lr_weight=lr_weight,
         )
+    bss_bound = _evaluate_bss_upper_bound(eval_sessions, pomdp)
     baseline = arms["funded_hold"]["net_pnl"]
     assert isinstance(baseline, F)
     for row in arms.values():
@@ -447,6 +643,16 @@ def run(config: SessionConfig = SessionConfig()) -> dict[str, object]:
             "quiet_guard_satisfied": quiet_r_h < chosen_threshold,
             "dev_net_pnl": float(best_dev_pnl),
         },
+        "frozen_lr_esr_policy": {
+            "generic_alt_multipliers": [2, 4, 6],
+            "shrinkage_weight": lr_weight,
+            "threshold": lr_threshold,
+            "cooldown_steps": lr_cooldown,
+            "quiet_session_R_bound": round(lr_quiet_r_h, 4),
+            "quiet_guard_satisfied": lr_quiet_r_h < lr_threshold,
+            "dev_net_pnl": float(best_lr_dev_pnl),
+        },
+        "information_relaxation_upper_bound": bss_bound,
         "arms": {
             arm: {k: float(v) if isinstance(v, F) else v for k, v in row.items()}
             for arm, row in arms.items()

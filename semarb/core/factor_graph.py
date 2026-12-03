@@ -29,6 +29,7 @@ __all__ = [
     "World", "SemanticFactorGraph", "PricedWorld", "CliqueAdditiveOracle",
     "PricingBound", "verify_pricing_bound",
     "BranchLeaf", "BranchBoundCertificate", "verify_branch_bound",
+    "MergedGraphMap", "RefinementCandidate",
 ]
 
 World = tuple[int, ...]
@@ -118,6 +119,53 @@ class BranchBoundCertificate:
     pruned_infeasible: tuple[tuple[tuple[int, int], ...], ...]
     nodes_expanded: int
     seconds: float
+
+
+@dataclass(frozen=True, slots=True)
+class MergedGraphMap:
+    """Exact world-preserving clique-merge refinement of a factor graph.
+
+    Joining a subset of cliques into one exact joint table preserves the global
+    world set ``Omega`` identically while strictly tightening the pairwise
+    local-polytope relaxation whenever the merged cliques cover a frustrated
+    cycle or higher-order interaction.
+    """
+
+    original: SemanticFactorGraph
+    refined: SemanticFactorGraph
+    merged_cliques: tuple[int, ...]
+    merged_clique_index: int
+    kept_clique_map: tuple[tuple[int, int], ...]
+    _row_sources: tuple[tuple[int, ...], ...]
+
+    def lift_objective(self, psi: Sequence[Number]) -> tuple[Fraction, ...]:
+        """Map any clique-additive objective ``psi`` onto an exact equivalent on ``refined``."""
+        objective = tuple(as_fraction(v) for v in psi)
+        if len(objective) != self.original.num_states:
+            raise ValueError("psi needs one value per clique state of the original graph")
+        lifted: list[Fraction] = []
+        for orig_k, _ in self.kept_clique_map:
+            start, stop = self.original.state_range(orig_k).start, self.original.state_range(orig_k).stop
+            lifted.extend(objective[start:stop])
+        for sources in self._row_sources:
+            lifted.append(sum((objective[idx] for idx in sources), Fraction(0)))
+        return tuple(lifted)
+
+
+@dataclass(frozen=True, slots=True)
+class RefinementCandidate:
+    """Evaluated higher-order clique-merge refinement candidate ranked by bound gain per time."""
+
+    cliques: tuple[int, ...]
+    merged_table_size: int
+    bound_gain: Fraction
+    refined_bound: PricingBound
+    seconds: float
+    merged_map: MergedGraphMap
+
+    @property
+    def gain_per_second(self) -> float:
+        return float(self.bound_gain) / max(self.seconds, 1e-9)
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,6 +293,155 @@ class SemanticFactorGraph:
         if len(portfolio) != self.num_states or any(type(v) is not Fraction for v in portfolio):
             raise ValueError("portfolio needs one exact Fraction per clique state")
         return sum((portfolio[index] for index in self.column(world)), Fraction(0))
+
+    # -- structural region expansion (clique merging) ---------------------- #
+
+    def merge_cliques(
+        self, clique_indices: Sequence[int], *, max_table_size: int | None = None,
+    ) -> MergedGraphMap:
+        """Join ``clique_indices`` into one exact joint clique, preserving ``Omega`` identically."""
+        chosen = tuple(dict.fromkeys(clique_indices))
+        if len(chosen) < 2:
+            raise ValueError("merge_cliques requires at least two distinct cliques")
+        for k in chosen:
+            self._validate_clique(k)
+        chosen_set = set(chosen)
+
+        # Sequentially hash-join the selected clique tables on shared variables.
+        cur_vars: list[int] = []
+        # Each entry tracks (row_tuple_in_cur_vars, tuple_of_original_global_state_indices).
+        combined: list[tuple[Row, tuple[int, ...]]] = [((), ())]
+        for k in chosen:
+            sc = self.cliques[k]
+            base = self._offsets[k]
+            rows = self.tables[k]
+            pos_existing = {u: i for i, u in enumerate(cur_vars)}
+            shared = [(i, pos_existing[u]) for i, u in enumerate(sc) if u in pos_existing]
+            new_indices = [i for i, u in enumerate(sc) if u not in pos_existing]
+            next_vars = cur_vars + [sc[i] for i in new_indices]
+            if not shared:
+                if max_table_size is not None and len(combined) * len(rows) > max_table_size:
+                    raise ValueError("merged clique table exceeds max_table_size")
+                nxt = [
+                    (r1 + r2, src1 + (base + r_idx,))
+                    for r1, src1 in combined
+                    for r_idx, r2 in enumerate(rows)
+                ]
+            else:
+                by_sh: dict[Row, list[tuple[Row, int]]] = {}
+                for r_idx, r2 in enumerate(rows):
+                    skey = tuple(r2[i] for i, _ in shared)
+                    by_sh.setdefault(skey, []).append((tuple(r2[i] for i in new_indices), base + r_idx))
+                nxt = []
+                for r1, src1 in combined:
+                    skey = tuple(r1[j] for _, j in shared)
+                    matches = by_sh.get(skey)
+                    if matches:
+                        if max_table_size is not None and len(nxt) + len(matches) > max_table_size:
+                            raise ValueError("merged clique table exceeds max_table_size")
+                        for tail, g_idx in matches:
+                            nxt.append((r1 + tail, src1 + (g_idx,)))
+            combined = nxt
+            cur_vars = next_vars
+            if not combined:
+                raise FactualContradiction("merged clique region has no admissible assignment (K_fact)")
+
+        # Canonicalize merged clique variable order and sort merged rows to match SemanticFactorGraph.
+        merged_scope = tuple(sorted(cur_vars))
+        perm = tuple(cur_vars.index(u) for u in merged_scope)
+        reordered = sorted((tuple(row[p] for p in perm), src) for row, src in combined)
+        merged_table = tuple(row for row, _ in reordered)
+        row_sources = tuple(src for _, src in reordered)
+
+        new_cliques: list[tuple[int, ...]] = []
+        new_tables: list[tuple[Row, ...]] = []
+        kept_map: list[tuple[int, int]] = []
+        for k in range(self.num_cliques):
+            if k not in chosen_set:
+                kept_map.append((k, len(new_cliques)))
+                new_cliques.append(self.cliques[k])
+                new_tables.append(self.tables[k])
+        merged_idx = len(new_cliques)
+        new_cliques.append(merged_scope)
+        new_tables.append(merged_table)
+        refined = SemanticFactorGraph(self.alphabet_sizes, tuple(new_cliques), tuple(new_tables))
+        return MergedGraphMap(
+            original=self,
+            refined=refined,
+            merged_cliques=chosen,
+            merged_clique_index=merged_idx,
+            kept_clique_map=tuple(kept_map),
+            _row_sources=row_sources,
+        )
+
+    def propose_merges(
+        self,
+        psi: Sequence[Number],
+        base_bound: PricingBound | None = None,
+        *,
+        max_cycle_len: int = 5,
+        max_candidates: int = 8,
+        max_table_size: int = 2048,
+        max_updates: int = 100,
+    ) -> tuple[RefinementCandidate, ...]:
+        """Discover small cyclic/overlapping clique regions and rank them by exact bound gain."""
+        objective = tuple(as_fraction(v) for v in psi)
+        if base_bound is None:
+            base_bound = self.lower_bound(objective, max_updates=max_updates)
+
+        # Build clique-overlap adjacency from separators.
+        adj: list[set[int]] = [set() for _ in range(self.num_cliques)]
+        for sep in self._separators():
+            adj[sep.left].add(sep.right)
+            adj[sep.right].add(sep.left)
+
+        # Collect shortest chordless cycles (length 3..max_cycle_len) and overlapping pairs.
+        candidate_sets: list[tuple[int, ...]] = []
+        seen_sets: set[tuple[int, ...]] = set()
+        for start in range(self.num_cliques):
+            # BFS for short cycles rooted at start using cliques >= start.
+            queue: list[tuple[int, tuple[int, ...]]] = [(start, (start,))]
+            while queue and len(candidate_sets) < max_candidates * 4:
+                node, path = queue.pop(0)
+                for nxt in sorted(adj[node]):
+                    if nxt == start and len(path) >= 3:
+                        key = tuple(sorted(path))
+                        if key not in seen_sets:
+                            seen_sets.add(key)
+                            candidate_sets.append(key)
+                    elif len(path) < max_cycle_len and nxt > start and nxt not in path:
+                        queue.append((nxt, path + (nxt,)))
+        if len(candidate_sets) < max_candidates:
+            for sep in self._separators():
+                key = (sep.left, sep.right)
+                if key not in seen_sets:
+                    seen_sets.add(key)
+                    candidate_sets.append(key)
+
+        evaluated: list[RefinementCandidate] = []
+        for cliques in candidate_sets[: max_candidates * 2]:
+            t0 = time.perf_counter()
+            try:
+                merged_map = self.merge_cliques(cliques, max_table_size=max_table_size)
+            except (ValueError, FactualContradiction):
+                continue
+            lifted = merged_map.lift_objective(objective)
+            try:
+                refined_bound = merged_map.refined.lower_bound(lifted, max_updates=max_updates)
+            except FactualContradiction:
+                continue
+            elapsed = time.perf_counter() - t0
+            gain = refined_bound.lower_bound - base_bound.lower_bound
+            evaluated.append(RefinementCandidate(
+                cliques=cliques,
+                merged_table_size=len(merged_map.refined.tables[merged_map.merged_clique_index]),
+                bound_gain=gain,
+                refined_bound=refined_bound,
+                seconds=elapsed,
+                merged_map=merged_map,
+            ))
+        evaluated.sort(key=lambda c: (c.bound_gain, c.gain_per_second), reverse=True)
+        return tuple(evaluated[:max_candidates])
 
     # -- graph-owned pricing ----------------------------------------------- #
 

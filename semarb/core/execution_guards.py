@@ -54,6 +54,11 @@ __all__ = [
     "depletion_fraction",
     "betting_e_value",
     "calibration_e_values",
+    "shrunk_likelihood_ratio_evalue",
+    "verify_likelihood_ratio_law",
+    "MixtureESRMonitor",
+    "bss_stopping_path_bound",
+    "exact_bss_stopping_tree",
 ]
 
 
@@ -1336,3 +1341,246 @@ def calibration_e_values(
     above = 1.0 + bet_above * (outcome - band_hi)
     below = 1.0 + bet_below * (band_lo - outcome)
     return max(above, 0.0), max(below, 0.0)
+
+
+# --------------------------------------------------------------------------- #
+# Adaptive likelihood-ratio mixture E-SR and Brown-Smith-Sun stopping duality
+# --------------------------------------------------------------------------- #
+
+
+def shrunk_likelihood_ratio_evalue(
+    p_null: float, p_alt: float, *, weight: float = 1.0,
+) -> float:
+    """Shrunk likelihood-ratio e-value ``(1 - weight) + weight * (p_alt / p_null)``.
+
+    For any predictable ``weight in [0, 1]`` and any nonnegative sub-probability
+    alternative ``P_alt`` whose support lies within ``supp(P_null)``, the result is
+    nonnegative and has conditional expectation at most ``1`` under ``P_null``.
+    """
+    w = float(weight)
+    pn, pa = float(p_null), float(p_alt)
+    if not (0.0 <= w <= 1.0):
+        raise ValueError("shrinkage weight must lie in [0, 1]")
+    if pn < 0.0 or pa < 0.0 or not (math.isfinite(pn) and math.isfinite(pa)):
+        raise ValueError("probabilities must be finite and non-negative")
+    if pn == 0.0:
+        if pa == 0.0:
+            return 1.0
+        raise ValueError("alternative places positive mass outside null support")
+    return (1.0 - w) + w * (pa / pn)
+
+
+def verify_likelihood_ratio_law(
+    null_law: Mapping[object, Fraction],
+    alt_law: Mapping[object, Fraction],
+    *,
+    weight: Number = 1,
+) -> Fraction:
+    """Compute exact rational ``E_{P0}[e(O)]`` and assert validity (``<= 1``)."""
+    w = as_fraction(weight)
+    if not (0 <= w <= 1):
+        raise ValueError("shrinkage weight must lie in [0, 1]")
+    if any(type(p) is not Fraction or p < 0 for p in null_law.values()):
+        raise ValueError("null_law must contain non-negative exact Fractions")
+    if any(type(p) is not Fraction or p < 0 for p in alt_law.values()):
+        raise ValueError("alt_law must contain non-negative exact Fractions")
+    if sum(null_law.values(), Fraction(0)) != 1:
+        raise ValueError("null_law must sum to one")
+    if sum(alt_law.values(), Fraction(0)) > 1:
+        raise ValueError("alt_law total mass cannot exceed one")
+    mean = Fraction(0)
+    for outcome, p0 in null_law.items():
+        if p0 == 0:
+            continue
+        p1 = alt_law.get(outcome, Fraction(0))
+        e = (Fraction(1) - w) + w * (p1 / p0)
+        if e < 0:
+            raise ValueError("likelihood-ratio e-value became negative")
+        mean += p0 * e
+    if mean > 1:
+        raise ValueError("likelihood-ratio e-value has null expectation above 1")
+    return mean
+
+
+class MixtureESRMonitor:
+    """Funded Shiryaev-Roberts mixture monitor over a finite bank of alternatives.
+
+    Maintains one ``FundedESR`` stream per candidate alternative ``k`` with fixed
+    simplex prior weights ``pi_k > 0`` (``sum pi_k = 1``). Each observation splits
+    a predictable stake ``w`` across the components (``w_k = pi_k * w``), so total
+    cumulative settled stake is conserved at ``S`` and aggregate wealth
+    ``R = sum_k R^{(k)}`` satisfies ``E_0[R_t - S_t | F_{t-1}] <= R_{t-1} - S_{t-1}``
+    under the null whenever every component e-value has null mean ``<= 1``.
+    """
+
+    __slots__ = ("threshold", "prior_weights", "_streams", "_alarmed")
+
+    def __init__(
+        self,
+        threshold: float,
+        prior_weights: Sequence[Number],
+    ) -> None:
+        if not (0.0 < threshold < math.inf):
+            raise ValueError("alarm threshold must be finite and positive")
+        weights = tuple(as_fraction(w) for w in prior_weights)
+        if not weights or any(w <= 0 for w in weights):
+            raise ValueError("prior_weights must be a non-empty sequence of positive numbers")
+        if sum(weights, Fraction(0)) != 1:
+            raise ValueError("prior_weights must sum to one")
+        self.threshold = float(threshold)
+        self.prior_weights = weights
+        self._streams = tuple(FundedESR() for _ in weights)
+        self._alarmed = False
+
+    @property
+    def num_components(self) -> int:
+        return len(self._streams)
+
+    @property
+    def alarmed(self) -> bool:
+        return self._alarmed
+
+    @property
+    def S(self) -> Fraction:
+        return sum((s.S for s in self._streams), Fraction(0))
+
+    @property
+    def settled_stake(self) -> Fraction:
+        return self.S
+
+    @property
+    def component_wealths(self) -> tuple[float, ...]:
+        return tuple(s.R for s in self._streams)
+
+    @property
+    def log_R(self) -> float:
+        acc = -math.inf
+        for s in self._streams:
+            acc = _log_add_exp(acc, s.log_R)
+        return acc
+
+    @property
+    def R(self) -> float:
+        return sum(s.R for s in self._streams)
+
+    @property
+    def wealth(self) -> float:
+        return self.R
+
+    def observe_ratios(self, e_values: Sequence[float], stake: Number = 1) -> bool:
+        """Feed one aligned vector of component e-values and check the aggregate alarm."""
+        if len(e_values) != len(self._streams):
+            raise ValueError("one e-value is required per mixture component")
+        total_stake = as_fraction(stake)
+        if total_stake < 0:
+            raise ValueError("stake must be non-negative")
+        for stream, weight, e in zip(self._streams, self.prior_weights, e_values):
+            stream.settled(e, stake=total_stake * weight)
+        if self.log_R >= math.log(self.threshold):
+            self._alarmed = True
+        return self._alarmed
+
+
+def bss_stopping_path_bound(
+    stop_rewards: Sequence[float],
+    hold_post_values: Sequence[float],
+    hold_expected_values: Sequence[float],
+) -> float:
+    """Brown-Smith-Sun information-relaxation upper bound along one stopping trajectory.
+
+    For a realized episode of length ``T = len(hold_post_values)`` (so candidate
+    stopping times are ``tau = 0, 1, ..., T`` with realized stop/terminal rewards
+    ``stop_rewards[0..T]``):
+    - ``hold_post_values[s]`` is ``W_{s+1}(O_s)`` (realized terminal reward or
+      causal continuation approximation ``V_hat_{s+1}(S_{s+1})`` after holding at step ``s``).
+    - ``hold_expected_values[s]`` is ``E[W_{s+1}(O_s) | F_s, HOLD]`` (must equal or
+      upper-bound the exact conditional expectation under the causal filtration).
+
+    The dual penalty ``Z(tau) = sum_{s < tau} (W_{s+1}(O_s) - E[W_{s+1} | F_s])`` has
+    nonpositive expectation under every causal stopping time ``tau``, so
+    ``max_{tau} (stop_rewards[tau] - Z(tau))`` has expectation ``>= V*`` (and equals
+    ``V*`` identically on every path when ``V_hat = V*``).
+    """
+    t_len = len(hold_post_values)
+    if len(hold_expected_values) != t_len or len(stop_rewards) != t_len + 1:
+        raise ValueError("stop_rewards must have length len(hold_post_values) + 1")
+    best = float(stop_rewards[0])
+    cum_penalty = 0.0
+    for s in range(t_len):
+        cum_penalty += float(hold_post_values[s]) - float(hold_expected_values[s])
+        candidate = float(stop_rewards[s + 1]) - cum_penalty
+        if candidate > best:
+            best = candidate
+    return best
+
+
+def exact_bss_stopping_tree(
+    kernel: QueueKernel,
+    horizon: int,
+    gain: Number,
+    loss: Number,
+    init_ahead: int,
+    init_depth: int,
+    value_hat: Mapping[tuple[int, int, int], Fraction],
+) -> tuple[Fraction, Fraction, Fraction]:
+    """Compute exact rational ``(expected_bss_upper, min_path_upper, max_path_upper)``
+    over the full finite transition tree of ``kernel`` from ``(0, init_ahead, init_depth)``.
+
+    Zero Monte Carlo variance: enumerates the exact discrete probability measure on
+    paths of length ``<= horizon``. When ``value_hat`` equals the exact Bellman
+    value function ``V*``, all three returned rationals equal ``V*(0, init_ahead, init_depth)``.
+    """
+    g, c = as_fraction(gain), as_fraction(loss)
+    if type(horizon) is not int or horizon < 1:
+        raise ValueError("horizon must be a positive integer")
+    kernel.validate_state(init_ahead, init_depth)
+
+    def v_at(step: int, q: int, l: int) -> Fraction:
+        if step >= horizon:
+            return Fraction(0)
+        return value_hat.get((step, q, l), Fraction(0))
+
+    total_expected = Fraction(0)
+    min_path: Fraction | None = None
+    max_path: Fraction | None = None
+
+    def dfs(step: int, q: int, l: int, prob: Fraction, cum_pen: Fraction, best_so_far: Fraction) -> None:
+        nonlocal total_expected, min_path, max_path
+        if step == horizon:
+            val = max(best_so_far, Fraction(0) - cum_pen)
+            total_expected += prob * val
+            min_path = val if min_path is None else min(min_path, val)
+            max_path = val if max_path is None else max(max_path, val)
+            return
+        law = _law(kernel, step, q, l)
+        expected_w = Fraction(0)
+        for outcome, p in law.items():
+            if outcome is UNINFORMED:
+                expected_w += p * g
+            elif outcome is INFORMED:
+                expected_w -= p * c
+            else:
+                expected_w += p * v_at(step + 1, outcome[0], outcome[1])
+        for outcome, p in law.items():
+            next_prob = prob * p
+            if outcome is UNINFORMED:
+                next_pen = cum_pen + (g - expected_w)
+                val = max(best_so_far, g - next_pen)
+                total_expected += next_prob * val
+                min_path = val if min_path is None else min(min_path, val)
+                max_path = val if max_path is None else max(max_path, val)
+            elif outcome is INFORMED:
+                next_pen = cum_pen + (-c - expected_w)
+                val = max(best_so_far, -c - next_pen)
+                total_expected += next_prob * val
+                min_path = val if min_path is None else min(min_path, val)
+                max_path = val if max_path is None else max(max_path, val)
+            else:
+                nq, nl = outcome
+                next_pen = cum_pen + (v_at(step + 1, nq, nl) - expected_w)
+                next_best = max(best_so_far, Fraction(0) - next_pen)
+                dfs(step + 1, nq, nl, next_prob, next_pen, next_best)
+
+    dfs(0, init_ahead, init_depth, Fraction(1), Fraction(0), Fraction(0))
+    assert min_path is not None and max_path is not None
+    return total_expected, min_path, max_path

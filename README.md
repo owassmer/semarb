@@ -25,14 +25,14 @@ The [validation report](reports/validation.md) records the actual build results,
 | `epistemic` | `family`, `intersect_observations`, `observation_contains`, `observation_witness` | Typed, exact observation algebra with an actual witness for each supported nonempty domain |
 | `epistemic` | `RelationalFacts`, `decide` | Exact relational feasibility with reusable connected components |
 | `factor_graph` | `SemanticFactorGraph` | Immutable factual world model and graph-owned pricing state |
-| `factor_graph` | `lower_bound`, `branch_and_bound_lower_bound`, `verify_pricing_bound`, `verify_branch_bound` | Exact feasible dual of the pairwise local-polytope relaxation and incumbent-safe branch-and-bound |
+| `factor_graph` | `lower_bound`, `branch_and_bound_lower_bound`, `merge_cliques`, `propose_merges` | Pairwise local-polytope duals, incumbent-safe B&B, and world-preserving higher-order clique merging |
 | `exact_lp` | `StandardFormLP`, `IncrementalRationalLP`, `solve`, `check_solution` | Canonical rational models with lazy exact basis inversion; exact optimality, infeasibility and unboundedness certificates |
-| `contextual_sep` | `separate`, `verify_certificate` | Contextual separation with structural row reduction ($RA = 0$), explicit numeraire, and total signed mass one |
+| `contextual_sep` | `separate`, `PersistentContextualSession`, `verify_certificate` | Contextual separation with structural row reduction ($RA = 0$), cached certified basis regions ($B^{-1} b' \ge 0$), and explicit numeraire |
 | `clash_duality` | `solve_clash`, `verify_certificate` | Exact finite-book optimum with canonical one-sided fills and globally valid support |
-| `clash_duality` | `bound_portfolio`, `verify_portfolio_bound` | Executable portfolio with canonical fills certified by a relaxation dual and a global feasibility witness |
+| `clash_duality` | `bound_portfolio`, `build_dual_upper_certificate`, `bracket_portfolio`, `classify_action` | Simultaneous certified `[L, U]` primal-dual brackets, 0-oracle no-arb pruning, and Tier-1 / Tier-2 funded admissibility |
 | `execution_guards` | `FundedCredalRiskBudget` | Exact quote feasibility, funded sizing and recovery after a deficit |
-| `execution_guards` | `PhysicalQueueKernel`, `QueueCancelPolicy` | Exact finite-step stopping under an explicit physical FIFO model |
-| `execution_guards` | `FundedESR`, `DualESRMonitor`, `FundedTicketLedger` | Funded evidence streams with separate clocks, wealth-preserving boundary routing, and opening-time escrow |
+| `execution_guards` | `PhysicalQueueKernel`, `QueueCancelPolicy`, `exact_bss_stopping_tree` | Exact finite-step FIFO stopping and Brown–Smith–Sun information-relaxation dual bounds |
+| `execution_guards` | `FundedESR`, `DualESRMonitor`, `MixtureESRMonitor`, `FundedTicketLedger` | Funded evidence streams, shrunk likelihood-ratio mixtures, and opening-time escrow |
 
 ## Behavior and interfaces
 
@@ -70,6 +70,6 @@ Semantic resolutions split one funded stake between upward and downward streams.
 
 ## Benchmarks
 
-`benchmark_exact_lp.py` compares complete append/solve workloads with rebuilding, including exact verification. `benchmarks/graph_pricing.py` increases grid width and treewidth while retaining an independently derived exact answer. Its fixed per-run deadline records timeouts explicitly. `benchmarks/queue_policy.py` fixes its model and alarm configuration before generating shared paths, and reports loss avoidance and foregone fill profits separately.
+`benchmark_exact_lp.py` compares complete append/solve workloads with rebuilding, including exact verification. `benchmarks/graph_pricing.py` increases grid width and treewidth while retaining an independently derived exact answer. `benchmarks/streaming_quotes.py` benchmarks `PersistentContextualSession` basis-region reuse on 3×3 and 5×5 odd-torus quote streams, frustrated odd-cycle clique merging, and 0-oracle dual-upper pruning. `benchmarks/queue_policy.py` evaluates persistent multi-order hidden-regime FIFO stopping with frozen dev→eval splits, generic mixture likelihood-ratio E-SR, exact Bayesian POMDP comparator, and Brown–Smith–Sun information-relaxation upper bounds.
 
 Recorded results are in `reports/`. They are measurements of the supplied computational and execution models. Live profitability still depends on economically correct rulebook compilation, timely market data, available liquidity, realized execution costs, and capital deployment; those inputs are not established by a solver benchmark.

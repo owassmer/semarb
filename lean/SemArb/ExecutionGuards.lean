@@ -302,4 +302,59 @@ theorem esr_escrow_conditional_drift_nonpositive
   have h2 : 0 ≤ (1 - pSettle) * w := mul_nonneg (sub_nonneg.mpr hp) hw
   linarith
 
+/-- Shrunk likelihood-ratio e-value `(1 - η) + η * (p₁ / p₀)` on a finite outcome space
+    is nonnegative and has null expectation at most 1 for any sub-probability alternative. -/
+theorem likelihood_ratio_evalue_valid
+    {O : Type*} [Fintype O] [DecidableEq O]
+    (p₀ p₁ : O → ℝ) (η : ℝ)
+    (hp₀_nonneg : ∀ o, 0 ≤ p₀ o) (hp₀_sum : ∑ o : O, p₀ o = 1)
+    (hp₁_nonneg : ∀ o, 0 ≤ p₁ o) (hp₁_sum : ∑ o : O, p₁ o ≤ 1)
+    (hη_lo : 0 ≤ η) (hη_hi : η ≤ 1) :
+    let e : O → ℝ := fun o => if p₀ o = 0 then 1 else (1 - η) + η * (p₁ o / p₀ o)
+    (∀ o, 0 ≤ e o) ∧ (∑ o : O, p₀ o * e o ≤ 1) := by
+  intro e
+  constructor
+  · intro o
+    dsimp [e]
+    split_ifs with h0
+    · exact zero_le_one
+    · have h2 : 0 ≤ η * (p₁ o / p₀ o) := mul_nonneg hη_lo (div_nonneg (hp₁_nonneg o) (hp₀_nonneg o))
+      linarith
+  · have hterm : ∀ o : O, p₀ o * e o ≤ (1 - η) * p₀ o + η * p₁ o := by
+      intro o
+      dsimp [e]
+      split_ifs with h0
+      · rw [h0, zero_mul, mul_zero, zero_add]
+        exact mul_nonneg hη_lo (hp₁_nonneg o)
+      · have hcancel : p₀ o * (p₁ o / p₀ o) = p₁ o := mul_div_cancel₀ (p₁ o) h0
+        have heq : p₀ o * ((1 - η) + η * (p₁ o / p₀ o)) = (1 - η) * p₀ o + η * p₁ o := by
+          calc
+            p₀ o * ((1 - η) + η * (p₁ o / p₀ o)) =
+                (1 - η) * p₀ o + η * (p₀ o * (p₁ o / p₀ o)) := by ring
+            _ = (1 - η) * p₀ o + η * p₁ o := by rw [hcancel]
+        linarith
+    have hsum : (∑ o : O, p₀ o * e o) ≤ ∑ o : O, ((1 - η) * p₀ o + η * p₁ o) :=
+      Finset.sum_le_sum fun o _ => hterm o
+    rw [Finset.sum_add_distrib, ← Finset.mul_sum, ← Finset.mul_sum, hp₀_sum, mul_one] at hsum
+    have hη_bound : η * ∑ o : O, p₁ o ≤ η * 1 := mul_le_mul_of_nonneg_left hp₁_sum hη_lo
+    linarith
+
+/-- Brown-Smith-Sun information-relaxation weak duality on a finite sample space:
+    for any causal policy `π`, any dual penalty `Z` with nonpositive expectation
+    `∑ μ(ω) Z(ω, π(ω)) ≤ 0`, and any foresight upper value `U(ω) ≥ R(ω, π(ω)) - Z(ω, π(ω))`,
+    the expected causal reward is upper-bounded by the expected foresight penalized value. -/
+theorem info_relaxation_weak_duality
+    {Ω A : Type*} [Fintype Ω]
+    (μ : Ω → ℝ) (R Z : Ω → A → ℝ) (π : Ω → A) (U : Ω → ℝ)
+    (hμ : ∀ ω, 0 ≤ μ ω)
+    (h_pen : ∑ ω : Ω, μ ω * Z ω (π ω) ≤ 0)
+    (h_dom : ∀ ω : Ω, R ω (π ω) - Z ω (π ω) ≤ U ω) :
+    ∑ ω : Ω, μ ω * R ω (π ω) ≤ ∑ ω : Ω, μ ω * U ω := by
+  have h1 : (∑ ω : Ω, μ ω * (R ω (π ω) - Z ω (π ω))) ≤ ∑ ω : Ω, μ ω * U ω :=
+    Finset.sum_le_sum fun ω _ => mul_le_mul_of_nonneg_left (h_dom ω) (hμ ω)
+  have hsplit : (∑ ω : Ω, μ ω * (R ω (π ω) - Z ω (π ω))) =
+      (∑ ω : Ω, μ ω * R ω (π ω)) - ∑ ω : Ω, μ ω * Z ω (π ω) := by
+    simp only [mul_sub, Finset.sum_sub_distrib]
+  linarith
+
 end SemArb
