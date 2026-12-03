@@ -543,13 +543,14 @@ def test_wave9_range_inventory_auto_hedge_exit_mm_and_stale_quote_shield() -> No
         fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="range",
         book=_snap(VenueKind.KALSHI, "KXETH-B1522", "KXETH", bid=0.09, ask=0.26, exchange_index=2),
     )
-    h3 = evaluate_range_inventory_hedges(
+    h3_all = evaluate_range_inventory_hedges(
         contracts=[a1_tight, a2, r_eth_live],
         position_details={(VenueKind.KALSHI, "KXETH-B1522"): pos_long},
         positions={(VenueKind.KALSHI, "KXETH-B1522"): Fraction(7)},
         kalshi_shard_cash={2: Fraction(80)},
         now_ms=now_ms,
     )
+    h3 = [s for s in h3_all if s.pillar == "tier0_range_exit_mm"]
     assert len(h3) == 1 and h3[0].pillar == "tier0_range_exit_mm"
     assert h3[0].orders[0].side == "sell_yes" and h3[0].orders[0].limit_price == Fraction(25, 100)
     assert h3[0].orders[0].post_only is True and h3[0].orders[0].reduce_only is True
@@ -620,5 +621,205 @@ def test_wave9_range_inventory_auto_hedge_exit_mm_and_stale_quote_shield() -> No
         locked_range_qty={"KXETH-B1522": 7},
     )
     assert h1_prev == []
+
+
+def test_wave10_vector1_regime_gate_maker_lock_and_multibucket_partition() -> None:
+    """Verify Wave 10 Vector 1 IN FULL: directional regime kill-switch, 0%-fee maker triangle lock (1-leg & 2-leg), and multi-bucket partition arbs."""
+    from semarb.live.executors import PositionDetail
+    from semarb.live.fast_sniper import (
+        compute_kaufman_efficiency,
+        detect_kalshi_structural_arb,
+        evaluate_range_inventory_hedges,
+        find_stale_resting_range_quotes,
+        is_directional_regime_allowed,
+    )
+
+    now_ms = 1_700_000_000_000
+    exp_ms = now_ms + 1_500_000  # 25 min left
+
+    # 1. Real-time Kaufman efficiency & directional regime kill-switch
+    chop_buf = deque((now_ms - (40 - i) * 1000, 52_800.0 + (15.0 if i % 2 == 0 else -15.0)) for i in range(40))
+    trend_buf = deque((now_ms - (40 - i) * 1000, 52_800.0 + i * 5.0) for i in range(40))
+    eff_chop = compute_kaufman_efficiency(chop_buf)
+    eff_trend = compute_kaufman_efficiency(trend_buf)
+    assert eff_chop is not None and eff_chop < 0.05
+    assert eff_trend is not None and eff_trend > 0.95
+    # Normal vol (<1.15) ALWAYS blocked; elevated choppy blocked; elevated trending & storm allowed; SPX/NDX allowed >=0.14!
+    assert is_directional_regime_allowed(vol=1.02, kaufman_eff=0.80, asset="BTC") is False
+    assert is_directional_regime_allowed(vol=1.35, kaufman_eff=eff_chop, asset="BTC") is False
+    assert is_directional_regime_allowed(vol=1.35, kaufman_eff=eff_trend, asset="BTC") is True
+    assert is_directional_regime_allowed(vol=2.10, kaufman_eff=eff_chop, asset="BTC") is True
+    assert is_directional_regime_allowed(vol=0.22, kaufman_eff=0.05, asset="SPX") is True
+
+    # Verify evaluate_fast_signals blocks tier2_5hz_snipe in normal vol (<1.15) even on big impulse!
+    c_norm = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXBTC15M-GATE", event_id="KXBTC15M-EV",
+        asset="BTC", horizon_tag="15m", strike=53_000.0, expiry_ms=now_ms + 600_000,
+        fee_coeff=Fraction(7, 100), exchange_index=2,
+        book=_snap(VenueKind.KALSHI, "KXBTC15M-GATE", "KXBTC15M-EV", bid=0.49, ask=0.51, exchange_index=2),
+        anchor_mid=0.50, anchor_spot=53_000.0, anchor_mono=98.0,
+    )
+    sigs_blocked = evaluate_fast_signals(
+        contracts=[c_norm], live_spots={"BTC": 53_150.0}, live_vols={"BTC": 1.02},
+        fresh_spot_mono={"BTC": 100.0}, twap_1s_buffers={"BTC": chop_buf},
+        free_cash={VenueKind.KALSHI: Fraction(90)}, venue_equity={VenueKind.KALSHI: Fraction(130)},
+        kalshi_shard_cash={2: Fraction(90)}, positions={}, event_exposures={},
+        now_ms=now_ms, now_mono=100.0,
+    )
+    assert not any(s.pillar == "tier2_5hz_snipe" for s in sigs_blocked)
+
+    # 2. 0%-Fee Passive Maker Triangle Lock (when taker lock fails after fees, maker lock clears +3c at $0.00 fee!)
+    # A1=0.41/0.42 (ask=0.42), A2=0.19/0.20 (bid=0.19), Long Range filled @ 0.19 -> maker profit = 0.42 - 0.19 - 0.19 = +4.0c!
+    a1 = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETHD-T1519.99", event_id="KXETHD",
+        asset="ETH", horizon_tag="1h", strike=1519.99, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXETHD-T1519.99", "KXETHD", bid=0.41, ask=0.42, exchange_index=2),
+    )
+    a2 = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETHD-T1524.99", event_id="KXETHD",
+        asset="ETH", horizon_tag="1h", strike=1524.99, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXETHD-T1524.99", "KXETHD", bid=0.19, ask=0.20, exchange_index=2),
+    )
+    r_eth = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETH-B1522", event_id="KXETH",
+        asset="ETH", horizon_tag="1h", strike=1520.00, cap_strike=1524.99, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="range",
+        book=_snap(VenueKind.KALSHI, "KXETH-B1522", "KXETH", bid=0.09, ask=0.28, exchange_index=2),
+    )
+    pos_long = PositionDetail(
+        venue=VenueKind.KALSHI, instrument_id="KXETH-B1522", event_id="KXETH",
+        net_qty=Fraction(7), avg_entry_price=Fraction(19, 100), m2m_value_usd=Fraction(133, 100), exchange_index=2,
+    )
+    sigs_mk = evaluate_range_inventory_hedges(
+        contracts=[a1, a2, r_eth],
+        position_details={(VenueKind.KALSHI, "KXETH-B1522"): pos_long},
+        positions={(VenueKind.KALSHI, "KXETH-B1522"): Fraction(7)},
+        kalshi_shard_cash={2: Fraction(80)},
+        now_ms=now_ms,
+    )
+    mk_locks = [s for s in sigs_mk if s.pillar == "tier0_range_maker_lock"]
+    assert len(mk_locks) == 1 and len(mk_locks[0].orders) == 2
+    assert all(o.post_only is True for o in mk_locks[0].orders)
+
+    # Single-leg completion when already short A1 (-6 -> 6 * 0.19 = $1.14 >= $1.05) -> emits ONLY 1 buy_yes order on A2 (zero legging risk!)
+    sigs_1leg = evaluate_range_inventory_hedges(
+        contracts=[a1, a2, r_eth],
+        position_details={(VenueKind.KALSHI, "KXETH-B1522"): pos_long},
+        positions={(VenueKind.KALSHI, "KXETH-B1522"): Fraction(7), (VenueKind.KALSHI, "KXETHD-T1519.99"): Fraction(-6)},
+        kalshi_shard_cash={2: Fraction(80)},
+        now_ms=now_ms,
+    )
+    mk_1 = [s for s in sigs_1leg if s.pillar == "tier0_range_maker_lock"]
+    assert len(mk_1) == 1 and len(mk_1[0].orders) == 1 and mk_1[0].orders[0].instrument_id == "KXETHD-T1524.99"
+
+    # Shield cancels resting maker_lock if Range position closed
+    cmap = {(c.venue, c.instrument_id): c for c in (a1, a2, r_eth)}
+    stale_mk = find_stale_resting_range_quotes(
+        resting_quotes={
+            "mk-1": {
+                "instrument_id": "KXETHD-T1524.99", "side": "buy_yes", "limit_price": 0.19,
+                "exchange_index": 2, "tag": "tier0_range_maker_lock",
+                "a1": "KXETHD-T1519.99", "a2": "KXETHD-T1524.99",
+                "range_ticker": "KXETH-B1522", "entry_cost": 0.19, "is_long_range": True, "created_mono": 98.0,
+            }
+        },
+        contracts=cmap, positions={}, now_ms=now_ms, now_mono=100.0,
+    )
+    assert any(oid == "mk-1" and rsn == "range_closed" for oid, _, rsn in stale_mk)
+
+    # 3. Exact Multi-Bucket 2-Span Contiguous Partition Arbitrage: R1[1515,1520) + R2[1520,1525) + Above(1525) + NO Above(1515) == $1.00!
+    # Intermediate Above(1520) is intentionally ABSENT -> single-bucket triangles cannot fire, ONLY multi-bucket fires!
+    a0 = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETHD-T1514.99", event_id="KXETHD",
+        asset="ETH", horizon_tag="1h", strike=1514.99, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXETHD-T1514.99", "KXETHD", bid=0.72, ask=0.74, exchange_index=2),
+    )
+    r1 = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETH-B1517", event_id="KXETH",
+        asset="ETH", horizon_tag="1h", strike=1515.00, cap_strike=1519.99, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="range",
+        book=_snap(VenueKind.KALSHI, "KXETH-B1517", "KXETH", bid=0.14, ask=0.18, exchange_index=2),
+    )
+    r2 = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETH-B1522", event_id="KXETH",
+        asset="ETH", horizon_tag="1h", strike=1520.00, cap_strike=1524.99, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="range",
+        book=_snap(VenueKind.KALSHI, "KXETH-B1522", "KXETH", bid=0.14, ask=0.18, exchange_index=2),
+    )
+    a_hi = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETHD-T1524.99", event_id="KXETHD",
+        asset="ETH", horizon_tag="1h", strike=1524.99, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXETHD-T1524.99", "KXETHD", bid=0.20, ask=0.22, exchange_index=2),
+    )
+    # Sum A = 0.18 + 0.18 + 0.22 + (1 - 0.72) = 0.86 (+ ~5c fees = 0.91 << $1.00!) -> 4-leg multi-bucket arb!
+    sigs_mb = detect_kalshi_structural_arb(
+        [a0, r1, r2, a_hi],
+        kalshi_shard_cash={2: Fraction(90)},
+        venue_equity={VenueKind.KALSHI: Fraction(120)},
+        positions={},
+        event_exposures={},
+        now_ms=now_ms,
+    )
+    mb_a = [s for s in sigs_mb if s.pillar == "tier1_kalshi_multibucket_arb"]
+    assert len(mb_a) == 1 and len(mb_a[0].orders) == 4
+
+
+def test_wave10_vector3_hourly_boundary_and_spring_coil_wings() -> None:
+    """Verify Wave 10 Vector 3 IN FULL: hourly boundary (:50-:00) tightened structural/TWAP thresholds + pre-catalyst 8x-20x spring-coil wings."""
+    from datetime import datetime, timezone
+    from semarb.live.fast_sniper import detect_kalshi_structural_arb, is_catalyst_spring_coil_window
+
+    # 1. Catalyst window detector (8:30 AM EST macro, 9:30 AM equity open, or OPRA stress >= 1.25)
+    assert is_catalyst_spring_coil_window(13.50, 1.0) is True   # 8:30 AM EST macro!
+    assert is_catalyst_spring_coil_window(14.50, 1.0) is True   # 9:30 AM EST open!
+    assert is_catalyst_spring_coil_window(11.50, 1.35) is True  # Elevated OPRA tail stress!
+    assert is_catalyst_spring_coil_window(11.50, 1.00) is False # Quiet non-catalyst hour!
+
+    # 2. Hourly boundary (:55Z -> 5 min left) lowers monotonicity threshold to 0.5c (vs 0.8c mid-hour)
+    now_ms = int(datetime(2026, 12, 3, 13, 30, 0, tzinfo=timezone.utc).timestamp() * 1000)  # 13:30 UTC (8:30 AM macro!)
+    exp_5m = now_ms + 300_000
+    a1 = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXNASDAQ100U-T27350", event_id="KXNASDAQ100U",
+        asset="NDX", horizon_tag="1h", strike=27_350.0, expiry_ms=exp_5m,
+        fee_coeff=Fraction(7, 100), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXNASDAQ100U-T27350", "KXNASDAQ100U", bid=0.50, ask=0.51, exchange_index=0),
+    )
+    a2 = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXNASDAQ100U-T27400", event_id="KXNASDAQ100U",
+        asset="NDX", horizon_tag="1h", strike=27_400.0, expiry_ms=exp_5m,
+        fee_coeff=Fraction(7, 100), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXNASDAQ100U-T27400", "KXNASDAQ100U", bid=0.552, ask=0.57, exchange_index=0),
+    )
+    sigs_hb = detect_kalshi_structural_arb(
+        [a1, a2],
+        kalshi_shard_cash={0: Fraction(60)},
+        venue_equity={VenueKind.KALSHI: Fraction(120)},
+        positions={},
+        event_exposures={},
+        now_ms=now_ms,
+    )
+    assert any(s.pillar == "tier1_kalshi_monotonicity" for s in sigs_hb)
+
+    # 3. Pre-catalyst 8x-20x spring-coil wing on NDX at 13:30 UTC (ask=0.09, OPRA tail stress=1.40 -> posts 0%-fee wing @ 0.08!)
+    c_wing = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXNASDAQ100U-T27550", event_id="KXNASDAQ100U",
+        asset="NDX", horizon_tag="1h", strike=27_550.0, expiry_ms=now_ms + 3_600_000,
+        fee_coeff=Fraction(7, 100), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXNASDAQ100U-T27550", "KXNASDAQ100U", bid=0.06, ask=0.09, exchange_index=0),
+    )
+    sigs_w = evaluate_fast_signals(
+        contracts=[c_wing], live_spots={"NDX": 27_440.0}, live_vols={"NDX": 0.28},
+        fresh_spot_mono={"NDX": 100.0}, twap_1s_buffers={},
+        free_cash={VenueKind.KALSHI: Fraction(60)}, venue_equity={VenueKind.KALSHI: Fraction(120)},
+        kalshi_shard_cash={0: Fraction(60)}, positions={}, event_exposures={},
+        now_ms=now_ms, now_mono=100.0, opra_stress=1.40,
+    )
+    wings = [s for s in sigs_w if s.pillar == "tier2_spring_coil_wing"]
+    assert len(wings) == 1 and wings[0].orders[0].post_only is True and wings[0].orders[0].limit_price == Fraction(8, 100)
+
 
 
