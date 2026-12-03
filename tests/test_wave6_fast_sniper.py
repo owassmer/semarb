@@ -2084,6 +2084,52 @@ def test_wave23_pmus_kalshi_dislocation_snipe() -> None:
     ) == []
 
 
+def test_wave24_dual_anchor_consensus_eliminates_lagging_kalshi() -> None:
+    """Verify Wave 24 Dual-Anchor Consensus (Kalshi Mid + 5Hz CFB Fair!):
+    When Kalshi's book lags at 0.50 while live 5Hz CFB spot already surged (p_cfb ~ 0.65),
+    detect_pmus_kalshi_anchored_mm anchors sell_yes to max(k_mid, p_cfb) >= 0.65 (NEVER selling cheap at 0.54!)
+    while keeping buy_yes conservative at min(k_mid, p_cfb) = 0.50!
+    """
+    from semarb.live.fast_sniper import detect_pmus_kalshi_anchored_mm
+
+    now_ms = 1_700_000_000_000
+    exp_15m = now_ms + 600_000  # 10 min left
+
+    # Strike = 53,000; Kalshi still lags at 0.49/0.51 (mid=0.50), while live 5Hz BTC spot ALREADY jumped to 53,350 (p_cfb >> 0.65!)
+    p_btc = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-updown-15m-dual", event_id="pmus-btc-15m",
+        asset="BTC", horizon_tag="15m", strike=53_000.0, expiry_ms=exp_15m,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-btc-updown-15m-dual", "pmus-btc-15m", bid=0.35, ask=0.85),
+    )
+    k_btc_lag = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXBTC15M-LAG", event_id="KXBTC15M",
+        asset="BTC", horizon_tag="15m", strike=53_000.0, expiry_ms=exp_15m,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXBTC15M-LAG", "KXBTC15M", bid=0.49, ask=0.51, exchange_index=2),
+    )
+    sigs = detect_pmus_kalshi_anchored_mm(
+        [p_btc, k_btc_lag],
+        free_cash={VenueKind.PMUS: Fraction(140)}, venue_equity={VenueKind.PMUS: Fraction(170)},
+        positions={}, event_exposures={}, now_ms=now_ms,
+        live_vols={"BTC": 1.40}, live_spots={"BTC": 53_120.0},
+    )
+    assert len(sigs) == 1
+    px = {o.side: o.limit_price for o in sigs[0].orders}
+    # Bid stays anchored to min(50c, p_cfb) - 4c = 46c; Ask jumps to max(50c, p_cfb) + 4c >= 65c (NEVER sells cheap at 54c!)
+    assert px["buy_yes"] == Fraction(46, 100)
+    assert px["sell_yes"] >= Fraction(65, 100)
+    # Huge spot rip (53,350 -> p_cfb ~ 0.91 > PMUS ask 0.85) -> completely suppresses sell_yes (NEVER sells below 5Hz fair!)
+    sigs_rip = detect_pmus_kalshi_anchored_mm(
+        [p_btc, k_btc_lag],
+        free_cash={VenueKind.PMUS: Fraction(140)}, venue_equity={VenueKind.PMUS: Fraction(170)},
+        positions={}, event_exposures={}, now_ms=now_ms,
+        live_vols={"BTC": 1.40}, live_spots={"BTC": 53_350.0},
+    )
+    assert len(sigs_rip) == 1 and all(o.side == "buy_yes" for o in sigs_rip[0].orders)
+
+
+
 
 
 

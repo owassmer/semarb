@@ -743,6 +743,7 @@ def detect_pmus_kalshi_anchored_mm(
     now_ms: int,
     active_pmus_quote_sides: set[tuple[str, str]] | None = None,
     live_vols: dict[str, float] | None = None,
+    live_spots: dict[str, float] | None = None,
     portfolio_delta_1pct: dict[str, float] | None = None,
     size_mult: float = 1.0,
     breakout_paused_sides: dict[str, set[str]] | None = None,
@@ -948,17 +949,34 @@ def detect_pmus_kalshi_anchored_mm(
             min_edge_c += 1
         max_tranche_q = max(2, int(round(max_tranche_q * eff_mult)))
         cash_frac = cash_frac * eff_mult
-        # Wave 16/17/18/22 Correlated Sum-Delta Cap (±$12/1% total crypto!) + Velocity Breakout Pause + Max 2/asset/side!
+        # Wave 16/17/18/22/24 Dual-Anchor Consensus (Kalshi Mid + 5Hz CFB Fair!) + Correlated Sum-Delta Cap + Breakout Pause!
+        # NEVER bid above min(k_mid, p_cfb) and NEVER offer below max(k_mid, p_cfb) -> eliminates lagging-Kalshi adverse selection!
+        bid_base_c = k_mid_c
+        ask_base_c = k_mid_c
+        sp_a = (live_spots or {}).get(pc.asset)
+        if sp_a and sp_a > 0 and pc.strike > 0 and (live_vols is not None and pc.asset in live_vols):
+            p_cfb_a, _ = asian_twap_binary_fair_prob(
+                strike=pc.strike,
+                spot=sp_a,
+                sigma_ann=max(0.30, asset_vol),
+                secs_left=max(1.0, (pc.expiry_ms - now_ms) / 1000.0),
+                observed_final_60s=None,
+                vol_haircut=0.92,
+            )
+            cfb_c = int(round(p_cfb_a * 100))
+            bid_base_c = min(k_mid_c, cfb_c)
+            ask_base_c = max(k_mid_c, cfb_c)
         pd_map = portfolio_delta_1pct or {}
         d_asset = float(pd_map.get(pc.asset, 0.0))
         crypto_sum = sum(float(pd_map.get(sym, 0.0)) for sym in ("BTC", "ETH", "SOL", "XRP", "DOGE")) if pc.asset in ("BTC", "ETH", "SOL", "XRP", "DOGE") else d_asset
         p_brk = (breakout_paused_sides or {}).get(pc.asset, set())
         skew_c = max(-2, min(2, int(round(d_asset / 6.0))))
-        adj_mid_c = max(8, min(92, k_mid_c - skew_c))
+        adj_bid_mid_c = max(8, min(92, bid_base_c - skew_c))
+        adj_ask_mid_c = max(8, min(92, ask_base_c - skew_c))
         allow_buy = d_asset < 12.0 and crypto_sum < 12.0 and ("buy_yes" not in p_brk) and asset_side_counts.get((pc.asset, "buy_yes"), 0) < 2
         allow_sell = d_asset > -12.0 and crypto_sum > -12.0 and ("sell_yes" not in p_brk) and asset_side_counts.get((pc.asset, "sell_yes"), 0) < 2
-        # Passive Bid >= +min_edge_c below skewed Kalshi mid & strictly below PMUS ask!
-        q_bid_c = min(p_ask_c - 1, adj_mid_c - min_edge_c)
+        # Passive Bid >= +min_edge_c below dual-anchor bid_mid & strictly below PMUS ask!
+        q_bid_c = min(p_ask_c - 1, adj_bid_mid_c - min_edge_c)
         if allow_buy and (pc.instrument_id, "buy_yes") not in active_sides and q_bid_c >= max(7, p_bid_c) and q_bid_c < p_ask_c:
             qb = Fraction(q_bid_c, 100)
             qty_b = min(max_tranche_q, max(2, int((pmus_cash * cash_frac) / float(qb))))
@@ -971,8 +989,8 @@ def detect_pmus_kalshi_anchored_mm(
                     )
                 )
                 asset_side_counts[(pc.asset, "buy_yes")] = asset_side_counts.get((pc.asset, "buy_yes"), 0) + 1
-        # Passive Ask >= +min_edge_c above skewed Kalshi mid & strictly above PMUS bid!
-        q_ask_c = max(p_bid_c + 1, adj_mid_c + min_edge_c)
+        # Passive Ask >= +min_edge_c above dual-anchor ask_mid & strictly above PMUS bid!
+        q_ask_c = max(p_bid_c + 1, adj_ask_mid_c + min_edge_c)
         if allow_sell and (pc.instrument_id, "sell_yes") not in active_sides and q_ask_c <= min(93, p_ask_c) and q_ask_c > p_bid_c and (not mm_orders or q_ask_c > q_bid_c):
             qa = Fraction(q_ask_c, 100)
             qty_a = min(max_tranche_q, max(2, int((pmus_cash * cash_frac) / (1.0 - float(qa)))))
@@ -5073,20 +5091,9 @@ class FastDualWSSniper:
                 active_range_quote_sides=active_range_sides,
             )
             # Wave 22 5Hz Velocity Breakout Circuit-Breaker (blocks counter-trend passive MM during >=35bp/90s rips!)
+            # Wave 24 Regression Purge: REMOVED tier1_pmus_kalshi_dislocation_snipe (0% WR, -8.75c, -$11.56 on lagging Kalshi)!
             breakout_paused = compute_breakout_pause_sides(self.twap_1s_buffers, now_ms)
-            # Tier-1H: Wave 23 Model-Free Kalshi-Anchored PMUS Dislocation & Breakout-Lag Sniper!
-            pmus_disloc_sigs = detect_pmus_kalshi_dislocation_snipe(
-                contracts_list,
-                free_cash=self.router.free_cash_by_venue or self.bals,
-                venue_equity=self.bals,
-                positions=self.positions,
-                event_exposures=self.event_exposures,
-                now_ms=now_ms,
-                portfolio_delta_1pct=self.portfolio_delta_1pct,
-                breakout_paused_sides=breakout_paused,
-                size_mult=self.scorecard.size_multiplier("tier1_pmus_kalshi_dislocation_snipe", now_mono),
-            )
-            # Tier-1C: Wave 12/13/16/20/22 Correlated-Delta + Breakout-Guarded + Scorecard-Scaled Kalshi-Anchored PMUS MM!
+            # Tier-1C: Wave 12/13/16/20/22/24 Dual-Anchor (Kalshi + 5Hz CFB!) Correlated-Delta + Breakout-Guarded PMUS MM!
             pmus_x_mm_sigs = detect_pmus_kalshi_anchored_mm(
                 contracts_list,
                 free_cash=self.router.free_cash_by_venue or self.bals,
@@ -5097,6 +5104,7 @@ class FastDualWSSniper:
                 now_ms=now_ms,
                 active_pmus_quote_sides=active_pmus_sides,
                 live_vols=self.live_vols,
+                live_spots=self.live_spots,
                 portfolio_delta_1pct=self.portfolio_delta_1pct,
                 size_mult=self.scorecard.size_multiplier("tier1_pmus_kalshi_mm", now_mono),
                 breakout_paused_sides=breakout_paused,
@@ -5133,7 +5141,7 @@ class FastDualWSSniper:
                 size_mult=self.scorecard.size_multiplier("tier1_ladder_interp_mm", now_mono),
                 breakout_paused_sides=breakout_paused,
             )
-            sigs = range_hedge_sigs + exit_sigs + delta_hedge_sigs + xvenue_tri_sigs + same_exp_sigs + pmus_disloc_sigs + pmus_w13_sigs + pmus_x_mm_sigs + interp_mm_sigs + entry_sigs
+            sigs = range_hedge_sigs + exit_sigs + delta_hedge_sigs + xvenue_tri_sigs + same_exp_sigs + pmus_w13_sigs + pmus_x_mm_sigs + interp_mm_sigs + entry_sigs
             self.last_eval_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             self.eval_runs += 1
             self.last_top_signals = sigs[:10]
@@ -5712,7 +5720,35 @@ class FastDualWSSniper:
                 "order_log": self.order_log[-80:],
             }
             _write_live_dashboard(state, self.dash_dir)
-            await asyncio.sleep(10.0)
+            # Wave 24 Vector-3 Fast 2.5s Fill-to-Exit Micro-Poll Loop (cuts fill -> tier0_exit_mm latency 10s -> <=2.5s!)
+            for _sub in range(3):
+                await asyncio.sleep(2.5)
+                if self.stop_flag or time.monotonic() >= deadline:
+                    break
+                try:
+                    prev_sub = dict(self.positions)
+                    new_pos = await asyncio.to_thread(self.sync_router.fetch_positions)
+                    if new_pos != prev_sub:
+                        self.positions = new_pos
+                        self.position_details = await asyncio.to_thread(self.sync_router.fetch_position_details)
+                        now_m2 = time.monotonic()
+                        for pk in set(prev_sub) | set(new_pos):
+                            pq = float(prev_sub.get(pk, Fraction(0)))
+                            nq = float(new_pos.get(pk, Fraction(0)))
+                            if abs(nq - pq) >= 0.99:
+                                tc_m = self.contracts.get(pk)
+                                lm = (
+                                    float((tc_m.book.best_bid + tc_m.book.best_ask) / 2)
+                                    if (tc_m and tc_m.book and tc_m.book.best_bid is not None and tc_m.book.best_ask is not None)
+                                    else None
+                                )
+                                self.scorecard.on_position_delta(
+                                    venue=pk[0], instrument_id=pk[1], prev_qty=pq, new_qty=nq, live_mid=lm, now_mono=now_m2
+                                )
+                        self.eval_event.set()
+                except Exception:
+                    pass
+            await asyncio.sleep(2.5)
 
         self.stop_flag = True
 
