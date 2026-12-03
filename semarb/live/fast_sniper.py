@@ -717,6 +717,73 @@ def compute_venue_rebalance_status(
     }
 
 
+def compute_leg2_hedge_limit_price(
+    leg2: LiveOrderRequest,
+    *,
+    net_edge: float,
+    min_lock_floor: float = 0.005,
+    max_extra_cents: int = 3,
+) -> Fraction:
+    """Wave 31A Adaptive Leg-2 Slippage Headroom: widen Leg-2 IOC limit up to `max_extra_cents`
+    only while preserving at least `min_lock_floor` (+0.5c) guaranteed risk-free arb profit!
+    """
+    extra_cents = min(max_extra_cents, max(0, int((net_edge - min_lock_floor) * 100.0 + 1e-9)))
+    if extra_cents <= 0:
+        return leg2.limit_price
+    if leg2.side == "buy_yes":
+        return min(Fraction(98, 100), leg2.limit_price + Fraction(extra_cents, 100))
+    if leg2.side == "sell_yes":
+        return max(Fraction(2, 100), leg2.limit_price - Fraction(extra_cents, 100))
+    return leg2.limit_price
+
+
+def build_xarb_residual_recovery_order(
+    leg1: LiveOrderRequest,
+    *,
+    residual_qty: Fraction,
+    book: LiveBookSnapshot | None,
+) -> LiveOrderRequest | None:
+    """Wave 31A Instant 0%-Fee Leg-1 Residual Recovery Order when Leg 1 fills and Leg 2 misses (`residual_qty >= 1`).
+
+    Posts a strictly passive (non-crossing, reduce-only, 0%-fee maker) exit on `leg1.venue` at scratch+1c
+    (or best non-crossing resting level) so unhedged 1-leg exposure is immediately worked off with zero taker fees.
+    """
+    if residual_qty < 1:
+        return None
+    bb = book.best_bid if (book is not None and book.best_bid is not None) else None
+    ba = book.best_ask if (book is not None and book.best_ask is not None) else None
+    if leg1.side == "buy_yes":
+        px = leg1.limit_price + Fraction(1, 100)
+        if bb is not None:
+            px = max(px, bb + Fraction(1, 100))
+        if ba is not None and bb is not None and ba <= px and ba > bb:
+            px = ba
+        px = max(Fraction(2, 100), min(Fraction(98, 100), px))
+        exit_side = "sell_yes"
+    elif leg1.side == "sell_yes":
+        px = leg1.limit_price - Fraction(1, 100)
+        if ba is not None:
+            px = min(px, ba - Fraction(1, 100))
+        if bb is not None and ba is not None and bb >= px and bb < ba:
+            px = bb
+        px = max(Fraction(2, 100), min(Fraction(98, 100), px))
+        exit_side = "buy_yes"
+    else:
+        return None
+    return LiveOrderRequest(
+        venue=leg1.venue,
+        instrument_id=leg1.instrument_id,
+        side=exit_side,
+        quantity=residual_qty,
+        limit_price=px,
+        time_in_force="gtc",
+        post_only=(leg1.venue is VenueKind.KALSHI),
+        strategy_tag="tier0_xarb_residual_recovery",
+        exchange_index=leg1.exchange_index,
+        reduce_only=True,
+    )
+
+
 def detect_cross_venue_exact_arb(
     contracts: list[TrackedContract],
     *,
@@ -725,15 +792,20 @@ def detect_cross_venue_exact_arb(
     max_trade_frac: float = 0.20,
     min_net_profit_cents: float = 2.2,
     venue_equity: dict[VenueKind, Fraction] | None = None,
+    live_spots: dict[str, float] | None = None,
+    live_vols: dict[str, float] | None = None,
 ) -> list[FastSignal]:
     """Find exact risk-free PMUS ↔ Kalshi pairs on identical `(asset, expiry_ms, strike)` ABOVE/UPDOWN contracts!
 
     HARD INVARIANT (Wave 11B): Strictly requires `contract_kind == "above"`, `cap_strike is None`, and
     `price_terms.upper is None` on BOTH legs so a Kalshi `Range[K1, K2)` contract is NEVER paired with a
     PMUS `Above(K1)` contract!
-    Wave 28 Item-1 Auto-Rebalance Tilt: when Kalshi is severely underweight (<30% of PMUS equity), prioritizes
-    risk-free cross-venue arbs where Kalshi holds the high-probability (>=65%) winning leg (organically migrating
-    capital from PMUS -> Kalshi risk-free on settlement at >=+1.6c guaranteed net profit!).
+    Wave 31A Exact Positive-Drift & Bottleneck-Aware Skew:
+      - Replaces naive `c_K >= 0.65` with exact expected cash migration `E[ΔCash_venue] = p_fair_leg - c_fee_leg > 0`
+        (guaranteed strictly positive expected cash flow into the underweight venue!).
+      - Ranks competing arbs by bottleneck-dollar return `net_edge / c_bottleneck` when one venue is scarce (<30%).
+      - Enforces an anti-starvation per-event scarce-venue stake cap (`<= 25%` when cash >= $15, `<= 45%` on cheap
+        `<50c` legs when micro `<$15`) so high-ROI cheap legs can scale volume without single-event wipeouts!
     """
     pmus_list = [
         c
@@ -791,7 +863,30 @@ def detect_cross_venue_exact_arb(
             if abs(k_p_eff - k_k_eff) / max(1.0, min(k_p_eff, k_k_eff)) > 0.005:
                 continue
 
-            hrs = max(0.01, (pc.expiry_ms - now_ms) / 3_600_000.0)
+            secs_left = max(15.0, (pc.expiry_ms - now_ms) / 1000.0)
+            hrs = max(0.01, secs_left / 3600.0)
+
+            # Wave 31A True Fair Probability `p_fair_yes` for Exact Expected Cash Drift `E[ΔCash_V] = p_leg - c_leg`!
+            p_mids: list[float] = []
+            if pb.best_bid is not None and pb.best_ask is not None:
+                p_mids.append(float((pb.best_bid + pb.best_ask) / 2))
+            if kb.best_bid is not None and kb.best_ask is not None:
+                p_mids.append(float((kb.best_bid + kb.best_ask) / 2))
+            p_mid_cons = (sum(p_mids) / len(p_mids)) if p_mids else 0.5
+            sp_live = (live_spots or {}).get(pc.asset)
+            vl_live = (live_vols or {}).get(pc.asset)
+            if sp_live and sp_live > 0 and vl_live and vl_live > 0:
+                p_mod_yes, _ = asian_twap_binary_fair_prob(
+                    strike=0.5 * (k_p_eff + k_k_eff),
+                    spot=sp_live,
+                    sigma_ann=vl_live,
+                    secs_left=secs_left,
+                    observed_final_60s=None,
+                    vol_haircut=0.92,
+                )
+                p_fair_yes = 0.65 * p_mod_yes + 0.35 * p_mid_cons
+            else:
+                p_fair_yes = p_mid_cons
 
             # Direction A: BUY YES on PMUS (K_p) + BUY NO on Kalshi (K_k) -> guaranteed >= $1.00 IFF k_p_eff <= k_k_eff!
             if (
@@ -803,21 +898,28 @@ def detect_cross_venue_exact_arb(
                 k_no_cost = 1.0 - float(kb.fee_adjusted_ladder.bids[0].price)
                 total_cost = p_yes_cost + k_no_cost
                 net_edge = 1.0 - total_cost
-                # Rebalance-favorable if underweight venue holds the >=65%-probable winning leg!
+                # Wave 31A: Strictly positive expected cash drift into underweight venue (`E[ΔCash_V] = p_leg - c_leg >= +0.5c`)!
+                k_leg_drift = (1.0 - p_fair_yes) - k_no_cost
+                p_leg_drift = p_fair_yes - p_yes_cost
                 rebal_to: str | None = None
-                if k_underweight and (1.0 - float(kb.best_bid)) >= 0.65:
+                rebal_drift = 0.0
+                if k_underweight and k_leg_drift >= 0.005:
                     rebal_to = "kalshi"
-                elif p_underweight and float(pb.best_ask) >= 0.65:
+                    rebal_drift = k_leg_drift
+                elif p_underweight and p_leg_drift >= 0.005:
                     rebal_to = "pmus"
+                    rebal_drift = p_leg_drift
                 eff_min_edge = min(min_edge, 0.016) if rebal_to else min_edge
                 if net_edge >= eff_min_edge:
                     avail = min(float(pb.raw_ladder.asks[0].quantity), float(kb.raw_ladder.bids[0].quantity))
-                    p_frac = 0.85 if pmus_cash < 15.0 else max_trade_frac
-                    k_frac = 0.85 if kalshi_cash < 15.0 else max_trade_frac
-                    max_q_p = (pmus_cash * p_frac) / max(0.02, float(pb.best_ask))
-                    max_q_k = (kalshi_cash * k_frac) / max(0.02, 1.0 - float(kb.best_bid))
+                    p_raw_c = float(pb.best_ask)
+                    k_raw_c = 1.0 - float(kb.best_bid)
+                    p_frac = (0.85 if p_raw_c >= 0.50 else 0.45) if pmus_cash < 15.0 else (min(max_trade_frac, 0.25) if p_underweight else max_trade_frac)
+                    k_frac = (0.85 if k_raw_c >= 0.50 else 0.45) if kalshi_cash < 15.0 else (min(max_trade_frac, 0.25) if k_underweight else max_trade_frac)
+                    max_q_p = (pmus_cash * p_frac) / max(0.02, p_raw_c)
+                    max_q_k = (kalshi_cash * k_frac) / max(0.02, k_raw_c)
                     qty_n = int(min(avail, max_q_p, max_q_k))
-                    if qty_n >= 2 and qty_n * float(pb.best_ask) >= 1.05 and qty_n * (1.0 - float(kb.best_bid)) >= 1.05:
+                    if qty_n >= 2 and qty_n * p_raw_c >= 1.05 and qty_n * k_raw_c >= 1.05:
                         qty = Fraction(qty_n)
                         cap = qty_n * total_cost
                         leg_p = LiveOrderRequest(
@@ -841,8 +943,11 @@ def detect_cross_venue_exact_arb(
                         )
                         # Wave 26 Atomic Legging: ALWAYS execute Kalshi FIRST (fast 1c book + synchronous exact fill_count -> zero unhedged PMUS skew!)
                         legs = (leg_k, leg_p)
-                        vel = (qty_n * net_edge) / (max(0.1, cap) * hrs) + (2400.0 if rebal_to else 2000.0)
-                        rb_tag = f" [REBAL->{rebal_to.upper()}]" if rebal_to else ""
+                        bottleneck_c = k_no_cost if k_underweight else (p_yes_cost if p_underweight else total_cost)
+                        bottleneck_roi = net_edge / max(0.05, bottleneck_c)
+                        b_bonus = (min(300.0, bottleneck_roi * 1200.0) / max(0.15, hrs)) if (k_underweight or p_underweight) else 0.0
+                        vel = (qty_n * net_edge) / (max(0.1, cap) * hrs) + b_bonus + (2400.0 if rebal_to else 2000.0)
+                        rb_tag = f" [REBAL->{rebal_to.upper()} +{rebal_drift*100:.1f}c]" if rebal_to else ""
                         signals.append(
                             FastSignal(
                                 pillar="tier1_xvenue_arb",
@@ -850,12 +955,19 @@ def detect_cross_venue_exact_arb(
                                 venue=legs[0].venue,
                                 instrument_id=f"{pc.asset}-{pc.horizon_tag}-xarb",
                                 event_id=pc.event_id,
-                                description=f"EXACT X-ARB{rb_tag}: Buy PMUS YES@{float(pb.best_ask):.2f} + Kalshi NO@{1-float(kb.best_bid):.2f} = ${total_cost:.3f} (+{net_edge*100:.1f}c risk-free!)",
+                                description=f"EXACT X-ARB{rb_tag}: Buy PMUS YES@{p_raw_c:.2f} + Kalshi NO@{k_raw_c:.2f} = ${total_cost:.3f} (+{net_edge*100:.1f}c risk-free!)",
                                 hours_to_expiry=hrs,
                                 capital_usd=round(cap, 2),
                                 velocity_score=vel,
                                 orders=legs,
-                                metadata={"net_edge": round(net_edge, 4), "qty": qty_n, "rebalance_to": rebal_to or ""},
+                                metadata={
+                                    "net_edge": round(net_edge, 4),
+                                    "qty": qty_n,
+                                    "rebalance_to": rebal_to or "",
+                                    "expected_drift_per_ct": round(rebal_drift, 4),
+                                    "bottleneck_roi": round(bottleneck_roi, 4),
+                                    "p_fair_yes": round(p_fair_yes, 4),
+                                },
                             )
                         )
 
@@ -869,20 +981,27 @@ def detect_cross_venue_exact_arb(
                 p_no_cost = 1.0 - float(pb.fee_adjusted_ladder.bids[0].price)
                 total_cost = k_yes_cost + p_no_cost
                 net_edge = 1.0 - total_cost
+                k_leg_drift = p_fair_yes - k_yes_cost
+                p_leg_drift = (1.0 - p_fair_yes) - p_no_cost
                 rebal_to = None
-                if k_underweight and float(kb.best_ask) >= 0.65:
+                rebal_drift = 0.0
+                if k_underweight and k_leg_drift >= 0.005:
                     rebal_to = "kalshi"
-                elif p_underweight and (1.0 - float(pb.best_bid)) >= 0.65:
+                    rebal_drift = k_leg_drift
+                elif p_underweight and p_leg_drift >= 0.005:
                     rebal_to = "pmus"
+                    rebal_drift = p_leg_drift
                 eff_min_edge = min(min_edge, 0.016) if rebal_to else min_edge
                 if net_edge >= eff_min_edge:
                     avail = min(float(kb.raw_ladder.asks[0].quantity), float(pb.raw_ladder.bids[0].quantity))
-                    k_frac = 0.85 if kalshi_cash < 15.0 else max_trade_frac
-                    p_frac = 0.85 if pmus_cash < 15.0 else max_trade_frac
-                    max_q_k = (kalshi_cash * k_frac) / max(0.02, float(kb.best_ask))
-                    max_q_p = (pmus_cash * p_frac) / max(0.02, 1.0 - float(pb.best_bid))
+                    k_raw_c = float(kb.best_ask)
+                    p_raw_c = 1.0 - float(pb.best_bid)
+                    k_frac = (0.85 if k_raw_c >= 0.50 else 0.45) if kalshi_cash < 15.0 else (min(max_trade_frac, 0.25) if k_underweight else max_trade_frac)
+                    p_frac = (0.85 if p_raw_c >= 0.50 else 0.45) if pmus_cash < 15.0 else (min(max_trade_frac, 0.25) if p_underweight else max_trade_frac)
+                    max_q_k = (kalshi_cash * k_frac) / max(0.02, k_raw_c)
+                    max_q_p = (pmus_cash * p_frac) / max(0.02, p_raw_c)
                     qty_n = int(min(avail, max_q_k, max_q_p))
-                    if qty_n >= 2 and qty_n * float(kb.best_ask) >= 1.05 and qty_n * (1.0 - float(pb.best_bid)) >= 1.05:
+                    if qty_n >= 2 and qty_n * k_raw_c >= 1.05 and qty_n * p_raw_c >= 1.05:
                         qty = Fraction(qty_n)
                         cap = qty_n * total_cost
                         leg_k = LiveOrderRequest(
@@ -906,8 +1025,11 @@ def detect_cross_venue_exact_arb(
                         )
                         # Wave 26 Atomic Legging: ALWAYS execute Kalshi FIRST (fast 1c book + synchronous exact fill_count -> zero unhedged PMUS skew!)
                         legs = (leg_k, leg_p)
-                        vel = (qty_n * net_edge) / (max(0.1, cap) * hrs) + (2400.0 if rebal_to else 2000.0)
-                        rb_tag = f" [REBAL->{rebal_to.upper()}]" if rebal_to else ""
+                        bottleneck_c = k_yes_cost if k_underweight else (p_no_cost if p_underweight else total_cost)
+                        bottleneck_roi = net_edge / max(0.05, bottleneck_c)
+                        b_bonus = (min(300.0, bottleneck_roi * 1200.0) / max(0.15, hrs)) if (k_underweight or p_underweight) else 0.0
+                        vel = (qty_n * net_edge) / (max(0.1, cap) * hrs) + b_bonus + (2400.0 if rebal_to else 2000.0)
+                        rb_tag = f" [REBAL->{rebal_to.upper()} +{rebal_drift*100:.1f}c]" if rebal_to else ""
                         signals.append(
                             FastSignal(
                                 pillar="tier1_xvenue_arb",
@@ -915,12 +1037,19 @@ def detect_cross_venue_exact_arb(
                                 venue=legs[0].venue,
                                 instrument_id=f"{pc.asset}-{pc.horizon_tag}-xarb",
                                 event_id=kc.event_id,
-                                description=f"EXACT X-ARB{rb_tag}: Buy Kalshi YES@{float(kb.best_ask):.2f} + PMUS NO@{1-float(pb.best_bid):.2f} = ${total_cost:.3f} (+{net_edge*100:.1f}c risk-free!)",
+                                description=f"EXACT X-ARB{rb_tag}: Buy Kalshi YES@{k_raw_c:.2f} + PMUS NO@{p_raw_c:.2f} = ${total_cost:.3f} (+{net_edge*100:.1f}c risk-free!)",
                                 hours_to_expiry=hrs,
                                 capital_usd=round(cap, 2),
                                 velocity_score=vel,
                                 orders=legs,
-                                metadata={"net_edge": round(net_edge, 4), "qty": qty_n, "rebalance_to": rebal_to or ""},
+                                metadata={
+                                    "net_edge": round(net_edge, 4),
+                                    "qty": qty_n,
+                                    "rebalance_to": rebal_to or "",
+                                    "expected_drift_per_ct": round(rebal_drift, 4),
+                                    "bottleneck_roi": round(bottleneck_roi, 4),
+                                    "p_fair_yes": round(p_fair_yes, 4),
+                                },
                             )
                         )
 
@@ -4345,10 +4474,19 @@ def evaluate_fast_signals(
     """Pure sub-millisecond in-memory hot evaluator across ALL 4 high-velocity pillars."""
     out: list[FastSignal] = []
 
-    # 1. Tier-1 Exact Cross-Venue Arbitrage (PMUS 15M/1h <-> Kalshi 15M/1h + Wave 28 Auto-Rebalance Tilt!)
+    # 1. Tier-1 Exact Cross-Venue Arbitrage (PMUS 15M/1h <-> Kalshi 15M/1h + Wave 31A Exact Positive-Drift & Bottleneck Skew!)
     kalshi_s2 = kalshi_shard_cash.get(2, free_cash.get(VenueKind.KALSHI, Fraction(0)))
     x_free = {VenueKind.PMUS: free_cash.get(VenueKind.PMUS, Fraction(0)), VenueKind.KALSHI: kalshi_s2}
-    out.extend(detect_cross_venue_exact_arb(contracts, free_cash=x_free, now_ms=now_ms, venue_equity=venue_equity))
+    out.extend(
+        detect_cross_venue_exact_arb(
+            contracts,
+            free_cash=x_free,
+            now_ms=now_ms,
+            venue_equity=venue_equity,
+            live_spots=live_spots,
+            live_vols=live_vols,
+        )
+    )
 
     # 1B. Wave 8/9 Tier-1 Kalshi-Internal Structural Arb (Monotonicity + 3-Leg Range/Above Triangles + Exact Replication Range MM!)
     out.extend(
@@ -6041,9 +6179,10 @@ class FastDualWSSniper:
                         self.in_flight_until[key] = now_mono + 45.0
 
                     any_ok = False
-                    # Wave 29 P0 #2 & P1 #5: Exact Per-Leg Residual Multi-Leg Execution + Shared bundle_id + Strict reduce_only Guard!
+                    # Wave 29/31A: Exact Per-Leg Residual Multi-Leg Execution + Shared bundle_id + Adaptive Leg-2 Slippage + Residual Recovery!
                     bundle_id = f"b-{now_ms}-{sig.pillar[:10]}"
                     matched_qty: Fraction | None = None
+                    leg_fills: list[tuple[LiveOrderRequest, Fraction]] = []
                     is_multi_leg_arb = sig.pillar in ("tier1_xvenue_arb", "tier1_xvenue_triangle", "tier1_kalshi_monotonicity", "tier1_pmus_monotonicity", "tier1_same_expiry_15m_1h_arb", "tier1_kalshi_triangle", "tier1_kalshi_multibucket_arb", "tier0_range_triangle_lock") and len(sig.orders) >= 2
                     for leg_idx, oreq in enumerate(sig.orders):
                         # Wave 29 P1 #5: Strict local reduce_only enforcement (PMUS lacks native reduce_only; never flip/open inventory!)
@@ -6064,13 +6203,11 @@ class FastDualWSSniper:
                         if is_multi_leg_arb and leg_idx >= 1:
                             if matched_qty is None or matched_qty < 1:
                                 break  # Prior leg filled 0 or unknown -> abort hedge legs cleanly (zero unhedged skew!)
-                            # Resize hedge legs to exact min-matched filled qty & add +1c tolerance when net_edge >= 2.0c!
-                            adj_px = oreq.limit_price
-                            if float((sig.metadata or {}).get("net_edge") or 0.0) >= 0.02:
-                                if oreq.side == "buy_yes":
-                                    adj_px = min(Fraction(98, 100), oreq.limit_price + Fraction(1, 100))
-                                elif oreq.side == "sell_yes":
-                                    adj_px = max(Fraction(2, 100), oreq.limit_price - Fraction(1, 100))
+                            # Wave 31A: Adaptive Leg-2 slippage headroom capped to preserve >= +0.5c guaranteed arb profit!
+                            adj_px = compute_leg2_hedge_limit_price(
+                                oreq,
+                                net_edge=float((sig.metadata or {}).get("net_edge") or 0.0),
+                            )
                             oreq = LiveOrderRequest(
                                 venue=oreq.venue,
                                 instrument_id=oreq.instrument_id,
@@ -6110,6 +6247,10 @@ class FastDualWSSniper:
                             }
                             self.order_log.append(ev_rec)
                             _append_equity_history(ev_rec, self.events_file)
+                            if is_multi_leg_arb:
+                                leg_fills.append((oreq, Fraction(0)))
+                                if leg_idx == 0:
+                                    matched_qty = Fraction(0)
                             continue
                         self.orders_sent += 1
                         if res.accepted:
@@ -6224,6 +6365,64 @@ class FastDualWSSniper:
                         }
                         self.order_log.append(ev_rec)
                         _append_equity_history(ev_rec, self.events_file)
+                        if is_multi_leg_arb:
+                            leg_fills.append((oreq, filled_leg))
+                    # Wave 31A Instant 0%-Fee Leg-1 Residual Recovery when Leg 1 fills and Leg 2 misses/partials!
+                    if sig.pillar == "tier1_xvenue_arb" and len(leg_fills) >= 2:
+                        leg1_req, leg1_f = leg_fills[0]
+                        leg2_req, leg2_f = leg_fills[1]
+                        if leg1_f >= 1:
+                            d1 = leg1_f if leg1_req.side == "buy_yes" else -leg1_f
+                            pk1 = (leg1_req.venue, leg1_req.instrument_id)
+                            self.positions[pk1] = self.positions.get(pk1, Fraction(0)) + d1
+                        if leg2_f >= 1:
+                            d2 = leg2_f if leg2_req.side == "buy_yes" else -leg2_f
+                            pk2 = (leg2_req.venue, leg2_req.instrument_id)
+                            self.positions[pk2] = self.positions.get(pk2, Fraction(0)) + d2
+                        residual_q = leg1_f - leg2_f
+                        if residual_q >= 1:
+                            tc_l1 = self.contracts.get((leg1_req.venue, leg1_req.instrument_id))
+                            rec_req = build_xarb_residual_recovery_order(
+                                leg1_req,
+                                residual_qty=residual_q,
+                                book=(tc_l1.book if tc_l1 is not None else None),
+                            )
+                            if rec_req is not None:
+                                try:
+                                    rec_res = await asyncio.to_thread(
+                                        self.router.submit_order,
+                                        rec_req,
+                                        dry_run=(not self.router.is_live_armed),
+                                    )
+                                    self.orders_sent += 1
+                                    if rec_res.accepted:
+                                        self.orders_accepted += 1
+                                    else:
+                                        self.orders_rejected += 1
+                                    rec_ev = {
+                                        "ts": datetime.now(timezone.utc).strftime("%H:%M:%SZ"),
+                                        "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                        "cycle": self.dashboard_cycle,
+                                        "bundle_id": bundle_id,
+                                        "filled_qty": 0.0,
+                                        "venue": rec_res.venue.value,
+                                        "pillar": "tier0_xarb_residual_recovery",
+                                        "instrument_id": rec_res.instrument_id,
+                                        "side": rec_req.side,
+                                        "qty": float(rec_req.quantity),
+                                        "limit_price": float(rec_req.limit_price),
+                                        "exchange_index": int(rec_req.exchange_index),
+                                        "status": rec_res.status,
+                                        "accepted": bool(rec_res.accepted),
+                                        "order_id": rec_res.order_id,
+                                        "description": f"0%-FEE XARB RESIDUAL RECOVERY ({int(residual_q)} unhedged from {bundle_id}) -> {rec_req.side}@{float(rec_req.limit_price):.2f}",
+                                        "error": rec_res.error,
+                                    }
+                                    self.order_log.append(rec_ev)
+                                    _append_equity_history(rec_ev, self.events_file)
+                                    self.eval_event.set()
+                                except Exception:
+                                    pass
                     if any_ok:
                         submitted_by_venue[sig.venue] = submitted_by_venue.get(sig.venue, 0) + 1
 

@@ -2916,6 +2916,132 @@ def test_wave30_dedicated_cfb_ws_twap_fail_closed_flock_and_crypto_wing_retire(t
     assert "cfbenchmarks_value_5hz" not in kalshi_src
 
 
+def test_wave31a_positive_drift_skew_bottleneck_ranking_and_leg2_recovery() -> None:
+    """Verify Wave 31A IN FULL:
+    1. Exact positive-drift rebalance filter (`E[ΔCash_K] = p_fair - c_K >= +0.5c`): rejects rich Kalshi legs
+       (`c_K > p_fair`) even when `c_K >= 0.65`, preventing expected cash drain away from Kalshi!
+    2. True underpriced cheap Kalshi leg (`c_K ~ 0.30 < p_fair`) triggers `[REBAL->KALSHI]`, outranks an
+       equal-edge `$0.72` leg via `net_edge / c_K` bottleneck ROI, and obeys the `<= 25%` per-event Kalshi cap!
+    3. Adaptive Leg-2 slippage headroom (`compute_leg2_hedge_limit_price`) widens Leg-2 IOC up to +3c only
+       while preserving >= +0.5c guaranteed risk-free floor (fixing the 19:05:47Z +2.8c miss!).
+    4. Instant 0%-fee Leg-1 residual recovery (`build_xarb_residual_recovery_order`) posts a strictly passive
+       `reduce_only` maker exit on Leg 1 when Leg 2 misses or partials.
+    """
+    from semarb.live.executors import LiveOrderRequest
+    from semarb.live.fast_sniper import (
+        build_xarb_residual_recovery_order,
+        compute_leg2_hedge_limit_price,
+        detect_cross_venue_exact_arb,
+    )
+
+    now_ms = 1_700_000_000_000
+    exp_15m = now_ms + 900_000
+
+    # 1. Counterexample: Kalshi YES asks rich 0.72 (fee-adj ~0.734), PMUS YES bids 0.77 (NO ~0.247 -> ~1.9c arb < 2.2c),
+    #    while live CFB spot is AT strike (p_model_yes ~ 0.50 -> p_fair_yes ~ 0.59 < 0.734 -> E[ΔCash_K] = -14.4c < 0!).
+    #    Old Wave 28 tagged this [REBAL->KALSHI] because 0.72 >= 0.65; Wave 31A MUST NOT tag or lower min_edge!
+    k_rich = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXBTC15M-RICH", event_id="KXBTC15M-R",
+        asset="BTC", horizon_tag="15m", strike=52_000.0, expiry_ms=exp_15m,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXBTC15M-RICH", "KXBTC15M-R", bid=0.70, ask=0.72, bid_qty=40, ask_qty=40, exchange_index=2),
+    )
+    p_rich = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-15m-rich", event_id="btc-15m-r",
+        asset="BTC", horizon_tag="15m", strike=52_000.0, expiry_ms=exp_15m,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-btc-15m-rich", "btc-15m-r", bid=0.77, ask=0.79, bid_qty=40, ask_qty=40),
+    )
+    sigs_rich = detect_cross_venue_exact_arb(
+        [p_rich, k_rich],
+        free_cash={VenueKind.PMUS: Fraction(170), VenueKind.KALSHI: Fraction(25)},
+        venue_equity={VenueKind.PMUS: Fraction(170), VenueKind.KALSHI: Fraction(25)},
+        live_spots={"BTC": 52_000.0}, live_vols={"BTC": 1.10}, now_ms=now_ms,
+    )
+    assert sigs_rich == []  # Negative expected cash drift to Kalshi -> NOT promoted to 1.6c rebalance!
+
+    # 2. True positive-drift cheap Kalshi leg (30c) vs equal-edge expensive Kalshi leg (70c):
+    #    - Cheap pair (ETH): spot at strike (p_fair ~ 0.44), Kalshi YES ask=0.30 (cheap! E[ΔCash_K] > 0), PMUS YES bid=0.36 (NO=0.64 -> ~2.5c arb!)
+    #    - Expensive pair (SOL): spot well above strike (p_fair ~ 0.78), Kalshi YES ask=0.70 (E[ΔCash_K] > 0), PMUS YES bid=0.76 (NO=0.24 -> ~2.5c arb!)
+    k_cheap = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETH15M-CHEAP", event_id="KXETH15M-C",
+        asset="ETH", horizon_tag="15m", strike=1600.0, expiry_ms=exp_15m,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXETH15M-CHEAP", "KXETH15M-C", bid=0.28, ask=0.30, bid_qty=80, ask_qty=80, exchange_index=2),
+    )
+    p_cheap = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-eth-15m-cheap", event_id="eth-15m-c",
+        asset="ETH", horizon_tag="15m", strike=1600.0, expiry_ms=exp_15m,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-eth-15m-cheap", "eth-15m-c", bid=0.36, ask=0.38, bid_qty=80, ask_qty=80),
+    )
+    k_exp = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXSOL15M-EXP", event_id="KXSOL15M-E",
+        asset="SOL", horizon_tag="15m", strike=66.0, expiry_ms=exp_15m,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXSOL15M-EXP", "KXSOL15M-E", bid=0.68, ask=0.70, bid_qty=80, ask_qty=80, exchange_index=2),
+    )
+    p_exp = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-sol-15m-exp", event_id="sol-15m-e",
+        asset="SOL", horizon_tag="15m", strike=66.0, expiry_ms=exp_15m,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-sol-15m-exp", "sol-15m-e", bid=0.76, ask=0.78, bid_qty=80, ask_qty=80),
+    )
+    sigs_rank = detect_cross_venue_exact_arb(
+        [p_cheap, k_cheap, p_exp, k_exp],
+        free_cash={VenueKind.PMUS: Fraction(170), VenueKind.KALSHI: Fraction(25)},
+        venue_equity={VenueKind.PMUS: Fraction(170), VenueKind.KALSHI: Fraction(25)},
+        live_spots={"ETH": 1600.0, "SOL": 66.80}, live_vols={"ETH": 1.00, "SOL": 1.00},
+        max_trade_frac=0.40,  # Intentionally high to verify <= 25% scarce-venue cap overrides!
+        now_ms=now_ms,
+    )
+    assert len(sigs_rank) == 2
+    # Cheap 30c Kalshi leg ranks #1 via bottleneck ROI (`net_edge / c_K`), both tagged positive-drift `[REBAL->KALSHI]`!
+    assert sigs_rank[0].instrument_id == "ETH-15m-xarb"
+    assert sigs_rank[0].metadata.get("rebalance_to") == "kalshi"
+    assert float(sigs_rank[0].metadata.get("expected_drift_per_ct", 0.0)) > 0.0
+    assert float(sigs_rank[0].metadata.get("bottleneck_roi", 0.0)) > float(sigs_rank[1].metadata.get("bottleneck_roi", 0.0))
+    # Scarce Kalshi leg stake MUST obey <= 25% per-event cap (`<= $6.25` out of $25)!
+    kalshi_leg_spend = float(sigs_rank[0].orders[0].quantity * sigs_rank[0].orders[0].limit_price)
+    assert kalshi_leg_spend <= 6.25 + 1e-6
+
+    # 3. Adaptive Leg-2 Slippage Headroom (`compute_leg2_hedge_limit_price`)
+    leg2_buy = LiveOrderRequest(
+        venue=VenueKind.PMUS, instrument_id="cpc-eth-15m", side="buy_yes",
+        quantity=Fraction(17), limit_price=Fraction(74, 100), time_in_force="ioc",
+    )
+    leg2_sell = LiveOrderRequest(
+        venue=VenueKind.PMUS, instrument_id="cpc-eth-15m", side="sell_yes",
+        quantity=Fraction(17), limit_price=Fraction(26, 100), time_in_force="ioc",
+    )
+    assert compute_leg2_hedge_limit_price(leg2_buy, net_edge=0.028) == Fraction(76, 100)   # +2c headroom (locks >= +0.8c!)
+    assert compute_leg2_hedge_limit_price(leg2_sell, net_edge=0.028) == Fraction(24, 100)  # -2c headroom
+    assert compute_leg2_hedge_limit_price(leg2_buy, net_edge=0.007) == Fraction(74, 100)   # +0c (never gives away edge!)
+    assert compute_leg2_hedge_limit_price(leg2_buy, net_edge=0.065) == Fraction(77, 100)   # Capped at +3c max!
+
+    # 4. Instant 0%-Fee Leg-1 Residual Recovery Order (`build_xarb_residual_recovery_order`)
+    leg1_short = LiveOrderRequest(
+        venue=VenueKind.KALSHI, instrument_id="KXETH15M-15", side="sell_yes",
+        quantity=Fraction(17), limit_price=Fraction(80, 100), time_in_force="ioc", exchange_index=2,
+    )
+    k_book = _snap(VenueKind.KALSHI, "KXETH15M-15", "KXETH15M", bid=0.77, ask=0.81, exchange_index=2)
+    rec_short = build_xarb_residual_recovery_order(leg1_short, residual_qty=Fraction(17), book=k_book)
+    assert rec_short is not None
+    assert rec_short.side == "buy_yes" and rec_short.reduce_only is True and rec_short.post_only is True
+    assert rec_short.quantity == Fraction(17) and rec_short.limit_price == Fraction(79, 100)  # Passive scratch+1c (< ask 0.81!)
+
+    leg1_long = LiveOrderRequest(
+        venue=VenueKind.KALSHI, instrument_id="KXETH15M-15", side="buy_yes",
+        quantity=Fraction(10), limit_price=Fraction(30, 100), time_in_force="ioc", exchange_index=2,
+    )
+    k_book2 = _snap(VenueKind.KALSHI, "KXETH15M-15", "KXETH15M", bid=0.28, ask=0.32, exchange_index=2)
+    rec_long = build_xarb_residual_recovery_order(leg1_long, residual_qty=Fraction(6), book=k_book2)
+    assert rec_long is not None
+    assert rec_long.side == "sell_yes" and rec_long.reduce_only is True and rec_long.post_only is True
+    assert rec_long.quantity == Fraction(6) and rec_long.limit_price == Fraction(31, 100)   # Passive scratch+1c (> bid 0.28!)
+
+
+
 
 
 
