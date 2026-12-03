@@ -38,6 +38,20 @@ from .paper_broker import (
     PendingTakerTrade,
     RestingPassiveOrder,
 )
+from .perp_hedger import (
+    CoinbaseCFMPerpHedger,
+    LiveDigitalSurface,
+    PerpHedgeTrade,
+    digital_above_price_and_delta,
+    terms_fair_prob_and_delta,
+)
+from .settlement import (
+    SettledLegAudit,
+    SettlementReconciliationReport,
+    compute_cfbenchmarks_60s_settlement_avg,
+    fetch_official_venue_settlement,
+    reconcile_expiry_settlement,
+)
 from .tape import (
     FreshnessCheck,
     LiveTapeRecorder,
@@ -80,4 +94,14 @@ __all__ = [
     "RestingPassiveOrder",
     "GraduationGateReport",
     "PaperTradingBroker",
+    "LiveDigitalSurface",
+    "PerpHedgeTrade",
+    "CoinbaseCFMPerpHedger",
+    "digital_above_price_and_delta",
+    "terms_fair_prob_and_delta",
+    "SettledLegAudit",
+    "SettlementReconciliationReport",
+    "compute_cfbenchmarks_60s_settlement_avg",
+    "fetch_official_venue_settlement",
+    "reconcile_expiry_settlement",
 ]

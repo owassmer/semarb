@@ -1,6 +1,6 @@
-# Wave 1 – Wave 4A Validation Report
+# Wave 1 – Wave 4B Validation Report
 
-This report records the verified implementation, Lean 4 formal proofs, Python test results, benchmark measurements, and live multi-venue paper burn-in telemetry for the exact semantic arbitrage core through Wave 4A.
+This report records the verified implementation, Lean 4 formal proofs, Python test results, benchmark measurements, and live multi-venue streaming paper-trading telemetry for the exact semantic arbitrage core through Wave 4B.
 
 ## 1. Formal Verification (Lean 4.12.0 + Mathlib v4.12.0)
 
@@ -42,7 +42,7 @@ This report records the verified implementation, Lean 4 formal proofs, Python te
 
 - **Environment:** Python 3.12.13, HiGHS 1.16.1, python-flint 0.9.0, z3-solver 5.4.1, pytest 9.2.0.
 - **Command:** `python -m pytest -q`
-- **Result:** **252 passed, 0 failed** (211 base + 7 Wave 1 + 7 Wave 2A + 4 Wave 2B + 5 Wave 2C + 5 Wave 3A + 7 Wave 3B + 6 Wave 4A tests in `tests/test_wave4a.py`).
+- **Result:** **255 passed, 0 failed** (211 base + 7 Wave 1 + 7 Wave 2A + 4 Wave 2B + 5 Wave 2C + 5 Wave 3A + 7 Wave 3B + 6 Wave 4A + 3 Wave 4B tests in `tests/test_wave4b.py`).
 
 ## 3. Measured Benchmarks
 
@@ -171,3 +171,14 @@ Strictly separated train → held-out test splits; **100%** of neural outputs in
   - **Unified Cross-Venue `PMUS × Kalshi` daily `btc-{range|above}-day-2026-12-03` (`22:00Z`, `BRTI` — `36` PMUS + `16` Kalshi `KXBTC` = `52` legs, `34` worlds):** certified exact `0.0` taker arb in **`1.20 s`** with `verify_certificate` and surfaced **`4.0¢` passive MM spreads** around exact dual shadow prices.
   - **Live 6-Expiry Kalshi 10Y Treasury Calendar Ladder (`KX10YRRATEEVENT_strike_5.1`):** certified via Wave 3A `DatedClashMarket` (`3.50% APY` carry) in **`3.125 ms`** with **`exact_zero_gap: true`**.
 - **Graduation Gate 1 Safety Invariants:** **`passed_all_safety_gates: true`** (`pm_intl_violations = 0`, `equity_floor_breaches = 0`, `stale_rejections = 0`, `kill_switch_tripped = false`).
+
+### 3.10 Wave 4B Live Continuous Multi-WS Capture Across `2026-12-03T09:00:00Z` Hourly `BRTI` Expiry (`reports/wave4b_live_stream.json`)
+
+- **Continuous Live Multi-WS Telemetry (`260.62 s` spanning `08:55:46Z → 09:00:07Z`, strict `PAPER_ONLY`):**
+  - **`10,930` live events streamed concurrently** (`3,866` Kalshi 5Hz CF Benchmarks ticks, `3,100` PMUS WS L2 book updates + `4` live PMUS trades, `3,952` Coinbase WS `BTC-USD` + `BIP-20DEC30-CDE` ticks, `12` Kalshi WS book updates, **`492` exact `ClashMarket` certification cycles**), recording a replayable SQLite WAL tape with **`0` crashes, `0` stale fills, and `0` `PM_INTL` violations**.
+  - **Live Final-Minute 60s `BRTI` Fact-Collapse Filtration (`08:59:00Z → 09:00:00Z`):** `109` exact certifications across all `60/60` seconds collapsed **`35` of `36` strikes deterministically** down to `$55,810.49` vs. Kalshi's official REST 60-second settlement average **`$55,810.996`** (`0.9 bps` alignment).
+  - **Automated Post-Expiry Settlement Reconciliation & Live Paper Lessons Learned:**
+    - Caught **`1` real live PMUS FIFO passive fill** (`$0.48` cost → `$1.00` winning payout = **`+$0.52` settled event profit**, `$1,000.00 → $1,000.52`, all collateral unlocked to `$0.00`).
+    - Surfaced two critical real-world execution bugs *before risking live capital* (both immediately fixed & regression-tested in `tests/test_wave4b.py`):
+      1. **Pin-gamma perp churn:** ATM digital delta near $T \to 0$ triggered `24` nano BTC perp trades (`-$8.05` fees) hedging a `$1` binary → fixed via `min_binary_exposure_usd = $250`, exposure-capped contract ceiling, and `min_tau_seconds_to_hedge = 600 s` pin-gamma cutoff.
+      2. **LP-vertex fair distortion:** blending an arbitrary non-unique dual vertex `p*` (`0.2678`) 50/50 with live `BRTI` digital fair (`0.8201`) distorted quotes in wide spreads → fixed to anchor passive quotes directly to the live 5Hz `BRTI` digital surface clamped inside live no-arb book spreads.

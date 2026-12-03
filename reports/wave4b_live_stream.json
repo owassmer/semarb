@@ -1,0 +1,108 @@
+{
+  "session_timestamp_utc": "20261203T085546Z",
+  "execution_mode": "paper_only",
+  "target_cluster": "btc-{range|above}-hr-2026-12-03-0900z",
+  "target_expiry_iso": "2026-12-03T09:00:00Z",
+  "elapsed_seconds": 260.62,
+  "stream_event_counts": {
+    "kalshi_cfb_ticks": 3866,
+    "kalshi_book_updates": 12,
+    "kalshi_trades": 0,
+    "pmus_book_updates": 3100,
+    "pmus_trades": 4,
+    "coinbase_ticks": 3952,
+    "cert_cycles": 492
+  },
+  "live_digital_surface": {
+    "ewma_sigma_ann": 0.9241,
+    "vol_samples": 1288,
+    "latest_brti_usd": 55809.96,
+    "latest_coinbase_btc_usd": 55810.55,
+    "latest_bip_perp_usd": 55820.0
+  },
+  "final_minute_filtration": {
+    "certifications_in_final_60s": 109,
+    "observed_seconds": 60,
+    "partial_average_usd": 55810.49,
+    "deterministic_lower_usd": 55810.49,
+    "deterministic_upper_usd": 55810.49,
+    "max_collapsed_strikes": 35
+  },
+  "trading_activity": {
+    "taker_arbs_detected": 0,
+    "best_seen_surplus_usd": 0.0,
+    "passive_quotes_placed": 2070,
+    "passive_fills_count": 1,
+    "esr_toxicity_alarms": 0,
+    "last_mm_quotes_sample": [
+      {
+        "market_id": "cpc-btc-above-hr-2026-12-03-0900z-55900",
+        "book_bid": 0.03,
+        "book_ask": 0.25,
+        "our_bid": 0.18,
+        "our_ask": 0.21,
+        "dual_fair": 0.2678,
+        "brti_model_fair": 0.1281
+      },
+      {
+        "market_id": "cpc-btc-above-hr-2026-12-03-0900z-55800",
+        "book_bid": 0.03,
+        "book_ask": 0.96,
+        "our_bid": 0.53,
+        "our_ask": 0.56,
+        "dual_fair": 0.2678,
+        "brti_model_fair": 0.8201
+      }
+    ],
+    "perp_hedges_executed": 24,
+    "perp_net_contracts": 0,
+    "perp_fees_usd": 8.0475
+  },
+  "settlement_reconciliation": {
+    "status": "reconciled",
+    "expiry_iso": "2026-12-03T09:00:00Z",
+    "official_brti_60s_avg_usd": 55810.996,
+    "settled_legs_count": 1,
+    "total_event_payout_usd": 1.0,
+    "perp_hedge_settled_pnl_usd": -8.2975,
+    "net_settled_cash_pnl_usd": -7.7775
+  },
+  "tape_path": "/Users/owenwassmer/dev/semarb/data/tapes/stream_20261203T085546Z.sqlite",
+  "tape_event_counts": {
+    "book": 490,
+    "cancel_all_passive": 335,
+    "index": 972,
+    "perp_hedge": 24,
+    "trade": 4
+  },
+  "graduation_gates": {
+    "passed_all_safety_gates": true,
+    "gate1_safety_invariants": true,
+    "gate2_positive_net_edge": false,
+    "checks": {
+      "execution_mode": "paper_only",
+      "pm_intl_violations": 0,
+      "equity_floor_breaches": 0,
+      "stale_rejections": 0,
+      "kill_switch_tripped": false,
+      "total_signals_processed": 0,
+      "filled_trades": 0,
+      "partial_unwinds": 0,
+      "missed_due_to_latency": 0,
+      "theoretical_edge_usd": 0.0,
+      "realized_guaranteed_pnl_usd": 0.0,
+      "unwind_loss_usd": 0.0,
+      "net_paper_pnl_usd": 0.0,
+      "fees_paid_usd": 0.0,
+      "latency_capture_ratio": 0.0,
+      "free_cash_by_venue": {
+        "kalshi": 1000.0,
+        "pmus": 1000.52
+      },
+      "locked_collateral_by_venue": {
+        "kalshi": 0.0,
+        "pmus": 0.0
+      }
+    }
+  }
+}
