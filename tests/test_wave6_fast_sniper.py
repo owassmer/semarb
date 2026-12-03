@@ -1141,6 +1141,99 @@ def test_wave13_pmus_monotonicity_5m_mm_and_storm_vol_cushion() -> None:
     assert st_px["buy_yes"] == Fraction(46, 100) and st_px["sell_yes"] == Fraction(54, 100)
 
 
+def test_wave14_pmus_delta_hedge_xvenue_lock_shield_and_15m_1h_same_expiry_arb() -> None:
+    """Verify Wave 14: PMUS-enabled portfolio delta hedge, cross-venue locked-triangle shield, and exact 15m <-> 1h same-expiry arb."""
+    from semarb.live.executors import PositionDetail
+    from semarb.live.fast_sniper import (
+        compute_locked_triangle_quantities,
+        detect_same_expiry_15m_1h_arb,
+        evaluate_dynamic_exits,
+        evaluate_portfolio_delta_hedges,
+    )
+
+    now_ms = 1_700_000_000_000
+    exp_00 = now_ms + 720_000  # 12 min left (:48 -> :00 overlap!)
+
+    # 1. Cross-Venue Locked-Triangle Shield: -60 PMUS Above(52300) + 60 PMUS Above(52400) + 60 Kalshi Range[52300, 52399.99]
+    p_a1 = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-above-hr-52300", event_id="pmus-btc-hr",
+        asset="BTC", horizon_tag="1h", strike=52_300.0, expiry_ms=exp_00,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-btc-above-hr-52300", "pmus-btc-hr", bid=0.25, ask=0.30),
+    )
+    p_a2 = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-above-hr-52400", event_id="pmus-btc-hr",
+        asset="BTC", horizon_tag="1h", strike=52_400.0, expiry_ms=exp_00,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-btc-above-hr-52400", "pmus-btc-hr", bid=0.35, ask=0.40),
+    )
+    k_rng = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXBTC-B52350", event_id="KXBTC",
+        asset="BTC", horizon_tag="1h", strike=52_300.0, cap_strike=52_399.99, expiry_ms=exp_00,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="range",
+        book=_snap(VenueKind.KALSHI, "KXBTC-B52350", "KXBTC", bid=0.08, ask=0.10, exchange_index=2),
+    )
+    pos_x = {
+        (VenueKind.PMUS, "cpc-btc-above-hr-52300"): Fraction(-130),
+        (VenueKind.PMUS, "cpc-btc-above-hr-52400"): Fraction(60),
+        (VenueKind.KALSHI, "KXBTC-B52350"): Fraction(130),
+    }
+    lk_ab, lk_rg = compute_locked_triangle_quantities([p_a1, p_a2, k_rng], pos_x)
+    assert lk_rg["KXBTC-B52350"] == 60 and lk_ab["cpc-btc-above-hr-52300"] == 60 and lk_ab["cpc-btc-above-hr-52400"] == 60
+    # evaluate_dynamic_exits MUST NOT unwind our 60 locked PMUS 52400 contracts!
+    pos_a2_det = PositionDetail(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-above-hr-52400", event_id="pmus-btc-hr",
+        net_qty=Fraction(60), avg_entry_price=Fraction(18, 100), m2m_value_usd=Fraction(21), exchange_index=0,
+    )
+    assert evaluate_dynamic_exits(
+        contracts=[p_a2], position_details={(VenueKind.PMUS, "cpc-btc-above-hr-52400"): pos_a2_det},
+        live_spots={"BTC": 51_900.0}, live_vols={"BTC": 2.0}, twap_1s_buffers={},
+        venue_equity={VenueKind.PMUS: Fraction(200)}, now_ms=now_ms, locked_above_qty=lk_ab,
+    ) == []
+
+    # 2. PMUS-Enabled Portfolio Delta Neutralizer when Kalshi has $1 cash and PMUS has $45 cash (heavy net SHORT BTC -> buys PMUS ATM!)
+    p_atm = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-above-hr-51900", event_id="pmus-btc-hr",
+        asset="BTC", horizon_tag="1h", strike=51_900.0, expiry_ms=now_ms + 1_800_000,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-btc-above-hr-51900", "pmus-btc-hr", bid=0.47, ask=0.53),
+    )
+    deltas, d_sigs = evaluate_portfolio_delta_hedges(
+        contracts=[p_atm],
+        positions={(VenueKind.PMUS, "cpc-btc-above-hr-51900"): Fraction(-45)},
+        locked_above_qty={}, locked_range_qty={},
+        live_spots={"BTC": 51_900.0}, live_vols={"BTC": 2.0},
+        kalshi_shard_cash={2: Fraction(1)},
+        free_cash={VenueKind.PMUS: Fraction(45), VenueKind.KALSHI: Fraction(1)},
+        now_ms=now_ms,
+    )
+    assert deltas.get("BTC", 0.0) <= -10.0
+    assert len(d_sigs) == 1 and d_sigs[0].venue is VenueKind.PMUS
+    assert d_sigs[0].orders[0].side == "buy_yes" and d_sigs[0].orders[0].reduce_only is True
+
+    # 3. Exact 15m <-> 1h Same-`:00`-Expiry Monotonicity Arb: PMUS 15m (strike=1505) ask=0.44 + PMUS 1h (strike=1510) bid=0.52 -> cost=0.92 (+8c risk-free!)
+    p_15m = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpceth-eth-updown-15m-1245z", event_id="pmus-eth-15m",
+        asset="ETH", horizon_tag="15m", strike=1505.0, expiry_ms=exp_00,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpceth-eth-updown-15m-1245z", "pmus-eth-15m", bid=0.40, ask=0.44),
+    )
+    p_1h_hi = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpceth-eth-above-hr-1510", event_id="pmus-eth-1h",
+        asset="ETH", horizon_tag="1h", strike=1510.0, expiry_ms=exp_00,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpceth-eth-above-hr-1510", "pmus-eth-1h", bid=0.53, ask=0.57),
+    )
+    se_sigs = detect_same_expiry_15m_1h_arb(
+        [p_15m, p_1h_hi],
+        free_cash={VenueKind.PMUS: Fraction(45), VenueKind.KALSHI: Fraction(5)},
+        kalshi_shard_cash={2: Fraction(5)},
+        now_ms=now_ms,
+    )
+    assert len(se_sigs) == 1 and se_sigs[0].pillar == "tier1_same_expiry_15m_1h_arb" and len(se_sigs[0].orders) == 2
+
+
+
 
 
 
