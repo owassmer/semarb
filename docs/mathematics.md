@@ -235,3 +235,39 @@ positive economic contribution from using the detector as an execution gate.
   information-relaxation upper bounds (`info_relaxation_weak_duality`,
   `exact_bss_stopping_tree`, `bss_stopping_path_bound`) achieving exact
   pathwise zero-variance equality when evaluated at \(V^*\).
+
+## Wave 2C universal rulebook compilation, amendment monotonicity, and active disagreement
+
+- **Universal Rulebook IR and grounded `N4` compilation (`semarb/compiler/ir.py`, `compile.py`):**
+  Governing rules from any domain (prediction markets, ISDA credit definitions,
+  SEC/M&A covenants, exchange settlement manuals, statutory/CFR amendments)
+  compile to finite `FactVar` schemas (booleans, enums, exact rational/date
+  ordered buckets), `ClauseExpr` trees over `op_norm`, `override`, `guard`, and
+  acyclic cross-section references, and exact `ClashMarket` payoff intervals
+  \(I_i(\omega)=\phi_i(\rho_i(R_i(\omega)))\). Content-hashed transitive
+  dependency closures enable `GovernanceWorkspace` to recompile only the minimal
+  invalidated contract set upon any `AmendmentPatch`.
+- **Formal invariance and widening monotonicity (`lean/SemArb/CompilerSoundness.lean`):**
+  1. `equivalent_programs_equal_arb`: world-by-world payoff-equivalent programs
+     induce identical credal polytopes \(P_N\) and identical primal/dual
+     arbitrage values in `EReal`.
+  2. `payoff_widening_monotone`: widening world payoff boxes
+     (\(I_1(\omega)\subseteq I_2(\omega)\)) enlarges \(P_N\) and monotonically
+     decreases both primal and dual arbitrage values.
+  3. `world_widening_monotone`: embedding a restricted world set
+     \(\Omega_1\hookrightarrow\Omega_2\) (retracting an over-restrictive factual
+     assumption) enlarges \(P_N\) and monotonically decreases both primal and
+     dual arbitrage values.
+  4. `cross_eval_phantom_profit_bound`: a single distinguishing witness world
+     \(\omega^*\) under true specification \(\text{specs}_2\) upper-bounds
+     every valid surplus certificate for portfolio \(w\); whenever
+     \(\underline{\Pi}_{\text{specs}_2}(w;\omega^*)-C(w)<0\), no positive
+     riskless profit certificate exists under \(\text{specs}_2\).
+- **Active decision-consequential disagreement (`semarb/compiler/disagreement.py`):**
+  Given competing candidate models \((P_1,\Omega_1)\) and \((P_2,\Omega_2)\),
+  exact cross-certification computes \(\underline{\pi}_{P_2}(w_1^*)\) and
+  \(\underline{\pi}_{P_1}(w_2^*)\), isolating exact phantom-loss exposure
+  \(\max(0,-\underline{\pi}_{P_2}(w_1^*))\) and surplus erosion. `screen_candidate_beam`
+  screens every plausible rival in the extractor's posterior credible set and
+  emits prioritized `SourceInquiryTicket`s strictly when exact economic impact
+  exceeds `materiality_threshold`, skipping provably immaterial ambiguities.

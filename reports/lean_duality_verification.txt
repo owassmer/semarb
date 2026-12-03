@@ -19,3 +19,7 @@
 'SemArb.esr_escrow_conditional_drift_nonpositive' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SemArb.likelihood_ratio_evalue_valid' depends on axioms: [propext, Classical.choice, Quot.sound]
 'SemArb.info_relaxation_weak_duality' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SemArb.equivalent_programs_equal_arb' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SemArb.payoff_widening_monotone' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SemArb.world_widening_monotone' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SemArb.cross_eval_phantom_profit_bound' depends on axioms: [propext, Classical.choice, Quot.sound]

@@ -1,11 +1,11 @@
-# Wave 1 + Wave 2A + Wave 2B Validation Report
+# Wave 1 + Wave 2A + Wave 2B + Wave 2C Validation Report
 
-This report records the verified implementation, Lean 4 formal proofs, Python test results, and benchmark measurements for the exact semantic arbitrage core through Wave 2B.
+This report records the verified implementation, Lean 4 formal proofs, Python test results, and benchmark measurements for the exact semantic arbitrage core through Wave 2C.
 
 ## 1. Formal Verification (Lean 4.12.0 + Mathlib v4.12.0)
 
 - **Build command:** `lake build` in `lean/` — **0 errors, 0 warnings, 0 `sorry`s**.
-- **Axiom audit** (`reports/lean_duality_verification.txt`): Every core theorem across all four modules depends solely on `[propext, Classical.choice, Quot.sound]` with **zero `sorryAx`**:
+- **Axiom audit** (`reports/lean_duality_verification.txt`): Every core theorem across all five modules (25 theorems total) depends solely on `[propext, Classical.choice, Quot.sound]` with **zero `sorryAx`**:
   - **Normative Clash (`lean/SemArb/NormativeClash.lean`):**
     - `SemArb.theorem_10_5_weak_duality`
     - `SemArb.theorem_10_5_clash_superhedging_duality` — **unconditional general Fenchel strong duality in `EReal`**
@@ -21,13 +21,18 @@ This report records the verified implementation, Lean 4 formal proofs, Python te
     - `SemArb.esr_escrow_open_preserves_potential`, `SemArb.esr_escrow_outcome_potential_change`, `SemArb.esr_escrow_conditional_drift_nonpositive`
     - `SemArb.likelihood_ratio_evalue_valid` — **nonnegativity and null expectation `≤ 1` for shrunk likelihood-ratio e-values**
     - `SemArb.info_relaxation_weak_duality` — **Brown–Smith–Sun information-relaxation weak duality**
+  - **Compiler Soundness, Amendment Widening & Phantom-Profit Bounds (`lean/SemArb/CompilerSoundness.lean`):**
+    - `SemArb.equivalent_programs_equal_arb` — **semantic payoff equivalence implies equal `P_N`, primal, and dual arbitrage values**
+    - `SemArb.payoff_widening_monotone` — **widening world payoff boxes enlarges `P_N` and lowers primal/dual arbitrage values**
+    - `SemArb.world_widening_monotone` — **retracting factual constraints (`Ω₁ ↪ Ω₂`) enlarges `P_N` and lowers primal/dual arbitrage values**
+    - `SemArb.cross_eval_phantom_profit_bound` — **single distinguishing witness world under true spec bounds every certified surplus and exposes phantom-profit traps**
 - **Finite algebra table sync:** `lean/tools/export_tables.py` matches `tests/fixtures/lean_tables.json` on all 648+ operator entries (verified by `tests/test_lean_sync.py`).
 
 ## 2. Python Test Suite
 
 - **Environment:** Python 3.12.13, HiGHS 1.16.1, python-flint 0.9.0, z3-solver 5.4.1, pytest 9.2.0.
 - **Command:** `python -m pytest -q`
-- **Result:** **229 passed, 0 failed** (211 base + 7 Wave 1 reconciled tests in `tests/test_wave1_reconciled.py` + 7 Wave 2A tests in `tests/test_wave2a.py` + 4 Wave 2B tests in `tests/test_wave2b.py`).
+- **Result:** **234 passed, 0 failed** (211 base + 7 Wave 1 reconciled tests in `tests/test_wave1_reconciled.py` + 7 Wave 2A tests in `tests/test_wave2a.py` + 4 Wave 2B tests in `tests/test_wave2b.py` + 5 Wave 2C tests in `tests/test_wave2c.py`).
 
 ## 3. Measured Benchmarks
 
@@ -98,3 +103,17 @@ Strictly separated train → held-out test splits; **100%** of neural outputs in
 - **Hybrid `LearnedBasisRouter` (alternating 4-cone quote streams, 20 held-out queries):**
   - **3×3 torus:** **`100.0%` top-1 hit rate (`20/20`)**, cutting exact FLINT checks from `45 → 20` (`2.25 → 1.00` checks/hit).
   - **5×5 torus (33.5M worlds):** **`100.0%` top-1 hit rate (`15/15` hits on probe #1)**, cutting exact FLINT checks from `103 → 45` (`6.87 → 3.00` checks/hit including all 5 cone misses).
+
+### 3.6 Wave 2C Universal Cross-Domain Rulebook Transfer, Active Disagreement & Governance Invalidation (`reports/wave2c_benchmark.json`)
+
+5-seed evaluation (`seeds = 2026..2030`) on 36 completely unseen novel event markets (strictly disjoint domain vocabularies AND strictly held-out phrasing templates never present in any training set; exact oracle arbitrage ceiling `37.200`):
+
+| Arm | Training Data | Exact `N4` Equiv | Phantom-Profit Traps | Inquiries Escalated | True Certified Surplus | % Oracle Ceiling |
+|---|---|---:|---:|---:|---:|---:|
+| `pm_only_small` | Historical PM only (`n=29`) | 28.9% | 10.0 | 0.0% | **-7.600** | -20.4% |
+| `pm_plus_active_disagreement` | Historical PM + credible-set guard | 69.5% | 2.2 | 43.9% | +29.280 | 78.7% |
+| `external_rulebook_pretrained` | External rulebooks ONLY (`n=192`, 0 PM) | 69.4% | 2.0 | 0.0% | **+20.400** | 54.8% |
+| `external_plus_active_disagreement` | External rulebooks + credible-set guard | **82.8%** | **0.0** | **19.4%** | **+33.840** | **91.0%** |
+
+- **Leave-One-External-Domain-Out Zero-Shot Transfer:** Training on any 3 external domains (ISDA, SEC/M&A, Exchange/Macro, Statutory/CFR) and evaluating zero-shot on the held-out 4th achieves **`100.0%`** exact `N4` equivalence across all 4 domains (`invariant_vocab_size = 512`).
+- **`GovernanceWorkspace` Incremental Amendment Invalidation (`200` contracts, `20` governance patches):** **`95.0%`** cache hit rate (`3,800` reused / `200` invalidated), **`10.90×`** speedup (`0.0943 s` incremental vs. `1.0281 s` cold recompile), and **`0`** verdict or payoff mismatches vs. cold recomputation.
