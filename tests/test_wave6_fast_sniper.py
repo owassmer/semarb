@@ -1233,6 +1233,109 @@ def test_wave14_pmus_delta_hedge_xvenue_lock_shield_and_15m_1h_same_expiry_arb()
     assert len(se_sigs) == 1 and se_sigs[0].pillar == "tier1_same_expiry_15m_1h_arb" and len(se_sigs[0].orders) == 2
 
 
+def test_wave15_ladder_interpolation_mm_and_subsecond_shield() -> None:
+    """Verify Wave 15 model-free cross-strike linear-interpolation 0%-fee ladder MM on Kalshi equity (NDX) & PMUS crypto + sub-second cancel shield."""
+    from semarb.live.fast_sniper import (
+        detect_ladder_interpolation_mm,
+        find_stale_resting_pmus_quotes,
+        find_stale_resting_range_quotes,
+    )
+
+    now_ms = 1_700_000_000_000
+    exp_ms = now_ms + 1_800_000
+
+    # 1. Kalshi Nasdaq-100 ladder: K=27050 (0.61/0.63 -> 0.62), K=27060 (wide 0.40/0.60), K=27070 (0.41/0.43 -> 0.42)
+    # Exact linear interpolation at K=27060 -> p_interp = 0.52 -> posts 0%-fee post_only quotes at 0.48 / 0.56!
+    n_lo = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXNASDAQ100U-T27050", event_id="KXNASDAQ100U",
+        asset="NDX", horizon_tag="1h", strike=27_050.0, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXNASDAQ100U-T27050", "KXNASDAQ100U", bid=0.61, ask=0.63, exchange_index=0),
+    )
+    n_mid = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXNASDAQ100U-T27060", event_id="KXNASDAQ100U",
+        asset="NDX", horizon_tag="1h", strike=27_060.0, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXNASDAQ100U-T27060", "KXNASDAQ100U", bid=0.40, ask=0.60, exchange_index=0),
+    )
+    n_hi = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXNASDAQ100U-T27070", event_id="KXNASDAQ100U",
+        asset="NDX", horizon_tag="1h", strike=27_070.0, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXNASDAQ100U-T27070", "KXNASDAQ100U", bid=0.41, ask=0.43, exchange_index=0),
+    )
+    sigs_eq = detect_ladder_interpolation_mm(
+        [n_lo, n_mid, n_hi],
+        free_cash={VenueKind.KALSHI: Fraction(40)},
+        kalshi_shard_cash={0: Fraction(35)},
+        venue_equity={VenueKind.KALSHI: Fraction(100)},
+        positions={}, event_exposures={}, live_vols={"NDX": 0.27}, now_ms=now_ms,
+    )
+    assert len(sigs_eq) == 1 and sigs_eq[0].pillar == "tier1_ladder_interp_mm" and len(sigs_eq[0].orders) == 2
+    px_eq = {o.side: o.limit_price for o in sigs_eq[0].orders}
+    assert px_eq["buy_yes"] == Fraction(48, 100) and px_eq["sell_yes"] == Fraction(56, 100)
+    assert all(o.post_only is True and o.exchange_index == 0 for o in sigs_eq[0].orders)
+
+    # 2. Sub-second shield cancels Kalshi interp bid @ 0.48 if neighbors drop so p_interp = 0.48 (within 1.5c!)
+    n_lo_drop = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXNASDAQ100U-T27050", event_id="KXNASDAQ100U",
+        asset="NDX", horizon_tag="1h", strike=27_050.0, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXNASDAQ100U-T27050", "KXNASDAQ100U", bid=0.53, ask=0.55, exchange_index=0),
+    )
+    cmap_k = {(VenueKind.KALSHI, c.instrument_id): c for c in (n_lo_drop, n_mid, n_hi)}
+    stale_k = find_stale_resting_range_quotes(
+        resting_quotes={
+            "ki-1": {
+                "instrument_id": "KXNASDAQ100U-T27060", "side": "buy_yes", "limit_price": 0.48,
+                "exchange_index": 0, "tag": "tier1_ladder_interp_mm",
+                "lo_id": "KXNASDAQ100U-T27050", "hi_id": "KXNASDAQ100U-T27070", "w_hi": 0.5, "created_mono": 98.0,
+            }
+        },
+        contracts=cmap_k, positions={}, now_ms=now_ms, now_mono=100.0,
+    )
+    assert any(oid == "ki-1" and "adverse_interp_bid" in rsn for oid, _, rsn in stale_k)
+
+    # 3. Also works on PMUS wide interior strike + PMUS shield cancels on adverse move!
+    p_lo = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpceth-1500", event_id="pmus-eth-hr",
+        asset="ETH", horizon_tag="1h", strike=1500.0, expiry_ms=exp_ms,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpceth-1500", "pmus-eth-hr", bid=0.69, ask=0.71),
+    )
+    p_mid = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpceth-1505", event_id="pmus-eth-hr",
+        asset="ETH", horizon_tag="1h", strike=1505.0, expiry_ms=exp_ms,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpceth-1505", "pmus-eth-hr", bid=0.45, ask=0.65),
+    )
+    p_hi = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpceth-1510", event_id="pmus-eth-hr",
+        asset="ETH", horizon_tag="1h", strike=1510.0, expiry_ms=exp_ms,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpceth-1510", "pmus-eth-hr", bid=0.49, ask=0.51),
+    )
+    sigs_p = detect_ladder_interpolation_mm(
+        [p_lo, p_mid, p_hi],
+        free_cash={VenueKind.PMUS: Fraction(110)}, kalshi_shard_cash={},
+        venue_equity={VenueKind.PMUS: Fraction(240)},
+        positions={}, event_exposures={}, live_vols={"ETH": 1.50}, now_ms=now_ms,
+    )
+    assert len(sigs_p) == 1 and sigs_p[0].venue is VenueKind.PMUS
+    cmap_p = {(VenueKind.PMUS, c.instrument_id): c for c in (p_lo, p_mid, p_hi)}
+    stale_p = find_stale_resting_pmus_quotes(
+        resting_quotes={
+            "pi-1": {
+                "instrument_id": "cpceth-1505", "side": "sell_yes", "limit_price": 0.61,
+                "tag": "tier1_ladder_interp_mm", "lo_id": "cpceth-1500", "hi_id": "cpceth-1510", "w_hi": 0.5, "created_mono": 98.0,
+            }
+        },
+        contracts=cmap_p, positions={}, now_ms=now_ms, now_mono=100.0,
+    )
+    assert any(oid == "pi-1" and "adverse_interp_ask" in rsn for oid, _, rsn in stale_p)
+
+
+
 
 
 

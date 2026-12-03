@@ -945,6 +945,30 @@ def find_stale_resting_pmus_quotes(
                 to_cancel.append((oid, slug, "pmus_delta_hedge_refresh"))
             continue
 
+        if tag == "tier1_ladder_interp_mm":
+            if pos_qty >= 1.0 or (now_mono - created_mono) >= 35.0:
+                to_cancel.append((oid, slug, "interp_done_or_age"))
+                continue
+            cl_p = contracts.get((VenueKind.PMUS, str(q.get("lo_id") or "")))
+            ch_p = contracts.get((VenueKind.PMUS, str(q.get("hi_id") or "")))
+            if (
+                cl_p is None or ch_p is None
+                or cl_p.book is None or ch_p.book is None
+                or cl_p.book.best_bid is None or cl_p.book.best_ask is None
+                or ch_p.book.best_bid is None or ch_p.book.best_ask is None
+            ):
+                to_cancel.append((oid, slug, "interp_anchor_missing"))
+                continue
+            ml = float((cl_p.book.best_bid + cl_p.book.best_ask) / 2)
+            mh = float((ch_p.book.best_bid + ch_p.book.best_ask) / 2)
+            w_hi = float(q.get("w_hi") or 0.5)
+            p_int = max(mh, min(ml, ml + w_hi * (mh - ml)))
+            if side == "buy_yes" and px > p_int - 0.015:
+                to_cancel.append((oid, slug, f"adverse_interp_bid({px:.2f}>{p_int-0.015:.2f})"))
+            elif side == "sell_yes" and px < p_int + 0.015:
+                to_cancel.append((oid, slug, f"adverse_interp_ask({px:.2f}<{p_int+0.015:.2f})"))
+            continue
+
         pc = contracts.get((VenueKind.PMUS, slug))
         if pc is None or (tag in ("tier1_pmus_kalshi_mm", "tier1_pmus_5m_mm") and (pc.expiry_ms - now_ms) < 75_000):
             to_cancel.append((oid, slug, "near_expiry"))
@@ -985,6 +1009,163 @@ def find_stale_resting_pmus_quotes(
             to_cancel.append((oid, slug, f"adverse_pmus_ask({px:.2f}<{p_k_mid + min_cushion:.2f})"))
 
     return to_cancel
+
+
+def detect_ladder_interpolation_mm(
+    contracts: list[TrackedContract],
+    *,
+    free_cash: dict[VenueKind, Fraction],
+    kalshi_shard_cash: dict[int, Fraction],
+    venue_equity: dict[VenueKind, Fraction],
+    positions: dict[tuple[VenueKind, str], Fraction],
+    event_exposures: dict[tuple[VenueKind, str], Fraction],
+    live_vols: dict[str, float],
+    now_ms: int,
+    active_quote_sides: set[tuple[str, str]] | None = None,
+) -> list[FastSignal]:
+    """Wave 15 Model-Free Cross-Strike Linear-Interpolation 0%-Fee Ladder MM (`tier1_ladder_interp_mm`).
+
+    Works across BOTH Kalshi (`KXNASDAQ100U` 400 strikes, `KXINXU` 60 strikes, `KX*D`) AND PMUS (8-strike hourly
+    BTC/ETH/SOL/XRP ladders) with ZERO volatility model:
+      - For any wide interior Above strike `K_i` (`spread >= 5c`) bracketed by tight liquid neighbors
+        `K_lo < K_i < K_hi` (each spread <= 4c), computes monotonic linear-interpolation fair value:
+            p_interp = mid(K_lo) + ((K_i - K_lo) / (K_hi - K_lo)) * (mid(K_hi) - mid(K_lo))
+      - Posts passive 0%-fee quotes >= +4c (+5c in storm vol) better than `p_interp`, strictly inside BBO!
+    """
+    from collections import defaultdict
+
+    clusters: dict[tuple[VenueKind, str, int, int], list[TrackedContract]] = defaultdict(list)
+    for c in contracts:
+        if (
+            c.venue not in (VenueKind.PMUS, VenueKind.KALSHI)
+            or c.contract_kind != "above"
+            or c.cap_strike is not None
+            or (c.price_terms is not None and c.price_terms.upper is not None)
+            or c.book is None
+            or not c.book.executable
+            or c.book.best_bid is None
+            or c.book.best_ask is None
+            or c.strike <= 0
+            or c.expiry_ms <= now_ms + 120_000
+        ):
+            continue
+        clusters[(c.venue, c.asset, c.expiry_ms // 10_000, c.exchange_index)].append(c)
+
+    active_sides = active_quote_sides or set()
+    signals: list[FastSignal] = []
+
+    for (venue, asset, _exp_b, ex_idx), cl in clusters.items():
+        if len(cl) < 3:
+            continue
+        avail_cash = (
+            float(kalshi_shard_cash.get(ex_idx, free_cash.get(VenueKind.KALSHI, Fraction(0))))
+            if venue is VenueKind.KALSHI
+            else float(free_cash.get(venue, Fraction(0)))
+        )
+        v_tot = float(venue_equity.get(venue, Fraction(0)))
+        if avail_cash < 3.0 or v_tot < 5.0:
+            continue
+        aboves = sorted(cl, key=lambda x: x.strike)
+        vol = float(live_vols.get(asset, 1.0))
+        edge_c = 5 if (asset not in ("SPX", "NDX") and vol >= 1.80) else 4
+
+        for i in range(1, len(aboves) - 1):
+            c_mid = aboves[i]
+            c_lo = aboves[i - 1]
+            c_hi = aboves[i + 1]
+            if not (c_lo.strike < c_mid.strike < c_hi.strike):
+                continue
+            b_m, b_l, b_h = c_mid.book, c_lo.book, c_hi.book
+            if (
+                b_m is None or b_l is None or b_h is None
+                or b_m.best_bid is None or b_m.best_ask is None
+                or b_l.best_bid is None or b_l.best_ask is None
+                or b_h.best_bid is None or b_h.best_ask is None
+            ):
+                continue
+            # Only quote wide interior strikes (>= 5c spread) anchored by crisp tight neighbors (<= 4c each!)
+            if float(b_m.best_ask - b_m.best_bid) < 0.05:
+                continue
+            if float(b_l.best_ask - b_l.best_bid) > 0.04 or float(b_h.best_ask - b_h.best_bid) > 0.04:
+                continue
+            if abs(float(positions.get((venue, c_mid.instrument_id), Fraction(0)))) >= 1.0:
+                continue
+            ev_used = float(event_exposures.get((venue, c_mid.event_id), Fraction(0)))
+            if ev_used >= max(16.0, v_tot * 0.25):
+                continue
+
+            mid_lo = float((b_l.best_bid + b_l.best_ask) / 2)
+            mid_hi = float((b_h.best_bid + b_h.best_ask) / 2)
+            if mid_lo < mid_hi - 0.005:
+                continue  # Neighbors inverted -> monotonicity arb handles it!
+            w_hi = (c_mid.strike - c_lo.strike) / (c_hi.strike - c_lo.strike)
+            p_interp = max(mid_hi, min(mid_lo, mid_lo + w_hi * (mid_hi - mid_lo)))
+            if not (0.10 <= p_interp <= 0.90):
+                continue
+
+            bb_c = int(round(float(b_m.best_bid) * 100))
+            ba_c = int(round(float(b_m.best_ask) * 100))
+            int_c = int(round(p_interp * 100))
+            mm_orders: list[LiveOrderRequest] = []
+
+            q_bid_c = min(ba_c - 1, int_c - edge_c)
+            if (c_mid.instrument_id, "buy_yes") not in active_sides and q_bid_c >= max(7, bb_c) and q_bid_c < ba_c:
+                qb = Fraction(q_bid_c, 100)
+                qty_b = min(15, max(2, int((avail_cash * 0.06) / float(qb))))
+                if qty_b * float(qb) >= 1.05 and qty_b * float(qb) <= avail_cash * 0.12:
+                    mm_orders.append(
+                        LiveOrderRequest(
+                            venue=venue, instrument_id=c_mid.instrument_id, side="buy_yes",
+                            quantity=Fraction(qty_b), limit_price=qb, time_in_force="gtc",
+                            post_only=(venue is VenueKind.KALSHI),
+                            strategy_tag="tier1_ladder_interp_mm", exchange_index=ex_idx,
+                        )
+                    )
+            q_ask_c = max(bb_c + 1, int_c + edge_c)
+            if (
+                (c_mid.instrument_id, "sell_yes") not in active_sides
+                and q_ask_c <= min(93, ba_c)
+                and q_ask_c > bb_c
+                and (not mm_orders or q_ask_c > q_bid_c)
+            ):
+                qa = Fraction(q_ask_c, 100)
+                qty_a = min(15, max(2, int((avail_cash * 0.06) / (1.0 - float(qa)))))
+                if qty_a * (1.0 - float(qa)) >= 1.05 and qty_a * (1.0 - float(qa)) <= avail_cash * 0.12:
+                    mm_orders.append(
+                        LiveOrderRequest(
+                            venue=venue, instrument_id=c_mid.instrument_id, side="sell_yes",
+                            quantity=Fraction(qty_a), limit_price=qa, time_in_force="gtc",
+                            post_only=(venue is VenueKind.KALSHI),
+                            strategy_tag="tier1_ladder_interp_mm", exchange_index=ex_idx,
+                        )
+                    )
+            if mm_orders:
+                hrs = max(0.01, (c_mid.expiry_ms - now_ms) / 3_600_000.0)
+                cap = max(float(o.quantity * (o.limit_price if o.side == "buy_yes" else (Fraction(1) - o.limit_price))) for o in mm_orders)
+                signals.append(
+                    FastSignal(
+                        pillar="tier1_ladder_interp_mm",
+                        tier=1,
+                        venue=venue,
+                        instrument_id=f"{c_mid.instrument_id}-interpMM",
+                        event_id=c_mid.event_id,
+                        description=f"0%-FEE LADDER INTERP MM {venue.value.upper()} {c_mid.instrument_id} (mkt {bb_c}/{ba_c}c vs interp {p_interp:.2f}, >=+{edge_c}c!)",
+                        hours_to_expiry=hrs,
+                        capital_usd=round(cap, 2),
+                        velocity_score=(0.035 / max(0.10, min(p_interp, 1.0 - p_interp))) / max(0.15, hrs) + 65.0,
+                        orders=tuple(mm_orders),
+                        metadata={
+                            "event_id": c_mid.event_id,
+                            "lo_id": c_lo.instrument_id,
+                            "hi_id": c_hi.instrument_id,
+                            "w_hi": round(w_hi, 6),
+                            "p_interp": round(p_interp, 4),
+                        },
+                    )
+                )
+
+    signals.sort(key=lambda s: -s.velocity_score)
+    return signals
 
 
 def detect_same_expiry_15m_1h_arb(
@@ -2424,6 +2605,30 @@ def find_stale_resting_range_quotes(
             rc_dh = contracts.get((VenueKind.KALSHI, tkr))
             if rc_dh is None or (rc_dh.expiry_ms - now_ms) < 180_000 or (now_mono - created_mono) >= 30.0:
                 to_cancel.append((oid, ex_idx, "delta_hedge_refresh"))
+            continue
+
+        if tag == "tier1_ladder_interp_mm":
+            if pos_qty >= 1.0 or (now_mono - created_mono) >= 35.0:
+                to_cancel.append((oid, ex_idx, "interp_done_or_age"))
+                continue
+            cl_k = contracts.get((VenueKind.KALSHI, str(q.get("lo_id") or "")))
+            ch_k = contracts.get((VenueKind.KALSHI, str(q.get("hi_id") or "")))
+            if (
+                cl_k is None or ch_k is None
+                or cl_k.book is None or ch_k.book is None
+                or cl_k.book.best_bid is None or cl_k.book.best_ask is None
+                or ch_k.book.best_bid is None or ch_k.book.best_ask is None
+            ):
+                to_cancel.append((oid, ex_idx, "interp_anchor_missing"))
+                continue
+            ml = float((cl_k.book.best_bid + cl_k.book.best_ask) / 2)
+            mh = float((ch_k.book.best_bid + ch_k.book.best_ask) / 2)
+            w_hi = float(q.get("w_hi") or 0.5)
+            p_int = max(mh, min(ml, ml + w_hi * (mh - ml)))
+            if side == "buy_yes" and px > p_int - 0.015:
+                to_cancel.append((oid, ex_idx, f"adverse_interp_bid({px:.2f}>{p_int-0.015:.2f})"))
+            elif side == "sell_yes" and px < p_int + 0.015:
+                to_cancel.append((oid, ex_idx, f"adverse_interp_ask({px:.2f}<{p_int+0.015:.2f})"))
             continue
 
         rc = contracts.get((VenueKind.KALSHI, str(q.get("range_ticker") or tkr)))
@@ -3873,7 +4078,19 @@ class FastDualWSSniper:
                 now_mono=now_mono,
                 active_pmus_quote_sides=active_pmus_sides,
             )
-            sigs = range_hedge_sigs + exit_sigs + delta_hedge_sigs + same_exp_sigs + pmus_w13_sigs + pmus_x_mm_sigs + entry_sigs
+            # Tier-1F: Wave 15 Model-Free Cross-Strike Ladder Interpolation 0%-Fee MM (PMUS 8-strike + Kalshi Equity/Crypto!)
+            interp_mm_sigs = detect_ladder_interpolation_mm(
+                contracts_list,
+                free_cash=self.router.free_cash_by_venue or self.bals,
+                kalshi_shard_cash=self.router.kalshi_shard_balances,
+                venue_equity=self.bals,
+                positions=self.positions,
+                event_exposures=self.event_exposures,
+                live_vols=self.live_vols,
+                now_ms=now_ms,
+                active_quote_sides=(active_range_sides | active_pmus_sides),
+            )
+            sigs = range_hedge_sigs + exit_sigs + delta_hedge_sigs + same_exp_sigs + pmus_w13_sigs + pmus_x_mm_sigs + interp_mm_sigs + entry_sigs
             self.last_eval_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             self.eval_runs += 1
             self.last_top_signals = sigs[:10]
@@ -3905,7 +4122,7 @@ class FastDualWSSniper:
                         self.in_flight_until[key] = now_mono + 25.0
                     elif sig.tier == 0:
                         self.in_flight_until[key] = now_mono + 15.0
-                    elif sig.pillar in ("tier1_replication_range_mm", "tier1_pmus_kalshi_mm", "tier1_pmus_5m_mm"):
+                    elif sig.pillar in ("tier1_replication_range_mm", "tier1_pmus_kalshi_mm", "tier1_pmus_5m_mm", "tier1_ladder_interp_mm"):
                         self.in_flight_until[key] = now_mono + 20.0
                     elif sig.pillar == "tier2_spring_coil_wing":
                         self.in_flight_until[key] = now_mono + 300.0
@@ -3978,8 +4195,13 @@ class FastDualWSSniper:
                             filled_leg = _extract_filled_qty(oreq.venue, res.response_body, oreq.quantity) if oreq.time_in_force == "ioc" else Fraction(0)
                             if is_multi_leg_arb and leg_idx == 0:
                                 leg1_filled_qty = filled_leg
-                            # Track resting 0%-fee Range, Maker-Lock & Delta-Hedge quotes for sub-second quote hygiene!
-                            if sig.pillar in ("tier1_replication_range_mm", "tier0_range_exit_mm", "tier0_range_maker_lock", "tier0_portfolio_delta_hedge") and res.order_id and oreq.post_only:
+                            # Track resting 0%-fee Kalshi quotes (Range + Maker-Lock + Delta-Hedge + Ladder-Interp) for sub-second shield!
+                            if (
+                                oreq.venue is VenueKind.KALSHI
+                                and sig.pillar in ("tier1_replication_range_mm", "tier0_range_exit_mm", "tier0_range_maker_lock", "tier0_portfolio_delta_hedge", "tier1_ladder_interp_mm")
+                                and res.order_id
+                                and oreq.post_only
+                            ):
                                 md = sig.metadata or {}
                                 self.resting_range_quotes[res.order_id] = {
                                     "instrument_id": oreq.instrument_id,
@@ -3989,15 +4211,18 @@ class FastDualWSSniper:
                                     "tag": sig.pillar,
                                     "a1": str(md.get("a1") or ""),
                                     "a2": str(md.get("a2") or ""),
+                                    "lo_id": str(md.get("lo_id") or ""),
+                                    "hi_id": str(md.get("hi_id") or ""),
+                                    "w_hi": float(md.get("w_hi") or 0.5),
                                     "range_ticker": str(md.get("range_ticker") or oreq.instrument_id),
                                     "entry_cost": float(md.get("entry_cost") or md.get("entry") or 0.0),
                                     "is_long_range": bool(md.get("is_long_range", True)),
                                     "created_mono": now_mono,
                                 }
-                            # Track resting 0%-fee PMUS quotes (Kalshi-anchored + 5m + PMUS delta-hedge) for sub-second cancel shield!
+                            # Track resting 0%-fee PMUS quotes (Kalshi-anchored + 5m + PMUS delta-hedge + Ladder-Interp) for sub-second cancel shield!
                             if (
                                 oreq.venue is VenueKind.PMUS
-                                and sig.pillar in ("tier1_pmus_kalshi_mm", "tier0_pmus_kalshi_exit_mm", "tier1_pmus_5m_mm", "tier0_portfolio_delta_hedge")
+                                and sig.pillar in ("tier1_pmus_kalshi_mm", "tier0_pmus_kalshi_exit_mm", "tier1_pmus_5m_mm", "tier0_portfolio_delta_hedge", "tier1_ladder_interp_mm")
                                 and res.order_id
                                 and oreq.time_in_force == "gtc"
                             ):
@@ -4008,6 +4233,9 @@ class FastDualWSSniper:
                                     "limit_price": float(oreq.limit_price),
                                     "tag": sig.pillar,
                                     "k_anchor": str(md.get("k_anchor") or ""),
+                                    "lo_id": str(md.get("lo_id") or ""),
+                                    "hi_id": str(md.get("hi_id") or ""),
+                                    "w_hi": float(md.get("w_hi") or 0.5),
                                     "created_mono": now_mono,
                                 }
                             if sig.pillar == "tier0_range_triangle_lock" and filled_leg and filled_leg > 0:
@@ -4058,6 +4286,32 @@ class FastDualWSSniper:
                     if any_ok:
                         submitted_by_venue[sig.venue] = submitted_by_venue.get(sig.venue, 0) + 1
 
+    async def _equity_futures_loop(self) -> None:
+        """Wave 15 Dedicated Sub-5s Async US Equity Futures/Index Loop (`ES=F`/`NQ=F` pre-market -> `^GSPC`/`^NDX` cash)."""
+        while not self.stop_flag:
+            now_dt = datetime.now(timezone.utc)
+            utc_hr = now_dt.hour + now_dt.minute / 60.0
+            if 13.25 <= utc_hr <= 21.10:
+                updated_any = False
+                for eq_sym, y_cash, y_fut in (("SPX", "^GSPC", "ES=F"), ("NDX", "^NDX", "NQ=F")):
+                    try:
+                        y_s = y_cash if utc_hr >= 14.50 else y_fut
+                        epx = await asyncio.to_thread(_fetch_yahoo_index_spot, y_s)
+                        if epx is not None and epx > 0:
+                            now_m = time.monotonic()
+                            self.live_spots[eq_sym] = epx
+                            self.fresh_spot_mono[eq_sym] = now_m
+                            self.twap_1s_buffers[eq_sym].append((_now_ms(), epx))
+                            self.impulse_buffers[eq_sym].append((now_m, epx))
+                            updated_any = True
+                    except Exception:
+                        pass
+                if updated_any:
+                    self.eval_event.set()
+                await asyncio.sleep(4.0)
+            else:
+                await asyncio.sleep(20.0)
+
     async def _background_sync_loop(self) -> None:
         """Non-blocking 10-second sync of balances, positions, vols, rollovers, OPRA, and live dashboard!"""
         boot_mono = time.monotonic()
@@ -4105,7 +4359,7 @@ class FastDualWSSniper:
                     await asyncio.sleep(0.35)
                 last_vol_ts = now_mono
 
-            # 2B. Auto-rebalance 30% of Kalshi Shard 2 cash -> Shard 0 at 13:15 UTC (8:15 AM EST) ahead of 8:30 AM Macro & 9:30 AM Equity Open!
+            # 2B. Auto-rebalance 35% of Kalshi Shard 2 cash -> Shard 0 at 13:15 UTC (8:15 AM EST) ahead of 8:30 AM Macro & 9:30 AM Equity Open!
             now_utc_dt = datetime.now(timezone.utc)
             utc_hr_now = now_utc_dt.hour + now_utc_dt.minute / 60.0
             if (
@@ -4115,8 +4369,8 @@ class FastDualWSSniper:
             ):
                 s2_cash = float(self.router.kalshi_shard_balances.get(2, Fraction(0)))
                 s0_cash = float(self.router.kalshi_shard_balances.get(0, Fraction(0)))
-                if s2_cash >= 40.0 and s0_cash < 25.0:
-                    move_amt = round(min(40.0, s2_cash * 0.30), 2)
+                if s2_cash >= 25.0 and s0_cash < 25.0:
+                    move_amt = round(min(35.0, s2_cash * 0.35), 2)
                     try:
                         async with self.exec_lock:
                             await asyncio.to_thread(
@@ -4169,24 +4423,28 @@ class FastDualWSSniper:
                 except Exception as exc:
                     print(f"[bg_sync] cancel error: {exc}", flush=True)
 
-            # 5. Refresh live OPRA IBIT + SPY + QQQ 95% ES every 5 minutes (fixed `quotes_used` attribute)!
+            # 5. Refresh live OPRA IBIT + SPY + QQQ 95% ES every 5 minutes (wires equity crash stress into opra_stress!)
             if now_mono - last_opra_ts >= 300.0:
                 try:
                     rf = await asyncio.to_thread(self.opt_feed.fetch_fred_yield_apy, "DGS3MO")
                     self.opra_metrics["rf_apy_pct"] = round(float(rf) * 100.0, 2)
+                    stress_cands = [1.0]
                     ib = await asyncio.to_thread(self.opt_feed.fetch_live_option_es_bound, "IBIT", risk_free_apy=rf)
                     if ib is not None:
                         es_pct = float(ib.bound_rn_100.upper_bound_per_share / ib.spot_price) * 100.0
-                        self.opra_stress = max(1.0, es_pct / 12.0)
+                        stress_cands.append(es_pct / 12.0)
                         self.opra_metrics.update({"ibit_spot": round(float(ib.spot_price), 2), "ibit_es95_pct": round(es_pct, 2), "ibit_n_puts": int(ib.quotes_used)})
                     sp = await asyncio.to_thread(self.opt_feed.fetch_live_option_es_bound, "SPY", risk_free_apy=rf)
                     if sp is not None:
                         sp_es = float(sp.bound_rn_100.upper_bound_per_share / sp.spot_price) * 100.0
+                        stress_cands.append(sp_es / 3.5)
                         self.opra_metrics.update({"spy_spot": round(float(sp.spot_price), 2), "spy_es95_pct": round(sp_es, 2), "spy_n_puts": int(sp.quotes_used)})
                     qq = await asyncio.to_thread(self.opt_feed.fetch_live_option_es_bound, "QQQ", risk_free_apy=rf)
                     if qq is not None:
                         qq_es = float(qq.bound_rn_100.upper_bound_per_share / qq.spot_price) * 100.0
+                        stress_cands.append(qq_es / 4.5)
                         self.opra_metrics.update({"qqq_spot": round(float(qq.spot_price), 2), "qqq_es95_pct": round(qq_es, 2), "qqq_n_puts": int(qq.quotes_used)})
+                    self.opra_stress = round(min(2.5, max(stress_cands)), 4)
                 except Exception:
                     pass
                 last_opra_ts = now_mono
@@ -4382,6 +4640,7 @@ class FastDualWSSniper:
             tasks = [
                 asyncio.create_task(self._kalshi_ws_loop(), name="kalshi_ws"),
                 asyncio.create_task(self._pmus_ws_loop(), name="pmus_ws"),
+                asyncio.create_task(self._equity_futures_loop(), name="eq_futures"),
                 asyncio.create_task(self._hot_eval_loop(), name="hot_eval"),
                 asyncio.create_task(self._background_sync_loop(), name="bg_sync"),
             ]
