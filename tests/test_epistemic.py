@@ -434,6 +434,25 @@ def test_intersection_examples():
     )
 
 
+@given(small, small, small, st.booleans(), st.booleans())
+def test_pieces_that_touch_merge_into_one_canonical_interval(x, y, z, left_closed, right_closed):
+    a, m, b = sorted((x, y, z))
+    if not a < m < b:
+        return
+    whole = Interval(a, b, left_closed, right_closed)
+    left_open_at_m = Interval(a, m, left_closed, False)
+    right_open_at_m = Interval(m, b, False, right_closed)
+    # [a, m) + [m, b] and [a, m] + (m, b] and [a, m) + {m} + (m, b] are all [a, b].
+    assert family(left_open_at_m, Interval(m, b, True, right_closed)) == whole
+    assert family(Interval(a, m, left_closed, True), right_open_at_m) == whole
+    assert family(left_open_at_m, Scalar(m), right_open_at_m) == whole
+    # [a, m) + (m, b] misses m and stays two pieces.
+    split = family(left_open_at_m, right_open_at_m)
+    assert isinstance(split, Family) and len(split.pieces) == 2
+    assert not observation_contains(split, m)
+    assert intersect_observations(split, whole) == split
+
+
 def test_no_width_cutoff_on_tiny_intervals():
     tiny = Fr(1, 10**13)
     assert intersect_observations(Interval(0, tiny), Interval(tiny / 2, 1)) == Interval(tiny / 2, tiny)
@@ -532,6 +551,11 @@ def test_no_sign_prior_is_synthesized_from_a_dimension():
     non_negative = RelationalAssertion(B, ">=", beta=0)
     assert decide(RelationalFacts(), non_negative).verdict is V5.U
     assert decide(facts, non_negative).verdict is V5.U
+    # A record that mentions B without stating a value says nothing about its sign either.
+    silent = facts.observe(B, measured(UNKNOWN))
+    assert dict(silent.observations)[B] is UNKNOWN
+    assert decide(silent, query).verdict is V5.U and decide(silent, query).witness_yes["B"] < 0
+    assert decide(silent, non_negative).verdict is V5.U
     # Once stated, B > 0 does settle it.
     assert decide(facts.relate(RelationalAssertion(B, ">", beta=0)), query).verdict is V5.bot
 

@@ -6,7 +6,11 @@ contextual negativity is
     N(nu) = inf { sum(mu^-) : P mu = nu }
           = sup { -<u, nu> : 0 <= (P^T u)(w) <= 1 for every world w }   (Thm. 9.2)
 
-``separate`` computes it by column generation (Thm. 9.3): a ``D``-row master
+``P`` and ``P^T`` are ``SemanticFactorGraph.marginalize`` and
+``SemanticFactorGraph.settle``; ``R^Omega`` is never materialized, so ``P``
+acts on finitely supported measures and ``P^T u`` is evaluated world by world.
+
+``separate`` computes ``N(nu)`` by column generation (Thm. 9.3): a ``D``-row master
 over a growing set of worlds, solved exactly, and a clique-additive pricing
 oracle that either certifies the master's dual portfolio on every world or
 returns a world that violates it.  The worlds are never enumerated.

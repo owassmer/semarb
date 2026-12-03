@@ -162,6 +162,41 @@ def test_the_kernel_rejects_wrong_certificates():
         check_solution(lp, altered(x=(1 - Fr(1, 10**14), Fr(0))))
 
 
+def test_each_kernel_check_is_load_bearing():
+    """Forgeries that agree with the true solution on everything but one condition."""
+
+    def forged(solution: LPSolution, **changes) -> LPSolution:
+        fields = {name: getattr(solution, name) for name in solution.__dataclass_fields__}
+        fields.update(changes)
+        return LPSolution(**fields)
+
+    # Dual infeasible, yet b.y still equals the optimum: only the reduced costs give it away.
+    lp = StandardFormLP.build(2, [{0: 1}, {1: 1}, {0: 1, 1: 1}], [1, 1], [1, 1, 5])
+    good = solve(lp)
+    assert good.objective == 2 and good.y == (1, 1)
+    with pytest.raises(LPCertificateError, match="reduced cost"):
+        check_solution(lp, forged(good, y=(Fr(3), Fr(-1))))
+    # Primal off by 1e-14 on a zero-cost column: objectives still agree, A x = b does not.
+    lp = StandardFormLP.build(1, [{0: 1}, {0: 1}], [1], [1, 0])
+    good = solve(lp)
+    assert good.x == (0, 1) and good.objective == 0
+    with pytest.raises(LPCertificateError, match="A x != b"):
+        check_solution(lp, forged(good, x=(Fr(0), 1 - Fr(1, 10**14))))
+    with pytest.raises(LPCertificateError, match="negative primal"):
+        check_solution(lp, forged(good, x=(Fr(-1, 10**14), 1 + Fr(1, 10**14))))
+    # A Farkas vector that is off by 1e-14 on one column.
+    infeasible = StandardFormLP.build(2, [{0: 1, 1: 1}], [1, 2], [1])
+    bad = solve(infeasible)
+    assert bad.status is LPStatus.INFEASIBLE
+    with pytest.raises(LPCertificateError, match="Farkas"):
+        check_solution(infeasible, forged(bad, y=(Fr(-1) + Fr(1, 10**14), Fr(1))))
+    # A ray that does not stay on the constraints.
+    unbounded = StandardFormLP.build(1, [{0: 1}, {0: -1}], [1], [-1, 0])
+    ray = solve(unbounded)
+    with pytest.raises(LPCertificateError, match="A ray != 0"):
+        check_solution(unbounded, forged(ray, ray=(Fr(1), 1 - Fr(1, 10**14))))
+
+
 def test_empty_shapes():
     assert solve(StandardFormLP.build(0, [{}, {}], [], [1, 0])).objective == 0
     assert solve(StandardFormLP.build(0, [{}], [], [-1])).status is LPStatus.UNBOUNDED

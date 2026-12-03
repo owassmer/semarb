@@ -82,8 +82,7 @@ def venue_two_rulebook(row) -> N4:
 
 
 def clash_graph(yes_clash: bool = True, no_clash: bool = True) -> SemanticFactorGraph:
-    rows = [(0, 0), (1, 1 - 1)]  # clean NO, clean YES
-    rows = [(0, 0), (1, 0)]
+    rows = [(0, 0), (1, 0)]  # clean NO, clean YES
     if no_clash:
         rows.append((0, 1))
     if yes_clash:
@@ -231,42 +230,61 @@ def test_upper_facet_hedge_is_found_sized_and_certified_while_post_v5_holds():
 
 
 quote = st.fractions(min_value=Fr(1, 50), max_value=Fr(49, 50), max_denominator=50)
-size = st.fractions(min_value=Fr(1, 4), max_value=40, max_denominator=4)
 
 
-@settings(max_examples=60, deadline=None)
-@given(quote, quote, quote, quote, size, size, size, size, quote, quote)
-def test_two_sided_clash_arbitrage_exists_exactly_when_the_spreads_miss_the_polytope(
-    p1, s1, p2, s2, qa1, qb1, qa2, qb2, d0, d1
-):
-    """Thm. 10.6(1) as an if-and-only-if over random quotes and dispute bands."""
-    delta_lo, delta_hi = min(d0, d1), max(d0, d1)
-    b1, a1 = min(p1, s1), max(p1, s1)
-    b2, a2 = min(p2, s2), max(p2, s2)
-    market = two_venue_market(
-        book(asks=[(a1, qa1)], bids=[(b1, qb1)]),
-        book(asks=[(a2, qa2)], bids=[(b2, qb2)]),
-        Settlement.binary(delta_lo, delta_hi),
-    )
-    certificate = solve_clash(market)
-    brute_force_check(market, certificate)
-    below = a2 < delta_lo * b1
-    above = b2 > delta_hi + (1 - delta_hi) * a1
-    assert certificate.is_arbitrage == (below or above)
-    w1, w2 = certificate.portfolio
-    if below:
-        assert w2 > 0 and w1 == -delta_lo * w2  # w = (-delta_lo, +1)
-        assert w2 == min(qa2, qb1 / delta_lo)
-        assert certificate.surplus == w2 * (delta_lo * b1 - a2)
-    if above:
-        assert w2 < 0 and w1 == (1 - delta_hi) * -w2  # w = (+(1 - delta_hi), -1)
-        if delta_hi < 1:
+def test_two_sided_clash_arbitrage_exists_exactly_when_the_spreads_miss_the_polytope():
+    """Thm. 10.6(1) as an if-and-only-if over random quotes, depths and dispute bands."""
+    rng = random.Random(1006)
+    below_count = above_count = neither_count = 0
+
+    def price():
+        return Fr(rng.randint(1, 49), 50)
+
+    def depth():
+        return Fr(rng.randint(1, 160), 4)
+
+    def draw():
+        delta_lo, delta_hi = sorted((price(), price()))
+        b1, a1 = sorted((price(), price()))
+        b2, a2 = sorted((price(), price()))
+        side = "below" if a2 < delta_lo * b1 else "above" if b2 > delta_hi + (1 - delta_hi) * a1 else "neither"
+        return side, (delta_lo, delta_hi, b1, a1, b2, a2)
+
+    for case in range(300):
+        # Uniform quotes land inside the polytope nine times in ten, so draw until
+        # each of the three regions gets a third of the cases.
+        wanted = ("below", "above", "neither")[case % 3]
+        side, parameters = draw()
+        while side != wanted:
+            side, parameters = draw()
+        delta_lo, delta_hi, b1, a1, b2, a2 = parameters
+        qa1, qb1, qa2, qb2 = depth(), depth(), depth(), depth()
+        market = two_venue_market(
+            book(asks=[(a1, qa1)], bids=[(b1, qb1)]),
+            book(asks=[(a2, qa2)], bids=[(b2, qb2)]),
+            Settlement.binary(delta_lo, delta_hi),
+        )
+        certificate = solve_clash(market)
+        brute_force_check(market, certificate)
+        below = a2 < delta_lo * b1
+        above = b2 > delta_hi + (1 - delta_hi) * a1
+        assert not (below and above)
+        assert certificate.is_arbitrage == (below or above)
+        w1, w2 = certificate.portfolio
+        if below:
+            assert w2 > 0 and w1 == -delta_lo * w2  # w = (-delta_lo, +1) per unit
+            assert w2 == min(qa2, qb1 / delta_lo)  # sized by the thinner leg
+            assert certificate.surplus == w2 * (delta_lo * b1 - a2)
+        if above:
+            assert w2 < 0 and w1 == (1 - delta_hi) * -w2  # w = (+(1 - delta_hi), -1) per unit
             assert -w2 == min(qb2, qa1 / (1 - delta_hi))
-        assert certificate.surplus == -w2 * (b2 - delta_hi - (1 - delta_hi) * a1)
-    # Sandwich of Thm. 10.5(3): post-V5 sees no more, the clean worlds alone no less.
-    assert solve_clash(post_v5_market(market)).surplus == 0 <= certificate.surplus
-    clean_only = market.restrict(0, lambda row: row[EXCEPTIONS] == 0)
-    assert solve_clash(clean_only).surplus >= certificate.surplus
+            assert certificate.surplus == -w2 * (b2 - delta_hi - (1 - delta_hi) * a1)
+        # Sandwich of Thm. 10.5(3): post-V5 sees no more, the clean worlds alone no less.
+        assert solve_clash(post_v5_market(market)).surplus == 0 <= certificate.surplus
+        clean_only = market.restrict(0, lambda row: row[EXCEPTIONS] == 0)
+        assert solve_clash(clean_only).surplus >= certificate.surplus
+        below_count, above_count, neither_count = below_count + below, above_count + above, neither_count + (not below and not above)
+    assert below_count == above_count == neither_count == 100
 
 
 def polytope_vertices(market: ClashMarket):

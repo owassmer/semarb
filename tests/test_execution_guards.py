@@ -92,6 +92,23 @@ def test_adversarial_band_is_a_hard_clamp_whatever_the_budget():
         FundedCredalRiskBudget(100, 1, ADV, SYM)  # adversarial band must sit inside
 
 
+def test_simultaneous_fills_are_checked_against_the_quote():
+    budget = funded()
+    quote = budget.quote(BEST_BID, BEST_ASK, 5, CENT)
+    budget.fill_both(quote, 5, 2)  # both sides in one instant, the ask only partly
+    assert budget.inventory == 3 and budget.cash == 100 - 5 * BEST_BID + 2 * BEST_ASK
+    state = (budget.cash, budget.inventory)
+    with pytest.raises(InadmissibleFill):  # more than was quoted
+        budget.fill_both(quote, 6, 0)
+    with pytest.raises(InadmissibleFill):  # a quote the budget would not have made
+        budget.fill_both(Quote(BEST_BID, Fr(500), BEST_ASK, Fr(1)), 1, 1)
+    with pytest.raises(InadmissibleFill):  # inside the adversarial band
+        budget.fill_both(Quote(BEST_BID + CENT / 2, Fr(1), BEST_ASK, Fr(1)), 1, 1)
+    assert state == (budget.cash, budget.inventory)
+    with pytest.raises(InadmissibleFill):
+        static_clamp().fill_both(Quote(BEST_BID, Fr(1), BEST_ASK, Fr(1)), 1, 1)
+
+
 def test_round_trip_is_self_funding_under_every_measure():
     for bid, ask, size in [(BEST_BID, BEST_ASK, Fr(3)), (Fr(50, 100), Fr(52, 100), Fr(7, 2))]:
         budget = funded()
@@ -177,7 +194,9 @@ def run_adversarial_path(rng: random.Random, steps: int, delta_shock: Fr) -> tup
 
     Returns the number of events applied and the smallest ``equity - floor`` seen.
     """
-    sym, adv = SYM, ADV
+    lo, hi = rng.randint(40, 49), rng.randint(52, 60)
+    adv_lo = rng.randint(lo, hi)
+    sym, adv = CredalBand(Fr(lo, 100), Fr(hi, 100)), CredalBand(Fr(adv_lo, 100), Fr(rng.randint(adv_lo, hi), 100))
     budget = FundedCredalRiskBudget(100, Fr(rng.randint(0, 12), 4), sym, adv, delta_shock)
     floor = budget.floor
     slack = budget.equity - floor
@@ -286,6 +305,43 @@ def test_shock_reserve_is_what_stands_between_a_structural_break_and_the_floor()
     assert receipt.kind is CredalUpdateKind.SHOCK_BEYOND_RESERVE and receipt.floor_held
 
 
+def test_after_a_shock_a_fill_must_also_keep_equity_at_the_floor():
+    """Reserve spent, short, adversarial band high in the symmetric band.
+
+    A bid that covers the short and flips long can leave the reserved worst
+    case no worse while taking plain worst-case equity through the floor.
+    """
+    sym, adv, delta = CredalBand("0.40", "0.60"), CredalBand("0.58", "0.60"), Fr(5, 100)
+    budget = FundedCredalRiskBudget(100, Fr(1, 2), sym, adv, delta)
+    budget.fill_ask("0.60", 10)
+    assert budget.equity == 100 and budget.reserved_equity == budget.floor
+    receipt = budget.update_bands(CredalBand("0.40", "0.65"), adv)
+    assert receipt.kind is CredalUpdateKind.SHOCK_WITHIN_RESERVE
+    assert budget.equity == budget.floor and budget.reserved_equity < budget.floor  # reserve spent
+
+    bid = Fr(58, 100)
+
+    def after(size):
+        cash, inventory = budget.cash - bid * size, budget.inventory + size
+        equity = mark_to_credal(cash, inventory, budget.sym_band)
+        return equity, equity - abs(inventory) * delta
+
+    # Cover 10 and go long 5: reserved equity improves, equity drops below the floor.
+    equity, reserved = after(15)
+    assert reserved > budget.reserved_equity and equity < budget.floor
+    assert not budget.bid_admissible(bid, 15)
+    with pytest.raises(InadmissibleFill):
+        budget.fill_bid(bid, 15)
+    # Cover 10 and go long 3: both improve.
+    equity, reserved = after(13)
+    assert reserved > budget.reserved_equity and equity >= budget.floor
+    assert budget.bid_admissible(bid, 13)
+    limit = budget.max_bid_size(bid)
+    assert budget.bid_admissible(bid, limit) and not budget.bid_admissible(bid, limit + Fr(1, 10**9))
+    budget.fill_bid(bid, limit)
+    assert budget.equity >= budget.floor
+
+
 # --------------------------------------------------------------------------- #
 # Funded asynchronous E-SR
 # --------------------------------------------------------------------------- #
@@ -311,6 +367,17 @@ def test_called_off_leaves_the_state_alone_and_is_not_a_settled_ticket_with_e_eq
         with pytest.raises(ValueError):
             monitor.settled(bad)
     assert (monitor.R, monitor.S) == (2.5, 3)
+
+
+def test_alarm_latches():
+    monitor = DualESRMonitor(10.0)
+    while not monitor.alarmed:
+        monitor.settled(3.0)
+    stake = monitor.alarm_stake
+    assert stake == monitor.S == 2 and monitor.R == 12.0  # 3, then (3 + 1) * 3
+    monitor.settled(0.0)
+    monitor.called_off()
+    assert monitor.R == 0.0 and monitor.alarmed and monitor.alarm_stake == stake
 
 
 def test_recurrence_matches_exact_rationals():
@@ -607,6 +674,30 @@ def test_first_order_dominance_matches_the_upper_set_definition():
         yes += expected
         no += not expected
     assert yes > 20 and no > 20
+
+
+def test_the_computed_boundary_is_checked_on_the_table_itself():
+    """The threshold shape is verified on the values, not only inferred from the kernel."""
+    kernel = MonotoneQueueKernel(3, 3, "0.2", "0.05", "0.05", "0.05", ["0.04", "0.03", "0.02", "0.01"])
+    policy = QueueCancelPolicy(kernel, 2, {0: (Fr(1, 100), Fr(1, 100))})
+    good = policy._values[0]
+    assert policy._extract_threshold(good) == policy._threshold[0]
+
+    def tampered(changes):
+        values = [dict(step) for step in good]
+        values[0].update(changes)
+        return values
+
+    top = max(good[0].values())
+    hold_deeper_in_a_thinner_book = {(q, l): (top if q <= (2 if l == 0 else 0) else 0) for q in range(4) for l in range(4)}
+    with pytest.raises(KernelMonotonicityError, match="decreases in depth"):
+        policy._extract_threshold(tampered(hold_deeper_in_a_thinner_book))
+    hole = {(q, 3): (0 if q == 1 else top) for q in range(4)}
+    with pytest.raises(KernelMonotonicityError, match="not an interval"):
+        policy._extract_threshold(tampered(hole))
+    better_further_back = {(q, l): top * (q + 1) for q in range(4) for l in range(4)}
+    with pytest.raises(KernelMonotonicityError, match="not monotone"):
+        policy._extract_threshold(tampered(better_further_back))
 
 
 class ThinnerIsSafer:
