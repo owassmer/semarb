@@ -2383,6 +2383,107 @@ def test_wave26_multi_horizon_drift_breaker_low_vol_shield_and_wing_purge() -> N
     assert len(xs) == 1 and xs[0].orders[0].venue is VenueKind.KALSHI and xs[0].orders[1].venue is VenueKind.PMUS
 
 
+def test_wave27_same_expiry_convergence_mm_presettlement_recycle_and_twap_priority() -> None:
+    """Verify Wave 27 Vector 1+2 Unified (`17:45Z -> 18:00Z` Convergence & Pre-Settlement Cash Recycler):
+    1. 0%-fee detect_same_expiry_convergence_mm quotes PMUS 5m/15m contracts off crisp Kalshi 1h ladder brackets
+       (Dual-Anchored with 5Hz CFB spot, excluding -updown-1h-!) AND cancels <150ms on Kalshi 1h bracket or 5Hz move!
+    2. Pre-settlement <=600s cash-recycle unlocks 88-92c winners early into liquid cash ahead of :59:25Z TWAP sweep!
+    """
+    from semarb.live.executors import PositionDetail
+    from semarb.live.fast_sniper import (
+        detect_pmus_kalshi_anchored_mm,
+        detect_same_expiry_convergence_mm,
+        find_stale_resting_pmus_quotes,
+    )
+
+    now_ms = 1_700_000_000_000
+    exp_00 = now_ms + 480_000  # 8 min before :00 hourly settlement!
+
+    # Crisp 2c-wide Kalshi 1h ladder bracketing PMUS 5m strike=53,050 (mid interp = 0.50!)
+    k_lo = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXBTCD-53000", event_id="KXBTCD",
+        asset="BTC", horizon_tag="1h", strike=53_000.0, expiry_ms=exp_00,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXBTCD-53000", "KXBTCD", bid=0.59, ask=0.61, exchange_index=2),
+    )
+    k_hi = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXBTCD-53100", event_id="KXBTCD",
+        asset="BTC", horizon_tag="1h", strike=53_100.0, expiry_ms=exp_00,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXBTCD-53100", "KXBTCD", bid=0.39, ask=0.41, exchange_index=2),
+    )
+    p_5m = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-updown-5m-1755z", event_id="btc-5m",
+        asset="BTC", horizon_tag="5m", strike=53_050.0, expiry_ms=exp_00,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-btc-updown-5m-1755z", "btc-5m", bid=0.35, ask=0.65),
+    )
+    conv = detect_same_expiry_convergence_mm(
+        [k_lo, k_hi, p_5m],
+        free_cash={VenueKind.PMUS: Fraction(160)}, venue_equity={VenueKind.PMUS: Fraction(210)},
+        positions={}, event_exposures={}, live_vols={"BTC": 1.20}, live_spots={"BTC": 53_050.0}, now_ms=now_ms,
+    )
+    assert len(conv) == 1 and conv[0].pillar == "tier1_same_expiry_convergence_mm"
+    cpx = {o.side: o.limit_price for o in conv[0].orders}
+    assert cpx["buy_yes"] == Fraction(46, 100) and cpx["sell_yes"] == Fraction(54, 100)
+    assert conv[0].metadata["lo_venue"] == "kalshi" and conv[0].metadata["hi_venue"] == "kalshi"
+
+    # Sub-second Kalshi-bracket cancel shield cancels resting PMUS 5m bid when Kalshi 1h ladder drops!
+    k_lo_dn = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXBTCD-53000", event_id="KXBTCD",
+        asset="BTC", horizon_tag="1h", strike=53_000.0, expiry_ms=exp_00,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXBTCD-53000", "KXBTCD", bid=0.52, ask=0.54, exchange_index=2),
+    )
+    k_hi_dn = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXBTCD-53100", event_id="KXBTCD",
+        asset="BTC", horizon_tag="1h", strike=53_100.0, expiry_ms=exp_00,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXBTCD-53100", "KXBTCD", bid=0.36, ask=0.38, exchange_index=2),
+    )
+    stale_c = find_stale_resting_pmus_quotes(
+        resting_quotes={
+            "conv-bid": {
+                "instrument_id": "cpc-btc-updown-5m-1755z", "side": "buy_yes", "limit_price": 0.46,
+                "tag": "tier1_same_expiry_convergence_mm", "lo_id": "KXBTCD-53000", "hi_id": "KXBTCD-53100",
+                "lo_venue": "kalshi", "hi_venue": "kalshi", "w_hi": 0.5, "spot_at_quote": 53_050.0, "created_mono": 95.0,
+            }
+        },
+        contracts={
+            (VenueKind.PMUS, "cpc-btc-updown-5m-1755z"): p_5m,
+            (VenueKind.KALSHI, "KXBTCD-53000"): k_lo_dn,
+            (VenueKind.KALSHI, "KXBTCD-53100"): k_hi_dn,
+        },
+        positions={}, now_ms=now_ms, now_mono=100.0, live_spots={"BTC": 53_050.0}, live_vols={"BTC": 1.20},
+    )
+    assert any(oid == "conv-bid" and "adverse_interp_bid" in rsn for oid, _, rsn in stale_c)
+
+    # 2. Pre-settlement <=600s cash-recycle unlocks 90c ITM winner early (entry 60c -> offers 90-92c vs waiting for 93c!)
+    p_8m = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-above-52800", event_id="btc-hr",
+        asset="BTC", horizon_tag="1h", strike=52_800.0, expiry_ms=exp_00,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-btc-above-52800", "btc-hr", bid=0.87, ask=0.95),
+    )
+    k_8m = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXBTCD-52800", event_id="KXBTCD",
+        asset="BTC", horizon_tag="1h", strike=52_800.0, expiry_ms=exp_00,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXBTCD-52800", "KXBTCD", bid=0.89, ask=0.91, exchange_index=2),
+    )
+    pdet_8m = PositionDetail(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-above-52800", event_id="btc-hr",
+        net_qty=Fraction(10), avg_entry_price=Fraction(60, 100), m2m_value_usd=Fraction(9), exchange_index=0,
+    )
+    ex_8m = detect_pmus_kalshi_anchored_mm(
+        [p_8m, k_8m], free_cash={VenueKind.PMUS: Fraction(160)}, venue_equity={VenueKind.PMUS: Fraction(210)},
+        positions={(VenueKind.PMUS, "cpc-btc-above-52800"): Fraction(10)},
+        position_details={(VenueKind.PMUS, "cpc-btc-above-52800"): pdet_8m},
+        event_exposures={}, now_ms=now_ms, live_vols={"BTC": 1.00}, live_spots={"BTC": 53_050.0},
+    )
+    assert len(ex_8m) == 1 and Fraction(90, 100) <= ex_8m[0].orders[0].limit_price <= Fraction(93, 100)
+
+
 
 
 
