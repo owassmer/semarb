@@ -343,9 +343,32 @@ def detect_cross_venue_exact_arb(
     max_trade_frac: float = 0.20,
     min_net_profit_cents: float = 0.8,
 ) -> list[FastSignal]:
-    """Find exact risk-free PMUS ↔ Kalshi pairs on identical `(asset, expiry_ms, strike)` contracts!"""
-    pmus_list = [c for c in contracts if c.venue is VenueKind.PMUS and c.book is not None and c.expiry_ms > now_ms + 15_000]
-    kalshi_list = [c for c in contracts if c.venue is VenueKind.KALSHI and c.book is not None and c.expiry_ms > now_ms + 15_000]
+    """Find exact risk-free PMUS ↔ Kalshi pairs on identical `(asset, expiry_ms, strike)` ABOVE/UPDOWN contracts!
+
+    HARD INVARIANT (Wave 11B): Strictly requires `contract_kind == "above"`, `cap_strike is None`, and
+    `price_terms.upper is None` on BOTH legs so a Kalshi `Range[K1, K2)` contract is NEVER paired with a
+    PMUS `Above(K1)` contract!
+    """
+    pmus_list = [
+        c
+        for c in contracts
+        if c.venue is VenueKind.PMUS
+        and c.contract_kind == "above"
+        and c.cap_strike is None
+        and (c.price_terms is None or c.price_terms.upper is None)
+        and c.book is not None
+        and c.expiry_ms > now_ms + 15_000
+    ]
+    kalshi_list = [
+        c
+        for c in contracts
+        if c.venue is VenueKind.KALSHI
+        and c.contract_kind == "above"
+        and c.cap_strike is None
+        and (c.price_terms is None or c.price_terms.upper is None)
+        and c.book is not None
+        and c.expiry_ms > now_ms + 15_000
+    ]
     signals: list[FastSignal] = []
 
     min_edge = min_net_profit_cents / 100.0

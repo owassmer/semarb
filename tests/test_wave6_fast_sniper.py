@@ -937,6 +937,27 @@ def test_wave11_locked_triangle_shield_single_leg_ioc_and_portfolio_delta_hedge(
     )
     assert stale_dh == []
 
+    # 4. Wave 11B CRITICAL REGRESSION TEST: detect_cross_venue_exact_arb MUST NEVER pair PMUS Above(52300) with Kalshi Range[52300, 52399.99]!
+    pmus_above = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-above-hr-52300", event_id="pmus-btc-hr",
+        asset="BTC", horizon_tag="1h", strike=52_300.0, expiry_ms=exp_ms,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-btc-above-hr-52300", "pmus-btc-hr", bid=0.46, ask=0.50),
+    )
+    kalshi_range_same_floor = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXBTC-B52350", event_id="KXBTC",
+        asset="BTC", horizon_tag="1h", strike=52_300.0, cap_strike=52_399.99, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="range",
+        book=_snap(VenueKind.KALSHI, "KXBTC-B52350", "KXBTC", bid=0.06, ask=0.08, exchange_index=2),
+    )
+    false_xarb = detect_cross_venue_exact_arb(
+        [pmus_above, kalshi_range_same_floor],
+        free_cash={VenueKind.PMUS: Fraction(140), VenueKind.KALSHI: Fraction(90)},
+        now_ms=now_ms,
+    )
+    assert false_xarb == []
+
+
 
 
 
