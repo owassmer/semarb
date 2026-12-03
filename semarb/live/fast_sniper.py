@@ -206,6 +206,7 @@ class PillarScorecard:
 
     THROTTLEABLE_PILLARS = frozenset({
         "tier1_pmus_kalshi_mm",
+        "tier1_pmus_kalshi_dislocation_snipe",
         "tier1_pmus_5m_mm",
         "tier1_ladder_interp_mm",
         "tier1_replication_range_mm",
@@ -1001,6 +1002,200 @@ def detect_pmus_kalshi_anchored_mm(
                     metadata={"k_anchor": kc.instrument_id, "k_mid": round(p_k_mid, 4), "event_id": pc.event_id},
                 )
             )
+
+    signals.sort(key=lambda s: -s.velocity_score)
+    return signals
+
+
+def detect_pmus_kalshi_dislocation_snipe(
+    contracts: list[TrackedContract],
+    *,
+    free_cash: dict[VenueKind, Fraction],
+    venue_equity: dict[VenueKind, Fraction],
+    positions: dict[tuple[VenueKind, str], Fraction],
+    event_exposures: dict[tuple[VenueKind, str], Fraction],
+    now_ms: int,
+    portfolio_delta_1pct: dict[str, float] | None = None,
+    breakout_paused_sides: dict[str, set[str]] | None = None,
+    size_mult: float = 1.0,
+    min_net_edge: float = 0.055,
+) -> list[FastSignal]:
+    """Wave 23 Vector-1+2 Unified: Model-Free Kalshi-Anchored PMUS Institutional Dislocation & Breakout-Lag Sniper!
+
+    Zero volatility model & zero Kalshi cash required! Whenever PMUS's live fee-adjusted ask sits >= +5.5c
+    BELOW Kalshi's crisp <=2c-wide institutional mid (or PMUS fee-adjusted bid sits >= +5.5c ABOVE Kalshi mid)
+    — e.g. lagging PMUS alt/hourly books during a vertical breakout or retail sweep — snipes immediately via
+    PMUS IOC and hands inventory to `tier0_pmus_kalshi_exit_mm` for 0%-fee profit recycling!
+    Strictly honors Wave 22 `CRYPTO_SUM` delta cap (±$12/1%), `breakout_paused_sides`, and `PillarScorecard`!
+    """
+    eff_mult = max(0.0, min(1.35, float(size_mult)))
+    if eff_mult <= 0.01:
+        return []
+    pmus_cash = float(free_cash.get(VenueKind.PMUS, Fraction(0)))
+    pmus_eq = float(venue_equity.get(VenueKind.PMUS, Fraction(0)))
+    if pmus_cash < 3.0 or pmus_eq < 5.0:
+        return []
+
+    pmus_list = [
+        c
+        for c in contracts
+        if c.venue is VenueKind.PMUS
+        and c.contract_kind == "above"
+        and c.cap_strike is None
+        and (c.price_terms is None or c.price_terms.upper is None)
+        and "-updown-1h-" not in c.instrument_id
+        and c.book is not None
+        and c.book.executable
+        and c.strike > 0
+        and c.expiry_ms > now_ms + 90_000
+    ]
+    kalshi_list = [
+        c
+        for c in contracts
+        if c.venue is VenueKind.KALSHI
+        and c.contract_kind == "above"
+        and c.cap_strike is None
+        and (c.price_terms is None or c.price_terms.upper is None)
+        and c.book is not None
+        and c.book.executable
+        and c.book.best_bid is not None
+        and c.book.best_ask is not None
+        and c.strike > 0
+        and c.expiry_ms > now_ms + 90_000
+    ]
+    if not pmus_list or not kalshi_list:
+        return []
+
+    pd_map = portfolio_delta_1pct or {}
+    crypto_syms = ("BTC", "ETH", "SOL", "XRP", "DOGE")
+    crypto_sum = sum(float(pd_map.get(s, 0.0)) for s in crypto_syms)
+    signals: list[FastSignal] = []
+
+    for pc in pmus_list:
+        pb = pc.book
+        if pb is None:
+            continue
+        if abs(float(positions.get((VenueKind.PMUS, pc.instrument_id), Fraction(0)))) >= 1.0:
+            continue
+        ev_used = float(event_exposures.get((VenueKind.PMUS, pc.event_id), Fraction(0)))
+        if ev_used >= max(22.0, pmus_eq * 0.28):
+            continue
+        kc = next(
+            (
+                k
+                for k in kalshi_list
+                if k.asset == pc.asset
+                and abs(k.expiry_ms - pc.expiry_ms) <= 3_000
+                and abs(pc.strike - k.strike) / pc.strike <= 0.00015
+            ),
+            None,
+        )
+        if kc is None or kc.book is None or kc.book.best_bid is None or kc.book.best_ask is None:
+            continue
+        kb = kc.book
+        # Require crisp institutional Kalshi anchor (<= 2c wide!) inside interior [0.10, 0.90]
+        if float(kb.best_ask - kb.best_bid) > 0.0201:
+            continue
+        p_k_mid = float((kb.best_bid + kb.best_ask) / 2)
+        if not (0.10 <= p_k_mid <= 0.90):
+            continue
+
+        d_asset = float(pd_map.get(pc.asset, 0.0))
+        c_sum = crypto_sum if pc.asset in crypto_syms else d_asset
+        p_brk = (breakout_paused_sides or {}).get(pc.asset, set())
+        hrs = max(0.01, (pc.expiry_ms - now_ms) / 3_600_000.0)
+        stake_cap = min(18.0, pmus_cash * 0.12) * eff_mult
+
+        # Buy YES dislocation: PMUS fee-adjusted ask <= Kalshi mid - min_net_edge (and <= 18c anti-glitch cap!)
+        if (
+            d_asset < 12.0
+            and c_sum < 12.0
+            and "buy_yes" not in p_brk
+            and pb.fee_adjusted_ladder.asks
+            and pb.best_ask is not None
+        ):
+            fee_ask = float(pb.fee_adjusted_ladder.asks[0].price)
+            net_edge = p_k_mid - fee_ask
+            if min_net_edge <= net_edge <= 0.18 and 0.06 <= float(pb.best_ask) <= 0.85:
+                avail_q = float(pb.raw_ladder.asks[0].quantity)
+                qty_n = int(min(avail_q, 25.0, stake_cap / float(pb.best_ask)))
+                if qty_n >= 2 and qty_n * float(pb.best_ask) >= 1.05:
+                    cap = qty_n * float(pb.best_ask)
+                    signals.append(
+                        FastSignal(
+                            pillar="tier1_pmus_kalshi_dislocation_snipe",
+                            tier=1,
+                            venue=VenueKind.PMUS,
+                            instrument_id=f"{pc.instrument_id}-kDislocB",
+                            event_id=pc.event_id,
+                            description=(
+                                f"KALSHI-ANCHORED PMUS DISLOCATION SNIPE: BUY YES {qty_n} {pc.instrument_id}@{float(pb.best_ask):.2f} "
+                                f"(fee ${fee_ask:.3f} vs Kalshi {p_k_mid:.2f}, +{net_edge*100:.1f}c net!)"
+                            ),
+                            hours_to_expiry=hrs,
+                            capital_usd=round(cap, 2),
+                            velocity_score=(qty_n * net_edge) / (max(0.1, cap) * hrs) + 950.0,
+                            orders=(
+                                LiveOrderRequest(
+                                    venue=VenueKind.PMUS,
+                                    instrument_id=pc.instrument_id,
+                                    side="buy_yes",
+                                    quantity=Fraction(qty_n),
+                                    limit_price=pb.best_ask,
+                                    time_in_force="ioc",
+                                    post_only=False,
+                                    strategy_tag="tier1_pmus_kalshi_dislocation_snipe",
+                                ),
+                            ),
+                            metadata={"k_anchor": kc.instrument_id, "k_mid": round(p_k_mid, 4), "net_edge": round(net_edge, 4), "event_id": pc.event_id},
+                        )
+                    )
+
+        # Sell YES (= Buy NO) dislocation: PMUS fee-adjusted bid >= Kalshi mid + min_net_edge (and <= 18c anti-glitch cap!)
+        if (
+            d_asset > -12.0
+            and c_sum > -12.0
+            and "sell_yes" not in p_brk
+            and pb.fee_adjusted_ladder.bids
+            and pb.best_bid is not None
+        ):
+            fee_bid = float(pb.fee_adjusted_ladder.bids[0].price)
+            net_edge = fee_bid - p_k_mid
+            no_cost = 1.0 - float(pb.best_bid)
+            if min_net_edge <= net_edge <= 0.18 and 0.06 <= no_cost <= 0.85:
+                avail_q = float(pb.raw_ladder.bids[0].quantity)
+                qty_n = int(min(avail_q, 25.0, stake_cap / max(0.05, no_cost)))
+                if qty_n >= 2 and qty_n * no_cost >= 1.05:
+                    cap = qty_n * no_cost
+                    signals.append(
+                        FastSignal(
+                            pillar="tier1_pmus_kalshi_dislocation_snipe",
+                            tier=1,
+                            venue=VenueKind.PMUS,
+                            instrument_id=f"{pc.instrument_id}-kDislocS",
+                            event_id=pc.event_id,
+                            description=(
+                                f"KALSHI-ANCHORED PMUS DISLOCATION SNIPE: SELL YES {qty_n} {pc.instrument_id}@{float(pb.best_bid):.2f} "
+                                f"(fee ${fee_bid:.3f} vs Kalshi {p_k_mid:.2f}, +{net_edge*100:.1f}c net!)"
+                            ),
+                            hours_to_expiry=hrs,
+                            capital_usd=round(cap, 2),
+                            velocity_score=(qty_n * net_edge) / (max(0.1, cap) * hrs) + 950.0,
+                            orders=(
+                                LiveOrderRequest(
+                                    venue=VenueKind.PMUS,
+                                    instrument_id=pc.instrument_id,
+                                    side="sell_yes",
+                                    quantity=Fraction(qty_n),
+                                    limit_price=pb.best_bid,
+                                    time_in_force="ioc",
+                                    post_only=False,
+                                    strategy_tag="tier1_pmus_kalshi_dislocation_snipe",
+                                ),
+                            ),
+                            metadata={"k_anchor": kc.instrument_id, "k_mid": round(p_k_mid, 4), "net_edge": round(net_edge, 4), "event_id": pc.event_id},
+                        )
+                    )
 
     signals.sort(key=lambda s: -s.velocity_score)
     return signals
@@ -4879,6 +5074,18 @@ class FastDualWSSniper:
             )
             # Wave 22 5Hz Velocity Breakout Circuit-Breaker (blocks counter-trend passive MM during >=35bp/90s rips!)
             breakout_paused = compute_breakout_pause_sides(self.twap_1s_buffers, now_ms)
+            # Tier-1H: Wave 23 Model-Free Kalshi-Anchored PMUS Dislocation & Breakout-Lag Sniper!
+            pmus_disloc_sigs = detect_pmus_kalshi_dislocation_snipe(
+                contracts_list,
+                free_cash=self.router.free_cash_by_venue or self.bals,
+                venue_equity=self.bals,
+                positions=self.positions,
+                event_exposures=self.event_exposures,
+                now_ms=now_ms,
+                portfolio_delta_1pct=self.portfolio_delta_1pct,
+                breakout_paused_sides=breakout_paused,
+                size_mult=self.scorecard.size_multiplier("tier1_pmus_kalshi_dislocation_snipe", now_mono),
+            )
             # Tier-1C: Wave 12/13/16/20/22 Correlated-Delta + Breakout-Guarded + Scorecard-Scaled Kalshi-Anchored PMUS MM!
             pmus_x_mm_sigs = detect_pmus_kalshi_anchored_mm(
                 contracts_list,
@@ -4926,7 +5133,7 @@ class FastDualWSSniper:
                 size_mult=self.scorecard.size_multiplier("tier1_ladder_interp_mm", now_mono),
                 breakout_paused_sides=breakout_paused,
             )
-            sigs = range_hedge_sigs + exit_sigs + delta_hedge_sigs + xvenue_tri_sigs + same_exp_sigs + pmus_w13_sigs + pmus_x_mm_sigs + interp_mm_sigs + entry_sigs
+            sigs = range_hedge_sigs + exit_sigs + delta_hedge_sigs + xvenue_tri_sigs + same_exp_sigs + pmus_disloc_sigs + pmus_w13_sigs + pmus_x_mm_sigs + interp_mm_sigs + entry_sigs
             self.last_eval_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             self.eval_runs += 1
             self.last_top_signals = sigs[:10]
@@ -4970,6 +5177,8 @@ class FastDualWSSniper:
                         self.in_flight_until[key] = now_mono + (20.0 if sig.pillar == "tier0_pmus_5m_exit_mm" else 25.0)
                     elif sig.tier == 0:
                         self.in_flight_until[key] = now_mono + 15.0
+                    elif sig.pillar == "tier1_pmus_kalshi_dislocation_snipe":
+                        self.in_flight_until[key] = now_mono + 25.0
                     elif sig.pillar in ("tier1_replication_range_mm", "tier1_pmus_kalshi_mm", "tier1_pmus_5m_mm", "tier1_ladder_interp_mm"):
                         self.in_flight_until[key] = now_mono + 20.0
                     elif sig.pillar == "tier2_spring_coil_wing":

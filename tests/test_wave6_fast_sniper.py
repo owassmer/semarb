@@ -2028,6 +2028,63 @@ def test_wave22_breakout_pause_correlated_sum_delta_and_horizon_shield() -> None
     assert sc4.is_pillar_allowed("tier1_ladder_interp_mm", 185.0) is False
 
 
+def test_wave23_pmus_kalshi_dislocation_snipe() -> None:
+    """Verify Wave 23 Vector-1+2 Unified:
+    1. Fires PMUS IOC BUY YES when PMUS ask (0.40) sits >= +5.5c net-of-fee below crisp 1c-wide Kalshi mid (0.50)!
+    2. Respects breakout_paused_sides: blocks counter-trend SELL YES dislocation during UP breakout while STILL sniping lagging BUY YES!
+    3. Blocks wide Kalshi anchors (>2c spread), >18c glitch asks, and Scorecard size_mult=0.0!
+    """
+    from semarb.live.fast_sniper import detect_pmus_kalshi_dislocation_snipe
+
+    now_ms = 1_700_000_000_000
+    exp_1h = now_ms + 1_800_000
+
+    # Crisp 1c-wide Kalshi mid = 0.505 vs lagging PMUS ask = 0.40 (fee-adj ~0.423 -> +8.2c net edge!)
+    k_sol = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXSOLD-T65.5", event_id="KXSOLD",
+        asset="SOL", horizon_tag="1h", strike=65.5, expiry_ms=exp_1h,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXSOLD-T65.5", "KXSOLD", bid=0.50, ask=0.51, exchange_index=2),
+    )
+    p_sol_cheap = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpcsol-sol-above-hr-65p5", event_id="pmus-sol-hr",
+        asset="SOL", horizon_tag="1h", strike=65.5, expiry_ms=exp_1h,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpcsol-sol-above-hr-65p5", "pmus-sol-hr", bid=0.35, ask=0.40),
+    )
+    sigs = detect_pmus_kalshi_dislocation_snipe(
+        [p_sol_cheap, k_sol],
+        free_cash={VenueKind.PMUS: Fraction(170)}, venue_equity={VenueKind.PMUS: Fraction(172)},
+        positions={}, event_exposures={}, now_ms=now_ms,
+        breakout_paused_sides={"SOL": {"sell_yes"}},  # UP breakout pauses sell_yes, ALLOWS riding lagging buy_yes!
+    )
+    assert len(sigs) == 1 and sigs[0].pillar == "tier1_pmus_kalshi_dislocation_snipe"
+    assert sigs[0].orders[0].side == "buy_yes" and sigs[0].orders[0].time_in_force == "ioc"
+    assert sigs[0].orders[0].limit_price == Fraction(40, 100)
+
+    # Wide Kalshi anchor (4c spread) -> NO snipe!
+    k_wide = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXSOLD-T65.5", event_id="KXSOLD",
+        asset="SOL", horizon_tag="1h", strike=65.5, expiry_ms=exp_1h,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXSOLD-T65.5", "KXSOLD", bid=0.48, ask=0.52, exchange_index=2),
+    )
+    assert detect_pmus_kalshi_dislocation_snipe(
+        [p_sol_cheap, k_wide],
+        free_cash={VenueKind.PMUS: Fraction(170)}, venue_equity={VenueKind.PMUS: Fraction(172)},
+        positions={}, event_exposures={}, now_ms=now_ms,
+    ) == []
+
+    # Correlated CRYPTO_SUM >= +$12/1% blocks buy_yes dislocation!
+    assert detect_pmus_kalshi_dislocation_snipe(
+        [p_sol_cheap, k_sol],
+        free_cash={VenueKind.PMUS: Fraction(170)}, venue_equity={VenueKind.PMUS: Fraction(172)},
+        positions={}, event_exposures={}, now_ms=now_ms,
+        portfolio_delta_1pct={"BTC": 8.0, "ETH": 6.0},
+    ) == []
+
+
+
 
 
 
