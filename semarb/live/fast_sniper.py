@@ -547,10 +547,12 @@ def evaluate_fast_signals(
         if has_pos or ev_used >= v_tot * 0.18:
             continue
 
-        # ---- PILLAR 2B: SUB-SECOND 5Hz CFB IMPULSE SNIPER (5m / 15m / ATM 1h!) ----
-        if secs_left >= 15.0:
-            # Stricter edge outside final 3m; sharper threshold inside final 3m when gamma peaks!
-            min_edge_ioc = 0.048 if secs_left <= 180.0 else 0.060
+        # ---- PILLAR 2B: SUB-SECOND 5Hz CFB IMPULSE SNIPER (strictly secs_left >= 70s; final 70s reserved for Tier-1 TWAP-60s & X-Arb!) ----
+        if secs_left >= 70.0:
+            # Vol-adaptive edge bar: demand cleaner edge in lower-vol chop (<1.30) to avoid noise fills!
+            vol_bump = 0.010 if vol < 1.30 else 0.0
+            min_edge_ioc = (0.050 if secs_left <= 180.0 else 0.062) + vol_bump
+            maker_min_edge = 0.048 + vol_bump
             if c.venue is VenueKind.KALSHI:
                 min_edge_ioc += 0.015  # Extra edge bar for Kalshi taker IOC (else use 0%-fee maker!)
 
@@ -565,7 +567,7 @@ def evaluate_fast_signals(
                 use_passive_maker = (
                     (not use_taker)
                     and 0.10 <= float(raw_ask) <= 0.85
-                    and (p_fair - (float(raw_ask) - 0.01)) >= 0.048
+                    and (p_fair - (float(raw_ask) - 0.01)) >= maker_min_edge
                 )
                 if use_taker or use_passive_maker:
                     if use_taker:
@@ -636,7 +638,7 @@ def evaluate_fast_signals(
                 use_passive_maker = (
                     (not use_taker)
                     and 0.10 <= raw_no_cost <= 0.85
-                    and (p_no - (raw_no_cost - 0.01)) >= 0.048
+                    and (p_no - (raw_no_cost - 0.01)) >= maker_min_edge
                 )
                 if use_taker or use_passive_maker:
                     if use_taker:
@@ -1018,7 +1020,15 @@ class FastDualWSSniper:
         now_ms = _now_ms()
         found: dict[tuple[VenueKind, str], TrackedContract] = {}
 
-        # 1. Polymarket US: 5m, 15m, 1h UpDown across BTC, ETH, SOL, XRP (high-turnover markets!)
+        # 1. Polymarket US: Deterministic slug lookup for active 5m, 15m, 1h UpDown across BTC, ETH, SOL, XRP!
+        now_dt_utc = datetime.now(timezone.utc)
+        m5 = (now_dt_utc.minute // 5) * 5
+        m15 = (now_dt_utc.minute // 15) * 15
+        stamps = {
+            "5m": now_dt_utc.strftime(f"%Y-%m-%d-%H{m5:02d}z"),
+            "15m": now_dt_utc.strftime(f"%Y-%m-%d-%H{m15:02d}z"),
+            "1h": now_dt_utc.strftime("%Y-%m-%d-%H00z"),
+        }
         for sym, queries in (
             ("BTC", (("btc-updown-5m", "5m"), ("btc-updown-15m", "15m"), ("btc-updown-1h", "1h"))),
             ("ETH", (("eth-updown-5m", "5m"), ("eth-updown-15m", "15m"), ("eth-updown-1h", "1h"))),
@@ -1027,8 +1037,22 @@ class FastDualWSSniper:
         ):
             for q, htag in queries:
                 try:
-                    evs = self.pmus.search_events(q, limit=4)
-                    for e in evs:
+                    evs_cand: list[dict[str, Any]] = []
+                    # Try exact deterministic window slug first (avoids gateway search returning wrong market type!)
+                    exact_slug = f"{q}-{stamps[htag]}"
+                    try:
+                        ev_exact = self.pmus.fetch_event(exact_slug)
+                        if isinstance(ev_exact, dict) and ev_exact.get("markets"):
+                            evs_cand.append(ev_exact)
+                    except Exception:
+                        pass
+                    if not evs_cand:
+                        evs_cand = [
+                            e
+                            for e in self.pmus.search_events(q, limit=6)
+                            if q in str(e.get("slug") or "")
+                        ]
+                    for e in evs_cand:
                         end_ms = _parse_iso_ms(e.get("endDate"))
                         if end_ms is None or not (10_000 <= end_ms - now_ms <= 4_500_000):
                             continue
@@ -1055,7 +1079,6 @@ class FastDualWSSniper:
                             book=(existing.book if existing else None),
                             last_book_mono=(existing.last_book_mono if existing else 0.0),
                         )
-                        # Seed initial REST book if none cached yet so we can trade immediately!
                         if tc.book is None:
                             try:
                                 tc.book = self.pmus.fetch_market_book(slug, event_id=tc.event_id, title=slug, fee_coeff=fc, price_terms=terms)
