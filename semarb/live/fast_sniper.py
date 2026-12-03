@@ -121,11 +121,22 @@ def is_directional_regime_allowed(
         return vol >= 0.14
     if vol < 1.15:
         return False
-    # Wave 17 Regression Purge: NEVER let storm vol (>=1.80) bypass Kaufman chop filter!
+    # Wave 17/18 Regression Purge: NEVER let storm vol (>=1.80) or cold-start (None) bypass Kaufman chop filter!
     min_eff = 0.16 if vol >= 1.80 else 0.18
-    if kaufman_eff is not None and kaufman_eff < min_eff:
+    if kaufman_eff is None or kaufman_eff < min_eff:
         return False
     return True
+
+
+def is_macro_shock_buffer_window(now_ms: int) -> bool:
+    """Wave 18 Vector-3: High-impact US macro (8:30 AM EST) & equity open (9:30 AM EST) 4-minute shock guard!
+
+    Inside `13:28:30Z -> 13:32:30Z` (8:28:30-8:32:30 AM EST) and `14:29:00Z -> 14:32:00Z` (9:29-9:32 AM EST),
+    widens passive MM cushions to >= +10c (panic-catcher mode) and cancels tight pre-shock resting quotes!
+    """
+    dt = datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc)
+    utc_hr = dt.hour + dt.minute / 60.0 + dt.second / 3600.0
+    return (13.475 <= utc_hr <= 13.542) or (14.483 <= utc_hr <= 14.533)
 
 
 def is_catalyst_spring_coil_window(utc_hr: float, opra_stress: float, *, asset: str | None = None) -> bool:
@@ -560,6 +571,19 @@ def detect_pmus_kalshi_anchored_mm(
     pmus_eq = float(venue_equity.get(VenueKind.PMUS, Fraction(0)))
     active_sides = active_pmus_quote_sides or set()
     pdetails = position_details or {}
+    macro_shock = is_macro_shock_buffer_window(now_ms)
+    # Wave 18 Correlated-Sweep Shield: cap concurrent active entry quotes to AT MOST 2 per (asset, side)!
+    slug_to_asset = {c.instrument_id: c.asset for c in pmus_list}
+    asset_side_counts: dict[tuple[str, str], int] = {}
+    for slug_a, side_a in active_sides:
+        a_sym = slug_to_asset.get(slug_a)
+        if a_sym:
+            asset_side_counts[(a_sym, side_a)] = asset_side_counts.get((a_sym, side_a), 0) + 1
+    # Sort widest PMUS spreads first so our 2 per-(asset, side) slots always pick the juiciest strikes!
+    pmus_list.sort(
+        key=lambda c: float(c.book.best_ask - c.book.best_bid) if (c.book and c.book.best_bid is not None and c.book.best_ask is not None) else 0.0,
+        reverse=True,
+    )
     signals: list[FastSignal] = []
 
     for pc in pmus_list:
@@ -665,28 +689,35 @@ def detect_pmus_kalshi_anchored_mm(
         if ev_used >= max(18.0, pmus_eq * 0.25):
             continue
         mm_orders: list[LiveOrderRequest] = []
-        # Wave 13 Storm-Vol Adaptive Cushion: require >= +4c edge in storm vol (>=1.80) else >= +3c!
+        # Wave 13/18 Storm-Vol & Macro-Shock Adaptive Cushion:
+        #   - Macro shock (8:28:30-8:32:30 / 9:29-9:32 AM EST): >= +10c panic-catcher cushion, max 8 qty!
+        #   - Storm/elevated vol (>=1.70): >= +5c cushion, max 10 qty!
+        #   - Normal/moderate vol (<1.70): >= +4c cushion, max 14 qty!
         asset_vol = float((live_vols or {}).get(pc.asset, 1.0))
-        min_edge_c = 4 if asset_vol >= 1.80 else 3
-        # Wave 16/17 Portfolio-Delta-Aware Guard + Avellaneda-Stoikov Continuous Inventory Micro-Skew!
-        # Shifts BOTH bid & ask down by `skew_c` when net long (+1c per $5 delta, clamped [-3, +3]c) so
-        # incoming order flow magnetically mean-reverts inventory to $0 while paying us the full spread!
+        if macro_shock:
+            min_edge_c = 10
+            max_tranche_q = 8
+            cash_frac = 0.04
+        elif asset_vol >= 1.70:
+            min_edge_c = 5
+            max_tranche_q = 10
+            cash_frac = 0.06
+        else:
+            min_edge_c = 4
+            max_tranche_q = 14
+            cash_frac = 0.07
+        # Wave 16/17/18 Portfolio-Delta-Aware Guard + Gentle Avellaneda-Stoikov Skew (clamped ±2c) + Max 2/asset/side!
         d_asset = float((portfolio_delta_1pct or {}).get(pc.asset, 0.0))
-        skew_c = max(-3, min(3, int(round(d_asset / 5.0))))
+        skew_c = max(-2, min(2, int(round(d_asset / 6.0))))
         adj_mid_c = max(8, min(92, k_mid_c - skew_c))
-        allow_buy = d_asset < 12.0
-        allow_sell = d_asset > -12.0
+        allow_buy = d_asset < 12.0 and asset_side_counts.get((pc.asset, "buy_yes"), 0) < 2
+        allow_sell = d_asset > -12.0 and asset_side_counts.get((pc.asset, "sell_yes"), 0) < 2
         # Passive Bid >= +min_edge_c below skewed Kalshi mid & strictly below PMUS ask!
         q_bid_c = min(p_ask_c - 1, adj_mid_c - min_edge_c)
         if allow_buy and (pc.instrument_id, "buy_yes") not in active_sides and q_bid_c >= max(7, p_bid_c) and q_bid_c < p_ask_c:
             qb = Fraction(q_bid_c, 100)
-            edge_bid_c = max(min_edge_c, k_mid_c - q_bid_c)
-            # Wave 17 Dynamic Cash-Pile & Edge Scaling: scale up to 34 contracts on >=+5c edge when PMUS cash >= $100!
-            hi_scale = pmus_cash >= 100.0 and edge_bid_c >= 5
-            max_q_b = 34 if hi_scale else 22
-            cash_frac_b = 0.12 if hi_scale else 0.08
-            qty_b = min(max_q_b, max(2, int((pmus_cash * cash_frac_b) / float(qb))))
-            if qty_b * float(qb) >= 1.05 and qty_b * float(qb) <= pmus_cash * 0.16:
+            qty_b = min(max_tranche_q, max(2, int((pmus_cash * cash_frac) / float(qb))))
+            if qty_b * float(qb) >= 1.05 and qty_b * float(qb) <= pmus_cash * 0.12:
                 mm_orders.append(
                     LiveOrderRequest(
                         venue=VenueKind.PMUS, instrument_id=pc.instrument_id, side="buy_yes",
@@ -694,16 +725,13 @@ def detect_pmus_kalshi_anchored_mm(
                         post_only=False, strategy_tag="tier1_pmus_kalshi_mm",
                     )
                 )
+                asset_side_counts[(pc.asset, "buy_yes")] = asset_side_counts.get((pc.asset, "buy_yes"), 0) + 1
         # Passive Ask >= +min_edge_c above skewed Kalshi mid & strictly above PMUS bid!
         q_ask_c = max(p_bid_c + 1, adj_mid_c + min_edge_c)
         if allow_sell and (pc.instrument_id, "sell_yes") not in active_sides and q_ask_c <= min(93, p_ask_c) and q_ask_c > p_bid_c and (not mm_orders or q_ask_c > q_bid_c):
             qa = Fraction(q_ask_c, 100)
-            edge_ask_c = max(min_edge_c, q_ask_c - k_mid_c)
-            hi_scale_a = pmus_cash >= 100.0 and edge_ask_c >= 5
-            max_q_a = 34 if hi_scale_a else 22
-            cash_frac_a = 0.12 if hi_scale_a else 0.08
-            qty_a = min(max_q_a, max(2, int((pmus_cash * cash_frac_a) / (1.0 - float(qa)))))
-            if qty_a * (1.0 - float(qa)) >= 1.05 and qty_a * (1.0 - float(qa)) <= pmus_cash * 0.16:
+            qty_a = min(max_tranche_q, max(2, int((pmus_cash * cash_frac) / (1.0 - float(qa)))))
+            if qty_a * (1.0 - float(qa)) >= 1.05 and qty_a * (1.0 - float(qa)) <= pmus_cash * 0.12:
                 mm_orders.append(
                     LiveOrderRequest(
                         venue=VenueKind.PMUS, instrument_id=pc.instrument_id, side="sell_yes",
@@ -711,6 +739,7 @@ def detect_pmus_kalshi_anchored_mm(
                         post_only=False, strategy_tag="tier1_pmus_kalshi_mm",
                     )
                 )
+                asset_side_counts[(pc.asset, "sell_yes")] = asset_side_counts.get((pc.asset, "sell_yes"), 0) + 1
         if mm_orders:
             cap = max(float(o.quantity * (o.limit_price if o.side == "buy_yes" else (Fraction(1) - o.limit_price))) for o in mm_orders)
             signals.append(
@@ -767,27 +796,28 @@ def detect_pmus_monotonicity_and_5m_mm(
     active_sides = active_pmus_quote_sides or set()
     signals: list[FastSignal] = []
 
-    # ---- P1: Exact 2-Leg PMUS-Internal Monotonicity Arbitrage across 8-strike hourly Above ladders! ----
-    clusters: dict[tuple[str, int], list[TrackedContract]] = defaultdict(list)
+    # ---- P1: Exact 2-Leg PMUS-Internal Monotonicity Arbitrage strictly WITHIN same event_id (NEVER mix updown-1h & above-hr!) ----
+    clusters: dict[tuple[str, str, int], list[TrackedContract]] = defaultdict(list)
     for c in contracts:
         if (
             c.venue is VenueKind.PMUS
             and c.contract_kind == "above"
             and c.cap_strike is None
             and (c.price_terms is None or c.price_terms.upper is None)
+            and "-updown-" not in c.instrument_id
             and c.book is not None
             and c.book.executable
             and c.strike > 0
             and c.expiry_ms > now_ms + 20_000
         ):
-            clusters[(c.asset, c.expiry_ms // 10_000)].append(c)
+            clusters[(c.asset, c.event_id, c.expiry_ms // 10_000)].append(c)
 
-    for (asset, _exp_b), cl in clusters.items():
+    for (asset, _ev_id, _exp_b), cl in clusters.items():
         aboves = sorted(cl, key=lambda x: x.strike)
         if len(aboves) < 2:
             continue
         is_hb = min((c.expiry_ms - now_ms) for c in aboves) <= 600_000
-        min_edge = 0.006 if is_hb else 0.008
+        min_edge = 0.008 if is_hb else 0.010
         for i in range(len(aboves)):
             a1 = aboves[i]
             b1 = a1.book
@@ -802,7 +832,8 @@ def detect_pmus_monotonicity_and_5m_mm(
                     continue
                 tot = float(b1.fee_adjusted_ladder.asks[0].price) + (1.0 - float(b2.fee_adjusted_ladder.bids[0].price))
                 net_edge = 1.0 - tot
-                if net_edge >= min_edge:
+                # Anti-glitch ceiling: ignore >12c apparent same-exchange arbs (stale/glitched single leg!)
+                if min_edge <= net_edge <= 0.12:
                     hrs = max(0.01, (a1.expiry_ms - now_ms) / 3_600_000.0)
                     avail_q = min(float(b1.raw_ladder.asks[0].quantity), float(b2.raw_ladder.bids[0].quantity))
                     max_q = (pmus_cash * max_trade_frac) / max(0.05, tot)
@@ -947,7 +978,7 @@ def detect_pmus_monotonicity_and_5m_mm(
         if not (0.12 <= p_anchor <= 0.88):
             continue
         anc_c = int(round(p_anchor * 100))
-        edge_c = 5 if vol >= 1.80 else 4
+        edge_c = 10 if is_macro_shock_buffer_window(now_ms) else (5 if vol >= 1.80 else 4)
         orders_5m: list[LiveOrderRequest] = []
         d_asset = float((portfolio_delta_1pct or {}).get(c.asset, 0.0))
         allow_buy = d_asset < 12.0
@@ -1073,6 +1104,22 @@ def find_stale_resting_pmus_quotes(
             to_cancel.append((oid, slug, "near_expiry"))
             continue
 
+        # Wave 18 UNIVERSAL 5Hz CFB SPOT PREDICTIVE CANCEL SHIELD (fires <150ms BEFORE Kalshi's book even reprices!)
+        spot_q = float(q.get("spot_at_quote") or 0.0)
+        sp_now = (live_spots or {}).get(pc.asset)
+        vl_now = (live_vols or {}).get(pc.asset)
+        if spot_q > 0 and sp_now and vl_now and pc.strike > 0 and tag != "tier1_pmus_5m_mm":
+            s_left_q = max(10.0, (pc.expiry_ms - now_ms) / 1000.0)
+            d_bs = digital_delta_per_dollar(strike=pc.strike, spot=spot_q, sigma_ann=max(0.50, vl_now), secs_left=s_left_q)
+            d_prob_5hz = d_bs * (sp_now - spot_q)
+            lead_thr = 0.012 if tag in ("tier1_pmus_kalshi_mm", "tier1_ladder_interp_mm") else 0.018
+            if side == "sell_yes" and d_prob_5hz >= lead_thr:
+                to_cancel.append((oid, slug, f"cfb_5hz_lead_ask(dP={d_prob_5hz:+.3f})"))
+                continue
+            if side == "buy_yes" and d_prob_5hz <= -lead_thr:
+                to_cancel.append((oid, slug, f"cfb_5hz_lead_bid(dP={d_prob_5hz:+.3f})"))
+                continue
+
         # Wave 13/17: 5Hz CFB spot shield for PMUS 5m entry & exit quotes!
         if tag in ("tier1_pmus_5m_mm", "tier0_pmus_5m_exit_mm"):
             sp = (live_spots or {}).get(pc.asset)
@@ -1102,7 +1149,10 @@ def find_stale_resting_pmus_quotes(
 
         p_k_mid = float((kc.book.best_bid + kc.book.best_ask) / 2)
         vl_k = float((live_vols or {}).get(pc.asset, 1.0))
-        min_cushion = (0.020 if vl_k >= 1.80 else 0.015) if tag == "tier1_pmus_kalshi_mm" else 0.010
+        if is_macro_shock_buffer_window(now_ms) and tag == "tier1_pmus_kalshi_mm":
+            min_cushion = 0.060
+        else:
+            min_cushion = (0.025 if vl_k >= 1.70 else 0.018) if tag == "tier1_pmus_kalshi_mm" else 0.010
         if side == "buy_yes" and px > p_k_mid - min_cushion:
             to_cancel.append((oid, slug, f"adverse_pmus_bid({px:.2f}>{p_k_mid - min_cushion:.2f})"))
         elif side == "sell_yes" and px < p_k_mid + min_cushion:
@@ -1168,7 +1218,9 @@ def detect_ladder_interpolation_mm(
             continue
         aboves = sorted(cl, key=lambda x: x.strike)
         vol = float(live_vols.get(asset, 1.0))
-        edge_c = 5 if (asset not in ("SPX", "NDX") and vol >= 1.80) else 4
+        macro_shk = is_macro_shock_buffer_window(now_ms)
+        edge_c = 10 if macro_shk else (5 if (asset not in ("SPX", "NDX") and vol >= 1.70) else 4)
+        max_interp_q = 8 if macro_shk else (10 if vol >= 1.70 else 14)
 
         for i in range(1, len(aboves) - 1):
             c_mid = aboves[i]
@@ -1217,7 +1269,7 @@ def detect_ladder_interpolation_mm(
             q_bid_c = min(ba_c - 1, adj_int_c - edge_c)
             if allow_buy and (c_mid.instrument_id, "buy_yes") not in active_sides and q_bid_c >= max(7, bb_c) and q_bid_c < ba_c:
                 qb = Fraction(q_bid_c, 100)
-                qty_b = min(22 if avail_cash >= 100.0 else 15, max(2, int((avail_cash * 0.07) / float(qb))))
+                qty_b = min(max_interp_q, max(2, int((avail_cash * 0.06) / float(qb))))
                 if qty_b * float(qb) >= 1.05 and qty_b * float(qb) <= avail_cash * 0.12:
                     mm_orders.append(
                         LiveOrderRequest(
@@ -1236,7 +1288,7 @@ def detect_ladder_interpolation_mm(
                 and (not mm_orders or q_ask_c > q_bid_c)
             ):
                 qa = Fraction(q_ask_c, 100)
-                qty_a = min(22 if avail_cash >= 100.0 else 15, max(2, int((avail_cash * 0.07) / (1.0 - float(qa)))))
+                qty_a = min(max_interp_q, max(2, int((avail_cash * 0.06) / (1.0 - float(qa)))))
                 if qty_a * (1.0 - float(qa)) >= 1.05 and qty_a * (1.0 - float(qa)) <= avail_cash * 0.12:
                     mm_orders.append(
                         LiveOrderRequest(
@@ -1283,19 +1335,19 @@ def detect_same_expiry_15m_1h_arb(
     now_ms: int,
     max_trade_frac: float = 0.22,
 ) -> list[FastSignal]:
-    """Wave 14 Vector-1: Exact `15m <-> 1h` Identical-`:00`-Expiry Monotonicity & Collision Arbitrage!
+    """Wave 14/18 Vector-3: Exact Cross-Horizon Same-Expiry (`5m <-> 15m` AND `15m <-> 1h`) Monotonicity Arbitrage!
 
-    Every hour from `:45:00` to `:59:55`, `15m` UpDown (`KX*15M`, `PMUS 15m`) and `1h` Above (`KX*D`,
-    `PMUS above-hr`) settle on the EXACT SAME `:00:00` 60-second CFB RTI TWAP! Because `K_15m` sits inside
-    the hourly strike ladder:
-      - If `K_15m <= K_1h`: `YES(15m) + NO(1h) == $1.00` guaranteed (works intra-PMUS, intra-Kalshi, AND cross-venue!)
-      - If `K_1h <= K_15m`: `YES(1h) + NO(15m) == $1.00` guaranteed!
+    Fires 4x every hour (`:10-:15`, `:25-:30`, `:40-:45`, `:55-:00`) whenever shorter & longer horizon contracts
+    settle on the EXACT SAME CFB RTI TWAP timestamp (`abs(exp_short - exp_long) <= 3s`):
+      - If `K_short <= K_long`: `YES(short) + NO(long) == $1.00` guaranteed!
+      - If `K_long <= K_short`: `YES(long) + NO(short) == $1.00` guaranteed!
+    Includes anti-glitch ceiling (`edge <= 0.14`) and excludes mismatched single-timestamp `updown-1h` contracts!
     """
-    c15_list = [
+    c_short_list = [
         c
         for c in contracts
         if c.venue in (VenueKind.PMUS, VenueKind.KALSHI)
-        and c.horizon_tag == "15m"
+        and c.horizon_tag in ("5m", "15m")
         and c.contract_kind == "above"
         and c.cap_strike is None
         and (c.price_terms is None or c.price_terms.upper is None)
@@ -1304,11 +1356,12 @@ def detect_same_expiry_15m_1h_arb(
         and c.strike > 0
         and c.expiry_ms > now_ms + 15_000
     ]
-    c1h_list = [
+    c_long_list = [
         c
         for c in contracts
         if c.venue in (VenueKind.PMUS, VenueKind.KALSHI)
-        and c.horizon_tag == "1h"
+        and c.horizon_tag in ("15m", "1h")
+        and "-updown-1h-" not in c.instrument_id
         and c.contract_kind == "above"
         and c.cap_strike is None
         and (c.price_terms is None or c.price_terms.upper is None)
@@ -1317,7 +1370,7 @@ def detect_same_expiry_15m_1h_arb(
         and c.strike > 0
         and c.expiry_ms > now_ms + 15_000
     ]
-    if not c15_list or not c1h_list:
+    if not c_short_list or not c_long_list:
         return []
 
     def _avail(c: TrackedContract) -> float:
@@ -1325,8 +1378,9 @@ def detect_same_expiry_15m_1h_arb(
             return float(kalshi_shard_cash.get(c.exchange_index, free_cash.get(VenueKind.KALSHI, Fraction(0))))
         return float(free_cash.get(c.venue, Fraction(0)))
 
+    h_rank = {"5m": 1, "15m": 2, "1h": 3}
     signals: list[FastSignal] = []
-    for c15 in c15_list:
+    for c15 in c_short_list:
         b15 = c15.book
         if b15 is None:
             continue
@@ -1334,10 +1388,12 @@ def detect_same_expiry_15m_1h_arb(
         if cash15 < 2.0:
             continue
         rem_ms = c15.expiry_ms - now_ms
-        min_edge = 0.005 if rem_ms <= 600_000 else 0.008
+        min_edge = 0.006 if rem_ms <= 600_000 else 0.008
         hrs = max(0.01, rem_ms / 3_600_000.0)
 
-        for c1h in c1h_list:
+        for c1h in c_long_list:
+            if h_rank.get(c1h.horizon_tag, 0) <= h_rank.get(c15.horizon_tag, 0):
+                continue
             if c1h.asset != c15.asset or abs(c1h.expiry_ms - c15.expiry_ms) > 3_000:
                 continue
             b1h = c1h.book
@@ -1356,7 +1412,7 @@ def detect_same_expiry_15m_1h_arb(
             ):
                 tot = float(b15.fee_adjusted_ladder.asks[0].price) + (1.0 - float(b1h.fee_adjusted_ladder.bids[0].price))
                 edge = 1.0 - tot
-                if edge >= min_edge:
+                if min_edge <= edge <= 0.14:
                     avail_q = min(float(b15.raw_ladder.asks[0].quantity), float(b1h.raw_ladder.bids[0].quantity))
                     if c15.venue is c1h.venue and c15.exchange_index == c1h.exchange_index:
                         max_q = (cash15 * max_trade_frac) / max(0.05, tot)
@@ -1404,7 +1460,7 @@ def detect_same_expiry_15m_1h_arb(
             ):
                 tot = float(b1h.fee_adjusted_ladder.asks[0].price) + (1.0 - float(b15.fee_adjusted_ladder.bids[0].price))
                 edge = 1.0 - tot
-                if edge >= min_edge:
+                if min_edge <= edge <= 0.14:
                     avail_q = min(float(b1h.raw_ladder.asks[0].quantity), float(b15.raw_ladder.bids[0].quantity))
                     if c15.venue is c1h.venue and c15.exchange_index == c1h.exchange_index:
                         max_q = (cash15 * max_trade_frac) / max(0.05, tot)
@@ -2373,52 +2429,44 @@ def evaluate_portfolio_delta_hedges(
         cur_p_best = float(positions.get((best_c.venue, best_c.instrument_id), Fraction(0)))
         reduces_best = (cur_p_best >= 2.0 and need_sell_yes) or (cur_p_best <= -2.0 and not need_sell_yes)
 
-        # Wave 16 2-Tier Active Delta Cap:
-        #   - Tier A ($10 <= |delta| < $25): 0%-fee passive maker quote at fair or better
-        #   - Tier B (|delta| >= $25 emergency runaway cap!): Aggressive IOC hitting BBO if within <= 3.5c of fair!
-        is_emergency_ioc = abs(d_usd) >= 25.0
+        # Wave 18 Regression Purge: Strictly 0%-fee passive maker delta hedging!
+        # NEVER fire taker Emergency IOC on PMUS (pays 9.5% taker fee + wide spread and caused 111-contract ETH spam!).
+        # Emergency |delta| >= $25 improves urgency via tighter 1c penny-join INSIDE BBO (still 0% maker fee!).
+        is_urgent = abs(d_usd) >= 25.0
         tif_hedge = "gtc"
         post_only_hedge = best_c.venue is VenueKind.KALSHI
         if need_sell_yes:
             fair_c = int(round(best_fair * 100))
             ba_c = int(round(float(ba) * 100))
             bb_c = int(round(float(bb) * 100))
-            if is_emergency_ioc and float(bb) >= best_fair - 0.035 and bb_c >= 5:
-                lim_px = bb
-                tif_hedge = "ioc"
-                post_only_hedge = False
-            else:
-                q_c = max(bb_c + 1, min(ba_c - 1 if (ba_c - bb_c) >= 2 else ba_c, fair_c))
-                lim_px = Fraction(q_c, 100)
-                if float(lim_px) < best_fair - 0.015 or lim_px <= bb:
-                    continue
+            target_c = (bb_c + 1) if is_urgent else fair_c
+            q_c = max(bb_c + 1, min(ba_c - 1 if (ba_c - bb_c) >= 2 else ba_c, target_c))
+            lim_px = Fraction(q_c, 100)
+            if float(lim_px) < best_fair - (0.025 if is_urgent else 0.015) or lim_px <= bb:
+                continue
             cost_per = 1.0 - float(lim_px)
         else:
             fair_c = int(round(best_fair * 100))
             ba_c = int(round(float(ba) * 100))
             bb_c = int(round(float(bb) * 100))
-            if is_emergency_ioc and float(ba) <= best_fair + 0.035 and ba_c <= 95:
-                lim_px = ba
-                tif_hedge = "ioc"
-                post_only_hedge = False
-            else:
-                q_c = min(ba_c - 1, max(bb_c + 1 if (ba_c - bb_c) >= 2 else bb_c, fair_c))
-                lim_px = Fraction(q_c, 100)
-                if float(lim_px) > best_fair + 0.015 or lim_px >= ba:
-                    continue
+            target_c = (ba_c - 1) if is_urgent else fair_c
+            q_c = min(ba_c - 1, max(bb_c + 1 if (ba_c - bb_c) >= 2 else bb_c, target_c))
+            lim_px = Fraction(q_c, 100)
+            if float(lim_px) > best_fair + (0.025 if is_urgent else 0.015) or lim_px >= ba:
+                continue
             cost_per = float(lim_px)
 
-        target_frac = 0.80 if tif_hedge == "ioc" else 0.65
-        cap_qty_max = 35 if tif_hedge == "ioc" else 24
+        target_frac = 0.65
+        cap_qty_max = 20
         target_q = max(2, int(round((abs(d_usd) * target_frac) / max(0.05, best_d1))))
-        cash_cap_q = int((best_cash * (0.30 if tif_hedge == "ioc" else 0.22)) / max(0.05, cost_per)) if best_cash >= 3.0 else 0
+        cash_cap_q = int((best_cash * 0.18) / max(0.05, cost_per)) if best_cash >= 3.0 else 0
         if reduces_best and best_c.venue is VenueKind.PMUS:
             qty_n = int(min(target_q, cap_qty_max, abs(cur_p_best)))
         else:
-            qty_n = int(min(target_q, cap_qty_max if tif_hedge == "ioc" else 20, cash_cap_q))
+            qty_n = int(min(target_q, cap_qty_max, cash_cap_q))
         if qty_n >= 2 and qty_n * cost_per >= 1.05:
             hrs = max(0.01, (best_c.expiry_ms - now_ms) / 3_600_000.0)
-            mode_lbl = "EMERGENCY IOC" if tif_hedge == "ioc" else "0%-Maker"
+            mode_lbl = "URGENT 0%-Maker" if is_urgent else "0%-Maker"
             signals.append(
                 FastSignal(
                     pillar="tier0_portfolio_delta_hedge",
@@ -2432,7 +2480,7 @@ def evaluate_portfolio_delta_hedges(
                     ),
                     hours_to_expiry=hrs,
                     capital_usd=round(qty_n * cost_per, 2),
-                    velocity_score=(2750.0 if tif_hedge == "ioc" else 2550.0) + abs(d_usd) * 5.0,
+                    velocity_score=(2680.0 if is_urgent else 2550.0) + abs(d_usd) * 5.0,
                     orders=(
                         LiveOrderRequest(
                             venue=best_c.venue,
@@ -2447,7 +2495,7 @@ def evaluate_portfolio_delta_hedges(
                             reduce_only=reduces_best,
                         ),
                     ),
-                    metadata={"asset": asset, "delta_1pct": round(d_usd, 2), "fair": round(best_fair, 4), "mode": tif_hedge},
+                    metadata={"asset": asset, "delta_1pct": round(d_usd, 2), "fair": round(best_fair, 4), "mode": "urgent_maker" if is_urgent else "maker"},
                 )
             )
 
@@ -3754,6 +3802,8 @@ class FastDualWSSniper:
         self.locked_range_qty: dict[str, int] = {}
         # Wave 11 Live Portfolio Net Unlocked Delta ($ per +1% underlying move)
         self.portfolio_delta_1pct: dict[str, float] = {}
+        # Wave 18 Per-Asset Delta-Hedge Cooldown (prevents multi-strike machine-gunning during 10s sync lag!)
+        self.delta_hedge_asset_until: dict[str, float] = {}
         self.ws_ticks_cfb = 0
         self.ws_frames_pmus = 0
         self.ws_frames_kalshi = 0
@@ -4516,13 +4566,21 @@ class FastDualWSSniper:
                         imp_dir = "up" if sig.orders[0].side == "buy_yes" else "down"
                         if self.correlated_impulse_until.get(imp_dir, 0.0) > now_mono:
                             continue
+                    # Wave 18 Per-Asset Delta-Hedge Cooldown: AT MOST ONE delta hedge per asset every 18s (kills multi-strike spam!)
+                    if sig.pillar == "tier0_portfolio_delta_hedge":
+                        dh_asset = str((sig.metadata or {}).get("asset") or "")
+                        if dh_asset and self.delta_hedge_asset_until.get(dh_asset, 0.0) > now_mono:
+                            continue
                     # High-frequency cooldowns on pure structural/latency alpha (spam-ready!):
                     if sig.pillar in ("tier1_xvenue_arb", "tier1_xvenue_triangle", "tier1_kalshi_monotonicity", "tier1_pmus_monotonicity", "tier1_same_expiry_15m_1h_arb", "tier1_kalshi_triangle", "tier1_kalshi_multibucket_arb", "tier0_range_triangle_lock"):
                         self.in_flight_until[key] = now_mono + 8.0
                     elif sig.pillar == "tier1_twap_60s":
                         self.in_flight_until[key] = now_mono + 12.0
                     elif sig.pillar == "tier0_portfolio_delta_hedge":
-                        self.in_flight_until[key] = now_mono + (10.0 if sig.metadata.get("mode") == "ioc" else 25.0)
+                        self.in_flight_until[key] = now_mono + 25.0
+                        dh_asset = str((sig.metadata or {}).get("asset") or "")
+                        if dh_asset:
+                            self.delta_hedge_asset_until[dh_asset] = now_mono + 18.0
                     elif sig.pillar in ("tier0_range_exit_mm", "tier0_range_maker_lock", "tier0_pmus_kalshi_exit_mm", "tier0_pmus_5m_exit_mm"):
                         self.in_flight_until[key] = now_mono + (20.0 if sig.pillar == "tier0_pmus_5m_exit_mm" else 25.0)
                     elif sig.tier == 0:
@@ -4632,6 +4690,8 @@ class FastDualWSSniper:
                                 and oreq.time_in_force == "gtc"
                             ):
                                 md = sig.metadata or {}
+                                tc_q = self.contracts.get((VenueKind.PMUS, oreq.instrument_id))
+                                sp_q = float(self.live_spots.get(tc_q.asset, 0.0)) if tc_q is not None else 0.0
                                 self.resting_pmus_quotes[res.order_id] = {
                                     "instrument_id": oreq.instrument_id,
                                     "side": oreq.side,
@@ -4641,6 +4701,7 @@ class FastDualWSSniper:
                                     "lo_id": str(md.get("lo_id") or ""),
                                     "hi_id": str(md.get("hi_id") or ""),
                                     "w_hi": float(md.get("w_hi") or 0.5),
+                                    "spot_at_quote": sp_q,
                                     "created_mono": now_mono,
                                 }
                             if sig.pillar == "tier0_range_triangle_lock" and filled_leg and filled_leg > 0:
