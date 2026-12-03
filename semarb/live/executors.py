@@ -740,6 +740,25 @@ class UnifiedExecutionRouter:
                 pass
         return exp
 
+    def cancel_pmus_order(self, order_id: str, *, market_slug: str = "", dry_run: bool = True) -> bool:
+        """Cancel a single resting Polymarket US order by order_id (Wave 12 sub-second PMUS quote hygiene!)."""
+        if dry_run or not self._armed or self.creds.pmus is None or not order_id:
+            return False
+        try:
+            p_del = f"/v1/order/{order_id}/cancel"
+            r = self.http.post(
+                f"{PMUS_API}{p_del}",
+                json={"marketSlug": market_slug} if market_slug else {},
+                headers={
+                    **self.creds.pmus.sign_headers("POST", p_del),
+                    "User-Agent": USER_AGENT,
+                    "Content-Type": "application/json",
+                },
+            )
+            return 200 <= r.status_code < 300
+        except Exception:
+            return False
+
     def cancel_kalshi_order(self, order_id: str, *, exchange_index: int = 2, dry_run: bool = True) -> bool:
         """Cancel a single resting Kalshi V2 order by order_id + exchange_index (sub-second quote hygiene!)."""
         self._tracked_kalshi_orders.pop(order_id, None)

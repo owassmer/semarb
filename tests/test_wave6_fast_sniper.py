@@ -958,6 +958,102 @@ def test_wave11_locked_triangle_shield_single_leg_ioc_and_portfolio_delta_hedge(
     assert false_xarb == []
 
 
+def test_wave12_pmus_kalshi_anchored_mm_and_subsecond_cancel_shield() -> None:
+    """Verify Wave 12 Vector 2: model-free 0%-fee PMUS MM anchored off Kalshi 1c books (Mode A entry, Mode B exit MM, Range rejection, and sub-second cancel shield)."""
+    from semarb.live.executors import PositionDetail
+    from semarb.live.fast_sniper import (
+        detect_pmus_kalshi_anchored_mm,
+        find_stale_resting_pmus_quotes,
+    )
+
+    now_ms = 1_700_000_000_000
+    exp_ms = now_ms + 900_000
+
+    # Wide PMUS 15m book (0.35 / 0.65) vs crisp 1c-wide Kalshi 15m anchor (0.49 / 0.50 -> mid = 0.495)
+    p_btc = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-updown-15m-test", event_id="pmus-btc-15m",
+        asset="BTC", horizon_tag="15m", strike=51_600.0, expiry_ms=exp_ms,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-btc-updown-15m-test", "pmus-btc-15m", bid=0.35, ask=0.65),
+    )
+    k_btc = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXBTC15M-TEST", event_id="KXBTC15M",
+        asset="BTC", horizon_tag="15m", strike=51_600.0, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXBTC15M-TEST", "KXBTC15M", bid=0.49, ask=0.50, exchange_index=2),
+    )
+    # Kalshi Range with same floor MUST NEVER be used as an Above anchor!
+    k_rng = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXBTC-B51650", event_id="KXBTC",
+        asset="BTC", horizon_tag="15m", strike=51_600.0, cap_strike=51_699.99, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="range",
+        book=_snap(VenueKind.KALSHI, "KXBTC-B51650", "KXBTC", bid=0.10, ask=0.11, exchange_index=2),
+    )
+
+    # 0. Range contract alone -> ZERO PMUS quotes (Range-vs-Above safety invariant!)
+    assert detect_pmus_kalshi_anchored_mm(
+        [p_btc, k_rng],
+        free_cash={VenueKind.PMUS: Fraction(60)}, venue_equity={VenueKind.PMUS: Fraction(200)},
+        positions={}, event_exposures={}, now_ms=now_ms,
+    ) == []
+
+    # 1. Mode A Entry: two-sided 0%-fee PMUS GTC quotes at 0.47 / 0.53 (+/-3c around Kalshi 0.50 mid!)
+    sigs_a = detect_pmus_kalshi_anchored_mm(
+        [p_btc, k_btc],
+        free_cash={VenueKind.PMUS: Fraction(60)}, venue_equity={VenueKind.PMUS: Fraction(200)},
+        positions={}, event_exposures={}, now_ms=now_ms,
+    )
+    assert len(sigs_a) == 1 and sigs_a[0].pillar == "tier1_pmus_kalshi_mm" and len(sigs_a[0].orders) == 2
+    sides_px = {o.side: o.limit_price for o in sigs_a[0].orders}
+    assert sides_px["buy_yes"] == Fraction(47, 100) and sides_px["sell_yes"] == Fraction(53, 100)
+
+    # 2. Mode B Exit MM: holding short -20 PMUS @ NO 0.52 (entry YES=0.48), Kalshi dropped to 0.30/0.31 -> bids 0.26 to take +22c profit!
+    k_btc_low = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXBTC15M-TEST", event_id="KXBTC15M",
+        asset="BTC", horizon_tag="15m", strike=51_600.0, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXBTC15M-TEST", "KXBTC15M", bid=0.30, ask=0.31, exchange_index=2),
+    )
+    p_btc_wide = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-updown-15m-test", event_id="pmus-btc-15m",
+        asset="BTC", horizon_tag="15m", strike=51_600.0, expiry_ms=exp_ms,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-btc-updown-15m-test", "pmus-btc-15m", bid=0.18, ask=0.45),
+    )
+    pos_short = PositionDetail(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-updown-15m-test", event_id="pmus-btc-15m",
+        net_qty=Fraction(-20), avg_entry_price=Fraction(52, 100), m2m_value_usd=Fraction(14), exchange_index=0,
+    )
+    sigs_b = detect_pmus_kalshi_anchored_mm(
+        [p_btc_wide, k_btc_low],
+        free_cash={VenueKind.PMUS: Fraction(60)}, venue_equity={VenueKind.PMUS: Fraction(200)},
+        positions={(VenueKind.PMUS, "cpc-btc-updown-15m-test"): Fraction(-20)},
+        position_details={(VenueKind.PMUS, "cpc-btc-updown-15m-test"): pos_short},
+        event_exposures={}, now_ms=now_ms,
+    )
+    assert len(sigs_b) == 1 and sigs_b[0].pillar == "tier0_pmus_kalshi_exit_mm"
+    assert sigs_b[0].orders[0].side == "buy_yes" and sigs_b[0].orders[0].limit_price == Fraction(25, 100)
+
+    # 3. Sub-second PMUS cancel shield: resting PMUS bid @ 0.47 when Kalshi anchor drops to 0.305 -> CANCEL IMMEDIATELY!
+    cmap = {(VenueKind.PMUS, p_btc_wide.instrument_id): p_btc_wide, (VenueKind.KALSHI, k_btc_low.instrument_id): k_btc_low}
+    stale_p = find_stale_resting_pmus_quotes(
+        resting_quotes={
+            "pm-bad": {
+                "instrument_id": p_btc_wide.instrument_id, "side": "buy_yes", "limit_price": 0.47,
+                "tag": "tier1_pmus_kalshi_mm", "k_anchor": k_btc_low.instrument_id, "created_mono": 98.0,
+            },
+            "pm-ok": {
+                "instrument_id": p_btc_wide.instrument_id, "side": "sell_yes", "limit_price": 0.36,
+                "tag": "tier1_pmus_kalshi_mm", "k_anchor": k_btc_low.instrument_id, "created_mono": 98.0,
+            },
+        },
+        contracts=cmap, positions={}, now_ms=now_ms, now_mono=100.0,
+    )
+    s_ids = {oid for oid, _, _ in stale_p}
+    assert "pm-bad" in s_ids and "pm-ok" not in s_ids
+
+
+
 
 
 

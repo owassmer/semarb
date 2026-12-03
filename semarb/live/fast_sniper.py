@@ -501,6 +501,270 @@ def detect_cross_venue_exact_arb(
     return signals
 
 
+def detect_pmus_kalshi_anchored_mm(
+    contracts: list[TrackedContract],
+    *,
+    free_cash: dict[VenueKind, Fraction],
+    venue_equity: dict[VenueKind, Fraction],
+    positions: dict[tuple[VenueKind, str], Fraction],
+    position_details: dict[tuple[VenueKind, str], PositionDetail] | None = None,
+    event_exposures: dict[tuple[VenueKind, str], Fraction],
+    now_ms: int,
+    active_pmus_quote_sides: set[tuple[str, str]] | None = None,
+) -> list[FastSignal]:
+    """Wave 12 Vector-2: Model-Free 0%-Fee PMUS Cross-Venue Market Maker Anchored Off Kalshi's 1c-Wide Live Books!
+
+    Strictly pairs IDENTICAL `contract_kind == "above"` (`cap_strike is None`) PMUS <-> Kalshi contracts:
+      - Mode A (`tier1_pmus_kalshi_mm`): Posts passive 0%-fee PMUS quotes >= +3c better than live Kalshi
+          institutional mid `p_k_mid` whenever Kalshi spread <= 3c (ZERO volatility model, $0.00 PMUS maker fee!).
+      - Mode B (`tier0_pmus_kalshi_exit_mm`): Posts passive 0%-fee PMUS profit-taking exit quotes on held PMUS
+          positions inside wide PMUS spreads (>= +3c above cost AND >= +2c better than Kalshi live mid)!
+    """
+    pmus_list = [
+        c
+        for c in contracts
+        if c.venue is VenueKind.PMUS
+        and c.contract_kind == "above"
+        and c.cap_strike is None
+        and (c.price_terms is None or c.price_terms.upper is None)
+        and c.book is not None
+        and c.book.executable
+        and c.book.best_bid is not None
+        and c.book.best_ask is not None
+        and c.expiry_ms > now_ms + 90_000
+    ]
+    kalshi_list = [
+        c
+        for c in contracts
+        if c.venue is VenueKind.KALSHI
+        and c.contract_kind == "above"
+        and c.cap_strike is None
+        and (c.price_terms is None or c.price_terms.upper is None)
+        and c.book is not None
+        and c.book.executable
+        and c.book.best_bid is not None
+        and c.book.best_ask is not None
+        and c.expiry_ms > now_ms + 90_000
+    ]
+    if not pmus_list or not kalshi_list:
+        return []
+
+    pmus_cash = float(free_cash.get(VenueKind.PMUS, Fraction(0)))
+    pmus_eq = float(venue_equity.get(VenueKind.PMUS, Fraction(0)))
+    active_sides = active_pmus_quote_sides or set()
+    pdetails = position_details or {}
+    signals: list[FastSignal] = []
+
+    for pc in pmus_list:
+        pb = pc.book
+        if pb is None or pb.best_bid is None or pb.best_ask is None or pc.strike <= 0:
+            continue
+        # Match exact identical Kalshi Above/15m counterpart
+        kc = next(
+            (
+                k
+                for k in kalshi_list
+                if k.asset == pc.asset
+                and abs(k.expiry_ms - pc.expiry_ms) <= 3_000
+                and abs(pc.strike - k.strike) / pc.strike <= 0.00015
+            ),
+            None,
+        )
+        if kc is None or kc.book is None or kc.book.best_bid is None or kc.book.best_ask is None:
+            continue
+        kb = kc.book
+        if float(kb.best_ask - kb.best_bid) > 0.03:
+            continue
+        p_k_mid = float((kb.best_bid + kb.best_ask) / 2)
+        if not (0.08 <= p_k_mid <= 0.92):
+            continue
+
+        p_bid_c = int(round(float(pb.best_bid) * 100))
+        p_ask_c = int(round(float(pb.best_ask) * 100))
+        k_mid_c = int(round(p_k_mid * 100))
+        hrs = max(0.01, (pc.expiry_ms - now_ms) / 3_600_000.0)
+        pos_q = float(positions.get((VenueKind.PMUS, pc.instrument_id), Fraction(0)))
+
+        # Mode B: 0%-Fee PMUS Inventory Profit-Taking Exit MM anchored to Kalshi live mid!
+        if abs(pos_q) >= 1.0:
+            pdet = pdetails.get((VenueKind.PMUS, pc.instrument_id))
+            if pdet is None:
+                continue
+            entry_cost = float(pdet.avg_entry_price)
+            tranche_q = min(30, int(abs(pos_q)))
+            if pos_q > 0:
+                if (pc.instrument_id, "sell_yes") in active_sides:
+                    continue
+                min_exit_c = max(p_bid_c + 1, int(round(entry_cost * 100)) + 3, k_mid_c + 2)
+                q_exit_c = max(min_exit_c, min(p_ask_c - 1, k_mid_c + 5))
+                if p_bid_c < q_exit_c <= 94 and tranche_q >= 1:
+                    qx = Fraction(q_exit_c, 100)
+                    signals.append(
+                        FastSignal(
+                            pillar="tier0_pmus_kalshi_exit_mm",
+                            tier=0,
+                            venue=VenueKind.PMUS,
+                            instrument_id=f"{pc.instrument_id}-pExitMM",
+                            event_id=pc.event_id,
+                            description=f"0%-FEE PMUS X-EXIT MM: Offer {tranche_q} {pc.instrument_id}@{float(qx):.2f} (cost ${entry_cost:.2f}, Kalshi mid {p_k_mid:.2f}, mkt {p_bid_c}/{p_ask_c}c!)",
+                            hours_to_expiry=hrs,
+                            capital_usd=round(tranche_q * float(qx), 2),
+                            velocity_score=2650.0 + (float(qx) - entry_cost) * 100.0,
+                            orders=(
+                                LiveOrderRequest(
+                                    venue=VenueKind.PMUS, instrument_id=pc.instrument_id, side="sell_yes",
+                                    quantity=Fraction(tranche_q), limit_price=qx, time_in_force="gtc",
+                                    post_only=False, strategy_tag="tier0_pmus_kalshi_exit_mm", reduce_only=True,
+                                ),
+                            ),
+                            metadata={"k_anchor": kc.instrument_id, "k_mid": round(p_k_mid, 4), "event_id": pc.event_id},
+                        )
+                    )
+            else:
+                if (pc.instrument_id, "buy_yes") in active_sides:
+                    continue
+                entry_yes_c = int(round((1.0 - entry_cost) * 100))
+                max_exit_c = min(p_ask_c - 1, entry_yes_c - 3, k_mid_c - 2)
+                q_exit_c = min(max_exit_c, max(p_bid_c + 1, k_mid_c - 5))
+                if 5 <= q_exit_c < p_ask_c and tranche_q >= 1:
+                    qx = Fraction(q_exit_c, 100)
+                    signals.append(
+                        FastSignal(
+                            pillar="tier0_pmus_kalshi_exit_mm",
+                            tier=0,
+                            venue=VenueKind.PMUS,
+                            instrument_id=f"{pc.instrument_id}-pExitMM",
+                            event_id=pc.event_id,
+                            description=f"0%-FEE PMUS X-EXIT MM: Bid {tranche_q} {pc.instrument_id}@{float(qx):.2f} (short@{entry_yes_c}c, Kalshi mid {p_k_mid:.2f}, mkt {p_bid_c}/{p_ask_c}c!)",
+                            hours_to_expiry=hrs,
+                            capital_usd=round(tranche_q * float(qx), 2),
+                            velocity_score=2650.0 + (entry_yes_c - q_exit_c),
+                            orders=(
+                                LiveOrderRequest(
+                                    venue=VenueKind.PMUS, instrument_id=pc.instrument_id, side="buy_yes",
+                                    quantity=Fraction(tranche_q), limit_price=qx, time_in_force="gtc",
+                                    post_only=False, strategy_tag="tier0_pmus_kalshi_exit_mm", reduce_only=True,
+                                ),
+                            ),
+                            metadata={"k_anchor": kc.instrument_id, "k_mid": round(p_k_mid, 4), "event_id": pc.event_id},
+                        )
+                    )
+            continue
+
+        # Mode A: New 0%-Fee Kalshi-Anchored Cross-Venue Entry Quoting on PMUS!
+        if pmus_cash < 3.0:
+            continue
+        ev_used = float(event_exposures.get((VenueKind.PMUS, pc.event_id), Fraction(0)))
+        if ev_used >= max(18.0, pmus_eq * 0.25):
+            continue
+        mm_orders: list[LiveOrderRequest] = []
+        # Passive Bid >= +3c below Kalshi mid & strictly below PMUS ask!
+        q_bid_c = min(p_ask_c - 1, k_mid_c - 3)
+        if (pc.instrument_id, "buy_yes") not in active_sides and q_bid_c >= max(7, p_bid_c) and q_bid_c < p_ask_c:
+            qb = Fraction(q_bid_c, 100)
+            qty_b = min(18, max(2, int((pmus_cash * 0.08) / float(qb))))
+            if qty_b * float(qb) >= 1.05 and qty_b * float(qb) <= pmus_cash * 0.14:
+                mm_orders.append(
+                    LiveOrderRequest(
+                        venue=VenueKind.PMUS, instrument_id=pc.instrument_id, side="buy_yes",
+                        quantity=Fraction(qty_b), limit_price=qb, time_in_force="gtc",
+                        post_only=False, strategy_tag="tier1_pmus_kalshi_mm",
+                    )
+                )
+        # Passive Ask >= +3c above Kalshi mid & strictly above PMUS bid!
+        q_ask_c = max(p_bid_c + 1, k_mid_c + 3)
+        if (pc.instrument_id, "sell_yes") not in active_sides and q_ask_c <= min(93, p_ask_c) and q_ask_c > p_bid_c and (not mm_orders or q_ask_c > q_bid_c):
+            qa = Fraction(q_ask_c, 100)
+            qty_a = min(18, max(2, int((pmus_cash * 0.08) / (1.0 - float(qa)))))
+            if qty_a * (1.0 - float(qa)) >= 1.05 and qty_a * (1.0 - float(qa)) <= pmus_cash * 0.14:
+                mm_orders.append(
+                    LiveOrderRequest(
+                        venue=VenueKind.PMUS, instrument_id=pc.instrument_id, side="sell_yes",
+                        quantity=Fraction(qty_a), limit_price=qa, time_in_force="gtc",
+                        post_only=False, strategy_tag="tier1_pmus_kalshi_mm",
+                    )
+                )
+        if mm_orders:
+            cap = max(float(o.quantity * (o.limit_price if o.side == "buy_yes" else (Fraction(1) - o.limit_price))) for o in mm_orders)
+            signals.append(
+                FastSignal(
+                    pillar="tier1_pmus_kalshi_mm",
+                    tier=1,
+                    venue=VenueKind.PMUS,
+                    instrument_id=pc.instrument_id,
+                    event_id=pc.event_id,
+                    description=f"0%-FEE KALSHI-ANCHORED PMUS MM {pc.instrument_id} (PMUS {p_bid_c}/{p_ask_c}c vs Kalshi {p_k_mid:.2f}, >=+3c edge!)",
+                    hours_to_expiry=hrs,
+                    capital_usd=round(cap, 2),
+                    velocity_score=(0.035 / max(0.08, min(p_k_mid, 1.0 - p_k_mid))) / max(0.10, hrs) + 80.0,
+                    orders=tuple(mm_orders),
+                    metadata={"k_anchor": kc.instrument_id, "k_mid": round(p_k_mid, 4), "event_id": pc.event_id},
+                )
+            )
+
+    signals.sort(key=lambda s: -s.velocity_score)
+    return signals
+
+
+def find_stale_resting_pmus_quotes(
+    *,
+    resting_quotes: dict[str, dict[str, Any]],
+    contracts: dict[tuple[VenueKind, str], TrackedContract],
+    positions: dict[tuple[VenueKind, str], Fraction],
+    now_ms: int,
+    now_mono: float,
+    max_age_sec: float = 40.0,
+) -> list[tuple[str, str, str]]:
+    """Wave 12 Sub-Second Adverse-Selection Shield for resting 0%-fee Kalshi-anchored PMUS quotes.
+
+    Returns `[(order_id, market_slug, reason), ...]` to cancel IMMEDIATELY via `cancel_pmus_order` when
+    live Kalshi anchor mid moves within `1.5c` (entry) or `1.0c` (exit) of our PMUS quote, anchor widens >4c,
+    position fills/closes, near expiry, or quote age >= 40s.
+    """
+    to_cancel: list[tuple[str, str, str]] = []
+    for oid, q in list(resting_quotes.items()):
+        slug = str(q.get("instrument_id") or "")
+        side = str(q.get("side") or "")
+        px = float(q.get("limit_price") or 0.0)
+        tag = str(q.get("tag") or "")
+        k_anchor = str(q.get("k_anchor") or "")
+        created_mono = float(q.get("created_mono") or 0.0)
+
+        if now_mono - created_mono >= max_age_sec:
+            to_cancel.append((oid, slug, "max_age"))
+            continue
+
+        pos_qty = abs(float(positions.get((VenueKind.PMUS, slug), Fraction(0))))
+        if tag == "tier1_pmus_kalshi_mm" and pos_qty >= 1.0:
+            to_cancel.append((oid, slug, "entry_filled"))
+            continue
+        if tag == "tier0_pmus_kalshi_exit_mm" and pos_qty < 1.0:
+            to_cancel.append((oid, slug, "exit_filled"))
+            continue
+
+        pc = contracts.get((VenueKind.PMUS, slug))
+        if pc is None or (tag == "tier1_pmus_kalshi_mm" and (pc.expiry_ms - now_ms) < 75_000):
+            to_cancel.append((oid, slug, "near_expiry"))
+            continue
+
+        kc = contracts.get((VenueKind.KALSHI, k_anchor))
+        if kc is None or kc.book is None or kc.book.best_bid is None or kc.book.best_ask is None:
+            to_cancel.append((oid, slug, "k_anchor_missing"))
+            continue
+        if float(kc.book.best_ask - kc.book.best_bid) > 0.04:
+            to_cancel.append((oid, slug, "k_anchor_wide"))
+            continue
+
+        p_k_mid = float((kc.book.best_bid + kc.book.best_ask) / 2)
+        min_cushion = 0.015 if tag == "tier1_pmus_kalshi_mm" else 0.010
+        if side == "buy_yes" and px > p_k_mid - min_cushion:
+            to_cancel.append((oid, slug, f"adverse_pmus_bid({px:.2f}>{p_k_mid - min_cushion:.2f})"))
+        elif side == "sell_yes" and px < p_k_mid + min_cushion:
+            to_cancel.append((oid, slug, f"adverse_pmus_ask({px:.2f}<{p_k_mid + min_cushion:.2f})"))
+
+    return to_cancel
+
+
 def _find_range_above_pair(
     r: TrackedContract,
     aboves: list[TrackedContract],
@@ -953,7 +1217,6 @@ def detect_kalshi_structural_arb(
 
     signals.sort(key=lambda s: -s.velocity_score)
     return signals
-
 
 def compute_locked_triangle_quantities(
     contracts: list[TrackedContract],
@@ -1669,7 +1932,6 @@ def evaluate_range_inventory_hedges(
 
     signals.sort(key=lambda s: -s.velocity_score)
     return signals
-
 
 def find_stale_resting_range_quotes(
     *,
@@ -2453,6 +2715,8 @@ class FastDualWSSniper:
         self.correlated_impulse_until: dict[str, float] = {}
         # Wave 9 Sub-Second Resting Range Quote Ledger (for adverse-selection shield & anti-stacking!)
         self.resting_range_quotes: dict[str, dict[str, Any]] = {}
+        # Wave 12 Sub-Second Resting PMUS Kalshi-Anchored Quote Ledger!
+        self.resting_pmus_quotes: dict[str, dict[str, Any]] = {}
         # Wave 9B Exact Per-Range Locked Quantity Ledger (prevents 2x over-locking when A1/A2 starts opposite!)
         self.locked_range_qty: dict[str, int] = {}
         # Wave 11 Live Portfolio Net Unlocked Delta ($ per +1% underlying move)
@@ -3032,9 +3296,37 @@ class FastDualWSSniper:
                                 except Exception:
                                     pass
 
+            # Wave 12 Sub-Second Adverse-Selection Shield on resting Kalshi-anchored PMUS quotes!
+            if self.resting_pmus_quotes:
+                stale_pmus = find_stale_resting_pmus_quotes(
+                    resting_quotes=self.resting_pmus_quotes,
+                    contracts=self.contracts,
+                    positions=self.positions,
+                    now_ms=now_ms,
+                    now_mono=now_mono,
+                )
+                if stale_pmus:
+                    async with self.exec_lock:
+                        for oid, mslug, _reason in stale_pmus:
+                            self.resting_pmus_quotes.pop(oid, None)
+                            if self.router.is_live_armed:
+                                try:
+                                    await asyncio.to_thread(
+                                        self.router.cancel_pmus_order,
+                                        oid,
+                                        market_slug=mslug,
+                                        dry_run=False,
+                                    )
+                                except Exception:
+                                    pass
+
             active_range_sides = {
                 (str(q.get("instrument_id") or ""), str(q.get("side") or ""))
                 for q in self.resting_range_quotes.values()
+            }
+            active_pmus_sides = {
+                (str(q.get("instrument_id") or ""), str(q.get("side") or ""))
+                for q in self.resting_pmus_quotes.values()
             }
 
             # Prune locked_range_qty for closed Range positions
@@ -3102,7 +3394,18 @@ class FastDualWSSniper:
                 opra_stress=self.opra_stress,
                 active_range_quote_sides=active_range_sides,
             )
-            sigs = range_hedge_sigs + exit_sigs + delta_hedge_sigs + entry_sigs
+            # Tier-1C: Wave 12 Model-Free Kalshi-Anchored 0%-Fee PMUS Cross-Venue Market Making & Profit-Exit MM!
+            pmus_x_mm_sigs = detect_pmus_kalshi_anchored_mm(
+                contracts_list,
+                free_cash=self.router.free_cash_by_venue or self.bals,
+                venue_equity=self.bals,
+                positions=self.positions,
+                position_details=self.position_details,
+                event_exposures=self.event_exposures,
+                now_ms=now_ms,
+                active_pmus_quote_sides=active_pmus_sides,
+            )
+            sigs = range_hedge_sigs + exit_sigs + delta_hedge_sigs + pmus_x_mm_sigs + entry_sigs
             self.last_eval_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             self.eval_runs += 1
             self.last_top_signals = sigs[:10]
@@ -3130,11 +3433,11 @@ class FastDualWSSniper:
                         self.in_flight_until[key] = now_mono + 8.0
                     elif sig.pillar == "tier1_twap_60s":
                         self.in_flight_until[key] = now_mono + 12.0
-                    elif sig.pillar in ("tier0_range_exit_mm", "tier0_range_maker_lock", "tier0_portfolio_delta_hedge"):
+                    elif sig.pillar in ("tier0_range_exit_mm", "tier0_range_maker_lock", "tier0_portfolio_delta_hedge", "tier0_pmus_kalshi_exit_mm"):
                         self.in_flight_until[key] = now_mono + 25.0
                     elif sig.tier == 0:
                         self.in_flight_until[key] = now_mono + 15.0
-                    elif sig.pillar == "tier1_replication_range_mm":
+                    elif sig.pillar in ("tier1_replication_range_mm", "tier1_pmus_kalshi_mm"):
                         self.in_flight_until[key] = now_mono + 20.0
                     elif sig.pillar == "tier2_spring_coil_wing":
                         self.in_flight_until[key] = now_mono + 300.0
@@ -3223,6 +3526,17 @@ class FastDualWSSniper:
                                     "is_long_range": bool(md.get("is_long_range", True)),
                                     "created_mono": now_mono,
                                 }
+                            # Track resting 0%-fee PMUS Kalshi-anchored quotes for Wave 12 sub-second PMUS cancel shield!
+                            if sig.pillar in ("tier1_pmus_kalshi_mm", "tier0_pmus_kalshi_exit_mm") and res.order_id and oreq.time_in_force == "gtc":
+                                md = sig.metadata or {}
+                                self.resting_pmus_quotes[res.order_id] = {
+                                    "instrument_id": oreq.instrument_id,
+                                    "side": oreq.side,
+                                    "limit_price": float(oreq.limit_price),
+                                    "tag": sig.pillar,
+                                    "k_anchor": str(md.get("k_anchor") or ""),
+                                    "created_mono": now_mono,
+                                }
                             if sig.pillar == "tier0_range_triangle_lock" and filled_leg and filled_leg > 0:
                                 # Optimistically update locked A1/A2 leg inventory AND locked_range_qty so we NEVER over-lock!
                                 delta_q = filled_leg if oreq.side == "buy_yes" else -filled_leg
@@ -3243,7 +3557,11 @@ class FastDualWSSniper:
                                 )
                         else:
                             self.orders_rejected += 1
-                            if res.status in ("http_400", "http_404", "http_422"):
+                            err_s = str(res.error or "").lower()
+                            if "insufficient_balance" in err_s or "insufficient" in err_s:
+                                self.error_cooldown_until[(oreq.venue, oreq.instrument_id)] = now_mono + 120.0
+                                self.error_cooldown_until[key] = now_mono + 120.0
+                            elif res.status in ("http_400", "http_404", "http_422"):
                                 self.error_cooldown_until[(oreq.venue, oreq.instrument_id)] = now_mono + 90.0
                         ev_rec = {
                             "ts": datetime.now(timezone.utc).strftime("%H:%M:%SZ"),
@@ -3373,6 +3691,7 @@ class FastDualWSSniper:
                     async with self.exec_lock:
                         await asyncio.to_thread(self.router.cancel_all_open_orders, dry_run=False)
                         self.resting_range_quotes.clear()
+                        self.resting_pmus_quotes.clear()
                     self.open_orders = {VenueKind.PMUS: [], VenueKind.KALSHI: []}
                 except Exception as exc:
                     print(f"[bg_sync] cancel error: {exc}", flush=True)
