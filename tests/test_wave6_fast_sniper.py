@@ -606,3 +606,19 @@ def test_wave9_range_inventory_auto_hedge_exit_mm_and_stale_quote_shield() -> No
     matched = _find_range_above_pair(x_rng, [x_wrong, x_a1, x_a2])
     assert matched is not None and matched[0].instrument_id == "KXXRPD-T0.8799" and matched[1].instrument_id == "KXXRPD-T0.8999"
 
+    # 7. Wave 9B regression fixes: Kalshi GTC post_only payload MUST emit reduce_only=False, AND locked_range_qty prevents 2x over-locking!
+    from semarb.live.executors import _build_kalshi_payload
+
+    payload_gtc = _build_kalshi_payload(h3[0].orders[0], "cid-test")
+    assert payload_gtc["post_only"] is True and payload_gtc["time_in_force"] == "good_till_canceled" and payload_gtc["reduce_only"] is False
+    h1_prev = evaluate_range_inventory_hedges(
+        contracts=[a1, a2, r_eth],
+        position_details={(VenueKind.KALSHI, "KXETH-B1522"): pos_long},
+        positions={(VenueKind.KALSHI, "KXETH-B1522"): Fraction(7), (VenueKind.KALSHI, "KXETHD-T1524.99"): Fraction(-2)},
+        kalshi_shard_cash={2: Fraction(80)},
+        now_ms=now_ms,
+        locked_range_qty={"KXETH-B1522": 7},
+    )
+    assert h1_prev == []
+
+

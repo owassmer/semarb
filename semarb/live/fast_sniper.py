@@ -719,6 +719,7 @@ def evaluate_range_inventory_hedges(
     kalshi_shard_cash: dict[int, Fraction],
     now_ms: int,
     active_range_quote_sides: set[tuple[str, str]] | None = None,
+    locked_range_qty: dict[str, int] | None = None,
 ) -> list[FastSignal]:
     """Wave 9 Tier-0 Auto-Hedger & Replication-Backed Profit Harvester for Filled Kalshi Range Inventory!
 
@@ -784,12 +785,13 @@ def evaluate_range_inventory_hedges(
         is_long_range = pos.net_qty > 0
         pos_a1 = float(positions.get((VenueKind.KALSHI, a1.instrument_id), Fraction(0)))
         pos_a2 = float(positions.get((VenueKind.KALSHI, a2.instrument_id), Fraction(0)))
+        prev_locked = int((locked_range_qty or {}).get(r.instrument_id, 0))
         if is_long_range:
             # Long Range (+Q) is locked by (-Q on A1, +Q on A2)
-            already_locked = max(0, int(min(abs_qty, max(0.0, -pos_a1), max(0.0, pos_a2))))
+            already_locked = max(prev_locked, int(min(abs_qty, max(0.0, -pos_a1), max(0.0, pos_a2))))
         else:
             # Short Range (-Q) is locked by (+Q on A1, -Q on A2)
-            already_locked = max(0, int(min(abs_qty, max(0.0, pos_a1), max(0.0, -pos_a2))))
+            already_locked = max(prev_locked, int(min(abs_qty, max(0.0, pos_a1), max(0.0, -pos_a2))))
         unhedged_qty = abs_qty - already_locked
         if unhedged_qty < 1:
             continue
@@ -1692,6 +1694,8 @@ class FastDualWSSniper:
         self.correlated_impulse_until: dict[str, float] = {}
         # Wave 9 Sub-Second Resting Range Quote Ledger (for adverse-selection shield & anti-stacking!)
         self.resting_range_quotes: dict[str, dict[str, Any]] = {}
+        # Wave 9B Exact Per-Range Locked Quantity Ledger (prevents 2x over-locking when A1/A2 starts opposite!)
+        self.locked_range_qty: dict[str, int] = {}
         self.ws_ticks_cfb = 0
         self.ws_frames_pmus = 0
         self.ws_frames_kalshi = 0
@@ -2256,6 +2260,11 @@ class FastDualWSSniper:
                 for q in self.resting_range_quotes.values()
             }
 
+            # Prune locked_range_qty for closed Range positions
+            for rtkr in list(self.locked_range_qty):
+                if abs(float(self.positions.get((VenueKind.KALSHI, rtkr), Fraction(0)))) < 1.0:
+                    self.locked_range_qty.pop(rtkr, None)
+
             # Tier-0A: Wave 9 Range Inventory Auto-Hedger (Risk-Free Triangle Lock + Profit IOC + 0%-Fee Exit MM!)
             range_hedge_sigs = evaluate_range_inventory_hedges(
                 contracts=list(self.contracts.values()),
@@ -2264,6 +2273,7 @@ class FastDualWSSniper:
                 kalshi_shard_cash=self.router.kalshi_shard_balances,
                 now_ms=now_ms,
                 active_range_quote_sides=active_range_sides,
+                locked_range_qty=self.locked_range_qty,
             )
             # Tier-0B: Dynamic Alpha Exits on Above/Binary positions (Edge-Flip +EV, Kelly Gamma-Harvest, 95c+ Early Recycle!)
             exit_sigs = evaluate_dynamic_exits(
@@ -2412,10 +2422,14 @@ class FastDualWSSniper:
                                     "created_mono": now_mono,
                                 }
                             if sig.pillar == "tier0_range_triangle_lock" and filled_leg and filled_leg > 0:
-                                # Optimistically update locked A1/A2 leg inventory so `already_locked` updates immediately!
+                                # Optimistically update locked A1/A2 leg inventory AND locked_range_qty so we NEVER over-lock!
                                 delta_q = filled_leg if oreq.side == "buy_yes" else -filled_leg
                                 pk = (oreq.venue, oreq.instrument_id)
                                 self.positions[pk] = self.positions.get(pk, Fraction(0)) + delta_q
+                                if leg_idx == 0:
+                                    rtkr = str((sig.metadata or {}).get("range_ticker") or "")
+                                    if rtkr:
+                                        self.locked_range_qty[rtkr] = self.locked_range_qty.get(rtkr, 0) + int(filled_leg)
                             elif sig.tier == 0 and oreq.time_in_force == "ioc":
                                 # Optimistically reduce tracked position immediately until next 10s sync!
                                 self.position_details.pop((oreq.venue, oreq.instrument_id), None)

@@ -233,7 +233,8 @@ def _build_kalshi_payload(req: LiveOrderRequest, cid: str) -> dict[str, Any]:
         "self_trade_prevention_type": "taker_at_cross",
         "post_only": bool(req.post_only),
         "cancel_order_on_pause": True,
-        "reduce_only": bool(req.reduce_only),
+        # Kalshi V2 API strictly enforces: "reduce_only can only be used with IoC orders"
+        "reduce_only": bool(req.reduce_only and req.time_in_force == "ioc"),
         "subaccount": 0,
         "exchange_index": int(req.exchange_index),
     }
