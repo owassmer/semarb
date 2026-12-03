@@ -144,8 +144,9 @@ def _convex_moonshot_candidates(
                 tif = "gtc"
                 post_only = True
             else:
-                entry_px = raw_ask
-                eval_cost = fee_ask
+                # 1c IOC marketable-limit tolerance on fast PMUS 5m/15m books ONLY if edge still passes strict bar!
+                entry_px = min(Fraction(42, 100), raw_ask + Fraction(1, 100))
+                eval_cost = fee_ask + 0.01
                 tif = "ioc"
                 post_only = False
 
@@ -214,9 +215,10 @@ def _convex_moonshot_candidates(
                 tif = "gtc"
                 post_only = True
             else:
-                entry_yes_px = raw_bid
-                raw_no_cost = Fraction(1) - raw_bid
-                eval_no_cost = 1.0 - fee_bid
+                # 1c IOC marketable-limit tolerance on fast PMUS 5m/15m books ONLY if edge still passes strict bar!
+                entry_yes_px = max(Fraction(58, 100), raw_bid - Fraction(1, 100))
+                raw_no_cost = Fraction(1) - entry_yes_px
+                eval_no_cost = (1.0 - fee_bid) + 0.01
                 tif = "ioc"
                 post_only = False
 

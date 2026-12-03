@@ -562,7 +562,7 @@ def evaluate_unified_opportunities(
                     capital_required_usd=cap_req,
                     velocity_score=vel,
                     orders=tuple(mm_orders),
-                    metadata={"model_fair": round(p_mod, 4), "spread_cents": round(float(sp) * 100, 2)},
+                    metadata={"event_id": b.event_id, "model_fair": round(p_mod, 4), "spread_cents": round(float(sp) * 100, 2)},
                 )
             )
 
