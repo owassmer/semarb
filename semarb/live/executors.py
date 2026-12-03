@@ -65,6 +65,20 @@ class LiveOrderRequest:
     client_order_id: str = ""
     strategy_tag: str = "unified"
     exchange_index: int = 0
+    reduce_only: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class PositionDetail:
+    """Rich live open-position record with exact average entry cost for Kelly & Edge-Flip exits."""
+
+    venue: VenueKind
+    instrument_id: str
+    event_id: str
+    net_qty: Fraction  # >0 = long YES, <0 = short YES (= long NO)
+    avg_entry_price: Fraction  # average cost per contract of the HELD side (YES if >0, NO if <0)
+    m2m_value_usd: Fraction
+    exchange_index: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,14 +140,17 @@ class LiveRiskController:
         if req.venue is VenueKind.PM_INTL_SIGNAL:
             self.pm_intl_blocked_count += 1
             raise PermissionError("HARD BLOCK: PM_INTL_SIGNAL is strictly non-executable (US-restricted)")
+        if req.quantity <= 0 or req.limit_price <= 0:
+            return False, "invalid_qty_or_price"
+        # Risk-reducing / profit-taking exits (`reduce_only=True`) are NEVER blocked by entry caps or floor!
+        if req.reduce_only:
+            return True, None
         if self.kill_switch_tripped:
             return False, f"kill_switch_active:{self.kill_reason}"
         if self.total_current_equity <= self.hard_equity_floor:
             self.kill_switch_tripped = True
             self.kill_reason = "equity_floor_reached"
             return False, self.kill_reason
-        if req.quantity <= 0 or req.limit_price <= 0:
-            return False, "invalid_qty_or_price"
         notional = as_fraction(estimated_notional_usd)
         if notional < self.min_order_notional_usd:
             return False, f"below_min_notional:{float(notional):.2f}"
@@ -216,7 +233,7 @@ def _build_kalshi_payload(req: LiveOrderRequest, cid: str) -> dict[str, Any]:
         "self_trade_prevention_type": "taker_at_cross",
         "post_only": bool(req.post_only),
         "cancel_order_on_pause": True,
-        "reduce_only": False,
+        "reduce_only": bool(req.reduce_only),
         "subaccount": 0,
         "exchange_index": int(req.exchange_index),
     }
@@ -630,6 +647,65 @@ class UnifiedExecutionRouter:
             except Exception:
                 pass
         return pos
+
+    def fetch_position_details(self) -> dict[tuple[VenueKind, str], PositionDetail]:
+        """Read-only detailed live positions (qty, exact avg cost, M2M, exchange_index) across PMUS & Kalshi."""
+        out: dict[tuple[VenueKind, str], PositionDetail] = {}
+        if self.creds.pmus is not None:
+            try:
+                p = "/v1/portfolio/positions"
+                r = self.http.get(f"{PMUS_API}{p}", headers={**self.creds.pmus.sign_headers("GET", p), "User-Agent": USER_AGENT})
+                if r.status_code == 200:
+                    raw = r.json().get("positions") or {}
+                    if isinstance(raw, dict):
+                        for slug, entry in raw.items():
+                            if not isinstance(entry, dict) or entry.get("expired"):
+                                continue
+                            np_val = _frac(entry.get("netPosition") or entry.get("quantity") or entry.get("qty")) or Fraction(0)
+                            if np_val == 0:
+                                continue
+                            cost_tot = _frac(entry.get("cost")) or Fraction(0)
+                            avg_px = _frac(entry.get("avgPx")) or (cost_tot / abs(np_val) if cost_tot > 0 else Fraction(5, 10))
+                            m2m = _frac(entry.get("cashValue")) or cost_tot
+                            ev_slug = str((entry.get("marketMetadata") or {}).get("eventSlug") or slug)
+                            out[(VenueKind.PMUS, str(slug))] = PositionDetail(
+                                venue=VenueKind.PMUS,
+                                instrument_id=str(slug),
+                                event_id=ev_slug,
+                                net_qty=np_val,
+                                avg_entry_price=max(Fraction(1, 100), min(Fraction(99, 100), avg_px)),
+                                m2m_value_usd=m2m,
+                                exchange_index=0,
+                            )
+            except Exception:
+                pass
+        if self.creds.kalshi is not None:
+            try:
+                p = "/trade-api/v2/portfolio/positions"
+                r = self.http.get(f"{KALSHI_BASE}{p}", headers={**self.creds.kalshi.sign_headers("GET", p), "User-Agent": USER_AGENT})
+                if r.status_code == 200:
+                    for entry in r.json().get("market_positions") or []:
+                        tkr = str(entry.get("ticker") or "")
+                        cnt = _frac(entry.get("position_fp"))
+                        if cnt is None:
+                            cnt = _frac(entry.get("position")) or Fraction(0)
+                        if not tkr or cnt == 0:
+                            continue
+                        exp_usd = _frac(entry.get("market_exposure_dollars")) or Fraction(0)
+                        avg_px = (exp_usd / abs(cnt)) if exp_usd > 0 else Fraction(5, 10)
+                        ev_tkr = tkr.rsplit("-", 1)[0] if "-" in tkr else tkr
+                        out[(VenueKind.KALSHI, tkr)] = PositionDetail(
+                            venue=VenueKind.KALSHI,
+                            instrument_id=tkr,
+                            event_id=ev_tkr,
+                            net_qty=cnt,
+                            avg_entry_price=max(Fraction(1, 100), min(Fraction(99, 100), avg_px)),
+                            m2m_value_usd=exp_usd,
+                            exchange_index=int(entry.get("exchange_index") or 2),
+                        )
+            except Exception:
+                pass
+        return out
 
     def fetch_event_exposures(self) -> dict[tuple[VenueKind, str], Fraction]:
         """Read-only per-event dollar exposure across PMUS and Kalshi to prevent strike-stacking concentration."""

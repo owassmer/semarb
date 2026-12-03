@@ -180,3 +180,119 @@ def test_evaluate_fast_signals_60s_twap_and_stale_spot_guard() -> None:
         now_mono=100.2,
     )
     assert sigs_stale == []
+
+
+def test_dynamic_alpha_exits_edge_flip_kelly_harvest_and_recycle() -> None:
+    """Verify all 3 Tier-0 dynamic alpha exits + reduce_only risk bypass."""
+    from semarb.live.executors import LiveRiskController, PositionDetail, _build_kalshi_payload
+    from semarb.live.fast_sniper import evaluate_dynamic_exits
+
+    now_ms = 1_700_000_000_000
+    exp_ms = now_ms + 600_000  # 10 min left
+
+    # 1. Edge-Flip +EV Exit: Held SHORT YES (-50 NO @ 0.12); YES ask dropped to 0.40 (NO bid 0.60) while NO fair is ~0.48!
+    c_sol = TrackedContract(
+        venue=VenueKind.KALSHI,
+        instrument_id="KXSOLD-T64.50",
+        event_id="KXSOLD-EV",
+        asset="SOL",
+        horizon_tag="1h",
+        strike=64.50,
+        expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100),
+        exchange_index=2,
+        book=_snap(VenueKind.KALSHI, "KXSOLD-T64.50", "KXSOLD-EV", bid=0.38, ask=0.40, ask_qty=80, exchange_index=2),
+    )
+    pos_sol = PositionDetail(
+        venue=VenueKind.KALSHI,
+        instrument_id="KXSOLD-T64.50",
+        event_id="KXSOLD-EV",
+        net_qty=Fraction(-50),
+        avg_entry_price=Fraction(12, 100),
+        m2m_value_usd=Fraction(30),
+        exchange_index=2,
+    )
+    ex1 = evaluate_dynamic_exits(
+        contracts=[c_sol],
+        position_details={(VenueKind.KALSHI, "KXSOLD-T64.50"): pos_sol},
+        live_spots={"SOL": 64.55},  # Slightly ABOVE 64.50 -> NO fair ~0.45 vs NO proceeds ~0.58 -> massive +EV exit!
+        live_vols={"SOL": 1.30},
+        twap_1s_buffers={},
+        venue_equity={VenueKind.KALSHI: Fraction(100)},
+        now_ms=now_ms,
+    )
+    assert len(ex1) == 1
+    assert ex1[0].pillar == "exit_edge_flip" and ex1[0].tier == 0
+    assert ex1[0].orders[0].side == "buy_yes"
+    assert ex1[0].orders[0].reduce_only is True
+    assert ex1[0].orders[0].quantity == Fraction(50)
+    # Verify Kalshi V2 payload sets reduce_only=True & exchange_index=2 AND bypasses entry size cap!
+    k_pl = _build_kalshi_payload(ex1[0].orders[0], "cid-exit")
+    assert k_pl["reduce_only"] is True and k_pl["exchange_index"] == 2
+    risk = LiveRiskController({VenueKind.KALSHI: Fraction(100)}, max_single_trade_fraction=Fraction(10, 100))
+    ok, reason = risk.check_pre_trade(ex1[0].orders[0], estimated_notional_usd=Fraction(30))
+    assert ok is True and reason is None
+
+    # 2. Early Cash Recycle (>= 94c with 10 min left -> 100% close to free cash!)
+    c_btc = TrackedContract(
+        venue=VenueKind.PMUS,
+        instrument_id="cpc-btc-updown-1h-test",
+        event_id="btc-1h",
+        asset="BTC",
+        horizon_tag="1h",
+        strike=53_000.0,
+        expiry_ms=exp_ms,
+        fee_coeff=Fraction(95, 1000),
+        book=_snap(VenueKind.PMUS, "cpc-btc-updown-1h-test", "btc-1h", bid=0.97, ask=0.99, bid_qty=40),
+    )
+    pos_btc = PositionDetail(
+        venue=VenueKind.PMUS,
+        instrument_id="cpc-btc-updown-1h-test",
+        event_id="btc-1h",
+        net_qty=Fraction(20),
+        avg_entry_price=Fraction(40, 100),
+        m2m_value_usd=Fraction(19),
+    )
+    ex2 = evaluate_dynamic_exits(
+        contracts=[c_btc],
+        position_details={(VenueKind.PMUS, "cpc-btc-updown-1h-test"): pos_btc},
+        live_spots={"BTC": 54_200.0},
+        live_vols={"BTC": 1.30},
+        twap_1s_buffers={},
+        venue_equity={VenueKind.PMUS: Fraction(130)},
+        now_ms=now_ms,
+    )
+    assert len(ex2) == 1 and ex2[0].pillar == "exit_early_recycle" and ex2[0].orders[0].side == "sell_yes"
+
+    # 3. Kelly Gamma Harvest: Held -100 NO @ 0.12, spiked to 0.42 (3.5x entry, $42 M2M = 42% of equity -> over-Kelly!), fair ~0.43 -> trims excess!
+    c_kel = TrackedContract(
+        venue=VenueKind.KALSHI,
+        instrument_id="KXSOLD-T64.40",
+        event_id="KXSOLD-EV",
+        asset="SOL",
+        horizon_tag="1h",
+        strike=64.40,
+        expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100),
+        exchange_index=2,
+        book=_snap(VenueKind.KALSHI, "KXSOLD-T64.40", "KXSOLD-EV", bid=0.54, ask=0.56, ask_qty=100, exchange_index=2),
+    )
+    pos_kel = PositionDetail(
+        venue=VenueKind.KALSHI,
+        instrument_id="KXSOLD-T64.40",
+        event_id="KXSOLD-EV",
+        net_qty=Fraction(-100),
+        avg_entry_price=Fraction(12, 100),
+        m2m_value_usd=Fraction(42),
+        exchange_index=2,
+    )
+    ex3 = evaluate_dynamic_exits(
+        contracts=[c_kel],
+        position_details={(VenueKind.KALSHI, "KXSOLD-T64.40"): pos_kel},
+        live_spots={"SOL": 64.48},
+        live_vols={"SOL": 1.30},
+        twap_1s_buffers={},
+        venue_equity={VenueKind.KALSHI: Fraction(100)},
+        now_ms=now_ms,
+    )
+    assert len(ex3) == 1 and ex3[0].pillar == "exit_kelly_harvest" and ex3[0].orders[0].quantity >= Fraction(50)

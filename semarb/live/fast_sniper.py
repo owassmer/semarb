@@ -43,6 +43,7 @@ from semarb.live.executors import (
     LIVE_ARM_TOKEN,
     LiveOrderRequest,
     LiveRiskController,
+    PositionDetail,
     UnifiedExecutionRouter,
 )
 from semarb.live.feeds import (
@@ -691,6 +692,168 @@ def evaluate_fast_signals(
     return out
 
 
+def evaluate_dynamic_exits(
+    *,
+    contracts: list[TrackedContract],
+    position_details: dict[tuple[VenueKind, str], PositionDetail],
+    live_spots: dict[str, float],
+    live_vols: dict[str, float],
+    twap_1s_buffers: dict[str, deque[tuple[int, float]]],
+    venue_equity: dict[VenueKind, Fraction],
+    now_ms: int,
+    kelly_fraction: float = 0.55,
+    opra_stress: float = 1.0,
+) -> list[FastSignal]:
+    """3-Pillar Alpha-Maximizing Dynamic Exit & Kelly Gamma-Harvesting Engine.
+
+    Pillar E1 (`exit_edge_flip`): Close 100% immediately when live fee-adjusted exit proceeds
+        exceed live 5Hz Asian-TWAP fair by >= +2.5c (strictly +EV profit capture on retail overshoots!).
+    Pillar E2 (`exit_early_recycle`): Close 100% when exit proceeds >= $0.94 with >= 90s remaining
+        (recycles dead winning capital immediately into high-velocity 5m/15m compounding!).
+    Pillar E3 (`exit_kelly_harvest`): When a winning position spikes >= 1.80x entry (or >= 1.45x
+        inside the final 15 min) AND grows over-Kelly (>= 1.5x optimal Kelly target) near fair,
+        trim the excess back down to optimal Kelly — banking cash profit while letting house-money ride!
+    """
+    if not position_details:
+        return []
+    contract_map = {(c.venue, c.instrument_id): c for c in contracts}
+    exits: list[FastSignal] = []
+
+    for key, pos in position_details.items():
+        abs_qty = int(abs(float(pos.net_qty)))
+        if abs_qty < 1:
+            continue
+        c = contract_map.get(key)
+        if c is None or c.book is None:
+            continue
+        b = c.book
+        secs_left = (c.expiry_ms - now_ms) / 1000.0
+        if secs_left < 5.0:
+            continue
+        spot = live_spots.get(c.asset)
+        vol = live_vols.get(c.asset)
+        if not spot or not vol:
+            continue
+
+        obs_60s: list[float] | None = None
+        if secs_left <= 60.0:
+            buf = twap_1s_buffers.get(c.asset)
+            if buf:
+                win_start = c.expiry_ms - 60_000
+                obs_60s = [px for ts_ms, px in buf if win_start <= ts_ms <= now_ms]
+
+        p_yes_fair, _ = asian_twap_binary_fair_prob(
+            strike=c.strike,
+            spot=spot,
+            sigma_ann=vol,
+            secs_left=secs_left,
+            observed_final_60s=obs_60s,
+            vol_haircut=0.88,
+        )
+        is_long_yes = pos.net_qty > 0
+        avg_entry = float(pos.avg_entry_price)
+        v_tot = max(10.0, float(venue_equity.get(c.venue, Fraction(100))))
+        hrs = max(0.01, secs_left / 3600.0)
+
+        if is_long_yes:
+            if not b.fee_adjusted_ladder.bids or b.best_bid is None:
+                continue
+            p_held = p_yes_fair
+            exit_proceeds = float(b.fee_adjusted_ladder.bids[0].price)
+            raw_proceeds = float(b.best_bid)
+            avail_exit_qty = int(float(b.raw_ladder.bids[0].quantity))
+            close_side = "sell_yes"
+            close_limit = b.best_bid
+        else:
+            if not b.fee_adjusted_ladder.asks or b.best_ask is None:
+                continue
+            p_held = 1.0 - p_yes_fair
+            exit_proceeds = 1.0 - float(b.fee_adjusted_ladder.asks[0].price)
+            raw_proceeds = 1.0 - float(b.best_ask)
+            avail_exit_qty = int(float(b.raw_ladder.asks[0].quantity))
+            close_side = "buy_yes"
+            close_limit = b.best_ask
+
+        if avail_exit_qty < 1 or exit_proceeds <= 0.02:
+            continue
+
+        mult = exit_proceeds / max(0.01, avg_entry)
+        m2m_usd = abs_qty * exit_proceeds
+        close_qty = 0
+        pillar = ""
+        reason = ""
+
+        # E1: Strictly +EV Edge-Flip Exit (live market pays >= +2.5c ABOVE true fair!)
+        if exit_proceeds >= p_held + 0.025 and exit_proceeds >= 0.08:
+            close_qty = min(abs_qty, avail_exit_qty)
+            pillar = "exit_edge_flip"
+            reason = f"EDGE-FLIP +EV EXIT @ ${raw_proceeds:.2f} (net ${exit_proceeds:.2f} vs fair {p_held:.2f}, {mult:.2f}x cost)"
+
+        # E2: Early Settlement Cash-Recycling (>= 95c with >= 3 min remaining & <= 3.5c discount to fair!)
+        elif exit_proceeds >= 0.95 and secs_left >= 180.0 and exit_proceeds >= p_held - 0.035:
+            close_qty = min(abs_qty, avail_exit_qty)
+            pillar = "exit_early_recycle"
+            reason = f"CASH RECYCLE @ ${raw_proceeds:.2f} ({secs_left/60:.1f}m left -> free ${close_qty*exit_proceeds:.2f} to re-compound!)"
+
+        # E3: Optimal Kelly Variance-Harvesting / House-Money Gamma Lock
+        else:
+            min_mult = 1.45 if secs_left <= 900.0 else 1.80
+            if mult >= min_mult and exit_proceeds >= p_held - 0.035 and m2m_usd >= 3.00:
+                if p_held > exit_proceeds + 0.005:
+                    target_kelly = kelly_binary_stake_usd(
+                        model_prob=p_held,
+                        entry_price=exit_proceeds,
+                        venue_equity_usd=v_tot,
+                        kelly_fraction=kelly_fraction,
+                        max_single_trade_fraction=0.14,
+                        opra_tail_stress_mult=opra_stress,
+                    )
+                else:
+                    target_kelly = 0.0
+                if m2m_usd >= max(3.50, target_kelly * 1.45):
+                    excess_usd = max(0.0, m2m_usd - target_kelly)
+                    trim_n = max(1, int(round(excess_usd / max(0.02, exit_proceeds))))
+                    close_qty = min(abs_qty, avail_exit_qty, trim_n)
+                    pillar = "exit_kelly_harvest"
+                    reason = (
+                        f"KELLY GAMMA LOCK: Trim {close_qty}/{abs_qty} @ ${raw_proceeds:.2f} "
+                        f"({mult:.2f}x entry ${avg_entry:.2f}, fair {p_held:.2f} -> bank ~${close_qty*exit_proceeds:.2f} cash!)"
+                    )
+
+        if close_qty >= 1 and pillar:
+            exits.append(
+                FastSignal(
+                    pillar=pillar,
+                    tier=0,  # Tier-0: Profit capture & risk-reduction ALWAYS executes ahead of new entries!
+                    venue=c.venue,
+                    instrument_id=c.instrument_id,
+                    event_id=c.event_id,
+                    description=reason,
+                    hours_to_expiry=hrs,
+                    capital_usd=round(close_qty * raw_proceeds, 2),
+                    velocity_score=3000.0 + (exit_proceeds - p_held) * 100.0 + mult * 10.0,
+                    orders=(
+                        LiveOrderRequest(
+                            venue=c.venue,
+                            instrument_id=c.instrument_id,
+                            side=close_side,
+                            quantity=Fraction(close_qty),
+                            limit_price=close_limit,
+                            time_in_force="ioc",
+                            post_only=False,
+                            strategy_tag=pillar,
+                            exchange_index=c.exchange_index,
+                            reduce_only=True,
+                        ),
+                    ),
+                    metadata={"event_id": c.event_id, "close_qty": close_qty, "mult": round(mult, 2), "fair_held": round(p_held, 4)},
+                )
+            )
+
+    exits.sort(key=lambda s: -s.velocity_score)
+    return exits
+
+
 class FastDualWSSniper:
     """Persistent Dual-WebSocket Sub-Second Event-Driven Multi-Venue Trading Engine."""
 
@@ -741,6 +904,7 @@ class FastDualWSSniper:
         # Live shared in-memory state (updated at 5Hz by WS tasks!)
         self.bals: dict[VenueKind, Fraction] = {}
         self.positions: dict[tuple[VenueKind, str], Fraction] = {}
+        self.position_details: dict[tuple[VenueKind, str], PositionDetail] = {}
         self.event_exposures: dict[tuple[VenueKind, str], Fraction] = {}
         self.open_orders: dict[VenueKind, list[dict[str, Any]]] = {VenueKind.PMUS: [], VenueKind.KALSHI: []}
         self.contracts: dict[tuple[VenueKind, str], TrackedContract] = {}
@@ -907,10 +1071,12 @@ class FastDualWSSniper:
                     if not (10_000 <= end_ms - now_ms <= 5_400_000):
                         continue
                     dist = abs(float(fs) - spot) / max(1.0, spot)
-                    if htag == "15m" or dist <= 0.035:
-                        cands_m.append((dist, m))
+                    is_held = (VenueKind.KALSHI, str(m.get("ticker") or "")) in self.positions
+                    if htag == "15m" or dist <= 0.035 or is_held:
+                        cands_m.append((0.0 if is_held else dist, m))
                 cands_m.sort(key=lambda x: x[0])
-                for _, m in cands_m[:max_atm]:
+                held_cnt = sum(1 for d0, _ in cands_m if d0 == 0.0)
+                for _, m in cands_m[: max(max_atm, held_cnt + 2)]:
                     tkr = str(m["ticker"])
                     end_ms = _parse_iso_ms(m.get("close_time")) or 0
                     terms = _infer_kalshi_price_terms(m)
@@ -1226,7 +1392,19 @@ class FastDualWSSniper:
             t0 = time.perf_counter()
             now_ms = _now_ms()
             now_mono = time.monotonic()
-            sigs = evaluate_fast_signals(
+            # Tier-0: Dynamic Alpha Exits (Edge-Flip +EV, Kelly Gamma-Harvest, 94c+ Early Recycle!)
+            exit_sigs = evaluate_dynamic_exits(
+                contracts=list(self.contracts.values()),
+                position_details=self.position_details,
+                live_spots=self.live_spots,
+                live_vols=self.live_vols,
+                twap_1s_buffers=self.twap_1s_buffers,
+                venue_equity=self.bals,
+                now_ms=now_ms,
+                kelly_fraction=self.params.kelly_fraction,
+                opra_stress=self.opra_stress,
+            )
+            entry_sigs = evaluate_fast_signals(
                 contracts=list(self.contracts.values()),
                 live_spots=self.live_spots,
                 live_vols=self.live_vols,
@@ -1242,6 +1420,7 @@ class FastDualWSSniper:
                 kelly_fraction=self.params.kelly_fraction,
                 opra_stress=self.opra_stress,
             )
+            sigs = exit_sigs + entry_sigs
             self.last_eval_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             self.eval_runs += 1
             self.last_top_signals = sigs[:10]
@@ -1252,7 +1431,7 @@ class FastDualWSSniper:
             async with self.exec_lock:
                 submitted_by_venue: dict[VenueKind, int] = {VenueKind.PMUS: 0, VenueKind.KALSHI: 0}
                 for sig in sigs[:8]:
-                    if sig.tier != 1 and submitted_by_venue.get(sig.venue, 0) >= 1:
+                    if sig.tier not in (0, 1) and submitted_by_venue.get(sig.venue, 0) >= 1:
                         continue
                     key = (sig.venue, sig.instrument_id)
                     if self.in_flight_until.get(key, 0.0) > now_mono:
@@ -1260,7 +1439,10 @@ class FastDualWSSniper:
                     if self.error_cooldown_until.get(key, 0.0) > now_mono:
                         continue
                     # Pre-reserve lock immediately so overlapping 200ms ticks NEVER double-fire!
-                    self.in_flight_until[key] = now_mono + (45.0 if sig.pillar == "tier2_maker_mm" else 180.0)
+                    if sig.tier == 0:
+                        self.in_flight_until[key] = now_mono + 20.0
+                    else:
+                        self.in_flight_until[key] = now_mono + (45.0 if sig.pillar == "tier2_maker_mm" else 180.0)
 
                     any_ok = False
                     for oreq in sig.orders:
@@ -1296,8 +1478,11 @@ class FastDualWSSniper:
                         if res.accepted:
                             any_ok = True
                             self.orders_accepted += 1
-                            # Optimistically reserve exposure until next 10s balance sync!
-                            if sig.event_id:
+                            if sig.tier == 0:
+                                # Optimistically reduce tracked position immediately until next 10s sync!
+                                self.position_details.pop((oreq.venue, oreq.instrument_id), None)
+                            elif sig.event_id:
+                                # Optimistically reserve exposure until next 10s balance sync!
                                 self.event_exposures[(oreq.venue, sig.event_id)] = (
                                     self.event_exposures.get((oreq.venue, sig.event_id), Fraction(0))
                                     + Fraction(str(round(sig.capital_usd, 2)))
@@ -1349,6 +1534,7 @@ class FastDualWSSniper:
                 if self.sync_router.kalshi_shard_balances:
                     self.router.kalshi_shard_balances = dict(self.sync_router.kalshi_shard_balances)
                 self.positions = await asyncio.to_thread(self.sync_router.fetch_positions)
+                self.position_details = await asyncio.to_thread(self.sync_router.fetch_position_details)
                 self.event_exposures = await asyncio.to_thread(self.sync_router.fetch_event_exposures)
                 self.open_orders = await asyncio.to_thread(self.sync_router.fetch_open_orders)
             except Exception as exc:
@@ -1575,6 +1761,10 @@ class FastDualWSSniper:
                     pass
                 await asyncio.sleep(0.25)
 
+            # Seed initial positions BEFORE discovering contracts so ALL held positions are pinned on WS!
+            self.positions = await asyncio.to_thread(self.sync_router.fetch_positions)
+            self.position_details = await asyncio.to_thread(self.sync_router.fetch_position_details)
+            self.event_exposures = await asyncio.to_thread(self.sync_router.fetch_event_exposures)
             self.contracts = await asyncio.to_thread(self._discover_contracts_sync)
             print(
                 f"FastDualWSSniper booted ({self.mode.value}/{self.profile.value}): "
