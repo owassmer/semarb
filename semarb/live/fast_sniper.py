@@ -503,66 +503,16 @@ def _parse_filled_qty_strict(
     body: dict[str, Any] | None,
     requested_qty: Fraction,
 ) -> tuple[Fraction | None, bool]:
-    """Wave 29/31B-hotfix: Three-state strict filled-quantity parser (`(filled_qty_or_None, is_terminal)`).
+    """Exact three-state filled-quantity parser delegating to `execution_state.parse_exchange_order_state`.
 
-    Strictly separates **confirmed zero (`(Fraction(0), True)`)** from **unknown / ack-only (`(None, False)`)**!
-    Prevents BOTH failure modes:
-      - Leg 1 unknown -> NEVER fires Leg 2 on an unconfirmed Leg-1 ack.
-      - Leg 2 unknown -> NEVER unwinds a completed hedge via residual recovery!
+    Strictly uses exact enum matching (NEVER substring matching, so `ORDER_STATE_PARTIALLY_FILLED`
+    with `leavesQuantity > 0` is NEVER mistaken for terminal `FILLED`!) and separates confirmed zero
+    `(Fraction(0), True)` from unknown `(None, False)`.
     """
-    if not isinstance(body, dict):
-        return None, False
-    containers: list[dict[str, Any]] = [body]
-    ord_sub = body.get("order")
-    if isinstance(ord_sub, dict):
-        containers.append(ord_sub)
-    if venue is VenueKind.KALSHI:
-        filled_val: Fraction | None = None
-        is_term = False
-        for obj in containers:
-            st = str(obj.get("status") or "").lower()
-            if st in ("executed", "canceled", "cancelled", "filled"):
-                is_term = True
-            rem_c = _frac(obj.get("remaining_count"))
-            if rem_c is not None and rem_c <= 0:
-                is_term = True
-            if filled_val is None:
-                for k in ("fill_count", "filled_count", "fill_count_fp", "filled_count_fp"):
-                    fc = _frac(obj.get(k))
-                    if fc is not None:
-                        filled_val = max(Fraction(0), min(requested_qty, fc))
-                        break
-            if filled_val is None:
-                init_c = _frac(obj.get("initial_count"))
-                if init_c is not None and rem_c is not None:
-                    filled_val = max(Fraction(0), min(requested_qty, init_c - rem_c))
-        return filled_val, (is_term if filled_val is not None else False)
+    from semarb.live.execution_state import parse_exchange_order_state
 
-    # PMUS (`GET /v1/order/{id}` returns `order.cumQuantity`, `order.leavesQuantity`, `order.state`)
-    filled_val = None
-    is_term = False
-    for obj in containers:
-        st = str(obj.get("state") or obj.get("status") or "").upper()
-        if any(tok in st for tok in ("FILLED", "EXPIRED", "CANCELED", "CANCELLED", "REJECTED")):
-            is_term = True
-        leaves_q = _frac(
-            obj.get("leavesQuantity")
-            if obj.get("leavesQuantity") is not None
-            else (obj.get("leavesQty") if obj.get("leavesQty") is not None else obj.get("remainingQty"))
-        )
-        if leaves_q is not None and leaves_q <= 0:
-            is_term = True
-        if filled_val is None:
-            for k in ("cumQuantity", "filledQty", "filledQuantity", "executedQuantity", "fillQty"):
-                val = _frac(obj.get(k))
-                if val is not None:
-                    filled_val = max(Fraction(0), min(requested_qty, val))
-                    break
-        if filled_val is None:
-            orig_q = _frac(obj.get("quantity") if obj.get("quantity") is not None else obj.get("origQty"))
-            if orig_q is not None and leaves_q is not None:
-                filled_val = max(Fraction(0), min(requested_qty, orig_q - leaves_q))
-    return filled_val, (is_term if filled_val is not None else False)
+    rep = parse_exchange_order_state(venue, body, requested_qty)
+    return rep.filled_qty, rep.confirmed_terminal
 
 
 def _extract_filled_qty(venue: VenueKind, body: dict[str, Any], requested_qty: Fraction) -> Fraction:
