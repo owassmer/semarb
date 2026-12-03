@@ -9,14 +9,21 @@ from pathlib import Path
 
 from semarb.compiler.ir import AtomPred
 from semarb.compiler.live_bridge import (
+    CellStatus,
     FixingKey,
+    JointCellSpec,
     ObservationRule,
     SettlementSpec,
+    classify_two_contract_relation,
     compile_and_certify_portfolio,
+    compile_joint_cell_market,
     compile_kalshi_contract_spec,
     compile_pmus_contract_spec,
     compute_twap_flip_bounds,
     compute_venue_collateral_shadow_price,
+    evaluate_graded_semantic_portfolio,
+    evaluate_joint_cell_voi_bracket,
+    evaluate_settlement_voi_bracket,
 )
 from semarb.core.clash_duality import OrderBookLadder, PriceLevel
 from semarb.dynamic.dated_filtration import VenueKind
@@ -429,3 +436,288 @@ def test_collateral_shadow_price_twap_flip_bounds_and_five_action_pricer() -> No
     by_kind = {a.action: a for a in dec_c.alternatives}
     assert by_kind[ActionKind.CROSS_EXIT_NOW].feasible is False
     assert by_kind[ActionKind.POST_PASSIVE_REDUCE].feasible is False
+
+
+def test_non_binary_boj_four_cell_voi_brackets_and_graded_credal_valuation() -> None:
+    """Real Bank of Japan (`S3|x|boj_hold_k_pm`) 4-cell audit replay + all 7 relations + credal pricing."""
+    k_id = "market:kalshi:KXCBDECISIONJAPAN-26DEC17-HOLD"
+    p_id = "market:polymarket:4713374"
+
+    # Order books:
+    # - safe_books: Buy Kalshi YES @ 0.42 + Sell PM YES @ 0.56 -> +$0.14/ct x 10 = +$1.40 in {TT, TF, FF}
+    # - rev_books:  Sell Kalshi YES @ 0.56 + Buy PM YES @ 0.42 -> +$1.40 in {TT, FF}, -$8.60 in TF!
+    # - eff_books:  0.48 / 0.52 on both -> zero arb even under equivalence!
+    k_low = OrderBookLadder(asks=(PriceLevel(Fraction(42, 100), Fraction(10)),), bids=(PriceLevel(Fraction(40, 100), Fraction(10)),))
+    p_high = OrderBookLadder(asks=(PriceLevel(Fraction(58, 100), Fraction(10)),), bids=(PriceLevel(Fraction(56, 100), Fraction(10)),))
+    eff = OrderBookLadder(asks=(PriceLevel(Fraction(52, 100), Fraction(10)),), bids=(PriceLevel(Fraction(48, 100), Fraction(10)),))
+
+    # 1. Stage 1 (Before reading Dec-24 postponement clause): FT ruled IMPOSSIBLE, TF still UNEXAMINED!
+    boj_partial = JointCellSpec.from_cell_statuses(
+        pair_id="S3|x|boj_hold_k_pm",
+        contract_ids=(k_id, p_id),
+        venues=(VenueKind.KALSHI, VenueKind.PMUS),
+        cell_statuses={
+            "TT": CellStatus.FEASIBLE,
+            "TF": CellStatus.UNEXAMINED,
+            "FT": CellStatus.IMPOSSIBLE,
+            "FF": CellStatus.FEASIBLE,
+        },
+        reasons={"FT": "BoJ holding at Dec 17-18 meeting resolves both contracts YES."},
+    )
+    assert boj_partial.has_unexamined is True
+    assert boj_partial.derived_relation() == "b_implies_a"
+
+    # 1A. Safe `b_implies_a` orientation: ALREADY certified at L = U = +$1.40 without reading TF -> VoI = 0, no inquiry!
+    br_safe = evaluate_joint_cell_voi_bracket(boj_partial, [k_low, p_high])
+    assert br_safe.certified_lower_bound_usd == Fraction(14, 10)
+    assert br_safe.optimistic_upper_bound_usd == Fraction(14, 10)
+    assert br_safe.voi_usd == Fraction(0)
+    assert br_safe.should_inquire is False
+    assert br_safe.inquiry_tickets == ()
+
+    # 1B. Reverse orientation: L = 0 (blocked by unexamined TF), U = +$1.40 -> VoI = +$1.40, emits TF inquiry ticket!
+    br_rev = evaluate_joint_cell_voi_bracket(boj_partial, [p_high, k_low])
+    assert br_rev.certified_lower_bound_usd == Fraction(0)
+    assert br_rev.optimistic_upper_bound_usd == Fraction(14, 10)
+    assert br_rev.voi_usd == Fraction(14, 10)
+    assert br_rev.phantom_loss_if_unverified_usd == Fraction(86, 10)  # -$8.60 in TF if unverified!
+    assert br_rev.distinguishing_cell == "TF"
+    assert br_rev.should_inquire is True
+    assert len(br_rev.inquiry_tickets) == 1
+    assert br_rev.inquiry_tickets[0].phantom_loss_exposure == Fraction(86, 10)
+
+    # 1C. Efficient books: U == 0 -> VoI == 0, ZERO wasted semantic reads!
+    br_eff = evaluate_joint_cell_voi_bracket(boj_partial, [eff, eff])
+    assert br_eff.certified_lower_bound_usd == Fraction(0)
+    assert br_eff.optimistic_upper_bound_usd == Fraction(0)
+    assert br_eff.voi_usd == Fraction(0)
+    assert br_eff.should_inquire is False
+    assert br_eff.inquiry_tickets == ()
+
+    # 2. Stage 2 (Post-audit: Dec-24 Latest Expiration confirms TF = FEASIBLE -> exact `b_implies_a`!)
+    boj_audited = JointCellSpec.from_cell_statuses(
+        pair_id="S3|x|boj_hold_k_pm",
+        contract_ids=(k_id, p_id),
+        venues=(VenueKind.KALSHI, VenueKind.PMUS),
+        cell_statuses={
+            "TT": "feasible",
+            "TF": "feasible",
+            "FT": "impossible",
+            "FF": "feasible",
+        },
+        reasons={
+            "TF": "BoJ postpones Dec 17-18 meeting past Kalshi Dec 24 Latest Expiration to Jan 6 and hikes 25bp.",
+            "FT": "BoJ holding at Dec 17-18 meeting implies Kalshi resolves YES.",
+        },
+    )
+    assert boj_audited.has_unexamined is False
+    assert boj_audited.derived_relation() == "b_implies_a"
+
+    mkt_safe, rep_safe = compile_joint_cell_market(boj_audited, [k_low, p_high])
+    assert rep_safe.has_certified_arb is True
+    assert rep_safe.complete_net_arb_usd == Fraction(14, 10)
+    assert rep_safe.portfolio == (Fraction(10), Fraction(-10))
+
+    # Reverse orientation rejected as 0-1 riskless arb because TF is confirmed FEASIBLE!
+    k_54 = OrderBookLadder(asks=(PriceLevel(Fraction(56, 100), Fraction(10)),), bids=(PriceLevel(Fraction(54, 100), Fraction(10)),))
+    mkt_rev, rep_rev = compile_joint_cell_market(boj_audited, [k_54, k_low])
+    assert rep_rev.has_certified_arb is False
+    assert rep_rev.complete_net_arb_usd == Fraction(0)
+
+    # 3. Stage 3 (Graded Non-Binary Credal Valuation on BoJ `b_implies_a`):
+    #    Sell 10 Kalshi YES @ 0.54 + Buy 10 PM YES @ 0.42 -> $1.20 received; pays +$1.20 in {TT, FF} and -$8.80 in TF!
+    rev_port = (Fraction(-10), Fraction(10))
+
+    # 3A. Vacuous beliefs (None) -> recovers exact worst-case floor (-$8.80 in TF)!
+    val_vac = evaluate_graded_semantic_portfolio(mkt_rev, rep_rev.receipt, rev_port)
+    assert val_vac.is_certified_riskless_arb is False
+    assert val_vac.is_credally_positive_ev is False
+    assert val_vac.ev_lo_usd == Fraction(-88, 10)
+    assert val_vac.ev_hi_usd == Fraction(12, 10)
+    assert val_vac.worst_case_tail_loss_usd == Fraction(88, 10)
+    assert [w.cell_label for w in val_vac.loss_bearing_worlds] == ["TF"]
+
+    # 3B. Tight credal bound P(TF) in [0.01, 0.03] -> strictly positive lower EV = 0.97*1.20 - 0.03*8.80 = +$0.90!
+    val_pos = evaluate_graded_semantic_portfolio(
+        mkt_rev,
+        rep_rev.receipt,
+        rev_port,
+        world_prob_bounds={"TF": (Fraction(1, 100), Fraction(3, 100))},
+    )
+    assert val_pos.is_certified_riskless_arb is False
+    assert val_pos.is_credally_positive_ev is True
+    assert val_pos.ev_lo_usd == Fraction(9, 10)   # Exactly +$0.90!
+    assert val_pos.ev_hi_usd == Fraction(11, 10)  # Exactly +$1.10!
+    assert val_pos.worst_case_tail_loss_usd == Fraction(88, 10)
+    assert val_pos.max_loss_probability_upper == Fraction(3, 100)
+    assert val_pos.ev_lo_to_tail_loss_ratio == Fraction(9, 88)
+    assert [w.cell_label for w in val_pos.loss_bearing_worlds] == ["TF"]
+
+    # 3C. Wide credal bound P(TF) in [0.01, 0.15] -> lower EV turns negative (-$0.30) -> NOT credally positive!
+    val_wide = evaluate_graded_semantic_portfolio(
+        mkt_rev,
+        rep_rev.receipt,
+        rev_port,
+        world_prob_bounds={"TF": (Fraction(1, 100), Fraction(15, 100))},
+    )
+    assert val_wide.ev_lo_usd == Fraction(-3, 10)
+    assert val_wide.ev_hi_usd == Fraction(11, 10)
+    assert val_wide.is_credally_positive_ev is False
+
+    # 3D. Certified riskless arb (`Buy 10 Kalshi YES + Sell 10 PM YES`) is exact special case under vacuous beliefs!
+    val_riskless = evaluate_graded_semantic_portfolio(mkt_safe, rep_safe.receipt, rep_safe.portfolio)
+    assert val_riskless.is_certified_riskless_arb is True
+    assert val_riskless.is_credally_positive_ev is True
+    assert val_riskless.ev_lo_usd == Fraction(14, 10)
+    assert val_riskless.worst_case_tail_loss_usd == Fraction(0)
+    assert val_riskless.max_loss_probability_upper == Fraction(0)
+    assert val_riskless.loss_bearing_worlds == ()
+    assert val_riskless.ev_lo_to_tail_loss_ratio is None
+
+
+def test_all_seven_relations_reversed_contract_ordering_k3_and_settlement_voi_brackets() -> None:
+    # 1. Canonical classification of all 7 two-contract logical relations:
+    assert classify_two_contract_relation(["TT", "FF"]) == "equivalent"
+    assert classify_two_contract_relation(["TT", "FT", "FF"]) == "a_implies_b"
+    assert classify_two_contract_relation(["TT", "TF", "FF"]) == "b_implies_a"
+    assert classify_two_contract_relation(["TF", "FT"]) == "negation"
+    assert classify_two_contract_relation(["TF", "FT", "FF"]) == "mutually_exclusive"
+    assert classify_two_contract_relation(["TT", "TF", "FT"]) == "collectively_exhaustive"
+    assert classify_two_contract_relation(["TT", "TF", "FT", "FF"]) == "logically_independent"
+
+    # 2. Reversed alphabetical contract IDs (`zz_first` before `aa_second`): cell labels MUST follow contract_ids order!
+    rev_spec = JointCellSpec.from_cell_statuses(
+        pair_id="rev-alpha-order",
+        contract_ids=("zz_first", "aa_second"),
+        venues=(VenueKind.KALSHI, VenueKind.PMUS),
+        cell_statuses={"TT": "feasible", "TF": "unexamined", "FT": "impossible", "FF": "feasible"},
+    )
+    b_high = OrderBookLadder(asks=(PriceLevel(Fraction(58, 100), Fraction(10)),), bids=(PriceLevel(Fraction(56, 100), Fraction(10)),))
+    b_low = OrderBookLadder(asks=(PriceLevel(Fraction(42, 100), Fraction(10)),), bids=(PriceLevel(Fraction(40, 100), Fraction(10)),))
+    br_ord = evaluate_joint_cell_voi_bracket(rev_spec, [b_high, b_low])
+    assert br_ord.voi_usd == Fraction(14, 10)
+    assert br_ord.distinguishing_cell == "TF"  # zz_first=T, aa_second=F (NOT flipped to FT by alphabetical sort!)
+    mkt_ord, rep_ord = compile_joint_cell_market(rev_spec, [b_high, b_low])
+    val_ord = evaluate_graded_semantic_portfolio(
+        mkt_ord,
+        rep_ord.receipt,
+        (Fraction(-10), Fraction(10)),
+        world_prob_bounds={"TF": (Fraction(1, 100), Fraction(2, 100))},
+    )
+    assert [w.cell_label for w in val_ord.loss_bearing_worlds] == ["TF"]
+    assert val_ord.ev_lo_usd == Fraction(12, 10)  # 0.98 * 1.40 - 0.02 * 8.60 = 1.372 - 0.172 = 1.20!
+
+    # 3. Completely unexamined pair (all 4 cells UNEXAMINED): exact dominance detects negation arb (`Buy A@0.42 + Buy B@0.40`)!
+    unex_pair = JointCellSpec(
+        pair_id="all-unexamined",
+        contract_ids=("cand_a", "cand_b"),
+        venues=(VenueKind.KALSHI, VenueKind.PMUS),
+        cells={},  # All 4 cells default to UNEXAMINED!
+    )
+    assert unex_pair.unexamined_cells == ("FF", "FT", "TF", "TT")
+    bk_a = OrderBookLadder(asks=(PriceLevel(Fraction(42, 100), Fraction(10)),), bids=(PriceLevel(Fraction(40, 100), Fraction(10)),))
+    bk_b = OrderBookLadder(asks=(PriceLevel(Fraction(40, 100), Fraction(10)),), bids=(PriceLevel(Fraction(38, 100), Fraction(10)),))
+    br_neg = evaluate_joint_cell_voi_bracket(unex_pair, [bk_a, bk_b])
+    assert br_neg.optimistic_relation == "negation"
+    assert br_neg.certified_lower_bound_usd == Fraction(0)
+    assert br_neg.optimistic_upper_bound_usd == Fraction(18, 10)  # 10 * (1.00 - 0.82) = +$1.80!
+    assert br_neg.voi_usd == Fraction(18, 10)
+    assert br_neg.should_inquire is True
+
+    # 4. k=3 multi-contract exclusive-exhaustive partition (`TFF`, `FTF`, `FFT`): sum of asks 0.30+0.30+0.30 = 0.90 -> +$1.00!
+    k3_spec = JointCellSpec.from_cell_statuses(
+        pair_id="3way-election",
+        contract_ids=("cand_1", "cand_2", "cand_3"),
+        venues=(VenueKind.KALSHI, VenueKind.PMUS, VenueKind.KALSHI),
+        cell_statuses={
+            "TFF": "feasible",
+            "FTF": "feasible",
+            "FFT": "feasible",
+            "TTT": "impossible",
+            "TTF": "impossible",
+            "TFT": "impossible",
+            "FTT": "impossible",
+            "FFF": "impossible",
+        },
+    )
+    bk_30 = OrderBookLadder(asks=(PriceLevel(Fraction(30, 100), Fraction(10)),), bids=(PriceLevel(Fraction(28, 100), Fraction(10)),))
+    _, rep_k3 = compile_joint_cell_market(k3_spec, [bk_30, bk_30, bk_30])
+    assert rep_k3.has_certified_arb is True
+    assert rep_k3.complete_net_arb_usd == Fraction(1)
+
+    # 5. Unexamined `SettlementSpec` VoI bracket (`u1` vs `u2` from prose-proxy purge):
+    #    Instead of silently collapsing to $0.00, exposes exact [L=0, U=$1.40], VoI=$1.40, and targeted ticket!
+    u1 = compile_kalshi_contract_spec(
+        {
+            "ticker": "KXNEWMACRO-26DEC-T3.0",
+            "series_ticker": "KXNEWMACRO",
+            "strike_type": "greater_or_equal",
+            "floor_strike": 3.0,
+            "close_time": "2026-12-10T13:30:00Z",
+            "rules_primary": "Settlement uses the first release.",
+        }
+    )
+    u2 = compile_kalshi_contract_spec(
+        {
+            "ticker": "KXNEWMACRO-26DEC-T3.0-ALT",
+            "series_ticker": "KXNEWMACRO",
+            "strike_type": "greater_or_equal",
+            "floor_strike": 3.0,
+            "close_time": "2026-12-10T13:30:00Z",
+            "rules_primary": "Settlement uses the first release. Subsequent revised estimates are disregarded.",
+        }
+    )
+    assert u1 is not None and u2 is not None
+    br_macro = evaluate_settlement_voi_bracket([u1, u2], [b_low, b_high])
+    assert br_macro.has_unexamined is True
+    assert br_macro.certified_lower_bound_usd == Fraction(0)
+    assert br_macro.optimistic_upper_bound_usd == Fraction(14, 10)
+    assert br_macro.voi_usd == Fraction(14, 10)
+    assert br_macro.phantom_loss_if_unverified_usd == Fraction(86, 10)
+    assert br_macro.should_inquire is True
+    assert len(br_macro.inquiry_tickets) == 1
+
+    # On efficient books, unexamined macro prose has U = 0 -> ZERO wasted reads!
+    eff_bk = OrderBookLadder(asks=(PriceLevel(Fraction(52, 100), Fraction(10)),), bids=(PriceLevel(Fraction(48, 100), Fraction(10)),))
+    br_macro_eff = evaluate_settlement_voi_bracket([u1, u2], [eff_bk, eff_bk])
+    assert br_macro_eff.has_unexamined is True
+    assert br_macro_eff.certified_lower_bound_usd == Fraction(0)
+    assert br_macro_eff.optimistic_upper_bound_usd == Fraction(0)
+    assert br_macro_eff.voi_usd == Fraction(0)
+    assert br_macro_eff.should_inquire is False
+    assert br_macro_eff.inquiry_tickets == ()
+
+    # Already-verified distinct observation rules (60s TWAP vs 60m TWAP) MUST NEVER trigger false VoI!
+    fk_60s = FixingKey("CF_BENCHMARKS:BRTI", ObservationRule.TWAP_60S_1S, 1_796_328_000_000, 2)
+    fk_60m = FixingKey("CF_BENCHMARKS:BRTI", ObservationRule.TWAP_60M_1M, 1_796_328_000_000, 2)
+    sp_60s = SettlementSpec("K-60S", VenueKind.KALSHI, "BTC", fk_60s, "above", lower=Fraction(52700))
+    sp_60m = SettlementSpec("P-60M", VenueKind.PMUS, "BTC", fk_60m, "above", lower=Fraction(52700))
+    br_known_diff = evaluate_settlement_voi_bracket([sp_60s, sp_60m], [b_low, b_high])
+    assert br_known_diff.has_unexamined is False
+    assert br_known_diff.certified_lower_bound_usd == Fraction(0)
+    assert br_known_diff.optimistic_upper_bound_usd == Fraction(0)
+    assert br_known_diff.voi_usd == Fraction(0)
+    assert br_known_diff.should_inquire is False
+    assert br_known_diff.inquiry_tickets == ()
+
+    # Mixed KNOWN + UNKNOWN on same fixing source/timestamp/decimals:
+    # - Exact lattice match (`> 52699.99` vs `>= 52700.00` at 2 decimals) -> L=0, U=$1.40, VoI=$1.40 -> inquire!
+    # - Strike gap (`> 53005.00` vs `>= 53000.00`) -> even optimistically U=0 -> ZERO wasted read!
+    fk_unk_btc = FixingKey("CF_BENCHMARKS:BRTI", ObservationRule.UNKNOWN, 1_796_328_000_000, 2)
+    k_52699 = SettlementSpec("K-52699.99", VenueKind.KALSHI, "BTC", fk_60s, "above", lower=Fraction(5269999, 100), lower_inclusive=False)
+    p_unk_52700 = SettlementSpec("P-UNK-52700", VenueKind.PMUS, "BTC", fk_unk_btc, "above", lower=Fraction(52700), lower_inclusive=True)
+    br_mixed_eq = evaluate_settlement_voi_bracket([k_52699, p_unk_52700], [b_low, b_high])
+    assert br_mixed_eq.has_unexamined is True
+    assert br_mixed_eq.certified_lower_bound_usd == Fraction(0)
+    assert br_mixed_eq.optimistic_upper_bound_usd == Fraction(14, 10)
+    assert br_mixed_eq.voi_usd == Fraction(14, 10)
+    assert br_mixed_eq.should_inquire is True
+
+    k_53005_kn = SettlementSpec("K-53005", VenueKind.KALSHI, "BTC", fk_60s, "above", lower=Fraction(53005), lower_inclusive=False)
+    p_unk_53000 = SettlementSpec("P-UNK-53000", VenueKind.PMUS, "BTC", fk_unk_btc, "above", lower=Fraction(53000), lower_inclusive=True)
+    br_mixed_gap = evaluate_settlement_voi_bracket([k_53005_kn, p_unk_53000], [b_low, b_high])
+    assert br_mixed_gap.has_unexamined is True
+    assert br_mixed_gap.certified_lower_bound_usd == Fraction(0)
+    assert br_mixed_gap.optimistic_upper_bound_usd == Fraction(0)
+    assert br_mixed_gap.voi_usd == Fraction(0)
+    assert br_mixed_gap.should_inquire is False
