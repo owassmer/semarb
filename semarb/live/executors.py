@@ -431,6 +431,37 @@ class UnifiedExecutionRouter:
             "body": r.json() if r.headers.get("content-type", "").startswith("application/json") else {"raw": r.text[:200]},
         }
 
+    def fetch_order_fill_state(
+        self,
+        venue: VenueKind,
+        order_id: str,
+        *,
+        exchange_index: int = 0,
+    ) -> dict[str, Any] | None:
+        """Wave 31B-hotfix: Exchange-confirmed order status lookup (`GET /v1/order/{id}` on PMUS,
+        `GET /trade-api/v2/portfolio/orders/{id}` on Kalshi) so ack-only IOC responses are resolved
+        to true exchange-confirmed `cumQuantity` / `fill_count` before journaling or residual recovery!
+        """
+        if not order_id:
+            return None
+        try:
+            if venue is VenueKind.PMUS and self.creds.pmus is not None:
+                path = f"/v1/order/{order_id}"
+                hdrs = {**self.creds.pmus.sign_headers("GET", path), "User-Agent": USER_AGENT}
+                r = self.http.get(f"{PMUS_API}{path}", headers=hdrs)
+                if r.status_code == 200 and r.headers.get("content-type", "").startswith("application/json"):
+                    return r.json()
+            elif venue is VenueKind.KALSHI and self.creds.kalshi is not None:
+                path = f"/trade-api/v2/portfolio/orders/{order_id}"
+                hdrs = {**self.creds.kalshi.sign_headers("GET", path), "User-Agent": USER_AGENT}
+                params = {"exchange_index": str(int(exchange_index))} if exchange_index else None
+                r = self.http.get(f"{KALSHI_BASE}{path}", params=params, headers=hdrs)
+                if r.status_code == 200 and r.headers.get("content-type", "").startswith("application/json"):
+                    return r.json()
+        except Exception:
+            return None
+        return None
+
     def preview_coinbase_order(self, req: LiveOrderRequest) -> dict[str, Any]:
         """Zero-execution live order preview against Coinbase `/api/v3/brokerage/orders/preview`."""
         if self.creds.coinbase is None:

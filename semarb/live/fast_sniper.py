@@ -498,39 +498,95 @@ def compute_cross_asset_lead_lag_spot(
     return spot * (1.0 + adj)
 
 
-def _extract_filled_qty(venue: VenueKind, body: dict[str, Any], requested_qty: Fraction) -> Fraction:
-    """Wave 29 P0 #2: Strict filled-quantity parser — NEVER invents a fill on ack-only or unknown responses!
+def _parse_filled_qty_strict(
+    venue: VenueKind,
+    body: dict[str, Any] | None,
+    requested_qty: Fraction,
+) -> tuple[Fraction | None, bool]:
+    """Wave 29/31B-hotfix: Three-state strict filled-quantity parser (`(filled_qty_or_None, is_terminal)`).
 
-    Returns `Fraction(0)` whenever an acknowledgement omits explicit fill counts so multi-leg arb loops
-    never fire hedge legs at full requested size on an unfilled or unknown Leg-1 acknowledgement.
+    Strictly separates **confirmed zero (`(Fraction(0), True)`)** from **unknown / ack-only (`(None, False)`)**!
+    Prevents BOTH failure modes:
+      - Leg 1 unknown -> NEVER fires Leg 2 on an unconfirmed Leg-1 ack.
+      - Leg 2 unknown -> NEVER unwinds a completed hedge via residual recovery!
     """
     if not isinstance(body, dict):
-        return Fraction(0)
+        return None, False
     containers: list[dict[str, Any]] = [body]
     ord_sub = body.get("order")
     if isinstance(ord_sub, dict):
         containers.append(ord_sub)
     if venue is VenueKind.KALSHI:
+        filled_val: Fraction | None = None
+        is_term = False
         for obj in containers:
-            for k in ("fill_count", "filled_count", "fill_count_fp", "filled_count_fp"):
-                fc = _frac(obj.get(k))
-                if fc is not None:
-                    return max(Fraction(0), min(requested_qty, fc))
-            init_c = _frac(obj.get("initial_count"))
+            st = str(obj.get("status") or "").lower()
+            if st in ("executed", "canceled", "cancelled", "filled"):
+                is_term = True
             rem_c = _frac(obj.get("remaining_count"))
-            if init_c is not None and rem_c is not None:
-                return max(Fraction(0), min(requested_qty, init_c - rem_c))
-        return Fraction(0)
+            if rem_c is not None and rem_c <= 0:
+                is_term = True
+            if filled_val is None:
+                for k in ("fill_count", "filled_count", "fill_count_fp", "filled_count_fp"):
+                    fc = _frac(obj.get(k))
+                    if fc is not None:
+                        filled_val = max(Fraction(0), min(requested_qty, fc))
+                        break
+            if filled_val is None:
+                init_c = _frac(obj.get("initial_count"))
+                if init_c is not None and rem_c is not None:
+                    filled_val = max(Fraction(0), min(requested_qty, init_c - rem_c))
+        return filled_val, (is_term if filled_val is not None else False)
+
+    # PMUS (`GET /v1/order/{id}` returns `order.cumQuantity`, `order.leavesQuantity`, `order.state`)
+    filled_val = None
+    is_term = False
     for obj in containers:
-        for k in ("cumQuantity", "filledQty", "filledQuantity", "executedQuantity", "fillQty"):
-            val = _frac(obj.get(k))
-            if val is not None:
-                return max(Fraction(0), min(requested_qty, val))
-        orig_q = _frac(obj.get("quantity") or obj.get("origQty"))
-        leaves_q = _frac(obj.get("leavesQty") or obj.get("remainingQty"))
-        if orig_q is not None and leaves_q is not None:
-            return max(Fraction(0), min(requested_qty, orig_q - leaves_q))
-    return Fraction(0)
+        st = str(obj.get("state") or obj.get("status") or "").upper()
+        if any(tok in st for tok in ("FILLED", "EXPIRED", "CANCELED", "CANCELLED", "REJECTED")):
+            is_term = True
+        leaves_q = _frac(
+            obj.get("leavesQuantity")
+            if obj.get("leavesQuantity") is not None
+            else (obj.get("leavesQty") if obj.get("leavesQty") is not None else obj.get("remainingQty"))
+        )
+        if leaves_q is not None and leaves_q <= 0:
+            is_term = True
+        if filled_val is None:
+            for k in ("cumQuantity", "filledQty", "filledQuantity", "executedQuantity", "fillQty"):
+                val = _frac(obj.get(k))
+                if val is not None:
+                    filled_val = max(Fraction(0), min(requested_qty, val))
+                    break
+        if filled_val is None:
+            orig_q = _frac(obj.get("quantity") if obj.get("quantity") is not None else obj.get("origQty"))
+            if orig_q is not None and leaves_q is not None:
+                filled_val = max(Fraction(0), min(requested_qty, orig_q - leaves_q))
+    return filled_val, (is_term if filled_val is not None else False)
+
+
+def _extract_filled_qty(venue: VenueKind, body: dict[str, Any], requested_qty: Fraction) -> Fraction:
+    """Backwards-compatible fail-closed filled quantity helper (returns `0` whenever unknown)."""
+    qty, _ = _parse_filled_qty_strict(venue, body, requested_qty)
+    return qty if qty is not None else Fraction(0)
+
+
+def should_submit_xarb_residual_recovery(
+    leg1_filled: Fraction | None,
+    leg1_confirmed: bool,
+    leg2_filled: Fraction | None,
+    leg2_confirmed: bool,
+) -> Fraction:
+    """Wave 31B-hotfix Fail-Closed Residual Gate: return exact recovery qty ONLY when BOTH legs have
+    exchange-confirmed terminal fills! If Leg 2 is unknown/unconfirmed, returns `0` so recovery can
+    NEVER accidentally unwind a completed hedge!
+    """
+    if not (leg1_confirmed and leg2_confirmed):
+        return Fraction(0)
+    if leg1_filled is None or leg2_filled is None:
+        return Fraction(0)
+    diff = leg1_filled - leg2_filled
+    return diff if diff >= 1 else Fraction(0)
 
 
 def _effective_above_threshold(c: TrackedContract) -> float:
@@ -6179,10 +6235,10 @@ class FastDualWSSniper:
                         self.in_flight_until[key] = now_mono + 45.0
 
                     any_ok = False
-                    # Wave 29/31A: Exact Per-Leg Residual Multi-Leg Execution + Shared bundle_id + Adaptive Leg-2 Slippage + Residual Recovery!
+                    # Wave 29/31A/31B-hotfix: Three-state Exchange-Confirmed Fill Reconciliation + Fail-Closed Residual Recovery!
                     bundle_id = f"b-{now_ms}-{sig.pillar[:10]}"
                     matched_qty: Fraction | None = None
-                    leg_fills: list[tuple[LiveOrderRequest, Fraction]] = []
+                    leg_fills: list[tuple[LiveOrderRequest, Fraction | None, bool]] = []
                     is_multi_leg_arb = sig.pillar in ("tier1_xvenue_arb", "tier1_xvenue_triangle", "tier1_kalshi_monotonicity", "tier1_pmus_monotonicity", "tier1_same_expiry_15m_1h_arb", "tier1_kalshi_triangle", "tier1_kalshi_multibucket_arb", "tier0_range_triangle_lock") and len(sig.orders) >= 2
                     for leg_idx, oreq in enumerate(sig.orders):
                         # Wave 29 P1 #5: Strict local reduce_only enforcement (PMUS lacks native reduce_only; never flip/open inventory!)
@@ -6248,11 +6304,15 @@ class FastDualWSSniper:
                             self.order_log.append(ev_rec)
                             _append_equity_history(ev_rec, self.events_file)
                             if is_multi_leg_arb:
-                                leg_fills.append((oreq, Fraction(0)))
+                                # Network error -> fill state is UNKNOWN (False), NEVER assume 0 for Leg-2 recovery!
+                                leg_fills.append((oreq, None, False))
                                 if leg_idx == 0:
                                     matched_qty = Fraction(0)
                             continue
                         self.orders_sent += 1
+                        filled_opt: Fraction | None = None
+                        fill_confirmed = False
+                        filled_leg = Fraction(0)
                         if res.accepted:
                             any_ok = True
                             self.orders_accepted += 1
@@ -6264,9 +6324,30 @@ class FastDualWSSniper:
                                 limit_price=float(oreq.limit_price),
                                 now_mono=now_mono,
                             )
-                            filled_leg = _extract_filled_qty(oreq.venue, res.response_body, oreq.quantity) if oreq.time_in_force == "ioc" else Fraction(0)
+                            if oreq.time_in_force == "ioc":
+                                filled_opt, is_term = _parse_filled_qty_strict(oreq.venue, res.response_body, oreq.quantity)
+                                # Wave 31B-hotfix: PMUS POST /v1/orders returns ack-only; query GET /v1/order/{id}
+                                # to get exchange-confirmed terminal cumQuantity before journaling or Leg-2 recovery!
+                                if (filled_opt is None or not is_term) and res.order_id and self.router.is_live_armed:
+                                    for _poll in range(2):
+                                        ord_body = await asyncio.to_thread(
+                                            self.router.fetch_order_fill_state,
+                                            oreq.venue,
+                                            res.order_id,
+                                            exchange_index=oreq.exchange_index,
+                                        )
+                                        if ord_body is not None:
+                                            filled_opt, is_term = _parse_filled_qty_strict(oreq.venue, ord_body, oreq.quantity)
+                                            if filled_opt is not None and is_term:
+                                                break
+                                        if _poll == 0:
+                                            await asyncio.sleep(0.12)
+                                fill_confirmed = (filled_opt is not None and is_term)
+                                filled_leg = filled_opt if filled_opt is not None else Fraction(0)
                             if is_multi_leg_arb:
-                                matched_qty = filled_leg if leg_idx == 0 else min(matched_qty or Fraction(0), filled_leg)
+                                # Leg 1 -> Leg 2 sizing stays strictly fail-closed (unknown = 0 so Leg 2 never opens naked!)
+                                eff_f = filled_opt if (filled_opt is not None and fill_confirmed) else Fraction(0)
+                                matched_qty = eff_f if leg_idx == 0 else min(matched_qty or Fraction(0), eff_f)
                             # Track resting 0%-fee Kalshi quotes (Range + Maker-Lock + Delta-Hedge + Ladder-Interp) for sub-second shield!
                             if (
                                 oreq.venue is VenueKind.KALSHI
@@ -6336,6 +6417,8 @@ class FastDualWSSniper:
                                     + Fraction(str(round(sig.capital_usd, 2)))
                                 )
                         else:
+                            filled_opt = Fraction(0)
+                            fill_confirmed = True  # Exchange rejected -> confirmed zero filled!
                             filled_leg = Fraction(0)
                             self.orders_rejected += 1
                             err_s = str(res.error or "").lower()
@@ -6344,12 +6427,18 @@ class FastDualWSSniper:
                                 self.error_cooldown_until[key] = now_mono + 120.0
                             elif res.status in ("http_400", "http_404", "http_422"):
                                 self.error_cooldown_until[(oreq.venue, oreq.instrument_id)] = now_mono + 90.0
+                        fill_state_str = (
+                            "confirmed"
+                            if fill_confirmed
+                            else ("partial_live" if filled_opt is not None else ("resting_gtc" if oreq.time_in_force != "ioc" else "unknown"))
+                        )
                         ev_rec = {
                             "ts": datetime.now(timezone.utc).strftime("%H:%M:%SZ"),
                             "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                             "cycle": self.dashboard_cycle,
                             "bundle_id": bundle_id,
-                            "filled_qty": float(filled_leg),
+                            "filled_qty": (float(filled_opt) if filled_opt is not None else None),
+                            "fill_state": fill_state_str,
                             "venue": res.venue.value,
                             "pillar": sig.pillar,
                             "instrument_id": res.instrument_id,
@@ -6366,21 +6455,47 @@ class FastDualWSSniper:
                         self.order_log.append(ev_rec)
                         _append_equity_history(ev_rec, self.events_file)
                         if is_multi_leg_arb:
-                            leg_fills.append((oreq, filled_leg))
-                    # Wave 31A Instant 0%-Fee Leg-1 Residual Recovery when Leg 1 fills and Leg 2 misses/partials!
+                            leg_fills.append((oreq, filled_opt, fill_confirmed))
+                    # Wave 31A/31B-hotfix Fail-Closed Residual Recovery: ONLY unwind Leg 1 when BOTH legs have
+                    # exchange-confirmed terminal fills (NEVER unwind on an unknown Leg-2 ack!).
                     if sig.pillar == "tier1_xvenue_arb" and len(leg_fills) >= 2:
-                        leg1_req, leg1_f = leg_fills[0]
-                        leg2_req, leg2_f = leg_fills[1]
-                        if leg1_f >= 1:
-                            d1 = leg1_f if leg1_req.side == "buy_yes" else -leg1_f
+                        leg1_req, leg1_opt, leg1_conf = leg_fills[0]
+                        leg2_req, leg2_opt, leg2_conf = leg_fills[1]
+                        if leg1_conf and leg1_opt is not None and leg1_opt >= 1:
+                            d1 = leg1_opt if leg1_req.side == "buy_yes" else -leg1_opt
                             pk1 = (leg1_req.venue, leg1_req.instrument_id)
                             self.positions[pk1] = self.positions.get(pk1, Fraction(0)) + d1
-                        if leg2_f >= 1:
-                            d2 = leg2_f if leg2_req.side == "buy_yes" else -leg2_f
+                        if leg2_conf and leg2_opt is not None and leg2_opt >= 1:
+                            d2 = leg2_opt if leg2_req.side == "buy_yes" else -leg2_opt
                             pk2 = (leg2_req.venue, leg2_req.instrument_id)
                             self.positions[pk2] = self.positions.get(pk2, Fraction(0)) + d2
-                        residual_q = leg1_f - leg2_f
-                        if residual_q >= 1:
+                        residual_q = should_submit_xarb_residual_recovery(leg1_opt, leg1_conf, leg2_opt, leg2_conf)
+                        if leg1_conf and (leg1_opt or Fraction(0)) >= 1 and not leg2_conf:
+                            # Unknown Leg-2 fill state -> DO NOT unwind Leg 1 (could destroy a completed hedge!); defer to sync!
+                            def_ev = {
+                                "ts": datetime.now(timezone.utc).strftime("%H:%M:%SZ"),
+                                "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                "cycle": self.dashboard_cycle,
+                                "bundle_id": bundle_id,
+                                "filled_qty": None,
+                                "fill_state": "unknown",
+                                "venue": leg1_req.venue.value,
+                                "pillar": "tier0_xarb_residual_recovery",
+                                "instrument_id": leg1_req.instrument_id,
+                                "side": leg1_req.side,
+                                "qty": float(leg1_opt or Fraction(0)),
+                                "limit_price": float(leg1_req.limit_price),
+                                "exchange_index": int(leg1_req.exchange_index),
+                                "status": "deferred_unknown_leg2_fill",
+                                "accepted": False,
+                                "order_id": None,
+                                "description": f"DEFERRED RECOVERY: Leg 2 fill unknown for {bundle_id} — refusing to unwind Leg 1 until exchange sync!",
+                                "error": None,
+                            }
+                            self.order_log.append(def_ev)
+                            _append_equity_history(def_ev, self.events_file)
+                            self.eval_event.set()
+                        elif residual_q >= 1:
                             tc_l1 = self.contracts.get((leg1_req.venue, leg1_req.instrument_id))
                             rec_req = build_xarb_residual_recovery_order(
                                 leg1_req,
@@ -6404,7 +6519,8 @@ class FastDualWSSniper:
                                         "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                                         "cycle": self.dashboard_cycle,
                                         "bundle_id": bundle_id,
-                                        "filled_qty": 0.0,
+                                        "filled_qty": None,
+                                        "fill_state": "resting_gtc",
                                         "venue": rec_res.venue.value,
                                         "pillar": "tier0_xarb_residual_recovery",
                                         "instrument_id": rec_res.instrument_id,
@@ -6415,7 +6531,7 @@ class FastDualWSSniper:
                                         "status": rec_res.status,
                                         "accepted": bool(rec_res.accepted),
                                         "order_id": rec_res.order_id,
-                                        "description": f"0%-FEE XARB RESIDUAL RECOVERY ({int(residual_q)} unhedged from {bundle_id}) -> {rec_req.side}@{float(rec_req.limit_price):.2f}",
+                                        "description": f"0%-FEE XARB RESIDUAL RECOVERY ({int(residual_q)} confirmed unhedged from {bundle_id}) -> {rec_req.side}@{float(rec_req.limit_price):.2f}",
                                         "error": rec_res.error,
                                     }
                                     self.order_log.append(rec_ev)

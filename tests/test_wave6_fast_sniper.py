@@ -3040,6 +3040,33 @@ def test_wave31a_positive_drift_skew_bottleneck_ranking_and_leg2_recovery() -> N
     assert rec_long.side == "sell_yes" and rec_long.reduce_only is True and rec_long.post_only is True
     assert rec_long.quantity == Fraction(6) and rec_long.limit_price == Fraction(31, 100)   # Passive scratch+1c (> bid 0.28!)
 
+    # 5. Wave 31B-hotfix (Codex P0 Catch): Three-state fill parser separates unknown (None, False) from confirmed 0 (0, True),
+    #    and residual recovery MUST refuse to unwind Leg 1 whenever Leg 2 fill state is unknown!
+    from semarb.live.fast_sniper import _parse_filled_qty_strict, should_submit_xarb_residual_recovery
+
+    # Ack-only PMUS POST response -> (None, False) (UNKNOWN, NOT confirmed 0!)
+    assert _parse_filled_qty_strict(VenueKind.PMUS, {"id": "E3RCE11G15PB"}, Fraction(37)) == (None, False)
+    # Real PMUS GET /v1/order/{id} filled response -> (37, True)!
+    assert _parse_filled_qty_strict(
+        VenueKind.PMUS,
+        {"order": {"id": "E3RCE11G15PB", "quantity": 37, "cumQuantity": 37, "leavesQuantity": 0, "state": "ORDER_STATE_FILLED"}},
+        Fraction(37),
+    ) == (Fraction(37), True)
+    # Real PMUS GET /v1/order/{id} expired unfilled response -> (0, True) (CONFIRMED zero!)
+    assert _parse_filled_qty_strict(
+        VenueKind.PMUS,
+        {"order": {"id": "E3RHERWG15P2", "quantity": 17, "cumQuantity": 0, "leavesQuantity": 0, "state": "ORDER_STATE_EXPIRED"}},
+        Fraction(17),
+    ) == (Fraction(0), True)
+    # Residual recovery gate: Leg 1 confirmed 17 + Leg 2 UNKNOWN -> MUST return 0 (NEVER unwind a possibly completed hedge!)
+    assert should_submit_xarb_residual_recovery(Fraction(17), True, None, False) == Fraction(0)
+    assert should_submit_xarb_residual_recovery(Fraction(17), True, Fraction(0), False) == Fraction(0)
+    # Leg 1 confirmed 17 + Leg 2 confirmed 0 (via GET /v1/order/{id}) -> exact residual 17!
+    assert should_submit_xarb_residual_recovery(Fraction(17), True, Fraction(0), True) == Fraction(17)
+    # Leg 1 confirmed 17 + Leg 2 confirmed 17 -> completed hedge, residual 0!
+    assert should_submit_xarb_residual_recovery(Fraction(17), True, Fraction(17), True) == Fraction(0)
+
+
 
 
 
