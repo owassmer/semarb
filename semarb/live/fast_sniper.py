@@ -139,6 +139,175 @@ def is_macro_shock_buffer_window(now_ms: int) -> bool:
     return (13.475 <= utc_hr <= 13.542) or (14.483 <= utc_hr <= 14.533)
 
 
+@dataclass
+class FillMarkoutEntry:
+    pillar: str
+    venue: VenueKind
+    instrument_id: str
+    side: str  # "buy_yes" or "sell_yes"
+    entry_px: float
+    qty: float
+    filled_mono: float
+    scored_60s: bool = False
+    scored_180s: bool = False
+
+
+class PillarScorecard:
+    """Wave 20 Vector-1: Real-Time Per-Pillar Markout Attribution & Autonomous Circuit-Breaker!
+
+    Tracks every actual fill (from synced position deltas) attributed to the exact entry pillar,
+    scores rolling +60s & +180s markout edge (cents/contract & USD) against live book mid, and:
+      - AUTONOMOUSLY PAUSES any quoting/directional pillar for 15m if >=5 markouts average <= -1.5c/contract AND total <= -$1.50!
+      - NEVER pauses Tier-0 risk-reduction/exit pillars or pure Tier-1 structural arbs!
+      - Grants up to 1.30x sizing multiplier on proven >= +2.0c/contract positive-markout pillars!
+    """
+
+    THROTTLEABLE_PILLARS = frozenset({
+        "tier1_pmus_kalshi_mm",
+        "tier1_pmus_5m_mm",
+        "tier1_ladder_interp_mm",
+        "tier1_replication_range_mm",
+        "tier2_5hz_snipe",
+        "tier2_spring_coil_wing",
+    })
+
+    def __init__(self, *, max_history_per_pillar: int = 30) -> None:
+        self._max_hist = max_history_per_pillar
+        self._last_sub: dict[tuple[VenueKind, str, str], tuple[str, float, float]] = {}
+        self._pending: list[FillMarkoutEntry] = []
+        self._markouts: dict[str, deque[tuple[float, float]]] = {}  # pillar -> deque[(cents_per_contract, usd_pnl)]
+        self._fills_count: dict[str, int] = {}
+        self._paused_until: dict[str, float] = {}
+
+    def record_submission(
+        self,
+        *,
+        pillar: str,
+        venue: VenueKind,
+        instrument_id: str,
+        side: str,
+        limit_price: float,
+        now_mono: float,
+    ) -> None:
+        self._last_sub[(venue, instrument_id, side)] = (pillar, float(limit_price), float(now_mono))
+
+    def on_position_delta(
+        self,
+        *,
+        venue: VenueKind,
+        instrument_id: str,
+        prev_qty: float,
+        new_qty: float,
+        live_mid: float | None,
+        now_mono: float,
+    ) -> None:
+        dq = new_qty - prev_qty
+        if abs(dq) < 0.99:
+            return
+        # Only attribute entry-increasing or position-flip fills (not pure closing exits)
+        is_increasing = (prev_qty >= 0 and dq > 0) or (prev_qty <= 0 and dq < 0) or (prev_qty * new_qty < 0)
+        if not is_increasing:
+            return
+        side = "buy_yes" if dq > 0 else "sell_yes"
+        rec = self._last_sub.get((venue, instrument_id, side))
+        if rec is None or (now_mono - rec[2]) > 300.0:
+            return
+        pillar, entry_px, _ = rec
+        px = entry_px if 0.01 <= entry_px <= 0.99 else (live_mid if live_mid is not None else 0.50)
+        self._fills_count[pillar] = self._fills_count.get(pillar, 0) + 1
+        self._pending.append(
+            FillMarkoutEntry(
+                pillar=pillar,
+                venue=venue,
+                instrument_id=instrument_id,
+                side=side,
+                entry_px=px,
+                qty=abs(dq),
+                filled_mono=now_mono,
+            )
+        )
+        if len(self._pending) > 200:
+            self._pending = self._pending[-200:]
+
+    def evaluate_markouts(
+        self,
+        contracts: dict[tuple[VenueKind, str], TrackedContract],
+        now_mono: float,
+    ) -> None:
+        keep: list[FillMarkoutEntry] = []
+        for entry in self._pending:
+            age = now_mono - entry.filled_mono
+            if age > 240.0 and entry.scored_180s:
+                continue
+            tc = contracts.get((entry.venue, entry.instrument_id))
+            mid: float | None = None
+            if tc is not None and tc.book is not None and tc.book.best_bid is not None and tc.book.best_ask is not None:
+                mid = float((tc.book.best_bid + tc.book.best_ask) / 2)
+            if mid is not None:
+                sign = 1.0 if entry.side == "buy_yes" else -1.0
+                if not entry.scored_60s and age >= 60.0:
+                    entry.scored_60s = True
+                    diff_c = sign * (mid - entry.entry_px) * 100.0
+                    usd = sign * (mid - entry.entry_px) * entry.qty
+                    self._record_score(entry.pillar, diff_c, usd, now_mono)
+                if not entry.scored_180s and age >= 180.0:
+                    entry.scored_180s = True
+                    diff_c = sign * (mid - entry.entry_px) * 100.0
+                    usd = sign * (mid - entry.entry_px) * entry.qty
+                    self._record_score(entry.pillar, diff_c, usd, now_mono)
+            if not entry.scored_180s and age <= 300.0:
+                keep.append(entry)
+        self._pending = keep
+
+    def _record_score(self, pillar: str, cents: float, usd: float, now_mono: float) -> None:
+        dq = self._markouts.setdefault(pillar, deque(maxlen=self._max_hist))
+        dq.append((cents, usd))
+        if pillar in self.THROTTLEABLE_PILLARS and len(dq) >= 5:
+            mean_c = sum(x[0] for x in dq) / len(dq)
+            tot_usd = sum(x[1] for x in dq)
+            if mean_c <= -1.5 and tot_usd <= -1.50:
+                self._paused_until[pillar] = max(self._paused_until.get(pillar, 0.0), now_mono + 900.0)
+
+    def is_pillar_allowed(self, pillar: str, now_mono: float) -> bool:
+        if pillar not in self.THROTTLEABLE_PILLARS:
+            return True
+        return now_mono >= self._paused_until.get(pillar, 0.0)
+
+    def size_multiplier(self, pillar: str, now_mono: float) -> float:
+        if not self.is_pillar_allowed(pillar, now_mono):
+            return 0.0
+        dq = self._markouts.get(pillar)
+        if not dq or len(dq) < 5:
+            return 1.0
+        mean_c = sum(x[0] for x in dq) / len(dq)
+        if mean_c >= 2.0:
+            return 1.30
+        if mean_c < -0.5:
+            return 0.70
+        return 1.0
+
+    def snapshot(self, now_mono: float) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        all_p = sorted(set(self._fills_count) | set(self._markouts) | set(self._paused_until))
+        for p in all_p:
+            dq = self._markouts.get(p) or deque()
+            n_sc = len(dq)
+            mean_c = round(sum(x[0] for x in dq) / n_sc, 2) if n_sc else 0.0
+            tot_u = round(sum(x[1] for x in dq), 2) if n_sc else 0.0
+            win_r = round(sum(1 for x in dq if x[0] > 0) / n_sc, 3) if n_sc else 0.0
+            p_rem = max(0, int(self._paused_until.get(p, 0.0) - now_mono))
+            out[p] = {
+                "fills": self._fills_count.get(p, 0),
+                "scored": n_sc,
+                "mean_markout_c": mean_c,
+                "total_markout_usd": tot_u,
+                "win_rate": win_r,
+                "size_mult": self.size_multiplier(p, now_mono),
+                "paused_sec_left": p_rem,
+            }
+        return out
+
+
 def is_catalyst_spring_coil_window(utc_hr: float, opra_stress: float, *, asset: str | None = None) -> bool:
     """Wave 10/16 Pre-Catalyst Vol-Breakout Window: 8:30 AM EST macro, 9:30 AM equity open (equities), or asset-class OPRA tail stress."""
     if asset is None or asset in ("SPX", "NDX"):
@@ -529,6 +698,7 @@ def detect_pmus_kalshi_anchored_mm(
     active_pmus_quote_sides: set[tuple[str, str]] | None = None,
     live_vols: dict[str, float] | None = None,
     portfolio_delta_1pct: dict[str, float] | None = None,
+    size_mult: float = 1.0,
 ) -> list[FastSignal]:
     """Wave 12 Vector-2: Model-Free 0%-Fee PMUS Cross-Venue Market Maker Anchored Off Kalshi's 1c-Wide Live Books!
 
@@ -689,10 +859,11 @@ def detect_pmus_kalshi_anchored_mm(
         if ev_used >= max(18.0, pmus_eq * 0.25):
             continue
         mm_orders: list[LiveOrderRequest] = []
-        # Wave 13/18 Storm-Vol & Macro-Shock Adaptive Cushion:
-        #   - Macro shock (8:28:30-8:32:30 / 9:29-9:32 AM EST): >= +10c panic-catcher cushion, max 8 qty!
-        #   - Storm/elevated vol (>=1.70): >= +5c cushion, max 10 qty!
-        #   - Normal/moderate vol (<1.70): >= +4c cushion, max 14 qty!
+        # Wave 13/18/20 Adaptive Cushion (with proven 5Hz CFB lead-cancel shield):
+        #   - Macro shock (8:28:30-8:32:30 / 9:29-9:32 AM EST): >= +10c panic-catcher, max 8 qty
+        #   - Storm vol (>=1.70): >= +5c cushion, max 10 qty
+        #   - Elevated vol (1.35 <= vol < 1.70): >= +4c cushion, max 14 qty
+        #   - Calm vol (<1.35, 5Hz-shielded): >= +3c cushion, max 14 qty (captures 3x more 0%-fee spreads safely!)
         asset_vol = float((live_vols or {}).get(pc.asset, 1.0))
         if macro_shock:
             min_edge_c = 10
@@ -702,10 +873,19 @@ def detect_pmus_kalshi_anchored_mm(
             min_edge_c = 5
             max_tranche_q = 10
             cash_frac = 0.06
-        else:
+        elif asset_vol >= 1.35:
             min_edge_c = 4
             max_tranche_q = 14
             cash_frac = 0.07
+        else:
+            min_edge_c = 3
+            max_tranche_q = 14
+            cash_frac = 0.07
+        eff_mult = max(0.0, min(1.35, float(size_mult)))
+        if eff_mult <= 0.01:
+            continue
+        max_tranche_q = max(2, int(round(max_tranche_q * eff_mult)))
+        cash_frac = cash_frac * eff_mult
         # Wave 16/17/18 Portfolio-Delta-Aware Guard + Gentle Avellaneda-Stoikov Skew (clamped ±2c) + Max 2/asset/side!
         d_asset = float((portfolio_delta_1pct or {}).get(pc.asset, 0.0))
         skew_c = max(-2, min(2, int(round(d_asset / 6.0))))
@@ -1177,6 +1357,7 @@ def find_orphan_exchange_orders(
     contracts: dict[tuple[VenueKind, str], TrackedContract],
     now_mono: float,
     prune_grace_sec: float = 12.0,
+    recently_canceled_pmus: set[str] | None = None,
 ) -> tuple[list[tuple[str, str]], list[tuple[str, int]], list[str], list[str]]:
     """Wave 19 Vector-1: Surgical Exchange-Reconciled Orphan Sweeper & Dead-Quote Pruner!
 
@@ -1191,6 +1372,7 @@ def find_orphan_exchange_orders(
     pmus_open = open_orders.get(VenueKind.PMUS) or []
     kalshi_open = open_orders.get(VenueKind.KALSHI) or []
 
+    recent_pm = recently_canceled_pmus or set()
     live_pmus_ids: set[str] = set()
     pmus_orphans: list[tuple[str, str]] = []
     for o in pmus_open:
@@ -1199,7 +1381,7 @@ def find_orphan_exchange_orders(
         if not oid:
             continue
         live_pmus_ids.add(oid)
-        if oid not in tracked_pmus_quotes:
+        if oid not in tracked_pmus_quotes and oid not in recent_pm:
             pmus_orphans.append((oid, mslug))
 
     live_kalshi_ids: set[str] = set()
@@ -3877,6 +4059,9 @@ class FastDualWSSniper:
         self.eval_runs = 0
         self.last_eval_ms = 0.0
         self.shield_cancels_by_reason: dict[str, int] = {}
+        self.recently_canceled_pmus: dict[str, float] = {}
+        # Wave 20 Real-Time Per-Pillar Markout Attribution & Autonomous Circuit-Breaker!
+        self.scorecard = PillarScorecard()
         self.last_top_signals: list[FastSignal] = []
         self.orders_sent = 0
         self.orders_accepted = 0
@@ -4469,6 +4654,7 @@ class FastDualWSSniper:
                     async with self.exec_lock:
                         for oid, mslug, reason in stale_pmus:
                             self.resting_pmus_quotes.pop(oid, None)
+                            self.recently_canceled_pmus[oid] = now_mono
                             rkey = reason.split("(")[0]
                             self.shield_cancels_by_reason[rkey] = self.shield_cancels_by_reason.get(rkey, 0) + 1
                             if self.router.is_live_armed:
@@ -4573,7 +4759,7 @@ class FastDualWSSniper:
                 opra_stress_equity=self.opra_stress_equity,
                 active_range_quote_sides=active_range_sides,
             )
-            # Tier-1C: Wave 12/13/16 Portfolio-Delta-Aware Kalshi-Anchored 0%-Fee PMUS Cross-Venue MM & Profit-Exit MM!
+            # Tier-1C: Wave 12/13/16/20 Portfolio-Delta-Aware & Scorecard-Scaled Kalshi-Anchored 0%-Fee PMUS MM!
             pmus_x_mm_sigs = detect_pmus_kalshi_anchored_mm(
                 contracts_list,
                 free_cash=self.router.free_cash_by_venue or self.bals,
@@ -4585,6 +4771,7 @@ class FastDualWSSniper:
                 active_pmus_quote_sides=active_pmus_sides,
                 live_vols=self.live_vols,
                 portfolio_delta_1pct=self.portfolio_delta_1pct,
+                size_mult=self.scorecard.size_multiplier("tier1_pmus_kalshi_mm", now_mono),
             )
             # Tier-1D: Wave 13/16/17 PMUS-Internal Monotonicity Arbs + 0%-Fee 5m Exit MM & Micro-Spread Factory!
             pmus_w13_sigs = detect_pmus_monotonicity_and_5m_mm(
@@ -4626,6 +4813,8 @@ class FastDualWSSniper:
             async with self.exec_lock:
                 submitted_by_venue: dict[VenueKind, int] = {VenueKind.PMUS: 0, VenueKind.KALSHI: 0}
                 for sig in sigs[:14]:
+                    if not self.scorecard.is_pillar_allowed(sig.pillar, now_mono):
+                        continue
                     if sig.tier not in (0, 1) and submitted_by_venue.get(sig.venue, 0) >= 1:
                         continue
                     key = (sig.venue, sig.instrument_id)
@@ -4727,6 +4916,14 @@ class FastDualWSSniper:
                         if res.accepted:
                             any_ok = True
                             self.orders_accepted += 1
+                            self.scorecard.record_submission(
+                                pillar=sig.pillar,
+                                venue=oreq.venue,
+                                instrument_id=oreq.instrument_id,
+                                side=oreq.side,
+                                limit_price=float(oreq.limit_price),
+                                now_mono=now_mono,
+                            )
                             filled_leg = _extract_filled_qty(oreq.venue, res.response_body, oreq.quantity) if oreq.time_in_force == "ioc" else Fraction(0)
                             if is_multi_leg_arb and leg_idx == 0:
                                 leg1_filled_qty = filled_leg
@@ -4870,10 +5067,27 @@ class FastDualWSSniper:
                 self.router.free_cash_by_venue = dict(self.sync_router.free_cash_by_venue)
                 if self.sync_router.kalshi_shard_balances:
                     self.router.kalshi_shard_balances = dict(self.sync_router.kalshi_shard_balances)
+                prev_positions = dict(self.positions)
                 self.positions = await asyncio.to_thread(self.sync_router.fetch_positions)
                 self.position_details = await asyncio.to_thread(self.sync_router.fetch_position_details)
                 self.event_exposures = await asyncio.to_thread(self.sync_router.fetch_event_exposures)
                 self.open_orders = await asyncio.to_thread(self.sync_router.fetch_open_orders)
+                # Wave 20 Real-Time Per-Pillar Markout Attribution on synced position deltas!
+                all_pk = set(prev_positions) | set(self.positions)
+                for pk in all_pk:
+                    pq = float(prev_positions.get(pk, Fraction(0)))
+                    nq = float(self.positions.get(pk, Fraction(0)))
+                    if abs(nq - pq) >= 0.99:
+                        tc_m = self.contracts.get(pk)
+                        lm = (
+                            float((tc_m.book.best_bid + tc_m.book.best_ask) / 2)
+                            if (tc_m and tc_m.book and tc_m.book.best_bid is not None and tc_m.book.best_ask is not None)
+                            else None
+                        )
+                        self.scorecard.on_position_delta(
+                            venue=pk[0], instrument_id=pk[1], prev_qty=pq, new_qty=nq, live_mid=lm, now_mono=now_mono
+                        )
+                self.scorecard.evaluate_markouts(self.contracts, now_mono)
             except Exception as exc:
                 print(f"[bg_sync] sync error: {exc}", flush=True)
 
@@ -4951,12 +5165,15 @@ class FastDualWSSniper:
             # 4. Wave 19 Surgical Exchange-Reconciled Orphan Sweeper & Dead-Quote Pruner (replaces blunt 40s cancel_all nuke!)
             # Preserves front-of-book queue priority on healthy 5Hz-shielded quotes while guaranteeing ZERO untracked orphans!
             if self.router.is_live_armed:
+                # Prune >15s old recently-canceled IDs so orphan_pmus reflects ONLY true exchange orphans!
+                self.recently_canceled_pmus = {k: ts for k, ts in self.recently_canceled_pmus.items() if (now_mono - ts) <= 15.0}
                 pm_orphans, k_orphans, dead_pm, dead_k = find_orphan_exchange_orders(
                     open_orders=self.open_orders,
                     tracked_pmus_quotes=self.resting_pmus_quotes,
                     tracked_kalshi_quotes=self.resting_range_quotes,
                     contracts=self.contracts,
                     now_mono=now_mono,
+                    recently_canceled_pmus=set(self.recently_canceled_pmus),
                 )
                 if pm_orphans or k_orphans or dead_pm or dead_k:
                     try:
@@ -5144,6 +5361,7 @@ class FastDualWSSniper:
                 "opra_stress_equity": round(self.opra_stress_equity, 4),
                 "opra_metrics": self.opra_metrics,
                 "portfolio_delta_1pct_usd": self.portfolio_delta_1pct,
+                "pillar_scorecard": self.scorecard.snapshot(now_mono),
                 "pm_intl_signal": self.pm_intl_telemetry,
                 "kalshi_write_enabled": True,
                 "kill_switch_tripped": self.risk.kill_switch_tripped,

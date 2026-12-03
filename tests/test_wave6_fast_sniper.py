@@ -999,7 +999,7 @@ def test_wave12_pmus_kalshi_anchored_mm_and_subsecond_cancel_shield() -> None:
         positions={}, event_exposures={}, now_ms=now_ms,
     ) == []
 
-    # 1. Mode A Entry: two-sided 0%-fee PMUS GTC quotes at 0.46 / 0.54 (+/-4c around Kalshi 0.50 mid in Wave 18!)
+    # 1. Mode A Entry: two-sided 0%-fee PMUS GTC quotes at 0.47 / 0.53 (+/-3c in calm vol <1.35 with 5Hz lead shield in Wave 20!)
     sigs_a = detect_pmus_kalshi_anchored_mm(
         [p_btc, k_btc],
         free_cash={VenueKind.PMUS: Fraction(60)}, venue_equity={VenueKind.PMUS: Fraction(200)},
@@ -1007,7 +1007,7 @@ def test_wave12_pmus_kalshi_anchored_mm_and_subsecond_cancel_shield() -> None:
     )
     assert len(sigs_a) == 1 and sigs_a[0].pillar == "tier1_pmus_kalshi_mm" and len(sigs_a[0].orders) == 2
     sides_px = {o.side: o.limit_price for o in sigs_a[0].orders}
-    assert sides_px["buy_yes"] == Fraction(46, 100) and sides_px["sell_yes"] == Fraction(54, 100)
+    assert sides_px["buy_yes"] == Fraction(47, 100) and sides_px["sell_yes"] == Fraction(53, 100)
 
     # 2. Mode B Exit MM: holding short -20 PMUS @ NO 0.52 (entry YES=0.48), Kalshi dropped to 0.30/0.31 -> bids 0.26 to take +22c profit!
     k_btc_low = TrackedContract(
@@ -1781,6 +1781,81 @@ def test_wave19_orphan_reconciler_and_queue_priority_shield() -> None:
     )
     stale_ids = {oid for oid, _, _ in stale_60}
     assert "ex-healthy" not in stale_ids and "ex-old" in stale_ids
+
+
+def test_wave20_pillar_scorecard_circuit_breaker_and_calm_cushion() -> None:
+    """Verify Wave 20 Vector-1:
+    1. PillarScorecard attributes position fills, scores +60s/+180s markouts, auto-pauses a bleeding pillar for 15m,
+       and grants 1.30x sizing boost to a proven >= +2c positive-markout pillar!
+    2. NEVER pauses Tier-0 risk-reduction pillars!
+    3. Calm-vol (<1.35) shielded cushion tightens to 3c (vs 4c elevated / 5c storm) while respecting size_mult!
+    """
+    from semarb.live.fast_sniper import PillarScorecard, detect_pmus_kalshi_anchored_mm
+
+    now_ms = 1_700_000_000_000
+    exp_ms = now_ms + 1_800_000
+    sc = PillarScorecard()
+
+    # 1. Bleeding pillar (tier2_5hz_snipe): 5 buys @ 0.60 whose live mid drops to 0.54 (-6c/contract, -$3.00 total) -> AUTO-PAUSED!
+    c_loss = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-loss", event_id="ev-l",
+        asset="BTC", horizon_tag="15m", strike=52_000.0, expiry_ms=exp_ms,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-loss", "ev-l", bid=0.53, ask=0.55),
+    )
+    for i in range(5):
+        t0 = 100.0 + i * 2.0
+        sc.record_submission(pillar="tier2_5hz_snipe", venue=VenueKind.PMUS, instrument_id="cpc-loss", side="buy_yes", limit_price=0.60, now_mono=t0)
+        sc.on_position_delta(venue=VenueKind.PMUS, instrument_id="cpc-loss", prev_qty=float(i * 10), new_qty=float((i + 1) * 10), live_mid=0.60, now_mono=t0 + 1.0)
+    sc.evaluate_markouts({(VenueKind.PMUS, "cpc-loss"): c_loss}, now_mono=200.0)
+    assert sc.is_pillar_allowed("tier2_5hz_snipe", 205.0) is False
+    assert sc.size_multiplier("tier2_5hz_snipe", 205.0) == 0.0
+    assert sc.is_pillar_allowed("tier0_pmus_kalshi_exit_mm", 205.0) is True  # Tier-0 NEVER paused!
+
+    # 2. Winning pillar (tier1_pmus_kalshi_mm): 5 buys @ 0.46 whose live mid rises to 0.51 (+5c/contract!) -> 1.30x boost!
+    c_win = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-win", event_id="ev-w",
+        asset="ETH", horizon_tag="15m", strike=1525.0, expiry_ms=exp_ms,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-win", "ev-w", bid=0.50, ask=0.52),
+    )
+    for i in range(5):
+        t0 = 100.0 + i * 2.0
+        sc.record_submission(pillar="tier1_pmus_kalshi_mm", venue=VenueKind.PMUS, instrument_id="cpc-win", side="buy_yes", limit_price=0.46, now_mono=t0)
+        sc.on_position_delta(venue=VenueKind.PMUS, instrument_id="cpc-win", prev_qty=float(i * 10), new_qty=float((i + 1) * 10), live_mid=0.46, now_mono=t0 + 1.0)
+    sc.evaluate_markouts({(VenueKind.PMUS, "cpc-win"): c_win}, now_mono=200.0)
+    assert sc.is_pillar_allowed("tier1_pmus_kalshi_mm", 205.0) is True
+    assert sc.size_multiplier("tier1_pmus_kalshi_mm", 205.0) == 1.30
+    snap = sc.snapshot(205.0)
+    assert snap["tier2_5hz_snipe"]["paused_sec_left"] > 800
+    assert snap["tier1_pmus_kalshi_mm"]["mean_markout_c"] >= 4.9
+
+    # 3. Calm-vol (<1.35) 3c cushion + size_mult=0.0 cleanly pauses entry quoting!
+    k_eth = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETH15M-CALM", event_id="KXETH15M",
+        asset="ETH", horizon_tag="15m", strike=1525.0, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXETH15M-CALM", "KXETH15M", bid=0.49, ask=0.51, exchange_index=2),
+    )
+    p_eth = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-eth-calm", event_id="pmus-eth-15m",
+        asset="ETH", horizon_tag="15m", strike=1525.0, expiry_ms=exp_ms,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-eth-calm", "pmus-eth-15m", bid=0.35, ask=0.65),
+    )
+    s_calm = detect_pmus_kalshi_anchored_mm(
+        [p_eth, k_eth], free_cash={VenueKind.PMUS: Fraction(100)}, venue_equity={VenueKind.PMUS: Fraction(200)},
+        positions={}, event_exposures={}, now_ms=now_ms, live_vols={"ETH": 1.05}, size_mult=1.30,
+    )
+    assert len(s_calm) == 1
+    c_px = {o.side: o.limit_price for o in s_calm[0].orders}
+    assert c_px["buy_yes"] == Fraction(47, 100) and c_px["sell_yes"] == Fraction(53, 100)
+    s_paused = detect_pmus_kalshi_anchored_mm(
+        [p_eth, k_eth], free_cash={VenueKind.PMUS: Fraction(100)}, venue_equity={VenueKind.PMUS: Fraction(200)},
+        positions={}, event_exposures={}, now_ms=now_ms, live_vols={"ETH": 1.05}, size_mult=0.0,
+    )
+    assert s_paused == []
+
 
 
 
