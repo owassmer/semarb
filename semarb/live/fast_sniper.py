@@ -152,7 +152,7 @@ def compute_breakout_pause_sides(
     *,
     threshold_bps: float = 35.0,
     lookback_ms: int = 90_000,
-    drift_threshold_bps: float = 45.0,
+    drift_threshold_bps: float = 30.0,
     drift_lookback_ms: int = 300_000,
 ) -> dict[str, set[str]]:
     """Wave 22/26 Multi-Horizon 5Hz Breakout & Smooth-Drift Circuit-Breaker for passive crypto MM!
@@ -590,6 +590,44 @@ class FastSignal:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
+def compute_venue_rebalance_status(
+    bals: dict[VenueKind, Fraction],
+    free_cash: dict[VenueKind, Fraction] | None,
+    kalshi_shards: dict[int, Fraction] | None,
+    *,
+    rebalance_arbs_sent: int = 0,
+) -> dict[str, Any]:
+    """Wave 28 Item-1: Two-Venue Capital Allocation & Rebalance Telemetry (PMUS vs Kalshi)."""
+    pmus_eq = float(bals.get(VenueKind.PMUS, Fraction(0)))
+    kal_eq = float(bals.get(VenueKind.KALSHI, Fraction(0)))
+    active_tot = max(0.01, pmus_eq + kal_eq)
+    pmus_pct = round(pmus_eq / active_tot * 100.0, 1)
+    kal_pct = round(kal_eq / active_tot * 100.0, 1)
+    target_kal = round(active_tot * 0.40, 2)
+    rec_xfer = round(max(0.0, target_kal - kal_eq), 2)
+    s0 = float((kalshi_shards or {}).get(0, Fraction(0)))
+    s2 = float((kalshi_shards or {}).get(2, Fraction(0)))
+    if kal_pct < 20.0:
+        status = "SEVERE_KALSHI_UNDERWEIGHT"
+    elif kal_pct < 35.0:
+        status = "KALSHI_UNDERWEIGHT"
+    elif pmus_pct < 25.0:
+        status = "PMUS_UNDERWEIGHT"
+    else:
+        status = "BALANCED"
+    return {
+        "status": status,
+        "pmus_share_pct": pmus_pct,
+        "kalshi_share_pct": kal_pct,
+        "target_kalshi_usd": target_kal,
+        "recommended_transfer_to_kalshi_usd": rec_xfer,
+        "kalshi_s0_free_usd": round(s0, 2),
+        "kalshi_s2_free_usd": round(s2, 2),
+        "kalshi_range_mm_unlocked": s2 >= 18.0,
+        "rebalance_arbs_sent": int(rebalance_arbs_sent),
+    }
+
+
 def detect_cross_venue_exact_arb(
     contracts: list[TrackedContract],
     *,
@@ -597,12 +635,16 @@ def detect_cross_venue_exact_arb(
     now_ms: int,
     max_trade_frac: float = 0.20,
     min_net_profit_cents: float = 2.2,
+    venue_equity: dict[VenueKind, Fraction] | None = None,
 ) -> list[FastSignal]:
     """Find exact risk-free PMUS ↔ Kalshi pairs on identical `(asset, expiry_ms, strike)` ABOVE/UPDOWN contracts!
 
     HARD INVARIANT (Wave 11B): Strictly requires `contract_kind == "above"`, `cap_strike is None`, and
     `price_terms.upper is None` on BOTH legs so a Kalshi `Range[K1, K2)` contract is NEVER paired with a
     PMUS `Above(K1)` contract!
+    Wave 28 Item-1 Auto-Rebalance Tilt: when Kalshi is severely underweight (<30% of PMUS equity), prioritizes
+    risk-free cross-venue arbs where Kalshi holds the high-probability (>=65%) winning leg (organically migrating
+    capital from PMUS -> Kalshi risk-free on settlement at >=+1.6c guaranteed net profit!).
     """
     pmus_list = [
         c
@@ -629,8 +671,14 @@ def detect_cross_venue_exact_arb(
     min_edge = min_net_profit_cents / 100.0
     pmus_cash = float(free_cash.get(VenueKind.PMUS, Fraction(0)))
     kalshi_cash = float(free_cash.get(VenueKind.KALSHI, Fraction(0)))
-    if pmus_cash < 2.0 or kalshi_cash < 2.0:
+    if pmus_cash < 1.25 or kalshi_cash < 1.25:
         return []
+
+    ve = venue_equity or {}
+    p_eq = float(ve.get(VenueKind.PMUS, Fraction(0))) or pmus_cash
+    k_eq = float(ve.get(VenueKind.KALSHI, Fraction(0))) or kalshi_cash
+    k_underweight = k_eq < p_eq * 0.30
+    p_underweight = p_eq < k_eq * 0.30
 
     for pc in pmus_list:
         pb = pc.book
@@ -655,17 +703,23 @@ def detect_cross_venue_exact_arb(
                 k_no_cost = 1.0 - float(kb.fee_adjusted_ladder.bids[0].price)
                 total_cost = p_yes_cost + k_no_cost
                 net_edge = 1.0 - total_cost
-                if net_edge >= min_edge:
+                # Rebalance-favorable if underweight venue holds the >=65%-probable winning leg!
+                rebal_to: str | None = None
+                if k_underweight and (1.0 - float(kb.best_bid)) >= 0.65:
+                    rebal_to = "kalshi"
+                elif p_underweight and float(pb.best_ask) >= 0.65:
+                    rebal_to = "pmus"
+                eff_min_edge = min(min_edge, 0.016) if rebal_to else min_edge
+                if net_edge >= eff_min_edge:
                     avail = min(float(pb.raw_ladder.asks[0].quantity), float(kb.raw_ladder.bids[0].quantity))
-                    p_frac = 0.70 if pmus_cash < 15.0 else max_trade_frac
-                    k_frac = 0.70 if kalshi_cash < 15.0 else max_trade_frac
+                    p_frac = 0.85 if pmus_cash < 15.0 else max_trade_frac
+                    k_frac = 0.85 if kalshi_cash < 15.0 else max_trade_frac
                     max_q_p = (pmus_cash * p_frac) / max(0.02, float(pb.best_ask))
                     max_q_k = (kalshi_cash * k_frac) / max(0.02, 1.0 - float(kb.best_bid))
                     qty_n = int(min(avail, max_q_p, max_q_k))
                     if qty_n >= 2 and qty_n * float(pb.best_ask) >= 1.05 and qty_n * (1.0 - float(kb.best_bid)) >= 1.05:
                         qty = Fraction(qty_n)
                         cap = qty_n * total_cost
-                        # Order thinnest leg first (Wave 3A fragility rule!)
                         leg_p = LiveOrderRequest(
                             venue=VenueKind.PMUS,
                             instrument_id=pc.instrument_id,
@@ -687,7 +741,8 @@ def detect_cross_venue_exact_arb(
                         )
                         # Wave 26 Atomic Legging: ALWAYS execute Kalshi FIRST (fast 1c book + synchronous exact fill_count -> zero unhedged PMUS skew!)
                         legs = (leg_k, leg_p)
-                        vel = (qty_n * net_edge) / (max(0.1, cap) * hrs) + 2000.0
+                        vel = (qty_n * net_edge) / (max(0.1, cap) * hrs) + (2400.0 if rebal_to else 2000.0)
+                        rb_tag = f" [REBAL->{rebal_to.upper()}]" if rebal_to else ""
                         signals.append(
                             FastSignal(
                                 pillar="tier1_xvenue_arb",
@@ -695,12 +750,12 @@ def detect_cross_venue_exact_arb(
                                 venue=legs[0].venue,
                                 instrument_id=f"{pc.asset}-{pc.horizon_tag}-xarb",
                                 event_id=pc.event_id,
-                                description=f"EXACT X-ARB: Buy PMUS YES@{float(pb.best_ask):.2f} + Kalshi NO@{1-float(kb.best_bid):.2f} = ${total_cost:.3f} (+{net_edge*100:.1f}c risk-free!)",
+                                description=f"EXACT X-ARB{rb_tag}: Buy PMUS YES@{float(pb.best_ask):.2f} + Kalshi NO@{1-float(kb.best_bid):.2f} = ${total_cost:.3f} (+{net_edge*100:.1f}c risk-free!)",
                                 hours_to_expiry=hrs,
                                 capital_usd=round(cap, 2),
                                 velocity_score=vel,
                                 orders=legs,
-                                metadata={"net_edge": round(net_edge, 4), "qty": qty_n},
+                                metadata={"net_edge": round(net_edge, 4), "qty": qty_n, "rebalance_to": rebal_to or ""},
                             )
                         )
 
@@ -710,10 +765,16 @@ def detect_cross_venue_exact_arb(
                 p_no_cost = 1.0 - float(pb.fee_adjusted_ladder.bids[0].price)
                 total_cost = k_yes_cost + p_no_cost
                 net_edge = 1.0 - total_cost
-                if net_edge >= min_edge:
+                rebal_to = None
+                if k_underweight and float(kb.best_ask) >= 0.65:
+                    rebal_to = "kalshi"
+                elif p_underweight and (1.0 - float(pb.best_bid)) >= 0.65:
+                    rebal_to = "pmus"
+                eff_min_edge = min(min_edge, 0.016) if rebal_to else min_edge
+                if net_edge >= eff_min_edge:
                     avail = min(float(kb.raw_ladder.asks[0].quantity), float(pb.raw_ladder.bids[0].quantity))
-                    k_frac = 0.70 if kalshi_cash < 15.0 else max_trade_frac
-                    p_frac = 0.70 if pmus_cash < 15.0 else max_trade_frac
+                    k_frac = 0.85 if kalshi_cash < 15.0 else max_trade_frac
+                    p_frac = 0.85 if pmus_cash < 15.0 else max_trade_frac
                     max_q_k = (kalshi_cash * k_frac) / max(0.02, float(kb.best_ask))
                     max_q_p = (pmus_cash * p_frac) / max(0.02, 1.0 - float(pb.best_bid))
                     qty_n = int(min(avail, max_q_k, max_q_p))
@@ -741,7 +802,8 @@ def detect_cross_venue_exact_arb(
                         )
                         # Wave 26 Atomic Legging: ALWAYS execute Kalshi FIRST (fast 1c book + synchronous exact fill_count -> zero unhedged PMUS skew!)
                         legs = (leg_k, leg_p)
-                        vel = (qty_n * net_edge) / (max(0.1, cap) * hrs) + 2000.0
+                        vel = (qty_n * net_edge) / (max(0.1, cap) * hrs) + (2400.0 if rebal_to else 2000.0)
+                        rb_tag = f" [REBAL->{rebal_to.upper()}]" if rebal_to else ""
                         signals.append(
                             FastSignal(
                                 pillar="tier1_xvenue_arb",
@@ -749,12 +811,12 @@ def detect_cross_venue_exact_arb(
                                 venue=legs[0].venue,
                                 instrument_id=f"{pc.asset}-{pc.horizon_tag}-xarb",
                                 event_id=kc.event_id,
-                                description=f"EXACT X-ARB: Buy Kalshi YES@{float(kb.best_ask):.2f} + PMUS NO@{1-float(pb.best_bid):.2f} = ${total_cost:.3f} (+{net_edge*100:.1f}c risk-free!)",
+                                description=f"EXACT X-ARB{rb_tag}: Buy Kalshi YES@{float(kb.best_ask):.2f} + PMUS NO@{1-float(pb.best_bid):.2f} = ${total_cost:.3f} (+{net_edge*100:.1f}c risk-free!)",
                                 hours_to_expiry=hrs,
                                 capital_usd=round(cap, 2),
                                 velocity_score=vel,
                                 orders=legs,
-                                metadata={"net_edge": round(net_edge, 4), "qty": qty_n},
+                                metadata={"net_edge": round(net_edge, 4), "qty": qty_n, "rebalance_to": rebal_to or ""},
                             )
                         )
 
@@ -1606,11 +1668,11 @@ def find_stale_resting_pmus_quotes(
         k_anchor = str(q.get("k_anchor") or "")
         created_mono = float(q.get("created_mono") or 0.0)
 
-        # Wave 19 Queue-Priority-Preserving Age Ceilings (healthy 5Hz-shielded quotes keep front-of-book queue priority!)
+        # Wave 19/28 Queue-Priority-Preserving Age Ceilings (healthy 5Hz-shielded quotes keep front-of-book queue priority!)
         if tag in ("tier1_pmus_5m_mm", "tier0_pmus_5m_exit_mm"):
             age_lim = 35.0
-        elif tag == "tier0_pmus_kalshi_exit_mm":
-            age_lim = max(max_age_sec, 120.0)
+        elif tag in ("tier0_pmus_kalshi_exit_mm", "tier0_pmus_1h_standalone_exit_mm"):
+            age_lim = max(max_age_sec, 120.0 if tag == "tier0_pmus_kalshi_exit_mm" else 90.0)
         elif tag in ("tier1_pmus_kalshi_mm", "tier1_pmus_kalshi_mm_l2"):
             age_lim = max(max_age_sec, 75.0)
         else:
@@ -1623,7 +1685,7 @@ def find_stale_resting_pmus_quotes(
         if tag in ("tier1_pmus_kalshi_mm", "tier1_pmus_kalshi_mm_l2", "tier1_same_expiry_convergence_mm", "tier1_pmus_5m_mm") and pos_qty >= 1.0:
             to_cancel.append((oid, slug, "entry_filled"))
             continue
-        if tag in ("tier0_pmus_kalshi_exit_mm", "tier0_pmus_5m_exit_mm") and pos_qty < 1.0:
+        if tag in ("tier0_pmus_kalshi_exit_mm", "tier0_pmus_5m_exit_mm", "tier0_pmus_1h_standalone_exit_mm") and pos_qty < 1.0:
             to_cancel.append((oid, slug, "exit_filled"))
             continue
 
@@ -1682,8 +1744,8 @@ def find_stale_resting_pmus_quotes(
             to_cancel.append((oid, slug, "near_expiry"))
             continue
 
-        # Wave 13/17: 5Hz CFB spot shield for PMUS 5m entry & exit quotes!
-        if tag in ("tier1_pmus_5m_mm", "tier0_pmus_5m_exit_mm"):
+        # Wave 13/17/28: 5Hz CFB spot shield for PMUS 5m entry/exit AND standalone 1h/15m exit quotes!
+        if tag in ("tier1_pmus_5m_mm", "tier0_pmus_5m_exit_mm", "tier0_pmus_1h_standalone_exit_mm"):
             sp = (live_spots or {}).get(pc.asset)
             vl = (live_vols or {}).get(pc.asset)
             if not sp or not vl:
@@ -1694,11 +1756,12 @@ def find_stale_resting_pmus_quotes(
                 secs_left=max(1.0, (pc.expiry_ms - now_ms) / 1000.0),
                 observed_final_60s=None, vol_haircut=0.92,
             )
-            cush_5m = 0.010 if tag == "tier0_pmus_5m_exit_mm" else 0.020
+            cush_5m = 0.010 if tag in ("tier0_pmus_5m_exit_mm", "tier0_pmus_1h_standalone_exit_mm") else 0.020
+            lbl_5m = "adverse_standalone_exit" if tag == "tier0_pmus_1h_standalone_exit_mm" else "adverse_5m"
             if side == "buy_yes" and px > p_mod - cush_5m:
-                to_cancel.append((oid, slug, f"adverse_5m_bid({px:.2f}>{p_mod - cush_5m:.2f})"))
+                to_cancel.append((oid, slug, f"{lbl_5m}_bid({px:.2f}>{p_mod - cush_5m:.2f})"))
             elif side == "sell_yes" and px < p_mod + cush_5m:
-                to_cancel.append((oid, slug, f"adverse_5m_ask({px:.2f}<{p_mod + cush_5m:.2f})"))
+                to_cancel.append((oid, slug, f"{lbl_5m}_ask({px:.2f}<{p_mod + cush_5m:.2f})"))
             continue
 
         kc = contracts.get((VenueKind.KALSHI, k_anchor))
@@ -2390,6 +2453,153 @@ def _find_range_above_pair(
     return a1, a2
 
 
+def detect_pmus_standalone_exit_mm(
+    contracts: list[TrackedContract],
+    *,
+    positions: dict[tuple[VenueKind, str], Fraction],
+    position_details: dict[tuple[VenueKind, str], PositionDetail],
+    live_spots: dict[str, float],
+    live_vols: dict[str, float],
+    fresh_spot_mono: dict[str, float],
+    now_ms: int,
+    now_mono: float,
+    active_pmus_quote_sides: set[tuple[str, str]] | None = None,
+    kalshi_exit_slugs: set[str] | None = None,
+    locked_above_qty: dict[str, int] | None = None,
+) -> list[FastSignal]:
+    """Wave 28 Item-3: Standalone 5Hz-Anchored 0%-Fee Exit MM (`tier0_pmus_1h_standalone_exit_mm`)!
+
+    Manages EVERY open PMUS `15m`/`1h` position that lacks an exact Kalshi anchor match (e.g. `-updown-1h-`,
+    off-grid strikes like `cpcxrp-0p88`, or wide-Kalshi books!). Anchors to live 5Hz CFB fair with
+    Pre-Settlement <=600s/<=300s Cash-Recycle Decay so trapped winners recycle into liquid cash at 0% fee
+    instead of riding unhedged into expiry! Strictly preserves locked risk-free triangle legs!
+    """
+    active_sides = active_pmus_quote_sides or set()
+    covered = kalshi_exit_slugs or set()
+    lk_map = locked_above_qty or {}
+    signals: list[FastSignal] = []
+
+    for c in contracts:
+        if (
+            c.venue is not VenueKind.PMUS
+            or c.horizon_tag not in ("15m", "1h")
+            or c.contract_kind != "above"
+            or c.book is None
+            or not c.book.executable
+            or c.book.best_bid is None
+            or c.book.best_ask is None
+            or c.strike <= 0
+            or c.instrument_id in covered
+        ):
+            continue
+        pos_q = float(positions.get((VenueKind.PMUS, c.instrument_id), Fraction(0)))
+        if abs(pos_q) < 1.0:
+            continue
+        rem_abs = max(0.0, abs(pos_q) - float(lk_map.get(c.instrument_id, 0)))
+        if rem_abs < 1.0:
+            continue
+        pdet = position_details.get((VenueKind.PMUS, c.instrument_id))
+        if pdet is None:
+            continue
+        secs_left = (c.expiry_ms - now_ms) / 1000.0
+        if secs_left < 60.0 or secs_left > 5400.0:
+            continue
+        sp = live_spots.get(c.asset)
+        vl = live_vols.get(c.asset)
+        if not sp or not vl or sp <= 0 or (now_mono - fresh_spot_mono.get(c.asset, 0.0)) > 6.0:
+            continue
+
+        p_fair, _ = asian_twap_binary_fair_prob(
+            strike=c.strike,
+            spot=sp,
+            sigma_ann=max(0.30, vl),
+            secs_left=secs_left,
+            observed_final_60s=None,
+            vol_haircut=0.92,
+        )
+        fair_c = int(round(p_fair * 100))
+        p_bid_c = int(round(float(c.book.best_bid) * 100))
+        p_ask_c = int(round(float(c.book.best_ask) * 100))
+        entry_cost = float(pdet.avg_entry_price)
+        tranche_q = min(45, int(rem_abs))
+        pre_settle = secs_left <= 600.0
+        near_end = secs_left <= 300.0
+        req_profit_c = 1 if near_end else (2 if pre_settle else 3)
+        req_fair_c = 1 if pre_settle else 2
+        hrs = max(0.01, secs_left / 3600.0)
+
+        if pos_q > 0:
+            if (c.instrument_id, "sell_yes") in active_sides:
+                continue
+            is_deep_win = (p_fair >= 0.92 and entry_cost <= 0.90) or (pre_settle and p_fair >= 0.88 and entry_cost <= 0.85)
+            min_exit_c = (
+                max(p_bid_c + 1, 89 if (pre_settle and p_fair < 0.92) else 93, fair_c)
+                if is_deep_win
+                else max(p_bid_c + 1, int(round(entry_cost * 100)) + req_profit_c, fair_c + req_fair_c)
+            )
+            q_exit_c = max(min_exit_c, min(p_ask_c - 1, min(98, fair_c + (2 if (is_deep_win or pre_settle) else 5))))
+            if p_bid_c < q_exit_c <= 98 and tranche_q >= 1:
+                qx = Fraction(q_exit_c, 100)
+                signals.append(
+                    FastSignal(
+                        pillar="tier0_pmus_1h_standalone_exit_mm",
+                        tier=0,
+                        venue=VenueKind.PMUS,
+                        instrument_id=f"{c.instrument_id}-saExitMM",
+                        event_id=c.event_id,
+                        description=f"0%-FEE PMUS STANDALONE EXIT MM: Offer {tranche_q} {c.instrument_id}@{float(qx):.2f} (cost ${entry_cost:.2f}, 5Hz fair {p_fair:.2f}, mkt {p_bid_c}/{p_ask_c}c!)",
+                        hours_to_expiry=hrs,
+                        capital_usd=round(tranche_q * float(qx), 2),
+                        velocity_score=2620.0 + (float(qx) - entry_cost) * 100.0,
+                        orders=(
+                            LiveOrderRequest(
+                                venue=VenueKind.PMUS, instrument_id=c.instrument_id, side="sell_yes",
+                                quantity=Fraction(tranche_q), limit_price=qx, time_in_force="gtc",
+                                post_only=False, strategy_tag="tier0_pmus_1h_standalone_exit_mm", reduce_only=True,
+                            ),
+                        ),
+                        metadata={"event_id": c.event_id, "p_fair": round(p_fair, 4)},
+                    )
+                )
+        else:
+            if (c.instrument_id, "buy_yes") in active_sides:
+                continue
+            entry_yes_c = int(round((1.0 - entry_cost) * 100))
+            is_deep_win = (p_fair <= 0.08 and entry_cost <= 0.90) or (pre_settle and p_fair <= 0.12 and entry_cost <= 0.85)
+            max_exit_c = (
+                min(p_ask_c - 1, 11 if (pre_settle and p_fair > 0.08) else 7, fair_c)
+                if is_deep_win
+                else min(p_ask_c - 1, entry_yes_c - req_profit_c, fair_c - req_fair_c)
+            )
+            q_exit_c = min(max_exit_c, max(p_bid_c + 1, max(2, fair_c - (2 if (is_deep_win or pre_settle) else 5))))
+            if 2 <= q_exit_c < p_ask_c and tranche_q >= 1:
+                qx = Fraction(q_exit_c, 100)
+                signals.append(
+                    FastSignal(
+                        pillar="tier0_pmus_1h_standalone_exit_mm",
+                        tier=0,
+                        venue=VenueKind.PMUS,
+                        instrument_id=f"{c.instrument_id}-saExitMM",
+                        event_id=c.event_id,
+                        description=f"0%-FEE PMUS STANDALONE EXIT MM: Bid {tranche_q} {c.instrument_id}@{float(qx):.2f} (short@{entry_yes_c}c, 5Hz fair {p_fair:.2f}, mkt {p_bid_c}/{p_ask_c}c!)",
+                        hours_to_expiry=hrs,
+                        capital_usd=round(tranche_q * float(qx), 2),
+                        velocity_score=2620.0 + (entry_yes_c - q_exit_c),
+                        orders=(
+                            LiveOrderRequest(
+                                venue=VenueKind.PMUS, instrument_id=c.instrument_id, side="buy_yes",
+                                quantity=Fraction(tranche_q), limit_price=qx, time_in_force="gtc",
+                                post_only=False, strategy_tag="tier0_pmus_1h_standalone_exit_mm", reduce_only=True,
+                            ),
+                        ),
+                        metadata={"event_id": c.event_id, "p_fair": round(p_fair, 4)},
+                    )
+                )
+
+    signals.sort(key=lambda s: -s.velocity_score)
+    return signals
+
+
 def detect_cross_venue_triangle_arb(
     contracts: list[TrackedContract],
     *,
@@ -2494,7 +2704,7 @@ def detect_cross_venue_triangle_arb(
                             bk, av = _venue_bucket_cash(leg_c)
                             bucket_costs[bk] = bucket_costs.get(bk, 0.0) + max(0.02, unit_cost)
                             bucket_avail[bk] = av
-                        max_q = min((bucket_avail[bk] * max_trade_frac) / cost for bk, cost in bucket_costs.items())
+                        max_q = min((bucket_avail[bk] * (0.80 if bucket_avail[bk] < 15.0 else max_trade_frac)) / cost for bk, cost in bucket_costs.items())
                         avail_q = min(
                             float(rb.raw_ladder.asks[0].quantity),
                             float(best_a2.book.raw_ladder.asks[0].quantity),
@@ -2577,7 +2787,7 @@ def detect_cross_venue_triangle_arb(
                             bk, av = _venue_bucket_cash(leg_c)
                             bucket_costs[bk] = bucket_costs.get(bk, 0.0) + max(0.02, unit_cost)
                             bucket_avail[bk] = av
-                        max_q = min((bucket_avail[bk] * max_trade_frac) / cost for bk, cost in bucket_costs.items())
+                        max_q = min((bucket_avail[bk] * (0.80 if bucket_avail[bk] < 15.0 else max_trade_frac)) / cost for bk, cost in bucket_costs.items())
                         avail_q = min(
                             float(rb.raw_ladder.bids[0].quantity),
                             float(best_a1.book.raw_ladder.asks[0].quantity),
@@ -4008,10 +4218,10 @@ def evaluate_fast_signals(
     """Pure sub-millisecond in-memory hot evaluator across ALL 4 high-velocity pillars."""
     out: list[FastSignal] = []
 
-    # 1. Tier-1 Exact Cross-Venue Arbitrage (PMUS 15M/1h <-> Kalshi 15M/1h across BTC/ETH/SOL/XRP!)
+    # 1. Tier-1 Exact Cross-Venue Arbitrage (PMUS 15M/1h <-> Kalshi 15M/1h + Wave 28 Auto-Rebalance Tilt!)
     kalshi_s2 = kalshi_shard_cash.get(2, free_cash.get(VenueKind.KALSHI, Fraction(0)))
     x_free = {VenueKind.PMUS: free_cash.get(VenueKind.PMUS, Fraction(0)), VenueKind.KALSHI: kalshi_s2}
-    out.extend(detect_cross_venue_exact_arb(contracts, free_cash=x_free, now_ms=now_ms))
+    out.extend(detect_cross_venue_exact_arb(contracts, free_cash=x_free, now_ms=now_ms, venue_equity=venue_equity))
 
     # 1B. Wave 8/9 Tier-1 Kalshi-Internal Structural Arb (Monotonicity + 3-Leg Range/Above Triangles + Exact Replication Range MM!)
     out.extend(
@@ -4080,10 +4290,10 @@ def evaluate_fast_signals(
         )
         hrs = max(0.01, secs_left / 3600.0)
 
-        # ---- PILLAR 2A (Wave 21 Multi-Strike Final-60s TWAP Turbo): 100% Live Hit Rate Asian-TWAP Collapse! ----
+        # ---- PILLAR 2A (Wave 21/28 Multi-Strike + 3-Level Book-Walking Final-60s TWAP Turbo): 100% Live Hit Rate! ----
         # Excludes PMUS `-updown-1h-` (single-timestamp BRTI, NOT 60s TWAP!).
-        # When >=98% mathematically locked with >=28s observed (`is_math_lock`), lifts per-event cap to 75% so ALL
-        # locked strikes across an 8-strike hourly ladder can be swept simultaneously in the final 32 seconds!
+        # Wave 28 Item-2: when mathematically locked (`p_fair >= 0.98`, `locked_n >= 26`), walks levels 0..2 of the
+        # book up to 96c (capturing 2-3x more locked contracts in one atomic sweep!) with a 4s re-sweep micro-cooldown!
         if (
             info.get("mode") == "twap_final_60s"
             and int(info.get("locked_s") or 0) >= 15
@@ -4094,23 +4304,36 @@ def evaluate_fast_signals(
             locked_n = int(info.get("locked_s") or 0)
             # Collapse YES
             if b.fee_adjusted_ladder.asks and b.best_ask is not None:
-                fee_ask = float(b.fee_adjusted_ladder.asks[0].price)
-                raw_ask = b.best_ask
-                edge = p_fair - fee_ask
-                is_math_lock_y = p_fair >= 0.98 and locked_n >= 28
+                is_math_lock_y = p_fair >= 0.98 and locked_n >= 26
                 ev_cap_y = v_tot * (0.75 if is_math_lock_y else (0.36 if is_1h_lock else 0.30))
                 min_twap_edge = 0.020 if is_math_lock_y else (0.030 if (is_1h_lock and p_fair >= 0.94 and locked_n >= 22) else 0.040)
                 max_ask_y = 0.96 if is_math_lock_y else 0.94
-                if ev_used < ev_cap_y and p_fair >= 0.91 and edge >= min_twap_edge and float(raw_ask) <= max_ask_y:
-                    # Wave 25: cap at v_tot * 0.19 on large venues (zero 20% risk rejects!) + micro-venue unlock for Kalshi <$15!
+                max_lvls_y = 3 if is_math_lock_y else 1
+                walk_qty_y = 0.0
+                worst_raw_ask = b.best_ask
+                edge_sum_y = 0.0
+                lvls_used_y = 0
+                for flvl, rlvl in zip(b.fee_adjusted_ladder.asks[:max_lvls_y], b.raw_ladder.asks[:max_lvls_y]):
+                    e_l = p_fair - float(flvl.price)
+                    if e_l >= min_twap_edge and float(rlvl.price) <= max_ask_y and float(rlvl.quantity) > 0:
+                        q_l = float(rlvl.quantity)
+                        walk_qty_y += q_l
+                        edge_sum_y += q_l * e_l
+                        worst_raw_ask = rlvl.price
+                        lvls_used_y += 1
+                    else:
+                        break
+                edge = (edge_sum_y / walk_qty_y) if walk_qty_y > 0 else 0.0
+                if ev_used < ev_cap_y and p_fair >= 0.91 and lvls_used_y >= 1 and walk_qty_y >= 2.0:
                     if v_tot < 15.0 and is_math_lock_y:
-                        stake = min(avail_cash * 0.80, v_tot * 0.65)
+                        stake = min(avail_cash * 0.85, v_tot * 0.80)
                     else:
                         stake = min(avail_cash * (0.30 if is_math_lock_y else 0.25), ev_cap_y - ev_used, v_tot * 0.19)
-                    qty_n = int(min(float(b.raw_ladder.asks[0].quantity), stake / float(raw_ask)))
-                    if qty_n >= 2 and qty_n * float(raw_ask) >= 1.05:
-                        cap = qty_n * float(raw_ask)
+                    qty_n = int(min(walk_qty_y, stake / float(worst_raw_ask)))
+                    if qty_n >= 2 and qty_n * float(worst_raw_ask) >= 1.05:
+                        cap = qty_n * float(worst_raw_ask)
                         vel = (qty_n * edge) / (max(0.1, cap) * hrs) + (1800.0 if is_math_lock_y else 1500.0)
+                        lvl_tag = f" [L{lvls_used_y}]" if lvls_used_y > 1 else ""
                         out.append(
                             FastSignal(
                                 pillar="tier1_twap_60s",
@@ -4118,7 +4341,7 @@ def evaluate_fast_signals(
                                 venue=c.venue,
                                 instrument_id=c.instrument_id,
                                 event_id=c.event_id,
-                                description=f"60s TWAP {'MATH-LOCK' if is_math_lock_y else 'LOCK'} ({info['locked_s']}s locked, z={info['z']}): BUY YES@{float(raw_ask):.2f} vs fair {p_fair:.3f} (+{edge*100:.1f}c)",
+                                description=f"60s TWAP {'MATH-LOCK' if is_math_lock_y else 'LOCK'}{lvl_tag} ({info['locked_s']}s locked, z={info['z']}): BUY YES@{float(worst_raw_ask):.2f} vs fair {p_fair:.3f} (+{edge*100:.1f}c)",
                                 hours_to_expiry=hrs,
                                 capital_usd=round(cap, 2),
                                 velocity_score=vel,
@@ -4128,36 +4351,51 @@ def evaluate_fast_signals(
                                         instrument_id=c.instrument_id,
                                         side="buy_yes",
                                         quantity=Fraction(qty_n),
-                                        limit_price=min(Fraction(97, 100), raw_ask + Fraction(1, 100)),
+                                        limit_price=min(Fraction(97, 100), worst_raw_ask + Fraction(1, 100)),
                                         time_in_force="ioc",
                                         strategy_tag="tier1_twap_60s",
                                         exchange_index=c.exchange_index,
                                     ),
                                 ),
-                                metadata={"event_id": c.event_id, **info},
+                                metadata={"event_id": c.event_id, "is_math_lock": is_math_lock_y, "levels_walked": lvls_used_y, **info},
                             )
                         )
             # Collapse NO
             if b.fee_adjusted_ladder.bids and b.best_bid is not None:
-                fee_bid = float(b.fee_adjusted_ladder.bids[0].price)
-                raw_bid = b.best_bid
                 p_no = 1.0 - p_fair
-                no_fee_cost = 1.0 - fee_bid
-                raw_no_cost = 1.0 - float(raw_bid)
-                edge = p_no - no_fee_cost
-                is_math_lock_n = p_no >= 0.98 and locked_n >= 28
+                is_math_lock_n = p_no >= 0.98 and locked_n >= 26
                 ev_cap_n = v_tot * (0.75 if is_math_lock_n else (0.36 if is_1h_lock else 0.30))
                 min_twap_edge = 0.020 if is_math_lock_n else (0.030 if (is_1h_lock and p_no >= 0.94 and locked_n >= 22) else 0.040)
                 max_no_c = 0.96 if is_math_lock_n else 0.94
-                if ev_used < ev_cap_n and p_no >= 0.91 and edge >= min_twap_edge and raw_no_cost <= max_no_c:
+                max_lvls_n = 3 if is_math_lock_n else 1
+                walk_qty_n = 0.0
+                worst_raw_bid = b.best_bid
+                edge_sum_n = 0.0
+                lvls_used_n = 0
+                for flvl, rlvl in zip(b.fee_adjusted_ladder.bids[:max_lvls_n], b.raw_ladder.bids[:max_lvls_n]):
+                    no_fc = 1.0 - float(flvl.price)
+                    no_rc = 1.0 - float(rlvl.price)
+                    e_l = p_no - no_fc
+                    if e_l >= min_twap_edge and no_rc <= max_no_c and float(rlvl.quantity) > 0:
+                        q_l = float(rlvl.quantity)
+                        walk_qty_n += q_l
+                        edge_sum_n += q_l * e_l
+                        worst_raw_bid = rlvl.price
+                        lvls_used_n += 1
+                    else:
+                        break
+                edge = (edge_sum_n / walk_qty_n) if walk_qty_n > 0 else 0.0
+                raw_no_cost = 1.0 - float(worst_raw_bid)
+                if ev_used < ev_cap_n and p_no >= 0.91 and lvls_used_n >= 1 and walk_qty_n >= 2.0:
                     if v_tot < 15.0 and is_math_lock_n:
-                        stake = min(avail_cash * 0.80, v_tot * 0.65)
+                        stake = min(avail_cash * 0.85, v_tot * 0.80)
                     else:
                         stake = min(avail_cash * (0.30 if is_math_lock_n else 0.25), ev_cap_n - ev_used, v_tot * 0.19)
-                    qty_n = int(min(float(b.raw_ladder.bids[0].quantity), stake / max(0.02, raw_no_cost)))
+                    qty_n = int(min(walk_qty_n, stake / max(0.02, raw_no_cost)))
                     if qty_n >= 2 and qty_n * raw_no_cost >= 1.05:
                         cap = qty_n * raw_no_cost
                         vel = (qty_n * edge) / (max(0.1, cap) * hrs) + (1800.0 if is_math_lock_n else 1500.0)
+                        lvl_tag = f" [L{lvls_used_n}]" if lvls_used_n > 1 else ""
                         out.append(
                             FastSignal(
                                 pillar="tier1_twap_60s",
@@ -4165,7 +4403,7 @@ def evaluate_fast_signals(
                                 venue=c.venue,
                                 instrument_id=c.instrument_id,
                                 event_id=c.event_id,
-                                description=f"60s TWAP {'MATH-LOCK' if is_math_lock_n else 'LOCK'} ({info['locked_s']}s locked, z={info['z']}): BUY NO@{raw_no_cost:.2f} vs fair {p_no:.3f} (+{edge*100:.1f}c)",
+                                description=f"60s TWAP {'MATH-LOCK' if is_math_lock_n else 'LOCK'}{lvl_tag} ({info['locked_s']}s locked, z={info['z']}): BUY NO@{raw_no_cost:.2f} vs fair {p_no:.3f} (+{edge*100:.1f}c)",
                                 hours_to_expiry=hrs,
                                 capital_usd=round(cap, 2),
                                 velocity_score=vel,
@@ -4175,13 +4413,13 @@ def evaluate_fast_signals(
                                         instrument_id=c.instrument_id,
                                         side="sell_yes",
                                         quantity=Fraction(qty_n),
-                                        limit_price=max(Fraction(3, 100), raw_bid - Fraction(1, 100)),
+                                        limit_price=max(Fraction(3, 100), worst_raw_bid - Fraction(1, 100)),
                                         time_in_force="ioc",
                                         strategy_tag="tier1_twap_60s",
                                         exchange_index=c.exchange_index,
                                     ),
                                 ),
-                                metadata={"event_id": c.event_id, **info},
+                                metadata={"event_id": c.event_id, "is_math_lock": is_math_lock_n, "levels_walked": lvls_used_n, **info},
                             )
                         )
 
@@ -4734,6 +4972,7 @@ class FastDualWSSniper:
         self.orders_sent = 0
         self.orders_accepted = 0
         self.orders_rejected = 0
+        self.rebalance_arbs_sent = 0
         self.order_log: list[dict[str, Any]] = []
         self.dashboard_cycle = 0
         self.opra_stress = 1.0
@@ -5495,6 +5734,25 @@ class FastDualWSSniper:
                 size_mult=self.scorecard.size_multiplier("tier1_same_expiry_convergence_mm", now_mono),
                 breakout_paused_sides=breakout_paused,
             )
+            # Tier-0D (Wave 28 Item-3): Standalone 5Hz-Anchored 0%-Fee Exit MM for unmatched PMUS 15m/1h positions!
+            kalshi_exit_slugs = {
+                s.orders[0].instrument_id
+                for s in pmus_x_mm_sigs
+                if s.pillar == "tier0_pmus_kalshi_exit_mm" and s.orders
+            }
+            standalone_exit_sigs = detect_pmus_standalone_exit_mm(
+                contracts_list,
+                positions=self.positions,
+                position_details=self.position_details,
+                live_spots=self.live_spots,
+                live_vols=self.live_vols,
+                fresh_spot_mono=self.fresh_spot_mono,
+                now_ms=now_ms,
+                now_mono=now_mono,
+                active_pmus_quote_sides=active_pmus_sides,
+                kalshi_exit_slugs=kalshi_exit_slugs,
+                locked_above_qty=locked_above_map,
+            )
             # Wave 27 CRITICAL PRIORITY FIX: lift 100%-WR tier1_twap_60s & exact structural arbs ABOVE passive MM quotes
             # so `sigs[:14]` NEVER truncates final-60s Multi-Strike TWAP Math-Lock sweeps at :59:25Z!
             priority_arb_pillars = frozenset({
@@ -5506,6 +5764,7 @@ class FastDualWSSniper:
             sigs = (
                 range_hedge_sigs
                 + exit_sigs
+                + standalone_exit_sigs
                 + priority_entry_sigs
                 + delta_hedge_sigs
                 + xvenue_tri_sigs
@@ -5554,7 +5813,8 @@ class FastDualWSSniper:
                     if sig.pillar in ("tier1_xvenue_arb", "tier1_xvenue_triangle", "tier1_kalshi_monotonicity", "tier1_pmus_monotonicity", "tier1_same_expiry_15m_1h_arb", "tier1_kalshi_triangle", "tier1_kalshi_multibucket_arb", "tier0_range_triangle_lock"):
                         self.in_flight_until[key] = now_mono + 8.0
                     elif sig.pillar == "tier1_twap_60s":
-                        self.in_flight_until[key] = now_mono + 12.0
+                        # Wave 28 Item-2: 4s micro-cooldown on >=98% Math-Locks to re-sweep refilling final-34s books!
+                        self.in_flight_until[key] = now_mono + (4.0 if (sig.metadata or {}).get("is_math_lock") else 12.0)
                     elif sig.pillar == "tier0_portfolio_delta_hedge":
                         self.in_flight_until[key] = now_mono + 25.0
                         dh_asset = str((sig.metadata or {}).get("asset") or "")
@@ -5562,7 +5822,7 @@ class FastDualWSSniper:
                             self.delta_hedge_asset_until[dh_asset] = now_mono + 25.0
                             if sig.orders:
                                 self.delta_hedge_last_side[dh_asset] = (sig.orders[0].side, now_mono)
-                    elif sig.pillar in ("tier0_range_exit_mm", "tier0_range_maker_lock", "tier0_pmus_kalshi_exit_mm", "tier0_pmus_5m_exit_mm"):
+                    elif sig.pillar in ("tier0_range_exit_mm", "tier0_range_maker_lock", "tier0_pmus_kalshi_exit_mm", "tier0_pmus_5m_exit_mm", "tier0_pmus_1h_standalone_exit_mm"):
                         self.in_flight_until[key] = now_mono + (20.0 if sig.pillar == "tier0_pmus_5m_exit_mm" else 25.0)
                     elif sig.tier == 0:
                         self.in_flight_until[key] = now_mono + 15.0
@@ -5676,7 +5936,7 @@ class FastDualWSSniper:
                             # Track resting 0%-fee PMUS quotes (Kalshi-anchored + 5m entry/exit + PMUS delta-hedge + Ladder-Interp) for sub-second cancel shield!
                             if (
                                 oreq.venue is VenueKind.PMUS
-                                and sig.pillar in ("tier1_pmus_kalshi_mm", "tier1_pmus_kalshi_mm_l2", "tier1_same_expiry_convergence_mm", "tier0_pmus_kalshi_exit_mm", "tier1_pmus_5m_mm", "tier0_pmus_5m_exit_mm", "tier0_portfolio_delta_hedge", "tier1_ladder_interp_mm")
+                                and sig.pillar in ("tier1_pmus_kalshi_mm", "tier1_pmus_kalshi_mm_l2", "tier1_same_expiry_convergence_mm", "tier0_pmus_kalshi_exit_mm", "tier0_pmus_1h_standalone_exit_mm", "tier1_pmus_5m_mm", "tier0_pmus_5m_exit_mm", "tier0_portfolio_delta_hedge", "tier1_ladder_interp_mm")
                                 and res.order_id
                                 and oreq.time_in_force == "gtc"
                             ):
@@ -5697,6 +5957,8 @@ class FastDualWSSniper:
                                     "spot_at_quote": sp_q,
                                     "created_mono": now_mono,
                                 }
+                            if sig.pillar == "tier1_xvenue_arb" and (sig.metadata or {}).get("rebalance_to") and leg_idx == 0:
+                                self.rebalance_arbs_sent += 1
                             if sig.pillar == "tier0_range_triangle_lock" and filled_leg and filled_leg > 0:
                                 # Optimistically update locked A1/A2 leg inventory AND locked_range_qty so we NEVER over-lock!
                                 delta_q = filled_leg if oreq.side == "buy_yes" else -filled_leg
@@ -6053,6 +6315,12 @@ class FastDualWSSniper:
                 "hard_reserve_floor_usd": round(float(self.risk.hard_equity_floor), 4),
                 "floor_headroom_usd": round(cur_total - float(self.risk.hard_equity_floor), 4),
                 "live_balances_usd": {k.value: round(float(v), 4) for k, v in self.bals.items()},
+                "venue_rebalance": compute_venue_rebalance_status(
+                    self.bals,
+                    self.router.free_cash_by_venue,
+                    self.router.kalshi_shard_balances,
+                    rebalance_arbs_sent=self.rebalance_arbs_sent,
+                ),
                 "free_cash_usd": {k.value: round(float(v), 4) for k, v in self.router.free_cash_by_venue.items()},
                 "kalshi_shard_balances": {str(k): round(float(v), 4) for k, v in self.router.kalshi_shard_balances.items()},
                 "live_spots": {k: round(v, 4 if v < 10 else 2) for k, v in self.live_spots.items()},

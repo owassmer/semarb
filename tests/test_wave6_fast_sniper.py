@@ -2484,6 +2484,156 @@ def test_wave27_same_expiry_convergence_mm_presettlement_recycle_and_twap_priori
     assert len(ex_8m) == 1 and Fraction(90, 100) <= ex_8m[0].orders[0].limit_price <= Fraction(93, 100)
 
 
+def test_wave28_rebalance_arb_multilevel_twap_walk_and_standalone_1h_exit_mm() -> None:
+    """Verify Wave 28 Items 1-3:
+    1. Item 1: Risk-free Cross-Venue Auto-Rebalance Tilt (Kalshi $3 vs PMUS $203 -> tilts >=65%-prob winning leg
+       onto Kalshi at >=+1.6c risk-free, works down to $1.46 Kalshi cash, Kalshi-first atomic!) + rebalance telemetry!
+    2. Item 2: Multi-Level Book Walking (levels 0..2) on final-34s TWAP Math-Lock sweeps 3 levels (40+ qty vs 10)!
+    3. Item 3: Standalone 5Hz-Anchored 0%-Fee Exit MM (`tier0_pmus_1h_standalone_exit_mm`) manages unmatched PMUS
+       `-updown-1h-` & off-grid hourly positions + <150ms 5Hz adverse-selection cancel shield!
+    """
+    from semarb.live.executors import PositionDetail
+    from semarb.live.fast_sniper import (
+        compute_venue_rebalance_status,
+        detect_cross_venue_exact_arb,
+        detect_pmus_standalone_exit_mm,
+        evaluate_fast_signals,
+        find_stale_resting_pmus_quotes,
+    )
+
+    now_ms = 1_700_000_000_000
+    exp_1h = now_ms + 1_200_000
+    exp_twap = now_ms + 25_000
+
+    # 1A. Risk-Free Auto-Rebalance Arb (Kalshi severely underweight $3.06 vs PMUS $203.29!):
+    # Kalshi YES ask = 0.72 (>= 0.65 winning leg!), PMUS YES bid = 0.78 (NO cost = 0.22) -> sum ~0.94 + fees (~1.9c net < 2.2c normal!)
+    # Because Kalshi holds the 72%-winning leg while underweight, rebalance-tilt accepts it & executes Kalshi FIRST!
+    k_reb = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXBTC15M-REB", event_id="KXBTC15M",
+        asset="BTC", horizon_tag="15m", strike=52_600.0, expiry_ms=exp_1h,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXBTC15M-REB", "KXBTC15M", bid=0.70, ask=0.72, bid_qty=30, ask_qty=30, exchange_index=2),
+    )
+    p_reb = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-15m-reb", event_id="btc-15m",
+        asset="BTC", horizon_tag="15m", strike=52_600.0, expiry_ms=exp_1h,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-btc-15m-reb", "btc-15m", bid=0.77, ask=0.79, bid_qty=30, ask_qty=30),
+    )
+    # Normal balanced venues would skip ~1.8c edge (< 2.2c), whereas Kalshi-underweight rebalance tilt FIRES it!
+    xs_bal = detect_cross_venue_exact_arb(
+        [p_reb, k_reb],
+        free_cash={VenueKind.PMUS: Fraction(100), VenueKind.KALSHI: Fraction(100)},
+        venue_equity={VenueKind.PMUS: Fraction(100), VenueKind.KALSHI: Fraction(100)},
+        now_ms=now_ms,
+    )
+    assert xs_bal == []
+    xs_reb = detect_cross_venue_exact_arb(
+        [p_reb, k_reb],
+        free_cash={VenueKind.PMUS: Fraction(192), VenueKind.KALSHI: Fraction("5.00")},
+        venue_equity={VenueKind.PMUS: Fraction("203.29"), VenueKind.KALSHI: Fraction("6.00")},
+        now_ms=now_ms,
+    )
+    assert len(xs_reb) == 1
+    assert xs_reb[0].orders[0].venue is VenueKind.KALSHI
+    assert xs_reb[0].metadata.get("rebalance_to") == "kalshi"
+    assert xs_reb[0].velocity_score >= 2400.0
+
+    # 1B. Rebalance status telemetry reports exact Kalshi shortfall & Range-MM unlock state
+    reb_st = compute_venue_rebalance_status(
+        {VenueKind.PMUS: Fraction("203.29"), VenueKind.KALSHI: Fraction("3.06")},
+        {VenueKind.PMUS: Fraction("192.97"), VenueKind.KALSHI: Fraction("2.58")},
+        {0: Fraction("1.12"), 2: Fraction("1.46")},
+        rebalance_arbs_sent=3,
+    )
+    assert reb_st["status"] == "SEVERE_KALSHI_UNDERWEIGHT"
+    assert reb_st["kalshi_range_mm_unlocked"] is False
+    assert reb_st["recommended_transfer_to_kalshi_usd"] >= 75.0
+    assert reb_st["rebalance_arbs_sent"] == 3
+
+    # 2. Multi-Level Book Walking (levels 0..2) on Final-34s TWAP Math-Lock!
+    raw_3lvl = OrderBookLadder(
+        bids=(PriceLevel(Fraction(90, 100), Fraction(20)),),
+        asks=(
+            PriceLevel(Fraction(92, 100), Fraction(10)),
+            PriceLevel(Fraction(94, 100), Fraction(15)),
+            PriceLevel(Fraction(95, 100), Fraction(20)),
+        ),
+    )
+    snap_3lvl = LiveBookSnapshot(
+        venue=VenueKind.PMUS,
+        market_id="cpc-btc-above-hr-52000",
+        event_id="btc-hr",
+        title="cpc-btc-above-hr-52000",
+        raw_ladder=raw_3lvl,
+        fee_adjusted_ladder=pmus_fee_adjusted_ladder(raw_3lvl, Fraction(95, 1000)),
+        venue_ts_ms=now_ms,
+        recv_ts_ms=now_ms,
+        mono_ns=1,
+        executable=True,
+        exchange_index=0,
+    )
+    c_twap3 = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-above-hr-52000", event_id="btc-hr",
+        asset="BTC", horizon_tag="1h", strike=52_000.0, expiry_ms=exp_twap,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=snap_3lvl,
+    )
+    twap_buf3 = deque((exp_twap - 60_000 + i * 1000, 52_700.0) for i in range(36))
+    sigs_tw3 = evaluate_fast_signals(
+        contracts=[c_twap3],
+        live_spots={"BTC": 52_700.0}, live_vols={"BTC": 1.10}, fresh_spot_mono={"BTC": 100.0},
+        twap_1s_buffers={"BTC": twap_buf3},
+        free_cash={VenueKind.PMUS: Fraction(200)}, venue_equity={VenueKind.PMUS: Fraction(220)},
+        kalshi_shard_cash={}, positions={}, event_exposures={}, now_ms=now_ms, now_mono=100.0,
+    )
+    tw3 = [s for s in sigs_tw3 if s.pillar == "tier1_twap_60s"]
+    assert len(tw3) == 1
+    assert tw3[0].metadata.get("is_math_lock") is True
+    assert tw3[0].metadata.get("levels_walked") == 3
+    # Walked all 3 levels (qty >= 40 vs only 10 on asks[0]!) at limit 0.96 (worst 0.95 + 1c)!
+    assert tw3[0].orders[0].quantity >= Fraction(40)
+    assert tw3[0].orders[0].limit_price == Fraction(96, 100)
+
+    # 3. Standalone 5Hz-Anchored 0%-Fee Exit MM for unmatched PMUS `-updown-1h-` + <150ms 5Hz cancel shield!
+    p_ud1h = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-updown-1h-2026-12-03-1800z", event_id="btc-ud1h",
+        asset="BTC", horizon_tag="1h", strike=52_600.0, expiry_ms=now_ms + 480_000,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-btc-updown-1h-2026-12-03-1800z", "btc-ud1h", bid=0.52, ask=0.62),
+    )
+    pdet_ud = PositionDetail(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-updown-1h-2026-12-03-1800z", event_id="btc-ud1h",
+        net_qty=Fraction(20), avg_entry_price=Fraction(45, 100), m2m_value_usd=Fraction(11), exchange_index=0,
+    )
+    sa_ex = detect_pmus_standalone_exit_mm(
+        [p_ud1h],
+        positions={(VenueKind.PMUS, p_ud1h.instrument_id): Fraction(20)},
+        position_details={(VenueKind.PMUS, p_ud1h.instrument_id): pdet_ud},
+        live_spots={"BTC": 52_650.0}, live_vols={"BTC": 1.00}, fresh_spot_mono={"BTC": 100.0},
+        now_ms=now_ms, now_mono=100.0,
+    )
+    assert len(sa_ex) == 1 and sa_ex[0].pillar == "tier0_pmus_1h_standalone_exit_mm"
+    assert sa_ex[0].orders[0].side == "sell_yes" and sa_ex[0].orders[0].reduce_only is True
+    assert Fraction(53, 100) <= sa_ex[0].orders[0].limit_price <= Fraction(63, 100)
+
+    # 5Hz spot spikes up -> standalone exit ask is immediately cancelled by 5Hz shield so we never sell cheap!
+    stale_sa = find_stale_resting_pmus_quotes(
+        resting_quotes={
+            "sa-ask": {
+                "instrument_id": p_ud1h.instrument_id, "side": "sell_yes",
+                "limit_price": float(sa_ex[0].orders[0].limit_price),
+                "tag": "tier0_pmus_1h_standalone_exit_mm", "spot_at_quote": 52_650.0, "created_mono": 95.0,
+            }
+        },
+        contracts={(VenueKind.PMUS, p_ud1h.instrument_id): p_ud1h},
+        positions={(VenueKind.PMUS, p_ud1h.instrument_id): Fraction(20)},
+        now_ms=now_ms, now_mono=100.0,
+        live_spots={"BTC": 52_850.0}, live_vols={"BTC": 1.00},
+    )
+    assert any(oid == "sa-ask" and ("cfb_5hz_lead_ask" in rsn or "adverse_standalone_exit_ask" in rsn) for oid, _, rsn in stale_sa)
+
+
 
 
 

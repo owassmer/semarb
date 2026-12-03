@@ -959,12 +959,16 @@ function renderState(payload) {
   $('kpi-sent-rej').textContent = `Sent ${sent} · Rej ${rej}`;
   $('kpi-open-cnt').textContent = `${posCnt} pos · ${restCnt} rest`;
 
-  // Venues
+  // Venues + Wave 28 Item-1 Two-Venue Rebalance Status
+  const reb = st.venue_rebalance || {};
   $('v-pmus-bal').textContent = fmtUsd(bals.pmus);
-  $('v-pmus-ord').textContent = `${(st.open_orders_count || {}).pmus || 0} resting`;
+  $('v-pmus-ord').textContent = `${(st.open_orders_count || {}).pmus || 0} resting` + (reb.pmus_share_pct != null ? ` · ${reb.pmus_share_pct}% share` : '');
   $('v-kalshi-bal').textContent = fmtUsd(bals.kalshi);
-  $('v-kalshi-shards').textContent = `S0 Def: ${fmtUsd(shards['0'] ?? 0)} · S2 Crypto: ${fmtUsd(shards['2'] ?? 0)}`;
-  $('v-kalshi-ord').textContent = `${(st.open_orders_count || {}).kalshi || 0} resting`;
+  const rebNote = reb.recommended_transfer_to_kalshi_usd > 5
+    ? ` · Rebal +${fmtUsd(reb.recommended_transfer_to_kalshi_usd)} (${reb.kalshi_range_mm_unlocked ? 'Range ON' : 'Range<$18'})`
+    : (reb.kalshi_share_pct != null ? ` · ${reb.kalshi_share_pct}% share` : '');
+  $('v-kalshi-shards').textContent = `S0 Def: ${fmtUsd(shards['0'] ?? 0)} · S2 Crypto: ${fmtUsd(shards['2'] ?? 0)}${rebNote}`;
+  $('v-kalshi-ord').textContent = `${(st.open_orders_count || {}).kalshi || 0} resting` + (reb.rebalance_arbs_sent ? ` · ${reb.rebalance_arbs_sent} rebal-arbs` : '');
   $('v-cb-bal').textContent = fmtUsd(bals.perp);
   $('v-intl-meta').textContent = `Watching ${intl.active_markets_watched ?? 0} active Intl books`;
   $('v-intl-clar').textContent = `${intl.clarifications_seen ?? 0} clarif. alerts`;
