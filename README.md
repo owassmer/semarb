@@ -33,6 +33,9 @@ The [validation report](reports/validation.md) records the actual build results,
 | `execution_guards` | `FundedCredalRiskBudget` | Exact quote feasibility, funded sizing and recovery after a deficit |
 | `execution_guards` | `PhysicalQueueKernel`, `QueueCancelPolicy`, `exact_bss_stopping_tree` | Exact finite-step FIFO stopping and Brown–Smith–Sun information-relaxation dual bounds |
 | `execution_guards` | `FundedESR`, `DualESRMonitor`, `MixtureESRMonitor`, `FundedTicketLedger` | Funded evidence streams, shrunk likelihood-ratio mixtures, and opening-time escrow |
+| `latent.proposer` | `RecurrentBracketProposer` | Value-trained L-PDHG primal–dual bracket proposer (`L ↑, U ↓`, zero teacher labels) emitting verified rational `PrimalDualBracket`s |
+| `latent.refiner` | `LearnedRefinementSelector` | Pairwise-ranked neural selector predicting higher-order clique merges by bound gain per millisecond |
+| `latent.router` | `LearnedBasisRouter` | Online prototype router ranking cached basis regions ahead of exact FLINT verification |
 
 ## Behavior and interfaces
 
@@ -70,6 +73,6 @@ Semantic resolutions split one funded stake between upward and downward streams.
 
 ## Benchmarks
 
-`benchmark_exact_lp.py` compares complete append/solve workloads with rebuilding, including exact verification. `benchmarks/graph_pricing.py` increases grid width and treewidth while retaining an independently derived exact answer. `benchmarks/streaming_quotes.py` benchmarks `PersistentContextualSession` basis-region reuse on 3×3 and 5×5 odd-torus quote streams, frustrated odd-cycle clique merging, and 0-oracle dual-upper pruning. `benchmarks/queue_policy.py` evaluates persistent multi-order hidden-regime FIFO stopping with frozen dev→eval splits, generic mixture likelihood-ratio E-SR, exact Bayesian POMDP comparator, and Brown–Smith–Sun information-relaxation upper bounds.
+`benchmark_exact_lp.py` compares complete append/solve workloads with rebuilding, including exact verification. `benchmarks/graph_pricing.py` increases grid width and treewidth while retaining an independently derived exact answer. `benchmarks/streaming_quotes.py` benchmarks `PersistentContextualSession` basis-region reuse on 3×3 and 5×5 odd-torus quote streams, frustrated odd-cycle clique merging, and 0-oracle dual-upper pruning. `benchmarks/queue_policy.py` evaluates persistent multi-order hidden-regime FIFO stopping with frozen dev→eval splits, generic mixture likelihood-ratio E-SR, exact Bayesian POMDP comparator, and Brown–Smith–Sun information-relaxation upper bounds. `benchmarks/latent_proposer.py` evaluates Wave 2B's value-trained `RecurrentBracketProposer`, `LearnedRefinementSelector`, and `LearnedBasisRouter` on strictly held-out markets, graphs, and alternating multi-cone quote streams.
 
 Recorded results are in `reports/`. They are measurements of the supplied computational and execution models. Live profitability still depends on economically correct rulebook compilation, timely market data, available liquidity, realized execution costs, and capital deployment; those inputs are not established by a solver benchmark.

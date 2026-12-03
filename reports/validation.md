@@ -1,6 +1,6 @@
-# Wave 1 + Wave 2A Validation Report
+# Wave 1 + Wave 2A + Wave 2B Validation Report
 
-This report records the verified implementation, Lean 4 formal proofs, Python test results, and benchmark measurements for the exact semantic arbitrage core through Wave 2A.
+This report records the verified implementation, Lean 4 formal proofs, Python test results, and benchmark measurements for the exact semantic arbitrage core through Wave 2B.
 
 ## 1. Formal Verification (Lean 4.12.0 + Mathlib v4.12.0)
 
@@ -27,7 +27,7 @@ This report records the verified implementation, Lean 4 formal proofs, Python te
 
 - **Environment:** Python 3.12.13, HiGHS 1.16.1, python-flint 0.9.0, z3-solver 5.4.1, pytest 9.2.0.
 - **Command:** `python -m pytest -q`
-- **Result:** **225 passed, 0 failed** (211 base + 7 Wave 1 reconciled tests in `tests/test_wave1_reconciled.py` + 7 Wave 2A tests in `tests/test_wave2a.py`).
+- **Result:** **229 passed, 0 failed** (211 base + 7 Wave 1 reconciled tests in `tests/test_wave1_reconciled.py` + 7 Wave 2A tests in `tests/test_wave2a.py` + 4 Wave 2B tests in `tests/test_wave2b.py`).
 
 ## 3. Measured Benchmarks
 
@@ -78,3 +78,23 @@ This report records the verified implementation, Lean 4 formal proofs, Python te
   - True continuous-belief POMDP ceiling: **`8.992 ± 0.180`**
   - Control-variate `belief_pomdp` expected value (`R - Z`, unbiased): **`8.942 ± 0.180`**
   - Pathwise duality gap (`U - (R - Z) ≥ 0` on every order): **`+0.0499 ± 0.0095`** (certifying that `belief_pomdp` attains **99.45%** of the theoretical continuous-belief optimum, and quantifying the exact remaining gap for Wave 2B adaptive policies).
+
+### 3.5 Wave 2B Learned Primal–Dual Proposer, Structural Refiner & Basis Router (`reports/wave2b_benchmark.json`)
+
+Strictly separated train → held-out test splits; **100%** of neural outputs independently verified by exact rational certificate checkers (`verify_primal_dual_bracket`, `verify_pricing_bound`, `verify_certificate`).
+
+- **Value-Trained `RecurrentBracketProposer` (80 train → 60 held-out markets: 19 arb, 41 no-arb; mean exact $V^* = 0.12116$; zero teacher labels):**
+  | Arm | Verified | Mean $L$ | Mean $U$ | Mean Gap $U - L$ | Arb Detected | No-Arb Pruned ($U=0$) | Mean Steps | Mean ms |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|
+  | `zero_uniform_baseline` | 60/60 | 0.0000 | 4.3411 | 4.3411 | 0.0% | 0.0% | 0.0 | 1.32 |
+  | `untrained_proposer` | 60/60 | 0.0058 | 0.5510 | 0.5451 | 5.3% | 29.3% | 10.0 | 5.39 |
+  | `trained_proposer_pure` (0 LP, 0 oracle) | 60/60 | **0.0332** | **0.1711** | **0.1379** | **31.6%** | **51.2%** | 10.0 | 5.43 |
+  | `trained_proposer_halting` (early halt) | 60/60 | 0.0295 | 0.2008 | 0.1712 | 31.6% | 34.2% | **7.43** | **4.64** |
+  | `trained_proposer + polish + pool dual` | 60/60 | 0.0301 | **0.1212** | **0.0911** | 31.6% | **100.0%** | 7.43 | 5.99 |
+- **`LearnedRefinementSelector` (30 train → 25 held-out multi-cycle graphs, 32 candidate regions/graph):**
+  - `smallest_table_heuristic (top-1)`: `27.1%` capture; `random_candidate (top-1)`: `54.9%` capture.
+  - **`learned_top1`**: **`73.6%`** exact gap closure in **`4.56 ms`** vs. `215.2 ms` exhaustive (**`47.2×` speedup**, `1` vs `32` regions evaluated).
+  - **`learned_top2`**: **`78.0%`** exact gap closure in **`8.41 ms`** (**`25.6×` speedup**, `2` vs `32` regions evaluated).
+- **Hybrid `LearnedBasisRouter` (alternating 4-cone quote streams, 20 held-out queries):**
+  - **3×3 torus:** **`100.0%` top-1 hit rate (`20/20`)**, cutting exact FLINT checks from `45 → 20` (`2.25 → 1.00` checks/hit).
+  - **5×5 torus (33.5M worlds):** **`100.0%` top-1 hit rate (`15/15` hits on probe #1)**, cutting exact FLINT checks from `103 → 45` (`6.87 → 3.00` checks/hit including all 5 cone misses).
