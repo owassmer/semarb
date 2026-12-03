@@ -282,45 +282,54 @@ class UnifiedExecutionRouter:
             self.http.close()
 
     def sync_live_balances(self) -> dict[VenueKind, Fraction]:
-        """Read-only live balance sync across all 3 venues into `LiveRiskController`."""
-        out: dict[VenueKind, Fraction] = {}
+        """Read-only live balance sync across all 3 venues into `LiveRiskController` (429-resilient)."""
+        out: dict[VenueKind, Fraction] = dict(self.risk.current_equity_by_venue)
         if self.creds.pmus is not None:
-            path = "/v1/account/balances"
-            hdrs = {**self.creds.pmus.sign_headers("GET", path), "User-Agent": USER_AGENT}
-            r = self.http.get(f"{PMUS_API}{path}", headers=hdrs)
-            r.raise_for_status()
-            bals = r.json().get("balances") or []
-            if bals:
-                bp = _frac(bals[0].get("buyingPower")) or _frac(bals[0].get("currentBalance")) or Fraction(0)
-                out[VenueKind.PMUS] = bp
-                self.risk.update_venue_equity(VenueKind.PMUS, bp)
+            try:
+                path = "/v1/account/balances"
+                hdrs = {**self.creds.pmus.sign_headers("GET", path), "User-Agent": USER_AGENT}
+                r = self.http.get(f"{PMUS_API}{path}", headers=hdrs)
+                if r.status_code == 200:
+                    bals = r.json().get("balances") or []
+                    if bals:
+                        bp = _frac(bals[0].get("buyingPower")) or _frac(bals[0].get("currentBalance")) or Fraction(0)
+                        out[VenueKind.PMUS] = bp
+                        self.risk.update_venue_equity(VenueKind.PMUS, bp)
+            except Exception:
+                pass
         if self.creds.kalshi is not None:
-            path = "/trade-api/v2/portfolio/balance"
-            hdrs = {**self.creds.kalshi.sign_headers("GET", path), "User-Agent": USER_AGENT}
-            r = self.http.get(f"{KALSHI_BASE}{path}", headers=hdrs)
-            r.raise_for_status()
-            data = r.json()
-            bal = _frac(data.get("balance_dollars"))
-            if bal is None and data.get("balance") is not None:
-                bal = Fraction(int(data["balance"]), 100)
-            if bal is not None:
-                pv = _frac(data.get("portfolio_value_dollars")) or Fraction(0)
-                out[VenueKind.KALSHI] = bal + pv
-                self.risk.update_venue_equity(VenueKind.KALSHI, bal + pv)
+            try:
+                path = "/trade-api/v2/portfolio/balance"
+                hdrs = {**self.creds.kalshi.sign_headers("GET", path), "User-Agent": USER_AGENT}
+                r = self.http.get(f"{KALSHI_BASE}{path}", headers=hdrs)
+                if r.status_code == 200:
+                    data = r.json()
+                    bal = _frac(data.get("balance_dollars"))
+                    if bal is None and data.get("balance") is not None:
+                        bal = Fraction(int(data["balance"]), 100)
+                    if bal is not None:
+                        pv = _frac(data.get("portfolio_value_dollars")) or Fraction(0)
+                        out[VenueKind.KALSHI] = bal + pv
+                        self.risk.update_venue_equity(VenueKind.KALSHI, bal + pv)
+            except Exception:
+                pass
         if self.creds.coinbase is not None:
-            path = "/api/v3/brokerage/accounts"
-            hdrs = {**self.creds.coinbase.auth_headers("GET", "api.coinbase.com", path), "User-Agent": USER_AGENT}
-            r = self.http.get(f"{COINBASE_API}{path}", params={"limit": "30"}, headers=hdrs)
-            r.raise_for_status()
-            usd_total = Fraction(0)
-            for a in r.json().get("accounts") or []:
-                cur = str(a.get("currency") or "").upper()
-                if cur in ("USD", "USDC"):
-                    av = _frac((a.get("available_balance") or {}).get("value")) or Fraction(0)
-                    hd = _frac((a.get("hold") or {}).get("value")) or Fraction(0)
-                    usd_total += av + hd
-            out[VenueKind.PERP] = usd_total
-            self.risk.update_venue_equity(VenueKind.PERP, usd_total)
+            try:
+                path = "/api/v3/brokerage/accounts"
+                hdrs = {**self.creds.coinbase.auth_headers("GET", "api.coinbase.com", path), "User-Agent": USER_AGENT}
+                r = self.http.get(f"{COINBASE_API}{path}", params={"limit": "30"}, headers=hdrs)
+                if r.status_code == 200:
+                    usd_total = Fraction(0)
+                    for a in r.json().get("accounts") or []:
+                        cur = str(a.get("currency") or "").upper()
+                        if cur in ("USD", "USDC"):
+                            av = _frac((a.get("available_balance") or {}).get("value")) or Fraction(0)
+                            hd = _frac((a.get("hold") or {}).get("value")) or Fraction(0)
+                            usd_total += av + hd
+                    out[VenueKind.PERP] = usd_total
+                    self.risk.update_venue_equity(VenueKind.PERP, usd_total)
+            except Exception:
+                pass
         return out
 
     def preview_coinbase_order(self, req: LiveOrderRequest) -> dict[str, Any]:
@@ -450,28 +459,96 @@ class UnifiedExecutionRouter:
             error=None if accepted else str(body)[:240],
         )
 
+    def fetch_open_orders(self) -> dict[VenueKind, list[dict[str, Any]]]:
+        """Read-only live open-order inventory across PMUS and Kalshi."""
+        out: dict[VenueKind, list[dict[str, Any]]] = {VenueKind.PMUS: [], VenueKind.KALSHI: []}
+        if self.creds.pmus is not None:
+            try:
+                p = "/v1/orders/open"
+                r = self.http.get(f"{PMUS_API}{p}", headers={**self.creds.pmus.sign_headers("GET", p), "User-Agent": USER_AGENT})
+                if r.status_code == 200:
+                    out[VenueKind.PMUS] = list(r.json().get("orders") or [])
+            except Exception:
+                pass
+        if self.creds.kalshi is not None:
+            try:
+                p = "/trade-api/v2/portfolio/orders"
+                r = self.http.get(
+                    f"{KALSHI_BASE}{p}",
+                    params={"status": "resting"},
+                    headers={**self.creds.kalshi.sign_headers("GET", p), "User-Agent": USER_AGENT},
+                )
+                if r.status_code == 200:
+                    out[VenueKind.KALSHI] = list(r.json().get("orders") or [])
+            except Exception:
+                pass
+        return out
+
+    def fetch_positions(self) -> dict[tuple[VenueKind, str], Fraction]:
+        """Read-only live open contract positions across PMUS and Kalshi."""
+        pos: dict[tuple[VenueKind, str], Fraction] = {}
+        if self.creds.pmus is not None:
+            try:
+                p = "/v1/portfolio/positions"
+                r = self.http.get(f"{PMUS_API}{p}", headers={**self.creds.pmus.sign_headers("GET", p), "User-Agent": USER_AGENT})
+                if r.status_code == 200:
+                    raw = r.json().get("positions") or {}
+                    if isinstance(raw, dict):
+                        for slug, entry in raw.items():
+                            if isinstance(entry, dict):
+                                np_val = _frac(entry.get("netPosition") or entry.get("quantity") or entry.get("qty")) or Fraction(0)
+                                if np_val != 0:
+                                    pos[(VenueKind.PMUS, str(slug))] = np_val
+            except Exception:
+                pass
+        if self.creds.kalshi is not None:
+            try:
+                p = "/trade-api/v2/portfolio/positions"
+                r = self.http.get(f"{KALSHI_BASE}{p}", headers={**self.creds.kalshi.sign_headers("GET", p), "User-Agent": USER_AGENT})
+                if r.status_code == 200:
+                    for entry in r.json().get("market_positions") or []:
+                        tkr = str(entry.get("ticker") or "")
+                        cnt = _frac(entry.get("position")) or Fraction(0)
+                        if tkr and cnt != 0:
+                            pos[(VenueKind.KALSHI, tkr)] = cnt
+            except Exception:
+                pass
+        return pos
+
     def cancel_all_open_orders(self, *, dry_run: bool = True) -> dict[str, Any]:
         """Emergency cancel-all across all live venues (no-op when dry_run or unarmed)."""
         if dry_run or not self._armed:
             return {"dry_run": True, "cancelled": {"pmus": 0, "kalshi": 0, "coinbase": 0}}
         summary: dict[str, Any] = {}
-        # PMUS cancel open orders
+        # PMUS cancel all open orders via POST /v1/orders/open/cancel (+ individual fallback)
         if self.creds.pmus is not None:
             try:
-                p_list = "/v1/orders"
-                r = self.http.get(f"{PMUS_API}{p_list}", headers={**self.creds.pmus.sign_headers("GET", p_list), "User-Agent": USER_AGENT})
-                c_cnt = 0
-                if r.status_code == 200:
-                    for o in r.json().get("orders") or []:
+                p_bulk = "/v1/orders/open/cancel"
+                rb = self.http.post(
+                    f"{PMUS_API}{p_bulk}",
+                    json={},
+                    headers={**self.creds.pmus.sign_headers("POST", p_bulk), "User-Agent": USER_AGENT, "Content-Type": "application/json"},
+                )
+                c_cnt = len((rb.json().get("canceledOrderIds") or [])) if rb.status_code == 200 else 0
+                # Also sweep any stragglers individually via POST /v1/order/{id}/cancel
+                p_list = "/v1/orders/open"
+                rl = self.http.get(f"{PMUS_API}{p_list}", headers={**self.creds.pmus.sign_headers("GET", p_list), "User-Agent": USER_AGENT})
+                if rl.status_code == 200:
+                    for o in rl.json().get("orders") or []:
                         oid = o.get("id")
+                        mslug = o.get("marketSlug") or ""
                         if oid:
-                            p_del = f"/v1/orders/{oid}"
-                            self.http.delete(f"{PMUS_API}{p_del}", headers={**self.creds.pmus.sign_headers("DELETE", p_del), "User-Agent": USER_AGENT})
+                            p_del = f"/v1/order/{oid}/cancel"
+                            self.http.post(
+                                f"{PMUS_API}{p_del}",
+                                json={"marketSlug": mslug} if mslug else {},
+                                headers={**self.creds.pmus.sign_headers("POST", p_del), "User-Agent": USER_AGENT, "Content-Type": "application/json"},
+                            )
                             c_cnt += 1
                 summary["pmus"] = c_cnt
             except Exception as exc:
                 summary["pmus"] = f"err:{exc}"
-        # Kalshi cancel open orders
+        # Kalshi cancel open orders (try V2 delete first, fallback to V1 delete path)
         if self.creds.kalshi is not None:
             try:
                 p_list = "/trade-api/v2/portfolio/orders"
@@ -481,8 +558,11 @@ class UnifiedExecutionRouter:
                     for o in r.json().get("orders") or []:
                         oid = o.get("order_id")
                         if oid:
-                            p_del = f"/trade-api/v2/portfolio/events/orders/{oid}"
-                            self.http.delete(f"{KALSHI_BASE}{p_del}", headers={**self.creds.kalshi.sign_headers("DELETE", p_del), "User-Agent": USER_AGENT})
+                            p_v2 = f"/trade-api/v2/portfolio/events/orders/{oid}"
+                            rd = self.http.delete(f"{KALSHI_BASE}{p_v2}", headers={**self.creds.kalshi.sign_headers("DELETE", p_v2), "User-Agent": USER_AGENT})
+                            if rd.status_code not in (200, 204):
+                                p_v1 = f"/trade-api/v2/portfolio/orders/{oid}"
+                                self.http.delete(f"{KALSHI_BASE}{p_v1}", headers={**self.creds.kalshi.sign_headers("DELETE", p_v1), "User-Agent": USER_AGENT})
                             c_cnt += 1
                 summary["kalshi"] = c_cnt
             except Exception as exc:

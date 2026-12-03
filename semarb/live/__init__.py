@@ -43,6 +43,10 @@ from .lead_lag_bridge import (
     LeadLagDivergence,
     PMIntlLeadLagBridge,
 )
+from .live_trader import (
+    compute_blended_cfb_vol,
+    run_live_8h_trader,
+)
 from .options_feed import (
     CrossAssetMarketDataFeed,
     LiveOptionChainESReport,
@@ -156,4 +160,6 @@ __all__ = [
     "LeadLagDivergence",
     "ClarificationAlert",
     "PMIntlLeadLagBridge",
+    "compute_blended_cfb_vol",
+    "run_live_8h_trader",
 ]

@@ -15,3 +15,5 @@ data/
 reports/live_sessions/
 reports/live_paper_scorecard.json
 reports/live_paper_scorecard.md
+reports/live_trading_dashboard.md
+reports/live_trading_state.json

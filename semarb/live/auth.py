@@ -126,7 +126,18 @@ class KalshiSigner:
         if not key_id.strip() or not private_key_pem.strip():
             raise ValueError("Kalshi key_id and private_key_pem must be non-empty")
         self.key_id = key_id.strip()
-        loaded = serialization.load_pem_private_key(private_key_pem.encode("utf-8"), password=None)
+        cleaned = private_key_pem.strip().replace("\\n", "\n")
+        if "BEGIN " in cleaned:
+            loaded = serialization.load_pem_private_key(cleaned.encode("utf-8"), password=None)
+        else:
+            raw = base64.b64decode(cleaned)
+            try:
+                loaded = serialization.load_der_private_key(raw, password=None)
+            except Exception:
+                if len(raw) >= 32:
+                    loaded = ed25519.Ed25519PrivateKey.from_private_bytes(raw[:32])
+                else:
+                    raise
         if not isinstance(loaded, (rsa.RSAPrivateKey, ed25519.Ed25519PrivateKey)):
             raise ValueError(f"expected RSA or Ed25519 private key for Kalshi, got {type(loaded).__name__}")
         self._private_key: rsa.RSAPrivateKey | ed25519.Ed25519PrivateKey = loaded
@@ -297,10 +308,10 @@ def load_credentials(
 
     kalshi_signer: KalshiSigner | None = None
     k_id = merged.get("KALSHI_API_KEY_ID", "").strip()
+    k_raw = (merged.get("KALSHI_PRIVATE_KEY") or merged.get("KALSHI_PRIVATE_KEY_PEM") or "").strip()
     k_path = merged.get("KALSHI_PRIVATE_KEY_PATH", "").strip()
-    k_pem = merged.get("KALSHI_PRIVATE_KEY_PEM", "").strip()
-    if k_id and k_pem:
-        kalshi_signer = KalshiSigner(k_id, k_pem)
+    if k_id and k_raw:
+        kalshi_signer = KalshiSigner(k_id, k_raw)
     elif k_id and k_path:
         try:
             kalshi_signer = KalshiSigner.from_key_path(k_id, k_path)
