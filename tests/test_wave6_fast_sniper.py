@@ -703,9 +703,16 @@ def test_wave10_vector1_regime_gate_maker_lock_and_multibucket_partition() -> No
     assert len(mk_locks) == 1 and len(mk_locks[0].orders) == 2
     assert all(o.post_only is True for o in mk_locks[0].orders)
 
-    # Single-leg completion when already short A1 (-6 -> 6 * 0.19 = $1.14 >= $1.05) -> emits ONLY 1 buy_yes order on A2 (zero legging risk!)
+    # Single-leg completion when already short A1 (-6 -> 6 * 0.19 = $1.14 >= $1.05):
+    # With tight A2 ask=0.20, 1-leg IOC locks immediately; with wider A2 ask=0.21, 0%-fee 1-leg maker locks!
+    a2_mk = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETHD-T1524.99", event_id="KXETHD",
+        asset="ETH", horizon_tag="1h", strike=1524.99, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXETHD-T1524.99", "KXETHD", bid=0.19, ask=0.22, exchange_index=2),
+    )
     sigs_1leg = evaluate_range_inventory_hedges(
-        contracts=[a1, a2, r_eth],
+        contracts=[a1, a2_mk, r_eth],
         position_details={(VenueKind.KALSHI, "KXETH-B1522"): pos_long},
         positions={(VenueKind.KALSHI, "KXETH-B1522"): Fraction(7), (VenueKind.KALSHI, "KXETHD-T1519.99"): Fraction(-6)},
         kalshi_shard_cash={2: Fraction(80)},
@@ -820,6 +827,116 @@ def test_wave10_vector3_hourly_boundary_and_spring_coil_wings() -> None:
     )
     wings = [s for s in sigs_w if s.pillar == "tier2_spring_coil_wing"]
     assert len(wings) == 1 and wings[0].orders[0].post_only is True and wings[0].orders[0].limit_price == Fraction(8, 100)
+
+
+def test_wave11_locked_triangle_shield_single_leg_ioc_and_portfolio_delta_hedge() -> None:
+    """Verify Wave 11: locked triangle shield blocks dynamic exits from unwinding A1/A2, 1-leg IOC lock priority, and 0%-fee portfolio delta neutralizer."""
+    from semarb.live.executors import PositionDetail
+    from semarb.live.fast_sniper import (
+        compute_locked_triangle_quantities,
+        evaluate_dynamic_exits,
+        evaluate_portfolio_delta_hedges,
+        evaluate_range_inventory_hedges,
+        find_stale_resting_range_quotes,
+    )
+
+    now_ms = 1_700_000_000_000
+    exp_ms = now_ms + 1_800_000
+
+    a1 = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETHD-T1519.99", event_id="KXETHD",
+        asset="ETH", horizon_tag="1h", strike=1519.99, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXETHD-T1519.99", "KXETHD", bid=0.70, ask=0.72, exchange_index=2),
+    )
+    a2 = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETHD-T1524.99", event_id="KXETHD",
+        asset="ETH", horizon_tag="1h", strike=1524.99, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXETHD-T1524.99", "KXETHD", bid=0.20, ask=0.21, exchange_index=2),
+    )
+    r_eth = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETH-B1522", event_id="KXETH",
+        asset="ETH", horizon_tag="1h", strike=1520.00, cap_strike=1524.99, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="range",
+        book=_snap(VenueKind.KALSHI, "KXETH-B1522", "KXETH", bid=0.10, ask=0.28, exchange_index=2),
+    )
+
+    # 1. Exact locked triangle ledger: +7 Range, -7 A1, +7 A2 -> ALL 7 locked -> dynamic_exits MUST NOT unwind A1!
+    pos_map = {
+        (VenueKind.KALSHI, "KXETH-B1522"): Fraction(7),
+        (VenueKind.KALSHI, "KXETHD-T1519.99"): Fraction(-7),
+        (VenueKind.KALSHI, "KXETHD-T1524.99"): Fraction(7),
+    }
+    lk_above, lk_range = compute_locked_triangle_quantities([a1, a2, r_eth], pos_map)
+    assert lk_range["KXETH-B1522"] == 7 and lk_above["KXETHD-T1519.99"] == 7 and lk_above["KXETHD-T1524.99"] == 7
+
+    pos_a1_short = PositionDetail(
+        venue=VenueKind.KALSHI, instrument_id="KXETHD-T1519.99", event_id="KXETHD",
+        net_qty=Fraction(-7), avg_entry_price=Fraction(13, 100), m2m_value_usd=Fraction(200, 100), exchange_index=2,
+    )
+    # Without shield, NO exit proceeds (~0.27) vs cost (0.13) = 2.08x would fire exit_edge_flip; WITH shield -> ZERO exits!
+    ex_shielded = evaluate_dynamic_exits(
+        contracts=[a1],
+        position_details={(VenueKind.KALSHI, "KXETHD-T1519.99"): pos_a1_short},
+        live_spots={"ETH": 1528.0},
+        live_vols={"ETH": 1.0},
+        twap_1s_buffers={},
+        venue_equity={VenueKind.KALSHI: Fraction(100)},
+        now_ms=now_ms,
+        locked_above_qty=lk_above,
+    )
+    assert ex_shielded == []
+
+    # 2. Bug-B Fix: Single-leg IOC lock priority when we already hold +7 A2 and need ONLY -7 A1 (never buys 2x A2!)
+    pos_r_long = PositionDetail(
+        venue=VenueKind.KALSHI, instrument_id="KXETH-B1522", event_id="KXETH",
+        net_qty=Fraction(7), avg_entry_price=Fraction(19, 100), m2m_value_usd=Fraction(133, 100), exchange_index=2,
+    )
+    h1_single = evaluate_range_inventory_hedges(
+        contracts=[a1, a2, r_eth],
+        position_details={(VenueKind.KALSHI, "KXETH-B1522"): pos_r_long},
+        positions={(VenueKind.KALSHI, "KXETH-B1522"): Fraction(7), (VenueKind.KALSHI, "KXETHD-T1524.99"): Fraction(7)},
+        kalshi_shard_cash={2: Fraction(80)},
+        now_ms=now_ms,
+    )
+    assert len(h1_single) == 1 and h1_single[0].pillar == "tier0_range_triangle_lock"
+    assert len(h1_single[0].orders) == 1 and h1_single[0].orders[0].instrument_id == "KXETHD-T1519.99" and h1_single[0].orders[0].side == "sell_yes"
+
+    # 3. Portfolio Delta Neutralizer: heavy unlocked LONG BTC (+40 ATM) -> net delta >> +$10/1% -> posts 0%-fee sell_yes hedge!
+    c_btc_atm = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXBTCD-T52500", event_id="KXBTCD",
+        asset="BTC", horizon_tag="1h", strike=52_500.0, expiry_ms=exp_ms,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXBTCD-T52500", "KXBTCD", bid=0.49, ask=0.51, exchange_index=2),
+    )
+    deltas, d_sigs = evaluate_portfolio_delta_hedges(
+        contracts=[c_btc_atm],
+        positions={(VenueKind.KALSHI, "KXBTCD-T52500"): Fraction(40)},
+        locked_above_qty={},
+        locked_range_qty={},
+        live_spots={"BTC": 52_500.0},
+        live_vols={"BTC": 1.00},
+        kalshi_shard_cash={2: Fraction(85)},
+        now_ms=now_ms,
+    )
+    assert deltas.get("BTC", 0.0) >= 10.0
+    assert len(d_sigs) == 1 and d_sigs[0].pillar == "tier0_portfolio_delta_hedge"
+    assert d_sigs[0].orders[0].side == "sell_yes" and d_sigs[0].orders[0].post_only is True
+
+    # Ensure resting delta-hedge quote is NOT immediately killed by Range anchor_missing check!
+    stale_dh = find_stale_resting_range_quotes(
+        resting_quotes={
+            "dh-1": {
+                "instrument_id": "KXBTCD-T52500", "side": "sell_yes", "limit_price": 0.50,
+                "exchange_index": 2, "tag": "tier0_portfolio_delta_hedge", "a1": "", "a2": "", "created_mono": 95.0,
+            }
+        },
+        contracts={(VenueKind.KALSHI, "KXBTCD-T52500"): c_btc_atm},
+        positions={}, now_ms=now_ms, now_mono=100.0,
+    )
+    assert stale_dh == []
+
 
 
 

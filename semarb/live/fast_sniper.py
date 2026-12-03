@@ -932,6 +932,241 @@ def detect_kalshi_structural_arb(
     return signals
 
 
+def compute_locked_triangle_quantities(
+    contracts: list[TrackedContract],
+    positions: dict[tuple[VenueKind, str], Fraction],
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Wave 11 Exact Portfolio Lock Ledger: returns `(locked_above_by_ticker, locked_range_by_ticker)`.
+
+    Identifies every Kalshi `Range[K1, K2)` position that is already risk-free locked by paired
+    `Above(K1)` and `Above(K2)` positions (`Range + A2 - A1 == 0`) without double-counting shared strikes.
+    Passed into `evaluate_dynamic_exits` so profit/Kelly exits NEVER unwind a locked triangle hedge leg!
+    """
+    from collections import defaultdict
+
+    aboves_by_cluster: dict[tuple[str, int, int], list[TrackedContract]] = defaultdict(list)
+    ranges: list[TrackedContract] = []
+    for c in contracts:
+        if c.venue is not VenueKind.KALSHI or c.strike <= 0:
+            continue
+        if c.contract_kind == "above":
+            aboves_by_cluster[(c.asset, c.expiry_ms // 10_000, c.exchange_index)].append(c)
+        elif c.contract_kind == "range" and c.cap_strike is not None:
+            ranges.append(c)
+    for cl in aboves_by_cluster.values():
+        cl.sort(key=lambda x: x.strike)
+    ranges.sort(key=lambda x: (x.asset, x.expiry_ms, x.strike))
+
+    rem_pos: dict[str, float] = {
+        tkr: float(qty) for (v, tkr), qty in positions.items() if v is VenueKind.KALSHI and abs(float(qty)) >= 1.0
+    }
+    locked_above: dict[str, int] = {}
+    locked_range: dict[str, int] = {}
+
+    for r in ranges:
+        pos_r = rem_pos.get(r.instrument_id, 0.0)
+        if abs(pos_r) < 1.0:
+            continue
+        aboves = aboves_by_cluster.get((r.asset, r.expiry_ms // 10_000, r.exchange_index), [])
+        pair = _find_range_above_pair(r, aboves)
+        if pair is None:
+            continue
+        a1, a2 = pair
+        p1 = rem_pos.get(a1.instrument_id, 0.0)
+        p2 = rem_pos.get(a2.instrument_id, 0.0)
+        if pos_r > 0:
+            lk = max(0, int(min(pos_r, max(0.0, -p1), max(0.0, p2))))
+            if lk >= 1:
+                locked_range[r.instrument_id] = locked_range.get(r.instrument_id, 0) + lk
+                locked_above[a1.instrument_id] = locked_above.get(a1.instrument_id, 0) + lk
+                locked_above[a2.instrument_id] = locked_above.get(a2.instrument_id, 0) + lk
+                rem_pos[r.instrument_id] = pos_r - lk
+                rem_pos[a1.instrument_id] = p1 + lk
+                rem_pos[a2.instrument_id] = p2 - lk
+        else:
+            lk = max(0, int(min(-pos_r, max(0.0, p1), max(0.0, -p2))))
+            if lk >= 1:
+                locked_range[r.instrument_id] = locked_range.get(r.instrument_id, 0) + lk
+                locked_above[a1.instrument_id] = locked_above.get(a1.instrument_id, 0) + lk
+                locked_above[a2.instrument_id] = locked_above.get(a2.instrument_id, 0) + lk
+                rem_pos[r.instrument_id] = pos_r + lk
+                rem_pos[a1.instrument_id] = p1 - lk
+                rem_pos[a2.instrument_id] = p2 + lk
+
+    return locked_above, locked_range
+
+
+def evaluate_portfolio_delta_hedges(
+    *,
+    contracts: list[TrackedContract],
+    positions: dict[tuple[VenueKind, str], Fraction],
+    locked_above_qty: dict[str, int],
+    locked_range_qty: dict[str, int],
+    live_spots: dict[str, float],
+    live_vols: dict[str, float],
+    kalshi_shard_cash: dict[int, Fraction],
+    now_ms: int,
+    active_quote_sides: set[tuple[str, str]] | None = None,
+    delta_threshold_usd_per_1pct: float = 10.0,
+) -> tuple[dict[str, float], list[FastSignal]]:
+    """Wave 11 Portfolio Netting & Real-Time Risk-Off Delta Neutralizer (`tier0_portfolio_delta_hedge`).
+
+    Computes exact net UNLOCKED portfolio binary delta ($ P&L per +1% underlying move) per asset across
+    all held Above + Range contracts. Whenever `|delta_1pct| >= $10`, posts a 0%-fee `post_only` hedge
+    on the tightest liquid ATM Kalshi strike at fair or better, neutralizing directional crash risk!
+    """
+    from collections import defaultdict
+
+    contract_map = {(c.venue, c.instrument_id): c for c in contracts}
+    delta_1pct: dict[str, float] = defaultdict(float)
+
+    for (v, tkr), raw_q in positions.items():
+        q_f = float(raw_q)
+        if abs(q_f) < 1.0:
+            continue
+        c = contract_map.get((v, tkr))
+        if c is None:
+            continue
+        secs_left = (c.expiry_ms - now_ms) / 1000.0
+        if secs_left < 30.0:
+            continue
+        spot = live_spots.get(c.asset)
+        vol = live_vols.get(c.asset)
+        if not spot or not vol or spot <= 0:
+            continue
+        # Subtract locked risk-free triangle contracts so locked pairs contribute 0 delta!
+        lk = (
+            locked_range_qty.get(tkr, 0)
+            if c.contract_kind == "range"
+            else locked_above_qty.get(tkr, 0)
+        ) if v is VenueKind.KALSHI else 0
+        rem_abs = max(0.0, abs(q_f) - lk)
+        if rem_abs < 1.0:
+            continue
+        signed_unlocked = rem_abs if q_f > 0 else -rem_abs
+        d_lo = digital_delta_per_dollar(strike=c.strike, spot=spot, sigma_ann=max(0.18, vol), secs_left=secs_left)
+        if c.contract_kind == "range" and c.cap_strike is not None:
+            d_hi = digital_delta_per_dollar(strike=c.cap_strike, spot=spot, sigma_ann=max(0.18, vol), secs_left=secs_left)
+            d_unit = d_lo - d_hi
+        else:
+            d_unit = d_lo
+        delta_1pct[c.asset] += signed_unlocked * d_unit * (0.01 * spot)
+
+    rounded_deltas = {k: round(v, 2) for k, v in sorted(delta_1pct.items()) if abs(v) >= 0.05}
+    active_sides = active_quote_sides or set()
+    signals: list[FastSignal] = []
+
+    for asset, d_usd in delta_1pct.items():
+        if abs(d_usd) < delta_threshold_usd_per_1pct:
+            continue
+        spot = live_spots.get(asset)
+        vol = live_vols.get(asset)
+        if not spot or not vol or spot <= 0:
+            continue
+        need_sell_yes = d_usd > 0  # Net LONG underlying -> sell YES (= buy NO) to neutralize!
+        hedge_side = "sell_yes" if need_sell_yes else "buy_yes"
+
+        # Find tightest liquid ATM Kalshi Above contract with >= 5 min left
+        best_c: TrackedContract | None = None
+        best_score = -1.0
+        best_d1 = 0.0
+        best_fair = 0.5
+        for c in contracts:
+            if (
+                c.venue is not VenueKind.KALSHI
+                or c.asset != asset
+                or c.contract_kind != "above"
+                or c.book is None
+                or not c.book.executable
+                or c.book.best_bid is None
+                or c.book.best_ask is None
+            ):
+                continue
+            secs_left = (c.expiry_ms - now_ms) / 1000.0
+            if secs_left < 300.0 or secs_left > 5400.0:
+                continue
+            sprd = float(c.book.best_ask - c.book.best_bid)
+            if sprd > 0.03:
+                continue
+            mid = float((c.book.best_bid + c.book.best_ask) / 2)
+            if not (0.25 <= mid <= 0.75):
+                continue
+            if (c.instrument_id, hedge_side) in active_sides:
+                continue
+            d1 = digital_delta_per_dollar(strike=c.strike, spot=spot, sigma_ann=max(0.18, vol), secs_left=secs_left) * (0.01 * spot)
+            if d1 <= 0.05:
+                continue
+            p_fair, _ = asian_twap_binary_fair_prob(
+                strike=c.strike, spot=spot, sigma_ann=vol, secs_left=secs_left, observed_final_60s=None, vol_haircut=0.92
+            )
+            # Prefer contracts that ALSO reduce an existing same-direction position, with tight spread & high delta!
+            cur_p = float(positions.get((VenueKind.KALSHI, c.instrument_id), Fraction(0)))
+            reduces_existing = (cur_p >= 2.0 and need_sell_yes) or (cur_p <= -2.0 and not need_sell_yes)
+            sc = d1 / max(0.01, sprd) + (50.0 if reduces_existing else 0.0)
+            if sc > best_score:
+                best_score = sc
+                best_c = c
+                best_d1 = d1
+                best_fair = p_fair
+
+        if best_c is None or best_c.book is None or best_c.book.best_bid is None or best_c.book.best_ask is None:
+            continue
+        bb, ba = best_c.book.best_bid, best_c.book.best_ask
+        avail_cash = float(kalshi_shard_cash.get(best_c.exchange_index, Fraction(0)))
+        if avail_cash < 3.0:
+            continue
+
+        # 0%-fee `post_only` quote strictly at fair or better (within 1.5c cushion!)
+        if need_sell_yes:
+            lim_px = (ba - Fraction(1, 100)) if (ba - bb) >= Fraction(2, 100) else ba
+            if float(lim_px) < best_fair - 0.015 or lim_px <= bb:
+                continue
+            cost_per = 1.0 - float(lim_px)
+        else:
+            lim_px = (bb + Fraction(1, 100)) if (ba - bb) >= Fraction(2, 100) else bb
+            if float(lim_px) > best_fair + 0.015 or lim_px >= ba:
+                continue
+            cost_per = float(lim_px)
+
+        target_q = max(2, int(round((abs(d_usd) * 0.65) / max(0.05, best_d1))))
+        qty_n = int(min(target_q, 18, (avail_cash * 0.18) / max(0.05, cost_per)))
+        if qty_n >= 2 and qty_n * cost_per >= 1.05:
+            hrs = max(0.01, (best_c.expiry_ms - now_ms) / 3_600_000.0)
+            signals.append(
+                FastSignal(
+                    pillar="tier0_portfolio_delta_hedge",
+                    tier=0,
+                    venue=VenueKind.KALSHI,
+                    instrument_id=f"{best_c.instrument_id}-dHedge",
+                    event_id=best_c.event_id,
+                    description=(
+                        f"PORTFOLIO DELTA HEDGE ({asset} net {d_usd:+.1f}$/1%): 0%-Maker {hedge_side.upper()} "
+                        f"{qty_n} {best_c.instrument_id}@{float(lim_px):.2f} (fair {best_fair:.2f}, cuts {qty_n*best_d1:.1f}$/1% risk!)"
+                    ),
+                    hours_to_expiry=hrs,
+                    capital_usd=round(qty_n * cost_per, 2),
+                    velocity_score=2550.0 + abs(d_usd) * 5.0,
+                    orders=(
+                        LiveOrderRequest(
+                            venue=VenueKind.KALSHI,
+                            instrument_id=best_c.instrument_id,
+                            side=hedge_side,
+                            quantity=Fraction(qty_n),
+                            limit_price=lim_px,
+                            time_in_force="gtc",
+                            post_only=True,
+                            strategy_tag="tier0_portfolio_delta_hedge",
+                            exchange_index=best_c.exchange_index,
+                        ),
+                    ),
+                    metadata={"asset": asset, "delta_1pct": round(d_usd, 2), "fair": round(best_fair, 4)},
+                )
+            )
+
+    signals.sort(key=lambda s: -s.velocity_score)
+    return rounded_deltas, signals
+
+
 def evaluate_range_inventory_hedges(
     *,
     contracts: list[TrackedContract],
@@ -1023,9 +1258,78 @@ def evaluate_range_inventory_hedges(
         hrs = max(0.01, secs_left / 3600.0)
         ex_idx = r.exchange_index
 
-        # ---- H1: Instant Risk-Free Locked Triangle Hedge (Long Range + A2 + NO(A1) == $1; Short Range + A1 + NO(A2) == $2) ----
+        # ---- H1A (Wave 11 Bug-B Fix): Single-Leg IOC Completion FIRST when one hedge leg is ALREADY held! ----
+        # Prevents buying 2x on A2 when we already hold +Q on A2 (or -Q on A1)!
         locked_emitted = False
-        if unhedged_qty >= 2 and avail_cash >= 2.50:
+        if unhedged_qty >= 2 and avail_cash >= 2.0:
+            if is_long_range:
+                have_a1_s = max(0, int(-pos_a1) - already_locked)
+                have_a2_l = max(0, int(pos_a2) - already_locked)
+                if have_a2_l >= 2 and have_a1_s == 0 and b1.fee_adjusted_ladder.bids:
+                    cost_no_a1 = 1.0 - float(b1.fee_adjusted_ladder.bids[0].price)
+                    ref_a2 = float(b2.best_ask)
+                    net_1l = 1.0 - (entry_cost + ref_a2 + cost_no_a1)
+                    if net_1l >= 0.008:
+                        q_a1 = float(b1.raw_ladder.bids[0].quantity)
+                        qty_n = int(min(unhedged_qty, have_a2_l, q_a1, (avail_cash * 0.45) / max(0.05, 1.0 - float(b1.best_bid))))
+                        if qty_n >= 2 and qty_n * (1.0 - float(b1.best_bid)) >= 1.05:
+                            signals.append(
+                                FastSignal(
+                                    pillar="tier0_range_triangle_lock",
+                                    tier=0,
+                                    venue=VenueKind.KALSHI,
+                                    instrument_id=f"{r.instrument_id}-lock1A1",
+                                    event_id=r.event_id,
+                                    description=f"1-LEG IOC TRI-LOCK (Long {r.instrument_id}@{entry_cost:.2f}, already +{have_a2_l} A2): NO({a1.instrument_id})@{1-float(b1.best_bid):.2f} (+{net_1l*100:.1f}c!)",
+                                    hours_to_expiry=hrs,
+                                    capital_usd=round(qty_n * (1.0 - float(b1.best_bid)), 2),
+                                    velocity_score=3450.0 + net_1l * 500.0,
+                                    orders=(
+                                        LiveOrderRequest(
+                                            venue=VenueKind.KALSHI, instrument_id=a1.instrument_id, side="sell_yes",
+                                            quantity=Fraction(qty_n), limit_price=b1.best_bid, time_in_force="ioc",
+                                            strategy_tag="tier0_range_triangle_lock", exchange_index=ex_idx,
+                                            reduce_only=(pos_a1 >= qty_n),
+                                        ),
+                                    ),
+                                    metadata={"net_edge": round(net_1l, 4), "qty": qty_n, "range_ticker": r.instrument_id, "single_leg": True},
+                                )
+                            )
+                            locked_emitted = True
+                elif have_a1_s >= 2 and have_a2_l == 0 and b2.fee_adjusted_ladder.asks:
+                    cost_a2 = float(b2.fee_adjusted_ladder.asks[0].price)
+                    ref_no_a1 = 1.0 - float(b1.best_bid)
+                    net_1l = 1.0 - (entry_cost + cost_a2 + ref_no_a1)
+                    if net_1l >= 0.008:
+                        q_a2 = float(b2.raw_ladder.asks[0].quantity)
+                        qty_n = int(min(unhedged_qty, have_a1_s, q_a2, (avail_cash * 0.45) / max(0.05, float(b2.best_ask))))
+                        if qty_n >= 2 and qty_n * float(b2.best_ask) >= 1.05:
+                            signals.append(
+                                FastSignal(
+                                    pillar="tier0_range_triangle_lock",
+                                    tier=0,
+                                    venue=VenueKind.KALSHI,
+                                    instrument_id=f"{r.instrument_id}-lock1A2",
+                                    event_id=r.event_id,
+                                    description=f"1-LEG IOC TRI-LOCK (Long {r.instrument_id}@{entry_cost:.2f}, already -{have_a1_s} A1): +{a2.instrument_id}@{float(b2.best_ask):.2f} (+{net_1l*100:.1f}c!)",
+                                    hours_to_expiry=hrs,
+                                    capital_usd=round(qty_n * float(b2.best_ask), 2),
+                                    velocity_score=3450.0 + net_1l * 500.0,
+                                    orders=(
+                                        LiveOrderRequest(
+                                            venue=VenueKind.KALSHI, instrument_id=a2.instrument_id, side="buy_yes",
+                                            quantity=Fraction(qty_n), limit_price=b2.best_ask, time_in_force="ioc",
+                                            strategy_tag="tier0_range_triangle_lock", exchange_index=ex_idx,
+                                            reduce_only=(pos_a2 <= -qty_n),
+                                        ),
+                                    ),
+                                    metadata={"net_edge": round(net_1l, 4), "qty": qty_n, "range_ticker": r.instrument_id, "single_leg": True},
+                                )
+                            )
+                            locked_emitted = True
+
+        # ---- H1: Instant 2-Leg Risk-Free Locked Triangle Hedge (Long Range + A2 + NO(A1) == $1; Short Range + A1 + NO(A2) == $2) ----
+        if not locked_emitted and unhedged_qty >= 2 and avail_cash >= 2.50:
             if is_long_range and b2.fee_adjusted_ladder.asks and b1.fee_adjusted_ladder.bids:
                 cost_a2 = float(b2.fee_adjusted_ladder.asks[0].price)
                 cost_no_a1 = 1.0 - float(b1.fee_adjusted_ladder.bids[0].price)
@@ -1390,6 +1694,12 @@ def find_stale_resting_range_quotes(
             if r_pos < 1.0:
                 to_cancel.append((oid, ex_idx, "range_closed"))
                 continue
+
+        if tag == "tier0_portfolio_delta_hedge":
+            rc_dh = contracts.get((VenueKind.KALSHI, tkr))
+            if rc_dh is None or (rc_dh.expiry_ms - now_ms) < 180_000 or (now_mono - created_mono) >= 30.0:
+                to_cancel.append((oid, ex_idx, "delta_hedge_refresh"))
+            continue
 
         rc = contracts.get((VenueKind.KALSHI, str(q.get("range_ticker") or tkr)))
         if rc is None or (tag in ("tier1_replication_range_mm", "tier0_range_maker_lock") and (rc.expiry_ms - now_ms) < 90_000):
@@ -1874,6 +2184,7 @@ def evaluate_dynamic_exits(
     now_ms: int,
     kelly_fraction: float = 0.55,
     opra_stress: float = 1.0,
+    locked_above_qty: dict[str, int] | None = None,
 ) -> list[FastSignal]:
     """3-Pillar Alpha-Maximizing Dynamic Exit & Kelly Gamma-Harvesting Engine.
 
@@ -1884,14 +2195,17 @@ def evaluate_dynamic_exits(
     Pillar E3 (`exit_kelly_harvest`): When a winning position spikes >= 1.80x entry (or >= 1.45x
         inside the final 15 min) AND grows over-Kelly (>= 1.5x optimal Kelly target) near fair,
         trim the excess back down to optimal Kelly — banking cash profit while letting house-money ride!
+    Wave 11 Shield: NEVER touches contracts belonging to locked risk-free Range/Above triangles (`locked_above_qty`)!
     """
     if not position_details:
         return []
     contract_map = {(c.venue, c.instrument_id): c for c in contracts}
+    locked_map = locked_above_qty or {}
     exits: list[FastSignal] = []
 
     for key, pos in position_details.items():
-        abs_qty = int(abs(float(pos.net_qty)))
+        locked_n = int(locked_map.get(key[1], 0)) if key[0] is VenueKind.KALSHI else 0
+        abs_qty = max(0, int(abs(float(pos.net_qty))) - locked_n)
         if abs_qty < 1:
             continue
         c = contract_map.get(key)
@@ -2118,6 +2432,8 @@ class FastDualWSSniper:
         self.resting_range_quotes: dict[str, dict[str, Any]] = {}
         # Wave 9B Exact Per-Range Locked Quantity Ledger (prevents 2x over-locking when A1/A2 starts opposite!)
         self.locked_range_qty: dict[str, int] = {}
+        # Wave 11 Live Portfolio Net Unlocked Delta ($ per +1% underlying move)
+        self.portfolio_delta_1pct: dict[str, float] = {}
         self.ws_ticks_cfb = 0
         self.ws_frames_pmus = 0
         self.ws_frames_kalshi = 0
@@ -2703,19 +3019,26 @@ class FastDualWSSniper:
                 if abs(float(self.positions.get((VenueKind.KALSHI, rtkr), Fraction(0)))) < 1.0:
                     self.locked_range_qty.pop(rtkr, None)
 
-            # Tier-0A: Wave 9 Range Inventory Auto-Hedger (Risk-Free Triangle Lock + Profit IOC + 0%-Fee Exit MM!)
+            contracts_list = list(self.contracts.values())
+            # Wave 11 Exact Locked-Triangle Ledger: shields EVERY locked A1/A2 leg from dynamic exits!
+            locked_above_map, locked_range_map = compute_locked_triangle_quantities(contracts_list, self.positions)
+            merged_locked_range = dict(self.locked_range_qty)
+            for rtkr, lq in locked_range_map.items():
+                merged_locked_range[rtkr] = max(merged_locked_range.get(rtkr, 0), lq)
+
+            # Tier-0A: Wave 9/10/11 Range Inventory Auto-Hedger (1-Leg & 2-Leg Triangle Lock + 0%-Fee Maker Lock + Exit MM!)
             range_hedge_sigs = evaluate_range_inventory_hedges(
-                contracts=list(self.contracts.values()),
+                contracts=contracts_list,
                 position_details=self.position_details,
                 positions=self.positions,
                 kalshi_shard_cash=self.router.kalshi_shard_balances,
                 now_ms=now_ms,
                 active_range_quote_sides=active_range_sides,
-                locked_range_qty=self.locked_range_qty,
+                locked_range_qty=merged_locked_range,
             )
-            # Tier-0B: Dynamic Alpha Exits on Above/Binary positions (Edge-Flip +EV, Kelly Gamma-Harvest, 95c+ Early Recycle!)
+            # Tier-0B: Dynamic Alpha Exits on UNLOCKED Above/Binary positions (NEVER touches locked triangle legs!)
             exit_sigs = evaluate_dynamic_exits(
-                contracts=list(self.contracts.values()),
+                contracts=contracts_list,
                 position_details=self.position_details,
                 live_spots=self.live_spots,
                 live_vols=self.live_vols,
@@ -2724,9 +3047,22 @@ class FastDualWSSniper:
                 now_ms=now_ms,
                 kelly_fraction=self.params.kelly_fraction,
                 opra_stress=self.opra_stress,
+                locked_above_qty=locked_above_map,
+            )
+            # Tier-0C: Wave 11 Portfolio Netting & Real-Time Risk-Off Delta Neutralizer (0%-fee post_only!)
+            self.portfolio_delta_1pct, delta_hedge_sigs = evaluate_portfolio_delta_hedges(
+                contracts=contracts_list,
+                positions=self.positions,
+                locked_above_qty=locked_above_map,
+                locked_range_qty=merged_locked_range,
+                live_spots=self.live_spots,
+                live_vols=self.live_vols,
+                kalshi_shard_cash=self.router.kalshi_shard_balances,
+                now_ms=now_ms,
+                active_quote_sides=active_range_sides,
             )
             entry_sigs = evaluate_fast_signals(
-                contracts=list(self.contracts.values()),
+                contracts=contracts_list,
                 live_spots=self.live_spots,
                 live_vols=self.live_vols,
                 fresh_spot_mono=self.fresh_spot_mono,
@@ -2743,7 +3079,7 @@ class FastDualWSSniper:
                 opra_stress=self.opra_stress,
                 active_range_quote_sides=active_range_sides,
             )
-            sigs = range_hedge_sigs + exit_sigs + entry_sigs
+            sigs = range_hedge_sigs + exit_sigs + delta_hedge_sigs + entry_sigs
             self.last_eval_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             self.eval_runs += 1
             self.last_top_signals = sigs[:10]
@@ -2771,8 +3107,8 @@ class FastDualWSSniper:
                         self.in_flight_until[key] = now_mono + 8.0
                     elif sig.pillar == "tier1_twap_60s":
                         self.in_flight_until[key] = now_mono + 12.0
-                    elif sig.pillar in ("tier0_range_exit_mm", "tier0_range_maker_lock"):
-                        self.in_flight_until[key] = now_mono + 20.0
+                    elif sig.pillar in ("tier0_range_exit_mm", "tier0_range_maker_lock", "tier0_portfolio_delta_hedge"):
+                        self.in_flight_until[key] = now_mono + 25.0
                     elif sig.tier == 0:
                         self.in_flight_until[key] = now_mono + 15.0
                     elif sig.pillar == "tier1_replication_range_mm":
@@ -2848,8 +3184,8 @@ class FastDualWSSniper:
                             filled_leg = _extract_filled_qty(oreq.venue, res.response_body, oreq.quantity) if oreq.time_in_force == "ioc" else Fraction(0)
                             if is_multi_leg_arb and leg_idx == 0:
                                 leg1_filled_qty = filled_leg
-                            # Track resting 0%-fee Range & Maker-Lock quotes for Wave 9/10 sub-second Adverse-Selection Shield!
-                            if sig.pillar in ("tier1_replication_range_mm", "tier0_range_exit_mm", "tier0_range_maker_lock") and res.order_id and oreq.post_only:
+                            # Track resting 0%-fee Range, Maker-Lock & Delta-Hedge quotes for sub-second quote hygiene!
+                            if sig.pillar in ("tier1_replication_range_mm", "tier0_range_exit_mm", "tier0_range_maker_lock", "tier0_portfolio_delta_hedge") and res.order_id and oreq.post_only:
                                 md = sig.metadata or {}
                                 self.resting_range_quotes[res.order_id] = {
                                     "instrument_id": oreq.instrument_id,
@@ -3159,6 +3495,7 @@ class FastDualWSSniper:
                 },
                 "opra_tail_stress_mult": round(self.opra_stress, 4),
                 "opra_metrics": self.opra_metrics,
+                "portfolio_delta_1pct_usd": self.portfolio_delta_1pct,
                 "pm_intl_signal": self.pm_intl_telemetry,
                 "kalshi_write_enabled": True,
                 "kill_switch_tripped": self.risk.kill_switch_tripped,
