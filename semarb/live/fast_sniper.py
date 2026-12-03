@@ -152,37 +152,51 @@ def compute_breakout_pause_sides(
     *,
     threshold_bps: float = 35.0,
     lookback_ms: int = 90_000,
+    drift_threshold_bps: float = 45.0,
+    drift_lookback_ms: int = 300_000,
 ) -> dict[str, set[str]]:
-    """Wave 22 Vector-2: 5Hz Velocity Breakout Circuit-Breaker for passive crypto MM!
+    """Wave 22/26 Multi-Horizon 5Hz Breakout & Smooth-Drift Circuit-Breaker for passive crypto MM!
 
-    If BTC or an individual crypto asset moves >= +35bp in <= 90s, pauses counter-trend `sell_yes` entry
-    quotes across correlated crypto (never accumulate short gamma into a vertical squeeze!). If <= -35bp
-    in <= 90s, pauses counter-trend `buy_yes` entry quotes across correlated crypto!
+    Pauses counter-trend entry quotes across correlated crypto if EITHER:
+      1. Fast vertical velocity spike: >= 35bp in <= 90s; OR
+      2. Smooth directional drift (Wave 26 Vector 1): >= 45bp over <= 5m (stops steady -8bp/min slides
+         from sweeping passive MM quotes in low/normal vol without ever tripping the 90s spike guard!).
     """
     if not twap_1s_buffers:
         return {}
     crypto_syms = ("BTC", "ETH", "SOL", "XRP", "DOGE")
-    cutoff = now_ms - lookback_ms
+    cutoff_fast = now_ms - lookback_ms
+    cutoff_drift = now_ms - drift_lookback_ms
     paused: dict[str, set[str]] = {}
-    btc_dir = 0
+    btc_dirs: set[int] = set()
     for sym in crypto_syms:
         buf = twap_1s_buffers.get(sym)
         if not buf or len(buf) < 2:
             continue
-        pts = [px for ts, px in buf if ts >= cutoff and px > 0]
-        if len(pts) < 2:
-            continue
-        ret_bps = (pts[-1] / pts[0] - 1.0) * 10_000.0
-        if ret_bps >= threshold_bps:
-            paused.setdefault(sym, set()).add("sell_yes")
-            if sym == "BTC":
-                btc_dir = 1
-        elif ret_bps <= -threshold_bps:
-            paused.setdefault(sym, set()).add("buy_yes")
-            if sym == "BTC":
-                btc_dir = -1
-    if btc_dir != 0:
-        b_side = "sell_yes" if btc_dir > 0 else "buy_yes"
+        pts_fast = [px for ts, px in buf if ts >= cutoff_fast and px > 0]
+        if len(pts_fast) >= 2:
+            ret_fast = (pts_fast[-1] / pts_fast[0] - 1.0) * 10_000.0
+            if ret_fast >= threshold_bps:
+                paused.setdefault(sym, set()).add("sell_yes")
+                if sym == "BTC":
+                    btc_dirs.add(1)
+            elif ret_fast <= -threshold_bps:
+                paused.setdefault(sym, set()).add("buy_yes")
+                if sym == "BTC":
+                    btc_dirs.add(-1)
+        pts_drift = [px for ts, px in buf if ts >= cutoff_drift and px > 0]
+        if len(pts_drift) >= 20:
+            ret_drift = (pts_drift[-1] / pts_drift[0] - 1.0) * 10_000.0
+            if ret_drift >= drift_threshold_bps:
+                paused.setdefault(sym, set()).add("sell_yes")
+                if sym == "BTC":
+                    btc_dirs.add(1)
+            elif ret_drift <= -drift_threshold_bps:
+                paused.setdefault(sym, set()).add("buy_yes")
+                if sym == "BTC":
+                    btc_dirs.add(-1)
+    for d in btc_dirs:
+        b_side = "sell_yes" if d > 0 else "buy_yes"
         for sym in crypto_syms:
             paused.setdefault(sym, set()).add(b_side)
     return paused
@@ -581,7 +595,7 @@ def detect_cross_venue_exact_arb(
     free_cash: dict[VenueKind, Fraction],
     now_ms: int,
     max_trade_frac: float = 0.20,
-    min_net_profit_cents: float = 0.8,
+    min_net_profit_cents: float = 2.2,
 ) -> list[FastSignal]:
     """Find exact risk-free PMUS ↔ Kalshi pairs on identical `(asset, expiry_ms, strike)` ABOVE/UPDOWN contracts!
 
@@ -670,7 +684,8 @@ def detect_cross_venue_exact_arb(
                             strategy_tag="tier1_xvenue_arb",
                             exchange_index=kc.exchange_index,
                         )
-                        legs = (leg_p, leg_k) if pb.raw_ladder.asks[0].quantity <= kb.raw_ladder.bids[0].quantity else (leg_k, leg_p)
+                        # Wave 26 Atomic Legging: ALWAYS execute Kalshi FIRST (fast 1c book + synchronous exact fill_count -> zero unhedged PMUS skew!)
+                        legs = (leg_k, leg_p)
                         vel = (qty_n * net_edge) / (max(0.1, cap) * hrs) + 2000.0
                         signals.append(
                             FastSignal(
@@ -723,7 +738,8 @@ def detect_cross_venue_exact_arb(
                             time_in_force="ioc",
                             strategy_tag="tier1_xvenue_arb",
                         )
-                        legs = (leg_k, leg_p) if kb.raw_ladder.asks[0].quantity <= pb.raw_ladder.bids[0].quantity else (leg_p, leg_k)
+                        # Wave 26 Atomic Legging: ALWAYS execute Kalshi FIRST (fast 1c book + synchronous exact fill_count -> zero unhedged PMUS skew!)
+                        legs = (leg_k, leg_p)
                         vel = (qty_n * net_edge) / (max(0.1, cap) * hrs) + 2000.0
                         signals.append(
                             FastSignal(
@@ -956,27 +972,32 @@ def detect_pmus_kalshi_anchored_mm(
             continue
         mm_orders: list[LiveOrderRequest] = []
         l2_orders: list[LiveOrderRequest] = []
-        # Wave 13/18/20 Adaptive Cushion (with proven 5Hz CFB lead-cancel shield):
+        # Wave 13/18/20/26 Regime-Adaptive Black-Scholes Cushion (digital delta ~ 1/sigma!):
         #   - Macro shock (8:28:30-8:32:30 / 9:29-9:32 AM EST): >= +10c panic-catcher, max 8 qty
-        #   - Storm vol (>=1.70): >= +5c cushion, max 10 qty
-        #   - Elevated vol (1.35 <= vol < 1.70): >= +4c cushion, max 14 qty
-        #   - Calm vol (<1.35, 5Hz-shielded): >= +3c cushion, max 14 qty (captures 3x more 0%-fee spreads safely!)
+        #   - Ultra-low/normal vol (<1.00, 2x higher binary delta per bp & proven bleed regime!): >= +5c cushion, max 8 qty!
+        #   - Storm vol (>=1.70, proven +$75.14 / 71% WR regime!): >= +5c cushion, max 12 qty + L2 panic wall!
+        #   - Elevated vol (1.35 <= vol < 1.70): >= +4c cushion, max 12 qty
+        #   - Moderate calm (1.00 <= vol < 1.35, 5Hz-shielded): >= +3c cushion, max 12 qty
         if macro_shock:
             min_edge_c = 10
             max_tranche_q = 8
             cash_frac = 0.04
+        elif asset_vol < 1.00:
+            min_edge_c = 5
+            max_tranche_q = 8
+            cash_frac = 0.04
         elif asset_vol >= 1.70:
             min_edge_c = 5
-            max_tranche_q = 10
-            cash_frac = 0.06
+            max_tranche_q = 12
+            cash_frac = 0.07
         elif asset_vol >= 1.35:
             min_edge_c = 4
-            max_tranche_q = 14
-            cash_frac = 0.07
+            max_tranche_q = 12
+            cash_frac = 0.06
         else:
             min_edge_c = 3
-            max_tranche_q = 14
-            cash_frac = 0.07
+            max_tranche_q = 12
+            cash_frac = 0.06
         eff_mult = max(0.0, min(1.35, float(size_mult)))
         if eff_mult <= 0.01:
             continue
@@ -1824,10 +1845,10 @@ def detect_ladder_interpolation_mm(
         eff_im = max(0.0, min(1.35, float(size_mult)))
         if eff_im <= 0.01:
             continue
-        edge_c = 10 if macro_shk else (5 if (asset not in ("SPX", "NDX") and vol >= 1.70) else 4)
+        edge_c = 10 if macro_shk else (5 if (asset not in ("SPX", "NDX") and (vol >= 1.70 or vol < 1.00)) else 4)
         if eff_im < 0.99 and not macro_shk:
             edge_c += 1
-        max_interp_q = max(2, int(round((8 if macro_shk else (10 if vol >= 1.70 else 14)) * eff_im)))
+        max_interp_q = max(2, int(round((8 if (macro_shk or (asset not in ("SPX", "NDX") and vol < 1.00)) else 12) * eff_im)))
 
         for i in range(1, len(aboves) - 1):
             c_mid = aboves[i]
@@ -3964,8 +3985,10 @@ def evaluate_fast_signals(
         if has_pos or ev_used >= v_tot * 0.18:
             continue
 
-        # ---- PILLAR 2C (Wave 10/16): Pre-Catalyst / Asset-Class-Isolated OPRA-Stress Spring-Coil 8x-20x Wings! ----
-        # Uses equity OPRA stress (SPY/QQQ) ONLY on SPX/NDX and crypto OPRA stress (IBIT) ONLY on crypto!
+        # ---- PILLAR 2C (Wave 10/16/26): Pre-Catalyst / Asset-Class-Isolated Spring-Coil Wings ----
+        # Wave 26 Regression Purge: Live Window #27 caught a noisy IBIT OPRA spike (26.18% ES95 -> opra_stress=2.18)
+        # spamming ~$20 of 6-11c crypto lottery tickets in dead 0.55-0.92 normal vol!
+        # Require live crypto realized vol >= 1.60 before buying crypto convex wings & cap vol mult <= 1.50!
         now_dt_eval = datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc)
         utc_hr_eval = now_dt_eval.hour + now_dt_eval.minute / 60.0
         asset_opra = (
@@ -3973,14 +3996,16 @@ def evaluate_fast_signals(
             if c.asset in ("SPX", "NDX")
             else (opra_stress_crypto if opra_stress_crypto is not None else opra_stress)
         )
+        crypto_vol_ok = (c.asset in ("SPX", "NDX")) or (vol >= 1.60)
         if (
             secs_left >= 600.0
             and c.horizon_tag == "1h"
+            and crypto_vol_ok
             and is_catalyst_spring_coil_window(utc_hr_eval, asset_opra, asset=c.asset)
             and b.best_ask is not None
             and b.best_bid is not None
         ):
-            tail_vol = vol * max(1.30, asset_opra)
+            tail_vol = vol * min(1.50, max(1.25, asset_opra))
             p_tail, _ = asian_twap_binary_fair_prob(
                 strike=c.strike,
                 spot=spot,
@@ -4467,7 +4492,7 @@ class FastDualWSSniper:
         self.live_vols: dict[str, float] = {"BTC": 1.50, "ETH": 1.35, "SOL": 1.40, "XRP": 1.55, "DOGE": 1.65}
         self.fresh_spot_mono: dict[str, float] = {}
         self.twap_1s_buffers: dict[str, deque[tuple[int, float]]] = {
-            sym: deque(maxlen=180) for sym in ("BTC", "ETH", "SOL", "XRP", "DOGE", "SPX", "NDX")
+            sym: deque(maxlen=360) for sym in ("BTC", "ETH", "SOL", "XRP", "DOGE", "SPX", "NDX")
         }
         self.impulse_buffers: dict[str, deque[tuple[float, float]]] = {
             sym: deque(maxlen=60) for sym in ("BTC", "ETH", "SOL", "XRP", "DOGE", "SPX", "NDX")

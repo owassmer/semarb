@@ -2303,6 +2303,86 @@ def test_wave25_dual_anchor_exits_l2_open_panic_wall_and_twap_notional_cap() -> 
     assert len(x_micro) == 1 and x_micro[0].pillar == "tier1_xvenue_arb"
 
 
+def test_wave26_multi_horizon_drift_breaker_low_vol_shield_and_wing_purge() -> None:
+    """Verify Wave 26 Vector 1 + Regression Purges:
+    1. Multi-horizon 5-minute smooth-drift breaker pauses counter-trend MM on steady -50bp/4m drift even when 90s move < 35bp!
+    2. Ultra-low/normal vol (<1.00, 2x higher Black-Scholes binary delta!) widens PMUS MM cushion to 5c & trims max qty to 8!
+    3. Crypto tier2_spring_coil_wing is BLOCKED in low/normal vol (<1.60) even if noisy IBIT OPRA stress spikes to 2.18!
+    4. Cross-venue exact arb ALWAYS puts Kalshi as Leg 1 (synchronous exact fill_count -> zero unhedged PMUS skew!) and requires >= +2.2c net edge!
+    """
+    from semarb.live.fast_sniper import (
+        compute_breakout_pause_sides,
+        detect_cross_venue_exact_arb,
+        detect_pmus_kalshi_anchored_mm,
+        evaluate_fast_signals,
+    )
+
+    now_ms = 1_700_000_000_000
+    exp_1h = now_ms + 1_800_000
+
+    # 1. Smooth -55bp drift over 4 minutes (-13bp/min -> 90s move is only -20bp < 35bp!) STILL trips 5m drift breaker!
+    drift_buf = deque((now_ms - (240 - i) * 1000, 54_000.0 * (1.0 - 0.0055 * (i / 240.0))) for i in range(241))
+    paused = compute_breakout_pause_sides({"BTC": drift_buf}, now_ms)
+    assert "buy_yes" in paused.get("BTC", set()) and "buy_yes" in paused.get("SOL", set())
+    assert "sell_yes" not in paused.get("BTC", set())
+
+    # 2. Low/normal vol (0.85 < 1.00) widens PMUS MM cushion to 5c (45/55) & caps qty <= 8!
+    p_lv = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-lowvol", event_id="btc-hr",
+        asset="BTC", horizon_tag="1h", strike=53_400.0, expiry_ms=exp_1h,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-btc-lowvol", "btc-hr", bid=0.35, ask=0.65),
+    )
+    k_lv = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXBTCD-LOWVOL", event_id="KXBTCD",
+        asset="BTC", horizon_tag="1h", strike=53_400.0, expiry_ms=exp_1h,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXBTCD-LOWVOL", "KXBTCD", bid=0.49, ask=0.51, exchange_index=2),
+    )
+    s_lv = detect_pmus_kalshi_anchored_mm(
+        [p_lv, k_lv], free_cash={VenueKind.PMUS: Fraction(150)}, venue_equity={VenueKind.PMUS: Fraction(200)},
+        positions={}, event_exposures={}, now_ms=now_ms, live_vols={"BTC": 0.85}, live_spots={"BTC": 53_400.0},
+    )
+    assert len(s_lv) == 1
+    lv_px = {o.side: o.limit_price for o in s_lv[0].orders}
+    assert lv_px["buy_yes"] == Fraction(45, 100) and lv_px["sell_yes"] == Fraction(55, 100)
+    assert all(o.quantity <= Fraction(8) for o in s_lv[0].orders)
+
+    # 3. Noisy IBIT OPRA spike (2.18) in dead 0.85 vol MUST NOT buy crypto spring-coil lottery tickets!
+    p_wing = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpcsol-sol-above-hr-69", event_id="sol-hr",
+        asset="SOL", horizon_tag="1h", strike=69.5, expiry_ms=exp_1h,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpcsol-sol-above-hr-69", "sol-hr", bid=0.06, ask=0.10),
+    )
+    sigs_w = evaluate_fast_signals(
+        contracts=[p_wing], live_spots={"SOL": 68.0}, live_vols={"SOL": 0.85},
+        fresh_spot_mono={"SOL": 100.0}, twap_1s_buffers={},
+        free_cash={VenueKind.PMUS: Fraction(150)}, venue_equity={VenueKind.PMUS: Fraction(200)},
+        kalshi_shard_cash={}, positions={}, event_exposures={},
+        now_ms=now_ms, now_mono=100.0, opra_stress=2.18, opra_stress_crypto=2.18,
+    )
+    assert not any(s.pillar == "tier2_spring_coil_wing" for s in sigs_w)
+
+    # 4. Cross-venue exact arb ALWAYS executes Kalshi FIRST even when PMUS book is thinner, & skips 1.5c micro-edge!
+    p_thin = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-eth-thin", event_id="eth-15m",
+        asset="ETH", horizon_tag="15m", strike=1600.0, expiry_ms=exp_1h,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-eth-thin", "eth-15m", bid=0.60, ask=0.62, bid_qty=5.0, ask_qty=5.0),
+    )
+    k_thick = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETH15M-THICK", event_id="KXETH15M",
+        asset="ETH", horizon_tag="15m", strike=1600.0, expiry_ms=exp_1h,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXETH15M-THICK", "KXETH15M", bid=0.49, ask=0.51, bid_qty=50.0, ask_qty=50.0, exchange_index=2),
+    )
+    xs = detect_cross_venue_exact_arb(
+        [p_thin, k_thick], free_cash={VenueKind.PMUS: Fraction(150), VenueKind.KALSHI: Fraction(20)}, now_ms=now_ms,
+    )
+    assert len(xs) == 1 and xs[0].orders[0].venue is VenueKind.KALSHI and xs[0].orders[1].venue is VenueKind.PMUS
+
+
 
 
 
