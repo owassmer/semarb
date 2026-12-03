@@ -644,11 +644,12 @@ def test_wave10_vector1_regime_gate_maker_lock_and_multibucket_partition() -> No
     eff_trend = compute_kaufman_efficiency(trend_buf)
     assert eff_chop is not None and eff_chop < 0.05
     assert eff_trend is not None and eff_trend > 0.95
-    # Normal vol (<1.15) ALWAYS blocked; elevated choppy blocked; elevated trending & storm allowed; SPX/NDX allowed >=0.14!
+    # Normal vol (<1.15) ALWAYS blocked; choppy blocked EVEN in storm vol (Wave 17!); trending allowed; SPX/NDX allowed >=0.14!
     assert is_directional_regime_allowed(vol=1.02, kaufman_eff=0.80, asset="BTC") is False
     assert is_directional_regime_allowed(vol=1.35, kaufman_eff=eff_chop, asset="BTC") is False
     assert is_directional_regime_allowed(vol=1.35, kaufman_eff=eff_trend, asset="BTC") is True
-    assert is_directional_regime_allowed(vol=2.10, kaufman_eff=eff_chop, asset="BTC") is True
+    assert is_directional_regime_allowed(vol=2.10, kaufman_eff=eff_chop, asset="BTC") is False
+    assert is_directional_regime_allowed(vol=2.10, kaufman_eff=eff_trend, asset="BTC") is True
     assert is_directional_regime_allowed(vol=0.22, kaufman_eff=0.05, asset="SPX") is True
 
     # Verify evaluate_fast_signals blocks tier2_5hz_snipe in normal vol (<1.15) even on big impulse!
@@ -1454,6 +1455,123 @@ def test_wave16_xvenue_triangle_delta_aware_mm_and_opra_isolation() -> None:
     assert xtri[0].orders[0].instrument_id == "KXETH-B1515" and xtri[0].orders[0].side == "buy_yes"
     assert any(o.venue is VenueKind.PMUS and o.instrument_id == "cpceth-1520" and o.side == "buy_yes" for o in xtri[0].orders)
     assert any(o.venue is VenueKind.PMUS and o.instrument_id == "cpceth-1510" and o.side == "sell_yes" for o in xtri[0].orders)
+
+
+def test_wave17_avellaneda_skew_cash_scaling_5m_exit_mm_and_range_reserve() -> None:
+    """Verify Wave 17 Vector 2 + 2 Surgical Regression Purges:
+    1. Avellaneda-Stoikov inventory skew shifts BOTH bid & ask down when net long (+$10/1% -> -2c skew!) & scales qty up to 34 when PMUS cash >= $100!
+    2. New tier0_pmus_5m_exit_mm posts 0%-fee profit-taking exit quotes on held 5m PMUS positions + sub-second CFB cancel shield!
+    3. Kalshi tier1_replication_range_mm pauses when shard cash < $18 (prevents unhedged Range expiry bleed)!
+    """
+    from semarb.live.executors import PositionDetail
+    from semarb.live.fast_sniper import (
+        detect_kalshi_structural_arb,
+        detect_pmus_kalshi_anchored_mm,
+        detect_pmus_monotonicity_and_5m_mm,
+        find_stale_resting_pmus_quotes,
+    )
+
+    now_ms = 1_700_000_000_000
+    exp_15m = now_ms + 720_000
+    exp_5m = now_ms + 180_000
+
+    # 1. Avellaneda-Stoikov skew + high-cash edge scaling on PMUS Kalshi-anchored MM
+    p_btc = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpc-btc-updown-15m", event_id="pmus-btc-15m",
+        asset="BTC", horizon_tag="15m", strike=51_300.0, expiry_ms=exp_15m,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpc-btc-updown-15m", "pmus-btc-15m", bid=0.35, ask=0.65),
+    )
+    k_btc = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXBTC15M-TEST", event_id="KXBTC15M",
+        asset="BTC", horizon_tag="15m", strike=51_300.0, expiry_ms=exp_15m,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXBTC15M-TEST", "KXBTC15M", bid=0.49, ask=0.51, exchange_index=2),
+    )
+    # Zero delta -> symmetric around k_mid=50c (+/- 3c -> bid=47c, ask=53c)
+    s_flat = detect_pmus_kalshi_anchored_mm(
+        [p_btc, k_btc],
+        free_cash={VenueKind.PMUS: Fraction(200)}, venue_equity={VenueKind.PMUS: Fraction(230)},
+        positions={}, event_exposures={}, now_ms=now_ms, live_vols={"BTC": 1.50},
+        portfolio_delta_1pct={"BTC": 0.0},
+    )
+    px_flat = {o.side: o.limit_price for o in s_flat[0].orders}
+    assert px_flat["buy_yes"] == Fraction(47, 100) and px_flat["sell_yes"] == Fraction(53, 100)
+
+    # Net long +$10/1% -> skew_c = +2c -> adj_mid = 48c -> bid shifts down to 45c (+5c edge -> scales > 22 qty!), ask shifts down to 51c!
+    s_skew = detect_pmus_kalshi_anchored_mm(
+        [p_btc, k_btc],
+        free_cash={VenueKind.PMUS: Fraction(200)}, venue_equity={VenueKind.PMUS: Fraction(230)},
+        positions={}, event_exposures={}, now_ms=now_ms, live_vols={"BTC": 1.50},
+        portfolio_delta_1pct={"BTC": 10.0},
+    )
+    px_skew = {o.side: o.limit_price for o in s_skew[0].orders}
+    qty_skew = {o.side: int(o.quantity) for o in s_skew[0].orders}
+    assert px_skew["buy_yes"] == Fraction(45, 100) and px_skew["sell_yes"] == Fraction(51, 100)
+    assert qty_skew["buy_yes"] >= 25  # High-cash + >=5c edge dynamic scaling!
+
+    # 2. New tier0_pmus_5m_exit_mm on held 5m PMUS long position + sub-second CFB cancel shield!
+    p_sol_5m = TrackedContract(
+        venue=VenueKind.PMUS, instrument_id="cpcsol-sol-updown-5m", event_id="pmus-sol-5m",
+        asset="SOL", horizon_tag="5m", strike=63.50, expiry_ms=exp_5m,
+        fee_coeff=Fraction(95, 1000), exchange_index=0, contract_kind="above",
+        book=_snap(VenueKind.PMUS, "cpcsol-sol-updown-5m", "pmus-sol-5m", bid=0.44, ask=0.62),
+    )
+    pdet_sol = PositionDetail(
+        venue=VenueKind.PMUS, instrument_id="cpcsol-sol-updown-5m", event_id="pmus-sol-5m",
+        net_qty=Fraction(30), avg_entry_price=Fraction(46, 100), m2m_value_usd=Fraction(15), exchange_index=0,
+    )
+    s_5m_ex = detect_pmus_monotonicity_and_5m_mm(
+        [p_sol_5m],
+        free_cash={VenueKind.PMUS: Fraction(150)}, venue_equity={VenueKind.PMUS: Fraction(230)},
+        positions={(VenueKind.PMUS, "cpcsol-sol-updown-5m"): Fraction(30)},
+        event_exposures={}, live_spots={"SOL": 63.50}, live_vols={"SOL": 1.45},
+        fresh_spot_mono={"SOL": 100.0}, now_ms=now_ms, now_mono=100.5,
+        position_details={(VenueKind.PMUS, "cpcsol-sol-updown-5m"): pdet_sol},
+    )
+    assert len(s_5m_ex) == 1 and s_5m_ex[0].pillar == "tier0_pmus_5m_exit_mm"
+    assert s_5m_ex[0].orders[0].side == "sell_yes" and s_5m_ex[0].orders[0].reduce_only is True
+    assert s_5m_ex[0].orders[0].limit_price >= Fraction(52, 100)
+
+    # Sub-second CFB cancel shield cancels resting 5m exit ask @ 0.55 if SOL rockets so p_mod > 0.54!
+    stale_5m_ex = find_stale_resting_pmus_quotes(
+        resting_quotes={
+            "ex5m-1": {
+                "instrument_id": "cpcsol-sol-updown-5m", "side": "sell_yes", "limit_price": 0.55,
+                "tag": "tier0_pmus_5m_exit_mm", "created_mono": 98.0,
+            }
+        },
+        contracts={(VenueKind.PMUS, "cpcsol-sol-updown-5m"): p_sol_5m},
+        positions={(VenueKind.PMUS, "cpcsol-sol-updown-5m"): Fraction(30)},
+        now_ms=now_ms, now_mono=100.0, live_spots={"SOL": 64.20}, live_vols={"SOL": 1.45},
+    )
+    assert any(oid == "ex5m-1" and "adverse_5m_ask" in rsn for oid, _, rsn in stale_5m_ex)
+
+    # 3. Kalshi tier1_replication_range_mm pauses when Shard 2 cash < $18 (prevents unhedged Range expiry!)
+    a1 = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETHD-T1509.99", event_id="KXETHD",
+        asset="ETH", horizon_tag="1h", strike=1509.99, expiry_ms=exp_15m,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXETHD-T1509.99", "KXETHD", bid=0.59, ask=0.61, exchange_index=2),
+    )
+    a2 = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETHD-T1519.99", event_id="KXETHD",
+        asset="ETH", horizon_tag="1h", strike=1519.99, expiry_ms=exp_15m,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="above",
+        book=_snap(VenueKind.KALSHI, "KXETHD-T1519.99", "KXETHD", bid=0.39, ask=0.41, exchange_index=2),
+    )
+    r_w = TrackedContract(
+        venue=VenueKind.KALSHI, instrument_id="KXETH-B1515", event_id="KXETH",
+        asset="ETH", horizon_tag="1h", strike=1510.0, cap_strike=1519.99, expiry_ms=exp_15m,
+        fee_coeff=Fraction(7, 100), exchange_index=2, contract_kind="range",
+        book=_snap(VenueKind.KALSHI, "KXETH-B1515", "KXETH", bid=0.10, ask=0.30, exchange_index=2),
+    )
+    low_cash_sigs = detect_kalshi_structural_arb(
+        [a1, a2, r_w], kalshi_shard_cash={2: Fraction(10)}, venue_equity={VenueKind.KALSHI: Fraction(30)},
+        positions={}, event_exposures={}, now_ms=now_ms,
+    )
+    assert not any(s.pillar == "tier1_replication_range_mm" for s in low_cash_sigs)
+
 
 
 

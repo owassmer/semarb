@@ -119,11 +119,11 @@ def is_directional_regime_allowed(
     """
     if asset in ("SPX", "NDX"):
         return vol >= 0.14
-    if vol >= 1.80:
-        return True
     if vol < 1.15:
         return False
-    if kaufman_eff is not None and kaufman_eff < 0.12:
+    # Wave 17 Regression Purge: NEVER let storm vol (>=1.80) bypass Kaufman chop filter!
+    min_eff = 0.16 if vol >= 1.80 else 0.18
+    if kaufman_eff is not None and kaufman_eff < min_eff:
         return False
     return True
 
@@ -598,7 +598,7 @@ def detect_pmus_kalshi_anchored_mm(
             if pdet is None:
                 continue
             entry_cost = float(pdet.avg_entry_price)
-            tranche_q = min(30, int(abs(pos_q)))
+            tranche_q = min(45, int(abs(pos_q)))
             if pos_q > 0:
                 if (pc.instrument_id, "sell_yes") in active_sides:
                     continue
@@ -668,16 +668,25 @@ def detect_pmus_kalshi_anchored_mm(
         # Wave 13 Storm-Vol Adaptive Cushion: require >= +4c edge in storm vol (>=1.80) else >= +3c!
         asset_vol = float((live_vols or {}).get(pc.asset, 1.0))
         min_edge_c = 4 if asset_vol >= 1.80 else 3
-        # Wave 16 Portfolio-Delta-Aware Guard: NEVER add same-sign delta when |asset_delta| >= $12/1%!
+        # Wave 16/17 Portfolio-Delta-Aware Guard + Avellaneda-Stoikov Continuous Inventory Micro-Skew!
+        # Shifts BOTH bid & ask down by `skew_c` when net long (+1c per $5 delta, clamped [-3, +3]c) so
+        # incoming order flow magnetically mean-reverts inventory to $0 while paying us the full spread!
         d_asset = float((portfolio_delta_1pct or {}).get(pc.asset, 0.0))
+        skew_c = max(-3, min(3, int(round(d_asset / 5.0))))
+        adj_mid_c = max(8, min(92, k_mid_c - skew_c))
         allow_buy = d_asset < 12.0
         allow_sell = d_asset > -12.0
-        # Passive Bid >= +min_edge_c below Kalshi mid & strictly below PMUS ask!
-        q_bid_c = min(p_ask_c - 1, k_mid_c - min_edge_c)
+        # Passive Bid >= +min_edge_c below skewed Kalshi mid & strictly below PMUS ask!
+        q_bid_c = min(p_ask_c - 1, adj_mid_c - min_edge_c)
         if allow_buy and (pc.instrument_id, "buy_yes") not in active_sides and q_bid_c >= max(7, p_bid_c) and q_bid_c < p_ask_c:
             qb = Fraction(q_bid_c, 100)
-            qty_b = min(18, max(2, int((pmus_cash * 0.08) / float(qb))))
-            if qty_b * float(qb) >= 1.05 and qty_b * float(qb) <= pmus_cash * 0.14:
+            edge_bid_c = max(min_edge_c, k_mid_c - q_bid_c)
+            # Wave 17 Dynamic Cash-Pile & Edge Scaling: scale up to 34 contracts on >=+5c edge when PMUS cash >= $100!
+            hi_scale = pmus_cash >= 100.0 and edge_bid_c >= 5
+            max_q_b = 34 if hi_scale else 22
+            cash_frac_b = 0.12 if hi_scale else 0.08
+            qty_b = min(max_q_b, max(2, int((pmus_cash * cash_frac_b) / float(qb))))
+            if qty_b * float(qb) >= 1.05 and qty_b * float(qb) <= pmus_cash * 0.16:
                 mm_orders.append(
                     LiveOrderRequest(
                         venue=VenueKind.PMUS, instrument_id=pc.instrument_id, side="buy_yes",
@@ -685,12 +694,16 @@ def detect_pmus_kalshi_anchored_mm(
                         post_only=False, strategy_tag="tier1_pmus_kalshi_mm",
                     )
                 )
-        # Passive Ask >= +min_edge_c above Kalshi mid & strictly above PMUS bid!
-        q_ask_c = max(p_bid_c + 1, k_mid_c + min_edge_c)
+        # Passive Ask >= +min_edge_c above skewed Kalshi mid & strictly above PMUS bid!
+        q_ask_c = max(p_bid_c + 1, adj_mid_c + min_edge_c)
         if allow_sell and (pc.instrument_id, "sell_yes") not in active_sides and q_ask_c <= min(93, p_ask_c) and q_ask_c > p_bid_c and (not mm_orders or q_ask_c > q_bid_c):
             qa = Fraction(q_ask_c, 100)
-            qty_a = min(18, max(2, int((pmus_cash * 0.08) / (1.0 - float(qa)))))
-            if qty_a * (1.0 - float(qa)) >= 1.05 and qty_a * (1.0 - float(qa)) <= pmus_cash * 0.14:
+            edge_ask_c = max(min_edge_c, q_ask_c - k_mid_c)
+            hi_scale_a = pmus_cash >= 100.0 and edge_ask_c >= 5
+            max_q_a = 34 if hi_scale_a else 22
+            cash_frac_a = 0.12 if hi_scale_a else 0.08
+            qty_a = min(max_q_a, max(2, int((pmus_cash * cash_frac_a) / (1.0 - float(qa)))))
+            if qty_a * (1.0 - float(qa)) >= 1.05 and qty_a * (1.0 - float(qa)) <= pmus_cash * 0.16:
                 mm_orders.append(
                     LiveOrderRequest(
                         venue=VenueKind.PMUS, instrument_id=pc.instrument_id, side="sell_yes",
@@ -735,6 +748,7 @@ def detect_pmus_monotonicity_and_5m_mm(
     active_pmus_quote_sides: set[tuple[str, str]] | None = None,
     max_trade_frac: float = 0.22,
     portfolio_delta_1pct: dict[str, float] | None = None,
+    position_details: dict[tuple[VenueKind, str], PositionDetail] | None = None,
 ) -> list[FastSignal]:
     """Wave 13 Vector-1: Zero-Kalshi-Dependency PMUS Structural & 5m Micro-Spread Factory!
 
@@ -823,7 +837,8 @@ def detect_pmus_monotonicity_and_5m_mm(
                             )
                         )
 
-    # ---- P2: 0%-Fee PMUS 5m UpDown Micro-Spread Factory (12 expiries/hr, 5Hz CFB anchored!) ----
+    # ---- P2 & P2B: 0%-Fee PMUS 5m Profit-Taking Exit MM (`tier0_pmus_5m_exit_mm`) + 5m Micro-Spread Factory! ----
+    pdetails = position_details or {}
     for c in contracts:
         if (
             c.venue is not VenueKind.PMUS
@@ -836,31 +851,101 @@ def detect_pmus_monotonicity_and_5m_mm(
         ):
             continue
         secs_left = (c.expiry_ms - now_ms) / 1000.0
-        if not (90.0 <= secs_left <= 285.0):
-            continue
-        if abs(float(positions.get((VenueKind.PMUS, c.instrument_id), Fraction(0)))) >= 1.0:
-            continue
-        if float(event_exposures.get((VenueKind.PMUS, c.event_id), Fraction(0))) >= max(12.0, pmus_eq * 0.16):
-            continue
         spot = live_spots.get(c.asset)
         vol = live_vols.get(c.asset)
         if not spot or not vol or (now_mono - fresh_spot_mono.get(c.asset, 0.0)) > 4.0:
+            continue
+        pos_q = float(positions.get((VenueKind.PMUS, c.instrument_id), Fraction(0)))
+        p_bid_c = int(round(float(c.book.best_bid) * 100))
+        p_ask_c = int(round(float(c.book.best_ask) * 100))
+        p_mod, _ = asian_twap_binary_fair_prob(
+            strike=c.strike, spot=spot, sigma_ann=vol, secs_left=max(1.0, secs_left), observed_final_60s=None, vol_haircut=0.92
+        )
+        mod_c = int(round(p_mod * 100))
+
+        # P2B (Wave 17): 0%-Fee Profit-Taking Exit MM on HELD 5m PMUS positions (never sit passively to binary expiry!)
+        if abs(pos_q) >= 1.0:
+            if secs_left < 25.0:
+                continue
+            pdet = pdetails.get((VenueKind.PMUS, c.instrument_id))
+            if pdet is None:
+                continue
+            entry_cost = float(pdet.avg_entry_price)
+            tranche_q = min(40, int(abs(pos_q)))
+            hrs = max(0.01, secs_left / 3600.0)
+            if pos_q > 0:
+                if (c.instrument_id, "sell_yes") in active_sides:
+                    continue
+                min_exit_c = max(p_bid_c + 1, int(round(entry_cost * 100)) + 3, mod_c + 2)
+                q_exit_c = max(min_exit_c, min(p_ask_c - 1, mod_c + 5))
+                if p_bid_c < q_exit_c <= 95 and tranche_q >= 1:
+                    qx = Fraction(q_exit_c, 100)
+                    signals.append(
+                        FastSignal(
+                            pillar="tier0_pmus_5m_exit_mm",
+                            tier=0,
+                            venue=VenueKind.PMUS,
+                            instrument_id=f"{c.instrument_id}-5mExitMM",
+                            event_id=c.event_id,
+                            description=f"0%-FEE PMUS 5M EXIT MM: Offer {tranche_q} {c.instrument_id}@{float(qx):.2f} (cost ${entry_cost:.2f}, 5Hz fair {p_mod:.2f}, mkt {p_bid_c}/{p_ask_c}c!)",
+                            hours_to_expiry=hrs,
+                            capital_usd=round(tranche_q * float(qx), 2),
+                            velocity_score=2640.0 + (float(qx) - entry_cost) * 100.0,
+                            orders=(
+                                LiveOrderRequest(
+                                    venue=VenueKind.PMUS, instrument_id=c.instrument_id, side="sell_yes",
+                                    quantity=Fraction(tranche_q), limit_price=qx, time_in_force="gtc",
+                                    post_only=False, strategy_tag="tier0_pmus_5m_exit_mm", reduce_only=True,
+                                ),
+                            ),
+                            metadata={"event_id": c.event_id, "p_mod": round(p_mod, 4), "asset": c.asset},
+                        )
+                    )
+            else:
+                if (c.instrument_id, "buy_yes") in active_sides:
+                    continue
+                entry_yes_c = int(round((1.0 - entry_cost) * 100))
+                max_exit_c = min(p_ask_c - 1, entry_yes_c - 3, mod_c - 2)
+                q_exit_c = min(max_exit_c, max(p_bid_c + 1, mod_c - 5))
+                if 5 <= q_exit_c < p_ask_c and tranche_q >= 1:
+                    qx = Fraction(q_exit_c, 100)
+                    signals.append(
+                        FastSignal(
+                            pillar="tier0_pmus_5m_exit_mm",
+                            tier=0,
+                            venue=VenueKind.PMUS,
+                            instrument_id=f"{c.instrument_id}-5mExitMM",
+                            event_id=c.event_id,
+                            description=f"0%-FEE PMUS 5M EXIT MM: Bid {tranche_q} {c.instrument_id}@{float(qx):.2f} (short@{entry_yes_c}c, 5Hz fair {p_mod:.2f}, mkt {p_bid_c}/{p_ask_c}c!)",
+                            hours_to_expiry=hrs,
+                            capital_usd=round(tranche_q * float(qx), 2),
+                            velocity_score=2640.0 + (entry_yes_c - q_exit_c),
+                            orders=(
+                                LiveOrderRequest(
+                                    venue=VenueKind.PMUS, instrument_id=c.instrument_id, side="buy_yes",
+                                    quantity=Fraction(tranche_q), limit_price=qx, time_in_force="gtc",
+                                    post_only=False, strategy_tag="tier0_pmus_5m_exit_mm", reduce_only=True,
+                                ),
+                            ),
+                            metadata={"event_id": c.event_id, "p_mod": round(p_mod, 4), "asset": c.asset},
+                        )
+                    )
+            continue
+
+        if not (90.0 <= secs_left <= 285.0):
+            continue
+        if float(event_exposures.get((VenueKind.PMUS, c.event_id), Fraction(0))) >= max(12.0, pmus_eq * 0.16):
             continue
         sprd = float(c.book.best_ask - c.book.best_bid)
         if sprd < 0.06:
             continue
         p_mid = float((c.book.best_bid + c.book.best_ask) / 2)
-        p_mod, _ = asian_twap_binary_fair_prob(
-            strike=c.strike, spot=spot, sigma_ann=vol, secs_left=secs_left, observed_final_60s=None, vol_haircut=0.92
-        )
         # Safety gate: ONLY quote wide 5m books when 5Hz CFB model agrees within 12c of market mid!
         if abs(p_mod - p_mid) > 0.12:
             continue
         p_anchor = 0.5 * p_mod + 0.5 * p_mid
         if not (0.12 <= p_anchor <= 0.88):
             continue
-        p_bid_c = int(round(float(c.book.best_bid) * 100))
-        p_ask_c = int(round(float(c.book.best_ask) * 100))
         anc_c = int(round(p_anchor * 100))
         edge_c = 5 if vol >= 1.80 else 4
         orders_5m: list[LiveOrderRequest] = []
@@ -940,7 +1025,7 @@ def find_stale_resting_pmus_quotes(
         k_anchor = str(q.get("k_anchor") or "")
         created_mono = float(q.get("created_mono") or 0.0)
 
-        age_lim = 25.0 if tag == "tier1_pmus_5m_mm" else max_age_sec
+        age_lim = 25.0 if tag in ("tier1_pmus_5m_mm", "tier0_pmus_5m_exit_mm") else max_age_sec
         if now_mono - created_mono >= age_lim:
             to_cancel.append((oid, slug, "max_age"))
             continue
@@ -949,7 +1034,7 @@ def find_stale_resting_pmus_quotes(
         if tag in ("tier1_pmus_kalshi_mm", "tier1_pmus_5m_mm") and pos_qty >= 1.0:
             to_cancel.append((oid, slug, "entry_filled"))
             continue
-        if tag == "tier0_pmus_kalshi_exit_mm" and pos_qty < 1.0:
+        if tag in ("tier0_pmus_kalshi_exit_mm", "tier0_pmus_5m_exit_mm") and pos_qty < 1.0:
             to_cancel.append((oid, slug, "exit_filled"))
             continue
 
@@ -988,8 +1073,8 @@ def find_stale_resting_pmus_quotes(
             to_cancel.append((oid, slug, "near_expiry"))
             continue
 
-        # Wave 13: 5Hz CFB spot shield for PMUS 5m micro-spread quotes!
-        if tag == "tier1_pmus_5m_mm":
+        # Wave 13/17: 5Hz CFB spot shield for PMUS 5m entry & exit quotes!
+        if tag in ("tier1_pmus_5m_mm", "tier0_pmus_5m_exit_mm"):
             sp = (live_spots or {}).get(pc.asset)
             vl = (live_vols or {}).get(pc.asset)
             if not sp or not vl:
@@ -1000,10 +1085,11 @@ def find_stale_resting_pmus_quotes(
                 secs_left=max(1.0, (pc.expiry_ms - now_ms) / 1000.0),
                 observed_final_60s=None, vol_haircut=0.92,
             )
-            if side == "buy_yes" and px > p_mod - 0.020:
-                to_cancel.append((oid, slug, f"adverse_5m_bid({px:.2f}>{p_mod - 0.020:.2f})"))
-            elif side == "sell_yes" and px < p_mod + 0.020:
-                to_cancel.append((oid, slug, f"adverse_5m_ask({px:.2f}<{p_mod + 0.020:.2f})"))
+            cush_5m = 0.010 if tag == "tier0_pmus_5m_exit_mm" else 0.020
+            if side == "buy_yes" and px > p_mod - cush_5m:
+                to_cancel.append((oid, slug, f"adverse_5m_bid({px:.2f}>{p_mod - cush_5m:.2f})"))
+            elif side == "sell_yes" and px < p_mod + cush_5m:
+                to_cancel.append((oid, slug, f"adverse_5m_ask({px:.2f}<{p_mod + cush_5m:.2f})"))
             continue
 
         kc = contracts.get((VenueKind.KALSHI, k_anchor))
@@ -1123,13 +1209,15 @@ def detect_ladder_interpolation_mm(
             int_c = int(round(p_interp * 100))
             mm_orders: list[LiveOrderRequest] = []
             d_asset = float((portfolio_delta_1pct or {}).get(asset, 0.0))
+            skew_i = max(-3, min(3, int(round(d_asset / 5.0))))
+            adj_int_c = max(8, min(92, int_c - skew_i))
             allow_buy = d_asset < 12.0
             allow_sell = d_asset > -12.0
 
-            q_bid_c = min(ba_c - 1, int_c - edge_c)
+            q_bid_c = min(ba_c - 1, adj_int_c - edge_c)
             if allow_buy and (c_mid.instrument_id, "buy_yes") not in active_sides and q_bid_c >= max(7, bb_c) and q_bid_c < ba_c:
                 qb = Fraction(q_bid_c, 100)
-                qty_b = min(15, max(2, int((avail_cash * 0.06) / float(qb))))
+                qty_b = min(22 if avail_cash >= 100.0 else 15, max(2, int((avail_cash * 0.07) / float(qb))))
                 if qty_b * float(qb) >= 1.05 and qty_b * float(qb) <= avail_cash * 0.12:
                     mm_orders.append(
                         LiveOrderRequest(
@@ -1139,7 +1227,7 @@ def detect_ladder_interpolation_mm(
                             strategy_tag="tier1_ladder_interp_mm", exchange_index=ex_idx,
                         )
                     )
-            q_ask_c = max(bb_c + 1, int_c + edge_c)
+            q_ask_c = max(bb_c + 1, adj_int_c + edge_c)
             if (
                 allow_sell
                 and (c_mid.instrument_id, "sell_yes") not in active_sides
@@ -1148,7 +1236,7 @@ def detect_ladder_interpolation_mm(
                 and (not mm_orders or q_ask_c > q_bid_c)
             ):
                 qa = Fraction(q_ask_c, 100)
-                qty_a = min(15, max(2, int((avail_cash * 0.06) / (1.0 - float(qa)))))
+                qty_a = min(22 if avail_cash >= 100.0 else 15, max(2, int((avail_cash * 0.07) / (1.0 - float(qa)))))
                 if qty_a * (1.0 - float(qa)) >= 1.05 and qty_a * (1.0 - float(qa)) <= avail_cash * 0.12:
                     mm_orders.append(
                         LiveOrderRequest(
@@ -1861,8 +1949,10 @@ def detect_kalshi_structural_arb(
                         )
 
             # S3: Exact Model-Free Replication-Backed 0%-Fee Range Quoting (ZERO vol model! Uses 1c-wide Above(K1) - Above(K2)!)
+            # Wave 17 Cash-Reserve Gate: require >= $18 free shard cash so filled Range buckets can ALWAYS be triangle-locked!
             if (
-                b1.best_bid is not None and b1.best_ask is not None
+                avail_cash >= 18.0
+                and b1.best_bid is not None and b1.best_ask is not None
                 and b2.best_bid is not None and b2.best_ask is not None
                 and rb.best_bid is not None and rb.best_ask is not None
                 and float(b1.best_ask - b1.best_bid) <= 0.03
@@ -3253,15 +3343,15 @@ def evaluate_fast_signals(
                     min_edge_ioc += 0.015  # Only pay Kalshi taker fees on massive >=8-9c impulses; else 0%-fee maker!
                 maker_min_edge = 0.050
 
-                # BUY YES latency snipe (only when 5Hz spot ACTUALLY jumped UP: d_prob >= +5.5c!)
+                # BUY YES latency snipe (only when 5Hz spot ACTUALLY jumped UP: d_prob >= +5.5c! Wave 17: max cost <= 0.68!)
                 if d_prob >= 0.055 and b.fee_adjusted_ladder.asks and b.best_ask is not None:
                     fee_ask = float(b.fee_adjusted_ladder.asks[0].price)
                     raw_ask = b.best_ask
                     edge_yes = p_imp - fee_ask
-                    use_taker = edge_yes >= (min_edge_ioc + (0.01 if c.venue is VenueKind.PMUS else 0.0)) and 0.08 <= float(raw_ask) <= 0.85
+                    use_taker = edge_yes >= (min_edge_ioc + (0.01 if c.venue is VenueKind.PMUS else 0.0)) and 0.08 <= float(raw_ask) <= 0.68
                     use_passive_maker = (
                         (not use_taker)
-                        and 0.10 <= float(raw_ask) <= 0.85
+                        and 0.10 <= float(raw_ask) <= 0.68
                         and (p_imp - (float(raw_ask) - 0.01)) >= maker_min_edge
                     )
                     if use_taker or use_passive_maker:
@@ -3321,7 +3411,7 @@ def evaluate_fast_signals(
                                         )
                                     )
 
-                # BUY NO (= SELL YES) latency snipe (only when 5Hz spot ACTUALLY dropped DOWN: d_prob <= -5.5c!)
+                # BUY NO (= SELL YES) latency snipe (only when 5Hz spot ACTUALLY dropped DOWN: d_prob <= -5.5c! Wave 17: max NO cost <= 0.68!)
                 if d_prob <= -0.055 and b.fee_adjusted_ladder.bids and b.best_bid is not None:
                     fee_bid = float(b.fee_adjusted_ladder.bids[0].price)
                     raw_bid = b.best_bid
@@ -3329,10 +3419,10 @@ def evaluate_fast_signals(
                     no_fee_cost = 1.0 - fee_bid
                     raw_no_cost = 1.0 - float(raw_bid)
                     edge_no = p_no - no_fee_cost
-                    use_taker = edge_no >= (min_edge_ioc + (0.01 if c.venue is VenueKind.PMUS else 0.0)) and 0.08 <= raw_no_cost <= 0.85
+                    use_taker = edge_no >= (min_edge_ioc + (0.01 if c.venue is VenueKind.PMUS else 0.0)) and 0.08 <= raw_no_cost <= 0.68
                     use_passive_maker = (
                         (not use_taker)
-                        and 0.10 <= raw_no_cost <= 0.85
+                        and 0.10 <= raw_no_cost <= 0.68
                         and (p_no - (raw_no_cost - 0.01)) >= maker_min_edge
                     )
                     if use_taker or use_passive_maker:
@@ -4374,7 +4464,7 @@ class FastDualWSSniper:
                 live_vols=self.live_vols,
                 portfolio_delta_1pct=self.portfolio_delta_1pct,
             )
-            # Tier-1D: Wave 13/16 PMUS-Internal Monotonicity Arbs + Portfolio-Delta-Aware 5m Micro-Spread Factory!
+            # Tier-1D: Wave 13/16/17 PMUS-Internal Monotonicity Arbs + 0%-Fee 5m Exit MM & Micro-Spread Factory!
             pmus_w13_sigs = detect_pmus_monotonicity_and_5m_mm(
                 contracts_list,
                 free_cash=self.router.free_cash_by_venue or self.bals,
@@ -4388,6 +4478,7 @@ class FastDualWSSniper:
                 now_mono=now_mono,
                 active_pmus_quote_sides=active_pmus_sides,
                 portfolio_delta_1pct=self.portfolio_delta_1pct,
+                position_details=self.position_details,
             )
             # Tier-1F: Wave 15/16 Portfolio-Delta-Aware Cross-Strike Ladder Interpolation 0%-Fee MM!
             interp_mm_sigs = detect_ladder_interpolation_mm(
@@ -4432,8 +4523,8 @@ class FastDualWSSniper:
                         self.in_flight_until[key] = now_mono + 12.0
                     elif sig.pillar == "tier0_portfolio_delta_hedge":
                         self.in_flight_until[key] = now_mono + (10.0 if sig.metadata.get("mode") == "ioc" else 25.0)
-                    elif sig.pillar in ("tier0_range_exit_mm", "tier0_range_maker_lock", "tier0_pmus_kalshi_exit_mm"):
-                        self.in_flight_until[key] = now_mono + 25.0
+                    elif sig.pillar in ("tier0_range_exit_mm", "tier0_range_maker_lock", "tier0_pmus_kalshi_exit_mm", "tier0_pmus_5m_exit_mm"):
+                        self.in_flight_until[key] = now_mono + (20.0 if sig.pillar == "tier0_pmus_5m_exit_mm" else 25.0)
                     elif sig.tier == 0:
                         self.in_flight_until[key] = now_mono + 15.0
                     elif sig.pillar in ("tier1_replication_range_mm", "tier1_pmus_kalshi_mm", "tier1_pmus_5m_mm", "tier1_ladder_interp_mm"):
@@ -4533,10 +4624,10 @@ class FastDualWSSniper:
                                     "is_long_range": bool(md.get("is_long_range", True)),
                                     "created_mono": now_mono,
                                 }
-                            # Track resting 0%-fee PMUS quotes (Kalshi-anchored + 5m + PMUS delta-hedge + Ladder-Interp) for sub-second cancel shield!
+                            # Track resting 0%-fee PMUS quotes (Kalshi-anchored + 5m entry/exit + PMUS delta-hedge + Ladder-Interp) for sub-second cancel shield!
                             if (
                                 oreq.venue is VenueKind.PMUS
-                                and sig.pillar in ("tier1_pmus_kalshi_mm", "tier0_pmus_kalshi_exit_mm", "tier1_pmus_5m_mm", "tier0_portfolio_delta_hedge", "tier1_ladder_interp_mm")
+                                and sig.pillar in ("tier1_pmus_kalshi_mm", "tier0_pmus_kalshi_exit_mm", "tier1_pmus_5m_mm", "tier0_pmus_5m_exit_mm", "tier0_portfolio_delta_hedge", "tier1_ladder_interp_mm")
                                 and res.order_id
                                 and oreq.time_in_force == "gtc"
                             ):
