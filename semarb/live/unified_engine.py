@@ -257,6 +257,7 @@ def evaluate_unified_opportunities(
                 p_m, _ = terms_fair_prob_and_delta(b.price_terms, spot_price, sigma_ann, tau_y)
                 book_probs.append((b, p_m))
 
+    book_ex_idx = {b.market_id: b.exchange_index for b in cluster_books}
     exact_sig: NumericArbSignal | None = None
     if not pruned or settlement_bounds is not None:
         exact_sig = certify_numeric_partition_cluster(
@@ -297,6 +298,7 @@ def evaluate_unified_opportunities(
                             time_in_force="ioc",
                             post_only=False,
                             strategy_tag="tier1_final_minute" if settlement_bounds else "tier1_exact_arb",
+                            exchange_index=book_ex_idx.get(l.market_id, 0),
                         )
                     )
                 scaled_edge = float(exact_sig.certified_surplus * scale)
@@ -366,6 +368,7 @@ def evaluate_unified_opportunities(
                                             time_in_force="ioc",
                                             post_only=False,
                                             strategy_tag="tier2_5hz_snipe",
+                                            exchange_index=b.exchange_index,
                                         ),
                                     ),
                                     metadata={"model_fair": round(p_mod, 4), "fee_ask": round(fee_ask, 4)},
@@ -415,6 +418,7 @@ def evaluate_unified_opportunities(
                                             time_in_force="ioc",
                                             post_only=False,
                                             strategy_tag="tier2_5hz_snipe",
+                                            exchange_index=b.exchange_index,
                                         ),
                                     ),
                                     metadata={"model_no_fair": round(p_no, 4), "fee_no_cost": round(no_cost, 4)},
@@ -470,6 +474,7 @@ def evaluate_unified_opportunities(
                                             time_in_force="ioc",
                                             post_only=False,
                                             strategy_tag="tier2_pm_intl_lead_lag",
+                                            exchange_index=b.exchange_index,
                                         ),
                                     ),
                                     metadata={"pm_intl_mid": round(p_intl, 4), "signal_only_source": "pm_intl_signal"},
@@ -491,17 +496,60 @@ def evaluate_unified_opportunities(
             if v_eq < 3.0:
                 continue
             half = max(0.015, min(0.05, 0.28 * float(sp)))
-            q_bid_c = int(round(max(float(b.best_bid), min(float(b.best_ask) - 0.01, p_mod - half)) * 100))
-            q_ask_c = int(round(min(float(b.best_ask), max(float(b.best_bid) + 0.01, p_mod + half)) * 100))
-            if q_bid_c >= q_ask_c or q_bid_c < 2 or q_ask_c > 98:
+            best_bid_c = int(round(float(b.best_bid) * 100))
+            best_ask_c = int(round(float(b.best_ask) * 100))
+            # Strictly stay inside top-of-book without crossing so Kalshi post_only never triggers 400 cross!
+            q_bid_c = min(best_ask_c - 1, max(best_bid_c, int(round((p_mod - half) * 100))))
+            q_ask_c = max(best_bid_c + 1, min(best_ask_c, int(round((p_mod + half) * 100))))
+            # Avoid dust penny-MM (< 8c or > 92c) which fails $1 min notional & suffers extreme jump-gamma!
+            if q_bid_c >= q_ask_c or q_bid_c < 8 or q_ask_c > 92:
                 continue
             q_bid = Fraction(q_bid_c, 100)
             q_ask = Fraction(q_ask_c, 100)
-            # Batch >= 4 contracts so maker fills amortize any small settlement friction cleanly!
-            lot = Fraction(min(6, max(2, int((v_eq * 0.12) / max(0.10, float(q_bid))))))
+            # Size each passive maker leg independently so EVERY emitted leg clears $1.05 min notional
+            # AND respects the venue per-trade cap (zero `below_min_notional` or `exceeds_max_trade_notional` rejects!).
+            max_cap_usd = v_eq * 0.18
+            mm_orders: list[LiveOrderRequest] = []
+            bid_lot_n = min(15, max(2, math.ceil(1.05 / float(q_bid))))
+            if bid_lot_n * float(q_bid) <= max_cap_usd:
+                mm_orders.append(
+                    LiveOrderRequest(
+                        venue=b.venue,
+                        instrument_id=b.market_id,
+                        side="buy_yes",
+                        quantity=Fraction(bid_lot_n),
+                        limit_price=q_bid,
+                        time_in_force="gtc",
+                        post_only=(b.venue is VenueKind.KALSHI),
+                        strategy_tag="tier2_maker_mm",
+                        exchange_index=b.exchange_index,
+                    )
+                )
+            ask_collat = 1.0 - float(q_ask)
+            ask_lot_n = min(15, max(2, math.ceil(1.05 / max(0.01, ask_collat))))
+            if ask_lot_n * ask_collat <= max_cap_usd:
+                mm_orders.append(
+                    LiveOrderRequest(
+                        venue=b.venue,
+                        instrument_id=b.market_id,
+                        side="sell_yes",
+                        quantity=Fraction(ask_lot_n),
+                        limit_price=q_ask,
+                        time_in_force="gtc",
+                        post_only=(b.venue is VenueKind.KALSHI),
+                        strategy_tag="tier2_maker_mm",
+                        exchange_index=b.exchange_index,
+                    )
+                )
+            if not mm_orders:
+                continue
+            avg_lot = sum((float(o.quantity) for o in mm_orders)) / len(mm_orders)
             exp_edge_per_lot = float(q_ask - q_bid) * 0.45  # Conservative expected half-spread capture
-            cap_req = lot * max(q_bid, Fraction(1) - q_ask)
-            vel = (float(lot) * exp_edge_per_lot) / (max(0.01, float(cap_req)) * max(0.15, hours_to_expiry))
+            cap_req = max(
+                (o.quantity * (o.limit_price if o.side == "buy_yes" else (Fraction(1) - o.limit_price)) for o in mm_orders),
+                default=Fraction(1),
+            )
+            vel = (avg_lot * exp_edge_per_lot) / (max(0.01, float(cap_req)) * max(0.15, hours_to_expiry))
             candidates.append(
                 UnifiedTradeCandidate(
                     pillar="tier2_maker_mm",
@@ -513,28 +561,7 @@ def evaluate_unified_opportunities(
                     expected_edge_per_dollar=exp_edge_per_lot / max(0.05, float(q_bid)),
                     capital_required_usd=cap_req,
                     velocity_score=vel,
-                    orders=(
-                        LiveOrderRequest(
-                            venue=b.venue,
-                            instrument_id=b.market_id,
-                            side="buy_yes",
-                            quantity=lot,
-                            limit_price=q_bid,
-                            time_in_force="gtc",
-                            post_only=(b.venue is VenueKind.KALSHI),
-                            strategy_tag="tier2_maker_mm",
-                        ),
-                        LiveOrderRequest(
-                            venue=b.venue,
-                            instrument_id=b.market_id,
-                            side="sell_yes",
-                            quantity=lot,
-                            limit_price=q_ask,
-                            time_in_force="gtc",
-                            post_only=(b.venue is VenueKind.KALSHI),
-                            strategy_tag="tier2_maker_mm",
-                        ),
-                    ),
+                    orders=tuple(mm_orders),
                     metadata={"model_fair": round(p_mod, 4), "spread_cents": round(float(sp) * 100, 2)},
                 )
             )

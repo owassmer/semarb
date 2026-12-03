@@ -64,6 +64,7 @@ class LiveOrderRequest:
     post_only: bool = False
     client_order_id: str = ""
     strategy_tag: str = "unified"
+    exchange_index: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,7 +218,7 @@ def _build_kalshi_payload(req: LiveOrderRequest, cid: str) -> dict[str, Any]:
         "cancel_order_on_pause": True,
         "reduce_only": False,
         "subaccount": 0,
-        "exchange_index": 0,
+        "exchange_index": int(req.exchange_index),
     }
 
 
@@ -268,6 +269,8 @@ class UnifiedExecutionRouter:
         self.execution_mode = execution_mode
         self._armed = (execution_mode is ExecutionMode.LIVE_ARMED and arm_token == LIVE_ARM_TOKEN)
         self._owns_client = client is None
+        self.kalshi_shard_balances: dict[int, Fraction] = {}
+        self._tracked_kalshi_orders: dict[str, int] = {}
         self.http = client or httpx.Client(
             timeout=timeout,
             headers={"User-Agent": USER_AGENT, "Accept": "application/json", "Content-Type": "application/json"},
@@ -311,6 +314,14 @@ class UnifiedExecutionRouter:
                         pv = _frac(data.get("portfolio_value_dollars")) or Fraction(0)
                         out[VenueKind.KALSHI] = bal + pv
                         self.risk.update_venue_equity(VenueKind.KALSHI, bal + pv)
+                    shards: dict[int, Fraction] = {}
+                    for entry in data.get("balance_breakdown") or []:
+                        if isinstance(entry, dict) and entry.get("exchange_index") is not None:
+                            sb = _frac(entry.get("balance"))
+                            if sb is not None:
+                                shards[int(entry["exchange_index"])] = sb
+                    if shards:
+                        self.kalshi_shard_balances = shards
             except Exception:
                 pass
         if self.creds.coinbase is not None:
@@ -331,6 +342,45 @@ class UnifiedExecutionRouter:
             except Exception:
                 pass
         return out
+
+    def transfer_kalshi_shard(
+        self,
+        amount_usd: Number,
+        *,
+        source_shard: int = 0,
+        destination_shard: int = 2,
+        dry_run: bool = True,
+    ) -> dict[str, Any]:
+        """Intra-account transfer between Kalshi exchange shards (centicents; zero market risk)."""
+        amt_centicents = int(round(float(as_fraction(amount_usd)) * 10000.0))
+        if amt_centicents <= 0 or source_shard == destination_shard:
+            return {"ok": False, "error": "invalid_transfer_amount_or_shards"}
+        if dry_run or not self._armed or self.creds.kalshi is None:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "amount_centicents": amt_centicents,
+                "source_shard": source_shard,
+                "destination_shard": destination_shard,
+            }
+        path = "/trade-api/v2/portfolio/intra_exchange_instance_transfer"
+        body = {
+            "source": "event_contract",
+            "destination": "event_contract",
+            "amount": amt_centicents,
+            "client_transfer_id": str(uuid.uuid4()),
+            "source_exchange_shard": int(source_shard),
+            "destination_exchange_shard": int(destination_shard),
+            "source_subaccount": 0,
+            "destination_subaccount": 0,
+        }
+        hdrs = {**self.creds.kalshi.sign_headers("POST", path), "User-Agent": USER_AGENT, "Content-Type": "application/json"}
+        r = self.http.post(f"{KALSHI_BASE}{path}", json=body, headers=hdrs)
+        return {
+            "ok": 200 <= r.status_code < 300,
+            "status_code": r.status_code,
+            "body": r.json() if r.headers.get("content-type", "").startswith("application/json") else {"raw": r.text[:200]},
+        }
 
     def preview_coinbase_order(self, req: LiveOrderRequest) -> dict[str, Any]:
         """Zero-execution live order preview against Coinbase `/api/v3/brokerage/orders/preview`."""
@@ -445,6 +495,8 @@ class UnifiedExecutionRouter:
             or (body.get("success_response") or {}).get("order_id")
             or ""
         ) or None
+        if accepted and oid and req.venue is VenueKind.KALSHI and req.time_in_force == "gtc":
+            self._tracked_kalshi_orders[oid] = int(req.exchange_index)
         return LiveOrderResult(
             venue=req.venue,
             instrument_id=req.instrument_id,
@@ -483,6 +535,45 @@ class UnifiedExecutionRouter:
             except Exception:
                 pass
         return out
+
+    def transfer_kalshi_shard(
+        self,
+        amount_usd: Number,
+        *,
+        source_shard: int = 0,
+        destination_shard: int = 2,
+        dry_run: bool = True,
+    ) -> dict[str, Any]:
+        """Intra-account transfer between Kalshi exchange shards (centicents; zero market risk)."""
+        amt_centicents = int(round(float(as_fraction(amount_usd)) * 10000.0))
+        if amt_centicents <= 0 or source_shard == destination_shard:
+            return {"ok": False, "error": "invalid_transfer_amount_or_shards"}
+        if dry_run or not self._armed or self.creds.kalshi is None:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "amount_centicents": amt_centicents,
+                "source_shard": source_shard,
+                "destination_shard": destination_shard,
+            }
+        path = "/trade-api/v2/portfolio/intra_exchange_instance_transfer"
+        body = {
+            "source": "event_contract",
+            "destination": "event_contract",
+            "amount": amt_centicents,
+            "client_transfer_id": str(uuid.uuid4()),
+            "source_exchange_shard": int(source_shard),
+            "destination_exchange_shard": int(destination_shard),
+            "source_subaccount": 0,
+            "destination_subaccount": 0,
+        }
+        hdrs = {**self.creds.kalshi.sign_headers("POST", path), "User-Agent": USER_AGENT, "Content-Type": "application/json"}
+        r = self.http.post(f"{KALSHI_BASE}{path}", json=body, headers=hdrs)
+        return {
+            "ok": 200 <= r.status_code < 300,
+            "status_code": r.status_code,
+            "body": r.json() if r.headers.get("content-type", "").startswith("application/json") else {"raw": r.text[:200]},
+        }
 
     def fetch_positions(self) -> dict[tuple[VenueKind, str], Fraction]:
         """Read-only live open contract positions across PMUS and Kalshi."""
@@ -548,22 +639,39 @@ class UnifiedExecutionRouter:
                 summary["pmus"] = c_cnt
             except Exception as exc:
                 summary["pmus"] = f"err:{exc}"
-        # Kalshi cancel open orders (try V2 delete first, fallback to V1 delete path)
+        # Kalshi cancel open orders (sweep both listed resting orders AND tracked V2 shard orders!)
         if self.creds.kalshi is not None:
             try:
+                to_cancel: dict[str, int] = dict(self._tracked_kalshi_orders)
                 p_list = "/trade-api/v2/portfolio/orders"
-                r = self.http.get(f"{KALSHI_BASE}{p_list}", params={"status": "resting"}, headers={**self.creds.kalshi.sign_headers("GET", p_list), "User-Agent": USER_AGENT})
-                c_cnt = 0
+                r = self.http.get(
+                    f"{KALSHI_BASE}{p_list}",
+                    params={"status": "resting"},
+                    headers={**self.creds.kalshi.sign_headers("GET", p_list), "User-Agent": USER_AGENT},
+                )
                 if r.status_code == 200:
                     for o in r.json().get("orders") or []:
                         oid = o.get("order_id")
                         if oid:
-                            p_v2 = f"/trade-api/v2/portfolio/events/orders/{oid}"
-                            rd = self.http.delete(f"{KALSHI_BASE}{p_v2}", headers={**self.creds.kalshi.sign_headers("DELETE", p_v2), "User-Agent": USER_AGENT})
-                            if rd.status_code not in (200, 204):
-                                p_v1 = f"/trade-api/v2/portfolio/orders/{oid}"
-                                self.http.delete(f"{KALSHI_BASE}{p_v1}", headers={**self.creds.kalshi.sign_headers("DELETE", p_v1), "User-Agent": USER_AGENT})
+                            to_cancel.setdefault(str(oid), int(o.get("exchange_index") or 0))
+                c_cnt = 0
+                for oid, ex_idx in to_cancel.items():
+                    p_v2 = f"/trade-api/v2/portfolio/events/orders/{oid}"
+                    rd = self.http.delete(
+                        f"{KALSHI_BASE}{p_v2}",
+                        params={"exchange_index": ex_idx},
+                        headers={**self.creds.kalshi.sign_headers("DELETE", p_v2), "User-Agent": USER_AGENT},
+                    )
+                    if rd.status_code not in (200, 204):
+                        rd2 = self.http.delete(
+                            f"{KALSHI_BASE}{p_v2}",
+                            headers={**self.creds.kalshi.sign_headers("DELETE", p_v2), "User-Agent": USER_AGENT},
+                        )
+                        if rd2.status_code in (200, 204):
                             c_cnt += 1
+                    else:
+                        c_cnt += 1
+                self._tracked_kalshi_orders.clear()
                 summary["kalshi"] = c_cnt
             except Exception as exc:
                 summary["kalshi"] = f"err:{exc}"

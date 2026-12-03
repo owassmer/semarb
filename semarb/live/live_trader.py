@@ -52,6 +52,7 @@ from semarb.live.feeds import (
     _now_ms,
     _parse_iso_ms,
 )
+from semarb.live.lead_lag_bridge import PMIntlLeadLagBridge
 from semarb.live.options_feed import CrossAssetMarketDataFeed
 from semarb.live.perp_hedger import terms_fair_prob_and_delta
 from semarb.live.unified_engine import (
@@ -159,6 +160,7 @@ def _convex_moonshot_candidates(
                                         time_in_force="ioc",
                                         post_only=False,
                                         strategy_tag="tier2_convex_vol_otm",
+                                        exchange_index=b.exchange_index,
                                     ),
                                 ),
                                 metadata={"sigma_live": round(sigma_ann, 3), "model_fair": round(p_mod, 4), "payout_mult": round(1.0 / float(raw_ask), 2)},
@@ -212,6 +214,7 @@ def _convex_moonshot_candidates(
                                         time_in_force="ioc",
                                         post_only=False,
                                         strategy_tag="tier2_convex_vol_otm",
+                                        exchange_index=b.exchange_index,
                                     ),
                                 ),
                                 metadata={"sigma_live": round(sigma_ann, 3), "model_no_fair": round(p_no, 4), "payout_mult": round(1.0 / float(raw_no_cost), 2)},
@@ -221,20 +224,30 @@ def _convex_moonshot_candidates(
     return out
 
 
+def _append_equity_history(point: dict[str, Any], history_path: Path) -> None:
+    history_path.parent.mkdir(parents=True, exist_ok=True)
+    with history_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(point, separators=(",", ":")) + "\n")
+
+
 def _write_live_dashboard(state: dict[str, Any], out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "live_trading_state.json").write_text(json.dumps(state, indent=2) + "\n")
+    tmp_json = out_dir / "live_trading_state.json.tmp"
+    tmp_json.write_text(json.dumps(state, indent=2) + "\n")
+    tmp_json.replace(out_dir / "live_trading_state.json")
     bals = state.get("live_balances_usd") or {}
-    start_tot = float(state.get("starting_total_usd") or 0.0)
+    start_tot = float(state.get("session_baseline_usd") or state.get("starting_total_usd") or 0.0)
     cur_tot = float(state.get("current_total_usd") or 0.0)
     pnl = cur_tot - start_tot
     pct = (pnl / start_tot * 100.0) if start_tot > 0 else 0.0
+    shards = state.get("kalshi_shard_balances") or {}
+    shard_str = " | ".join(f"S{k}=${v:.2f}" for k, v in sorted(shards.items())) if shards else "n/a"
     md = [
         f"# Live Multi-Venue Trading Dashboard (`{state.get('execution_mode')}` / `{state.get('profile')}`)",
         "",
         f"- **Updated (UTC):** `{state.get('updated_at_utc')}` | **Cycle:** `{state.get('cycle')}` | **Elapsed:** `{state.get('elapsed_hours', 0.0):.2f}h / {state.get('target_hours', 8.0):.1f}h`",
-        f"- **Aggregate Equity:** **`${cur_tot:.2f}`** (Start `${start_tot:.2f}` → **`${pnl:+.2f}` / `{pct:+.2f}%`**) | **Hard Floor:** `${state.get('hard_reserve_floor_usd', 0.0):.2f}`",
-        f"- **Balances:** PMUS `${bals.get('pmus', 0.0):.2f}` | Kalshi `${bals.get('kalshi', 0.0):.2f}` | Coinbase `${bals.get('perp', 0.0):.2f}`",
+        f"- **Aggregate Equity:** **`${cur_tot:.2f}`** (Baseline `${start_tot:.2f}` → **`${pnl:+.2f}` / `{pct:+.2f}%`**) | **Hard Floor:** `${state.get('hard_reserve_floor_usd', 0.0):.2f}`",
+        f"- **Balances:** PMUS `${bals.get('pmus', 0.0):.2f}` | Kalshi `${bals.get('kalshi', 0.0):.2f}` ({shard_str}) | Coinbase `${bals.get('perp', 0.0):.2f}`",
         f"- **Live Realized Vol (CF Benchmarks 15m/60m):** `BRTI {state.get('live_vols', {}).get('BTC', 0):.2f}` | `ETH {state.get('live_vols', {}).get('ETH', 0):.2f}` | `SOL {state.get('live_vols', {}).get('SOL', 0):.2f}`",
         f"- **Orders Sent / Accepted / Rejected:** `{state.get('orders_sent', 0)}` / `{state.get('orders_accepted', 0)}` / `{state.get('orders_rejected', 0)}` | **Kill Switch:** `{state.get('kill_switch_tripped', False)}`",
         "",
@@ -268,14 +281,19 @@ async def run_live_8h_trader(
     confirm_live_capital: bool = False,
     hours: float = 8.0,
     max_cycles: int = 0,
-    cycle_seconds: float = 20.0,
+    cycle_seconds: float = 18.0,
     enable_kalshi_writes: bool = True,
+    session_baseline_usd: float | None = None,
     out_dir: Path | None = None,
+    history_path: Path | None = None,
 ) -> dict[str, Any]:
     """Run the position-aware, live-vol-calibrated multi-venue trading loop."""
     t_start = time.perf_counter()
+    started_at_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     root = Path(__file__).resolve().parents[2]
     dash_dir = out_dir or (root / "reports")
+    hist_file = history_path or (root / "data" / "equity_history.jsonl")
+    events_file = hist_file.parent / "order_events.jsonl"
     params = PROFILE_CONFIGS[profile]
     mode = ExecutionMode.LIVE_ARMED if (live and confirm_live_capital) else ExecutionMode.PAPER_ONLY
     arm = LIVE_ARM_TOKEN if mode is ExecutionMode.LIVE_ARMED else ""
@@ -291,6 +309,7 @@ async def run_live_8h_trader(
     pmus = PolymarketUSFeed(creds.pmus)
     kalshi = KalshiFeed(creds.kalshi)
     opt_feed = CrossAssetMarketDataFeed()
+    pm_intl = PMIntlLeadLagBridge()
 
     stop_flag = False
 
@@ -309,20 +328,43 @@ async def run_live_8h_trader(
     orders_accepted = 0
     orders_rejected = 0
     kalshi_write_disabled_due_to_403 = not enable_kalshi_writes
+    error_cooldown_until: dict[tuple[VenueKind, str], float] = {}
 
     try:
         # Sync initial real live balances!
         start_bals = router.sync_live_balances()
         risk.starting_equity_by_venue = dict(start_bals)
         starting_total = float(sum(start_bals.values(), Fraction(0)))
+        baseline_total = float(session_baseline_usd) if (session_baseline_usd is not None and session_baseline_usd > 0) else starting_total
+        # Enforce hard 25% reserve floor against the true session baseline!
+        if session_baseline_usd is not None and session_baseline_usd > 0 and starting_total > 0:
+            scale_base = Fraction(str(round(baseline_total, 4))) / sum(start_bals.values(), Fraction(0))
+            risk.starting_equity_by_venue = {k: v * scale_base for k, v in start_bals.items()}
 
         deadline = time.monotonic() + hours * 3600.0
         cycle = 0
         last_opra_ts = 0.0
         opra_stress = 1.0
+        opra_metrics: dict[str, Any] = {
+            "rf_apy_pct": 4.32,
+            "ibit_spot": None,
+            "ibit_es95_pct": None,
+            "ibit_n_puts": 0,
+            "spy_spot": None,
+            "spy_es95_pct": None,
+            "spy_n_puts": 0,
+        }
+        last_pm_intl_ts = 0.0
+        pm_intl_telemetry: dict[str, Any] = {
+            "executable": False,
+            "active_markets_watched": 0,
+            "clarifications_seen": 0,
+            "top_markets": [],
+        }
         last_vol_ts = 0.0
         live_vols = {"BTC": 1.25, "ETH": 1.25, "SOL": 1.35}
         live_spots = {"BTC": 55_000.0, "ETH": 1_550.0, "SOL": 65.0}
+        state: dict[str, Any] = {}
 
         while not stop_flag and time.monotonic() < deadline:
             if max_cycles > 0 and cycle >= max_cycles:
@@ -331,7 +373,7 @@ async def run_live_8h_trader(
             now_mono = time.monotonic()
             now_dt = datetime.now(timezone.utc)
 
-            # 1. Live balance, position & open-order sync EVERY cycle (skip redundant call on cycle 1)!
+            # 1. Live balance, position & open-order sync EVERY cycle (skip redundant balance call on cycle 1)!
             bals = start_bals if cycle == 1 else router.sync_live_balances()
             positions = router.fetch_positions()
             open_orders = router.fetch_open_orders()
@@ -369,91 +411,125 @@ async def run_live_8h_trader(
                 except Exception:
                     pass
 
-            # 4. Refresh live Massive OPRA IBIT stress multiplier every 5 minutes!
+            # 4. Refresh live Massive OPRA IBIT + SPY 95% ES bounds every 5 minutes!
             if now_mono - last_opra_ts >= 300.0:
                 try:
                     rf = opt_feed.fetch_fred_yield_apy("DGS3MO")
+                    opra_metrics["rf_apy_pct"] = round(float(rf) * 100.0, 2)
                     ib = opt_feed.fetch_live_option_es_bound("IBIT", risk_free_apy=rf)
                     if ib is not None:
                         es_pct = float(ib.bound_rn_100.upper_bound_per_share / ib.spot_price) * 100.0
                         opra_stress = max(1.0, es_pct / 12.0)
+                        opra_metrics["ibit_spot"] = round(float(ib.spot_price), 2)
+                        opra_metrics["ibit_es95_pct"] = round(es_pct, 2)
+                        opra_metrics["ibit_n_puts"] = ib.n_puts
+                    sp = opt_feed.fetch_live_option_es_bound("SPY", risk_free_apy=rf)
+                    if sp is not None:
+                        sp_es = float(sp.bound_rn_100.upper_bound_per_share / sp.spot_price) * 100.0
+                        opra_metrics["spy_spot"] = round(float(sp.spot_price), 2)
+                        opra_metrics["spy_es95_pct"] = round(sp_es, 2)
+                        opra_metrics["spy_n_puts"] = sp.n_puts
                 except Exception:
                     pass
                 last_opra_ts = now_mono
 
-            # 5. Gather active short-horizon PMUS (5m/15m/1h) & Kalshi (KXBTC/KXBTCD, KXETH/KXETHD, KXINXU) books!
+            # 4B. Poll read-only PM_INTL_SIGNAL oracle every 120s (strictly executable=False!)
+            if now_mono - last_pm_intl_ts >= 120.0:
+                try:
+                    intl_mkts = pm_intl.fetch_active_pm_intl_markets("Bitcoin", limit=4)
+                    pm_intl_telemetry["active_markets_watched"] = len(intl_mkts)
+                    pm_intl_telemetry["top_markets"] = [
+                        {"question": m["question"][:60], "volume": round(float(m["volume"]), 0)}
+                        for m in sorted(intl_mkts, key=lambda x: -float(x.get("volume") or 0))[:3]
+                    ]
+                    mids = [m["market_id"] for m in intl_mkts[:4] if m.get("market_id")]
+                    if mids:
+                        alerts = pm_intl.poll_new_clarifications(mids)
+                        pm_intl_telemetry["clarifications_seen"] = int(pm_intl_telemetry.get("clarifications_seen", 0)) + len(alerts)
+                except Exception:
+                    pass
+                last_pm_intl_ts = now_mono
+
+            # 5. Gather active short-horizon PMUS (5m/15m/1h) & Kalshi (KXBTC/KXBTCD, KXETH/KXETHD, KXSOLD, KXINXU) books!
             all_cands: list[UnifiedTradeCandidate] = []
 
-            # 5A. PMUS active hourly BTC Range + Above + UpDown unified cluster (WS batch in ~0.5s!)
-            try:
-                btc_evs = {str(e.get("slug") or ""): e for e in pmus.search_events("Bitcoin price", limit=12)}
-                for slug, ev_r in btc_evs.items():
-                    if "-range-hr-" not in slug:
-                        continue
-                    ev_a = btc_evs.get(slug.replace("-range-hr-", "-above-hr-", 1))
-                    if ev_a is None:
-                        continue
-                    end_iso = str(ev_r.get("endDate") or "")
-                    dt = datetime.fromisoformat(end_iso.replace("Z", "+00:00"))
-                    hrs = (dt - now_dt).total_seconds() / 3600.0
-                    if not (0.015 <= hrs <= 4.0):
-                        continue
-                    near_mkts: list[dict[str, Any]] = []
-                    for e in (ev_r, ev_a):
-                        for m in e.get("markets") or []:
-                            t = _infer_pmus_price_terms(m, end_iso)
-                            if t is None:
-                                continue
-                            ref = float(t.lower or t.upper or 0)
-                            if abs(ref - live_spots["BTC"]) <= live_spots["BTC"] * 0.08:
-                                near_mkts.append(m)
-                    snaps = await pmus.fetch_ws_book_snapshots(near_mkts[:30], event_id=slug, event_expiry=end_iso, timeout_seconds=2.5)
-                    # Final-minute 60s CF Benchmarks deterministic settlement-average fact collapse!
-                    secs_left = (dt - now_dt).total_seconds()
-                    fm_bounds: tuple[Fraction, Fraction] | None = None
-                    if 5.0 <= secs_left <= 60.0:
-                        cfb_res = kalshi.fetch_cfbenchmarks_rest("BRTI")
-                        if cfb_res.get("ok"):
-                            pl = ((cfb_res.get("data") or {}).get("data") or {}).get("payload") or []
-                            exp_ms = int(dt.timestamp() * 1000)
-                            fm = FinalMinuteSettlementFilter("BRTI", expiry_ts_ms=exp_ms, window_seconds=60)
-                            for row in pl[-70:]:
-                                tv, ts = _frac(row.get("value")), row.get("time")
-                                if tv is not None and isinstance(ts, (int, float)):
-                                    fm.observe(LiveIndexTick("kalshi_cfbenchmarks", "BRTI", tv, None, int(ts), _now_ms(), time.monotonic_ns()))
-                            fst = fm.current_state()
-                            if fst is not None and fst.observed_seconds >= 10:
-                                fm_bounds = (fst.deterministic_lower, fst.deterministic_upper)
+            # 5A. PMUS active hourly BTC & ETH Range + Above unified clusters (WS batch in ~0.5s!)
+            for sym, query, cfb_id in (
+                ("BTC", "Bitcoin price", "BRTI"),
+                ("ETH", "Ethereum price", "ETHUSD_RTI"),
+            ):
+                try:
+                    evs_map = {str(e.get("slug") or ""): e for e in pmus.search_events(query, limit=10)}
+                    for slug, ev_r in evs_map.items():
+                        if "-range-hr-" not in slug:
+                            continue
+                        ev_a = evs_map.get(slug.replace("-range-hr-", "-above-hr-", 1))
+                        ev_list = [ev_r, ev_a] if ev_a is not None else [ev_r]
+                        end_iso = str(ev_r.get("endDate") or "")
+                        if not end_iso:
+                            continue
+                        dt = datetime.fromisoformat(end_iso.replace("Z", "+00:00"))
+                        hrs = (dt - now_dt).total_seconds() / 3600.0
+                        if not (0.012 <= hrs <= 4.0):
+                            continue
+                        near_mkts: list[dict[str, Any]] = []
+                        for e in ev_list:
+                            for m in e.get("markets") or []:
+                                t = _infer_pmus_price_terms(m, end_iso)
+                                if t is None:
+                                    continue
+                                ref = float(t.lower or t.upper or 0)
+                                if abs(ref - live_spots[sym]) <= live_spots[sym] * 0.08:
+                                    near_mkts.append(m)
+                        if not near_mkts:
+                            continue
+                        snaps = await pmus.fetch_ws_book_snapshots(near_mkts[:28], event_id=slug, event_expiry=end_iso, timeout_seconds=2.2)
+                        # Final-minute 60s CF Benchmarks deterministic settlement-average fact collapse!
+                        secs_left = (dt - now_dt).total_seconds()
+                        fm_bounds: tuple[Fraction, Fraction] | None = None
+                        if 5.0 <= secs_left <= 60.0:
+                            cfb_res = kalshi.fetch_cfbenchmarks_rest(cfb_id)
+                            if cfb_res.get("ok"):
+                                pl = ((cfb_res.get("data") or {}).get("data") or {}).get("payload") or []
+                                exp_ms = int(dt.timestamp() * 1000)
+                                fm = FinalMinuteSettlementFilter(cfb_id, expiry_ts_ms=exp_ms, window_seconds=60)
+                                for row in pl[-70:]:
+                                    tv, ts = _frac(row.get("value")), row.get("time")
+                                    if tv is not None and isinstance(ts, (int, float)):
+                                        fm.observe(LiveIndexTick("kalshi_cfbenchmarks", cfb_id, tv, None, int(ts), _now_ms(), time.monotonic_ns()))
+                                fst = fm.current_state()
+                                if fst is not None and fst.observed_seconds >= 10:
+                                    fm_bounds = (fst.deterministic_lower, fst.deterministic_upper)
 
-                    # Tier-1 exact structural arb (0-oracle pruned!) + PMUS passive maker MM inside wide spreads!
-                    c_t1, _ = evaluate_unified_opportunities(
-                        cluster_books=snaps,
-                        cluster_id=slug,
-                        spot_price=live_spots["BTC"],
-                        sigma_ann=live_vols["BTC"],
-                        hours_to_expiry=hrs,
-                        venue_equity=bals,
-                        params=PROFILE_CONFIGS[RiskProfile.CONSERVATIVE],
-                        settlement_bounds=fm_bounds,
-                        opra_tail_stress_mult=opra_stress,
-                    )
-                    all_cands.extend([c for c in c_t1 if c.tier == 1 or c.pillar == "tier2_maker_mm"])
-                    # Tier-2 Convex OTM Vol-Exploitation (using REAL live CFB vol!)
-                    c_cvx = _convex_moonshot_candidates(
-                        snaps,
-                        spot_price=live_spots["BTC"],
-                        sigma_ann=live_vols["BTC"],
-                        hours_to_expiry=hrs,
-                        venue_equity=bals,
-                        existing_positions=positions,
-                        max_per_market_usd=float(bals.get(VenueKind.PMUS, Fraction(0))) * 0.18,
-                        kelly_fraction=params.kelly_fraction,
-                        opra_stress=opra_stress,
-                    )
-                    all_cands.extend(c_cvx)
-                    break
-            except Exception:
-                pass
+                        # Tier-1 exact structural arb (0-oracle pruned!) + PMUS passive maker MM inside wide spreads!
+                        c_t1, _ = evaluate_unified_opportunities(
+                            cluster_books=snaps,
+                            cluster_id=slug,
+                            spot_price=live_spots[sym],
+                            sigma_ann=live_vols[sym],
+                            hours_to_expiry=hrs,
+                            venue_equity=bals,
+                            params=PROFILE_CONFIGS[RiskProfile.CONSERVATIVE],
+                            settlement_bounds=fm_bounds,
+                            opra_tail_stress_mult=opra_stress,
+                        )
+                        all_cands.extend([c for c in c_t1 if c.tier == 1 or c.pillar == "tier2_maker_mm"])
+                        # Tier-2 Convex OTM Vol-Exploitation (using REAL live CFB vol!)
+                        c_cvx = _convex_moonshot_candidates(
+                            snaps,
+                            spot_price=live_spots[sym],
+                            sigma_ann=live_vols[sym],
+                            hours_to_expiry=hrs,
+                            venue_equity=bals,
+                            existing_positions=positions,
+                            max_per_market_usd=float(bals.get(VenueKind.PMUS, Fraction(0))) * 0.18,
+                            kelly_fraction=params.kelly_fraction,
+                            opra_stress=opra_stress,
+                        )
+                        all_cands.extend(c_cvx)
+                        break
+                except Exception:
+                    continue
 
             # 5B. PMUS active 5m / 15m / 1h UpDown across BTC, ETH, SOL!
             for sym, queries in (
@@ -507,17 +583,23 @@ async def run_live_8h_trader(
                     except Exception:
                         continue
 
-            # 5C. Kalshi KXBTC+KXBTCD & KXETH+KXETHD (Tier-1 Exact Arb + Convex OTM + 0%-Fee Maker MM!)
+            # 5C. Kalshi Crypto (Shard 2: KXBTC+KXBTCD, KXETH+KXETHD, KXSOLD) + US Equity Open (Shard 0: KXINXU)!
             if not kalshi_write_disabled_due_to_403:
-                for sym, s_r, s_a in (("BTC", "KXBTC", "KXBTCD"), ("ETH", "KXETH", "KXETHD")):
+                shard2_eq = router.kalshi_shard_balances.get(2, bals.get(VenueKind.KALSHI, Fraction(0)))
+                shard0_eq = router.kalshi_shard_balances.get(0, bals.get(VenueKind.KALSHI, Fraction(0)))
+                k_bals_s2 = {**bals, VenueKind.KALSHI: shard2_eq}
+                k_bals_s0 = {**bals, VenueKind.KALSHI: shard0_eq}
+
+                for sym, s_r, s_a in (("BTC", "KXBTC", "KXBTCD"), ("ETH", "KXETH", "KXETHD"), ("SOL", "KXSOLD", None)):
                     try:
                         er = kalshi.fetch_series_events(s_r, limit=1)
-                        ea = kalshi.fetch_series_events(s_a, limit=1)
-                        if not er or not ea:
+                        ea = kalshi.fetch_series_events(s_a, limit=1) if s_a else []
+                        ev_list = [x for x in (er[:1] + ea[:1]) if x]
+                        if not ev_list:
                             continue
                         meta: dict[str, dict[str, Any]] = {}
                         close_iso = ""
-                        for ev in (er[0], ea[0]):
+                        for ev in ev_list:
                             for m in ev.get("markets") or []:
                                 fs = _frac(m.get("floor_strike"))
                                 if fs is not None and abs(float(fs) - live_spots[sym]) <= live_spots[sym] * 0.10:
@@ -527,16 +609,16 @@ async def run_live_8h_trader(
                         if not meta or not close_iso:
                             continue
                         dt = datetime.fromisoformat(close_iso.replace("Z", "+00:00"))
-                        hrs = max(0.05, (dt - now_dt).total_seconds() / 3600.0)
+                        hrs = max(0.04, (dt - now_dt).total_seconds() / 3600.0)
                         k_books = kalshi.fetch_batch_orderbooks(list(meta.keys())[:32], market_meta=meta)
                         c_k, _ = evaluate_unified_opportunities(
                             cluster_books=k_books,
-                            cluster_id=f"kalshi-{s_r}+{s_a}",
+                            cluster_id=f"kalshi-{s_r}",
                             spot_price=live_spots[sym],
                             sigma_ann=live_vols[sym],
                             hours_to_expiry=hrs,
-                            venue_equity=bals,
-                            params=PROFILE_CONFIGS[RiskProfile.CONSERVATIVE],  # Tier-1 arb + 0%-fee maker MM
+                            venue_equity=k_bals_s2,
+                            params=PROFILE_CONFIGS[RiskProfile.CONSERVATIVE],
                             opra_tail_stress_mult=opra_stress,
                         )
                         all_cands.extend([c for c in c_k if c.tier == 1 or c.pillar == "tier2_maker_mm"])
@@ -545,9 +627,9 @@ async def run_live_8h_trader(
                             spot_price=live_spots[sym],
                             sigma_ann=live_vols[sym],
                             hours_to_expiry=hrs,
-                            venue_equity=bals,
+                            venue_equity=k_bals_s2,
                             existing_positions=positions,
-                            max_per_market_usd=float(bals.get(VenueKind.KALSHI, Fraction(0))) * 0.18,
+                            max_per_market_usd=float(shard2_eq) * 0.18,
                             kelly_fraction=params.kelly_fraction,
                             opra_stress=opra_stress,
                         )
@@ -555,31 +637,71 @@ async def run_live_8h_trader(
                     except Exception:
                         continue
 
-            # 5D. Stale Resting Quote Hygiene: every 3 cycles (~60s), cancel stale resting quotes so violent vol moves don't pick us off!
-            if router.is_live_armed and cycle % 3 == 0 and (open_orders.get(VenueKind.PMUS) or open_orders.get(VenueKind.KALSHI)):
+                # US Equity Cash Market Hours (14:30-21:00 UTC = 9:30 AM-4:00 PM EST): KXINXU S&P 500 Hourly!
+                utc_hour_f = now_dt.hour + now_dt.minute / 60.0
+                if 14.4 <= utc_hour_f <= 21.0 and opra_metrics.get("spy_spot") and float(shard0_eq) >= 5.0:
+                    try:
+                        spx_est = float(opra_metrics["spy_spot"]) * 10.02
+                        ev_spx = kalshi.fetch_series_events("KXINXU", limit=1)
+                        if ev_spx:
+                            meta_spx: dict[str, dict[str, Any]] = {}
+                            close_spx = ""
+                            for m in ev_spx[0].get("markets") or []:
+                                fs = _frac(m.get("floor_strike"))
+                                if fs is not None and abs(float(fs) - spx_est) <= spx_est * 0.02:
+                                    meta_spx[str(m["ticker"])] = m
+                                    if not close_spx:
+                                        close_spx = str(m.get("close_time") or "")
+                            if meta_spx and close_spx:
+                                dt_spx = datetime.fromisoformat(close_spx.replace("Z", "+00:00"))
+                                hrs_spx = max(0.04, (dt_spx - now_dt).total_seconds() / 3600.0)
+                                if 0.03 <= hrs_spx <= 2.0:
+                                    spx_books = kalshi.fetch_batch_orderbooks(list(meta_spx.keys())[:24], market_meta=meta_spx)
+                                    c_spx, _ = evaluate_unified_opportunities(
+                                        cluster_books=spx_books,
+                                        cluster_id="kalshi-KXINXU",
+                                        spot_price=spx_est,
+                                        sigma_ann=0.22,
+                                        hours_to_expiry=hrs_spx,
+                                        venue_equity=k_bals_s0,
+                                        params=PROFILE_CONFIGS[RiskProfile.CONSERVATIVE],
+                                        opra_tail_stress_mult=opra_stress,
+                                    )
+                                    all_cands.extend([c for c in c_spx if c.tier == 1 or c.pillar == "tier2_maker_mm"])
+                    except Exception:
+                        pass
+
+            # 5D. Stale Resting Quote Hygiene: every 3 cycles (~54s), cancel stale resting quotes so violent vol moves don't pick us off!
+            if router.is_live_armed and cycle % 3 == 0 and (
+                open_orders.get(VenueKind.PMUS) or open_orders.get(VenueKind.KALSHI) or router._tracked_kalshi_orders
+            ):
                 router.cancel_all_open_orders(dry_run=False)
                 open_orders = {VenueKind.PMUS: [], VenueKind.KALSHI: []}
 
-            # 6. Execute top velocity-ranked non-duplicate candidates (max 2 new entries per cycle to prevent over-concentration!)
+            # 6. Execute top velocity-ranked non-duplicate candidates INDEPENDENTLY PER VENUE (zero cross-venue starvation!)
             all_cands.sort(key=lambda c: (-c.velocity_score, c.tier))
             open_pmus_slugs = {str(o.get("marketSlug") or "") for o in open_orders.get(VenueKind.PMUS, [])}
             open_kalshi_tickers = {str(o.get("ticker") or "") for o in open_orders.get(VenueKind.KALSHI, [])}
-            submitted_this_cycle = 0
+            submitted_by_venue: dict[VenueKind, int] = {VenueKind.PMUS: 0, VenueKind.KALSHI: 0}
+            max_per_venue_per_cycle = 3
 
             for cand in all_cands:
-                if submitted_this_cycle >= 2:
-                    break
+                if submitted_by_venue.get(cand.venue, 0) >= max_per_venue_per_cycle:
+                    continue
                 if cand.venue is VenueKind.KALSHI and kalshi_write_disabled_due_to_403:
+                    continue
+                if error_cooldown_until.get((cand.venue, cand.instrument_id), 0.0) > now_mono:
                     continue
                 # Skip duplicate resting maker quotes or already-held positions
                 if cand.pillar == "tier2_maker_mm":
-                    if cand.venue is VenueKind.KALSHI and (cand.instrument_id in open_kalshi_tickers or len(open_kalshi_tickers) >= 4):
+                    if cand.venue is VenueKind.KALSHI and (cand.instrument_id in open_kalshi_tickers or len(open_kalshi_tickers) >= 6):
                         continue
-                    if cand.venue is VenueKind.PMUS and (cand.instrument_id in open_pmus_slugs or len(open_pmus_slugs) >= 4):
+                    if cand.venue is VenueKind.PMUS and (cand.instrument_id in open_pmus_slugs or len(open_pmus_slugs) >= 6):
                         continue
                 if abs(float(positions.get((cand.venue, cand.instrument_id), Fraction(0)))) >= 1.0 and cand.tier != 1:
                     continue
 
+                any_accepted = False
                 for oreq in cand.orders:
                     try:
                         res = router.submit_order(oreq, dry_run=(not router.is_live_armed))
@@ -598,6 +720,7 @@ async def run_live_8h_trader(
                         continue
                     orders_sent += 1
                     if res.accepted:
+                        any_accepted = True
                         orders_accepted += 1
                         if cand.venue is VenueKind.KALSHI:
                             open_kalshi_tickers.add(oreq.instrument_id)
@@ -605,45 +728,130 @@ async def run_live_8h_trader(
                             open_pmus_slugs.add(oreq.instrument_id)
                     else:
                         orders_rejected += 1
+                        if res.status in ("http_400", "http_404", "http_422"):
+                            error_cooldown_until[(cand.venue, cand.instrument_id)] = now_mono + 90.0
                         if cand.venue is VenueKind.KALSHI and "403" in res.status:
                             kalshi_write_disabled_due_to_403 = True
-                    order_log.append({
+                    ev_rec = {
                         "ts": datetime.now(timezone.utc).strftime("%H:%M:%SZ"),
+                        "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "cycle": cycle,
                         "venue": res.venue.value,
                         "pillar": cand.pillar,
                         "instrument_id": res.instrument_id,
+                        "side": oreq.side,
+                        "qty": float(oreq.quantity),
+                        "limit_price": float(oreq.limit_price),
+                        "exchange_index": int(oreq.exchange_index),
                         "status": res.status,
+                        "accepted": bool(res.accepted),
                         "order_id": res.order_id,
                         "description": cand.description,
                         "error": res.error,
-                    })
-                submitted_this_cycle += 1
+                    }
+                    order_log.append(ev_rec)
+                    _append_equity_history(ev_rec, events_file)
+                if any_accepted:
+                    submitted_by_venue[cand.venue] = submitted_by_venue.get(cand.venue, 0) + 1
 
-            # 7. Write live Markdown + JSON dashboard every cycle!
+            # 7. Append persistent time-series equity point + write rich JSON/Markdown state for live web dashboard!
+            now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            net_pnl = cur_total - baseline_total
+            roi_pct = (net_pnl / baseline_total * 100.0) if baseline_total > 0 else 0.0
+            target_10x = baseline_total * 10.0
+            progress_10x = max(0.0, min(100.0, (cur_total - baseline_total) / max(1.0, target_10x - baseline_total) * 100.0))
+
+            _append_equity_history(
+                {
+                    "ts_utc": now_iso,
+                    "cycle": cycle,
+                    "total_usd": round(cur_total, 4),
+                    "pmus_usd": round(float(bals.get(VenueKind.PMUS, Fraction(0))), 4),
+                    "kalshi_usd": round(float(bals.get(VenueKind.KALSHI, Fraction(0))), 4),
+                    "coinbase_usd": round(float(bals.get(VenueKind.PERP, Fraction(0))), 4),
+                    "btc": round(live_spots["BTC"], 2),
+                    "eth": round(live_spots["ETH"], 2),
+                    "sol": round(live_spots["SOL"], 2),
+                    "vol_btc": round(live_vols["BTC"], 4),
+                    "orders_accepted": orders_accepted,
+                    "open_positions": len(positions),
+                },
+                hist_file,
+            )
+
+            top_preview = [
+                {
+                    "venue": c.venue.value,
+                    "pillar": c.pillar,
+                    "tier": c.tier,
+                    "instrument_id": c.instrument_id,
+                    "description": c.description,
+                    "hours_to_expiry": round(c.hours_to_expiry, 3),
+                    "capital_usd": round(float(c.capital_required_usd), 2),
+                    "velocity_score": round(c.velocity_score, 3),
+                }
+                for c in all_cands[:10]
+            ]
+
+            open_orders_preview: list[dict[str, Any]] = []
+            for o in open_orders.get(VenueKind.PMUS, [])[:10]:
+                open_orders_preview.append({
+                    "venue": "pmus",
+                    "instrument_id": str(o.get("marketSlug") or ""),
+                    "side": str(o.get("intent") or ""),
+                    "price": (o.get("price") or {}).get("value") if isinstance(o.get("price"), dict) else o.get("price"),
+                    "qty": o.get("quantity") or o.get("leavesQty"),
+                    "order_id": str(o.get("id") or "")[:12],
+                })
+            for o in open_orders.get(VenueKind.KALSHI, [])[:10]:
+                open_orders_preview.append({
+                    "venue": "kalshi",
+                    "instrument_id": str(o.get("ticker") or ""),
+                    "side": str(o.get("side") or o.get("action") or ""),
+                    "price": o.get("yes_price_dollars") or o.get("price"),
+                    "qty": o.get("remaining_count") or o.get("count"),
+                    "order_id": str(o.get("order_id") or "")[:12],
+                })
+
             state = {
-                "updated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "started_at_utc": started_at_utc,
+                "updated_at_utc": now_iso,
                 "execution_mode": mode.value,
                 "live_armed": router.is_live_armed,
                 "profile": profile.value,
                 "cycle": cycle,
                 "elapsed_hours": round((time.perf_counter() - t_start) / 3600.0, 4),
                 "target_hours": hours,
+                "session_baseline_usd": round(baseline_total, 4),
                 "starting_total_usd": round(starting_total, 4),
                 "current_total_usd": round(cur_total, 4),
+                "net_pnl_usd": round(net_pnl, 4),
+                "roi_pct": round(roi_pct, 3),
+                "target_10x_usd": round(target_10x, 2),
+                "target_10x_progress_pct": round(progress_10x, 3),
                 "hard_reserve_floor_usd": round(float(risk.hard_equity_floor), 4),
+                "floor_headroom_usd": round(cur_total - float(risk.hard_equity_floor), 4),
                 "live_balances_usd": {k.value: round(float(v), 4) for k, v in bals.items()},
+                "kalshi_shard_balances": {str(k): round(float(v), 4) for k, v in router.kalshi_shard_balances.items()},
                 "live_spots": {k: round(v, 2) for k, v in live_spots.items()},
                 "live_vols": {k: round(v, 4) for k, v in live_vols.items()},
                 "opra_tail_stress_mult": round(opra_stress, 4),
+                "opra_metrics": opra_metrics,
+                "pm_intl_signal": pm_intl_telemetry,
                 "kalshi_write_enabled": not kalshi_write_disabled_due_to_403,
                 "kill_switch_tripped": risk.kill_switch_tripped,
                 "orders_sent": orders_sent,
                 "orders_accepted": orders_accepted,
                 "orders_rejected": orders_rejected,
                 "open_positions": {f"{v.value}:{m}": float(q) for (v, m), q in positions.items()},
-                "open_orders_count": {k.value: len(v) for k, v in open_orders.items()},
+                "open_orders_count": {
+                    "pmus": len(open_orders.get(VenueKind.PMUS, [])),
+                    "kalshi": max(len(open_orders.get(VenueKind.KALSHI, [])), len(router._tracked_kalshi_orders)),
+                },
+                "open_orders_preview": open_orders_preview,
                 "candidates_evaluated_last_cycle": len(all_cands),
-                "order_log": order_log[-50:],
+                "top_candidates": top_preview,
+                "order_log": order_log[-80:],
             }
             _write_live_dashboard(state, dash_dir)
 
@@ -660,6 +868,7 @@ async def run_live_8h_trader(
         pmus.close()
         kalshi.close()
         opt_feed.close()
+        pm_intl.close()
 
 
 def main() -> None:
@@ -669,7 +878,8 @@ def main() -> None:
     parser.add_argument("--confirm-live-capital", action="store_true")
     parser.add_argument("--hours", type=float, default=8.0)
     parser.add_argument("--max-cycles", type=int, default=0)
-    parser.add_argument("--cycle-seconds", type=float, default=20.0)
+    parser.add_argument("--cycle-seconds", type=float, default=18.0)
+    parser.add_argument("--session-baseline-usd", type=float, default=0.0)
     args = parser.parse_args()
     res = asyncio.run(
         run_live_8h_trader(
@@ -679,6 +889,7 @@ def main() -> None:
             hours=args.hours,
             max_cycles=args.max_cycles,
             cycle_seconds=args.cycle_seconds,
+            session_baseline_usd=(args.session_baseline_usd if args.session_baseline_usd > 0 else None),
         )
     )
     print(json.dumps(res, indent=2))

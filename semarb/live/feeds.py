@@ -140,6 +140,7 @@ class LiveBookSnapshot:
     carry_apy: Fraction = Fraction(0)
     fee_coeff: Fraction = Fraction(0)
     price_terms: AssetPriceTerms | None = None
+    exchange_index: int = 0
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     @property
@@ -888,11 +889,13 @@ class KalshiFeed:
                         carry_apy=KALSHI_CARRY_APY,
                         fee_coeff=fm,
                         price_terms=terms,
+                        exchange_index=int(m.get("exchange_index") or 0),
                         metadata={
                             "close_time": str(m.get("close_time") or ""),
                             "strike_type": str(m.get("strike_type") or ""),
                             "floor_strike": m.get("floor_strike"),
                             "cap_strike": m.get("cap_strike"),
+                            "exchange_index": int(m.get("exchange_index") or 0),
                         },
                     )
                 )

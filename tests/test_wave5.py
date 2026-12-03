@@ -256,3 +256,167 @@ def test_pm_intl_lead_lag_bridge_and_clarification_dedup() -> None:
     a2 = bridge.poll_new_clarifications(["m-1"])
     assert len(a1) == 1 and len(a2) == 0
     client.close()
+
+
+def test_kalshi_exchange_index_propagation_and_maker_notional_sizing() -> None:
+    """Crypto shard exchange_index=2 propagates to Kalshi V2 payloads; dust <8c maker quotes are skipped."""
+    from semarb.live.executors import _build_kalshi_payload
+
+    req = LiveOrderRequest(
+        venue=VenueKind.KALSHI,
+        instrument_id="KXETH-26DEC0306-B1520",
+        side="buy_yes",
+        quantity=Fraction(5),
+        limit_price=Fraction(22, 100),
+        time_in_force="gtc",
+        post_only=True,
+        exchange_index=2,
+    )
+    payload = _build_kalshi_payload(req, "cid-1")
+    assert payload["exchange_index"] == 2
+    assert payload["side"] == "bid"
+    assert payload["price"] == "0.2200"
+
+    # Dust 2c/8c wide spread book should NOT emit sub-$1 maker MM orders
+    dust_book = LiveBookSnapshot(
+        venue=VenueKind.KALSHI,
+        market_id="KXETH-DUST",
+        event_id="ev-k",
+        title="KXETH-DUST",
+        raw_ladder=OrderBookLadder(
+            asks=(PriceLevel(Fraction(8, 100), Fraction(20)),),
+            bids=(PriceLevel(Fraction(2, 100), Fraction(20)),),
+        ),
+        fee_adjusted_ladder=OrderBookLadder(
+            asks=(PriceLevel(Fraction(9, 100), Fraction(20)),),
+            bids=(PriceLevel(Fraction(1, 100), Fraction(20)),),
+        ),
+        venue_ts_ms=1_700_000_000_000,
+        recv_ts_ms=1_700_000_000_000,
+        mono_ns=1,
+        executable=True,
+        price_terms=AssetPriceTerms(kind="above", lower=Fraction(1700), asset="ETH"),
+        exchange_index=2,
+    )
+    # Normal 20c/40c wide spread book with exchange_index=2 SHOULD propagate exchange_index=2 & clear $1 notional!
+    good_book = LiveBookSnapshot(
+        venue=VenueKind.KALSHI,
+        market_id="KXETH-GOOD",
+        event_id="ev-k",
+        title="KXETH-GOOD",
+        raw_ladder=OrderBookLadder(
+            asks=(PriceLevel(Fraction(65, 100), Fraction(25)),),
+            bids=(PriceLevel(Fraction(20, 100), Fraction(25)),),
+        ),
+        fee_adjusted_ladder=OrderBookLadder(
+            asks=(PriceLevel(Fraction(67, 100), Fraction(25)),),
+            bids=(PriceLevel(Fraction(18, 100), Fraction(25)),),
+        ),
+        venue_ts_ms=1_700_000_000_000,
+        recv_ts_ms=1_700_000_000_000,
+        mono_ns=1,
+        executable=True,
+        price_terms=AssetPriceTerms(kind="above", lower=Fraction(1535), asset="ETH"),
+        exchange_index=2,
+    )
+    cands, _ = evaluate_unified_opportunities(
+        cluster_books=[dust_book, good_book],
+        cluster_id="k-shard2",
+        spot_price=1530.0,
+        sigma_ann=2.2,
+        hours_to_expiry=0.75,
+        venue_equity={VenueKind.KALSHI: Fraction(70)},
+        params=PROFILE_CONFIGS[RiskProfile.CONSERVATIVE],
+    )
+    mm_cands = [c for c in cands if c.pillar == "tier2_maker_mm"]
+    assert all(c.instrument_id != "KXETH-DUST" for c in mm_cands)
+    assert any(c.instrument_id == "KXETH-GOOD" for c in mm_cands)
+    good_mm = next(c for c in mm_cands if c.instrument_id == "KXETH-GOOD")
+    for o in good_mm.orders:
+        assert o.exchange_index == 2
+        leg_notional = o.quantity * (o.limit_price if o.side == "buy_yes" else (Fraction(1) - o.limit_price))
+        assert leg_notional >= Fraction(1)
+
+    # Dry-run intra-shard transfer reports exact centicents safely
+    router = UnifiedExecutionRouter(
+        CredentialBundle(),
+        LiveRiskController({VenueKind.KALSHI: Fraction(100)}),
+        execution_mode=ExecutionMode.PAPER_ONLY,
+    )
+    xfer = router.transfer_kalshi_shard(25, source_shard=0, destination_shard=2, dry_run=True)
+    assert xfer["ok"] is True and xfer["dry_run"] is True and xfer["amount_centicents"] == 250000
+    router.close()
+
+
+def test_webapp_endpoints_and_isolated_window_analyzer(tmp_path: Path) -> None:
+    """Web dashboard serves HTML/JSON/404/cancel-guard cleanly; window analyzer isolates 10m spans strictly."""
+    from datetime import datetime, timezone
+    from http.server import ThreadingHTTPServer
+    import json
+    import threading
+    from semarb.live.webapp import make_handler_class
+    from semarb.live.window_analyzer import analyze_isolated_window, append_window_record, synthesize_windows
+
+    reports_dir = tmp_path / "reports"
+    data_dir = tmp_path / "data"
+    reports_dir.mkdir()
+    data_dir.mkdir()
+
+    (reports_dir / "live_trading_state.json").write_text(
+        json.dumps({"updated_at_utc": "2026-12-03T10:10:00Z", "current_total_usd": 223.5, "cycle": 5})
+    )
+    # Write 3 history points: 1 OUTSIDE the 10-min window (09:50Z) and 2 INSIDE (10:02Z, 10:09Z)
+    hist_rows = [
+        {"ts_utc": "2026-12-03T09:50:00Z", "cycle": 1, "total_usd": 200.0, "pmus_usd": 90.0, "kalshi_usd": 90.0, "btc": 50000.0, "eth": 1500.0, "sol": 60.0, "vol_btc": 2.1},
+        {"ts_utc": "2026-12-03T10:02:00Z", "cycle": 2, "total_usd": 221.5, "pmus_usd": 101.0, "kalshi_usd": 100.3, "btc": 53000.0, "eth": 1530.0, "sol": 65.0, "vol_btc": 2.4},
+        {"ts_utc": "2026-12-03T10:09:00Z", "cycle": 3, "total_usd": 223.5, "pmus_usd": 102.0, "kalshi_usd": 101.3, "btc": 53530.0, "eth": 1545.0, "sol": 66.0, "vol_btc": 2.5},
+    ]
+    (data_dir / "equity_history.jsonl").write_text("\n".join(json.dumps(r) for r in hist_rows) + "\n")
+    ev_rows = [
+        {"ts_utc": "2026-12-03T09:45:00Z", "venue": "pmus", "pillar": "tier2_maker_mm", "accepted": False, "status": "http_400"},
+        {"ts_utc": "2026-12-03T10:05:00Z", "venue": "kalshi", "pillar": "tier2_convex_vol_otm", "accepted": True, "status": "live_submitted"},
+    ]
+    (data_dir / "order_events.jsonl").write_text("\n".join(json.dumps(r) for r in ev_rows) + "\n")
+
+    rec = analyze_isolated_window(
+        data_dir=data_dir,
+        window_minutes=10.0,
+        end_utc=datetime(2026, 12, 3, 10, 10, 0, tzinfo=timezone.utc),
+    )
+    assert rec["samples"] == 2  # Strictly excludes 09:50Z!
+    assert rec["equity_delta_usd"] == 2.0
+    assert rec["orders_sent"] == 1 and rec["orders_accepted"] == 1
+    assert rec["btc_path_efficiency"] == 1.0
+    assert rec["price_regime"] == "trending"
+    assert rec["vol_regime"] == "storm"
+
+    appended = append_window_record(rec, data_dir=data_dir, pattern_note="Trend breakout", action_taken="Hold convex OTM")
+    assert appended["window_index"] == 1
+    syn = synthesize_windows(data_dir)
+    assert syn["n_windows"] == 1 and syn["cumulative_window_delta_usd"] == 2.0
+
+    # Spin up local dashboard server on ephemeral port 0
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler_class(reports_dir=reports_dir, data_dir=data_dir))
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        c = httpx.Client(timeout=5.0)
+        r_html = c.get(f"http://127.0.0.1:{port}/")
+        assert r_html.status_code == 200 and "SEMARB" in r_html.text
+        r_state = c.get(f"http://127.0.0.1:{port}/api/state")
+        assert r_state.status_code == 200
+        body = r_state.json()
+        assert body["live_state"]["current_total_usd"] == 223.5
+        assert len(body["equity_history"]) == 3
+        assert body["window_synthesis"]["n_windows"] == 1
+        r_health = c.get(f"http://127.0.0.1:{port}/api/health")
+        assert r_health.status_code == 200 and r_health.json()["ok"] is True
+        r_bad_cancel = c.post(f"http://127.0.0.1:{port}/api/cancel-all", json={"confirm": "NOPE"})
+        assert r_bad_cancel.status_code == 400
+        r_404 = c.get(f"http://127.0.0.1:{port}/nope")
+        assert r_404.status_code == 404
+        c.close()
+    finally:
+        server.shutdown()
+        server.server_close()
