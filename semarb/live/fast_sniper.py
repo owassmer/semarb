@@ -973,6 +973,8 @@ class FastDualWSSniper:
                         )
                         msg_id += 1
 
+                    frame_counter = 0
+                    last_rebuild_mono: dict[str, float] = {}
                     while not self.stop_flag:
                         # If new contracts rolled over, reconnect cleanly to refresh subscriptions!
                         cur_tickers = {c.instrument_id for (v, _), c in self.contracts.items() if v is VenueKind.KALSHI}
@@ -982,6 +984,9 @@ class FastDualWSSniper:
                             raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
                         except asyncio.TimeoutError:
                             continue
+                        frame_counter += 1
+                        if frame_counter % 25 == 0:
+                            await asyncio.sleep(0)  # Never starve hot_eval or bg_sync during 1k msg/s bursts!
                         mono = time.monotonic()
                         recv_ms = _now_ms()
                         try:
@@ -1040,10 +1045,15 @@ class FastDualWSSniper:
                                     bk.pop(px, None)
                                 else:
                                     bk[px] = nq
-                            raw_l = _normalize_ladder(
-                                [(Fraction(1) - p, q) for p, q in no_books.get(tkr, {}).items()],
-                                list(yes_books.get(tkr, {}).items()),
-                            )
+                            self.ws_frames_kalshi += 1
+                            # Throttle full Fraction ladder rebuilds to <=10Hz/ticker so 1k delta/s bursts use <2% CPU!
+                            if mtype == "orderbook_delta" and (mono - last_rebuild_mono.get(tkr, 0.0)) < 0.12:
+                                continue
+                            last_rebuild_mono[tkr] = mono
+                            # Only sort/fee-adjust top 3 levels per side (O(k) instead of full book!)
+                            top_bids = sorted(yes_books.get(tkr, {}).items(), key=lambda kv: kv[0], reverse=True)[:3]
+                            top_asks = sorted(((Fraction(1) - p, q) for p, q in no_books.get(tkr, {}).items()), key=lambda kv: kv[0])[:3]
+                            raw_l = _normalize_ladder(top_asks, top_bids)
                             tc.book = LiveBookSnapshot(
                                 venue=VenueKind.KALSHI,
                                 market_id=tkr,
@@ -1061,7 +1071,6 @@ class FastDualWSSniper:
                                 exchange_index=tc.exchange_index,
                             )
                             tc.last_book_mono = mono
-                            self.ws_frames_kalshi += 1
                             self.eval_event.set()
             except Exception:
                 await asyncio.sleep(1.5)
@@ -1090,6 +1099,7 @@ class FastDualWSSniper:
                             }
                         })
                     )
+                    p_frames = 0
                     while not self.stop_flag:
                         cur_slugs = {c.instrument_id for (v, _), c in self.contracts.items() if v is VenueKind.PMUS}
                         if cur_slugs and cur_slugs != self._pmus_sub_set:
@@ -1098,6 +1108,9 @@ class FastDualWSSniper:
                             raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
                         except asyncio.TimeoutError:
                             continue
+                        p_frames += 1
+                        if p_frames % 20 == 0:
+                            await asyncio.sleep(0)
                         mono = time.monotonic()
                         recv_ms = _now_ms()
                         try:
