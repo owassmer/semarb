@@ -348,3 +348,181 @@ positive economic contribution from using the detector as an execution gate.
   eliminates finite-permutation concavity bias and isolates the Jensen ES lift
   from marking/unwinding continuous pre-settlement contracts \(V_H \in [0, 1]\)
   relative to noisy binary expiry settlement.
+
+## Pillar 2: Asynchronous multi-leg execution and non-atomic fill-coupled duality
+
+All Pillar 2 theorems are formally verified with zero `sorryAx` in
+`lean/SemArb/AsynchronousExecution.lean`.
+
+- **Galois-monotone execution truth and exact joint cash–inventory dual-outcome risk:**
+  Each pending order \(i\) carries a canonical zero-gauge fill interval
+  \(f_i \in [\underline{f}_i, \overline{f}_i] \subseteq [0, q_i^{\text{sub}}]\).
+  Under confirmed inventory \(q_0\), current mark \(m\), and settlement vector \(y\),
+  carrying cash and inventory inside the same scenario yields exact per-world
+  worst-case mark-to-settlement P&L
+  \[
+  \min_{f \in \prod_i [\underline{f}_i, \overline{f}_i]}
+  \left(\sum_j q_{0,j}(y_j - m_j) + \sum_i f_i \sigma_i (y_{c(i)} - p_i)\right)
+  = \sum_j q_{0,j}(y_j - m_j)
+  + \sum_i \min\!\big(\underline{f}_i \sigma_i (y_{c(i)} - p_i),\;
+                      \overline{f}_i \sigma_i (y_{c(i)} - p_i)\big),
+  \]
+  evaluated in \(O(|I|)\) and attained at the corner `worstFillVector`
+  (`jointCashInventory_min_exact`). Any nested exchange refinement
+  \([\underline{f}'_i, \overline{f}'_i] \subseteq [\underline{f}_i, \overline{f}_i]\)
+  monotonically raises worst-case P&L (`execution_refinement_monotone`), and
+  a reducing sell \(\delta \ge 0\) preserves nonnegative inventory across every
+  feasible realization iff \(\delta \le q_{\min}\) (`safe_to_unwind_long_iff`).
+  Separating position mark loss from pending order notional via \(\max\)
+  strictly understates risk (`counterexample_naive_max_understates_loss`:
+  `-$14.90` true worst-case loss vs. `$10.00` naive bound).
+
+- **Exact \(O(n)\) arbitrary-size partial-fill worst-case theorems (zero \(2^n\) cutoffs):**
+  1. For any \(n \in \mathbb{N}\) and any convex order-book cost curves \(C_i\)
+     with \(C_i(0) = 0\), worst-case continuous partial-fill P&L over the full
+     hypercube \(\alpha \in [0, 1]^n\) is attained at binary corners
+     \(\alpha^* \in \{0, 1\}^n\) and equals \(\sum_{i=1}^n \min(0, \text{pay}_i - C_i(1))\)
+     (`continuous_partial_fill_min_at_corners`).
+  2. Over all \(2^n - 2\) nonempty proper subsets \(\emptyset \ne S \subset [n]\)
+     for arbitrary \(n \ge 2\), the exact minimum \(\min_S \sum_{i \in S} r_i\)
+     equals `exactProperSubsetMin` in \(O(n)\) time: sum all negative legs when
+     both signs appear; drop \(\arg\max r_i\) when all legs are negative; select
+     \(\min r_i\) when all legs are nonnegative (`proper_subset_partial_fill_exact`;
+     `counterexample_seven_leg_partial_fill` gives exact `-60¢` on a 7-way partition).
+
+- **Global \(n!\)-permutation optimality of the Execution Fragility Index:**
+  For any \(n\)-leg sequential execution schedule with fill probabilities \(p_i \ge 0\)
+  and per-leg unwind costs \(u_i\), swapping adjacent legs \((a, b)\) changes
+  total expected unwind cost by exactly
+  \(P_{\text{pre}}\big(p_b(1 - p_a)u_b - p_a(1 - p_b)u_a\big)\)
+  (`adjacent_swap_fragility_exact`), placing guaranteed-fill legs (\(p = 1, u > 0\))
+  strictly last (`certain_leg_strictly_last`). Any schedule sorted in ascending
+  division-free fragility preorder
+  \(p_a(1 - p_b)u_a \le p_b(1 - p_a)u_b\)
+  (`fragilityLe`, equivalently ascending \((p_i / (1 - p_i)) u_i\)) attains the
+  global minimum expected unwind cost across all \(n!\) permutations
+  (`seqExpectedUnwindCost_global_perm_optimal`).
+
+- **Adaptive recourse convexity, sequential dominance, and Non-Atomic Fill-Coupled FTAP:**
+  Post-Leg-1 optimal recourse \(\max(1 - c_1 - a'_2, p'_1 - c_1)\) decomposes
+  identically as \((p'_1 - c_1) + \max(0, 1 - p'_1 - a'_2)\), embedding a free
+  cross-venue spread call option that strictly dominates blind completion or blind
+  holding by Jensen's inequality (`adaptive_recourse_option_identity`,
+  `adaptive_recourse_jensen_dominance`); under zero decay, sequential firing
+  dominates simultaneous firing by the exact eliminated Leg-2-only loss
+  `p_2only * loss₂` (`sequential_dominates_simultaneous_zero_decay`).
+  Over any convex family \(\mathcal{P}_{\text{exec}}\) of joint `(world, payout, fill)`
+  laws and any finite list of order-book levels `FillCoupledLevel`, constructive
+  strong minimax duality (`nonAtomicFillDual`) proves that guaranteed worst-case
+  profit \(v\) is achievable by one submission plan \(u \in [0, 1]^L\) iff
+  \(\forall P \in \mathcal{P}_{\text{exec}},\, \sum_l \max(0, \mathbb{E}_P[\pi_l]) \ge v\).
+  Per-unit expected profit decomposes canonically as
+  \[
+  \mathbb{E}_P[\phi_l \sigma_l (Y_l - p_l)]
+  = \sigma_l \Big(\mathbb{E}_P[\phi_l]\big(\mathbb{E}_P[Y_l] - p_l\big)
+                  + \operatorname{Cov}_P(\phi_l, Y_l)\Big)
+  \]
+  (`fill_tilted_covariance_decomposition`), establishing both directions of the
+  Non-Atomic FTAP: toxic adverse-selection covariance destroys a `14¢` static
+  arbitrage (`counterexample_adverse_selection_kills_static_arb`), while
+  favorable fill-selection covariance turns a `-2¢` static edge into `+14¢`
+  fill-coupled profit (`exploit_favorable_fill_tilt_creates_arb_without_static_arb`).
+
+## Pillar 3: Segregated collateral networks, unified strong duality, and treasury conservation
+
+All Pillar 3 and unified Pillar 2+3 theorems are formally verified with zero
+`sorryAx` in `lean/SemArb/CollateralNetwork.lean`.
+
+- **Unified Non-Atomic Fill-Coupled + Segregated Collateral Strong Minimax Duality:**
+  Equipping every executable order-book level, inventory swap, early unwind, or
+  bridge with an arbitrary signed collateral consumption vector `lockup : V → ℝ`
+  across finite venue-time nodes \(V\) (`CollateralFillLevel`, positive for opens
+  and negative for collateral-releasing unwinds/settlements/bridges), over any
+  nonempty convex family \(\mathcal{P}_{\text{exec}}\) and segregated budgets
+  \(B : V \to \mathbb{R}\), exact zero-gap strong minimax duality
+  (`unified_nonAtomic_collateral_strong_duality`) proves:
+  \[
+  \Big(\forall P \in \mathcal{P}_{\text{exec}},\;\forall \lambda \ge 0,\;
+    v \le \sum_{w \in V} \lambda_w B_w
+      + \sum_{l=1}^L \max\!\Big(0,\; \mathbb{E}_P[\pi_l] - \sum_{w \in V} \lambda_w m_{l,w}\Big)\Big)
+  \]
+  holds **if and only if** there exists \(u \in [0, 1]^L\) satisfying both
+  \(\sum_l m_{l,w} u_l \le B_w\) for every venue-time node \(w \in V\) and
+  \(\sum_l u_l \mathbb{E}_P[\pi_l] \ge v\) for every law \(P \in \mathcal{P}_{\text{exec}}\).
+  Its reduced-profit kernel decomposes canonically across all three pillars
+  (`unified_shadow_fill_tilt_master_decomposition`):
+  \[
+  \tilde{\pi}_l(P, \lambda)
+  = \underbrace{d_l \sigma_l \mathbb{E}_P[\phi_l](\mathbb{E}_P[Y_l] - p_l)}_{\text{Pillar 1 static edge}}
+  + \underbrace{d_l \sigma_l \operatorname{Cov}_P(\phi_l, Y_l)}_{\text{Pillar 2 fill-tilt covariance}}
+  - \underbrace{\sum_{w \in V} \lambda_w m_{l,w}}_{\text{Pillar 3 shadow carry / teleportation}}.
+  \]
+  Specialized to segregated venue budgets, this recovers dual venue decomposition
+  (`segregated_collateral_weak_duality`) and the exact scarce-venue KKT ranking
+  criterion \(\text{edge} / a_K > \lambda_K\) (`scarce_venue_kkt_ratio`).
+
+- **Time-expanded synthetic teleportation, inventory release, early unwind, and bridge dominance:**
+  Over venue-time shadow multipliers \(\lambda_{v,t}\), shadow-weighted cross-venue
+  pair value decomposes identically into static spread plus synthetic migration
+  value minus lockup carry cost (`time_expanded_shadow_identity`), yielding three
+  structural exploits and two exact thresholds:
+  1. *Negative-static-spread synthetic treasury teleportation:* a `-1¢` static
+     spread earns `+$0.004` shadow wealth by migrating expected cash into scarce
+     venue \(K\) (`exploit_negative_static_spread_synthetic_teleportation`).
+  2. *Inventory-release cross-venue swap:* closing locked collateral \(M_{\text{rel}}\)
+     on scarce venue \(K\) and reopening on abundant venue \(P\) strictly raises
+     shadow wealth iff \(\text{swapCost} < \lambda_K M_{\text{rel}}\)
+     (`exploit_inventory_swap_collateral_release`).
+  3. *Early-unwind capital-velocity compression:* unwinding a guaranteed `$1`
+     expiry payoff at bid \(b\) beats holding to \(T\) iff
+     \(1 - b < (\lambda_{v,0} - \lambda_{v,T}) / (1 + \lambda_{v,0})\)
+     (`early_unwind_compression_iff`).
+  4. *Physical vs. synthetic bridge dominance & generalized flow no-circulation:*
+     physical transfers with proportional fee \(\kappa\), fixed fee \(F\), and
+     latency \(\tau\) clear shadow profitability iff
+     \(F/x < (\pi_{\text{dst},t+\tau}/\pi_{\text{src},t})(1 - \kappa) - 1\)
+     (`physical_bridge_shadow_profitable_iff`), and are dominated by zero-latency
+     synthetic swaps whenever direct spread cost is below bridge latency cost
+     plus fees (`synthetic_vs_physical_bridge_dominance`). Consistent positive
+     potentials \(\pi(u) > 0\) with \(\pi(\text{dst}_r) g_r \le \pi(\text{src}_r)\)
+     preclude any self-financing capital-multiplying cycle \(\prod g_r > 1\)
+     (`no_positive_gain_cycle_of_potentials`).
+
+- **Canonical 4-account treasury conservation and provenance-matched anti-Martingale safety:**
+  Representing multi-venue treasury state (`TreasuryState`) via four orthogonal
+  accounts — settled free `cash`, keyed in-transit `escrow`, marked-to-credal
+  `invEquity`, and provenance-matched `migAvail` — yields exact balance-sheet
+  conservation across every rail transition: initiating a fresh transfer leaves
+  destination settled cash unchanged and changes `totalCredalEquity` by exactly
+  `-fee` (`treasury_initiate_conservation`), settling or refunding credits the
+  exact escrowed principal with zero equity leakage (`treasury_settle_conservation`,
+  `treasury_refund_conservation`), duplicate retries on the same key are strictly
+  idempotent (`treasury_initiate_idempotent`), and gating refills on
+  `0 ≤ amt ≤ migAvail src dst` plus `totalCredalEquity S - fee ≥ equityFloor`
+  structurally eliminates Martingale loss funding (`provenance_gated_martingale_drain_impossible`),
+  whereas balance-difference gates approve `$25` loss-funding refills under zero
+  true migration (`counterexample_balance_diff_gate_funds_loss`).
+
+### Theorem-to-realization contract (Pillars 2 & 3)
+
+Downstream Python implementations must satisfy the following exact structural
+contracts (checked against the corresponding Lean theorems before live deployment):
+1. **Pending-order risk (`jointCashInventory_min_exact`):** store explicit
+   `FillInterval(lo, hi)` per pending order and evaluate joint cash+inventory
+   settlement P&L per world rather than taking `max(position_mark, notional)`.
+2. **Partial-fill gating (`proper_subset_partial_fill_exact`, `continuous_partial_fill_min_at_corners`):**
+   evaluate worst-case partial-fill loss in exact \(O(n)\) via
+   `exactProperSubsetMin` for all \(n \ge 2\) with zero cardinality cutoffs.
+3. **Sequential execution ordering (`seqExpectedUnwindCost_global_perm_optimal`):**
+   sort legs by the division-free comparator `p_a * (1 - p_b) * u_a <= p_b * (1 - p_a) * u_b`
+   and compute post-fill recourse via `max(1 - c_1 - a_2', p_1' - c_1)`.
+4. **Unified execution + collateral pricing (`unified_nonAtomic_collateral_strong_duality`):**
+   score every order-book level, inventory swap, early unwind, and physical bridge
+   by its exact three-term reduced profit
+   `depth * sign * (E[phi] * (E[Y] - price) + Cov(phi, Y)) - sum_w lam_w * lockup_w`,
+   tracking venue-time shadow multipliers \(\lambda_{v,t} \ge 0\) from the dual LP.
+5. **Treasury ledger (`treasury_initiate_conservation`, `provenance_gated_martingale_drain_impossible`):**
+   maintain orthogonal `cash`, keyed `escrow`, `invEquity`, and provenance-matched
+   `migAvail` accounts; never credit destination cash on transfer initiation, never
+   settle by balance-delta sweep, and never increment `migAvail` from unrelated
+   venue gains.
