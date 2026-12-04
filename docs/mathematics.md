@@ -646,3 +646,98 @@ All Pillar 4 theorems are formally verified with zero `sorryAx` in
    rather than linear expected dollars, account for dated taker-rebate receipts at
    arrival time, and evaluate \(\Pr(\tau_{100} \le T)\) separately from expected log
    growth under real finite book depth.
+
+## Pillar 5: Endogenous multi-venue semi-Markov growth, correlated-shock shared buying power, and anytime-valid online fill-tilt learning
+
+All Pillar 5 theorems are formally verified with zero `sorryAx` in
+`lean/SemArb/EndogenousGrowth.lean`.
+
+- **Endogenous multi-venue Semi-Markov log-growth strong LP duality and Davis–Norman transfer wedge:**
+  Over any finite funding-state space \(\mathcal{S}\) (e.g. discretized venue-balance
+  allocations \(x = B/W \in \Delta(V)\) plus pending rebate/escrow states) and finite
+  action space \(\mathcal{A}\) with expected log gain \(g(s,a)\), duration
+  \(\tau(s,a) \ge \tau_{\min} > 0\), and transition law \(P(s' \mid s,a)\), stationary
+  capital-occupancy measures \(\mu(s,a) \ge 0\) satisfying flow balance
+  \(\sum_a \mu(s',a) = \sum_{s,a}\mu(s,a)P(s'\mid s,a)\) and unit wall-clock time
+  \(\sum_{s,a}\mu(s,a)\tau(s,a) = 1\) satisfy exact zero-gap, zero-penalty strong LP
+  duality against Bellman bias potentials \((\rho, h)\) (`semi_markov_log_growth_strong_duality`,
+  `semi_markov_weak_duality`, `semi_markov_complementary_slackness`):
+  \[
+  \max_{\mu \text{ stationary}} \sum_{s,a} \mu(s,a)\,g(s,a)
+  = \inf\Big\{\rho : \exists h : \mathcal{S} \to \mathbb{R},\;
+      \forall s,a,\; g(s,a) + \sum_{s'} P(s'\mid s,a)h(s') - h(s) \le \rho\,\tau(s,a)\Big\}.
+  \]
+  At optimality, every active action achieves Bellman equality and a physical transfer
+  \(s \to s'\) with fee \(f\) and latency \(\tau_{\text{tr}}\) remains strictly inside
+  the **Davis–Norman no-trade wedge** iff
+  \(h^*(s') - h^*(s) < \log(1 + f) + \rho^*\tau_{\text{tr}}\)
+  (`endogenous_transfer_wedge_iff`). In the canonical 3-state 2-office model
+  (`bal`, `officeA`, `officeB`), physical bridging achieves `1%/step`, whereas adding a
+  `-1%` negative-static-spread synthetic teleportation (`τ = 1`) lifts optimal growth
+  **4.5× to `4.5%/step`** with derived endogenous bias spread
+  \(h^*(\text{bal}) - h^*(\text{officeA}) = +5.5\%\)
+  (`exploit_endogenous_two_office_teleportation`).
+
+- **Marshall–Olkin common-shock shared buying power and combinatorial offset-making exploit:**
+  Under idiosyncratic Poisson arrival rates \(\alpha_j\) plus common-shock arrival
+  rates \(\beta_k\) with multi-instrument footprints \(S_k\) (`marshallOlkinRenewalRate`):
+  1. *Orthogonal semantic cluster equivalence (`orthogonal_clusters_zero_shock_collision`):*
+     whenever every common shock hits at most one quoted instrument
+     (\(\forall k,\, |A \cap S_k| \le 1\)), `marshallOlkinRenewalRate` reduces
+     identically to Pillar 4's independent `renewalGrowthRate` with shifted
+     intensities \(\alpha_{\text{eff},j} = \alpha_j + \sum_{k : j \in S_k} \beta_k\)
+     — zero simultaneous-sweep collision tax.
+  2. *Correlated toxic shock hazard (`counterexample_correlated_shock_destroys_naive_breadth`):*
+     when correlated instruments share a toxic common shock, naive independent
+     shared-BP quoting predicts positive growth while true Marshall–Olkin growth
+     turns strictly negative (`-1.5% < 0 < +1%` single-leg).
+  3. *Simultaneous-sweep combinatorial offset-making exploit (`exploit_simultaneous_sweep_offset_maker`):*
+     resting opposing maker quotes inside a PMUS-recognized zero-post-margin
+     directional offset (`M_dir(+1,-1) = 0`, `T_joint = 0`, maker rebate + spread
+     \(G_{\text{joint}} > 0\)) turns a simultaneous shock (`β > 0`) into a strict
+     growth booster (`+β G_joint / D`), earning strictly positive compounding growth
+     even at zero standalone single-leg edge (`g_L = g_H = 0`).
+
+- **Anytime-valid Ville maximal inequality, universal portfolio log-growth regret, and empirical KL confidence sequences:**
+  On any finite-horizon nonnegative supermartingale `FiltrationTree`, discrete Ville's
+  maximal inequality proves \(\Pr(\exists s \le T,\, M_s \ge \lambda) \le M_0 / \lambda\)
+  for every \(\lambda > 0\) (`ville_maximal_inequality`), and every adapted stopping
+  policy satisfies \(\mathbb{E}[M_\tau] \le M_0\) (`optional_stopping_supermartingale_bound`).
+  Running causal wealth-weighted rebalancing
+  \(w_{t,\theta} = \pi_\theta W_{t-1}(\theta) / W_{t-1}^{\text{univ}}\) over a bank
+  of candidate joint `(world, fill)` models \(\theta \in \Theta\) telescopes identically
+  to \(W_T^{\text{univ}} = \sum_\theta \pi_\theta W_T(\theta)\)
+  (`universal_wealth_causal_telescoping`) and guarantees non-asymptotic,
+  zero-stationarity log-growth regret
+  \(\log W_T^{\text{univ}} \ge \log W_T(\theta^*) - \log(1/\pi_{\theta^*})\)
+  (`universal_mixture_log_growth_regret`).
+  Because empirical log-likelihood ratio equals exact relative entropy
+  \(\sum_{r=1}^T \log(\hat{P}_T(\text{obs}_r) / P(\text{obs}_r)) = T \cdot D_{\mathrm{KL}}(\hat{P}_T \| P)\)
+  (`empirical_log_likelihood_ratio_eq_kl`), every law \(P\) surviving an anytime-valid
+  e-process gate \(E_T(P) < 1/\alpha\) with universal predictor log-regret \(\le R_T\)
+  lies inside the shrinking empirical KL ball
+  \[
+  D_{\mathrm{KL}}(\hat{P}_T \| P) \le \frac{\log(1/\alpha) + R_T}{T}
+  \]
+  (`eprocess_implies_empirical_kl_ball`), transferring directly into Pillar 4's
+  log-growth duality (`safe_empirical_log_growth_lower_bound`).
+
+### Theorem-to-realization contract (Pillar 5)
+
+1. **Endogenous shadow pricing (`semi_markov_log_growth_strong_duality`,
+   `endogenous_transfer_wedge_iff`):** replace exogenous venue shadow prices \(\lambda_v\)
+   with dual potentials \(h^*(s)\) solved by the finite Semi-Markov funding-state LP
+   (covering venue balance mix, synthetic teleportation swaps, physical bridges, and
+   dated taker rebates), triggering physical transfers strictly outside the Davis–Norman
+   wedge \(h^*(s') - h^*(s) \ge \log(1 + f) + \rho^*\tau_{\text{tr}}\).
+2. **Shock-aware shared-BP quoting (`orthogonal_clusters_zero_shock_collision`,
+   `exploit_simultaneous_sweep_offset_maker`):** quote across semantically orthogonal
+   clusters (`s1-lab`) to preserve full shared-BP breadth without correlated-sweep
+   overshoot, and explicitly deploy opposing maker ladders on PMUS-recognized
+   directional/mutually-exclusive offset classes to harvest zero-margin simultaneous sweeps.
+3. **Anytime-valid empirical fill-tilt learning (`ville_maximal_inequality`,
+   `universal_mixture_log_growth_regret`, `eprocess_implies_empirical_kl_ball`):**
+   update the credal joint `(world, fill, post-fill value)` set \(\mathcal{P}_t(\alpha)\)
+   online via e-process KL balls around observed execution streams so adverse-selection
+   regime shifts throttle size automatically while persistent favorable maker fill-tilt
+   is unlocked with \(\ge 1 - \alpha\) time-uniform validity.
