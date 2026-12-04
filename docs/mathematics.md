@@ -741,3 +741,48 @@ All Pillar 5 theorems are formally verified with zero `sorryAx` in
    online via e-process KL balls around observed execution streams so adverse-selection
    regime shifts throttle size automatically while persistent favorable maker fill-tilt
    is unlocked with \(\ge 1 - \alpha\) time-uniform validity.
+
+---
+
+## Pillar 6 — Finite-Capacity Originating-Event Funding, Native Combo Fractional-Cube Replication, Exact Reverse-KL Compound Growth, and Funded Value of Information (`s1-lab` Seam)
+
+**Lean 4 module:** `lean/SemArb/CapacityComboVoI.lean` (23 exported theorems, zero `sorryAx`, audited strictly on `[propext, Classical.choice, Quot.sound]`; `whole_contract_100x_exact_1003_tranches` depends on zero axioms).  
+**Python realization:** `semarb/growth/capacity_combo_voi.py` and `semarb/growth/s1_seam.py`.
+
+### Verified theorems & structural exploits
+
+- **Exact multi-event finite-capacity funding under Polymarket US originating-event rules (`b_e = C - r_e q_e`):**
+  Polymarket US's published `directional-collateral-return` documentation allows returned directional collateral to fund *other* clearing events while prohibiting re-use to enlarge the *originating* event (and excludes prospective relief pre-fill). Encoding event-specific eligibility directly into the funding state across distinct clearing events \(e = 1, \dots, n\) with total cash \(C = B_0 + \sum_e G_e(q_e)\) and eligibility \(b_e = C - r_e q_e\):
+  1. *Exact tranche invariants (`tranche_update_invariants`):* completing tranche \(\delta\) in event \(e\) requires peak funding \(c_e = r_e \delta - \Delta G_e \le b_e\), consumes originating-event eligibility \(b'_e = b_e - c_e \ge 0\), and replenishes every *other* event \(f \ne e\) by earned cash profit \(b'_f = b_f + \Delta G_e\).
+  2. *Unique concave fixed point & global upper bound (`fundedState_cash_le_capacityMap`, `capacityMap_unique_fixed_point_and_upper_bound`, `limit_funded_state_attains_fixed_point`):* the maximum reachable cash is the unique positive fixed point
+     \[
+     C^* = B_0 + \sum_e G_e\!\left(\min\!\left(D_e, \frac{C^*}{r_e}\right)\right),
+     \]
+     which upper-bounds every reachable funded state and is attained whenever every event is depth-exhausted or eligibility-bound.
+  3. *Full-depth reachability & minimum seed capital (`full_depth_reachability_iff`):* with total available profit \(\Pi = \sum_e G_e(D_e)\), full depth is reachable iff \(B_0 + \Pi \ge \max_e r_e D_e\), yielding exact minimum seed \(B_{\min} = [\max_e r_e D_e - \Pi]_+\).
+  4. *Breadth threshold multiplier (`linear_breadth_threshold_multiplier`):* for constant net edges \(G_e(q) = \epsilon_e q\) before depth binds, \(\eta = \sum_e \epsilon_e / r_e < 1\) yields \(C^* / B_0 = 1 / (1 - \eta)\); once \(\eta \ge 1\), finite book depth becomes the sole bottleneck.
+  5. *Exact finite whole-contract 100× construction (`whole_contract_100x_no_deadlock`, `whole_contract_100x_exact_1003_tranches`):* starting from `B_0 = $10` across `20` distinct events of depth `990`, net profit `$0.05/unit`, returned collateral `$1.00/unit`, and peak funding `$0.95/unit`, the invariant \(\sum_{e=1}^{20} b_e = \$200\) guarantees zero whole-contract deadlock, and exact round-robin integer execution collects all `19,800` units and reaches exactly `$1,000` in `1,003` completed tranches.
+
+- **Native combo replication, exact partial-fill residuals, and multilinear fractional-cube coverage:**
+  1. *Fractional-settlement partition identities (`binary_combo_partition_identity`, `k_leg_combo_partition_identity`):* \(AB + A(1 - B) = A\) and \(\sum_{v \in \{0,1\}^k} A w_v(B) = A\) hold identically on the continuum fractional settlement cube \(A, B_i \in [0, 1]\) with zero independence assumption.
+  2. *Partial-fill nonnegative residual & deterministic floor (`partial_fill_exact_residual_nonneg`, `completion_price_floor_locks_profit`, `fully_collateralized_partition_funding`):* under arbitrary partial child sales \(0 \le u_v \le Q\), remaining payoff \(QA - \sum_v u_v C_v = A \sum_v (Q - u_v) w_v(B) \ge 0\); completion price floor \(Q p_0 - \text{fees}(p_0) \ge d + \delta\) locks profit \(\ge \delta\); and fully collateralized partition funding obeys \(K = Q m - \Pi\).
+  3. *Multilinear fractional-cube coverage (`multilinear_fractional_cube_coverage_iff`, `non_distinct_literal_counterexample`, `overlapping_combo_coverage_failure`):* overlapping distinct-literal combo liabilities \(\sum_j q_j A \phi_j(B)\) are covered by parent inventory \(Q A\) across the entire continuum cube \(B \in [0, 1]^k\) **if and only if** \(\sum_{j : v \text{ satisfies } j} q_j \le Q\) at every Boolean vertex \(v \in \{0, 1\}^k\), while non-distinct literals like \(B(1 - B)\) (`1/4` at `B = 1/2`) and non-disjoint overlaps like `AB + AC` (`2 > 1` at `B = C = 1`) are formally caught.
+
+- **Exact reverse-KL robust expected log-growth (`L_ε`) and action-conditional e-process:**
+  1. *Exact scalar strong duality (`reverse_kl_robust_log_growth_weak_duality`, `reverse_kl_robust_log_growth_attainment`):* replacing the looser arithmetic-wealth log bound with exact compound growth over the reverse-KL ball \(D_{\mathrm{KL}}(\hat p \| p) \le \epsilon\) gives
+     \[
+     L_\epsilon(X) = \inf_{D_{\mathrm{KL}}(\hat p \| p) \le \epsilon} \sum_s p_s \ell_s
+     = \sup_{\nu \ge -m} \left[\exp\!\left(-\epsilon + \sum_{\hat p_s > 0} \hat p_s \log(\ell_s + \nu)\right) - \nu\right],
+     \]
+     explicitly routing any residual boundary probability onto unobserved worst-case states \(s_{\min}\) (`ℓ(s_min) = m`) so zero-count catastrophic losses can never be ignored.
+  2. *Fractional sizing turnaround (`reverse_kl_sizing_beats_full_size_example`):* on `X = (1.02, 0.10)` with `ε = 0.01`, full size has positive worst-case arithmetic mean (`> 1`) yet strictly negative expected log-growth (`< 0`), whereas fractional sizing (`f = 0.6`, optimal `f* ≈ 0.60255`) attains strictly positive robust expected log-growth (`> 0`).
+  3. *Action-conditional e-process (`action_conditional_eprocess_step`):* conditioning sequential likelihood-ratio supermartingales on the actual quoting action \(a_t\) taken preserves Pillar 5's Ville anytime-valid error control under adaptive policies without fabricating evidence about untried quotes.
+
+- **Exact funded Value of Information (`VoI_C`) and canonical `s1-lab` seam alignment:**
+  1. *Log-optimal numeraire & Bregman regret (`log_optimal_numeraire_inequality`, `funded_bregman_regret_le_kl`):* on any convex set \(\mathcal{C}\) of strictly positive wealth multipliers, \(\mathbb{E}_q[X / X_q] \le 1\) and \(0 \le D_\Gamma(p, q) = \Gamma(p) - \mathbb{E}_p[\log X_q] \le D_{\mathrm{KL}}(p \| q)\).
+  2. *Funded Value of Information (`funded_voi_equals_expected_bregman_le_mi`):* for any semantic distinction \(Z\),
+     \[
+     0 \le \operatorname{VoI}_{\mathcal{C}}(Z) = \mathbb{E}_Z[\Gamma(p_Z)] - \Gamma(p) = \mathbb{E}_Z[D_\Gamma(p_Z, p)] \le I(S; Z),
+     \]
+     with \(\operatorname{VoI}_{\mathcal{C}}(Z) = 0\) iff the prior log-optimal funded portfolio stays optimal under every positive-probability posterior. This pairs directly with `s1-lab/formal/lean/S1/ObservableInterface.lean` (`characteristicGraphColoringIff`, `klChainRiskDecomposition`), `CredalPrices.lean` (`priceLaws`), `CredalComposition.lean` (non-convex credal families `Θ`), `Settlement.lean` (`pricingDistinguishesSameTag`), and `WorkspaceDynamics.lean` (3-axis ATMS provenance `(obsDeps, ruleDeps, hypDeps)`).
+

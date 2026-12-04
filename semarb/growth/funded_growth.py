@@ -238,6 +238,13 @@ def plan_tranche_chunked_recycling(
     When `lot_step=None`, uses exact continuous fractions attaining `B_K = B_0 (1 + edge / c_peak)^K`
     (`tranche_chunked_recycling_breakthrough`). With `lot_step=1`, rounds each tranche down to
     exchange integer contract lots while verifying EVERY pre-fill standalone BP check!
+
+    Venue eligibility scope: Polymarket US's published ``directional-collateral-return`` rule
+    permits returned directional collateral to fund *other* clearing events while prohibiting
+    using it to enlarge the *originating* event. For multi-event Polymarket US accounting under
+    the originating-event restriction ``b_e = C - r_e q_e``, use Pillar 6's
+    ``solve_finite_capacity_fixed_point`` and ``simulate_whole_contract_round_robin`` in
+    ``semarb.growth.capacity_combo_voi``.
     """
     b0 = as_fraction(starting_bp)
     a = as_fraction(buy_lower_ask)
