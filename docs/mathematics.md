@@ -526,3 +526,123 @@ contracts (checked against the corresponding Lean theorems before live deploymen
    `migAvail` accounts; never credit destination cash on transfer initiation, never
    settle by balance-delta sweep, and never increment `migAvail` from unrelated
    venue gains.
+
+## Pillar 4: Repeatable funded growth, portfolio-margin recycling, log-growth duality, and causal sequence-form execution
+
+All Pillar 4 theorems are formally verified with zero `sorryAx` in
+`lean/SemArb/FundedGrowth.lean`.
+
+- **Shared-collateral competing-fill renewal and exact Dinkelbach optimal quote set:**
+  When shared buying power backs resting orders across a subset \(A\) of competing
+  opportunities with fill intensities \(\alpha_j \ge 0\), expected cycle log-wealth
+  gains \(g_j = \mathbb{E}[\log(1 + R_j)]\), and mean capital occupation durations
+  \(\tau_j \ge 0\), the long-run renewal log-growth rate is
+  \[
+  \rho(A) = \frac{\sum_{j \in A} \alpha_j g_j}{1 + \sum_{j \in A} \alpha_j \tau_j}.
+  \]
+  Adding \(j \notin A\) (\(\alpha_j > 0\)) strictly raises \(\rho(A)\) iff
+  \(g_j > \rho(A)\tau_j\) (`renewal_growth_rate_add_iff`). For \(n\) comparable
+  opportunities, \(\rho_n / \rho_1 = n(1 + \alpha\tau)/(1 + n\alpha\tau)\)
+  (`breadth_multiplier_exact`; checked for \(n = 100\) in `checked_breadth_multiplier_table`:
+  `91×`, `50.5×`, `10×`, `200/101×`), hitting the occupation ceiling \(g/\tau\) when
+  \(\tau > 0\) but scaling unboundedly as \(n\alpha g\) when execution-time margin
+  release drives \(\tau \to 0\). Globally across all \(2^m\) subsets, there exists a
+  unique nonnegative fixed point \(\rho^* = \sum_j \alpha_j [g_j - \rho^*\tau_j]_+\)
+  upper-bounding every subset \(A\) and attained exactly on the endogenous threshold
+  set \(A^* = \{j : g_j > \rho^*\tau_j\}\) (`dinkelbach_optimal_quote_set_exact`).
+
+- **Clearing portfolio-margin geometry, self-financing tranche recycling, and continuation scarcity:**
+  Over a clearing-recognized settlement family \(\mathcal{Y}_v\), settlement-liability
+  margin \(M_{\mathcal{Y}}(q) = \max_{y \in \mathcal{Y}}[-q^\top y]_+\) is positively
+  homogeneous and subadditive (`portfolioMargin_smul`, `portfolioMargin_subadditive`),
+  vanishing identically whenever \(\forall y \in \mathcal{Y},\, q^\top y \ge 0\)
+  (`zero_margin_of_nonneg_clearing_payoff`). Exact clearing formulas follow for
+  mutually exclusive shorts \(M_{\mathrm{excl}}(-n) = \max_i n_i\)
+  (`mutually_exclusive_margin_exact`) and directional threshold ladders
+  \(M_{\mathrm{dir}}(q) = \max_{j=0,\dots,n}[-\sum_{i < j} q_i]_+\)
+  (`directional_ladder_margin_exact`).
+  - *Self-financing tranche-chunked margin recycling (`tranche_chunked_recycling_breakthrough`,
+    `checked_tranche_recycling_witness`):* on a recognized zero-post-margin directional
+    offset (`buy lower @ a`, `sell higher @ b`, `0 < a < b < 1`, standalone pre-fill
+    peak funding \(c_{\text{peak}} = a + (1 - b)\)), any single-shot order with
+    \(B_0 < Q c_{\text{peak}}\) fails pre-fill buying-power checks, whereas executing
+    sequential tranches \(\Delta q_k = B_{k-1} / c_{\text{peak}}\) passes every
+    pre-fill check, restores \(M_{\mathrm{dir}} = 0\) after each tranche, and compounds
+    free buying power geometrically inside the same book as
+    \(B_K = B_0(1 + (b - a)/(a + 1 - b))^K\) (`$10` clears a 10-lot tranche on
+    `45¢/50¢` that failed at `$95` single-shot and exits at `$10.50` with `$0` margin).
+  - *Endogenous continuation scarcity:* a fully allocated cross-venue binary arbitrage
+    earns certain profit \(q(1 - a - b) > 0\) yet leaves next-cycle capacity
+    \(\min(B'_A/a, B'_B/b) = 0\) in every outcome (`self_exhausting_cross_venue_arb`).
+    Under scale-invariant log continuation \(V(B) = \log W + h(B/W)\), transitions
+    split cleanly as \(\log(W'/W) + h(x') - h(x)\) (`scale_invariant_log_transition`),
+    and concavity of \(V\) along any transfer ray makes marginal transfer gain
+    monotonically non-increasing (`concave_transfer_marginal_monotone`), defining an
+    interior no-trade transfer wedge.
+
+- **Unconditional attainable-wealth log-growth strong duality and collateral plug-in:**
+  Via the finite-dimensional Hahn–Banach minimax theorem (`minimax_dual_prob_exists`),
+  for any nonempty compact convex attainable-wealth set \(\mathcal{C} \subset (0,\infty)^S\)
+  and nonempty compact convex law family \(\mathcal{P} \subseteq \Delta(S)\), there
+  exists an attained saddle pair \((X^*, P^*) \in \mathcal{C} \times \mathcal{P}\) and
+  inverse-wealth dual distribution \(R^*(s) = P^*(s)/(a X^*(s))\) certifying exact
+  zero-gap strong duality (`attainable_wealth_log_growth_strong_duality`,
+  `log_growth_saddle_exact_duality`):
+  \[
+  \max_{X \in \mathcal{C}} \min_{P \in \mathcal{P}} \mathbb{E}_P[\log X]
+  = \log h_{\mathcal{C}}(R^*) + D_{\mathrm{KL}}(P^* \| R^*)
+  = \inf_{R \in \Delta(S)} \left\{\log h_{\mathcal{C}}(R) + \inf_{P \in \mathcal{P}} D_{\mathrm{KL}}(P \| R)\right\}.
+  \]
+  Plugging Pillar 2+3's finite-depth collateral support dual
+  \(H(R, \kappa) = \kappa^\top B + \sum_\ell [\mathbb{E}_R[\Pi_\ell] - \kappa^\top m_\ell]_+\)
+  directly into \(h_{\mathcal{C}}(R)\) yields both the normalized KL-log bound
+  \(\log(1 + H(R,\kappa)/W_0) + D_{\mathrm{KL}}(P \| R)\) and the jointly convex
+  unnormalized exponential-cone dual
+  \(\sum_s z_s + D_{\mathrm{KL}}(P \| z) - 1 + \lambda^\top B + \sum_\ell [\sum_s z_s (\Pi_\ell(s)/W_0) - \lambda^\top m_\ell]_+\)
+  (`collateral_log_growth_dual_plug_in`, `unnormalized_exp_cone_eq_kl_dual`), correcting
+  expected-dollar over-betting (`counterexample_linear_ev_vs_kelly_log_growth`:
+  full size beats half size in expected dollars `$125 > $112.50` yet yields `0` log-growth
+  vs. `(1/2) log(9/8) > 0`).
+
+- **Causal sequence-form robust policy strong duality, martingale fill-covariance, and hitting bounds:**
+  Over any finite persistent joint-model family \(\Theta\) and sequence-form polytope
+  \(X = \{x \in [0, 1]^d : E x = e\}\), strong minimax + LP-potential duality
+  (`sequence_form_strong_duality`, proved directly via `nonAtomic_depthDual`) establishes
+  that a causal policy guaranteeing \(\ge v\) under every persistent model \(\theta \in \Theta\)
+  exists iff
+  \(\forall \mu \in \Delta(\Theta),\, \forall y \in \mathbb{R}^m,\, v \le e^\top y + \sum_i [(\sum_\theta \mu_\theta g_\theta)_i - (E^\top y)_i]_+\),
+  with every dual-feasible pair \(E^\top y \ge \sum_\theta \mu_\theta g_\theta\)
+  certifying \(v \le e^\top y\) (`sequence_form_lp_dual_certificate`).
+  Conditional on \(\mathcal{F}_{t-1}\) with post-fill martingale value
+  \(M_t = \mathbb{E}[Y \mid \mathcal{F}_t]\), executed profit obeys the exact causal
+  fill-covariance identity
+  \(\mathbb{E}[D_t(Y - p_t)\mid\mathcal{F}_{t-1}] = \mathbb{E}[D_t\mid\mathcal{F}_{t-1}](M_{t-1}-p_t) + \operatorname{Cov}(D_t, M_t\mid\mathcal{F}_{t-1})\)
+  (`causal_martingale_fill_covariance`). Persistent model ambiguity monotonically
+  dominates stagewise-rectangular ambiguity (`persistent_model_dominates_rectangular`)
+  and preserves the information value of your own fill (`counterexample_rectangular_kills_causal_arb`:
+  `+20¢` guaranteed persistent causal arb scored at `-40¢` under naive rectangular DP).
+  Under any zero-edge law \(\mathbb{E}_Q[W_T] \le W_0\), hitting target multiple \(M > 0\)
+  satisfies \(\Pr_Q(W_T \ge M W_0) \le 1 / M\) (`zero_edge_hitting_prob_bound`).
+
+### Theorem-to-realization contract (Pillar 4)
+
+1. **Two-level canonical optimization hierarchy:** solve the finite sequence-form
+   causal policy LP (`sequence_form_strong_duality`) at the *cluster/trade-episode*
+   level to extract persistent-model log gain \(g_j\), mean occupation \(\tau_j\),
+   and cash-return locations; feed \((g_j, \tau_j, \alpha_j)\) into the global
+   Dinkelbach scalar root solver (`dinkelbach_optimal_quote_set_exact`) and
+   unnormalized exponential-cone log-growth solver (`collateral_log_growth_dual_plug_in`).
+2. **Exact clearing margin & tranche chunking (`mutually_exclusive_margin_exact`,
+   `directional_ladder_margin_exact`, `tranche_chunked_recycling_breakthrough`):**
+   enforce venue-accurate pre-fill standalone buying-power checks (excluding prospective
+   relief) while decomposing deep recognized-offset books into self-financing tranches
+   sized by \(\Delta q_k = \lfloor B_{k-1} / c_{\text{peak}} \rfloor\).
+3. **Shared buying-power burst guard:** when backing resting orders across multiple
+   instruments on PMUS via shared buying power, admit orthogonal semantic clusters
+   (`s1-lab`) and cap correlated simultaneous-shock exposure against auto-cancel race
+   latency; treat unsolicited auto-cancels as first-class transitions in `FillInterval`.
+4. **Log-growth sizing & explicit hitting-probability tracking:** size every position
+   via the inverse-wealth-tilted marginal condition \(\sum_s (P^*_s / W^*_u(s)) \Pi_\ell(s) - \lambda^{*\top} m_\ell\)
+   rather than linear expected dollars, account for dated taker-rebate receipts at
+   arrival time, and evaluate \(\Pr(\tau_{100} \le T)\) separately from expected log
+   growth under real finite book depth.
