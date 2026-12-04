@@ -104,10 +104,16 @@ DEFAULT_SEC_CIKS: Mapping[str, str] = {
 # --------------------------------------------------------------------------- #
 
 
+PMUS_TERMS_PARSER_VERSION = "v2_credal_sections"
+
 _PDF_SECTION_HEADERS = (
     "Underlying",
+    "Parameters",
+    "Source Agencies",
     "Source Agency",
+    "Settlement Criteria",
     "Settlement",
+    "Outcome",
     "Contingencies",
     "Expiration",
     "Last Trading Day",
@@ -145,18 +151,23 @@ def parse_pmus_product_terms_text(raw_text: str) -> tuple[str, dict[str, str], t
                 key = pref[:-1].lower().replace(" ", "_")
                 sections[key] = ln[len(pref) :].strip()
 
-    # Slice canonical legal body headings into structured sections
+    # Slice canonical legal body headings into structured sections (optional trailing ':')
     body = "\n".join(lines)
-    header_positions: list[tuple[int, str]] = []
+    header_positions: list[tuple[int, int, str]] = []
     for hdr in _PDF_SECTION_HEADERS:
-        m = re.search(rf"(?m)^{re.escape(hdr)}\s*$", body)
+        m = re.search(rf"(?m)^{re.escape(hdr)}:?\s*$", body)
         if m:
-            header_positions.append((m.start(), hdr))
+            header_positions.append((m.start(), m.end(), hdr))
     header_positions.sort()
-    for idx, (pos, hdr) in enumerate(header_positions):
-        end = header_positions[idx + 1][0] if idx + 1 < len(header_positions) else min(len(body), pos + 3000)
-        chunk = body[pos + len(hdr) : end].strip()
-        sections[hdr.lower().replace(" ", "_")] = chunk[:2000]
+    for idx, (pos, end_hdr, hdr) in enumerate(header_positions):
+        end = header_positions[idx + 1][0] if idx + 1 < len(header_positions) else min(len(body), pos + 3500)
+        chunk = body[end_hdr:end].strip()
+        key = hdr.lower().replace(" ", "_")
+        if key == "source_agencies" and "source_agency" not in sections:
+            sections["source_agency"] = chunk[:2000]
+        if key == "settlement_criteria" and "settlement" not in sections:
+            sections["settlement"] = chunk[:2000]
+        sections[key] = chunk[:2000]
 
     # Collect URLs / authoritative agency citations referenced in legal text
     urls = sorted(set(re.findall(r"https?://[^\s,;)>\]]+", body)))
@@ -167,39 +178,42 @@ def parse_pmus_product_terms_text(raw_text: str) -> tuple[str, dict[str, str], t
         if first_sent and first_sent not in agencies:
             agencies.insert(0, first_sent[:200])
 
-    # Structurally extract legal cardinality / mutual-exclusivity / tie-clause flags from CFTC PDF text
-    legal_blob = " ".join(
-        (
-            title,
-            sections.get("product_name", ""),
-            sections.get("underlying", ""),
-            sections.get("settlement", ""),
-            sections.get("contingencies", ""),
-        )
-    ).lower()
-    if any(tok in legal_blob for tok in ("tie", "dead heat", "tied", "equal rank", "co-winner")):
-        sections["has_tie_clause"] = "true"
-    else:
-        sections["has_tie_clause"] = "false"
+    # Structurally extract verifiable factual clauses from CFTC PDF text WITHOUT collapsing
+    # parameterized templates (`{rank}`, qualification contracts) into rigid hardcoded k guesses
+    # (honoring s1-lab `CredalComposition.lean`: retain open templates honestly!).
+    full_low = body.lower()
+    product_name_low = sections.get("product_name", "").lower()
+    underlying_low = sections.get("underlying", "").lower()
+    is_param_rank_template = ("{rank}" in product_name_low) or ("{rank}" in underlying_low)
+    sections["is_parameterized_rank_template"] = "true" if is_param_rank_template else "false"
+    sections["has_tie_clause"] = (
+        "true"
+        if any(tok in full_low for tok in ("multiple participants (ties)", "multiple winners", "dead heat", "co-winner", "ties:"))
+        else "false"
+    )
+    sections["has_tiebreak_rule"] = "true" if "tiebreak" in full_low else "false"
 
-    # Single-winner legal structures (elections, awards, tournament champions, #1 model/temperature rank, person of the year)
-    is_single_winner_legal = any(
-        tok in legal_blob
-        for tok in (
-            "mutually exclusive",
-            "only one",
-            "single winner",
-            "election winner",
-            "person of the year",
-            "award contract",
-            "tournament event",
-            "champion",
-            "top ai model",
-            "temperature rank",
+    legal_blob = " ".join((title.lower(), product_name_low, underlying_low, sections.get("settlement", "").lower()))
+    is_single_winner_legal = (
+        not is_param_rank_template
+        and any(
+            tok in legal_blob
+            for tok in (
+                "mutually exclusive",
+                "only one",
+                "single winner",
+                "election winner",
+                "election nomination winner",
+                "person of the year",
+                "title award contracts",
+                "title event contracts",
+                "ministerial leader after election",
+            )
         )
-    ) and not any(
-        tok in legal_blob
-        for tok in ("qualification contract", "top 4", "top four", "playoff qualification", "cumulative", "achievement")
+        and not any(
+            tok in legal_blob
+            for tok in ("qualification contract", "qualifier contract", "qualify for", "cumulative", "achievement", "statistic")
+        )
     )
     if is_single_winner_legal:
         sections["is_mutually_exclusive_single_winner"] = "true"
@@ -262,12 +276,25 @@ class PMUSProductTermsRegistry:
         if not force_refresh and disk_json is not None and disk_json.exists():
             try:
                 cached = json.loads(disk_json.read_text(encoding="utf-8"))
+                raw_txt = str(cached.get("raw_text") or "")
+                # Version-checked cache reuse (s1-lab `readTraceCertificateSound`): re-parse raw text
+                # automatically whenever parser version changes so stale structured_sections never persist!
+                if cached.get("parser_version") != PMUS_TERMS_PARSER_VERSION and raw_txt:
+                    title_p, sections_p, agencies_p = parse_pmus_product_terms_text(raw_txt)
+                    cached["title"] = title_p or cached.get("title") or doc_id
+                    cached["structured_sections"] = sections_p
+                    cached["source_agencies"] = list(agencies_p)
+                    cached["parser_version"] = PMUS_TERMS_PARSER_VERSION
+                    try:
+                        disk_json.write_text(json.dumps(cached, indent=2), encoding="utf-8")
+                    except Exception:
+                        pass
                 doc = RulebookDocument(
                     doc_id=cached["doc_id"],
                     source_kind=cached["source_kind"],
                     uri=cached["uri"],
                     title=cached["title"],
-                    raw_text=cached["raw_text"],
+                    raw_text=raw_txt,
                     content_sha256=cached["content_sha256"],
                     structured_sections=dict(cached.get("structured_sections") or {}),
                     source_agencies=tuple(cached.get("source_agencies") or ()),
@@ -302,6 +329,7 @@ class PMUSProductTermsRegistry:
                     json.dumps(
                         {
                             "doc_id": doc.doc_id,
+                            "parser_version": PMUS_TERMS_PARSER_VERSION,
                             "source_kind": doc.source_kind,
                             "uri": doc.uri,
                             "title": doc.title,

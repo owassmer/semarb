@@ -29,6 +29,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 import enum
 from fractions import Fraction
+import math
 from typing import Any, Mapping, Sequence
 
 from semarb.core.clash_duality import OrderBookLadder
@@ -183,6 +184,22 @@ def _legs_from_policy(policy: FundedPolicy | None) -> tuple[ActionLegSpec, ...]:
     return tuple(out)
 
 
+@dataclass(frozen=True, slots=True)
+class PublicCoverDemandEvidence:
+    """Empirical public `/v1/rfqs/trades` cover-demand evidence for one straight leg.
+
+    Honors `s1-lab/CredalComposition.lean` & `WorkspaceProvenance.lean`: NEVER stamps a sharp
+    `(0.5, 0.5)` prior with `kl_radius=0.0` as `EMPIRICAL_CALIBRATED`! Calibration status is
+    strictly earned by real repeated print count `observed_print_count` + Ville KL-ball width.
+    """
+
+    market_id: str
+    vwap_combo_price: float
+    observed_print_count: int
+    observed_total_qty: float
+    empirical_hit_rate: float | None = None
+
+
 class UniversalBothSidesController:
     """Unified category-agnostic Stage 2 researcher & single-policy controller."""
 
@@ -213,12 +230,23 @@ class UniversalBothSidesController:
         snapshot: UniversalSnapshot,
         obs_deps: frozenset[str],
         *,
-        max_bp_usd: float,
+        budgets_by_venue: Mapping[VenueKind, float],
         initial_wealth_usd: float,
         verified_tie_rule_event_ids: frozenset[str] = frozenset(),
         capital_shadow_price_lambda: float = 0.0,
     ) -> tuple[list[BothSidesDecision], int, int]:
-        """Run exact shadow-priced variable-quantity Top-k L2 Sub-Basket LP across ALL categories."""
+        """Run exact shadow-priced variable-quantity Top-k L2 Sub-Basket LP across ALL categories.
+
+        Honors `s1-lab/CredalComposition.lean` (`losslessDisagreementCollapse`):
+        - Sizes EVERY event strictly to its OWN venue budget (`budgets_by_venue[spec.venue]`)!
+        - Retains the non-convex settlement interpretation family `spec.admissible_k_bounds`
+          (e.g., `(k, k + 1)` when tie/co-winner clauses are open) instead of rigid mode-collapse:
+          - If `lp_worst` (under `tie_buffer = max(admissible_k_bounds) - k`) STILL certifies a
+            strictly positive settlement floor across ALL surviving interpretations, disagreement
+            collapses identically (`TV = 0`) -> immediately `ACT_STRUCTURAL_ARB` (once L2 verified)!
+          - Otherwise if `lp_base` is positive while `lp_worst` is non-positive, emits an exact
+            disagreement inquiry (`verify_tie_settlement_terms`) with both floors in diagnostics!
+        """
         decisions: list[BothSidesDecision] = []
         analyzed = 0
         arb_hits = 0
@@ -229,7 +257,14 @@ class UniversalBothSidesController:
                 continue
             analyzed += 1
             fees = self.pmus_fees if spec.venue == VenueKind.PMUS else self.kalshi_fees
-            terms_ok = spec.event_id in verified_tie_rule_event_ids
+            venue_bp = float(budgets_by_venue.get(spec.venue, 0.0))
+            if venue_bp <= 0.0:
+                continue
+
+            terms_ok = (spec.event_id in verified_tie_rule_event_ids) or (spec.has_explicit_tie_clause is False)
+            admissible_ks = spec.admissible_k_bounds or (spec.cardinality_k,)
+            worst_tie_buf = 0 if terms_ok else max(0, max(admissible_ks) - spec.cardinality_k)
+
             pmus_l2_unverified = (
                 spec.venue == VenueKind.PMUS
                 and any(m.metadata.get("has_l2") is False for m in spec.markets)
@@ -238,8 +273,12 @@ class UniversalBothSidesController:
             tag = ProvenanceTag(
                 obs_deps=obs_deps,
                 rule_deps=spec.rule_doc_deps,
-                hyp_deps=frozenset({f"hyp:subbasket:{spec.venue.value}:{spec.event_id}:k={spec.cardinality_k}:terms={terms_ok}"}),
-                strata_version="stage2_pillar7_subbasket_v2",
+                hyp_deps=frozenset(
+                    {
+                        f"hyp:subbasket:{spec.venue.value}:{spec.event_id}:k={spec.cardinality_k}:ks={admissible_ks}:terms={terms_ok}:bp={round(venue_bp,2)}"
+                    }
+                ),
+                strata_version="stage2_pillar7_subbasket_v3_credal",
             )
             cache_key = f"subbasket:{spec.venue.value}:{spec.event_id}"
             cached = self.atms_cache.get_if_sound(cache_key, tag)
@@ -259,18 +298,59 @@ class UniversalBothSidesController:
                 )
                 for m in spec.markets
             ]
-            lp_res: SubBasketLPResult = solve_variable_qty_subbasket_lp(
-                event_id=spec.event_id,
-                category=spec.category,
-                markets=mkt_inputs,
-                cardinality_k=spec.cardinality_k,
-                max_buying_power_usd=max_bp_usd,
-                initial_wealth_usd=initial_wealth_usd,
-                tie_buffer_k=0,
-                governing_terms_verified=terms_ok,
-                capital_shadow_price_lambda=capital_shadow_price_lambda,
-                optimize_roc_dinkelbach=(capital_shadow_price_lambda <= 0.0),
-            )
+
+            lp_res: SubBasketLPResult
+            disagreement_diag: dict[str, Any] = {
+                "admissible_k_bounds": list(admissible_ks),
+                "venue_budget_usd": round(venue_bp, 4),
+            }
+            if worst_tie_buf > 0 and len(mkt_inputs) > spec.cardinality_k + worst_tie_buf:
+                lp_worst = solve_variable_qty_subbasket_lp(
+                    event_id=spec.event_id,
+                    category=spec.category,
+                    markets=mkt_inputs,
+                    cardinality_k=spec.cardinality_k,
+                    max_buying_power_usd=venue_bp,
+                    initial_wealth_usd=initial_wealth_usd,
+                    tie_buffer_k=worst_tie_buf,
+                    governing_terms_verified=True,  # Strictly certified across ALL surviving interpretations!
+                    capital_shadow_price_lambda=capital_shadow_price_lambda,
+                    optimize_roc_dinkelbach=(capital_shadow_price_lambda <= 0.0),
+                )
+                worst_floor = lp_worst.policy.settlement_floor_usd if lp_worst.policy is not None else 0.0
+                disagreement_diag["worst_interpretation_floor_usd"] = round(worst_floor, 6)
+                if lp_worst.policy is not None and worst_floor > 1e-6:
+                    lp_res = lp_worst
+                    terms_ok = True
+                    disagreement_diag["lossless_disagreement_collapse"] = True
+                else:
+                    lp_res = solve_variable_qty_subbasket_lp(
+                        event_id=spec.event_id,
+                        category=spec.category,
+                        markets=mkt_inputs,
+                        cardinality_k=spec.cardinality_k,
+                        max_buying_power_usd=venue_bp,
+                        initial_wealth_usd=initial_wealth_usd,
+                        tie_buffer_k=0,
+                        governing_terms_verified=False,
+                        capital_shadow_price_lambda=capital_shadow_price_lambda,
+                        optimize_roc_dinkelbach=(capital_shadow_price_lambda <= 0.0),
+                    )
+                    disagreement_diag["lossless_disagreement_collapse"] = False
+            else:
+                lp_res = solve_variable_qty_subbasket_lp(
+                    event_id=spec.event_id,
+                    category=spec.category,
+                    markets=mkt_inputs,
+                    cardinality_k=spec.cardinality_k,
+                    max_buying_power_usd=venue_bp,
+                    initial_wealth_usd=initial_wealth_usd,
+                    tie_buffer_k=0,
+                    governing_terms_verified=terms_ok,
+                    capital_shadow_price_lambda=capital_shadow_price_lambda,
+                    optimize_roc_dinkelbach=(capital_shadow_price_lambda <= 0.0),
+                )
+                disagreement_diag["lossless_disagreement_collapse"] = bool(terms_ok)
 
             pol = lp_res.policy
             if pol is not None and pol.settlement_floor_usd > 1e-6:
@@ -322,12 +402,14 @@ class UniversalBothSidesController:
                 from_atms_cache=False,
                 diagnostics={
                     "cardinality_k": spec.cardinality_k,
+                    "cardinality_source": spec.cardinality_source,
                     "active_legs": lp_res.active_legs_count,
                     "total_markets": lp_res.total_markets_count,
                     "quantized_roc": lp_res.quantized_return_on_capital,
                     "quantized_bp_usd": lp_res.quantized_buying_power_usd,
                     "pmus_l2_unverified": pmus_l2_unverified,
                     "governing_terms_verified": terms_ok,
+                    **disagreement_diag,
                 },
             )
             self.atms_cache.store(cache_key, tag, dec, now_ms=snapshot.captured_at_ms)
@@ -703,7 +785,7 @@ class UniversalBothSidesController:
         initial_wealth_usd: float,
         max_quote_notional_usd: float,
         empirical_fill_tilt_by_market: Mapping[str, AnytimeFillTiltLearner] | None = None,
-        public_rfq_trade_cover_value_by_market: Mapping[str, float] | None = None,
+        public_rfq_trade_cover_value_by_market: Mapping[str, float | PublicCoverDemandEvidence] | None = None,
         min_empirical_samples: int = 10,
         max_orthogonal_quotes: int = 25,
     ) -> list[BothSidesDecision]:
@@ -746,6 +828,7 @@ class UniversalBothSidesController:
             ref_law: tuple[float, ...] | None = None
             kl_rad = 0.0
             trigger_source = ""
+            cal_kind = CalibrationKind.UNCALIBRATED_PRIOR
 
             q_raw = max_quote_notional_usd / max(0.05, float(bid_px))
             q_frac = _floor_to_step(q_raw, m.min_trade_qty)
@@ -761,17 +844,35 @@ class UniversalBothSidesController:
                 scen_pnls = (q_flt * (0.5 * sp), -q_flt * sp)
                 ref_law = cert.empirical_dist
                 kl_rad = cert.kl_ball_radius
+                cal_kind = CalibrationKind.EMPIRICAL_CALIBRATED
                 trigger_source = f"anytime_fill_tilt_n={cert.sample_count}"
             # Trigger B: Public `/v1/rfqs/trades` historical combo demand cover value strictly above 0%-maker bid!
+            # NEVER stamps an uncalibrated `(0.5, 0.5)` prior with `kl_radius=0.0` as `EMPIRICAL_CALIBRATED`!
             elif pub_cover_val is not None and m.venue is VenueKind.PMUS:
-                c_fee = float(self.pmus_fees.maker_fee(Fraction(min(0.99, max(0.01, pub_cover_val))).limit_denominator(10_000), Fraction(1), is_combo=True))
-                net_cover_edge = pub_cover_val - float(bid_px) - c_fee
+                if isinstance(pub_cover_val, PublicCoverDemandEvidence):
+                    cv = pub_cover_val.vwap_combo_price
+                    n_prints = pub_cover_val.observed_print_count
+                    emp_p = pub_cover_val.empirical_hit_rate
+                else:
+                    cv = float(pub_cover_val)
+                    n_prints = 1
+                    emp_p = None
+                c_fee = float(self.pmus_fees.maker_fee(Fraction(min(0.99, max(0.01, cv))).limit_denominator(10_000), Fraction(1), is_combo=True))
+                net_cover_edge = cv - float(bid_px) - c_fee
                 if net_cover_edge > 0.005:
-                    # Conservative 2-state scenario: demand cover sale realized (+net_cover_edge) vs exit at bid (-sp/2)
                     scen_pnls = (q_flt * net_cover_edge, -q_flt * (0.5 * sp))
-                    ref_law = (0.5, 0.5)
-                    kl_rad = 0.0
-                    trigger_source = f"public_rfq_trade_cover_val={pub_cover_val:.4f}"
+                    if n_prints >= min_empirical_samples and emp_p is not None and 0.01 < emp_p < 0.99:
+                        # Real empirical print frequency + Ville/Hoeffding KL ball radius (zero fabricated 0.5/0.5!)
+                        ref_law = (emp_p, 1.0 - emp_p)
+                        kl_rad = math.log(2.0 / 0.05) / (2.0 * float(n_prints))
+                        cal_kind = CalibrationKind.EMPIRICAL_CALIBRATED
+                        trigger_source = f"public_rfq_trade_calibrated_n={n_prints}_val={cv:.4f}"
+                    else:
+                        # Insufficient empirical prints -> honestly tagged `UNCALIBRATED_PRIOR` (hard-blocked live!)
+                        ref_law = (0.5, 0.5)
+                        kl_rad = 0.0
+                        cal_kind = CalibrationKind.UNCALIBRATED_PRIOR
+                        trigger_source = f"public_rfq_trade_uncalibrated_n={n_prints}_val={cv:.4f}"
 
             if scen_pnls is None or ref_law is None:
                 continue
@@ -793,7 +894,7 @@ class UniversalBothSidesController:
                 policy_id=f"shared_bp:{m.venue.value}:{m.market_id}",
                 strategy_family="shared_bp_orthogonal_maker",
                 category=m.category,
-                calibration_kind=CalibrationKind.EMPIRICAL_CALIBRATED,
+                calibration_kind=cal_kind,
                 existing_lots=(),
                 order_legs=(leg,),
                 partial_fill_plan=PartialFillContingency(
@@ -805,9 +906,10 @@ class UniversalBothSidesController:
                 reference_law=ref_law,
                 initial_wealth_usd=initial_wealth_usd,
                 kl_radius=kl_rad,
+                block_reason=("insufficient_empirical_prints_for_live_cover_acquisition" if cal_kind is CalibrationKind.UNCALIBRATED_PRIOR else None),
                 diagnostics={"trigger_source": trigger_source, "orthogonal_event_id": m.event_id},
             )
-            if not pol.executable_ready or pol.robust_log_growth <= 0.0:
+            if cal_kind is CalibrationKind.EMPIRICAL_CALIBRATED and (not pol.executable_ready or pol.robust_log_growth <= 0.0):
                 continue
 
             used_events.add((m.venue, m.event_id))
@@ -815,12 +917,16 @@ class UniversalBothSidesController:
                 obs_deps=obs_deps,
                 rule_deps=m.rule_doc_deps,
                 hyp_deps=frozenset({f"hyp:shared_bp:{m.market_id}:{trigger_source}"}),
-                strata_version="stage2_pillar7_shared_bp_v1",
+                strata_version="stage2_pillar7_shared_bp_v2",
             )
             out.append(
                 BothSidesDecision(
                     decision_id=pol.policy_id,
-                    action_kind=DecisionActionKind.PASSIVE_SHARED_BP_QUOTE,
+                    action_kind=(
+                        DecisionActionKind.PASSIVE_SHARED_BP_QUOTE
+                        if cal_kind is CalibrationKind.EMPIRICAL_CALIBRATED
+                        else DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL
+                    ),
                     strategy_family=pol.strategy_family,
                     category=m.category,
                     venues=(m.venue,),
@@ -836,7 +942,11 @@ class UniversalBothSidesController:
                     remaining_improvement_gap_usd=round(max(0.0, max(scen_pnls) - pol.expected_pnl_usd), 6),
                     funded_voi_nats=0.0,
                     funded_voi_mi_nats=0.0,
-                    recommended_signal_query=None,
+                    recommended_signal_query=(
+                        None
+                        if cal_kind is CalibrationKind.EMPIRICAL_CALIBRATED
+                        else f"calibrate_public_rfq_demand:{m.market_id}"
+                    ),
                     provenance_tag=tag,
                     diagnostics=pol.diagnostics,
                 )
@@ -853,7 +963,7 @@ class UniversalBothSidesController:
         verified_tie_rule_event_ids: frozenset[str] = frozenset(),
         capital_shadow_price_lambda: float = 0.0,
         empirical_fill_tilt_by_market: Mapping[str, AnytimeFillTiltLearner] | None = None,
-        public_rfq_trade_cover_value_by_market: Mapping[str, float] | None = None,
+        public_rfq_trade_cover_value_by_market: Mapping[str, float | PublicCoverDemandEvidence] | None = None,
     ) -> ControllerCycleSummary:
         """Execute ONE complete Single-Policy Stage 2 cycle over `snapshot` + `owned_inventory`."""
         discovery = self.world_model.analyze_snapshot(snapshot)
@@ -870,11 +980,11 @@ class UniversalBothSidesController:
 
         decisions: list[BothSidesDecision] = []
 
-        # 1. Exact Shadow-Priced Variable-Quantity Top-k L2 Sub-Basket Superhedging LP (ALL categories!)
+        # 1. Exact Shadow-Priced Variable-Quantity Top-k L2 Sub-Basket Superhedging LP (ALL categories, per-venue BP!)
         sub_decs, sub_analyzed, sub_hits = self._evaluate_variable_qty_subbaskets(
             snapshot,
             obs_deps,
-            max_bp_usd=pmus_budget_usd,
+            budgets_by_venue={VenueKind.PMUS: float(pmus_budget_usd), VenueKind.KALSHI: float(kalshi_budget_usd)},
             initial_wealth_usd=w0,
             verified_tie_rule_event_ids=verified_tie_rule_event_ids,
             capital_shadow_price_lambda=capital_shadow_price_lambda,

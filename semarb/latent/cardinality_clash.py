@@ -60,6 +60,10 @@ class CardinalityEventSpec:
     markets: tuple[UniversalMarket, ...]
     rule_doc_deps: frozenset[str] = frozenset()
     cardinality_source: str = "structured_metadata"  # "exchange_mutually_exclusive" | "rulebook_structured" | "event_metadata"
+    # Non-convex credal family Θ of surviving max-winner bounds (`s1-lab/CredalComposition.lean`):
+    # retains open tie/co-winner interpretations `(k, k + 1)` rather than mode-collapsing to rigid `k`!
+    admissible_k_bounds: tuple[int, ...] = ()
+    has_explicit_tie_clause: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,24 +89,29 @@ class HypersimplexFTAPResult:
 def infer_legal_cardinality_k(
     ev: UniversalEvent,
     *,
-    rulebooks: Mapping[str, Any] = (),
+    rulebooks: Mapping[str, Any] | None = None,
 ) -> CardinalityEventSpec | None:
-    """Extract category-agnostic k-of-n cardinality strictly from structured exchange/rulebook fields.
+    """Extract category-agnostic credal k-of-n specification strictly from structured exchange/rulebook fields.
 
-    Works across ALL categories (Elections, Politics, Economics, Financials, Tech, Awards/Culture,
-    Climate, Crypto, Sports) with ZERO sports-only PDF whitelists and ZERO title regexes:
-    1. **Mutually Exclusive (`k = 1`):** Any multi-outcome event (`n >= 3`) with
-       `ev.mutually_exclusive=True` or `ev.collateral_return_type in {"PMUS_ME", "MECNET"}`
-       yields `k = 1` (`sum y_i <= 1` or `== 1`), unlocking variable-quantity L2 sub-basket
-       superhedging across EVERY election, award, tech/company, and macro bracket field!
-    2. **Multi-Winner (`k >= 2`):** Reads explicit structured `cardinality_k` / `max_winners` from
-       `ev.metadata` or parsed `RulebookDocument.structured_sections`.
+    Honors `s1-lab/CredalComposition.lean` (ZERO brittle regex mode-collapse!):
+    - Reads `cardinality_k` / `max_winners` ONLY from explicit structured metadata/rulebook fields
+      or exchange-enforced `mutually_exclusive` / `MECNET` (`k = 1`).
+    - Retains the **non-convex interpretation family `admissible_k_bounds`**:
+      - `(k,)` when tie-freedom is explicitly verified (`has_tie_clause is False`),
+      - `(k, k + 1)` when a tie/co-winner clause is present OR unexamined (open), enabling
+        `losslessDisagreementCollapse` whenever a sub-basket locks strictly positive profit across
+        ALL surviving interpretations!
     """
     if len(ev.markets) < 3:
         return None
 
+    rb = rulebooks or {}
     k: int | None = None
     source = "structured_metadata"
+    has_tie: bool | None = None
+
+    if isinstance(ev.metadata, Mapping) and "has_tie_clause" in ev.metadata:
+        has_tie = bool(ev.metadata["has_tie_clause"])
 
     # 1) Explicit structured metadata on event (e.g., from exchange API or S1 rulebook compiler)
     raw_k = ev.metadata.get("cardinality_k") if isinstance(ev.metadata, Mapping) else None
@@ -116,21 +125,25 @@ def infer_legal_cardinality_k(
             k = None
 
     # 2) Structured rulebook sections (category-agnostic across all CFTC PDFs / Kalshi rules!)
-    if k is None and rulebooks:
+    if rb:
         for m in ev.markets:
-            doc = rulebooks.get(m.contract_terms_url)
+            doc = rb.get(m.contract_terms_url)
             if doc is None:
                 continue
             secs = getattr(doc, "structured_sections", None)
             if isinstance(secs, Mapping):
-                rk = secs.get("cardinality_k") or secs.get("max_winners")
-                if rk is not None:
-                    try:
-                        k = int(rk)
-                        source = "rulebook_structured"
-                        break
-                    except (TypeError, ValueError):
-                        pass
+                if has_tie is None and "has_tie_clause" in secs:
+                    has_tie = (str(secs["has_tie_clause"]).lower() == "true")
+                if k is None:
+                    rk = secs.get("cardinality_k") or secs.get("max_winners")
+                    if rk is not None:
+                        try:
+                            k = int(rk)
+                            source = "rulebook_structured"
+                        except (TypeError, ValueError):
+                            pass
+            if k is not None and has_tie is not None:
+                break
 
     # 3) Structured Exchange Mutually Exclusive (`k = 1`) across ALL categories!
     if k is None and (ev.mutually_exclusive or ev.collateral_return_type in ("PMUS_ME", "MECNET")):
@@ -153,6 +166,12 @@ def infer_legal_cardinality_k(
     if isinstance(ev.metadata, Mapping) and ev.metadata.get("cardinality_relation") in ("exact", "at_most", "at_least"):
         rel = str(ev.metadata["cardinality_relation"])
 
+    # Non-convex surviving interpretation family Θ = {(k,)} if tie-free, else {(k, k+1)} (no mode collapse!)
+    if has_tie is False:
+        admissible_ks: tuple[int, ...] = (k,)
+    else:
+        admissible_ks = (k, k + 1) if len(quoted) > k + 1 else (k,)
+
     return CardinalityEventSpec(
         event_id=ev.event_id,
         venue=ev.venue,
@@ -163,6 +182,8 @@ def infer_legal_cardinality_k(
         markets=quoted,
         rule_doc_deps=ev.rule_doc_deps,
         cardinality_source=source,
+        admissible_k_bounds=admissible_ks,
+        has_explicit_tie_clause=has_tie,
     )
 
 

@@ -394,31 +394,62 @@ class UniversalMarketIngestor:
                 if doc is not None:
                     rulebooks[doc.uri] = doc
 
-        # Select balanced multi-category L2 book candidates (non-sports + tight-spread multi-outcome!)
+        # Demand-driven + balanced multi-category L2 book enrichment (`CorpusClosure.lean`):
+        # 1) Priority 1: Multi-outcome events whose top-of-book signals potential sub-basket surplus
+        #    (sum of best bids > 1.0 on ME events) so real structural arb candidates get verified L2 depth!
+        # 2) Priority 2: Balanced round-robin across ALL categories for tight-spread multi-outcome markets.
         if enrich_l2_books_max > 0:
+            seen_l2: set[str] = set()
+            priority_slugs: list[str] = []
             by_cat: dict[str, list[str]] = {}
             for ev in raw_events:
                 cat = str(ev.get("category") or "unknown")
                 active_mkts = [m for m in (ev.get("markets") or []) if m.get("active") and not m.get("closed")]
                 if len(active_mkts) < 2:
                     continue
+                is_me_cand, _ = _infer_pmus_event_structure(ev, active_mkts)
+                bid_sum = sum(
+                    float(bb)
+                    for m in active_mkts
+                    for bb in (_clamp_prob_frac(_frac(m.get("bestBidQuote"))),)
+                    if bb is not None
+                )
+                if is_me_cand and bid_sum > 1.02:
+                    # Demand-driven closure: fetch full L2 for the top bid legs of actionable events first!
+                    scored_mkts = sorted(
+                        (
+                            (float(bb), str(m.get("slug") or ""))
+                            for m in active_mkts
+                            for bb in (_clamp_prob_frac(_frac(m.get("bestBidQuote"))),)
+                            if bb is not None and m.get("slug")
+                        ),
+                        reverse=True,
+                    )
+                    for _, slug in scored_mkts[: min(12, len(scored_mkts))]:
+                        if slug not in seen_l2:
+                            seen_l2.add(slug)
+                            priority_slugs.append(slug)
                 for m in active_mkts[:4]:
                     bb = _clamp_prob_frac(_frac(m.get("bestBidQuote")))
                     ba = _clamp_prob_frac(_frac(m.get("bestAskQuote")))
                     if bb is not None and ba is not None and (ba - bb) <= Fraction(5, 100):
                         slug = str(m.get("slug") or "")
-                        if slug:
+                        if slug and slug not in seen_l2:
                             by_cat.setdefault(cat, []).append(slug)
-            # Round-robin across ALL categories so no single category monopolizes L2 enrichment!
+
+            for slug in priority_slugs:
+                if len(l2_candidates) < enrich_l2_books_max:
+                    l2_candidates.append(slug)
             cats = sorted(by_cat.keys())
-            idx = 0
             while len(l2_candidates) < enrich_l2_books_max and any(by_cat.values()):
                 progressed = False
                 for c in cats:
                     if by_cat[c] and len(l2_candidates) < enrich_l2_books_max:
-                        l2_candidates.append(by_cat[c].pop(0))
+                        cand_slug = by_cat[c].pop(0)
+                        if cand_slug not in seen_l2:
+                            seen_l2.add(cand_slug)
+                            l2_candidates.append(cand_slug)
                         progressed = True
-                idx += 1
                 if not progressed:
                     break
 
@@ -438,6 +469,30 @@ class UniversalMarketIngestor:
             if not active_raw:
                 continue
             is_me, crt = _infer_pmus_event_structure(ev, active_raw)
+            ev_meta: dict[str, Any] = {"combos_meta": ev.get("combos") or {}}
+            # Resolve PDF-derived structural metadata BEFORE building child markets so
+            # `UniversalMarket.clearing_structure` stays 100% synchronized with `UniversalEvent`!
+            for m_raw in active_raw:
+                t_url = str(m_raw.get("contractTermsUrl") or "").strip()
+                d_pdf = rulebooks.get(t_url) or (self.pmus_terms._mem.get(t_url) if t_url else None)
+                if d_pdf is not None:
+                    if d_pdf.structured_sections.get("is_mutually_exclusive_single_winner") == "true" and not is_me and not crt:
+                        is_me, crt = True, "PMUS_ME"
+                    if "cardinality_k" in d_pdf.structured_sections and "cardinality_k" not in ev_meta:
+                        try:
+                            ev_meta["cardinality_k"] = int(d_pdf.structured_sections["cardinality_k"])
+                        except ValueError:
+                            pass
+                    if "has_tie_clause" in d_pdf.structured_sections:
+                        ev_meta["has_tie_clause"] = (d_pdf.structured_sections["has_tie_clause"] == "true")
+                    if "has_tiebreak_rule" in d_pdf.structured_sections:
+                        ev_meta["has_tiebreak_rule"] = (d_pdf.structured_sections["has_tiebreak_rule"] == "true")
+                    if "is_parameterized_rank_template" in d_pdf.structured_sections:
+                        ev_meta["is_parameterized_rank_template"] = (
+                            d_pdf.structured_sections["is_parameterized_rank_template"] == "true"
+                        )
+                    break
+
             ev_rule_deps: set[str] = set()
             ev_sources: set[str] = set()
             if ev.get("resolutionSource"):
@@ -516,21 +571,6 @@ class UniversalMarketIngestor:
                 )
 
             if mkts_out:
-                ev_meta: dict[str, Any] = {"combos_meta": ev.get("combos") or {}}
-                # Propagate parsed CFTC PDF legal cardinality & tie-clause flags structurally!
-                for m_obj in mkts_out:
-                    d_pdf = rulebooks.get(m_obj.contract_terms_url)
-                    if d_pdf is not None:
-                        if d_pdf.structured_sections.get("is_mutually_exclusive_single_winner") == "true" and not is_me and not crt:
-                            is_me, crt = True, "PMUS_ME"
-                        if "cardinality_k" in d_pdf.structured_sections and "cardinality_k" not in ev_meta:
-                            try:
-                                ev_meta["cardinality_k"] = int(d_pdf.structured_sections["cardinality_k"])
-                            except ValueError:
-                                pass
-                        if "has_tie_clause" in d_pdf.structured_sections:
-                            ev_meta["has_tie_clause"] = (d_pdf.structured_sections["has_tie_clause"] == "true")
-                        break
                 ev_first = self.tracker.seen_events.get(f"pmus:{ev_slug}", now)
                 events_out.append(
                     UniversalEvent(
@@ -555,21 +595,22 @@ class UniversalMarketIngestor:
         *,
         limit: int = 50,
         max_leg_count_for_book_fetch: int = 50,
-        max_rfqs_enriched: int = 25,
-        max_unique_leg_books: int = 60,
+        max_rfqs_enriched: int = 40,
+        max_unique_leg_books: int = 250,
+        known_books: Mapping[str, OrderBookLadder] | None = None,
     ) -> list[LiveRFQObservation]:
         """Stream live open PMUS customer RFQs across ALL leg counts (`2..50`) and attach straight-leg books.
 
-        Honors PMUS Rule 5.3(n)(ii): competing quotes are private to the requester and exchange,
-        so `quote_visibility='private_to_requester'` and `quotes_queried=False` are reported
-        honestly rather than mislabeling private/skipped quotes as `"unquoted"`.
+        Reuses already-fetched `known_books` (zero duplicate HTTP calls!) and raises unique leg-book
+        capacity so 5..50 leg RFQs don't starve enrichment of subsequent RFQs.
         """
         st, data = self._pmus_api_get("/v1/rfqs", {"limit": limit})
         if st != 200 or not isinstance(data, Mapping):
             return []
         raw_rfqs = data.get("rfqs") or []
         now = _now_ms()
-        book_cache: dict[str, OrderBookLadder | None] = {}
+        book_cache: dict[str, OrderBookLadder | None] = dict(known_books) if known_books else {}
+        fetched_new_books = 0
         enriched_count = 0
         out: list[LiveRFQObservation] = []
 
@@ -583,7 +624,6 @@ class UniversalMarketIngestor:
             do_enrich = (
                 2 <= len(raw_legs) <= max_leg_count_for_book_fetch
                 and enriched_count < max_rfqs_enriched
-                and len(book_cache) < max_unique_leg_books
             )
             if do_enrich:
                 enriched_count += 1
@@ -595,8 +635,9 @@ class UniversalMarketIngestor:
                 bb = ba = None
                 bq = aq = Fraction(0)
                 if do_enrich and l_slug:
-                    if l_slug not in book_cache and len(book_cache) < max_unique_leg_books:
+                    if l_slug not in book_cache and fetched_new_books < max_unique_leg_books:
                         book_cache[l_slug] = self.fetch_pmus_book(l_slug)
+                        fetched_new_books += 1
                     bk = book_cache.get(l_slug)
                     if bk is not None:
                         if bk.bids:
@@ -876,7 +917,17 @@ class UniversalMarketIngestor:
         events.extend(k_evs)
         rulebooks.update(k_docs)
 
-        rfqs = self.fetch_pmus_live_rfqs(limit=rfq_limit, max_rfqs_enriched=rfq_enrich_max)
+        known_pmus_books: dict[str, OrderBookLadder] = {
+            m.market_id: m.orderbook
+            for ev in pm_evs
+            for m in ev.markets
+            if m.orderbook is not None and m.metadata.get("has_l2") is True
+        }
+        rfqs = self.fetch_pmus_live_rfqs(
+            limit=rfq_limit,
+            max_rfqs_enriched=max(rfq_enrich_max, 25),
+            known_books=known_pmus_books,
+        )
         rfq_trades = self.fetch_pmus_rfq_trades(limit=rfq_limit)
 
         ext_signals: list[ExternalSignalRecord] = []

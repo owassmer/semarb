@@ -158,8 +158,9 @@ class LatentEntityEncoder:
         self,
         event: UniversalEvent,
         *,
-        rulebooks: Mapping[str, RulebookDocument] = (),
+        rulebooks: Mapping[str, RulebookDocument] | None = None,
     ) -> np.ndarray:
+        rb = rulebooks or {}
         vec = np.zeros(self.dim, dtype=np.float64)
         sample_titles = " ".join(m.title for m in event.markets[:4] if m.title and m.title != event.title)
         sample_subtitles = " ".join(
@@ -175,7 +176,7 @@ class LatentEntityEncoder:
             self._accumulate_text(vec, "rule", " ".join(event.settlement_sources[:6]), float(self.view_weights[1]))
         # Include any matched rulebook doc
         for m in event.markets[:2]:
-            doc = rulebooks.get(m.contract_terms_url)
+            doc = rb.get(m.contract_terms_url)
             if doc is not None:
                 self._accumulate_text(vec, "rule", f"{doc.title} {doc.structured_sections.get('underlying', '')[:300]}", float(self.view_weights[1]))
                 break

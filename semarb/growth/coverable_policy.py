@@ -668,6 +668,7 @@ class CoveredRFQQuotePlan:
     standalone_bp_required_usd: float | None
     residual_payoff_formula: str
     policy: FundedPolicy | None
+    constituent_leg_ids: tuple[str, ...] = ()
 
 
 def _min_combo_ask_above_cover_cost(
@@ -710,7 +711,7 @@ def price_covered_rfq_two_sided(
     rfq: LiveRFQObservation,
     *,
     owned_inventory: Sequence[InventoryLot] = (),
-    leg_l2_books: Mapping[str, OrderBookLadder] = (),
+    leg_l2_books: Mapping[str, OrderBookLadder] | None = None,
     pmus_fees: VenueFeeSchedule = PMUS_EMPIRICAL_FEES,
     initial_wealth_usd: float = 155.45,
     capital_shadow_price_lambda: float = 0.0,
@@ -732,6 +733,8 @@ def price_covered_rfq_two_sided(
     if n_legs < 2:
         return None
 
+    books_map = leg_l2_books or {}
+    constituent_ids = tuple(dict.fromkeys(l.market_id for l in rfq.legs if l.market_id))
     req_leg_set = frozenset((l.market_id, l.side) for l in rfq.legs)
 
     leg_asks: list[tuple[tuple[str, str], float, float]] = []
@@ -739,7 +742,7 @@ def price_covered_rfq_two_sided(
     leg_asks_p: list[float] = []
 
     for l in rfq.legs:
-        bk = leg_l2_books.get(l.market_id)
+        bk = books_map.get(l.market_id)
         if l.side == "SIDE_BUY":
             if bk is not None and bk.asks:
                 ask_px = float(bk.asks[0].price)
@@ -854,6 +857,7 @@ def price_covered_rfq_two_sided(
             standalone_bp_required_usd=None,
             residual_payoff_formula=("missing_rfq_size" if req_qty is None else "no_cover_available"),
             policy=None,
+            constituent_leg_ids=constituent_ids,
         )
 
     # Margin hurdle derived strictly from endogenous capital shadow price `lambda_BP` (or explicit caller floor; ZERO magic 0.015!)
@@ -887,6 +891,7 @@ def price_covered_rfq_two_sided(
             standalone_bp_required_usd=None,
             residual_payoff_formula=f"X_S - C >= 0 (cover cost ${active_cover.cover_unit_cost_usd:.4f} too high to quote profitably)",
             policy=None,
+            constituent_leg_ids=constituent_ids,
         )
 
     maker_ask_px = min(0.9999, max(2 * min_quote_tick, round(math.ceil(maker_ask_raw / min_quote_tick) * min_quote_tick, 4)))
@@ -1014,6 +1019,7 @@ def price_covered_rfq_two_sided(
         standalone_bp_required_usd=round(bp_req, 4),
         residual_payoff_formula=residual_desc,
         policy=policy,
+        constituent_leg_ids=constituent_ids,
     )
 
 

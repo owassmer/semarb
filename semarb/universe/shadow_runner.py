@@ -139,6 +139,16 @@ class UniversalShadowTapeStore:
                 is_unquoted INTEGER NOT NULL,
                 legs_json TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS rfq_trades (
+                snapshot_id TEXT NOT NULL,
+                trade_id TEXT PRIMARY KEY,
+                combo_symbol TEXT NOT NULL,
+                price REAL NOT NULL,
+                qty_decimal REAL NOT NULL,
+                aggressor_side TEXT NOT NULL,
+                executed_at_ms INTEGER NOT NULL,
+                matched_legs_json TEXT
+            );
             CREATE TABLE IF NOT EXISTS rulebooks (
                 doc_id TEXT NOT NULL,
                 content_sha256 TEXT NOT NULL,
@@ -289,6 +299,42 @@ class UniversalShadowTapeStore:
                 for r in snapshot.rfqs
             ],
         )
+        # Persist public `/v1/rfqs/trades` prints idempotently, attaching constituent legs whenever known!
+        if snapshot.rfq_trades:
+            legs_by_combo: dict[str, str] = {
+                r.combo_symbol: json.dumps([{"symbol": l.market_id, "side": l.side} for l in r.legs])
+                for r in snapshot.rfqs
+                if r.combo_symbol and r.legs
+            }
+            missing_syms = [tr.combo_symbol for tr in snapshot.rfq_trades if tr.combo_symbol not in legs_by_combo]
+            if missing_syms:
+                placeholders = ",".join("?" for _ in set(missing_syms))
+                for sym, ljson in cur.execute(
+                    f"SELECT DISTINCT combo_symbol, legs_json FROM rfqs WHERE combo_symbol IN ({placeholders})",
+                    list(set(missing_syms)),
+                ):
+                    if sym and ljson and sym not in legs_by_combo:
+                        legs_by_combo[str(sym)] = str(ljson)
+            cur.executemany(
+                """
+                INSERT OR IGNORE INTO rfq_trades
+                (snapshot_id, trade_id, combo_symbol, price, qty_decimal, aggressor_side, executed_at_ms, matched_legs_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        snapshot.snapshot_id,
+                        tr.trade_id,
+                        tr.combo_symbol,
+                        float(tr.price),
+                        float(tr.qty_decimal),
+                        tr.aggressor_side,
+                        tr.executed_at_ms,
+                        legs_by_combo.get(tr.combo_symbol),
+                    )
+                    for tr in snapshot.rfq_trades
+                ],
+            )
         cur.executemany(
             """
             INSERT OR IGNORE INTO rulebooks
@@ -360,17 +406,6 @@ class UniversalShadowTapeStore:
                 for u, surf in snapshot.opra_surfaces.items()
             ],
         )
-        self.conn.commit()
-        existing_cols = {row[1] for row in self.conn.execute("PRAGMA table_info(rfqs)").fetchall()}
-        for col_name, col_type in (
-            ("order_qty_contracts", "REAL"),
-            ("cheapest_single_leg_cover_usd", "REAL"),
-            ("min_covered_combo_ask_usd", "REAL"),
-            ("combo_maker_fee_usd", "REAL"),
-            ("quote_visibility", "TEXT"),
-        ):
-            if col_name not in existing_cols:
-                self.conn.execute(f"ALTER TABLE rfqs ADD COLUMN {col_name} {col_type}")
         self.conn.commit()
 
 

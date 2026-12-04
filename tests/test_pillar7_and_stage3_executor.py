@@ -780,13 +780,28 @@ def test_closed_100x_flat_account_loop_shared_bp_orthogonal_to_covered_rfq() -> 
     s_uncal = ctrl.run_cycle(snap)
     assert [d for d in s_uncal.decisions if d.action_kind is DecisionActionKind.PASSIVE_SHARED_BP_QUOTE] == []
 
-    # Step 2: Calibrated Pillar 5 AnytimeFillTiltLearner on m1 & m2 (same event!) + public RFQ trade cover value on m3!
+    # Step 2: Calibrated Pillar 5 AnytimeFillTiltLearner on m1 & m2 (same event!) + calibrated public RFQ trade evidence on m3!
+    # Also verify raw uncalibrated float print (`n=1`) is honestly labeled `UNCALIBRATED_PRIOR` (blocked live!).
+    from semarb.latent.controller import PublicCoverDemandEvidence
+
+    s_raw_uncal = ctrl.run_cycle(snap, public_rfq_trade_cover_value_by_market={"fin-openai": 0.60})
+    assert [d for d in s_raw_uncal.decisions if d.action_kind is DecisionActionKind.PASSIVE_SHARED_BP_QUOTE] == []
+    acq_uncal = [d for d in s_raw_uncal.decisions if d.decision_id == "shared_bp:pmus:fin-openai"]
+    assert len(acq_uncal) == 1 and acq_uncal[0].calibration_kind is CalibrationKind.UNCALIBRATED_PRIOR
+
     lr = AnytimeFillTiltLearner(num_scenarios=2, alpha=0.05)
     lr.observe_many([0] * 45 + [1] * 1)  # Strong empirical favorable fill-tilt!
+    pub_cal = PublicCoverDemandEvidence(
+        market_id="fin-openai",
+        vwap_combo_price=0.60,
+        observed_print_count=35,
+        observed_total_qty=400.0,
+        empirical_hit_rate=0.88,
+    )
     s_cal = ctrl.run_cycle(
         snap,
         empirical_fill_tilt_by_market={"pol-marlep": lr, "pol-davlis": lr},
-        public_rfq_trade_cover_value_by_market={"fin-openai": 0.60},
+        public_rfq_trade_cover_value_by_market={"fin-openai": pub_cal},
     )
     shared = [d for d in s_cal.decisions if d.action_kind is DecisionActionKind.PASSIVE_SHARED_BP_QUOTE]
     # Marshall-Olkin orthogonality: picks AT MOST ONE from `ev-fra` + ONE from `ev-ipo` = exactly 2 quotes!
@@ -886,3 +901,358 @@ def test_execution_state_exact_enum_and_ledger_integrity(tmp_path: Path) -> None
         assert ledger.pillar_reconciled_summary() == summary_before
     finally:
         ledger.close()
+
+
+# --------------------------------------------------------------------------- #
+# 8. Regression Tests for All 8 Audited P0/P1/P2 Structural Fixes
+# --------------------------------------------------------------------------- #
+
+
+def test_p0_mapping_defaults_and_full_rfq_constituent_closure() -> None:
+    """Calling process_controller_cycle with default rfq_constituents_by_id=None MUST NOT crash and locks ALL 2..50 legs!"""
+    from semarb.latent.controller import UniversalBothSidesController
+    from semarb.universe.models import LiveRFQLeg, LiveRFQObservation, UniversalSnapshot
+
+    rfq = LiveRFQObservation(
+        rfq_id="rfq-3leg-closure",
+        combo_symbol="crossd-closure-3leg",
+        cash_order_qty_usd=Fraction("20"),
+        order_qty_contracts=Fraction("25"),
+        legs=(
+            LiveRFQLeg(market_id="leg-A", side="SIDE_BUY", best_bid=Fraction("0.30"), best_ask=Fraction("0.32"), bid_qty=Fraction("100"), ask_qty=Fraction("100")),
+            LiveRFQLeg(market_id="leg-B", side="SIDE_BUY", best_bid=Fraction("0.60"), best_ask=Fraction("0.62"), bid_qty=Fraction("100"), ask_qty=Fraction("100")),
+            LiveRFQLeg(market_id="leg-C", side="SIDE_BUY", best_bid=Fraction("0.70"), best_ask=Fraction("0.72"), bid_qty=Fraction("100"), ask_qty=Fraction("100")),
+        ),
+        status="RFQ_STATE_OPEN",
+        tick_size=Fraction(1, 10_000),
+        existing_quote_count=0,
+        best_existing_quote=None,
+        created_at_ms=50_000,
+        observed_at_ms=50_000,
+    )
+    lot = InventoryLot(
+        venue=VenueKind.PMUS, instrument_id="leg-A", net_qty=Fraction("100"),
+        avg_entry_price=Fraction("0.25"), lot_id="preexisting-leg-A", acquired_at_ms=10_000,
+    )
+    snap = UniversalSnapshot(snapshot_id="s-closure", captured_at_ms=60_000, events=(), rfqs=(rfq,))
+    ctrl = UniversalBothSidesController()
+    summary = ctrl.run_cycle(snap, owned_inventory=(lot,))
+    assert len(summary.covered_rfq_plans) == 1
+    assert summary.covered_rfq_plans[0].constituent_leg_ids == ("leg-A", "leg-B", "leg-C")
+
+    eng = UniversalExecutionEngine(execution_mode=ExecutionMode.PAPER_ONLY, starting_pmus_cash_usd=155.45, starting_kalshi_cash_usd=22.69)
+    eng.owned_inventory.append(lot)
+    # Default rfq_constituents_by_id=None must succeed AND lock ALL 3 constituent legs in Rule53nComplianceGuard!
+    recs = eng.process_controller_cycle(summary, dry_run=True)
+    assert len(recs) == 1 and recs[0].accepted is True
+    restricted = eng.compliance.restricted_constituent_instruments
+    assert {"leg-A", "leg-B", "leg-C"}.issubset(set(restricted.keys()))
+
+
+def test_p0_partial_fill_ioc_expiry_kalshi_parser_and_preflight_53n() -> None:
+    """Verify PARTIALLY_FILLED, IOC partial-fill EXPIRED, 0-fill CROSS_EXIT, Kalshi V2 parser, & pre-flight Rule 5.3(n)."""
+    import time
+    from semarb.growth.coverable_policy import LotContinuationOption
+    from semarb.live.universal_executor import ActiveRFQQuoteState, ParsedV2OrderResponse, parse_kalshi_v2_order_response
+
+    # 1) Kalshi V2 parser inspects status & fill_count accurately (never blindly WORKING!)
+    k_exec = parse_kalshi_v2_order_response(
+        201,
+        {"order": {"order_id": "k-1", "status": "executed", "fill_count": 10, "taker_fill_cost": 420, "taker_fees": 15}},
+        requested_qty=Fraction(10),
+    )
+    assert k_exec.lifecycle_state is OrderLifecycleState.FILLED
+    assert k_exec.filled_qty == Fraction(10)
+    assert k_exec.avg_fill_price == Fraction(42, 100)
+    assert k_exec.upfront_fee_usd == Fraction(15, 100)
+
+    k_exp = parse_kalshi_v2_order_response(
+        201,
+        {"order": {"order_id": "k-2", "status": "canceled", "fill_count": 0, "remaining_count": 10}},
+        requested_qty=Fraction(10),
+    )
+    assert k_exp.lifecycle_state is OrderLifecycleState.EXPIRED and k_exp.filled_qty == Fraction(0)
+
+    # 2) Pre-flight Rule 5.3(n) rejects a multi-leg basket BEFORE leg 1 is sent when leg 2 is restricted!
+    eng = UniversalExecutionEngine(execution_mode=ExecutionMode.PAPER_ONLY, starting_pmus_cash_usd=155.45, starting_kalshi_cash_usd=22.69)
+    now_ms = int(time.time() * 1000)
+    eng.compliance.register_quoted_rfq(
+        ActiveRFQQuoteState(
+            rfq_id="rfq-block", quote_id="q-block", combo_symbol="crossd-b",
+            constituent_leg_ids=frozenset({"leg-2-restricted"}),
+            cover_lot_ids=frozenset({"lot-c"}),
+            rfq_seen_at_ms=now_ms, quoted_at_ms=now_ms,
+            buy_price_requester=0.50, sell_price_requester=0.01, quantity_contracts=10.0,
+        )
+    )
+    leg1 = ConcreteOrderLeg(VenueKind.PMUS, "leg-1-free", "sell_yes", Fraction(10), Fraction("0.60"), post_only=False, buying_power_usd=Fraction(4))
+    leg2 = ConcreteOrderLeg(VenueKind.PMUS, "leg-2-restricted", "sell_yes", Fraction(10), Fraction("0.60"), post_only=False, buying_power_usd=Fraction(4))
+    pol = FundedPolicy.from_scenario_payoffs(
+        policy_id="basket-preflight", strategy_family="variable_qty_subbasket_lp", category="politics",
+        calibration_kind=CalibrationKind.SETTLEMENT_FLOOR_CERTIFIED, existing_lots=(),
+        order_legs=(leg1, leg2),
+        partial_fill_plan=PartialFillContingency("abort_and_flatten_unhedged", 4.0, "test"),
+        scenario_net_pnls_usd=(1.5,), reference_law=(1.0,), initial_wealth_usd=178.14,
+    )
+    rec = eng.execute_subbasket_or_structural_policy(pol, dry_run=True)
+    assert rec.accepted is False and rec.status == "blocked"
+    assert rec.block_reason == "rule_5_3_n_vii_restricted_leg:leg-2-restricted"
+    assert eng.owned_inventory == []  # Leg 1 was NEVER sent!
+
+    # 3) PMUS IOC partial fill (3 of 10 filled then EXPIRED) aborts immediately and persists EXACT 3 contracts!
+    eng2 = UniversalExecutionEngine(execution_mode=ExecutionMode.PAPER_ONLY, starting_pmus_cash_usd=155.45, starting_kalshi_cash_usd=22.69)
+    calls: list[str] = []
+
+    def _fake_pmus(leg: ConcreteOrderLeg, **kwargs: Any) -> tuple[dict[str, Any], ParsedV2OrderResponse]:
+        calls.append(leg.instrument_id)
+        return {}, ParsedV2OrderResponse(
+            order_id="pm-part-1",
+            lifecycle_state=OrderLifecycleState.EXPIRED,
+            filled_qty=Fraction(3),
+            leaves_qty=Fraction(7),
+            avg_fill_price=leg.limit_price,
+            upfront_fee_usd=Fraction("0.05"),
+        )
+
+    eng2._submit_pmus_v2_order = _fake_pmus  # type: ignore[method-assign]
+    rec_part = eng2.execute_subbasket_or_structural_policy(pol, dry_run=True)
+    assert rec_part.accepted is False and rec_part.status == "aborted_partial_fill"
+    assert len(calls) == 1  # Immediately aborted before sending leg 2!
+    assert len(eng2.owned_inventory) == 1
+    assert abs(eng2.owned_inventory[0].net_qty) == Fraction(3)  # Exact actual filled qty (NOT 10!)
+
+    # 4) Live/IOC CROSS_EXIT with 0-fill EXPIRED MUST NOT delete owned_inventory or credit fake PnL!
+    lot_keep = InventoryLot(VenueKind.PMUS, "mkt-keep", Fraction(10), Fraction("0.40"), lot_id="lot-keep", acquired_at_ms=1000)
+    eng2.owned_inventory = [lot_keep]
+    bp_before = eng2.free_bp_by_venue[VenueKind.PMUS]
+
+    def _fake_zero_fill(leg: ConcreteOrderLeg, **kwargs: Any) -> tuple[dict[str, Any], ParsedV2OrderResponse]:
+        return {}, ParsedV2OrderResponse(
+            order_id="pm-zero",
+            lifecycle_state=OrderLifecycleState.EXPIRED,
+            filled_qty=Fraction(0),
+            leaves_qty=leg.quantity,
+            avg_fill_price=None,
+            upfront_fee_usd=Fraction(0),
+        )
+
+    eng2._submit_pmus_v2_order = _fake_zero_fill  # type: ignore[method-assign]
+    opt_cross = LotContinuationOption(
+        action=LotActionKind.CROSS_EXIT, net_cash_release_usd=5.80,
+        expected_incremental_pnl_vs_entry_usd=1.80, guaranteed_floor_vs_entry_usd=1.80,
+        estimated_hours_to_cash=0.0, calibration_kind=CalibrationKind.SETTLEMENT_FLOOR_CERTIFIED,
+        limit_price=0.60,
+    )
+    res_zero = eng2.execute_lot_continuation_action(lot_keep, opt_cross, dry_run=True)
+    assert res_zero.accepted is False and res_zero.status == "lot_cross_exit_unfilled"
+    assert len(eng2.owned_inventory) == 1 and eng2.owned_inventory[0].lot_id == "lot-keep"
+    assert eng2.free_bp_by_venue[VenueKind.PMUS] == bp_before
+    assert eng2.scoreboard.completed_trades_count == 0
+
+
+def test_p0_reconciliation_auto_anchor_preserves_acq_ms_and_avg_px() -> None:
+    """Auto-anchored baseline gives $0.00 drift with historical rebates, preserves mid-session acquired_at_ms, and parses cost/qty."""
+    from types import SimpleNamespace
+    from semarb.live.auth import CredentialBundle
+
+    class _StubResp:
+        def __init__(self, status_code: int, payload: dict[str, Any]) -> None:
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    class _StubHTTP:
+        def __init__(self) -> None:
+            self.positions_payload: dict[str, Any] = {}
+
+        def get(self, url: str, **kwargs: Any) -> _StubResp:
+            if "/v1/account/balances" in url:
+                return _StubResp(200, {"balances": [{"buyingPower": "155.4499", "marginRequirement": "0"}]})
+            if "/v1/portfolio/positions" in url:
+                return _StubResp(200, {"positions": self.positions_payload})
+            if "/v1/portfolio/activities" in url:
+                return _StubResp(
+                    200,
+                    {
+                        "activities": [
+                            {
+                                "type": "ACTIVITY_TYPE_TAKER_FEE_REBATE",
+                                "accountBalanceChange": {
+                                    "transactionId": "HIST_REBATE_1",
+                                    "amount": {"value": "21.5", "currency": "USD"},
+                                    "createTime": "2026-12-04T14:24:19.227646462Z",
+                                },
+                            }
+                        ]
+                    },
+                )
+            return _StubResp(404, {})
+
+    stub_http = _StubHTTP()
+    stub_pmus_signer = SimpleNamespace(sign_headers=lambda method, path: {})
+    creds = CredentialBundle(pmus=stub_pmus_signer, kalshi=None)  # type: ignore[arg-type]
+
+    eng = UniversalExecutionEngine(creds=creds, execution_mode=ExecutionMode.PAPER_ONLY, http_client=stub_http)  # type: ignore[arg-type]
+    rec1 = eng.reconcile_live_accounts_read_only()
+    assert abs(rec1.unattributed_cash_drift_usd) < 1e-6  # ZERO -$21.50 historical drift!
+    assert eng.scoreboard.historical_baseline_rebates_usd == 21.5
+
+    # Simulate a session fill at t=999_999, then mid-session re-hydration with cost={"value": "5.0"} for qty=10 -> avg_px=0.50!
+    session_lot = InventoryLot(VenueKind.PMUS, "mkt-sess", Fraction(10), Fraction("0.50"), lot_id="sess-1", acquired_at_ms=999_999)
+    eng.owned_inventory.append(session_lot)
+    stub_http.positions_payload = {
+        "mkt-sess": {"netPosition": "10", "cost": {"value": "5.0"}},
+        "mkt-new-mid": {"netPosition": "20", "cost": {"value": "6.0"}},
+    }
+    eng.reconcile_live_accounts_read_only()
+    by_id = {l.instrument_id: l for l in eng.owned_inventory}
+    assert by_id["mkt-sess"].acquired_at_ms == 999_999  # Preserved (NOT overwritten with 1!)
+    assert by_id["mkt-sess"].avg_entry_price == Fraction("0.50")
+    assert by_id["mkt-new-mid"].acquired_at_ms > 1_000_000_000  # Brand-new mid-session lot stamped now_ms (NOT 1!)
+    assert by_id["mkt-new-mid"].avg_entry_price == Fraction("0.30")  # 6.0 / 20 = 0.30 (NOT total dollar cost 6.0!)
+
+
+def test_p1_credal_lossless_disagreement_collapse_and_kalshi_per_venue_budget() -> None:
+    """Verify `losslessDisagreementCollapse` across open tie interpretations AND strict per-venue Kalshi BP sizing."""
+    from semarb.latent.controller import DecisionActionKind, UniversalBothSidesController
+    from semarb.universe.models import UniversalEvent, UniversalMarket, UniversalSnapshot
+
+    # 5-outcome Kalshi MECNET event where sum of bids = 5 * 0.55 = 2.75 > k+1 = 2!
+    # Even under worst-case tie interpretation (k_worst = 2), selling all 5 legs @ 0.55 locks +$0.75/unit ->
+    # `losslessDisagreementCollapse` certifies ACT_STRUCTURAL_ARB immediately AND sizes strictly to Kalshi $22.69 budget!
+    mkts = tuple(
+        UniversalMarket(
+            venue=VenueKind.KALSHI,
+            market_id=f"K-ME-{i}",
+            event_id="ev-k-me",
+            category="politics",
+            title=f"Candidate {i}",
+            best_bid=Fraction("0.55"),
+            best_ask=Fraction("0.57"),
+            orderbook=_full_ladder("0.55", "0.57", "100"),
+            fee_schedule=KALSHI_EMPIRICAL_FEES,
+            min_trade_qty=Fraction(1),
+        )
+        for i in range(5)
+    )
+    ev = UniversalEvent(
+        venue=VenueKind.KALSHI,
+        event_id="ev-k-me",
+        category="politics",
+        title="Kalshi Multi-Outcome",
+        markets=mkts,
+        mutually_exclusive=True,
+        collateral_return_type="MECNET",
+    )
+    snap = UniversalSnapshot(snapshot_id="s-k-credal", captured_at_ms=70_000, events=(ev,))
+    ctrl = UniversalBothSidesController()
+    summary = ctrl.run_cycle(snap, pmus_budget_usd=155.45, kalshi_budget_usd=22.69)
+
+    sub_decs = [d for d in summary.decisions if d.strategy_family == "variable_qty_subbasket_lp"]
+    assert len(sub_decs) == 1
+    d = sub_decs[0]
+    assert d.action_kind is DecisionActionKind.ACT_STRUCTURAL_ARB
+    assert d.diagnostics.get("lossless_disagreement_collapse") is True
+    assert d.funded_policy is not None
+    # Strictly bounded by Kalshi's $22.69 budget (NEVER PMUS's $155.45!)
+    assert d.funded_policy.incremental_buying_power_usd <= 22.69 + 1e-6
+
+
+def test_p1_p2_rfq_auto_expiry_checkpoint_rfq_trades_sqlite_and_webapp(tmp_path: Path) -> None:
+    """Verify RFQ auto-expiry, checkpoint save/load, shadow `rfq_trades` SQLite table, rulebook cache versioning & webapp JS."""
+    import sqlite3
+    from semarb.live.universal_executor import ActiveRFQQuoteState
+    from semarb.live.webapp import DASHBOARD_HTML, build_dashboard_payload
+    from semarb.universe.models import LiveRFQLeg, LiveRFQObservation, PublicRFQTradePrint, UniversalSnapshot
+    from semarb.universe.rulebooks import PMUS_TERMS_PARSER_VERSION, PMUSProductTermsRegistry
+    from semarb.universe.shadow_runner import UniversalShadowTapeStore
+
+    # 1) ActiveRFQQuoteState auto-expires and releases constituent barriers
+    eng = UniversalExecutionEngine(execution_mode=ExecutionMode.PAPER_ONLY, starting_pmus_cash_usd=155.45, starting_kalshi_cash_usd=22.69)
+    eng.compliance.register_quoted_rfq(
+        ActiveRFQQuoteState(
+            rfq_id="rfq-exp", quote_id="q-exp", combo_symbol="crossd-exp",
+            constituent_leg_ids=frozenset({"leg-exp"}), cover_lot_ids=frozenset({"lot-exp"}),
+            rfq_seen_at_ms=1_000, quoted_at_ms=1_000, quote_expiry_ms=5_000,
+            buy_price_requester=0.60, sell_price_requester=0.01, quantity_contracts=10.0,
+        )
+    )
+    assert "leg-exp" in eng.compliance.restricted_constituent_instruments
+    expired = eng.compliance.expire_stale_quotes(now_ms=6_000)
+    assert expired == ["q-exp"]
+    assert "leg-exp" not in eng.compliance.restricted_constituent_instruments
+
+    # 2) Checkpoint roundtrip
+    eng.owned_inventory.append(InventoryLot(VenueKind.PMUS, "leg-persist", Fraction(5), Fraction("0.42"), lot_id="lot-p", acquired_at_ms=12_345))
+    ckpt = tmp_path / "ckpt.json"
+    eng.save_checkpoint(ckpt)
+    eng_reloaded = UniversalExecutionEngine(execution_mode=ExecutionMode.PAPER_ONLY)
+    assert eng_reloaded.load_checkpoint(ckpt) is True
+    assert len(eng_reloaded.owned_inventory) == 1 and eng_reloaded.owned_inventory[0].acquired_at_ms == 12_345
+
+    # 3) Shadow SQLite `rfq_trades` persistence with matched_legs_json join
+    db_path = tmp_path / "shadow.sqlite"
+    store = UniversalShadowTapeStore(db_path)
+    snap = UniversalSnapshot(
+        snapshot_id="snap-rt",
+        captured_at_ms=90_000,
+        events=(),
+        rfqs=(
+            LiveRFQObservation(
+                rfq_id="r1", combo_symbol="crossd-join-me", cash_order_qty_usd=Fraction(10),
+                legs=(LiveRFQLeg("leg-x", "SIDE_BUY"), LiveRFQLeg("leg-y", "SIDE_BUY")),
+                status="RFQ_STATE_OPEN", tick_size=Fraction(1, 10_000),
+                existing_quote_count=0, best_existing_quote=None, created_at_ms=80_000, observed_at_ms=80_000,
+            ),
+        ),
+        rfq_trades=(
+            PublicRFQTradePrint(
+                trade_id="tr-pub-1", combo_symbol="crossd-join-me", price=Fraction("0.25"),
+                qty_decimal=Fraction(20), aggressor_side="SIDE_BUY", executed_at_ms=89_000,
+            ),
+        ),
+    )
+    store.record_snapshot(snap)
+    store.close()
+    conn = sqlite3.connect(str(db_path))
+    rows = conn.execute("SELECT trade_id, combo_symbol, matched_legs_json FROM rfq_trades").fetchall()
+    conn.close()
+    assert len(rows) == 1 and rows[0][0] == "tr-pub-1" and "leg-x" in rows[0][2]
+
+    # 4) Stale rulebook cache JSON auto-reparses when parser_version mismatches
+    cache_dir = tmp_path / "rb_cache"
+    cache_dir.mkdir()
+    stale_doc = {
+        "doc_id": "pmus_EWC",
+        "source_kind": "pmus_product_terms_pdf",
+        "uri": "https://www.polymarketexchange.com/files/product-terms/EWC.pdf",
+        "title": "ELECTION WINNER CONTRACTS (EWC)",
+        "raw_text": "ELECTION WINNER CONTRACTS (EWC)\nProduct Name: Will {participant} win {election}?\nUnderlying\nThe result of the specified election.\nTies: If multiple participants tie, tiebreak applies.",
+        "content_sha256": "abc123",
+        "structured_sections": {},  # Stale v1 empty cache!
+        "source_agencies": [],
+        "retrieved_at_ms": 1,
+    }
+    (cache_dir / "pmus_EWC.json").write_text(json.dumps(stale_doc), encoding="utf-8")
+    reg = PMUSProductTermsRegistry(cache_dir=cache_dir)
+    try:
+        doc = reg.get_or_fetch("https://www.polymarketexchange.com/files/product-terms/EWC.pdf")
+        assert doc is not None
+        assert doc.structured_sections.get("cardinality_k") == "1"
+        assert doc.structured_sections.get("has_tie_clause") == "true"
+        refreshed = json.loads((cache_dir / "pmus_EWC.json").read_text(encoding="utf-8"))
+        assert refreshed.get("parser_version") == PMUS_TERMS_PARSER_VERSION
+    finally:
+        reg.close()
+
+    # 5) WebApp canonical Stage 3 dashboard (no legacy ReferenceError `data.universal_executor_state`!)
+    assert "data.universal_executor_state" not in DASHBOARD_HTML
+    assert "renderDashboard(payload)" in DASHBOARD_HTML
+    state_path = tmp_path / "universal_executor_state.json"
+    eng.export_state_json(state_path)
+    payload = build_dashboard_payload(reports_dir=tmp_path, data_dir=tmp_path)
+    assert payload["universal_executor_state"]["owned_inventory_count"] == 1
+    assert "live_state" not in payload
+
