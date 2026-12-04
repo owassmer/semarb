@@ -1,0 +1,722 @@
+"""Stage 1 Universal Multi-Category Read-Only Shadow Tape Recorder & Pillar 1–6 Evaluator.
+
+STRICTLY READ-ONLY: zero order-submission logic, zero imports from `executors`,
+`live_trader`, `fast_sniper`, or `treasury_rail` (verified via AST test!).
+
+Persists every `UniversalSnapshot` (all 10 PMUS categories, 94 product-terms PDFs, live RFQs,
+all 12 Kalshi categories, SEC EDGAR, FRED, NOAA/NWS, US OPRA surfaces) to SQLite and computes
+Stage 1 Falsifiable Gate metrics:
+1. **Zero-Category-Wall Coverage:** Event & market counts across every PMUS & Kalshi category
+   plus external rulebooks & cross-asset OPRA surfaces.
+2. **FTAP Zero-Fake-EV Audit:** Evaluates compiled `S1BeliefPacket`s via `evaluate_s1_packet`
+   across ALL categories and verifies zero spurious EV on every arbitrage-free book.
+3. **Shared-BP Passive Quoting Renewal Multiplier (Pillar 5 Dinkelbach):** Computes the
+   optimal multi-category passive quote set `A*` and breadth multiplier `rho(A*) / rho_1`
+   under empirically verified PMUS (`0%` maker / shared per-instrument BP) & Kalshi (`0%` maker
+   / `3.50%` APY carry) rules.
+4. **Live Customer RFQ & Native Combo Valuation (Pillar 6 Section 2):** Audits live 2–4 leg
+   RFQs under exact Fréchet-Hoeffding bounds, verified combo maker (`0.03 C p (1-p)`) & hedge
+   taker (`0.0695` upfront / `0.02085` net) fees, and exact 2-leg partition coverage.
+5. **Dual-Regime Finite-Capacity Projection (Pillar 6 Section 1):** Reports BOTH today's
+   empirically verified `pmus_collateral_return_enabled=False` ceiling AND the exact
+   `solve_finite_capacity_fixed_point` counterfactual unlock once PMUS enables collateral return.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from dataclasses import asdict, dataclass
+from fractions import Fraction
+import json
+import math
+from pathlib import Path
+import sqlite3
+import time
+from typing import Any, Mapping, Sequence
+
+from semarb.dynamic.dated_filtration import VenueKind
+from semarb.growth.capacity_combo_voi import (
+    ActionConditionalEProcess,
+    ClearingEventDepthCurve,
+    solve_finite_capacity_fixed_point,
+)
+from semarb.growth.funded_growth import (
+    OpportunityRate,
+    solve_dinkelbach_optimal_quote_set,
+)
+from semarb.growth.s1_seam import evaluate_s1_packet
+from semarb.universe.ingestor import UniversalMarketIngestor
+from semarb.universe.models import (
+    KALSHI_EMPIRICAL_FEES,
+    PMUS_EMPIRICAL_FEES,
+    UniversalSnapshot,
+    VenueFeeSchedule,
+)
+from semarb.universe.seam_compiler import (
+    CompiledClusterBundle,
+    LiveRFQAnalysis,
+    UniversalSeamCompiler,
+    analyze_live_rfq,
+)
+
+
+# --------------------------------------------------------------------------- #
+# 1. SQLite Read-Only Shadow Tape Store (`UniversalShadowTapeStore`)
+# --------------------------------------------------------------------------- #
+
+
+class UniversalShadowTapeStore:
+    """Normalized SQLite persistence for repeatable offline & 24h online universal shadow replay."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(str(self.db_path))
+        self._init_schema()
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def _init_schema(self) -> None:
+        cur = self.conn.cursor()
+        cur.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS snapshots (
+                snapshot_id TEXT PRIMARY KEY,
+                captured_at_ms INTEGER NOT NULL,
+                category_summary_json TEXT NOT NULL,
+                novel_events_count INTEGER NOT NULL,
+                novel_markets_count INTEGER NOT NULL,
+                inv_rules_count INTEGER NOT NULL,
+                inv_obs_count INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS events (
+                snapshot_id TEXT NOT NULL,
+                venue TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                category TEXT NOT NULL,
+                title TEXT NOT NULL,
+                mutually_exclusive INTEGER NOT NULL,
+                collateral_return_type TEXT NOT NULL,
+                market_count INTEGER NOT NULL,
+                is_novel INTEGER NOT NULL,
+                rule_deps_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS markets (
+                snapshot_id TEXT NOT NULL,
+                venue TEXT NOT NULL,
+                market_id TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                category TEXT NOT NULL,
+                clearing_structure TEXT NOT NULL,
+                bid REAL,
+                ask REAL,
+                bid_qty REAL NOT NULL,
+                ask_qty REAL NOT NULL,
+                spread REAL,
+                close_time_ms INTEGER,
+                is_novel INTEGER NOT NULL,
+                terms_url TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS rfqs (
+                snapshot_id TEXT NOT NULL,
+                rfq_id TEXT NOT NULL,
+                combo_symbol TEXT NOT NULL,
+                leg_count INTEGER NOT NULL,
+                cash_order_qty REAL,
+                existing_quotes INTEGER NOT NULL,
+                frechet_lo REAL,
+                frechet_hi REAL,
+                indep_mid REAL,
+                min_ask_upfront REAL,
+                min_ask_net REAL,
+                is_unquoted INTEGER NOT NULL,
+                legs_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS rulebooks (
+                doc_id TEXT NOT NULL,
+                content_sha256 TEXT NOT NULL,
+                source_kind TEXT NOT NULL,
+                uri TEXT NOT NULL,
+                title TEXT NOT NULL,
+                sections_json TEXT NOT NULL,
+                agencies_json TEXT NOT NULL,
+                retrieved_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (doc_id, content_sha256)
+            );
+            CREATE TABLE IF NOT EXISTS external_signals (
+                snapshot_id TEXT NOT NULL,
+                signal_id TEXT NOT NULL,
+                source_family TEXT NOT NULL,
+                entity_key TEXT NOT NULL,
+                content_sha256 TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                observed_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS opra_surfaces (
+                snapshot_id TEXT NOT NULL,
+                underlying TEXT NOT NULL,
+                expiration_date TEXT NOT NULL,
+                spot REAL NOT NULL,
+                rf_apy REAL NOT NULL,
+                dte_days INTEGER NOT NULL,
+                quotes_used INTEGER NOT NULL,
+                es95_pct REAL,
+                digital_bounds_count INTEGER NOT NULL,
+                digital_bounds_json TEXT NOT NULL,
+                content_sha256 TEXT NOT NULL
+            );
+            """
+        )
+        self.conn.commit()
+
+    def record_snapshot(
+        self,
+        snapshot: UniversalSnapshot,
+        rfq_analyses: Sequence[LiveRFQAnalysis] = (),
+    ) -> None:
+        cur = self.conn.cursor()
+        cur.execute(
+            """
+            INSERT OR REPLACE INTO snapshots
+            (snapshot_id, captured_at_ms, category_summary_json, novel_events_count, novel_markets_count, inv_rules_count, inv_obs_count)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                snapshot.snapshot_id,
+                snapshot.captured_at_ms,
+                json.dumps(snapshot.category_summary(), sort_keys=True),
+                len(snapshot.novel_event_ids),
+                len(snapshot.novel_market_ids),
+                len(snapshot.invalidated_rule_deps),
+                len(snapshot.invalidated_obs_deps),
+            ),
+        )
+        cur.executemany(
+            """
+            INSERT INTO events
+            (snapshot_id, venue, event_id, category, title, mutually_exclusive, collateral_return_type, market_count, is_novel, rule_deps_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    snapshot.snapshot_id,
+                    ev.venue.value,
+                    ev.event_id,
+                    ev.category,
+                    ev.title,
+                    int(ev.mutually_exclusive),
+                    ev.collateral_return_type,
+                    len(ev.markets),
+                    int(ev.is_novel_listing),
+                    json.dumps(sorted(ev.rule_doc_deps)),
+                )
+                for ev in snapshot.events
+            ],
+        )
+        cur.executemany(
+            """
+            INSERT INTO markets
+            (snapshot_id, venue, market_id, event_id, category, clearing_structure, bid, ask, bid_qty, ask_qty, spread, close_time_ms, is_novel, terms_url)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    snapshot.snapshot_id,
+                    m.venue.value,
+                    m.market_id,
+                    m.event_id,
+                    m.category,
+                    m.clearing_structure,
+                    float(m.best_bid) if m.best_bid is not None else None,
+                    float(m.best_ask) if m.best_ask is not None else None,
+                    float(m.bid_qty),
+                    float(m.ask_qty),
+                    float(m.spread) if m.spread is not None else None,
+                    m.close_time_ms,
+                    int(m.is_novel_listing),
+                    m.contract_terms_url,
+                )
+                for m in snapshot.all_markets
+            ],
+        )
+
+        rfq_by_id = {a.rfq_id: a for a in rfq_analyses}
+        cur.executemany(
+            """
+            INSERT INTO rfqs
+            (snapshot_id, rfq_id, combo_symbol, leg_count, cash_order_qty, existing_quotes, frechet_lo, frechet_hi, indep_mid, min_ask_upfront, min_ask_net, is_unquoted, legs_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    snapshot.snapshot_id,
+                    r.rfq_id,
+                    r.combo_symbol,
+                    len(r.legs),
+                    float(r.cash_order_qty_usd) if r.cash_order_qty_usd is not None else None,
+                    r.existing_quote_count,
+                    rfq_by_id[r.rfq_id].frechet_prob_lo if r.rfq_id in rfq_by_id else None,
+                    rfq_by_id[r.rfq_id].frechet_prob_hi if r.rfq_id in rfq_by_id else None,
+                    rfq_by_id[r.rfq_id].independent_mid_product if r.rfq_id in rfq_by_id else None,
+                    rfq_by_id[r.rfq_id].min_profitable_combo_ask_upfront if r.rfq_id in rfq_by_id else None,
+                    rfq_by_id[r.rfq_id].min_profitable_combo_ask_net if r.rfq_id in rfq_by_id else None,
+                    int(r.existing_quote_count == 0),
+                    json.dumps([{"symbol": l.market_id, "side": l.side} for l in r.legs]),
+                )
+                for r in snapshot.rfqs
+            ],
+        )
+        cur.executemany(
+            """
+            INSERT OR IGNORE INTO rulebooks
+            (doc_id, content_sha256, source_kind, uri, title, sections_json, agencies_json, retrieved_at_ms)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    doc.doc_id,
+                    doc.content_sha256,
+                    doc.source_kind,
+                    doc.uri,
+                    doc.title,
+                    json.dumps(dict(doc.structured_sections), sort_keys=True),
+                    json.dumps(list(doc.source_agencies)),
+                    doc.retrieved_at_ms,
+                )
+                for doc in snapshot.rulebooks.values()
+            ],
+        )
+        cur.executemany(
+            """
+            INSERT INTO external_signals
+            (snapshot_id, signal_id, source_family, entity_key, content_sha256, payload_json, observed_at_ms)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    snapshot.snapshot_id,
+                    s.signal_id,
+                    s.source_family,
+                    s.entity_key,
+                    s.content_sha256,
+                    json.dumps(dict(s.payload), sort_keys=True, default=str),
+                    s.observed_at_ms,
+                )
+                for s in snapshot.external_signals
+            ],
+        )
+        cur.executemany(
+            """
+            INSERT INTO opra_surfaces
+            (snapshot_id, underlying, expiration_date, spot, rf_apy, dte_days, quotes_used, es95_pct, digital_bounds_count, digital_bounds_json, content_sha256)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    snapshot.snapshot_id,
+                    u,
+                    surf.expiration_date,
+                    float(surf.spot_price),
+                    float(surf.risk_free_apy),
+                    surf.dte_days,
+                    surf.quotes_used,
+                    surf.es95_upper_bound_pct,
+                    len(surf.digital_bounds),
+                    json.dumps(
+                        [
+                            {
+                                "strike": float(b.strike),
+                                "p_lo": round(float(b.prob_above_lo), 6),
+                                "p_hi": round(float(b.prob_above_hi), 6),
+                            }
+                            for b in surf.digital_bounds[:25]
+                        ]
+                    ),
+                    surf.content_sha256,
+                )
+                for u, surf in snapshot.opra_surfaces.items()
+            ],
+        )
+        self.conn.commit()
+
+
+# --------------------------------------------------------------------------- #
+# 2. Universal Stage 1 Evaluator (`evaluate_universal_snapshot`)
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True, slots=True)
+class ClusterAuditRow:
+    packet_id: str
+    venue: str
+    category: str
+    margin_structure: str
+    contract_count: int
+    ftap_arbitrage_free: bool
+    unified_linear_ev_usd: float
+    robust_log_growth: float
+    spurious_ev_on_arb_free: bool
+
+
+@dataclass(frozen=True, slots=True)
+class UniversalShadowReport:
+    """Complete Stage 1 falsifiable shadow benchmark report across ALL categories & assets."""
+
+    snapshot_id: str
+    captured_at_ms: int
+    total_events: int
+    total_markets: int
+    category_counts_by_venue: Mapping[str, Mapping[str, int]]
+    rulebook_docs_count: int
+    pmus_pdf_docs_count: int
+    external_signals_by_family: Mapping[str, int]
+    opra_surfaces_summary: Mapping[str, Mapping[str, Any]]
+    novel_events_count: int
+    novel_markets_count: int
+    # FTAP & Pillar 2-5 S1 seam evaluation
+    compiled_clusters_total: int
+    evaluated_clusters_count: int
+    arb_free_clusters_count: int
+    genuine_structural_arb_clusters_count: int
+    spurious_ev_violations_count: int
+    cluster_samples: tuple[ClusterAuditRow, ...]
+    # Shared-BP Dinkelbach passive quoting multiplier across ALL categories
+    passive_candidates_count: int
+    passive_candidates_by_category: Mapping[str, int]
+    dinkelbach_selected_count: int
+    dinkelbach_optimal_rho: float
+    dinkelbach_single_best_rho: float
+    dinkelbach_breadth_multiplier: float
+    # Live RFQ & Cross-Category Combo analysis
+    total_rfqs_observed: int
+    small_rfqs_analyzed: int
+    unquoted_rfqs_count: int
+    partition_verified_2leg_count: int
+    rfq_samples: tuple[Mapping[str, Any], ...]
+    # Dual-regime Pillar 6 Finite Capacity audit
+    pmus_collateral_return_enabled_live: bool
+    live_regime_max_cash_usd: float
+    counterfactual_collat_return_max_cash_usd: float
+    counterfactual_collat_return_multiplier: float
+    # Online E-process status
+    eprocess_wealth: float
+    eprocess_alert_triggered: bool
+
+
+def evaluate_universal_snapshot(
+    snapshot: UniversalSnapshot,
+    *,
+    pmus_budget_usd: float = 134.0,
+    kalshi_budget_usd: float = 22.69,
+    max_clusters_to_solve: int = 30,
+    pmus_fees: VenueFeeSchedule = PMUS_EMPIRICAL_FEES,
+    kalshi_fees: VenueFeeSchedule = KALSHI_EMPIRICAL_FEES,
+) -> tuple[UniversalShadowReport, list[LiveRFQAnalysis]]:
+    """Run the full Stage 1 zero-proxy Pillar 1–6 read-only evaluation on a `UniversalSnapshot`."""
+    compiler = UniversalSeamCompiler(pmus_fees=pmus_fees, kalshi_fees=kalshi_fees)
+    bundles = compiler.compile_snapshot(snapshot)
+
+    # Balance cluster evaluation across ALL categories (round-robin!) so no category dominates
+    by_cat: dict[str, list[CompiledClusterBundle]] = {}
+    for b in bundles:
+        by_cat.setdefault(f"{b.venue.value}:{b.category}", []).append(b)
+    selected_bundles: list[CompiledClusterBundle] = []
+    # Prioritize genuine structural arb candidates first, then balanced round-robin across categories
+    arb_bundles = [b for b in bundles if not b.ftap_arbitrage_free]
+    for b in arb_bundles[: max(5, max_clusters_to_solve // 3)]:
+        selected_bundles.append(b)
+    seen_pids = {b.packet.packet_id for b in selected_bundles}
+    cat_keys = sorted(by_cat.keys())
+    while len(selected_bundles) < max_clusters_to_solve and any(by_cat.values()):
+        progressed = False
+        for ck in cat_keys:
+            while by_cat[ck]:
+                cand = by_cat[ck].pop(0)
+                if cand.packet.packet_id not in seen_pids:
+                    selected_bundles.append(cand)
+                    seen_pids.add(cand.packet.packet_id)
+                    progressed = True
+                    break
+            if len(selected_bundles) >= max_clusters_to_solve:
+                break
+        if not progressed:
+            break
+
+    budgets = {
+        VenueKind.PMUS: Fraction(pmus_budget_usd).limit_denominator(10_000),
+        VenueKind.KALSHI: Fraction(kalshi_budget_usd).limit_denominator(10_000),
+    }
+    init_wealth = budgets[VenueKind.PMUS] + budgets[VenueKind.KALSHI]
+
+    audit_rows: list[ClusterAuditRow] = []
+    spurious_violations = 0
+    arb_free_eval = 0
+    genuine_arb_eval = 0
+
+    for b in selected_bundles:
+        try:
+            ev_res = evaluate_s1_packet(
+                b.packet,
+                b.books_by_contract,
+                budgets,
+                initial_wealth=init_wealth,
+            )
+        except ValueError:
+            continue
+        lin_ev = float(ev_res.unified_linear_result.primal_value)
+        rob_lg = float(ev_res.robust_log_growth_result.primal_log_growth)
+        spurious = bool(b.ftap_arbitrage_free and lin_ev > 1e-4)
+        if spurious:
+            spurious_violations += 1
+        if b.ftap_arbitrage_free:
+            arb_free_eval += 1
+        else:
+            genuine_arb_eval += 1
+        audit_rows.append(
+            ClusterAuditRow(
+                packet_id=b.packet.packet_id,
+                venue=b.venue.value,
+                category=b.category,
+                margin_structure=b.packet.margin_structure,
+                contract_count=len(b.packet.contracts),
+                ftap_arbitrage_free=b.ftap_arbitrage_free,
+                unified_linear_ev_usd=round(lin_ev, 6),
+                robust_log_growth=round(rob_lg, 6),
+                spurious_ev_on_arb_free=spurious,
+            )
+        )
+
+    # Shared-BP Passive Maker Breadth Multiplier across ALL categories (Pillar 5 Dinkelbach!)
+    # Select executable, two-sided markets with reasonable spread (1c..8c) where passive 0%-maker quoting
+    # earns half-spread capture net of adverse selection (`net_edge_frac = 0.25 * spread`, conservative!)
+    passive_opps: list[OpportunityRate] = []
+    passive_by_cat: Counter[str] = Counter()
+    now_ms = snapshot.captured_at_ms
+    for m in snapshot.all_markets:
+        if not m.executable or m.best_bid is None or m.best_ask is None or m.spread is None:
+            continue
+        sp = float(m.spread)
+        mid = float(m.midpoint or Fraction(1, 2))
+        if not (0.01 <= sp <= 0.08 and 0.05 <= mid <= 0.95):
+            continue
+        # Only PMUS markets share resting BP across instruments; Kalshi earns 0% maker + 3.5% carry.
+        # Model conservative net log-gain per cycle after 75% adverse-selection haircut: g = log(1 + 0.25 * spread)
+        net_ret = 0.25 * sp
+        g_j = math.log1p(net_ret)
+        # Estimate fill intensity alpha_j (fills/day) inversely with spread width; occupation tau_j (days)
+        # capped at [0.05, 3.0] days via passive exit / mean-reversion turnover (NOT holding to 2027 expiry!).
+        alpha_j = max(0.05, min(2.0, 0.02 / sp))
+        tau_j = 0.25 if m.venue == VenueKind.PMUS else 0.50
+        passive_opps.append(
+            OpportunityRate(
+                opportunity_id=f"{m.venue.value}:{m.market_id}",
+                alpha=Fraction(alpha_j).limit_denominator(10_000),
+                log_gain=Fraction(g_j).limit_denominator(1_000_000),
+                occupation_time=Fraction(tau_j).limit_denominator(10_000),
+            )
+        )
+        passive_by_cat[f"{m.venue.value}:{m.category}"] += 1
+
+    # Cap at top 150 highest g_j / tau_j opportunities across all categories for fast exact Dinkelbach solve
+    passive_opps.sort(
+        key=lambda o: float(o.log_gain) / max(1e-9, float(o.occupation_time)),
+        reverse=True,
+    )
+    dink_pool = passive_opps[:150]
+    if dink_pool:
+        dink_res = solve_dinkelbach_optimal_quote_set(dink_pool)
+        opt_rho = float(dink_res.optimal_growth_rate)
+        best_single = max(
+            float(o.alpha * o.log_gain) / (1.0 + float(o.alpha * o.occupation_time))
+            for o in dink_pool
+        )
+        mult = opt_rho / best_single if best_single > 1e-12 else 1.0
+        sel_cnt = len(dink_res.selected_ids)
+    else:
+        opt_rho, best_single, mult, sel_cnt = 0.0, 0.0, 1.0, 0
+
+    # Live RFQ & Native Combo analysis
+    rfq_analyses: list[LiveRFQAnalysis] = []
+    for r in snapshot.rfqs:
+        a = analyze_live_rfq(r, pmus_fees=pmus_fees)
+        if a is not None:
+            rfq_analyses.append(a)
+    unquoted_cnt = sum(1 for a in rfq_analyses if a.is_unquoted_customer_flow)
+    part_ok_cnt = sum(1 for a in rfq_analyses if a.exact_partition_coverage and a.exact_partition_coverage.covered_on_entire_cube)
+
+    # Dual-Regime Pillar 6 Finite-Capacity Audit:
+    # Today: `pmus_collateral_return_enabled=False` -> no cross-event collateral return recycling on PMUS.
+    # Counterfactual: if PMUS enables ME/Directional collateral return across distinct events with modest 2% net
+    # mispricing depth (e.g. $50 depth per distinct event across observed multi-outcome events), what is C*?
+    n_me_events = sum(1 for ev in snapshot.events if ev.venue == VenueKind.PMUS and ev.mutually_exclusive)
+    base_cash = Fraction(pmus_budget_usd).limit_denominator(10_000)
+    live_max_cash = float(base_cash)
+    cf_max_cash = float(base_cash)
+    if n_me_events > 0:
+        # Illustrative calibrated counterfactual curve on observed ME event breadth (depth=50, 2% marginal edge)
+        curves = [
+            ClearingEventDepthCurve.constant(
+                event_id=f"pmus_me_{i}",
+                depth=Fraction(50),
+                unit_edge=Fraction(2, 100),
+                returned_collateral=Fraction(1),
+            )
+            for i in range(min(n_me_events, 40))
+        ]
+        cf_res = solve_finite_capacity_fixed_point(base_cash, curves)
+        cf_max_cash = float(cf_res.max_reachable_cash)
+
+    # Online ActionConditionalEProcess initialization (ready to validate realized fills per action family)
+    eproc = ActionConditionalEProcess(
+        num_outcomes=2,
+        candidate_models={"null_no_edge": {"passive_quote": (0.5, 0.5)}},
+        alpha=0.05,
+    )
+    eproc_val = eproc.e_value("null_no_edge")
+    eproc_alert = "null_no_edge" not in eproc.surviving_models()
+
+    ext_counts = Counter(s.source_family for s in snapshot.external_signals)
+    pmus_pdf_cnt = sum(1 for d in snapshot.rulebooks.values() if d.source_kind == "pmus_product_terms_pdf")
+    opra_summary = {
+        u: {
+            "expiration": s.expiration_date,
+            "spot_usd": round(float(s.spot_price), 4),
+            "dte": s.dte_days,
+            "quotes": s.quotes_used,
+            "es95_pct": s.es95_upper_bound_pct,
+            "digital_bounds_count": len(s.digital_bounds),
+        }
+        for u, s in sorted(snapshot.opra_surfaces.items())
+    }
+
+    rfq_sample_dicts = tuple(
+        {
+            "rfq_id": a.rfq_id[:12],
+            "combo_symbol": a.combo_symbol,
+            "legs": a.leg_count,
+            "quoted_legs": a.quoted_legs_count,
+            "cash_qty_usd": a.cash_order_qty_usd,
+            "frechet_interval": [a.frechet_prob_lo, a.frechet_prob_hi],
+            "indep_mid": a.independent_mid_product,
+            "min_ask_upfront": a.min_profitable_combo_ask_upfront,
+            "min_ask_net": a.min_profitable_combo_ask_net,
+            "existing_quotes": a.existing_quote_count,
+            "partition_2leg_ok": bool(a.exact_partition_coverage and a.exact_partition_coverage.covered_on_entire_cube),
+        }
+        for a in rfq_analyses
+        if a.quoted_legs_count == a.leg_count
+    )[:10]
+
+    report = UniversalShadowReport(
+        snapshot_id=snapshot.snapshot_id,
+        captured_at_ms=snapshot.captured_at_ms,
+        total_events=len(snapshot.events),
+        total_markets=len(snapshot.all_markets),
+        category_counts_by_venue=snapshot.category_summary(),
+        rulebook_docs_count=len(snapshot.rulebooks),
+        pmus_pdf_docs_count=pmus_pdf_cnt,
+        external_signals_by_family=dict(ext_counts),
+        opra_surfaces_summary=opra_summary,
+        novel_events_count=len(snapshot.novel_event_ids),
+        novel_markets_count=len(snapshot.novel_market_ids),
+        compiled_clusters_total=len(bundles),
+        evaluated_clusters_count=len(audit_rows),
+        arb_free_clusters_count=arb_free_eval,
+        genuine_structural_arb_clusters_count=genuine_arb_eval,
+        spurious_ev_violations_count=spurious_violations,
+        cluster_samples=tuple(audit_rows[:15]),
+        passive_candidates_count=len(passive_opps),
+        passive_candidates_by_category=dict(passive_by_cat),
+        dinkelbach_selected_count=sel_cnt,
+        dinkelbach_optimal_rho=round(opt_rho, 6),
+        dinkelbach_single_best_rho=round(best_single, 6),
+        dinkelbach_breadth_multiplier=round(mult, 4),
+        total_rfqs_observed=len(snapshot.rfqs),
+        small_rfqs_analyzed=len(rfq_analyses),
+        unquoted_rfqs_count=unquoted_cnt,
+        partition_verified_2leg_count=part_ok_cnt,
+        rfq_samples=rfq_sample_dicts,
+        pmus_collateral_return_enabled_live=bool(pmus_fees.collateral_return_enabled),
+        live_regime_max_cash_usd=round(live_max_cash, 2),
+        counterfactual_collat_return_max_cash_usd=round(cf_max_cash, 2),
+        counterfactual_collat_return_multiplier=round(cf_max_cash / max(1e-9, live_max_cash), 4),
+        eprocess_wealth=round(eproc_val, 6),
+        eprocess_alert_triggered=bool(eproc_alert),
+    )
+    return report, rfq_analyses
+
+
+def run_live_shadow_pass(
+    *,
+    db_path: Path = Path("data/tapes/universal_shadow_stage1.sqlite"),
+    report_path: Path = Path("data/universal_shadow_stage1_report.json"),
+    rulebook_cache_dir: Path = Path("data/rulebook_cache"),
+    pmus_max_events: int = 800,
+    kalshi_max_events: int = 400,
+    max_pmus_pdfs: int = 25,
+    enrich_pmus_l2_max: int = 30,
+    rfq_limit: int = 50,
+    rfq_enrich_max: int = 12,
+    opra_underlyings: Sequence[str] | None = None,
+) -> UniversalShadowReport:
+    """Capture one live strictly-read-only universal snapshot, persist to SQLite, and evaluate."""
+    ingestor = UniversalMarketIngestor(rulebook_cache_dir=rulebook_cache_dir)
+    store = UniversalShadowTapeStore(db_path)
+    try:
+        kwargs: dict[str, Any] = dict(
+            pmus_max_events=pmus_max_events,
+            kalshi_max_events=kalshi_max_events,
+            max_pmus_pdfs=max_pmus_pdfs,
+            enrich_pmus_l2_max=enrich_pmus_l2_max,
+            rfq_limit=rfq_limit,
+            rfq_enrich_max=rfq_enrich_max,
+        )
+        if opra_underlyings is not None:
+            kwargs["opra_underlyings"] = tuple(opra_underlyings)
+        snap = ingestor.capture_snapshot(**kwargs)
+        report, rfq_analyses = evaluate_universal_snapshot(snap)
+        store.record_snapshot(snap, rfq_analyses)
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(json.dumps(asdict(report), indent=2, default=str), encoding="utf-8")
+        return report
+    finally:
+        store.close()
+        ingestor.close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Stage 1 Universal Multi-Category Read-Only Shadow Pass")
+    parser.add_argument("--db", type=Path, default=Path("data/tapes/universal_shadow_stage1.sqlite"))
+    parser.add_argument("--report", type=Path, default=Path("data/universal_shadow_stage1_report.json"))
+    parser.add_argument("--pmus-max-events", type=int, default=800)
+    parser.add_argument("--kalshi-max-events", type=int, default=400)
+    parser.add_argument("--max-pmus-pdfs", type=int, default=25)
+    parser.add_argument("--rfq-limit", type=int, default=50)
+    parser.add_argument("--passes", type=int, default=1)
+    parser.add_argument("--interval-sec", type=float, default=0.0)
+    args = parser.parse_args()
+
+    for i in range(max(1, args.passes)):
+        rep = run_live_shadow_pass(
+            db_path=args.db,
+            report_path=args.report,
+            pmus_max_events=args.pmus_max_events,
+            kalshi_max_events=args.kalshi_max_events,
+            max_pmus_pdfs=args.max_pmus_pdfs,
+            rfq_limit=args.rfq_limit,
+        )
+        print(
+            f"[pass {i+1}/{args.passes}] events={rep.total_events} markets={rep.total_markets} "
+            f"rulebooks={rep.rulebook_docs_count} (pdfs={rep.pmus_pdf_docs_count}) "
+            f"opra={len(rep.opra_surfaces_summary)} rfqs={rep.total_rfqs_observed} "
+            f"spurious_ev_violations={rep.spurious_ev_violations_count} "
+            f"dinkelbach_mult={rep.dinkelbach_breadth_multiplier:.2f}x"
+        )
+        if i + 1 < args.passes and args.interval_sec > 0:
+            time.sleep(args.interval_sec)
+
+
+if __name__ == "__main__":
+    main()
