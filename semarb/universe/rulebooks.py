@@ -166,6 +166,45 @@ def parse_pmus_product_terms_text(raw_text: str) -> tuple[str, dict[str, str], t
         first_sent = sa.split(".", 1)[0].strip()
         if first_sent and first_sent not in agencies:
             agencies.insert(0, first_sent[:200])
+
+    # Structurally extract legal cardinality / mutual-exclusivity / tie-clause flags from CFTC PDF text
+    legal_blob = " ".join(
+        (
+            title,
+            sections.get("product_name", ""),
+            sections.get("underlying", ""),
+            sections.get("settlement", ""),
+            sections.get("contingencies", ""),
+        )
+    ).lower()
+    if any(tok in legal_blob for tok in ("tie", "dead heat", "tied", "equal rank", "co-winner")):
+        sections["has_tie_clause"] = "true"
+    else:
+        sections["has_tie_clause"] = "false"
+
+    # Single-winner legal structures (elections, awards, tournament champions, #1 model/temperature rank, person of the year)
+    is_single_winner_legal = any(
+        tok in legal_blob
+        for tok in (
+            "mutually exclusive",
+            "only one",
+            "single winner",
+            "election winner",
+            "person of the year",
+            "award contract",
+            "tournament event",
+            "champion",
+            "top ai model",
+            "temperature rank",
+        )
+    ) and not any(
+        tok in legal_blob
+        for tok in ("qualification contract", "top 4", "top four", "playoff qualification", "cumulative", "achievement")
+    )
+    if is_single_winner_legal:
+        sections["is_mutually_exclusive_single_winner"] = "true"
+        sections["cardinality_k"] = "1"
+
     return title, sections, tuple(agencies)
 
 

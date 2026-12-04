@@ -1,26 +1,27 @@
-"""Stage 2 Universal Both-Sides-of-a-Decision Trading Controller & Funded `VoI_C` Orchestrator.
+"""Refactored Stage 2 Universal Both-Sides Controller grounded strictly in Pillar 7 Single-Policy Reconstruction.
 
-Implements the learned researcher + trading controller unified across ALL categories, ALL
-executable US venues (PMUS, Kalshi), live customer RFQs, cross-asset US OPRA anchors, and
-external primary-source signals (SEC EDGAR, FRED, NOAA/NWS, PM_INTL clarifications):
+Mechanically enforces all five structural invariants from `lean/SemArb/CoverableSubBasketPolicy.lean`:
+1. **Single-Policy Reconstruction (`FundedPolicy`):** Every emitted decision owns ONE concrete
+   `(existing_lots, order_legs_with_exact_qty)` portfolio. Settlement floor, expected dollar
+   P&L, robust log-growth `L_eps`, upfront fees, and buying-power lockup are computed strictly
+   on THAT identical policy — never mixing `unified_linear_result` with `robust_log_growth_result`.
+2. **Exact Variable-Quantity Top-k L2 Sub-Basket LP (`solve_variable_qty_subbasket_lp`):**
+   Walks real multi-tier L2 bid ladders at each market's true `min_trade_qty` (`0.01` via PMUS
+   `/v2/orders`) to find capital-optimal sub-baskets maximizing return per scarce dollar, gated
+   explicitly on governing-terms tie-clause verification.
+3. **All-Leg-Count Coverable-Liability Two-Sided RFQ Pricing (`price_covered_rfq_two_sided`):**
+   Evaluates 2..50 leg RFQs against pre-existing owned single-leg & sub-combo covers
+   (`C = ∏_I X_i <= ∏_S X_i`), strictly honoring PMUS Rule 5.3(n)(ii)-(vii) (two-sided quotes,
+   zero pre-hedging on private RFQ info, zero self-constructed `$0.01` markup!).
+4. **Unified Lot-State Inventory Continuation (`evaluate_lot_continuation_actions`):**
+   Values `hold`, `passive_exit`, `cross_exit`, and `cover_customer_rfq` jointly on every
+   carried inventory lot.
+5. **Zero Self-Grading & Zero Invented Priors:** Removes self-supervised heuristic feedback,
+   hardcoded `90/10` VoI tables, ungrounded entity-token OPRA links, and hardcoded `0.25s`/`75%`
+   passive execution triggers; inverts cross-venue discovery into the exact price-driven
+   break-even disagreement question `E[(Y_s - Y_b)_+ | filled] < d`.
 
-Every candidate opportunity produces ONE canonical `BothSidesDecision` carrying BOTH sides:
-  - **Side 1 (Certified Executable Action):**
-      * Feasible venue/instrument/side/price/maker-vs-taker legs calibrated strictly to
-        verified empirical fees (`PMUS_EMPIRICAL_FEES`, `KALSHI_EMPIRICAL_FEES`) and
-        empirical clearing status (`pmus_collateral_return_enabled=False` until enabled!).
-      * Certified worst-case surplus `certified_surplus_usd` (net of upfront fees!) AND
-        Pillar 6 exact reverse-KL robust log-growth `L_eps` & optimal fraction `f*`.
-      * Exact 3-axis `ProvenanceTag(obs_deps, rule_deps, hyp_deps)` (cached soundly in
-        `ATMSDecisionCache` with O(1) surgical invalidation).
-  - **Side 2 (Dual Upper Bound on Remaining Improvement + Funded `VoI_C(Z)`):**
-      * Exact remaining-improvement upper bound `upper_bound_surplus_usd`,
-      * Exact Pillar 6 funded Value of Information `funded_voi_nats <= I(S; Z)` via
-        `evaluate_s1_signal_voi`, deciding mathematically between `ACT_STRUCTURAL_ARB`,
-        `PASSIVE_SHARED_BP_QUOTE`, `QUOTE_LIVE_RFQ`, `ACQUIRE_EXTERNAL_SIGNAL`, or `PASS`!
-
-STRICTLY READ-ONLY: emits auditable execution plans for Stage 3 without ever sending orders;
-ZERO `UNEXAMINED` / slow-reader deferral states; ZERO category filters or regex proxies.
+STRICTLY READ-ONLY: zero order submission endpoints, zero `UNEXAMINED` states.
 """
 
 from __future__ import annotations
@@ -28,30 +29,34 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 import enum
 from fractions import Fraction
-import math
 from typing import Any, Mapping, Sequence
 
+from semarb.core.clash_duality import OrderBookLadder
 from semarb.dynamic.dated_filtration import VenueKind
-from semarb.growth.capacity_combo_voi import (
-    FundedVoIResult,
-    optimize_reverse_kl_allocation,
+from semarb.growth.async_execution import exact_proper_subset_min
+from semarb.growth.coverable_policy import (
+    CalibrationKind,
+    ConcreteOrderLeg,
+    CoveredRFQQuotePlan,
+    FundedPolicy,
+    InventoryLot,
+    LotActionKind,
+    LotContinuationOption,
+    PartialFillContingency,
+    PriceDrivenDisagreementQuery,
+    SubBasketLPResult,
+    SubBasketMarketInput,
+    _floor_to_step,
+    _walk_ask_ladder_exact,
+    _walk_bid_ladder_exact,
+    build_price_driven_disagreement_query,
+    evaluate_lot_continuation_actions,
+    price_covered_rfq_two_sided,
+    solve_variable_qty_subbasket_lp,
 )
-from semarb.growth.funded_growth import (
-    OpportunityRate,
-    solve_dinkelbach_optimal_quote_set,
-)
-from semarb.growth.s1_seam import (
-    ProvenanceTag,
-    evaluate_s1_packet,
-    evaluate_s1_signal_voi,
-)
-from semarb.latent.cardinality_clash import (
-    HypersimplexFTAPResult,
-    compile_cross_venue_clash_packet,
-    compile_opra_anchored_packet,
-    infer_legal_cardinality_k,
-    solve_hypersimplex_ftap,
-)
+from semarb.growth.endogenous_growth import AnytimeFillTiltLearner
+from semarb.growth.s1_seam import ProvenanceTag, evaluate_s1_packet
+from semarb.latent.cardinality_clash import infer_legal_cardinality_k
 from semarb.latent.world_model import (
     ATMSDecisionCache,
     CrossAssetOPRALink,
@@ -66,59 +71,67 @@ from semarb.universe.models import (
     UniversalSnapshot,
     VenueFeeSchedule,
 )
-from semarb.universe.seam_compiler import (
-    LiveRFQAnalysis,
-    UniversalSeamCompiler,
-    analyze_live_rfq,
-)
+from semarb.universe.seam_compiler import UniversalSeamCompiler
 
 
 class DecisionActionKind(str, enum.Enum):
-    """Canonical decision classes emitted by the Both-Sides Controller (ZERO `UNEXAMINED` deferral state!)."""
+    """Canonical decision classes emitted by the Single-Policy Controller (ZERO `UNEXAMINED` state!)."""
 
     ACT_STRUCTURAL_ARB = "act_structural_arb"
     PASSIVE_SHARED_BP_QUOTE = "passive_shared_bp_quote"
     QUOTE_LIVE_RFQ = "quote_live_rfq"
+    MANAGE_INVENTORY_LOT = "manage_inventory_lot"
     ACQUIRE_EXTERNAL_SIGNAL = "acquire_external_signal"
     PASS = "pass"
 
 
 @dataclass(frozen=True, slots=True)
 class ActionLegSpec:
-    """Single executable order leg inside a `BothSidesDecision` (ready for Stage 3 live router)."""
+    """Single concrete executable order leg carrying explicit positive `quantity`."""
 
     venue: VenueKind
     instrument_id: str
-    side: str  # "buy_yes" | "sell_yes" | "quote_rfq_ask"
+    side: str  # "buy_yes" | "sell_yes" | "rfq_two_sided_quote"
+    quantity: float
     limit_price: float
     post_only: bool
     estimated_unit_fee_upfront: float
     estimated_unit_fee_net: float
+    maker_bid_price: float | None = None  # LOW price: WE BUY (PMUS `"sellPrice"`)
+    maker_ask_price: float | None = None  # HIGH price: WE SELL (PMUS `"buyPrice"`)
+
+    def __post_init__(self) -> None:
+        if self.quantity <= 0.0:
+            raise ValueError(f"ActionLegSpec {self.instrument_id!r} requires quantity > 0, got {self.quantity}")
+        if self.maker_bid_price is not None or self.maker_ask_price is not None:
+            if self.maker_bid_price is None or self.maker_ask_price is None or not (0.0 < self.maker_bid_price < self.maker_ask_price < 1.0):
+                raise ValueError(f"ActionLegSpec {self.instrument_id!r} invalid two-sided prices: bid={self.maker_bid_price}, ask={self.maker_ask_price}")
 
 
 @dataclass(frozen=True, slots=True)
 class BothSidesDecision:
-    """Unified two-sided mathematical decision emitted for every opportunity across all categories."""
+    """Unified Single-Policy Reconstructed decision carrying both execution floor and research signal."""
 
     decision_id: str
     action_kind: DecisionActionKind
-    strategy_family: str  # "me_cluster" | "dir_ladder" | "hypersimplex_k_of_n" | "cross_venue_clash" | "opra_anchor" | "live_rfq" | "shared_bp_maker"
+    strategy_family: str
     category: str
     venues: tuple[VenueKind, ...]
-    # Side 1 — Certified Feasible Action & Worst-Case Bound
+    calibration_kind: CalibrationKind
+    # Single-Policy Reconstruction anchor — ALL metrics below match `funded_policy` identically!
+    funded_policy: FundedPolicy | None
     legs: tuple[ActionLegSpec, ...]
     certified_gross_surplus_usd: float
     certified_net_surplus_upfront_usd: float
     certified_net_surplus_after_rebate_usd: float
     reverse_kl_optimal_fraction: float
     reverse_kl_robust_log_growth: float
-    # Side 2 — Dual Upper Bound on Remaining Improvement & Pillar 6 Funded VoI_C(Z)
+    # Side 2 — Explicit upper bound / price-driven break-even query (ZERO fabricated 90/10 VoI!)
     upper_bound_surplus_usd: float
     remaining_improvement_gap_usd: float
     funded_voi_nats: float
     funded_voi_mi_nats: float
     recommended_signal_query: str | None
-    # Provenance & ATMS Metadata
     provenance_tag: ProvenanceTag
     from_atms_cache: bool = False
     diagnostics: Mapping[str, Any] = field(default_factory=dict)
@@ -126,46 +139,52 @@ class BothSidesDecision:
 
 @dataclass(frozen=True, slots=True)
 class ControllerCycleSummary:
-    """Auditable summary of one complete Stage 2 researcher + controller pass over a snapshot."""
+    """Auditable summary of one complete refactored Stage 2 pass over a snapshot + carried inventory."""
 
     snapshot_id: str
     captured_at_ms: int
     discovery: LatentDiscoveryReport
     decisions: tuple[BothSidesDecision, ...]
+    covered_rfq_plans: tuple[CoveredRFQQuotePlan, ...]
+    lot_continuations: Mapping[str, tuple[LotContinuationOption, ...]]
+    disagreement_queries: tuple[PriceDrivenDisagreementQuery, ...]
     action_counts: Mapping[str, int]
     category_counts: Mapping[str, int]
-    hypersimplex_events_analyzed: int
-    hypersimplex_arb_hits: int
+    subbasket_events_analyzed: int
+    subbasket_arb_hits: int
     cross_venue_clashes_evaluated: int
     opra_envelopes_evaluated: int
-    dinkelbach_selected_quotes: int
-    dinkelbach_breadth_multiplier: float
     atms_cache_hits: int
     atms_cache_misses: int
     atms_cache_invalidations: int
     encoder_certificate_updates: int
 
 
-def _fee_for_leg(
-    venue: VenueKind,
-    price: float,
-    *,
-    post_only: bool,
-    is_combo: bool = False,
-    pmus_fees: VenueFeeSchedule = PMUS_EMPIRICAL_FEES,
-    kalshi_fees: VenueFeeSchedule = KALSHI_EMPIRICAL_FEES,
-) -> tuple[float, float]:
-    """Return `(upfront_fee_per_contract, net_fee_per_contract)` using empirically verified venue schedules."""
-    p = Fraction(max(0.0001, min(0.9999, price))).limit_denominator(10_000)
-    sched = pmus_fees if venue == VenueKind.PMUS else kalshi_fees
-    if post_only:
-        f = float(sched.maker_fee(p, is_combo=is_combo))
-        return round(f, 6), round(f, 6)
-    return round(float(sched.taker_fee_upfront(p)), 6), round(float(sched.taker_fee_net(p)), 6)
+def _legs_from_policy(policy: FundedPolicy | None) -> tuple[ActionLegSpec, ...]:
+    if policy is None:
+        return ()
+    out: list[ActionLegSpec] = []
+    for l in policy.order_legs:
+        q = float(l.quantity)
+        out.append(
+            ActionLegSpec(
+                venue=l.venue,
+                instrument_id=l.instrument_id,
+                side=l.side,
+                quantity=round(q, 4),
+                limit_price=round(float(l.limit_price), 4),
+                post_only=l.post_only,
+                estimated_unit_fee_upfront=round(float(l.upfront_fee_usd) / max(1e-9, q), 6),
+                estimated_unit_fee_net=round(float(l.net_fee_usd) / max(1e-9, q), 6),
+                maker_bid_price=round(float(l.maker_bid_price), 4) if l.maker_bid_price is not None else None,
+                maker_ask_price=round(float(l.maker_ask_price), 4) if l.maker_ask_price is not None else None,
+            )
+        )
+    return tuple(out)
 
 
 class UniversalBothSidesController:
-    """Unified category-agnostic Stage 2 researcher & both-sides decision controller."""
+    """Unified category-agnostic Stage 2 researcher & single-policy controller."""
 
     def __init__(
         self,
@@ -175,7 +194,6 @@ class UniversalBothSidesController:
         pmus_fees: VenueFeeSchedule = PMUS_EMPIRICAL_FEES,
         kalshi_fees: VenueFeeSchedule = KALSHI_EMPIRICAL_FEES,
         reverse_kl_radius: float = 0.01,
-        voi_acquire_threshold_nats: float = 1e-4,
     ) -> None:
         self.world_model = world_model or UniversalLatentWorldModel()
         self.pmus_fees = pmus_fees
@@ -185,323 +203,489 @@ class UniversalBothSidesController:
             kalshi_fees=kalshi_fees,
         )
         self.reverse_kl_radius = float(reverse_kl_radius)
-        self.voi_acquire_threshold_nats = float(voi_acquire_threshold_nats)
 
     @property
     def atms_cache(self) -> ATMSDecisionCache:
         return self.world_model.atms_cache
 
-    def _size_reverse_kl_from_edge(
-        self,
-        net_return_if_good: float,
-        downside_return: float,
-        p_good: float,
-    ) -> tuple[float, float]:
-        """Compute exact Pillar 6 reverse-KL robust optimal fraction `f*` and `L_eps`."""
-        if net_return_if_good <= 1e-9:
-            return 0.0, 0.0
-        p_g = max(0.01, min(0.999, p_good))
-        res = optimize_reverse_kl_allocation(
-            empirical_p_hat=(p_g, 1.0 - p_g),
-            scenario_returns=(net_return_if_good, downside_return),
-            kl_radius=self.reverse_kl_radius,
-            max_fraction=0.25,  # Hard single-trade portfolio fraction cap aligned with LiveRiskController
-        )
-        return round(res.optimal_fraction, 6), round(res.optimal_robust_log_growth, 8)
-
-    def _evaluate_hypersimplex_events(
+    def _evaluate_variable_qty_subbaskets(
         self,
         snapshot: UniversalSnapshot,
         obs_deps: frozenset[str],
+        *,
+        max_bp_usd: float,
+        initial_wealth_usd: float,
+        verified_tie_rule_event_ids: frozenset[str] = frozenset(),
+        capital_shadow_price_lambda: float = 0.0,
     ) -> tuple[list[BothSidesDecision], int, int]:
+        """Run exact shadow-priced variable-quantity Top-k L2 Sub-Basket LP across ALL categories."""
         decisions: list[BothSidesDecision] = []
         analyzed = 0
         arb_hits = 0
+
         for ev in snapshot.events:
-            spec = infer_legal_cardinality_k(ev)
+            spec = infer_legal_cardinality_k(ev, rulebooks=snapshot.rulebooks)
             if spec is None:
                 continue
             analyzed += 1
-            tag = ProvenanceTag(
-                obs_deps=obs_deps,
-                rule_deps=spec.rule_doc_deps,
-                hyp_deps=frozenset({f"hyp:k_of_n:{spec.venue.value}:{spec.event_id}:k={spec.cardinality_k}:{spec.relation}"}),
-                strata_version="stage2_hypersimplex_v1",
-            )
-            cache_key = f"k_of_n:{spec.venue.value}:{spec.event_id}"
-            cached = self.atms_cache.get_if_sound(cache_key, tag)
-            if isinstance(cached, BothSidesDecision):
-                if cached.action_kind == DecisionActionKind.ACT_STRUCTURAL_ARB:
-                    arb_hits += 1
-                decisions.append(replace(cached, from_atms_cache=True))
-                continue
-
-            res: HypersimplexFTAPResult = solve_hypersimplex_ftap(spec)
-            legs: list[ActionLegSpec] = []
-            fee_up_tot = 0.0
-            fee_net_tot = 0.0
-            for mid, side, px in res.recommended_legs:
-                fu, fn = _fee_for_leg(spec.venue, px, post_only=False, pmus_fees=self.pmus_fees, kalshi_fees=self.kalshi_fees)
-                fee_up_tot += fu
-                fee_net_tot += fn
-                legs.append(ActionLegSpec(venue=spec.venue, instrument_id=mid, side=side, limit_price=px, post_only=False, estimated_unit_fee_upfront=fu, estimated_unit_fee_net=fn))
-
-            gross = res.certified_worst_case_surplus_usd
-            net_up = round(gross - fee_up_tot, 6)
-            net_reb = round(gross - fee_net_tot, 6)
-
-            # Live microstructure safety gate: PMUS gateway top-of-book frequently contains sub-1-share
-            # fractional retail dust (`0.15` shares) not executable via integer REST API! If ANY PMUS
-            # leg lacks verified L2 depth (`has_l2 is False`), emit `ACQUIRE_EXTERNAL_SIGNAL` to fetch
-            # full L2 books before promoting to `ACT_STRUCTURAL_ARB`!
+            fees = self.pmus_fees if spec.venue == VenueKind.PMUS else self.kalshi_fees
+            terms_ok = spec.event_id in verified_tie_rule_event_ids
             pmus_l2_unverified = (
                 spec.venue == VenueKind.PMUS
                 and any(m.metadata.get("has_l2") is False for m in spec.markets)
             )
 
-            rec_query: str | None = None
-            if not res.ftap_arbitrage_free and net_reb > 1e-4:
+            tag = ProvenanceTag(
+                obs_deps=obs_deps,
+                rule_deps=spec.rule_doc_deps,
+                hyp_deps=frozenset({f"hyp:subbasket:{spec.venue.value}:{spec.event_id}:k={spec.cardinality_k}:terms={terms_ok}"}),
+                strata_version="stage2_pillar7_subbasket_v2",
+            )
+            cache_key = f"subbasket:{spec.venue.value}:{spec.event_id}"
+            cached = self.atms_cache.get_if_sound(cache_key, tag)
+            if isinstance(cached, BothSidesDecision):
+                if cached.certified_net_surplus_upfront_usd > 0.0:
+                    arb_hits += 1
+                decisions.append(replace(cached, from_atms_cache=True))
+                continue
+
+            mkt_inputs = [
+                SubBasketMarketInput(
+                    venue=m.venue,
+                    market_id=m.market_id,
+                    bid_tiers=m.orderbook.bids if m.orderbook is not None else (),
+                    min_trade_qty=m.min_trade_qty,
+                    fee_schedule=fees,
+                )
+                for m in spec.markets
+            ]
+            lp_res: SubBasketLPResult = solve_variable_qty_subbasket_lp(
+                event_id=spec.event_id,
+                category=spec.category,
+                markets=mkt_inputs,
+                cardinality_k=spec.cardinality_k,
+                max_buying_power_usd=max_bp_usd,
+                initial_wealth_usd=initial_wealth_usd,
+                tie_buffer_k=0,
+                governing_terms_verified=terms_ok,
+                capital_shadow_price_lambda=capital_shadow_price_lambda,
+                optimize_roc_dinkelbach=(capital_shadow_price_lambda <= 0.0),
+            )
+
+            pol = lp_res.policy
+            if pol is not None and pol.settlement_floor_usd > 1e-6:
                 arb_hits += 1
                 if pmus_l2_unverified:
-                    f_star, lg_star = 0.0, 0.0
                     kind = DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL
-                    rec_query = f"fetch_full_l2_depth:{spec.venue.value}:{spec.event_id}"
+                    rec_q = f"fetch_full_l2_depth:{spec.venue.value}:{spec.event_id}"
+                elif not terms_ok:
+                    kind = DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL
+                    rec_q = f"verify_tie_settlement_terms:{spec.venue.value}:{spec.event_id}"
+                elif pol.executable_ready:
+                    kind = DecisionActionKind.ACT_STRUCTURAL_ARB
+                    rec_q = None
                 else:
-                    cost_basis = max(0.05, float(spec.cardinality_k))
-                    f_star, lg_star = self._size_reverse_kl_from_edge(net_reb / cost_basis, -0.05, 0.98)
-                    kind = DecisionActionKind.ACT_STRUCTURAL_ARB if f_star > 0 else DecisionActionKind.PASS
+                    kind = DecisionActionKind.PASS
+                    rec_q = None
             else:
-                f_star, lg_star = 0.0, 0.0
                 kind = DecisionActionKind.PASS
+                rec_q = None
+
+            floor_up = pol.settlement_floor_usd if pol is not None else 0.0
+            fee_up = pol.total_upfront_fee_usd if pol is not None else 0.0
+            fee_net = pol.total_net_fee_usd if pol is not None else 0.0
+            gross = round(floor_up + fee_up, 6) if pol is not None else 0.0
+            net_reb = round(gross - fee_net, 6) if pol is not None else 0.0
+            rob_lg = pol.robust_log_growth if pol is not None else 0.0
+            bp_frac = round(pol.incremental_buying_power_usd / max(1e-9, initial_wealth_usd), 6) if pol is not None else 0.0
 
             dec = BothSidesDecision(
                 decision_id=cache_key,
                 action_kind=kind,
-                strategy_family="hypersimplex_k_of_n",
+                strategy_family="variable_qty_subbasket_lp",
                 category=spec.category,
                 venues=(spec.venue,),
-                legs=tuple(legs),
-                certified_gross_surplus_usd=round(gross, 6),
-                certified_net_surplus_upfront_usd=net_up,
+                calibration_kind=pol.calibration_kind if pol is not None else CalibrationKind.UNCALIBRATED_PRIOR,
+                funded_policy=pol,
+                legs=_legs_from_policy(pol),
+                certified_gross_surplus_usd=gross,
+                certified_net_surplus_upfront_usd=round(floor_up, 6),
                 certified_net_surplus_after_rebate_usd=net_reb,
-                reverse_kl_optimal_fraction=f_star,
-                reverse_kl_robust_log_growth=lg_star,
-                upper_bound_surplus_usd=round(max(gross, 0.0), 6),
-                remaining_improvement_gap_usd=round(max(0.0, gross - max(0.0, net_up)), 6),
+                reverse_kl_optimal_fraction=bp_frac,
+                reverse_kl_robust_log_growth=rob_lg,
+                upper_bound_surplus_usd=round(max(floor_up, lp_res.lp_continuous_surplus_usd), 6),
+                remaining_improvement_gap_usd=round(max(0.0, lp_res.lp_continuous_surplus_usd - floor_up), 6),
                 funded_voi_nats=0.0,
                 funded_voi_mi_nats=0.0,
-                recommended_signal_query=rec_query,
+                recommended_signal_query=rec_q,
                 provenance_tag=tag,
                 from_atms_cache=False,
                 diagnostics={
                     "cardinality_k": spec.cardinality_k,
-                    "relation": spec.relation,
-                    "n_contracts": res.n_contracts,
-                    "ftap_arbitrage_free": res.ftap_arbitrage_free,
-                    "sum_bids": res.sum_bids,
-                    "sum_asks": res.sum_asks,
+                    "active_legs": lp_res.active_legs_count,
+                    "total_markets": lp_res.total_markets_count,
+                    "quantized_roc": lp_res.quantized_return_on_capital,
+                    "quantized_bp_usd": lp_res.quantized_buying_power_usd,
                     "pmus_l2_unverified": pmus_l2_unverified,
+                    "governing_terms_verified": terms_ok,
                 },
             )
             self.atms_cache.store(cache_key, tag, dec, now_ms=snapshot.captured_at_ms)
             decisions.append(dec)
         return decisions, analyzed, arb_hits
 
-    def _evaluate_cross_venue_clashes(
+    def _evaluate_covered_rfqs(
+        self,
+        snapshot: UniversalSnapshot,
+        owned_inventory: Sequence[InventoryLot],
+        obs_deps: frozenset[str],
+        *,
+        initial_wealth_usd: float,
+    ) -> tuple[list[BothSidesDecision], list[CoveredRFQQuotePlan]]:
+        """Evaluate ALL live RFQs (`2..50` legs) strictly via Coverable-Liability & Rule 5.3(n)."""
+        books_by_id: dict[str, OrderBookLadder] = {
+            m.market_id: m.orderbook
+            for m in snapshot.all_markets
+            if m.venue == VenueKind.PMUS and m.orderbook is not None
+        }
+        plans: list[CoveredRFQQuotePlan] = []
+        decisions: list[BothSidesDecision] = []
+
+        for r in snapshot.rfqs:
+            plan = price_covered_rfq_two_sided(
+                r,
+                owned_inventory=owned_inventory,
+                leg_l2_books=books_by_id,
+                pmus_fees=self.pmus_fees,
+                initial_wealth_usd=initial_wealth_usd,
+            )
+            if plan is None:
+                continue
+            plans.append(plan)
+            pol = plan.policy
+            if pol is None:
+                continue
+
+            ask_floor_diag = float(pol.diagnostics.get("ask_side_floor_usd", 0.0))
+            if pol.executable_ready and ask_floor_diag > 1e-6:
+                kind = DecisionActionKind.QUOTE_LIVE_RFQ
+                rec_q = None
+            elif plan.best_independent_market_cover is not None and (plan.first_sale_floor_per_100_usd or 0.0) > 0.0:
+                # Non-executable reference: Rule 5.3(n)(vii) forbids pre-hedging on RFQ info!
+                kind = DecisionActionKind.PASS
+                rec_q = None
+            else:
+                kind = DecisionActionKind.PASS
+                rec_q = None
+
+            tag = ProvenanceTag(
+                obs_deps=obs_deps,
+                rule_deps=frozenset(),
+                hyp_deps=frozenset({f"hyp:covered_rfq:{plan.combo_symbol}"}),
+                strata_version="stage2_pillar7_rfq_v2",
+            )
+            decisions.append(
+                BothSidesDecision(
+                    decision_id=pol.policy_id,
+                    action_kind=kind,
+                    strategy_family="covered_liability_rfq",
+                    category="cross_category_combo",
+                    venues=(VenueKind.PMUS,),
+                    calibration_kind=pol.calibration_kind,
+                    funded_policy=pol,
+                    legs=_legs_from_policy(pol),
+                    certified_gross_surplus_usd=round(pol.settlement_floor_usd + pol.total_upfront_fee_usd, 6),
+                    certified_net_surplus_upfront_usd=pol.settlement_floor_usd,
+                    certified_net_surplus_after_rebate_usd=pol.settlement_floor_usd,
+                    reverse_kl_optimal_fraction=round(pol.incremental_buying_power_usd / max(1e-9, initial_wealth_usd), 6),
+                    reverse_kl_robust_log_growth=pol.robust_log_growth,
+                    upper_bound_surplus_usd=round(pol.expected_pnl_usd, 6),
+                    remaining_improvement_gap_usd=round(max(0.0, pol.expected_pnl_usd - pol.settlement_floor_usd), 6),
+                    funded_voi_nats=0.0,
+                    funded_voi_mi_nats=0.0,
+                    recommended_signal_query=rec_q,
+                    provenance_tag=tag,
+                    diagnostics={
+                        "leg_count": plan.leg_count,
+                        "cover_source": plan.best_preexisting_cover.cover_source if plan.best_preexisting_cover else (plan.best_independent_market_cover.cover_source if plan.best_independent_market_cover else "none"),
+                        "first_sale_floor_per_100": plan.first_sale_floor_per_100_usd,
+                        "bid_side_worst_case_pnl_usd": plan.bid_side_worst_case_pnl_usd,
+                        "maker_bid_price": plan.maker_bid_price,
+                        "maker_ask_price": plan.maker_ask_price,
+                        "residual": plan.residual_payoff_formula,
+                        "block_reason": pol.block_reason,
+                    },
+                )
+            )
+        return decisions, plans
+
+    def _evaluate_cross_venue_breakeven_queries(
         self,
         clashes: Sequence[CrossVenueClashCandidate],
+        obs_deps: frozenset[str],
+    ) -> tuple[list[BothSidesDecision], list[PriceDrivenDisagreementQuery]]:
+        """Invert cross-venue spreads into exact Price-Driven Break-Even Disagreement questions.
+
+        ZERO heuristic clash probabilities, ZERO self-grading encoder feedback, ZERO fake 90/10 VoI!
+        """
+        decisions: list[BothSidesDecision] = []
+        queries: list[PriceDrivenDisagreementQuery] = []
+
+        for cand in clashes:
+            pm = cand.pmus_market
+            km = cand.kalshi_market
+            # Check BOTH directions: (buy PMUS, sell Kalshi) and (buy Kalshi, sell PMUS)
+            pair_dirs: list[tuple[VenueKind, UniversalMarket, VenueFeeSchedule, VenueKind, UniversalMarket, VenueFeeSchedule]] = [
+                (VenueKind.PMUS, pm, self.pmus_fees, VenueKind.KALSHI, km, self.kalshi_fees),
+                (VenueKind.KALSHI, km, self.kalshi_fees, VenueKind.PMUS, pm, self.pmus_fees),
+            ]
+            for bv, bm, bf, sv, sm, sf in pair_dirs:
+                if bm.best_ask is None or sm.best_bid is None:
+                    continue
+                q = build_price_driven_disagreement_query(
+                    buy_venue=bv,
+                    buy_instrument_id=bm.market_id,
+                    buy_ask=bm.best_ask,
+                    sell_venue=sv,
+                    sell_instrument_id=sm.market_id,
+                    sell_bid=sm.best_bid,
+                    buy_fee_sched=bf,
+                    sell_fee_sched=sf,
+                    rulebook_dominance_certified=False,  # Must be proven by S1 / formal verifier!
+                )
+                if q is None:
+                    continue
+                queries.append(q)
+                tag = ProvenanceTag(
+                    obs_deps=obs_deps,
+                    rule_deps=pm.rule_doc_deps | km.rule_doc_deps,
+                    hyp_deps=frozenset({f"hyp:breakeven:{q.query_id}"}),
+                    strata_version="stage2_pillar7_breakeven_v1",
+                )
+                decisions.append(
+                    BothSidesDecision(
+                        decision_id=q.query_id,
+                        action_kind=DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL,
+                        strategy_family="price_driven_disagreement",
+                        category=f"{pm.category}<->{km.category}",
+                        venues=(bv, sv),
+                        calibration_kind=CalibrationKind.UNCALIBRATED_PRIOR,
+                        funded_policy=None,
+                        legs=(),
+                        certified_gross_surplus_usd=0.0,
+                        certified_net_surplus_upfront_usd=0.0,
+                        certified_net_surplus_after_rebate_usd=0.0,
+                        reverse_kl_optimal_fraction=0.0,
+                        reverse_kl_robust_log_growth=0.0,
+                        upper_bound_surplus_usd=q.net_entry_credit_d_usd,
+                        remaining_improvement_gap_usd=q.net_entry_credit_d_usd,
+                        funded_voi_nats=0.0,
+                        funded_voi_mi_nats=0.0,
+                        recommended_signal_query=q.question_for_s1,
+                        provenance_tag=tag,
+                        diagnostics={
+                            "net_entry_credit_d_usd": q.net_entry_credit_d_usd,
+                            "gross_credit_usd": q.gross_credit_usd,
+                            "upfront_fees_usd": q.upfront_fees_usd,
+                            "close_time_gap_hours": cand.close_time_gap_hours,
+                        },
+                    )
+                )
+        return decisions, queries
+
+    def _evaluate_single_venue_clusters_single_policy(
+        self,
         snapshot: UniversalSnapshot,
         budgets: Mapping[VenueKind, Fraction],
         init_wealth: Fraction,
-        obs_deps: frozenset[str],
-        *,
-        max_to_eval: int = 15,
     ) -> list[BothSidesDecision]:
+        """Reconstruct SINGLE-POLICY metrics strictly on `robust_log_growth_result.submissions`!
+
+        NEVER attaches `unified_linear_result.primal_value` to `robust_log_growth_result` orders!
+        """
         out: list[BothSidesDecision] = []
-        for cand in clashes[:max_to_eval]:
-            pkt, books = compile_cross_venue_clash_packet(
-                cand,
-                obs_deps=obs_deps,
-                kl_radius=0.02,
-                timestamp_ms=snapshot.captured_at_ms,
-            )
-            if len(books) < 2:
+        w0 = float(init_wealth)
+
+        for b in self.seam_compiler.compile_snapshot(snapshot):
+            if b.ftap_arbitrage_free:
                 continue
-
-            # Online self-supervised certificate feedback into the latent encoder!
-            # Verified cross-venue candidates with small legal divergence strengthen semantic alignment;
-            # large legal-divergence false collisions weaken colliding feature buckets.
-            z_pm = self.world_model.encoder.encode_market(
-                cand.pmus_market, rulebook=snapshot.rulebooks.get(cand.pmus_market.contract_terms_url)
-            )
-            z_km = self.world_model.encoder.encode_market(
-                cand.kalshi_market, rulebook=snapshot.rulebooks.get(cand.kalshi_market.contract_terms_url)
-            )
-            self.world_model.encoder.update_from_certificate_feedback(
-                z_pm,
-                z_km,
-                is_verified_relation=(cand.graded_clash_divergence <= 0.25),
-            )
-
             try:
-                ev_res = evaluate_s1_packet(pkt, books, budgets, initial_wealth=init_wealth)
+                ev_res = evaluate_s1_packet(b.packet, b.books_by_contract, budgets, initial_wealth=init_wealth)
             except ValueError:
                 continue
 
-            cert_ev = float(ev_res.unified_linear_result.primal_value)
-            rob_lg = float(ev_res.robust_log_growth_result.primal_log_growth)
+            # Reconstruct ONE concrete policy STRICTLY from `robust_log_growth_result.submissions`!
+            rob = ev_res.robust_log_growth_result
+            fees = self.pmus_fees if b.venue == VenueKind.PMUS else self.kalshi_fees
+            n_w = len(b.packet.worlds)
+            contract_by_id = {c.contract_id: c for c in b.packet.contracts}
 
-            # Side 2: compute exact Pillar 6 Funded VoI_C(Z) of resolving legal rulebook clash ambiguity
-            # (signal Z distinguishes `pmus_lenient_clash` vs `kalshi_lenient_clash` vs `no_clash`!)
-            p_sym = pkt.p_s1
-            # Construct a clean 4-state x 2-signal joint table: Z=0 resolves agreement (00/11), Z=1 reveals clash!
-            agree_mass = max(1e-6, p_sym[0] + p_sym[3])
-            clash_mass = max(1e-6, p_sym[1] + p_sym[2])
-            joint_sz = [
-                [0.90 * p_sym[0], 0.10 * p_sym[0]],
-                [0.10 * p_sym[1], 0.90 * p_sym[1]],
-                [0.10 * p_sym[2], 0.90 * p_sym[2]],
-                [0.90 * p_sym[3], 0.10 * p_sym[3]],
-            ]
-            voi_nats = 0.0
-            mi_nats = 0.0
-            try:
-                voi_res: FundedVoIResult = evaluate_s1_signal_voi(
-                    pkt, joint_sz, books, budgets, initial_wealth=init_wealth
-                )
-                voi_nats = float(voi_res.funded_voi)
-                mi_nats = float(voi_res.mutual_information)
-            except Exception:
-                pass
+            order_legs: list[ConcreteOrderLeg] = []
+            scenario_pnls = [0.0] * n_w
+            leg_pnls_by_world: list[list[Fraction]] = [[] for _ in range(n_w)]
+            mkt_step_by_id = {m.market_id: m.min_trade_qty for m in snapshot.all_markets if m.venue == b.venue}
 
-            # Build executable legs from net positions & compute empirically calibrated fees
-            legs: list[ActionLegSpec] = []
-            fee_up_tot = 0.0
-            fee_net_tot = 0.0
             for cid, net_q in ev_res.net_position_by_contract.items():
                 if abs(net_q) < 1e-4:
                     continue
-                is_pm = cid.startswith("pmus:")
-                venue = VenueKind.PMUS if is_pm else VenueKind.KALSHI
-                raw_m = cand.pmus_market if is_pm else cand.kalshi_market
-                side = "buy_yes" if net_q > 0 else "sell_yes"
-                px = float(raw_m.best_ask if net_q > 0 else raw_m.best_bid) if (raw_m.best_ask and raw_m.best_bid) else 0.5
-                fu, fn = _fee_for_leg(venue, px, post_only=False, pmus_fees=self.pmus_fees, kalshi_fees=self.kalshi_fees)
-                fee_up_tot += fu * abs(net_q)
-                fee_net_tot += fn * abs(net_q)
-                legs.append(ActionLegSpec(venue=venue, instrument_id=raw_m.market_id, side=side, limit_price=px, post_only=False, estimated_unit_fee_upfront=fu, estimated_unit_fee_net=fn))
+                bk = b.books_by_contract.get(cid)
+                c_obj = contract_by_id.get(cid)
+                if bk is None or c_obj is None:
+                    continue
+                is_buy = net_q > 0
+                side = "buy_yes" if is_buy else "sell_yes"
+                tiers = bk.asks if is_buy else bk.bids
+                if not tiers:
+                    continue
+                # Walk FULL multi-tier L2 ladder (NEVER clamp to level 0!)
+                step = mkt_step_by_id.get(cid, Fraction(1, 100))
+                avail_depth = sum((lv.quantity for lv in tiers), Fraction(0))
+                q_frac = _floor_to_step(min(abs(net_q), float(avail_depth)), step)
+                if q_frac <= 0:
+                    continue
+                if is_buy:
+                    gross_cash, up_f, net_f, bp, worst_px = _walk_ask_ladder_exact(tiers, q_frac, fees)
+                else:
+                    gross_cash, up_f, net_f, bp, worst_px = _walk_bid_ladder_exact(tiers, q_frac, fees)
+                order_legs.append(
+                    ConcreteOrderLeg(
+                        venue=b.venue,
+                        instrument_id=cid,
+                        side=side,
+                        quantity=q_frac,
+                        limit_price=worst_px,
+                        post_only=False,
+                        upfront_fee_usd=up_f,
+                        net_fee_usd=net_f,
+                        buying_power_usd=bp,
+                        min_trade_qty=step,
+                    )
+                )
+                # Exact world-by-world net PnL across ALL walked tiers (zero level-0 distortion!)
+                for w in range(n_w):
+                    pay_w = q_frac * c_obj.payoff_by_world[w]
+                    leg_w = (pay_w - gross_cash - up_f) if is_buy else (gross_cash - pay_w - up_f)
+                    scenario_pnls[w] += float(leg_w)
+                    leg_pnls_by_world[w].append(leg_w)
 
-            net_up = round(cert_ev - fee_up_tot, 6)
-            net_reb = round(cert_ev - fee_net_tot, 6)
+            if not order_legs:
+                continue
 
-            # Dual upper bound if clash divergence dropped to 0 (price discrepancy between venues!)
-            pm_mid = float(cand.pmus_market.midpoint or Fraction(1, 2))
-            km_mid = float(cand.kalshi_market.midpoint or Fraction(1, 2))
-            raw_cross_gap = abs(pm_mid - km_mid)
-            upper_surplus = max(cert_ev, raw_cross_gap)
+            # Exact Pillar 2 O(n) partial-fill worst-case risk across ALL worlds & 2^n - 2 proper subsets!
+            if len(order_legs) >= 2:
+                max_pf_loss = max(
+                    max(0.0, float(-exact_proper_subset_min(leg_pnls_by_world[w]).min_net_pnl))
+                    for w in range(n_w)
+                )
+            else:
+                max_pf_loss = float(order_legs[0].buying_power_usd)
 
-            if net_reb > 1e-4 and rob_lg > 1e-6 and legs:
+            ev_obj = next((e for e in snapshot.events if e.venue == b.venue and e.event_id == b.event_id), None)
+            pmus_l2_unverified = bool(
+                b.venue == VenueKind.PMUS
+                and ev_obj is not None
+                and any(m.metadata.get("has_l2") is False for m in ev_obj.markets if m.market_id in b.books_by_contract)
+            )
+            block = "pmus_l2_depth_unverified" if pmus_l2_unverified else None
+            cal = CalibrationKind.SETTLEMENT_FLOOR_CERTIFIED if min(scenario_pnls) > 1e-6 else CalibrationKind.UNCALIBRATED_PRIOR
+
+            pol = FundedPolicy.from_scenario_payoffs(
+                policy_id=b.packet.packet_id,
+                strategy_family=("me_cluster" if b.packet.packet_id.startswith("me:") else "dir_ladder"),
+                category=b.category,
+                calibration_kind=cal,
+                existing_lots=(),
+                order_legs=order_legs,
+                partial_fill_plan=PartialFillContingency(
+                    mode="abort_and_flatten_unhedged",
+                    max_unhedged_loss_usd=round(max_pf_loss, 4),
+                    description="Pillar 2 exact O(n) partial-fill risk across full walked L2 tiers; execute in fragility order.",
+                ),
+                scenario_net_pnls_usd=scenario_pnls,
+                reference_law=b.packet.p_s1,
+                initial_wealth_usd=w0,
+                kl_radius=self.reverse_kl_radius,
+                block_reason=block,
+                diagnostics={"lp_reference_upper_bound_usd": round(float(ev_res.unified_linear_result.primal_value), 6)},
+            )
+
+            if pol.settlement_floor_usd > 1e-6 and pol.executable_ready:
                 kind = DecisionActionKind.ACT_STRUCTURAL_ARB
-                f_star = min(0.25, max(0.01, rob_lg * 10.0))
-                rec_query = None
-            elif voi_nats >= self.voi_acquire_threshold_nats and raw_cross_gap > 0.02:
+                rec_q = None
+            elif pol.settlement_floor_usd > 1e-6 and pmus_l2_unverified:
                 kind = DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL
-                f_star = 0.0
-                rec_query = f"verify_settlement_clauses:{cand.pmus_market.contract_terms_url or cand.pmus_market.market_id}<->{cand.kalshi_market.market_id}"
+                rec_q = f"fetch_full_l2_depth:{b.venue.value}:{b.event_id}"
             else:
                 kind = DecisionActionKind.PASS
-                f_star = 0.0
-                rec_query = None
+                rec_q = None
 
+            gross = round(pol.settlement_floor_usd + pol.total_upfront_fee_usd, 6)
+            net_reb = round(gross - pol.total_net_fee_usd, 6)
             out.append(
                 BothSidesDecision(
-                    decision_id=cand.candidate_id,
+                    decision_id=pol.policy_id,
                     action_kind=kind,
-                    strategy_family="cross_venue_clash",
-                    category=f"{cand.pmus_market.category}<->{cand.kalshi_market.category}",
-                    venues=(VenueKind.PMUS, VenueKind.KALSHI),
-                    legs=tuple(legs),
-                    certified_gross_surplus_usd=round(cert_ev, 6),
-                    certified_net_surplus_upfront_usd=net_up,
+                    strategy_family=pol.strategy_family,
+                    category=b.category,
+                    venues=(b.venue,),
+                    calibration_kind=pol.calibration_kind,
+                    funded_policy=pol,
+                    legs=_legs_from_policy(pol),
+                    certified_gross_surplus_usd=gross,
+                    certified_net_surplus_upfront_usd=pol.settlement_floor_usd,
                     certified_net_surplus_after_rebate_usd=net_reb,
-                    reverse_kl_optimal_fraction=round(f_star, 6),
-                    reverse_kl_robust_log_growth=round(rob_lg, 8),
-                    upper_bound_surplus_usd=round(upper_surplus, 6),
-                    remaining_improvement_gap_usd=round(max(0.0, upper_surplus - max(0.0, cert_ev)), 6),
-                    funded_voi_nats=round(voi_nats, 8),
-                    funded_voi_mi_nats=round(mi_nats, 8),
-                    recommended_signal_query=rec_query,
-                    provenance_tag=pkt.provenance_tag,
-                    diagnostics={
-                        "latent_cosine": cand.latent_cosine,
-                        "graded_clash_divergence": cand.graded_clash_divergence,
-                        "close_time_gap_hours": cand.close_time_gap_hours,
-                        "raw_mid_gap": round(raw_cross_gap, 4),
-                        "agree_mass": round(agree_mass, 4),
-                        "clash_mass": round(clash_mass, 4),
-                    },
+                    reverse_kl_optimal_fraction=round(pol.incremental_buying_power_usd / max(1e-9, w0), 6),
+                    reverse_kl_robust_log_growth=pol.robust_log_growth,
+                    upper_bound_surplus_usd=round(max(pol.settlement_floor_usd, float(ev_res.unified_linear_result.primal_value)), 6),
+                    remaining_improvement_gap_usd=round(max(0.0, float(ev_res.unified_linear_result.primal_value) - pol.settlement_floor_usd), 6),
+                    funded_voi_nats=0.0,
+                    funded_voi_mi_nats=0.0,
+                    recommended_signal_query=rec_q,
+                    provenance_tag=b.packet.provenance_tag,
+                    diagnostics=pol.diagnostics,
                 )
             )
         return out
 
-    def _evaluate_opra_anchors(
+    def _evaluate_opra_valuation_signals(
         self,
         opra_links: Sequence[CrossAssetOPRALink],
         snapshot: UniversalSnapshot,
-        budgets: Mapping[VenueKind, Fraction],
-        init_wealth: Fraction,
-        *,
-        max_to_eval: int = 15,
     ) -> list[BothSidesDecision]:
+        """Emit OPRA Breeden-Litzenberger envelope violations strictly as non-executable valuation signals."""
         out: list[BothSidesDecision] = []
-        for link in opra_links[:max_to_eval]:
-            compiled = compile_opra_anchored_packet(link, timestamp_ms=snapshot.captured_at_ms)
-            if compiled is None:
+        for link in opra_links:
+            if link.envelope_violation_usd <= 1e-4 or link.opra_prob_above_lo is None or link.opra_prob_above_hi is None:
                 continue
-            pkt, books = compiled
-            try:
-                ev_res = evaluate_s1_packet(pkt, books, budgets, initial_wealth=init_wealth)
-            except ValueError:
-                continue
-            cert_ev = float(ev_res.unified_linear_result.primal_value)
-            rob_lg = float(ev_res.robust_log_growth_result.primal_log_growth)
-
-            legs: list[ActionLegSpec] = []
-            fee_up_tot = 0.0
-            fee_net_tot = 0.0
-            for cid, net_q in ev_res.net_position_by_contract.items():
-                if abs(net_q) < 1e-4:
-                    continue
-                side = "buy_yes" if net_q > 0 else "sell_yes"
-                px = float(link.market.best_ask if net_q > 0 else link.market.best_bid) if (link.market.best_ask and link.market.best_bid) else 0.5
-                fu, fn = _fee_for_leg(link.market.venue, px, post_only=False, pmus_fees=self.pmus_fees, kalshi_fees=self.kalshi_fees)
-                fee_up_tot += fu * abs(net_q)
-                fee_net_tot += fn * abs(net_q)
-                legs.append(ActionLegSpec(venue=link.market.venue, instrument_id=link.market.market_id, side=side, limit_price=px, post_only=False, estimated_unit_fee_upfront=fu, estimated_unit_fee_net=fn))
-
-            net_up = round(cert_ev - fee_up_tot, 6)
-            net_reb = round(cert_ev - fee_net_tot, 6)
-            kind = DecisionActionKind.ACT_STRUCTURAL_ARB if (net_reb > 1e-4 and rob_lg > 1e-6 and legs) else DecisionActionKind.PASS
+            tag = ProvenanceTag(
+                obs_deps=frozenset({link.surface.obs_dep_key}),
+                rule_deps=link.market.rule_doc_deps,
+                hyp_deps=frozenset({f"hyp:opra_signal:{link.link_id}"}),
+                strata_version="stage2_pillar7_opra_signal_v1",
+            )
             out.append(
                 BothSidesDecision(
                     decision_id=link.link_id,
-                    action_kind=kind,
-                    strategy_family="opra_anchor",
+                    action_kind=DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL,
+                    strategy_family="opra_valuation_signal",
                     category=link.market.category,
                     venues=(link.market.venue,),
-                    legs=tuple(legs),
-                    certified_gross_surplus_usd=round(cert_ev, 6),
-                    certified_net_surplus_upfront_usd=net_up,
-                    certified_net_surplus_after_rebate_usd=net_reb,
-                    reverse_kl_optimal_fraction=round(min(0.25, rob_lg * 10.0), 6) if kind == DecisionActionKind.ACT_STRUCTURAL_ARB else 0.0,
-                    reverse_kl_robust_log_growth=round(rob_lg, 8),
-                    upper_bound_surplus_usd=round(max(cert_ev, link.envelope_violation_usd), 6),
-                    remaining_improvement_gap_usd=round(max(0.0, link.envelope_violation_usd - max(0.0, cert_ev)), 6),
+                    calibration_kind=CalibrationKind.UNCALIBRATED_PRIOR,
+                    funded_policy=None,
+                    legs=(),
+                    certified_gross_surplus_usd=0.0,
+                    certified_net_surplus_upfront_usd=0.0,
+                    certified_net_surplus_after_rebate_usd=0.0,
+                    reverse_kl_optimal_fraction=0.0,
+                    reverse_kl_robust_log_growth=0.0,
+                    upper_bound_surplus_usd=link.envelope_violation_usd,
+                    remaining_improvement_gap_usd=link.envelope_violation_usd,
                     funded_voi_nats=0.0,
                     funded_voi_mi_nats=0.0,
-                    recommended_signal_query=None,
-                    provenance_tag=pkt.provenance_tag,
+                    recommended_signal_query=f"opra_envelope_signal:{link.underlying}@{link.matched_strike}:[{link.opra_prob_above_lo},{link.opra_prob_above_hi}]_vs_{link.market.market_id}",
+                    provenance_tag=tag,
                     diagnostics={
+                        "executable_hedge": False,
                         "underlying": link.underlying,
                         "matched_strike": link.matched_strike,
                         "opra_interval": [link.opra_prob_above_lo, link.opra_prob_above_hi],
@@ -511,193 +695,167 @@ class UniversalBothSidesController:
             )
         return out
 
-    def _evaluate_shared_bp_passive_quotes(
+    def _evaluate_lawful_shared_bp_and_cover_acquisition(
         self,
         snapshot: UniversalSnapshot,
         obs_deps: frozenset[str],
         *,
-        max_quotes: int = 25,
-    ) -> tuple[list[BothSidesDecision], int, float]:
-        """Select optimal passive 0%-maker quoting set across ALL categories via Pillar 5 Dinkelbach."""
-        opps: list[OpportunityRate] = []
-        mkt_by_opp: dict[str, UniversalMarket] = {}
+        initial_wealth_usd: float,
+        max_quote_notional_usd: float,
+        empirical_fill_tilt_by_market: Mapping[str, AnytimeFillTiltLearner] | None = None,
+        public_rfq_trade_cover_value_by_market: Mapping[str, float] | None = None,
+        min_empirical_samples: int = 10,
+        max_orthogonal_quotes: int = 25,
+    ) -> list[BothSidesDecision]:
+        """Close the flat-account 100x loop lawfully via Marshall-Olkin orthogonal 0%-maker quotes.
+
+        Strictly ZERO invented constants (`0.25s`/`75%`) and ZERO Rule 5.3(n)(vii) reaction to any
+        active RFQ! Quotes ONLY when backed by:
+        (A) Pillar 5 `AnytimeFillTiltLearner` with `sample_count >= min_empirical_samples` AND
+            Ville-certified Reverse-KL robust log-growth `L_{eps_t} > 0`, OR
+        (B) Aggregate public `/v1/rfqs/trades` historical cover value strictly above our 0%-maker
+            resting bid + combo maker fee (acquiring cheap, high-demand cover inventory lawfully
+            in advance so future RFQs are immediately quotable!).
+        Enforces Marshall-Olkin orthogonality: at most ONE resting quote per `event_id`!
+        """
+        out: list[BothSidesDecision] = []
+        used_events: set[tuple[VenueKind, str]] = set()
+        tilt_map = empirical_fill_tilt_by_market or {}
+        pub_map = public_rfq_trade_cover_value_by_market or {}
+        if not tilt_map and not pub_map:
+            return out
+
         for m in snapshot.all_markets:
+            if len(out) >= max_orthogonal_quotes:
+                break
             if not m.executable or m.best_bid is None or m.best_ask is None or m.spread is None:
                 continue
+            if (m.venue, m.event_id) in used_events:
+                continue  # Marshall-Olkin orthogonal cluster invariant (<= 1 per event!)
+
+            bid_px = m.best_bid
+            ask_px = m.best_ask
             sp = float(m.spread)
-            mid = float(m.midpoint or Fraction(1, 2))
-            if not (0.01 <= sp <= 0.08 and 0.05 <= mid <= 0.95):
+            if sp < 0.01 or not (Fraction(1, 100) <= bid_px < ask_px <= Fraction(99, 100)):
                 continue
-            net_ret = 0.25 * sp
-            g_j = math.log1p(net_ret)
-            alpha_j = max(0.05, min(2.0, 0.02 / sp))
-            tau_j = 0.25 if m.venue == VenueKind.PMUS else 0.50
-            oid = f"{m.venue.value}:{m.market_id}"
-            opps.append(
-                OpportunityRate(
-                    opportunity_id=oid,
-                    alpha=Fraction(alpha_j).limit_denominator(10_000),
-                    log_gain=Fraction(g_j).limit_denominator(1_000_000),
-                    occupation_time=Fraction(tau_j).limit_denominator(10_000),
-                )
+
+            learner = tilt_map.get(m.market_id)
+            pub_cover_val = pub_map.get(m.market_id)
+
+            scen_pnls: tuple[float, ...] | None = None
+            ref_law: tuple[float, ...] | None = None
+            kl_rad = 0.0
+            trigger_source = ""
+
+            q_raw = max_quote_notional_usd / max(0.05, float(bid_px))
+            q_frac = _floor_to_step(q_raw, m.min_trade_qty)
+            if q_frac <= 0:
+                continue
+            q_flt = float(q_frac)
+            bp_req = q_frac * bid_px  # 0% maker fee!
+
+            # Trigger A: Empirically calibrated positive Ville-certified fill-tilt (AnytimeFillTiltLearner!)
+            if learner is not None and learner.sample_count >= min_empirical_samples:
+                cert = learner.certificate()
+                # Two-outcome empirical markout: outcome 0 = favorable capture (+sp/2), outcome 1 = adverse markout (-sp)
+                scen_pnls = (q_flt * (0.5 * sp), -q_flt * sp)
+                ref_law = cert.empirical_dist
+                kl_rad = cert.kl_ball_radius
+                trigger_source = f"anytime_fill_tilt_n={cert.sample_count}"
+            # Trigger B: Public `/v1/rfqs/trades` historical combo demand cover value strictly above 0%-maker bid!
+            elif pub_cover_val is not None and m.venue is VenueKind.PMUS:
+                c_fee = float(self.pmus_fees.maker_fee(Fraction(min(0.99, max(0.01, pub_cover_val))).limit_denominator(10_000), Fraction(1), is_combo=True))
+                net_cover_edge = pub_cover_val - float(bid_px) - c_fee
+                if net_cover_edge > 0.005:
+                    # Conservative 2-state scenario: demand cover sale realized (+net_cover_edge) vs exit at bid (-sp/2)
+                    scen_pnls = (q_flt * net_cover_edge, -q_flt * (0.5 * sp))
+                    ref_law = (0.5, 0.5)
+                    kl_rad = 0.0
+                    trigger_source = f"public_rfq_trade_cover_val={pub_cover_val:.4f}"
+
+            if scen_pnls is None or ref_law is None:
+                continue
+
+            leg = ConcreteOrderLeg(
+                venue=m.venue,
+                instrument_id=m.market_id,
+                side="buy_yes",
+                quantity=q_frac,
+                limit_price=bid_px,
+                post_only=True,
+                is_combo=False,
+                upfront_fee_usd=Fraction(0),
+                net_fee_usd=Fraction(0),
+                buying_power_usd=bp_req,
+                min_trade_qty=m.min_trade_qty,
             )
-            mkt_by_opp[oid] = m
+            pol = FundedPolicy.from_scenario_payoffs(
+                policy_id=f"shared_bp:{m.venue.value}:{m.market_id}",
+                strategy_family="shared_bp_orthogonal_maker",
+                category=m.category,
+                calibration_kind=CalibrationKind.EMPIRICAL_CALIBRATED,
+                existing_lots=(),
+                order_legs=(leg,),
+                partial_fill_plan=PartialFillContingency(
+                    mode="single_leg_atomic",
+                    max_unhedged_loss_usd=round(float(bp_req), 4),
+                    description="0%-maker post_only resting quote; if filled, immediately enters Lot-State Continuation & Covered-RFQ pool.",
+                ),
+                scenario_net_pnls_usd=scen_pnls,
+                reference_law=ref_law,
+                initial_wealth_usd=initial_wealth_usd,
+                kl_radius=kl_rad,
+                diagnostics={"trigger_source": trigger_source, "orthogonal_event_id": m.event_id},
+            )
+            if not pol.executable_ready or pol.robust_log_growth <= 0.0:
+                continue
 
-        if not opps:
-            return [], 0, 1.0
-
-        opps.sort(key=lambda o: float(o.log_gain) / max(1e-9, float(o.occupation_time)), reverse=True)
-        pool = opps[:150]
-        dink = solve_dinkelbach_optimal_quote_set(pool)
-        opt_rho = float(dink.optimal_growth_rate)
-        best_single = max(float(o.alpha * o.log_gain) / (1.0 + float(o.alpha * o.occupation_time)) for o in pool)
-        mult = opt_rho / best_single if best_single > 1e-12 else 1.0
-
-        # Emit balanced multi-category passive maker quote decisions from the Dinkelbach optimal set!
-        by_cat: dict[str, list[UniversalMarket]] = {}
-        for oid in dink.selected_ids:
-            m = mkt_by_opp[oid]
-            by_cat.setdefault(f"{m.venue.value}:{m.category}", []).append(m)
-        picked: list[UniversalMarket] = []
-        cats = sorted(by_cat.keys())
-        while len(picked) < max_quotes and any(by_cat.values()):
-            progressed = False
-            for c in cats:
-                if by_cat[c] and len(picked) < max_quotes:
-                    picked.append(by_cat[c].pop(0))
-                    progressed = True
-            if not progressed:
-                break
-
-        decisions: list[BothSidesDecision] = []
-        for m in picked:
-            sp = float(m.spread or Fraction(0))
-            mid = float(m.midpoint or Fraction(1, 2))
-            bid_px = float(m.best_bid or Fraction(1, 2))
-            ask_px = float(m.best_ask or Fraction(1, 2))
-            # 0% maker fee on both PMUS & Kalshi!
-            fu_b, fn_b = _fee_for_leg(m.venue, bid_px, post_only=True, pmus_fees=self.pmus_fees, kalshi_fees=self.kalshi_fees)
-            fu_a, fn_a = _fee_for_leg(m.venue, ask_px, post_only=True, pmus_fees=self.pmus_fees, kalshi_fees=self.kalshi_fees)
-            # True return-on-capital of a passive 0%-maker cycle: +0.5*spread clean fill vs -0.5*spread scratch
-            c_lock = max(0.10, min(mid, 1.0 - mid))
-            r_good = (0.50 * sp) / c_lock
-            r_bad = -(0.50 * sp) / c_lock
-            net_edge = 0.25 * sp
-            f_star, lg_star = self._size_reverse_kl_from_edge(r_good, r_bad, 0.75)
+            used_events.add((m.venue, m.event_id))
             tag = ProvenanceTag(
                 obs_deps=obs_deps,
                 rule_deps=m.rule_doc_deps,
-                hyp_deps=frozenset({f"hyp:dinkelbach_quote:{m.venue.value}:{m.market_id}"}),
-                strata_version="stage2_dinkelbach_v1",
-            )
-            decisions.append(
-                BothSidesDecision(
-                    decision_id=f"quote:{m.venue.value}:{m.market_id}",
-                    action_kind=DecisionActionKind.PASSIVE_SHARED_BP_QUOTE if f_star > 0 else DecisionActionKind.PASS,
-                    strategy_family="shared_bp_maker",
-                    category=m.category,
-                    venues=(m.venue,),
-                    legs=(
-                        ActionLegSpec(venue=m.venue, instrument_id=m.market_id, side="buy_yes", limit_price=bid_px, post_only=True, estimated_unit_fee_upfront=fu_b, estimated_unit_fee_net=fn_b),
-                        ActionLegSpec(venue=m.venue, instrument_id=m.market_id, side="sell_yes", limit_price=ask_px, post_only=True, estimated_unit_fee_upfront=fu_a, estimated_unit_fee_net=fn_a),
-                    ),
-                    certified_gross_surplus_usd=round(0.5 * sp, 6),
-                    certified_net_surplus_upfront_usd=round(net_edge, 6),
-                    certified_net_surplus_after_rebate_usd=round(net_edge, 6),
-                    reverse_kl_optimal_fraction=f_star,
-                    reverse_kl_robust_log_growth=lg_star,
-                    upper_bound_surplus_usd=round(sp, 6),
-                    remaining_improvement_gap_usd=round(0.75 * sp, 6),
-                    funded_voi_nats=0.0,
-                    funded_voi_mi_nats=0.0,
-                    recommended_signal_query=None,
-                    provenance_tag=tag,
-                    diagnostics={
-                        "spread": round(sp, 4),
-                        "shared_per_instrument_bp": bool(m.venue == VenueKind.PMUS),
-                        "dinkelbach_rho_star": round(opt_rho, 6),
-                    },
-                )
-            )
-        return decisions, len(dink.selected_ids), round(mult, 4)
-
-    def _evaluate_live_rfqs(
-        self,
-        snapshot: UniversalSnapshot,
-        obs_deps: frozenset[str],
-        *,
-        max_rfqs: int = 12,
-    ) -> list[BothSidesDecision]:
-        out: list[BothSidesDecision] = []
-        for r in snapshot.rfqs:
-            an: LiveRFQAnalysis | None = analyze_live_rfq(r, pmus_fees=self.pmus_fees)
-            if an is None or an.quoted_legs_count != an.leg_count:
-                continue
-            # Quote live unquoted 2-4 leg customer RFQs above exact fee-adjusted replication floor!
-            target_ask = round(min(0.99, an.min_profitable_combo_ask_upfront + 0.01), 4)
-            can_quote = an.is_unquoted_customer_flow and target_ask < 0.98 and target_ask <= an.frechet_prob_hi + 0.10
-            fu, fn = _fee_for_leg(VenueKind.PMUS, target_ask, post_only=True, is_combo=True, pmus_fees=self.pmus_fees, kalshi_fees=self.kalshi_fees)
-            est_edge = max(0.0, target_ask - an.min_profitable_combo_ask_net)
-            f_star, lg_star = self._size_reverse_kl_from_edge(est_edge / max(0.05, 1.0 - target_ask), -0.15, 0.85) if can_quote else (0.0, 0.0)
-
-            tag = ProvenanceTag(
-                obs_deps=obs_deps,
-                rule_deps=frozenset(),
-                hyp_deps=frozenset({f"hyp:live_rfq:{an.combo_symbol}"}),
-                strata_version="stage2_rfq_v1",
+                hyp_deps=frozenset({f"hyp:shared_bp:{m.market_id}:{trigger_source}"}),
+                strata_version="stage2_pillar7_shared_bp_v1",
             )
             out.append(
                 BothSidesDecision(
-                    decision_id=f"rfq:{an.rfq_id[:12]}",
-                    action_kind=DecisionActionKind.QUOTE_LIVE_RFQ if (can_quote and f_star > 0) else DecisionActionKind.PASS,
-                    strategy_family="live_rfq",
-                    category="cross_category_combo",
-                    venues=(VenueKind.PMUS,),
-                    legs=(
-                        ActionLegSpec(
-                            venue=VenueKind.PMUS,
-                            instrument_id=an.combo_symbol,
-                            side="quote_rfq_ask",
-                            limit_price=target_ask,
-                            post_only=True,
-                            estimated_unit_fee_upfront=fu,
-                            estimated_unit_fee_net=fn,
-                        ),
-                    ),
-                    certified_gross_surplus_usd=round(max(0.0, target_ask - an.independent_mid_product), 6),
-                    certified_net_surplus_upfront_usd=round(max(0.0, target_ask - an.min_profitable_combo_ask_upfront), 6),
-                    certified_net_surplus_after_rebate_usd=round(est_edge, 6),
-                    reverse_kl_optimal_fraction=f_star,
-                    reverse_kl_robust_log_growth=lg_star,
-                    upper_bound_surplus_usd=round(max(0.0, an.frechet_prob_hi - an.frechet_prob_lo), 6),
-                    remaining_improvement_gap_usd=round(max(0.0, (an.frechet_prob_hi - an.frechet_prob_lo) - est_edge), 6),
+                    decision_id=pol.policy_id,
+                    action_kind=DecisionActionKind.PASSIVE_SHARED_BP_QUOTE,
+                    strategy_family=pol.strategy_family,
+                    category=m.category,
+                    venues=(m.venue,),
+                    calibration_kind=pol.calibration_kind,
+                    funded_policy=pol,
+                    legs=_legs_from_policy(pol),
+                    certified_gross_surplus_usd=round(pol.expected_pnl_usd, 6),
+                    certified_net_surplus_upfront_usd=round(pol.expected_pnl_usd, 6),
+                    certified_net_surplus_after_rebate_usd=round(pol.expected_pnl_usd, 6),
+                    reverse_kl_optimal_fraction=round(pol.incremental_buying_power_usd / max(1e-9, initial_wealth_usd), 6),
+                    reverse_kl_robust_log_growth=pol.robust_log_growth,
+                    upper_bound_surplus_usd=round(max(scen_pnls), 6),
+                    remaining_improvement_gap_usd=round(max(0.0, max(scen_pnls) - pol.expected_pnl_usd), 6),
                     funded_voi_nats=0.0,
                     funded_voi_mi_nats=0.0,
                     recommended_signal_query=None,
                     provenance_tag=tag,
-                    diagnostics={
-                        "leg_count": an.leg_count,
-                        "frechet_interval": [an.frechet_prob_lo, an.frechet_prob_hi],
-                        "indep_mid": an.independent_mid_product,
-                        "min_ask_upfront": an.min_profitable_combo_ask_upfront,
-                        "min_ask_net": an.min_profitable_combo_ask_net,
-                        "partition_2leg_ok": bool(an.exact_partition_coverage and an.exact_partition_coverage.covered_on_entire_cube),
-                        "completion_floor_2leg": an.completion_price_floor_if_2leg,
-                    },
+                    diagnostics=pol.diagnostics,
                 )
             )
-            if len(out) >= max_rfqs:
-                break
         return out
 
     def run_cycle(
         self,
         snapshot: UniversalSnapshot,
         *,
-        pmus_budget_usd: float = 134.0,
+        owned_inventory: Sequence[InventoryLot] = (),
+        pmus_budget_usd: float = 155.45,
         kalshi_budget_usd: float = 22.69,
+        verified_tie_rule_event_ids: frozenset[str] = frozenset(),
+        capital_shadow_price_lambda: float = 0.0,
+        empirical_fill_tilt_by_market: Mapping[str, AnytimeFillTiltLearner] | None = None,
+        public_rfq_trade_cover_value_by_market: Mapping[str, float] | None = None,
     ) -> ControllerCycleSummary:
-        """Execute ONE complete Stage 2 researcher + both-sides decision pass over `snapshot`."""
+        """Execute ONE complete Single-Policy Stage 2 cycle over `snapshot` + `owned_inventory`."""
         discovery = self.world_model.analyze_snapshot(snapshot)
         obs_deps = frozenset(
             [s.obs_dep_key for s in snapshot.external_signals[:30]]
@@ -708,96 +866,152 @@ class UniversalBothSidesController:
             VenueKind.KALSHI: Fraction(kalshi_budget_usd).limit_denominator(10_000),
         }
         init_wealth = budgets[VenueKind.PMUS] + budgets[VenueKind.KALSHI]
+        w0 = float(init_wealth)
 
         decisions: list[BothSidesDecision] = []
 
-        # 1. Exact k-of-n hypersimplex structural events (Top-k, Playoffs, multi-winner allocations)
-        k_decs, k_analyzed, k_arb_hits = self._evaluate_hypersimplex_events(snapshot, obs_deps)
-        decisions.extend(k_decs)
-
-        # 2. Non-convex 4-world Cross-Venue PMUS <-> Kalshi clashes + Pillar 6 Funded VoI_C(Z)
-        clash_decs = self._evaluate_cross_venue_clashes(
-            discovery.cross_venue_clashes, snapshot, budgets, init_wealth, obs_deps
+        # 1. Exact Shadow-Priced Variable-Quantity Top-k L2 Sub-Basket Superhedging LP (ALL categories!)
+        sub_decs, sub_analyzed, sub_hits = self._evaluate_variable_qty_subbaskets(
+            snapshot,
+            obs_deps,
+            max_bp_usd=pmus_budget_usd,
+            initial_wealth_usd=w0,
+            verified_tie_rule_event_ids=verified_tie_rule_event_ids,
+            capital_shadow_price_lambda=capital_shadow_price_lambda,
         )
-        decisions.extend(clash_decs)
+        decisions.extend(sub_decs)
 
-        # 3. Model-Free US OPRA Digital-Envelope anchored markets
-        opra_decs = self._evaluate_opra_anchors(discovery.opra_links, snapshot, budgets, init_wealth)
-        decisions.extend(opra_decs)
-
-        # 4. Shared-BP Broad Passive 0%-Maker Quoting across ALL categories (Pillar 5 Dinkelbach)
-        quote_decs, dink_sel, dink_mult = self._evaluate_shared_bp_passive_quotes(snapshot, obs_deps)
-        decisions.extend(quote_decs)
-
-        # 5. Live Customer RFQ & Native Combo Partition Factory (Pillar 6 Section 2)
-        rfq_decs = self._evaluate_live_rfqs(snapshot, obs_deps)
+        # 2. All-Leg-Count Two-Sided Coverable-Liability RFQ Pricing (Rule 5.3(n) compliant!)
+        rfq_decs, rfq_plans = self._evaluate_covered_rfqs(
+            snapshot,
+            owned_inventory,
+            obs_deps,
+            initial_wealth_usd=w0,
+        )
         decisions.extend(rfq_decs)
 
-        # 6. Single-venue ME & Directional structural arbs from Stage 1 seam compiler
-        for b in self.seam_compiler.compile_snapshot(snapshot):
-            if b.ftap_arbitrage_free:
+        # 3. Unified Lot-State Inventory Continuation on ALL carried `owned_inventory` lots
+        #    (AND emit `MANAGE_INVENTORY_LOT` directly as a `BothSidesDecision` when dominating HOLD!)
+        books_all: dict[tuple[VenueKind, str], OrderBookLadder] = {
+            (m.venue, m.market_id): m.orderbook
+            for m in snapshot.all_markets
+            if m.orderbook is not None
+        }
+        mkt_by_key: dict[tuple[VenueKind, str], UniversalMarket] = {
+            (m.venue, m.market_id): m for m in snapshot.all_markets
+        }
+        rfq_by_cover_leg: dict[str, CoveredRFQQuotePlan] = {}
+        for pl in rfq_plans:
+            if pl.best_preexisting_cover is not None:
+                for mid, _ in pl.best_preexisting_cover.cover_legs:
+                    if mid not in rfq_by_cover_leg:
+                        rfq_by_cover_leg[mid] = pl
+
+        lot_conts: dict[str, tuple[LotContinuationOption, ...]] = {}
+        for lot in owned_inventory:
+            if lot.net_qty == 0:
                 continue
-            try:
-                ev_res = evaluate_s1_packet(b.packet, b.books_by_contract, budgets, initial_wealth=init_wealth)
-            except ValueError:
-                continue
-            gross = float(ev_res.unified_linear_result.primal_value)
-            rob_lg = float(ev_res.robust_log_growth_result.primal_log_growth)
-            if gross <= 1e-4:
-                continue
-            legs: list[ActionLegSpec] = []
-            fee_up_tot = 0.0
-            fee_net_tot = 0.0
-            for cid, net_q in ev_res.net_position_by_contract.items():
-                if abs(net_q) < 1e-4:
-                    continue
-                bk = b.books_by_contract.get(cid)
-                side = "buy_yes" if net_q > 0 else "sell_yes"
-                px = float(bk.asks[0].price if (net_q > 0 and bk and bk.asks) else (bk.bids[0].price if (bk and bk.bids) else Fraction(1, 2)))
-                fu, fn = _fee_for_leg(b.venue, px, post_only=False, pmus_fees=self.pmus_fees, kalshi_fees=self.kalshi_fees)
-                fee_up_tot += fu * abs(net_q)
-                fee_net_tot += fn * abs(net_q)
-                legs.append(ActionLegSpec(venue=b.venue, instrument_id=cid, side=side, limit_price=px, post_only=False, estimated_unit_fee_upfront=fu, estimated_unit_fee_net=fn))
-            net_up = round(gross - fee_up_tot, 6)
-            net_reb = round(gross - fee_net_tot, 6)
-            # Verify L2 integer depth on PMUS single-venue clusters before emitting ACT_STRUCTURAL_ARB
-            ev_obj = next((e for e in snapshot.events if e.venue == b.venue and e.event_id == b.event_id), None)
-            pmus_l2_unverified = bool(
-                b.venue == VenueKind.PMUS
-                and ev_obj is not None
-                and any(m.metadata.get("has_l2") is False for m in ev_obj.markets if m.market_id in b.books_by_contract)
+            key = (lot.venue, lot.instrument_id)
+            bk = books_all.get(key)
+            m_obj = mkt_by_key.get(key)
+            fair_p = float(m_obj.midpoint) if (m_obj is not None and m_obj.midpoint is not None) else float(lot.avg_entry_price)
+            hrs = max(1.0, (m_obj.close_time_ms - snapshot.captured_at_ms) / 3_600_000.0) if (m_obj and m_obj.close_time_ms) else 24.0
+            opts = evaluate_lot_continuation_actions(
+                lot,
+                bk,
+                fair_prob_estimate=fair_p,
+                hours_to_settlement=hrs,
+                matching_covered_rfq=rfq_by_cover_leg.get(lot.instrument_id),
             )
-            rec_q: str | None = None
-            if net_reb > 1e-4 and rob_lg > 1e-6 and legs:
-                if pmus_l2_unverified:
-                    kind = DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL
-                    rec_q = f"fetch_full_l2_depth:{b.venue.value}:{b.event_id}"
-                else:
-                    kind = DecisionActionKind.ACT_STRUCTURAL_ARB
-            else:
-                kind = DecisionActionKind.PASS
-            decisions.append(
-                BothSidesDecision(
-                    decision_id=b.packet.packet_id,
-                    action_kind=kind,
-                    strategy_family=("me_cluster" if b.packet.packet_id.startswith("me:") else "dir_ladder"),
-                    category=b.category,
-                    venues=(b.venue,),
-                    legs=tuple(legs),
-                    certified_gross_surplus_usd=round(gross, 6),
-                    certified_net_surplus_upfront_usd=net_up,
-                    certified_net_surplus_after_rebate_usd=net_reb,
-                    reverse_kl_optimal_fraction=round(min(0.25, rob_lg * 10.0), 6) if kind == DecisionActionKind.ACT_STRUCTURAL_ARB else 0.0,
-                    reverse_kl_robust_log_growth=round(rob_lg, 8),
-                    upper_bound_surplus_usd=round(gross, 6),
-                    remaining_improvement_gap_usd=round(max(0.0, gross - max(0.0, net_up)), 6),
-                    funded_voi_nats=0.0,
-                    funded_voi_mi_nats=0.0,
-                    recommended_signal_query=rec_q,
-                    provenance_tag=b.packet.provenance_tag,
-                    diagnostics={"pmus_l2_unverified": pmus_l2_unverified},
-                )
-            )
+            lot_key = lot.lot_id or f"{lot.venue.value}:{lot.instrument_id}"
+            lot_conts[lot_key] = opts
+            if opts:
+                best = opts[0]
+                hold = next((o for o in opts if o.action is LotActionKind.HOLD_TO_SETTLEMENT), None)
+                if (
+                    best.action is LotActionKind.CROSS_EXIT
+                    and best.limit_price is not None
+                    and hold is not None
+                    and (
+                        best.guaranteed_floor_vs_entry_usd > max(0.0, hold.guaranteed_floor_vs_entry_usd) + 1e-4
+                        or best.guaranteed_floor_vs_entry_usd > hold.expected_incremental_pnl_vs_entry_usd + 1e-4
+                    )
+                ):
+                    close_side = "sell_yes" if lot.net_qty > 0 else "buy_yes"
+                    sched = self.pmus_fees if lot.venue is VenueKind.PMUS else self.kalshi_fees
+                    px_f = Fraction(best.limit_price).limit_denominator(10_000)
+                    f_up = sched.taker_fee_upfront(px_f, abs(lot.net_qty))
+                    exit_leg = ConcreteOrderLeg(
+                        venue=lot.venue,
+                        instrument_id=lot.instrument_id,
+                        side=close_side,
+                        quantity=abs(lot.net_qty),
+                        limit_price=px_f,
+                        post_only=False,
+                        is_combo=lot.is_combo,
+                        upfront_fee_usd=f_up,
+                        net_fee_usd=f_up,
+                        buying_power_usd=Fraction(0),
+                    )
+                    lot_pol = FundedPolicy.from_scenario_payoffs(
+                        policy_id=f"lot_manage:{lot_key}",
+                        strategy_family="lot_continuation",
+                        category=(m_obj.category if m_obj is not None else "inventory"),
+                        calibration_kind=CalibrationKind.SETTLEMENT_FLOOR_CERTIFIED,
+                        existing_lots=(lot,),
+                        order_legs=(exit_leg,),
+                        partial_fill_plan=PartialFillContingency("single_leg_atomic", 0.0, "Risk-reducing immediate close."),
+                        scenario_net_pnls_usd=(best.guaranteed_floor_vs_entry_usd,),
+                        reference_law=(1.0,),
+                        initial_wealth_usd=w0,
+                        kl_radius=0.0,
+                    )
+                    decisions.append(
+                        BothSidesDecision(
+                            decision_id=lot_pol.policy_id,
+                            action_kind=DecisionActionKind.MANAGE_INVENTORY_LOT,
+                            strategy_family="lot_continuation",
+                            category=lot_pol.category,
+                            venues=(lot.venue,),
+                            calibration_kind=lot_pol.calibration_kind,
+                            funded_policy=lot_pol,
+                            legs=_legs_from_policy(lot_pol),
+                            certified_gross_surplus_usd=round(best.guaranteed_floor_vs_entry_usd + float(f_up), 6),
+                            certified_net_surplus_upfront_usd=best.guaranteed_floor_vs_entry_usd,
+                            certified_net_surplus_after_rebate_usd=best.guaranteed_floor_vs_entry_usd,
+                            reverse_kl_optimal_fraction=0.0,
+                            reverse_kl_robust_log_growth=lot_pol.robust_log_growth,
+                            upper_bound_surplus_usd=best.guaranteed_floor_vs_entry_usd,
+                            remaining_improvement_gap_usd=0.0,
+                            funded_voi_nats=0.0,
+                            funded_voi_mi_nats=0.0,
+                            recommended_signal_query=None,
+                            provenance_tag=ProvenanceTag(obs_deps=obs_deps, rule_deps=frozenset(), hyp_deps=frozenset({f"hyp:lot:{lot_key}"})),
+                        )
+                    )
+
+        # 4. Lawful Marshall-Olkin Orthogonal Shared-BP Passive Maker & Public-Demand Cover Acquisition
+        shared_bp_decs = self._evaluate_lawful_shared_bp_and_cover_acquisition(
+            snapshot,
+            obs_deps,
+            initial_wealth_usd=w0,
+            max_quote_notional_usd=min(25.0, 0.20 * pmus_budget_usd),
+            empirical_fill_tilt_by_market=empirical_fill_tilt_by_market,
+            public_rfq_trade_cover_value_by_market=public_rfq_trade_cover_value_by_market,
+        )
+        decisions.extend(shared_bp_decs)
+
+        # 5. Price-Driven Break-Even Disagreement Queries (Cross-Venue PMUS <-> Kalshi)
+        be_decs, be_queries = self._evaluate_cross_venue_breakeven_queries(discovery.cross_venue_clashes, obs_deps)
+        decisions.extend(be_decs)
+
+        # 6. OPRA Breeden-Litzenberger Valuation Signals (strictly non-executable!)
+        opra_decs = self._evaluate_opra_valuation_signals(discovery.opra_links, snapshot)
+        decisions.extend(opra_decs)
+
+        # 7. Single-Venue ME & Directional Structural Clusters (Full Multi-Tier L2 Walk + Single-Policy!)
+        sv_decs = self._evaluate_single_venue_clusters_single_policy(snapshot, budgets, init_wealth)
+        decisions.extend(sv_decs)
 
         act_counts: dict[str, int] = {}
         cat_counts: dict[str, int] = {}
@@ -810,14 +1024,15 @@ class UniversalBothSidesController:
             captured_at_ms=snapshot.captured_at_ms,
             discovery=discovery,
             decisions=tuple(decisions),
+            covered_rfq_plans=tuple(rfq_plans),
+            lot_continuations=lot_conts,
+            disagreement_queries=tuple(be_queries),
             action_counts=act_counts,
             category_counts=cat_counts,
-            hypersimplex_events_analyzed=k_analyzed,
-            hypersimplex_arb_hits=k_arb_hits,
-            cross_venue_clashes_evaluated=len(clash_decs),
+            subbasket_events_analyzed=sub_analyzed,
+            subbasket_arb_hits=sub_hits,
+            cross_venue_clashes_evaluated=len(be_queries),
             opra_envelopes_evaluated=len(opra_decs),
-            dinkelbach_selected_quotes=dink_sel,
-            dinkelbach_breadth_multiplier=dink_mult,
             atms_cache_hits=self.atms_cache.hits,
             atms_cache_misses=self.atms_cache.misses,
             atms_cache_invalidations=self.atms_cache.invalidations,

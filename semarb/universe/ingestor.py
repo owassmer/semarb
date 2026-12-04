@@ -50,6 +50,7 @@ from semarb.universe.models import (
     LiveRFQObservation,
     OPRACrossAssetSnapshot,
     PMUS_EMPIRICAL_FEES,
+    PublicRFQTradePrint,
     RulebookDocument,
     UniversalEvent,
     UniversalMarket,
@@ -135,12 +136,18 @@ def _parse_kalshi_numeric_threshold(raw_mkt: Mapping[str, Any]) -> tuple[Fractio
 
 
 # Official Polymarket US CFTC Product-Terms PDF codes that legally define k=1 mutually exclusive
-# single-winner partitions (NEVER guessed from bid/ask price sums, and strictly excluding k-of-n
-# multi-winner qualification classes like `AQC.pdf` Top-4 / Playoff Qualification!).
+# single-winner partitions (verified directly against official CFTC product-terms PDFs; strictly
+# excluding k>=2 multi-winner qualification classes like `AQC.pdf` and cumulative stats `ASTATC.pdf`!).
 _PMUS_MUTUALLY_EXCLUSIVE_TERMS_CODES: frozenset[str] = frozenset(
     {
         "EWC.pdf",     # Election Winner Contracts (k=1)
         "USSEWC.pdf",  # US Senate Election Winner Contracts (k=1)
+        "USHREWC.pdf", # US House Election Winner Contracts (k=1)
+        "ENWC.pdf",    # Election Nominee Winner Contracts (k=1)
+        "MLAEC.pdf",   # Major League Award / Election Contracts (k=1)
+        "TPOYC.pdf",   # TIME Person of the Year Contracts (k=1)
+        "TAC.pdf",     # Tournament / Award Contracts (k=1)
+        "TEC.pdf",     # Tournament Event Champion Contracts (k=1)
         "TRC.pdf",     # Temperature Rank Contracts (k=1 exact annual rank)
         "AIMRC.pdf",   # AI Model Rank Contracts (k=1 #1 model)
     }
@@ -314,8 +321,8 @@ class UniversalMarketIngestor:
         body = r.json() if r.headers.get("content-type", "").startswith("application/json") else r.text
         return r.status_code, body
 
-    def fetch_pmus_book(self, slug: str, *, min_api_qty: Fraction = Fraction(1)) -> OrderBookLadder | None:
-        """Fetch live L2 book and filter out sub-1-contract retail dust not executable via integer REST API."""
+    def fetch_pmus_book(self, slug: str, *, min_api_qty: Fraction = Fraction(1, 100)) -> OrderBookLadder | None:
+        """Fetch live L2 book retaining executable depth at `min_api_qty` (`0.01` via PMUS `/v2/orders`)."""
         try:
             r = self.http.get(f"{PMUS_GATEWAY}/markets/{slug}/book")
             if r.status_code != 200:
@@ -497,6 +504,7 @@ class UniversalMarketIngestor:
                         rule_doc_deps=frozenset(m_rule_deps),
                         numeric_threshold=num_thr,
                         threshold_direction=thr_dir,
+                        min_trade_qty=_frac(m.get("minimumTradeQty")) or Fraction(1, 100),
                         combo_enabled_flag=bool(m.get("comboEnabled")),
                         metadata={
                             "raw_fee_coeff": m.get("feeCoefficient"),
@@ -508,6 +516,21 @@ class UniversalMarketIngestor:
                 )
 
             if mkts_out:
+                ev_meta: dict[str, Any] = {"combos_meta": ev.get("combos") or {}}
+                # Propagate parsed CFTC PDF legal cardinality & tie-clause flags structurally!
+                for m_obj in mkts_out:
+                    d_pdf = rulebooks.get(m_obj.contract_terms_url)
+                    if d_pdf is not None:
+                        if d_pdf.structured_sections.get("is_mutually_exclusive_single_winner") == "true" and not is_me and not crt:
+                            is_me, crt = True, "PMUS_ME"
+                        if "cardinality_k" in d_pdf.structured_sections and "cardinality_k" not in ev_meta:
+                            try:
+                                ev_meta["cardinality_k"] = int(d_pdf.structured_sections["cardinality_k"])
+                            except ValueError:
+                                pass
+                        if "has_tie_clause" in d_pdf.structured_sections:
+                            ev_meta["has_tie_clause"] = (d_pdf.structured_sections["has_tie_clause"] == "true")
+                        break
                 ev_first = self.tracker.seen_events.get(f"pmus:{ev_slug}", now)
                 events_out.append(
                     UniversalEvent(
@@ -522,7 +545,7 @@ class UniversalMarketIngestor:
                         rule_doc_deps=frozenset(ev_rule_deps),
                         first_seen_ms=ev_first,
                         is_novel_listing=(f"pmus:{ev_slug}" not in self.tracker.seen_events),
-                        metadata={"combos_meta": ev.get("combos") or {}},
+                        metadata=ev_meta,
                     )
                 )
         return events_out, rulebooks
@@ -531,10 +554,16 @@ class UniversalMarketIngestor:
         self,
         *,
         limit: int = 50,
-        max_leg_count_for_book_fetch: int = 4,
-        max_rfqs_enriched: int = 15,
+        max_leg_count_for_book_fetch: int = 50,
+        max_rfqs_enriched: int = 25,
+        max_unique_leg_books: int = 60,
     ) -> list[LiveRFQObservation]:
-        """Stream live open PMUS customer RFQs and attach straight-leg books (strictly read-only!)."""
+        """Stream live open PMUS customer RFQs across ALL leg counts (`2..50`) and attach straight-leg books.
+
+        Honors PMUS Rule 5.3(n)(ii): competing quotes are private to the requester and exchange,
+        so `quote_visibility='private_to_requester'` and `quotes_queried=False` are reported
+        honestly rather than mislabeling private/skipped quotes as `"unquoted"`.
+        """
         st, data = self._pmus_api_get("/v1/rfqs", {"limit": limit})
         if st != 200 or not isinstance(data, Mapping):
             return []
@@ -554,19 +583,10 @@ class UniversalMarketIngestor:
             do_enrich = (
                 2 <= len(raw_legs) <= max_leg_count_for_book_fetch
                 and enriched_count < max_rfqs_enriched
+                and len(book_cache) < max_unique_leg_books
             )
-            existing_quotes: list[dict[str, Any]] = []
             if do_enrich:
                 enriched_count += 1
-                st_q, qd = self._pmus_api_get("/v1/rfqs/quotes", {"rfqId": rfq_id})
-                if st_q == 200 and isinstance(qd, Mapping):
-                    existing_quotes = list(qd.get("quotes") or [])
-
-            best_q: Fraction | None = None
-            for q in existing_quotes:
-                px = _clamp_prob_frac(_frac(q.get("price")))
-                if px is not None and (best_q is None or px < best_q):
-                    best_q = px
 
             legs_out: list[LiveRFQLeg] = []
             for leg in raw_legs:
@@ -575,9 +595,9 @@ class UniversalMarketIngestor:
                 bb = ba = None
                 bq = aq = Fraction(0)
                 if do_enrich and l_slug:
-                    if l_slug not in book_cache:
+                    if l_slug not in book_cache and len(book_cache) < max_unique_leg_books:
                         book_cache[l_slug] = self.fetch_pmus_book(l_slug)
-                    bk = book_cache[l_slug]
+                    bk = book_cache.get(l_slug)
                     if bk is not None:
                         if bk.bids:
                             bb, bq = bk.bids[0].price, bk.bids[0].quantity
@@ -602,10 +622,39 @@ class UniversalMarketIngestor:
                     legs=tuple(legs_out),
                     status=str(r.get("status") or ""),
                     tick_size=_frac(r.get("tickSize")) or Fraction(1, 10_000),
-                    existing_quote_count=len(existing_quotes),
-                    best_existing_quote=best_q,
+                    existing_quote_count=0,
+                    best_existing_quote=None,
                     created_at_ms=_parse_iso_ms(r.get("createdTime")) or now,
                     observed_at_ms=now,
+                    order_qty_contracts=_frac(r.get("orderQty") or r.get("qtyDecimal") or r.get("quantity")),
+                    quotes_queried=False,
+                    quote_visibility="private_to_requester",
+                )
+            )
+        return out
+
+    def fetch_pmus_rfq_trades(self, *, limit: int = 50) -> list[PublicRFQTradePrint]:
+        """Fetch anonymous public RFQ-originated trade prints (`GET /v1/rfqs/trades`) as demand evidence."""
+        st, data = self._pmus_api_get("/v1/rfqs/trades", {"limit": limit})
+        if st != 200 or not isinstance(data, Mapping):
+            return []
+        now = _now_ms()
+        out: list[PublicRFQTradePrint] = []
+        for tr in data.get("trades") or []:
+            tid = str(tr.get("tradeId") or "")
+            sym = str(tr.get("symbol") or "")
+            px = _clamp_prob_frac(_frac(tr.get("price")))
+            qty = _frac(tr.get("qtyDecimal") or tr.get("qty"))
+            if not tid or not sym or px is None or qty is None or qty <= 0:
+                continue
+            out.append(
+                PublicRFQTradePrint(
+                    trade_id=tid,
+                    combo_symbol=sym,
+                    price=px,
+                    qty_decimal=qty,
+                    aggressor_side=str(tr.get("aggressorSide") or ""),
+                    executed_at_ms=_parse_iso_ms(tr.get("executedTime")) or now,
                 )
             )
         return out
@@ -828,6 +877,7 @@ class UniversalMarketIngestor:
         rulebooks.update(k_docs)
 
         rfqs = self.fetch_pmus_live_rfqs(limit=rfq_limit, max_rfqs_enriched=rfq_enrich_max)
+        rfq_trades = self.fetch_pmus_rfq_trades(limit=rfq_limit)
 
         ext_signals: list[ExternalSignalRecord] = []
         if include_sec_edgar:
@@ -866,6 +916,7 @@ class UniversalMarketIngestor:
             captured_at_ms=now,
             events=tuple(events),
             rfqs=tuple(rfqs),
+            rfq_trades=tuple(rfq_trades),
             rulebooks=rulebooks,
             external_signals=tuple(ext_signals),
             opra_surfaces=opra_surfaces,

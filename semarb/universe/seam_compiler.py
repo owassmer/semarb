@@ -61,7 +61,12 @@ from semarb.universe.models import (
 
 @dataclass(frozen=True, slots=True)
 class LiveRFQAnalysis:
-    """Exact no-arbitrage & fee-adjusted valuation of a live 2–4 leg Polymarket US RFQ."""
+    """Exact Coverable-Liability & Fréchet-Hoeffding valuation of a live PMUS RFQ (ALL leg counts `2..50`).
+
+    Replaces any self-constructed independence markup with Lean Theorem `subset_coverable_liability_bound`:
+    for every leg `i`, owning `X_i` covers `C = ∏ X_j` through fractional settlement.
+    Also reports `quote_visibility` honestly (Rule 5.3(n)(ii): competing quotes are private to the requester!).
+    """
 
     rfq_id: str
     combo_symbol: str
@@ -70,16 +75,14 @@ class LiveRFQAnalysis:
     quoted_legs_count: int
     frechet_prob_lo: float
     frechet_prob_hi: float
-    independent_mid_product: float
-    straight_leg_hedge_spread_sum: float
-    combo_maker_fee_at_mid: float
-    hedge_taker_fee_upfront_sum: float
-    hedge_taker_fee_net_sum: float
-    min_profitable_combo_ask_upfront: float
-    min_profitable_combo_ask_net: float
+    cheapest_single_leg_cover_usd: float | None  # min_i (ask_i + upfront_taker_fee_i)
+    cheapest_single_leg_id: str | None
+    min_covered_combo_ask_usd: float | None      # exact quadratic root solving p - 0.03 p(1-p) >= cover_cost
+    combo_maker_fee_at_covered_ask: float | None
+    quote_visibility: str
+    quotes_queried: bool
     existing_quote_count: int
     best_existing_quote: float | None
-    is_unquoted_customer_flow: bool
     exact_partition_coverage: MultilinearCoverageResult | None = None
     completion_price_floor_if_2leg: float | None = None
 
@@ -89,17 +92,15 @@ def analyze_live_rfq(
     *,
     pmus_fees: VenueFeeSchedule = PMUS_EMPIRICAL_FEES,
 ) -> LiveRFQAnalysis | None:
-    """Evaluate a live customer RFQ under exact Fréchet-Hoeffding bounds & verified PMUS fees."""
+    """Evaluate a live customer RFQ across ALL leg counts (`2..50`) using exact Coverable-Liability math."""
     n_legs = len(rfq.legs)
     if n_legs < 2:
         return None
 
     leg_probs_lo: list[float] = []
     leg_probs_hi: list[float] = []
-    leg_mids: list[float] = []
-    spread_sum = 0.0
-    taker_upfront_sum = 0.0
-    taker_net_sum = 0.0
+    cheapest_cover_cost: float | None = None
+    cheapest_cover_leg: str | None = None
 
     for leg in rfq.legs:
         if leg.best_bid is None and leg.best_ask is None:
@@ -108,56 +109,60 @@ def analyze_live_rfq(
         ba = float(leg.best_ask) if leg.best_ask is not None else 1.0
         if leg.side == "SIDE_BUY":
             p_lo, p_hi = bb, ba
+            cover_ask = ba if leg.best_ask is not None else None
         else:
-            # SIDE_SELL wins when the underlying contract resolves NO -> probability = 1 - p_yes
             p_lo, p_hi = max(0.0, 1.0 - ba), min(1.0, 1.0 - bb)
-        mid = 0.5 * (p_lo + p_hi)
+            cover_ask = (1.0 - bb) if leg.best_bid is not None else None
         leg_probs_lo.append(p_lo)
         leg_probs_hi.append(p_hi)
-        leg_mids.append(mid)
-        spread_sum += max(0.0, p_hi - p_lo)
-        mid_f = Fraction(mid).limit_denominator(10_000)
-        taker_upfront_sum += float(pmus_fees.taker_fee_upfront(mid_f))
-        taker_net_sum += float(pmus_fees.taker_fee_net(mid_f))
+        if cover_ask is not None and 0.0 < cover_ask < 1.0:
+            fee_u = float(pmus_fees.taker_fee_upfront(Fraction(cover_ask).limit_denominator(10_000)))
+            tot_c = cover_ask + fee_u
+            if cheapest_cover_cost is None or tot_c < cheapest_cover_cost:
+                cheapest_cover_cost = tot_c
+                cheapest_cover_leg = f"{leg.market_id}:{leg.side}"
 
-    if len(leg_mids) != n_legs:
+    if not leg_probs_hi:
         return LiveRFQAnalysis(
             rfq_id=rfq.rfq_id,
             combo_symbol=rfq.combo_symbol,
             leg_count=n_legs,
             cash_order_qty_usd=float(rfq.cash_order_qty_usd) if rfq.cash_order_qty_usd is not None else None,
-            quoted_legs_count=len(leg_mids),
+            quoted_legs_count=0,
             frechet_prob_lo=0.0,
             frechet_prob_hi=1.0,
-            independent_mid_product=0.0,
-            straight_leg_hedge_spread_sum=spread_sum,
-            combo_maker_fee_at_mid=0.0,
-            hedge_taker_fee_upfront_sum=taker_upfront_sum,
-            hedge_taker_fee_net_sum=taker_net_sum,
-            min_profitable_combo_ask_upfront=1.0,
-            min_profitable_combo_ask_net=1.0,
+            cheapest_single_leg_cover_usd=None,
+            cheapest_single_leg_id=None,
+            min_covered_combo_ask_usd=None,
+            combo_maker_fee_at_covered_ask=None,
+            quote_visibility=rfq.quote_visibility,
+            quotes_queried=rfq.quotes_queried,
             existing_quote_count=rfq.existing_quote_count,
             best_existing_quote=float(rfq.best_existing_quote) if rfq.best_existing_quote is not None else None,
-            is_unquoted_customer_flow=(rfq.existing_quote_count == 0),
         )
 
-    # Exact Fréchet-Hoeffding probability bounds for conjunction of n events (ZERO independence assumption!)
-    frechet_lo = max(0.0, sum(leg_probs_lo) - (n_legs - 1))
+    frechet_lo = max(0.0, sum(leg_probs_lo) - (n_legs - 1)) if len(leg_probs_lo) == n_legs else 0.0
     frechet_hi = min(leg_probs_hi)
-    indep_prod = math.prod(leg_mids)
 
-    mid_c = Fraction(min(0.9999, max(0.0001, indep_prod))).limit_denominator(10_000)
-    combo_maker_fee = float(pmus_fees.maker_fee(mid_c, is_combo=True))
-
-    # Minimum ask to cover worst-case upper bound OR midpoint + combo maker fee + straight-leg hedge fee
-    # (exact floor for quoting an unhedged combo sale against straight replication!)
-    min_ask_upfront = min(1.0, indep_prod + combo_maker_fee + 0.5 * spread_sum + taker_upfront_sum)
-    min_ask_net = min(1.0, indep_prod + combo_maker_fee + 0.5 * spread_sum + taker_net_sum)
+    # Exact minimum combo ask to break even against cheapest single-leg cover (accounting for 0.03 p(1-p) combo maker fee!)
+    min_cov_ask: float | None = None
+    combo_fee_cov: float | None = None
+    if cheapest_cover_cost is not None and cheapest_cover_cost < 1.0:
+        th = float(pmus_fees.combo_maker_coeff)
+        if th > 0.0:
+            b = 1.0 - th
+            disc = b * b + 4.0 * th * cheapest_cover_cost
+            p_root = (-b + math.sqrt(disc)) / (2.0 * th)
+        else:
+            p_root = cheapest_cover_cost
+        if 0.0 < p_root < 1.0:
+            min_cov_ask = round(p_root, 6)
+            combo_fee_cov = round(th * p_root * (1.0 - p_root), 6)
 
     # Check Pillar 6 exact 2-leg partition identity (C_1 = A & B, C_0 = A & ~B -> C_1 + C_0 = A across ALL [0, 1]!)
     cov_res: MultilinearCoverageResult | None = None
     floor_2leg: float | None = None
-    if n_legs == 2 and rfq.legs[0].market_id != rfq.legs[1].market_id:
+    if n_legs == 2 and len(leg_probs_hi) == 2 and rfq.legs[0].market_id != rfq.legs[1].market_id:
         b_sign = rfq.legs[1].side == "SIDE_BUY"
         c1 = ComboChildSpec(child_id=rfq.combo_symbol, literals={0: b_sign}, quantity=Fraction(1))
         c0 = ComboChildSpec(child_id=f"{rfq.combo_symbol}:complement", literals={0: not b_sign}, quantity=Fraction(1))
@@ -166,38 +171,35 @@ def analyze_live_rfq(
             parent_qty=Fraction(1),
             children=(c1, c0),
         )
-        # If we own parent leg 0 at ask m_A and sell C_1 at p_1 = min_ask_upfront, what is exact
-        # break-even completion price floor p_0 for C_0 (incorporating exact 0.03 p_0 (1 - p_0) combo maker fee)?
-        m_a = Fraction(leg_probs_hi[0]).limit_denominator(10_000)
-        p_1 = Fraction(min(0.99, min_ask_upfront)).limit_denominator(10_000)
-        rem_basis = max(Fraction(0), m_a - p_1 + pmus_fees.maker_fee(p_1, is_combo=True))
-        floor_2leg = float(
-            combo_completion_price_floor(
-                remaining_cost_basis=rem_basis,
-                target_profit=Fraction(0),
-                qty=Fraction(1),
-                combo_maker_fee_coeff=pmus_fees.combo_maker_coeff,
+        if min_cov_ask is not None:
+            m_a = Fraction(leg_probs_hi[0]).limit_denominator(10_000)
+            p_1 = Fraction(min(0.99, min_cov_ask)).limit_denominator(10_000)
+            rem_basis = max(Fraction(0), m_a - p_1 + pmus_fees.maker_fee(p_1, is_combo=True))
+            floor_2leg = float(
+                combo_completion_price_floor(
+                    remaining_cost_basis=rem_basis,
+                    target_profit=Fraction(0),
+                    qty=Fraction(1),
+                    combo_maker_fee_coeff=pmus_fees.combo_maker_coeff,
+                )
             )
-        )
 
     return LiveRFQAnalysis(
         rfq_id=rfq.rfq_id,
         combo_symbol=rfq.combo_symbol,
         leg_count=n_legs,
         cash_order_qty_usd=float(rfq.cash_order_qty_usd) if rfq.cash_order_qty_usd is not None else None,
-        quoted_legs_count=len(leg_mids),
+        quoted_legs_count=len(leg_probs_hi),
         frechet_prob_lo=round(frechet_lo, 6),
         frechet_prob_hi=round(frechet_hi, 6),
-        independent_mid_product=round(indep_prod, 6),
-        straight_leg_hedge_spread_sum=round(spread_sum, 6),
-        combo_maker_fee_at_mid=round(combo_maker_fee, 6),
-        hedge_taker_fee_upfront_sum=round(taker_upfront_sum, 6),
-        hedge_taker_fee_net_sum=round(taker_net_sum, 6),
-        min_profitable_combo_ask_upfront=round(min_ask_upfront, 6),
-        min_profitable_combo_ask_net=round(min_ask_net, 6),
+        cheapest_single_leg_cover_usd=round(cheapest_cover_cost, 6) if cheapest_cover_cost is not None else None,
+        cheapest_single_leg_id=cheapest_cover_leg,
+        min_covered_combo_ask_usd=min_cov_ask,
+        combo_maker_fee_at_covered_ask=combo_fee_cov,
+        quote_visibility=rfq.quote_visibility,
+        quotes_queried=rfq.quotes_queried,
         existing_quote_count=rfq.existing_quote_count,
         best_existing_quote=float(rfq.best_existing_quote) if rfq.best_existing_quote is not None else None,
-        is_unquoted_customer_flow=(rfq.existing_quote_count == 0),
         exact_partition_coverage=cov_res,
         completion_price_floor_if_2leg=round(floor_2leg, 6) if floor_2leg is not None else None,
     )

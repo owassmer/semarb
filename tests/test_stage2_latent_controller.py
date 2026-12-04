@@ -103,6 +103,7 @@ def test_hypersimplex_ftap_arb_free_and_violated() -> None:
         category="sports",
         title="EPL Top 4 Qualification",
         markets=mkts_clean,
+        metadata={"cardinality_k": 4},
     )
     spec = infer_legal_cardinality_k(ev_clean)
     assert spec is not None
@@ -334,7 +335,7 @@ def _build_stage2_universe(*, rule_version: str = "v1") -> UniversalSnapshot:
             UniversalEvent(venue=VenueKind.PMUS, event_id="pres-fra-2027", category="politics", title="2027 French Presidential Election Winner", markets=(pm_fra,), is_novel_listing=True, rule_doc_deps=frozenset({doc_ewc.rule_dep_key})),
             UniversalEvent(venue=VenueKind.KALSHI, event_id="KXFRAPRES27", category="Elections", title="2027 French Presidential Election Winner", markets=(ka_fra,), rule_doc_deps=frozenset({doc_kalshi.rule_dep_key})),
             UniversalEvent(venue=VenueKind.KALSHI, event_id="KXINX-DEC", category="Financials", title="S&P 500 SPY Close", markets=(ka_spy,)),
-            UniversalEvent(venue=VenueKind.PMUS, event_id="lal-2027-top4", category="sports", title="La Liga Top 4", markets=top4_mkts, rule_doc_deps=frozenset({doc_ewc.rule_dep_key})),
+            UniversalEvent(venue=VenueKind.PMUS, event_id="lal-2027-top4", category="sports", title="La Liga Top 4", markets=top4_mkts, rule_doc_deps=frozenset({doc_ewc.rule_dep_key}), metadata={"cardinality_k": 4}),
             UniversalEvent(venue=VenueKind.PMUS, event_id="elonmusk-tsla-ceo", category="finance", title="Elon Musk Tesla CEO", markets=(pm_tsla,), is_novel_listing=True),
         ),
         rfqs=(rfq,),
@@ -367,16 +368,24 @@ def test_stage2_full_controller_discovery_clash_opra_voi_and_atms_invalidation()
     assert len(clash_pkt.ambiguity.explicit_laws) == 2
     assert len(clash_books) == 2
 
-    # Verify OPRA SPY digital-envelope violation detected and certified!
-    opra_decs = [d for d in s1.decisions if d.strategy_family == "opra_anchor"]
+    # Verify OPRA SPY digital-envelope violation detected STRICTLY as non-executable valuation signal!
+    opra_decs = [d for d in s1.decisions if d.strategy_family == "opra_valuation_signal"]
     assert len(opra_decs) == 1
-    assert opra_decs[0].action_kind == DecisionActionKind.ACT_STRUCTURAL_ARB
-    assert opra_decs[0].certified_net_surplus_after_rebate_usd > 0.0
+    assert opra_decs[0].action_kind == DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL
+    assert opra_decs[0].diagnostics["executable_hedge"] is False
+    assert opra_decs[0].upper_bound_surplus_usd > 0.0
+    assert opra_decs[0].legs == ()
 
-    # Verify k-of-n Top-4 hypersimplex arb detected & online encoder updated from exact certificates!
-    assert s1.hypersimplex_events_analyzed == 1
-    assert s1.hypersimplex_arb_hits == 1
-    assert s1.encoder_certificate_updates >= 1
+    # Verify k-of-n Top-4 variable-quantity L2 sub-basket LP detected & gated on tie-clause verification!
+    assert s1.subbasket_events_analyzed == 1
+    assert s1.subbasket_arb_hits == 1
+    # Zero self-grading encoder updates from heuristic divergence!
+    assert s1.encoder_certificate_updates == 0
+    sub_decs = [d for d in s1.decisions if d.strategy_family == "variable_qty_subbasket_lp"]
+    assert len(sub_decs) == 1
+    assert sub_decs[0].funded_policy is not None
+    assert sub_decs[0].certified_net_surplus_upfront_usd == pytest.approx(sub_decs[0].funded_policy.settlement_floor_usd, abs=1e-6)
+    assert all(leg.quantity > 0.0 for leg in sub_decs[0].legs)
 
     # Verify Pillar 6 Funded VoI_C <= I(S; Z) invariant across every decision!
     for d in s1.decisions:
@@ -386,21 +395,21 @@ def test_stage2_full_controller_discovery_clash_opra_voi_and_atms_invalidation()
     # Verify SEC EDGAR external signal matched the novel Tesla/Elon finance market!
     assert any(l.signal.source_family == "sec_edgar" and l.is_novel_listing_match for l in s1.discovery.external_signal_links)
 
-    # Verify Dinkelbach shared-BP passive quotes and live RFQ decisions emitted!
-    assert any(d.action_kind == DecisionActionKind.PASSIVE_SHARED_BP_QUOTE for d in s1.decisions)
-    assert any(d.strategy_family == "live_rfq" for d in s1.decisions)
+    # Verify Covered-Liability RFQ plan & price-driven disagreement queries evaluated!
+    assert len(s1.covered_rfq_plans) >= 1
+    assert any(d.strategy_family == "covered_liability_rfq" for d in s1.decisions)
 
     # Pass 2: Identical snapshot -> exact 3-axis ATMS cache hit!
     s2 = ctrl.run_cycle(snap_v1)
     assert s2.atms_cache_hits > s1.atms_cache_hits
-    assert any(d.from_atms_cache for d in s2.decisions if d.strategy_family == "hypersimplex_k_of_n")
+    assert any(d.from_atms_cache for d in s2.decisions if d.strategy_family == "variable_qty_subbasket_lp")
 
     # Pass 3: Rulebook PDF SHA-256 amended -> surgical ATMS invalidation triggers cleanly!
     snap_v2 = _build_stage2_universe(rule_version="v2")
     s3 = ctrl.run_cycle(snap_v2)
     assert s3.atms_cache_invalidations >= 1
     assert s3.discovery.atms_invalidated_entries >= 1
-    assert all(not d.from_atms_cache for d in s3.decisions if d.strategy_family == "hypersimplex_k_of_n")
+    assert all(not d.from_atms_cache for d in s3.decisions if d.strategy_family == "variable_qty_subbasket_lp")
 
 
 def test_stage2_live_microstructure_and_entity_regressions() -> None:
@@ -469,10 +478,51 @@ def test_stage2_live_microstructure_and_entity_regressions() -> None:
     )
     snap_dust = UniversalSnapshot(
         snapshot_id="reg_dust", captured_at_ms=1000,
-        events=(UniversalEvent(venue=VenueKind.PMUS, event_id="lal-dust-top4", category="sports", title="La Liga Top 4", markets=dust_mkts),),
+        events=(UniversalEvent(venue=VenueKind.PMUS, event_id="lal-dust-top4", category="sports", title="La Liga Top 4", markets=dust_mkts, metadata={"cardinality_k": 4}),),
     )
     res_dust = UniversalBothSidesController().run_cycle(snap_dust)
-    k_dec = next(d for d in res_dust.decisions if d.strategy_family == "hypersimplex_k_of_n")
+    k_dec = next(d for d in res_dust.decisions if d.strategy_family == "variable_qty_subbasket_lp")
     assert k_dec.action_kind == DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL
     assert k_dec.recommended_signal_query == "fetch_full_l2_depth:pmus:lal-dust-top4"
+
+    # 5. Ungrounded TSLA -> TIME Person of the Year collision MUST be rejected by OPRA financial gate!
+    poty_m = UniversalMarket(
+        venue=VenueKind.PMUS, market_id="cult-time-poty-elon", event_id="time-poty-2026",
+        category="culture", title="Will Elon Musk be TIME Person of the Year 2026?",
+        best_bid=Fraction("0.15"), best_ask=Fraction("0.18"), orderbook=_ladder("0.15", "0.18"),
+    )
+    surf_tsla = OPRACrossAssetSnapshot("TSLA", "2026-12-18", Fraction(350), Fraction(4, 100), 14, 50, Fraction(25), 55.0, (), 1000, "h_tsla")
+    snap_poty = UniversalSnapshot(
+        snapshot_id="reg_poty", captured_at_ms=1000,
+        events=(UniversalEvent(venue=VenueKind.PMUS, event_id="time-poty-2026", category="culture", title="TIME Person of the Year", markets=(poty_m,)),),
+        opra_surfaces={"TSLA": surf_tsla},
+    )
+    assert UniversalLatentWorldModel().discover_opra_links(snap_poty) == []
+
+    # 6. Heuristic self-grading encoder updates MUST raise ValueError; only formal_verifier / s1_rulebook / realized_settlement allowed!
+    wm = UniversalLatentWorldModel()
+    z_a = wm.encoder.encode_market(poty_m)
+    with pytest.raises(ValueError, match="Self-grading blocked"):
+        wm.encoder.update_from_certificate_feedback(z_a, z_a, is_verified_relation=True, certificate_source="heuristic_self_grade")
+    assert wm.encoder.updates_applied == 0
+    wm.encoder.update_from_certificate_feedback(z_a, z_a, is_verified_relation=True, certificate_source="formal_verifier")
+    assert wm.encoder.updates_applied == 1
+
+    # 7. Category-agnostic `infer_legal_cardinality_k` unlocks k=1 Mutually Exclusive Politics elections (not just sports PDFs!)
+    from semarb.latent.cardinality_clash import infer_legal_cardinality_k
+
+    pol_me_mkts = tuple(
+        UniversalMarket(
+            venue=VenueKind.PMUS, market_id=f"fra-cand-{i}", event_id="pres-fra-me-2027",
+            category="politics", title=f"Candidate {i}", best_bid=Fraction("0.40"), best_ask=Fraction("0.42"),
+            orderbook=_ladder("0.40", "0.42"), fee_schedule=PMUS_EMPIRICAL_FEES,
+        )
+        for i in range(4)
+    )
+    ev_pol_me = UniversalEvent(
+        venue=VenueKind.PMUS, event_id="pres-fra-me-2027", category="politics",
+        title="2027 French Presidential Election", markets=pol_me_mkts, mutually_exclusive=True,
+    )
+    spec_pol = infer_legal_cardinality_k(ev_pol_me)
+    assert spec_pol is not None and spec_pol.cardinality_k == 1 and spec_pol.cardinality_source == "exchange_mutually_exclusive"
 

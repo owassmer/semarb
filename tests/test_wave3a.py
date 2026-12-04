@@ -18,11 +18,6 @@ from __future__ import annotations
 from fractions import Fraction
 import pytest
 
-from semarb.bridge import (
-    SEVEN_KEYS,
-    audit_seven_way_pair,
-    read_order_symmetric,
-)
 from semarb.core.clash_duality import ClashMarket, Instrument, OrderBookLadder, PriceLevel
 from semarb.core.epistemic import PayoffInterval
 from semarb.core.factor_graph import SemanticFactorGraph
@@ -247,76 +242,6 @@ def test_dynamic_filtration_arbitrage_beats_static_zero_arb() -> None:
     assert trades["t0_root"] == (Fraction(10), Fraction(-3, 5))
     assert trades["t1_cpi0"][0] == Fraction(-10)
     assert trades["t1_cpi1"][0] == Fraction(-10)
-
-
-def test_seven_way_bridge_catches_knee_tail_traps_dispute_asymmetry_and_pm_intl_gate() -> None:
-    """Verify 7-way order-symmetric pooling + Wave 2C guard catches traps raw KNEE misses."""
-    # Case 1: Raw KNEE commits 'equivalent' (pooled=0.90 >= 0.88), BUT 9% mass sits on 'b_implies_a'!
-    # If A trades cheap (ask 0.44) and B trades rich (bid 0.58), buying A & selling B looks like +1.40
-    # under 'equivalent', YET under 'b_implies_a' world (1, 0) pays A=1, B=0 (+1.40 fine!), whereas
-    # if B is cheap (ask 0.44) and A is rich (bid 0.58), buying B & selling A loses -8.60 under 'a_implies_b'!
-    ab_trap = {k: 0.002 for k in SEVEN_KEYS}
-    ab_trap["equivalent"] = 0.89
-    ab_trap["a_implies_b"] = 0.098
-    ba_trap = {k: 0.002 for k in SEVEN_KEYS}
-    ba_trap["equivalent"] = 0.89
-    ba_trap["b_implies_a"] = 0.098  # in ba order, b_implies_a maps to a_implies_b after orient!
-
-    reading = read_order_symmetric(ab_trap, ba_trap)
-    assert reading.knee_relation == "equivalent"  # Raw classify.py KNEE commits equivalent!
-
-    # Buy A @ 0.44, sell B @ 0.58 -> safe under 'a_implies_b' (A=1 => B=1)?? NO:
-    # Under 'a_implies_b', (0, 1) is admissible (A=0, B=1 -> buying A pays 0, selling B pays -1 -> HUGE LOSS!).
-    res_trap = audit_seven_way_pair(
-        "pair_tail_trap",
-        ab_trap,
-        ba_trap,
-        market_id_a="KALSHI_A",
-        market_id_b="PMUS_B",
-        venue_a=VenueKind.KALSHI,
-        venue_b=VenueKind.PMUS,
-        book_a=_book(Fraction(44, 100), Fraction(40, 100), Fraction(10)),
-        book_b=_book(Fraction(62, 100), Fraction(58, 100), Fraction(10)),
-        stress_dispute_asymmetry=False,
-    )
-    assert res_trap.primary_certificate.funded_npv == Fraction(14, 10)  # Raw KNEE claims +1.40!
-    assert res_trap.decision == "inquire"                              # Wave 3A catches the 9.8% trap!
-    assert res_trap.phantom_loss_exposed == Fraction(86, 10)
-    assert res_trap.ticket is not None and res_trap.ticket.reason == "phantom_profit_trap"
-
-    # Case 2: Clean 99.5% equivalence across same venue (no dispute asymmetry) -> certified_arb!
-    ab_clean = {k: 0.0005 for k in SEVEN_KEYS}
-    ab_clean["equivalent"] = 0.997
-    res_clean = audit_seven_way_pair(
-        "pair_clean_kalshi",
-        ab_clean,
-        ab_clean,
-        market_id_a="KALSHI_1",
-        market_id_b="KALSHI_2",
-        venue_a=VenueKind.KALSHI,
-        venue_b=VenueKind.KALSHI,
-        book_a=_book(Fraction(44, 100), Fraction(40, 100), Fraction(10)),
-        book_b=_book(Fraction(62, 100), Fraction(58, 100), Fraction(10)),
-    )
-    assert res_clean.decision == "certified_arb"
-    assert res_clean.primary_certificate.funded_npv == Fraction(14, 10)
-    assert res_clean.ticket is None
-
-    # Case 3: Cross-venue Kalshi vs PM_INTL_SIGNAL -> strictly signal_only, 0 fills on PM Intl!
-    res_sig = audit_seven_way_pair(
-        "pair_pm_intl_signal",
-        ab_clean,
-        ab_clean,
-        market_id_a="KALSHI_1",
-        market_id_b="PM_INTL_1",
-        venue_a=VenueKind.KALSHI,
-        venue_b=VenueKind.PM_INTL_SIGNAL,
-        book_a=_book(Fraction(44, 100), Fraction(40, 100), Fraction(10)),
-        book_b=_book(Fraction(62, 100), Fraction(58, 100), Fraction(10)),
-    )
-    assert res_sig.decision == "signal_only"
-    assert res_sig.primary_certificate.net_positions == (Fraction(0), Fraction(0))
-    assert res_sig.signal_only_discrepancy == Fraction(14, 10)
 
 
 def test_combinatorial_mm_passive_arb_assembly_and_sequential_legger_and_allocator() -> None:

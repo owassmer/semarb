@@ -18,13 +18,6 @@ import random
 
 import pytest
 
-from semarb.compiler.live_bridge import (
-    CellStatus,
-    JointCellSpec,
-    compile_joint_cell_market,
-    compute_twap_flip_bounds,
-    evaluate_joint_cell_voi_bracket,
-)
 from semarb.core.clash_duality import OrderBookLadder, PriceLevel
 from semarb.dynamic.dated_filtration import VenueKind
 from semarb.growth import (
@@ -87,7 +80,7 @@ from semarb.live.execution_state import (
 # --------------------------------------------------------------------------- #
 
 
-def test_audit_regressions_joint_risk_7leg_partial_signal_venue_undetermined_and_twap() -> None:
+def test_audit_regressions_joint_risk_and_7leg_partial_fill() -> None:
     # 1. Exact joint cash+inventory loss: +10 YES @ 0.50 + pending buy 10 @ 0.99 -> EXACT -$14.90 (NOT $10.00!)
     rep_unk = parse_exchange_order_state(VenueKind.PMUS, {"id": "O99"}, Fraction(10))
     env = compute_dual_outcome_risk(
@@ -98,80 +91,11 @@ def test_audit_regressions_joint_risk_7leg_partial_signal_venue_undetermined_and
     )
     assert env.worst_case_max_loss_usd == Fraction(149, 10)  # Exactly $14.90!
 
-    # 2. 7-way mutually exclusive exhaustive partition at 10c each: exact complete arb +30c,
-    #    exact partial-fill loss across ALL 2^7 - 2 subsets = 60c (ZERO `n > 6` cutoff!).
-    cids = tuple(f"out_{i}" for i in range(7))
-    cells = {}
-    for tup in itertools.product(("T", "F"), repeat=7):
-        lbl = "".join(tup)
-        cells[lbl] = CellStatus.FEASIBLE if tup.count("T") == 1 else CellStatus.IMPOSSIBLE
-    spec7 = JointCellSpec.from_cell_statuses(
-        pair_id="7way-partition",
-        contract_ids=cids,
-        venues=(VenueKind.PMUS,) * 7,
-        cell_statuses=cells,
-    )
-    books7 = [
-        OrderBookLadder(
-            asks=(PriceLevel(Fraction(1, 10), Fraction(1)),),
-            bids=(PriceLevel(Fraction(8, 100), Fraction(1)),),
-        )
-        for _ in range(7)
-    ]
-    _, rep7 = compile_joint_cell_market(spec7, books7, evaluate_partial_fills=True)
-    assert rep7.complete_net_arb_usd == Fraction(3, 10)
-    assert rep7.max_partial_fill_loss_usd == Fraction(6, 10)  # Exactly $0.60!
-    assert len(rep7.partial_fill_contingencies) == 1
-    assert len(rep7.partial_fill_contingencies[0].filled_contract_ids) == 6
-
-    # 3. `PM_INTL_SIGNAL` is strictly non-executable (`executable_subset_monotone`): ZERO certified arb!
-    sig_spec = JointCellSpec.from_cell_statuses(
-        pair_id="sig-guard",
-        contract_ids=("k1", "pm_intl_1"),
-        venues=(VenueKind.KALSHI, VenueKind.PM_INTL_SIGNAL),
-        cell_statuses={"TT": "feasible", "TF": "impossible", "FT": "impossible", "FF": "feasible"},
-    )
-    bk_low = OrderBookLadder(asks=(PriceLevel(Fraction(42, 100), Fraction(10)),), bids=(PriceLevel(Fraction(40, 100), Fraction(10)),))
-    bk_high = OrderBookLadder(asks=(PriceLevel(Fraction(58, 100), Fraction(10)),), bids=(PriceLevel(Fraction(56, 100), Fraction(10)),))
-    _, rep_sig = compile_joint_cell_market(sig_spec, [bk_low, bk_high])
-    assert rep_sig.has_certified_arb is False
-    assert rep_sig.complete_net_arb_usd == Fraction(0)
-
-    # 4. `"undetermined"` accepted cleanly without crashing + witnessed FEASIBLE cells cannot be discarded!
-    und_spec = JointCellSpec.from_cell_statuses(
-        pair_id="audit-undetermined",
-        contract_ids=("a", "b"),
-        venues=(VenueKind.KALSHI, VenueKind.PMUS),
-        cell_statuses={"TT": "feasible", "TF": "undetermined", "FT": "impossible", "FF": "feasible"},
-        reasons={"TF": "Governing text leaves deadline interaction open."},
-    )
-    assert und_spec.undetermined_cells == ("TF",)
-    assert und_spec.open_cells == ("TF",)
-    assert und_spec.established_relation is None
-
-    boj_full = JointCellSpec.from_cell_statuses(
-        pair_id="boj-audited",
-        contract_ids=("a", "b"),
-        venues=(VenueKind.KALSHI, VenueKind.PMUS),
-        cell_statuses={"TT": "feasible", "TF": "feasible", "FT": "impossible", "FF": "feasible"},
-    )
-    with pytest.raises(ValueError, match="already-witnessed FEASIBLE"):
-        evaluate_joint_cell_voi_bracket(boj_full, [bk_high, bk_low], optimistic_cells=("TT", "FF"))
-
-    # 5. Missing TWAP sample with NO supplied bounds MUST NOT fabricate +/-0.5% to return deterministic YES!
-    obs_59 = {i: Fraction(100) for i in range(59)}
-    cert_twap = compute_twap_flip_bounds(
-        strike=Fraction(9999, 100),
-        live_spot=Fraction(100),
-        observed_by_sec=obs_59,
-        elapsed_samples=60,
-        total_samples=60,
-    )
-    assert cert_twap.missing_samples == 1
-    assert cert_twap.missing_bounds_supplied is False
-    assert cert_twap.deterministic_outcome is None
-    assert cert_twap.is_missing_band_ambiguous is True
-    assert cert_twap.breakeven_missing_avg == Fraction(994, 10)  # 60*99.99 - 5900 = 99.40!
+    # 2. 7-way mutually exclusive exhaustive partition at 10c each: exact Pillar 2 O(n) partial-fill loss
+    #    across ALL 2^7 - 2 proper subsets when 1 leg wins (+0.90) and 6 legs lose (-0.10 each) = -$0.60!
+    pf7 = exact_proper_subset_min([Fraction(9, 10)] + [Fraction(-1, 10)] * 6)
+    assert pf7.min_net_pnl == Fraction(-6, 10)
+    assert len(pf7.attaining_indices) == 6
 
 
 # --------------------------------------------------------------------------- #

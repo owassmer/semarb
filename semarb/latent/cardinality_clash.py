@@ -49,7 +49,7 @@ from semarb.universe.models import UniversalEvent, UniversalMarket
 
 @dataclass(frozen=True, slots=True)
 class CardinalityEventSpec:
-    """Legal k-of-n cardinality specification for a multi-winner event."""
+    """Category-agnostic legal k-of-n cardinality specification for ANY multi-outcome event."""
 
     event_id: str
     venue: VenueKind
@@ -59,6 +59,7 @@ class CardinalityEventSpec:
     relation: str  # "exact" (sum == k) | "at_most" (sum <= k) | "at_least" (sum >= k)
     markets: tuple[UniversalMarket, ...]
     rule_doc_deps: frozenset[str] = frozenset()
+    cardinality_source: str = "structured_metadata"  # "exchange_mutually_exclusive" | "rulebook_structured" | "event_metadata"
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,48 +82,76 @@ class HypersimplexFTAPResult:
     sum_asks: float
 
 
-def infer_legal_cardinality_k(ev: UniversalEvent) -> CardinalityEventSpec | None:
-    """Extract verified k-of-n cardinality strictly from structured CFTC qualification/ranking events.
+def infer_legal_cardinality_k(
+    ev: UniversalEvent,
+    *,
+    rulebooks: Mapping[str, Any] = (),
+) -> CardinalityEventSpec | None:
+    """Extract category-agnostic k-of-n cardinality strictly from structured exchange/rulebook fields.
 
-    Returns `None` unless the event is an unambiguous multi-winner qualification/top-k contract
-    (`AQC.pdf` or `ARANKC.pdf` or explicit `Top K` / `Final` structural specification with `n > k >= 2`).
+    Works across ALL categories (Elections, Politics, Economics, Financials, Tech, Awards/Culture,
+    Climate, Crypto, Sports) with ZERO sports-only PDF whitelists and ZERO title regexes:
+    1. **Mutually Exclusive (`k = 1`):** Any multi-outcome event (`n >= 3`) with
+       `ev.mutually_exclusive=True` or `ev.collateral_return_type in {"PMUS_ME", "MECNET"}`
+       yields `k = 1` (`sum y_i <= 1` or `== 1`), unlocking variable-quantity L2 sub-basket
+       superhedging across EVERY election, award, tech/company, and macro bracket field!
+    2. **Multi-Winner (`k >= 2`):** Reads explicit structured `cardinality_k` / `max_winners` from
+       `ev.metadata` or parsed `RulebookDocument.structured_sections`.
     """
-    if len(ev.markets) < 3 or ev.mutually_exclusive:
-        return None
-    terms_files = {
-        str(m.contract_terms_url or "").rstrip("/").rsplit("/", 1)[-1]
-        for m in ev.markets
-        if m.contract_terms_url
-    }
-    is_qual_or_rank = bool(terms_files & {"AQC.pdf", "ARANKC.pdf"})
-    if not is_qual_or_rank and ev.venue == VenueKind.PMUS:
+    if len(ev.markets) < 3:
         return None
 
-    text = f"{ev.event_id} {ev.title}".lower()
     k: int | None = None
-    rel = "exact"
-    m_top = re.search(r"\btop[\s_-]?(\d{1,2})\b", text)
-    if m_top:
-        k = int(m_top.group(1))
-    elif "finalq" in text or "make the final" in text or "reach the final" in text:
-        k = 2
-    elif "semifinal" in text:
-        k = 4
-    elif "quarterfinal" in text:
-        k = 8
+    source = "structured_metadata"
 
-    if k is None or k < 2:
+    # 1) Explicit structured metadata on event (e.g., from exchange API or S1 rulebook compiler)
+    raw_k = ev.metadata.get("cardinality_k") if isinstance(ev.metadata, Mapping) else None
+    if raw_k is None and isinstance(ev.metadata, Mapping):
+        raw_k = ev.metadata.get("max_winners")
+    if raw_k is not None:
+        try:
+            k = int(raw_k)
+            source = "event_metadata"
+        except (TypeError, ValueError):
+            k = None
+
+    # 2) Structured rulebook sections (category-agnostic across all CFTC PDFs / Kalshi rules!)
+    if k is None and rulebooks:
+        for m in ev.markets:
+            doc = rulebooks.get(m.contract_terms_url)
+            if doc is None:
+                continue
+            secs = getattr(doc, "structured_sections", None)
+            if isinstance(secs, Mapping):
+                rk = secs.get("cardinality_k") or secs.get("max_winners")
+                if rk is not None:
+                    try:
+                        k = int(rk)
+                        source = "rulebook_structured"
+                        break
+                    except (TypeError, ValueError):
+                        pass
+
+    # 3) Structured Exchange Mutually Exclusive (`k = 1`) across ALL categories!
+    if k is None and (ev.mutually_exclusive or ev.collateral_return_type in ("PMUS_ME", "MECNET")):
+        k = 1
+        source = "exchange_mutually_exclusive"
+
+    if k is None or k < 1:
         return None
+
     quoted = tuple(
-        m for m in ev.markets if m.executable and m.orderbook is not None and (m.best_bid is not None or m.best_ask is not None)
+        m
+        for m in ev.markets
+        if m.executable and m.orderbook is not None and (m.best_bid is not None or m.best_ask is not None)
     )
     if len(quoted) <= k:
         return None
 
-    # If the listed markets may be a strict subset of the full field (truncated), sum_i x_i <= k is ALWAYS
-    # sound (even if an unlisted team finishes top-k!), while sum_i x_i == k requires exhaustive listing!
-    if len(quoted) < len(ev.markets):
-        rel = "at_most"
+    # If listed quoted markets are a strict subset of the full event field, `sum y_i <= k` is ALWAYS sound!
+    rel = "exact" if len(quoted) == len(ev.markets) else "at_most"
+    if isinstance(ev.metadata, Mapping) and ev.metadata.get("cardinality_relation") in ("exact", "at_most", "at_least"):
+        rel = str(ev.metadata["cardinality_relation"])
 
     return CardinalityEventSpec(
         event_id=ev.event_id,
@@ -133,6 +162,7 @@ def infer_legal_cardinality_k(ev: UniversalEvent) -> CardinalityEventSpec | None
         relation=rel,
         markets=quoted,
         rule_doc_deps=ev.rule_doc_deps,
+        cardinality_source=source,
     )
 
 

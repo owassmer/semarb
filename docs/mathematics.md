@@ -786,3 +786,37 @@ All Pillar 5 theorems are formally verified with zero `sorryAx` in
      \]
      with \(\operatorname{VoI}_{\mathcal{C}}(Z) = 0\) iff the prior log-optimal funded portfolio stays optimal under every positive-probability posterior. This pairs directly with `s1-lab/formal/lean/S1/ObservableInterface.lean` (`characteristicGraphColoringIff`, `klChainRiskDecomposition`), `CredalPrices.lean` (`priceLaws`), `CredalComposition.lean` (non-convex credal families `Θ`), `Settlement.lean` (`pricingDistinguishesSameTag`), and `WorkspaceDynamics.lean` (3-axis ATMS provenance `(obsDeps, ruleDeps, hypDeps)`).
 
+---
+
+## Pillar 7 — Subset Coverable-Liability RFQ Pricing, Variable-Quantity Top-$k$ / CVaR L2 Sub-Basket Superhedging, and Single-Policy Reconstruction
+
+**Lean 4 module:** `lean/SemArb/CoverableSubBasketPolicy.lean` (13 exported theorems, zero `sorryAx`, zero warnings, audited strictly on `[propext, Classical.choice, Quot.sound]`).  
+**Python & Stage 3 realization:** `semarb/growth/coverable_policy.py`, `semarb/latent/controller.py`, and `semarb/live/universal_executor.py`.
+
+### Verified theorems & structural exploits
+
+- **General Subset Coverable-Liability & Nonnegative Residual (`subset_coverable_liability_bound`, `single_leg_covers_combo_nonneg_residual`, `covered_rfq_first_sale_floor`, `residual_secondary_monetization_adds_surplus`):**
+  1. For any combo contract over constituent legs \(I\) with fractional settlement values \(X_i \in [0, 1]\) and any subset \(S \subseteq I\) (including any single leg \(S = \{i\}\) or owned sub-combo),
+     \[
+     C = \prod_{i \in I} X_i \;\le\; \prod_{i \in S} X_i = X_S \quad\Longrightarrow\quad X_S - C \ge 0
+     \]
+     across the entire continuum cube \([0, 1]^I\) with zero correlation assumptions.
+  2. Selling \(Q\) combos at ask \(p_c\) covered by pre-existing owned inventory \(X_S\) at cost \(c_S\) guarantees an unconditional first-sale settlement floor \(Q(p_c - c_S - f_c)\) plus nonnegative residual \(Q(X_S - C) \ge 0\) (whose secondary monetization adds strictly non-negative incremental surplus). Enforced in Stage 3 under CFTC PMUS Rule 5.3(n)(ii)–(viii) (`Rule53nComplianceGuard`).
+
+- **Exact Variable-Quantity Top-$k$ / CVaR L2 Sub-Basket Superhedging LP Duality (`topk_cvar_weak_duality`, `topk_cvar_strong_duality_exact`, `subbasket_roc_dominates_equal_size_witness`):**
+  1. Over the fractional \(k\)-of-\(n\) settlement polytope \(\Omega_k = \{y \in [0, 1]^n : \sum_{i=1}^n y_i \le k\}\), the maximum settlement liability of any nonnegative short-quantity vector \(q \in \mathbb{R}_{\ge 0}^n\) equals the exact polynomial-size CVaR / top-\(k\) dual LP:
+     \[
+     \max_{y \in [0,1]^n,\;\sum_i y_i \le k} \sum_{i=1}^n q_i y_i \;=\; \min_{t \ge 0,\; u_i \ge 0,\; q_i \le t + u_i} \left(k t + \sum_{i=1}^n u_i\right).
+     \]
+  2. Consequently, walking multi-tier fractional L2 bid ladders at each market's true `min_trade_qty` (`0.01` via PMUS `/v2/orders`) solves \(\max_{q \ge 0} \sum_i B_i(q_i) - \max_{y \in \Omega_k} \sum_i q_i y_i\) as a single polynomial-size LP—automatically finding smaller sub-baskets with strictly higher return on scarce capital (witnessed by `subbasket_roc_dominates_equal_size_witness`: `7`-leg `13.2%` ROC vs `20`-leg `4.8%` ROC).
+
+- **Single-Policy Reconstruction, Price-Driven Break-Even Disagreement & Lot-State Continuation (`linear_vs_log_growth_policy_mismatch_witness`, `single_policy_floor_le_expected_pnl`, `single_policy_log_growth_le_log_expected_wealth`, `price_driven_breakeven_disagreement_iff`, `rulebook_dominance_guarantees_floor`, `lot_continuation_value_dominates_hold`):**
+  1. *Policy-mismatch impossibility & invariants:* Proves linear-EV maximization (`f = 1`) strictly diverges from log-growth maximization (`f = 1/2`), making attaching one solver's expected profit to another solver's orders a mathematical error; enforces `settlement_floor(q) <= E_P[PnL(q)]` and `E_P[log(W_0 + PnL(q))] <= log(W_0 + E_P[PnL(q)])` strictly on one concrete reconstructed policy `q` (`FundedPolicy`).
+  2. *Price-driven break-even disagreement:* For a cross-contract spread earning net entry credit \(d\) with payoff \(\Pi = d + Y_b - Y_s\),
+     \[
+     \mathbb{E}_p[d + Y_b - Y_s] > 0 \;\Longleftrightarrow\; \mathbb{E}_p[(Y_s - Y_b)_+] - \mathbb{E}_p[(Y_b - Y_s)_+] < d,
+     \]
+     and whenever governing rules establish \(Y_s \le Y_b\) across \(\Omega\), \(d\) is an unconditional settlement floor.
+  3. *Lot-state continuation dominance:* Evaluating the full continuation set \(A \ni a_{\text{hold}}\) (`hold`, `passive_exit`, `cross_exit`, `cover_customer_rfq`) on every carried inventory lot dominates passive hold-to-settlement.
+
+

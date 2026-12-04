@@ -222,6 +222,7 @@ class UniversalMarket:
     external_obs_deps: frozenset[str] = frozenset()
     numeric_threshold: Fraction | None = None
     threshold_direction: str = ""  # "above" | "below" | "range" | ""
+    min_trade_qty: Fraction = Fraction(1, 100)
     combo_enabled_flag: bool = False
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
@@ -276,7 +277,12 @@ class LiveRFQLeg:
 
 @dataclass(frozen=True, slots=True)
 class LiveRFQObservation:
-    """Live customer RFQ streaming from `GET /v1/rfqs` with straight-leg books attached."""
+    """Live customer RFQ streaming from `GET /v1/rfqs` with straight-leg books attached.
+
+    NOTE (PMUS Rule 5.3(n)(ii)): Competing quotes on an RFQ are strictly private to the
+    Requester and the Exchange. `existing_quote_count` reflects ONLY quotes visible to the
+    authenticated participant (`quotes_queried=True`), NEVER competing market-maker quotes!
+    """
 
     rfq_id: str
     combo_symbol: str
@@ -288,6 +294,21 @@ class LiveRFQObservation:
     best_existing_quote: Fraction | None
     created_at_ms: int
     observed_at_ms: int
+    order_qty_contracts: Fraction | None = None
+    quotes_queried: bool = False
+    quote_visibility: str = "private_to_requester"
+
+
+@dataclass(frozen=True, slots=True)
+class PublicRFQTradePrint:
+    """Anonymous public RFQ-originated fill from `GET /v1/rfqs/trades` (empirical demand evidence)."""
+
+    trade_id: str
+    combo_symbol: str
+    price: Fraction
+    qty_decimal: Fraction
+    aggressor_side: str
+    executed_at_ms: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -298,6 +319,7 @@ class UniversalSnapshot:
     captured_at_ms: int
     events: tuple[UniversalEvent, ...]
     rfqs: tuple[LiveRFQObservation, ...] = ()
+    rfq_trades: tuple[PublicRFQTradePrint, ...] = ()
     rulebooks: Mapping[str, RulebookDocument] = field(default_factory=dict)
     external_signals: tuple[ExternalSignalRecord, ...] = ()
     opra_surfaces: Mapping[str, OPRACrossAssetSnapshot] = field(default_factory=dict)

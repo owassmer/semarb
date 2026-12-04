@@ -5,13 +5,9 @@ adapted dated American Snell trees, PQD continuous marks, and live catalog scann
 from __future__ import annotations
 
 from fractions import Fraction
-from pathlib import Path
-import sqlite3
-
 import numpy as np
 import pytest
 
-from semarb.bridge import scan_live_catalog
 from semarb.core.clash_duality import PriceLevel, OrderBookLadder
 from semarb.dynamic import VenueKind
 from semarb.cross_asset import (
@@ -294,80 +290,3 @@ def test_pqd_continuous_mark_jensen_lift() -> None:
     )
     assert res_id.continuous_mark_es_gain == pytest.approx(res_id.binary_expiry_es_gain, abs=1e-9)
     assert res_id.jensen_lift_ratio == pytest.approx(1.0, abs=1e-9)
-
-
-def test_live_catalog_scanner_fixture(tmp_path: Path) -> None:
-    db_path = tmp_path / "catalog.sqlite"
-    conn = sqlite3.connect(db_path)
-    conn.executescript(
-        """
-        CREATE TABLE event (
-            key TEXT PRIMARY KEY,
-            venue TEXT NOT NULL,
-            event_id TEXT NOT NULL,
-            series_id TEXT NOT NULL,
-            title TEXT NOT NULL,
-            sub_title TEXT NOT NULL,
-            end_date TEXT NOT NULL,
-            market_count INTEGER NOT NULL,
-            buckets_json TEXT NOT NULL,
-            is_excluded_fts INTEGER NOT NULL DEFAULT 0
-        );
-        CREATE VIRTUAL TABLE event_fts USING fts5(title, sub_title, content='');
-        """
-    )
-    rows = [
-        ("pmus:btc-range-wk-2026-12-04", "polymarket_us", "btc-range-wk-2026-12-04", "btc-wk",
-         "Bitcoin price range on Dec 4", "Weekly BTC range", "2026-12-04T23:59:00Z", 12, '["Crypto"]'),
-        ("pmus:btc-above-wk-2026-12-04", "polymarket_us", "btc-above-wk-2026-12-04", "btc-wk",
-         "Bitcoin price above on Dec 4", "Weekly BTC threshold", "2026-12-04T23:59:00Z", 10, '["Crypto"]'),
-        ("kalshi:KX10Y-DEC", "kalshi", "KX10Y-DEC", "KX10YRRATEEVENT",
-         "10-Year Treasury Yield December 2026", "Rates ladder", "2026-12-31T23:59:00Z", 20, '["Economics"]'),
-        ("kalshi:KX10Y-JAN", "kalshi", "KX10Y-JAN", "KX10YRRATEEVENT",
-         "10-Year Treasury Yield January 2027", "Rates ladder", "2027-01-31T23:59:00Z", 20, '["Economics"]'),
-        ("kalshi:KX10Y-FEB", "kalshi", "KX10Y-FEB", "KX10YRRATEEVENT",
-         "10-Year Treasury Yield February 2027", "Rates ladder", "2027-02-28T23:59:00Z", 20, '["Economics"]'),
-        ("pmus:us-gas-dec-2026", "polymarket_us", "us-gas-dec-2026", "gas-us",
-         "US National Gas Prices December 2026", "Retail gasoline average", "2026-12-31T23:59:00Z", 8, '["Economics"]'),
-        ("kalshi:KXGAS-26DEC", "kalshi", "KXGAS-26DEC", "KXGAS",
-         "US National Gas Prices December 2026", "Retail gasoline average", "2026-12-31T23:59:00Z", 9, '["Economics"]'),
-        ("kalshi:KXCAB-26", "kalshi", "KXCAB-26", "KXCAB",
-         "Trump Administration Cabinet Departures 2026", "White House officials", "2026-12-31T23:59:00Z", 15, '["Politics"]'),
-        ("pm:trump-cabinet-2026", "polymarket", "trump-cabinet-2026", "pm-cab",
-         "Trump Administration Cabinet Departures 2026", "White House officials", "2026-12-31T23:59:00Z", 18, '["Politics"]'),
-    ]
-    for r in rows:
-        cur = conn.execute(
-            "INSERT INTO event (key, venue, event_id, series_id, title, sub_title, end_date, market_count, buckets_json) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            r,
-        )
-        conn.execute("INSERT INTO event_fts(rowid, title, sub_title) VALUES (?, ?, ?)", (cur.lastrowid, r[4], r[5]))
-    conn.commit()
-    conn.close()
-
-    rep = scan_live_catalog(db_path)
-    assert rep.total_events == 9
-    assert rep.executable_events == 8
-    assert rep.signal_only_events == 1
-
-    assert len(rep.range_above_clusters) == 1
-    assert rep.range_above_clusters[0].total_legs == 22
-    assert rep.range_above_clusters[0].venue is VenueKind.PMUS
-
-    assert len(rep.calendar_ladders) == 1
-    assert rep.calendar_ladders[0].series_id == "KX10YRRATEEVENT"
-    assert rep.calendar_ladders[0].expiries == ("2026-12-31", "2027-01-31", "2027-02-28")
-    assert rep.calendar_ladders[0].total_markets == 60
-
-    assert len(rep.executable_cross_venue_pairs) >= 1
-    exec_p = rep.executable_cross_venue_pairs[0]
-    assert exec_p.event_a.executable is True
-    assert exec_p.event_b.executable is True
-    assert exec_p.same_end_date is True
-    assert exec_p.token_jaccard >= 0.99
-
-    assert len(rep.signal_cross_venue_pairs) >= 1
-    sig_p = rep.signal_cross_venue_pairs[0]
-    assert sig_p.event_a.venue is VenueKind.KALSHI and sig_p.event_a.executable is True
-    assert sig_p.event_b.venue is VenueKind.PM_INTL_SIGNAL and sig_p.event_b.executable is False

@@ -125,12 +125,17 @@ class UniversalShadowTapeStore:
                 combo_symbol TEXT NOT NULL,
                 leg_count INTEGER NOT NULL,
                 cash_order_qty REAL,
+                order_qty_contracts REAL,
                 existing_quotes INTEGER NOT NULL,
                 frechet_lo REAL,
                 frechet_hi REAL,
                 indep_mid REAL,
                 min_ask_upfront REAL,
                 min_ask_net REAL,
+                cheapest_single_leg_cover_usd REAL,
+                min_covered_combo_ask_usd REAL,
+                combo_maker_fee_usd REAL,
+                quote_visibility TEXT,
                 is_unquoted INTEGER NOT NULL,
                 legs_json TEXT NOT NULL
             );
@@ -169,6 +174,17 @@ class UniversalShadowTapeStore:
             );
             """
         )
+        self.conn.commit()
+        existing_cols = {row[1] for row in self.conn.execute("PRAGMA table_info(rfqs)").fetchall()}
+        for col_name, col_type in (
+            ("order_qty_contracts", "REAL"),
+            ("cheapest_single_leg_cover_usd", "REAL"),
+            ("min_covered_combo_ask_usd", "REAL"),
+            ("combo_maker_fee_usd", "REAL"),
+            ("quote_visibility", "TEXT"),
+        ):
+            if col_name not in existing_cols:
+                self.conn.execute(f"ALTER TABLE rfqs ADD COLUMN {col_name} {col_type}")
         self.conn.commit()
 
     def record_snapshot(
@@ -246,8 +262,11 @@ class UniversalShadowTapeStore:
         cur.executemany(
             """
             INSERT INTO rfqs
-            (snapshot_id, rfq_id, combo_symbol, leg_count, cash_order_qty, existing_quotes, frechet_lo, frechet_hi, indep_mid, min_ask_upfront, min_ask_net, is_unquoted, legs_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (snapshot_id, rfq_id, combo_symbol, leg_count, cash_order_qty, order_qty_contracts, existing_quotes,
+             frechet_lo, frechet_hi, indep_mid, min_ask_upfront, min_ask_net,
+             cheapest_single_leg_cover_usd, min_covered_combo_ask_usd, combo_maker_fee_usd, quote_visibility,
+             is_unquoted, legs_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
@@ -256,13 +275,15 @@ class UniversalShadowTapeStore:
                     r.combo_symbol,
                     len(r.legs),
                     float(r.cash_order_qty_usd) if r.cash_order_qty_usd is not None else None,
+                    float(r.order_qty_contracts) if r.order_qty_contracts is not None else None,
                     r.existing_quote_count,
                     rfq_by_id[r.rfq_id].frechet_prob_lo if r.rfq_id in rfq_by_id else None,
                     rfq_by_id[r.rfq_id].frechet_prob_hi if r.rfq_id in rfq_by_id else None,
-                    rfq_by_id[r.rfq_id].independent_mid_product if r.rfq_id in rfq_by_id else None,
-                    rfq_by_id[r.rfq_id].min_profitable_combo_ask_upfront if r.rfq_id in rfq_by_id else None,
-                    rfq_by_id[r.rfq_id].min_profitable_combo_ask_net if r.rfq_id in rfq_by_id else None,
-                    int(r.existing_quote_count == 0),
+                    rfq_by_id[r.rfq_id].cheapest_single_leg_cover_usd if r.rfq_id in rfq_by_id else None,
+                    rfq_by_id[r.rfq_id].min_covered_combo_ask_usd if r.rfq_id in rfq_by_id else None,
+                    rfq_by_id[r.rfq_id].combo_maker_fee_at_covered_ask if r.rfq_id in rfq_by_id else None,
+                    r.quote_visibility,
+                    int(r.quotes_queried and r.existing_quote_count == 0),
                     json.dumps([{"symbol": l.market_id, "side": l.side} for l in r.legs]),
                 )
                 for r in snapshot.rfqs
@@ -340,6 +361,17 @@ class UniversalShadowTapeStore:
             ],
         )
         self.conn.commit()
+        existing_cols = {row[1] for row in self.conn.execute("PRAGMA table_info(rfqs)").fetchall()}
+        for col_name, col_type in (
+            ("order_qty_contracts", "REAL"),
+            ("cheapest_single_leg_cover_usd", "REAL"),
+            ("min_covered_combo_ask_usd", "REAL"),
+            ("combo_maker_fee_usd", "REAL"),
+            ("quote_visibility", "TEXT"),
+        ):
+            if col_name not in existing_cols:
+                self.conn.execute(f"ALTER TABLE rfqs ADD COLUMN {col_name} {col_type}")
+        self.conn.commit()
 
 
 # --------------------------------------------------------------------------- #
@@ -382,17 +414,19 @@ class UniversalShadowReport:
     genuine_structural_arb_clusters_count: int
     spurious_ev_violations_count: int
     cluster_samples: tuple[ClusterAuditRow, ...]
-    # Shared-BP Dinkelbach passive quoting multiplier across ALL categories
+    # Shared-BP Dinkelbach passive quoting multiplier across ALL categories (explicitly labeled uncalibrated prior!)
     passive_candidates_count: int
     passive_candidates_by_category: Mapping[str, int]
     dinkelbach_selected_count: int
     dinkelbach_optimal_rho: float
     dinkelbach_single_best_rho: float
     dinkelbach_breadth_multiplier: float
-    # Live RFQ & Cross-Category Combo analysis
+    dinkelbach_prior_uncalibrated: bool
+    # Live RFQ & Cross-Category Combo analysis (Rule 5.3(n)(ii): competing quotes are private!)
     total_rfqs_observed: int
     small_rfqs_analyzed: int
-    unquoted_rfqs_count: int
+    private_quote_rfqs_count: int
+    public_rfq_trades_observed: int
     partition_verified_2leg_count: int
     rfq_samples: tuple[Mapping[str, Any], ...]
     # Dual-regime Pillar 6 Finite Capacity audit
@@ -408,11 +442,12 @@ class UniversalShadowReport:
 def evaluate_universal_snapshot(
     snapshot: UniversalSnapshot,
     *,
-    pmus_budget_usd: float = 134.0,
+    pmus_budget_usd: float = 155.45,
     kalshi_budget_usd: float = 22.69,
     max_clusters_to_solve: int = 30,
     pmus_fees: VenueFeeSchedule = PMUS_EMPIRICAL_FEES,
     kalshi_fees: VenueFeeSchedule = KALSHI_EMPIRICAL_FEES,
+    empirical_opportunity_rates: Sequence[OpportunityRate] | None = None,
 ) -> tuple[UniversalShadowReport, list[LiveRFQAnalysis]]:
     """Run the full Stage 1 zero-proxy Pillar 1–6 read-only evaluation on a `UniversalSnapshot`."""
     compiler = UniversalSeamCompiler(pmus_fees=pmus_fees, kalshi_fees=kalshi_fees)
@@ -488,43 +523,22 @@ def evaluate_universal_snapshot(
             )
         )
 
-    # Shared-BP Passive Maker Breadth Multiplier across ALL categories (Pillar 5 Dinkelbach!)
-    # Select executable, two-sided markets with reasonable spread (1c..8c) where passive 0%-maker quoting
-    # earns half-spread capture net of adverse selection (`net_edge_frac = 0.25 * spread`, conservative!)
-    passive_opps: list[OpportunityRate] = []
+    # Shared-BP Passive Maker Breadth Audit across ALL categories (ZERO invented 0.25*sp / 0.02/sp / 0.25d constants!):
+    # Count raw two-sided executable candidates honestly; compute Pillar 5 Dinkelbach ONLY when
+    # empirically calibrated `empirical_opportunity_rates` are supplied!
     passive_by_cat: Counter[str] = Counter()
-    now_ms = snapshot.captured_at_ms
+    passive_candidate_count = 0
     for m in snapshot.all_markets:
         if not m.executable or m.best_bid is None or m.best_ask is None or m.spread is None:
             continue
         sp = float(m.spread)
         mid = float(m.midpoint or Fraction(1, 2))
-        if not (0.01 <= sp <= 0.08 and 0.05 <= mid <= 0.95):
+        if not (0.01 <= sp <= 0.15 and 0.05 <= mid <= 0.95):
             continue
-        # Only PMUS markets share resting BP across instruments; Kalshi earns 0% maker + 3.5% carry.
-        # Model conservative net log-gain per cycle after 75% adverse-selection haircut: g = log(1 + 0.25 * spread)
-        net_ret = 0.25 * sp
-        g_j = math.log1p(net_ret)
-        # Estimate fill intensity alpha_j (fills/day) inversely with spread width; occupation tau_j (days)
-        # capped at [0.05, 3.0] days via passive exit / mean-reversion turnover (NOT holding to 2027 expiry!).
-        alpha_j = max(0.05, min(2.0, 0.02 / sp))
-        tau_j = 0.25 if m.venue == VenueKind.PMUS else 0.50
-        passive_opps.append(
-            OpportunityRate(
-                opportunity_id=f"{m.venue.value}:{m.market_id}",
-                alpha=Fraction(alpha_j).limit_denominator(10_000),
-                log_gain=Fraction(g_j).limit_denominator(1_000_000),
-                occupation_time=Fraction(tau_j).limit_denominator(10_000),
-            )
-        )
+        passive_candidate_count += 1
         passive_by_cat[f"{m.venue.value}:{m.category}"] += 1
 
-    # Cap at top 150 highest g_j / tau_j opportunities across all categories for fast exact Dinkelbach solve
-    passive_opps.sort(
-        key=lambda o: float(o.log_gain) / max(1e-9, float(o.occupation_time)),
-        reverse=True,
-    )
-    dink_pool = passive_opps[:150]
+    dink_pool = list(empirical_opportunity_rates or ())[:150]
     if dink_pool:
         dink_res = solve_dinkelbach_optimal_quote_set(dink_pool)
         opt_rho = float(dink_res.optimal_growth_rate)
@@ -534,16 +548,18 @@ def evaluate_universal_snapshot(
         )
         mult = opt_rho / best_single if best_single > 1e-12 else 1.0
         sel_cnt = len(dink_res.selected_ids)
+        dink_uncal = False
     else:
         opt_rho, best_single, mult, sel_cnt = 0.0, 0.0, 1.0, 0
+        dink_uncal = True
 
-    # Live RFQ & Native Combo analysis
+    # Live RFQ & Native Combo analysis (ALL leg counts; Rule 5.3(n)(ii) honest quote visibility!)
     rfq_analyses: list[LiveRFQAnalysis] = []
     for r in snapshot.rfqs:
         a = analyze_live_rfq(r, pmus_fees=pmus_fees)
         if a is not None:
             rfq_analyses.append(a)
-    unquoted_cnt = sum(1 for a in rfq_analyses if a.is_unquoted_customer_flow)
+    priv_cnt = sum(1 for a in rfq_analyses if a.quote_visibility == "private_to_requester")
     part_ok_cnt = sum(1 for a in rfq_analyses if a.exact_partition_coverage and a.exact_partition_coverage.covered_on_entire_cube)
 
     # Dual-Regime Pillar 6 Finite-Capacity Audit:
@@ -599,14 +615,14 @@ def evaluate_universal_snapshot(
             "quoted_legs": a.quoted_legs_count,
             "cash_qty_usd": a.cash_order_qty_usd,
             "frechet_interval": [a.frechet_prob_lo, a.frechet_prob_hi],
-            "indep_mid": a.independent_mid_product,
-            "min_ask_upfront": a.min_profitable_combo_ask_upfront,
-            "min_ask_net": a.min_profitable_combo_ask_net,
-            "existing_quotes": a.existing_quote_count,
+            "cheapest_single_leg_cover_usd": a.cheapest_single_leg_cover_usd,
+            "cheapest_single_leg_id": a.cheapest_single_leg_id,
+            "min_covered_combo_ask_usd": a.min_covered_combo_ask_usd,
+            "quote_visibility": a.quote_visibility,
             "partition_2leg_ok": bool(a.exact_partition_coverage and a.exact_partition_coverage.covered_on_entire_cube),
         }
         for a in rfq_analyses
-        if a.quoted_legs_count == a.leg_count
+        if a.quoted_legs_count >= 1
     )[:10]
 
     report = UniversalShadowReport(
@@ -627,15 +643,17 @@ def evaluate_universal_snapshot(
         genuine_structural_arb_clusters_count=genuine_arb_eval,
         spurious_ev_violations_count=spurious_violations,
         cluster_samples=tuple(audit_rows[:15]),
-        passive_candidates_count=len(passive_opps),
+        passive_candidates_count=passive_candidate_count,
         passive_candidates_by_category=dict(passive_by_cat),
         dinkelbach_selected_count=sel_cnt,
         dinkelbach_optimal_rho=round(opt_rho, 6),
         dinkelbach_single_best_rho=round(best_single, 6),
         dinkelbach_breadth_multiplier=round(mult, 4),
+        dinkelbach_prior_uncalibrated=dink_uncal,
         total_rfqs_observed=len(snapshot.rfqs),
         small_rfqs_analyzed=len(rfq_analyses),
-        unquoted_rfqs_count=unquoted_cnt,
+        private_quote_rfqs_count=priv_cnt,
+        public_rfq_trades_observed=len(snapshot.rfq_trades),
         partition_verified_2leg_count=part_ok_cnt,
         rfq_samples=rfq_sample_dicts,
         pmus_collateral_return_enabled_live=bool(pmus_fees.collateral_return_enabled),

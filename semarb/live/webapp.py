@@ -19,10 +19,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from semarb.dynamic.dated_filtration import VenueKind
 from semarb.live.auth import ExecutionMode, load_credentials
-from semarb.live.executors import LIVE_ARM_TOKEN, LiveRiskController, UnifiedExecutionRouter
-from semarb.live.window_analyzer import synthesize_windows
+from semarb.live.universal_executor import LIVE_ARM_TOKEN, UniversalExecutionEngine
 
 
 def _read_json_safe(path: Path) -> dict[str, Any]:
@@ -65,11 +63,12 @@ def build_dashboard_payload(
     live_state = _read_json_safe(reports_dir / "live_trading_state.json")
     history = _read_jsonl_tail(data_dir / "equity_history.jsonl", limit=500)
     windows = _read_jsonl_tail(data_dir / "window_analyses.jsonl", limit=60)
-    synthesis = synthesize_windows(data_dir)
+    synthesis: dict[str, Any] = {}
     scorecard = _read_json_safe(reports_dir / "live_paper_scorecard.json")
+    universal_executor_state = _read_json_safe(data_dir / "universal_executor_state.json")
 
     age_seconds: float | None = None
-    upd = live_state.get("updated_at_utc")
+    upd = live_state.get("updated_at_utc") or universal_executor_state.get("updated_at_utc")
     if isinstance(upd, str) and upd:
         try:
             dt = datetime.fromisoformat(upd.replace("Z", "+00:00"))
@@ -86,20 +85,22 @@ def build_dashboard_payload(
         "window_analyses": windows,
         "window_synthesis": synthesis,
         "paper_scorecard": scorecard,
+        "universal_executor_state": universal_executor_state,
     }
 
 
 def execute_emergency_cancel_all() -> dict[str, Any]:
-    """Cancel all open resting orders across PMUS, Kalshi, and Coinbase."""
+    """Cancel all open resting orders across PMUS and Kalshi via UniversalExecutionEngine."""
     creds = load_credentials(execution_mode=ExecutionMode.LIVE_ARMED)
-    risk = LiveRiskController(
-        starting_equity_by_venue={VenueKind.PMUS: Fraction(1), VenueKind.KALSHI: Fraction(1), VenueKind.PERP: Fraction(1)}
+    engine = UniversalExecutionEngine(
+        creds=creds,
+        execution_mode=ExecutionMode.LIVE_ARMED,
+        arm_token=LIVE_ARM_TOKEN,
     )
-    router = UnifiedExecutionRouter(creds, risk, execution_mode=ExecutionMode.LIVE_ARMED, arm_token=LIVE_ARM_TOKEN)
     try:
-        return router.cancel_all_open_orders(dry_run=False)
+        return engine.cancel_all_open_orders(dry_run=False)
     finally:
-        router.close()
+        engine.close()
 
 
 DASHBOARD_HTML = r"""<!DOCTYPE html>
@@ -697,6 +698,26 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     </div>
   </section>
 
+  <!-- STAGE 3 UNIVERSAL EXECUTOR & CASH-RECONCILED SCOREBOARD -->
+  <section class="card" style="margin-bottom:16px">
+    <div class="card-title">
+      <span>Stage 3 Universal Executor · Rule 5.3(n) Guard &amp; Cash-Reconciled Scoreboard</span>
+      <span id="uex-mode" class="badge b-pmus">PAPER_ONLY</span>
+    </div>
+    <div id="uex-summary" style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:12px;font-family:var(--mono);font-size:12px">
+      <div class="venue-row"><div class="muted">Realized Net P&amp;L</div><div id="uex-realized" class="venue-bal">$0.00</div></div>
+      <div class="venue-row"><div class="muted">Open Locked Floor / BP</div><div id="uex-locked" class="venue-bal">$0.00 / $0.00</div></div>
+      <div class="venue-row"><div class="muted">Rebates · Cash Drift</div><div id="uex-recon" class="venue-bal">$0.00 · $0.00</div></div>
+      <div class="venue-row"><div class="muted">Rule 5.3(n) Active / Blocked</div><div id="uex-53n" class="venue-bal">0 / 0</div></div>
+    </div>
+    <div class="scroll-box" style="max-height:220px">
+      <table>
+        <thead><tr><th>Policy</th><th>Family</th><th>Status</th><th>Floor ($)</th><th>Fees ($)</th><th>BP ($)</th><th>Note</th></tr></thead>
+        <tbody id="tbl-uex"><tr><td colspan="7" class="empty-note">Waiting for data/universal_executor_state.json...</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
   <!-- EXECUTION AUDIT TAPE -->
   <section class="card">
     <div class="chart-header">
@@ -1055,6 +1076,34 @@ function renderWindows(payload) {
       </tr>
     `;
   }).join('');
+  renderUniversalExecutor(data.universal_executor_state || {});
+}
+
+function renderUniversalExecutor(u) {
+  if (!u || !u.scoreboard) return;
+  const sb = u.scoreboard || {};
+  const rec = u.reconciliation || {};
+  $('uex-mode').textContent = (u.is_live_armed ? 'LIVE_ARMED' : String(u.execution_mode || 'paper_only').toUpperCase());
+  $('uex-realized').textContent = fmtUsd(Number(sb.net_strategy_pnl_usd || 0)) + ` (${sb.completed_trades_count || 0} ok / ${sb.incomplete_trades_count || 0} inc)`;
+  $('uex-locked').textContent = `${fmtUsd(Number(sb.open_locked_floor_pnl_usd || 0))} / ${fmtUsd(Number(sb.open_locked_bp_usd || 0))}`;
+  $('uex-recon').textContent = `${fmtUsd(Number(sb.rebates_credited_usd || 0))} · drift ${fmtUsd(Number(rec.unattributed_cash_drift_usd || 0))}`;
+  $('uex-53n').textContent = `${u.active_rfq_quotes_count || 0} active / ${u.rule_5_3_n_blocked_violations || 0} blocked`;
+  const recs = (u.recent_receipts || []).slice().reverse();
+  if (!recs.length) {
+    $('tbl-uex').innerHTML = '<tr><td colspan="7" class="empty-note">No Stage 3 receipts yet (run python -m semarb.live.universal_executor --mode paper).</td></tr>';
+    return;
+  }
+  $('tbl-uex').innerHTML = recs.slice(0, 20).map(r => `
+    <tr>
+      <td>${esc(r.policy_id)}</td>
+      <td><span class="badge b-pillar">${esc(r.strategy_family)}</span></td>
+      <td>${esc(r.status)}</td>
+      <td>${fmtUsd(Number(r.expected_settlement_floor_usd || 0))}</td>
+      <td>${fmtUsd(Number(r.upfront_fees_usd || 0))}</td>
+      <td>${fmtUsd(Number(r.buying_power_used_usd || 0))}</td>
+      <td>${esc(r.block_reason || (r.dry_run ? 'paper_only' : 'live'))}</td>
+    </tr>
+  `).join('');
 }
 
 async function poll() {

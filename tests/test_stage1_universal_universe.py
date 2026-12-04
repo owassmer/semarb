@@ -367,20 +367,25 @@ def test_universal_seam_compiler_zero_fake_ev_and_detects_real_arb(tmp_path: Pat
     assert report.spurious_ev_violations_count == 0
     assert report.arb_free_clusters_count == 3
     assert report.genuine_structural_arb_clusters_count == 0
-    assert report.dinkelbach_breadth_multiplier > 1.0
+    # ZERO fabricated 12.72x multiplier when no empirical opportunity rates are supplied!
+    assert report.dinkelbach_prior_uncalibrated is True
+    assert report.dinkelbach_breadth_multiplier == 1.0
+    assert report.dinkelbach_selected_count == 0
     assert report.pmus_collateral_return_enabled_live is False
     assert report.counterfactual_collat_return_max_cash_usd >= report.live_regime_max_cash_usd
 
-    # Verify RFQ analysis (exact Fréchet bounds + Pillar 6 2-leg exact partition!)
+    # Verify RFQ analysis (exact Fréchet bounds + Pillar 6 2-leg exact partition + honest private visibility!)
     assert len(rfq_analyses) == 1
     ra = rfq_analyses[0]
-    assert ra.is_unquoted_customer_flow is True
+    assert ra.quote_visibility == "private_to_requester"
+    assert ra.cheapest_single_leg_cover_usd is not None and ra.cheapest_single_leg_cover_usd > 0.0
+    assert ra.min_covered_combo_ask_usd is not None and ra.min_covered_combo_ask_usd > ra.cheapest_single_leg_cover_usd
     assert ra.frechet_prob_lo == pytest.approx(0.0, abs=1e-6)
     assert ra.frechet_prob_hi == pytest.approx(0.40, abs=1e-6)
     assert ra.exact_partition_coverage is not None
     assert ra.exact_partition_coverage.covered_on_entire_cube is True
 
-    # Verify SQLite shadow tape persistence
+    # Verify SQLite shadow tape persistence (proper coverable-liability columns, legacy indep_mid left NULL!)
     db = tmp_path / "shadow.sqlite"
     store = UniversalShadowTapeStore(db)
     store.record_snapshot(snap_clean, rfq_analyses)
@@ -390,6 +395,11 @@ def test_universal_seam_compiler_zero_fake_ev_and_detects_real_arb(tmp_path: Pat
     assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 3
     assert conn.execute("SELECT COUNT(*) FROM markets").fetchone()[0] == 7
     assert conn.execute("SELECT COUNT(*) FROM rfqs").fetchone()[0] == 1
+    row_rfq = conn.execute(
+        "SELECT indep_mid, cheapest_single_leg_cover_usd, min_covered_combo_ask_usd, quote_visibility FROM rfqs"
+    ).fetchone()
+    assert row_rfq[0] is None  # Zero silent schema corruption of legacy columns!
+    assert row_rfq[1] > 0.0 and row_rfq[2] > row_rfq[1] and row_rfq[3] == "private_to_requester"
     assert conn.execute("SELECT COUNT(*) FROM rulebooks").fetchone()[0] == 1
     assert conn.execute("SELECT COUNT(*) FROM external_signals").fetchone()[0] == 1
     conn.close()

@@ -204,9 +204,9 @@ class LiveClarification:
 
 def pmus_fee_adjusted_ladder(
     raw_ladder: OrderBookLadder,
-    fee_coeff: Number = Fraction(0),
+    fee_coeff: Number = Fraction(695, 10_000),
 ) -> OrderBookLadder:
-    """Adjust PMUS YES order book by exact taker fee `theta * p * (1 - p)` per contract."""
+    """Adjust PMUS YES order book by exact upfront taker fee `0.0695 * p * (1 - p)` per contract."""
     theta = as_fraction(fee_coeff)
     if theta == 0:
         return raw_ladder

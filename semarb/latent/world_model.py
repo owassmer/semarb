@@ -207,8 +207,18 @@ class LatentEntityEncoder:
         z_b: np.ndarray,
         *,
         is_verified_relation: bool,
+        certificate_source: str = "formal_verifier",
     ) -> None:
-        """Online contrastive metric update driven strictly by exact formal verifier feedback."""
+        """Online contrastive metric update driven STRICTLY by independent verified certificates.
+
+        Rejects heuristic/self-grading supervision (`certificate_source` must be one of
+        `"formal_verifier"`, `"s1_rulebook"`, or `"realized_settlement"`).
+        """
+        allowed_sources = {"formal_verifier", "s1_rulebook", "realized_settlement"}
+        if certificate_source not in allowed_sources:
+            raise ValueError(
+                f"Self-grading blocked: certificate_source={certificate_source!r} not in {sorted(allowed_sources)}"
+            )
         prod = z_a * z_b
         sim = float(np.dot(z_a, z_b))
         target = 1.0 if is_verified_relation else 0.0
@@ -241,7 +251,11 @@ class CrossVenueClashCandidate:
 
 @dataclass(frozen=True, slots=True)
 class CrossAssetOPRALink:
-    """Link connecting a live US OPRA model-free digital surface to a prediction market."""
+    """Link connecting a live US OPRA model-free digital surface to a price-anchored prediction market.
+
+    `executable_hedge` is strictly `False` until a US options brokerage rail is wired; OPRA
+    surfaces serve strictly as valuation/pricing signals, NEVER as phantom funded hedge legs.
+    """
 
     link_id: str
     underlying: str
@@ -254,6 +268,7 @@ class CrossAssetOPRALink:
     opra_prob_above_hi: float | None
     market_mid: float | None
     envelope_violation_usd: float  # > 0 iff prediction market quote lies outside OPRA no-arb digital interval!
+    executable_hedge: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -532,14 +547,23 @@ class UniversalLatentWorldModel:
         *,
         max_links: int = 40,
     ) -> list[CrossAssetOPRALink]:
-        """Connect live US OPRA model-free digital surfaces to matching PMUS & Kalshi contracts."""
+        """Connect live US OPRA model-free digital surfaces strictly to financial/price-anchored markets.
+
+        Prevents surface token collisions (e.g. `TSLA` options linking to non-equity propositions
+        such as "TIME Person of the Year" or "Presidential Run") by requiring either a numeric
+        strike/threshold OR an explicit financial/macro/equity/crypto category!
+        """
         if not snapshot.opra_surfaces:
             return []
+        fin_cats = {"finance", "macro", "crypto", "financials", "economics", "companies"}
         links: list[CrossAssetOPRALink] = []
         for ev in snapshot.events:
+            ev_cat_l = ev.category.lower()
             ev_tokens = set(_tokenize_canonical(f"{ev.title} {ev.category}"))
             for m in ev.markets:
                 if not m.executable or (m.best_bid is None and m.best_ask is None):
+                    continue
+                if m.numeric_threshold is None and ev_cat_l not in fin_cats:
                     continue
                 m_tokens = ev_tokens | set(_tokenize_canonical(f"{m.title} {m.subtitle} {m.subcategory}"))
                 sub_up = str(m.subcategory or "").upper()
