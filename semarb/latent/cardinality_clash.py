@@ -110,8 +110,8 @@ def infer_legal_cardinality_k(
     source = "structured_metadata"
     has_tie: bool | None = None
 
-    if isinstance(ev.metadata, Mapping) and "has_tie_clause" in ev.metadata:
-        has_tie = bool(ev.metadata["has_tie_clause"])
+    if isinstance(ev.metadata, Mapping) and ev.metadata.get("has_tie_clause") is True:
+        has_tie = True
 
     # 1) Explicit structured metadata on event (e.g., from exchange API or S1 rulebook compiler)
     raw_k = ev.metadata.get("cardinality_k") if isinstance(ev.metadata, Mapping) else None
@@ -124,7 +124,7 @@ def infer_legal_cardinality_k(
         except (TypeError, ValueError):
             k = None
 
-    # 2) Structured rulebook sections (category-agnostic across all CFTC PDFs / Kalshi rules!)
+    # 2) Structured rulebook sections (category-agnostic; open-world: NEVER infer tie-free from absence!)
     if rb:
         for m in ev.markets:
             doc = rb.get(m.contract_terms_url)
@@ -132,8 +132,8 @@ def infer_legal_cardinality_k(
                 continue
             secs = getattr(doc, "structured_sections", None)
             if isinstance(secs, Mapping):
-                if has_tie is None and "has_tie_clause" in secs:
-                    has_tie = (str(secs["has_tie_clause"]).lower() == "true")
+                if has_tie is None and str(secs.get("has_tie_clause") or "").lower() == "true":
+                    has_tie = True
                 if k is None:
                     rk = secs.get("cardinality_k") or secs.get("max_winners")
                     if rk is not None:
@@ -142,7 +142,7 @@ def infer_legal_cardinality_k(
                             source = "rulebook_structured"
                         except (TypeError, ValueError):
                             pass
-            if k is not None and has_tie is not None:
+            if k is not None and has_tie is True:
                 break
 
     # 3) Structured Exchange Mutually Exclusive (`k = 1`) across ALL categories!
@@ -166,11 +166,8 @@ def infer_legal_cardinality_k(
     if isinstance(ev.metadata, Mapping) and ev.metadata.get("cardinality_relation") in ("exact", "at_most", "at_least"):
         rel = str(ev.metadata["cardinality_relation"])
 
-    # Non-convex surviving interpretation family Θ = {(k,)} if tie-free, else {(k, k+1)} (no mode collapse!)
-    if has_tie is False:
-        admissible_ks: tuple[int, ...] = (k,)
-    else:
-        admissible_ks = (k, k + 1) if len(quoted) > k + 1 else (k,)
+    # Open-world: NEVER collapse to singleton `(k,)` without explicit external verification!
+    admissible_ks: tuple[int, ...] = (k, k + 1) if len(quoted) > k + 1 else (k,)
 
     return CardinalityEventSpec(
         event_id=ev.event_id,

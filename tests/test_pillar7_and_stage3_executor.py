@@ -1256,3 +1256,386 @@ def test_p1_p2_rfq_auto_expiry_checkpoint_rfq_trades_sqlite_and_webapp(tmp_path:
     assert payload["universal_executor_state"]["owned_inventory_count"] == 1
     assert "live_state" not in payload
 
+
+# --------------------------------------------------------------------------- #
+# 9. Codex 2-Customer Residual Cover Milestone & Neon P0/P1 Regression Tests
+# --------------------------------------------------------------------------- #
+
+
+def test_codex_milestone_two_customer_residual_cover_and_zero_double_promising() -> None:
+    """Proves exact Lean-verified multi-customer residual cover (`10A - 10AB = 10A(1-B)`):
+    1) Pre-existing `10 × A` serves Customer 1 (`10 × AB`).
+    2) Trying to sell `10 × AD` against the SAME lot after Customer 1 fills is HARD BLOCKED (0 double-promising!).
+    3) Serving Customer 2 (`10 × (A ∧ ¬B ∧ D)`) off the exact residual `10A(1-B)` SUCCEEDS!
+    4) Serving Customer 3 (`10 × (A ∧ ¬B ∧ ¬D)`) completes the partition, while `10 × (A ∧ ¬D)` is BLOCKED!
+    """
+    from semarb.growth.coverable_policy import compute_exact_residual_cover_capacity
+
+    eng = UniversalExecutionEngine(
+        execution_mode=ExecutionMode.PAPER_ONLY,
+        starting_pmus_cash_usd=155.45,
+        starting_kalshi_cash_usd=22.69,
+    )
+    lot_a = InventoryLot(
+        venue=VenueKind.PMUS,
+        instrument_id="mkt-A",
+        net_qty=Fraction(10),
+        avg_entry_price=Fraction("0.40"),
+        lot_id="lot-A-owned",
+        acquired_at_ms=10_000,
+    )
+    eng.owned_inventory.append(lot_a)
+    books = {
+        "mkt-A": _full_ladder("0.39", "0.41", "200"),
+        "mkt-B": _full_ladder("0.49", "0.51", "200"),
+        "mkt-D": _full_ladder("0.49", "0.51", "200"),
+    }
+
+    # Customer 1: requests 10 × (A ∧ B)
+    rfq1 = LiveRFQObservation(
+        rfq_id="rfq-cust1-AB",
+        combo_symbol="crossd-AB",
+        cash_order_qty_usd=None,
+        order_qty_contracts=Fraction(10),
+        legs=(
+            LiveRFQLeg("mkt-A", "SIDE_BUY", Fraction("0.39"), Fraction("0.41"), Fraction(200), Fraction(200)),
+            LiveRFQLeg("mkt-B", "SIDE_BUY", Fraction("0.49"), Fraction("0.51"), Fraction(200), Fraction(200)),
+        ),
+        status="RFQ_STATE_OPEN",
+        tick_size=Fraction(1, 10_000),
+        existing_quote_count=0,
+        best_existing_quote=None,
+        created_at_ms=20_000,
+        observed_at_ms=20_000,
+    )
+    plan1 = price_covered_rfq_two_sided(rfq1, owned_inventory=eng.owned_inventory, leg_l2_books=books, min_profit_margin_per_contract=0.02)
+    assert plan1 is not None and plan1.policy is not None and plan1.policy.executable_ready
+    rec1 = eng.execute_covered_rfq_plan(plan1, constituent_leg_ids=plan1.constituent_leg_ids, rfq_seen_at_ms=20_000, now_ms=20_100, dry_run=True)
+    assert rec1.accepted is True
+    q1_id = rec1.order_ids[0]
+    ok_ll, _ = eng.handle_rfq_acceptance_last_look(quote_id=q1_id, accepted_at_ms=20_500, now_ms=20_600, dry_run=True)
+    assert ok_ll is True
+    short_ab = eng.finalize_rfq_trade_execution(
+        quote_id=q1_id,
+        executed_at_ms=21_000,
+        execution_price=plan1.maker_ask_price or 0.43,
+        combo_fee_usd=0.07,
+        cover_unit_cost_usd=0.40,
+        requester_side="buy",
+        is_paper_simulation=True,
+    )
+    assert short_ab.net_qty == Fraction(-10)
+    assert short_ab.combo_legs == (("mkt-A", "SIDE_BUY"), ("mkt-B", "SIDE_BUY"))
+
+    # Customer X (INCOMPATIBLE DOUBLE-PROMISE!): requests 10 × (A ∧ D) -> in world A=B=D=1 owes 20 against 10!
+    rfq_bad = LiveRFQObservation(
+        rfq_id="rfq-bad-AD",
+        combo_symbol="crossd-AD",
+        cash_order_qty_usd=None,
+        order_qty_contracts=Fraction(10),
+        legs=(
+            LiveRFQLeg("mkt-A", "SIDE_BUY", Fraction("0.39"), Fraction("0.41"), Fraction(200), Fraction(200)),
+            LiveRFQLeg("mkt-D", "SIDE_BUY", Fraction("0.49"), Fraction("0.51"), Fraction(200), Fraction(200)),
+        ),
+        status="RFQ_STATE_OPEN",
+        tick_size=Fraction(1, 10_000),
+        existing_quote_count=0,
+        best_existing_quote=None,
+        created_at_ms=30_000,
+        observed_at_ms=30_000,
+    )
+    rem_bad = compute_exact_residual_cover_capacity(
+        lot_a, (("mkt-A", "SIDE_BUY"), ("mkt-D", "SIDE_BUY")), owned_inventory=eng.owned_inventory
+    )
+    assert rem_bad == 0.0
+    plan_bad = price_covered_rfq_two_sided(rfq_bad, owned_inventory=eng.owned_inventory, leg_l2_books=books)
+    assert plan_bad is not None and plan_bad.best_preexisting_cover is None
+    assert plan_bad.policy is None or plan_bad.policy.executable_ready is False
+    # Even bypassing Stage 2 directly into Stage 3 Rule53nComplianceGuard -> HARD BLOCKED!
+    with pytest.raises(Rule53nComplianceViolation, match="double-encumbrance blocked"):
+        eng.compliance.validate_two_sided_rfq_quote(
+            rfq_id="rfq-bad-AD",
+            rfq_seen_at_ms=30_000,
+            buy_price_requester=0.45,
+            sell_price_requester=0.0001,
+            quantity_contracts=10.0,
+            cover_lots=(lot_a,),
+            free_buying_power_usd=eng.free_bp_by_venue[VenueKind.PMUS],
+            required_buying_power_usd=6.0,
+            owned_inventory=eng.owned_inventory,
+            target_combo_legs=(("mkt-A", "SIDE_BUY"), ("mkt-D", "SIDE_BUY")),
+        )
+
+    # Customer 2 (COMPATIBLE RESIDUAL!): requests 10 × (A ∧ ¬B ∧ D) -> exact residual 10A(1-B) covers 100%!
+    rfq2 = LiveRFQObservation(
+        rfq_id="rfq-cust2-A_notB_D",
+        combo_symbol="crossd-A-notB-D",
+        cash_order_qty_usd=None,
+        order_qty_contracts=Fraction(10),
+        legs=(
+            LiveRFQLeg("mkt-A", "SIDE_BUY", Fraction("0.39"), Fraction("0.41"), Fraction(200), Fraction(200)),
+            LiveRFQLeg("mkt-B", "SIDE_SELL", Fraction("0.49"), Fraction("0.51"), Fraction(200), Fraction(200)),
+            LiveRFQLeg("mkt-D", "SIDE_BUY", Fraction("0.49"), Fraction("0.51"), Fraction(200), Fraction(200)),
+        ),
+        status="RFQ_STATE_OPEN",
+        tick_size=Fraction(1, 10_000),
+        existing_quote_count=0,
+        best_existing_quote=None,
+        created_at_ms=40_000,
+        observed_at_ms=40_000,
+    )
+    plan2 = price_covered_rfq_two_sided(rfq2, owned_inventory=eng.owned_inventory, leg_l2_books=books, min_profit_margin_per_contract=0.02)
+    assert plan2 is not None and plan2.best_preexisting_cover is not None
+    assert plan2.policy is not None and plan2.policy.executable_ready is True
+    rec2 = eng.execute_covered_rfq_plan(plan2, constituent_leg_ids=plan2.constituent_leg_ids, rfq_seen_at_ms=40_000, now_ms=40_100, dry_run=True)
+    assert rec2.accepted is True
+    q2_id = rec2.order_ids[0]
+    ok_ll2, _ = eng.handle_rfq_acceptance_last_look(quote_id=q2_id, accepted_at_ms=40_500, now_ms=40_600, dry_run=True)
+    assert ok_ll2 is True
+    eng.finalize_rfq_trade_execution(
+        quote_id=q2_id,
+        executed_at_ms=41_000,
+        execution_price=plan2.maker_ask_price or 0.43,
+        combo_fee_usd=0.07,
+        cover_unit_cost_usd=0.40,
+        requester_side="buy",
+        is_paper_simulation=True,
+    )
+
+    # Residual is now exact `10 × A(1-B)(1-D)`: compatible with `(A, ¬B, ¬D)`, incompatible with `(A, ¬D)`!
+    assert compute_exact_residual_cover_capacity(
+        lot_a, (("mkt-A", "SIDE_BUY"), ("mkt-B", "SIDE_SELL"), ("mkt-D", "SIDE_SELL")), owned_inventory=eng.owned_inventory
+    ) == 10.0
+    assert compute_exact_residual_cover_capacity(
+        lot_a, (("mkt-A", "SIDE_BUY"), ("mkt-D", "SIDE_SELL")), owned_inventory=eng.owned_inventory
+    ) == 0.0
+
+
+def test_codex_bid_side_never_conflates_frechet_expectation_with_cash_floor() -> None:
+    """Even when marginal bids are 0.80 & 0.80 (`frechet_lo = 0.60`), an unhedged long combo pays $0 when
+    either leg fails -> bid MUST stay bounded by `max_bid_side_drawdown_usd` (never bidding $0.5926 with fake +$0.0015 floor!).
+    """
+    lot_a = InventoryLot(VenueKind.PMUS, "hi-A", Fraction(20), Fraction("0.80"), lot_id="lot-hi-A", acquired_at_ms=1000)
+    rfq = LiveRFQObservation(
+        rfq_id="rfq-high-frechet",
+        combo_symbol="crossd-hi-AB",
+        cash_order_qty_usd=None,
+        order_qty_contracts=Fraction(10),
+        legs=(
+            LiveRFQLeg("hi-A", "SIDE_BUY", Fraction("0.80"), Fraction("0.82"), Fraction(200), Fraction(200)),
+            LiveRFQLeg("hi-B", "SIDE_BUY", Fraction("0.80"), Fraction("0.82"), Fraction(200), Fraction(200)),
+        ),
+        status="RFQ_STATE_OPEN",
+        tick_size=Fraction(1, 10_000),
+        existing_quote_count=0,
+        best_existing_quote=None,
+        created_at_ms=5_000,
+        observed_at_ms=5_000,
+    )
+    plan = price_covered_rfq_two_sided(
+        rfq,
+        owned_inventory=(lot_a,),
+        leg_l2_books={"hi-A": _full_ladder("0.80", "0.82", "200"), "hi-B": _full_ladder("0.80", "0.82", "200")},
+        min_profit_margin_per_contract=0.02,
+    )
+    assert plan is not None and plan.policy is not None
+    assert plan.frechet_lower_bound == pytest.approx(0.60)
+    # Maker bid stays at tick floor $0.0001 (NOT $0.5926!) and worst-case settlement PnL is exact -(q*(bid+fee)) < 0!
+    assert plan.maker_bid_price == pytest.approx(0.0001)
+    assert plan.bid_side_worst_case_pnl_usd is not None and plan.bid_side_worst_case_pnl_usd < 0.0
+    assert plan.bid_side_worst_case_pnl_usd >= -0.02
+    assert plan.policy.calibration_kind is CalibrationKind.COVERED_ASK_BOUNDED_BID
+
+
+def test_neon_open_world_tie_clause_traded_leg_l2_and_direct_signed_demand() -> None:
+    """Verify:
+    1) Open-world `rulebooks.py`: NEVER emits `has_tie_clause="false"`; detects `pmus_TAC` `"Multiple Participants:"`.
+    2) Traded-leg `has_l2`: 20-market PMUS event with `has_l2=True` on traded legs and `False` on untraded tail legs is NOT deadlocked!
+    3) Direct signed-leg demand hydration: `SIDE_SELL` recurring leg outside `/events` catalog emits `sell_yes` `post_only=True` quote!
+    """
+    from semarb.latent.controller import DecisionActionKind, PublicCoverDemandEvidence, UniversalBothSidesController
+    from semarb.universe.models import UniversalEvent, UniversalMarket, UniversalSnapshot
+    from semarb.universe.rulebooks import parse_pmus_product_terms_text
+
+    # 1) Open-world tie-clause detection
+    _, secs_tac, _ = parse_pmus_product_terms_text(
+        "TITLE AWARD CONTRACTS (TAC)\nProduct Name: Will {participant} attain {result}?\n"
+        "Multiple Participants: In the case of a mutually exclusive Contract iteration, if two artists tie for Record of the Year..."
+    )
+    assert secs_tac.get("has_tie_clause") == "true"
+
+    _, secs_silent, _ = parse_pmus_product_terms_text(
+        "ELECTION WINNER CONTRACTS (EWC)\nProduct Name: Will {participant} win {election}?\nUnderlying\nThe result of the election."
+    )
+    assert "has_tie_clause" not in secs_silent  # Open-world: NEVER fabricated `"false"`!
+
+    # 2) Traded-leg `has_l2` check on a 20-outcome verified PMUS event (tail legs 6..20 have has_l2=False!)
+    mkts_20 = []
+    for i in range(20):
+        px = Fraction("0.40") if i < 5 else Fraction("0.01")
+        mkts_20.append(
+            UniversalMarket(
+                venue=VenueKind.PMUS,
+                market_id=f"pm-big-{i}",
+                event_id="ev-pm-big20",
+                category="politics",
+                title=f"Outcome {i}",
+                best_bid=px,
+                best_ask=px + Fraction("0.02"),
+                orderbook=_full_ladder(str(px), str(px + Fraction("0.02")), "50"),
+                fee_schedule=PMUS_EMPIRICAL_FEES,
+                metadata={"has_l2": (i < 5)},
+            )
+        )
+    ev20 = UniversalEvent(VenueKind.PMUS, "ev-pm-big20", "politics", "Big 20 Field", tuple(mkts_20), mutually_exclusive=True)
+    snap = UniversalSnapshot(snapshot_id="s-big20", captured_at_ms=80_000, events=(ev20,))
+    ctrl = UniversalBothSidesController()
+    # Unverified PMUS event MUST NOT auto-certify `terms_ok=True`!
+    s_unver = ctrl.run_cycle(snap)
+    d_unver = [d for d in s_unver.decisions if d.decision_id == "subbasket:pmus:ev-pm-big20"][0]
+    assert d_unver.action_kind is DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL
+    assert d_unver.diagnostics["pmus_l2_unverified"] is False  # Traded legs all had L2!
+    assert d_unver.diagnostics["governing_terms_verified"] is False
+
+    # Once explicitly verified in `verified_tie_rule_event_ids`, executes immediately despite tail legs 6..20 having has_l2=False!
+    s_ver = ctrl.run_cycle(snap, verified_tie_rule_event_ids=frozenset({"ev-pm-big20"}))
+    d_ver = [d for d in s_ver.decisions if d.decision_id == "subbasket:pmus:ev-pm-big20"][0]
+    assert d_ver.action_kind is DecisionActionKind.ACT_STRUCTURAL_ARB
+    assert d_ver.diagnostics["pmus_l2_unverified"] is False
+
+    # 3) Direct signed-leg demand hydration (`SIDE_SELL` outside `/events` catalog!)
+    direct_ev = PublicCoverDemandEvidence(
+        market_id="direct-outside-catalog-slug",
+        side="SIDE_SELL",
+        vwap_combo_price=0.72,
+        observed_print_count=30,
+        observed_total_qty=450.0,
+        empirical_hit_rate=0.90,
+        best_bid=Fraction("0.40"),
+        best_ask=Fraction("0.45"),  # Covering SIDE_SELL costs 1 - 0.45 = 0.55 < 0.72 combo print!
+        bid_qty=Fraction(100),
+        ask_qty=Fraction(100),
+    )
+    s_dir = ctrl.run_cycle(
+        UniversalSnapshot(snapshot_id="s-empty-cat", captured_at_ms=90_000, events=()),
+        public_rfq_trade_cover_value_by_market={"direct-outside-catalog-slug::SIDE_SELL": direct_ev},
+    )
+    q_decs = [d for d in s_dir.decisions if d.action_kind is DecisionActionKind.PASSIVE_SHARED_BP_QUOTE]
+    assert len(q_decs) == 1
+    assert q_decs[0].funded_policy is not None
+    assert q_decs[0].funded_policy.order_legs[0].instrument_id == "direct-outside-catalog-slug"
+    assert q_decs[0].funded_policy.order_legs[0].side == "sell_yes"
+    assert q_decs[0].funded_policy.order_legs[0].limit_price == Fraction("0.45")
+    assert q_decs[0].funded_policy.order_legs[0].post_only is True
+
+
+def test_neon_safe_l2_unwind_zero_fee_double_count_and_paper_live_isolation(tmp_path: Path) -> None:
+    """Verify:
+    1) Live partial-fill unwind NEVER sends blind $0.01/$0.99 sweep when book is wide/thin; uses L2 when within cap!
+    2) Fees are NEVER double-counted on partial-fill aborts.
+    3) PAPER_ONLY multi-cycle reconciliation preserves paper lots & keeps live exchange cash drift at $0.00!
+    """
+    from types import SimpleNamespace
+    from semarb.live.auth import CredentialBundle
+    from semarb.live.universal_executor import LIVE_ARM_TOKEN, ParsedV2OrderResponse
+
+    # 1) Live unwind respects L2 slippage cap (NO $0.01 sweep!) & zero fee double-counting
+    eng_live = UniversalExecutionEngine(
+        execution_mode=ExecutionMode.LIVE_ARMED,
+        arm_token=LIVE_ARM_TOKEN,
+        starting_pmus_cash_usd=155.45,
+        starting_kalshi_cash_usd=22.69,
+    )
+    submitted_legs: list[ConcreteOrderLeg] = []
+
+    def _stub_live_pmus(leg: ConcreteOrderLeg, **kwargs: Any) -> tuple[dict[str, Any], ParsedV2OrderResponse]:
+        submitted_legs.append(leg)
+        if leg.instrument_id == "leg-1":
+            return {}, ParsedV2OrderResponse("o1", OrderLifecycleState.FILLED, leg.quantity, Fraction(0), leg.limit_price, Fraction("0.10"))
+        return {}, ParsedV2OrderResponse("o2", OrderLifecycleState.EXPIRED, Fraction(0), leg.quantity, None, Fraction(0))
+
+    eng_live._submit_pmus_v2_order = _stub_live_pmus  # type: ignore[method-assign]
+    pol = FundedPolicy.from_scenario_payoffs(
+        policy_id="unwind-safety",
+        strategy_family="variable_qty_subbasket_lp",
+        category="politics",
+        calibration_kind=CalibrationKind.SETTLEMENT_FLOOR_CERTIFIED,
+        existing_lots=(),
+        order_legs=(
+            ConcreteOrderLeg(VenueKind.PMUS, "leg-1", "buy_yes", Fraction(10), Fraction("0.60"), False, upfront_fee_usd=Fraction("0.10"), buying_power_usd=Fraction("6.10")),
+            ConcreteOrderLeg(VenueKind.PMUS, "leg-2", "buy_yes", Fraction(10), Fraction("0.30"), False, upfront_fee_usd=Fraction("0.10"), buying_power_usd=Fraction("3.10")),
+        ),
+        partial_fill_plan=PartialFillContingency("abort_and_flatten_unhedged", 6.10, "test"),
+        scenario_net_pnls_usd=(0.80,),
+        reference_law=(1.0,),
+        initial_wealth_usd=178.14,
+    )
+    # Wide book (bid 0.20 vs entry 0.60 -> slippage 0.40 > 0.05 cap) -> MUST NOT sweep at $0.01! Carries lot safely!
+    rec_wide = eng_live.execute_subbasket_or_structural_policy(
+        pol,
+        dry_run=False,
+        current_books_by_instrument={"leg-1": _full_ladder("0.20", "0.62", "50")},
+        max_unwind_slippage_usd_per_contract=0.05,
+    )
+    assert rec_wide.status == "aborted_partial_fill"
+    assert len(submitted_legs) == 2  # No blind $0.01 unwind order sent!
+    assert len(eng_live.owned_inventory) == 1 and eng_live.owned_inventory[0].net_qty == Fraction(10)
+    # Exact fee accounting: ONLY entry fee $0.10 counted ONCE (NOT $0.20!)
+    assert eng_live.scoreboard.incomplete_partial_fill_loss_usd == pytest.approx(0.10, abs=1e-6)
+    assert eng_live.scoreboard.upfront_fees_paid_usd == pytest.approx(0.10, abs=1e-6)
+
+    # 2) Paper/Live isolation across multi-cycle `reconcile_live_accounts_read_only()`
+    class _FlatExchangeHTTP:
+        def get(self, url: str, **kwargs: Any) -> Any:
+            if "/v1/account/balances" in url:
+                return SimpleNamespace(status_code=200, json=lambda: {"balances": [{"buyingPower": "155.4499", "marginRequirement": "0"}]})
+            if "/v1/portfolio/positions" in url:
+                return SimpleNamespace(status_code=200, json=lambda: {"positions": {}})
+            if "/v1/portfolio/activities" in url:
+                return SimpleNamespace(status_code=200, json=lambda: {"activities": []})
+            return SimpleNamespace(status_code=404, json=lambda: {})
+
+    creds_stub = CredentialBundle(pmus=SimpleNamespace(sign_headers=lambda m, p: {}), kalshi=None)  # type: ignore[arg-type]
+    eng_paper = UniversalExecutionEngine(creds=creds_stub, execution_mode=ExecutionMode.PAPER_ONLY, http_client=_FlatExchangeHTTP())  # type: ignore[arg-type]
+    rec_c1 = eng_paper.reconcile_live_accounts_read_only()
+    assert rec_c1.unattributed_cash_drift_usd == 0.0
+    # Add paper inventory + complete a profitable paper trade!
+    eng_paper.owned_inventory.append(InventoryLot(VenueKind.PMUS, "paper-mkt", Fraction(10), Fraction("0.40"), lot_id="paper-lot-1", acquired_at_ms=5_000))
+    eng_paper.scoreboard.record_completed_trade(
+        policy_id="paper-win", strategy_family="lot_continuation",
+        gross_pnl_usd=2.50, upfront_fee_usd=0.10, predicted_edge_usd=2.40,
+        buying_power_usd=4.0, hours_to_cash_recovery=0.5, is_paper_simulation=True,
+    )
+    # Cycle 2 sync against flat live exchange MUST preserve paper lot AND keep live exchange drift == $0.00!
+    rec_c2 = eng_paper.reconcile_live_accounts_read_only()
+    assert rec_c2.unattributed_cash_drift_usd == 0.0
+    assert any(l.lot_id == "paper-lot-1" for l in eng_paper.owned_inventory)
+    assert eng_paper.scoreboard.paper_completed_realized_pnl_usd == pytest.approx(2.40)
+    assert eng_paper.scoreboard.live_completed_realized_pnl_usd == 0.0
+
+    # 3) Persistent AnytimeFillTiltLearner update + checkpoint round-trip (`lr.counts` exact serialization)
+    from semarb.universe.models import UniversalMarket
+
+    m_t1 = UniversalMarket(
+        venue=VenueKind.PMUS, market_id="tilt-mkt", event_id="ev-tilt", category="politics",
+        title="Tilt Market", best_bid=Fraction("0.48"), best_ask=Fraction("0.52"),
+        bid_qty=Fraction(10), ask_qty=Fraction(10),
+    )
+    m_t2 = UniversalMarket(
+        venue=VenueKind.PMUS, market_id="tilt-mkt", event_id="ev-tilt", category="politics",
+        title="Tilt Market", best_bid=Fraction("0.51"), best_ask=Fraction("0.55"),
+        bid_qty=Fraction(10), ask_qty=Fraction(10),
+    )
+    assert eng_paper.update_fill_tilt_from_snapshot_markouts([m_t1]) == 0
+    assert eng_paper.update_fill_tilt_from_snapshot_markouts([m_t2]) == 1
+    assert eng_paper.fill_tilt_learners["tilt-mkt"].counts == [1, 0]
+    ckpt_file = tmp_path / "ckpt_tilt_roundtrip.json"
+    eng_paper.save_checkpoint(ckpt_file)
+    eng_reloaded = UniversalExecutionEngine(execution_mode=ExecutionMode.PAPER_ONLY)
+    assert eng_reloaded.load_checkpoint(ckpt_file, now_ms=10_000) is True
+    assert eng_reloaded.fill_tilt_learners["tilt-mkt"].counts == [1, 0]
+    assert eng_reloaded.scoreboard.paper_completed_realized_pnl_usd == pytest.approx(2.40)
+    assert eng_reloaded.scoreboard.live_completed_realized_pnl_usd == 0.0
+
+
+

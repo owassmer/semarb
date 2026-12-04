@@ -371,4 +371,67 @@ theorem lot_continuation_value_dominates_hold {Act : Type*} [DecidableEq Act]
   obtain ⟨a_star, ha_star, hmax⟩ := Finset.exists_max_image A V ⟨a_hold, hhold⟩
   exact ⟨a_star, ha_star, hmax a_hold hhold, hmax⟩
 
+/-!
+## Part 6: Exact Multi-Customer Residual Cover Algebra & True Bid-Side Settlement Floor
+-/
+
+/-- Second-Customer Complementary Residual Cover:
+    selling `q` units of `A · B` AND `q` units of `A · (1 - B) · D` against ONE owned lot
+    `q · A` is 100% covered across every `(A, B, D) ∈ [0, 1]³`, leaving nonnegative residual
+    `q · A · (1 - B) · (1 - D) ≥ 0`. -/
+theorem residual_cover_second_customer_complementary
+    (q A B D : ℝ) (hq : 0 ≤ q)
+    (hA0 : 0 ≤ A) (hB1 : B ≤ 1) (hD1 : D ≤ 1) :
+    0 ≤ q * A - q * (A * B) - q * (A * (1 - B) * D) ∧
+    q * A - q * (A * B) - q * (A * (1 - B) * D) = q * A * (1 - B) * (1 - D) := by
+  have hid : q * A - q * (A * B) - q * (A * (1 - B) * D) = q * A * (1 - B) * (1 - D) := by ring
+  refine ⟨?_, hid⟩
+  rw [hid]
+  exact mul_nonneg (mul_nonneg (mul_nonneg hq hA0) (sub_nonneg.mpr hB1)) (sub_nonneg.mpr hD1)
+
+/-- Double-Promising Counterexample:
+    selling `q > 0` of `A · B` and `q` of `A · D` against ONE lot `q · A` is NOT covered:
+    at `(A, B, D) = (1, 1, 1)` the settlement residual is `-q < 0`. -/
+theorem double_promising_same_lot_incurs_uncovered_loss
+    (q : ℝ) (hq : 0 < q) :
+    ∃ (A B D : ℝ), (A = 0 ∨ A = 1) ∧ (B = 0 ∨ B = 1) ∧ (D = 0 ∨ D = 1) ∧
+      q * A - q * (A * B) - q * (A * D) = -q ∧
+      q * A - q * (A * B) - q * (A * D) < 0 := by
+  refine ⟨1, 1, 1, Or.inr rfl, Or.inr rfl, Or.inr rfl, ?_, ?_⟩ <;> linarith
+
+/-- General Multi-Customer Disjoint Residual Cover:
+    whenever sold combos `{ψ_k}` have pointwise sum bounded by the owned cover `ϕ`
+    (`∑_k q_k ψ_k ω ≤ q ϕ ω` for every `ω`), total settlement liability is 100% covered
+    and cumulative entry cash minus cover acquisition cost is a guaranteed settlement floor. -/
+theorem multi_customer_residual_cover_floor {Ω K : Type*} [Fintype K]
+    (ϕ : Ω → ℝ) (ψ : K → Ω → ℝ) (q : ℝ) (qk : K → ℝ)
+    (cA : ℝ) (pk fk : K → ℝ)
+    (hcover : ∀ ω, ∑ k : K, qk k * ψ k ω ≤ q * ϕ ω) :
+    ∀ ω, (∑ k : K, qk k * (pk k - fk k)) - q * cA ≤
+      (q * (ϕ ω - cA)) + ∑ k : K, qk k * (pk k - fk k - ψ k ω) := by
+  intro ω
+  have hrew :
+      (q * (ϕ ω - cA)) + ∑ k : K, qk k * (pk k - fk k - ψ k ω) =
+        ((∑ k : K, qk k * (pk k - fk k)) - q * cA) + (q * ϕ ω - ∑ k : K, qk k * ψ k ω) := by
+    have hsplit : ∀ k : K, qk k * (pk k - fk k - ψ k ω) = qk k * (pk k - fk k) - qk k * ψ k ω := by
+      intro k; ring
+    simp_rw [hsplit, Finset.sum_sub_distrib]
+    ring
+  rw [hrew]
+  linarith [hcover ω]
+
+/-- Unhedged Long Combo Bid-Side Settlement Floor:
+    buying `q > 0` of a combo `C` at price `p > 0` with fee `f ≥ 0` WITHOUT an existing short
+    replication hedge loses full purchase cost `-q * (p + f) < 0` in any admissible world where
+    `C ω = 0`, even if marginal bids `b₁ + b₂ - 1 > p` yield a positive Fréchet expectation bound. -/
+theorem unhedged_long_combo_settlement_floor_is_full_cost
+    (q p f b₁ b₂ : ℝ) (hq : 0 < q) (hp : 0 < p) (hf : 0 ≤ f)
+    (hfrechet : p + f < b₁ + b₂ - 1) :
+    q * (0 - p - f) = -(q * (p + f)) ∧
+    q * (0 - p - f) < 0 ∧
+    0 < q * ((b₁ + b₂ - 1) - p - f) := by
+  refine ⟨by ring, ?_, ?_⟩
+  · nlinarith
+  · nlinarith
+
 end SemArb

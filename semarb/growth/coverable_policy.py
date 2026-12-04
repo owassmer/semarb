@@ -631,6 +631,142 @@ def solve_variable_qty_subbasket_lp(
 
 
 @dataclass(frozen=True, slots=True)
+class CommittedComboObligation:
+    """One active open RFQ quote or executed short combo obligation encumbering an owned cover lot."""
+
+    obligation_id: str
+    cover_lot_id: str
+    combo_symbol: str
+    combo_legs: tuple[tuple[str, str], ...]  # ((market_id, "SIDE_BUY"|"SIDE_SELL"), ...)
+    quantity_contracts: float
+    status: str = "executed_short_combo"  # "active_quote" | "executed_short_combo"
+
+
+def _legs_contradict(
+    legs_a: Sequence[tuple[str, str]],
+    legs_b: Sequence[tuple[str, str]],
+) -> bool:
+    """Exact tautological Boolean contradiction check: True iff some market has BOTH SIDE_BUY and SIDE_SELL."""
+    by_mkt: dict[str, str] = {}
+    for m, s in legs_a:
+        by_mkt[m] = s
+    for m, s in legs_b:
+        prev = by_mkt.get(m)
+        if prev is not None and prev != s:
+            return True
+    return False
+
+
+def compute_exact_residual_cover_capacity(
+    lot: InventoryLot,
+    target_combo_legs: Sequence[tuple[str, str]],
+    *,
+    owned_inventory: Sequence[InventoryLot] = (),
+    committed_obligations: Sequence[CommittedComboObligation] = (),
+) -> float:
+    """Exact settlement-covered remaining capacity of `lot` for selling `target_combo_legs`.
+
+    Implements Lean-verified `residual_cover_second_customer_complementary`,
+    `double_promising_same_lot_incurs_uncovered_loss`, and `multi_customer_residual_cover_floor`:
+    - Collects EVERY open obligation against `lot` from BOTH:
+      1. Executed open short combos (`net_qty < 0`, `is_combo=True`) already in `owned_inventory`, AND
+      2. Active unexecuted RFQ quotes / obligations in `committed_obligations`.
+    - Filters strictly to obligations jointly satisfiable with `target_combo_legs` (any obligation
+      containing an exact complement `(m, opposite_side)` of a literal in `target_combo_legs` has
+      ZERO concurrent settlement liability when `target_combo_legs = 1`!).
+    - Computes the exact maximum concurrent liability across all mutually satisfiable subsets of
+      compatible obligations (branch-and-bound for `r <= 20`, sound conservative sum for `r > 20`).
+    """
+    if lot.net_qty == 0:
+        return 0.0
+    target_set = frozenset(target_combo_legs)
+    if lot.is_combo:
+        if lot.net_qty <= 0 or not lot.combo_legs:
+            return 0.0
+        lot_set = frozenset(lot.combo_legs)
+        lot_qty = float(lot.net_qty)
+    else:
+        lot_key_lit = (lot.instrument_id, "SIDE_BUY" if lot.net_qty > 0 else "SIDE_SELL")
+        lot_set = frozenset((lot_key_lit,))
+        lot_qty = float(abs(lot.net_qty))
+
+    if not lot_set.issubset(target_set):
+        return 0.0
+
+    lot_id_key = lot.lot_id or f"{lot.venue.value}:{lot.instrument_id}"
+
+    # Deduplicate obligations by obligation_id so an executed short combo present in BOTH
+    # `owned_inventory` and `committed_obligations` is never double-counted.
+    seen_ids: set[str] = set()
+    compat: list[tuple[tuple[tuple[str, str], ...], float]] = []
+
+    def _consider(ob_id: str, cover_id: str, ob_legs: Sequence[tuple[str, str]], qty: float) -> None:
+        if qty <= 0.0:
+            return
+        if ob_id and ob_id in seen_ids:
+            return
+        ob_set = frozenset(ob_legs)
+        # Obligation applies to this cover lot if either it explicitly names this cover_lot_id
+        # OR its combo legs are covered by `lot_set` (i.e. `lot_set ⊆ ob_set`).
+        applies = (cover_id == lot_id_key) or (bool(ob_set) and lot_set.issubset(ob_set))
+        if not applies:
+            return
+        if ob_id:
+            seen_ids.add(ob_id)
+        # If `ob_legs` contradicts `target_combo_legs`, they can NEVER both pay $1 simultaneously!
+        if ob_legs and _legs_contradict(ob_legs, target_combo_legs):
+            return
+        compat.append((tuple(ob_legs), float(qty)))
+
+    for ob in committed_obligations:
+        _consider(ob.obligation_id, ob.cover_lot_id, ob.combo_legs, ob.quantity_contracts)
+
+    for inv_l in owned_inventory:
+        if inv_l is lot or not inv_l.is_combo or inv_l.net_qty >= 0:
+            continue
+        inv_id = inv_l.lot_id or f"short_combo:{inv_l.instrument_id}"
+        _consider(inv_id, "", inv_l.combo_legs, float(-inv_l.net_qty))
+
+    if not compat:
+        return lot_qty
+    if len(compat) > 20:
+        return max(0.0, lot_qty - sum(q for _, q in compat))
+
+    # Exact maximum-weight mutually satisfiable clique over `compat` obligations
+    n = len(compat)
+    adj_ok: list[list[bool]] = [[True] * n for _ in range(n)]
+    for i in range(n):
+        for j in range(i + 1, n):
+            if compat[i][0] and compat[j][0] and _legs_contradict(compat[i][0], compat[j][0]):
+                adj_ok[i][j] = False
+                adj_ok[j][i] = False
+
+    # Suffix sum pruning for fast exact branch-and-bound
+    suffix = [0.0] * (n + 1)
+    for i in range(n - 1, -1, -1):
+        suffix[i] = suffix[i + 1] + compat[i][1]
+
+    best = 0.0
+
+    def _dfs(idx: int, chosen: list[int], cur_w: float) -> None:
+        nonlocal best
+        if cur_w > best:
+            best = cur_w
+        if idx >= n or cur_w + suffix[idx] <= best + 1e-12:
+            return
+        # Option 1: include idx if jointly satisfiable with every already-chosen obligation
+        if all(adj_ok[idx][c] for c in chosen):
+            chosen.append(idx)
+            _dfs(idx + 1, chosen, cur_w + compat[idx][1])
+            chosen.pop()
+        # Option 2: skip idx
+        _dfs(idx + 1, chosen, cur_w)
+
+    _dfs(0, [], 0.0)
+    return max(0.0, lot_qty - best)
+
+
+@dataclass(frozen=True, slots=True)
 class CoverCandidate:
     """One valid covering instrument/sub-combo `S ⊆ I` satisfying `C = ∏_I X_i <= ∏_S X_i`."""
 
@@ -669,6 +805,7 @@ class CoveredRFQQuotePlan:
     residual_payoff_formula: str
     policy: FundedPolicy | None
     constituent_leg_ids: tuple[str, ...] = ()
+    constituent_signed_legs: tuple[tuple[str, str], ...] = ()
 
 
 def _min_combo_ask_above_cover_cost(
@@ -711,6 +848,7 @@ def price_covered_rfq_two_sided(
     rfq: LiveRFQObservation,
     *,
     owned_inventory: Sequence[InventoryLot] = (),
+    committed_obligations: Sequence[CommittedComboObligation] = (),
     leg_l2_books: Mapping[str, OrderBookLadder] | None = None,
     pmus_fees: VenueFeeSchedule = PMUS_EMPIRICAL_FEES,
     initial_wealth_usd: float = 155.45,
@@ -719,15 +857,17 @@ def price_covered_rfq_two_sided(
     max_bid_side_drawdown_usd: float = 0.25,
     min_quote_tick: float = 0.0001,
 ) -> CoveredRFQQuotePlan | None:
-    """Price a live PMUS RFQ across ALL leg counts (`2..50`) with FULL Two-Sided Single-Policy Reconstruction.
+    """Price a live PMUS RFQ across ALL leg counts (`2..50`) with EXACT Residual Cover & True Bid Settlement Floor.
 
     - Parses BOTH share-sized `order_qty_contracts` (`orderQty`) AND `cash_order_qty_usd` (`cashOrderQty`);
       NEVER fabricates `req_qty = 10.0` when both are absent!
-    - Uses unambiguous `maker_bid_price` (PMUS `"sellPrice"`) & `maker_ask_price` (PMUS `"buyPrice"`).
-    - Models BOTH sides of the mandatory Rule 5.3(n)(ii) two-sided quote inside `FundedPolicy`:
-      1. **Maker ASK side (requester BUYs):** guaranteed floor from pre-existing cover `X_S` + residual `X_S - C >= 0`.
-      2. **Maker BID side (requester SELLs):** exact fee-adjusted Fréchet replication floor (if `frechet_lo > 0`)
-         OR exact bounded worst-case drawdown (`<= max_bid_side_drawdown_usd`) at tick floor `min_quote_tick`!
+    - Checks exact residual capacity via `compute_exact_residual_cover_capacity` over BOTH executed
+      short combos in `owned_inventory` AND active `committed_obligations` — permanently preventing
+      double-promising an owned lot while unlocking complementary second-customer sales (`A·(1-B)·D`)!
+    - Models BOTH sides with TRUE settlement payoff (Lean `unhedged_long_combo_settlement_floor_is_full_cost`):
+      1. **Maker ASK side (requester BUYs):** guaranteed floor from residual cover `X_S` (`maker_ask_price -> PMUS "buyPrice"`).
+      2. **Maker BID side (requester SELLs):** true worst-case settlement floor is `-(q * (maker_bid_px + bid_fee))`
+         (NEVER treating probability expectation `frechet_lo` as a cash settlement floor!).
     """
     n_legs = len(rfq.legs)
     if n_legs < 2:
@@ -735,7 +875,8 @@ def price_covered_rfq_two_sided(
 
     books_map = leg_l2_books or {}
     constituent_ids = tuple(dict.fromkeys(l.market_id for l in rfq.legs if l.market_id))
-    req_leg_set = frozenset((l.market_id, l.side) for l in rfq.legs)
+    constituent_signed = tuple((l.market_id, l.side) for l in rfq.legs if l.market_id)
+    req_leg_set = frozenset(constituent_signed)
 
     leg_asks: list[tuple[tuple[str, str], float, float]] = []
     leg_bids_p: list[float] = []
@@ -783,7 +924,8 @@ def price_covered_rfq_two_sided(
         ref_px = max(0.05, min(0.99, frechet_hi))
         req_qty = max(0.01, float(rfq.cash_order_qty_usd) / ref_px)
 
-    # 1) Search ALL pre-existing owned inventory lots for any subset cover S ⊆ req_leg_set!
+    # 1) Search ALL pre-existing owned inventory lots for exact RESIDUAL cover S ⊆ req_leg_set!
+    #    Accounts for EVERY open executed short combo AND active quote via `compute_exact_residual_cover_capacity`!
     best_owned: CoverCandidate | None = None
     best_owned_lot: InventoryLot | None = None
     if req_qty is not None:
@@ -793,25 +935,23 @@ def price_covered_rfq_two_sided(
             if lot.is_combo:
                 if lot.net_qty <= 0 or not lot.combo_legs:
                     continue
-                lot_set = frozenset(lot.combo_legs)
-                if not lot_set.issubset(req_leg_set):
-                    continue
-                avail = float(lot.net_qty)
                 unit_cost = float(lot.avg_entry_price)
                 legs_tuple = lot.combo_legs
             else:
                 if lot.net_qty > 0:
                     key = (lot.instrument_id, "SIDE_BUY")
                     unit_cost = float(lot.avg_entry_price)
-                    avail = float(lot.net_qty)
                 else:
                     key = (lot.instrument_id, "SIDE_SELL")
                     unit_cost = 1.0 - float(lot.avg_entry_price)
-                    avail = float(-lot.net_qty)
-                if key not in req_leg_set:
-                    continue
                 legs_tuple = (key,)
 
+            avail = compute_exact_residual_cover_capacity(
+                lot,
+                constituent_signed,
+                owned_inventory=owned_inventory,
+                committed_obligations=committed_obligations,
+            )
             if avail + 1e-9 < req_qty:
                 continue
             cand = CoverCandidate(
@@ -858,6 +998,7 @@ def price_covered_rfq_two_sided(
             residual_payoff_formula=("missing_rfq_size" if req_qty is None else "no_cover_available"),
             policy=None,
             constituent_leg_ids=constituent_ids,
+            constituent_signed_legs=constituent_signed,
         )
 
     # Margin hurdle derived strictly from endogenous capital shadow price `lambda_BP` (or explicit caller floor; ZERO magic 0.015!)
@@ -892,22 +1033,20 @@ def price_covered_rfq_two_sided(
             residual_payoff_formula=f"X_S - C >= 0 (cover cost ${active_cover.cover_unit_cost_usd:.4f} too high to quote profitably)",
             policy=None,
             constituent_leg_ids=constituent_ids,
+            constituent_signed_legs=constituent_signed,
         )
 
     maker_ask_px = min(0.9999, max(2 * min_quote_tick, round(math.ceil(maker_ask_raw / min_quote_tick) * min_quote_tick, 4)))
 
-    # EXPLICIT BID-SIDE MODELING (Rule 5.3(n)(ii) mandatory two-sided quote, ZERO arbitrary `-0.02` proxy!):
+    # TRUE BID-SIDE SETTLEMENT PAYOFF (Lean `unhedged_long_combo_settlement_floor_is_full_cost`):
+    # Buying an unhedged combo `C = ∏ X_i` pays `$0` whenever ANY leg settles false (`C = 0`),
+    # regardless of marginal Fréchet expectation `frechet_lo`! Therefore bid-side settlement worst-case
+    # P&L is ALWAYS `-(q * (maker_bid_px + bid_fee_u))`, strictly bounded by `max_bid_side_drawdown_usd`!
     q_frac = Fraction(round(req_qty, 2)).limit_denominator(10_000)
     q_flt = float(q_frac)
-    if frechet_lo > 2 * min_quote_tick:
-        # Fee-adjusted Fréchet lower bound gives a strictly positive settlement floor even if requester sells to us!
-        bid_ceil = _max_combo_bid_below_frechet_floor(frechet_lo, float(pmus_fees.combo_maker_coeff)) - min_quote_tick
-        maker_bid_px = max(min_quote_tick, min(maker_ask_px - min_quote_tick, round(math.floor(bid_ceil / min_quote_tick) * min_quote_tick, 4)))
-    else:
-        # Zero Fréchet lower bound: pin bid strictly to bounded drawdown budget (`min_quote_tick` = $0.0001 -> -$0.01 per 100!)
-        max_unit_bid = max(min_quote_tick, min(maker_ask_px - min_quote_tick, float(max_bid_side_drawdown_usd) / max(1e-9, q_flt)))
-        maker_bid_px = min(min_quote_tick, round(math.floor(max_unit_bid / min_quote_tick) * min_quote_tick, 4))
-        maker_bid_px = max(min_quote_tick, min(maker_ask_px - min_quote_tick, maker_bid_px))
+    max_unit_bid = max(min_quote_tick, min(maker_ask_px - min_quote_tick, float(max_bid_side_drawdown_usd) / max(1e-9, q_flt)))
+    maker_bid_px = min(min_quote_tick, round(math.floor(max_unit_bid / min_quote_tick) * min_quote_tick, 4))
+    maker_bid_px = max(min_quote_tick, min(maker_ask_px - min_quote_tick, maker_bid_px))
 
     ask_fee_u = float(pmus_fees.maker_fee(Fraction(maker_ask_px).limit_denominator(10_000), Fraction(1), is_combo=True))
     bid_fee_u = float(pmus_fees.maker_fee(Fraction(maker_bid_px).limit_denominator(10_000), Fraction(1), is_combo=True))
@@ -917,8 +1056,8 @@ def price_covered_rfq_two_sided(
     floor_per_100 = round(100.0 * ask_floor_per_unit, 4)
     fee_per_100 = round(100.0 * ask_fee_u, 4)
 
-    # Exact bid-side worst-case settlement PnL if requester hits our bid (`frechet_lo` worst-case combo value!)
-    bid_side_worst_pnl_usd = q_flt * (frechet_lo - maker_bid_px - bid_fee_u)
+    # Exact settlement worst-case P&L if requester sells combo to us (matches executor post-fill accounting 1-to-1!)
+    bid_side_worst_pnl_usd = -q_flt * (maker_bid_px + bid_fee_u)
 
     # Full two-sided collateral envelope: max(ask-side short BP, bid-side long BP)
     ask_bp_req = q_flt * (1.0 - maker_ask_px + ask_fee_u)
@@ -1020,6 +1159,7 @@ def price_covered_rfq_two_sided(
         residual_payoff_formula=residual_desc,
         policy=policy,
         constituent_leg_ids=constituent_ids,
+        constituent_signed_legs=constituent_signed,
     )
 
 

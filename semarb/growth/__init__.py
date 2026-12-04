@@ -105,6 +105,7 @@ from semarb.growth.capacity_combo_voi import (
 )
 from semarb.growth.coverable_policy import (
     CalibrationKind,
+    CommittedComboObligation,
     ConcreteOrderLeg,
     CoverCandidate,
     CoveredRFQQuotePlan,
@@ -117,6 +118,7 @@ from semarb.growth.coverable_policy import (
     SubBasketLPResult,
     SubBasketMarketInput,
     build_price_driven_disagreement_query,
+    compute_exact_residual_cover_capacity,
     evaluate_lot_continuation_actions,
     price_covered_rfq_two_sided,
     solve_variable_qty_subbasket_lp,
@@ -262,6 +264,7 @@ __all__ = [
     "benchmark_from_tape",
     "run_live_read_only_shadow_benchmark",
     "CalibrationKind",
+    "CommittedComboObligation",
     "ConcreteOrderLeg",
     "CoverCandidate",
     "CoveredRFQQuotePlan",
@@ -274,6 +277,7 @@ __all__ = [
     "SubBasketLPResult",
     "SubBasketMarketInput",
     "build_price_driven_disagreement_query",
+    "compute_exact_residual_cover_capacity",
     "evaluate_lot_continuation_actions",
     "price_covered_rfq_two_sided",
     "solve_variable_qty_subbasket_lp",

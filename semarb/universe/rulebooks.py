@@ -104,7 +104,7 @@ DEFAULT_SEC_CIKS: Mapping[str, str] = {
 # --------------------------------------------------------------------------- #
 
 
-PMUS_TERMS_PARSER_VERSION = "v2_credal_sections"
+PMUS_TERMS_PARSER_VERSION = "v3_open_world_provenance"
 
 _PDF_SECTION_HEADERS = (
     "Underlying",
@@ -178,20 +178,21 @@ def parse_pmus_product_terms_text(raw_text: str) -> tuple[str, dict[str, str], t
         if first_sent and first_sent not in agencies:
             agencies.insert(0, first_sent[:200])
 
-    # Structurally extract verifiable factual clauses from CFTC PDF text WITHOUT collapsing
-    # parameterized templates (`{rank}`, qualification contracts) into rigid hardcoded k guesses
-    # (honoring s1-lab `CredalComposition.lean`: retain open templates honestly!).
+    # Open-world provenance extraction (honoring `s1-lab/WorldConservativity.lean` & `CumulativeWorkspace.lean`):
+    # NEVER emit `has_tie_clause = "false"` from the absence of keyword substrings! Absence of a match
+    # remains omitted/open (`None`), so Stage 2 NEVER certifies an unverified PDF as tie-free.
     full_low = body.lower()
     product_name_low = sections.get("product_name", "").lower()
     underlying_low = sections.get("underlying", "").lower()
     is_param_rank_template = ("{rank}" in product_name_low) or ("{rank}" in underlying_low)
     sections["is_parameterized_rank_template"] = "true" if is_param_rank_template else "false"
-    sections["has_tie_clause"] = (
-        "true"
-        if any(tok in full_low for tok in ("multiple participants (ties)", "multiple winners", "dead heat", "co-winner", "ties:"))
-        else "false"
-    )
-    sections["has_tiebreak_rule"] = "true" if "tiebreak" in full_low else "false"
+    if any(
+        tok in full_low
+        for tok in ("multiple participants", "multiple winners", "dead heat", "co-winner", "ties:", "tie for", "tied for")
+    ):
+        sections["has_tie_clause"] = "true"
+    if "tiebreak" in full_low:
+        sections["has_tiebreak_rule"] = "true"
 
     legal_blob = " ".join((title.lower(), product_name_low, underlying_low, sections.get("settlement", "").lower()))
     is_single_winner_legal = (
