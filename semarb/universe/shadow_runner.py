@@ -660,10 +660,14 @@ def run_live_shadow_pass(
     rfq_limit: int = 50,
     rfq_enrich_max: int = 12,
     opra_underlyings: Sequence[str] | None = None,
+    ingestor: UniversalMarketIngestor | None = None,
+    store: UniversalShadowTapeStore | None = None,
 ) -> UniversalShadowReport:
     """Capture one live strictly-read-only universal snapshot, persist to SQLite, and evaluate."""
-    ingestor = UniversalMarketIngestor(rulebook_cache_dir=rulebook_cache_dir)
-    store = UniversalShadowTapeStore(db_path)
+    owns_ing = ingestor is None
+    owns_store = store is None
+    ing = ingestor or UniversalMarketIngestor(rulebook_cache_dir=rulebook_cache_dir)
+    st = store or UniversalShadowTapeStore(db_path)
     try:
         kwargs: dict[str, Any] = dict(
             pmus_max_events=pmus_max_events,
@@ -675,21 +679,24 @@ def run_live_shadow_pass(
         )
         if opra_underlyings is not None:
             kwargs["opra_underlyings"] = tuple(opra_underlyings)
-        snap = ingestor.capture_snapshot(**kwargs)
+        snap = ing.capture_snapshot(**kwargs)
         report, rfq_analyses = evaluate_universal_snapshot(snap)
-        store.record_snapshot(snap, rfq_analyses)
+        st.record_snapshot(snap, rfq_analyses)
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(json.dumps(asdict(report), indent=2, default=str), encoding="utf-8")
         return report
     finally:
-        store.close()
-        ingestor.close()
+        if owns_store:
+            st.close()
+        if owns_ing:
+            ing.close()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Stage 1 Universal Multi-Category Read-Only Shadow Pass")
     parser.add_argument("--db", type=Path, default=Path("data/tapes/universal_shadow_stage1.sqlite"))
     parser.add_argument("--report", type=Path, default=Path("data/universal_shadow_stage1_report.json"))
+    parser.add_argument("--rulebook-cache", type=Path, default=Path("data/rulebook_cache"))
     parser.add_argument("--pmus-max-events", type=int, default=800)
     parser.add_argument("--kalshi-max-events", type=int, default=400)
     parser.add_argument("--max-pmus-pdfs", type=int, default=25)
@@ -698,24 +705,41 @@ def main() -> None:
     parser.add_argument("--interval-sec", type=float, default=0.0)
     args = parser.parse_args()
 
-    for i in range(max(1, args.passes)):
-        rep = run_live_shadow_pass(
-            db_path=args.db,
-            report_path=args.report,
-            pmus_max_events=args.pmus_max_events,
-            kalshi_max_events=args.kalshi_max_events,
-            max_pmus_pdfs=args.max_pmus_pdfs,
-            rfq_limit=args.rfq_limit,
-        )
-        print(
-            f"[pass {i+1}/{args.passes}] events={rep.total_events} markets={rep.total_markets} "
-            f"rulebooks={rep.rulebook_docs_count} (pdfs={rep.pmus_pdf_docs_count}) "
-            f"opra={len(rep.opra_surfaces_summary)} rfqs={rep.total_rfqs_observed} "
-            f"spurious_ev_violations={rep.spurious_ev_violations_count} "
-            f"dinkelbach_mult={rep.dinkelbach_breadth_multiplier:.2f}x"
-        )
-        if i + 1 < args.passes and args.interval_sec > 0:
-            time.sleep(args.interval_sec)
+    # Reuse one persistent ingestor + store across passes so `UniverseStateTracker` accurately
+    # captures minute-1 brand-new listings and 3-axis ATMS rulebook/external-signal invalidation deltas!
+    ing = UniversalMarketIngestor(rulebook_cache_dir=args.rulebook_cache)
+    st = UniversalShadowTapeStore(args.db)
+    try:
+        total_passes = max(1, args.passes)
+        for i in range(total_passes):
+            try:
+                rep = run_live_shadow_pass(
+                    db_path=args.db,
+                    report_path=args.report,
+                    rulebook_cache_dir=args.rulebook_cache,
+                    pmus_max_events=args.pmus_max_events,
+                    kalshi_max_events=args.kalshi_max_events,
+                    max_pmus_pdfs=args.max_pmus_pdfs,
+                    rfq_limit=args.rfq_limit,
+                    ingestor=ing,
+                    store=st,
+                )
+                print(
+                    f"[pass {i+1}/{total_passes}] events={rep.total_events} markets={rep.total_markets} "
+                    f"novel_evs={rep.novel_events_count} novel_mkts={rep.novel_markets_count} "
+                    f"rulebooks={rep.rulebook_docs_count} (pdfs={rep.pmus_pdf_docs_count}) "
+                    f"opra={len(rep.opra_surfaces_summary)} rfqs={rep.total_rfqs_observed} "
+                    f"spurious_ev_violations={rep.spurious_ev_violations_count} "
+                    f"dinkelbach_mult={rep.dinkelbach_breadth_multiplier:.2f}x",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(f"[pass {i+1}/{total_passes}] transient error: {exc!r}", flush=True)
+            if i + 1 < total_passes and args.interval_sec > 0:
+                time.sleep(args.interval_sec)
+    finally:
+        st.close()
+        ing.close()
 
 
 if __name__ == "__main__":

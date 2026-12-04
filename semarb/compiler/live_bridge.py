@@ -750,16 +750,17 @@ def compile_and_certify_portfolio(
 
 
 class CellStatus(enum.Enum):
-    """Epistemic status of one joint outcome cell in a multi-contract world space.
+    """Legacy Sprint-1 pairwise-audit cell status (kept strictly for backward-compatible unit tests).
 
-    Preserves `UNDETERMINED` (examined yet genuinely open under supplied governing text) distinctly
-    from `UNEXAMINED` (not yet evaluated), `FEASIBLE` (witnessed possible), and `IMPOSSIBLE` (ruled out).
+    NOTE: The unified Stage 1–3 architecture (`semarb.universe` + `semarb.latent.world_model` /
+    `controller` + `semarb.growth.s1_seam`) eliminates slow-reader triage (`UNEXAMINED`) completely
+    in favor of continuous System One `S1BeliefPacket` credal laws and Pillar 6 Funded `VoI_C(Z)`.
     """
 
     FEASIBLE = "feasible"
     IMPOSSIBLE = "impossible"
     UNDETERMINED = "undetermined"
-    UNEXAMINED = "unexamined"
+    UNEXAMINED = "unexamined"  # Legacy-only: forbidden in Stage 1-3 live trading pipeline!
 
 
 @dataclass(frozen=True, slots=True)

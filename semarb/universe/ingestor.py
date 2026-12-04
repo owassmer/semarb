@@ -155,10 +155,23 @@ def _infer_pmus_event_structure(raw_ev: Mapping[str, Any], active_mkts: Sequence
     """
     if len(active_mkts) < 2:
         return False, ""
-    # 1. Explicit numeric lines (`line` populated on >= 2 active markets -> directional ladder)
-    lines = [_frac(m.get("line")) for m in active_mkts]
-    if sum(1 for x in lines if x is not None) >= 2:
-        return False, "PMUS_DIR"
+    # 1. Explicit numeric lines (`line` populated on >= 2 active markets sharing the SAME subject/base!)
+    #    Prevents multi-team events like `nba-2027-04-11-wintotals` (`...-atl`, `...-bos`, `...-chi`)
+    #    from being misclassified as a single monotone ladder!
+    line_mkts = [m for m in active_mkts if _frac(m.get("line")) is not None]
+    if len(line_mkts) >= 2:
+        # In PMUS slugs, a true single-subject ladder shares the prefix before the numeric threshold token
+        # (e.g. `tsc-epl-cfc-liv-2026-12-05-1pt5` & `-2pt5`, or `aachc-epl-pts-2027-05-30-cfc-60pts` & `-65pts`),
+        # and the final token contains a digit (threshold), whereas multi-team events end in team codes (`-atl`, `-bos`).
+        by_base: dict[str, int] = {}
+        for m in line_mkts:
+            slug = str(m.get("slug") or "")
+            if "-" in slug:
+                base, tail = slug.rsplit("-", 1)
+                if any(ch.isdigit() for ch in tail):
+                    by_base[base] = by_base.get(base, 0) + 1
+        if any(cnt >= 2 for cnt in by_base.values()):
+            return False, "PMUS_DIR"
     # 2. Explicit structured `assetPriceTerms`
     apts = [m.get("assetPriceTerms") for m in active_mkts if isinstance(m.get("assetPriceTerms"), Mapping)]
     if len(apts) >= 2:
@@ -301,7 +314,8 @@ class UniversalMarketIngestor:
         body = r.json() if r.headers.get("content-type", "").startswith("application/json") else r.text
         return r.status_code, body
 
-    def fetch_pmus_book(self, slug: str) -> OrderBookLadder | None:
+    def fetch_pmus_book(self, slug: str, *, min_api_qty: Fraction = Fraction(1)) -> OrderBookLadder | None:
+        """Fetch live L2 book and filter out sub-1-contract retail dust not executable via integer REST API."""
         try:
             r = self.http.get(f"{PMUS_GATEWAY}/markets/{slug}/book")
             if r.status_code != 200:
@@ -312,12 +326,12 @@ class UniversalMarketIngestor:
             for row in md.get("bids") or []:
                 px = _clamp_prob_frac(_frac(row.get("px")))
                 qty = _frac(row.get("qty"))
-                if px is not None and qty is not None and qty > 0:
+                if px is not None and qty is not None and qty >= min_api_qty:
                     bids.append(PriceLevel(price=px, quantity=qty))
             for row in md.get("offers") or []:
                 px = _clamp_prob_frac(_frac(row.get("px")))
                 qty = _frac(row.get("qty"))
-                if px is not None and qty is not None and qty > 0:
+                if px is not None and qty is not None and qty >= min_api_qty:
                     asks.append(PriceLevel(price=px, quantity=qty))
             if not bids and not asks:
                 return None
