@@ -25,6 +25,7 @@ from typing import Any, Mapping, Sequence
 
 from semarb.core.epistemic import Number, as_fraction
 from semarb.dynamic.dated_filtration import VenueKind
+from semarb.growth.async_execution import FillInterval, PendingOrder, joint_worst_case_pnl
 from semarb.live.feeds import _frac
 
 
@@ -357,8 +358,8 @@ def compute_dual_outcome_risk(
 
     min_q = base_q
     max_q = base_q
-    worst_loss = max(Fraction(0), base_q * mark) if base_q > 0 else max(Fraction(0), (-base_q) * (Fraction(1) - mark))
     has_uncertain = False
+    pending_for_inst: list[PendingOrder] = []
 
     for uo in pending_orders:
         if uo.instrument_id != instrument_id:
@@ -367,6 +368,14 @@ def compute_dual_outcome_risk(
         if lo_f != hi_f or not uo.report.confirmed_terminal:
             has_uncertain = True
         sign = Fraction(1) if uo.side == "buy_yes" else Fraction(-1)
+        pending_for_inst.append(
+            PendingOrder(
+                contract_idx=0,
+                sign=sign,
+                price=uo.limit_price,
+                fills=FillInterval(lo_f, hi_f),
+            )
+        )
         if sign > 0:
             min_q += lo_f
             max_q += hi_f
@@ -374,26 +383,12 @@ def compute_dual_outcome_risk(
             min_q -= hi_f
             max_q -= lo_f
 
-    # Exact worst-case liquidation loss at extreme boundary outcome (settle 0 if long YES, settle 1 if short YES):
-    # For any final net position q_f, holding to settlement can lose up to q_f * mark (if long) or |q_f| * (1-mark) (if short),
-    # plus potential additional notional committed by pending orders filling at limit_price.
-    candidate_losses: list[Fraction] = []
-    for q_end in (min_q, max_q):
-        if q_end > 0:
-            candidate_losses.append(q_end * max(mark, Fraction(1, 2)))
-        elif q_end < 0:
-            candidate_losses.append((-q_end) * max(Fraction(1) - mark, Fraction(1, 2)))
-        else:
-            candidate_losses.append(Fraction(0))
-    # Also include exact worst-case cash at risk for any pending buy/sell filling at limit_price
-    extra_notional = Fraction(0)
-    for uo in pending_orders:
-        if uo.instrument_id != instrument_id:
-            continue
-        _, hi_f = uo.report.fill_interval
-        unit_risk = uo.limit_price if uo.side == "buy_yes" else (Fraction(1) - uo.limit_price)
-        extra_notional += hi_f * unit_risk
-    worst_loss = max(max(candidate_losses), extra_notional)
+    # Exact joint cash+inventory mark-to-settlement worst-case loss across BOTH binary settlements
+    # y ∈ {0, 1} and the full fill hyper-rectangle ∏ [lo_i, hi_i] (`SemArb.jointCashInventory_min_exact`).
+    # Carries cash and signed inventory inside the SAME scenario (fixes naive max(mark, notional) bug!).
+    risk_y0 = joint_worst_case_pnl((base_q,), (mark,), (Fraction(0),), pending_for_inst)
+    risk_y1 = joint_worst_case_pnl((base_q,), (mark,), (Fraction(1),), pending_for_inst)
+    worst_loss = max(risk_y0.worst_loss, risk_y1.worst_loss)
 
     # Strictly safe reducible size across BOTH boundary outcomes (never flips sign in either world!)
     if min_q > 0 and max_q > 0:

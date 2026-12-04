@@ -58,6 +58,7 @@ from semarb.core.epistemic import B3, FactualContradiction, Number, Settlement, 
 from semarb.core.exact_lp import LPStatus, StandardFormLP, solve as solve_exact_lp
 from semarb.core.factor_graph import SemanticFactorGraph, World
 from semarb.dynamic.dated_filtration import VenueKind
+from semarb.growth.async_execution import exact_proper_subset_min
 from semarb.live.feeds import LiveBookSnapshot, _frac, _parse_iso_ms
 
 
@@ -533,6 +534,78 @@ def _certify_compiled_market(
                         adversarial_world=adv_world,
                     )
                 )
+    elif evaluate_partial_fills and len(active_idx) > 6:
+        # Exact O(n) arbitrary-size nonempty proper-subset partial-fill certification via clique-additive
+        # minimization + `proper_subset_partial_fill_exact` (ZERO `n > 6` cutoff!).
+        n = len(port)
+        oracle = market.graph.oracle()
+        leg_costs = {i: market.instruments[i].book.cost(port[i]) for i in active_idx}
+
+        def _min_neg_over(subset_indices: Sequence[int]) -> tuple[Fraction, Any]:
+            psi = [Fraction(0)] * market.graph.num_states
+            for idx in subset_indices:
+                pos = port[idx]
+                inst = market.instruments[idx]
+                lc = leg_costs[idx]
+                base = market.graph.state_range(inst.clique)[0]
+                for local, interval in enumerate(inst.payoffs):
+                    r_val = pos * (interval.lo if pos > 0 else interval.hi) - lc
+                    if r_val < 0:
+                        psi[base + local] += r_val
+            res = oracle.minimize(tuple(psi))
+            if res is None:
+                raise RuntimeError("market factor graph is empty during partial-fill certification")
+            return res.value, res.world
+
+        def _world_leg_pnls(world: Any) -> list[Fraction]:
+            pbox = market.payoff_box(world)
+            out: list[Fraction] = []
+            for idx in active_idx:
+                pos = port[idx]
+                iv = pbox[idx]
+                out.append(pos * (iv.lo if pos > 0 else iv.hi) - leg_costs[idx])
+            return out
+
+        min_all, w_star = _min_neg_over(active_idx)
+        r_star = _world_leg_pnls(w_star)
+        neg_local = [k for k, val in enumerate(r_star) if val < 0]
+        attaining_subset: tuple[int, ...]
+        if 0 < len(neg_local) < len(active_idx):
+            attaining_subset = tuple(active_idx[k] for k in neg_local)
+        elif len(neg_local) == len(active_idx):
+            best_val: Fraction | None = None
+            best_sub: tuple[int, ...] = tuple(active_idx[:-1])
+            for drop_k in range(len(active_idx)):
+                cand_idx = [idx for k, idx in enumerate(active_idx) if k != drop_k]
+                c_val, c_world = _min_neg_over(cand_idx)
+                c_pnls = _world_leg_pnls(c_world)
+                c_neg = [idx for k, idx in enumerate(active_idx) if k != drop_k and c_pnls[k] < 0]
+                if not c_neg:
+                    continue
+                if best_val is None or c_val < best_val:
+                    best_val = c_val
+                    best_sub = tuple(c_neg)
+            attaining_subset = best_sub
+        else:
+            prop_res = exact_proper_subset_min(r_star)
+            attaining_subset = tuple(active_idx[k] for k in prop_res.attaining_indices)
+
+        sub_set = set(attaining_subset)
+        sub_port = tuple(port[i] if i in sub_set else Fraction(0) for i in range(n))
+        pcert = certify_portfolio(market, sub_port)
+        net_pnl = pcert.payoff_lower_bound - pcert.execution_cost
+        max_part_loss = max(Fraction(0), -net_pnl)
+        adv_world = receipt.decode_world(pcert.worst_world) if pcert.worst_world is not None else {}
+        contingencies.append(
+            PartialFillContingency(
+                filled_contract_ids=tuple(contract_ids[i] for i in attaining_subset),
+                missing_contract_ids=tuple(contract_ids[i] for i in active_idx if i not in sub_set),
+                partial_cost_usd=pcert.execution_cost,
+                worst_case_payoff_usd=pcert.payoff_lower_bound,
+                worst_case_net_pnl_usd=net_pnl,
+                adversarial_world=adv_world,
+            )
+        )
 
     return CertifiedBasketReport(
         fixing_keys=fixing_keys,
@@ -624,6 +697,16 @@ def _build_settlement_programs(
     return programs, tuple(unique_fks), contract_to_var
 
 
+def _apply_venue_executability(
+    venues: Sequence[VenueKind],
+    books: Sequence[OrderBookLadder],
+) -> tuple[OrderBookLadder, ...]:
+    """Enforce `executable_subset_monotone`: non-executable signal venues (`PM_INTL_SIGNAL`) carry
+    strictly empty executable order books (`w_i ≡ 0`) so signal-only quotes never certify live arb."""
+    empty = OrderBookLadder((), ())
+    return tuple(empty if v is VenueKind.PM_INTL_SIGNAL else b for v, b in zip(venues, books))
+
+
 def compile_and_certify_portfolio(
     specs: Sequence[SettlementSpec],
     books: Sequence[OrderBookLadder],
@@ -642,10 +725,12 @@ def compile_and_certify_portfolio(
     if not specs or len(specs) != len(books):
         raise ValueError("specs and books must be non-empty and have equal length")
 
+    venues = tuple(sp.venue for sp in specs)
+    exec_books = _apply_venue_executability(venues, books)
     programs, unique_fks, _ = _build_settlement_programs(specs, share_candidate_lattice=False)
     market, receipt = RulebookCompiler.compile_market(
         programs,
-        books,
+        exec_books,
         fact_constraints=fact_constraints,
     )
     report = _certify_compiled_market(
@@ -653,7 +738,7 @@ def compile_and_certify_portfolio(
         receipt,
         fixing_keys=unique_fks,
         contract_ids=tuple(sp.contract_id for sp in specs),
-        venues=tuple(sp.venue for sp in specs),
+        venues=venues,
         evaluate_partial_fills=evaluate_partial_fills,
     )
     return market, report
@@ -667,12 +752,13 @@ def compile_and_certify_portfolio(
 class CellStatus(enum.Enum):
     """Epistemic status of one joint outcome cell in a multi-contract world space.
 
-    Crucially distinguishes `UNEXAMINED` (not yet read/audited — never presupposed to be genuinely
-    feasible or genuinely impossible) from verified `FEASIBLE` and `IMPOSSIBLE`.
+    Preserves `UNDETERMINED` (examined yet genuinely open under supplied governing text) distinctly
+    from `UNEXAMINED` (not yet evaluated), `FEASIBLE` (witnessed possible), and `IMPOSSIBLE` (ruled out).
     """
 
     FEASIBLE = "feasible"
     IMPOSSIBLE = "impossible"
+    UNDETERMINED = "undetermined"
     UNEXAMINED = "unexamined"
 
 
@@ -814,13 +900,35 @@ class JointCellSpec:
         return tuple(sorted(c for c, ev in self.cells.items() if ev.status is CellStatus.UNEXAMINED))
 
     @property
+    def undetermined_cells(self) -> tuple[str, ...]:
+        return tuple(sorted(c for c, ev in self.cells.items() if ev.status is CellStatus.UNDETERMINED))
+
+    @property
+    def open_cells(self) -> tuple[str, ...]:
+        """Cells neither confirmed feasible nor ruled impossible (`UNEXAMINED` union `UNDETERMINED`)."""
+        return tuple(
+            sorted(
+                c
+                for c, ev in self.cells.items()
+                if ev.status in (CellStatus.UNEXAMINED, CellStatus.UNDETERMINED)
+            )
+        )
+
+    @property
     def conservative_world_cells(self) -> tuple[str, ...]:
-        """All cells not yet ruled out (`FEASIBLE` union `UNEXAMINED`)."""
+        """All cells not ruled out (`FEASIBLE` union `UNDETERMINED` union `UNEXAMINED`)."""
         return tuple(sorted(c for c, ev in self.cells.items() if ev.status is not CellStatus.IMPOSSIBLE))
 
     @property
     def has_unexamined(self) -> bool:
-        return any(ev.status is CellStatus.UNEXAMINED for ev in self.cells.values())
+        return any(ev.status in (CellStatus.UNEXAMINED, CellStatus.UNDETERMINED) for ev in self.cells.values())
+
+    @property
+    def established_relation(self) -> str | None:
+        """Return the established logical relation ONLY when zero cells remain open (`UNEXAMINED`/`UNDETERMINED`)."""
+        if self.has_unexamined:
+            return None
+        return self.derived_relation(self.conservative_world_cells)
 
     def derived_relation(self, cells: Sequence[str] | None = None) -> str:
         target = tuple(cells) if cells is not None else self.conservative_world_cells
@@ -900,11 +1008,12 @@ def compile_joint_cell_market(
     """
     if len(books) != len(cell_spec.contract_ids):
         raise ValueError("books length must match cell_spec.contract_ids length")
+    exec_books = _apply_venue_executability(cell_spec.venues, books)
     admissible = tuple(allowed_cells) if allowed_cells is not None else cell_spec.conservative_world_cells
     programs, joint_constraint = _build_joint_cell_programs_and_constraint(cell_spec, admissible)
     market, receipt = RulebookCompiler.compile_market(
         programs,
-        books,
+        exec_books,
         fact_constraints=(joint_constraint,),
     )
     report = _certify_compiled_market(
@@ -967,12 +1076,14 @@ def evaluate_joint_cell_voi_bracket(
     """
     if len(books) != len(cell_spec.contract_ids):
         raise ValueError("books length must match cell_spec.contract_ids length")
+    exec_books = _apply_venue_executability(cell_spec.venues, books)
     thresh = as_fraction(materiality_threshold)
     k = len(cell_spec.contract_ids)
     cons_cells = cell_spec.conservative_world_cells
     if not cons_cells:
         raise FactualContradiction(f"{cell_spec.pair_id}: conservative world space is empty")
     cons_set = set(cons_cells)
+    witnessed_set = set(cell_spec.feasible_cells)
 
     if optimistic_cells is not None:
         opt_norm = tuple(sorted({_validate_cell_label(c, k) for c in optimistic_cells}))
@@ -980,6 +1091,10 @@ def evaluate_joint_cell_voi_bracket(
             raise ValueError("optimistic_cells must be non-empty")
         if not set(opt_norm) <= cons_set:
             raise ValueError("optimistic_cells must be a subset of conservative_world_cells")
+        if not witnessed_set <= set(opt_norm):
+            raise ValueError(
+                f"optimistic_cells {opt_norm} cannot discard already-witnessed FEASIBLE cells {sorted(witnessed_set - set(opt_norm))}"
+            )
         candidate_opts: list[tuple[str, ...]] = [opt_norm]
     elif not cell_spec.has_unexamined:
         candidate_opts = [cons_cells]
@@ -1010,7 +1125,7 @@ def evaluate_joint_cell_voi_bracket(
         rep = analyze_interpretation_disagreement(
             programs,
             programs,
-            books,
+            exec_books,
             constraints_1=(opt_constraint,),
             constraints_2=(cons_constraint,),
             materiality_threshold=thresh,
@@ -1588,6 +1703,8 @@ class TWAPFlipCertificate:
     missing_ambiguity_band_bps: Fraction
     is_missing_band_ambiguous: bool  # True if live spot lies INSIDE the missing-sample flip ambiguity interval!
     deterministic_outcome: str | None  # "YES" | "NO" | None (guaranteed even across missing bounds when remaining == 0)
+    breakeven_missing_avg: Fraction | None = None
+    missing_bounds_supplied: bool = True
 
 
 def compute_twap_flip_bounds(
@@ -1603,9 +1720,10 @@ def compute_twap_flip_bounds(
 ) -> TWAPFlipCertificate:
     """Compute exact deterministic TWAP flip thresholds in `Fraction` arithmetic.
 
-    If `missing_samples > 0` and `(missing_price_lo, missing_price_hi)` are not supplied, conservatively
-    bounds the missing ticks using `[min(obs, spot) * 0.995, max(obs, spot) * 1.005]` (explicitly marking
-    ambiguity whenever spot lies inside the resulting flip interval!).
+    NEVER invents arbitrary price bands for missing official samples: if `missing_samples > 0`
+    and `(missing_price_lo, missing_price_hi)` are not explicitly supplied, reports exact
+    `breakeven_missing_avg` and marks the certificate ambiguous unless nonnegativity alone
+    (`obs_sum >= target_sum`) already guarantees YES.
     """
     k_strike = as_fraction(strike)
     spot = as_fraction(live_spot)
@@ -1619,24 +1737,54 @@ def compute_twap_flip_bounds(
 
     obs_sum = sum(obs_used, Fraction(0))
     obs_mean = (obs_sum / k_obs) if k_obs > 0 else spot
+    target_sum = n_tot * k_strike
 
+    bounds_supplied = True
+    breakeven_missing: Fraction | None = None
     if missing > 0:
+        if rem == 0:
+            breakeven_missing = (target_sum - obs_sum) / missing
         if missing_price_lo is not None and missing_price_hi is not None:
             m_lo = as_fraction(missing_price_lo)
             m_hi = as_fraction(missing_price_hi)
             if m_lo > m_hi:
                 m_lo, m_hi = m_hi, m_lo
         else:
-            all_seen = obs_used + [spot]
-            m_lo = min(all_seen) * Fraction(995, 1000)
-            m_hi = max(all_seen) * Fraction(1005, 1000)
+            bounds_supplied = False
+            m_lo = None
+            m_hi = None
     else:
         m_lo = None
         m_hi = None
 
+    if missing > 0 and not bounds_supplied:
+        det_unbounded: str | None = None
+        if rem == 0:
+            if (tie_goes_to_yes and obs_sum >= target_sum) or (not tie_goes_to_yes and obs_sum > target_sum):
+                det_unbounded = "YES"
+        return TWAPFlipCertificate(
+            strike=k_strike,
+            total_samples=n_tot,
+            elapsed_samples=elap,
+            observed_samples=k_obs,
+            missing_samples=missing,
+            remaining_samples=rem,
+            observed_mean=obs_mean,
+            missing_price_lo=None,
+            missing_price_hi=None,
+            required_remaining_avg_optimistic_yes=None,
+            required_remaining_avg_pessimistic_yes=None,
+            live_spot=spot,
+            conservative_flip_margin_bps=Fraction(0),
+            missing_ambiguity_band_bps=Fraction(0),
+            is_missing_band_ambiguous=(det_unbounded is None),
+            deterministic_outcome=det_unbounded,
+            breakeven_missing_avg=breakeven_missing,
+            missing_bounds_supplied=False,
+        )
+
     sum_lo = obs_sum + (missing * m_lo if m_lo is not None else Fraction(0))
     sum_hi = obs_sum + (missing * m_hi if m_hi is not None else Fraction(0))
-    target_sum = n_tot * k_strike
 
     if rem == 0:
         det: str | None = None
@@ -1668,6 +1816,8 @@ def compute_twap_flip_bounds(
             missing_ambiguity_band_bps=Fraction(0),
             is_missing_band_ambiguous=amb,
             deterministic_outcome=det,
+            breakeven_missing_avg=breakeven_missing,
+            missing_bounds_supplied=True,
         )
 
     # Required average over the remaining `rem` ticks to reach `target_sum`:
