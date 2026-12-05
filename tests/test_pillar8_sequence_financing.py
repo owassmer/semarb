@@ -20,6 +20,7 @@ from semarb.growth.coverable_policy import (
     LotActionKind,
     compute_lot_encumbrance_and_proceeds,
     compute_pooled_portfolio_cover_capacity,
+    compute_post_action_cover_capacity_bounds,
     evaluate_lot_continuation_actions,
     price_covered_rfq_two_sided,
 )
@@ -479,9 +480,16 @@ def test_generalized_entailment_cover_multihop_contrapositive_k2_cardinality_and
     assert rec_block.accepted is False and "encumbered_cover_lot_exit_blocked" in (rec_block.block_reason or "")
     # 2) Double-promising to `btc-120k ∧ B` is HARD-BLOCKED (`0.0`)!
     assert compute_pooled_portfolio_cover_capacity([("btc-120k", "SIDE_BUY"), ("leg-B", "SIDE_BUY")], owned_inventory=inv_after, entailment_graph=g) == 0.0
-    # 3) Disjoint residuals `btc-120k ∧ ¬B` AND `btc-100k ∧ ¬(btc-110k)` remain 100% COVERED (`10.0`)!
+    # 3) Disjoint residual `btc-120k ∧ ¬B` stays 100% COVERED (`10.0`) across ALL fractional worlds!
+    #    Whereas `btc-100k ∧ ¬(btc-110k)` vanishes at Boolean corners yet loses `-2.5` at fractional
+    #    `(btc-100k=0.5, btc-110k=0.5, B=1.0)` -> post-action fractional verifier catches it (`q_cert == 0.0`, `q_hi == 10.0`)!
     assert compute_pooled_portfolio_cover_capacity([("btc-120k", "SIDE_BUY"), ("leg-B", "SIDE_SELL")], owned_inventory=inv_after, entailment_graph=g) == 10.0
-    assert compute_pooled_portfolio_cover_capacity([("btc-100k", "SIDE_BUY"), ("btc-110k", "SIDE_SELL")], owned_inventory=inv_after, entailment_graph=g) == 10.0
+    q_cert_frac, q_hi_frac = compute_post_action_cover_capacity_bounds(
+        [("btc-100k", "SIDE_BUY"), ("btc-110k", "SIDE_SELL")],
+        owned_inventory=inv_after,
+        entailment_graph=g,
+    )
+    assert q_cert_frac == 0.0 and q_hi_frac == 10.0
 
     # Time ladder: owning `cut-dec31` covers `cut-jun30 ∧ D`!
     lot_dec = InventoryLot(VenueKind.PMUS, "cut-dec31", Fraction(10), Fraction("0.45"), lot_id="ldec", acquired_at_ms=100)
@@ -666,3 +674,340 @@ def test_ranked_sequence_voi_honest_continuation_bounds_and_paper_bankroll_conse
     rec2 = eng.reconcile_live_accounts_read_only()
     assert abs(rec2.unattributed_cash_drift_usd) < 1e-6
     assert abs(eng.free_bp_by_venue[VenueKind.PMUS] - 55.4499) < 1e-6
+
+
+# --------------------------------------------------------------------------- #
+# 7. Pillar 8.2 — Post-Action Successor Portfolio, Fractional Bisection,
+#    Attainable Incremental Delivery Pricing & Prefix Cash Feasibility
+# --------------------------------------------------------------------------- #
+
+
+def test_post_fill_customer2_selected_by_allocator_despite_zero_free_exitable_qty() -> None:
+    """Codex Bug 1 permanently closed: `+10 A` with filled `-10 AB` has `free_exitable_qty == 0`
+    yet `10.0` complementary residual capacity -> controller allocator MUST select Customer 2!"""
+    now_ms = 1_700_000_000_000
+    lot_a = InventoryLot(VenueKind.PMUS, "leg-A", Fraction(10), Fraction("0.40"), lot_id="lA", acquired_at_ms=100)
+    short_ab = InventoryLot(
+        VenueKind.PMUS, "crossd-AB", Fraction(-10), Fraction("0.45"),
+        is_combo=True, combo_legs=(("leg-A", "SIDE_BUY"), ("leg-B", "SIDE_BUY")),
+        lot_id="sAB", acquired_at_ms=200,
+    )
+    rfq_c2 = _mk_rfq("rfq-AnB", "crossd-AnB", [("leg-A", "SIDE_BUY"), ("leg-B", "SIDE_SELL")], qty="10")
+    ctrl = UniversalBothSidesController()
+
+    # Case A: Customer 2 arrives ALONE after Customer 1 is filled
+    snap_alone = UniversalSnapshot("s-c2-alone", now_ms, events=(), rfqs=(rfq_c2,))
+    summ = ctrl.run_cycle(snap_alone, owned_inventory=[lot_a, short_ab], pmus_budget_usd=100.0, kalshi_budget_usd=0.0)
+    assert summ.covered_rfq_plans[0].policy is not None and summ.covered_rfq_plans[0].policy.executable_ready is True
+    assert summ.sequence_allocation is not None
+    assert "covered_rfq:rfq-AnB" in summ.sequence_allocation.selected_candidate_ids
+
+    # Execute through Stage 3 engine -> accepted cleanly!
+    eng = UniversalExecutionEngine(execution_mode=ExecutionMode.PAPER_ONLY, starting_pmus_cash_usd=100.0, starting_kalshi_cash_usd=0.0)
+    eng.owned_inventory = [lot_a, short_ab]
+    recs = eng.process_controller_cycle(summ, dry_run=True)
+    assert len(recs) == 1 and recs[0].accepted is True
+
+    # Case B: TWO incompatible Customer-2 RFQs (`6 A(1-B)C` vs `10 A(1-B)D`) arrive on `+10 A - 10 AB`
+    # (`free_exitable_qty == 0`!) -> allocator MUST select higher-value `10 A(1-B)D` (NOT reject both!)
+    rfq_c2_small = _mk_rfq("rfq-AnBC", "crossd-AnBC", [("leg-A", "SIDE_BUY"), ("leg-B", "SIDE_SELL"), ("leg-C", "SIDE_BUY")], qty="6")
+    rfq_c2_big = _mk_rfq("rfq-AnBD", "crossd-AnBD", [("leg-A", "SIDE_BUY"), ("leg-B", "SIDE_SELL"), ("leg-D", "SIDE_BUY")], qty="10")
+    snap_two = UniversalSnapshot("s-c2-two", now_ms, events=(), rfqs=(rfq_c2_small, rfq_c2_big))
+    summ_two = ctrl.run_cycle(snap_two, owned_inventory=[lot_a, short_ab], pmus_budget_usd=100.0, kalshi_budget_usd=0.0)
+    assert summ_two.sequence_allocation is not None
+    assert set(summ_two.sequence_allocation.selected_candidate_ids) == {"covered_rfq:rfq-AnBD"}
+
+
+def test_post_action_global_fractional_capacity_and_bisection_tranche() -> None:
+    """Codex Bug 2 permanently closed (`post_action_global_residual_iff_safe_tranche`):
+    Conditioning on `H(w) = 1` overstates fractional capacity under `B <= A`; post-action global
+    verification returns exact `q_cert = 0.0` on `+10A - 10BD` vs `A(1-B)`, and bisects cleanly
+    to certified tranche `q_cert = 5.0` (with refinement gap `[5.0, 10.0]`) on `+10A - 5BD`!"""
+    g = EntailmentCoverGraph(edges=(EntailmentEdge(("leg-A", "SIDE_BUY"), ("leg-B", "SIDE_BUY"), 0.0, True),))
+    lot_a = InventoryLot(VenueKind.PMUS, "leg-A", Fraction(10), Fraction("0.50"), lot_id="lA", acquired_at_ms=100)
+    short_bd_10 = InventoryLot(
+        VenueKind.PMUS, "crossd-BD", Fraction(-10), Fraction("0.40"),
+        is_combo=True, combo_legs=(("leg-B", "SIDE_BUY"), ("leg-D", "SIDE_BUY")),
+        lot_id="sBD10", acquired_at_ms=200,
+    )
+    short_bd_5 = InventoryLot(
+        VenueKind.PMUS, "crossd-BD", Fraction(-5), Fraction("0.40"),
+        is_combo=True, combo_legs=(("leg-B", "SIDE_BUY"), ("leg-D", "SIDE_BUY")),
+        lot_id="sBD5", acquired_at_ms=200,
+    )
+    # Fully encumbered at fractional (0.5, 0.5, 1): `R = 0`, `H = 0.25` -> `q_cert == 0.0`, `q_hi == 10.0`!
+    q_cert_0, q_hi_0 = compute_post_action_cover_capacity_bounds(
+        [("leg-A", "SIDE_BUY"), ("leg-B", "SIDE_SELL")],
+        owned_inventory=[lot_a, short_bd_10],
+        entailment_graph=g,
+    )
+    assert q_cert_0 == 0.0 and q_hi_0 == 10.0
+
+    # Partially encumbered (`-5 BD` on `+10 A`): bisection certifies `q_cert = 5.0` immediately while retaining `q_hi = 10.0`!
+    q_cert_5, q_hi_5 = compute_post_action_cover_capacity_bounds(
+        [("leg-A", "SIDE_BUY"), ("leg-B", "SIDE_SELL")],
+        owned_inventory=[lot_a, short_bd_5],
+        entailment_graph=g,
+    )
+    assert abs(q_cert_5 - 5.0) < 1e-4 and q_hi_5 == 10.0
+
+
+def test_successor_residual_incremental_delivery_pricing_and_breakeven_acceptance() -> None:
+    """Realizes Lean `successor_residual_incremental_delivery_pricing`: unlocks attainable
+    Customer-1 asks below sunk parent cost `c_A` while keeping honest EMPIRICAL_CALIBRATED tag,
+    bounded standalone drawdown, and exact break-even second-customer acceptance probability!"""
+    lot_a = InventoryLot(VenueKind.PMUS, "leg-A", Fraction(10), Fraction("0.75"), lot_id="lA", acquired_at_ms=100)
+    rfq_ab = _mk_rfq("rfq-AB-att", "crossd-AB", [("leg-A", "SIDE_BUY"), ("leg-B", "SIDE_BUY")], qty="10", leg_bid="0.40", leg_ask="0.44")
+
+    # Standalone mode demands ask > $0.76 (unattainable for a $0.40 combo!)
+    p_standalone = price_covered_rfq_two_sided(rfq_ab, owned_inventory=[lot_a])
+    assert p_standalone is not None and p_standalone.maker_ask_price is not None
+    assert p_standalone.maker_ask_price > 0.75
+
+    # Successor-incremental mode with evidenced successor residual `[0.38, 0.42]` & $4.00 standalone drawdown budget:
+    p_inc = price_covered_rfq_two_sided(
+        rfq_ab,
+        owned_inventory=[lot_a],
+        successor_residual_bounds=(0.38, 0.42),
+        max_standalone_drawdown_usd=4.00,
+        expected_second_customer_net_unit=0.41,
+        fallback_residual_unit=0.0,
+    )
+    assert p_inc is not None and p_inc.policy is not None and p_inc.maker_ask_price is not None
+    assert p_inc.policy.executable_ready is True
+    assert p_inc.maker_ask_price < 0.42  # Attainable public-market ask (~$0.38)!
+    # Strictly EMPIRICAL_CALIBRATED (NEVER falsely stamped SETTLEMENT_FLOOR_CERTIFIED when ask < c_A!)
+    assert p_inc.policy.calibration_kind is CalibrationKind.EMPIRICAL_CALIBRATED
+    assert p_inc.policy.diagnostics["standalone_ask_floor_usd"] < 0.0
+    assert p_inc.policy.diagnostics["incremental_sequence_surplus_usd"] > 0.0
+    be_c2 = p_inc.policy.diagnostics["breakeven_second_customer_acceptance_prob"]
+    assert be_c2 is not None and 0.85 < be_c2 < 1.0  # Exact break-even Customer-2 acceptance!
+
+    # Too-tight standalone drawdown budget ($1.00 < $3.80 standalone loss) MUST hard-block!
+    p_blocked = price_covered_rfq_two_sided(
+        rfq_ab,
+        owned_inventory=[lot_a],
+        successor_residual_bounds=(0.38, 0.42),
+        max_standalone_drawdown_usd=1.00,
+    )
+    assert p_blocked is not None and p_blocked.policy is not None
+    assert p_blocked.policy.executable_ready is False
+    assert "standalone_drawdown_exceeds_budget" in (p_blocked.policy.block_reason or "")
+
+
+def test_prefix_cash_feasibility_blocks_phase2_when_phase1_exit_misses() -> None:
+    """Realizes Lean `prefix_cash_feasibility_under_partial_release`: if a coupled Phase-1 exit
+    misses (0 filled), Phase-2 entries depending on that cash are cleanly blocked and cash >= 0!"""
+    from semarb.live.execution_state import OrderLifecycleState
+    from semarb.live.universal_executor import ParsedV2OrderResponse
+
+    now_ms = 1_700_000_000_000
+    lot = InventoryLot(VenueKind.PMUS, "leg-exit", Fraction(10), Fraction("0.50"), lot_id="l_exit", acquired_at_ms=100)
+    m_exit = UniversalMarket(
+        venue=VenueKind.PMUS, market_id="leg-exit", event_id="ev-exit", category="macro", title="Exit Leg",
+        best_bid=Fraction("0.49"), best_ask=Fraction("0.51"), bid_qty=Fraction(100), ask_qty=Fraction(100),
+        orderbook=_mk_book("0.49", "0.51"), close_time_ms=now_ms + 72 * 3_600_000, metadata={"has_l2": True},
+    )
+    sub_mkts = tuple(
+        UniversalMarket(
+            venue=VenueKind.PMUS, market_id=f"sub-{i}", event_id="ev-sub-pf", category="macro", title=f"O{i}",
+            best_bid=Fraction("0.60"), best_ask=Fraction("0.62"), bid_qty=Fraction(3), ask_qty=Fraction(3),
+            orderbook=OrderBookLadder(bids=(PriceLevel(Fraction("0.60"), Fraction(3)),), asks=(PriceLevel(Fraction("0.62"), Fraction(3)),)),
+            close_time_ms=now_ms + 12 * 3_600_000, clearing_structure="mutually_exclusive", metadata={"has_l2": True},
+        )
+        for i in range(3)
+    )
+    snap = UniversalSnapshot(
+        "s-pf", now_ms,
+        events=(
+            UniversalEvent(VenueKind.PMUS, "ev-exit", "macro", "Exit Ev", markets=(m_exit,)),
+            UniversalEvent(VenueKind.PMUS, "ev-sub-pf", "macro", "Sub PF", mutually_exclusive=True, markets=sub_mkts, metadata={"cardinality_k": 1, "has_explicit_tie_clause": False}),
+        ),
+    )
+    ctrl = UniversalBothSidesController()
+    summ = ctrl.run_cycle(snap, owned_inventory=[lot], pmus_budget_usd=4.50, kalshi_budget_usd=0.0, verified_tie_rule_event_ids=frozenset({"ev-sub-pf"}))
+    sub_dec = next(d for d in summ.decisions if d.action_kind is DecisionActionKind.ACT_STRUCTURAL_ARB)
+    summ_coupled = replace(
+        summ,
+        sequence_allocation=replace(summ.sequence_allocation, selected_candidate_ids=("lot_manage:l_exit", sub_dec.decision_id)),  # type: ignore[arg-type]
+    )
+
+    eng = UniversalExecutionEngine(execution_mode=ExecutionMode.PAPER_ONLY, starting_pmus_cash_usd=0.50, starting_kalshi_cash_usd=0.0)
+    eng.owned_inventory = [lot]
+    eng.risk.update_venue_equity(VenueKind.PMUS, Fraction("5.50"))
+    # Mock Phase-1 IOC exit to MISS (`EXPIRED`, `filled_qty=0`)!
+    eng._submit_pmus_v2_order = MagicMock(  # type: ignore[method-assign]
+        return_value=({}, ParsedV2OrderResponse("ord-miss", OrderLifecycleState.EXPIRED, Fraction(0), Fraction(10), None, Fraction(0), {}))
+    )
+    recs = eng.process_controller_cycle(summ_coupled, dry_run=True)
+    assert len(recs) == 2
+    assert recs[0].status == "lot_cross_exit_unfilled" and recs[0].accepted is False
+    assert eng.last_phase1_prefix_report["pmus"]["confirmed_release_usd"] == 0.0
+    assert recs[1].accepted is False and "insufficient_buying_power" in (recs[1].block_reason or "")
+    assert abs(eng.free_bp_by_venue[VenueKind.PMUS] - 0.50) < 1e-6  # Spendable cash strictly >= 0 on EVERY prefix!
+
+
+def test_kway_joint_successor_cutting_plane_and_frechet_successor_bounds() -> None:
+    """Adversarial k-way coexistence + model-free Fréchet successor residual wiring:
+    1) On `+10 A`, three RFQs (`4 AB`, `4 AC`, `4 AD`) ALL pass pairwise (`8 <= 10`) yet fail
+       3-way (`12 > 10` at `A=B=C=D=1`) -> lazy-constraint cutting-plane loop MUST select at most 2!
+    2) `can_portfolio_support_joint_actions` rejects oversized exits (`q_ex > q_abs`) cleanly.
+    3) `estimate_successor_residual_bounds` computes exact model-free Fréchet `(bid_A - ask_B, ...)`
+       and `expected_pnl_interval_usd[0] == policy.settlement_floor_usd` stays strictly honest!"""
+    from semarb.growth.coverable_policy import can_portfolio_support_joint_actions
+    from semarb.live.universal_executor import estimate_successor_residual_bounds
+
+    now_ms = 1_700_000_000_000
+    lot_a = InventoryLot(VenueKind.PMUS, "leg-A", Fraction(10), Fraction("0.40"), lot_id="lA", acquired_at_ms=100)
+    rfq1 = _mk_rfq("rfq-4AB", "crossd-AB", [("leg-A", "SIDE_BUY"), ("leg-B", "SIDE_BUY")], qty="4")
+    rfq2 = _mk_rfq("rfq-4AC", "crossd-AC", [("leg-A", "SIDE_BUY"), ("leg-C", "SIDE_BUY")], qty="4")
+    rfq3 = _mk_rfq("rfq-4AD", "crossd-AD", [("leg-A", "SIDE_BUY"), ("leg-D", "SIDE_BUY")], qty="4")
+
+    # Sanity: every pair fits (`8 <= 10`), all 3 together fail (`12 > 10`), oversized exit fails!
+    assert can_portfolio_support_joint_actions(
+        owned_inventory=[lot_a],
+        additional_short_combos=[
+            ([("leg-A", "SIDE_BUY"), ("leg-B", "SIDE_BUY")], 4.0),
+            ([("leg-A", "SIDE_BUY"), ("leg-C", "SIDE_BUY")], 4.0),
+        ],
+    ) is True
+    assert can_portfolio_support_joint_actions(
+        owned_inventory=[lot_a],
+        additional_short_combos=[
+            ([("leg-A", "SIDE_BUY"), ("leg-B", "SIDE_BUY")], 4.0),
+            ([("leg-A", "SIDE_BUY"), ("leg-C", "SIDE_BUY")], 4.0),
+            ([("leg-A", "SIDE_BUY"), ("leg-D", "SIDE_BUY")], 4.0),
+        ],
+    ) is False
+    assert can_portfolio_support_joint_actions(owned_inventory=[lot_a], exit_lot_slices=[("lA", 12.0)]) is False
+
+    # Controller MUST enforce 3-way joint post-action feasibility via cutting plane -> selects 2 of 3!
+    ctrl = UniversalBothSidesController()
+    snap = UniversalSnapshot("s-3way", now_ms, events=(), rfqs=(rfq1, rfq2, rfq3))
+    summ = ctrl.run_cycle(snap, owned_inventory=[lot_a], pmus_budget_usd=100.0, kalshi_budget_usd=0.0)
+    assert summ.sequence_allocation is not None
+    sel_rfqs = [cid for cid in summ.sequence_allocation.selected_candidate_ids if cid.startswith("covered_rfq:")]
+    assert len(sel_rfqs) == 2
+    sel_combos = [
+        (pl.constituent_signed_legs, float(pl.requested_qty_contracts))
+        for pl in summ.covered_rfq_plans
+        if pl.policy is not None and pl.policy.policy_id in sel_rfqs and pl.requested_qty_contracts is not None
+    ]
+    assert can_portfolio_support_joint_actions(owned_inventory=[lot_a], additional_short_combos=sel_combos) is True
+
+    # Model-free Fréchet successor bounds (`bid_A = 0.74, ask_B = 0.36 -> V_res_lo = 0.38`) + honest interval floor!
+    lot_hi = InventoryLot(VenueKind.PMUS, "leg-A", Fraction(10), Fraction("0.75"), lot_id="lA_hi", acquired_at_ms=100)
+    rfq_10 = _mk_rfq("rfq-10AB", "crossd-10AB", [("leg-A", "SIDE_BUY"), ("leg-B", "SIDE_BUY")], qty="10")
+    books = {"leg-A": _mk_book("0.74", "0.76"), "leg-B": _mk_book("0.34", "0.36")}
+    succ_b = estimate_successor_residual_bounds(
+        owned_inventory=[lot_hi],
+        snapshot_rfqs=[rfq_10],
+        snapshot_books_by_id=books,
+    )
+    assert "rfq-10AB" in succ_b
+    assert abs(succ_b["rfq-10AB"][0] - 0.38) < 1e-6 and abs(succ_b["rfq-10AB"][1] - 0.66) < 1e-6
+    snap2 = UniversalSnapshot("s-succ", now_ms, events=(), rfqs=(rfq_10,))
+    summ2 = ctrl.run_cycle(
+        snap2,
+        owned_inventory=[lot_hi],
+        pmus_budget_usd=100.0,
+        kalshi_budget_usd=0.0,
+        successor_residual_bounds_by_rfq=succ_b,
+        max_standalone_drawdown_usd=4.50,
+    )
+    pol2 = summ2.covered_rfq_plans[0].policy
+    assert pol2 is not None and pol2.executable_ready is True
+    assert pol2.calibration_kind is CalibrationKind.EMPIRICAL_CALIBRATED
+    assert abs(pol2.diagnostics["expected_pnl_interval_usd"][0] - pol2.settlement_floor_usd) < 1e-5
+    assert pol2.diagnostics["expected_pnl_interval_usd"][0] < 0.0
+    assert pol2.diagnostics["incremental_sequence_surplus_usd"] > 0.0
+
+
+def test_multi_parent_proceeds_conservation_and_post_wave1_zero_successor_residual() -> None:
+    """Adversarial real-tape invariants caught on S1..S8 public-print replay:
+    1) Multi-parent proceeds conservation: owning `18 A ($0.53)` + `13 B ($0.75)` and selling `20 AB`
+       must allocate `20 AB`'s proceeds strictly ONCE (`sum_l credit(l) <= net_proceeds`), NEVER
+       double-counting the same `$8.57` onto both `A` and `B` — AND must stay invariant when `18 A`
+       is split into `9 A + 9 A`!
+    2) Post-Wave-1 zero successor residual: after `+10 A` sells `-10 AB` in Wave 1, calling
+       `estimate_successor_residual_bounds` for Wave 2 (`10 A(1 - B)`) MUST see that `R_after = 0`
+       and return NO phantom `AB` residual credit (preventing Wave 2 ask collapse to `$0.0002`)!"""
+    from semarb.growth.coverable_policy import _canonical_prior_proceeds_by_lot_id
+    from semarb.live.universal_executor import estimate_successor_residual_bounds
+
+    lot_a = InventoryLot(VenueKind.PMUS, "leg-A", Fraction(18), Fraction("0.53"), lot_id="lA", acquired_at_ms=100)
+    lot_b = InventoryLot(VenueKind.PMUS, "leg-B", Fraction(13), Fraction("0.75"), lot_id="lB", acquired_at_ms=100)
+    short_ab = InventoryLot(
+        VenueKind.PMUS, "crossd-AB", Fraction(-20), Fraction("0.42"),
+        is_combo=True, combo_legs=(("leg-A", "SIDE_BUY"), ("leg-B", "SIDE_BUY")),
+        lot_id="sAB20", acquired_at_ms=200,
+    )
+    # 1a) Exact conservation across overlapping parents A and B
+    credits = _canonical_prior_proceeds_by_lot_id([lot_a, lot_b, short_ab])
+    fee_u = float(PMUS_EMPIRICAL_FEES.maker_fee(Fraction("0.42"), Fraction(1), is_combo=True))
+    total_net_ab = 20.0 * (0.42 - fee_u)
+    assert abs((credits[id(lot_a)] + credits[id(lot_b)]) - total_net_ab) < 1e-6
+    assert abs(credits[id(lot_a)] - total_net_ab * (18.0 / 20.0)) < 1e-6
+    assert abs(credits[id(lot_b)] - total_net_ab * (2.0 / 20.0)) < 1e-6
+
+    # Pricing a fresh `B ∧ C` RFQ against `lot_b` must keep `B`'s true unrecovered basis (~$8.90), NOT ~$1.35!
+    rfq_bc = _mk_rfq("rfq-BC", "crossd-BC", [("leg-B", "SIDE_BUY"), ("leg-C", "SIDE_BUY")], qty="10")
+    plan_bc = price_covered_rfq_two_sided(rfq_bc, owned_inventory=[lot_a, lot_b, short_ab])
+    assert plan_bc is not None and plan_bc.maker_ask_price is not None
+    assert plan_bc.maker_ask_price > 0.70
+
+    # 1b) Lot-split invariance: splitting `18 A` into `9 A + 9 A` produces the EXACT same quote on `B ∧ C` and `A ∧ ¬B`!
+    lot_a1 = InventoryLot(VenueKind.PMUS, "leg-A", Fraction(9), Fraction("0.53"), lot_id="lA1", acquired_at_ms=100)
+    lot_a2 = InventoryLot(VenueKind.PMUS, "leg-A", Fraction(9), Fraction("0.53"), lot_id="lA2", acquired_at_ms=101)
+    plan_bc_split = price_covered_rfq_two_sided(rfq_bc, owned_inventory=[lot_a1, lot_a2, lot_b, short_ab])
+    assert plan_bc_split is not None and plan_bc_split.maker_ask_price == plan_bc.maker_ask_price
+
+    # 2) Post-Wave-1 `estimate_successor_residual_bounds` must return EMPTY on Wave 2 (`A ∧ ¬B`) once `AB` is sold!
+    lot_a10 = InventoryLot(VenueKind.PMUS, "leg-A", Fraction(10), Fraction("0.55"), lot_id="lA10", acquired_at_ms=100)
+    short_ab10 = InventoryLot(
+        VenueKind.PMUS, "crossd-AB", Fraction(-10), Fraction("0.42"),
+        is_combo=True, combo_legs=(("leg-A", "SIDE_BUY"), ("leg-B", "SIDE_BUY")),
+        lot_id="sAB10", acquired_at_ms=200,
+    )
+    rfq_w2 = _mk_rfq("rfq-W2-AnB", "crossd-AnB", [("leg-A", "SIDE_BUY"), ("leg-B", "SIDE_SELL")], qty="10")
+    books = {"leg-A": _mk_book("0.54", "0.56"), "leg-B": _mk_book("0.30", "0.32")}
+    emp_map = {frozenset((("leg-A", "SIDE_BUY"), ("leg-B", "SIDE_BUY"))): (0.40, 0.45)}
+    succ_w2 = estimate_successor_residual_bounds(
+        owned_inventory=[lot_a10, short_ab10],
+        snapshot_rfqs=[rfq_w2],
+        snapshot_books_by_id=books,
+        empirical_combo_bounds_by_signed_legs=emp_map,
+    )
+    assert "rfq-W2-AnB" not in succ_w2
+    # Wave 2 honors the Fréchet floor (`0.54 + 0.68 - 1 = 0.22`) when > unrecovered basis (`$0.1373`),
+    # AND when Fréchet floor == 0 (`leg-B` at `0.55/0.57`), prices strictly off `$0.1373` unrecovered basis — NEVER `$0.0002`!
+    plan_w2 = price_covered_rfq_two_sided(
+        rfq_w2,
+        owned_inventory=[lot_a10, short_ab10],
+        leg_l2_books=books,
+        successor_residual_bounds=succ_w2.get("rfq-W2-AnB"),
+        max_standalone_drawdown_usd=5.0,
+    )
+    assert plan_w2 is not None and plan_w2.maker_ask_price is not None
+    assert 0.22 <= plan_w2.maker_ask_price <= 0.24
+
+    books_zero_fr = {"leg-A": _mk_book("0.54", "0.56"), "leg-B": _mk_book("0.55", "0.57")}
+    succ_w2_z = estimate_successor_residual_bounds(
+        owned_inventory=[lot_a10, short_ab10],
+        snapshot_rfqs=[rfq_w2],
+        snapshot_books_by_id=books_zero_fr,
+        empirical_combo_bounds_by_signed_legs=emp_map,
+    )
+    assert "rfq-W2-AnB" not in succ_w2_z
+    plan_w2_z = price_covered_rfq_two_sided(
+        rfq_w2,
+        owned_inventory=[lot_a10, short_ab10],
+        leg_l2_books=books_zero_fr,
+        successor_residual_bounds=succ_w2_z.get("rfq-W2-AnB"),
+        max_standalone_drawdown_usd=5.0,
+    )
+    assert plan_w2_z is not None and plan_w2_z.maker_ask_price is not None
+    assert 0.13 <= plan_w2_z.maker_ask_price <= 0.16
+
+
+

@@ -1478,25 +1478,105 @@ def _lot_cover_literal_set(lot: InventoryLot) -> frozenset[tuple[str, str]] | No
     return frozenset(((lot.instrument_id, "SIDE_BUY" if lot.net_qty > 0 else "SIDE_SELL"),))
 
 
-def compute_pooled_portfolio_cover_capacity(
+def can_portfolio_support_joint_actions(
+    *,
+    venue: VenueKind = VenueKind.PMUS,
+    owned_inventory: Sequence[InventoryLot] = (),
+    committed_obligations: Sequence[CommittedComboObligation] = (),
+    additional_short_combos: Sequence[tuple[Sequence[tuple[str, str]], float]] = (),
+    exit_lot_slices: Sequence[tuple[str, float]] = (),
+    entailment_graph: EntailmentCoverGraph | None = None,
+) -> bool:
+    """Exact post-action global residual verification (`post_action_global_residual_iff_safe_tranche`).
+
+    Constructs the exact successor portfolio after executing ALL `exit_lot_slices` (reducing owned lots)
+    and ALL `additional_short_combos` (adding new short obligations), then verifies globally across
+    ALL fractional worlds `w in [0, 1]^V ∩ Ω_E` that `min_w R_next(w) >= U_unres`!
+    """
+    exit_map: dict[str, float] = {}
+    for lk, q_ex in exit_lot_slices:
+        if q_ex > 0.0:
+            exit_map[lk] = exit_map.get(lk, 0.0) + float(q_ex)
+
+    seen_exit_keys: set[str] = set()
+    next_inv: list[InventoryLot] = []
+    for l in owned_inventory:
+        lk = l.lot_id or f"{l.venue.value}:{l.instrument_id}"
+        q_ex = exit_map.get(lk, 0.0)
+        if q_ex > 0.0 and l.venue == venue:
+            seen_exit_keys.add(lk)
+            q_abs = float(abs(l.net_qty))
+            if q_ex > q_abs + 1e-9:
+                return False
+            rem = q_abs - q_ex
+            if rem > 1e-9:
+                rem_frac = Fraction(rem).limit_denominator(1_000_000)
+                next_inv.append(
+                    InventoryLot(
+                        venue=l.venue,
+                        instrument_id=l.instrument_id,
+                        net_qty=(rem_frac if l.net_qty > 0 else -rem_frac),
+                        avg_entry_price=l.avg_entry_price,
+                        is_combo=l.is_combo,
+                        combo_legs=l.combo_legs,
+                        acquired_at_ms=l.acquired_at_ms,
+                        lot_id=l.lot_id,
+                    )
+                )
+        else:
+            next_inv.append(l)
+    if any(lk not in seen_exit_keys for lk in exit_map):
+        return False
+
+    for idx, (legs, q_add) in enumerate(additional_short_combos):
+        if q_add <= 1e-12:
+            continue
+        q_f = Fraction(float(q_add)).limit_denominator(1_000_000)
+        if q_f <= 0:
+            continue
+        next_inv.append(
+            InventoryLot(
+                venue=venue,
+                instrument_id=f"__probe_short_{idx}__",
+                net_qty=-q_f,
+                avg_entry_price=Fraction(1, 2),
+                is_combo=True,
+                combo_legs=tuple(legs),
+                lot_id=f"__probe_short_{idx}__",
+            )
+        )
+
+    _, unres_all, res_min_all = _min_portfolio_residual_under_condition(
+        venue=venue,
+        owned_inventory=next_inv,
+        committed_obligations=committed_obligations,
+        fixed_literals=(),
+        entailment_graph=entailment_graph,
+    )
+    return (res_min_all - unres_all) >= -1e-7
+
+
+def compute_post_action_cover_capacity_bounds(
     target_combo_legs: Sequence[tuple[str, str]],
     *,
     venue: VenueKind = VenueKind.PMUS,
     owned_inventory: Sequence[InventoryLot] = (),
     committed_obligations: Sequence[CommittedComboObligation] = (),
     entailment_graph: EntailmentCoverGraph | None = None,
-) -> float:
-    """Exact pooled portfolio cover capacity `q_max(T)` across ALL direct, synthetic & entailed lots on `[0, 1]^V`.
+) -> tuple[float, float]:
+    """Return `(certified_fractional_capacity, conditioned_upper_bound)` (`post_action_global_residual_iff_safe_tranche`).
 
-    Grounded in Lean Theorems `pooled_portfolio_residual_floor_exact`, `synthetic_parent_cover_equivalence`,
-    and `entailment_lifts_to_combo_product`:
-    - Recognizes direct parents (`10 A`), pooled fungible lots (`6 A + 6 A`), synthetically assembled
-      parents (`10 AB + 10 A(1-B) = 10 A` covering `10 AD`), AND governing-evidence entailed parents
-      (`10 (BTC >= 100k)` covering `10 (BTC >= 110k ∧ D)`!).
-    - Verifies global non-negativity (`min_{w in Ω_ent} R(w) >= U_unres`) whenever short obligations exist.
+    - Step 1: Verify pre-action global non-negativity `min_{w in Ω_E} R(w) >= U_unres`.
+    - Step 2: Compute fast upper bound `q_hi = min_{w in Ω_E : H(w) = 1} R(w) - U_unres`.
+    - Step 3: On unconstrained `[0, 1]^V` (no entailment/cardinality constraints), multilinearity
+      guarantees `q_cert == q_hi` identically! When `entailment_graph` is active, ALWAYS verify the
+      ENTIRE post-action successor residual `R(w) - q * H(w) >= U_unres` globally across ALL
+      fractional worlds `w in [0, 1]^V ∩ Ω_E`—bisecting cleanly to exact `q_cert ∈ [0, q_hi]`
+      whenever conditioning on `H(w) = 1` overstates fractional capacity (e.g. `A - BD` vs `A(1-B)`
+      under `B <= A` at `(0.5, 0.5, 1)`)!
     """
     if not target_combo_legs:
-        return 0.0
+        return 0.0, 0.0
     has_obls = bool(committed_obligations) or any(
         l.venue == venue and l.is_combo and l.net_qty < 0 for l in owned_inventory
     )
@@ -1509,15 +1589,76 @@ def compute_pooled_portfolio_cover_capacity(
             entailment_graph=entailment_graph,
         )
         if res_min_all - unres_all < -1e-9:
-            return 0.0
-    cap, _, _ = _min_portfolio_residual_under_condition(
+            return 0.0, 0.0
+
+    q_hi, _, _ = _min_portfolio_residual_under_condition(
         venue=venue,
         owned_inventory=owned_inventory,
         committed_obligations=committed_obligations,
         fixed_literals=target_combo_legs,
         entailment_graph=entailment_graph,
     )
-    return round(cap, 6)
+    if q_hi <= 1e-9:
+        return 0.0, 0.0
+
+    # Fast exact path: unconstrained multilinear cube `[0, 1]^V` with distinct target variables
+    # has `q_cert == q_hi` identically!
+    has_distinct_target_vars = len({m for m, _ in target_combo_legs}) == len(target_combo_legs)
+    if has_distinct_target_vars and (entailment_graph is None or len(entailment_graph) == 0):
+        q_r = round(q_hi, 6)
+        return q_r, q_r
+
+    # Entailment/cardinality active: verify the ENTIRE post-action successor residual `R - q*H >= U_unres`!
+    if can_portfolio_support_joint_actions(
+        venue=venue,
+        owned_inventory=owned_inventory,
+        committed_obligations=committed_obligations,
+        additional_short_combos=((target_combo_legs, q_hi),),
+        entailment_graph=entailment_graph,
+    ):
+        q_r = round(q_hi, 6)
+        return q_r, q_r
+
+    # Downward-closed 1D bisection (`post_action_global_residual_iff_safe_tranche`) for exact safe tranche `q_cert`!
+    lo, hi = 0.0, float(q_hi)
+    for _ in range(26):
+        mid = 0.5 * (lo + hi)
+        if mid <= 1e-9:
+            break
+        if can_portfolio_support_joint_actions(
+            venue=venue,
+            owned_inventory=owned_inventory,
+            committed_obligations=committed_obligations,
+            additional_short_combos=((target_combo_legs, mid),),
+            entailment_graph=entailment_graph,
+        ):
+            lo = mid
+        else:
+            hi = mid
+        if hi - lo <= 1e-7:
+            break
+    if lo < 1e-6:
+        lo = 0.0
+    return round(lo, 6), round(q_hi, 6)
+
+
+def compute_pooled_portfolio_cover_capacity(
+    target_combo_legs: Sequence[tuple[str, str]],
+    *,
+    venue: VenueKind = VenueKind.PMUS,
+    owned_inventory: Sequence[InventoryLot] = (),
+    committed_obligations: Sequence[CommittedComboObligation] = (),
+    entailment_graph: EntailmentCoverGraph | None = None,
+) -> float:
+    """Exact fractionally-certified post-action cover capacity `q_cert(T)` across ALL `[0, 1]^V ∩ Ω_E`."""
+    q_cert, _ = compute_post_action_cover_capacity_bounds(
+        target_combo_legs,
+        venue=venue,
+        owned_inventory=owned_inventory,
+        committed_obligations=committed_obligations,
+        entailment_graph=entailment_graph,
+    )
+    return q_cert
 
 
 def compute_lot_encumbrance_and_proceeds(
@@ -1581,11 +1722,11 @@ def compute_lot_encumbrance_and_proceeds(
         target_combo_legs is not None and lot_set.issubset(_expand_exact_ancestors(target_combo_legs))
     )
     if target_covered and target_combo_legs is not None:
-        port_res, _, _ = _min_portfolio_residual_under_condition(
+        port_res, _ = compute_post_action_cover_capacity_bounds(
+            target_combo_legs,
             venue=lot.venue,
             owned_inventory=full_inv,
             committed_obligations=committed_obligations,
-            fixed_literals=target_combo_legs,
             entailment_graph=entailment_graph,
         )
         # Single-lot view caps at `lot_qty`; pooled view is accessed via `compute_pooled_portfolio_cover_capacity`!
@@ -1705,6 +1846,111 @@ class CoveredRFQQuotePlan:
     constituent_signed_legs: tuple[tuple[str, str], ...] = ()
 
 
+def _canonical_prior_proceeds_by_lot_id(
+    owned_inventory: Sequence[InventoryLot],
+    *,
+    venue: VenueKind = VenueKind.PMUS,
+    pmus_fees: VenueFeeSchedule = PMUS_EMPIRICAL_FEES,
+    entailment_graph: EntailmentCoverGraph | None = None,
+) -> dict[int, float]:
+    """Exact proceeds-conserving, lot-split-invariant attribution of prior short-combo proceeds.
+
+    Guarantees `sum_l attributed(l) <= sum_s net_proceeds(s)` identically across the entire
+    portfolio (NEVER double-counting a multi-parent combo `A ∧ B` onto both `A` and `B`!),
+    while grouping positive lots by canonical literal signature `l_set` first so splitting
+    `12 A` into `6 A + 6 A` produces the exact same attribution (`single_commitment_lot_split_invariance`).
+    """
+    pos_groups: dict[frozenset[tuple[str, str]], list[InventoryLot]] = {}
+    for l in owned_inventory:
+        if l.venue != venue or l.net_qty == 0:
+            continue
+        if l.is_combo and l.net_qty < 0:
+            continue
+        l_set = _lot_cover_literal_set(l)
+        if l_set is None:
+            continue
+        pos_groups.setdefault(l_set, []).append(l)
+
+    if not pos_groups:
+        return {}
+
+    # Canonical summary per literal group: `(sorted_lits, unit_cost, total_qty, lots)`
+    group_meta: list[tuple[float, tuple[tuple[str, str], ...], float, list[InventoryLot]]] = []
+    for l_set, lots in pos_groups.items():
+        tot_q = sum(float(abs(l.net_qty)) for l in lots)
+        if tot_q <= 1e-12:
+            continue
+        tot_cost = sum(float(l.cost_basis_usd) for l in lots)
+        group_meta.append((tot_cost / tot_q, tuple(sorted(l_set)), tot_q, lots))
+    group_meta.sort(key=lambda item: (round(item[0], 9), item[1]))
+
+    attributed_by_id: dict[int, float] = {}
+    seen_short_ids: set[str] = set()
+    short_lots = [
+        l
+        for l in owned_inventory
+        if l.venue == venue and l.is_combo and l.net_qty < 0 and l.combo_legs
+    ]
+    short_lots.sort(key=lambda l: (l.acquired_at_ms, l.lot_id or l.instrument_id))
+
+    for inv_l in short_lots:
+        sid = inv_l.lot_id or f"short:{inv_l.instrument_id}"
+        if sid in seen_short_ids:
+            continue
+        seen_short_ids.add(sid)
+        q_short = float(-inv_l.net_qty)
+        if q_short <= 1e-12:
+            continue
+        fee_u_s = float(pmus_fees.maker_fee(inv_l.avg_entry_price, Fraction(1), is_combo=True))
+        net_s = max(0.0, q_short * (float(inv_l.avg_entry_price) - fee_u_s))
+        if net_s <= 1e-12:
+            continue
+
+        # Allocate `q_short` greedily across cheapest covering literal groups without exceeding `q_short`
+        rem_q = q_short
+        for _u_cost, _key, tot_q, lots in group_meta:
+            if rem_q <= 1e-12:
+                break
+            cap_g = compute_pooled_portfolio_cover_capacity(
+                inv_l.combo_legs,
+                venue=venue,
+                owned_inventory=lots,
+                committed_obligations=(),
+                entailment_graph=entailment_graph,
+            )
+            if cap_g <= 1e-9:
+                continue
+            take_q = min(rem_q, cap_g)
+            share_usd = net_s * (take_q / q_short)
+            for l in lots:
+                w = float(abs(l.net_qty)) / tot_q
+                attributed_by_id[id(l)] = attributed_by_id.get(id(l), 0.0) + share_usd * w
+            rem_q -= take_q
+
+        # Synthetic assembled-parent fallback (e.g. `10 AB + 10 A(1-B) = 10 A` covering `10 AD`)
+        # when no single literal group covered the remaining quantity: allocate conservatively across
+        # all positive lots proportionally to their cover contribution, strictly bounded by `rem_q / q_short`.
+        if rem_q > 1e-9:
+            all_pos = [l for _, _, _, lots in group_meta for l in lots]
+            tot_pos_cap = compute_pooled_portfolio_cover_capacity(
+                inv_l.combo_legs,
+                venue=venue,
+                owned_inventory=all_pos,
+                committed_obligations=(),
+                entailment_graph=entailment_graph,
+            )
+            if tot_pos_cap > 1e-9:
+                take_rem = min(rem_q, tot_pos_cap)
+                rem_usd = net_s * (take_rem / q_short)
+                tot_pos_q = sum(float(abs(l.net_qty)) for l in all_pos)
+                if tot_pos_q > 1e-12:
+                    for l in all_pos:
+                        w = float(abs(l.net_qty)) / tot_pos_q
+                        attributed_by_id[id(l)] = attributed_by_id.get(id(l), 0.0) + rem_usd * w
+
+    return attributed_by_id
+
+
 def _min_combo_ask_above_cover_cost(
     cover_unit_cost: float,
     target_net_margin: float,
@@ -1756,6 +2002,10 @@ def price_covered_rfq_two_sided(
     max_entailment_shortfall_delta: float = 0.0,
     continuation_value_unit: float | None = None,
     continuation_value_bounds: tuple[float, float] | None = None,
+    successor_residual_bounds: tuple[float, float] | None = None,
+    max_standalone_drawdown_usd: float | None = None,
+    expected_second_customer_net_unit: float | None = None,
+    fallback_residual_unit: float = 0.0,
     min_profit_margin_per_contract: float | None = None,
     target_maker_bid_price: float | None = None,
     empirical_requester_buy_prob: float | None = None,
@@ -1870,6 +2120,24 @@ def price_covered_rfq_two_sided(
     best_owned_entailment_delta: float = 0.0
     best_owned_entailment_chain: tuple[str, ...] = ()
     best_owned_entailment_used: bool = False
+    pooled_cap_cert: float = 0.0
+    pooled_cap_hi: float = 0.0
+    succ_res_lo = (
+        max(0.0, min(1.0, float(min(successor_residual_bounds[0], successor_residual_bounds[1]))))
+        if successor_residual_bounds is not None
+        else 0.0
+    )
+    succ_res_hi = (
+        max(succ_res_lo, min(1.0, float(max(successor_residual_bounds[0], successor_residual_bounds[1]))))
+        if successor_residual_bounds is not None
+        else 0.0
+    )
+    using_successor_incremental_pricing = bool(
+        successor_residual_bounds is not None
+        and succ_res_lo > 1e-9
+        and max_standalone_drawdown_usd is not None
+        and float(max_standalone_drawdown_usd) > 0.0
+    )
 
     # Build expanded exact-entailment target set (`delta == 0`) + provenance map
     expanded_req_leg_set: set[tuple[str, str]] = set(req_leg_set)
@@ -1900,13 +2168,14 @@ def price_covered_rfq_two_sided(
                             )
 
     if req_qty is not None:
-        pooled_cap = compute_pooled_portfolio_cover_capacity(
+        pooled_cap_cert, pooled_cap_hi = compute_post_action_cover_capacity_bounds(
             constituent_signed,
             venue=VenueKind.PMUS,
             owned_inventory=owned_inventory,
             committed_obligations=committed_obligations,
             entailment_graph=entailment_graph,
         )
+        pooled_cap = pooled_cap_cert
         if pooled_cap + 1e-9 >= req_qty:
             covering_groups: dict[frozenset[tuple[str, str]], list[InventoryLot]] = {}
             all_direct_lots: list[InventoryLot] = []
@@ -1956,6 +2225,13 @@ def price_covered_rfq_two_sided(
                     seen_pool_sigs.add(sig_all)
                     candidate_pools.append((constituent_signed, non_contradicting_parent_lots))
 
+            canonical_prior_net_by_lot_id = _canonical_prior_proceeds_by_lot_id(
+                owned_inventory,
+                venue=VenueKind.PMUS,
+                pmus_fees=pmus_fees,
+                entailment_graph=entailment_graph,
+            )
+
             for legs_tuple, grp_lots in candidate_pools:
                 # True gross covering capacity of `grp_lots` (direct, pooled, synthetic, or exact-entailed!)
                 pool_gross_cap = compute_pooled_portfolio_cover_capacity(
@@ -1970,26 +2246,9 @@ def price_covered_rfq_two_sided(
                 tot_cost_basis = sum(float(l.cost_basis_usd) for l in grp_lots)
                 orig_unit_cost = tot_cost_basis / max(1e-9, pool_gross_cap)
 
-                # Prior executed net proceeds attributed to `grp_lots` (deduplicated per executed short combo)
-                grp_prior_net = 0.0
-                seen_short_ids: set[str] = set()
-                for inv_l in owned_inventory:
-                    if inv_l.venue != VenueKind.PMUS or not inv_l.is_combo or inv_l.net_qty >= 0 or not inv_l.combo_legs:
-                        continue
-                    sid = inv_l.lot_id or f"short:{inv_l.instrument_id}"
-                    if sid in seen_short_ids:
-                        continue
-                    if compute_pooled_portfolio_cover_capacity(
-                        inv_l.combo_legs,
-                        venue=VenueKind.PMUS,
-                        owned_inventory=grp_lots,
-                        committed_obligations=(),
-                        entailment_graph=entailment_graph,
-                    ) > 1e-9:
-                        seen_short_ids.add(sid)
-                        q_short = float(-inv_l.net_qty)
-                        fee_u_s = float(pmus_fees.maker_fee(inv_l.avg_entry_price, Fraction(1), is_combo=True))
-                        grp_prior_net += max(0.0, q_short * (float(inv_l.avg_entry_price) - fee_u_s))
+                # Exact proceeds-conserving prior executed net proceeds attributed to `grp_lots`
+                # (NEVER double-counts a multi-parent combo's proceeds across two overlapping parents!).
+                grp_prior_net = sum(canonical_prior_net_by_lot_id.get(id(l), 0.0) for l in grp_lots)
 
                 grp_unrecovered = max(0.0, tot_cost_basis - grp_prior_net)
                 grp_cum_floor = grp_prior_net - tot_cost_basis
@@ -2005,7 +2264,16 @@ def price_covered_rfq_two_sided(
                     v_keep_eff = v_keep_hi
                 else:
                     v_keep_eff = v_keep_lo
-                effective_unit_floor = max(marginal_unit_basis, v_keep_eff)
+                # Lean `successor_residual_incremental_delivery_pricing`:
+                # When `successor_residual_bounds=(V_res_lo, V_res_hi)` is evidenced AND bounded by
+                # `max_standalone_drawdown_usd`, economic delivery cost is `max(0, basis - V_res_lo)`
+                # (unlocking attainable Customer-1 asks below sunk parent cost `c_A` while strictly
+                # separating standalone floor from calibrated incremental sequence value!).
+                if using_successor_incremental_pricing and marginal_unit_basis > 1e-9:
+                    delivery_basis = max(0.0, marginal_unit_basis - succ_res_lo)
+                else:
+                    delivery_basis = marginal_unit_basis
+                effective_unit_floor = max(delivery_basis, v_keep_eff)
                 pool_ent_chain: tuple[str, ...] = ()
                 pool_ent_used = False
                 for lit in legs_tuple:
@@ -2208,14 +2476,46 @@ def price_covered_rfq_two_sided(
     ask_fee_u = float(pmus_fees.maker_fee(Fraction(maker_ask_px).limit_denominator(10_000), Fraction(1), is_combo=True))
     bid_fee_u = float(pmus_fees.maker_fee(Fraction(maker_bid_px).limit_denominator(10_000), Fraction(1), is_combo=True))
 
+    # Separate TRUE standalone worst-case ask floor (vs actual unrecovered basis + entailment shortfall!)
+    # from incremental sequence surplus (crediting evidenced successor residual `V_res_lo`)!
+    standalone_unit_basis = (
+        best_owned_marginal_basis + best_owned_entailment_delta
+        if best_owned is not None
+        else active_cover.cover_unit_cost_usd
+    )
+    standalone_ask_floor_per_unit = maker_ask_px - standalone_unit_basis - ask_fee_u
+    standalone_ask_floor_usd = q_flt * standalone_ask_floor_per_unit
     ask_floor_per_unit = maker_ask_px - active_cover.cover_unit_cost_usd - ask_fee_u
     ask_floor_usd = q_flt * ask_floor_per_unit
-    floor_per_100 = round(100.0 * ask_floor_per_unit, 4)
+    incremental_seq_surplus_usd = (
+        q_flt * (maker_ask_px - ask_fee_u + succ_res_lo - standalone_unit_basis)
+        if using_successor_incremental_pricing and best_owned is not None
+        else ask_floor_usd
+    )
+    is_incremental_below_basis = bool(
+        using_successor_incremental_pricing
+        and best_owned is not None
+        and standalone_ask_floor_per_unit < -1e-9
+    )
+    # Exact break-even second-customer acceptance probability (`successor_residual_incremental_delivery_pricing`)
+    breakeven_c2_accept_prob: float | None = None
+    if best_owned is not None and standalone_unit_basis > 1e-9:
+        p2_ref = (
+            float(expected_second_customer_net_unit)
+            if expected_second_customer_net_unit is not None
+            else succ_res_hi
+        )
+        v_fb = max(0.0, float(fallback_residual_unit))
+        if p2_ref > v_fb + 1e-9:
+            kap1 = lam_actual * max(0.0, 1.0 - maker_ask_px + ask_fee_u)
+            num = standalone_unit_basis - (maker_ask_px - ask_fee_u - kap1 + v_fb)
+            breakeven_c2_accept_prob = round(max(0.0, min(1.0, num / (p2_ref - v_fb))), 6)
+    floor_per_100 = round(100.0 * standalone_ask_floor_per_unit, 4)
     fee_per_100 = round(100.0 * ask_fee_u, 4)
     cumulative_portfolio_floor_usd = (
         round(best_owned_enc.cumulative_floor_before_new_sale_usd + q_flt * (maker_ask_px - ask_fee_u), 6)
         if best_owned_enc is not None
-        else round(ask_floor_usd, 6)
+        else round(standalone_ask_floor_usd, 6)
     )
 
     # Exact settlement worst-case P&L if requester sells combo to us (matches executor post-fill accounting 1-to-1!)
@@ -2264,19 +2564,27 @@ def price_covered_rfq_two_sided(
     elif uncalibrated_zero_basis_residual:
         block_reason = "uncalibrated_residual_continuation_value"
         cal_kind = CalibrationKind.UNCALIBRATED_PRIOR
+    elif is_incremental_below_basis:
+        # Attainable incremental delivery below sunk parent basis: strictly EMPIRICAL_CALIBRATED (NEVER
+        # disguised as SETTLEMENT_FLOOR_CERTIFIED!) and bounded by `max_standalone_drawdown_usd`!
+        cal_kind = CalibrationKind.EMPIRICAL_CALIBRATED
+        if incremental_seq_surplus_usd <= 1e-6:
+            block_reason = "non_positive_incremental_sequence_surplus"
+        elif max_standalone_drawdown_usd is None or (-standalone_ask_floor_usd) > float(max_standalone_drawdown_usd) + 1e-6:
+            block_reason = (
+                f"standalone_drawdown_exceeds_budget:{standalone_ask_floor_usd:.4f}<-{float(max_standalone_drawdown_usd or 0.0):.4f}"
+            )
     elif ask_floor_per_unit <= 0.0:
         block_reason = "non_positive_first_sale_floor"
-    elif bid_side_worst_pnl_usd < -float(max_bid_side_drawdown_usd) - 1e-6:
+    if block_reason is None and bid_side_worst_pnl_usd < -float(max_bid_side_drawdown_usd) - 1e-6:
         block_reason = f"bid_side_drawdown_exceeds_budget:{bid_side_worst_pnl_usd:.4f}<-{max_bid_side_drawdown_usd:.4f}"
 
     # Single-Policy Reconstruction over BOTH mandatory sides — ZERO fabricated `(0.5, 0.5)` zero-radius law!
-    # - When `empirical_requester_buy_prob` is supplied (`0 < p < 1`), evaluate with `(p, 1 - p)` and `requester_side_kl_radius`.
-    # - When requester-side probabilities are UNMEASURED, evaluate on the honest worst-case simplex law
-    #   (never fabricating a 50/50 expected profit!) and expose exact `breakeven_requester_buy_prob`
-    #   and the full uncollapsed interval `[min_side_pnl, max_side_pnl]`!
-    if ask_floor_usd > bid_side_worst_pnl_usd + 1e-12 and bid_side_worst_pnl_usd < 0.0:
+    # True worst-case ask-side settlement floor is `standalone_ask_floor_usd` (strictly honest when below c_A!).
+    eval_ask_pnl = standalone_ask_floor_usd if is_incremental_below_basis else ask_floor_usd
+    if eval_ask_pnl > bid_side_worst_pnl_usd + 1e-12 and bid_side_worst_pnl_usd < 0.0:
         breakeven_req_buy_prob = round(
-            max(0.0, min(1.0, (-bid_side_worst_pnl_usd) / (ask_floor_usd - bid_side_worst_pnl_usd))),
+            max(0.0, min(1.0, (-bid_side_worst_pnl_usd) / (eval_ask_pnl - bid_side_worst_pnl_usd))),
             6,
         )
     elif bid_side_worst_pnl_usd >= 0.0:
@@ -2287,7 +2595,13 @@ def price_covered_rfq_two_sided(
     requester_side_calibrated = (
         empirical_requester_buy_prob is not None and 0.0 < float(empirical_requester_buy_prob) < 1.0
     )
-    if bid_side_worst_pnl_usd >= 0.0:
+    if is_incremental_below_basis:
+        # Honest scenario payoffs: standalone floor if Customer 2 never arrives vs incremental sequence gain!
+        scen_pnls = (standalone_ask_floor_usd, bid_side_worst_pnl_usd)
+        scen_probs = (1.0, 0.0) if standalone_ask_floor_usd <= bid_side_worst_pnl_usd else (0.0, 1.0)
+        pol_kl = 0.0
+        effective_cal = CalibrationKind.EMPIRICAL_CALIBRATED
+    elif bid_side_worst_pnl_usd >= 0.0:
         scen_pnls = (min(ask_floor_usd, bid_side_worst_pnl_usd),)
         scen_probs = (1.0,)
         pol_kl = 0.0
@@ -2324,7 +2638,12 @@ def price_covered_rfq_two_sided(
         order_legs=(leg,),
         partial_fill_plan=PartialFillContingency(
             mode="confirm_last_look_only_if_covered",
-            max_unhedged_loss_usd=round(max(0.0, -bid_side_worst_pnl_usd) if best_owned is not None else bp_req, 4),
+            max_unhedged_loss_usd=round(
+                max(0.0, -bid_side_worst_pnl_usd, -standalone_ask_floor_usd if is_incremental_below_basis else 0.0)
+                if best_owned is not None
+                else bp_req,
+                4,
+            ),
             description="Confirm via PUT .../confirm during last-look ONLY if pre-existing cover lot remains intact; bid side bounded by drawdown budget.",
         ),
         scenario_net_pnls_usd=scen_pnls,
@@ -2350,11 +2669,19 @@ def price_covered_rfq_two_sided(
             "maker_ask_price": maker_ask_px,
             "pmus_api_sellPrice": maker_bid_px,
             "pmus_api_buyPrice": maker_ask_px,
-            "ask_side_floor_usd": round(ask_floor_usd, 6),
+            "ask_side_floor_usd": round(standalone_ask_floor_usd if is_incremental_below_basis else ask_floor_usd, 6),
+            "standalone_ask_floor_usd": round(standalone_ask_floor_usd, 6),
+            "incremental_sequence_surplus_usd": round(incremental_seq_surplus_usd, 6),
+            "successor_incremental_pricing_active": is_incremental_below_basis,
+            "successor_residual_bounds_unit": [round(succ_res_lo, 6), round(succ_res_hi, 6)] if successor_residual_bounds is not None else None,
+            "breakeven_second_customer_acceptance_prob": breakeven_c2_accept_prob,
+            "capacity_certified_fractional": round(pooled_cap_cert, 6),
+            "capacity_conditioned_upper_bound": round(pooled_cap_hi, 6),
+            "capacity_refinement_gap": round(max(0.0, pooled_cap_hi - pooled_cap_cert), 6),
             "bid_side_worst_case_pnl_usd": round(bid_side_worst_pnl_usd, 6),
             "expected_pnl_interval_usd": [
-                round(min(ask_floor_usd, bid_side_worst_pnl_usd), 6),
-                round(max(ask_floor_usd, bid_side_worst_pnl_usd), 6),
+                round(min(eval_ask_pnl, bid_side_worst_pnl_usd), 6),
+                round(max(eval_ask_pnl, incremental_seq_surplus_usd, bid_side_worst_pnl_usd), 6),
             ],
             "requester_side_calibrated": requester_side_calibrated,
             "breakeven_requester_buy_prob": breakeven_req_buy_prob,

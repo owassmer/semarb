@@ -821,9 +821,9 @@ All Pillar 5 theorems are formally verified with zero `sorryAx` in
 
 ---
 
-## Pillar 8 — Dynamic Sequence Valuation, Exact Signed Financing Transitions, Coupled Allocation, Generalized Entailment Cover & Fractional-Settlement Geometry
+## Pillar 8 — Dynamic Sequence Valuation, Exact Signed Financing Transitions, Coupled Allocation, Generalized Entailment Cover, Post-Action Successor Certification & Prefix-Feasible Delivery
 
-**Lean 4 module:** `lean/SemArb/SequenceFinancing.lean` (15 exported theorems, zero `sorryAx`, zero warnings, audited strictly on `[propext, Classical.choice, Quot.sound]`).  
+**Lean 4 module:** `lean/SemArb/SequenceFinancing.lean` (18 exported theorems, zero `sorryAx`, zero warnings, audited strictly on `[propext, Classical.choice, Quot.sound]`).  
 **Python & Stage 2/3 realization:** `semarb/growth/sequence_financing.py`, `semarb/growth/coverable_policy.py`, `semarb/latent/world_model.py`, `semarb/latent/controller.py`, and `semarb/live/universal_executor.py`.
 
 ### Verified theorems & structural exploits
@@ -849,6 +849,11 @@ All Pillar 5 theorems are formally verified with zero `sorryAx` in
 
 - **Sequence Value of Information (`funded_voi_sequence_nonneg_and_regret_ceiling`):**
   Every information action (`ACQUIRE_EXTERNAL_SIGNAL`, residual range tightening, tie verification, $Q \to P$ bridge, and unlicensed entailment proposals) is ranked by exact regret ceiling per resolution hour and bounded above by mutual information `0 <= funded_voi_nats <= funded_voi_mi_nats`.
+
+- **Post-Action Successor-Portfolio Certification, Attainable Incremental Delivery & Prefix Cash Feasibility (`post_action_global_residual_iff_safe_tranche`, `successor_residual_incremental_delivery_pricing`, `prefix_cash_feasibility_under_partial_release`):**
+  1. *Global post-action fractional soundness & $k$-way coexistence (`post_action_global_residual_iff_safe_tranche`):* Under $0 \le B \le A \le 1$, conditioning only on $H = A(1 - B) = 1$ reports $R = A - BD = 1$, yet at admissible fractional world $(1/2, 1/2, 1)$, $R - q H = -q / 4 < 0$ for every $q > 0$. Global post-action verification $\forall \omega \in [0, 1]^V \cap \Omega_E,\; R(\omega) - q H(\omega) \ge U_{\text{unres}}$ is downward-closed in $q$, certifying exact 1D bisection `(q_cert, q_hi)` over `[0, q_hi]` AND exact $k$-way joint action cutting-plane verification across all simultaneously selected RFQs and lot exits (distinguishing `free_exitable_qty = 0` from complementary residual capacity `> 0`).
+  2. *Attainable successor-residual incremental delivery pricing (`successor_residual_incremental_delivery_pricing`):* Delivering claim $H$ from $R$ at net price $p_{1,\text{net}}$ (lockup cost $\kappa_1$) leaving residual $R' = R - H$ with evidenced value lower bound $\underline{V}(R')$ strictly improves sequence value iff $p_{1,\text{net}} + \underline{V}(R') - \kappa_1 > V(R)$ (unlocking attainable Customer-1 asks below sunk parent cost $c_R$, strictly tagged `EMPIRICAL_CALIBRATED` with explicit `max_standalone_drawdown_usd` — never disguised as `SETTLEMENT_FLOOR_CERTIFIED`), locks a positive completed-pair floor iff $p_{1,\text{net}} + p_{2,\text{net}} > c_R$, and yields exact break-even second-customer acceptance probability $\alpha > (V_{\text{alt}} - (p_{1,\text{net}} - \kappa_1 + V_{\text{fb}})) / (p_{2,\text{net}} - V_{\text{fb}})$.
+  3. *Prefix cash feasibility under partial release or missed exit (`prefix_cash_feasibility_under_partial_release`):* Even when aggregate planned cash $C_2 \le B_0 + R_{\text{target}}$ looks feasible, executing Phase 2 unconditionally when confirmed Phase-1 release satisfies $R_{\text{actual}} < C_2 - B_0$ drives spendable cash strictly negative; gating Phase 2 strictly on confirmed release $C_2 \le B_0 + R_{\text{actual}}$ preserves nonneg spendable cash at every execution prefix.
 
 
 

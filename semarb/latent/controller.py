@@ -52,6 +52,8 @@ from semarb.growth.coverable_policy import (
     _walk_ask_ladder_exact,
     _walk_bid_ladder_exact,
     build_price_driven_disagreement_query,
+    can_portfolio_support_joint_actions,
+    compute_lot_encumbrance_and_proceeds,
     evaluate_lot_continuation_actions,
     price_covered_rfq_two_sided,
     solve_variable_qty_subbasket_lp,
@@ -72,7 +74,6 @@ from semarb.growth.sequence_financing import (
     rank_information_actions_by_sequence_voi,
     solve_coupled_sequence_allocation,
 )
-from semarb.growth.coverable_policy import compute_lot_encumbrance_and_proceeds
 from semarb.latent.cardinality_clash import infer_legal_cardinality_k
 from semarb.latent.world_model import (
     ATMSDecisionCache,
@@ -546,6 +547,8 @@ class UniversalBothSidesController:
         max_entailment_shortfall_delta: float = 0.0,
         continuation_value_by_rfq: Mapping[str, float] | None = None,
         continuation_bounds_by_rfq: Mapping[str, tuple[float, float]] | None = None,
+        successor_residual_bounds_by_rfq: Mapping[str, tuple[float, float]] | None = None,
+        max_standalone_drawdown_usd: float | None = None,
     ) -> tuple[list[BothSidesDecision], list[CoveredRFQQuotePlan]]:
         """Evaluate ALL live RFQs (`2..50` legs) strictly via Exact Residual + Entailment Coverable-Liability & Rule 5.3(n)."""
         books_by_id: dict[str, OrderBookLadder] = {
@@ -560,6 +563,7 @@ class UniversalBothSidesController:
         }
         cont_map = continuation_value_by_rfq or {}
         bounds_map = continuation_bounds_by_rfq or {}
+        succ_map = successor_residual_bounds_by_rfq or {}
         plans: list[CoveredRFQQuotePlan] = []
         decisions: list[BothSidesDecision] = []
 
@@ -570,6 +574,9 @@ class UniversalBothSidesController:
             cont_bnds = bounds_map.get(r.rfq_id)
             if cont_bnds is None:
                 cont_bnds = bounds_map.get(r.combo_symbol)
+            succ_bnds = succ_map.get(r.rfq_id)
+            if succ_bnds is None:
+                succ_bnds = succ_map.get(r.combo_symbol)
             leg_closes = [pmus_close_by_id[l.market_id] for l in r.legs if l.market_id in pmus_close_by_id]
             rfq_hours = (
                 max(0.25, (max(leg_closes) - snapshot.captured_at_ms) / 3_600_000.0)
@@ -590,6 +597,8 @@ class UniversalBothSidesController:
                 max_entailment_shortfall_delta=max_entailment_shortfall_delta,
                 continuation_value_unit=cont_val,
                 continuation_value_bounds=cont_bnds,
+                successor_residual_bounds=succ_bnds,
+                max_standalone_drawdown_usd=max_standalone_drawdown_usd,
             )
             if plan is None:
                 continue
@@ -599,16 +608,17 @@ class UniversalBothSidesController:
                 continue
 
             ask_floor_diag = float(pol.diagnostics.get("ask_side_floor_usd", 0.0))
+            inc_surplus_diag = float(pol.diagnostics.get("incremental_sequence_surplus_usd", ask_floor_diag))
             ev_interval = pol.diagnostics.get("expected_pnl_interval_usd")
             ub_surplus = (
                 float(max(ev_interval))
                 if isinstance(ev_interval, (list, tuple)) and ev_interval
-                else max(ask_floor_diag, float(pol.expected_pnl_usd))
+                else max(ask_floor_diag, inc_surplus_diag, float(pol.expected_pnl_usd))
             )
             cont_width = float(pol.diagnostics.get("continuation_range_width_unit", 0.0))
             is_interval_dom = bool(pol.diagnostics.get("interval_dominant_quote", False))
             q_req = float(plan.requested_qty_contracts or 0.0)
-            if pol.executable_ready and ask_floor_diag > 1e-6:
+            if pol.executable_ready and max(ask_floor_diag, inc_surplus_diag) > 1e-6:
                 kind = DecisionActionKind.QUOTE_LIVE_RFQ
                 # Actionable uncertainty (`interval_dominant_residual_reservation`):
                 # Quote immediately at the dominant upper-bound ask AND simultaneously expose the exact
@@ -1363,6 +1373,8 @@ class UniversalBothSidesController:
         public_rfq_trade_cover_value_by_market: Mapping[str, float | PublicCoverDemandEvidence] | None = None,
         continuation_value_by_rfq: Mapping[str, float] | None = None,
         continuation_bounds_by_rfq: Mapping[str, tuple[float, float]] | None = None,
+        successor_residual_bounds_by_rfq: Mapping[str, tuple[float, float]] | None = None,
+        max_standalone_drawdown_usd: float | None = None,
         extra_licensed_edges: Sequence[EntailmentEdge] = (),
         extra_cardinality_bounds: Sequence[CardinalityBound] = (),
         max_entailment_shortfall_delta: float = 0.0,
@@ -1433,6 +1445,8 @@ class UniversalBothSidesController:
             max_entailment_shortfall_delta=max_entailment_shortfall_delta,
             continuation_value_by_rfq=continuation_value_by_rfq,
             continuation_bounds_by_rfq=continuation_bounds_by_rfq,
+            successor_residual_bounds_by_rfq=successor_residual_bounds_by_rfq,
+            max_standalone_drawdown_usd=max_standalone_drawdown_usd,
         )
         decisions.extend(rfq_decs)
 
@@ -1543,59 +1557,49 @@ class UniversalBothSidesController:
             for pl in rfq_plans
             if pl.policy is not None
             and pl.policy.executable_ready
-            and float(pl.policy.diagnostics.get("ask_side_floor_usd", 0.0)) > 1e-6
+            and max(
+                float(pl.policy.diagnostics.get("ask_side_floor_usd", 0.0)),
+                float(pl.policy.diagnostics.get("incremental_sequence_surplus_usd", 0.0)),
+            ) > 1e-6
             and pl.requested_qty_contracts is not None
             and pl.maker_ask_price is not None
         ]
 
-        def _rfq_pairs_disjoint(a_legs: Sequence[tuple[str, str]], b_legs: Sequence[tuple[str, str]]) -> bool:
-            b_map: dict[str, set[str]] = {}
-            for m, s in b_legs:
-                b_map.setdefault(m, set()).add(s)
-            for m, s in a_legs:
-                opp = "SIDE_SELL" if s == "SIDE_BUY" else "SIDE_BUY"
-                if opp in b_map.get(m, ()):
-                    return True
-                if ent_graph is not None and len(ent_graph) > 0:
-                    for lb in b_legs:
-                        if ent_graph.are_mutually_disjoint((m, s), lb):
-                            return True
-            return False
-
-        # Assign pairwise conflict resource keys for incompatible RFQs sharing a backing lot
+        # Build pairwise RFQ coexistence constraints directly from the actual successor portfolio `R - q_a H_a - q_b H_b >= 0`!
         rfq_inv_cons: dict[str, dict[str, float]] = {pl.rfq_id: {} for pl in ready_rfq_plans}
         for i, pl_a in enumerate(ready_rfq_plans):
             assert pl_a.policy is not None and pl_a.requested_qty_contracts is not None
-            a_lots = {
-                (l.lot_id or f"{l.venue.value}:{l.instrument_id}"): l
-                for l in pl_a.policy.existing_lots
-            }
-            for lk in a_lots:
-                # Each RFQ consumes against the lot's exitable capacity (blocking simultaneous parent exit!)
-                rfq_inv_cons[pl_a.rfq_id][f"lot_exit_guard:{lk}:{pl_a.rfq_id}"] = float(pl_a.requested_qty_contracts)
-                inv_caps[f"lot_exit_guard:{lk}:{pl_a.rfq_id}"] = inv_caps.get(lk, 0.0)
+            a_lots = {(l.lot_id or f"{l.venue.value}:{l.instrument_id}") for l in pl_a.policy.existing_lots}
+            a_mkts = set(pl_a.constituent_leg_ids)
             for j in range(i + 1, len(ready_rfq_plans)):
                 pl_b = ready_rfq_plans[j]
                 assert pl_b.policy is not None and pl_b.requested_qty_contracts is not None
-                b_lots = {
-                    (l.lot_id or f"{l.venue.value}:{l.instrument_id}")
-                    for l in pl_b.policy.existing_lots
-                }
-                shared_lots = set(a_lots.keys()) & b_lots
-                if not shared_lots:
+                b_lots = {(l.lot_id or f"{l.venue.value}:{l.instrument_id}") for l in pl_b.policy.existing_lots}
+                b_mkts = set(pl_b.constituent_leg_ids)
+                if not (a_lots & b_lots) and not (a_mkts & b_mkts):
                     continue
-                if not _rfq_pairs_disjoint(pl_a.constituent_signed_legs, pl_b.constituent_signed_legs):
-                    # Incompatible RFQs sharing parent lot(s) -> coupled capacity constraint!
-                    shared_cap = sum(inv_caps.get(lk, 0.0) for lk in shared_lots)
+                if not can_portfolio_support_joint_actions(
+                    venue=VenueKind.PMUS,
+                    owned_inventory=owned_inventory,
+                    committed_obligations=committed_obligations,
+                    additional_short_combos=(
+                        (pl_a.constituent_signed_legs, float(pl_a.requested_qty_contracts)),
+                        (pl_b.constituent_signed_legs, float(pl_b.requested_qty_contracts)),
+                    ),
+                    entailment_graph=ent_graph,
+                ):
                     ckey = f"rfq_conflict:{pl_a.rfq_id[:10]}:{pl_b.rfq_id[:10]}"
-                    inv_caps[ckey] = shared_cap
-                    rfq_inv_cons[pl_a.rfq_id][ckey] = float(pl_a.requested_qty_contracts)
-                    rfq_inv_cons[pl_b.rfq_id][ckey] = float(pl_b.requested_qty_contracts)
+                    inv_caps[ckey] = 1.0
+                    rfq_inv_cons[pl_a.rfq_id][ckey] = 1.0
+                    rfq_inv_cons[pl_b.rfq_id][ckey] = 1.0
 
+        rfq_candidates_prelim: list[SequenceCandidate] = []
         for pl in ready_rfq_plans:
             assert pl.policy is not None and pl.maker_ask_price is not None and pl.requested_qty_contracts is not None
             pol = pl.policy
             ask_floor = float(pol.diagnostics.get("ask_side_floor_usd", 0.0))
+            inc_surp = float(pol.diagnostics.get("incremental_sequence_surplus_usd", ask_floor))
+            surp_lo = inc_surp if pol.diagnostics.get("successor_incremental_pricing_active") else ask_floor
             hrs = float(pol.diagnostics.get("hours_to_settlement", 24.0))
             fee_u = float(self.pmus_fees.maker_fee(Fraction(pl.maker_ask_price).limit_denominator(10_000), Fraction(1), is_combo=True))
             rfq_fin = compute_rfq_sale_financing(
@@ -1606,15 +1610,15 @@ class UniversalBothSidesController:
                 pmus_fees=self.pmus_fees,
             )
             cont_w = float(pol.diagnostics.get("continuation_range_width_unit", 0.0))
-            seq_candidates.append(
+            rfq_candidates_prelim.append(
                 SequenceCandidate(
                     candidate_id=pol.policy_id,
                     decision_id=pol.policy_id,
                     strategy_family="covered_liability_rfq",
                     venue=VenueKind.PMUS,
                     executable_ready=True,
-                    base_surplus_lo_usd=ask_floor,
-                    base_surplus_hi_usd=ask_floor + float(pl.requested_qty_contracts) * cont_w,
+                    base_surplus_lo_usd=surp_lo,
+                    base_surplus_hi_usd=surp_lo + float(pl.requested_qty_contracts) * cont_w,
                     financing=rfq_fin,
                     inventory_consumption=rfq_inv_cons.get(pl.rfq_id, {}),
                     atomic=True,
@@ -1625,7 +1629,7 @@ class UniversalBothSidesController:
         # 7c. Derive endogenous renewal capital rate `ρ* ∈ [ρ_lo, ρ_hi]` directly from live competing candidates
         #     + venue carry floor + optional empirical scoreboard turnover (ZERO `0.05 * util_ratio`!)
         endogenous_rate = derive_endogenous_renewal_rate(
-            seq_candidates,
+            seq_candidates + rfq_candidates_prelim,
             free_bp_by_venue=free_bp_map,
             pmus_fees=self.pmus_fees,
             kalshi_fees=self.kalshi_fees,
@@ -1637,6 +1641,7 @@ class UniversalBothSidesController:
         #     coupled allocator (`cash_releasing_exit_unlocks_coupled_gain` + `early_exit_dominates_hold_iff_reinvestment`!)
         lot_conts: dict[str, tuple[LotContinuationOption, ...]] = {}
         lot_cross_exit_opts: dict[str, tuple[InventoryLot, LotContinuationOption, LotContinuationOption | None]] = {}
+        exit_inv_cons_by_lot: dict[str, dict[str, float]] = {}
         for lot_key, lot in lot_by_key.items():
             bk, m_obj, fair_p, hrs = lot_meta[lot_key]
             opts = evaluate_lot_continuation_actions(
@@ -1656,46 +1661,133 @@ class UniversalBothSidesController:
             hold_opt = next((o for o in opts if o.action is LotActionKind.HOLD_TO_SETTLEMENT), None)
             if cross_opt is not None and cross_opt.financing is not None:
                 lot_cross_exit_opts[lot_key] = (lot, cross_opt, hold_opt)
-                # Incremental P&L of exiting now vs holding to settlement (may be negative alone, yet
-                # strictly positive inside coupled allocation when freed cash unlocks a high-return entry!)
-                hold_ref = (
-                    max(hold_opt.expected_incremental_pnl_vs_entry_usd, hold_opt.guaranteed_floor_vs_entry_usd)
-                    if hold_opt is not None
-                    else 0.0
-                )
-                # Proportional hold reference on the exitable slice `cross_opt.exit_qty / |net_qty|`
-                slice_ratio = min(1.0, cross_opt.exit_qty / max(1e-9, float(abs(lot.net_qty))))
-                incr_vs_hold = cross_opt.guaranteed_floor_vs_entry_usd - hold_ref * slice_ratio
-                # Exiting `lot_key` consumes ALL `lot_exit_guard:{lot_key}:*` slots so we can't BOTH sell the parent AND quote an RFQ on it!
-                exit_inv_cons: dict[str, float] = {
-                    k: float(cross_opt.exit_qty)
-                    for k in inv_caps
-                    if k.startswith(f"lot_exit_guard:{lot_key}:")
-                }
-                seq_candidates.append(
-                    SequenceCandidate(
-                        candidate_id=f"lot_manage:{lot_key}",
-                        decision_id=f"lot_manage:{lot_key}",
-                        strategy_family="lot_continuation",
-                        venue=lot.venue,
-                        executable_ready=True,
-                        base_surplus_lo_usd=round(incr_vs_hold, 6),
-                        base_surplus_hi_usd=round(incr_vs_hold, 6),
-                        financing=cross_opt.financing,
-                        inventory_consumption=exit_inv_cons,
-                        atomic=True,
-                        exclusive_group=f"lot_action:{lot_key}",
-                        metadata={"lot_key": lot_key, "action_kind": DecisionActionKind.MANAGE_INVENTORY_LOT.value},
-                    )
-                )
+                exit_inv_cons_by_lot[lot_key] = {}
+                if lot.venue is VenueKind.PMUS:
+                    for pl in ready_rfq_plans:
+                        assert pl.policy is not None and pl.requested_qty_contracts is not None
+                        p_lot_keys = {(l.lot_id or f"{l.venue.value}:{l.instrument_id}") for l in pl.policy.existing_lots}
+                        if lot_key not in p_lot_keys and lot.instrument_id not in pl.constituent_leg_ids:
+                            continue
+                        if not can_portfolio_support_joint_actions(
+                            venue=VenueKind.PMUS,
+                            owned_inventory=owned_inventory,
+                            committed_obligations=committed_obligations,
+                            exit_lot_slices=((lot_key, float(cross_opt.exit_qty)),),
+                            additional_short_combos=((pl.constituent_signed_legs, float(pl.requested_qty_contracts)),),
+                            entailment_graph=ent_graph,
+                        ):
+                            gkey = f"lot_exit_conflict:{lot_key}:{pl.rfq_id[:10]}"
+                            inv_caps[gkey] = 1.0
+                            exit_inv_cons_by_lot[lot_key][gkey] = 1.0
+                            rfq_inv_cons[pl.rfq_id][gkey] = 1.0
 
-        # 7e. Solve ONE unified coupled sequence allocation across ALL competing candidates!
+        for c_rfq in rfq_candidates_prelim:
+            rid = str(c_rfq.metadata.get("rfq_id", ""))
+            seq_candidates.append(replace(c_rfq, inventory_consumption=dict(rfq_inv_cons.get(rid, {}))))
+
+        for lot_key, (lot, cross_opt, hold_opt) in lot_cross_exit_opts.items():
+            assert cross_opt.financing is not None
+            hold_ref = (
+                max(hold_opt.expected_incremental_pnl_vs_entry_usd, hold_opt.guaranteed_floor_vs_entry_usd)
+                if hold_opt is not None
+                else 0.0
+            )
+            slice_ratio = min(1.0, cross_opt.exit_qty / max(1e-9, float(abs(lot.net_qty))))
+            incr_vs_hold = cross_opt.guaranteed_floor_vs_entry_usd - hold_ref * slice_ratio
+            seq_candidates.append(
+                SequenceCandidate(
+                    candidate_id=f"lot_manage:{lot_key}",
+                    decision_id=f"lot_manage:{lot_key}",
+                    strategy_family="lot_continuation",
+                    venue=lot.venue,
+                    executable_ready=True,
+                    base_surplus_lo_usd=round(incr_vs_hold, 6),
+                    base_surplus_hi_usd=round(incr_vs_hold, 6),
+                    financing=cross_opt.financing,
+                    inventory_consumption=exit_inv_cons_by_lot.get(lot_key, {}),
+                    atomic=True,
+                    exclusive_group=f"lot_action:{lot_key}",
+                    metadata={"lot_key": lot_key, "action_kind": DecisionActionKind.MANAGE_INVENTORY_LOT.value},
+                )
+            )
+
+        # 7e. Solve ONE unified coupled sequence allocation across ALL competing candidates,
+        #     enforcing exact k-way post-action successor portfolio feasibility via lazy-constraint
+        #     cutting planes (`post_action_global_residual_iff_safe_tranche` — catches 3-way+ joint
+        #     conflicts like `4 AB + 4 AC + 4 AD` on `10 A` or `4 AB + 4 AC + exit 4 A` that pass
+        #     every pairwise test!)
+        rfq_plan_by_cid = {
+            pl.policy.policy_id: pl
+            for pl in ready_rfq_plans
+            if pl.policy is not None and pl.requested_qty_contracts is not None
+        }
+        pmus_exit_by_cid = {
+            f"lot_manage:{lk}": (lk, float(cross_opt.exit_qty))
+            for lk, (lot, cross_opt, _) in lot_cross_exit_opts.items()
+            if lot.venue is VenueKind.PMUS and cross_opt.exit_qty > 0.0
+        }
+
+        def _joint_action_subset_supported(cids: Sequence[str]) -> bool:
+            add_shorts: list[tuple[Sequence[tuple[str, str]], float]] = []
+            ex_slices: list[tuple[str, float]] = []
+            for cid in cids:
+                if cid in rfq_plan_by_cid:
+                    pl_x = rfq_plan_by_cid[cid]
+                    assert pl_x.requested_qty_contracts is not None
+                    add_shorts.append((pl_x.constituent_signed_legs, float(pl_x.requested_qty_contracts)))
+                elif cid in pmus_exit_by_cid:
+                    ex_slices.append(pmus_exit_by_cid[cid])
+            if not add_shorts and not ex_slices:
+                return True
+            return can_portfolio_support_joint_actions(
+                venue=VenueKind.PMUS,
+                owned_inventory=owned_inventory,
+                committed_obligations=committed_obligations,
+                additional_short_combos=add_shorts,
+                exit_lot_slices=ex_slices,
+                entailment_graph=ent_graph,
+            )
+
         seq_alloc = solve_coupled_sequence_allocation(
             seq_candidates,
             free_bp_by_venue=free_bp_map,
             inventory_capacities=inv_caps,
             capital_rate=endogenous_rate,
         )
+        for cut_round in range(16):
+            sel_portfolio_cids = [
+                cid
+                for cid in seq_alloc.selected_candidate_ids
+                if cid in rfq_plan_by_cid or cid in pmus_exit_by_cid
+            ]
+            if len(sel_portfolio_cids) < 2 or _joint_action_subset_supported(sel_portfolio_cids):
+                break
+            # Greedily shrink to a minimal infeasible conflict core `S_min` (`∑_{c in S_min} u_c <= |S_min| - 1`)!
+            core = list(sel_portfolio_cids)
+            i_drop = 0
+            while i_drop < len(core) and len(core) > 2:
+                trial = core[:i_drop] + core[i_drop + 1 :]
+                if not _joint_action_subset_supported(trial):
+                    core = trial
+                else:
+                    i_drop += 1
+            cut_key = f"joint_successor_cut:{cut_round}"
+            inv_caps[cut_key] = float(max(1, len(core) - 1))
+            core_set = set(core)
+            seq_candidates = [
+                (
+                    replace(c, inventory_consumption={**c.inventory_consumption, cut_key: 1.0})
+                    if c.candidate_id in core_set
+                    else c
+                )
+                for c in seq_candidates
+            ]
+            seq_alloc = solve_coupled_sequence_allocation(
+                seq_candidates,
+                free_bp_by_venue=free_bp_map,
+                inventory_capacities=inv_caps,
+                capital_rate=endogenous_rate,
+            )
         selected_id_set = set(seq_alloc.selected_candidate_ids)
 
         # Emit `MANAGE_INVENTORY_LOT` decisions for every lot whose `CROSS_EXIT` either dominates HOLD directly

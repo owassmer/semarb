@@ -67,6 +67,7 @@ from semarb.growth.coverable_policy import (
     compute_exact_residual_cover_capacity,
     compute_lot_encumbrance_and_proceeds,
     compute_pooled_portfolio_cover_capacity,
+    compute_post_action_cover_capacity_bounds,
     evaluate_lot_continuation_actions,
 )
 from semarb.growth.endogenous_growth import AnytimeFillTiltLearner
@@ -426,6 +427,7 @@ class Rule53nComplianceGuard:
         *,
         now_ms: int,
         current_owned_lots: Sequence[InventoryLot],
+        entailment_graph: EntailmentCoverGraph | None = None,
     ) -> tuple[bool, str]:
         """Verify last-look deadline AND that pre-existing covering inventory is still intact."""
         st = self.quotes.get(quote_id)
@@ -448,6 +450,7 @@ class Rule53nComplianceGuard:
                 venue=VenueKind.PMUS,
                 owned_inventory=current_owned_lots,
                 committed_obligations=other_obs,
+                entailment_graph=entailment_graph,
             )
             if unencumbered + 1e-9 < st.quantity_contracts:
                 st.state = RFQQuoteLifecycleState.DECLINED
@@ -1987,6 +1990,7 @@ class UniversalExecutionEngine:
         accepted_at_ms: int,
         now_ms: int,
         dry_run: bool = True,
+        entailment_graph: EntailmentCoverGraph | None = None,
     ) -> tuple[bool, str]:
         """Execute Rule 5.3(n)(iii)-(iv) last-look verification & `PUT .../confirm`."""
         self.compliance.on_requester_acceptance(quote_id, accepted_at_ms=accepted_at_ms)
@@ -1994,6 +1998,7 @@ class UniversalExecutionEngine:
             quote_id,
             now_ms=now_ms,
             current_owned_lots=self.owned_inventory,
+            entailment_graph=entailment_graph,
         )
         if not ok:
             return False, reason
@@ -2635,7 +2640,10 @@ class UniversalExecutionEngine:
             set(seq_alloc.selected_candidate_ids) if seq_alloc is not None else None
         )
 
-        # Phase 1: Cash-Releasing Exits & Short-Combo Buybacks FIRST (unlocking free BP for Phase 2!)
+        # Phase 1: Cash-Releasing Exits & Short-Combo Buybacks FIRST (`prefix_cash_feasibility_under_partial_release`:
+        # Phase 2 entries strictly observe ONLY confirmed cash released into `self.free_bp_by_venue`!).
+        bp_before_phase1 = dict(self.free_bp_by_venue)
+        expected_phase1_release = {VenueKind.PMUS: 0.0, VenueKind.KALSHI: 0.0}
         lot_by_key = {(l.lot_id or f"{l.venue.value}:{l.instrument_id}"): l for l in self.owned_inventory}
         for lot_key, opts in summary.lot_continuations.items():
             lot = lot_by_key.get(lot_key)
@@ -2660,6 +2668,7 @@ class UniversalExecutionEngine:
                     and best.guaranteed_floor_vs_entry_usd > hold.expected_incremental_pnl_vs_entry_usd + 1e-4
                 )
             if should_run:
+                expected_phase1_release[lot.venue] = expected_phase1_release.get(lot.venue, 0.0) + max(0.0, cross_opt.net_cash_release_usd)
                 cycle_receipts.append(
                     self.execute_lot_continuation_action(
                         lot,
@@ -2669,14 +2678,26 @@ class UniversalExecutionEngine:
                     )
                 )
 
-        # Phase 2A: Selected Covered-Liability RFQ plans (pre-existing/entailed cover + positive ask floor + bounded bid!)
+        self.last_phase1_prefix_report = {
+            v.value: {
+                "expected_release_usd": round(expected_phase1_release.get(v, 0.0), 4),
+                "confirmed_release_usd": round(
+                    max(0.0, self.free_bp_by_venue.get(v, 0.0) - bp_before_phase1.get(v, 0.0)), 4
+                ),
+                "post_phase1_free_bp_usd": round(self.free_bp_by_venue.get(v, 0.0), 4),
+            }
+            for v in (VenueKind.PMUS, VenueKind.KALSHI)
+        }
+
+        # Phase 2A: Selected Covered-Liability RFQ plans (pre-existing/entailed cover + standalone OR bounded incremental surplus!)
         for plan in summary.covered_rfq_plans:
             if plan.policy is None:
                 continue
             if selected_ids is not None and plan.policy.policy_id not in selected_ids:
                 continue
             ask_floor = float(plan.policy.diagnostics.get("ask_side_floor_usd", 0.0))
-            if plan.policy.executable_ready and ask_floor > 1e-6:
+            inc_surplus = float(plan.policy.diagnostics.get("incremental_sequence_surplus_usd", ask_floor))
+            if plan.policy.executable_ready and max(ask_floor, inc_surplus) > 1e-6:
                 c_legs = (
                     const_map.get(plan.rfq_id)
                     or plan.constituent_leg_ids
@@ -3449,7 +3470,9 @@ def estimate_residual_continuation_bounds(
             conn = sqlite3.connect(str(tape_db_path))
             tbl = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='rfq_trades'").fetchone()
             if tbl is not None:
-                for row in conn.execute("SELECT trade_id, combo_symbol, price, quantity, executed_at_ms FROM rfq_trades WHERE price > 0 AND price < 1"):
+                tcols = {str(r[1]) for r in conn.execute("PRAGMA table_info(rfq_trades)").fetchall()}
+                qty_col = "qty_decimal" if "qty_decimal" in tcols else ("quantity" if "quantity" in tcols else "1.0")
+                for row in conn.execute(f"SELECT trade_id, combo_symbol, price, {qty_col}, executed_at_ms FROM rfq_trades WHERE price > 0 AND price < 1"):
                     tid = str(row[0] or f"{row[1]}:{row[4]}:{row[2]}")
                     if row[1] and tid not in seen_trade_ids:
                         seen_trade_ids.add(tid)
@@ -3482,6 +3505,140 @@ def estimate_residual_continuation_bounds(
     return out
 
 
+def estimate_successor_residual_bounds(
+    *,
+    owned_inventory: Sequence[InventoryLot],
+    snapshot_rfqs: Sequence[LiveRFQObservation],
+    snapshot_books_by_id: Mapping[str, OrderBookLadder] | None = None,
+    empirical_combo_bounds_by_signed_legs: Mapping[frozenset[tuple[str, str]], tuple[float, float]] | None = None,
+) -> dict[str, tuple[float, float]]:
+    """Model-free Fréchet + empirical bounds `(V_res_lo, V_res_hi)` on successor residual `R - H`
+    (`successor_residual_incremental_delivery_pricing`, ZERO invented constants!).
+
+    For a 2-leg combo `A ∧ B` covered by an owned parent `A` (positive straight lot with live bid `bid_A`
+    and other leg live ask `ask_B`), the exact model-free Fréchet pricing-law envelope on the complement
+    residual `A(1 - B)` is:
+      - `V_res_lo = max(0, bid_A - ask_B)` (since `A(1 - B) = A - AB >= A - B` across all `[0, 1]^2`),
+      - `V_res_hi = min(ask_A, 1 - bid_B)`.
+    When empirical Empirical-Bernstein public-print bounds exist on the exact complementary signed-leg
+    residual `{(A, s_A), (B, opp(s_B))}`, take the tighter evidence while preserving non-empty interval bounds.
+    """
+    books = snapshot_books_by_id or {}
+    emp_map = empirical_combo_bounds_by_signed_legs or {}
+    owned_lots_by_lit: dict[tuple[str, str], list[InventoryLot]] = {}
+    existing_short_combos: list[InventoryLot] = []
+    for l in owned_inventory:
+        if l.venue is not VenueKind.PMUS or l.net_qty == 0:
+            continue
+        if l.is_combo and l.net_qty < 0:
+            existing_short_combos.append(l)
+        elif not l.is_combo:
+            lit = (l.instrument_id, "SIDE_BUY" if l.net_qty > 0 else "SIDE_SELL")
+            owned_lots_by_lit.setdefault(lit, []).append(l)
+
+    def _signed_bid_ask(mid: str, side: str) -> tuple[float | None, float | None]:
+        bk = books.get(mid)
+        if bk is None:
+            return None, None
+        yb = float(bk.bids[0].price) if bk.bids else None
+        ya = float(bk.asks[0].price) if bk.asks else None
+        if side == "SIDE_BUY":
+            return yb, ya
+        # SIDE_SELL (NO): bid_NO = 1 - ask_YES, ask_NO = 1 - bid_YES
+        return (1.0 - ya if ya is not None else None), (1.0 - yb if yb is not None else None)
+
+    out: dict[str, tuple[float, float]] = {}
+    for r in snapshot_rfqs:
+        signed_legs = tuple(
+            (l.market_id, "SIDE_SELL" if "SELL" in str(l.side).upper() else "SIDE_BUY")
+            for l in r.legs
+            if l.market_id
+        )
+        if len(signed_legs) != 2:
+            continue
+        q_req = float(r.order_qty_contracts) if (r.order_qty_contracts is not None and r.order_qty_contracts > 0) else 1.0
+        best_bounds: tuple[float, float] | None = None
+        for idx, parent_lit in enumerate(signed_legs):
+            par_lots = owned_lots_by_lit.get(parent_lit)
+            if not par_lots:
+                continue
+            other_lit = signed_legs[1 - idx]
+            comp_legs = (parent_lit, (other_lit[0], "SIDE_SELL" if other_lit[1] == "SIDE_BUY" else "SIDE_BUY"))
+            comp_key = frozenset(comp_legs)
+
+            # Exact post-action residual verification on THIS parent's sub-portfolio (`R_par_after = R_par - q_req * H`):
+            # NEVER credit an already-sold complement (e.g., Wave 1 sold `AB`, Wave 2 sells `A(1-B)` -> `R_after = 0`!).
+            par_qty = sum(float(abs(pl.net_qty)) for pl in par_lots)
+            q_probe = min(q_req, par_qty)
+            if q_probe <= 1e-9:
+                continue
+            par_shorts = [
+                sl
+                for sl in existing_short_combos
+                if sl.combo_legs and parent_lit in sl.combo_legs
+            ]
+            # Clamp any existing multi-parent short strictly to this parent's own encumbered slice
+            probe_inv: list[InventoryLot] = list(par_lots)
+            for sl in par_shorts:
+                q_sl = min(float(-sl.net_qty), par_qty)
+                if q_sl > 1e-9:
+                    probe_inv.append(
+                        InventoryLot(
+                            venue=VenueKind.PMUS,
+                            instrument_id=sl.instrument_id,
+                            net_qty=-Fraction(q_sl).limit_denominator(1_000_000),
+                            avg_entry_price=sl.avg_entry_price,
+                            is_combo=True,
+                            combo_legs=sl.combo_legs,
+                            acquired_at_ms=sl.acquired_at_ms,
+                            lot_id=sl.lot_id,
+                        )
+                    )
+            probe_inv.append(
+                InventoryLot(
+                    venue=VenueKind.PMUS,
+                    instrument_id="__probe_this_sale__",
+                    net_qty=-Fraction(q_probe).limit_denominator(1_000_000),
+                    avg_entry_price=Fraction(1, 2),
+                    is_combo=True,
+                    combo_legs=signed_legs,
+                    lot_id="__probe_this_sale__",
+                )
+            )
+            q_comp_avail, _ = compute_post_action_cover_capacity_bounds(
+                comp_legs,
+                venue=VenueKind.PMUS,
+                owned_inventory=probe_inv,
+            )
+            avail_ratio = max(0.0, min(1.0, q_comp_avail / max(1e-9, q_probe)))
+            if avail_ratio <= 1e-6:
+                continue
+
+            p_bid, p_ask = _signed_bid_ask(parent_lit[0], parent_lit[1])
+            o_bid, o_ask = _signed_bid_ask(other_lit[0], other_lit[1])
+            lo_cand = 0.0
+            hi_cand = 1.0
+            if p_bid is not None and o_ask is not None:
+                lo_cand = max(0.0, p_bid - o_ask)
+            if p_ask is not None:
+                hi_cand = min(hi_cand, p_ask)
+            if o_bid is not None:
+                hi_cand = min(hi_cand, 1.0 - o_bid)
+            if comp_key in emp_map:
+                e_lo, e_hi = emp_map[comp_key]
+                lo_cand = max(lo_cand, max(0.0, float(e_lo)))
+                hi_cand = min(hi_cand, min(1.0, float(e_hi)))
+            lo_cand *= avail_ratio
+            hi_cand = max(lo_cand, hi_cand * avail_ratio)
+            if lo_cand > 1e-9:
+                if best_bounds is None or lo_cand > best_bounds[0]:
+                    best_bounds = (round(lo_cand, 6), round(hi_cand, 6))
+        if best_bounds is not None:
+            out[r.rfq_id] = best_bounds
+            out[r.combo_symbol] = best_bounds
+    return out
+
+
 def _cli_main() -> None:
     """Stage 3 CLI & continuous daemon runner: `python -m semarb.live.universal_executor --mode paper [--cycles 0]`."""
     import argparse
@@ -3502,6 +3659,12 @@ def _cli_main() -> None:
     parser.add_argument("--equity-history", type=Path, default=Path("data/universal_equity_history.jsonl"))
     parser.add_argument("--pmus-max-events", type=int, default=0, help="0 = exhaustive 100% PMUS catalog sync")
     parser.add_argument("--kalshi-max-events", type=int, default=0, help="0 = exhaustive 100% Kalshi catalog sync")
+    parser.add_argument(
+        "--max-standalone-drawdown-usd",
+        type=float,
+        default=0.0,
+        help="Optional bounded standalone drawdown USD for incremental successor-residual RFQ delivery (0 = settlement-floor-only)",
+    )
     args = parser.parse_args()
 
     mode = ExecutionMode.LIVE_ARMED if (args.mode == "live" and args.arm_token == LIVE_ARM_TOKEN) else ExecutionMode.PAPER_ONLY
@@ -3600,6 +3763,11 @@ def _cli_main() -> None:
                 snapshot_rfq_trades=snap.rfq_trades,
                 tape_db_path=args.tape_db,
             )
+            succ_bounds = estimate_successor_residual_bounds(
+                owned_inventory=eng.owned_inventory,
+                snapshot_rfqs=snap.rfqs,
+                snapshot_books_by_id=books_by_inst,
+            )
             summary = ctrl.run_cycle(
                 snap,
                 owned_inventory=eng.owned_inventory,
@@ -3611,6 +3779,8 @@ def _cli_main() -> None:
                 empirical_fill_tilt_by_market=eng.fill_tilt_learners,
                 public_rfq_trade_cover_value_by_market=pub_demand,
                 continuation_bounds_by_rfq=cont_bounds,
+                successor_residual_bounds_by_rfq=(succ_bounds if args.max_standalone_drawdown_usd > 0.0 else None),
+                max_standalone_drawdown_usd=(args.max_standalone_drawdown_usd if args.max_standalone_drawdown_usd > 0.0 else None),
             )
             receipts = eng.process_controller_cycle(
                 summary,

@@ -332,10 +332,9 @@ theorem fractional_entailment_quadratic_deficit_witness :
     ((1 / 2 : ℝ) * (1 - 1 / 2) = 1 / 4) ∧
     (∀ a b : ℝ, 0 ≤ b → b ≤ a → a ≤ 1 → b * (1 - a) ≤ 1 / 4) := by
   refine ⟨⟨by norm_num, by norm_num, by norm_num⟩, by norm_num, ?_⟩
-  intro a b hb hba ha
+  intro a b _hb hba ha
   have h1 : b * (1 - a) ≤ a * (1 - a) := mul_le_mul_of_nonneg_right hba (by linarith)
-  have h2 : 0 ≤ (a - 1 / 2) ^ 2 := sq_nonneg (a - 1 / 2)
-  have h3 : a * (1 - a) ≤ 1 / 4 := by nlinarith
+  have h3 : a * (1 - a) ≤ 1 / 4 := by nlinarith [sq_nonneg (a - 1 / 2)]
   exact le_trans h1 h3
 
 /-- Certified Fractional Residual-Cover Lower Bound (McCormick + AM-GM Relaxation Soundness):
@@ -351,5 +350,70 @@ theorem mccormick_amgm_fractional_cover_sound {Ω : Type*}
   intro x
   have hx := h_relax x
   linarith
+
+/-! ## Part 7: Post-Action Successor-Portfolio Certification, Attainable Delivery Pricing & Prefix Cash Feasibility -/
+
+/-- Post-Action Global Residual Soundness & Fractional Conditioning Counterexample:
+    (1) Under governing entailment `0 ≤ b ≤ a ≤ 1` and `0 ≤ d ≤ 1`, portfolio `R = a - b·d`
+        has `R(1, 0, d) = 1` whenever `H = a(1 - b) = 1`, yet at admissible fractional world
+        `(a, b, d) = (1/2, 1/2, 1)`, `R - q·H = -q/4 < 0` for EVERY `q > 0`! Thus conditioning
+        solely on `H(ω) = 1` is unsound under fractional settlement.
+    (2) Global post-action feasibility `∀ ω, U ≤ R ω - q · H ω` (with `H ≥ 0`) is downward-closed
+        in `q`, certifying exact 1D bisection over `[0, q_hi]` for the maximal safe tranche `q_cert`. -/
+theorem post_action_global_residual_iff_safe_tranche {Ω : Type*}
+    (R H : Ω → ℝ) (U q₁ q₂ : ℝ)
+    (hH_nonneg : ∀ ω, 0 ≤ H ω)
+    (hq_le : q₁ ≤ q₂)
+    (hsafe_q2 : ∀ ω, U ≤ R ω - q₂ * H ω) :
+    ((∀ d q : ℝ, 0 < q →
+        ((1 : ℝ) - 0 * d = 1) ∧
+        ((1 / 2 : ℝ) - (1 / 2) * 1 - q * ((1 / 2) * (1 - 1 / 2)) < 0))) ∧
+    (∀ ω, U ≤ R ω - q₁ * H ω) := by
+  refine ⟨?_, ?_⟩
+  · intro d q hq
+    refine ⟨by ring, ?_⟩
+    nlinarith
+  · intro ω
+    have hmul : q₁ * H ω ≤ q₂ * H ω := mul_le_mul_of_nonneg_right hq_le (hH_nonneg ω)
+    have h2 := hsafe_q2 ω
+    linarith
+
+/-- Successor-Portfolio Incremental Delivery Pricing & Exact Break-Even Second-Customer Acceptance:
+    Delivering claim `H` at net price `p1_net` (with capital lockup cost `κ_1`) from portfolio `R`
+    (cost basis `c_R`, current value `V_cur`) leaves successor residual `R' = R - H` with value
+    interval lower bound `V_res_lo` (realizing `p2_net` if Customer 2 accepts with probability `α`,
+    or fallback value `V_fb` otherwise):
+    (1) Incremental sequence gain is strictly positive iff `p1_net + V_res_lo - κ_1 > V_cur`
+        (even when `p1_net < c_R`, unlocking attainable first-customer quotes below sunk parent cost!).
+    (2) Completed complementary pair achieves strictly positive guaranteed settlement floor iff
+        `p1_net + p2_net > c_R`.
+    (3) Given `p2_net > V_fb`, expected residual-carry sequence value strictly beats alternative
+        value `V_alt` iff `α > (V_alt - (p1_net - κ_1 + V_fb)) / (p2_net - V_fb)`. -/
+theorem successor_residual_incremental_delivery_pricing
+    (V_cur V_res_lo c_R p1_net κ_1 p2_net V_fb V_alt α : ℝ)
+    (hgap : V_fb < p2_net) :
+    ((p1_net + V_res_lo - κ_1 > V_cur) ↔ (0 < (p1_net - κ_1) + V_res_lo - V_cur)) ∧
+    ((p1_net + p2_net > c_R) ↔ (0 < p1_net + p2_net - c_R)) ∧
+    ((p1_net - κ_1 + α * p2_net + (1 - α) * V_fb > V_alt) ↔
+      ((V_alt - (p1_net - κ_1 + V_fb)) / (p2_net - V_fb) < α)) := by
+  refine ⟨by constructor <;> intro h <;> linarith, by constructor <;> intro h <;> linarith, ?_⟩
+  have hpos : 0 < p2_net - V_fb := by linarith
+  have hrew : p1_net - κ_1 + α * p2_net + (1 - α) * V_fb =
+      (p1_net - κ_1 + V_fb) + α * (p2_net - V_fb) := by ring
+  rw [hrew, div_lt_iff hpos]
+  constructor <;> intro h <;> linarith
+
+/-- Prefix Cash Feasibility Under Confirmed Partial Release or Missed Exit:
+    Even when aggregate cash balance `C_2 ≤ B_0 + R_target` appears feasible at planning time:
+    (1) Executing Phase 2 unconditionally after partial/missed Phase 1 release `R_actual < C_2 - B_0`
+        drives spendable cash strictly negative (`B_0 + R_actual - C_2 < 0`).
+    (2) Gating Phase 2 strictly on confirmed release `C_2 ≤ B_0 + R_actual` guarantees nonneg
+        spendable cash at every execution prefix (`0 ≤ B_0`, `0 ≤ B_0 + R_actual`, `0 ≤ B_0 + R_actual - C_2`). -/
+theorem prefix_cash_feasibility_under_partial_release
+    (B_0 R_actual C_2 : ℝ)
+    (hB0 : 0 ≤ B_0) (hRa : 0 ≤ R_actual) :
+    ((R_actual < C_2 - B_0) → (B_0 + R_actual - C_2 < 0)) ∧
+    ((C_2 ≤ B_0 + R_actual) → (0 ≤ B_0 ∧ 0 ≤ B_0 + R_actual ∧ 0 ≤ B_0 + R_actual - C_2)) := by
+  refine ⟨fun h => by linarith, fun h => ⟨hB0, by linarith, by linarith⟩⟩
 
 end SemArb
