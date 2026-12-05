@@ -51,6 +51,7 @@ from semarb.universe.models import (
     UniversalMarket,
     UniversalSnapshot,
     VenueFeeSchedule,
+    is_event_cardinality_certified,
     sound_ladder_has_monotone_violation,
     sound_me_event_has_potential_surplus,
 )
@@ -397,6 +398,25 @@ class UniversalSeamCompiler:
         margin_struct = "mutually_exclusive" if collat_active else "standalone"
         belief_cal = bool(ev.metadata.get("belief_calibrated", False))
         law_kind = str(ev.metadata.get("law_kind") or ("physical_P" if belief_cal else "uncalibrated_market_mid"))
+        card_certified, card_cert_src = is_event_cardinality_certified(ev)
+        # An `me:` packet compiles a `k = 1` one-hot world model (`∑ y_i <= 1`). If surviving
+        # `admissible_k_bounds` or `cardinality_k` allow `> 1` winners, or tie clauses remain open,
+        # the `k = 1` world model is NOT certified even if the event identity is verified!
+        raw_adm = ev.metadata.get("admissible_k_bounds")
+        if isinstance(raw_adm, (list, tuple)) and raw_adm:
+            max_adm_k = max(int(x) for x in raw_adm)
+        else:
+            raw_k = ev.metadata.get("cardinality_k", ev.metadata.get("max_winners"))
+            max_adm_k = int(raw_k) if raw_k is not None else 1
+        if card_certified and max_adm_k > 1:
+            card_certified = False
+            card_cert_src = f"admissible_k_exceeds_unit_me_model:max_k={max_adm_k}"
+        if card_certified and (
+            ev.metadata.get("has_tie_clause") is True
+            or ev.metadata.get("has_explicit_tie_clause") is True
+        ):
+            card_certified = False
+            card_cert_src = "open_tie_clause_unverified_unit_me_model"
 
         pkt = build_mutually_exclusive_packet(
             packet_id=f"me:{ev.venue.value}:{ev.event_id}",
@@ -412,6 +432,8 @@ class UniversalSeamCompiler:
                 "event_title": ev.title,
                 "collateral_return_type": ev.collateral_return_type,
                 "collateral_return_active": collat_active,
+                "cardinality_certified": card_certified,
+                "cardinality_certification_source": card_cert_src,
                 "belief_calibrated": belief_cal,
                 "law_kind": law_kind,
                 "calibration_source": str(ev.metadata.get("calibration_source") or ""),

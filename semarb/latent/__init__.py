@@ -12,6 +12,7 @@ from .cardinality_clash import (
     compile_cross_venue_clash_packet,
     compile_opra_anchored_packet,
     infer_legal_cardinality_k,
+    is_event_cardinality_certified,
     solve_hypersimplex_ftap,
 )
 from .controller import (
@@ -81,5 +82,6 @@ __all__ = [
     "generate_clash_bracket_dataset",
     "generate_refinement_dataset",
     "infer_legal_cardinality_k",
+    "is_event_cardinality_certified",
     "solve_hypersimplex_ftap",
 ]

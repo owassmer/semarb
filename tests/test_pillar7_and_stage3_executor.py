@@ -1240,8 +1240,12 @@ def test_p1_p2_rfq_auto_expiry_checkpoint_rfq_trades_sqlite_and_webapp(tmp_path:
     try:
         doc = reg.get_or_fetch("https://www.polymarketexchange.com/files/product-terms/EWC.pdf")
         assert doc is not None
-        assert doc.structured_sections.get("cardinality_k") == "1"
-        assert doc.structured_sections.get("has_tie_clause") == "true"
+        assert doc.structured_sections.get("product_name") == "Will {participant} win {election}?"
+        assert "underlying" in doc.structured_sections
+        # Zero English-substring legal classification in `rulebooks.py` (verbatim provenance only!)
+        assert "cardinality_k" not in doc.structured_sections
+        assert "has_tie_clause" not in doc.structured_sections
+        assert "is_mutually_exclusive_single_winner" not in doc.structured_sections
         refreshed = json.loads((cache_dir / "pmus_EWC.json").read_text(encoding="utf-8"))
         assert refreshed.get("parser_version") == PMUS_TERMS_PARSER_VERSION
     finally:
@@ -1457,17 +1461,21 @@ def test_neon_open_world_tie_clause_traded_leg_l2_and_direct_signed_demand() -> 
     from semarb.universe.models import UniversalEvent, UniversalMarket, UniversalSnapshot
     from semarb.universe.rulebooks import parse_pmus_product_terms_text
 
-    # 1) Open-world tie-clause detection
+    # 1) Verbatim open-world provenance (ZERO English-substring legal classification in `rulebooks.py`!)
     _, secs_tac, _ = parse_pmus_product_terms_text(
         "TITLE AWARD CONTRACTS (TAC)\nProduct Name: Will {participant} attain {result}?\n"
         "Multiple Participants: In the case of a mutually exclusive Contract iteration, if two artists tie for Record of the Year..."
     )
-    assert secs_tac.get("has_tie_clause") == "true"
+    assert secs_tac.get("product_name") == "Will {participant} attain {result}?"
+    assert "has_tie_clause" not in secs_tac
+    assert "cardinality_k" not in secs_tac
+    assert "is_mutually_exclusive_single_winner" not in secs_tac
 
     _, secs_silent, _ = parse_pmus_product_terms_text(
         "ELECTION WINNER CONTRACTS (EWC)\nProduct Name: Will {participant} win {election}?\nUnderlying\nThe result of the election."
     )
-    assert "has_tie_clause" not in secs_silent  # Open-world: NEVER fabricated `"false"`!
+    assert secs_silent.get("product_name") == "Will {participant} win {election}?"
+    assert "has_tie_clause" not in secs_silent  # Open-world: NEVER fabricated `"false"` or `"true"`!
 
     # 2) Traded-leg `has_l2` check on a 20-outcome verified PMUS event (tail legs 6..20 have has_l2=False!)
     mkts_20 = []

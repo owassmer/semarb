@@ -376,16 +376,25 @@ def test_stage2_full_controller_discovery_clash_opra_voi_and_atms_invalidation()
     assert opra_decs[0].upper_bound_surplus_usd > 0.0
     assert opra_decs[0].legs == ()
 
-    # Verify k-of-n Top-4 variable-quantity L2 sub-basket LP detected & gated on tie-clause verification!
+    # Verify k-of-n Top-4 variable-quantity L2 sub-basket LP detected & gated on governing verification!
+    # Unverified metadata MUST NOT inflate `subbasket_arb_hits` or emit `ACT_STRUCTURAL_ARB`!
     assert s1.subbasket_events_analyzed == 1
-    assert s1.subbasket_arb_hits == 1
+    assert s1.subbasket_arb_hits == 0
     # Zero self-grading encoder updates from heuristic divergence!
     assert s1.encoder_certificate_updates == 0
     sub_decs = [d for d in s1.decisions if d.strategy_family == "variable_qty_subbasket_lp"]
     assert len(sub_decs) == 1
+    assert sub_decs[0].action_kind == DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL
     assert sub_decs[0].funded_policy is not None
     assert sub_decs[0].certified_net_surplus_upfront_usd == pytest.approx(sub_decs[0].funded_policy.settlement_floor_usd, abs=1e-6)
     assert all(leg.quantity > 0.0 for leg in sub_decs[0].legs)
+
+    # Positive completeness: once governing cardinality is explicitly verified (on a fresh controller so
+    # `ctrl`'s Pass-1 -> Pass-2 ATMS cache reuse test below stays unperturbed!), certifies cleanly!
+    s_ver = UniversalBothSidesController().run_cycle(snap_v1, verified_tie_rule_event_ids=frozenset({"lal-2027-top4"}))
+    assert s_ver.subbasket_arb_hits == 1
+    sub_ver = [d for d in s_ver.decisions if d.strategy_family == "variable_qty_subbasket_lp"][0]
+    assert sub_ver.action_kind == DecisionActionKind.ACT_STRUCTURAL_ARB
 
     # Verify Pillar 6 Funded VoI_C <= I(S; Z) invariant across every decision!
     for d in s1.decisions:
@@ -422,7 +431,7 @@ def test_stage2_live_microstructure_and_entity_regressions() -> None:
     """
     from semarb.universe.ingestor import _infer_pmus_event_structure
 
-    # 1. Multi-team win totals
+    # 1. Zero slug-tail / display-sort `line` proxying: untyped `line` events MUST stay `""`!
     raw_nba = [
         {"slug": "aachc-nba-2027-04-11-wintotals-atl", "line": 43},
         {"slug": "aachc-nba-2027-04-11-wintotals-bos", "line": 51},
@@ -430,13 +439,19 @@ def test_stage2_live_microstructure_and_entity_regressions() -> None:
     ]
     is_me, crt = _infer_pmus_event_structure({}, raw_nba)
     assert is_me is False and crt == ""
-    # Single-team points ladder (`-60pts`, `-65pts`) STILL cleanly recognized!
     raw_cfc = [
         {"slug": "aachc-epl-pts-2027-05-30-cfc-60pts", "line": 100},
         {"slug": "aachc-epl-pts-2027-05-30-cfc-65pts", "line": 200},
     ]
     _, crt_cfc = _infer_pmus_event_structure({}, raw_cfc)
-    assert crt_cfc == "PMUS_DIR"
+    assert crt_cfc == ""
+    # Genuine typed `assetPriceTerms` monotone thresholds on identical fixing DO classify as `PMUS_DIR`!
+    raw_typed_btc = [
+        {"slug": "cpc-btc-above-50k", "assetPriceTerms": {"marketType": "ASSET_PRICE_MARKET_TYPE_ABOVE_BELOW", "indexSymbol": "BRTI", "asset": {"symbol": "btc"}, "windowEnd": "2026-12-05T22:00:00Z", "strike": {"value": "50000"}}},
+        {"slug": "cpc-btc-above-55k", "assetPriceTerms": {"marketType": "ASSET_PRICE_MARKET_TYPE_ABOVE_BELOW", "indexSymbol": "BRTI", "asset": {"symbol": "btc"}, "windowEnd": "2026-12-05T22:00:00Z", "strike": {"value": "55000"}}},
+    ]
+    is_me_t, crt_t = _infer_pmus_event_structure({}, raw_typed_btc)
+    assert is_me_t is False and crt_t == "PMUS_DIR"
 
     # 2. BTC market with PMUS subcategory="COIN" matches IBIT, NOT COIN stock!
     btc_m = UniversalMarket(
@@ -508,7 +523,9 @@ def test_stage2_live_microstructure_and_entity_regressions() -> None:
     wm.encoder.update_from_certificate_feedback(z_a, z_a, is_verified_relation=True, certificate_source="formal_verifier")
     assert wm.encoder.updates_applied == 1
 
-    # 7. Category-agnostic `infer_legal_cardinality_k` unlocks k=1 Mutually Exclusive Politics elections (not just sports PDFs!)
+    # 7. Canonical open-world cardinality source separation:
+    #    Unverified PMUS `mutually_exclusive` stays `unverified_mutually_exclusive` with open-world upper bound `len(quoted)`,
+    #    while Kalshi exchange-enforced `MECNET` certifies `exchange_mutually_exclusive` with `(1,)`!
     from semarb.latent.cardinality_clash import infer_legal_cardinality_k
 
     pol_me_mkts = tuple(
@@ -524,5 +541,25 @@ def test_stage2_live_microstructure_and_entity_regressions() -> None:
         title="2027 French Presidential Election", markets=pol_me_mkts, mutually_exclusive=True,
     )
     spec_pol = infer_legal_cardinality_k(ev_pol_me)
-    assert spec_pol is not None and spec_pol.cardinality_k == 1 and spec_pol.cardinality_source == "exchange_mutually_exclusive"
+    assert spec_pol is not None and spec_pol.cardinality_k == 1
+    assert spec_pol.cardinality_source == "unverified_mutually_exclusive"
+    assert spec_pol.admissible_k_bounds == (1, 4)
+
+    kalshi_me_mkts = tuple(
+        UniversalMarket(
+            venue=VenueKind.KALSHI, market_id=f"K-FRA-{i}", event_id="KXFRA-27",
+            category="Elections", title=f"Candidate {i}", best_bid=Fraction("0.40"), best_ask=Fraction("0.42"),
+            orderbook=_ladder("0.40", "0.42"), fee_schedule=KALSHI_EMPIRICAL_FEES,
+        )
+        for i in range(4)
+    )
+    ev_k_me = UniversalEvent(
+        venue=VenueKind.KALSHI, event_id="KXFRA-27", category="Elections",
+        title="2027 French Presidential Election", markets=kalshi_me_mkts,
+        mutually_exclusive=True, collateral_return_type="MECNET",
+    )
+    spec_k = infer_legal_cardinality_k(ev_k_me)
+    assert spec_k is not None and spec_k.cardinality_k == 1
+    assert spec_k.cardinality_source == "exchange_mutually_exclusive"
+    assert spec_k.admissible_k_bounds == (1,)
 

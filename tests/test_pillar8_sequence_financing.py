@@ -427,6 +427,18 @@ def test_generalized_entailment_cover_multihop_contrapositive_k2_cardinality_and
         ),
     )
     # 5C. Auto-compiled multi-winner `k = 2` CardinalityBound (`admissible_k_bounds = (2,)`, ZERO `k == 1` collapse!)
+    # Uncertified PMUS metadata MUST emit 0 cardinality bounds; certified governing metadata MUST emit `k = 2`.
+    top2_uncert = UniversalEvent(
+        VenueKind.PMUS,
+        "ev-top2-uncert",
+        "sports",
+        "Uncertified Top 2",
+        markets=tuple(
+            UniversalMarket(VenueKind.PMUS, f"top2u-m{i}", "ev-top2-uncert", "sports", f"Team {i}")
+            for i in range(4)
+        ),
+        metadata={"admissible_k_bounds": (2,)},
+    )
     top2_ev = UniversalEvent(
         VenueKind.PMUS,
         "ev-top2",
@@ -436,14 +448,21 @@ def test_generalized_entailment_cover_multihop_contrapositive_k2_cardinality_and
             UniversalMarket(VenueKind.PMUS, f"top2-m{i}", "ev-top2", "sports", f"Team {i}")
             for i in range(4)
         ),
-        metadata={"admissible_k_bounds": (2,)},
+        metadata={
+            "admissible_k_bounds": (2,),
+            "cardinality_k": 2,
+            "cardinality_relation": "at_most",
+            "cardinality_verified": True,
+            "cardinality_bound_source": "verified_governing_terms",
+        },
     )
 
-    snap = UniversalSnapshot("s-ent", now_ms, events=(btc_ev, time_ev, top2_ev))
+    snap = UniversalSnapshot("s-ent", now_ms, events=(btc_ev, time_ev, top2_uncert, top2_ev))
     wm = UniversalLatentWorldModel()
     g = wm.build_universe_entailment_graph(snap)
     assert len(g.licensed_edges) >= 3
     assert len(g.cardinality_bounds) == 1 and g.cardinality_bounds[0].max_payout_sum_k == 2.0
+    assert g.cardinality_bounds[0].event_id == "ev-top2"
 
     # Multi-hop exact entailment: `+10 (btc-100k)` covers `10 × (btc-120k ∧ D)` (2 hops)!
     lot_100 = InventoryLot(VenueKind.PMUS, "btc-100k", Fraction(10), Fraction("0.45"), lot_id="l100", acquired_at_ms=100)

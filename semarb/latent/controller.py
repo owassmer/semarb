@@ -74,7 +74,7 @@ from semarb.growth.sequence_financing import (
     rank_information_actions_by_sequence_voi,
     solve_coupled_sequence_allocation,
 )
-from semarb.latent.cardinality_clash import infer_legal_cardinality_k
+from semarb.latent.cardinality_clash import infer_legal_cardinality_k, is_event_cardinality_certified
 from semarb.latent.world_model import (
     ATMSDecisionCache,
     CrossAssetOPRALink,
@@ -290,7 +290,11 @@ class UniversalBothSidesController:
         arb_hits = 0
 
         for ev in snapshot.events:
-            spec = infer_legal_cardinality_k(ev, rulebooks=snapshot.rulebooks)
+            spec = infer_legal_cardinality_k(
+                ev,
+                rulebooks=snapshot.rulebooks,
+                verified_event_ids=verified_tie_rule_event_ids,
+            )
             if spec is None:
                 continue
             analyzed += 1
@@ -310,19 +314,19 @@ class UniversalBothSidesController:
             if eff_bid_upper_bound <= float(spec.cardinality_k) + 1e-9:
                 continue
 
-            # Open-world rulebook safety (`s1-lab/WorldConservativity.lean`):
-            # NEVER infer `terms_ok = True` from absence of PDF tie keywords!
-            # Only explicit `verified_tie_rule_event_ids` OR exchange-enforced Kalshi MECNET clearing
-            # with positive `lossless_disagreement_collapse` floor earns `terms_ok = True`.
-            explicitly_verified = spec.event_id in verified_tie_rule_event_ids
-            is_exchange_mecnet = (
-                spec.venue is VenueKind.KALSHI
-                and ev.collateral_return_type == "MECNET"
-                and spec.cardinality_source == "exchange_mutually_exclusive"
+            # Canonical governing-certification gate (`s1-lab/WorldConservativity.lean` & `CredalComposition.lean`
+            # + Lean `lower_bound_cannot_certify_short_basket` & `admissible_upper_bound_family_governed_by_max`):
+            # - A lower bound (`relation == "at_least"`) NEVER certifies a short basket (`y ≡ 1` is admissible).
+            # - Verifying an event's identity NEVER collapses surviving higher `admissible_k_bounds`:
+            #   `worst_tie_buf = max(0, max(admissible_ks) - spec.cardinality_k)` holds UNCONDITIONALLY!
+            is_certified, cert_source = is_event_cardinality_certified(
+                ev,
+                verified_event_ids=verified_tie_rule_event_ids,
             )
-            terms_ok = explicitly_verified
+            has_upper_bound = spec.relation in ("exact", "at_most")
             admissible_ks = spec.admissible_k_bounds or (spec.cardinality_k,)
-            worst_tie_buf = 0 if explicitly_verified else max(0, max(admissible_ks) - spec.cardinality_k)
+            worst_tie_buf = max(0, max(admissible_ks) - spec.cardinality_k)
+            terms_ok = bool(is_certified and has_upper_bound and worst_tie_buf == 0)
 
             # P0 FIX (`atmsSoundCacheReuse`): live L2 orderbooks, `has_l2`, `min_trade_qty`, and
             # `capital_shadow_price_lambda` ARE observations! Hash exact book ladders into `obs_deps`
@@ -334,7 +338,11 @@ class UniversalBothSidesController:
                     "me": bool(ev.mutually_exclusive),
                     "crt": str(ev.collateral_return_type or ""),
                     "k": spec.cardinality_k,
+                    "has_upper_bound": has_upper_bound,
                     "admissible_ks": list(admissible_ks),
+                    "worst_tie_buf": worst_tie_buf,
+                    "is_certified": is_certified,
+                    "cert_source": cert_source,
                     "terms_ok": terms_ok,
                     "tie_flags": (
                         spec.relation,
@@ -370,15 +378,18 @@ class UniversalBothSidesController:
                 rule_deps=spec.rule_doc_deps,
                 hyp_deps=frozenset(
                     {
-                        f"hyp:subbasket:{spec.venue.value}:{spec.event_id}:k={spec.cardinality_k}:ks={admissible_ks}:terms={terms_ok}:bp={round(venue_bp,2)}:lam={round(capital_shadow_price_lambda,6)}"
+                        f"hyp:subbasket:{spec.venue.value}:{spec.event_id}:k={spec.cardinality_k}:rel={spec.relation}:ks={admissible_ks}:cert={is_certified}:terms={terms_ok}:bp={round(venue_bp,2)}:lam={round(capital_shadow_price_lambda,6)}"
                     }
                 ),
-                strata_version="stage2_pillar7_subbasket_v5_exact_book_hash",
+                strata_version="stage2_pillar7_subbasket_v7_strict_upper_bound",
             )
             cache_key = f"subbasket:{spec.venue.value}:{spec.event_id}"
             cached = self.atms_cache.get_if_sound(cache_key, tag)
             if isinstance(cached, BothSidesDecision):
-                if cached.certified_net_surplus_upfront_usd > 0.0:
+                if (
+                    cached.action_kind is DecisionActionKind.ACT_STRUCTURAL_ARB
+                    and cached.certified_net_surplus_upfront_usd > 0.0
+                ):
                     arb_hits += 1
                 decisions.append(replace(cached, from_atms_cache=True))
                 continue
@@ -398,9 +409,19 @@ class UniversalBothSidesController:
             lp_res: SubBasketLPResult
             disagreement_diag: dict[str, Any] = {
                 "admissible_k_bounds": list(admissible_ks),
+                "cardinality_relation": spec.relation,
+                "has_payout_upper_bound": has_upper_bound,
+                "worst_tie_buffer_k": worst_tie_buf,
                 "venue_budget_usd": round(venue_bp, 4),
+                "cardinality_certified": is_certified,
+                "cardinality_certification_source": cert_source,
             }
-            if is_exchange_mecnet and worst_tie_buf > 0 and len(mkt_inputs) > spec.cardinality_k + worst_tie_buf:
+            if (
+                is_certified
+                and has_upper_bound
+                and worst_tie_buf > 0
+                and len(mkt_inputs) > spec.cardinality_k + worst_tie_buf
+            ):
                 lp_worst = solve_variable_qty_subbasket_lp(
                     event_id=spec.event_id,
                     category=spec.category,
@@ -409,7 +430,7 @@ class UniversalBothSidesController:
                     max_buying_power_usd=venue_bp,
                     initial_wealth_usd=initial_wealth_usd,
                     tie_buffer_k=worst_tie_buf,
-                    governing_terms_verified=True,  # Exchange-clearing MECNET + positive 2-way tie buffer!
+                    governing_terms_verified=True,
                     capital_shadow_price_lambda=capital_shadow_price_lambda,
                     optimize_roc_dinkelbach=(capital_shadow_price_lambda <= 0.0),
                 )
@@ -471,14 +492,14 @@ class UniversalBothSidesController:
                 kind = DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL
                 rec_q = f"fetch_full_l2_depth:{spec.venue.value}:{spec.event_id}"
             elif pol is not None and pol.settlement_floor_usd > 1e-6:
-                arb_hits += 1
                 if pmus_l2_unverified:
                     kind = DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL
                     rec_q = f"fetch_full_l2_depth:{spec.venue.value}:{spec.event_id}"
                 elif not terms_ok:
                     kind = DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL
-                    rec_q = f"verify_tie_settlement_terms:{spec.venue.value}:{spec.event_id}"
+                    rec_q = f"verify_governing_cardinality:{spec.venue.value}:{spec.event_id}"
                 elif pol.executable_ready:
+                    arb_hits += 1
                     kind = DecisionActionKind.ACT_STRUCTURAL_ARB
                     rec_q = None
                 else:
@@ -763,10 +784,14 @@ class UniversalBothSidesController:
         snapshot: UniversalSnapshot,
         budgets: Mapping[VenueKind, Fraction],
         init_wealth: Fraction,
+        *,
+        verified_tie_rule_event_ids: frozenset[str] = frozenset(),
     ) -> list[BothSidesDecision]:
         """Reconstruct SINGLE-POLICY metrics strictly on `robust_log_growth_result.submissions`!
 
-        NEVER attaches `unified_linear_result.primal_value` to `robust_log_growth_result` orders!
+        Enforces the EXACT SAME canonical governing-certification gate (`is_event_cardinality_certified`)
+        as `_evaluate_variable_qty_subbaskets` — permanently closing the `me_cluster` bypass so
+        unverified `mutually_exclusive` events can NEVER emit `SETTLEMENT_FLOOR_CERTIFIED` / `ACT_STRUCTURAL_ARB`.
         """
         out: list[BothSidesDecision] = []
         w0 = float(init_wealth)
@@ -787,13 +812,45 @@ class UniversalBothSidesController:
 
             ev_obj = events_by_key.get((b.venue, b.event_id))
             fees = self.pmus_fees if b.venue == VenueKind.PMUS else self.kalshi_fees
+            is_me_pkt = b.packet.packet_id.startswith("me:")
+            if is_me_pkt:
+                if ev_obj is not None:
+                    card_certified, card_cert_src = is_event_cardinality_certified(
+                        ev_obj,
+                        verified_event_ids=verified_tie_rule_event_ids,
+                    )
+                    # `me:` compiles a `k = 1` one-hot world model (`∑ y_i <= 1`): NEVER certify when
+                    # surviving `admissible_k_bounds` / `cardinality_k` exceed 1 or ties remain open!
+                    raw_adm = ev_obj.metadata.get("admissible_k_bounds")
+                    if isinstance(raw_adm, (list, tuple)) and raw_adm:
+                        max_adm_k = max(int(x) for x in raw_adm)
+                    else:
+                        raw_k = ev_obj.metadata.get("cardinality_k", ev_obj.metadata.get("max_winners"))
+                        max_adm_k = int(raw_k) if raw_k is not None else 1
+                    if card_certified and max_adm_k > 1:
+                        card_certified = False
+                        card_cert_src = f"admissible_k_exceeds_unit_me_model:max_k={max_adm_k}"
+                    if card_certified and (
+                        ev_obj.metadata.get("has_tie_clause") is True
+                        or ev_obj.metadata.get("has_explicit_tie_clause") is True
+                    ):
+                        card_certified = False
+                        card_cert_src = "open_tie_clause_unverified_unit_me_model"
+                else:
+                    card_certified = bool(b.packet.provenance.get("cardinality_certified", False))
+                    card_cert_src = str(b.packet.provenance.get("cardinality_certification_source") or "packet_provenance")
+            else:
+                card_certified = True
+                card_cert_src = "typed_directional_ladder"
 
             # Canonical Economic Quotient Digest (`quotient_cache_world_extension_unsound`):
-            # Hash the COMPLETE mathematical input domain `(Ω, C, P_S1, Δ, Margin, Cal, LawKind, Fees, FullL2,
-            # Budgets, W0, ReverseKL, Unexplored)` so ANY change in governing worlds, payoffs, laws, or books
-            # forces an exact fresh solve — NEVER returning a stale certificate after a rule/world change!
+            # Hash the COMPLETE mathematical input domain `(Ω, C, P_S1, Δ, Margin, CardCert, Cal, LawKind, Fees,
+            # FullL2, Budgets, W0, ReverseKL, Unexplored)` so ANY change in governing worlds, certification,
+            # payoffs, laws, or books forces an exact fresh solve — NEVER returning a stale certificate!
             quotient_payload = {
                 "worlds": [w.world_id for w in b.packet.worlds],
+                "cardinality_certified": bool(card_certified),
+                "cardinality_cert_src": card_cert_src,
                 "contracts": [
                     (
                         c.contract_id,
@@ -911,6 +968,7 @@ class UniversalBothSidesController:
                         side=side,
                         quantity=q_frac,
                         limit_price=worst_px,
+                        planned_average_price=gross_cash / q_frac,
                         post_only=False,
                         upfront_fee_usd=up_f,
                         net_fee_usd=net_f,
@@ -974,7 +1032,7 @@ class UniversalBothSidesController:
             )
             min_pnl = min(scenario_pnls)
             phys_law_calibrated = bool(belief_calibrated and law_kind == "physical_P")
-            if min_pnl > 1e-6:
+            if min_pnl > 1e-6 and card_certified:
                 cal = CalibrationKind.SETTLEMENT_FLOOR_CERTIFIED
             elif phys_law_calibrated:
                 cal = CalibrationKind.EMPIRICAL_CALIBRATED
@@ -982,14 +1040,16 @@ class UniversalBothSidesController:
                 cal = CalibrationKind.UNCALIBRATED_PRIOR
 
             block: str | None = None
-            if pmus_l2_unverified:
+            if is_me_pkt and not card_certified and min_pnl > 1e-6:
+                block = "unverified_governing_cardinality"
+            elif pmus_l2_unverified:
                 block = "pmus_l2_depth_unverified"
             elif cal is CalibrationKind.EMPIRICAL_CALIBRATED and max(0.0, -min_pnl) > max_stat_drawdown:
                 block = f"statistical_drawdown_exceeds_budget:{-min_pnl:.4f}>{max_stat_drawdown:.4f}"
 
             pol = FundedPolicy.from_scenario_payoffs(
                 policy_id=b.packet.packet_id,
-                strategy_family=("me_cluster" if b.packet.packet_id.startswith("me:") else "dir_ladder"),
+                strategy_family=("me_cluster" if is_me_pkt else "dir_ladder"),
                 category=b.category,
                 calibration_kind=cal,
                 existing_lots=(),
@@ -1006,6 +1066,8 @@ class UniversalBothSidesController:
                 block_reason=block,
                 diagnostics={
                     "lp_reference_upper_bound_usd": round(float(ev_res.unified_linear_result.primal_value), 6),
+                    "cardinality_certified": card_certified,
+                    "cardinality_certification_source": card_cert_src,
                     "belief_calibrated": phys_law_calibrated,
                     "law_kind": law_kind,
                     "calibration_source": b.packet.provenance.get("calibration_source", ""),
@@ -1017,9 +1079,12 @@ class UniversalBothSidesController:
             )
 
             lp_ub = max(float(ev_res.unified_linear_result.primal_value), b.unexplored_surplus_upper_bound_usd)
-            if pol.settlement_floor_usd > 1e-6 and pol.executable_ready:
+            if pol.settlement_floor_usd > 1e-6 and pol.executable_ready and card_certified:
                 kind = DecisionActionKind.ACT_STRUCTURAL_ARB
                 rec_q = None
+            elif is_me_pkt and not card_certified and (pol.settlement_floor_usd > 1e-6 or lp_ub > 1e-6):
+                kind = DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL
+                rec_q = f"verify_governing_cardinality:{b.venue.value}:{b.event_id}"
             elif (
                 pol.calibration_kind is CalibrationKind.EMPIRICAL_CALIBRATED
                 and phys_law_calibrated
@@ -1358,6 +1423,93 @@ class UniversalBothSidesController:
             )
         return out
 
+    def _unbound_payout_queries(
+        self,
+        snapshot: UniversalSnapshot,
+        venue_cash: float,
+    ) -> list[BothSidesDecision]:
+        """Price settlement-scope information on multi-outcome events lacking a certified payout upper bound.
+
+        Preserves every live opportunity economically while governing meaning is unresolved:
+        computes the exact equal-size basket, displayed-depth executable quantity, break-even
+        aggregate payout (`net_sum`), conditional P&L at unit total payout (`k = 1`), and
+        worst-case P&L if all shortlisted listings pay `$1`.
+        """
+        out: list[BothSidesDecision] = []
+        if venue_cash <= 0.0:
+            return out
+        for event in snapshot.events:
+            if not event.metadata.get("unbound_payout_group"):
+                continue
+            fees = self.pmus_fees if event.venue == VenueKind.PMUS else self.kalshi_fees
+            bids = sorted(
+                (
+                    (
+                        float(m.best_bid - fees.taker_fee_upfront(m.best_bid)),
+                        float(m.bid_qty),
+                        m.market_id,
+                    )
+                    for m in event.markets
+                    if m.executable and m.best_bid is not None and m.bid_qty > 0
+                ),
+                reverse=True,
+            )
+            net_sum = 0.0
+            depth = float("inf")
+            best = 0.0
+            chosen: tuple[int, float, float] | None = None
+            for count, (net_bid, size, _) in enumerate(bids, 1):
+                net_sum += net_bid
+                depth = min(depth, size)
+                bp = count - net_sum
+                if bp <= 0.0 or count < 2 or net_sum <= 1.0:
+                    continue
+                q = int(100 * min(depth, venue_cash / bp)) / 100.0
+                if q <= 0.0:
+                    continue
+                conditional = q * (net_sum - 1.0)
+                if conditional > best:
+                    best = conditional
+                    chosen = (count, q, net_sum)
+            if chosen is None:
+                continue
+            count, q, threshold = chosen
+            mids = [m for _, _, m in bids[:count]]
+            out.append(
+                BothSidesDecision(
+                    decision_id=f"payout-scope:{event.event_id}",
+                    action_kind=DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL,
+                    strategy_family="settlement_scope",
+                    category=event.category,
+                    venues=(event.venue,),
+                    calibration_kind=CalibrationKind.UNCALIBRATED_PRIOR,
+                    funded_policy=None,
+                    legs=(),
+                    certified_gross_surplus_usd=0.0,
+                    certified_net_surplus_upfront_usd=0.0,
+                    certified_net_surplus_after_rebate_usd=0.0,
+                    reverse_kl_optimal_fraction=0.0,
+                    reverse_kl_robust_log_growth=0.0,
+                    upper_bound_surplus_usd=round(q * threshold, 6),
+                    remaining_improvement_gap_usd=round(q * threshold, 6),
+                    funded_voi_nats=0.0,
+                    funded_voi_mi_nats=0.0,
+                    recommended_signal_query=f"verify_joint_payout_bound:{event.event_id}",
+                    provenance_tag=ProvenanceTag(
+                        obs_deps=frozenset({snapshot.snapshot_id}),
+                        rule_deps=event.rule_doc_deps,
+                    ),
+                    diagnostics={
+                        "market_ids": mids,
+                        "equal_quantity": round(q, 4),
+                        "break_even_total_payout": round(threshold, 6),
+                        "pnl_at_unit_total_payout": round(best, 6),
+                        "pnl_if_all_pay": round(q * (threshold - count), 6),
+                    },
+                )
+            )
+        return out
+
     def run_cycle(
         self,
         snapshot: UniversalSnapshot,
@@ -1432,6 +1584,7 @@ class UniversalBothSidesController:
             capital_shadow_price_lambda=capital_shadow_price_lambda,
         )
         decisions.extend(sub_decs)
+        decisions.extend(self._unbound_payout_queries(snapshot, pmus_budget_usd))
 
         # 2. All-Leg-Count Exact-Residual & Entailment-Covered Two-Sided RFQ Pricing (Rule 5.3(n) compliant!)
         rfq_decs, rfq_plans = self._evaluate_covered_rfqs(
@@ -1476,8 +1629,13 @@ class UniversalBothSidesController:
         opra_decs = self._evaluate_opra_valuation_signals(discovery.opra_links, snapshot)
         decisions.extend(opra_decs)
 
-        # 6. Single-Venue ME & Directional Structural Clusters (Full Multi-Tier L2 Walk + Single-Policy!)
-        sv_decs = self._evaluate_single_venue_clusters_single_policy(snapshot, budgets, init_wealth)
+        # 6. Single-Venue ME & Directional Structural Clusters (Full Multi-Tier L2 Walk + Single-Policy + Canonical Certification!)
+        sv_decs = self._evaluate_single_venue_clusters_single_policy(
+            snapshot,
+            budgets,
+            init_wealth,
+            verified_tie_rule_event_ids=verified_tie_rule_event_ids,
+        )
         decisions.extend(sv_decs)
 
         # 7. Unified Pillar 8 Sequence Competition: Build `SequenceCandidate`s across ALL executable entries,
@@ -1565,7 +1723,23 @@ class UniversalBothSidesController:
             and pl.maker_ask_price is not None
         ]
 
-        # Build pairwise RFQ coexistence constraints directly from the actual successor portfolio `R - q_a H_a - q_b H_b >= 0`!
+        def _rfq_reservation_shorts(pl_x: CoveredRFQQuotePlan) -> list[tuple[Sequence[tuple[str, str]], float]]:
+            assert pl_x.requested_qty_contracts is not None
+            q_rem = float(pl_x.requested_qty_contracts)
+            shorts: list[tuple[Sequence[tuple[str, str]], float]] = []
+            strip = pl_x.policy.diagnostics.get("retained_payout_strip") if pl_x.policy else None
+            if strip:
+                parent_legs, retained_qty = strip
+                ret_f = float(retained_qty)
+                if ret_f > 1e-12:
+                    shorts.append((parent_legs, ret_f))
+                    q_rem -= ret_f
+            if q_rem > 1e-12:
+                shorts.append((pl_x.constituent_signed_legs, q_rem))
+            return shorts
+
+        # Build pairwise RFQ coexistence constraints directly from the actual successor portfolio
+        # (including any reserved `retained_payout_strip` via Lean `retained_parent_payoff_iff_joint_delivery`)!
         rfq_inv_cons: dict[str, dict[str, float]] = {pl.rfq_id: {} for pl in ready_rfq_plans}
         for i, pl_a in enumerate(ready_rfq_plans):
             assert pl_a.policy is not None and pl_a.requested_qty_contracts is not None
@@ -1582,10 +1756,7 @@ class UniversalBothSidesController:
                     venue=VenueKind.PMUS,
                     owned_inventory=owned_inventory,
                     committed_obligations=committed_obligations,
-                    additional_short_combos=(
-                        (pl_a.constituent_signed_legs, float(pl_a.requested_qty_contracts)),
-                        (pl_b.constituent_signed_legs, float(pl_b.requested_qty_contracts)),
-                    ),
+                    additional_short_combos=(_rfq_reservation_shorts(pl_a) + _rfq_reservation_shorts(pl_b)),
                     entailment_graph=ent_graph,
                 ):
                     ckey = f"rfq_conflict:{pl_a.rfq_id[:10]}:{pl_b.rfq_id[:10]}"
@@ -1673,7 +1844,7 @@ class UniversalBothSidesController:
                             owned_inventory=owned_inventory,
                             committed_obligations=committed_obligations,
                             exit_lot_slices=((lot_key, float(cross_opt.exit_qty)),),
-                            additional_short_combos=((pl.constituent_signed_legs, float(pl.requested_qty_contracts)),),
+                            additional_short_combos=_rfq_reservation_shorts(pl),
                             entailment_graph=ent_graph,
                         ):
                             gkey = f"lot_exit_conflict:{lot_key}:{pl.rfq_id[:10]}"
@@ -1733,8 +1904,7 @@ class UniversalBothSidesController:
             for cid in cids:
                 if cid in rfq_plan_by_cid:
                     pl_x = rfq_plan_by_cid[cid]
-                    assert pl_x.requested_qty_contracts is not None
-                    add_shorts.append((pl_x.constituent_signed_legs, float(pl_x.requested_qty_contracts)))
+                    add_shorts.extend(_rfq_reservation_shorts(pl_x))
                 elif cid in pmus_exit_by_cid:
                     ex_slices.append(pmus_exit_by_cid[cid])
             if not add_shorts and not ex_slices:

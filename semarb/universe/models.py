@@ -309,6 +309,7 @@ class PublicRFQTradePrint:
     qty_decimal: Fraction
     aggressor_side: str
     executed_at_ms: int
+    matched_legs: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -339,10 +340,66 @@ class CatalogCoverageCertificate:
     catalog_served_from_cache: bool = False
     pmus_truncated_reason: str = ""
     kalshi_truncated_reason: str = ""
+    public_trade_start_ms: int | None = None
+    public_trade_end_ms: int | None = None
+    public_trade_pages: int = 0
+    public_trade_window_complete: bool = False
+    public_trades_with_terms: int = 0
+    capture_completed_at_ms: int | None = None
 
     @property
     def is_complete(self) -> bool:
         return self.pmus_catalog_complete and self.kalshi_catalog_complete
+
+
+def is_event_cardinality_certified(
+    ev: UniversalEvent,
+    *,
+    verified_event_ids: frozenset[str] = frozenset(),
+) -> tuple[bool, str]:
+    """Single canonical governing-certification predicate shared across compiler, world model, and controller.
+
+    Returns `(is_certified, certification_source)` strictly for certified payout **upper** bounds
+    (`sum y_i <= k` or `sum y_i = k`):
+    0. Hard reject (`False`, `"lower_bound_only_no_upper_bound"`) whenever
+       `ev.metadata["cardinality_relation"] == "at_least"` (Lean `lower_bound_cannot_certify_short_basket`:
+       a lower bound `sum y_i >= k` admits `y = 1` everywhere and NEVER certifies a short basket!).
+    1. Explicit caller / `s1-lab` verified event ID (`ev.event_id in verified_event_ids`),
+    2. Verified listing-scoped cryptographic settlement binding
+       (`ev.metadata["cardinality_bound_source"].startswith("settlement_binding:")`),
+    3. Explicit governing-semantics certificate in `ev.metadata["cardinality_verified"] == True`,
+    4. Exchange-enforced Kalshi clearing mutual exclusivity (`KALSHI` + `mutually_exclusive` + `MECNET`),
+    5. Mathematically verified PMUS pairwise strictly disjoint typed `assetPriceTerms` ranges
+       (`PMUS` + `mutually_exclusive` + `typed_disjoint_ranges_verified == True`).
+
+    NOTE: Certifying an event's identity NEVER collapses its surviving `admissible_k_bounds`
+    family — every consumer must still size short liability against `max(admissible_k_bounds)`
+    (Lean `admissible_upper_bound_family_governed_by_max`).
+    NEVER certifies from English substring matching, slug heuristics, or hardcoded PDF whitelists.
+    """
+    meta = ev.metadata if isinstance(ev.metadata, Mapping) else {}
+    if str(meta.get("cardinality_relation") or "") == "at_least":
+        return False, "lower_bound_only_no_upper_bound"
+    binding_src = str(meta.get("cardinality_bound_source") or "")
+    if binding_src.startswith("settlement_binding:"):
+        return True, binding_src
+    if ev.event_id in verified_event_ids:
+        return True, "explicit_verified_event_id"
+    if bool(meta.get("cardinality_verified", False)):
+        return True, str(meta.get("cardinality_source") or "explicit_governing_metadata")
+    if (
+        ev.venue is VenueKind.KALSHI
+        and ev.mutually_exclusive
+        and ev.collateral_return_type == "MECNET"
+    ):
+        return True, "kalshi_exchange_mecnet"
+    if (
+        ev.venue is VenueKind.PMUS
+        and ev.mutually_exclusive
+        and meta.get("typed_disjoint_ranges_verified") is True
+    ):
+        return True, "pmus_typed_disjoint_ranges"
+    return False, "unverified_open_world"
 
 
 def sound_me_event_has_potential_surplus(

@@ -129,6 +129,7 @@ from semarb.growth.coverable_policy import (
     compute_post_action_cover_capacity_bounds,
     evaluate_lot_continuation_actions,
     price_covered_rfq_two_sided,
+    signed_parent_residual_bounds,
     solve_variable_qty_subbasket_lp,
 )
 from semarb.growth.sequence_financing import (
@@ -313,6 +314,7 @@ __all__ = [
     "compute_post_action_cover_capacity_bounds",
     "evaluate_lot_continuation_actions",
     "price_covered_rfq_two_sided",
+    "signed_parent_residual_bounds",
     "solve_variable_qty_subbasket_lp",
     "FinancingTransition",
     "compute_rfq_sale_financing",

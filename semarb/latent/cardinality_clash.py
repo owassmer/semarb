@@ -39,7 +39,7 @@ from semarb.growth.s1_seam import (
     WorldAtom,
 )
 from semarb.latent.world_model import CrossAssetOPRALink, CrossVenueClashCandidate
-from semarb.universe.models import UniversalEvent, UniversalMarket
+from semarb.universe.models import UniversalEvent, UniversalMarket, is_event_cardinality_certified
 
 
 # --------------------------------------------------------------------------- #
@@ -90,65 +90,51 @@ def infer_legal_cardinality_k(
     ev: UniversalEvent,
     *,
     rulebooks: Mapping[str, Any] | None = None,
+    verified_event_ids: frozenset[str] = frozenset(),
 ) -> CardinalityEventSpec | None:
-    """Extract category-agnostic credal k-of-n specification strictly from structured exchange/rulebook fields.
+    """Extract category-agnostic open-world k-of-n cardinality specification strictly from typed clearing or verified metadata.
 
-    Honors `s1-lab/CredalComposition.lean` (ZERO brittle regex mode-collapse!):
-    - Reads `cardinality_k` / `max_winners` ONLY from explicit structured metadata/rulebook fields
-      or exchange-enforced `mutually_exclusive` / `MECNET` (`k = 1`).
-    - Retains the **non-convex interpretation family `admissible_k_bounds`**:
-      - `(k,)` when tie-freedom is explicitly verified (`has_tie_clause is False`),
-      - `(k, k + 1)` when a tie/co-winner clause is present OR unexamined (open), enabling
-        `losslessDisagreementCollapse` whenever a sub-basket locks strictly positive profit across
-        ALL surviving interpretations!
+    Honors `s1-lab/CredalComposition.lean` & `WorldConservativity.lean` (ZERO prose/regex/whitelist proxies!):
+    - NEVER reads English-substring-guessed PDF flags (`structured_sections["cardinality_k"]` / `has_tie_clause`).
+    - Reads `cardinality_k` / `max_winners` ONLY from explicit structured event metadata (`ev.metadata`, e.g.,
+      typed disjoint numeric ranges or `s1-lab` compiled governing certificates) or exchange-enforced clearing
+      (`mutually_exclusive` / `MECNET`).
+    - Retains exact open-world `admissible_k_bounds`:
+      - Explicit `ev.metadata["admissible_k_bounds"]` whenever supplied by governing evidence,
+      - `(k,)` strictly when `is_event_cardinality_certified` holds AND `has_explicit_tie_clause is not True`,
+      - Open-world `(k, len(quoted))` whenever unverified (NEVER fabricating a 2-winner `(k, k + 1)` ceiling
+        that lets 5-to-10-winner multi-award or cumulative-ladder events pass `losslessDisagreementCollapse`!).
     """
     if len(ev.markets) < 3:
         return None
 
-    rb = rulebooks or {}
+    _ = rulebooks  # Retained in signature for callers; verbatim PDF prose is NEVER regex-scraped here.
+    meta = ev.metadata if isinstance(ev.metadata, Mapping) else {}
+    is_cert, cert_src = is_event_cardinality_certified(ev, verified_event_ids=verified_event_ids)
     k: int | None = None
-    source = "structured_metadata"
+    source = "unverified_open_world"
     has_tie: bool | None = None
 
-    if isinstance(ev.metadata, Mapping) and ev.metadata.get("has_tie_clause") is True:
+    if meta.get("has_tie_clause") is True or meta.get("has_explicit_tie_clause") is True:
         has_tie = True
+    elif meta.get("has_explicit_tie_clause") is False:
+        has_tie = False
 
-    # 1) Explicit structured metadata on event (e.g., from exchange API or S1 rulebook compiler)
-    raw_k = ev.metadata.get("cardinality_k") if isinstance(ev.metadata, Mapping) else None
-    if raw_k is None and isinstance(ev.metadata, Mapping):
-        raw_k = ev.metadata.get("max_winners")
+    # 1) Explicit structured metadata on event (e.g., typed disjoint ranges or S1 governing certificate)
+    raw_k = meta.get("cardinality_k")
+    if raw_k is None:
+        raw_k = meta.get("max_winners")
     if raw_k is not None:
         try:
             k = int(raw_k)
-            source = "event_metadata"
+            source = str(meta.get("cardinality_source") or "event_metadata")
         except (TypeError, ValueError):
             k = None
 
-    # 2) Structured rulebook sections (category-agnostic; open-world: NEVER infer tie-free from absence!)
-    if rb:
-        for m in ev.markets:
-            doc = rb.get(m.contract_terms_url)
-            if doc is None:
-                continue
-            secs = getattr(doc, "structured_sections", None)
-            if isinstance(secs, Mapping):
-                if has_tie is None and str(secs.get("has_tie_clause") or "").lower() == "true":
-                    has_tie = True
-                if k is None:
-                    rk = secs.get("cardinality_k") or secs.get("max_winners")
-                    if rk is not None:
-                        try:
-                            k = int(rk)
-                            source = "rulebook_structured"
-                        except (TypeError, ValueError):
-                            pass
-            if k is not None and has_tie is True:
-                break
-
-    # 3) Structured Exchange Mutually Exclusive (`k = 1`) across ALL categories!
-    if k is None and (ev.mutually_exclusive or ev.collateral_return_type in ("PMUS_ME", "MECNET")):
+    # 2) Exchange clearing mutual exclusivity (`k = 1`) — certified strictly when `is_cert` holds!
+    if k is None and (ev.mutually_exclusive or ev.collateral_return_type == "MECNET"):
         k = 1
-        source = "exchange_mutually_exclusive"
+        source = "exchange_mutually_exclusive" if is_cert else "unverified_mutually_exclusive"
 
     if k is None or k < 1:
         return None
@@ -163,11 +149,29 @@ def infer_legal_cardinality_k(
 
     # If listed quoted markets are a strict subset of the full event field, `sum y_i <= k` is ALWAYS sound!
     rel = "exact" if len(quoted) == len(ev.markets) else "at_most"
-    if isinstance(ev.metadata, Mapping) and ev.metadata.get("cardinality_relation") in ("exact", "at_most", "at_least"):
-        rel = str(ev.metadata["cardinality_relation"])
+    if meta.get("cardinality_relation") in ("exact", "at_most", "at_least"):
+        rel = str(meta["cardinality_relation"])
 
-    # Open-world: NEVER collapse to singleton `(k,)` without explicit external verification!
-    admissible_ks: tuple[int, ...] = (k, k + 1) if len(quoted) > k + 1 else (k,)
+    binding_src = str(meta.get("cardinality_bound_source") or "")
+    if binding_src.startswith("settlement_binding:") and rel in ("at_most", "exact") and source == "event_metadata":
+        source = binding_src
+
+    # Open-world `admissible_k_bounds`:
+    # - Lean `lower_bound_cannot_certify_short_basket`: `"at_least"` carries NO upper bound on total
+    #   payout (`y ≡ 1` is admissible), so `len(quoted)` MUST remain in `admissible_ks`!
+    # - Lean `admissible_upper_bound_family_governed_by_max`: explicitly supplied `admissible_k_bounds`
+    #   (e.g. `(1, 5)`) MUST be preserved verbatim even when `ev.event_id in verified_event_ids`!
+    # - NEVER fabricate a 2-winner `(k, k + 1)` cap on unverified events!
+    raw_adm = meta.get("admissible_k_bounds")
+    if rel == "at_least":
+        admissible_ks: tuple[int, ...] = (k, len(quoted)) if len(quoted) > k else (k,)
+    elif isinstance(raw_adm, (list, tuple)) and raw_adm:
+        parsed_adm = tuple(sorted({int(x) for x in raw_adm if int(x) >= 1}))
+        admissible_ks = parsed_adm if parsed_adm else (k, len(quoted))
+    elif is_cert and has_tie is not True:
+        admissible_ks = (k,)
+    else:
+        admissible_ks = (k, len(quoted)) if len(quoted) > k else (k,)
 
     return CardinalityEventSpec(
         event_id=ev.event_id,

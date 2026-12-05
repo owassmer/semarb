@@ -151,6 +151,12 @@ class UniversalShadowTapeStore:
                 executed_at_ms INTEGER NOT NULL,
                 matched_legs_json TEXT
             );
+            CREATE TABLE IF NOT EXISTS combo_symbols (
+                combo_symbol TEXT PRIMARY KEY,
+                legs_json TEXT NOT NULL,
+                source TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS rulebooks (
                 doc_id TEXT NOT NULL,
                 content_sha256 TEXT NOT NULL,
@@ -201,6 +207,34 @@ class UniversalShadowTapeStore:
             if col_name not in existing_cols:
                 self.conn.execute(f"ALTER TABLE rfqs ADD COLUMN {col_name} {col_type}")
         self.conn.commit()
+
+    def load_known_combo_legs(self) -> dict[str, tuple[tuple[str, str], ...]]:
+        """Load the full persistent `combo_symbol -> ((slug, side), ...)` dictionary from SQLite (`combo_symbols` + `rfqs`)."""
+        out: dict[str, tuple[tuple[str, str], ...]] = {}
+        cur = self.conn.cursor()
+        for sql in (
+            "SELECT combo_symbol, legs_json FROM combo_symbols WHERE legs_json IS NOT NULL",
+            "SELECT DISTINCT combo_symbol, legs_json FROM rfqs WHERE legs_json IS NOT NULL",
+        ):
+            try:
+                for sym, ljson in cur.execute(sql):
+                    s = str(sym or "").strip()
+                    if not s or s in out or not ljson:
+                        continue
+                    try:
+                        parsed = json.loads(ljson)
+                    except Exception:
+                        continue
+                    legs = tuple(
+                        (str(x.get("symbol") or ""), str(x.get("side") or "SIDE_BUY"))
+                        for x in parsed
+                        if isinstance(x, dict) and x.get("symbol")
+                    )
+                    if legs:
+                        out[s] = legs
+            except Exception:
+                continue
+        return out
 
     def record_snapshot(
         self,
@@ -320,22 +354,40 @@ class UniversalShadowTapeStore:
                 for r in snapshot.rfqs
             ],
         )
-        # Persist public `/v1/rfqs/trades` prints idempotently, attaching constituent legs whenever known!
+        # Persist canonical `combo_symbol -> legs_json` dictionary + `rfq_trades` prints idempotently!
+        legs_by_combo: dict[str, str] = {}
+        combo_upsert_rows: list[tuple[str, str, str, int]] = []
+        for r in snapshot.rfqs:
+            if r.combo_symbol and r.legs:
+                lj = json.dumps([{"symbol": l.market_id, "side": l.side} for l in r.legs])
+                legs_by_combo[r.combo_symbol] = lj
+                combo_upsert_rows.append((r.combo_symbol, lj, "rfq_open", snapshot.captured_at_ms))
+        for tr in snapshot.rfq_trades:
+            if tr.combo_symbol and tr.matched_legs and tr.combo_symbol not in legs_by_combo:
+                lj = json.dumps([{"symbol": m_id, "side": sd} for m_id, sd in tr.matched_legs])
+                legs_by_combo[tr.combo_symbol] = lj
+                combo_upsert_rows.append((tr.combo_symbol, lj, "rfq_symbol_lookup", snapshot.captured_at_ms))
+        if combo_upsert_rows:
+            cur.executemany(
+                """
+                INSERT OR REPLACE INTO combo_symbols (combo_symbol, legs_json, source, updated_at_ms)
+                VALUES (?, ?, ?, ?)
+                """,
+                combo_upsert_rows,
+            )
+
         if snapshot.rfq_trades:
-            legs_by_combo: dict[str, str] = {
-                r.combo_symbol: json.dumps([{"symbol": l.market_id, "side": l.side} for l in r.legs])
-                for r in snapshot.rfqs
-                if r.combo_symbol and r.legs
-            }
             missing_syms = [tr.combo_symbol for tr in snapshot.rfq_trades if tr.combo_symbol not in legs_by_combo]
             if missing_syms:
-                placeholders = ",".join("?" for _ in set(missing_syms))
-                for sym, ljson in cur.execute(
+                uniq_missing = list(set(missing_syms))
+                placeholders = ",".join("?" for _ in uniq_missing)
+                for sql in (
+                    f"SELECT combo_symbol, legs_json FROM combo_symbols WHERE combo_symbol IN ({placeholders})",
                     f"SELECT DISTINCT combo_symbol, legs_json FROM rfqs WHERE combo_symbol IN ({placeholders})",
-                    list(set(missing_syms)),
                 ):
-                    if sym and ljson and sym not in legs_by_combo:
-                        legs_by_combo[str(sym)] = str(ljson)
+                    for sym, ljson in cur.execute(sql, uniq_missing):
+                        if sym and ljson and sym not in legs_by_combo:
+                            legs_by_combo[str(sym)] = str(ljson)
             cur.executemany(
                 """
                 INSERT OR IGNORE INTO rfq_trades
@@ -356,6 +408,17 @@ class UniversalShadowTapeStore:
                     for tr in snapshot.rfq_trades
                 ],
             )
+            # Backfill any previously unmatched `rfq_trades` rows whose `combo_symbol` is now resolved
+            backfill_rows = [(lj, sym) for sym, lj in legs_by_combo.items() if lj and lj != "[]"]
+            if backfill_rows:
+                cur.executemany(
+                    """
+                    UPDATE rfq_trades
+                    SET matched_legs_json = ?
+                    WHERE combo_symbol = ? AND (matched_legs_json IS NULL OR matched_legs_json = '' OR matched_legs_json = '[]')
+                    """,
+                    backfill_rows,
+                )
         cur.executemany(
             """
             INSERT OR IGNORE INTO rulebooks
@@ -773,10 +836,10 @@ def run_live_shadow_pass(
     rulebook_cache_dir: Path = Path("data/rulebook_cache"),
     pmus_max_events: int | None = None,
     kalshi_max_events: int | None = None,
-    max_pmus_pdfs: int = 100,
-    enrich_pmus_l2_max: int = 30,
+    max_pmus_pdfs: int | None = None,
+    enrich_pmus_l2_max: int | None = None,
     rfq_limit: int | None = None,
-    rfq_enrich_max: int = 1000,
+    rfq_enrich_max: int | None = None,
     opra_underlyings: Sequence[str] | None = None,
     ingestor: UniversalMarketIngestor | None = None,
     store: UniversalShadowTapeStore | None = None,
@@ -787,6 +850,7 @@ def run_live_shadow_pass(
     ing = ingestor or UniversalMarketIngestor(rulebook_cache_dir=rulebook_cache_dir)
     st = store or UniversalShadowTapeStore(db_path)
     try:
+        ing.seed_known_combo_legs(st.load_known_combo_legs())
         kwargs: dict[str, Any] = dict(
             pmus_max_events=pmus_max_events,
             kalshi_max_events=kalshi_max_events,
@@ -817,7 +881,7 @@ def main() -> None:
     parser.add_argument("--rulebook-cache", type=Path, default=Path("data/rulebook_cache"))
     parser.add_argument("--pmus-max-events", type=int, default=0, help="0 = exhaustive 100% PMUS catalog sync")
     parser.add_argument("--kalshi-max-events", type=int, default=0, help="0 = exhaustive 100% Kalshi catalog sync")
-    parser.add_argument("--max-pmus-pdfs", type=int, default=100)
+    parser.add_argument("--max-pmus-pdfs", type=int, default=0, help="0 = cache ALL uncached PMUS CFTC PDFs")
     parser.add_argument("--rfq-limit", type=int, default=0, help="0 = paginate ALL open RFQs via cursor")
     parser.add_argument("--passes", type=int, default=1)
     parser.add_argument("--interval-sec", type=float, default=0.0)
@@ -837,7 +901,7 @@ def main() -> None:
                     rulebook_cache_dir=args.rulebook_cache,
                     pmus_max_events=(None if args.pmus_max_events <= 0 else args.pmus_max_events),
                     kalshi_max_events=(None if args.kalshi_max_events <= 0 else args.kalshi_max_events),
-                    max_pmus_pdfs=args.max_pmus_pdfs,
+                    max_pmus_pdfs=(None if args.max_pmus_pdfs <= 0 else args.max_pmus_pdfs),
                     rfq_limit=(None if args.rfq_limit <= 0 else args.rfq_limit),
                     ingestor=ing,
                     store=st,
@@ -851,6 +915,7 @@ def main() -> None:
                     f"novel_evs={rep.novel_events_count} novel_mkts={rep.novel_markets_count} "
                     f"rulebooks={rep.rulebook_docs_count} (pdfs={rep.pmus_pdf_docs_count}) "
                     f"opra={len(rep.opra_surfaces_summary)} rfqs={rep.total_rfqs_observed} "
+                    f"trades={rep.public_rfq_trades_observed} (terms={cov.get('public_trades_with_terms',0)},win_ok={cov.get('public_trade_window_complete')}) "
                     f"spurious_ev_violations={rep.spurious_ev_violations_count}",
                     flush=True,
                 )

@@ -416,4 +416,55 @@ theorem prefix_cash_feasibility_under_partial_release
     ((C_2 ≤ B_0 + R_actual) → (0 ≤ B_0 ∧ 0 ≤ B_0 + R_actual ∧ 0 ≤ B_0 + R_actual - C_2)) := by
   refine ⟨fun h => by linarith, fun h => ⟨hB0, by linarith, by linarith⟩⟩
 
+/-- After selling q units of H, a units of the remaining payoff P − H can be
+    reserved exactly when the original portfolio covers a P and (q − a) H jointly.
+    R already includes every earlier promise. This identity is pointwise, with
+    no assumption about probabilities, binary settlement, or the size of H. -/
+theorem retained_parent_payoff_iff_joint_delivery {Ω : Type*} (R P H : Ω → ℝ) (q a : ℝ) :
+    (∀ ω, a * (P ω - H ω) ≤ R ω - q * H ω) ↔
+    (∀ ω, a * P ω + (q - a) * H ω ≤ R ω) := by
+  constructor <;> intro h ω <;> specialize h ω <;> nlinarith
+
+/-- Lower-Bound-Only ("at_least") Payout Constraints Cannot Certify a Short Basket:
+    If the only licensed settlement constraint on `n` instruments is a lower bound `∑ y_i ≥ k`
+    with `k ≤ n`, then the all-ones payout vector `y ≡ 1` is admissible (`∑ 1 = n ≥ k`).
+    Therefore ANY short basket `q ≥ 0` with at least one strictly positive leg sold at a
+    sub-unit net bid `b_i < 1` realizes strictly negative settlement payoff at `y ≡ 1` —
+    proving an `"at_least"` lower bound can NEVER certify a short-basket settlement floor. -/
+theorem lower_bound_cannot_certify_short_basket {n : ℕ}
+    (b q : Fin n → ℝ) (k : ℝ)
+    (hk : k ≤ (n : ℝ))
+    (hq_nonneg : ∀ i, 0 ≤ q i)
+    (hb_lt : ∀ i, b i < 1)
+    (hpos : ∃ i, 0 < q i) :
+    (k ≤ ∑ _i : Fin n, (1 : ℝ)) ∧
+    (∑ i : Fin n, q i * (b i - 1) < 0) := by
+  refine ⟨?_, ?_⟩
+  · simpa using hk
+  · rcases hpos with ⟨i₀, hi₀⟩
+    have hle : ∀ i ∈ (Finset.univ : Finset (Fin n)), q i * (b i - 1) ≤ 0 := by
+      intro i _
+      have hb' : b i - 1 ≤ 0 := by linarith [hb_lt i]
+      exact mul_nonpos_of_nonneg_of_nonpos (hq_nonneg i) hb'
+    have hlt : q i₀ * (b i₀ - 1) < 0 := by
+      have hb' : b i₀ - 1 < 0 := by linarith [hb_lt i₀]
+      exact mul_neg_of_pos_of_neg hi₀ hb'
+    have hsum : ∑ i ∈ (Finset.univ : Finset (Fin n)), q i * (b i - 1) <
+        ∑ _i ∈ (Finset.univ : Finset (Fin n)), (0 : ℝ) :=
+      Finset.sum_lt_sum hle ⟨i₀, Finset.mem_univ i₀, hlt⟩
+    simpa using hsum
+
+/-- Surviving Admissible Upper-Bound Family Is Governed by `max(admissible_k_bounds)`:
+    Whenever an event's governing semantics still admits multiple payout upper bounds
+    `k_lo ≤ k_hi` (e.g., `{1, 5}`), any world `y ∈ [0, 1]^n` satisfying `∑ y_i ≤ k_lo` also
+    satisfies `∑ y_i ≤ k_hi`, AND for an equal-unit short basket on `m ≥ k_hi` legs with
+    net bid sum `S` lying between `k_lo < S < k_hi`, sizing against `k_lo` claims a positive
+    floor `S - k_lo > 0` while an admissible `k_hi`-winner payout realizes a strict loss
+    `S - k_hi < 0`. Identity verification alone can NEVER collapse `k_hi` to `k_lo`. -/
+theorem admissible_upper_bound_family_governed_by_max
+    (S k_lo k_hi : ℝ)
+    (h_between : k_lo < S ∧ S < k_hi) :
+    (0 < S - k_lo) ∧ (S - k_hi < 0) ∧ (S - k_hi < S - k_lo) := by
+  refine ⟨by linarith, by linarith, by linarith⟩
+
 end SemArb

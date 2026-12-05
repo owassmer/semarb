@@ -420,9 +420,22 @@ def test_epistemic_purity_no_midpoint_drift_fill_tilt_and_aligned_public_demand(
     assert ev_stale.observed_print_count == 0
     assert ev_stale.empirical_hit_rate is None
 
-    # 3b) Contemporaneous requester-SELL prints (`aggressor_side="SIDE_SELL"`) MUST be excluded!
+    # 3b) Future-book lookahead prints (`executed_at_ms < book_ts = now_ms`) MUST be rejected (strictly causal!)
+    lookahead_prints = [
+        PublicRFQTradePrint(f"t-lookahead-{i}", "crossd-demand", Fraction("0.42"), Fraction("10"), "SIDE_BUY", now_ms - 120_000)
+        for i in range(15)
+    ]
+    dem_look = aggregate_public_rfq_cover_demand(
+        snapshot_rfqs=[rfq_ref], snapshot_rfq_trades=lookahead_prints,
+        snapshot_books_by_id=live_books, snapshot_captured_at_ms=now_ms,
+        max_alignment_window_ms=1_800_000, max_direct_hydrate=0,
+    )
+    assert dem_look["leg-X::SIDE_BUY"].observed_print_count == 0
+    assert dem_look["leg-X::SIDE_BUY"].empirical_hit_rate is None
+
+    # 3c) Causal requester-SELL prints (`aggressor_side="SIDE_SELL"`) MUST be excluded!
     sell_prints = [
-        PublicRFQTradePrint(f"t-sell-{i}", "crossd-demand", Fraction("0.42"), Fraction("10"), "SIDE_SELL", now_ms - 60_000)
+        PublicRFQTradePrint(f"t-sell-{i}", "crossd-demand", Fraction("0.42"), Fraction("10"), "SIDE_SELL", now_ms + 60_000)
         for i in range(15)
     ]
     dem_sell = aggregate_public_rfq_cover_demand(
@@ -432,9 +445,9 @@ def test_epistemic_purity_no_midpoint_drift_fill_tilt_and_aligned_public_demand(
     )
     assert "leg-X::SIDE_BUY" not in dem_sell
 
-    # 3c) Contemporaneous requester-BUY prints within 5 min DO align and compute exact `empirical_hit_rate`!
+    # 3d) Causal requester-BUY prints within 5 min AFTER book capture DO align and compute exact `empirical_hit_rate`!
     aligned_prints = [
-        PublicRFQTradePrint(f"t-buy-{i}", "crossd-demand", Fraction("0.42"), Fraction("10"), "SIDE_BUY", now_ms - 120_000)
+        PublicRFQTradePrint(f"t-buy-{i}", "crossd-demand", Fraction("0.42"), Fraction("10"), "SIDE_BUY", now_ms + 120_000)
         for i in range(15)
     ]
     dem_ok = aggregate_public_rfq_cover_demand(

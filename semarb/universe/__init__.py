@@ -23,6 +23,7 @@ from semarb.universe.models import (
     UniversalMarket,
     UniversalSnapshot,
     VenueFeeSchedule,
+    is_event_cardinality_certified,
     sha256_canonical,
     sound_ladder_has_monotone_violation,
     sound_me_event_has_potential_surplus,
@@ -47,6 +48,11 @@ from semarb.universe.seam_compiler import (
     UniversalSeamCompiler,
     analyze_live_rfq,
     build_opra_price_law_constraints,
+)
+from semarb.universe.settlement_bindings import (
+    SettlementBound,
+    listing_fingerprint,
+    load_settlement_bounds,
 )
 from semarb.universe.shadow_runner import (
     ClusterAuditRow,
@@ -80,6 +86,7 @@ __all__ = [
     "PublicRFQTradePrint",
     "RulebookDocument",
     "SECEdgarIngestor",
+    "SettlementBound",
     "UniversalEvent",
     "UniversalMarket",
     "UniversalMarketIngestor",
@@ -94,6 +101,9 @@ __all__ = [
     "build_opra_price_law_constraints",
     "compute_model_free_digital_bounds_from_puts",
     "evaluate_universal_snapshot",
+    "is_event_cardinality_certified",
+    "listing_fingerprint",
+    "load_settlement_bounds",
     "parse_pmus_product_terms_text",
     "run_live_shadow_pass",
     "sha256_canonical",

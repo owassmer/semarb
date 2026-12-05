@@ -42,6 +42,7 @@ from semarb.universe.models import (
     UniversalEvent,
     UniversalMarket,
     UniversalSnapshot,
+    is_event_cardinality_certified,
 )
 
 
@@ -989,26 +990,31 @@ class UniversalLatentWorldModel:
                         )
 
             # 4. General governing-evidence linear cardinality bounds `∑_{m in E} y_m <= K_max` (ALL k >= 1!)
-            #    Never collapses to binary `k == 1`, and never fabricates tie-freedom when ties are open!
+            #    Never collapses to binary `k == 1`, NEVER emits an upper bound from `"at_least"` lower
+            #    bounds (Lean `lower_bound_cannot_certify_short_basket`), and NEVER emits from unverified
+            #    PMUS guesses! Always respects `max(admissible_k_bounds)` when surviving bounds exist.
             k_max_bound: float | None = None
             bound_prov = ""
+            ev_rel = str(ev.metadata.get("cardinality_relation") or "")
+            card_cert, card_cert_src = is_event_cardinality_certified(ev)
             adm_k = ev.metadata.get("admissible_k_bounds")
-            if isinstance(adm_k, (list, tuple)) and adm_k:
-                k_max_bound = float(max(adm_k))
-                bound_prov = f"admissible_k_bounds:{ev.event_id}"
+            if ev_rel == "at_least":
+                k_max_bound = None
             elif ev.metadata.get("verified_payout_sum_bound") is not None:
                 k_max_bound = float(ev.metadata["verified_payout_sum_bound"])
+                if isinstance(adm_k, (list, tuple)) and adm_k:
+                    k_max_bound = max(k_max_bound, float(max(adm_k)))
                 bound_prov = f"verified_payout_sum_bound:{ev.event_id}"
-            elif ev.metadata.get("cardinality_k") is not None and (
-                ev.metadata.get("has_explicit_tie_clause") is False
-                or ev.metadata.get("tie_payout_split") is True
-            ):
+            elif card_cert and isinstance(adm_k, (list, tuple)) and adm_k:
+                k_max_bound = float(max(adm_k))
+                bound_prov = f"admissible_k_bounds:{card_cert_src}:{ev.event_id}"
+            elif card_cert and ev.metadata.get("cardinality_k") is not None:
                 k_max_bound = float(ev.metadata["cardinality_k"])
-                bound_prov = f"cardinality_k:{ev.event_id}"
-            elif ev.mutually_exclusive and ev.venue == VenueKind.KALSHI:
-                # Kalshi MECNET enforces mutually exclusive payout sum <= 1 (including fractional tie splits)
+                bound_prov = f"cardinality_k:{card_cert_src}:{ev.event_id}"
+            elif card_cert and ev.mutually_exclusive:
+                # Certified exchange clearing (`MECNET`) or mathematically disjoint typed numeric ranges
                 k_max_bound = 1.0
-                bound_prov = f"kalshi_mecnet:{ev.event_id}"
+                bound_prov = f"{card_cert_src}:{ev.event_id}"
 
             if k_max_bound is not None and 0.0 < k_max_bound < len(exec_mkts):
                 graph.add_cardinality_bound(

@@ -104,7 +104,7 @@ DEFAULT_SEC_CIKS: Mapping[str, str] = {
 # --------------------------------------------------------------------------- #
 
 
-PMUS_TERMS_PARSER_VERSION = "v3_open_world_provenance"
+PMUS_TERMS_PARSER_VERSION = "v4_verbatim_open_world"
 
 _PDF_SECTION_HEADERS = (
     "Underlying",
@@ -178,48 +178,11 @@ def parse_pmus_product_terms_text(raw_text: str) -> tuple[str, dict[str, str], t
         if first_sent and first_sent not in agencies:
             agencies.insert(0, first_sent[:200])
 
-    # Open-world provenance extraction (honoring `s1-lab/WorldConservativity.lean` & `CumulativeWorkspace.lean`):
-    # NEVER emit `has_tie_clause = "false"` from the absence of keyword substrings! Absence of a match
-    # remains omitted/open (`None`), so Stage 2 NEVER certifies an unverified PDF as tie-free.
-    full_low = body.lower()
-    product_name_low = sections.get("product_name", "").lower()
-    underlying_low = sections.get("underlying", "").lower()
-    is_param_rank_template = ("{rank}" in product_name_low) or ("{rank}" in underlying_low)
-    sections["is_parameterized_rank_template"] = "true" if is_param_rank_template else "false"
-    if any(
-        tok in full_low
-        for tok in ("multiple participants", "multiple winners", "dead heat", "co-winner", "ties:", "tie for", "tied for")
-    ):
-        sections["has_tie_clause"] = "true"
-    if "tiebreak" in full_low:
-        sections["has_tiebreak_rule"] = "true"
-
-    legal_blob = " ".join((title.lower(), product_name_low, underlying_low, sections.get("settlement", "").lower()))
-    is_single_winner_legal = (
-        not is_param_rank_template
-        and any(
-            tok in legal_blob
-            for tok in (
-                "mutually exclusive",
-                "only one",
-                "single winner",
-                "election winner",
-                "election nomination winner",
-                "person of the year",
-                "title award contracts",
-                "title event contracts",
-                "ministerial leader after election",
-            )
-        )
-        and not any(
-            tok in legal_blob
-            for tok in ("qualification contract", "qualifier contract", "qualify for", "cumulative", "achievement", "statistic")
-        )
-    )
-    if is_single_winner_legal:
-        sections["is_mutually_exclusive_single_winner"] = "true"
-        sections["cardinality_k"] = "1"
-
+    # Store strictly verbatim legal text, document header fields, body sections, and named source
+    # agencies/URLs for downstream semantic compilation (`s1-lab`). Zero English-substring legal
+    # classification (`is_mutually_exclusive_single_winner`, `cardinality_k`, `has_tie_clause`,
+    # `has_tiebreak_rule`, `is_parameterized_rank_template`) — prose is NEVER pattern-matched into
+    # governing settlement structure.
     return title, sections, tuple(agencies)
 
 
@@ -263,48 +226,71 @@ class PMUSProductTermsRegistry:
             return out.decode("utf-8", errors="replace")
         except Exception:
             # Pure-Python fallback: extract printable ASCII runs if pdftotext unavailable
-            return " ".join(re.findall(rb"[ -~]{6,}", pdf_bytes)).decode("ascii", errors="ignore")
+            return b" ".join(re.findall(rb"[ -~]{6,}", pdf_bytes)).decode("ascii", errors="ignore")
+
+    def is_cached(self, url: str) -> bool:
+        """Return True iff `url` is already cached in memory or on disk (zero HTTP requests)."""
+        clean_url = url.strip()
+        if not clean_url:
+            return False
+        if clean_url in self._mem:
+            return True
+        if self.cache_dir is None:
+            return False
+        doc_id = self._doc_id_from_url(clean_url)
+        return (self.cache_dir / f"{doc_id}.json").exists()
+
+    def get_cached(self, url: str) -> RulebookDocument | None:
+        """Load an already-cached PDF from memory or disk with zero HTTP requests (auto-reparsing stale versions)."""
+        clean_url = url.strip()
+        if not clean_url:
+            return None
+        if clean_url in self._mem:
+            return self._mem[clean_url]
+        doc_id = self._doc_id_from_url(clean_url)
+        disk_json = (self.cache_dir / f"{doc_id}.json") if self.cache_dir is not None else None
+        if disk_json is None or not disk_json.exists():
+            return None
+        try:
+            cached = json.loads(disk_json.read_text(encoding="utf-8"))
+            raw_txt = str(cached.get("raw_text") or "")
+            if cached.get("parser_version") != PMUS_TERMS_PARSER_VERSION and raw_txt:
+                title_p, sections_p, agencies_p = parse_pmus_product_terms_text(raw_txt)
+                cached["title"] = title_p or cached.get("title") or doc_id
+                cached["structured_sections"] = sections_p
+                cached["source_agencies"] = list(agencies_p)
+                cached["parser_version"] = PMUS_TERMS_PARSER_VERSION
+                try:
+                    disk_json.write_text(json.dumps(cached, indent=2), encoding="utf-8")
+                except Exception:
+                    pass
+            doc = RulebookDocument(
+                doc_id=cached["doc_id"],
+                source_kind=cached["source_kind"],
+                uri=cached["uri"],
+                title=cached["title"],
+                raw_text=raw_txt,
+                content_sha256=cached["content_sha256"],
+                structured_sections=dict(cached.get("structured_sections") or {}),
+                source_agencies=tuple(cached.get("source_agencies") or ()),
+                retrieved_at_ms=int(cached.get("retrieved_at_ms") or 0),
+            )
+            self._mem[clean_url] = doc
+            return doc
+        except Exception:
+            return None
 
     def get_or_fetch(self, url: str, *, force_refresh: bool = False) -> RulebookDocument | None:
         clean_url = url.strip()
         if not clean_url:
             return None
-        if not force_refresh and clean_url in self._mem:
-            return self._mem[clean_url]
+        if not force_refresh:
+            cached_doc = self.get_cached(clean_url)
+            if cached_doc is not None:
+                return cached_doc
 
         doc_id = self._doc_id_from_url(clean_url)
         disk_json = (self.cache_dir / f"{doc_id}.json") if self.cache_dir is not None else None
-        if not force_refresh and disk_json is not None and disk_json.exists():
-            try:
-                cached = json.loads(disk_json.read_text(encoding="utf-8"))
-                raw_txt = str(cached.get("raw_text") or "")
-                # Version-checked cache reuse (s1-lab `readTraceCertificateSound`): re-parse raw text
-                # automatically whenever parser version changes so stale structured_sections never persist!
-                if cached.get("parser_version") != PMUS_TERMS_PARSER_VERSION and raw_txt:
-                    title_p, sections_p, agencies_p = parse_pmus_product_terms_text(raw_txt)
-                    cached["title"] = title_p or cached.get("title") or doc_id
-                    cached["structured_sections"] = sections_p
-                    cached["source_agencies"] = list(agencies_p)
-                    cached["parser_version"] = PMUS_TERMS_PARSER_VERSION
-                    try:
-                        disk_json.write_text(json.dumps(cached, indent=2), encoding="utf-8")
-                    except Exception:
-                        pass
-                doc = RulebookDocument(
-                    doc_id=cached["doc_id"],
-                    source_kind=cached["source_kind"],
-                    uri=cached["uri"],
-                    title=cached["title"],
-                    raw_text=raw_txt,
-                    content_sha256=cached["content_sha256"],
-                    structured_sections=dict(cached.get("structured_sections") or {}),
-                    source_agencies=tuple(cached.get("source_agencies") or ()),
-                    retrieved_at_ms=int(cached.get("retrieved_at_ms") or 0),
-                )
-                self._mem[clean_url] = doc
-                return doc
-            except Exception:
-                pass
 
         try:
             resp = self.http.get(clean_url)

@@ -50,7 +50,9 @@ def _ladder(bid: str | None, ask: str | None, qty: int = 50) -> OrderBookLadder:
 def test_universe_package_is_strictly_read_only_ast() -> None:
     """AST-audit every file in `semarb/universe/` for zero order execution imports or HTTP write calls."""
     forbidden_modules = {"executors", "live_trader", "fast_sniper", "treasury_rail", "unified_engine"}
-    forbidden_literals = {"/v1/orders", "/v1/combos", "CONFIRM_LIVE_CAPITAL", "LIVE_ARMED"}
+    # Note: `GET /v1/combos?symbol=<sym>` is Polymarket US's official read-only combo-definition lookup
+    # (`forbidden_http_methods` below guarantees zero POST/PUT/DELETE/PATCH calls anywhere in `semarb/universe/`).
+    forbidden_literals = {"/v1/orders", "POST /v1/combos", "POST /v2/orders", "CONFIRM_LIVE_CAPITAL", "LIVE_ARMED"}
     forbidden_http_methods = {"post", "put", "delete", "patch"}
     pkg_dir = Path("semarb/universe")
     files = sorted(pkg_dir.glob("*.py"))
