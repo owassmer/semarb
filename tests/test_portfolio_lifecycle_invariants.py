@@ -93,7 +93,7 @@ def test_full_lifecycle_buy_sell_reconcile_block_exit_sell_complementary_checkpo
             if "/v1/portfolio/positions" in url:
                 return SimpleNamespace(status_code=200, json=lambda: {"positions": dict(live_positions_state)})
             if "/v1/portfolio/activities" in url:
-                return SimpleNamespace(status_code=200, json=lambda: {"activities": []})
+                return SimpleNamespace(status_code=200, json=lambda: {"activities": [], "eof": True})
             return SimpleNamespace(status_code=404, json=lambda: {})
 
     creds_stub = CredentialBundle(pmus=SimpleNamespace(sign_headers=lambda m, p: {}), kalshi=None)  # type: ignore[arg-type]
@@ -101,6 +101,7 @@ def test_full_lifecycle_buy_sell_reconcile_block_exit_sell_complementary_checkpo
         creds=creds_stub,
         execution_mode=ExecutionMode.LIVE_ARMED,
         arm_token=LIVE_ARM_TOKEN,
+        ledger_path=tmp_path / "lifecycle.sqlite",
         http_client=_ExchangeHTTP(),  # type: ignore[arg-type]
     )
     # Initial exchange sync hydrates `+10 leg-A @ $0.40`
@@ -209,7 +210,7 @@ def test_full_lifecycle_buy_sell_reconcile_block_exit_sell_complementary_checkpo
     #     - Immediately executable (`QUOTE_LIVE_RFQ`) at a strictly interval-dominant price while ALSO
     #       emitting `recommended_signal_query` (`tighten_residual_continuation_range:...`) for VoI sharpening!
     plan_c2_dom = next(p for p in summary.covered_rfq_plans if p.rfq_id == "rfq-cust-2-comp")
-    dec_c2_dom = next(d for d in summary.decisions if d.decision_id == f"covered_rfq:{'rfq-cust-2-comp'[:12]}")
+    dec_c2_dom = next(d for d in summary.decisions if d.decision_id == "covered_rfq:rfq-cust-2-comp")
     assert plan_c2_dom.best_preexisting_cover is not None
     assert plan_c2_dom.best_preexisting_cover.available_qty == pytest.approx(10.0)
     assert plan_c2_dom.policy is not None
@@ -288,6 +289,7 @@ def test_full_lifecycle_buy_sell_reconcile_block_exit_sell_complementary_checkpo
         creds=creds_stub,
         execution_mode=ExecutionMode.LIVE_ARMED,
         arm_token=LIVE_ARM_TOKEN,
+        ledger_path=tmp_path / "lifecycle.sqlite",
         http_client=_ExchangeHTTP(),  # type: ignore[arg-type]
     )
     assert eng_restarted.load_checkpoint(ckpt, now_ms=70_000) is True
@@ -324,7 +326,7 @@ def test_cold_start_unresolved_short_combo_fails_closed_everywhere() -> None:
                     },
                 )
             if "/v1/portfolio/activities" in url:
-                return SimpleNamespace(status_code=200, json=lambda: {"activities": []})
+                return SimpleNamespace(status_code=200, json=lambda: {"activities": [], "eof": True})
             return SimpleNamespace(status_code=404, json=lambda: {})
 
     creds_stub = CredentialBundle(pmus=SimpleNamespace(sign_headers=lambda m, p: {}), kalshi=None)  # type: ignore[arg-type]
@@ -332,6 +334,7 @@ def test_cold_start_unresolved_short_combo_fails_closed_everywhere() -> None:
         creds=creds_stub,
         execution_mode=ExecutionMode.LIVE_ARMED,
         arm_token=LIVE_ARM_TOKEN,
+        ledger_path=":memory:",
         http_client=_ColdUnknownHTTP(),  # type: ignore[arg-type]
     )
     eng.reconcile_live_accounts_read_only()
@@ -406,7 +409,7 @@ def test_epistemic_purity_no_midpoint_drift_fill_tilt_and_aligned_public_demand(
     rfq_ref = _make_rfq("r-ref", "crossd-demand", [("leg-X", "SIDE_BUY"), ("leg-Y", "SIDE_BUY")], qty="10", obs_ms=now_ms)
     live_books = {"leg-X": _ladder("0.30", "0.33", "50"), "leg-Y": _ladder("0.50", "0.53", "50")}
 
-    # 3a) Stale prints (4 hours earlier) MUST NOT produce `empirical_hit_rate` or `observed_print_count > 0`!
+    # 3a) Stale prints (4 hours earlier) MUST NOT produce `public_print_alignment_rate` or `observed_print_count > 0`!
     stale_prints = [
         PublicRFQTradePrint(f"t-stale-{i}", "crossd-demand", Fraction("0.42"), Fraction("10"), "SIDE_BUY", now_ms - 4 * 3_600_000)
         for i in range(15)
@@ -418,7 +421,7 @@ def test_epistemic_purity_no_midpoint_drift_fill_tilt_and_aligned_public_demand(
     )
     ev_stale = dem_stale["leg-X::SIDE_BUY"]
     assert ev_stale.observed_print_count == 0
-    assert ev_stale.empirical_hit_rate is None
+    assert ev_stale.public_print_alignment_rate is None
 
     # 3b) Future-book lookahead prints (`executed_at_ms < book_ts = now_ms`) MUST be rejected (strictly causal!)
     lookahead_prints = [
@@ -431,7 +434,7 @@ def test_epistemic_purity_no_midpoint_drift_fill_tilt_and_aligned_public_demand(
         max_alignment_window_ms=1_800_000, max_direct_hydrate=0,
     )
     assert dem_look["leg-X::SIDE_BUY"].observed_print_count == 0
-    assert dem_look["leg-X::SIDE_BUY"].empirical_hit_rate is None
+    assert dem_look["leg-X::SIDE_BUY"].public_print_alignment_rate is None
 
     # 3c) Causal requester-SELL prints (`aggressor_side="SIDE_SELL"`) MUST be excluded!
     sell_prints = [
@@ -445,7 +448,7 @@ def test_epistemic_purity_no_midpoint_drift_fill_tilt_and_aligned_public_demand(
     )
     assert "leg-X::SIDE_BUY" not in dem_sell
 
-    # 3d) Causal requester-BUY prints within 5 min AFTER book capture DO align and compute exact `empirical_hit_rate`!
+    # 3d) Causal requester-BUY prints within 5 min AFTER book capture DO align and compute exact `public_print_alignment_rate`!
     aligned_prints = [
         PublicRFQTradePrint(f"t-buy-{i}", "crossd-demand", Fraction("0.42"), Fraction("10"), "SIDE_BUY", now_ms + 120_000)
         for i in range(15)
@@ -457,7 +460,7 @@ def test_epistemic_purity_no_midpoint_drift_fill_tilt_and_aligned_public_demand(
     )
     ev_ok = dem_ok["leg-X::SIDE_BUY"]
     assert ev_ok.observed_print_count == 15
-    assert ev_ok.empirical_hit_rate is not None and ev_ok.empirical_hit_rate >= 0.90
+    assert ev_ok.public_print_alignment_rate is not None and ev_ok.public_print_alignment_rate >= 0.90
 
 
 def test_p0_atms_cache_invalidates_immediately_on_orderbook_drop_and_lambda_change() -> None:
@@ -1101,7 +1104,7 @@ def test_exhaustive_17_outcome_compilation_and_exact_cross_venue_unexplored_acco
 def test_opra_fixing_horizon_and_separate_pq_law_calibration_plus_executor_continuation_bounds() -> None:
     """Separate-(P, Q) OPRA fixing-date & law discipline + wired executor residual continuation bounds."""
     from datetime import datetime, timezone
-    from semarb.live.universal_executor import estimate_residual_continuation_bounds
+    from semarb.live.universal_executor import estimate_public_print_price_ranges
     from semarb.universe.models import OPRACrossAssetSnapshot, OPRADigitalBound, PublicRFQTradePrint
     from semarb.universe.seam_compiler import UniversalSeamCompiler
 
@@ -1170,7 +1173,7 @@ def test_opra_fixing_horizon_and_separate_pq_law_calibration_plus_executor_conti
     #    strictly once >= 3 prints accumulate!
     rfq_res = _make_rfq("rfq-res-print", "crossd-AnBD-p", [("leg-A", "SIDE_BUY"), ("leg-B", "SIDE_SELL"), ("leg-D", "SIDE_BUY")], qty="10")
     single_trade = (PublicRFQTradePrint("t0", "crossd-AnBD-p", Fraction("0.05"), Fraction(5), "buy", 8000),)
-    assert "rfq-res-print" not in estimate_residual_continuation_bounds(
+    assert "rfq-res-print" not in estimate_public_print_price_ranges(
         snapshot_rfqs=(rfq_res,), snapshot_rfq_trades=single_trade
     )
     # Accumulate 30 independent prints clustered around $0.05 -> honest positive-width CI strictly below Fréchet $0.48!
@@ -1185,7 +1188,7 @@ def test_opra_fixing_horizon_and_separate_pq_law_calibration_plus_executor_conti
         )
         for i in range(30)
     )
-    bnds = estimate_residual_continuation_bounds(snapshot_rfqs=(rfq_res,), snapshot_rfq_trades=trades)
+    bnds = estimate_public_print_price_ranges(snapshot_rfqs=(rfq_res,), snapshot_rfq_trades=trades)
     lo_b, hi_b = bnds["rfq-res-print"]
     assert 0.0 <= lo_b < hi_b < 0.35  # Strictly positive finite-sample width AND meaningfully below $0.48 Fréchet!
     lA = InventoryLot(VenueKind.PMUS, "leg-A", Fraction(10), Fraction("0.40"), lot_id="lA", acquired_at_ms=100)

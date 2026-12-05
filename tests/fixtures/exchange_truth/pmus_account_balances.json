@@ -1,0 +1,26 @@
+{
+ "balances": [
+  {
+   "assetAvailable": 0,
+   "assetNotional": 0,
+   "availableToWithdraw": 155.44,
+   "balanceReservation": 0,
+   "bonusHold": 0,
+   "bonusPositions": null,
+   "bonusReservation": 0,
+   "buyingPower": 155.4499,
+   "currency": "USD",
+   "currentBalance": 155.4499,
+   "depositReservation": 0,
+   "displayedAvailableSoon": 0,
+   "displayedBonus": 0,
+   "displayedCash": 155.4499,
+   "lastUpdated": null,
+   "marginRequirement": 0,
+   "openOrders": 0,
+   "pendingCredit": 0,
+   "pendingWithdrawals": [],
+   "unsettledFunds": 0
+  }
+ ]
+}

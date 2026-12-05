@@ -357,4 +357,24 @@ theorem info_relaxation_weak_duality
     simp only [mul_sub, Finset.sum_sub_distrib]
   linarith
 
+/-- With freely varying per-trade prices, observed prices determine the full order's
+    notional exactly when they cover every positive-quantity execution. An exchange
+    statement about total notional is a separate source of evidence. -/
+theorem trade_prices_determine_notional_iff_covered {ι : Type*} [DecidableEq ι]
+    (full seen : Finset ι) (q : ι → ℚ) (hq : ∀ i ∈ full, 0 < q i) :
+    (∀ p r : ι → ℚ, (∀ i ∈ seen, p i = r i) →
+      ∑ i ∈ full, q i * p i = ∑ i ∈ full, q i * r i) ↔ full ⊆ seen := by
+  constructor
+  · intro h i hi
+    by_contra habs
+    have he := h (fun _ => 0) (fun j => if i = j then 1 else 0)
+      (by
+        intro j hj
+        have hij : i ≠ j := fun hji => habs (hji.symm ▸ hj)
+        simp [hij])
+    simp [mul_ite, hi] at he
+    linarith [hq i hi]
+  · intro h p r he
+    exact Finset.sum_congr rfl fun i hi => by rw [he i (h hi)]
+
 end SemArb

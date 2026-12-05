@@ -25,9 +25,10 @@ from decimal import Decimal
 from fractions import Fraction
 import json
 import math
+from pathlib import Path
 import threading
 import time
-from typing import Any, AsyncIterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, AsyncIterator, Mapping, Sequence
 
 import httpx
 import websockets
@@ -36,6 +37,9 @@ from semarb.core.clash_duality import OrderBookLadder, PriceLevel
 from semarb.core.epistemic import Number, as_fraction
 from semarb.dynamic.dated_filtration import VenueKind
 from semarb.live.auth import CoinbaseCDPSigner, KalshiSigner, PolymarketUSSigner
+
+if TYPE_CHECKING:
+    from semarb.live.execution_state import ExecutionLedger
 
 
 USER_AGENT = "semarb-research/0.4 (+https://github.com/semarb)"
@@ -760,8 +764,9 @@ class PMUSPrivateRFQStream:
     - Strictly read-only (WebSocket subscribe only; zero order/quote writes).
     """
 
-    def __init__(self, signer: PolymarketUSSigner) -> None:
+    def __init__(self, signer: PolymarketUSSigner, *, execution_ledger_path: Path | None = None) -> None:
         self.signer = signer
+        self.execution_ledger_path = execution_ledger_path
         self._lock = threading.Lock()
         self._stop_evt = threading.Event()
         self._ready_evt = threading.Event()
@@ -812,9 +817,16 @@ class PMUSPrivateRFQStream:
     def _run_thread(self) -> None:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
+        from semarb.live.execution_state import ExecutionLedger
+
+        ledger = None
         try:
-            loop.run_until_complete(self._stream_loop())
+            if self.execution_ledger_path is not None:
+                ledger = ExecutionLedger(self.execution_ledger_path)
+            loop.run_until_complete(self._stream_loop(ledger))
         finally:
+            if ledger is not None:
+                ledger.close()
             try:
                 loop.close()
             except Exception:
@@ -885,7 +897,9 @@ class PMUSPrivateRFQStream:
                         self._quote_events = self._quote_events[-1000:]
                     return
 
-    async def _stream_loop(self) -> None:
+    async def _stream_loop(self, ledger: ExecutionLedger | None = None) -> None:
+        from semarb.live.venue_schema import record_pmus_order_frame
+
         backoff = 0.5
         while not self._stop_evt.is_set():
             try:
@@ -908,6 +922,11 @@ class PMUSPrivateRFQStream:
                             }
                         )
                     )
+                    if ledger is not None:
+                        for kind in ("SUBSCRIPTION_TYPE_ORDER", "SUBSCRIPTION_TYPE_ORDER_SNAPSHOT"):
+                            await ws.send(json.dumps({"subscribe": {
+                                "requestId": f"{kind}-{_now_ms()}", "subscriptionType": kind, "marketSlugs": [],
+                            }}))
                     now_c = _now_ms()
                     with self._lock:
                         if self._first_connected_at_ms is None:
@@ -931,7 +950,12 @@ class PMUSPrivateRFQStream:
                         except json.JSONDecodeError:
                             continue
                         if isinstance(data, Mapping):
-                            self._ingest_message(data, recv_ms)
+                            if ledger is not None and (
+                                "orderSubscriptionUpdate" in data or "orderSubscriptionSnapshot" in data
+                            ):
+                                record_pmus_order_frame(ledger, data, recv_ms)
+                            else:
+                                self._ingest_message(data, recv_ms)
             except Exception as exc:
                 with self._lock:
                     self._connected = False

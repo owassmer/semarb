@@ -38,7 +38,6 @@ from semarb.live.universal_executor import (
     UniversalExecutionEngine,
     build_pmus_rfq_quote_payload,
     build_pmus_v2_order_payload,
-    parse_pmus_v2_order_response,
 )
 from semarb.live.webapp import build_dashboard_payload
 from semarb.universe.models import (
@@ -408,7 +407,7 @@ def test_lot_continuation_and_price_driven_disagreement_query() -> None:
 # --------------------------------------------------------------------------- #
 
 
-def test_exact_pmus_v2_and_rfq_payload_schemas_and_response_parser() -> None:
+def test_exact_pmus_v2_and_rfq_payload_schemas() -> None:
     """Verifies exact OpenAPI schemas for PMUS `POST /v2/orders` and `POST /v1/rfqs/quotes`."""
     p_v2 = build_pmus_v2_order_payload(
         market_slug="lal-2027-05-30-top4-bar",
@@ -452,19 +451,6 @@ def test_exact_pmus_v2_and_rfq_payload_schemas_and_response_parser() -> None:
             our_ask_for_requester_buy=Fraction("0.05"),
             our_bid_for_requester_sell=Fraction("0.65"),
         )
-
-    # Verify synchronous `/v2/orders` execution & 503 ORDER_OUTCOME_UNKNOWN parsing!
-    ok_fill = parse_pmus_v2_order_response(
-        200,
-        {"id": "ord-1", "executions": [{"type": "EXECUTION_TYPE_FILL", "lastShares": "0.24", "lastPx": "0.98", "fee": "0.00"}]},
-        requested_qty=Fraction("0.24"),
-    )
-    assert ok_fill.lifecycle_state is OrderLifecycleState.FILLED
-    assert ok_fill.filled_qty == Fraction("0.24")
-
-    unk = parse_pmus_v2_order_response(503, {"id": "ord-unk"}, requested_qty=Fraction("0.24"))
-    assert unk.lifecycle_state is OrderLifecycleState.UNKNOWN
-    assert unk.error_reason == "ORDER_OUTCOME_UNKNOWN"
 
 
 def test_rule_53n_hard_information_barrier_blocks_prehedging_and_releases_after_execution() -> None:
@@ -631,6 +617,7 @@ def test_stage3_partial_fill_loss_accounting_pm_intl_block_and_monetary_scoreboa
     """
     eng = UniversalExecutionEngine(
         execution_mode=ExecutionMode.PAPER_ONLY,
+        ledger_path=tmp_path / "rebates.sqlite",
         starting_pmus_cash_usd=133.9499,
         starting_kalshi_cash_usd=22.6900,
     )
@@ -666,25 +653,14 @@ def test_stage3_partial_fill_loss_accounting_pm_intl_block_and_monetary_scoreboa
     assert c_rep == pytest.approx(1.60)
     assert sb.summary_dict()["distinct_executable_dollars_total"] == pytest.approx(5.60)
 
-    # 3) Exact 1-to-1 cash reconciliation with VERBATIM PMUS `ACTIVITY_TYPE_TAKER_FEE_REBATE` (+$21.50, tx E493SE70001N)!
-    rebate_acts = [
-        {
-            "type": "ACTIVITY_TYPE_TAKER_FEE_REBATE",
-            "accountBalanceChange": {
-                "transactionId": "E493SE70001N",
-                "status": "ACCOUNT_BALANCE_CHANGE_STATUS_COMPLETED",
-                "amount": {"value": "21.5", "currency": "USD"},
-            },
-        },
-        {
-            "type": "ACTIVITY_TYPE_TAKER_FEE_REBATE",
-            "accountBalanceChange": {
-                "transactionId": "E493SE70001N",
-                "amount": {"value": "21.5", "currency": "USD"},
-            },
-        },  # duplicate ignored!
-    ]
-    assert sb.reconcile_exchange_rebate_activities(rebate_acts) == pytest.approx(21.50)
+    # A recorded posting contributes once to the explicit pre-credit cash baseline.
+    from semarb.live.venue_schema import decode_pmus_activity
+    fact = decode_pmus_activity({"type": "ACTIVITY_TYPE_TAKER_FEE_REBATE", "accountBalanceChange": {
+        "transactionId": "E493SE70001N", "status": "ACCOUNT_BALANCE_CHANGE_STATUS_COMPLETED",
+        "amount": {"value": "21.50", "currency": "USD"}}})
+    eng.execution_ledger.ingest_cash_event(fact)
+    eng.execution_ledger.ingest_cash_event(fact)
+    sb.project_rebates(eng.execution_ledger, complete=True, opening_window_ns=None)
     rec = sb.reconcile_cash(observed_exchange_cash_usd=155.4499 + 22.6900, locked_open_buying_power_usd=0.0)
     assert rec.unattributed_cash_drift_usd == pytest.approx(0.0, abs=1e-4)
     assert rec.rebates_credited_usd == pytest.approx(21.50)
@@ -738,14 +714,9 @@ def test_stage3_partial_fill_loss_accounting_pm_intl_block_and_monetary_scoreboa
     assert payload["universal_executor_state"]["scoreboard"]["rebates_credited_usd"] == pytest.approx(21.50)
 
 
-def test_closed_100x_flat_account_loop_shared_bp_orthogonal_to_covered_rfq() -> None:
-    """End-to-end closed-loop test from a 100% FLAT account (zero Rule 5.3(n)(vii) violations!):
-    1. Flat account with ZERO empirical calibration -> emits ZERO passive shared-BP quotes (zero fake priors!).
-    2. With Pillar 5 AnytimeFillTiltLearner / public `/v1/rfqs/trades` cover demand -> emits lawful
-       Marshall-Olkin orthogonal 0%-maker `PASSIVE_SHARED_BP_QUOTE` (<= 1 per event!) via `/v2/orders`.
-    3. Fill lands as pre-existing `InventoryLot` -> `controller.run_cycle` immediately emits BOTH
-       `QUOTE_LIVE_RFQ` (two-sided covered quote!) AND `MANAGE_INVENTORY_LOT` (when cross-exit dominates hold!).
-    """
+def test_flat_account_public_demand_and_funded_quote_exploration() -> None:
+    """Public prints and conditional markouts surface research, while explicit probes can acquire inventory."""
+    from semarb.growth.coverable_policy import QuoteExploration
     from semarb.growth.endogenous_growth import AnytimeFillTiltLearner
     from semarb.latent.controller import DecisionActionKind, UniversalBothSidesController
     from semarb.universe.models import UniversalEvent, UniversalMarket, UniversalSnapshot
@@ -780,8 +751,7 @@ def test_closed_100x_flat_account_loop_shared_bp_orthogonal_to_covered_rfq() -> 
     s_uncal = ctrl.run_cycle(snap)
     assert [d for d in s_uncal.decisions if d.action_kind is DecisionActionKind.PASSIVE_SHARED_BP_QUOTE] == []
 
-    # Step 2: Calibrated Pillar 5 AnytimeFillTiltLearner on m1 & m2 (same event!) + calibrated public RFQ trade evidence on m3!
-    # Also verify raw uncalibrated float print (`n=1`) is honestly labeled `UNCALIBRATED_PRIOR` (blocked live!).
+    # Neither a single public price nor many prints and conditional markouts establish own quote outcomes.
     from semarb.latent.controller import PublicCoverDemandEvidence
 
     s_raw_uncal = ctrl.run_cycle(snap, public_rfq_trade_cover_value_by_market={"fin-openai": 0.60})
@@ -796,22 +766,27 @@ def test_closed_100x_flat_account_loop_shared_bp_orthogonal_to_covered_rfq() -> 
         vwap_combo_price=0.60,
         observed_print_count=35,
         observed_total_qty=400.0,
-        empirical_hit_rate=0.88,
+        public_print_alignment_rate=0.88,
     )
-    s_cal = ctrl.run_cycle(
-        snap,
+    inputs = dict(
         empirical_fill_tilt_by_market={"pol-marlep": lr, "pol-davlis": lr},
         public_rfq_trade_cover_value_by_market={"fin-openai": pub_cal},
     )
-    shared = [d for d in s_cal.decisions if d.action_kind is DecisionActionKind.PASSIVE_SHARED_BP_QUOTE]
-    # Marshall-Olkin orthogonality: picks AT MOST ONE from `ev-fra` + ONE from `ev-ipo` = exactly 2 quotes!
+    research = ctrl.run_cycle(snap, **inputs)
+    assert all(d.action_kind is not DecisionActionKind.PASSIVE_SHARED_BP_QUOTE for d in research.decisions)
+    for decision in (d for d in research.decisions if d.decision_id.startswith("shared_bp:")):
+        assert decision.diagnostics["own_interaction_sample_count"] == 0
+        assert decision.calibration_kind is CalibrationKind.UNCALIBRATED_PRIOR
+
+    probe = QuoteExploration(Fraction(2), Fraction(1))
+    explored = ctrl.run_cycle(snap, quote_exploration=probe, **inputs)
+    shared = [d for d in explored.decisions if d.action_kind is DecisionActionKind.PASSIVE_SHARED_BP_QUOTE]
     assert len(shared) == 2
     assert {d.funded_policy.diagnostics["orthogonal_event_id"] for d in shared if d.funded_policy} == {"ev-fra", "ev-ipo"}
 
-    # Execute lawful shared-BP quotes in Stage 3 (PAPER_ONLY) -> exact PMUS /v2/orders `post_only: True`!
-    eng = UniversalExecutionEngine(execution_mode=ExecutionMode.PAPER_ONLY)
-    recs = eng.process_controller_cycle(s_cal, dry_run=True)
-    assert len(recs) == 2
+    eng = UniversalExecutionEngine(execution_mode=ExecutionMode.PAPER_ONLY, quote_exploration=probe)
+    recs = eng.process_controller_cycle(explored, dry_run=True)
+    assert len(recs) == 1  # Both candidates compete for the same two-dollar learning budget.
     assert all(r.status == "passive_shared_bp_resting" and r.submitted_payloads[0]["post_only"] is True for r in recs)
 
     # Step 3: Suppose `pol-marlep` filled earlier @ $0.20 (now bid is $0.40 -> cross-exit dominates hold!)
@@ -832,73 +807,34 @@ def test_closed_100x_flat_account_loop_shared_bp_orthogonal_to_covered_rfq() -> 
 
 
 def test_execution_state_exact_enum_and_ledger_integrity(tmp_path: Path) -> None:
-    """Preserves exact coverage of `semarb/live/execution_state.py` (PARTIALLY_FILLED != FILLED & SQLite WAL ledger)."""
-    from semarb.live.execution_state import ExecutionTruthLedger, parse_exchange_order_state
+    from semarb.live.execution_state import ExecutionLedger, FeeAssertion, Fill
+    from semarb.live.venue_schema import decode_pmus_order
 
-    # Exact regression: `ORDER_STATE_PARTIALLY_FILLED` with leaves=4 MUST NOT be treated as terminal FILLED!
-    pf = parse_exchange_order_state(
-        VenueKind.PMUS,
-        {"id": "pm-p1", "state": "ORDER_STATE_PARTIALLY_FILLED", "cumQuantity": "8", "leavesQuantity": "4"},
-        Fraction(12),
-    )
-    assert pf.state is OrderLifecycleState.PARTIALLY_FILLED
-    assert pf.is_terminal is False
-    assert pf.filled_qty == Fraction(8)
-    assert pf.leaves_qty == Fraction(4)
+    venue = VenueKind.PMUS
+    partial = decode_pmus_order(
+        {"id": "pm-p1", "side": "BID", "state": "ORDER_STATE_PARTIALLY_FILLED", "cumQuantity": "8", "leavesQuantity": "4"},
+        channel="get_order",
+    ).observation
+    assert partial.state is OrderLifecycleState.PARTIALLY_FILLED
+    assert not partial.state.is_terminal
+    assert (partial.cum_qty, partial.leaves_qty) == (8, 4)
 
-    # Exact SQLite WAL ledger persistence & idempotent trade application
-    ledger = ExecutionTruthLedger(tmp_path / "truth.sqlite")
+    path = tmp_path / "truth.sqlite"
+    buy = Fill(venue, "pm-p1", "tr-1", "mkt-1", Fraction(8), Fraction("0.50"), frozenset({FeeAssertion(Fraction("0.17"))}), True, 1)
+    sell = Fill(venue, "pm-p2", "tr-2", "mkt-1", Fraction(-8), Fraction("0.70"), frozenset({FeeAssertion(Fraction("0.17"))}), True, 2)
+    ledger = ExecutionLedger(path)
     try:
-        ledger.upsert_order(
-            report=pf,
-            pillar="covered_rfq",
-            instrument_id="mkt-1",
-            side="buy_yes",
-            limit_price=Fraction("0.50"),
-        )
-        pnl1 = ledger.apply_exchange_fill(
-            venue=VenueKind.PMUS,
-            instrument_id="mkt-1",
-            exchange_trade_id="tr-1",
-            order_id="pm-p1",
-            bundle_id=None,
-            pillar="covered_rfq",
-            side="buy_yes",
-            qty=Fraction(10),
-            yes_price=Fraction("0.50"),
-            fee_usd=Fraction("0.17"),
-        )
-        assert pnl1 == Fraction(-17, 100)  # Upfront entry fee booked immediately!
-        # Close @ 0.70 -> realized +$1.83 net of fees!
-        pnl2 = ledger.apply_exchange_fill(
-            venue=VenueKind.PMUS,
-            instrument_id="mkt-1",
-            exchange_trade_id="tr-2",
-            order_id="pm-p2",
-            bundle_id=None,
-            pillar="covered_rfq",
-            side="sell_yes",
-            qty=Fraction(10),
-            yes_price=Fraction("0.70"),
-            fee_usd=Fraction("0.17"),
-        )
-        assert pnl2 > Fraction(1)
-        # Duplicate exchange_trade_id is strictly idempotent (returns prior PnL without double-counting ledger!)
-        summary_before = ledger.pillar_reconciled_summary()
-        pnl_dup = ledger.apply_exchange_fill(
-            venue=VenueKind.PMUS,
-            instrument_id="mkt-1",
-            exchange_trade_id="tr-2",
-            order_id="pm-p2",
-            bundle_id=None,
-            pillar="covered_rfq",
-            side="sell_yes",
-            qty=Fraction(10),
-            yes_price=Fraction("0.70"),
-            fee_usd=Fraction("0.17"),
-        )
-        assert pnl_dup == pnl2
-        assert ledger.pillar_reconciled_summary() == summary_before
+        ledger.record_order_observation(partial)
+        assert ledger.ingest_fill(buy)
+        assert ledger.ingest_fill(sell)
+    finally:
+        ledger.close()
+
+    ledger = ExecutionLedger(path)
+    try:
+        assert not ledger.ingest_fill(sell)
+        assert ledger.net_positions(venue) == {}
+        assert ledger.cash(venue).cash_excl_collateral_usd == Fraction("1.26")
     finally:
         ledger.close()
 
@@ -949,29 +885,11 @@ def test_p0_mapping_defaults_and_full_rfq_constituent_closure() -> None:
     assert {"leg-A", "leg-B", "leg-C"}.issubset(set(restricted.keys()))
 
 
-def test_p0_partial_fill_ioc_expiry_kalshi_parser_and_preflight_53n() -> None:
-    """Verify PARTIALLY_FILLED, IOC partial-fill EXPIRED, 0-fill CROSS_EXIT, Kalshi V2 parser, & pre-flight Rule 5.3(n)."""
+def test_p0_partial_fill_ioc_expiry_and_preflight_53n() -> None:
+    """Verify partial and expired IOC fills, zero-fill exits and pre-flight Rule 5.3(n)."""
     import time
     from semarb.growth.coverable_policy import LotContinuationOption
-    from semarb.live.universal_executor import ActiveRFQQuoteState, ParsedV2OrderResponse, parse_kalshi_v2_order_response
-
-    # 1) Kalshi V2 parser inspects status & fill_count accurately (never blindly WORKING!)
-    k_exec = parse_kalshi_v2_order_response(
-        201,
-        {"order": {"order_id": "k-1", "status": "executed", "fill_count": 10, "taker_fill_cost": 420, "taker_fees": 15}},
-        requested_qty=Fraction(10),
-    )
-    assert k_exec.lifecycle_state is OrderLifecycleState.FILLED
-    assert k_exec.filled_qty == Fraction(10)
-    assert k_exec.avg_fill_price == Fraction(42, 100)
-    assert k_exec.upfront_fee_usd == Fraction(15, 100)
-
-    k_exp = parse_kalshi_v2_order_response(
-        201,
-        {"order": {"order_id": "k-2", "status": "canceled", "fill_count": 0, "remaining_count": 10}},
-        requested_qty=Fraction(10),
-    )
-    assert k_exp.lifecycle_state is OrderLifecycleState.EXPIRED and k_exp.filled_qty == Fraction(0)
+    from semarb.live.universal_executor import ActiveRFQQuoteState, ParsedV2OrderResponse
 
     # 2) Pre-flight Rule 5.3(n) rejects a multi-leg basket BEFORE leg 1 is sent when leg 2 is restricted!
     eng = UniversalExecutionEngine(execution_mode=ExecutionMode.PAPER_ONLY, starting_pmus_cash_usd=155.45, starting_kalshi_cash_usd=22.69)
@@ -1076,11 +994,14 @@ def test_p0_reconciliation_auto_anchor_preserves_acq_ms_and_avg_px() -> None:
                 return _StubResp(
                     200,
                     {
+                        "eof": True,
                         "activities": [
                             {
                                 "type": "ACTIVITY_TYPE_TAKER_FEE_REBATE",
                                 "accountBalanceChange": {
                                     "transactionId": "HIST_REBATE_1",
+                                    "status": "ACCOUNT_BALANCE_CHANGE_STATUS_COMPLETED",
+                                    "updateTime": "2026-12-04T14:24:19.227646462Z",
                                     "amount": {"value": "21.5", "currency": "USD"},
                                     "createTime": "2026-12-04T14:24:19.227646462Z",
                                 },
@@ -1094,7 +1015,7 @@ def test_p0_reconciliation_auto_anchor_preserves_acq_ms_and_avg_px() -> None:
     stub_pmus_signer = SimpleNamespace(sign_headers=lambda method, path: {})
     creds = CredentialBundle(pmus=stub_pmus_signer, kalshi=None)  # type: ignore[arg-type]
 
-    eng = UniversalExecutionEngine(creds=creds, execution_mode=ExecutionMode.PAPER_ONLY, http_client=stub_http)  # type: ignore[arg-type]
+    eng = UniversalExecutionEngine(creds=creds, execution_mode=ExecutionMode.PAPER_ONLY, http_client=stub_http, ledger_path=":memory:")  # type: ignore[arg-type]
     rec1 = eng.reconcile_live_accounts_read_only()
     assert abs(rec1.unattributed_cash_drift_usd) < 1e-6  # ZERO -$21.50 historical drift!
     assert eng.scoreboard.historical_baseline_rebates_usd == 21.5
@@ -1518,7 +1439,7 @@ def test_neon_open_world_tie_clause_traded_leg_l2_and_direct_signed_demand() -> 
         vwap_combo_price=0.72,
         observed_print_count=30,
         observed_total_qty=450.0,
-        empirical_hit_rate=0.90,
+        public_print_alignment_rate=0.90,
         best_bid=Fraction("0.40"),
         best_ask=Fraction("0.45"),  # Covering SIDE_SELL costs 1 - 0.45 = 0.55 < 0.72 combo print!
         bid_qty=Fraction(100),
@@ -1528,8 +1449,9 @@ def test_neon_open_world_tie_clause_traded_leg_l2_and_direct_signed_demand() -> 
         UniversalSnapshot(snapshot_id="s-empty-cat", captured_at_ms=90_000, events=()),
         public_rfq_trade_cover_value_by_market={"direct-outside-catalog-slug::SIDE_SELL": direct_ev},
     )
-    q_decs = [d for d in s_dir.decisions if d.action_kind is DecisionActionKind.PASSIVE_SHARED_BP_QUOTE]
+    q_decs = [d for d in s_dir.decisions if d.decision_id == "shared_bp:pmus:direct-outside-catalog-slug"]
     assert len(q_decs) == 1
+    assert q_decs[0].action_kind is DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL
     assert q_decs[0].funded_policy is not None
     assert q_decs[0].funded_policy.order_legs[0].instrument_id == "direct-outside-catalog-slug"
     assert q_decs[0].funded_policy.order_legs[0].side == "sell_yes"
@@ -1600,11 +1522,11 @@ def test_neon_safe_l2_unwind_zero_fee_double_count_and_paper_live_isolation(tmp_
             if "/v1/portfolio/positions" in url:
                 return SimpleNamespace(status_code=200, json=lambda: {"positions": {}})
             if "/v1/portfolio/activities" in url:
-                return SimpleNamespace(status_code=200, json=lambda: {"activities": []})
+                return SimpleNamespace(status_code=200, json=lambda: {"activities": [], "eof": True})
             return SimpleNamespace(status_code=404, json=lambda: {})
 
     creds_stub = CredentialBundle(pmus=SimpleNamespace(sign_headers=lambda m, p: {}), kalshi=None)  # type: ignore[arg-type]
-    eng_paper = UniversalExecutionEngine(creds=creds_stub, execution_mode=ExecutionMode.PAPER_ONLY, http_client=_FlatExchangeHTTP())  # type: ignore[arg-type]
+    eng_paper = UniversalExecutionEngine(creds=creds_stub, execution_mode=ExecutionMode.PAPER_ONLY, http_client=_FlatExchangeHTTP(), ledger_path=":memory:")  # type: ignore[arg-type]
     rec_c1 = eng_paper.reconcile_live_accounts_read_only()
     assert rec_c1.unattributed_cash_drift_usd == 0.0
     # Add paper inventory + complete a profitable paper trade!

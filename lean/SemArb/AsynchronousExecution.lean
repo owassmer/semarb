@@ -145,6 +145,82 @@ theorem jointCashInventory_min_exact {n k : ℕ}
       symm
       exact min_eq_left (mul_le_mul_of_nonneg_right (orders i).fills.h_le hge)
 
+/-- For one durable instruction in a serialized commit history, only the transaction
+    consuming its unused dispatch right may transmit. Monotonicity across recovery makes
+    that transition unique, even when the venue supplies no idempotence guarantee. -/
+theorem durable_dispatch_unique (consumed : ℕ → Prop)
+    (persist : ∀ a b, a ≤ b → consumed a → consumed b) {i j : ℕ}
+    (hi : ¬ consumed i ∧ consumed (i + 1)) (hj : ¬ consumed j ∧ consumed (j + 1)) : i = j := by
+  rcases lt_trichotomy i j with h | h | h
+  · exact (hj.1 (persist _ _ (Nat.succ_le_of_lt h) hi.2)).elim
+  · exact h
+  · exact (hi.1 (persist _ _ (Nat.succ_le_of_lt h) hj.2)).elim
+
+/-- An account reports spendable buying power after posting cash. Withholding the
+    shortfall to the least supported posting funds every supported cash revision. -/
+theorem cash_revision_prefix_funded (bp observed lower actual required : ℝ)
+    (hl : lower ≤ actual) (hf : required ≤ bp - max 0 (observed - lower)) :
+    required ≤ bp - max 0 (observed - actual) := by
+  exact hf.trans (sub_le_sub_left (max_le_max_left 0 (sub_le_sub_left hl observed)) bp)
+
+/-- Cash already contains the commission paid on the executed prefix. Evaluate the
+    remaining commission reserve in that same state. The largest supported paid fee
+    attains the worst combined charge, including when it exceeds the original cap. -/
+theorem paid_fee_and_remaining_reserve (cap paid highest : ℝ) (h : paid ≤ highest) :
+    paid + max 0 (cap - paid) ≤ highest + max 0 (cap - highest) := by
+  have charge (p : ℝ) : p + max 0 (cap - p) = max p cap := by
+    rcases le_total cap p with hp | hp
+    · rw [max_eq_left (sub_nonpos.mpr hp), max_eq_left hp, add_zero]
+    · rw [max_eq_right (sub_nonneg.mpr hp), max_eq_right hp]
+      ring
+  rw [charge, charge]
+  exact max_le_max_right _ h
+
+/-- A balance read can sample the whole account at any tick in its request interval.
+    If the account changes only at source revisions, its sampled state occurs at the
+    opening tick or a revision tick in that interval. The witness is shared by all postings. -/
+theorem account_read_revision_witness {State : Type*} (account : ℕ → State) (revision : ℕ → Prop)
+    (stable : ∀ t, ¬ revision (t + 1) → account (t + 1) = account t)
+    {start sample : ℕ} (h : start ≤ sample) :
+    ∃ r, start ≤ r ∧ r ≤ sample ∧ (r = start ∨ revision r) ∧ account r = account sample := by
+  induction sample, h using Nat.le_induction with
+  | base => exact ⟨start, le_rfl, le_rfl, Or.inl rfl, rfl⟩
+  | succ t ht ih =>
+    by_cases hr : revision (t + 1)
+    · exact ⟨t + 1, Nat.le_step ht, le_rfl, Or.inr hr, rfl⟩
+    · obtain ⟨r, hs, he, hm, hv⟩ := ih
+      exact ⟨r, hs, Nat.le_step he, hm, hv.trans (stable t hr).symm⟩
+
+/-- Gross binary clearing charges one unit of cash per uncovered short. From
+    already-spendable cash (current margin deducted), reserving the two endpoint
+    losses net of current margin funds every partial-fill prefix and any fees up to cap. -/
+theorem gross_binary_prefix_funded {k : ℕ} (q bp cap fee : ℝ) (orders : Fin k → PendingOrder 1)
+    (f : Fin k → ℝ) (hf : ∀ i, (orders i).fills.lo ≤ f i ∧ f i ≤ (orders i).fills.hi)
+    (hfee : fee ≤ cap)
+    (hfund : cap + max 0 (max (-jointWorstCasePnL (fun _ => q) 0 0 orders)
+                               (-jointWorstCasePnL (fun _ => q) 0 1 orders) - max 0 (-q)) ≤ bp) :
+    0 ≤ bp + max 0 (-q) - (∑ i, f i * (orders i).sign * (orders i).price)
+        - max 0 (-(q + ∑ i, f i * (orders i).sign)) - fee := by
+  have h0 := (jointCashInventory_min_exact (fun _ => q) 0 0 orders).1 f hf
+  have h1 := (jointCashInventory_min_exact (fun _ => q) 0 1 orders).1 f hf
+  have hsplit : (∑ i, f i * (orders i).sign * (1 - (orders i).price)) =
+      (∑ i, f i * (orders i).sign) - ∑ i, f i * (orders i).sign * (orders i).price := by
+    rw [← Finset.sum_sub_distrib]
+    exact Finset.sum_congr rfl fun i _ => by ring
+  simp [jointMarkToSettlementPnL, Finset.sum_neg_distrib] at h0
+  simp [jointMarkToSettlementPnL, hsplit] at h1
+  have ha := le_max_left (-jointWorstCasePnL (fun _ => q) 0 0 orders)
+                         (-jointWorstCasePnL (fun _ => q) 0 1 orders)
+  have hb := le_max_right (-jointWorstCasePnL (fun _ => q) 0 0 orders)
+                          (-jointWorstCasePnL (fun _ => q) 0 1 orders)
+  have hc := le_max_right 0 (max (-jointWorstCasePnL (fun _ => q) 0 0 orders)
+                                 (-jointWorstCasePnL (fun _ => q) 0 1 orders) - max 0 (-q))
+  rcases le_total (-(q + ∑ i, f i * (orders i).sign)) 0 with h | h
+  · rw [max_eq_left h]
+    linarith
+  · rw [max_eq_right h]
+    linarith
+
 /-- Theorem 2.1 (Execution Galois Monotonicity):
     Under any compatible exchange update that narrows every pending fill interval
     `[lo'_i, hi'_i] ⊆ [lo_i, hi_i]`, worst-case mark-to-settlement P&L is monotonically non-decreasing. -/

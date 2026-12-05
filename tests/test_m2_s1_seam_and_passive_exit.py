@@ -689,8 +689,12 @@ def test_theorem_s1_2_and_s1_3_real_cached_pdfs_and_real_tape_roundtrip(tmp_path
 def test_theorem_s1_4a_disjoint_rfq_exit_partition_and_rule53n_barrier() -> None:
     """Prove `Q_rfq + Q_exit <= Q` prevents double-encumbrance WITHOUT canceling resting straight
     exits on RFQ arrival, and enforces CFTC Rule 5.3(n)(vii) on any new straight order."""
+    from semarb.growth.coverable_policy import QuoteExploration
+
+    probe = QuoteExploration(Fraction(4), Fraction(1))
     eng = UniversalExecutionEngine(
         execution_mode=ExecutionMode.PAPER_ONLY,
+        quote_exploration=probe,
         starting_pmus_cash_usd=100.0,
         starting_kalshi_cash_usd=0.0,
         reserve_floor_fraction=Fraction(0),
@@ -713,12 +717,13 @@ def test_theorem_s1_4a_disjoint_rfq_exit_partition_and_rule53n_barrier() -> None
         policy_id="entry_A",
         strategy_family="pillar9_passive_maker_dealership",
         category="dealership_cover",
-        calibration_kind=CalibrationKind.EMPIRICAL_CALIBRATED,
+        calibration_kind=CalibrationKind.UNCALIBRATED_PRIOR,
         existing_lots=(),
         order_legs=(buy_leg,),
         partial_fill_plan=PartialFillContingency("single_leg_atomic", 4.0, "test"),
         scenario_net_pnls_usd=(1.0, -0.10),
-        reference_law=(0.8, 0.2),
+        reference_law=None,
+        quote_exploration=probe,
         initial_wealth_usd=100.0,
     )
     rec_rest = eng.execute_passive_shared_bp_policy(pol_entry, dry_run=True, now_ms=1_000)
@@ -853,8 +858,12 @@ def test_theorem_s1_4b_passive_exit_redeployment_conservation_and_checkpoint(tmp
     shared-BP auto-cancel cascade, reduces online capital dual, funds a fresh passive entry on the
     exact same bankroll, and persists cleanly across `save_checkpoint` / `load_checkpoint`."""
     b0 = 10.0
+    from semarb.growth.coverable_policy import QuoteExploration
+
+    probe = QuoteExploration(Fraction(8), Fraction(1))
     eng = UniversalExecutionEngine(
         execution_mode=ExecutionMode.PAPER_ONLY,
+        quote_exploration=probe,
         starting_pmus_cash_usd=b0,
         starting_kalshi_cash_usd=0.0,
         reserve_floor_fraction=Fraction(0),
@@ -882,12 +891,13 @@ def test_theorem_s1_4b_passive_exit_redeployment_conservation_and_checkpoint(tmp
         policy_id="p_a",
         strategy_family="pillar9_passive_maker_dealership",
         category="dealership_cover",
-        calibration_kind=CalibrationKind.EMPIRICAL_CALIBRATED,
+        calibration_kind=CalibrationKind.UNCALIBRATED_PRIOR,
         existing_lots=(),
         order_legs=(leg_a,),
         partial_fill_plan=PartialFillContingency("single_leg_atomic", 6.0, "test"),
         scenario_net_pnls_usd=(1.0, -0.10),
-        reference_law=(0.8, 0.2),
+        reference_law=None,
+        quote_exploration=probe,
         initial_wealth_usd=b0,
     )
     rec_a = eng.execute_passive_shared_bp_policy(pol_a, dry_run=True, now_ms=1_000)
@@ -915,6 +925,7 @@ def test_theorem_s1_4b_passive_exit_redeployment_conservation_and_checkpoint(tmp
     eng.save_checkpoint(ckpt)
     eng2 = UniversalExecutionEngine(
         execution_mode=ExecutionMode.PAPER_ONLY,
+        quote_exploration=probe,
         starting_pmus_cash_usd=b0,
         starting_kalshi_cash_usd=0.0,
         reserve_floor_fraction=Fraction(0),
@@ -952,12 +963,13 @@ def test_theorem_s1_4b_passive_exit_redeployment_conservation_and_checkpoint(tmp
         policy_id="p_b",
         strategy_family="pillar9_passive_maker_dealership",
         category="dealership_cover",
-        calibration_kind=CalibrationKind.EMPIRICAL_CALIBRATED,
+        calibration_kind=CalibrationKind.UNCALIBRATED_PRIOR,
         existing_lots=(),
         order_legs=(leg_b,),
         partial_fill_plan=PartialFillContingency("single_leg_atomic", 5.0, "test"),
         scenario_net_pnls_usd=(1.2, -0.10),
-        reference_law=(0.8, 0.2),
+        reference_law=None,
+        quote_exploration=probe,
         initial_wealth_usd=11.20,
     )
     rec_b = eng.execute_passive_shared_bp_policy(pol_b, dry_run=True, now_ms=5_000)

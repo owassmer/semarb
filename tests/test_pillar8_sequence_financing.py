@@ -44,7 +44,7 @@ from semarb.latent.world_model import UniversalLatentWorldModel
 from semarb.live.auth import ExecutionMode
 from semarb.live.universal_executor import (
     UniversalExecutionEngine,
-    estimate_residual_continuation_bounds,
+    estimate_public_print_price_ranges,
 )
 from semarb.universe.models import (
     KALSHI_EMPIRICAL_FEES,
@@ -638,12 +638,12 @@ def test_ranked_sequence_voi_honest_continuation_bounds_and_paper_bankroll_conse
     rfq = _mk_rfq("r-cb", "crossd-CB", [("leg-A", "SIDE_BUY"), ("leg-B", "SIDE_BUY")], qty="10")
     t1 = (PublicRFQTradePrint("t1", "crossd-CB", Fraction("0.22"), Fraction(10), "buy", 1000),)
     t2 = t1 + (PublicRFQTradePrint("t2", "crossd-CB", Fraction("0.22"), Fraction(10), "buy", 2000),)
-    assert estimate_residual_continuation_bounds(snapshot_rfqs=(rfq,), snapshot_rfq_trades=t1) == {}
-    assert estimate_residual_continuation_bounds(snapshot_rfqs=(rfq,), snapshot_rfq_trades=t2) == {}
+    assert estimate_public_print_price_ranges(snapshot_rfqs=(rfq,), snapshot_rfq_trades=t1) == {}
+    assert estimate_public_print_price_ranges(snapshot_rfqs=(rfq,), snapshot_rfq_trades=t2) == {}
     t5 = tuple(PublicRFQTradePrint(f"a{i}", "crossd-CB", Fraction("0.22"), Fraction(10), "buy", 1000 + i) for i in range(5))
     t50 = tuple(PublicRFQTradePrint(f"b{i}", "crossd-CB", Fraction("0.22"), Fraction(10), "buy", 1000 + i) for i in range(50))
-    lo5, hi5 = estimate_residual_continuation_bounds(snapshot_rfqs=(rfq,), snapshot_rfq_trades=t5)["r-cb"]
-    lo50, hi50 = estimate_residual_continuation_bounds(snapshot_rfqs=(rfq,), snapshot_rfq_trades=t50)["r-cb"]
+    lo5, hi5 = estimate_public_print_price_ranges(snapshot_rfqs=(rfq,), snapshot_rfq_trades=t5)["r-cb"]
+    lo50, hi50 = estimate_public_print_price_ranges(snapshot_rfqs=(rfq,), snapshot_rfq_trades=t50)["r-cb"]
     assert hi5 > lo5  # NEVER a zero-width point interval!
     assert hi50 > lo50
     assert (hi50 - lo50) < (hi5 - lo5)  # Tightens strictly with independent evidence!
@@ -666,14 +666,14 @@ def test_ranked_sequence_voi_honest_continuation_bounds_and_paper_bankroll_conse
         elif "/v1/portfolio/positions" in url:
             resp.json.return_value = {"positions": {}}
         elif "/v1/portfolio/activities" in url:
-            resp.json.return_value = {"activities": []}
+            resp.json.return_value = {"activities": [], "eof": True}
         elif "/trade-api/v2/portfolio/balance" in url:
             resp.json.return_value = {"balance": 2269}
         elif "/trade-api/v2/portfolio/positions" in url:
             resp.json.return_value = {"market_positions": []}
         return resp
 
-    eng = UniversalExecutionEngine(creds=mock_creds, execution_mode=ExecutionMode.PAPER_ONLY)
+    eng = UniversalExecutionEngine(creds=mock_creds, execution_mode=ExecutionMode.PAPER_ONLY, ledger_path=":memory:")
     eng.http = MagicMock()
     eng.http.get.side_effect = _fake_get
 
@@ -773,7 +773,7 @@ def test_post_action_global_fractional_capacity_and_bisection_tranche() -> None:
 
 def test_successor_residual_incremental_delivery_pricing_and_breakeven_acceptance() -> None:
     """Realizes Lean `successor_residual_incremental_delivery_pricing`: unlocks attainable
-    Customer-1 asks below sunk parent cost `c_A` while keeping honest EMPIRICAL_CALIBRATED tag,
+    Customer-1 asks below sunk parent cost `c_A` as a cold-start candidate,
     bounded standalone drawdown, and exact break-even second-customer acceptance probability!"""
     lot_a = InventoryLot(VenueKind.PMUS, "leg-A", Fraction(10), Fraction("0.75"), lot_id="lA", acquired_at_ms=100)
     rfq_ab = _mk_rfq("rfq-AB-att", "crossd-AB", [("leg-A", "SIDE_BUY"), ("leg-B", "SIDE_BUY")], qty="10", leg_bid="0.40", leg_ask="0.44")
@@ -793,10 +793,9 @@ def test_successor_residual_incremental_delivery_pricing_and_breakeven_acceptanc
         fallback_residual_unit=0.0,
     )
     assert p_inc is not None and p_inc.policy is not None and p_inc.maker_ask_price is not None
-    assert p_inc.policy.executable_ready is True
+    assert not p_inc.policy.executable_ready
     assert p_inc.maker_ask_price < 0.42  # Attainable public-market ask (~$0.38)!
-    # Strictly EMPIRICAL_CALIBRATED (NEVER falsely stamped SETTLEMENT_FLOOR_CERTIFIED when ask < c_A!)
-    assert p_inc.policy.calibration_kind is CalibrationKind.EMPIRICAL_CALIBRATED
+    assert p_inc.policy.calibration_kind is CalibrationKind.UNCALIBRATED_PRIOR
     assert p_inc.policy.diagnostics["standalone_ask_floor_usd"] < 0.0
     assert p_inc.policy.diagnostics["incremental_sequence_surplus_usd"] > 0.0
     be_c2 = p_inc.policy.diagnostics["breakeven_second_customer_acceptance_prob"]
@@ -935,8 +934,8 @@ def test_kway_joint_successor_cutting_plane_and_frechet_successor_bounds() -> No
         max_standalone_drawdown_usd=4.50,
     )
     pol2 = summ2.covered_rfq_plans[0].policy
-    assert pol2 is not None and pol2.executable_ready is True
-    assert pol2.calibration_kind is CalibrationKind.EMPIRICAL_CALIBRATED
+    assert pol2 is not None and not pol2.executable_ready
+    assert pol2.calibration_kind is CalibrationKind.UNCALIBRATED_PRIOR
     assert abs(pol2.diagnostics["expected_pnl_interval_usd"][0] - pol2.settlement_floor_usd) < 1e-5
     assert pol2.diagnostics["expected_pnl_interval_usd"][0] < 0.0
     assert pol2.diagnostics["incremental_sequence_surplus_usd"] > 0.0

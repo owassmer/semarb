@@ -71,7 +71,8 @@ from semarb.growth import (
 from semarb.live.execution_state import (
     UncertainOrderExposure,
     compute_dual_outcome_risk,
-    parse_exchange_order_state,
+    OrderKnowledge,
+    OrderLifecycleState,
 )
 
 
@@ -82,7 +83,9 @@ from semarb.live.execution_state import (
 
 def test_audit_regressions_joint_risk_and_7leg_partial_fill() -> None:
     # 1. Exact joint cash+inventory loss: +10 YES @ 0.50 + pending buy 10 @ 0.99 -> EXACT -$14.90 (NOT $10.00!)
-    rep_unk = parse_exchange_order_state(VenueKind.PMUS, {"id": "O99"}, Fraction(10))
+    rep_unk = OrderKnowledge(
+        VenueKind.PMUS, "O99", Fraction(10), OrderLifecycleState.UNKNOWN, None, None, Fraction(0),
+    )
     env = compute_dual_outcome_risk(
         instrument_id="mkt-1",
         confirmed_net_qty=Fraction(10),

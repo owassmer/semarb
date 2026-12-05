@@ -136,6 +136,18 @@ class PartialFillContingency:
 
 
 @dataclass(frozen=True, slots=True)
+class QuoteExploration:
+    """Explicit downside cap and probability of quoting against the abstain control."""
+
+    loss_limit_usd: Fraction
+    quote_probability: Fraction
+
+    def __post_init__(self) -> None:
+        if self.loss_limit_usd <= 0 or not 0 < self.quote_probability <= 1:
+            raise ValueError("Quote exploration needs a positive loss limit and a probability in (0, 1]")
+
+
+@dataclass(frozen=True, slots=True)
 class FundedPolicy:
     """Single-Policy Reconstruction container — ALL metrics computed strictly on ONE policy `q`."""
 
@@ -159,6 +171,7 @@ class FundedPolicy:
     executable_ready: bool
     block_reason: str | None = None
     diagnostics: Mapping[str, Any] = field(default_factory=dict)
+    quote_exploration: QuoteExploration | None = None
 
     @classmethod
     def from_scenario_payoffs(
@@ -172,33 +185,39 @@ class FundedPolicy:
         order_legs: Sequence[ConcreteOrderLeg],
         partial_fill_plan: PartialFillContingency,
         scenario_net_pnls_usd: Sequence[float],
-        reference_law: Sequence[float],
+        reference_law: Sequence[float] | None,
         initial_wealth_usd: float,
         kl_radius: float = 0.01,
         block_reason: str | None = None,
         diagnostics: Mapping[str, Any] | None = None,
+        quote_exploration: QuoteExploration | None = None,
     ) -> "FundedPolicy":
         """Canonical constructor guaranteeing all reported metrics come strictly from ONE policy."""
-        if not scenario_net_pnls_usd or len(scenario_net_pnls_usd) != len(reference_law):
+        if not scenario_net_pnls_usd or (reference_law is not None and len(scenario_net_pnls_usd) != len(reference_law)):
             raise ValueError("scenario_net_pnls_usd and reference_law must share positive length")
         w0 = float(initial_wealth_usd)
         if w0 <= 0.0:
             raise ValueError("initial_wealth_usd must be > 0")
 
         pnls = [float(x) for x in scenario_net_pnls_usd]
-        probs = [max(0.0, float(p)) for p in reference_law]
-        sp = sum(probs)
-        if sp <= 0.0:
-            raise ValueError("reference_law must have positive sum")
-        probs = [p / sp for p in probs]
-
         floor_usd = min(pnls)
-        exp_pnl = sum(p * v for p, v in zip(probs, pnls))
+        if reference_law is None:
+            exp_pnl = floor_usd
+            probs = None
+        else:
+            probs = [max(0.0, float(p)) for p in reference_law]
+            sp = sum(probs)
+            if sp <= 0.0:
+                raise ValueError("reference_law must have positive sum")
+            probs = [p / sp for p in probs]
+            exp_pnl = sum(p * v for p, v in zip(probs, pnls))
 
         # Exact Pillar 6 reverse-KL robust expected log-growth strictly on THIS policy's wealth multiples!
         multiples = [1.0 + v / w0 for v in pnls]
         if min(multiples) <= 1e-9:
             rob_lg = float("-inf")
+        elif probs is None:
+            rob_lg = math.log(min(multiples))
         elif kl_radius <= 0.0:
             rob_lg = sum(p * math.log(m) for p, m in zip(probs, multiples) if p > 0.0)
         else:
@@ -213,7 +232,8 @@ class FundedPolicy:
         # Hard mechanical execution gate:
         # Uncalibrated priors CANNOT be executable_ready unless they carry a strictly positive settlement floor!
         reason = block_reason
-        if reason is None and calibration_kind is CalibrationKind.UNCALIBRATED_PRIOR and floor_usd <= 1e-6:
+        if (reason is None and calibration_kind is CalibrationKind.UNCALIBRATED_PRIOR
+                and floor_usd <= 1e-6 and quote_exploration is None):
             reason = "uncalibrated_prior_without_positive_settlement_floor"
         if reason is None and not order_legs:
             reason = "empty_order_legs"
@@ -242,6 +262,7 @@ class FundedPolicy:
             executable_ready=(reason is None),
             block_reason=reason,
             diagnostics=dict(diagnostics or {}),
+            quote_exploration=quote_exploration,
         )
 
 
@@ -2232,10 +2253,9 @@ def price_covered_rfq_two_sided(
     fallback_residual_unit: float = 0.0,
     min_profit_margin_per_contract: float | None = None,
     target_maker_bid_price: float | None = None,
-    empirical_requester_buy_prob: float | None = None,
-    requester_side_kl_radius: float = 0.0,
     max_bid_side_drawdown_usd: float = 0.25,
     min_quote_tick: float = 0.0001,
+    quote_exploration: QuoteExploration | None = None,
 ) -> CoveredRFQQuotePlan | None:
     """Price a live PMUS RFQ across ALL leg counts (`2..50`) with ZERO invented constants.
 
@@ -2247,11 +2267,9 @@ def price_covered_rfq_two_sided(
       exact model-free continuation floor `max(0, frechet_lo)` (or explicit calibrated
       `continuation_value_unit`), and actual supplied/endogenous `capital_shadow_price_lambda`
       (ZERO invented `0.25 * prod(bids)` and ZERO hardcoded `2%` hurdle!).
-    - `unhedged_long_combo_settlement_floor_is_full_cost`: true worst-case bid-side cash floor is
-      `-(q * (maker_bid_px + bid_fee))`, and when requester-side probability is unmeasured
-      (`empirical_requester_buy_prob is None`), NEVER invents a `(0.5, 0.5)` zero-radius law —
-      instead evaluates against the worst-case simplex law while exposing the exact break-even
-      `breakeven_requester_buy_prob` and uncollapsed `expected_pnl_interval_usd`.
+    - `unhedged_long_combo_settlement_floor_is_full_cost`: the bid-side cash floor is
+      `-(q * (maker_bid_px + bid_fee))`. Use the full simplex over possible acceptances and
+      report the break-even `breakeven_requester_buy_prob` and the P&L interval.
     """
     n_legs = len(rfq.legs)
     if n_legs < 2:
@@ -2773,11 +2791,9 @@ def price_covered_rfq_two_sided(
             min_quote_tick,
             min(max_budget_bid, round(math.floor(float(target_maker_bid_price) / min_quote_tick) * min_quote_tick, 4)),
         )
-        bid_side_calibrated = True
     else:
         # Uncalibrated bid side stays honestly at minimum bounded tick — NEVER represented as a competitive bid!
         maker_bid_px = min_quote_tick
-        bid_side_calibrated = False
 
     ask_fee_u = float(pmus_fees.maker_fee(Fraction(maker_ask_px).limit_denominator(10_000), Fraction(1), is_combo=True))
     bid_fee_u = float(pmus_fees.maker_fee(Fraction(maker_bid_px).limit_denominator(10_000), Fraction(1), is_combo=True))
@@ -2871,9 +2887,8 @@ def price_covered_rfq_two_sided(
         block_reason = "uncalibrated_residual_continuation_value"
         cal_kind = CalibrationKind.UNCALIBRATED_PRIOR
     elif is_incremental_below_basis:
-        # Attainable incremental delivery below sunk parent basis: strictly EMPIRICAL_CALIBRATED (NEVER
-        # disguised as SETTLEMENT_FLOOR_CERTIFIED!) and bounded by `max_standalone_drawdown_usd`!
-        cal_kind = CalibrationKind.EMPIRICAL_CALIBRATED
+        # The value of a possible second sale is a research input. The first quote carries its own loss.
+        cal_kind = CalibrationKind.UNCALIBRATED_PRIOR
         if incremental_seq_surplus_usd <= 1e-6:
             block_reason = "non_positive_incremental_sequence_surplus"
         elif max_standalone_drawdown_usd is None or (-standalone_ask_floor_usd) > float(max_standalone_drawdown_usd) + 1e-6:
@@ -2898,48 +2913,16 @@ def price_covered_rfq_two_sided(
     else:
         breakeven_req_buy_prob = 1.0
 
-    requester_side_calibrated = (
-        empirical_requester_buy_prob is not None and 0.0 < float(empirical_requester_buy_prob) < 1.0
-    )
-    if is_incremental_below_basis:
-        # Honest scenario payoffs: standalone floor if Customer 2 never arrives vs incremental sequence gain!
-        scen_pnls = (standalone_ask_floor_usd, bid_side_worst_pnl_usd)
-        scen_probs = (1.0, 0.0) if standalone_ask_floor_usd <= bid_side_worst_pnl_usd else (0.0, 1.0)
-        pol_kl = 0.0
-        effective_cal = CalibrationKind.EMPIRICAL_CALIBRATED
-    elif bid_side_worst_pnl_usd >= 0.0:
-        scen_pnls = (min(ask_floor_usd, bid_side_worst_pnl_usd),)
-        scen_probs = (1.0,)
-        pol_kl = 0.0
-        effective_cal = cal_kind
-    elif requester_side_calibrated:
-        assert empirical_requester_buy_prob is not None
-        p_req_buy = float(empirical_requester_buy_prob)
-        scen_pnls = (ask_floor_usd, bid_side_worst_pnl_usd)
-        scen_probs = (p_req_buy, 1.0 - p_req_buy)
-        pol_kl = max(0.0, float(requester_side_kl_radius))
-        effective_cal = (
-            CalibrationKind.EMPIRICAL_CALIBRATED
-            if (best_owned is not None and not uncalibrated_zero_basis_residual)
-            else CalibrationKind.UNCALIBRATED_PRIOR
-        )
-    else:
-        # Honest worst-case simplex evaluation: put weight 1.0 on the worse side so `expected_pnl_usd`
-        # never fabricates an invented 50/50 gain!
-        scen_pnls = (ask_floor_usd, bid_side_worst_pnl_usd)
-        scen_probs = (0.0, 1.0) if bid_side_worst_pnl_usd <= ask_floor_usd else (1.0, 0.0)
-        pol_kl = 0.0
-        effective_cal = (
-            CalibrationKind.COVERED_ASK_BOUNDED_BID
-            if (best_owned is not None and not uncalibrated_zero_basis_residual)
-            else CalibrationKind.UNCALIBRATED_PRIOR
-        )
+    if cal_kind is CalibrationKind.SETTLEMENT_FLOOR_CERTIFIED and bid_side_worst_pnl_usd < 0:
+        cal_kind = CalibrationKind.COVERED_ASK_BOUNDED_BID
+    # Accept either side or leave the RFQ unfilled. A successor sale is never owed.
+    scen_pnls = (eval_ask_pnl, bid_side_worst_pnl_usd, 0.0)
 
     policy = FundedPolicy.from_scenario_payoffs(
-        policy_id=f"covered_rfq:{rfq.rfq_id[:12]}",
+        policy_id=f"covered_rfq:{rfq.rfq_id}",
         strategy_family="covered_liability_rfq",
         category="cross_category_combo",
-        calibration_kind=effective_cal,
+        calibration_kind=cal_kind,
         existing_lots=best_owned_lots,
         order_legs=(leg,),
         partial_fill_plan=PartialFillContingency(
@@ -2953,9 +2936,9 @@ def price_covered_rfq_two_sided(
             description="Confirm via PUT .../confirm during last-look ONLY if pre-existing cover lot remains intact; bid side bounded by drawdown budget.",
         ),
         scenario_net_pnls_usd=scen_pnls,
-        reference_law=scen_probs,
+        reference_law=None,
         initial_wealth_usd=initial_wealth_usd,
-        kl_radius=pol_kl,
+        kl_radius=0.0,
         block_reason=block_reason,
         diagnostics={
             "cover_source": active_cover.cover_source,
@@ -2964,14 +2947,13 @@ def price_covered_rfq_two_sided(
             "continuation_value_bounds_unit": [round(v_keep_lo, 6), round(v_keep_hi, 6)],
             "continuation_range_width_unit": round(continuation_range_width, 6),
             "interval_dominant_quote": interval_dominant_quote,
-            "continuation_value_calibrated": (continuation_value_unit is not None),
+            "continuation_point_supplied": continuation_value_unit is not None,
             "capital_shadow_price_lambda": round(lam_actual, 6),
             "prior_executed_net_proceeds_usd": (best_owned_enc.prior_executed_net_proceeds_usd if best_owned_enc is not None else 0.0),
             "unrecovered_cost_basis_usd": (best_owned_enc.unrecovered_cost_basis_usd if best_owned_enc is not None else 0.0),
             "cumulative_portfolio_floor_usd": cumulative_portfolio_floor_usd,
             "maker_bid_price": maker_bid_px,
             "max_budget_bid_price": max_budget_bid,
-            "bid_side_calibrated": bid_side_calibrated,
             "maker_ask_price": maker_ask_px,
             "pmus_api_sellPrice": maker_bid_px,
             "pmus_api_buyPrice": maker_ask_px,
@@ -2990,7 +2972,7 @@ def price_covered_rfq_two_sided(
                 round(min(eval_ask_pnl, bid_side_worst_pnl_usd), 6),
                 round(max(eval_ask_pnl, incremental_seq_surplus_usd, bid_side_worst_pnl_usd), 6),
             ],
-            "requester_side_calibrated": requester_side_calibrated,
+            "own_interaction_sample_count": 0,
             "breakeven_requester_buy_prob": breakeven_req_buy_prob,
             "ask_side_bp_usd": round(ask_bp_req, 4),
             "bid_side_bp_usd": round(bid_bp_req, 4),
@@ -3003,6 +2985,7 @@ def price_covered_rfq_two_sided(
             "first_sale_floor_per_100": floor_per_100,
             "residual": residual_desc,
         },
+        quote_exploration=quote_exploration if is_incremental_below_basis else None,
     )
 
     return CoveredRFQQuotePlan(

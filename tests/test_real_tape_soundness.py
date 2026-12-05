@@ -1022,6 +1022,9 @@ def test_listing_scoped_settlement_bounds_and_priced_unbound_payout_queries(tmp_
 def test_general_kleg_retained_payout_strip_reservation_and_slippage_bound() -> None:
     """Verifies general k-leg (`k = 3, 4`) `signed_parent_residual_bounds`, `retained_payout_strip`
     reservation across pricer/guard/allocator/checkpoint, AND `slippage_bound` + `cash_adjustment`."""
+    from semarb.growth.coverable_policy import QuoteExploration
+
+    probe = QuoteExploration(Fraction(8), Fraction(1))
     now_ms = 1_796_437_000_000
     lot_a = InventoryLot(VenueKind.PMUS, "leg-A", Fraction(10), Fraction("0.75"), lot_id="lotA", acquired_at_ms=100)
     books = {
@@ -1061,6 +1064,7 @@ def test_general_kleg_retained_payout_strip_reservation_and_slippage_bound() -> 
         owned_inventory=[lot_a],
         leg_l2_books=books,
         max_standalone_drawdown_usd=5.0,
+        quote_exploration=probe,
     )
     assert plan_3 is not None and plan_3.policy is not None and plan_3.policy.executable_ready is True
     strip = plan_3.policy.diagnostics.get("retained_payout_strip")
@@ -1070,7 +1074,7 @@ def test_general_kleg_retained_payout_strip_reservation_and_slippage_bound() -> 
 
     # 3) Reserving `retained_payout_strip` in `Rule53nComplianceGuard` blocks a second conflicting 3-leg quote
     #    that would eat the retained `A - ABC` residual (e.g., `10 × A(1-B)D`)!
-    eng = UniversalExecutionEngine(execution_mode=ExecutionMode.PAPER_ONLY, starting_pmus_cash_usd=155.45)
+    eng = UniversalExecutionEngine(execution_mode=ExecutionMode.PAPER_ONLY, starting_pmus_cash_usd=155.45, quote_exploration=probe)
     eng.owned_inventory = [lot_a]
     rec = eng.execute_covered_rfq_plan(
         plan_3,
@@ -1163,8 +1167,12 @@ def test_resting_paper_order_bp_reconciliation_pmus_vs_kalshi() -> None:
        `buying_power_used_usd == resting_order_notional_usd`!
     """
     now_ms = 1_796_437_000_000
+    from semarb.growth.coverable_policy import QuoteExploration
+
+    probe = QuoteExploration(Fraction(26), Fraction(1))
     eng = UniversalExecutionEngine(
         execution_mode=ExecutionMode.PAPER_ONLY,
+        quote_exploration=probe,
         starting_pmus_cash_usd=100.00,
         starting_kalshi_cash_usd=100.00,
     )
@@ -1173,7 +1181,7 @@ def test_resting_paper_order_bp_reconciliation_pmus_vs_kalshi() -> None:
         policy_id="passive_shared_bp:pm-m1",
         strategy_family="passive_shared_bp_quote",
         category="politics",
-        calibration_kind=CalibrationKind.EMPIRICAL_CALIBRATED,
+        calibration_kind=CalibrationKind.UNCALIBRATED_PRIOR,
         existing_lots=(),
         order_legs=(
             ConcreteOrderLeg(
@@ -1193,7 +1201,8 @@ def test_resting_paper_order_bp_reconciliation_pmus_vs_kalshi() -> None:
             description="single passive order",
         ),
         scenario_net_pnls_usd=(5.0, -5.0),
-        reference_law=(0.75, 0.25),
+        reference_law=None,
+        quote_exploration=probe,
         initial_wealth_usd=100.0,
         kl_radius=0.01,
     )
@@ -1205,7 +1214,7 @@ def test_resting_paper_order_bp_reconciliation_pmus_vs_kalshi() -> None:
 
     # Cumulative resting orders on the SAME PMUS instrument exceeding `$100` (`4 * $25` OK, 5th = `$125 > $100`) MUST reject!
     for k_i in range(3):
-        rk = eng.execute_passive_shared_bp_policy(pol_pmus, dry_run=True, now_ms=now_ms + k_i + 1)
+        rk = eng.execute_passive_shared_bp_policy(pol_pmus, authorization_id=f"paper-test:{k_i}", dry_run=True, now_ms=now_ms + k_i + 1)
         assert rk.accepted is True and rk.buying_power_used_usd == 0.0
     rec_p_over = eng.execute_passive_shared_bp_policy(pol_pmus, dry_run=True, now_ms=now_ms + 5)
     assert rec_p_over.accepted is False and "pmus_per_instrument_resting_bp_exceeded" in rec_p_over.block_reason
@@ -1215,7 +1224,7 @@ def test_resting_paper_order_bp_reconciliation_pmus_vs_kalshi() -> None:
         policy_id="passive_shared_bp:k-m1",
         strategy_family="passive_shared_bp_quote",
         category="Economics",
-        calibration_kind=CalibrationKind.EMPIRICAL_CALIBRATED,
+        calibration_kind=CalibrationKind.UNCALIBRATED_PRIOR,
         existing_lots=(),
         order_legs=(
             ConcreteOrderLeg(
@@ -1235,7 +1244,8 @@ def test_resting_paper_order_bp_reconciliation_pmus_vs_kalshi() -> None:
             description="single passive order",
         ),
         scenario_net_pnls_usd=(4.0, -4.0),
-        reference_law=(0.75, 0.25),
+        reference_law=None,
+        quote_exploration=probe,
         initial_wealth_usd=100.0,
         kl_radius=0.01,
     )

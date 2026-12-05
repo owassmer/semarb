@@ -45,6 +45,7 @@ from semarb.growth.coverable_policy import (
     LotActionKind,
     LotContinuationOption,
     PartialFillContingency,
+    QuoteExploration,
     PriceDrivenDisagreementQuery,
     SubBasketLPResult,
     SubBasketMarketInput,
@@ -223,15 +224,14 @@ class PublicCoverDemandEvidence:
     - Carries optional directly-hydrated live book (`best_bid`, `best_ask`, `bid_qty`, `ask_qty`)
       so high-frequency recurring RFQ legs missing from the first `/events` catalog pages are
       directly visible to Track 3 lawful passive cover acquisition!
-    - Calibration status is strictly earned by repeated empirical prints (`observed_print_count`)
-      + real `empirical_hit_rate` + Ville/Hoeffding KL-ball width (ZERO fabricated 0.5/0.5 priors!).
+    - Print alignment describes other participants' public transactions.
     """
 
     market_id: str
     vwap_combo_price: float
     observed_print_count: int
     observed_total_qty: float
-    empirical_hit_rate: float | None = None
+    public_print_alignment_rate: float | None = None
     side: str = "SIDE_BUY"  # "SIDE_BUY" (need long YES) | "SIDE_SELL" (need short YES / long NO)
     observed_rfq_count: int = 0
     best_bid: Fraction | None = None
@@ -247,7 +247,7 @@ class PublicCoverDemandEvidence:
     multiwave_state_price_value_usd: float = 0.0
     multiwave_packed_claim_count: int = 0
     multiwave_aligned_pack_count: int = 0
-    multiwave_calibrated_hit_rate: float | None = None
+    multiwave_print_alignment_rate: float | None = None
 
 
 class UniversalBothSidesController:
@@ -583,8 +583,10 @@ class UniversalBothSidesController:
         max_entailment_shortfall_delta: float = 0.0,
         continuation_value_by_rfq: Mapping[str, float] | None = None,
         continuation_bounds_by_rfq: Mapping[str, tuple[float, float]] | None = None,
+        public_continuation_proxy_by_rfq: Mapping[str, tuple[float, float]] | None = None,
         successor_residual_bounds_by_rfq: Mapping[str, tuple[float, float]] | None = None,
         max_standalone_drawdown_usd: float | None = None,
+        quote_exploration: QuoteExploration | None = None,
     ) -> tuple[list[BothSidesDecision], list[CoveredRFQQuotePlan]]:
         """Evaluate ALL live RFQs (`2..50` legs) strictly via Exact Residual + Entailment Coverable-Liability & Rule 5.3(n)."""
         books_by_id: dict[str, OrderBookLadder] = {
@@ -635,6 +637,7 @@ class UniversalBothSidesController:
                 continuation_value_bounds=cont_bnds,
                 successor_residual_bounds=succ_bnds,
                 max_standalone_drawdown_usd=max_standalone_drawdown_usd,
+                quote_exploration=quote_exploration,
             )
             if plan is None:
                 continue
@@ -642,6 +645,11 @@ class UniversalBothSidesController:
             pol = plan.policy
             if pol is None:
                 continue
+            if public_continuation_proxy_by_rfq is not None and r.rfq_id in public_continuation_proxy_by_rfq:
+                pol = replace(pol, diagnostics={**pol.diagnostics,
+                    "public_continuation_proxy_unit": public_continuation_proxy_by_rfq[r.rfq_id]})
+                plan = replace(plan, policy=pol)
+                plans[-1] = plan
 
             ask_floor_diag = float(pol.diagnostics.get("ask_side_floor_usd", 0.0))
             inc_surplus_diag = float(pol.diagnostics.get("incremental_sequence_surplus_usd", ask_floor_diag))
@@ -1210,20 +1218,10 @@ class UniversalBothSidesController:
         capital_shadow_price_lambda: float = 0.0,
         empirical_fill_tilt_by_market: Mapping[str, AnytimeFillTiltLearner] | None = None,
         public_rfq_trade_cover_value_by_market: Mapping[str, float | PublicCoverDemandEvidence] | None = None,
-        min_empirical_samples: int = 10,
         max_orthogonal_quotes: int = 25,
+        quote_exploration: QuoteExploration | None = None,
     ) -> list[BothSidesDecision]:
-        """Close the flat-account 100x loop lawfully via Marshall-Olkin orthogonal 0%-maker quotes.
-
-        Strictly ZERO invented constants (`0.25s`/`75%`) and ZERO Rule 5.3(n)(vii) reaction to any
-        active RFQ! Quotes ONLY when backed by:
-        (A) Pillar 5 `AnytimeFillTiltLearner` with `sample_count >= min_empirical_samples` AND
-            Ville-certified Reverse-KL robust log-growth `L_{eps_t} > 0`, OR
-        (B) Aggregate public `/v1/rfqs/trades` historical cover value strictly above our 0%-maker
-            resting bid + combo maker fee (acquiring cheap, high-demand cover inventory lawfully
-            in advance so future RFQs are immediately quotable!).
-        Enforces Marshall-Olkin orthogonality: at most ONE resting quote per `event_id`!
-        """
+        """Find informative cover-acquisition probes under an explicitly funded cold-start prior."""
         out: list[BothSidesDecision] = []
         used_events: set[tuple[VenueKind, str]] = set()
         tilt_map = empirical_fill_tilt_by_market or {}
@@ -1264,225 +1262,89 @@ class UniversalBothSidesController:
             mid_k = v.market_id if isinstance(v, PublicCoverDemandEvidence) and v.market_id else k.split("::", 1)[0]
             pub_by_market.setdefault(mid_k, []).append(v)
 
-        for m in candidates:
-            if len(out) >= max_orthogonal_quotes:
-                break
-            if not m.executable or m.best_bid is None or m.best_ask is None or m.spread is None:
+        for market in candidates:
+            bid, ask = market.best_bid, market.best_ask
+            if not market.executable or bid is None or ask is None or not (0 < bid < ask < 1):
                 continue
-            if (m.venue, m.event_id) in used_events:
-                continue  # Marshall-Olkin orthogonal cluster invariant (<= 1 per event!)
-
-            bid_px = m.best_bid
-            ask_px = m.best_ask
-            sp = float(m.spread)
-            if sp < 0.01 or not (Fraction(1, 100) <= bid_px < ask_px <= Fraction(99, 100)):
-                continue
-
-            learner = tilt_map.get(m.market_id)
-            pub_cands = pub_by_market.get(m.market_id, ())
-
-            scen_pnls: tuple[float, ...] | None = None
-            ref_law: tuple[float, ...] | None = None
-            kl_rad = 0.0
-            trigger_source = ""
-            cal_kind = CalibrationKind.UNCALIBRATED_PRIOR
-            quote_side = "buy_yes"
-            quote_limit_px = bid_px
-            unit_bp_px = bid_px
-
-            # Trigger A: Empirically calibrated positive Ville-certified fill-tilt (AnytimeFillTiltLearner!)
-            if learner is not None and learner.sample_count >= min_empirical_samples:
-                q_raw = max_quote_notional_usd / max(0.05, float(bid_px))
-                q_frac = _floor_to_step(q_raw, m.min_trade_qty)
-                if q_frac <= 0:
-                    continue
-                q_flt = float(q_frac)
-                bp_req = q_frac * bid_px  # 0% maker fee!
-                cert = learner.certificate()
-                scen_pnls = (q_flt * (0.5 * sp), -q_flt * sp)
-                ref_law = cert.empirical_dist
-                kl_rad = cert.kl_ball_radius
-                cal_kind = CalibrationKind.EMPIRICAL_CALIBRATED
-                trigger_source = f"anytime_fill_tilt_n={cert.sample_count}"
-            # Trigger B: Signed public `/v1/rfqs/trades` & Pillar 9 Theorem 9.1 multi-wave state-price
-            # demand (`∑ μ*(ω) P(ω) > (1 + λ*) c_maker`) strictly above 0%-maker cost!
-            elif pub_cands and m.venue is VenueKind.PMUS:
-                lam_cap = max(0.0, float(capital_shadow_price_lambda))
-                best_choice = None
-                for pub_cover_val in pub_cands:
-                    if isinstance(pub_cover_val, PublicCoverDemandEvidence):
-                        cv = pub_cover_val.vwap_combo_price
-                        n_prints = pub_cover_val.observed_print_count
-                        emp_p = pub_cover_val.empirical_hit_rate
-                        req_side = pub_cover_val.side
-                        mw_val = float(pub_cover_val.multiwave_state_price_value_usd)
-                        mw_claims = int(pub_cover_val.multiwave_packed_claim_count)
-                        mw_aligned = int(pub_cover_val.multiwave_aligned_pack_count)
-                        mw_hit = pub_cover_val.multiwave_calibrated_hit_rate
-                    else:
-                        cv = float(pub_cover_val)
-                        n_prints = 1
-                        emp_p = None
-                        req_side = "SIDE_BUY"
-                        mw_val = 0.0
-                        mw_claims = 0
-                        mw_aligned = 0
-                        mw_hit = None
-
-                    if req_side == "SIDE_SELL":
-                        # To cover a SIDE_SELL (NO) leg, rest passive 0%-maker `sell_yes` at `best_ask` (cost = 1 - ask)!
-                        q_side = "sell_yes"
-                        lim_px = ask_px
-                        cov_cost = Fraction(1) - ask_px
-                    else:
-                        q_side = "buy_yes"
-                        lim_px = bid_px
-                        cov_cost = bid_px
-
-                    c_fee = float(self.pmus_fees.maker_fee(Fraction(min(0.99, max(0.01, cv))).limit_denominator(10_000), Fraction(1), is_combo=True))
-                    single_edge = cv - float(cov_cost) - c_fee
-                    # Theorem 9.1 multi-wave state-price reduced margin: `∑ μ* P - (1 + λ*) c_maker`
-                    mw_edge = (mw_val - (1.0 + lam_cap) * float(cov_cost)) if mw_claims >= 2 else -1.0
-
-                    # Candidate 1: single-sale cover clearing
-                    if single_edge > 0.005:
-                        is_cal = n_prints >= min_empirical_samples and emp_p is not None and 0.01 < emp_p < 0.99
-                        rank_score = (1 if is_cal else 0, single_edge)
-                        if best_choice is None or rank_score > best_choice[0]:
-                            best_choice = (
-                                rank_score,
-                                cv,
-                                n_prints,
-                                emp_p,
-                                q_side,
-                                lim_px,
-                                cov_cost,
-                                single_edge,
-                                req_side,
-                                "single_cover",
-                                mw_claims,
-                            )
-                    # Candidate 2: Pillar 9 multi-wave state-price packing (`AB + A(1-B)`, 3-cycles, k >= 2 overlaps!)
-                    if mw_claims >= 2 and mw_edge > 0.005:
-                        eff_n = mw_aligned if mw_aligned > 0 else n_prints
-                        eff_p = mw_hit if mw_hit is not None else emp_p
-                        is_cal_mw = eff_n >= min_empirical_samples and eff_p is not None and 0.01 < eff_p < 0.99
-                        rank_score = (1 if is_cal_mw else 0, mw_edge)
-                        if best_choice is None or rank_score > best_choice[0]:
-                            best_choice = (
-                                rank_score,
-                                mw_val,
-                                eff_n,
-                                eff_p,
-                                q_side,
-                                lim_px,
-                                cov_cost,
-                                mw_edge,
-                                req_side,
-                                f"pillar9_multiwave_k={mw_claims}",
-                                mw_claims,
-                            )
-
-                if best_choice is None:
-                    continue
-                _, cv, n_prints, emp_p, quote_side, quote_limit_px, unit_bp_px, net_cover_edge, req_side, mode_tag, mw_claims_sel = best_choice
-                q_raw = max_quote_notional_usd / max(0.05, float(unit_bp_px))
-                q_frac = _floor_to_step(q_raw, m.min_trade_qty)
-                if q_frac <= 0:
-                    continue
-                q_flt = float(q_frac)
-                bp_req = q_frac * unit_bp_px  # 0% maker fee!
-                scen_pnls = (q_flt * net_cover_edge, -q_flt * (0.5 * sp))
-                if n_prints >= min_empirical_samples and emp_p is not None and 0.01 < emp_p < 0.99:
-                    ref_law = (emp_p, 1.0 - emp_p)
-                    kl_rad = math.log(2.0 / 0.05) / (2.0 * float(n_prints))
-                    cal_kind = CalibrationKind.EMPIRICAL_CALIBRATED
-                    trigger_source = f"public_rfq_trade_calibrated_{mode_tag}_{req_side}_n={n_prints}_p={emp_p:.3f}_val={cv:.4f}"
-                else:
-                    ref_law = (0.5, 0.5)
-                    kl_rad = 0.0
-                    cal_kind = CalibrationKind.UNCALIBRATED_PRIOR
-                    trigger_source = f"public_rfq_trade_uncalibrated_{mode_tag}_{req_side}_n={n_prints}_val={cv:.4f}"
+            public = pub_by_market.get(market.market_id, ()) if market.venue is VenueKind.PMUS else ()
+            markouts = tilt_map.get(market.market_id)
+            signed_demand = []
+            for evidence in public:
+                price = evidence.vwap_combo_price if isinstance(evidence, PublicCoverDemandEvidence) else float(evidence)
+                short = isinstance(evidence, PublicCoverDemandEvidence) and evidence.side == "SIDE_SELL"
+                limit, side = (ask, "sell_yes") if short else (bid, "buy_yes")
+                unit_cost = 1 - limit if short else limit
+                fee = self.pmus_fees.maker_fee(Fraction(str(price)), is_combo=True)
+                margin = price - float(unit_cost + fee)
+                if isinstance(evidence, PublicCoverDemandEvidence) and evidence.multiwave_packed_claim_count >= 2:
+                    margin = max(margin, evidence.multiwave_state_price_value_usd
+                                 - (1 + capital_shadow_price_lambda) * float(unit_cost))
+                if margin > 0:
+                    signed_demand.append((margin, side, limit, unit_cost, evidence))
+            if signed_demand:
+                margin, side, limit, unit_cost, evidence = max(signed_demand, key=lambda row: row[0])
+            elif markouts is not None and markouts.sample_count:
+                margin, side, limit, unit_cost, evidence = 0.0, "buy_yes", bid, bid, None
             else:
                 continue
 
-            if scen_pnls is None or ref_law is None:
+            venue_fees = self.pmus_fees if market.venue is VenueKind.PMUS else self.kalshi_fees
+            unit_fee = venue_fees.maker_fee(limit)
+            event = (market.venue, market.event_id)
+            exploration = quote_exploration if len(used_events) < max_orthogonal_quotes and event not in used_events else None
+            cap = Fraction(str(max_quote_notional_usd))
+            if exploration is not None:
+                cap = min(cap, exploration.loss_limit_usd)
+            quantity = _floor_to_step(cap / (unit_cost + unit_fee), market.min_trade_qty)
+            if quantity <= 0:
                 continue
-
+            loss = quantity * (unit_cost + unit_fee)
+            scenarios = (0.0, -float(loss), float(quantity - loss))
             leg = ConcreteOrderLeg(
-                venue=m.venue,
-                instrument_id=m.market_id,
-                side=quote_side,
-                quantity=q_frac,
-                limit_price=quote_limit_px,
-                post_only=True,
-                is_combo=False,
-                upfront_fee_usd=Fraction(0),
-                net_fee_usd=Fraction(0),
-                buying_power_usd=bp_req,
-                min_trade_qty=m.min_trade_qty,
+                venue=market.venue, instrument_id=market.market_id, side=side, quantity=quantity,
+                limit_price=limit, post_only=True, upfront_fee_usd=quantity * unit_fee,
+                net_fee_usd=quantity * unit_fee, buying_power_usd=loss, min_trade_qty=market.min_trade_qty,
             )
+            diagnostics = {
+                "orthogonal_event_id": market.event_id,
+                "public_proxy_margin_unit": margin,
+                "public_print_count": evidence.observed_print_count if isinstance(evidence, PublicCoverDemandEvidence) else int(evidence is not None),
+                "public_print_alignment_rate": evidence.public_print_alignment_rate if isinstance(evidence, PublicCoverDemandEvidence) else None,
+                "own_conditional_markout_count": markouts.sample_count if markouts else 0,
+                "own_interaction_sample_count": 0,
+            }
             pol = FundedPolicy.from_scenario_payoffs(
-                policy_id=f"shared_bp:{m.venue.value}:{m.market_id}",
-                strategy_family="shared_bp_orthogonal_maker",
-                category=m.category,
-                calibration_kind=cal_kind,
-                existing_lots=(),
-                order_legs=(leg,),
-                partial_fill_plan=PartialFillContingency(
-                    mode="single_leg_atomic",
-                    max_unhedged_loss_usd=round(float(bp_req), 4),
-                    description="0%-maker post_only resting quote; if filled, immediately enters Lot-State Continuation & Covered-RFQ pool.",
-                ),
-                scenario_net_pnls_usd=scen_pnls,
-                reference_law=ref_law,
-                initial_wealth_usd=initial_wealth_usd,
-                kl_radius=kl_rad,
-                block_reason=("insufficient_empirical_prints_for_live_cover_acquisition" if cal_kind is CalibrationKind.UNCALIBRATED_PRIOR else None),
-                diagnostics={"trigger_source": trigger_source, "orthogonal_event_id": m.event_id},
+                policy_id=f"shared_bp:{market.venue.value}:{market.market_id}",
+                strategy_family="shared_bp_orthogonal_maker", category=market.category,
+                calibration_kind=CalibrationKind.UNCALIBRATED_PRIOR, existing_lots=(), order_legs=(leg,),
+                partial_fill_plan=PartialFillContingency("single_leg_atomic", float(loss), "Hold a filled probe within its full settlement downside."),
+                scenario_net_pnls_usd=scenarios, reference_law=None, initial_wealth_usd=initial_wealth_usd,
+                kl_radius=0.0, diagnostics=diagnostics, quote_exploration=exploration,
             )
-            if cal_kind is CalibrationKind.EMPIRICAL_CALIBRATED and (not pol.executable_ready or pol.robust_log_growth <= 0.0):
-                continue
-
-            used_events.add((m.venue, m.event_id))
+            quote = exploration is not None and pol.executable_ready
+            if quote:
+                used_events.add(event)
             tag = ProvenanceTag(
-                obs_deps=obs_deps,
-                rule_deps=m.rule_doc_deps,
-                hyp_deps=frozenset({f"hyp:shared_bp:{m.market_id}:{trigger_source}"}),
+                obs_deps=obs_deps, rule_deps=market.rule_doc_deps,
+                hyp_deps=frozenset({f"hyp:shared_bp:{market.venue.value}:{market.market_id}:{side}"}),
                 strata_version="stage2_pillar7_shared_bp_v2",
             )
-            out.append(
-                BothSidesDecision(
-                    decision_id=pol.policy_id,
-                    action_kind=(
-                        DecisionActionKind.PASSIVE_SHARED_BP_QUOTE
-                        if cal_kind is CalibrationKind.EMPIRICAL_CALIBRATED
-                        else DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL
-                    ),
-                    strategy_family=pol.strategy_family,
-                    category=m.category,
-                    venues=(m.venue,),
-                    calibration_kind=pol.calibration_kind,
-                    funded_policy=pol,
-                    legs=_legs_from_policy(pol),
-                    certified_gross_surplus_usd=round(pol.expected_pnl_usd, 6),
-                    certified_net_surplus_upfront_usd=round(pol.expected_pnl_usd, 6),
-                    certified_net_surplus_after_rebate_usd=round(pol.expected_pnl_usd, 6),
-                    reverse_kl_optimal_fraction=round(pol.incremental_buying_power_usd / max(1e-9, initial_wealth_usd), 6),
-                    reverse_kl_robust_log_growth=pol.robust_log_growth,
-                    upper_bound_surplus_usd=round(max(scen_pnls), 6),
-                    remaining_improvement_gap_usd=round(max(0.0, max(scen_pnls) - pol.expected_pnl_usd), 6),
-                    funded_voi_nats=0.0,
-                    funded_voi_mi_nats=0.0,
-                    recommended_signal_query=(
-                        None
-                        if cal_kind is CalibrationKind.EMPIRICAL_CALIBRATED
-                        else f"calibrate_public_rfq_demand:{m.market_id}"
-                    ),
-                    provenance_tag=tag,
-                    diagnostics=pol.diagnostics,
-                )
-            )
+            out.append(BothSidesDecision(
+                decision_id=pol.policy_id,
+                action_kind=DecisionActionKind.PASSIVE_SHARED_BP_QUOTE if quote else DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL,
+                strategy_family=pol.strategy_family, category=market.category, venues=(market.venue,),
+                calibration_kind=pol.calibration_kind, funded_policy=pol, legs=_legs_from_policy(pol),
+                certified_gross_surplus_usd=pol.settlement_floor_usd,
+                certified_net_surplus_upfront_usd=pol.settlement_floor_usd,
+                certified_net_surplus_after_rebate_usd=pol.settlement_floor_usd,
+                reverse_kl_optimal_fraction=round(pol.incremental_buying_power_usd / max(1e-9, initial_wealth_usd), 6),
+                reverse_kl_robust_log_growth=pol.robust_log_growth,
+                upper_bound_surplus_usd=max(scenarios),
+                remaining_improvement_gap_usd=max(scenarios) - min(scenarios),
+                funded_voi_nats=0.0, funded_voi_mi_nats=0.0,
+                recommended_signal_query=None if quote else f"own_quote_interactions:{market.venue.value}:{market.market_id}:{side}",
+                provenance_tag=tag, diagnostics=pol.diagnostics,
+            ))
         return out
 
     def _unbound_payout_queries(
@@ -1587,8 +1449,10 @@ class UniversalBothSidesController:
         public_rfq_trade_cover_value_by_market: Mapping[str, float | PublicCoverDemandEvidence] | None = None,
         continuation_value_by_rfq: Mapping[str, float] | None = None,
         continuation_bounds_by_rfq: Mapping[str, tuple[float, float]] | None = None,
+        public_continuation_proxy_by_rfq: Mapping[str, tuple[float, float]] | None = None,
         successor_residual_bounds_by_rfq: Mapping[str, tuple[float, float]] | None = None,
         max_standalone_drawdown_usd: float | None = None,
+        quote_exploration: QuoteExploration | None = None,
         extra_licensed_edges: Sequence[EntailmentEdge] = (),
         extra_cardinality_bounds: Sequence[CardinalityBound] = (),
         max_entailment_shortfall_delta: float = 0.0,
@@ -1662,8 +1526,10 @@ class UniversalBothSidesController:
             max_entailment_shortfall_delta=max_entailment_shortfall_delta,
             continuation_value_by_rfq=continuation_value_by_rfq,
             continuation_bounds_by_rfq=continuation_bounds_by_rfq,
+            public_continuation_proxy_by_rfq=public_continuation_proxy_by_rfq,
             successor_residual_bounds_by_rfq=successor_residual_bounds_by_rfq,
             max_standalone_drawdown_usd=max_standalone_drawdown_usd,
+            quote_exploration=quote_exploration,
         )
         decisions.extend(rfq_decs)
 
@@ -1683,6 +1549,7 @@ class UniversalBothSidesController:
             capital_shadow_price_lambda=capital_shadow_price_lambda,
             empirical_fill_tilt_by_market=empirical_fill_tilt_by_market,
             public_rfq_trade_cover_value_by_market=public_rfq_trade_cover_value_by_market,
+            quote_exploration=quote_exploration,
         )
         decisions.extend(shared_bp_decs)
 
@@ -1737,6 +1604,8 @@ class UniversalBothSidesController:
         for d in decisions:
             if d.funded_policy is None or not d.funded_policy.executable_ready:
                 continue
+            if d.funded_policy.quote_exploration is not None:
+                continue
             if d.action_kind in (
                 DecisionActionKind.ACT_STRUCTURAL_ARB,
                 DecisionActionKind.ACT_FUNDED_STATISTICAL,
@@ -1788,6 +1657,7 @@ class UniversalBothSidesController:
             for pl in rfq_plans
             if pl.policy is not None
             and pl.policy.executable_ready
+            and pl.policy.quote_exploration is None
             and max(
                 float(pl.policy.diagnostics.get("ask_side_floor_usd", 0.0)),
                 float(pl.policy.diagnostics.get("incremental_sequence_surplus_usd", 0.0)),
@@ -2136,7 +2006,7 @@ class UniversalBothSidesController:
                     continue
                 if q_str.startswith("fetch_full_l2_depth:"):
                     est_h = 0.05
-                elif q_str.startswith(("tighten_residual_continuation_range:", "calibrate_public_rfq_demand:")):
+                elif q_str.startswith(("tighten_residual_continuation_range:", "own_quote_interactions:")):
                     est_h = 0.5
                 else:
                     est_h = 1.0
@@ -2241,8 +2111,10 @@ class UniversalBothSidesController:
                     public_rfq_trade_cover_value_by_market=public_rfq_trade_cover_value_by_market,
                     continuation_value_by_rfq=continuation_value_by_rfq,
                     continuation_bounds_by_rfq=continuation_bounds_by_rfq,
+                    public_continuation_proxy_by_rfq=public_continuation_proxy_by_rfq,
                     successor_residual_bounds_by_rfq=successor_residual_bounds_by_rfq,
                     max_standalone_drawdown_usd=max_standalone_drawdown_usd,
+                    quote_exploration=quote_exploration,
                     extra_licensed_edges=extra_licensed_edges,
                     extra_cardinality_bounds=extra_cardinality_bounds,
                     max_entailment_shortfall_delta=max_entailment_shortfall_delta,

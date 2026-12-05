@@ -370,6 +370,7 @@ class UniversalMarketIngestor:
         settlement_bounds: Mapping[str, SettlementBound] | None = None,
         public_trades_since_ms: int | None = None,
         use_rfq_stream: bool = True,
+        execution_ledger_path: Path | None = None,
     ) -> None:
         self.creds = load_credentials() if creds is None else creds
         self.settlement_bounds: dict[str, SettlementBound] = dict(settlement_bounds or {})
@@ -377,6 +378,7 @@ class UniversalMarketIngestor:
         self._previous_trade_end_ms: int | None = None
         self._trade_coverage: dict[str, Any] = {}
         self.use_rfq_stream = bool(use_rfq_stream)
+        self.execution_ledger_path = execution_ledger_path
         self._rfq_stream: PMUSPrivateRFQStream | None = None
         self.pmus_fees = pmus_fee_schedule
         self.kalshi_fees = kalshi_fee_schedule
@@ -450,7 +452,7 @@ class UniversalMarketIngestor:
         if not self.use_rfq_stream or not self._owns_client or self.creds.pmus is None:
             return None
         if self._rfq_stream is None:
-            self._rfq_stream = PMUSPrivateRFQStream(signer=self.creds.pmus)
+            self._rfq_stream = PMUSPrivateRFQStream(signer=self.creds.pmus, execution_ledger_path=self.execution_ledger_path)
             self._rfq_stream.start()
             self._rfq_stream.wait_ready(timeout=wait_ready_timeout)
         elif not self._rfq_stream.is_running:

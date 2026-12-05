@@ -90,16 +90,17 @@ def build_dashboard_payload(
     }
 
 
-def execute_emergency_cancel_all() -> dict[str, Any]:
+def execute_emergency_cancel_all(authorization_id: str, data_dir: Path) -> dict[str, Any]:
     """Cancel all open resting orders across PMUS and Kalshi via UniversalExecutionEngine."""
     creds = load_credentials(execution_mode=ExecutionMode.LIVE_ARMED)
     engine = UniversalExecutionEngine(
         creds=creds,
         execution_mode=ExecutionMode.LIVE_ARMED,
         arm_token=LIVE_ARM_TOKEN,
+        ledger_path=data_dir / "execution_ledger.sqlite",
     )
     try:
-        return engine.cancel_all_open_orders(dry_run=False)
+        return engine.cancel_all_open_orders(dry_run=False, authorization_id=authorization_id)
     finally:
         engine.close()
 
@@ -233,7 +234,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <span id="pill-mode" class="pill paper"><span id="dot-health" class="dot stale"></span><span id="txt-mode">PAPER ONLY</span></span>
       <span id="pill-cycle" class="pill blue">CYCLE #0</span>
       <span id="pill-sync" class="pill">WAITING</span>
-      <button class="btn-kill" onclick="emergencyCancelAll()">EMERGENCY CANCEL-ALL</button>
+      <button hidden id="resume-cancel" onclick="emergencyCancelAll(true)">Resume last cancellation</button>
+      <button class="btn-kill" onclick="emergencyCancelAll(false)">EMERGENCY CANCEL-ALL</button>
     </div>
   </div>
 
@@ -247,7 +249,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <div class="card-title"><span>100× Target</span><span id="kpi-100x-pct" class="badge b-pillar">0.00%</span></div>
       <div id="kpi-100x-val" class="kpi-val">$0.00</div>
       <div class="bar-track"><div id="bar-100x" class="bar-fill" style="width:0%;background:linear-gradient(90deg,#10b981,#38bdf8,#a855f7)"></div></div>
-      <div class="kpi-sub"><span id="kpi-rem" class="muted">$0.00 left</span><span id="kpi-drift" class="pos">Drift $0.00</span></div>
+      <div class="kpi-sub"><span id="kpi-rem" class="muted">$0.00 left</span><span id="kpi-drift" class="muted">Drift unresolved</span></div>
     </div>
     <div class="card">
       <div class="card-title"><span>Reserve Floor (25%)</span><span id="kpi-ks" class="badge b-ok">SAFE</span></div>
@@ -263,7 +265,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <div class="card">
       <div class="card-title"><span>Rule 5.3(n) Guard</span><span id="kpi-53n-viol" class="badge b-ok">0 blocked</span></div>
       <div id="kpi-53n-active" class="kpi-val">0 active</div>
-      <div class="kpi-sub"><span id="kpi-rebates" class="muted">Rebates $0.00 (hist $0.00)</span></div>
+      <div class="kpi-sub"><span id="kpi-rebates" class="muted">Rebates unresolved</span></div>
     </div>
   </div>
 
@@ -317,6 +319,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmtUsd = n => '$' + Number(n || 0).toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 4});
+const fmtCashSupport = (value, ranges) => value != null ? fmtUsd(value)
+  : ranges?.length ? ranges.map(([low, high]) => low === high ? fmtUsd(low) : `${fmtUsd(low)} to ${fmtUsd(high)}`).join(' or ')
+  : 'unresolved';
 
 function showToast(msg) {
   const t = $('toast');
@@ -381,7 +386,7 @@ function renderDashboard(payload) {
   const prog100 = target100 > 0 ? Math.max(0, Math.min(100, (cur / target100) * 100)) : 0;
   const floor = Number(u.hard_reserve_floor_usd || base * 0.25);
   const headroom = cur - floor;
-  const drift = Number(rec.unattributed_cash_drift_usd || 0);
+  const drift = rec.unattributed_cash_drift_usd;
 
   $('kpi-equity').textContent = fmtUsd(cur);
   $('kpi-mult').textContent = `${mult.toFixed(3)}×`;
@@ -393,8 +398,8 @@ function renderDashboard(payload) {
   $('kpi-100x-pct').textContent = `${prog100.toFixed(2)}%`;
   $('bar-100x').style.width = `${Math.max(prog100, cur > 0 ? 1 : 0).toFixed(2)}%`;
   $('kpi-rem').textContent = `${fmtUsd(Math.max(0, target100 - cur))} left`;
-  $('kpi-drift').className = Math.abs(drift) < 0.01 ? 'pos' : 'neg';
-  $('kpi-drift').textContent = `Drift ${drift >= 0 ? '+' : ''}${fmtUsd(drift)}`;
+  $('kpi-drift').className = drift == null ? 'muted' : Math.abs(drift) < 0.01 ? 'pos' : 'neg';
+  $('kpi-drift').textContent = `Drift ${fmtCashSupport(drift, rec.unattributed_cash_drift_ranges_usd)}`;
 
   $('kpi-floor').textContent = fmtUsd(floor);
   $('kpi-headroom').className = headroom > 20 ? 'pos' : 'neg';
@@ -413,7 +418,9 @@ function renderDashboard(payload) {
   $('kpi-53n-active').textContent = `${u.active_rfq_quotes_count || 0} active`;
   $('kpi-53n-viol').className = 'badge ' + (blocked > 0 ? 'b-warn' : 'b-ok');
   $('kpi-53n-viol').textContent = `${blocked} blocked`;
-  $('kpi-rebates').textContent = `Rebates ${fmtUsd(sb.rebates_credited_usd || 0)} (hist ${fmtUsd(sb.historical_baseline_rebates_usd || 0)})`;
+  const rebate = fmtCashSupport(sb.rebates_credited_usd, sb.rebate_credit_ranges_usd);
+  const historical = sb.historical_baseline_rebates_usd == null ? 'unresolved' : fmtUsd(sb.historical_baseline_rebates_usd);
+  $('kpi-rebates').textContent = `Rebates ${rebate} (opening ${historical})`;
 
   // Venues + Scoreboard + Shadow Report
   $('v-pmus-bp').textContent = fmtUsd(freeBp.pmus || 0);
@@ -488,22 +495,39 @@ async function poll() {
   }
 }
 
-async function emergencyCancelAll() {
-  if (!confirm('EMERGENCY CANCEL-ALL: Cancel every open resting order across Polymarket US and Kalshi?')) return;
+async function emergencyCancelAll(resume) {
+  const prompt = resume ? 'Resume the previously authorized cancellation?' :
+    'Authorize a new cancellation of the open orders found on Polymarket US and Kalshi?';
+  if (!confirm(prompt)) return;
+  const key = resume ? sessionStorage.getItem('cancel-decision') : crypto.randomUUID();
+  if (!key) return;
+  sessionStorage.setItem('cancel-decision', key);
+  $('resume-cancel').hidden = false;
   try {
     const r = await fetch('/api/cancel-all', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({confirm: 'CANCEL_ALL'}),
+      body: JSON.stringify({confirm: 'CANCEL_ALL', authorization_id: key}),
     });
     const d = await r.json();
-    showToast('Cancel-All result: ' + JSON.stringify(d));
+    if (!r.ok) throw new Error(d.error || 'HTTP ' + r.status);
+    const venues = [d.pmus, d.kalshi].filter(v => v && v !== 'skipped');
+    const orders = venues.flatMap(v => v.orders || []);
+    const errors = venues.filter(v => v.selection_error).map(v => v.selection_error);
+    const open = orders.filter(o => !o.order_reconciled).length;
+    if (!open && sessionStorage.getItem('cancel-decision') === key) {
+      sessionStorage.removeItem('cancel-decision');
+      $('resume-cancel').hidden = true;
+    }
+    showToast(orders.length + ' orders selected, ' + open + ' awaiting reconciliation.' +
+      (errors.length ? ' Selection incomplete. A new cancellation can select additional orders. ' + errors.join(' ') : ''));
     poll();
   } catch (e) {
     showToast('Cancel-All failed: ' + e.message);
   }
 }
 
+$('resume-cancel').hidden = !sessionStorage.getItem('cancel-decision');
 poll();
 setInterval(poll, 2000);
 </script>
@@ -553,15 +577,19 @@ def make_handler_class(*, reports_dir: Path, data_dir: Path) -> type[BaseHTTPReq
                 body = json.loads(raw.decode("utf-8"))
             except Exception:
                 body = {}
-            if body.get("confirm") != "CANCEL_ALL":
+            if not isinstance(body, dict) or body.get("confirm") != "CANCEL_ALL":
                 self._send_bytes(
                     json.dumps({"ok": False, "error": "confirmation_required"}).encode("utf-8"),
                     "application/json",
                     status=HTTPStatus.BAD_REQUEST,
                 )
                 return
+            key = body.get("authorization_id")
+            if not isinstance(key, str) or not key.strip():
+                self._send_bytes(b'{"error":"authorization_id_required"}', "application/json", status=HTTPStatus.BAD_REQUEST)
+                return
             try:
-                res = execute_emergency_cancel_all()
+                res = execute_emergency_cancel_all(key, data_dir)
                 self._send_bytes(json.dumps({"ok": True, **res}).encode("utf-8"), "application/json")
             except Exception as exc:
                 self._send_bytes(

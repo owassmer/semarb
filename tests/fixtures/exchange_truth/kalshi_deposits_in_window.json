@@ -1,0 +1,14 @@
+{
+ "deposits": [
+  {
+   "amount_cents": 500,
+   "created_ts": 1796326643,
+   "fee_cents": 0,
+   "finalized_ts": 1796326643,
+   "id": "264f26ff-4520-48fe-9aed-5739b45768d6",
+   "status": "applied",
+   "type": "crypto"
+  }
+ ],
+ "first_fill_ts": 1796292990
+}

@@ -1,0 +1,59 @@
+{
+ "order": {
+  "action": "ORDER_ACTION_SELL",
+  "avgPx": {
+   "currency": "USD",
+   "value": "0.8500"
+  },
+  "cashOrderQty": {
+   "currency": "USD",
+   "value": "0.0000"
+  },
+  "commissionNotionalTotalCollected": {
+   "currency": "USD",
+   "value": "0.0300"
+  },
+  "commissionsBasisPoints": "0",
+  "createTime": "2026-12-04T08:52:49.354394236Z",
+  "cumQuantity": 3,
+  "estimatedAmount": {
+   "currency": "USD",
+   "value": "2.52"
+  },
+  "estimatedCommission": {
+   "currency": "USD",
+   "value": "0"
+  },
+  "goodTillTime": null,
+  "id": "E44C1GJG15P5",
+  "insertTime": "2026-12-04T08:52:49.355427908Z",
+  "intent": "ORDER_INTENT_SELL_LONG",
+  "lastTransactTime": "2026-12-04T08:52:49.355427908Z",
+  "leavesQuantity": 0,
+  "makerCommissionsBasisPoints": "0",
+  "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
+  "marketMetadata": {
+   "eventId": "319157",
+   "eventSlug": "epl-cfc-liv-2026-12-05",
+   "icon": "",
+   "outcome": "Over",
+   "slug": "tsc-epl-cfc-liv-2026-12-05-1pt5",
+   "title": "Chelsea FC vs. Liverpool FC"
+  },
+  "marketSlug": "tsc-epl-cfc-liv-2026-12-05-1pt5",
+  "outcomeSide": "OUTCOME_SIDE_YES",
+  "price": {
+   "currency": "USD",
+   "value": "0.84"
+  },
+  "principal": {
+   "currency": "USD",
+   "value": "2.52"
+  },
+  "quantity": 3,
+  "side": "ORDER_SIDE_SELL",
+  "state": "ORDER_STATE_FILLED",
+  "tif": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
+  "type": "ORDER_TYPE_LIMIT"
+ }
+}

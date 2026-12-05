@@ -252,8 +252,9 @@ def test_theorem_9_4_optimal_rfq_markup_and_internalization_threshold() -> None:
 def test_passive_maker_lifecycle_auto_cancel_cascade_and_controller_multiwave_trigger() -> None:
     """Tests canonical `RestingPassiveOrder` fill -> `InventoryLot` + PMUS shared-BP auto-cancel cascade
     + exact full-denominator conservation + Pillar 9 Trigger B multi-wave controller trigger."""
-    # 1) Controller Trigger B must accept a multi-wave parent (`state_price_val=0.82 > 0.65`)
-    #    even when single-combo VWAP (`0.40 < 0.65`) would have been rejected by old Trigger B!
+    from semarb.growth.coverable_policy import QuoteExploration
+
+    # The multi-wave evidence raises the value of investigating this parent.
     m_a = UniversalMarket(
         venue=VenueKind.PMUS,
         market_id="pm_parent_A",
@@ -277,7 +278,7 @@ def test_passive_maker_lifecycle_auto_cancel_cascade_and_controller_multiwave_tr
         vwap_combo_price=0.40,  # Strictly below 0.65 -> old single-combo Trigger B dropped this!
         observed_print_count=12,
         observed_total_qty=120.0,
-        empirical_hit_rate=0.01,
+        public_print_alignment_rate=0.01,
         side="SIDE_BUY",
         best_bid=Fraction(65, 100),
         best_ask=Fraction(68, 100),
@@ -286,7 +287,7 @@ def test_passive_maker_lifecycle_auto_cancel_cascade_and_controller_multiwave_tr
         multiwave_state_price_value_usd=0.82,
         multiwave_packed_claim_count=3,
         multiwave_aligned_pack_count=15,
-        multiwave_calibrated_hit_rate=0.80,
+        multiwave_print_alignment_rate=0.80,
     )
     ctrl = UniversalBothSidesController()
     summary = ctrl.run_cycle(
@@ -295,20 +296,23 @@ def test_passive_maker_lifecycle_auto_cancel_cascade_and_controller_multiwave_tr
         kalshi_budget_usd=0.0,
         public_rfq_trade_cover_value_by_market={"pm_parent_A::SIDE_BUY": ev_mw},
     )
-    passive_decs = [d for d in summary.decisions if d.action_kind is DecisionActionKind.PASSIVE_SHARED_BP_QUOTE]
+    passive_decs = [d for d in summary.decisions if d.decision_id == "shared_bp:pmus:pm_parent_A"]
     assert len(passive_decs) == 1
     assert passive_decs[0].funded_policy is not None
-    assert "pillar9_multiwave_k=3" in passive_decs[0].funded_policy.diagnostics["trigger_source"]
+    assert passive_decs[0].action_kind is DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL
+    assert passive_decs[0].diagnostics["public_proxy_margin_unit"] == pytest.approx(0.17)
 
     # 2) Execute TWO shared-BP resting orders ($60 on A, $60 on B) on a $100 PMUS bankroll -> BOTH rest ($0 free BP deducted)!
     #    When A fills ($60 debited -> $40 free BP left), PMUS shared-BP auto-cancel cascade MUST cancel B ($60 > $40)
     #    and preserve exact conservation `free_bp + locked_bp == 100.00`!
+    probe = QuoteExploration(Fraction(60), Fraction(1))
     eng = UniversalExecutionEngine(
         execution_mode=ExecutionMode.PAPER_ONLY,
         starting_pmus_cash_usd=100.0,
         starting_kalshi_cash_usd=0.0,
         reserve_floor_fraction=Fraction(0),
         max_single_trade_fraction=Fraction(1),
+        quote_exploration=probe,
     )
     for mid in ("pm_parent_A", "pm_parent_B"):
         leg = ConcreteOrderLeg(
@@ -328,14 +332,15 @@ def test_passive_maker_lifecycle_auto_cancel_cascade_and_controller_multiwave_tr
             policy_id=f"rest_{mid}",
             strategy_family="shared_bp_orthogonal_maker",
             category="sports",
-            calibration_kind=CalibrationKind.EMPIRICAL_CALIBRATED,
+            calibration_kind=CalibrationKind.UNCALIBRATED_PRIOR,
             existing_lots=(),
             order_legs=(leg,),
             partial_fill_plan=PartialFillContingency("single_leg_atomic", 60.0, "test"),
-            scenario_net_pnls_usd=(15.0, -2.0),
-            reference_law=(0.75, 0.25),
+            scenario_net_pnls_usd=(0.0, -60.0, 40.0),
+            reference_law=None,
             initial_wealth_usd=100.0,
-            kl_radius=0.01,
+            kl_radius=0.0,
+            quote_exploration=probe,
         )
         rec = eng.execute_passive_shared_bp_policy(pol, dry_run=True, now_ms=10_000)
         assert rec.accepted is True
