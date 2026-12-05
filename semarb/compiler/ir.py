@@ -382,7 +382,7 @@ class RuleSection:
             "governs_scope": self.governs_scope,
             "provenance": self.provenance,
         }, sort_keys=True)
-        return hashlib.sha256(payload.encode()).hexdigest()[:16]
+        return hashlib.sha256(payload.encode()).hexdigest()
 
 
 class AmendmentAction(enum.Enum):

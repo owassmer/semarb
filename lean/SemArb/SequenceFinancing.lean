@@ -212,6 +212,23 @@ theorem coupled_sequence_allocation_weak_duality {n m : ℕ}
     Finset.sum_le_sum (fun k _ => mul_le_mul_of_nonneg_left (hQ k) (hμ k))
   linarith
 
+/-- Each segregated cash or inventory resource contributes its own funding constraint. -/
+theorem resource_allocation_weak_duality {n m : ℕ}
+    (v u : Fin n → ℝ) (A : Fin m → Fin n → ℝ) (Q μ : Fin m → ℝ)
+    (hu0 : ∀ i, 0 ≤ u i) (hu1 : ∀ i, u i ≤ 1)
+    (hQ : ∀ k, ∑ i, u i * A k i ≤ Q k) (hμ : ∀ k, 0 ≤ μ k) :
+    ∑ i, u i * v i ≤ (∑ k, μ k * Q k) + ∑ i, max 0 (v i - ∑ k, μ k * A k i) := by
+  simpa using coupled_sequence_allocation_weak_duality
+    v (fun _ => 0) u A Q μ 0 0 hu0 hu1 (by simp) hQ (by norm_num) hμ
+
+/-- A group of orders with the same eligible depth cannot collectively consume more than that depth. -/
+theorem displayed_depth_capacity {Order Level : Type*} [DecidableEq Order] [DecidableEq Level]
+    (orders : Finset Order) (eligible : Finset Level) (fill : Order → Level → ℝ)
+    (depth : Level → ℝ) (capacity : ∀ j ∈ eligible, ∑ i ∈ orders, fill i j ≤ depth j) :
+    ∑ i ∈ orders, ∑ j ∈ eligible, fill i j ≤ ∑ j ∈ eligible, depth j := by
+  rw [Finset.sum_comm]
+  exact Finset.sum_le_sum capacity
+
 /-- Cash-Releasing Exit Strictly Unlocks Higher Coupled Sequence Value:
     Suppose current free cash `B_free` is insufficient to fund a high-return candidate requiring
     `c_new = B_free + R` (`R > 0`) with net gain `G > 0`, while exiting an existing lot releases

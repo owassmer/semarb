@@ -770,6 +770,7 @@ class PMUSPrivateRFQStream:
         self._lock = threading.Lock()
         self._stop_evt = threading.Event()
         self._ready_evt = threading.Event()
+        self._quote_available = threading.Event()
         self._thread: threading.Thread | None = None
         self._open_rfqs: dict[str, dict[str, Any]] = {}
         self._open_rfq_seen_ms: dict[str, int] = {}
@@ -893,8 +894,7 @@ class PMUSPrivateRFQStream:
             for q_key in ("quoteCreated", "quoteDeleted", "quoteAccepted", "quoteConfirmed", "quoteExecuted"):
                 if q_key in ev and isinstance(ev[q_key], Mapping):
                     self._quote_events.append({"event_type": q_key, "received_at_ms": recv_ms, "payload": dict(ev[q_key])})
-                    if len(self._quote_events) > 2000:
-                        self._quote_events = self._quote_events[-1000:]
+                    self._quote_available.set()
                     return
 
     async def _stream_loop(self, ledger: ExecutionLedger | None = None) -> None:
@@ -1004,7 +1004,20 @@ class PMUSPrivateRFQStream:
         with self._lock:
             evts = list(self._quote_events)
             self._quote_events.clear()
+            self._quote_available.clear()
             return evts
+
+    def wait_quote_events(self, timeout: float | None = None) -> list[dict[str, Any]]:
+        self._quote_available.wait(timeout)
+        return self.drain_quote_events()
+
+    def wake_quote_waiter(self) -> None:
+        self._quote_available.set()
+
+    @property
+    def connection_epoch(self) -> int | None:
+        with self._lock:
+            return self._last_connected_at_ms if self._connected else None
 
 
 # --------------------------------------------------------------------------- #

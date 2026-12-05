@@ -12,6 +12,7 @@ from semarb.core import contextual_sep
 from semarb.core.clash_duality import (
     ClashMarket, Instrument, OrderBookLadder, PriceLevel,
     bound_portfolio, solve_clash, verify_certificate, verify_portfolio_bound,
+    verify_primal_dual_bracket,
 )
 from semarb.core.epistemic import FactualContradiction, PayoffInterval
 from semarb.core.exact_lp import IncrementalRationalLP, LPStatus
@@ -19,7 +20,7 @@ from semarb.core.execution_guards import (
     Channel, DualESRMonitor, FundedTicketLedger,
 )
 from semarb.core.factor_graph import (
-    SemanticFactorGraph, verify_branch_bound, verify_pricing_bound,
+    PricedWorld, SemanticFactorGraph, verify_branch_bound, verify_pricing_bound,
 )
 from benchmarks import graph_pricing
 
@@ -135,6 +136,31 @@ def test_branch_and_bound_incumbent_safe_and_tightens_frustrated_cycle():
     partial = graph.branch_and_bound_lower_bound(psi, max_nodes=1, updates_per_node=2)
     verify_branch_bound(graph, psi, partial)
     assert partial.lower_bound <= 1
+    with pytest.raises(ValueError, match="complete frontier"):
+        verify_branch_bound(graph, psi, replace(bb, leaves=bb.leaves[:1]))
+
+    # An accurately priced incumbent can still hide a cheaper omitted region.
+    with pytest.raises(ValueError):
+        verify_branch_bound(graph, psi, replace(
+            bb, lower_bound=F(3), incumbent_world=(0, 0, 0), incumbent_value=F(3), leaves=(),
+        ))
+
+
+def test_exact_fallback_preserves_the_clash_optimum_on_a_frustrated_cycle():
+    graph = SemanticFactorGraph.with_full_tables((2,) * 3, ((0, 1), (1, 2), (0, 2)))
+    edge_payouts = tuple(PayoffInterval(F(p), F(p)) for p in (1, 0, 0, 1))
+    book = OrderBookLadder(asks=(PriceLevel(F(1, 4), 1),))
+    market = ClashMarket(graph, tuple(Instrument(f"edge-{k}", k, edge_payouts, book) for k in range(3)))
+
+    exact = solve_clash(market)
+    local = bound_portfolio(market, exact.portfolio, feasible_world=exact.primal.worst_world)
+    assert local.surplus < exact.surplus == F(1, 4)
+    bracket = exact.to_primal_dual_bracket(market)
+    verify_primal_dual_bracket(market, bracket)
+    assert bracket.lower_bound == bracket.upper_bound == F(1, 4)
+
+    with pytest.raises(ValueError, match="overstates the global minimum"):
+        verify_portfolio_bound(market, replace(bracket.primal, pricing=PricedWorld((0, 0, 0), F(3))))
 
 
 def test_canonical_one_sided_fills_and_portfolio_bound_fill_plan():

@@ -17,6 +17,7 @@ Directly validates Lean 4 `SemArb/S1SeamBridge.lean` (`5/5` zero-`sorryAx` theor
 
 from __future__ import annotations
 
+from dataclasses import replace
 from fractions import Fraction
 import json
 from pathlib import Path
@@ -248,7 +249,7 @@ def test_s1lab_live_object_interop_credal_pbox_and_derivation() -> None:
     assert len(pkt.ambiguity.explicit_laws) == 2
     assert len(pkt.ambiguity.linear_constraints) == 4  # Exact equality pairs for True=1/5 and False=4/5
     # Likelihood L=(1,1,2) on law_a=(0.7,0.2,0.1) gives unnormalized (0.7,0.2,0.2) -> normalized (7/11, 2/11, 2/11)
-    assert sum(pkt.ambiguity.explicit_laws[0]) == pytest.approx(1.0, abs=1e-9)
+    assert sorted(pkt.ambiguity.explicit_laws[0]) == [Fraction(2, 11), Fraction(2, 11), Fraction(7, 11)]
     assert pkt.provenance_tag is not None
     assert any(dep.startswith("s1read:gov:pmus_TAC:") for dep in pkt.provenance_tag.rule_deps)
 
@@ -398,6 +399,8 @@ def test_theorem_s1_1_stratum_read_trace_and_scope_invalidation() -> None:
         trace_reader=lambda k, ak: EMPTY_GOVERNANCE_REPLY_DIGEST,
     )
     assert ok_empty is True and reason_empty == "ok"
+    missing, reason_missing = cert.applies((m1, m2), {"https://api.polymarket.us/terms/EWC.pdf": "sha_v1"})
+    assert missing is False and "read_trace_invalidated:gov" in reason_missing
 
     # 2c) Empty governance ReadTrace MUST invalidate the instant a new governance amendment arrives!
     amended_digest = canonical_reply_digest(["amendment_2026_split_override"])
@@ -580,7 +583,7 @@ def test_theorem_s1_2_and_s1_3_real_cached_pdfs_and_real_tape_roundtrip(tmp_path
     ctrl = UniversalBothSidesController()
 
     # Pass 0 (NO s1-lab consumer): ALL 3 events MUST remain unbound settlement_scope VoI queries (0 arbs!)
-    sum_unbound = ctrl.run_cycle(snap, pmus_budget_usd=155.45, kalshi_budget_usd=0.0)
+    sum_unbound = ctrl.run_cycle(snap, free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 0.0})
     assert sum_unbound.subbasket_arb_hits == 0
     assert any(d.decision_id == "payout-scope:ev_real_ewc_single" for d in sum_unbound.decisions)
     assert any(d.decision_id == f"payout-scope:{real_tac_event_id}" for d in sum_unbound.decisions)
@@ -648,7 +651,7 @@ def test_theorem_s1_2_and_s1_3_real_cached_pdfs_and_real_tape_roundtrip(tmp_path
 
     consumer = S1SettlementInquiryConsumer(
         certificate_store=loaded_certs,
-        rulebook_cache_dir=RULEBOOK_CACHE_DIR,
+        governance_digests={"pmus_EWC": EMPTY_GOVERNANCE_REPLY_DIGEST, "pmus_TAC": EMPTY_GOVERNANCE_REPLY_DIGEST},
     )
 
     # Pass 1 (WITH automated `s1_inquiry_consumer`):
@@ -657,8 +660,7 @@ def test_theorem_s1_2_and_s1_3_real_cached_pdfs_and_real_tape_roundtrip(tmp_path
     # - `ev_lower_only` (`at_least`) MUST NOT certify a short arb!
     sum_resolved = ctrl.run_cycle(
         snap,
-        pmus_budget_usd=155.45,
-        kalshi_budget_usd=0.0,
+        free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 0.0},
         s1_inquiry_consumer=consumer,
     )
     assert sum_resolved.s1_resolution_report is not None
@@ -679,6 +681,30 @@ def test_theorem_s1_2_and_s1_3_real_cached_pdfs_and_real_tape_roundtrip(tmp_path
         and list(d.diagnostics.get("s1_choquet_payout_cap_bounds") or ()) == [1.0, 3.0]
         for d in tac_decs
     ), f"Unexpected TAC diagnostics: {[d.diagnostics for d in tac_decs]}"
+
+    # Replay an amendment through the resolver while using the same recorded books and bankroll.
+    amended_digest = canonical_reply_digest(["allow_multiple_winners"])
+    replacement = replace(
+        cert_ewc, derivation_id="ewc_test_amendment", tie_split_mode="open",
+        admissible_payout_caps=(Fraction(len(ewc_markets)),), payout_random_set=None,
+        read_trace=S1ReadTrace((S1ReadTraceEntry("gov", ("pmus_EWC",), amended_digest),)),
+    )
+    inquiries = []
+
+    class AmendingResolver:
+        def resolve_settlement_scope(self, query):
+            inquiries.append(query.event_id)
+            return replacement if query.event_id == cert_ewc.event_id else None
+
+    refresh = S1SettlementInquiryConsumer(
+        certificate_store=loaded_certs, resolver=AmendingResolver(),
+        governance_digests={"pmus_EWC": amended_digest, "pmus_TAC": EMPTY_GOVERNANCE_REPLY_DIGEST},
+    )
+    amended = ctrl.run_cycle(snap, free_bp_by_venue={VenueKind.PMUS: 155.45}, s1_inquiry_consumer=refresh)
+    assert inquiries == [cert_ewc.event_id]
+    assert refresh.certificate_store[cert_ewc.event_id] == replacement
+    assert all(cert_ewc.event_id not in d.decision_id for d in amended.decisions
+               if d.action_kind is DecisionActionKind.ACT_STRUCTURAL_ARB)
 
 
 # --------------------------------------------------------------------------- #

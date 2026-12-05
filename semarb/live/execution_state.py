@@ -700,6 +700,7 @@ class ExecutionLedger:
         instrument_id: str, side: str, limit_price: Fraction, requested_qty: Fraction,
         time_in_force: str, post_only: bool, book: str = "exchange", instruction_slot: str | None = None,
         dispatch_started: bool = True, fee_reserve_usd: Fraction | None = None, closing: bool = False,
+        submitted_at_ms: int | None = None,
     ) -> int:
         if not client_key or side not in ("buy_yes", "sell_yes") or requested_qty <= 0:
             raise ValueError("Invalid order identity, side or quantity")
@@ -712,7 +713,8 @@ class ExecutionLedger:
                        time_in_force,post_only,book,submitted_recv_ts_ms,fee_reserve_usd,closing)
                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (instruction, venue.value, instrument_id, side, _enc(limit_price), _enc(requested_qty),
-                 time_in_force, int(post_only), book, time.time_ns() // 10**6, _enc(fee_reserve_usd), int(closing)),
+                 time_in_force, int(post_only), book, time.time_ns() // 10**6 if submitted_at_ms is None else submitted_at_ms,
+                 _enc(fee_reserve_usd), int(closing)),
             )
             return instruction
 
@@ -1058,8 +1060,10 @@ class ExecutionLedger:
         return True
 
     def ingest_submission(self, sub: OrderSubmission, *, obs_id: int | None = None) -> None:
+        row = self.conn.execute("SELECT recv_ts_ms FROM observations WHERE obs_id=?", (obs_id,)).fetchone()
+        received = row[0] if row is not None else None
         for observation in sub.observations:
-            self.record_order_observation(observation, obs_id=obs_id)
+            self.record_order_observation(observation, obs_id=obs_id, recv_ts_ms=received)
         for f in sub.fills:
             self.ingest_fill(f, obs_id=obs_id)
 
@@ -1296,8 +1300,10 @@ class ExecutionLedger:
 
     def order_ids(self, venue: VenueKind) -> list[str]:
         rows = self.conn.execute(
-            "SELECT order_id FROM orders WHERE venue = ? AND order_id IS NOT NULL UNION SELECT order_id FROM order_events WHERE venue = ?"
-            " UNION SELECT order_id FROM fills WHERE venue = ?",
+            """SELECT order_id FROM orders WHERE venue=? AND order_id IS NOT NULL AND book='exchange'
+               UNION SELECT e.order_id FROM order_events e WHERE e.venue=? AND NOT EXISTS (
+                   SELECT 1 FROM orders o WHERE o.venue=e.venue AND o.order_id=e.order_id AND o.book='paper')
+               UNION SELECT order_id FROM fills WHERE venue=? AND book='exchange'""",
             (venue.value, venue.value, venue.value),
         ).fetchall()
         return sorted(r[0] for r in rows)
@@ -1331,8 +1337,11 @@ class ExecutionLedger:
 
             tracked = {oid for (oid,) in self.conn.execute(
                 """SELECT order_id FROM orders WHERE venue=? AND order_id IS NOT NULL AND book='exchange'
-                   UNION SELECT target_order_id FROM instructions WHERE venue=? AND target_order_id IS NOT NULL""",
-                (venue.value, venue.value),
+                   UNION SELECT target_order_id FROM instructions WHERE venue=? AND target_order_id IS NOT NULL
+                   UNION SELECT json_extract(payload_json,'$.creatorOrderId') FROM observations
+                       WHERE venue=? AND channel='rfq_order'
+                         AND json_type(payload_json,'$.creatorOrderId')='text'""",
+                (venue.value, venue.value, venue.value),
             )}
             tracked.update(oid for (oid, _), fees in aggregate_fees.items() if len({fee for fee, _ in fees}) > 1)
             if order_id is not None:

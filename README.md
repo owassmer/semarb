@@ -11,12 +11,27 @@ Use Python 3.11 or newer. The recorded verification environment uses Python 3.12
 ```sh
 python -m pip install -r requirements-dev.txt
 python -m pip install -e .
+semarb-prepare-encoder
 python -m pytest -q
 ```
+
+The encoder preparation command installs the pinned BGE ONNX weights and tokenizer under `data/models/bge-small-en-v1.5` and verifies both SHA-256 digests. Set `SEMARB_SEMANTIC_MODEL_DIR` to use an existing copy. Encoding and replay use local files.
 
 The Lean project is pinned to Lean and Mathlib 4.12.0. From `lean/`, run `lake update`, `lake exe cache get`, and `lake build`. The finite operator fixture can be regenerated from the package root with `python lean/tools/export_tables.py /absolute/path/to/lean`, writing its successful output to `tests/fixtures/lean_tables.json`.
 
 The [validation report](reports/validation.md) records the actual build results, zero-`sorryAx` Lean axiom audit, test results and benchmark observations.
+
+## Replay System One publications
+
+Pass `--s1-publications` to the universal executor with a JSON file containing a `joint_scopes` array. `S1SnapshotReads.bind_scope` builds each entry from the upstream `CredalState`, its read trace, and the cash coordinates of the venue-qualified listings. The publisher replaces the file atomically and records its publication time separately from the input cutoff.
+
+```sh
+python -m semarb.live.universal_executor \
+  --replay-tape recorded.sqlite --s1-publications publications.json \
+  --replay-pmus-cash 155.4499 --replay-kalshi-cash 22.6911 --replay-ledger decisions.sqlite
+```
+
+The replay validates each publication against the listing and source versions available at the decision time. A verified joint cash judgment supersedes the conditional payout inquiry for the claims it covers. The decision ledger records the joint worlds, exact payoff rows, book receipts, and primal and dual witnesses in `scope_supervision`. `recorded_bracket_instance` restores the inputs for the learned bracket proposer.
 
 ## Core operations
 

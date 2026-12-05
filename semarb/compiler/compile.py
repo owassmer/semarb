@@ -57,6 +57,7 @@ class CompiledContract:
     k_rule_rows: int
     u_gap_rows: int
     compile_seconds: float
+    compilation_key: tuple
 
     def verdict_map(self) -> dict[tuple[int, ...], N4]:
         return dict(zip(self.table_rows, self.verdicts))
@@ -146,6 +147,16 @@ class RulebookCompiler:
         dep_secs, _ = RulebookCompiler.dependency_closure(program)
         return tuple((sid, program.section(sid).content_hash()) for sid in dep_secs)
 
+    @staticmethod
+    def compilation_key(program: ContractProgram, constraints: Sequence[AtomPred] = ()) -> tuple:
+        sections, variables = RulebookCompiler.dependency_closure(program)
+        return (
+            program.contract_id, program.domain, program.root_section_id,
+            tuple((sid, program.section(sid).content_hash()) for sid in sections),
+            tuple(program._var_map[name] for name in variables),
+            program.venue_map, program.settlement, tuple(constraints),
+        )
+
     @classmethod
     def eval_expr(
         cls,
@@ -232,6 +243,7 @@ class RulebookCompiler:
                 k_rule_rows=int(v is N4.kRule),
                 u_gap_rows=int(v is N4.uGap),
                 compile_seconds=time.perf_counter() - t0,
+                compilation_key=cls.compilation_key(program, applicable_constraints),
             )
 
         alphabets = [range(program._var_map[name].alphabet_size) for name in var_names]
@@ -274,6 +286,7 @@ class RulebookCompiler:
             k_rule_rows=k_rule_rows,
             u_gap_rows=u_gap_rows,
             compile_seconds=time.perf_counter() - t0,
+            compilation_key=cls.compilation_key(program, applicable_constraints),
         )
 
     @classmethod
@@ -314,9 +327,8 @@ class RulebookCompiler:
                         f"conflicting FactVar schema for {fv.name!r}: {existing} vs {fv}"
                     )
                 merged_schema[fv.name] = fv
-            if compiled_cache is not None and prog.contract_id in compiled_cache:
-                cc = compiled_cache[prog.contract_id]
-            else:
+            cc = compiled_cache.get(prog.contract_id) if compiled_cache is not None else None
+            if cc is None or cc.compilation_key != cls.compilation_key(prog):
                 cc = cls.compile_contract(prog)
             compiled_list.append(cc)
             active_vars.update(cc.var_names)
@@ -459,7 +471,7 @@ class GovernanceWorkspace:
         self._programs: dict[str, ContractProgram] = {}
         self._books: dict[str, OrderBookLadder] = {}
         self._compiled: dict[str, CompiledContract] = {}
-        self._cache_by_hash: dict[tuple[str, tuple[tuple[str, str], ...]], CompiledContract] = {}
+        self._cache_by_key: dict[tuple, CompiledContract] = {}
         self._section_index: dict[str, set[str]] = {}
         self._fact_constraints: list[AtomPred] = list(fact_constraints)
         self.total_compilations: int = 0
@@ -482,17 +494,19 @@ class GovernanceWorkspace:
     def compiled_contract(self, contract_id: str) -> CompiledContract:
         return self._compiled[contract_id]
 
-    def register_contract(self, program: ContractProgram, book: OrderBookLadder) -> CompiledContract:
-        dep_hashes = RulebookCompiler.dependency_hashes(program)
-        cache_key = (program.contract_id, dep_hashes)
-        if cache_key in self._cache_by_hash:
-            cc = self._cache_by_hash[cache_key]
+    def _compile_or_reuse(self, program: ContractProgram) -> CompiledContract:
+        key = RulebookCompiler.compilation_key(program)
+        if key in self._cache_by_key:
+            cc = self._cache_by_key[key]
             self.total_cache_hits += 1
         else:
             cc = RulebookCompiler.compile_contract(program)
-            self._cache_by_hash[cache_key] = cc
+            self._cache_by_key[key] = cc
             self.total_compilations += 1
+        return cc
 
+    def register_contract(self, program: ContractProgram, book: OrderBookLadder) -> CompiledContract:
+        cc = self._compile_or_reuse(program)
         # Remove old reverse-index entries if replacing an existing contract.
         if program.contract_id in self._compiled:
             for sid in self._compiled[program.contract_id].dependency_sections:
@@ -545,20 +559,12 @@ class GovernanceWorkspace:
                 self.total_cache_hits += 1
                 continue
 
-            new_hashes = RulebookCompiler.dependency_hashes(new_prog)
-            if new_hashes == old_cc.dependency_hashes:
+            if RulebookCompiler.compilation_key(new_prog) == old_cc.compilation_key:
                 reused.append(cid)
                 self.total_cache_hits += 1
                 continue
 
-            cache_key = (cid, new_hashes)
-            if cache_key in self._cache_by_hash:
-                new_cc = self._cache_by_hash[cache_key]
-                self.total_cache_hits += 1
-            else:
-                new_cc = RulebookCompiler.compile_contract(new_prog)
-                self._cache_by_hash[cache_key] = new_cc
-                self.total_compilations += 1
+            new_cc = self._compile_or_reuse(new_prog)
 
             # Update reverse index.
             for sid in old_cc.dependency_sections:

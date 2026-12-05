@@ -414,11 +414,12 @@ class BracketProposalResult:
     halted_early: bool
     halt_probabilities: tuple[float, ...]
     proposal_seconds: float
-    rationalize_and_verify_seconds: float
+    verification_seconds: float
+    raw_gap: float
 
     @property
     def total_seconds(self) -> float:
-        return self.proposal_seconds + self.rationalize_and_verify_seconds
+        return self.proposal_seconds + self.verification_seconds
 
 
 class RecurrentBracketProposer:
@@ -1134,14 +1135,16 @@ class RecurrentBracketProposer:
             pricing=pricing,
         )
         bracket = PrimalDualBracket(primal=primal, dual=dual)
+        verify_start = time.perf_counter()
         verify_primal_dual_bracket(market, bracket)
-        ver_dt = time.perf_counter() - t1
+        verified_at = time.perf_counter()
 
         return BracketProposalResult(
             bracket=bracket,
             steps_run=int(unroll["steps_run"]),  # type: ignore[arg-type]
             halted_early=bool(unroll["halted_early"]),
             halt_probabilities=unroll["halt_probs"],  # type: ignore[arg-type]
-            proposal_seconds=prop_dt,
-            rationalize_and_verify_seconds=ver_dt,
+            proposal_seconds=prop_dt + (verify_start - t1),
+            verification_seconds=verified_at - verify_start,
+            raw_gap=float(unroll["best_U"]) - float(unroll["best_L"]),
         )

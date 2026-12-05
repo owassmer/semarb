@@ -5,6 +5,7 @@ disagreement loop, and zero-shot cross-domain rulebook transfer onto unseen mark
 
 from __future__ import annotations
 
+from dataclasses import replace
 import datetime as _dt
 from fractions import Fraction
 import pytest
@@ -259,6 +260,25 @@ def test_governance_workspace_incremental_invalidation_and_widening() -> None:
     assert v_narrow > 0
     assert v_wide <= v_narrow
     assert v_wide == 0
+
+
+def test_workspace_recompiles_rebound_factual_schema_even_with_identical_source() -> None:
+    program = ContractProgram(
+        "trigger", "external", "root",
+        (RuleSection("root", "external", "Threshold", ClauseExpr.binary_rule(AtomPred.gt("fixing", 0))),),
+        (FactVar.numeric_buckets("fixing", (-1, 1)),), VenueDisputeMap(B3.disp),
+        Settlement.binary(Fraction(0), Fraction(1)),
+    )
+    book = _book(Fraction(1, 2), Fraction(2, 5))
+    workspace = GovernanceWorkspace()
+    old = workspace.register_contract(program, book)
+    assert old.verdicts == (N4.bot, N4.top)
+    updated = replace(program, fact_vars=(FactVar.numeric_buckets("fixing", (1, 2)),))
+    assert workspace.register_contract(updated, book).verdicts == (N4.top, N4.top)
+    market, _ = workspace.compile_market()
+    assert market.payoff_box((0,)) == (PayoffInterval(1, 1),)
+    direct, _ = RulebookCompiler.compile_market((updated,), (book,), compiled_cache={"trigger": old})
+    assert direct == market
 
 
 def test_equivalence_and_active_disagreement_phantom_trap_vs_immaterial() -> None:

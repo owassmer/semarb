@@ -46,7 +46,14 @@ from .epistemic import (
     world_payoff,
 )
 from .exact_lp import IncrementalRationalLP, LPStatus
-from .factor_graph import CliqueAdditiveOracle, PricingBound, SemanticFactorGraph, World, verify_pricing_bound
+from .factor_graph import (
+    CliqueAdditiveOracle,
+    PricedWorld,
+    PricingBound,
+    SemanticFactorGraph,
+    World,
+    verify_pricing_bound,
+)
 
 __all__ = [
     "PriceLevel",
@@ -403,11 +410,11 @@ class PortfolioBound:
     fills: tuple[tuple[tuple[Fraction, ...], tuple[Fraction, ...]], ...]
     execution_cost: Fraction
     feasible_world: World
-    pricing: PricingBound
+    pricing: PricingBound | PricedWorld
 
     @property
     def payoff_lower_bound(self) -> Fraction:
-        return self.pricing.lower_bound
+        return self.pricing.value if isinstance(self.pricing, PricedWorld) else self.pricing.lower_bound
 
     @property
     def surplus(self) -> Fraction:
@@ -448,7 +455,7 @@ def bound_portfolio(
 
 
 def verify_portfolio_bound(market: ClashMarket, certificate: PortfolioBound) -> None:
-    """Recompute submitted fill cash flow and the relaxation dual without a global solve."""
+    """Check the fill plan and the submitted relaxation dual or exact minimum."""
     market._validate_vector(certificate.portfolio)
     if type(certificate.execution_cost) is not Fraction:
         raise ValueError("portfolio bound execution cost must be an exact Fraction")
@@ -469,7 +476,16 @@ def verify_portfolio_bound(market: ClashMarket, certificate: PortfolioBound) -> 
             raise ValueError("canonical fill plan cannot execute both sides of the same book")
     if not market.graph.contains(certificate.feasible_world):
         raise ValueError("portfolio bound has no valid global feasibility witness")
-    verify_pricing_bound(market.graph, market.pricing_objective(certificate.portfolio), certificate.pricing)
+    objective = market.pricing_objective(certificate.portfolio)
+    if isinstance(certificate.pricing, PricedWorld):
+        worst = certificate.pricing
+        if (type(worst.value) is not Fraction or not market.graph.contains(worst.world)
+                or market.graph.settle(objective, worst.world) != worst.value):
+            raise ValueError("exact portfolio bound has no valid minimizing witness")
+        if market.graph.fresh_oracle().minimize(objective).value != worst.value:
+            raise ValueError("exact portfolio bound overstates the global minimum")
+    else:
+        verify_pricing_bound(market.graph, objective, certificate.pricing)
 
 
 @dataclass(frozen=True, slots=True)
@@ -709,7 +725,7 @@ def bracket_portfolio(
 
 
 def verify_primal_dual_bracket(market: ClashMarket, bracket: PrimalDualBracket) -> None:
-    """Independently verify both sides of ``L <= V_arb <= U`` without a global solve."""
+    """Independently verify both sides of ``L <= V_arb <= U`` against the supplied market."""
     verify_portfolio_bound(market, bracket.primal)
     verify_dual_upper_certificate(market, bracket.dual)
     if bracket.lower_bound > bracket.upper_bound:
@@ -823,6 +839,13 @@ class ClashCertificate:
             realizations=self.realizations,
             upper_bound=self.dual_value,
         )
+
+    def to_primal_dual_bracket(self, market: ClashMarket) -> PrimalDualBracket:
+        """Preserve the exact fallback value, using the relaxation proof if it attains it."""
+        primal = bound_portfolio(market, self.portfolio, feasible_world=self.primal.worst_world)
+        if primal.payoff_lower_bound < self.primal.payoff_lower_bound:
+            primal = replace(primal, pricing=PricedWorld(self.primal.worst_world, self.primal.payoff_lower_bound))
+        return PrimalDualBracket(primal, self.to_dual_upper())
 
 
 # --------------------------------------------------------------------------- #
