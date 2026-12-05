@@ -105,16 +105,16 @@ Success is repeatable growth in reconciled after-fee realized cash across the wh
 | Open customer requests on PMUS | 8,609 open RFQs requesting $453,373 and 276,922 contracts, 8.4 legs on average. The preceding four captures held 9,956 to 10,800 open RFQs requesting $195,190 to $1,836,351. | same, `rfqs` |
 | Resting size at the touch, PMUS | $10.64M (best bid and best ask, price × size) across 12,291 two-sided markets. | same, `markets` |
 | Resting size at the touch, Kalshi | $229.78M across 91,674 two-sided markets. | same, `markets` |
-| Universe on the two connected venues | 190,350 live markets; 188,327 listings with rule text. | [Archive](../data/tapes/phase_a.sqlite) |
+| Universe on the two connected venues | 190,350 live markets; 188,327 archived listings, 188,166 of them with rule text. | [Archive](../data/tapes/phase_a.sqlite) |
 | Depth behind the touch on Kalshi; Kalshi traded volume and open interest; PMUS liquidity incentive pools; listed options, futures, perpetuals, rates, and credit; other venues; external-source arrival; customer acceptance of the desk's own quotes | unmeasured | |
 
 ---
 
 ## 4. What holds on real data
 
-- **The connected catalogs are in hand with their governing text.** The catalog carries 25,634 PMUS and 165,230 Kalshi markets. The Phase A archive holds 188,327 listings with full rule text, including 165,789 Kalshi rule versions and 110 PMUS product terms covering 22,377 listings. Source bodies are content-addressed across captures: 254.30 MB of text and section bodies store as 96.62 MB plus 65.5 KB of dictionaries. [Recorder](../semarb/universe/shadow_runner.py) · [Source store](../semarb/universe/source_bytes.py) · [Archive](../data/tapes/phase_a.sqlite)
+- **The connected catalogs are in hand with their governing text.** The catalog carries 25,634 PMUS and 165,230 Kalshi markets. The Phase A archive holds 188,327 listings, 188,166 of them with full rule text, including 165,789 Kalshi rule versions and 110 PMUS product terms covering 22,377 listings. Source bodies are content-addressed across captures: 254.30 MB of text and section bodies store as 96.62 MB plus 65.5 KB of dictionaries. [Recorder](../semarb/universe/shadow_runner.py) · [Source store](../semarb/universe/source_bytes.py) · [Archive](../data/tapes/phase_a.sqlite)
 - **Contemporaneous native L2 records with receipt clocks.** A complete 188-listing Kalshi event recorded twice at 20:08:10 UTC retains 4,069 ladder levels and the same 188 listing versions in both captures. [Observed L2 tape](../data/tapes/phase_a_observed_1796501289416.sqlite)
-- **Certification is sound on the live universe.** Across 190,350 live markets the certified set is exactly the two genuine arbitrages. [Real-tape gate](../tests/test_real_tape_soundness.py)
+- **Certification is sound on the live universe.** Two live passes across 190,350 markets on 12-05 certified exactly two arbitrages, each confirmed against its contract terms: a Kalshi exchange-enforced exclusive set bid at $1.004 and a PMUS one-touch ladder inversion of 7¢. *(AGY 12-05 03:00Z)* The real-tape gate runs the same certification over the recorded tape's latest capture. [Real-tape gate](../tests/test_real_tape_soundness.py)
 - **Customer demand arrives as a stream.** The PMUS private RFQ stream delivers every created, closed, traded, and accepted event (12,011 open RFQs observed). Public combo prints resolve to signed terms at 368 of 368. The tape holds 99 snapshots and 102,792 distinct public prints. [Feeds](../semarb/live/feeds.py) · [Tape](../data/tapes/universal_shadow_24h.sqlite)
 - **PMUS depth streams at scale.** 12,437 to 13,664 WebSocket L2 books, 94% to 95% of two-sided PMUS markets, hydrate in about 11 seconds. [Ingestor](../semarb/universe/ingestor.py)
 - **One ledger reproduces both accounts exactly.** `ExecutionLedger` reconstructs PMUS $155.4499 from 1,258 fills, 154 settlements, and six cash activities, and Kalshi $22.6911, each with zero cash and position difference. [Reconciliation](../tests/test_execution_truth.py) · [Ledger](../semarb/live/execution_state.py)
@@ -149,10 +149,10 @@ For each part of section 2: what is established, and the measured extent it reac
 
 | Part | Established | Measured extent |
 |---|---|---|
-| **Universe and sources** | Two venue catalogs with governing text for 188,327 listings. PMUS ladders on 94% to 95% of two-sided markets. Kalshi ladders on 53 of 165,230 markets. 45,041 external clarification bodies. | Every venue, asset class, and source. Measured so far: 190,350 markets on two venues. Options, futures, perpetuals, rates, credit, and the external corpora: unmeasured. |
+| **Universe and sources** | Two venue catalogs with 188,327 listings, 188,166 of them with governing text. PMUS ladders on 94% to 95% of two-sided markets. Kalshi ladders on 53 of 165,230 markets. 45,041 external clarification bodies. | Every venue, asset class, and source. Measured so far: 190,350 markets on two venues. Options, futures, perpetuals, rates, credit, and the external corpora: unmeasured. |
 | **Customer demand** | $0 of premium served. A paper replay on recorded demand. | $4.33M of combo premium in 12.9 hours on PMUS, and 8,609 open requests for $453,373 at one capture. Demand on other venues and instruments: unmeasured. |
 | **Resting liquidity** | 0 resting orders. | $10.64M at the touch on PMUS and $229.78M at the touch on Kalshi. Depth behind the touch and other venues: unmeasured. |
-| **Certified structure** | Two certified arbitrages across 190,350 markets, on single-venue scopes. | Cross-venue, cross-asset, and source-originated scopes: unmeasured. |
+| **Certified structure** | Two certified arbitrages across 190,350 markets in the 12-05 live passes, on single-venue scopes. | Cross-venue, cross-asset, and source-originated scopes: unmeasured. |
 | **Funded capital** | $178.14 on PMUS and Kalshi and $63.82 on Coinbase and IBKR. Capital recovery time awaits its first observation. | The flows above, recycled at the measured recovery time. |
-| **Learning** | 0 own-interaction trajectories. Public streams on tape: 102,792 prints, 99 snapshots, 188,327 listings with rule text. | Every decision the desk takes and every public trajectory. |
+| **Learning** | 0 own-interaction trajectories. Public streams on tape: 102,792 prints, 99 snapshots, 188,166 listings with rule text. | Every decision the desk takes and every public trajectory. |
 | **Latent researcher** | Pinned BGE passage encoder with a content-addressed passage index. Bracket proposer, refinement selector, and basis router on the import path. | The mechanism of section 2: Credal-JEPA, recurrent latent reasoning, amortized duals, and System One. |
