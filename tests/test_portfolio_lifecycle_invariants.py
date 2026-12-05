@@ -418,6 +418,11 @@ def test_epistemic_purity_no_midpoint_drift_fill_tilt_and_aligned_public_demand(
     )
     ev_stale = dem_stale["leg-X::SIDE_BUY"]
     assert ev_stale.observed_print_count == 0
+    just_before_book = [PublicRFQTradePrint("pre-book","crossd-demand",Fraction(".42"),Fraction(10),"SIDE_BUY",now_ms-1)]
+    assert aggregate_public_rfq_cover_demand(
+        snapshot_rfqs=[rfq_ref], snapshot_rfq_trades=just_before_book, snapshot_books_by_id=live_books,
+        snapshot_captured_at_ms=now_ms, max_direct_hydrate=0)["leg-X::SIDE_BUY"].observed_print_count == 0
+
     assert ev_stale.empirical_hit_rate is None
 
     # 3b) Contemporaneous requester-SELL prints (`aggressor_side="SIDE_SELL"`) MUST be excluded!
@@ -434,7 +439,7 @@ def test_epistemic_purity_no_midpoint_drift_fill_tilt_and_aligned_public_demand(
 
     # 3c) Contemporaneous requester-BUY prints within 5 min DO align and compute exact `empirical_hit_rate`!
     aligned_prints = [
-        PublicRFQTradePrint(f"t-buy-{i}", "crossd-demand", Fraction("0.42"), Fraction("10"), "SIDE_BUY", now_ms - 120_000)
+        PublicRFQTradePrint(f"t-buy-{i}", "crossd-demand", Fraction("0.42"), Fraction("10"), "SIDE_BUY", now_ms)
         for i in range(15)
     ]
     dem_ok = aggregate_public_rfq_cover_demand(

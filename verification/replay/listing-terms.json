@@ -1,0 +1,1750 @@
+[
+ {
+  "event": "oscars-nom-bstact-2027-01-21",
+  "title": "Oscar Nominees: Best Actor",
+  "event_fields": [
+   "active",
+   "archived",
+   "category",
+   "chatChannel",
+   "closed",
+   "combos",
+   "createdAt",
+   "description",
+   "endDate",
+   "fixtureId",
+   "hidden",
+   "id",
+   "image",
+   "insiderTradingRules",
+   "liveEndTime",
+   "liveStartTime",
+   "marketCounts",
+   "marketGroups",
+   "markets",
+   "participants",
+   "payoutEstimateMessage",
+   "payoutEstimateTime",
+   "period",
+   "slug",
+   "sortType",
+   "startDate",
+   "startTime",
+   "streamProvider",
+   "streamRequiresAuth",
+   "tags",
+   "teams",
+   "ticker",
+   "title",
+   "updatedAt"
+  ],
+  "contracts": [
+   {
+    "slug": "tac-oscars-nom-bstact-2027-01-21-andsco",
+    "description": "This market will settle to Yes if Andrew Scott is officially nominated for Best Actor at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Andrew Scott",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-oscars-nom-bstact-2027-01-21-johmal",
+    "description": "This market will settle to Yes if John Malkovich is officially nominated for Best Actor at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "John Malkovich",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-oscars-nom-bstact-2027-01-21-guypea",
+    "description": "This market will settle to Yes if Guy Pearce is officially nominated for Best Actor at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Guy Pearce",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-oscars-nom-bstact-2027-01-21-matdam",
+    "description": "This market will settle to Yes if Matt Damon is officially nominated for Best Actor at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Matt Damon",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-oscars-nom-bstact-2027-01-21-tomcru",
+    "description": "This market will settle to Yes if Tom Cruise is officially nominated for Best Actor at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Tom Cruise",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-oscars-nom-bstact-2027-01-21-antipp",
+    "description": "This market will settle to Yes if Anthony Ippolito is officially nominated for Best Actor at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Anthony Ippolito",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-oscars-nom-bstact-2027-01-21-robara",
+    "description": "This market will settle to Yes if Robert Aramayo is officially nominated for Best Actor at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Robert Aramayo",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-oscars-nom-bstact-2027-01-21-pedpas",
+    "description": "This market will settle to Yes if Pedro Pascal is officially nominated for Best Actor at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Pedro Pascal",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-oscars-nom-bstact-2027-01-21-johtur",
+    "description": "This market will settle to Yes if John Turturro is officially nominated for Best Actor at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "John Turturro",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-oscars-nom-bstact-2027-01-21-ryagos",
+    "description": "This market will settle to Yes if Ryan Gosling is officially nominated for Best Actor at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Ryan Gosling",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-oscars-nom-bstact-2027-01-21-timcha",
+    "description": "This market will settle to Yes if Timothee Chalamet is officially nominated for Best Actor at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Timothee Chalamet",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-oscars-nom-bstact-2027-01-21-robpat",
+    "description": "This market will settle to Yes if Robert Pattinson is officially nominated for Best Actor at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Robert Pattinson",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-oscars-nom-bstact-2027-01-21-brapit",
+    "description": "This market will settle to Yes if Brad Pitt is officially nominated for Best Actor at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Brad Pitt",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-oscars-nom-bstact-2027-01-21-sebsta",
+    "description": "This market will settle to Yes if Sebastian Stan is officially nominated for Best Actor at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Sebastian Stan",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-oscars-nom-bstact-2027-01-21-jaajac",
+    "description": "This market will settle to Yes if Jaafar Jackson is officially nominated for Best Actor at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Jaafar Jackson",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-oscars-nom-bstact-2027-01-21-josoco",
+    "description": "This market will settle to Yes if Josh O'Connor is officially nominated for Best Actor at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Josh O'Connor",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-oscars-nom-bstact-2027-01-21-javbar",
+    "description": "This market will settle to Yes if Javier Bardem is officially nominated for Best Actor at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Javier Bardem",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-oscars-nom-bstact-2027-01-21-adadri",
+    "description": "This market will settle to Yes if Adam Driver is officially nominated for Best Actor at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Adam Driver",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-oscars-nom-bstact-2027-01-21-samroc",
+    "description": "This market will settle to Yes if Sam Rockwell is officially nominated for Best Actor at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Sam Rockwell",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-oscars-nom-bstact-2027-01-21-jerstr",
+    "description": "This market will settle to Yes if Jeremy Strong is officially nominated for Best Actor at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Jeremy Strong",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-dir-2026-12-07",
+  "title": "Golden Globe Nominees: Best Director",
+  "event_fields": [
+   "active",
+   "archived",
+   "category",
+   "chatChannel",
+   "closed",
+   "combos",
+   "createdAt",
+   "description",
+   "endDate",
+   "fixtureId",
+   "hidden",
+   "id",
+   "image",
+   "insiderTradingRules",
+   "liveEndTime",
+   "liveStartTime",
+   "marketCounts",
+   "marketGroups",
+   "markets",
+   "participants",
+   "payoutEstimateMessage",
+   "payoutEstimateTime",
+   "period",
+   "seriesSlug",
+   "slug",
+   "sortType",
+   "startDate",
+   "startTime",
+   "streamProvider",
+   "streamRequiresAuth",
+   "tags",
+   "teams",
+   "ticker",
+   "title",
+   "updatedAt"
+  ],
+  "contracts": [
+   {
+    "slug": "tac-globes-nom-dir-2026-12-07-crimun",
+    "description": "This market will settle to Yes if Cristian Mungiu (Fjord) is officially nominated for Best Director at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Cristian Mungiu  Fjord",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-dir-2026-12-07-aleg",
+    "description": "This market will settle to Yes if Alejandro G. Inarritu (Digger) is officially nominated for Best Director at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Alejandro G. Inarritu  Digger",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-dir-2026-12-07-marmcd",
+    "description": "This market will settle to Yes if Martin McDonagh (Wild Horse Nine) is officially nominated for Best Director at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Martin McDonagh  Wild Horse Nine",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-dir-2026-12-07-pawpaw",
+    "description": "This market will settle to Yes if Pawe Pawlikowski (Fatherland) is officially nominated for Best Director at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Pawe Pawlikowski  Fatherland",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-dir-2026-12-07-javamb",
+    "description": "This market will settle to Yes if Javier Ambrossi and Javier Calvo (La Bola Negra) is officially nominated for Best Director at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Javier Ambrossi and Javier Calvo  La Bola Negra",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-dir-2026-12-07-oliwil",
+    "description": "This market will settle to Yes if Olivia Wilde (The Invite) is officially nominated for Best Director at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Olivia Wilde  The Invite",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-dir-2026-12-07-tongil",
+    "description": "This market will settle to Yes if Tony Gilroy (Behemoth!) is officially nominated for Best Director at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Tony Gilroy  Behemoth!",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-dir-2026-12-07-ryuham",
+    "description": "This market will settle to Yes if Ryusuke Hamaguchi (All of a Sudden) is officially nominated for Best Director at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Ryusuke Hamaguchi  All of a Sudden",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-dir-2026-12-07-denvil",
+    "description": "This market will settle to Yes if Denis Villeneuve (Dune: Part Three) is officially nominated for Best Director at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Denis Villeneuve  Dune: Part Three",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-dir-2026-12-07-chrnol",
+    "description": "This market will settle to Yes if Christopher Nolan (The Odyssey) is officially nominated for Best Director at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Christopher Nolan  The Odyssey",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-picdra-2026-12-07",
+  "title": "Golden Globe Nominees: Best Motion Picture  Drama",
+  "event_fields": [
+   "active",
+   "archived",
+   "category",
+   "chatChannel",
+   "closed",
+   "combos",
+   "createdAt",
+   "description",
+   "endDate",
+   "fixtureId",
+   "hidden",
+   "id",
+   "image",
+   "insiderTradingRules",
+   "liveEndTime",
+   "liveStartTime",
+   "marketCounts",
+   "marketGroups",
+   "markets",
+   "participants",
+   "payoutEstimateMessage",
+   "payoutEstimateTime",
+   "period",
+   "seriesSlug",
+   "slug",
+   "sortType",
+   "startDate",
+   "startTime",
+   "streamProvider",
+   "streamRequiresAuth",
+   "tags",
+   "teams",
+   "ticker",
+   "title",
+   "updatedAt"
+  ],
+  "contracts": [
+   {
+    "slug": "tac-globes-nom-picdra-2026-12-07-odyody",
+    "description": "This market will settle to Yes if The Odyssey is officially nominated for Best Motion Picture  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Odyssey",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-picdra-2026-12-07-micmic",
+    "description": "This market will settle to Yes if Michael is officially nominated for Best Motion Picture  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Michael",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-picdra-2026-12-07-fatfat",
+    "description": "This market will settle to Yes if Fatherland is officially nominated for Best Motion Picture  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Fatherland",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-picdra-2026-12-07-labol",
+    "description": "This market will settle to Yes if La Bola Negra is officially nominated for Best Motion Picture  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "La Bola Negra",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-picdra-2026-12-07-fjofjo",
+    "description": "This market will settle to Yes if Fjord is officially nominated for Best Motion Picture  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Fjord",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-picdra-2026-12-07-dunpar",
+    "description": "This market will settle to Yes if Dune: Part Three is officially nominated for Best Motion Picture  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Dune: Part Three",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-picdra-2026-12-07-wilwil",
+    "description": "This market will settle to Yes if Wildwood is officially nominated for Best Motion Picture  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Wildwood",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-picdra-2026-12-07-allsud",
+    "description": "This market will settle to Yes if All of a Sudden is officially nominated for Best Motion Picture  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "All of a Sudden",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-picdra-2026-12-07-poslov",
+    "description": "This market will settle to Yes if Possible Love is officially nominated for Best Motion Picture  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Possible Love",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-picdra-2026-12-07-elsels",
+    "description": "This market will settle to Yes if Elsinore is officially nominated for Best Motion Picture  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Elsinore",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-scr-2026-12-07",
+  "title": "Golden Globe Nominees: Best Screenplay  Motion Picture",
+  "event_fields": [
+   "active",
+   "archived",
+   "category",
+   "chatChannel",
+   "closed",
+   "combos",
+   "createdAt",
+   "description",
+   "endDate",
+   "fixtureId",
+   "hidden",
+   "id",
+   "image",
+   "insiderTradingRules",
+   "liveEndTime",
+   "liveStartTime",
+   "marketCounts",
+   "marketGroups",
+   "markets",
+   "participants",
+   "payoutEstimateMessage",
+   "payoutEstimateTime",
+   "period",
+   "seriesSlug",
+   "slug",
+   "sortType",
+   "startDate",
+   "startTime",
+   "streamProvider",
+   "streamRequiresAuth",
+   "tags",
+   "teams",
+   "ticker",
+   "title",
+   "updatedAt"
+  ],
+  "contracts": [
+   {
+    "slug": "tac-globes-nom-scr-2026-12-07-wilhor",
+    "description": "This market will settle to Yes if Wild Horse Nine is officially nominated for Best Screenplay  Motion Picture at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Wild Horse Nine",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-scr-2026-12-07-fjofjo",
+    "description": "This market will settle to Yes if Fjord is officially nominated for Best Screenplay  Motion Picture at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Fjord",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-scr-2026-12-07-elsels",
+    "description": "This market will settle to Yes if Elsinore is officially nominated for Best Screenplay  Motion Picture at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Elsinore",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-scr-2026-12-07-labol",
+    "description": "This market will settle to Yes if La Bola Negra is officially nominated for Best Screenplay  Motion Picture at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "La Bola Negra",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-scr-2026-12-07-invinv",
+    "description": "This market will settle to Yes if The Invite is officially nominated for Best Screenplay  Motion Picture at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Invite",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-scr-2026-12-07-odyody",
+    "description": "This market will settle to Yes if The Odyssey is officially nominated for Best Screenplay  Motion Picture at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Odyssey",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-scr-2026-12-07-prohai",
+    "description": "This market will settle to Yes if Project Hail Mary is officially nominated for Best Screenplay  Motion Picture at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Project Hail Mary",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-scr-2026-12-07-allsud",
+    "description": "This market will settle to Yes if All of a Sudden is officially nominated for Best Screenplay  Motion Picture at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "All of a Sudden",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-scr-2026-12-07-poslov",
+    "description": "This market will settle to Yes if Possible Love is officially nominated for Best Screenplay  Motion Picture at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Possible Love",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-scr-2026-12-07-debdeb",
+    "description": "This market will settle to Yes if The Debut is officially nominated for Best Screenplay  Motion Picture at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Debut",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-tvactmc-2026-12-07",
+  "title": "Golden Globe Nominees: Best Actor  Television Musical or Comedy",
+  "event_fields": [
+   "active",
+   "archived",
+   "category",
+   "chatChannel",
+   "closed",
+   "combos",
+   "createdAt",
+   "description",
+   "endDate",
+   "fixtureId",
+   "hidden",
+   "id",
+   "image",
+   "insiderTradingRules",
+   "liveEndTime",
+   "liveStartTime",
+   "marketCounts",
+   "marketGroups",
+   "markets",
+   "participants",
+   "payoutEstimateMessage",
+   "payoutEstimateTime",
+   "period",
+   "seriesSlug",
+   "slug",
+   "sortType",
+   "startDate",
+   "startTime",
+   "streamProvider",
+   "streamRequiresAuth",
+   "tags",
+   "teams",
+   "ticker",
+   "title",
+   "updatedAt"
+  ],
+  "contracts": [
+   {
+    "slug": "tac-globes-nom-tvactmc-2026-12-07-yahabd",
+    "description": "This market will settle to Yes if Yahya Abdul-Mateen II (Wonder Man) is officially nominated for Best Actor in a Television Series  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Yahya Abdul-Mateen II  Wonder Man",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactmc-2026-12-07-matrhy",
+    "description": "This market will settle to Yes if Matthew Rhys (Widows Bay) is officially nominated for Best Actor in a Television Series  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Matthew Rhys  Widows Bay",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactmc-2026-12-07-jasseg",
+    "description": "This market will settle to Yes if Jason Segel (Shrinking) is officially nominated for Best Actor in a Television Series  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Jason Segel  Shrinking",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactmc-2026-12-07-marsho",
+    "description": "This market will settle to Yes if Martin Short (Only Murders in the Building) is officially nominated for Best Actor in a Television Series  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Martin Short  Only Murders in the Building",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactmc-2026-12-07-stemar",
+    "description": "This market will settle to Yes if Steve Martin (Only Murders in the Building) is officially nominated for Best Actor in a Television Series  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Steve Martin  Only Murders in the Building",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactmc-2026-12-07-jassud",
+    "description": "This market will settle to Yes if Jason Sudeikis (Ted Lasso) is officially nominated for Best Actor in a Television Series  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Jason Sudeikis  Ted Lasso",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactmc-2026-12-07-jerall",
+    "description": "This market will settle to Yes if Jeremy Allen White (The Bear) is officially nominated for Best Actor in a Television Series  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Jeremy Allen White  The Bear",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactmc-2026-12-07-stecar",
+    "description": "This market will settle to Yes if Steve Carell (Rooster) is officially nominated for Best Actor in a Television Series  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Steve Carell  Rooster",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactmc-2026-12-07-adabro",
+    "description": "This market will settle to Yes if Adam Brody (Nobody Wants This) is officially nominated for Best Actor in a Television Series  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Adam Brody  Nobody Wants This",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-tvactremc-2026-12-07",
+  "title": "Golden Globe Nominees: Best Actress  Television Musical or Comedy",
+  "event_fields": [
+   "active",
+   "archived",
+   "category",
+   "chatChannel",
+   "closed",
+   "combos",
+   "createdAt",
+   "description",
+   "endDate",
+   "fixtureId",
+   "hidden",
+   "id",
+   "image",
+   "insiderTradingRules",
+   "liveEndTime",
+   "liveStartTime",
+   "marketCounts",
+   "marketGroups",
+   "markets",
+   "participants",
+   "payoutEstimateMessage",
+   "payoutEstimateTime",
+   "period",
+   "seriesSlug",
+   "slug",
+   "sortType",
+   "startDate",
+   "startTime",
+   "streamProvider",
+   "streamRequiresAuth",
+   "tags",
+   "teams",
+   "ticker",
+   "title",
+   "updatedAt"
+  ],
+  "contracts": [
+   {
+    "slug": "tac-globes-nom-tvactremc-2026-12-07-kriwii",
+    "description": "This market will settle to Yes if Kristen Wiig (Palm Royale) is officially nominated for Best Actress in a Television Series  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Kristen Wiig  Palm Royale",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactremc-2026-12-07-ellfan",
+    "description": "This market will settle to Yes if Elle Fanning (Margos Got Money Troubles) is officially nominated for Best Actress in a Television Series  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Elle Fanning  Margos Got Money Troubles",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactremc-2026-12-07-liskud",
+    "description": "This market will settle to Yes if Lisa Kudrow (The Comeback) is officially nominated for Best Actress in a Television Series  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Lisa Kudrow  The Comeback",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactremc-2026-12-07-quibru",
+    "description": "This market will settle to Yes if Quinta Brunson (Abbott Elementary) is officially nominated for Best Actress in a Television Series  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Quinta Brunson  Abbott Elementary",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactremc-2026-12-07-selgom",
+    "description": "This market will settle to Yes if Selena Gomez (Only Murders in the Building) is officially nominated for Best Actress in a Television Series  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Selena Gomez  Only Murders in the Building",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactremc-2026-12-07-jeasma",
+    "description": "This market will settle to Yes if Jean Smart (Hacks) is officially nominated for Best Actress in a Television Series  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Jean Smart  Hacks",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactremc-2026-12-07-hanein",
+    "description": "This market will settle to Yes if Hannah Einbinder (Hacks) is officially nominated for Best Actress in a Television Series  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Hannah Einbinder  Hacks",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactremc-2026-12-07-kribel",
+    "description": "This market will settle to Yes if Kristen Bell (Nobody Wants This) is officially nominated for Best Actress in a Television Series  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Kristen Bell  Nobody Wants This",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactremc-2026-12-07-kekpal",
+    "description": "This market will settle to Yes if Keke Palmer (The 'Burbs) is officially nominated for Best Actress in a Television Series  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Keke Palmer  The 'Burbs",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactremc-2026-12-07-ayoede",
+    "description": "This market will settle to Yes if Ayo Edebiri (The Bear) is officially nominated for Best Actress in a Television Series  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Ayo Edebiri  The Bear",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-tvactdra-2026-12-07",
+  "title": "Golden Globe Nominees: Best Actor  Television Drama",
+  "event_fields": [
+   "active",
+   "archived",
+   "category",
+   "chatChannel",
+   "closed",
+   "combos",
+   "createdAt",
+   "description",
+   "endDate",
+   "fixtureId",
+   "hidden",
+   "id",
+   "image",
+   "insiderTradingRules",
+   "liveEndTime",
+   "liveStartTime",
+   "marketCounts",
+   "marketGroups",
+   "markets",
+   "participants",
+   "payoutEstimateMessage",
+   "payoutEstimateTime",
+   "period",
+   "seriesSlug",
+   "slug",
+   "sortType",
+   "startDate",
+   "startTime",
+   "streamProvider",
+   "streamRequiresAuth",
+   "tags",
+   "teams",
+   "ticker",
+   "title",
+   "updatedAt"
+  ],
+  "contracts": [
+   {
+    "slug": "tac-globes-nom-tvactdra-2026-12-07-walgog",
+    "description": "This market will settle to Yes if Walton Goggins (Fallout) is officially nominated for Best Actor in a Television Series  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Walton Goggins  Fallout",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactdra-2026-12-07-noawyl",
+    "description": "This market will settle to Yes if Noah Wyle (The Pitt) is officially nominated for Best Actor in a Television Series  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Noah Wyle  The Pitt",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactdra-2026-12-07-stek",
+    "description": "This market will settle to Yes if Sterling K. Brown (Paradise) is officially nominated for Best Actor in a Television Series  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Sterling K. Brown  Paradise",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactdra-2026-12-07-bilcru",
+    "description": "This market will settle to Yes if Billy Crudup (The Morning Show) is officially nominated for Best Actor in a Television Series  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Billy Crudup  The Morning Show",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactdra-2026-12-07-garold",
+    "description": "This market will settle to Yes if Gary Oldman (Slow Horses) is officially nominated for Best Actor in a Television Series  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Gary Oldman  Slow Horses",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactdra-2026-12-07-petcla",
+    "description": "This market will settle to Yes if Peter Claffey (A Knight of the Seven Kingdoms) is officially nominated for Best Actor in a Television Series  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Peter Claffey  A Knight of the Seven Kingdoms",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactdra-2026-12-07-tomhid",
+    "description": "This market will settle to Yes if Tom Hiddleston (The Night Manager) is officially nominated for Best Actor in a Television Series  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Tom Hiddleston  The Night Manager",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactdra-2026-12-07-jonham",
+    "description": "This market will settle to Yes if Jon Hamm (Your Friends & Neighbors) is officially nominated for Best Actor in a Television Series  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Jon Hamm  Your Friends & Neighbors",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactdra-2026-12-07-joeedg",
+    "description": "This market will settle to Yes if Joel Edgerton (Dark Matter) is officially nominated for Best Actor in a Television Series  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Joel Edgerton  Dark Matter",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactdra-2026-12-07-rufsew",
+    "description": "This market will settle to Yes if Rufus Sewell (The Diplomat) is officially nominated for Best Actor in a Television Series  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Rufus Sewell  The Diplomat",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-tvactredra-2026-12-07",
+  "title": "Golden Globe Nominees: Best Actress  Television Drama",
+  "event_fields": [
+   "active",
+   "archived",
+   "category",
+   "chatChannel",
+   "closed",
+   "combos",
+   "createdAt",
+   "description",
+   "endDate",
+   "fixtureId",
+   "hidden",
+   "id",
+   "image",
+   "insiderTradingRules",
+   "liveEndTime",
+   "liveStartTime",
+   "marketCounts",
+   "marketGroups",
+   "markets",
+   "participants",
+   "payoutEstimateMessage",
+   "payoutEstimateTime",
+   "period",
+   "seriesSlug",
+   "slug",
+   "sortType",
+   "startDate",
+   "startTime",
+   "streamProvider",
+   "streamRequiresAuth",
+   "tags",
+   "teams",
+   "ticker",
+   "title",
+   "updatedAt"
+  ],
+  "contracts": [
+   {
+    "slug": "tac-globes-nom-tvactredra-2026-12-07-kerrus",
+    "description": "This market will settle to Yes if Keri Russell (The Diplomat) is officially nominated for Best Actress in a Television Series  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Keri Russell  The Diplomat",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactredra-2026-12-07-emmdar",
+    "description": "This market will settle to Yes if Emma DArcy (House of the Dragon) is officially nominated for Best Actress in a Television Series  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Emma DArcy  House of the Dragon",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactredra-2026-12-07-nickid",
+    "description": "This market will settle to Yes if Nicole Kidman (Scarpetta) is officially nominated for Best Actress in a Television Series  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Nicole Kidman  Scarpetta",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactredra-2026-12-07-rebfer",
+    "description": "This market will settle to Yes if Rebecca Ferguson (Silo) is officially nominated for Best Actress in a Television Series  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Rebecca Ferguson  Silo",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactredra-2026-12-07-chainf",
+    "description": "This market will settle to Yes if Chase Infiniti (The Testaments) is officially nominated for Best Actress in a Television Series  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Chase Infiniti  The Testaments",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactredra-2026-12-07-myhind",
+    "description": "This market will settle to Yes if Myhala (Industry) is officially nominated for Best Actress in a Television Series  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Myhala  Industry",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactredra-2026-12-07-carcoo",
+    "description": "This market will settle to Yes if Carrie Coon (The Gilded Age) is officially nominated for Best Actress in a Television Series  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Carrie Coon  The Gilded Age",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactredra-2026-12-07-katbat",
+    "description": "This market will settle to Yes if Kathy Bates (Matlock) is officially nominated for Best Actress in a Television Series  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Kathy Bates  Matlock",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactredra-2026-12-07-zeneup",
+    "description": "This market will settle to Yes if Zendaya (Euphoria) is officially nominated for Best Actress in a Television Series  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Zendaya  Euphoria",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvactredra-2026-12-07-micpfe",
+    "description": "This market will settle to Yes if Michelle Pfeiffer (The Madison) is officially nominated for Best Actress in a Television Series  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Michelle Pfeiffer  The Madison",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-tvdra-2026-12-07",
+  "title": "Golden Globe Nominees: Best Television Series  Drama",
+  "event_fields": [
+   "active",
+   "archived",
+   "category",
+   "chatChannel",
+   "closed",
+   "combos",
+   "createdAt",
+   "description",
+   "endDate",
+   "fixtureId",
+   "hidden",
+   "id",
+   "image",
+   "insiderTradingRules",
+   "liveEndTime",
+   "liveStartTime",
+   "marketCounts",
+   "marketGroups",
+   "markets",
+   "participants",
+   "payoutEstimateMessage",
+   "payoutEstimateTime",
+   "period",
+   "seriesSlug",
+   "slug",
+   "sortType",
+   "startDate",
+   "startTime",
+   "streamProvider",
+   "streamRequiresAuth",
+   "tags",
+   "teams",
+   "ticker",
+   "title",
+   "updatedAt"
+  ],
+  "contracts": [
+   {
+    "slug": "tac-globes-nom-tvdra-2026-12-07-dipdip",
+    "description": "This market will settle to Yes if The Diplomat is officially nominated for Best Television Series  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Diplomat",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvdra-2026-12-07-slohor",
+    "description": "This market will settle to Yes if Slow Horses is officially nominated for Best Television Series  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Slow Horses",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvdra-2026-12-07-houdra",
+    "description": "This market will settle to Yes if House of the Dragon is officially nominated for Best Television Series  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "House of the Dragon",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvdra-2026-12-07-pitpit",
+    "description": "This market will settle to Yes if The Pitt is officially nominated for Best Television Series  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Pitt",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvdra-2026-12-07-eupeup",
+    "description": "This market will settle to Yes if Euphoria is officially nominated for Best Television Series  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Euphoria",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvdra-2026-12-07-youfri",
+    "description": "This market will settle to Yes if Your Friends & Neighbors is officially nominated for Best Television Series  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Your Friends & Neighbors",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvdra-2026-12-07-gilage",
+    "description": "This market will settle to Yes if The Gilded Age is officially nominated for Best Television Series  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Gilded Age",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvdra-2026-12-07-parpar",
+    "description": "This market will settle to Yes if Paradise is officially nominated for Best Television Series  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Paradise",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvdra-2026-12-07-knisev",
+    "description": "This market will settle to Yes if A Knight of the Seven Kingdoms is officially nominated for Best Television Series  Drama at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "A Knight of the Seven Kingdoms",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-tvsupactre-2026-12-07",
+  "title": "Golden Globe Nominees: Best Supporting Actress  Television",
+  "event_fields": [
+   "active",
+   "archived",
+   "category",
+   "chatChannel",
+   "closed",
+   "combos",
+   "createdAt",
+   "description",
+   "endDate",
+   "fixtureId",
+   "hidden",
+   "id",
+   "image",
+   "insiderTradingRules",
+   "liveEndTime",
+   "liveStartTime",
+   "marketCounts",
+   "marketGroups",
+   "markets",
+   "participants",
+   "payoutEstimateMessage",
+   "payoutEstimateTime",
+   "period",
+   "seriesSlug",
+   "slug",
+   "sortType",
+   "startDate",
+   "startTime",
+   "streamProvider",
+   "streamRequiresAuth",
+   "tags",
+   "teams",
+   "ticker",
+   "title",
+   "updatedAt"
+  ],
+  "contracts": [
+   {
+    "slug": "tac-globes-nom-tvsupactre-2026-12-07-conzim",
+    "description": "This market will settle to Yes if Constance Zimmer (Love Story) is officially nominated for Best Supporting Actress on Television at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Constance Zimmer  Love Story",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvsupactre-2026-12-07-katofl",
+    "description": "This market will settle to Yes if Kate OFlynn (Widows Bay) is officially nominated for Best Supporting Actress on Television at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Kate OFlynn  Widows Bay",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvsupactre-2026-12-07-youyuh",
+    "description": "This market will settle to Yes if Youn Yuh-jung (Beef) is officially nominated for Best Supporting Actress on Television at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Youn Yuh-jung  Beef",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvsupactre-2026-12-07-joysun",
+    "description": "This market will settle to Yes if Joy Sunday (DTF St. Louis) is officially nominated for Best Supporting Actress on Television at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Joy Sunday  DTF St. Louis",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvsupactre-2026-12-07-hanein",
+    "description": "This market will settle to Yes if Hannah Einbinder (Hacks) is officially nominated for Best Supporting Actress on Television at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Hannah Einbinder  Hacks",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvsupactre-2026-12-07-lincar",
+    "description": "This market will settle to Yes if Linda Cardellini (DTF St. Louis) is officially nominated for Best Supporting Actress on Television at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Linda Cardellini  DTF St. Louis",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvsupactre-2026-12-07-alljan",
+    "description": "This market will settle to Yes if Allison Janney (The Diplomat) is officially nominated for Best Supporting Actress on Television at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Allison Janney  The Diplomat",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvsupactre-2026-12-07-jeswil",
+    "description": "This market will settle to Yes if Jessica Williams (Shrinking) is officially nominated for Best Supporting Actress on Television at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Jessica Williams  Shrinking",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvsupactre-2026-12-07-scajoh",
+    "description": "This market will settle to Yes if Scarlett Johansson (Paper Tiger) is officially nominated for Best Supporting Actress on Television at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Scarlett Johansson  Paper Tiger",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvsupactre-2026-12-07-micpfe",
+    "description": "This market will settle to Yes if Michelle Pfeiffer (Margos Got Money Troubles) is officially nominated for Best Supporting Actress on Television at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Michelle Pfeiffer  Margos Got Money Troubles",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-tvsupactre-2026-12-07-katlan",
+    "description": "This market will settle to Yes if Katherine LaNasa (The Pitt) is officially nominated for Best Supporting Actress on Television at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Katherine LaNasa  The Pitt",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-nonen-2026-12-07",
+  "title": "Golden Globe Nominees: Best Motion Picture - Non-English Language",
+  "event_fields": [
+   "active",
+   "archived",
+   "category",
+   "chatChannel",
+   "closed",
+   "combos",
+   "createdAt",
+   "description",
+   "endDate",
+   "fixtureId",
+   "hidden",
+   "id",
+   "image",
+   "insiderTradingRules",
+   "liveEndTime",
+   "liveStartTime",
+   "marketCounts",
+   "marketGroups",
+   "markets",
+   "participants",
+   "payoutEstimateMessage",
+   "payoutEstimateTime",
+   "period",
+   "seriesSlug",
+   "slug",
+   "sortType",
+   "startDate",
+   "startTime",
+   "streamProvider",
+   "streamRequiresAuth",
+   "tags",
+   "teams",
+   "ticker",
+   "title",
+   "updatedAt"
+  ],
+  "contracts": [
+   {
+    "slug": "tac-globes-nom-nonen-2026-12-07-fjofjo",
+    "description": "This market will settle to Yes if Fjord is officially nominated for Best Motion Picture  Non-English Language at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Fjord",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-nonen-2026-12-07-minmin",
+    "description": "This market will settle to Yes if Minotaur is officially nominated for Best Motion Picture  Non-English Language at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Minotaur",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-nonen-2026-12-07-labol",
+    "description": "This market will settle to Yes if La Bola Negra is officially nominated for Best Motion Picture  Non-English Language at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "La Bola Negra",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-boxoff-2026-12-07",
+  "title": "Golden Globe Nominees: Cinematic and Box Office Achievement",
+  "event_fields": [
+   "active",
+   "archived",
+   "category",
+   "chatChannel",
+   "closed",
+   "combos",
+   "createdAt",
+   "description",
+   "endDate",
+   "fixtureId",
+   "hidden",
+   "id",
+   "image",
+   "insiderTradingRules",
+   "liveEndTime",
+   "liveStartTime",
+   "marketCounts",
+   "marketGroups",
+   "markets",
+   "participants",
+   "payoutEstimateMessage",
+   "payoutEstimateTime",
+   "period",
+   "seriesSlug",
+   "slug",
+   "sortType",
+   "startDate",
+   "startTime",
+   "streamProvider",
+   "streamRequiresAuth",
+   "tags",
+   "teams",
+   "ticker",
+   "title",
+   "updatedAt"
+  ],
+  "contracts": [
+   {
+    "slug": "tac-globes-nom-boxoff-2026-12-07-toysto",
+    "description": "This market will settle to Yes if Toy Story 5 is officially nominated for the award for Cinematic and Box Office Achievement at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Toy Story 5",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-boxoff-2026-12-07-spibra",
+    "description": "This market will settle to Yes if Spider-Man: Brand New Day is officially nominated for the award for Cinematic and Box Office Achievement at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Spider-Man: Brand New Day",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-actmc-2026-12-07",
+  "title": "Golden Globe Nominees: Best Actor  Musical or Comedy",
+  "event_fields": [
+   "active",
+   "archived",
+   "category",
+   "chatChannel",
+   "closed",
+   "combos",
+   "createdAt",
+   "description",
+   "endDate",
+   "fixtureId",
+   "hidden",
+   "id",
+   "image",
+   "insiderTradingRules",
+   "liveEndTime",
+   "liveStartTime",
+   "marketCounts",
+   "marketGroups",
+   "markets",
+   "participants",
+   "payoutEstimateMessage",
+   "payoutEstimateTime",
+   "period",
+   "seriesSlug",
+   "slug",
+   "sortType",
+   "startDate",
+   "startTime",
+   "streamProvider",
+   "streamRequiresAuth",
+   "tags",
+   "teams",
+   "ticker",
+   "title",
+   "updatedAt"
+  ],
+  "contracts": [
+   {
+    "slug": "tac-globes-nom-actmc-2026-12-07-ryagos",
+    "description": "This market will settle to Yes if Ryan Gosling (Project Hail Mary) is officially nominated for Best Actor in a Motion Picture  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Ryan Gosling  Project Hail Mary",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-actmc-2026-12-07-johmal",
+    "description": "This market will settle to Yes if John Malkovich (Wild Horse Nine) is officially nominated for Best Actor in a Motion Picture  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "John Malkovich  Wild Horse Nine",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-actmc-2026-12-07-setrog",
+    "description": "This market will settle to Yes if Seth Rogen (The Invite) is officially nominated for Best Actor in a Motion Picture  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Seth Rogen  The Invite",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-actmc-2026-12-07-domses",
+    "description": "This market will settle to Yes if Dominic Sessa (Tony) is officially nominated for Best Actor in a Motion Picture  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Dominic Sessa  Tony",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-actmc-2026-12-07-brapit",
+    "description": "This market will settle to Yes if Brad Pitt (The Further Mis-Adventures of Cliff Booth) is officially nominated for Best Actor in a Motion Picture  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Brad Pitt  The Further Mis-Adventures of Cliff Booth",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-actmc-2026-12-07-yurbor",
+    "description": "This market will settle to Yes if Yura Borisov (Artificial) is officially nominated for Best Actor in a Motion Picture  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Yura Borisov  Artificial",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-actmc-2026-12-07-tomcru",
+    "description": "This market will settle to Yes if Tom Cruise (Digger) is officially nominated for Best Actor in a Motion Picture  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Tom Cruise  Digger",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-actmc-2026-12-07-antipp",
+    "description": "This market will settle to Yes if Anthony Ippolito (I Play Rocky) is officially nominated for Best Actor in a Motion Picture  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Anthony Ippolito  I Play Rocky",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-actremc-2026-12-07",
+  "title": "Golden Globe Nominees: Best Actress  Musical or Comedy",
+  "event_fields": [
+   "active",
+   "archived",
+   "category",
+   "chatChannel",
+   "closed",
+   "combos",
+   "createdAt",
+   "description",
+   "endDate",
+   "fixtureId",
+   "hidden",
+   "id",
+   "image",
+   "insiderTradingRules",
+   "liveEndTime",
+   "liveStartTime",
+   "marketCounts",
+   "marketGroups",
+   "markets",
+   "participants",
+   "payoutEstimateMessage",
+   "payoutEstimateTime",
+   "period",
+   "seriesSlug",
+   "slug",
+   "sortType",
+   "startDate",
+   "startTime",
+   "streamProvider",
+   "streamRequiresAuth",
+   "tags",
+   "teams",
+   "ticker",
+   "title",
+   "updatedAt"
+  ],
+  "contracts": [
+   {
+    "slug": "tac-globes-nom-actremc-2026-12-07-indnav",
+    "description": "This market will settle to Yes if Inde Navarrette (Obsession) is officially nominated for Best Actress in a Motion Picture  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Inde Navarrette  Obsession",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-actremc-2026-12-07-oliwil",
+    "description": "This market will settle to Yes if Olivia Wilde (The Invite) is officially nominated for Best Actress in a Motion Picture  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Olivia Wilde  The Invite",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-actremc-2026-12-07-merstr",
+    "description": "This market will settle to Yes if Meryl Streep (The Devil Wears Prada 2) is officially nominated for Best Actress in a Motion Picture  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Meryl Streep  The Devil Wears Prada 2",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-actremc-2026-12-07-olicol",
+    "description": "This market will settle to Yes if Olivia Colman (Wicker) is officially nominated for Best Actress in a Motion Picture  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Olivia Colman  Wicker",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-actremc-2026-12-07-annhat",
+    "description": "This market will settle to Yes if Anne Hathaway (The Devil Wears Prada 2) is officially nominated for Best Actress in a Motion Picture  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Anne Hathaway  The Devil Wears Prada 2",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-actremc-2026-12-07-julmoo",
+    "description": "This market will settle to Yes if Julianne Moore (The Debut) is officially nominated for Best Actress in a Motion Picture  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Julianne Moore  The Debut",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-picmc-2026-12-07",
+  "title": "Golden Globe Nominees: Best Motion Picture  Musical or Comedy",
+  "event_fields": [
+   "active",
+   "archived",
+   "category",
+   "chatChannel",
+   "closed",
+   "combos",
+   "createdAt",
+   "description",
+   "endDate",
+   "fixtureId",
+   "hidden",
+   "id",
+   "image",
+   "insiderTradingRules",
+   "liveEndTime",
+   "liveStartTime",
+   "marketCounts",
+   "marketGroups",
+   "markets",
+   "participants",
+   "payoutEstimateMessage",
+   "payoutEstimateTime",
+   "period",
+   "seriesSlug",
+   "slug",
+   "sortType",
+   "startDate",
+   "startTime",
+   "streamProvider",
+   "streamRequiresAuth",
+   "tags",
+   "teams",
+   "ticker",
+   "title",
+   "updatedAt"
+  ],
+  "contracts": [
+   {
+    "slug": "tac-globes-nom-picmc-2026-12-07-prohai",
+    "description": "This market will settle to Yes if Project Hail Mary is officially nominated for Best Motion Picture  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Project Hail Mary",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-picmc-2026-12-07-wilhor",
+    "description": "This market will settle to Yes if Wild Horse Nine is officially nominated for Best Motion Picture  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Wild Horse Nine",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-picmc-2026-12-07-furmis",
+    "description": "This market will settle to Yes if The Further Mis-Adventures of Cliff Booth is officially nominated for Best Motion Picture  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Further Mis-Adventures of Cliff Booth",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-picmc-2026-12-07-debdeb",
+    "description": "This market will settle to Yes if The Debut is officially nominated for Best Motion Picture  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Debut",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-picmc-2026-12-07-digdig",
+    "description": "This market will settle to Yes if Digger is officially nominated for Best Motion Picture  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Digger",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-picmc-2026-12-07-obsobs",
+    "description": "This market will settle to Yes if Obsession is officially nominated for Best Motion Picture  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Obsession",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-picmc-2026-12-07-tenlov",
+    "description": "This market will settle to Yes if Tender Loving Care is officially nominated for Best Motion Picture  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Tender Loving Care",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-picmc-2026-12-07-dradra",
+    "description": "This market will settle to Yes if The Drama is officially nominated for Best Motion Picture  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Drama",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-picmc-2026-12-07-ipla",
+    "description": "This market will settle to Yes if I Play Rocky is officially nominated for Best Motion Picture  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "I Play Rocky",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   },
+   {
+    "slug": "tac-globes-nom-picmc-2026-12-07-invinv",
+    "description": "This market will settle to Yes if The Invite is officially nominated for Best Motion Picture  Musical or Comedy at the 84th Golden Globe Awards. Outcome sourced from Golden Globes.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Invite",
+    "outcomes": "[\"Yes\",\"No\"]",
+    "minimumTradeQty": 0.01
+   }
+  ]
+ }
+]

@@ -320,7 +320,7 @@ class UniversalBothSidesController:
                 and ev.collateral_return_type == "MECNET"
                 and spec.cardinality_source == "exchange_mutually_exclusive"
             )
-            terms_ok = explicitly_verified
+            terms_ok = explicitly_verified or spec.cardinality_source.startswith("settlement_binding:")
             admissible_ks = spec.admissible_k_bounds or (spec.cardinality_k,)
             worst_tie_buf = 0 if explicitly_verified else max(0, max(admissible_ks) - spec.cardinality_k)
 
@@ -911,6 +911,7 @@ class UniversalBothSidesController:
                         side=side,
                         quantity=q_frac,
                         limit_price=worst_px,
+                        planned_average_price=gross_cash / q_frac,
                         post_only=False,
                         upfront_fee_usd=up_f,
                         net_fee_usd=net_f,
@@ -1358,6 +1359,47 @@ class UniversalBothSidesController:
             )
         return out
 
+    def _unbound_payout_queries(self, snapshot: UniversalSnapshot, venue_cash: float) -> list[BothSidesDecision]:
+        """Price the settlement information on an explicit basket at displayed depth."""
+        out = []
+        for event in snapshot.events:
+            if not event.metadata.get("unbound_payout_group"):
+                continue
+            bids = sorted(((float(m.best_bid - self.pmus_fees.taker_fee_upfront(m.best_bid)),
+                            float(m.bid_qty), m.market_id)
+                           for m in event.markets if m.best_bid and m.bid_qty > 0), reverse=True)
+            net_sum, depth, best = 0.0, float("inf"), 0.0
+            chosen = None
+            for count, (net_bid, size, _) in enumerate(bids, 1):
+                net_sum += net_bid
+                depth = min(depth, size)
+                bp = count - net_sum
+                if bp <= 0 or count < 2 or net_sum <= 1:
+                    continue
+                q = int(100 * min(depth, venue_cash / bp)) / 100
+                conditional = q * (net_sum - 1)
+                if conditional > best:
+                    best = conditional
+                    chosen = (count, q, net_sum)
+            if chosen is None:
+                continue
+            count, q, threshold = chosen
+            mids = [m for _, _, m in bids[:count]]
+            out.append(BothSidesDecision(
+                decision_id=f"payout-scope:{event.event_id}", action_kind=DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL,
+                strategy_family="settlement_scope", category=event.category, venues=(event.venue,),
+                calibration_kind=CalibrationKind.UNCALIBRATED_PRIOR, funded_policy=None, legs=(),
+                certified_gross_surplus_usd=0.0, certified_net_surplus_upfront_usd=0.0,
+                certified_net_surplus_after_rebate_usd=0.0, reverse_kl_optimal_fraction=0.0,
+                reverse_kl_robust_log_growth=0.0, upper_bound_surplus_usd=q*threshold,
+                remaining_improvement_gap_usd=q*threshold, funded_voi_nats=0.0, funded_voi_mi_nats=0.0,
+                recommended_signal_query=f"verify_joint_payout_bound:{event.event_id}",
+                provenance_tag=ProvenanceTag(obs_deps=frozenset({snapshot.snapshot_id}), rule_deps=event.rule_doc_deps),
+                diagnostics={"market_ids": mids, "equal_quantity": q, "break_even_total_payout": threshold,
+                             "pnl_at_unit_total_payout": best, "pnl_if_all_pay": q*(threshold-count)}
+            ))
+        return out
+
     def run_cycle(
         self,
         snapshot: UniversalSnapshot,
@@ -1432,6 +1474,7 @@ class UniversalBothSidesController:
             capital_shadow_price_lambda=capital_shadow_price_lambda,
         )
         decisions.extend(sub_decs)
+        decisions.extend(self._unbound_payout_queries(snapshot, pmus_budget_usd))
 
         # 2. All-Leg-Count Exact-Residual & Entailment-Covered Two-Sided RFQ Pricing (Rule 5.3(n) compliant!)
         rfq_decs, rfq_plans = self._evaluate_covered_rfqs(
@@ -1734,7 +1777,14 @@ class UniversalBothSidesController:
                 if cid in rfq_plan_by_cid:
                     pl_x = rfq_plan_by_cid[cid]
                     assert pl_x.requested_qty_contracts is not None
-                    add_shorts.append((pl_x.constituent_signed_legs, float(pl_x.requested_qty_contracts)))
+                    q = float(pl_x.requested_qty_contracts)
+                    strip = pl_x.policy.diagnostics.get("retained_payout_strip") if pl_x.policy else None
+                    if strip:
+                        parent, retained = strip
+                        add_shorts.append((parent, retained))
+                        q -= retained
+                    if q > 0:
+                        add_shorts.append((pl_x.constituent_signed_legs, q))
                 elif cid in pmus_exit_by_cid:
                     ex_slices.append(pmus_exit_by_cid[cid])
             if not add_shorts and not ex_slices:

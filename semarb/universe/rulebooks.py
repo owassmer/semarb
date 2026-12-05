@@ -104,7 +104,7 @@ DEFAULT_SEC_CIKS: Mapping[str, str] = {
 # --------------------------------------------------------------------------- #
 
 
-PMUS_TERMS_PARSER_VERSION = "v3_open_world_provenance"
+PMUS_TERMS_PARSER_VERSION = "v5_scoped_settlement"
 
 _PDF_SECTION_HEADERS = (
     "Underlying",
@@ -194,29 +194,23 @@ def parse_pmus_product_terms_text(raw_text: str) -> tuple[str, dict[str, str], t
     if "tiebreak" in full_low:
         sections["has_tiebreak_rule"] = "true"
 
-    legal_blob = " ".join((title.lower(), product_name_low, underlying_low, sections.get("settlement", "").lower()))
-    is_single_winner_legal = (
-        not is_param_rank_template
-        and any(
-            tok in legal_blob
-            for tok in (
-                "mutually exclusive",
-                "only one",
-                "single winner",
-                "election winner",
-                "election nomination winner",
-                "person of the year",
-                "title award contracts",
-                "title event contracts",
-                "ministerial leader after election",
-            )
-        )
-        and not any(
-            tok in legal_blob
-            for tok in ("qualification contract", "qualifier contract", "qualify for", "cumulative", "achievement", "statistic")
-        )
+    # A template can describe several listing forms. Its conditional payout
+    # clause binds only when the venue independently identifies that form.
+    normalized = " ".join(full_low.replace("\u200b", "").split())
+    conditional = re.search(
+        r"(?:in the case of (?:a |an )?|if (?:the |a )?contract is (?:listed as part of a set of |structured as )?|"
+        r"where the contract is listed as part of a set of )mutually exclusive",
+        normalized,
     )
-    if is_single_winner_legal:
+    if conditional:
+        sections["exclusivity_scope"] = "requires_listing_binding"
+    # Grouping several questions under one product does not bind the shared
+    # result or prevent several independent Yes payouts. Only an unconditional
+    # assertion about all contracts for one event establishes that relation.
+    all_event_outcomes = re.search(
+        r"all outcome contracts for a given \{event\} are mutually exclusive", normalized
+    )
+    if all_event_outcomes and not conditional:
         sections["is_mutually_exclusive_single_winner"] = "true"
         sections["cardinality_k"] = "1"
 

@@ -1,0 +1,189 @@
+{
+ "snapshot": "usnap_1796434714160_3a286ac8",
+ "venues": {
+  "kalshi": {
+   "AI": {
+    "markets": 9,
+    "quoted": 9,
+    "two_sided": 7,
+    "displayed_size": 9
+   },
+   "Business": {
+    "markets": 1,
+    "quoted": 1,
+    "two_sided": 1,
+    "displayed_size": 1
+   },
+   "Climate and Weather": {
+    "markets": 1583,
+    "quoted": 1583,
+    "two_sided": 1139,
+    "displayed_size": 1583
+   },
+   "Commodities": {
+    "markets": 1499,
+    "quoted": 1417,
+    "two_sided": 844,
+    "displayed_size": 1417
+   },
+   "Companies": {
+    "markets": 575,
+    "quoted": 575,
+    "two_sided": 450,
+    "displayed_size": 575
+   },
+   "Crypto": {
+    "markets": 4998,
+    "quoted": 4968,
+    "two_sided": 1306,
+    "displayed_size": 4968
+   },
+   "Economics": {
+    "markets": 4793,
+    "quoted": 4788,
+    "two_sided": 3794,
+    "displayed_size": 4788
+   },
+   "Elections": {
+    "markets": 25939,
+    "quoted": 22941,
+    "two_sided": 17605,
+    "displayed_size": 22941
+   },
+   "Entertainment": {
+    "markets": 8576,
+    "quoted": 8443,
+    "two_sided": 5614,
+    "displayed_size": 8443
+   },
+   "Financials": {
+    "markets": 16685,
+    "quoted": 13255,
+    "two_sided": 7519,
+    "displayed_size": 13255
+   },
+   "Health": {
+    "markets": 15,
+    "quoted": 15,
+    "two_sided": 13,
+    "displayed_size": 15
+   },
+   "Mentions": {
+    "markets": 1829,
+    "quoted": 1829,
+    "two_sided": 1824,
+    "displayed_size": 1829
+   },
+   "Politics": {
+    "markets": 4162,
+    "quoted": 4162,
+    "two_sided": 3655,
+    "displayed_size": 4162
+   },
+   "Science and Technology": {
+    "markets": 1352,
+    "quoted": 1327,
+    "two_sided": 963,
+    "displayed_size": 1327
+   },
+   "Social": {
+    "markets": 18,
+    "quoted": 18,
+    "two_sided": 13,
+    "displayed_size": 18
+   },
+   "Sports": {
+    "markets": 94375,
+    "quoted": 81008,
+    "two_sided": 47994,
+    "displayed_size": 81008
+   },
+   "Transportation": {
+    "markets": 15,
+    "quoted": 15,
+    "two_sided": 13,
+    "displayed_size": 15
+   },
+   "World": {
+    "markets": 8,
+    "quoted": 8,
+    "two_sided": 7,
+    "displayed_size": 8
+   },
+   "unknown": {
+    "markets": 2,
+    "quoted": 2,
+    "two_sided": 2,
+    "displayed_size": 2
+   }
+  },
+  "pmus": {
+   "climate": {
+    "markets": 324,
+    "quoted": 154,
+    "two_sided": 88,
+    "displayed_size": 0
+   },
+   "crypto": {
+    "markets": 1749,
+    "quoted": 844,
+    "two_sided": 515,
+    "displayed_size": 8
+   },
+   "culture": {
+    "markets": 3045,
+    "quoted": 2299,
+    "two_sided": 1347,
+    "displayed_size": 588
+   },
+   "finance": {
+    "markets": 210,
+    "quoted": 191,
+    "two_sided": 180,
+    "displayed_size": 0
+   },
+   "geopolitics": {
+    "markets": 244,
+    "quoted": 227,
+    "two_sided": 199,
+    "displayed_size": 0
+   },
+   "macro": {
+    "markets": 479,
+    "quoted": 371,
+    "two_sided": 242,
+    "displayed_size": 0
+   },
+   "politics": {
+    "markets": 2766,
+    "quoted": 857,
+    "two_sided": 725,
+    "displayed_size": 0
+   },
+   "promoted_rfq": {
+    "markets": 1363,
+    "quoted": 1058,
+    "two_sided": 1002,
+    "displayed_size": 1058
+   },
+   "science": {
+    "markets": 9,
+    "quoted": 8,
+    "two_sided": 8,
+    "displayed_size": 0
+   },
+   "sports": {
+    "markets": 13505,
+    "quoted": 11438,
+    "two_sided": 8411,
+    "displayed_size": 294
+   },
+   "technology": {
+    "markets": 384,
+    "quoted": 212,
+    "two_sided": 88,
+    "displayed_size": 0
+   }
+  }
+ }
+}

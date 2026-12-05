@@ -416,4 +416,13 @@ theorem prefix_cash_feasibility_under_partial_release
     ((C_2 ≤ B_0 + R_actual) → (0 ≤ B_0 ∧ 0 ≤ B_0 + R_actual ∧ 0 ≤ B_0 + R_actual - C_2)) := by
   refine ⟨fun h => by linarith, fun h => ⟨hB0, by linarith, by linarith⟩⟩
 
+/-- After selling q units of H, a units of the remaining payoff P − H can be
+    reserved exactly when the original portfolio covers a P and (q − a) H jointly.
+    R already includes every earlier promise. This identity is pointwise, with
+    no assumption about probabilities, binary settlement, or the size of H. -/
+theorem retained_parent_payoff_iff_joint_delivery {Ω : Type*} (R P H : Ω → ℝ) (q a : ℝ) :
+    (∀ ω, a * (P ω - H ω) ≤ R ω - q * H ω) ↔
+    (∀ ω, a * P ω + (q - a) * H ω ≤ R ω) := by
+  constructor <;> intro h ω <;> specialize h ω <;> nlinarith
+
 end SemArb

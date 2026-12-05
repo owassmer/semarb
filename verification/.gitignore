@@ -1,0 +1,9 @@
+/original-acquisition/
+/live-run/
+**/*checkpoint.json
+**/*state.json
+**/*.gz
+**/scope-queries.jsonl
+**/accepted-candidates.jsonl
+**/funded-replay.json
+**/retention-funded-replay.json

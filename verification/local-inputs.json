@@ -1,0 +1,22 @@
+{
+  "data/tapes/universal_shadow_24h.sqlite": {
+    "bytes": 500371456,
+    "sha256": "ca636c126642f7299462900e38f3f05cd095d2c5116167c458931c63125716ff"
+  },
+  "data/tapes/universe-audit-live.sqlite": {
+    "bytes": 133287936,
+    "sha256": "224b4f134eecdcd7011bcff2f5415fdf03ddf30c03b982ae5f46ed649027bbb6"
+  },
+  "verification/original-acquisition/public.sqlite": {
+    "bytes": 45842432,
+    "sha256": "209ecc98457f1155cf86b77b3178ccfcd9c1b98de6f85a7896c0aa219cf6e012"
+  },
+  "verification/final-live/first-snapshot.gz": {
+    "bytes": 30170915,
+    "sha256": "154f2247231983859287899877a4878f56b362d67dfdd84e3f9544e8e35468f0"
+  },
+  "verification/final-live/decision-inputs.gz": {
+    "bytes": 172224,
+    "sha256": "f5b1f59f76bf4b79d61d61241c3fb5f938c9a0f2b9e08ecca018765415668d9b"
+  }
+}

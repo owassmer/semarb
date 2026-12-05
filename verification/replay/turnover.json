@@ -1,0 +1,54 @@
+{
+  "prints": 49874,
+  "symbols": 35220,
+  "events_by_side": {
+    "SIDE_BUY": 45790,
+    "SIDE_SELL": 4084
+  },
+  "cases": {
+    "0.01": {
+      "cash": 5.744270270240984e-07,
+      "open_basis": 159.359164417781,
+      "closed_spread": 3.9092649922079996,
+      "purchases": 163,
+      "sales": 16,
+      "recycled_basis": 21.022289993260003,
+      "max_locked": 159.359164417781,
+      "deployed": 180.38145441104092,
+      "open_contracts": 140
+    },
+    "0.05": {
+      "cash": 9.68125962188957e-07,
+      "open_basis": 159.328780544667,
+      "closed_spread": 3.8788815127929994,
+      "purchases": 53,
+      "sales": 9,
+      "recycled_basis": 19.682189979247003,
+      "max_locked": 159.32878054466704,
+      "deployed": 179.01097052391395,
+      "open_contracts": 48
+    },
+    "0.25": {
+      "cash": 8.193680248873324e-07,
+      "open_basis": 159.335955531393,
+      "closed_spread": 3.8860563507609944,
+      "purchases": 40,
+      "sales": 7,
+      "recycled_basis": 56.14806454478101,
+      "max_locked": 159.33595553139298,
+      "deployed": 215.484020076174,
+      "open_contracts": 35
+    },
+    "1.0": {
+      "cash": 2.6599000238356407e-08,
+      "open_basis": 160.514425186672,
+      "closed_spread": 5.064525213270991,
+      "purchases": 42,
+      "sales": 6,
+      "recycled_basis": 76.174663609021,
+      "max_locked": 160.514425186672,
+      "deployed": 236.68908879569298,
+      "open_contracts": 37
+    }
+  }
+}

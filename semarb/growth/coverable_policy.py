@@ -107,6 +107,7 @@ class ConcreteOrderLeg:
     # - `maker_ask_price` (HIGH price: WE SELL when requester BUYs -> PMUS OpenAPI `"buyPrice"`)
     maker_bid_price: Fraction | None = None
     maker_ask_price: Fraction | None = None
+    planned_average_price: Fraction | None = None
 
     def __post_init__(self) -> None:
         if self.quantity <= 0:
@@ -611,6 +612,7 @@ def solve_variable_qty_subbasket_lp(
                     side="sell_yes",
                     quantity=q_i,
                     limit_price=w_px,
+                    planned_average_price=g_i / q_i,
                     post_only=False,
                     is_combo=False,
                     upfront_fee_usd=u_i,
@@ -1383,14 +1385,19 @@ def _min_portfolio_residual_under_condition(
 
     # 3) Decompose `(rem_parents, rem_obls)` into connected components over shared markets + licensed entailment edges
     adj: dict[str, set[str]] = {}
+    # Only connected components are needed here. A spanning star for a
+    # k-market factor has k-1 edges and induces the same components as a clique.
+    def connect(markets: Sequence[str]) -> None:
+        if not markets:
+            return
+        root = markets[0]
+        neighbors = adj.setdefault(root, set())
+        for market in markets[1:]:
+            neighbors.add(market)
+            adj.setdefault(market, set()).add(root)
+
     for legs, _ in rem_parents + rem_obls:
-        ms = [m for m, _ in legs]
-        for m in ms:
-            adj.setdefault(m, set())
-        for i in range(len(ms)):
-            for j in range(i + 1, len(ms)):
-                adj[ms[i]].add(ms[j])
-                adj[ms[j]].add(ms[i])
+        connect([market for market, _ in legs])
 
     active_ent_pairs: tuple[tuple[tuple[str, str], tuple[str, str]], ...] = ()
     active_card_bounds: list[tuple[tuple[str, ...], float]] = []
@@ -1410,10 +1417,7 @@ def _min_portfolio_residual_under_condition(
             rem_ms = tuple(cm for cm in cb.market_ids if cm in adj and cm not in fixed_map)
             if len(rem_ms) >= 2 and k_rem < len(rem_ms) - 1e-9:
                 active_card_bounds.append((rem_ms, max(0.0, k_rem)))
-                for i in range(len(rem_ms)):
-                    for j in range(i + 1, len(rem_ms)):
-                        adj[rem_ms[i]].add(rem_ms[j])
-                        adj[rem_ms[j]].add(rem_ms[i])
+                connect(rem_ms)
 
     visited: set[str] = set()
     var_to_comp: dict[str, int] = {}
@@ -1987,6 +1991,64 @@ def _max_combo_bid_below_frechet_floor(
     return (b - math.sqrt(disc)) / (2.0 * combo_maker_coeff)
 
 
+def signed_parent_residual_bounds(
+    parent_lots: Sequence[InventoryLot], target: Sequence[tuple[str, str]], quantity: float,
+    books: Mapping[str, OrderBookLadder], *, owned_inventory: Sequence[InventoryLot],
+    committed_obligations: Sequence[CommittedComboObligation] = (),
+) -> tuple[float, float, float] | None:
+    """Return lower and upper pricing-law values per H, and reserved units of P-H."""
+    if not parent_lots or quantity <= 0:
+        return None
+    parent = _lot_cover_literal_set(parent_lots[0])
+    child = frozenset(target)
+    if (not parent or not parent < child or len({m for m, _ in target}) != len(target)
+            or any(s not in ("SIDE_BUY", "SIDE_SELL") for _, s in target)
+            or any(_lot_cover_literal_set(l) != parent for l in parent_lots)
+            or sum(float(abs(l.net_qty)) for l in parent_lots) < quantity):
+        return None
+    lo, hi = {}, {}
+    for market, side in child:
+        book = books.get(market)
+        b = float(book.bids[0].price) if book and book.bids else 0.0
+        a = float(book.asks[0].price) if book and book.asks else 1.0
+        if not 0 <= b <= a <= 1:
+            return None
+        lo[market,side], hi[market,side] = (b,a) if side == "SIDE_BUY" else (1-a,1-b)
+    rest = child - parent
+    lower = max(0.0, sum(lo[p] for p in parent) - (len(parent)-1) - min(hi[p] for p in rest))
+    upper = min(min(hi[p] for p in parent), sum(1-lo[p] for p in rest))
+    # Certify R-qH >= a(P-H) by removing a units of P and delivering (q-a)H.
+    # This avoids enumerating any failure order or binary settlement world.
+    def supported(a: float) -> bool:
+        remaining = a
+        exits = []
+        for lot in parent_lots:
+            take = min(remaining, float(abs(lot.net_qty)))
+            if take:
+                exits.append((lot.lot_id or f"{lot.venue.value}:{lot.instrument_id}", take))
+                remaining -= take
+        return can_portfolio_support_joint_actions(
+            owned_inventory=owned_inventory, committed_obligations=committed_obligations,
+            additional_short_combos=((target,quantity-a),), exit_lot_slices=exits)
+    available = quantity
+    if committed_obligations or any(l.is_combo and l.net_qty < 0 for l in owned_inventory):
+        keys = [l.lot_id or f"{l.venue.value}:{l.instrument_id}" for l in owned_inventory if l.venue == VenueKind.PMUS]
+        if len(set(keys)) != len(keys):
+            return None
+        if not supported(quantity):
+            if not supported(0.0):
+                return None
+            a,b = 0.0,quantity
+            while b-a > max(1e-7, quantity*1e-8):
+                midpoint=(a+b)/2
+                if supported(midpoint):
+                    a=midpoint
+                else:
+                    b=midpoint
+            available=a
+    return lower*available/quantity, upper*available/quantity, available
+
+
 def price_covered_rfq_two_sided(
     rfq: LiveRFQObservation,
     *,
@@ -2139,6 +2201,8 @@ def price_covered_rfq_two_sided(
         and float(max_standalone_drawdown_usd) > 0.0
     )
 
+    chosen_strip = None
+    chosen_residual = None
     # Build expanded exact-entailment target set (`delta == 0`) + provenance map
     expanded_req_leg_set: set[tuple[str, str]] = set(req_leg_set)
     expanded_req_fixed_map: dict[str, str] = dict(req_fixed_map)
@@ -2269,10 +2333,18 @@ def price_covered_rfq_two_sided(
                 # `max_standalone_drawdown_usd`, economic delivery cost is `max(0, basis - V_res_lo)`
                 # (unlocking attainable Customer-1 asks below sunk parent cost `c_A` while strictly
                 # separating standalone floor from calibrated incremental sequence value!).
-                if using_successor_incremental_pricing and marginal_unit_basis > 1e-9:
-                    delivery_basis = max(0.0, marginal_unit_basis - succ_res_lo)
-                else:
-                    delivery_basis = marginal_unit_basis
+                pool_strip = None
+                pool_bounds = successor_residual_bounds
+                if pool_bounds is None and max_standalone_drawdown_usd and max_standalone_drawdown_usd > 0:
+                    value = signed_parent_residual_bounds(
+                        grp_lots, constituent_signed, req_qty, books_map, owned_inventory=owned_inventory,
+                        committed_obligations=committed_obligations)
+                    if value and value[0] > 0:
+                        pool_bounds = value[:2]
+                        pool_strip = (tuple(sorted(_lot_cover_literal_set(grp_lots[0]))), value[2])
+                credit = (min(pool_bounds) if pool_bounds and max_standalone_drawdown_usd
+                          and max_standalone_drawdown_usd > 0 else 0.0)
+                delivery_basis = max(0.0, marginal_unit_basis - credit)
                 effective_unit_floor = max(delivery_basis, v_keep_eff)
                 pool_ent_chain: tuple[str, ...] = ()
                 pool_ent_used = False
@@ -2290,6 +2362,8 @@ def price_covered_rfq_two_sided(
                 )
                 if best_owned is None or cand.cover_unit_cost_usd < best_owned.cover_unit_cost_usd:
                     best_owned = cand
+                    chosen_strip = pool_strip
+                    chosen_residual = pool_bounds
                     best_owned_lots = tuple(grp_lots)
                     best_owned_marginal_basis = marginal_unit_basis
                     best_owned_entailment_delta = 0.0
@@ -2356,6 +2430,8 @@ def price_covered_rfq_two_sided(
                     is_rule_53n_immediately_quotable=True,
                 )
                 if best_owned is None or cand.cover_unit_cost_usd < best_owned.cover_unit_cost_usd:
+                    chosen_strip = None
+                    chosen_residual = None
                     best_owned = cand
                     best_owned_lots = (lot,)
                     best_owned_marginal_basis = m_basis
@@ -2363,6 +2439,11 @@ def price_covered_rfq_two_sided(
                     best_owned_entailment_chain = best_match.provenance_chain
                     best_owned_entailment_used = True
                     best_owned_enc = enc_l
+
+    if successor_residual_bounds is None:
+        succ_res_lo, succ_res_hi = chosen_residual or (0.0, 0.0)
+        using_successor_incremental_pricing = bool(chosen_residual and succ_res_lo > 1e-9)
+        successor_residual_bounds = chosen_residual
 
     # 2) Search ALL k constituent legs for cheapest independent market reference cover (O(k) for ANY k <= 50!)
     best_mkt: CoverCandidate | None = None
@@ -2673,6 +2754,7 @@ def price_covered_rfq_two_sided(
             "standalone_ask_floor_usd": round(standalone_ask_floor_usd, 6),
             "incremental_sequence_surplus_usd": round(incremental_seq_surplus_usd, 6),
             "successor_incremental_pricing_active": is_incremental_below_basis,
+            "retained_payout_strip": chosen_strip if is_incremental_below_basis else None,
             "successor_residual_bounds_unit": [round(succ_res_lo, 6), round(succ_res_hi, 6)] if successor_residual_bounds is not None else None,
             "breakeven_second_customer_acceptance_prob": breakeven_c2_accept_prob,
             "capacity_certified_fractional": round(pooled_cap_cert, 6),

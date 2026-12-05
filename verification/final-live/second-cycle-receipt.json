@@ -1,0 +1,24 @@
+{
+  "recent_receipts": [
+    {
+      "policy_id": "shared_bp:pmus:asc-nba-phi-atl-2026-12-04-neg-4pt5",
+      "strategy_family": "shared_bp_orthogonal_maker",
+      "accepted": true,
+      "dry_run": true,
+      "status": "passive_shared_bp_resting",
+      "expected_settlement_floor_usd": -1.38885,
+      "realized_or_simulated_pnl_usd": 0.0,
+      "upfront_fees_usd": 0.0,
+      "buying_power_used_usd": 24.9993,
+      "block_reason": null
+    }
+  ],
+  "reconciliation": {
+    "unattributed_cash_drift_usd": 0.0,
+    "locked_open_buying_power_usd": 0.0
+  },
+  "free_bp_by_venue": {
+    "pmus": 155.4499,
+    "kalshi": 22.69
+  }
+}

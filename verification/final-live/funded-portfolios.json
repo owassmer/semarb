@@ -1,0 +1,452 @@
+{
+  "funded-replay": {
+    "snapshot": "usnap_1796435759612_78494be8",
+    "prior_book": "usnap_1796434714160_3a286ac8",
+    "prior_prints": 1393,
+    "parent_lots": 3,
+    "basis": 30.464916048000006,
+    "free_cash": 124.98498395200001,
+    "all_rfq_arities": {
+      "5": 1737,
+      "9": 735,
+      "3": 2408,
+      "16": 258,
+      "8": 943,
+      "12": 567,
+      "6": 1427,
+      "2": 3333,
+      "4": 2081,
+      "7": 1051,
+      "10": 777,
+      "11": 686,
+      "17": 201,
+      "21": 120,
+      "15": 292,
+      "19": 155,
+      "18": 145,
+      "25": 45,
+      "14": 419,
+      "29": 15,
+      "28": 27,
+      "13": 544,
+      "23": 79,
+      "26": 45,
+      "44": 51,
+      "30": 41,
+      "24": 75,
+      "33": 24,
+      "34": 20,
+      "20": 225,
+      "31": 11,
+      "32": 27,
+      "47": 1,
+      "36": 8,
+      "35": 13,
+      "22": 76,
+      "39": 6,
+      "27": 26,
+      "45": 10,
+      "41": 9,
+      "38": 7,
+      "50": 10,
+      "43": 5,
+      "37": 7,
+      "40": 4,
+      "46": 1,
+      "42": 2,
+      "48": 2
+    },
+    "positive_residual_arities": {
+      "5": 1667,
+      "9": 734,
+      "3": 2109,
+      "16": 258,
+      "8": 930,
+      "12": 563,
+      "6": 1395,
+      "2": 2394,
+      "4": 1974,
+      "7": 1024,
+      "10": 769,
+      "11": 677,
+      "17": 201,
+      "21": 120,
+      "15": 292,
+      "19": 155,
+      "18": 145,
+      "25": 45,
+      "14": 405,
+      "29": 15,
+      "28": 27,
+      "13": 538,
+      "23": 79,
+      "26": 45,
+      "44": 51,
+      "30": 41,
+      "24": 75,
+      "33": 24,
+      "34": 20,
+      "20": 225,
+      "31": 11,
+      "32": 27,
+      "47": 1,
+      "36": 8,
+      "35": 13,
+      "22": 76,
+      "39": 6,
+      "27": 26,
+      "45": 10,
+      "41": 9,
+      "38": 7,
+      "50": 10,
+      "43": 5,
+      "37": 7,
+      "40": 4,
+      "46": 1,
+      "42": 2,
+      "48": 2
+    },
+    "unique_claims": 6497,
+    "outcomes": {
+      "0.0": {
+        "receipts": [
+          {
+            "id": "covered_rfq:24d74c1e-35a",
+            "status": "rfq_quoted_awaiting_requester",
+            "accepted": true,
+            "paper": true,
+            "reason": null
+          },
+          {
+            "id": "covered_rfq:e283c7ff-368",
+            "status": "rfq_quoted_awaiting_requester",
+            "accepted": true,
+            "paper": true,
+            "reason": null
+          },
+          {
+            "id": "covered_rfq:7361aea9-b9b",
+            "status": "rfq_quoted_awaiting_requester",
+            "accepted": true,
+            "paper": true,
+            "reason": null
+          }
+        ],
+        "selected_details": [
+          {
+            "id": "covered_rfq:24d74c1e-35a",
+            "arity": 17,
+            "qty": 119.41,
+            "bid": 0.0001,
+            "ask": 0.1438
+          },
+          {
+            "id": "covered_rfq:e283c7ff-368",
+            "arity": 4,
+            "qty": 7.02,
+            "bid": 0.0001,
+            "ask": 0.1438
+          },
+          {
+            "id": "covered_rfq:7361aea9-b9b",
+            "arity": 4,
+            "qty": 7.02,
+            "bid": 0.0001,
+            "ask": 0.1438
+          }
+        ],
+        "plans": 18448,
+        "executable": 4,
+        "incremental": 0,
+        "incremental_arity": {},
+        "selected": [
+          "covered_rfq:24d74c1e-35a",
+          "covered_rfq:e283c7ff-368",
+          "covered_rfq:7361aea9-b9b"
+        ]
+      },
+      "5.0": {
+        "receipts": [
+          {
+            "id": "covered_rfq:24d74c1e-35a",
+            "status": "rfq_quoted_awaiting_requester",
+            "accepted": true,
+            "paper": true,
+            "reason": null
+          },
+          {
+            "id": "covered_rfq:e283c7ff-368",
+            "status": "rfq_quoted_awaiting_requester",
+            "accepted": true,
+            "paper": true,
+            "reason": null
+          },
+          {
+            "id": "covered_rfq:7361aea9-b9b",
+            "status": "rfq_quoted_awaiting_requester",
+            "accepted": true,
+            "paper": true,
+            "reason": null
+          }
+        ],
+        "selected_details": [
+          {
+            "id": "covered_rfq:24d74c1e-35a",
+            "arity": 17,
+            "qty": 119.41,
+            "bid": 0.0001,
+            "ask": 0.1438
+          },
+          {
+            "id": "covered_rfq:e283c7ff-368",
+            "arity": 4,
+            "qty": 7.02,
+            "bid": 0.0001,
+            "ask": 0.1438
+          },
+          {
+            "id": "covered_rfq:7361aea9-b9b",
+            "arity": 4,
+            "qty": 7.02,
+            "bid": 0.0001,
+            "ask": 0.1438
+          }
+        ],
+        "plans": 18448,
+        "executable": 4,
+        "incremental": 0,
+        "incremental_arity": {},
+        "selected": [
+          "covered_rfq:24d74c1e-35a",
+          "covered_rfq:e283c7ff-368",
+          "covered_rfq:7361aea9-b9b"
+        ]
+      }
+    }
+  },
+  "retention-funded-replay": {
+    "snapshot": "usnap_1796435759612_78494be8",
+    "prior_book": "usnap_1796434714160_3a286ac8",
+    "prior_prints": 1393,
+    "parent_lots": 4,
+    "basis": 37.131135104,
+    "free_cash": 118.318764896,
+    "all_rfq_arities": {
+      "5": 1737,
+      "9": 735,
+      "3": 2408,
+      "16": 258,
+      "8": 943,
+      "12": 567,
+      "6": 1427,
+      "2": 3333,
+      "4": 2081,
+      "7": 1051,
+      "10": 777,
+      "11": 686,
+      "17": 201,
+      "21": 120,
+      "15": 292,
+      "19": 155,
+      "18": 145,
+      "25": 45,
+      "14": 419,
+      "29": 15,
+      "28": 27,
+      "13": 544,
+      "23": 79,
+      "26": 45,
+      "44": 51,
+      "30": 41,
+      "24": 75,
+      "33": 24,
+      "34": 20,
+      "20": 225,
+      "31": 11,
+      "32": 27,
+      "47": 1,
+      "36": 8,
+      "35": 13,
+      "22": 76,
+      "39": 6,
+      "27": 26,
+      "45": 10,
+      "41": 9,
+      "38": 7,
+      "50": 10,
+      "43": 5,
+      "37": 7,
+      "40": 4,
+      "46": 1,
+      "42": 2,
+      "48": 2
+    },
+    "positive_residual_arities": {
+      "5": 1667,
+      "9": 734,
+      "3": 2109,
+      "16": 258,
+      "8": 930,
+      "12": 563,
+      "6": 1395,
+      "2": 2394,
+      "4": 1974,
+      "7": 1024,
+      "10": 769,
+      "11": 677,
+      "17": 201,
+      "21": 120,
+      "15": 292,
+      "19": 155,
+      "18": 145,
+      "25": 45,
+      "14": 405,
+      "29": 15,
+      "28": 27,
+      "13": 538,
+      "23": 79,
+      "26": 45,
+      "44": 51,
+      "30": 41,
+      "24": 75,
+      "33": 24,
+      "34": 20,
+      "20": 225,
+      "31": 11,
+      "32": 27,
+      "47": 1,
+      "36": 8,
+      "35": 13,
+      "22": 76,
+      "39": 6,
+      "27": 26,
+      "45": 10,
+      "41": 9,
+      "38": 7,
+      "50": 10,
+      "43": 5,
+      "37": 7,
+      "40": 4,
+      "46": 1,
+      "42": 2,
+      "48": 2
+    },
+    "unique_claims": 6497,
+    "outcomes": {
+      "0.0": {
+        "receipts": [
+          {
+            "id": "covered_rfq:24d74c1e-35a",
+            "status": "rfq_quoted_awaiting_requester",
+            "accepted": true,
+            "paper": true,
+            "reason": null
+          },
+          {
+            "id": "covered_rfq:e283c7ff-368",
+            "status": "rfq_quoted_awaiting_requester",
+            "accepted": true,
+            "paper": true,
+            "reason": null
+          },
+          {
+            "id": "covered_rfq:7361aea9-b9b",
+            "status": "rfq_quoted_awaiting_requester",
+            "accepted": true,
+            "paper": true,
+            "reason": null
+          }
+        ],
+        "selected_details": [
+          {
+            "id": "covered_rfq:24d74c1e-35a",
+            "arity": 17,
+            "qty": 119.41,
+            "bid": 0.0001,
+            "ask": 0.1438
+          },
+          {
+            "id": "covered_rfq:e283c7ff-368",
+            "arity": 4,
+            "qty": 7.02,
+            "bid": 0.0001,
+            "ask": 0.1438
+          },
+          {
+            "id": "covered_rfq:7361aea9-b9b",
+            "arity": 4,
+            "qty": 7.02,
+            "bid": 0.0001,
+            "ask": 0.1438
+          }
+        ],
+        "plans": 18448,
+        "executable": 4,
+        "incremental": 0,
+        "incremental_arity": {},
+        "selected": [
+          "covered_rfq:24d74c1e-35a",
+          "covered_rfq:e283c7ff-368",
+          "covered_rfq:7361aea9-b9b"
+        ]
+      },
+      "5.0": {
+        "receipts": [
+          {
+            "id": "covered_rfq:24d74c1e-35a",
+            "status": "rfq_quoted_awaiting_requester",
+            "accepted": true,
+            "paper": true,
+            "reason": null
+          },
+          {
+            "id": "covered_rfq:e283c7ff-368",
+            "status": "rfq_quoted_awaiting_requester",
+            "accepted": true,
+            "paper": true,
+            "reason": null
+          },
+          {
+            "id": "covered_rfq:7361aea9-b9b",
+            "status": "rfq_quoted_awaiting_requester",
+            "accepted": true,
+            "paper": true,
+            "reason": null
+          }
+        ],
+        "selected_details": [
+          {
+            "id": "covered_rfq:24d74c1e-35a",
+            "arity": 17,
+            "qty": 119.41,
+            "bid": 0.0001,
+            "ask": 0.1438
+          },
+          {
+            "id": "covered_rfq:e283c7ff-368",
+            "arity": 4,
+            "qty": 7.02,
+            "bid": 0.0001,
+            "ask": 0.1438
+          },
+          {
+            "id": "covered_rfq:7361aea9-b9b",
+            "arity": 4,
+            "qty": 7.02,
+            "bid": 0.0001,
+            "ask": 0.1438
+          }
+        ],
+        "plans": 18448,
+        "executable": 4,
+        "incremental": 0,
+        "incremental_arity": {},
+        "selected": [
+          "covered_rfq:24d74c1e-35a",
+          "covered_rfq:e283c7ff-368",
+          "covered_rfq:7361aea9-b9b"
+        ]
+      }
+    }
+  }
+}

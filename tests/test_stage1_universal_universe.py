@@ -59,6 +59,12 @@ def test_universe_package_is_strictly_read_only_ast() -> None:
     for py_file in files:
         src = py_file.read_text(encoding="utf-8")
         tree = ast.parse(src, filename=str(py_file))
+        # This route also serves the public signed combo definition. Permit its
+        # exact literal only as the path argument of the signed GET transport.
+        read_paths = {id(n.args[0]) for n in ast.walk(tree)
+                      if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                      and n.func.attr in {"_pmus_api_get", "_pmus_read_page"} and n.args
+                      and isinstance(n.args[0], ast.Constant) and n.args[0].value == "/v1/combos"}
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -70,7 +76,7 @@ def test_universe_package_is_strictly_read_only_ast() -> None:
                 assert node.func.attr not in forbidden_http_methods, (
                     f"Forbidden HTTP write call .{node.func.attr}() in strictly read-only {py_file}"
                 )
-            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in read_paths:
                 for lit in forbidden_literals:
                     assert lit not in node.value, f"Forbidden execution literal {lit!r} in {py_file}"
 

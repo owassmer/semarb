@@ -309,6 +309,7 @@ class PublicRFQTradePrint:
     qty_decimal: Fraction
     aggressor_side: str
     executed_at_ms: int
+    signed_legs: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -339,6 +340,12 @@ class CatalogCoverageCertificate:
     catalog_served_from_cache: bool = False
     pmus_truncated_reason: str = ""
     kalshi_truncated_reason: str = ""
+    public_trade_start_ms: int | None = None
+    public_trade_end_ms: int | None = None
+    public_trade_pages: int = 0
+    public_trade_window_complete: bool = False
+    public_trades_with_terms: int = 0
+    capture_completed_at_ms: int | None = None
 
     @property
     def is_complete(self) -> bool:

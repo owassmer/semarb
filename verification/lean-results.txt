@@ -1,0 +1,12 @@
+SequenceFinancing exit 0
+
+CapacityComboVoI exit 0
+/Users/owenwassmer/dev/semarb-verified-20261204/lean/SemArb/CapacityComboVoI.lean:246:9: warning: unused variable `hlin`
+note: this linter can be disabled with `set_option linter.unusedVariables false`
+/Users/owenwassmer/dev/semarb-verified-20261204/lean/SemArb/CapacityComboVoI.lean:300:9: warning: unused variable `htΦ`
+note: this linter can be disabled with `set_option linter.unusedVariables false`
+
+'SemArb.retained_parent_payoff_iff_joint_delivery' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SemArb.multilinear_fractional_cube_coverage_iff' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SemArb.successor_residual_incremental_delivery_pricing' depends on axioms: [propext, Classical.choice, Quot.sound]
+'SemArb.prefix_cash_feasibility_under_partial_release' depends on axioms: [propext, Classical.choice, Quot.sound]

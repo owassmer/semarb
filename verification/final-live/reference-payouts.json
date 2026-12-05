@@ -1,0 +1,1005 @@
+[
+ {
+  "event": "oscars-nom-bstsupactre-2027-01-21",
+  "contracts": [
+   {
+    "slug": "tac-oscars-nom-bstsupactre-2027-01-21-kato",
+    "description": "This market will settle to Yes if Kate O'Flynn is officially nominated for Best Supporting Actress at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Kate O'Flynn"
+   },
+   {
+    "slug": "tac-oscars-nom-bstsupactre-2027-01-21-annhat",
+    "description": "This market will settle to Yes if Anne Hathaway is officially nominated for Best Supporting Actress at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Anne Hathaway"
+   },
+   {
+    "slug": "tac-oscars-nom-bstsupactre-2027-01-21-mardi",
+    "description": "This market will settle to Yes if Mariana di Girolamo is officially nominated for Best Supporting Actress at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Mariana di Girolamo"
+   },
+   {
+    "slug": "tac-oscars-nom-bstsupactre-2027-01-21-olicol",
+    "description": "This market will settle to Yes if Olivia Colman is officially nominated for Best Supporting Actress at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Olivia Colman"
+   },
+   {
+    "slug": "tac-oscars-nom-bstsupactre-2027-01-21-betgil",
+    "description": "This market will settle to Yes if Betty Gilpin is officially nominated for Best Supporting Actress at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Betty Gilpin"
+   },
+   {
+    "slug": "tac-oscars-nom-bstsupactre-2027-01-21-marqua",
+    "description": "This market will settle to Yes if Margaret Qualley is officially nominated for Best Supporting Actress at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Margaret Qualley"
+   },
+   {
+    "slug": "tac-oscars-nom-bstsupactre-2027-01-21-pencru",
+    "description": "This market will settle to Yes if Penelope Cruz is officially nominated for Best Supporting Actress at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Penelope Cruz"
+   },
+   {
+    "slug": "tac-oscars-nom-bstsupactre-2027-01-21-sammor",
+    "description": "This market will settle to Yes if Samantha Morton is officially nominated for Best Supporting Actress at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Samantha Morton"
+   },
+   {
+    "slug": "tac-oscars-nom-bstsupactre-2027-01-21-amasey",
+    "description": "This market will settle to Yes if Amanda Seyfried is officially nominated for Best Supporting Actress at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Amanda Seyfried"
+   },
+   {
+    "slug": "tac-oscars-nom-bstsupactre-2027-01-21-taooka",
+    "description": "This market will settle to Yes if Tao Okamoto is officially nominated for Best Supporting Actress at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Tao Okamoto"
+   },
+   {
+    "slug": "tac-oscars-nom-bstsupactre-2027-01-21-indnav",
+    "description": "This market will settle to Yes if Inde Navarrette is officially nominated for Best Supporting Actress at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Inde Navarrette"
+   },
+   {
+    "slug": "tac-oscars-nom-bstsupactre-2027-01-21-gemcha",
+    "description": "This market will settle to Yes if Gemma Chan is officially nominated for Best Supporting Actress at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Gemma Chan"
+   },
+   {
+    "slug": "tac-oscars-nom-bstsupactre-2027-01-21-sanhul",
+    "description": "This market will settle to Yes if Sandra Huller is officially nominated for Best Supporting Actress at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Sandra Huller"
+   },
+   {
+    "slug": "tac-oscars-nom-bstsupactre-2027-01-21-isaros",
+    "description": "This market will settle to Yes if Isabella Rossellini is officially nominated for Best Supporting Actress at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Isabella Rossellini"
+   },
+   {
+    "slug": "tac-oscars-nom-bstsupactre-2027-01-21-dandea",
+    "description": "This market will settle to Yes if Danielle Deadwyler is officially nominated for Best Supporting Actress at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Danielle Deadwyler"
+   },
+   {
+    "slug": "tac-oscars-nom-bstsupactre-2027-01-21-zenday",
+    "description": "This market will settle to Yes if Zendaya is officially nominated for Best Supporting Actress at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Zendaya"
+   },
+   {
+    "slug": "tac-oscars-nom-bstsupactre-2027-01-21-merwev",
+    "description": "This market will settle to Yes if Merritt Wever is officially nominated for Best Supporting Actress at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Merritt Wever"
+   },
+   {
+    "slug": "tac-oscars-nom-bstsupactre-2027-01-21-parpos",
+    "description": "This market will settle to Yes if Parker Posey is officially nominated for Best Supporting Actress at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Parker Posey"
+   }
+  ],
+  "reported": 9.569946,
+  "cash_used": 18.059254362000004,
+  "stress": [
+   12.490745638,
+   9.490745638,
+   6.490745638,
+   3.490745638,
+   0.490745638,
+   -2.509254362,
+   -5.509254362,
+   -8.509254362,
+   -11.509254362,
+   -13.699254362,
+   -15.769254362,
+   -16.459254362,
+   -16.999254362,
+   -17.499254362,
+   -17.759254362,
+   -17.949254362,
+   -18.009254362,
+   -18.039254362,
+   -18.059254362
+  ]
+ },
+ {
+  "event": "oscars-nom-bstmakeup-2027-01-21",
+  "contracts": [
+   {
+    "slug": "tac-oscars-nom-bstmakeup-2027-01-21-madden",
+    "description": "This market will settle to Yes if Madden is officially nominated for Best Makeup and Hairstyling at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Madden"
+   },
+   {
+    "slug": "tac-oscars-nom-bstmakeup-2027-01-21-rose",
+    "description": "This market will settle to Yes if Rose is officially nominated for Best Makeup and Hairstyling at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Rose"
+   },
+   {
+    "slug": "tac-oscars-nom-bstmakeup-2027-01-21-socrec",
+    "description": "This market will settle to Yes if The Social Reckoning is officially nominated for Best Makeup and Hairstyling at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Social Reckoning"
+   },
+   {
+    "slug": "tac-oscars-nom-bstmakeup-2027-01-21-digger",
+    "description": "This market will settle to Yes if Digger is officially nominated for Best Makeup and Hairstyling at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Digger"
+   },
+   {
+    "slug": "tac-oscars-nom-bstmakeup-2027-01-21-odysse",
+    "description": "This market will settle to Yes if The Odyssey is officially nominated for Best Makeup and Hairstyling at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Odyssey"
+   },
+   {
+    "slug": "tac-oscars-nom-bstmakeup-2027-01-21-dunpar",
+    "description": "This market will settle to Yes if Dune: Part Three is officially nominated for Best Makeup and Hairstyling at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Dune: Part Three"
+   },
+   {
+    "slug": "tac-oscars-nom-bstmakeup-2027-01-21-wicker",
+    "description": "This market will settle to Yes if Wicker is officially nominated for Best Makeup and Hairstyling at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Wicker"
+   },
+   {
+    "slug": "tac-oscars-nom-bstmakeup-2027-01-21-werwul",
+    "description": "This market will settle to Yes if Werwulf is officially nominated for Best Makeup and Hairstyling at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Werwulf"
+   },
+   {
+    "slug": "tac-oscars-nom-bstmakeup-2027-01-21-clayfa",
+    "description": "This market will settle to Yes if Clayface is officially nominated for Best Makeup and Hairstyling at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Clayface"
+   },
+   {
+    "slug": "tac-oscars-nom-bstmakeup-2027-01-21-michae",
+    "description": "This market will settle to Yes if Michael is officially nominated for Best Makeup and Hairstyling at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Michael"
+   },
+   {
+    "slug": "tac-oscars-nom-bstmakeup-2027-01-21-ilov",
+    "description": "This market will settle to Yes if I Love Boosters is officially nominated for Best Makeup and Hairstyling at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "I Love Boosters"
+   },
+   {
+    "slug": "tac-oscars-nom-bstmakeup-2027-01-21-cryto",
+    "description": "This market will settle to Yes if Cry to Heaven is officially nominated for Best Makeup and Hairstyling at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Cry to Heaven"
+   },
+   {
+    "slug": "tac-oscars-nom-bstmakeup-2027-01-21-unabom",
+    "description": "This market will settle to Yes if UNABOMBER is officially nominated for Best Makeup and Hairstyling at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "UNABOMBER"
+   }
+  ],
+  "reported": 8.225475,
+  "cash_used": 15.626525205,
+  "stress": [
+   10.833474795,
+   7.833474795,
+   4.833474795,
+   1.833474795,
+   -1.166525205,
+   -4.166525205,
+   -7.166525205,
+   -9.956525205,
+   -12.246525205,
+   -13.956525205,
+   -15.586525205,
+   -15.606525205,
+   -15.616525205,
+   -15.626525205
+  ]
+ },
+ {
+  "event": "oscars-nom-bstdoc-2027-01-21",
+  "contracts": [
+   {
+    "slug": "tac-oscars-nom-bstdoc-2027-01-21-somi",
+    "description": "This market will settle to Yes if Sometimes, I Imagine Them All at a Party is officially nominated for Best Documentary Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Sometimes, I Imagine Them All at a Party"
+   },
+   {
+    "slug": "tac-oscars-nom-bstdoc-2027-01-21-naza",
+    "description": "This market will settle to Yes if NAZA is officially nominated for Best Documentary Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "NAZA"
+   },
+   {
+    "slug": "tac-oscars-nom-bstdoc-2027-01-21-oncupo",
+    "description": "This market will settle to Yes if Once Upon a Time in Harlem is officially nominated for Best Documentary Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Once Upon a Time in Harlem"
+   },
+   {
+    "slug": "tac-oscars-nom-bstdoc-2027-01-21-youcan",
+    "description": "This market will settle to Yes if You Can See Everything is officially nominated for Best Documentary Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "You Can See Everything"
+   },
+   {
+    "slug": "tac-oscars-nom-bstdoc-2027-01-21-14th",
+    "description": "This market will settle to Yes if 14th is officially nominated for Best Documentary Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "14th"
+   },
+   {
+    "slug": "tac-oscars-nom-bstdoc-2027-01-21-amedoc",
+    "description": "This market will settle to Yes if American Doctor is officially nominated for Best Documentary Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "American Doctor"
+   },
+   {
+    "slug": "tac-oscars-nom-bstdoc-2027-01-21-nuibea",
+    "description": "This market will settle to Yes if Nuisance Bear is officially nominated for Best Documentary Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Nuisance Bear"
+   },
+   {
+    "slug": "tac-oscars-nom-bstdoc-2027-01-21-onein",
+    "description": "This market will settle to Yes if One in a Million is officially nominated for Best Documentary Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "One in a Million"
+   },
+   {
+    "slug": "tac-oscars-nom-bstdoc-2027-01-21-musk",
+    "description": "This market will settle to Yes if Musk is officially nominated for Best Documentary Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Musk"
+   },
+   {
+    "slug": "tac-oscars-nom-bstdoc-2027-01-21-tutu",
+    "description": "This market will settle to Yes if Tutu is officially nominated for Best Documentary Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Tutu"
+   }
+  ],
+  "reported": 8.142876,
+  "cash_used": 9.9671239935,
+  "stress": [
+   11.1428760065,
+   8.1428760065,
+   5.1428760065,
+   2.1428760065,
+   -0.8571239935,
+   -3.8571239935,
+   -6.8571239935,
+   -8.4171239935,
+   -9.2871239935,
+   -9.8571239935,
+   -9.9671239935
+  ]
+ },
+ {
+  "event": "oscars-nom-bstanim-2027-01-21",
+  "contracts": [
+   {
+    "slug": "tac-oscars-nom-bstanim-2027-01-21-wildwo",
+    "description": "This market will settle to Yes if Wildwood is officially nominated for Best Animated Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Wildwood"
+   },
+   {
+    "slug": "tac-oscars-nom-bstanim-2027-01-21-toysto",
+    "description": "This market will settle to Yes if Toy Story 5 is officially nominated for Best Animated Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Toy Story 5"
+   },
+   {
+    "slug": "tac-oscars-nom-bstanim-2027-01-21-forisl",
+    "description": "This market will settle to Yes if Forgotten Island is officially nominated for Best Animated Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Forgotten Island"
+   },
+   {
+    "slug": "tac-oscars-nom-bstanim-2027-01-21-raygun",
+    "description": "This market will settle to Yes if Ray Gunn is officially nominated for Best Animated Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Ray Gunn"
+   },
+   {
+    "slug": "tac-oscars-nom-bstanim-2027-01-21-hopper",
+    "description": "This market will settle to Yes if Hoppers is officially nominated for Best Animated Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Hoppers"
+   },
+   {
+    "slug": "tac-oscars-nom-bstanim-2027-01-21-coyacm",
+    "description": "This market will settle to Yes if Coyote vs. Acme is officially nominated for Best Animated Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Coyote vs. Acme"
+   },
+   {
+    "slug": "tac-oscars-nom-bstanim-2027-01-21-tangle",
+    "description": "This market will settle to Yes if Tangles is officially nominated for Best Animated Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Tangles"
+   },
+   {
+    "slug": "tac-oscars-nom-bstanim-2027-01-21-iroboy",
+    "description": "This market will settle to Yes if Iron Boy is officially nominated for Best Animated Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Iron Boy"
+   },
+   {
+    "slug": "tac-oscars-nom-bstanim-2027-01-21-shathe",
+    "description": "This market will settle to Yes if Shaun the Sheep: The Beast of Mossy Bottom is officially nominated for Best Animated Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Shaun the Sheep: The Beast of Mossy Bottom"
+   },
+   {
+    "slug": "tac-oscars-nom-bstanim-2027-01-21-minmon",
+    "description": "This market will settle to Yes if Minions & Monsters is officially nominated for Best Animated Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Minions & Monsters"
+   }
+  ],
+  "reported": 9.45343,
+  "cash_used": 10.096569750999999,
+  "stress": [
+   12.453430249,
+   9.453430249,
+   6.453430249,
+   3.453430249,
+   0.453430249,
+   -2.546569751,
+   -5.546569751,
+   -8.546569751,
+   -9.486569751,
+   -9.816569751,
+   -10.096569751
+  ]
+ },
+ {
+  "event": "oscars-nom-bstvfx-2027-01-21",
+  "contracts": [
+   {
+    "slug": "tac-oscars-nom-bstvfx-2027-01-21-narthe",
+    "description": "This market will settle to Yes if Narnia: The Magician's Nephew is officially nominated for Best Visual Effects at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Narnia: The Magician's Nephew"
+   },
+   {
+    "slug": "tac-oscars-nom-bstvfx-2027-01-21-godmin",
+    "description": "This market will settle to Yes if Godzilla Minus Zero is officially nominated for Best Visual Effects at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Godzilla Minus Zero"
+   },
+   {
+    "slug": "tac-oscars-nom-bstvfx-2027-01-21-prohai",
+    "description": "This market will settle to Yes if Project Hail Mary is officially nominated for Best Visual Effects at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Project Hail Mary"
+   },
+   {
+    "slug": "tac-oscars-nom-bstvfx-2027-01-21-spiman",
+    "description": "This market will settle to Yes if Spider-Man: Brand New Day is officially nominated for Best Visual Effects at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Spider-Man: Brand New Day"
+   },
+   {
+    "slug": "tac-oscars-nom-bstvfx-2027-01-21-odysse",
+    "description": "This market will settle to Yes if The Odyssey is officially nominated for Best Visual Effects at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Odyssey"
+   },
+   {
+    "slug": "tac-oscars-nom-bstvfx-2027-01-21-dunpar",
+    "description": "This market will settle to Yes if Dune: Part Three is officially nominated for Best Visual Effects at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Dune: Part Three"
+   },
+   {
+    "slug": "tac-oscars-nom-bstvfx-2027-01-21-avedoo",
+    "description": "This market will settle to Yes if Avengers: Doomsday is officially nominated for Best Visual Effects at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Avengers: Doomsday"
+   }
+  ],
+  "reported": 7.54253,
+  "cash_used": 9.0376704005,
+  "stress": [
+   10.3923295995,
+   7.3923295995,
+   4.3923295995,
+   1.3923295995,
+   -1.6076704005,
+   -4.6076704005,
+   -7.6076704005,
+   -9.0376704005
+  ]
+ },
+ {
+  "event": "oscars-nom-bstscore-2027-01-21",
+  "contracts": [
+   {
+    "slug": "tac-oscars-nom-bstscore-2027-01-21-odysse",
+    "description": "This market will settle to Yes if The Odyssey is officially nominated for Best Original Score at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Odyssey"
+   },
+   {
+    "slug": "tac-oscars-nom-bstscore-2027-01-21-digger",
+    "description": "This market will settle to Yes if Digger is officially nominated for Best Original Score at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Digger"
+   },
+   {
+    "slug": "tac-oscars-nom-bstscore-2027-01-21-prohai",
+    "description": "This market will settle to Yes if Project Hail Mary is officially nominated for Best Original Score at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Project Hail Mary"
+   },
+   {
+    "slug": "tac-oscars-nom-bstscore-2027-01-21-wilhor",
+    "description": "This market will settle to Yes if Wild Horse Nine is officially nominated for Best Original Score at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Wild Horse Nine"
+   },
+   {
+    "slug": "tac-oscars-nom-bstscore-2027-01-21-whalef",
+    "description": "This market will settle to Yes if Whalefall is officially nominated for Best Original Score at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Whalefall"
+   },
+   {
+    "slug": "tac-oscars-nom-bstscore-2027-01-21-blabal",
+    "description": "This market will settle to Yes if La Bola Negra (The Black Ball) is officially nominated for Best Original Score at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "La Bola Negra"
+   },
+   {
+    "slug": "tac-oscars-nom-bstscore-2027-01-21-dunpar",
+    "description": "This market will settle to Yes if Dune: Part Three is officially nominated for Best Original Score at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Dune: Part Three"
+   },
+   {
+    "slug": "tac-oscars-nom-bstscore-2027-01-21-drama",
+    "description": "This market will settle to Yes if The Drama is officially nominated for Best Original Score at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Drama"
+   },
+   {
+    "slug": "tac-oscars-nom-bstscore-2027-01-21-behemo",
+    "description": "This market will settle to Yes if Behemoth! is officially nominated for Best Original Score at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Behemoth!"
+   },
+   {
+    "slug": "tac-oscars-nom-bstscore-2027-01-21-disday",
+    "description": "This market will settle to Yes if Disclosure Day is officially nominated for Best Original Score at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Disclosure Day"
+   },
+   {
+    "slug": "tac-oscars-nom-bstscore-2027-01-21-socrec",
+    "description": "This market will settle to Yes if The Social Reckoning is officially nominated for Best Original Score at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Social Reckoning"
+   },
+   {
+    "slug": "tac-oscars-nom-bstscore-2027-01-21-manand",
+    "description": "This market will settle to Yes if The Mandalorian and Grogu is officially nominated for Best Original Score at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Mandalorian and Grogu"
+   },
+   {
+    "slug": "tac-oscars-nom-bstscore-2027-01-21-furmis",
+    "description": "This market will settle to Yes if The Further Mis-Adventures of Cliff Booth (The Adventures of Cliff Booth) is officially nominated for Best Original Score at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Further Mis-Adventures of Cliff Booth"
+   }
+  ],
+  "reported": 6.908806,
+  "cash_used": 12.252394483500002,
+  "stress": [
+   9.7076055165,
+   6.7076055165,
+   3.7076055165,
+   0.7076055165,
+   -2.2923944835,
+   -5.2923944835,
+   -8.2923944835,
+   -9.5623944835,
+   -10.4823944835,
+   -11.1323944835,
+   -11.7823944835,
+   -12.0823944835,
+   -12.1823944835,
+   -12.2523944835
+  ]
+ },
+ {
+  "event": "oscars-nom-bstadascr-2027-01-21",
+  "contracts": [
+   {
+    "slug": "tac-oscars-nom-bstadascr-2027-01-21-toysto",
+    "description": "This market will settle to Yes if Toy Story 5 is officially nominated for Best Adapted Screenplay at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Toy Story 5"
+   },
+   {
+    "slug": "tac-oscars-nom-bstadascr-2027-01-21-whiman",
+    "description": "This market will settle to Yes if The Whisper Man is officially nominated for Best Adapted Screenplay at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Whisper Man"
+   },
+   {
+    "slug": "tac-oscars-nom-bstadascr-2027-01-21-wildwo",
+    "description": "This market will settle to Yes if Wildwood is officially nominated for Best Adapted Screenplay at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Wildwood"
+   },
+   {
+    "slug": "tac-oscars-nom-bstadascr-2027-01-21-claris",
+    "description": "This market will settle to Yes if Clarissa is officially nominated for Best Adapted Screenplay at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Clarissa"
+   },
+   {
+    "slug": "tac-oscars-nom-bstadascr-2027-01-21-odysse",
+    "description": "This market will settle to Yes if The Odyssey is officially nominated for Best Adapted Screenplay at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Odyssey"
+   },
+   {
+    "slug": "tac-oscars-nom-bstadascr-2027-01-21-invite",
+    "description": "This market will settle to Yes if The Invite is officially nominated for Best Adapted Screenplay at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Invite"
+   },
+   {
+    "slug": "tac-oscars-nom-bstadascr-2027-01-21-blabal",
+    "description": "This market will settle to Yes if La Bola Negra (The Black Ball) is officially nominated for Best Adapted Screenplay at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "La Bola Negra"
+   },
+   {
+    "slug": "tac-oscars-nom-bstadascr-2027-01-21-prohai",
+    "description": "This market will settle to Yes if Project Hail Mary is officially nominated for Best Adapted Screenplay at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Project Hail Mary"
+   },
+   {
+    "slug": "tac-oscars-nom-bstadascr-2027-01-21-furmis",
+    "description": "This market will settle to Yes if The Further Mis-Adventures of Cliff Booth (The Adventures of Cliff Booth) is officially nominated for Best Adapted Screenplay at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Further Mis-Adventures of Cliff Booth"
+   },
+   {
+    "slug": "tac-oscars-nom-bstadascr-2027-01-21-socrec",
+    "description": "This market will settle to Yes if The Social Reckoning is officially nominated for Best Adapted Screenplay at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Social Reckoning"
+   },
+   {
+    "slug": "tac-oscars-nom-bstadascr-2027-01-21-allof",
+    "description": "This market will settle to Yes if All of a Sudden is officially nominated for Best Adapted Screenplay at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "All of a Sudden"
+   },
+   {
+    "slug": "tac-oscars-nom-bstadascr-2027-01-21-ink",
+    "description": "This market will settle to Yes if Ink is officially nominated for Best Adapted Screenplay at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Ink"
+   },
+   {
+    "slug": "tac-oscars-nom-bstadascr-2027-01-21-dunpar",
+    "description": "This market will settle to Yes if Dune: Part Three is officially nominated for Best Adapted Screenplay at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Dune: Part Three"
+   },
+   {
+    "slug": "tac-oscars-nom-bstadascr-2027-01-21-cryto",
+    "description": "This market will settle to Yes if Cry to Heaven is officially nominated for Best Adapted Screenplay at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Cry to Heaven"
+   },
+   {
+    "slug": "tac-oscars-nom-bstadascr-2027-01-21-satret",
+    "description": "This market will settle to Yes if Saturn Return is officially nominated for Best Adapted Screenplay at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Saturn Return"
+   }
+  ],
+  "reported": 10.167201,
+  "cash_used": 19.197898922500002,
+  "stress": [
+   13.0621010775,
+   10.0621010775,
+   7.0621010775,
+   4.0621010775,
+   1.0621010775,
+   -1.9378989225,
+   -4.9378989225,
+   -7.9378989225,
+   -10.9378989225,
+   -13.4978989225,
+   -15.4978989225,
+   -16.7978989225,
+   -17.8978989225,
+   -18.6678989225,
+   -19.1878989225,
+   -19.1978989225
+  ]
+ },
+ {
+  "event": "oscars-nom-bstintl-2027-01-21",
+  "contracts": [
+   {
+    "slug": "tac-oscars-nom-bstintl-2027-01-21-blabal",
+    "description": "This market will settle to Yes if La Bola Negra (The Black Ball) is officially nominated for Best International Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "La Bola Negra"
+   },
+   {
+    "slug": "tac-oscars-nom-bstintl-2027-01-21-partal",
+    "description": "This market will settle to Yes if Parallel Tales is officially nominated for Best International Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Parallel Tales"
+   },
+   {
+    "slug": "tac-oscars-nom-bstintl-2027-01-21-allof",
+    "description": "This market will settle to Yes if All of a Sudden is officially nominated for Best International Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "All of a Sudden"
+   },
+   {
+    "slug": "tac-oscars-nom-bstintl-2027-01-21-dreadv",
+    "description": "This market will settle to Yes if The Dreamed Adventure is officially nominated for Best International Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Dreamed Adventure"
+   },
+   {
+    "slug": "tac-oscars-nom-bstintl-2027-01-21-poslov",
+    "description": "This market will settle to Yes if Possible Love is officially nominated for Best International Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Possible Love"
+   },
+   {
+    "slug": "tac-oscars-nom-bstintl-2027-01-21-midmea",
+    "description": "This market will settle to Yes if Midday Meal is officially nominated for Best International Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Midday Meal"
+   },
+   {
+    "slug": "tac-oscars-nom-bstintl-2027-01-21-rose",
+    "description": "This market will settle to Yes if Rose is officially nominated for Best International Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Rose"
+   },
+   {
+    "slug": "tac-oscars-nom-bstintl-2027-01-21-angh",
+    "description": "This market will settle to Yes if Angh is officially nominated for Best International Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Angh"
+   },
+   {
+    "slug": "tac-oscars-nom-bstintl-2027-01-21-grosoi",
+    "description": "This market will settle to Yes if Growth of the Soil is officially nominated for Best International Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Growth of the Soil"
+   },
+   {
+    "slug": "tac-oscars-nom-bstintl-2027-01-21-womunk",
+    "description": "This market will settle to Yes if Woman Unknown is officially nominated for Best International Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Woman Unknown"
+   },
+   {
+    "slug": "tac-oscars-nom-bstintl-2027-01-21-shamon",
+    "description": "This market will settle to Yes if Shame and Money is officially nominated for Best International Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Shame and Money"
+   },
+   {
+    "slug": "tac-oscars-nom-bstintl-2027-01-21-minota",
+    "description": "This market will settle to Yes if Minotaur is officially nominated for Best International Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Minotaur"
+   },
+   {
+    "slug": "tac-oscars-nom-bstintl-2027-01-21-father",
+    "description": "This market will settle to Yes if Fatherland is officially nominated for Best International Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Fatherland"
+   },
+   {
+    "slug": "tac-oscars-nom-bstintl-2027-01-21-bitchr",
+    "description": "This market will settle to Yes if Bitter Christmas is officially nominated for Best International Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Bitter Christmas"
+   },
+   {
+    "slug": "tac-oscars-nom-bstintl-2027-01-21-belove",
+    "description": "This market will settle to Yes if The Beloved is officially nominated for Best International Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Beloved"
+   },
+   {
+    "slug": "tac-oscars-nom-bstintl-2027-01-21-hope",
+    "description": "This market will settle to Yes if Hope is officially nominated for Best International Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Hope"
+   },
+   {
+    "slug": "tac-oscars-nom-bstintl-2027-01-21-fjord",
+    "description": "This market will settle to Yes if Fjord is officially nominated for Best International Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Fjord"
+   },
+   {
+    "slug": "tac-oscars-nom-bstintl-2027-01-21-coward",
+    "description": "This market will settle to Yes if Coward is officially nominated for Best International Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Coward"
+   },
+   {
+    "slug": "tac-oscars-nom-bstintl-2027-01-21-shein",
+    "description": "This market will settle to Yes if Sheep in the Box is officially nominated for Best International Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Sheep in the Box"
+   },
+   {
+    "slug": "tac-oscars-nom-bstintl-2027-01-21-mani",
+    "description": "This market will settle to Yes if The Man I Love is officially nominated for Best International Feature Film at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Man I Love"
+   }
+  ],
+  "reported": 9.389935,
+  "cash_used": 18.715065196499996,
+  "stress": [
+   12.3149348035,
+   9.3149348035,
+   6.3149348035,
+   3.3149348035,
+   0.3149348035,
+   -2.6850651965,
+   -5.6850651965,
+   -7.8450651965,
+   -9.8450651965,
+   -11.1250651965,
+   -12.1250651965,
+   -13.1250651965,
+   -14.1250651965,
+   -15.1250651965,
+   -16.0750651965,
+   -16.7850651965,
+   -17.4850651965,
+   -18.1750651965,
+   -18.6350651965,
+   -18.6850651965,
+   -18.7150651965
+  ]
+ },
+ {
+  "event": "oscars-nom-bstcostume-2027-01-21",
+  "contracts": [
+   {
+    "slug": "tac-oscars-nom-bstcostume-2027-01-21-devwea",
+    "description": "This market will settle to Yes if The Devil Wears Prada 2 is officially nominated for Best Costume Design at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Devil Wears Prada 2"
+   },
+   {
+    "slug": "tac-oscars-nom-bstcostume-2027-01-21-ilov",
+    "description": "This market will settle to Yes if I Love Boosters is officially nominated for Best Costume Design at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "I Love Boosters"
+   },
+   {
+    "slug": "tac-oscars-nom-bstcostume-2027-01-21-odysse",
+    "description": "This market will settle to Yes if The Odyssey is officially nominated for Best Costume Design at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Odyssey"
+   },
+   {
+    "slug": "tac-oscars-nom-bstcostume-2027-01-21-michae",
+    "description": "This market will settle to Yes if Michael is officially nominated for Best Costume Design at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Michael"
+   },
+   {
+    "slug": "tac-oscars-nom-bstcostume-2027-01-21-senand",
+    "description": "This market will settle to Yes if Sense and Sensibility is officially nominated for Best Costume Design at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Sense and Sensibility"
+   },
+   {
+    "slug": "tac-oscars-nom-bstcostume-2027-01-21-furmis",
+    "description": "This market will settle to Yes if The Further Mis-Adventures of Cliff Booth is officially nominated for Best Costume Design at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Further Mis-Adventures of Cliff Booth"
+   },
+   {
+    "slug": "tac-oscars-nom-bstcostume-2027-01-21-digger",
+    "description": "This market will settle to Yes if Digger is officially nominated for Best Costume Design at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Digger"
+   },
+   {
+    "slug": "tac-oscars-nom-bstcostume-2027-01-21-wuthei",
+    "description": "This market will settle to Yes if Wuthering Heights is officially nominated for Best Costume Design at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Wuthering Heights"
+   },
+   {
+    "slug": "tac-oscars-nom-bstcostume-2027-01-21-blabal",
+    "description": "This market will settle to Yes if The Black Ball is officially nominated for Best Costume Design at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Black Ball"
+   },
+   {
+    "slug": "tac-oscars-nom-bstcostume-2027-01-21-dunpar",
+    "description": "This market will settle to Yes if Dune: Part Three is officially nominated for Best Costume Design at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Dune: Part Three"
+   },
+   {
+    "slug": "tac-oscars-nom-bstcostume-2027-01-21-werwul",
+    "description": "This market will settle to Yes if Werwulf is officially nominated for Best Costume Design at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Werwulf"
+   },
+   {
+    "slug": "tac-oscars-nom-bstcostume-2027-01-21-wilhor",
+    "description": "This market will settle to Yes if Wild Horse Nine is officially nominated for Best Costume Design at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Wild Horse Nine"
+   }
+  ],
+  "reported": 8.518007,
+  "cash_used": 21.7418930415,
+  "stress": [
+   11.5081069585,
+   8.5081069585,
+   5.5081069585,
+   2.5081069585,
+   -0.4918930415,
+   -3.4918930415,
+   -6.4918930415,
+   -9.4918930415,
+   -12.4918930415,
+   -15.4918930415,
+   -18.4918930415,
+   -21.2718930415,
+   -21.7418930415
+  ]
+ },
+ {
+  "event": "oscars-nom-bstprod-2027-01-21",
+  "contracts": [
+   {
+    "slug": "tac-oscars-nom-bstprod-2027-01-21-furmis",
+    "description": "This market will settle to Yes if The Further Mis-Adventures of Cliff Booth is officially nominated for Best Production Design at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Further Mis-Adventures of Cliff Booth"
+   },
+   {
+    "slug": "tac-oscars-nom-bstprod-2027-01-21-odysse",
+    "description": "This market will settle to Yes if The Odyssey is officially nominated for Best Production Design at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Odyssey"
+   },
+   {
+    "slug": "tac-oscars-nom-bstprod-2027-01-21-senand",
+    "description": "This market will settle to Yes if Sense and Sensibility is officially nominated for Best Production Design at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Sense and Sensibility"
+   },
+   {
+    "slug": "tac-oscars-nom-bstprod-2027-01-21-wuthei",
+    "description": "This market will settle to Yes if Wuthering Heights is officially nominated for Best Production Design at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Wuthering Heights"
+   },
+   {
+    "slug": "tac-oscars-nom-bstprod-2027-01-21-wildwo",
+    "description": "This market will settle to Yes if Wildwood is officially nominated for Best Production Design at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Wildwood"
+   },
+   {
+    "slug": "tac-oscars-nom-bstprod-2027-01-21-werwul",
+    "description": "This market will settle to Yes if Werwulf is officially nominated for Best Production Design at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Werwulf"
+   },
+   {
+    "slug": "tac-oscars-nom-bstprod-2027-01-21-prohai",
+    "description": "This market will settle to Yes if Project Hail Mary is officially nominated for Best Production Design at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Project Hail Mary"
+   },
+   {
+    "slug": "tac-oscars-nom-bstprod-2027-01-21-backro",
+    "description": "This market will settle to Yes if Backrooms is officially nominated for Best Production Design at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Backrooms"
+   },
+   {
+    "slug": "tac-oscars-nom-bstprod-2027-01-21-dunpar",
+    "description": "This market will settle to Yes if Dune: Part Three is officially nominated for Best Production Design at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Dune: Part Three"
+   },
+   {
+    "slug": "tac-oscars-nom-bstprod-2027-01-21-digger",
+    "description": "This market will settle to Yes if Digger is officially nominated for Best Production Design at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "Digger"
+   },
+   {
+    "slug": "tac-oscars-nom-bstprod-2027-01-21-blabal",
+    "description": "This market will settle to Yes if The Black Ball is officially nominated for Best Production Design at the 99th Oscars. Outcome sourced from Academy of Motion Picture Arts and Sciences.",
+    "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "title": "The Black Ball"
+   }
+  ],
+  "reported": 9.090106,
+  "cash_used": 20.440293857,
+  "stress": [
+   11.789706143,
+   8.789706143,
+   5.789706143,
+   2.789706143,
+   -0.210293857,
+   -3.210293857,
+   -6.210293857,
+   -9.210293857,
+   -12.210293857,
+   -15.210293857,
+   -17.920293857,
+   -20.440293857
+  ]
+ }
+]

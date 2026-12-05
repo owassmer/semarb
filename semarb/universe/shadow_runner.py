@@ -327,6 +327,8 @@ class UniversalShadowTapeStore:
                 for r in snapshot.rfqs
                 if r.combo_symbol and r.legs
             }
+            legs_by_combo.update({tr.combo_symbol: json.dumps([{"symbol": m, "side": side} for m, side in tr.signed_legs])
+                                  for tr in snapshot.rfq_trades if tr.signed_legs})
             missing_syms = [tr.combo_symbol for tr in snapshot.rfq_trades if tr.combo_symbol not in legs_by_combo]
             if missing_syms:
                 placeholders = ",".join("?" for _ in set(missing_syms))
@@ -338,9 +340,11 @@ class UniversalShadowTapeStore:
                         legs_by_combo[str(sym)] = str(ljson)
             cur.executemany(
                 """
-                INSERT OR IGNORE INTO rfq_trades
+                INSERT INTO rfq_trades
                 (snapshot_id, trade_id, combo_symbol, price, qty_decimal, aggressor_side, executed_at_ms, matched_legs_json)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(trade_id) DO UPDATE SET matched_legs_json=excluded.matched_legs_json
+                WHERE rfq_trades.matched_legs_json IS NULL AND excluded.matched_legs_json IS NOT NULL
                 """,
                 [
                     (

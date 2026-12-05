@@ -1240,7 +1240,7 @@ def test_p1_p2_rfq_auto_expiry_checkpoint_rfq_trades_sqlite_and_webapp(tmp_path:
     try:
         doc = reg.get_or_fetch("https://www.polymarketexchange.com/files/product-terms/EWC.pdf")
         assert doc is not None
-        assert doc.structured_sections.get("cardinality_k") == "1"
+        assert "cardinality_k" not in doc.structured_sections  # A product title does not license an event payout cap.
         assert doc.structured_sections.get("has_tie_clause") == "true"
         refreshed = json.loads((cache_dir / "pmus_EWC.json").read_text(encoding="utf-8"))
         assert refreshed.get("parser_version") == PMUS_TERMS_PARSER_VERSION

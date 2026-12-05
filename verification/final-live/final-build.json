@@ -1,0 +1,30 @@
+{
+ "snapshot": "usnap_1796435759612_78494be8",
+ "mode": "paper_only",
+ "wall_seconds": 70.77759195794351,
+ "books": 152158,
+ "markets": 192184,
+ "rfqs": 18751,
+ "public_trades": 2983,
+ "missing": 0,
+ "late": 0,
+ "public_window": {
+  "public_trade_start_ms": 1796435626878,
+  "public_trade_end_ms": 1796436004058,
+  "public_trade_pages": 30,
+  "public_trade_window_complete": true
+ },
+ "terms": 2983,
+ "unresolved_symbols": [],
+ "signed_demand_keys": 2985,
+ "actions": {
+  "acquire_external_signal": 360,
+  "pass": 18448
+ },
+ "selected": [],
+ "receipts": [],
+ "account_cash": {
+  "pmus": 155.4499,
+  "kalshi": 22.69
+ }
+}

@@ -52,6 +52,7 @@ def _make_raw_pmus_event(idx: int, bid: str = "0.40", ask: str = "0.44", *, me: 
     terms = "https://www.polymarketexchange.com/files/product-terms/EWC.pdf" if me else ""
     return {
         "slug": f"pm-ev-{idx}",
+        "mutuallyExclusive": me,
         "title": f"PMUS Event {idx}",
         "category": "politics" if idx % 2 == 0 else "finance",
         "markets": [

@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from fractions import Fraction
 from pathlib import Path
 import time
@@ -48,6 +49,7 @@ from semarb.live.feeds import (
     _now_ms,
     _parse_iso_ms,
 )
+from semarb.universe.settlement_bindings import SettlementBound
 from semarb.universe.models import (
     CatalogCoverageCertificate,
     ExternalSignalRecord,
@@ -172,25 +174,6 @@ def _parse_kalshi_numeric_threshold(raw_mkt: Mapping[str, Any]) -> tuple[Fractio
     return None, ""
 
 
-# Official Polymarket US CFTC Product-Terms PDF codes that legally define k=1 mutually exclusive
-# single-winner partitions (verified directly against official CFTC product-terms PDFs; strictly
-# excluding k>=2 multi-winner qualification classes like `AQC.pdf` and cumulative stats `ASTATC.pdf`!).
-_PMUS_MUTUALLY_EXCLUSIVE_TERMS_CODES: frozenset[str] = frozenset(
-    {
-        "EWC.pdf",     # Election Winner Contracts (k=1)
-        "USSEWC.pdf",  # US Senate Election Winner Contracts (k=1)
-        "USHREWC.pdf", # US House Election Winner Contracts (k=1)
-        "ENWC.pdf",    # Election Nominee Winner Contracts (k=1)
-        "MLAEC.pdf",   # Major League Award / Election Contracts (k=1)
-        "TPOYC.pdf",   # TIME Person of the Year Contracts (k=1)
-        "TAC.pdf",     # Tournament / Award Contracts (k=1)
-        "TEC.pdf",     # Tournament Event Champion Contracts (k=1)
-        "TRC.pdf",     # Temperature Rank Contracts (k=1 exact annual rank)
-        "AIMRC.pdf",   # AI Model Rank Contracts (k=1 #1 model)
-    }
-)
-
-
 def _infer_pmus_event_structure(raw_ev: Mapping[str, Any], active_mkts: Sequence[Mapping[str, Any]]) -> tuple[bool, str]:
     """Classify PMUS event structure strictly from exchange metadata & legal contractTermsUrl class.
 
@@ -199,6 +182,8 @@ def _infer_pmus_event_structure(raw_ev: Mapping[str, Any], active_mkts: Sequence
     """
     if len(active_mkts) < 2:
         return False, ""
+    if raw_ev.get("mutuallyExclusive") is True or raw_ev.get("mutually_exclusive") is True:
+        return True, "PMUS_ME"
     # 1. Explicit numeric lines (`line` populated on >= 2 active markets sharing the SAME subject/base!)
     #    Prevents multi-team events like `nba-2027-04-11-wintotals` (`...-atl`, `...-bos`, `...-chi`)
     #    from being misclassified as a single monotone ladder!
@@ -219,27 +204,28 @@ def _infer_pmus_event_structure(raw_ev: Mapping[str, Any], active_mkts: Sequence
     # 2. Explicit structured `assetPriceTerms`
     apts = [m.get("assetPriceTerms") for m in active_mkts if isinstance(m.get("assetPriceTerms"), Mapping)]
     if len(apts) >= 2:
-        has_range = sum(
-            1
-            for a in apts
-            if (a.get("rangeLower") is not None or a.get("lower") is not None)
-            and (a.get("rangeUpper") is not None or a.get("upper") is not None)
-        )
-        if has_range >= 2:
-            return True, "PMUS_ME"
+        spans = []
+        for terms in apts:
+            lo = _frac(terms.get("rangeLower", terms.get("lower")))
+            hi = _frac(terms.get("rangeUpper", terms.get("upper")))
+            if lo is not None and hi is not None and lo <= hi:
+                spans.append((lo, hi))
+        if spans:
+            spans.sort()
+            # Without endpoint conventions a shared boundary can pay twice.
+            # Require the same dated source observable for every interval.
+            coordinates = {(str(t.get("symbol") or t.get("underlyingSymbol") or ""),
+                            str(m.get("endDate") or ""), str(m.get("contractTermsUrl") or ""))
+                           for m,t in zip(active_mkts,apts)}
+            if (len(spans) == len(active_mkts) and len(coordinates) == 1 and all(next(iter(coordinates)))
+                    and all(left[1] < right[0] for left,right in zip(spans,spans[1:]))):
+                return True, "PMUS_ME"
+            return False, ""
         return False, "PMUS_DIR"
     # 3. Monotone time-to-event deadline ladder (distinct endDate per child contract)
     end_dates = {str(m.get("endDate") or "") for m in active_mkts if m.get("endDate")}
     if len(end_dates) >= 2 and len(end_dates) == len(active_mkts):
         return False, "PMUS_TIME_LADDER"
-    # 4. Authoritative legal CFTC single-winner product class (`contractTermsUrl`)
-    terms_files = {
-        str(m.get("contractTermsUrl") or "").rstrip("/").rsplit("/", 1)[-1]
-        for m in active_mkts
-        if m.get("contractTermsUrl")
-    }
-    if terms_files and terms_files.issubset(_PMUS_MUTUALLY_EXCLUSIVE_TERMS_CODES):
-        return True, "PMUS_ME"
     return False, ""
 
 
@@ -327,8 +313,15 @@ class UniversalMarketIngestor:
         catalog_refresh_ttl_sec: float = 300.0,
         external_refresh_ttl_sec: float = 60.0,
         pmus_concurrency: int = 10,
+        settlement_bounds: Mapping[str, SettlementBound] | None = None,
+        public_trades_since_ms: int | None = None,
     ) -> None:
         self.creds = load_credentials() if creds is None else creds
+        self._trade_since_ms = public_trades_since_ms
+        self._previous_trade_end_ms: int | None = None
+        self._trade_coverage: dict[str, Any] = {}
+        self._known_trade_legs: dict[str, tuple[tuple[str, str], ...]] = {}
+        self.settlement_bounds = dict(settlement_bounds or {})
         self.pmus_fees = pmus_fee_schedule
         self.kalshi_fees = kalshi_fee_schedule
         self._owns_client = client is None
@@ -401,6 +394,20 @@ class UniversalMarketIngestor:
         body = r.json() if r.headers.get("content-type", "").startswith("application/json") else r.text
         return r.status_code, body
 
+    def _pmus_read_page(self, path: str, params: Mapping[str, Any]) -> tuple[int, Any]:
+        """Retry the same cursor on a transient venue or transport failure."""
+        delays = (1, 2, 4, 8, 16, 32) if self._owns_client else ()
+        for attempt in range(len(delays) + 1):
+            try:
+                status, body = self._pmus_api_get(path, params)
+            except httpx.TransportError:
+                status, body = 503, {}
+            if status not in (408, 425, 429) and status < 500:
+                return status, body
+            if attempt < len(delays):
+                time.sleep(delays[attempt])
+        return status, body
+
     def fetch_pmus_book(self, slug: str, *, min_api_qty: Fraction = Fraction(1, 100)) -> OrderBookLadder | None:
         """Fetch live L2 book retaining executable depth at `min_api_qty` (`0.01` via PMUS `/v2/orders`)."""
         try:
@@ -432,9 +439,10 @@ class UniversalMarketIngestor:
             return None
         if slug in self._promoted_pmus_markets_by_slug:
             return self._promoted_pmus_markets_by_slug[slug]
-        st, body = self._pmus_api_get(f"/v1/market/slug/{slug}")
+        st, body = self._pmus_read_page(f"/v1/market/slug/{slug}", {})
         if st != 200 or not isinstance(body, Mapping):
-            self._promoted_pmus_markets_by_slug[slug] = None
+            if st == 404:
+                self._promoted_pmus_markets_by_slug[slug] = None
             return None
         mkt = body.get("market") if isinstance(body.get("market"), Mapping) else body
         if not isinstance(mkt, Mapping) or not (mkt.get("slug") or slug):
@@ -660,11 +668,19 @@ class UniversalMarketIngestor:
                 "combos_meta": ev.get("combos") or {},
                 "promoted_from_rfq": bool(ev.get("_promoted_from_rfq", False)),
             }
-            for m_raw in active_raw:
+            urls = {str(m.get("contractTermsUrl") or "").strip() for m in active_raw}
+            documents = [rulebooks.get(url) or self.pmus_terms._mem.get(url) for url in urls]
+            explicit_me = ev.get("mutuallyExclusive", ev.get("mutually_exclusive"))
+            conditional_terms = any(doc and doc.structured_sections.get("exclusivity_scope") == "requires_listing_binding"
+                                    for doc in documents)
+            if crt == "PMUS_ME" and (explicit_me is False or (conditional_terms and explicit_me is not True)):
+                is_me, crt = False, ""
+            # Only common terms can license a relation over the entire listed family.
+            for m_raw in (active_raw[:1] if len(urls) == 1 else ()):
                 t_url = str(m_raw.get("contractTermsUrl") or "").strip()
                 d_pdf = rulebooks.get(t_url) or (self.pmus_terms._mem.get(t_url) if t_url else None)
                 if d_pdf is not None:
-                    if d_pdf.structured_sections.get("is_mutually_exclusive_single_winner") == "true" and not is_me and not crt:
+                    if explicit_me is not False and d_pdf.structured_sections.get("is_mutually_exclusive_single_winner") == "true" and not is_me and not crt:
                         is_me, crt = True, "PMUS_ME"
                     if "cardinality_k" in d_pdf.structured_sections and "cardinality_k" not in ev_meta:
                         try:
@@ -682,6 +698,15 @@ class UniversalMarketIngestor:
                     break
 
             ev_rule_deps: set[str] = set()
+            binding = self.settlement_bounds.get(ev_slug)
+            if binding and binding.applies(active_raw, {doc.uri: doc.content_sha256 for doc in documents if doc}):
+                ev_meta.update(cardinality_k=binding.maximum, cardinality_relation="at_most",
+                               cardinality_bound_source=binding.provenance)
+                ev_rule_deps.add(binding.provenance)
+                if binding.maximum > 1 and explicit_me is not True:
+                    is_me, crt = False, ""
+            if len(active_raw) > 1 and not crt and not ev_meta.get("cardinality_bound_source"):
+                ev_meta["unbound_payout_group"] = True
             ev_sources: set[str] = set()
             if ev.get("resolutionSource"):
                 ev_sources.add(str(ev["resolutionSource"]))
@@ -750,6 +775,7 @@ class UniversalMarketIngestor:
                         min_trade_qty=_frac(m.get("minimumTradeQty")) or Fraction(1, 100),
                         combo_enabled_flag=bool(m.get("comboEnabled")),
                         metadata={
+                            "listing_description": str(m.get("description") or ""),
                             "raw_fee_coeff": m.get("feeCoefficient"),
                             "min_trade_qty": m.get("minimumTradeQty"),
                             "end_date": m.get("endDate"),
@@ -932,7 +958,8 @@ class UniversalMarketIngestor:
 
         # (2) 100% of quoted candidate legs from EVERY event passing the exact lossless fee-adjusted screen!
         for ev_obj in prelim_events:
-            if ev_obj.mutually_exclusive:
+            if (ev_obj.mutually_exclusive or ev_obj.metadata.get("cardinality_bound_source")
+                    or ev_obj.metadata.get("unbound_payout_group")):
                 k_val = int(ev_obj.metadata.get("cardinality_k") or 1)
                 can_arb, _, _ = sound_me_event_has_potential_surplus(
                     ev_obj,
@@ -1049,7 +1076,7 @@ class UniversalMarketIngestor:
         *,
         limit: int | None = None,
         paginate_all: bool = True,
-        max_pages: int = 25,
+        max_pages: int | None = None,
     ) -> tuple[list[dict[str, Any]], bool, int]:
         """Paginate open `/v1/rfqs` via `cursor` (`status=RFQ_STATUS_OPEN`) so ZERO open RFQs are dropped."""
         per_page = 100 if (limit is None or limit <= 0) else min(100, int(limit))
@@ -1061,16 +1088,14 @@ class UniversalMarketIngestor:
         had_error = False
         exhausted = False
 
-        for page_idx in range(max(1, max_pages)):
+        while max_pages is None or pages_fetched < max(1, max_pages):
+            page_idx = pages_fetched
             params: dict[str, Any] = {"limit": per_page, "status": "RFQ_STATUS_OPEN"}
             if cursor:
                 params["cursor"] = cursor
-            if self._owns_client and page_idx >= 5:
-                time.sleep(0.12)
-            st, data = self._pmus_api_get("/v1/rfqs", params)
-            if st == 429 and self._owns_client:
-                time.sleep(0.9)
-                st, data = self._pmus_api_get("/v1/rfqs", params)
+            if self._owns_client and page_idx:
+                time.sleep(1)
+            st, data = self._pmus_read_page("/v1/rfqs", params)
             pages_fetched += 1
             if st != 200 or not isinstance(data, Mapping):
                 had_error = True
@@ -1089,8 +1114,10 @@ class UniversalMarketIngestor:
                 raw_rfqs = raw_rfqs[:limit]
                 exhausted = not next_cur
                 break
-            if not next_cur or str(next_cur) in seen_cursors or not batch:
+            if not next_cur:
                 exhausted = True
+                break
+            if str(next_cur) in seen_cursors:
                 break
             seen_cursors.add(str(next_cur))
             cursor = str(next_cur)
@@ -1181,7 +1208,7 @@ class UniversalMarketIngestor:
         *,
         limit: int | None = None,
         paginate_all: bool = True,
-        max_pages: int = 10,
+        max_pages: int | None = None,
         max_leg_count_for_book_fetch: int = 50,
         max_rfqs_enriched: int = 1000,
         max_unique_leg_books: int = 250,
@@ -1199,14 +1226,45 @@ class UniversalMarketIngestor:
             max_unique_leg_books=max_unique_leg_books,
         )
 
-    def fetch_pmus_rfq_trades(self, *, limit: int = 100) -> list[PublicRFQTradePrint]:
-        """Fetch anonymous public RFQ-originated trade prints (`GET /v1/rfqs/trades`) as demand evidence."""
-        st, data = self._pmus_api_get("/v1/rfqs/trades", {"limit": limit})
-        if st != 200 or not isinstance(data, Mapping):
-            return []
-        now = _now_ms()
+    def fetch_pmus_rfq_trades(self, *, limit: int = 100, window_end_ms: int | None = None) -> list[PublicRFQTradePrint]:
+        """Read a time-bounded public feed. A first latest-page bootstrap is labeled explicitly."""
+        now = _now_ms() if window_end_ms is None else window_end_ms
+        start = self._trade_since_ms
+        def iso(t: int) -> str:
+            return datetime.fromtimestamp(t / 1000, timezone.utc).isoformat(timespec="milliseconds")
+        params: dict[str, Any] = {"limit": min(100, max(1, limit)), "endTime": iso(now)}
+        if start is not None:
+            params["startTime"] = iso(start)
+        rows = {}
+        seen = set()
+        pages = 0
+        complete = False
+        while True:
+            if pages and self._owns_client:
+                time.sleep(1)
+            st, data = self._pmus_read_page("/v1/rfqs/trades", params)
+            pages += 1
+            if st != 200 or not isinstance(data, Mapping):
+                break
+            for trade in data.get("trades", ()):
+                if trade.get("tradeId"):
+                    rows[trade["tradeId"]] = trade
+            cursor = data.get("cursor")
+            if not cursor:
+                complete = True
+                break
+            if start is None or cursor in seen:
+                break
+            seen.add(cursor)
+            params["cursor"] = cursor
+        self._trade_coverage = dict(public_trade_start_ms=start, public_trade_end_ms=now,
+                                    public_trade_pages=pages, public_trade_window_complete=complete)
+        if complete or (start is None and rows):
+            # Re-read the preceding complete interval to catch eventual publication.
+            self._trade_since_ms = self._previous_trade_end_ms or start or now
+            self._previous_trade_end_ms = now
         out: list[PublicRFQTradePrint] = []
-        for tr in data.get("trades") or []:
+        for tr in rows.values():
             tid = str(tr.get("tradeId") or "")
             sym = str(tr.get("symbol") or "")
             px = _clamp_prob_frac(_frac(tr.get("price")))
@@ -1224,6 +1282,36 @@ class UniversalMarketIngestor:
                 )
             )
         return out
+
+    def attach_trade_terms(self, trades: Sequence[PublicRFQTradePrint], rfqs: Sequence[Mapping[str, Any]]) -> list[PublicRFQTradePrint]:
+        def signed(raw: Sequence[Mapping[str, Any]]) -> tuple[tuple[str, str], ...]:
+            pairs = tuple((leg.get("symbol", ""), leg.get("side", "")) for leg in raw)
+            if not all(m and side in ("SIDE_BUY", "SIDE_SELL") for m, side in pairs):
+                return ()
+            return pairs if len({m for m, _ in pairs}) == len(pairs) else ()
+
+        for rfq in rfqs:
+            legs = signed(rfq.get("comboLegs") or ())
+            if legs and rfq.get("symbol"):
+                self._known_trade_legs[rfq["symbol"]] = legs
+        missing = {t.combo_symbol for t in trades if t.combo_symbol not in self._known_trade_legs}
+        def lookup(symbol: str) -> tuple[str, tuple[tuple[str, str], ...]]:
+            st, body = self._pmus_read_page("/v1/combos", {"symbol": symbol})
+            if st == 200 and isinstance(body, Mapping):
+                for combo in body.get("combos", ()):
+                    if combo.get("id") == symbol:
+                        return symbol, signed(combo.get("legs") or ())
+                # The RFQ trade feed also contains straight instruments.
+                market = self.fetch_pmus_market_by_slug(symbol)
+                if market and market.get("slug") == symbol and market.get("outcomes") in ('["Yes","No"]', ["Yes","No"]):
+                    return symbol, ((symbol,"SIDE_BUY"),)
+            return symbol, ()
+        if missing:
+            with ThreadPoolExecutor(max_workers=min(self.pmus_concurrency, len(missing))) as workers:
+                for symbol, legs in workers.map(lookup, sorted(missing)):
+                    if legs:
+                        self._known_trade_legs[symbol] = legs
+        return [replace(t, signed_legs=self._known_trade_legs.get(t.combo_symbol, ())) for t in trades]
 
     # ----------------------------------------------------------------------- #
     # Kalshi (ALL 12 categories + exhaustive cursor sync + 100-ticker L2 batch)
@@ -1666,7 +1754,7 @@ class UniversalMarketIngestor:
             limit=rfq_limit,
             paginate_all=True,
         )
-        rfq_trades = self.fetch_pmus_rfq_trades(limit=max(50, rfq_limit or 100))
+        rfq_trades = self.attach_trade_terms(self.fetch_pmus_rfq_trades(limit=max(50, rfq_limit or 100), window_end_ms=now), raw_rfqs)
 
         rfq_leg_slugs: list[str] = []
         seen_rfq_slug: set[str] = set()
@@ -1829,6 +1917,9 @@ class UniversalMarketIngestor:
             kalshi_total_active_markets=sum(len(e.markets) for e in k_evs),
             rfqs_paginated_complete=rfqs_complete,
             rfq_pages_fetched=rfq_pages,
+            capture_completed_at_ms=_now_ms(),
+            public_trades_with_terms=sum(bool(t.signed_legs) for t in rfq_trades),
+            **self._trade_coverage,
             rfq_promoted_markets_count=int(pm_meta.get("promoted_markets", 0)),
             pmus_ws_l2_hydrated_count=int(pm_meta.get("ws_l2_hydrated", 0)),
             kalshi_batch_l2_hydrated_count=int(k_meta.get("batch_l2_hydrated", 0)),

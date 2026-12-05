@@ -169,6 +169,12 @@ def infer_legal_cardinality_k(
     # Open-world: NEVER collapse to singleton `(k,)` without explicit external verification!
     admissible_ks: tuple[int, ...] = (k, k + 1) if len(quoted) > k + 1 else (k,)
 
+    binding = ev.metadata.get("cardinality_bound_source")
+    if binding and rel == "at_most" and source == "event_metadata":
+        # This upper bound covers every allocation with total payout in [0,k].
+        # It does not assert that exactly k listed instruments pay.
+        admissible_ks = (k,)
+        source = str(binding)
     return CardinalityEventSpec(
         event_id=ev.event_id,
         venue=ev.venue,

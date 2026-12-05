@@ -1,0 +1,926 @@
+[
+ {
+  "event": "globes-nom-actdra-2026-12-07",
+  "maximum": 6,
+  "listings": [
+   "8796ea99dfef888bd9caacaeb0b4e7d2f0655897edd9acd46185d80a464be7cb",
+   "59cc43f3549ac19ea3e11fb03da0cbda5c2e09a1273c04e3ecaf75e3e0a080ef",
+   "878991dd220a8b1577532039a1e27290232c591138cd7c43aa8a7934dbc4e97c",
+   "ade0e2ac7b5605decffc954a9db81ffff7144312195296f1fea03001013f16b9",
+   "e7c45adebcbe819a024f6695933811a5b5293fb7313ece37c7fdb169dfcda851",
+   "937188e8236725fbc65cf1465cd1dbe36acba1d9a9d60afbba1ae277b0a69f85",
+   "bfabd78416018dbc34a1d77830d7c531f38f683306813126d115215fc12b59e1",
+   "9ce019d3e71cf577c1ddc03543f0e18cc4a50ab42b2fc16d8f2743796aab4169",
+   "28a9cc6034af80387d77bd39a99d0b465be783df35d475e9a8c3c63024bbc52a",
+   "ed11fc5be93027be62387df59db7f4a4f29ac5cdbbb392594374be94a7610ca9",
+   "15a5dd613e6961602bce6f2286670ec602062b800ca7190c529495fa8439f099",
+   "81aa4a58435a10320bd7571c929b9c5f89e3a2b5075ccf186a035ff85a7b15ef",
+   "33cedad38275e3614386ccfdd4f9abfe69cad2d7dcb9787994275797546992ca",
+   "084976808d8a0a868c7526429580c4c63f3cb9614168ddd0b924b02afee450f5",
+   "b6f4e58ec7f56c09df0c89f0133f454fc6fd5602835f24dddf947b5b385853fd"
+  ],
+  "rule_hashes": {
+   "https://www.polymarketexchange.com/files/product-terms/TAC.pdf": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+  },
+  "sources": [
+   {
+    "uri": "https://goldenglobes.com/wp-content/uploads/2026/05/FINAL_84th-ANNUAL-GOLDEN-GLOBES-ELIGIBILITY-AND-CONSIDERATION-RULES-.pdf",
+    "file": "globes.pdf",
+    "sha256": "a2e0e5ebec4e34c6382d26b658cfe2b8f9e90215bad78ea28f8bcb9def9ef252"
+   },
+   {
+    "uri": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "file": "TAC.pdf",
+    "sha256": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-actmc-2026-12-07",
+  "maximum": 6,
+  "listings": [
+   "ac2dd06be8a2e3035637d4495fa71b8f0f6de5a5fab0c095ad1291f37e24af6a",
+   "f767e6b346e86e75d838569c848a5dd961f67df0a9e5f75e2e9aed6124d0cfa5",
+   "ce863a1dd5c6f9ff03abe73f06f363712b775f906473b9ec03cbb2cdf0eefb2a",
+   "3044db642d76545c77730c5e827dcd7e2df47992becb619c6ec0669d8fc411c5",
+   "9a11c54e55cb9a03c47ee8a1aa8715c29fb0d719c3387b03b7697c8d55492514",
+   "668858f24eafed6f211a2931cc1f7084341cb513cd81c6c65c26752c31174396",
+   "8f9e80389838e35f327aec97f7f50cde665881fa0018bac2b59108043217b5ef",
+   "2a056b9e11e3d9dda5a5060d6690078addeba86cbefb3fb18dbf6bb62bba2aab",
+   "eab6160b4ea0bb842fadbe42701cd7efcca65bfa33142cdcfb554fe5d5b0d08f",
+   "c500eaec91cdb70415818ced345ae7256f6a30ecf38fd81dd5ff051d8b3406f4",
+   "738e8d9cde62a5627b204343d7351821696b31bd84b586df1db8727656e76e56",
+   "4a5f35ff8be6b0efbbb6dd1ce4698d700fbe94a3357ac00e4970685efe8f0ccc",
+   "1440aa524fcc1a2e32c8501fb01f45651b83ece55813bac1a31b59b8fbf9c651"
+  ],
+  "rule_hashes": {
+   "https://www.polymarketexchange.com/files/product-terms/TAC.pdf": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+  },
+  "sources": [
+   {
+    "uri": "https://goldenglobes.com/wp-content/uploads/2026/05/FINAL_84th-ANNUAL-GOLDEN-GLOBES-ELIGIBILITY-AND-CONSIDERATION-RULES-.pdf",
+    "file": "globes.pdf",
+    "sha256": "a2e0e5ebec4e34c6382d26b658cfe2b8f9e90215bad78ea28f8bcb9def9ef252"
+   },
+   {
+    "uri": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "file": "TAC.pdf",
+    "sha256": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-actredra-2026-12-07",
+  "maximum": 6,
+  "listings": [
+   "f70b6bb11a038bd307e751f318926e5600b8e951aba75ce5717ed74152829e9a",
+   "f2b14958fce01b96adc4c7741538511f7d4e690c555201df17410b453abaa09a",
+   "7ffad82bd08d9fb2f4a787be2370e7b13e2bf093e055e22bad27a1de87de7c2a",
+   "7ac74e049d1db123cc2798fdf28faeda3f654cecf49619194d5d9f11babfa6ba",
+   "dcf0c4a6e9c7a095686185de5866062a6eb1f017c2f4b152e30dbabdb34fba15",
+   "c0ff96556776b0f2937b898333838512a6cdd6dffc884e250386eb5d8e1e2963",
+   "225751e7cf1dad5ec5b84b37bd3afc97fc8a34f09f57dbb40a6f9b6a33a979b6",
+   "5922622c4cb3bdc374839fc4dd255d5ba77c3038cf3569036d334e9125062f6c",
+   "e2d6c8785c9315a8d2bfe43f556779c8774eafd7db95b485548510d9d5be5e91",
+   "438be17bcff8b8cfcb377e5ec8dcada1ac9ddb731a4a58a18c02111563c60aae",
+   "87faf3de33ab526970ed32193cf1d73143acde2e076395af685f36dbcacba5b8",
+   "75d99bda29caf2509365557995eac1f39b1eb053fbb017d7b6efe27287426831"
+  ],
+  "rule_hashes": {
+   "https://www.polymarketexchange.com/files/product-terms/TAC.pdf": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+  },
+  "sources": [
+   {
+    "uri": "https://goldenglobes.com/wp-content/uploads/2026/05/FINAL_84th-ANNUAL-GOLDEN-GLOBES-ELIGIBILITY-AND-CONSIDERATION-RULES-.pdf",
+    "file": "globes.pdf",
+    "sha256": "a2e0e5ebec4e34c6382d26b658cfe2b8f9e90215bad78ea28f8bcb9def9ef252"
+   },
+   {
+    "uri": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "file": "TAC.pdf",
+    "sha256": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-actremc-2026-12-07",
+  "maximum": 6,
+  "listings": [
+   "1dda70a6a48187b518a3ae5508f54110543c32ae55c690560575d419421aea48",
+   "fd36e980d86dd13a9294e574194020d907253e950ba34fce7c109284d7ca7de7",
+   "fcaf07215a69f9ecaa0aa1caef0552af4c44b8414824990543a31fc1a7789060",
+   "c9f8bccc0a22e351b2bc13cb3252a545b727caa5397f0f979e3515ec9829ec03",
+   "090b0d4ad83b976792bdc827b5cc63968674e606a174db79d6ebd5a5aa480030",
+   "455523fa7a2b3a69f0bc827945fcd4914865643f796fe842eaddcc9afc44043f",
+   "95db35fc62cf83f47bf96adabf8d51925c8122006aad23822e6ed4b5ef08ab04",
+   "0b02a2c9a5e458e98b55e23256e3708e3fa84bc5b59a787a66c1b7c096e1d1e2",
+   "77ad4195edc9e23bb2a7480b5b944729ddba45835c4a16cc41c355157f964c21",
+   "963596bfac103d074722745e92b588d28df3afeff7c9e6b44053becf748e981c",
+   "da836b1911f145148d20e4d25cbd6397dacb59af85a4046e39bc234da04d9b42",
+   "7182d50bde424fdbe89c9bb64ee5c5d754daa375d230ed3628d8ef21204248b4"
+  ],
+  "rule_hashes": {
+   "https://www.polymarketexchange.com/files/product-terms/TAC.pdf": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+  },
+  "sources": [
+   {
+    "uri": "https://goldenglobes.com/wp-content/uploads/2026/05/FINAL_84th-ANNUAL-GOLDEN-GLOBES-ELIGIBILITY-AND-CONSIDERATION-RULES-.pdf",
+    "file": "globes.pdf",
+    "sha256": "a2e0e5ebec4e34c6382d26b658cfe2b8f9e90215bad78ea28f8bcb9def9ef252"
+   },
+   {
+    "uri": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "file": "TAC.pdf",
+    "sha256": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-ani-2026-12-07",
+  "maximum": 6,
+  "listings": [
+   "00104460baf24d0de36a5f9b394d3940961c441fac80d32afb9df7bb7d3565cd",
+   "ea2735d1c38c2ebb54b355abec9a0bf65276d083d185cc9df5ae3a38d0accb87",
+   "fe125984eaea261c9c451c533c22843673104f826fd84b18d8a723b5e59a7813",
+   "22e8ba65b3880de155fcfee06dc342b715732b55193bf88ba8b3efe975e0f0f1",
+   "c5b9004571af04997ac450f78baae1f04274613e5f6b0826caed6796c6ab5c5a",
+   "8b2c27033568243564cf701e750d82d54f3350e910be96527f3637f7a152c673",
+   "46e0bd6ab6233cda30880246f01770a36035526c061c0640b8194ca7c66b0831",
+   "58c757f9b0bc3111cf3e8fdf0e6b8ea63203779266ae7ea24c71778c722f130a",
+   "ab17f76c970ad734c75f7e27003a73f5672ef8a1cb5a09d1ce35dfd93058c575",
+   "2b091422a5b32a3088181a9c3ec5f81375870197c29e2de71cda215c3e33b337"
+  ],
+  "rule_hashes": {
+   "https://www.polymarketexchange.com/files/product-terms/TAC.pdf": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+  },
+  "sources": [
+   {
+    "uri": "https://goldenglobes.com/wp-content/uploads/2026/05/FINAL_84th-ANNUAL-GOLDEN-GLOBES-ELIGIBILITY-AND-CONSIDERATION-RULES-.pdf",
+    "file": "globes.pdf",
+    "sha256": "a2e0e5ebec4e34c6382d26b658cfe2b8f9e90215bad78ea28f8bcb9def9ef252"
+   },
+   {
+    "uri": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "file": "TAC.pdf",
+    "sha256": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-boxoff-2026-12-07",
+  "maximum": 8,
+  "listings": [
+   "aa3b6ae64bc5f9d3c4691a52b70d86506fd9bb35ed7df1aded04d746192c2bb7",
+   "a3c33ca0258abcea6486e5ef76f79528462628f942a746f08f1f243d54a26ade",
+   "e109f9f039d798866691000568891eaf2465238b627986789c6ea6274733d4c0",
+   "be438ae1bb5ea2f420fd73d56bce5f9e352b7f8254f3893ebf14231328550cb7",
+   "1f5d092c33e1949330d64db885e49addcd7ad83083a01b68949435f099fce70c",
+   "f8ae2abf0aa0ffe6ec6791a2a3bc5a877fb9f98b1f0cc0f4e65678e7266ada4a",
+   "21b2c7d437d27a42160b265cf0fd37f1d054b5a845f4a678b0fc24bca5846a8f",
+   "94df24412c077acc5732d5213754bbb1afba07e8e3df241c3370820860554c1c",
+   "c41763342356a0671a120f4df4cb8ead6cb3a7cdd982dd08ee7bc46929e7c0d5",
+   "cccf964b99ba724d5fee9c5342545911ebe5c9dba28afe35d39e6d4b8612bc67",
+   "0fcb4b260a0b333275e9848567156b72921335eaef768838dc90494c89c8fe44",
+   "68ac7c88ea0e77289c1b85453d189217e441b7c03523894c2fd7bd4bbc86832d"
+  ],
+  "rule_hashes": {
+   "https://www.polymarketexchange.com/files/product-terms/TAC.pdf": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+  },
+  "sources": [
+   {
+    "uri": "https://goldenglobes.com/wp-content/uploads/2026/05/FINAL_84th-ANNUAL-GOLDEN-GLOBES-ELIGIBILITY-AND-CONSIDERATION-RULES-.pdf",
+    "file": "globes.pdf",
+    "sha256": "a2e0e5ebec4e34c6382d26b658cfe2b8f9e90215bad78ea28f8bcb9def9ef252"
+   },
+   {
+    "uri": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "file": "TAC.pdf",
+    "sha256": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-dir-2026-12-07",
+  "maximum": 6,
+  "listings": [
+   "e7af727bf050565a376b9a91727ccf0c8f3955cdd6ca53e5a6c8e85b98461fa6",
+   "6d3ebca21287b7e8c82902683d349185ac810085443bf1cb0eeeb03f814894e3",
+   "2f127b531deb11086f136071550e5e6a69abf8c5b0b0c476993ee7a35c6367d7",
+   "d1e31e363300177bdd7445bb8ff275bf70192f6adb50cdc0c7a95a929b1abbc1",
+   "364961d5f7a1e427947088d02ae351794dcde90d7526e6eac8ebb0fd1c85bb71",
+   "e3cbe8f4ff6f78b21ab283c078aaf78f294f05e270cba761872f670727d1f065",
+   "f6bb6ebde26f282d0075dd0ae1d8bf96c646ca1f1bfead667bbdcf9133f5e78a",
+   "727e2f5875d5a7de43a3130205c26611deb89312483932ca494e1303aab6f7ca",
+   "87feb338cf500c0752e4f4896ec0ab567a3a87cb10bab326591d3c7b411ecd88",
+   "55fdf4a50f9de8f7766e87e5b844962dfd6dba5227adf3b2b642eecf22d8ff6f"
+  ],
+  "rule_hashes": {
+   "https://www.polymarketexchange.com/files/product-terms/TAC.pdf": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+  },
+  "sources": [
+   {
+    "uri": "https://goldenglobes.com/wp-content/uploads/2026/05/FINAL_84th-ANNUAL-GOLDEN-GLOBES-ELIGIBILITY-AND-CONSIDERATION-RULES-.pdf",
+    "file": "globes.pdf",
+    "sha256": "a2e0e5ebec4e34c6382d26b658cfe2b8f9e90215bad78ea28f8bcb9def9ef252"
+   },
+   {
+    "uri": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "file": "TAC.pdf",
+    "sha256": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-ltd-2026-12-07",
+  "maximum": 6,
+  "listings": [
+   "20a804e5b2d5d0154831d16d116720e7f13dc6172af49a1fcd67fa754929b184",
+   "67b2c3b53468615153019a2ed91551955ed9efaecaca00ee0d1f895c95d54bf4",
+   "f5ec7dcf98a7d9f1681a9bcc26fcc97555ede7077704029c49235dc51ef55f72",
+   "93782ce5f66c9a983526d3dc986f3d3a4cfede069193e2461d3395a6f146d484",
+   "c11fa48da12d0c63f67563c2d9625d2cf968ffb5ccbd7423bc299f02802087bb",
+   "bac1affef54da9a6078f9843a0c407c6b8bb41bd001d3304174daf9155107852",
+   "b2e8f2a16f5405c9d772ad8b5e33f2a02969572d705d8b738a1cca86902bc22b",
+   "7bfa661995a39386aa843b75bef86e19baf11e2ac0a7bbf29d7ffb02164cc21a",
+   "ef9a25232abfef66a4b7d9b311a90ede1ff0458e298caec8b210ebe85683fdc5",
+   "7dc7c3d24631d3dbb5cd9e647132343326646b29eb77b11e4968499642c4fe5e"
+  ],
+  "rule_hashes": {
+   "https://www.polymarketexchange.com/files/product-terms/TAC.pdf": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+  },
+  "sources": [
+   {
+    "uri": "https://goldenglobes.com/wp-content/uploads/2026/05/FINAL_84th-ANNUAL-GOLDEN-GLOBES-ELIGIBILITY-AND-CONSIDERATION-RULES-.pdf",
+    "file": "globes.pdf",
+    "sha256": "a2e0e5ebec4e34c6382d26b658cfe2b8f9e90215bad78ea28f8bcb9def9ef252"
+   },
+   {
+    "uri": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "file": "TAC.pdf",
+    "sha256": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-ltdact-2026-12-07",
+  "maximum": 6,
+  "listings": [
+   "1667c84bf976a13e8c14b30b066462910698558fab074e730a03086f30bb1db8",
+   "ff9e0f2153b769a4610e97c2a6e0f46f18c9aca236e8cc8849c0ec0e0fc578b0",
+   "cb3493daf0bd06b1227aeb501e1d451dc40d9b4df2d53e5227c1fc9ae6e2477b",
+   "169c9ea11e35832a10b1104e093e598efbcdf18b10c74a7392491ffe0860ac76",
+   "dd039574a4c5720b69b5a9f89e3cb89f18fe5fff8872240fab6847193c0f0599",
+   "ff58cc3d58a05720f02f06a71e8036ba6923007df1ab307401e7e17044eddee9",
+   "db9bb28afa9214e94e7152028854e93f55f0752b882ec6616016d58f8008caf2",
+   "c3a3fb59ea9221122168f53569ec1be987ad5a511c11639593e9c668ddabd9ab",
+   "368565dd52eba061cadb52be62bb0b1f5d266de6da567cb35ef055700299e2e4",
+   "27fad037804888d09894b875d7cef9c8fa84faca81168b630c01ca5ed3db0ed6"
+  ],
+  "rule_hashes": {
+   "https://www.polymarketexchange.com/files/product-terms/TAC.pdf": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+  },
+  "sources": [
+   {
+    "uri": "https://goldenglobes.com/wp-content/uploads/2026/05/FINAL_84th-ANNUAL-GOLDEN-GLOBES-ELIGIBILITY-AND-CONSIDERATION-RULES-.pdf",
+    "file": "globes.pdf",
+    "sha256": "a2e0e5ebec4e34c6382d26b658cfe2b8f9e90215bad78ea28f8bcb9def9ef252"
+   },
+   {
+    "uri": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "file": "TAC.pdf",
+    "sha256": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-ltdactre-2026-12-07",
+  "maximum": 6,
+  "listings": [
+   "e968e5a602eac3c0f26fea9faa8d8bf22f09a4a905759d6f6432211f156fd005",
+   "c8d1832ccbae97ef9fb9440c0610f1ac9e7d56a113056d8e17d560d74ebd9f83",
+   "95290f81199e138fd6d814654476f46097522ab563a9ad5fb68cc2a429611511",
+   "e24cf28185333f073996d52ef45260745e5b3408d29a28d681577cb1951c218f",
+   "c2b1666e09a7bcd310f8f819b7ceb751fdd409714023d45755eeefea240dad2b",
+   "b7b88b3c106da65a653caf169d4ee14c4dac59d73775f3c8f6b4c2915c369846",
+   "42def4a6e6894ac3a16df7722f75e2149a15777829c3d6846d92bb46a4d5b6d1",
+   "ffa3a29e7c732e74d27dd7762c46837ba65becdf244d8a17d39dcc4bb4a6071f",
+   "60f73801f15c724db112dd45c09897ee8b544ce9c630cb6c1cc885a63585fd6a",
+   "57fbf5fc04273d112fc54a6a376bfade373e90fd6234c67dc37332cea82e8195"
+  ],
+  "rule_hashes": {
+   "https://www.polymarketexchange.com/files/product-terms/TAC.pdf": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+  },
+  "sources": [
+   {
+    "uri": "https://goldenglobes.com/wp-content/uploads/2026/05/FINAL_84th-ANNUAL-GOLDEN-GLOBES-ELIGIBILITY-AND-CONSIDERATION-RULES-.pdf",
+    "file": "globes.pdf",
+    "sha256": "a2e0e5ebec4e34c6382d26b658cfe2b8f9e90215bad78ea28f8bcb9def9ef252"
+   },
+   {
+    "uri": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "file": "TAC.pdf",
+    "sha256": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-nonen-2026-12-07",
+  "maximum": 6,
+  "listings": [
+   "7335a4de1cb91410b666f0d958096e6261d6d10a6a9aad0199c329401ee69fc7",
+   "53681d2963bf38a42782e58c0f270f55a14518586b4298ed35c5df5df7950b96",
+   "ff66bf2b33c46dba93a173cac8262262b6d66ca161b4810fa6c9ae12914815bc",
+   "325c7ffd7c0b6d30c34aab86baebcc1be34d8da81050fe9c1b1b7b53511cdf6f",
+   "142ee6132194006c50f223a6309cf33b15c5651b5336e7702af7351e92ac7d22",
+   "61322ce096d3a77e061e34a9832a69ff7fdb104dae49ef8dd671058fab141110",
+   "df5158269fc666423fb541bde2f15c38e372d72fa9eeb60a3e67b2ee8bbceb0b",
+   "01ab09927e16bcadb92600dbe724cd335d10157ec7ac2b05b25b585c45848fc8",
+   "6e54f23cbff69d7f4d4d8f72d95ca7981ca0eef34200f8ccc96af54e317c9c81",
+   "556d84cef47fb7b44c34e31b85fe9a95a267a3dbbd2a659e8497f29da7a2729b",
+   "7729f2749d0f534d6dc0dec9069e3122418055e42e44a9493539846d3e8f7834",
+   "83127c9c7627d7e01aa5350d7ff8562543fbb68feafccb39c2f2f492246b8c07"
+  ],
+  "rule_hashes": {
+   "https://www.polymarketexchange.com/files/product-terms/TAC.pdf": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+  },
+  "sources": [
+   {
+    "uri": "https://goldenglobes.com/wp-content/uploads/2026/05/FINAL_84th-ANNUAL-GOLDEN-GLOBES-ELIGIBILITY-AND-CONSIDERATION-RULES-.pdf",
+    "file": "globes.pdf",
+    "sha256": "a2e0e5ebec4e34c6382d26b658cfe2b8f9e90215bad78ea28f8bcb9def9ef252"
+   },
+   {
+    "uri": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "file": "TAC.pdf",
+    "sha256": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-picdra-2026-12-07",
+  "maximum": 6,
+  "listings": [
+   "9a216a00629ef4194d7c793603a5eb51718f4977dd40c856048a744ff173a990",
+   "70a9badab56057bc42893659a3dc9f17a795d5b7740226afa5a0c713e3222234",
+   "b5375fdfa4b76545ebaca64944223d791b9676e922db7d39500c95e6326755e4",
+   "5172c8de1eefa43237cbc17dc7b9388592af3d4b3d33fd4e4f547e239d58db20",
+   "ed9301ae9c24911e2cd6f950c5909563091c94df24e5b9f9de3aa14cfacc5801",
+   "0da924bc570cf10b4ba86181e0a433624e2a29ea315ff1b87ab493e920bb779c",
+   "1bb5c3fecb33f406d70841c90a4b8cc5a84ede024c4152d11f0c9e57493e0d7d",
+   "03b36ea0b64b6c09059f9398b0ed346c374c0c0083adc56c50e4dbb49a9a3e0f",
+   "3aab769d0c644210b24d421395f7c704b8ecfac226ea9d8dbc14c73674ba06dd",
+   "5cf71003f564a90f8957d5d390750ca48072e39149ca0122085bc6b4e3206095",
+   "53dc59749004c69b2b92b15b37a47c0835be7f932a0c1029e8e043d6f9fffbcd",
+   "1e1aa76f0b74d41cad9faddbe5cf0f6321db9968f3015414c5b7ae81d23f518d",
+   "ed7bb895eea22a6e5dfa7342adf2d630a6978a131b3e8e3904050b470be43e70"
+  ],
+  "rule_hashes": {
+   "https://www.polymarketexchange.com/files/product-terms/TAC.pdf": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+  },
+  "sources": [
+   {
+    "uri": "https://goldenglobes.com/wp-content/uploads/2026/05/FINAL_84th-ANNUAL-GOLDEN-GLOBES-ELIGIBILITY-AND-CONSIDERATION-RULES-.pdf",
+    "file": "globes.pdf",
+    "sha256": "a2e0e5ebec4e34c6382d26b658cfe2b8f9e90215bad78ea28f8bcb9def9ef252"
+   },
+   {
+    "uri": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "file": "TAC.pdf",
+    "sha256": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-picmc-2026-12-07",
+  "maximum": 6,
+  "listings": [
+   "fd59c8c47d4ae9912b38b10ff434233ee736f33dfd7dffcf71a25a0e1e3551e1",
+   "53068c403122d998c0b3e520fccd78f930709d422e0a689a406a45461460cf42",
+   "675076066515abed167294aba58dcfd8ca51c1c06239596a2386cec251f75a50",
+   "fd4938c468ad937140bd5aeb73410e2fc6f77d6937723a9d3be96bc5eb0dc3a8",
+   "faf82afbcb3d75a5cfbaaa19c5e118506a9b259f1834864714806cd24d4ac50d",
+   "fd845d6e3d6f4fe2ca7cd2061b51b7982ee856fa65c300bec39fc145b50d7482",
+   "86c155040d65b8f15db981fb2b898a9dd7f9d2f89de3b4150631c543a9d7e1b7",
+   "0876a380e6c8532576a6f18223b62d9b89d044d43839450cefc7d57c54250461",
+   "d2048069279ad863ba55f178cb78dfbf51e90870c550c2ff221245bc69ea3bd6",
+   "aa2cfa8824cd65954f8127752dd65eaf3c9d7cdf73dd530aa099dfb8ab57ea20",
+   "8bcede5e9077a41b50674892bff4f6b5feabb325c32c4264c9e58b836289bf9a",
+   "81f56024c9e363c79688980ccb5d20a9bec0a8a33a5c93793c92147df6e70e42",
+   "ea3c7bdfaacba0fbde65369bebac8185d71fad735555e7ef6a29d29cd76aa6fc",
+   "d5e713581566ceeba9f957ff9f3c5af141e07741d2d415c8d8a11da43c614959",
+   "e88d40b4083d7413ce84b0ec56936ebf15b56860399efb2f8b8d9188c24ce6fc"
+  ],
+  "rule_hashes": {
+   "https://www.polymarketexchange.com/files/product-terms/TAC.pdf": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+  },
+  "sources": [
+   {
+    "uri": "https://goldenglobes.com/wp-content/uploads/2026/05/FINAL_84th-ANNUAL-GOLDEN-GLOBES-ELIGIBILITY-AND-CONSIDERATION-RULES-.pdf",
+    "file": "globes.pdf",
+    "sha256": "a2e0e5ebec4e34c6382d26b658cfe2b8f9e90215bad78ea28f8bcb9def9ef252"
+   },
+   {
+    "uri": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "file": "TAC.pdf",
+    "sha256": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-pod-2026-12-07",
+  "maximum": 6,
+  "listings": [
+   "bf3aa71f9b2072d9104366afd27da8af6de458213ac10734ae5df3fa6c956ec0",
+   "933428f39d1be1435dea5cfaf501eb8ac851e5d5d5a4e7b1a8aae84dd1e6b1ce",
+   "1c62d510de5e56f627f6c4d3d20833b20a9b4f6c2b6a9905089a1953eff32b1c",
+   "bef5851bb2811ba810bd1e169ef97cc4a28e520902638fdf1191250d8a5f66b1",
+   "511b543ccb51b914fe9f1e1424a648d5f1a226bcf079bd37e6b940c3fc5bcfdf",
+   "e66c6fbccd949f7f08da38e3ce3a9e3f34ee560f19e6b6cf15bd17ba58e66eac",
+   "c795d1e6ff2ad50ae006eff608db0c62521eb50cce2aa57f3bab458b6e6848c3",
+   "30898b334180fd1420bac43227fbd71e59b0dd6817aa4bf4862977c70ebb4670",
+   "6c3b2074b026d8dd9890f16d93ae6f26cda08e6bab9b8b8f0b1a8d22c54ba1ec",
+   "25f2f42d0e0950d4533cd6b07a751f00c5aab7c70cf50d01830aa7caf2014baa",
+   "d2cd459201d8b981007ff5e4ca02a6f54829bcba9dd30e7b6a08d1794b309931",
+   "94d654e8851c978311c534e9dfab4df93c8004607840cd98b457821a754a4dd1",
+   "0e1176ce258d2f313704b0d4ae9905e0ba76d56a15f4ffbaa270ba5196cebd83",
+   "4f9b3fa13c4b2f5bc32e163fd2005363d717060a8d334d980b304fc7dc1b00d5",
+   "fdd360e8881cef93f97ae354edf44d34b6a53adec889d556738a98d58aeb3426",
+   "4b37d589898c541fe06919e6304930eb16a9312787dbefff62f936d690d554aa",
+   "8667e0e548c8657fc84f141d6697553202e341b06b39a64a3a71d9ae7ef7a165",
+   "ba8bf38194eac406eb97099a5459480762525a7a935c69e857fa157d1b480253",
+   "ae6599dda4507d615fe7215db3b0edef246ccb63298e89bc79e7250fd365301d",
+   "42ea66b09a56b27e263a60d2cbf3380442ff5139b3ca903cf0b522a9b28483f9",
+   "ccd54d068845f11abd6bfb18f4657568377e699f53693557c8fc38450ca007b4",
+   "4d0790c14c8d7f8fa0a9f0d7cad36584bbbd1f18991d051e2d9e36715d4d62c7",
+   "dc905fb27045f582e1dc7aa8f1da9c27fc8e7836634988457ca203e9b67625f0",
+   "2cb5e658d908a074b2065abf7d20bd968045aee3370581be426fc20500d630be",
+   "498fbd9bfed5569c2529968574ad794965d12251dbee4e16bf4af356137bc41c",
+   "5c636477d1d35aefd7e4abde41d0958890cba1652bada44b6173db9e12faf2cb",
+   "61253ebd128406453fe53d7e2e96b1b0696eb06c639d61e0e6d4e7942c6f7198",
+   "8c4cda8e4951878546ab02d1da294b3b8730f89bc875818e740e47a65e4a789f",
+   "dac2cadc11e138216c44ae87d472670368cded4bbc60e3db6dc5fd3255be3980",
+   "f8302ad28ac83ed589740517718038aa64020be787d7bc54468db641632c7699"
+  ],
+  "rule_hashes": {
+   "https://www.polymarketexchange.com/files/product-terms/TAC.pdf": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+  },
+  "sources": [
+   {
+    "uri": "https://goldenglobes.com/wp-content/uploads/2026/05/FINAL_84th-ANNUAL-GOLDEN-GLOBES-ELIGIBILITY-AND-CONSIDERATION-RULES-.pdf",
+    "file": "globes.pdf",
+    "sha256": "a2e0e5ebec4e34c6382d26b658cfe2b8f9e90215bad78ea28f8bcb9def9ef252"
+   },
+   {
+    "uri": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "file": "TAC.pdf",
+    "sha256": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-score-2026-12-07",
+  "maximum": 6,
+  "listings": [
+   "a14914eb3d02722cbd303c339b1162674e75b3fc39a55e3f30f0747568d3a9be",
+   "ec8b3cb3756f6637eeb79334d13fd210b2f555cef07c6a2713fb9ae33d0e7135",
+   "168ad2c58afc618908d96cc40a46b969ecb7e8e662919308d1c6146a438dbf63",
+   "42f36d11d699be8234d9bbec0115f525fe02ce4fbf41b45df75272502f52cee9",
+   "fe84d199d7f0b3b00672f20080b358db438252bfe06ddb0c12bb0b02e088f928",
+   "5db48baf339e29462db6ad5d60cf16d2cd94bbf5d7d1c72284a4ef22e90166f3",
+   "b0bb10ebf9f355222b89519c48ead40af54998713779714e574073f33ebd6934",
+   "503d7d12f28ebb8c0f2762cf32d02290d994a4836f4a0e2e55cd0448ef2d0fed",
+   "31abecaa443f9c87693d65049f26feb6a3b961894475f4d4f2141f99ef5a35f9",
+   "c41161b77716285633aef1219d116cd3016278a15bac5693a3e2115e345202d9"
+  ],
+  "rule_hashes": {
+   "https://www.polymarketexchange.com/files/product-terms/TAC.pdf": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+  },
+  "sources": [
+   {
+    "uri": "https://goldenglobes.com/wp-content/uploads/2026/05/FINAL_84th-ANNUAL-GOLDEN-GLOBES-ELIGIBILITY-AND-CONSIDERATION-RULES-.pdf",
+    "file": "globes.pdf",
+    "sha256": "a2e0e5ebec4e34c6382d26b658cfe2b8f9e90215bad78ea28f8bcb9def9ef252"
+   },
+   {
+    "uri": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "file": "TAC.pdf",
+    "sha256": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-scr-2026-12-07",
+  "maximum": 6,
+  "listings": [
+   "53a51610e807a7c66d62591a24e79c8e10f8eaa998073200ba86331170f7cead",
+   "5f3bbd9cea4f73ecbfac424cefaf1cd1320cf067f7c51b888f7c230a038da687",
+   "ecad4a465e7501aa88c39053899d5b5cd66481e59d75eb178e019a239bc261d5",
+   "5fbe341d87e4caef04962f61470164b993d2783a9cbaa37e7061ed86f3713e37",
+   "0a534d900c8cb29c49160aae804d0ce4c522a7504e1be49ee51ae68820f39862",
+   "553844062fceb95c6527614fdfd0f714ba1091405345b6b76dee46a3c6d9af3b",
+   "bee857db203ae4903937e761c8df4433c2c7764ebfa47d12ceaa80c5afe9ee15",
+   "f4642fd8e9bed6152b29b39864f89c019b383220d845d7dff88999b48cf24c0b",
+   "60038580f52da7e07f7560d6e1c04f2a7ddf718ba0c4aa96afe8055a5ccbe73a",
+   "36a0d6778cd4dc2f834e7ca4a5d19b1426d570ae91804a45b1770324caed3072"
+  ],
+  "rule_hashes": {
+   "https://www.polymarketexchange.com/files/product-terms/TAC.pdf": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+  },
+  "sources": [
+   {
+    "uri": "https://goldenglobes.com/wp-content/uploads/2026/05/FINAL_84th-ANNUAL-GOLDEN-GLOBES-ELIGIBILITY-AND-CONSIDERATION-RULES-.pdf",
+    "file": "globes.pdf",
+    "sha256": "a2e0e5ebec4e34c6382d26b658cfe2b8f9e90215bad78ea28f8bcb9def9ef252"
+   },
+   {
+    "uri": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "file": "TAC.pdf",
+    "sha256": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-song-2026-12-07",
+  "maximum": 6,
+  "listings": [
+   "921bda65f2c265693c313cf27f33adedf220738d37e928b1fcd40631dc4f2bc3",
+   "4a9a624753e1ebabaa8f722fda7dd75f33b18b2359baa28c35db02010774340c",
+   "25d02368cdb83935db83efb07b918545a1d71178e5ccddefe367a847d88996da",
+   "6068c5488813b8bf2c5d17853b9c3b2e263cbe7aee87020df40659e92cf23300",
+   "f9f743b7cc12c10624d53a4e16e60d9616f00a8be873c9ef80369cd2f31950c7",
+   "51d8eca4d14f3b7edc03d17171bd76abc62ed06fe0947d21c63a8c20467a10a3",
+   "d5bcd94c8a109e36ec2f8c62172215b2dbd9fb7a2a9ed6ba10dcd331bbd29650",
+   "100a9691098e9d7892545bd57380531a9c60322cefaa4037224e8d27a3b7e253",
+   "bc3958cc4508701d0d9afdbdd5cf3d43e8337ca9bcb12b7894aad8133946e0ab",
+   "938a2a34bf9a3abe9b8bf4410949a5ec3e7d30fadf9e3a0f12fe112d8f4e91e5"
+  ],
+  "rule_hashes": {
+   "https://www.polymarketexchange.com/files/product-terms/TAC.pdf": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+  },
+  "sources": [
+   {
+    "uri": "https://goldenglobes.com/wp-content/uploads/2026/05/FINAL_84th-ANNUAL-GOLDEN-GLOBES-ELIGIBILITY-AND-CONSIDERATION-RULES-.pdf",
+    "file": "globes.pdf",
+    "sha256": "a2e0e5ebec4e34c6382d26b658cfe2b8f9e90215bad78ea28f8bcb9def9ef252"
+   },
+   {
+    "uri": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "file": "TAC.pdf",
+    "sha256": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-standup-2026-12-07",
+  "maximum": 6,
+  "listings": [
+   "28128b91e469623e8e906f801f3602f25bd87a09b3a05ef469c917f0e62448bc",
+   "6866976da356e9b1146303605f3ceb42fd2703758323a05de0883857816a1077",
+   "7c6165bbe65c68a1a06f7108ab25575f128deb18d61197b077b6fe2dfc53c40b",
+   "7206c535db5e53a6f89bd6e02c2cbc9f822e7d0971f8fdcae07e014ced1490f8",
+   "fd642dd3f6ef74c024c5c4fd7bf348bd22268fd997d7a8ddf97cdddff70f5fa3",
+   "a2dfb433194b6fb1bd7551dcc41bc7e7ce8013237886c67f0a0095e1a11bc72a",
+   "4a91da63dfcca0a7f2c4d89844b4ded7094e1bd1cae10d162155b40195a0df54",
+   "56fda691a3e4ed673fbf3341a6fdbfc7a277cd1d808c1a71dcede09fb96b0c58",
+   "2d7cbabd8bc7cc41119d5b0c47cfada5ee0da1d79b86c694e2473493b8980535",
+   "34feaf76342db77ae4b979f693c0b566ee5077844fafbd6ea97a64449ad3a4e8",
+   "100ace6938cfa328b5061c75f38a20639e8c03077c37afb32db32c493bfbf33c",
+   "9c22f587b6f49e183091c22875a9bd61336aa7b0b132fa59e836f11acbbe6caa",
+   "cd8b082428ca40f9b9345e948491ed647015a46753e0f21894160cd617e4eded",
+   "cbac6c2e54d958df2dfe2bf1e2a7be44399f2eda4cb1080f9f446329d0becd46"
+  ],
+  "rule_hashes": {
+   "https://www.polymarketexchange.com/files/product-terms/TAC.pdf": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+  },
+  "sources": [
+   {
+    "uri": "https://goldenglobes.com/wp-content/uploads/2026/05/FINAL_84th-ANNUAL-GOLDEN-GLOBES-ELIGIBILITY-AND-CONSIDERATION-RULES-.pdf",
+    "file": "globes.pdf",
+    "sha256": "a2e0e5ebec4e34c6382d26b658cfe2b8f9e90215bad78ea28f8bcb9def9ef252"
+   },
+   {
+    "uri": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "file": "TAC.pdf",
+    "sha256": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-supact-2026-12-07",
+  "maximum": 6,
+  "listings": [
+   "3130f3345c94b9138810736cf593a0713dd7ded5c5ade3a7d2ead72947b96fc8",
+   "c91e3f8b26040d4f712c18ea3c46c2acc5c53172a8f79faa73eb6656401d2dc8",
+   "5988cb303f68ba52c793851a2bf7352f7d3a94c3d2c56c70f0971808e9210108",
+   "7474e27e76e52319cd2bd0e40ae48ebdf276157fae145808d10720139e968b1c",
+   "490742bc00fc5155226f2dba5c2e26d74a05b43ab780c25f850d7be333652e4d",
+   "ae7d8b3d21b6c3e65ac06a0471205bfb66b10b51c1a61cdf41772e6b99da0063",
+   "25baf64524149c8b63ea1188c735c00ce0962a4439ec7fc0dd70869a4b96405d",
+   "c5ea4634bb805e977928c1a958b623664a6ed9f20aa99b57dce95592e819b6c5",
+   "534e67fd4b9a22325bffcffb0e00e2715dd4a6c6d79211cb9a041bdcb809e11e",
+   "a88046c539d84046dc5781a6f5f4798f9afc1842fe26c2469bffa6ce5057766b",
+   "0ed97f4a379d365c96fa085694c621288585e428452ca4fdd5f6d71d34d03e19"
+  ],
+  "rule_hashes": {
+   "https://www.polymarketexchange.com/files/product-terms/TAC.pdf": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+  },
+  "sources": [
+   {
+    "uri": "https://goldenglobes.com/wp-content/uploads/2026/05/FINAL_84th-ANNUAL-GOLDEN-GLOBES-ELIGIBILITY-AND-CONSIDERATION-RULES-.pdf",
+    "file": "globes.pdf",
+    "sha256": "a2e0e5ebec4e34c6382d26b658cfe2b8f9e90215bad78ea28f8bcb9def9ef252"
+   },
+   {
+    "uri": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "file": "TAC.pdf",
+    "sha256": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-supactre-2026-12-07",
+  "maximum": 6,
+  "listings": [
+   "d51020fabc9e32b2ed60f42954b670d32a4d4bd05c74427d98ca02ebfc383630",
+   "525340e2fabdb21f4a59a697701a5cf4d84ffe0b0fc98f16699717a0ca318df0",
+   "4543d73020d206fd20701efcf766f9936a0092d40a67843ce7bb4d52c2374cf5",
+   "52e12f4d5f453ac9d8fc54cf2cf7ace05be994d05c46d2fdfb490a414afa162c",
+   "aacc3dcdf1f80abd240386df02ec05a0fc924aec9024a38dea270a319a77f6c1",
+   "94d81e717c4da5d5ceebaac9c0a52614157ded0f928821b3d380a327651deb71",
+   "7f22da7a2365db21eb0b7bb0eac7ca086e19b70ea05f84fbe4a4a24e091dcd1a",
+   "a8921a3fc3ee1d9b6d610c00dfecfe970b786762981f9decbdd368fff4b636e0",
+   "a35aab28802c66e7ada5847a133e9edd4f49849a3581a1dfb533a062ed6560ed",
+   "84d91c96d6c58989c3c5b5eb12bfec8e6477c8e1a89be793bab8b8f87efa063e",
+   "853cc3e21d1bdd63d8309e9fec528228e96a2761808eae24f8294dfd9104b082",
+   "b6fb75fae9611268b0e0af21b6fb4479f2ef6cf276c593c16348e3420573739c",
+   "ae3d13a1647ec1005066f7e90c0a68409d145f4e03c87e5889afb675cf974db8"
+  ],
+  "rule_hashes": {
+   "https://www.polymarketexchange.com/files/product-terms/TAC.pdf": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+  },
+  "sources": [
+   {
+    "uri": "https://goldenglobes.com/wp-content/uploads/2026/05/FINAL_84th-ANNUAL-GOLDEN-GLOBES-ELIGIBILITY-AND-CONSIDERATION-RULES-.pdf",
+    "file": "globes.pdf",
+    "sha256": "a2e0e5ebec4e34c6382d26b658cfe2b8f9e90215bad78ea28f8bcb9def9ef252"
+   },
+   {
+    "uri": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "file": "TAC.pdf",
+    "sha256": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-tvactdra-2026-12-07",
+  "maximum": 6,
+  "listings": [
+   "cacaf124c123e3beef5f6a64723ebb522e42184eee01f1aa9cb33c53a681493b",
+   "4a70c3ae5411a942ff568a30c6a37e2e9cd551d4ff6b30c09d8615acb85f7c36",
+   "30fc4cdf9e0ce3474849f0805e7daee974be537a0ea2cccc3b2537c022450723",
+   "002565456d0c5656b786cd2d38f822c295135980cc9d012525153174cc96bead",
+   "c7cb4a2a0ab19b3d40ff1346aee2e2c999a3f153cbcf6623dbeccbaaafdf38d2",
+   "8693ce5cecf71e7c7e6ed975a2a1b050f0cb7df7fc23689f1fad6e31ed57ef35",
+   "cef07c93c6dd9e66b941803daabd4f0759a5025ff62b2c1709525a50adbd96cd",
+   "b819a6fda8dd086df37b270bcd95a39b9b34c84fd2dbc05aa6feb8c70115f0de",
+   "e75eaba348a24c06def79efb84136ebf2909d749beaf8afc7a2344421e6ed3ee",
+   "8af50ee6f0041d09110a02933acafb1dd82992521abd6295898e2be0d4b19b02"
+  ],
+  "rule_hashes": {
+   "https://www.polymarketexchange.com/files/product-terms/TAC.pdf": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+  },
+  "sources": [
+   {
+    "uri": "https://goldenglobes.com/wp-content/uploads/2026/05/FINAL_84th-ANNUAL-GOLDEN-GLOBES-ELIGIBILITY-AND-CONSIDERATION-RULES-.pdf",
+    "file": "globes.pdf",
+    "sha256": "a2e0e5ebec4e34c6382d26b658cfe2b8f9e90215bad78ea28f8bcb9def9ef252"
+   },
+   {
+    "uri": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "file": "TAC.pdf",
+    "sha256": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-tvactmc-2026-12-07",
+  "maximum": 6,
+  "listings": [
+   "e2820ef7b6c866bee1c333b4262209c24a6f463c835352a649337bce20bf4d04",
+   "37b8806137117945982d2645d995f3d5138c704fc76c2f8fa4bf94cef6f5dc96",
+   "4ab6b319c4626c192bf49fdc0b0f0a163e9360b45e679f24631425732ba22bed",
+   "092dcc163ff41fae39d9f8223269a1fe65523edb7dc4d24ff09760edb3dfe33b",
+   "f7383db28ef4fe334f875b06f54f9e0514ce78dc4648f969b871ee2555413456",
+   "f2fa6477f3d981a4acb37cda77b3c37766f1d3f4ea76feb8692c494bcbf857e1",
+   "d72ca88e1a118221200cac007c2f743cba8ac1927a802bcf3354c361d70f19af",
+   "8be2811987a39e07c95a8aa2121929c08bd4defbe795695d013be16fa4ad0129",
+   "d854eb948cf43d6eed83b01dc686e079b44d8c589f03114f7bced33c8b66ba78",
+   "e5442600232c92f68f038c9cd29380b4d8e841334391cf2210be797a048cf5ac"
+  ],
+  "rule_hashes": {
+   "https://www.polymarketexchange.com/files/product-terms/TAC.pdf": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+  },
+  "sources": [
+   {
+    "uri": "https://goldenglobes.com/wp-content/uploads/2026/05/FINAL_84th-ANNUAL-GOLDEN-GLOBES-ELIGIBILITY-AND-CONSIDERATION-RULES-.pdf",
+    "file": "globes.pdf",
+    "sha256": "a2e0e5ebec4e34c6382d26b658cfe2b8f9e90215bad78ea28f8bcb9def9ef252"
+   },
+   {
+    "uri": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "file": "TAC.pdf",
+    "sha256": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-tvactredra-2026-12-07",
+  "maximum": 6,
+  "listings": [
+   "703a7fabda9ef65e9aa9757c1516afb6475d762ffbcf694abee92ea07e28605f",
+   "640bc211b5c818a2ef20b2d9d9523b9da8920bc3b3432d83d47424e49ebccf19",
+   "8f882e7c5ba61a56f0397725543df404ef6a526ab628140ab3a73e60f3a84abc",
+   "8438dfbeee64165371a6f3e15516a1663be00f68c941bcc180d6c40da3218a29",
+   "268b858757bb411fab12e282e3c626846a7938c3c72ccdaa34734609ae27212c",
+   "c585d9f532616caa2a03ad5230e83e3c75f7a6192993e63e40babe6d0f61bab8",
+   "69f59366ad02258b42d4eb1735dc9cd3e41c06de06046470dd2fe7f254e7176d",
+   "2063d7421e6566f9e87d2c4eeb19cdded7686a2748c8afcfd0484a33f56366ea",
+   "804b7ee7d8bf64b76833bb19c8d1ef1324d76c4e4fa676ee5f74631a4eb007f4",
+   "759b968d80e165f5950d204f5d63876ac834c7c23a0057da8f5df73133272450",
+   "11378fa7d2220b43877dcd286eb64be87b0e34862cee6ecb1253bd5ec91cd1f8"
+  ],
+  "rule_hashes": {
+   "https://www.polymarketexchange.com/files/product-terms/TAC.pdf": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+  },
+  "sources": [
+   {
+    "uri": "https://goldenglobes.com/wp-content/uploads/2026/05/FINAL_84th-ANNUAL-GOLDEN-GLOBES-ELIGIBILITY-AND-CONSIDERATION-RULES-.pdf",
+    "file": "globes.pdf",
+    "sha256": "a2e0e5ebec4e34c6382d26b658cfe2b8f9e90215bad78ea28f8bcb9def9ef252"
+   },
+   {
+    "uri": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "file": "TAC.pdf",
+    "sha256": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-tvactremc-2026-12-07",
+  "maximum": 6,
+  "listings": [
+   "0f1f9f5f37c5fdd3b2168678def3591add35cdae1ae4ab3e9a135a46e93a17a8",
+   "f1d4bb71a845a8703a33e25d91bd8daa4c75e81753521ac2ddefef79e52a32f4",
+   "d42087a7c70cb5b8919340d08fd879500e40a1efec078e985457ceb53012af91",
+   "9c3d1c49ea7992c5133c37d5c04b1524617b03067e1ce2b60e32e5bd932fdc25",
+   "18b99272872bf00efc65d1555b7b6acc761853ef42444bff5a4c0ee277b442ad",
+   "cd43e85f36d0fca1c27483b1dc6afc890629bf5eb7b25667628b4247acb8f688",
+   "1b4c808d4da23ac61b84d0cfefdb8ccbca373451b5746dc7b63b093123695908",
+   "6f472f05278308b32abf9efad2f354302108ce3b262b1d1a8ed188f2e7b80b0b",
+   "f44dfba429fa3e42983a53f02cd96ba902724c9839eea7b1761fbf66f0c8a4c6",
+   "df746cc9d6c0d95d304d2a25679cd3b6b014456258398b3b383644daf5cda750",
+   "b35f97a6d88201910d98b65de18e8ba1a65cc06c9002ec1c283aea0364ee5ba6",
+   "3b00bd1dc76c1e22afc79cb95dc01188f684fb9d4a6a64f36cff776e063a5bed",
+   "893e28424953347f501e0a57dbf5535e8578e3ea4b86bf7f7aad8f2368cd5735"
+  ],
+  "rule_hashes": {
+   "https://www.polymarketexchange.com/files/product-terms/TAC.pdf": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+  },
+  "sources": [
+   {
+    "uri": "https://goldenglobes.com/wp-content/uploads/2026/05/FINAL_84th-ANNUAL-GOLDEN-GLOBES-ELIGIBILITY-AND-CONSIDERATION-RULES-.pdf",
+    "file": "globes.pdf",
+    "sha256": "a2e0e5ebec4e34c6382d26b658cfe2b8f9e90215bad78ea28f8bcb9def9ef252"
+   },
+   {
+    "uri": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "file": "TAC.pdf",
+    "sha256": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-tvdra-2026-12-07",
+  "maximum": 6,
+  "listings": [
+   "d498892242c3d428799ac5c3a9e03709081627c650a33879b05b3601372103aa",
+   "11745184af8d0975d382e92da8228db561a2d89f40ff2c2ce96ca602f3d84d18",
+   "73dcce1c2a0b448ed3b30b7a2f38cb68b7821ffb7ec638bc36ad6509a73d3754",
+   "d00602a792118a8c3bac0f8a2b7a234fb2e1a831da2e88df1bb730575ebfc89f",
+   "3792986979f5d0927cfb9e91f1d5696510348c7d96660ebcef01519f88379817",
+   "ff1b9d3727e1dc7c904781505d79958d5d3eac80ea8315adad636a7f5ac5e0d4",
+   "f62fd034ac7954d070355db8be97d3a3820876dad281c21d21f250923d3188a0",
+   "1d5096abd004a5912d72febeab438e0bf9f6493ac85885c2452a0926cabf533a",
+   "f9b0f3d2ff728c094cfa85abd60defbd2838cc3b868d8a32c51db7cd2fdd9176"
+  ],
+  "rule_hashes": {
+   "https://www.polymarketexchange.com/files/product-terms/TAC.pdf": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+  },
+  "sources": [
+   {
+    "uri": "https://goldenglobes.com/wp-content/uploads/2026/05/FINAL_84th-ANNUAL-GOLDEN-GLOBES-ELIGIBILITY-AND-CONSIDERATION-RULES-.pdf",
+    "file": "globes.pdf",
+    "sha256": "a2e0e5ebec4e34c6382d26b658cfe2b8f9e90215bad78ea28f8bcb9def9ef252"
+   },
+   {
+    "uri": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "file": "TAC.pdf",
+    "sha256": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-tvmc-2026-12-07",
+  "maximum": 6,
+  "listings": [
+   "129265452f54baa1d7c3f1ae7e762773c518465e21e4ac19742accbd50b2b1e9",
+   "96c22f882cc793c4a9d08cc43cae86db50097e2de97043c6ad61f3982dfa7cea",
+   "3a04b89cf2b8247c83f111ab3cbe759bcddf0926bd36c8a3d78663bb8f2eb1d7",
+   "4ebdd909039e1de333fb743bedc95a19f7294cab37294a895705e40be663b969",
+   "1c6b48d0b7cc3946e9624f70a893b2c294ab7860dd0c5f3e849fb889be9ee392",
+   "39092aa0618de498db883dee57ba4cb24a62eefded4388c35fa7a4aaf456fefd",
+   "c4268556d981a6967b5a84bc711f507bde1a933adc6540683dc36cdf63c651e9",
+   "34a22e1de448fe1f6a9c890fddf97e82d9609ef859b77d565ec86d60db3924f3",
+   "fbff828d819b2ca29d3d4100931052e7732b6b880167209638274932a2db2418",
+   "c0d0c996575a431a075d81f18f0a973f2cfe866856b7ff2c869697f5f2e797f4"
+  ],
+  "rule_hashes": {
+   "https://www.polymarketexchange.com/files/product-terms/TAC.pdf": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+  },
+  "sources": [
+   {
+    "uri": "https://goldenglobes.com/wp-content/uploads/2026/05/FINAL_84th-ANNUAL-GOLDEN-GLOBES-ELIGIBILITY-AND-CONSIDERATION-RULES-.pdf",
+    "file": "globes.pdf",
+    "sha256": "a2e0e5ebec4e34c6382d26b658cfe2b8f9e90215bad78ea28f8bcb9def9ef252"
+   },
+   {
+    "uri": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "file": "TAC.pdf",
+    "sha256": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-tvsupact-2026-12-07",
+  "maximum": 6,
+  "listings": [
+   "50b25bc9a3830f68667db43bab768e982e32ec2fcaa3467467d8d2da8dd7aaf0",
+   "a61da2326e596f2f9c3c2565d6e78ef720becc12ab23e028dde29c1f2375a480",
+   "f0fb029c29ccd15b3530c4af0f0bf08dc368e0ba4c1eabdbcfe80561ddaea720",
+   "6ccb500c7d9e2d54bd17c2b2e35f2e58fc1699380ab800e07d544b1aaa22886c",
+   "b222e161d8fa6eefe837a2806e67d92ca03c47a674a965d756a2c4189a5ef6e8",
+   "35cd741f194068104417790e6a0b30864dfbb81614e84f4f6c74d63ba97e16db",
+   "99e2fa8e6797e70a40bf43e82229d2a4a3d1fe11b5b84825b13a6419edec8a14",
+   "93f143e06a979cca40d1c13acd8da05a0610625359dedb1b52fc04bfeb7a08f9",
+   "84e214caf5df52b68218e6d7ec52d717049ee76e4eba8f75cdddfd7699956159",
+   "f7869542e3c1e386e7aeb889f2f1c291b78bc0159d4bf25f6b1b4bad58ed3c5e"
+  ],
+  "rule_hashes": {
+   "https://www.polymarketexchange.com/files/product-terms/TAC.pdf": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+  },
+  "sources": [
+   {
+    "uri": "https://goldenglobes.com/wp-content/uploads/2026/05/FINAL_84th-ANNUAL-GOLDEN-GLOBES-ELIGIBILITY-AND-CONSIDERATION-RULES-.pdf",
+    "file": "globes.pdf",
+    "sha256": "a2e0e5ebec4e34c6382d26b658cfe2b8f9e90215bad78ea28f8bcb9def9ef252"
+   },
+   {
+    "uri": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "file": "TAC.pdf",
+    "sha256": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+   }
+  ]
+ },
+ {
+  "event": "globes-nom-tvsupactre-2026-12-07",
+  "maximum": 6,
+  "listings": [
+   "a842dd960082490a90ad780a620e056998de4bf51773c0e056957246772f6504",
+   "d9176307bad5a34845f5a785f7075695b036addf9920a72854a6797f6914ce14",
+   "24b86d491a53dab636b1fc87df83425cf31961fcbf4b940366831cb11b1e0186",
+   "fb99034be693375978033302b04ec8ea6e3e2f71529587e4a5ce1ce1bc945fb8",
+   "e6e864903275062a52555a889f307ce905ff7644c22cd716e0f2cb31bb9a81e7",
+   "ecc7d5d1ab5e403edf1f92ee44d821159badd8d71ad61bbfe23989b46b8186a0",
+   "bc7a0448e6fe55a42af88b3c89cfb06ae3a056439104d8eabdf57e12525db418",
+   "933701aa2dc99bc92671b3820a27c48ddad2fe6dc1b2a51319d0567042c8a3ae",
+   "7ba0c394322b0c7b634699936b8b2a607dc0366e40df416c9ed9c5cffa91a01c",
+   "5c2e9f3b11ff04c31e98a1f7b3abe55112a94dc0ab6244edc9bb4b31b2713a48",
+   "02ced32711158a024e3927682e055e33eb77f2d91ec33a3c65f12a84a63b5764"
+  ],
+  "rule_hashes": {
+   "https://www.polymarketexchange.com/files/product-terms/TAC.pdf": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+  },
+  "sources": [
+   {
+    "uri": "https://goldenglobes.com/wp-content/uploads/2026/05/FINAL_84th-ANNUAL-GOLDEN-GLOBES-ELIGIBILITY-AND-CONSIDERATION-RULES-.pdf",
+    "file": "globes.pdf",
+    "sha256": "a2e0e5ebec4e34c6382d26b658cfe2b8f9e90215bad78ea28f8bcb9def9ef252"
+   },
+   {
+    "uri": "https://www.polymarketexchange.com/files/product-terms/TAC.pdf",
+    "file": "TAC.pdf",
+    "sha256": "17e419e809f0bec33d07d980498dbaec4a267fadbc53119d58124b1de0fab0bc"
+   }
+  ]
+ }
+]

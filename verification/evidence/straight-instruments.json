@@ -1,0 +1,77 @@
+[
+ {
+  "symbol": "aec-cbb-mstm-niagra-2026-12-04",
+  "title": null,
+  "terms": "https://www.polymarketexchange.com/files/product-terms/AEC.pdf"
+ },
+ {
+  "symbol": "aec-cbb-rider-cans-2026-12-04",
+  "title": null,
+  "terms": "https://www.polymarketexchange.com/files/product-terms/AEC.pdf"
+ },
+ {
+  "symbol": "aec-cfb-jaxst-librty-2026-12-04",
+  "title": null,
+  "terms": "https://www.polymarketexchange.com/files/product-terms/AEC.pdf"
+ },
+ {
+  "symbol": "aec-cs2-tdp-bst-2026-12-04",
+  "title": null,
+  "terms": "https://www.polymarketexchange.com/files/product-terms/AEC.pdf"
+ },
+ {
+  "symbol": "aec-itfme-wilklealelof-andjohkrisha-2026-12-04",
+  "title": null,
+  "terms": "https://www.polymarketexchange.com/files/product-terms/AEC.pdf"
+ },
+ {
+  "symbol": "asc-cbb-harvrd-duke-2026-12-04-fh-pos-14pt5",
+  "title": null,
+  "terms": "https://www.polymarketexchange.com/files/product-terms/ASC.pdf"
+ },
+ {
+  "symbol": "asc-cfb-jaxst-librty-2026-12-04-pos-14pt5",
+  "title": null,
+  "terms": "https://www.polymarketexchange.com/files/product-terms/ASC.pdf"
+ },
+ {
+  "symbol": "astatc-nba-phi-atl-2026-12-04-pts-lebjam-gte20",
+  "title": "LeBron James",
+  "terms": "https://www.polymarketexchange.com/files/product-terms/ASTATC.pdf"
+ },
+ {
+  "symbol": "atc-nba-phi-atl-2026-12-04-fh-atl",
+  "title": "ATL Hawks",
+  "terms": "https://www.polymarketexchange.com/files/product-terms/ATC.pdf"
+ },
+ {
+  "symbol": "atc-par1-gua-tri-2026-12-04-draw",
+  "title": null,
+  "terms": "https://www.polymarketexchange.com/files/product-terms/ATC.pdf"
+ },
+ {
+  "symbol": "tsc-cfb-jaxst-librty-2026-12-04-1h-21pt5",
+  "title": null,
+  "terms": "https://www.polymarketexchange.com/files/product-terms/TSC.pdf"
+ },
+ {
+  "symbol": "tsc-cfb-loutch-gas-2026-12-04-total-65pt5",
+  "title": null,
+  "terms": "https://www.polymarketexchange.com/files/product-terms/TSC.pdf"
+ },
+ {
+  "symbol": "tsc-cfb-txtech-utah-2026-12-04-1h-31pt5",
+  "title": null,
+  "terms": "https://www.polymarketexchange.com/files/product-terms/TSC.pdf"
+ },
+ {
+  "symbol": "tsc-nhl-sj-nyi-2026-12-04-p1-1pt5",
+  "title": null,
+  "terms": "https://www.polymarketexchange.com/files/product-terms/TSC.pdf"
+ },
+ {
+  "symbol": "tsc-nhl-sj-nyi-2026-12-04-tt-nyi-2pt5",
+  "title": "NYI Islanders total goals",
+  "terms": "https://www.polymarketexchange.com/files/product-terms/TSC.pdf"
+ }
+]
