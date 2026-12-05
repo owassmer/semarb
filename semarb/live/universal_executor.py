@@ -83,7 +83,12 @@ from semarb.growth.combinatorial_dealership import (
     DealershipClaimSpec,
     OnlineDealershipDualTracker,
     evaluate_parent_multiwave_state_price_demand,
+    internalization_dominates_externalization,
     optimal_mirror_descent_step_size,
+)
+from semarb.growth.s1_seam_consumer import (
+    S1SettlementInquiryConsumer,
+    load_s1_settlement_certificates,
 )
 from semarb.live.auth import CredentialBundle, ExecutionMode
 from semarb.live.execution_state import OrderLifecycleState
@@ -123,6 +128,8 @@ class RestingPassiveOrder:
     policy_id: str
     strategy_family: str
     is_combo: bool = False
+    is_exit: bool = False
+    target_lot_id: str = ""
 
 
 @dataclass
@@ -400,6 +407,7 @@ class Rule53nComplianceGuard:
         owned_inventory: Sequence[InventoryLot] = (),
         target_combo_legs: Sequence[tuple[str, str]] = (),
         entailment_graph: EntailmentCoverGraph | None = None,
+        extra_committed_obligations: Sequence[CommittedComboObligation] = (),
     ) -> None:
         """Validate Rule 5.3(n)(ii) two-sided quote, collateralization, pre-existing cover & exact residual capacity."""
         if not rfq_id:
@@ -419,7 +427,7 @@ class Rule53nComplianceGuard:
             raise Rule53nComplianceViolation(
                 "Rule 5.3(n)(vii): covered RFQ quoting requires pre-existing owned inventory (zero pre-hedging allowed)"
             )
-        active_obs = self.active_committed_obligations()
+        active_obs = self.active_committed_obligations() + tuple(extra_committed_obligations)
         for lot in cover_lots:
             if lot.acquired_at_ms > 0 and rfq_seen_at_ms > 0 and lot.acquired_at_ms >= rfq_seen_at_ms:
                 msg = (
@@ -480,6 +488,7 @@ class Rule53nComplianceGuard:
         now_ms: int,
         current_owned_lots: Sequence[InventoryLot],
         entailment_graph: EntailmentCoverGraph | None = None,
+        extra_committed_obligations: Sequence[CommittedComboObligation] = (),
     ) -> tuple[bool, str]:
         """Verify last-look deadline AND that pre-existing covering inventory is still intact."""
         st = self.quotes.get(quote_id)
@@ -495,7 +504,7 @@ class Rule53nComplianceGuard:
             for l in current_owned_lots
             if abs(l.net_qty) > 0
         }
-        other_obs = self.active_committed_obligations(exclude_quote_id=quote_id)
+        other_obs = self.active_committed_obligations(exclude_quote_id=quote_id) + tuple(extra_committed_obligations)
         if st.retained_payout_strip is not None:
             parent_legs, retained_qty = st.retained_payout_strip
             add_shorts: list[tuple[Sequence[tuple[str, str]], float]] = [(parent_legs, float(retained_qty))]
@@ -1995,7 +2004,7 @@ class UniversalExecutionEngine:
                 add_shorts.append((plan.constituent_signed_legs, rem_q))
             ok = can_portfolio_support_joint_actions(
                 owned_inventory=self.owned_inventory,
-                committed_obligations=self.compliance.active_committed_obligations(),
+                committed_obligations=self.all_committed_obligations(),
                 additional_short_combos=add_shorts,
                 entailment_graph=entailment_graph,
             )
@@ -2034,6 +2043,7 @@ class UniversalExecutionEngine:
             owned_inventory=self.owned_inventory,
             target_combo_legs=signed_legs,
             entailment_graph=entailment_graph,
+            extra_committed_obligations=self.resting_exit_obligations(),
         )
 
         payload, quote_id, err = self._submit_pmus_rfq_quote(
@@ -2117,6 +2127,7 @@ class UniversalExecutionEngine:
             now_ms=now_ms,
             current_owned_lots=self.owned_inventory,
             entailment_graph=entailment_graph,
+            extra_committed_obligations=self.resting_exit_obligations(),
         )
         if not ok:
             return False, reason
@@ -2506,10 +2517,11 @@ class UniversalExecutionEngine:
 
         # Canonical fail-closed parent-exit encumbrance guard (`uncovered_parent_exit_creates_negative_settlement_floor`):
         # NEVER permit disposing more than `free_exitable_qty = max(0, lot_qty - peak_encumbered_qty)`!
+        # Includes BOTH active RFQ quotes AND existing resting passive exits (`disjoint_rfq_exit_partition_preserves_coverage`)!
         enc = compute_lot_encumbrance_and_proceeds(
             lot,
             owned_inventory=self.owned_inventory,
-            committed_obligations=self.compliance.active_committed_obligations(),
+            committed_obligations=self.all_committed_obligations(),
             pmus_fees=sched,
             entailment_graph=entailment_graph,
         )
@@ -2559,6 +2571,11 @@ class UniversalExecutionEngine:
             min_trade_qty=min_trade_qty,
         )
 
+        if not lot.is_combo:
+            # CFTC PMUS Rule 5.3(n)(vii): hard barrier prohibiting placing straight constituent orders
+            # while an RFQ referencing `lot.instrument_id` is in active quote/last-look/crossing-timer state!
+            self.compliance.check_order_action_allowed(action="create", instrument_id=lot.instrument_id)
+
         if lot.venue is VenueKind.PMUS:
             payload, parsed = self._submit_pmus_v2_order(
                 leg,
@@ -2579,6 +2596,22 @@ class UniversalExecutionEngine:
             status_str = "lot_exit_submitted" if accepted else "lot_exit_rejected"
             realized_pnl = 0.0
             actual_fee_flt = 0.0
+            if accepted and oid:
+                self.resting_passive_orders[oid] = RestingPassiveOrder(
+                    order_id=oid,
+                    venue=lot.venue,
+                    instrument_id=lot.instrument_id,
+                    side=close_side,
+                    quantity=req_exit_q,
+                    limit_price=px_frac,
+                    buying_power_usd=0.0,  # Verified reduce-only passive exit consumes $0 BP and releases cash on fill!
+                    rested_at_ms=int(time.time() * 1000),
+                    policy_id=f"lot:{lot.lot_id or lot.instrument_id}:{option.action.value}",
+                    strategy_family="lot_continuation",
+                    is_combo=lot.is_combo,
+                    is_exit=True,
+                    target_lot_id=lot.lot_id,
+                )
         else:
             # IOC CROSS_EXIT: NEVER remove lot or credit realized PnL unless `parsed.filled_qty > 0`!
             closed_q = min(req_exit_q, max(Fraction(0), parsed.filled_qty))
@@ -2815,13 +2848,61 @@ class UniversalExecutionEngine:
             totals[key] = totals.get(key, 0.0) + float(ro.buying_power_usd)
         self.resting_bp_by_venue_instrument = totals
 
+    def resting_exit_obligations(
+        self,
+        *,
+        exclude_order_id: str | None = None,
+    ) -> tuple[CommittedComboObligation, ...]:
+        """Convert resting passive-exit orders (`is_exit=True`) into `CommittedComboObligation` reservations.
+
+        Exact Lean 4 Theorem S1.4a (`disjoint_rfq_exit_partition_preserves_coverage`) realization:
+        a resting passive exit of `q_exit` shares on `(mid, side)` reserves payoff `q_exit * P(ω)`,
+        forcing `Q_rfq + Q_exit <= Q` so incoming RFQs can NEVER double-encumber shares committed to a
+        resting exit — guaranteeing CFTC Rule 5.3(n)(vii) compliance with ZERO cancel/modify reaction!
+        """
+        out: list[CommittedComboObligation] = []
+        for ro in self.resting_passive_orders.values():
+            if not ro.is_exit:
+                continue
+            if exclude_order_id is not None and ro.order_id == exclude_order_id:
+                continue
+            if ro.quantity <= 0:
+                continue
+            # Exiting a long lot (`sell_yes`) removes long YES payoff `SIDE_BUY`;
+            # exiting a short lot (`buy_yes`) removes short YES payoff `SIDE_SELL`.
+            res_leg_side = "SIDE_BUY" if ro.side == "sell_yes" else "SIDE_SELL"
+            out.append(
+                CommittedComboObligation(
+                    obligation_id=f"passive_exit:{ro.order_id}",
+                    cover_lot_id=ro.target_lot_id or f"{ro.venue.value}:{ro.instrument_id}",
+                    combo_symbol=ro.instrument_id,
+                    combo_legs=((ro.instrument_id, res_leg_side),),
+                    quantity_contracts=float(ro.quantity),
+                    status="resting_passive_exit",
+                )
+            )
+        return tuple(out)
+
+    def all_committed_obligations(
+        self,
+        *,
+        exclude_quote_id: str | None = None,
+        exclude_exit_order_id: str | None = None,
+    ) -> tuple[CommittedComboObligation, ...]:
+        """Canonical union of active RFQ quotes AND disjoint resting passive-exit reservations."""
+        return (
+            self.compliance.active_committed_obligations(exclude_quote_id=exclude_quote_id)
+            + self.resting_exit_obligations(exclude_order_id=exclude_exit_order_id)
+        )
+
     def _auto_cancel_unfunded_pmus_resting_orders(self) -> tuple[str, ...]:
         """PMUS Shared-BP Automatic Cancel Cascade (`shared_bp_fill_auto_cancel_preserves_bankroll_solvency`):
-        cancels newest-first any PMUS resting orders whose per-instrument total exceeds current `free_bp[PMUS]`."""
+        cancels newest-first any PMUS resting ENTRY orders whose per-instrument total exceeds current `free_bp[PMUS]`.
+        Reduce-only passive EXIT orders (`is_exit=True`) consume `$0` BP and are NEVER auto-canceled!"""
         rem_bp = self.free_bp_by_venue.get(VenueKind.PMUS, 0.0)
         by_inst: dict[str, list[RestingPassiveOrder]] = {}
         for r_ord in self.resting_passive_orders.values():
-            if r_ord.venue is VenueKind.PMUS:
+            if r_ord.venue is VenueKind.PMUS and not r_ord.is_exit:
                 by_inst.setdefault(r_ord.instrument_id, []).append(r_ord)
         auto_canceled: list[str] = []
         for ords in by_inst.values():
@@ -2957,6 +3038,286 @@ class UniversalExecutionEngine:
         )
         return (lot, auto_canceled)
 
+    def rest_passive_exit_order(
+        self,
+        lot: InventoryLot,
+        *,
+        limit_price: Fraction | float,
+        exit_qty: Fraction | float | None = None,
+        rested_at_ms: int | None = None,
+        dry_run: bool = True,
+        min_trade_qty: Fraction = Fraction(1, 100),
+        entailment_graph: EntailmentCoverGraph | None = None,
+        strategy_family: str = "pillar9_passive_exit",
+    ) -> PolicyExecutionReceipt:
+        """Rest a CFTC-safe `0%`-maker reduce-only passive exit on an unencumbered slice of `lot`.
+
+        Exact realization of Lean 4 Theorem S1.4a (`disjoint_rfq_exit_partition_preserves_coverage`)
+        and CFTC PMUS Rule 5.3(n)(vii):
+        1. Raises `Rule53nComplianceViolation` if `lot.instrument_id` is under an active RFQ barrier.
+        2. Computes exact `free_exitable_qty` against `self.all_committed_obligations()` (active RFQ
+           quotes + existing resting passive exits) and blocks cleanly if `q_exit > free_exitable_qty`.
+        3. Submits `post_only=True` GTC order at `$0` straight maker fee (`buying_power_usd=0.0`) and
+           records `RestingPassiveOrder(is_exit=True, target_lot_id=lot.lot_id)` so subsequent RFQs
+           see `Q_rfq <= Q - Q_exit` without ever canceling or modifying this order!
+        """
+        is_sim = dry_run or not self._armed
+        ts_ms = int(rested_at_ms) if rested_at_ms is not None else int(time.time() * 1000)
+        policy_id = f"passive_exit:{lot.lot_id or lot.instrument_id}:{ts_ms}"
+        if not lot.is_combo:
+            self.compliance.check_order_action_allowed(action="create", instrument_id=lot.instrument_id)
+
+        sched = PMUS_EMPIRICAL_FEES if lot.venue is VenueKind.PMUS else KALSHI_EMPIRICAL_FEES
+        enc = compute_lot_encumbrance_and_proceeds(
+            lot,
+            owned_inventory=self.owned_inventory,
+            committed_obligations=self.all_committed_obligations(),
+            pmus_fees=sched,
+            entailment_graph=entailment_graph,
+        )
+        q_abs = abs(lot.net_qty)
+        req_q = q_abs if exit_qty is None else min(q_abs, as_fraction(exit_qty))
+        # Quantize down cleanly to `min_trade_qty`
+        steps = int(req_q // min_trade_qty)
+        req_q = steps * min_trade_qty
+        if req_q < min_trade_qty or float(req_q) > enc.free_exitable_qty + 1e-9 or enc.free_exitable_qty < float(min_trade_qty):
+            rec = PolicyExecutionReceipt(
+                policy_id=policy_id,
+                strategy_family=strategy_family,
+                accepted=False,
+                dry_run=is_sim,
+                status="blocked",
+                order_ids=(),
+                submitted_payloads=(),
+                expected_settlement_floor_usd=0.0,
+                realized_or_simulated_pnl_usd=0.0,
+                upfront_fees_usd=0.0,
+                buying_power_used_usd=0.0,
+                block_reason=(
+                    f"encumbered_passive_exit_blocked:req={float(req_q):.4f}>free={enc.free_exitable_qty:.4f}"
+                ),
+            )
+            self.receipts.append(rec)
+            return rec
+
+        px_frac = as_fraction(limit_price).limit_denominator(10_000)
+        if not (Fraction(0) < px_frac < Fraction(1)):
+            raise ValueError(f"Passive exit limit_price must lie strictly in (0, 1), got {limit_price}")
+        close_side = "sell_yes" if lot.net_qty > 0 else "buy_yes"
+        fee_u = sched.maker_fee(px_frac, req_q, is_combo=lot.is_combo)
+        leg = ConcreteOrderLeg(
+            venue=lot.venue,
+            instrument_id=lot.instrument_id,
+            side=close_side,
+            quantity=req_q,
+            limit_price=px_frac,
+            post_only=True,
+            is_combo=lot.is_combo,
+            upfront_fee_usd=fee_u,
+            net_fee_usd=fee_u,
+            buying_power_usd=Fraction(0),
+            min_trade_qty=min_trade_qty,
+        )
+        if lot.venue is VenueKind.PMUS:
+            payload, parsed = self._submit_pmus_v2_order(leg, time_in_force="gtc", dry_run=dry_run)
+        else:
+            payload, parsed = self._submit_kalshi_v2_order(leg, time_in_force="gtc", dry_run=dry_run, reduce_only=False)
+
+        accepted = parsed.lifecycle_state not in (OrderLifecycleState.REJECTED, OrderLifecycleState.UNKNOWN) and bool(parsed.order_id)
+        if accepted and parsed.order_id:
+            self.resting_passive_orders[parsed.order_id] = RestingPassiveOrder(
+                order_id=parsed.order_id,
+                venue=lot.venue,
+                instrument_id=lot.instrument_id,
+                side=close_side,
+                quantity=req_q,
+                limit_price=px_frac,
+                buying_power_usd=0.0,
+                rested_at_ms=ts_ms,
+                policy_id=policy_id,
+                strategy_family=strategy_family,
+                is_combo=lot.is_combo,
+                is_exit=True,
+                target_lot_id=lot.lot_id,
+            )
+            self._recompute_resting_bp_by_venue_instrument()
+
+        unit_pnl = (px_frac - lot.avg_entry_price) if lot.net_qty > 0 else (lot.avg_entry_price - px_frac)
+        exp_pnl = float(req_q * unit_pnl - fee_u)
+        rec = PolicyExecutionReceipt(
+            policy_id=policy_id,
+            strategy_family=strategy_family,
+            accepted=accepted,
+            dry_run=is_sim,
+            status="passive_exit_resting" if accepted else "passive_exit_rejected",
+            order_ids=(parsed.order_id,) if (accepted and parsed.order_id) else (),
+            submitted_payloads=(payload,),
+            expected_settlement_floor_usd=round(exp_pnl, 6),
+            realized_or_simulated_pnl_usd=0.0,
+            upfront_fees_usd=0.0,
+            buying_power_used_usd=0.0,
+            carried_residual_note=f"target_lot={lot.lot_id};qty={float(req_q):.4f}@{float(px_frac):.4f}",
+        )
+        self.receipts.append(rec)
+        return rec
+
+    def fill_resting_passive_exit_order(
+        self,
+        order_id: str,
+        *,
+        filled_qty: Fraction | float | None = None,
+        fill_price: Fraction | float | None = None,
+        filled_at_ms: int | None = None,
+        dry_run: bool = True,
+        entailment_graph: EntailmentCoverGraph | None = None,
+    ) -> tuple[float, float, float]:
+        """Execute a fill on a tracked `is_exit=True` `RestingPassiveOrder` and release locked BP.
+
+        Exact realization of Lean 4 Theorem S1.4b (`passive_exit_redeployment_dominates_unpaired_hold`):
+        - Returns `(closed_qty, realized_pnl_usd, bp_released_usd)`.
+        - Charges `$0` straight maker fee (or exact combo maker fee if `lot.is_combo`).
+        - Preserves exact bankroll conservation `(free_bp + cash_released) + (open_locked_bp - locked_basis_released)
+          == B_0 + (realized_pnl + cash_released - locked_basis_released)` to `$0.00000000` drift!
+        - Releases capital dual pressure in `self.online_dealership_dual.record_collateral_release(...)`.
+        """
+        ro = self.resting_passive_orders.get(order_id)
+        if ro is None or not ro.is_exit:
+            return (0.0, 0.0, 0.0)
+        q_req = ro.quantity if filled_qty is None else min(ro.quantity, as_fraction(filled_qty))
+        if q_req <= 0:
+            return (0.0, 0.0, 0.0)
+
+        # Locate target lot in `self.owned_inventory`
+        target_idx: int | None = None
+        for idx, l in enumerate(self.owned_inventory):
+            if l.venue != ro.venue or l.instrument_id != ro.instrument_id or l.net_qty == 0:
+                continue
+            if ro.target_lot_id and l.lot_id == ro.target_lot_id:
+                target_idx = idx
+                break
+        if target_idx is None:
+            want_pos = ro.side == "sell_yes"
+            for idx, l in enumerate(self.owned_inventory):
+                if l.venue == ro.venue and l.instrument_id == ro.instrument_id and ((l.net_qty > 0) == want_pos):
+                    target_idx = idx
+                    break
+        if target_idx is None:
+            self.resting_passive_orders.pop(order_id, None)
+            self._recompute_resting_bp_by_venue_instrument()
+            return (0.0, 0.0, 0.0)
+
+        lot = self.owned_inventory[target_idx]
+        q_abs = abs(lot.net_qty)
+        sched = PMUS_EMPIRICAL_FEES if lot.venue is VenueKind.PMUS else KALSHI_EMPIRICAL_FEES
+        # Verify exact unencumbered capacity excluding THIS resting exit's own reservation!
+        enc = compute_lot_encumbrance_and_proceeds(
+            lot,
+            owned_inventory=self.owned_inventory,
+            committed_obligations=self.all_committed_obligations(exclude_exit_order_id=order_id),
+            pmus_fees=sched,
+            entailment_graph=entailment_graph,
+        )
+        max_safe_q = min(q_abs, Fraction(max(0.0, enc.free_exitable_qty)).limit_denominator(10_000))
+        closed_q = min(q_req, max_safe_q)
+        if closed_q <= 0:
+            return (0.0, 0.0, 0.0)
+
+        px_fill = ro.limit_price if fill_price is None else as_fraction(fill_price)
+        exit_fee = sched.maker_fee(px_fill, closed_q, is_combo=lot.is_combo)
+        exit_fee_flt = float(exit_fee)
+        ts_ms = int(filled_at_ms) if filled_at_ms is not None else int(time.time() * 1000)
+        is_sim = dry_run or not self._armed
+
+        # Update or remove the resting exit order
+        rem_order_q = ro.quantity - closed_q
+        if rem_order_q <= Fraction(1, 1000):
+            self.resting_passive_orders.pop(order_id, None)
+        else:
+            self.resting_passive_orders[order_id] = RestingPassiveOrder(
+                order_id=ro.order_id,
+                venue=ro.venue,
+                instrument_id=ro.instrument_id,
+                side=ro.side,
+                quantity=rem_order_q,
+                limit_price=ro.limit_price,
+                buying_power_usd=0.0,
+                rested_at_ms=ro.rested_at_ms,
+                policy_id=ro.policy_id,
+                strategy_family=ro.strategy_family,
+                is_combo=ro.is_combo,
+                is_exit=True,
+                target_lot_id=ro.target_lot_id,
+            )
+
+        # Shrink or remove target InventoryLot (ALWAYS preserving `combo_legs` on partial exit!)
+        rem_lot_q = q_abs - closed_q
+        if rem_lot_q <= Fraction(1, 1000):
+            self.owned_inventory.pop(target_idx)
+            fully_closed = True
+        else:
+            self.owned_inventory[target_idx] = InventoryLot(
+                venue=lot.venue,
+                instrument_id=lot.instrument_id,
+                net_qty=(rem_lot_q if lot.net_qty > 0 else -rem_lot_q),
+                avg_entry_price=lot.avg_entry_price,
+                is_combo=lot.is_combo,
+                combo_legs=lot.combo_legs,
+                lot_id=lot.lot_id,
+                acquired_at_ms=lot.acquired_at_ms,
+            )
+            fully_closed = False
+
+        # Exact Theorem S1.4b bankroll conservation (`$0.00000000` drift!):
+        # Cash returned to `free_bp`: `q * px_fill - fee` (long) or `q * (1 - px_fill) - fee` (short).
+        if lot.net_qty > 0:
+            cash_released = max(0.0, float(closed_q * px_fill) - exit_fee_flt)
+        else:
+            cash_released = max(0.0, float(closed_q * (Fraction(1) - px_fill)) - exit_fee_flt)
+
+        frac_closed = 1.0 if fully_closed else float(closed_q / q_abs)
+        open_pos = self.scoreboard._open_positions.get(lot.lot_id) if lot.lot_id else None
+        if open_pos is not None:
+            if fully_closed:
+                locked_basis_released = float(open_pos["buying_power_locked_usd"])
+                floor_released = float(open_pos["guaranteed_floor_pnl_usd"])
+                self.scoreboard._open_positions.pop(lot.lot_id, None)
+                self.scoreboard.open_locked_positions_count = max(0, self.scoreboard.open_locked_positions_count - 1)
+                self.scoreboard.open_locked_bp_usd = max(0.0, self.scoreboard.open_locked_bp_usd - locked_basis_released)
+                self.scoreboard.open_locked_floor_pnl_usd -= floor_released
+            else:
+                locked_basis_released = float(open_pos["buying_power_locked_usd"]) * frac_closed
+                floor_released = float(open_pos["guaranteed_floor_pnl_usd"]) * frac_closed
+                open_pos["buying_power_locked_usd"] = max(0.0, float(open_pos["buying_power_locked_usd"]) - locked_basis_released)
+                open_pos["guaranteed_floor_pnl_usd"] = float(open_pos["guaranteed_floor_pnl_usd"]) - floor_released
+                self.scoreboard.open_locked_bp_usd = max(0.0, self.scoreboard.open_locked_bp_usd - locked_basis_released)
+                self.scoreboard.open_locked_floor_pnl_usd -= floor_released
+        else:
+            unit_cost = lot.avg_entry_price if lot.net_qty > 0 else (Fraction(1) - lot.avg_entry_price)
+            locked_basis_released = float(closed_q * unit_cost)
+            self.scoreboard.open_locked_bp_usd = max(0.0, self.scoreboard.open_locked_bp_usd - locked_basis_released)
+
+        # `realized_pnl = cash_released - locked_basis_released` guarantees:
+        # `(free_bp + cash_released) + (open_locked_bp - locked_basis_released) == B_0 + (pnl + realized_pnl)`!
+        realized_pnl = cash_released - locked_basis_released
+        self.free_bp_by_venue[lot.venue] = self.free_bp_by_venue.get(lot.venue, 0.0) + cash_released
+        hrs_held = max(0.0, (ts_ms - lot.acquired_at_ms) / 3_600_000.0) if lot.acquired_at_ms > 0 else 0.0
+        self.scoreboard.record_completed_trade(
+            policy_id=ro.policy_id,
+            strategy_family=ro.strategy_family,
+            gross_pnl_usd=realized_pnl + exit_fee_flt,
+            upfront_fee_usd=exit_fee_flt,
+            predicted_edge_usd=realized_pnl,
+            buying_power_usd=locked_basis_released,
+            hours_to_cash_recovery=hrs_held,
+            is_paper_simulation=is_sim,
+            fill_assumption_note="paper_0%_maker_passive_exit" if is_sim else "live_0%_maker_passive_exit",
+            exchange_trade_ids=(order_id,),
+        )
+        self._recompute_resting_bp_by_venue_instrument()
+        b_scale = max(1.0, float(self.scoreboard.starting_cash_usd))
+        self.online_dealership_dual.record_collateral_release(cash_released / b_scale)
+        return (float(closed_q), realized_pnl, cash_released)
+
     # ------------------------------------------------------------------ #
     # End-to-End Cycle Execution Over Stage 2 `ControllerCycleSummary`
     # ------------------------------------------------------------------ #
@@ -3017,14 +3378,17 @@ class UniversalExecutionEngine:
                 )
             if should_run:
                 expected_phase1_release[lot.venue] = expected_phase1_release.get(lot.venue, 0.0) + max(0.0, cross_opt.net_cash_release_usd)
-                cycle_receipts.append(
-                    self.execute_lot_continuation_action(
-                        lot,
-                        cross_opt,
-                        dry_run=dry_run,
-                        entailment_graph=ent_graph,
+                try:
+                    cycle_receipts.append(
+                        self.execute_lot_continuation_action(
+                            lot,
+                            cross_opt,
+                            dry_run=dry_run,
+                            entailment_graph=ent_graph,
+                        )
                     )
-                )
+                except Rule53nComplianceViolation:
+                    continue
 
         self.last_phase1_prefix_report = {
             v.value: {
@@ -3095,6 +3459,34 @@ class UniversalExecutionEngine:
                 except Rule53nComplianceViolation:
                     # Strictly honor Rule 5.3(n)(vii): skip any leg currently under an active RFQ barrier!
                     continue
+
+        # Phase 2D: Selected Disjoint `0%`-Maker Passive Exits (`disjoint_rfq_exit_partition_preserves_coverage`)
+        active_exit_lids = {
+            r.target_lot_id for r in self.resting_passive_orders.values() if r.is_exit and r.target_lot_id
+        }
+        lot_by_key_post = {(l.lot_id or f"{l.venue.value}:{l.instrument_id}"): l for l in self.owned_inventory}
+        for lot_key, opts in summary.lot_continuations.items():
+            lot = lot_by_key_post.get(lot_key)
+            if lot is None or not opts or lot.lot_id in active_exit_lids:
+                continue
+            cand_id = f"lot_manage:{lot_key}"
+            best = opts[0]
+            if best.action is not LotActionKind.PASSIVE_EXIT or best.limit_price is None or best.exit_qty <= 0.0:
+                continue
+            if selected_ids is not None and cand_id not in selected_ids:
+                continue
+            try:
+                rec_pe = self.execute_lot_continuation_action(
+                    lot,
+                    best,
+                    dry_run=dry_run,
+                    entailment_graph=ent_graph,
+                )
+                cycle_receipts.append(rec_pe)
+                if rec_pe.accepted and lot.lot_id:
+                    active_exit_lids.add(lot.lot_id)
+            except Rule53nComplianceViolation:
+                continue
 
         return cycle_receipts
 
@@ -3295,6 +3687,8 @@ class UniversalExecutionEngine:
                     "policy_id": ro.policy_id,
                     "strategy_family": ro.strategy_family,
                     "is_combo": ro.is_combo,
+                    "is_exit": ro.is_exit,
+                    "target_lot_id": ro.target_lot_id,
                 }
                 for ro in self.resting_passive_orders.values()
             ],
@@ -3441,6 +3835,8 @@ class UniversalExecutionEngine:
                     policy_id=str(ro_d.get("policy_id") or ""),
                     strategy_family=str(ro_d.get("strategy_family") or "shared_bp_orthogonal_maker"),
                     is_combo=bool(ro_d.get("is_combo", False)),
+                    is_exit=bool(ro_d.get("is_exit", False)),
+                    target_lot_id=str(ro_d.get("target_lot_id") or ""),
                 )
                 self.resting_passive_orders[ro_obj.order_id] = ro_obj
             except Exception:
@@ -4186,6 +4582,10 @@ class CausalSingleBankrollArmReport:
     online_dual_regret_vs_zero_ref: float
     online_dual_regret_theorem_bound: float
     customer_acceptance_unobserved: bool = True
+    passive_exits_rested: int = 0
+    passive_exits_filled: int = 0
+    passive_exit_realized_pnl_usd: float = 0.0
+    passive_exit_bp_released_usd: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -4513,11 +4913,20 @@ def run_causal_single_bankroll_replay(
         passive_rested = 0
         passive_filled = 0
         passive_auto_canceled = 0
+        passive_exits_rested = 0
+        passive_exits_filled = 0
+        passive_exit_realized_pnl = 0.0
+        passive_exit_bp_released = 0.0
+        exited_cost_basis = 0.0
         acq_cost_basis = 0.0
         acq_fees = 0.0
         parent_lots_meta: dict[str, tuple[tuple[str, str], float]] = {}  # lot_id -> ((mid, side), cost+fee)
         parent_waves_count: dict[str, int] = {}
         parent_net_proceeds_ask: dict[str, float] = {}
+        lot_snap_index: dict[str, int] = {}
+        mw_edge_by_lit: dict[tuple[str, str], float] = {
+            lit: mw_edge for lit, mw_edge, _, _, _ in ranked_p9_parents
+        }
 
         if not use_passive_maker:
             # Arms A & B: Acquire ranked recurring parents at S0 displayed ask + exact 0.0695 upfront taker fee
@@ -4579,7 +4988,11 @@ def run_causal_single_bankroll_replay(
         else:
             # Arm C (Pillar 9): Rest lawful 0%-maker shared-BP orders on Theorem 9.1 ranked parents at S0!
             # Remember: PMUS shared-BP rests ALL orthogonal instruments simultaneously at $0 aggregate BP lockup!
-            def _post_passive_orders_for_snap(snap_books_cur: Mapping[str, tuple[Fraction, Fraction, Fraction, Fraction, str]], ts_ms: int) -> None:
+            def _post_passive_orders_for_snap(
+                snap_books_cur: Mapping[str, tuple[Fraction, Fraction, Fraction, Fraction, str]],
+                ts_ms: int,
+                skip_mids: set[str] | None = None,
+            ) -> None:
                 nonlocal passive_rested
                 owned_lits = {
                     (l.instrument_id, "SIDE_BUY" if l.net_qty > 0 else "SIDE_SELL")
@@ -4588,9 +5001,10 @@ def run_causal_single_bankroll_replay(
                 }
                 resting_mids = {ro.instrument_id for ro in eng.resting_passive_orders.values()}
                 restricted = eng.compliance.restricted_constituent_instruments
+                skip_set = skip_mids or set()
                 used_evs: set[str] = set()
                 for (mid, side), mw_edge, st_val, pk_cnt, tot_cnt in ranked_p9_parents:
-                    if (mid, side) in owned_lits or mid in resting_mids or mid in restricted:
+                    if (mid, side) in owned_lits or mid in resting_mids or mid in restricted or mid in skip_set:
                         continue
                     bt = snap_books_cur.get(mid)
                     if bt is None:
@@ -4699,12 +5113,50 @@ def run_causal_single_bankroll_replay(
                         out_l[m_r] = lad
                 return out_l
 
-            # 1) On snapshot `s_idx >= 1`, check Arm C resting passive orders for STRICT cross-through fills!
-            #    (Zero fantasy fills: buy_yes fills ONLY when later_ask <= limit_price; sell_yes ONLY when later_bid >= limit_price!)
+            # 1) On snapshot `s_idx >= 1`, process Arm C resting passive EXITS first (freeing cash!),
+            #    then resting passive ENTRIES (strict cross-throughs ONLY — zero fantasy fills!),
+            #    then Theorem 9.4 + S1.4a/b disjoint passive-exit resting on idle unpaired lots,
+            #    then redeploy freed BP into fresh passive entry orders on the SAME bankroll!
             if use_passive_maker and s_idx >= 1:
+                just_exited_mids: set[str] = set()
+                # 1a) Check resting passive EXIT orders (`is_exit=True`) for strict cross-through fills
                 for oid_r in list(eng.resting_passive_orders.keys()):
                     ro = eng.resting_passive_orders.get(oid_r)
-                    if ro is None:
+                    if ro is None or not ro.is_exit:
+                        continue
+                    bt = cur_books_raw.get(ro.instrument_id)
+                    if bt is None:
+                        continue
+                    bb, ba, bq, aq, _ = bt
+                    crossed = False
+                    avail_cross_q = Fraction(0)
+                    if ro.side == "sell_yes" and bb >= ro.limit_price and bq >= Fraction(1, 100):
+                        crossed = True
+                        avail_cross_q = bq
+                    elif ro.side == "buy_yes" and ba <= ro.limit_price and aq >= Fraction(1, 100):
+                        crossed = True
+                        avail_cross_q = aq
+                    if crossed:
+                        fill_q = min(ro.quantity, avail_cross_q)
+                        closed_q, r_pnl, bp_rel = eng.fill_resting_passive_exit_order(
+                            oid_r,
+                            filled_qty=fill_q,
+                            fill_price=ro.limit_price,
+                            filled_at_ms=avail_cur,
+                            dry_run=True,
+                        )
+                        if closed_q > 0.0:
+                            passive_exits_filled += 1
+                            passive_exit_realized_pnl += r_pnl
+                            passive_exit_bp_released += bp_rel
+                            exited_cost_basis += max(0.0, bp_rel - r_pnl)
+                            just_exited_mids.add(ro.instrument_id)
+                        _check_conservation()
+
+                # 1b) Check resting passive ENTRY orders (`is_exit=False`) for strict cross-through fills
+                for oid_r in list(eng.resting_passive_orders.keys()):
+                    ro = eng.resting_passive_orders.get(oid_r)
+                    if ro is None or ro.is_exit:
                         continue
                     bt = cur_books_raw.get(ro.instrument_id)
                     if bt is None:
@@ -4737,9 +5189,86 @@ def run_causal_single_bankroll_replay(
                                 (ro.instrument_id, "SIDE_BUY" if ro.side == "buy_yes" else "SIDE_SELL"),
                                 lot_bp,
                             )
+                            lot_snap_index[lot_f.lot_id] = s_idx
                         _check_conservation()
-                # Refresh resting orders for still-unfilled orthogonal parents if BP remains
-                _post_passive_orders_for_snap(cur_books_raw, avail_cur)
+
+                # 1c) Theorem 9.4 + Theorem S1.4a/b: rest CFTC-safe disjoint `0%`-maker passive exits
+                #     on slow-moving / idle unencumbered parent lots (NEVER canceling exits on RFQ arrival!)
+                restricted_now = eng.compliance.restricted_constituent_instruments
+                active_exit_lot_ids = {
+                    r.target_lot_id for r in eng.resting_passive_orders.values() if r.is_exit and r.target_lot_id
+                }
+                for lot in list(eng.owned_inventory):
+                    if lot.is_combo or lot.net_qty == 0:
+                        continue
+                    if lot.instrument_id in restricted_now or lot.lot_id in active_exit_lot_ids:
+                        continue
+                    snaps_held = s_idx - lot_snap_index.get(lot.lot_id, s_idx)
+                    if snaps_held < 1:
+                        continue
+                    waves = parent_waves_count.get(lot.lot_id, 0)
+                    if waves >= 2:
+                        continue
+                    bt_ex = cur_books_raw.get(lot.instrument_id)
+                    if bt_ex is None:
+                        continue
+                    bb_e, ba_e, _, _, _ = bt_ex
+                    enc = compute_lot_encumbrance_and_proceeds(
+                        lot,
+                        owned_inventory=eng.owned_inventory,
+                        committed_obligations=eng.all_committed_obligations(),
+                        pmus_fees=PMUS_EMPIRICAL_FEES,
+                    )
+                    free_q = max(0.0, float(enc.free_exitable_qty))
+                    if free_q < 0.01:
+                        continue
+                    # Disjoint partition (`Q_rfq + Q_exit <= Q`): 50% after 1 idle snapshot (leaving 50% live
+                    # for concurrent Wave-1/2 RFQs!), 100% after >= 2 idle snapshots with 0 customer waves.
+                    target_exit_q = free_q if (waves == 0 and snaps_held >= 2) else (0.5 * free_q)
+                    if target_exit_q < 0.01:
+                        continue
+                    if lot.net_qty > 0:
+                        exit_lim = min(Fraction(9999, 10000), max(ba_e, lot.avg_entry_price))
+                        if exit_lim <= bb_e:
+                            continue
+                        unit_basis = float(lot.avg_entry_price)
+                        unit_exit_cash = float(exit_lim)
+                    else:
+                        exit_lim = max(Fraction(1, 10000), min(bb_e, lot.avg_entry_price))
+                        if exit_lim >= ba_e:
+                            continue
+                        unit_basis = 1.0 - float(lot.avg_entry_price)
+                        unit_exit_cash = 1.0 - float(exit_lim)
+                    imm_rel = target_exit_q * unit_exit_cash
+                    v_ext = target_exit_q * (unit_exit_cash - unit_basis)
+                    wait_hrs = max(0.1, (avail_cur - lot.acquired_at_ms) / 3_600_000.0)
+                    lam_now = eng.online_dealership_dual.theta.get("capital", 0.0)
+                    rho_hr = max(0.035 / 8760.0, lam_now / max(1.0, wait_hrs))
+                    lot_lit = (lot.instrument_id, "SIDE_BUY" if lot.net_qty > 0 else "SIDE_SELL")
+                    exp_rfq = max(0.0, mw_edge_by_lit.get(lot_lit, 0.0)) * target_exit_q * (float(waves) / float(waves + 1))
+                    intern_wins, _ = internalization_dominates_externalization(
+                        v_inv=0.0,
+                        v_ext=v_ext,
+                        expected_rfq_surplus=exp_rfq,
+                        rho_per_dollar_hour=rho_hr,
+                        wait_hours=wait_hrs,
+                        immediate_bp_release=imm_rel,
+                    )
+                    if not intern_wins:
+                        rec_ex = eng.rest_passive_exit_order(
+                            lot,
+                            limit_price=exit_lim,
+                            exit_qty=target_exit_q,
+                            rested_at_ms=avail_cur,
+                            dry_run=True,
+                        )
+                        if rec_ex.accepted:
+                            passive_exits_rested += 1
+                            active_exit_lot_ids.add(lot.lot_id)
+                            _check_conservation()
+
+                # 1d) Refresh resting passive entry orders so BP released by passive exits redeploys immediately!
+                _post_passive_orders_for_snap(cur_books_raw, avail_cur, skip_mids=just_exited_mids)
 
             # Determine upper time bound of trades belonging to snapshot `s_idx`
             next_avail = eval_snaps[s_idx + 1][2] if (s_idx + 1 < len(eval_snaps)) else (avail_cur + 600_000)
@@ -4827,7 +5356,7 @@ def run_causal_single_bankroll_replay(
                             pub_qty,
                             sub_ladders,
                             owned_inventory=eng.owned_inventory,
-                            committed_obligations=eng.compliance.active_committed_obligations(),
+                            committed_obligations=eng.all_committed_obligations(),
                         )
                         if res_b is not None and res_b[2] > 1e-6 and res_b[0] > 0.0:
                             if best_sb is None or res_b[0] > best_sb[0]:
@@ -4838,7 +5367,7 @@ def run_causal_single_bankroll_replay(
                 plan = price_covered_rfq_two_sided(
                     rfq_obs,
                     owned_inventory=eng.owned_inventory,
-                    committed_obligations=eng.compliance.active_committed_obligations(),
+                    committed_obligations=eng.all_committed_obligations(),
                     pmus_fees=PMUS_EMPIRICAL_FEES,
                     initial_wealth_usd=b0,
                     capital_shadow_price_lambda=lam_dual,
@@ -4996,7 +5525,8 @@ def run_causal_single_bankroll_replay(
                 mw_lots_floor += parent_net_proceeds_ask.get(lid, 0.0) - tot_cost
 
         total_acq_spend = acq_cost_basis + acq_fees
-        full_denom_floor = net_proceeds_ask - total_acq_spend
+        active_open_acq_spend = max(0.0, total_acq_spend - exited_cost_basis)
+        full_denom_floor = passive_exit_realized_pnl + net_proceeds_ask - active_open_acq_spend
         full_denom_marked = full_denom_floor + unenc_exit_val
         reg_act, reg_bnd = eng.online_dealership_dual.regret_against_reference({"capital": 0.0})
 
@@ -5033,6 +5563,10 @@ def run_causal_single_bankroll_replay(
             online_dual_regret_vs_zero_ref=round(reg_act, 6),
             online_dual_regret_theorem_bound=round(reg_bnd, 6),
             customer_acceptance_unobserved=True,
+            passive_exits_rested=passive_exits_rested,
+            passive_exits_filled=passive_exits_filled,
+            passive_exit_realized_pnl_usd=round(passive_exit_realized_pnl, 4),
+            passive_exit_bp_released_usd=round(passive_exit_bp_released, 4),
         )
 
     arms_out = {
@@ -5075,6 +5609,12 @@ def _cli_main() -> None:
     parser.add_argument("--replay-tape", type=Path, default=None, help="Optional SQLite shadow tape for deduplicated capacity replay")
     parser.add_argument("--public-trades-since-ms", type=int, default=None, help="Inclusive start of the first closed RFQ trade cursor window")
     parser.add_argument("--settlement-bindings", type=Path, default=None, help="Reviewed listing-scoped payout bounds JSON with SHA-256 verified artifacts")
+    parser.add_argument(
+        "--s1-derivations",
+        type=Path,
+        default=None,
+        help="Optional s1-lab PublishedDerivation / CredalState JSON bundle feeding the automated S1SettlementInquiryConsumer",
+    )
     parser.add_argument("--tape-db", type=Path, default=Path("data/tapes/universal_shadow_24h.sqlite"), help="Shadow SQLite DB for public /v1/rfqs/trades attribution")
     parser.add_argument("--state-out", type=Path, default=Path("data/universal_executor_state.json"))
     parser.add_argument("--checkpoint-path", type=Path, default=Path("data/universal_executor_checkpoint.json"))
@@ -5099,6 +5639,15 @@ def _cli_main() -> None:
     from semarb.universe.settlement_bindings import load_settlement_bounds
 
     bounds = load_settlement_bounds(args.settlement_bindings) if args.settlement_bindings is not None else {}
+    s1_certs = load_s1_settlement_certificates(args.s1_derivations) if args.s1_derivations is not None else {}
+    s1_consumer = (
+        S1SettlementInquiryConsumer(
+            certificate_store=s1_certs,
+            rulebook_cache_dir=Path("data/rulebook_cache"),
+        )
+        if s1_certs
+        else None
+    )
     ing = UniversalMarketIngestor(
         creds=creds,
         rulebook_cache_dir=Path("data/rulebook_cache"),
@@ -5206,7 +5755,7 @@ def _cli_main() -> None:
             summary = ctrl.run_cycle(
                 snap,
                 owned_inventory=eng.owned_inventory,
-                committed_obligations=eng.compliance.active_committed_obligations(),
+                committed_obligations=eng.all_committed_obligations(),
                 pmus_budget_usd=eng.free_bp_by_venue.get(VenueKind.PMUS, 0.0),
                 kalshi_budget_usd=eng.free_bp_by_venue.get(VenueKind.KALSHI, 0.0),
                 capital_shadow_price_lambda=0.0,
@@ -5215,6 +5764,7 @@ def _cli_main() -> None:
                 public_rfq_trade_cover_value_by_market=pub_demand,
                 continuation_bounds_by_rfq=cont_bounds,
                 max_standalone_drawdown_usd=(args.max_standalone_drawdown_usd if args.max_standalone_drawdown_usd > 0.0 else None),
+                s1_inquiry_consumer=s1_consumer,
             )
             receipts = eng.process_controller_cycle(
                 summary,
@@ -5242,6 +5792,16 @@ def _cli_main() -> None:
                 "sequence_selected_count": len(summary.sequence_allocation.selected_candidate_ids) if summary.sequence_allocation else 0,
                 "sequence_lp_duality_gap_usd": summary.sequence_allocation.lp_duality_gap_usd if summary.sequence_allocation else 0.0,
                 "ranked_voi_count": len(summary.ranked_information_actions),
+                "s1_resolution": (
+                    {
+                        "queries_extracted": summary.s1_resolution_report.queries_extracted,
+                        "certificates_validated": summary.s1_resolution_report.certificates_validated,
+                        "certificates_rejected": summary.s1_resolution_report.certificates_rejected,
+                        "applied_event_ids": list(summary.s1_resolution_report.applied_event_ids),
+                    }
+                    if summary.s1_resolution_report is not None
+                    else None
+                ),
                 "subbasket_events_analyzed": summary.subbasket_events_analyzed,
                 "subbasket_arb_hits": summary.subbasket_arb_hits,
                 "decisions_count": len(summary.decisions),

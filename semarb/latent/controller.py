@@ -60,6 +60,10 @@ from semarb.growth.coverable_policy import (
 )
 from semarb.growth.endogenous_growth import AnytimeFillTiltLearner
 from semarb.growth.s1_seam import ProvenanceTag, evaluate_s1_packet
+from semarb.growth.s1_seam_consumer import (
+    S1ResolutionBatchReport,
+    S1SettlementInquiryConsumer,
+)
 from semarb.growth.sequence_financing import (
     CardinalityBound,
     CoupledAllocationResult,
@@ -184,6 +188,7 @@ class ControllerCycleSummary:
     ranked_information_actions: tuple[SequenceVoIItem, ...] = ()
     entailment_edges_count: int = 0
     cardinality_bounds_count: int = 0
+    s1_resolution_report: S1ResolutionBatchReport | None = None
 
 
 def _legs_from_policy(policy: FundedPolicy | None) -> tuple[ActionLegSpec, ...]:
@@ -422,6 +427,9 @@ class UniversalBothSidesController:
                 "venue_budget_usd": round(venue_bp, 4),
                 "cardinality_certified": is_certified,
                 "cardinality_certification_source": cert_source,
+                "s1_tie_split_mode": ev.metadata.get("s1_tie_split_mode"),
+                "s1_choquet_payout_cap_bounds": ev.metadata.get("s1_choquet_payout_cap_bounds"),
+                "s1_derivation_id": ev.metadata.get("s1_derivation_id"),
             }
             if (
                 is_certified
@@ -1584,6 +1592,8 @@ class UniversalBothSidesController:
         extra_licensed_edges: Sequence[EntailmentEdge] = (),
         extra_cardinality_bounds: Sequence[CardinalityBound] = (),
         max_entailment_shortfall_delta: float = 0.0,
+        s1_inquiry_consumer: S1SettlementInquiryConsumer | None = None,
+        _s1_resolution_pass: int = 0,
     ) -> ControllerCycleSummary:
         """Execute ONE complete Pillar 7+8 Single-Policy & Coupled Sequence Stage 2 cycle."""
         discovery = self.world_model.analyze_snapshot(
@@ -2181,7 +2191,7 @@ class UniversalBothSidesController:
             act_counts[d.action_kind.value] = act_counts.get(d.action_kind.value, 0) + 1
             cat_counts[d.category] = cat_counts.get(d.category, 0) + 1
 
-        return ControllerCycleSummary(
+        summary = ControllerCycleSummary(
             snapshot_id=snapshot.snapshot_id,
             captured_at_ms=snapshot.captured_at_ms,
             discovery=discovery,
@@ -2205,3 +2215,41 @@ class UniversalBothSidesController:
             entailment_edges_count=discovery.entailment_edges_count,
             cardinality_bounds_count=discovery.cardinality_bounds_count,
         )
+
+        # Canonical automated `s1-lab` seam feedback loop (Theorems S1.1–S1.3):
+        # Consumes priced `settlement_scope` inquiries, cryptographically validates returned
+        # `S1SettlementCertificate`s (stratum != query_hyp, listing fingerprints, PDF SHA-256s,
+        # and full ReadTrace incl. empty governance lookups), and re-runs ON THE SAME portfolio
+        # & bankroll when >= 1 certificate validates (zero recursion beyond pass 1!).
+        if s1_inquiry_consumer is not None and _s1_resolution_pass == 0:
+            updated_snap, s1_report = s1_inquiry_consumer.consume_and_apply(
+                snapshot=snapshot,
+                decisions=summary.decisions,
+                ranked_information_actions=summary.ranked_information_actions,
+            )
+            if s1_report.certificates_validated > 0:
+                resolved_summary = self.run_cycle(
+                    updated_snap,
+                    owned_inventory=owned_inventory,
+                    committed_obligations=committed_obligations,
+                    pmus_budget_usd=pmus_budget_usd,
+                    kalshi_budget_usd=kalshi_budget_usd,
+                    verified_tie_rule_event_ids=verified_tie_rule_event_ids,
+                    capital_shadow_price_lambda=capital_shadow_price_lambda,
+                    empirical_realized_rate_per_dollar_hour=empirical_realized_rate_per_dollar_hour,
+                    empirical_fill_tilt_by_market=empirical_fill_tilt_by_market,
+                    public_rfq_trade_cover_value_by_market=public_rfq_trade_cover_value_by_market,
+                    continuation_value_by_rfq=continuation_value_by_rfq,
+                    continuation_bounds_by_rfq=continuation_bounds_by_rfq,
+                    successor_residual_bounds_by_rfq=successor_residual_bounds_by_rfq,
+                    max_standalone_drawdown_usd=max_standalone_drawdown_usd,
+                    extra_licensed_edges=extra_licensed_edges,
+                    extra_cardinality_bounds=extra_cardinality_bounds,
+                    max_entailment_shortfall_delta=max_entailment_shortfall_delta,
+                    s1_inquiry_consumer=None,
+                    _s1_resolution_pass=1,
+                )
+                return replace(resolved_summary, s1_resolution_report=s1_report)
+            return replace(summary, s1_resolution_report=s1_report)
+
+        return summary

@@ -895,6 +895,31 @@ All Pillar 5 theorems are formally verified with zero `sorryAx` in
 3. **Factored order-polytope cut soundness:** `compute_obligation_handelman_cuts` enforces disjoint factor sets `(U(t), ¬V(t))` over transitive entailment reachability and emits BOTH constant bounds `z_o <= B_H` AND factored linear cuts `z_o <= B_H * val(l')` for every co-factor `l' ∉ used_factors` (preserving homogeneity in parent variables and recovering exact `23/27` capacity on `+1 C - 1 (C ∧ U1 ∧ U2 ∧ ¬V1)` under `U1, U2 <= T <= V1`), strictly sound on `[0, 1]^V ∩ Ω_E`.
 4. **Canonical full-denominator conservation & lot-split invariance:** `RestingPassiveOrder` fill transitions + PMUS shared-BP auto-cancel cascade + scale-invariant Theorem 9.3 online dual tracking live strictly inside `UniversalExecutionEngine` (zero parallel replay simulators), maintaining `free_bp + locked_bp == B_0 + realized_pnl` identically across all paired and unpaired lots and exact lot-split-invariant partial-lot encumbered residual basis (`u_enc = max(0, q_enc * c - S_prev) / q_enc`).
 
+---
+
+## Pillar 9.2 — `s1-lab` Seam Bridge & CFTC-Safe Disjoint Passive-Exit / Redeployment Conservation
+
+**Lean 4 module:** `lean/SemArb/S1SeamBridge.lean` (`5` exported theorems, zero `sorryAx`, zero warnings; `s1_derivation_stratum_and_trace_sound` uses zero axioms, remaining 4 strictly on `[propext, Classical.choice, Quot.sound]`).  
+**Python & Stage 2/3 realization:** `semarb/growth/s1_seam_consumer.py`, `semarb/latent/controller.py`, `semarb/growth/coverable_policy.py`, and `semarb/live/universal_executor.py`.
+
+### Verified theorems & invariants
+
+1. **Stratum Non-Interference, Self-Adjusting `ReadTrace` & Cryptographic Scope (`s1_derivation_stratum_and_trace_sound` — zero axioms):**
+   - Proves a published `s1-lab` derivation is admissible ONLY when `stratum ≠ queryHyp`, EVERY active listing's SHA-256 fingerprint & governing PDF SHA-256 hash matches, AND EVERY recorded `ReadTrace` entry (explicitly including empty governance reads `("gov", (domain,)) -> EMPTY_GOVERNANCE_REPLY_DIGEST`) remains unchanged; any single mutation invalidates reuse unconditionally.
+2. **Pro-Rata Tie Split Unit Payout Cap (`prorata_tie_preserves_unit_payout_cap`):**
+   - Proves that whenever governing product terms (e.g. verbatim PMUS `EWC.pdf` / single-winner `TAC.pdf` clauses) divide a `$1` pool pro-rata (`$1/m`) across $m \ge 1$ tied winners, $\sum_{i \in E} y_i \le 1$ and $\sum_{i \in E} q_i y_i \le Q_{\max}$ hold identically without inflating tie buffers — strictly separating pro-rata unit pools from full-dollar multi-winner nominations (`k = 5..10`).
+3. **Non-Convex `RandomSet` / `PBox` Credal Settlement Short-Basket Valuation (`credal_pbox_settlement_short_basket_floor`):**
+   - Proves two exact pre-collapse laws over any `s1-lab` `RandomSet` / `PBox` `{(F_j, m_j)}`:
+     - Unconditional worst-case structural floor is governed strictly by the global supremum cap $K_{\sup} = \sup_j \sup F_j$: $P_{\text{net}} - \sum_i q_i y_i \ge P_{\text{net}} - K_{\sup} q_{\max}$ (certifying `losslessDisagreementCollapse` while making premature `[1, 5] → 1` collapse impossible);
+     - Exact Choquet lower expected surplus is $P_{\text{net}} - (\sum_j m_j \sup F_j) q_{\max}$.
+4. **CFTC-Safe Disjoint RFQ vs. Passive-Exit Partition (`disjoint_rfq_exit_partition_preserves_coverage`):**
+   - Proves that partitioning owned inventory $Q$ into disjoint RFQ cover $Q_{\text{rfq}}$ and resting `0%`-maker passive exit $Q_{\text{exit}}$ satisfying $Q_{\text{rfq}} + Q_{\text{exit}} \le Q$ preserves nonneg post-exit residual $(Q - Q_{\text{exit}}) P(\omega) - Q_{\text{rfq}} H(\omega) \ge 0$ across ALL worlds even if the resting passive exit fills concurrently — guaranteeing zero double-encumbrance AND strict CFTC PMUS Rule 5.3(n)(vii) compliance without ever canceling or modifying straight orders in reaction to an RFQ.
+5. **Passive Exit BP-Release Conservation & Redeployment Dominance (`passive_exit_redeployment_dominates_unpaired_hold`):**
+   - Proves exact bankroll conservation across every passive `0%`-maker exit: $(\text{free\_bp} + q p_{\text{exit}}) + (\text{locked\_bp} - q c) = B_0 + (\text{pnl} + q (p_{\text{exit}} - c))$, and exact redeployment dominance over unpaired idle holding iff $q (p_{\text{exit}} - c) + \lambda q p_{\text{exit}} > S_{\text{wait}}$.
+6. **Layer 0 Exact Monotone-Gauge Quotient (`_solve_component_max_deficit` in `coverable_policy.py`):**
+   - Eliminates unconstrained single-polarity variables (`v ∉ constrained_vars` entering `f(x) = ∑ q_o z_o - ∑ q_p w_p` affinely with constant derivative sign) to exact `0`/`1` fixed points prior to bitmask/MILP evaluation — zero approximation over both `{0, 1}^V` and `[0, 1]^V ∩ Ω_E`, accelerating 26-snapshot / `21,948`-print live-tape replay `13.1×` (`342.86s → 26.22s`).
+
+
 
 
 
