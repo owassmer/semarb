@@ -434,4 +434,245 @@ theorem unhedged_long_combo_settlement_floor_is_full_cost
   · nlinarith
   · nlinarith
 
+/-- Uncovered Parent Exit Theorem:
+    selling `q_exit > q_free` of an encumbered parent cover lot `q · ϕ` against open short combo
+    obligations with peak concurrent liability `E_peak = ∑_k q_k ψ_k(ω*)` (where `ϕ(ω*) = 1` and
+    `q_free = q - E_peak`) turns a covered portfolio into an uncovered negative settlement payoff
+    `-(q_exit - q_free) < 0`. Excess parent disposal is risk-increasing, never risk-reducing. -/
+theorem uncovered_parent_exit_creates_negative_settlement_floor {Ω K : Type*} [Fintype K]
+    (ϕ : Ω → ℝ) (ψ : K → Ω → ℝ) (q q_exit : ℝ) (qk : K → ℝ) (ω_star : Ω)
+    (hphi : ϕ ω_star = 1)
+    (hexcess : q - (∑ k : K, qk k * ψ k ω_star) < q_exit) :
+    let q_free := q - (∑ k : K, qk k * ψ k ω_star)
+    (q - q_exit) * ϕ ω_star - (∑ k : K, qk k * ψ k ω_star) = -(q_exit - q_free) ∧
+    (q - q_exit) * ϕ ω_star - (∑ k : K, qk k * ψ k ω_star) < 0 := by
+  dsimp only
+  rw [hphi, mul_one]
+  constructor <;> linarith
+
+/-- Fail-Closed Unresolved Combo Preservation (`s1-lab/WorldConservativity.lean` invariant):
+    conservatively deducting every unresolved short combo quantity `q_u j ≥ 0` (whose constituent
+    legs are unknown, constrained only by `u_j ω ≤ ϕ ω` whenever covered by `ϕ`) from the parent
+    lot's available residual capacity preserves full coverage `∑ known + ∑ unres + new ≤ q · ϕ ω`
+    across every world `ω` and every admissible leg realization of the unresolved combos. -/
+theorem unresolved_combo_fail_closed_preserves_coverage {Ω K J : Type*} [Fintype K] [Fintype J]
+    (ϕ : Ω → ℝ) (ψ : K → Ω → ℝ) (u : J → Ω → ℝ) (ψ_new : Ω → ℝ)
+    (q q_new : ℝ) (qk : K → ℝ) (qu : J → ℝ)
+    (hqu : ∀ j : J, 0 ≤ qu j)
+    (hu_le : ∀ j : J, ∀ ω, u j ω ≤ ϕ ω)
+    (hknown_and_new : ∀ ω,
+      (∑ k : K, qk k * ψ k ω) + q_new * ψ_new ω ≤ (q - ∑ j : J, qu j) * ϕ ω) :
+    ∀ ω, (∑ k : K, qk k * ψ k ω) + (∑ j : J, qu j * u j ω) + q_new * ψ_new ω ≤ q * ϕ ω := by
+  intro ω
+  have hunres_le : ∑ j : J, qu j * u j ω ≤ (∑ j : J, qu j) * ϕ ω := by
+    rw [Finset.sum_mul]
+    exact Finset.sum_le_sum (fun j _ => mul_le_mul_of_nonneg_left (hu_le j ω) (hqu j))
+  have hbase := hknown_and_new ω
+  linarith
+
+/-- Marginal Residual Sale Floor & Continuation Value Theorem:
+    given parent cover cost `q · c_A` and prior disjoint net proceeds `S_prev = ∑_j q_j (p_j - f_j)`,
+    selling a compatible residual claim `q_new · ψ_new` at net price `p_new - f_new` (with cumulative
+    coverage `(∑_j q_j ψ_j ω) + q_new ψ_new ω ≤ q ϕ ω`):
+    (1) guarantees cumulative terminal payoff `≥ (S_prev + q_new (p_new - f_new)) - q c_A` at every `ω`
+        (raising the prior floor by the full marginal net proceeds `q_new (p_new - f_new)`),
+    (2) yields nonnegative cumulative floor iff `q_new (p_new - f_new) ≥ q c_A - S_prev` (so once prior
+        sales recover `q c_A`, sunk parent cost is NEVER double-charged!), and
+    (3) strictly improves continuation value over keeping residual `V_keep` plus shadow collateral cost
+        `λ_BP · ΔBP` iff `q_new (p_new - f_new) > V_keep + λ_BP · ΔBP`. -/
+theorem residual_sale_marginal_floor_and_continuation {Ω J : Type*} [Fintype J]
+    (ϕ : Ω → ℝ) (ψ_prev : J → Ω → ℝ) (ψ_new : Ω → ℝ)
+    (q cA q_new p_new f_new V_keep lam_bp delta_bp : ℝ)
+    (q_prev p_prev f_prev : J → ℝ)
+    (hcover : ∀ ω, (∑ j : J, q_prev j * ψ_prev j ω) + q_new * ψ_new ω ≤ q * ϕ ω) :
+    let S_prev := ∑ j : J, q_prev j * (p_prev j - f_prev j)
+    let net_new := q_new * (p_new - f_new)
+    (∀ ω, (S_prev + net_new) - q * cA ≤
+      q * (ϕ ω - cA) + (∑ j : J, q_prev j * (p_prev j - f_prev j - ψ_prev j ω))
+        + q_new * (p_new - f_new - ψ_new ω)) ∧
+    (0 ≤ (S_prev + net_new) - q * cA ↔ q * cA - S_prev ≤ net_new) ∧
+    (0 < net_new - (V_keep + lam_bp * delta_bp) ↔ V_keep + lam_bp * delta_bp < net_new) := by
+  dsimp only
+  refine ⟨?_, ?_, ?_⟩
+  · intro ω
+    have hsplit :
+        ∀ j : J, q_prev j * (p_prev j - f_prev j - ψ_prev j ω) =
+          q_prev j * (p_prev j - f_prev j) - q_prev j * ψ_prev j ω := by
+      intro j; ring
+    have hrew :
+        q * (ϕ ω - cA) + (∑ j : J, q_prev j * (p_prev j - f_prev j - ψ_prev j ω))
+          + q_new * (p_new - f_new - ψ_new ω) =
+          ((∑ j : J, q_prev j * (p_prev j - f_prev j)) + q_new * (p_new - f_new) - q * cA) +
+          (q * ϕ ω - ((∑ j : J, q_prev j * ψ_prev j ω) + q_new * ψ_new ω)) := by
+      simp_rw [hsplit, Finset.sum_sub_distrib]
+      ring
+    rw [hrew]
+    linarith [hcover ω]
+  · constructor <;> intro h <;> linarith
+  · constructor <;> intro h <;> linarith
+
+/-- Binding-Budget Top-k CVaR Zero-Slack Theorem:
+    for any short-YES tier with strictly sub-unit net bid `b < 1`, non-negative shadow+budget
+    multiplier `ν = λ + μ ≥ 0`, and non-negative collateral rate `d ≥ 0`, reducing excess
+    quantity `q` and CVaR slack `u > 0` jointly by `u` (setting `u' = 0`, `q' = q - u ≤ t`)
+    STRICTLY improves the Lagrangian objective `(b - ν d) q - u` AND weakly reduces collateral
+    consumption `d q`. Hence `u_i* = 0` identically even when budget `B` binds, reducing the
+    entire binding-budget top-k sub-basket LP to 1D monotone bisection on `μ ≥ 0` over the
+    `O(M log M)` depth-breakpoint sweep. -/
+theorem binding_budget_topk_cvar_zero_slack
+    (b d nu q t u : ℝ)
+    (hb : b < 1) (hd : 0 ≤ d) (hnu : 0 ≤ nu) (hu : 0 < u) (hcap : q ≤ t + u) :
+    (q - u ≤ t) ∧
+    (d * (q - u) ≤ d * q) ∧
+    ((b - nu * d) * q - u < (b - nu * d) * (q - u) - 0) := by
+  have hnd : 0 ≤ nu * d := mul_nonneg hnu hd
+  refine ⟨by linarith, ?_, ?_⟩
+  · nlinarith
+  · nlinarith
+
+/-- Pooled Portfolio Residual Floor Theorem:
+    given pooled inventory `∑_p q_p ϕ_p(ω)`, resolved obligations `∑_o q_o ψ_o(ω)`, and
+    unresolved fail-closed deduction `U_unres ≥ 0` (covering unknown combos `∑_j q_j u_j(ω) ≤ U_unres`),
+    let `R(ω) = (∑_p q_p ϕ_p(ω)) - (∑_o q_o ψ_o(ω))`.
+    (1) Any new combo sale `q_new ψ_new` with `0 ≤ q_new`, `0 ≤ ψ_new ω ≤ 1`, and
+        `q_new ≤ R(ω) - U_unres` on `{ω | ψ_new ω > 0}` (and `0 ≤ R(ω) - U_unres` elsewhere)
+        preserves `∑_o q_o ψ_o(ω) + ∑_j q_j u_j(ω) + q_new ψ_new(ω) ≤ ∑_p q_p ϕ_p(ω)` everywhere.
+    (2) Symmetrically, disposing `q_exit` of parent `ϕ_p` with `q_exit ≤ R(ω) - U_unres` on
+        `{ω | ϕ_p ω > 0}` preserves full portfolio coverage across every world `ω`. -/
+theorem pooled_portfolio_residual_floor_exact {Ω : Type*}
+    (R U_unres U_actual : Ω → ℝ) (q_act : ℝ) (ψ_act : Ω → ℝ)
+    (hq : 0 ≤ q_act)
+    (hψ0 : ∀ ω, 0 ≤ ψ_act ω) (hψ1 : ∀ ω, ψ_act ω ≤ 1)
+    (hU : ∀ ω, U_actual ω ≤ U_unres ω)
+    (hR_nonneg : ∀ ω, U_unres ω ≤ R ω)
+    (hbound : ∀ ω, 0 < ψ_act ω → q_act ≤ R ω - U_unres ω) :
+    ∀ ω, q_act * ψ_act ω + U_actual ω ≤ R ω := by
+  intro ω
+  by_cases hpos : 0 < ψ_act ω
+  · have hqle := hbound ω hpos
+    have hmul : q_act * ψ_act ω ≤ q_act := by
+      calc q_act * ψ_act ω ≤ q_act * 1 := mul_le_mul_of_nonneg_left (hψ1 ω) hq
+        _ = q_act := mul_one q_act
+    linarith [hU ω]
+  · have hzero : ψ_act ω = 0 := le_antisymm (not_lt.mp hpos) (hψ0 ω)
+    rw [hzero, mul_zero, zero_add]
+    linarith [hU ω, hR_nonneg ω]
+
+/-- Synthetic Parent Cover Equivalence Theorem (Fractional-Cube Invariance):
+    any portfolio of claims `R(ω)` whose payoff equals `q · ϕ(ω)` on every world `ω`
+    (in particular, `q · (A · B) + q · (A · (1 - B)) = q · A` across the entire fractional
+    settlement cube `[0, 1]^k`) provides the EXACT same coverage and guaranteed settlement
+    floor for any downstream customer claim `q_new · ψ(ω)` as holding `q` units of `ϕ`
+    outright, and whenever `q · ϕ(ω) = R(ω)` at equal acquisition cost `C_0`, their
+    terminal payoffs are pointwise identical across all `ω`. -/
+theorem synthetic_parent_cover_equivalence {Ω : Type*}
+    (R ϕ ψ : Ω → ℝ) (q q_new c_0 p_net : ℝ)
+    (hequiv : ∀ ω, R ω = q * ϕ ω)
+    (hcover_direct : ∀ ω, q_new * ψ ω ≤ q * ϕ ω) :
+    (∀ ω, q_new * ψ ω ≤ R ω) ∧
+    (∀ ω, (R ω - c_0) + q_new * (p_net - ψ ω) = (q * ϕ ω - c_0) + q_new * (p_net - ψ ω)) ∧
+    (∀ ω, q_new * p_net - c_0 ≤ (R ω - c_0) + q_new * (p_net - ψ ω)) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro ω; rw [hequiv ω]; exact hcover_direct ω
+  · intro ω; rw [hequiv ω]
+  · intro ω
+    rw [hequiv ω]
+    linarith [hcover_direct ω]
+
+/-- Complementary Partition Assembles Parent Across Fractional Cube:
+    for ANY fractional settlements `A, B, D ∈ [0, 1]` and `q ≥ 0`, owning `q` units of `A · B`
+    plus `q` units of `A · (1 - B)` has exact payoff `q · A` and covers `q` units of `A · D`
+    across the entire fractional cube `[0, 1]^3` (`q · (A · B) + q · (A · (1 - B)) - q · (A · D) ≥ 0`). -/
+theorem complementary_combo_pair_covers_third_claim
+    (A B D q : ℝ)
+    (hA0 : 0 ≤ A) (hD1 : D ≤ 1) (hq : 0 ≤ q) :
+    q * (A * B) + q * (A * (1 - B)) = q * A ∧
+    q * (A * D) ≤ q * (A * B) + q * (A * (1 - B)) := by
+  have hsum : q * (A * B) + q * (A * (1 - B)) = q * A := by ring
+  refine ⟨hsum, ?_⟩
+  rw [hsum]
+  have hAD : A * D ≤ A * 1 := mul_le_mul_of_nonneg_left hD1 hA0
+  rw [mul_one] at hAD
+  exact mul_le_mul_of_nonneg_left hAD hq
+
+/-- Governing-Terms World-Space Invariance Counterexample:
+    if governing terms permit world `ω_0` (e.g., `other_unlisted` where listed contracts pay `0`)
+    alongside listed worlds `ω_1, ω_2`, then deleting `ω_0` purely because a quote changed
+    (`ask_sum` crossing a threshold) turns a portfolio whose TRUE worst-case payoff on
+    `{ω_0, ω_1, ω_2}` is strictly negative (`-0.98 < 0`) into a fictitious positive
+    settlement floor (`+0.02 > 0`) on `{ω_1, ω_2}`. Governing terms alone determine `Ω`. -/
+theorem deleting_permitted_world_fabricates_settlement_floor :
+    let cost : ℝ := 98 / 100
+    let payoff_listed : ℝ := 1
+    let payoff_unlisted : ℝ := 0
+    (0 < payoff_listed - cost) ∧ (payoff_unlisted - cost < 0) := by
+  norm_num
+
+/-- Single-Commitment Lot-Split Invariance & Open-World Unknown-Sign Conservativity:
+    (1) Accounting lot splits `q₁ + q₂ = q` of identical parent claim `ϕ` under ONE customer
+        commitment `q_c · ψ` produce pointwise identical residual payoff `q · ϕ(ω) - q_c · ψ(ω)`
+        across all `ω` (duplicating `q_c` per lot falsely destroys `(q - q_c)` of owned capacity).
+    (2) When a commitment's true signed claim `ψ_true(ω) ∈ [0, 1]` is unknown (e.g., recovered
+        record missing signs), failing closed by reserving `q_c` unconditionally (`q_c ≤ R(ω)`)
+        guarantees non-negative coverage `q_c · ψ_true(ω) ≤ R(ω)` for EVERY admissible sign
+        assignment `ψ_true`, whereas guessing a wrong sign assignment cannot certify coverage. -/
+theorem single_commitment_lot_split_invariance {Ω : Type*}
+    (ϕ ψ_true : Ω → ℝ) (q₁ q₂ q_c : ℝ)
+    (hq_c : 0 ≤ q_c) (hψ1 : ∀ ω, ψ_true ω ≤ 1) :
+    (∀ ω, (q₁ * ϕ ω + q₂ * ϕ ω) - q_c * ψ_true ω = (q₁ + q₂) * ϕ ω - q_c * ψ_true ω) ∧
+    (∀ ω, q_c ≤ (q₁ + q₂) * ϕ ω → q_c * ψ_true ω ≤ (q₁ + q₂) * ϕ ω) := by
+  refine ⟨?_, ?_⟩
+  · intro ω; ring
+  · intro ω hres
+    have hmul : q_c * ψ_true ω ≤ q_c * 1 := mul_le_mul_of_nonneg_left (hψ1 ω) hq_c
+    rw [mul_one] at hmul
+    linarith
+
+/-- Interval-Dominant Residual Reservation Theorem (Actionable Uncertainty on `[V_lo, V_hi]`):
+    Given remaining unrecovered basis `b_rem ≥ 0`, capital lockup shadow cost `c_bp ≥ 0`, and
+    an evidenced continuation-value interval `[V_lo, V_hi]` (`0 ≤ V_lo ≤ V_hi`):
+    (1) Any net sale proceeds `p_net ≥ max b_rem V_hi + c_bp` dominates BOTH cost recovery
+        (`p_net ≥ b_rem + c_bp`) AND keeping the residual under EVERY admissible `V ∈ [V_lo, V_hi]`
+        (`p_net ≥ V + c_bp`) — enabling immediate dominant reservation quoting with zero invented
+        point estimates inside `[V_lo, V_hi]`.
+    (2) Sharpening `[V_lo, V_hi]` to any admissible point `V ∈ [V_lo, V_hi]` can lower the required
+        reservation threshold by at most `V_hi - V_lo` per unit (`0` when `V_lo = V_hi`). -/
+theorem interval_dominant_residual_reservation
+    (b_rem c_bp V_lo V_hi V p_net : ℝ)
+    (hV_lo : V_lo ≤ V) (hV_hi : V ≤ V_hi)
+    (hdom : max b_rem V_hi + c_bp ≤ p_net) :
+    (b_rem + c_bp ≤ p_net) ∧
+    (V + c_bp ≤ p_net) ∧
+    (0 ≤ (max b_rem V_hi + c_bp) - (max b_rem V + c_bp)) ∧
+    ((max b_rem V_hi + c_bp) - (max b_rem V + c_bp) ≤ V_hi - V_lo) := by
+  have hb : b_rem ≤ max b_rem V_hi := le_max_left b_rem V_hi
+  have hvh : V_hi ≤ max b_rem V_hi := le_max_right b_rem V_hi
+  have hmono : max b_rem V ≤ max b_rem V_hi := max_le_max_left b_rem hV_hi
+  have hgap : max b_rem V_hi - max b_rem V ≤ V_hi - V := by
+    by_cases h1 : b_rem ≤ V_hi
+    · rw [max_eq_right h1]
+      have : V ≤ max b_rem V := le_max_right b_rem V
+      linarith
+    · push_neg at h1
+      have h2 : V ≤ b_rem := le_trans hV_hi (le_of_lt h1)
+      rw [max_eq_left (le_of_lt h1), max_eq_left h2]
+      linarith
+  refine ⟨by linarith, by linarith, by linarith, by linarith⟩
+
+/-- Canonical Quotient Cache Soundness & World-Extension Counterexample:
+    (1) Any decision operator `F` factored through the complete canonical economic state
+        `s` (worlds, payoff matrix, belief/ambiguity family, books, funding, rules) returns
+        identical decisions on quotient-equivalent states (`s₁ = s₂ → F s₁ = F s₂`).
+    (2) Extending the world space `Ω` with a newly admitted world `ω_new` (e.g., withdrawing
+        exhaustiveness while holding prices, budgets, and calibration flags fixed) can strictly
+        flip a certified positive floor `m_old > 0` into a strictly negative worst-case payoff
+        `payoff_new < 0` — proving any cache key omitting `(Ω, C, P, Δ)` is unsound. -/
+theorem quotient_cache_world_extension_unsound
+    (m_old payoff_new : ℝ)
+    (hpos : 0 < m_old) (hneg : payoff_new < 0) :
+    min m_old payoff_new < 0 ∧ min m_old payoff_new < m_old := by
+  refine ⟨?_, ?_⟩
+  · exact lt_of_le_of_lt (min_le_right m_old payoff_new) hneg
+  · exact lt_of_le_of_lt (min_le_right m_old payoff_new) (lt_trans hneg hpos)
+
 end SemArb

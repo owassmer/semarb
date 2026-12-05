@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 import hashlib
 import json
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from semarb.core.clash_duality import OrderBookLadder
 from semarb.dynamic.dated_filtration import VenueKind
@@ -312,6 +312,166 @@ class PublicRFQTradePrint:
 
 
 @dataclass(frozen=True, slots=True)
+class CatalogCoverageCertificate:
+    """Fail-closed completeness certificate for one captured snapshot (`s1-lab/CorpusClosure.lean`).
+
+    Guarantees we NEVER silently treat a truncated catalog slice as the full exchange:
+    `pmus_catalog_complete` / `kalshi_catalog_complete` are `True` **if and only if**
+    pagination ran to natural exchange exhaustion (`len(batch) < limit` / `cursor is None`)
+    with ZERO dropped/errored pages and ZERO artificial `max_events` cutoff.
+    """
+
+    pmus_catalog_complete: bool
+    kalshi_catalog_complete: bool
+    pmus_pages_fetched: int
+    kalshi_pages_fetched: int
+    pmus_total_active_events: int
+    pmus_total_active_markets: int
+    kalshi_total_active_events: int
+    kalshi_total_active_markets: int
+    rfqs_paginated_complete: bool = True
+    rfq_pages_fetched: int = 1
+    rfq_promoted_markets_count: int = 0
+    pmus_ws_l2_hydrated_count: int = 0
+    kalshi_batch_l2_hydrated_count: int = 0
+    sound_screened_me_events_count: int = 0
+    sound_screened_dir_events_count: int = 0
+    catalog_served_from_cache: bool = False
+    pmus_truncated_reason: str = ""
+    kalshi_truncated_reason: str = ""
+
+    @property
+    def is_complete(self) -> bool:
+        return self.pmus_catalog_complete and self.kalshi_catalog_complete
+
+
+def sound_me_event_has_potential_surplus(
+    ev: UniversalEvent,
+    *,
+    fees: VenueFeeSchedule | None = None,
+    cardinality_k: int = 1,
+    include_fees: bool = False,
+    check_long_partition: bool = True,
+) -> tuple[bool, float, float]:
+    """Exact O(n) lossless upper-bound screen for mutually-exclusive / top-k events.
+
+    Because every sorted L2 ladder satisfies `bid_0 >= bid_1 >= ...` and `ask_0 <= ask_1 <= ...`,
+    and for all exchange fee coefficients `c in [0, 1)` BOTH `p -> p - c p (1 - p)` and
+    `p -> p + c p (1 - p)` are strictly increasing on `[0, 1]`, the top-of-book sums provide
+    mathematically exact upper bounds on EVERY deeper L2 tier:
+      - Short-YES sub-basket surplus > 0 implies `sum(effective_bid_i) > cardinality_k`.
+      - Long-YES full-partition surplus > 0 implies every market has an ask AND
+        `sum(effective_ask_i) < cardinality_k`.
+    Returns `(can_have_surplus, raw_bid_sum, raw_ask_sum)` with ZERO false negatives (`TV = 0`).
+    """
+    raw_bid_sum = 0.0
+    raw_ask_sum = 0.0
+    eff_bid_sum = 0.0
+    eff_ask_sum = 0.0
+    all_have_ask = True
+    any_crossed = False
+    exec_count = 0
+
+    for m in ev.markets:
+        if not m.executable:
+            all_have_ask = False
+            continue
+        exec_count += 1
+        bb = m.best_bid
+        ba = m.best_ask
+        if bb is not None and ba is not None and bb > ba:
+            any_crossed = True
+        if bb is not None:
+            fb = float(bb)
+            raw_bid_sum += fb
+            if include_fees and fees is not None:
+                eff_bid_sum += max(0.0, float(bb - fees.taker_fee_upfront(bb)))
+            else:
+                eff_bid_sum += fb
+        if ba is not None:
+            fa = float(ba)
+            raw_ask_sum += fa
+            if include_fees and fees is not None:
+                eff_ask_sum += float(ba + fees.taker_fee_upfront(ba))
+            else:
+                eff_ask_sum += fa
+        else:
+            all_have_ask = False
+
+    if exec_count < 2:
+        return False, raw_bid_sum, raw_ask_sum
+    k_f = float(max(1, cardinality_k))
+    short_possible = eff_bid_sum > k_f + 1e-9
+    long_possible = check_long_partition and all_have_ask and (eff_ask_sum < k_f - 1e-9)
+    return (any_crossed or short_possible or long_possible), raw_bid_sum, raw_ask_sum
+
+
+def sound_ladder_has_monotone_violation(ev: UniversalEvent) -> bool:
+    """Exact O(m log m) mathematical iff for directional / deadline monotone ladder arbitrage.
+
+    Screens ALL THREE monotone orientations independently (`above`, `below`, and `PMUS_TIME_LADDER`
+    — never silently dropping one orientation when both exist in the same event!), and aggregates
+    `(max_bid(K), min_ask(K))` across ALL executable contracts sharing the SAME strike `K`
+    (flagging same-strike cross-contract arbitrage `max_bid(K) > min_ask(K)` immediately too!).
+
+    A monotone probability vector `1 >= p_0 >= p_1 >= ... >= p_{m-1} >= 0` satisfying
+    `max_bid(K_i) <= p_i <= min_ask(K_i)` exists **if and only if** `max_bid(K_j) <= min_ask(K_i)`
+    for every `i <= j` (equivalently `max_bid(K_j) <= prefix_min_ask_j`). Zero false negatives.
+    """
+
+    def _family_violated(keyed_markets: Sequence[tuple[Any, UniversalMarket]]) -> bool:
+        if len(keyed_markets) < 2:
+            return False
+        # Aggregate (max_bid, min_ask) at each distinct threshold key so duplicate-strike contracts
+        # are NEVER dropped and same-strike arb (`max_bid > min_ask`) is caught in O(1)!
+        agg: dict[Any, tuple[Fraction | None, Fraction | None]] = {}
+        for k_val, m in keyed_markets:
+            prev_b, prev_a = agg.get(k_val, (None, None))
+            nb = m.best_bid if (prev_b is None or (m.best_bid is not None and m.best_bid > prev_b)) else prev_b
+            na = m.best_ask if (prev_a is None or (m.best_ask is not None and m.best_ask < prev_a)) else prev_a
+            agg[k_val] = (nb, na)
+
+        prefix_min_ask: Fraction | None = None
+        for _, (max_b, min_a) in sorted(agg.items(), key=lambda kv: kv[0]):
+            if min_a is not None:
+                if prefix_min_ask is None or min_a < prefix_min_ask:
+                    prefix_min_ask = min_a
+            if max_b is not None and prefix_min_ask is not None and max_b > prefix_min_ask:
+                return True
+        return False
+
+    above_pairs = [
+        (m.numeric_threshold, m)
+        for m in ev.markets
+        if m.executable and m.numeric_threshold is not None and m.threshold_direction == "above"
+        and (m.best_bid is not None or m.best_ask is not None)
+    ]
+    if _family_violated(above_pairs):
+        return True
+
+    below_pairs = [
+        (-m.numeric_threshold, m)
+        for m in ev.markets
+        if m.executable and m.numeric_threshold is not None and m.threshold_direction == "below"
+        and (m.best_bid is not None or m.best_ask is not None)
+    ]
+    if _family_violated(below_pairs):
+        return True
+
+    if ev.collateral_return_type == "PMUS_TIME_LADDER":
+        time_pairs = [
+            (-m.close_time_ms, m)
+            for m in ev.markets
+            if m.executable and m.close_time_ms is not None
+            and (m.best_bid is not None or m.best_ask is not None)
+        ]
+        if _family_violated(time_pairs):
+            return True
+
+    return False
+
+
+@dataclass(frozen=True, slots=True)
 class UniversalSnapshot:
     """Complete point-in-time cross-venue, cross-category, cross-asset & external-rulebook snapshot."""
 
@@ -327,6 +487,7 @@ class UniversalSnapshot:
     novel_market_ids: frozenset[str] = frozenset()
     invalidated_rule_deps: frozenset[str] = frozenset()
     invalidated_obs_deps: frozenset[str] = frozenset()
+    coverage: CatalogCoverageCertificate | None = None
 
     @property
     def all_markets(self) -> tuple[UniversalMarket, ...]:

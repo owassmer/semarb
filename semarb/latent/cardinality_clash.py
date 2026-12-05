@@ -156,7 +156,7 @@ def infer_legal_cardinality_k(
     quoted = tuple(
         m
         for m in ev.markets
-        if m.executable and m.orderbook is not None and (m.best_bid is not None or m.best_ask is not None)
+        if m.executable and (m.best_bid is not None or m.best_ask is not None)
     )
     if len(quoted) <= k:
         return None

@@ -65,6 +65,8 @@ from semarb.growth.coverable_policy import (
     LotActionKind,
     LotContinuationOption,
     compute_exact_residual_cover_capacity,
+    compute_lot_encumbrance_and_proceeds,
+    compute_pooled_portfolio_cover_capacity,
     evaluate_lot_continuation_actions,
 )
 from semarb.growth.endogenous_growth import AnytimeFillTiltLearner
@@ -269,23 +271,28 @@ class Rule53nComplianceGuard:
         return expired_ids
 
     def active_committed_obligations(self, *, exclude_quote_id: str | None = None) -> tuple[CommittedComboObligation, ...]:
-        """Return every active non-terminal RFQ quote as a `CommittedComboObligation`."""
+        """Return EXACTLY ONE canonical `CommittedComboObligation` per active customer quote!
+
+        Grounded in Lean `single_commitment_lot_split_invariance` + `unresolved_combo_fail_closed_preserves_coverage`:
+        - One customer quote = ONE economic liability `q · ψ` (NEVER duplicated across split accounting lots `cover_lot_ids`!).
+        - If signed legs `q.combo_signed_legs` are unknown/missing (`()`), NEVER fabricate `SIDE_BUY`: keep `combo_legs=()`
+          so the pooled portfolio solver fails closed conservatively across ALL admissible sign assignments!
+        """
         out: list[CommittedComboObligation] = []
         for qid, q in self.quotes.items():
             if not q.is_information_barrier_active or qid == exclude_quote_id:
                 continue
-            signed = q.combo_signed_legs or tuple((mid, "SIDE_BUY") for mid in sorted(q.constituent_leg_ids))
-            for cid in sorted(q.cover_lot_ids) or [""]:
-                out.append(
-                    CommittedComboObligation(
-                        obligation_id=f"active_quote:{qid}:{cid}",
-                        cover_lot_id=cid,
-                        combo_symbol=q.combo_symbol,
-                        combo_legs=signed,
-                        quantity_contracts=q.quantity_contracts,
-                        status="active_quote",
-                    )
+            primary_cid = sorted(q.cover_lot_ids)[0] if q.cover_lot_ids else ""
+            out.append(
+                CommittedComboObligation(
+                    obligation_id=f"active_quote:{qid}",
+                    cover_lot_id=primary_cid,
+                    combo_symbol=q.combo_symbol,
+                    combo_legs=tuple(q.combo_signed_legs),
+                    quantity_contracts=q.quantity_contracts,
+                    status="active_quote",
                 )
+            )
         return tuple(out)
 
     def encumbered_qty_for_lot(
@@ -366,25 +373,39 @@ class Rule53nComplianceGuard:
                 )
                 self.blocked_violations.append({"rule": "5.3(n)(vii)", "rfq_id": rfq_id, "reason": msg})
                 raise Rule53nComplianceViolation(msg)
-            lot_key = lot.lot_id or f"{lot.venue.value}:{lot.instrument_id}"
-            if target_combo_legs:
-                unencumbered = compute_exact_residual_cover_capacity(
-                    lot,
-                    target_combo_legs,
-                    owned_inventory=owned_inventory,
-                    committed_obligations=active_obs,
-                )
-                already_encumbered = max(0.0, float(abs(lot.net_qty)) - unencumbered)
-            else:
-                already_encumbered = self.encumbered_qty_for_lot(lot_key)
-                unencumbered = float(abs(lot.net_qty)) - already_encumbered
+        if target_combo_legs:
+            # Canonical pooled portfolio residual check (`pooled_portfolio_residual_floor_exact`):
+            # allows pooled fungible lots (e.g. 6A + 6A covering 10AB) while failing closed on
+            # unresolved short combos and preventing double-promising!
+            inv_for_check = list(owned_inventory) if owned_inventory else list(cover_lots)
+            for l in cover_lots:
+                if not any((x is l) or (l.lot_id and x.lot_id == l.lot_id) for x in inv_for_check):
+                    inv_for_check.append(l)
+            unencumbered = compute_pooled_portfolio_cover_capacity(
+                target_combo_legs,
+                venue=VenueKind.PMUS,
+                owned_inventory=inv_for_check,
+                committed_obligations=active_obs,
+            )
             if unencumbered + 1e-9 < quantity_contracts:
                 msg = (
-                    f"Rule 5.3(n)(ii): cover lot {lot_key!r} double-encumbrance blocked "
-                    f"(unencumbered={unencumbered:.2f} < required={quantity_contracts:.2f}, encumbered={already_encumbered:.2f})"
+                    f"Rule 5.3(n)(ii): pooled portfolio cover double-encumbrance blocked "
+                    f"(unencumbered={unencumbered:.2f} < required={quantity_contracts:.2f})"
                 )
                 self.blocked_violations.append({"rule": "5.3(n)(ii)_double_encumbrance", "rfq_id": rfq_id, "reason": msg})
                 raise Rule53nComplianceViolation(msg)
+        else:
+            for lot in cover_lots:
+                lot_key = lot.lot_id or f"{lot.venue.value}:{lot.instrument_id}"
+                already_encumbered = self.encumbered_qty_for_lot(lot_key)
+                unencumbered = float(abs(lot.net_qty)) - already_encumbered
+                if unencumbered + 1e-9 < quantity_contracts:
+                    msg = (
+                        f"Rule 5.3(n)(ii): cover lot {lot_key!r} double-encumbrance blocked "
+                        f"(unencumbered={unencumbered:.2f} < required={quantity_contracts:.2f}, encumbered={already_encumbered:.2f})"
+                    )
+                    self.blocked_violations.append({"rule": "5.3(n)(ii)_double_encumbrance", "rfq_id": rfq_id, "reason": msg})
+                    raise Rule53nComplianceViolation(msg)
 
     def register_quoted_rfq(self, state: ActiveRFQQuoteState) -> None:
         self.quotes[state.quote_id] = state
@@ -418,21 +439,24 @@ class Rule53nComplianceGuard:
             if abs(l.net_qty) > 0
         }
         other_obs = self.active_committed_obligations(exclude_quote_id=quote_id)
+        if st.combo_signed_legs:
+            unencumbered = compute_pooled_portfolio_cover_capacity(
+                st.combo_signed_legs,
+                venue=VenueKind.PMUS,
+                owned_inventory=current_owned_lots,
+                committed_obligations=other_obs,
+            )
+            if unencumbered + 1e-9 < st.quantity_contracts:
+                st.state = RFQQuoteLifecycleState.DECLINED
+                return False, f"cover_lot_missing_or_double_encumbered:pooled({unencumbered:.2f}<{st.quantity_contracts:.2f})"
+            return True, "ok"
         for cid in st.cover_lot_ids:
             lot = owned_by_id.get(cid)
             if lot is None:
                 st.state = RFQQuoteLifecycleState.DECLINED
                 return False, f"cover_lot_missing_or_double_encumbered:{cid}"
-            if st.combo_signed_legs:
-                unencumbered = compute_exact_residual_cover_capacity(
-                    lot,
-                    st.combo_signed_legs,
-                    owned_inventory=current_owned_lots,
-                    committed_obligations=other_obs,
-                )
-            else:
-                other_enc = self.encumbered_qty_for_lot(cid, exclude_quote_id=quote_id)
-                unencumbered = float(abs(lot.net_qty)) - other_enc
+            other_enc = self.encumbered_qty_for_lot(cid, exclude_quote_id=quote_id)
+            unencumbered = float(abs(lot.net_qty)) - other_enc
             if unencumbered + 1e-9 < st.quantity_contracts:
                 st.state = RFQQuoteLifecycleState.DECLINED
                 return False, f"cover_lot_missing_or_double_encumbered:{cid}"
@@ -1323,9 +1347,25 @@ class UniversalExecutionEngine:
         self.last_reconciliation: ExchangeReconciliationSnapshot | None = None
         self.cycle_index: int = 0
         self.last_cycle_telemetry: dict[str, Any] = {}
-        # Persistent Pillar 5 AnytimeFillTiltLearner registry + last midpoints for real markout updates
+        # Persistent Pillar 5 AnytimeFillTiltLearner registry (updated STRICTLY by realized fills, NEVER polling drift!)
         self.fill_tilt_learners: dict[str, AnytimeFillTiltLearner] = {}
         self._last_observed_mid_by_market: dict[str, float] = {}
+        # Persistent registry mapping PMUS combo symbols (`crossd-...`) -> signed constituent legs so
+        # exchange reconciliation & checkpoint restarts NEVER lose combo_legs (and unknown combos fail closed!).
+        self.known_combo_legs_by_symbol: dict[str, tuple[tuple[str, str], ...]] = {}
+
+    def register_known_combo_legs(self, rfqs: Sequence[Any]) -> None:
+        """Record signed `(market_id, side)` legs for observed combo symbols so reconciliation preserves them."""
+        for r in rfqs:
+            sym = str(getattr(r, "combo_symbol", "") or "")
+            legs = getattr(r, "legs", ())
+            signed = tuple(
+                (str(getattr(l, "market_id", "")), str(getattr(l, "side", "SIDE_BUY") or "SIDE_BUY"))
+                for l in legs
+                if getattr(l, "market_id", "")
+            )
+            if sym and signed:
+                self.known_combo_legs_by_symbol[sym] = signed
 
     @property
     def is_live_armed(self) -> bool:
@@ -1384,6 +1424,16 @@ class UniversalExecutionEngine:
             if rp.status_code == 200:
                 raw_pos = rp.json().get("positions") or {}
                 if isinstance(raw_pos, Mapping):
+                    # Preserve known `combo_legs` across exchange refreshes from memory, active quotes & checkpoint;
+                    # any genuinely unknown live short combo stays `combo_legs=()` and FAILS CLOSED!
+                    known_combo_lookup: dict[str, tuple[tuple[str, str], ...]] = dict(self.known_combo_legs_by_symbol)
+                    for prev_l in self.owned_inventory:
+                        if prev_l.is_combo and prev_l.combo_legs and prev_l.instrument_id not in known_combo_lookup:
+                            known_combo_lookup[prev_l.instrument_id] = prev_l.combo_legs
+                    for q_st in self.compliance.quotes.values():
+                        if q_st.combo_signed_legs and q_st.combo_symbol not in known_combo_lookup:
+                            known_combo_lookup[q_st.combo_symbol] = q_st.combo_signed_legs
+
                     hydrated_pmus: list[InventoryLot] = []
                     for slug, entry in raw_pos.items():
                         if not isinstance(entry, Mapping) or entry.get("expired"):
@@ -1403,13 +1453,27 @@ class UniversalExecutionEngine:
                             avg_px = max(Fraction(1, 10_000), min(Fraction(9_999, 10_000), avg_px))
                         prev_acq = existing_acq_ms.get((VenueKind.PMUS, str(slug)))
                         acq_ms = prev_acq if prev_acq is not None else (1 if is_first_sync else now_ms)
+                        is_c = str(slug).startswith("crossd-")
+                        c_legs: tuple[tuple[str, str], ...] = ()
+                        if is_c:
+                            c_legs = known_combo_lookup.get(str(slug), ())
+                            if not c_legs and isinstance(entry.get("comboLegs"), Sequence):
+                                parsed_cl = tuple(
+                                    (str(cl.get("symbol") or ""), str(cl.get("side") or "SIDE_BUY"))
+                                    for cl in entry["comboLegs"]
+                                    if isinstance(cl, Mapping) and cl.get("symbol")
+                                )
+                                if parsed_cl:
+                                    c_legs = parsed_cl
+                                    self.known_combo_legs_by_symbol[str(slug)] = parsed_cl
                         hydrated_pmus.append(
                             InventoryLot(
                                 venue=VenueKind.PMUS,
                                 instrument_id=str(slug),
                                 net_qty=nq,
                                 avg_entry_price=avg_px,
-                                is_combo=str(slug).startswith("crossd-"),
+                                is_combo=is_c,
+                                combo_legs=c_legs,
                                 lot_id=f"live_pmus:{slug}",
                                 acquired_at_ms=acq_ms,
                             )
@@ -1861,6 +1925,8 @@ class UniversalExecutionEngine:
         cover_ids = frozenset(
             (l.lot_id or f"{l.venue.value}:{l.instrument_id}") for l in pol.existing_lots
         )
+        if signed_legs:
+            self.known_combo_legs_by_symbol[plan.combo_symbol] = signed_legs
         self.compliance.register_quoted_rfq(
             ActiveRFQQuoteState(
                 rfq_id=plan.rfq_id,
@@ -1969,6 +2035,8 @@ class UniversalExecutionEngine:
             is_paper_simulation=is_paper_simulation,
             note=f"requester_{requester_side}_filled_combo_locked_until_settlement",
         )
+        if st.combo_signed_legs:
+            self.known_combo_legs_by_symbol[st.combo_symbol] = st.combo_signed_legs
         combo_lot = InventoryLot(
             venue=VenueKind.PMUS,
             instrument_id=st.combo_symbol,
@@ -2283,22 +2351,58 @@ class UniversalExecutionEngine:
         if option.limit_price is None:
             raise ValueError(f"LotContinuationOption {option.action} requires limit_price")
         sched = PMUS_EMPIRICAL_FEES if lot.venue is VenueKind.PMUS else KALSHI_EMPIRICAL_FEES
-        px_frac = Fraction(option.limit_price).limit_denominator(10_000)
+
+        # Canonical fail-closed parent-exit encumbrance guard (`uncovered_parent_exit_creates_negative_settlement_floor`):
+        # NEVER permit disposing more than `free_exitable_qty = max(0, lot_qty - peak_encumbered_qty)`!
+        enc = compute_lot_encumbrance_and_proceeds(
+            lot,
+            owned_inventory=self.owned_inventory,
+            committed_obligations=self.compliance.active_committed_obligations(),
+            pmus_fees=sched,
+        )
         q_abs = abs(lot.net_qty)
+        req_exit_q = (
+            min(q_abs, Fraction(option.exit_qty).limit_denominator(10_000))
+            if option.exit_qty > 0.0
+            else q_abs
+        )
+        if req_exit_q <= 0 or float(req_exit_q) > enc.free_exitable_qty + 1e-9 or enc.free_exitable_qty < float(min_trade_qty):
+            rec = PolicyExecutionReceipt(
+                policy_id=f"lot:{lot.lot_id or lot.instrument_id}:{option.action.value}",
+                strategy_family="lot_continuation",
+                accepted=False,
+                dry_run=is_sim,
+                status="blocked",
+                order_ids=(),
+                submitted_payloads=(),
+                expected_settlement_floor_usd=0.0,
+                realized_or_simulated_pnl_usd=0.0,
+                upfront_fees_usd=0.0,
+                buying_power_used_usd=0.0,
+                block_reason=(
+                    f"encumbered_cover_lot_exit_blocked:"
+                    f"req={float(req_exit_q):.4f}>free={enc.free_exitable_qty:.4f}"
+                    f"(encumbered={enc.peak_encumbered_qty:.4f},unresolved={enc.unresolved_short_combo_qty:.4f})"
+                ),
+            )
+            self.receipts.append(rec)
+            return rec
+
+        px_frac = Fraction(option.limit_price).limit_denominator(10_000)
         close_side = "sell_yes" if lot.net_qty > 0 else "buy_yes"
         is_passive = option.action is LotActionKind.PASSIVE_EXIT
-        fee_u = sched.maker_fee(px_frac, q_abs, is_combo=lot.is_combo) if is_passive else sched.taker_fee_upfront(px_frac, q_abs)
+        fee_u = sched.maker_fee(px_frac, req_exit_q, is_combo=lot.is_combo) if is_passive else sched.taker_fee_upfront(px_frac, req_exit_q)
         leg = ConcreteOrderLeg(
             venue=lot.venue,
             instrument_id=lot.instrument_id,
             side=close_side,
-            quantity=q_abs,
+            quantity=req_exit_q,
             limit_price=px_frac,
             post_only=is_passive,
             is_combo=lot.is_combo,
             upfront_fee_usd=fee_u,
             net_fee_usd=fee_u,
-            buying_power_usd=Fraction(0),  # Risk-reducing exit releases capital!
+            buying_power_usd=Fraction(0),  # Verified unencumbered risk-reducing exit releases capital!
             min_trade_qty=min_trade_qty,
         )
 
@@ -2324,13 +2428,13 @@ class UniversalExecutionEngine:
             actual_fee_flt = 0.0
         else:
             # IOC CROSS_EXIT: NEVER remove lot or credit realized PnL unless `parsed.filled_qty > 0`!
-            closed_q = min(q_abs, max(Fraction(0), parsed.filled_qty))
+            closed_q = min(req_exit_q, max(Fraction(0), parsed.filled_qty))
             accepted = closed_q > 0
             actual_px = parsed.avg_fill_price if parsed.avg_fill_price is not None else px_frac
             actual_fee = (
                 parsed.upfront_fee_usd
                 if parsed.upfront_fee_usd > 0
-                else (fee_u * (closed_q / q_abs) if q_abs > 0 else Fraction(0))
+                else (fee_u * (closed_q / req_exit_q) if req_exit_q > 0 else Fraction(0))
             )
             actual_fee_flt = float(actual_fee)
             if closed_q <= 0:
@@ -2359,6 +2463,7 @@ class UniversalExecutionEngine:
                                     net_qty=rem_q if l.net_qty > 0 else -rem_q,
                                     avg_entry_price=l.avg_entry_price,
                                     is_combo=l.is_combo,
+                                    combo_legs=l.combo_legs,  # ALWAYS preserve combo_legs on partial exit!
                                     lot_id=l.lot_id,
                                     acquired_at_ms=l.acquired_at_ms,
                                 )
@@ -2510,9 +2615,12 @@ class UniversalExecutionEngine:
                     )
                 )
 
-        # Track 2A: Executable Verified Variable-Quantity Sub-Baskets & Single-Venue Structural Arbs
+        # Track 2A: Executable Verified Variable-Quantity Sub-Baskets, Single-Venue Structural Arbs, & Tier-2 Funded Statistical Trades
         for dec in summary.decisions:
-            if dec.action_kind is DecisionActionKind.ACT_STRUCTURAL_ARB and dec.funded_policy is not None:
+            if (
+                dec.action_kind in (DecisionActionKind.ACT_STRUCTURAL_ARB, DecisionActionKind.ACT_FUNDED_STATISTICAL)
+                and dec.funded_policy is not None
+            ):
                 cycle_receipts.append(
                     self.execute_subbasket_or_structural_policy(
                         dec.funded_policy,
@@ -2633,7 +2741,21 @@ class UniversalExecutionEngine:
                         l for l in self.owned_inventory
                         if (l.lot_id or f"{l.venue.value}:{l.instrument_id}") in q.cover_lot_ids
                     ]
-                    cover_cost = min((float(l.avg_entry_price) for l in cover_lots), default=0.0)
+                    if cover_lots:
+                        best_basis = None
+                        for cl in cover_lots:
+                            enc_cl = compute_lot_encumbrance_and_proceeds(
+                                cl,
+                                owned_inventory=self.owned_inventory,
+                                committed_obligations=self.compliance.active_committed_obligations(),
+                            )
+                            orig_c = float(cl.avg_entry_price) if cl.net_qty > 0 else (1.0 - float(cl.avg_entry_price))
+                            marg_c = max(0.0, min(orig_c, enc_cl.unrecovered_cost_basis_usd / max(1e-9, q.quantity_contracts)))
+                            if best_basis is None or marg_c < best_basis:
+                                best_basis = marg_c
+                        cover_cost = best_basis if best_basis is not None else 0.0
+                    else:
+                        cover_cost = 0.0
                     self.finalize_rfq_trade_execution(
                         quote_id=q.quote_id,
                         executed_at_ms=now,
@@ -2712,6 +2834,9 @@ class UniversalExecutionEngine:
             "fill_tilt_counts": {
                 mid: list(lr.counts) for mid, lr in self.fill_tilt_learners.items() if lr.sample_count > 0
             },
+            "known_combo_legs_by_symbol": {
+                sym: [list(cl) for cl in legs] for sym, legs in self.known_combo_legs_by_symbol.items() if legs
+            },
         }
         p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         return p
@@ -2778,15 +2903,24 @@ class UniversalExecutionEngine:
         if restored_inv:
             self.owned_inventory = restored_inv
 
+        for sym, legs_raw in (data.get("known_combo_legs_by_symbol") or {}).items():
+            if isinstance(legs_raw, list):
+                parsed = tuple((str(cl[0]), str(cl[1])) for cl in legs_raw if isinstance(cl, (list, tuple)) and len(cl) >= 2)
+                if parsed:
+                    self.known_combo_legs_by_symbol[str(sym)] = parsed
+
         for q in data.get("active_rfq_quotes") or []:
             if not isinstance(q, Mapping):
                 continue
             try:
+                sym_q = str(q["combo_symbol"])
                 signed_l = tuple((str(cl[0]), str(cl[1])) for cl in (q.get("combo_signed_legs") or ()) if len(cl) >= 2)
+                if not signed_l and sym_q in self.known_combo_legs_by_symbol:
+                    signed_l = self.known_combo_legs_by_symbol[sym_q]
                 st = ActiveRFQQuoteState(
                     rfq_id=str(q["rfq_id"]),
                     quote_id=str(q["quote_id"]),
-                    combo_symbol=str(q["combo_symbol"]),
+                    combo_symbol=sym_q,
                     constituent_leg_ids=frozenset(q.get("constituent_leg_ids") or ()),
                     cover_lot_ids=frozenset(q.get("cover_lot_ids") or ()),
                     rfq_seen_at_ms=int(q["rfq_seen_at_ms"]),
@@ -2801,6 +2935,8 @@ class UniversalExecutionEngine:
                     crossing_timer_deadline_ms=q.get("crossing_timer_deadline_ms"),
                     combo_signed_legs=signed_l,
                 )
+                if signed_l:
+                    self.known_combo_legs_by_symbol[st.combo_symbol] = signed_l
                 self.compliance.register_quoted_rfq(st)
             except Exception:
                 continue
@@ -2815,29 +2951,45 @@ class UniversalExecutionEngine:
             self.compliance.expire_stale_quotes(now_ms)
         return True
 
-    def update_fill_tilt_from_snapshot_markouts(self, snapshot_markets: Sequence[Any]) -> int:
-        """Update persistent Pillar 5 `AnytimeFillTiltLearner`s strictly from observed sequential mid-price markouts."""
-        updates = 0
+    def record_realized_fill_markout(
+        self,
+        *,
+        market_id: str,
+        fill_side: str,
+        fill_price: float,
+        post_fill_mid: float,
+        spread: float,
+    ) -> bool:
+        """Update Pillar 5 `AnytimeFillTiltLearner` STRICTLY from genuine realized passive fills!
+
+        Unconditional polling midpoint drift is NEVER fill-conditional adverse selection and MUST NOT
+        update `self.fill_tilt_learners`. Scenario `0` = favorable post-fill markout; `1` = adverse selection.
+        """
+        if not market_id or float(spread) < 0.01:
+            return False
+        if fill_side == "buy_yes":
+            favorable = float(post_fill_mid) >= float(fill_price)
+        elif fill_side == "sell_yes":
+            favorable = float(post_fill_mid) <= float(fill_price)
+        else:
+            return False
+        lr = self.fill_tilt_learners.get(market_id)
+        if lr is None:
+            lr = AnytimeFillTiltLearner(num_scenarios=2, alpha=0.05)
+            self.fill_tilt_learners[market_id] = lr
+        lr.observe(0 if favorable else 1)
+        return True
+
+    def observe_snapshot_midpoints_diagnostic(self, snapshot_markets: Sequence[Any]) -> int:
+        """Strictly diagnostic midpoint tracker — NEVER feeds `AnytimeFillTiltLearner` or `EMPIRICAL_CALIBRATED`!"""
+        observed = 0
         for m in snapshot_markets:
             mid = getattr(m, "market_id", "")
             mp = getattr(m, "midpoint", None)
-            sp = getattr(m, "spread", None)
-            if not mid or mp is None or sp is None or float(sp) < 0.01:
-                continue
-            cur_mid = float(mp)
-            prev_mid = self._last_observed_mid_by_market.get(mid)
-            self._last_observed_mid_by_market[mid] = cur_mid
-            if prev_mid is None:
-                continue
-            delta = cur_mid - prev_mid
-            if abs(delta) >= 0.25 * float(sp):
-                lr = self.fill_tilt_learners.get(mid)
-                if lr is None:
-                    lr = AnytimeFillTiltLearner(num_scenarios=2, alpha=0.05)
-                    self.fill_tilt_learners[mid] = lr
-                lr.observe(0 if delta > 0 else 1)
-                updates += 1
-        return updates
+            if mid and mp is not None:
+                self._last_observed_mid_by_market[mid] = float(mp)
+                observed += 1
+        return observed
 
     def append_equity_history(self, path: Path | str = Path("data/universal_equity_history.jsonl")) -> Path:
         """Append one timestamped Stage 3 equity & cash-reconciliation snapshot for `webapp.py`."""
@@ -2944,31 +3096,76 @@ class UniversalExecutionEngine:
         return p
 
 
+def load_recurring_rfq_hot_slugs(
+    tape_db_path: Path | None,
+    *,
+    max_slugs: int = 80,
+) -> list[str]:
+    """Read top recurring historical RFQ straight-leg slugs from SQLite so PMUS WS hydrates 100% of them in one batch."""
+    if tape_db_path is None or not tape_db_path.exists() or max_slugs <= 0:
+        return []
+    import sqlite3
+
+    freq: dict[str, int] = {}
+    try:
+        conn = sqlite3.connect(str(tape_db_path))
+        for (legs_js,) in conn.execute("SELECT legs_json FROM rfqs WHERE legs_json IS NOT NULL"):
+            try:
+                parsed = json.loads(legs_js)
+            except Exception:
+                continue
+            for l in parsed:
+                sym = str(l.get("symbol") or "")
+                if sym:
+                    freq[sym] = freq.get(sym, 0) + 1
+        conn.close()
+    except Exception:
+        return []
+    return [s for s, _ in sorted(freq.items(), key=lambda kv: kv[1], reverse=True)[:max_slugs]]
+
+
 def aggregate_public_rfq_cover_demand(
     *,
     snapshot_rfqs: Sequence[Any],
     snapshot_rfq_trades: Sequence[Any],
     tape_db_path: Path | None = None,
     ingestor: Any | None = None,
+    snapshot_books_by_id: Mapping[str, OrderBookLadder] | None = None,
+    snapshot_captured_at_ms: int | None = None,
+    max_alignment_window_ms: int = 1_800_000,  # 30 minutes max timestamp drift for contemporaneous book alignment!
     max_direct_hydrate: int = 15,
 ) -> dict[str, PublicCoverDemandEvidence]:
-    """Build signed-leg `(market_id, side)` public RFQ demand evidence with REAL empirical hit rates & direct book hydration!
+    """Build signed-leg `(market_id, side)` public RFQ demand evidence with TIMESTAMP- & SIDE-ALIGNED hit rates!
 
-    Directly closes the catalog-blindness gap (where top recurring signed RFQ legs sit outside `/events` page 0..800):
-    1. Preserves EXACT signed legs `(market_id, "SIDE_BUY"|"SIDE_SELL")` from BOTH `rfqs` and `/v1/rfqs/trades`.
-    2. Hydrates live orderbooks via `ingestor.fetch_pmus_book(slug)` for the top recurring signed legs directly.
-    3. Computes REAL `empirical_hit_rate` by comparing observed combo trade prints against contemporaneous
-       straight-leg cover cost + combo maker fee (NEVER hardcoding `None` or `(0.5, 0.5)`!).
+    Epistemic guarantees:
+    1. Preserves exact `executed_at_ms` and `aggressor_side` on every trade print; excludes requester-SELL
+       prints (`SELL`/`SIDE_SELL`) when estimating combo-ASK cover-sale demand!
+    2. Computes `empirical_hit_rate` STRICTLY by comparing each requester-BUY combo print at `executed_at_ms`
+       against a contemporaneous straight-leg book (`|book_ts_ms - executed_at_ms| <= max_alignment_window_ms`)
+       — NEVER comparing stale historical prints against one latest book to fabricate `EMPIRICAL_CALIBRATED`!
+    3. Reuses already WS-hydrated `snapshot_books_by_id` first (ZERO duplicate REST calls!).
     """
     import sqlite3
 
+    snap_ts = snapshot_captured_at_ms if snapshot_captured_at_ms is not None else int(time.time() * 1000)
     combo_to_signed_legs: dict[str, list[tuple[str, str]]] = {}
     rfq_freq_by_signed_leg: dict[tuple[str, str], int] = {}
-    leg_ref_book: dict[str, tuple[Fraction, Fraction, Fraction, Fraction]] = {}  # mid -> (bid, ask, bq, aq)
+    # Current live reference book per market_id -> (bid, ask, bq, aq)
+    leg_ref_book: dict[str, tuple[Fraction, Fraction, Fraction, Fraction]] = {}
+    # Timestamped straight-leg book history per market_id -> list[(ts_ms, bid, ask)] for contemporaneous alignment!
+    leg_books_timed: dict[str, list[tuple[int, float, float]]] = {}
+
+    if snapshot_books_by_id:
+        for mid, bk in snapshot_books_by_id.items():
+            if bk is not None and bk.bids and bk.asks:
+                bb, ba = bk.bids[0].price, bk.asks[0].price
+                leg_ref_book[mid] = (bb, ba, bk.bids[0].quantity, bk.asks[0].quantity)
+                leg_books_timed.setdefault(mid, []).append((snap_ts, float(bb), float(ba)))
 
     for r in snapshot_rfqs:
         sym = getattr(r, "combo_symbol", "")
         legs = getattr(r, "legs", ())
+        obs_ts = int(getattr(r, "observed_at_ms", 0) or snap_ts)
         s_legs: list[tuple[str, str]] = []
         for l in legs:
             mid = getattr(l, "market_id", "")
@@ -2978,13 +3175,26 @@ def aggregate_public_rfq_cover_demand(
                 rfq_freq_by_signed_leg[(mid, side)] = rfq_freq_by_signed_leg.get((mid, side), 0) + 1
                 bb = getattr(l, "best_bid", None)
                 ba = getattr(l, "best_ask", None)
-                if bb is not None and ba is not None and mid not in leg_ref_book:
-                    leg_ref_book[mid] = (bb, ba, getattr(l, "bid_qty", Fraction(0)), getattr(l, "ask_qty", Fraction(0)))
+                if bb is not None and ba is not None:
+                    if mid not in leg_ref_book:
+                        leg_ref_book[mid] = (bb, ba, getattr(l, "bid_qty", Fraction(0)), getattr(l, "ask_qty", Fraction(0)))
+                    leg_books_timed.setdefault(mid, []).append((obs_ts, float(bb), float(ba)))
         if sym and s_legs:
             combo_to_signed_legs[sym] = s_legs
 
-    prints: list[tuple[str, float, float]] = [
-        (tr.combo_symbol, float(tr.price), float(tr.qty_decimal))
+    def _is_requester_sell(agg_side: str) -> bool:
+        s = (agg_side or "").upper()
+        return ("SELL" in s) and ("BUY" not in s)
+
+    # Preserve exact (combo_symbol, price, qty, executed_at_ms, aggressor_side)
+    prints: list[tuple[str, float, float, int, str]] = [
+        (
+            str(tr.combo_symbol),
+            float(tr.price),
+            float(tr.qty_decimal),
+            int(getattr(tr, "executed_at_ms", 0) or 0),
+            str(getattr(tr, "aggressor_side", "") or ""),
+        )
         for tr in snapshot_rfq_trades
         if getattr(tr, "combo_symbol", "") and getattr(tr, "qty_decimal", 0) > 0
     ]
@@ -3009,30 +3219,45 @@ def aggregate_public_rfq_cover_demand(
                 if sym not in combo_to_signed_legs and s_legs_db:
                     combo_to_signed_legs[sym] = s_legs_db
 
-            for mid, b, a, bq, aq in conn.execute(
-                "SELECT market_id, bid, ask, bid_qty, ask_qty FROM markets WHERE venue='pmus' AND bid IS NOT NULL AND ask IS NOT NULL ORDER BY rowid DESC LIMIT 8000"
+            for mid, b, a, bq, aq, cap_ts in conn.execute(
+                """
+                SELECT m.market_id, m.bid, m.ask, m.bid_qty, m.ask_qty, s.captured_at_ms
+                FROM markets m
+                JOIN snapshots s ON m.snapshot_id = s.snapshot_id
+                WHERE m.venue='pmus' AND m.bid IS NOT NULL AND m.ask IS NOT NULL
+                ORDER BY s.captured_at_ms DESC LIMIT 12000
+                """
             ):
-                if mid not in leg_ref_book and 0.0 < float(b) < float(a) < 1.0:
-                    leg_ref_book[str(mid)] = (
-                        Fraction(float(b)).limit_denominator(10_000),
-                        Fraction(float(a)).limit_denominator(10_000),
-                        Fraction(float(bq or 0)).limit_denominator(10_000),
-                        Fraction(float(aq or 0)).limit_denominator(10_000),
-                    )
+                if 0.0 < float(b) < float(a) < 1.0:
+                    mid_s = str(mid)
+                    if mid_s not in leg_ref_book:
+                        leg_ref_book[mid_s] = (
+                            Fraction(float(b)).limit_denominator(10_000),
+                            Fraction(float(a)).limit_denominator(10_000),
+                            Fraction(float(bq or 0)).limit_denominator(10_000),
+                            Fraction(float(aq or 0)).limit_denominator(10_000),
+                        )
+                    if cap_ts:
+                        leg_books_timed.setdefault(mid_s, []).append((int(cap_ts), float(b), float(a)))
 
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
             if "rfq_trades" in tables:
-                for sym, px, qty in conn.execute("SELECT combo_symbol, price, qty_decimal FROM rfq_trades"):
+                for sym, px, qty, ex_ts, agg_s in conn.execute(
+                    "SELECT combo_symbol, price, qty_decimal, executed_at_ms, aggressor_side FROM rfq_trades"
+                ):
                     if sym and px and qty and qty > 0:
-                        prints.append((str(sym), float(px), float(qty)))
+                        prints.append((str(sym), float(px), float(qty), int(ex_ts or 0), str(agg_s or "")))
             conn.close()
         except Exception:
             pass
 
-    by_signed_leg: dict[tuple[str, str], list[tuple[float, float]]] = {}
-    for sym, px, qty in prints:
+    # Filter strictly to requester-BUY (or unspecified side when exchange omits aggressorSide); EXCLUDE requester-SELL!
+    by_signed_leg: dict[tuple[str, str], list[tuple[float, float, int]]] = {}
+    for sym, px, qty, ex_ts, agg_s in prints:
+        if _is_requester_sell(agg_s):
+            continue
         for mid, side in combo_to_signed_legs.get(sym, ()):
-            by_signed_leg.setdefault((mid, side), []).append((px, qty))
+            by_signed_leg.setdefault((mid, side), []).append((px, qty, ex_ts))
 
     if ingestor is not None and max_direct_hydrate > 0:
         ranked_mids = sorted(
@@ -3051,52 +3276,118 @@ def aggregate_public_rfq_cover_demand(
             try:
                 bk = ingestor.fetch_pmus_book(mid)
                 if bk is not None and bk.bids and bk.asks:
-                    leg_ref_book[mid] = (bk.bids[0].price, bk.asks[0].price, bk.bids[0].quantity, bk.asks[0].quantity)
+                    bb, ba = bk.bids[0].price, bk.asks[0].price
+                    leg_ref_book[mid] = (bb, ba, bk.bids[0].quantity, bk.asks[0].quantity)
+                    leg_books_timed.setdefault(mid, []).append((snap_ts, float(bb), float(ba)))
                     hydrated_n += 1
             except Exception:
                 continue
 
+    def _contemporaneous_book(mid: str, trade_ts_ms: int) -> tuple[float, float] | None:
+        if trade_ts_ms <= 0:
+            return None
+        hist = leg_books_timed.get(mid)
+        if not hist:
+            return None
+        best_dt: int | None = None
+        best_ba: tuple[float, float] | None = None
+        for ts_ms, b_f, a_f in hist:
+            dt = abs(ts_ms - trade_ts_ms)
+            if dt <= max_alignment_window_ms and (best_dt is None or dt < best_dt):
+                best_dt = dt
+                best_ba = (b_f, a_f)
+        return best_ba
+
     out: dict[str, PublicCoverDemandEvidence] = {}
     for (mid, side), rows in by_signed_leg.items():
-        tot_q = sum(q for _, q in rows)
+        tot_q = sum(q for _, q, _ in rows)
         if tot_q <= 0.0:
             continue
-        vwap = sum(p * q for p, q in rows) / tot_q
+        vwap = sum(p * q for p, q, _ in rows) / tot_q
         bk_tuple = leg_ref_book.get(mid)
         bb = bk_tuple[0] if bk_tuple else None
         ba = bk_tuple[1] if bk_tuple else None
         bq = bk_tuple[2] if bk_tuple else Fraction(0)
         aq = bk_tuple[3] if bk_tuple else Fraction(0)
 
-        emp_hit: float | None = None
-        if bb is not None and ba is not None:
-            cover_cost = float(bb) if side == "SIDE_BUY" else float(Fraction(1) - ba)
-            hits = 0
-            for px, _ in rows:
-                c_fee = float(
-                    PMUS_EMPIRICAL_FEES.maker_fee(
-                        Fraction(min(0.9999, max(0.0001, px))).limit_denominator(10_000),
-                        Fraction(1),
-                        is_combo=True,
-                    )
+        aligned_n = 0
+        aligned_hits = 0
+        for px, _, ex_ts in rows:
+            aligned_ba = _contemporaneous_book(mid, ex_ts)
+            if aligned_ba is None:
+                continue
+            aligned_n += 1
+            a_bid, a_ask = aligned_ba
+            cover_cost = a_bid if side == "SIDE_BUY" else (1.0 - a_ask)
+            c_fee = float(
+                PMUS_EMPIRICAL_FEES.maker_fee(
+                    Fraction(min(0.9999, max(0.0001, px))).limit_denominator(10_000),
+                    Fraction(1),
+                    is_combo=True,
                 )
-                if px > cover_cost + c_fee + 0.005:
-                    hits += 1
-            emp_hit = max(0.01, min(0.99, hits / float(len(rows))))
+            )
+            if px > cover_cost + c_fee + 0.005:
+                aligned_hits += 1
+
+        emp_hit = max(0.01, min(0.99, aligned_hits / float(aligned_n))) if aligned_n > 0 else None
 
         out[f"{mid}::{side}"] = PublicCoverDemandEvidence(
             market_id=mid,
             side=side,
             vwap_combo_price=round(vwap, 6),
-            observed_print_count=len(rows),
+            observed_print_count=aligned_n,  # Strictly timestamp- & side-aligned prints earn calibration!
             observed_total_qty=round(tot_q, 4),
             empirical_hit_rate=round(emp_hit, 6) if emp_hit is not None else None,
-            observed_rfq_count=rfq_freq_by_signed_leg.get((mid, side), 0),
+            observed_rfq_count=max(rfq_freq_by_signed_leg.get((mid, side), 0), len(rows)),
             best_bid=bb,
             best_ask=ba,
             bid_qty=bq,
             ask_qty=aq,
         )
+    return out
+
+
+def estimate_residual_continuation_bounds(
+    *,
+    snapshot_rfqs: Sequence[LiveRFQObservation],
+    snapshot_rfq_trades: Sequence[PublicRFQTradePrint] = (),
+    tape_db_path: Path | str | None = None,
+) -> dict[str, tuple[float, float]]:
+    """Derive evidenced continuation-value bounds `[V_lo, V_hi]` strictly from observed combo trade prints.
+
+    ZERO invented constants:
+    - Only combos with actual observed `/v1/rfqs/trades` prints on the exact `combo_symbol`
+      produce a narrowed empirical `[min_px, max_px]` range!
+    - Combos with zero trade prints are omitted so `price_covered_rfq_two_sided` applies the exact
+      model-free Fréchet interval `[max(0, frechet_lo), frechet_hi]` via `interval_dominant_residual_reservation`.
+    """
+    import sqlite3
+
+    prints_by_symbol: dict[str, list[float]] = {}
+    for tr in snapshot_rfq_trades:
+        if tr.combo_symbol and Fraction(0) < tr.price < Fraction(1):
+            prints_by_symbol.setdefault(tr.combo_symbol, []).append(float(tr.price))
+
+    if tape_db_path is not None and Path(tape_db_path).exists():
+        try:
+            conn = sqlite3.connect(str(tape_db_path))
+            tbl = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='rfq_trades'").fetchone()
+            if tbl is not None:
+                for sym, px in conn.execute("SELECT combo_symbol, price FROM rfq_trades WHERE price > 0 AND price < 1"):
+                    if sym:
+                        prints_by_symbol.setdefault(str(sym), []).append(float(px))
+            conn.close()
+        except Exception:
+            pass
+
+    out: dict[str, tuple[float, float]] = {}
+    for r in snapshot_rfqs:
+        pxs = prints_by_symbol.get(r.combo_symbol)
+        if pxs:
+            lo = max(0.0, min(pxs))
+            hi = min(1.0, max(pxs))
+            out[r.rfq_id] = (round(lo, 6), round(hi, 6))
+            out[r.combo_symbol] = (round(lo, 6), round(hi, 6))
     return out
 
 
@@ -3118,8 +3409,8 @@ def _cli_main() -> None:
     parser.add_argument("--state-out", type=Path, default=Path("data/universal_executor_state.json"))
     parser.add_argument("--checkpoint-path", type=Path, default=Path("data/universal_executor_checkpoint.json"))
     parser.add_argument("--equity-history", type=Path, default=Path("data/universal_equity_history.jsonl"))
-    parser.add_argument("--pmus-max-events", type=int, default=300)
-    parser.add_argument("--kalshi-max-events", type=int, default=150)
+    parser.add_argument("--pmus-max-events", type=int, default=0, help="0 = exhaustive 100% PMUS catalog sync")
+    parser.add_argument("--kalshi-max-events", type=int, default=0, help="0 = exhaustive 100% Kalshi catalog sync")
     args = parser.parse_args()
 
     mode = ExecutionMode.LIVE_ARMED if (args.mode == "live" and args.arm_token == LIVE_ARM_TOKEN) else ExecutionMode.PAPER_ONLY
@@ -3155,36 +3446,53 @@ def _cli_main() -> None:
             eng.reconcile_live_accounts_read_only()
             rfq_transitions = eng.poll_active_rfq_quotes(dry_run=dry_run)
 
+            recurring_hot_slugs = load_recurring_rfq_hot_slugs(args.tape_db, max_slugs=80)
+            owned_pmus_slugs = [l.instrument_id for l in eng.owned_inventory if l.venue is VenueKind.PMUS and not l.is_combo]
+            owned_kalshi_tickers = [l.instrument_id for l in eng.owned_inventory if l.venue is VenueKind.KALSHI]
+
             snap = ing.capture_snapshot(
-                pmus_max_events=args.pmus_max_events,
-                kalshi_max_events=args.kalshi_max_events,
-                max_pmus_pdfs=35,
-                enrich_pmus_l2_max=40,
-                rfq_limit=50,
-                rfq_enrich_max=40,
+                pmus_max_events=(None if args.pmus_max_events <= 0 else args.pmus_max_events),
+                kalshi_max_events=(None if args.kalshi_max_events <= 0 else args.kalshi_max_events),
+                max_pmus_pdfs=100,
+                enrich_pmus_l2_max=30,
+                rfq_limit=None,
+                rfq_enrich_max=1000,
+                hot_pmus_slugs=owned_pmus_slugs + recurring_hot_slugs,
+                hot_kalshi_tickers=owned_kalshi_tickers,
+                use_ws_l2=True,
+                enrich_kalshi_l2=True,
+                promote_rfq_constituents=True,
             )
-            tilt_updates = eng.update_fill_tilt_from_snapshot_markouts(snap.all_markets)
+            eng.register_known_combo_legs(snap.rfqs)
+            books_by_inst: dict[str, OrderBookLadder] = {
+                m.market_id: m.orderbook
+                for m in snap.all_markets
+                if m.orderbook is not None
+            }
+            mids_observed = eng.observe_snapshot_midpoints_diagnostic(snap.all_markets)
             pub_demand = aggregate_public_rfq_cover_demand(
                 snapshot_rfqs=snap.rfqs,
                 snapshot_rfq_trades=snap.rfq_trades,
                 tape_db_path=args.tape_db,
                 ingestor=ing,
+                snapshot_books_by_id=books_by_inst,
+                snapshot_captured_at_ms=snap.captured_at_ms,
                 max_direct_hydrate=15,
             )
             rfq_constituents = {
                 r.rfq_id: tuple(dict.fromkeys(l.market_id for l in r.legs if l.market_id))
                 for r in snap.rfqs
             }
-            books_by_inst: dict[str, OrderBookLadder] = {
-                m.market_id: m.orderbook
-                for m in snap.all_markets
-                if m.orderbook is not None
-            }
             tot_eq = max(1.0, float(eng.risk.total_current_equity))
             free_tot = sum(eng.free_bp_by_venue.values())
             util_ratio = max(0.0, min(1.0, 1.0 - free_tot / tot_eq))
             lambda_bp = round(0.05 * util_ratio, 6)
 
+            cont_bounds = estimate_residual_continuation_bounds(
+                snapshot_rfqs=snap.rfqs,
+                snapshot_rfq_trades=snap.rfq_trades,
+                tape_db_path=args.tape_db,
+            )
             summary = ctrl.run_cycle(
                 snap,
                 owned_inventory=eng.owned_inventory,
@@ -3194,6 +3502,7 @@ def _cli_main() -> None:
                 capital_shadow_price_lambda=lambda_bp,
                 empirical_fill_tilt_by_market=eng.fill_tilt_learners,
                 public_rfq_trade_cover_value_by_market=pub_demand,
+                continuation_bounds_by_rfq=cont_bounds,
             )
             receipts = eng.process_controller_cycle(
                 summary,
@@ -3201,14 +3510,17 @@ def _cli_main() -> None:
                 current_books_by_instrument=books_by_inst,
                 dry_run=dry_run,
             )
+            cov_dict = asdict(snap.coverage) if snap.coverage is not None else {}
             eng.last_cycle_telemetry = {
                 "snapshot_id": snap.snapshot_id,
                 "events_captured": len(snap.events),
                 "markets_captured": len(snap.all_markets),
+                "catalog_coverage": cov_dict,
                 "rfqs_observed": len(snap.rfqs),
                 "rfq_trades_observed": len(snap.rfq_trades),
                 "public_demand_legs_matched": len(pub_demand),
-                "fill_tilt_updates": tilt_updates,
+                "midpoints_observed_diagnostic": mids_observed,
+                "fill_tilt_learners_calibrated": sum(1 for lr in eng.fill_tilt_learners.values() if lr.sample_count > 0),
                 "capital_shadow_price_lambda": lambda_bp,
                 "subbasket_events_analyzed": summary.subbasket_events_analyzed,
                 "subbasket_arb_hits": summary.subbasket_arb_hits,
@@ -3226,8 +3538,12 @@ def _cli_main() -> None:
             else:
                 print(
                     f"[stage3 cycle={eng.cycle_index} mode={mode.value}] "
-                    f"evs={len(snap.events)} rfqs={len(snap.rfqs)} pub_legs={len(pub_demand)} "
-                    f"tilt_upd={tilt_updates} sub_hits={summary.subbasket_arb_hits} receipts={len(receipts)} "
+                    f"evs={len(snap.events)} mkts={len(snap.all_markets)} "
+                    f"complete=(pmus:{cov_dict.get('pmus_catalog_complete')},kalshi:{cov_dict.get('kalshi_catalog_complete')}) "
+                    f"cache={cov_dict.get('catalog_served_from_cache')} "
+                    f"l2=(ws:{cov_dict.get('pmus_ws_l2_hydrated_count',0)},k:{cov_dict.get('kalshi_batch_l2_hydrated_count',0)}) "
+                    f"rfqs={len(snap.rfqs)} pub_legs={len(pub_demand)} "
+                    f"mids={mids_observed} sub_hits={summary.subbasket_arb_hits} receipts={len(receipts)} "
                     f"drift=${eng.last_reconciliation.unattributed_cash_drift_usd if eng.last_reconciliation else 0.0:.4f}",
                     flush=True,
                 )

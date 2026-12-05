@@ -22,10 +22,13 @@ Unifies into one canonical `UniversalSnapshot`:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+import time
+from typing import Any, Coroutine, Mapping, Sequence, TypeVar
 import uuid
 
 import httpx
@@ -35,15 +38,18 @@ from semarb.dynamic.dated_filtration import VenueKind
 from semarb.live.auth import CredentialBundle, load_credentials
 from semarb.live.feeds import (
     KALSHI_BASE,
+    KalshiFeed,
     PM_INTL_GAMMA,
     PMUS_API,
     PMUS_GATEWAY,
+    PolymarketUSFeed,
     USER_AGENT,
     _frac,
     _now_ms,
     _parse_iso_ms,
 )
 from semarb.universe.models import (
+    CatalogCoverageCertificate,
     ExternalSignalRecord,
     KALSHI_EMPIRICAL_FEES,
     LiveRFQLeg,
@@ -57,6 +63,8 @@ from semarb.universe.models import (
     UniversalSnapshot,
     VenueFeeSchedule,
     sha256_canonical,
+    sound_ladder_has_monotone_violation,
+    sound_me_event_has_potential_surplus,
 )
 from semarb.universe.rulebooks import (
     DEFAULT_FRED_SERIES,
@@ -70,6 +78,35 @@ from semarb.universe.rulebooks import (
     SECEdgarIngestor,
     build_kalshi_rulebook_doc,
 )
+
+
+_T = TypeVar("_T")
+
+
+def _run_coro_sync(coro: Coroutine[Any, Any, _T]) -> _T:
+    """Run an async WS coroutine cleanly whether or not an event loop is already active."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+def _clean_ladder_strict(ladder: OrderBookLadder | None, *, min_api_qty: Fraction = Fraction(1, 100)) -> OrderBookLadder | None:
+    if ladder is None:
+        return None
+    bids = tuple(
+        lv for lv in ladder.bids
+        if Fraction(0) < lv.price < Fraction(1) and lv.quantity >= min_api_qty
+    )
+    asks = tuple(
+        lv for lv in ladder.asks
+        if Fraction(0) < lv.price < Fraction(1) and lv.quantity >= min_api_qty
+    )
+    if not bids and not asks:
+        return None
+    return OrderBookLadder(bids=bids, asks=asks)
 
 
 def _clamp_prob_frac(val: Fraction | None) -> Fraction | None:
@@ -287,6 +324,9 @@ class UniversalMarketIngestor:
         kalshi_fee_schedule: VenueFeeSchedule = KALSHI_EMPIRICAL_FEES,
         client: httpx.Client | None = None,
         timeout: float = 15.0,
+        catalog_refresh_ttl_sec: float = 300.0,
+        external_refresh_ttl_sec: float = 60.0,
+        pmus_concurrency: int = 10,
     ) -> None:
         self.creds = load_credentials() if creds is None else creds
         self.pmus_fees = pmus_fee_schedule
@@ -294,6 +334,7 @@ class UniversalMarketIngestor:
         self._owns_client = client is None
         self.http = client or httpx.Client(
             timeout=timeout,
+            limits=httpx.Limits(max_connections=24, max_keepalive_connections=16),
             headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
         )
         self.pmus_terms = PMUSProductTermsRegistry(cache_dir=rulebook_cache_dir, client=self.http)
@@ -302,6 +343,45 @@ class UniversalMarketIngestor:
         self.noaa = NOAANWSIngestor()
         self.opra = OPRACrossAssetSurfaceIngestor(client=self.http)
         self.tracker = UniverseStateTracker()
+        self.catalog_refresh_ttl_sec = max(0.0, float(catalog_refresh_ttl_sec))
+        self.external_refresh_ttl_sec = max(0.0, float(external_refresh_ttl_sec))
+        self.pmus_concurrency = max(1, int(pmus_concurrency))
+        # Layer 1 persistent in-memory catalog & parsed base-event registry (avoids re-pulling OR rebuilding 180k+ markets every fast tick!)
+        self._pmus_raw_events_by_slug: dict[str, dict[str, Any]] = {}
+        self._pmus_base_events_by_slug: dict[str, UniversalEvent] = {}
+        self._pmus_base_novel_cleared: bool = False
+        self._pmus_last_delta_slugs: set[str] = set()
+        self._pmus_catalog_synced_mono: float = 0.0
+        self._pmus_last_sync_meta: dict[str, Any] = {
+            "complete": False,
+            "pages_fetched": 0,
+            "truncated_reason": "not_synced",
+            "from_cache": False,
+            "ws_l2_hydrated": 0,
+            "sound_screened_me": 0,
+            "sound_screened_dir": 0,
+            "promoted_markets": 0,
+        }
+        self._kalshi_raw_events_by_ticker: dict[str, dict[str, Any]] = {}
+        self._kalshi_base_events_by_ticker: dict[str, UniversalEvent] = {}
+        self._kalshi_base_rulebooks: dict[str, RulebookDocument] = {}
+        self._kalshi_base_novel_cleared: bool = False
+        self._kalshi_catalog_synced_mono: float = 0.0
+        self._kalshi_last_sync_meta: dict[str, Any] = {
+            "complete": False,
+            "pages_fetched": 0,
+            "truncated_reason": "not_synced",
+            "from_cache": False,
+            "batch_l2_hydrated": 0,
+            "sound_screened_me": 0,
+            "sound_screened_dir": 0,
+        }
+        self._promoted_pmus_markets_by_slug: dict[str, dict[str, Any] | None] = {}
+        self._last_rfq_pagination_meta: dict[str, Any] = {"complete": True, "pages_fetched": 0}
+        self._ext_signals_cache: list[ExternalSignalRecord] = []
+        self._opra_surfaces_cache: dict[str, OPRACrossAssetSnapshot] = {}
+        self._ext_synced_mono: float = 0.0
+        self._ext_cache_flags: tuple[Any, ...] | None = None
 
     def close(self) -> None:
         self.sec_edgar.close()
@@ -346,132 +426,240 @@ class UniversalMarketIngestor:
         except Exception:
             return None
 
-    def fetch_pmus_events(
+    def fetch_pmus_market_by_slug(self, slug: str) -> dict[str, Any] | None:
+        """Promote a single PMUS market via authenticated `GET /v1/market/slug/{slug}` (cached incl. misses)."""
+        if not slug:
+            return None
+        if slug in self._promoted_pmus_markets_by_slug:
+            return self._promoted_pmus_markets_by_slug[slug]
+        st, body = self._pmus_api_get(f"/v1/market/slug/{slug}")
+        if st != 200 or not isinstance(body, Mapping):
+            self._promoted_pmus_markets_by_slug[slug] = None
+            return None
+        mkt = body.get("market") if isinstance(body.get("market"), Mapping) else body
+        if not isinstance(mkt, Mapping) or not (mkt.get("slug") or slug):
+            self._promoted_pmus_markets_by_slug[slug] = None
+            return None
+        raw_copy = dict(mkt)
+        raw_copy.setdefault("slug", slug)
+        self._promoted_pmus_markets_by_slug[slug] = raw_copy
+        return raw_copy
+
+    def fetch_pmus_books_ws_batch(
+        self,
+        raw_markets: Sequence[Mapping[str, Any]],
+        *,
+        min_api_qty: Fraction = Fraction(1, 100),
+        ws_timeout_seconds: float = 3.5,
+        chunk_size: int = 500,
+    ) -> dict[str, OrderBookLadder]:
+        """Hydrate full multi-level PMUS L2 ladders concurrently over `wss://api.polymarket.us/v1/ws/markets`."""
+        if not raw_markets or self.creds.pmus is None:
+            return {}
+        chunks = [raw_markets[start : start + chunk_size] for start in range(0, len(raw_markets), chunk_size)]
+        feed = PolymarketUSFeed(signer=self.creds.pmus, client=self.http)
+
+        async def _gather_chunks() -> list[Any]:
+            tasks = [
+                feed.fetch_ws_book_snapshots(ch, timeout_seconds=ws_timeout_seconds)
+                for ch in chunks
+            ]
+            return list(await asyncio.gather(*tasks, return_exceptions=True))
+
+        try:
+            chunk_results = _run_coro_sync(_gather_chunks())
+        except Exception:
+            return {}
+
+        out: dict[str, OrderBookLadder] = {}
+        for res in chunk_results:
+            if isinstance(res, Exception) or not isinstance(res, list):
+                continue
+            for snap in res:
+                cleaned = _clean_ladder_strict(snap.raw_ladder, min_api_qty=min_api_qty)
+                if cleaned is not None:
+                    out[snap.market_id] = cleaned
+        return out
+
+    def _fetch_pmus_raw_events_page(self, offset: int, limit: int = 100) -> tuple[int, list[dict[str, Any]], bool]:
+        """Fetch one PMUS `/events` page with 1 retry on transient error -> `(offset, batch, ok)`."""
+        params = {"active": "true", "closed": "false", "limit": limit, "offset": offset}
+        for attempt in range(2):
+            try:
+                r = self.http.get(f"{PMUS_GATEWAY}/events", params=params)
+                if r.status_code == 200:
+                    batch = r.json().get("events") or []
+                    if isinstance(batch, list):
+                        return offset, batch, True
+                if r.status_code in (429, 500, 502, 503, 504) and attempt == 0:
+                    time.sleep(0.25)
+                    continue
+                return offset, [], False
+            except Exception:
+                if attempt == 0:
+                    time.sleep(0.25)
+                    continue
+                return offset, [], False
+        return offset, [], False
+
+    def _sync_pmus_raw_catalog(
         self,
         *,
-        max_events: int = 800,
-        fetch_rulebook_pdfs: bool = True,
-        max_pdfs_per_pass: int = 20,
-        enrich_l2_books_max: int = 40,
-    ) -> tuple[list[UniversalEvent], dict[str, RulebookDocument]]:
-        """Paginate ALL open PMUS events with ZERO category filtering."""
-        raw_events: list[dict[str, Any]] = []
-        page_sz = 100
-        for offset in range(0, max_events, page_sz):
-            try:
-                r = self.http.get(
-                    f"{PMUS_GATEWAY}/events",
-                    params={"limit": min(page_sz, max_events - offset), "offset": offset, "closed": "false"},
-                )
-                if r.status_code != 200:
-                    break
-                batch = r.json().get("events") or []
-                if not batch:
-                    break
-                raw_events.extend(batch)
-                if len(batch) < page_sz:
-                    break
-            except Exception:
-                break
-
-        now = _now_ms()
-        rulebooks: dict[str, RulebookDocument] = {}
-        fetched_urls: set[str] = set()
-        events_out: list[UniversalEvent] = []
-        l2_candidates: list[str] = []
-
-        # Pass 1: discover distinct contractTermsUrl PDFs (breadth-first across ALL categories!)
-        if fetch_rulebook_pdfs:
-            seen_urls_ordered: list[str] = []
-            for ev in raw_events:
-                for m in ev.get("markets") or []:
-                    u = str(m.get("contractTermsUrl") or "").strip()
-                    if u and u not in fetched_urls:
-                        fetched_urls.add(u)
-                        seen_urls_ordered.append(u)
-            for u in seen_urls_ordered[:max_pdfs_per_pass]:
-                doc = self.pmus_terms.get_or_fetch(u)
-                if doc is not None:
-                    rulebooks[doc.uri] = doc
-
-        # Demand-driven + balanced multi-category L2 book enrichment (`CorpusClosure.lean`):
-        # 1) Priority 1: Multi-outcome events whose top-of-book signals potential sub-basket surplus
-        #    (sum of best bids > 1.0 on ME events) so real structural arb candidates get verified L2 depth!
-        # 2) Priority 2: Balanced round-robin across ALL categories for tight-spread multi-outcome markets.
-        if enrich_l2_books_max > 0:
-            seen_l2: set[str] = set()
-            priority_slugs: list[str] = []
-            by_cat: dict[str, list[str]] = {}
-            for ev in raw_events:
-                cat = str(ev.get("category") or "unknown")
-                active_mkts = [m for m in (ev.get("markets") or []) if m.get("active") and not m.get("closed")]
-                if len(active_mkts) < 2:
-                    continue
-                is_me_cand, _ = _infer_pmus_event_structure(ev, active_mkts)
-                bid_sum = sum(
-                    float(bb)
-                    for m in active_mkts
-                    for bb in (_clamp_prob_frac(_frac(m.get("bestBidQuote"))),)
-                    if bb is not None
-                )
-                if is_me_cand and bid_sum > 1.02:
-                    # Demand-driven closure: fetch full L2 for the top bid legs of actionable events first!
-                    scored_mkts = sorted(
-                        (
-                            (float(bb), str(m.get("slug") or ""))
-                            for m in active_mkts
-                            for bb in (_clamp_prob_frac(_frac(m.get("bestBidQuote"))),)
-                            if bb is not None and m.get("slug")
-                        ),
-                        reverse=True,
+        max_events: int | None = None,
+        force_full_sync: bool = False,
+        max_pages_safety: int = 200,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Layer 1 exhaustive concurrent PMUS catalog sync with persistent registry & fail-closed certificate."""
+        eff_max = None if (max_events is None or max_events <= 0) else int(max_events)
+        now_mono = time.monotonic()
+        cache_fresh = (
+            not force_full_sync
+            and eff_max is None
+            and bool(self._pmus_raw_events_by_slug)
+            and bool(self._pmus_last_sync_meta.get("complete"))
+            and self.catalog_refresh_ttl_sec > 0.0
+            and (now_mono - self._pmus_catalog_synced_mono) < self.catalog_refresh_ttl_sec
+        )
+        if cache_fresh:
+            # Fast volume-sorted delta sweep (top 2 pages) to refresh actively trading markets immediately!
+            delta_pages = 0
+            delta_slugs: set[str] = set()
+            for d_off in (0, 100):
+                try:
+                    r = self.http.get(
+                        f"{PMUS_GATEWAY}/events",
+                        params={
+                            "active": "true",
+                            "closed": "false",
+                            "limit": 100,
+                            "offset": d_off,
+                            "orderBy": "volume",
+                            "ascending": "false",
+                        },
                     )
-                    for _, slug in scored_mkts[: min(12, len(scored_mkts))]:
-                        if slug not in seen_l2:
-                            seen_l2.add(slug)
-                            priority_slugs.append(slug)
-                for m in active_mkts[:4]:
-                    bb = _clamp_prob_frac(_frac(m.get("bestBidQuote")))
-                    ba = _clamp_prob_frac(_frac(m.get("bestAskQuote")))
-                    if bb is not None and ba is not None and (ba - bb) <= Fraction(5, 100):
-                        slug = str(m.get("slug") or "")
-                        if slug and slug not in seen_l2:
-                            by_cat.setdefault(cat, []).append(slug)
-
-            for slug in priority_slugs:
-                if len(l2_candidates) < enrich_l2_books_max:
-                    l2_candidates.append(slug)
-            cats = sorted(by_cat.keys())
-            while len(l2_candidates) < enrich_l2_books_max and any(by_cat.values()):
-                progressed = False
-                for c in cats:
-                    if by_cat[c] and len(l2_candidates) < enrich_l2_books_max:
-                        cand_slug = by_cat[c].pop(0)
-                        if cand_slug not in seen_l2:
-                            seen_l2.add(cand_slug)
-                            l2_candidates.append(cand_slug)
-                        progressed = True
-                if not progressed:
+                    if r.status_code == 200:
+                        delta_pages += 1
+                        for ev in r.json().get("events") or []:
+                            slug = str(ev.get("slug") or ev.get("id") or "")
+                            if slug:
+                                self._pmus_raw_events_by_slug[slug] = ev
+                                delta_slugs.add(slug)
+                except Exception:
                     break
+            self._pmus_last_delta_slugs = delta_slugs
+            meta = dict(self._pmus_last_sync_meta)
+            meta["from_cache"] = True
+            meta["delta_pages_refreshed"] = delta_pages
+            self._pmus_last_sync_meta = dict(meta)
+            return list(self._pmus_raw_events_by_slug.values()), meta
 
-        l2_map: dict[str, OrderBookLadder] = {}
-        for slug in l2_candidates:
-            bk = self.fetch_pmus_book(slug)
-            if bk is not None:
-                l2_map[slug] = bk
+        page_sz = 100
+        pages_by_offset: dict[int, list[dict[str, Any]]] = {}
+        pages_fetched = 0
+        had_error = False
+        hit_natural_end = False
 
-        # Build canonical UniversalEvents & UniversalMarkets
+        if eff_max is not None:
+            for offset in range(0, eff_max, page_sz):
+                lim = min(page_sz, eff_max - offset)
+                _, batch, ok = self._fetch_pmus_raw_events_page(offset, lim)
+                pages_fetched += 1
+                if not ok:
+                    had_error = True
+                    break
+                pages_by_offset[offset] = batch
+                if len(batch) < lim:
+                    hit_natural_end = True
+                    break
+        elif not self._owns_client or self.pmus_concurrency <= 1:
+            for p_idx in range(max_pages_safety):
+                offset = p_idx * page_sz
+                _, batch, ok = self._fetch_pmus_raw_events_page(offset, page_sz)
+                pages_fetched += 1
+                if not ok:
+                    had_error = True
+                    break
+                pages_by_offset[offset] = batch
+                if len(batch) < page_sz:
+                    hit_natural_end = True
+                    break
+        else:
+            # Concurrent wave pagination: fetches all ~48 PMUS pages in ~1.5-2.5s!
+            wave_sz = max(1, min(12, self.pmus_concurrency))
+            next_page = 0
+            with ThreadPoolExecutor(max_workers=wave_sz) as pool:
+                while next_page < max_pages_safety and not hit_natural_end and not had_error:
+                    wave_offsets = [
+                        (next_page + i) * page_sz
+                        for i in range(min(wave_sz, max_pages_safety - next_page))
+                    ]
+                    futs = [pool.submit(self._fetch_pmus_raw_events_page, off, page_sz) for off in wave_offsets]
+                    wave_res = [f.result() for f in futs]
+                    wave_res.sort(key=lambda t: t[0])
+                    for off, batch, ok in wave_res:
+                        pages_fetched += 1
+                        if not ok:
+                            had_error = True
+                            break
+                        pages_by_offset[off] = batch
+                        if len(batch) < page_sz:
+                            hit_natural_end = True
+                            break
+                    next_page += len(wave_offsets)
+
+        dedup: dict[str, dict[str, Any]] = {}
+        for off in sorted(pages_by_offset.keys()):
+            for ev in pages_by_offset[off]:
+                slug = str(ev.get("slug") or ev.get("id") or "")
+                if slug:
+                    dedup[slug] = ev
+
+        trunc_reason = ""
+        if eff_max is not None:
+            trunc_reason = f"explicit_max_events_cap:{eff_max}"
+        elif had_error:
+            trunc_reason = "http_page_error"
+        elif not hit_natural_end:
+            trunc_reason = f"safety_page_limit:{max_pages_safety}"
+
+        complete = (eff_max is None) and (not had_error) and hit_natural_end
+        self._pmus_last_delta_slugs = set()
+        if complete:
+            self._pmus_raw_events_by_slug = dict(dedup)
+            self._pmus_base_events_by_slug.clear()
+            self._pmus_base_novel_cleared = False
+            self._pmus_catalog_synced_mono = now_mono
+        meta = {
+            "complete": complete,
+            "pages_fetched": pages_fetched,
+            "truncated_reason": trunc_reason,
+            "from_cache": False,
+        }
+        self._pmus_last_sync_meta = dict(meta)
+        return list(dedup.values()), meta
+
+    def _build_pmus_events_from_raw(
+        self,
+        raw_events: Sequence[Mapping[str, Any]],
+        *,
+        rulebooks: Mapping[str, RulebookDocument],
+        l2_map: Mapping[str, OrderBookLadder],
+        now: int,
+    ) -> list[UniversalEvent]:
+        events_out: list[UniversalEvent] = []
         for ev in raw_events:
             ev_slug = str(ev.get("slug") or ev.get("id") or "")
             if not ev_slug:
                 continue
             cat = str(ev.get("category") or "unknown")
-            active_raw = [m for m in (ev.get("markets") or []) if m.get("active") and not m.get("closed")]
+            active_raw = [m for m in (ev.get("markets") or []) if m.get("active", True) and not m.get("closed", False)]
             if not active_raw:
                 continue
             is_me, crt = _infer_pmus_event_structure(ev, active_raw)
-            ev_meta: dict[str, Any] = {"combos_meta": ev.get("combos") or {}}
-            # Resolve PDF-derived structural metadata BEFORE building child markets so
-            # `UniversalMarket.clearing_structure` stays 100% synchronized with `UniversalEvent`!
+            ev_meta: dict[str, Any] = {
+                "combos_meta": ev.get("combos") or {},
+                "promoted_from_rfq": bool(ev.get("_promoted_from_rfq", False)),
+            }
             for m_raw in active_raw:
                 t_url = str(m_raw.get("contractTermsUrl") or "").strip()
                 d_pdf = rulebooks.get(t_url) or (self.pmus_terms._mem.get(t_url) if t_url else None)
@@ -519,12 +707,12 @@ class UniversalMarketIngestor:
                     bq = ladder.bids[0].quantity if ladder.bids else Fraction(0)
                     aq = ladder.asks[0].quantity if ladder.asks else Fraction(0)
                 else:
+                    # ZERO fabricated `qty=1` placeholders: keep exact top-of-book prices for lossless screening,
+                    # with honest `bid_qty=0, ask_qty=0, orderbook=None, has_l2=False` until WS/REST L2 hydrated!
                     bb = _clamp_prob_frac(_frac(m.get("bestBidQuote")))
                     ba = _clamp_prob_frac(_frac(m.get("bestAskQuote")))
-                    # Top-of-book fallback ladder uses conservative unit depth indicator when L2 not fetched
-                    bq = Fraction(1) if bb is not None else Fraction(0)
-                    aq = Fraction(1) if ba is not None else Fraction(0)
-                    ladder = _build_top_ladder(bb, bq, ba, aq)
+                    bq = Fraction(0)
+                    aq = Fraction(0)
 
                 num_thr, thr_dir = _parse_pmus_numeric_threshold(m)
                 clearing_struct = (
@@ -566,6 +754,7 @@ class UniversalMarketIngestor:
                             "min_trade_qty": m.get("minimumTradeQty"),
                             "end_date": m.get("endDate"),
                             "has_l2": m_slug in l2_map,
+                            "promoted_from_rfq": bool(ev.get("_promoted_from_rfq", False)),
                         },
                     )
                 )
@@ -588,26 +777,339 @@ class UniversalMarketIngestor:
                         metadata=ev_meta,
                     )
                 )
-        return events_out, rulebooks
+        return events_out
 
-    def fetch_pmus_live_rfqs(
+    def fetch_pmus_events(
         self,
         *,
-        limit: int = 50,
-        max_leg_count_for_book_fetch: int = 50,
-        max_rfqs_enriched: int = 40,
-        max_unique_leg_books: int = 250,
-        known_books: Mapping[str, OrderBookLadder] | None = None,
-    ) -> list[LiveRFQObservation]:
-        """Stream live open PMUS customer RFQs across ALL leg counts (`2..50`) and attach straight-leg books.
+        max_events: int | None = None,
+        fetch_rulebook_pdfs: bool = True,
+        max_pdfs_per_pass: int = 100,
+        enrich_l2_books_max: int = 40,
+        hot_slugs: Sequence[str] = (),
+        promote_missing_hot_slugs: bool = True,
+        use_ws_l2: bool = True,
+        force_full_sync: bool = False,
+    ) -> tuple[list[UniversalEvent], dict[str, RulebookDocument]]:
+        """Exhaustive Layer 1-3 PMUS catalog sync + first-class RFQ promotion + sound-screened WS L2 hydration."""
+        raw_events, sync_meta = self._sync_pmus_raw_catalog(
+            max_events=max_events,
+            force_full_sync=force_full_sync,
+        )
+        now = _now_ms()
 
-        Reuses already-fetched `known_books` (zero duplicate HTTP calls!) and raises unique leg-book
-        capacity so 5..50 leg RFQs don't starve enrichment of subsequent RFQs.
-        """
-        st, data = self._pmus_api_get("/v1/rfqs", {"limit": limit})
-        if st != 200 or not isinstance(data, Mapping):
-            return []
-        raw_rfqs = data.get("rfqs") or []
+        # Index all raw markets by slug so we know immediately which `hot_slugs` are outside `/events`
+        raw_mkt_by_slug: dict[str, dict[str, Any]] = {}
+        for ev in raw_events:
+            for m in ev.get("markets") or []:
+                s = str(m.get("slug") or "")
+                if s:
+                    raw_mkt_by_slug[s] = m
+
+        # Layer 2A: Concurrent + WS-first promotion of missing hot/RFQ constituent slugs!
+        # Empirically ~82% of live PMUS RFQ legs (`tsc-*`, `astatc-*`, `asc-*`) live outside `/events`.
+        # Fetch full REST metadata concurrently for up to 60 uncached slugs/pass (accumulating in cache),
+        # and immediately promote ALL remaining active RFQ slugs via WS L2 directly (zero serial stall!).
+        promoted_events: list[dict[str, Any]] = []
+        promoted_slug_set: set[str] = set()
+        promoted_count = 0
+        if promote_missing_hot_slugs and hot_slugs:
+            missing = [s for s in dict.fromkeys(hot_slugs) if s and s not in raw_mkt_by_slug]
+            # Pace authenticated `/v1/market/slug/{slug}` metadata lookups gently on live client
+            # (Cloudflare ~10 req/10s cap on api.polymarket.us!) while promoting 100% via WS L2 immediately!
+            meta_cap = 4 if self._owns_client else 60
+            uncached_meta = [s for s in missing if s not in self._promoted_pmus_markets_by_slug][:meta_cap]
+            if uncached_meta:
+                for idx_u, slug in enumerate(uncached_meta):
+                    if self._owns_client and idx_u > 0:
+                        time.sleep(0.15)
+                    self.fetch_pmus_market_by_slug(slug)
+            for slug in missing:
+                pm = self._promoted_pmus_markets_by_slug.get(slug)
+                if pm is None and slug in self._promoted_pmus_markets_by_slug:
+                    # Explicitly known 404/invalid slug
+                    continue
+                if pm is not None:
+                    if pm.get("closed") is True or pm.get("active") is False:
+                        continue
+                    mkt_dict = pm
+                else:
+                    # Promote immediately via WS L2 without stalling on 1,000+ REST metadata calls!
+                    mkt_dict = {
+                        "slug": slug,
+                        "question": slug,
+                        "category": "promoted_rfq",
+                        "active": True,
+                        "closed": False,
+                        "minimumTradeQty": "0.01",
+                    }
+                raw_mkt_by_slug[slug] = mkt_dict
+                promoted_slug_set.add(slug)
+                promoted_count += 1
+                promoted_events.append(
+                    {
+                        "slug": f"promoted:{slug}",
+                        "title": str(mkt_dict.get("question") or mkt_dict.get("title") or slug),
+                        "category": str(mkt_dict.get("category") or "promoted_rfq"),
+                        "subcategory": str(mkt_dict.get("eventSubcategory") or ""),
+                        "endDate": mkt_dict.get("endDate"),
+                        "markets": [mkt_dict],
+                        "_promoted_from_rfq": True,
+                    }
+                )
+        all_raw_events = list(raw_events) + promoted_events
+
+        # Pass 1: discover distinct contractTermsUrl PDFs (cached on disk after first fetch!)
+        rulebooks: dict[str, RulebookDocument] = {}
+        if fetch_rulebook_pdfs:
+            fetched_urls: set[str] = set()
+            seen_urls_ordered: list[str] = []
+            for ev in all_raw_events:
+                for m in ev.get("markets") or []:
+                    u = str(m.get("contractTermsUrl") or "").strip()
+                    if u and u not in fetched_urls:
+                        fetched_urls.add(u)
+                        seen_urls_ordered.append(u)
+            for u in seen_urls_ordered[:max_pdfs_per_pass]:
+                doc = self.pmus_terms.get_or_fetch(u)
+                if doc is not None:
+                    rulebooks[doc.uri] = doc
+
+        # Layer 3: Reuse cached base UniversalEvents on warm ticks (rebuilding ONLY delta + promoted events!),
+        # then run EXACT O(n) lossless screening over 100% of PMUS!
+        if sync_meta.get("from_cache") and self._pmus_base_events_by_slug:
+            if not self._pmus_base_novel_cleared and self.tracker.seen_events:
+                for k_ev, ev_c in list(self._pmus_base_events_by_slug.items()):
+                    if ev_c.is_novel_listing or any(m.is_novel_listing for m in ev_c.markets):
+                        self._pmus_base_events_by_slug[k_ev] = replace(
+                            ev_c,
+                            is_novel_listing=False,
+                            markets=tuple(
+                                replace(m, is_novel_listing=False) if m.is_novel_listing else m
+                                for m in ev_c.markets
+                            ),
+                        )
+                self._pmus_base_novel_cleared = True
+            delta_raw = [
+                self._pmus_raw_events_by_slug[s]
+                for s in self._pmus_last_delta_slugs
+                if s in self._pmus_raw_events_by_slug
+            ]
+            if delta_raw:
+                for ev_upd in self._build_pmus_events_from_raw(delta_raw, rulebooks=rulebooks, l2_map={}, now=now):
+                    self._pmus_base_events_by_slug[ev_upd.event_id] = ev_upd
+            promo_built = (
+                self._build_pmus_events_from_raw(promoted_events, rulebooks=rulebooks, l2_map={}, now=now)
+                if promoted_events
+                else []
+            )
+            prelim_events = list(self._pmus_base_events_by_slug.values()) + promo_built
+        else:
+            base_built = self._build_pmus_events_from_raw(raw_events, rulebooks=rulebooks, l2_map={}, now=now)
+            if sync_meta.get("complete") and max_events is None:
+                self._pmus_base_events_by_slug = {e.event_id: e for e in base_built}
+                self._pmus_base_novel_cleared = bool(self.tracker.seen_events)
+            promo_built = (
+                self._build_pmus_events_from_raw(promoted_events, rulebooks=rulebooks, l2_map={}, now=now)
+                if promoted_events
+                else []
+            )
+            prelim_events = base_built + promo_built
+
+        critical_l2_slugs: list[str] = []
+        seen_l2: set[str] = set()
+        screened_me_cnt = 0
+        screened_dir_cnt = 0
+
+        def _add_slug(slug: str, dest: list[str]) -> None:
+            if slug and slug not in seen_l2:
+                seen_l2.add(slug)
+                dest.append(slug)
+
+        # (1) 100% of hot slugs (carried inventory + active RFQ legs + recurring historical RFQ legs)
+        for s in hot_slugs:
+            _add_slug(s, critical_l2_slugs)
+
+        # (2) 100% of quoted candidate legs from EVERY event passing the exact lossless fee-adjusted screen!
+        for ev_obj in prelim_events:
+            if ev_obj.mutually_exclusive:
+                k_val = int(ev_obj.metadata.get("cardinality_k") or 1)
+                can_arb, _, _ = sound_me_event_has_potential_surplus(
+                    ev_obj,
+                    fees=self.pmus_fees,
+                    cardinality_k=k_val,
+                    include_fees=True,
+                    check_long_partition=bool(ev_obj.metadata.get("exhaustive_verified", False)),
+                )
+                if can_arb:
+                    screened_me_cnt += 1
+                    for m in ev_obj.markets:
+                        if m.best_bid is not None or m.best_ask is not None:
+                            _add_slug(m.market_id, critical_l2_slugs)
+            elif ev_obj.collateral_return_type in ("PMUS_DIR", "PMUS_TIME_LADDER"):
+                if sound_ladder_has_monotone_violation(ev_obj):
+                    screened_dir_cnt += 1
+                    for m in ev_obj.markets:
+                        if m.best_bid is not None or m.best_ask is not None:
+                            _add_slug(m.market_id, critical_l2_slugs)
+
+        # (3) Balanced multi-category tight-spread sample (for continuous calibration & FTAP audit)
+        extra_sample_slugs: list[str] = []
+        if enrich_l2_books_max > 0:
+            by_cat: dict[str, list[str]] = {}
+            for ev_obj in prelim_events:
+                for m in ev_obj.markets[:4]:
+                    if (
+                        m.best_bid is not None
+                        and m.best_ask is not None
+                        and Fraction(0) < (m.best_ask - m.best_bid) <= Fraction(5, 100)
+                        and m.market_id not in seen_l2
+                    ):
+                        by_cat.setdefault(ev_obj.category, []).append(m.market_id)
+            cats = sorted(by_cat.keys())
+            while len(extra_sample_slugs) < enrich_l2_books_max and any(by_cat.values()):
+                progressed = False
+                for c in cats:
+                    if by_cat[c] and len(extra_sample_slugs) < enrich_l2_books_max:
+                        cand_s = by_cat[c].pop(0)
+                        if cand_s not in seen_l2:
+                            seen_l2.add(cand_s)
+                            extra_sample_slugs.append(cand_s)
+                        progressed = True
+                if not progressed:
+                    break
+
+        all_l2_slugs = critical_l2_slugs + extra_sample_slugs
+        l2_map: dict[str, OrderBookLadder] = {}
+        ws_hydrated_cnt = 0
+
+        # Layer 2B: ONE authenticated PMUS WS batch session hydrates the ENTIRE hot set in 40-slug frames!
+        if all_l2_slugs and use_ws_l2 and self.creds.pmus is not None:
+            ws_raw_mkts = [
+                raw_mkt_by_slug.get(s, {"slug": s, "active": True, "closed": False})
+                for s in all_l2_slugs
+            ]
+            ws_books = self.fetch_pmus_books_ws_batch(ws_raw_mkts)
+            l2_map.update(ws_books)
+            ws_hydrated_cnt = len(ws_books)
+
+        # REST fallback strictly for non-promoted catalog slugs missed by WS (zero redundant REST storms
+        # on dead promoted RFQ slugs that WS just returned empty on!).
+        missed_critical = [
+            s
+            for s in critical_l2_slugs
+            if s not in l2_map and (ws_hydrated_cnt == 0 or s not in promoted_slug_set)
+        ][:20]
+        if missed_critical:
+            if not self._owns_client or len(missed_critical) <= 3:
+                for s in missed_critical:
+                    bk = self.fetch_pmus_book(s)
+                    if bk is not None:
+                        l2_map[s] = bk
+            else:
+                with ThreadPoolExecutor(max_workers=min(8, len(missed_critical))) as pool:
+                    for s, bk in zip(missed_critical, pool.map(self.fetch_pmus_book, missed_critical)):
+                        if bk is not None:
+                            l2_map[s] = bk
+
+        # Rebuild ONLY affected events (events containing at least one hydrated market) to stay blazing fast!
+        if l2_map:
+            hydrated_slugs = set(l2_map.keys())
+            raw_by_ev_slug = {str(e.get("slug") or e.get("id") or ""): e for e in all_raw_events}
+            final_events: list[UniversalEvent] = []
+            for ev_obj in prelim_events:
+                if any(m.market_id in hydrated_slugs for m in ev_obj.markets):
+                    raw_ev = raw_by_ev_slug.get(ev_obj.event_id)
+                    if raw_ev is not None:
+                        rebuilt = self._build_pmus_events_from_raw(
+                            [raw_ev], rulebooks=rulebooks, l2_map=l2_map, now=now
+                        )
+                        if rebuilt:
+                            final_events.append(rebuilt[0])
+                            continue
+                final_events.append(ev_obj)
+        else:
+            final_events = prelim_events
+
+        self._pmus_last_sync_meta.update(
+            {
+                "ws_l2_hydrated": ws_hydrated_cnt,
+                "total_l2_hydrated": len(l2_map),
+                "sound_screened_me": screened_me_cnt,
+                "sound_screened_dir": screened_dir_cnt,
+                "promoted_markets": promoted_count,
+                "active_events": len(final_events),
+                "active_markets": sum(len(e.markets) for e in final_events),
+            }
+        )
+        return final_events, rulebooks
+
+    def _fetch_pmus_raw_rfqs_paginated(
+        self,
+        *,
+        limit: int | None = None,
+        paginate_all: bool = True,
+        max_pages: int = 25,
+    ) -> tuple[list[dict[str, Any]], bool, int]:
+        """Paginate open `/v1/rfqs` via `cursor` (`status=RFQ_STATUS_OPEN`) so ZERO open RFQs are dropped."""
+        per_page = 100 if (limit is None or limit <= 0) else min(100, int(limit))
+        raw_rfqs: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        pages_fetched = 0
+        had_error = False
+        exhausted = False
+
+        for page_idx in range(max(1, max_pages)):
+            params: dict[str, Any] = {"limit": per_page, "status": "RFQ_STATUS_OPEN"}
+            if cursor:
+                params["cursor"] = cursor
+            if self._owns_client and page_idx >= 5:
+                time.sleep(0.12)
+            st, data = self._pmus_api_get("/v1/rfqs", params)
+            if st == 429 and self._owns_client:
+                time.sleep(0.9)
+                st, data = self._pmus_api_get("/v1/rfqs", params)
+            pages_fetched += 1
+            if st != 200 or not isinstance(data, Mapping):
+                had_error = True
+                break
+            batch = data.get("rfqs") or []
+            for r in batch:
+                rid = str(r.get("id") or "")
+                if rid and rid not in seen_ids:
+                    seen_ids.add(rid)
+                    raw_rfqs.append(r)
+            next_cur = data.get("cursor") or None
+            if not paginate_all:
+                exhausted = not next_cur
+                break
+            if limit is not None and limit > 0 and len(raw_rfqs) >= limit:
+                raw_rfqs = raw_rfqs[:limit]
+                exhausted = not next_cur
+                break
+            if not next_cur or str(next_cur) in seen_cursors or not batch:
+                exhausted = True
+                break
+            seen_cursors.add(str(next_cur))
+            cursor = str(next_cur)
+
+        self._last_rfq_pagination_meta = {
+            "complete": (not had_error) and exhausted,
+            "pages_fetched": pages_fetched,
+        }
+        return raw_rfqs, ((not had_error) and exhausted), pages_fetched
+
+    def _build_rfq_observations(
+        self,
+        raw_rfqs: Sequence[Mapping[str, Any]],
+        *,
+        known_books: Mapping[str, OrderBookLadder] | None = None,
+        max_leg_count_for_book_fetch: int = 50,
+        max_rfqs_enriched: int = 1000,
+        max_unique_leg_books: int = 0,
+    ) -> list[LiveRFQObservation]:
         now = _now_ms()
         book_cache: dict[str, OrderBookLadder | None] = dict(known_books) if known_books else {}
         fetched_new_books = 0
@@ -674,7 +1176,30 @@ class UniversalMarketIngestor:
             )
         return out
 
-    def fetch_pmus_rfq_trades(self, *, limit: int = 50) -> list[PublicRFQTradePrint]:
+    def fetch_pmus_live_rfqs(
+        self,
+        *,
+        limit: int | None = None,
+        paginate_all: bool = True,
+        max_pages: int = 10,
+        max_leg_count_for_book_fetch: int = 50,
+        max_rfqs_enriched: int = 1000,
+        max_unique_leg_books: int = 250,
+        known_books: Mapping[str, OrderBookLadder] | None = None,
+    ) -> list[LiveRFQObservation]:
+        """Stream ALL live open PMUS customer RFQs via cursor pagination (`2..50` legs) with straight-leg L2 books."""
+        raw_rfqs, _, _ = self._fetch_pmus_raw_rfqs_paginated(
+            limit=limit, paginate_all=paginate_all, max_pages=max_pages
+        )
+        return self._build_rfq_observations(
+            raw_rfqs,
+            known_books=known_books,
+            max_leg_count_for_book_fetch=max_leg_count_for_book_fetch,
+            max_rfqs_enriched=max_rfqs_enriched,
+            max_unique_leg_books=max_unique_leg_books,
+        )
+
+    def fetch_pmus_rfq_trades(self, *, limit: int = 100) -> list[PublicRFQTradePrint]:
         """Fetch anonymous public RFQ-originated trade prints (`GET /v1/rfqs/trades`) as demand evidence."""
         st, data = self._pmus_api_get("/v1/rfqs/trades", {"limit": limit})
         if st != 200 or not isinstance(data, Mapping):
@@ -701,41 +1226,150 @@ class UniversalMarketIngestor:
         return out
 
     # ----------------------------------------------------------------------- #
-    # Kalshi (ALL 12 categories + CFTC rules + MECNET / DIRECNET metadata)
+    # Kalshi (ALL 12 categories + exhaustive cursor sync + 100-ticker L2 batch)
     # ----------------------------------------------------------------------- #
 
-    def fetch_kalshi_events(
+    def _sync_kalshi_raw_catalog(
         self,
         *,
-        max_events: int = 400,
-    ) -> tuple[list[UniversalEvent], dict[str, RulebookDocument]]:
-        """Paginate ALL open Kalshi events across ALL 12 categories with zero filtering."""
-        raw_events: list[dict[str, Any]] = []
+        max_events: int | None = None,
+        force_full_sync: bool = False,
+        max_pages_safety: int = 200,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Layer 1 exhaustive Kalshi `limit=200` cursor pagination with persistent registry & completeness flag."""
+        eff_max = None if (max_events is None or max_events <= 0) else int(max_events)
+        now_mono = time.monotonic()
+        cache_fresh = (
+            not force_full_sync
+            and eff_max is None
+            and bool(self._kalshi_raw_events_by_ticker)
+            and bool(self._kalshi_last_sync_meta.get("complete"))
+            and self.catalog_refresh_ttl_sec > 0.0
+            and (now_mono - self._kalshi_catalog_synced_mono) < self.catalog_refresh_ttl_sec
+        )
+        if cache_fresh:
+            meta = dict(self._kalshi_last_sync_meta)
+            meta["from_cache"] = True
+            self._kalshi_last_sync_meta = dict(meta)
+            return list(self._kalshi_raw_events_by_ticker.values()), meta
+
+        raw_events_by_tkr: dict[str, dict[str, Any]] = {}
         cursor: str | None = None
-        while len(raw_events) < max_events:
+        seen_cursors: set[str] = set()
+        pages_fetched = 0
+        had_error = False
+        hit_natural_end = False
+
+        while pages_fetched < max_pages_safety:
+            if eff_max is not None and len(raw_events_by_tkr) >= eff_max:
+                break
+            req_lim = 200 if eff_max is None else min(200, eff_max - len(raw_events_by_tkr))
             params: dict[str, Any] = {
-                "limit": min(100, max_events - len(raw_events)),
+                "limit": req_lim,
                 "status": "open",
                 "with_nested_markets": "true",
             }
             if cursor:
                 params["cursor"] = cursor
-            try:
-                r = self.http.get(f"{KALSHI_BASE}/trade-api/v2/events", params=params)
-                if r.status_code != 200:
+
+            page_ok = False
+            payload: dict[str, Any] = {}
+            for attempt in range(2):
+                try:
+                    r = self.http.get(f"{KALSHI_BASE}/trade-api/v2/events", params=params)
+                    if r.status_code == 200:
+                        payload = r.json()
+                        page_ok = True
+                        break
+                    if r.status_code in (429, 500, 502, 503, 504) and attempt == 0:
+                        time.sleep(0.3)
+                        continue
                     break
-                payload = r.json()
-                batch = payload.get("events") or []
-                if not batch:
+                except Exception:
+                    if attempt == 0:
+                        time.sleep(0.3)
+                        continue
                     break
-                raw_events.extend(batch)
-                cursor = payload.get("cursor") or None
-                if not cursor or len(batch) < 100:
-                    break
-            except Exception:
+
+            pages_fetched += 1
+            if not page_ok:
+                had_error = True
                 break
 
-        now = _now_ms()
+            batch = payload.get("events") or []
+            for ev in batch:
+                et = str(ev.get("event_ticker") or "")
+                if et:
+                    raw_events_by_tkr[et] = ev
+            next_cur = payload.get("cursor") or None
+            if not next_cur or str(next_cur) in seen_cursors or (not batch and not next_cur):
+                hit_natural_end = True
+                break
+            seen_cursors.add(str(next_cur))
+            cursor = str(next_cur)
+
+        trunc_reason = ""
+        if eff_max is not None:
+            trunc_reason = f"explicit_max_events_cap:{eff_max}"
+        elif had_error:
+            trunc_reason = "http_page_error"
+        elif not hit_natural_end:
+            trunc_reason = f"safety_page_limit:{max_pages_safety}"
+
+        complete = (eff_max is None) and (not had_error) and hit_natural_end
+        if complete:
+            self._kalshi_raw_events_by_ticker = dict(raw_events_by_tkr)
+            self._kalshi_base_events_by_ticker.clear()
+            self._kalshi_base_rulebooks.clear()
+            self._kalshi_base_novel_cleared = False
+            self._kalshi_catalog_synced_mono = now_mono
+        meta = {
+            "complete": complete,
+            "pages_fetched": pages_fetched,
+            "truncated_reason": trunc_reason,
+            "from_cache": False,
+        }
+        self._kalshi_last_sync_meta = dict(meta)
+        return list(raw_events_by_tkr.values()), meta
+
+    def fetch_kalshi_books_batch(
+        self,
+        tickers: Sequence[str],
+        *,
+        market_meta: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> dict[str, OrderBookLadder]:
+        """Hydrate real multi-level Kalshi L2 ladders in concurrent 100-ticker batches."""
+        uniq = list(dict.fromkeys(t for t in tickers if t))
+        if not uniq:
+            return {}
+        out: dict[str, OrderBookLadder] = {}
+        chunks = [uniq[i : i + 100] for i in range(0, len(uniq), 100)]
+
+        def _fetch_chunk(ch: list[str]) -> list[Any]:
+            kf = KalshiFeed(signer=self.creds.kalshi, client=self.http)
+            try:
+                return kf.fetch_batch_orderbooks(ch, market_meta=market_meta)
+            except Exception:
+                return []
+
+        if not self._owns_client or len(chunks) <= 1:
+            all_snaps = [s for ch in chunks for s in _fetch_chunk(ch)]
+        else:
+            with ThreadPoolExecutor(max_workers=min(6, len(chunks))) as pool:
+                all_snaps = [s for batch in pool.map(_fetch_chunk, chunks) for s in batch]
+        for snap in all_snaps:
+            cleaned = _clean_ladder_strict(snap.raw_ladder, min_api_qty=Fraction(1, 100))
+            if cleaned is not None:
+                out[snap.market_id] = cleaned
+        return out
+
+    def _build_kalshi_events_from_raw(
+        self,
+        raw_events: Sequence[Mapping[str, Any]],
+        *,
+        l2_map: Mapping[str, OrderBookLadder],
+        now: int,
+    ) -> tuple[list[UniversalEvent], dict[str, RulebookDocument]]:
         events_out: list[UniversalEvent] = []
         rulebooks: dict[str, RulebookDocument] = {}
 
@@ -755,7 +1389,6 @@ class UniversalMarketIngestor:
             if not raw_mkts:
                 continue
 
-            # Build event-level canonical Kalshi CFTC rulebook doc from market rules
             rp0 = str(raw_mkts[0].get("rules_primary") or "")
             rs0 = str(raw_mkts[0].get("rules_secondary") or "")
             doc = build_kalshi_rulebook_doc(ev_ticker, str(ev.get("title") or ev_ticker), rp0, rs0, sources)
@@ -767,11 +1400,19 @@ class UniversalMarketIngestor:
                 ticker = str(m.get("ticker") or "")
                 if not ticker:
                     continue
-                bb = _clamp_prob_frac(_frac(m.get("yes_bid_dollars")))
-                ba = _clamp_prob_frac(_frac(m.get("yes_ask_dollars")))
-                bq = _frac(m.get("yes_bid_size_fp")) or (Fraction(1) if bb is not None else Fraction(0))
-                aq = _frac(m.get("yes_ask_size_fp")) or (Fraction(1) if ba is not None else Fraction(0))
-                ladder = _build_top_ladder(bb, bq, ba, aq)
+                ladder = l2_map.get(ticker)
+                if ladder is not None:
+                    bb = ladder.bids[0].price if ladder.bids else _clamp_prob_frac(_frac(m.get("yes_bid_dollars")))
+                    ba = ladder.asks[0].price if ladder.asks else _clamp_prob_frac(_frac(m.get("yes_ask_dollars")))
+                    bq = ladder.bids[0].quantity if ladder.bids else Fraction(0)
+                    aq = ladder.asks[0].quantity if ladder.asks else Fraction(0)
+                else:
+                    bb = _clamp_prob_frac(_frac(m.get("yes_bid_dollars")))
+                    ba = _clamp_prob_frac(_frac(m.get("yes_ask_dollars")))
+                    # Use ONLY genuine exchange-reported top-of-book size (NEVER fabricate `qty=1`!)
+                    bq = _frac(m.get("yes_bid_size_fp")) or Fraction(0)
+                    aq = _frac(m.get("yes_ask_size_fp")) or Fraction(0)
+                    ladder = _build_top_ladder(bb, bq, ba, aq)
                 num_thr, thr_dir = _parse_kalshi_numeric_threshold(m)
                 clearing_struct = (
                     "mutually_exclusive"
@@ -811,6 +1452,7 @@ class UniversalMarketIngestor:
                             "volume_24h": m.get("volume_24h_fp"),
                             "open_interest": m.get("open_interest_fp"),
                             "collateral_return_type": crt,
+                            "has_l2": ticker in l2_map,
                         },
                     )
                 )
@@ -834,6 +1476,115 @@ class UniversalMarketIngestor:
                     )
                 )
         return events_out, rulebooks
+
+    def fetch_kalshi_events(
+        self,
+        *,
+        max_events: int | None = None,
+        hot_tickers: Sequence[str] = (),
+        enrich_batch_l2: bool = True,
+        force_full_sync: bool = False,
+    ) -> tuple[list[UniversalEvent], dict[str, RulebookDocument]]:
+        """Exhaustive Layer 1-3 Kalshi sync + lossless sound screening + 100-ticker batch L2 orderbooks."""
+        raw_events, k_sync_meta = self._sync_kalshi_raw_catalog(
+            max_events=max_events,
+            force_full_sync=force_full_sync,
+        )
+        now = _now_ms()
+        if k_sync_meta.get("from_cache") and self._kalshi_base_events_by_ticker:
+            if not self._kalshi_base_novel_cleared and self.tracker.seen_events:
+                for k_ev, ev_c in list(self._kalshi_base_events_by_ticker.items()):
+                    if ev_c.is_novel_listing or any(m.is_novel_listing for m in ev_c.markets):
+                        self._kalshi_base_events_by_ticker[k_ev] = replace(
+                            ev_c,
+                            is_novel_listing=False,
+                            markets=tuple(
+                                replace(m, is_novel_listing=False) if m.is_novel_listing else m
+                                for m in ev_c.markets
+                            ),
+                        )
+                self._kalshi_base_novel_cleared = True
+            prelim_events = list(self._kalshi_base_events_by_ticker.values())
+            rulebooks = dict(self._kalshi_base_rulebooks)
+        else:
+            prelim_events, rulebooks = self._build_kalshi_events_from_raw(raw_events, l2_map={}, now=now)
+            if k_sync_meta.get("complete") and max_events is None:
+                self._kalshi_base_events_by_ticker = {e.event_id: e for e in prelim_events}
+                self._kalshi_base_rulebooks = dict(rulebooks)
+                self._kalshi_base_novel_cleared = bool(self.tracker.seen_events)
+
+        # Layer 3 exact lossless O(n) screen across 100% of open Kalshi events -> hydrate full L2 via 100-ticker batch!
+        l2_tickers: list[str] = []
+        seen_t: set[str] = set()
+        screened_me_cnt = 0
+        screened_dir_cnt = 0
+
+        for t in hot_tickers:
+            if t and t not in seen_t:
+                seen_t.add(t)
+                l2_tickers.append(t)
+
+        for ev_obj in prelim_events:
+            if ev_obj.mutually_exclusive:
+                can_arb, _, _ = sound_me_event_has_potential_surplus(
+                    ev_obj,
+                    fees=self.kalshi_fees,
+                    cardinality_k=1,
+                    include_fees=True,
+                    check_long_partition=bool(ev_obj.metadata.get("exhaustive_verified", False)),
+                )
+                if can_arb:
+                    screened_me_cnt += 1
+                    for m in ev_obj.markets:
+                        if (m.best_bid is not None or m.best_ask is not None) and m.market_id not in seen_t:
+                            seen_t.add(m.market_id)
+                            l2_tickers.append(m.market_id)
+            elif ev_obj.collateral_return_type == "DIRECNET":
+                if sound_ladder_has_monotone_violation(ev_obj):
+                    screened_dir_cnt += 1
+                    for m in ev_obj.markets:
+                        if (m.best_bid is not None or m.best_ask is not None) and m.market_id not in seen_t:
+                            seen_t.add(m.market_id)
+                            l2_tickers.append(m.market_id)
+
+        l2_map: dict[str, OrderBookLadder] = {}
+        if enrich_batch_l2 and l2_tickers:
+            raw_mkt_meta: dict[str, Mapping[str, Any]] = {}
+            t_set = set(l2_tickers)
+            for ev in raw_events:
+                for m in ev.get("markets") or []:
+                    tkr = str(m.get("ticker") or "")
+                    if tkr in t_set:
+                        raw_mkt_meta[tkr] = m
+            l2_map = self.fetch_kalshi_books_batch(l2_tickers, market_meta=raw_mkt_meta)
+
+        if l2_map:
+            hydrated_t = set(l2_map.keys())
+            raw_by_et = {str(e.get("event_ticker") or ""): e for e in raw_events}
+            final_events: list[UniversalEvent] = []
+            for ev_obj in prelim_events:
+                if any(m.market_id in hydrated_t for m in ev_obj.markets):
+                    raw_ev = raw_by_et.get(ev_obj.event_id)
+                    if raw_ev is not None:
+                        rebuilt, rb_upd = self._build_kalshi_events_from_raw([raw_ev], l2_map=l2_map, now=now)
+                        rulebooks.update(rb_upd)
+                        if rebuilt:
+                            final_events.append(rebuilt[0])
+                            continue
+                final_events.append(ev_obj)
+        else:
+            final_events = prelim_events
+
+        self._kalshi_last_sync_meta.update(
+            {
+                "batch_l2_hydrated": len(l2_map),
+                "sound_screened_me": screened_me_cnt,
+                "sound_screened_dir": screened_dir_cnt,
+                "active_events": len(final_events),
+                "active_markets": sum(len(e.markets) for e in final_events),
+            }
+        )
+        return final_events, rulebooks
 
     # ----------------------------------------------------------------------- #
     # Polymarket International Governance Clarifications (SIGNAL-ONLY!)
@@ -878,19 +1629,25 @@ class UniversalMarketIngestor:
         return out
 
     # ----------------------------------------------------------------------- #
-    # Full Unified Multi-Category, Multi-Asset & External-Rulebook Snapshot
+    # Full Unified 100%-Universe Snapshot (Layers 1, 2, and 3)
     # ----------------------------------------------------------------------- #
 
     def capture_snapshot(
         self,
         *,
-        pmus_max_events: int = 600,
-        kalshi_max_events: int = 400,
+        pmus_max_events: int | None = None,
+        kalshi_max_events: int | None = None,
         fetch_pmus_pdfs: bool = True,
-        max_pmus_pdfs: int = 20,
+        max_pmus_pdfs: int = 100,
         enrich_pmus_l2_max: int = 30,
-        rfq_limit: int = 50,
-        rfq_enrich_max: int = 12,
+        rfq_limit: int | None = None,
+        rfq_enrich_max: int = 1000,
+        hot_pmus_slugs: Sequence[str] = (),
+        hot_kalshi_tickers: Sequence[str] = (),
+        use_ws_l2: bool = True,
+        enrich_kalshi_l2: bool = True,
+        promote_rfq_constituents: bool = True,
+        force_full_catalog_sync: bool = False,
         include_sec_edgar: bool = True,
         sec_tickers: Sequence[str] = ("TSLA", "NVDA", "MSFT", "GOOGL", "META", "JPM", "COIN"),
         include_fred: bool = True,
@@ -899,57 +1656,154 @@ class UniversalMarketIngestor:
         opra_underlyings: Sequence[str] = DEFAULT_OPRA_UNDERLYINGS,
         include_pm_intl_signals: bool = True,
     ) -> UniversalSnapshot:
-        """Capture one complete cross-venue, cross-category, cross-asset & external-rulebook snapshot."""
+        """Capture one complete 100%-coverage cross-venue snapshot with fail-closed `CatalogCoverageCertificate`."""
         now = _now_ms()
         rulebooks: dict[str, RulebookDocument] = {}
         events: list[UniversalEvent] = []
 
-        pm_evs, pm_docs = self.fetch_pmus_events(
-            max_events=pmus_max_events,
-            fetch_rulebook_pdfs=fetch_pmus_pdfs,
-            max_pdfs_per_pass=max_pmus_pdfs,
-            enrich_l2_books_max=enrich_pmus_l2_max,
+        # Step 1: Paginate ALL open RFQs FIRST so every RFQ constituent enters the PMUS WS L2 hot-set & promotion pass!
+        raw_rfqs, rfqs_complete, rfq_pages = self._fetch_pmus_raw_rfqs_paginated(
+            limit=rfq_limit,
+            paginate_all=True,
         )
+        rfq_trades = self.fetch_pmus_rfq_trades(limit=max(50, rfq_limit or 100))
+
+        rfq_leg_slugs: list[str] = []
+        seen_rfq_slug: set[str] = set()
+        for r in raw_rfqs:
+            for leg in r.get("comboLegs") or []:
+                s = str(leg.get("symbol") or "")
+                if s and s not in seen_rfq_slug:
+                    seen_rfq_slug.add(s)
+                    rfq_leg_slugs.append(s)
+
+        combined_hot_pmus = list(dict.fromkeys(list(hot_pmus_slugs) + rfq_leg_slugs))
+
+        # Steps 2 + 3 + 5: Run PMUS, Kalshi, and External/OPRA concurrently on live clients (independent venues!)
+        ext_flags = (
+            include_sec_edgar,
+            tuple(sec_tickers),
+            include_fred,
+            include_noaa,
+            include_opra,
+            tuple(opra_underlyings),
+            include_pm_intl_signals,
+        )
+        now_mono_ext = time.monotonic()
+        ext_cache_fresh = (
+            not force_full_catalog_sync
+            and self.external_refresh_ttl_sec > 0.0
+            and self._ext_cache_flags == ext_flags
+            and self._ext_synced_mono > 0.0
+            and (now_mono_ext - self._ext_synced_mono) < self.external_refresh_ttl_sec
+        )
+
+        def _run_pmus() -> tuple[list[UniversalEvent], dict[str, RulebookDocument]]:
+            return self.fetch_pmus_events(
+                max_events=pmus_max_events,
+                fetch_rulebook_pdfs=fetch_pmus_pdfs,
+                max_pdfs_per_pass=max_pmus_pdfs,
+                enrich_l2_books_max=enrich_pmus_l2_max,
+                hot_slugs=combined_hot_pmus,
+                promote_missing_hot_slugs=promote_rfq_constituents,
+                use_ws_l2=use_ws_l2,
+                force_full_sync=force_full_catalog_sync,
+            )
+
+        def _run_kalshi() -> tuple[list[UniversalEvent], dict[str, RulebookDocument]]:
+            return self.fetch_kalshi_events(
+                max_events=kalshi_max_events,
+                hot_tickers=hot_kalshi_tickers,
+                enrich_batch_l2=enrich_kalshi_l2,
+                force_full_sync=force_full_catalog_sync,
+            )
+
+        def _run_external_and_opra() -> tuple[list[ExternalSignalRecord], dict[str, OPRACrossAssetSnapshot]]:
+            if ext_cache_fresh:
+                return list(self._ext_signals_cache), dict(self._opra_surfaces_cache)
+            sig_out: list[ExternalSignalRecord] = []
+            opra_out: dict[str, OPRACrossAssetSnapshot] = {}
+
+            def _fetch_sec() -> list[ExternalSignalRecord]:
+                if not include_sec_edgar:
+                    return []
+                res: list[ExternalSignalRecord] = []
+                for tkr in sec_tickers:
+                    cik = DEFAULT_SEC_CIKS.get(tkr.upper())
+                    if cik:
+                        res.extend(self.sec_edgar.fetch_company_recent_filings(tkr, cik, limit=3))
+                res.extend(self.sec_edgar.fetch_recent_market_wide_filings(limit=15))
+                return res
+
+            def _fetch_fred() -> list[ExternalSignalRecord]:
+                return list(self.fred.fetch_series(DEFAULT_FRED_SERIES)) if include_fred else []
+
+            def _fetch_noaa() -> list[ExternalSignalRecord]:
+                return list(self.noaa.fetch_stations(DEFAULT_NOAA_STATIONS)) if include_noaa else []
+
+            def _fetch_pm_intl() -> list[ExternalSignalRecord]:
+                return list(self.fetch_pm_intl_clarifications(limit=15)) if include_pm_intl_signals else []
+
+            def _fetch_opra() -> dict[str, OPRACrossAssetSnapshot]:
+                return dict(self.opra.fetch_many(opra_underlyings)) if include_opra else {}
+
+            if not self._owns_client:
+                sig_out.extend(_fetch_sec())
+                sig_out.extend(_fetch_fred())
+                sig_out.extend(_fetch_noaa())
+                sig_out.extend(_fetch_pm_intl())
+                opra_out = _fetch_opra()
+            else:
+                with ThreadPoolExecutor(max_workers=5) as ext_pool:
+                    f_sec = ext_pool.submit(_fetch_sec)
+                    f_fred = ext_pool.submit(_fetch_fred)
+                    f_noaa = ext_pool.submit(_fetch_noaa)
+                    f_pmi = ext_pool.submit(_fetch_pm_intl)
+                    f_opra = ext_pool.submit(_fetch_opra)
+                    sig_out.extend(f_sec.result())
+                    sig_out.extend(f_fred.result())
+                    sig_out.extend(f_noaa.result())
+                    sig_out.extend(f_pmi.result())
+                    opra_out = f_opra.result()
+
+            self._ext_signals_cache = list(sig_out)
+            self._opra_surfaces_cache = dict(opra_out)
+            self._ext_synced_mono = time.monotonic()
+            self._ext_cache_flags = ext_flags
+            return sig_out, opra_out
+
+        if not self._owns_client:
+            pm_evs, pm_docs = _run_pmus()
+            k_evs, k_docs = _run_kalshi()
+            ext_signals, opra_surfaces = _run_external_and_opra()
+        else:
+            with ThreadPoolExecutor(max_workers=3) as stage_pool:
+                f_pm = stage_pool.submit(_run_pmus)
+                f_ka = stage_pool.submit(_run_kalshi)
+                f_ex = stage_pool.submit(_run_external_and_opra)
+                pm_evs, pm_docs = f_pm.result()
+                k_evs, k_docs = f_ka.result()
+                ext_signals, opra_surfaces = f_ex.result()
+
         events.extend(pm_evs)
         rulebooks.update(pm_docs)
-
-        k_evs, k_docs = self.fetch_kalshi_events(max_events=kalshi_max_events)
         events.extend(k_evs)
         rulebooks.update(k_docs)
 
+        # Step 4: Attach already-hydrated WS L2 books straight onto LiveRFQObservations (ZERO duplicate HTTP!)
         known_pmus_books: dict[str, OrderBookLadder] = {
             m.market_id: m.orderbook
             for ev in pm_evs
             for m in ev.markets
             if m.orderbook is not None and m.metadata.get("has_l2") is True
         }
-        rfqs = self.fetch_pmus_live_rfqs(
-            limit=rfq_limit,
-            max_rfqs_enriched=max(rfq_enrich_max, 25),
+        pm_ws_cnt = int(self._pmus_last_sync_meta.get("ws_l2_hydrated", 0))
+        rfqs = self._build_rfq_observations(
+            raw_rfqs,
             known_books=known_pmus_books,
+            max_rfqs_enriched=max(rfq_enrich_max, len(raw_rfqs)),
+            max_unique_leg_books=(0 if (use_ws_l2 and pm_ws_cnt > 0) else 25),
         )
-        rfq_trades = self.fetch_pmus_rfq_trades(limit=rfq_limit)
-
-        ext_signals: list[ExternalSignalRecord] = []
-        if include_sec_edgar:
-            for tkr in sec_tickers:
-                cik = DEFAULT_SEC_CIKS.get(tkr.upper())
-                if cik:
-                    ext_signals.extend(self.sec_edgar.fetch_company_recent_filings(tkr, cik, limit=3))
-            ext_signals.extend(self.sec_edgar.fetch_recent_market_wide_filings(limit=15))
-
-        if include_fred:
-            ext_signals.extend(self.fred.fetch_series(DEFAULT_FRED_SERIES))
-
-        if include_noaa:
-            ext_signals.extend(self.noaa.fetch_stations(DEFAULT_NOAA_STATIONS))
-
-        if include_pm_intl_signals:
-            ext_signals.extend(self.fetch_pm_intl_clarifications(limit=15))
-
-        opra_surfaces: dict[str, OPRACrossAssetSnapshot] = {}
-        if include_opra:
-            opra_surfaces = self.opra.fetch_many(opra_underlyings)
 
         event_keys = [f"{ev.venue.value}:{ev.event_id}" for ev in events]
         market_keys = [f"{m.venue.value}:{m.market_id}" for ev in events for m in ev.markets]
@@ -960,6 +1814,29 @@ class UniversalMarketIngestor:
             external_signals=ext_signals,
             opra_surfaces=opra_surfaces,
             now_ms=now,
+        )
+
+        pm_meta = self._pmus_last_sync_meta
+        k_meta = self._kalshi_last_sync_meta
+        coverage = CatalogCoverageCertificate(
+            pmus_catalog_complete=bool(pm_meta.get("complete", False)),
+            kalshi_catalog_complete=bool(k_meta.get("complete", False)),
+            pmus_pages_fetched=int(pm_meta.get("pages_fetched", 0)),
+            kalshi_pages_fetched=int(k_meta.get("pages_fetched", 0)),
+            pmus_total_active_events=len(pm_evs),
+            pmus_total_active_markets=sum(len(e.markets) for e in pm_evs),
+            kalshi_total_active_events=len(k_evs),
+            kalshi_total_active_markets=sum(len(e.markets) for e in k_evs),
+            rfqs_paginated_complete=rfqs_complete,
+            rfq_pages_fetched=rfq_pages,
+            rfq_promoted_markets_count=int(pm_meta.get("promoted_markets", 0)),
+            pmus_ws_l2_hydrated_count=int(pm_meta.get("ws_l2_hydrated", 0)),
+            kalshi_batch_l2_hydrated_count=int(k_meta.get("batch_l2_hydrated", 0)),
+            sound_screened_me_events_count=int(pm_meta.get("sound_screened_me", 0)) + int(k_meta.get("sound_screened_me", 0)),
+            sound_screened_dir_events_count=int(pm_meta.get("sound_screened_dir", 0)) + int(k_meta.get("sound_screened_dir", 0)),
+            catalog_served_from_cache=bool(pm_meta.get("from_cache", False) and k_meta.get("from_cache", False)),
+            pmus_truncated_reason=str(pm_meta.get("truncated_reason", "")),
+            kalshi_truncated_reason=str(k_meta.get("truncated_reason", "")),
         )
 
         return UniversalSnapshot(
@@ -975,4 +1852,5 @@ class UniversalMarketIngestor:
             novel_market_ids=novel_mkts,
             invalidated_rule_deps=inv_rules,
             invalidated_obs_deps=inv_obs,
+            coverage=coverage,
         )

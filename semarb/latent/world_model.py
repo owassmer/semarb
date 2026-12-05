@@ -378,7 +378,12 @@ class ATMSDecisionCache:
 
 @dataclass(frozen=True, slots=True)
 class LatentDiscoveryReport:
-    """Complete cross-venue, cross-asset & external-signal discovery output for one snapshot."""
+    """Complete cross-venue, cross-asset & external-signal discovery output for one snapshot.
+
+    Retains explicit unexplored-search accounting (`unexplored_event_pairs_count`,
+    `unexplored_candidate_pairs_count`, `max_unexplored_cosine`) whenever compute caps
+    leave above-threshold cross-venue pairs uninspected.
+    """
 
     snapshot_id: str
     cross_venue_clashes: tuple[CrossVenueClashCandidate, ...]
@@ -386,6 +391,9 @@ class LatentDiscoveryReport:
     external_signal_links: tuple[ExternalSignalLink, ...]
     novel_market_discoveries: int
     atms_invalidated_entries: int
+    unexplored_event_pairs_count: int = 0
+    unexplored_candidate_pairs_count: int = 0
+    max_unexplored_cosine: float = 0.0
 
 
 class UniversalLatentWorldModel:
@@ -407,6 +415,56 @@ class UniversalLatentWorldModel:
         self.cross_venue_min_token_jaccard = float(cross_venue_min_token_jaccard)
         self.cross_venue_max_time_gap_hours = float(cross_venue_max_time_gap_hours)
         self.external_min_cosine = float(external_min_cosine)
+        # Incremental ATMS embedding caches (zero re-encoding of unchanged events/markets across cycles!)
+        self._event_vec_cache: dict[tuple[str, str], tuple[frozenset[str], int, np.ndarray]] = {}
+        self._market_vec_cache: dict[tuple[str, str], tuple[frozenset[str], int, np.ndarray]] = {}
+        self.incremental_cache_hits: int = 0
+        self.incremental_cache_misses: int = 0
+        self.last_unexplored_event_pairs_count: int = 0
+        self.last_unexplored_candidate_pairs_count: int = 0
+        self.last_max_unexplored_cosine: float = 0.0
+
+    def _get_or_encode_event(
+        self,
+        ev: UniversalEvent,
+        rulebooks: Mapping[str, RulebookDocument],
+    ) -> np.ndarray:
+        key = (ev.venue.value, ev.event_id)
+        entry = self._event_vec_cache.get(key)
+        enc_ver = self.encoder.updates_applied
+        if entry is not None and entry[0] == ev.rule_doc_deps and entry[1] == enc_ver:
+            self.incremental_cache_hits += 1
+            return entry[2]
+        self.incremental_cache_misses += 1
+        vec = self.encoder.encode_event(ev, rulebooks=rulebooks).astype(np.float32)
+        self._event_vec_cache[key] = (ev.rule_doc_deps, enc_ver, vec)
+        return vec
+
+    def _get_or_encode_market(
+        self,
+        m: UniversalMarket,
+        ev: UniversalEvent,
+        rulebooks: Mapping[str, RulebookDocument],
+    ) -> np.ndarray:
+        key = (m.venue.value, m.market_id)
+        entry = self._market_vec_cache.get(key)
+        enc_ver = self.encoder.updates_applied
+        if entry is not None and entry[0] == m.rule_doc_deps and entry[1] == enc_ver:
+            self.incremental_cache_hits += 1
+            return entry[2]
+        self.incremental_cache_misses += 1
+        vec = self.encoder.encode_market(
+            m, event=ev, rulebook=rulebooks.get(m.contract_terms_url)
+        ).astype(np.float32)
+        self._market_vec_cache[key] = (m.rule_doc_deps, enc_ver, vec)
+        return vec
+
+    def _invalidate_embedding_caches(self, invalidated_rule_deps: frozenset[str]) -> None:
+        if not invalidated_rule_deps:
+            return
+        for cache in (self._event_vec_cache, self._market_vec_cache):
+            for k in [k for k, (rdeps, _, _) in cache.items() if rdeps and not rdeps.isdisjoint(invalidated_rule_deps)]:
+                del cache[k]
 
     @staticmethod
     def _compute_graded_clash_divergence(
@@ -447,70 +505,136 @@ class UniversalLatentWorldModel:
         snapshot: UniversalSnapshot,
         *,
         max_candidates: int = 40,
+        max_stage1_event_pairs: int = 300,
+        top_matches_per_event: int = 3,
     ) -> list[CrossVenueClashCandidate]:
-        """Vectorized latent retrieval linking PMUS <-> Kalshi markets across ALL categories."""
-        pm_items: list[tuple[UniversalMarket, UniversalEvent]] = []
-        ka_items: list[tuple[UniversalMarket, UniversalEvent]] = []
+        """Full-universe 100%-coverage multi-match vectorized latent retrieval linking PMUS <-> Kalshi.
+
+        - Multi-match retrieval (`top_matches_per_event`, NEVER top-1 `argmax`-only!) so a PMUS event
+          relating to multiple Kalshi deadline/series events retains ALL matching pairs above threshold.
+        - Retains explicit unexplored-search accounting (`last_unexplored_event_pairs_count`,
+          `last_unexplored_candidate_pairs_count`, `last_max_unexplored_cosine`) whenever compute caps
+          leave above-threshold pairs uninspected.
+        """
+        self.last_unexplored_event_pairs_count = 0
+        self.last_unexplored_candidate_pairs_count = 0
+        self.last_max_unexplored_cosine = 0.0
+
+        pm_events: list[tuple[UniversalEvent, list[UniversalMarket]]] = []
+        ka_events: list[tuple[UniversalEvent, list[UniversalMarket]]] = []
+        pm_total_mkts = 0
+        ka_total_mkts = 0
         for ev in snapshot.events:
-            for m in ev.markets:
-                if not m.executable or (m.best_bid is None and m.best_ask is None):
-                    continue
-                if ev.venue == VenueKind.PMUS:
-                    pm_items.append((m, ev))
-                elif ev.venue == VenueKind.KALSHI:
-                    ka_items.append((m, ev))
-        if not pm_items or not ka_items:
+            q_mkts = [m for m in ev.markets if m.executable and (m.best_bid is not None or m.best_ask is not None)]
+            if not q_mkts:
+                continue
+            if ev.venue == VenueKind.PMUS:
+                pm_events.append((ev, q_mkts))
+                pm_total_mkts += len(q_mkts)
+            elif ev.venue == VenueKind.KALSHI:
+                ka_events.append((ev, q_mkts))
+                ka_total_mkts += len(q_mkts)
+        if not pm_events or not ka_events:
             return []
 
-        # Cap encoding strictly by active quoted liquidity while keeping ALL categories represented!
-        def _balance_across_cats(items: list[tuple[UniversalMarket, UniversalEvent]], cap: int) -> list[tuple[UniversalMarket, UniversalEvent]]:
-            if len(items) <= cap:
-                return items
-            by_cat: dict[str, list[tuple[UniversalMarket, UniversalEvent]]] = {}
-            for pair in items:
-                by_cat.setdefault(pair[1].category, []).append(pair)
-            out: list[tuple[UniversalMarket, UniversalEvent]] = []
-            cats = sorted(by_cat.keys())
-            while len(out) < cap and any(by_cat.values()):
-                progressed = False
-                for c in cats:
-                    if by_cat[c] and len(out) < cap:
-                        out.append(by_cat[c].pop(0))
-                        progressed = True
-                if not progressed:
-                    break
-            return out
+        top_r = max(1, int(top_matches_per_event))
+        scored_pairs: list[tuple[float, UniversalMarket, UniversalEvent, UniversalMarket, UniversalEvent]] = []
 
-        pm_sel = _balance_across_cats(pm_items, 900)
-        ka_sel = _balance_across_cats(ka_items, 900)
+        if pm_total_mkts <= 900 and ka_total_mkts <= 900:
+            pm_sel = [(m, ev) for ev, ms in pm_events for m in ms]
+            ka_sel = [(m, ev) for ev, ms in ka_events for m in ms]
+            pm_mat = np.vstack([self._get_or_encode_market(m, ev, snapshot.rulebooks) for m, ev in pm_sel])
+            ka_mat = np.vstack([self._get_or_encode_market(m, ev, snapshot.rulebooks) for m, ev in ka_sel])
+            sim_mat = pm_mat @ ka_mat.T
+            for i in range(len(pm_sel)):
+                row = sim_mat[i]
+                above_js = np.flatnonzero(row >= self.cross_venue_min_cosine)
+                if len(above_js) == 0:
+                    continue
+                if len(above_js) > top_r:
+                    ord_idx = np.argsort(-row[above_js])
+                    kept_js = above_js[ord_idx[:top_r]]
+                    dropped_js = above_js[ord_idx[top_r:]]
+                    self.last_unexplored_candidate_pairs_count += int(len(dropped_js))
+                    self.last_max_unexplored_cosine = max(
+                        self.last_max_unexplored_cosine, float(row[int(dropped_js[0])])
+                    )
+                else:
+                    kept_js = above_js
+                pm, pev = pm_sel[i]
+                for j in kept_js:
+                    cos_val = float(row[int(j)])
+                    km, kev = ka_sel[int(j)]
+                    scored_pairs.append((cos_val, pm, pev, km, kev))
+            scored_pairs.sort(key=lambda t: t[0], reverse=True)
+        else:
+            # Stage A: 100%-coverage multi-match event-level BLAS matmul in float32 chunks
+            pm_ev_mat = np.vstack([self._get_or_encode_event(ev, snapshot.rulebooks) for ev, _ in pm_events])
+            ka_ev_mat = np.vstack([self._get_or_encode_event(ev, snapshot.rulebooks) for ev, _ in ka_events])
+            ev_hits: list[tuple[float, int, int]] = []
+            chunk_sz = 1000
+            ev_floor = max(0.28, self.cross_venue_min_cosine - 0.12)
+            for start in range(0, len(pm_events), chunk_sz):
+                sub = pm_ev_mat[start : start + chunk_sz] @ ka_ev_mat.T
+                for r_i in range(sub.shape[0]):
+                    row = sub[r_i]
+                    above_js = np.flatnonzero(row >= ev_floor)
+                    if len(above_js) == 0:
+                        continue
+                    if len(above_js) > top_r:
+                        ord_idx = np.argsort(-row[above_js])
+                        kept_js = above_js[ord_idx[:top_r]]
+                        dropped_js = above_js[ord_idx[top_r:]]
+                        self.last_unexplored_event_pairs_count += int(len(dropped_js))
+                        self.last_max_unexplored_cosine = max(
+                            self.last_max_unexplored_cosine, float(row[int(dropped_js[0])])
+                        )
+                    else:
+                        kept_js = above_js
+                    for j in kept_js:
+                        ev_hits.append((float(row[int(j)]), start + r_i, int(j)))
+            ev_hits.sort(key=lambda t: t[0], reverse=True)
 
-        pm_mat = np.vstack(
-            [
-                self.encoder.encode_market(m, event=ev, rulebook=snapshot.rulebooks.get(m.contract_terms_url))
-                for m, ev in pm_sel
-            ]
-        )
-        ka_mat = np.vstack(
-            [
-                self.encoder.encode_market(m, event=ev, rulebook=snapshot.rulebooks.get(m.contract_terms_url))
-                for m, ev in ka_sel
-            ]
-        )
-        # One BLAS matrix multiply computes all O(|PMUS| x |Kalshi|) latent similarities in < 15 ms!
-        sim_mat = pm_mat @ ka_mat.T
-        best_ka_idx = np.argmax(sim_mat, axis=1)
-        best_sims = sim_mat[np.arange(len(pm_sel)), best_ka_idx]
+            if len(ev_hits) > max_stage1_event_pairs:
+                self.last_unexplored_event_pairs_count += len(ev_hits) - max_stage1_event_pairs
+                self.last_max_unexplored_cosine = max(
+                    self.last_max_unexplored_cosine, float(ev_hits[max_stage1_event_pairs][0])
+                )
 
-        # Precompute token sets only for pairs clearing the latent cosine threshold
+            # Stage B: Multi-match child-market scoring inside top matched event pairs
+            for _, pi, ki in ev_hits[:max_stage1_event_pairs]:
+                pev, pm_ms = pm_events[pi]
+                kev, ka_ms = ka_events[ki]
+                pm_m = np.vstack([self._get_or_encode_market(m, pev, snapshot.rulebooks) for m in pm_ms])
+                ka_m = np.vstack([self._get_or_encode_market(m, kev, snapshot.rulebooks) for m in ka_ms])
+                sm = pm_m @ ka_m.T
+                for r_i in range(sm.shape[0]):
+                    row = sm[r_i]
+                    above_js = np.flatnonzero(row >= self.cross_venue_min_cosine)
+                    if len(above_js) == 0:
+                        continue
+                    if len(above_js) > top_r:
+                        ord_idx = np.argsort(-row[above_js])
+                        kept_js = above_js[ord_idx[:top_r]]
+                        dropped_js = above_js[ord_idx[top_r:]]
+                        self.last_unexplored_candidate_pairs_count += int(len(dropped_js))
+                        self.last_max_unexplored_cosine = max(
+                            self.last_max_unexplored_cosine, float(row[int(dropped_js[0])])
+                        )
+                    else:
+                        kept_js = above_js
+                    for j in kept_js:
+                        scored_pairs.append(
+                            (float(row[int(j)]), pm_ms[r_i], pev, ka_ms[int(j)], kev)
+                        )
+            scored_pairs.sort(key=lambda t: t[0], reverse=True)
+
         candidates: list[CrossVenueClashCandidate] = []
-        order = np.argsort(-best_sims)
-        for i in order:
-            cos_val = float(best_sims[i])
-            if cos_val < self.cross_venue_min_cosine:
-                break
-            j = int(best_ka_idx[i])
-            pm, pev = pm_sel[int(i)]
-            km, kev = ka_sel[j]
+        seen_cids: set[str] = set()
+        for cos_val, pm, pev, km, kev in scored_pairs:
+            cid = f"clash:{pm.market_id}::{km.market_id}"
+            if cid in seen_cids:
+                continue
             toks_pm = set(_tokenize_canonical(f"{pev.title} {pm.title} {pm.subtitle}"))
             toks_km = set(_tokenize_canonical(f"{kev.title} {km.title} {km.subtitle}"))
             if not toks_pm or not toks_km:
@@ -523,9 +647,14 @@ class UniversalLatentWorldModel:
             gap_h, src_jacc, clash_div = self._compute_graded_clash_divergence(pm, km, jacc)
             if gap_h is not None and gap_h > self.cross_venue_max_time_gap_hours:
                 continue
+            seen_cids.add(cid)
+            if len(candidates) >= max_candidates:
+                self.last_unexplored_candidate_pairs_count += 1
+                self.last_max_unexplored_cosine = max(self.last_max_unexplored_cosine, float(cos_val))
+                continue
             candidates.append(
                 CrossVenueClashCandidate(
-                    candidate_id=f"clash:{pm.market_id}::{km.market_id}",
+                    candidate_id=cid,
                     pmus_market=pm,
                     kalshi_market=km,
                     pmus_event_title=pev.title,
@@ -538,8 +667,6 @@ class UniversalLatentWorldModel:
                     is_novel_involved=bool(pm.is_novel_listing or km.is_novel_listing),
                 )
             )
-            if len(candidates) >= max_candidates:
-                break
         return candidates
 
     def discover_opra_links(
@@ -583,9 +710,22 @@ class UniversalLatentWorldModel:
                     violation = 0.0
                     m_mid = float(m.midpoint) if m.midpoint is not None else None
 
-                    # If contract has a numeric threshold on the same price scale as the OPRA underlying
-                    # (within 0.3x..3.0x of spot), check exact Breeden-Litzenberger digital envelope!
-                    if m.numeric_threshold is not None and surf.digital_bounds and surf.spot_price > 0:
+                    # If contract has a numeric threshold on the same price scale AND matching fixing horizon
+                    # (`<= 36h` maturity gap — NEVER comparing Dec 2027 options to Dec 2026 contracts!),
+                    # check exact Breeden-Litzenberger digital envelope!
+                    fixing_match = True
+                    if m.close_time_ms is not None and len(str(surf.expiration_date or "")) >= 10:
+                        try:
+                            from datetime import datetime, timezone
+
+                            opt_dt = datetime.strptime(str(surf.expiration_date)[:10], "%Y-%m-%d").replace(
+                                hour=21, minute=0, second=0, tzinfo=timezone.utc
+                            )
+                            gap_h = abs(int(opt_dt.timestamp() * 1000) - int(m.close_time_ms)) / 3_600_000.0
+                            fixing_match = gap_h <= 36.0
+                        except ValueError:
+                            fixing_match = False
+                    if fixing_match and m.numeric_threshold is not None and surf.digital_bounds and surf.spot_price > 0:
                         k_f = float(m.numeric_threshold)
                         spot_f = float(surf.spot_price)
                         if 0.3 * spot_f <= k_f <= 3.0 * spot_f:
@@ -641,9 +781,9 @@ class UniversalLatentWorldModel:
         for s in snapshot.external_signals:
             dedup_sigs[(s.source_family, s.entity_key)] = s
         sigs = list(dedup_sigs.values())
-        sig_mat = np.vstack([self.encoder.encode_external_signal(s) for s in sigs])
+        sig_mat = np.vstack([self.encoder.encode_external_signal(s).astype(np.float32) for s in sigs])
 
-        # Encode balanced event representatives across ALL categories (prioritizing novel listings!)
+        # Score 100% of ALL events across BOTH exchanges using incremental ATMS cached embeddings (ZERO 600-event cap!)
         ev_reps: list[tuple[UniversalMarket, UniversalEvent]] = []
         for ev in snapshot.events:
             rep = next((m for m in ev.markets if m.executable and (m.best_bid is not None or m.best_ask is not None)), None)
@@ -651,9 +791,7 @@ class UniversalLatentWorldModel:
                 ev_reps.append((rep, ev))
         if not ev_reps:
             return []
-        ev_reps.sort(key=lambda pair: (0 if pair[1].is_novel_listing else 1, pair[1].category))
-        ev_reps = ev_reps[:600]
-        ev_mat = np.vstack([self.encoder.encode_event(ev, rulebooks=snapshot.rulebooks) for _, ev in ev_reps])
+        ev_mat = np.vstack([self._get_or_encode_event(ev, snapshot.rulebooks) for _, ev in ev_reps])
 
         sim = sig_mat @ ev_mat.T
         links: list[ExternalSignalLink] = []
@@ -689,6 +827,7 @@ class UniversalLatentWorldModel:
             invalidated_rule_deps=snapshot.invalidated_rule_deps,
             invalidated_obs_deps=snapshot.invalidated_obs_deps,
         )
+        self._invalidate_embedding_caches(snapshot.invalidated_rule_deps)
         clashes = tuple(self.discover_cross_venue_clashes(snapshot))
         opra_links = tuple(self.discover_opra_links(snapshot))
         ext_links = tuple(self.discover_external_signal_links(snapshot))
@@ -703,4 +842,7 @@ class UniversalLatentWorldModel:
             external_signal_links=ext_links,
             novel_market_discoveries=novel_hits,
             atms_invalidated_entries=inv_cnt,
+            unexplored_event_pairs_count=self.last_unexplored_event_pairs_count,
+            unexplored_candidate_pairs_count=self.last_unexplored_candidate_pairs_count,
+            max_unexplored_cosine=round(self.last_max_unexplored_cosine, 4),
         )

@@ -1613,7 +1613,7 @@ def test_neon_safe_l2_unwind_zero_fee_double_count_and_paper_live_isolation(tmp_
     assert eng_paper.scoreboard.paper_completed_realized_pnl_usd == pytest.approx(2.40)
     assert eng_paper.scoreboard.live_completed_realized_pnl_usd == 0.0
 
-    # 3) Persistent AnytimeFillTiltLearner update + checkpoint round-trip (`lr.counts` exact serialization)
+    # 3) Persistent AnytimeFillTiltLearner updated STRICTLY by realized fills (NEVER polling drift!) + checkpoint round-trip
     from semarb.universe.models import UniversalMarket
 
     m_t1 = UniversalMarket(
@@ -1626,8 +1626,14 @@ def test_neon_safe_l2_unwind_zero_fee_double_count_and_paper_live_isolation(tmp_
         title="Tilt Market", best_bid=Fraction("0.51"), best_ask=Fraction("0.55"),
         bid_qty=Fraction(10), ask_qty=Fraction(10),
     )
-    assert eng_paper.update_fill_tilt_from_snapshot_markouts([m_t1]) == 0
-    assert eng_paper.update_fill_tilt_from_snapshot_markouts([m_t2]) == 1
+    # Unconditional midpoint polling MUST NOT touch `fill_tilt_learners`!
+    assert eng_paper.observe_snapshot_midpoints_diagnostic([m_t1]) == 1
+    assert eng_paper.observe_snapshot_midpoints_diagnostic([m_t2]) == 1
+    assert eng_paper.fill_tilt_learners == {}
+    # Realized passive fill markout DOES update `fill_tilt_learners` and round-trips through checkpoint!
+    assert eng_paper.record_realized_fill_markout(
+        market_id="tilt-mkt", fill_side="buy_yes", fill_price=0.48, post_fill_mid=0.53, spread=0.04
+    ) is True
     assert eng_paper.fill_tilt_learners["tilt-mkt"].counts == [1, 0]
     ckpt_file = tmp_path / "ckpt_tilt_roundtrip.json"
     eng_paper.save_checkpoint(ckpt_file)

@@ -72,6 +72,7 @@ from semarb.universe.models import (
     UniversalMarket,
     UniversalSnapshot,
     VenueFeeSchedule,
+    sha256_canonical,
 )
 from semarb.universe.seam_compiler import UniversalSeamCompiler
 
@@ -80,6 +81,7 @@ class DecisionActionKind(str, enum.Enum):
     """Canonical decision classes emitted by the Single-Policy Controller (ZERO `UNEXAMINED` state!)."""
 
     ACT_STRUCTURAL_ARB = "act_structural_arb"
+    ACT_FUNDED_STATISTICAL = "act_funded_statistical"
     PASSIVE_SHARED_BP_QUOTE = "passive_shared_bp_quote"
     QUOTE_LIVE_RFQ = "quote_live_rfq"
     MANAGE_INVENTORY_LOT = "manage_inventory_lot"
@@ -275,6 +277,17 @@ class UniversalBothSidesController:
             if venue_bp <= 0.0:
                 continue
 
+            # Exact O(n) lossless upper-bound screen (`bid_0 >= bid_1 >= ...` and `p - fee(p)` strictly increasing!):
+            # If the sum of top-of-book fee-adjusted bids cannot beat `cardinality_k`, then NO multi-tier
+            # variable-quantity short-YES sub-basket can possibly have positive surplus (`TV = 0` lossless!).
+            eff_bid_upper_bound = sum(
+                max(0.0, float(m.best_bid - fees.taker_fee_upfront(m.best_bid)))
+                for m in spec.markets
+                if m.executable and m.best_bid is not None
+            )
+            if eff_bid_upper_bound <= float(spec.cardinality_k) + 1e-9:
+                continue
+
             # Open-world rulebook safety (`s1-lab/WorldConservativity.lean`):
             # NEVER infer `terms_ok = True` from absence of PDF tie keywords!
             # Only explicit `verified_tie_rule_event_ids` OR exchange-enforced Kalshi MECNET clearing
@@ -289,15 +302,56 @@ class UniversalBothSidesController:
             admissible_ks = spec.admissible_k_bounds or (spec.cardinality_k,)
             worst_tie_buf = 0 if explicitly_verified else max(0, max(admissible_ks) - spec.cardinality_k)
 
+            # P0 FIX (`atmsSoundCacheReuse`): live L2 orderbooks, `has_l2`, `min_trade_qty`, and
+            # `capital_shadow_price_lambda` ARE observations! Hash exact book ladders into `obs_deps`
+            # so ANY 1-tick price, depth, `has_l2`, or shadow-price change forces an exact cache miss
+            # — NEVER emitting a stale executable order after orderbook liquidity shifts!
+            event_book_sig = sha256_canonical(
+                {
+                    "venue": spec.venue.value,
+                    "me": bool(ev.mutually_exclusive),
+                    "crt": str(ev.collateral_return_type or ""),
+                    "k": spec.cardinality_k,
+                    "admissible_ks": list(admissible_ks),
+                    "terms_ok": terms_ok,
+                    "tie_flags": (
+                        spec.relation,
+                        spec.cardinality_source,
+                        spec.has_explicit_tie_clause,
+                    ),
+                    "fees": (
+                        str(fees.taker_coeff_upfront),
+                        str(fees.taker_coeff_net),
+                        bool(fees.collateral_return_enabled),
+                    ),
+                    "funding": (round(venue_bp, 6), round(initial_wealth_usd, 6), round(capital_shadow_price_lambda, 8)),
+                    "markets": [
+                        (
+                            m.market_id,
+                            bool(m.executable),
+                            bool(m.metadata.get("has_l2", True)),
+                            str(m.min_trade_qty),
+                            str(m.best_bid) if m.best_bid is not None else "",
+                            [
+                                (str(lv.price), str(lv.quantity))
+                                for lv in (m.orderbook.bids if m.orderbook is not None else ())
+                            ],
+                        )
+                        for m in sorted(spec.markets, key=lambda x: x.market_id)
+                    ],
+                }
+            )[:32]
+            event_obs_deps = obs_deps | frozenset({f"obs:book:{spec.venue.value}:{spec.event_id}:{event_book_sig}"})
+
             tag = ProvenanceTag(
-                obs_deps=obs_deps,
+                obs_deps=event_obs_deps,
                 rule_deps=spec.rule_doc_deps,
                 hyp_deps=frozenset(
                     {
-                        f"hyp:subbasket:{spec.venue.value}:{spec.event_id}:k={spec.cardinality_k}:ks={admissible_ks}:terms={terms_ok}:bp={round(venue_bp,2)}"
+                        f"hyp:subbasket:{spec.venue.value}:{spec.event_id}:k={spec.cardinality_k}:ks={admissible_ks}:terms={terms_ok}:bp={round(venue_bp,2)}:lam={round(capital_shadow_price_lambda,6)}"
                     }
                 ),
-                strata_version="stage2_pillar7_subbasket_v4_open_world",
+                strata_version="stage2_pillar7_subbasket_v5_exact_book_hash",
             )
             cache_key = f"subbasket:{spec.venue.value}:{spec.event_id}"
             cached = self.atms_cache.get_if_sound(cache_key, tag)
@@ -374,6 +428,14 @@ class UniversalBothSidesController:
 
             pol = lp_res.policy
             # Check `has_l2` STRICTLY on the traded legs in `pol.order_legs` (NEVER deadlocking on untraded tail legs 13..100!)
+            missing_unhydrated_l2 = (
+                spec.venue == VenueKind.PMUS
+                and pol is None
+                and any(
+                    m.best_bid is not None and (m.orderbook is None or m.metadata.get("has_l2") is False)
+                    for m in spec.markets
+                )
+            )
             pmus_l2_unverified = (
                 spec.venue == VenueKind.PMUS
                 and pol is not None
@@ -383,7 +445,10 @@ class UniversalBothSidesController:
                     if leg.instrument_id in mkt_by_id
                 )
             )
-            if pol is not None and pol.settlement_floor_usd > 1e-6:
+            if missing_unhydrated_l2:
+                kind = DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL
+                rec_q = f"fetch_full_l2_depth:{spec.venue.value}:{spec.event_id}"
+            elif pol is not None and pol.settlement_floor_usd > 1e-6:
                 arb_hits += 1
                 if pmus_l2_unverified:
                     kind = DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL
@@ -455,6 +520,8 @@ class UniversalBothSidesController:
         initial_wealth_usd: float,
         committed_obligations: Sequence[CommittedComboObligation] = (),
         capital_shadow_price_lambda: float = 0.0,
+        continuation_value_by_rfq: Mapping[str, float] | None = None,
+        continuation_bounds_by_rfq: Mapping[str, tuple[float, float]] | None = None,
     ) -> tuple[list[BothSidesDecision], list[CoveredRFQQuotePlan]]:
         """Evaluate ALL live RFQs (`2..50` legs) strictly via Exact Residual Coverable-Liability & Rule 5.3(n)."""
         books_by_id: dict[str, OrderBookLadder] = {
@@ -462,10 +529,18 @@ class UniversalBothSidesController:
             for m in snapshot.all_markets
             if m.venue == VenueKind.PMUS and m.orderbook is not None
         }
+        cont_map = continuation_value_by_rfq or {}
+        bounds_map = continuation_bounds_by_rfq or {}
         plans: list[CoveredRFQQuotePlan] = []
         decisions: list[BothSidesDecision] = []
 
         for r in snapshot.rfqs:
+            cont_val = cont_map.get(r.rfq_id)
+            if cont_val is None:
+                cont_val = cont_map.get(r.combo_symbol)
+            cont_bnds = bounds_map.get(r.rfq_id)
+            if cont_bnds is None:
+                cont_bnds = bounds_map.get(r.combo_symbol)
             plan = price_covered_rfq_two_sided(
                 r,
                 owned_inventory=owned_inventory,
@@ -474,6 +549,8 @@ class UniversalBothSidesController:
                 pmus_fees=self.pmus_fees,
                 initial_wealth_usd=initial_wealth_usd,
                 capital_shadow_price_lambda=capital_shadow_price_lambda,
+                continuation_value_unit=cont_val,
+                continuation_value_bounds=cont_bnds,
             )
             if plan is None:
                 continue
@@ -483,9 +560,32 @@ class UniversalBothSidesController:
                 continue
 
             ask_floor_diag = float(pol.diagnostics.get("ask_side_floor_usd", 0.0))
+            ev_interval = pol.diagnostics.get("expected_pnl_interval_usd")
+            ub_surplus = (
+                float(max(ev_interval))
+                if isinstance(ev_interval, (list, tuple)) and ev_interval
+                else max(ask_floor_diag, float(pol.expected_pnl_usd))
+            )
+            cont_width = float(pol.diagnostics.get("continuation_range_width_unit", 0.0))
+            is_interval_dom = bool(pol.diagnostics.get("interval_dominant_quote", False))
+            q_req = float(plan.requested_qty_contracts or 0.0)
             if pol.executable_ready and ask_floor_diag > 1e-6:
                 kind = DecisionActionKind.QUOTE_LIVE_RFQ
-                rec_q = None
+                # Actionable uncertainty (`interval_dominant_residual_reservation`):
+                # Quote immediately at the dominant upper-bound ask AND simultaneously expose the exact
+                # evidence query that can tighten `[V_lo, V_hi]` and unlock price improvement!
+                if is_interval_dom and cont_width > 1e-4:
+                    rec_q = f"tighten_residual_continuation_range:{plan.combo_symbol}"
+                    ub_surplus = max(ub_surplus, ask_floor_diag + q_req * cont_width)
+                else:
+                    rec_q = None
+            elif (
+                plan.best_preexisting_cover is not None
+                and pol.block_reason == "uncalibrated_residual_continuation_value"
+            ):
+                kind = DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL
+                rec_q = f"calibrate_residual_continuation_value:{plan.combo_symbol}"
+                ub_surplus = max(ub_surplus, q_req * float(plan.frechet_upper_bound))
             elif plan.best_independent_market_cover is not None and (plan.first_sale_floor_per_100_usd or 0.0) > 0.0:
                 # Non-executable reference: Rule 5.3(n)(vii) forbids pre-hedging on RFQ info!
                 kind = DecisionActionKind.PASS
@@ -515,8 +615,8 @@ class UniversalBothSidesController:
                     certified_net_surplus_after_rebate_usd=pol.settlement_floor_usd,
                     reverse_kl_optimal_fraction=round(pol.incremental_buying_power_usd / max(1e-9, initial_wealth_usd), 6),
                     reverse_kl_robust_log_growth=pol.robust_log_growth,
-                    upper_bound_surplus_usd=round(pol.expected_pnl_usd, 6),
-                    remaining_improvement_gap_usd=round(max(0.0, pol.expected_pnl_usd - pol.settlement_floor_usd), 6),
+                    upper_bound_surplus_usd=round(ub_surplus, 6),
+                    remaining_improvement_gap_usd=round(max(0.0, ub_surplus - pol.settlement_floor_usd), 6),
                     funded_voi_nats=0.0,
                     funded_voi_mi_nats=0.0,
                     recommended_signal_query=rec_q,
@@ -621,25 +721,117 @@ class UniversalBothSidesController:
         """
         out: list[BothSidesDecision] = []
         w0 = float(init_wealth)
+        events_by_key = {(e.venue, e.event_id): e for e in snapshot.events}
+        mkt_step_by_venue_id = {(m.venue, m.market_id): m.min_trade_qty for m in snapshot.all_markets}
+        max_stat_drawdown = 0.20 * w0
 
-        for b in self.seam_compiler.compile_snapshot(snapshot):
-            if b.ftap_arbitrage_free:
+        for b in self.seam_compiler.compile_snapshot(snapshot, only_potential_arbitrage=True):
+            belief_calibrated = bool(b.packet.provenance.get("belief_calibrated", False))
+            law_kind = str(b.packet.provenance.get("law_kind") or ("physical_P" if belief_calibrated else "uncalibrated_market_mid"))
+            if (
+                b.ftap_arbitrage_free
+                and not belief_calibrated
+                and not b.packet.ambiguity.linear_constraints
+                and b.unexplored_surplus_upper_bound_usd <= 1e-6
+            ):
                 continue
+
+            ev_obj = events_by_key.get((b.venue, b.event_id))
+            fees = self.pmus_fees if b.venue == VenueKind.PMUS else self.kalshi_fees
+
+            # Canonical Economic Quotient Digest (`quotient_cache_world_extension_unsound`):
+            # Hash the COMPLETE mathematical input domain `(Ω, C, P_S1, Δ, Margin, Cal, LawKind, Fees, FullL2,
+            # Budgets, W0, ReverseKL, Unexplored)` so ANY change in governing worlds, payoffs, laws, or books
+            # forces an exact fresh solve — NEVER returning a stale certificate after a rule/world change!
+            quotient_payload = {
+                "worlds": [w.world_id for w in b.packet.worlds],
+                "contracts": [
+                    (
+                        c.contract_id,
+                        c.venue.value,
+                        bool(c.executable),
+                        tuple(str(x) for x in c.payoff_by_world),
+                    )
+                    for c in b.packet.contracts
+                ],
+                "p_s1": [round(float(x), 12) for x in b.packet.p_s1],
+                "ambiguity": {
+                    "kl_radius": round(float(b.packet.ambiguity.kl_radius), 12),
+                    "include_p_s1": bool(b.packet.ambiguity.include_p_s1),
+                    "is_non_convex": bool(b.packet.ambiguity.is_non_convex_family),
+                    "explicit_laws": [
+                        [round(float(x), 12) for x in lw]
+                        for lw in b.packet.ambiguity.explicit_laws
+                    ],
+                    "linear_constraints": [
+                        (tuple(round(float(x), 12) for x in lc.row), round(float(lc.rhs), 12))
+                        for lc in b.packet.ambiguity.linear_constraints
+                    ],
+                },
+                "margin": b.packet.margin_structure,
+                "belief_cal": belief_calibrated,
+                "law_kind": law_kind,
+                "fees": (
+                    str(fees.taker_coeff_upfront),
+                    str(fees.taker_coeff_net),
+                    str(fees.maker_coeff),
+                    bool(fees.collateral_return_enabled),
+                ),
+                "l2": [
+                    (
+                        cid,
+                        bool(
+                            ev_obj is not None
+                            and any(m.market_id == cid and m.metadata.get("has_l2") is True for m in ev_obj.markets)
+                        ),
+                        str(mkt_step_by_venue_id.get((b.venue, cid), Fraction(1, 100))),
+                        tuple((str(lv.price), str(lv.quantity)) for lv in bk.bids),
+                        tuple((str(lv.price), str(lv.quantity)) for lv in bk.asks),
+                    )
+                    for cid, bk in sorted(b.books_by_contract.items())
+                ],
+                "budgets": [(v.value, str(bv)) for v, bv in sorted(budgets.items(), key=lambda kv: kv[0].value)],
+                "init_wealth": str(init_wealth),
+                "reverse_kl": round(self.reverse_kl_radius, 12),
+                "unexplored": (b.unexplored_outcomes_count, round(b.unexplored_surplus_upper_bound_usd, 6)),
+            }
+            cluster_obs_hash = sha256_canonical(quotient_payload)[:32]
+            cluster_cache_key = f"cluster_sp:{b.packet.packet_id}"
+            cluster_tag = ProvenanceTag(
+                obs_deps=(
+                    (b.packet.provenance_tag.obs_deps if b.packet.provenance_tag is not None else frozenset())
+                    | frozenset({f"obs:cluster_quotient:{b.packet.packet_id}:{cluster_obs_hash}"})
+                ),
+                rule_deps=(
+                    b.packet.provenance_tag.rule_deps
+                    if b.packet.provenance_tag is not None
+                    else (ev_obj.rule_doc_deps if ev_obj is not None else frozenset())
+                ),
+                hyp_deps=frozenset(
+                    {
+                        f"hyp:cluster_sp:{b.packet.packet_id}:{cluster_obs_hash}",
+                    }
+                ),
+                strata_version="stage2_pillar7_cluster_sp_v3_complete_quotient",
+            )
+            cached_cluster_dec = self.atms_cache.get_if_sound(cluster_cache_key, cluster_tag)
+            if cached_cluster_dec is not None:
+                if isinstance(cached_cluster_dec, BothSidesDecision):
+                    out.append(replace(cached_cluster_dec, from_atms_cache=True))
+                continue
+
             try:
                 ev_res = evaluate_s1_packet(b.packet, b.books_by_contract, budgets, initial_wealth=init_wealth)
             except ValueError:
                 continue
 
             # Reconstruct ONE concrete policy STRICTLY from `robust_log_growth_result.submissions`!
-            rob = ev_res.robust_log_growth_result
-            fees = self.pmus_fees if b.venue == VenueKind.PMUS else self.kalshi_fees
             n_w = len(b.packet.worlds)
             contract_by_id = {c.contract_id: c for c in b.packet.contracts}
 
             order_legs: list[ConcreteOrderLeg] = []
             scenario_pnls = [0.0] * n_w
             leg_pnls_by_world: list[list[Fraction]] = [[] for _ in range(n_w)]
-            mkt_step_by_id = {m.market_id: m.min_trade_qty for m in snapshot.all_markets if m.venue == b.venue}
 
             for cid, net_q in ev_res.net_position_by_contract.items():
                 if abs(net_q) < 1e-4:
@@ -654,7 +846,7 @@ class UniversalBothSidesController:
                 if not tiers:
                     continue
                 # Walk FULL multi-tier L2 ladder (NEVER clamp to level 0!)
-                step = mkt_step_by_id.get(cid, Fraction(1, 100))
+                step = mkt_step_by_venue_id.get((b.venue, cid), Fraction(1, 100))
                 avail_depth = sum((lv.quantity for lv in tiers), Fraction(0))
                 q_frac = _floor_to_step(min(abs(net_q), float(avail_depth)), step)
                 if q_frac <= 0:
@@ -685,6 +877,36 @@ class UniversalBothSidesController:
                     leg_pnls_by_world[w].append(leg_w)
 
             if not order_legs:
+                if b.unexplored_surplus_upper_bound_usd > 1e-6:
+                    unexp_dec = BothSidesDecision(
+                        decision_id=b.packet.packet_id,
+                        action_kind=DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL,
+                        strategy_family=("me_cluster" if b.packet.packet_id.startswith("me:") else "dir_ladder"),
+                        category=b.category,
+                        venues=(b.venue,),
+                        calibration_kind=CalibrationKind.UNCALIBRATED_PRIOR,
+                        funded_policy=None,
+                        legs=(),
+                        certified_gross_surplus_usd=0.0,
+                        certified_net_surplus_upfront_usd=0.0,
+                        certified_net_surplus_after_rebate_usd=0.0,
+                        reverse_kl_optimal_fraction=0.0,
+                        reverse_kl_robust_log_growth=0.0,
+                        upper_bound_surplus_usd=round(b.unexplored_surplus_upper_bound_usd, 6),
+                        remaining_improvement_gap_usd=round(b.unexplored_surplus_upper_bound_usd, 6),
+                        funded_voi_nats=0.0,
+                        funded_voi_mi_nats=0.0,
+                        recommended_signal_query=f"expand_truncated_me_outcomes:{b.venue.value}:{b.event_id}",
+                        provenance_tag=cluster_tag,
+                        diagnostics={
+                            "unexplored_outcomes_count": b.unexplored_outcomes_count,
+                            "unexplored_surplus_upper_bound_usd": round(b.unexplored_surplus_upper_bound_usd, 6),
+                        },
+                    )
+                    self.atms_cache.store(cluster_cache_key, cluster_tag, unexp_dec, now_ms=snapshot.captured_at_ms)
+                    out.append(unexp_dec)
+                else:
+                    self.atms_cache.store(cluster_cache_key, cluster_tag, "no_legs", now_ms=snapshot.captured_at_ms)
                 continue
 
             # Exact Pillar 2 O(n) partial-fill worst-case risk across ALL worlds & 2^n - 2 proper subsets!
@@ -696,14 +918,25 @@ class UniversalBothSidesController:
             else:
                 max_pf_loss = float(order_legs[0].buying_power_usd)
 
-            ev_obj = next((e for e in snapshot.events if e.venue == b.venue and e.event_id == b.event_id), None)
             pmus_l2_unverified = bool(
                 b.venue == VenueKind.PMUS
                 and ev_obj is not None
                 and any(m.metadata.get("has_l2") is False for m in ev_obj.markets if m.market_id in b.books_by_contract)
             )
-            block = "pmus_l2_depth_unverified" if pmus_l2_unverified else None
-            cal = CalibrationKind.SETTLEMENT_FLOOR_CERTIFIED if min(scenario_pnls) > 1e-6 else CalibrationKind.UNCALIBRATED_PRIOR
+            min_pnl = min(scenario_pnls)
+            phys_law_calibrated = bool(belief_calibrated and law_kind == "physical_P")
+            if min_pnl > 1e-6:
+                cal = CalibrationKind.SETTLEMENT_FLOOR_CERTIFIED
+            elif phys_law_calibrated:
+                cal = CalibrationKind.EMPIRICAL_CALIBRATED
+            else:
+                cal = CalibrationKind.UNCALIBRATED_PRIOR
+
+            block: str | None = None
+            if pmus_l2_unverified:
+                block = "pmus_l2_depth_unverified"
+            elif cal is CalibrationKind.EMPIRICAL_CALIBRATED and max(0.0, -min_pnl) > max_stat_drawdown:
+                block = f"statistical_drawdown_exceeds_budget:{-min_pnl:.4f}>{max_stat_drawdown:.4f}"
 
             pol = FundedPolicy.from_scenario_payoffs(
                 policy_id=b.packet.packet_id,
@@ -722,45 +955,72 @@ class UniversalBothSidesController:
                 initial_wealth_usd=w0,
                 kl_radius=self.reverse_kl_radius,
                 block_reason=block,
-                diagnostics={"lp_reference_upper_bound_usd": round(float(ev_res.unified_linear_result.primal_value), 6)},
+                diagnostics={
+                    "lp_reference_upper_bound_usd": round(float(ev_res.unified_linear_result.primal_value), 6),
+                    "belief_calibrated": phys_law_calibrated,
+                    "law_kind": law_kind,
+                    "calibration_source": b.packet.provenance.get("calibration_source", ""),
+                    "opra_fixing_gap_hours": b.packet.provenance.get("opra_fixing_gap_hours"),
+                    "orientation": b.packet.provenance.get("orientation"),
+                    "unexplored_outcomes_count": b.unexplored_outcomes_count,
+                    "unexplored_surplus_upper_bound_usd": round(b.unexplored_surplus_upper_bound_usd, 6),
+                },
             )
 
+            lp_ub = max(float(ev_res.unified_linear_result.primal_value), b.unexplored_surplus_upper_bound_usd)
             if pol.settlement_floor_usd > 1e-6 and pol.executable_ready:
                 kind = DecisionActionKind.ACT_STRUCTURAL_ARB
                 rec_q = None
-            elif pol.settlement_floor_usd > 1e-6 and pmus_l2_unverified:
+            elif (
+                pol.calibration_kind is CalibrationKind.EMPIRICAL_CALIBRATED
+                and phys_law_calibrated
+                and pol.executable_ready
+                and pol.robust_log_growth > 1e-9
+            ):
+                # Tier-2 funded statistical trade: verified physical P law (`Separate-(P, Q)`) & L_eps > 0!
+                kind = DecisionActionKind.ACT_FUNDED_STATISTICAL
+                rec_q = None
+            elif pmus_l2_unverified and (pol.settlement_floor_usd > 1e-6 or lp_ub > 1e-6):
                 kind = DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL
                 rec_q = f"fetch_full_l2_depth:{b.venue.value}:{b.event_id}"
+            elif lp_ub > 1e-6 and law_kind == "risk_neutral_Q":
+                # Risk-neutral Q law signal without physical P bridge (`separate_pq_es_bound`)!
+                kind = DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL
+                rec_q = f"bridge_Q_to_P_or_hedge_opra:{b.venue.value}:{b.event_id}"
+            elif lp_ub > 1e-6 and not phys_law_calibrated:
+                # Retain upper bound & exact calibration/evidence query instead of silently collapsing to PASS!
+                kind = DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL
+                rec_q = f"calibrate_cluster_belief:{b.venue.value}:{b.event_id}"
             else:
                 kind = DecisionActionKind.PASS
                 rec_q = None
 
             gross = round(pol.settlement_floor_usd + pol.total_upfront_fee_usd, 6)
             net_reb = round(gross - pol.total_net_fee_usd, 6)
-            out.append(
-                BothSidesDecision(
-                    decision_id=pol.policy_id,
-                    action_kind=kind,
-                    strategy_family=pol.strategy_family,
-                    category=b.category,
-                    venues=(b.venue,),
-                    calibration_kind=pol.calibration_kind,
-                    funded_policy=pol,
-                    legs=_legs_from_policy(pol),
-                    certified_gross_surplus_usd=gross,
-                    certified_net_surplus_upfront_usd=pol.settlement_floor_usd,
-                    certified_net_surplus_after_rebate_usd=net_reb,
-                    reverse_kl_optimal_fraction=round(pol.incremental_buying_power_usd / max(1e-9, w0), 6),
-                    reverse_kl_robust_log_growth=pol.robust_log_growth,
-                    upper_bound_surplus_usd=round(max(pol.settlement_floor_usd, float(ev_res.unified_linear_result.primal_value)), 6),
-                    remaining_improvement_gap_usd=round(max(0.0, float(ev_res.unified_linear_result.primal_value) - pol.settlement_floor_usd), 6),
-                    funded_voi_nats=0.0,
-                    funded_voi_mi_nats=0.0,
-                    recommended_signal_query=rec_q,
-                    provenance_tag=b.packet.provenance_tag,
-                    diagnostics=pol.diagnostics,
-                )
+            dec_obj = BothSidesDecision(
+                decision_id=pol.policy_id,
+                action_kind=kind,
+                strategy_family=pol.strategy_family,
+                category=b.category,
+                venues=(b.venue,),
+                calibration_kind=pol.calibration_kind,
+                funded_policy=pol,
+                legs=_legs_from_policy(pol),
+                certified_gross_surplus_usd=gross,
+                certified_net_surplus_upfront_usd=pol.settlement_floor_usd,
+                certified_net_surplus_after_rebate_usd=net_reb,
+                reverse_kl_optimal_fraction=round(pol.incremental_buying_power_usd / max(1e-9, w0), 6),
+                reverse_kl_robust_log_growth=pol.robust_log_growth,
+                upper_bound_surplus_usd=round(max(pol.settlement_floor_usd, float(ev_res.unified_linear_result.primal_value)), 6),
+                remaining_improvement_gap_usd=round(max(0.0, float(ev_res.unified_linear_result.primal_value) - pol.settlement_floor_usd), 6),
+                funded_voi_nats=0.0,
+                funded_voi_mi_nats=0.0,
+                recommended_signal_query=rec_q,
+                provenance_tag=cluster_tag,
+                diagnostics=pol.diagnostics,
             )
+            self.atms_cache.store(cluster_cache_key, cluster_tag, dec_obj, now_ms=snapshot.captured_at_ms)
+            out.append(dec_obj)
         return out
 
     def _evaluate_opra_valuation_signals(
@@ -1061,6 +1321,8 @@ class UniversalBothSidesController:
         capital_shadow_price_lambda: float = 0.0,
         empirical_fill_tilt_by_market: Mapping[str, AnytimeFillTiltLearner] | None = None,
         public_rfq_trade_cover_value_by_market: Mapping[str, float | PublicCoverDemandEvidence] | None = None,
+        continuation_value_by_rfq: Mapping[str, float] | None = None,
+        continuation_bounds_by_rfq: Mapping[str, tuple[float, float]] | None = None,
     ) -> ControllerCycleSummary:
         """Execute ONE complete Single-Policy Stage 2 cycle over `snapshot` + `owned_inventory`."""
         discovery = self.world_model.analyze_snapshot(snapshot)
@@ -1096,6 +1358,8 @@ class UniversalBothSidesController:
             initial_wealth_usd=w0,
             committed_obligations=committed_obligations,
             capital_shadow_price_lambda=capital_shadow_price_lambda,
+            continuation_value_by_rfq=continuation_value_by_rfq,
+            continuation_bounds_by_rfq=continuation_bounds_by_rfq,
         )
         decisions.extend(rfq_decs)
 
@@ -1131,6 +1395,9 @@ class UniversalBothSidesController:
                 fair_prob_estimate=fair_p,
                 hours_to_settlement=hrs,
                 matching_covered_rfq=rfq_by_cover_leg.get(lot.instrument_id),
+                owned_inventory=owned_inventory,
+                committed_obligations=committed_obligations,
+                min_trade_qty=(m_obj.min_trade_qty if m_obj is not None else Fraction(1, 100)),
             )
             lot_key = lot.lot_id or f"{lot.venue.value}:{lot.instrument_id}"
             lot_conts[lot_key] = opts
@@ -1140,6 +1407,7 @@ class UniversalBothSidesController:
                 if (
                     best.action is LotActionKind.CROSS_EXIT
                     and best.limit_price is not None
+                    and best.exit_qty > 0.0
                     and hold is not None
                     and (
                         best.guaranteed_floor_vs_entry_usd > max(0.0, hold.guaranteed_floor_vs_entry_usd) + 1e-4
@@ -1149,12 +1417,15 @@ class UniversalBothSidesController:
                     close_side = "sell_yes" if lot.net_qty > 0 else "buy_yes"
                     sched = self.pmus_fees if lot.venue is VenueKind.PMUS else self.kalshi_fees
                     px_f = Fraction(best.limit_price).limit_denominator(10_000)
-                    f_up = sched.taker_fee_upfront(px_f, abs(lot.net_qty))
+                    q_exit_f = min(abs(lot.net_qty), Fraction(best.exit_qty).limit_denominator(10_000))
+                    if q_exit_f <= 0:
+                        continue
+                    f_up = sched.taker_fee_upfront(px_f, q_exit_f)
                     exit_leg = ConcreteOrderLeg(
                         venue=lot.venue,
                         instrument_id=lot.instrument_id,
                         side=close_side,
-                        quantity=abs(lot.net_qty),
+                        quantity=q_exit_f,
                         limit_price=px_f,
                         post_only=False,
                         is_combo=lot.is_combo,

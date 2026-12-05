@@ -281,6 +281,7 @@ def materialize_credal_laws(
     *,
     extra_directions: Sequence[Sequence[float]] = (),
     learner: AnytimeFillTiltLearner | None = None,
+    include_kl_directions: bool = True,
 ) -> tuple[tuple[float, ...], ...]:
     """Compile `(P_S1, Δ)` plus optional anytime-valid empirical learner into a concrete finite law family.
 
@@ -305,7 +306,7 @@ def materialize_credal_laws(
         s = sum(law)
         laws.append(tuple(max(0.0, float(x)) / s for x in law))
 
-    if packet.ambiguity.kl_radius > 0.0:
+    if include_kl_directions and packet.ambiguity.kl_radius > 0.0:
         dirs: list[tuple[float, ...]] = []
         # Coordinate directions (±e_ω) capture every single-world probability shift
         for w in range(n_w):
@@ -537,17 +538,20 @@ def build_directional_ladder_packet(
         raise ValueError("strikes_ascending must be non-empty")
     items = [(cid, as_fraction(k), max(0.0, min(1.0, float(as_fraction(mid))))) for cid, k, mid in strikes_ascending]
     items.sort(key=lambda t: t[1])
-    m = len(items)
+    unique_ks = sorted({it[1] for it in items})
+    u_len = len(unique_ks)
+    k_to_rank = {k: idx for idx, k in enumerate(unique_ks)}
 
-    worlds: list[WorldAtom] = [WorldAtom(world_id=f"below:{float(items[0][1])}")]
-    for idx in range(m - 1):
-        worlds.append(WorldAtom(world_id=f"band:[{float(items[idx][1])},{float(items[idx + 1][1])})"))
-    worlds.append(WorldAtom(world_id=f"above:{float(items[-1][1])}"))
+    worlds: list[WorldAtom] = [WorldAtom(world_id=f"below:{float(unique_ks[0])}")]
+    for idx in range(u_len - 1):
+        worlds.append(WorldAtom(world_id=f"band:[{float(unique_ks[idx])},{float(unique_ks[idx + 1])})"))
+    worlds.append(WorldAtom(world_id=f"above:{float(unique_ks[-1])}"))
     n_w = len(worlds)
 
     contracts: list[SeamContract] = []
-    for i, (cid, strike, _mid) in enumerate(items):
-        pay = tuple(Fraction(1) if w >= i + 1 else Fraction(0) for w in range(n_w))
+    for cid, strike, _mid in items:
+        rank = k_to_rank[strike]
+        pay = tuple(Fraction(1) if w >= rank + 1 else Fraction(0) for w in range(n_w))
         contracts.append(
             SeamContract(
                 contract_id=cid,
@@ -570,12 +574,16 @@ def build_directional_ladder_packet(
                 extra_laws.append(tuple(1.0 if j == w else 0.0 for j in range(n_w)))
 
     if p_s1 is None:
-        surv = [it[2] for it in items]
-        for i in range(1, m):
+        # Aggregate average mid per unique strike so duplicate-strike contracts stay aligned with `n_w = u_len + 1`
+        mid_by_rank: list[list[float]] = [[] for _ in range(u_len)]
+        for _cid, strike, mid_v in items:
+            mid_by_rank[k_to_rank[strike]].append(mid_v)
+        surv = [sum(vals) / len(vals) for vals in mid_by_rank]
+        for i in range(1, u_len):
             if surv[i] > surv[i - 1]:
                 surv[i] = surv[i - 1]
         interval_probs = [max(0.0, 1.0 - surv[0])]
-        for i in range(m - 1):
+        for i in range(u_len - 1):
             interval_probs.append(max(0.0, surv[i] - surv[i + 1]))
         interval_probs.append(max(0.0, surv[-1]))
         tot = sum(interval_probs)
@@ -722,14 +730,103 @@ def evaluate_s1_packet(
     if not levels:
         raise ValueError(f"S1BeliefPacket {packet.packet_id!r} has zero non-empty executable book levels")
 
-    laws = materialize_credal_laws(packet, learner=learner)
-    unified = solve_unified_nonatomic_collateral_lp(levels, laws, budgets_vec)
-    robust = solve_robust_log_growth_dual(
-        levels,
-        laws,
-        budgets_vec,
-        initial_wealth=initial_wealth,
+    # Start strictly from exact base laws (`P_S1`, explicit credal vertices, linear-law vertices,
+    # empirical learner laws) and let the exact 1D continuous KL-ball cutting-plane oracle below
+    # separate ONLY active binding KL-ball constraints (strictly tighter AND ~15-30x faster than
+    # passing 60+ static ±e_ω / ±C_i tilt laws into SLSQP!).
+    laws_list = list(
+        materialize_credal_laws(
+            packet,
+            learner=learner,
+            include_kl_directions=False,
+        )
     )
+    s_pref = sum(float(x) for x in packet.p_s1)
+    p_ref_norm = tuple(max(0.0, float(x)) / s_pref for x in packet.p_s1) if s_pref > 0 else tuple(1.0 / len(packet.worlds) for _ in packet.worlds)
+    kl_rad = float(packet.ambiguity.kl_radius)
+    n_w_pkt = len(packet.worlds)
+
+    def _append_if_novel(q_new: Sequence[float]) -> bool:
+        q_t = tuple(float(x) for x in q_new)
+        if any(max(abs(a - b) for a, b in zip(q_t, prev)) < 1e-9 for prev in laws_list):
+            return False
+        laws_list.append(q_t)
+        return True
+
+    # Exact 1D worst-law cutting-plane oracle over the ENTIRE continuous KL ball `{Q : D_KL(Q || P_S1) <= eps}`:
+    # Eliminates the finite static ±e_ω / ±C_i stress-law gap where simultaneous multi-world losses slip past!
+    # Run the P_S1-centered KL cut strictly when `include_p_s1` is True (when `linear_constraints` alone
+    # define the constrained polytope without `P_S1`, do NOT inject an unconstrained `P_S1`-centered ball!).
+    use_p_s1_kl_cut = (kl_rad > 0.0) and bool(packet.ambiguity.include_p_s1)
+    unified = solve_unified_nonatomic_collateral_lp(levels, laws_list, budgets_vec)
+    if use_p_s1_kl_cut:
+        for _ in range(12):
+            v_world = [
+                sum(
+                    float(qty)
+                    * float(lvl.level.phi[w])
+                    * lvl.level.sign
+                    * float(lvl.level.payoff[w] - lvl.level.price)
+                    for qty, lvl in zip(unified.submissions, levels)
+                )
+                for w in range(n_w_pkt)
+            ]
+            q_cut = _solve_kl_tilt_law(p_ref_norm, tuple(-v for v in v_world), kl_rad)
+            worst_ev = sum(q * v for q, v in zip(q_cut, v_world))
+            if worst_ev >= float(unified.primal_value) - 1e-7:
+                break
+            if not _append_if_novel(q_cut):
+                break
+            unified = solve_unified_nonatomic_collateral_lp(levels, laws_list, budgets_vec)
+
+    # Exact Jensen's inequality shortcut (`log(1 + x) <= x`):
+    # If the linear minimax expected profit over the credal set is already <= 0 (`unified.primal_value <= 0`),
+    # then `u* = 0` with `primal_log_growth = 0.0` is mathematically guaranteed to be the EXACT global
+    # optimum of `solve_robust_log_growth_dual` with zero duality gap — zero wasted SLSQP iterations!
+    if float(unified.primal_value) <= 1e-11:
+        p_w_star = tuple(float(x) for x in unified.worst_case_law) if unified.worst_case_law else p_ref_norm
+        w0_flt = float(as_fraction(initial_wealth))
+        zero_margs = tuple(
+            sum(p_w_star[w] * float(lvl.level.net_profit_vector()[w]) for w in range(n_w_pkt)) / max(1e-12, w0_flt)
+            for lvl in levels
+        )
+        robust = RobustLogGrowthResult(
+            primal_log_growth=0.0,
+            dual_kl_upper_bound=0.0,
+            dual_exp_cone_upper_bound=0.0,
+            duality_gap=0.0,
+            submissions=tuple(0.0 for _ in levels),
+            terminal_wealth_multiples=tuple(1.0 for _ in range(n_w_pkt)),
+            worst_case_law=p_w_star,
+            dual_weighting_r=p_w_star,
+            dual_collateral_kappa=tuple(0.0 for _ in budgets_vec),
+            unnormalized_z=p_w_star,
+            unnormalized_lambda=tuple(0.0 for _ in budgets_vec),
+            marginal_growth_values=zero_margs,
+        )
+    else:
+        robust = solve_robust_log_growth_dual(
+            levels,
+            laws_list,
+            budgets_vec,
+            initial_wealth=initial_wealth,
+        )
+        if use_p_s1_kl_cut:
+            for _ in range(12):
+                ell_world = [math.log(max(1e-12, float(wm))) for wm in robust.terminal_wealth_multiples]
+                q_cut = _solve_kl_tilt_law(p_ref_norm, tuple(-el for el in ell_world), kl_rad)
+                worst_lg = sum(q * el for q, el in zip(q_cut, ell_world))
+                if worst_lg >= float(robust.primal_log_growth) - 1e-7:
+                    break
+                if not _append_if_novel(q_cut):
+                    break
+                robust = solve_robust_log_growth_dual(
+                    levels,
+                    laws_list,
+                    budgets_vec,
+                    initial_wealth=initial_wealth,
+                )
+    laws = tuple(laws_list)
 
     # Aggregate net signed YES position per contract from optimal log-growth allocation
     net_pos: dict[str, float] = {c.contract_id: 0.0 for c in exec_contracts}

@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from fractions import Fraction
 import json
 import math
@@ -73,6 +73,8 @@ class UniversalShadowTapeStore:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(self.db_path))
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA synchronous=NORMAL")
         self._init_schema()
 
     def close(self) -> None:
@@ -185,6 +187,9 @@ class UniversalShadowTapeStore:
             """
         )
         self.conn.commit()
+        existing_snap_cols = {row[1] for row in self.conn.execute("PRAGMA table_info(snapshots)").fetchall()}
+        if "coverage_json" not in existing_snap_cols:
+            self.conn.execute("ALTER TABLE snapshots ADD COLUMN coverage_json TEXT")
         existing_cols = {row[1] for row in self.conn.execute("PRAGMA table_info(rfqs)").fetchall()}
         for col_name, col_type in (
             ("order_qty_contracts", "REAL"),
@@ -203,11 +208,12 @@ class UniversalShadowTapeStore:
         rfq_analyses: Sequence[LiveRFQAnalysis] = (),
     ) -> None:
         cur = self.conn.cursor()
+        cov_json = json.dumps(asdict(snapshot.coverage), sort_keys=True) if snapshot.coverage is not None else None
         cur.execute(
             """
             INSERT OR REPLACE INTO snapshots
-            (snapshot_id, captured_at_ms, category_summary_json, novel_events_count, novel_markets_count, inv_rules_count, inv_obs_count)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            (snapshot_id, captured_at_ms, category_summary_json, novel_events_count, novel_markets_count, inv_rules_count, inv_obs_count, coverage_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 snapshot.snapshot_id,
@@ -217,6 +223,7 @@ class UniversalShadowTapeStore:
                 len(snapshot.novel_market_ids),
                 len(snapshot.invalidated_rule_deps),
                 len(snapshot.invalidated_obs_deps),
+                cov_json,
             ),
         )
         cur.executemany(
@@ -241,6 +248,20 @@ class UniversalShadowTapeStore:
                 for ev in snapshot.events
             ],
         )
+        all_mkts = snapshot.all_markets
+        # On massive 100%-universe passes (~110k markets), keep all PMUS markets, all novel listings,
+        # all L2-hydrated markets, and all quoted Kalshi markets while omitting dead unquoted shell contracts.
+        if len(all_mkts) > 20_000:
+            persist_mkts = [
+                m
+                for m in all_mkts
+                if m.venue is VenueKind.PMUS
+                or m.is_novel_listing
+                or m.metadata.get("has_l2") is True
+                or (m.best_bid is not None and m.best_ask is not None)
+            ]
+        else:
+            persist_mkts = list(all_mkts)
         cur.executemany(
             """
             INSERT INTO markets
@@ -264,7 +285,7 @@ class UniversalShadowTapeStore:
                     int(m.is_novel_listing),
                     m.contract_terms_url,
                 )
-                for m in snapshot.all_markets
+                for m in persist_mkts
             ],
         )
 
@@ -472,6 +493,8 @@ class UniversalShadowReport:
     # Online E-process status
     eprocess_wealth: float
     eprocess_alert_triggered: bool
+    # Fail-closed Layer 1-3 catalog completeness certificate
+    catalog_coverage: Mapping[str, Any] = field(default_factory=dict)
 
 
 def evaluate_universal_snapshot(
@@ -486,7 +509,48 @@ def evaluate_universal_snapshot(
 ) -> tuple[UniversalShadowReport, list[LiveRFQAnalysis]]:
     """Run the full Stage 1 zero-proxy Pillar 1–6 read-only evaluation on a `UniversalSnapshot`."""
     compiler = UniversalSeamCompiler(pmus_fees=pmus_fees, kalshi_fees=kalshi_fees)
-    bundles = compiler.compile_snapshot(snapshot)
+    # Losslessly compile 100% of potential-arbitrage clusters across ALL ~17,000 events first,
+    # then add a balanced cross-category sample of arb-free clusters for the FTAP zero-fake-EV audit!
+    bundles = compiler.compile_snapshot(snapshot, only_potential_arbitrage=True)
+    if len(bundles) < max_clusters_to_solve:
+        seen_ev_keys = {(b.venue, b.event_id) for b in bundles}
+        sample_by_cat: dict[str, list[Any]] = {}
+        for ev in snapshot.events:
+            if (ev.venue, ev.event_id) in seen_ev_keys:
+                continue
+            if not (ev.mutually_exclusive or ev.collateral_return_type in ("DIRECNET", "PMUS_DIR", "PMUS_TIME_LADDER")):
+                continue
+            if sum(1 for m in ev.markets if m.executable and m.orderbook is not None) < 2:
+                continue
+            sample_by_cat.setdefault(f"{ev.venue.value}:{ev.category}", []).append(ev)
+        obs_deps = frozenset(
+            [s.obs_dep_key for s in snapshot.external_signals[:30]]
+            + [surf.obs_dep_key for surf in snapshot.opra_surfaces.values()]
+        )
+        cat_keys_s = sorted(sample_by_cat.keys())
+        while len(bundles) < max_clusters_to_solve and any(sample_by_cat.values()):
+            progressed = False
+            for ck in cat_keys_s:
+                if sample_by_cat[ck] and len(bundles) < max_clusters_to_solve:
+                    ev_cand = sample_by_cat[ck].pop(0)
+                    if ev_cand.mutually_exclusive:
+                        b_me = compiler._compile_mutually_exclusive_event(
+                            ev_cand, snapshot_obs_deps=obs_deps, timestamp_ms=snapshot.captured_at_ms
+                        )
+                        if b_me is not None:
+                            bundles.append(b_me)
+                    else:
+                        bundles.extend(
+                            compiler._compile_directional_ladder_events(
+                                ev_cand,
+                                snapshot_obs_deps=obs_deps,
+                                opra_surfaces=snapshot.opra_surfaces,
+                                timestamp_ms=snapshot.captured_at_ms,
+                            )
+                        )
+                    progressed = True
+            if not progressed:
+                break
 
     # Balance cluster evaluation across ALL categories (round-robin!) so no category dominates
     by_cat: dict[str, list[CompiledClusterBundle]] = {}
@@ -697,6 +761,7 @@ def evaluate_universal_snapshot(
         counterfactual_collat_return_multiplier=round(cf_max_cash / max(1e-9, live_max_cash), 4),
         eprocess_wealth=round(eproc_val, 6),
         eprocess_alert_triggered=bool(eproc_alert),
+        catalog_coverage=(asdict(snapshot.coverage) if snapshot.coverage is not None else {}),
     )
     return report, rfq_analyses
 
@@ -706,17 +771,17 @@ def run_live_shadow_pass(
     db_path: Path = Path("data/tapes/universal_shadow_stage1.sqlite"),
     report_path: Path = Path("data/universal_shadow_stage1_report.json"),
     rulebook_cache_dir: Path = Path("data/rulebook_cache"),
-    pmus_max_events: int = 800,
-    kalshi_max_events: int = 400,
-    max_pmus_pdfs: int = 25,
+    pmus_max_events: int | None = None,
+    kalshi_max_events: int | None = None,
+    max_pmus_pdfs: int = 100,
     enrich_pmus_l2_max: int = 30,
-    rfq_limit: int = 50,
-    rfq_enrich_max: int = 12,
+    rfq_limit: int | None = None,
+    rfq_enrich_max: int = 1000,
     opra_underlyings: Sequence[str] | None = None,
     ingestor: UniversalMarketIngestor | None = None,
     store: UniversalShadowTapeStore | None = None,
 ) -> UniversalShadowReport:
-    """Capture one live strictly-read-only universal snapshot, persist to SQLite, and evaluate."""
+    """Capture one live strictly-read-only 100%-universe snapshot, persist to SQLite, and evaluate."""
     owns_ing = ingestor is None
     owns_store = store is None
     ing = ingestor or UniversalMarketIngestor(rulebook_cache_dir=rulebook_cache_dir)
@@ -746,14 +811,14 @@ def run_live_shadow_pass(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Stage 1 Universal Multi-Category Read-Only Shadow Pass")
+    parser = argparse.ArgumentParser(description="Stage 1 Universal 100%-Coverage Read-Only Shadow Pass")
     parser.add_argument("--db", type=Path, default=Path("data/tapes/universal_shadow_stage1.sqlite"))
     parser.add_argument("--report", type=Path, default=Path("data/universal_shadow_stage1_report.json"))
     parser.add_argument("--rulebook-cache", type=Path, default=Path("data/rulebook_cache"))
-    parser.add_argument("--pmus-max-events", type=int, default=800)
-    parser.add_argument("--kalshi-max-events", type=int, default=400)
-    parser.add_argument("--max-pmus-pdfs", type=int, default=25)
-    parser.add_argument("--rfq-limit", type=int, default=50)
+    parser.add_argument("--pmus-max-events", type=int, default=0, help="0 = exhaustive 100% PMUS catalog sync")
+    parser.add_argument("--kalshi-max-events", type=int, default=0, help="0 = exhaustive 100% Kalshi catalog sync")
+    parser.add_argument("--max-pmus-pdfs", type=int, default=100)
+    parser.add_argument("--rfq-limit", type=int, default=0, help="0 = paginate ALL open RFQs via cursor")
     parser.add_argument("--passes", type=int, default=1)
     parser.add_argument("--interval-sec", type=float, default=0.0)
     args = parser.parse_args()
@@ -770,20 +835,23 @@ def main() -> None:
                     db_path=args.db,
                     report_path=args.report,
                     rulebook_cache_dir=args.rulebook_cache,
-                    pmus_max_events=args.pmus_max_events,
-                    kalshi_max_events=args.kalshi_max_events,
+                    pmus_max_events=(None if args.pmus_max_events <= 0 else args.pmus_max_events),
+                    kalshi_max_events=(None if args.kalshi_max_events <= 0 else args.kalshi_max_events),
                     max_pmus_pdfs=args.max_pmus_pdfs,
-                    rfq_limit=args.rfq_limit,
+                    rfq_limit=(None if args.rfq_limit <= 0 else args.rfq_limit),
                     ingestor=ing,
                     store=st,
                 )
+                cov = rep.catalog_coverage
                 print(
                     f"[pass {i+1}/{total_passes}] events={rep.total_events} markets={rep.total_markets} "
+                    f"complete=(pmus:{cov.get('pmus_catalog_complete')},kalshi:{cov.get('kalshi_catalog_complete')}) "
+                    f"l2=(ws:{cov.get('pmus_ws_l2_hydrated_count',0)},k:{cov.get('kalshi_batch_l2_hydrated_count',0)}) "
+                    f"promoted={cov.get('rfq_promoted_markets_count',0)} "
                     f"novel_evs={rep.novel_events_count} novel_mkts={rep.novel_markets_count} "
                     f"rulebooks={rep.rulebook_docs_count} (pdfs={rep.pmus_pdf_docs_count}) "
                     f"opra={len(rep.opra_surfaces_summary)} rfqs={rep.total_rfqs_observed} "
-                    f"spurious_ev_violations={rep.spurious_ev_violations_count} "
-                    f"dinkelbach_mult={rep.dinkelbach_breadth_multiplier:.2f}x",
+                    f"spurious_ev_violations={rep.spurious_ev_violations_count}",
                     flush=True,
                 )
             except Exception as exc:

@@ -360,27 +360,50 @@ def _min_collateral_support_h(
     B_vec: np.ndarray,
     R_vec: np.ndarray,
 ) -> tuple[float, np.ndarray]:
-    """Solve `min_{κ >= 0} κ·B + ∑_l max(0, E_R[Pi_l] - κ·m_l)` via exact HiGHS LP."""
+    """Solve `min_{κ >= 0} κ·B + ∑_l max(0, E_R[Pi_l] - κ·m_l)` exactly (O(L log L) closed-form for V=1, HiGHS LP for V>=2)."""
     n_l = net_mat.shape[0]
     n_v = B_vec.shape[0]
     e_prof = net_mat @ R_vec if n_l > 0 else np.zeros(0, dtype=float)
-    if n_v == 0:
-        return float(np.sum(np.maximum(0.0, e_prof))), np.zeros(0, dtype=float)
+    if n_v == 0 or n_l == 0:
+        return float(np.sum(np.maximum(0.0, e_prof))), np.zeros(n_v, dtype=float)
+    if n_v == 1:
+        # Exact analytical 1D piecewise-linear convex minimum:
+        # f(κ) = κ B + ∑ max(0, e_l - κ m_l); derivative B - ∑_{r_l > κ} m_l crosses 0 at exact breakpoint r_(j)!
+        B0 = float(B_vec[0])
+        m0 = M_mat[0]
+        pos_mask = (e_prof > 0.0) & (m0 > 1e-15)
+        if not np.any(pos_mask) or B0 <= 0.0:
+            if B0 <= 0.0 and np.any(pos_mask):
+                kappa_val = float(np.max(e_prof[pos_mask] / m0[pos_mask]))
+            else:
+                kappa_val = 0.0
+        else:
+            e_p = e_prof[pos_mask]
+            m_p = m0[pos_mask]
+            ratios = e_p / m_p
+            order = np.argsort(-ratios)
+            cum_m = np.cumsum(m_p[order])
+            idx = int(np.searchsorted(cum_m, B0, side="left"))
+            if idx < len(order):
+                kappa_val = float(ratios[order[idx]])
+            else:
+                kappa_val = 0.0
+        H_val = float(kappa_val * B0 + np.sum(np.maximum(0.0, e_prof - kappa_val * m0)))
+        return H_val, np.array([kappa_val], dtype=float)
+
+    # Multi-venue (V >= 2): exact HiGHS LP
     # Variables: [κ_0..κ_{V-1}, t_0..t_{L-1}] >= 0
-    # Min ∑ κ_w B_w + ∑ t_l
-    # s.t. t_l + ∑_w κ_w m_{w,l} >= e_prof_l  <=>  -∑_w m_{w,l} κ_w - t_l <= -e_prof_l
     c_obj = np.concatenate([B_vec, np.ones(n_l, dtype=float)])
     A_ub = np.zeros((n_l, n_v + n_l), dtype=float)
     b_ub = -e_prof
-    if n_l > 0:
-        A_ub[:, :n_v] = -M_mat.T
-        A_ub[:, n_v:] = -np.eye(n_l, dtype=float)
+    A_ub[:, :n_v] = -M_mat.T
+    A_ub[:, n_v:] = -np.eye(n_l, dtype=float)
     bounds = [(0.0, None)] * (n_v + n_l)
     res = linprog(c_obj, A_ub=A_ub, b_ub=b_ub, bounds=bounds, method="highs")
     if not res.success:
         raise RuntimeError(f"Collateral support dual LP failed: {res.message}")
     kappa = np.maximum(0.0, res.x[:n_v])
-    shadow = (kappa @ M_mat) if n_l > 0 else np.zeros(0, dtype=float)
+    shadow = kappa @ M_mat
     H_val = float(np.dot(kappa, B_vec) + np.sum(np.maximum(0.0, e_prof - shadow)))
     return H_val, kappa
 
@@ -459,26 +482,23 @@ def solve_robust_log_growth_dual(
             X = np.maximum(wealth_floor_eps, _wealth_mult(u))
             return -(A_mat @ (p_vec / X))
 
-        for w in range(n_v):
-            row = M_mat[w].copy()
-            bw = float(B_vec[w])
+        if n_v > 0:
             constraints.append(
                 {
                     "type": "ineq",
-                    "fun": lambda u, r=row, b=bw: b - float(np.dot(r, u)),
-                    "jac": lambda u, r=row: -r,
+                    "fun": lambda u: B_vec - M_mat @ u,
+                    "jac": lambda u: -M_mat,
                 }
             )
-        # Strict solvency constraint 1 + u @ A_mat >= wealth_floor_eps
-        for s in range(n_s):
-            col = A_mat[:, s].copy()
-            constraints.append(
-                {
-                    "type": "ineq",
-                    "fun": lambda u, c=col: 1.0 + float(np.dot(c, u)) - wealth_floor_eps,
-                    "jac": lambda u, c=col: c,
-                }
-            )
+        # Strict vectorized solvency constraint: 1 + u @ A_mat >= wealth_floor_eps
+        A_T = A_mat.T.copy()
+        constraints.append(
+            {
+                "type": "ineq",
+                "fun": lambda u: (1.0 - wealth_floor_eps) + u @ A_mat,
+                "jac": lambda u: A_T,
+            }
+        )
         bounds = [(0.0, 1.0)] * n_l
         u0 = np.zeros(n_l, dtype=float)
         res = minimize(
@@ -539,50 +559,42 @@ def solve_robust_log_growth_dual(
             g[n_l] = -1.0
             return g
 
-        for p_idx in range(n_p):
-            pv = P_mat[p_idx].copy()
+        # Vectorized epigraph constraints (single matrix call per step instead of O(n_p + n_v + n_s) Python lambdas!)
+        def _laws_fun(xv: np.ndarray) -> np.ndarray:
+            X = _wealth_mult(xv[:n_l])
+            if np.any(X <= wealth_floor_eps):
+                return np.full(n_p, -1e6, dtype=float)
+            return P_mat @ np.log(X) - xv[n_l]
 
-            def _law_fun(xv: np.ndarray, p=pv) -> float:
-                X = _wealth_mult(xv[:n_l])
-                if np.any(X <= wealth_floor_eps):
-                    return -1e6
-                return float(np.dot(p, np.log(X)) - xv[n_l])
+        def _laws_jac(xv: np.ndarray) -> np.ndarray:
+            X = np.maximum(wealth_floor_eps, _wealth_mult(xv[:n_l]))
+            J = np.empty((n_p, n_l + 1), dtype=float)
+            J[:, :n_l] = (P_mat / X) @ A_mat.T
+            J[:, n_l] = -1.0
+            return J
 
-            def _law_jac(xv: np.ndarray, p=pv) -> np.ndarray:
-                X = np.maximum(wealth_floor_eps, _wealth_mult(xv[:n_l]))
-                g = np.empty(n_l + 1, dtype=float)
-                g[:n_l] = A_mat @ (p / X)
-                g[n_l] = -1.0
-                return g
+        constraints.append({"type": "ineq", "fun": _laws_fun, "jac": _laws_jac})
 
-            constraints.append({"type": "ineq", "fun": _law_fun, "jac": _law_jac})
+        if n_v > 0:
+            J_bud = np.zeros((n_v, n_l + 1), dtype=float)
+            J_bud[:, :n_l] = -M_mat
+            constraints.append(
+                {
+                    "type": "ineq",
+                    "fun": lambda xv: B_vec - M_mat @ xv[:n_l],
+                    "jac": lambda xv: J_bud,
+                }
+            )
 
-        for w in range(n_v):
-            row = M_mat[w].copy()
-            bw = float(B_vec[w])
-
-            def _bud_fun(xv: np.ndarray, r=row, b=bw) -> float:
-                return b - float(np.dot(r, xv[:n_l]))
-
-            def _bud_jac(xv: np.ndarray, r=row) -> np.ndarray:
-                g = np.zeros(n_l + 1, dtype=float)
-                g[:n_l] = -r
-                return g
-
-            constraints.append({"type": "ineq", "fun": _bud_fun, "jac": _bud_jac})
-
-        for s in range(n_s):
-            col = A_mat[:, s].copy()
-
-            def _solv_fun(xv: np.ndarray, c=col) -> float:
-                return 1.0 + float(np.dot(c, xv[:n_l])) - wealth_floor_eps
-
-            def _solv_jac(xv: np.ndarray, c=col) -> np.ndarray:
-                g = np.zeros(n_l + 1, dtype=float)
-                g[:n_l] = c
-                return g
-
-            constraints.append({"type": "ineq", "fun": _solv_fun, "jac": _solv_jac})
+        J_solv = np.zeros((n_s, n_l + 1), dtype=float)
+        J_solv[:, :n_l] = A_mat.T
+        constraints.append(
+            {
+                "type": "ineq",
+                "fun": lambda xv: (1.0 - wealth_floor_eps) + xv[:n_l] @ A_mat,
+                "jac": lambda xv: J_solv,
+            }
+        )
 
         bounds = [(0.0, 1.0)] * n_l + [(None, None)]
         xv0 = np.zeros(n_l + 1, dtype=float)
@@ -599,10 +611,7 @@ def solve_robust_log_growth_dual(
         # Find exact dual saddle mixture α* ∈ Δ(laws) minimizing the dual KL-log upper bound!
         X_star = _wealth_mult(u_star)
 
-        def _dual_for_alpha(alpha_raw: np.ndarray) -> float:
-            # Softmax parameterization for smooth simplex optimization
-            ex = np.exp(alpha_raw - np.max(alpha_raw))
-            alp = ex / np.sum(ex)
+        def _eval_dual_alp(alp: np.ndarray) -> float:
             P_cur = alp @ P_mat
             z_cur = P_cur / X_star
             a_cur = float(np.sum(z_cur))
@@ -610,20 +619,68 @@ def solve_robust_log_growth_dual(
             H_cur, _ = _min_collateral_support_h(net_mat, M_mat, B_vec, R_cur)
             return math.log(1.0 + H_cur / W0) + kl_divergence(P_cur, R_cur)
 
-        # Initialize alpha weights near active worst-case laws at u_star
         law_vals = P_mat @ np.log(X_star)
-        min_v = float(np.min(law_vals))
-        active_mask = law_vals <= min_v + 1e-4
-        alp0 = np.where(active_mask, 1.0, 1e-3)
-        alp0 = alp0 / np.sum(alp0)
-        opt_a = minimize(
-            _dual_for_alpha,
-            np.log(alp0),
-            method="Nelder-Mead",
-            options={"xatol": 1e-9, "fatol": 1e-11, "maxiter": 1000},
-        )
-        ex = np.exp(opt_a.x - np.max(opt_a.x))
-        alpha_star = ex / np.sum(ex)
+        min_idx = int(np.argmin(law_vals))
+        min_v = float(law_vals[min_idx])
+
+        # Fast exact check on pure worst-case law & active-law barycenter first (zero Nelder-Mead if already tight!)
+        e_min = np.zeros(n_p, dtype=float)
+        e_min[min_idx] = 1.0
+        best_alp = e_min
+        best_dual = _eval_dual_alp(e_min)
+
+        active_idx = np.flatnonzero(law_vals <= min_v + 1e-3)
+        if len(active_idx) >= 2:
+            alp_u = np.zeros(n_p, dtype=float)
+            alp_u[active_idx] = 1.0 / len(active_idx)
+            d_u = _eval_dual_alp(alp_u)
+            if d_u < best_dual:
+                best_dual = d_u
+                best_alp = alp_u
+
+        if best_dual - min_v > 1e-9 and len(active_idx) >= 2:
+            P_act = P_mat[active_idx]
+
+            def _dual_active(raw_a: np.ndarray) -> float:
+                ex = np.exp(raw_a - np.max(raw_a))
+                a_sub = ex / np.sum(ex)
+                P_cur = a_sub @ P_act
+                z_cur = P_cur / X_star
+                R_cur = z_cur / float(np.sum(z_cur))
+                H_cur, _ = _min_collateral_support_h(net_mat, M_mat, B_vec, R_cur)
+                return math.log(1.0 + H_cur / W0) + kl_divergence(P_cur, R_cur)
+
+            opt_act = minimize(
+                _dual_active,
+                np.zeros(len(active_idx), dtype=float),
+                method="Nelder-Mead",
+                options={"xatol": 1e-8, "fatol": 1e-10, "maxiter": 400},
+            )
+            ex = np.exp(opt_act.x - np.max(opt_act.x))
+            cand_alp = np.zeros(n_p, dtype=float)
+            cand_alp[active_idx] = ex / np.sum(ex)
+            if float(opt_act.fun) < best_dual:
+                best_dual = float(opt_act.fun)
+                best_alp = cand_alp
+
+        if best_dual - min_v > 1e-6:
+            def _dual_full(alpha_raw: np.ndarray) -> float:
+                ex = np.exp(alpha_raw - np.max(alpha_raw))
+                return _eval_dual_alp(ex / np.sum(ex))
+
+            alp0 = np.where(law_vals <= min_v + 1e-4, 1.0, 1e-3)
+            alp0 = alp0 / np.sum(alp0)
+            opt_a = minimize(
+                _dual_full,
+                np.log(alp0),
+                method="Nelder-Mead",
+                options={"xatol": 1e-8, "fatol": 1e-10, "maxiter": 600},
+            )
+            ex = np.exp(opt_a.x - np.max(opt_a.x))
+            if float(opt_a.fun) < best_dual:
+                best_alp = ex / np.sum(ex)
+
+        alpha_star = best_alp
 
     X_star = _wealth_mult(u_star)
     primal_val = float(np.min(P_mat @ np.log(X_star)))

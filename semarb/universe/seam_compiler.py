@@ -51,6 +51,8 @@ from semarb.universe.models import (
     UniversalMarket,
     UniversalSnapshot,
     VenueFeeSchedule,
+    sound_ladder_has_monotone_violation,
+    sound_me_event_has_potential_surplus,
 )
 
 
@@ -269,6 +271,33 @@ def build_opra_price_law_constraints(
 # --------------------------------------------------------------------------- #
 
 
+def _opra_expiration_ms(expiration_date: str) -> int | None:
+    """Parse OPRA `YYYY-MM-DD` expiry into UTC end-of-day milliseconds for exact fixing-horizon checks."""
+    s = str(expiration_date or "").strip()
+    if len(s) < 10:
+        return None
+    try:
+        from datetime import datetime, timezone
+
+        dt = datetime.strptime(s[:10], "%Y-%m-%d").replace(hour=21, minute=0, second=0, tzinfo=timezone.utc)
+        return int(dt.timestamp() * 1000)
+    except ValueError:
+        return None
+
+
+def _opra_fixing_gap_hours(surface: OPRACrossAssetSnapshot, legs: Sequence[UniversalMarket]) -> float | None:
+    """Return max fixing-date mismatch (hours) between OPRA surface expiry and ladder contract close times."""
+    opt_ms = _opra_expiration_ms(surface.expiration_date)
+    if opt_ms is None or not legs:
+        return None
+    gaps: list[float] = []
+    for m in legs:
+        if m.close_time_ms is None:
+            return None
+        gaps.append(abs(opt_ms - int(m.close_time_ms)) / 3_600_000.0)
+    return max(gaps) if gaps else None
+
+
 @dataclass(frozen=True, slots=True)
 class CompiledClusterBundle:
     """Single compiled `S1BeliefPacket` paired with its live L2 books and FTAP diagnostic."""
@@ -282,6 +311,8 @@ class CompiledClusterBundle:
     structural_bid_sum: float
     structural_ask_sum: float
     collateral_return_active: bool
+    unexplored_outcomes_count: int = 0
+    unexplored_surplus_upper_bound_usd: float = 0.0
 
 
 class UniversalSeamCompiler:
@@ -294,12 +325,14 @@ class UniversalSeamCompiler:
         self,
         *,
         kl_radius: float = 0.02,
-        max_outcomes_per_me_event: int = 16,
+        max_outcomes_per_me_event: int = 128,
+        max_opra_fixing_gap_hours: float = 36.0,
         pmus_fees: VenueFeeSchedule = PMUS_EMPIRICAL_FEES,
         kalshi_fees: VenueFeeSchedule = KALSHI_EMPIRICAL_FEES,
     ) -> None:
         self.kl_radius = float(kl_radius)
         self.max_outcomes_per_me_event = int(max_outcomes_per_me_event)
+        self.max_opra_fixing_gap_hours = float(max_opra_fixing_gap_hours)
         self.pmus_fees = pmus_fees
         self.kalshi_fees = kalshi_fees
 
@@ -321,10 +354,32 @@ class UniversalSeamCompiler:
         ]
         if len(quoted) < 2:
             return None
-        # Cap huge 40-way events cleanly by keeping highest-probability legs + exact residual "other" world!
+        # Keep ALL outcomes whenever governing rules certify exhaustiveness (NEVER silently truncate
+        # an exhaustive event and fabricate an `"other"` world that destroys the long-partition arb!).
+        # When a non-exhaustive event exceeds `max_outcomes_per_me_event`, retain exact unexplored counts
+        # and surplus upper bounds so truncation is never mistaken for an arb-free certificate!
         quoted.sort(key=lambda m: float(m.best_bid or m.best_ask or Fraction(0)), reverse=True)
-        truncated = len(quoted) > self.max_outcomes_per_me_event
-        legs = quoted[: self.max_outcomes_per_me_event]
+        exhaustive_terms = bool(ev.metadata.get("exhaustive_verified", False))
+        if exhaustive_terms:
+            truncated = False
+            legs = quoted
+        else:
+            truncated = len(quoted) > self.max_outcomes_per_me_event
+            legs = quoted[: self.max_outcomes_per_me_event]
+
+        unexplored_outcomes = max(0, len(quoted) - len(legs))
+        full_bid_sum = sum(float(m.best_bid) for m in quoted if m.best_bid is not None)
+        full_ask_sum = sum(float(m.best_ask) for m in quoted if m.best_ask is not None)
+        all_quoted_asks = all(m.best_ask is not None for m in quoted) and (len(quoted) == len(ev.markets))
+        unexplored_ub = 0.0
+        if truncated:
+            rem_bid_sum = sum(float(m.best_bid) for m in quoted[len(legs) :] if m.best_bid is not None)
+            unexplored_ub = max(
+                unexplored_ub,
+                max(0.0, full_bid_sum - 1.0) if rem_bid_sum > 0.0 else 0.0,
+            )
+            if exhaustive_terms and all_quoted_asks and full_ask_sum < 1.0:
+                unexplored_ub = max(unexplored_ub, 1.0 - full_ask_sum)
 
         ids = [m.market_id for m in legs]
         mids = [m.midpoint or m.best_bid or m.best_ask or Fraction(1, len(legs) + 1) for m in legs]
@@ -332,12 +387,16 @@ class UniversalSeamCompiler:
         bid_sum = sum(float(m.best_bid) for m in legs if m.best_bid is not None)
         ask_sum = sum(float(m.best_ask) for m in legs if m.best_ask is not None)
 
-        # Include explicit `other_unlisted` world whenever truncated or non-exhaustive (`ask_sum < 0.995`)
-        exhaustive = (not truncated) and (ask_sum >= 0.995) and (len(legs) == len(ev.markets))
+        # Governing terms ALONE determine Ω (Lean `deleting_permitted_world_fabricates_settlement_floor`):
+        # NEVER infer exhaustiveness from market quotes (`ask_sum`)! Retain `other_unlisted` unless
+        # governing rules explicitly certify exhaustiveness (`ev.metadata["exhaustive_verified"]`).
+        exhaustive = exhaustive_terms and (not truncated) and (len(legs) == len(ev.markets))
 
         fees = self.pmus_fees if ev.venue == VenueKind.PMUS else self.kalshi_fees
         collat_active = bool(fees.collateral_return_enabled and ev.mutually_exclusive)
         margin_struct = "mutually_exclusive" if collat_active else "standalone"
+        belief_cal = bool(ev.metadata.get("belief_calibrated", False))
+        law_kind = str(ev.metadata.get("law_kind") or ("physical_P" if belief_cal else "uncalibrated_market_mid"))
 
         pkt = build_mutually_exclusive_packet(
             packet_id=f"me:{ev.venue.value}:{ev.event_id}",
@@ -353,6 +412,10 @@ class UniversalSeamCompiler:
                 "event_title": ev.title,
                 "collateral_return_type": ev.collateral_return_type,
                 "collateral_return_active": collat_active,
+                "belief_calibrated": belief_cal,
+                "law_kind": law_kind,
+                "calibration_source": str(ev.metadata.get("calibration_source") or ""),
+                "unexplored_outcomes_count": unexplored_outcomes,
             },
         )
         # Exact FTAP check directly via `s1_seam.find_market_consistent_prior`
@@ -386,80 +449,68 @@ class UniversalSeamCompiler:
             structural_bid_sum=round(bid_sum, 6),
             structural_ask_sum=round(ask_sum, 6),
             collateral_return_active=collat_active,
+            unexplored_outcomes_count=unexplored_outcomes,
+            unexplored_surplus_upper_bound_usd=round(unexplored_ub, 6),
         )
 
-    def _compile_directional_ladder_event(
+    def _compile_directional_ladder_events(
         self,
         ev: UniversalEvent,
         *,
         snapshot_obs_deps: frozenset[str],
         opra_surfaces: Mapping[str, OPRACrossAssetSnapshot],
         timestamp_ms: int,
-    ) -> CompiledClusterBundle | None:
-        # Collect contracts with strict monotone ordering:
-        # 1) "above" thresholds: lower K is MORE likely (K_1 < K_2 => X >= K_2 implies X >= K_1) -> ascending K
-        # 2) "below" thresholds: higher K is MORE likely (K_1 < K_2 => X <= K_1 implies X <= K_2) -> ascending -K
-        # 3) time ladders ("by deadline T"): later T is MORE likely (T_1 < T_2 => by T_1 implies by T_2) -> ascending -T
+    ) -> list[CompiledClusterBundle]:
+        """Compile ALL monotone ladder orientation families in `ev` independently (`above`, `below`, `time`).
+
+        Preserves every witness caught by `sound_ladder_has_monotone_violation`:
+        - NEVER drops `below` contracts when `above` contracts are more numerous;
+        - Preserves ALL executable markets at duplicate strikes (catching same-strike cross-contract arbs);
+        - Removes arbitrary `[:10]` truncation so every strike in the event enters the linear `O(m)` world space.
+        """
+        families: list[tuple[str, list[tuple[Fraction, UniversalMarket]]]] = []
+
         with_above = [
             m
             for m in ev.markets
             if m.executable and m.orderbook is not None and m.numeric_threshold is not None and m.threshold_direction == "above"
         ]
+        if len(with_above) >= 2:
+            ord_above = sorted(
+                ((m.numeric_threshold, m) for m in with_above if m.numeric_threshold is not None),
+                key=lambda kv: (kv[0], kv[1].market_id),
+            )
+            families.append(("above", ord_above))
+
         with_below = [
             m
             for m in ev.markets
             if m.executable and m.orderbook is not None and m.numeric_threshold is not None and m.threshold_direction == "below"
         ]
-        ordered: list[tuple[Fraction, UniversalMarket]] = []
-        if len(with_above) >= 2 and len(with_above) >= len(with_below):
-            by_k: dict[Fraction, UniversalMarket] = {}
-            for m in with_above:
-                assert m.numeric_threshold is not None
-                if m.numeric_threshold not in by_k:
-                    by_k[m.numeric_threshold] = m
-            ordered = sorted(by_k.items(), key=lambda kv: kv[0])
-        elif len(with_below) >= 2:
-            # Negating strike puts the HIGHEST (most likely "below $50k") threshold FIRST in ascending order!
-            by_k_neg: dict[Fraction, UniversalMarket] = {}
-            for m in with_below:
-                assert m.numeric_threshold is not None
-                key = -m.numeric_threshold
-                if key not in by_k_neg:
-                    by_k_neg[key] = m
-            ordered = sorted(by_k_neg.items(), key=lambda kv: kv[0])
-        elif ev.collateral_return_type == "PMUS_TIME_LADDER":
+        if len(with_below) >= 2:
+            # Negating strike places the HIGHEST (most likely "below K") threshold FIRST in ascending order
+            ord_below = sorted(
+                ((-m.numeric_threshold, m) for m in with_below if m.numeric_threshold is not None),
+                key=lambda kv: (kv[0], kv[1].market_id),
+            )
+            families.append(("below", ord_below))
+
+        if not families and ev.collateral_return_type == "PMUS_TIME_LADDER":
             with_t = [
                 m
                 for m in ev.markets
                 if m.executable and m.orderbook is not None and m.close_time_ms is not None
             ]
-            # For "by deadline T", LATER deadline is MORE likely (T_1 < T_2 => event_by_T1 implies event_by_T2).
-            # Negating timestamp makes ascending key `-T` place the LATER (more likely) deadline first!
-            by_t: dict[int, UniversalMarket] = {}
-            for m in with_t:
-                assert m.close_time_ms is not None
-                if m.close_time_ms not in by_t:
-                    by_t[m.close_time_ms] = m
-            ordered = [(Fraction(-t), m) for t, m in sorted(by_t.items(), reverse=True)]
+            if len(with_t) >= 2:
+                # Negating deadline places the LATER (most likely "by deadline T") contract FIRST in ascending order
+                ord_t = sorted(
+                    ((Fraction(-m.close_time_ms), m) for m in with_t if m.close_time_ms is not None),
+                    key=lambda kv: (kv[0], kv[1].market_id),
+                )
+                families.append(("time", ord_t))
 
-        if len(ordered) < 2:
-            return None
-        ordered = ordered[:10]
-        legs = [m for _, m in ordered]
-        books = {m.market_id: m.orderbook for m in legs if m.orderbook is not None}
-        strikes_asc = [
-            (m.market_id, k, m.midpoint or m.best_bid or m.best_ask or Fraction(1, 2))
-            for k, m in ordered
-        ]
-
-        # Attach OPRA linear law constraints if event explicitly matches an underlying symbol in metadata!
-        opra_constraints: tuple[LinearLawConstraint, ...] = ()
-        ev_sub = str(legs[0].subcategory or "").upper()
-        if ev_sub in opra_surfaces and all(m.numeric_threshold is not None for m in legs):
-            opra_constraints = build_opra_price_law_constraints(
-                opra_surfaces[ev_sub],
-                [m.numeric_threshold for m in legs if m.numeric_threshold is not None],
-            )
+        if not families:
+            return []
 
         fees = self.pmus_fees if ev.venue == VenueKind.PMUS else self.kalshi_fees
         collat_active = bool(
@@ -467,64 +518,137 @@ class UniversalSeamCompiler:
         )
         margin_struct = "directional_ladder" if collat_active else "standalone"
 
-        pkt = build_directional_ladder_packet(
-            packet_id=f"dir:{ev.venue.value}:{ev.event_id}",
-            venue=ev.venue,
-            strikes_ascending=strikes_asc,
-            books_by_contract=books,
-            kl_radius=self.kl_radius,
-            timestamp_ms=timestamp_ms,
-            provenance={
-                "category": ev.category,
-                "event_title": ev.title,
-                "collateral_return_type": ev.collateral_return_type,
-                "collateral_return_active": collat_active,
-            },
-        )
-        _, is_arb_free = find_market_consistent_prior(pkt.contracts, books, len(pkt.worlds))
+        bundles: list[CompiledClusterBundle] = []
+        for orient, ordered in families:
+            legs = [m for _, m in ordered]
+            books = {m.market_id: m.orderbook for m in legs if m.orderbook is not None}
+            strikes_asc = [
+                (m.market_id, k, m.midpoint or m.best_bid or m.best_ask or Fraction(1, 2))
+                for k, m in ordered
+            ]
 
-        prov_tag = ProvenanceTag(
-            obs_deps=snapshot_obs_deps,
-            rule_deps=ev.rule_doc_deps,
-            hyp_deps=frozenset({f"hyp:dir_ladder:{ev.venue.value}:{ev.event_id}"}),
-            strata_version="stage1_universal_v1",
-        )
-        amb = CredalAmbiguitySpec(
-            kl_radius=pkt.ambiguity.kl_radius,
-            explicit_laws=pkt.ambiguity.explicit_laws,
-            explicit_law_ids=pkt.ambiguity.explicit_law_ids,
-            linear_constraints=opra_constraints,
-            is_non_convex_family=pkt.ambiguity.is_non_convex_family,
-            include_p_s1=pkt.ambiguity.include_p_s1,
-        )
-        pkt = S1BeliefPacket(
-            packet_id=pkt.packet_id,
-            worlds=pkt.worlds,
-            contracts=pkt.contracts,
-            p_s1=pkt.p_s1,
-            ambiguity=amb,
-            margin_structure=margin_struct,
-            timestamp_ms=pkt.timestamp_ms,
-            provenance_tag=prov_tag,
-            provenance={**dict(pkt.provenance), "ftap_arbitrage_free": is_arb_free},
-        )
+            # Attach OPRA Breeden-Litzenberger linear law constraints ONLY when BOTH:
+            #   (1) Same underlying symbol AND numeric "above" strikes, AND
+            #   (2) Verified fixing-date/maturity match (`|T_opra - T_mkt| <= max_opra_fixing_gap_hours`)!
+            # NEVER attach a Dec 2027 option surface to a Dec 2026 ladder, AND NEVER conflate
+            # risk-neutral pricing measure Q with physical growth measure P (`CrossAssetRisk.lean:separate_pq_es_bound`)!
+            opra_constraints: tuple[LinearLawConstraint, ...] = ()
+            opra_gap_h: float | None = None
+            opra_source = ""
+            ev_sub = str(legs[0].subcategory or "").upper()
+            if orient == "above" and ev_sub in opra_surfaces and all(m.numeric_threshold is not None for m in legs):
+                surf = opra_surfaces[ev_sub]
+                gap_h = _opra_fixing_gap_hours(surf, legs)
+                if gap_h is not None and gap_h <= self.max_opra_fixing_gap_hours:
+                    unique_ks = sorted({m.numeric_threshold for m in legs if m.numeric_threshold is not None})
+                    opra_constraints = build_opra_price_law_constraints(surf, unique_ks)
+                    if opra_constraints:
+                        opra_gap_h = round(gap_h, 2)
+                        opra_source = f"opra:{surf.underlying}:{surf.expiration_date}"
 
-        bid_sum = sum(float(m.best_bid) for m in legs if m.best_bid is not None)
-        ask_sum = sum(float(m.best_ask) for m in legs if m.best_ask is not None)
-        return CompiledClusterBundle(
-            packet=pkt,
-            venue=ev.venue,
-            event_id=ev.event_id,
-            category=ev.category,
-            books_by_contract=books,
-            ftap_arbitrage_free=is_arb_free,
-            structural_bid_sum=round(bid_sum, 6),
-            structural_ask_sum=round(ask_sum, 6),
-            collateral_return_active=collat_active,
-        )
+            # Separate-(P, Q) calibration hygiene:
+            # - `belief_calibrated = True` ONLY if physical belief calibration is explicitly evidenced
+            #   (or an explicit `(P, Q)` KL bridge `pq_bridge_kl_bound` links Q to P, widening `kl_radius`!).
+            # - An unbridged matching-maturity OPRA surface carries `law_kind = "risk_neutral_Q"` and
+            #   `belief_calibrated = False` (valuation signal, NEVER physical log-growth certification!).
+            pq_bridge_kl = ev.metadata.get("pq_bridge_kl_bound")
+            has_pq_bridge = bool(opra_constraints and pq_bridge_kl is not None and float(pq_bridge_kl) >= 0.0)
+            explicit_phys_cal = bool(ev.metadata.get("belief_calibrated", False))
+            belief_cal = explicit_phys_cal or has_pq_bridge
+            if explicit_phys_cal:
+                law_kind = str(ev.metadata.get("law_kind") or "physical_P")
+                cal_source = str(ev.metadata.get("calibration_source") or "explicit_physical_model")
+            elif has_pq_bridge:
+                law_kind = "physical_P"
+                cal_source = f"{opra_source}+pq_kl_bridge:{float(pq_bridge_kl):.4f}"
+            elif opra_constraints:
+                law_kind = "risk_neutral_Q"
+                cal_source = opra_source
+            else:
+                law_kind = "uncalibrated_market_mid"
+                cal_source = ""
 
-    def compile_snapshot(self, snapshot: UniversalSnapshot) -> list[CompiledClusterBundle]:
-        """Compile all structural multi-outcome & directional clusters across ALL categories."""
+            eff_kl = self.kl_radius + (float(pq_bridge_kl) if has_pq_bridge else 0.0)
+            pid_suffix = "" if (orient == "above" and len(families) == 1) else f":{orient}"
+            pkt = build_directional_ladder_packet(
+                packet_id=f"dir:{ev.venue.value}:{ev.event_id}{pid_suffix}",
+                venue=ev.venue,
+                strikes_ascending=strikes_asc,
+                books_by_contract=books,
+                kl_radius=eff_kl,
+                timestamp_ms=timestamp_ms,
+                provenance={
+                    "category": ev.category,
+                    "event_title": ev.title,
+                    "orientation": orient,
+                    "collateral_return_type": ev.collateral_return_type,
+                    "collateral_return_active": collat_active,
+                    "belief_calibrated": belief_cal,
+                    "law_kind": law_kind,
+                    "calibration_source": cal_source,
+                    "opra_fixing_gap_hours": opra_gap_h,
+                },
+            )
+            _, is_arb_free = find_market_consistent_prior(pkt.contracts, books, len(pkt.worlds))
+
+            prov_tag = ProvenanceTag(
+                obs_deps=snapshot_obs_deps,
+                rule_deps=ev.rule_doc_deps,
+                hyp_deps=frozenset({f"hyp:dir_ladder:{ev.venue.value}:{ev.event_id}:{orient}"}),
+                strata_version="stage1_universal_v2",
+            )
+            amb = CredalAmbiguitySpec(
+                kl_radius=pkt.ambiguity.kl_radius,
+                explicit_laws=pkt.ambiguity.explicit_laws,
+                explicit_law_ids=pkt.ambiguity.explicit_law_ids,
+                linear_constraints=opra_constraints,
+                is_non_convex_family=pkt.ambiguity.is_non_convex_family,
+                # When exact OPRA `priceLaws` define the law polytope, do NOT mix an unconstrained
+                # market-mid `P_S1` (which violates the OPRA constraints!) into the law family!
+                include_p_s1=(not bool(opra_constraints)) and pkt.ambiguity.include_p_s1,
+            )
+            pkt = S1BeliefPacket(
+                packet_id=pkt.packet_id,
+                worlds=pkt.worlds,
+                contracts=pkt.contracts,
+                p_s1=pkt.p_s1,
+                ambiguity=amb,
+                margin_structure=margin_struct,
+                timestamp_ms=pkt.timestamp_ms,
+                provenance_tag=prov_tag,
+                provenance={**dict(pkt.provenance), "ftap_arbitrage_free": is_arb_free},
+            )
+
+            bid_sum = sum(float(m.best_bid) for m in legs if m.best_bid is not None)
+            ask_sum = sum(float(m.best_ask) for m in legs if m.best_ask is not None)
+            bundles.append(
+                CompiledClusterBundle(
+                    packet=pkt,
+                    venue=ev.venue,
+                    event_id=ev.event_id,
+                    category=ev.category,
+                    books_by_contract=books,
+                    ftap_arbitrage_free=is_arb_free,
+                    structural_bid_sum=round(bid_sum, 6),
+                    structural_ask_sum=round(ask_sum, 6),
+                    collateral_return_active=collat_active,
+                )
+            )
+        return bundles
+
+    def compile_snapshot(
+        self,
+        snapshot: UniversalSnapshot,
+        *,
+        only_potential_arbitrage: bool = False,
+    ) -> list[CompiledClusterBundle]:
+        """Compile structural multi-outcome & directional clusters across ALL categories.
+
+        When `only_potential_arbitrage=True`, applies the mathematically exact O(n) analytical
+        FTAP upper-bound screen (`sound_me_event_has_potential_surplus` /
+        `sound_ladder_has_monotone_violation`, zero false negatives!) before running HiGHS LPs,
+        so scanning 100% of both exchanges (~17,000 events) takes milliseconds.
+        """
         obs_deps = frozenset(
             [s.obs_dep_key for s in snapshot.external_signals[:30]]
             + [surf.obs_dep_key for surf in snapshot.opra_surfaces.values()]
@@ -532,6 +656,18 @@ class UniversalSeamCompiler:
         bundles: list[CompiledClusterBundle] = []
         for ev in snapshot.events:
             if ev.mutually_exclusive:
+                if only_potential_arbitrage and not bool(ev.metadata.get("belief_calibrated", False)):
+                    # Lossless (`TV = 0`): when `exhaustive_verified` is False, `other_unlisted` is in Ω
+                    # where all listed contracts pay 0, so a long-all-listed basket can NEVER certify
+                    # structural arbitrage regardless of `ask_sum < 1`.
+                    can_arb, _, _ = sound_me_event_has_potential_surplus(
+                        ev,
+                        cardinality_k=1,
+                        include_fees=False,
+                        check_long_partition=bool(ev.metadata.get("exhaustive_verified", False)),
+                    )
+                    if not can_arb:
+                        continue
                 b = self._compile_mutually_exclusive_event(
                     ev,
                     snapshot_obs_deps=obs_deps,
@@ -540,14 +676,18 @@ class UniversalSeamCompiler:
                 if b is not None:
                     bundles.append(b)
             elif ev.collateral_return_type in ("DIRECNET", "PMUS_DIR", "PMUS_TIME_LADDER"):
-                b = self._compile_directional_ladder_event(
+                if only_potential_arbitrage and not bool(ev.metadata.get("belief_calibrated", False)):
+                    # Also keep any ladder whose subcategory matches an active OPRA surface (linear law constraint!)
+                    has_opra = any(str(m.subcategory or "").upper() in snapshot.opra_surfaces for m in ev.markets[:2])
+                    if not has_opra and not sound_ladder_has_monotone_violation(ev):
+                        continue
+                bs = self._compile_directional_ladder_events(
                     ev,
                     snapshot_obs_deps=obs_deps,
                     opra_surfaces=snapshot.opra_surfaces,
                     timestamp_ms=snapshot.captured_at_ms,
                 )
-                if b is not None:
-                    bundles.append(b)
+                bundles.extend(bs)
         return bundles
 
     def emit_packets(self, context: Mapping[str, Any]) -> Sequence[S1BeliefPacket]:

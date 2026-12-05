@@ -8,6 +8,7 @@ series, NOAA/NWS weather stations, and PM_INTL non-executable clarifications.
 
 from semarb.universe.ingestor import UniversalMarketIngestor, UniverseStateTracker
 from semarb.universe.models import (
+    CatalogCoverageCertificate,
     ExternalSignalRecord,
     KALSHI_EMPIRICAL_FEES,
     LiveRFQLeg,
@@ -23,6 +24,8 @@ from semarb.universe.models import (
     UniversalSnapshot,
     VenueFeeSchedule,
     sha256_canonical,
+    sound_ladder_has_monotone_violation,
+    sound_me_event_has_potential_surplus,
 )
 from semarb.universe.rulebooks import (
     DEFAULT_FRED_SERIES,
@@ -54,6 +57,7 @@ from semarb.universe.shadow_runner import (
 )
 
 __all__ = [
+    "CatalogCoverageCertificate",
     "ClusterAuditRow",
     "CompiledClusterBundle",
     "DEFAULT_FRED_SERIES",
@@ -93,4 +97,6 @@ __all__ = [
     "parse_pmus_product_terms_text",
     "run_live_shadow_pass",
     "sha256_canonical",
+    "sound_ladder_has_monotone_violation",
+    "sound_me_event_has_potential_surplus",
 ]

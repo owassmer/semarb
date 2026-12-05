@@ -601,8 +601,9 @@ class PolymarketUSFeed:
                 await ws.send(json.dumps(req))
             while len(snaps) < len(slugs) and time.monotonic() < deadline:
                 rem = max(0.05, deadline - time.monotonic())
+                idle_wait = 0.35 if snaps else 0.8
                 try:
-                    raw_msg = await asyncio.wait_for(ws.recv(), timeout=min(0.8, rem))
+                    raw_msg = await asyncio.wait_for(ws.recv(), timeout=min(idle_wait, rem))
                 except asyncio.TimeoutError:
                     if snaps:
                         break
