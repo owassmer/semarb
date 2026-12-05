@@ -45,12 +45,12 @@ import json
 import math
 from pathlib import Path
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 import uuid
 
 import httpx
 
-from semarb.core.clash_duality import OrderBookLadder
+from semarb.core.clash_duality import OrderBookLadder, PriceLevel
 from semarb.core.epistemic import Number, as_fraction
 from semarb.dynamic.dated_filtration import VenueKind
 from semarb.growth.async_execution import FragilityLeg, sort_by_fragility_index
@@ -79,6 +79,12 @@ from semarb.latent.controller import (
     DecisionActionKind,
     PublicCoverDemandEvidence,
 )
+from semarb.growth.combinatorial_dealership import (
+    DealershipClaimSpec,
+    OnlineDealershipDualTracker,
+    evaluate_parent_multiwave_state_price_demand,
+    optimal_mirror_descent_step_size,
+)
 from semarb.live.auth import CredentialBundle, ExecutionMode
 from semarb.live.execution_state import OrderLifecycleState
 from semarb.live.feeds import KALSHI_BASE, PMUS_API, USER_AGENT, _frac
@@ -90,6 +96,33 @@ from semarb.universe.models import (
 
 
 LIVE_ARM_TOKEN = "CONFIRM_LIVE_CAPITAL"
+
+
+@dataclass(frozen=True, slots=True)
+class RestingPassiveOrder:
+    """Canonical tracked `0%`-maker resting passive order inside `UniversalExecutionEngine`.
+
+    Realizes `passive_maker_strictly_dominates_taker_cover_acquisition` and
+    `shared_bp_fill_auto_cancel_preserves_bankroll_solvency`:
+    - On PMUS, rests using per-instrument shared buying power (`$0` aggregate free-BP deduction
+      at rest time; `per_instrument_resting_bp <= free_bp[PMUS]`).
+    - Upon fill (`fill_resting_passive_order`), pays `$0.00` maker fee, creates a real
+      `InventoryLot`, debits `fill_bp` from `free_bp[PMUS]`, and triggers PMUS's automatic
+      cross-instrument cancel cascade for any remaining resting orders exceeding post-fill `free_bp`.
+    - On Kalshi, locks `buying_power_usd` at rest time and refunds unused BP on cancel or price improvement.
+    """
+
+    order_id: str
+    venue: VenueKind
+    instrument_id: str
+    side: str  # "buy_yes" | "sell_yes"
+    quantity: Fraction
+    limit_price: Fraction
+    buying_power_usd: float
+    rested_at_ms: int
+    policy_id: str
+    strategy_family: str
+    is_combo: bool = False
 
 
 @dataclass
@@ -1388,6 +1421,17 @@ class UniversalExecutionEngine:
         # PMUS enforces per-instrument shared resting BP (`$0` deducted from aggregate free BP until fill,
         # capped per instrument at `free_bp[PMUS]`); Kalshi deducts resting BP from `free_bp[KALSHI]`.
         self.resting_bp_by_venue_instrument: dict[tuple[VenueKind, str], float] = {}
+        self.resting_passive_orders: dict[str, RestingPassiveOrder] = {}
+        # Pillar 9 Theorem 9.3 (`online_dealership_dual_mirror_descent_regret`) live online dual tracker:
+        # Normalized in dimensionless bankroll fraction (`bp_usd / starting_cash_usd`) over horizon `T = 100`
+        # (`target_rate = 1 / T = 0.01` per fill, `step_size = R / (G * sqrt(T)) = 0.10`) so shadow price `λ_t`
+        # is 100% scale-invariant across any bankroll size and activates Theorem 9.1(b)'s penny-collateral tax
+        # smoothly as locked collateral rises!
+        self.online_dealership_dual = OnlineDealershipDualTracker(
+            target_rates={"capital": 0.01},
+            step_size=optimal_mirror_descent_step_size(dual_radius_r=1.0, subgrad_norm_g=1.0, horizon_t=100),
+            initial_dual={"capital": 0.0},
+        )
         self.last_reconciliation: ExchangeReconciliationSnapshot | None = None
         self.cycle_index: int = 0
         self.last_cycle_telemetry: dict[str, Any] = {}
@@ -2122,6 +2166,7 @@ class UniversalExecutionEngine:
             lot_prefix = "long_combo"
 
         self.free_bp_by_venue[VenueKind.PMUS] = max(0.0, self.free_bp_by_venue.get(VenueKind.PMUS, 0.0) - bp)
+        self._auto_cancel_unfunded_pmus_resting_orders()
         self.scoreboard.record_open_locked_position(
             position_id=f"{lot_prefix}:{quote_id}",
             policy_id=f"covered_rfq:{st.rfq_id[:12]}",
@@ -2692,6 +2737,7 @@ class UniversalExecutionEngine:
         payloads: list[dict[str, Any]] = []
         actual_free_bp_locked_usd = 0.0
         resting_notional_usd = 0.0
+        rest_ts = int(now_ms) if now_ms is not None else int(time.time() * 1000)
         for leg in policy.order_legs:
             leg_bp = float(leg.buying_power_usd)
             if leg.venue is VenueKind.PMUS:
@@ -2700,6 +2746,19 @@ class UniversalExecutionEngine:
                 if parsed.order_id:
                     order_ids.append(parsed.order_id)
                     resting_notional_usd += leg_bp
+                    self.resting_passive_orders[parsed.order_id] = RestingPassiveOrder(
+                        order_id=parsed.order_id,
+                        venue=VenueKind.PMUS,
+                        instrument_id=leg.instrument_id,
+                        side=leg.side,
+                        quantity=leg.quantity,
+                        limit_price=leg.limit_price,
+                        buying_power_usd=leg_bp,
+                        rested_at_ms=rest_ts,
+                        policy_id=policy.policy_id,
+                        strategy_family=policy.strategy_family,
+                        is_combo=leg.is_combo,
+                    )
                     key = (VenueKind.PMUS, leg.instrument_id)
                     self.resting_bp_by_venue_instrument[key] = self.resting_bp_by_venue_instrument.get(key, 0.0) + leg_bp
             elif leg.venue is VenueKind.KALSHI:
@@ -2709,6 +2768,19 @@ class UniversalExecutionEngine:
                     order_ids.append(parsed.order_id)
                     resting_notional_usd += leg_bp
                     actual_free_bp_locked_usd += leg_bp
+                    self.resting_passive_orders[parsed.order_id] = RestingPassiveOrder(
+                        order_id=parsed.order_id,
+                        venue=VenueKind.KALSHI,
+                        instrument_id=leg.instrument_id,
+                        side=leg.side,
+                        quantity=leg.quantity,
+                        limit_price=leg.limit_price,
+                        buying_power_usd=leg_bp,
+                        rested_at_ms=rest_ts,
+                        policy_id=policy.policy_id,
+                        strategy_family=policy.strategy_family,
+                        is_combo=leg.is_combo,
+                    )
                     key = (VenueKind.KALSHI, leg.instrument_id)
                     self.resting_bp_by_venue_instrument[key] = self.resting_bp_by_venue_instrument.get(key, 0.0) + leg_bp
                     self.free_bp_by_venue[VenueKind.KALSHI] = max(
@@ -2734,6 +2806,156 @@ class UniversalExecutionEngine:
         )
         self.receipts.append(rec)
         return rec
+
+    def _recompute_resting_bp_by_venue_instrument(self) -> None:
+        """Canonical recomputation of per-(venue, instrument) resting BP from `resting_passive_orders`."""
+        totals: dict[tuple[VenueKind, str], float] = {}
+        for ro in self.resting_passive_orders.values():
+            key = (ro.venue, ro.instrument_id)
+            totals[key] = totals.get(key, 0.0) + float(ro.buying_power_usd)
+        self.resting_bp_by_venue_instrument = totals
+
+    def _auto_cancel_unfunded_pmus_resting_orders(self) -> tuple[str, ...]:
+        """PMUS Shared-BP Automatic Cancel Cascade (`shared_bp_fill_auto_cancel_preserves_bankroll_solvency`):
+        cancels newest-first any PMUS resting orders whose per-instrument total exceeds current `free_bp[PMUS]`."""
+        rem_bp = self.free_bp_by_venue.get(VenueKind.PMUS, 0.0)
+        by_inst: dict[str, list[RestingPassiveOrder]] = {}
+        for r_ord in self.resting_passive_orders.values():
+            if r_ord.venue is VenueKind.PMUS:
+                by_inst.setdefault(r_ord.instrument_id, []).append(r_ord)
+        auto_canceled: list[str] = []
+        for ords in by_inst.values():
+            ords_sorted = sorted(ords, key=lambda o: (o.rested_at_ms, o.order_id))
+            tot_inst = sum(float(o.buying_power_usd) for o in ords_sorted)
+            while tot_inst > rem_bp + 1e-6 and ords_sorted:
+                drop_ord = ords_sorted.pop()
+                self.resting_passive_orders.pop(drop_ord.order_id, None)
+                auto_canceled.append(drop_ord.order_id)
+                tot_inst -= float(drop_ord.buying_power_usd)
+        if auto_canceled:
+            self._recompute_resting_bp_by_venue_instrument()
+        return tuple(auto_canceled)
+
+    def cancel_resting_passive_order(self, order_id: str) -> bool:
+        """Cancel a tracked resting passive order cleanly and refund Kalshi locked BP if applicable."""
+        ro = self.resting_passive_orders.pop(order_id, None)
+        if ro is None:
+            return False
+        if ro.venue is VenueKind.KALSHI:
+            self.free_bp_by_venue[VenueKind.KALSHI] = (
+                self.free_bp_by_venue.get(VenueKind.KALSHI, 0.0) + float(ro.buying_power_usd)
+            )
+        self._recompute_resting_bp_by_venue_instrument()
+        return True
+
+    def fill_resting_passive_order(
+        self,
+        order_id: str,
+        *,
+        filled_qty: Fraction | float | None = None,
+        fill_price: Fraction | float | None = None,
+        filled_at_ms: int | None = None,
+        dry_run: bool = True,
+    ) -> tuple[InventoryLot | None, tuple[str, ...]]:
+        """Transition a tracked `0%`-maker `RestingPassiveOrder` into an owned `InventoryLot`.
+
+        Exact realization of `passive_maker_strictly_dominates_taker_cover_acquisition`,
+        `shared_bp_fill_auto_cancel_preserves_bankroll_solvency`, and
+        `full_denominator_bankroll_conservation_invariant`:
+        1. Straight maker fee is `$0.00` (empirical PMUS/Kalshi `post_only=True`).
+        2. On PMUS, debits exact `fill_bp` from `free_bp[PMUS]` (rejecting cleanly if `fill_bp > free_bp`)
+           and automatically cancels any remaining PMUS resting orders whose per-instrument total
+           resting BP now exceeds post-fill `free_bp[PMUS]`!
+        3. Creates a genuine `InventoryLot` in `self.owned_inventory` and records exact open locked BP
+           in `self.scoreboard` (full-denominator conservation: `free_bp + locked_bp == B_0 + realized_pnl`).
+        """
+        ro = self.resting_passive_orders.get(order_id)
+        if ro is None:
+            return (None, ())
+        q_fill = ro.quantity if filled_qty is None else min(ro.quantity, as_fraction(filled_qty))
+        if q_fill <= 0:
+            return (None, ())
+        px_fill = ro.limit_price if fill_price is None else as_fraction(fill_price)
+        unit_bp = px_fill if ro.side == "buy_yes" else (Fraction(1) - px_fill)
+        fill_bp = float(q_fill * unit_bp)
+        ts_ms = int(filled_at_ms) if filled_at_ms is not None else int(time.time() * 1000)
+        is_sim = dry_run or not self._armed
+
+        if ro.venue is VenueKind.PMUS:
+            avail_pmus = self.free_bp_by_venue.get(VenueKind.PMUS, 0.0)
+            if fill_bp > avail_pmus + 1e-6:
+                # Auto-cancel unfunded PMUS resting order cleanly
+                self.resting_passive_orders.pop(order_id, None)
+                self._recompute_resting_bp_by_venue_instrument()
+                return (None, (order_id,))
+            self.free_bp_by_venue[VenueKind.PMUS] = max(0.0, avail_pmus - fill_bp)
+        elif ro.venue is VenueKind.KALSHI:
+            # Kalshi locked `limit_bp` at rest time; refund any price improvement on filled portion
+            orig_unit_bp = ro.limit_price if ro.side == "buy_yes" else (Fraction(1) - ro.limit_price)
+            locked_for_fill = float(q_fill * orig_unit_bp)
+            refund = max(0.0, locked_for_fill - fill_bp)
+            if refund > 0.0:
+                self.free_bp_by_venue[VenueKind.KALSHI] = self.free_bp_by_venue.get(VenueKind.KALSHI, 0.0) + refund
+
+        # Remove or shrink resting order
+        rem_q = ro.quantity - q_fill
+        if rem_q <= Fraction(1, 1000):
+            self.resting_passive_orders.pop(order_id, None)
+        else:
+            orig_unit_bp = ro.limit_price if ro.side == "buy_yes" else (Fraction(1) - ro.limit_price)
+            self.resting_passive_orders[order_id] = RestingPassiveOrder(
+                order_id=ro.order_id,
+                venue=ro.venue,
+                instrument_id=ro.instrument_id,
+                side=ro.side,
+                quantity=rem_q,
+                limit_price=ro.limit_price,
+                buying_power_usd=float(rem_q * orig_unit_bp),
+                rested_at_ms=ro.rested_at_ms,
+                policy_id=ro.policy_id,
+                strategy_family=ro.strategy_family,
+                is_combo=ro.is_combo,
+            )
+
+        # Create real owned InventoryLot (`0%` maker fee!)
+        signed_q = q_fill if ro.side == "buy_yes" else -q_fill
+        lot = InventoryLot(
+            venue=ro.venue,
+            instrument_id=ro.instrument_id,
+            net_qty=signed_q,
+            avg_entry_price=px_fill,
+            is_combo=ro.is_combo,
+            lot_id=f"passive_{order_id}_{ts_ms}",
+            acquired_at_ms=ts_ms,
+        )
+        self.owned_inventory.append(lot)
+        self.scoreboard.record_open_locked_position(
+            position_id=lot.lot_id,
+            policy_id=ro.policy_id,
+            strategy_family=ro.strategy_family,
+            guaranteed_floor_pnl_usd=-fill_bp,  # Brutal honest full-denominator worst-case floor until covered/settled!
+            upfront_fee_usd=0.0,
+            buying_power_locked_usd=fill_bp,
+            opened_at_ms=ts_ms,
+            is_paper_simulation=is_sim,
+            note=f"0%_maker_passive_fill:{ro.side}@{float(px_fill):.4f}",
+        )
+
+        # PMUS Shared-BP Automatic Cancel Cascade (`shared_bp_fill_auto_cancel_preserves_bankroll_solvency`)
+        auto_canceled = (
+            self._auto_cancel_unfunded_pmus_resting_orders() if ro.venue is VenueKind.PMUS else ()
+        )
+        self._recompute_resting_bp_by_venue_instrument()
+        # Update Theorem 9.3 online dealership dual tracker with scale-invariant bankroll fraction
+        b_scale = max(1.0, float(self.scoreboard.starting_cash_usd))
+        fill_frac = fill_bp / b_scale
+        self.online_dealership_dual.decide_and_update(
+            resource_consumption={"capital": 1.0},
+            net_receipt=0.0,
+            max_qty=fill_frac,
+            actual_executed_qty=fill_frac,
+        )
+        return (lot, auto_canceled)
 
     # ------------------------------------------------------------------ #
     # End-to-End Cycle Execution Over Stage 2 `ControllerCycleSummary`
@@ -3060,6 +3282,22 @@ class UniversalExecutionEngine:
                 for (v, inst), val in self.resting_bp_by_venue_instrument.items()
                 if val > 0.0
             },
+            "resting_passive_orders": [
+                {
+                    "order_id": ro.order_id,
+                    "venue": ro.venue.value,
+                    "instrument_id": ro.instrument_id,
+                    "side": ro.side,
+                    "quantity": str(ro.quantity),
+                    "limit_price": str(ro.limit_price),
+                    "buying_power_usd": round(float(ro.buying_power_usd), 6),
+                    "rested_at_ms": ro.rested_at_ms,
+                    "policy_id": ro.policy_id,
+                    "strategy_family": ro.strategy_family,
+                    "is_combo": ro.is_combo,
+                }
+                for ro in self.resting_passive_orders.values()
+            ],
         }
         p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         return p
@@ -3187,6 +3425,29 @@ class UniversalExecutionEngine:
                 except Exception:
                     continue
 
+        for ro_d in data.get("resting_passive_orders") or []:
+            if not isinstance(ro_d, Mapping):
+                continue
+            try:
+                ro_obj = RestingPassiveOrder(
+                    order_id=str(ro_d["order_id"]),
+                    venue=VenueKind(ro_d["venue"]),
+                    instrument_id=str(ro_d["instrument_id"]),
+                    side=str(ro_d["side"]),
+                    quantity=Fraction(ro_d["quantity"]),
+                    limit_price=Fraction(ro_d["limit_price"]),
+                    buying_power_usd=float(ro_d["buying_power_usd"]),
+                    rested_at_ms=int(ro_d.get("rested_at_ms") or 0),
+                    policy_id=str(ro_d.get("policy_id") or ""),
+                    strategy_family=str(ro_d.get("strategy_family") or "shared_bp_orthogonal_maker"),
+                    is_combo=bool(ro_d.get("is_combo", False)),
+                )
+                self.resting_passive_orders[ro_obj.order_id] = ro_obj
+            except Exception:
+                continue
+        if self.resting_passive_orders:
+            self._recompute_resting_bp_by_venue_instrument()
+
         if now_ms is not None:
             self.compliance.expire_stale_quotes(now_ms)
         return True
@@ -3281,6 +3542,8 @@ class UniversalExecutionEngine:
             "hard_reserve_floor_usd": round(float(self.risk.hard_equity_floor), 4),
             "free_bp_by_venue": {v.value: round(val, 4) for v, val in self.free_bp_by_venue.items()},
             "resting_order_notional_total_usd": round(sum(self.resting_bp_by_venue_instrument.values()), 4),
+            "resting_passive_orders_count": len(self.resting_passive_orders),
+            "online_dealership_dual_capital_lambda": round(self.online_dealership_dual.theta.get("capital", 0.0), 6),
             "resting_bp_by_venue_instrument": {
                 f"{v.value}:{inst}": round(val, 4)
                 for (v, inst), val in self.resting_bp_by_venue_instrument.items()
@@ -3583,12 +3846,13 @@ def aggregate_public_rfq_cover_demand(
                 continue
 
     # Filter strictly to requester-BUY (or unspecified side when exchange omits aggressorSide); EXCLUDE requester-SELL!
-    by_signed_leg: dict[tuple[str, str], list[tuple[float, float, int]]] = {}
+    by_signed_leg: dict[tuple[str, str], list[tuple[float, float, int, str, tuple[tuple[str, str], ...]]]] = {}
     for sym, px, qty, ex_ts, agg_s in prints:
         if _is_requester_sell(agg_s):
             continue
-        for mid, side in combo_to_signed_legs.get(sym, ()):
-            by_signed_leg.setdefault((mid, side), []).append((px, qty, ex_ts))
+        s_legs_t = tuple(combo_to_signed_legs.get(sym, ()))
+        for mid, side in s_legs_t:
+            by_signed_leg.setdefault((mid, side), []).append((px, qty, ex_ts, sym, s_legs_t))
 
     if ingestor is not None and max_direct_hydrate > 0:
         ranked_mids = sorted(
@@ -3631,10 +3895,10 @@ def aggregate_public_rfq_cover_demand(
 
     out: dict[str, PublicCoverDemandEvidence] = {}
     for (mid, side), rows in by_signed_leg.items():
-        tot_q = sum(q for _, q, _ in rows)
+        tot_q = sum(q for _, q, _, _, _ in rows)
         if tot_q <= 0.0:
             continue
-        vwap = sum(p * q for p, q, _ in rows) / tot_q
+        vwap = sum(p * q for p, q, _, _, _ in rows) / tot_q
         bk_tuple = leg_ref_book.get(mid)
         bb = bk_tuple[0] if bk_tuple else None
         ba = bk_tuple[1] if bk_tuple else None
@@ -3643,13 +3907,18 @@ def aggregate_public_rfq_cover_demand(
 
         aligned_n = 0
         aligned_hits = 0
-        for px, _, ex_ts in rows:
+        # Pillar 9 Theorem 9.1 causal multi-wave state-price packing across distinct `k >= 2` claims:
+        # Aggregate causally aligned claims per unique combo_symbol (keeping causal VWAP & best fee)
+        aligned_claims_by_sym: dict[str, tuple[tuple[tuple[str, str], ...], float, float, float]] = {}
+        aligned_cov_costs: list[float] = []
+        for px, qty_r, ex_ts, sym_r, s_legs_r in rows:
             aligned_ba = _contemporaneous_book(mid, ex_ts)
             if aligned_ba is None:
                 continue
             aligned_n += 1
             a_bid, a_ask = aligned_ba
             cover_cost = a_bid if side == "SIDE_BUY" else (1.0 - a_ask)
+            aligned_cov_costs.append(cover_cost)
             c_fee = float(
                 PMUS_EMPIRICAL_FEES.maker_fee(
                     Fraction(min(0.9999, max(0.0001, px))).limit_denominator(10_000),
@@ -3659,8 +3928,58 @@ def aggregate_public_rfq_cover_demand(
             )
             if px > cover_cost + c_fee + 0.005:
                 aligned_hits += 1
+            if len(s_legs_r) >= 2:
+                prev = aligned_claims_by_sym.get(sym_r)
+                if prev is None:
+                    aligned_claims_by_sym[sym_r] = (s_legs_r, px * qty_r, qty_r, c_fee * qty_r)
+                else:
+                    aligned_claims_by_sym[sym_r] = (
+                        prev[0],
+                        prev[1] + px * qty_r,
+                        prev[2] + qty_r,
+                        prev[3] + c_fee * qty_r,
+                    )
 
         emp_hit = max(0.01, min(0.99, aligned_hits / float(aligned_n))) if aligned_n > 0 else None
+
+        mw_state_val = 0.0
+        mw_packed_cnt = 0
+        mw_aligned_cnt = 0
+        mw_cal_hit: float | None = None
+        if len(aligned_claims_by_sym) >= 2 and aligned_cov_costs:
+            ref_cov_cost = (
+                (float(bb) if side == "SIDE_BUY" else (1.0 - float(ba)))
+                if (bb is not None and ba is not None)
+                else (sum(aligned_cov_costs) / len(aligned_cov_costs))
+            )
+            claim_specs = [
+                DealershipClaimSpec(
+                    claim_id=sym_k,
+                    signed_legs=legs_k,
+                    price=px_q / max(1e-9, q_sum),
+                    fee=fee_q / max(1e-9, q_sum),
+                    max_qty=1.0,
+                )
+                for sym_k, (legs_k, px_q, q_sum, fee_q) in aligned_claims_by_sym.items()
+            ]
+            mw_val = evaluate_parent_multiwave_state_price_demand(
+                parent_literal=(mid, side),
+                parent_unit_cost=ref_cov_cost,
+                observed_claims=claim_specs,
+            )
+            mw_state_val = mw_val.state_price_value_per_unit
+            mw_packed_cnt = mw_val.packed_claim_count
+            if mw_packed_cnt >= 2 and mw_val.multiwave_net_surplus_per_unit > 0.005:
+                packed_set = set(mw_val.packed_claim_ids)
+                # Count strictly causal aligned prints belonging to clearing multi-wave pack claims
+                mw_aligned_cnt = aligned_n
+                packed_print_hits = sum(
+                    1
+                    for _, _, ex_ts, sym_r, _ in rows
+                    if sym_r in packed_set and _contemporaneous_book(mid, ex_ts) is not None
+                )
+                if mw_aligned_cnt > 0:
+                    mw_cal_hit = round(max(0.01, min(0.99, packed_print_hits / float(mw_aligned_cnt))), 6)
 
         out[f"{mid}::{side}"] = PublicCoverDemandEvidence(
             market_id=mid,
@@ -3674,6 +3993,10 @@ def aggregate_public_rfq_cover_demand(
             best_ask=ba,
             bid_qty=bq,
             ask_qty=aq,
+            multiwave_state_price_value_usd=round(mw_state_val, 6),
+            multiwave_packed_claim_count=mw_packed_cnt,
+            multiwave_aligned_pack_count=mw_aligned_cnt,
+            multiwave_calibrated_hit_rate=mw_cal_hit,
         )
     return out
 
@@ -3824,6 +4147,918 @@ def estimate_successor_residual_bounds(
     return out
 
 
+@dataclass(frozen=True, slots=True)
+class CausalSingleBankrollArmReport:
+    """Brutally honest full-denominator report for ONE policy arm on ONE continuing bankroll.
+
+    Every trade runs strictly through the canonical `UniversalExecutionEngine` (`PAPER_ONLY`),
+    `price_covered_rfq_two_sided`, `signed_parent_residual_bounds`, `Rule53nComplianceGuard`,
+    and `MonetaryScoreboard` — ZERO parallel simulators and ZERO unattributed cash drift!
+    """
+
+    arm_name: str
+    starting_bankroll_usd: float
+    ending_free_bp_usd: float
+    ending_locked_bp_usd: float
+    max_conservation_drift_usd: float
+    passive_orders_rested: int
+    passive_orders_filled: int
+    passive_orders_auto_canceled: int
+    acquired_lots_count: int
+    acquired_cost_basis_usd: float
+    acquisition_upfront_fees_usd: float
+    clearing_prints_total: int
+    wave1_fills: int
+    wave2_plus_fills: int
+    k2_fills: int
+    k3_plus_fills: int
+    customer_net_proceeds_at_our_ask_usd: float
+    customer_net_proceeds_at_pub_print_usd: float
+    combo_maker_fees_usd: float
+    gross_rfq_collateral_locked_usd: float
+    completed_multiwave_lots_count: int
+    completed_multiwave_guaranteed_floor_usd: float
+    full_denominator_unconditional_floor_usd: float
+    unencumbered_end_liquidation_value_usd: float
+    full_denominator_marked_with_unencumbered_exit_usd: float
+    breakeven_customer_acceptance_prob_avg: float | None
+    online_dual_final_lambda: float
+    online_dual_regret_vs_zero_ref: float
+    online_dual_regret_theorem_bound: float
+    customer_acceptance_unobserved: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class CausalSingleBankrollReplayReport:
+    """Side-by-side causal single-bankroll benchmark over recorded full-coverage tape snapshots."""
+
+    tape_db_path: str
+    full_coverage_snapshots_count: int
+    train_snapshots_count: int
+    eval_snapshots_count: int
+    eval_window_start_ms: int
+    eval_window_end_ms: int
+    eval_duration_minutes: float
+    eval_public_buy_prints_total: int
+    eval_public_buy_prints_with_signed_legs: int
+    eval_public_buy_prints_k3_plus: int
+    starting_bankroll_usd: float
+    arms: Mapping[str, CausalSingleBankrollArmReport]
+
+
+def run_causal_single_bankroll_replay(
+    tape_db_path: Path | str,
+    *,
+    starting_bankroll_usd: float = 155.4499,
+    max_standalone_drawdown_usd: float = 10.0,
+    max_parents_to_target: int = 12,
+    per_parent_notional_cap_usd: float = 10.0,
+    train_snapshot_fraction: float = 0.5,
+) -> CausalSingleBankrollReplayReport:
+    """Canonical zero-lookahead single-bankroll causal replay through `UniversalExecutionEngine`.
+
+    Compares three arms on IDENTICAL recorded snapshots, IDENTICAL books, IDENTICAL chronological
+    `k >= 2` public `SIDE_BUY` `rfq_trades` prints, and ONE `$155.45` gross-collateral bankroll:
+      1. `single_use_taker`: upfront API taker (`0.0695`) parent acquisition + standalone-floor-only quoting.
+      2. `multiwave_taker`: upfront API taker (`0.0695`) parent acquisition + general `k >= 2`
+         `signed_parent_residual_bounds` / `retained_payout_strip` multi-wave carry.
+      3. `pillar9_passive_maker_dealership`: Theorem 9.1 multi-wave state-price parent selection +
+         lawful `0%`-maker shared-BP resting orders (`execute_passive_shared_bp_policy`) filling
+         STRICTLY on genuine later cross-throughs (`later_ask <= bid` / `later_bid >= ask`, ZERO
+         fantasy fills!) via `fill_resting_passive_order` + PMUS shared-BP auto-cancel cascade +
+         Theorem 9.3 `OnlineDealershipDualTracker` + general `k >= 2` multi-wave residual quoting!
+
+    Enforces `full_denominator_bankroll_conservation_invariant` (`free_bp + locked_bp == B_0 + realized_pnl`)
+    at EVERY transition and counts ALL acquired lots (paired + unpaired) in the denominator!
+    """
+    import sqlite3
+    from semarb.growth.coverable_policy import (
+        ConcreteOrderLeg,
+        FundedPolicy,
+        PartialFillContingency,
+        compute_lot_encumbrance_and_proceeds,
+        price_covered_rfq_two_sided,
+        signed_parent_residual_bounds,
+    )
+    from semarb.universe.models import LiveRFQLeg, LiveRFQObservation
+
+    db_path = Path(tape_db_path)
+    if not db_path.exists():
+        raise FileNotFoundError(f"Shadow tape DB not found: {db_path}")
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        snap_cols = {r[1] for r in conn.execute("PRAGMA table_info(snapshots)").fetchall()}
+        has_cov = "coverage_json" in snap_cols
+
+        if has_cov:
+            snap_rows = conn.execute(
+                """
+                SELECT snapshot_id, captured_at_ms,
+                       json_extract(coverage_json, '$.capture_completed_at_ms')
+                FROM snapshots
+                WHERE json_extract(coverage_json, '$.pmus_catalog_complete') = 1
+                ORDER BY captured_at_ms ASC
+                """
+            ).fetchall()
+        else:
+            snap_rows = []
+        if len(snap_rows) < 2:
+            snap_rows = [
+                (r[0], r[1], None)
+                for r in conn.execute(
+                    "SELECT snapshot_id, captured_at_ms FROM snapshots ORDER BY captured_at_ms ASC"
+                ).fetchall()
+            ]
+        if len(snap_rows) < 2:
+            raise ValueError(f"Need at least 2 snapshots in {db_path} for causal replay, found {len(snap_rows)}")
+
+        # Compute exact causal availability timestamp for every snapshot (zero lookahead!)
+        snaps_meta: list[tuple[str, int, int]] = []  # (snapshot_id, captured_at_ms, available_at_ms)
+        for idx, (sid, cap_ms, comp_ms) in enumerate(snap_rows):
+            cap_i = int(cap_ms)
+            if comp_ms is not None and int(comp_ms) >= cap_i:
+                avail_i = int(comp_ms)
+            elif idx + 1 < len(snap_rows):
+                avail_i = max(cap_i, int(snap_rows[idx + 1][1]) - 1)
+            else:
+                avail_i = cap_i
+            snaps_meta.append((str(sid), cap_i, avail_i))
+
+        n_snaps = len(snaps_meta)
+        n_train = max(1, min(n_snaps - 2, int(round(n_snaps * float(train_snapshot_fraction))))) if n_snaps >= 3 else 1
+        eval_snaps = snaps_meta[n_train:]
+        eval_start_ms = eval_snaps[0][2]
+        eval_end_ms = eval_snaps[-1][2]
+
+        # Build combo_symbol -> signed legs map strictly from non-future metadata (`combo_symbols` + `rfqs` + `rfq_trades`)
+        def _parse_signed_legs_json(raw_js: str | None) -> tuple[tuple[str, str], ...]:
+            if not raw_js:
+                return ()
+            try:
+                parsed = json.loads(raw_js)
+            except Exception:
+                return ()
+            out_l: list[tuple[str, str]] = []
+            for item in parsed:
+                if isinstance(item, dict):
+                    sym_i = str(item.get("symbol") or "")
+                    sd_i = str(item.get("side") or "")
+                    if sym_i and sd_i in ("SIDE_BUY", "SIDE_SELL"):
+                        out_l.append((sym_i, sd_i))
+            return tuple(out_l)
+
+        combo_legs_map: dict[str, tuple[tuple[str, str], ...]] = {}
+        if "combo_symbols" in tables:
+            for sym_c, js_c in conn.execute("SELECT combo_symbol, legs_json FROM combo_symbols WHERE legs_json IS NOT NULL"):
+                l_c = _parse_signed_legs_json(js_c)
+                if sym_c and l_c:
+                    combo_legs_map[str(sym_c)] = l_c
+        if "rfqs" in tables:
+            for sym_r, js_r in conn.execute("SELECT combo_symbol, legs_json FROM rfqs WHERE legs_json IS NOT NULL"):
+                if sym_r and str(sym_r) not in combo_legs_map:
+                    l_r = _parse_signed_legs_json(js_r)
+                    if l_r:
+                        combo_legs_map[str(sym_r)] = l_r
+
+        # Load ALL unique public `SIDE_BUY` rfq_trades ordered chronologically by `executed_at_ms`
+        # tuple: (trade_id, combo_symbol, price, qty_decimal, executed_at_ms, signed_legs)
+        train_trades: list[tuple[str, str, float, float, int, tuple[tuple[str, str], ...]]] = []
+        eval_trades: list[tuple[str, str, float, float, int, tuple[tuple[str, str], ...]]] = []
+        eval_buy_total = 0
+        eval_buy_signed = 0
+        eval_buy_k3 = 0
+        if "rfq_trades" in tables:
+            tcols = {r[1] for r in conn.execute("PRAGMA table_info(rfq_trades)").fetchall()}
+            mcol = "matched_legs_json" if "matched_legs_json" in tcols else "NULL"
+            seen_tids: set[str] = set()
+            for tid, sym, px, qty, ex_ts, agg_s, m_js in conn.execute(
+                f"SELECT trade_id, combo_symbol, price, qty_decimal, executed_at_ms, aggressor_side, {mcol} "
+                "FROM rfq_trades WHERE executed_at_ms IS NOT NULL AND price > 0 AND price < 1 AND qty_decimal > 0 "
+                "ORDER BY executed_at_ms ASC, rowid ASC"
+            ):
+                agg_u = str(agg_s or "").upper()
+                if "SELL" in agg_u and "BUY" not in agg_u:
+                    continue
+                tid_s = str(tid or f"{sym}:{ex_ts}:{px}:{qty}")
+                if tid_s in seen_tids:
+                    continue
+                seen_tids.add(tid_s)
+                ex_i = int(ex_ts)
+                s_legs = _parse_signed_legs_json(m_js) or combo_legs_map.get(str(sym), ())
+                if ex_i < eval_start_ms:
+                    if len(s_legs) >= 2:
+                        train_trades.append((tid_s, str(sym), float(px), float(qty), ex_i, s_legs))
+                elif eval_start_ms <= ex_i <= max(eval_end_ms, eval_start_ms) + 600_000:
+                    eval_buy_total += 1
+                    if len(s_legs) >= 2:
+                        eval_buy_signed += 1
+                        if len(s_legs) >= 3:
+                            eval_buy_k3 += 1
+                        eval_trades.append((tid_s, str(sym), float(px), float(qty), ex_i, s_legs))
+
+        # Strictly causal training-window parent ranking (ZERO future leakage!):
+        # Collect per signed parent `(mid, side)` all strictly historical `SIDE_BUY` claims
+        train_claims_by_parent: dict[tuple[str, str], dict[str, tuple[tuple[tuple[str, str], ...], float, float, float]]] = {}
+        train_freq_by_parent: dict[tuple[str, str], int] = {}
+        for _, sym, px, qty, _, s_legs in train_trades:
+            c_fee = float(
+                PMUS_EMPIRICAL_FEES.maker_fee(
+                    Fraction(min(0.9999, max(0.0001, px))).limit_denominator(10_000),
+                    Fraction(1),
+                    is_combo=True,
+                )
+            )
+            for lit in s_legs:
+                train_freq_by_parent[lit] = train_freq_by_parent.get(lit, 0) + 1
+                pm = train_claims_by_parent.setdefault(lit, {})
+                prev = pm.get(sym)
+                if prev is None:
+                    pm[sym] = (s_legs, px * qty, qty, c_fee * qty)
+                else:
+                    pm[sym] = (prev[0], prev[1] + px * qty, prev[2] + qty, prev[3] + c_fee * qty)
+
+        # Also count strictly historical RFQs (`s.captured_at_ms < eval_start_ms`) when `train_trades` is sparse
+        if "rfqs" in tables:
+            for js_r in conn.execute(
+                "SELECT r.legs_json FROM rfqs r JOIN snapshots s USING(snapshot_id) "
+                "WHERE r.legs_json IS NOT NULL AND s.captured_at_ms < ?",
+                (eval_start_ms,),
+            ):
+                for lit in _parse_signed_legs_json(js_r[0]):
+                    train_freq_by_parent[lit] = train_freq_by_parent.get(lit, 0) + 1
+
+        # Load PMUS books per eval snapshot ONLY for markets touched by candidate parents OR eval trades
+        needed_mids: set[str] = {m for m, _ in train_freq_by_parent.keys()}
+        for _, _, _, _, _, s_legs in eval_trades:
+            for m, _ in s_legs:
+                needed_mids.add(m)
+
+        books_by_snap_id: dict[str, dict[str, tuple[Fraction, Fraction, Fraction, Fraction, str]]] = {}
+        if needed_mids:
+            conn.execute("CREATE TEMP TABLE IF NOT EXISTS replay_mids(id TEXT PRIMARY KEY)")
+            conn.execute("DELETE FROM replay_mids")
+            conn.executemany("INSERT OR IGNORE INTO replay_mids VALUES (?)", ((m,) for m in needed_mids))
+            eval_sids = tuple(s[0] for s in eval_snaps)
+            placeholders = ",".join("?" for _ in eval_sids)
+            for sid_m, mid_m, ev_m, bid_m, ask_m, bq_m, aq_m in conn.execute(
+                f"""
+                SELECT m.snapshot_id, m.market_id, m.event_id, m.bid, m.ask, m.bid_qty, m.ask_qty
+                FROM markets m
+                JOIN replay_mids r ON r.id = m.market_id
+                WHERE m.venue = 'pmus' AND m.snapshot_id IN ({placeholders})
+                  AND m.bid IS NOT NULL AND m.ask IS NOT NULL AND m.bid > 0 AND m.bid < m.ask AND m.ask < 1
+                """,
+                eval_sids,
+            ):
+                books_by_snap_id.setdefault(str(sid_m), {})[str(mid_m)] = (
+                    Fraction(str(bid_m)),
+                    Fraction(str(ask_m)),
+                    max(Fraction(0), Fraction(str(bq_m or 0))),
+                    max(Fraction(0), Fraction(str(aq_m or 0))),
+                    str(ev_m or mid_m),
+                )
+    finally:
+        conn.close()
+
+    def _ladder_from_tuple(mid: str, bt: tuple[Fraction, Fraction, Fraction, Fraction, str]) -> OrderBookLadder:
+        bb, ba, bq, aq, _ = bt
+        return OrderBookLadder(
+            bids=(PriceLevel(price=bb, quantity=max(Fraction(1, 100), bq)),),
+            asks=(PriceLevel(price=ba, quantity=max(Fraction(1, 100), aq)),),
+        )
+
+    # Strictly causal parent ranking at `eval_snaps[0]`:
+    snap0_id, _, snap0_avail = eval_snaps[0]
+    snap0_books = books_by_snap_id.get(snap0_id, {})
+
+    # Rank taker targets by causal training frequency (preferring parents with live displayed acquisition depth at S0)
+    ranked_taker_parents: list[tuple[str, str]] = []
+    for (mid, side), _ in sorted(train_freq_by_parent.items(), key=lambda kv: kv[1], reverse=True):
+        bt = snap0_books.get(mid)
+        if bt is None:
+            continue
+        bb, ba, bq, aq, _ = bt
+        disp_q = aq if side == "SIDE_BUY" else bq
+        if disp_q >= Fraction(1, 100):
+            ranked_taker_parents.append((mid, side))
+            if len(ranked_taker_parents) >= max_parents_to_target:
+                break
+
+    # Rank Pillar 9 passive 0%-maker targets strictly via Theorem 9.1 multi-wave state-price surplus!
+    scored_p9_parents: list[tuple[tuple[float, int], tuple[str, str], float, int, int]] = []
+    for (mid, side), freq in sorted(train_freq_by_parent.items(), key=lambda kv: kv[1], reverse=True)[:80]:
+        bt = snap0_books.get(mid)
+        if bt is None:
+            continue
+        bb, ba, _, _, _ = bt
+        passive_cost = float(bb) if side == "SIDE_BUY" else float(Fraction(1) - ba)
+        claims_map = train_claims_by_parent.get((mid, side), {})
+        claim_specs = [
+            DealershipClaimSpec(
+                claim_id=sym_k,
+                signed_legs=legs_k,
+                price=px_q / max(1e-9, q_sum),
+                fee=fee_q / max(1e-9, q_sum),
+                max_qty=1.0,
+            )
+            for sym_k, (legs_k, px_q, q_sum, fee_q) in claims_map.items()
+        ]
+        mw_val = evaluate_parent_multiwave_state_price_demand(
+            parent_literal=(mid, side),
+            parent_unit_cost=passive_cost,
+            observed_claims=claim_specs,
+        )
+        # Prefer genuine Theorem 9.1 positive multi-wave surplus, breaking ties by causal demand frequency
+        scored_p9_parents.append(
+            (
+                (mw_val.multiwave_net_surplus_per_unit, freq),
+                (mid, side),
+                mw_val.state_price_value_per_unit,
+                int(mw_val.packed_claim_count),
+                len(claim_specs),
+            )
+        )
+
+    scored_p9_parents.sort(key=lambda item: item[0], reverse=True)
+    ranked_p9_parents: list[tuple[tuple[str, str], float, float, int, int]] = [
+        (lit, score[0], st_val, pk_cnt, tot_cnt)
+        for score, lit, st_val, pk_cnt, tot_cnt in scored_p9_parents[:max_parents_to_target]
+    ]
+
+    # Run ONE canonical arm strictly through `UniversalExecutionEngine`
+    def _run_arm(
+        arm_name: str,
+        *,
+        use_passive_maker: bool,
+        use_multiwave_residual: bool,
+    ) -> CausalSingleBankrollArmReport:
+        b0 = float(starting_bankroll_usd)
+        eng = UniversalExecutionEngine(
+            execution_mode=ExecutionMode.PAPER_ONLY,
+            starting_pmus_cash_usd=b0,
+            starting_kalshi_cash_usd=0.0,
+            reserve_floor_fraction=Fraction(0),  # Full bankroll visible in paper conservation benchmark
+            max_single_trade_fraction=Fraction(1),
+        )
+        max_drift = 0.0
+
+        def _check_conservation() -> None:
+            nonlocal max_drift
+            lhs = eng.free_bp_by_venue.get(VenueKind.PMUS, 0.0) + eng.scoreboard.open_locked_bp_usd
+            rhs = b0 + eng.scoreboard.completed_position_realized_pnl_usd - eng.scoreboard.incomplete_partial_fill_loss_usd
+            max_drift = max(max_drift, abs(lhs - rhs))
+
+        passive_rested = 0
+        passive_filled = 0
+        passive_auto_canceled = 0
+        acq_cost_basis = 0.0
+        acq_fees = 0.0
+        parent_lots_meta: dict[str, tuple[tuple[str, str], float]] = {}  # lot_id -> ((mid, side), cost+fee)
+        parent_waves_count: dict[str, int] = {}
+        parent_net_proceeds_ask: dict[str, float] = {}
+
+        if not use_passive_maker:
+            # Arms A & B: Acquire ranked recurring parents at S0 displayed ask + exact 0.0695 upfront taker fee
+            used_evs: set[str] = set()
+            for mid, side in ranked_taker_parents:
+                bt = snap0_books.get(mid)
+                if bt is None:
+                    continue
+                bb, ba, bq, aq, ev_id = bt
+                if ev_id in used_evs:
+                    continue
+                exec_px = ba if side == "SIDE_BUY" else bb
+                unit_cost = exec_px if side == "SIDE_BUY" else (Fraction(1) - exec_px)
+                disp_q = aq if side == "SIDE_BUY" else bq
+                if unit_cost <= 0 or disp_q < Fraction(1, 100):
+                    continue
+                avail_bp = eng.free_bp_by_venue.get(VenueKind.PMUS, 0.0)
+                # Keep >= 40% of bankroll reserved for gross RFQ short collateral!
+                spend_cap = min(per_parent_notional_cap_usd, max(0.0, avail_bp - 0.40 * b0))
+                if spend_cap < 0.50:
+                    break
+                unit_fee = PMUS_EMPIRICAL_FEES.taker_fee_upfront(exec_px, Fraction(1))
+                q_raw = min(float(disp_q), spend_cap / max(1e-6, float(unit_cost + unit_fee)))
+                q_step = Fraction(int(math.floor(q_raw * 100.0 + 1e-9)), 100)
+                if q_step < Fraction(1, 100):
+                    continue
+                fee_tot = PMUS_EMPIRICAL_FEES.taker_fee_upfront(exec_px, q_step)
+                basis_tot = q_step * unit_cost
+                bp_need = float(basis_tot + fee_tot)
+                if bp_need > avail_bp + 1e-6:
+                    continue
+                eng.free_bp_by_venue[VenueKind.PMUS] = max(0.0, avail_bp - bp_need)
+                lot = InventoryLot(
+                    venue=VenueKind.PMUS,
+                    instrument_id=mid,
+                    net_qty=(q_step if side == "SIDE_BUY" else -q_step),
+                    avg_entry_price=exec_px,
+                    is_combo=False,
+                    lot_id=f"taker_{arm_name}_{mid}_{side}",
+                    acquired_at_ms=snap0_avail,
+                )
+                eng.owned_inventory.append(lot)
+                eng.scoreboard.record_open_locked_position(
+                    position_id=lot.lot_id,
+                    policy_id=f"taker_acquire:{mid}",
+                    strategy_family=arm_name,
+                    guaranteed_floor_pnl_usd=-bp_need,
+                    upfront_fee_usd=float(fee_tot),
+                    buying_power_locked_usd=bp_need,
+                    opened_at_ms=snap0_avail,
+                    is_paper_simulation=True,
+                    note="causal_taker_parent_acquisition",
+                )
+                acq_cost_basis += float(basis_tot)
+                acq_fees += float(fee_tot)
+                parent_lots_meta[lot.lot_id] = ((mid, side), bp_need)
+                used_evs.add(ev_id)
+                _check_conservation()
+        else:
+            # Arm C (Pillar 9): Rest lawful 0%-maker shared-BP orders on Theorem 9.1 ranked parents at S0!
+            # Remember: PMUS shared-BP rests ALL orthogonal instruments simultaneously at $0 aggregate BP lockup!
+            def _post_passive_orders_for_snap(snap_books_cur: Mapping[str, tuple[Fraction, Fraction, Fraction, Fraction, str]], ts_ms: int) -> None:
+                nonlocal passive_rested
+                owned_lits = {
+                    (l.instrument_id, "SIDE_BUY" if l.net_qty > 0 else "SIDE_SELL")
+                    for l in eng.owned_inventory
+                    if not l.is_combo and l.net_qty != 0
+                }
+                resting_mids = {ro.instrument_id for ro in eng.resting_passive_orders.values()}
+                restricted = eng.compliance.restricted_constituent_instruments
+                used_evs: set[str] = set()
+                for (mid, side), mw_edge, st_val, pk_cnt, tot_cnt in ranked_p9_parents:
+                    if (mid, side) in owned_lits or mid in resting_mids or mid in restricted:
+                        continue
+                    bt = snap_books_cur.get(mid)
+                    if bt is None:
+                        continue
+                    bb, ba, _, _, ev_id = bt
+                    if ev_id in used_evs:
+                        continue
+                    q_side = "buy_yes" if side == "SIDE_BUY" else "sell_yes"
+                    lim_px = bb if side == "SIDE_BUY" else ba
+                    unit_bp = lim_px if side == "SIDE_BUY" else (Fraction(1) - lim_px)
+                    avail_bp = eng.free_bp_by_venue.get(VenueKind.PMUS, 0.0)
+                    if unit_bp <= 0 or avail_bp < 1.0:
+                        continue
+                    # Re-check Theorem 9.1 reduced margin against CURRENT live passive cost `unit_bp` + online dual `λ_t`
+                    lam_now = eng.online_dealership_dual.theta.get("capital", 0.0)
+                    cur_mw_edge = st_val - (1.0 + lam_now) * float(unit_bp)
+                    if cur_mw_edge <= 0.0:
+                        continue
+                    # Cap passive parent notional so filling 1..N parents preserves gross RFQ collateral headroom
+                    target_notional = min(per_parent_notional_cap_usd, max(0.0, avail_bp - 0.35 * b0))
+                    if target_notional < 0.50:
+                        continue
+                    q_step = Fraction(int(math.floor((target_notional / max(1e-6, float(unit_bp))) * 100.0 + 1e-9)), 100)
+                    if q_step < Fraction(1, 100):
+                        continue
+                    bp_leg = q_step * unit_bp
+                    leg = ConcreteOrderLeg(
+                        venue=VenueKind.PMUS,
+                        instrument_id=mid,
+                        side=q_side,
+                        quantity=q_step,
+                        limit_price=lim_px,
+                        post_only=True,
+                        is_combo=False,
+                        upfront_fee_usd=Fraction(0),
+                        net_fee_usd=Fraction(0),
+                        buying_power_usd=bp_leg,
+                        min_trade_qty=Fraction(1, 100),
+                    )
+                    # Grounded scenario payoffs from live book spread `ba - bb` & Theorem 9.1 `cur_mw_edge` (zero invented constants!)
+                    live_sp = max(0.0001, float(ba - bb))
+                    n_obs = max(1, tot_cnt)
+                    p_emp = min(0.95, max(0.05, float(pk_cnt) / float(n_obs)))
+                    kl_emp = math.log(2.0 / 0.05) / (2.0 * float(n_obs))
+                    pol = FundedPolicy.from_scenario_payoffs(
+                        policy_id=f"p9_passive:{mid}:{side}:{ts_ms}",
+                        strategy_family="pillar9_passive_maker_dealership",
+                        category="dealership_cover",
+                        calibration_kind=CalibrationKind.EMPIRICAL_CALIBRATED,
+                        existing_lots=(),
+                        order_legs=(leg,),
+                        partial_fill_plan=PartialFillContingency(
+                            mode="single_leg_atomic",
+                            max_unhedged_loss_usd=round(float(bp_leg), 4),
+                            description="Pillar 9 0%-maker shared-BP passive cover order",
+                        ),
+                        scenario_net_pnls_usd=(float(q_step) * cur_mw_edge, -float(q_step) * live_sp),
+                        reference_law=(p_emp, 1.0 - p_emp),
+                        initial_wealth_usd=b0,
+                        kl_radius=kl_emp,
+                        diagnostics={
+                            "state_price_value": st_val,
+                            "multiwave_edge": cur_mw_edge,
+                            "packed_claim_count": pk_cnt,
+                            "observed_claim_count": tot_cnt,
+                        },
+                    )
+                    rec = eng.execute_passive_shared_bp_policy(pol, dry_run=True, now_ms=ts_ms)
+                    if rec.accepted:
+                        passive_rested += len(rec.order_ids)
+                        resting_mids.add(mid)
+                        used_evs.add(ev_id)
+                        _check_conservation()
+
+            _post_passive_orders_for_snap(snap0_books, snap0_avail)
+
+        # Chronological replay across eval snapshots & real `k >= 2` public `SIDE_BUY` prints!
+        clearing_total = 0
+        wave1_fills = 0
+        wave2_fills = 0
+        k2_fills = 0
+        k3_fills = 0
+        net_proceeds_ask = 0.0
+        net_proceeds_pub = 0.0
+        combo_fees_tot = 0.0
+        gross_rfq_bp_tot = 0.0
+        be_probs: list[float] = []
+
+        trade_ptr = 0
+        n_eval_trades = len(eval_trades)
+
+        for s_idx, (sid_cur, _, avail_cur) in enumerate(eval_snaps):
+            cur_books_raw = books_by_snap_id.get(sid_cur, {})
+            cur_ladders_cache: dict[str, OrderBookLadder] = {}
+
+            def _get_ladders_for(mids_req: Iterable[str]) -> dict[str, OrderBookLadder]:
+                out_l: dict[str, OrderBookLadder] = {}
+                for m_r in mids_req:
+                    lad = cur_ladders_cache.get(m_r)
+                    if lad is None:
+                        bt_r = cur_books_raw.get(m_r)
+                        if bt_r is not None:
+                            lad = _ladder_from_tuple(m_r, bt_r)
+                            cur_ladders_cache[m_r] = lad
+                    if lad is not None:
+                        out_l[m_r] = lad
+                return out_l
+
+            # 1) On snapshot `s_idx >= 1`, check Arm C resting passive orders for STRICT cross-through fills!
+            #    (Zero fantasy fills: buy_yes fills ONLY when later_ask <= limit_price; sell_yes ONLY when later_bid >= limit_price!)
+            if use_passive_maker and s_idx >= 1:
+                for oid_r in list(eng.resting_passive_orders.keys()):
+                    ro = eng.resting_passive_orders.get(oid_r)
+                    if ro is None:
+                        continue
+                    bt = cur_books_raw.get(ro.instrument_id)
+                    if bt is None:
+                        continue
+                    bb, ba, bq, aq, _ = bt
+                    crossed = False
+                    avail_cross_q = Fraction(0)
+                    if ro.side == "buy_yes" and ba <= ro.limit_price and aq >= Fraction(1, 100):
+                        crossed = True
+                        avail_cross_q = aq
+                    elif ro.side == "sell_yes" and bb >= ro.limit_price and bq >= Fraction(1, 100):
+                        crossed = True
+                        avail_cross_q = bq
+                    if crossed:
+                        fill_q = min(ro.quantity, avail_cross_q)
+                        lot_f, auto_canc = eng.fill_resting_passive_order(
+                            oid_r,
+                            filled_qty=fill_q,
+                            fill_price=ro.limit_price,
+                            filled_at_ms=avail_cur,
+                            dry_run=True,
+                        )
+                        passive_auto_canceled += len(auto_canc)
+                        if lot_f is not None:
+                            passive_filled += 1
+                            unit_bp_f = ro.limit_price if ro.side == "buy_yes" else (Fraction(1) - ro.limit_price)
+                            lot_bp = float(fill_q * unit_bp_f)
+                            acq_cost_basis += lot_bp
+                            parent_lots_meta[lot_f.lot_id] = (
+                                (ro.instrument_id, "SIDE_BUY" if ro.side == "buy_yes" else "SIDE_SELL"),
+                                lot_bp,
+                            )
+                        _check_conservation()
+                # Refresh resting orders for still-unfilled orthogonal parents if BP remains
+                _post_passive_orders_for_snap(cur_books_raw, avail_cur)
+
+            # Determine upper time bound of trades belonging to snapshot `s_idx`
+            next_avail = eval_snaps[s_idx + 1][2] if (s_idx + 1 < len(eval_snaps)) else (avail_cur + 600_000)
+
+            # 2) Process every real chronological public `SIDE_BUY` `rfq_trade` arriving in `[avail_cur, next_avail)`
+            while trade_ptr < n_eval_trades and eval_trades[trade_ptr][4] < next_avail:
+                tid, sym, pub_px, pub_qty, ex_ts, s_legs = eval_trades[trade_ptr]
+                trade_ptr += 1
+                if ex_ts < avail_cur:
+                    continue
+                if not eng.owned_inventory:
+                    continue
+
+                # Check fast whether any owned pre-existing lot touches a signed leg in `s_legs`
+                s_leg_set = frozenset(s_legs)
+                matching_parents = [
+                    l
+                    for l in eng.owned_inventory
+                    if l.venue is VenueKind.PMUS
+                    and not l.is_combo
+                    and l.acquired_at_ms < ex_ts
+                    and ((l.instrument_id, "SIDE_BUY" if l.net_qty > 0 else "SIDE_SELL") in s_leg_set)
+                ]
+                if not matching_parents:
+                    continue
+
+                rfq_legs_q = []
+                for m_id, m_sd in s_legs:
+                    bt_l = cur_books_raw.get(m_id)
+                    rfq_legs_q.append(
+                        LiveRFQLeg(
+                            market_id=m_id,
+                            side=m_sd,
+                            best_bid=(bt_l[0] if bt_l else None),
+                            best_ask=(bt_l[1] if bt_l else None),
+                            bid_qty=(bt_l[2] if bt_l else Fraction(0)),
+                            ask_qty=(bt_l[3] if bt_l else Fraction(0)),
+                        )
+                    )
+                rfq_obs = LiveRFQObservation(
+                    rfq_id=f"replay_{arm_name}_{tid}",
+                    combo_symbol=sym,
+                    cash_order_qty_usd=None,
+                    legs=tuple(rfq_legs_q),
+                    status="RFQ_STATUS_OPEN",
+                    tick_size=Fraction(1, 10_000),
+                    existing_quote_count=0,
+                    best_existing_quote=None,
+                    created_at_ms=ex_ts,
+                    observed_at_ms=ex_ts,
+                    order_qty_contracts=Fraction(str(pub_qty)).limit_denominator(10_000),
+                )
+
+                # Compute general k-leg `signed_parent_residual_bounds` for multi-wave arms (ZERO `len == 2` cap!)
+                # Exact lossless pre-check: `lower = max(0, lo(P) - min_{r in rest} hi(r))` must be > 0 before running
+                # fractional bisection, since `signed_parent_residual_bounds` returns `(0.0, ...)` whenever `lower == 0`.
+                succ_bounds: tuple[float, float] | None = None
+                if use_multiwave_residual and max_standalone_drawdown_usd > 0.0:
+                    best_sb: tuple[float, float] | None = None
+                    sub_ladders: dict[str, OrderBookLadder] | None = None
+                    for p_lot in matching_parents:
+                        p_lit = (p_lot.instrument_id, "SIDE_BUY" if p_lot.net_qty > 0 else "SIDE_SELL")
+                        bt_p = cur_books_raw.get(p_lit[0])
+                        lo_p = (
+                            (float(bt_p[0]) if p_lit[1] == "SIDE_BUY" else (1.0 - float(bt_p[1])))
+                            if bt_p is not None
+                            else 0.0
+                        )
+                        min_hi_rest = 1.0
+                        for m_r, s_r in s_legs:
+                            if (m_r, s_r) == p_lit:
+                                continue
+                            bt_r = cur_books_raw.get(m_r)
+                            if bt_r is not None:
+                                hi_r = float(bt_r[1]) if s_r == "SIDE_BUY" else (1.0 - float(bt_r[0]))
+                                if hi_r < min_hi_rest:
+                                    min_hi_rest = hi_r
+                        if lo_p - min_hi_rest <= 1e-9:
+                            continue
+                        if sub_ladders is None:
+                            sub_ladders = _get_ladders_for(m_id for m_id, _ in s_legs)
+                        res_b = signed_parent_residual_bounds(
+                            [p_lot],
+                            s_legs,
+                            pub_qty,
+                            sub_ladders,
+                            owned_inventory=eng.owned_inventory,
+                            committed_obligations=eng.compliance.active_committed_obligations(),
+                        )
+                        if res_b is not None and res_b[2] > 1e-6 and res_b[0] > 0.0:
+                            if best_sb is None or res_b[0] > best_sb[0]:
+                                best_sb = (res_b[0], res_b[1])
+                    succ_bounds = best_sb
+
+                lam_dual = eng.online_dealership_dual.theta.get("capital", 0.0) if use_passive_maker else 0.0
+                plan = price_covered_rfq_two_sided(
+                    rfq_obs,
+                    owned_inventory=eng.owned_inventory,
+                    committed_obligations=eng.compliance.active_committed_obligations(),
+                    pmus_fees=PMUS_EMPIRICAL_FEES,
+                    initial_wealth_usd=b0,
+                    capital_shadow_price_lambda=lam_dual,
+                    successor_residual_bounds=succ_bounds,
+                    max_standalone_drawdown_usd=(max_standalone_drawdown_usd if use_multiwave_residual else None),
+                )
+                if (
+                    plan.policy is None
+                    or not plan.policy.executable_ready
+                    or plan.maker_ask_price is None
+                    or plan.requested_qty_contracts is None
+                ):
+                    continue
+                ask_px = float(plan.maker_ask_price)
+                # Strict causal clearing condition: actual public `SIDE_BUY` print price must clear our ask!
+                if pub_px + 1e-9 < ask_px:
+                    continue
+                q_fill = float(plan.requested_qty_contracts)
+                c_fee = float(
+                    PMUS_EMPIRICAL_FEES.maker_fee(
+                        plan.maker_ask_price,
+                        plan.requested_qty_contracts,
+                        is_combo=True,
+                    )
+                )
+                bp_rfq = q_fill * (1.0 - ask_px) + c_fee
+                if bp_rfq > eng.free_bp_by_venue.get(VenueKind.PMUS, 0.0) + 1e-6:
+                    continue
+
+                # Execute through the ONE canonical `UniversalExecutionEngine` + `Rule53nComplianceGuard`!
+                rec_q = eng.execute_covered_rfq_plan(
+                    plan,
+                    constituent_leg_ids=tuple(m for m, _ in s_legs),
+                    rfq_seen_at_ms=ex_ts,
+                    now_ms=ex_ts,
+                    dry_run=True,
+                )
+                if not rec_q.accepted or not rec_q.order_ids:
+                    continue
+                qid = rec_q.order_ids[0]
+                ok_ll, _ = eng.handle_rfq_acceptance_last_look(
+                    quote_id=qid,
+                    accepted_at_ms=ex_ts + 100,
+                    now_ms=ex_ts + 100,
+                    dry_run=True,
+                )
+                if not ok_ll:
+                    continue
+                cov_unit_cost = (
+                    float(plan.best_preexisting_cover.cover_unit_cost_usd)
+                    if plan.best_preexisting_cover is not None
+                    else 0.0
+                )
+                eng.finalize_rfq_trade_execution(
+                    quote_id=qid,
+                    requester_side="buy",
+                    execution_price=ask_px,
+                    cover_unit_cost_usd=cov_unit_cost,
+                    combo_fee_usd=c_fee,
+                    executed_at_ms=ex_ts + 200,
+                    is_paper_simulation=True,
+                )
+                # Update Theorem 9.3 online dealership dual on Arm C (scale-invariant bankroll fraction!)
+                if use_passive_maker:
+                    bp_frac = bp_rfq / max(1.0, b0)
+                    rec_frac = max(0.0, q_fill * ask_px - c_fee) / max(1.0, b0)
+                    eng.online_dealership_dual.decide_and_update(
+                        resource_consumption={"capital": 1.0},
+                        net_receipt=rec_frac / max(1e-9, bp_frac),
+                        max_qty=bp_frac,
+                        actual_executed_qty=bp_frac,
+                    )
+                _check_conservation()
+
+                clearing_total += 1
+                if len(s_legs) == 2:
+                    k2_fills += 1
+                else:
+                    k3_fills += 1
+                net_ask = q_fill * ask_px - c_fee
+                net_pub = q_fill * pub_px - c_fee
+                net_proceeds_ask += net_ask
+                net_proceeds_pub += net_pub
+                combo_fees_tot += c_fee
+                gross_rfq_bp_tot += bp_rfq
+                be_prob = (
+                    plan.policy.diagnostics.get("breakeven_second_customer_acceptance_prob")
+                    if plan.policy is not None
+                    else None
+                )
+                if be_prob is None and plan.policy is not None:
+                    be_prob = plan.policy.diagnostics.get("breakeven_requester_buy_prob")
+                if be_prob is not None:
+                    be_probs.append(float(be_prob))
+
+                # Attribute wave count to backing parent lot cleanly using CoverCandidate.cover_legs
+                cov_legs_set = (
+                    frozenset(plan.best_preexisting_cover.cover_legs)
+                    if plan.best_preexisting_cover is not None
+                    else frozenset()
+                )
+                matched_cov_lot = next(
+                    (
+                        l.lot_id
+                        for l in matching_parents
+                        if l.lot_id in parent_lots_meta
+                        and (l.instrument_id, "SIDE_BUY" if l.net_qty > 0 else "SIDE_SELL") in cov_legs_set
+                    ),
+                    matching_parents[0].lot_id if matching_parents else "",
+                )
+                cov_lot_id = matched_cov_lot
+                if cov_lot_id:
+                    w_prev = parent_waves_count.get(cov_lot_id, 0)
+                    parent_waves_count[cov_lot_id] = w_prev + 1
+                    parent_net_proceeds_ask[cov_lot_id] = parent_net_proceeds_ask.get(cov_lot_id, 0.0) + net_ask
+                    if w_prev == 0:
+                        wave1_fills += 1
+                    else:
+                        wave2_fills += 1
+                else:
+                    wave1_fills += 1
+
+        # End-of-window brutal honest full-denominator accounting!
+        last_books = books_by_snap_id.get(eval_snaps[-1][0], {})
+        unenc_exit_val = 0.0
+        for lot in eng.owned_inventory:
+            if lot.is_combo or lot.net_qty == 0:
+                continue
+            enc = compute_lot_encumbrance_and_proceeds(
+                lot,
+                owned_inventory=eng.owned_inventory,
+                committed_obligations=eng.compliance.active_committed_obligations(),
+                pmus_fees=PMUS_EMPIRICAL_FEES,
+            )
+            free_q = max(0.0, float(enc.free_exitable_qty))
+            if free_q <= 1e-6:
+                continue
+            bt_end = last_books.get(lot.instrument_id)
+            if bt_end is None:
+                continue
+            bb_e, ba_e, _, _, _ = bt_end
+            q_f = Fraction(free_q).limit_denominator(10_000)
+            if lot.net_qty > 0:
+                fee_e = PMUS_EMPIRICAL_FEES.taker_fee_upfront(bb_e, q_f)
+                unenc_exit_val += max(0.0, float(q_f * bb_e - fee_e))
+            else:
+                fee_e = PMUS_EMPIRICAL_FEES.taker_fee_upfront(ba_e, q_f)
+                unenc_exit_val += max(0.0, float(q_f * (Fraction(1) - ba_e) - fee_e))
+
+        mw_lots_cnt = 0
+        mw_lots_floor = 0.0
+        for lid, (_, tot_cost) in parent_lots_meta.items():
+            if parent_waves_count.get(lid, 0) >= 2:
+                mw_lots_cnt += 1
+                mw_lots_floor += parent_net_proceeds_ask.get(lid, 0.0) - tot_cost
+
+        total_acq_spend = acq_cost_basis + acq_fees
+        full_denom_floor = net_proceeds_ask - total_acq_spend
+        full_denom_marked = full_denom_floor + unenc_exit_val
+        reg_act, reg_bnd = eng.online_dealership_dual.regret_against_reference({"capital": 0.0})
+
+        return CausalSingleBankrollArmReport(
+            arm_name=arm_name,
+            starting_bankroll_usd=round(b0, 4),
+            ending_free_bp_usd=round(eng.free_bp_by_venue.get(VenueKind.PMUS, 0.0), 4),
+            ending_locked_bp_usd=round(eng.scoreboard.open_locked_bp_usd, 4),
+            max_conservation_drift_usd=round(max_drift, 8),
+            passive_orders_rested=passive_rested,
+            passive_orders_filled=passive_filled,
+            passive_orders_auto_canceled=passive_auto_canceled,
+            acquired_lots_count=len(parent_lots_meta),
+            acquired_cost_basis_usd=round(acq_cost_basis, 4),
+            acquisition_upfront_fees_usd=round(acq_fees, 4),
+            clearing_prints_total=clearing_total,
+            wave1_fills=wave1_fills,
+            wave2_plus_fills=wave2_fills,
+            k2_fills=k2_fills,
+            k3_plus_fills=k3_fills,
+            customer_net_proceeds_at_our_ask_usd=round(net_proceeds_ask, 4),
+            customer_net_proceeds_at_pub_print_usd=round(net_proceeds_pub, 4),
+            combo_maker_fees_usd=round(combo_fees_tot, 4),
+            gross_rfq_collateral_locked_usd=round(gross_rfq_bp_tot, 4),
+            completed_multiwave_lots_count=mw_lots_cnt,
+            completed_multiwave_guaranteed_floor_usd=round(mw_lots_floor, 4),
+            full_denominator_unconditional_floor_usd=round(full_denom_floor, 4),
+            unencumbered_end_liquidation_value_usd=round(unenc_exit_val, 4),
+            full_denominator_marked_with_unencumbered_exit_usd=round(full_denom_marked, 4),
+            breakeven_customer_acceptance_prob_avg=(
+                round(sum(be_probs) / len(be_probs), 4) if be_probs else None
+            ),
+            online_dual_final_lambda=round(eng.online_dealership_dual.theta.get("capital", 0.0), 6),
+            online_dual_regret_vs_zero_ref=round(reg_act, 6),
+            online_dual_regret_theorem_bound=round(reg_bnd, 6),
+            customer_acceptance_unobserved=True,
+        )
+
+    arms_out = {
+        "single_use_taker": _run_arm("single_use_taker", use_passive_maker=False, use_multiwave_residual=False),
+        "multiwave_taker": _run_arm("multiwave_taker", use_passive_maker=False, use_multiwave_residual=True),
+        "pillar9_passive_maker_dealership": _run_arm(
+            "pillar9_passive_maker_dealership", use_passive_maker=True, use_multiwave_residual=True
+        ),
+    }
+
+    return CausalSingleBankrollReplayReport(
+        tape_db_path=str(db_path),
+        full_coverage_snapshots_count=n_snaps,
+        train_snapshots_count=n_train,
+        eval_snapshots_count=len(eval_snaps),
+        eval_window_start_ms=eval_start_ms,
+        eval_window_end_ms=eval_end_ms,
+        eval_duration_minutes=round(max(0.0, (eval_end_ms - eval_start_ms) / 60_000.0), 2),
+        eval_public_buy_prints_total=eval_buy_total,
+        eval_public_buy_prints_with_signed_legs=eval_buy_signed,
+        eval_public_buy_prints_k3_plus=eval_buy_k3,
+        starting_bankroll_usd=round(float(starting_bankroll_usd), 4),
+        arms=arms_out,
+    )
+
+
 def _cli_main() -> None:
     """Stage 3 CLI & continuous daemon runner: `python -m semarb.live.universal_executor --mode paper [--cycles 0]`."""
     import argparse
@@ -3873,20 +5108,15 @@ def _cli_main() -> None:
     ctrl = UniversalBothSidesController()
     try:
         if args.replay_tape is not None and args.replay_tape.exists():
-            conn = sqlite3.connect(str(args.replay_tape))
-            for venue_s, mid, bid, bq, ask, aq in conn.execute(
-                "SELECT venue, market_id, bid, bid_qty, ask, ask_qty FROM markets ORDER BY rowid ASC"
-            ):
-                v = VenueKind.PMUS if venue_s == "pmus" else VenueKind.KALSHI
-                if bid is not None and bq and bq > 0 and 0.0 < bid < 1.0:
-                    eng.scoreboard.record_executable_level_observation(
-                        venue=v, instrument_id=mid, side="sell_yes", price=float(bid), available_qty=float(bq)
-                    )
-                if ask is not None and aq and aq > 0 and 0.0 < ask < 1.0:
-                    eng.scoreboard.record_executable_level_observation(
-                        venue=v, instrument_id=mid, side="buy_yes", price=float(ask), available_qty=float(aq)
-                    )
-            conn.close()
+            rep = run_causal_single_bankroll_replay(
+                args.replay_tape,
+                starting_bankroll_usd=eng.free_bp_by_venue.get(VenueKind.PMUS, 155.4499),
+                max_standalone_drawdown_usd=(
+                    args.max_standalone_drawdown_usd if args.max_standalone_drawdown_usd > 0.0 else 10.0
+                ),
+            )
+            print(json.dumps(asdict(rep), indent=2))
+            return
 
         if args.tape_db is not None and args.tape_db.exists():
             try:

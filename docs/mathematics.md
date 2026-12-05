@@ -823,7 +823,7 @@ All Pillar 5 theorems are formally verified with zero `sorryAx` in
 
 ## Pillar 8 — Dynamic Sequence Valuation, Exact Signed Financing Transitions, Coupled Allocation, Generalized Entailment Cover, Post-Action Successor Certification & Prefix-Feasible Delivery
 
-**Lean 4 module:** `lean/SemArb/SequenceFinancing.lean` (18 exported theorems, zero `sorryAx`, zero warnings, audited strictly on `[propext, Classical.choice, Quot.sound]`).  
+**Lean 4 module:** `lean/SemArb/SequenceFinancing.lean` (25 exported theorems across Parts 1–7, zero `sorryAx`, zero warnings, audited strictly on `[propext, Classical.choice, Quot.sound]`).  
 **Python & Stage 2/3 realization:** `semarb/growth/sequence_financing.py`, `semarb/growth/coverable_policy.py`, `semarb/latent/world_model.py`, `semarb/latent/controller.py`, and `semarb/live/universal_executor.py`.
 
 ### Verified theorems & structural exploits
@@ -854,6 +854,47 @@ All Pillar 5 theorems are formally verified with zero `sorryAx` in
   1. *Global post-action fractional soundness & $k$-way coexistence (`post_action_global_residual_iff_safe_tranche`):* Under $0 \le B \le A \le 1$, conditioning only on $H = A(1 - B) = 1$ reports $R = A - BD = 1$, yet at admissible fractional world $(1/2, 1/2, 1)$, $R - q H = -q / 4 < 0$ for every $q > 0$. Global post-action verification $\forall \omega \in [0, 1]^V \cap \Omega_E,\; R(\omega) - q H(\omega) \ge U_{\text{unres}}$ is downward-closed in $q$, certifying exact 1D bisection `(q_cert, q_hi)` over `[0, q_hi]` AND exact $k$-way joint action cutting-plane verification across all simultaneously selected RFQs and lot exits (distinguishing `free_exitable_qty = 0` from complementary residual capacity `> 0`).
   2. *Attainable successor-residual incremental delivery pricing (`successor_residual_incremental_delivery_pricing`):* Delivering claim $H$ from $R$ at net price $p_{1,\text{net}}$ (lockup cost $\kappa_1$) leaving residual $R' = R - H$ with evidenced value lower bound $\underline{V}(R')$ strictly improves sequence value iff $p_{1,\text{net}} + \underline{V}(R') - \kappa_1 > V(R)$ (unlocking attainable Customer-1 asks below sunk parent cost $c_R$, strictly tagged `EMPIRICAL_CALIBRATED` with explicit `max_standalone_drawdown_usd` — never disguised as `SETTLEMENT_FLOOR_CERTIFIED`), locks a positive completed-pair floor iff $p_{1,\text{net}} + p_{2,\text{net}} > c_R$, and yields exact break-even second-customer acceptance probability $\alpha > (V_{\text{alt}} - (p_{1,\text{net}} - \kappa_1 + V_{\text{fb}})) / (p_{2,\text{net}} - V_{\text{fb}})$.
   3. *Prefix cash feasibility under partial release or missed exit (`prefix_cash_feasibility_under_partial_release`):* Even when aggregate planned cash $C_2 \le B_0 + R_{\text{target}}$ looks feasible, executing Phase 2 unconditionally when confirmed Phase-1 release satisfies $R_{\text{actual}} < C_2 - B_0$ drives spendable cash strictly negative; gating Phase 2 strictly on confirmed release $C_2 \le B_0 + R_{\text{actual}}$ preserves nonneg spendable cash at every execution prefix.
+
+- **Passive `0%`-Maker Acquisition, Multi-Wave Pair Surplus, Shared-BP Auto-Cancel & Full-Denominator Conservation (`passive_maker_strictly_dominates_taker_cover_acquisition`, `disjoint_multiwave_pair_surplus_certifies_parent_acquisition`, `shared_bp_fill_auto_cancel_preserves_bankroll_solvency`, `full_denominator_bankroll_conservation_invariant`):**
+  1. Passive `0%`-maker straight-leg acquisition strictly dominates upfront API taker acquisition by `(a - b) + f_taker > 0` per unit across both cost basis and gross buying power.
+  2. Two disjoint complementary customer claims `(p_1, f_1)` and `(p_2, f_2)` whose sum exceeds parent acquisition cost `c` certify parent acquisition even when neither single claim alone clears `c`, and PMUS shared-BP auto-cancellation after any passive fill preserves bankroll solvency and exact full-denominator conservation `free_bp + locked_bp == B_0 + realized_pnl` across ALL acquired lots (paired + unpaired).
+
+---
+
+## Pillar 9 — Canonical Combinatorial Dealership, Order-Polytope Bernstein–Handelman Positivstellensatz, Online Dual Mirror Descent & Optimal Adverse-Selection RFQ Quoting
+
+**Lean 4 module:** `lean/SemArb/CombinatorialDealership.lean` (14 exported theorems, zero `sorryAx`, zero warnings, audited strictly on `[propext, Classical.choice, Quot.sound]`).  
+**Python & Stage 2/3 realization:** `semarb/growth/combinatorial_dealership.py`, `semarb/growth/coverable_policy.py`, `semarb/latent/controller.py`, and `semarb/live/universal_executor.py`.
+
+### Verified theorems & structural exploits
+
+- **Joint Acquisition–Packaging–Collateral Strong Minimax Duality (`dealership_joint_acquisition_packaging_strong_duality`, `dealership_reservation_ask_and_penny_collateral_tax`, `exploit_boolean_3cycle_packing_beats_all_singles_and_pairs`, `exploit_cardinality_k2_superadditive_packing`):**
+  1. Lifting `DealershipRes Ω := Option Ω` directly into Pillar 3's `unified_nonAtomic_collateral_strong_duality` proves unconditional zero-gap strong duality over arbitrary parent acquisitions $y \in [0, \bar{y}]^M$ and arbitrary $k$-leg customer claims $x \in [0, q]^N$ subject to world-by-world coverage $\sum_j x_j H_j(\omega) \le R_0(\omega) + \sum_i y_i P_i(\omega)$ and gross collateral $\sum_i c_i y_i + \sum_j \beta_j x_j \le B_0$:
+     - Endogenous customer **state-price measure** $\mu^* : \Omega \to \mathbb{R}_{\ge 0}$ and **capital shadow price** $\lambda^* \ge 0$;
+     - Parent acquisition threshold $\sum_\omega \mu^*(\omega) P_i(\omega) > (1 + \lambda^*) c_i$ (eliminating single-combo `cv > cov_cost` blindness!);
+     - Exact gross-collateral reservation ask $p_j > \frac{\sum_\omega \mu^*(\omega) H_j(\omega) + \lambda^* + (1 + \lambda^*) f_j}{1 + \lambda^*}$ automatically taxing penny combos when $\lambda^* > 0$.
+  2. *Two super-additive packing exploits:* Pure Boolean fractional-cube **3-cycle** $H_1 = A(1 - x_1)x_2,\; H_2 = A(1 - x_2)x_3,\; H_3 = A(1 - x_3)x_1$ satisfies $H_1 + H_2 + H_3 \le A$ across all of $[0, 1]^4$ (exact decomposition $1 - \sum = x_1 x_2 x_3 + (1 - x_1)(1 - x_2)(1 - x_3) \ge 0$): every singleton loses `-$0.40` and every pair loses `-$0.10`, while packing all 3 onto 1 unit of $A$ locks **`+$0.20`**. Under Top-2 cardinality ($x_1 + x_2 + x_3 \le 2$), every singleton loses `-$0.20` and every pair loses `-$0.40`, while all 3 on `2 A` lock **`+$0.10`**.
+
+- **Real Algebraic Geometry — Order-Polytope Bernstein–Handelman Positivstellensatz (`order_polytope_handelman_exact_sharp_bound`, `order_polytope_weighted_power_bound`, `counterexample_handelman_strictly_beats_mccormick`):**
+  For any $r, s \ge 1$ and any entailed poset chain $0 \le u_1, \dots, u_r \le t \le v_1, \dots, v_s \le 1$,
+  \[
+  \Big(\prod_{i=1}^r u_i\Big)\Big(\prod_{j=1}^s (1 - v_j)\Big) \;\le\; t^r (1 - t)^s \;\le\; \frac{r^r s^s}{(r + s)^{r + s}},
+  \]
+  attained sharply at $t^* = r / (r + s)$ (`1/4` = **2×** sharper than McCormick LP `1/2` at `(1,1)`, `4/27` = **3.38×** sharper at `(2,1)`, `27/256` = **4.74×** sharper at `(3,1)`), wired directly into `_solve_component_max_deficit` (`coverable_policy.py`) via transitive entailment reachability + cardinality AM–GM cuts.
+
+- **Online Dual Mirror Descent ("Best of Many Worlds" — `projected_dual_mirror_descent_step_bound`, `online_dual_subgradient_exact`, `online_dealership_dual_mirror_descent_regret`, `online_dual_mirror_descent_sqrt_T_bound`):**
+  Lifting Balseiro–Lu–Mirrokni (2023/2025) to combinatorial state-price + collateral space (`θ_{t+1} = max(0, θ_t - η (ρ - x_t a_t))`) proves exact non-asymptotic regret $\sum_{t < T} (D_t(\theta_t) - D_t(\theta)) \le \frac{\|\theta_0 - \theta\|^2}{2\eta} + \frac{\eta}{2}\sum_{t < T}\|g_t\|^2$ for ANY adversarial or stochastic arrival stream, yielding exact $R G \sqrt{T}$ sublinear regret at $\eta^* = R / (G \sqrt{T})$.
+
+- **Optimal Two-Sided RFQ Quoting Under Adverse Selection & 3-Axis Compounding Dominance (`optimal_rfq_markup_inverse_hazard_global`, `internalization_vs_externalization_threshold_iff`, `reusable_shared_bp_multiwave_compounding_dominance`):**
+  1. For log-concave acceptance intensity $\Lambda(\delta) = A e^{-k\delta}$ and adverse-selection/price-reading cost $\zeta \ge 0$, markup $\delta^* = 1/k + \zeta$ globally maximizes expected RFQ surplus $\Lambda(\delta)(\delta - \zeta)$ with exact surplus $(A/k) e^{-(1 + k\zeta)}$.
+  2. Internalizing inventory via RFQ flow dominates immediate externalization iff $S_{\text{rfq}} + (V_{\text{inv}} - V_{\text{ext}}) > \rho \tau_{\text{wait}} B_{\text{rel}}$, and strictly improving any axis of `(shared-BP breadth n ≥ 1) × (0%-maker + multi-wave log-gain g_P9 ≥ g_1) × (faster collateral release τ_P9 ≤ τ_1)` strictly raises long-run compounding rate $\rho_{\text{P9}} > \rho_1$.
+
+### Checkable Realization Contract (Pillar 9)
+1. **Zero-gap LP certificate:** Every call to `solve_joint_dealership_packing_lp` independently evaluates the Theorem 9.1 dual expression at HiGHS's `(μ*, λ*)` and verifies `duality_gap_usd <= 1e-5`.
+2. **Exact quotient soundness:** `_select_active_splitting_vars` collapses monotone single-polarity non-parent legs to their claim-maximizing active value with zero loss of exactness and conservatively bounds any dropped overflow variables.
+3. **Factored order-polytope cut soundness:** `compute_obligation_handelman_cuts` enforces disjoint factor sets `(U(t), ¬V(t))` over transitive entailment reachability and emits BOTH constant bounds `z_o <= B_H` AND factored linear cuts `z_o <= B_H * val(l')` for every co-factor `l' ∉ used_factors` (preserving homogeneity in parent variables and recovering exact `23/27` capacity on `+1 C - 1 (C ∧ U1 ∧ U2 ∧ ¬V1)` under `U1, U2 <= T <= V1`), strictly sound on `[0, 1]^V ∩ Ω_E`.
+4. **Canonical full-denominator conservation & lot-split invariance:** `RestingPassiveOrder` fill transitions + PMUS shared-BP auto-cancel cascade + scale-invariant Theorem 9.3 online dual tracking live strictly inside `UniversalExecutionEngine` (zero parallel replay simulators), maintaining `free_bp + locked_bp == B_0 + realized_pnl` identically across all paired and unpaired lots and exact lot-split-invariant partial-lot encumbered residual basis (`u_enc = max(0, q_enc * c - S_prev) / q_enc`).
+
 
 
 

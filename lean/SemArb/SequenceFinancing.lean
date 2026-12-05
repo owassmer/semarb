@@ -467,4 +467,152 @@ theorem admissible_upper_bound_family_governed_by_max
     (0 < S - k_lo) ∧ (S - k_hi < 0) ∧ (S - k_hi < S - k_lo) := by
   refine ⟨by linarith, by linarith, by linarith⟩
 
+-- ============================================================================
+-- PART 7: Passive 0%-Maker Cover Acquisition, Disjoint Multi-Wave Demand,
+--         Shared-BP Auto-Cancel Conservation & Full-Denominator Accounting
+-- ============================================================================
+
+/-- **Passive 0%-Maker Cover Dominance:**
+    Acquiring `q > 0` units of parent `P` passively at `b ≤ a` (`0%` maker fee) strictly lowers
+    unit acquisition cost below taker acquisition at `a` with positive API taker fee
+    `f_taker = c_api * a * (1 - a) > 0` by exact `Δc = (a - b) + f_taker > 0`.
+    For any covered complementary sales yielding aggregate net proceeds `R_net` per unit,
+    passive acquisition raises the unconditional settlement floor by `q * Δc > 0` and flips
+    every opportunity in `(b, a + f_taker]` from non-positive taker floor to strictly positive
+    maker floor. -/
+theorem passive_maker_strictly_dominates_taker_cover_acquisition
+    (q b a c_api R_net : ℝ)
+    (hq : 0 < q) (hba : b ≤ a) (ha0 : 0 < a) (ha1 : a < 1) (hc : 0 < c_api) :
+    let f_taker := c_api * a * (1 - a)
+    let c_maker := b
+    let c_taker := a + f_taker
+    let floor_maker := q * (R_net - c_maker)
+    let floor_taker := q * (R_net - c_taker)
+    (0 < f_taker) ∧
+    (c_maker < c_taker) ∧
+    (floor_maker = floor_taker + q * ((a - b) + f_taker)) ∧
+    (floor_taker < floor_maker) ∧
+    ((c_maker < R_net ∧ R_net ≤ c_taker) → (floor_taker ≤ 0 ∧ 0 < floor_maker)) := by
+  intro f_taker c_maker c_taker floor_maker floor_taker
+  have hf_pos : 0 < f_taker := by
+    dsimp only [f_taker]
+    have h1 : 0 < 1 - a := by linarith
+    positivity
+  have hdelta_pos : 0 < (a - b) + f_taker := by linarith
+  have hqdelta_pos : 0 < q * ((a - b) + f_taker) := mul_pos hq hdelta_pos
+  have heq : floor_maker = floor_taker + q * ((a - b) + f_taker) := by
+    dsimp only [floor_maker, floor_taker, c_maker, c_taker]
+    ring
+  refine ⟨hf_pos, ?_, heq, by linarith, ?_⟩
+  · dsimp only [c_maker, c_taker]
+    linarith
+  rintro ⟨hR1, hR2⟩
+  refine ⟨?_, ?_⟩
+  · dsimp only [floor_taker]
+    exact mul_nonpos_of_nonneg_of_nonpos (le_of_lt hq) (by linarith)
+  · dsimp only [floor_maker]
+    exact mul_pos hq (by linarith)
+
+/-- **Disjoint Multi-Wave Complementary Cover & Pair-Surplus Certification (Arbitrary `k₁, k₂ ≥ 2`):**
+    If two general multi-leg combos `H₁, H₂` both share parent factor `P ∈ [0, 1]` and contain at
+    least one opposite-polarity literal `(L, 1 - L)` with `L ∈ [0, 1]` (`H₁ ≤ P * L` and
+    `H₂ ≤ P * (1 - L)` pointwise across the fractional cube), then:
+    (1) `H₁(ω) + H₂(ω) ≤ P(ω)` in every fractional settlement world `ω`, so `q` units of `P`
+        jointly cover `q` units of `H₁` and `q` units of `H₂` with nonnegative residual;
+    (2) Even when BOTH individual net prices lie strictly below `c_P` (`r₁ < c_P ∧ r₂ < c_P`),
+        whenever `r₁ + r₂ > c_P`, the completed multi-wave pair locks strictly positive
+        unconditional settlement floor `q * (r₁ + r₂ - c_P) > 0`. -/
+theorem disjoint_multiwave_pair_surplus_certifies_parent_acquisition
+    {Ω : Type*} (P L H₁ H₂ : Ω → ℝ) (q c_P r₁ r₂ : ℝ)
+    (hq : 0 < q)
+    (hP_nonneg : ∀ ω, 0 ≤ P ω)
+    (hH1 : ∀ ω, H₁ ω ≤ P ω * L ω)
+    (hH2 : ∀ ω, H₂ ω ≤ P ω * (1 - L ω)) :
+    (∀ ω, H₁ ω + H₂ ω ≤ P ω) ∧
+    (∀ ω, 0 ≤ q * (P ω - H₁ ω - H₂ ω)) ∧
+    ((c_P < r₁ + r₂) →
+      ∀ ω, 0 < q * (r₁ + r₂ - c_P) ∧
+           q * (r₁ + r₂ - c_P) ≤ q * (r₁ + r₂ - c_P + (P ω - H₁ ω - H₂ ω))) := by
+  have hcov : ∀ ω, H₁ ω + H₂ ω ≤ P ω := by
+    intro ω
+    have h1 := hH1 ω
+    have h2 := hH2 ω
+    nlinarith [hP_nonneg ω]
+  have hres : ∀ ω, 0 ≤ q * (P ω - H₁ ω - H₂ ω) := by
+    intro ω
+    exact mul_nonneg (le_of_lt hq) (by linarith [hcov ω])
+  refine ⟨hcov, hres, ?_⟩
+  intro hsurp ω
+  have hfloor_pos : 0 < q * (r₁ + r₂ - c_P) := mul_pos hq (by linarith)
+  have hrem_nonneg : 0 ≤ P ω - H₁ ω - H₂ ω := by linarith [hcov ω]
+  refine ⟨hfloor_pos, ?_⟩
+  nlinarith
+
+/-- **PMUS Shared-BP Resting Order → Fill → Auto-Cancel Solvency & Conservation:**
+    Starting from `(free_bp, locked_bp, resting : ι → ℝ)` with `0 ≤ free_bp`,
+    `∀ j, 0 ≤ resting j ∧ resting j ≤ free_bp`, and `free_bp + locked_bp = W`:
+    when resting order on instrument `i*` fills for `0 ≤ c ≤ resting i*`, debiting `free_bp`
+    by `c`, crediting `locked_bp` by `c`, reducing `resting i*` by `c`, and auto-canceling
+    every other instrument `j ≠ i*` with `resting j > free_bp - c` to `0` preserves:
+    (1) `0 ≤ free_bp'`,
+    (2) exact conservation `free_bp' + locked_bp' = W`, and
+    (3) the PMUS per-instrument shared-BP invariant `∀ j, 0 ≤ resting' j ∧ resting' j ≤ free_bp'`. -/
+theorem shared_bp_fill_auto_cancel_preserves_bankroll_solvency
+    {ι : Type*} [DecidableEq ι]
+    (free_bp locked_bp W c : ℝ) (resting : ι → ℝ) (i_star : ι)
+    (hcons : free_bp + locked_bp = W)
+    (hrest_inv : ∀ j, 0 ≤ resting j ∧ resting j ≤ free_bp)
+    (_hc0 : 0 ≤ c) (hc_le : c ≤ resting i_star) :
+    let free_bp' := free_bp - c
+    let locked_bp' := locked_bp + c
+    let resting' : ι → ℝ := fun j =>
+      if j = i_star then resting j - c
+      else if resting j ≤ free_bp' then resting j else 0
+    (0 ≤ free_bp') ∧
+    (free_bp' + locked_bp' = W) ∧
+    (∀ j, 0 ≤ resting' j ∧ resting' j ≤ free_bp') := by
+  intro free_bp' locked_bp' resting'
+  have hi_le : resting i_star ≤ free_bp := (hrest_inv i_star).2
+  have hfree_nonneg : 0 ≤ free_bp' := by
+    dsimp only [free_bp']
+    linarith
+  have hcons' : free_bp' + locked_bp' = W := by
+    dsimp only [free_bp', locked_bp']
+    linarith
+  refine ⟨hfree_nonneg, hcons', ?_⟩
+  intro j
+  dsimp only [resting']
+  by_cases hj : j = i_star
+  · subst hj
+    simp only [↓reduceIte]
+    exact ⟨by linarith, by dsimp only [free_bp']; linarith⟩
+  · simp only [hj, ↓reduceIte]
+    by_cases hfit : resting j ≤ free_bp'
+    · simp only [hfit, ↓reduceIte]
+      exact ⟨(hrest_inv j).1, trivial⟩
+    · simp only [hfit, ↓reduceIte]
+      exact ⟨le_rfl, hfree_nonneg⟩
+
+/-- **Full-Denominator Single-Bankroll Conservation & Unconditional Floor Identity:**
+    Across any open portfolio with long acquisition outlays `L_cost` (including ALL unmonetized
+    lots), short gross collateral locked `S_col = S_qty - S_net`, realized net P&L `P_real`,
+    and starting bankroll `B_0`, whenever cash conservation `free_bp + L_cost + S_col = B_0 + P_real`
+    holds and open portfolio settlement payoff satisfies `R_open(ω) ≥ 0` on every world `ω`,
+    the terminal bankroll `B_end(ω) = free_bp + S_qty + R_open(ω)` satisfies the exact identity
+    `B_end(ω) - B_0 = P_real + (S_net - L_cost) + R_open(ω) ≥ P_real + (S_net - L_cost)` —
+    proving unmonetized long lots are ALWAYS accounted for in the full denominator `L_cost`
+    and cannot be excluded from the bankroll floor. -/
+theorem full_denominator_bankroll_conservation_invariant
+    {Ω : Type*} (R_open : Ω → ℝ)
+    (B_0 free_bp L_cost S_qty S_net P_real : ℝ)
+    (hcons : free_bp + L_cost + (S_qty - S_net) = B_0 + P_real)
+    (hR_nonneg : ∀ ω, 0 ≤ R_open ω) :
+    ∀ ω,
+      (free_bp + S_qty + R_open ω) - B_0 = P_real + (S_net - L_cost) + R_open ω ∧
+      P_real + (S_net - L_cost) ≤ (free_bp + S_qty + R_open ω) - B_0 := by
+  intro ω
+  have hid : (free_bp + S_qty + R_open ω) - B_0 = P_real + (S_net - L_cost) + R_open ω := by
+    linarith
+  exact ⟨hid, by linarith [hR_nonneg ω]⟩
+
 end SemArb

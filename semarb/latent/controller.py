@@ -236,6 +236,13 @@ class PublicCoverDemandEvidence:
     min_trade_qty: Fraction = Fraction(1, 100)
     event_id: str = ""
     category: str = "direct_rfq_demand"
+    # Pillar 9 Theorem 9.1 (`dealership_joint_acquisition_packaging_strong_duality`) multi-wave state-price valuation:
+    # captures 2-way partitions `AB + A(1-B)`, Boolean 3-cycles, and overlapping `k >= 2` packs that single-combo
+    # `cv > cov_cost` misses completely!
+    multiwave_state_price_value_usd: float = 0.0
+    multiwave_packed_claim_count: int = 0
+    multiwave_aligned_pack_count: int = 0
+    multiwave_calibrated_hit_rate: float | None = None
 
 
 class UniversalBothSidesController:
@@ -1192,6 +1199,7 @@ class UniversalBothSidesController:
         *,
         initial_wealth_usd: float,
         max_quote_notional_usd: float,
+        capital_shadow_price_lambda: float = 0.0,
         empirical_fill_tilt_by_market: Mapping[str, AnytimeFillTiltLearner] | None = None,
         public_rfq_trade_cover_value_by_market: Mapping[str, float | PublicCoverDemandEvidence] | None = None,
         min_empirical_samples: int = 10,
@@ -1288,9 +1296,10 @@ class UniversalBothSidesController:
                 kl_rad = cert.kl_ball_radius
                 cal_kind = CalibrationKind.EMPIRICAL_CALIBRATED
                 trigger_source = f"anytime_fill_tilt_n={cert.sample_count}"
-            # Trigger B: Signed public `/v1/rfqs/trades` & RFQ demand cover value strictly above 0%-maker cost!
+            # Trigger B: Signed public `/v1/rfqs/trades` & Pillar 9 Theorem 9.1 multi-wave state-price
+            # demand (`∑ μ*(ω) P(ω) > (1 + λ*) c_maker`) strictly above 0%-maker cost!
             elif pub_cands and m.venue is VenueKind.PMUS:
-                # Pick best signed demand candidate (preserving SIDE_BUY vs SIDE_SELL exactly!)
+                lam_cap = max(0.0, float(capital_shadow_price_lambda))
                 best_choice = None
                 for pub_cover_val in pub_cands:
                     if isinstance(pub_cover_val, PublicCoverDemandEvidence):
@@ -1298,11 +1307,19 @@ class UniversalBothSidesController:
                         n_prints = pub_cover_val.observed_print_count
                         emp_p = pub_cover_val.empirical_hit_rate
                         req_side = pub_cover_val.side
+                        mw_val = float(pub_cover_val.multiwave_state_price_value_usd)
+                        mw_claims = int(pub_cover_val.multiwave_packed_claim_count)
+                        mw_aligned = int(pub_cover_val.multiwave_aligned_pack_count)
+                        mw_hit = pub_cover_val.multiwave_calibrated_hit_rate
                     else:
                         cv = float(pub_cover_val)
                         n_prints = 1
                         emp_p = None
                         req_side = "SIDE_BUY"
+                        mw_val = 0.0
+                        mw_claims = 0
+                        mw_aligned = 0
+                        mw_hit = None
 
                     if req_side == "SIDE_SELL":
                         # To cover a SIDE_SELL (NO) leg, rest passive 0%-maker `sell_yes` at `best_ask` (cost = 1 - ask)!
@@ -1315,15 +1332,52 @@ class UniversalBothSidesController:
                         cov_cost = bid_px
 
                     c_fee = float(self.pmus_fees.maker_fee(Fraction(min(0.99, max(0.01, cv))).limit_denominator(10_000), Fraction(1), is_combo=True))
-                    net_cover_edge = cv - float(cov_cost) - c_fee
-                    if net_cover_edge > 0.005:
-                        rank_score = (1 if (n_prints >= min_empirical_samples and emp_p is not None) else 0, net_cover_edge)
+                    single_edge = cv - float(cov_cost) - c_fee
+                    # Theorem 9.1 multi-wave state-price reduced margin: `∑ μ* P - (1 + λ*) c_maker`
+                    mw_edge = (mw_val - (1.0 + lam_cap) * float(cov_cost)) if mw_claims >= 2 else -1.0
+
+                    # Candidate 1: single-sale cover clearing
+                    if single_edge > 0.005:
+                        is_cal = n_prints >= min_empirical_samples and emp_p is not None and 0.01 < emp_p < 0.99
+                        rank_score = (1 if is_cal else 0, single_edge)
                         if best_choice is None or rank_score > best_choice[0]:
-                            best_choice = (rank_score, cv, n_prints, emp_p, q_side, lim_px, cov_cost, net_cover_edge, req_side)
+                            best_choice = (
+                                rank_score,
+                                cv,
+                                n_prints,
+                                emp_p,
+                                q_side,
+                                lim_px,
+                                cov_cost,
+                                single_edge,
+                                req_side,
+                                "single_cover",
+                                mw_claims,
+                            )
+                    # Candidate 2: Pillar 9 multi-wave state-price packing (`AB + A(1-B)`, 3-cycles, k >= 2 overlaps!)
+                    if mw_claims >= 2 and mw_edge > 0.005:
+                        eff_n = mw_aligned if mw_aligned > 0 else n_prints
+                        eff_p = mw_hit if mw_hit is not None else emp_p
+                        is_cal_mw = eff_n >= min_empirical_samples and eff_p is not None and 0.01 < eff_p < 0.99
+                        rank_score = (1 if is_cal_mw else 0, mw_edge)
+                        if best_choice is None or rank_score > best_choice[0]:
+                            best_choice = (
+                                rank_score,
+                                mw_val,
+                                eff_n,
+                                eff_p,
+                                q_side,
+                                lim_px,
+                                cov_cost,
+                                mw_edge,
+                                req_side,
+                                f"pillar9_multiwave_k={mw_claims}",
+                                mw_claims,
+                            )
 
                 if best_choice is None:
                     continue
-                _, cv, n_prints, emp_p, quote_side, quote_limit_px, unit_bp_px, net_cover_edge, req_side = best_choice
+                _, cv, n_prints, emp_p, quote_side, quote_limit_px, unit_bp_px, net_cover_edge, req_side, mode_tag, mw_claims_sel = best_choice
                 q_raw = max_quote_notional_usd / max(0.05, float(unit_bp_px))
                 q_frac = _floor_to_step(q_raw, m.min_trade_qty)
                 if q_frac <= 0:
@@ -1335,12 +1389,12 @@ class UniversalBothSidesController:
                     ref_law = (emp_p, 1.0 - emp_p)
                     kl_rad = math.log(2.0 / 0.05) / (2.0 * float(n_prints))
                     cal_kind = CalibrationKind.EMPIRICAL_CALIBRATED
-                    trigger_source = f"public_rfq_trade_calibrated_{req_side}_n={n_prints}_p={emp_p:.3f}_val={cv:.4f}"
+                    trigger_source = f"public_rfq_trade_calibrated_{mode_tag}_{req_side}_n={n_prints}_p={emp_p:.3f}_val={cv:.4f}"
                 else:
                     ref_law = (0.5, 0.5)
                     kl_rad = 0.0
                     cal_kind = CalibrationKind.UNCALIBRATED_PRIOR
-                    trigger_source = f"public_rfq_trade_uncalibrated_{req_side}_n={n_prints}_val={cv:.4f}"
+                    trigger_source = f"public_rfq_trade_uncalibrated_{mode_tag}_{req_side}_n={n_prints}_val={cv:.4f}"
             else:
                 continue
 
@@ -1616,6 +1670,7 @@ class UniversalBothSidesController:
             obs_deps,
             initial_wealth_usd=w0,
             max_quote_notional_usd=min(25.0, 0.20 * pmus_budget_usd),
+            capital_shadow_price_lambda=capital_shadow_price_lambda,
             empirical_fill_tilt_by_market=empirical_fill_tilt_by_market,
             public_rfq_trade_cover_value_by_market=public_rfq_trade_cover_value_by_market,
         )
@@ -1681,9 +1736,17 @@ class UniversalBothSidesController:
                 v = d.venues[0] if d.venues else VenueKind.PMUS
                 sched = self.pmus_fees if v is VenueKind.PMUS else self.kalshi_fees
                 hrs = _horizon_hours_for_legs(v, [leg.instrument_id for leg in pol.order_legs])
+                # PMUS shared per-instrument resting BP consumes `$0.00` aggregate free BP at rest time
+                # (`shared_bp_fill_auto_cancel_preserves_bankroll_solvency`, verified live in Probe 1A!),
+                # while individual leg size stays bounded by `free_bp[PMUS]`!
+                bp_immediate = (
+                    0.0
+                    if (d.action_kind is DecisionActionKind.PASSIVE_SHARED_BP_QUOTE and v is VenueKind.PMUS)
+                    else pol.incremental_buying_power_usd
+                )
                 fin = compute_entry_financing(
                     venue=v,
-                    buying_power_required_usd=pol.incremental_buying_power_usd,
+                    buying_power_required_usd=bp_immediate,
                     hours_to_settlement=hrs,
                     collateral_return_active=sched.collateral_return_enabled,
                 )

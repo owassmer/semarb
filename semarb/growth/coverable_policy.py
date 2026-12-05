@@ -1077,18 +1077,27 @@ def _solve_component_max_deficit(
                     row[v_idx[m]] = 1.0
                     rhs_lp.append(1.0)
                 rows_lp.append(row)
-            # Exact AM-GM cut (`fractional_entailment_quadratic_deficit_witness`):
-            # If `tar <= cov` and obligation contains BOTH `tar` and `flip(cov)`, then
-            # `tar * (1 - cov) <= cov * (1 - cov) <= 0.25` unconditionally across `[0, 1]^V`!
-            for (mc, sc), (mt, st) in valid_ent:
-                flip_cov = (mc, "SIDE_SELL" if sc == "SIDE_BUY" else "SIDE_BUY")
-                if (mt, st) in leg_set_o and flip_cov in leg_set_o:
-                    ub_vars[z_col] = min(ub_vars[z_col], 0.25)
-            for idxs, k_f in valid_cards:
-                if k_f <= 1.0 + 1e-9:
-                    pos_in_card = sum(1 for i in idxs if (comp_vars[i], "SIDE_BUY") in leg_set_o)
-                    if pos_in_card >= 2:
-                        ub_vars[z_col] = min(ub_vars[z_col], (0.5 * k_f) ** 2)
+            # Pillar 9 Theorem 9.2 — Exact Factored Order-Polytope Bernstein–Handelman + Cardinality Cuts:
+            # Transitive entailment reachability `u_1..u_r <= t <= v_1..v_s` certifies BOTH:
+            #   (a) constant box bound `z_o <= B_H = r^r s^s / (r + s)^(r + s)`, AND
+            #   (b) factored linear cuts `z_o <= B_H * val(l')` for EVERY co-factor `l' ∉ S_used`,
+            # preserving exact homogeneity in parent factors `C` across ALL `x_C ∈ [0, 1]`!
+            from semarb.growth.combinatorial_dealership import compute_obligation_handelman_cuts
+
+            for bnd_h, used_factors in compute_obligation_handelman_cuts(
+                leg_set_o, valid_ent, valid_cards, comp_vars
+            ):
+                ub_vars[z_col] = min(ub_vars[z_col], bnd_h)
+                for m_cf, s_cf in leg_set_o - used_factors:
+                    row_h = np.zeros(total_vars, dtype=np.float64)
+                    row_h[z_col] = 1.0
+                    if s_cf == "SIDE_BUY":
+                        row_h[v_idx[m_cf]] = -bnd_h
+                        rhs_lp.append(0.0)
+                    else:
+                        row_h[v_idx[m_cf]] = bnd_h
+                        rhs_lp.append(bnd_h)
+                    rows_lp.append(row_h)
 
         # 4) Exact McCormick parent lower bounds: `w_p >= ∑ val(lit) - (|p| - 1)`
         for pi, (legs, _) in enumerate(comp_parents):
@@ -2353,10 +2362,49 @@ def price_covered_rfq_two_sided(
                 if avail_for_grp + 1e-9 < req_qty:
                     continue
 
-                marginal_unit_basis = max(
-                    0.0,
-                    min(orig_unit_cost, grp_unrecovered / max(1e-9, req_qty)),
-                )
+                # Lot-split-invariant marginal slice basis (`single_commitment_lot_split_invariance`
+                # + `residual_sale_marginal_floor_and_continuation`):
+                # If `Q = q_enc + q_free` where `q_enc` units are already encumbered by prior short combos
+                # (with attributed net proceeds `grp_prior_net`) and `q_resid_avail = max(0, avail - q_free)`
+                # units of the target ride strictly on that encumbered residual WITHOUT touching `q_free`,
+                # then splitting `Q` into `(q_enc, q_free)` assigns unrecovered basis
+                # `u_enc = max(0, q_enc * c - grp_prior_net) / q_enc` to `q_from_resid = min(req_qty, q_resid_avail)`
+                # and `orig_unit_cost` to `q_from_fresh = req_qty - q_from_resid`!
+                if grp_prior_net > 1e-9 and len(legs_tuple) <= 4:
+                    q_free_grp = min(
+                        pool_gross_cap,
+                        compute_pooled_portfolio_cover_capacity(
+                            legs_tuple,
+                            venue=VenueKind.PMUS,
+                            owned_inventory=owned_inventory,
+                            committed_obligations=committed_obligations,
+                            entailment_graph=entailment_graph,
+                        ),
+                    )
+                    q_enc_grp = max(0.0, pool_gross_cap - q_free_grp)
+                    q_resid_avail = max(0.0, avail_for_grp - q_free_grp)
+                    if q_enc_grp > 1e-9 and q_resid_avail > 1e-9:
+                        u_enc_total = max(0.0, q_enc_grp * orig_unit_cost - grp_prior_net)
+                        u_enc_unit = u_enc_total / q_enc_grp
+                        q_from_resid = min(req_qty, q_resid_avail)
+                        q_from_fresh = max(0.0, req_qty - q_from_resid)
+                        marginal_unit_basis = max(
+                            0.0,
+                            min(
+                                orig_unit_cost,
+                                (q_from_resid * u_enc_unit + q_from_fresh * orig_unit_cost) / max(1e-9, req_qty),
+                            ),
+                        )
+                    else:
+                        marginal_unit_basis = max(
+                            0.0,
+                            min(orig_unit_cost, grp_unrecovered / max(1e-9, req_qty)),
+                        )
+                else:
+                    marginal_unit_basis = max(
+                        0.0,
+                        min(orig_unit_cost, grp_unrecovered / max(1e-9, req_qty)),
+                    )
                 if marginal_unit_basis <= 1e-9 and min_profit_margin_per_contract is None:
                     v_keep_eff = v_keep_hi
                 else:

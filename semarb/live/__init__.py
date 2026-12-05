@@ -40,12 +40,15 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "LiveOptionChainESReport": ("semarb.live.options_feed", "LiveOptionChainESReport"),
     "LIVE_ARM_TOKEN": ("semarb.live.universal_executor", "LIVE_ARM_TOKEN"),
     "ActiveRFQQuoteState": ("semarb.live.universal_executor", "ActiveRFQQuoteState"),
+    "CausalSingleBankrollArmReport": ("semarb.live.universal_executor", "CausalSingleBankrollArmReport"),
+    "CausalSingleBankrollReplayReport": ("semarb.live.universal_executor", "CausalSingleBankrollReplayReport"),
     "ExchangeReconciliationSnapshot": ("semarb.live.universal_executor", "ExchangeReconciliationSnapshot"),
     "LiveRiskController": ("semarb.live.universal_executor", "LiveRiskController"),
     "MonetaryScoreboard": ("semarb.live.universal_executor", "MonetaryScoreboard"),
     "ParsedV2OrderResponse": ("semarb.live.universal_executor", "ParsedV2OrderResponse"),
     "PolicyExecutionReceipt": ("semarb.live.universal_executor", "PolicyExecutionReceipt"),
     "RFQQuoteLifecycleState": ("semarb.live.universal_executor", "RFQQuoteLifecycleState"),
+    "RestingPassiveOrder": ("semarb.live.universal_executor", "RestingPassiveOrder"),
     "Rule53nComplianceGuard": ("semarb.live.universal_executor", "Rule53nComplianceGuard"),
     "Rule53nComplianceViolation": ("semarb.live.universal_executor", "Rule53nComplianceViolation"),
     "UniversalExecutionEngine": ("semarb.live.universal_executor", "UniversalExecutionEngine"),
@@ -53,6 +56,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "build_pmus_rfq_quote_payload": ("semarb.live.universal_executor", "build_pmus_rfq_quote_payload"),
     "build_pmus_v2_order_payload": ("semarb.live.universal_executor", "build_pmus_v2_order_payload"),
     "parse_pmus_v2_order_response": ("semarb.live.universal_executor", "parse_pmus_v2_order_response"),
+    "run_causal_single_bankroll_replay": ("semarb.live.universal_executor", "run_causal_single_bankroll_replay"),
 }
 
 
