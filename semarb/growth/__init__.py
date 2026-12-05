@@ -5,6 +5,9 @@ Checkably faithful Python engines realizing the zero-`sorryAx` Lean 4 theorems i
   - ``lean/SemArb/CollateralNetwork.lean`` (Pillar 3 & Unified Pillar 2+3)
   - ``lean/SemArb/FundedGrowth.lean`` (Pillar 4)
   - ``lean/SemArb/EndogenousGrowth.lean`` (Pillar 5)
+  - ``lean/SemArb/CapacityComboVoI.lean`` (Pillar 6)
+  - ``lean/SemArb/CoverableSubBasketPolicy.lean`` (Pillar 7)
+  - ``lean/SemArb/SequenceFinancing.lean`` (Pillar 8)
 """
 
 from semarb.growth.async_execution import (
@@ -125,6 +128,26 @@ from semarb.growth.coverable_policy import (
     evaluate_lot_continuation_actions,
     price_covered_rfq_two_sided,
     solve_variable_qty_subbasket_lp,
+)
+from semarb.growth.sequence_financing import (
+    CardinalityBound,
+    CoupledAllocationResult,
+    EndogenousCapitalRate,
+    EntailmentCoverGraph,
+    EntailmentCoverMatch,
+    EntailmentEdge,
+    FinancingTransition,
+    SequenceCandidate,
+    SequenceIntervalValuation,
+    SequenceVoIItem,
+    compute_entry_financing,
+    compute_long_exit_financing,
+    compute_rfq_sale_financing,
+    compute_short_buyback_financing,
+    derive_endogenous_renewal_rate,
+    evaluate_sequence_action_interval,
+    rank_information_actions_by_sequence_voi,
+    solve_coupled_sequence_allocation,
 )
 from semarb.growth.s1_seam import (
     CredalAmbiguitySpec,
@@ -287,4 +310,22 @@ __all__ = [
     "evaluate_lot_continuation_actions",
     "price_covered_rfq_two_sided",
     "solve_variable_qty_subbasket_lp",
+    "FinancingTransition",
+    "compute_rfq_sale_financing",
+    "compute_long_exit_financing",
+    "compute_short_buyback_financing",
+    "compute_entry_financing",
+    "EndogenousCapitalRate",
+    "SequenceIntervalValuation",
+    "derive_endogenous_renewal_rate",
+    "evaluate_sequence_action_interval",
+    "SequenceCandidate",
+    "CoupledAllocationResult",
+    "solve_coupled_sequence_allocation",
+    "EntailmentEdge",
+    "CardinalityBound",
+    "EntailmentCoverMatch",
+    "EntailmentCoverGraph",
+    "SequenceVoIItem",
+    "rank_information_actions_by_sequence_voi",
 ]

@@ -70,6 +70,7 @@ from semarb.growth.coverable_policy import (
     evaluate_lot_continuation_actions,
 )
 from semarb.growth.endogenous_growth import AnytimeFillTiltLearner
+from semarb.growth.sequence_financing import EntailmentCoverGraph
 from semarb.latent.controller import (
     BothSidesDecision,
     ControllerCycleSummary,
@@ -345,6 +346,7 @@ class Rule53nComplianceGuard:
         required_buying_power_usd: float,
         owned_inventory: Sequence[InventoryLot] = (),
         target_combo_legs: Sequence[tuple[str, str]] = (),
+        entailment_graph: EntailmentCoverGraph | None = None,
     ) -> None:
         """Validate Rule 5.3(n)(ii) two-sided quote, collateralization, pre-existing cover & exact residual capacity."""
         if not rfq_id:
@@ -386,6 +388,7 @@ class Rule53nComplianceGuard:
                 venue=VenueKind.PMUS,
                 owned_inventory=inv_for_check,
                 committed_obligations=active_obs,
+                entailment_graph=entailment_graph,
             )
             if unencumbered + 1e-9 < quantity_contracts:
                 msg = (
@@ -1399,6 +1402,16 @@ class UniversalExecutionEngine:
         is_first_sync = not self._initial_hydration_done
         rebate_activities_buf: list[Mapping[str, Any]] = []
 
+        has_paper_pmus_state = (not self._armed) and (
+            any(l.venue is VenueKind.PMUS and not l.lot_id.startswith("live_") for l in self.owned_inventory)
+            or any(q.is_information_barrier_active for q in self.compliance.quotes.values())
+            or self.scoreboard.open_locked_bp_usd > 1e-6
+        )
+        has_paper_kalshi_state = (not self._armed) and (
+            any(l.venue is VenueKind.KALSHI and not l.lot_id.startswith("live_") for l in self.owned_inventory)
+            or self.scoreboard.open_locked_bp_usd > 1e-6
+        )
+
         if self.creds is not None and self.creds.pmus is not None:
             p_bal = "/v1/account/balances"
             r = self.http.get(
@@ -1412,7 +1425,10 @@ class UniversalExecutionEngine:
                     margin = _frac(bals[0].get("marginRequirement")) or Fraction(0)
                     if bp is not None:
                         pmus_cash = float(bp)
-                        self.free_bp_by_venue[VenueKind.PMUS] = pmus_cash
+                        # In PAPER_ONLY mode with active simulated commitments, preserve exact paper bankroll
+                        # trajectory (`free_bp_by_venue`) so Cycle 2 ONLY spends free or genuinely released cash!
+                        if self._armed or is_first_sync or not has_paper_pmus_state:
+                            self.free_bp_by_venue[VenueKind.PMUS] = pmus_cash
                         self.risk.update_venue_equity(VenueKind.PMUS, bp + margin)
                     locked_bp += float(margin)
 
@@ -1506,7 +1522,8 @@ class UniversalExecutionEngine:
                 bal_cents = data.get("balance")
                 if bal_cents is not None:
                     kalshi_cash = float(bal_cents) / 100.0
-                    self.free_bp_by_venue[VenueKind.KALSHI] = kalshi_cash
+                    if self._armed or is_first_sync or not has_paper_kalshi_state:
+                        self.free_bp_by_venue[VenueKind.KALSHI] = kalshi_cash
                     self.risk.update_venue_equity(VenueKind.KALSHI, Fraction(int(bal_cents), 100))
 
             p_kpos = "/trade-api/v2/portfolio/positions"
@@ -1840,6 +1857,7 @@ class UniversalExecutionEngine:
         now_ms: int | None = None,
         is_accelerated: bool = False,
         dry_run: bool = True,
+        entailment_graph: EntailmentCoverGraph | None = None,
     ) -> PolicyExecutionReceipt:
         """Quote a 2..50 leg customer RFQ strictly backed by pre-existing owned inventory."""
         now = now_ms if now_ms is not None else int(time.time() * 1000)
@@ -1895,6 +1913,7 @@ class UniversalExecutionEngine:
             required_buying_power_usd=pol.incremental_buying_power_usd,
             owned_inventory=self.owned_inventory,
             target_combo_legs=signed_legs,
+            entailment_graph=entailment_graph,
         )
 
         payload, quote_id, err = self._submit_pmus_rfq_quote(
@@ -2328,6 +2347,7 @@ class UniversalExecutionEngine:
         *,
         dry_run: bool = True,
         min_trade_qty: Fraction = Fraction(1, 100),
+        entailment_graph: EntailmentCoverGraph | None = None,
     ) -> PolicyExecutionReceipt:
         """Execute a dominating disposal/exit continuation action on an existing carried lot."""
         is_sim = dry_run or not self._armed
@@ -2359,6 +2379,7 @@ class UniversalExecutionEngine:
             owned_inventory=self.owned_inventory,
             committed_obligations=self.compliance.active_committed_obligations(),
             pmus_fees=sched,
+            entailment_graph=entailment_graph,
         )
         q_abs = abs(lot.net_qty)
         req_exit_q = (
@@ -2480,6 +2501,10 @@ class UniversalExecutionEngine:
                     cash_release = max(0.0, float(closed_q * (Fraction(1) - actual_px)) - actual_fee_flt)
                 realized_pnl = gross_pnl - actual_fee_flt
                 self.free_bp_by_venue[lot.venue] = self.free_bp_by_venue.get(lot.venue, 0.0) + cash_release
+                released_basis = float(lot.cost_basis_usd * (closed_q / q_abs))
+                self.scoreboard.open_locked_bp_usd = max(
+                    0.0, self.scoreboard.open_locked_bp_usd - released_basis
+                )
                 hrs_held = max(0.0, (int(time.time() * 1000) - lot.acquired_at_ms) / 3_600_000.0) if lot.acquired_at_ms > 0 else 0.0
                 self.scoreboard.record_completed_trade(
                     policy_id=f"lot_exit:{lot.lot_id or lot.instrument_id}",
@@ -2591,15 +2616,67 @@ class UniversalExecutionEngine:
         current_books_by_instrument: Mapping[str, OrderBookLadder] | None = None,
         dry_run: bool = True,
     ) -> list[PolicyExecutionReceipt]:
-        """Consume a Stage 2 `ControllerCycleSummary` strictly via Single-Policy Reconstruction."""
+        """Consume a Stage 2 `ControllerCycleSummary` strictly via Pillar 7+8 Coupled Sequence Allocation.
+
+        Financing-Feasible Sequence Order (`cash_releasing_exit_unlocks_coupled_gain`):
+        1. Execute selected **cash-releasing** `MANAGE_INVENTORY_LOT` exits & short buybacks FIRST so freed
+           buying power is actually credited into `free_bp_by_venue` before dependent entries run!
+        2. Execute selected cash-consuming Covered-Liability RFQs, Sub-Baskets, Structural Clusters,
+           Tier-2 Statistical trades, and Calibrated Passive Shared-BP quotes strictly from
+           `summary.sequence_allocation.selected_candidate_ids` (zero hardcoded track silos!).
+        """
         const_map = rfq_constituents_by_id or {}
+        ent_graph = summary.discovery.entailment_graph if summary.discovery is not None else None
         self.compliance.expire_stale_quotes(summary.captured_at_ms)
         cycle_receipts: list[PolicyExecutionReceipt] = []
 
-        # Track 1: Executable Covered-Liability RFQ plans (pre-existing cover + positive ask floor + bounded bid!)
+        seq_alloc = summary.sequence_allocation
+        selected_ids: set[str] | None = (
+            set(seq_alloc.selected_candidate_ids) if seq_alloc is not None else None
+        )
+
+        # Phase 1: Cash-Releasing Exits & Short-Combo Buybacks FIRST (unlocking free BP for Phase 2!)
+        lot_by_key = {(l.lot_id or f"{l.venue.value}:{l.instrument_id}"): l for l in self.owned_inventory}
+        for lot_key, opts in summary.lot_continuations.items():
+            lot = lot_by_key.get(lot_key)
+            if lot is None or not opts:
+                continue
+            cand_id = f"lot_manage:{lot_key}"
+            cross_opt = next(
+                (o for o in opts if o.action is LotActionKind.CROSS_EXIT and o.exit_qty > 0.0 and o.limit_price is not None),
+                None,
+            )
+            if cross_opt is None:
+                continue
+            if selected_ids is not None:
+                should_run = cand_id in selected_ids
+            else:
+                best = opts[0]
+                hold = next((o for o in opts if o.action is LotActionKind.HOLD_TO_SETTLEMENT), None)
+                should_run = bool(
+                    best.action is LotActionKind.CROSS_EXIT
+                    and best.calibration_kind is CalibrationKind.SETTLEMENT_FLOOR_CERTIFIED
+                    and hold is not None
+                    and best.guaranteed_floor_vs_entry_usd > hold.expected_incremental_pnl_vs_entry_usd + 1e-4
+                )
+            if should_run:
+                cycle_receipts.append(
+                    self.execute_lot_continuation_action(
+                        lot,
+                        cross_opt,
+                        dry_run=dry_run,
+                        entailment_graph=ent_graph,
+                    )
+                )
+
+        # Phase 2A: Selected Covered-Liability RFQ plans (pre-existing/entailed cover + positive ask floor + bounded bid!)
         for plan in summary.covered_rfq_plans:
-            ask_floor = float(plan.policy.diagnostics.get("ask_side_floor_usd", 0.0)) if plan.policy else 0.0
-            if plan.policy is not None and plan.policy.executable_ready and ask_floor > 1e-6:
+            if plan.policy is None:
+                continue
+            if selected_ids is not None and plan.policy.policy_id not in selected_ids:
+                continue
+            ask_floor = float(plan.policy.diagnostics.get("ask_side_floor_usd", 0.0))
+            if plan.policy.executable_ready and ask_floor > 1e-6:
                 c_legs = (
                     const_map.get(plan.rfq_id)
                     or plan.constituent_leg_ids
@@ -2612,15 +2689,18 @@ class UniversalExecutionEngine:
                         rfq_seen_at_ms=summary.captured_at_ms,
                         now_ms=summary.captured_at_ms,
                         dry_run=dry_run,
+                        entailment_graph=ent_graph,
                     )
                 )
 
-        # Track 2A: Executable Verified Variable-Quantity Sub-Baskets, Single-Venue Structural Arbs, & Tier-2 Funded Statistical Trades
+        # Phase 2B: Selected Sub-Baskets, Single-Venue Structural Clusters & Tier-2 Funded Statistical Trades
         for dec in summary.decisions:
             if (
                 dec.action_kind in (DecisionActionKind.ACT_STRUCTURAL_ARB, DecisionActionKind.ACT_FUNDED_STATISTICAL)
                 and dec.funded_policy is not None
             ):
+                if selected_ids is not None and dec.decision_id not in selected_ids:
+                    continue
                 cycle_receipts.append(
                     self.execute_subbasket_or_structural_policy(
                         dec.funded_policy,
@@ -2630,25 +2710,11 @@ class UniversalExecutionEngine:
                     )
                 )
 
-        # Track 2B: Dominating Carried-Lot Continuation Actions (strictly dominating HOLD with certified floor!)
-        lot_by_key = {(l.lot_id or f"{l.venue.value}:{l.instrument_id}"): l for l in self.owned_inventory}
-        for lot_key, opts in summary.lot_continuations.items():
-            lot = lot_by_key.get(lot_key)
-            if lot is None or not opts:
-                continue
-            best = opts[0]
-            hold = next((o for o in opts if o.action is LotActionKind.HOLD_TO_SETTLEMENT), None)
-            if (
-                best.action is LotActionKind.CROSS_EXIT
-                and best.calibration_kind is CalibrationKind.SETTLEMENT_FLOOR_CERTIFIED
-                and hold is not None
-                and best.guaranteed_floor_vs_entry_usd > hold.expected_incremental_pnl_vs_entry_usd + 1e-4
-            ):
-                cycle_receipts.append(self.execute_lot_continuation_action(lot, best, dry_run=dry_run))
-
-        # Track 3: Lawful Empirically-Calibrated / Public-Demand Shared-BP Passive Maker Quotes (orthogonal events!)
+        # Phase 2C: Selected Lawful Calibrated Shared-BP Passive Maker Quotes
         for dec in summary.decisions:
             if dec.action_kind is DecisionActionKind.PASSIVE_SHARED_BP_QUOTE and dec.funded_policy is not None:
+                if selected_ids is not None and dec.decision_id not in selected_ids:
+                    continue
                 try:
                     cycle_receipts.append(
                         self.execute_passive_shared_bp_policy(
@@ -3352,42 +3418,67 @@ def estimate_residual_continuation_bounds(
     snapshot_rfqs: Sequence[LiveRFQObservation],
     snapshot_rfq_trades: Sequence[PublicRFQTradePrint] = (),
     tape_db_path: Path | str | None = None,
+    min_prints: int = 3,
+    confidence_alpha: float = 0.05,
 ) -> dict[str, tuple[float, float]]:
-    """Derive evidenced continuation-value bounds `[V_lo, V_hi]` strictly from observed combo trade prints.
+    """Derive finite-sample evidenced continuation-value bounds `[V_lo, V_hi]` from multi-print combo history.
 
-    ZERO invented constants:
-    - Only combos with actual observed `/v1/rfqs/trades` prints on the exact `combo_symbol`
-      produce a narrowed empirical `[min_px, max_px]` range!
-    - Combos with zero trade prints are omitted so `price_covered_rfq_two_sided` applies the exact
-      model-free Fréchet interval `[max(0, frechet_lo), frechet_hi]` via `interval_dominant_residual_reservation`.
+    ZERO point-collapse & ZERO invented constants:
+    - NEVER collapses a single historical print (or `< min_prints` prints) into a zero-width point interval!
+      Combos with `< min_prints` observations are omitted cleanly so `price_covered_rfq_two_sided` uses the
+      honest model-free Fréchet envelope `[max(0, frechet_lo), frechet_hi]` and surfaces `tighten_residual_continuation_range`.
+    - When `n >= min_prints` observations exist across the exact `combo_symbol`, computes the size-weighted
+      mean and widens strictly by `eps = min(hoeffding_eps, empirical_bernstein_eps)` (always `> 0`,
+      monotonically tightening only as genuinely independent print evidence accumulates!).
     """
     import sqlite3
 
-    prints_by_symbol: dict[str, list[float]] = {}
+    # Store `(price, qty)` observations per combo_symbol
+    prints_by_symbol: dict[str, list[tuple[float, float]]] = {}
+    seen_trade_ids: set[str] = set()
     for tr in snapshot_rfq_trades:
         if tr.combo_symbol and Fraction(0) < tr.price < Fraction(1):
-            prints_by_symbol.setdefault(tr.combo_symbol, []).append(float(tr.price))
+            tid = tr.trade_id or f"{tr.combo_symbol}:{tr.executed_at_ms}:{tr.price}"
+            if tid in seen_trade_ids:
+                continue
+            seen_trade_ids.add(tid)
+            prints_by_symbol.setdefault(tr.combo_symbol, []).append((float(tr.price), max(0.01, float(tr.qty_decimal))))
 
     if tape_db_path is not None and Path(tape_db_path).exists():
         try:
             conn = sqlite3.connect(str(tape_db_path))
             tbl = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='rfq_trades'").fetchone()
             if tbl is not None:
-                for sym, px in conn.execute("SELECT combo_symbol, price FROM rfq_trades WHERE price > 0 AND price < 1"):
-                    if sym:
-                        prints_by_symbol.setdefault(str(sym), []).append(float(px))
+                for row in conn.execute("SELECT trade_id, combo_symbol, price, quantity, executed_at_ms FROM rfq_trades WHERE price > 0 AND price < 1"):
+                    tid = str(row[0] or f"{row[1]}:{row[4]}:{row[2]}")
+                    if row[1] and tid not in seen_trade_ids:
+                        seen_trade_ids.add(tid)
+                        prints_by_symbol.setdefault(str(row[1]), []).append((float(row[2]), max(0.01, float(row[3] or 1.0))))
             conn.close()
         except Exception:
             pass
 
+    alpha = max(1e-6, min(0.5, float(confidence_alpha)))
+    req_n = max(2, int(min_prints))
     out: dict[str, tuple[float, float]] = {}
     for r in snapshot_rfqs:
-        pxs = prints_by_symbol.get(r.combo_symbol)
-        if pxs:
-            lo = max(0.0, min(pxs))
-            hi = min(1.0, max(pxs))
-            out[r.rfq_id] = (round(lo, 6), round(hi, 6))
-            out[r.combo_symbol] = (round(lo, 6), round(hi, 6))
+        obs = prints_by_symbol.get(r.combo_symbol)
+        if not obs or len(obs) < req_n:
+            continue
+        n = len(obs)
+        pxs = [p for p, _ in obs]
+        w_sum = sum(q for _, q in obs)
+        mu = sum(p * q for p, q in obs) / max(1e-9, w_sum)
+        var = sum((p - mu) ** 2 for p in pxs) / max(1, n - 1)
+        hoeff_eps = math.sqrt(math.log(2.0 / alpha) / (2.0 * n))
+        eb_eps = math.sqrt(2.0 * var * math.log(3.0 / alpha) / n) + (3.0 * math.log(3.0 / alpha) / n)
+        eps = min(hoeff_eps, eb_eps)
+        lo = max(0.0, min(min(pxs), mu - eps))
+        hi = min(1.0, max(max(pxs), mu + eps))
+        if hi <= lo:
+            hi = min(1.0, lo + max(1e-4, eps))
+        out[r.rfq_id] = (round(lo, 6), round(hi, 6))
+        out[r.combo_symbol] = (round(lo, 6), round(hi, 6))
     return out
 
 
@@ -3483,10 +3574,26 @@ def _cli_main() -> None:
                 r.rfq_id: tuple(dict.fromkeys(l.market_id for l in r.legs if l.market_id))
                 for r in snap.rfqs
             }
-            tot_eq = max(1.0, float(eng.risk.total_current_equity))
-            free_tot = sum(eng.free_bp_by_venue.values())
-            util_ratio = max(0.0, min(1.0, 1.0 - free_tot / tot_eq))
-            lambda_bp = round(0.05 * util_ratio, 6)
+            # Pillar 8 Endogenous Capital Renewal Rate (ZERO `0.05 * util_ratio` proxy!):
+            # Feed realized scoreboard turnover rate when completed trades exist; otherwise let
+            # `derive_endogenous_renewal_rate` compute exact `ρ*` from venue carry + live competing candidates!
+            sb = eng.scoreboard
+            emp_renewal_rate: float | None = None
+            avg_rec_hrs = (
+                sum(sb.capital_recovery_hours) / len(sb.capital_recovery_hours)
+                if sb.capital_recovery_hours
+                else 0.0
+            )
+            if (
+                sb.completed_trades_count > 0
+                and avg_rec_hrs > 1e-6
+                and sb.completed_position_realized_pnl_usd > 0.0
+            ):
+                tot_cap = max(1.0, float(eng.risk.total_current_equity))
+                emp_renewal_rate = (
+                    (sb.completed_position_realized_pnl_usd / sb.completed_trades_count)
+                    / (tot_cap * avg_rec_hrs)
+                )
 
             cont_bounds = estimate_residual_continuation_bounds(
                 snapshot_rfqs=snap.rfqs,
@@ -3499,7 +3606,8 @@ def _cli_main() -> None:
                 committed_obligations=eng.compliance.active_committed_obligations(),
                 pmus_budget_usd=eng.free_bp_by_venue.get(VenueKind.PMUS, 0.0),
                 kalshi_budget_usd=eng.free_bp_by_venue.get(VenueKind.KALSHI, 0.0),
-                capital_shadow_price_lambda=lambda_bp,
+                capital_shadow_price_lambda=0.0,
+                empirical_realized_rate_per_dollar_hour=emp_renewal_rate,
                 empirical_fill_tilt_by_market=eng.fill_tilt_learners,
                 public_rfq_trade_cover_value_by_market=pub_demand,
                 continuation_bounds_by_rfq=cont_bounds,
@@ -3511,6 +3619,8 @@ def _cli_main() -> None:
                 dry_run=dry_run,
             )
             cov_dict = asdict(snap.coverage) if snap.coverage is not None else {}
+            rho_clr = summary.endogenous_capital_rate.rho_clearing_per_dollar_hour if summary.endogenous_capital_rate else 0.0
+            rho_src = summary.endogenous_capital_rate.source if summary.endogenous_capital_rate else "none"
             eng.last_cycle_telemetry = {
                 "snapshot_id": snap.snapshot_id,
                 "events_captured": len(snap.events),
@@ -3521,7 +3631,13 @@ def _cli_main() -> None:
                 "public_demand_legs_matched": len(pub_demand),
                 "midpoints_observed_diagnostic": mids_observed,
                 "fill_tilt_learners_calibrated": sum(1 for lr in eng.fill_tilt_learners.values() if lr.sample_count > 0),
-                "capital_shadow_price_lambda": lambda_bp,
+                "endogenous_rho_clearing_per_dollar_hour": rho_clr,
+                "endogenous_rho_source": rho_src,
+                "entailment_edges_count": summary.entailment_edges_count,
+                "cardinality_bounds_count": summary.cardinality_bounds_count,
+                "sequence_selected_count": len(summary.sequence_allocation.selected_candidate_ids) if summary.sequence_allocation else 0,
+                "sequence_lp_duality_gap_usd": summary.sequence_allocation.lp_duality_gap_usd if summary.sequence_allocation else 0.0,
+                "ranked_voi_count": len(summary.ranked_information_actions),
                 "subbasket_events_analyzed": summary.subbasket_events_analyzed,
                 "subbasket_arb_hits": summary.subbasket_arb_hits,
                 "decisions_count": len(summary.decisions),

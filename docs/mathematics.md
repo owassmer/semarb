@@ -790,7 +790,7 @@ All Pillar 5 theorems are formally verified with zero `sorryAx` in
 
 ## Pillar 7 — Subset Coverable-Liability RFQ Pricing, Variable-Quantity Top-$k$ / CVaR L2 Sub-Basket Superhedging, and Single-Policy Reconstruction
 
-**Lean 4 module:** `lean/SemArb/CoverableSubBasketPolicy.lean` (13 exported theorems, zero `sorryAx`, zero warnings, audited strictly on `[propext, Classical.choice, Quot.sound]`).  
+**Lean 4 module:** `lean/SemArb/CoverableSubBasketPolicy.lean` (28 exported theorems, zero `sorryAx`, zero warnings, audited strictly on `[propext, Classical.choice, Quot.sound]`).  
 **Python & Stage 3 realization:** `semarb/growth/coverable_policy.py`, `semarb/latent/controller.py`, and `semarb/live/universal_executor.py`.
 
 ### Verified theorems & structural exploits
@@ -817,6 +817,38 @@ All Pillar 5 theorems are formally verified with zero `sorryAx` in
      \mathbb{E}_p[d + Y_b - Y_s] > 0 \;\Longleftrightarrow\; \mathbb{E}_p[(Y_s - Y_b)_+] - \mathbb{E}_p[(Y_b - Y_s)_+] < d,
      \]
      and whenever governing rules establish \(Y_s \le Y_b\) across \(\Omega\), \(d\) is an unconditional settlement floor.
-  3. *Lot-state continuation dominance:* Evaluating the full continuation set \(A \ni a_{\text{hold}}\) (`hold`, `passive_exit`, `cross_exit`, `cover_customer_rfq`) on every carried inventory lot dominates passive hold-to-settlement.
+  3. *Lot-state continuation dominance & pooled portfolio residual cover:* Evaluating the full continuation set \(A \ni a_{\text{hold}}\) (`hold`, `passive_exit`, `cross_exit`, `cover_customer_rfq`) dominates passive hold-to-settlement; `uncovered_parent_exit_creates_negative_settlement_floor`, `unresolved_combo_fail_closed_preserves_coverage`, `residual_sale_marginal_floor_and_continuation`, `binding_budget_topk_cvar_zero_slack`, `pooled_portfolio_residual_floor_exact`, `synthetic_parent_cover_equivalence`, `complementary_combo_pair_covers_third_claim`, `deleting_permitted_world_fabricates_settlement_floor`, `single_commitment_lot_split_invariance`, `interval_dominant_residual_reservation`, and `quotient_cache_world_extension_unsound` establish canonical economic-quotient invariance, exact binding-budget $O(M \log M)$ top-$k$ bisection, and actionable interval-dominant residual quoting.
+
+---
+
+## Pillar 8 — Dynamic Sequence Valuation, Exact Signed Financing Transitions, Coupled Allocation, Generalized Entailment Cover & Fractional-Settlement Geometry
+
+**Lean 4 module:** `lean/SemArb/SequenceFinancing.lean` (15 exported theorems, zero `sorryAx`, zero warnings, audited strictly on `[propext, Classical.choice, Quot.sound]`).  
+**Python & Stage 2/3 realization:** `semarb/growth/sequence_financing.py`, `semarb/growth/coverable_policy.py`, `semarb/latent/world_model.py`, `semarb/latent/controller.py`, and `semarb/live/universal_executor.py`.
+
+### Verified theorems & structural exploits
+
+- **Exact Signed Financing-Transition Algebra (`gross_rfq_sale_consumes_free_bp`, `short_combo_buyback_releases_collateral`, `terminal_equivalence_not_dynamic_equivalence`):**
+  1. Under gross clearing (`collateral_return_enabled = false`), selling \(-q\) of a covered combo at price \(p\) with fee \(f\) **consumes** \(q(1 - p) + f\) of free buying power until settlement (`ΔFreeBP_0 < 0`), whereas buying back an open short combo at ask \(a\) releases \(q - (q a + f)\) of locked collateral at \(t = 0\).
+  2. Two histories with identical terminal payoffs can have strictly different intermediate free buying power (`terminal_equivalence_not_dynamic_equivalence`), requiring dynamic financing-state equivalence rather than terminal payoff equivalence alone.
+
+- **Time-Weighted Whittle Sequence Indices & Interval Dominance (`whittle_sequence_index_iff`, `early_exit_dominates_hold_iff_reinvestment`, `interval_sequence_dominance_and_voi_bound`):**
+  1. Given endogenous renewal rate \(\rho \in [\underline{\rho}, \overline{\rho}]\) per dollar-hour (derived strictly from venue carry, live competing binding candidates, and empirical scoreboard turnover — zero `0.05 * util_ratio` heuristic), an action with base surplus \(\Pi\), continuation interval \([\underline{\Delta V}, \overline{\Delta V}]\), locked dollar-hours \(\Delta B \cdot \tau\), and early released dollar-hours \(R_{\text{cash}} \cdot \tau_{\text{saved}}\) strictly improves the funded sequence whenever
+     \[
+     \underline{W} = \Pi + \underline{\Delta V} - \overline{\rho}\,\Delta B\,\tau + \underline{\rho}\,R_{\text{cash}}\,\tau_{\text{saved}} > 0,
+     \]
+     and early exit strictly beats holding to settlement iff \(\rho R_{\text{cash}} \tau_{\text{saved}} > \Pi_{\text{hold}} - \Pi_{\text{exit}}\).
+
+- **Cross-Candidate Coupled Sequence Allocation & Cash-Releasing Unlocks (`coupled_sequence_allocation_weak_duality`, `cash_releasing_exit_unlocks_coupled_gain`):**
+  1. Competing entries, RFQs, lot exits, and short buybacks solve one coupled LP/MILP \(\max_{u \in [0, 1]^n} \sum_i W_i u_i\) subject to \(\sum_{i \in v} c_i u_i \le B_v\) (where cash-releasing exits carry \(c_i < 0\), dynamically expanding spendable venue cash!) and shared inventory constraints \(A u \le Q\), with certified Lagrangian dual upper bound verified per cycle.
+  2. A cash-releasing exit with standalone \(\Pi_{\text{exit}} < \Pi_{\text{hold}}\) unlocks a cash-constrained entry whenever \((\Pi_{\text{entry}} + \Pi_{\text{exit}} - \Pi_{\text{hold}}) > 0\); Stage 3 executes selected cash-releasing exits in Phase 1 before coupled cash-consuming entries in Phase 2.
+
+- **Generalized Governing-Evidence Entailment Cover, Arbitrary-$k$ Cardinality Bounds & Fractional-Settlement Soundness (`entailment_transitivity_additive_shortfall`, `entailment_contrapositive_complement`, `entailment_lifts_to_combo_product`, `unverified_semantic_proposal_cannot_certify_floor`, `fractional_entailment_quadratic_deficit_witness`, `mccormick_amgm_fractional_cover_sound`):**
+  1. Governing-evidence relations \(\psi(\omega) \le \phi(\omega) + \delta\) (monotone strike/deadline ladders, contrapositive complements, and general arbitrary-$k$ linear payout-sum bounds \(\sum_{m \in E} y_m \le K_{\max}\)) compose transitively with additive shortfall \(\delta_1 + \delta_2\) and lift directly to arbitrary multi-leg combos, while unlicensed latent proposals (`licensed_by_governing_evidence = false`) are strictly barred from certifying floors.
+  2. Under \(0 \le B \le A \le 1\), the product \(B(1 - A)\) vanishes at all three Boolean corners \((0,0), (1,0), (1,1)\) yet attains \(1/4\) at \((1/2, 1/2)\), proving Boolean corner pruning is unsound whenever a term couples \(\ge 2\) variables in a constraint cluster. Fast corner evaluation runs strictly when every term has \(\le 1\) variable per totally unimodular constraint cluster; otherwise a Certified Continuous McCormick + AM-GM LP certifies exact fractional lower bounds (`0.75` on \(+1 C - 1 B(1 - A)\)) across all of \([0, 1]^V \cap \Omega_E\).
+
+- **Sequence Value of Information (`funded_voi_sequence_nonneg_and_regret_ceiling`):**
+  Every information action (`ACQUIRE_EXTERNAL_SIGNAL`, residual range tightening, tie verification, $Q \to P$ bridge, and unlicensed entailment proposals) is ranked by exact regret ceiling per resolution hour and bounded above by mutual information `0 <= funded_voi_nats <= funded_voi_mi_nats`.
+
 
 

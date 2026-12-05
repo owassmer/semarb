@@ -58,6 +58,21 @@ from semarb.growth.coverable_policy import (
 )
 from semarb.growth.endogenous_growth import AnytimeFillTiltLearner
 from semarb.growth.s1_seam import ProvenanceTag, evaluate_s1_packet
+from semarb.growth.sequence_financing import (
+    CardinalityBound,
+    CoupledAllocationResult,
+    EndogenousCapitalRate,
+    EntailmentCoverGraph,
+    EntailmentEdge,
+    SequenceCandidate,
+    SequenceVoIItem,
+    compute_entry_financing,
+    compute_rfq_sale_financing,
+    derive_endogenous_renewal_rate,
+    rank_information_actions_by_sequence_voi,
+    solve_coupled_sequence_allocation,
+)
+from semarb.growth.coverable_policy import compute_lot_encumbrance_and_proceeds
 from semarb.latent.cardinality_clash import infer_legal_cardinality_k
 from semarb.latent.world_model import (
     ATMSDecisionCache,
@@ -162,6 +177,12 @@ class ControllerCycleSummary:
     atms_cache_misses: int
     atms_cache_invalidations: int
     encoder_certificate_updates: int
+    # Pillar 8 — Dynamic Sequence Allocation, Endogenous Capital Rate, Ranked VoI & Entailment Graph
+    sequence_allocation: CoupledAllocationResult | None = None
+    endogenous_capital_rate: EndogenousCapitalRate | None = None
+    ranked_information_actions: tuple[SequenceVoIItem, ...] = ()
+    entailment_edges_count: int = 0
+    cardinality_bounds_count: int = 0
 
 
 def _legs_from_policy(policy: FundedPolicy | None) -> tuple[ActionLegSpec, ...]:
@@ -520,14 +541,22 @@ class UniversalBothSidesController:
         initial_wealth_usd: float,
         committed_obligations: Sequence[CommittedComboObligation] = (),
         capital_shadow_price_lambda: float = 0.0,
+        capital_rate: EndogenousCapitalRate | None = None,
+        entailment_graph: EntailmentCoverGraph | None = None,
+        max_entailment_shortfall_delta: float = 0.0,
         continuation_value_by_rfq: Mapping[str, float] | None = None,
         continuation_bounds_by_rfq: Mapping[str, tuple[float, float]] | None = None,
     ) -> tuple[list[BothSidesDecision], list[CoveredRFQQuotePlan]]:
-        """Evaluate ALL live RFQs (`2..50` legs) strictly via Exact Residual Coverable-Liability & Rule 5.3(n)."""
+        """Evaluate ALL live RFQs (`2..50` legs) strictly via Exact Residual + Entailment Coverable-Liability & Rule 5.3(n)."""
         books_by_id: dict[str, OrderBookLadder] = {
             m.market_id: m.orderbook
             for m in snapshot.all_markets
             if m.venue == VenueKind.PMUS and m.orderbook is not None
+        }
+        pmus_close_by_id: dict[str, int] = {
+            m.market_id: int(m.close_time_ms)
+            for m in snapshot.all_markets
+            if m.venue == VenueKind.PMUS and m.close_time_ms is not None
         }
         cont_map = continuation_value_by_rfq or {}
         bounds_map = continuation_bounds_by_rfq or {}
@@ -541,6 +570,12 @@ class UniversalBothSidesController:
             cont_bnds = bounds_map.get(r.rfq_id)
             if cont_bnds is None:
                 cont_bnds = bounds_map.get(r.combo_symbol)
+            leg_closes = [pmus_close_by_id[l.market_id] for l in r.legs if l.market_id in pmus_close_by_id]
+            rfq_hours = (
+                max(0.25, (max(leg_closes) - snapshot.captured_at_ms) / 3_600_000.0)
+                if leg_closes
+                else 24.0
+            )
             plan = price_covered_rfq_two_sided(
                 r,
                 owned_inventory=owned_inventory,
@@ -549,6 +584,10 @@ class UniversalBothSidesController:
                 pmus_fees=self.pmus_fees,
                 initial_wealth_usd=initial_wealth_usd,
                 capital_shadow_price_lambda=capital_shadow_price_lambda,
+                capital_rate=capital_rate,
+                hours_to_settlement=rfq_hours,
+                entailment_graph=entailment_graph,
+                max_entailment_shortfall_delta=max_entailment_shortfall_delta,
                 continuation_value_unit=cont_val,
                 continuation_value_bounds=cont_bnds,
             )
@@ -1319,13 +1358,22 @@ class UniversalBothSidesController:
         kalshi_budget_usd: float = 22.69,
         verified_tie_rule_event_ids: frozenset[str] = frozenset(),
         capital_shadow_price_lambda: float = 0.0,
+        empirical_realized_rate_per_dollar_hour: float | None = None,
         empirical_fill_tilt_by_market: Mapping[str, AnytimeFillTiltLearner] | None = None,
         public_rfq_trade_cover_value_by_market: Mapping[str, float | PublicCoverDemandEvidence] | None = None,
         continuation_value_by_rfq: Mapping[str, float] | None = None,
         continuation_bounds_by_rfq: Mapping[str, tuple[float, float]] | None = None,
+        extra_licensed_edges: Sequence[EntailmentEdge] = (),
+        extra_cardinality_bounds: Sequence[CardinalityBound] = (),
+        max_entailment_shortfall_delta: float = 0.0,
     ) -> ControllerCycleSummary:
-        """Execute ONE complete Single-Policy Stage 2 cycle over `snapshot` + `owned_inventory`."""
-        discovery = self.world_model.analyze_snapshot(snapshot)
+        """Execute ONE complete Pillar 7+8 Single-Policy & Coupled Sequence Stage 2 cycle."""
+        discovery = self.world_model.analyze_snapshot(
+            snapshot,
+            extra_licensed_edges=extra_licensed_edges,
+            extra_cardinality_bounds=extra_cardinality_bounds,
+        )
+        ent_graph = discovery.entailment_graph
         obs_deps = frozenset(
             [s.obs_dep_key for s in snapshot.external_signals[:30]]
             + [surf.obs_dep_key for surf in snapshot.opra_surfaces.values()]
@@ -1334,8 +1382,31 @@ class UniversalBothSidesController:
             VenueKind.PMUS: Fraction(pmus_budget_usd).limit_denominator(10_000),
             VenueKind.KALSHI: Fraction(kalshi_budget_usd).limit_denominator(10_000),
         }
+        free_bp_map = {
+            VenueKind.PMUS: max(0.0, float(pmus_budget_usd)),
+            VenueKind.KALSHI: max(0.0, float(kalshi_budget_usd)),
+        }
         init_wealth = budgets[VenueKind.PMUS] + budgets[VenueKind.KALSHI]
         w0 = float(init_wealth)
+
+        mkt_by_key: dict[tuple[VenueKind, str], UniversalMarket] = {
+            (m.venue, m.market_id): m for m in snapshot.all_markets
+        }
+        books_all: dict[tuple[VenueKind, str], OrderBookLadder] = {
+            (m.venue, m.market_id): m.orderbook
+            for m in snapshot.all_markets
+            if m.orderbook is not None
+        }
+
+        def _horizon_hours_for_legs(venue: VenueKind, inst_ids: Sequence[str], default_hours: float = 24.0) -> float:
+            closes = [
+                int(m.close_time_ms)
+                for mid in inst_ids
+                if (m := mkt_by_key.get((venue, mid))) is not None and m.close_time_ms is not None
+            ]
+            if not closes:
+                return default_hours
+            return max(0.25, (max(closes) - snapshot.captured_at_ms) / 3_600_000.0)
 
         decisions: list[BothSidesDecision] = []
 
@@ -1343,14 +1414,14 @@ class UniversalBothSidesController:
         sub_decs, sub_analyzed, sub_hits = self._evaluate_variable_qty_subbaskets(
             snapshot,
             obs_deps,
-            budgets_by_venue={VenueKind.PMUS: float(pmus_budget_usd), VenueKind.KALSHI: float(kalshi_budget_usd)},
+            budgets_by_venue=free_bp_map,
             initial_wealth_usd=w0,
             verified_tie_rule_event_ids=verified_tie_rule_event_ids,
             capital_shadow_price_lambda=capital_shadow_price_lambda,
         )
         decisions.extend(sub_decs)
 
-        # 2. All-Leg-Count Exact-Residual Two-Sided Coverable-Liability RFQ Pricing (Rule 5.3(n) compliant!)
+        # 2. All-Leg-Count Exact-Residual & Entailment-Covered Two-Sided RFQ Pricing (Rule 5.3(n) compliant!)
         rfq_decs, rfq_plans = self._evaluate_covered_rfqs(
             snapshot,
             owned_inventory,
@@ -1358,119 +1429,21 @@ class UniversalBothSidesController:
             initial_wealth_usd=w0,
             committed_obligations=committed_obligations,
             capital_shadow_price_lambda=capital_shadow_price_lambda,
+            entailment_graph=ent_graph,
+            max_entailment_shortfall_delta=max_entailment_shortfall_delta,
             continuation_value_by_rfq=continuation_value_by_rfq,
             continuation_bounds_by_rfq=continuation_bounds_by_rfq,
         )
         decisions.extend(rfq_decs)
 
-        # 3. Unified Lot-State Inventory Continuation on ALL carried `owned_inventory` lots
-        #    (AND emit `MANAGE_INVENTORY_LOT` directly as a `BothSidesDecision` when dominating HOLD!)
-        books_all: dict[tuple[VenueKind, str], OrderBookLadder] = {
-            (m.venue, m.market_id): m.orderbook
-            for m in snapshot.all_markets
-            if m.orderbook is not None
-        }
-        mkt_by_key: dict[tuple[VenueKind, str], UniversalMarket] = {
-            (m.venue, m.market_id): m for m in snapshot.all_markets
-        }
-        rfq_by_cover_leg: dict[str, CoveredRFQQuotePlan] = {}
+        # Map EVERY matching covered RFQ per cover leg (ZERO single-RFQ blindspot!)
+        rfqs_by_cover_leg: dict[str, list[CoveredRFQQuotePlan]] = {}
         for pl in rfq_plans:
             if pl.best_preexisting_cover is not None:
                 for mid, _ in pl.best_preexisting_cover.cover_legs:
-                    if mid not in rfq_by_cover_leg:
-                        rfq_by_cover_leg[mid] = pl
+                    rfqs_by_cover_leg.setdefault(mid, []).append(pl)
 
-        lot_conts: dict[str, tuple[LotContinuationOption, ...]] = {}
-        for lot in owned_inventory:
-            if lot.net_qty == 0:
-                continue
-            key = (lot.venue, lot.instrument_id)
-            bk = books_all.get(key)
-            m_obj = mkt_by_key.get(key)
-            fair_p = float(m_obj.midpoint) if (m_obj is not None and m_obj.midpoint is not None) else float(lot.avg_entry_price)
-            hrs = max(1.0, (m_obj.close_time_ms - snapshot.captured_at_ms) / 3_600_000.0) if (m_obj and m_obj.close_time_ms) else 24.0
-            opts = evaluate_lot_continuation_actions(
-                lot,
-                bk,
-                fair_prob_estimate=fair_p,
-                hours_to_settlement=hrs,
-                matching_covered_rfq=rfq_by_cover_leg.get(lot.instrument_id),
-                owned_inventory=owned_inventory,
-                committed_obligations=committed_obligations,
-                min_trade_qty=(m_obj.min_trade_qty if m_obj is not None else Fraction(1, 100)),
-            )
-            lot_key = lot.lot_id or f"{lot.venue.value}:{lot.instrument_id}"
-            lot_conts[lot_key] = opts
-            if opts:
-                best = opts[0]
-                hold = next((o for o in opts if o.action is LotActionKind.HOLD_TO_SETTLEMENT), None)
-                if (
-                    best.action is LotActionKind.CROSS_EXIT
-                    and best.limit_price is not None
-                    and best.exit_qty > 0.0
-                    and hold is not None
-                    and (
-                        best.guaranteed_floor_vs_entry_usd > max(0.0, hold.guaranteed_floor_vs_entry_usd) + 1e-4
-                        or best.guaranteed_floor_vs_entry_usd > hold.expected_incremental_pnl_vs_entry_usd + 1e-4
-                    )
-                ):
-                    close_side = "sell_yes" if lot.net_qty > 0 else "buy_yes"
-                    sched = self.pmus_fees if lot.venue is VenueKind.PMUS else self.kalshi_fees
-                    px_f = Fraction(best.limit_price).limit_denominator(10_000)
-                    q_exit_f = min(abs(lot.net_qty), Fraction(best.exit_qty).limit_denominator(10_000))
-                    if q_exit_f <= 0:
-                        continue
-                    f_up = sched.taker_fee_upfront(px_f, q_exit_f)
-                    exit_leg = ConcreteOrderLeg(
-                        venue=lot.venue,
-                        instrument_id=lot.instrument_id,
-                        side=close_side,
-                        quantity=q_exit_f,
-                        limit_price=px_f,
-                        post_only=False,
-                        is_combo=lot.is_combo,
-                        upfront_fee_usd=f_up,
-                        net_fee_usd=f_up,
-                        buying_power_usd=Fraction(0),
-                    )
-                    lot_pol = FundedPolicy.from_scenario_payoffs(
-                        policy_id=f"lot_manage:{lot_key}",
-                        strategy_family="lot_continuation",
-                        category=(m_obj.category if m_obj is not None else "inventory"),
-                        calibration_kind=CalibrationKind.SETTLEMENT_FLOOR_CERTIFIED,
-                        existing_lots=(lot,),
-                        order_legs=(exit_leg,),
-                        partial_fill_plan=PartialFillContingency("single_leg_atomic", 0.0, "Risk-reducing immediate close."),
-                        scenario_net_pnls_usd=(best.guaranteed_floor_vs_entry_usd,),
-                        reference_law=(1.0,),
-                        initial_wealth_usd=w0,
-                        kl_radius=0.0,
-                    )
-                    decisions.append(
-                        BothSidesDecision(
-                            decision_id=lot_pol.policy_id,
-                            action_kind=DecisionActionKind.MANAGE_INVENTORY_LOT,
-                            strategy_family="lot_continuation",
-                            category=lot_pol.category,
-                            venues=(lot.venue,),
-                            calibration_kind=lot_pol.calibration_kind,
-                            funded_policy=lot_pol,
-                            legs=_legs_from_policy(lot_pol),
-                            certified_gross_surplus_usd=round(best.guaranteed_floor_vs_entry_usd + float(f_up), 6),
-                            certified_net_surplus_upfront_usd=best.guaranteed_floor_vs_entry_usd,
-                            certified_net_surplus_after_rebate_usd=best.guaranteed_floor_vs_entry_usd,
-                            reverse_kl_optimal_fraction=0.0,
-                            reverse_kl_robust_log_growth=lot_pol.robust_log_growth,
-                            upper_bound_surplus_usd=best.guaranteed_floor_vs_entry_usd,
-                            remaining_improvement_gap_usd=0.0,
-                            funded_voi_nats=0.0,
-                            funded_voi_mi_nats=0.0,
-                            recommended_signal_query=None,
-                            provenance_tag=ProvenanceTag(obs_deps=obs_deps, rule_deps=frozenset(), hyp_deps=frozenset({f"hyp:lot:{lot_key}"})),
-                        )
-                    )
-
-        # 4. Lawful Marshall-Olkin Orthogonal Shared-BP Passive Maker & Public-Demand Cover Acquisition
+        # 3. Lawful Marshall-Olkin Orthogonal Shared-BP Passive Maker & Public-Demand Cover Acquisition
         shared_bp_decs = self._evaluate_lawful_shared_bp_and_cover_acquisition(
             snapshot,
             obs_deps,
@@ -1481,17 +1454,401 @@ class UniversalBothSidesController:
         )
         decisions.extend(shared_bp_decs)
 
-        # 5. Price-Driven Break-Even Disagreement Queries (Cross-Venue PMUS <-> Kalshi)
+        # 4. Price-Driven Break-Even Disagreement Queries (Cross-Venue PMUS <-> Kalshi)
         be_decs, be_queries = self._evaluate_cross_venue_breakeven_queries(discovery.cross_venue_clashes, obs_deps)
         decisions.extend(be_decs)
 
-        # 6. OPRA Breeden-Litzenberger Valuation Signals (strictly non-executable!)
+        # 5. OPRA Breeden-Litzenberger Valuation Signals (strictly non-executable!)
         opra_decs = self._evaluate_opra_valuation_signals(discovery.opra_links, snapshot)
         decisions.extend(opra_decs)
 
-        # 7. Single-Venue ME & Directional Structural Clusters (Full Multi-Tier L2 Walk + Single-Policy!)
+        # 6. Single-Venue ME & Directional Structural Clusters (Full Multi-Tier L2 Walk + Single-Policy!)
         sv_decs = self._evaluate_single_venue_clusters_single_policy(snapshot, budgets, init_wealth)
         decisions.extend(sv_decs)
+
+        # 7. Unified Pillar 8 Sequence Competition: Build `SequenceCandidate`s across ALL executable entries,
+        #    RFQs, and cash-releasing lot exits/short buybacks -> derive endogenous `ρ*` (ZERO `0.05*util`!) ->
+        #    solve ONE coupled allocation across shared venue cash + shared inventory lots!
+        seq_candidates: list[SequenceCandidate] = []
+        inv_caps: dict[str, float] = {}
+        lot_by_key: dict[str, InventoryLot] = {}
+        lot_meta: dict[str, tuple[OrderBookLadder | None, UniversalMarket | None, float, float]] = {}
+
+        # Compute exact free-exitable capacity per owned lot (honoring generalized entailment + cardinality!)
+        for lot in owned_inventory:
+            if lot.net_qty == 0:
+                continue
+            lot_key = lot.lot_id or f"{lot.venue.value}:{lot.instrument_id}"
+            lot_by_key[lot_key] = lot
+            key = (lot.venue, lot.instrument_id)
+            bk = books_all.get(key)
+            m_obj = mkt_by_key.get(key)
+            fair_p = float(m_obj.midpoint) if (m_obj is not None and m_obj.midpoint is not None) else float(lot.avg_entry_price)
+            hrs = max(0.25, (m_obj.close_time_ms - snapshot.captured_at_ms) / 3_600_000.0) if (m_obj and m_obj.close_time_ms) else 24.0
+            lot_meta[lot_key] = (bk, m_obj, fair_p, hrs)
+            sched = self.pmus_fees if lot.venue is VenueKind.PMUS else self.kalshi_fees
+            enc = compute_lot_encumbrance_and_proceeds(
+                lot,
+                owned_inventory=owned_inventory,
+                committed_obligations=committed_obligations,
+                pmus_fees=sched,
+                entailment_graph=ent_graph,
+            )
+            inv_caps[lot_key] = enc.free_exitable_qty
+
+        # 7a. Add executable sub-baskets, clusters, statistical trades & shared-BP quotes
+        for d in decisions:
+            if d.funded_policy is None or not d.funded_policy.executable_ready:
+                continue
+            if d.action_kind in (
+                DecisionActionKind.ACT_STRUCTURAL_ARB,
+                DecisionActionKind.ACT_FUNDED_STATISTICAL,
+                DecisionActionKind.PASSIVE_SHARED_BP_QUOTE,
+            ):
+                pol = d.funded_policy
+                v = d.venues[0] if d.venues else VenueKind.PMUS
+                sched = self.pmus_fees if v is VenueKind.PMUS else self.kalshi_fees
+                hrs = _horizon_hours_for_legs(v, [leg.instrument_id for leg in pol.order_legs])
+                fin = compute_entry_financing(
+                    venue=v,
+                    buying_power_required_usd=pol.incremental_buying_power_usd,
+                    hours_to_settlement=hrs,
+                    collateral_return_active=sched.collateral_return_enabled,
+                )
+                surplus_lo = (
+                    float(pol.settlement_floor_usd)
+                    if d.action_kind is DecisionActionKind.ACT_STRUCTURAL_ARB
+                    else float(pol.expected_pnl_usd)
+                )
+                seq_candidates.append(
+                    SequenceCandidate(
+                        candidate_id=d.decision_id,
+                        decision_id=d.decision_id,
+                        strategy_family=d.strategy_family,
+                        venue=v,
+                        executable_ready=True,
+                        base_surplus_lo_usd=surplus_lo,
+                        base_surplus_hi_usd=max(surplus_lo, float(d.upper_bound_surplus_usd)),
+                        financing=fin,
+                        atomic=True,
+                        metadata={"action_kind": d.action_kind.value},
+                    )
+                )
+
+        # 7b. Add ALL executable Covered-Liability RFQs with pairwise-compatible inventory conflict groups!
+        #     Mutually complementary RFQs (`AB` vs `A(1-B)`) share a parent WITHOUT conflicting; incompatible
+        #     RFQs (`AB` vs `AD`) compete cleanly inside `solve_coupled_sequence_allocation`!
+        ready_rfq_plans: list[CoveredRFQQuotePlan] = [
+            pl
+            for pl in rfq_plans
+            if pl.policy is not None
+            and pl.policy.executable_ready
+            and float(pl.policy.diagnostics.get("ask_side_floor_usd", 0.0)) > 1e-6
+            and pl.requested_qty_contracts is not None
+            and pl.maker_ask_price is not None
+        ]
+
+        def _rfq_pairs_disjoint(a_legs: Sequence[tuple[str, str]], b_legs: Sequence[tuple[str, str]]) -> bool:
+            b_map: dict[str, set[str]] = {}
+            for m, s in b_legs:
+                b_map.setdefault(m, set()).add(s)
+            for m, s in a_legs:
+                opp = "SIDE_SELL" if s == "SIDE_BUY" else "SIDE_BUY"
+                if opp in b_map.get(m, ()):
+                    return True
+                if ent_graph is not None and len(ent_graph) > 0:
+                    for lb in b_legs:
+                        if ent_graph.are_mutually_disjoint((m, s), lb):
+                            return True
+            return False
+
+        # Assign pairwise conflict resource keys for incompatible RFQs sharing a backing lot
+        rfq_inv_cons: dict[str, dict[str, float]] = {pl.rfq_id: {} for pl in ready_rfq_plans}
+        for i, pl_a in enumerate(ready_rfq_plans):
+            assert pl_a.policy is not None and pl_a.requested_qty_contracts is not None
+            a_lots = {
+                (l.lot_id or f"{l.venue.value}:{l.instrument_id}"): l
+                for l in pl_a.policy.existing_lots
+            }
+            for lk in a_lots:
+                # Each RFQ consumes against the lot's exitable capacity (blocking simultaneous parent exit!)
+                rfq_inv_cons[pl_a.rfq_id][f"lot_exit_guard:{lk}:{pl_a.rfq_id}"] = float(pl_a.requested_qty_contracts)
+                inv_caps[f"lot_exit_guard:{lk}:{pl_a.rfq_id}"] = inv_caps.get(lk, 0.0)
+            for j in range(i + 1, len(ready_rfq_plans)):
+                pl_b = ready_rfq_plans[j]
+                assert pl_b.policy is not None and pl_b.requested_qty_contracts is not None
+                b_lots = {
+                    (l.lot_id or f"{l.venue.value}:{l.instrument_id}")
+                    for l in pl_b.policy.existing_lots
+                }
+                shared_lots = set(a_lots.keys()) & b_lots
+                if not shared_lots:
+                    continue
+                if not _rfq_pairs_disjoint(pl_a.constituent_signed_legs, pl_b.constituent_signed_legs):
+                    # Incompatible RFQs sharing parent lot(s) -> coupled capacity constraint!
+                    shared_cap = sum(inv_caps.get(lk, 0.0) for lk in shared_lots)
+                    ckey = f"rfq_conflict:{pl_a.rfq_id[:10]}:{pl_b.rfq_id[:10]}"
+                    inv_caps[ckey] = shared_cap
+                    rfq_inv_cons[pl_a.rfq_id][ckey] = float(pl_a.requested_qty_contracts)
+                    rfq_inv_cons[pl_b.rfq_id][ckey] = float(pl_b.requested_qty_contracts)
+
+        for pl in ready_rfq_plans:
+            assert pl.policy is not None and pl.maker_ask_price is not None and pl.requested_qty_contracts is not None
+            pol = pl.policy
+            ask_floor = float(pol.diagnostics.get("ask_side_floor_usd", 0.0))
+            hrs = float(pol.diagnostics.get("hours_to_settlement", 24.0))
+            fee_u = float(self.pmus_fees.maker_fee(Fraction(pl.maker_ask_price).limit_denominator(10_000), Fraction(1), is_combo=True))
+            rfq_fin = compute_rfq_sale_financing(
+                quantity=float(pl.requested_qty_contracts),
+                maker_ask_price=pl.maker_ask_price,
+                combo_maker_fee_usd=float(pl.requested_qty_contracts) * fee_u,
+                hours_to_settlement=hrs,
+                pmus_fees=self.pmus_fees,
+            )
+            cont_w = float(pol.diagnostics.get("continuation_range_width_unit", 0.0))
+            seq_candidates.append(
+                SequenceCandidate(
+                    candidate_id=pol.policy_id,
+                    decision_id=pol.policy_id,
+                    strategy_family="covered_liability_rfq",
+                    venue=VenueKind.PMUS,
+                    executable_ready=True,
+                    base_surplus_lo_usd=ask_floor,
+                    base_surplus_hi_usd=ask_floor + float(pl.requested_qty_contracts) * cont_w,
+                    financing=rfq_fin,
+                    inventory_consumption=rfq_inv_cons.get(pl.rfq_id, {}),
+                    atomic=True,
+                    metadata={"rfq_id": pl.rfq_id, "action_kind": DecisionActionKind.QUOTE_LIVE_RFQ.value},
+                )
+            )
+
+        # 7c. Derive endogenous renewal capital rate `ρ* ∈ [ρ_lo, ρ_hi]` directly from live competing candidates
+        #     + venue carry floor + optional empirical scoreboard turnover (ZERO `0.05 * util_ratio`!)
+        endogenous_rate = derive_endogenous_renewal_rate(
+            seq_candidates,
+            free_bp_by_venue=free_bp_map,
+            pmus_fees=self.pmus_fees,
+            kalshi_fees=self.kalshi_fees,
+            empirical_realized_rate_per_dollar_hour=empirical_realized_rate_per_dollar_hour,
+        )
+
+        # 7d. Evaluate Unified Lot-State Continuation with `endogenous_rate` & ALL matching RFQs,
+        #     and enter EVERY unencumbered cash-releasing `CROSS_EXIT` / short buyback into the SAME
+        #     coupled allocator (`cash_releasing_exit_unlocks_coupled_gain` + `early_exit_dominates_hold_iff_reinvestment`!)
+        lot_conts: dict[str, tuple[LotContinuationOption, ...]] = {}
+        lot_cross_exit_opts: dict[str, tuple[InventoryLot, LotContinuationOption, LotContinuationOption | None]] = {}
+        for lot_key, lot in lot_by_key.items():
+            bk, m_obj, fair_p, hrs = lot_meta[lot_key]
+            opts = evaluate_lot_continuation_actions(
+                lot,
+                bk,
+                fair_prob_estimate=fair_p,
+                hours_to_settlement=hrs,
+                matching_covered_rfqs=rfqs_by_cover_leg.get(lot.instrument_id, ()),
+                owned_inventory=owned_inventory,
+                committed_obligations=committed_obligations,
+                entailment_graph=ent_graph,
+                capital_rate=endogenous_rate,
+                min_trade_qty=(m_obj.min_trade_qty if m_obj is not None else Fraction(1, 100)),
+            )
+            lot_conts[lot_key] = opts
+            cross_opt = next((o for o in opts if o.action is LotActionKind.CROSS_EXIT and o.exit_qty > 0.0 and o.limit_price is not None and o.financing is not None), None)
+            hold_opt = next((o for o in opts if o.action is LotActionKind.HOLD_TO_SETTLEMENT), None)
+            if cross_opt is not None and cross_opt.financing is not None:
+                lot_cross_exit_opts[lot_key] = (lot, cross_opt, hold_opt)
+                # Incremental P&L of exiting now vs holding to settlement (may be negative alone, yet
+                # strictly positive inside coupled allocation when freed cash unlocks a high-return entry!)
+                hold_ref = (
+                    max(hold_opt.expected_incremental_pnl_vs_entry_usd, hold_opt.guaranteed_floor_vs_entry_usd)
+                    if hold_opt is not None
+                    else 0.0
+                )
+                # Proportional hold reference on the exitable slice `cross_opt.exit_qty / |net_qty|`
+                slice_ratio = min(1.0, cross_opt.exit_qty / max(1e-9, float(abs(lot.net_qty))))
+                incr_vs_hold = cross_opt.guaranteed_floor_vs_entry_usd - hold_ref * slice_ratio
+                # Exiting `lot_key` consumes ALL `lot_exit_guard:{lot_key}:*` slots so we can't BOTH sell the parent AND quote an RFQ on it!
+                exit_inv_cons: dict[str, float] = {
+                    k: float(cross_opt.exit_qty)
+                    for k in inv_caps
+                    if k.startswith(f"lot_exit_guard:{lot_key}:")
+                }
+                seq_candidates.append(
+                    SequenceCandidate(
+                        candidate_id=f"lot_manage:{lot_key}",
+                        decision_id=f"lot_manage:{lot_key}",
+                        strategy_family="lot_continuation",
+                        venue=lot.venue,
+                        executable_ready=True,
+                        base_surplus_lo_usd=round(incr_vs_hold, 6),
+                        base_surplus_hi_usd=round(incr_vs_hold, 6),
+                        financing=cross_opt.financing,
+                        inventory_consumption=exit_inv_cons,
+                        atomic=True,
+                        exclusive_group=f"lot_action:{lot_key}",
+                        metadata={"lot_key": lot_key, "action_kind": DecisionActionKind.MANAGE_INVENTORY_LOT.value},
+                    )
+                )
+
+        # 7e. Solve ONE unified coupled sequence allocation across ALL competing candidates!
+        seq_alloc = solve_coupled_sequence_allocation(
+            seq_candidates,
+            free_bp_by_venue=free_bp_map,
+            inventory_capacities=inv_caps,
+            capital_rate=endogenous_rate,
+        )
+        selected_id_set = set(seq_alloc.selected_candidate_ids)
+
+        # Emit `MANAGE_INVENTORY_LOT` decisions for every lot whose `CROSS_EXIT` either dominates HOLD directly
+        # OR was selected by the coupled sequence allocator to release cash for a higher-return coupled entry!
+        for lot_key, (lot, cross_opt, hold_opt) in lot_cross_exit_opts.items():
+            cand_id = f"lot_manage:{lot_key}"
+            opts = lot_conts.get(lot_key, ())
+            best_is_cross = bool(opts and opts[0].action is LotActionKind.CROSS_EXIT)
+            dominates_hold_directly = bool(
+                best_is_cross
+                and hold_opt is not None
+                and (
+                    cross_opt.guaranteed_floor_vs_entry_usd > max(0.0, hold_opt.guaranteed_floor_vs_entry_usd) + 1e-4
+                    or cross_opt.guaranteed_floor_vs_entry_usd > hold_opt.expected_incremental_pnl_vs_entry_usd + 1e-4
+                    or cross_opt.sequence_value_usd > hold_opt.sequence_value_usd + 1e-4
+                )
+            )
+            selected_by_coupled = cand_id in selected_id_set
+            if not (dominates_hold_directly or selected_by_coupled):
+                continue
+            assert cross_opt.limit_price is not None
+            _, m_obj, _, _ = lot_meta[lot_key]
+            close_side = "sell_yes" if lot.net_qty > 0 else "buy_yes"
+            sched = self.pmus_fees if lot.venue is VenueKind.PMUS else self.kalshi_fees
+            px_f = Fraction(cross_opt.limit_price).limit_denominator(10_000)
+            q_exit_f = min(abs(lot.net_qty), Fraction(cross_opt.exit_qty).limit_denominator(10_000))
+            if q_exit_f <= 0:
+                continue
+            f_up = sched.taker_fee_upfront(px_f, q_exit_f)
+            exit_leg = ConcreteOrderLeg(
+                venue=lot.venue,
+                instrument_id=lot.instrument_id,
+                side=close_side,
+                quantity=q_exit_f,
+                limit_price=px_f,
+                post_only=False,
+                is_combo=lot.is_combo,
+                upfront_fee_usd=f_up,
+                net_fee_usd=f_up,
+                buying_power_usd=Fraction(0),
+            )
+            lot_pol = FundedPolicy.from_scenario_payoffs(
+                policy_id=cand_id,
+                strategy_family="lot_continuation",
+                category=(m_obj.category if m_obj is not None else "inventory"),
+                calibration_kind=CalibrationKind.SETTLEMENT_FLOOR_CERTIFIED,
+                existing_lots=(lot,),
+                order_legs=(exit_leg,),
+                partial_fill_plan=PartialFillContingency("single_leg_atomic", 0.0, "Risk-reducing / cash-releasing immediate close."),
+                scenario_net_pnls_usd=(cross_opt.guaranteed_floor_vs_entry_usd,),
+                reference_law=(1.0,),
+                initial_wealth_usd=w0,
+                kl_radius=0.0,
+                diagnostics={
+                    "lot_key": lot_key,
+                    "immediate_free_bp_delta_usd": (cross_opt.financing.immediate_free_bp_delta_usd if cross_opt.financing else cross_opt.net_cash_release_usd),
+                    "sequence_value_usd": cross_opt.sequence_value_usd,
+                    "selected_by_coupled_allocator": selected_by_coupled,
+                },
+            )
+            decisions.append(
+                BothSidesDecision(
+                    decision_id=lot_pol.policy_id,
+                    action_kind=DecisionActionKind.MANAGE_INVENTORY_LOT,
+                    strategy_family="lot_continuation",
+                    category=lot_pol.category,
+                    venues=(lot.venue,),
+                    calibration_kind=lot_pol.calibration_kind,
+                    funded_policy=lot_pol,
+                    legs=_legs_from_policy(lot_pol),
+                    certified_gross_surplus_usd=round(cross_opt.guaranteed_floor_vs_entry_usd + float(f_up), 6),
+                    certified_net_surplus_upfront_usd=cross_opt.guaranteed_floor_vs_entry_usd,
+                    certified_net_surplus_after_rebate_usd=cross_opt.guaranteed_floor_vs_entry_usd,
+                    reverse_kl_optimal_fraction=0.0,
+                    reverse_kl_robust_log_growth=lot_pol.robust_log_growth,
+                    upper_bound_surplus_usd=cross_opt.guaranteed_floor_vs_entry_usd,
+                    remaining_improvement_gap_usd=0.0,
+                    funded_voi_nats=0.0,
+                    funded_voi_mi_nats=0.0,
+                    recommended_signal_query=None,
+                    provenance_tag=ProvenanceTag(obs_deps=obs_deps, rule_deps=frozenset(), hyp_deps=frozenset({f"hyp:lot:{lot_key}"})),
+                    diagnostics=lot_pol.diagnostics,
+                )
+            )
+
+        # 8. Unified Sequence VoI Ranking (`rank_information_actions_by_sequence_voi`):
+        #    Place ALL information/research inquiries on the EXACT same dollar-hour scale as trades!
+        best_exec_rate_usd_hr = 0.0
+        for c in seq_candidates:
+            if c.executable_ready and c.base_surplus_lo_usd > 0.0:
+                hr = max(0.25, c.financing.horizon_hours)
+                best_exec_rate_usd_hr = max(best_exec_rate_usd_hr, c.base_surplus_lo_usd / hr)
+
+        voi_inputs: list[tuple[str, str, str, float, float]] = []
+        for d in decisions:
+            if d.recommended_signal_query and (
+                d.action_kind is DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL
+                or d.remaining_improvement_gap_usd > 1e-6
+            ):
+                q_str = d.recommended_signal_query
+                gap_val = max(d.remaining_improvement_gap_usd, d.upper_bound_surplus_usd - max(0.0, d.certified_net_surplus_upfront_usd))
+                if gap_val <= 1e-9:
+                    continue
+                if q_str.startswith("fetch_full_l2_depth:"):
+                    est_h = 0.05
+                elif q_str.startswith(("tighten_residual_continuation_range:", "calibrate_public_rfq_demand:")):
+                    est_h = 0.5
+                else:
+                    est_h = 1.0
+                voi_inputs.append((d.decision_id, q_str, d.strategy_family, gap_val, est_h))
+
+        # Include unlicensed semantic entailment proposals with material market spread as ranked S1 queries
+        if ent_graph is not None and ent_graph.proposed_unlicensed_edges:
+            seen_prop_pairs: set[tuple[str, str]] = set()
+            for idx_e, edge in enumerate(ent_graph.proposed_unlicensed_edges[:50]):
+                pair_k = (edge.covering_lit[0], edge.covered_lit[0])
+                if pair_k in seen_prop_pairs:
+                    continue
+                seen_prop_pairs.add(pair_k)
+                # Estimate potential unit credit between the two contracts if priced
+                m_cov = mkt_by_key.get((VenueKind.PMUS, edge.covering_lit[0])) or mkt_by_key.get((VenueKind.KALSHI, edge.covering_lit[0]))
+                m_tar = mkt_by_key.get((VenueKind.PMUS, edge.covered_lit[0])) or mkt_by_key.get((VenueKind.KALSHI, edge.covered_lit[0]))
+                if m_cov is not None and m_tar is not None and m_cov.best_ask is not None and m_tar.best_bid is not None:
+                    spread_gap = float(m_tar.best_bid - m_cov.best_ask)
+                    if spread_gap > 0.005:
+                        voi_inputs.append(
+                            (
+                                f"entailment_proposal:{idx_e}:{edge.covering_lit[0][:16]}->{edge.covered_lit[0][:16]}",
+                                f"verify_semantic_entailment:{edge.covering_lit[0]}_covers_{edge.covered_lit[0]}:delta={edge.shortfall_bound_delta:.3f}",
+                                "semantic_entailment_proposal",
+                                round(spread_gap * 10.0, 6),
+                                1.0,
+                            )
+                        )
+
+        ranked_voi = rank_information_actions_by_sequence_voi(
+            voi_inputs,
+            initial_wealth_usd=w0,
+            best_executable_rate_usd_per_hour=best_exec_rate_usd_hr,
+        )
+        voi_by_dec_id = {item.decision_id: item for item in ranked_voi}
+        updated_decisions: list[BothSidesDecision] = []
+        for d in decisions:
+            v_item = voi_by_dec_id.get(d.decision_id)
+            if v_item is not None and v_item.funded_voi_nats > 0.0:
+                # Pillar 6 `funded_voi_mi_upper_bound`: `0 <= VoI_C(Z) <= I(S; Z) <= H(Z)`
+                mi_bound = round(max(d.funded_voi_mi_nats, v_item.funded_voi_nats, math.log(2.0)), 8)
+                updated_decisions.append(
+                    replace(d, funded_voi_nats=v_item.funded_voi_nats, funded_voi_mi_nats=mi_bound)
+                )
+            else:
+                updated_decisions.append(d)
+        decisions = updated_decisions
 
         act_counts: dict[str, int] = {}
         cat_counts: dict[str, int] = {}
@@ -1517,4 +1874,9 @@ class UniversalBothSidesController:
             atms_cache_misses=self.atms_cache.misses,
             atms_cache_invalidations=self.atms_cache.invalidations,
             encoder_certificate_updates=self.world_model.encoder.updates_applied,
+            sequence_allocation=seq_alloc,
+            endogenous_capital_rate=endogenous_rate,
+            ranked_information_actions=ranked_voi,
+            entailment_edges_count=discovery.entailment_edges_count,
+            cardinality_bounds_count=discovery.cardinality_bounds_count,
         )

@@ -1152,14 +1152,29 @@ def test_opra_fixing_horizon_and_separate_pq_law_calibration_plus_executor_conti
         for d in sum_q.decisions
     )
 
-    # 3) Wired executor continuation-bounds consumer narrows `[0, 0.48]` from real `/v1/rfqs/trades` prints!
+    # 3) Wired executor continuation-bounds consumer refuses single-print point collapse
+    #    and narrows `[0, 0.48]` with honest finite-sample Empirical-Bernstein/Hoeffding width
+    #    strictly once >= 3 prints accumulate!
     rfq_res = _make_rfq("rfq-res-print", "crossd-AnBD-p", [("leg-A", "SIDE_BUY"), ("leg-B", "SIDE_SELL"), ("leg-D", "SIDE_BUY")], qty="10")
-    trades = (
-        PublicRFQTradePrint("t1", "crossd-AnBD-p", Fraction("0.04"), Fraction(5), "buy", 9000),
-        PublicRFQTradePrint("t2", "crossd-AnBD-p", Fraction("0.06"), Fraction(5), "buy", 9500),
+    single_trade = (PublicRFQTradePrint("t0", "crossd-AnBD-p", Fraction("0.05"), Fraction(5), "buy", 8000),)
+    assert "rfq-res-print" not in estimate_residual_continuation_bounds(
+        snapshot_rfqs=(rfq_res,), snapshot_rfq_trades=single_trade
+    )
+    # Accumulate 30 independent prints clustered around $0.05 -> honest positive-width CI strictly below Fréchet $0.48!
+    trades = tuple(
+        PublicRFQTradePrint(
+            f"t{i}",
+            "crossd-AnBD-p",
+            Fraction("0.04") if i % 2 == 0 else Fraction("0.06"),
+            Fraction(5),
+            "buy",
+            9000 + i * 1000,
+        )
+        for i in range(30)
     )
     bnds = estimate_residual_continuation_bounds(snapshot_rfqs=(rfq_res,), snapshot_rfq_trades=trades)
-    assert bnds["rfq-res-print"] == (0.04, 0.06)
+    lo_b, hi_b = bnds["rfq-res-print"]
+    assert 0.0 <= lo_b < hi_b < 0.35  # Strictly positive finite-sample width AND meaningfully below $0.48 Fréchet!
     lA = InventoryLot(VenueKind.PMUS, "leg-A", Fraction(10), Fraction("0.40"), lot_id="lA", acquired_at_ms=100)
     sAB = InventoryLot(VenueKind.PMUS, "crossd-AB", Fraction(-10), Fraction("0.45"), is_combo=True,
                        combo_legs=(("leg-A", "SIDE_BUY"), ("leg-B", "SIDE_BUY")), lot_id="sAB", acquired_at_ms=200)
@@ -1168,6 +1183,7 @@ def test_opra_fixing_horizon_and_separate_pq_law_calibration_plus_executor_conti
     )
     assert p_narrow is not None and p_narrow.policy is not None and p_narrow.maker_ask_price is not None
     assert p_narrow.policy.executable_ready is True
-    assert 0.06 <= p_narrow.maker_ask_price <= 0.07  # Sharpened cleanly from $0.49 -> ~$0.062!
+    assert p_narrow.maker_ask_price > hi_b  # Strictly dominates every V in [lo_b, hi_b]
+    assert p_narrow.maker_ask_price < 0.40  # Sharpened cleanly below Fréchet $0.49!
 
 

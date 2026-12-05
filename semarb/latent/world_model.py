@@ -30,6 +30,11 @@ import numpy as np
 
 from semarb.dynamic.dated_filtration import VenueKind
 from semarb.growth.s1_seam import ProvenanceTag
+from semarb.growth.sequence_financing import (
+    CardinalityBound,
+    EntailmentCoverGraph,
+    EntailmentEdge,
+)
 from semarb.universe.models import (
     ExternalSignalRecord,
     OPRACrossAssetSnapshot,
@@ -394,6 +399,10 @@ class LatentDiscoveryReport:
     unexplored_event_pairs_count: int = 0
     unexplored_candidate_pairs_count: int = 0
     max_unexplored_cosine: float = 0.0
+    entailment_graph: EntailmentCoverGraph | None = None
+    entailment_edges_count: int = 0
+    cardinality_bounds_count: int = 0
+    proposed_entailment_edges_count: int = 0
 
 
 class UniversalLatentWorldModel:
@@ -821,8 +830,239 @@ class UniversalLatentWorldModel:
         links.sort(key=lambda x: (-int(x.is_novel_listing_match), -x.latent_cosine))
         return links[:max_links]
 
-    def analyze_snapshot(self, snapshot: UniversalSnapshot) -> LatentDiscoveryReport:
-        """Run full universal latent discovery + exact 3-axis ATMS cache invalidation."""
+    def build_universe_entailment_graph(
+        self,
+        snapshot: UniversalSnapshot,
+        *,
+        clashes: Sequence[CrossVenueClashCandidate] = (),
+        extra_licensed_edges: Sequence[EntailmentEdge] = (),
+        extra_cardinality_bounds: Sequence[CardinalityBound] = (),
+    ) -> EntailmentCoverGraph:
+        """Compile generalized governing-evidence entailment & cardinality graph across ALL markets in `snapshot`.
+
+        - Governing-evidence licensed edges (`licensed_by_governing_evidence=True`, `delta == 0`):
+          1. Same-event / same-fixing monotone `above` ladders (`K_1 < K_2` => `K_1` covers `K_2` + contrapositive).
+          2. Same-event / same-fixing monotone `below` ladders (`K_1 < K_2` => `K_2` covers `K_1` + contrapositive).
+          3. Same-event cumulative deadline ladders (`PMUS_TIME_LADDER`: `T_1 < T_2` => `T_2` covers `T_1`).
+          4. General governing-evidence linear cardinality bounds `∑_{m in E} y_m <= K_max` for ANY `K_max >= 1`
+             (single-winner `k = 1`, multi-winner Top-k, and open-world `max(admissible_k_bounds)` — ZERO `k == 1` collapse!).
+          5. Any caller/S1-supplied `extra_licensed_edges` & `extra_cardinality_bounds`.
+        - Latent semantic cross-venue proposals (`licensed_by_governing_evidence=False`):
+          High-similarity `clashes` are attached strictly to `proposed_unlicensed_edges` so fast semantic
+          retrieval proposes new relations across the universe without EVER certifying a floor until verified
+          (`unverified_semantic_proposal_cannot_certify_floor`).
+        """
+        graph = EntailmentCoverGraph()
+
+        for ev in snapshot.events:
+            exec_mkts = [m for m in ev.markets if m.executable]
+            if len(exec_mkts) < 2:
+                continue
+
+            # 1 & 2. Monotone numeric threshold ladders (`above` & `below`) grouped by (fixing horizon, subcategory)
+            above_groups: dict[tuple[int | None, str], list[UniversalMarket]] = {}
+            below_groups: dict[tuple[int | None, str], list[UniversalMarket]] = {}
+            for m in exec_mkts:
+                if m.numeric_threshold is None:
+                    continue
+                t_bucket = (int(m.close_time_ms) // 60_000) if m.close_time_ms is not None else None
+                gkey = (t_bucket, str(m.subcategory or ""))
+                if m.threshold_direction == "above":
+                    above_groups.setdefault(gkey, []).append(m)
+                elif m.threshold_direction == "below":
+                    below_groups.setdefault(gkey, []).append(m)
+
+            for mkts in above_groups.values():
+                if len(mkts) < 2:
+                    continue
+                by_k: dict[float, list[UniversalMarket]] = {}
+                for m in mkts:
+                    by_k.setdefault(float(m.numeric_threshold), []).append(m)  # type: ignore[arg-type]
+                ks = sorted(by_k.keys())
+                for k_val in ks:
+                    same_k = by_k[k_val]
+                    if len(same_k) > 1:
+                        anchor = same_k[0]
+                        for other in same_k[1:]:
+                            graph.add_edge(
+                                EntailmentEdge(
+                                    covering_lit=(anchor.market_id, "SIDE_BUY"),
+                                    covered_lit=(other.market_id, "SIDE_BUY"),
+                                    shortfall_bound_delta=0.0,
+                                    licensed_by_governing_evidence=True,
+                                    provenance=f"same_strike_above:{ev.event_id}:{k_val}",
+                                    relation_family="monotone_strike_above",
+                                )
+                            )
+                            graph.add_edge(
+                                EntailmentEdge(
+                                    covering_lit=(other.market_id, "SIDE_BUY"),
+                                    covered_lit=(anchor.market_id, "SIDE_BUY"),
+                                    shortfall_bound_delta=0.0,
+                                    licensed_by_governing_evidence=True,
+                                    provenance=f"same_strike_above:{ev.event_id}:{k_val}",
+                                    relation_family="monotone_strike_above",
+                                )
+                            )
+                for k_lo, k_hi in zip(ks, ks[1:]):
+                    # Above ladder: `S_T >= k_hi` implies `S_T >= k_lo`, so `k_lo` covers `k_hi`!
+                    m_lo = by_k[k_lo][0]
+                    m_hi = by_k[k_hi][0]
+                    graph.add_edge(
+                        EntailmentEdge(
+                            covering_lit=(m_lo.market_id, "SIDE_BUY"),
+                            covered_lit=(m_hi.market_id, "SIDE_BUY"),
+                            shortfall_bound_delta=0.0,
+                            licensed_by_governing_evidence=True,
+                            provenance=f"monotone_above:{ev.event_id}:{k_lo}<={k_hi}",
+                            relation_family="monotone_strike_above",
+                        )
+                    )
+
+            for mkts in below_groups.values():
+                if len(mkts) < 2:
+                    continue
+                by_k_b: dict[float, list[UniversalMarket]] = {}
+                for m in mkts:
+                    by_k_b.setdefault(float(m.numeric_threshold), []).append(m)  # type: ignore[arg-type]
+                ks_b = sorted(by_k_b.keys())
+                for k_val in ks_b:
+                    same_k = by_k_b[k_val]
+                    if len(same_k) > 1:
+                        anchor = same_k[0]
+                        for other in same_k[1:]:
+                            graph.add_edge(
+                                EntailmentEdge(
+                                    covering_lit=(anchor.market_id, "SIDE_BUY"),
+                                    covered_lit=(other.market_id, "SIDE_BUY"),
+                                    shortfall_bound_delta=0.0,
+                                    licensed_by_governing_evidence=True,
+                                    provenance=f"same_strike_below:{ev.event_id}:{k_val}",
+                                    relation_family="monotone_strike_below",
+                                )
+                            )
+                            graph.add_edge(
+                                EntailmentEdge(
+                                    covering_lit=(other.market_id, "SIDE_BUY"),
+                                    covered_lit=(anchor.market_id, "SIDE_BUY"),
+                                    shortfall_bound_delta=0.0,
+                                    licensed_by_governing_evidence=True,
+                                    provenance=f"same_strike_below:{ev.event_id}:{k_val}",
+                                    relation_family="monotone_strike_below",
+                                )
+                            )
+                for k_lo, k_hi in zip(ks_b, ks_b[1:]):
+                    # Below ladder: `S_T <= k_lo` implies `S_T <= k_hi`, so `k_hi` covers `k_lo`!
+                    m_lo = by_k_b[k_lo][0]
+                    m_hi = by_k_b[k_hi][0]
+                    graph.add_edge(
+                        EntailmentEdge(
+                            covering_lit=(m_hi.market_id, "SIDE_BUY"),
+                            covered_lit=(m_lo.market_id, "SIDE_BUY"),
+                            shortfall_bound_delta=0.0,
+                            licensed_by_governing_evidence=True,
+                            provenance=f"monotone_below:{ev.event_id}:{k_lo}<={k_hi}",
+                            relation_family="monotone_strike_below",
+                        )
+                    )
+
+            # 3. Monotone cumulative deadline ladders (`PMUS_TIME_LADDER`: "by Dec 31" covers "by Jun 30")
+            if ev.collateral_return_type == "PMUS_TIME_LADDER" or bool(ev.metadata.get("is_time_ladder")):
+                dated = [m for m in exec_mkts if m.close_time_ms is not None]
+                if len(dated) >= 2:
+                    by_t: dict[int, list[UniversalMarket]] = {}
+                    for m in dated:
+                        by_t.setdefault(int(m.close_time_ms), []).append(m)  # type: ignore[arg-type]
+                    ts = sorted(by_t.keys())
+                    for t_lo, t_hi in zip(ts, ts[1:]):
+                        m_early = by_t[t_lo][0]
+                        m_late = by_t[t_hi][0]
+                        graph.add_edge(
+                            EntailmentEdge(
+                                covering_lit=(m_late.market_id, "SIDE_BUY"),
+                                covered_lit=(m_early.market_id, "SIDE_BUY"),
+                                shortfall_bound_delta=0.0,
+                                licensed_by_governing_evidence=True,
+                                provenance=f"time_ladder:{ev.event_id}:{t_lo}<={t_hi}",
+                                relation_family="monotone_deadline",
+                            )
+                        )
+
+            # 4. General governing-evidence linear cardinality bounds `∑_{m in E} y_m <= K_max` (ALL k >= 1!)
+            #    Never collapses to binary `k == 1`, and never fabricates tie-freedom when ties are open!
+            k_max_bound: float | None = None
+            bound_prov = ""
+            adm_k = ev.metadata.get("admissible_k_bounds")
+            if isinstance(adm_k, (list, tuple)) and adm_k:
+                k_max_bound = float(max(adm_k))
+                bound_prov = f"admissible_k_bounds:{ev.event_id}"
+            elif ev.metadata.get("verified_payout_sum_bound") is not None:
+                k_max_bound = float(ev.metadata["verified_payout_sum_bound"])
+                bound_prov = f"verified_payout_sum_bound:{ev.event_id}"
+            elif ev.metadata.get("cardinality_k") is not None and (
+                ev.metadata.get("has_explicit_tie_clause") is False
+                or ev.metadata.get("tie_payout_split") is True
+            ):
+                k_max_bound = float(ev.metadata["cardinality_k"])
+                bound_prov = f"cardinality_k:{ev.event_id}"
+            elif ev.mutually_exclusive and ev.venue == VenueKind.KALSHI:
+                # Kalshi MECNET enforces mutually exclusive payout sum <= 1 (including fractional tie splits)
+                k_max_bound = 1.0
+                bound_prov = f"kalshi_mecnet:{ev.event_id}"
+
+            if k_max_bound is not None and 0.0 < k_max_bound < len(exec_mkts):
+                graph.add_cardinality_bound(
+                    CardinalityBound(
+                        event_id=ev.event_id,
+                        venue=ev.venue,
+                        market_ids=tuple(m.market_id for m in exec_mkts),
+                        max_payout_sum_k=k_max_bound,
+                        licensed_by_governing_evidence=True,
+                        provenance=bound_prov,
+                    )
+                )
+
+        # 5. Caller/S1-verified governing-evidence edges & cardinality bounds
+        for e in extra_licensed_edges:
+            graph.add_edge(e)
+        for cb in extra_cardinality_bounds:
+            graph.add_cardinality_bound(cb)
+
+        # 6. Latent semantic cross-venue proposals (`licensed_by_governing_evidence=False` -> research VoI only!)
+        for clash in clashes:
+            if clash.latent_cosine < 0.45:
+                continue
+            graph.add_edge(
+                EntailmentEdge(
+                    covering_lit=(clash.pmus_market.market_id, "SIDE_BUY"),
+                    covered_lit=(clash.kalshi_market.market_id, "SIDE_BUY"),
+                    shortfall_bound_delta=float(clash.graded_clash_divergence),
+                    licensed_by_governing_evidence=False,
+                    provenance=f"latent_clash:{clash.candidate_id}:cos={clash.latent_cosine:.3f}",
+                    relation_family="latent_cross_venue_proposal",
+                )
+            )
+            graph.add_edge(
+                EntailmentEdge(
+                    covering_lit=(clash.kalshi_market.market_id, "SIDE_BUY"),
+                    covered_lit=(clash.pmus_market.market_id, "SIDE_BUY"),
+                    shortfall_bound_delta=float(clash.graded_clash_divergence),
+                    licensed_by_governing_evidence=False,
+                    provenance=f"latent_clash:{clash.candidate_id}:cos={clash.latent_cosine:.3f}",
+                    relation_family="latent_cross_venue_proposal",
+                )
+            )
+
+        return graph
+
+    def analyze_snapshot(
+        self,
+        snapshot: UniversalSnapshot,
+        *,
+        extra_licensed_edges: Sequence[EntailmentEdge] = (),
+        extra_cardinality_bounds: Sequence[CardinalityBound] = (),
+    ) -> LatentDiscoveryReport:
+        """Run full universal latent discovery, generalized entailment graph compilation & 3-axis ATMS invalidation."""
         inv_cnt = self.atms_cache.invalidate_deltas(
             invalidated_rule_deps=snapshot.invalidated_rule_deps,
             invalidated_obs_deps=snapshot.invalidated_obs_deps,
@@ -831,6 +1071,12 @@ class UniversalLatentWorldModel:
         clashes = tuple(self.discover_cross_venue_clashes(snapshot))
         opra_links = tuple(self.discover_opra_links(snapshot))
         ext_links = tuple(self.discover_external_signal_links(snapshot))
+        ent_graph = self.build_universe_entailment_graph(
+            snapshot,
+            clashes=clashes,
+            extra_licensed_edges=extra_licensed_edges,
+            extra_cardinality_bounds=extra_cardinality_bounds,
+        )
         novel_hits = (
             sum(1 for c in clashes if c.is_novel_involved)
             + sum(1 for e in ext_links if e.is_novel_listing_match)
@@ -845,4 +1091,8 @@ class UniversalLatentWorldModel:
             unexplored_event_pairs_count=self.last_unexplored_event_pairs_count,
             unexplored_candidate_pairs_count=self.last_unexplored_candidate_pairs_count,
             max_unexplored_cosine=round(self.last_max_unexplored_cosine, 4),
+            entailment_graph=ent_graph,
+            entailment_edges_count=len(ent_graph.licensed_edges),
+            cardinality_bounds_count=len(ent_graph.cardinality_bounds),
+            proposed_entailment_edges_count=len(ent_graph.proposed_unlicensed_edges),
         )
