@@ -49,7 +49,15 @@ Three proved results say what the finest cut buys ([`CanonicalRealization.lean`]
 
 Two consequences are checked against every choice in this document. The next instance takes the fewest rows, because independent mechanisms are how the domain itself makes new things. And every seam where one party's statement and another's can come apart is a part of its own, so each gap is a row the desk can price. The field's names break ties: where a practitioner's word names one mechanism, the schema uses it, and where it names a bundle (an exchange as a kind of company, margin as one number, a catalog's event), the schema cuts by mechanism and the word names the bundle.
 
-Open: that the finest such cut is unique. The Lean proves what an orthogonal cut gives; uniqueness of the finest one awaits a statement and a proof.
+**The rule selects one cut** ([`Ontology.lean`](../lean/SemArb/Ontology.lean)). Attribute each move of the world to the mechanism that makes it. Then, for every world-system:
+
+- The part a mechanism moves exists and is the finest reading that mechanism alone can change: every such reading is computed from it, in exactly one way (`ownPart_finest`). Any other reading with that property identifies exactly the same worlds (`finest_part_unique`).
+- A cut that determines the world with one writer per reading exists only when the mechanisms are independent (`independent_of_faithful_cut`). A move then changes its own mechanism's part and that part alone (`move_changes_exactly_own_part`).
+- A coarser cut is worse: merging the parts of two active mechanisms gives a reading with two writers (`merged_parts_have_two_writers`). One fact with two writers admits zero such cuts (`two_writers_of_one_fact_not_independent`).
+
+For a world of this schema held as a tape, with one log per term exercised and per quantity moved, the logs are that cut: each is moved by its own mechanism alone, together they determine the world, and every reading one mechanism alone moves is computed from its log (`schema_cut_is_best`).
+
+Given to these theorems: the attribution. Which term each occurrence exercises is a relation of the world (invariant 2), established by sources and held in the register. Open: for a world-system stated with zero attribution, whether a finest independent attribution is unique. The schema rests on the recorded attribution alone.
 
 ## 3. The generating query
 
@@ -263,13 +271,28 @@ The register is the evidence relation as data: one row per hypothesis of each ex
 
 | Layer | Realization |
 |---|---|
-| Lean | The schema's source. One structure in `lean/SemArb/Ontology.lean` declares the types and relations, and a world is a term of it, with the invariants as its properties. Each pillar gets a binding that instantiates its type variables from a world: $\Omega$ from the paths of a scope, $V$ from pools at instants, $S$ and $A$ from pool states and actions. |
+| Lean | The schema's source. [`Ontology.lean`](../lean/SemArb/Ontology.lean) declares the primitive types and relations as one structure (a world at an instant is a term of it), the defined types, the derived role names, and what happens, and proves the selection theorem of section 2. Each pillar gets a binding that instantiates its type variables from a world: $\Omega$ from the paths of a scope, $V$ from pools at instants, $S$ and $A$ from pool states and actions. The invariants of section 10 enter with the bindings. |
 | Export | The exporter that feeds [`test_lean_sync.py`](../tests/test_lean_sync.py) emits the declared schema as a fixture. |
 | Python | One package, `semarb/ontology`, holds one immutable record type per type, checked against the fixture. Storage, codecs, the exact core, and `semarb/latent` share it. |
 | Storage | The tape of records, the statements folded from it, and one ledger of postings. |
 | Codecs | One per channel, turning wire bytes into records and statements. A codec carries zero semantics: fees, pool rules, and protocol behavior are terms it loads. |
 | Reader | Its questions are propositions of the schema, and its answers are constraints and laws with a read trace. |
 | Prose | The names in this document. |
+
+**Proved for each decision.** Each alternative the specification turned down answers some world wrongly or carries a state that is zero worlds. Each theorem takes its mechanism as given (that a keeper checks an order before the fill, that a determiner may depart from a report), and the register's sources establish those.
+
+| Statement | Declaration |
+|---|---|
+| One kind per party answers some world wrongly, and the schema holds one party under two terms | `one_kind_per_party_unfaithful`, `one_party_can_hold_two_terms` |
+| A closed enumeration gives one state to two worlds that differ in the next instance | `closed_enumeration_merges_the_next_instance` |
+| A role name stored beside its source has states that are zero worlds; derived, it is one fact | `stored_operator_has_states_that_are_no_world`, `operator_is_issuer` |
+| A report and a determination held as one value answer some world wrongly | `one_observable_unfaithful` |
+| Positions keyed by claim state the collateral wrongly | `claim_keyed_positions_cannot_state_collateral` |
+| Whether a determiner has discretion is a fact about the party | `discretion_is_not_a_function_of_the_report` |
+| One free-balance number admits an order the keeper refuses, and zero rules on the state after a fill reproduce admission | `scalar_rule_admits_what_the_keeper_rejects`, `no_rule_on_the_state_after_reproduces_admission` |
+| $\Gamma$ and $K$ are two parts, and each is free of the other | `admitted_worlds_are_not_a_function_of_the_law`, `law_is_not_a_function_of_the_admitted_worlds` |
+
+All of them rest on the standard axioms alone, with zero `sorryAx` (audited 2026-12-06).
 
 **Bindings.** The pillars the market-structure replacement reads are bound first: `CollateralNetwork`, `FundedGrowth`, `CapacityComboVoI`, and `PublicationSeam`. Each remaining module is an open row of the register, and its link to the schema is a comment up to the day its binding lands.
 
