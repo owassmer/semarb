@@ -39,10 +39,8 @@ import json
 import math
 from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
 
-from semarb.compiler.compile import RulebookCompiler
-from semarb.compiler.ir import AtomPred, ClauseExpr, ContractProgram, FactVar, RuleSection
 from semarb.core.clash_duality import ClashMarket, Instrument, OrderBookLadder
-from semarb.core.epistemic import B3, Number, PayoffInterval, Settlement, VenueDisputeMap, as_fraction
+from semarb.core.epistemic import Number, PayoffInterval, as_fraction
 from semarb.core.factor_graph import SemanticFactorGraph
 from semarb.dynamic.dated_filtration import VenueKind
 from semarb.growth.async_execution import (
@@ -475,25 +473,6 @@ def find_market_consistent_prior(
     return tuple(float(v / s) for v in q), True
 
 
-def _compile_native_cash_column(
-    column_id: str, venue: VenueKind, coordinate: FactVar, predicate: AtomPred, margin_structure: str,
-    *, metadata: Mapping[str, Any] | None = None,
-) -> SeamContract:
-    """Realize the native predicate over the common settlement partition."""
-    section = RuleSection("settlement", venue.value, column_id, ClauseExpr.binary_rule(predicate))
-    program = ContractProgram(
-        column_id, venue.value, section.section_id, (section,), (coordinate,),
-        VenueDisputeMap(B3.disp), Settlement.binary(0, 1),
-    )
-    column = RulebookCompiler.compile_contract(program).payoffs
-    return SeamContract(
-        contract_id=column_id, venue=venue, executable=venue is not VenueKind.PM_INTL_SIGNAL,
-        margin_structure=margin_structure, payoff_by_world=tuple(payoff.lo for payoff in column),
-        payoff_hi_by_world=tuple(payoff.hi for payoff in column) if any(payoff.width for payoff in column) else None,
-        metadata=metadata or {},
-    )
-
-
 def build_mutually_exclusive_packet(
     *,
     packet_id: str,
@@ -524,10 +503,14 @@ def build_mutually_exclusive_packet(
         worlds.append(WorldAtom(world_id="other_unlisted", description="Unlisted/field outcome"))
     n_w = len(worlds)
 
-    coordinate = FactVar.enum("outcome", tuple(world.world_id for world in worlds))
-    contracts = tuple(_compile_native_cash_column(
-        cid, venue, coordinate, AtomPred.in_set(coordinate.name, (f"win:{cid}",)), "mutually_exclusive",
-    ) for cid in contract_ids)
+    contracts = tuple(
+        SeamContract(
+            contract_id=cid, venue=venue, executable=venue is not VenueKind.PM_INTL_SIGNAL,
+            margin_structure="mutually_exclusive",
+            payoff_by_world=tuple(Fraction(int(w == i)) for w in range(n_w)),
+        )
+        for i, cid in enumerate(contract_ids)
+    )
 
     p_s1: tuple[float, ...] | None = None
     extra_laws = [tuple(float(x) for x in law) for law in explicit_laws]
@@ -598,11 +581,15 @@ def build_directional_ladder_packet(
     worlds.append(WorldAtom(world_id=f"above:{float(unique_ks[-1])}"))
     n_w = len(worlds)
 
-    coordinate = FactVar.numeric_buckets("fixing", (unique_ks[0] - 1, *unique_ks))
-    contracts = tuple(_compile_native_cash_column(
-        cid, venue, coordinate, AtomPred.ge(coordinate.name, strike), "directional_ladder",
-        metadata={"strike": str(strike)},
-    ) for cid, strike, _ in items)
+    contracts = tuple(
+        SeamContract(
+            contract_id=cid, venue=venue, executable=venue is not VenueKind.PM_INTL_SIGNAL,
+            margin_structure="directional_ladder",
+            payoff_by_world=tuple(Fraction(int(w > k_to_rank[strike])) for w in range(n_w)),
+            metadata={"strike": str(strike)},
+        )
+        for cid, strike, _ in items
+    )
 
     p_s1: tuple[float, ...] | None = None
     extra_laws = [tuple(float(x) for x in law) for law in explicit_laws]
