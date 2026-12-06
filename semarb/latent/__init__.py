@@ -16,7 +16,6 @@ from .cardinality_clash import (
     solve_hypersimplex_ftap,
 )
 from .controller import (
-    ActionLegSpec,
     BothSidesDecision,
     ControllerCycleSummary,
     DecisionActionKind,
@@ -46,7 +45,7 @@ from .world_model import (
     CachedCertificateEntry,
     CrossAssetOPRALink,
     CrossVenueClashCandidate,
-    ExternalSignalLink,
+    ExternalScopeProposal,
     LatentDiscoveryReport,
     LatentEntityEncoder,
     UniversalLatentWorldModel,
@@ -54,7 +53,6 @@ from .world_model import (
 
 __all__ = [
     "ATMSDecisionCache",
-    "ActionLegSpec",
     "BothSidesDecision",
     "BracketInstance",
     "BracketProposalResult",
@@ -64,7 +62,7 @@ __all__ = [
     "CrossAssetOPRALink",
     "CrossVenueClashCandidate",
     "DecisionActionKind",
-    "ExternalSignalLink",
+    "ExternalScopeProposal",
     "HypersimplexFTAPResult",
     "LatentDiscoveryReport",
     "LatentEntityEncoder",

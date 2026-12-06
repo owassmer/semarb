@@ -35,12 +35,14 @@ Core guarantees enforced by construction:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from collections import defaultdict
+from copy import deepcopy
+from dataclasses import asdict, dataclass, field, replace
 from fractions import Fraction
 import json
 import math
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Protocol, Sequence, runtime_checkable
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Protocol, Sequence, runtime_checkable
 
 from semarb.core.epistemic import as_fraction
 from semarb.dynamic.dated_filtration import VenueKind
@@ -53,6 +55,7 @@ from semarb.growth.s1_seam import (
     WorldAtom,
 )
 from semarb.universe.models import (
+    ExternalSignalRecord,
     RulebookDocument,
     UniversalEvent,
     UniversalMarket,
@@ -60,6 +63,9 @@ from semarb.universe.models import (
     sha256_canonical,
 )
 from semarb.universe.settlement_bindings import SettlementBound, listing_fingerprint
+
+if TYPE_CHECKING:
+    from semarb.latent.world_model import ExternalScopeProposal
 
 VALID_PUBLIC_STRATA: frozenset[str] = frozenset({"record_obs", "corpus_decl", "def_eq", "norm_conseq"})
 FORBIDDEN_PUBLISH_STRATUM: str = "query_hyp"
@@ -91,8 +97,20 @@ def _to_exact_fraction(val: Any) -> Fraction:
     return as_fraction(val)
 
 
+def _decode_state_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        if "__fraction__" in value:
+            return _to_exact_fraction(value)
+        if "__tuple__" in value:
+            return tuple(_decode_state_value(item) for item in value["__tuple__"])
+    if isinstance(value, (list, tuple)):
+        return tuple(_decode_state_value(item) for item in value)
+    return value
+
+
 def _canonical_state_key(state: Any) -> tuple[tuple[str, Any], ...]:
     """Normalize an `s1-lab` State (sorted `(coord, val)` tuple or JSON list/dict) into a canonical key."""
+    state = _decode_state_value(state)
     if isinstance(state, Mapping):
         items = state.items()
     elif isinstance(state, (list, tuple)):
@@ -104,17 +122,7 @@ def _canonical_state_key(state: Any) -> tuple[tuple[str, Any], ...]:
                 raise ValueError(f"Invalid s1-lab State coordinate pair: {entry!r}")
     else:
         raise ValueError(f"Unsupported s1-lab State representation: {type(state).__name__}")
-    normed: list[tuple[str, Any]] = []
-    for k, v in items:
-        if isinstance(v, dict) and "__fraction__" in v:
-            num, den = v["__fraction__"]
-            v = Fraction(int(num), int(den))
-        elif isinstance(v, dict) and "__tuple__" in v:
-            v = tuple(v["__tuple__"])
-        elif isinstance(v, list):
-            v = tuple(v)
-        normed.append((str(k), v))
-    return tuple(sorted(normed, key=lambda kv: kv[0]))
+    return tuple(sorted(((str(k), _decode_state_value(v)) for k, v in items), key=lambda kv: kv[0]))
 
 
 def canonical_reply_digest(reply: Any) -> str:
@@ -197,7 +205,7 @@ class S1ReadTrace:
 
     def validate(
         self,
-        reader: Callable[[str, tuple[Any, ...]], str],
+        reader: Callable[[str, tuple[Any, ...]], str | None],
     ) -> tuple[bool, tuple[S1ReadTraceEntry, ...]]:
         """Replay EVERY recorded accessor read (including empty governance reads `('gov', (domain,))`).
 
@@ -205,8 +213,8 @@ class S1ReadTrace:
         """
         changed: list[S1ReadTraceEntry] = []
         for entry in self.entries:
-            cur_dig = str(reader(entry.accessor_kind, entry.accessor_key))
-            if cur_dig != entry.reply_digest:
+            cur_dig = reader(entry.accessor_kind, entry.accessor_key)
+            if cur_dig is None or cur_dig != entry.reply_digest:
                 changed.append(entry)
         return (len(changed) == 0), tuple(changed)
 
@@ -474,7 +482,7 @@ class S1SettlementCertificate:
         current_rules: Mapping[str, str],
         *,
         governance_digests: Mapping[str, str] | None = None,
-        trace_reader: Callable[[str, tuple[Any, ...]], str] | None = None,
+        trace_reader: Callable[[str, tuple[Any, ...]], str | None] | None = None,
     ) -> tuple[bool, str]:
         """Exact realization of Lean Theorem S1.1 (`s1_derivation_stratum_and_trace_sound`).
 
@@ -501,21 +509,10 @@ class S1SettlementCertificate:
                 return False, f"rule_hash_changed:{uri}"
 
         if self.read_trace.entries:
-            def _default_reader(kind: str, key: tuple[Any, ...]) -> str:
-                if kind == "gov":
-                    dom = str(key[0]) if key else ""
-                    if governance_digests is not None and dom in governance_digests:
-                        return str(governance_digests[dom])
-                    return EMPTY_GOVERNANCE_REPLY_DIGEST
-                if kind == "block":
-                    uri_or_doc = str(key[0]) if key else ""
-                    if uri_or_doc in current_rules:
-                        return str(current_rules[uri_or_doc])
-                    # Fall back to exact block SHA stored in key[1] when doc_id matches rule_hashes
-                    if len(key) >= 2 and str(key[1]) in set(current_rules.values()):
-                        return canonical_reply_digest(list(key))
-                    return f"missing_block:{uri_or_doc}"
-                return canonical_reply_digest(None)
+            def _default_reader(kind: str, key: tuple[Any, ...]) -> str | None:
+                if kind == "gov" and key and governance_digests is not None:
+                    return governance_digests.get(str(key[0]))
+                return None
 
             rdr = trace_reader or _default_reader
             ok_tr, changed = self.read_trace.validate(rdr)
@@ -617,20 +614,13 @@ def credal_state_to_s1_belief_packet(
       - Charnes–Cooper `evidence_likelihood` reweighting on explicit laws (exact rational normalization),
       - Every `ReadTrace` + `source_blocks` dependency in `ProvenanceTag`.
     """
-    if isinstance(credal_state, Mapping):
-        raw_supp = credal_state.get("support") or ()
-        raw_laws = credal_state.get("laws") or ()
-        raw_labels = credal_state.get("model_labels") or ()
-        raw_mc = credal_state.get("marginal_constraints") or ()
-        raw_lik = credal_state.get("evidence_likelihood") or ()
-        base_key = str(credal_state.get("base_key") or "")
-    else:
-        raw_supp = getattr(credal_state, "support", ())
-        raw_laws = getattr(credal_state, "laws", ())
-        raw_labels = getattr(credal_state, "model_labels", ())
-        raw_mc = getattr(credal_state, "marginal_constraints", ())
-        raw_lik = getattr(credal_state, "evidence_likelihood", ())
-        base_key = str(getattr(credal_state, "base_key", "") or "")
+    state = deepcopy(dict(credal_state) if isinstance(credal_state, Mapping) else credal_state.to_dict())
+    raw_supp = state["support"]
+    raw_laws = state.get("laws") or ()
+    raw_labels = state.get("model_labels") or ()
+    raw_mc = state.get("marginal_constraints") or ()
+    raw_lik = state.get("evidence_likelihood") or ()
+    base_key = str(state.get("base_key") or "")
 
     states = sorted({_canonical_state_key(s) for s in raw_supp}, key=repr)
     if not states:
@@ -654,7 +644,7 @@ def credal_state_to_s1_belief_packet(
         lik_map[st_k] = _to_exact_fraction(pair[1])
 
     # Extract explicit laws (applying exact Bayesian likelihood conditioning if `evidence_likelihood` is present)
-    explicit_laws: list[tuple[float, ...]] = []
+    explicit_laws: list[tuple[Fraction, ...]] = []
     for raw_law in raw_laws:
         if isinstance(raw_law, Mapping) and "probs" in raw_law:
             items = raw_law["probs"].items()
@@ -668,40 +658,35 @@ def credal_state_to_s1_belief_packet(
         for raw_s, raw_p in items:
             st_k = _canonical_state_key(raw_s)
             idx = state_to_idx.get(st_k)
-            if idx is None:
-                continue
             p_val = _to_exact_fraction(raw_p)
+            if idx is None:
+                if p_val:
+                    raise ValueError("A public law assigns mass outside the published support")
+                continue
             if lik_map:
                 p_val *= lik_map.get(st_k, Fraction(0))
             vec_f[idx] += p_val
         z_tot = sum(vec_f, Fraction(0))
         if z_tot <= 0:
             continue
-        explicit_laws.append(tuple(float(v / z_tot) for v in vec_f))
+        explicit_laws.append(tuple(v / z_tot for v in vec_f))
 
     # Extract H-rep marginal constraints (`E_q[1_{coord=val}] == p` -> two exact `LinearLawConstraint` half-spaces)
     lin_cons: list[LinearLawConstraint] = []
     for coord, dist_pairs in raw_mc:
         coord_s = str(coord)
         for val_raw, p_raw in dist_pairs:
-            val_dec = _to_exact_fraction(val_raw) if isinstance(val_raw, dict) and "__fraction__" in val_raw else val_raw
-            p_flt = float(_to_exact_fraction(p_raw))
+            val_dec = _decode_state_value(val_raw)
+            probability = _to_exact_fraction(p_raw)
             indicator = tuple(
-                1.0 if dict(st).get(coord_s) == val_dec else 0.0
+                1 if dict(st).get(coord_s) == val_dec else 0
                 for st in states
             )
             neg_ind = tuple(-x for x in indicator)
-            lin_cons.append(LinearLawConstraint(row=indicator, rhs=p_flt, label=f"s1_mc_hi:{coord_s}={val_dec}"))
-            lin_cons.append(LinearLawConstraint(row=neg_ind, rhs=-p_flt, label=f"s1_mc_lo:{coord_s}={val_dec}"))
+            lin_cons.append(LinearLawConstraint(row=indicator, rhs=probability, label=f"s1_mc_hi:{coord_s}={val_dec}"))
+            lin_cons.append(LinearLawConstraint(row=neg_ind, rhs=-probability, label=f"s1_mc_lo:{coord_s}={val_dec}"))
 
-    # Reference distribution `p_s1`: exact uniform centroid of explicit laws (or uniform over support for pure polytope)
-    if explicit_laws:
-        p_s1 = tuple(
-            sum(law[i] for law in explicit_laws) / float(len(explicit_laws))
-            for i in range(n_w)
-        )
-    else:
-        p_s1 = tuple(1.0 / float(n_w) for _ in range(n_w))
+    p_s1 = explicit_laws[0] if len(explicit_laws) == 1 else None
 
     law_ids = tuple(str(x) for x in raw_labels)
     if law_ids and len(law_ids) != len(explicit_laws):
@@ -719,7 +704,7 @@ def credal_state_to_s1_belief_packet(
         explicit_law_ids=law_ids,
         linear_constraints=tuple(lin_cons),
         is_non_convex_family=(len(explicit_laws) > 1),
-        include_p_s1=(len(explicit_laws) == 0 and len(lin_cons) == 0),
+        include_p_s1=p_s1 is not None,
     )
     prov_meta = {"source": "s1_lab_credal_state", "base_key": base_key}
     if extra_provenance:
@@ -735,6 +720,7 @@ def credal_state_to_s1_belief_packet(
         timestamp_ms=int(timestamp_ms),
         provenance_tag=prov_tag,
         provenance=prov_meta,
+        credal_state=state,
     )
 
 
@@ -846,14 +832,207 @@ class S1SettlementScopeQuery:
     decision_id: str = ""
 
 
+@dataclass(frozen=True, slots=True)
+class S1JointScopePublication:
+    """Public workspace judgment over joint cash completions and exact evidence versions."""
+
+    packet: S1BeliefPacket
+    listing_versions: Mapping[tuple[VenueKind, str], str]
+    source_versions: frozenset[str]
+    read_trace: S1ReadTrace
+    stratum: str
+    inputs_as_of_ms: int
+    available_at_ms: int
+
+    @property
+    def commitment(self) -> str:
+        """Exact public coordinate commitment to the scope and ordered joint cash rows."""
+        return sha256_canonical({
+            "packet": self.packet.packet_id, "stratum": self.stratum, "inputs_as_of_ms": self.inputs_as_of_ms,
+            "available_at_ms": self.available_at_ms,
+            "listings": sorted((venue.value, mid, version) for (venue, mid), version in self.listing_versions.items()),
+            "sources": sorted(self.source_versions), "trace": self.read_trace.to_dict(),
+            "worlds": [(world.world_id, world.metadata) for world in self.packet.worlds],
+            "contracts": sorted((c.venue.value, c.contract_id, c.executable, c.margin_structure,
+                                 c.payoff_by_world, c.payoff_hi_by_world or c.payoff_by_world)
+                                for c in self.packet.contracts),
+            "physical_reference": self.packet.p_s1,
+            "ambiguity": asdict(self.packet.ambiguity),
+            "credal_state": self.packet.credal_state,
+        })
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> S1JointScopePublication:
+        """Read the guarded cash coordinates of an upstream s1-lab CredalState."""
+        credal = data["credal_state"]
+        states = sorted({_canonical_state_key(state) for state in credal["support"]}, key=repr)
+        contracts, versions = [], {}
+        for listing in data["listings"]:
+            key = VenueKind(listing["venue"]), str(listing["market_id"])
+            if key in versions:
+                raise ValueError(f"Repeated listing in joint publication: {key}")
+            lower = listing["cash_coordinate"]
+            upper = listing.get("cash_upper_coordinate", lower)
+            values = tuple(_to_exact_fraction(dict(state)[lower]) for state in states)
+            highs = tuple(_to_exact_fraction(dict(state)[upper]) for state in states) if upper != lower else None
+            contracts.append(SeamContract(key[1], key[0], values, payoff_hi_by_world=highs))
+            versions[key] = str(listing["listing_version"])
+        trace = S1ReadTrace.from_any(data["read_trace"])
+        as_of_ms = int(data["inputs_as_of_ms"])
+        packet = credal_state_to_s1_belief_packet(
+            packet_id=str(data["scope_id"]), credal_state=credal, contracts=contracts,
+            timestamp_ms=as_of_ms, read_trace=trace,
+        )
+        return cls(packet, versions, frozenset(data["source_versions"]), trace, str(data["stratum"]),
+                   as_of_ms, int(data["available_at_ms"]))
+
+
+class S1PublicationStore:
+    """Read the current file of versioned scope publications from the S1 publisher."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._contents: bytes | None = None
+        self._publications: tuple[S1JointScopePublication, ...] = ()
+        self.error: str | None = None
+
+    def available(self, as_of_ms: int) -> tuple[S1JointScopePublication, ...]:
+        # The publisher replaces the file atomically. Parse each installed version once.
+        try:
+            contents = self.path.read_bytes()
+        except FileNotFoundError:
+            self._contents, self._publications = None, ()
+            self.error = None
+            return ()
+        except OSError as exc:
+            self._contents, self._publications = None, ()
+            self.error = str(exc)
+            return ()
+        if contents != self._contents:
+            self._contents = contents
+            try:
+                versions = {}
+                for record in json.loads(contents)["joint_scopes"]:
+                    publication = S1JointScopePublication.from_dict(record)
+                    identity = publication.packet.packet_id, publication.available_at_ms
+                    if not 0 <= publication.inputs_as_of_ms <= publication.available_at_ms:
+                        raise ValueError(f"Invalid knowledge and publication clocks for {identity}")
+                    if identity in versions and versions[identity].commitment != publication.commitment:
+                        raise ValueError(f"Conflicting publications for {identity}")
+                    versions[identity] = publication
+                self._publications = tuple(versions[k] for k in sorted(versions))
+            except (ValueError, TypeError, KeyError, ArithmeticError) as exc:
+                self.error = str(exc)
+                self._publications = ()
+            else:
+                self.error = None
+        scopes = {}
+        for publication in self._publications:
+            if publication.available_at_ms <= as_of_ms:
+                scopes[publication.packet.packet_id] = publication
+        return tuple(scopes.values())
+
+
+class S1SnapshotReads:
+    """Resolve listing, governance and source reads against an independent capture."""
+
+    def __init__(self, snapshot: UniversalSnapshot, keys: set[tuple[VenueKind, str]]) -> None:
+        self.snapshot = snapshot
+        self.listings = snapshot.listing_versions(keys)
+        self.sources = {source.obs_dep_key: source for source in snapshot.visible_external_signals}
+        self._by_identity: dict[tuple[str, str], list[ExternalSignalRecord]] = defaultdict(list)
+        self._revisions: dict[tuple[str, str], set[str]] = defaultdict(set)
+        for source in self.sources.values():
+            self._by_identity[source.source_family, source.signal_id].append(source)
+            for predecessor in source.revises:
+                self._revisions[source.source_family, predecessor].add(source.signal_id)
+
+    def source_heads(self, family: str, identity: str) -> tuple[str, ...]:
+        heads, visited, pending = [], set(), [identity]
+        while pending:
+            current = pending.pop()
+            if current in visited:
+                continue
+            visited.add(current)
+            revisions = self._revisions.get((family, current))
+            if revisions:
+                pending.extend(revisions)
+            else:
+                heads.extend(source.obs_dep_key for source in self._by_identity.get((family, current), ()))
+        return tuple(sorted(heads))
+
+    def read(self, kind: str, key: tuple[Any, ...]) -> tuple[str, Any]:
+        if kind == "block" and len(key) == 2:
+            bound = self.listings.get((VenueKind(key[0]), key[1]))
+            value = bound[1] if bound else None
+        elif kind == "gov" and len(key) == 1:
+            doc = self.snapshot.rulebooks.get(key[0])
+            value = doc.version_id if doc and doc.retrieved_at_ms <= self.snapshot.as_of_ms else None
+        elif kind == "obs" and len(key) == 1:
+            value = (key[0],) if key[0] in self.sources else ()
+        elif kind == "obs" and len(key) == 2:
+            value = self.source_heads(key[0], key[1])
+        else:
+            raise ValueError(f"Unsupported snapshot read {kind!r} {key!r}")
+        return canonical_reply_digest((kind, key, value)), value
+
+    def verifies(self, publication: S1JointScopePublication) -> bool:
+        read_listings, read_sources = set(), set()
+        for entry in publication.read_trace.entries:
+            try:
+                digest, value = self.read(entry.accessor_kind, entry.accessor_key)
+            except (TypeError, ValueError):
+                return False
+            if digest != entry.reply_digest:
+                return False
+            if entry.accessor_kind == "block":
+                read_listings.add((VenueKind(entry.accessor_key[0]), entry.accessor_key[1]))
+            elif entry.accessor_kind == "obs":
+                read_sources.update(value)
+        return (set(publication.listing_versions) <= read_listings
+                and publication.source_versions == read_sources)
+
+    def bind_scope(
+        self, *, scope_id: str, credal_state: Any,
+        cash_coordinates: Mapping[tuple[VenueKind, str], tuple[str, str]],
+        trace: Any, stratum: str, available_at_ms: int,
+    ) -> dict[str, Any]:
+        """Bind the S1 producer's cash coordinates and actual reads to the scope."""
+        if stratum not in ("def_eq", "norm_conseq"):
+            raise S1ProvenanceViolation(f"{stratum!r} cannot publish operative cash judgments")
+        read_trace = S1ReadTrace.from_any(trace)
+        source_versions = set()
+        for entry in read_trace.entries:
+            digest, value = self.read(entry.accessor_kind, entry.accessor_key)
+            if digest != entry.reply_digest:
+                raise ValueError("A source changed during scope evaluation")
+            if entry.accessor_kind == "obs":
+                source_versions.update(value)
+        record = {
+            "scope_id": scope_id, "stratum": stratum,
+            "inputs_as_of_ms": self.snapshot.as_of_ms, "available_at_ms": available_at_ms,
+            "source_versions": sorted(source_versions), "read_trace": read_trace.to_dict(),
+            "credal_state": credal_state if isinstance(credal_state, Mapping) else credal_state.to_dict(),
+            "listings": [{
+                "venue": key[0].value, "market_id": key[1], "listing_version": self.listings[key][1],
+                "cash_coordinate": lower, "cash_upper_coordinate": upper,
+            } for key, (lower, upper) in cash_coordinates.items()],
+        }
+        return record
+
+
 @runtime_checkable
 class S1SemanticResolver(Protocol):
-    """Callable/provider interface for resolving priced `S1SettlementScopeQuery` objects via `s1-lab`."""
+    """Provider for public judgments over the desk's evidence and settlement inquiries."""
 
     def resolve_settlement_scope(
         self,
         query: S1SettlementScopeQuery,
     ) -> S1SettlementCertificate | None: ...
+
+    def resolve_external_scope(
+        self, proposal: ExternalScopeProposal, snapshot: UniversalSnapshot,
+    ) -> S1JointScopePublication | None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -913,7 +1092,6 @@ def extract_settlement_scope_queries(
     decisions: Sequence[Any] = (),
     ranked_information_actions: Sequence[Any] = (),
     snapshot: UniversalSnapshot,
-    rulebook_cache_dir: Path | None = None,
     max_queries: int | None = None,
 ) -> list[S1SettlementScopeQuery]:
     """Extract & prioritize every `settlement_scope` inquiry emitted by `UniversalBothSidesController`.
@@ -921,9 +1099,7 @@ def extract_settlement_scope_queries(
     Accepts `ControllerCycleSummary.decisions` (carrying full `diagnostics`: `market_ids`,
     `equal_quantity`, `break_even_total_payout`, `pnl_at_unit_total_payout`, `pnl_if_all_pay`,
     and `funded_voi_nats`) and/or `ranked_information_actions`. Attaches exact listing
-    fingerprints and verbatim governing rulebook text + SHA-256 (from `snapshot.rulebooks` or
-    disk `rulebook_cache_dir`) so `s1-lab` receives complete verbatim governing evidence without
-    any regex pre-filtering.
+    fingerprints and verbatim rulebook text with SHA-256 from the decision's snapshot.
     """
     ev_by_id = {ev.event_id: ev for ev in snapshot.events}
     rb_by_uri: dict[str, RulebookDocument] = {}
@@ -931,20 +1107,6 @@ def extract_settlement_scope_queries(
         if doc.uri:
             rb_by_uri[doc.uri] = doc
         rb_by_uri[doc.doc_id] = doc
-
-    # Optional verbatim cache index on disk (zero HTTP fetches)
-    disk_cache_by_uri: dict[str, tuple[str, str]] = {}
-    if rulebook_cache_dir is not None and rulebook_cache_dir.exists():
-        for jf in rulebook_cache_dir.glob("*.json"):
-            try:
-                obj = json.loads(jf.read_text(encoding="utf-8"))
-                u = str(obj.get("uri") or "").strip()
-                sha = str(obj.get("content_sha256") or "")
-                txt = str(obj.get("raw_text") or "")
-                if u and sha:
-                    disk_cache_by_uri[u] = (sha, txt)
-            except Exception:
-                continue
 
     queries: list[S1SettlementScopeQuery] = []
     seen_evs: set[str] = set()
@@ -976,10 +1138,6 @@ def extract_settlement_scope_queries(
             if doc is not None:
                 rule_hashes[uri] = doc.content_sha256
                 rule_texts[uri] = doc.raw_text
-            elif uri in disk_cache_by_uri:
-                sha, txt = disk_cache_by_uri[uri]
-                rule_hashes[uri] = sha
-                rule_texts[uri] = txt
         queries.append(
             S1SettlementScopeQuery(
                 event_id=ev_id,
@@ -1010,8 +1168,7 @@ def apply_s1_certificates_to_snapshot(
     certificates: Mapping[str, S1SettlementCertificate],
     *,
     governance_digests: Mapping[str, str] | None = None,
-    trace_reader: Callable[[str, tuple[Any, ...]], str] | None = None,
-    rulebook_cache_dir: Path | None = None,
+    trace_reader: Callable[[str, tuple[Any, ...]], str | None] | None = None,
 ) -> tuple[UniversalSnapshot, dict[str, str], tuple[str, ...]]:
     """Immutably apply ONLY cryptographically validated `S1SettlementCertificate`s onto `snapshot`.
 
@@ -1026,17 +1183,6 @@ def apply_s1_certificates_to_snapshot(
     rb_hashes: dict[str, str] = {
         doc.uri: doc.content_sha256 for doc in snapshot.rulebooks.values() if doc.uri
     }
-    if rulebook_cache_dir is not None and rulebook_cache_dir.exists():
-        for jf in rulebook_cache_dir.glob("*.json"):
-            try:
-                obj = json.loads(jf.read_text(encoding="utf-8"))
-                u = str(obj.get("uri") or "").strip()
-                sha = str(obj.get("content_sha256") or "")
-                if u and sha and u not in rb_hashes:
-                    rb_hashes[u] = sha
-            except Exception:
-                continue
-
     rejected: dict[str, str] = {}
     applied_ids: list[str] = []
     new_events: list[UniversalEvent] = []
@@ -1044,6 +1190,10 @@ def apply_s1_certificates_to_snapshot(
     for ev in snapshot.events:
         cert = certificates.get(ev.event_id)
         if cert is None:
+            new_events.append(ev)
+            continue
+        if cert.event_id != ev.event_id:
+            rejected[ev.event_id] = "scope_event_changed"
             new_events.append(ev)
             continue
         listings = [_market_to_listing_dict(m) for m in ev.markets]
@@ -1117,13 +1267,95 @@ class S1SettlementInquiryConsumer:
         *,
         certificate_store: Mapping[str, S1SettlementCertificate] | None = None,
         resolver: S1SemanticResolver | None = None,
-        rulebook_cache_dir: Path | None = None,
         governance_digests: Mapping[str, str] | None = None,
+        trace_reader: Callable[[str, tuple[Any, ...]], str | None] | None = None,
+        publication_store: S1PublicationStore | None = None,
     ) -> None:
         self.certificate_store: dict[str, S1SettlementCertificate] = dict(certificate_store or {})
         self.resolver = resolver
-        self.rulebook_cache_dir = rulebook_cache_dir
         self.governance_digests: dict[str, str] = dict(governance_digests or {})
+        self.trace_reader = trace_reader
+        self.publication_store = publication_store
+
+    def resolve_external_scopes(
+        self, snapshot: UniversalSnapshot, proposals: Sequence[ExternalScopeProposal],
+    ) -> tuple[S1BeliefPacket, ...]:
+        """Consume current cash judgments from the publisher and from resolved search proposals."""
+        publications = [(publication, None) for publication in (
+            self.publication_store.available(snapshot.as_of_ms) if self.publication_store else ()
+        )]
+        resolve = getattr(self.resolver, "resolve_external_scope", None)
+        if resolve is not None and self.trace_reader is not None:
+            for proposal in proposals:
+                if (publication := resolve(proposal, snapshot)) is not None:
+                    publications.append((publication, proposal))
+        if not publications:
+            return ()
+        keys_to_read = {key for publication, _ in publications for key in publication.listing_versions}
+        venues = {venue.value: venue for venue in VenueKind}
+        keys_to_read.update(
+            (venues[entry.accessor_key[0]], entry.accessor_key[1])
+            for publication, proposal in publications if proposal is None
+            for entry in publication.read_trace.entries
+            if entry.accessor_kind == "block" and len(entry.accessor_key) == 2
+            and entry.accessor_key[0] in venues
+        )
+        reads = S1SnapshotReads(snapshot, keys_to_read)
+        sources = reads.sources
+        accepted: dict[str, S1BeliefPacket] = {}
+        for publication, proposal in publications:
+            if publication.stratum not in ("def_eq", "norm_conseq"):
+                continue
+            if (not 0 <= publication.inputs_as_of_ms <= publication.available_at_ms <= snapshot.as_of_ms
+                    or not publication.read_trace.entries):
+                continue
+            packet = publication.packet
+            keys = {(c.venue, c.contract_id) for c in packet.contracts}
+            if not keys or len(keys) != len(packet.contracts) or keys != publication.listing_versions.keys():
+                continue
+            if not keys <= reads.listings.keys() or not publication.source_versions <= sources.keys():
+                continue
+            if proposal is not None:
+                if proposal.originating_listing is not None:
+                    if proposal.originating_listing not in keys or not publication.source_versions:
+                        continue
+                elif not any(s.obs_dep_key in publication.source_versions for s in proposal.sources):
+                    continue
+            if any(sources[v].observed_at_ms > publication.inputs_as_of_ms or (
+                sources[v].published_at_ms is not None and sources[v].published_at_ms > publication.inputs_as_of_ms
+            ) for v in publication.source_versions):
+                continue
+            if any(reads.listings[k][1] != v for k, v in publication.listing_versions.items()):
+                continue
+            if any(doc is not None and doc.retrieved_at_ms > publication.inputs_as_of_ms
+                   for doc in (snapshot.rulebooks.get(reads.listings[key][0].contract_terms_url) for key in keys)):
+                continue
+            if proposal is None:
+                if not reads.verifies(publication):
+                    continue
+            else:
+                valid, _ = publication.read_trace.validate(self.trace_reader)
+                if not valid or self.trace_reader("pub", (packet.packet_id,)) != publication.commitment:
+                    continue
+            tag = publication.read_trace.to_provenance_tag(
+                extra_obs_deps=packet.provenance_tag.obs_deps | publication.source_versions,
+                extra_rule_deps=packet.provenance_tag.rule_deps | {
+                    f"rule:listing:{version}" for version in publication.listing_versions.values()
+                } | set().union(*(reads.listings[key][0].rule_doc_deps for key in keys)),
+                extra_hyp_deps=packet.provenance_tag.hyp_deps,
+                strata_version=publication.stratum,
+            )
+            accepted[packet.packet_id] = replace(
+                packet,
+                contracts=tuple(replace(c, executable=c.executable and reads.listings[c.key][0].executable)
+                                for c in packet.contracts),
+                provenance_tag=tag,
+                provenance={**packet.provenance, "publication_commitment": publication.commitment,
+                            "source_versions": sorted(publication.source_versions),
+                            "inputs_as_of_ms": publication.inputs_as_of_ms,
+                            "available_at_ms": publication.available_at_ms},
+            )
+        return tuple(accepted.values())
 
     def consume_and_apply(
         self,
@@ -1132,26 +1364,24 @@ class S1SettlementInquiryConsumer:
         decisions: Sequence[Any] = (),
         ranked_information_actions: Sequence[Any] = (),
         max_queries: int | None = None,
-        trace_reader: Callable[[str, tuple[Any, ...]], str] | None = None,
     ) -> tuple[UniversalSnapshot, S1ResolutionBatchReport]:
         queries = extract_settlement_scope_queries(
             decisions=decisions,
             ranked_information_actions=ranked_information_actions,
             snapshot=snapshot,
-            rulebook_cache_dir=self.rulebook_cache_dir,
             max_queries=max_queries,
         )
         candidate_certs: dict[str, S1SettlementCertificate] = {}
+        reused: dict[str, S1SettlementScopeQuery] = {}
         attempted = 0
         for q in queries:
             cert = self.certificate_store.get(q.event_id)
-            if cert is None and self.resolver is not None:
+            if cert is not None:
+                reused[q.event_id] = q
+                attempted += 1
+            elif self.resolver is not None:
                 attempted += 1
                 cert = self.resolver.resolve_settlement_scope(q)
-                if cert is not None:
-                    self.certificate_store[q.event_id] = cert
-            elif cert is not None:
-                attempted += 1
             if cert is not None:
                 candidate_certs[q.event_id] = cert
 
@@ -1159,9 +1389,30 @@ class S1SettlementInquiryConsumer:
             snapshot,
             candidate_certs,
             governance_digests=self.governance_digests,
-            trace_reader=trace_reader,
-            rulebook_cache_dir=self.rulebook_cache_dir,
+            trace_reader=self.trace_reader,
         )
+        for event_id in applied_ids:
+            self.certificate_store[event_id] = candidate_certs[event_id]
+        if self.resolver is not None:
+            replacements = {}
+            for event_id, query in reused.items():
+                if event_id not in rejected:
+                    continue
+                self.certificate_store.pop(event_id)
+                attempted += 1
+                replacement = self.resolver.resolve_settlement_scope(query)
+                if replacement is not None:
+                    replacements[event_id] = replacement
+            if replacements:
+                updated_snap, replacement_rejections, reapplied = apply_s1_certificates_to_snapshot(
+                    updated_snap, replacements, governance_digests=self.governance_digests,
+                    trace_reader=self.trace_reader,
+                )
+                for event_id in reapplied:
+                    self.certificate_store[event_id] = replacements[event_id]
+                    rejected.pop(event_id)
+                rejected.update(replacement_rejections)
+                applied_ids += reapplied
         report = S1ResolutionBatchReport(
             queries_extracted=len(queries),
             queries_attempted=attempted,
@@ -1177,6 +1428,7 @@ __all__ = [
     "EMPTY_GOVERNANCE_REPLY_DIGEST",
     "FORBIDDEN_PUBLISH_STRATUM",
     "S1PayoutRandomSet",
+    "S1JointScopePublication",
     "S1ProvenanceViolation",
     "S1ReadTrace",
     "S1ReadTraceEntry",

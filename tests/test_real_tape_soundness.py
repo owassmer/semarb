@@ -248,7 +248,7 @@ def test_real_tape_zero_fake_arbs_across_me_cluster_subbasket_world_model_and_ex
 
     # 3) Full Controller (`me_cluster` + `variable_qty_subbasket_lp` + coupled sequence allocator)
     ctrl = UniversalBothSidesController()
-    summary = ctrl.run_cycle(snap, pmus_budget_usd=155.45, kalshi_budget_usd=22.69)
+    summary = ctrl.run_cycle(snap, free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69})
 
     for d in summary.decisions:
         is_target_unverified = any(eid in d.decision_id for eid in unverified_pmus_ids)
@@ -417,8 +417,7 @@ def test_real_tape_positive_completeness_verified_kalshi_mecnet_typed_ranges_and
     summary = ctrl.run_cycle(
         snap_pos,
         owned_inventory=owned,
-        pmus_budget_usd=155.45,
-        kalshi_budget_usd=22.69,
+        free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69},
     )
 
     assert summary.subbasket_arb_hits == 2
@@ -428,6 +427,31 @@ def test_real_tape_positive_completeness_verified_kalshi_mecnet_typed_ranges_and
     me_arbs = {d.decision_id for d in summary.decisions if d.action_kind is DecisionActionKind.ACT_STRUCTURAL_ARB and d.strategy_family == "me_cluster"}
     assert "me:kalshi:KXMLSWEST-26" in me_arbs
     assert "me:pmus:btc-range-verified" in me_arbs
+    checked = next(d for d in summary.decisions if d.decision_id == "me:kalshi:KXMLSWEST-26")
+    assert checked.verified_bracket is not None
+    assert checked.verified_bracket.snapshot_id == snap_pos.snapshot_id
+    assert checked.verified_bracket.bracket.lower_bound > 0
+    assert len(checked.verified_bracket.instruments) == 4
+    telemetry = checked.verified_bracket
+    assert telemetry.proposal_seconds > 0 and telemetry.verification_seconds > 0
+    assert (telemetry.exact_refinement_seconds > 0) == telemetry.exact_refinement
+    assert telemetry.total_seconds >= (
+        telemetry.proposal_seconds + telemetry.exact_refinement_seconds + telemetry.verification_seconds
+    )
+    warm = ctrl.run_cycle(snap_pos, owned_inventory=owned, free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69})
+    cached = next(d.verified_bracket for d in warm.decisions if d.decision_id == checked.decision_id)
+    assert cached is not None and cached.cache_lookup_seconds is not None
+    assert cached.snapshot_id == telemetry.snapshot_id and cached.total_seconds == telemetry.total_seconds
+    assert checked.funded_policy.diagnostics["position_source"] == "verified_bracket"
+    assert sum(leg.buying_power_usd for leg in checked.funded_policy.order_legs) <= Fraction("22.69")
+    assert checked.funded_policy.partial_fill_plan.prefix_acquired_payouts_by_world
+    with_engine = UniversalExecutionEngine(execution_mode=ExecutionMode.PAPER_ONLY)
+    try:
+        ordering = with_engine._cold_start_execution_order(checked.funded_policy)
+        assert sorted(ordering.leg_indices) == list(range(len(checked.funded_policy.order_legs)))
+        assert ordering.worst_incomplete_loss_usd >= 0
+    finally:
+        with_engine.close()
     rfq_quotes = [d for d in summary.decisions if d.action_kind is DecisionActionKind.QUOTE_LIVE_RFQ]
     assert len(rfq_quotes) == 1
     assert rfq_quotes[0].funded_policy is not None and rfq_quotes[0].funded_policy.executable_ready is True
@@ -826,8 +850,7 @@ def test_p0_shared_certification_bugs_admissible_k_family_and_at_least_lower_bou
     ctrl = UniversalBothSidesController()
     summ_a = ctrl.run_cycle(
         UniversalSnapshot("s-p0-family", snap_raw.captured_at_ms, events=(ev_family,)),
-        pmus_budget_usd=155.45,
-        kalshi_budget_usd=22.69,
+        free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69},
         verified_tie_rule_event_ids={ev_family.event_id},
     )
     arbs_a = [d for d in summ_a.decisions if d.action_kind is DecisionActionKind.ACT_STRUCTURAL_ARB]
@@ -853,8 +876,7 @@ def test_p0_shared_certification_bugs_admissible_k_family_and_at_least_lower_bou
     ev_family_rich = replace(ev_family, markets=rich_mkts)
     summ_a_rich = ctrl.run_cycle(
         UniversalSnapshot("s-p0-family-rich", snap_raw.captured_at_ms, events=(ev_family_rich,)),
-        pmus_budget_usd=155.45,
-        kalshi_budget_usd=22.69,
+        free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69},
         verified_tie_rule_event_ids={ev_family_rich.event_id},
     )
     arbs_a_rich = [d for d in summ_a_rich.decisions if d.action_kind is DecisionActionKind.ACT_STRUCTURAL_ARB]
@@ -886,8 +908,7 @@ def test_p0_shared_certification_bugs_admissible_k_family_and_at_least_lower_bou
 
     summ_b = ctrl.run_cycle(
         UniversalSnapshot("s-p0-lower", snap_raw.captured_at_ms, events=(ev_lower,)),
-        pmus_budget_usd=155.45,
-        kalshi_budget_usd=22.69,
+        free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69},
         verified_tie_rule_event_ids={ev_lower.event_id},
     )
     arbs_b = [d for d in summ_b.decisions if d.action_kind is DecisionActionKind.ACT_STRUCTURAL_ARB]
@@ -948,8 +969,7 @@ def test_listing_scoped_settlement_bounds_and_priced_unbound_payout_queries(tmp_
     ctrl = UniversalBothSidesController()
     summ_unb = ctrl.run_cycle(
         UniversalSnapshot("s-unb", 1_796_437_000_000, events=(ev_unbound,)),
-        pmus_budget_usd=155.45,
-        kalshi_budget_usd=22.69,
+        free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69},
     )
     assert [d for d in summ_unb.decisions if d.action_kind is DecisionActionKind.ACT_STRUCTURAL_ARB] == []
     scope_qs = [d for d in summ_unb.decisions if d.strategy_family == "settlement_scope"]
@@ -1008,8 +1028,7 @@ def test_listing_scoped_settlement_bounds_and_priced_unbound_payout_queries(tmp_
     )
     summ_bnd = ctrl.run_cycle(
         UniversalSnapshot("s-bnd", 1_796_437_000_000, events=(ev_bound,)),
-        pmus_budget_usd=155.45,
-        kalshi_budget_usd=22.69,
+        free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69},
     )
     assert any(d.action_kind is DecisionActionKind.ACT_STRUCTURAL_ARB for d in summ_bnd.decisions)
 
@@ -1330,7 +1349,7 @@ def test_full_local_shadow_tape_latest_snapshot_zero_fake_arbs() -> None:
 
     snap = UniversalSnapshot(snapshot_id=f"local_full:{sid}", captured_at_ms=cap_ms, events=tuple(events))
     ctrl = UniversalBothSidesController()
-    summary = ctrl.run_cycle(snap, pmus_budget_usd=155.45, kalshi_budget_usd=22.69)
+    summary = ctrl.run_cycle(snap, free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69})
 
     fake_arbs = [d for d in summary.decisions if d.action_kind is DecisionActionKind.ACT_STRUCTURAL_ARB]
     assert fake_arbs == [], f"Found fake arbs on real live tape: {[(d.decision_id, d.certified_net_surplus_upfront_usd) for d in fake_arbs]}"

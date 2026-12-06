@@ -33,8 +33,9 @@ import math
 from pathlib import Path
 import sqlite3
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
+from semarb.core.clash_duality import OrderBookLadder, PriceLevel
 from semarb.dynamic.dated_filtration import VenueKind
 from semarb.growth.capacity_combo_voi import (
     ActionConditionalEProcess,
@@ -48,9 +49,20 @@ from semarb.growth.funded_growth import (
 from semarb.growth.s1_seam import evaluate_s1_packet
 from semarb.universe.ingestor import UniversalMarketIngestor
 from semarb.universe.models import (
+    CatalogCoverageCertificate,
+    ExternalSignalRecord,
     KALSHI_EMPIRICAL_FEES,
+    LiveRFQLeg,
+    LiveRFQObservation,
+    OPRACrossAssetSnapshot,
+    OPRADigitalBound,
     PMUS_EMPIRICAL_FEES,
+    PublicRFQTradePrint,
+    RulebookDocument,
+    UniversalEvent,
+    UniversalMarket,
     UniversalSnapshot,
+    sha256_canonical,
     VenueFeeSchedule,
 )
 from semarb.universe.seam_compiler import (
@@ -59,6 +71,7 @@ from semarb.universe.seam_compiler import (
     UniversalSeamCompiler,
     analyze_live_rfq,
 )
+from semarb.universe.source_bytes import SourceBodyStore
 
 
 # --------------------------------------------------------------------------- #
@@ -69,13 +82,18 @@ from semarb.universe.seam_compiler import (
 class UniversalShadowTapeStore:
     """Normalized SQLite persistence for repeatable offline & 24h online universal shadow replay."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, read_only: bool = False) -> None:
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(self.db_path))
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA synchronous=NORMAL")
-        self._init_schema()
+        if read_only:
+            self.conn = sqlite3.connect(f"{self.db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=60)
+        else:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self.conn = sqlite3.connect(str(self.db_path), timeout=60)
+            self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.execute("PRAGMA synchronous=NORMAL")
+        self.source_bodies = SourceBodyStore(self.conn)
+        if not read_only:
+            self._init_schema()
 
     def close(self) -> None:
         self.conn.close()
@@ -92,6 +110,12 @@ class UniversalShadowTapeStore:
                 novel_markets_count INTEGER NOT NULL,
                 inv_rules_count INTEGER NOT NULL,
                 inv_obs_count INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS listing_versions (
+                listing_hash TEXT PRIMARY KEY,
+                terms_json TEXT NOT NULL,
+                doc_id TEXT,
+                doc_hash TEXT
             );
             CREATE TABLE IF NOT EXISTS events (
                 snapshot_id TEXT NOT NULL,
@@ -157,26 +181,6 @@ class UniversalShadowTapeStore:
                 source TEXT NOT NULL,
                 updated_at_ms INTEGER NOT NULL
             );
-            CREATE TABLE IF NOT EXISTS rulebooks (
-                doc_id TEXT NOT NULL,
-                content_sha256 TEXT NOT NULL,
-                source_kind TEXT NOT NULL,
-                uri TEXT NOT NULL,
-                title TEXT NOT NULL,
-                sections_json TEXT NOT NULL,
-                agencies_json TEXT NOT NULL,
-                retrieved_at_ms INTEGER NOT NULL,
-                PRIMARY KEY (doc_id, content_sha256)
-            );
-            CREATE TABLE IF NOT EXISTS external_signals (
-                snapshot_id TEXT NOT NULL,
-                signal_id TEXT NOT NULL,
-                source_family TEXT NOT NULL,
-                entity_key TEXT NOT NULL,
-                content_sha256 TEXT NOT NULL,
-                payload_json TEXT NOT NULL,
-                observed_at_ms INTEGER NOT NULL
-            );
             CREATE TABLE IF NOT EXISTS opra_surfaces (
                 snapshot_id TEXT NOT NULL,
                 underlying TEXT NOT NULL,
@@ -192,10 +196,27 @@ class UniversalShadowTapeStore:
             );
             """
         )
-        self.conn.commit()
+        self.conn.execute("BEGIN IMMEDIATE")
         existing_snap_cols = {row[1] for row in self.conn.execute("PRAGMA table_info(snapshots)").fetchall()}
         if "coverage_json" not in existing_snap_cols:
             self.conn.execute("ALTER TABLE snapshots ADD COLUMN coverage_json TEXT")
+        if "available_at_ms" not in existing_snap_cols:
+            self.conn.execute("ALTER TABLE snapshots ADD COLUMN available_at_ms INTEGER")
+        if "invalidations_json" not in existing_snap_cols:
+            self.conn.execute("ALTER TABLE snapshots ADD COLUMN invalidations_json TEXT")
+        for table, additions in (
+            ("markets", (("listing_hash", "TEXT"), ("book_json", "TEXT"), ("has_l2", "INTEGER"),
+                         ("source_observation_json", "TEXT"), ("execution_terms_json", "TEXT"))),
+            ("listing_versions", (("rules_body_hash", "TEXT"), ("doc_version", "TEXT"))),
+            ("events", (("metadata_json", "TEXT"),)),
+            ("rfqs", (("observation_json", "TEXT"),)),
+            ("rfq_trades", (("observation_json", "TEXT"),)),
+            ("opra_surfaces", (("observation_json", "TEXT"),)),
+        ):
+            columns = {row[1] for row in self.conn.execute(f"PRAGMA table_info({table})")}
+            for name, kind in additions:
+                if name not in columns:
+                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
         existing_cols = {row[1] for row in self.conn.execute("PRAGMA table_info(rfqs)").fetchall()}
         for col_name, col_type in (
             ("order_qty_contracts", "REAL"),
@@ -206,7 +227,296 @@ class UniversalShadowTapeStore:
         ):
             if col_name not in existing_cols:
                 self.conn.execute(f"ALTER TABLE rfqs ADD COLUMN {col_name} {col_type}")
+        self._init_source_schema()
+        for table in ("events", "markets", "rfqs", "rfq_trades"):
+            self.conn.execute(f"CREATE INDEX IF NOT EXISTS {table}_capture ON {table}(snapshot_id)")
         self.conn.commit()
+
+    def _columns(self, table: str) -> frozenset[str]:
+        return frozenset(row[1] for row in self.conn.execute(f"PRAGMA table_info({table})"))
+
+    def capture_times(self) -> tuple[tuple[str, int, int | None], ...]:
+        columns = self._columns("snapshots")
+        publication = "available_at_ms" if "available_at_ms" in columns else "NULL"
+        if "coverage_json" in columns:
+            publication = f"COALESCE({publication}, json_extract(coverage_json, '$.capture_completed_at_ms'))"
+        return tuple(self.conn.execute(f"""SELECT snapshot_id, captured_at_ms, {publication}
+            FROM snapshots ORDER BY COALESCE({publication}, captured_at_ms), snapshot_id"""))
+
+    def _init_source_schema(self) -> None:
+        """Convert stored bytes in place without assigning evidence to earlier captures."""
+        self.source_bodies.create_tables()
+        columns = {row[1] for row in self.conn.execute("PRAGMA table_info(rulebooks)")}
+        if "sections_json" in columns:
+            self.conn.execute("ALTER TABLE rulebooks RENAME TO original_rulebooks")
+        self.conn.execute("""CREATE TABLE IF NOT EXISTS rulebooks (
+            version_id TEXT PRIMARY KEY, doc_id TEXT NOT NULL, content_sha256 TEXT NOT NULL,
+            source_kind TEXT NOT NULL, uri TEXT NOT NULL, title TEXT NOT NULL,
+            body_hash TEXT REFERENCES source_bodies(digest), sections_hash TEXT REFERENCES source_bodies(digest),
+            agencies_json TEXT NOT NULL, retrieved_at_ms INTEGER NOT NULL
+        )""")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS rulebooks_uri_clock ON rulebooks(uri,retrieved_at_ms)")
+        if "sections_json" in columns:
+            self.conn.execute("CREATE INDEX IF NOT EXISTS listing_source_identity ON listing_versions(doc_id,doc_hash)")
+            retrieved_body = "raw_text" if "raw_text" in columns else "NULL"
+            for doc, digest, family, uri, title, sections, agencies, received, text in self.conn.execute(
+                f"""SELECT doc_id,content_sha256,source_kind,uri,title,sections_json,agencies_json,retrieved_at_ms,{retrieved_body}
+                    FROM original_rulebooks ORDER BY retrieved_at_ms,doc_id,content_sha256""",
+            ):
+                body_hash = self.source_bodies.record(text) if text is not None else None
+                sections_hash = self.source_bodies.record(sections)
+                version = self._rulebook_version(doc, digest, family, uri, title, body_hash, sections_hash, agencies, received)
+                self.conn.execute("UPDATE listing_versions SET doc_version=? WHERE doc_id=? AND doc_hash=?",
+                                  (version, doc, digest))
+            self.conn.execute("DROP TABLE original_rulebooks")
+            for version, encoded in self.conn.execute("SELECT listing_hash,terms_json FROM listing_versions"):
+                terms = json.loads(encoded)
+                if terms.get("rules_text") is not None:
+                    body = self.source_bodies.record(terms.pop("rules_text"))
+                    self.conn.execute("UPDATE listing_versions SET terms_json=?,rules_body_hash=? WHERE listing_hash=?",
+                                      (json.dumps(terms, sort_keys=True), body, version))
+
+        columns = {row[1] for row in self.conn.execute("PRAGMA table_info(external_signals)")}
+        if "payload_json" in columns:
+            self.conn.execute("ALTER TABLE external_signals RENAME TO original_external_signals")
+        self.conn.execute("""CREATE TABLE IF NOT EXISTS external_signals (
+            snapshot_id TEXT NOT NULL, signal_id TEXT NOT NULL, source_family TEXT NOT NULL,
+            entity_key TEXT NOT NULL, content_sha256 TEXT NOT NULL, observed_at_ms INTEGER NOT NULL,
+            uri TEXT, published_at_ms INTEGER, effective_at_ms INTEGER, revises_json TEXT,
+            body_hash TEXT NOT NULL REFERENCES source_bodies(digest)
+        )""")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS external_capture ON external_signals(snapshot_id,observed_at_ms)")
+        self.conn.execute("""CREATE INDEX IF NOT EXISTS external_versions
+            ON external_signals(source_family,entity_key,signal_id,observed_at_ms)""")
+        if "payload_json" in columns:
+            optional = ", ".join(name if name in columns else "NULL"
+                                 for name in ("uri", "published_at_ms", "effective_at_ms", "revises_json"))
+            for *fields, payload in self.conn.execute(
+                f"""SELECT snapshot_id,signal_id,source_family,entity_key,content_sha256,observed_at_ms,
+                           {optional}, payload_json FROM original_external_signals""",
+            ):
+                self.conn.execute("INSERT INTO external_signals VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                                  (*fields, self.source_bodies.record(payload)))
+            self.conn.execute("DROP TABLE original_external_signals")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS markets_listing_frames ON markets(venue,market_id,snapshot_id)")
+
+    def _rulebook_version(
+        self, doc: str, digest: str, family: str, uri: str, title: str,
+        body: str | None, sections: str | None, agencies: str, received: int,
+    ) -> str:
+        version = sha256_canonical((doc, digest, family, uri, title, body, sections, agencies))
+        self.conn.execute("""INSERT INTO rulebooks VALUES (?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(version_id) DO UPDATE SET retrieved_at_ms=excluded.retrieved_at_ms
+            WHERE excluded.retrieved_at_ms < rulebooks.retrieved_at_ms""",
+            (version, doc, digest, family, uri, title, body, sections, agencies, received))
+        return version
+
+    def iter_listing_evidence(
+        self, snapshot_id: str, *, as_of_ms: int,
+    ) -> Iterator[dict[str, Any]]:
+        """Yield listing versions and exact observed depth available at this decision.
+
+        Older captures lacking either version bindings or a receipt timestamp cannot
+        establish historical listing content. A later edition of a rulebook cannot
+        be substituted for the one bound by the capture.
+        """
+        execution = "m.execution_terms_json" if "execution_terms_json" in self._columns("markets") else "NULL"
+        rows = self.conn.execute(
+            f"""
+            SELECT m.venue, m.market_id, m.event_id, m.listing_hash, m.terms_url,
+                   v.terms_json, v.doc_hash, r.body_hash, m.book_json, m.has_l2, s.available_at_ms,
+                   m.source_observation_json, v.rules_body_hash, r.version_id, {execution}, m.category, m.is_novel,
+                   m.close_time_ms, m.clearing_structure
+            FROM snapshots s JOIN markets m USING(snapshot_id)
+            JOIN listing_versions v ON v.listing_hash=m.listing_hash
+            LEFT JOIN rulebooks r ON r.version_id=v.doc_version
+                                 AND r.retrieved_at_ms<=s.available_at_ms
+            WHERE s.snapshot_id=? AND s.available_at_ms<=?
+            ORDER BY m.venue, m.market_id
+            """, (snapshot_id, as_of_ms),
+        )
+        body_cache: dict[str, str] = {}
+
+        def text(digest: str | None) -> str | None:
+            if digest is None:
+                return None
+            if digest not in body_cache:
+                body_cache[digest] = self.source_bodies.get(digest)
+            return body_cache[digest]
+
+        for (venue, market, event, version, uri, terms, doc_hash, body_hash, book, has_l2, available,
+             observation, inline, doc_version, execution_terms, category, novel, closes, clearing) in rows:
+            listing = json.loads(terms)
+            body = text(body_hash)
+            listing["rules_text"] = text(inline) if inline is not None else body
+            listing.setdefault("terms_url", uri)
+            listing.setdefault("close_time_ms", closes)
+            listing.setdefault("clearing_structure", clearing)
+            yield {
+                "venue": venue, "market_id": market, "event_id": event, "listing_hash": version,
+                "listing": listing, "terms_url": uri, "document_hash": doc_hash,
+                "governing_text": body, "document_version": doc_version,
+                "book": json.loads(book) if book is not None else None,
+                "has_l2": bool(has_l2) if has_l2 is not None else None, "available_at_ms": available,
+                "source_observation": json.loads(observation) if observation else None,
+                "execution_terms": json.loads(execution_terms) if execution_terms else {},
+                "category": category, "is_novel": bool(novel),
+            }
+
+    def iter_external_evidence(
+        self, snapshot_id: str, *, as_of_ms: int,
+    ) -> Iterator[ExternalSignalRecord]:
+        """Replay source assertions at the later of receipt and capture publication."""
+        rows = self.conn.execute(
+            """
+            SELECT e.signal_id, e.source_family, e.entity_key, e.content_sha256, e.body_hash,
+                   e.observed_at_ms, e.uri, e.published_at_ms, e.effective_at_ms, e.revises_json
+            FROM external_signals e JOIN snapshots s USING(snapshot_id)
+            WHERE s.snapshot_id=? AND s.available_at_ms<=? AND e.observed_at_ms<=s.available_at_ms
+              AND (e.published_at_ms IS NULL OR e.published_at_ms<=s.available_at_ms)
+            ORDER BY e.observed_at_ms, e.source_family, e.signal_id, e.content_sha256
+            """, (snapshot_id, as_of_ms),
+        )
+        for identity, family, entity, digest, payload, received, uri, published, effective, revisions in rows:
+            yield ExternalSignalRecord(
+                signal_id=identity, source_family=family, entity_key=entity,
+                content_sha256=digest, payload=json.loads(self.source_bodies.get(payload)), observed_at_ms=received,
+                uri=uri or "", published_at_ms=published, effective_at_ms=effective,
+                revises=tuple(json.loads(revisions)) if revisions else (),
+            )
+
+    def load_decision_snapshot(self, snapshot_id: str, *, as_of_ms: int) -> UniversalSnapshot | None:
+        """Restore the same typed inputs used by the controller at capture publication."""
+        snap_columns = self._columns("snapshots")
+        if "available_at_ms" not in snap_columns or "doc_version" not in self._columns("listing_versions"):
+            return None
+        invalidations = "invalidations_json" if "invalidations_json" in snap_columns else "NULL"
+        row = self.conn.execute(f"""SELECT captured_at_ms, available_at_ms, coverage_json, {invalidations}
+            FROM snapshots WHERE snapshot_id=? AND available_at_ms<=?""", (snapshot_id, as_of_ms)).fetchone()
+        if row is None:
+            return None
+        started, received, coverage_json, invalidations_json = row
+        invalidated_rules, invalidated_observations = json.loads(invalidations_json) if invalidations_json else ((), ())
+        markets: dict[tuple[VenueKind, str], list[UniversalMarket]] = {}
+        by_market: dict[tuple[VenueKind, str], UniversalMarket] = {}
+        rulebooks: dict[str, RulebookDocument] = {}
+
+        for evidence in self.iter_listing_evidence(snapshot_id, as_of_ms=received):
+            venue = VenueKind(evidence["venue"])
+            terms = evidence["listing"]
+            execution = evidence["execution_terms"]
+            version = evidence["document_version"]
+            uri = terms["terms_url"]
+            if version and (uri not in rulebooks or rulebooks[uri].version_id != version):
+                record = self.conn.execute("""SELECT doc_id,source_kind,uri,title,content_sha256,sections_hash,
+                    agencies_json,retrieved_at_ms FROM rulebooks WHERE version_id=?""", (version,)).fetchone()
+                doc_id, family, doc_uri, title, digest, sections, agencies, doc_receipt = record
+                doc = RulebookDocument(doc_id, family, doc_uri, title, evidence["governing_text"], digest,
+                                       json.loads(self.source_bodies.get(sections)), tuple(json.loads(agencies)), doc_receipt)
+                if uri in rulebooks and rulebooks[uri].version_id != doc.version_id:
+                    raise ValueError(f"Capture binds more than one version of {uri!r}")
+                rulebooks[uri] = doc
+
+            raw_book = evidence["book"] or {}
+            book_receipt = raw_book.get("received_at_ms")
+            book = None
+            bids, asks = (), ()
+            if book_receipt is None or book_receipt <= received:
+                bids = raw_book.get("bids", ())
+                asks = raw_book.get("asks", ())
+            if evidence["has_l2"] and book_receipt is not None and book_receipt <= received:
+                book = OrderBookLadder(
+                    asks=tuple(PriceLevel(Fraction(p), Fraction(q)) for p, q in asks),
+                    bids=tuple(PriceLevel(Fraction(p), Fraction(q)) for p, q in bids),
+                )
+            best_bid, bid_qty = map(Fraction, bids[0]) if bids else (None, Fraction(0))
+            best_ask, ask_qty = map(Fraction, asks[0]) if asks else (None, Fraction(0))
+            fees = execution.get("fee_schedule")
+            market = UniversalMarket(
+                venue=venue, market_id=evidence["market_id"], event_id=evidence["event_id"],
+                category=evidence["category"], title=terms["title"], subtitle=terms["subtitle"],
+                subcategory=terms["subcategory"], executable=bool(terms["executable"]),
+                clearing_structure=terms["clearing_structure"], close_time_ms=terms["close_time_ms"],
+                best_bid=best_bid, bid_qty=bid_qty, best_ask=best_ask, ask_qty=ask_qty, orderbook=book,
+                book_received_at_ms=book_receipt, book_venue_at_ms=raw_book.get("venue_at_ms"),
+                first_seen_ms=execution.get("first_seen_ms", 0), is_novel_listing=evidence["is_novel"],
+                fee_schedule=VenueFeeSchedule(venue, **{k: v if isinstance(v, bool) else Fraction(v)
+                                                       for k, v in fees.items()}) if fees else None,
+                contract_terms_url=uri, rules_text=terms["rules_text"] or "",
+                settlement_sources=tuple(terms["settlement_sources"]), rule_doc_deps=frozenset(terms["rule_deps"]),
+                external_obs_deps=frozenset(execution.get("external_obs_deps", ())),
+                numeric_threshold=Fraction(terms["numeric_threshold"]) if terms["numeric_threshold"] is not None else None,
+                threshold_direction=terms["threshold_direction"], min_trade_qty=Fraction(terms["min_trade_qty"]),
+                combo_enabled_flag=bool(terms["combo_enabled"]), metadata={
+                    **execution.get("metadata", {}), "has_l2": book is not None,
+                    "listing_description": terms["listing_description"], "typed_terms": terms["typed_terms"],
+                    "source_observation": evidence["source_observation"],
+                },
+            )
+            markets.setdefault((venue, market.event_id), []).append(market)
+            by_market[(venue, market.market_id)] = market
+
+        metadata = "metadata_json" if "metadata_json" in self._columns("events") else "NULL"
+        events = []
+        for venue_id, event_id, category, title, exclusive, netting, novel, deps, event_evidence in self.conn.execute(
+            f"""SELECT venue,event_id,category,title,mutually_exclusive,collateral_return_type,
+                is_novel,rule_deps_json,{metadata} FROM events WHERE snapshot_id=? ORDER BY venue,event_id""", (snapshot_id,),
+        ):
+            venue = VenueKind(venue_id)
+            evidence = json.loads(event_evidence) if event_evidence else {}
+            events.append(UniversalEvent(
+                venue, event_id, category, title, tuple(markets.get((venue, event_id), ())),
+                mutually_exclusive=bool(exclusive), collateral_return_type=netting, is_novel_listing=bool(novel),
+                settlement_sources=tuple(evidence.get("settlement_sources", ())), rule_doc_deps=frozenset(json.loads(deps)),
+                first_seen_ms=evidence.get("first_seen_ms", 0), metadata=evidence.get("metadata", {}),
+            ))
+
+        def observed_rows(table: str) -> Iterator[dict[str, Any]]:
+            if "observation_json" in self._columns(table):
+                for (payload,) in self.conn.execute(f"""SELECT observation_json FROM {table}
+                    WHERE snapshot_id=? AND observation_json IS NOT NULL""", (snapshot_id,)):
+                    yield json.loads(payload)
+
+        def exact_fields(data: dict[str, Any], fields: Sequence[str]) -> dict[str, Any]:
+            return {k: Fraction(v) if k in fields and v is not None else v for k, v in data.items()}
+
+        rfqs = []
+        for record in observed_rows("rfqs"):
+            if not record["created_at_ms"] <= record["observed_at_ms"] <= received:
+                continue
+            legs = []
+            for leg in record.pop("legs"):
+                m = by_market.get((VenueKind.PMUS, leg["market_id"]))
+                legs.append(LiveRFQLeg(leg["market_id"], leg["side"], best_bid=m.best_bid if m else None,
+                                      best_ask=m.best_ask if m else None, bid_qty=m.bid_qty if m else Fraction(0),
+                                      ask_qty=m.ask_qty if m else Fraction(0), category=leg["category"]))
+            rfqs.append(LiveRFQObservation(legs=tuple(legs), **exact_fields(record, (
+                "cash_order_qty_usd", "order_qty_contracts", "tick_size", "best_existing_quote",
+            ))))
+        prints = []
+        for record in observed_rows("rfq_trades"):
+            if record["executed_at_ms"] <= received:
+                record["matched_legs"] = tuple(tuple(leg) for leg in record["matched_legs"])
+                prints.append(PublicRFQTradePrint(**exact_fields(record, ("price", "qty_decimal"))))
+        surfaces = {}
+        for record in observed_rows("opra_surfaces"):
+            if record["retrieved_at_ms"] <= received:
+                record["digital_bounds"] = tuple(OPRADigitalBound(**exact_fields(bound, (
+                    "strike", "spot_price", "risk_free_apy", "prob_above_lo", "prob_above_hi", "left_strike", "right_strike",
+                ))) for bound in record["digital_bounds"])
+                surfaces[record["underlying"]] = OPRACrossAssetSnapshot(**exact_fields(record, (
+                    "spot_price", "risk_free_apy", "es95_upper_bound_usd",
+                )))
+
+        return UniversalSnapshot(
+            snapshot_id, started, tuple(events), available_at_ms=received, rulebooks=rulebooks,
+            rfqs=tuple(rfqs), rfq_trades=tuple(prints), opra_surfaces=surfaces,
+            external_signals=tuple(self.iter_external_evidence(snapshot_id, as_of_ms=received)),
+            novel_event_ids=frozenset(e.event_id for e in events if e.is_novel_listing),
+            novel_market_ids=frozenset(m.market_id for m in by_market.values() if m.is_novel_listing),
+            invalidated_rule_deps=frozenset(invalidated_rules), invalidated_obs_deps=frozenset(invalidated_observations),
+            coverage=CatalogCoverageCertificate(**json.loads(coverage_json)) if coverage_json else None,
+        )
 
     def load_known_combo_legs(self) -> dict[str, tuple[tuple[str, str], ...]]:
         """Load the full persistent `combo_symbol -> ((slug, side), ...)` dictionary from SQLite (`combo_symbols` + `rfqs`)."""
@@ -241,13 +551,37 @@ class UniversalShadowTapeStore:
         snapshot: UniversalSnapshot,
         rfq_analyses: Sequence[LiveRFQAnalysis] = (),
     ) -> None:
+        # The immutable capture ID is the retry key. Publish every child row in the same transaction.
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            existing = self.conn.execute(
+                "SELECT captured_at_ms FROM snapshots WHERE snapshot_id=?", (snapshot.snapshot_id,)
+            ).fetchone()
+            if existing is not None:
+                if existing[0] != snapshot.captured_at_ms:
+                    raise ValueError("capture ID reused at a different timestamp")
+                return
+            self._insert_snapshot(snapshot, rfq_analyses)
+
+    def _insert_snapshot(self, snapshot: UniversalSnapshot, rfq_analyses: Sequence[LiveRFQAnalysis]) -> None:
         cur = self.conn.cursor()
         cov_json = json.dumps(asdict(snapshot.coverage), sort_keys=True) if snapshot.coverage is not None else None
+        publication = snapshot.available_at_ms if snapshot.available_at_ms is not None else (
+            snapshot.coverage.capture_completed_at_ms if snapshot.coverage else None
+        )
+        if publication is not None:
+            if publication < snapshot.captured_at_ms:
+                raise ValueError("snapshot publication precedes capture start")
+            if any(s.observed_at_ms > publication for s in snapshot.external_signals):
+                raise ValueError("external evidence received after snapshot publication")
+            if any(doc.retrieved_at_ms > publication for doc in snapshot.rulebooks.values()):
+                raise ValueError("governing evidence received after snapshot publication")
         cur.execute(
             """
-            INSERT OR REPLACE INTO snapshots
-            (snapshot_id, captured_at_ms, category_summary_json, novel_events_count, novel_markets_count, inv_rules_count, inv_obs_count, coverage_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO snapshots
+            (snapshot_id, captured_at_ms, category_summary_json, novel_events_count, novel_markets_count,
+             inv_rules_count, inv_obs_count, coverage_json, available_at_ms, invalidations_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 snapshot.snapshot_id,
@@ -258,13 +592,16 @@ class UniversalShadowTapeStore:
                 len(snapshot.invalidated_rule_deps),
                 len(snapshot.invalidated_obs_deps),
                 cov_json,
+                publication,
+                json.dumps((sorted(snapshot.invalidated_rule_deps), sorted(snapshot.invalidated_obs_deps))),
             ),
         )
         cur.executemany(
             """
             INSERT INTO events
-            (snapshot_id, venue, event_id, category, title, mutually_exclusive, collateral_return_type, market_count, is_novel, rule_deps_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (snapshot_id, venue, event_id, category, title, mutually_exclusive, collateral_return_type,
+             market_count, is_novel, rule_deps_json, metadata_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
@@ -278,49 +615,97 @@ class UniversalShadowTapeStore:
                     len(ev.markets),
                     int(ev.is_novel_listing),
                     json.dumps(sorted(ev.rule_doc_deps)),
+                    json.dumps({"metadata": dict(ev.metadata), "settlement_sources": ev.settlement_sources,
+                                "first_seen_ms": ev.first_seen_ms}, sort_keys=True, default=str),
                 )
                 for ev in snapshot.events
             ],
         )
-        all_mkts = snapshot.all_markets
-        # On massive 100%-universe passes (~110k markets), keep all PMUS markets, all novel listings,
-        # all L2-hydrated markets, and all quoted Kalshi markets while omitting dead unquoted shell contracts.
-        if len(all_mkts) > 20_000:
-            persist_mkts = [
-                m
-                for m in all_mkts
-                if m.venue is VenueKind.PMUS
-                or m.is_novel_listing
-                or m.metadata.get("has_l2") is True
-                or (m.best_bid is not None and m.best_ask is not None)
-            ]
-        else:
-            persist_mkts = list(all_mkts)
+        documents = sorted(snapshot.rulebooks.items())
+        dictionaries = {
+            family: self.source_bodies.train_dictionary(
+                family, (doc.raw_text for _, doc in documents if doc.source_kind == family),
+            )
+            for family in dict.fromkeys(doc.source_kind for _, doc in documents)
+        }
+        document_versions = {}
+        for key, doc in documents:
+            previous = self.conn.execute(
+                """SELECT body_hash,sections_hash FROM rulebooks WHERE uri=? AND retrieved_at_ms<?
+                   ORDER BY retrieved_at_ms DESC,version_id LIMIT 1""",
+                (doc.uri, doc.retrieved_at_ms),
+            ).fetchone() or (None, None)
+            sections = json.dumps(dict(doc.structured_sections), sort_keys=True)
+            dictionary = dictionaries[doc.source_kind]
+            body_hash = self.source_bodies.record(doc.raw_text, dictionary=dictionary, base=previous[0])
+            sections_hash = self.source_bodies.record(sections, dictionary=dictionary, base=previous[1])
+            document_versions[key] = self._rulebook_version(
+                doc.doc_id, doc.content_sha256, doc.source_kind, doc.uri, doc.title,
+                body_hash, sections_hash, json.dumps(list(doc.source_agencies)), doc.retrieved_at_ms,
+            )
+
+        def market_row(m: UniversalMarket) -> tuple:
+            doc = snapshot.rulebooks.get(m.contract_terms_url)
+            terms = m.listing_terms()
+            doc_id, doc_hash = (doc.doc_id, doc.content_sha256) if doc else (None, None)
+            doc_version = document_versions.get(m.contract_terms_url)
+            text = None if doc and m.rules_text == doc.raw_text else m.rules_text
+            body_hash = None
+            if text is not None:
+                previous = self.conn.execute(
+                    """SELECT v.rules_body_hash FROM markets m JOIN snapshots s USING(snapshot_id)
+                       JOIN listing_versions v USING(listing_hash)
+                       WHERE m.venue=? AND m.market_id=? AND s.available_at_ms<?
+                       ORDER BY s.available_at_ms DESC, s.snapshot_id LIMIT 1""",
+                    (m.venue.value, m.market_id, publication),
+                ).fetchone()
+                body_hash = self.source_bodies.record(text, base=previous[0] if previous else None)
+            listing_hash = m.listing_version(terms, doc_version, body_hash)
+            self.conn.execute(
+                """INSERT OR IGNORE INTO listing_versions
+                   (listing_hash,terms_json,doc_id,doc_hash,rules_body_hash,doc_version) VALUES (?,?,?,?,?,?)""",
+                (listing_hash, json.dumps(terms, sort_keys=True), doc_id, doc_hash, body_hash, doc_version),
+            )
+            book = None
+            if m.orderbook is not None:
+                ladder = {
+                    side: [[str(level.price), str(level.quantity)] for level in levels]
+                    for side, levels in (("asks", m.orderbook.asks), ("bids", m.orderbook.bids))
+                }
+                if m.book_received_at_ms is not None:
+                    if publication is not None and m.book_received_at_ms > publication:
+                        raise ValueError(f"book receipt follows snapshot publication for {m.market_id}")
+                    ladder["received_at_ms"] = m.book_received_at_ms
+                if m.book_venue_at_ms is not None:
+                    ladder["venue_at_ms"] = m.book_venue_at_ms
+                book = json.dumps(ladder, separators=(",", ":"))
+            return (
+                snapshot.snapshot_id, m.venue.value, m.market_id, m.event_id, m.category,
+                m.clearing_structure, float(m.best_bid) if m.best_bid is not None else None,
+                float(m.best_ask) if m.best_ask is not None else None, float(m.bid_qty),
+                float(m.ask_qty), float(m.spread) if m.spread is not None else None,
+                m.close_time_ms, int(m.is_novel_listing), m.contract_terms_url, listing_hash,
+                book, m.metadata.get("has_l2"),
+                json.dumps(m.metadata["source_observation"], sort_keys=True)
+                if "source_observation" in m.metadata else None,
+                json.dumps({
+                    "fee_schedule": {k: v for k, v in asdict(m.fee_schedule).items() if k != "venue"}
+                    if m.fee_schedule is not None else None,
+                    "metadata": {k: v for k, v in m.metadata.items()
+                                 if k not in {"has_l2", "source_observation", "listing_description", "typed_terms"}},
+                    "external_obs_deps": sorted(m.external_obs_deps), "first_seen_ms": m.first_seen_ms,
+                }, sort_keys=True, default=str),
+            )
+
         cur.executemany(
             """
             INSERT INTO markets
-            (snapshot_id, venue, market_id, event_id, category, clearing_structure, bid, ask, bid_qty, ask_qty, spread, close_time_ms, is_novel, terms_url)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (snapshot_id, venue, market_id, event_id, category, clearing_structure, bid, ask,
+             bid_qty, ask_qty, spread, close_time_ms, is_novel, terms_url, listing_hash, book_json, has_l2,
+             source_observation_json, execution_terms_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            [
-                (
-                    snapshot.snapshot_id,
-                    m.venue.value,
-                    m.market_id,
-                    m.event_id,
-                    m.category,
-                    m.clearing_structure,
-                    float(m.best_bid) if m.best_bid is not None else None,
-                    float(m.best_ask) if m.best_ask is not None else None,
-                    float(m.bid_qty),
-                    float(m.ask_qty),
-                    float(m.spread) if m.spread is not None else None,
-                    m.close_time_ms,
-                    int(m.is_novel_listing),
-                    m.contract_terms_url,
-                )
-                for m in persist_mkts
-            ],
+            (market_row(m) for event in snapshot.events for m in event.markets),
         )
 
         rfq_by_id = {a.rfq_id: a for a in rfq_analyses}
@@ -330,8 +715,8 @@ class UniversalShadowTapeStore:
             (snapshot_id, rfq_id, combo_symbol, leg_count, cash_order_qty, order_qty_contracts, existing_quotes,
              frechet_lo, frechet_hi, indep_mid, min_ask_upfront, min_ask_net,
              cheapest_single_leg_cover_usd, min_covered_combo_ask_usd, combo_maker_fee_usd, quote_visibility,
-             is_unquoted, legs_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?)
+             is_unquoted, legs_json, observation_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
@@ -350,6 +735,7 @@ class UniversalShadowTapeStore:
                     r.quote_visibility,
                     int(r.quotes_queried and r.existing_quote_count == 0),
                     json.dumps([{"symbol": l.market_id, "side": l.side} for l in r.legs]),
+                    json.dumps(asdict(r), sort_keys=True, default=str),
                 )
                 for r in snapshot.rfqs
             ],
@@ -391,8 +777,9 @@ class UniversalShadowTapeStore:
             cur.executemany(
                 """
                 INSERT OR IGNORE INTO rfq_trades
-                (snapshot_id, trade_id, combo_symbol, price, qty_decimal, aggressor_side, executed_at_ms, matched_legs_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (snapshot_id, trade_id, combo_symbol, price, qty_decimal, aggressor_side, executed_at_ms,
+                 matched_legs_json, observation_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     (
@@ -404,6 +791,7 @@ class UniversalShadowTapeStore:
                         tr.aggressor_side,
                         tr.executed_at_ms,
                         legs_by_combo.get(tr.combo_symbol),
+                        json.dumps(asdict(tr), sort_keys=True, default=str),
                     )
                     for tr in snapshot.rfq_trades
                 ],
@@ -419,50 +807,33 @@ class UniversalShadowTapeStore:
                     """,
                     backfill_rows,
                 )
-        cur.executemany(
-            """
-            INSERT OR IGNORE INTO rulebooks
-            (doc_id, content_sha256, source_kind, uri, title, sections_json, agencies_json, retrieved_at_ms)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (
-                    doc.doc_id,
-                    doc.content_sha256,
-                    doc.source_kind,
-                    doc.uri,
-                    doc.title,
-                    json.dumps(dict(doc.structured_sections), sort_keys=True),
-                    json.dumps(list(doc.source_agencies)),
-                    doc.retrieved_at_ms,
-                )
-                for doc in snapshot.rulebooks.values()
-            ],
-        )
-        cur.executemany(
-            """
-            INSERT INTO external_signals
-            (snapshot_id, signal_id, source_family, entity_key, content_sha256, payload_json, observed_at_ms)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (
-                    snapshot.snapshot_id,
-                    s.signal_id,
-                    s.source_family,
-                    s.entity_key,
-                    s.content_sha256,
-                    json.dumps(dict(s.payload), sort_keys=True, default=str),
-                    s.observed_at_ms,
-                )
-                for s in snapshot.external_signals
-            ],
-        )
+        signals = sorted(snapshot.external_signals, key=lambda s: (s.observed_at_ms, s.source_family, s.signal_id, s.content_sha256))
+        payloads = [(s, json.dumps(dict(s.payload), sort_keys=True, default=str)) for s in signals]
+        signal_dictionaries = {
+            family: self.source_bodies.train_dictionary(
+                family, (body for s, body in payloads if s.source_family == family),
+            )
+            for family in dict.fromkeys(s.source_family for s in signals)
+        }
+        for s, body in payloads:
+            revision_keys = json.dumps((s.signal_id, *s.revises))
+            prior = self.conn.execute(
+                """SELECT body_hash FROM external_signals WHERE source_family=? AND entity_key=?
+                   AND observed_at_ms<? AND (signal_id IN (SELECT value FROM json_each(?))
+                                          OR content_sha256 IN (SELECT value FROM json_each(?)))
+                   ORDER BY observed_at_ms DESC, snapshot_id LIMIT 1""",
+                (s.source_family, s.entity_key, s.observed_at_ms, revision_keys, revision_keys),
+            ).fetchone()
+            hashed = self.source_bodies.record(body, dictionary=signal_dictionaries[s.source_family], base=prior[0] if prior else None)
+            cur.execute("INSERT INTO external_signals VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (snapshot.snapshot_id, s.signal_id, s.source_family, s.entity_key, s.content_sha256,
+                         s.observed_at_ms, s.uri, s.published_at_ms, s.effective_at_ms, json.dumps(s.revises), hashed))
         cur.executemany(
             """
             INSERT INTO opra_surfaces
-            (snapshot_id, underlying, expiration_date, spot, rf_apy, dte_days, quotes_used, es95_pct, digital_bounds_count, digital_bounds_json, content_sha256)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (snapshot_id, underlying, expiration_date, spot, rf_apy, dte_days, quotes_used, es95_pct,
+             digital_bounds_count, digital_bounds_json, content_sha256, observation_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
@@ -482,15 +853,16 @@ class UniversalShadowTapeStore:
                                 "p_lo": round(float(b.prob_above_lo), 6),
                                 "p_hi": round(float(b.prob_above_hi), 6),
                             }
-                            for b in surf.digital_bounds[:25]
+                            for b in surf.digital_bounds
                         ]
                     ),
                     surf.content_sha256,
+                    json.dumps(asdict(surf), sort_keys=True, default=str),
                 )
                 for u, surf in snapshot.opra_surfaces.items()
             ],
         )
-        self.conn.commit()
+
 
 
 # --------------------------------------------------------------------------- #
@@ -586,10 +958,7 @@ def evaluate_universal_snapshot(
             if sum(1 for m in ev.markets if m.executable and m.orderbook is not None) < 2:
                 continue
             sample_by_cat.setdefault(f"{ev.venue.value}:{ev.category}", []).append(ev)
-        obs_deps = frozenset(
-            [s.obs_dep_key for s in snapshot.external_signals[:30]]
-            + [surf.obs_dep_key for surf in snapshot.opra_surfaces.values()]
-        )
+        obs_deps = snapshot.observation_dependencies
         cat_keys_s = sorted(sample_by_cat.keys())
         while len(bundles) < max_clusters_to_solve and any(sample_by_cat.values()):
             progressed = False

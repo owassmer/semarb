@@ -12,7 +12,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 from fractions import Fraction
-from functools import cmp_to_key
+from functools import cache, cmp_to_key
+from itertools import combinations
 from typing import Mapping, Sequence
 
 import numpy as np
@@ -34,7 +35,10 @@ __all__ = [
     "FragilityLeg",
     "fragility_le",
     "sort_by_fragility_index",
+    "dominance_checked_fragility_order",
     "seq_expected_unwind_cost",
+    "PrefixUnwindOrder",
+    "minimax_prefix_unwind_order",
     "AdaptiveRecourseValue",
     "adaptive_recourse_value",
     "FillCoupledLevel",
@@ -294,6 +298,107 @@ def sort_by_fragility_index(legs: Sequence[FragilityLeg]) -> tuple[FragilityLeg,
 
     ordered = sorted(active, key=cmp_to_key(_cmp)) + neutral
     return tuple(ordered)
+
+
+def dominance_checked_fragility_order(
+    independent_fill_probabilities: Sequence[FillInterval],
+    additive_unwind_costs: Sequence[Number],
+) -> tuple[int, ...] | None:
+    """Use the fragility law when each ordering comparison holds across an independent fill box."""
+    bounds = tuple(independent_fill_probabilities)
+    costs = tuple(map(as_fraction, additive_unwind_costs))
+    if len(bounds) != len(costs) or any(probability.hi > 1 for probability in bounds) or any(cost < 0 for cost in costs):
+        raise ValueError("An independent fill box requires a probability interval and unwind cost for each leg")
+
+    def precedes(a: int, b: int) -> bool:
+        high, low = bounds[a].hi, bounds[b].lo
+        return high * (1 - low) * costs[a] <= low * (1 - high) * costs[b]
+
+    if any(not precedes(a, b) and not precedes(b, a) for a, b in combinations(range(len(bounds)), 2)):
+        return None
+    # Every pair has a box-wide direction. An interior point selects that direction
+    # and the final comparisons guard degenerate ties, including neutral sure fills.
+    interior = [FragilityLeg(str(i), (prob.lo + prob.hi) / 2, cost) for i, (prob, cost) in enumerate(zip(bounds, costs))]
+    order = tuple(int(leg.leg_id) for leg in sort_by_fragility_index(interior))
+    return order if all(precedes(a, b) for a, b in zip(order, order[1:])) else None
+
+
+@dataclass(frozen=True, slots=True)
+class PrefixUnwindOrder:
+    leg_indices: tuple[int, ...]
+    worst_incomplete_loss_usd: Fraction
+
+
+def minimax_prefix_unwind_order(
+    full_leg_losses_by_world: Sequence[Sequence[Number]],
+    partial_leg_losses_by_world: Sequence[Sequence[Number]],
+) -> PrefixUnwindOrder:
+    """Solve vacuous fill ambiguity exactly for a first-miss contingency.
+
+    A world row holds together every full-leg exposure and the maximum loss on a
+    partial fill of the next leg in that same world. Each world and first-miss
+    path can carry unit mass. Successful completion is valued by the portfolio.
+    """
+    full = tuple(tuple(map(as_fraction, row)) for row in full_leg_losses_by_world)
+    partial = tuple(tuple(map(as_fraction, row)) for row in partial_leg_losses_by_world)
+    if not full or len(full) != len(partial):
+        raise ValueError("Full and partial losses must describe the same nonempty set of worlds")
+    n = len(full[0])
+    if any(len(row) != n for row in (*full, *partial)) or any(x < 0 for row in partial for x in row):
+        raise ValueError("Each world needs one full loss and one no-fill-inclusive partial loss per leg")
+    if n == 0:
+        return PrefixUnwindOrder((), Fraction(0))
+    totals = tuple(sum(row) for row in full)
+    terminal_miss = tuple(max(t - f[i] + p[i] for t, f, p in zip(totals, full, partial)) for i in range(n))
+    if all(0 <= p <= f for a, b in zip(full, partial) for f, p in zip(a, b)):
+        # Each earlier failure costs at most the completed prefix before the last leg.
+        last = min(range(n), key=lambda i: (terminal_miss[i], -i))
+        return PrefixUnwindOrder(tuple(i for i in range(n) if i != last) + (last,), terminal_miss[last])
+
+    done = (1 << n) - 1
+    zero = Fraction(0)
+
+    @cache
+    def payoff(prefix: int) -> tuple[Fraction, ...]:
+        if prefix == 0:
+            return (zero,) * len(full)
+        last_bit = prefix & -prefix
+        index = last_bit.bit_length() - 1
+        return tuple(total + row[index] for total, row in zip(payoff(prefix ^ last_bit), full))
+
+    @cache
+    def optimum(prefix: int) -> tuple[Fraction, int]:
+        if prefix == done:
+            return zero, -1
+        paid = payoff(prefix)
+        remaining = [i for i in range(n) if not (prefix & (1 << i))]
+        if len(remaining) == 1:
+            i = remaining[0]
+            return max(zero, terminal_miss[i]), i
+        last_first, last_second = sorted(remaining, key=terminal_miss.__getitem__)[:2]
+        bounds = []
+        for i in remaining:
+            first_miss = max(total + row[i] for total, row in zip(paid, partial))
+            terminal_bound = terminal_miss[last_second if i == last_first else last_first]
+            bounds.append((max(zero, first_miss, terminal_bound), i))
+        value = None
+        first = -1
+        for optimistic, i in sorted(bounds):
+            if value is not None and optimistic >= value:
+                break
+            candidate = max(optimistic, optimum(prefix | (1 << i))[0])
+            if value is None or candidate < value:
+                value, first = candidate, i
+        assert value is not None
+        return value, first
+
+    order = []
+    prefix = 0
+    while prefix != done:
+        _, i = optimum(prefix)
+        order.append(i)
+        prefix |= 1 << i
+    return PrefixUnwindOrder(tuple(order), optimum(0)[0])
 
 
 def seq_expected_unwind_cost(legs: Sequence[FragilityLeg]) -> Fraction:

@@ -37,10 +37,12 @@ ARCHITECTURE & VERIFIED PRODUCTION INTERFACES:
 
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import enum
 from fractions import Fraction
+from itertools import product
 import json
 import math
 import os
@@ -49,8 +51,9 @@ import random
 from secrets import randbelow
 import sys
 from tempfile import NamedTemporaryFile
+from threading import Thread
 import time
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence, TypeVar
 from urllib.parse import quote
 import uuid
 
@@ -59,6 +62,7 @@ import httpx
 from semarb.core.clash_duality import OrderBookLadder, PriceLevel
 from semarb.core.epistemic import Number, as_fraction
 from semarb.dynamic.dated_filtration import VenueKind
+from semarb.growth.async_execution import PrefixUnwindOrder, minimax_prefix_unwind_order
 from semarb.growth.capacity_combo_voi import ActionConditionalEProcess
 from semarb.growth.coverable_policy import (
     CalibrationKind,
@@ -84,7 +88,9 @@ from semarb.latent.controller import (
     ControllerCycleSummary,
     DecisionActionKind,
     PublicCoverDemandEvidence,
+    UniversalBothSidesController,
 )
+from semarb.latent.world_model import SemanticSearchPublication, UniversalLatentWorldModel
 from semarb.growth.combinatorial_dealership import (
     DealershipClaimSpec,
     OnlineDealershipDualTracker,
@@ -93,16 +99,19 @@ from semarb.growth.combinatorial_dealership import (
     optimal_mirror_descent_step_size,
 )
 from semarb.growth.s1_seam_consumer import (
+    S1PublicationStore,
     S1SettlementInquiryConsumer,
     load_s1_settlement_certificates,
 )
 from semarb.live.auth import CredentialBundle, ExecutionMode
 from semarb.live.execution_state import (
-    CashEvent, ExecutionLedger, OrderKnowledge, OrderLifecycleState, OrderSubmission, Settlement, SubmissionOutcome,
+    CashEvent, ExecutionLedger, FeeAssertion, Fill, OrderKnowledge, OrderLifecycleState, OrderObservation,
+    OrderSubmission, Settlement, SubmissionOutcome,
     UncertainOrderExposure, compute_dual_outcome_risk, gross_binary_funding_required,
 )
 from semarb.live.venue_schema import (
-    PmusTradeActivity, SchemaMismatch, decode_kalshi_create_order_response, decode_kalshi_order, decode_kalshi_fill,
+    PmusQuoteObservation, PmusTradeActivity, SchemaMismatch, decode_kalshi_create_order_response,
+    decode_kalshi_order, decode_kalshi_fill, decode_pmus_quote,
     decode_pmus_activity, decode_pmus_create_order_response,
     PmusBalance, PmusOrder, decode_pmus_balance, decode_pmus_get_order_response, decode_pmus_order, decode_pmus_positions,
 )
@@ -110,12 +119,15 @@ from semarb.live.feeds import KALSHI_BASE, PMUS_API, USER_AGENT, _frac
 from semarb.universe.models import (
     KALSHI_EMPIRICAL_FEES,
     PMUS_EMPIRICAL_FEES,
+    UniversalSnapshot,
     VenueFeeSchedule,
+    sha256_canonical,
 )
 
 
 LIVE_ARM_TOKEN = "CONFIRM_LIVE_CAPITAL"
 DEFAULT_EXECUTION_LEDGER_PATH = Path("data/execution_ledger.sqlite")
+_WorkResult = TypeVar("_WorkResult")
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,10 +216,8 @@ def build_kalshi_v2_order_payload(
         raise ValueError(f"Unsupported Kalshi tif {time_in_force!r}")
     if post_only and time_in_force != "gtc":
         raise ValueError("Kalshi post_only=True requires time_in_force='gtc'")
-    if not (Fraction(0) < limit_price < Fraction(1)):
-        raise ValueError(f"Kalshi limit_price must lie in (0, 1), got {limit_price}")
-    if quantity <= 0 or (quantity * 100).denominator != 1 or (limit_price * 10_000).denominator != 1:
-        raise ValueError("Kalshi order terms must be representable at the wire quantity and price precision")
+    if quantity <= 0:
+        raise ValueError("Kalshi order quantity must be positive")
     if side == "buy_yes":
         k_side, px = "bid", limit_price
     elif side == "sell_yes":
@@ -222,8 +232,8 @@ def build_kalshi_v2_order_payload(
         "ticker": ticker,
         "client_order_id": client_order_id,
         "side": k_side,
-        "count": f"{float(quantity):.2f}",
-        "price": f"{float(px):.4f}",
+        "count": _fixed_decimal(quantity, 2),
+        "price": _format_price_decimal(px, keep_trailing_zeroes=True),
         "time_in_force": tif_map[time_in_force],
         "self_trade_prevention_type": "taker_at_cross",
         "post_only": bool(post_only),
@@ -247,6 +257,8 @@ class RFQQuoteLifecycleState(str, enum.Enum):
     QUOTED = "quoted"
     ACCEPTED_LAST_LOOK = "accepted_last_look"
     CONFIRMED_CROSSING_TIMER = "confirmed_crossing_timer"
+    ORDER_SUBMITTED = "order_submitted"
+    ORDER_RECONCILED = "order_reconciled"
     EXECUTED = "executed"
     EXPIRED = "expired"
     DECLINED = "declined"
@@ -273,6 +285,8 @@ class ActiveRFQQuoteState:
     crossing_timer_deadline_ms: int | None = None
     combo_signed_legs: tuple[tuple[str, str], ...] = ()
     retained_payout_strip: tuple[tuple[tuple[str, str], ...], float] | None = None
+    wire_instruction_id: int | None = None
+    maker_order_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.quote_expiry_ms is None:
@@ -286,6 +300,10 @@ class ActiveRFQQuoteState:
             RFQQuoteLifecycleState.ACCEPTED_LAST_LOOK,
             RFQQuoteLifecycleState.CONFIRMED_CROSSING_TIMER,
         )
+
+    @property
+    def reserves_cover(self) -> bool:
+        return self.is_information_barrier_active or self.state is RFQQuoteLifecycleState.ORDER_SUBMITTED
 
 
 class Rule53nComplianceGuard:
@@ -310,7 +328,7 @@ class Rule53nComplianceGuard:
         """Auto-expire quotes past their quote/last-look/crossing-timer deadlines so legs never deadlock."""
         expired_ids: list[str] = []
         for qid, q in self.quotes.items():
-            if not q.is_information_barrier_active:
+            if q.wire_instruction_id is not None or not q.is_information_barrier_active:
                 continue
             if q.state is RFQQuoteLifecycleState.QUOTED and q.quote_expiry_ms is not None and now_ms > q.quote_expiry_ms:
                 q.state = RFQQuoteLifecycleState.EXPIRED
@@ -341,7 +359,7 @@ class Rule53nComplianceGuard:
         """
         out: list[CommittedComboObligation] = []
         for qid, q in self.quotes.items():
-            if not q.is_information_barrier_active or qid == exclude_quote_id:
+            if not q.reserves_cover or qid == exclude_quote_id:
                 continue
             primary_cid = sorted(q.cover_lot_ids)[0] if q.cover_lot_ids else ""
             qty_rem = float(q.quantity_contracts)
@@ -396,7 +414,7 @@ class Rule53nComplianceGuard:
         return sum(
             q.quantity_contracts
             for qid, q in self.quotes.items()
-            if q.is_information_barrier_active and qid != exclude_quote_id and lot_id in q.cover_lot_ids
+            if q.reserves_cover and qid != exclude_quote_id and lot_id in q.cover_lot_ids
         )
 
     @property
@@ -491,11 +509,12 @@ class Rule53nComplianceGuard:
     def register_quoted_rfq(self, state: ActiveRFQQuoteState) -> None:
         self.quotes[state.quote_id] = state
 
-    def on_requester_acceptance(self, quote_id: str, *, accepted_at_ms: int) -> ActiveRFQQuoteState:
+    def on_requester_acceptance(self, quote_id: str, *, accepted_at_ms: int,
+                               confirm_by_ms: int | None = None) -> ActiveRFQQuoteState:
         st = self.quotes[quote_id]
         st.state = RFQQuoteLifecycleState.ACCEPTED_LAST_LOOK
         window_ms = 1_000 if st.is_accelerated else 30_000
-        st.last_look_deadline_ms = accepted_at_ms + window_ms
+        st.last_look_deadline_ms = confirm_by_ms if confirm_by_ms is not None else accepted_at_ms + window_ms
         return st
 
     def can_confirm_last_look(
@@ -514,7 +533,8 @@ class Rule53nComplianceGuard:
         if st.state is not RFQQuoteLifecycleState.ACCEPTED_LAST_LOOK:
             return False, f"invalid_state:{st.state.value}"
         if st.last_look_deadline_ms is not None and now_ms > st.last_look_deadline_ms:
-            st.state = RFQQuoteLifecycleState.EXPIRED
+            if st.wire_instruction_id is None:
+                st.state = RFQQuoteLifecycleState.EXPIRED
             return False, "last_look_window_expired"
         owned_by_id = {
             (l.lot_id or f"{l.venue.value}:{l.instrument_id}"): l
@@ -534,7 +554,8 @@ class Rule53nComplianceGuard:
                 entailment_graph=entailment_graph,
                 additional_short_combos=add_shorts,
             ):
-                st.state = RFQQuoteLifecycleState.DECLINED
+                if st.wire_instruction_id is None:
+                    st.state = RFQQuoteLifecycleState.DECLINED
                 return False, "retained_payout_strip_unfunded"
         if st.combo_signed_legs:
             unencumbered = compute_pooled_portfolio_cover_capacity(
@@ -545,18 +566,21 @@ class Rule53nComplianceGuard:
                 entailment_graph=entailment_graph,
             )
             if unencumbered + 1e-9 < st.quantity_contracts:
-                st.state = RFQQuoteLifecycleState.DECLINED
+                if st.wire_instruction_id is None:
+                    st.state = RFQQuoteLifecycleState.DECLINED
                 return False, f"cover_lot_missing_or_double_encumbered:pooled({unencumbered:.2f}<{st.quantity_contracts:.2f})"
             return True, "ok"
         for cid in st.cover_lot_ids:
             lot = owned_by_id.get(cid)
             if lot is None:
-                st.state = RFQQuoteLifecycleState.DECLINED
+                if st.wire_instruction_id is None:
+                    st.state = RFQQuoteLifecycleState.DECLINED
                 return False, f"cover_lot_missing_or_double_encumbered:{cid}"
             other_enc = self.encumbered_qty_for_lot(cid, exclude_quote_id=quote_id)
             unencumbered = float(abs(lot.net_qty)) - other_enc
             if unencumbered + 1e-9 < st.quantity_contracts:
-                st.state = RFQQuoteLifecycleState.DECLINED
+                if st.wire_instruction_id is None:
+                    st.state = RFQQuoteLifecycleState.DECLINED
                 return False, f"cover_lot_missing_or_double_encumbered:{cid}"
         return True, "ok"
 
@@ -570,6 +594,7 @@ class Rule53nComplianceGuard:
     def mark_terminal(self, quote_id: str, state: RFQQuoteLifecycleState) -> ActiveRFQQuoteState:
         if state not in (
             RFQQuoteLifecycleState.EXECUTED,
+            RFQQuoteLifecycleState.ORDER_RECONCILED,
             RFQQuoteLifecycleState.EXPIRED,
             RFQQuoteLifecycleState.DECLINED,
         ):
@@ -617,45 +642,34 @@ class Rule53nComplianceGuard:
 # --------------------------------------------------------------------------- #
 
 
+def _fixed_decimal(amount: Fraction, places: int) -> str:
+    """Serialize a wire amount whose decimal digits reproduce the funded amount."""
+    if type(places) is not int or places < 0:
+        raise ValueError("decimal precision must be a nonnegative integer")
+    scale = 10 ** places
+    ticks = as_fraction(amount) * scale
+    if ticks.denominator != 1:
+        raise ValueError(f"{amount} is not representable with {places} decimal places")
+    whole, tail = divmod(abs(ticks.numerator), scale)
+    sign = "-" if ticks < 0 else ""
+    return f"{sign}{whole}.{tail:0{places}d}" if places else f"{sign}{whole}"
+
+
 def _format_qty_decimal(qty: Fraction, min_step: Fraction = Fraction(1, 100)) -> str:
-    """Format exact decimal quantity quantized down to `min_step` (e.g. '10.25' or '10')."""
+    """Serialize the exact PMUS order quantity on the listing's quantity grid."""
     if qty <= 0 or min_step <= 0:
         raise ValueError(f"Invalid qty={qty} or min_step={min_step}")
-    steps = int(qty // min_step)
-    if steps <= 0:
-        raise ValueError(f"Quantity {qty} is smaller than min_trade_qty {min_step}")
-    q_quant = steps * min_step
-    val = float(q_quant)
-    s = f"{val:.6f}".rstrip("0").rstrip(".")
-    return s or "0"
+    if qty % min_step:
+        raise ValueError(f"Quantity {qty} must be a multiple of listing step {min_step}")
+    return _fixed_decimal(qty, 6).rstrip("0").rstrip(".")
 
 
-def _format_price_decimal(px: Fraction, decimals: int = 4) -> str:
+def _format_price_decimal(px: Fraction, decimals: int = 4, *, keep_trailing_zeroes: bool = False) -> str:
+    """Format a native PMUS or Kalshi event-market price in dollars."""
     if not (Fraction(0) < px < Fraction(1)):
         raise ValueError(f"Contract price must lie strictly in (0, 1), got {px}")
-    s = f"{float(px):.{decimals}f}".rstrip("0").rstrip(".")
-    return s if "." in s else f"{s}.0"
-
-
-def _pmus_fee_reserve(
-    qty: Fraction, price: Fraction, side: str, post_only: bool, is_combo: bool, *,
-    taker_coefficient: Fraction = PMUS_EMPIRICAL_FEES.taker_coeff_upfront,
-) -> Fraction:
-    """Bound commission over executable prices, including price improvement and partial fills."""
-    if post_only and not is_combo:
-        return Fraction(0)
-    lo, hi = (Fraction(0), price) if side == "buy_yes" else (price, Fraction(1))
-    peak = max(lo, min(Fraction(1, 2), hi))
-    if post_only:
-        # Nearest-cent per-fill rounding can collect at most twice the unrounded fee.
-        return 2 * PMUS_EMPIRICAL_FEES.maker_fee(peak, qty, is_combo=True)
-    fee = taker_coefficient * qty * peak * (1 - peak)
-    if is_combo:
-        peak_extra = max(lo, min(Fraction(1, 5), hi))
-        fee += qty * Fraction(6, 100) * peak_extra * (1 - peak_extra) ** 4
-        # The per-fill bound also covers independent commission rounding on combos.
-        return 2 * fee
-    return round(fee, 2)  # venue caps total commission at the rounded cumulative exact fee
+    wire = _fixed_decimal(px, decimals)
+    return wire if keep_trailing_zeroes else wire.rstrip("0").rstrip(".")
 
 
 def build_pmus_v2_order_payload(
@@ -712,7 +726,7 @@ def _pmus_order_terms(leg: ConcreteOrderLeg, tif: str, closing: bool) -> tuple[d
     )
     price = Fraction(payload["price"]["value"])
     quantity = Fraction(payload["quantity"])
-    cap = _pmus_fee_reserve(quantity, price, leg.side, leg.post_only, leg.is_combo)
+    cap = PMUS_EMPIRICAL_FEES.fee_reserve(quantity, price, leg.side, leg.post_only, leg.is_combo)
     knowledge = OrderKnowledge(leg.venue, None, quantity, OrderLifecycleState.UNKNOWN, None, None, Fraction(0))
     return payload, UncertainOrderExposure(leg.venue, leg.instrument_id, leg.side, price, knowledge, cap, closing)
 
@@ -1549,7 +1563,7 @@ class UniversalExecutionEngine:
                 self._apply_captured_order_responses(VenueKind.KALSHI)
                 pending = set(ledger.unsettled_order_ids(VenueKind.KALSHI))
                 for iid, oid in ledger.conn.execute(
-                    """SELECT instruction_id,order_id FROM orders WHERE venue=? AND dispatch_started=1
+                    """SELECT instruction_id,order_id FROM orders WHERE venue=? AND book='exchange' AND dispatch_started=1
                        AND (submission_outcome IS NULL OR submission_outcome NOT IN ('rejected','not_sent'))""",
                     (VenueKind.KALSHI.value,),
                 ).fetchall():
@@ -1676,6 +1690,13 @@ class UniversalExecutionEngine:
                     # In PAPER_ONLY mode, preserve paper-simulated lots across cycles instead of wiping them with flat exchange `[]`!
                     if self._armed:
                         self.owned_inventory = [l for l in self.owned_inventory if l.venue is not VenueKind.PMUS] + hydrated_pmus
+                        if pmus_balance_window is not None:
+                            try:
+                                reported = decode_pmus_positions(position_body)
+                            except SchemaMismatch:
+                                pass
+                            else:
+                                self._retire_reconciled_rfq_orders(reported)
                     else:
                         paper_pmus = [l for l in self.owned_inventory if l.venue is VenueKind.PMUS and not l.lot_id.startswith("live_")]
                         self.owned_inventory = [l for l in self.owned_inventory if l.venue is not VenueKind.PMUS] + paper_pmus + hydrated_pmus
@@ -1769,13 +1790,13 @@ class UniversalExecutionEngine:
             if bid is None or ask is None or leg.venue is not VenueKind.PMUS:
                 raise ValueError("a native quote probe needs both maker prices")
             return max(
-                quantity * bid + _pmus_fee_reserve(quantity, bid, "buy_yes", True, True),
-                quantity * (1 - ask) + _pmus_fee_reserve(quantity, ask, "sell_yes", True, True),
+                quantity * bid + PMUS_EMPIRICAL_FEES.fee_reserve(quantity, bid, "buy_yes", True, True),
+                quantity * (1 - ask) + PMUS_EMPIRICAL_FEES.fee_reserve(quantity, ask, "sell_yes", True, True),
             )
         if leg.side not in ("buy_yes", "sell_yes"):
             raise ValueError("unsupported quote direction")
-        reserve = (_pmus_fee_reserve(quantity, price, leg.side, True, leg.is_combo) if leg.venue is VenueKind.PMUS
-                   else self._kalshi_fee_reserve(quantity, price, leg.side, post_only=True))
+        reserve = (PMUS_EMPIRICAL_FEES.fee_reserve(quantity, price, leg.side, True, leg.is_combo) if leg.venue is VenueKind.PMUS
+                   else KALSHI_EMPIRICAL_FEES.fee_reserve(quantity, price, leg.side, post_only=True))
         return quantity * (price if leg.side == "buy_yes" else 1 - price) + reserve
 
     def _quote_probe_assignment(
@@ -1837,8 +1858,26 @@ class UniversalExecutionEngine:
         for leg in policy.order_legs:
             if leg.venue is VenueKind.PM_INTL_SIGNAL:
                 raise PermissionError("HARD BLOCK: PM_INTL_SIGNAL is strictly non-executable")
-            if leg.quantity <= 0:
-                return False, f"non_positive_leg_quantity:{leg.instrument_id}"
+            if leg.venue not in (VenueKind.PMUS, VenueKind.KALSHI):
+                return False, f"venue_adapter_unavailable:{leg.venue.value}"
+            try:
+                if leg.side == "rfq_two_sided_quote" and leg.venue is VenueKind.PMUS:
+                    if leg.maker_bid_price is None or leg.maker_ask_price is None:
+                        raise ValueError("native RFQ requires two prices")
+                    _format_price_decimal(leg.maker_bid_price)
+                    _format_price_decimal(leg.maker_ask_price)
+                elif leg.side in ("buy_yes", "sell_yes"):
+                    _format_price_decimal(leg.limit_price)
+                    if leg.venue is VenueKind.PMUS:
+                        _format_qty_decimal(leg.quantity, leg.min_trade_qty)
+                    else:
+                        _fixed_decimal(leg.quantity, 2)
+                        if leg.quantity % leg.min_trade_qty:
+                            raise ValueError("quantity is off the listing grid")
+                else:
+                    raise ValueError("order side is absent from the venue rail")
+            except ValueError as invalid:
+                return False, f"invalid_wire_terms:{leg.instrument_id}:{invalid}"
 
         halted, halt_reason = self.scoreboard.is_strategy_halted(policy.strategy_family)
         if halted:
@@ -1963,7 +2002,7 @@ class UniversalExecutionEngine:
                 raise SchemaMismatch(f"unresolved cancellation lacks bounded terms for {oid}")
             side = "buy_yes" if order.side_sign > 0 else "sell_yes"
             remaining = k.fill_interval[1] - k.filled_by_trades
-            fee = _pmus_fee_reserve(remaining, order.limit_price, side, False, True, taker_coefficient=Fraction(11, 100))
+            fee = PMUS_EMPIRICAL_FEES.fee_reserve(remaining, order.limit_price, side, False, True, taker_coefficient=Fraction(11, 100))
             pending.append(UncertainOrderExposure(venue, order.observation.instrument_id, side, order.limit_price, k, fee))
         known = {item.knowledge.order_id: item for item in pending}
         for order in visible:
@@ -1981,7 +2020,7 @@ class UniversalExecutionEngine:
             # Include every visible commitment not already covered by the durable instructions.
             # A changed price/size can require both exposures until the replacement is attributed.
             knowledge = OrderKnowledge(venue, obs.order_id, qty, obs.state, None, None, Fraction(0))
-            fee = _pmus_fee_reserve(qty, order.limit_price, side, False, True, taker_coefficient=Fraction(11, 100))
+            fee = PMUS_EMPIRICAL_FEES.fee_reserve(qty, order.limit_price, side, False, True, taker_coefficient=Fraction(11, 100))
             pending.append(UncertainOrderExposure(venue, obs.instrument_id, side, order.limit_price, knowledge, fee))
         # An earlier instruction can predate capture of its fee terms. Use the maximum
         # supported ordinary-order curve over its original quantity in that case.
@@ -1990,7 +2029,7 @@ class UniversalExecutionEngine:
                 qty = item.knowledge.requested_qty
                 if qty is None:
                     raise SchemaMismatch("outstanding order lacks requested quantity")
-                pending[index] = replace(item, fee_reserve_usd=_pmus_fee_reserve(qty, item.limit_price, item.side, False, True))
+                pending[index] = replace(item, fee_reserve_usd=PMUS_EMPIRICAL_FEES.fee_reserve(qty, item.limit_price, item.side, False, True))
         for candidate in candidates:
             protects_existing_exit = any(item.closing and item.side == candidate.side
                                          and item.instrument_id == candidate.instrument_id for item in pending)
@@ -2421,10 +2460,12 @@ class UniversalExecutionEngine:
                 query["quoteId"] = qid
             body, source = self._observed_request(VenueKind.PMUS, "GET", "/v1/rfqs/quotes", channel="quote_lookup", params=query)
             for item in body.get("quotes", []) if isinstance(body, Mapping) else ():
-                if (qid and isinstance(item, Mapping) and item.get("id") == qid and item.get("rfqId") == rfq
-                        and item.get("status") in ("QUOTE_STATUS_EXECUTED", "QUOTE_STATUS_DELETED")):
-                    self.execution_ledger.record_observation(VenueKind.PMUS, "quote_terminal", item,
-                        request={"instruction_id": iid, "source_obs_id": source})
+                if qid and isinstance(item, Mapping) and item.get("id") == qid and item.get("rfqId") == rfq:
+                    try:
+                        evidence = decode_pmus_quote(item)
+                    except SchemaMismatch:
+                        continue
+                    self._record_rfq_order_or_delete(evidence, item, iid, source)
 
     def _confirm_pmus_rfq_quote(
         self,
@@ -2437,11 +2478,28 @@ class UniversalExecutionEngine:
             return True, None
         if self.creds is None or self.creds.pmus is None:
             raise RuntimeError("PMUS credentials required for LIVE_ARMED RFQ confirmation")
-        path = f"/v1/rfqs/{rfq_id}/quotes/{quote_id}/confirm"
-        hdrs = {**self.creds.pmus.sign_headers("PUT", path), "User-Agent": USER_AGENT}
-        resp = self.http.put(f"{PMUS_API}{path}", headers=hdrs, json={})
-        if resp.status_code != 200:
-            return False, f"HTTP_{resp.status_code}:{resp.text[:160]}"
+        path = f"/v1/rfqs/{quote(rfq_id, safe='')}/quotes/{quote(quote_id, safe='')}/confirm"
+        ledger = self.execution_ledger
+        key = json.dumps(["rfq_confirm", rfq_id, quote_id])
+        with ledger.transaction():
+            row = ledger.conn.execute("""SELECT instruction_id FROM instructions JOIN decisions USING(decision_id)
+                WHERE authorization_key=? AND instruction_slot='confirm'""", (key,)).fetchone()
+            if row:
+                instruction_id = row[0]
+            else:
+                decision_id = ledger.record_decision(policy="rfq_confirm", commit_sha="", authorization_key=key,
+                    action={"rfq_id": rfq_id, "quote_id": quote_id}, state={})
+                instruction_id = ledger.record_instruction(venue=VenueKind.PMUS, decision_id=decision_id,
+                    slot="confirm", method="PUT", path=path, payload={})
+            if not ledger.claim_dispatch(instruction_id):
+                ok = ledger.conn.execute("""SELECT 1 FROM observations WHERE channel='confirm_quote' AND http_status=200
+                    AND json_extract(request_json,'$.instruction_id')=?""", (instruction_id,)).fetchone()
+                return ok is not None, None if ok is not None else "confirmation_awaits_exchange_evidence"
+        try:
+            self._observed_request(VenueKind.PMUS, "PUT", path, channel="confirm_quote", body={},
+                                   instruction_id=instruction_id)
+        except httpx.HTTPError as exc:
+            return False, type(exc).__name__
         return True, None
 
     def _submit_kalshi_v2_order(
@@ -2455,6 +2513,7 @@ class UniversalExecutionEngine:
         policy: FundedPolicy | None = None,
         leg_index: int = 0,
         unwind_of: int | None = None,
+        sequence: Sequence[int] | None = None,
         closing: bool = False,
         reduce_only: bool = False,
     ) -> tuple[dict[str, Any], OrderSubmission | ParsedV2OrderResponse]:
@@ -2490,13 +2549,14 @@ class UniversalExecutionEngine:
         slot = f"unwind:{unwind_of}" if unwind_of is not None else f"leg:{leg_index}"
         legs = policy.order_legs if policy is not None else (leg,)
         plan = {"policy_id": policy_id, "legs": [asdict(item) for item in legs],
+                "sequence": list(sequence if sequence is not None else range(len(legs))),
                 "contingency": asdict(policy.partial_fill_plan) if policy is not None else None,
                 "closing": closing if policy is None else None}
         encoded_plan = json.dumps(plan, sort_keys=True, default=str)
         qty = Fraction(payload["count"])
         price = Fraction(payload["price"])
         side = "buy_yes" if payload["side"] == "bid" else "sell_yes"
-        fee_reserve = max(leg.upfront_fee_usd, self._kalshi_fee_reserve(qty, price, side, leg.post_only))
+        fee_reserve = max(leg.upfront_fee_usd, KALSHI_EMPIRICAL_FEES.fee_reserve(qty, price, side, leg.post_only))
 
         def declined(reason: str):
             return payload, OrderSubmission(venue, SubmissionOutcome.NOT_SENT, None, reason=reason)
@@ -2570,7 +2630,7 @@ class UniversalExecutionEngine:
                     required = gross_binary_funding_required(venue, {}, pending) + qty * unit_cost + fee_reserve
                     for filled_side, filled_price, filled_qty, reserve_fee in ledger.conn.execute(
                         """SELECT o.side,o.limit_price,o.requested_qty,o.fee_reserve_usd FROM orders o
-                           WHERE o.venue=? AND json_extract(o.request_json,'$.subaccount')=?
+                           WHERE o.venue=? AND o.book='exchange' AND json_extract(o.request_json,'$.subaccount')=?
                            AND json_extract(o.request_json,'$.exchange_index')=? AND o.order_id IS NOT NULL
                            AND o.closing=0 AND EXISTS (
                                SELECT 1 FROM order_events e WHERE e.venue=o.venue AND e.order_id=o.order_id
@@ -2607,16 +2667,6 @@ class UniversalExecutionEngine:
         if sub.order_id is not None and (sub.confirmed_filled_qty != 0 or time_in_force == "ioc"):
             return payload, replace(self._recover_kalshi_instruction(instruction), recovered=False, reason=sub.reason)
         return payload, sub
-
-    @staticmethod
-    def _kalshi_fee_reserve(quantity: Fraction, price: Fraction, side: str, post_only: bool) -> Fraction:
-        lo, hi = (Fraction(0), price) if side == "buy_yes" else (price, Fraction(1))
-        peak = max(lo, min(Fraction(1, 2), hi))
-        model = (KALSHI_EMPIRICAL_FEES.maker_fee(peak, quantity) if post_only
-                 else KALSHI_EMPIRICAL_FEES.taker_fee_upfront(peak, quantity))
-        # One microdollar of model rounding per minimum fractional fill and up to a cent of
-        # unrecovered cumulative balance rounding (also covers nondirect accounts).
-        return model + quantity / 10_000 + Fraction(1, 100)
 
     def _observed_request(
         self, venue: VenueKind, method: str, path: str, *, channel: str,
@@ -3085,6 +3135,7 @@ class UniversalExecutionEngine:
                 is_accelerated=is_accelerated,
                 combo_signed_legs=signed_legs,
                 retained_payout_strip=pol.diagnostics.get("retained_payout_strip"),
+                wire_instruction_id=instruction,
             )
         )
 
@@ -3111,11 +3162,12 @@ class UniversalExecutionEngine:
         quote_id: str,
         accepted_at_ms: int,
         now_ms: int,
+        confirm_by_ms: int | None = None,
         dry_run: bool = True,
         entailment_graph: EntailmentCoverGraph | None = None,
     ) -> tuple[bool, str]:
         """Execute Rule 5.3(n)(iii)-(iv) last-look verification & `PUT .../confirm`."""
-        self.compliance.on_requester_acceptance(quote_id, accepted_at_ms=accepted_at_ms)
+        self.compliance.on_requester_acceptance(quote_id, accepted_at_ms=accepted_at_ms, confirm_by_ms=confirm_by_ms)
         ok, reason = self.compliance.can_confirm_last_look(
             quote_id,
             now_ms=now_ms,
@@ -3132,7 +3184,8 @@ class UniversalExecutionEngine:
             dry_run=dry_run,
         )
         if not conf_ok:
-            self.compliance.mark_terminal(quote_id, RFQQuoteLifecycleState.DECLINED)
+            if st.wire_instruction_id is None:
+                self.compliance.mark_terminal(quote_id, RFQQuoteLifecycleState.DECLINED)
             return False, conf_err or "confirm_failed"
         self.compliance.mark_confirmed_crossing_timer(quote_id, confirmed_at_ms=now_ms)
         return True, "confirmed_crossing_timer_active"
@@ -3153,6 +3206,8 @@ class UniversalExecutionEngine:
         Under gross collateral, cash stays locked until settlement/exit — NEVER booked prematurely as
         realized cash until `scoreboard.settle_open_position(...)`!
         """
+        if not is_paper_simulation:
+            raise ValueError("Native RFQ fills require attributed account order and fill evidence")
         if requester_side not in ("buy", "sell"):
             raise ValueError(f"requester_side must be 'buy' or 'sell', got {requester_side!r}")
         st = self.compliance.mark_terminal(quote_id, RFQQuoteLifecycleState.EXECUTED)
@@ -3203,6 +3258,111 @@ class UniversalExecutionEngine:
     # Priority Track 2: Variable-Quantity Fractional L2 Sub-Baskets & Lot Continuation
     # ------------------------------------------------------------------ #
 
+    def _cold_start_execution_order(self, policy: FundedPolicy) -> PrefixUnwindOrder:
+        """Value the incomplete prefixes when fill and future exit liquidity are uncalibrated."""
+        legs = policy.order_legs
+        settlements = policy.partial_fill_plan.prefix_acquired_payouts_by_world
+        if not settlements:
+            sides = {}
+            keys = [(leg.venue, leg.instrument_id) for leg in legs]
+            for key, leg in zip(keys, legs):
+                sides.setdefault(key, set()).add(leg.side)
+            shared = tuple(key for key, directions in sides.items() if len(directions) > 1)
+            rows = []
+            for payoff in product((Fraction(0), Fraction(1)), repeat=len(shared)):
+                joint = dict(zip(shared, payoff))
+                rows.append(tuple(
+                    (joint[key] if leg.side == "buy_yes" else 1 - joint[key]) if key in joint else Fraction(0)
+                    for key, leg in zip(keys, legs)
+                ))
+            settlements = tuple(rows)
+        purchase_costs = tuple(leg.limit_price if leg.side == "buy_yes" else 1 - leg.limit_price for leg in legs)
+        fees = tuple(max(leg.upfront_fee_usd,
+                         PMUS_EMPIRICAL_FEES.fee_reserve(leg.quantity, leg.limit_price, leg.side, leg.post_only, leg.is_combo)
+                         if leg.venue is VenueKind.PMUS else KALSHI_EMPIRICAL_FEES.fee_reserve(
+                             leg.quantity, leg.limit_price, leg.side, leg.post_only))
+                     for leg in legs)
+        full_losses = []
+        first_miss_losses = []
+        for world in settlements:
+            per_unit = tuple(cost - payout for cost, payout in zip(purchase_costs, world, strict=True))
+            full_losses.append(tuple(leg.quantity * loss + fee for leg, loss, fee in zip(legs, per_unit, fees)))
+            first_miss_losses.append(tuple(
+                max(Fraction(0), fee + loss * (
+                    leg.quantity - leg.min_trade_qty if loss >= 0 else leg.min_trade_qty
+                )) if leg.quantity > leg.min_trade_qty else Fraction(0)
+                for leg, loss, fee in zip(legs, per_unit, fees)
+            ))
+        return minimax_prefix_unwind_order(full_losses, first_miss_losses)
+
+    def _paper_basket_receipt(self, authorization_key: str) -> PolicyExecutionReceipt | None:
+        row = self.execution_ledger.conn.execute(
+            "SELECT action_json FROM decisions WHERE authorization_key=? AND arm='paper'", (authorization_key,),
+        ).fetchone()
+        if row is None:
+            return None
+        receipt = json.loads(row[0])["receipt"]
+        receipt["order_ids"] = tuple(receipt["order_ids"])
+        receipt["submitted_payloads"] = tuple(receipt["submitted_payloads"])
+        receipt["disputed_fee_amounts_usd"] = tuple(receipt["disputed_fee_amounts_usd"])
+        return PolicyExecutionReceipt(**receipt)
+
+    def _commit_paper_basket(
+        self, *, policy: FundedPolicy, authorization_key: str, receipt: PolicyExecutionReceipt,
+        attempts: Sequence[tuple[int, dict[str, Any], Fraction, Fraction, Fraction]],
+        at_ms: int, context: Mapping[str, Any], alternatives: Sequence[Mapping[str, Any]],
+    ) -> tuple[PolicyExecutionReceipt, bool]:
+        """Commit the hypothesis and its simulated order facts to the ledger's paper book."""
+        ledger = self.execution_ledger
+        with ledger.transaction():
+            prior = self._paper_basket_receipt(authorization_key)
+            if prior is not None:
+                return prior, False
+            ids, wires = [], []
+            for index, wire, *_ in attempts:
+                identity = "paper-" + sha256_canonical((authorization_key, index))[:32]
+                ids.append(identity)
+                wires.append({**wire, "client_order_id": identity} if "client_order_id" in wire else wire)
+            receipt = replace(receipt, order_ids=tuple(ids), submitted_payloads=tuple(wires))
+            decision = ledger.record_decision(
+                policy=policy.policy_id, commit_sha=str(context.get("git_sha", "")), arm="paper",
+                action={"policy": asdict(policy), "leg_sequence": [i for i, *_ in attempts], "receipt": asdict(receipt)},
+                state={**context, "free_bp_by_venue": {v.value: str(amount) for v, amount in self.free_bp_by_venue.items()},
+                       "owned_inventory": [asdict(lot) for lot in self.owned_inventory]},
+                alternatives=alternatives, ts_ms=at_ms, authorization_key=authorization_key,
+            )
+            for identity, wire, (index, _, qty, price, fee) in zip(ids, wires, attempts, strict=True):
+                leg = policy.order_legs[index]
+                tif = "gtc" if leg.post_only else "ioc"
+                route = "/v2/orders" if leg.venue is VenueKind.PMUS else "/trade-api/v2/portfolio/events/orders"
+                instruction = ledger.record_order_intent(
+                    venue=leg.venue, decision_id=decision, client_key=identity, instruction_slot=f"leg:{index}",
+                    path=route, payload=wire, instrument_id=leg.instrument_id, side=leg.side,
+                    limit_price=leg.limit_price, requested_qty=leg.quantity, time_in_force=tif,
+                    post_only=leg.post_only, book="paper", fee_reserve_usd=leg.upfront_fee_usd,
+                    submitted_at_ms=at_ms,
+                )
+                fills = (Fill(
+                    leg.venue, identity, identity + ":fill", leg.instrument_id,
+                    qty if leg.side == "buy_yes" else -qty, price, frozenset({FeeAssertion(fee, None)}),
+                    not leg.post_only, None, book="paper",
+                ),) if qty else ()
+                state = (OrderLifecycleState.FILLED if qty == leg.quantity else
+                         OrderLifecycleState.WORKING if leg.post_only else OrderLifecycleState.EXPIRED)
+                leaves = leg.quantity - qty if state is OrderLifecycleState.WORKING else Fraction(0)
+                observed = OrderObservation(
+                    leg.venue, identity, state, leg.quantity, qty, leaves, price if qty else None, None,
+                    None, "paper", instrument_id=leg.instrument_id,
+                )
+                obs_id = ledger.record_observation(
+                    leg.venue, "paper_order", {"order_id": identity, "filled_qty": str(qty), "state": state.value},
+                    recv_ts_ms=at_ms, request={"instruction_id": instruction, "decision_id": decision},
+                )
+                ledger.record_submission_result(instruction, OrderSubmission(
+                    leg.venue, SubmissionOutcome.ACCEPTED, identity, (observed,), fills, instruction_id=instruction,
+                ), obs_id)
+            return receipt, True
+
     def execute_subbasket_or_structural_policy(
         self,
         policy: FundedPolicy,
@@ -3210,7 +3370,9 @@ class UniversalExecutionEngine:
         authorization_id: str | None = None,
         dry_run: bool = True,
         simulated_leg_fill_mask: Sequence[bool] | None = None,
-        current_books_by_instrument: Mapping[str, OrderBookLadder] | None = None,
+        current_books_by_instrument: Mapping[tuple[VenueKind, str], OrderBookLadder] | None = None,
+        decision_context: Mapping[str, Any] | None = None,
+        available_alternatives: Sequence[Mapping[str, Any]] = (),
         max_unwind_slippage_usd_per_contract: float = 0.05,
         now_ms: int | None = None,
     ) -> PolicyExecutionReceipt:
@@ -3223,23 +3385,31 @@ class UniversalExecutionEngine:
         - On full fill: records open locked position (`open_locked_floor_pnl_usd` + `open_locked_bp_usd`)
           rather than prematurely booking unrealized settlement profit as cash!
         """
-        ok, reason = self.validate_funded_policy(policy, now_ms=now_ms)
         is_sim = dry_run or not self._armed
+        paper_key = json.dumps(["paper_basket", authorization_id]) if is_sim and authorization_id is not None else None
+        if paper_key is not None:
+            previous = self._paper_basket_receipt(paper_key)
+            if previous is not None:
+                return previous
+        ok, reason = self.validate_funded_policy(policy, now_ms=now_ms)
         if not ok:
             return self._blocked_order_policy(policy, authorization_id, is_sim, reason)
 
         abstention = self._quote_probe_assignment(policy, authorization_id, paper=is_sim, now_ms=now_ms)
         if abstention is not None:
             return abstention
-        # Order legs by Pillar 2 global n!-optimal Execution Fragility Index (real L2 depth-ratio fill prob!)
-        ordered_indices = list(range(len(policy.order_legs)))
-        if not is_sim and all(leg.venue is VenueKind.PMUS for leg in policy.order_legs):
-            key = _order_authorization_key(VenueKind.PMUS, policy.policy_id, authorization_id)
-            previous = self.execution_ledger.decision_instruction(key, "leg:0")
-            if previous is not None:
-                sequence = json.loads(previous["action_json"])["sequence"]
-                if sorted(sequence) == list(range(len(policy.order_legs))):
-                    ordered_indices = sequence
+        ordered_indices = None
+        if not is_sim:
+            for venue in dict.fromkeys(leg.venue for leg in policy.order_legs):
+                key = _order_authorization_key(venue, policy.policy_id, authorization_id)
+                previous = self.execution_ledger.decision_instruction(key, "leg:0")
+                if previous is not None:
+                    sequence = json.loads(previous["action_json"]).get("sequence")
+                    if sequence is not None and sorted(sequence) == list(range(len(policy.order_legs))):
+                        ordered_indices = sequence
+                        break
+        if ordered_indices is None:
+            ordered_indices = self._cold_start_execution_order(policy).leg_indices
 
         order_ids: list[str] = []
         payloads: list[dict[str, Any]] = []
@@ -3248,6 +3418,7 @@ class UniversalExecutionEngine:
         total_fees = 0.0
         total_bp = 0.0
         missed = False
+        paper_attempts: list[tuple[int, dict[str, Any], Fraction, Fraction, Fraction]] = []
 
         for step_idx, leg_idx in enumerate(ordered_indices):
             leg = policy.order_legs[leg_idx]
@@ -3267,7 +3438,7 @@ class UniversalExecutionEngine:
             elif leg.venue is VenueKind.KALSHI:
                 payload, parsed = self._submit_kalshi_v2_order(
                     leg, time_in_force=tif, dry_run=dry_run, policy_id=policy.policy_id,
-                    authorization_id=authorization_id, policy=policy, leg_index=leg_idx,
+                    authorization_id=authorization_id, policy=policy, leg_index=leg_idx, sequence=ordered_indices,
                 )
             else:
                 missed = True
@@ -3289,7 +3460,9 @@ class UniversalExecutionEngine:
             state = parsed.state if isinstance(parsed, OrderSubmission) else parsed.lifecycle_state
             actual_q, actual_px, actual_fee = _booking_amounts(parsed, leg)
             if force_miss:
-                actual_q = Fraction(0)
+                actual_q = actual_fee = Fraction(0)
+            if paper_key is not None:
+                paper_attempts.append((leg_idx, payload, actual_q, actual_px, actual_fee))
             if actual_q > 0:
                 filled_legs.append((leg, actual_q, actual_px, actual_fee, parsed.instruction_id if isinstance(parsed, OrderSubmission) else None))
                 total_fees += float(actual_fee)
@@ -3309,6 +3482,28 @@ class UniversalExecutionEngine:
                 break
 
         now_ts = now_ms if now_ms is not None else int(time.time() * 1000)
+        cash_adjustment = Fraction(0)
+        for leg, q_f, px_f, fee_f, _ in filled_legs:
+            reference = leg.planned_average_price if leg.planned_average_price is not None else leg.limit_price
+            sign = 1 if leg.side == "sell_yes" else -1
+            cash_adjustment += sign * q_f * (px_f - reference) + leg.upfront_fee_usd - fee_f
+        filled_floor = policy.settlement_floor_usd + float(cash_adjustment)
+        paper_receipt = None
+        if paper_key is not None:
+            paper_receipt, committed = self._commit_paper_basket(
+                policy=policy, authorization_key=paper_key, attempts=paper_attempts, at_ms=now_ts,
+                context=decision_context or {}, alternatives=available_alternatives,
+                receipt=PolicyExecutionReceipt(
+                    policy_id=policy.policy_id, strategy_family=policy.strategy_family, accepted=not missed, dry_run=True,
+                    status="aborted_partial_fill" if missed else "completed_full_basket_open_locked",
+                    order_ids=(), submitted_payloads=(), upfront_fees_usd=total_fees, buying_power_used_usd=total_bp,
+                    expected_settlement_floor_usd=policy.settlement_floor_usd if missed else filled_floor,
+                    realized_or_simulated_pnl_usd=-total_fees if missed else 0.0,
+                    block_reason="partial_fill_contingency_triggered" if missed else None,
+                ),
+            )
+            if not committed:
+                return paper_receipt
         books_map = current_books_by_instrument or {}
         if missed:
             # Reconcile EVERY actually filled contract (`actual_q > 0`), price unwinds strictly via
@@ -3323,14 +3518,14 @@ class UniversalExecutionEngine:
                 residual_q = actual_q
                 if not is_sim:
                     unwind_side = "sell_yes" if leg.side == "buy_yes" else "buy_yes"
-                    bk = books_map.get(leg.instrument_id)
+                    bk = books_map.get((leg.venue, leg.instrument_id))
                     temp_lot = InventoryLot(
                         venue=leg.venue,
                         instrument_id=leg.instrument_id,
                         net_qty=(actual_q if leg.side == "buy_yes" else -actual_q),
                         avg_entry_price=actual_px,
                         is_combo=leg.is_combo,
-                        lot_id=f"partial_unhedged:{policy.policy_id}:{leg.instrument_id}",
+                        lot_id=f"partial_unhedged:{policy.policy_id}:{leg.venue.value}:{leg.instrument_id}",
                         acquired_at_ms=now_ts,
                     )
                     cont_opts = evaluate_lot_continuation_actions(
@@ -3367,7 +3562,7 @@ class UniversalExecutionEngine:
                             u_payload, u_parsed = self._submit_kalshi_v2_order(
                                 unwind_leg, time_in_force="ioc", dry_run=False, reduce_only=True, closing=True,
                                 policy_id=policy.policy_id, authorization_id=authorization_id, policy=policy,
-                                unwind_of=original_instruction,
+                                unwind_of=original_instruction, sequence=ordered_indices,
                             )
                         if isinstance(u_parsed, OrderSubmission) and u_parsed.outcome is not SubmissionOutcome.NOT_SENT:
                             deferred = self._order_receipt_if_deferred(
@@ -3400,7 +3595,7 @@ class UniversalExecutionEngine:
                             net_qty=q_signed,
                             avg_entry_price=actual_px,
                             is_combo=leg.is_combo,
-                            lot_id=f"partial_unhedged:{policy.policy_id}:{leg.instrument_id}",
+                            lot_id=f"partial_unhedged:{policy.policy_id}:{leg.venue.value}:{leg.instrument_id}",
                             acquired_at_ms=now_ts,
                         )
                     )
@@ -3415,7 +3610,7 @@ class UniversalExecutionEngine:
                 is_paper_simulation=is_sim,
                 reason=f"partial_fill_aborted_after_{len(filled_legs)}_of_{len(policy.order_legs)}_legs",
             )
-            rec = PolicyExecutionReceipt(
+            rec = paper_receipt or PolicyExecutionReceipt(
                 policy_id=policy.policy_id,
                 strategy_family=policy.strategy_family,
                 accepted=False,
@@ -3443,7 +3638,7 @@ class UniversalExecutionEngine:
                     net_qty=q_signed,
                     avg_entry_price=actual_px,
                     is_combo=leg.is_combo,
-                    lot_id=f"{policy.policy_id}:{leg.instrument_id}",
+                    lot_id=f"{policy.policy_id}:{leg.venue.value}:{leg.instrument_id}",
                     acquired_at_ms=now_ts,
                 )
             )
@@ -3454,12 +3649,6 @@ class UniversalExecutionEngine:
 
         # Full quantities preserve settlement exposure; actual execution prices & fees shift
         # every settlement world's P&L by the exact signed cash-and-fee difference.
-        cash_adjustment = Fraction(0)
-        for leg, q_f, px_f, fee_f, _ in filled_legs:
-            reference = leg.planned_average_price if leg.planned_average_price is not None else leg.limit_price
-            sign = 1 if leg.side == "sell_yes" else -1
-            cash_adjustment += sign * q_f * (px_f - reference) + leg.upfront_fee_usd - fee_f
-        filled_floor = policy.settlement_floor_usd + float(cash_adjustment)
         self.scoreboard.record_open_locked_position(
             position_id=f"basket:{policy.policy_id}:{now_ts}",
             policy_id=policy.policy_id,
@@ -3471,7 +3660,7 @@ class UniversalExecutionEngine:
             is_paper_simulation=is_sim,
             note="paper_full_basket_open_locked" if is_sim else "live_full_basket_open_locked",
         )
-        rec = PolicyExecutionReceipt(
+        rec = paper_receipt or PolicyExecutionReceipt(
             policy_id=policy.policy_id,
             strategy_family=policy.strategy_family,
             accepted=True,
@@ -4372,12 +4561,73 @@ class UniversalExecutionEngine:
     # End-to-End Cycle Execution Over Stage 2 `ControllerCycleSummary`
     # ------------------------------------------------------------------ #
 
+    def price_market_snapshot(
+        self,
+        controller: UniversalBothSidesController,
+        snapshot: UniversalSnapshot,
+        *,
+        s1_inquiry_consumer: S1SettlementInquiryConsumer | None = None,
+        max_standalone_drawdown_usd: float | None = None,
+        demand_tape: Path | None = None,
+        ingestor: Any | None = None,
+        while_pricing: Callable[[Callable[[], ControllerCycleSummary]], ControllerCycleSummary] | None = None,
+        semantic_search: SemanticSearchPublication | None = None,
+    ) -> tuple[ControllerCycleSummary, dict[tuple[VenueKind, str], OrderBookLadder], int]:
+        """Use the current bankroll and the published observation to price one funded decision."""
+        self.register_known_combo_legs(snapshot.rfqs)
+        books = {(m.venue, m.market_id): m.orderbook for m in snapshot.all_markets
+                 if m.orderbook is not None and m.executable}
+        demand = aggregate_public_rfq_cover_demand(
+            snapshot_rfqs=snapshot.rfqs, snapshot_rfq_trades=snapshot.rfq_trades, tape_db_path=demand_tape,
+            ingestor=ingestor, snapshot_captured_at_ms=snapshot.as_of_ms,
+            snapshot_books_by_id={mid: book for (venue, mid), book in books.items() if venue is VenueKind.PMUS},
+        )
+        cont_bounds = estimate_public_print_price_ranges(
+            snapshot_rfqs=snapshot.rfqs, snapshot_rfq_trades=snapshot.rfq_trades, tape_db_path=demand_tape,
+        )
+        board = self.scoreboard
+        recovered_hours = sum(board.capital_recovery_hours)
+        empirical_rate = None
+        if recovered_hours > 0 and board.completed_trades_count > 0 and board.completed_position_realized_pnl_usd > 0:
+            average_hours = recovered_hours / len(board.capital_recovery_hours)
+            empirical_rate = board.completed_position_realized_pnl_usd / (
+                board.completed_trades_count * average_hours * max(1.0, float(self.risk.total_current_equity))
+            )
+        try:
+            pmus_budget = self.pmus_sizing_budget()
+        except (httpx.HTTPError, ValueError) as exc:
+            print(f"PMUS sizing awaits account reconciliation: {exc}", file=sys.stderr)
+            pmus_budget = Fraction(0)
+        while True:
+            inventory = tuple(self.owned_inventory)
+            obligations = self.all_committed_obligations()
+            free = dict(self.free_bp_by_venue)
+            equity = self.risk.total_current_equity
+            fill_models = dict(self.fill_tilt_learners)
+
+            def price() -> ControllerCycleSummary:
+                return controller.run_cycle(
+                    snapshot, owned_inventory=inventory, committed_obligations=obligations,
+                    free_bp_by_venue={**free, VenueKind.PMUS: pmus_budget}, bankroll_equity_usd=equity,
+                    empirical_realized_rate_per_dollar_hour=empirical_rate, empirical_fill_tilt_by_market=fill_models,
+                    public_rfq_trade_cover_value_by_market=demand, public_continuation_proxy_by_rfq=cont_bounds,
+                    quote_exploration=self.quote_exploration, max_standalone_drawdown_usd=max_standalone_drawdown_usd,
+                    s1_inquiry_consumer=s1_inquiry_consumer,
+                    semantic_search=semantic_search, search_inline=False,
+                )
+
+            summary = while_pricing(price) if while_pricing else price()
+            if (tuple(self.owned_inventory), self.all_committed_obligations(), self.free_bp_by_venue,
+                    self.risk.total_current_equity) == (inventory, obligations, free, equity):
+                return summary, books, len(demand)
+            pmus_budget = self.pmus_sizing_budget()
+
     def process_controller_cycle(
         self,
         summary: ControllerCycleSummary,
         *,
         rfq_constituents_by_id: Mapping[str, Sequence[str]] | None = None,
-        current_books_by_instrument: Mapping[str, OrderBookLadder] | None = None,
+        current_books_by_instrument: Mapping[tuple[VenueKind, str], OrderBookLadder] | None = None,
         dry_run: bool = True,
     ) -> list[PolicyExecutionReceipt]:
         """Consume a Stage 2 `ControllerCycleSummary` strictly via Pillar 7+8 Coupled Sequence Allocation.
@@ -4393,6 +4643,23 @@ class UniversalExecutionEngine:
         ent_graph = summary.discovery.entailment_graph if summary.discovery is not None else None
         self.compliance.expire_stale_quotes(summary.captured_at_ms)
         cycle_receipts: list[PolicyExecutionReceipt] = []
+        semantic_decisions = tuple(
+            {"decision_id": d.decision_id, "action": d.action_kind.value, "scope_supervision": evidence}
+            for d in summary.decisions if (evidence := d.diagnostics.get("scope_supervision"))
+        )
+        if semantic_decisions:
+            ledger = self.execution_ledger
+            observation_key = json.dumps(
+                ["s1_scope_verification", summary.snapshot_id, sha256_canonical(semantic_decisions)]
+            )
+            with ledger.transaction():
+                if ledger.conn.execute("SELECT 1 FROM decisions WHERE authorization_key=?", (observation_key,)).fetchone() is None:
+                    ledger.record_decision(
+                        policy="s1_scope_verification", commit_sha="", ts_ms=summary.available_at_ms,
+                        arm="paper_observation" if dry_run or not self._armed else "exchange_observation",
+                        action={}, state={"snapshot_id": summary.snapshot_id}, alternatives=semantic_decisions,
+                        authorization_key=observation_key,
+                    )
 
         seq_alloc = summary.sequence_allocation
         selected_ids: set[str] | None = (
@@ -4472,7 +4739,11 @@ class UniversalExecutionEngine:
             if plan.policy.executable_ready and max(ask_floor, inc_surplus) > 1e-6:
                 cycle_receipts.append(execute_rfq(plan))
 
-        # Phase 2B: Selected Sub-Baskets, Single-Venue Structural Clusters & Tier-2 Funded Statistical Trades
+        decision_ms = summary.available_at_ms if summary.available_at_ms is not None else summary.captured_at_ms
+        alternatives = tuple({"decision_id": d.decision_id, "action": d.action_kind.value,
+                              "net_floor_usd": d.certified_net_surplus_upfront_usd}
+                             for d in summary.decisions)
+        # Phase 2B: Selected structural and funded statistical policies.
         for dec in summary.decisions:
             if (
                 dec.action_kind in (DecisionActionKind.ACT_STRUCTURAL_ARB, DecisionActionKind.ACT_FUNDED_STATISTICAL)
@@ -4480,13 +4751,22 @@ class UniversalExecutionEngine:
             ):
                 if selected_ids is not None and dec.decision_id not in selected_ids:
                     continue
+                bracket = dec.verified_bracket
                 cycle_receipts.append(
                     self.execute_subbasket_or_structural_policy(
                         dec.funded_policy,
                         authorization_id=json.dumps([summary.snapshot_id, dec.decision_id]),
                         dry_run=dry_run,
                         current_books_by_instrument=current_books_by_instrument,
-                        now_ms=summary.captured_at_ms,
+                        now_ms=decision_ms,
+                        decision_context={
+                            "snapshot_id": summary.snapshot_id, "snapshot_available_at_ms": decision_ms,
+                            "scope_input_digest": bracket.input_digest if bracket is not None else None,
+                            "obs_deps": sorted(dec.provenance_tag.obs_deps),
+                            "rule_deps": sorted(dec.provenance_tag.rule_deps),
+                            "hyp_deps": sorted(dec.provenance_tag.hyp_deps),
+                        },
+                        available_alternatives=alternatives,
                     )
                 )
 
@@ -4572,110 +4852,141 @@ class UniversalExecutionEngine:
     # Live RFQ Quote Acceptance Poller & Checkpoint Persistence
     # ------------------------------------------------------------------ #
 
-    def poll_active_rfq_quotes(
-        self,
-        *,
-        now_ms: int | None = None,
-        dry_run: bool = True,
+    def _record_rfq_order_or_delete(
+        self, status: PmusQuoteObservation, raw: Mapping[str, Any], instruction_id: int, source_obs_id: int,
+    ) -> None:
+        """Bind the generated maker order to its source while closing the RFQ information barrier."""
+        if status.status == "QUOTE_STATUS_EXECUTED" and status.maker_order_id is None:
+            return
+        if status.status not in ("QUOTE_STATUS_EXECUTED", "QUOTE_STATUS_DELETED"):
+            return
+        ledger = self.execution_ledger
+        with ledger.transaction():
+            previous = ledger.conn.execute("""SELECT channel, payload_json FROM observations
+                WHERE channel IN ('rfq_order','quote_terminal')
+                  AND json_extract(request_json,'$.instruction_id')=? ORDER BY obs_id""", (instruction_id,)).fetchall()
+            if status.maker_order_id:
+                prior_ids = {json.loads(payload).get("creatorOrderId") for channel, payload in previous
+                             if channel == "rfq_order"}
+                if prior_ids and prior_ids != {status.maker_order_id}:
+                    raise ValueError(f"Conflicting maker order IDs for quote {status.quote_id}")
+                if not prior_ids:
+                    ledger.record_observation(VenueKind.PMUS, "rfq_order", raw,
+                        request={"instruction_id": instruction_id, "source_obs_id": source_obs_id})
+            if not any(channel == "quote_terminal" for channel, _ in previous):
+                ledger.record_observation(VenueKind.PMUS, "quote_terminal", raw,
+                    request={"instruction_id": instruction_id, "source_obs_id": source_obs_id})
+
+    def _apply_rfq_quote_observation(
+        self, raw: Mapping[str, Any], *, recv_ms: int, now_ms: int, dry_run: bool,
+        entailment_graph: EntailmentCoverGraph | None = None,
+    ) -> tuple[str, str] | None:
+        try:
+            observed = decode_pmus_quote(raw)
+        except SchemaMismatch:
+            return None
+        q = self.compliance.quotes.get(observed.quote_id)
+        if q is None or q.rfq_id != observed.rfq_id or observed.symbol not in (None, q.combo_symbol):
+            return None
+        qid = q.quote_id
+        if q.wire_instruction_id is not None:
+            obs = self.execution_ledger.record_observation(VenueKind.PMUS, "rfq_quote_status", raw, recv_ts_ms=recv_ms)
+            self._record_rfq_order_or_delete(observed, raw, q.wire_instruction_id, obs)
+
+        if observed.status == "QUOTE_STATUS_EXECUTED" and q.reserves_cover:
+            if observed.maker_order_id is None:
+                return qid, "paired_submission_awaits_maker_order_id"
+            q.maker_order_id = observed.maker_order_id
+            q.state = RFQQuoteLifecycleState.ORDER_SUBMITTED
+            return qid, "maker_order_observed"
+        if observed.status == "QUOTE_STATUS_DELETED" and q.is_information_barrier_active:
+            self.compliance.mark_terminal(qid, RFQQuoteLifecycleState.DECLINED)
+            return qid, "quote_deleted"
+        if observed.status == "QUOTE_STATUS_CONFIRMED" and q.is_information_barrier_active:
+            q.state = RFQQuoteLifecycleState.CONFIRMED_CROSSING_TIMER
+            q.crossing_timer_deadline_ms = observed.execution_at_ms
+            return qid, "confirmed_by_exchange"
+        if observed.status != "QUOTE_STATUS_ACCEPTED" or q.state is not RFQQuoteLifecycleState.QUOTED:
+            return None
+
+        accepted, deadline = observed.accepted_at_ms, observed.confirm_by_ms
+        if accepted is None or deadline is None or not q.quoted_at_ms <= accepted <= recv_ms <= now_ms:
+            return qid, "acceptance_clock_unresolved"
+        if (observed.symbol is None or observed.accepted_side not in ("SIDE_BUY", "SIDE_SELL")
+                or observed.accepted_qty is None):
+            return qid, "acceptance_terms_unresolved"
+        expected_price = q.buy_price_requester if observed.accepted_side == "SIDE_BUY" else q.sell_price_requester
+        if (observed.accepted_price != Fraction(_format_price_decimal(as_fraction(expected_price), 4))
+                or not 0 < observed.accepted_qty <= as_fraction(q.quantity_contracts)):
+            return qid, "acceptance_terms_exceed_funded_quote"
+        ok, reason = self.handle_rfq_acceptance_last_look(
+            quote_id=qid, accepted_at_ms=accepted, now_ms=now_ms, confirm_by_ms=deadline,
+            dry_run=dry_run, entailment_graph=entailment_graph,
+        )
+        return qid, "confirmed" if ok else reason
+
+    def service_rfq_quote_events(
+        self, events: Sequence[Mapping[str, Any]], *, now_ms: int | None = None, dry_run: bool = True,
+        entailment_graph: EntailmentCoverGraph | None = None,
     ) -> dict[str, str]:
-        """Poll verbatim PMUS `GET /v1/rfqs/quotes?rfqId=<id>` for every active quote and auto-expire stale quotes.
-
-        Triggers `handle_rfq_acceptance_last_look()` on requester acceptance, `finalize_rfq_trade_execution()`
-        on execution, and `mark_terminal()` on expiry/decline so constituent legs & cover lots never deadlock.
-        """
-        now = now_ms if now_ms is not None else int(time.time() * 1000)
+        """Apply native quote observations in receipt order on the execution owner."""
         transitions: dict[str, str] = {}
-        for qid in self.compliance.expire_stale_quotes(now):
-            transitions[qid] = "auto_expired"
-
-        if self.creds is None or self.creds.pmus is None:
-            return transitions
-
-        active_quotes = [q for q in self.compliance.quotes.values() if q.is_information_barrier_active]
-        if not active_quotes:
-            return transitions
-
-        # Group by rfq_id to minimize GET calls
-        by_rfq: dict[str, list[ActiveRFQQuoteState]] = {}
-        for q in active_quotes:
-            by_rfq.setdefault(q.rfq_id, []).append(q)
-
-        path = "/v1/rfqs/quotes"
-        for rfq_id, q_list in by_rfq.items():
-            try:
-                hdrs = {**self.creds.pmus.sign_headers("GET", path), "User-Agent": USER_AGENT}
-                resp = self.http.get(f"{PMUS_API}{path}", params={"rfqId": rfq_id}, headers=hdrs)
-                if resp.status_code != 200:
-                    continue
-                remote_quotes = {
-                    str(item.get("quoteId") or item.get("id") or ""): item
-                    for item in (resp.json().get("quotes") or [])
-                    if isinstance(item, Mapping)
-                }
-            except Exception:
+        for event in events:
+            payload = event["payload"]
+            raw = payload.get("quote")
+            if not isinstance(raw, Mapping):
                 continue
-
-            for q in q_list:
-                rem = remote_quotes.get(q.quote_id)
-                if rem is None:
+            if event["event_type"] == "quoteAccepted" and payload.get("confirmationDeadline"):
+                deadline = payload["confirmationDeadline"]
+                if raw.get("confirmationDeadline") not in (None, deadline):
                     continue
-                st_raw = str(rem.get("status") or rem.get("state") or "").upper()
-                if any(tok in st_raw for tok in ("ACCEPT", "LAST_LOOK")) and q.state is RFQQuoteLifecycleState.QUOTED:
-                    ok, msg = self.handle_rfq_acceptance_last_look(
-                        quote_id=q.quote_id,
-                        accepted_at_ms=now,
-                        now_ms=now,
-                        dry_run=dry_run,
-                    )
-                    transitions[q.quote_id] = f"last_look:{'confirmed' if ok else msg}"
-                elif any(tok in st_raw for tok in ("EXEC", "FILL", "MATCH")):
-                    side_raw = str(rem.get("requesterSide") or rem.get("aggressorSide") or "buy").lower()
-                    req_side = "sell" if "sell" in side_raw else "buy"
-                    exec_px = float(
-                        _frac(rem.get("executionPrice") or rem.get("price"))
-                        or (q.buy_price_requester if req_side == "buy" else q.sell_price_requester)
-                    )
-                    c_fee = float(
-                        PMUS_EMPIRICAL_FEES.maker_fee(
-                            Fraction(min(0.9999, max(0.0001, exec_px))).limit_denominator(10_000),
-                            Fraction(q.quantity_contracts).limit_denominator(10_000),
-                            is_combo=True,
-                        )
-                    )
-                    cover_lots = [
-                        l for l in self.owned_inventory
-                        if (l.lot_id or f"{l.venue.value}:{l.instrument_id}") in q.cover_lot_ids
-                    ]
-                    if cover_lots:
-                        best_basis = None
-                        for cl in cover_lots:
-                            enc_cl = compute_lot_encumbrance_and_proceeds(
-                                cl,
-                                owned_inventory=self.owned_inventory,
-                                committed_obligations=self.compliance.active_committed_obligations(),
-                            )
-                            orig_c = float(cl.avg_entry_price) if cl.net_qty > 0 else (1.0 - float(cl.avg_entry_price))
-                            marg_c = max(0.0, min(orig_c, enc_cl.unrecovered_cost_basis_usd / max(1e-9, q.quantity_contracts)))
-                            if best_basis is None or marg_c < best_basis:
-                                best_basis = marg_c
-                        cover_cost = best_basis if best_basis is not None else 0.0
-                    else:
-                        cover_cost = 0.0
-                    self.finalize_rfq_trade_execution(
-                        quote_id=q.quote_id,
-                        executed_at_ms=now,
-                        execution_price=exec_px,
-                        combo_fee_usd=c_fee,
-                        cover_unit_cost_usd=cover_cost,
-                        requester_side=req_side,
-                        is_paper_simulation=(dry_run or not self._armed),
-                    )
-                    transitions[q.quote_id] = f"executed:{req_side}@{exec_px:.4f}"
-                elif any(tok in st_raw for tok in ("EXPIRE", "CANCEL", "DECLIN", "REJECT")):
-                    term = RFQQuoteLifecycleState.EXPIRED if "EXPIRE" in st_raw or "CANCEL" in st_raw else RFQQuoteLifecycleState.DECLINED
-                    self.compliance.mark_terminal(q.quote_id, term)
-                    transitions[q.quote_id] = f"terminal:{term.value}"
+                raw = {**raw, "confirmationDeadline": deadline}
+            now = int(time.time() * 1000) if now_ms is None else now_ms
+            transition = self._apply_rfq_quote_observation(
+                raw, recv_ms=event["received_at_ms"], now_ms=now, dry_run=dry_run, entailment_graph=entailment_graph,
+            )
+            if transition:
+                transitions[transition[0]] = transition[1]
+        self.compliance.expire_stale_quotes(int(time.time() * 1000) if now_ms is None else now_ms)
         return transitions
+
+    def recover_active_rfq_quotes(
+        self, *, dry_run: bool = True, entailment_graph: EntailmentCoverGraph | None = None,
+    ) -> dict[str, str]:
+        """Recover exact quote versions after stream startup, a gap, or an unresolved confirmation."""
+        if self.creds is None or self.creds.pmus is None:
+            return {}
+        transitions: dict[str, str] = {}
+        active = {q.rfq_id for q in self.compliance.quotes.values() if q.wire_instruction_id is not None
+                  and q.is_information_barrier_active}
+        for rfq_id in sorted(active):
+            params = {"rfqId": rfq_id, "userFilter": "USER_FILTER_SELF"}
+            body = self._read_account_evidence(VenueKind.PMUS, "/v1/rfqs/quotes", "quote_lookup", params)
+            for raw in body.get("quotes", ()) if body else ():
+                if not isinstance(raw, Mapping):
+                    continue
+                now = int(time.time() * 1000)
+                transition = self._apply_rfq_quote_observation(
+                    raw, recv_ms=now, now_ms=now, dry_run=dry_run, entailment_graph=entailment_graph,
+                )
+                if transition:
+                    transitions[transition[0]] = transition[1]
+        return transitions
+
+    def _retire_reconciled_rfq_orders(self, reported_positions: Mapping[str, Fraction]) -> None:
+        pending = [q for q in self.compliance.quotes.values()
+                   if q.state is RFQQuoteLifecycleState.ORDER_SUBMITTED and q.maker_order_id]
+        if not pending:
+            return
+        ledger = self.execution_ledger
+        with ledger.transaction(read_only=True):
+            projected_positions = ledger.net_positions(VenueKind.PMUS)
+            unresolved = set(ledger.unsettled_order_ids(VenueKind.PMUS))
+            for q in pending:
+                if q.maker_order_id in unresolved or not ledger.order_knowledge(VenueKind.PMUS, q.maker_order_id).state.is_terminal:
+                    continue
+                if reported_positions.get(q.combo_symbol, Fraction(0)) == projected_positions.get(q.combo_symbol, Fraction(0)):
+                    self.compliance.mark_terminal(q.quote_id, RFQQuoteLifecycleState.ORDER_RECONCILED)
 
     def save_checkpoint(self, path: Path | str = Path("data/universal_executor_checkpoint.json")) -> Path:
         """Persist inventory, active RFQ barriers, and scoreboard state across daemon restarts."""
@@ -4732,9 +5043,11 @@ class UniversalExecutionEngine:
                     "quote_expiry_ms": q.quote_expiry_ms,
                     "last_look_deadline_ms": q.last_look_deadline_ms,
                     "crossing_timer_deadline_ms": q.crossing_timer_deadline_ms,
+                    "wire_instruction_id": q.wire_instruction_id,
+                    "maker_order_id": q.maker_order_id,
                 }
                 for q in self.compliance.quotes.values()
-                if q.is_information_barrier_active
+                if q.reserves_cover
             ],
             "live_completed_realized_pnl_usd": self.scoreboard.live_completed_realized_pnl_usd,
             "paper_completed_realized_pnl_usd": self.scoreboard.paper_completed_realized_pnl_usd,
@@ -4886,6 +5199,8 @@ class UniversalExecutionEngine:
                     quote_expiry_ms=q.get("quote_expiry_ms"),
                     last_look_deadline_ms=q.get("last_look_deadline_ms"),
                     crossing_timer_deadline_ms=q.get("crossing_timer_deadline_ms"),
+                    wire_instruction_id=q.get("wire_instruction_id"),
+                    maker_order_id=q.get("maker_order_id"),
                     combo_signed_legs=signed_l,
                     retained_payout_strip=(
                         (
@@ -5283,26 +5598,19 @@ def aggregate_public_rfq_cover_demand(
                             seen_trade_ids.add(tid_s)
                         prints.append((str(sym), float(px), float(qty), int(ex_ts or 0), str(agg_s or "")))
 
-            # Causal observation-time alignment: prefer explicit `capture_completed_at_ms`, falling back to
-            # the next snapshot's `captured_at_ms` for legacy serial tapes so a book is NEVER matched backward!
+            # Only a capture with a known publication clock can supply an as-of book.
             conn.execute("CREATE TEMP TABLE IF NOT EXISTS demand_markets(id TEXT PRIMARY KEY)")
             conn.execute("DELETE FROM demand_markets")
             mids_needed = {m for legs in combo_to_signed_legs.values() for m, _ in legs}
             if mids_needed:
                 conn.executemany("INSERT OR IGNORE INTO demand_markets VALUES (?)", ((mid,) for mid in mids_needed))
-                snap_cols = {col[1] for col in conn.execute("PRAGMA table_info(snapshots)").fetchall()}
-                completion_expr = (
-                    "json_extract(coverage_json, '$.capture_completed_at_ms')"
-                    if "coverage_json" in snap_cols
-                    else "NULL"
-                )
+                completion_expr = _tape_publication_clock(conn)
+                executable_expr = _tape_executable_market(conn)
                 for mid, b, a, bq, aq, cap_ts in conn.execute(
                     f"""
                     WITH observed AS (
                         SELECT snapshot_id,
-                               COALESCE({completion_expr},
-                                        LEAD(captured_at_ms) OVER (ORDER BY captured_at_ms),
-                                        ?) AS available
+                               {completion_expr} AS available
                         FROM snapshots
                         WHERE captured_at_ms <= ?
                     )
@@ -5310,10 +5618,10 @@ def aggregate_public_rfq_cover_demand(
                     FROM markets m
                     JOIN observed s USING(snapshot_id)
                     JOIN demand_markets d ON d.id = m.market_id
-                    WHERE m.venue = 'pmus' AND m.bid > 0 AND m.bid < m.ask AND m.ask < 1 AND s.available <= ?
+                    WHERE m.venue = 'pmus' AND m.bid > 0 AND m.bid < m.ask AND m.ask < 1 AND s.available <= ? AND {executable_expr}
                     ORDER BY s.available DESC
                     """,
-                    (snap_ts, snap_ts, snap_ts),
+                    (snap_ts, snap_ts),
                 ):
                     mid_s = str(mid)
                     if mid_s not in leg_ref_book:
@@ -5366,11 +5674,12 @@ def aggregate_public_rfq_cover_demand(
                 continue
             seen_hydrate.add(mid)
             try:
-                bk = ingestor.fetch_pmus_book(mid)
-                if bk is not None and bk.bids and bk.asks:
+                received = ingestor.fetch_pmus_book(mid)
+                if received is not None and received.raw_ladder.bids and received.raw_ladder.asks:
+                    bk = received.raw_ladder
                     bb, ba = bk.bids[0].price, bk.asks[0].price
                     leg_ref_book[mid] = (bb, ba, bk.bids[0].quantity, bk.asks[0].quantity)
-                    leg_books_timed.setdefault(mid, []).append((snap_ts, float(bb), float(ba)))
+                    leg_books_timed.setdefault(mid, []).append((received.recv_ts_ms, float(bb), float(ba)))
                     hydrated_n += 1
             except Exception:
                 continue
@@ -5691,10 +6000,11 @@ class CausalSingleBankrollArmReport:
 
 @dataclass(frozen=True, slots=True)
 class CausalSingleBankrollReplayReport:
-    """Side-by-side causal single-bankroll benchmark over recorded full-coverage tape snapshots."""
+    """Side-by-side single-bankroll replay over time-stamped market publications."""
 
     tape_db_path: str
     full_coverage_snapshots_count: int
+    market_snapshots_count: int
     train_snapshots_count: int
     eval_snapshots_count: int
     eval_window_start_ms: int
@@ -5705,6 +6015,20 @@ class CausalSingleBankrollReplayReport:
     eval_public_buy_prints_k3_plus: int
     starting_bankroll_usd: float
     arms: Mapping[str, CausalSingleBankrollArmReport]
+
+
+def _tape_publication_clock(conn: sqlite3.Connection) -> str:
+    columns = {col[1] for col in conn.execute("PRAGMA table_info(snapshots)")}
+    legacy = "json_extract(coverage_json, '$.capture_completed_at_ms')" if "coverage_json" in columns else "NULL"
+    return f"COALESCE(available_at_ms, {legacy})" if "available_at_ms" in columns else legacy
+
+
+def _tape_executable_market(conn: sqlite3.Connection) -> str:
+    columns = {col[1] for col in conn.execute("PRAGMA table_info(markets)")}
+    if "listing_hash" not in columns:
+        return "1"
+    return ("(m.listing_hash IS NULL OR EXISTS (SELECT 1 FROM listing_versions v "
+            "WHERE v.listing_hash=m.listing_hash AND json_extract(v.terms_json,'$.executable')=1))")
 
 
 def run_causal_single_bankroll_replay(
@@ -5750,43 +6074,23 @@ def run_causal_single_bankroll_replay(
     conn = sqlite3.connect(str(db_path))
     try:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        snap_cols = {r[1] for r in conn.execute("PRAGMA table_info(snapshots)").fetchall()}
-        has_cov = "coverage_json" in snap_cols
+        completion_expr = _tape_publication_clock(conn)
+        executable_expr = _tape_executable_market(conn)
+        snaps_meta = conn.execute(
+            f"""SELECT snapshot_id, captured_at_ms, {completion_expr} AS published
+                FROM snapshots WHERE {completion_expr} >= captured_at_ms
+                AND snapshot_id IN (SELECT DISTINCT snapshot_id FROM markets WHERE venue='pmus')
+                ORDER BY published, captured_at_ms, snapshot_id"""
+        ).fetchall()
+        if len(snaps_meta) < 2:
+            raise ValueError(f"Need two PMUS market captures with known publication times for causal replay in {db_path}")
 
-        if has_cov:
-            snap_rows = conn.execute(
-                """
-                SELECT snapshot_id, captured_at_ms,
-                       json_extract(coverage_json, '$.capture_completed_at_ms')
-                FROM snapshots
-                WHERE json_extract(coverage_json, '$.pmus_catalog_complete') = 1
-                ORDER BY captured_at_ms ASC
-                """
-            ).fetchall()
-        else:
-            snap_rows = []
-        if len(snap_rows) < 2:
-            snap_rows = [
-                (r[0], r[1], None)
-                for r in conn.execute(
-                    "SELECT snapshot_id, captured_at_ms FROM snapshots ORDER BY captured_at_ms ASC"
-                ).fetchall()
-            ]
-        if len(snap_rows) < 2:
-            raise ValueError(f"Need at least 2 snapshots in {db_path} for causal replay, found {len(snap_rows)}")
-
-        # Compute exact causal availability timestamp for every snapshot (zero lookahead!)
-        snaps_meta: list[tuple[str, int, int]] = []  # (snapshot_id, captured_at_ms, available_at_ms)
-        for idx, (sid, cap_ms, comp_ms) in enumerate(snap_rows):
-            cap_i = int(cap_ms)
-            if comp_ms is not None and int(comp_ms) >= cap_i:
-                avail_i = int(comp_ms)
-            elif idx + 1 < len(snap_rows):
-                avail_i = max(cap_i, int(snap_rows[idx + 1][1]) - 1)
-            else:
-                avail_i = cap_i
-            snaps_meta.append((str(sid), cap_i, avail_i))
-
+        full_coverage_count = 0
+        if "coverage_json" in {col[1] for col in conn.execute("PRAGMA table_info(snapshots)")}:
+            complete_ids = {r[0] for r in conn.execute(
+                "SELECT snapshot_id FROM snapshots WHERE json_extract(coverage_json,'$.pmus_catalog_complete')=1"
+            )}
+            full_coverage_count = sum(sid in complete_ids for sid, _, _ in snaps_meta)
         n_snaps = len(snaps_meta)
         n_train = max(1, min(n_snaps - 2, int(round(n_snaps * float(train_snapshot_fraction))))) if n_snaps >= 3 else 1
         eval_snaps = snaps_meta[n_train:]
@@ -5908,7 +6212,7 @@ def run_causal_single_bankroll_replay(
                 SELECT m.snapshot_id, m.market_id, m.event_id, m.bid, m.ask, m.bid_qty, m.ask_qty
                 FROM markets m
                 JOIN replay_mids r ON r.id = m.market_id
-                WHERE m.venue = 'pmus' AND m.snapshot_id IN ({placeholders})
+                WHERE m.venue = 'pmus' AND m.snapshot_id IN ({placeholders}) AND {executable_expr}
                   AND m.bid IS NOT NULL AND m.ask IS NOT NULL AND m.bid > 0 AND m.bid < m.ask AND m.ask < 1
                 """,
                 eval_sids,
@@ -5926,8 +6230,8 @@ def run_causal_single_bankroll_replay(
     def _ladder_from_tuple(mid: str, bt: tuple[Fraction, Fraction, Fraction, Fraction, str]) -> OrderBookLadder:
         bb, ba, bq, aq, _ = bt
         return OrderBookLadder(
-            bids=(PriceLevel(price=bb, quantity=max(Fraction(1, 100), bq)),),
-            asks=(PriceLevel(price=ba, quantity=max(Fraction(1, 100), aq)),),
+            bids=(PriceLevel(price=bb, quantity=bq),),
+            asks=(PriceLevel(price=ba, quantity=aq),),
         )
 
     # Strictly causal parent ranking at `eval_snaps[0]`:
@@ -6682,7 +6986,8 @@ def run_causal_single_bankroll_replay(
 
     return CausalSingleBankrollReplayReport(
         tape_db_path=str(db_path),
-        full_coverage_snapshots_count=n_snaps,
+        full_coverage_snapshots_count=full_coverage_count,
+        market_snapshots_count=n_snaps,
         train_snapshots_count=n_train,
         eval_snapshots_count=len(eval_snaps),
         eval_window_start_ms=eval_start_ms,
@@ -6699,8 +7004,6 @@ def run_causal_single_bankroll_replay(
 def _cli_main() -> None:
     """Stage 3 CLI & continuous daemon runner: `python -m semarb.live.universal_executor --mode paper [--cycles 0]`."""
     import argparse
-    import sqlite3
-    from semarb.latent.controller import UniversalBothSidesController
     from semarb.live.auth import load_credentials
     from semarb.universe.ingestor import UniversalMarketIngestor
 
@@ -6709,7 +7012,10 @@ def _cli_main() -> None:
     parser.add_argument("--arm-token", default="", help="Required ONLY with --mode live (CONFIRM_LIVE_CAPITAL)")
     parser.add_argument("--cycles", type=int, default=1, help="Number of cycles to run (0 = continuous daemon)")
     parser.add_argument("--interval-sec", type=float, default=30.0, help="Sleep seconds between daemon cycles")
-    parser.add_argument("--replay-tape", type=Path, default=None, help="Optional SQLite shadow tape for deduplicated capacity replay")
+    parser.add_argument("--replay-tape", type=Path, action="append", help="Price a recorded SQLite tape in receipt order. Repeat for multiple tapes.")
+    parser.add_argument("--replay-ledger", type=Path, help="Write replay decisions to this ledger (defaults to in-memory)")
+    parser.add_argument("--replay-pmus-cash", type=float, default=None, help="PMUS buying power used to price recorded decisions")
+    parser.add_argument("--replay-kalshi-cash", type=float, default=None, help="Kalshi buying power used to price recorded decisions")
     parser.add_argument("--public-trades-since-ms", type=int, default=None, help="Inclusive start of the first closed RFQ trade cursor window")
     parser.add_argument("--settlement-bindings", type=Path, default=None, help="Reviewed listing-scoped payout bounds JSON with SHA-256 verified artifacts")
     parser.add_argument(
@@ -6718,12 +7024,17 @@ def _cli_main() -> None:
         default=None,
         help="Optional s1-lab PublishedDerivation / CredalState JSON bundle feeding the automated S1SettlementInquiryConsumer",
     )
+    parser.add_argument(
+        "--s1-publications", type=Path,
+        help="Versioned joint cash judgments published by System One",
+    )
     parser.add_argument("--tape-db", type=Path, default=Path("data/tapes/universal_shadow_24h.sqlite"), help="Shadow SQLite DB for public /v1/rfqs/trades attribution")
+    parser.add_argument("--record-tape", type=Path, help="Save the published decision inputs to a replayable tape")
     parser.add_argument("--state-out", type=Path, default=Path("data/universal_executor_state.json"))
     parser.add_argument("--checkpoint-path", type=Path, default=Path("data/universal_executor_checkpoint.json"))
     parser.add_argument("--equity-history", type=Path, default=Path("data/universal_equity_history.jsonl"))
-    parser.add_argument("--pmus-max-events", type=int, default=0, help="0 = exhaustive 100% PMUS catalog sync")
-    parser.add_argument("--kalshi-max-events", type=int, default=0, help="0 = exhaustive 100% Kalshi catalog sync")
+    parser.add_argument("--pmus-max-events", type=int, default=0, help="0 syncs the full PMUS catalog")
+    parser.add_argument("--kalshi-max-events", type=int, default=0, help="0 syncs the full Kalshi catalog")
     parser.add_argument(
         "--max-standalone-drawdown-usd",
         type=float,
@@ -6737,6 +7048,36 @@ def _cli_main() -> None:
         parser.error("quote exploration requires both a loss budget and a quote probability")
     probe = (QuoteExploration(args.quote_exploration_loss_usd, args.quote_exploration_probability)
              if args.quote_exploration_loss_usd is not None else None)
+    bounds = {}
+    if args.settlement_bindings is not None:
+        from semarb.universe.settlement_bindings import load_settlement_bounds
+        bounds = load_settlement_bounds(args.settlement_bindings)
+    s1_certs = load_s1_settlement_certificates(args.s1_derivations) if args.s1_derivations is not None else {}
+    publications = S1PublicationStore(args.s1_publications) if args.s1_publications is not None else None
+    s1_consumer = (S1SettlementInquiryConsumer(certificate_store=s1_certs, publication_store=publications)
+                   if s1_certs or publications is not None else None)
+    drawdown = args.max_standalone_drawdown_usd if args.max_standalone_drawdown_usd > 0.0 else None
+    ctrl = UniversalBothSidesController()
+
+    if args.replay_tape:
+        from semarb.live.decision_replay import replay_funded_decisions
+
+        if args.mode != "paper":
+            parser.error("replay prices historical decisions in paper mode")
+        for tape in args.replay_tape:
+            if not tape.is_file():
+                parser.error(f"replay tape does not exist: {tape}")
+        replay_engine = UniversalExecutionEngine(
+            ledger_path=args.replay_ledger or ":memory:", starting_pmus_cash_usd=args.replay_pmus_cash,
+            starting_kalshi_cash_usd=args.replay_kalshi_cash, quote_exploration=probe,
+        )
+        try:
+            report = replay_funded_decisions(args.replay_tape, replay_engine, ctrl,
+                                             s1_inquiry_consumer=s1_consumer, max_standalone_drawdown_usd=drawdown)
+            print(json.dumps(report, indent=2, default=str))
+        finally:
+            replay_engine.close()
+        return
 
     mode = ExecutionMode.LIVE_ARMED if (args.mode == "live" and args.arm_token == LIVE_ARM_TOKEN) else ExecutionMode.PAPER_ONLY
     dry_run = mode is not ExecutionMode.LIVE_ARMED
@@ -6745,43 +7086,23 @@ def _cli_main() -> None:
     if args.checkpoint_path is not None:
         eng.load_checkpoint(args.checkpoint_path, now_ms=int(time.time() * 1000))
 
-    from semarb.universe.settlement_bindings import load_settlement_bounds
-
-    bounds = load_settlement_bounds(args.settlement_bindings) if args.settlement_bindings is not None else {}
-    s1_certs = load_s1_settlement_certificates(args.s1_derivations) if args.s1_derivations is not None else {}
-    s1_consumer = (
-        S1SettlementInquiryConsumer(
-            certificate_store=s1_certs,
-            rulebook_cache_dir=Path("data/rulebook_cache"),
-        )
-        if s1_certs
-        else None
-    )
     ing = UniversalMarketIngestor(
         creds=creds,
         rulebook_cache_dir=Path("data/rulebook_cache"),
         settlement_bounds=bounds,
         public_trades_since_ms=args.public_trades_since_ms,
-        execution_ledger_path=eng.execution_ledger.path if args.replay_tape is None else None,
+        execution_ledger_path=eng.execution_ledger.path,
     )
-    ctrl = UniversalBothSidesController()
-    try:
-        if args.replay_tape is not None and args.replay_tape.exists():
-            rep = run_causal_single_bankroll_replay(
-                args.replay_tape,
-                starting_bankroll_usd=eng.free_bp_by_venue.get(VenueKind.PMUS, 155.4499),
-                max_standalone_drawdown_usd=(
-                    args.max_standalone_drawdown_usd if args.max_standalone_drawdown_usd > 0.0 else 10.0
-                ),
-            )
-            print(json.dumps(asdict(rep), indent=2))
-            return
+    from semarb.universe.shadow_runner import UniversalShadowTapeStore
 
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="semarb-market")
+    researcher = UniversalLatentWorldModel()
+    research_run: Future[SemanticSearchPublication] | None = None
+    research_publication: SemanticSearchPublication | None = None
+    try:
         if args.tape_db is not None and args.tape_db.exists():
             try:
-                from semarb.universe.shadow_runner import UniversalShadowTapeStore
-
-                _seed_store = UniversalShadowTapeStore(args.tape_db)
+                _seed_store = UniversalShadowTapeStore(args.tape_db, read_only=True)
                 try:
                     ing.seed_known_combo_legs(_seed_store.load_known_combo_legs())
                 finally:
@@ -6789,23 +7110,65 @@ def _cli_main() -> None:
             except Exception:
                 pass
 
-        ing.ensure_rfq_stream_started()
+        rfq_stream = ing.ensure_rfq_stream_started()
+        rfq_transitions: dict[str, str] = {}
+        previous_epoch = None
+        active_entailment = None
+
+        def service_quote_events(timeout: float = 0.0) -> None:
+            if rfq_stream is None:
+                return
+            rfq_transitions.update(eng.service_rfq_quote_events(
+                rfq_stream.wait_quote_events(timeout), dry_run=dry_run, entailment_graph=active_entailment,
+            ))
+
+        def run_market_work(work: Callable[[], _WorkResult]) -> _WorkResult:
+            future = executor.submit(work)
+            if rfq_stream is not None:
+                future.add_done_callback(lambda _: rfq_stream.wake_quote_waiter())
+                while not future.done():
+                    service_quote_events(timeout=1.0)
+                service_quote_events()
+            return future.result()
+
+        def search(snapshot: UniversalSnapshot, future: Future[SemanticSearchPublication]) -> None:
+            try:
+                future.set_result(researcher.search_market_proposals(snapshot))
+            except Exception as exc:
+                future.set_exception(exc)
+
+        def record(snapshot: UniversalSnapshot, path: Path) -> None:
+            store = UniversalShadowTapeStore(path)
+            try:
+                store.record_snapshot(snapshot)
+            finally:
+                store.close()
+
         cycle_num = 0
         while args.cycles == 0 or cycle_num < args.cycles:
             cycle_num += 1
             eng.cycle_index += 1
+            rfq_transitions.clear()
+            service_quote_events()
             previous_opening = (eng._baseline_anchored, eng.scoreboard.opening_rebate_amount)
             eng.reconcile_live_accounts_read_only()
             if args.checkpoint_path is not None and previous_opening != (eng._baseline_anchored, eng.scoreboard.opening_rebate_amount):
                 eng.save_checkpoint(args.checkpoint_path)
             eng.resume_authorized_cancellations(dry_run=dry_run)
-            rfq_transitions = eng.poll_active_rfq_quotes(dry_run=dry_run)
+            service_quote_events()
+            epoch = rfq_stream.connection_epoch if rfq_stream else None
+            if cycle_num == 1 or epoch is None or epoch != previous_epoch or any(
+                q.wire_instruction_id is not None and q.is_information_barrier_active
+                and q.state is not RFQQuoteLifecycleState.QUOTED for q in eng.compliance.quotes.values()
+            ):
+                rfq_transitions.update(eng.recover_active_rfq_quotes(dry_run=dry_run, entailment_graph=active_entailment))
+            previous_epoch = epoch
 
             recurring_hot_slugs = load_recurring_rfq_hot_slugs(args.tape_db, max_slugs=80)
             owned_pmus_slugs = [l.instrument_id for l in eng.owned_inventory if l.venue is VenueKind.PMUS and not l.is_combo]
             owned_kalshi_tickers = [l.instrument_id for l in eng.owned_inventory if l.venue is VenueKind.KALSHI]
 
-            snap = ing.capture_snapshot(
+            snap = run_market_work(lambda: ing.capture_snapshot(
                 pmus_max_events=(None if args.pmus_max_events <= 0 else args.pmus_max_events),
                 kalshi_max_events=(None if args.kalshi_max_events <= 0 else args.kalshi_max_events),
                 max_pmus_pdfs=None,
@@ -6817,77 +7180,29 @@ def _cli_main() -> None:
                 use_ws_l2=True,
                 enrich_kalshi_l2=True,
                 promote_rfq_constituents=True,
-            )
-            eng.register_known_combo_legs(snap.rfqs)
-            books_by_inst: dict[str, OrderBookLadder] = {
-                m.market_id: m.orderbook
-                for m in snap.all_markets
-                if m.orderbook is not None
-            }
+            ))
+            if args.record_tape is not None:
+                run_market_work(lambda: record(snap, args.record_tape))
+            if research_run is not None and research_run.done():
+                try:
+                    research_publication = research_run.result()
+                except Exception as exc:
+                    print(f"Semantic search awaits an updated publication: {exc}", file=sys.stderr)
+                research_run = None
+            if research_run is None and (args.cycles == 0 or cycle_num < args.cycles):
+                research_run = Future()
+                Thread(target=search, args=(snap, research_run), name="semarb-semantic-search", daemon=True).start()
             mids_observed = eng.observe_snapshot_midpoints_diagnostic(snap.all_markets)
-            pub_demand = aggregate_public_rfq_cover_demand(
-                snapshot_rfqs=snap.rfqs,
-                snapshot_rfq_trades=snap.rfq_trades,
-                tape_db_path=args.tape_db,
-                ingestor=ing,
-                snapshot_books_by_id=books_by_inst,
-                snapshot_captured_at_ms=(
-                    getattr(snap.coverage, "capture_completed_at_ms", None)
-                    or int(time.time() * 1000)
-                ),
-                max_direct_hydrate=15,
+            summary, books_by_inst, demand_count = eng.price_market_snapshot(
+                ctrl, snap, s1_inquiry_consumer=s1_consumer, max_standalone_drawdown_usd=drawdown,
+                demand_tape=args.tape_db, ingestor=ing, while_pricing=run_market_work,
+                semantic_search=research_publication,
             )
+            active_entailment = summary.discovery.entailment_graph
             rfq_constituents = {
                 r.rfq_id: tuple(dict.fromkeys(l.market_id for l in r.legs if l.market_id))
                 for r in snap.rfqs
             }
-            # Pillar 8 Endogenous Capital Renewal Rate (ZERO `0.05 * util_ratio` proxy!):
-            # Feed realized scoreboard turnover rate when completed trades exist; otherwise let
-            # `derive_endogenous_renewal_rate` compute exact `ρ*` from venue carry + live competing candidates!
-            sb = eng.scoreboard
-            emp_renewal_rate: float | None = None
-            avg_rec_hrs = (
-                sum(sb.capital_recovery_hours) / len(sb.capital_recovery_hours)
-                if sb.capital_recovery_hours
-                else 0.0
-            )
-            if (
-                sb.completed_trades_count > 0
-                and avg_rec_hrs > 1e-6
-                and sb.completed_position_realized_pnl_usd > 0.0
-            ):
-                tot_cap = max(1.0, float(eng.risk.total_current_equity))
-                emp_renewal_rate = (
-                    (sb.completed_position_realized_pnl_usd / sb.completed_trades_count)
-                    / (tot_cap * avg_rec_hrs)
-                )
-
-            cont_bounds = estimate_public_print_price_ranges(
-                snapshot_rfqs=snap.rfqs,
-                snapshot_rfq_trades=snap.rfq_trades,
-                tape_db_path=args.tape_db,
-            )
-            try:
-                pmus_budget = eng.pmus_sizing_budget()
-            except (httpx.HTTPError, ValueError) as exc:
-                # Other venues retain their own funding when PMUS evidence is temporarily unavailable.
-                print(f"PMUS sizing awaits account reconciliation: {exc}", file=sys.stderr)
-                pmus_budget = Fraction(0)
-            summary = ctrl.run_cycle(
-                snap,
-                owned_inventory=eng.owned_inventory,
-                committed_obligations=eng.all_committed_obligations(),
-                pmus_budget_usd=float(pmus_budget),
-                kalshi_budget_usd=eng.free_bp_by_venue.get(VenueKind.KALSHI, 0.0),
-                capital_shadow_price_lambda=0.0,
-                empirical_realized_rate_per_dollar_hour=emp_renewal_rate,
-                empirical_fill_tilt_by_market=eng.fill_tilt_learners,
-                public_rfq_trade_cover_value_by_market=pub_demand,
-                public_continuation_proxy_by_rfq=cont_bounds,
-                quote_exploration=probe,
-                max_standalone_drawdown_usd=(args.max_standalone_drawdown_usd if args.max_standalone_drawdown_usd > 0.0 else None),
-                s1_inquiry_consumer=s1_consumer,
-            )
             receipts = eng.process_controller_cycle(
                 summary,
                 rfq_constituents_by_id=rfq_constituents,
@@ -6904,7 +7219,7 @@ def _cli_main() -> None:
                 "catalog_coverage": cov_dict,
                 "rfqs_observed": len(snap.rfqs),
                 "rfq_trades_observed": len(snap.rfq_trades),
-                "public_demand_legs_matched": len(pub_demand),
+                "public_demand_legs_matched": demand_count,
                 "midpoints_observed_diagnostic": mids_observed,
                 "fill_tilt_learners_calibrated": sum(1 for lr in eng.fill_tilt_learners.values() if lr.sample_count > 0),
                 "endogenous_rho_clearing_per_dollar_hour": rho_clr,
@@ -6928,7 +7243,10 @@ def _cli_main() -> None:
                 "subbasket_arb_hits": summary.subbasket_arb_hits,
                 "decisions_count": len(summary.decisions),
                 "receipts_this_cycle": len(receipts),
-                "rfq_poll_transitions": rfq_transitions,
+                "rfq_quote_transitions": dict(rfq_transitions),
+                "semantic_search_publication_id": summary.discovery.search_publication_id,
+                "semantic_search_running": research_run is not None and not research_run.done(),
+                "s1_publication_error": publications.error if publications is not None else None,
             }
             out_path = eng.export_state_json(args.state_out)
             eng.append_equity_history(args.equity_history)
@@ -6946,16 +7264,23 @@ def _cli_main() -> None:
                     f"complete=(pmus:{cov_dict.get('pmus_catalog_complete')},kalshi:{cov_dict.get('kalshi_catalog_complete')}) "
                     f"cache={cov_dict.get('catalog_served_from_cache')} "
                     f"l2=(ws:{cov_dict.get('pmus_ws_l2_hydrated_count',0)},k:{cov_dict.get('kalshi_batch_l2_hydrated_count',0)}) "
-                    f"rfqs={len(snap.rfqs)} pub_legs={len(pub_demand)} "
+                    f"rfqs={len(snap.rfqs)} pub_legs={demand_count} "
                     f"mids={mids_observed} sub_hits={summary.subbasket_arb_hits} receipts={len(receipts)} "
                     f"drift={drift_text}",
                     flush=True,
                 )
             if args.cycles == 0 or cycle_num < args.cycles:
-                time.sleep(max(1.0, float(args.interval_sec)))
+                interval = max(0.0, args.interval_sec)
+                if rfq_stream is None:
+                    time.sleep(interval)
+                else:
+                    next_capture = time.monotonic() + interval
+                    while (remaining := next_capture - time.monotonic()) > 0:
+                        service_quote_events(timeout=remaining)
     except KeyboardInterrupt:
         pass
     finally:
+        executor.shutdown()
         ing.close()
         eng.close()
 

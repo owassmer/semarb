@@ -671,10 +671,7 @@ class UniversalSeamCompiler:
         `sound_ladder_has_monotone_violation`, zero false negatives!) before running HiGHS LPs,
         so scanning 100% of both exchanges (~17,000 events) takes milliseconds.
         """
-        obs_deps = frozenset(
-            [s.obs_dep_key for s in snapshot.external_signals[:30]]
-            + [surf.obs_dep_key for surf in snapshot.opra_surfaces.values()]
-        )
+        obs_deps = snapshot.observation_dependencies
         bundles: list[CompiledClusterBundle] = []
         for ev in snapshot.events:
             if ev.mutually_exclusive:

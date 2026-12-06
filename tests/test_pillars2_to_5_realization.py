@@ -143,6 +143,30 @@ def test_pillar2_joint_risk_refinement_and_exact_partial_fill_oracles() -> None:
 
 
 def test_pillar2_fragility_global_perm_optimality_recourse_and_nonatomic_ftap() -> None:
+    from semarb.growth.async_execution import dominance_checked_fragility_order, minimax_prefix_unwind_order
+
+    assert dominance_checked_fragility_order(
+        (FillInterval(Fraction(1, 10), Fraction(9, 10)), FillInterval(Fraction(2, 5), Fraction(3, 5))), (1, 1),
+    ) is None
+    assert dominance_checked_fragility_order(
+        (FillInterval(Fraction(3, 4), 1), FillInterval(0, Fraction(1, 4))), (1, 1),
+    ) == (1, 0)
+
+    # Alternate worlds can erase or compound an earlier exposure. Use the same world
+    # at the missed leg as on every prior fill.
+    full = ((3, -2, 2), (-2, 3, 2))
+    partial = ((2, 0, 1), (0, 2, 1))
+
+    def worst_on_order(order):
+        return max(0, *(sum(a[i] for i in order[:j]) + b[leg]
+                       for a, b in zip(full, partial) for j, leg in enumerate(order)))
+
+    chosen = minimax_prefix_unwind_order(full, partial)
+    assert chosen.worst_incomplete_loss_usd == worst_on_order(chosen.leg_indices)
+    assert chosen.worst_incomplete_loss_usd == min(worst_on_order(p) for p in itertools.permutations(range(3)))
+    independent = minimax_prefix_unwind_order(((2, 4, 6),), ((1, 3, 1),))
+    assert independent.leg_indices[-1] == 2 and independent.worst_incomplete_loss_usd == 7
+
     # Global n!-permutation optimality oracle (`seqExpectedUnwindCost_global_perm_optimal`)
     rng = random.Random(42)
     for n in range(2, 7):
@@ -397,9 +421,13 @@ def test_pillar4_dinkelbach_margin_tranche_recycling_log_growth_and_sequence_for
         [Fraction(-1, 10), 0, 0, Fraction(-3, 10), Fraction(3, 10)],
     ]
     sf_res = solve_sequence_form_robust_policy(E_seq, e_seq, g_seq)
-    assert sf_res.primal_value == pytest.approx(0.20, abs=1e-10)
-    assert sf_res.dual_value == pytest.approx(0.20, abs=1e-10)
-    assert sf_res.duality_gap < 1e-10
+    assert sf_res.primal_value == sf_res.dual_value == Fraction(1, 5)
+    assert sf_res.duality_gap == 0
+    # An adversary chooses a persistent model for the episode. Mixing at the shared root
+    # can strictly improve on every deterministic action without observing that choice.
+    mixed = solve_sequence_form_robust_policy(((1, 1),), (1,), ((-1, 0), (0, -2)))
+    assert mixed.realization_plan == (Fraction(2, 3), Fraction(1, 3))
+    assert mixed.primal_value == mixed.dual_value == Fraction(-2, 3)
 
     # Causal martingale fill-covariance identity & zero-edge 100x hitting ceiling (`<= 1%`)
     cf = causal_martingale_fill_covariance(

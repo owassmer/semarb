@@ -41,6 +41,7 @@ from semarb.live.auth import CredentialBundle, load_credentials
 from semarb.live.feeds import (
     KALSHI_BASE,
     KalshiFeed,
+    LiveBookSnapshot,
     PM_INTL_GAMMA,
     PMUS_API,
     PMUS_GATEWAY,
@@ -295,7 +296,7 @@ class UniverseStateTracker:
     seen_events: dict[str, int] = field(default_factory=dict)
     seen_markets: dict[str, int] = field(default_factory=dict)
     rule_hashes_by_id: dict[str, str] = field(default_factory=dict)
-    obs_hashes_by_entity: dict[str, str] = field(default_factory=dict)
+    obs_deps_by_entity: dict[tuple[str, str], frozenset[str]] = field(default_factory=dict)
 
     def register_snapshot_deltas(
         self,
@@ -328,21 +329,17 @@ class UniverseStateTracker:
             self.rule_hashes_by_id[doc.doc_id] = doc.content_sha256
 
         inv_obs: set[str] = set()
+        observations: dict[tuple[str, str], set[str]] = {}
         for sig in external_signals:
-            key = f"{sig.source_family}:{sig.entity_key}"
-            prev = self.obs_hashes_by_entity.get(key)
-            if prev is not None and prev != sig.content_sha256:
-                inv_obs.add(f"obs:{key}:{prev[:16]}")
-                inv_obs.add(sig.obs_dep_key)
-            self.obs_hashes_by_entity[key] = sig.content_sha256
-
-        for u, surf in opra_surfaces.items():
-            key = f"opra:{u}"
-            prev = self.obs_hashes_by_entity.get(key)
-            if prev is not None and prev != surf.content_sha256:
-                inv_obs.add(f"obs:opra:{u}:{prev[:16]}")
-                inv_obs.add(surf.obs_dep_key)
-            self.obs_hashes_by_entity[key] = surf.content_sha256
+            observations.setdefault((sig.source_family, sig.entity_key), set()).add(sig.obs_dep_key)
+        for surf in opra_surfaces.values():
+            observations.setdefault(("opra", surf.underlying), set()).add(surf.obs_dep_key)
+        for key, current in observations.items():
+            previous = self.obs_deps_by_entity.get(key)
+            if previous is not None and previous != current:
+                inv_obs.update(previous)
+                inv_obs.update(current)
+            self.obs_deps_by_entity[key] = frozenset(current)
 
         return (
             frozenset(novel_events),
@@ -377,6 +374,7 @@ class UniversalMarketIngestor:
         self._trade_since_ms: int | None = public_trades_since_ms
         self._previous_trade_end_ms: int | None = None
         self._trade_coverage: dict[str, Any] = {}
+        self.external_source_coverage: dict[str, dict[str, Any]] = {}
         self.use_rfq_stream = bool(use_rfq_stream)
         self.execution_ledger_path = execution_ledger_path
         self._rfq_stream: PMUSPrivateRFQStream | None = None
@@ -645,10 +643,11 @@ class UniversalMarketIngestor:
             for t in trades
         ]
 
-    def fetch_pmus_book(self, slug: str, *, min_api_qty: Fraction = Fraction(1, 100)) -> OrderBookLadder | None:
+    def fetch_pmus_book(self, slug: str, *, min_api_qty: Fraction = Fraction(1, 100)) -> LiveBookSnapshot | None:
         """Fetch live L2 book retaining executable depth at `min_api_qty` (`0.01` via PMUS `/v2/orders`)."""
         try:
             r = self.http.get(f"{PMUS_GATEWAY}/markets/{slug}/book")
+            received_ms = _now_ms()
             if r.status_code != 200:
                 return None
             md = r.json().get("marketData") or r.json()
@@ -666,7 +665,9 @@ class UniversalMarketIngestor:
                     asks.append(PriceLevel(price=px, quantity=qty))
             if not bids and not asks:
                 return None
-            return OrderBookLadder(bids=tuple(bids), asks=tuple(asks))
+            ladder = OrderBookLadder(bids=tuple(bids), asks=tuple(asks))
+            return LiveBookSnapshot(VenueKind.PMUS, slug, "", "", ladder, ladder, None, received_ms,
+                                    time.monotonic_ns(), True)
         except Exception:
             return None
 
@@ -698,7 +699,7 @@ class UniversalMarketIngestor:
         ws_timeout_seconds: float = 4.5,
         chunk_size: int = 1000,
         max_parallel_conns: int = 12,
-    ) -> dict[str, OrderBookLadder]:
+    ) -> dict[str, LiveBookSnapshot]:
         """Hydrate full multi-level PMUS L2 ladders concurrently over `wss://api.polymarket.us/v1/ws/markets`.
 
         Tuned to verified live PMUS wire physics: 1,000 markets per WS connection (10 × 100-slug
@@ -725,14 +726,14 @@ class UniversalMarketIngestor:
         except Exception:
             return {}
 
-        out: dict[str, OrderBookLadder] = {}
+        out: dict[str, LiveBookSnapshot] = {}
         for res in chunk_results:
             if isinstance(res, Exception) or not isinstance(res, list):
                 continue
             for snap in res:
                 cleaned = _clean_ladder_strict(snap.raw_ladder, min_api_qty=min_api_qty)
                 if cleaned is not None:
-                    out[snap.market_id] = cleaned
+                    out[snap.market_id] = replace(snap, raw_ladder=cleaned)
         return out
 
     def _fetch_pmus_raw_events_page(self, offset: int, limit: int = 100) -> tuple[int, list[dict[str, Any]], bool]:
@@ -897,8 +898,9 @@ class UniversalMarketIngestor:
         raw_events: Sequence[Mapping[str, Any]],
         *,
         rulebooks: Mapping[str, RulebookDocument],
-        l2_map: Mapping[str, OrderBookLadder],
+        l2_map: Mapping[str, LiveBookSnapshot],
         now: int,
+        include_inactive: bool = False,
     ) -> list[UniversalEvent]:
         events_out: list[UniversalEvent] = []
         for ev in raw_events:
@@ -906,7 +908,11 @@ class UniversalMarketIngestor:
             if not ev_slug:
                 continue
             cat = str(ev.get("category") or "unknown")
-            active_raw = [m for m in (ev.get("markets") or []) if m.get("active", True) and not m.get("closed", False)]
+            def is_open(market: Mapping[str, Any]) -> bool:
+                return (market.get("active", True) and not market.get("closed", False)
+                        and market.get("status") in (None, "", "MARKET_STATUS_OPEN"))
+
+            active_raw = [m for m in ev.get("markets") or [] if include_inactive or is_open(m)]
             if not active_raw:
                 continue
             is_me, crt = _infer_pmus_event_structure(ev, active_raw)
@@ -960,9 +966,10 @@ class UniversalMarketIngestor:
                 if doc is not None:
                     m_rule_deps.add(doc.rule_dep_key)
                     ev_rule_deps.add(doc.rule_dep_key)
-                    m_sources.update(doc.source_agencies[:4])
+                    m_sources.update(doc.source_agencies)
 
-                ladder = l2_map.get(m_slug)
+                received_book = l2_map.get(m_slug)
+                ladder = received_book.raw_ladder if received_book is not None else None
                 if ladder is not None:
                     bb = ladder.bids[0].price if ladder.bids else _clamp_prob_frac(_frac(m.get("bestBidQuote")))
                     ba = ladder.asks[0].price if ladder.asks else _clamp_prob_frac(_frac(m.get("bestAskQuote")))
@@ -990,21 +997,23 @@ class UniversalMarketIngestor:
                         event_id=ev_slug,
                         category=cat,
                         subcategory=str(m.get("eventSubcategory") or ev.get("subcategory") or ""),
-                        title=str(m.get("question") or m.get("title") or ev.get("title") or m_slug),
+                        title=str(m.get("question") or m.get("title") or ""),
                         subtitle=str(m.get("titleShort") or m.get("title") or ""),
-                        executable=True,
+                        executable=is_open(m),
                         clearing_structure=clearing_struct,
                         best_bid=bb,
                         best_ask=ba,
                         bid_qty=bq,
                         ask_qty=aq,
                         orderbook=ladder,
+                        book_received_at_ms=received_book.recv_ts_ms if received_book is not None else None,
+                        book_venue_at_ms=received_book.venue_ts_ms if received_book is not None else None,
                         close_time_ms=_parse_iso_ms(m.get("endDate") or ev.get("endDate")),
                         first_seen_ms=first_seen,
                         is_novel_listing=(f"pmus:{m_slug}" not in self.tracker.seen_markets),
                         fee_schedule=self.pmus_fees,
                         contract_terms_url=terms_url,
-                        rules_text=(doc.raw_text[:2000] if doc is not None else str(m.get("description") or "")[:1000]),
+                        rules_text=(doc.raw_text if doc is not None else str(m.get("description") or "")),
                         settlement_sources=tuple(sorted(m_sources)),
                         rule_doc_deps=frozenset(m_rule_deps),
                         numeric_threshold=num_thr,
@@ -1013,6 +1022,11 @@ class UniversalMarketIngestor:
                         combo_enabled_flag=bool(m.get("comboEnabled")),
                         metadata={
                             "listing_description": str(m.get("description") or ""),
+                            "typed_terms": m.get("assetPriceTerms"),
+                            "source_observation": {key: m[key] for key in (
+                                "id", "status", "ep3Status", "active", "closed", "createdAt",
+                                "updatedAt", "endDate", "outcomes", "outcomePrices", "resolutionSource",
+                            ) if key in m},
                             "raw_fee_coeff": m.get("feeCoefficient"),
                             "min_trade_qty": m.get("minimumTradeQty"),
                             "end_date": m.get("endDate"),
@@ -1271,7 +1285,7 @@ class UniversalMarketIngestor:
                     break
 
         all_l2_slugs = critical_l2_slugs + extra_sample_slugs
-        l2_map: dict[str, OrderBookLadder] = {}
+        l2_map: dict[str, LiveBookSnapshot] = {}
         ws_hydrated_cnt = 0
 
         # Layer 2B: ONE authenticated PMUS WS batch session hydrates the ENTIRE hot set in 40-slug frames!
@@ -1431,7 +1445,8 @@ class UniversalMarketIngestor:
                 bq = aq = Fraction(0)
                 if do_enrich and l_slug:
                     if l_slug not in book_cache and fetched_new_books < max_unique_leg_books:
-                        book_cache[l_slug] = self.fetch_pmus_book(l_slug)
+                        fetched = self.fetch_pmus_book(l_slug)
+                        book_cache[l_slug] = fetched.raw_ladder if fetched is not None else None
                         fetched_new_books += 1
                     bk = book_cache.get(l_slug)
                     if bk is not None:
@@ -1681,12 +1696,12 @@ class UniversalMarketIngestor:
         tickers: Sequence[str],
         *,
         market_meta: Mapping[str, Mapping[str, Any]] | None = None,
-    ) -> dict[str, OrderBookLadder]:
+    ) -> dict[str, LiveBookSnapshot]:
         """Hydrate real multi-level Kalshi L2 ladders in concurrent 100-ticker batches."""
         uniq = list(dict.fromkeys(t for t in tickers if t))
         if not uniq:
             return {}
-        out: dict[str, OrderBookLadder] = {}
+        out: dict[str, LiveBookSnapshot] = {}
         chunks = [uniq[i : i + 100] for i in range(0, len(uniq), 100)]
 
         def _fetch_chunk(ch: list[str]) -> list[Any]:
@@ -1704,15 +1719,16 @@ class UniversalMarketIngestor:
         for snap in all_snaps:
             cleaned = _clean_ladder_strict(snap.raw_ladder, min_api_qty=Fraction(1, 100))
             if cleaned is not None:
-                out[snap.market_id] = cleaned
+                out[snap.market_id] = replace(snap, raw_ladder=cleaned)
         return out
 
     def _build_kalshi_events_from_raw(
         self,
         raw_events: Sequence[Mapping[str, Any]],
         *,
-        l2_map: Mapping[str, OrderBookLadder],
+        l2_map: Mapping[str, LiveBookSnapshot],
         now: int,
+        include_inactive: bool = False,
     ) -> tuple[list[UniversalEvent], dict[str, RulebookDocument]]:
         events_out: list[UniversalEvent] = []
         rulebooks: dict[str, RulebookDocument] = {}
@@ -1724,27 +1740,27 @@ class UniversalMarketIngestor:
             cat = str(ev.get("category") or "unknown")
             crt = str(ev.get("collateral_return_type") or "")
             is_me = bool(ev.get("mutually_exclusive")) or (crt == "MECNET")
-            sources = tuple(
-                str(s.get("name") or s.get("url") or "").strip()
-                for s in (ev.get("settlement_sources") or [])
-                if isinstance(s, Mapping) and (s.get("name") or s.get("url"))
-            )
-            raw_mkts = [m for m in (ev.get("markets") or []) if str(m.get("status") or "") in ("active", "open")]
+            sources = tuple(dict.fromkeys(
+                str(value).strip()
+                for source in ev.get("settlement_sources") or () if isinstance(source, Mapping)
+                for value in (source.get("name"), source.get("url")) if value
+            ))
+            raw_mkts = [m for m in (ev.get("markets") or []) if include_inactive or m.get("status") in ("active", "open")]
             if not raw_mkts:
                 continue
-
-            rp0 = str(raw_mkts[0].get("rules_primary") or "")
-            rs0 = str(raw_mkts[0].get("rules_secondary") or "")
-            doc = build_kalshi_rulebook_doc(ev_ticker, str(ev.get("title") or ev_ticker), rp0, rs0, sources)
-            rulebooks[doc.uri] = doc
-            ev_rule_deps = frozenset({doc.rule_dep_key})
 
             mkts_out: list[UniversalMarket] = []
             for m in raw_mkts:
                 ticker = str(m.get("ticker") or "")
                 if not ticker:
                     continue
-                ladder = l2_map.get(ticker)
+                doc = build_kalshi_rulebook_doc(
+                    ticker, str(m.get("title") or ""), str(m.get("rules_primary") or ""),
+                    str(m.get("rules_secondary") or ""), sources, now,
+                )
+                rulebooks[doc.uri] = doc
+                received_book = l2_map.get(ticker)
+                ladder = received_book.raw_ladder if received_book is not None else None
                 if ladder is not None:
                     bb = ladder.bids[0].price if ladder.bids else _clamp_prob_frac(_frac(m.get("yes_bid_dollars")))
                     ba = ladder.asks[0].price if ladder.asks else _clamp_prob_frac(_frac(m.get("yes_ask_dollars")))
@@ -1771,28 +1787,38 @@ class UniversalMarketIngestor:
                         event_id=ev_ticker,
                         category=cat,
                         subcategory=str(ev.get("series_ticker") or ""),
-                        title=str(m.get("title") or ev.get("title") or ticker),
+                        title=str(m.get("title") or ""),
                         subtitle=str(m.get("yes_sub_title") or ""),
-                        executable=True,
+                        executable=m.get("status") in ("active", "open"),
                         clearing_structure=clearing_struct,
                         best_bid=bb,
                         best_ask=ba,
                         bid_qty=bq,
                         ask_qty=aq,
                         orderbook=ladder,
+                        book_received_at_ms=received_book.recv_ts_ms if received_book is not None else None,
+                        book_venue_at_ms=received_book.venue_ts_ms if received_book is not None else None,
                         close_time_ms=_parse_iso_ms(m.get("close_time") or m.get("expected_expiration_time")),
                         first_seen_ms=first_seen,
                         is_novel_listing=(f"kalshi:{ticker}" not in self.tracker.seen_markets),
                         fee_schedule=self.kalshi_fees,
                         contract_terms_url=doc.uri,
-                        rules_text=f"{m.get('rules_primary') or ''}\n{m.get('rules_secondary') or ''}".strip()[:2000],
+                        rules_text=doc.raw_text,
                         settlement_sources=sources,
-                        rule_doc_deps=ev_rule_deps,
+                        rule_doc_deps=frozenset({doc.rule_dep_key}),
                         numeric_threshold=num_thr,
                         threshold_direction=thr_dir,
                         metadata={
                             "exchange_index": m.get("exchange_index"),
                             "strike_type": m.get("strike_type"),
+                            "typed_terms": {key: m[key] for key in (
+                                "floor_strike", "cap_strike", "strike_type", "custom_strike",
+                                "functional_strike", "early_close_condition",
+                            ) if key in m},
+                            "source_observation": {key: m[key] for key in (
+                                "status", "created_time", "open_time", "close_time", "updated_time",
+                                "settlement_ts", "result", "settlement_value_dollars", "expiration_value",
+                            ) if key in m},
                             "volume_24h": m.get("volume_24h_fp"),
                             "open_interest": m.get("open_interest_fp"),
                             "collateral_return_type": crt,
@@ -1813,7 +1839,7 @@ class UniversalMarketIngestor:
                         mutually_exclusive=is_me,
                         collateral_return_type=crt,
                         settlement_sources=sources,
-                        rule_doc_deps=ev_rule_deps,
+                        rule_doc_deps=frozenset(dep for market in mkts_out for dep in market.rule_doc_deps),
                         first_seen_ms=ev_first,
                         is_novel_listing=(f"kalshi:{ev_ticker}" not in self.tracker.seen_events),
                         metadata={"series_ticker": ev.get("series_ticker"), "exchange_index": ev.get("exchange_index")},
@@ -1891,7 +1917,7 @@ class UniversalMarketIngestor:
                             seen_t.add(m.market_id)
                             l2_tickers.append(m.market_id)
 
-        l2_map: dict[str, OrderBookLadder] = {}
+        l2_map: dict[str, LiveBookSnapshot] = {}
         if enrich_batch_l2 and l2_tickers:
             raw_mkt_meta: dict[str, Mapping[str, Any]] = {}
             t_set = set(l2_tickers)
@@ -1934,43 +1960,91 @@ class UniversalMarketIngestor:
     # Polymarket International Governance Clarifications (SIGNAL-ONLY!)
     # ----------------------------------------------------------------------- #
 
-    def fetch_pm_intl_clarifications(self, *, limit: int = 20) -> list[ExternalSignalRecord]:
-        """Read-only non-executable PM Intl governance clarifications (NEVER tradeable!)."""
-        url = f"{PM_INTL_GAMMA}/events"
-        try:
-            r = self.http.get(url, params={"limit": limit, "active": "true", "closed": "false", "order": "updatedAt", "ascending": "false"})
-            if r.status_code != 200:
-                return []
-            rows = r.json() if isinstance(r.json(), list) else []
-        except Exception:
-            return []
-        now = _now_ms()
-        out: list[ExternalSignalRecord] = []
-        for ev in rows[:limit]:
-            if not isinstance(ev, Mapping):
-                continue
-            slug = str(ev.get("slug") or ev.get("id") or "")
-            if not slug:
-                continue
-            payload = {
-                "slug": slug,
-                "title": str(ev.get("title") or ""),
-                "updated_at": ev.get("updatedAt"),
-                "executable": False,
-                "venue": VenueKind.PM_INTL_SIGNAL.value,
-            }
-            out.append(
-                ExternalSignalRecord(
-                    signal_id=f"pm_intl:{slug}",
-                    source_family="pm_intl_clarification",
-                    entity_key=slug[:64],
-                    observed_at_ms=now,
-                    content_sha256=sha256_canonical(payload),
-                    payload=payload,
-                    uri=f"{PM_INTL_GAMMA}/events?slug={slug}",
-                )
-            )
-        return out
+    def fetch_pm_intl_clarifications(
+        self, *, limit: int | None = None, market_id: str | None = None,
+    ) -> list[ExternalSignalRecord]:
+        """Read the source's successful publications. Each body retains its receipt and transaction clocks."""
+        if limit is not None and limit <= 0:
+            raise ValueError("clarification budget must be positive")
+        url = f"{PM_INTL_GAMMA}/market-clarifications"
+        records: dict[str, ExternalSignalRecord] = {}
+        offset = 0
+        coverage = {"complete": False, "market_id": market_id, "limit": limit, "rows_read": 0}
+        self.external_source_coverage["pm_intl_clarification"] = coverage
+        while limit is None or len(records) < limit:
+            page_size = min(100, limit - len(records)) if limit is not None else 100
+            params = {"order": "id", "ascending": "false" if limit is not None else "true",
+                      "state": "success", "limit": page_size, "offset": offset}
+            if market_id is not None:
+                params["market_id"] = market_id
+            try:
+                response = self.http.get(url, params=params)
+                response.raise_for_status()
+                rows = response.json()
+                if not isinstance(rows, list):
+                    raise ValueError("expected a clarification array")
+                received = _now_ms()
+                count_before = len(records)
+                for row in rows:
+                    if not isinstance(row, dict) or not row.get("id") or not row.get("content"):
+                        raise ValueError("clarification has no identity or body")
+                    identity = str(row["id"])
+                    entity = row.get("marketId") or row.get("eventId")
+                    if not entity or row.get("state") != "success":
+                        raise ValueError("clarification has no attributable published scope")
+                    records[identity] = ExternalSignalRecord(
+                        signal_id=f"pm_intl:clarification:{identity}", source_family="pm_intl_clarification",
+                        entity_key=f"{'market' if row.get('marketId') else 'event'}:{entity}",
+                        observed_at_ms=received, published_at_ms=_parse_iso_ms(row.get("txTimestamp")),
+                        content_sha256=sha256_canonical(row), payload=row, uri=f"{url}?id={identity}",
+                    )
+                offset += len(rows)
+                coverage["rows_read"] = offset
+                if len(rows) < page_size:
+                    coverage["complete"] = True
+                    break
+                if len(records) == count_before:
+                    raise ValueError("pagination repeated a page")
+            except (httpx.HTTPError, ValueError, TypeError) as exc:
+                coverage["error"] = str(exc)
+                break
+            if limit is None or len(records) < limit:
+                time.sleep(0.2)
+        return list(records.values())
+
+    def fetch_pm_intl_market_rules(self, market_ids: Sequence[str]) -> list[ExternalSignalRecord]:
+        """Resolve the actual published market terms for the requested Gamma market identities."""
+        ids = sorted(set(market_ids))
+        failures: dict[str, str] = {}
+        records = []
+        for index, market_id in enumerate(ids):
+            if not market_id.isdecimal():
+                raise ValueError("Gamma market IDs must be decimal identifiers")
+            if index:
+                time.sleep(0.2)
+            url = f"{PM_INTL_GAMMA}/markets/{market_id}"
+            try:
+                response = self.http.get(url)
+                response.raise_for_status()
+                row = response.json()
+                if (not isinstance(row, dict) or str(row.get("id")) != market_id
+                        or not isinstance(row.get("description"), str) or not row["description"].strip()):
+                    raise ValueError("market response lacks attributable governing text")
+                terms = {key: row[key] for key in (
+                    "id", "conditionId", "questionID", "question", "description", "resolutionSource",
+                    "outcomes", "resolutionMechanism", "fallbackResolutionType", "endDate",
+                ) if key in row}
+                records.append(ExternalSignalRecord(
+                    signal_id=f"pm_intl:rules:{market_id}", source_family="pm_intl_market_rules",
+                    entity_key=f"market:{market_id}", observed_at_ms=_now_ms(),
+                    content_sha256=sha256_canonical(terms), payload=terms, uri=url,
+                ))
+            except (httpx.HTTPError, ValueError, TypeError) as exc:
+                failures[market_id] = str(exc)
+        self.external_source_coverage["pm_intl_market_rules"] = {
+            "requested": ids, "complete": not failures, "failures": failures,
+        }
+        return records
 
     # ----------------------------------------------------------------------- #
     # Full Unified 100%-Universe Snapshot (Layers 1, 2, and 3)
@@ -2158,7 +2232,11 @@ class UniversalMarketIngestor:
                 return list(self.noaa.fetch_stations(DEFAULT_NOAA_STATIONS)) if include_noaa else []
 
             def _fetch_pm_intl() -> list[ExternalSignalRecord]:
-                return list(self.fetch_pm_intl_clarifications(limit=15)) if include_pm_intl_signals else []
+                if not include_pm_intl_signals:
+                    return []
+                clarifications = self.fetch_pm_intl_clarifications(limit=15)
+                market_ids = [str(s.payload["marketId"]) for s in clarifications if s.payload.get("marketId")]
+                return [*clarifications, *self.fetch_pm_intl_market_rules(market_ids)]
 
             def _fetch_opra() -> dict[str, OPRACrossAssetSnapshot]:
                 return dict(self.opra.fetch_many(opra_underlyings)) if include_opra else {}
@@ -2262,6 +2340,7 @@ class UniversalMarketIngestor:
             public_trade_window_complete=bool(self._trade_coverage.get("public_trade_window_complete", False)),
             public_trades_with_terms=sum(1 for t in rfq_trades if t.matched_legs),
             capture_completed_at_ms=_now_ms(),
+            external_source_coverage=dict(self.external_source_coverage) if include_pm_intl_signals else {},
         )
 
         return UniversalSnapshot(
@@ -2278,4 +2357,5 @@ class UniversalMarketIngestor:
             invalidated_rule_deps=inv_rules,
             invalidated_obs_deps=inv_obs,
             coverage=coverage,
+            available_at_ms=coverage.capture_completed_at_ms,
         )

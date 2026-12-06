@@ -260,8 +260,8 @@ def test_early_exit_reinvestment_dominance_and_coupled_unlock_end_to_end() -> No
         venue=VenueKind.PMUS, quantity=10.0, bid_price=0.49, taker_fee_usd=0.17, hours_to_settlement=72.0
     )
     entry_fin = compute_entry_financing(venue=VenueKind.PMUS, buying_power_required_usd=3.80, hours_to_settlement=12.0)
-    c_exit = SequenceCandidate("lot_manage:l_exit", "lot_manage:l_exit", "lot_continuation", VenueKind.PMUS, True, -0.27, -0.27, exit_fin)
-    c_entry = SequenceCandidate("sub:ev", "sub:ev", "variable_qty_subbasket_lp", VenueKind.PMUS, True, 1.90, 1.90, entry_fin)
+    c_exit = SequenceCandidate("lot_manage:l_exit", "lot_manage:l_exit", "lot_continuation", True, -0.27, -0.27, (exit_fin,))
+    c_entry = SequenceCandidate("sub:ev", "sub:ev", "variable_qty_subbasket_lp", True, 1.90, 1.90, (entry_fin,))
     alloc = solve_coupled_sequence_allocation([c_exit, c_entry], free_bp_by_venue={VenueKind.PMUS: 0.50, VenueKind.KALSHI: 0.0})
     assert set(alloc.selected_candidate_ids) == {"lot_manage:l_exit", "sub:ev"}
     assert alloc.total_sequence_value_usd > 1.50
@@ -272,8 +272,7 @@ def test_early_exit_reinvestment_dominance_and_coupled_unlock_end_to_end() -> No
     summary = ctrl.run_cycle(
         snap,
         owned_inventory=[lot],
-        pmus_budget_usd=4.50,  # Enough to size the 3-leg sub-basket
-        kalshi_budget_usd=0.0,
+        free_bp_by_venue={VenueKind.PMUS: 4.50, VenueKind.KALSHI: 0.0},
         verified_tie_rule_event_ids=frozenset({"ev-sub-unlock"}),
     )
     # Now constrain executor to `$0.50` free PMUS cash + the owned `+10 leg-exit`, inject the coupled selection
@@ -307,19 +306,53 @@ def test_early_exit_reinvestment_dominance_and_coupled_unlock_end_to_end() -> No
 # --------------------------------------------------------------------------- #
 
 
+def test_coupled_policy_requires_the_resources_of_each_leg() -> None:
+    pmus = compute_entry_financing(venue=VenueKind.PMUS, buying_power_required_usd=2.0, hours_to_settlement=1.0)
+    options = compute_entry_financing(venue=VenueKind.OPRA_COB, buying_power_required_usd=3.0, hours_to_settlement=2.0)
+    bundle = SequenceCandidate("bundle", "bundle", "joint_claim", True, 1.0, 1.0, (pmus, options))
+
+    insufficient = {VenueKind.PMUS: 100.0, VenueKind.OPRA_COB: Fraction("2.99999999")}
+    assert not solve_coupled_sequence_allocation((bundle,), free_bp_by_venue=insufficient).selected_candidate_ids
+
+    funded = {VenueKind.PMUS: 2.0, VenueKind.OPRA_COB: 3.0}
+    selected = solve_coupled_sequence_allocation((bundle,), free_bp_by_venue=funded)
+    assert selected.selected_candidate_ids == ("bundle",)
+    assert selected.net_cash_used_by_venue == funded
+    assert bundle.dollar_hours_locked == 8.0
+
+
+def test_competing_scopes_share_nested_executable_depth() -> None:
+    from semarb.growth.coverable_policy import ConcreteOrderLeg
+
+    venue = VenueKind.KALSHI
+    book = OrderBookLadder(asks=(PriceLevel("0.4", 5), PriceLevel("0.5", 5)))
+
+    def take(scope: str, limit: str, surplus: float) -> SequenceCandidate:
+        leg = ConcreteOrderLeg(venue, "shared", "buy_yes", Fraction(5), Fraction(limit), False)
+        financing = compute_entry_financing(venue=venue, buying_power_required_usd=3, hours_to_settlement=1)
+        return SequenceCandidate(scope, scope, "joint_claim", True, surplus, surplus, (financing,), taking_legs=(leg,))
+
+    choices = (take("first", "0.4", 3), take("duplicate", "0.4", 2), take("flexible", "0.5", 1))
+    selected = solve_coupled_sequence_allocation(
+        choices, free_bp_by_venue={venue: 100}, displayed_books={(venue, "shared"): book},
+    )
+    assert selected.selected_candidate_ids == ("first", "flexible")
+    assert selected.lp_relaxation_upper_bound_usd == 4
+
+
 def test_endogenous_renewal_rate_and_horizon_weighted_rfq_pricing() -> None:
     """Zero `0.05 * util_ratio`: slack cash stays at carry floor; binding cash pins exact Whittle rate & scales with `τ`."""
     c_fast = SequenceCandidate(
-        "c_fast", "c_fast", "subbasket", VenueKind.PMUS, True, 4.0, 4.0,
-        compute_entry_financing(venue=VenueKind.PMUS, buying_power_required_usd=40.0, hours_to_settlement=10.0),
+        "c_fast", "c_fast", "subbasket", True, 4.0, 4.0,
+        (compute_entry_financing(venue=VenueKind.PMUS, buying_power_required_usd=40.0, hours_to_settlement=10.0),),
     )  # Whittle = 4 / 400 = 0.01 / ($·hr)
     c_med = SequenceCandidate(
-        "c_med", "c_med", "subbasket", VenueKind.PMUS, True, 2.0, 2.0,
-        compute_entry_financing(venue=VenueKind.PMUS, buying_power_required_usd=40.0, hours_to_settlement=20.0),
+        "c_med", "c_med", "subbasket", True, 2.0, 2.0,
+        (compute_entry_financing(venue=VenueKind.PMUS, buying_power_required_usd=40.0, hours_to_settlement=20.0),),
     )  # Whittle = 2 / 800 = 0.0025 / ($·hr)
     c_slow = SequenceCandidate(
-        "c_slow", "c_slow", "subbasket", VenueKind.PMUS, True, 1.0, 1.0,
-        compute_entry_financing(venue=VenueKind.PMUS, buying_power_required_usd=40.0, hours_to_settlement=100.0),
+        "c_slow", "c_slow", "subbasket", True, 1.0, 1.0,
+        (compute_entry_financing(venue=VenueKind.PMUS, buying_power_required_usd=40.0, hours_to_settlement=100.0),),
     )  # Whittle = 1 / 4000 = 0.00025 / ($·hr)
 
     # Slack cash ($150 > $120 demand) -> carry floor
@@ -363,8 +396,7 @@ def test_competing_rfqs_incompatible_picks_higher_value_while_disjoint_selects_b
     sum_incomp = ctrl.run_cycle(
         snap_incomp,
         owned_inventory=[lot_a],
-        pmus_budget_usd=100.0,
-        kalshi_budget_usd=0.0,
+        free_bp_by_venue={VenueKind.PMUS: 100.0, VenueKind.KALSHI: 0.0},
     )
     assert sum_incomp.sequence_allocation is not None
     sel_incomp = set(sum_incomp.sequence_allocation.selected_candidate_ids)
@@ -377,8 +409,7 @@ def test_competing_rfqs_incompatible_picks_higher_value_while_disjoint_selects_b
     sum_disj = ctrl.run_cycle(
         snap_disj,
         owned_inventory=[lot_a],
-        pmus_budget_usd=100.0,
-        kalshi_budget_usd=0.0,
+        free_bp_by_venue={VenueKind.PMUS: 100.0, VenueKind.KALSHI: 0.0},
     )
     assert sum_disj.sequence_allocation is not None
     sel_disj = set(sum_disj.sequence_allocation.selected_candidate_ids)
@@ -716,7 +747,7 @@ def test_post_fill_customer2_selected_by_allocator_despite_zero_free_exitable_qt
 
     # Case A: Customer 2 arrives ALONE after Customer 1 is filled
     snap_alone = UniversalSnapshot("s-c2-alone", now_ms, events=(), rfqs=(rfq_c2,))
-    summ = ctrl.run_cycle(snap_alone, owned_inventory=[lot_a, short_ab], pmus_budget_usd=100.0, kalshi_budget_usd=0.0)
+    summ = ctrl.run_cycle(snap_alone, owned_inventory=[lot_a, short_ab], free_bp_by_venue={VenueKind.PMUS: 100.0, VenueKind.KALSHI: 0.0})
     assert summ.covered_rfq_plans[0].policy is not None and summ.covered_rfq_plans[0].policy.executable_ready is True
     assert summ.sequence_allocation is not None
     assert "covered_rfq:rfq-AnB" in summ.sequence_allocation.selected_candidate_ids
@@ -732,7 +763,7 @@ def test_post_fill_customer2_selected_by_allocator_despite_zero_free_exitable_qt
     rfq_c2_small = _mk_rfq("rfq-AnBC", "crossd-AnBC", [("leg-A", "SIDE_BUY"), ("leg-B", "SIDE_SELL"), ("leg-C", "SIDE_BUY")], qty="6")
     rfq_c2_big = _mk_rfq("rfq-AnBD", "crossd-AnBD", [("leg-A", "SIDE_BUY"), ("leg-B", "SIDE_SELL"), ("leg-D", "SIDE_BUY")], qty="10")
     snap_two = UniversalSnapshot("s-c2-two", now_ms, events=(), rfqs=(rfq_c2_small, rfq_c2_big))
-    summ_two = ctrl.run_cycle(snap_two, owned_inventory=[lot_a, short_ab], pmus_budget_usd=100.0, kalshi_budget_usd=0.0)
+    summ_two = ctrl.run_cycle(snap_two, owned_inventory=[lot_a, short_ab], free_bp_by_venue={VenueKind.PMUS: 100.0, VenueKind.KALSHI: 0.0})
     assert summ_two.sequence_allocation is not None
     assert set(summ_two.sequence_allocation.selected_candidate_ids) == {"covered_rfq:rfq-AnBD"}
 
@@ -843,7 +874,7 @@ def test_prefix_cash_feasibility_blocks_phase2_when_phase1_exit_misses() -> None
         ),
     )
     ctrl = UniversalBothSidesController()
-    summ = ctrl.run_cycle(snap, owned_inventory=[lot], pmus_budget_usd=4.50, kalshi_budget_usd=0.0, verified_tie_rule_event_ids=frozenset({"ev-sub-pf"}))
+    summ = ctrl.run_cycle(snap, owned_inventory=[lot], free_bp_by_venue={VenueKind.PMUS: 4.50, VenueKind.KALSHI: 0.0}, verified_tie_rule_event_ids=frozenset({"ev-sub-pf"}))
     sub_dec = next(d for d in summ.decisions if d.action_kind is DecisionActionKind.ACT_STRUCTURAL_ARB)
     summ_coupled = replace(
         summ,
@@ -902,7 +933,7 @@ def test_kway_joint_successor_cutting_plane_and_frechet_successor_bounds() -> No
     # Controller MUST enforce 3-way joint post-action feasibility via cutting plane -> selects 2 of 3!
     ctrl = UniversalBothSidesController()
     snap = UniversalSnapshot("s-3way", now_ms, events=(), rfqs=(rfq1, rfq2, rfq3))
-    summ = ctrl.run_cycle(snap, owned_inventory=[lot_a], pmus_budget_usd=100.0, kalshi_budget_usd=0.0)
+    summ = ctrl.run_cycle(snap, owned_inventory=[lot_a], free_bp_by_venue={VenueKind.PMUS: 100.0, VenueKind.KALSHI: 0.0})
     assert summ.sequence_allocation is not None
     sel_rfqs = [cid for cid in summ.sequence_allocation.selected_candidate_ids if cid.startswith("covered_rfq:")]
     assert len(sel_rfqs) == 2
@@ -928,8 +959,7 @@ def test_kway_joint_successor_cutting_plane_and_frechet_successor_bounds() -> No
     summ2 = ctrl.run_cycle(
         snap2,
         owned_inventory=[lot_hi],
-        pmus_budget_usd=100.0,
-        kalshi_budget_usd=0.0,
+        free_bp_by_venue={VenueKind.PMUS: 100.0, VenueKind.KALSHI: 0.0},
         successor_residual_bounds_by_rfq=succ_b,
         max_standalone_drawdown_usd=4.50,
     )

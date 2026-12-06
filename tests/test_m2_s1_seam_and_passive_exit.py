@@ -17,6 +17,7 @@ Directly validates Lean 4 `SemArb/S1SeamBridge.lean` (`5/5` zero-`sorryAx` theor
 
 from __future__ import annotations
 
+from dataclasses import replace
 from fractions import Fraction
 import json
 from pathlib import Path
@@ -70,7 +71,6 @@ from semarb.universe.settlement_bindings import listing_fingerprint
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-S1_LAB_SRC = REPO_ROOT.parent / "s1-lab" / "src"
 RULEBOOK_CACHE_DIR = REPO_ROOT / "data" / "rulebook_cache"
 SHADOW_TAPE_DB = REPO_ROOT / "data" / "tapes" / "universal_shadow_24h.sqlite"
 
@@ -115,118 +115,53 @@ def _make_market(
 # --------------------------------------------------------------------------- #
 
 
-def test_s1lab_live_object_interop_credal_pbox_and_derivation() -> None:
-    """Verify exact lossless conversion from LIVE read-only `s1-lab` objects (and JSON dicts)
-    into `S1BeliefPacket`, `S1PayoutRandomSet`, and `S1SettlementCertificate`."""
-    s1_available = S1_LAB_SRC.exists()
-    if s1_available and str(S1_LAB_SRC) not in sys.path:
-        sys.path.insert(0, str(S1_LAB_SRC))
-
+def test_publication_json_credal_pbox_and_derivation() -> None:
+    """A published credal state, random set, p-box and derivation convert exactly from their
+    JSON form into `S1BeliefPacket`, `S1PayoutRandomSet`, and `S1SettlementCertificate`."""
     w0 = (("payout_sum", 1), ("tie", False))
     w1 = (("payout_sum", 1), ("tie", True))
     w2 = (("payout_sum", 5), ("tie", False))
 
-    if s1_available:
-        from s1lab.cumulative import (  # type: ignore[import-not-found]
-            CredalState,
-            FiniteLaw,
-            ProvenanceStratum,
-            PublishedDerivation,
-            ReadEntry,
-            ReadTrace,
-        )
-        from s1lab.quantitative_credal import PBox, RandomSet  # type: ignore[import-not-found]
-
-        law_a = FiniteLaw({w0: Fraction(7, 10), w1: Fraction(2, 10), w2: Fraction(1, 10)})
-        law_b = FiniteLaw({w0: Fraction(2, 10), w1: Fraction(2, 10), w2: Fraction(6, 10)})
-        cs = CredalState(
-            support=frozenset({w0, w1, w2}),
-            laws=(law_a, law_b),
-            model_labels=("single_winner_interp", "nomination_interp"),
-            marginal_constraints=(("tie", ((True, Fraction(1, 5)), (False, Fraction(4, 5)))),),
-            evidence_likelihood=((w0, Fraction(1)), (w1, Fraction(1)), (w2, Fraction(2))),
-            base_key="pmus_tac_globes",
-        )
-        rt = ReadTrace(
-            entries=(
-                ReadEntry(
-                    accessor_kind="gov",
-                    accessor_key=("pmus_TAC",),
-                    reply_digest=EMPTY_GOVERNANCE_REPLY_DIGEST,
-                    reply_summary=[],
-                ),
-            )
-        )
-        rs_live = RandomSet(
-            focals=(
-                (frozenset({Fraction(1)}), Fraction(3, 5)),
-                (frozenset({Fraction(1), Fraction(5)}), Fraction(2, 5)),
-            )
-        )
-        pbox_live = PBox(
-            grid=(Fraction(1), Fraction(2), Fraction(5)),
-            lo_cdf={Fraction(1): Fraction(1, 2), Fraction(2): Fraction(3, 4), Fraction(5): Fraction(1)},
-            hi_cdf={Fraction(1): Fraction(3, 4), Fraction(2): Fraction(1), Fraction(5): Fraction(1)},
-        )
-        pub_live = PublishedDerivation(
-            derivation_id="s1_live_pub_001",
-            symbol="joint_payout_cap",
-            domain="pmus_TAC",
-            dimension=None,
-            unit="USD",
-            stratum=ProvenanceStratum.NORM_CONSEQ,
-            corpus_ver=4,
-            publisher_qid="q_tac_cap",
-            input_coords=("listings",),
-            public_guard_expr="True",
-            expr="max_payout_cap(1, 5)",
-            written_quantities=({"name": "cap", "value": 5},),
-            source_blocks=(("pmus_TAC", "abc123", 0),),
-            read_trace=rt,
-            slot_key="ev_globes::joint_payout_cap",
-            credal_law_digest="dig_001",
-        )
-    else:
-        cs = {
-            "support": [dict(w0), dict(w1), dict(w2)],
-            "laws": [
-                {"probs": {str(w0): "7/10", str(w1): "2/10", str(w2): "1/10"}},
-                {"probs": {str(w0): "2/10", str(w1): "2/10", str(w2): "6/10"}},
-            ],
-            "model_labels": ["single_winner_interp", "nomination_interp"],
-            "marginal_constraints": [["tie", [[True, [1, 5]], [False, [4, 5]]]]],
-            "evidence_likelihood": [[dict(w0), 1], [dict(w1), 1], [dict(w2), 2]],
-            "base_key": "pmus_tac_globes",
-        }
-        rt = {
-            "entries": [
-                {
-                    "accessor_kind": "gov",
-                    "accessor_key": ["pmus_TAC"],
-                    "reply_digest": EMPTY_GOVERNANCE_REPLY_DIGEST,
-                    "reply_summary": [],
-                }
-            ]
-        }
-        rs_live = {
-            "focals": [
-                [[1], [3, 5]],
-                [[1, 5], [2, 5]],
-            ]
-        }
-        pbox_live = {
-            "grid": [1, 2, 5],
-            "lo_cdf": {"1": "1/2", "2": "3/4", "5": "1"},
-            "hi_cdf": {"1": "3/4", "2": "1", "5": "1"},
-        }
-        pub_live = {
-            "derivation_id": "s1_live_pub_001",
-            "stratum": "norm_conseq",
-            "slot_key": "ev_globes::joint_payout_cap",
-            "credal_law_digest": "dig_001",
-            "source_blocks": [["pmus_TAC", "abc123", 0]],
-            "read_trace": rt,
-        }
+    cs = {
+        "support": [dict(w0), dict(w1), dict(w2)],
+        "laws": [
+            [[dict(w0), "7/10"], [dict(w1), "2/10"], [dict(w2), "1/10"]],
+            [[dict(w0), "2/10"], [dict(w1), "2/10"], [dict(w2), "6/10"]],
+        ],
+        "model_labels": ["single_winner_interp", "nomination_interp"],
+        "marginal_constraints": [["tie", [[True, [1, 5]], [False, [4, 5]]]]],
+        "evidence_likelihood": [[dict(w0), 1], [dict(w1), 1], [dict(w2), 2]],
+        "base_key": "pmus_tac_globes",
+    }
+    rt = {
+        "entries": [
+            {
+                "accessor_kind": "gov",
+                "accessor_key": ["pmus_TAC"],
+                "reply_digest": EMPTY_GOVERNANCE_REPLY_DIGEST,
+                "reply_summary": [],
+            }
+        ]
+    }
+    rs_live = {
+        "focals": [
+            [[1], [3, 5]],
+            [[1, 5], [2, 5]],
+        ]
+    }
+    pbox_live = {
+        "grid": [1, 2, 5],
+        "lo_cdf": {"1": "1/2", "2": "3/4", "5": "1"},
+        "hi_cdf": {"1": "3/4", "2": "1", "5": "1"},
+    }
+    pub_live = {
+        "derivation_id": "s1_live_pub_001",
+        "stratum": "norm_conseq",
+        "slot_key": "ev_globes::joint_payout_cap",
+        "credal_law_digest": "dig_001",
+        "source_blocks": [["pmus_TAC", "abc123", 0]],
+        "read_trace": rt,
+    }
 
     # 1a) CredalState -> S1BeliefPacket preserves non-convexity, likelihood reweighting, H-rep constraints & ReadTrace
     contracts = (
@@ -248,7 +183,7 @@ def test_s1lab_live_object_interop_credal_pbox_and_derivation() -> None:
     assert len(pkt.ambiguity.explicit_laws) == 2
     assert len(pkt.ambiguity.linear_constraints) == 4  # Exact equality pairs for True=1/5 and False=4/5
     # Likelihood L=(1,1,2) on law_a=(0.7,0.2,0.1) gives unnormalized (0.7,0.2,0.2) -> normalized (7/11, 2/11, 2/11)
-    assert sum(pkt.ambiguity.explicit_laws[0]) == pytest.approx(1.0, abs=1e-9)
+    assert sorted(pkt.ambiguity.explicit_laws[0]) == [Fraction(2, 11), Fraction(2, 11), Fraction(7, 11)]
     assert pkt.provenance_tag is not None
     assert any(dep.startswith("s1read:gov:pmus_TAC:") for dep in pkt.provenance_tag.rule_deps)
 
@@ -294,28 +229,7 @@ def test_s1lab_live_object_interop_credal_pbox_and_derivation() -> None:
     assert cert.supremum_payout_cap == Fraction(5)
     assert cert.read_trace.has_governance_read("pmus_TAC") is True
 
-    # 1e) BOTH sides of the seam make `query_hyp` publication unrepresentable:
-    # `s1-lab` raises `ProvenanceFlowError` at construction AND `semarb` raises `S1ProvenanceViolation` on JSON!
-    if s1_available:
-        from s1lab.cumulative import ProvenanceFlowError  # type: ignore[import-not-found]
-
-        with pytest.raises(ProvenanceFlowError):
-            PublishedDerivation(
-                derivation_id="s1_bad_hyp",
-                symbol="joint_payout_cap",
-                domain="pmus_TAC",
-                dimension=None,
-                unit="USD",
-                stratum=ProvenanceStratum.QUERY_HYP,
-                corpus_ver=4,
-                publisher_qid="q_tac_cap",
-                input_coords=("listings",),
-                public_guard_expr="True",
-                expr="1",
-                written_quantities=(),
-                source_blocks=(),
-                read_trace=rt,
-            )
+    # 1e) A `query_hyp` derivation cannot be published across the seam.
     with pytest.raises(S1ProvenanceViolation):
         published_derivation_to_settlement_certificate(
             event_id="ev_globes",
@@ -398,6 +312,8 @@ def test_theorem_s1_1_stratum_read_trace_and_scope_invalidation() -> None:
         trace_reader=lambda k, ak: EMPTY_GOVERNANCE_REPLY_DIGEST,
     )
     assert ok_empty is True and reason_empty == "ok"
+    missing, reason_missing = cert.applies((m1, m2), {"https://api.polymarket.us/terms/EWC.pdf": "sha_v1"})
+    assert missing is False and "read_trace_invalidated:gov" in reason_missing
 
     # 2c) Empty governance ReadTrace MUST invalidate the instant a new governance amendment arrives!
     amended_digest = canonical_reply_digest(["amendment_2026_split_override"])
@@ -580,7 +496,7 @@ def test_theorem_s1_2_and_s1_3_real_cached_pdfs_and_real_tape_roundtrip(tmp_path
     ctrl = UniversalBothSidesController()
 
     # Pass 0 (NO s1-lab consumer): ALL 3 events MUST remain unbound settlement_scope VoI queries (0 arbs!)
-    sum_unbound = ctrl.run_cycle(snap, pmus_budget_usd=155.45, kalshi_budget_usd=0.0)
+    sum_unbound = ctrl.run_cycle(snap, free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 0.0})
     assert sum_unbound.subbasket_arb_hits == 0
     assert any(d.decision_id == "payout-scope:ev_real_ewc_single" for d in sum_unbound.decisions)
     assert any(d.decision_id == f"payout-scope:{real_tac_event_id}" for d in sum_unbound.decisions)
@@ -648,7 +564,7 @@ def test_theorem_s1_2_and_s1_3_real_cached_pdfs_and_real_tape_roundtrip(tmp_path
 
     consumer = S1SettlementInquiryConsumer(
         certificate_store=loaded_certs,
-        rulebook_cache_dir=RULEBOOK_CACHE_DIR,
+        governance_digests={"pmus_EWC": EMPTY_GOVERNANCE_REPLY_DIGEST, "pmus_TAC": EMPTY_GOVERNANCE_REPLY_DIGEST},
     )
 
     # Pass 1 (WITH automated `s1_inquiry_consumer`):
@@ -657,8 +573,7 @@ def test_theorem_s1_2_and_s1_3_real_cached_pdfs_and_real_tape_roundtrip(tmp_path
     # - `ev_lower_only` (`at_least`) MUST NOT certify a short arb!
     sum_resolved = ctrl.run_cycle(
         snap,
-        pmus_budget_usd=155.45,
-        kalshi_budget_usd=0.0,
+        free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 0.0},
         s1_inquiry_consumer=consumer,
     )
     assert sum_resolved.s1_resolution_report is not None
@@ -679,6 +594,30 @@ def test_theorem_s1_2_and_s1_3_real_cached_pdfs_and_real_tape_roundtrip(tmp_path
         and list(d.diagnostics.get("s1_choquet_payout_cap_bounds") or ()) == [1.0, 3.0]
         for d in tac_decs
     ), f"Unexpected TAC diagnostics: {[d.diagnostics for d in tac_decs]}"
+
+    # Replay an amendment through the resolver while using the same recorded books and bankroll.
+    amended_digest = canonical_reply_digest(["allow_multiple_winners"])
+    replacement = replace(
+        cert_ewc, derivation_id="ewc_test_amendment", tie_split_mode="open",
+        admissible_payout_caps=(Fraction(len(ewc_markets)),), payout_random_set=None,
+        read_trace=S1ReadTrace((S1ReadTraceEntry("gov", ("pmus_EWC",), amended_digest),)),
+    )
+    inquiries = []
+
+    class AmendingResolver:
+        def resolve_settlement_scope(self, query):
+            inquiries.append(query.event_id)
+            return replacement if query.event_id == cert_ewc.event_id else None
+
+    refresh = S1SettlementInquiryConsumer(
+        certificate_store=loaded_certs, resolver=AmendingResolver(),
+        governance_digests={"pmus_EWC": amended_digest, "pmus_TAC": EMPTY_GOVERNANCE_REPLY_DIGEST},
+    )
+    amended = ctrl.run_cycle(snap, free_bp_by_venue={VenueKind.PMUS: 155.45}, s1_inquiry_consumer=refresh)
+    assert inquiries == [cert_ewc.event_id]
+    assert refresh.certificate_store[cert_ewc.event_id] == replacement
+    assert all(cert_ewc.event_id not in d.decision_id for d in amended.decisions
+               if d.action_kind is DecisionActionKind.ACT_STRUCTURAL_ARB)
 
 
 # --------------------------------------------------------------------------- #

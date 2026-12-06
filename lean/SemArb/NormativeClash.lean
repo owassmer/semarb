@@ -748,4 +748,45 @@ theorem primal_dual_bracket_sound
 
 end MultiContract
 
+/-- Replacing a region by every value of one coordinate preserves its world coverage. -/
+theorem branch_partition_preserves_coverage {World Symbol : Type*}
+    (region : Set World) (coordinate : World → Symbol) :
+    (⋃ symbol : Symbol, {w : World | w ∈ region ∧ coordinate w = symbol}) = region := by
+  ext w
+  constructor
+  · intro hw
+    obtain ⟨_, hregion, _⟩ := Set.mem_iUnion.mp hw
+    exact hregion
+  · intro hw
+    exact Set.mem_iUnion.mpr ⟨coordinate w, hw, rfl⟩
+
+/-- A bound checked in every region of a covering partition holds in every admissible world. -/
+theorem pricing_lower_bound_of_cover {World Leaf : Type*}
+    (admissible : Set World) (region : Leaf → Set World) (price : World → ℝ) (lower : ℝ)
+    (cover : admissible ⊆ ⋃ leaf, region leaf)
+    (localBound : ∀ leaf w, w ∈ region leaf → lower ≤ price w) :
+    ∀ w ∈ admissible, lower ≤ price w := by
+  intro w hw
+  obtain ⟨leaf, hleaf⟩ := Set.mem_iUnion.mp (cover hw)
+  exact localBound leaf w hleaf
+
+/-- Joining the selected clique tables expresses their conjunction on the same world. -/
+theorem merged_clique_world_iff {World Clique : Type*}
+    (rowAdmitted : Clique → World → Prop) (merged : Set Clique) (w : World) :
+    (∀ c, rowAdmitted c w) ↔
+    (∀ c ∈ merged, rowAdmitted c w) ∧ (∀ c ∉ merged, rowAdmitted c w) := by
+  constructor
+  · intro h
+    exact ⟨fun c _ => h c, fun c _ => h c⟩
+  · intro ⟨inside, outside⟩ c
+    by_cases hc : c ∈ merged
+    · exact inside c hc
+    · exact outside c hc
+
+/-- The old clique objectives contribute exactly once after joining a disjoint region. -/
+theorem merged_clique_objective_eq {Clique : Type*} [DecidableEq Clique]
+    (kept merged : Finset Clique) (cost : Clique → ℝ) (disjoint : Disjoint kept merged) :
+    ∑ c ∈ kept ∪ merged, cost c = (∑ c ∈ kept, cost c) + (∑ c ∈ merged, cost c) :=
+  Finset.sum_union disjoint
+
 end SemArb
