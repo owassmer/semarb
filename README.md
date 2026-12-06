@@ -1,6 +1,6 @@
 # SemArb
 
-SemArb prices contingent claims by what their governing text makes them pay, and trades the difference between that and what markets charge. The charter is [`AGENTS.md`](AGENTS.md). The mechanism in full, and both sides of where it stands on real venues, are in [`docs/NORTH_STAR_AND_REALITY.md`](docs/NORTH_STAR_AND_REALITY.md). The proved mathematics of the exact core is in [`docs/mathematics.md`](docs/mathematics.md) and [`lean/SemArb/`](lean/SemArb/).
+SemArb prices contingent claims by what their governing text makes them pay, and trades the difference between that and what markets charge. The charter is [`AGENTS.md`](AGENTS.md). The mechanism in full, and both sides of where it stands on real venues, are in [`docs/NORTH_STAR_AND_REALITY.md`](docs/NORTH_STAR_AND_REALITY.md). The proved mathematics of the exact core is in [`docs/mathematics.md`](docs/mathematics.md) and [`lean/SemArb/`](lean/SemArb/). The domain model that binds the proofs to real venues, accounts, and sources is [`docs/ONTOLOGY_SPEC.md`](docs/ONTOLOGY_SPEC.md).
 
 This file says how to install, verify, and run what is in the repository. The North Star's inventory says what each package holds and its measured state.
 
