@@ -1,86 +1,9 @@
-"""The ontology's types, as lean/SemArb/Ontology.lean declares them.
+"""The ontology, as lean/SemArb/Ontology.lean declares it.
 
-docs/ONTOLOGY_SPEC.md specifies them, Lean is their source, and tests/test_ontology_schema.py
-holds this package to Lean's own printout of its declarations.
+docs/ONTOLOGY_SPEC.md specifies it and Lean is its source. `types` is generated from Lean's own
+printout of its declarations. `world` holds what is stated and what has happened, each value
+checked against that printout. `amounts`, `law` and `knowledge` are the functions Lean defines:
+the value of an expression, what a world's terms provide and what may happen next, and what a
+statement means. `instances` holds terms on record as rows, and the worlds on which Lean and
+Python are held to one another.
 """
-
-from semarb.ontology.expressions import (
-    Add,
-    Const,
-    Div,
-    Expr,
-    Greatest,
-    IfLe,
-    Input,
-    Least,
-    Mul,
-    Neg,
-    Round,
-    Rounding,
-    apply_rounding,
-    evaluate,
-)
-from semarb.ontology.records import (
-    Action,
-    ActionKind,
-    Agreement,
-    AgreementId,
-    Asset,
-    AssetId,
-    Change,
-    Clock,
-    ClockId,
-    Constraint,
-    Determination,
-    Evidence,
-    Fill,
-    Force,
-    Holds,
-    Instant,
-    InterestChange,
-    JointBound,
-    JointImage,
-    Label,
-    Law,
-    LegalRelation,
-    Number,
-    Occurrence,
-    OrderState,
-    Party,
-    PartyId,
-    Passage,
-    PassageId,
-    Posting,
-    Proposition,
-    Quantity,
-    QuantityId,
-    Reading,
-    Record,
-    Report,
-    Role,
-    RoleId,
-    Scope,
-    Source,
-    SourceId,
-    Stratum,
-    Term,
-    TermId,
-    Trade,
-    TransferState,
-    Transition,
-    Version,
-    VersionId,
-    change_of,
-    flows_to,
-)
-
-__all__ = [
-    "Action", "ActionKind", "Add", "Agreement", "AgreementId", "Asset", "AssetId", "Change", "Clock",
-    "ClockId", "Const", "Constraint", "Determination", "Div", "Evidence", "Expr", "Fill", "Force",
-    "Greatest", "Holds", "IfLe", "Input", "Instant", "InterestChange", "JointBound", "JointImage",
-    "Label", "Law", "Least", "LegalRelation", "Mul", "Neg", "Number", "Occurrence", "OrderState",
-    "Party", "PartyId", "Passage", "PassageId", "Posting", "Proposition", "Quantity", "QuantityId",
-    "Reading", "Record", "Report", "Role", "RoleId", "Round", "Rounding", "Scope", "Source",
-    "SourceId", "Stratum", "Term", "TermId", "Trade", "TransferState", "Transition", "Version",
-    "VersionId", "apply_rounding", "change_of", "evaluate", "flows_to",
-]

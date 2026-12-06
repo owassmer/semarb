@@ -1,4 +1,6 @@
 import SemArb.Ontology
+import SemArb.Epistemic
+import SemArb.AsynchronousExecution
 import SemArb.CollateralNetwork
 import SemArb.FundedGrowth
 import SemArb.CapacityComboVoI
@@ -19,6 +21,9 @@ hypothesis is one statement the register can hold evidence for.
 | `FundedGrowth` | A pool's admission rule | An order's standalone need against cash | `PrefillAdmission`, `tranches_admitted_single_shot_refused` |
 | `CapacityComboVoI` | A pool's rule for a funded state | Eligibility by originating event | `OriginatingEventRule`, `capacity_under_originating_event_rule` |
 | `PublicationSeam` | A constraint's stratum, trace, and scope | The seam's admission certificate | `Constraint.holdsFor`, `constraint_version_binding` |
+| `Epistemic` | A bound on a completion within `[0, 1]` | The payout interval of the settlement theorems | `Interval.toPayout`, `Interval.toPayout_admits` |
+| `AsynchronousExecution` | A bound on the quantity of an interest filled | The fill interval of a pending order | `Interval.toFill` |
+| `FundedGrowth`, `EndogenousGrowth` | A set of laws over the cells of a discretization | A polytope of laws, and the Kullback–Leibler ball of the e-process theorem | `LawSet.contains`, `holdsLaw` |
 
 The strata themselves are one declaration: `PublicationSeam.S1ProvenanceStratum` is
 `Ontology.Stratum`.
@@ -72,9 +77,17 @@ theorem collateral_duality_under_linear_admission
 
 end Collateral
 
-/-- The lifecycle state of the transfer a treasury escrow entry records. An absent entry is zero
-transfers, and the treasury's entry begins in transit. -/
-def transferStateOf : EscrowStatus → Option TransferState
+/-- The three states the treasury theorems assume of a rail's protocol. A rail's own states are
+rows of its protocol; a binding of a rail names which of its states are these. -/
+inductive TreasuryPhase where
+  | inTransit
+  | settled
+  | returned
+  deriving DecidableEq, Repr
+
+/-- The phase of the transfer a treasury escrow entry records. An absent entry is a key with
+its transfer still to come. -/
+def transferStateOf : EscrowStatus → Option TreasuryPhase
   | .absent => none
   | .inTransit _ _ _ _ => some .inTransit
   | .settled _ _ _ _ => some .settled
@@ -84,7 +97,8 @@ def transferStateOf : EscrowStatus → Option TransferState
 transfer keys, initiating a transfer twice under one key leaves the treasury as the first
 initiation left it. -/
 theorem transfer_takes_effect_once {Pool : Type*} [DecidableEq Pool]
-    (T : TreasuryState Pool String) (key : String) (src dst : Pool) (srcId dstId : ℕ)
+    (T : TreasuryState Pool (Name .occurrence)) (key : Name .occurrence) (src dst : Pool)
+    (srcId dstId : ℕ)
     (amount fee : ℝ) :
     initiateTransfer (initiateTransfer T key src dst srcId dstId amount fee)
         key src dst srcId dstId amount fee =
@@ -177,20 +191,18 @@ end Eligibility
 
 section Seam
 
-variable {S : Schema}
-
 /-- A constraint holds for a decision when its stratum is public, every read in its trace
 replies as it did, and every active version is in its scope. -/
-def Constraint.holdsFor (c : Constraint S) (current : String → String)
-    (active : List S.Version) : Prop :=
+def Constraint.holdsFor (c : Constraint) (current : String → String)
+    (active : List (Name .version)) : Prop :=
   s1DerivationValidForEvent c.stratum
     (c.evidence.trace.map fun e => (⟨e.1, e.2⟩ : S1ReadTraceEntry String String))
     current (fun v => v ∈ c.scope.versions) active
 
 /-- **Version binding.** A query hypothesis, a reply that changed, or an active version outside
 the scope each end a constraint's hold. -/
-theorem constraint_version_binding (c : Constraint S) (current : String → String)
-    (active : List S.Version) :
+theorem constraint_version_binding (c : Constraint) (current : String → String)
+    (active : List (Name .version)) :
     (c.stratum = .queryHyp → ¬ c.holdsFor current active) ∧
     ((∃ e ∈ c.evidence.trace, current e.1 ≠ e.2) → ¬ c.holdsFor current active) ∧
     ((∃ v ∈ active, v ∉ c.scope.versions) → ¬ c.holdsFor current active) := by
@@ -202,6 +214,64 @@ theorem constraint_version_binding (c : Constraint S) (current : String → Stri
   exact h2 ⟨⟨e.1, e.2⟩, List.mem_map.mpr ⟨e, he, rfl⟩, hne⟩
 
 end Seam
+
+/-! ## Epistemic and AsynchronousExecution: amounts -/
+
+/-- A bound within `[0, 1]`, as the payout interval the settlement theorems read. -/
+def Interval.toPayout (i : Interval) (h0 : 0 ≤ i.lo) (hle : i.lo ≤ i.hi) (h1 : i.hi ≤ 1) :
+    PayoutInterval where
+  lo := (i.lo : ℝ)
+  hi := (i.hi : ℝ)
+  h_lo := by exact_mod_cast h0
+  h_le := by exact_mod_cast hle
+  h_hi := by exact_mod_cast h1
+
+/-- The schema's bound admits an amount exactly when the payout interval holds it. -/
+theorem Interval.toPayout_admits (i : Interval) (h0 : 0 ≤ i.lo) (hle : i.lo ≤ i.hi)
+    (h1 : i.hi ≤ 1) (x : ℚ) :
+    (Bound.within i).admits x ↔
+      (i.toPayout h0 hle h1).lo ≤ (x : ℝ) ∧ (x : ℝ) ≤ (i.toPayout h0 hle h1).hi := by
+  show (i.lo ≤ x ∧ x ≤ i.hi) ↔ ((i.lo : ℝ) ≤ (x : ℝ) ∧ (x : ℝ) ≤ (i.hi : ℝ))
+  constructor
+  · rintro ⟨a, b⟩
+    exact ⟨by exact_mod_cast a, by exact_mod_cast b⟩
+  · rintro ⟨a, b⟩
+    exact ⟨by exact_mod_cast a, by exact_mod_cast b⟩
+
+/-- A bound on the quantity of an interest filled, as the fill interval of a pending order. -/
+def Interval.toFill (i : Interval) (h0 : 0 ≤ i.lo) (hle : i.lo ≤ i.hi) : FillInterval where
+  lo := (i.lo : ℝ)
+  hi := (i.hi : ℝ)
+  h_nonneg := by exact_mod_cast h0
+  h_le := by exact_mod_cast hle
+
+/-! ## FundedGrowth and EndogenousGrowth: laws -/
+
+/-- The weights are a law over `n` cells: one for each cell, each at least zero, summing to
+one. -/
+def IsLawOver (n : ℕ) (p : List ℚ) : Prop := p.length = n ∧ (∀ x ∈ p, 0 ≤ x) ∧ p.sum = 1
+
+/-- **What a law set means.** The laws it contains. A ball contains the laws whose
+Kullback–Leibler divergence from its center, `klDiv center p`, is at most its radius: the form
+`eprocess_implies_empirical_kl_ball` establishes around an empirical law. -/
+def LawSet.contains : LawSet → List ℚ → Prop
+  | .exactly weights, p => p = weights
+  | .linear rows, p => ∀ row ∈ rows, (List.zipWith (fun a b => a * b) row.1 p).sum ≤ row.2
+  | .ball center radius, p =>
+    ∃ h : center.length = p.length,
+      klDiv (fun i : Fin p.length => ((center.get (Fin.cast h.symm i) : ℚ) : ℝ))
+        (fun i : Fin p.length => ((p.get i : ℚ) : ℝ)) ≤ (radius : ℝ)
+
+/-- **What a belief over cells means.** It holds a law over its cells when one of its law sets
+contains it. A belief with more law sets holds more laws: the union is kept whole. -/
+def holdsLaw (cells : List Cell) (laws : List LawSet) (p : List ℚ) : Prop :=
+  IsLawOver cells.length p ∧ ∃ set ∈ laws, set.contains p
+
+/-- A belief keeps every law each of its law sets contains. -/
+theorem holdsLaw_of_more (cells : List Cell) (set : LawSet) (laws : List LawSet) (p : List ℚ)
+    (h : holdsLaw cells laws p) : holdsLaw cells (set :: laws) p := by
+  obtain ⟨hlaw, s, hs, hp⟩ := h
+  exact ⟨hlaw, s, List.mem_cons_of_mem set hs, hp⟩
 
 end Ontology
 end SemArb
