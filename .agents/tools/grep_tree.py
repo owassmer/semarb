@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 SCOPE = (
-    "semarb", "tests", "lean/SemArb", "docs/*.md", "README.md", "AGENTS.md", "ARCHITECTURE_SPEC.md",
+    "semarb", "tests", "lean/SemArb", "docs/*.md", "README.md", "AGENTS.md",
     "pyproject.toml", "requirements.txt", "requirements-dev.txt", ".agents", "benchmarks", "scripts",
 )
 

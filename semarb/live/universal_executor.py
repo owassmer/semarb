@@ -7022,7 +7022,7 @@ def _cli_main() -> None:
         "--s1-derivations",
         type=Path,
         default=None,
-        help="Optional s1-lab PublishedDerivation / CredalState JSON bundle feeding the automated S1SettlementInquiryConsumer",
+        help="Optional PublishedDerivation / CredalState JSON bundle feeding the S1SettlementInquiryConsumer",
     )
     parser.add_argument(
         "--s1-publications", type=Path,

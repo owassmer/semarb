@@ -2,7 +2,7 @@
 Active Decision-Consequential Disagreement Filtering, and Governance
 Workspace Incremental Amendment Invalidation.
 
-Writes reproducible results to ``reports/wave2c_benchmark.json``.
+Writes reproducible results to ``reports/rulebook_transfer_benchmark.json``.
 """
 
 from __future__ import annotations
@@ -290,7 +290,7 @@ def main() -> None:
         "cross_domain_transfer": run_novel_transfer_benchmark(),
         "governance_incremental_invalidation": run_governance_workspace_benchmark(),
     }
-    out_path = Path(__file__).resolve().parents[1] / "reports" / "wave2c_benchmark.json"
+    out_path = Path(__file__).resolve().parents[1] / "reports" / "rulebook_transfer_benchmark.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote {out_path}")

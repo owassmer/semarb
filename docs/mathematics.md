@@ -1,5 +1,72 @@
 # Mathematical contracts
 
+## The canonical realization \(Z^*\)
+
+The state every funded decision is read from has a definition and theorems of its own. They are
+machine-checked in [`S1/CanonicalRealization.lean`](../../s1-lab/formal/lean/S1/CanonicalRealization.lean)
+(with [`Proportionality.lean`](../../s1-lab/formal/lean/S1/Proportionality.lean) and
+[`WorldConservativity.lean`](../../s1-lab/formal/lean/S1/WorldConservativity.lean) for the last two
+rows below), and the ledger of all of them is
+[`GAP1_CANONICAL_JUDGMENT.md`](../../s1-lab/formal/lean/GAP1_CANONICAL_JUDGMENT.md).
+
+**Definitions.** A world-system is a set of worlds \(W\), updates \(U\) with
+\(\mathrm{step}:W\times U\to W\), and queries \(I\) with \(\mathrm{obs}:I\times W\to Y\). Two worlds are
+behaviorally congruent when every query agrees after every sequence of updates:
+
+\[
+w_1\sim w_2\iff\forall\,\vec u\in U^*,\ \forall i\in I:\quad
+\mathrm{obs}_i(\mathrm{step}^*(w_1,\vec u))=\mathrm{obs}_i(\mathrm{step}^*(w_2,\vec u)).
+\]
+
+A realization is a state space \(Z\) with three maps, \(\mathrm{encode}:W\twoheadrightarrow Z\),
+\(\mathrm{step}_Z:Z\times U\to Z\), and \(\mathrm{read}_Z:I\times Z\to Y\), that is
+
+- **equivariant:** \(\mathrm{encode}(\mathrm{step}(w,u))=\mathrm{step}_Z(\mathrm{encode}(w),u)\), and
+- **faithful:** \(\mathrm{read}_Z(i,\mathrm{encode}(w))=\mathrm{obs}_i(w)\).
+
+\(Z^*=W/{\sim}\) with the induced maps is the canonical realization.
+
+| Result | Statement | Declaration |
+|---|---|---|
+| Terminality | Every realization maps onto \(Z^*\) by a structure-preserving surjection, and that map is unique. Any two terminal realizations are uniquely isomorphic, so \(Z^*\) is the same object from every encoding. | `canonicalTerminal`, `terminalUniqueIso` |
+| Equivariance is a separate requirement | An encoding can answer every query on the present world exactly and still admit no transition map: a state that drops what an update will reveal fails on that update. | `nonEquivariantFailsOnUpdate` |
+| Sufficiency for every decision at once | If \(Q=K\circ P\), every decision rule on \(Q\) is matched in Bayes risk on \(P\) under every prior and every loss. With a recovery channel the two are equivalent. A strict coarsening of an informative channel raises minimum risk. | `blackwellGarblingDominance`, `syntheticSufficiencyBlackwellEquiv`, `strictCoarseningLosesBlackwell` |
+| Extra distinctions cost | A predictor that varies on a fiber of the minimal sufficient quotient with positive mass has strictly higher Brier risk than its fiber average, and a state finer than the quotient carries strictly more entropy. | `raoBlackwellStrictGaugePenalty`, `shannonChainRuleGauge` |
+| Independent mechanisms on orthogonal coordinates | Total correlation is zero exactly for a product law. Off-diagonal Fisher coupling strictly inflates the variance bound of each coordinate. A local intervention in oblique coordinates moves every coordinate. | `watanabeTotalCorrelationNonneg`, `fisherSchurComplementStrict`, `obliqueCoordinatesSpreadLocalUpdate` |
+| Overlapping continuous states compress further | For two causal states embedded with overlap \(c\in(0,1)\), the entropy of the mixed state is strictly below \(\log 2\), the cost of keeping them sharp. | `quantumCompressionAdvantage` |
+| Errors compose additively | Stochastic maps within \(\varepsilon_1\) and \(\varepsilon_2\) of their targets compose within \(\varepsilon_1+\varepsilon_2\) in row \(L_1\) distance, and exact maps compose exactly. | `markovL1Contraction`, `compositionalAbstractionErrorBound` |
+| Sources stay addressable | Every encoder that compresses a table of \(N\) binary facts into fewer than \(2^N\) states before the query is known, with every decoder, answers some table and query wrongly. Factoring along the query index answers each one exactly with \(N\) states. | `singlePassCommunicationLowerBound`, `factoredZeroHopExactComposition` |
+| Reads leave the state as it was | An instrument that leaves the state undisturbed preserves every readout taken after it. Two disturbing instruments can fail to commute, so the answer to one question then depends on which other was asked first. | `nonDisturbing_preserves_readout`, `disturbingInstrumentsFailToCommute` |
+
+**The instance SemArb realizes.** \(W\) is everything a cash outcome can depend on: the governing and
+external corpus \(D_t\), the evidence and admissible interpretations \(\Gamma_t\), the books
+\(\mathcal B_t\), and the desk's account. \(U\) is every arrival, revision, and withdrawal of a source,
+every book event, fill, and clock tick, and every action of the desk. \(I\) is every query the exact
+core of the sections below can pose: the payoff of a portfolio in an admissible world, the funding of
+a policy through an execution prefix, the value of a continuation.
+
+**Realization contract for the learned state \(z_t=E_\theta(D_t,\Gamma_t,\mathcal B_t)\).** The theorems
+hold exactly of \(Z^*\). A learned state is a realization to the degree it meets the two defining
+equations on recorded data, and both are measurable:
+
+1. **Equivariance on the tape.** For a recorded update \(u\) (a listing version, a source revision, a
+   settlement, a book event), the state advanced by \(u\) agrees with the state encoded from the
+   updated world. The archive's version bindings and receipt clocks supply the pairs.
+2. **Faithfulness against the exact core and the authorities.** A read from the state agrees with the
+   core's verified answer on the same scope, and with the venue's settlement once it arrives.
+3. **Value equivalence as the training target.** Two histories share a state exactly when no admissible
+   action or continuation separates their economics. Each world or source that separates two nearby
+   states is supervision (Blackwell sufficiency names what must be kept; the gauge penalty names what
+   is dropped).
+4. **Each coordinate in its own form.** Sources form a set, so the corpus state is the same under every
+   order of arrival. Books, flows, fills, and clocks are ordered streams carried by filters. The
+   coordinates meet by fusion.
+5. **Sources addressable behind their states; reads fork.** The exact bytes of every source stay
+   reachable from its state, and a read leaves the state as it found it.
+
+The distance of the present system from each item is in section 6 of
+[`NORTH_STAR_AND_REALITY.md`](NORTH_STAR_AND_REALITY.md).
+
 ## Exact LP certificates
 
 For the standard-form problem

@@ -94,7 +94,7 @@ This report records the verified implementation, Lean 4 formal proofs, Python te
   - Control-variate `belief_pomdp` expected value (`R - Z`, unbiased): **`8.942 ± 0.180`**
   - Pathwise duality gap (`U - (R - Z) ≥ 0` on every order): **`+0.0499 ± 0.0095`** (certifying that `belief_pomdp` attains **99.45%** of the theoretical continuous-belief optimum, and quantifying the exact remaining gap for Wave 2B adaptive policies).
 
-### 3.5 Wave 2B Learned Primal–Dual Proposer, Structural Refiner & Basis Router (`reports/wave2b_benchmark.json`)
+### 3.5 Wave 2B Learned Primal–Dual Proposer, Structural Refiner & Basis Router (`reports/latent_proposer_benchmark.json`)
 
 Strictly separated train → held-out test splits; **100%** of neural outputs independently verified by exact rational certificate checkers (`verify_primal_dual_bracket`, `verify_pricing_bound`, `verify_certificate`).
 
@@ -114,7 +114,7 @@ Strictly separated train → held-out test splits; **100%** of neural outputs in
   - **3×3 torus:** **`100.0%` top-1 hit rate (`20/20`)**, cutting exact FLINT checks from `45 → 20` (`2.25 → 1.00` checks/hit).
   - **5×5 torus (33.5M worlds):** **`100.0%` top-1 hit rate (`15/15` hits on probe #1)**, cutting exact FLINT checks from `103 → 45` (`6.87 → 3.00` checks/hit including all 5 cone misses).
 
-### 3.6 Wave 2C Universal Cross-Domain Rulebook Transfer, Active Disagreement & Governance Invalidation (`reports/wave2c_benchmark.json`)
+### 3.6 Wave 2C Universal Cross-Domain Rulebook Transfer, Active Disagreement & Governance Invalidation (`reports/rulebook_transfer_benchmark.json`)
 
 5-seed evaluation (`seeds = 2026..2030`) on 36 completely unseen novel event markets (strictly disjoint domain vocabularies AND strictly held-out phrasing templates never present in any training set; exact oracle arbitrage ceiling `37.200`):
 

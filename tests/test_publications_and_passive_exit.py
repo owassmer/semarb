@@ -188,7 +188,7 @@ def test_publication_json_credal_pbox_and_derivation() -> None:
     assert any(dep.startswith("s1read:gov:pmus_TAC:") for dep in pkt.provenance_tag.rule_deps)
 
     # 1b) RandomSet exact Choquet bounds + Theorem S1.3 structural floor & Choquet lower EV
-    rs = S1PayoutRandomSet.from_s1lab_random_set(rs_live)
+    rs = S1PayoutRandomSet.from_random_set(rs_live)
     assert rs.infimum_cap == Fraction(1)
     assert rs.supremum_cap == Fraction(5)
     # E_lo = 0.6*1 + 0.4*1 = 1.0; E_hi = 0.6*1 + 0.4*5 = 2.6
@@ -202,7 +202,7 @@ def test_publication_json_credal_pbox_and_derivation() -> None:
     assert float(rs.short_basket_choquet_lower_ev(net_proceeds_usd=35.0, max_leg_qty=10.0)) == pytest.approx(9.0)
 
     # 1c) PBox exact quantile-slice conversion -> RandomSet
-    pb = S1PayoutRandomSet.from_s1lab_pbox(pbox_live)
+    pb = S1PayoutRandomSet.from_pbox(pbox_live)
     assert pb.infimum_cap == Fraction(1)
     assert pb.supremum_cap == Fraction(5)
     pb_lo, pb_hi = pb.choquet_expectation_bounds()

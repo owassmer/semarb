@@ -1,11 +1,10 @@
-"""Canonical `s1-lab` ↔ `semarb` Seam Consumer & Settlement-Scope Resolution Bridge.
+"""System One publications: settlement certificates and joint cash judgments, admitted against what they read.
 
-Checkably faithful Python realization of `lean/SemArb/PublicationSeam.lean` (5 zero-`sorryAx`
-theorems verified strictly on `[propext, Classical.choice, Quot.sound]`), wired directly to
-`s1-lab`'s canonical wire contracts (`s1lab.cumulative.{CredalState, PublishedDerivation,
-ReadTrace, ProvenanceStratum}` and `s1lab.quantitative_credal.{RandomSet, PBox}`) via both
-native JSON dicts and duck-typed Python objects — with ZERO prose pattern matching, ZERO binary
-`{0, 1}` collapse, ZERO slow-reader `UNEXAMINED` states, and ZERO mutation of `s1-lab`.
+Realizes `lean/SemArb/PublicationSeam.lean` (5 theorems, zero `sorryAx`, on `[propext,
+Classical.choice, Quot.sound]`). A publication is a typed judgment with its provenance stratum,
+its read trace, and the listing and source versions it read. It carries credal states, random
+sets and p-boxes as exact rationals, decoded from JSON or from objects of the same shape. The
+pricing side admits a publication only while every read it recorded still returns the same bytes.
 
 Core guarantees enforced by construction:
 1. **Theorem S1.1 (`s1_derivation_stratum_and_trace_sound`):**
@@ -28,7 +27,7 @@ Core guarantees enforced by construction:
    - Extracts priced `settlement_scope` inquiries (`break_even_total_payout`, `pnl_at_unit_total_payout`,
      `pnl_if_all_pay`, verbatim governing PDF text + SHA-256, listing fingerprints) from
      `ControllerCycleSummary.ranked_information_actions`, resolves them against a verified
-     `s1-lab` derivation store or live `s1-lab` resolver callback, and feeds ONLY cryptographically
+     derivation store or an `S1SemanticResolver`, and feeds ONLY cryptographically
      validated certificates straight back into `UniversalSnapshot` and `UniversalBothSidesController`
      on the SAME portfolio and bankroll!
 """
@@ -298,7 +297,7 @@ class S1PayoutRandomSet:
         return cls(focals=ordered)
 
     @classmethod
-    def from_s1lab_random_set(cls, rs: Any) -> "S1PayoutRandomSet":
+    def from_random_set(cls, rs: Any) -> "S1PayoutRandomSet":
         """Convert a duck-typed `s1lab.quantitative_credal.RandomSet` or JSON dict."""
         if isinstance(rs, cls):
             return rs
@@ -310,7 +309,7 @@ class S1PayoutRandomSet:
         return cls.from_focals([(f, m) for f, m in raw_focals])
 
     @classmethod
-    def from_s1lab_pbox(cls, pbox: Any) -> "S1PayoutRandomSet":
+    def from_pbox(cls, pbox: Any) -> "S1PayoutRandomSet":
         """Convert an exact rational `s1lab.quantitative_credal.PBox` (grid, lo_cdf, hi_cdf)
         into its canonical quantile-slice `S1PayoutRandomSet` preserving exact `[min, max]` bounds
         and exact Choquet upper/lower expectations (`∫ (1 - F) dx`)."""
@@ -563,7 +562,7 @@ class S1SettlementCertificate:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "S1SettlementCertificate":
         raw_rs = data.get("payout_random_set")
-        rs = S1PayoutRandomSet.from_s1lab_random_set(raw_rs) if raw_rs is not None else None
+        rs = S1PayoutRandomSet.from_random_set(raw_rs) if raw_rs is not None else None
         raw_caps = data.get("admissible_payout_caps")
         if raw_caps is None and "maximum" in data:
             raw_caps = [data["maximum"]]
@@ -761,9 +760,9 @@ def published_derivation_to_settlement_certificate(
 
     rs_obj: S1PayoutRandomSet | None = None
     if payout_random_set is not None:
-        rs_obj = S1PayoutRandomSet.from_s1lab_random_set(payout_random_set)
+        rs_obj = S1PayoutRandomSet.from_random_set(payout_random_set)
     elif payout_pbox is not None:
-        rs_obj = S1PayoutRandomSet.from_s1lab_pbox(payout_pbox)
+        rs_obj = S1PayoutRandomSet.from_pbox(payout_pbox)
 
     caps_list: list[Fraction] = []
     if admissible_payout_caps is not None:

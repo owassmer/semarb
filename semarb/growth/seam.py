@@ -1,7 +1,6 @@
-"""Polymorphic Translation Seam `(Ω, C, P_S1, Δ)` into SemArb Pillars 2–5.
+"""The seam `(Ω, C, P_S1, Δ)`: what System One hands the exact core, and its funded evaluation.
 
-Keeps ``semarb`` strictly orthogonal to ``s1-lab``'s internal semantic derivation
-machinery while providing an exact, checkably faithful mathematical contract:
+Meaning reaches pricing as one packet with an exact contract:
 
     S1BeliefPacket = (Ω, C, P_S1, Δ)
 
@@ -18,9 +17,8 @@ where:
   explicit credal vertex laws, and/or an anytime-valid empirical fill-tilt
   confidence set from ``AnytimeFillTiltLearner``).
 
-Any adapter implementing ``S1SeamAdapter`` — whether deterministic numeric
-rulebook compilation today or ``s1-lab``'s semantic engine once its output
-schema freezes — feeds directly into:
+Any adapter implementing ``S1SeamAdapter`` (venue-typed structure today, the
+reader's judgments as they are published) feeds directly into:
 1. Pillar 2+3 unified non-atomic execution & collateral LP
    (``solve_unified_nonatomic_collateral_lp``),
 2. Pillar 4 robust log-growth KL + exponential-cone dual
@@ -174,7 +172,7 @@ class CredalAmbiguitySpec:
 
 @dataclass(frozen=True, slots=True)
 class S1BeliefPacket:
-    """Canonical seam packet `(Ω, C, P_S1, Δ, Provenance)` crossing from `s1-lab` to `semarb`."""
+    """The seam packet `(Ω, C, P_S1, Δ, Provenance)` handed from System One to the exact core."""
 
     packet_id: str
     worlds: tuple[WorldAtom, ...]
