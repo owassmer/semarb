@@ -7002,6 +7002,8 @@ def run_causal_single_bankroll_replay(
 
 
 def _cli_main() -> None:
+    from semarb.growth.s1_workspace_cash import WorkspaceCashReader
+
     """Stage 3 CLI & continuous daemon runner: `python -m semarb.live.universal_executor --mode paper [--cycles 0]`."""
     import argparse
     from semarb.live.auth import load_credentials
@@ -7028,7 +7030,7 @@ def _cli_main() -> None:
         "--s1-publications", type=Path,
         help="Versioned joint cash judgments published by System One",
     )
-    parser.add_argument("--s1-research-cache", type=Path, help="Enable native S1 cash research during recorded replay")
+    parser.add_argument("--s1-research-cache", type=Path, help="Enable the shared S1 cash workspace")
     parser.add_argument("--s1-research-scope", action="append", default=[], help="Select an event for S1 cash research. Repeat for multiple events.")
     parser.add_argument("--s1-valuation-seconds", type=float, default=10.0, help="Time for exact cash counterexample queries per replayed scope")
     parser.add_argument("--tape-db", type=Path, default=Path("data/tapes/universal_shadow_24h.sqlite"), help="Shadow SQLite DB for public /v1/rfqs/trades attribution")
@@ -7080,8 +7082,6 @@ def _cli_main() -> None:
             if args.s1_research_cache is not None:
                 from s1lab.client import Client
 
-                from semarb.growth.s1_workspace_cash import WorkspaceCashReader
-
                 s1_client = Client(cache_path=args.s1_research_cache)
                 cash_reader = WorkspaceCashReader(s1_client, timeout_ms=int(1000 * args.s1_valuation_seconds))
             report = replay_funded_decisions(args.replay_tape, replay_engine, ctrl,
@@ -7116,7 +7116,35 @@ def _cli_main() -> None:
     researcher = UniversalLatentWorldModel()
     research_run: Future[SemanticSearchPublication] | None = None
     research_publication: SemanticSearchPublication | None = None
+    cash_client = None
+    cash_worker = None
+    cash_run: Future[dict[str, Any]] | None = None
+    cash_snapshot: tuple[str, int] | None = None
+
+    def record_cash_research() -> None:
+        if cash_run is None or cash_snapshot is None:
+            return
+        snapshot_id, inputs_as_of_ms = cash_snapshot
+        try:
+            report = cash_run.result()
+        except (RuntimeError, ValueError, KeyError) as exc:
+            report = {"error": str(exc), "error_kind": type(exc).__name__}
+        eng.execution_ledger.record_decision(
+            policy="s1_cash_research", commit_sha="", arm="observed_inputs", ts_ms=int(time.time() * 1000),
+            action={}, state={"snapshot_id": snapshot_id, "inputs_as_of_ms": inputs_as_of_ms},
+            alternatives=({"s1_cash_research": report},),
+        )
+
     try:
+        if args.s1_research_cache is not None:
+            from s1lab.client import Client
+
+            from semarb.live.s1_research import research_cash_snapshot
+
+            cash_client = Client(cache_path=args.s1_research_cache)
+            cash_reader = WorkspaceCashReader(cash_client, timeout_ms=int(1000 * args.s1_valuation_seconds))
+            cash_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="semarb-s1")
+            cash_events = frozenset(args.s1_research_scope)
         if args.tape_db is not None and args.tape_db.exists():
             try:
                 _seed_store = UniversalShadowTapeStore(args.tape_db, read_only=True)
@@ -7215,6 +7243,16 @@ def _cli_main() -> None:
                 demand_tape=args.tape_db, ingestor=ing, while_pricing=run_market_work,
                 semantic_search=research_publication,
             )
+            if cash_worker is not None:
+                if cash_run is not None and cash_run.done():
+                    record_cash_research()
+                    cash_run = None
+                if cash_run is None:
+                    cash_snapshot = snap.snapshot_id, snap.as_of_ms
+                    cash_run = cash_worker.submit(
+                        research_cash_snapshot, snap, summary.decisions, cash_reader,
+                        events=cash_events, valuation_seconds=args.s1_valuation_seconds,
+                    )
             active_entailment = summary.discovery.entailment_graph
             rfq_constituents = {
                 r.rfq_id: tuple(dict.fromkeys(l.market_id for l in r.legs if l.market_id))
@@ -7297,6 +7335,13 @@ def _cli_main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        if cash_worker is not None:
+            cash_worker.shutdown(cancel_futures=True)
+        if cash_run is not None and not cash_run.cancelled():
+            record_cash_research()
+        if cash_client is not None:
+            cash_client.http.close()
+            cash_client.db.close()
         executor.shutdown()
         ing.close()
         eng.close()

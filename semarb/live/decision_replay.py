@@ -97,29 +97,12 @@ def replay_funded_decisions(
             } for d in summary.decisions)
             cash_research = None
             if s1_cash_reader is not None:
-                from semarb.live.s1_research import cash_candidates, evaluate_cash_candidate
+                from semarb.live.s1_research import research_cash_snapshot
 
-                candidates = cash_candidates(snap, summary.decisions, {
-                    controller.pmus_fees.venue: controller.pmus_fees,
-                    controller.kalshi_fees.venue: controller.kalshi_fees,
-                })
-                cash_research = {"candidates": len(candidates), "buy_baskets": 0, "sell_baskets": 0,
-                                 "conditional_buy_touch_surplus_usd": Fraction(0), "reads": []}
-                for candidate in candidates:
-                    if candidate.signed_quantity > 0:
-                        cash_research["buy_baskets"] += 1
-                        cash_research["conditional_buy_touch_surplus_usd"] += candidate.modeled_unit_payout_surplus
-                    else:
-                        cash_research["sell_baskets"] += 1
-                    if s1_research_scopes and candidate.event_id not in s1_research_scopes:
-                        continue
-                    try:
-                        read = evaluate_cash_candidate(snap, candidate, s1_cash_reader,
-                                                       valuation_seconds=s1_valuation_seconds)
-                    except (RuntimeError, ValueError, KeyError) as exc:
-                        read = {"venue": candidate.venue.value, "event_id": candidate.event_id,
-                                "error": str(exc), "error_kind": type(exc).__name__}
-                    cash_research["reads"].append(read)
+                cash_research = research_cash_snapshot(
+                    snap, summary.decisions, s1_cash_reader, events=s1_research_scopes,
+                    valuation_seconds=s1_valuation_seconds,
+                )
             journal_id = engine.execution_ledger.record_decision(
                 policy="funded_controller", commit_sha="", arm="recorded_inputs", ts_ms=available,
                 action={"selected_candidate_ids": sorted(selected), "structural_allocations": allocations},
