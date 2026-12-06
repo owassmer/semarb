@@ -45,7 +45,7 @@ def _ladder(bid: str | None, ask: str | None, qty: int = 100) -> OrderBookLadder
 
 def test_s1_replay_withdraws_a_funded_scope_when_governing_source_revises(tmp_path):
     from semarb.core.clash_duality import solve_clash
-    from semarb.growth.s1_seam_consumer import (
+    from semarb.growth.publications import (
         S1PublicationStore, S1ReadTrace, S1ReadTraceEntry, S1SettlementInquiryConsumer, S1SnapshotReads,
     )
     from semarb.latent.datasets import recorded_bracket_instance
@@ -138,8 +138,8 @@ def test_s1_replay_withdraws_a_funded_scope_when_governing_source_revises(tmp_pa
 def test_joint_scope_publication_reaches_the_same_funded_controller_in_both_directions(from_listing, tmp_path, monkeypatch):
     from dataclasses import replace
 
-    from semarb.growth.s1_seam import S1BeliefPacket, SeamContract, WorldAtom
-    from semarb.growth.s1_seam_consumer import S1JointScopePublication, S1ReadTrace, S1ReadTraceEntry, S1SettlementInquiryConsumer
+    from semarb.growth.seam import S1BeliefPacket, SeamContract, WorldAtom
+    from semarb.growth.publications import S1JointScopePublication, S1ReadTrace, S1ReadTraceEntry, S1SettlementInquiryConsumer
     from semarb.live.auth import ExecutionMode
     from semarb.live.universal_executor import UniversalExecutionEngine
 

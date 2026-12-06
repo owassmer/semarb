@@ -10,7 +10,7 @@ from pathlib import Path
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, Sequence
 
-from semarb.growth.s1_seam_consumer import S1SettlementInquiryConsumer
+from semarb.growth.publications import S1SettlementInquiryConsumer
 from semarb.latent.controller import DecisionActionKind, UniversalBothSidesController
 from semarb.universe.shadow_runner import UniversalShadowTapeStore
 

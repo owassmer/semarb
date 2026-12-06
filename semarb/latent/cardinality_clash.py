@@ -30,7 +30,7 @@ from scipy.optimize import linprog
 
 from semarb.core.clash_duality import OrderBookLadder
 from semarb.dynamic.dated_filtration import VenueKind
-from semarb.growth.s1_seam import (
+from semarb.growth.seam import (
     CredalAmbiguitySpec,
     LinearLawConstraint,
     ProvenanceTag,

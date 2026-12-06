@@ -1,6 +1,6 @@
 """Latencies and exact residuals for the Wave 1 gates.
 
-    python scripts/wave1_metrics.py
+    python scripts/core_latencies.py
 
 Each figure is the median of repeated runs after one warm-up run (the first
 call loads HiGHS and Z3).  Residuals are exact rationals, printed as such.

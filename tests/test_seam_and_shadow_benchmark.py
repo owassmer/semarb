@@ -1,4 +1,4 @@
-"""Tests for the polymorphic `s1-lab` seam adapter (`s1_seam.py`) and strictly
+"""Tests for the polymorphic `s1-lab` seam adapter (`seam.py`) and strictly
 read-only live/tape Pillars 2–5 shadow benchmark (`shadow_benchmark.py`).
 """
 

@@ -46,7 +46,7 @@ from semarb.growth.funded_growth import (
     OpportunityRate,
     solve_dinkelbach_optimal_quote_set,
 )
-from semarb.growth.s1_seam import evaluate_s1_packet
+from semarb.growth.seam import evaluate_s1_packet
 from semarb.universe.ingestor import UniversalMarketIngestor
 from semarb.universe.models import (
     CatalogCoverageCertificate,

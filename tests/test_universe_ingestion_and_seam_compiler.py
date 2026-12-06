@@ -12,7 +12,7 @@ import pytest
 from semarb.core.clash_duality import OrderBookLadder, PriceLevel
 from semarb.cross_asset import OptionQuote
 from semarb.dynamic.dated_filtration import VenueKind
-from semarb.growth.s1_seam import S1SeamAdapter
+from semarb.growth.seam import S1SeamAdapter
 from semarb.universe import (
     ExternalSignalRecord,
     KALSHI_EMPIRICAL_FEES,

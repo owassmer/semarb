@@ -6,7 +6,7 @@ settlement payoffs, and zero `UNEXAMINED` slow-reader triage states.
 Every ingested legal rulebook (`contractTermsUrl` PDF, Kalshi CFTC rule text) and external
 primary-source signal (SEC EDGAR filing, FRED macro series, NOAA/NWS observation, OPRA
 option chain strip, PM_INTL governance clarification) carries a deterministic SHA-256 content
-hash that plugs directly into `s1_seam.ProvenanceTag(obs_deps, rule_deps, hyp_deps)`.
+hash that plugs directly into `seam.ProvenanceTag(obs_deps, rule_deps, hyp_deps)`.
 """
 
 from __future__ import annotations
@@ -130,7 +130,7 @@ PM_INTL_NON_EXEC_FEES = VenueFeeSchedule(
 class RulebookDocument:
     """Content-addressed authoritative legal rulebook or product specification.
 
-    Feeds `s1_seam.ProvenanceTag.rule_deps` via `content_sha256` so any silent rulebook
+    Feeds `seam.ProvenanceTag.rule_deps` via `content_sha256` so any silent rulebook
     amendment triggers exact O(1) ATMS cache invalidation downstream.
     """
 

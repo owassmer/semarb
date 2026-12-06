@@ -747,7 +747,7 @@ All Pillar 5 theorems are formally verified with zero `sorryAx` in
 ## Pillar 6 — Finite-Capacity Originating-Event Funding, Native Combo Fractional-Cube Replication, Exact Reverse-KL Compound Growth, and Funded Value of Information (`s1-lab` Seam)
 
 **Lean 4 module:** `lean/SemArb/CapacityComboVoI.lean` (23 exported theorems, zero `sorryAx`, audited strictly on `[propext, Classical.choice, Quot.sound]`; `whole_contract_100x_exact_1003_tranches` depends on zero axioms).  
-**Python realization:** `semarb/growth/capacity_combo_voi.py` and `semarb/growth/s1_seam.py`.
+**Python realization:** `semarb/growth/capacity_combo_voi.py` and `semarb/growth/seam.py`.
 
 ### Verified theorems & structural exploits
 
@@ -899,8 +899,8 @@ All Pillar 5 theorems are formally verified with zero `sorryAx` in
 
 ## Pillar 9.2 — `s1-lab` Seam Bridge & CFTC-Safe Disjoint Passive-Exit / Redeployment Conservation
 
-**Lean 4 module:** `lean/SemArb/S1SeamBridge.lean` (`5` exported theorems, zero `sorryAx`, zero warnings; `s1_derivation_stratum_and_trace_sound` uses zero axioms, remaining 4 strictly on `[propext, Classical.choice, Quot.sound]`).  
-**Python & Stage 2/3 realization:** `semarb/growth/s1_seam_consumer.py`, `semarb/latent/controller.py`, `semarb/growth/coverable_policy.py`, and `semarb/live/universal_executor.py`.
+**Lean 4 module:** `lean/SemArb/PublicationSeam.lean` (`5` exported theorems, zero `sorryAx`, zero warnings; `s1_derivation_stratum_and_trace_sound` uses zero axioms, remaining 4 strictly on `[propext, Classical.choice, Quot.sound]`).  
+**Python & Stage 2/3 realization:** `semarb/growth/publications.py`, `semarb/latent/controller.py`, `semarb/growth/coverable_policy.py`, and `semarb/live/universal_executor.py`.
 
 ### Verified theorems & invariants
 

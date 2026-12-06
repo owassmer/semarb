@@ -70,8 +70,8 @@ from semarb.growth.coverable_policy import (
     solve_variable_qty_subbasket_lp,
 )
 from semarb.growth.endogenous_growth import AnytimeFillTiltLearner
-from semarb.growth.s1_seam import ProvenanceTag, S1BeliefPacket, evaluate_s1_packet
-from semarb.growth.s1_seam_consumer import (
+from semarb.growth.seam import ProvenanceTag, S1BeliefPacket, evaluate_s1_packet
+from semarb.growth.publications import (
     S1ResolutionBatchReport,
     S1SettlementInquiryConsumer,
 )

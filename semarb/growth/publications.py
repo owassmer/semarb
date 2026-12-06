@@ -1,6 +1,6 @@
 """Canonical `s1-lab` ↔ `semarb` Seam Consumer & Settlement-Scope Resolution Bridge.
 
-Checkably faithful Python realization of `lean/SemArb/S1SeamBridge.lean` (5 zero-`sorryAx`
+Checkably faithful Python realization of `lean/SemArb/PublicationSeam.lean` (5 zero-`sorryAx`
 theorems verified strictly on `[propext, Classical.choice, Quot.sound]`), wired directly to
 `s1-lab`'s canonical wire contracts (`s1lab.cumulative.{CredalState, PublishedDerivation,
 ReadTrace, ProvenanceStratum}` and `s1lab.quantitative_credal.{RandomSet, PBox}`) via both
@@ -46,7 +46,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Protocol, Se
 
 from semarb.core.epistemic import as_fraction
 from semarb.dynamic.dated_filtration import VenueKind
-from semarb.growth.s1_seam import (
+from semarb.growth.seam import (
     CredalAmbiguitySpec,
     LinearLawConstraint,
     ProvenanceTag,
@@ -605,7 +605,7 @@ def credal_state_to_s1_belief_packet(
     kl_radius: float = 0.0,
 ) -> S1BeliefPacket:
     """Translate an actual `s1-lab` `CredalState` (live object OR `.to_dict()` JSON) directly into
-    a canonical `semarb.growth.s1_seam.S1BeliefPacket`.
+    a canonical `semarb.growth.seam.S1BeliefPacket`.
 
     Preserves without collapse:
       - Every world state in `credal_state.support` (in canonical sorted order),

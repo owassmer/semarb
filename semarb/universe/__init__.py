@@ -1,6 +1,6 @@
 """Stage 1 Universal Multi-Category, Multi-Asset & External-Rulebook Ingestion (`semarb.universe`).
 
-Strictly read-only ingestion + zero-proxy `s1_seam` compilation + SQLite shadow tape benchmark
+Strictly read-only ingestion + zero-proxy `seam` compilation + SQLite shadow tape benchmark
 spanning ALL Polymarket US & Kalshi categories, 94 PMUS official CFTC product-terms PDFs, live
 PMUS customer RFQs, US OPRA model-free digital surfaces, SEC EDGAR filings, FRED macro/Treasury
 series, NOAA/NWS weather stations, and PM_INTL non-executable clarifications.

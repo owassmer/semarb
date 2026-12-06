@@ -1,4 +1,4 @@
-"""Universal zero-proxy compiler from `UniversalSnapshot` to `s1_seam.S1BeliefPacket` & Pillar 6 evaluators.
+"""Universal zero-proxy compiler from `UniversalSnapshot` to `seam.S1BeliefPacket` & Pillar 6 evaluators.
 
 Implements `S1SeamAdapter` across ALL prediction-market categories, live native combo RFQs,
 and model-free US OPRA digital probability surfaces:
@@ -32,7 +32,7 @@ from semarb.growth.capacity_combo_voi import (
     combo_completion_price_floor,
     verify_multilinear_cube_coverage,
 )
-from semarb.growth.s1_seam import (
+from semarb.growth.seam import (
     CredalAmbiguitySpec,
     LinearLawConstraint,
     ProvenanceTag,
@@ -440,7 +440,7 @@ class UniversalSeamCompiler:
                 "unexplored_outcomes_count": unexplored_outcomes,
             },
         )
-        # Exact FTAP check directly via `s1_seam.find_market_consistent_prior`
+        # Exact FTAP check directly via `seam.find_market_consistent_prior`
         _, is_arb_free = find_market_consistent_prior(pkt.contracts, books, len(pkt.worlds))
 
         prov_tag = ProvenanceTag(

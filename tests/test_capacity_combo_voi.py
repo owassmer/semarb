@@ -1,5 +1,5 @@
 """Verification suite for Pillar 6 (`capacity_combo_voi.py`) and the `s1-lab`
-Lean-aligned seam upgrades (`s1_seam.py`), cross-checked against exact rational
+Lean-aligned seam upgrades (`seam.py`), cross-checked against exact rational
 identities, brute-force vertex/convex oracles, and GPT-6-Pro's numerical examples.
 """
 

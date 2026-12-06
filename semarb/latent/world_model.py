@@ -16,7 +16,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from semarb.dynamic.dated_filtration import VenueKind
-from semarb.growth.s1_seam import ProvenanceTag
+from semarb.growth.seam import ProvenanceTag
 from semarb.growth.sequence_financing import (
     CardinalityBound,
     EntailmentCoverGraph,

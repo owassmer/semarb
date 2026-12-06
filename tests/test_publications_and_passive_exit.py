@@ -1,6 +1,6 @@
 """M2 Item 2 Verification Suite: Canonical `s1-lab` Seam Consumer & CFTC-Safe Disjoint Passive Exit.
 
-Directly validates Lean 4 `SemArb/S1SeamBridge.lean` (`5/5` zero-`sorryAx` theorems):
+Directly validates Lean 4 `SemArb/PublicationSeam.lean` (`5/5` zero-`sorryAx` theorems):
   1. Theorem S1.1 (`s1_derivation_stratum_and_trace_sound`): live `s1-lab` object & JSON interop,
      `query_hyp` hard rejection, empty governance `ReadTrace` invalidation, listing/PDF hash scoping.
   2. Theorem S1.2 (`prorata_tie_preserves_unit_payout_cap`) & Theorem S1.3
@@ -38,8 +38,8 @@ from semarb.growth.coverable_policy import (
     PartialFillContingency,
     price_covered_rfq_two_sided,
 )
-from semarb.growth.s1_seam import SeamContract
-from semarb.growth.s1_seam_consumer import (
+from semarb.growth.seam import SeamContract
+from semarb.growth.publications import (
     EMPTY_GOVERNANCE_REPLY_DIGEST,
     S1PayoutRandomSet,
     S1ProvenanceViolation,

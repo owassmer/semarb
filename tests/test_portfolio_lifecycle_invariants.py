@@ -780,7 +780,7 @@ def test_p0_customer2_gross_collateral_hurdle_and_dual_orientation_same_strike_l
 def test_p1_exact_1d_kl_ball_cutting_plane_catches_multiworld_simultaneous_loss() -> None:
     """Proves `evaluate_s1_packet` cutting-plane oracle achieves exact full-KL-ball worst-case robustness."""
     import math
-    from semarb.growth.s1_seam import (
+    from semarb.growth.seam import (
         CredalAmbiguitySpec,
         S1BeliefPacket,
         SeamContract,

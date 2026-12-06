@@ -9,7 +9,7 @@ from typing import Any
 
 from semarb.core.clash_duality import OrderBookLadder, PriceLevel
 from semarb.dynamic.dated_filtration import VenueKind
-from semarb.growth.s1_seam import find_market_consistent_prior
+from semarb.growth.seam import find_market_consistent_prior
 from semarb.latent.controller import DecisionActionKind, UniversalBothSidesController
 from semarb.latent.world_model import UniversalLatentWorldModel
 from semarb.live.auth import CredentialBundle

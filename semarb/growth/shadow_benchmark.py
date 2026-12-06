@@ -18,7 +18,7 @@ real order books, trade prints, and venue balances with zero heuristic proxies:
 3. **Pillar 4 Clearing Margin & Tranche-Chunked Self-Financing Recycling:**
    Scans live PMUS & Kalshi multi-outcome mutually exclusive events (including
    ``N > 6``) and directional strike ladders for exact clearing-margin release,
-   tranche-chunked geometric recycling, and ``s1_seam`` primal–dual certificates.
+   tranche-chunked geometric recycling, and ``seam`` primal–dual certificates.
 4. **Pillar 5 Empirical Marshall–Olkin Common-Shock Overlap:**
    Decomposes timestamped cross-market triggers into idiosyncratic arrivals vs
    multi-market common shocks ``λ_S``, comparing naive independent renewal growth
@@ -73,7 +73,7 @@ from semarb.growth.funded_growth import (
     solve_dinkelbach_optimal_quote_set,
     solve_robust_log_growth_dual,
 )
-from semarb.growth.s1_seam import (
+from semarb.growth.seam import (
     build_directional_ladder_packet,
     build_mutually_exclusive_packet,
     evaluate_s1_packet,
@@ -941,7 +941,7 @@ class ShadowGrowthStreamAnalyzer:
                         if best_sweep_edge is None or edge_val > best_sweep_edge:
                             best_sweep_edge = edge_val
 
-            # Run full s1_seam primal-dual certification on this live ladder
+            # Run full seam primal-dual certification on this live ladder
             s1_u_ev = s1_u_gap = s1_r_g = s1_r_gap = None
             try:
                 strikes_arg = [

@@ -98,7 +98,7 @@ from semarb.growth.combinatorial_dealership import (
     internalization_dominates_externalization,
     optimal_mirror_descent_step_size,
 )
-from semarb.growth.s1_seam_consumer import (
+from semarb.growth.publications import (
     S1PublicationStore,
     S1SettlementInquiryConsumer,
     load_s1_settlement_certificates,

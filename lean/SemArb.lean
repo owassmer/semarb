@@ -13,4 +13,4 @@ import SemArb.CapacityComboVoI
 import SemArb.CoverableSubBasketPolicy
 import SemArb.SequenceFinancing
 import SemArb.CombinatorialDealership
-import SemArb.S1SeamBridge
+import SemArb.PublicationSeam

@@ -169,7 +169,7 @@ from semarb.growth.sequence_financing import (
     rank_information_actions_by_sequence_voi,
     solve_coupled_sequence_allocation,
 )
-from semarb.growth.s1_seam import (
+from semarb.growth.seam import (
     CredalAmbiguitySpec,
     LinearLawConstraint,
     ProvenanceTag,
@@ -184,7 +184,7 @@ from semarb.growth.s1_seam import (
     evaluate_s1_signal_voi,
     materialize_credal_laws,
 )
-from semarb.growth.s1_seam_consumer import (
+from semarb.growth.publications import (
     EMPTY_GOVERNANCE_REPLY_DIGEST,
     FORBIDDEN_PUBLISH_STRATUM,
     S1PayoutRandomSet,
