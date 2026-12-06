@@ -137,7 +137,7 @@ def test_full_lifecycle_buy_sell_reconcile_block_exit_sell_complementary_checkpo
         combo_fee_usd=fee_c1,
         cover_unit_cost_usd=0.40,
         requester_side="buy",
-        is_paper_simulation=True,
+        is_paper_simulation=False,
     )
 
     # STEP 2: Exchange reconciliation returns raw positions WITHOUT `comboLegs` in JSON!
@@ -176,7 +176,6 @@ def test_full_lifecycle_buy_sell_reconcile_block_exit_sell_complementary_checkpo
     ctrl = UniversalBothSidesController()
     summary = ctrl.run_cycle(
         snap,
-        free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69},
         owned_inventory=eng.owned_inventory,
         committed_obligations=eng.compliance.active_committed_obligations(),
         capital_shadow_price_lambda=0.02,
@@ -222,13 +221,12 @@ def test_full_lifecycle_buy_sell_reconcile_block_exit_sell_complementary_checkpo
     assert plan_c2_dom.maker_ask_price is not None and plan_c2_dom.maker_ask_price >= 0.48
     assert dec_c2_dom.action_kind is DecisionActionKind.QUOTE_LIVE_RFQ
     assert dec_c2_dom.recommended_signal_query == "tighten_residual_continuation_range:crossd-A-notB-D"
-    assert dec_c2_dom.research_surplus_ceiling_usd > 0.0
+    assert dec_c2_dom.upper_bound_surplus_usd > 0.0
 
     # 4b) Once calibrated V_keep = $0.04 is supplied (ZERO invented constants!), Customer 2 prices strictly off
     #     `V_keep + lambda_BP * ΔBP + fee` (~$0.06, NOT double-charged `$0.42+`!) and executes cleanly!
     summary_cal = ctrl.run_cycle(
         snap,
-        free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69},
         owned_inventory=eng.owned_inventory,
         committed_obligations=eng.compliance.active_committed_obligations(),
         capital_shadow_price_lambda=0.02,
@@ -298,7 +296,6 @@ def test_full_lifecycle_buy_sell_reconcile_block_exit_sell_complementary_checkpo
     eng_restarted.reconcile_live_accounts_read_only()
     sum_after_restart = ctrl.run_cycle(
         snap,
-        free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69},
         owned_inventory=eng_restarted.owned_inventory,
         committed_obligations=eng_restarted.compliance.active_committed_obligations(),
         capital_shadow_price_lambda=0.02,
@@ -398,7 +395,7 @@ def test_epistemic_purity_no_midpoint_drift_fill_tilt_and_aligned_public_demand(
         snapshot_id="s-drift", captured_at_ms=500_000,
         events=(UniversalEvent(VenueKind.PMUS, "ev-drift", "politics", "Ev Drift", (m,)),),
     )
-    sum_d = ctrl.run_cycle(snap_d, free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69}, empirical_fill_tilt_by_market=eng.fill_tilt_learners)
+    sum_d = ctrl.run_cycle(snap_d, empirical_fill_tilt_by_market=eng.fill_tilt_learners)
     assert [d for d in sum_d.decisions if d.action_kind is DecisionActionKind.PASSIVE_SHARED_BP_QUOTE] == []
 
     # 2) Genuine fill-conditional markouts record exact side-aware polarity!
@@ -505,19 +502,19 @@ def test_p0_atms_cache_invalidates_immediately_on_orderbook_drop_and_lambda_chan
         )
 
     ctrl = UniversalBothSidesController()
-    s1 = ctrl.run_cycle(_kalshi_snap("s1", "0.55", "0.58", 10_000), free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69}, verified_tie_rule_event_ids=frozenset({"KX-STALE-TEST"}))
+    s1 = ctrl.run_cycle(_kalshi_snap("s1", "0.55", "0.58", 10_000), kalshi_budget_usd=22.69, verified_tie_rule_event_ids=frozenset({"KX-STALE-TEST"}))
     d1 = next(d for d in s1.decisions if d.strategy_family == "variable_qty_subbasket_lp")
     assert d1.from_atms_cache is False
     assert d1.action_kind is DecisionActionKind.ACT_STRUCTURAL_ARB
     assert d1.legs and all(l.limit_price == pytest.approx(0.55) for l in d1.legs)
 
     # Identical snapshot -> sound ATMS cache hit!
-    s1_repeat = ctrl.run_cycle(_kalshi_snap("s1r", "0.55", "0.58", 11_000), free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69}, verified_tie_rule_event_ids=frozenset({"KX-STALE-TEST"}))
+    s1_repeat = ctrl.run_cycle(_kalshi_snap("s1r", "0.55", "0.58", 11_000), kalshi_budget_usd=22.69, verified_tie_rule_event_ids=frozenset({"KX-STALE-TEST"}))
     d1_r = next(d for d in s1_repeat.decisions if d.strategy_family == "variable_qty_subbasket_lp")
     assert d1_r.from_atms_cache is True
 
     # Bids drop 0.55 -> 0.27 (sum = 1.35 > 1, still passes prefilter!) -> MUST MISS CACHE and reprice at $0.27!
-    s2 = ctrl.run_cycle(_kalshi_snap("s2", "0.27", "0.30", 12_000), free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69}, verified_tie_rule_event_ids=frozenset({"KX-STALE-TEST"}))
+    s2 = ctrl.run_cycle(_kalshi_snap("s2", "0.27", "0.30", 12_000), kalshi_budget_usd=22.69, verified_tie_rule_event_ids=frozenset({"KX-STALE-TEST"}))
     d2 = next(d for d in s2.decisions if d.strategy_family == "variable_qty_subbasket_lp")
     assert d2.from_atms_cache is False
     assert d2.legs and all(l.limit_price == pytest.approx(0.27) for l in d2.legs)
@@ -526,7 +523,7 @@ def test_p0_atms_cache_invalidates_immediately_on_orderbook_drop_and_lambda_chan
     # Shadow price `capital_shadow_price_lambda` change MUST also miss cache!
     s3 = ctrl.run_cycle(
         _kalshi_snap("s3", "0.27", "0.30", 13_000),
-        free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69},
+        kalshi_budget_usd=22.69,
         verified_tie_rule_event_ids=frozenset({"KX-STALE-TEST"}),
         capital_shadow_price_lambda=0.04,
     )
@@ -535,15 +532,15 @@ def test_p0_atms_cache_invalidates_immediately_on_orderbook_drop_and_lambda_chan
 
 
 def test_p1_binding_budget_topk_sweep_and_discrete_layer_cake_lot_repair() -> None:
-    """Check discrete funding at the order limits and compare the continuous relaxation with HiGHS."""
+    """Reproduces Codex's exact Kalshi $0.75 BP witness (`(1,1,0)` locking +$0.26815) + checks O(M log M) vs HiGHS LP."""
     import random
     import numpy as np
     from scipy.optimize import linprog
     from semarb.growth.coverable_policy import SubBasketMarketInput, solve_variable_qty_subbasket_lp
     from semarb.universe.models import KALSHI_EMPIRICAL_FEES
 
-    # The continuous relaxation stays positive at $0.75. Two unit clips require $0.75205
-    # after reserving cash at the submitted limits, so $0.76 funds the discrete repair.
+    # 1) Codex Witness #2: 3 x $0.65 Kalshi bids, step=1, k=1, budget=$0.75!
+    #    Continuous q ~= (0.683, 0.683, 0.683) floored independently to (0, 0, 0); layer-cake repair recovers (1, 1, 0)!
     mkts_w2 = [
         SubBasketMarketInput(
             venue=VenueKind.KALSHI,
@@ -554,22 +551,18 @@ def test_p1_binding_budget_topk_sweep_and_discrete_layer_cake_lot_repair() -> No
         )
         for i in range(3)
     ]
-    params = dict(
+    res_w2 = solve_variable_qty_subbasket_lp(
         event_id="kx-witness-2",
         category="Economics",
         markets=mkts_w2,
         cardinality_k=1,
+        max_buying_power_usd=0.75,
         initial_wealth_usd=22.69,
         governing_terms_verified=True,
     )
-    insufficient = solve_variable_qty_subbasket_lp(**params, max_buying_power_usd=0.75)
-    assert insufficient.lp_continuous_surplus_usd > 0.0
-    assert insufficient.policy is None
-
-    res_w2 = solve_variable_qty_subbasket_lp(**params, max_buying_power_usd=0.76)
     assert res_w2.active_legs_count == 2
-    assert res_w2.quantized_buying_power_usd == pytest.approx(0.75205)
-    assert res_w2.quantized_settlement_floor_usd == pytest.approx(0.24795)
+    assert res_w2.quantized_buying_power_usd <= 0.75 + 1e-6
+    assert res_w2.quantized_settlement_floor_usd == pytest.approx(0.26815, abs=1e-4)
     assert res_w2.policy is not None and res_w2.policy.executable_ready is True
 
     # 2) Verify O(M log M) binding-budget 1D mu-bisection matches exact SciPy HiGHS LP on 15 random multi-tier instances!
@@ -852,12 +845,12 @@ def test_quotient_equivalence_warm_cache_invalidates_when_exhaustiveness_withdra
     warm_ctrl = UniversalBothSidesController()
     fresh_ctrl = UniversalBothSidesController()
 
-    sum1 = warm_ctrl.run_cycle(snap1, free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 25.0})
+    sum1 = warm_ctrl.run_cycle(snap1, kalshi_budget_usd=25.0)
     assert any(d.action_kind is DecisionActionKind.ACT_STRUCTURAL_ARB and d.decision_id == "me:kalshi:ev-exh" for d in sum1.decisions)
 
     # Hold prices, books, balances, and `belief_calibrated=True` FIXED — withdraw ONLY `exhaustive_verified`!
-    sum2_warm = warm_ctrl.run_cycle(snap2, free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 25.0})
-    sum2_fresh = fresh_ctrl.run_cycle(snap2, free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 25.0})
+    sum2_warm = warm_ctrl.run_cycle(snap2, kalshi_budget_usd=25.0)
+    sum2_fresh = fresh_ctrl.run_cycle(snap2, kalshi_budget_usd=25.0)
 
     warm_me = [d for d in sum2_warm.decisions if d.decision_id == "me:kalshi:ev-exh"]
     fresh_me = [d for d in sum2_fresh.decisions if d.decision_id == "me:kalshi:ev-exh"]
@@ -1017,13 +1010,13 @@ def test_price_invariance_synthetic_parent_equivalence_below_witness_and_30name_
     ]
     ev_5c = UniversalEvent(VenueKind.KALSHI, "ev-5c", "Financials", "5-Contract Dual", tuple(m_abv + m_blw), collateral_return_type="DIRECNET")
     ctrl = UniversalBothSidesController()
-    sum_5c = ctrl.run_cycle(UniversalSnapshot("s-5c", 10_000, events=(ev_5c,)), free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 50.0})
+    sum_5c = ctrl.run_cycle(UniversalSnapshot("s-5c", 10_000, events=(ev_5c,)), kalshi_budget_usd=50.0)
     below_arb = [d for d in sum_5c.decisions if d.action_kind is DecisionActionKind.ACT_STRUCTURAL_ARB and "below" in d.decision_id]
     assert len(below_arb) == 1 and below_arb[0].certified_net_surplus_upfront_usd > 0.0 and len(below_arb[0].legs) >= 2
 
-    # 4) Discrete repair of 29 funded legs from a 30-name Kalshi basket.
+    # 4) Uncapped 30-name `$0.04` Kalshi discrete lot repair on `$28` BP (`k=1`):
     mkts_30 = [
-        SubBasketMarketInput(VenueKind.KALSHI, f"K-{i}", (PriceLevel(Fraction("0.065"), Fraction(1)),),
+        SubBasketMarketInput(VenueKind.KALSHI, f"K-{i}", (PriceLevel(Fraction("0.04"), Fraction(1)),),
                              min_trade_qty=Fraction(1), fee_schedule=KALSHI_EMPIRICAL_FEES)
         for i in range(30)
     ]
@@ -1035,9 +1028,8 @@ def test_price_invariance_synthetic_parent_equivalence_below_witness_and_30name_
         event_id="ev-29k", category="Elections", markets=mkts_30[:29],
         cardinality_k=1, max_buying_power_usd=28.0, initial_wealth_usd=28.0,
     )
-    assert res_30.active_legs_count == 29
-    assert res_30.quantized_settlement_floor_usd == pytest.approx(0.0846)
-    assert res_30.quantized_buying_power_usd == pytest.approx(27.9154)
+    assert res_30.quantized_settlement_floor_usd == pytest.approx(0.082048, abs=1e-5)
+    assert res_30.quantized_buying_power_usd == pytest.approx(27.917952, abs=1e-5)
     assert res_30.quantized_settlement_floor_usd == pytest.approx(res_29.quantized_settlement_floor_usd, abs=1e-6)
 
 
@@ -1168,7 +1160,7 @@ def test_opra_fixing_horizon_and_separate_pq_law_calibration_plus_executor_conti
     assert b_match[0].packet.provenance["law_kind"] == "risk_neutral_Q"
     assert b_match[0].packet.provenance["belief_calibrated"] is False
     ctrl = UniversalBothSidesController()
-    sum_q = ctrl.run_cycle(snap_q, free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 50.0})
+    sum_q = ctrl.run_cycle(snap_q, kalshi_budget_usd=50.0)
     assert not any(d.action_kind is DecisionActionKind.ACT_FUNDED_STATISTICAL for d in sum_q.decisions)
     assert any(
         d.action_kind is DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL

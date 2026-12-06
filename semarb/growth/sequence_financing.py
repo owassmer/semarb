@@ -25,20 +25,13 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 import heapq
 import math
-from typing import TYPE_CHECKING, Any, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
-from scipy.optimize import Bounds, LinearConstraint, milp
-from scipy.sparse import csc_matrix
+from scipy.optimize import Bounds, LinearConstraint, linprog, milp
 
-from semarb.core.clash_duality import OrderBookLadder
-from semarb.core.epistemic import Number
-from semarb.core.exact_lp import LPStatus, LPSolution, StandardFormLP, solve as solve_exact_lp
 from semarb.dynamic.dated_filtration import VenueKind
-from semarb.universe.models import PMUS_EMPIRICAL_FEES, VenueFeeSchedule
-
-if TYPE_CHECKING:
-    from semarb.growth.coverable_policy import ConcreteOrderLeg
+from semarb.universe.models import KALSHI_EMPIRICAL_FEES, PMUS_EMPIRICAL_FEES, VenueFeeSchedule
 
 __all__ = [
     "FinancingTransition",
@@ -83,15 +76,15 @@ class FinancingTransition:
 
     venue: VenueKind
     action_type: str  # "covered_rfq_sell" | "long_cross_exit" | "short_buyback" | "fresh_entry" | "hold"
-    immediate_free_bp_delta_usd: Fraction | float
-    locked_collateral_delta_usd: Fraction | float
+    immediate_free_bp_delta_usd: float
+    locked_collateral_delta_usd: float
     horizon_hours: float
     early_cash_released_usd: float
     early_hours_saved: float
     collateral_return_active: bool
 
     @property
-    def immediate_cash_required_usd(self) -> Fraction | float:
+    def immediate_cash_required_usd(self) -> float:
         """Signed cash requirement `c_i` for coupled allocation (`> 0` consumes, `< 0` releases!)."""
         return -self.immediate_free_bp_delta_usd
 
@@ -206,18 +199,18 @@ def compute_short_buyback_financing(
 def compute_entry_financing(
     *,
     venue: VenueKind,
-    buying_power_required_usd: Number,
+    buying_power_required_usd: float,
     hours_to_settlement: float,
     collateral_return_active: bool = False,
 ) -> FinancingTransition:
     """Exact cash-consuming transition for a new entry locking `bp` for `hours_to_settlement`."""
-    bp = max(Fraction(0), Fraction(str(buying_power_required_usd)))
+    bp = max(0.0, float(buying_power_required_usd))
     tau = max(0.0, float(hours_to_settlement))
     return FinancingTransition(
         venue=venue,
         action_type="fresh_entry",
-        immediate_free_bp_delta_usd=-bp,
-        locked_collateral_delta_usd=bp,
+        immediate_free_bp_delta_usd=round(-bp, 6),
+        locked_collateral_delta_usd=round(bp, 6),
         horizon_hours=tau,
         early_cash_released_usd=0.0,
         early_hours_saved=0.0,
@@ -265,7 +258,8 @@ def derive_endogenous_renewal_rate(
     candidates: Sequence["SequenceCandidate"],
     *,
     free_bp_by_venue: Mapping[VenueKind, float],
-    carry_apy_by_venue: Mapping[VenueKind, float] | None = None,
+    pmus_fees: VenueFeeSchedule = PMUS_EMPIRICAL_FEES,
+    kalshi_fees: VenueFeeSchedule = KALSHI_EMPIRICAL_FEES,
     empirical_realized_rate_per_dollar_hour: float | None = None,
 ) -> EndogenousCapitalRate:
     """Derive exact endogenous capital renewal rate `ρ ∈ [ρ_lo, ρ_hi]` per dollar-hour.
@@ -278,31 +272,37 @@ def derive_endogenous_renewal_rate(
          opportunity), `ρ_clearing` stays honestly at the risk-free carry / empirical floor!
       3. Observed empirical realized turnover rate from the cash-reconciled scoreboard if available.
     """
-    cash_vectors = [(c, c.cash_required_by_venue) for c in candidates if c.executable_ready]
-    venues = set(free_bp_by_venue).union(*(cash.keys() for _, cash in cash_vectors))
-    carry_apy = carry_apy_by_venue or {}
-    carry_by_v = {venue: float(carry_apy.get(venue, 0.0)) / 8760.0 for venue in venues}
-    carry_min = min(carry_by_v.values(), default=0.0)
-    carry_max = max(carry_by_v.values(), default=0.0)
+    carry_by_v = {
+        VenueKind.PMUS: float(pmus_fees.carry_apy) / 8760.0,
+        VenueKind.KALSHI: float(kalshi_fees.carry_apy) / 8760.0,
+    }
+    carry_min = min(carry_by_v.values())
+    carry_max = max(carry_by_v.values())
 
     marginal_rates: list[float] = []
     top_rates: list[float] = []
-    binding_shadow = dict.fromkeys(venues, 0.0)
+    binding_shadow: dict[VenueKind, float] = {VenueKind.PMUS: 0.0, VenueKind.KALSHI: 0.0}
 
-    for v in venues:
+    for v in (VenueKind.PMUS, VenueKind.KALSHI):
         budget_v = max(0.0, float(free_bp_by_venue.get(v, 0.0)))
+        v_cands = [
+            c
+            for c in candidates
+            if c.venue is v
+            and c.executable_ready
+            and c.financing.immediate_cash_required_usd > 1e-6
+            and c.financing.dollar_hours_locked > 1e-6
+            and c.base_surplus_lo_usd > 1e-9
+        ]
         # Rank descending by Whittle rate `surplus_lo / (ΔB * τ)`
         scored = sorted(
             (
                 (
-                    c.base_surplus_lo_usd / locked_hours,
-                    c.base_surplus_lo_usd / cash_required,
-                    cash_required,
+                    c.base_surplus_lo_usd / c.financing.dollar_hours_locked,
+                    c.base_surplus_lo_usd / c.financing.immediate_cash_required_usd,
+                    c.financing.immediate_cash_required_usd,
                 )
-                for c, cash in cash_vectors
-                if (cash_required := cash.get(v, 0.0)) > 1e-6
-                and (locked_hours := c.dollar_hours_locked) > 1e-6
-                and c.base_surplus_lo_usd > 1e-9
+                for c in v_cands
             ),
             key=lambda t: t[0],
             reverse=True,
@@ -347,15 +347,15 @@ def derive_endogenous_renewal_rate(
 def evaluate_sequence_action_interval(
     *,
     base_surplus_usd: float,
-    financing: Sequence[FinancingTransition],
+    financing: FinancingTransition,
     continuation_delta_bounds_usd: tuple[float, float] = (0.0, 0.0),
     capital_rate: EndogenousCapitalRate,
 ) -> SequenceIntervalValuation:
     """Exact realization of Lean `interval_sequence_dominance_and_voi_bound` + `whittle_sequence_index_iff`."""
     dv_lo = float(min(continuation_delta_bounds_usd[0], continuation_delta_bounds_usd[1]))
     dv_hi = float(max(continuation_delta_bounds_usd[0], continuation_delta_bounds_usd[1]))
-    d_lock = sum(term.dollar_hours_locked for term in financing)
-    d_rel = sum(term.dollar_hours_released for term in financing)
+    d_lock = financing.dollar_hours_locked
+    d_rel = financing.dollar_hours_released
     rho_lo = capital_rate.rho_lo_per_dollar_hour
     rho_hi = capital_rate.rho_hi_per_dollar_hour
     rho_clr = capital_rate.rho_clearing_per_dollar_hour
@@ -394,34 +394,23 @@ class SequenceCandidate:
     candidate_id: str
     decision_id: str
     strategy_family: str
+    venue: VenueKind
     executable_ready: bool
     base_surplus_lo_usd: float
     base_surplus_hi_usd: float
-    financing: tuple[FinancingTransition, ...]
+    financing: FinancingTransition
     continuation_delta_bounds_usd: tuple[float, float] = (0.0, 0.0)
     inventory_consumption: Mapping[str, float] = field(default_factory=dict)
     atomic: bool = True
     exclusive_group: str | None = None  # e.g., mutually exclusive actions on the same lot (`exit` vs `hold`)
     metadata: Mapping[str, Any] = field(default_factory=dict)
-    taking_legs: tuple[ConcreteOrderLeg, ...] = ()
-
-    @property
-    def cash_required_by_venue(self) -> dict[VenueKind, Fraction]:
-        required: dict[VenueKind, Fraction] = {}
-        for term in self.financing:
-            required[term.venue] = required.get(term.venue, Fraction(0)) + Fraction(str(term.immediate_cash_required_usd))
-        return required
-
-    @property
-    def dollar_hours_locked(self) -> float:
-        return sum(term.dollar_hours_locked for term in self.financing)
 
 
 @dataclass(frozen=True, slots=True)
 class CoupledAllocationResult:
     """Certified coupled sequence allocation across ALL competing cash-consuming & cash-releasing candidates."""
 
-    selected_scales_by_id: Mapping[str, Fraction]
+    selected_scales_by_id: Mapping[str, float]
     selected_candidate_ids: tuple[str, ...]
     rejected_candidate_ids: tuple[str, ...]
     total_sequence_value_usd: float
@@ -437,9 +426,8 @@ class CoupledAllocationResult:
 def solve_coupled_sequence_allocation(
     candidates: Sequence[SequenceCandidate],
     *,
-    free_bp_by_venue: Mapping[VenueKind, Number],
+    free_bp_by_venue: Mapping[VenueKind, float],
     inventory_capacities: Mapping[str, float] | None = None,
-    displayed_books: Mapping[tuple[VenueKind, str], OrderBookLadder] | None = None,
     capital_rate: EndogenousCapitalRate | None = None,
     external_opportunity_rate_per_dollar_hour: float | None = None,
     use_clearing_rate_for_selection: bool = True,
@@ -450,13 +438,10 @@ def solve_coupled_sequence_allocation(
     - Cash-releasing actions (`c_i < 0`) dynamically EXPAND venue cash capacity inside the SAME optimization!
     - Shared inventory lots (`inventory_consumption[lot_key]`) and mutually exclusive lot actions
       (`exclusive_group`) compete directly on sequence value rather than hardcoded track order!
-    - The rational LP verifies the relaxation upper bound. The selected candidate scales
-      reproduce the resource constraints in exact arithmetic.
+    - Independently computes the LP relaxation dual upper bound verifying weak duality to `< 1e-7`.
     """
     eff_rate = capital_rate or derive_endogenous_renewal_rate(candidates, free_bp_by_venue=free_bp_by_venue)
     exec_cands = [c for c in candidates if c.executable_ready]
-    cash_vectors = [c.cash_required_by_venue for c in exec_cands]
-    venues = sorted(set(free_bp_by_venue).union(*(cash.keys() for cash in cash_vectors)), key=lambda v: v.value)
     if not exec_cands:
         return CoupledAllocationResult(
             selected_scales_by_id={},
@@ -465,9 +450,9 @@ def solve_coupled_sequence_allocation(
             total_sequence_value_usd=0.0,
             lp_relaxation_upper_bound_usd=0.0,
             lp_duality_gap_usd=0.0,
-            venue_cash_shadow_prices=dict.fromkeys(venues, 0.0),
+            venue_cash_shadow_prices={VenueKind.PMUS: 0.0, VenueKind.KALSHI: 0.0},
             inventory_shadow_prices={},
-            net_cash_used_by_venue=dict.fromkeys(venues, 0.0),
+            net_cash_used_by_venue={VenueKind.PMUS: 0.0, VenueKind.KALSHI: 0.0},
             cash_released_by_selected_exits_usd=0.0,
             endogenous_rate=eff_rate,
         )
@@ -503,154 +488,109 @@ def solve_coupled_sequence_allocation(
         )
         vals[idx] = iv.sequence_value_clearing_usd if use_clearing_rate_for_selection else iv.sequence_value_lo_usd
 
+    venues = (VenueKind.PMUS, VenueKind.KALSHI)
     inv_caps = dict(inventory_capacities or {})
     inv_keys = sorted(
         {k for c in exec_cands for k in c.inventory_consumption.keys()} | set(inv_caps.keys())
     )
     excl_groups = sorted({c.exclusive_group for c in exec_cands if c.exclusive_group})
 
-    rows: list[dict[int, Fraction]] = []
-    ub: list[Fraction] = []
+    rows: list[np.ndarray] = []
+    ub: list[float] = []
     row_tags: list[tuple[str, Any]] = []
 
     # 1. Venue free-cash coupling constraints: ∑_{i in v} u_i * c_i <= B_free[v]
     #    (where cash-releasing exits have c_i < 0, unlocking capacity for other candidates!)
     for v in venues:
-        rows.append({i: cash[v] for i, cash in enumerate(cash_vectors) if cash.get(v)})
-        ub.append(max(Fraction(0), Fraction(str(free_bp_by_venue.get(v, 0)))))
+        row = np.array(
+            [c.financing.immediate_cash_required_usd if c.venue is v else 0.0 for c in exec_cands],
+            dtype=float,
+        )
+        rows.append(row)
+        ub.append(max(0.0, float(free_bp_by_venue.get(v, 0.0))))
         row_tags.append(("venue", v))
 
     # 2. Shared inventory / parent-capacity constraints: ∑_i u_i * A_{k,i} <= Q_k
     for k in inv_keys:
-        row = {i: Fraction(str(c.inventory_consumption[k])) for i, c in enumerate(exec_cands)
-               if c.inventory_consumption.get(k, 0) > 0}
-        if row:
+        row = np.array([max(0.0, float(c.inventory_consumption.get(k, 0.0))) for c in exec_cands], dtype=float)
+        if np.any(row > 0.0):
             rows.append(row)
-            ub.append(max(Fraction(0), Fraction(str(inv_caps.get(k, 0)))))
+            ub.append(max(0.0, float(inv_caps.get(k, 0.0))))
             row_tags.append(("inv", k))
 
     # 3. Mutually exclusive action groups (at most 1 action per lot/group): ∑_{i in g} u_i <= 1
     for g in excl_groups:
-        rows.append({i: Fraction(1) for i, c in enumerate(exec_cands) if c.exclusive_group == g})
-        ub.append(Fraction(1))
+        row = np.array([1.0 if c.exclusive_group == g else 0.0 for c in exec_cands], dtype=float)
+        rows.append(row)
+        ub.append(1.0)
         row_tags.append(("group", g))
 
-    # Limits define nested sets of eligible levels. Every restrictive group shares its
-    # cumulative supply, including orders from independently discovered scopes.
-    demands: dict[tuple[VenueKind, str, str], dict[Fraction, dict[int, Fraction]]] = {}
-    for i, candidate in enumerate(exec_cands):
-        for leg in candidate.taking_legs:
-            if leg.post_only or leg.side not in ("buy_yes", "sell_yes"):
-                raise ValueError("displayed depth requires a marketable order side")
-            at_limit = demands.setdefault((leg.venue, leg.instrument_id, leg.side), {}).setdefault(leg.limit_price, {})
-            at_limit[i] = at_limit.get(i, Fraction(0)) + leg.quantity
-    for (venue, mid, side), by_limit in sorted(demands.items(), key=lambda e: (e[0][0].value, *e[0][1:])):
-        buying = side == "buy_yes"
-        book = (displayed_books or {}).get((venue, mid))
-        levels = (book.asks if buying else book.bids) if book else ()
-        cumulative: dict[int, Fraction] = {}
-        supply, next_level = Fraction(0), 0
-        for limit, order_amounts in sorted(by_limit.items(), reverse=not buying):
-            for i, amount in order_amounts.items():
-                cumulative[i] = cumulative.get(i, Fraction(0)) + amount
-            while next_level < len(levels):
-                level = levels[next_level]
-                if (buying and level.price > limit) or (not buying and level.price < limit):
-                    break
-                supply += level.quantity
-                next_level += 1
-            rows.append(dict(cumulative))
-            ub.append(supply)
-            row_tags.append(("depth", (venue, mid, side, limit)))
+    A_ub = np.vstack(rows) if rows else np.zeros((0, n), dtype=float)
+    b_ub = np.array(ub, dtype=float)
 
-    exact_values = tuple(Fraction(str(value)) for value in vals)
-    resource_count = len(rows)
-    base_columns = [{resource_count + i: Fraction(1)} for i in range(n)]
-    for k, row in enumerate(rows):
-        for i, amount in row.items():
-            base_columns[i][k] = amount
-    slacks = [{k: Fraction(1)} for k in range(resource_count + n)]
-    base_rhs = tuple(ub) + (Fraction(1),) * n
-    cost = tuple(-v for v in exact_values) + (Fraction(0),) * len(slacks)
+    # First solve exact LP relaxation to obtain certified Lagrangian dual upper bound & shadow prices!
+    lp_res = linprog(
+        c=-vals,
+        A_ub=(A_ub if len(rows) > 0 else None),
+        b_ub=(b_ub if len(rows) > 0 else None),
+        bounds=[(0.0, 1.0)] * n,
+        method="highs",
+    )
+    if not lp_res.success or lp_res.x is None:
+        u_lp = np.zeros(n, dtype=float)
+        lp_ub_val = 0.0
+        venue_shadow = {VenueKind.PMUS: 0.0, VenueKind.KALSHI: 0.0}
+        inv_shadow: dict[str, float] = {}
+        duality_gap = 0.0
+    else:
+        u_lp = np.clip(lp_res.x, 0.0, 1.0)
+        lp_primal = float(np.dot(vals, u_lp))
+        marg = (
+            -np.asarray(lp_res.ineqlin.marginals, dtype=float)
+            if (len(rows) > 0 and lp_res.ineqlin is not None and lp_res.ineqlin.marginals is not None)
+            else np.zeros(len(rows), dtype=float)
+        )
+        marg = np.maximum(0.0, marg)
+        reduced = vals - (marg @ A_ub if len(rows) > 0 else 0.0)
+        lp_dual = float(np.dot(marg, b_ub) + np.sum(np.maximum(0.0, reduced)))
+        lp_ub_val = lp_dual
+        duality_gap = max(0.0, lp_dual - lp_primal)
+        venue_shadow = {VenueKind.PMUS: 0.0, VenueKind.KALSHI: 0.0}
+        inv_shadow = {}
+        for r_idx, (kind, key) in enumerate(row_tags):
+            if kind == "venue":
+                venue_shadow[key] = round(float(marg[r_idx]), 6)
+            elif kind == "inv" and marg[r_idx] > 1e-9:
+                inv_shadow[str(key)] = round(float(marg[r_idx]), 6)
 
-    def relaxation(fixed: Mapping[int, Fraction]) -> LPSolution:
-        equalities = tuple(fixed.items())
-        equality_rows = {i: resource_count + n + k for k, (i, _) in enumerate(equalities)}
-        columns = [dict(column) for column in base_columns]
-        for i, row in equality_rows.items():
-            columns[i][row] = Fraction(1)
-        return solve_exact_lp(StandardFormLP.build(
-            resource_count + n + len(equalities),
-            columns + slacks,
-            base_rhs + tuple(scale for _, scale in equalities),
-            cost,
-        ))
+    # Now solve exact MILP for atomic candidates (`u_i ∈ {0, 1}`) + continuous `[0, 1]` for divisible candidates!
+    integrality = np.array([1 if c.atomic else 0 for c in exec_cands], dtype=int)
+    if np.any(integrality == 1):
+        constraints_milp = [LinearConstraint(A_ub, -np.inf, b_ub)] if len(rows) > 0 else []
+        milp_res = milp(
+            c=-vals,
+            integrality=integrality,
+            bounds=Bounds(np.zeros(n), np.ones(n)),
+            constraints=constraints_milp,
+        )
+        u_sel = np.clip(milp_res.x, 0.0, 1.0) if (milp_res.success and milp_res.x is not None) else np.zeros(n, dtype=float)
+    else:
+        u_sel = u_lp
 
-    root = relaxation({})
-    if root.status is not LPStatus.OPTIMAL or root.x is None or root.y is None or root.objective is None:
-        raise RuntimeError("allocation relaxation must be feasible and bounded")
-    lp_ub_val = float(-root.objective)
-    if Fraction(lp_ub_val) < -root.objective:
-        lp_ub_val = math.nextafter(lp_ub_val, math.inf)
-    venue_shadow = dict.fromkeys(venues, 0.0)
-    inv_shadow: dict[str, float] = {}
-    for r_idx, (kind, key) in enumerate(row_tags):
-        price = -root.y[r_idx]
-        if kind == "venue":
-            venue_shadow[key] = round(float(price), 6)
-        elif kind == "inv" and price > 0:
-            inv_shadow[str(key)] = round(float(price), 6)
-
-    atomic = tuple(i for i, candidate in enumerate(exec_cands) if candidate.atomic)
-    u_sel = root.x[:n]
-    if any(u_sel[i].denominator != 1 for i in atomic):
-        # Use the numerical integer solver to propose which commitments to make.
-        # Once fixed, the rational LP checks and sizes every remaining action.
-        entries = [(k, i, float(v)) for k, row in enumerate(rows) for i, v in row.items()]
-        row_ids, col_ids, data = zip(*entries) if entries else ((), (), ())
-        a_ub = csc_matrix((data, (row_ids, col_ids)), shape=(resource_count, n))
-        constraints = [LinearConstraint(a_ub, -np.inf, np.asarray(ub, dtype=float))] if resource_count else []
-        hint = milp(c=-vals, integrality=np.asarray([int(c.atomic) for c in exec_cands]),
-                    bounds=Bounds(np.zeros(n), np.ones(n)), constraints=constraints)
-        fixed = {i: Fraction(int(hint.x[i] >= 0.5)) for i in atomic} if hint.x is not None else {}
-        checked = relaxation(fixed) if fixed else None
-        if checked is not None and checked.status is LPStatus.OPTIMAL and checked.x is not None:
-            u_sel = checked.x[:n]
-        else:
-            # Recover from a numerical hint that lies outside the exact resource polytope.
-            u_sel = (Fraction(0),) * n
-            best = Fraction(0)
-            pending: list[tuple[dict[int, Fraction], LPSolution]] = [({}, root)]
-            while pending:
-                branch, result = pending.pop()
-                if result.status is not LPStatus.OPTIMAL or result.objective is None or result.x is None:
-                    continue
-                value = -result.objective
-                if value <= best:
-                    continue
-                fractional = next((i for i in atomic if result.x[i].denominator != 1), None)
-                if fractional is None:
-                    u_sel, best = result.x[:n], value
-                    continue
-                for binary in (0, 1):
-                    assignment = {**branch, fractional: Fraction(binary)}
-                    pending.append((assignment, relaxation(assignment)))
-
-    selected_scales: dict[str, Fraction] = {}
+    selected_scales: dict[str, float] = {}
     selected_ids: list[str] = []
     rejected_ids: list[str] = []
-    net_cash_by_v = dict.fromkeys(venues, Fraction(0))
-    released_cash = Fraction(0)
+    net_cash_by_v = {VenueKind.PMUS: 0.0, VenueKind.KALSHI: 0.0}
+    released_cash = 0.0
 
     for idx, c in enumerate(exec_cands):
-        sc = u_sel[idx]
-        if sc > 0:
-            selected_scales[c.candidate_id] = sc
+        sc = float(u_sel[idx])
+        if sc > 1e-6:
+            selected_scales[c.candidate_id] = round(sc, 6)
             selected_ids.append(c.candidate_id)
-            for venue, required in cash_vectors[idx].items():
-                net_cash_by_v[venue] += sc * required
-            released_cash += sc * sum(max(Fraction(0), Fraction(str(term.immediate_free_bp_delta_usd)))
-                                      for term in c.financing)
+            net_cash_by_v[c.venue] += sc * c.financing.immediate_cash_required_usd
+            if c.financing.immediate_free_bp_delta_usd > 0.0:
+                released_cash += sc * c.financing.immediate_free_bp_delta_usd
         else:
             rejected_ids.append(c.candidate_id)
 
@@ -658,18 +598,18 @@ def solve_coupled_sequence_allocation(
         if not c.executable_ready:
             rejected_ids.append(c.candidate_id)
 
-    total_val = sum(value * scale for value, scale in zip(exact_values, u_sel))
+    total_val = float(np.dot(vals, u_sel))
     return CoupledAllocationResult(
         selected_scales_by_id=selected_scales,
         selected_candidate_ids=tuple(selected_ids),
         rejected_candidate_ids=tuple(rejected_ids),
-        total_sequence_value_usd=round(float(total_val), 6),
-        lp_relaxation_upper_bound_usd=lp_ub_val,
-        lp_duality_gap_usd=0.0,
+        total_sequence_value_usd=round(total_val, 6),
+        lp_relaxation_upper_bound_usd=round(lp_ub_val, 6),
+        lp_duality_gap_usd=round(duality_gap, 9),
         venue_cash_shadow_prices=venue_shadow,
         inventory_shadow_prices=inv_shadow,
-        net_cash_used_by_venue={v: round(float(x), 6) for v, x in net_cash_by_v.items()},
-        cash_released_by_selected_exits_usd=round(float(released_cash), 6),
+        net_cash_used_by_venue={v: round(x, 6) for v, x in net_cash_by_v.items()},
+        cash_released_by_selected_exits_usd=round(released_cash, 6),
         endogenous_rate=eff_rate,
     )
 

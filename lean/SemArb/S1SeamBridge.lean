@@ -107,15 +107,6 @@ theorem s1_derivation_stratum_and_trace_sound {A D L : Type*}
   · rintro ⟨l, hl, hnc⟩ hval
     exact hnc (hval.2.2 l hl)
 
-/-- A checked joint scope uses the same versions the decision can observe. -/
-theorem joint_scope_evidence_as_of {Key Digest : Type*}
-    (scope : Set Key) (received : Key → ℕ) (used current : Key → Digest)
-    (inputTime decisionTime : ℕ) (hTime : inputTime ≤ decisionTime)
-    (hEvidence : ∀ k ∈ scope, received k ≤ inputTime ∧ used k = current k) :
-    ∀ k ∈ scope, received k ≤ decisionTime ∧ used k = current k := by
-  intro k hk
-  exact ⟨le_trans (hEvidence k hk).1 hTime, (hEvidence k hk).2⟩
-
 -- ============================================================================
 -- PART 2: Pro-Rata Tie-Split Payout Cap Preservation (`EWC.pdf` / `TAC.pdf`)
 -- ============================================================================

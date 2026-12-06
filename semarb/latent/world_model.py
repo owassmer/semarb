@@ -1,16 +1,29 @@
-"""Source-grounded market, rulebook and external-signal candidate discovery.
+"""Stage 2 Universal Latent World-Model, Cross-Venue/Cross-Asset Discovery & 3-Axis ATMS Cache.
 
-Local pretrained passage vectors rank candidate relations. Governing-source
-certificates and venue observations are checked separately by their consumers.
+Category-agnostic, zero-regex, continuous representation layer over ALL executable venues
+(Polymarket US, Kalshi, US OPRA options), legal rulebooks (PMUS CFTC PDFs, Kalshi CFTC
+rules), and external primary-source signals (SEC EDGAR, FRED, NOAA/NWS, PM_INTL signal-only).
+
+Design principles aligned with the full SemArb + `s1-lab` mathematical foundation:
+1. **Skill in the weights, epistemic state in the workspace:** `LatentEntityEncoder` maps
+   every contract + legal rulebook + external signal into a normalized continuous space
+   `R^d` for sub-millisecond cross-venue / cross-asset / minute-1 novel-listing discovery,
+   updated online via exact solver certificate feedback — while NEVER bypassing formal
+   SMT/LP/FTAP verification before capital allocation.
+2. **Zero binary collapse:** Cross-venue `PMUS <-> Kalshi` links carry continuous graded
+   legal-divergence decomposition (cutoff horizon gap, settlement-agency overlap, rulebook
+   clause similarity) feeding non-convex credal clash packets.
+3. **Zero slow-reader triage (`UNEXAMINED` absent):** Every market enters continuously;
+   exact 3-axis ATMS provenance caching (`obs_deps`, `rule_deps`, `hyp_deps`) performs
+   surgical O(1) invalidation on rulebook amendments, SEC 8-Ks, FRED prints, or OPRA moves.
 """
+
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
-import json
-from semarb.latent.semantic_memory import semantic_memory
+from dataclasses import dataclass, field
+import hashlib
 import math
 import re
-import time
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -30,75 +43,170 @@ from semarb.universe.models import (
     UniversalMarket,
     UniversalSnapshot,
     is_event_cardinality_certified,
-    sha256_canonical,
+)
+
+
+_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the", "will", "and", "for", "that", "with", "from", "this", "are", "was", "were",
+        "have", "has", "had", "not", "but", "what", "which", "who", "whom", "whose", "when",
+        "where", "why", "how", "before", "after", "during", "above", "below", "between",
+        "yes", "no", "market", "contract", "event", "win", "winner", "end", "year", "day",
+        "month", "price", "than", "more", "less", "over", "under", "into", "out", "about",
+    }
 )
 
 
 def _tokenize_canonical(text: str) -> list[str]:
-    """Tokens for source-name matching and overlap reporting."""
-    return re.findall(r"\w+|[^\w\s]", text.casefold())
+    cleaned = re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+    if not cleaned:
+        return []
+    return [tok for tok in cleaned.split() if len(tok) >= 2 and tok not in _STOPWORDS]
+
+
+def _stable_hash_bucket(key: str, dim: int) -> tuple[int, float]:
+    digest = hashlib.blake2b(key.encode("utf-8"), digest_size=8).digest()
+    val = int.from_bytes(digest, "little")
+    idx = val % dim
+    sign = 1.0 if ((val >> 63) & 1) == 0 else -1.0
+    return idx, sign
+
+
+# --------------------------------------------------------------------------- #
+# 1. Online-Trainable Multi-View Continuous Latent Encoder (`LatentEntityEncoder`)
+# --------------------------------------------------------------------------- #
 
 
 class LatentEntityEncoder:
-    """Local pretrained passage embeddings with a certificate-trained diagonal metric.
+    """Multi-view continuous latent representation encoder (`R^d`) with online certificate adaptation.
 
-    Retrieval consumes a shared context vector. Source passages remain individually
-    addressable in the encoder and the tape for subsequent reasoning and checking.
+    Encodes four complementary semantic views into one L2-normalized latent vector:
+      - View 0 (Entity & Proposition Semantics): token unigrams + bigrams + char 4-grams
+      - View 1 (Legal Rulebook Clauses): parsed product terms, source agencies, contingencies
+      - View 2 (External Primary-Source Grounding): CIK/ticker, agency series, OPRA underlying
+      - View 3 (Temporal Horizon & Market Structure): normalized close horizon + clearing regime
+
+    A diagonal learned metric scaling `w_metric in R^d` (initialized to 1.0, strictly positive)
+    is updated online from exact solver certificate feedback (positive pairs whose cross-venue
+    FTAP / clash certificate validates true shared underlying increase alignment; false-positive
+    pairs rejected by legal divergence decrease spuriously colliding dimensions!).
     """
 
-    def __init__(self, *, lr: float = 0.05) -> None:
-        self.dim = 384
-        self.lr = lr
+    def __init__(self, *, dim: int = 256, lr: float = 0.05) -> None:
+        if dim < 32:
+            raise ValueError("dim must be >= 32")
+        self.dim = int(dim)
+        self.lr = float(lr)
+        self.view_weights = np.array([1.0, 0.45, 0.65, 0.25], dtype=np.float64)
         self.metric_weights = np.ones(self.dim, dtype=np.float64)
-        self.updates_applied = 0
+        self.updates_applied: int = 0
 
-    @staticmethod
-    def market_texts(market: UniversalMarket, event: UniversalEvent | None,
-                     rulebook: RulebookDocument | None) -> tuple[str, ...]:
-        proposition = "\n".join(filter(None, (
-            event.title if event else "", market.title, market.subtitle, market.subcategory,
-        )))
-        sources = [proposition, market.rules_text, market.metadata.get("listing_description"),
-                   *market.settlement_sources]
-        if rulebook:
-            sources.extend((rulebook.title, rulebook.raw_text, *rulebook.source_agencies))
-        if market.metadata.get("typed_terms"):
-            sources.append(json.dumps(market.metadata["typed_terms"], sort_keys=True, default=str))
-        return tuple(dict.fromkeys(str(text) for text in sources if text))
-
-    def _shared_context(self, texts: tuple[str, ...]) -> np.ndarray:
-        vectors = [p.embedding for text in texts for p in semantic_memory().passages(text)]
-        return np.mean(vectors, axis=0) if vectors else np.zeros(self.dim)
-
-    def _adapt(self, context: np.ndarray) -> np.ndarray:
-        vec = context * self.metric_weights
-        norm = np.linalg.norm(vec)
-        return vec / norm if norm else vec
+    def _accumulate_text(self, vec: np.ndarray, prefix: str, text: str, weight: float) -> None:
+        if not text or weight == 0.0:
+            return
+        toks = _tokenize_canonical(text)
+        if not toks:
+            return
+        # Token unigrams
+        for tok in toks:
+            idx, sgn = _stable_hash_bucket(f"{prefix}:u:{tok}", self.dim)
+            vec[idx] += sgn * weight
+            # Character 4-grams capture morphological & abbreviation overlap ("marlep" <-> "le pen", "openai")
+            if len(tok) >= 4:
+                for i in range(len(tok) - 3):
+                    g = tok[i : i + 4]
+                    gi, gs = _stable_hash_bucket(f"{prefix}:c4:{g}", self.dim)
+                    vec[gi] += gs * (0.25 * weight)
+        # Adjacent token bigrams preserve phrase structure ("french presidential", "openai ipo")
+        for a, b in zip(toks, toks[1:]):
+            bi, bs = _stable_hash_bucket(f"{prefix}:b:{a}_{b}", self.dim)
+            vec[bi] += bs * (1.25 * weight)
 
     def encode_market(
-        self, market: UniversalMarket, *, event: UniversalEvent | None = None,
+        self,
+        market: UniversalMarket,
+        *,
+        event: UniversalEvent | None = None,
         rulebook: RulebookDocument | None = None,
     ) -> np.ndarray:
-        return self._adapt(self._shared_context(self.market_texts(market, event, rulebook)))
+        vec = np.zeros(self.dim, dtype=np.float64)
+        ev_title = event.title if event is not None else ""
+        prop_text = f"{ev_title} {market.title} {market.subtitle} {market.subcategory}"
+        self._accumulate_text(vec, "prop", prop_text, float(self.view_weights[0]))
+
+        # Rulebook semantic clauses (underlying + settlement + source agencies)
+        rule_text_parts = [market.rules_text[:600]]
+        if rulebook is not None:
+            rule_text_parts.append(rulebook.title)
+            for sec_k in ("product_name", "underlying", "source_agency", "settlement"):
+                if sec_k in rulebook.structured_sections:
+                    rule_text_parts.append(rulebook.structured_sections[sec_k][:400])
+            rule_text_parts.extend(rulebook.source_agencies[:4])
+        rule_text_parts.extend(market.settlement_sources[:4])
+        self._accumulate_text(vec, "rule", " ".join(rule_text_parts), float(self.view_weights[1]))
+
+        # Temporal & structural signature (bucketed year/quarter + clearing structure)
+        if market.close_time_ms:
+            # Coarse 90-day horizon bucket so closely dated events align softly without hard cutoff
+            q_bucket = int(market.close_time_ms // (90 * 86_400 * 1000))
+            for qb in (q_bucket, q_bucket - 1, q_bucket + 1):
+                w = 1.0 if qb == q_bucket else 0.35
+                ti, ts = _stable_hash_bucket(f"time_q:{qb}", self.dim)
+                vec[ti] += ts * float(self.view_weights[3]) * w
+        ci, cs = _stable_hash_bucket(f"struct:{market.clearing_structure}", self.dim)
+        vec[ci] += cs * float(self.view_weights[3]) * 0.5
+
+        weighted = vec * self.metric_weights
+        norm = float(np.linalg.norm(weighted))
+        return weighted / norm if norm > 1e-12 else weighted
 
     def encode_event(
-        self, event: UniversalEvent, *, rulebooks: Mapping[str, RulebookDocument] | None = None,
+        self,
+        event: UniversalEvent,
+        *,
+        rulebooks: Mapping[str, RulebookDocument] | None = None,
     ) -> np.ndarray:
-        docs = rulebooks or {}
-        contexts = [self._shared_context(self.market_texts(m, event, docs.get(m.contract_terms_url)))
-                    for m in sorted(event.markets, key=lambda m: m.market_id)]
-        return self._adapt(np.mean(contexts, axis=0) if contexts else self._shared_context((event.title,)))
+        rb = rulebooks or {}
+        vec = np.zeros(self.dim, dtype=np.float64)
+        sample_titles = " ".join(m.title for m in event.markets[:4] if m.title and m.title != event.title)
+        sample_subtitles = " ".join(
+            f"{m.subtitle} {m.subcategory}" for m in event.markets[:6] if m.subtitle or m.subcategory
+        )
+        self._accumulate_text(
+            vec,
+            "prop",
+            f"{event.title} {event.category} {sample_titles} {sample_subtitles}",
+            float(self.view_weights[0]),
+        )
+        if event.settlement_sources:
+            self._accumulate_text(vec, "rule", " ".join(event.settlement_sources[:6]), float(self.view_weights[1]))
+        # Include any matched rulebook doc
+        for m in event.markets[:2]:
+            doc = rb.get(m.contract_terms_url)
+            if doc is not None:
+                self._accumulate_text(vec, "rule", f"{doc.title} {doc.structured_sections.get('underlying', '')[:300]}", float(self.view_weights[1]))
+                break
+        weighted = vec * self.metric_weights
+        norm = float(np.linalg.norm(weighted))
+        return weighted / norm if norm > 1e-12 else weighted
 
-    def encode_passages(self, texts: Sequence[str]) -> tuple[tuple[tuple[str, int, int], ...], np.ndarray]:
-        """Retain each source address and adapt its pretrained vector independently."""
-        memory = semantic_memory()
-        addresses, vectors = [], []
-        for text in dict.fromkeys(texts):
-            digest = sha256_canonical(text)
-            for passage in memory.passages(text):
-                addresses.append((digest, passage.start, passage.stop))
-                vectors.append(self._adapt(passage.embedding))
-        return tuple(addresses), np.asarray(vectors, dtype=np.float32).reshape(-1, self.dim)
+    def encode_external_signal(self, signal: ExternalSignalRecord) -> np.ndarray:
+        vec = np.zeros(self.dim, dtype=np.float64)
+        payload_bits = [signal.entity_key]
+        for k in ("entity_name", "ticker", "description", "series_id", "station", "title", "text_description"):
+            v = signal.payload.get(k)
+            if v:
+                payload_bits.append(str(v))
+        if isinstance(signal.payload.get("display_names"), Sequence) and not isinstance(signal.payload.get("display_names"), str):
+            payload_bits.extend(str(x) for x in signal.payload["display_names"][:3])
+        # Project entity & event description into the shared semantic subspace `prop`
+        self._accumulate_text(vec, "prop", " ".join(payload_bits), float(self.view_weights[0]))
+        # Project authoritative agency / form metadata into `rule` subspace so it aligns with rulebook Source Agency!
+        form_str = str(signal.payload.get("form") or "")
+        self._accumulate_text(vec, "rule", f"{signal.source_family} {form_str}", float(self.view_weights[1]))
+        weighted = vec * self.metric_weights
+        norm = float(np.linalg.norm(weighted))
+        return weighted / norm if norm > 1e-12 else weighted
 
     def update_from_certificate_feedback(
         self,
@@ -171,31 +279,15 @@ class CrossAssetOPRALink:
 
 
 @dataclass(frozen=True, slots=True)
-class ExternalPassageMatch:
-    """Addressed retrieval evidence for including a listing in an inquiry."""
+class ExternalSignalLink:
+    """Link connecting an external structured primary-source observation to a prediction market."""
 
-    instrument: tuple[VenueKind, str]
-    source_version: str
-    source_passage: tuple[str, int, int]
-    listing_passage: tuple[str, int, int]
-    cosine: float
-
-
-@dataclass(frozen=True, slots=True)
-class ExternalScopeProposal:
-    """A source-inward or listing-outward proposal over the same passage matches."""
-
-    sources: tuple[ExternalSignalRecord, ...]
-    instruments: tuple[tuple[VenueKind, str], ...]
-    matches: tuple[ExternalPassageMatch, ...]
-    originating_listing: tuple[VenueKind, str] | None = None
-
-    @property
-    def scope_id(self) -> str:
-        return "external:" + sha256_canonical((
-            self.originating_listing, tuple(source.obs_dep_key for source in self.sources),
-            tuple((venue.value, market_id) for venue, market_id in self.instruments),
-        ))
+    link_id: str
+    signal: ExternalSignalRecord
+    market: UniversalMarket
+    event_title: str
+    latent_cosine: float
+    is_novel_listing_match: bool
 
 
 # Canonical entity alias anchor table for exact US OPRA underlying <-> real-world asset grounding
@@ -291,21 +383,6 @@ class ATMSDecisionCache:
 
 
 @dataclass(frozen=True, slots=True)
-class SemanticSearchPublication:
-    """Proposals published against named listing and source versions."""
-
-    available_at_ms: int
-    snapshot_id: str
-    listing_versions: Mapping[tuple[VenueKind, str], str]
-    cross_venue_clashes: tuple[CrossVenueClashCandidate, ...]
-    external_scopes: tuple[ExternalScopeProposal, ...]
-    unexplored_event_pairs_count: int
-    unexplored_candidate_pairs_count: int
-    max_unexplored_cosine: float
-    external_pairs_outside_selection: int
-
-
-@dataclass(frozen=True, slots=True)
 class LatentDiscoveryReport:
     """Complete cross-venue, cross-asset & external-signal discovery output for one snapshot.
 
@@ -317,7 +394,7 @@ class LatentDiscoveryReport:
     snapshot_id: str
     cross_venue_clashes: tuple[CrossVenueClashCandidate, ...]
     opra_links: tuple[CrossAssetOPRALink, ...]
-    external_scopes: tuple[ExternalScopeProposal, ...]
+    external_signal_links: tuple[ExternalSignalLink, ...]
     novel_market_discoveries: int
     atms_invalidated_entries: int
     unexplored_event_pairs_count: int = 0
@@ -327,8 +404,6 @@ class LatentDiscoveryReport:
     entailment_edges_count: int = 0
     cardinality_bounds_count: int = 0
     proposed_entailment_edges_count: int = 0
-    external_pairs_outside_selection: int = 0
-    search_publication_id: str | None = None
 
 
 class UniversalLatentWorldModel:
@@ -344,15 +419,15 @@ class UniversalLatentWorldModel:
         cross_venue_max_time_gap_hours: float = 2160.0,  # 90 days max horizon gap (prevents 2027 vs 2036 collisions!)
         external_min_cosine: float = 0.24,
     ) -> None:
-        self.encoder = encoder or LatentEntityEncoder()
+        self.encoder = encoder or LatentEntityEncoder(dim=256)
         self.atms_cache = atms_cache or ATMSDecisionCache()
         self.cross_venue_min_cosine = float(cross_venue_min_cosine)
         self.cross_venue_min_token_jaccard = float(cross_venue_min_token_jaccard)
         self.cross_venue_max_time_gap_hours = float(cross_venue_max_time_gap_hours)
         self.external_min_cosine = float(external_min_cosine)
         # Incremental ATMS embedding caches (zero re-encoding of unchanged events/markets across cycles!)
-        self._event_vec_cache: dict[tuple[str, str], tuple[frozenset[str], tuple, np.ndarray]] = {}
-        self._market_vec_cache: dict[tuple[str, str], tuple[frozenset[str], tuple, np.ndarray]] = {}
+        self._event_vec_cache: dict[tuple[str, str], tuple[frozenset[str], int, np.ndarray]] = {}
+        self._market_vec_cache: dict[tuple[str, str], tuple[frozenset[str], int, np.ndarray]] = {}
         self.incremental_cache_hits: int = 0
         self.incremental_cache_misses: int = 0
         self.last_unexplored_event_pairs_count: int = 0
@@ -367,16 +442,12 @@ class UniversalLatentWorldModel:
         key = (ev.venue.value, ev.event_id)
         entry = self._event_vec_cache.get(key)
         enc_ver = self.encoder.updates_applied
-        content = (ev.title, tuple(sorted(
-            (m.market_id, self.encoder.market_texts(m, ev, rulebooks.get(m.contract_terms_url)))
-            for m in ev.markets
-        )))
-        if entry is not None and entry[0] == ev.rule_doc_deps and entry[1] == (enc_ver, content):
+        if entry is not None and entry[0] == ev.rule_doc_deps and entry[1] == enc_ver:
             self.incremental_cache_hits += 1
             return entry[2]
         self.incremental_cache_misses += 1
         vec = self.encoder.encode_event(ev, rulebooks=rulebooks).astype(np.float32)
-        self._event_vec_cache[key] = (ev.rule_doc_deps, (enc_ver, content), vec)
+        self._event_vec_cache[key] = (ev.rule_doc_deps, enc_ver, vec)
         return vec
 
     def _get_or_encode_market(
@@ -388,15 +459,14 @@ class UniversalLatentWorldModel:
         key = (m.venue.value, m.market_id)
         entry = self._market_vec_cache.get(key)
         enc_ver = self.encoder.updates_applied
-        content = self.encoder.market_texts(m, ev, rulebooks.get(m.contract_terms_url))
-        if entry is not None and entry[0] == m.rule_doc_deps and entry[1] == (enc_ver, content):
+        if entry is not None and entry[0] == m.rule_doc_deps and entry[1] == enc_ver:
             self.incremental_cache_hits += 1
             return entry[2]
         self.incremental_cache_misses += 1
         vec = self.encoder.encode_market(
             m, event=ev, rulebook=rulebooks.get(m.contract_terms_url)
         ).astype(np.float32)
-        self._market_vec_cache[key] = (m.rule_doc_deps, (enc_ver, content), vec)
+        self._market_vec_cache[key] = (m.rule_doc_deps, enc_ver, vec)
         return vec
 
     def _invalidate_embedding_caches(self, invalidated_rule_deps: frozenset[str]) -> None:
@@ -707,82 +777,59 @@ class UniversalLatentWorldModel:
         links.sort(key=lambda x: (-x.envelope_violation_usd, -x.alignment_score))
         return links[:max_links]
 
-    def discover_external_scopes(
-        self, snapshot: UniversalSnapshot,
-    ) -> tuple[tuple[ExternalScopeProposal, ...], int]:
-        """Propose scopes over unpooled passages and count incidences left outside them."""
-        def source_texts(value: Any) -> list[str]:
-            if isinstance(value, str):
-                return [value] if value.strip() else []
-            if isinstance(value, Mapping):
-                return [text for item in value.values() for text in source_texts(item)]
-            if isinstance(value, (tuple, list)):
-                return [text for item in value for text in source_texts(item)]
+    def discover_external_signal_links(
+        self,
+        snapshot: UniversalSnapshot,
+        *,
+        max_links: int = 40,
+    ) -> list[ExternalSignalLink]:
+        """Link live SEC EDGAR, FRED, NOAA & PM_INTL signals directly to prediction markets (incl. novel listings)."""
+        if not snapshot.external_signals or not snapshot.events:
             return []
+        # Deduplicate external signals by (source_family, entity_key) keeping latest
+        dedup_sigs: dict[tuple[str, str], ExternalSignalRecord] = {}
+        for s in snapshot.external_signals:
+            dedup_sigs[(s.source_family, s.entity_key)] = s
+        sigs = list(dedup_sigs.values())
+        sig_mat = np.vstack([self.encoder.encode_external_signal(s).astype(np.float32) for s in sigs])
 
-        def by_instrument(item: tuple[VenueKind, str]) -> tuple[str, str]:
-            return item[0].value, item[1]
+        # Score 100% of ALL events across BOTH exchanges using incremental ATMS cached embeddings (ZERO 600-event cap!)
+        ev_reps: list[tuple[UniversalMarket, UniversalEvent]] = []
+        for ev in snapshot.events:
+            rep = next((m for m in ev.markets if m.executable and (m.best_bid is not None or m.best_ask is not None)), None)
+            if rep is not None:
+                ev_reps.append((rep, ev))
+        if not ev_reps:
+            return []
+        ev_mat = np.vstack([self._get_or_encode_event(ev, snapshot.rulebooks) for _, ev in ev_reps])
 
-        sources = {s.obs_dep_key: s for s in snapshot.visible_external_signals}
-        listings = sorted(((ev, m) for ev in snapshot.events for m in ev.markets),
-                          key=lambda e_m: by_instrument((e_m[1].venue, e_m[1].market_id)))
-        novel = {(m.venue, m.market_id) for ev, m in listings if ev.is_novel_listing or m.is_novel_listing}
-        matches: dict[str, list[ExternalPassageMatch]] = {version: [] for version in sources}
-        sources_encoded = {
-            version: self.encoder.encode_passages((
-                signal.entity_key, *source_texts(signal.payload),
-                json.dumps(dict(signal.payload), sort_keys=True, ensure_ascii=False, default=str),
-            ))
-            for version, signal in sorted(sources.items()) if listings
-        }
-        # Blocks bound matrix memory. Every block and every source passage is scored.
-        for start in range(0, len(listings), 256) if sources_encoded else ():
-            block = listings[start:start + 256]
-            texts = [self.encoder.market_texts(m, ev, snapshot.rulebooks.get(m.contract_terms_url)) for ev, m in block]
-            encoded = {text: self.encoder.encode_passages((text,)) for text in dict.fromkeys(t for ts in texts for t in ts)}
-            entries = [tuple(encoded[t] for t in ts) for ts in texts]
-            flat_addresses = tuple(addr for entry in entries for addresses, _ in entry for addr in addresses)
-            matrices = [matrix for entry in entries for _, matrix in entry if len(matrix)]
-            if not matrices:
-                continue
-            flat_vectors = np.concatenate(matrices, axis=0)
-            cuts = np.cumsum([0, *(sum(len(addresses) for addresses, _ in entry) for entry in entries)])
-            for version, (source_addresses, source_vectors) in sources_encoded.items():
-                best_scores = np.full(len(flat_addresses), -np.inf)
-                best_source = np.zeros(len(flat_addresses), dtype=int)
-                columns = np.arange(len(flat_addresses))
-                for offset in range(0, len(source_vectors), 128):
-                    similarities = source_vectors[offset:offset + 128] @ flat_vectors.T
-                    indices = similarities.argmax(axis=0)
-                    scores = similarities[indices, columns]
-                    higher = scores > best_scores
-                    best_scores[higher] = scores[higher]
-                    best_source[higher] = offset + indices[higher]
-                for (_, market), first, last in zip(block, cuts[:-1], cuts[1:], strict=True):
-                    if first == last:
-                        continue
-                    best = first + best_scores[first:last].argmax()
-                    if best_scores[best] >= self.external_min_cosine:
-                        matches[version].append(ExternalPassageMatch(
-                            (market.venue, market.market_id), version, source_addresses[best_source[best]],
-                            flat_addresses[best], float(best_scores[best]),
-                        ))
-
-        by_novel: dict[tuple[VenueKind, str], list[ExternalPassageMatch]] = {key: [] for key in novel}
-        inward = []
-        for version, group in sorted(matches.items()):
-            ranked = tuple(sorted(group, key=lambda match: (-match.cosine, by_instrument(match.instrument))))
-            inward.append(ExternalScopeProposal((sources[version],), tuple(match.instrument for match in ranked), ranked))
-            for match in ranked:
-                if match.instrument in by_novel:
-                    by_novel[match.instrument].append(match)
-        outward = tuple(
-            ExternalScopeProposal(
-                tuple(sources[m.source_version] for m in group), (key,), tuple(group), originating_listing=key,
-            )
-            for key, group in sorted(by_novel.items(), key=lambda item: by_instrument(item[0]))
-        )
-        return (*inward, *outward), len(listings) * len(sources) - sum(map(len, matches.values()))
+        sim = sig_mat @ ev_mat.T
+        links: list[ExternalSignalLink] = []
+        for si, s in enumerate(sigs):
+            row = sim[si]
+            top_idx = int(np.argmax(row))
+            best_c = float(row[top_idx])
+            if best_c >= self.external_min_cosine:
+                rep_m, rep_ev = ev_reps[top_idx]
+                sig_toks = set(
+                    _tokenize_canonical(
+                        f"{s.entity_key} {s.payload.get('entity_name', '')} {s.payload.get('ticker', '')} {s.payload.get('title', '')} {s.payload.get('description', '')}"
+                    )
+                )
+                ev_toks = set(_tokenize_canonical(f"{rep_ev.title} {rep_m.title} {rep_m.subtitle} {rep_m.subcategory}"))
+                if sig_toks and ev_toks and (sig_toks & ev_toks):
+                    links.append(
+                        ExternalSignalLink(
+                            link_id=f"ext:{s.source_family}:{s.entity_key}:{rep_ev.venue.value}:{rep_ev.event_id}",
+                            signal=s,
+                            market=rep_m,
+                            event_title=rep_ev.title,
+                            latent_cosine=round(best_c, 4),
+                            is_novel_listing_match=bool(rep_ev.is_novel_listing or rep_m.is_novel_listing),
+                        )
+                    )
+        links.sort(key=lambda x: (-int(x.is_novel_listing_match), -x.latent_cosine))
+        return links[:max_links]
 
     def build_universe_entailment_graph(
         self,
@@ -1014,54 +1061,22 @@ class UniversalLatentWorldModel:
 
         return graph
 
-    def search_market_proposals(self, snapshot: UniversalSnapshot) -> SemanticSearchPublication:
-        """Run corpus retrieval outside the funded decision, then stamp the publication."""
-        self._invalidate_embedding_caches(snapshot.invalidated_rule_deps)
-        clashes = tuple(self.discover_cross_venue_clashes(snapshot))
-        external_scopes, outside = self.discover_external_scopes(snapshot)
-        instruments = {(m.venue, m.market_id) for c in clashes for m in (c.pmus_market, c.kalshi_market)}
-        instruments.update(key for p in external_scopes for key in p.instruments)
-        versions = snapshot.listing_versions(instruments)
-        return SemanticSearchPublication(
-            time.time_ns() // 1_000_000, snapshot.snapshot_id, {key: version for key, (_, version) in versions.items()},
-            clashes, external_scopes, self.last_unexplored_event_pairs_count,
-            self.last_unexplored_candidate_pairs_count, self.last_max_unexplored_cosine, outside,
-        )
-
     def analyze_snapshot(
         self,
         snapshot: UniversalSnapshot,
         *,
         extra_licensed_edges: Sequence[EntailmentEdge] = (),
         extra_cardinality_bounds: Sequence[CardinalityBound] = (),
-        semantic_search: SemanticSearchPublication | None = None,
-        search_inline: bool = True,
     ) -> LatentDiscoveryReport:
         """Run full universal latent discovery, generalized entailment graph compilation & 3-axis ATMS invalidation."""
         inv_cnt = self.atms_cache.invalidate_deltas(
             invalidated_rule_deps=snapshot.invalidated_rule_deps,
             invalidated_obs_deps=snapshot.invalidated_obs_deps,
         )
-        if search_inline and semantic_search is None:
-            semantic_search = replace(self.search_market_proposals(snapshot), available_at_ms=snapshot.as_of_ms)
-        publication = semantic_search if semantic_search and semantic_search.available_at_ms <= snapshot.as_of_ms else None
-        clashes: tuple[CrossVenueClashCandidate, ...] = ()
-        external_scopes: tuple[ExternalScopeProposal, ...] = ()
-        if publication is not None:
-            current = snapshot.listing_versions(set(publication.listing_versions))
-            matched = {key: m for key, (m, version) in current.items() if publication.listing_versions[key] == version}
-            rebound = []
-            for c in publication.cross_venue_clashes:
-                pm = matched.get((c.pmus_market.venue, c.pmus_market.market_id))
-                ka = matched.get((c.kalshi_market.venue, c.kalshi_market.market_id))
-                if pm is not None and ka is not None:
-                    rebound.append(replace(c, pmus_market=pm, kalshi_market=ka))
-            clashes = tuple(rebound)
-            source_versions = {source.obs_dep_key for source in snapshot.visible_external_signals}
-            external_scopes = tuple(scope for scope in publication.external_scopes
-                if all(k in matched for k in scope.instruments)
-                and all(source.obs_dep_key in source_versions for source in scope.sources))
+        self._invalidate_embedding_caches(snapshot.invalidated_rule_deps)
+        clashes = tuple(self.discover_cross_venue_clashes(snapshot))
         opra_links = tuple(self.discover_opra_links(snapshot))
+        ext_links = tuple(self.discover_external_signal_links(snapshot))
         ent_graph = self.build_universe_entailment_graph(
             snapshot,
             clashes=clashes,
@@ -1070,22 +1085,20 @@ class UniversalLatentWorldModel:
         )
         novel_hits = (
             sum(1 for c in clashes if c.is_novel_involved)
-            + sum(1 for scope in external_scopes if scope.originating_listing is not None and scope.matches)
+            + sum(1 for e in ext_links if e.is_novel_listing_match)
         )
         return LatentDiscoveryReport(
             snapshot_id=snapshot.snapshot_id,
             cross_venue_clashes=clashes,
             opra_links=opra_links,
-            external_scopes=external_scopes,
-            external_pairs_outside_selection=publication.external_pairs_outside_selection if publication else 0,
+            external_signal_links=ext_links,
             novel_market_discoveries=novel_hits,
             atms_invalidated_entries=inv_cnt,
-            unexplored_event_pairs_count=publication.unexplored_event_pairs_count if publication else 0,
-            unexplored_candidate_pairs_count=publication.unexplored_candidate_pairs_count if publication else 0,
-            max_unexplored_cosine=round(publication.max_unexplored_cosine, 4) if publication else 0.0,
+            unexplored_event_pairs_count=self.last_unexplored_event_pairs_count,
+            unexplored_candidate_pairs_count=self.last_unexplored_candidate_pairs_count,
+            max_unexplored_cosine=round(self.last_max_unexplored_cosine, 4),
             entailment_graph=ent_graph,
             entailment_edges_count=len(ent_graph.licensed_edges),
             cardinality_bounds_count=len(ent_graph.cardinality_bounds),
             proposed_entailment_edges_count=len(ent_graph.proposed_unlicensed_edges),
-            search_publication_id=publication.snapshot_id if publication else None,
         )

@@ -67,30 +67,6 @@ class VenueFeeSchedule:
         coeff = self.combo_maker_coeff if is_combo else self.maker_coeff
         return coeff * qty * price * (Fraction(1) - price)
 
-    def fee_reserve(
-        self, quantity: Fraction, price: Fraction, side: str, post_only: bool, is_combo: bool = False,
-        *, taker_coefficient: Fraction | None = None,
-    ) -> Fraction:
-        """Native upper fee bound across prices the limit admits, including venue rounding."""
-        lo, hi = (Fraction(0), price) if side == "buy_yes" else (price, Fraction(1))
-        peak = max(lo, min(Fraction(1, 2), hi))
-        if self.venue is VenueKind.PMUS:
-            if post_only and not is_combo:
-                return Fraction(0)
-            if post_only:
-                return 2 * self.maker_fee(peak, quantity, is_combo=True)
-            coeff = self.taker_coeff_upfront if taker_coefficient is None else taker_coefficient
-            fee = coeff * quantity * peak * (1 - peak)
-            if is_combo:
-                combo_peak = max(lo, min(Fraction(1, 5), hi))
-                fee += quantity * Fraction(6, 100) * combo_peak * (1 - combo_peak) ** 4
-                return 2 * fee
-            return round(fee, 2)
-        if self.venue is VenueKind.KALSHI:
-            model = self.maker_fee(peak, quantity) if post_only else self.taker_fee_upfront(peak, quantity)
-            return model + quantity / 10_000 + Fraction(1, 100)
-        raise ValueError(f"No native fee reserve bound for {self.venue.value}")
-
 
 PMUS_EMPIRICAL_FEES = VenueFeeSchedule(
     venue=VenueKind.PMUS,
@@ -148,14 +124,6 @@ class RulebookDocument:
     def rule_dep_key(self) -> str:
         return f"rule:{self.doc_id}:{self.content_sha256[:16]}"
 
-    @property
-    def version_id(self) -> str:
-        return sha256_canonical((
-            self.doc_id, self.content_sha256, self.source_kind, self.uri, self.title,
-            sha256_canonical(self.raw_text), sha256_canonical(json.dumps(dict(self.structured_sections), sort_keys=True)),
-            json.dumps(list(self.source_agencies)),
-        ))
-
 
 @dataclass(frozen=True, slots=True)
 class ExternalSignalRecord:
@@ -173,13 +141,10 @@ class ExternalSignalRecord:
     content_sha256: str
     payload: Mapping[str, Any] = field(default_factory=dict)
     uri: str = ""
-    published_at_ms: int | None = None
-    effective_at_ms: int | None = None
-    revises: tuple[str, ...] = ()
 
     @property
     def obs_dep_key(self) -> str:
-        return f"obs:{self.source_family}:{self.signal_id}:{self.content_sha256}"
+        return f"obs:{self.source_family}:{self.entity_key}:{self.content_sha256[:16]}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,8 +225,6 @@ class UniversalMarket:
     min_trade_qty: Fraction = Fraction(1, 100)
     combo_enabled_flag: bool = False
     metadata: Mapping[str, Any] = field(default_factory=dict)
-    book_received_at_ms: int | None = None
-    book_venue_at_ms: int | None = None
 
     def __post_init__(self) -> None:
         # Enforce hard US compliance invariant (`executable_subset_monotone`).
@@ -279,24 +242,6 @@ class UniversalMarket:
         if self.best_bid is not None and self.best_ask is not None:
             return (self.best_bid + self.best_ask) / 2
         return None
-
-    def listing_terms(self) -> dict[str, Any]:
-        """Listing assertions that survive updates to books, positions, and exchange prints."""
-        return {
-            "title": self.title, "subtitle": self.subtitle, "subcategory": self.subcategory,
-            "listing_description": self.metadata.get("listing_description"),
-            "typed_terms": self.metadata.get("typed_terms"), "rule_deps": sorted(self.rule_doc_deps),
-            "settlement_sources": list(self.settlement_sources), "terms_url": self.contract_terms_url,
-            "close_time_ms": self.close_time_ms, "clearing_structure": self.clearing_structure,
-            "numeric_threshold": str(self.numeric_threshold) if self.numeric_threshold is not None else None,
-            "threshold_direction": self.threshold_direction, "min_trade_qty": str(self.min_trade_qty),
-            "combo_enabled": self.combo_enabled_flag, "executable": self.executable,
-        }
-
-    def listing_version(
-        self, terms: Mapping[str, Any], rulebook_version: str | None, inline_body: str | None,
-    ) -> str:
-        return sha256_canonical((self.venue.value, self.market_id, terms, rulebook_version, inline_body))
 
 
 @dataclass(frozen=True, slots=True)
@@ -401,7 +346,6 @@ class CatalogCoverageCertificate:
     public_trade_window_complete: bool = False
     public_trades_with_terms: int = 0
     capture_completed_at_ms: int | None = None
-    external_source_coverage: Mapping[str, Any] = field(default_factory=dict)
 
     @property
     def is_complete(self) -> bool:
@@ -601,56 +545,10 @@ class UniversalSnapshot:
     invalidated_rule_deps: frozenset[str] = frozenset()
     invalidated_obs_deps: frozenset[str] = frozenset()
     coverage: CatalogCoverageCertificate | None = None
-    available_at_ms: int | None = None
-
-    @property
-    def as_of_ms(self) -> int:
-        if self.available_at_ms is not None:
-            return self.available_at_ms
-        if self.coverage is not None and self.coverage.capture_completed_at_ms is not None:
-            return self.coverage.capture_completed_at_ms
-        return self.captured_at_ms
-
-    @property
-    def visible_external_signals(self) -> tuple[ExternalSignalRecord, ...]:
-        return tuple(
-            signal for signal in self.external_signals
-            if signal.observed_at_ms <= self.as_of_ms
-            and (signal.published_at_ms is None or signal.published_at_ms <= self.as_of_ms)
-        )
-
-    @property
-    def observation_dependencies(self) -> frozenset[str]:
-        return frozenset(s.obs_dep_key for s in self.visible_external_signals).union(
-            surface.obs_dep_key for surface in self.opra_surfaces.values()
-        )
 
     @property
     def all_markets(self) -> tuple[UniversalMarket, ...]:
         return tuple(m for ev in self.events for m in ev.markets)
-
-    def listing_versions(
-        self, keys: set[tuple[VenueKind, str]],
-    ) -> dict[tuple[VenueKind, str], tuple[UniversalMarket, str]]:
-        """Bind each named listing to the governing bytes visible at publication."""
-        if not keys:
-            return {}
-        rulebooks: dict[str, tuple[RulebookDocument | None, str | None]] = {}
-        result = {}
-        for market in self.all_markets:
-            key = (market.venue, market.market_id)
-            if key not in keys:
-                continue
-            uri = market.contract_terms_url
-            if uri not in rulebooks:
-                doc = self.rulebooks.get(uri)
-                if doc is not None and doc.retrieved_at_ms > self.as_of_ms:
-                    doc = None
-                rulebooks[uri] = (doc, doc.version_id if doc else None)
-            doc, version = rulebooks[uri]
-            inline_body = None if doc and market.rules_text == doc.raw_text else sha256_canonical(market.rules_text)
-            result[key] = (market, market.listing_version(market.listing_terms(), version, inline_body))
-        return result
 
     def category_summary(self) -> dict[str, dict[str, int]]:
         out: dict[str, dict[str, int]] = {}

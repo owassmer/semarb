@@ -22,11 +22,12 @@ def attained(state_path):
     state = json.loads(state_path.read_text())
     board = state.get("scoreboard", {})
     rows = [
-        ("Realized strategy cash", board.get("live_net_strategy_pnl_usd")),
         ("Exchange fills by the current executor", board.get("real_exchange_fills_count")),
         ("Completed trades", board.get("completed_trades_count")),
-        ("Mean capital recovery hours", board.get("mean_hours_to_cash_recovery")),
     ]
+    for key in ("realized_strategy_cash_usd", "realized_pnl_usd", "median_capital_recovery_hours"):
+        if key in board:
+            rows.append((key, board[key]))
     return rows
 
 
@@ -42,15 +43,13 @@ def available(tape_path, snapshot_id):
     n, contracts, premium, t0, t1, combos = con.execute(
         "select count(*), sum(qty_decimal), sum(price*qty_decimal), min(executed_at_ms), max(executed_at_ms),"
         " count(distinct combo_symbol) from rfq_trades").fetchone()
-    if n:
-        hours = (t1 - t0) / 3_600_000
-        window = f"{hours:.1f} hours" if hours >= 1 else f"{(t1 - t0) / 1000:.1f} seconds"
-        sides = con.execute(
-            "select aggressor_side, count(*), sum(price*qty_decimal) from rfq_trades group by 1 order by 2 desc").fetchall()
-        side_text = ". ".join(f"{side} had {count:,} prints and ${usd:,.0f}" for side, count, usd in sides)
-        rows.append(("Customer combo flow on PMUS",
-                     f"${premium:,.0f} of premium on {contracts / 1e6:,.2f}M contracts across {n:,} prints and "
-                     f"{combos:,} distinct combos in {window} ({utc(t0)} to {utc(t1)}). {side_text}."))
+    hours = (t1 - t0) / 3_600_000
+    sides = con.execute(
+        "select aggressor_side, count(*), sum(price*qty_decimal) from rfq_trades group by 1 order by 2 desc").fetchall()
+    side_text = "; ".join(f"{side}: {count:,} prints, ${usd:,.0f}" for side, count, usd in sides)
+    rows.append(("Customer combo flow on PMUS",
+                 f"${premium:,.0f} of premium on {contracts / 1e6:,.2f}M contracts across {n:,} prints and "
+                 f"{combos:,} distinct combos in {hours:.1f} hours ({utc(t0)} to {utc(t1)}). {side_text}"))
 
     open_n, cash, qty, legs = con.execute(
         "select count(*), sum(cash_order_qty), sum(order_qty_contracts), avg(leg_count) from rfqs where snapshot_id=?",
@@ -66,24 +65,6 @@ def available(tape_path, snapshot_id):
         rows.append((f"Resting size at the touch, {venue}",
                      f"${(bid_usd + ask_usd) / 1e6:,.2f}M (bid side ${bid_usd / 1e6:,.2f}M, ask side "
                      f"${ask_usd / 1e6:,.2f}M) across {two_sided:,} two-sided markets of {total:,} quoted"))
-
-    book_columns = {row[1] for row in con.execute("pragma table_info(markets)")}
-    snapshot_columns = {row[1] for row in con.execute("pragma table_info(snapshots)")}
-    if {"book_json", "has_l2"} <= book_columns and "available_at_ms" in snapshot_columns:
-        for venue, books, levels, deeper, publication in con.execute(
-            """with depth as (
-                select m.venue, s.available_at_ms,
-                       json_array_length(m.book_json,'$.bids') as bids,
-                       json_array_length(m.book_json,'$.asks') as asks
-                from markets m join snapshots s using (snapshot_id)
-                where m.snapshot_id=? and m.has_l2=1
-                  and json_extract(m.book_json,'$.received_at_ms')<=s.available_at_ms
-            )
-            select venue, count(*), sum(bids+asks), sum(max(0,bids-1)+max(0,asks-1)), available_at_ms
-            from depth group by venue, available_at_ms order by venue""", (snapshot_id,)):
-            rows.append((f"Receipt-stamped native depth, {venue}",
-                         f"{books:,} books with {levels:,} levels, including {deeper:,} behind the touch "
-                         f"({utc(publication)})"))
     con.close()
     return snapshot_id, captured, rows
 

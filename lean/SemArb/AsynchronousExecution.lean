@@ -576,40 +576,6 @@ def seqUnwindTotal (legs : List (ℝ × ℝ)) : ℝ := seqUnwindGo 1 0 legs
 def fragilityLe (a b : ℝ × ℝ) : Prop :=
   a.1 * (1 - b.1) * a.2 ≤ b.1 * (1 - a.1) * b.2
 
-/-- The most adverse corner suffices for a division-free comparison throughout a fill-law box. -/
-theorem fragility_box_dominance (a b aHi bLo u v : ℝ)
-    (ha : a ≤ aHi) (hb : bLo ≤ b) (haHi : aHi ≤ 1) (hbHi : b ≤ 1)
-    (ha0 : 0 ≤ aHi) (hb0 : 0 ≤ bLo) (hu : 0 ≤ u) (hv : 0 ≤ v)
-    (hcorner : fragilityLe (aHi, u) (bLo, v)) : fragilityLe (a, u) (b, v) := by
-  unfold fragilityLe at *
-  calc
-    a * (1 - b) * u ≤ aHi * (1 - bLo) * u :=
-      mul_le_mul_of_nonneg_right (mul_le_mul ha (by linarith) (by linarith) ha0) hu
-    _ ≤ bLo * (1 - aHi) * v := hcorner
-    _ ≤ b * (1 - a) * v :=
-      mul_le_mul_of_nonneg_right (mul_le_mul hb (by linarith) (by linarith) (by linarith)) hv
-
-/-- Under vacuous joint ambiguity, a prefix step is bounded exactly when both the
-    first-failure loss and the best risk of its continuation are bounded. -/
-theorem prefix_minimax_step (failure continuation budget : ℝ) :
-    max failure continuation ≤ budget ↔ failure ≤ budget ∧ continuation ≤ budget :=
-  max_le_iff
-
-/-- A price or quantity represented by integer ticks decodes to the funded amount. -/
-theorem fixed_point_wire_roundtrip (amount : ℚ) (ticks : ℤ) (places : ℕ)
-    (exactTicks : amount * (10 : ℚ)^places = ticks) :
-    (ticks : ℚ) / (10 : ℚ)^places = amount := by
-  exact (div_eq_iff (by positivity)).mpr exactTicks.symm
-
-/-- With nonnegative subsequent full-leg losses, an earlier failure dominated by the
-    full prefix cannot exceed the last-leg failure loss. -/
-theorem nonnegative_prefix_earlier_failure_le_last
-    (earlyPrefix earlyFailure earlyFull lastPrefix lastFailure : ℝ)
-    (hpart : earlyFailure ≤ earlyFull)
-    (hprefix : earlyPrefix + earlyFull ≤ lastPrefix) (hlast : 0 ≤ lastFailure) :
-    earlyPrefix + earlyFailure ≤ lastPrefix + lastFailure := by
-  linarith
-
 /-- Exact affine scaling identity for `seqUnwindGo` in prefix probability `P` and accumulated unwind `U`. -/
 lemma seqUnwindGo_affine (P U : ℝ) (legs : List (ℝ × ℝ)) :
     seqUnwindGo P U legs =

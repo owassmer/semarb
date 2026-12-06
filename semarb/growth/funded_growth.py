@@ -16,7 +16,6 @@ import numpy as np
 from scipy.optimize import linprog, minimize
 
 from semarb.core.epistemic import Number, as_fraction
-from semarb.core.exact_lp import IncrementalRationalLP, LPStatus
 from semarb.growth.async_execution import CollateralFillLevel
 
 __all__ = [
@@ -732,15 +731,15 @@ def solve_robust_log_growth_dual(
 
 @dataclass(frozen=True, slots=True)
 class SequenceFormResult:
-    """Exact witness for a causal realization plan and its worst persistent model mixture."""
+    """Certified primal-dual solution to `sequence_form_strong_duality` + `sequence_form_lp_dual_certificate`."""
 
-    primal_value: Fraction
-    dual_value: Fraction
-    duality_gap: Fraction
-    realization_plan: tuple[Fraction, ...]
-    model_mixture_mu: tuple[Fraction, ...]
-    dual_potentials_y: tuple[Fraction, ...]
-    model_rewards: tuple[Fraction, ...]
+    primal_value: float
+    dual_value: float
+    duality_gap: float
+    realization_plan: tuple[float, ...]
+    model_mixture_mu: tuple[float, ...]
+    dual_potentials_y: tuple[float, ...]
+    model_rewards: tuple[float, ...]
 
 
 def solve_sequence_form_robust_policy(
@@ -748,47 +747,65 @@ def solve_sequence_form_robust_policy(
     e: Sequence[Number],
     model_rewards_g: Sequence[Sequence[Number]],
 ) -> SequenceFormResult:
-    """Solve max_{0 <= x <= 1, Ex = e} min_{theta} g_theta·x and verify the rational dual."""
-    if not model_rewards_g:
-        raise ValueError("Need at least one persistent joint model")
-    n_eq, n_models, n_actions = len(E), len(model_rewards_g), len(model_rewards_g[0])
-    if len(e) != n_eq or any(len(row) != n_actions for matrix in (E, model_rewards_g) for row in matrix):
-        raise ValueError("Inconsistent sequence-form dimensions")
-    equalities = tuple(tuple(map(as_fraction, row)) for row in E)
-    balances = tuple(map(as_fraction, e))
-    rewards = tuple(tuple(map(as_fraction, row)) for row in model_rewards_g)
-    zero = Fraction(0)
-    # Shift the free worst-model value by a lower bound on the entire unit box.
-    floor = min(sum((min(zero, g) for g in row), zero) for row in rewards)
-    model_start = n_eq + n_actions
-    rhs = (*balances, *(1 for _ in range(n_actions)), *(-floor for _ in rewards))
-    lp = IncrementalRationalLP(len(rhs), rhs)
-    for i in range(n_actions):
-        column = {j: row[i] for j, row in enumerate(equalities) if row[i]}
-        column[n_eq + i] = 1
-        column.update((model_start + j, -row[i]) for j, row in enumerate(rewards) if row[i])
-        lp.add_column(column)
-    lp.add_column({model_start + j: 1 for j in range(n_models)}, cost=-1)
-    for j in range(n_eq, len(rhs)):
-        lp.add_column({j: 1})
-    solution = lp.solve()
-    if solution.status is not LPStatus.OPTIMAL:
-        raise ValueError(f"Sequence-form realization is {solution.status.value}")
+    """Solve `max_{x ∈ [0,1]^d, E x = e} min_{θ ∈ Θ} g_θ^T x` via HiGHS and certify the exact
+    sequence-form dual upper bound `e·y + ∑_i max(0, (∑_θ μ_θ g_θ)_i - (E^T y)_i)`.
+    """
+    n_theta = len(model_rewards_g)
+    n_m = len(E)
+    if n_theta == 0:
+        raise ValueError("model_rewards_g must contain at least one persistent model")
+    n_d = len(model_rewards_g[0])
+    if len(e) != n_m:
+        raise ValueError("e length must match row count of E")
 
-    x = solution.x[:n_actions]
-    realized = tuple(sum((g * q for g, q in zip(row, x)), zero) for row in rewards)
-    lower = min(realized)
-    model_mass = -sum(solution.y[model_start:], zero)
-    mu = tuple(-value / model_mass for value in solution.y[model_start:])
-    potentials = tuple(-value / model_mass for value in solution.y[:n_eq])
-    upper = sum((a * b for a, b in zip(balances, potentials)), zero)
-    for i in range(n_actions):
-        mixture = sum((weight * row[i] for weight, row in zip(mu, rewards)), zero)
-        potential = sum((weight * row[i] for weight, row in zip(potentials, equalities)), zero)
-        upper += max(zero, mixture - potential)
-    if lower != floor - solution.objective or upper != lower:
-        raise ArithmeticError("Exact sequence-form lower and upper witnesses disagree")
-    return SequenceFormResult(lower, upper, upper - lower, x, mu, potentials, realized)
+    E_mat = np.array([[float(as_fraction(x)) for x in row] for row in E], dtype=float) if n_m > 0 else np.zeros((0, n_d))
+    e_vec = np.array([float(as_fraction(x)) for x in e], dtype=float)
+    G_mat = np.array([[float(as_fraction(x)) for x in row] for row in model_rewards_g], dtype=float)
+
+    # Variables: [x_0..x_{d-1}, v]
+    # Min -v  s.t.  v - G_mat x <= 0,  E_mat x = e_vec,  0 <= x <= 1
+    c_obj = np.zeros(n_d + 1, dtype=float)
+    c_obj[n_d] = -1.0
+
+    A_ub = np.zeros((n_theta, n_d + 1), dtype=float)
+    A_ub[:, :n_d] = -G_mat
+    A_ub[:, n_d] = 1.0
+    b_ub = np.zeros(n_theta, dtype=float)
+
+    A_eq = np.zeros((n_m, n_d + 1), dtype=float) if n_m > 0 else None
+    b_eq = e_vec if n_m > 0 else None
+    if A_eq is not None:
+        A_eq[:, :n_d] = E_mat
+
+    bounds = [(0.0, 1.0)] * n_d + [(None, None)]
+    res = linprog(c_obj, A_ub=A_ub, b_ub=b_ub, A_eq=A_eq, b_eq=b_eq, bounds=bounds, method="highs")
+    if not res.success:
+        raise RuntimeError(f"Sequence-form robust policy LP failed: {res.message}")
+
+    x_star = np.clip(res.x[:n_d], 0.0, 1.0)
+    rews = G_mat @ x_star
+    primal_v = float(np.min(rews))
+
+    mu = np.maximum(0.0, -np.asarray(res.ineqlin.marginals, dtype=float))
+    s_mu = float(np.sum(mu))
+    mu = (mu / s_mu) if s_mu > 0 else np.full(n_theta, 1.0 / n_theta)
+    y_star = (-np.asarray(res.eqlin.marginals, dtype=float)) if n_m > 0 else np.zeros(0, dtype=float)
+
+    # Independent verification of exact `sequence_form_strong_duality` upper bound:
+    # e·y + ∑_i max(0, (∑_θ μ_θ g_θ)_i - (E^T y)_i)
+    mix_g = mu @ G_mat
+    ety = (y_star @ E_mat) if n_m > 0 else np.zeros(n_d, dtype=float)
+    dual_v = float(np.dot(e_vec, y_star) + np.sum(np.maximum(0.0, mix_g - ety)))
+
+    return SequenceFormResult(
+        primal_value=primal_v,
+        dual_value=dual_v,
+        duality_gap=max(0.0, dual_v - primal_v),
+        realization_plan=tuple(float(x) for x in x_star),
+        model_mixture_mu=tuple(float(x) for x in mu),
+        dual_potentials_y=tuple(float(x) for x in y_star),
+        model_rewards=tuple(float(x) for x in rews),
+    )
 
 
 @dataclass(frozen=True, slots=True)

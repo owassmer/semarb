@@ -35,15 +35,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from fractions import Fraction
-import json
 import math
 from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
 
-from semarb.compiler.compile import RulebookCompiler
-from semarb.compiler.ir import AtomPred, ClauseExpr, ContractProgram, FactVar, RuleSection
-from semarb.core.clash_duality import ClashMarket, Instrument, OrderBookLadder
-from semarb.core.epistemic import B3, Number, PayoffInterval, Settlement, VenueDisputeMap, as_fraction
-from semarb.core.factor_graph import SemanticFactorGraph
+from semarb.core.clash_duality import OrderBookLadder
+from semarb.core.epistemic import Number, as_fraction
 from semarb.dynamic.dated_filtration import VenueKind
 from semarb.growth.async_execution import (
     CollateralFillLevel,
@@ -99,8 +95,8 @@ class ProvenanceTag:
 class LinearLawConstraint:
     """Single half-space row `E_q[row] <= rhs` matching `S1.Arbitrage.priceLaws`."""
 
-    row: tuple[Number, ...]
-    rhs: Number
+    row: tuple[float, ...]
+    rhs: float
     label: str = ""
 
 
@@ -131,10 +127,6 @@ class SeamContract:
     payoff_hi_by_world: tuple[Fraction, ...] | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
-    @property
-    def key(self) -> tuple[VenueKind, str]:
-        return self.venue, self.contract_id
-
     def __post_init__(self) -> None:
         if not self.payoff_by_world:
             raise ValueError(f"SeamContract {self.contract_id!r} must have non-empty payoff_by_world")
@@ -161,7 +153,7 @@ class CredalAmbiguitySpec:
     """
 
     kl_radius: float = 0.0
-    explicit_laws: tuple[tuple[Number, ...], ...] = ()
+    explicit_laws: tuple[tuple[float, ...], ...] = ()
     explicit_law_ids: tuple[str, ...] = ()
     linear_constraints: tuple[LinearLawConstraint, ...] = ()
     is_non_convex_family: bool = False
@@ -181,24 +173,24 @@ class S1BeliefPacket:
     packet_id: str
     worlds: tuple[WorldAtom, ...]
     contracts: tuple[SeamContract, ...]
-    p_s1: tuple[Number, ...] | None
+    p_s1: tuple[float, ...]
     ambiguity: CredalAmbiguitySpec = field(default_factory=CredalAmbiguitySpec)
     margin_structure: str = "standalone"  # "standalone" | "mutually_exclusive" | "directional_ladder" | "native_combo"
     timestamp_ms: int = 0
     provenance_tag: ProvenanceTag = field(default_factory=ProvenanceTag)
     provenance: Mapping[str, Any] = field(default_factory=dict)
-    credal_state: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         n_w = len(self.worlds)
         if n_w == 0:
             raise ValueError("S1BeliefPacket requires at least one world in Ω")
-        if self.p_s1 is None:
-            if self.ambiguity.include_p_s1 or self.ambiguity.kl_radius:
-                raise ValueError("Reference-law valuation requires a reference law")
-        elif (len(self.p_s1) != n_w or any(p < 0 or not math.isfinite(p) for p in self.p_s1)
-              or abs(sum(self.p_s1) - 1.0) > 1e-6):
-            raise ValueError("The reference law must be a probability distribution over the packet's worlds")
+        if len(self.p_s1) != n_w:
+            raise ValueError(f"len(p_s1)={len(self.p_s1)} must match len(worlds)={n_w}")
+        if any(p < -1e-12 or not math.isfinite(p) for p in self.p_s1):
+            raise ValueError("p_s1 must contain finite nonnegative probabilities")
+        total = sum(self.p_s1)
+        if abs(total - 1.0) > 1e-6:
+            raise ValueError(f"p_s1 must sum to 1 (got {total})")
         for c in self.contracts:
             if len(c.payoff_by_world) != n_w:
                 raise ValueError(
@@ -212,36 +204,6 @@ class S1BeliefPacket:
         for idx, lc in enumerate(self.ambiguity.linear_constraints):
             if len(lc.row) != n_w:
                 raise ValueError(f"linear_constraints[{idx}] row length {len(lc.row)} != {n_w}")
-
-
-    @property
-    def executable_contracts(self) -> tuple[SeamContract, ...]:
-        return tuple(sorted((c for c in self.contracts if c.executable), key=lambda c: (c.venue.value, c.contract_id)))
-
-    def clash_market(self, books: Mapping[tuple[VenueKind, str], OrderBookLadder]) -> ClashMarket:
-        """Project the shared settlement worlds into exact displayed-book superhedging.
-
-        Each instrument reads the same world index. Keep both endpoints of its
-        cash interval. Physical beliefs and pricing laws stay with the packet.
-        An instrument with no observed book contributes zero tradable depth.
-        """
-        contracts = self.executable_contracts
-        if len({c.key for c in contracts}) != len(contracts):
-            raise ValueError("clash market requires distinct venue-qualified instruments")
-        world_count = len(self.worlds)
-        graph = SemanticFactorGraph((world_count,), ((0,),), (tuple((i,) for i in range(world_count)),))
-        empty_book = OrderBookLadder()
-        return ClashMarket(graph, tuple(
-            Instrument(
-                json.dumps((c.venue.value, c.contract_id), separators=(",", ":")),
-                0,
-                tuple(PayoffInterval(lo, hi) for lo, hi in zip(
-                    c.payoff_by_world, c.payoff_hi_by_world or c.payoff_by_world,
-                )),
-                books.get(c.key, empty_book),
-            )
-            for c in contracts
-        ))
 
 
 @runtime_checkable
@@ -333,19 +295,18 @@ def materialize_credal_laws(
        and matching ``len(Ω)``.
     """
     n_w = len(packet.worlds)
-    p_ref = None
-    if packet.p_s1 is not None:
-        total = sum(packet.p_s1)
-        p_ref = tuple(float(p / total) for p in packet.p_s1)
+    p_ref = tuple(max(0.0, float(p)) for p in packet.p_s1)
+    s_ref = sum(p_ref)
+    p_ref = tuple(p / s_ref for p in p_ref)
 
     laws: list[tuple[float, ...]] = []
-    if packet.ambiguity.include_p_s1 and p_ref is not None:
+    if packet.ambiguity.include_p_s1:
         laws.append(p_ref)
     for law in packet.ambiguity.explicit_laws:
         s = sum(law)
         laws.append(tuple(max(0.0, float(x)) / s for x in law))
 
-    if include_kl_directions and packet.ambiguity.kl_radius > 0.0 and p_ref is not None:
+    if include_kl_directions and packet.ambiguity.kl_radius > 0.0:
         dirs: list[tuple[float, ...]] = []
         # Coordinate directions (±e_ω) capture every single-world probability shift
         for w in range(n_w):
@@ -404,7 +365,7 @@ def materialize_credal_laws(
     for law in laws:
         if not any(max(abs(a - b) for a, b in zip(law, prev)) < 1e-9 for prev in unique):
             unique.append(law)
-    return tuple(unique)
+    return tuple(unique if unique else (p_ref,))
 
 
 # --------------------------------------------------------------------------- #
@@ -475,25 +436,6 @@ def find_market_consistent_prior(
     return tuple(float(v / s) for v in q), True
 
 
-def _compile_native_cash_column(
-    column_id: str, venue: VenueKind, coordinate: FactVar, predicate: AtomPred, margin_structure: str,
-    *, metadata: Mapping[str, Any] | None = None,
-) -> SeamContract:
-    """Realize the native predicate over the common settlement partition."""
-    section = RuleSection("settlement", venue.value, column_id, ClauseExpr.binary_rule(predicate))
-    program = ContractProgram(
-        column_id, venue.value, section.section_id, (section,), (coordinate,),
-        VenueDisputeMap(B3.disp), Settlement.binary(0, 1),
-    )
-    column = RulebookCompiler.compile_contract(program).payoffs
-    return SeamContract(
-        contract_id=column_id, venue=venue, executable=venue is not VenueKind.PM_INTL_SIGNAL,
-        margin_structure=margin_structure, payoff_by_world=tuple(payoff.lo for payoff in column),
-        payoff_hi_by_world=tuple(payoff.hi for payoff in column) if any(payoff.width for payoff in column) else None,
-        metadata=metadata or {},
-    )
-
-
 def build_mutually_exclusive_packet(
     *,
     packet_id: str,
@@ -524,10 +466,18 @@ def build_mutually_exclusive_packet(
         worlds.append(WorldAtom(world_id="other_unlisted", description="Unlisted/field outcome"))
     n_w = len(worlds)
 
-    coordinate = FactVar.enum("outcome", tuple(world.world_id for world in worlds))
-    contracts = tuple(_compile_native_cash_column(
-        cid, venue, coordinate, AtomPred.in_set(coordinate.name, (f"win:{cid}",)), "mutually_exclusive",
-    ) for cid in contract_ids)
+    contracts: list[SeamContract] = []
+    for i, cid in enumerate(contract_ids):
+        pay = tuple(Fraction(1) if w == i else Fraction(0) for w in range(n_w))
+        contracts.append(
+            SeamContract(
+                contract_id=cid,
+                venue=venue,
+                payoff_by_world=pay,
+                executable=(venue != VenueKind.PM_INTL_SIGNAL),
+                margin_structure="mutually_exclusive",
+            )
+        )
 
     p_s1: tuple[float, ...] | None = None
     extra_laws = [tuple(float(x) for x in law) for law in explicit_laws]
@@ -598,11 +548,20 @@ def build_directional_ladder_packet(
     worlds.append(WorldAtom(world_id=f"above:{float(unique_ks[-1])}"))
     n_w = len(worlds)
 
-    coordinate = FactVar.numeric_buckets("fixing", (unique_ks[0] - 1, *unique_ks))
-    contracts = tuple(_compile_native_cash_column(
-        cid, venue, coordinate, AtomPred.ge(coordinate.name, strike), "directional_ladder",
-        metadata={"strike": str(strike)},
-    ) for cid, strike, _ in items)
+    contracts: list[SeamContract] = []
+    for cid, strike, _mid in items:
+        rank = k_to_rank[strike]
+        pay = tuple(Fraction(1) if w >= rank + 1 else Fraction(0) for w in range(n_w))
+        contracts.append(
+            SeamContract(
+                contract_id=cid,
+                venue=venue,
+                payoff_by_world=pay,
+                executable=(venue != VenueKind.PM_INTL_SIGNAL),
+                margin_structure="directional_ladder",
+                metadata={"strike": str(strike)},
+            )
+        )
 
     p_s1: tuple[float, ...] | None = None
     extra_laws = [tuple(float(x) for x in law) for law in explicit_laws]
@@ -782,10 +741,8 @@ def evaluate_s1_packet(
             include_kl_directions=False,
         )
     )
-    if not laws_list:
-        raise ValueError("Funded statistical valuation requires a law over the priced cash worlds")
-    p_ref_norm = (tuple(float(x / sum(packet.p_s1)) for x in packet.p_s1)
-                  if packet.p_s1 is not None else laws_list[0])
+    s_pref = sum(float(x) for x in packet.p_s1)
+    p_ref_norm = tuple(max(0.0, float(x)) / s_pref for x in packet.p_s1) if s_pref > 0 else tuple(1.0 / len(packet.worlds) for _ in packet.worlds)
     kl_rad = float(packet.ambiguity.kl_radius)
     n_w_pkt = len(packet.worlds)
 

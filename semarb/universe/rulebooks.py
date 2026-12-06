@@ -104,7 +104,7 @@ DEFAULT_SEC_CIKS: Mapping[str, str] = {
 # --------------------------------------------------------------------------- #
 
 
-PMUS_TERMS_PARSER_VERSION = "v5_complete_sections"
+PMUS_TERMS_PARSER_VERSION = "v4_verbatim_open_world"
 
 _PDF_SECTION_HEADERS = (
     "Underlying",
@@ -145,7 +145,7 @@ def parse_pmus_product_terms_text(raw_text: str) -> tuple[str, dict[str, str], t
     if not title and lines:
         title = lines[0][:120]
 
-    for ln in lines:
+    for ln in lines[:40]:
         for pref in key_val_prefixes:
             if ln.startswith(pref):
                 key = pref[:-1].lower().replace(" ", "_")
@@ -160,23 +160,23 @@ def parse_pmus_product_terms_text(raw_text: str) -> tuple[str, dict[str, str], t
             header_positions.append((m.start(), m.end(), hdr))
     header_positions.sort()
     for idx, (pos, end_hdr, hdr) in enumerate(header_positions):
-        end = header_positions[idx + 1][0] if idx + 1 < len(header_positions) else len(body)
+        end = header_positions[idx + 1][0] if idx + 1 < len(header_positions) else min(len(body), pos + 3500)
         chunk = body[end_hdr:end].strip()
         key = hdr.lower().replace(" ", "_")
         if key == "source_agencies" and "source_agency" not in sections:
-            sections["source_agency"] = chunk
+            sections["source_agency"] = chunk[:2000]
         if key == "settlement_criteria" and "settlement" not in sections:
-            sections["settlement"] = chunk
-        sections[key] = chunk
+            sections["settlement"] = chunk[:2000]
+        sections[key] = chunk[:2000]
 
     # Collect URLs / authoritative agency citations referenced in legal text
     urls = sorted(set(re.findall(r"https?://[^\s,;)>\]]+", body)))
-    agencies: list[str] = list(urls)
+    agencies: list[str] = list(urls[:12])
     sa = sections.get("source_agency", "")
     if sa:
         first_sent = sa.split(".", 1)[0].strip()
         if first_sent and first_sent not in agencies:
-            agencies.insert(0, first_sent)
+            agencies.insert(0, first_sent[:200])
 
     # Store strictly verbatim legal text, document header fields, body sections, and named source
     # agencies/URLs for downstream semantic compilation (`s1-lab`). Zero English-substring legal
@@ -336,23 +336,19 @@ class PMUSProductTermsRegistry:
 
 
 def build_kalshi_rulebook_doc(
-    market_id: str,
+    event_id: str,
     title: str,
     rules_primary: str,
     rules_secondary: str,
     settlement_sources: Sequence[str],
-    retrieved_at_ms: int,
 ) -> RulebookDocument:
-    """Wrap Kalshi's explicit CFTC per-market settlement rules into a content-addressed RulebookDocument."""
+    """Wrap Kalshi's explicit CFTC event/market settlement rules into a content-addressed RulebookDocument."""
     combined = f"{rules_primary.strip()}\n\n{rules_secondary.strip()}".strip()
-    digest = sha256_canonical({
-        "market_id": market_id, "primary": rules_primary, "secondary": rules_secondary,
-        "sources": list(settlement_sources),
-    })
+    digest = sha256_canonical({"event_id": event_id, "rules": combined, "sources": list(settlement_sources)})
     return RulebookDocument(
-        doc_id=f"kalshi_{market_id}",
+        doc_id=f"kalshi_{event_id}",
         source_kind="kalshi_cftc_rules",
-        uri=f"kalshi://market/{market_id}",
+        uri=f"kalshi://event/{event_id}",
         title=title,
         raw_text=combined,
         content_sha256=digest,
@@ -361,7 +357,7 @@ def build_kalshi_rulebook_doc(
             "rules_secondary": rules_secondary.strip(),
         },
         source_agencies=tuple(s for s in settlement_sources if s),
-        retrieved_at_ms=retrieved_at_ms,
+        retrieved_at_ms=_now_ms(),
     )
 
 

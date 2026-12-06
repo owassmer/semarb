@@ -1172,52 +1172,6 @@ def test_pmus_cancel_respects_other_workers_quote_and_holds_funding_until_execut
             operator.close()
 
 
-def test_rfq_submission_keeps_cover_until_the_maker_order_reconciles(pmus_activities):
-    from semarb.live.auth import ExecutionMode
-    from semarb.live.universal_executor import ActiveRFQQuoteState, RFQQuoteLifecycleState, UniversalExecutionEngine
-
-    maker_order = _json("pmus_order_found.json")["order"]
-    oid, symbol = maker_order["id"], maker_order["marketSlug"]
-    fills = [a for a in pmus_activities if a.get("type") == "ACTIVITY_TYPE_TRADE"
-             and vs.decode_pmus_activity(a).fill.order_id == oid]
-    assert fills
-    engine = UniversalExecutionEngine(execution_mode=ExecutionMode.PAPER_ONLY, ledger_path=":memory:")
-    try:
-        ledger = engine.execution_ledger
-        decision = ledger.record_decision(policy="rfq_quote", commit_sha="", action={}, state={})
-        instruction = ledger.record_instruction(
-            venue=PMUS, decision_id=decision, slot="quote", method="POST", path="/v1/rfqs/quotes",
-            payload={"rfqId": "r"}, dispatch_started=True,
-        )
-        quote = ActiveRFQQuoteState(
-            "r", "q", symbol, frozenset({"constituent"}), frozenset({"cover"}), 0, 1, 0.84, 0.8, 3,
-            wire_instruction_id=instruction, state=RFQQuoteLifecycleState.CONFIRMED_CROSSING_TIMER,
-        )
-        engine.compliance.register_quoted_rfq(quote)
-        events = [{
-            "event_type": "quoteExecuted", "received_at_ms": 2,
-            "payload": {"quote": {
-                "id": "q", "rfqId": "r", "symbol": symbol,
-                "creatorOrderId": oid, "status": "QUOTE_STATUS_EXECUTED",
-            }},
-        }]
-        assert engine.service_rfq_quote_events(events, now_ms=2) == {"q": "maker_order_observed"}
-        assert quote.state is RFQQuoteLifecycleState.ORDER_SUBMITTED and quote.reserves_cover
-        assert not quote.is_information_barrier_active
-        assert ledger.fills(PMUS) == [] and ledger.unsettled_order_ids(PMUS) == [oid]
-        engine._retire_reconciled_rfq_orders({})
-        assert quote.reserves_cover
-
-        _ingest_pmus(ledger, fills)
-        engine._retire_reconciled_rfq_orders({})
-        assert quote.reserves_cover
-        engine._retire_reconciled_rfq_orders({symbol: F(-3)})
-        assert quote.state is RFQQuoteLifecycleState.ORDER_RECONCILED and not quote.reserves_cover
-        assert engine.scoreboard.completed_trades_count == 0
-    finally:
-        engine.close()
-
-
 def test_dashboard_cancel_confirmation_replays_an_empty_selection(tmp_path, monkeypatch):
     from http.server import ThreadingHTTPServer
     from threading import Thread

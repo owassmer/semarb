@@ -16,7 +16,7 @@ from __future__ import annotations
 import heapq
 import time
 import math
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from fractions import Fraction
 from types import MappingProxyType
 from typing import Callable, Iterable, Mapping, Sequence
@@ -34,7 +34,6 @@ __all__ = [
 
 World = tuple[int, ...]
 Row = tuple[int, ...]
-FixedAssignment = tuple[tuple[int, int], ...]
 _UNSET = object()
 _DEFAULT_VE_BUDGET = 65_536
 
@@ -70,7 +69,6 @@ class PricingBound:
     updates: int
     seconds: float
     cursor: int = 0
-    merged_cliques: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,28 +96,29 @@ class _VEPlan:
 
 @dataclass(frozen=True, slots=True)
 class BranchLeaf:
-    """Pricing witness for one feasible terminal region of a branch partition."""
+    """One unresolved subproblem in a branch-and-bound partition."""
 
-    fixed: FixedAssignment
+    fixed: tuple[tuple[int, int], ...]
     bound: PricingBound
 
 
 @dataclass(frozen=True, slots=True)
 class BranchBoundCertificate:
-    """Lower bound with the split history and evidence for the entire frontier."""
+    """Exact certified lower bound over a variable-branching partition.
+
+    Once solved or pruned leaves leave the open queue, the global lower bound
+    is ``min(incumbent_value, min(leaf.bound.lower_bound for leaf in open_leaves))``
+    (or solely the open-leaf minimum when no incumbent has been recorded yet).
+    """
 
     objective: tuple[Fraction, ...]
     lower_bound: Fraction
     incumbent_world: World | None
     incumbent_value: Fraction | None
-    splits: tuple[tuple[FixedAssignment, int], ...]
-    leaves: tuple[BranchLeaf, ...]
-    infeasible_leaves: tuple[FixedAssignment, ...]
+    open_leaves: tuple[BranchLeaf, ...]
+    pruned_infeasible: tuple[tuple[tuple[int, int], ...], ...]
+    nodes_expanded: int
     seconds: float
-
-    @property
-    def nodes_expanded(self) -> int:
-        return len(self.splits)
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,11 +166,6 @@ class RefinementCandidate:
     @property
     def gain_per_second(self) -> float:
         return float(self.bound_gain) / max(self.seconds, 1e-9)
-
-    @property
-    def pricing_bound(self) -> PricingBound:
-        """Use this bound against the original graph through its checked clique merge."""
-        return replace(self.refined_bound, merged_cliques=self.cliques)
 
 
 @dataclass(frozen=True, slots=True)
@@ -603,9 +597,10 @@ class SemanticFactorGraph:
     ) -> BranchBoundCertificate:
         """Tighten a certified lower bound via variable branching with incumbent tracking.
 
-        Each terminal region retains its local pricing or infeasibility witness.
-        The lower bound is the minimum across all feasible regions, including
-        regions where the incumbent made further search unnecessary.
+        Every open leaf carries a verified ``PricingBound`` over its restricted
+        subgraph; solved leaves update the global incumbent ``U``. The returned
+        lower bound is ``min(U, min_{open b} L_b)`` so removing solved leaves
+        can never overstate the global bound.
         """
         if type(max_nodes) is not int or max_nodes < 0:
             raise ValueError("max_nodes must be a non-negative integer")
@@ -615,6 +610,22 @@ class SemanticFactorGraph:
         objective = tuple(as_fraction(v) for v in psi)
         if len(objective) != self.num_states:
             raise ValueError("psi must have one entry per clique state")
+
+        def restrict_for(fixed: tuple[tuple[int, int], ...]) -> tuple[SemanticFactorGraph, tuple[Fraction, ...]] | None:
+            fixed_map = dict(fixed)
+            new_tables = []
+            sub_psi: list[Fraction] = []
+            for k, (clique, table) in enumerate(zip(self.cliques, self.tables)):
+                base = self.state_range(k)[0]
+                kept_rows = []
+                for idx, row in enumerate(table):
+                    if all(row[p] == fixed_map[v] for p, v in enumerate(clique) if v in fixed_map):
+                        kept_rows.append(row)
+                        sub_psi.append(objective[base + idx])
+                if not kept_rows:
+                    return None
+                new_tables.append(tuple(kept_rows))
+            return SemanticFactorGraph(self.alphabet_sizes, self.cliques, tuple(new_tables)), tuple(sub_psi)
 
         def decode_candidate(sub_graph: SemanticFactorGraph, sub_bound: PricingBound) -> World | None:
             adjusted = _reparameterize(sub_graph, sub_bound.objective, sub_bound.messages)
@@ -635,10 +646,8 @@ class SemanticFactorGraph:
 
         incumbent_world: World | None = None
         incumbent_value: Fraction | None = None
-        infeasible: list[FixedAssignment] = []
-        closed: list[BranchLeaf] = []
-        splits: list[tuple[FixedAssignment, int]] = []
-        heap: list[tuple[Fraction, int, FixedAssignment, PricingBound]] = []
+        pruned_infeasible: list[tuple[tuple[int, int], ...]] = []
+        heap: list[tuple[Fraction, int, tuple[tuple[int, int], ...], SemanticFactorGraph, PricingBound]] = []
         counter = 0
 
         try:
@@ -651,31 +660,40 @@ class SemanticFactorGraph:
             incumbent_world = cand
             incumbent_value = self.settle(objective, cand)
 
-        heapq.heappush(heap, (root_bound.lower_bound, counter, (), root_bound))
-        counter += 1
+        if incumbent_value is None or root_bound.lower_bound < incumbent_value:
+            heapq.heappush(heap, (root_bound.lower_bound, counter, (), self, root_bound))
+            counter += 1
 
-        while heap and len(splits) < max_nodes:
-            if incumbent_value is not None and heap[0][0] >= incumbent_value:
+        expanded = 0
+        while heap and expanded < max_nodes:
+            lb, _, fixed, sub_graph, sub_bound = heapq.heappop(heap)
+            if incumbent_value is not None and lb >= incumbent_value:
                 break
-            _, _, fixed, sub_bound = heapq.heappop(heap)
             fixed_vars = {v for v, _ in fixed}
             unfixed = [v for v in range(len(self.alphabet_sizes)) if v not in fixed_vars]
             if not unfixed:
-                closed.append(BranchLeaf(fixed, sub_bound))
+                world = tuple(dict(fixed)[v] for v in range(len(self.alphabet_sizes)))
+                if self.contains(world):
+                    val = self.settle(objective, world)
+                    if incumbent_value is None or val < incumbent_value:
+                        incumbent_world, incumbent_value = world, val
+                else:
+                    pruned_infeasible.append(fixed)
                 continue
             # Pick unfixed variable appearing in the most cliques (tie-break smallest index).
             branch_var = max(unfixed, key=lambda v: (sum(1 for c in self.cliques if v in c), -v))
-            splits.append((fixed, branch_var))
-            for child_fixed in _branch_children(self, fixed, branch_var):
-                restricted = _restrict_pricing_objective(self, objective, child_fixed)
+            expanded += 1
+            for sym in range(self.alphabet_sizes[branch_var]):
+                child_fixed = tuple(sorted(fixed + ((branch_var, sym),)))
+                restricted = restrict_for(child_fixed)
                 if restricted is None:
-                    infeasible.append(child_fixed)
+                    pruned_infeasible.append(child_fixed)
                     continue
                 child_graph, child_psi = restricted
                 try:
                     child_bound = child_graph.lower_bound(child_psi, max_updates=updates_per_node)
                 except FactualContradiction:
-                    infeasible.append(child_fixed)
+                    pruned_infeasible.append(child_fixed)
                     continue
                 cand = decode_candidate(child_graph, child_bound)
                 if cand is not None:
@@ -683,22 +701,28 @@ class SemanticFactorGraph:
                     if incumbent_value is None or val < incumbent_value:
                         incumbent_world, incumbent_value = cand, val
                 if incumbent_value is not None and child_bound.lower_bound >= incumbent_value:
-                    closed.append(BranchLeaf(child_fixed, child_bound))
                     continue
-                heapq.heappush(heap, (child_bound.lower_bound, counter, child_fixed, child_bound))
+                heapq.heappush(heap, (child_bound.lower_bound, counter, child_fixed, child_graph, child_bound))
                 counter += 1
 
-        leaves = closed + [BranchLeaf(fixed, bound) for _, _, fixed, bound in heap]
-        if not leaves:
+        open_leaves = tuple(
+            BranchLeaf(fixed, bound)
+            for _, _, fixed, _, bound in sorted(heap, key=lambda item: item[2])
+        )
+        if not open_leaves and incumbent_value is None:
             raise FactualContradiction("the factor graph has no world (K_fact)")
+        candidates = [leaf.bound.lower_bound for leaf in open_leaves]
+        if incumbent_value is not None:
+            candidates.append(incumbent_value)
+        global_lb = min(candidates)
         return BranchBoundCertificate(
             objective=objective,
-            lower_bound=min(leaf.bound.lower_bound for leaf in leaves),
+            lower_bound=global_lb,
             incumbent_world=incumbent_world,
             incumbent_value=incumbent_value,
-            splits=tuple(splits),
-            leaves=tuple(sorted(leaves, key=lambda leaf: leaf.fixed)),
-            infeasible_leaves=tuple(sorted(infeasible)),
+            open_leaves=open_leaves,
+            pruned_infeasible=tuple(pruned_infeasible),
+            nodes_expanded=expanded,
             seconds=time.perf_counter() - started,
         )
 
@@ -737,10 +761,6 @@ def _reparameterize(
 def verify_pricing_bound(graph: SemanticFactorGraph, psi: Sequence[Number], bound: PricingBound) -> None:
     """Check a relaxation dual directly, without a global optimization call."""
     objective = tuple(as_fraction(v) for v in psi)
-    if bound.merged_cliques:
-        merge = graph.merge_cliques(bound.merged_cliques)
-        objective = merge.lift_objective(objective)
-        graph = merge.refined
     if len(objective) != graph.num_states or bound.objective != objective:
         raise ValueError("pricing bound is for a different objective")
     if any(type(v) is not Fraction for v in bound.objective) or type(bound.lower_bound) is not Fraction:
@@ -749,38 +769,6 @@ def verify_pricing_bound(graph: SemanticFactorGraph, psi: Sequence[Number], boun
     value = sum((min(adjusted[i] for i in graph.state_range(k)) for k in range(graph.num_cliques)), Fraction(0))
     if value != bound.lower_bound:
         raise ValueError("lower bound does not equal the dual objective")
-
-
-def _branch_children(
-    graph: SemanticFactorGraph, fixed: FixedAssignment, variable: int,
-) -> tuple[FixedAssignment, ...]:
-    if type(variable) is not int or not 0 <= variable < len(graph.alphabet_sizes):
-        raise ValueError("unknown split variable")
-    if any(var == variable for var, _ in fixed):
-        raise ValueError("split variable is already fixed")
-    return tuple(tuple(sorted((*fixed, (variable, symbol)))) for symbol in range(graph.alphabet_sizes[variable]))
-
-
-def _restrict_pricing_objective(
-    graph: SemanticFactorGraph, objective: tuple[Fraction, ...], fixed: FixedAssignment,
-) -> tuple[SemanticFactorGraph, tuple[Fraction, ...]] | None:
-    if not fixed:
-        return graph, objective
-    fixed_map = dict(fixed)
-    new_tables: list[tuple[Row, ...]] = []
-    sub_objective: list[Fraction] = []
-    for clique_index, (clique, table) in enumerate(zip(graph.cliques, graph.tables)):
-        offset = graph.state_range(clique_index)[0]
-        tests = tuple((pos, fixed_map[var]) for pos, var in enumerate(clique) if var in fixed_map)
-        kept = []
-        for local_index, row in enumerate(table):
-            if all(row[pos] == expected for pos, expected in tests):
-                kept.append(row)
-                sub_objective.append(objective[offset + local_index])
-        if not kept:
-            return None
-        new_tables.append(tuple(kept))
-    return SemanticFactorGraph(graph.alphabet_sizes, graph.cliques, tuple(new_tables)), tuple(sub_objective)
 
 
 def verify_branch_bound(
@@ -803,35 +791,51 @@ def verify_branch_bound(
             raise ValueError("global lower bound cannot exceed the incumbent")
     elif cert.incumbent_value is not None:
         raise ValueError("incumbent value supplied without a feasible world")
-    if not cert.leaves:
-        raise ValueError("certificate requires at least one pricing leaf")
+    if not cert.open_leaves and cert.incumbent_value is None:
+        raise ValueError("certificate must contain at least one open leaf or feasible incumbent")
 
-    frontier: set[FixedAssignment] = {()}
-    for fixed, variable in cert.splits:
-        if fixed not in frontier:
-            raise ValueError("split must replace a current frontier region")
-        frontier.remove(fixed)
-        frontier.update(_branch_children(graph, fixed, variable))
-    submitted = [leaf.fixed for leaf in cert.leaves] + list(cert.infeasible_leaves)
-    if len(submitted) != len(frontier) or set(submitted) != frontier:
-        raise ValueError("branch witnesses must cover the complete frontier exactly once")
+    def subproblem(fixed: tuple[tuple[int, int], ...]) -> tuple[SemanticFactorGraph, tuple[Fraction, ...]] | None:
+        fixed_map = dict(fixed)
+        if len(fixed_map) != len(fixed):
+            raise ValueError("duplicate variable assignment in branch leaf")
+        for v, sym in fixed:
+            if type(v) is not int or not 0 <= v < len(graph.alphabet_sizes):
+                raise ValueError("unknown variable in branch leaf")
+            if type(sym) is not int or not 0 <= sym < graph.alphabet_sizes[v]:
+                raise ValueError("invalid symbol in branch leaf")
+        new_tables, sub_psi = [], []
+        for k, (clique, table) in enumerate(zip(graph.cliques, graph.tables)):
+            base = graph.state_range(k)[0]
+            kept = []
+            for idx, row in enumerate(table):
+                if all(row[p] == fixed_map[v] for p, v in enumerate(clique) if v in fixed_map):
+                    kept.append(row)
+                    sub_psi.append(objective[base + idx])
+            if not kept:
+                return None
+            new_tables.append(tuple(kept))
+        return SemanticFactorGraph(graph.alphabet_sizes, graph.cliques, tuple(new_tables)), tuple(sub_psi)
 
-    for leaf in cert.leaves:
-        sub = _restrict_pricing_objective(graph, objective, leaf.fixed)
+    candidates: list[Fraction] = []
+    if cert.incumbent_value is not None:
+        candidates.append(cert.incumbent_value)
+    for leaf in cert.open_leaves:
+        sub = subproblem(leaf.fixed)
         if sub is None:
-            raise ValueError("pricing leaf is locally empty")
+            raise ValueError("open leaf is locally empty")
         sub_graph, sub_psi = sub
         verify_pricing_bound(sub_graph, sub_psi, leaf.bound)
-        if cert.lower_bound > leaf.bound.lower_bound:
-            raise ValueError("claimed lower bound exceeds a pricing leaf's bound")
-    for fixed in cert.infeasible_leaves:
-        sub = _restrict_pricing_objective(graph, objective, fixed)
+        candidates.append(leaf.bound.lower_bound)
+    for fixed in cert.pruned_infeasible:
+        sub = subproblem(fixed)
         if sub is not None:
             try:
                 sub[0]._separators()
             except FactualContradiction:
                 continue
             raise ValueError("pruned infeasible leaf is not locally contradictory")
+    if cert.lower_bound > min(candidates):
+        raise ValueError("lower bound exceeds min(incumbent, open leaves)")
 
 
 def _compile_ve_plan(graph: SemanticFactorGraph, max_entries: int) -> _VEPlan | None:

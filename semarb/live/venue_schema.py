@@ -428,54 +428,6 @@ class PmusPrivateMessage:
     payload: Mapping[str, Any] | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class PmusQuoteObservation:
-    quote_id: str
-    rfq_id: str
-    symbol: str | None
-    status: str
-    accepted_side: str | None
-    accepted_qty: Fraction | None
-    accepted_price: Fraction | None
-    accepted_at_ms: int | None
-    confirm_by_ms: int | None
-    execution_at_ms: int | None
-    confirmed_at_ms: int | None
-    maker_order_id: str | None
-
-
-def decode_pmus_quote(quote: Any) -> PmusQuoteObservation:
-    """Read quote lifecycle evidence shared by the private stream and quote recovery."""
-    if not isinstance(quote, Mapping):
-        raise SchemaMismatch("RFQ quote: expected an object")
-    quote_id, rfq_id, status = (_req_str(quote, key) for key in ("id", "rfqId", "status"))
-    symbol = quote.get("symbol")
-    if symbol is not None and not isinstance(symbol, str):
-        raise SchemaMismatch("quote symbol: expected a string")
-    if status not in {"QUOTE_STATUS_ACTIVE", "QUOTE_STATUS_ACCEPTED", "QUOTE_STATUS_CONFIRMED",
-                      "QUOTE_STATUS_EXECUTED", "QUOTE_STATUS_DELETED"}:
-        raise SchemaMismatch(f"unrecognized quote status {status!r}")
-    side = quote.get("acceptedSide")
-    if side not in (None, "SIDE_UNDEFINED", "SIDE_BUY", "SIDE_SELL"):
-        raise SchemaMismatch(f"unrecognized quote acceptance side {side!r}")
-    qty = price = None
-    if side in ("SIDE_BUY", "SIDE_SELL"):
-        stem = "buy" if side == "SIDE_BUY" else "sell"
-        qty_key, price_key = stem + "QtyDecimal", stem + "Price"
-        qty = _dec(quote[qty_key], qty_key) if quote.get(qty_key) not in (None, "") else None
-        price = _dec(quote[price_key], price_key) if quote.get(price_key) not in (None, "") else None
-
-    def ms(key: str) -> int | None:
-        timestamp = _revision_ns(quote.get(key))
-        return timestamp // 1_000_000 if timestamp is not None else None
-
-    maker_order = quote.get("creatorOrderId")
-    return PmusQuoteObservation(
-        quote_id, rfq_id, symbol or None, status, side, qty, price, ms("acceptedTime"), ms("confirmationDeadline"),
-        ms("executionDeadline"), ms("confirmedTime"), maker_order if isinstance(maker_order, str) and maker_order else None,
-    )
-
-
 def decode_pmus_private_message(msg: Any) -> PmusPrivateMessage:
     if not isinstance(msg, Mapping):
         raise SchemaMismatch("private stream frame: expected an object")

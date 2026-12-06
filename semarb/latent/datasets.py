@@ -17,7 +17,6 @@ from semarb.core.clash_duality import (
     Instrument,
     OrderBookLadder,
     PriceLevel,
-    PrimalDualBracket,
 )
 from semarb.core.epistemic import PayoffInterval
 from semarb.core.factor_graph import SemanticFactorGraph, World
@@ -40,47 +39,6 @@ class RefinementInstance:
     instance_id: str
     graph: SemanticFactorGraph
     objective: tuple[F, ...]
-
-
-def recorded_bracket_instance(record: dict) -> tuple[ClashMarket, tuple[World, ...]]:
-    """Restore a training instance from a jointly priced, versioned scope."""
-    rows = record["worlds"]
-    graph = SemanticFactorGraph((len(rows),), ((0,),), (tuple((i,) for i in range(len(rows))),))
-    instruments = []
-    for contract in record["contracts"]:
-        if not contract["executable"]:
-            continue
-        book = contract["book"]
-        lower, upper = contract["payoffs"]
-        instruments.append(Instrument(
-            contract["key"], 0, tuple(PayoffInterval(F(lo), F(hi)) for lo, hi in zip(lower, upper, strict=True)),
-            OrderBookLadder(
-                asks=tuple(PriceLevel(F(p), F(q)) for p, q in book["asks"]),
-                bids=tuple(PriceLevel(F(p), F(q)) for p, q in book["bids"]),
-            ),
-        ))
-    if not instruments:
-        raise ValueError("A priced training example requires an executable scope")
-    bounds = record["bracket"]
-    if not bounds:
-        raise ValueError("A priced training example requires verified bounds")
-    return ClashMarket(graph, tuple(instruments)), tuple((i,) for i in range(len(rows)))
-
-
-def recorded_bracket_label(bracket: PrimalDualBracket) -> dict:
-    """Retain the primal and dual witnesses with exact rational values."""
-    return {
-        "lower_bound": str(bracket.lower_bound),
-        "upper_bound": str(bracket.upper_bound),
-        "portfolio": tuple(str(q) for q in bracket.primal.portfolio),
-        "fills": tuple(tuple(tuple(str(q) for q in side) for side in legs) for legs in bracket.primal.fills),
-        "execution_cost": str(bracket.primal.execution_cost),
-        "payoff_lower_bound": str(bracket.primal.payoff_lower_bound),
-        "feasible_world": bracket.primal.feasible_world,
-        "fair_price": tuple(str(v) for v in bracket.dual.fair_price),
-        "mixture": tuple((world, str(weight)) for world, weight in bracket.dual.measure),
-        "cash_completions": tuple((world, tuple(str(y) for y in ys)) for world, ys in bracket.dual.realizations),
-    }
 
 
 def _sample_admissible_worlds(

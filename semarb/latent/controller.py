@@ -26,23 +26,13 @@ STRICTLY READ-ONLY: zero order submission endpoints, zero `UNEXAMINED` states.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 import enum
 from fractions import Fraction
-import json
 import math
-from time import perf_counter
 from typing import Any, Mapping, Sequence
 
-from semarb.core.clash_duality import (
-    ClashMarket,
-    OrderBookLadder,
-    PrimalDualBracket,
-    solve_clash,
-    verify_primal_dual_bracket,
-)
-from semarb.core.epistemic import FactualContradiction, Number
-from semarb.core.factor_graph import PricingBound
+from semarb.core.clash_duality import OrderBookLadder
 from semarb.dynamic.dated_filtration import VenueKind
 from semarb.growth.async_execution import exact_proper_subset_min
 from semarb.growth.coverable_policy import (
@@ -70,7 +60,7 @@ from semarb.growth.coverable_policy import (
     solve_variable_qty_subbasket_lp,
 )
 from semarb.growth.endogenous_growth import AnytimeFillTiltLearner
-from semarb.growth.s1_seam import ProvenanceTag, S1BeliefPacket, evaluate_s1_packet
+from semarb.growth.s1_seam import ProvenanceTag, evaluate_s1_packet
 from semarb.growth.s1_seam_consumer import (
     S1ResolutionBatchReport,
     S1SettlementInquiryConsumer,
@@ -90,15 +80,11 @@ from semarb.growth.sequence_financing import (
     solve_coupled_sequence_allocation,
 )
 from semarb.latent.cardinality_clash import infer_legal_cardinality_k, is_event_cardinality_certified
-from semarb.latent.datasets import recorded_bracket_label
-from semarb.latent.proposer import RecurrentBracketProposer
-from semarb.latent.refiner import LearnedRefinementSelector
 from semarb.latent.world_model import (
     ATMSDecisionCache,
     CrossAssetOPRALink,
     CrossVenueClashCandidate,
     LatentDiscoveryReport,
-    SemanticSearchPublication,
     UniversalLatentWorldModel,
 )
 from semarb.universe.models import (
@@ -125,22 +111,26 @@ class DecisionActionKind(str, enum.Enum):
 
 
 @dataclass(frozen=True, slots=True)
-class ScopedPrimalDualBracket:
-    """Verified gross displayed-book surplus for a specific compiled scope and capture."""
+class ActionLegSpec:
+    """Single concrete executable order leg carrying explicit positive `quantity`."""
 
-    scope_id: str
-    input_digest: str
-    snapshot_id: str
-    instruments: tuple[tuple[VenueKind, str], ...]
-    bracket: PrimalDualBracket
-    raw_gap: float
-    proposal_seconds: float
-    exact_refinement_seconds: float
-    verification_seconds: float
-    total_seconds: float
-    exact_refinement: bool
-    cache_lookup_seconds: float | None = None
-    structural_refinement_seconds: float = 0.0
+    venue: VenueKind
+    instrument_id: str
+    side: str  # "buy_yes" | "sell_yes" | "rfq_two_sided_quote"
+    quantity: float
+    limit_price: float
+    post_only: bool
+    estimated_unit_fee_upfront: float
+    estimated_unit_fee_net: float
+    maker_bid_price: float | None = None  # LOW price: WE BUY (PMUS `"sellPrice"`)
+    maker_ask_price: float | None = None  # HIGH price: WE SELL (PMUS `"buyPrice"`)
+
+    def __post_init__(self) -> None:
+        if self.quantity <= 0.0:
+            raise ValueError(f"ActionLegSpec {self.instrument_id!r} requires quantity > 0, got {self.quantity}")
+        if self.maker_bid_price is not None or self.maker_ask_price is not None:
+            if self.maker_bid_price is None or self.maker_ask_price is None or not (0.0 < self.maker_bid_price < self.maker_ask_price < 1.0):
+                raise ValueError(f"ActionLegSpec {self.instrument_id!r} invalid two-sided prices: bid={self.maker_bid_price}, ask={self.maker_ask_price}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,13 +145,14 @@ class BothSidesDecision:
     calibration_kind: CalibrationKind
     # Single-Policy Reconstruction anchor — ALL metrics below match `funded_policy` identically!
     funded_policy: FundedPolicy | None
+    legs: tuple[ActionLegSpec, ...]
     certified_gross_surplus_usd: float
     certified_net_surplus_upfront_usd: float
     certified_net_surplus_after_rebate_usd: float
     reverse_kl_optimal_fraction: float
     reverse_kl_robust_log_growth: float
-    # Research estimate used to prioritize work and compare outcomes.
-    research_surplus_ceiling_usd: float
+    # Side 2 — Explicit upper bound / price-driven break-even query (ZERO fabricated 90/10 VoI!)
+    upper_bound_surplus_usd: float
     remaining_improvement_gap_usd: float
     funded_voi_nats: float
     funded_voi_mi_nats: float
@@ -169,11 +160,6 @@ class BothSidesDecision:
     provenance_tag: ProvenanceTag
     from_atms_cache: bool = False
     diagnostics: Mapping[str, Any] = field(default_factory=dict)
-    verified_bracket: ScopedPrimalDualBracket | None = None
-
-    @property
-    def legs(self) -> tuple[ConcreteOrderLeg, ...]:
-        return self.funded_policy.order_legs if self.funded_policy is not None else ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,7 +190,29 @@ class ControllerCycleSummary:
     entailment_edges_count: int = 0
     cardinality_bounds_count: int = 0
     s1_resolution_report: S1ResolutionBatchReport | None = None
-    available_at_ms: int | None = None
+
+
+def _legs_from_policy(policy: FundedPolicy | None) -> tuple[ActionLegSpec, ...]:
+    if policy is None:
+        return ()
+    out: list[ActionLegSpec] = []
+    for l in policy.order_legs:
+        q = float(l.quantity)
+        out.append(
+            ActionLegSpec(
+                venue=l.venue,
+                instrument_id=l.instrument_id,
+                side=l.side,
+                quantity=round(q, 4),
+                limit_price=round(float(l.limit_price), 4),
+                post_only=l.post_only,
+                estimated_unit_fee_upfront=round(float(l.upfront_fee_usd) / max(1e-9, q), 6),
+                estimated_unit_fee_net=round(float(l.net_fee_usd) / max(1e-9, q), 6),
+                maker_bid_price=round(float(l.maker_bid_price), 4) if l.maker_bid_price is not None else None,
+                maker_ask_price=round(float(l.maker_ask_price), 4) if l.maker_ask_price is not None else None,
+            )
+        )
+    return tuple(out)
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,8 +258,6 @@ class UniversalBothSidesController:
         *,
         world_model: UniversalLatentWorldModel | None = None,
         seam_compiler: UniversalSeamCompiler | None = None,
-        bracket_proposer: RecurrentBracketProposer | None = None,
-        refinement_selector: LearnedRefinementSelector | None = None,
         pmus_fees: VenueFeeSchedule = PMUS_EMPIRICAL_FEES,
         kalshi_fees: VenueFeeSchedule = KALSHI_EMPIRICAL_FEES,
         reverse_kl_radius: float = 0.01,
@@ -264,8 +270,6 @@ class UniversalBothSidesController:
             kalshi_fees=kalshi_fees,
         )
         self.reverse_kl_radius = float(reverse_kl_radius)
-        self.bracket_proposer = bracket_proposer or RecurrentBracketProposer()
-        self.refinement_selector = refinement_selector or LearnedRefinementSelector()
 
     @property
     def atms_cache(self) -> ATMSDecisionCache:
@@ -536,12 +540,13 @@ class UniversalBothSidesController:
                 venues=(spec.venue,),
                 calibration_kind=pol.calibration_kind if pol is not None else CalibrationKind.UNCALIBRATED_PRIOR,
                 funded_policy=pol,
+                legs=_legs_from_policy(pol),
                 certified_gross_surplus_usd=gross,
                 certified_net_surplus_upfront_usd=round(floor_up, 6),
                 certified_net_surplus_after_rebate_usd=net_reb,
                 reverse_kl_optimal_fraction=bp_frac,
                 reverse_kl_robust_log_growth=rob_lg,
-                research_surplus_ceiling_usd=round(max(floor_up, lp_res.lp_continuous_surplus_usd), 6),
+                upper_bound_surplus_usd=round(max(floor_up, lp_res.lp_continuous_surplus_usd), 6),
                 remaining_improvement_gap_usd=round(max(0.0, lp_res.lp_continuous_surplus_usd - floor_up), 6),
                 funded_voi_nats=0.0,
                 funded_voi_mi_nats=0.0,
@@ -697,12 +702,13 @@ class UniversalBothSidesController:
                     venues=(VenueKind.PMUS,),
                     calibration_kind=pol.calibration_kind,
                     funded_policy=pol,
+                    legs=_legs_from_policy(pol),
                     certified_gross_surplus_usd=round(pol.settlement_floor_usd + pol.total_upfront_fee_usd, 6),
                     certified_net_surplus_upfront_usd=pol.settlement_floor_usd,
                     certified_net_surplus_after_rebate_usd=pol.settlement_floor_usd,
                     reverse_kl_optimal_fraction=round(pol.incremental_buying_power_usd / max(1e-9, initial_wealth_usd), 6),
                     reverse_kl_robust_log_growth=pol.robust_log_growth,
-                    research_surplus_ceiling_usd=round(ub_surplus, 6),
+                    upper_bound_surplus_usd=round(ub_surplus, 6),
                     remaining_improvement_gap_usd=round(max(0.0, ub_surplus - pol.settlement_floor_usd), 6),
                     funded_voi_nats=0.0,
                     funded_voi_mi_nats=0.0,
@@ -774,12 +780,13 @@ class UniversalBothSidesController:
                         venues=(bv, sv),
                         calibration_kind=CalibrationKind.UNCALIBRATED_PRIOR,
                         funded_policy=None,
+                        legs=(),
                         certified_gross_surplus_usd=0.0,
                         certified_net_surplus_upfront_usd=0.0,
                         certified_net_surplus_after_rebate_usd=0.0,
                         reverse_kl_optimal_fraction=0.0,
                         reverse_kl_robust_log_growth=0.0,
-                        research_surplus_ceiling_usd=q.net_entry_credit_d_usd,
+                        upper_bound_surplus_usd=q.net_entry_credit_d_usd,
                         remaining_improvement_gap_usd=q.net_entry_credit_d_usd,
                         funded_voi_nats=0.0,
                         funded_voi_mi_nats=0.0,
@@ -795,232 +802,6 @@ class UniversalBothSidesController:
                 )
         return decisions, queries
 
-    def _price_scoped_market(
-        self,
-        market: ClashMarket,
-        *,
-        scope_id: str,
-        input_digest: str,
-        snapshot_id: str,
-        instruments: tuple[tuple[VenueKind, str], ...],
-        bracket_started: float,
-        exact_if_unresolved: bool,
-    ) -> ScopedPrimalDualBracket:
-        graph = market.graph
-        proposal_started = perf_counter()
-        if graph.num_cliques == 1:
-            positions = tuple(sorted(range(len(graph.cliques[0])), key=graph.cliques[0].__getitem__))
-            worlds = tuple(tuple(row[i] for i in positions) for row in graph.tables[0])
-        else:
-            witness = graph.oracle().any_world()
-            if witness is None:
-                raise FactualContradiction("the compiled scope has no admissible world")
-            worlds = (witness,)
-        support_seconds = perf_counter() - proposal_started
-        proposal = self.bracket_proposer.propose_bracket(market, worlds, optimize_dual_weights=True)
-        bracket = proposal.bracket
-        structural_seconds = 0.0
-        if (graph.num_cliques > 1 and bracket.decision() == "refinable"
-                and isinstance(pricing := bracket.primal.pricing, PricingBound)):
-            refine_started = perf_counter()
-            result = self.refinement_selector.select_and_refine(graph, pricing.objective, pricing)
-            if result.best is not None and result.best.bound_gain > 0:
-                bracket = replace(bracket, primal=replace(bracket.primal, pricing=result.best.pricing_bound))
-            structural_seconds = perf_counter() - refine_started
-
-        exact_refinement = exact_if_unresolved and bracket.decision() == "refinable"
-        exact_seconds = 0.0
-        if exact_refinement:
-            exact_started = perf_counter()
-            optimal = solve_clash(market, initial_worlds=(world for world, _ in bracket.dual.measure))
-            bracket = optimal.to_primal_dual_bracket(market)
-            exact_seconds = perf_counter() - exact_started
-        verify_started = perf_counter()
-        verify_primal_dual_bracket(market, bracket)
-        verified_at = perf_counter()
-        return ScopedPrimalDualBracket(
-            scope_id=scope_id,
-            input_digest=input_digest,
-            snapshot_id=snapshot_id,
-            instruments=instruments,
-            bracket=bracket,
-            raw_gap=proposal.raw_gap,
-            proposal_seconds=support_seconds + proposal.proposal_seconds,
-            exact_refinement_seconds=exact_seconds,
-            verification_seconds=proposal.verification_seconds + (verified_at - verify_started),
-            total_seconds=verified_at - bracket_started,
-            exact_refinement=exact_refinement,
-            structural_refinement_seconds=structural_seconds,
-        )
-
-    def _evaluate_joint_scope(
-        self, packet: S1BeliefPacket, snapshot: UniversalSnapshot,
-        listings: Mapping[tuple[VenueKind, str], UniversalMarket],
-        budgets: Mapping[VenueKind, Fraction], wealth: Fraction,
-        payout_inquiries: Sequence[BothSidesDecision] = (),
-    ) -> BothSidesDecision:
-        contracts = packet.executable_contracts
-        started = perf_counter()
-        books = {
-            c.key: m.orderbook for c in contracts if (m := listings[c.key]).orderbook is not None
-            and m.metadata.get("has_l2") is True
-            and m.book_received_at_ms is not None and m.book_received_at_ms <= snapshot.as_of_ms
-            and (m.close_time_ms is None or snapshot.as_of_ms < m.close_time_ms)
-        }
-        keys = tuple(c.key for c in contracts)
-        scope_record: dict[str, Any] = {
-            "scope_id": packet.packet_id,
-            "publication": dict(packet.provenance),
-            "provenance": {
-                "obs": sorted(packet.provenance_tag.obs_deps), "rules": sorted(packet.provenance_tag.rule_deps),
-                "hypotheses": sorted(packet.provenance_tag.hyp_deps),
-            },
-            "worlds": tuple({"id": world.world_id, "state": world.metadata} for world in packet.worlds),
-            "reference_law": packet.p_s1,
-            "ambiguity": asdict(packet.ambiguity),
-            "credal_state": packet.credal_state,
-            "contracts": [],
-        }
-        for contract in sorted(packet.contracts, key=lambda c: (c.venue.value, c.contract_id)):
-            book = books.get(contract.key, OrderBookLadder())
-            scope_record["contracts"].append({
-                "key": json.dumps((contract.venue.value, contract.contract_id), separators=(",", ":")),
-                "executable": contract.executable,
-                "payoffs": (tuple(str(y) for y in contract.payoff_by_world),
-                            tuple(str(y) for y in (contract.payoff_hi_by_world or contract.payoff_by_world))),
-                "book": {side: tuple((str(x.price), str(x.quantity)) for x in getattr(book, side))
-                         for side in ("asks", "bids")},
-                "book_received_at_ms": listings[contract.key].book_received_at_ms,
-            })
-        digest = sha256_canonical(scope_record)
-        verified = None
-        policy = None
-        if keys:
-            market = packet.clash_market(books)
-            verified = self._price_scoped_market(
-                market, scope_id=packet.packet_id, input_digest=digest, snapshot_id=snapshot.snapshot_id,
-                instruments=keys, bracket_started=started, exact_if_unresolved=True,
-            )
-            if verified.bracket.lower_bound > 0 and wealth > 0:
-                policy = self._fund_joint_bracket(packet, verified, listings, books, budgets, wealth)
-        scope_record["input_digest"] = digest
-        scope_record["bracket"] = recorded_bracket_label(verified.bracket) if verified else None
-        scope_record["resolved_payout_inquiries"] = self._resolve_payout_inquiries(packet, payout_inquiries)
-        venues = tuple(sorted({c.venue for c in packet.contracts}, key=lambda venue: venue.value))
-        floor = policy.settlement_floor_usd if policy else 0.0
-        return BothSidesDecision(
-            decision_id=packet.packet_id,
-            action_kind=DecisionActionKind.ACT_STRUCTURAL_ARB if policy else DecisionActionKind.PASS,
-            strategy_family="external_joint_scope", category="joint_scope", venues=venues,
-            calibration_kind=policy.calibration_kind if policy else CalibrationKind.UNCALIBRATED_PRIOR,
-            funded_policy=policy, certified_gross_surplus_usd=floor + (policy.total_upfront_fee_usd if policy else 0.0),
-            certified_net_surplus_upfront_usd=floor, certified_net_surplus_after_rebate_usd=floor,
-            reverse_kl_optimal_fraction=policy.incremental_buying_power_usd / float(wealth) if policy else 0.0,
-            reverse_kl_robust_log_growth=policy.robust_log_growth if policy else 0.0,
-            research_surplus_ceiling_usd=0.0, remaining_improvement_gap_usd=0.0, funded_voi_nats=0.0,
-            funded_voi_mi_nats=0.0, recommended_signal_query=None, provenance_tag=packet.provenance_tag,
-            diagnostics={"scope_supervision": scope_record},
-            verified_bracket=verified,
-        )
-
-    @staticmethod
-    def _resolve_payout_inquiries(
-        packet: S1BeliefPacket, inquiries: Sequence[BothSidesDecision],
-    ) -> tuple[dict[str, Any], ...]:
-        """Replace the unit-payout scenario with the published joint cash bound."""
-        contracts = {c.key: c for c in packet.contracts}
-        resolved = []
-        for inquiry in inquiries:
-            venue, = inquiry.venues
-            keys = tuple((venue, mid) for mid in inquiry.diagnostics["market_ids"])
-            if not all(key in contracts for key in keys):
-                continue
-            columns = tuple(contracts[key].payoff_hi_by_world or contracts[key].payoff_by_world for key in keys)
-            payouts = tuple(sum(row, Fraction(0)) for row in zip(*columns, strict=True))
-            world = max(range(len(payouts)), key=payouts.__getitem__)
-            resolved.append({
-                "decision_id": inquiry.decision_id,
-                "break_even_total_payout": inquiry.diagnostics["break_even_total_payout"],
-                "modeled_surplus_at_unit_payout_usd": inquiry.diagnostics["pnl_at_unit_total_payout"],
-                "joint_payout_upper_bound": str(payouts[world]),
-                "maximizing_world": packet.worlds[world].world_id,
-            })
-        return tuple(resolved)
-
-    def _fund_joint_bracket(
-        self, packet: S1BeliefPacket, priced: ScopedPrimalDualBracket,
-        listings: Mapping[tuple[VenueKind, str], UniversalMarket],
-        books: Mapping[tuple[VenueKind, str], OrderBookLadder],
-        budgets: Mapping[VenueKind, Fraction], wealth: Fraction,
-    ) -> FundedPolicy | None:
-        """Size one policy against its actual ladders, native fee reserve and separate budgets."""
-        contracts = packet.executable_contracts
-        schedules = {s.venue: s for s in (self.pmus_fees, self.kalshi_fees)}
-
-        def reconstruct(scale: Fraction):
-            legs, payout_columns = [], []
-            cash: dict[VenueKind, Fraction] = {}
-            for contract, position in zip(contracts, priced.bracket.primal.portfolio, strict=True):
-                if not position:
-                    continue
-                m = listings[contract.key]
-                book = books[contract.key]
-                step = m.min_trade_qty
-                fees = m.fee_schedule or schedules.get(contract.venue)
-                if fees is None or step <= 0 or fees.venue is not contract.venue:
-                    return (), (), {}
-                buy = position > 0
-                qty = (abs(position) * scale // step) * step
-                if not qty:
-                    continue
-                ask_fills, bid_fills = book.canonical_fills(qty if buy else -qty)
-                fills, tiers = (ask_fills, book.asks) if buy else (bid_fills, book.bids)
-                limit = next(tier.price for tier, filled in reversed(tuple(zip(tiers, fills, strict=True))) if filled)
-                payouts = contract.payoff_by_world if buy else tuple(
-                    1 - upper for upper in (contract.payoff_hi_by_world or contract.payoff_by_world)
-                )
-                # The current funded rails post a unit collateral complement on binary orders.
-                # Other payoff domains remain intact in the verified book bracket.
-                if not 0 < limit < 1 or any(not 0 <= payout <= 1 for payout in payouts):
-                    return (), (), {}
-                side = "buy_yes" if buy else "sell_yes"
-                fee = fees.fee_reserve(qty, limit, side, False, m.clearing_structure == "native_combo")
-                reserved = qty * (limit if buy else 1 - limit) + fee
-                cash[m.venue] = cash.get(m.venue, Fraction(0)) + reserved
-                payout_columns.append(payouts)
-                legs.append(ConcreteOrderLeg(
-                    venue=m.venue, instrument_id=m.market_id, side=side, quantity=qty, limit_price=limit,
-                    post_only=False, upfront_fee_usd=fee, net_fee_usd=fee, buying_power_usd=reserved,
-                    min_trade_qty=step, is_combo=m.clearing_structure == "native_combo",
-                    planned_average_price=limit,
-                ))
-            return tuple(legs), tuple(payout_columns), cash
-
-        legs, payouts, cash = reconstruct(Fraction(1))
-        scale = min((budgets.get(venue, Fraction(0)) / spend for venue, spend in cash.items()), default=Fraction(1))
-        if scale < 1:
-            legs, payouts, cash = reconstruct(scale)
-        if not legs or any(spend > budgets.get(venue, 0) for venue, spend in cash.items()):
-            return None
-        rows = tuple(zip(*payouts, strict=True))
-        full_pnls = tuple(sum((leg.quantity * value - leg.buying_power_usd for leg, value in zip(legs, row)), Fraction(0))
-                          for row in rows)
-        if min(full_pnls) <= 0:
-            return None
-        worst_prefix = max(sum((max(Fraction(0), leg.buying_power_usd - leg.upfront_fee_usd - leg.quantity * payout)
-                                + leg.upfront_fee_usd for leg, payout in zip(legs, row)), Fraction(0)) for row in rows)
-        return FundedPolicy.from_scenario_payoffs(
-            policy_id=packet.packet_id, strategy_family="external_joint_scope", category="joint_scope",
-            calibration_kind=CalibrationKind.SETTLEMENT_FLOOR_CERTIFIED, existing_lots=(), order_legs=legs,
-            partial_fill_plan=PartialFillContingency(
-                mode="abort_and_flatten_unhedged", max_unhedged_loss_usd=float(worst_prefix),
-                description="Joint cash loss across incomplete fills at the authorized limits.",
-                prefix_acquired_payouts_by_world=rows,
-            ),
-            scenario_net_pnls_usd=full_pnls, reference_law=None, initial_wealth_usd=float(wealth), kl_radius=0.0,
-            diagnostics={"position_source": "verified_bracket", "scope_input_digest": priced.input_digest},
-        )
-
     def _evaluate_single_venue_clusters_single_policy(
         self,
         snapshot: UniversalSnapshot,
@@ -1029,7 +810,12 @@ class UniversalBothSidesController:
         *,
         verified_tie_rule_event_ids: frozenset[str] = frozenset(),
     ) -> list[BothSidesDecision]:
-        """Compare checked structural proposals and funded-growth portfolios on the venue ladder."""
+        """Reconstruct SINGLE-POLICY metrics strictly on `robust_log_growth_result.submissions`!
+
+        Enforces the EXACT SAME canonical governing-certification gate (`is_event_cardinality_certified`)
+        as `_evaluate_variable_qty_subbaskets` — permanently closing the `me_cluster` bypass so
+        unverified `mutually_exclusive` events can NEVER emit `SETTLEMENT_FLOOR_CERTIFIED` / `ACT_STRUCTURAL_ARB`.
+        """
         out: list[BothSidesDecision] = []
         w0 = float(init_wealth)
         events_by_key = {(e.venue, e.event_id): e for e in snapshot.events}
@@ -1039,7 +825,13 @@ class UniversalBothSidesController:
         for b in self.seam_compiler.compile_snapshot(snapshot, only_potential_arbitrage=True):
             belief_calibrated = bool(b.packet.provenance.get("belief_calibrated", False))
             law_kind = str(b.packet.provenance.get("law_kind") or ("physical_P" if belief_calibrated else "uncalibrated_market_mid"))
-            structural_only = not belief_calibrated and not b.packet.ambiguity.linear_constraints
+            if (
+                b.ftap_arbitrage_free
+                and not belief_calibrated
+                and not b.packet.ambiguity.linear_constraints
+                and b.unexplored_surplus_upper_bound_usd <= 1e-6
+            ):
+                continue
 
             ev_obj = events_by_key.get((b.venue, b.event_id))
             fees = self.pmus_fees if b.venue == VenueKind.PMUS else self.kalshi_fees
@@ -1073,21 +865,13 @@ class UniversalBothSidesController:
             else:
                 card_certified = True
                 card_cert_src = "typed_directional_ladder"
-            if not card_certified and b.ftap_arbitrage_free and structural_only and not b.unexplored_outcomes_count:
-                continue
 
             # Canonical Economic Quotient Digest (`quotient_cache_world_extension_unsound`):
             # Hash the COMPLETE mathematical input domain `(Ω, C, P_S1, Δ, Margin, CardCert, Cal, LawKind, Fees,
             # FullL2, Budgets, W0, ReverseKL, Unexplored)` so ANY change in governing worlds, certification,
             # payoffs, laws, or books forces an exact fresh solve — NEVER returning a stale certificate!
-            bracket_started = perf_counter()
             quotient_payload = {
                 "worlds": [w.world_id for w in b.packet.worlds],
-                "source_versions": [
-                    sorted(b.packet.provenance_tag.obs_deps),
-                    sorted(b.packet.provenance_tag.rule_deps),
-                    sorted(b.packet.provenance_tag.hyp_deps),
-                ],
                 "cardinality_certified": bool(card_certified),
                 "cardinality_cert_src": card_cert_src,
                 "contracts": [
@@ -1096,18 +880,20 @@ class UniversalBothSidesController:
                         c.venue.value,
                         bool(c.executable),
                         tuple(str(x) for x in c.payoff_by_world),
-                        tuple(str(x) for x in (c.payoff_hi_by_world or c.payoff_by_world)),
                     )
                     for c in b.packet.contracts
                 ],
-                "p_s1": b.packet.p_s1,
+                "p_s1": [round(float(x), 12) for x in b.packet.p_s1],
                 "ambiguity": {
-                    "kl_radius": b.packet.ambiguity.kl_radius,
+                    "kl_radius": round(float(b.packet.ambiguity.kl_radius), 12),
                     "include_p_s1": bool(b.packet.ambiguity.include_p_s1),
                     "is_non_convex": bool(b.packet.ambiguity.is_non_convex_family),
-                    "explicit_laws": b.packet.ambiguity.explicit_laws,
+                    "explicit_laws": [
+                        [round(float(x), 12) for x in lw]
+                        for lw in b.packet.ambiguity.explicit_laws
+                    ],
                     "linear_constraints": [
-                        (lc.row, lc.rhs)
+                        (tuple(round(float(x), 12) for x in lc.row), round(float(lc.rhs), 12))
                         for lc in b.packet.ambiguity.linear_constraints
                     ],
                 },
@@ -1135,10 +921,10 @@ class UniversalBothSidesController:
                 ],
                 "budgets": [(v.value, str(bv)) for v, bv in sorted(budgets.items(), key=lambda kv: kv[0].value)],
                 "init_wealth": str(init_wealth),
-                "reverse_kl": self.reverse_kl_radius,
-                "unexplored": (b.unexplored_outcomes_count, b.unexplored_surplus_upper_bound_usd),
+                "reverse_kl": round(self.reverse_kl_radius, 12),
+                "unexplored": (b.unexplored_outcomes_count, round(b.unexplored_surplus_upper_bound_usd, 6)),
             }
-            cluster_obs_hash = sha256_canonical(quotient_payload)
+            cluster_obs_hash = sha256_canonical(quotient_payload)[:32]
             cluster_cache_key = f"cluster_sp:{b.packet.packet_id}"
             cluster_tag = ProvenanceTag(
                 obs_deps=(
@@ -1160,132 +946,65 @@ class UniversalBothSidesController:
             cached_cluster_dec = self.atms_cache.get_if_sound(cluster_cache_key, cluster_tag)
             if cached_cluster_dec is not None:
                 if isinstance(cached_cluster_dec, BothSidesDecision):
-                    verified = cached_cluster_dec.verified_bracket
-                    if verified is not None:
-                        verified = replace(verified, cache_lookup_seconds=perf_counter() - bracket_started)
-                    out.append(replace(cached_cluster_dec, from_atms_cache=True, verified_bracket=verified))
+                    out.append(replace(cached_cluster_dec, from_atms_cache=True))
                 continue
-
-            verified = None
-            proposal_positions = {}
-            strategy_family = "me_cluster" if is_me_pkt else "dir_ladder"
-            if card_certified and b.books_by_contract and any(c.executable for c in b.packet.contracts):
-                market = b.packet.clash_market({(b.venue, cid): book for cid, book in b.books_by_contract.items()})
-                verified = self._price_scoped_market(
-                    market,
-                    scope_id=b.packet.packet_id,
-                    input_digest=cluster_obs_hash,
-                    snapshot_id=snapshot.snapshot_id,
-                    instruments=tuple(c.key for c in b.packet.executable_contracts),
-                    bracket_started=bracket_started,
-                    exact_if_unresolved=structural_only,
-                )
-                if (
-                    structural_only
-                    and not b.unexplored_outcomes_count
-                    and fees.taker_coeff_upfront >= 0
-                    and verified.bracket.upper_bound == 0
-                ):
-                    decision = BothSidesDecision(
-                        decision_id=b.packet.packet_id, action_kind=DecisionActionKind.PASS,
-                        strategy_family=strategy_family, category=b.category, venues=(b.venue,),
-                        calibration_kind=CalibrationKind.UNCALIBRATED_PRIOR, funded_policy=None,
-                        certified_gross_surplus_usd=0.0, certified_net_surplus_upfront_usd=0.0,
-                        certified_net_surplus_after_rebate_usd=0.0, reverse_kl_optimal_fraction=0.0,
-                        reverse_kl_robust_log_growth=0.0, research_surplus_ceiling_usd=0.0,
-                        remaining_improvement_gap_usd=0.0, funded_voi_nats=0.0, funded_voi_mi_nats=0.0,
-                        recommended_signal_query=None, provenance_tag=cluster_tag,
-                        verified_bracket=verified,
-                    )
-                    self.atms_cache.store(cluster_cache_key, cluster_tag, decision, now_ms=snapshot.captured_at_ms)
-                    out.append(decision)
-                    continue
-                if structural_only and verified.bracket.lower_bound > 0:
-                    proposal_positions = dict(zip(
-                        (cid for _, cid in verified.instruments), verified.bracket.primal.portfolio,
-                    ))
 
             try:
                 ev_res = evaluate_s1_packet(b.packet, b.books_by_contract, budgets, initial_wealth=init_wealth)
             except ValueError:
                 continue
 
+            # Reconstruct ONE concrete policy STRICTLY from `robust_log_growth_result.submissions`!
             n_w = len(b.packet.worlds)
-            contract_by_id = {c.contract_id: c for c in b.packet.contracts if c.executable}
+            contract_by_id = {c.contract_id: c for c in b.packet.contracts}
 
-            def reconstruct(positions):
-                order_legs: list[ConcreteOrderLeg] = []
-                by_world: list[list[Fraction]] = [[] for _ in range(n_w)]
-                for cid, net_q in positions.items():
-                    book = b.books_by_contract.get(cid)
-                    contract = contract_by_id.get(cid)
-                    if book is None or contract is None or not net_q:
-                        continue
-                    is_buy = net_q > 0
-                    tiers = book.asks if is_buy else book.bids
-                    step = mkt_step_by_venue_id.get((contract.venue, cid), Fraction(1, 100))
-                    depth = book.max_buy if is_buy else book.max_sell
-                    if isinstance(net_q, Fraction):
-                        qty = (min(abs(net_q), depth) // step) * step
-                    else:
-                        qty = min(_floor_to_step(abs(net_q), step), (depth // step) * step)
-                    if qty <= 0:
-                        continue
-                    walk = _walk_ask_ladder_exact if is_buy else _walk_bid_ladder_exact
-                    gross_cash, up_fee, net_fee, bp, limit = walk(tiers, qty, fees)
-                    order_legs.append(ConcreteOrderLeg(
-                        venue=contract.venue, instrument_id=cid, side="buy_yes" if is_buy else "sell_yes",
-                        quantity=qty, limit_price=limit, planned_average_price=gross_cash / qty,
-                        post_only=False, upfront_fee_usd=up_fee, net_fee_usd=net_fee,
-                        buying_power_usd=bp, min_trade_qty=step,
-                    ))
-                    payouts = contract.payoff_by_world if is_buy else (
-                        contract.payoff_hi_by_world or contract.payoff_by_world
+            order_legs: list[ConcreteOrderLeg] = []
+            scenario_pnls = [0.0] * n_w
+            leg_pnls_by_world: list[list[Fraction]] = [[] for _ in range(n_w)]
+
+            for cid, net_q in ev_res.net_position_by_contract.items():
+                if abs(net_q) < 1e-4:
+                    continue
+                bk = b.books_by_contract.get(cid)
+                c_obj = contract_by_id.get(cid)
+                if bk is None or c_obj is None:
+                    continue
+                is_buy = net_q > 0
+                side = "buy_yes" if is_buy else "sell_yes"
+                tiers = bk.asks if is_buy else bk.bids
+                if not tiers:
+                    continue
+                # Walk FULL multi-tier L2 ladder (NEVER clamp to level 0!)
+                step = mkt_step_by_venue_id.get((b.venue, cid), Fraction(1, 100))
+                avail_depth = sum((lv.quantity for lv in tiers), Fraction(0))
+                q_frac = _floor_to_step(min(abs(net_q), float(avail_depth)), step)
+                if q_frac <= 0:
+                    continue
+                if is_buy:
+                    gross_cash, up_f, net_f, bp, worst_px = _walk_ask_ladder_exact(tiers, q_frac, fees)
+                else:
+                    gross_cash, up_f, net_f, bp, worst_px = _walk_bid_ladder_exact(tiers, q_frac, fees)
+                order_legs.append(
+                    ConcreteOrderLeg(
+                        venue=b.venue,
+                        instrument_id=cid,
+                        side=side,
+                        quantity=q_frac,
+                        limit_price=worst_px,
+                        planned_average_price=gross_cash / q_frac,
+                        post_only=False,
+                        upfront_fee_usd=up_f,
+                        net_fee_usd=net_f,
+                        buying_power_usd=bp,
+                        min_trade_qty=step,
                     )
-                    for leg_pnls, payout in zip(by_world, payouts):
-                        gross = qty * payout - gross_cash
-                        leg_pnls.append((gross if is_buy else -gross) - up_fee)
-                return order_legs, by_world, tuple(sum(row, Fraction(0)) for row in by_world)
-
-            def limit_bounds(legs, pnl_by_world):
-                # Stress the dispatched limits and the maximum fee over admissible execution prices.
-                # Every execution prefix can be funded from the opening venue budget.
-                required_bp = Fraction(0)
-                stresses = []
-                for leg in legs:
-                    buy = leg.side == "buy_yes"
-                    limit = leg.limit_price
-                    peak_price = min(limit, Fraction(1, 2)) if buy else max(limit, Fraction(1, 2))
-                    fee_cap = fees.taker_fee_upfront(peak_price, leg.quantity)
-                    limit_bp = leg.quantity * (limit if buy else 1 - limit) + fee_cap
-                    required_bp += limit_bp
-                    stresses.append(limit_bp - leg.buying_power_usd)
-                return required_bp, tuple(tuple(p - stress for p, stress in zip(row, stresses)) for row in pnl_by_world)
-
-            order_legs, leg_pnls_by_world, exact_pnls = reconstruct(ev_res.net_position_by_contract)
-            sourced_from_bracket = False
-            bracket_prefix_loss = Fraction(0)
-            if proposal_positions:
-                candidate, candidate_pnls, candidate_floor_rows = reconstruct(proposal_positions)
-                required_bp, limit_pnls = limit_bounds(candidate, candidate_pnls)
-                budget = budgets.get(b.venue, Fraction(0))
-                if required_bp > budget:
-                    scale = budget / required_bp
-                    scaled = {
-                        leg.instrument_id: scale * (leg.quantity if leg.side == "buy_yes" else -leg.quantity)
-                        for leg in candidate
-                    }
-                    candidate, candidate_pnls, candidate_floor_rows = reconstruct(scaled)
-                    required_bp, limit_pnls = limit_bounds(candidate, candidate_pnls)
-                limit_floor = min(sum(row, Fraction(0)) for row in limit_pnls)
-                if (
-                    candidate and required_bp <= budget
-                    and limit_floor > 0 and min(candidate_floor_rows) > min(exact_pnls)
-                ):
-                    order_legs, leg_pnls_by_world, exact_pnls = candidate, candidate_pnls, candidate_floor_rows
-                    bracket_prefix_loss = max(sum(-min(p, Fraction(0)) for p in row) for row in limit_pnls)
-                    sourced_from_bracket = True
-            scenario_pnls = tuple(float(p) for p in exact_pnls)
+                )
+                # Exact world-by-world net PnL across ALL walked tiers (zero level-0 distortion!)
+                for w in range(n_w):
+                    pay_w = q_frac * c_obj.payoff_by_world[w]
+                    leg_w = (pay_w - gross_cash - up_f) if is_buy else (gross_cash - pay_w - up_f)
+                    scenario_pnls[w] += float(leg_w)
+                    leg_pnls_by_world[w].append(leg_w)
 
             if not order_legs:
                 if b.unexplored_surplus_upper_bound_usd > 1e-6:
@@ -1297,12 +1016,13 @@ class UniversalBothSidesController:
                         venues=(b.venue,),
                         calibration_kind=CalibrationKind.UNCALIBRATED_PRIOR,
                         funded_policy=None,
+                        legs=(),
                         certified_gross_surplus_usd=0.0,
                         certified_net_surplus_upfront_usd=0.0,
                         certified_net_surplus_after_rebate_usd=0.0,
                         reverse_kl_optimal_fraction=0.0,
                         reverse_kl_robust_log_growth=0.0,
-                        research_surplus_ceiling_usd=round(b.unexplored_surplus_upper_bound_usd, 6),
+                        upper_bound_surplus_usd=round(b.unexplored_surplus_upper_bound_usd, 6),
                         remaining_improvement_gap_usd=round(b.unexplored_surplus_upper_bound_usd, 6),
                         funded_voi_nats=0.0,
                         funded_voi_mi_nats=0.0,
@@ -1312,7 +1032,6 @@ class UniversalBothSidesController:
                             "unexplored_outcomes_count": b.unexplored_outcomes_count,
                             "unexplored_surplus_upper_bound_usd": round(b.unexplored_surplus_upper_bound_usd, 6),
                         },
-                        verified_bracket=verified,
                     )
                     self.atms_cache.store(cluster_cache_key, cluster_tag, unexp_dec, now_ms=snapshot.captured_at_ms)
                     out.append(unexp_dec)
@@ -1321,9 +1040,7 @@ class UniversalBothSidesController:
                 continue
 
             # Exact Pillar 2 O(n) partial-fill worst-case risk across ALL worlds & 2^n - 2 proper subsets!
-            if sourced_from_bracket:
-                max_pf_loss = float(bracket_prefix_loss)
-            elif len(order_legs) >= 2:
+            if len(order_legs) >= 2:
                 max_pf_loss = max(
                     max(0.0, float(-exact_proper_subset_min(leg_pnls_by_world[w]).min_net_pnl))
                     for w in range(n_w)
@@ -1353,16 +1070,6 @@ class UniversalBothSidesController:
             elif cal is CalibrationKind.EMPIRICAL_CALIBRATED and max(0.0, -min_pnl) > max_stat_drawdown:
                 block = f"statistical_drawdown_exceeds_budget:{-min_pnl:.4f}>{max_stat_drawdown:.4f}"
 
-            prefix_payouts = ()
-            if card_certified and not b.unexplored_outcomes_count:
-                contracts = {(c.venue, c.contract_id): c for c in b.packet.contracts}
-                payout_columns = []
-                for leg in order_legs:
-                    contract = contracts[leg.venue, leg.instrument_id]
-                    payout_columns.append(contract.payoff_by_world if leg.side == "buy_yes" else tuple(
-                        1 - upper for upper in (contract.payoff_hi_by_world or contract.payoff_by_world)
-                    ))
-                prefix_payouts = tuple(zip(*payout_columns, strict=True))
             pol = FundedPolicy.from_scenario_payoffs(
                 policy_id=b.packet.packet_id,
                 strategy_family=("me_cluster" if is_me_pkt else "dir_ladder"),
@@ -1372,9 +1079,8 @@ class UniversalBothSidesController:
                 order_legs=order_legs,
                 partial_fill_plan=PartialFillContingency(
                     mode="abort_and_flatten_unhedged",
-                    max_unhedged_loss_usd=max_pf_loss,
-                    description="Prefix exposure of the submitted leg sequence.",
-                    prefix_acquired_payouts_by_world=prefix_payouts,
+                    max_unhedged_loss_usd=round(max_pf_loss, 4),
+                    description="Pillar 2 exact O(n) partial-fill risk across full walked L2 tiers; execute in fragility order.",
                 ),
                 scenario_net_pnls_usd=scenario_pnls,
                 reference_law=b.packet.p_s1,
@@ -1383,7 +1089,6 @@ class UniversalBothSidesController:
                 block_reason=block,
                 diagnostics={
                     "lp_reference_upper_bound_usd": round(float(ev_res.unified_linear_result.primal_value), 6),
-                    "position_source": "verified_bracket" if sourced_from_bracket else "funded_growth",
                     "cardinality_certified": card_certified,
                     "cardinality_certification_source": card_cert_src,
                     "belief_calibrated": phys_law_calibrated,
@@ -1437,19 +1142,19 @@ class UniversalBothSidesController:
                 venues=(b.venue,),
                 calibration_kind=pol.calibration_kind,
                 funded_policy=pol,
+                legs=_legs_from_policy(pol),
                 certified_gross_surplus_usd=gross,
                 certified_net_surplus_upfront_usd=pol.settlement_floor_usd,
                 certified_net_surplus_after_rebate_usd=net_reb,
                 reverse_kl_optimal_fraction=round(pol.incremental_buying_power_usd / max(1e-9, w0), 6),
                 reverse_kl_robust_log_growth=pol.robust_log_growth,
-                research_surplus_ceiling_usd=round(max(pol.settlement_floor_usd, float(ev_res.unified_linear_result.primal_value)), 6),
+                upper_bound_surplus_usd=round(max(pol.settlement_floor_usd, float(ev_res.unified_linear_result.primal_value)), 6),
                 remaining_improvement_gap_usd=round(max(0.0, float(ev_res.unified_linear_result.primal_value) - pol.settlement_floor_usd), 6),
                 funded_voi_nats=0.0,
                 funded_voi_mi_nats=0.0,
                 recommended_signal_query=rec_q,
                 provenance_tag=cluster_tag,
                 diagnostics=pol.diagnostics,
-                verified_bracket=verified,
             )
             self.atms_cache.store(cluster_cache_key, cluster_tag, dec_obj, now_ms=snapshot.captured_at_ms)
             out.append(dec_obj)
@@ -1480,12 +1185,13 @@ class UniversalBothSidesController:
                     venues=(link.market.venue,),
                     calibration_kind=CalibrationKind.UNCALIBRATED_PRIOR,
                     funded_policy=None,
+                    legs=(),
                     certified_gross_surplus_usd=0.0,
                     certified_net_surplus_upfront_usd=0.0,
                     certified_net_surplus_after_rebate_usd=0.0,
                     reverse_kl_optimal_fraction=0.0,
                     reverse_kl_robust_log_growth=0.0,
-                    research_surplus_ceiling_usd=link.envelope_violation_usd,
+                    upper_bound_surplus_usd=link.envelope_violation_usd,
                     remaining_improvement_gap_usd=link.envelope_violation_usd,
                     funded_voi_nats=0.0,
                     funded_voi_mi_nats=0.0,
@@ -1627,13 +1333,13 @@ class UniversalBothSidesController:
                 decision_id=pol.policy_id,
                 action_kind=DecisionActionKind.PASSIVE_SHARED_BP_QUOTE if quote else DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL,
                 strategy_family=pol.strategy_family, category=market.category, venues=(market.venue,),
-                calibration_kind=pol.calibration_kind, funded_policy=pol,
+                calibration_kind=pol.calibration_kind, funded_policy=pol, legs=_legs_from_policy(pol),
                 certified_gross_surplus_usd=pol.settlement_floor_usd,
                 certified_net_surplus_upfront_usd=pol.settlement_floor_usd,
                 certified_net_surplus_after_rebate_usd=pol.settlement_floor_usd,
                 reverse_kl_optimal_fraction=round(pol.incremental_buying_power_usd / max(1e-9, initial_wealth_usd), 6),
                 reverse_kl_robust_log_growth=pol.robust_log_growth,
-                research_surplus_ceiling_usd=max(scenarios),
+                upper_bound_surplus_usd=max(scenarios),
                 remaining_improvement_gap_usd=max(scenarios) - min(scenarios),
                 funded_voi_nats=0.0, funded_voi_mi_nats=0.0,
                 recommended_signal_query=None if quote else f"own_quote_interactions:{market.venue.value}:{market.market_id}:{side}",
@@ -1644,7 +1350,7 @@ class UniversalBothSidesController:
     def _unbound_payout_queries(
         self,
         snapshot: UniversalSnapshot,
-        free_cash: Mapping[VenueKind, float],
+        venue_cash: float,
     ) -> list[BothSidesDecision]:
         """Price settlement-scope information on multi-outcome events lacking a certified payout upper bound.
 
@@ -1654,11 +1360,12 @@ class UniversalBothSidesController:
         worst-case P&L if all shortlisted listings pay `$1`.
         """
         out: list[BothSidesDecision] = []
-        venue_fees = {VenueKind.PMUS: self.pmus_fees, VenueKind.KALSHI: self.kalshi_fees}
+        if venue_cash <= 0.0:
+            return out
         for event in snapshot.events:
-            venue_cash = free_cash.get(event.venue, 0.0)
-            if venue_cash <= 0.0 or not event.metadata.get("unbound_payout_group"):
+            if not event.metadata.get("unbound_payout_group"):
                 continue
+            fees = self.pmus_fees if event.venue == VenueKind.PMUS else self.kalshi_fees
             bids = sorted(
                 (
                     (
@@ -1668,8 +1375,6 @@ class UniversalBothSidesController:
                     )
                     for m in event.markets
                     if m.executable and m.best_bid is not None and m.bid_qty > 0
-                    and (fees := m.fee_schedule or venue_fees.get(m.venue)) is not None
-                    and fees.venue is m.venue
                 ),
                 reverse=True,
             )
@@ -1703,12 +1408,13 @@ class UniversalBothSidesController:
                     venues=(event.venue,),
                     calibration_kind=CalibrationKind.UNCALIBRATED_PRIOR,
                     funded_policy=None,
+                    legs=(),
                     certified_gross_surplus_usd=0.0,
                     certified_net_surplus_upfront_usd=0.0,
                     certified_net_surplus_after_rebate_usd=0.0,
                     reverse_kl_optimal_fraction=0.0,
                     reverse_kl_robust_log_growth=0.0,
-                    research_surplus_ceiling_usd=round(q * threshold, 6),
+                    upper_bound_surplus_usd=round(q * threshold, 6),
                     remaining_improvement_gap_usd=round(q * threshold, 6),
                     funded_voi_nats=0.0,
                     funded_voi_mi_nats=0.0,
@@ -1732,10 +1438,10 @@ class UniversalBothSidesController:
         self,
         snapshot: UniversalSnapshot,
         *,
-        free_bp_by_venue: Mapping[VenueKind, Number],
-        bankroll_equity_usd: Number | None = None,
         owned_inventory: Sequence[InventoryLot] = (),
         committed_obligations: Sequence[CommittedComboObligation] = (),
+        pmus_budget_usd: float = 155.45,
+        kalshi_budget_usd: float = 22.69,
         verified_tie_rule_event_ids: frozenset[str] = frozenset(),
         capital_shadow_price_lambda: float = 0.0,
         empirical_realized_rate_per_dollar_hour: float | None = None,
@@ -1751,8 +1457,6 @@ class UniversalBothSidesController:
         extra_cardinality_bounds: Sequence[CardinalityBound] = (),
         max_entailment_shortfall_delta: float = 0.0,
         s1_inquiry_consumer: S1SettlementInquiryConsumer | None = None,
-        semantic_search: SemanticSearchPublication | None = None,
-        search_inline: bool = True,
         _s1_resolution_pass: int = 0,
     ) -> ControllerCycleSummary:
         """Execute ONE complete Pillar 7+8 Single-Policy & Coupled Sequence Stage 2 cycle."""
@@ -1760,21 +1464,22 @@ class UniversalBothSidesController:
             snapshot,
             extra_licensed_edges=extra_licensed_edges,
             extra_cardinality_bounds=extra_cardinality_bounds,
-            semantic_search=semantic_search,
-            search_inline=search_inline,
         )
         ent_graph = discovery.entailment_graph
-        obs_deps = snapshot.observation_dependencies
-        budgets = {venue: Fraction(str(amount)) for venue, amount in free_bp_by_venue.items()}
-        if any(amount < 0 for amount in budgets.values()):
-            raise ValueError("Free buying power must be nonnegative")
-        if budgets.get(VenueKind.PM_INTL_SIGNAL, 0):
-            raise PermissionError("PM_INTL_SIGNAL is strictly non-executable")
-        free_bp_map = {venue: float(amount) for venue, amount in budgets.items()}
-        init_wealth = sum(budgets.values(), Fraction(0)) if bankroll_equity_usd is None else Fraction(str(bankroll_equity_usd))
+        obs_deps = frozenset(
+            [s.obs_dep_key for s in snapshot.external_signals[:30]]
+            + [surf.obs_dep_key for surf in snapshot.opra_surfaces.values()]
+        )
+        budgets = {
+            VenueKind.PMUS: Fraction(pmus_budget_usd).limit_denominator(10_000),
+            VenueKind.KALSHI: Fraction(kalshi_budget_usd).limit_denominator(10_000),
+        }
+        free_bp_map = {
+            VenueKind.PMUS: max(0.0, float(pmus_budget_usd)),
+            VenueKind.KALSHI: max(0.0, float(kalshi_budget_usd)),
+        }
+        init_wealth = budgets[VenueKind.PMUS] + budgets[VenueKind.KALSHI]
         w0 = float(init_wealth)
-        pmus_budget_usd = free_bp_map.get(VenueKind.PMUS, 0.0)
-        schedules = {VenueKind.PMUS: self.pmus_fees, VenueKind.KALSHI: self.kalshi_fees}
 
         mkt_by_key: dict[tuple[VenueKind, str], UniversalMarket] = {
             (m.venue, m.market_id): m for m in snapshot.all_markets
@@ -1807,7 +1512,7 @@ class UniversalBothSidesController:
             capital_shadow_price_lambda=capital_shadow_price_lambda,
         )
         decisions.extend(sub_decs)
-        decisions.extend(self._unbound_payout_queries(snapshot, free_bp_map))
+        decisions.extend(self._unbound_payout_queries(snapshot, pmus_budget_usd))
 
         # 2. All-Leg-Count Exact-Residual & Entailment-Covered Two-Sided RFQ Pricing (Rule 5.3(n) compliant!)
         rfq_decs, rfq_plans = self._evaluate_covered_rfqs(
@@ -1864,17 +1569,6 @@ class UniversalBothSidesController:
             verified_tie_rule_event_ids=verified_tie_rule_event_ids,
         )
         decisions.extend(sv_decs)
-        if s1_inquiry_consumer is not None:
-            payout_inquiries = tuple(d for d in decisions if d.strategy_family == "settlement_scope")
-            resolved_queries = set()
-            for packet in s1_inquiry_consumer.resolve_external_scopes(snapshot, discovery.external_scopes):
-                decision = self._evaluate_joint_scope(packet, snapshot, mkt_by_key, budgets, init_wealth, payout_inquiries)
-                decisions.append(decision)
-                resolved_queries.update(
-                    row["decision_id"] for row in decision.diagnostics["scope_supervision"]["resolved_payout_inquiries"]
-                )
-            if resolved_queries:
-                decisions = [d for d in decisions if d.decision_id not in resolved_queries]
 
         # 7. Unified Pillar 8 Sequence Competition: Build `SequenceCandidate`s across ALL executable entries,
         #    RFQs, and cash-releasing lot exits/short buybacks -> derive endogenous `ρ*` (ZERO `0.05*util`!) ->
@@ -1918,19 +1612,23 @@ class UniversalBothSidesController:
                 DecisionActionKind.PASSIVE_SHARED_BP_QUOTE,
             ):
                 pol = d.funded_policy
-                transitions = []
-                for leg in pol.order_legs:
-                    sched = schedules.get(leg.venue)
-                    shared_resting_cash = (
-                        d.action_kind is DecisionActionKind.PASSIVE_SHARED_BP_QUOTE
-                        and sched is not None and sched.shared_per_instrument_bp
-                    )
-                    transitions.append(compute_entry_financing(
-                        venue=leg.venue,
-                        buying_power_required_usd=0 if shared_resting_cash else leg.buying_power_usd,
-                        hours_to_settlement=_horizon_hours_for_legs(leg.venue, (leg.instrument_id,)),
-                        collateral_return_active=sched is not None and sched.collateral_return_enabled,
-                    ))
+                v = d.venues[0] if d.venues else VenueKind.PMUS
+                sched = self.pmus_fees if v is VenueKind.PMUS else self.kalshi_fees
+                hrs = _horizon_hours_for_legs(v, [leg.instrument_id for leg in pol.order_legs])
+                # PMUS shared per-instrument resting BP consumes `$0.00` aggregate free BP at rest time
+                # (`shared_bp_fill_auto_cancel_preserves_bankroll_solvency`, verified live in Probe 1A!),
+                # while individual leg size stays bounded by `free_bp[PMUS]`!
+                bp_immediate = (
+                    0.0
+                    if (d.action_kind is DecisionActionKind.PASSIVE_SHARED_BP_QUOTE and v is VenueKind.PMUS)
+                    else pol.incremental_buying_power_usd
+                )
+                fin = compute_entry_financing(
+                    venue=v,
+                    buying_power_required_usd=bp_immediate,
+                    hours_to_settlement=hrs,
+                    collateral_return_active=sched.collateral_return_enabled,
+                )
                 surplus_lo = (
                     float(pol.settlement_floor_usd)
                     if d.action_kind is DecisionActionKind.ACT_STRUCTURAL_ARB
@@ -1941,13 +1639,13 @@ class UniversalBothSidesController:
                         candidate_id=d.decision_id,
                         decision_id=d.decision_id,
                         strategy_family=d.strategy_family,
+                        venue=v,
                         executable_ready=True,
                         base_surplus_lo_usd=surplus_lo,
-                        base_surplus_hi_usd=max(surplus_lo, float(d.research_surplus_ceiling_usd)),
-                        financing=tuple(transitions),
+                        base_surplus_hi_usd=max(surplus_lo, float(d.upper_bound_surplus_usd)),
+                        financing=fin,
                         atomic=True,
                         metadata={"action_kind": d.action_kind.value},
-                        taking_legs=tuple(leg for leg in pol.order_legs if not leg.post_only),
                     )
                 )
 
@@ -2031,10 +1729,11 @@ class UniversalBothSidesController:
                     candidate_id=pol.policy_id,
                     decision_id=pol.policy_id,
                     strategy_family="covered_liability_rfq",
+                    venue=VenueKind.PMUS,
                     executable_ready=True,
                     base_surplus_lo_usd=surp_lo,
                     base_surplus_hi_usd=surp_lo + float(pl.requested_qty_contracts) * cont_w,
-                    financing=(rfq_fin,),
+                    financing=rfq_fin,
                     inventory_consumption=rfq_inv_cons.get(pl.rfq_id, {}),
                     atomic=True,
                     metadata={"rfq_id": pl.rfq_id, "action_kind": DecisionActionKind.QUOTE_LIVE_RFQ.value},
@@ -2046,7 +1745,8 @@ class UniversalBothSidesController:
         endogenous_rate = derive_endogenous_renewal_rate(
             seq_candidates + rfq_candidates_prelim,
             free_bp_by_venue=free_bp_map,
-            carry_apy_by_venue={venue: float(schedule.carry_apy) for venue, schedule in schedules.items()},
+            pmus_fees=self.pmus_fees,
+            kalshi_fees=self.kalshi_fees,
             empirical_realized_rate_per_dollar_hour=empirical_realized_rate_per_dollar_hour,
         )
 
@@ -2099,24 +1799,8 @@ class UniversalBothSidesController:
             rid = str(c_rfq.metadata.get("rfq_id", ""))
             seq_candidates.append(replace(c_rfq, inventory_consumption=dict(rfq_inv_cons.get(rid, {}))))
 
-        lot_exit_legs: dict[str, ConcreteOrderLeg] = {}
         for lot_key, (lot, cross_opt, hold_opt) in lot_cross_exit_opts.items():
             assert cross_opt.financing is not None
-            assert cross_opt.limit_price is not None
-            sched = schedules.get(lot.venue)
-            if sched is None:
-                continue
-            px_f = Fraction(cross_opt.limit_price).limit_denominator(10_000)
-            q_exit_f = min(abs(lot.net_qty), Fraction(cross_opt.exit_qty).limit_denominator(10_000))
-            if q_exit_f <= 0:
-                continue
-            f_up = sched.taker_fee_upfront(px_f, q_exit_f)
-            leg = ConcreteOrderLeg(
-                venue=lot.venue, instrument_id=lot.instrument_id, side="sell_yes" if lot.net_qty > 0 else "buy_yes",
-                quantity=q_exit_f, limit_price=px_f, post_only=False, is_combo=lot.is_combo,
-                upfront_fee_usd=f_up, net_fee_usd=f_up,
-            )
-            lot_exit_legs[lot_key] = leg
             hold_ref = (
                 max(hold_opt.expected_incremental_pnl_vs_entry_usd, hold_opt.guaranteed_floor_vs_entry_usd)
                 if hold_opt is not None
@@ -2129,15 +1813,15 @@ class UniversalBothSidesController:
                     candidate_id=f"lot_manage:{lot_key}",
                     decision_id=f"lot_manage:{lot_key}",
                     strategy_family="lot_continuation",
+                    venue=lot.venue,
                     executable_ready=True,
                     base_surplus_lo_usd=round(incr_vs_hold, 6),
                     base_surplus_hi_usd=round(incr_vs_hold, 6),
-                    financing=(cross_opt.financing,),
+                    financing=cross_opt.financing,
                     inventory_consumption=exit_inv_cons_by_lot.get(lot_key, {}),
                     atomic=True,
                     exclusive_group=f"lot_action:{lot_key}",
                     metadata={"lot_key": lot_key, "action_kind": DecisionActionKind.MANAGE_INVENTORY_LOT.value},
-                    taking_legs=(leg,),
                 )
             )
 
@@ -2179,13 +1863,11 @@ class UniversalBothSidesController:
 
         seq_alloc = solve_coupled_sequence_allocation(
             seq_candidates,
-            free_bp_by_venue=budgets,
+            free_bp_by_venue=free_bp_map,
             inventory_capacities=inv_caps,
-            displayed_books=books_all,
             capital_rate=endogenous_rate,
         )
-        cut_round = 0
-        while True:
+        for cut_round in range(16):
             sel_portfolio_cids = [
                 cid
                 for cid in seq_alloc.selected_candidate_ids
@@ -2203,7 +1885,6 @@ class UniversalBothSidesController:
                 else:
                     i_drop += 1
             cut_key = f"joint_successor_cut:{cut_round}"
-            cut_round += 1
             inv_caps[cut_key] = float(max(1, len(core) - 1))
             core_set = set(core)
             seq_candidates = [
@@ -2216,9 +1897,8 @@ class UniversalBothSidesController:
             ]
             seq_alloc = solve_coupled_sequence_allocation(
                 seq_candidates,
-                free_bp_by_venue=budgets,
+                free_bp_by_venue=free_bp_map,
                 inventory_capacities=inv_caps,
-                displayed_books=books_all,
                 capital_rate=endogenous_rate,
             )
         selected_id_set = set(seq_alloc.selected_candidate_ids)
@@ -2241,11 +1921,27 @@ class UniversalBothSidesController:
             selected_by_coupled = cand_id in selected_id_set
             if not (dominates_hold_directly or selected_by_coupled):
                 continue
+            assert cross_opt.limit_price is not None
             _, m_obj, _, _ = lot_meta[lot_key]
-            exit_leg = lot_exit_legs.get(lot_key)
-            if exit_leg is None:
+            close_side = "sell_yes" if lot.net_qty > 0 else "buy_yes"
+            sched = self.pmus_fees if lot.venue is VenueKind.PMUS else self.kalshi_fees
+            px_f = Fraction(cross_opt.limit_price).limit_denominator(10_000)
+            q_exit_f = min(abs(lot.net_qty), Fraction(cross_opt.exit_qty).limit_denominator(10_000))
+            if q_exit_f <= 0:
                 continue
-            f_up = exit_leg.upfront_fee_usd
+            f_up = sched.taker_fee_upfront(px_f, q_exit_f)
+            exit_leg = ConcreteOrderLeg(
+                venue=lot.venue,
+                instrument_id=lot.instrument_id,
+                side=close_side,
+                quantity=q_exit_f,
+                limit_price=px_f,
+                post_only=False,
+                is_combo=lot.is_combo,
+                upfront_fee_usd=f_up,
+                net_fee_usd=f_up,
+                buying_power_usd=Fraction(0),
+            )
             lot_pol = FundedPolicy.from_scenario_payoffs(
                 policy_id=cand_id,
                 strategy_family="lot_continuation",
@@ -2274,12 +1970,13 @@ class UniversalBothSidesController:
                     venues=(lot.venue,),
                     calibration_kind=lot_pol.calibration_kind,
                     funded_policy=lot_pol,
+                    legs=_legs_from_policy(lot_pol),
                     certified_gross_surplus_usd=round(cross_opt.guaranteed_floor_vs_entry_usd + float(f_up), 6),
                     certified_net_surplus_upfront_usd=cross_opt.guaranteed_floor_vs_entry_usd,
                     certified_net_surplus_after_rebate_usd=cross_opt.guaranteed_floor_vs_entry_usd,
                     reverse_kl_optimal_fraction=0.0,
                     reverse_kl_robust_log_growth=lot_pol.robust_log_growth,
-                    research_surplus_ceiling_usd=cross_opt.guaranteed_floor_vs_entry_usd,
+                    upper_bound_surplus_usd=cross_opt.guaranteed_floor_vs_entry_usd,
                     remaining_improvement_gap_usd=0.0,
                     funded_voi_nats=0.0,
                     funded_voi_mi_nats=0.0,
@@ -2294,7 +1991,7 @@ class UniversalBothSidesController:
         best_exec_rate_usd_hr = 0.0
         for c in seq_candidates:
             if c.executable_ready and c.base_surplus_lo_usd > 0.0:
-                hr = max(0.25, max((term.horizon_hours for term in c.financing), default=0.0))
+                hr = max(0.25, c.financing.horizon_hours)
                 best_exec_rate_usd_hr = max(best_exec_rate_usd_hr, c.base_surplus_lo_usd / hr)
 
         voi_inputs: list[tuple[str, str, str, float, float]] = []
@@ -2304,7 +2001,7 @@ class UniversalBothSidesController:
                 or d.remaining_improvement_gap_usd > 1e-6
             ):
                 q_str = d.recommended_signal_query
-                gap_val = max(d.remaining_improvement_gap_usd, d.research_surplus_ceiling_usd - max(0.0, d.certified_net_surplus_upfront_usd))
+                gap_val = max(d.remaining_improvement_gap_usd, d.upper_bound_surplus_usd - max(0.0, d.certified_net_surplus_upfront_usd))
                 if gap_val <= 1e-9:
                     continue
                 if q_str.startswith("fetch_full_l2_depth:"):
@@ -2387,7 +2084,6 @@ class UniversalBothSidesController:
             ranked_information_actions=ranked_voi,
             entailment_edges_count=discovery.entailment_edges_count,
             cardinality_bounds_count=discovery.cardinality_bounds_count,
-            available_at_ms=snapshot.as_of_ms,
         )
 
         # Canonical automated `s1-lab` seam feedback loop (Theorems S1.1–S1.3):
@@ -2406,8 +2102,8 @@ class UniversalBothSidesController:
                     updated_snap,
                     owned_inventory=owned_inventory,
                     committed_obligations=committed_obligations,
-                    free_bp_by_venue=budgets,
-                    bankroll_equity_usd=init_wealth,
+                    pmus_budget_usd=pmus_budget_usd,
+                    kalshi_budget_usd=kalshi_budget_usd,
                     verified_tie_rule_event_ids=verified_tie_rule_event_ids,
                     capital_shadow_price_lambda=capital_shadow_price_lambda,
                     empirical_realized_rate_per_dollar_hour=empirical_realized_rate_per_dollar_hour,
@@ -2422,9 +2118,7 @@ class UniversalBothSidesController:
                     extra_licensed_edges=extra_licensed_edges,
                     extra_cardinality_bounds=extra_cardinality_bounds,
                     max_entailment_shortfall_delta=max_entailment_shortfall_delta,
-                    s1_inquiry_consumer=s1_inquiry_consumer,
-                    semantic_search=semantic_search,
-                    search_inline=search_inline,
+                    s1_inquiry_consumer=None,
                     _s1_resolution_pass=1,
                 )
                 return replace(resolved_summary, s1_resolution_report=s1_report)

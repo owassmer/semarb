@@ -313,14 +313,12 @@ def test_rfq_cursor_pagination_first_class_promotion_and_ws_l2_hydration() -> No
     # Stub WS batch snapshot so we test full WS integration deterministically without live sockets!
     ws_called_slugs: list[str] = []
 
-    from semarb.live.feeds import LiveBookSnapshot
-
-    def _fake_ws_batch(raw_markets: Any, **kwargs: Any) -> dict[str, LiveBookSnapshot]:
-        out: dict[str, LiveBookSnapshot] = {}
+    def _fake_ws_batch(raw_markets: Any, **kwargs: Any) -> dict[str, OrderBookLadder]:
+        out: dict[str, OrderBookLadder] = {}
         for rm in raw_markets:
             s = str(rm.get("slug") or "")
             ws_called_slugs.append(s)
-            ladder = OrderBookLadder(
+            out[s] = OrderBookLadder(
                 bids=(
                     PriceLevel(Fraction("0.52"), Fraction("40")),
                     PriceLevel(Fraction("0.50"), Fraction("100")),
@@ -330,7 +328,6 @@ def test_rfq_cursor_pagination_first_class_promotion_and_ws_l2_hydration() -> No
                     PriceLevel(Fraction("0.57"), Fraction("80")),
                 ),
             )
-            out[s] = LiveBookSnapshot(VenueKind.PMUS, s, "", "", ladder, ladder, 10, 20, 0, True)
         return out
 
     ing.fetch_pmus_books_ws_batch = _fake_ws_batch  # type: ignore[method-assign]
@@ -508,7 +505,7 @@ def test_sound_upper_bound_screen_zero_false_negatives_vs_exact_ftap_lp() -> Non
             ),
         ),
     )
-    ctrl_res = UniversalBothSidesController().run_cycle(snap_unhyd, free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69})
+    ctrl_res = UniversalBothSidesController().run_cycle(snap_unhyd)
     sub_d = next(d for d in ctrl_res.decisions if d.strategy_family == "variable_qty_subbasket_lp")
     assert sub_d.action_kind is DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL
     assert sub_d.recommended_signal_query == "fetch_full_l2_depth:pmus:ev-unhyd-pmus"
@@ -568,8 +565,7 @@ def test_incremental_atms_embedding_cache_and_2stage_100pct_cross_venue_retrieva
     # Must discover the exact match buried at index 1050 (> 900 old cap!)
     assert any(c.pmus_market.market_id == "pm-big-1050" and c.kalshi_market.market_id == "ka-big-1050" for c in rep1.cross_venue_clashes)
     # Must discover the external signal link buried at index 1050 (> 600 old cap!)
-    inward, = (scope for scope in rep1.external_scopes if scope.originating_listing is None)
-    assert {(VenueKind.PMUS, "pm-big-1050"), (VenueKind.KALSHI, "ka-big-1050")} <= set(inward.instruments)
+    assert any(l.market.market_id in ("pm-big-1050", "ka-big-1050") for l in rep1.external_signal_links)
 
     misses_after_1 = wm.incremental_cache_misses
     hits_before_2 = wm.incremental_cache_hits

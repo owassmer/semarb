@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import json
 from fractions import Fraction
 from pathlib import Path
 
@@ -41,220 +40,6 @@ def _ladder(bid: str | None, ask: str | None, qty: int = 100) -> OrderBookLadder
     bids = (PriceLevel(price=Fraction(bid), quantity=Fraction(qty)),) if bid is not None else ()
     asks = (PriceLevel(price=Fraction(ask), quantity=Fraction(qty)),) if ask is not None else ()
     return OrderBookLadder(bids=bids, asks=asks)
-
-
-def test_s1_replay_withdraws_a_funded_scope_when_governing_source_revises(tmp_path):
-    from semarb.core.clash_duality import solve_clash
-    from semarb.growth.s1_seam_consumer import (
-        S1PublicationStore, S1ReadTrace, S1ReadTraceEntry, S1SettlementInquiryConsumer, S1SnapshotReads,
-    )
-    from semarb.latent.datasets import recorded_bracket_instance
-    from semarb.live.auth import ExecutionMode
-    from semarb.live.decision_replay import replay_funded_decisions
-    from semarb.live.universal_executor import UniversalExecutionEngine
-    from semarb.universe.shadow_runner import UniversalShadowTapeStore
-
-    original = ExternalSignalRecord("original", "authority", "result", 1000, sha256_canonical("one pays"))
-    revision = ExternalSignalRecord(
-        "amended", "authority", "result", 1400, sha256_canonical("also permit no winner"),
-        revises=(original.signal_id,),
-    )
-    markets = tuple(
-        UniversalMarket(
-            venue, name, name, "test", name, best_bid=Fraction("0.14"), best_ask=Fraction("0.16"),
-            orderbook=_ladder("0.14", "0.16", 5), metadata={"has_l2": True}, book_received_at_ms=1000,
-        )
-        for venue, name in ((VenueKind.PMUS, "first"), (VenueKind.KALSHI, "second"), (VenueKind.KALSHI, "third"))
-    )
-    events = tuple(UniversalEvent(m.venue, m.event_id, m.category, m.title, (m,)) for m in markets)
-    snapshots = [
-        UniversalSnapshot(f"shot-{stamp}", stamp, events, available_at_ms=stamp, external_signals=sources)
-        for stamp, sources in (
-            (1050, (original,)), (1200, (original,)), (1400, (original, revision)), (1500, (original, revision)),
-        )
-    ]
-    coordinates = {(m.venue, m.market_id): (m.market_id, m.market_id) for m in markets}
-
-    def publish(snapshot, states, available):
-        reads = S1SnapshotReads(snapshot, set(coordinates))
-        accessors = [("obs", (original.source_family, original.signal_id))]
-        accessors.extend(("block", (venue.value, mid)) for venue, mid in coordinates)
-        trace = S1ReadTrace(tuple(
-            S1ReadTraceEntry(kind, key, reads.read(kind, key)[0]) for kind, key in accessors
-        ))
-        support = [tuple(zip((m.market_id for m in markets), state, strict=True)) for state in states]
-        law = [[{"__tuple__": [{"__tuple__": [name, val]} for name, val in row]}, [1, len(states)]]
-               for row in support]
-        return reads.bind_scope(
-            scope_id="authoritative_scope", cash_coordinates=coordinates, trace=trace,
-            stratum="norm_conseq", available_at_ms=available,
-            credal_state={"support": support, "laws": [law]},
-        )
-
-    single_winner = [(1, 0, 0), (0, 1, 0), (0, 0, 1)]
-    records = [publish(snapshots[0], single_winner, 1100),
-               publish(snapshots[2], single_winner + [(0, 0, 0)], 1450)]
-    path = tmp_path / "publications.json"
-    path.write_text(json.dumps({"joint_scopes": records}))
-    consumer = S1SettlementInquiryConsumer(publication_store=S1PublicationStore(path))
-
-    tape_path = tmp_path / "market.sqlite"
-    tape = UniversalShadowTapeStore(tape_path)
-    try:
-        for snapshot in snapshots:
-            tape.record_snapshot(snapshot)
-    finally:
-        tape.close()
-    engine = UniversalExecutionEngine(
-        execution_mode=ExecutionMode.PAPER_ONLY, starting_pmus_cash_usd=30, starting_kalshi_cash_usd=30,
-        ledger_path=":memory:",
-    )
-    try:
-        report = replay_funded_decisions(
-            (tape_path,), engine, UniversalBothSidesController(), s1_inquiry_consumer=consumer,
-        )
-        first, priced, withdrawn, amended = report["captures"]
-        assert not first["s1_scope_publications"] and not withdrawn["s1_scope_publications"]
-        assert priced["selected_structural_policies"] == 1 and priced["selected_structural_floor_usd"] > 0
-        assert amended["selected_structural_policies"] == 0 and amended["verified_scopes"] == 1
-        assert amended["largest_verified_scope_gross_upper_usd"] == 0
-        observations = [
-            item["scope_supervision"]
-            for packed, in engine.execution_ledger.conn.execute(
-                "SELECT alternatives_json FROM decisions ORDER BY ts_ms"
-            )
-            for item in json.loads(packed) if "scope_supervision" in item
-        ]
-        assert [len(record["worlds"]) for record in observations] == [3, 4]
-        for record in observations:
-            market, pool = recorded_bracket_instance(record)
-            certificate = solve_clash(market, initial_worlds=pool)
-            assert Fraction(record["bracket"]["upper_bound"]) == certificate.to_primal_dual_bracket(market).upper_bound
-    finally:
-        engine.close()
-
-
-@pytest.mark.parametrize("from_listing", [False, True])
-def test_joint_scope_publication_reaches_the_same_funded_controller_in_both_directions(from_listing, tmp_path, monkeypatch):
-    from dataclasses import replace
-
-    from semarb.growth.s1_seam import S1BeliefPacket, SeamContract, WorldAtom
-    from semarb.growth.s1_seam_consumer import S1JointScopePublication, S1ReadTrace, S1ReadTraceEntry, S1SettlementInquiryConsumer
-    from semarb.live.auth import ExecutionMode
-    from semarb.live.universal_executor import UniversalExecutionEngine
-
-    title = "An independent award board selects one of three distinct recipients"
-    signal = ExternalSignalRecord(
-        "award-board-v1", "test_authority", "award board", 900, sha256_canonical(title),
-        {"content": title}, published_at_ms=850,
-    )
-    markets = tuple(UniversalMarket(
-        venue, mid, f"event-{index}", "test_award", title,
-        rules_text=title, best_bid=Fraction("0.14"), best_ask=Fraction("0.16"),
-        orderbook=_ladder("0.14", "0.16", 5), metadata={"has_l2": True},
-        book_received_at_ms=950, is_novel_listing=from_listing and index == 0,
-    ) for index, (venue, mid) in enumerate(((VenueKind.PMUS, "shared"), (VenueKind.KALSHI, "shared"),
-                                          (VenueKind.KALSHI, "third"))))
-    snapshot = UniversalSnapshot(
-        "joint-source-fixture", 1000,
-        tuple(UniversalEvent(m.venue, m.event_id, m.category, m.title, (m,)) for m in markets),
-        external_signals=(signal,), available_at_ms=1000,
-    )
-    # A zero-price third world for every two-leg subset makes the full scope consequential.
-    worlds = tuple(WorldAtom(f"recipient:{i}") for i in range(3))
-    contracts = tuple(SeamContract(m.market_id, m.venue, tuple(Fraction(i == j) for j in range(3)))
-                      for i, m in enumerate(markets))
-    packet = S1BeliefPacket("board:joint_cash", worlds, contracts, (1 / 3,) * 3)
-    versions = {(m.venue, m.market_id): m.listing_version(m.listing_terms(), None, sha256_canonical(m.rules_text))
-                for m in markets}
-    trace = S1ReadTrace((S1ReadTraceEntry("block", ("award-board",), signal.content_sha256),))
-    publication = S1JointScopePublication(packet, versions, frozenset({signal.obs_dep_key}), trace, "norm_conseq", 1000, 1000)
-    calls = []
-
-    class Publisher:
-        def resolve_external_scope(self, proposal, _snapshot):
-            if (proposal.originating_listing is not None) != from_listing:
-                return None
-            calls.append(proposal)
-            assert proposal.sources == (signal,)
-            return publication
-
-        def resolve_settlement_scope(self, query):
-            return None
-
-    truth = {("block", ("award-board",)): signal.content_sha256, ("pub", (packet.packet_id,)): publication.commitment}
-    resolver = S1SettlementInquiryConsumer(resolver=Publisher(), trace_reader=lambda kind, key: truth.get((kind, key)))
-    budgets = {VenueKind.PMUS: 30, VenueKind.KALSHI: 30}
-    ctrl = UniversalBothSidesController()
-    plain = ctrl.run_cycle(snapshot, free_bp_by_venue=budgets)
-    assert not any(d.funded_policy for d in plain.decisions)
-    cycle = ctrl.run_cycle(snapshot, free_bp_by_venue=budgets, s1_inquiry_consumer=resolver)
-    assert len(calls) == 1
-    if from_listing:
-        assert calls[0].originating_listing in versions
-    else:
-        assert set(calls[0].instruments) == set(versions)
-    decision, = (d for d in cycle.decisions if d.strategy_family == "external_joint_scope")
-    assert decision.action_kind is DecisionActionKind.ACT_STRUCTURAL_ARB
-    assert decision.verified_bracket is not None and set(decision.verified_bracket.instruments) == set(versions)
-    assert cycle.sequence_allocation.selected_candidate_ids == (decision.decision_id,)
-    assert decision.funded_policy.settlement_floor_usd > 0
-
-    ledger_path = tmp_path / "execution.sqlite"
-    engine = UniversalExecutionEngine(execution_mode=ExecutionMode.PAPER_ONLY, starting_pmus_cash_usd=30,
-                                      starting_kalshi_cash_usd=30, ledger_path=ledger_path)
-    try:
-        search = replace(ctrl.world_model.search_market_proposals(snapshot), available_at_ms=snapshot.as_of_ms)
-
-        def unexpected_search(_snapshot):
-            pytest.fail("Funded pricing entered corpus search")
-
-        monkeypatch.setattr(ctrl.world_model, "search_market_proposals", unexpected_search)
-        before_publication, _, _ = engine.price_market_snapshot(
-            ctrl, snapshot, s1_inquiry_consumer=resolver,
-            semantic_search=replace(search, available_at_ms=snapshot.as_of_ms + 1),
-        )
-        assert before_publication.discovery.external_scopes == ()
-        published, _, _ = engine.price_market_snapshot(ctrl, snapshot, s1_inquiry_consumer=resolver, semantic_search=search)
-        assert published.discovery.search_publication_id == snapshot.snapshot_id
-        assert published.sequence_allocation.selected_candidate_ids == (decision.decision_id,)
-
-        revised = replace(snapshot, external_signals=(replace(signal, content_sha256=sha256_canonical(title + " revised")),))
-        revised_cycle, _, _ = engine.price_market_snapshot(ctrl, revised, s1_inquiry_consumer=resolver, semantic_search=search)
-        assert revised_cycle.discovery.external_scopes == ()
-
-        receipt, = engine.process_controller_cycle(cycle, current_books_by_instrument={
-            (m.venue, m.market_id): m.orderbook for m in markets
-        }, dry_run=True)
-        assert receipt.accepted and receipt.dry_run and len(receipt.order_ids) == 3
-        assert len({lot.lot_id for lot in engine.owned_inventory}) == 3
-        assert engine.scoreboard.completed_trades_count == 0
-        ledger = engine.execution_ledger
-        fills = tuple(fill for venue in budgets for fill in ledger.fills(venue, book="paper"))
-        assert {(fill.venue, fill.instrument_id, fill.yes_qty) for fill in fills} == {
-            (leg.venue, leg.instrument_id, leg.quantity) for leg in decision.legs
-        }
-        assert all(not ledger.fills(venue) and not ledger.unsettled_order_ids(venue) for venue in budgets)
-        assert ledger.conn.execute("SELECT ts_ms,arm FROM decisions ORDER BY decision_id").fetchall() == [
-            (snapshot.as_of_ms, "paper_observation"), (snapshot.as_of_ms, "paper"),
-        ]
-        before = dict(engine.free_bp_by_venue)
-        assert engine.process_controller_cycle(cycle, dry_run=True) == [receipt]
-        assert engine.free_bp_by_venue == before
-    finally:
-        engine.close()
-    restarted = UniversalExecutionEngine(execution_mode=ExecutionMode.PAPER_ONLY, ledger_path=ledger_path)
-    try:
-        assert restarted.process_controller_cycle(cycle, dry_run=True) == [receipt]
-        assert restarted.execution_ledger.conn.execute("SELECT count(*) FROM fills").fetchone() == (3,)
-    finally:
-        restarted.close()
-
-    # A changed body invalidates the source version even when retrieval still proposes the scope.
-    changed = replace(signal, content_sha256=sha256_canonical(title + " changed"))
-    calls.clear()
-    no_longer_current = replace(snapshot, external_signals=(changed,))
-    assert not resolver.resolve_external_scopes(no_longer_current, cycle.discovery.external_scopes)
 
 
 # --------------------------------------------------------------------------- #
@@ -571,7 +356,7 @@ def test_stage2_full_controller_discovery_clash_opra_voi_and_atms_invalidation()
     snap_v1 = _build_stage2_universe(rule_version="v1")
 
     # Pass 1: Cold cache -> discovers cross-venue Politics clash, OPRA SPY violation, SEC TSLA novel link, Top-4 hypersimplex arb, Dinkelbach quotes & live RFQ!
-    s1 = ctrl.run_cycle(snap_v1, free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69})
+    s1 = ctrl.run_cycle(snap_v1)
     assert len(s1.discovery.cross_venue_clashes) >= 1
     fra_clash = s1.discovery.cross_venue_clashes[0]
     assert fra_clash.graded_clash_divergence > 0.0  # Continuous clash divergence preserved (no binary collapse!)
@@ -588,7 +373,7 @@ def test_stage2_full_controller_discovery_clash_opra_voi_and_atms_invalidation()
     assert len(opra_decs) == 1
     assert opra_decs[0].action_kind == DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL
     assert opra_decs[0].diagnostics["executable_hedge"] is False
-    assert opra_decs[0].research_surplus_ceiling_usd > 0.0
+    assert opra_decs[0].upper_bound_surplus_usd > 0.0
     assert opra_decs[0].legs == ()
 
     # Verify k-of-n Top-4 variable-quantity L2 sub-basket LP detected & gated on governing verification!
@@ -606,7 +391,7 @@ def test_stage2_full_controller_discovery_clash_opra_voi_and_atms_invalidation()
 
     # Positive completeness: once governing cardinality is explicitly verified (on a fresh controller so
     # `ctrl`'s Pass-1 -> Pass-2 ATMS cache reuse test below stays unperturbed!), certifies cleanly!
-    s_ver = UniversalBothSidesController().run_cycle(snap_v1, free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69}, verified_tie_rule_event_ids=frozenset({"lal-2027-top4"}))
+    s_ver = UniversalBothSidesController().run_cycle(snap_v1, verified_tie_rule_event_ids=frozenset({"lal-2027-top4"}))
     assert s_ver.subbasket_arb_hits == 1
     sub_ver = [d for d in s_ver.decisions if d.strategy_family == "variable_qty_subbasket_lp"][0]
     assert sub_ver.action_kind == DecisionActionKind.ACT_STRUCTURAL_ARB
@@ -617,21 +402,20 @@ def test_stage2_full_controller_discovery_clash_opra_voi_and_atms_invalidation()
         assert d.funded_voi_nats <= d.funded_voi_mi_nats + 1e-6
 
     # Verify SEC EDGAR external signal matched the novel Tesla/Elon finance market!
-    assert any(scope.originating_listing is not None and any(s.source_family == "sec_edgar" for s in scope.sources)
-               for scope in s1.discovery.external_scopes)
+    assert any(l.signal.source_family == "sec_edgar" and l.is_novel_listing_match for l in s1.discovery.external_signal_links)
 
     # Verify Covered-Liability RFQ plan & price-driven disagreement queries evaluated!
     assert len(s1.covered_rfq_plans) >= 1
     assert any(d.strategy_family == "covered_liability_rfq" for d in s1.decisions)
 
     # Pass 2: Identical snapshot -> exact 3-axis ATMS cache hit!
-    s2 = ctrl.run_cycle(snap_v1, free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69})
+    s2 = ctrl.run_cycle(snap_v1)
     assert s2.atms_cache_hits > s1.atms_cache_hits
     assert any(d.from_atms_cache for d in s2.decisions if d.strategy_family == "variable_qty_subbasket_lp")
 
     # Pass 3: Rulebook PDF SHA-256 amended -> surgical ATMS invalidation triggers cleanly!
     snap_v2 = _build_stage2_universe(rule_version="v2")
-    s3 = ctrl.run_cycle(snap_v2, free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69})
+    s3 = ctrl.run_cycle(snap_v2)
     assert s3.atms_cache_invalidations >= 1
     assert s3.discovery.atms_invalidated_entries >= 1
     assert all(not d.from_atms_cache for d in s3.decisions if d.strategy_family == "variable_qty_subbasket_lp")
@@ -711,7 +495,7 @@ def test_stage2_live_microstructure_and_entity_regressions() -> None:
         snapshot_id="reg_dust", captured_at_ms=1000,
         events=(UniversalEvent(venue=VenueKind.PMUS, event_id="lal-dust-top4", category="sports", title="La Liga Top 4", markets=dust_mkts, metadata={"cardinality_k": 4}),),
     )
-    res_dust = UniversalBothSidesController().run_cycle(snap_dust, free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69})
+    res_dust = UniversalBothSidesController().run_cycle(snap_dust)
     k_dec = next(d for d in res_dust.decisions if d.strategy_family == "variable_qty_subbasket_lp")
     assert k_dec.action_kind == DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL
     assert k_dec.recommended_signal_query == "fetch_full_l2_depth:pmus:lal-dust-top4"

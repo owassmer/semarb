@@ -7,10 +7,7 @@ name = "semarb"
 version = "0.1.0"
 description = "Exact semantic-world pricing, arbitrage certificates, and funded execution"
 requires-python = ">=3.11"
-dependencies = ["numpy", "highspy", "python-flint", "z3-solver", "onnxruntime>=1.20", "tokenizers>=0.20", "zstandard>=0.23"]
-
-[project.scripts]
-semarb-prepare-encoder = "semarb.latent.semantic_memory:prepare"
+dependencies = ["numpy", "highspy", "python-flint", "z3-solver"]
 
 [project.optional-dependencies]
 test = ["pytest", "hypothesis"]

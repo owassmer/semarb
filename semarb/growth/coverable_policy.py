@@ -38,7 +38,6 @@ import numpy as np
 from scipy.optimize import Bounds, LinearConstraint, linprog, milp
 
 from semarb.core.clash_duality import OrderBookLadder, PriceLevel
-from semarb.core.epistemic import as_fraction
 from semarb.dynamic.dated_filtration import VenueKind
 from semarb.growth.async_execution import exact_proper_subset_min
 from semarb.growth.capacity_combo_voi import solve_reverse_kl_robust_log_growth
@@ -111,27 +110,20 @@ class ConcreteOrderLeg:
     planned_average_price: Fraction | None = None
 
     def __post_init__(self) -> None:
-        quantity, step = as_fraction(self.quantity), as_fraction(self.min_trade_qty)
-        if quantity <= 0:
+        if self.quantity <= 0:
             raise ValueError(f"ConcreteOrderLeg {self.instrument_id!r} requires quantity > 0, got {self.quantity}")
-        if step <= 0:
-            raise ValueError(f"ConcreteOrderLeg {self.instrument_id!r} requires a positive quantity step")
-        object.__setattr__(self, "quantity", quantity)
-        object.__setattr__(self, "min_trade_qty", step)
-        object.__setattr__(self, "limit_price", as_fraction(self.limit_price))
+        if not (Fraction(0) < self.limit_price < Fraction(1)):
+            raise ValueError(f"ConcreteOrderLeg {self.instrument_id!r} limit_price must lie in (0, 1), got {self.limit_price}")
         if self.venue == VenueKind.PM_INTL_SIGNAL:
             raise PermissionError("PM_INTL_SIGNAL is strictly non-executable")
         if self.maker_bid_price is not None or self.maker_ask_price is not None:
             if self.maker_bid_price is None or self.maker_ask_price is None:
                 raise ValueError("Two-sided RFQ leg requires BOTH maker_bid_price and maker_ask_price")
-            bid, ask = as_fraction(self.maker_bid_price), as_fraction(self.maker_ask_price)
-            if bid >= ask:
+            if not (Fraction(0) < self.maker_bid_price < self.maker_ask_price < Fraction(1)):
                 raise ValueError(
                     f"Inverted two-sided RFQ quote: maker_bid_price={self.maker_bid_price} "
                     f"must be strictly below maker_ask_price={self.maker_ask_price}"
                 )
-            object.__setattr__(self, "maker_bid_price", bid)
-            object.__setattr__(self, "maker_ask_price", ask)
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,8 +133,6 @@ class PartialFillContingency:
     mode: str  # "single_leg_atomic" | "abort_and_flatten_unhedged" | "hold_covered_residual" | "confirm_last_look_only_if_covered"
     max_unhedged_loss_usd: float
     description: str
-    # Lower payout of each direction-normalized leg in each admitted joint world.
-    prefix_acquired_payouts_by_world: tuple[tuple[Fraction, ...], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,7 +323,10 @@ def _walk_bid_ladder_exact(
     qty: Fraction,
     fee_sched: VenueFeeSchedule,
 ) -> tuple[Fraction, Fraction, Fraction, Fraction, Fraction]:
-    """Walk bid depth for sold YES quantity, using the displayed prices and proportional fees."""
+    """Walk bid ladder for selling `qty` YES contracts.
+
+    Returns `(gross_proceeds, upfront_fee, net_fee, standalone_bp_locked, worst_limit_price)`.
+    """
     rem = qty
     gross = Fraction(0)
     up_fee = Fraction(0)
@@ -350,9 +343,11 @@ def _walk_bid_ladder_exact(
         net_fee += fee_sched.taker_fee_net(lvl.price, take)
         worst_px = lvl.price
         rem -= take
-    if rem > 0:
+    if rem > Fraction(1, 1_000_000):
         raise ValueError(f"Insufficient bid depth to sell {qty}; remaining={rem}")
-    return gross, up_fee, net_fee, qty - gross + up_fee, worst_px
+    # Standalone PMUS/Kalshi short collateral = qty * $1.00 - gross_proceeds + upfront_fee
+    bp_locked = qty - gross + up_fee
+    return gross, up_fee, net_fee, bp_locked, worst_px
 
 
 def _walk_ask_ladder_exact(
@@ -614,34 +609,22 @@ def solve_variable_qty_subbasket_lp(
     lp_surplus = max(0.0, best_surplus)
     raw_q_by_mkt = best_q
 
-    cash_budget = as_fraction(max_buying_power_usd)
-    available_quantities = [
-        (sum((tier.quantity for tier in market.bid_tiers
-              if 0 < tier.price < 1 and tier.quantity > 0), Fraction(0)) // market.min_trade_qty)
-        * market.min_trade_qty
-        for market in markets
-    ]
-
     def _verify_discrete_candidate(
         q_vec: Sequence[Fraction],
-    ) -> tuple[list[ConcreteOrderLeg], Fraction, Fraction, Fraction, Fraction, Fraction]:
+    ) -> tuple[list[ConcreteOrderLeg], Fraction, Fraction, Fraction, Fraction, Fraction, Fraction]:
         legs: list[ConcreteOrderLeg] = []
         tg = Fraction(0)
         tu = Fraction(0)
+        tn = Fraction(0)
         tb = Fraction(0)
         for idx_m, q_i in enumerate(q_vec):
             if q_i <= 0:
                 continue
             mkt = markets[idx_m]
-            _, _, _, _, w_px = _walk_bid_ladder_exact(mkt.bid_tiers, q_i, mkt.fee_schedule)
-            # The dispatch commits a single limit per leg. The relaxation above sees all quoted
-            # prices and proportional fees. The authorization guarantees the limit and reserves
-            # the same native fee and collateral that dispatch must fund.
-            g_i = q_i * w_px
-            u_i = mkt.fee_schedule.fee_reserve(q_i, w_px, "sell_yes", False)
-            b_i = q_i - g_i + u_i
+            g_i, u_i, n_i, b_i, w_px = _walk_bid_ladder_exact(mkt.bid_tiers, q_i, mkt.fee_schedule)
             tg += g_i
             tu += u_i
+            tn += n_i
             tb += b_i
             legs.append(
                 ConcreteOrderLeg(
@@ -650,21 +633,21 @@ def solve_variable_qty_subbasket_lp(
                     side="sell_yes",
                     quantity=q_i,
                     limit_price=w_px,
-                    planned_average_price=w_px,
+                    planned_average_price=g_i / q_i,
                     post_only=False,
                     is_combo=False,
                     upfront_fee_usd=u_i,
-                    net_fee_usd=u_i,
+                    net_fee_usd=n_i,
                     buying_power_usd=b_i,
                     min_trade_qty=mkt.min_trade_qty,
                 )
             )
         liab = _exact_topk_liability(q_vec, k_eff)
         flr = tg - tu - liab
-        return legs, tg, tu, tb, liab, flr
+        return legs, tg, tu, tn, tb, liab, flr
 
     def _cand_score(flr: Fraction, bp: Fraction) -> float:
-        if flr <= 0 or bp <= 0 or bp > cash_budget:
+        if flr <= 0 or bp <= 0 or float(bp) > float(max_buying_power_usd) + 1e-9:
             return -1e18
         if optimize_roc_dinkelbach and capital_shadow_price_lambda <= 1e-12:
             return float(flr) - lam_used * float(bp) + 1e-6 * (float(flr) / float(bp))
@@ -672,11 +655,11 @@ def solve_variable_qty_subbasket_lp(
 
     # Candidate 1: direct independent step flooring of the continuous LP solution
     quant_qs: list[Fraction] = [
-        min(_floor_to_step(raw_q_by_mkt[i], markets[i].min_trade_qty), available_quantities[i])
+        _floor_to_step(raw_q_by_mkt[i], markets[i].min_trade_qty)
         for i in range(n)
     ]
     best_eval = _verify_discrete_candidate(quant_qs)
-    best_score = _cand_score(best_eval[5], best_eval[3])
+    best_score = _cand_score(best_eval[6], best_eval[4])
 
     # Candidate 2: Uncapped Discrete Layer-Cake Lot Repair (ZERO arbitrary `k + 24` cutoff!)
     # Sweeps ALL feasible uniform discrete subsets `m = k_eff + 1 .. len(elig)` using O(n) incremental
@@ -687,7 +670,10 @@ def solve_variable_qty_subbasket_lp(
     if len(active_steps) == 1:
         step_u = next(iter(active_steps))
         step_f = float(step_u)
-        avail_depth_i = available_quantities
+        avail_depth_i = [
+            _floor_to_step(per_mkt_tiers[i][-1][1], step_u) if per_mkt_tiers[i] else Fraction(0)
+            for i in range(n)
+        ]
         elig = [i for i in range(n) if avail_depth_i[i] >= step_u]
         if len(elig) > k_eff:
             by_net = sorted(elig, key=lambda i: per_mkt_tiers[i][0][2], reverse=True)
@@ -724,33 +710,18 @@ def solve_variable_qty_subbasket_lp(
                     if max_clips < 1:
                         continue
                     top_m = order_i[:m_cnt]
-                    def uniform_candidate(clips: int) -> list[Fraction]:
+                    for clips in (max_clips, max(1, max_clips - 1), 1):
                         q_try = [Fraction(0)] * n
+                        q_c = step_u * clips
                         for i in top_m:
-                            q_try[i] = step_u * clips
-                        return q_try
-
-                    max_funded = max_clips
-                    if _verify_discrete_candidate(uniform_candidate(max_clips))[3] > cash_budget:
-                        lo, hi = 0, max_clips
-                        while hi - lo > 1:
-                            mid = (lo + hi) // 2
-                            if _verify_discrete_candidate(uniform_candidate(mid))[3] <= cash_budget:
-                                lo = mid
-                            else:
-                                hi = mid
-                        max_funded = lo
-                    if not max_funded:
-                        continue
-                    for clips in dict.fromkeys((max_funded, max(1, max_funded - 1), 1)):
-                        q_try = uniform_candidate(clips)
+                            q_try[i] = q_c
                         ev_try = _verify_discrete_candidate(q_try)
-                        sc_try = _cand_score(ev_try[5], ev_try[3])
+                        sc_try = _cand_score(ev_try[6], ev_try[4])
                         if sc_try > best_score + 1e-12:
                             best_score = sc_try
                             best_eval = ev_try
                             quant_qs = q_try
-                        if ev_try[3] <= cash_budget and ev_try[5] > 0:
+                        if float(ev_try[4]) <= B_cap + 1e-9 and ev_try[6] > 0:
                             break
 
             # Greedy non-uniform step augmentation on top of the best feasible discrete vector
@@ -766,7 +737,7 @@ def solve_variable_qty_subbasket_lp(
                             continue
                         cur_q[i] += step_u
                         ev_s = _verify_discrete_candidate(cur_q)
-                        sc_s = _cand_score(ev_s[5], ev_s[3])
+                        sc_s = _cand_score(ev_s[6], ev_s[4])
                         cur_q[i] -= step_u
                         if sc_s > best_step_score + 1e-12:
                             best_step_score = sc_s
@@ -781,12 +752,12 @@ def solve_variable_qty_subbasket_lp(
                     if not improved:
                         break
 
-    order_legs, tot_gross, tot_up_fee, tot_bp, max_liab, quant_floor = best_eval
+    order_legs, tot_gross, tot_up_fee, tot_net_fee, tot_bp, max_liab, quant_floor = best_eval
     roc = (float(quant_floor) / float(tot_bp)) if tot_bp > 0 else 0.0
 
     # Construct strict single-policy FundedPolicy using Pillar 2's exact O(n) partial-fill risk!
     policy: FundedPolicy | None = None
-    if order_legs and quant_floor > 0 and tot_bp <= cash_budget:
+    if order_legs and quant_floor > 0:
         best_case_pnl = float(tot_gross - tot_up_fee)  # if 0 of shorted legs finish top-k
         worst_case_pnl = float(quant_floor)            # if k_eff largest shorted legs all win!
         block = None if governing_terms_verified else "governing_terms_tie_clause_unverified"
@@ -3143,7 +3114,7 @@ def evaluate_lot_continuation_actions(
     )
     hold_iv = evaluate_sequence_action_interval(
         base_surplus_usd=hold_base_surplus,
-        financing=(hold_fin,),
+        financing=hold_fin,
         capital_rate=eff_rate,
     )
     hold_note = (
@@ -3185,7 +3156,7 @@ def evaluate_lot_continuation_actions(
                     pnl_exit = proceeds - free_cost_basis
                     exit_iv = evaluate_sequence_action_interval(
                         base_surplus_usd=pnl_exit,
-                        financing=(exit_fin,),
+                        financing=exit_fin,
                         capital_rate=eff_rate,
                     )
                     options.append(
@@ -3225,7 +3196,7 @@ def evaluate_lot_continuation_actions(
                 pass_base = (proceeds - free_cost_basis) if calibration_kind != CalibrationKind.UNCALIBRATED_PRIOR else -free_cost_basis
                 pass_iv = evaluate_sequence_action_interval(
                     base_surplus_usd=pass_base,
-                    financing=(pass_fin,),
+                    financing=pass_fin,
                     capital_rate=eff_rate,
                 )
                 options.append(
@@ -3259,7 +3230,7 @@ def evaluate_lot_continuation_actions(
                 pnl_bb = cash_rel - free_cost_basis
                 bb_iv = evaluate_sequence_action_interval(
                     base_surplus_usd=pnl_bb,
-                    financing=(bb_fin,),
+                    financing=bb_fin,
                     capital_rate=eff_rate,
                 )
                 options.append(
@@ -3299,7 +3270,7 @@ def evaluate_lot_continuation_actions(
                 pass_base = (cash_rel - free_cost_basis) if calibration_kind != CalibrationKind.UNCALIBRATED_PRIOR else -free_cost_basis
                 pass_iv = evaluate_sequence_action_interval(
                     base_surplus_usd=pass_base,
-                    financing=(pass_fin,),
+                    financing=pass_fin,
                     capital_rate=eff_rate,
                 )
                 options.append(
@@ -3341,7 +3312,7 @@ def evaluate_lot_continuation_actions(
         )
         rfq_iv = evaluate_sequence_action_interval(
             base_surplus_usd=floor_usd,
-            financing=(rfq_fin,),
+            financing=rfq_fin,
             capital_rate=eff_rate,
         )
         options.append(

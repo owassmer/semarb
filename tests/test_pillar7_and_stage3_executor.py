@@ -413,7 +413,7 @@ def test_exact_pmus_v2_and_rfq_payload_schemas() -> None:
         market_slug="lal-2027-05-30-top4-bar",
         side="sell_yes",
         limit_price=Fraction("0.98"),
-        quantity=Fraction("0.24"),
+        quantity=Fraction("0.249"),
         min_trade_qty=Fraction(1, 100),
         time_in_force="ioc",
         post_only=False,
@@ -422,20 +422,10 @@ def test_exact_pmus_v2_and_rfq_payload_schemas() -> None:
         "marketSlug": "lal-2027-05-30-top4-bar",
         "side": "ASK",
         "price": {"value": "0.98", "currency": "USD"},
-        "quantity": "0.24",
+        "quantity": "0.24",  # Floored cleanly to 0.01 step!
         "time_in_force": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
         "post_only": False,
     }
-    with pytest.raises(ValueError, match="multiple of listing step"):
-        build_pmus_v2_order_payload(
-            market_slug="lal-2027-05-30-top4-bar", side="sell_yes",
-            limit_price=Fraction("0.98"), quantity=Fraction("0.249"),
-        )
-    with pytest.raises(ValueError, match="not representable"):
-        build_pmus_v2_order_payload(
-            market_slug="lal-2027-05-30-top4-bar", side="sell_yes",
-            limit_price=Fraction("0.98001"), quantity=Fraction("0.24"),
-        )
 
     # Verify RFQ quote polarity: `buyPrice` = our ask to requester BUY, `sellPrice` = our bid to requester SELL!
     p_rfq = build_pmus_rfq_quote_payload(
@@ -758,13 +748,13 @@ def test_flat_account_public_demand_and_funded_quote_exploration() -> None:
     ctrl = UniversalBothSidesController()
 
     # Step 1: Flat & uncalibrated -> ZERO passive quotes!
-    s_uncal = ctrl.run_cycle(snap, free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69})
+    s_uncal = ctrl.run_cycle(snap)
     assert [d for d in s_uncal.decisions if d.action_kind is DecisionActionKind.PASSIVE_SHARED_BP_QUOTE] == []
 
     # Neither a single public price nor many prints and conditional markouts establish own quote outcomes.
     from semarb.latent.controller import PublicCoverDemandEvidence
 
-    s_raw_uncal = ctrl.run_cycle(snap, free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69}, public_rfq_trade_cover_value_by_market={"fin-openai": 0.60})
+    s_raw_uncal = ctrl.run_cycle(snap, public_rfq_trade_cover_value_by_market={"fin-openai": 0.60})
     assert [d for d in s_raw_uncal.decisions if d.action_kind is DecisionActionKind.PASSIVE_SHARED_BP_QUOTE] == []
     acq_uncal = [d for d in s_raw_uncal.decisions if d.decision_id == "shared_bp:pmus:fin-openai"]
     assert len(acq_uncal) == 1 and acq_uncal[0].calibration_kind is CalibrationKind.UNCALIBRATED_PRIOR
@@ -782,14 +772,14 @@ def test_flat_account_public_demand_and_funded_quote_exploration() -> None:
         empirical_fill_tilt_by_market={"pol-marlep": lr, "pol-davlis": lr},
         public_rfq_trade_cover_value_by_market={"fin-openai": pub_cal},
     )
-    research = ctrl.run_cycle(snap, free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69}, **inputs)
+    research = ctrl.run_cycle(snap, **inputs)
     assert all(d.action_kind is not DecisionActionKind.PASSIVE_SHARED_BP_QUOTE for d in research.decisions)
     for decision in (d for d in research.decisions if d.decision_id.startswith("shared_bp:")):
         assert decision.diagnostics["own_interaction_sample_count"] == 0
         assert decision.calibration_kind is CalibrationKind.UNCALIBRATED_PRIOR
 
     probe = QuoteExploration(Fraction(2), Fraction(1))
-    explored = ctrl.run_cycle(snap, free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69}, quote_exploration=probe, **inputs)
+    explored = ctrl.run_cycle(snap, quote_exploration=probe, **inputs)
     shared = [d for d in explored.decisions if d.action_kind is DecisionActionKind.PASSIVE_SHARED_BP_QUOTE]
     assert len(shared) == 2
     assert {d.funded_policy.diagnostics["orthogonal_event_id"] for d in shared if d.funded_policy} == {"ev-fra", "ev-ipo"}
@@ -804,7 +794,7 @@ def test_flat_account_public_demand_and_funded_quote_exploration() -> None:
         venue=VenueKind.PMUS, instrument_id="pol-marlep", net_qty=Fraction(20),
         avg_entry_price=Fraction("0.20"), lot_id="lot-marlep-filled", acquired_at_ms=10_000,
     )
-    s_lot = ctrl.run_cycle(snap, free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69}, owned_inventory=(lot_win,))
+    s_lot = ctrl.run_cycle(snap, owned_inventory=(lot_win,))
     lot_decs = [d for d in s_lot.decisions if d.action_kind is DecisionActionKind.MANAGE_INVENTORY_LOT]
     assert len(lot_decs) == 1
     assert lot_decs[0].certified_net_surplus_upfront_usd > 3.50
@@ -882,7 +872,7 @@ def test_p0_mapping_defaults_and_full_rfq_constituent_closure() -> None:
     )
     snap = UniversalSnapshot(snapshot_id="s-closure", captured_at_ms=60_000, events=(), rfqs=(rfq,))
     ctrl = UniversalBothSidesController()
-    summary = ctrl.run_cycle(snap, free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69}, owned_inventory=(lot,))
+    summary = ctrl.run_cycle(snap, owned_inventory=(lot,))
     assert len(summary.covered_rfq_plans) == 1
     assert summary.covered_rfq_plans[0].constituent_leg_ids == ("leg-A", "leg-B", "leg-C")
 
@@ -1079,7 +1069,7 @@ def test_p1_credal_lossless_disagreement_collapse_and_kalshi_per_venue_budget() 
     )
     snap = UniversalSnapshot(snapshot_id="s-k-credal", captured_at_ms=70_000, events=(ev,))
     ctrl = UniversalBothSidesController()
-    summary = ctrl.run_cycle(snap, free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69})
+    summary = ctrl.run_cycle(snap, pmus_budget_usd=155.45, kalshi_budget_usd=22.69)
 
     sub_decs = [d for d in summary.decisions if d.strategy_family == "variable_qty_subbasket_lp"]
     assert len(sub_decs) == 1
@@ -1430,14 +1420,14 @@ def test_neon_open_world_tie_clause_traded_leg_l2_and_direct_signed_demand() -> 
     snap = UniversalSnapshot(snapshot_id="s-big20", captured_at_ms=80_000, events=(ev20,))
     ctrl = UniversalBothSidesController()
     # Unverified PMUS event MUST NOT auto-certify `terms_ok=True`!
-    s_unver = ctrl.run_cycle(snap, free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69})
+    s_unver = ctrl.run_cycle(snap)
     d_unver = [d for d in s_unver.decisions if d.decision_id == "subbasket:pmus:ev-pm-big20"][0]
     assert d_unver.action_kind is DecisionActionKind.ACQUIRE_EXTERNAL_SIGNAL
     assert d_unver.diagnostics["pmus_l2_unverified"] is False  # Traded legs all had L2!
     assert d_unver.diagnostics["governing_terms_verified"] is False
 
     # Once explicitly verified in `verified_tie_rule_event_ids`, executes immediately despite tail legs 6..20 having has_l2=False!
-    s_ver = ctrl.run_cycle(snap, free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69}, verified_tie_rule_event_ids=frozenset({"ev-pm-big20"}))
+    s_ver = ctrl.run_cycle(snap, verified_tie_rule_event_ids=frozenset({"ev-pm-big20"}))
     d_ver = [d for d in s_ver.decisions if d.decision_id == "subbasket:pmus:ev-pm-big20"][0]
     assert d_ver.action_kind is DecisionActionKind.ACT_STRUCTURAL_ARB
     assert d_ver.diagnostics["pmus_l2_unverified"] is False
@@ -1457,7 +1447,6 @@ def test_neon_open_world_tie_clause_traded_leg_l2_and_direct_signed_demand() -> 
     )
     s_dir = ctrl.run_cycle(
         UniversalSnapshot(snapshot_id="s-empty-cat", captured_at_ms=90_000, events=()),
-        free_bp_by_venue={VenueKind.PMUS: 155.45, VenueKind.KALSHI: 22.69},
         public_rfq_trade_cover_value_by_market={"direct-outside-catalog-slug::SIDE_SELL": direct_ev},
     )
     q_decs = [d for d in s_dir.decisions if d.decision_id == "shared_bp:pmus:direct-outside-catalog-slug"]
@@ -1491,7 +1480,7 @@ def test_neon_safe_l2_unwind_zero_fee_double_count_and_paper_live_isolation(tmp_
 
     def _stub_live_pmus(leg: ConcreteOrderLeg, **kwargs: Any) -> tuple[dict[str, Any], ParsedV2OrderResponse]:
         submitted_legs.append(leg)
-        if leg.instrument_id == "leg-2":
+        if leg.instrument_id == "leg-1":
             return {}, ParsedV2OrderResponse("o1", OrderLifecycleState.FILLED, leg.quantity, Fraction(0), leg.limit_price, Fraction("0.10"))
         return {}, ParsedV2OrderResponse("o2", OrderLifecycleState.EXPIRED, Fraction(0), leg.quantity, None, Fraction(0))
 
@@ -1511,16 +1500,15 @@ def test_neon_safe_l2_unwind_zero_fee_double_count_and_paper_live_isolation(tmp_
         reference_law=(1.0,),
         initial_wealth_usd=178.14,
     )
-    # The minimax schedule attempts the smaller marginal exposure first. Its wide
-    # opposite book fails the unwind limit, so the confirmed lot remains funded.
+    # Wide book (bid 0.20 vs entry 0.60 -> slippage 0.40 > 0.05 cap) -> MUST NOT sweep at $0.01! Carries lot safely!
     rec_wide = eng_live.execute_subbasket_or_structural_policy(
         pol,
         dry_run=False,
-        current_books_by_instrument={(VenueKind.PMUS, "leg-2"): _full_ladder("0.20", "0.32", "50")},
+        current_books_by_instrument={"leg-1": _full_ladder("0.20", "0.62", "50")},
         max_unwind_slippage_usd_per_contract=0.05,
     )
     assert rec_wide.status == "aborted_partial_fill"
-    assert [leg.instrument_id for leg in submitted_legs] == ["leg-2", "leg-1"]
+    assert len(submitted_legs) == 2  # No blind $0.01 unwind order sent!
     assert len(eng_live.owned_inventory) == 1 and eng_live.owned_inventory[0].net_qty == Fraction(10)
     # Exact fee accounting: ONLY entry fee $0.10 counted ONCE (NOT $0.20!)
     assert eng_live.scoreboard.incomplete_partial_fill_loss_usd == pytest.approx(0.10, abs=1e-6)

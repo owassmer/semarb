@@ -292,7 +292,8 @@ def test_passive_maker_lifecycle_auto_cancel_cascade_and_controller_multiwave_tr
     ctrl = UniversalBothSidesController()
     summary = ctrl.run_cycle(
         snap,
-        free_bp_by_venue={VenueKind.PMUS: 100.0, VenueKind.KALSHI: 0.0},
+        pmus_budget_usd=100.0,
+        kalshi_budget_usd=0.0,
         public_rfq_trade_cover_value_by_market={"pm_parent_A::SIDE_BUY": ev_mw},
     )
     passive_decs = [d for d in summary.decisions if d.decision_id == "shared_bp:pmus:pm_parent_A"]

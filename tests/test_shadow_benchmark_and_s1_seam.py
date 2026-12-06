@@ -11,7 +11,7 @@ from typing import Any, Mapping, Sequence
 
 import pytest
 
-from semarb.core.clash_duality import OrderBookLadder, PriceLevel, solve_clash, verify_certificate
+from semarb.core.clash_duality import OrderBookLadder, PriceLevel
 from semarb.dynamic.dated_filtration import VenueKind
 from semarb.growth import (
     AnytimeFillTiltLearner,
@@ -37,30 +37,6 @@ def _ladder(bid: str, ask: str, qty: str = "100") -> OrderBookLadder:
         asks=(PriceLevel(Fraction(ask), Fraction(qty)),),
         bids=(PriceLevel(Fraction(bid), Fraction(qty)),),
     )
-
-
-def test_clash_projection_retains_shared_fractional_worlds_and_executable_books():
-    from dataclasses import replace
-
-    values = (Fraction(1, 4), Fraction(3, 4))
-    low = SeamContract("buy", VenueKind.PMUS, values)
-    high = SeamContract("sell", VenueKind.KALSHI, values)
-    signal = SeamContract("source", VenueKind.PM_INTL_SIGNAL, values)
-    packet = S1BeliefPacket(
-        "shared-reading", (WorldAtom("first"), WorldAtom("revised")), (low, high, signal), (0.5, 0.5),
-        ambiguity=CredalAmbiguitySpec(explicit_laws=((1, 0), (0, 1)), is_non_convex_family=True),
-    )
-    books = {low.key: _ladder(".35", ".40", "5"), high.key: _ladder(".50", ".55", "5"),
-             signal.key: _ladder(".9", ".91", "5")}
-    market = packet.clash_market(books)
-    assert len(market.instruments) == 2
-    certificate = solve_clash(market)
-    verify_certificate(market, certificate)
-    assert certificate.surplus == Fraction(1, 2)
-
-    # The revised reading permits a higher seller obligation in a shared world.
-    widened = replace(packet, contracts=(low, replace(high, payoff_hi_by_world=(Fraction(1, 2), values[1]))))
-    assert solve_clash(widened.clash_market(books)).surplus == 0
 
 
 def _book(
