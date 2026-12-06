@@ -90,9 +90,18 @@ together determine the world.
 | The tape | For a world held as a tape with one log per mechanism, each log is single-writer, the logs are jointly injective, and every reading one mechanism alone moves is a function of its log. | `tape_cut_is_best`, `schema_cut_is_best` |
 
 The module also declares the schema (primitive types, relations, defined types, derived role names,
-occurrences) and one separation theorem for each alternative the specification turned down; section 12
-of the specification lists them. The attribution \(\mathrm{mech}\) is given to these theorems by the
-world: each occurrence exercises one term or moves one quantity.
+amount expressions, occurrences, statements), its invariants, and one separation theorem for each
+alternative the specification turned down; section 12 of the specification lists them. The
+attribution \(\mathrm{mech}\) is given to these theorems by the world: each occurrence exercises one
+term or moves one quantity.
+
+**Bindings.** [`OntologyBindings.lean`](../lean/SemArb/OntologyBindings.lean) names the form of rule a
+pillar's theorem assumes as a property of the world's own rule, and restates the theorem on it:
+`LinearAdmission` for `unified_nonAtomic_collateral_strong_duality`, `SettlementFamilyMaintenance` for
+`mutually_exclusive_margin_exact`, `PrefillAdmission` for `tranche_chunked_recycling_breakthrough`,
+`OriginatingEventRule` for `capacityMap_unique_fixed_point_and_upper_bound`, and `Constraint.holdsFor`
+for `s1_derivation_stratum_and_trace_sound`. The theorem then speaks for a pool exactly when the
+keeper's rule is shown to have that form.
 
 ## Exact LP certificates
 

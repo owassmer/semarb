@@ -2,6 +2,7 @@ import Mathlib.Data.Finset.Basic
 import Mathlib.Data.Fintype.BigOperators
 import Mathlib.Data.Real.Basic
 import Mathlib.Tactic
+import SemArb.Ontology
 import SemArb.CoverableSubBasketPolicy
 import SemArb.SequenceFinancing
 import SemArb.CombinatorialDealership
@@ -49,14 +50,9 @@ namespace SemArb
 -- PART 1: `s1-lab` PublishedDerivation Stratum & ReadTrace Certification Guard
 -- ============================================================================
 
-/-- Exact 5-stratum provenance lattice mirroring `s1-lab/formal/lean/S1/WorkspaceProvenance.lean`. -/
-inductive S1ProvenanceStratum : Type
-  | recordObs
-  | corpusDecl
-  | defEq
-  | normConseq
-  | queryHyp
-  deriving DecidableEq, Repr
+/-- The five strata of `s1-lab/formal/lean/S1/WorkspaceProvenance.lean`. They are declared once,
+    in `Ontology.Stratum`, and this is the seam's name for them. -/
+abbrev S1ProvenanceStratum : Type := Ontology.Stratum
 
 /-- Public publishability predicate: forbids `queryHyp` leakage (Goguen–Meseguer non-interference). -/
 def S1ProvenanceStratum.isPublicPublishable : S1ProvenanceStratum → Prop

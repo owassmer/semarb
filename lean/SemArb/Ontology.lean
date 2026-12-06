@@ -1,4 +1,5 @@
 import Mathlib.Data.Real.Basic
+import Mathlib.Data.Rat.Floor
 import Mathlib.Data.Fintype.Basic
 import Mathlib.Tactic
 
@@ -29,6 +30,10 @@ selected one and that each alternative the specification turned down fails.
    the finest reading its kind alone moves.
 4. **The decisions**: for each alternative the specification turned down, the query it answers
    wrongly or the state it carries that is zero worlds.
+5. **Values, occurrences, statements**: amount expressions with their evaluator and rounding,
+   the payload of each occurrence, and the two kinds of statement the desk holds.
+6. **Invariants**: conservation, one term per posting (`balance_eq_predicted_of_tiesOut`),
+   funding at every prefix (`funded_prefix`), and upward flow among strata.
 
 What these theorems take as given is the attribution itself: which party makes each kind of
 occurrence happen. That is established by sources (rulebooks, clearing rules, filings), and the
@@ -189,6 +194,82 @@ end Selection
 
 /-! ## 2. The schema -/
 
+/-- How an amount is rounded to a multiple of a quantum. -/
+inductive Rounding where
+  /-- To the multiple at or below. -/
+  | down
+  /-- To the multiple at or above. -/
+  | up
+  /-- To the nearest multiple, a half going up. -/
+  | halfUp
+  deriving DecidableEq, Repr
+
+/-- Round `x` to a multiple of `quantum`. A zero quantum leaves `x` as it is. -/
+def Rounding.apply (mode : Rounding) (quantum x : ℚ) : ℚ :=
+  if quantum = 0 then x
+  else
+    match mode with
+    | .down => quantum * ((⌊x / quantum⌋ : ℤ) : ℚ)
+    | .up => quantum * ((⌈x / quantum⌉ : ℤ) : ℚ)
+    | .halfUp => quantum * ((⌊x / quantum + 1 / 2⌋ : ℤ) : ℚ)
+
+/-- Rounding up charges at least the amount. -/
+theorem Rounding.up_covers (quantum x : ℚ) (hq : 0 < quantum) :
+    x ≤ Rounding.up.apply quantum x := by
+  have hne : quantum ≠ 0 := ne_of_gt hq
+  unfold Rounding.apply
+  rw [if_neg hne]
+  show x ≤ quantum * ((⌈x / quantum⌉ : ℤ) : ℚ)
+  have h := (div_le_iff₀ hq).mp (Int.le_ceil (x / quantum))
+  calc x ≤ ((⌈x / quantum⌉ : ℤ) : ℚ) * quantum := h
+    _ = quantum * ((⌈x / quantum⌉ : ℤ) : ℚ) := mul_comm _ _
+
+/-- Rounding down pays at most the amount. -/
+theorem Rounding.down_within (quantum x : ℚ) (hq : 0 < quantum) :
+    Rounding.down.apply quantum x ≤ x := by
+  have hne : quantum ≠ 0 := ne_of_gt hq
+  unfold Rounding.apply
+  rw [if_neg hne]
+  show quantum * ((⌊x / quantum⌋ : ℤ) : ℚ) ≤ x
+  have h := (le_div_iff₀ hq).mp (Int.floor_le (x / quantum))
+  calc quantum * ((⌊x / quantum⌋ : ℤ) : ℚ) = ((⌊x / quantum⌋ : ℤ) : ℚ) * quantum := mul_comm _ _
+    _ ≤ x := h
+
+/-- An amount expression: what a term owes, as a function of named inputs. -/
+inductive Expr where
+  | const (value : ℚ)
+  | input (name : String)
+  | add (a b : Expr)
+  | mul (a b : Expr)
+  | neg (a : Expr)
+  /-- Division, with division by zero giving zero. -/
+  | div (a b : Expr)
+  | least (a b : Expr)
+  | greatest (a b : Expr)
+  /-- `whenLe` if `a` is at most `b`, and `otherwise` if it is greater. -/
+  | ifLe (a b whenLe otherwise : Expr)
+  | round (mode : Rounding) (quantum : ℚ) (a : Expr)
+  deriving Repr
+
+/-- The amount an expression takes on given inputs. -/
+def Expr.eval (env : String → ℚ) : Expr → ℚ
+  | .const value => value
+  | .input name => env name
+  | .add a b => a.eval env + b.eval env
+  | .mul a b => a.eval env * b.eval env
+  | .neg a => -a.eval env
+  | .div a b => a.eval env / b.eval env
+  | .least a b => min (a.eval env) (b.eval env)
+  | .greatest a b => max (a.eval env) (b.eval env)
+  | .ifLe a b whenLe otherwise =>
+    if a.eval env ≤ b.eval env then whenLe.eval env else otherwise.eval env
+  | .round mode quantum a => mode.apply quantum (a.eval env)
+
+/-- An instant: a tick count on a named clock. -/
+structure Instant (Clock : Type) where
+  clock : Clock
+  tick : ℤ
+
 /-- The four pairs of legal relation a term can create (Hohfeld). -/
 inductive LegalRelation where
   /-- Right and duty: a payment, a rule of conduct. -/
@@ -267,12 +348,25 @@ structure Schema where
   Quantity : Type
   /-- What a balance is an amount of. -/
   Asset : Type
+  /-- A named clock: a venue's, a ledger's, the desk's monotonic clock, the desk's wall clock. -/
+  Clock : Type
   /-- The party is a mechanism: a procedure whose behavior a source fixes. -/
   isMechanism : Party → Prop
+  /-- The source that fixes a mechanism's behavior. -/
+  governedBy : Party → Option Source
   versionOf : Version → Source
   issuer : Source → Party
+  /-- The SHA-256 of a version's bytes. -/
+  digest : Version → String
+  publishedAt : Version → Instant Clock
+  effectiveFrom : Version → Option (Instant Clock)
+  effectiveUntil : Version → Option (Instant Clock)
   passageOf : Passage → Version
+  spanStart : Passage → ℕ
+  spanEnd : Passage → ℕ
   constitutedBy : Agreement → Version
+  begins : Agreement → Option (Instant Clock)
+  ends : Agreement → Option (Instant Clock)
   /-- The party that fills a role of an agreement. -/
   fills : Agreement → Role → Option Party
   termOf : Term → Agreement
@@ -298,6 +392,11 @@ structure Schema where
   maintenance : Term → Prop
   /-- The term is a duty to move an asset between two accounts. -/
   movesAsset : Term → Prop
+  /-- What a duty owes or requires, as an expression of named inputs, where the terms state it
+  exactly. -/
+  amount : Term → Option Expr
+  /-- When a permission or a power applies: the expression is at most zero. -/
+  condition : Term → Option Expr
 
 namespace Schema
 
@@ -356,11 +455,21 @@ def oneParty : Schema where
   Term := Unit
   Quantity := Unit
   Asset := Unit
+  Clock := Unit
   isMechanism := fun _ => False
+  governedBy := fun _ => none
   versionOf := fun _ => ()
   issuer := fun _ => ()
+  digest := fun _ => ""
+  publishedAt := fun _ => ⟨(), 0⟩
+  effectiveFrom := fun _ => none
+  effectiveUntil := fun _ => none
   passageOf := fun _ => ()
+  spanStart := fun _ => 0
+  spanEnd := fun _ => 0
   constitutedBy := fun _ => ()
+  begins := fun _ => none
+  ends := fun _ => none
   fills := fun _ _ => some ()
   termOf := fun _ => ()
   statedAt := fun _ => ()
@@ -375,6 +484,8 @@ def oneParty : Schema where
   admission := fun _ => True
   maintenance := fun _ => True
   movesAsset := fun _ => True
+  amount := fun _ => none
+  condition := fun _ => none
 
 /-- **Roles are relations.** The schema holds a world in which one party issues a venue's
 rulebook and owes its instruments, as one legal person does where it is both the contract market
@@ -690,6 +801,345 @@ theorem law_is_not_a_function_of_the_admitted_worlds :
   norm_num at h2
 
 end Decisions
+
+/-! ## 5. Values, occurrences, statements -/
+
+/-- What a statement that restricts the admitted worlds rests on. The five strata, with the
+names their non-interference theorems are proved under. -/
+inductive Stratum where
+  /-- A record of a fact. -/
+  | recordObs
+  /-- A declaration of a rule. -/
+  | corpusDecl
+  /-- A definitional equality. -/
+  | defEq
+  /-- A normative consequence. -/
+  | normConseq
+  /-- A hypothesis a query assumed. -/
+  | queryHyp
+  deriving DecidableEq, Repr
+
+/-- The height of a stratum. The two primary strata share the lowest. -/
+def Stratum.rank : Stratum → ℕ
+  | .recordObs => 0
+  | .corpusDecl => 0
+  | .defEq => 1
+  | .normConseq => 2
+  | .queryHyp => 3
+
+/-- A statement of stratum `a` may be a premise of a statement of stratum `b`. -/
+def Stratum.flowsTo (a b : Stratum) : Prop := a = b ∨ a.rank < b.rank
+
+instance (a b : Stratum) : Decidable (a.flowsTo b) := by
+  unfold Stratum.flowsTo
+  infer_instance
+
+theorem Stratum.flowsTo_refl (a : Stratum) : a.flowsTo a := Or.inl rfl
+
+theorem Stratum.flowsTo_trans {a b c : Stratum} (h1 : a.flowsTo b) (h2 : b.flowsTo c) :
+    a.flowsTo c := by
+  rcases h1 with h1 | h1
+  · rw [h1]
+    exact h2
+  · rcases h2 with h2 | h2
+    · rw [← h2]
+      exact Or.inr h1
+    · exact Or.inr (lt_trans h1 h2)
+
+/-- **Upward flow.** A higher stratum is a premise of zero lower ones, and the two primary
+strata are premises of each other in zero cases. -/
+theorem Stratum.no_flow_down :
+    ¬ Stratum.queryHyp.flowsTo .normConseq ∧ ¬ Stratum.normConseq.flowsTo .defEq ∧
+    ¬ Stratum.defEq.flowsTo .recordObs ∧ ¬ Stratum.defEq.flowsTo .corpusDecl ∧
+    ¬ Stratum.recordObs.flowsTo .corpusDecl ∧ ¬ Stratum.corpusDecl.flowsTo .recordObs := by
+  decide
+
+/-- Whether stating a thing makes it so. -/
+inductive Force where
+  /-- The statement of a party exercising a power, or of a keeper about what it keeps. -/
+  | constitutive
+  /-- A description of what was made elsewhere. -/
+  | reportive
+  deriving DecidableEq, Repr
+
+/-- The value a report or a determination states. -/
+inductive Reading where
+  | number (value : ℚ)
+  | label (value : String)
+  deriving DecidableEq, Repr
+
+/-- The lifecycle states of an order, by their FIX `OrdStatus` names. -/
+inductive OrderState where
+  | pendingNew
+  | new
+  | partiallyFilled
+  | filled
+  | replaced
+  | canceled
+  | rejected
+  | expired
+  deriving DecidableEq, Repr
+
+/-- The lifecycle states of a transfer. -/
+inductive TransferState where
+  | initiated
+  | inTransit
+  | settled
+  | returned
+  deriving DecidableEq, Repr
+
+/-- What an act of the desk does. -/
+inductive ActionKind where
+  | place
+  | amend
+  | cancel
+  | quote
+  | accept
+  | transfer
+  | exercise
+  | read
+  | inquire
+  | acquire
+  | compute
+  | train
+  deriving DecidableEq, Repr
+
+/-- A publisher states a value of a quantity. -/
+structure Report (S : Schema) where
+  id : String
+  quantity : S.Quantity
+  publisher : S.Party
+  value : Reading
+  instant : Instant S.Clock
+  /-- The earlier report this one revises. -/
+  revises : Option String
+
+/-- A party exercises a power. -/
+structure Determination (S : Schema) where
+  id : String
+  /-- The power exercised. -/
+  exercises : S.Term
+  /-- The quantity whose paying value it fixes. -/
+  fixes : Option S.Quantity
+  value : Option Reading
+  instant : Instant S.Clock
+
+/-- A match under a protocol. -/
+structure Trade (S : Schema) where
+  id : String
+  listing : S.Agreement
+  price : ℚ
+  quantity : ℚ
+  instant : Instant S.Clock
+
+/-- The allocation of a trade to one order. -/
+structure Fill (S : Schema) where
+  trade : String
+  /-- The key of the action that placed the order. -/
+  order : String
+  /-- Signed: positive buys. -/
+  quantity : ℚ
+
+/-- A keeper changes a balance or an encumbrance. -/
+structure Posting (S : Schema) where
+  id : String
+  account : S.Agreement
+  asset : S.Asset
+  amount : ℚ
+  /-- The posting changes the encumbrance on the balance, and the balance stays. -/
+  encumbers : Bool
+  /-- The term the posting performs. -/
+  performs : S.Term
+  /-- The occurrence that caused it. -/
+  cause : String
+  instant : Instant S.Clock
+
+/-- An order or a transfer changes lifecycle state. -/
+structure Transition (S : Schema) where
+  /-- The key of the action that created the order or transfer. -/
+  subject : String
+  order : Option OrderState
+  transfer : Option TransferState
+  instant : Instant S.Clock
+
+/-- Visible interest on a listing changes: the quantity now standing at a price. -/
+structure InterestChange (S : Schema) where
+  listing : S.Agreement
+  /-- The protocol's rule passage. -/
+  protocol : S.Passage
+  price : ℚ
+  /-- Signed: positive bids, negative offers. Zero when the interest has left. -/
+  quantity : ℚ
+  instant : Instant S.Clock
+
+/-- One act of the desk. -/
+structure Action (S : Schema) where
+  /-- The key under which the action takes effect once. -/
+  key : String
+  kind : ActionKind
+  /-- The permission or power the desk exercises. -/
+  exercises : S.Term
+  /-- The listing or rail the action addresses. -/
+  addresses : Option S.Agreement
+  /-- Signed: positive to buy or to receive. -/
+  quantity : Option ℚ
+  limit : Option ℚ
+  /-- The key of the earlier action this one amends, cancels, or accepts. -/
+  target : Option String
+  instant : Instant S.Clock
+
+/-- Bytes received from one origin over one channel. -/
+structure Record (S : Schema) where
+  /-- The SHA-256 of the bytes. -/
+  digest : String
+  origin : S.Party
+  channel : String
+  sourceInstant : Option (Instant S.Clock)
+  receivedMonotonic : Instant S.Clock
+  receivedWall : Instant S.Clock
+  available : Instant S.Clock
+
+/-- What a statement or a certificate covers. -/
+structure Scope (S : Schema) where
+  instruments : List S.Agreement
+  quantities : List S.Quantity
+  versions : List S.Version
+
+/-- What a statement rests on. -/
+structure Evidence (S : Schema) where
+  passages : List S.Passage
+  /-- Digests of records. -/
+  records : List String
+  /-- The read trace: each accessor with the digest of its reply, empty lookups included. -/
+  trace : List (String × String)
+
+/-- A bound on the joint image of a list of instruments' claims: a union of polyhedra, each a
+list of half-spaces `coefficients · y ≤ bound`. -/
+structure JointBound (S : Schema) where
+  instruments : List S.Agreement
+  pieces : List (List (List ℚ × ℚ))
+
+/-- The inner product of a coefficient list and a completion. -/
+def dot (a y : List ℚ) : ℚ := (List.zipWith (· * ·) a y).sum
+
+/-- A joint completion lies within the bound. -/
+def JointBound.contains {S : Schema} (bound : JointBound S) (y : List ℚ) : Prop :=
+  ∃ piece ∈ bound.pieces, ∀ half ∈ piece, dot half.1 y ≤ half.2
+
+/-- What a statement says, in the schema's terms. -/
+inductive Proposition (S : Schema) where
+  /-- The named relation takes this value at this subject. -/
+  | holds (relation : String) (subject : String) (value : Reading)
+  /-- The joint image of these instruments' claims lies in this bound. -/
+  | jointImage (bound : JointBound S)
+
+/-- A statement that restricts the admitted worlds. -/
+structure Constraint (S : Schema) where
+  proposition : Proposition S
+  stratum : Stratum
+  /-- On the two primary strata. -/
+  force : Option Force
+  evidence : Evidence S
+  validFrom : Option (Instant S.Clock)
+  validUntil : Option (Instant S.Clock)
+  knownAt : Instant S.Clock
+  scope : Scope S
+
+/-- A statement that weights the admitted worlds: a belief with its calibration evidence. -/
+structure Law (S : Schema) where
+  proposition : Proposition S
+  /-- Digests of the records it was fitted on. -/
+  fittedOn : List String
+  /-- Out-of-sample coverage. -/
+  coverage : ℚ
+  /-- Out-of-sample score. -/
+  score : ℚ
+  knownAt : Instant S.Clock
+  scope : Scope S
+
+/-! ## 6. Invariants -/
+
+section Invariants
+
+variable {S : Schema}
+
+/-- The balance of an account in an asset: the sum of the postings to that balance. -/
+def balance [DecidableEq S.Agreement] [DecidableEq S.Asset]
+    (account : S.Agreement) (asset : S.Asset) : List (Posting S) → ℚ
+  | [] => 0
+  | p :: rest =>
+    (if p.account = account ∧ p.asset = asset ∧ p.encumbers = false then p.amount else 0) +
+      balance account asset rest
+
+/-- **Conservation.** A posting to a balance changes it by the posting's amount. -/
+theorem balance_cons_hit [DecidableEq S.Agreement] [DecidableEq S.Asset]
+    (account : S.Agreement) (asset : S.Asset) (p : Posting S) (log : List (Posting S))
+    (h : p.account = account ∧ p.asset = asset ∧ p.encumbers = false) :
+    balance account asset (p :: log) = p.amount + balance account asset log := by
+  show (if p.account = account ∧ p.asset = asset ∧ p.encumbers = false then p.amount else 0) +
+      balance account asset log = p.amount + balance account asset log
+  rw [if_pos h]
+
+/-- **Conservation.** A posting elsewhere leaves the balance as it was. -/
+theorem balance_cons_other [DecidableEq S.Agreement] [DecidableEq S.Asset]
+    (account : S.Agreement) (asset : S.Asset) (p : Posting S) (log : List (Posting S))
+    (h : ¬ (p.account = account ∧ p.asset = asset ∧ p.encumbers = false)) :
+    balance account asset (p :: log) = balance account asset log := by
+  show (if p.account = account ∧ p.asset = asset ∧ p.encumbers = false then p.amount else 0) +
+      balance account asset log = balance account asset log
+  rw [if_neg h, zero_add]
+
+/-- Every posting's amount is the amount its term owes on its cause. -/
+def TiesOut (owed : S.Term → String → ℚ) (log : List (Posting S)) : Prop :=
+  ∀ p ∈ log, p.amount = owed p.performs p.cause
+
+/-- The balance the desk computes from terms alone. -/
+def predictedBalance [DecidableEq S.Agreement] [DecidableEq S.Asset]
+    (owed : S.Term → String → ℚ) (account : S.Agreement) (asset : S.Asset) :
+    List (Posting S) → ℚ
+  | [] => 0
+  | p :: rest =>
+    (if p.account = account ∧ p.asset = asset ∧ p.encumbers = false
+      then owed p.performs p.cause else 0) + predictedBalance owed account asset rest
+
+/-- **One term per posting.** When every posting is the amount its term owes, the balance the
+keeper holds is the balance the desk computes from terms. -/
+theorem balance_eq_predicted_of_tiesOut [DecidableEq S.Agreement] [DecidableEq S.Asset]
+    (owed : S.Term → String → ℚ) (account : S.Agreement) (asset : S.Asset)
+    (log : List (Posting S)) (h : TiesOut owed log) :
+    balance account asset log = predictedBalance owed account asset log := by
+  induction log with
+  | nil => rfl
+  | cons p rest ih =>
+    have hp : p.amount = owed p.performs p.cause := h p (List.mem_cons_self p rest)
+    have hrest : TiesOut owed rest := fun q hq => h q (List.mem_cons_of_mem p hq)
+    show (if p.account = account ∧ p.asset = asset ∧ p.encumbers = false then p.amount else 0) +
+        balance account asset rest =
+      (if p.account = account ∧ p.asset = asset ∧ p.encumbers = false
+        then owed p.performs p.cause else 0) + predictedBalance owed account asset rest
+    rw [hp, ih hrest]
+
+/-- A plan is funded from a state when its pool admits each action at its prefix. -/
+def Funded {State Act : Type*} (admits : State → Act → Prop) (after : State → Act → State) :
+    State → List Act → Prop
+  | _, [] => True
+  | s, a :: rest => admits s a ∧ Funded admits after (after s a) rest
+
+/-- **Funding at every prefix.** Every prefix of a funded plan is funded. -/
+theorem funded_prefix {State Act : Type*} (admits : State → Act → Prop)
+    (after : State → Act → State) (s : State) (xs ys : List Act)
+    (h : Funded admits after s (xs ++ ys)) : Funded admits after s xs := by
+  induction xs generalizing s with
+  | nil => exact True.intro
+  | cons a rest ih =>
+    rw [List.cons_append] at h
+    obtain ⟨ha, hrest⟩ := h
+    exact ⟨ha, ih (after s a) hrest⟩
+
+/-- **As-of.** A decision at a tick reads a record that was available by then. -/
+def Record.availableBy (r : Record S) (now : ℤ) : Prop := r.available.tick ≤ now
+
+end Invariants
 
 end Ontology
 end SemArb

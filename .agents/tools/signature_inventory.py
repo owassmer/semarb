@@ -1,54 +1,18 @@
-"""List the types a tree declares: the sorts of the Lean development and the record types of the Python.
+"""List the record types a Python tree declares.
 
-Usage: signature_inventory.py lean DIR        every structure, inductive and class in DIR/*.lean, with
-                                              its parameters and the names of its fields or constructors
-       signature_inventory.py python DIR      every class under DIR that is a dataclass, an Enum or a
+Usage: signature_inventory.py DIR             every class under DIR that is a dataclass, an Enum or a
                                               Protocol, with its field or member names
-       signature_inventory.py python DIR --names
-                                              the same, names and field counts only, one line a module
+       signature_inventory.py DIR --names     the same, names and field counts only, one line a module
 
-Read-only. A Lean declaration is read up to its first blank line; a field is a line of the form
-`name : type` (or `| name` for a constructor) inside it.
+Read-only, from Python's own parser. The types the Lean declares are printed by Lean itself:
+lean/tools/export_schema.py writes them to tests/fixtures/ontology_schema.json.
 """
 
 from __future__ import annotations
 
 import ast
-import re
 import sys
 from pathlib import Path
-
-LEAN_HEAD = re.compile(r"^(?:noncomputable\s+)?(structure|inductive|class)\s+(\S+)(.*)$")
-LEAN_FIELD = re.compile(r"^\s+(?:\|\s*)?([A-Za-z_][\w']*)\b\s*(?::|$|\(|\{)")
-
-
-def lean(directory: Path) -> None:
-    total = 0
-    for path in sorted(directory.glob("*.lean")):
-        lines = path.read_text(encoding="utf-8").splitlines()
-        found = []
-        i = 0
-        while i < len(lines):
-            head = LEAN_HEAD.match(lines[i])
-            if head:
-                kind, name, rest = head.groups()
-                fields = []
-                j = i + 1
-                while j < len(lines) and lines[j].strip() and not LEAN_HEAD.match(lines[j]):
-                    field = LEAN_FIELD.match(lines[j])
-                    if field and field.group(1) not in ("where", "deriving", "extends"):
-                        fields.append(field.group(1))
-                    j += 1
-                params = rest.split(" where")[0].split(":=")[0].strip()
-                found.append(f"  {kind} {name} {params[:90]}\n      {', '.join(fields) or '-'}")
-                i = j
-            else:
-                i += 1
-        if found:
-            total += len(found)
-            print(f"{path.name}: {len(found)}")
-            print("\n".join(found))
-    print(f"\n{total} declarations")
 
 
 def python(directory: Path, names_only: bool) -> None:
@@ -88,11 +52,8 @@ def python(directory: Path, names_only: bool) -> None:
 
 
 def main() -> None:
-    mode, directory = sys.argv[1], Path(sys.argv[2])
-    if mode == "lean":
-        lean(directory)
-    else:
-        python(directory, "--names" in sys.argv)
+    arguments = [a for a in sys.argv[1:] if a not in ("python", "--names")]
+    python(Path(arguments[0]), "--names" in sys.argv)
 
 
 if __name__ == "__main__":

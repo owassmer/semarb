@@ -148,7 +148,7 @@ A value is identified by its content. It has zero lifecycle of its own: when an 
 |---|---|---|
 | **Claim** | The cash meaning of a set of terms: for each world, the set of flow schedules the terms admit between obligor and holder, per unit, $\mathcal C : \Omega \rightrightarrows \mathrm{Flows}$. Two instruments carry one claim when their correspondences agree on every admissible world under every continuation. | `ContractSpec`, `PayoutInterval`, `theorem_10_5_clash_superhedging_duality`, `pricingDistinguishesSameTag`. |
 | **Flow schedule** | A finite map from (instant, asset) to a signed rational amount. | Dated funding in `dated_calendar_funded_npv_sound`, collateral lock and release in `CollateralFillLevel`. |
-| **Amount expression** | An expression over dimensioned quantities: arithmetic, comparison, piecewise cases, aggregation over a stated scope, and rounding with a quantum, a mode, and an accumulation scope. It writes a fee, a carry rate, a requirement, and the flows of a claim where the terms are exact. | Every payment term of section 7. |
+| **Amount expression** | An expression over named inputs: constants, sums, products, quotients, the least and the greatest of two, a case on a comparison, and rounding to a multiple of a quantum, down, up, or to the nearest (`Expr`, `Expr.eval`). It writes a fee, a carry rate, a requirement, and the flows of a claim where the terms are exact. Rounding up charges at least the amount, and rounding down pays at most it (`Rounding.up_covers`, `Rounding.down_within`). Open: aggregation over a stated scope, which the first term that accumulates across the fills of an order brings, and dimensions on the inputs. | Every payment term of section 7. |
 | **Policy** | A plan of actions contingent on what happens next. | The sequence form of `sequence_form_strong_duality`. |
 | **Scope** | The instruments, quantities, source versions, and listing versions a statement or certificate covers. The state originates scopes, and a bound speaks for its scope. | `joint_scope_evidence_as_of`, $L_S \le V^*_{t,S} \le U_S$. |
 | **Certificate** | A proof object the exact core checks for a scope: a lower bound with its portfolio and fills, an upper bound with its measure, a bracket, or a counterexample world. | `primal_dual_bracket_sound`, the certificates of [`mathematics.md`](mathematics.md). |
@@ -238,12 +238,12 @@ The questions form a language, open in the same way the schema's fillings are. R
 
 Every world satisfies these, and each is a standing test on recorded data.
 
-1. **Conservation.** A balance is its opening value plus its postings. A transfer debits one account, sits in transit under its key, and credits the other on settlement (`treasury_initiate_conservation`, `treasury_settle_conservation`).
-2. **One term per posting.** Each posting's amount is the evaluation of one term on its causing occurrence. The tie-out is this invariant applied to an account.
-3. **Funding at every prefix.** Every action of a policy passes its pool's admission rule at its prefix, and the maintenance rule holds after it, in every admissible continuation (`prefix_cash_feasibility_under_partial_release`).
+1. **Conservation.** A balance is its opening value plus its postings: a posting changes one balance by its amount and leaves every other as it was (`balance_cons_hit`, `balance_cons_other`). A transfer debits one account, sits in transit under its key, and credits the other on settlement (`treasury_initiate_conservation`, `treasury_settle_conservation`).
+2. **One term per posting.** Each posting's amount is the evaluation of one term on its causing occurrence. When that holds of a log, the balance the keeper holds is the balance the desk computes from terms (`balance_eq_predicted_of_tiesOut`). The tie-out is this invariant applied to an account.
+3. **Funding at every prefix.** Every action of a policy passes its pool's admission rule at its prefix, and the maintenance rule holds after it, in every admissible continuation. Every prefix of a funded plan is funded (`funded_prefix`, `prefix_cash_feasibility_under_partial_release`).
 4. **Fungibility.** Opposite holdings offset within one instrument. Relief across instruments is a rule of the pool.
-5. **Version binding.** A statement or certificate holds for the source versions and listing versions in its read trace, empty lookups included (`s1_derivation_stratum_and_trace_sound`, `emptyGovernanceReadDetectsNewRule`).
-6. **Upward flow.** A statement of a higher stratum leaves every lower stratum as it was (`corpusToRecordBreaksNoReversal` is the counterexample for the reverse direction).
+5. **Version binding.** A statement or certificate holds for the source versions and listing versions in its read trace, empty lookups included (`constraint_version_binding`, `s1_derivation_stratum_and_trace_sound`, `emptyGovernanceReadDetectsNewRule`).
+6. **Upward flow.** A statement of a higher stratum leaves every lower stratum as it was (`Stratum.no_flow_down`; `corpusToRecordBreaksNoReversal` is the counterexample for the reverse direction).
 7. **As-of.** A decision at an instant reads records available at or before it (`joint_scope_evidence_as_of`).
 8. **Replay.** Folding the tape reproduces the world, so advancing the state by an occurrence agrees with rebuilding it from the extended tape. This is equivariance on recorded data.
 
@@ -257,23 +257,23 @@ The register is the evidence relation as data: one row per hypothesis of each ex
 | `theorem_10_5_clash_superhedging_duality` | Each contract's rule, dispute map, and dispute band | The contract specification and the venue's dispute procedure, constitutive declarations |
 | `topk_cvar_strong_duality_exact` | The joint payout of the listing set is at most $k$ | A normative consequence of the terms of every listing in the set, tie and multi-winner clauses included |
 | `prorata_tie_preserves_unit_payout_cap` | The terms divide one unit pro rata among tied winners | The passage of the specification that says so |
-| `mutually_exclusive_margin_exact`, `directional_ladder_margin_exact` | The maintenance rule recognizes the stated settlement family | The central counterparty's collateral rule, constitutive |
-| `tranche_chunked_recycling_breakthrough`, `capacityMap_unique_fixed_point_and_upper_bound` | The admission rule checks an order's standalone need, and eligibility follows the originating event | The keeper's collateral-return rule, constitutive |
-| `unified_nonAtomic_collateral_strong_duality` | The lockup of each level in each pool, the budgets, and the family of execution laws | The pool's rules, the keeper's balances, and a law fitted on the desk's own action records |
+| `mutually_exclusive_margin_exact`, `directional_ladder_margin_exact` | The maintenance rule recognizes the stated settlement family (`SettlementFamilyMaintenance`) | The central counterparty's collateral rule, constitutive |
+| `tranche_chunked_recycling_breakthrough`, `capacityMap_unique_fixed_point_and_upper_bound` | The admission rule checks an order's standalone need (`PrefillAdmission`), and eligibility follows the originating event (`OriginatingEventRule`) | The keeper's collateral-return rule, constitutive |
+| `unified_nonAtomic_collateral_strong_duality` | The pools admit a plan exactly when its charge fits each budget (`LinearAdmission`), with the lockup of each level, the budgets, and the family of execution laws | The pool's rules, the keeper's balances, and a law fitted on the desk's own action records |
 | `jointCashInventory_min_exact` | The fill interval of each pending order | The venue's order and fill records, constitutive |
 | `physical_bridge_shadow_profitable_iff` | The rail's proportional fee, fixed fee, and latency | The rail's terms, and a law fitted on the desk's settled transfers |
 | `dated_calendar_funded_npv_sound` | The settlement instants, the nesting of the two events, the reinvestment rate | Timing terms, a constraint on the joint image, carry terms |
 | `disjoint_rfq_exit_partition_preserves_coverage` | The partition of an owned lot, and the conduct rule it satisfies | The desk's ledger and the rulebook passage |
-| `s1_derivation_stratum_and_trace_sound` | A public stratum, matching digests, covered listings | Record clocks and content hashes |
+| `s1_derivation_stratum_and_trace_sound` | A public stratum, matching digests, covered versions (`Constraint.holdsFor`) | Record clocks and content hashes |
 | Fee of a fill (a mechanism awaiting its theorem) | The fee term on the route, with its rounding | The fee schedule's passage for the series, and the account's access class |
 
 ## 12. Realization and conformance
 
 | Layer | Realization |
 |---|---|
-| Lean | The schema's source. [`Ontology.lean`](../lean/SemArb/Ontology.lean) declares the primitive types and relations as one structure (a world at an instant is a term of it), the defined types, the derived role names, and what happens, and proves the selection theorem of section 2. Each pillar gets a binding that instantiates its type variables from a world: $\Omega$ from the paths of a scope, $V$ from pools at instants, $S$ and $A$ from pool states and actions. The invariants of section 10 enter with the bindings. |
-| Export | The exporter that feeds [`test_lean_sync.py`](../tests/test_lean_sync.py) emits the declared schema as a fixture. |
-| Python | One package, `semarb/ontology`, holds one immutable record type per type, checked against the fixture. Storage, codecs, the exact core, and `semarb/latent` share it. |
+| Lean | The schema's source. [`Ontology.lean`](../lean/SemArb/Ontology.lean) declares the primitive types and relations as one structure (a world at an instant is a term of it), the defined types, the derived role names, amount expressions with their evaluator, the payload of each occurrence, and the two kinds of statement. It proves the selection theorem of section 2 and the invariants of section 10. [`OntologyBindings.lean`](../lean/SemArb/OntologyBindings.lean) states each bound pillar's hypothesis on the schema. |
+| Export | [`export_schema.py`](../lean/tools/export_schema.py) has Lean print its own declarations, each type as a tree read off the term, and evaluate `Occurrence.change`, `Stratum.flowsTo`, and `Expr.eval` on finite inputs, into [`ontology_schema.json`](../tests/fixtures/ontology_schema.json). |
+| Python | [`semarb/ontology`](../semarb/ontology/) holds one immutable record per type, and the expression evaluator. [`test_ontology_schema.py`](../tests/test_ontology_schema.py) holds every class to Lean's printout, field by field, and the evaluator to 440 values Lean computed. Storage, codecs, the exact core, and `semarb/latent` take the package up with the market-structure replacement. |
 | Storage | The tape of records, the statements folded from it, and one ledger of postings. |
 | Codecs | One per channel, turning wire bytes into records and statements. A codec carries zero semantics: fees, pool rules, and protocol behavior are terms it loads. |
 | Reader | Its questions are propositions of the schema, and its answers are constraints and laws with a read trace. |
@@ -294,7 +294,18 @@ The register is the evidence relation as data: one row per hypothesis of each ex
 
 All of them rest on the standard axioms alone, with zero `sorryAx` (audited 2026-12-06).
 
-**Bindings.** The pillars the market-structure replacement reads are bound first: `CollateralNetwork`, `FundedGrowth`, `CapacityComboVoI`, and `PublicationSeam`. Each remaining module is an open row of the register, and its link to the schema is a comment up to the day its binding lands.
+**Bindings.** A binding names the form of rule a theorem assumes as a property of the world's own rule, and restates the theorem on it, so the hypothesis is one statement the register holds evidence for. Six are in place, for the four pillars the market-structure replacement reads.
+
+| Pillar | The form of rule the theorem assumes | Binding |
+|---|---|---|
+| `CollateralNetwork` | The pools admit a plan exactly when its charge fits each pool's budget | `LinearAdmission`, `collateral_duality_under_linear_admission` |
+| `CollateralNetwork` | Transfer keys are action keys, and the treasury's nodes are pools | `transferStateOf`, `transfer_takes_effect_once` |
+| `FundedGrowth` | Maintenance is the worst settlement liability over a family the keeper recognizes | `SettlementFamilyMaintenance`, `maintenance_of_exclusive_shorts` |
+| `FundedGrowth` | Admission is an order's standalone need against cash | `PrefillAdmission`, `tranches_admitted_single_shot_refused` |
+| `CapacityComboVoI` | A funded state has nonnegative eligibility by originating event | `OriginatingEventRule`, `capacity_under_originating_event_rule` |
+| `PublicationSeam` | A constraint holds while its stratum is public, its trace replies as it did, and the active versions are in its scope | `Constraint.holdsFor`, `constraint_version_binding` |
+
+The five strata are one declaration: the seam's `S1ProvenanceStratum` is `Ontology.Stratum`. The other twelve pillar modules are open rows of the register, linked to the schema by comment.
 
 **Conformance checks.**
 
