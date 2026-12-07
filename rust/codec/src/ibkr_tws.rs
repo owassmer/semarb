@@ -15,8 +15,7 @@
 //! - Legacy NUL-delimited ASCII frames (`v100..187`).
 
 use crate::tree::{
-    member, node_flag, node_num, node_number_bytes, node_refused, node_text,
-    validate_exact_decimal, Member, Node,
+    member, node_flag, node_num, node_number_bytes, node_text, validate_exact_decimal, Member, Node,
 };
 use crate::{NormalizedOperationKind, Refusal, SourceInstant, SubjectKey};
 
@@ -1678,17 +1677,20 @@ fn push_text(members: &mut Vec<Member>, key: &[u8], val: &str) {
     members.push(member(key, node_text(val.as_bytes())));
 }
 
-fn push_fixed64(members: &mut Vec<Member>, key: &[u8], val: f64) {
+fn push_fixed64(members: &mut Vec<Member>, key: &[u8], val: f64) -> Result<(), Refusal> {
     if !val.is_finite() {
-        members.push(member(key, node_refused(b"non_finite_fixed64")));
-        return;
+        return Err(Refusal::BadFraming {
+            part: "tws_fixed64",
+            detail: "non-finite IEEE-754 float".to_owned(),
+        });
     }
     if val == 0.0 {
         members.push(member(key, node_number_bytes(b"0")));
-        return;
+        return Ok(());
     }
     let s = val.to_string();
     members.push(member(key, node_number_bytes(s.as_bytes())));
+    Ok(())
 }
 
 fn pb_as_f64(val: PbValue<'_>, field: &'static str) -> Result<f64, Refusal> {
@@ -1725,22 +1727,23 @@ fn is_handshake_payload(payload: &[u8]) -> Option<(u32, String)> {
     Some((server_version, fields[1].to_owned()))
 }
 
-fn project_v187_text_node(payload: &[u8]) -> Node {
-    let fields = match split_nul_fields(payload) {
-        Ok(f) => f,
-        Err(e) => return node_refused(e.to_string().as_bytes()),
+fn project_v187_text_node(payload: &[u8]) -> Result<Node, Refusal> {
+    let fields = split_nul_fields(payload)?;
+    let Some(&first) = fields.first() else {
+        return Err(Refusal::BadFraming {
+            part: "tws_v187_msg_id",
+            detail: "empty TWS v187 frame".to_owned(),
+        });
     };
-    let first = match fields.first() {
-        Some(f) => *f,
-        None => return node_refused(b"tws_v187_empty"),
-    };
-    let msg_id = match first.parse::<u32>() {
-        Ok(id) => id,
-        Err(_) => return node_refused(b"tws_v187_invalid_msg_id"),
-    };
+    let msg_id = first.parse::<u32>().map_err(|_| Refusal::BadFraming {
+        part: "tws_v187_msg_id",
+        detail: format!("invalid integer msg_id `{first}`"),
+    })?;
     if !is_documented_canonical_id(msg_id) {
-        let r = format!("unknown_tws_v187_msg_id:{msg_id}");
-        return node_refused(r.as_bytes());
+        return Err(Refusal::UnknownVariant {
+            field: "tws.canonicalMsgId",
+            value: msg_id.to_string(),
+        });
     }
     let mut members = vec![
         member(b"raw_len", node_num(payload.len())),
@@ -1761,23 +1764,33 @@ fn project_v187_text_node(payload: &[u8]) -> Node {
         }
         9 => {
             if let Some(oid_str) = fields.get(2) {
-                if let Ok(oid) = oid_str.parse::<i32>() {
-                    push_num(&mut members, b"orderId", oid);
-                }
+                let oid = oid_str.parse::<i32>().map_err(|_| Refusal::BadFieldType {
+                    field: "tws.orderId",
+                    expected: "i32",
+                })?;
+                push_num(&mut members, b"orderId", oid);
             }
         }
         4 if fields.len() >= 5 => {
-            if let Ok(id) = fields[2].parse::<i32>() {
-                push_num(&mut members, b"id", id);
-            }
-            if let Ok(code) = fields[3].parse::<i32>() {
-                push_num(&mut members, b"errorCode", code);
-            }
+            let id = fields[2]
+                .parse::<i32>()
+                .map_err(|_| Refusal::BadFieldType {
+                    field: "tws.id",
+                    expected: "i32",
+                })?;
+            push_num(&mut members, b"id", id);
+            let code = fields[3]
+                .parse::<i32>()
+                .map_err(|_| Refusal::BadFieldType {
+                    field: "tws.errorCode",
+                    expected: "i32",
+                })?;
+            push_num(&mut members, b"errorCode", code);
             push_text(&mut members, b"errorMsg", fields[4]);
         }
         _ => {}
     }
-    Node::Object { members }
+    Ok(Node::Object { members })
 }
 
 enum TwsProtoFields<'a> {
@@ -2342,17 +2355,18 @@ fn parse_v228_proto_fields<'a>(
 }
 
 /// Project one raw IBKR TWS frame (handshake, `v100..187` NUL-delimited text, or `v226..228`
-/// native protobuf) directly into [`exact::tree::Node`].
-pub fn project_node(payload: &[u8]) -> Node {
+/// native protobuf) directly into a whole [`exact::tree::Node`], or return [`Refusal`] when the
+/// frame is not of the TWS grammar.
+pub fn project_node(payload: &[u8]) -> Result<Node, Refusal> {
     if let Some((server_version, connection_time)) = is_handshake_payload(payload) {
-        return Node::Object {
+        return Ok(Node::Object {
             members: vec![
                 member(b"raw_len", node_num(payload.len())),
                 member(b"handshake", node_flag(true)),
                 member(b"serverVersion", node_num(server_version)),
                 member(b"connectionTime", node_text(connection_time.as_bytes())),
             ],
-        };
+        });
     }
 
     if let Some(&first) = payload.first() {
@@ -2362,19 +2376,23 @@ pub fn project_node(payload: &[u8]) -> Node {
     }
 
     if payload.len() < 4 {
-        let r = format!("tws_v228_truncated:needed_4_actual_{}", payload.len());
-        return node_refused(r.as_bytes());
+        return Err(Refusal::Truncated {
+            part: "tws_v228_wire_msg_id",
+            needed: 4,
+            actual: payload.len(),
+        });
     }
     let wire_id = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
     if wire_id <= PROTOBUF_MSG_ID_OFFSET {
-        let r = format!("tws_v228_wire_id_below_offset:{wire_id}");
-        return node_refused(r.as_bytes());
+        return Err(Refusal::BadFraming {
+            part: "tws_v228_wire_msg_id",
+            detail: format!(
+                "expected wire_msg_id > {PROTOBUF_MSG_ID_OFFSET} for protobuf frame, got {wire_id}"
+            ),
+        });
     }
     let canonical_id = wire_id - PROTOBUF_MSG_ID_OFFSET;
-    let parsed = match parse_v228_proto_fields(canonical_id, &payload[4..]) {
-        Ok(p) => p,
-        Err(refusal) => return node_refused(refusal.to_string().as_bytes()),
-    };
+    let parsed = parse_v228_proto_fields(canonical_id, &payload[4..])?;
 
     let mut members = vec![
         member(b"raw_len", node_num(payload.len())),
@@ -2435,7 +2453,7 @@ pub fn project_node(payload: &[u8]) -> Node {
                 push_text(&mut members, b"remaining", s);
             }
             if let Some(v) = avg_fill_price {
-                push_fixed64(&mut members, b"avgFillPrice", v);
+                push_fixed64(&mut members, b"avgFillPrice", v)?;
             }
             if let Some(v) = perm_id {
                 push_num(&mut members, b"permId", v);
@@ -2472,16 +2490,16 @@ pub fn project_node(payload: &[u8]) -> Node {
                     push_text(&mut wi, b"status", s);
                 }
                 if let Some(v) = init_margin_change {
-                    push_fixed64(&mut wi, b"initMarginChange", v);
+                    push_fixed64(&mut wi, b"initMarginChange", v)?;
                 }
                 if let Some(v) = maint_margin_change {
-                    push_fixed64(&mut wi, b"maintMarginChange", v);
+                    push_fixed64(&mut wi, b"maintMarginChange", v)?;
                 }
                 if let Some(v) = equity_with_loan_change {
-                    push_fixed64(&mut wi, b"equityWithLoanChange", v);
+                    push_fixed64(&mut wi, b"equityWithLoanChange", v)?;
                 }
                 if let Some(v) = commission_and_fees {
-                    push_fixed64(&mut wi, b"commissionAndFees", v);
+                    push_fixed64(&mut wi, b"commissionAndFees", v)?;
                 }
                 members.push(member(b"whatIfSummary", Node::Object { members: wi }));
             }
@@ -2556,7 +2574,7 @@ pub fn project_node(payload: &[u8]) -> Node {
                     push_num(&mut md, b"side", v);
                 }
                 if let Some(v) = price {
-                    push_fixed64(&mut md, b"price", v);
+                    push_fixed64(&mut md, b"price", v)?;
                 }
                 if let Some(s) = size {
                     push_text(&mut md, b"size", s);
@@ -2576,7 +2594,7 @@ pub fn project_node(payload: &[u8]) -> Node {
                 push_num(&mut members, b"tickType", v);
             }
             if let Some(v) = price {
-                push_fixed64(&mut members, b"price", v);
+                push_fixed64(&mut members, b"price", v)?;
             }
         }
         TwsProtoFields::TickSize {
@@ -2640,7 +2658,7 @@ pub fn project_node(payload: &[u8]) -> Node {
                 push_text(&mut members, b"position", s);
             }
             if let Some(v) = avg_cost {
-                push_fixed64(&mut members, b"avgCost", v);
+                push_fixed64(&mut members, b"avgCost", v)?;
             }
         }
         TwsProtoFields::AccountSummary {
@@ -2717,5 +2735,5 @@ pub fn project_node(payload: &[u8]) -> Node {
         TwsProtoFields::Other => {}
     }
 
-    Node::Object { members }
+    Ok(Node::Object { members })
 }

@@ -13,7 +13,7 @@ use tape::directory::{Next as DirNext, Reader as DirReader};
 use tape::jsonl::{self, End, Frame, Next, Opened};
 use tape::record::{Carried, StreamId, What};
 
-use codec::tree::{node_contains_refused, node_has_duplicate_keys, Node};
+use codec::tree::{node_has_duplicate_keys, Node};
 use codec::{
     catalog_sources, coinbase_rest_v3, coinbase_ws_advanced, ibkr_tws, kalshi_rest_v2,
     kalshi_ws_sbe_v1, kalshi_ws_v2, pmus_rest_retail, pmus_ws_retail, primary_sources,
@@ -314,12 +314,22 @@ fn verify_native_tape_dir_from_env_decodes_every_frame_to_exact_node() {
             }
         }
 
-        fn record_ok(&mut self, origin: &str, ch: &str, node: &Node, typed_ok: bool, ctx: &str) {
-            if node_contains_refused(node) {
-                self.push_refusal(format!("{ctx}: exact::tree::Node contained Node::Refused"));
-                return;
-            }
-            if node_has_duplicate_keys(node) {
+        fn record_ok(
+            &mut self,
+            origin: &str,
+            ch: &str,
+            node_res: Result<Node, codec::Refusal>,
+            typed_ok: bool,
+            ctx: &str,
+        ) {
+            let node = match node_res {
+                Ok(n) => n,
+                Err(refusal) => {
+                    self.push_refusal(format!("{ctx}: codec whole-frame refusal: {refusal}"));
+                    return;
+                }
+            };
+            if node_has_duplicate_keys(&node) {
                 self.push_refusal(format!(
                     "{ctx}: exact::tree::Node had duplicate object keys"
                 ));
@@ -443,7 +453,7 @@ fn verify_native_tape_dir_from_env_decodes_every_frame_to_exact_node() {
                                         Ok(()) => state.record_ok(
                                             &origin,
                                             &channel,
-                                            &node,
+                                            node,
                                             true,
                                             &format!("seq {} ws/{origin}/{channel}", rec.seq.0),
                                         ),
@@ -464,7 +474,7 @@ fn verify_native_tape_dir_from_env_decodes_every_frame_to_exact_node() {
                                     state.record_ok(
                                         &origin,
                                         &channel,
-                                        &node,
+                                        node,
                                         ok,
                                         &format!("seq {} sbe", rec.seq.0),
                                     );
@@ -527,7 +537,7 @@ fn verify_native_tape_dir_from_env_decodes_every_frame_to_exact_node() {
                                                     state.record_ok(
                                                         &origin,
                                                         &channel,
-                                                        &node,
+                                                        node,
                                                         typed_ok,
                                                         &format!("seq {} kalshi_rest", rec.seq.0),
                                                     );
@@ -547,7 +557,7 @@ fn verify_native_tape_dir_from_env_decodes_every_frame_to_exact_node() {
                                                     state.record_ok(
                                                         &origin,
                                                         &channel,
-                                                        &node,
+                                                        node,
                                                         typed_ok,
                                                         &format!("seq {} pmus_rest", rec.seq.0),
                                                     );
@@ -567,7 +577,7 @@ fn verify_native_tape_dir_from_env_decodes_every_frame_to_exact_node() {
                                                     state.record_ok(
                                                         &origin,
                                                         &channel,
-                                                        &node,
+                                                        node,
                                                         typed_ok,
                                                         &format!("seq {} coinbase_rest", rec.seq.0),
                                                     );
@@ -584,7 +594,7 @@ fn verify_native_tape_dir_from_env_decodes_every_frame_to_exact_node() {
                                                     state.record_ok(
                                                         &origin,
                                                         &channel,
-                                                        &node,
+                                                        node,
                                                         typed_ok,
                                                         &format!("seq {} forecastex_s3", rec.seq.0),
                                                     );
@@ -595,7 +605,7 @@ fn verify_native_tape_dir_from_env_decodes_every_frame_to_exact_node() {
                                                     state.record_ok(
                                                         &origin,
                                                         &channel,
-                                                        &node,
+                                                        node,
                                                         true,
                                                         &format!("seq {} primary/nws", rec.seq.0),
                                                     );
@@ -611,7 +621,7 @@ fn verify_native_tape_dir_from_env_decodes_every_frame_to_exact_node() {
                                                     state.record_ok(
                                                         &origin,
                                                         &channel,
-                                                        &node,
+                                                        node,
                                                         true,
                                                         &format!(
                                                             "seq {} primary/{channel}",
@@ -620,14 +630,15 @@ fn verify_native_tape_dir_from_env_decodes_every_frame_to_exact_node() {
                                                     );
                                                 }
                                                 _ => {
-                                                    let node =
+                                                    let node = Ok(
                                                         primary_sources::project_opaque_bytes_node(
                                                             &body,
-                                                        );
+                                                        ),
+                                                    );
                                                     state.record_ok(
                                                         &origin,
                                                         &channel,
-                                                        &node,
+                                                        node,
                                                         true,
                                                         &format!(
                                                             "seq {} opaque/{channel}",
@@ -661,7 +672,7 @@ fn verify_native_tape_dir_from_env_decodes_every_frame_to_exact_node() {
                                         Ok(()) => state.record_ok(
                                             &origin,
                                             &channel,
-                                            &node,
+                                            node,
                                             true,
                                             &format!("seq {} tws", rec.seq.0),
                                         ),
@@ -699,7 +710,7 @@ fn verify_native_tape_dir_from_env_decodes_every_frame_to_exact_node() {
                                             state.record_ok(
                                                 &origin,
                                                 &channel,
-                                                &node,
+                                                node,
                                                 typed_ok,
                                                 &format!("seq {} ftp/{origin}", rec.seq.0),
                                             );
@@ -720,7 +731,7 @@ fn verify_native_tape_dir_from_env_decodes_every_frame_to_exact_node() {
                                     state.record_ok(
                                         &origin,
                                         &channel,
-                                        &node,
+                                        node,
                                         frame.bytes.len() == primary_sources::NTP_V4_HEADER_LEN,
                                         &format!("seq {} ntp", rec.seq.0),
                                     );

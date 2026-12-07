@@ -12,9 +12,8 @@
 //! - `chainlink/streams`: Chainlink Data Streams V3 verified reports JSON
 //! - `http/document-sha256`: arbitrary primary-source HTTP response bytes (PDF, HTML, CSV, XML, etc.)
 
-use crate::tree::{
-    http_response_node, member, node_num, node_refused, node_text, parse_json_node, Node,
-};
+use crate::tree::{http_response_node, member, node_num, node_text, parse_json_node, Node};
+use crate::Refusal;
 
 pub const GRAMMAR_NTP_V4: &str = "ntp/v4";
 pub const GRAMMAR_BISON_REPLY: &str = "bison/reply";
@@ -55,14 +54,14 @@ fn read_u64_be(bytes: &[u8], off: usize) -> Option<u64> {
     Some(u64::from_be_bytes(arr))
 }
 
-/// Project one raw 48-byte NTPv4 binary UDP datagram directly into [`Node`].
-pub fn project_ntp_v4_node(bytes: &[u8]) -> Node {
+/// Project one raw 48-byte NTPv4 binary UDP datagram directly into a whole [`Node`].
+pub fn project_ntp_v4_node(bytes: &[u8]) -> Result<Node, Refusal> {
     if bytes.len() < NTP_V4_HEADER_LEN {
-        let r = format!(
-            "ntp_v4_truncated:needed_{NTP_V4_HEADER_LEN}_actual_{}",
-            bytes.len()
-        );
-        return node_refused(r.as_bytes());
+        return Err(Refusal::Truncated {
+            part: "ntp_v4_header",
+            needed: NTP_V4_HEADER_LEN,
+            actual: bytes.len(),
+        });
     }
     let first = bytes[0];
     let li = (first >> 6) & 0x03;
@@ -85,10 +84,16 @@ pub fn project_ntp_v4_node(bytes: &[u8]) -> Node {
             (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f), Some(g)) => {
                 (a, b, c, d, e, f, g)
             }
-            _ => return node_refused(b"ntp_v4_header_truncated"),
+            _ => {
+                return Err(Refusal::Truncated {
+                    part: "ntp_v4_header",
+                    needed: NTP_V4_HEADER_LEN,
+                    actual: bytes.len(),
+                });
+            }
         };
 
-    Node::Object {
+    Ok(Node::Object {
         members: vec![
             member(b"li", node_num(li)),
             member(b"version", node_num(version)),
@@ -105,25 +110,25 @@ pub fn project_ntp_v4_node(bytes: &[u8]) -> Node {
             member(b"transmitTs", node_num(transmit_ts)),
             member(b"raw_len", node_num(bytes.len())),
         ],
-    }
+    })
 }
 
-/// Project any JSON primary-source payload directly into [`Node`].
-pub fn project_json_source_node(bytes: &[u8]) -> Node {
+/// Project any JSON primary-source payload directly into a whole [`Node`].
+pub fn project_json_source_node(bytes: &[u8]) -> Result<Node, Refusal> {
     parse_json_node(bytes)
 }
 
-/// Project an NOAA NWS API observation payload directly into [`Node`], slicing
+/// Project an NOAA NWS API observation payload directly into a whole [`Node`], slicing
 /// `properties.timestamp` (RFC 3339) into verbatim calendar field tokens (§3.3).
-pub fn project_nws_node(bytes: &[u8]) -> Node {
+pub fn project_nws_node(bytes: &[u8]) -> Result<Node, Refusal> {
     use crate::tree::{slice_datetime_fields, DateTimeGrammar, SliceStep};
     const DT_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[(
         &[SliceStep::Key(b"properties"), SliceStep::Key(b"timestamp")],
         DateTimeGrammar::Rfc3339,
     )];
-    let mut node = parse_json_node(bytes);
-    slice_datetime_fields(&mut node, DT_PATHS);
-    node
+    let mut node = parse_json_node(bytes)?;
+    slice_datetime_fields(&mut node, DT_PATHS)?;
+    Ok(node)
 }
 
 /// Project an arbitrary opaque primary-source document payload (PDF, HTML, binary, text) directly

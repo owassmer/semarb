@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 
 pub use exact::text::Text;
-pub use exact::tree::{Member, Node, Reading, Segment};
+pub use exact::tree::{held_under, Held, Member, Node, Segment};
 
 use crate::json::JsonFault;
 use crate::Refusal;
@@ -40,41 +40,12 @@ pub fn node_flag(value: bool) -> Node {
     Node::Flag { value }
 }
 
-/// Construct a [`Node::Refused`] carrying the codec's reason bytes.
-pub fn node_refused(reason: &[u8]) -> Node {
-    Node::Refused {
-        reason: Text::from_bytes(reason),
-    }
-}
-
 /// Construct one object [`Member`] from a byte key and [`Node`] value.
 pub fn member(key: &[u8], value: Node) -> Member {
     Member {
         key: Text::from_bytes(key),
         value,
     }
-}
-
-/// Returns true iff any node in `root` is [`Node::Refused`] (iterative stack, zero recursion cliff).
-pub fn node_contains_refused(root: &Node) -> bool {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        match node {
-            Node::Refused { .. } => return true,
-            Node::Object { members } => {
-                for m in members {
-                    stack.push(&m.value);
-                }
-            }
-            Node::Array { items } => {
-                for item in items {
-                    stack.push(item);
-                }
-            }
-            Node::Text { .. } | Node::Number { .. } | Node::Flag { .. } | Node::Null => {}
-        }
-    }
-    false
 }
 
 /// Returns true iff any [`Node::Object`] inside `root` holds the same key more than once
@@ -97,11 +68,7 @@ pub fn node_has_duplicate_keys(root: &Node) -> bool {
                     stack.push(item);
                 }
             }
-            Node::Text { .. }
-            | Node::Number { .. }
-            | Node::Flag { .. }
-            | Node::Null
-            | Node::Refused { .. } => {}
+            Node::Text { .. } | Node::Number { .. } | Node::Flag { .. } | Node::Null => {}
         }
     }
     false
@@ -610,19 +577,18 @@ fn attach_node(
     }
 }
 
-/// Project UTF-8 RFC 8259 JSON bytes directly into an owned [`exact::tree::Node`].
+/// Project UTF-8 RFC 8259 JSON bytes directly into a whole owned [`exact::tree::Node`],
+/// or return [`Refusal`] when the frame is not valid JSON.
 ///
 /// Per `2026-12-07-evidence-statement.md` §2:
 /// - Preserves every numeric token's exact bytes verbatim.
-/// - Preserves member order and any duplicate object keys verbatim so [`Node::read`] returns
-///   [`Reading::Refused`] on a duplicated key while sibling keys remain readable.
+/// - Preserves member order and any duplicate object keys as written (whether a frame is the
+///   message a row describes is `exact`'s question, and a key held twice is among the ways it is not).
 /// - Uses an iterative heap stack (zero recursion-depth cliff).
-/// - On UTF-8 or RFC 8259 syntax faults, returns a single [`Node::Refused`] naming the fault.
-pub fn parse_json_node(bytes: &[u8]) -> Node {
-    let events = match scan_json_events_preserving_dups(bytes) {
-        Ok(ev) => ev,
-        Err(refusal) => return node_refused(refusal.to_string().as_bytes()),
-    };
+/// - Whole-frame projection: returns `Err(Refusal)` on any UTF-8 or RFC 8259 syntax fault (no
+///   partial trees).
+pub fn parse_json_node(bytes: &[u8]) -> Result<Node, Refusal> {
+    let events = scan_json_events_preserving_dups(bytes)?;
 
     let mut stack: Vec<NodeBuildFrame> = Vec::new();
     let mut root: Option<Node> = None;
@@ -674,13 +640,19 @@ pub fn parse_json_node(bytes: &[u8]) -> Node {
             },
         };
         if let Err(reason) = res {
-            return node_refused(reason.as_bytes());
+            return Err(Refusal::BadFraming {
+                part: "json_tree",
+                detail: reason.to_owned(),
+            });
         }
     }
 
     match root {
-        Some(node) if stack.is_empty() => node,
-        _ => node_refused(b"incomplete_json_event_stream"),
+        Some(node) if stack.is_empty() => Ok(node),
+        _ => Err(Refusal::BadFraming {
+            part: "json_tree",
+            detail: "incomplete_json_event_stream".to_owned(),
+        }),
     }
 }
 
@@ -718,20 +690,35 @@ fn all_ascii_digits(bytes: &[u8]) -> bool {
 /// Only validates wire syntax (separators, digit positions, non-empty fraction after `.`, offset
 /// syntax); calendar range checks, leap seconds, and sub-nanosecond precision belong strictly to
 /// `exact`'s calendar evaluator.
-pub fn slice_rfc3339_node(raw: &str) -> Node {
+pub fn slice_rfc3339_node(raw: &str) -> Result<Node, Refusal> {
     let b = raw.as_bytes();
+    if b.is_empty() {
+        return Err(Refusal::BadFraming {
+            part: "rfc3339_syntax",
+            detail: "empty".to_owned(),
+        });
+    }
     // Minimum length: "YYYY-MM-DDThh:mm:ssZ" = 20 bytes.
     if b.len() < 20 {
-        return node_refused(b"rfc3339_syntax:too_short");
+        return Err(Refusal::BadFraming {
+            part: "rfc3339_syntax",
+            detail: "too_short".to_owned(),
+        });
     }
     if b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't') {
-        return node_refused(b"rfc3339_syntax:date_separator");
+        return Err(Refusal::BadFraming {
+            part: "rfc3339_syntax",
+            detail: "date_separator".to_owned(),
+        });
     }
     let year = &b[0..4];
     let month = &b[5..7];
     let day = &b[8..10];
     if !all_ascii_digits(year) || !all_ascii_digits(month) || !all_ascii_digits(day) {
-        return node_refused(b"rfc3339_syntax:date_digits");
+        return Err(Refusal::BadFraming {
+            part: "rfc3339_syntax",
+            detail: "date_digits".to_owned(),
+        });
     }
 
     let rest = &b[11..];
@@ -747,28 +734,43 @@ pub fn slice_rfc3339_node(raw: &str) -> Node {
             let oh = &rest[dir_idx + 1..dir_idx + 3];
             let om = &rest[dir_idx + 4..];
             if !all_ascii_digits(oh) || !all_ascii_digits(om) {
-                return node_refused(b"rfc3339_syntax:offset_digits");
+                return Err(Refusal::BadFraming {
+                    part: "rfc3339_syntax",
+                    detail: "offset_digits".to_owned(),
+                });
             }
             (&rest[..dir_idx], &rest[dir_idx..dir_idx + 1], oh, om)
         } else {
-            return node_refused(b"rfc3339_syntax:missing_offset");
+            return Err(Refusal::BadFraming {
+                part: "rfc3339_syntax",
+                detail: "missing_offset".to_owned(),
+            });
         };
 
     if time_part.len() < 8 || time_part[2] != b':' || time_part[5] != b':' {
-        return node_refused(b"rfc3339_syntax:time_separator");
+        return Err(Refusal::BadFraming {
+            part: "rfc3339_syntax",
+            detail: "time_separator".to_owned(),
+        });
     }
     let hour = &time_part[0..2];
     let minute = &time_part[3..5];
     let sec_whole = &time_part[6..8];
     if !all_ascii_digits(hour) || !all_ascii_digits(minute) || !all_ascii_digits(sec_whole) {
-        return node_refused(b"rfc3339_syntax:time_digits");
+        return Err(Refusal::BadFraming {
+            part: "rfc3339_syntax",
+            detail: "time_digits".to_owned(),
+        });
     }
     let second = &time_part[6..];
     if second.len() > 2 && (second[2] != b'.' || !all_ascii_digits(&second[3..])) {
-        return node_refused(b"rfc3339_syntax:fraction_digits");
+        return Err(Refusal::BadFraming {
+            part: "rfc3339_syntax",
+            detail: "fraction_digits".to_owned(),
+        });
     }
 
-    Node::Object {
+    Ok(Node::Object {
         members: vec![
             member(b"year", node_text(year)),
             member(b"month", node_text(month)),
@@ -780,43 +782,67 @@ pub fn slice_rfc3339_node(raw: &str) -> Node {
             member(b"offsetHours", node_text(off_h)),
             member(b"offsetMinutes", node_text(off_m)),
         ],
-    }
+    })
 }
 
 /// Slice an ISO `YYYY-MM-DD` date token into verbatim `{year, month, day}` tokens (zero arithmetic).
-pub fn slice_iso_date_node(raw: &str) -> Node {
+pub fn slice_iso_date_node(raw: &str) -> Result<Node, Refusal> {
     let b = raw.as_bytes();
+    if b.is_empty() {
+        return Err(Refusal::BadFraming {
+            part: "iso_date_syntax",
+            detail: "empty".to_owned(),
+        });
+    }
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
-        return node_refused(b"iso_date_syntax");
+        return Err(Refusal::BadFraming {
+            part: "iso_date_syntax",
+            detail: "format".to_owned(),
+        });
     }
     let year = &b[0..4];
     let month = &b[5..7];
     let day = &b[8..10];
     if !all_ascii_digits(year) || !all_ascii_digits(month) || !all_ascii_digits(day) {
-        return node_refused(b"iso_date_syntax:digits");
+        return Err(Refusal::BadFraming {
+            part: "iso_date_syntax",
+            detail: "digits".to_owned(),
+        });
     }
-    Node::Object {
+    Ok(Node::Object {
         members: vec![
             member(b"year", node_text(year)),
             member(b"month", node_text(month)),
             member(b"day", node_text(day)),
         ],
-    }
+    })
 }
 
 /// Slice an IBKR TWS timestamp (`YYYYMMDD  HH:MM:SS[ <tz>]` or `YYYYMMDD-HH:MM:SS`) into verbatim
 /// calendar field tokens (zero arithmetic, zero timezone conversion).
-pub fn slice_ibkr_datetime_node(raw: &str) -> Node {
+pub fn slice_ibkr_datetime_node(raw: &str) -> Result<Node, Refusal> {
     let trimmed = raw.trim();
     let b = trimmed.as_bytes();
+    if b.is_empty() {
+        return Err(Refusal::BadFraming {
+            part: "ibkr_datetime_syntax",
+            detail: "empty".to_owned(),
+        });
+    }
     if b.len() < 17 {
-        return node_refused(b"ibkr_datetime_syntax:too_short");
+        return Err(Refusal::BadFraming {
+            part: "ibkr_datetime_syntax",
+            detail: "too_short".to_owned(),
+        });
     }
     let year = &b[0..4];
     let month = &b[4..6];
     let day = &b[6..8];
     if !all_ascii_digits(year) || !all_ascii_digits(month) || !all_ascii_digits(day) {
-        return node_refused(b"ibkr_datetime_syntax:date_digits");
+        return Err(Refusal::BadFraming {
+            part: "ibkr_datetime_syntax",
+            detail: "date_digits".to_owned(),
+        });
     }
     let mut pos = 8usize;
     if b.get(pos) == Some(&b'-') {
@@ -826,16 +852,25 @@ pub fn slice_ibkr_datetime_node(raw: &str) -> Node {
             pos += 1;
         }
     } else {
-        return node_refused(b"ibkr_datetime_syntax:separator");
+        return Err(Refusal::BadFraming {
+            part: "ibkr_datetime_syntax",
+            detail: "separator".to_owned(),
+        });
     }
     if pos + 8 > b.len() || b[pos + 2] != b':' || b[pos + 5] != b':' {
-        return node_refused(b"ibkr_datetime_syntax:time_separator");
+        return Err(Refusal::BadFraming {
+            part: "ibkr_datetime_syntax",
+            detail: "time_separator".to_owned(),
+        });
     }
     let hour = &b[pos..pos + 2];
     let minute = &b[pos + 3..pos + 5];
     let second = &b[pos + 6..pos + 8];
     if !all_ascii_digits(hour) || !all_ascii_digits(minute) || !all_ascii_digits(second) {
-        return node_refused(b"ibkr_datetime_syntax:time_digits");
+        return Err(Refusal::BadFraming {
+            part: "ibkr_datetime_syntax",
+            detail: "time_digits".to_owned(),
+        });
     }
     let mut members = vec![
         member(b"year", node_text(year)),
@@ -849,41 +884,37 @@ pub fn slice_ibkr_datetime_node(raw: &str) -> Node {
     if !rest.is_empty() {
         members.push(member(b"zone", node_text(rest.as_bytes())));
     }
-    Node::Object { members }
+    Ok(Node::Object { members })
 }
 
 /// Apply a codec's known formatted date-time slicing rules to matching leaf [`Node::Text`] fields
-/// in place (skipping absent or `Null` fields cleanly without inventing values).
-pub fn slice_datetime_fields(root: &mut Node, specs: &[(&[SliceStep], DateTimeGrammar)]) {
+/// in place (skipping absent or `Null` fields cleanly without inventing values; returning
+/// [`Refusal`] if any present text field violates its date-time syntax).
+pub fn slice_datetime_fields(
+    root: &mut Node,
+    specs: &[(&[SliceStep], DateTimeGrammar)],
+) -> Result<(), Refusal> {
     for (path, grammar) in specs {
-        slice_path_in_place(root, path, *grammar);
+        slice_path_in_place(root, path, *grammar)?;
     }
+    Ok(())
 }
 
-fn slice_path_in_place(node: &mut Node, path: &[SliceStep], grammar: DateTimeGrammar) {
+fn slice_path_in_place(
+    node: &mut Node,
+    path: &[SliceStep],
+    grammar: DateTimeGrammar,
+) -> Result<(), Refusal> {
     let Some((first, rest)) = path.split_first() else {
         if let Node::Text { bytes } = node {
-            match std::str::from_utf8(bytes.bytes()) {
-                Ok("") => {
-                    *node = match grammar {
-                        DateTimeGrammar::Rfc3339 => node_refused(b"rfc3339_syntax:empty"),
-                        DateTimeGrammar::IsoDate => node_refused(b"iso_date_syntax:empty"),
-                        DateTimeGrammar::IbkrDateTime => {
-                            node_refused(b"ibkr_datetime_syntax:empty")
-                        }
-                    };
-                }
-                Ok(s) => {
-                    *node = match grammar {
-                        DateTimeGrammar::Rfc3339 => slice_rfc3339_node(s),
-                        DateTimeGrammar::IsoDate => slice_iso_date_node(s),
-                        DateTimeGrammar::IbkrDateTime => slice_ibkr_datetime_node(s),
-                    };
-                }
-                Err(_) => *node = node_refused(b"datetime_invalid_utf8"),
-            }
+            let s = std::str::from_utf8(bytes.bytes()).map_err(|_| Refusal::InvalidUtf8)?;
+            *node = match grammar {
+                DateTimeGrammar::Rfc3339 => slice_rfc3339_node(s)?,
+                DateTimeGrammar::IsoDate => slice_iso_date_node(s)?,
+                DateTimeGrammar::IbkrDateTime => slice_ibkr_datetime_node(s)?,
+            };
         }
-        return;
+        return Ok(());
     };
 
     match first {
@@ -895,11 +926,11 @@ fn slice_path_in_place(node: &mut Node, path: &[SliceStep], grammar: DateTimeGra
                         matches += 1;
                     }
                 }
-                // Preserve duplicate keys untouched so `Node::read` refuses them per §2.
+                // Preserve duplicate keys untouched so `exact` rejects them as `Held::Twice` per §2.
                 if matches == 1 {
                     for m in members.iter_mut() {
                         if m.key.is(key) {
-                            slice_path_in_place(&mut m.value, rest, grammar);
+                            slice_path_in_place(&mut m.value, rest, grammar)?;
                             break;
                         }
                     }
@@ -909,9 +940,10 @@ fn slice_path_in_place(node: &mut Node, path: &[SliceStep], grammar: DateTimeGra
         SliceStep::EachElement => {
             if let Node::Array { items } = node {
                 for item in items.iter_mut() {
-                    slice_path_in_place(item, rest, grammar);
+                    slice_path_in_place(item, rest, grammar)?;
                 }
             }
         }
     }
+    Ok(())
 }

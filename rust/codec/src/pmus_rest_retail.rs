@@ -705,7 +705,7 @@ pub fn decode_settlement(http_status: u16, bytes: &[u8]) -> Result<SettlementPro
 
 /// Project one PMUS Retail REST JSON body directly into [`Node`], slicing PMUS RFC 3339
 /// timestamps into verbatim calendar field tokens (§3.3).
-pub fn project_node(bytes: &[u8]) -> Node {
+pub fn project_node(bytes: &[u8]) -> Result<Node, Refusal> {
     use crate::tree::{slice_datetime_fields, DateTimeGrammar, SliceStep};
     const DT_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[
         (
@@ -740,7 +740,7 @@ pub fn project_node(bytes: &[u8]) -> Node {
             DateTimeGrammar::Rfc3339,
         ),
     ];
-    let mut node = parse_json_node(bytes);
-    slice_datetime_fields(&mut node, DT_PATHS);
-    node
+    let mut node = parse_json_node(bytes)?;
+    slice_datetime_fields(&mut node, DT_PATHS)?;
+    Ok(node)
 }

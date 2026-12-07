@@ -15,10 +15,11 @@
 //!
 //! This crate depends solely on `exact` (for [`exact::tree::Node`]). It
 //! makes no claim about what a message establishes in the world: meaning belongs strictly to
-//! `exact`'s single `Establishes` evaluator. Absent wire fields stay `None` (an absent field
-//! asserts nothing), duplicate JSON object keys are preserved in [`exact::tree::Node`] so path
-//! reading refuses them per §2 (and refused in `codec::json`), and unknown message types or
-//! variants return a typed [`Refusal`].
+//! `exact`'s single evaluator. Every wire projector produces a whole valid [`exact::tree::Node`]
+//! or returns [`Refusal`] when the frame is not of its grammar (zero partial trees). Duplicate JSON
+//! object keys are preserved in [`exact::tree::Node`] as written per §2 (and refused in
+//! `codec::json`), absent wire fields stay `None`, and unknown message types or variants return a
+//! typed [`Refusal`].
 
 #![forbid(unsafe_code)]
 
@@ -273,8 +274,12 @@ impl WireEncoding {
     }
 }
 
-/// Project one raw wire frame directly into [`exact::tree::Node`] using its typed [`WireEncoding`].
-pub fn project_encoding_node(encoding: WireEncoding, bytes: &[u8]) -> exact::tree::Node {
+/// Project one raw wire frame directly into a whole [`exact::tree::Node`] using its typed
+/// [`WireEncoding`], or return [`Refusal`] when the frame is not of that encoding's grammar.
+pub fn project_encoding_node(
+    encoding: WireEncoding,
+    bytes: &[u8],
+) -> Result<exact::tree::Node, Refusal> {
     match encoding {
         WireEncoding::Json => tree::parse_json_node(bytes),
         WireEncoding::Sbe => kalshi_ws_sbe_v1::project_node(bytes),
@@ -283,24 +288,26 @@ pub fn project_encoding_node(encoding: WireEncoding, bytes: &[u8]) -> exact::tre
         WireEncoding::Csv => catalog_sources::project_csv_node(bytes),
         WireEncoding::S3ListXml => catalog_sources::project_s3_list_xml_node(bytes),
         WireEncoding::FtpNlst => catalog_sources::project_ftp_nlst_node(bytes),
-        WireEncoding::OpaqueDocument => primary_sources::project_opaque_bytes_node(bytes),
+        WireEncoding::OpaqueDocument => Ok(primary_sources::project_opaque_bytes_node(bytes)),
     }
 }
 
-/// Project one raw wire frame directly into [`exact::tree::Node`] dispatched by wire encoding label.
-pub fn project_wire_node(encoding: &str, bytes: &[u8]) -> exact::tree::Node {
+/// Project one raw wire frame directly into a whole [`exact::tree::Node`] dispatched by wire
+/// encoding label, or return [`Refusal`] when unsupported or malformed.
+pub fn project_wire_node(encoding: &str, bytes: &[u8]) -> Result<exact::tree::Node, Refusal> {
     match WireEncoding::parse(encoding) {
         Some(enc) => project_encoding_node(enc, bytes),
-        None => {
-            let reason = format!("unsupported_wire_encoding:{encoding}");
-            tree::node_refused(reason.as_bytes())
-        }
+        None => Err(Refusal::UnknownVariant {
+            field: "wire_encoding",
+            value: encoding.to_owned(),
+        }),
     }
 }
 
-/// Project one raw wire frame directly into [`exact::tree::Node`] using its origin grammar channel
-/// (`Opened.channel`), applying that grammar's own date-time token slicing (§3.3 & §9).
-pub fn project_channel_node(channel: &str, bytes: &[u8]) -> exact::tree::Node {
+/// Project one raw wire frame directly into a whole [`exact::tree::Node`] using its origin grammar
+/// channel (`Opened.channel`), applying that grammar's own date-time token slicing (§3.3 & §9), or
+/// return [`Refusal`] when the frame is not of that channel's grammar.
+pub fn project_channel_node(channel: &str, bytes: &[u8]) -> Result<exact::tree::Node, Refusal> {
     match channel {
         kalshi_ws_v2::GRAMMAR => kalshi_ws_v2::project_node(bytes),
         kalshi_ws_sbe_v1::GRAMMAR => kalshi_ws_sbe_v1::project_node(bytes),
@@ -325,11 +332,13 @@ pub fn project_channel_node(channel: &str, bytes: &[u8]) -> exact::tree::Node {
         | primary_sources::GRAMMAR_CHAINLINK_STREAMS => {
             primary_sources::project_json_source_node(bytes)
         }
-        primary_sources::GRAMMAR_HTTP_DOCUMENT => primary_sources::project_opaque_bytes_node(bytes),
-        other => {
-            let reason = format!("unsupported_channel_grammar:{other}");
-            tree::node_refused(reason.as_bytes())
+        primary_sources::GRAMMAR_HTTP_DOCUMENT => {
+            Ok(primary_sources::project_opaque_bytes_node(bytes))
         }
+        other => Err(Refusal::UnknownVariant {
+            field: "channel_grammar",
+            value: other.to_owned(),
+        }),
     }
 }
 

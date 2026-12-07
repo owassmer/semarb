@@ -739,7 +739,7 @@ pub fn decode(bytes: &[u8]) -> Result<Projection, Refusal> {
 
 /// Project one Polymarket US Retail WS JSON frame into the canonical §2 [`exact::tree::Node`],
 /// slicing PMUS RFC 3339 timestamps into verbatim calendar field tokens (§3.3).
-pub fn project_node(bytes: &[u8]) -> crate::tree::Node {
+pub fn project_node(bytes: &[u8]) -> Result<crate::tree::Node, Refusal> {
     use crate::tree::{slice_datetime_fields, DateTimeGrammar, SliceStep};
     const DT_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[
         (
@@ -796,7 +796,7 @@ pub fn project_node(bytes: &[u8]) -> crate::tree::Node {
             DateTimeGrammar::Rfc3339,
         ),
     ];
-    let mut node = crate::tree::parse_json_node(bytes);
-    slice_datetime_fields(&mut node, DT_PATHS);
-    node
+    let mut node = crate::tree::parse_json_node(bytes)?;
+    slice_datetime_fields(&mut node, DT_PATHS)?;
+    Ok(node)
 }

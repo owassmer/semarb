@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use exact::text::Text;
-use exact::tree::{Node, Reading, Segment};
+use exact::tree::{held_under, Held, Node, Segment};
 use serde_json::Value;
 
 use codec::catalog_sources::{self, CmeFtpRequest, ForecastExRequest, ForecastExSide};
@@ -48,8 +48,8 @@ use codec::pmus_ws_retail::{
 };
 use codec::primary_sources;
 use codec::tree::{
-    http_response_node, node_contains_refused, node_has_duplicate_keys, parse_json_node,
-    slice_ibkr_datetime_node, slice_iso_date_node, slice_rfc3339_node,
+    http_response_node, node_has_duplicate_keys, parse_json_node, slice_ibkr_datetime_node,
+    slice_iso_date_node, slice_rfc3339_node,
 };
 use codec::{
     parse_query, percent_decode, project_channel_node, project_encoding_node, project_wire_node,
@@ -109,31 +109,16 @@ fn key_seg(name: &str) -> Segment {
 
 fn read_str<'a>(root: &'a Node, keys: &[&str]) -> &'a str {
     let path: Vec<Segment> = keys.iter().map(|k| key_seg(k)).collect();
-    match root.read(&path) {
-        Reading::Node { node } => match node {
+    match root.follow(&path) {
+        Some(node) => match node {
             Node::Text { bytes } | Node::Number { bytes } => {
                 std::str::from_utf8(bytes.bytes()).expect("valid utf8 token")
             }
-            Node::Object { .. }
-            | Node::Array { .. }
-            | Node::Flag { .. }
-            | Node::Null
-            | Node::Refused { .. } => {
+            Node::Object { .. } | Node::Array { .. } | Node::Flag { .. } | Node::Null => {
                 panic!("expected text/number token at {:?}", keys)
             }
         },
-        other @ (Reading::Absent | Reading::Refused | Reading::Misplaced) => {
-            panic!("expected Node at {:?}, got {:?}", keys, kind_tag(other))
-        }
-    }
-}
-
-fn kind_tag(r: Reading<'_>) -> &'static str {
-    match r {
-        Reading::Node { .. } => "Node",
-        Reading::Absent => "Absent",
-        Reading::Refused => "Refused",
-        Reading::Misplaced => "Misplaced",
+        None => panic!("expected Node at {:?}, got None", keys),
     }
 }
 
@@ -150,8 +135,7 @@ fn nodes_equal(a: &Node, b: &Node) -> bool {
             ia.len() == ib.len() && ia.iter().zip(ib.iter()).all(|(x, y)| nodes_equal(x, y))
         }
         (Node::Text { bytes: ba }, Node::Text { bytes: bb })
-        | (Node::Number { bytes: ba }, Node::Number { bytes: bb })
-        | (Node::Refused { reason: ba }, Node::Refused { reason: bb }) => ba == bb,
+        | (Node::Number { bytes: ba }, Node::Number { bytes: bb }) => ba == bb,
         (Node::Flag { value: va }, Node::Flag { value: vb }) => va == vb,
         (Node::Null, Node::Null) => true,
         _ => false,
@@ -175,7 +159,7 @@ fn all_119_fixtures_project_cleanly_into_exact_tree() {
             .get("encoding")
             .and_then(Value::as_str)
             .expect("fixture has encoding");
-        let tree = match enc {
+        let tree_res = match enc {
             "json" => {
                 json_checked += 1;
                 project_wire_node("json", &payload_bytes(&w))
@@ -199,11 +183,11 @@ fn all_119_fixtures_project_cleanly_into_exact_tree() {
             }
             other => panic!("unexpected fixture encoding `{other}` in {rel}"),
         };
+        let tree = match tree_res {
+            Ok(n) => n,
+            Err(e) => panic!("fixture {rel} ({enc}) failed whole-frame codec projection: {e}"),
+        };
 
-        assert!(
-            !node_contains_refused(&tree),
-            "fixture {rel} ({enc}) produced a Refused node in exact::tree::Node"
-        );
         assert!(
             !node_has_duplicate_keys(&tree),
             "fixture {rel} ({enc}) contained duplicate object keys"
@@ -297,8 +281,9 @@ fn all_119_fixtures_project_cleanly_into_exact_tree() {
 
     // Cross-language single-source-of-truth parity: run `codec::project_channel_node` across ALL
     // 119/119 archived fixtures via each fixture's canonical row channel in `rows/establishes.json`,
-    // verifying ZERO `Node::Refused`, ZERO duplicate keys, and EVERY root-scope sliced calendar
-    // component binding in `rows/establishes.json` resolves cleanly inside Rust `exact::tree::Node`!
+    // verifying every frame projects to a whole valid `exact::tree::Node` with ZERO duplicate keys,
+    // and EVERY root-scope sliced calendar component binding in `rows/establishes.json` resolves
+    // cleanly inside Rust `exact::tree::Node`!
     let est_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/establishes.json");
     let est_doc: Value = serde_json::from_str(&fs::read_to_string(&est_path).expect("establishes"))
         .expect("valid establishes.json");
@@ -333,11 +318,10 @@ fn all_119_fixtures_project_cleanly_into_exact_tree() {
         } else {
             payload_b64_bytes(&w)
         };
-        let node = project_channel_node(native_ch, &raw);
-        assert!(
-            !node_contains_refused(&node),
-            "project_channel_node({native_ch:?}) on fixture {rel} produced Node::Refused"
-        );
+        let node = match project_channel_node(native_ch, &raw) {
+            Ok(n) => n,
+            Err(e) => panic!("project_channel_node({native_ch:?}) on fixture {rel} refused: {e}"),
+        };
         assert!(
             !node_has_duplicate_keys(&node),
             "project_channel_node({native_ch:?}) on fixture {rel} produced duplicate keys"
@@ -391,25 +375,31 @@ fn all_119_fixtures_project_cleanly_into_exact_tree() {
                 })
                 .collect();
             let required = b.get("presence").and_then(Value::as_str) == Some("required");
-            match node.read(&segs) {
-                Reading::Node {
-                    node: Node::Text { bytes },
-                } => {
+            match node.follow(&segs) {
+                Some(Node::Text { bytes }) => {
                     assert!(
                         !bytes.bytes().is_empty(),
                         "fixture {rel} empty sliced calendar token at {path_arr:?}"
                     );
                     sliced_component_paths_verified += 1;
                 }
-                Reading::Absent if !required => {}
-                other @ (Reading::Node { .. }
-                | Reading::Absent
-                | Reading::Refused
-                | Reading::Misplaced) => {
+                None if !required => {}
+                Some(
+                    Node::Object { .. }
+                    | Node::Array { .. }
+                    | Node::Number { .. }
+                    | Node::Flag { .. }
+                    | Node::Null,
+                ) => {
                     panic!(
-                        "fixture {rel} ({native_ch}) calendar binding {:?} failed: {}",
-                        path_arr,
-                        kind_tag(other)
+                        "fixture {rel} ({native_ch}) calendar binding {:?} was non-text token",
+                        path_arr
+                    );
+                }
+                None => {
+                    panic!(
+                        "fixture {rel} ({native_ch}) required calendar binding {:?} missing",
+                        path_arr
                     );
                 }
             }
@@ -427,8 +417,8 @@ fn all_119_fixtures_project_cleanly_into_exact_tree() {
     // Spot-check exact verbatim tokens on Coinbase, ForecastEx, and NWS + ForecastEx CSV & S3 XML & CME FTP via project_channel_node!
     let cb_l2 = load_fixture_json("coinbase/ws_l2_update_cde.json");
     let cb_node =
-        project_channel_node(coinbase_ws_advanced::GRAMMAR_PUBLIC, &payload_bytes(&cb_l2));
-    assert!(!node_contains_refused(&cb_node));
+        project_channel_node(coinbase_ws_advanced::GRAMMAR_PUBLIC, &payload_bytes(&cb_l2))
+            .expect("cb_l2 node");
     assert_eq!(read_str(&cb_node, &["timestamp", "year"]), "2026");
     assert_eq!(read_str(&cb_node, &["timestamp", "month"]), "12");
     assert_eq!(read_str(&cb_node, &["timestamp", "day"]), "07");
@@ -443,50 +433,49 @@ fn all_119_fixtures_project_cleanly_into_exact_tree() {
     let fx_node = project_channel_node(
         catalog_sources::GRAMMAR_FORECASTEX_S3,
         &payload_bytes(&fx_pair),
-    );
-    assert!(!node_contains_refused(&fx_node));
+    )
+    .expect("fx_pair node");
     assert_eq!(read_str(&fx_node, &["pair_time", "offsetDirection"]), "-");
     assert_eq!(read_str(&fx_node, &["pair_time", "offsetHours"]), "06");
     assert_eq!(read_str(&fx_node, &["pair_time", "offsetMinutes"]), "00");
 
     let fx_csv = b"event_contract,subtype,date,expiration_date,settlement_price\nACD_1226_432.0,YES,2026-12-07,2026-12-31T17:00:00-06:00,0.45\n";
-    let fx_csv_node = project_channel_node(catalog_sources::GRAMMAR_FORECASTEX_S3, fx_csv);
-    assert!(!node_contains_refused(&fx_csv_node));
-    match fx_csv_node.read(&[
+    let fx_csv_node =
+        project_channel_node(catalog_sources::GRAMMAR_FORECASTEX_S3, fx_csv).expect("fx csv node");
+    match fx_csv_node.follow(&[
         key_seg("rows"),
         Segment::Position { position: 0 },
         key_seg("expiration_date"),
         key_seg("offsetDirection"),
     ]) {
-        Reading::Node {
-            node: Node::Text { bytes },
-        } => assert_eq!(bytes.bytes(), b"-"),
-        other
-        @ (Reading::Node { .. } | Reading::Absent | Reading::Refused | Reading::Misplaced) => {
-            panic!(
-                "expected ForecastEx CSV sliced offsetDirection, got {}",
-                kind_tag(other)
-            )
-        }
+        Some(Node::Text { bytes }) => assert_eq!(bytes.bytes(), b"-"),
+        Some(
+            Node::Object { .. }
+            | Node::Array { .. }
+            | Node::Number { .. }
+            | Node::Flag { .. }
+            | Node::Null,
+        )
+        | None => panic!("expected ForecastEx CSV sliced offsetDirection text token"),
     }
 
     let fx_xml = b"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>prices/daily_prices_20261207.csv</Key></Contents></ListBucketResult>";
-    let fx_xml_node = project_channel_node(catalog_sources::GRAMMAR_FORECASTEX_S3, fx_xml);
-    assert!(!node_contains_refused(&fx_xml_node));
-    let cme_nlst = project_channel_node(
+    let _fx_xml_node =
+        project_channel_node(catalog_sources::GRAMMAR_FORECASTEX_S3, fx_xml).expect("fx xml node");
+    let _cme_nlst = project_channel_node(
         catalog_sources::GRAMMAR_CME_FTP,
         b"CME.EventContracts.20261207.csv\r\n",
-    );
-    assert!(!node_contains_refused(&cme_nlst));
-    let cme_csv = project_channel_node(
+    )
+    .expect("cme nlst node");
+    let _cme_csv = project_channel_node(
         catalog_sources::GRAMMAR_CME_FTP,
         b"Exch,PFCode,GBX_ID,Period,CallPut\nCBT,ECD10,42281364,20261207,C\n",
-    );
-    assert!(!node_contains_refused(&cme_csv));
+    )
+    .expect("cme csv node");
 
     let nws_obs = load_fixture_json("sources/nws_knyc_observation.json");
-    let nws_node = project_channel_node(primary_sources::GRAMMAR_NWS_API, &payload_bytes(&nws_obs));
-    assert!(!node_contains_refused(&nws_node));
+    let nws_node = project_channel_node(primary_sources::GRAMMAR_NWS_API, &payload_bytes(&nws_obs))
+        .expect("nws node");
     assert_eq!(
         read_str(&nws_node, &["properties", "timestamp", "offsetDirection"]),
         "+"
@@ -494,31 +483,36 @@ fn all_119_fixtures_project_cleanly_into_exact_tree() {
 
     // Pure compute-nothing slicing proof: syntactically valid RFC 3339 with leap second `:60` or
     // calendar-invalid day `02-30` slices verbatim into tokens so `exact` judges calendar ranges;
-    // empty string `""` or syntactically malformed date-time returns `Node::Refused`.
-    let empty_ts_node = project_channel_node(
-        coinbase_ws_advanced::GRAMMAR_PUBLIC,
-        br#"{"channel":"heartbeats","timestamp":""}"#,
-    );
+    // empty string `""` or syntactically malformed date-time returns `Err(Refusal::BadFraming)`
+    // (whole-frame refusal, zero partial trees).
     assert!(matches!(
-        empty_ts_node.read(&[key_seg("timestamp")]),
-        Reading::Refused
+        project_channel_node(
+            coinbase_ws_advanced::GRAMMAR_PUBLIC,
+            br#"{"channel":"heartbeats","timestamp":""}"#,
+        ),
+        Err(Refusal::BadFraming {
+            part: "rfc3339_syntax",
+            ..
+        })
     ));
-    let leap_sliced = slice_rfc3339_node("2026-02-30T23:59:60.0000000001Z");
-    assert!(!node_contains_refused(&leap_sliced));
+    let leap_sliced =
+        slice_rfc3339_node("2026-02-30T23:59:60.0000000001Z").expect("leap syntax slices");
     assert_eq!(read_str(&leap_sliced, &["day"]), "30");
     assert_eq!(read_str(&leap_sliced, &["second"]), "60.0000000001");
     assert!(matches!(
         slice_rfc3339_node("not-a-timestamp"),
-        Node::Refused { .. }
+        Err(Refusal::BadFraming {
+            part: "rfc3339_syntax",
+            ..
+        })
     ));
 
-    let iso_d = slice_iso_date_node("0000-02-29");
-    assert!(!node_contains_refused(&iso_d));
+    let iso_d = slice_iso_date_node("0000-02-29").expect("iso date slices");
     assert_eq!(read_str(&iso_d, &["year"]), "0000");
     assert_eq!(read_str(&iso_d, &["day"]), "29");
 
-    let ibkr_dt = slice_ibkr_datetime_node("20261207  14:20:05 America/New_York");
-    assert!(!node_contains_refused(&ibkr_dt));
+    let ibkr_dt =
+        slice_ibkr_datetime_node("20261207  14:20:05 America/New_York").expect("ibkr dt slices");
     assert_eq!(read_str(&ibkr_dt, &["year"]), "2026");
     assert_eq!(read_str(&ibkr_dt, &["second"]), "05");
     assert_eq!(read_str(&ibkr_dt, &["zone"]), "America/New_York");
@@ -1322,9 +1316,8 @@ fn unified_request_forms_encode_and_refuse_bound_violations() {
             ("X-Custom".to_owned(), "a".to_owned()),
             ("x-custom".to_owned(), "b".to_owned()),
         ],
-        parse_json_node(br#"{"price":"0.10000000000000001"}"#),
+        parse_json_node(br#"{"price":"0.10000000000000001"}"#).expect("http body json"),
     );
-    assert!(!node_contains_refused(&http_tree));
     assert_eq!(read_str(&http_tree, &["status"]), "200");
     assert_eq!(
         read_str(&http_tree, &["headers", "content-type"]),
@@ -1341,25 +1334,23 @@ fn unified_request_forms_encode_and_refuse_bound_violations() {
         b"%PDF-1.7 opaque binary \xff\xfe",
         Some("0123456789abcdef"),
     );
-    assert!(!node_contains_refused(&doc_tree));
     assert_eq!(read_str(&doc_tree, &["body", "sha256"]), "0123456789abcdef");
 
     let csv_tree = catalog_sources::csv_row_to_node(
         &["pair_id".to_owned(), "side".to_owned()],
         &["P1".to_owned(), "YES".to_owned()],
-    );
+    )
+    .expect("csv row node");
     assert_eq!(read_str(&csv_tree, &["pair_id"]), "P1");
 
     // Complete MECE WireEncoding projection across Csv, S3ListXml, FtpNlst, OpaqueDocument +
     // strict zero-regex URL query updater + unbounded iterative JSON depth (>300 levels).
-    let csv_doc_tree = project_encoding_node(WireEncoding::Csv, b"a,b\n1,2\n3,4\n");
-    assert!(!node_contains_refused(&csv_doc_tree));
-    let xml_doc_tree = project_encoding_node(WireEncoding::S3ListXml, s3_xml);
-    assert!(!node_contains_refused(&xml_doc_tree));
-    let nlst_doc_tree = project_encoding_node(WireEncoding::FtpNlst, nlst);
-    assert!(!node_contains_refused(&nlst_doc_tree));
-    let opaque_tree = project_encoding_node(WireEncoding::OpaqueDocument, b"\xff\xfe\x00pdf");
-    assert!(!node_contains_refused(&opaque_tree));
+    let _csv_doc_tree =
+        project_encoding_node(WireEncoding::Csv, b"a,b\n1,2\n3,4\n").expect("csv doc");
+    let _xml_doc_tree = project_encoding_node(WireEncoding::S3ListXml, s3_xml).expect("s3 xml doc");
+    let _nlst_doc_tree = project_encoding_node(WireEncoding::FtpNlst, nlst).expect("ftp nlst doc");
+    let opaque_tree =
+        project_encoding_node(WireEncoding::OpaqueDocument, b"\xff\xfe\x00pdf").expect("opaque");
     assert_eq!(read_str(&opaque_tree, &["byteLength"]), "6");
 
     let updated = target_with_query_updates(
@@ -1403,27 +1394,34 @@ fn unified_request_forms_encode_and_refuse_bound_violations() {
         deep_json.push(']');
     }
     assert!(codec::json::parse_value(deep_json.as_bytes()).is_ok());
-    let deep_tree = parse_json_node(deep_json.as_bytes());
-    assert!(!node_contains_refused(&deep_tree));
+    let _deep_tree = parse_json_node(deep_json.as_bytes()).expect("deep json node");
 }
 
 #[test]
 fn negative_controls_fail_for_their_stated_reasons() {
     // 1. Duplicate JSON keys (including escaped `\u0074ype` colliding with `type`):
     //    - `codec::json` refuses the object with `DuplicateKey("type")`;
-    //    - `exact::tree::Node` (§2) preserves both members so a path through `"type"` reads as
-    //      `Reading::Refused` while sibling keys (`"msg"` -> `"ok"`) remain readable.
+    //    - `exact::tree::Node` (§2) preserves both members as written so `held_under` reports
+    //      `Held::Twice` and `follow(&[Key("type")])` returns `None`, while sibling keys remain
+    //      addressable via `follow`.
     let dup = br#"{"type":"ticker","\u0074ype":"trade","msg":{"ok":"1"}}"#;
     assert_eq!(
         kalshi_ws_v2::decode(dup),
         Err(Refusal::Json(JsonFault::DuplicateKey("type".to_owned())))
     );
-    let dup_tree = parse_json_node(dup);
+    let dup_tree = parse_json_node(dup).expect("duplicate-key JSON builds whole Node per §2");
     assert!(node_has_duplicate_keys(&dup_tree));
-    assert!(matches!(
-        dup_tree.read(&[key_seg("type")]),
-        Reading::Refused
-    ));
+    match &dup_tree {
+        Node::Object { members } => {
+            assert!(matches!(held_under(members, b"type"), Held::Twice));
+        }
+        Node::Array { .. }
+        | Node::Text { .. }
+        | Node::Number { .. }
+        | Node::Flag { .. }
+        | Node::Null => panic!("expected Object root"),
+    }
+    assert!(dup_tree.follow(&[key_seg("type")]).is_none());
     assert_eq!(read_str(&dup_tree, &["msg", "ok"]), "1");
 
     // 1b. Strict percent_decode refuses invalid UTF-8 and malformed `%` escapes (zero fallback).
@@ -1490,7 +1488,7 @@ fn negative_controls_fail_for_their_stated_reasons() {
             ..
         })
     ));
-    assert!(node_contains_refused(&project_wire_node("sbe", &[1, 2, 3])));
+    assert!(project_wire_node("sbe", &[1, 2, 3]).is_err());
 
     // 4. IBKR TWS unknown canonical ID & truncated frames MUST be refused.
     let unknown_tws = 999u32.to_be_bytes();
@@ -1501,17 +1499,15 @@ fn negative_controls_fail_for_their_stated_reasons() {
             value: "799".to_owned()
         })
     );
-    assert!(node_contains_refused(&project_wire_node(
-        "tws_proto",
-        &unknown_tws
-    )));
-    assert!(node_contains_refused(&project_wire_node(
-        "tws_proto",
-        &[0, 0]
-    )));
-    assert!(node_contains_refused(&project_wire_node(
-        "ntp_v4", &[0u8; 12]
-    )));
+    assert!(matches!(
+        project_wire_node("tws_proto", &unknown_tws),
+        Err(Refusal::UnknownVariant {
+            field: "tws.canonicalMsgId",
+            ref value,
+        }) if value == "799"
+    ));
+    assert!(project_wire_node("tws_proto", &[0, 0]).is_err());
+    assert!(project_wire_node("ntp_v4", &[0u8; 12]).is_err());
 
     // 5. Exact decimal-token preservation: `0.1` and `0.10000000000000001` survive verbatim into
     //    both `codec::json` and `exact::tree::Node`.
@@ -1523,8 +1519,8 @@ fn negative_controls_fail_for_their_stated_reasons() {
         "0.10000000000000001"
     );
     assert_ne!(d1, d2);
-    let t1 = parse_json_node(br#"{"settlement": 0.1}"#);
-    let t2 = parse_json_node(br#"{"settlement": 0.10000000000000001}"#);
+    let t1 = parse_json_node(br#"{"settlement": 0.1}"#).expect("t1");
+    let t2 = parse_json_node(br#"{"settlement": 0.10000000000000001}"#).expect("t2");
     assert_eq!(read_str(&t1, &["settlement"]), "0.1");
     assert_eq!(read_str(&t2, &["settlement"]), "0.10000000000000001");
     assert!(!nodes_equal(&t1, &t2));
@@ -1552,8 +1548,10 @@ fn negative_controls_fail_for_their_stated_reasons() {
             parse_object(bad),
             Err(Refusal::Json(JsonFault::Syntax(_)))
         ));
-        let bad_tree = parse_json_node(bad);
-        assert!(matches!(bad_tree, Node::Refused { .. }));
+        assert!(matches!(
+            parse_json_node(bad),
+            Err(Refusal::Json(JsonFault::Syntax(_)))
+        ));
     }
 
     // 7. Contradictory Coinbase nested `pagination.has_next` vs top-level `has_next` MUST refuse
@@ -1567,6 +1565,58 @@ fn negative_controls_fail_for_their_stated_reasons() {
         coinbase_rest_v3::decode_products_page(cb_conflict),
         Err(Refusal::BadFraming {
             part: "pagination.has_next",
+            ..
+        })
+    ));
+
+    // 8. Whole-frame refusal controls: non-finite IEEE-754 floats in TWS protobuf (`NaN`/`Inf`),
+    //    malformed integer in TWS v187 `NextValidId`, truncated SBE `PythValue`, and undersized
+    //    SBE `OrderbookSnapshot` repeating group MUST fail whole-frame (zero partial trees).
+    for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        // Canonical msg_id 1 (TickPrice) => wire_id 201, field 1 (reqId=7), field 3 (price=fixed64).
+        let mut frame = 201u32.to_be_bytes().to_vec();
+        frame.extend_from_slice(&[0x08, 0x07, 0x19]);
+        frame.extend_from_slice(&non_finite.to_le_bytes());
+        assert!(matches!(
+            ibkr_tws::project_node(&frame),
+            Err(Refusal::BadFraming {
+                part: "tws_fixed64",
+                ..
+            })
+        ));
+    }
+    assert!(matches!(
+        ibkr_tws::project_node(b"9\x001\x00not_an_int\x00"),
+        Err(Refusal::BadFieldType {
+            field: "tws.orderId",
+            ..
+        })
+    ));
+    let mut trunc_pyth = vec![0u8; 40];
+    trunc_pyth[0..2].copy_from_slice(&32u16.to_le_bytes()); // blockLength=32 < 56
+    trunc_pyth[2..4].copy_from_slice(&34u16.to_le_bytes()); // templateId=34 PythValue
+    trunc_pyth[4..6].copy_from_slice(&1u16.to_le_bytes());
+    trunc_pyth[6..8].copy_from_slice(&1u16.to_le_bytes());
+    assert!(matches!(
+        kalshi_ws_sbe_v1::project_node(&trunc_pyth),
+        Err(Refusal::Truncated {
+            part: "sbe_pyth_fixed_block",
+            ..
+        })
+    ));
+    let mut bad_ob_group = vec![0u8; 40];
+    bad_ob_group[0..2].copy_from_slice(&32u16.to_le_bytes());
+    bad_ob_group[2..4].copy_from_slice(&1u16.to_le_bytes()); // templateId=1 OrderbookSnapshot
+    bad_ob_group[4..6].copy_from_slice(&1u16.to_le_bytes());
+    bad_ob_group[6..8].copy_from_slice(&1u16.to_le_bytes());
+    // yes_levels group header: gbl=4 (< 10), gcnt=1, plus 4 payload bytes.
+    bad_ob_group.extend_from_slice(&4u16.to_le_bytes());
+    bad_ob_group.extend_from_slice(&1u32.to_le_bytes());
+    bad_ob_group.extend_from_slice(&[0u8; 4]);
+    assert!(matches!(
+        kalshi_ws_sbe_v1::project_node(&bad_ob_group),
+        Err(Refusal::BadFraming {
+            part: "sbe_group_block_length",
             ..
         })
     ));

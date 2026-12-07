@@ -763,7 +763,7 @@ pub fn decode_events_page(bytes: &[u8]) -> Result<EventsPage, Refusal> {
 
 /// Project one Kalshi Trade API v2 REST JSON body directly into [`Node`], slicing Kalshi's
 /// RFC 3339 timestamps into verbatim calendar field tokens (§3.3).
-pub fn project_node(bytes: &[u8]) -> Node {
+pub fn project_node(bytes: &[u8]) -> Result<Node, Refusal> {
     use crate::tree::{slice_datetime_fields, DateTimeGrammar, SliceStep};
     const DT_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[
         (&[SliceStep::Key(b"created_time")], DateTimeGrammar::Rfc3339),
@@ -825,7 +825,7 @@ pub fn project_node(bytes: &[u8]) -> Node {
             DateTimeGrammar::Rfc3339,
         ),
     ];
-    let mut node = parse_json_node(bytes);
-    slice_datetime_fields(&mut node, DT_PATHS);
-    node
+    let mut node = parse_json_node(bytes)?;
+    slice_datetime_fields(&mut node, DT_PATHS)?;
+    Ok(node)
 }

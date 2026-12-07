@@ -7,7 +7,7 @@
 //!   does not assign a sequence), `sendingTsMs: i64`, `requestId: u64`.
 //! - Control commands and acknowledgments travel as JSON text frames decoded by [`crate::kalshi_ws_v2`].
 
-use crate::tree::{member, node_num, node_refused, node_text, parse_json_node, Node};
+use crate::tree::{member, node_num, node_text, parse_json_node, Node};
 use crate::{Refusal, SourceInstant};
 
 /// WebSocket `Sec-WebSocket-Protocol` token and grammar identifier.
@@ -253,55 +253,50 @@ pub fn decode(bytes: &[u8]) -> Result<Projection, Refusal> {
     })
 }
 
-fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
-    let slice = bytes.get(offset..offset + 4)?;
-    let arr: [u8; 4] = match slice.try_into() {
-        Ok(a) => a,
-        Err(_) => return None,
-    };
-    Some(u32::from_le_bytes(arr))
+fn read_u32_le(bytes: &[u8], offset: usize, part: &'static str) -> Result<u32, Refusal> {
+    let needed = offset.checked_add(4).ok_or_else(|| Refusal::BadFraming {
+        part,
+        detail: "offset overflow reading u32".to_owned(),
+    })?;
+    let slice = bytes.get(offset..needed).ok_or(Refusal::Truncated {
+        part,
+        needed,
+        actual: bytes.len(),
+    })?;
+    let arr: [u8; 4] = slice.try_into().map_err(|_| Refusal::Truncated {
+        part,
+        needed,
+        actual: bytes.len(),
+    })?;
+    Ok(u32::from_le_bytes(arr))
 }
 
-fn read_sbe_var_str(bytes: &[u8], offset: usize) -> Result<(String, usize), String> {
-    let len_u32 = match read_u32_le(bytes, offset) {
-        Some(v) => v,
-        None => return Err(format!("sbe_var_str_len_truncated_at_{offset}")),
-    };
-    let len = match usize::try_from(len_u32) {
-        Ok(v) => v,
-        Err(_) => return Err("sbe_var_str_len_overflow".to_owned()),
-    };
+fn read_sbe_var_str(bytes: &[u8], offset: usize) -> Result<(String, usize), Refusal> {
+    let len_u32 = read_u32_le(bytes, offset, "sbe_var_str_len")?;
+    let len = usize::try_from(len_u32).map_err(|_| Refusal::BadFraming {
+        part: "sbe_var_str_len",
+        detail: "length exceeds usize".to_owned(),
+    })?;
     let start = offset + 4;
-    let end = match start.checked_add(len) {
-        Some(v) => v,
-        None => return Err("sbe_var_str_end_overflow".to_owned()),
+    let end = start.checked_add(len).ok_or_else(|| Refusal::BadFraming {
+        part: "sbe_var_str_len",
+        detail: "end offset overflow".to_owned(),
+    })?;
+    let Some(slice) = bytes.get(start..end) else {
+        return Err(Refusal::Truncated {
+            part: "sbe_var_str",
+            needed: end,
+            actual: bytes.len(),
+        });
     };
-    let slice = match bytes.get(start..end) {
-        Some(s) => s,
-        None => {
-            return Err(format!(
-                "sbe_var_str_truncated:needed_{end}_actual_{}",
-                bytes.len()
-            ))
-        }
-    };
-    match std::str::from_utf8(slice) {
-        Ok(s) => Ok((s.to_owned(), end)),
-        Err(_) => Err(format!("sbe_var_str_invalid_utf8_at_{start}")),
-    }
+    let s = std::str::from_utf8(slice).map_err(|_| Refusal::InvalidUtf8)?;
+    Ok((s.to_owned(), end))
 }
 
-/// Project one Kalshi Predictions SBE v1 binary frame directly into [`exact::tree::Node`].
-///
-/// Header, delivery fields, repeating groups (`yes_levels`/`no_levels`), variable-length strings
-/// (`market_ticker`, `index_name`, embedded JSON), and Template 34 (`PythValue`) fixed-block
-/// timestamps/values (`rawPrice`, `sourceTsMs`, `publishTsMs`) are decoded directly from raw bytes;
-/// corrupt trailing subtrees emit [`Node::Refused`] while the header stands.
-pub fn project_node(bytes: &[u8]) -> Node {
-    let proj = match decode(bytes) {
-        Ok(p) => p,
-        Err(refusal) => return node_refused(refusal.to_string().as_bytes()),
-    };
+/// Project one Kalshi Predictions SBE v1 binary frame directly into a whole [`exact::tree::Node`],
+/// or return [`Refusal`] when the frame is not valid SBE v1 (zero partial trees).
+pub fn project_node(bytes: &[u8]) -> Result<Node, Refusal> {
+    let proj = decode(bytes)?;
     let mut members = vec![
         member(b"blockLength", node_num(proj.block_length)),
         member(b"templateId", node_num(proj.template.id())),
@@ -319,85 +314,58 @@ pub fn project_node(bytes: &[u8]) -> Node {
     let mut off = SBE_HEADER_LEN + usize::from(proj.block_length);
     match proj.template {
         Template::OrderbookSnapshot => {
-            let mut groups_ok = true;
             for gname in ["yes_levels", "no_levels"] {
-                let gbl = match read_u16_le(bytes, off) {
-                    Ok(v) => usize::from(v),
-                    Err(e) => {
-                        members.push(member(
-                            gname.as_bytes(),
-                            node_refused(e.to_string().as_bytes()),
-                        ));
-                        groups_ok = false;
-                        break;
-                    }
-                };
-                let gcnt = match read_u32_le(bytes, off + 2) {
-                    Some(v) => match usize::try_from(v) {
-                        Ok(n) => n,
-                        Err(_) => {
-                            members.push(member(
-                                gname.as_bytes(),
-                                node_refused(b"sbe_group_count_overflow"),
-                            ));
-                            groups_ok = false;
-                            break;
-                        }
-                    },
-                    None => {
-                        let r = format!("sbe_group_header_truncated_at_{off}");
-                        members.push(member(gname.as_bytes(), node_refused(r.as_bytes())));
-                        groups_ok = false;
-                        break;
-                    }
-                };
+                let gbl = usize::from(read_u16_le(bytes, off)?);
+                let gcnt_u32 = read_u32_le(bytes, off + 2, "sbe_group_header")?;
+                let gcnt = usize::try_from(gcnt_u32).map_err(|_| Refusal::BadFraming {
+                    part: "sbe_group_header",
+                    detail: format!("{gname} count exceeds usize"),
+                })?;
                 off += 6;
-                let total_group_bytes = match gbl.checked_mul(gcnt) {
-                    Some(n) => n,
-                    None => {
-                        members.push(member(
-                            gname.as_bytes(),
-                            node_refused(b"sbe_group_size_overflow"),
-                        ));
-                        groups_ok = false;
-                        break;
-                    }
-                };
-                let end = match off.checked_add(total_group_bytes) {
-                    Some(e) if e <= bytes.len() => e,
-                    Some(_) | None => {
-                        let r = format!("sbe_group_body_truncated:{gname}");
-                        members.push(member(gname.as_bytes(), node_refused(r.as_bytes())));
-                        groups_ok = false;
-                        break;
-                    }
-                };
+                let total_group_bytes =
+                    gbl.checked_mul(gcnt).ok_or_else(|| Refusal::BadFraming {
+                        part: "sbe_group_header",
+                        detail: format!("{gname} size overflow"),
+                    })?;
+                let end =
+                    off.checked_add(total_group_bytes)
+                        .ok_or_else(|| Refusal::BadFraming {
+                            part: "sbe_group_body",
+                            detail: format!("{gname} end overflow"),
+                        })?;
+                if end > bytes.len() {
+                    return Err(Refusal::Truncated {
+                        part: "sbe_group_body",
+                        needed: end,
+                        actual: bytes.len(),
+                    });
+                }
                 let mut items = Vec::new();
-                if gbl >= 10 {
+                if gcnt > 0 && gbl < 10 {
+                    return Err(Refusal::BadFraming {
+                        part: "sbe_group_block_length",
+                        detail: format!(
+                            "{gname} blockLength {gbl} smaller than 10-byte level entry for {gcnt} entries"
+                        ),
+                    });
+                }
+                if gcnt > 0 {
                     items.reserve(gcnt);
                     for idx in 0..gcnt {
                         let base = off + idx * gbl;
-                        match (read_u16_le(bytes, base), read_u64_le(bytes, base + 2)) {
-                            (Ok(px_raw), Ok(qty_raw)) => {
-                                items.push(Node::Array {
-                                    items: vec![node_num(px_raw), node_num(qty_raw)],
-                                });
-                            }
-                            (Err(e), _) | (_, Err(e)) => {
-                                items.push(node_refused(e.to_string().as_bytes()));
-                            }
-                        }
+                        let px_raw = read_u16_le(bytes, base)?;
+                        let qty_raw = read_u64_le(bytes, base + 2)?;
+                        items.push(Node::Array {
+                            items: vec![node_num(px_raw), node_num(qty_raw)],
+                        });
                     }
                 }
                 members.push(member(gname.as_bytes(), Node::Array { items }));
                 off = end;
             }
-            if groups_ok && off < bytes.len() {
-                let ticker_node = match read_sbe_var_str(bytes, off) {
-                    Ok((ticker, _)) => node_text(ticker.as_bytes()),
-                    Err(reason) => node_refused(reason.as_bytes()),
-                };
-                members.push(member(b"market_ticker", ticker_node));
+            if off < bytes.len() {
+                let (ticker, _) = read_sbe_var_str(bytes, off)?;
+                members.push(member(b"market_ticker", node_text(ticker.as_bytes())));
             }
         }
         Template::OrderbookDelta | Template::OrderbookDeltaUser | Template::Trade => {
@@ -405,51 +373,39 @@ pub fn project_node(bytes: &[u8]) -> Node {
                 members.push(member(b"sourceTsMs", node_num(ts)));
             }
             if off < bytes.len() {
-                let ticker_node = match read_sbe_var_str(bytes, off) {
-                    Ok((ticker, _)) => node_text(ticker.as_bytes()),
-                    Err(reason) => node_refused(reason.as_bytes()),
-                };
-                members.push(member(b"market_ticker", ticker_node));
+                let (ticker, _) = read_sbe_var_str(bytes, off)?;
+                members.push(member(b"market_ticker", node_text(ticker.as_bytes())));
             }
         }
         Template::CfBenchmarksValue | Template::CfBenchmarksValue5Hz => {
             if off < bytes.len() {
-                match read_sbe_var_str(bytes, off) {
-                    Ok((index_name, next_off)) => {
-                        members.push(member(b"index_name", node_text(index_name.as_bytes())));
-                        if next_off < bytes.len() {
-                            let payload_node = match read_sbe_var_str(bytes, next_off) {
-                                Ok((json_text, _)) => parse_json_node(json_text.as_bytes()),
-                                Err(reason) => node_refused(reason.as_bytes()),
-                            };
-                            members.push(member(b"payload", payload_node));
-                        }
-                    }
-                    Err(reason) => {
-                        members.push(member(b"index_name", node_refused(reason.as_bytes())));
-                    }
+                let (index_name, next_off) = read_sbe_var_str(bytes, off)?;
+                members.push(member(b"index_name", node_text(index_name.as_bytes())));
+                if next_off < bytes.len() {
+                    let (json_text, _) = read_sbe_var_str(bytes, next_off)?;
+                    let payload_node = parse_json_node(json_text.as_bytes())?;
+                    members.push(member(b"payload", payload_node));
                 }
             }
         }
         Template::PythValue => {
             // Fixed block offsets 40..64: i64 rawPrice, i64 sourceTsMs, i64 publishTsMs.
-            if bytes.len() >= 64 {
-                if let (Ok(raw_px), Ok(src_ts), Ok(pub_ts)) = (
-                    read_i64_le(bytes, 40),
-                    read_i64_le(bytes, 48),
-                    read_i64_le(bytes, 56),
-                ) {
-                    members.push(member(b"rawPrice", node_num(raw_px)));
-                    members.push(member(b"sourceTsMs", node_num(src_ts)));
-                    members.push(member(b"publishTsMs", node_num(pub_ts)));
-                }
+            if usize::from(proj.block_length) < 56 {
+                return Err(Refusal::Truncated {
+                    part: "sbe_pyth_fixed_block",
+                    needed: 64,
+                    actual: off,
+                });
             }
+            let raw_px = read_i64_le(bytes, 40)?;
+            let src_ts = read_i64_le(bytes, 48)?;
+            let pub_ts = read_i64_le(bytes, 56)?;
+            members.push(member(b"rawPrice", node_num(raw_px)));
+            members.push(member(b"sourceTsMs", node_num(src_ts)));
+            members.push(member(b"publishTsMs", node_num(pub_ts)));
             if off < bytes.len() {
-                let sym_node = match read_sbe_var_str(bytes, off) {
-                    Ok((symbol, _)) => node_text(symbol.as_bytes()),
-                    Err(reason) => node_refused(reason.as_bytes()),
-                };
-                members.push(member(b"symbol", sym_node));
+                let (symbol, _) = read_sbe_var_str(bytes, off)?;
+                members.push(member(b"symbol", node_text(symbol.as_bytes())));
             }
         }
         Template::Ticker
@@ -467,5 +423,5 @@ pub fn project_node(bytes: &[u8]) -> Node {
         | Template::CommunicationsOther(_) => {}
     }
 
-    Node::Object { members }
+    Ok(Node::Object { members })
 }
