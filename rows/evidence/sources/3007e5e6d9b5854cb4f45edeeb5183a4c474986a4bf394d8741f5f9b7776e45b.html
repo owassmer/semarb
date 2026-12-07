@@ -1,0 +1,290 @@
+<!-- HTML header for doxygen 1.8.4-->
+<!DOCTYPE html
+    PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+    <meta http-equiv="Content-Type" content="text/xhtml;charset=UTF-8" />
+    <meta http-equiv="X-UA-Compatible" content="IE=9" />
+    <meta name="generator" content="Doxygen 1.8.4" />
+    <title>TWS API v9.72+: Managed Accounts</title>
+    <script type="text/javascript" src="jquery.js"></script>
+    <script type="text/javascript" src="dynsections.js"></script>
+    <link href="https://www.interactivebrokers.com/favicon.ico" rel="shortcut icon">
+    <script>
+        $(document).ready(function () {
+            var picked = getCookie("picked");
+            if (picked != "") {
+                if (!$(this).hasClass("active")) {
+                    var tabNum = $(this).index();
+                    var nthChild = picked;
+                    $("ul#tabs li.active").removeClass("active");
+                    $(this).addClass("active");
+                    $("ul#tab li.active").removeClass("active");
+                    $("ul#tab li:nth-child(" + nthChild + ")").addClass("active");
+                    $("ul#tabs li:nth-child(" + nthChild + ")").addClass("active");
+                    setCookie("picked", nthChild, 1);
+                }
+            }
+            $("ul#tabs li").click(function (e) {
+                if (!$(this).hasClass("active")) {
+                    var tabNum = $(this).index();
+                    var nthChild = tabNum + 1;
+                    $("ul#tabs li.active").removeClass("active");
+                    $(this).addClass("active");
+                    $("ul#tab li.active").removeClass("active");
+                    $("ul#tab li:nth-child(" + nthChild + ")").addClass("active");
+                    setCookie("picked", nthChild, 1);
+                }
+            });
+        });
+        function setCookie(cname, cvalue, exdays) {
+            var d = new Date();
+            d.setTime(d.getTime() + (exdays * 24 * 60 * 60 * 1000));
+            var expires = "expires=" + d.toUTCString();
+            document.cookie = cname + "=" + cvalue + "; " + expires;
+        }
+        function getCookie(cname) {
+            var name = cname + "=";
+            var ca = document.cookie.split(';');
+            for (var i = 0; i < ca.length; i++) {
+                var c = ca[i];
+                while (c.charAt(0) == ' ') c = c.substring(1);
+                if (c.indexOf(name) == 0) return c.substring(name.length, c.length);
+            }
+            return "";
+        }
+        function checkCookie() {
+            var picked = getCookie("picked");
+            if (picked != "") {
+                alert("Welcome again " + picked);
+            } else {
+                //username = prompt("Please enter your name:", "");
+                if (picked != "" && picked != null) {
+                    setCookie("picked", 1, 365);
+                }
+            }
+        }
+    </script>
+    <link href="navtree.css" rel="stylesheet" type="text/css"/>
+<script type="text/javascript" src="resize.js"></script>
+<script type="text/javascript" src="navtree.js"></script>
+<script type="text/javascript">
+  $(document).ready(initResizable);
+  $(window).load(resizeHeight);
+</script>
+    <link href="doxygen.css" rel="stylesheet" type="text/css" />
+    <link href="ib_theme.css" rel="stylesheet" type="text/css"/>
+</head>
+<body>
+    <div id="top"><!-- do not remove this div, it is closed by doxygen! -->
+        <div id="titlearea" style="background-color:black;">
+            <table cellspacing="0" cellpadding="0">
+                <tbody>
+                    <tr>
+                        <td id="projectlogo"><img alt="Logo" src="nav_iblogo.png" /></a></td>
+                        <td style="padding: 0 0 0 1em;">
+                            <ul id="tabs">
+                                <li class="active">C#</li>
+                                <li>Java</li>
+                                <li>VB</li>
+                                <li>C++</li>
+                                <li>Python</li>
+                            </ul>
+                        </td>
+                        <!--BEGIN SS360 SEARCH-->
+                        <td>
+                            <div id="site-search-360" align="right" style="padding-left: 1em;">
+                                <input id="searchBox" type="search" placeholder="Search..." />
+                                <input id="ss360SearchButton" type="submit" />
+                            </div>
+                        </td>
+                        <!--END SS360 SEARCH-->
+                        <div id="contact-us" align="right">
+                            <td><a href="https://www.interactivebrokers.com/en/index.php?f=customerService&p=email"
+                                    style="color:#C7C7C7;font-weight:bold;padding: 0 0 0 1em;">Contact us
+                                </a>
+                            </td>
+                        </div>
+                        <td>
+                            <div id="Banner"
+                                style="background-color:#ffc107; margin-inline: 1rem; padding-inline: 1rem; ">
+                                <p style="color: black; font-size: 14px;">This documentation is now deprecated. Please
+                                    switch to the <a href="https://ibkrcampus.com/ibkr-api-page/trader-workstation-api/" style="font-weight: bold;"
+                                        target="_blank">IBKR Campus</a> for up-to-date information regarding IBKR's API
+                                    solutions.</p>
+                            </div>
+                        </td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+        <!-- end header part -->
+<!-- Generated by Doxygen 1.8.4 -->
+</div><!-- top -->
+<div id="side-nav" class="ui-resizable side-nav-resizable">
+  <div id="nav-tree">
+    <div id="nav-tree-contents">
+      <div id="nav-sync" class="sync"></div>
+    </div>
+  </div>
+  <div id="splitbar" style="-moz-user-select:none;" 
+       class="ui-resizable-handle">
+  </div>
+</div>
+<script type="text/javascript">
+$(document).ready(function(){initNavTree('managed_accounts.html','');});
+</script>
+<div id="doc-content">
+<div class="header">
+  <div class="headertitle">
+<div class="title">Managed Accounts </div>  </div>
+</div><!--header-->
+<div class="contents">
+<div class="textblock"><p>A single user name can handle more than one account. As mentioned in the <a class="el" href="connection.html">Connectivity</a> section, the TWS will automatically send a list of managed accounts once the connection is established. The list can also be fetched via the <a class="el" href="classIBApi_1_1EClient.html#af5dc6607457bc7bca764a49c10de0813">IBApi.EClient.reqManagedAccts</a> method:</p>
+<ul id="tab">
+<li class="active">
+<div class="fragment"><div class="line">            client.reqManagedAccts();</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line">        client.reqManagedAccts();</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line">        client.reqManagedAccts()</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line">    m_pClient-&gt;reqManagedAccts();</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line"><a name="l00001"></a><span class="lineno">    1</span>&#160;        self.reqManagedAccts()</div>
+</div><!-- fragment -->  </li>
+</ul>
+<p>The above will result in a comma separated list of account Ids delivered through <a class="el" href="interfaceIBApi_1_1EWrapper.html#abd7e561f313bcc4c860074906199a46c">IBApi.EWrapper.managedAccounts</a></p>
+<ul id="tab">
+<li class="active">
+<div class="fragment"><div class="line">    <span class="keyword">public</span> <span class="keyword">class </span>EWrapperImpl : EWrapper </div>
+<div class="line">    {</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line">        <span class="keyword">public</span> <span class="keyword">virtual</span> <span class="keywordtype">void</span> managedAccounts(<span class="keywordtype">string</span> accountsList) </div>
+<div class="line">        {</div>
+<div class="line">            Console.WriteLine(<span class="stringliteral">&quot;Account list: &quot;</span>+accountsList);</div>
+<div class="line">        }</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line"><span class="keyword">public</span> <span class="keyword">class </span>EWrapperImpl <span class="keyword">implements</span> EWrapper {</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line">    @Override</div>
+<div class="line">    <span class="keyword">public</span> <span class="keywordtype">void</span> managedAccounts(String accountsList) {</div>
+<div class="line">        System.out.println(<span class="stringliteral">&quot;Account list: &quot;</span> + accountsList);</div>
+<div class="line">    }</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line">    Public Class EWrapperImpl</div>
+<div class="line">        Implements EWrapper</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line">        Public Sub managedAccounts(accountsList As String) Implements IBApi.EWrapper.managedAccounts</div>
+<div class="line">            Console.WriteLine(<span class="stringliteral">&quot;ManagedAccounts - AccountsList [&quot;</span> &amp; accountsList &amp; <span class="stringliteral">&quot;]&quot;</span>)</div>
+<div class="line">        End Sub</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line"><span class="keyword">class </span>TestCppClient : <span class="keyword">public</span> EWrapper</div>
+<div class="line">{</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line"><span class="keywordtype">void</span> TestCppClient::managedAccounts( <span class="keyword">const</span> std::string&amp; accountsList) {</div>
+<div class="line">    printf( <span class="stringliteral">&quot;Account List: %s\n&quot;</span>, accountsList.c_str());</div>
+<div class="line">}</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line"><a name="l00001"></a><span class="lineno">    1</span>&#160;<span class="keyword">class </span>TestWrapper(wrapper.EWrapper):</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line"><a name="l00001"></a><span class="lineno">    1</span>&#160;    <span class="keyword">def </span>managedAccounts(self, accountsList: str):</div>
+<div class="line"><a name="l00002"></a><span class="lineno">    2</span>&#160;        super().managedAccounts(accountsList)</div>
+<div class="line"><a name="l00003"></a><span class="lineno">    3</span>&#160;        print(<span class="stringliteral">&quot;Account list:&quot;</span>, accountsList)</div>
+</div><!-- fragment -->  </li>
+</ul>
+<p><b>Important: </b>whenever your TWS user name handles more than a single account, you will be forced to specify the account Id to which the order needs to be allocated. Failure to do so will result in the order being rejected since the TWS cannot assign the order to a default account.</p>
+<p><br/>
+<br/>
+ </p>
+</div></div><!-- contents -->
+</div><!-- doc-content -->
+<!-- HTML footer for doxygen 1.8.4-->
+<!-- start footer part -->
+<div id="nav-path" class="navpath"><!-- id is needed for treeview function! -->
+  <ul>
+    <li class="footer">This website uses cookies. By navigating through it you agree to the use of cookies. Copyright Interactive Brokers 2016 </li>
+  </ul>
+</div>
+<!--BEGIN !SS360 SEARCH-->
+<script>
+var ss360Config = {
+    /********* General *********/
+    siteId: 'tws-api-doc',
+    animationSpeed: 250,
+    themeColor: '#A02424',
+    showErrors: false,
+    /********* Search Box *********/
+    searchBoxSelector: '#searchBox',
+    searchBoxStyle: {
+        text: {
+            color: '#ffffff',
+            size: '12px',
+        },
+        background: {
+            color: '#000000',
+        },
+        padding: '8px',        
+        icon: {
+            image: undefined,
+        },
+        border: {
+            color: '#464646',
+            radius: '7px',
+        },
+        button: {
+            text: ' ',
+            icon: 'magnifier'
+        }
+    },
+    placeholder: 'Search...',
+    searchButton: '#ss360SearchButton',
+    /********* Search Suggestions *********/
+    showSearchSuggestions: true,
+    suggestionsStyle: {
+        text: {
+            color: '#333333',
+        },
+        background: {
+            color: '#ffffff'
+        },
+        padding: '10px',
+        distanceFromTop: '7px',
+        border: {
+            color: '#dddddd',
+            radius: '7px',
+        },
+    },
+    showImagesSuggestions: true,
+    numSuggestions: 6,
+    maxQuerySuggestions: 3,
+    minChars: 3,
+    highlight: true,
+    /********* Search Results *********/
+    searchResults: undefined,
+    searchResultsCaption: 'We found #COUNT# results for your query "#QUERY#"',
+    numResults: 50,
+    navigation: 'top',
+    highlightQueryTerms: true,
+    showImagesResults: true,
+    showResultLink: true,
+    resultLinksOpenNewTab: false,
+    queryCorrectionText: 'Did you mean "#CORRECTION#"?',
+    noResultsText: 'Sorry, we have not found any matches for your query.',
+    otherContentGroupName: 'Other',
+    ignoreOtherContentGroup: false,
+    moreResultsButton: undefined,
+    moreResultsPagingSize: 50,
+    groupResults: true,
+    loader: {
+        type: 'circle'
+    }
+}
+</script>
+<script src="https://sitesearch360.com/cdn/sitesearch360-v10.min.js"></script>
+<!--END !SS360 SEARCH-->
+</body>
+</html>

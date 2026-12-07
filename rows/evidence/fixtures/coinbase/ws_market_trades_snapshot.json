@@ -1,0 +1,822 @@
+{
+  "captured_utc": "2026-12-07T03:20:40.212386+00:00",
+  "channel": "ws:public",
+  "coordinate_basis": "Initial recent trade print snapshot with microsecond trade time",
+  "encoding": "json",
+  "fixture_id": "coinbase/ws_market_trades_snapshot",
+  "origin": "coinbase",
+  "payload": {
+    "channel": "market_trades",
+    "events": [
+      {
+        "trades": [
+          {
+            "price": "47043.44",
+            "product_id": "BTC-USD",
+            "side": "SELL",
+            "size": "0.00168279",
+            "time": "2026-12-07T03:20:39.854103Z",
+            "trade_id": "1172725342"
+          },
+          {
+            "price": "47043.44",
+            "product_id": "BTC-USD",
+            "side": "SELL",
+            "size": "0.00111901",
+            "time": "2026-12-07T03:20:39.808962Z",
+            "trade_id": "1172725341"
+          },
+          {
+            "price": "47043.44",
+            "product_id": "BTC-USD",
+            "side": "SELL",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:39.808962Z",
+            "trade_id": "1172725340"
+          },
+          {
+            "price": "47047.46",
+            "product_id": "BTC-USD",
+            "side": "SELL",
+            "size": "0.00008749",
+            "time": "2026-12-07T03:20:39.297793Z",
+            "trade_id": "1172725339"
+          },
+          {
+            "price": "47046.87",
+            "product_id": "BTC-USD",
+            "side": "SELL",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:39.297793Z",
+            "trade_id": "1172725338"
+          },
+          {
+            "price": "47046.51",
+            "product_id": "BTC-USD",
+            "side": "SELL",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:39.297793Z",
+            "trade_id": "1172725337"
+          },
+          {
+            "price": "47045.88",
+            "product_id": "BTC-USD",
+            "side": "SELL",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:39.297793Z",
+            "trade_id": "1172725336"
+          },
+          {
+            "price": "47045.49",
+            "product_id": "BTC-USD",
+            "side": "SELL",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:39.297793Z",
+            "trade_id": "1172725335"
+          },
+          {
+            "price": "47044.9",
+            "product_id": "BTC-USD",
+            "side": "SELL",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:39.297793Z",
+            "trade_id": "1172725334"
+          },
+          {
+            "price": "47043.89",
+            "product_id": "BTC-USD",
+            "side": "SELL",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:39.297793Z",
+            "trade_id": "1172725333"
+          },
+          {
+            "price": "47043.89",
+            "product_id": "BTC-USD",
+            "side": "SELL",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:39.297793Z",
+            "trade_id": "1172725332"
+          },
+          {
+            "price": "47042.94",
+            "product_id": "BTC-USD",
+            "side": "SELL",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:39.297793Z",
+            "trade_id": "1172725331"
+          },
+          {
+            "price": "47042.94",
+            "product_id": "BTC-USD",
+            "side": "SELL",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:39.297793Z",
+            "trade_id": "1172725330"
+          },
+          {
+            "price": "47042.93",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00000008",
+            "time": "2026-12-07T03:20:39.251565Z",
+            "trade_id": "1172725329"
+          },
+          {
+            "price": "47041.99",
+            "product_id": "BTC-USD",
+            "side": "SELL",
+            "size": "0.02530647",
+            "time": "2026-12-07T03:20:38.854326Z",
+            "trade_id": "1172725328"
+          },
+          {
+            "price": "47041.99",
+            "product_id": "BTC-USD",
+            "side": "SELL",
+            "size": "0.00061392",
+            "time": "2026-12-07T03:20:38.808949Z",
+            "trade_id": "1172725327"
+          },
+          {
+            "price": "47041.99",
+            "product_id": "BTC-USD",
+            "side": "SELL",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:38.808949Z",
+            "trade_id": "1172725326"
+          },
+          {
+            "price": "47041.99",
+            "product_id": "BTC-USD",
+            "side": "SELL",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:38.808949Z",
+            "trade_id": "1172725325"
+          },
+          {
+            "price": "47041.98",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00000003",
+            "time": "2026-12-07T03:20:38.625981Z",
+            "trade_id": "1172725324"
+          },
+          {
+            "price": "47044.24",
+            "product_id": "BTC-USD",
+            "side": "SELL",
+            "size": "0.01416335",
+            "time": "2026-12-07T03:20:38.441134Z",
+            "trade_id": "1172725323"
+          },
+          {
+            "price": "47043.95",
+            "product_id": "BTC-USD",
+            "side": "SELL",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:38.441134Z",
+            "trade_id": "1172725322"
+          },
+          {
+            "price": "47043.89",
+            "product_id": "BTC-USD",
+            "side": "SELL",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:38.441134Z",
+            "trade_id": "1172725321"
+          },
+          {
+            "price": "47042.71",
+            "product_id": "BTC-USD",
+            "side": "SELL",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:38.441134Z",
+            "trade_id": "1172725320"
+          },
+          {
+            "price": "47042.31",
+            "product_id": "BTC-USD",
+            "side": "SELL",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:38.441134Z",
+            "trade_id": "1172725319"
+          },
+          {
+            "price": "47041.99",
+            "product_id": "BTC-USD",
+            "side": "SELL",
+            "size": "0.01895",
+            "time": "2026-12-07T03:20:38.441134Z",
+            "trade_id": "1172725318"
+          },
+          {
+            "price": "47041.03",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:38.373019Z",
+            "trade_id": "1172725317"
+          },
+          {
+            "price": "47041.03",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:38.373019Z",
+            "trade_id": "1172725316"
+          },
+          {
+            "price": "47041.98",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:38.373019Z",
+            "trade_id": "1172725315"
+          },
+          {
+            "price": "47041.98",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:38.373019Z",
+            "trade_id": "1172725314"
+          },
+          {
+            "price": "47042.93",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:38.373019Z",
+            "trade_id": "1172725313"
+          },
+          {
+            "price": "47042.93",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:38.373019Z",
+            "trade_id": "1172725312"
+          },
+          {
+            "price": "47043.88",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:38.373019Z",
+            "trade_id": "1172725311"
+          },
+          {
+            "price": "47043.88",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:38.373019Z",
+            "trade_id": "1172725310"
+          },
+          {
+            "price": "47044.8",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.000024",
+            "time": "2026-12-07T03:20:38.211802Z",
+            "trade_id": "1172725309"
+          },
+          {
+            "price": "47044.83",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:38.211802Z",
+            "trade_id": "1172725308"
+          },
+          {
+            "price": "47044.83",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:38.211802Z",
+            "trade_id": "1172725307"
+          },
+          {
+            "price": "47045.78",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:38.211802Z",
+            "trade_id": "1172725306"
+          },
+          {
+            "price": "47045.78",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:38.211802Z",
+            "trade_id": "1172725305"
+          },
+          {
+            "price": "47045.98",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00000007",
+            "time": "2026-12-07T03:20:38.209695Z",
+            "trade_id": "1172725304"
+          },
+          {
+            "price": "47046.73",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:38.206616Z",
+            "trade_id": "1172725303"
+          },
+          {
+            "price": "47046.73",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:38.206616Z",
+            "trade_id": "1172725302"
+          },
+          {
+            "price": "47047.41",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.01055511",
+            "time": "2026-12-07T03:20:38.206201Z",
+            "trade_id": "1172725301"
+          },
+          {
+            "price": "47047.42",
+            "product_id": "BTC-USD",
+            "side": "SELL",
+            "size": "0.0003996",
+            "time": "2026-12-07T03:20:37.88912Z",
+            "trade_id": "1172725300"
+          },
+          {
+            "price": "47047.68",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.09796849",
+            "time": "2026-12-07T03:20:37.862191Z",
+            "trade_id": "1172725299"
+          },
+          {
+            "price": "47047.68",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:37.862191Z",
+            "trade_id": "1172725298"
+          },
+          {
+            "price": "47047.68",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:37.862191Z",
+            "trade_id": "1172725297"
+          },
+          {
+            "price": "47048.63",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:37.741391Z",
+            "trade_id": "1172725296"
+          },
+          {
+            "price": "47048.63",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:37.741391Z",
+            "trade_id": "1172725295"
+          },
+          {
+            "price": "47049.58",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:37.737561Z",
+            "trade_id": "1172725294"
+          },
+          {
+            "price": "47049.58",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:37.737561Z",
+            "trade_id": "1172725293"
+          },
+          {
+            "price": "47050.6",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00001959",
+            "time": "2026-12-07T03:20:37.737561Z",
+            "trade_id": "1172725292"
+          },
+          {
+            "price": "47050.6",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.0002",
+            "time": "2026-12-07T03:20:37.712667Z",
+            "trade_id": "1172725291"
+          },
+          {
+            "price": "47050.81",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:37.704012Z",
+            "trade_id": "1172725290"
+          },
+          {
+            "price": "47051.86",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00003918",
+            "time": "2026-12-07T03:20:37.704012Z",
+            "trade_id": "1172725289"
+          },
+          {
+            "price": "47051.86",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00018041",
+            "time": "2026-12-07T03:20:37.703854Z",
+            "trade_id": "1172725288"
+          },
+          {
+            "price": "47051.86",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:37.703854Z",
+            "trade_id": "1172725287"
+          },
+          {
+            "price": "47052.42",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:37.606161Z",
+            "trade_id": "1172725286"
+          },
+          {
+            "price": "47052.9",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.000024",
+            "time": "2026-12-07T03:20:37.605696Z",
+            "trade_id": "1172725285"
+          },
+          {
+            "price": "47052.96",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:37.605696Z",
+            "trade_id": "1172725284"
+          },
+          {
+            "price": "47053.91",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:37.601933Z",
+            "trade_id": "1172725283"
+          },
+          {
+            "price": "47053.91",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00003918",
+            "time": "2026-12-07T03:20:37.601933Z",
+            "trade_id": "1172725282"
+          },
+          {
+            "price": "47053.91",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00018041",
+            "time": "2026-12-07T03:20:37.598111Z",
+            "trade_id": "1172725281"
+          },
+          {
+            "price": "47053.91",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:37.598111Z",
+            "trade_id": "1172725280"
+          },
+          {
+            "price": "47054.86",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00003918",
+            "time": "2026-12-07T03:20:37.595027Z",
+            "trade_id": "1172725279"
+          },
+          {
+            "price": "47054.88",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:37.595027Z",
+            "trade_id": "1172725278"
+          },
+          {
+            "price": "47055.33",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021946",
+            "time": "2026-12-07T03:20:37.563252Z",
+            "trade_id": "1172725277"
+          },
+          {
+            "price": "47055.33",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00000005",
+            "time": "2026-12-07T03:20:37.559594Z",
+            "trade_id": "1172725276"
+          },
+          {
+            "price": "47055.34",
+            "product_id": "BTC-USD",
+            "side": "SELL",
+            "size": "0.00083251",
+            "time": "2026-12-07T03:20:37.412658Z",
+            "trade_id": "1172725275"
+          },
+          {
+            "price": "47055.34",
+            "product_id": "BTC-USD",
+            "side": "SELL",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:37.412658Z",
+            "trade_id": "1172725274"
+          },
+          {
+            "price": "47055.33",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00000008",
+            "time": "2026-12-07T03:20:37.215397Z",
+            "trade_id": "1172725273"
+          },
+          {
+            "price": "47054.86",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00018041",
+            "time": "2026-12-07T03:20:36.950917Z",
+            "trade_id": "1172725272"
+          },
+          {
+            "price": "47054.86",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:36.950917Z",
+            "trade_id": "1172725271"
+          },
+          {
+            "price": "47054.86",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00003918",
+            "time": "2026-12-07T03:20:36.79261Z",
+            "trade_id": "1172725270"
+          },
+          {
+            "price": "47054.86",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00018041",
+            "time": "2026-12-07T03:20:36.792478Z",
+            "trade_id": "1172725269"
+          },
+          {
+            "price": "47054.86",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:36.792478Z",
+            "trade_id": "1172725268"
+          },
+          {
+            "price": "47055.97",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00971118",
+            "time": "2026-12-07T03:20:36.788572Z",
+            "trade_id": "1172725267"
+          },
+          {
+            "price": "47055.97",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.02217362",
+            "time": "2026-12-07T03:20:36.78848Z",
+            "trade_id": "1172725266"
+          },
+          {
+            "price": "47056.72",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00006014",
+            "time": "2026-12-07T03:20:36.78848Z",
+            "trade_id": "1172725265"
+          },
+          {
+            "price": "47056.72",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:36.78848Z",
+            "trade_id": "1172725264"
+          },
+          {
+            "price": "47056.72",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00014003",
+            "time": "2026-12-07T03:20:36.78848Z",
+            "trade_id": "1172725263"
+          },
+          {
+            "price": "47056.72",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00007941",
+            "time": "2026-12-07T03:20:36.278132Z",
+            "trade_id": "1172725262"
+          },
+          {
+            "price": "47056.72",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00000007",
+            "time": "2026-12-07T03:20:36.203075Z",
+            "trade_id": "1172725261"
+          },
+          {
+            "price": "47056.72",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00000008",
+            "time": "2026-12-07T03:20:35.11254Z",
+            "trade_id": "1172725260"
+          },
+          {
+            "price": "47057.88",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:34.826697Z",
+            "trade_id": "1172725259"
+          },
+          {
+            "price": "47058.2",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:34.826697Z",
+            "trade_id": "1172725258"
+          },
+          {
+            "price": "47058.83",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:34.743353Z",
+            "trade_id": "1172725257"
+          },
+          {
+            "price": "47059.15",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00003918",
+            "time": "2026-12-07T03:20:34.743353Z",
+            "trade_id": "1172725256"
+          },
+          {
+            "price": "47059.15",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00018041",
+            "time": "2026-12-07T03:20:34.739939Z",
+            "trade_id": "1172725255"
+          },
+          {
+            "price": "47059.78",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:34.739939Z",
+            "trade_id": "1172725254"
+          },
+          {
+            "price": "47060.1",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:34.735387Z",
+            "trade_id": "1172725253"
+          },
+          {
+            "price": "47060.73",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:34.73468Z",
+            "trade_id": "1172725252"
+          },
+          {
+            "price": "47061.68",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:34.73468Z",
+            "trade_id": "1172725251"
+          },
+          {
+            "price": "47057.72",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:34.731621Z",
+            "trade_id": "1172725250"
+          },
+          {
+            "price": "47057.72",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:34.731621Z",
+            "trade_id": "1172725249"
+          },
+          {
+            "price": "47058.67",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00013195",
+            "time": "2026-12-07T03:20:34.731621Z",
+            "trade_id": "1172725248"
+          },
+          {
+            "price": "47058.67",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00008764",
+            "time": "2026-12-07T03:20:34.73156Z",
+            "trade_id": "1172725247"
+          },
+          {
+            "price": "47059.34",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00011236",
+            "time": "2026-12-07T03:20:34.73156Z",
+            "trade_id": "1172725246"
+          },
+          {
+            "price": "47059.34",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00010723",
+            "time": "2026-12-07T03:20:34.731165Z",
+            "trade_id": "1172725245"
+          },
+          {
+            "price": "47060.03",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:34.731165Z",
+            "trade_id": "1172725244"
+          },
+          {
+            "price": "47060.29",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00021959",
+            "time": "2026-12-07T03:20:34.731165Z",
+            "trade_id": "1172725243"
+          }
+        ],
+        "type": "snapshot"
+      }
+    ],
+    "sequence_num": 10,
+    "timestamp": "2026-12-07T03:20:40.125284645Z"
+  },
+  "payload_sha256": "33387b3d0487f89550ea1c54d4913c5588b346e4e2b1508e89f3337521a7c093",
+  "source_ref": "wss://advanced-trade-ws.coinbase.com"
+}

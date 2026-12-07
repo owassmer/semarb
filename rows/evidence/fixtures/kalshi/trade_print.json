@@ -1,0 +1,29 @@
+{
+  "captured_utc": "2026-12-07T01:58:40.252657+00:00",
+  "channel": "ws/v2:trade",
+  "coordinate_basis": "Executed public trade print with price, count, taker_side, ts_ms",
+  "encoding": "json",
+  "fixture_id": "kalshi/trade_print",
+  "origin": "kalshi",
+  "payload": {
+    "msg": {
+      "count_fp": "96.00",
+      "is_block_trade": false,
+      "market_ticker": "KXNBASPREAD-26DEC06LACMIN-MIN8",
+      "no_price_dollars": "0.8000",
+      "taker_book_side": "ask",
+      "taker_outcome_side": "no",
+      "taker_side": "no",
+      "trade_id": "072b76dc-b3e9-b038-60b5-055560572721",
+      "ts": 1796608720,
+      "ts_ms": 1796608720161,
+      "yes_price_dollars": "0.2000"
+    },
+    "sending_ts_ms": 1796608720162,
+    "seq": 1176005,
+    "sid": 1,
+    "type": "trade"
+  },
+  "payload_sha256": "51d9d7b20d8e2ab8fa419d89726dad9441d817845131cda5bbed57a7694d5f28",
+  "source_ref": "data/records/records-1796608720219717000.jsonl.zst#L4"
+}

@@ -1,0 +1,20 @@
+{
+  "captured_utc": "2026-12-07T03:22:34.859990+00:00",
+  "channel": "tws:session",
+  "coordinate_basis": "TWS v187 NUL-delimited text frame msgId=9",
+  "decoded_wire_fields": {
+    "fields": [
+      "9",
+      "1",
+      "1"
+    ],
+    "msgId": 9
+  },
+  "encoding": "tws_text",
+  "fixture_id": "ibkr/tws_v187_frame_1",
+  "origin": "ibkr",
+  "payload_b64": "OQAxADEA",
+  "payload_len": 6,
+  "payload_sha256": "ed57d9955bb668b399c223388e9f6a9c4a2c8d587b7942be417c278a64acf53c",
+  "source_ref": "tcp://127.0.0.1:4001"
+}

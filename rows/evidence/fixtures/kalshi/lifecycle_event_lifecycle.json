@@ -1,0 +1,24 @@
+{
+  "captured_utc": "2026-12-07T01:58:43.067496+00:00",
+  "channel": "ws/v2:market_lifecycle_v2",
+  "coordinate_basis": "Event-level lifecycle publication",
+  "encoding": "json",
+  "fixture_id": "kalshi/lifecycle_event_lifecycle",
+  "origin": "kalshi",
+  "payload": {
+    "msg": {
+      "collateral_return_type": "",
+      "event_ticker": "KXNBATEAMTOTAL-26DEC07GSWNOP",
+      "exchange_index": 3,
+      "series_ticker": "KXNBATEAMTOTAL",
+      "subtitle": "",
+      "title": "Golden State vs New Orleans: Team Total"
+    },
+    "sending_ts_ms": 1796608723012,
+    "seq": 15790,
+    "sid": 1,
+    "type": "event_lifecycle"
+  },
+  "payload_sha256": "97fa61614a31b1f8e1b5827f949f2ce2a8a67e5240265ad7f6f09d055531f385",
+  "source_ref": "data/records/records-1796608720219717000.jsonl.zst#L776"
+}

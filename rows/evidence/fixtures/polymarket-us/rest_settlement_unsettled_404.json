@@ -1,0 +1,15 @@
+{
+  "captured_utc": "2026-12-07T03:21:07.089508+00:00",
+  "channel": "rest:market_settlement",
+  "coordinate_basis": "Unsettled market response (HTTP 404 code 5: settlement not yet published)",
+  "encoding": "json",
+  "fixture_id": "polymarket-us/rest_settlement_unsettled_404",
+  "origin": "polymarket-us",
+  "payload": {
+    "code": 5,
+    "details": [],
+    "message": "Settlement not found for market aachc-nfl-wins-2027-01-10-buf-12pt5wins"
+  },
+  "payload_sha256": "e45eb283220346e5199a88549330d78dfa7913e3692e6f8ac467c2f8c0653f78",
+  "source_ref": "https://gateway.polymarket.us/v1/markets/aachc-nfl-wins-2027-01-10-buf-12pt5wins/settlement (HTTP 404)"
+}

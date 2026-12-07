@@ -1,0 +1,26 @@
+{
+  "captured_utc": "2026-12-07T02:00:00.705831+00:00",
+  "channel": "ws/v2:market_lifecycle_v2",
+  "coordinate_basis": "Listing terms update fixing strike/metadata",
+  "encoding": "json",
+  "fixture_id": "kalshi/lifecycle_metadata_updated",
+  "origin": "kalshi",
+  "payload": {
+    "msg": {
+      "custom_strike": {
+        "round_digits": "2"
+      },
+      "event_type": "metadata_updated",
+      "floor_strike": 46550.72,
+      "market_ticker": "KXBTC15M-26DEC062115-15",
+      "strike_type": "greater_or_equal",
+      "yes_sub_title": "Target Price: $46,550.72"
+    },
+    "sending_ts_ms": 1796608800695,
+    "seq": 16070,
+    "sid": 1,
+    "type": "market_lifecycle_v2"
+  },
+  "payload_sha256": "7cef7d51b9bb79c930a2192014db0cecaa8a010d71c1801da11808fcbe6a6750",
+  "source_ref": "data/records/records-1796608720219717000.jsonl.zst#L25524"
+}

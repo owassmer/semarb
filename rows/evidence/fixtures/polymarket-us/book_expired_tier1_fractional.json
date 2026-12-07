@@ -1,0 +1,73 @@
+{
+  "captured_utc": "2026-12-07T01:16:36.694874+00:00",
+  "channel": "ws/markets:books",
+  "coordinate_basis": "Expired market book carrying EVENT_TIER_1 interior fractional settlement price",
+  "encoding": "json",
+  "fixture_id": "polymarket-us/book_expired_tier1_fractional",
+  "origin": "polymarket-us",
+  "payload": {
+    "marketData": {
+      "bids": [],
+      "marketSlug": "astatc-setkameua-lanand-senmyk-2026-12-06-sw1",
+      "offers": [],
+      "state": "MARKET_STATE_EXPIRED",
+      "stats": {
+        "currentPx": {
+          "currency": "USD",
+          "value": "0.9800"
+        },
+        "highPx": {
+          "currency": "USD",
+          "value": "0.9800"
+        },
+        "highSetTime": "2026-12-06T08:05:04.177800302Z",
+        "lastPriceSample": {
+          "longPx": {
+            "currency": "USD",
+            "value": "0.9800"
+          },
+          "shortPx": {
+            "currency": "USD",
+            "value": "0.02"
+          },
+          "ts": "2026-12-06T08:08:11.812631438Z"
+        },
+        "lastTradePx": {
+          "currency": "USD",
+          "value": "0.9800"
+        },
+        "lastTradeQty": "0.0100",
+        "lastTradeSetTime": "2026-12-06T08:05:04.177800302Z",
+        "lowPx": {
+          "currency": "USD",
+          "value": "0.0600"
+        },
+        "lowSetTime": "2026-12-06T03:59:22.875353260Z",
+        "notionalSetTime": "2026-12-06T08:05:04.177800302Z",
+        "notionalTraded": {
+          "currency": "USD",
+          "value": "0.5830"
+        },
+        "openInterest": "0.0000",
+        "openInterestSetTime": "2026-12-06T08:08:09.495397967Z",
+        "openPx": {
+          "currency": "USD",
+          "value": "0.0600"
+        },
+        "openSetTime": "2026-12-06T03:59:22.875353260Z",
+        "settlementPriceCalculationMethod": "SETTLEMENT_PRICE_CALCULATION_METHOD_EVENT_TIER_1",
+        "settlementPx": {
+          "currency": "USD",
+          "value": "0.5000"
+        },
+        "settlementSetTime": "2026-12-06T08:08:11.812631438Z",
+        "sharesTraded": "1.8600"
+      },
+      "transactTime": "2026-12-06T08:08:11.812631438Z"
+    },
+    "requestId": "books-1796606192844",
+    "subscriptionType": "SUBSCRIPTION_TYPE_MARKET_DATA"
+  },
+  "payload_sha256": "198e9d80284f5365351ac0395481db9cb349f3e59837f4dcdb88a9dcae076052",
+  "source_ref": "data/records/records-1796606196591676000.jsonl.zst#L1035"
+}

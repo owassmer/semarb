@@ -1,0 +1,47 @@
+{
+  "captured_utc": "2026-12-07T01:58:43.067507+00:00",
+  "channel": "ws/v2:market_lifecycle_v2",
+  "coordinate_basis": "Market listing created transition",
+  "encoding": "json",
+  "fixture_id": "kalshi/lifecycle_created",
+  "origin": "kalshi",
+  "payload": {
+    "msg": {
+      "additional_metadata": {
+        "can_close_early": true,
+        "custom_strike": {
+          "basketball_team": "502c629b-4da7-40fd-92ab-20cb55411c35"
+        },
+        "event_ticker": "KXNBATEAMTOTAL-26DEC07GSWNOP",
+        "expected_expiration_ts": 1796702400,
+        "floor_strike": 98.5,
+        "name": "Golden State over 98.5 points",
+        "no_sub_title": "Golden State over 98.5 points",
+        "rules_primary": "If Golden State scores more than 98.5 points in the Golden State vs New Orleans Pro Basketball game originally scheduled for Dec 7, 2026, then the market resolves to Yes.",
+        "rules_secondary": "If the game is postponed but begins within 48 hours of its originally scheduled start time, the market will remain open and resolve based on the official final result. If the game is cancelled or not started within 48 hours of its originally scheduled start, all markets will resolve to a fair price. If the game is postponed or abandoned after play starts and does not resume within 48 hours, markets on totals already reached resolve to Yes.\n\nKalshi is not affiliated, associated, authorized, endorsed by, or in any way officially connected with the Governing League. All trademarks, logos, and brand names are the property of their respective owners.",
+        "strike_type": "greater",
+        "title": "Golden State over 98.5 points scored",
+        "yes_sub_title": "Golden State over 98.5 points"
+      },
+      "close_ts": 1796864400,
+      "event_type": "created",
+      "exchange_index": 3,
+      "market_ticker": "KXNBATEAMTOTAL-26DEC07GSWNOP-GSW99",
+      "open_ts": 1796609008,
+      "price_level_structure": "linear_cent",
+      "price_ranges": [
+        {
+          "end": "1.0000",
+          "start": "0.0000",
+          "step": "0.0100"
+        }
+      ]
+    },
+    "sending_ts_ms": 1796608723012,
+    "seq": 15791,
+    "sid": 1,
+    "type": "market_lifecycle_v2"
+  },
+  "payload_sha256": "3e24242fd0f2e517ef6fb68e187877c7f9f8be61929a2e693d0b4c5286ea7ee7",
+  "source_ref": "data/records/records-1796608720219717000.jsonl.zst#L777"
+}

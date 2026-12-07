@@ -1,0 +1,34 @@
+{
+  "captured_utc": "2026-12-07T03:20:40.211863+00:00",
+  "channel": "ws:public",
+  "coordinate_basis": "Product operational status and trading increments",
+  "encoding": "json",
+  "fixture_id": "coinbase/ws_status",
+  "origin": "coinbase",
+  "payload": {
+    "channel": "status",
+    "events": [
+      {
+        "products": [
+          {
+            "base_currency": "BTC",
+            "base_increment": "0.00000001",
+            "display_name": "BTC/USD",
+            "id": "BTC-USD",
+            "min_market_funds": "1",
+            "product_type": "SPOT",
+            "quote_currency": "USD",
+            "quote_increment": "0.01",
+            "status": "online",
+            "status_message": ""
+          }
+        ],
+        "type": "snapshot"
+      }
+    ],
+    "sequence_num": 1,
+    "timestamp": "2026-12-07T03:20:40.124958822Z"
+  },
+  "payload_sha256": "d658ed7a7e7b969176ed183dab4004b1213fbd3e0d986ff3f3325819351ea1a4",
+  "source_ref": "wss://advanced-trade-ws.coinbase.com"
+}

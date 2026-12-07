@@ -1,0 +1,38 @@
+{
+  "captured_utc": "2026-12-07T03:20:40.328123+00:00",
+  "channel": "ws:public",
+  "coordinate_basis": "Incremental public trade print batch",
+  "encoding": "json",
+  "fixture_id": "coinbase/ws_market_trades_update",
+  "origin": "coinbase",
+  "payload": {
+    "channel": "market_trades",
+    "events": [
+      {
+        "trades": [
+          {
+            "price": "47043.43",
+            "product_id": "BTC-USD",
+            "side": "BUY",
+            "size": "0.00000008",
+            "time": "2026-12-07T03:20:40.312344Z",
+            "trade_id": "1172725344"
+          },
+          {
+            "price": "47043.44",
+            "product_id": "BTC-USD",
+            "side": "SELL",
+            "size": "0.00126",
+            "time": "2026-12-07T03:20:40.263775Z",
+            "trade_id": "1172725343"
+          }
+        ],
+        "type": "update"
+      }
+    ],
+    "sequence_num": 20,
+    "timestamp": "2026-12-07T03:20:40.325069332Z"
+  },
+  "payload_sha256": "abf0efefc77a0aac9027ac149e2f8ba0438951219fbfe76ae4cc4bf9b86ef497",
+  "source_ref": "wss://advanced-trade-ws.coinbase.com"
+}

@@ -1,0 +1,21 @@
+{
+  "captured_utc": "2026-12-07T01:14:35.562588+00:00",
+  "channel": "ws/v2:market_lifecycle_v2",
+  "coordinate_basis": "Market listing activated transition",
+  "encoding": "json",
+  "fixture_id": "kalshi/lifecycle_activated",
+  "origin": "kalshi",
+  "payload": {
+    "msg": {
+      "event_type": "activated",
+      "is_deactivated": false,
+      "market_ticker": "KXNHLFIRSTGOAL-26DEC06WPGANA-ANAAGREER18"
+    },
+    "sending_ts_ms": 1796606075542,
+    "seq": 6148,
+    "sid": 1,
+    "type": "market_lifecycle_v2"
+  },
+  "payload_sha256": "1e0d5a1a784f14fe1bb7dc77ab67e72df9d2cc0eedad3aa1adf241c479216c2e",
+  "source_ref": "data/records/records-1796605373832132000.jsonl.zst#L567408"
+}

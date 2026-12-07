@@ -1,0 +1,517 @@
+<!-- HTML header for doxygen 1.8.4-->
+<!DOCTYPE html
+    PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+    <meta http-equiv="Content-Type" content="text/xhtml;charset=UTF-8" />
+    <meta http-equiv="X-UA-Compatible" content="IE=9" />
+    <meta name="generator" content="Doxygen 1.8.4" />
+    <title>TWS API v9.72+: Placing Orders</title>
+    <script type="text/javascript" src="jquery.js"></script>
+    <script type="text/javascript" src="dynsections.js"></script>
+    <link href="https://www.interactivebrokers.com/favicon.ico" rel="shortcut icon">
+    <script>
+        $(document).ready(function () {
+            var picked = getCookie("picked");
+            if (picked != "") {
+                if (!$(this).hasClass("active")) {
+                    var tabNum = $(this).index();
+                    var nthChild = picked;
+                    $("ul#tabs li.active").removeClass("active");
+                    $(this).addClass("active");
+                    $("ul#tab li.active").removeClass("active");
+                    $("ul#tab li:nth-child(" + nthChild + ")").addClass("active");
+                    $("ul#tabs li:nth-child(" + nthChild + ")").addClass("active");
+                    setCookie("picked", nthChild, 1);
+                }
+            }
+            $("ul#tabs li").click(function (e) {
+                if (!$(this).hasClass("active")) {
+                    var tabNum = $(this).index();
+                    var nthChild = tabNum + 1;
+                    $("ul#tabs li.active").removeClass("active");
+                    $(this).addClass("active");
+                    $("ul#tab li.active").removeClass("active");
+                    $("ul#tab li:nth-child(" + nthChild + ")").addClass("active");
+                    setCookie("picked", nthChild, 1);
+                }
+            });
+        });
+        function setCookie(cname, cvalue, exdays) {
+            var d = new Date();
+            d.setTime(d.getTime() + (exdays * 24 * 60 * 60 * 1000));
+            var expires = "expires=" + d.toUTCString();
+            document.cookie = cname + "=" + cvalue + "; " + expires;
+        }
+        function getCookie(cname) {
+            var name = cname + "=";
+            var ca = document.cookie.split(';');
+            for (var i = 0; i < ca.length; i++) {
+                var c = ca[i];
+                while (c.charAt(0) == ' ') c = c.substring(1);
+                if (c.indexOf(name) == 0) return c.substring(name.length, c.length);
+            }
+            return "";
+        }
+        function checkCookie() {
+            var picked = getCookie("picked");
+            if (picked != "") {
+                alert("Welcome again " + picked);
+            } else {
+                //username = prompt("Please enter your name:", "");
+                if (picked != "" && picked != null) {
+                    setCookie("picked", 1, 365);
+                }
+            }
+        }
+    </script>
+    <link href="navtree.css" rel="stylesheet" type="text/css"/>
+<script type="text/javascript" src="resize.js"></script>
+<script type="text/javascript" src="navtree.js"></script>
+<script type="text/javascript">
+  $(document).ready(initResizable);
+  $(window).load(resizeHeight);
+</script>
+    <link href="doxygen.css" rel="stylesheet" type="text/css" />
+    <link href="ib_theme.css" rel="stylesheet" type="text/css"/>
+</head>
+<body>
+    <div id="top"><!-- do not remove this div, it is closed by doxygen! -->
+        <div id="titlearea" style="background-color:black;">
+            <table cellspacing="0" cellpadding="0">
+                <tbody>
+                    <tr>
+                        <td id="projectlogo"><img alt="Logo" src="nav_iblogo.png" /></a></td>
+                        <td style="padding: 0 0 0 1em;">
+                            <ul id="tabs">
+                                <li class="active">C#</li>
+                                <li>Java</li>
+                                <li>VB</li>
+                                <li>C++</li>
+                                <li>Python</li>
+                            </ul>
+                        </td>
+                        <!--BEGIN SS360 SEARCH-->
+                        <td>
+                            <div id="site-search-360" align="right" style="padding-left: 1em;">
+                                <input id="searchBox" type="search" placeholder="Search..." />
+                                <input id="ss360SearchButton" type="submit" />
+                            </div>
+                        </td>
+                        <!--END SS360 SEARCH-->
+                        <div id="contact-us" align="right">
+                            <td><a href="https://www.interactivebrokers.com/en/index.php?f=customerService&p=email"
+                                    style="color:#C7C7C7;font-weight:bold;padding: 0 0 0 1em;">Contact us
+                                </a>
+                            </td>
+                        </div>
+                        <td>
+                            <div id="Banner"
+                                style="background-color:#ffc107; margin-inline: 1rem; padding-inline: 1rem; ">
+                                <p style="color: black; font-size: 14px;">This documentation is now deprecated. Please
+                                    switch to the <a href="https://ibkrcampus.com/ibkr-api-page/trader-workstation-api/" style="font-weight: bold;"
+                                        target="_blank">IBKR Campus</a> for up-to-date information regarding IBKR's API
+                                    solutions.</p>
+                            </div>
+                        </td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+        <!-- end header part -->
+<!-- Generated by Doxygen 1.8.4 -->
+</div><!-- top -->
+<div id="side-nav" class="ui-resizable side-nav-resizable">
+  <div id="nav-tree">
+    <div id="nav-tree-contents">
+      <div id="nav-sync" class="sync"></div>
+    </div>
+  </div>
+  <div id="splitbar" style="-moz-user-select:none;" 
+       class="ui-resizable-handle">
+  </div>
+</div>
+<script type="text/javascript">
+$(document).ready(function(){initNavTree('order_submission.html','');});
+</script>
+<div id="doc-content">
+<div class="header">
+  <div class="headertitle">
+<div class="title">Placing Orders </div>  </div>
+</div><!--header-->
+<div class="contents">
+<div class="textblock"><h1><a class="anchor" id="next_valid_id"></a>
+The Next Valid Identifier</h1>
+<p>Perhaps the most important event received after successfully connecting to the TWS is the <a class="el" href="interfaceIBApi_1_1EWrapper.html#a09c07727efd297e438690ab42838d332">IBApi.EWrapper.nextValidId</a>, which is also triggered after invoking the <a class="el" href="classIBApi_1_1EClient.html#aecea365530f40e7b56529238c9dd2f4a">IBApi.EClient.reqIds</a> method. As its name indicates, the nextValidId event provides the next valid identifier needed to place an order. This identifier is nothing more than the next number in the sequence. This means that if there is a single client application submitting orders to an account, it does not have to obtain a new valid identifier every time it needs to submit a new order. It is enough to increase the last value received from the nextValidId method by one. For example, if the valid identifier for your first API order is 1, the next valid identifier would be 2 and so on.</p>
+<p>However if there are multiple client applications connected to one account, it is necessary to use an order ID with new orders which is greater than all previous order IDs returned to the client application in openOrder or orderStatus callbacks. For instance, if the client is set as the Master client, it will automatically receive order status and trade callbacks from orders placed from other clients. In such a case, any orderID used in placeOrder must be greater than the orderIDs returned in these status callbacks. Alternatively if the function reqAllOpenOrders is used by a client, subsequent orders placed by that client must have order IDs greater than the order IDs of all orders returned because of that function call. You can always use the <a class="el" href="classIBApi_1_1EClient.html#aecea365530f40e7b56529238c9dd2f4a">IBApi.EClient.reqIds</a> method in the event that your client application loses track of the sequence.</p>
+<ul id="tab">
+<li class="active">
+<div class="fragment"><div class="line">            <span class="comment">//The parameter is always ignored.</span></div>
+<div class="line">            client.reqIds(-1);</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line">        <span class="comment">//The parameter is always ignored.</span></div>
+<div class="line">        client.reqIds(-1);</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line">        <span class="stringliteral">&#39;The parameter Is always ignored.</span></div>
+<div class="line"><span class="stringliteral">        client.reqIds(-1)</span></div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line">    <span class="comment">//The parameter is always ignored.</span></div>
+<div class="line">    m_pClient-&gt;reqIds(-1);</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line"><a name="l00001"></a><span class="lineno">    1</span>&#160;        <span class="comment"># The parameter is always ignored.</span></div>
+<div class="line"><a name="l00002"></a><span class="lineno">    2</span>&#160;        self.reqIds(-1)</div>
+</div><!-- fragment -->  </li>
+</ul>
+<p>The above will result in <a class="el" href="interfaceIBApi_1_1EWrapper.html#a09c07727efd297e438690ab42838d332">IBApi.EWrapper.nextValidId</a> callback being invoked:</p>
+<ul id="tab">
+<li class="active">
+<div class="fragment"><div class="line">    <span class="keyword">public</span> <span class="keyword">class </span>EWrapperImpl : EWrapper </div>
+<div class="line">    {</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line">        <span class="keyword">public</span> <span class="keyword">virtual</span> <span class="keywordtype">void</span> nextValidId(<span class="keywordtype">int</span> orderId) </div>
+<div class="line">        {</div>
+<div class="line">            Console.WriteLine(<span class="stringliteral">&quot;Next Valid Id: &quot;</span>+orderId);</div>
+<div class="line">            NextOrderId = orderId;</div>
+<div class="line">        }</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line"><span class="keyword">public</span> <span class="keyword">class </span>EWrapperImpl <span class="keyword">implements</span> EWrapper {</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line">    @Override</div>
+<div class="line">    <span class="keyword">public</span> <span class="keywordtype">void</span> nextValidId(<span class="keywordtype">int</span> orderId) {</div>
+<div class="line">        System.out.println(EWrapperMsgGenerator.nextValidId(orderId));</div>
+<div class="line">        currentOrderId = orderId;</div>
+<div class="line">    }</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line">    Public Class EWrapperImpl</div>
+<div class="line">        Implements EWrapper</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line">        Public Sub nextValidId(orderId As Integer) Implements IBApi.EWrapper.nextValidId</div>
+<div class="line">            Console.WriteLine(<span class="stringliteral">&quot;NextValidId - OrderId [&quot;</span> &amp; orderId &amp; <span class="stringliteral">&quot;]&quot;</span>)</div>
+<div class="line">            nextOrderId = orderId</div>
+<div class="line">        End Sub</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line"><span class="keyword">class </span>TestCppClient : <span class="keyword">public</span> EWrapper</div>
+<div class="line">{</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line"><span class="keywordtype">void</span> TestCppClient::nextValidId( OrderId orderId)</div>
+<div class="line">{</div>
+<div class="line">    printf(<span class="stringliteral">&quot;Next Valid Id: %ld\n&quot;</span>, orderId);</div>
+<div class="line">    m_orderId = orderId;</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line"><a name="l00001"></a><span class="lineno">    1</span>&#160;<span class="keyword">class </span>TestWrapper(wrapper.EWrapper):</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line"><a name="l00001"></a><span class="lineno">    1</span>&#160;    <span class="keyword">def </span>nextValidId(self, orderId: int):</div>
+<div class="line"><a name="l00002"></a><span class="lineno">    2</span>&#160;        super().nextValidId(orderId)</div>
+<div class="line"><a name="l00003"></a><span class="lineno">    3</span>&#160;</div>
+<div class="line"><a name="l00004"></a><span class="lineno">    4</span>&#160;        logging.debug(<span class="stringliteral">&quot;setting nextValidOrderId: %d&quot;</span>, orderId)</div>
+<div class="line"><a name="l00005"></a><span class="lineno">    5</span>&#160;        self.nextValidOrderId = orderId</div>
+<div class="line"><a name="l00006"></a><span class="lineno">    6</span>&#160;        print(<span class="stringliteral">&quot;NextValidId:&quot;</span>, orderId)</div>
+</div><!-- fragment -->  </li>
+</ul>
+<p><b>The next valid identifier is persistent between TWS sessions.</b></p>
+<p>If necessary, you can reset the order ID sequence within the API Settings dialogue. Note however that the order sequence Id can only be reset if there are no active API orders.</p>
+<div class="image">
+<img src="order_id_reset.png" alt="order_id_reset.png"/>
+</div>
+<h1><a class="anchor" id="submission"></a>
+Placing Orders</h1>
+<p>Orders are submitted via the <a class="el" href="classIBApi_1_1EClient.html#aa6ff6f6455c551bef9d66c34d1c8586c">IBApi.EClient.placeOrder</a> method. From the snippet below, note how a variable holding the nextValidId is incremented automatically:</p>
+<ul id="tab">
+<li class="active">
+<div class="fragment"><div class="line">            client.placeOrder(nextOrderId++, ContractSamples.USStock(), OrderSamples.TrailingStopLimit(<span class="stringliteral">&quot;BUY&quot;</span>, 1, 5, 5, 110));</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line">        client.placeOrder(nextOrderId++, ContractSamples.USStock(), OrderSamples.LimitOrder(<span class="stringliteral">&quot;SELL&quot;</span>, Decimal.ONE, 50));</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line">        client.placeOrder(increment(nextOrderId), ContractSamples.USStock(), OrderSamples.LimitOrder(<span class="stringliteral">&quot;SELL&quot;</span>, 1, 50))</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line">    m_pClient-&gt;placeOrder(m_orderId++, ContractSamples::USStock(), OrderSamples::LimitOrder(<span class="stringliteral">&quot;SELL&quot;</span>, DecimalFunctions::stringToDecimal(<span class="stringliteral">&quot;1&quot;</span>), 50));</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line"><a name="l00001"></a><span class="lineno">    1</span>&#160;        self.simplePlaceOid = self.nextOrderId()</div>
+<div class="line"><a name="l00002"></a><span class="lineno">    2</span>&#160;        self.placeOrder(self.simplePlaceOid, ContractSamples.USStock(),</div>
+<div class="line"><a name="l00003"></a><span class="lineno">    3</span>&#160;                        OrderSamples.LimitOrder(<span class="stringliteral">&quot;SELL&quot;</span>, 1, 50))</div>
+</div><!-- fragment -->  </li>
+</ul>
+<p>Immediately after the order was submitted correctly, the TWS will start sending events concerning the order's activity via <a class="el" href="interfaceIBApi_1_1EWrapper.html#aa05258f1d005accd3efc0d60bc151407">IBApi.EWrapper.openOrder</a> and <a class="el" href="interfaceIBApi_1_1EWrapper.html#a27ec36f07dff982f50968c8a8887d676">IBApi.EWrapper.orderStatus</a></p>
+<ul>
+<li>Advisors executing allocation orders will receive execution details and commissions for the allocation order itself. To receive allocation details and commissions for a specific subaccount <a class="el" href="classIBApi_1_1EClient.html#ae17dbb7d7c37591de983b2b74af2d9b5">IBApi.EClient.reqExecutions</a> can be used.</li>
+<li>An order can be sent to TWS but not transmitted to the IB server by setting the <a class="el" href="classIBApi_1_1Order.html#aaa1c4f31b9580ee0715edcd78a51cbec" title="Specifies whether the order will be transmitted by TWS. If set to false, the order will be created at...">IBApi.Order.Transmit</a> flag in the order class to <b>False</b>. Untransmitted orders will only be available within that TWS session (not for other usernames) and will be cleared on restart. Also, they can be cancelled or transmitted from the API but not viewed while they remain in the "untransmitted" state.</li>
+</ul>
+<h1><a class="anchor" id="advanced_order_rejection"></a>
+Advanced order rejection</h1>
+<p>With <b>TWS 10.14</b> and <b>TWS API 10.14</b> there have been added <a class="el" href="classIBApi_1_1Order.html">IBApi.Order</a> <b><em>advancedErrorOverride</em></b> and <a class="el" href="interfaceIBApi_1_1EWrapper.html#a7dfc221702ca65195609213c984729b8">IBApi.EWrapper.error</a> <b><em>advancedOrderRejectJson</em></b> properties. They have been introduced to extend <a class="el" href="cryptocurrency.html">Cryptocurrency</a> offerings across other regions.</p>
+<ul>
+<li><b><em>advancedErrorOverride</em></b> accepts a comma-separated list with parameters containing error tags. This list will override the mentioned errors and proceed with the order placement.</li>
+<li><b><em>advancedOrderRejectJson</em></b> returns order reject description in JSON format. The JSON responses can be used to add fields to <b><em>advancedErrorOverride</em></b>.<br/>
+ The response your API client will receive from our back end via reject message will contain a FIX Tag <b>8230</b>. This FIX Tag is for order rejection message.<br/>
+ For example, the response will contain code <b>8229=IBDBUYTX</b> which can be passed in <b>8229</b> (advancedErrorOverride) field in <a class="el" href="classIBApi_1_1EClient.html#aa6ff6f6455c551bef9d66c34d1c8586c" title="Places or modifies an order. ">IBApi::EClient::placeOrder</a> method.<br/>
+ The tag values of <b>8229</b> can contain a comma-separated list of advanced error override codes. For example, <b>8229=IBDBUYTX,MOBILEPH</b>, will override both of the rejections.</li>
+<li>Additionally, a new API Setting has been introduced: <b>Show advanced order reject in UI always</b><br/>
+ If <em>checked</em>, the order reject will not be sent to API.</li>
+</ul>
+<h1><a class="anchor" id="open_order"></a>
+The openOrder callback</h1>
+<p>The <a class="el" href="interfaceIBApi_1_1EWrapper.html#aa05258f1d005accd3efc0d60bc151407">IBApi.EWrapper.openOrder</a> method delivers an <a class="el" href="classIBApi_1_1Order.html">IBApi.Order</a> object representing an open order within the system. In addition, <a class="el" href="interfaceIBApi_1_1EWrapper.html#aa05258f1d005accd3efc0d60bc151407">IBApi.EWrapper.openOrder</a> returns an an <a class="el" href="classIBApi_1_1OrderState.html">IBApi.OrderState</a> object that is used to return estimated pre-trade margin and commission information in response to invoking <a class="el" href="classIBApi_1_1EClient.html#aa6ff6f6455c551bef9d66c34d1c8586c" title="Places or modifies an order. ">IBApi.EClient.placeOrder</a> with a <a class="el" href="classIBApi_1_1Order.html">IBApi.Order</a> object that has the flag <a class="el" href="classIBApi_1_1Order.html#a657f43100729808a833b9c01adeeb165">IBApi.Order.WhatIf</a> flag set to True. See also: <a href="http://interactivebrokers.github.io/tws-api/margin.html" target="_blank">Checking Margin Changes</a>.</p>
+<ul id="tab">
+<li class="active">
+<div class="fragment"><div class="line">    <span class="keyword">public</span> <span class="keyword">class </span>EWrapperImpl : EWrapper </div>
+<div class="line">    {</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line">        <span class="keyword">public</span> <span class="keyword">virtual</span> <span class="keywordtype">void</span> openOrder(<span class="keywordtype">int</span> orderId, Contract contract, Order order, OrderState orderState)</div>
+<div class="line">        {</div>
+<div class="line">            Console.WriteLine(<span class="stringliteral">&quot;OpenOrder. PermID: &quot;</span> + Util.IntMaxString(order.PermId) + <span class="stringliteral">&quot;, ClientId: &quot;</span> + Util.IntMaxString(order.ClientId) + <span class="stringliteral">&quot;, OrderId: &quot;</span> + Util.IntMaxString(orderId) + </div>
+<div class="line">                <span class="stringliteral">&quot;, Account: &quot;</span> + order.Account + <span class="stringliteral">&quot;, Symbol: &quot;</span> + contract.Symbol + <span class="stringliteral">&quot;, SecType: &quot;</span> + contract.SecType + <span class="stringliteral">&quot; , Exchange: &quot;</span> + contract.Exchange + <span class="stringliteral">&quot;, Action: &quot;</span> + order.Action + </div>
+<div class="line">                <span class="stringliteral">&quot;, OrderType: &quot;</span> + order.OrderType + <span class="stringliteral">&quot;, TotalQty: &quot;</span> + Util.DecimalMaxString(order.TotalQuantity) + <span class="stringliteral">&quot;, CashQty: &quot;</span> + Util.DoubleMaxString(order.CashQty) + </div>
+<div class="line">                <span class="stringliteral">&quot;, LmtPrice: &quot;</span> + Util.DoubleMaxString(order.LmtPrice) + <span class="stringliteral">&quot;, AuxPrice: &quot;</span> + Util.DoubleMaxString(order.AuxPrice) + <span class="stringliteral">&quot;, Status: &quot;</span> + orderState.Status +</div>
+<div class="line">                <span class="stringliteral">&quot;, MinTradeQty: &quot;</span> + Util.IntMaxString(order.MinTradeQty) + <span class="stringliteral">&quot;, MinCompeteSize: &quot;</span> + Util.IntMaxString(order.MinCompeteSize) +</div>
+<div class="line">                <span class="stringliteral">&quot;, CompeteAgainstBestOffset: &quot;</span> + (order.CompeteAgainstBestOffset == Order.COMPETE_AGAINST_BEST_OFFSET_UP_TO_MID ? <span class="stringliteral">&quot;UpToMid&quot;</span> : Util.DoubleMaxString(order.CompeteAgainstBestOffset)) +</div>
+<div class="line">                <span class="stringliteral">&quot;, MidOffsetAtWhole: &quot;</span> + Util.DoubleMaxString(order.MidOffsetAtWhole) + <span class="stringliteral">&quot;, MidOffsetAtHalf: &quot;</span> + Util.DoubleMaxString(order.MidOffsetAtHalf) +</div>
+<div class="line">                <span class="stringliteral">&quot;, FAGroup: &quot;</span> + order.FaGroup + <span class="stringliteral">&quot;, FAMethod: &quot;</span> + order.FaMethod);</div>
+<div class="line">        }</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line"><span class="keyword">public</span> <span class="keyword">class </span>EWrapperImpl <span class="keyword">implements</span> EWrapper {</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line">    @Override</div>
+<div class="line">    <span class="keyword">public</span> <span class="keywordtype">void</span> openOrder(<span class="keywordtype">int</span> orderId, Contract contract, Order order, OrderState orderState) {</div>
+<div class="line">        System.out.println(EWrapperMsgGenerator.openOrder(orderId, contract, order, orderState));</div>
+<div class="line">    }</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line">    Public Class EWrapperImpl</div>
+<div class="line">        Implements EWrapper</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line">        Public Sub openOrder(orderId As Integer, contract As IBApi.Contract, order As IBApi.Order, orderState As IBApi.OrderState) Implements IBApi.EWrapper.openOrder</div>
+<div class="line">            Console.WriteLine(<span class="stringliteral">&quot;OpenOrder. PermID: &quot;</span> &amp; Util.IntMaxString(order.PermId) &amp; <span class="stringliteral">&quot;, ClientId: &quot;</span> &amp; Util.IntMaxString(order.ClientId) &amp; <span class="stringliteral">&quot;, OrderId: &quot;</span> &amp; Util.IntMaxString(orderId) &amp;</div>
+<div class="line">                              <span class="stringliteral">&quot;, Account: &quot;</span> &amp; order.Account &amp; <span class="stringliteral">&quot;, Symbol: &quot;</span> &amp; contract.Symbol &amp; <span class="stringliteral">&quot;, SecType: &quot;</span> &amp; contract.SecType &amp; <span class="stringliteral">&quot; , Exchange: &quot;</span> &amp; contract.Exchange &amp; <span class="stringliteral">&quot;, Action: &quot;</span> &amp; order.Action &amp;</div>
+<div class="line">                              <span class="stringliteral">&quot;, OrderType: &quot;</span> &amp; order.OrderType &amp; <span class="stringliteral">&quot;, TotalQty: &quot;</span> &amp; Util.DecimalMaxString(order.TotalQuantity) &amp; <span class="stringliteral">&quot;, CashQty: &quot;</span> &amp; Util.DoubleMaxString(order.CashQty) &amp; <span class="stringliteral">&quot;, LmtPrice: &quot;</span> &amp;</div>
+<div class="line">                              Util.DoubleMaxString(order.LmtPrice) &amp; <span class="stringliteral">&quot;, AuxPrice: &quot;</span> &amp; Util.DoubleMaxString(order.AuxPrice) &amp; <span class="stringliteral">&quot;, Status: &quot;</span> &amp; orderState.Status &amp;</div>
+<div class="line">                              <span class="stringliteral">&quot;, MinTradeQty: &quot;</span> &amp; Util.IntMaxString(order.MinTradeQty) &amp; <span class="stringliteral">&quot;, MinCompeteSize: &quot;</span> &amp; Util.IntMaxString(order.MinCompeteSize) &amp;</div>
+<div class="line">                              <span class="stringliteral">&quot;, CompeteAgainstBestOffset: &quot;</span> &amp; If(order.CompeteAgainstBestOffset = Order.COMPETE_AGAINST_BEST_OFFSET_UP_TO_MID, <span class="stringliteral">&quot;UpToMid&quot;</span>, Util.DoubleMaxString(order.CompeteAgainstBestOffset)) &amp;</div>
+<div class="line">                              <span class="stringliteral">&quot;, MidOffsetAtWhole: &quot;</span> &amp; Util.DoubleMaxString(order.MidOffsetAtWhole) &amp; <span class="stringliteral">&quot;, MidOffsetAtHalf: &quot;</span> &amp; Util.DoubleMaxString(order.MidOffsetAtHalf) &amp;</div>
+<div class="line">                              <span class="stringliteral">&quot;, FAGroup: &quot;</span> &amp; order.FaGroup &amp; <span class="stringliteral">&quot;, FAMethod: &quot;</span> &amp; order.FaMethod)</div>
+<div class="line">        End Sub</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line"><span class="keyword">class </span>TestCppClient : <span class="keyword">public</span> EWrapper</div>
+<div class="line">{</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line"><span class="keywordtype">void</span> TestCppClient::openOrder( OrderId orderId, <span class="keyword">const</span> Contract&amp; contract, <span class="keyword">const</span> Order&amp; order, <span class="keyword">const</span> OrderState&amp; orderState) {</div>
+<div class="line">    printf( <span class="stringliteral">&quot;OpenOrder. PermId: %s, ClientId: %s, OrderId: %s, Account: %s, Symbol: %s, SecType: %s, Exchange: %s:, Action: %s, OrderType:%s, TotalQty: %s, CashQty: %s, &quot;</span></div>
+<div class="line">        <span class="stringliteral">&quot;LmtPrice: %s, AuxPrice: %s, Status: %s, MinTradeQty: %s, MinCompeteSize: %s, CompeteAgainstBestOffset: %s, MidOffsetAtWhole: %s, MidOffsetAtHalf: %s, &quot;</span> </div>
+<div class="line">        <span class="stringliteral">&quot;FAGroup: %s, FAMethod: %s\n&quot;</span>,</div>
+<div class="line">        Utils::intMaxString(order.permId).c_str(), Utils::longMaxString(order.clientId).c_str(), Utils::longMaxString(orderId).c_str(), order.account.c_str(), contract.symbol.c_str(), </div>
+<div class="line">        contract.secType.c_str(), contract.exchange.c_str(), order.action.c_str(), order.orderType.c_str(), DecimalFunctions::decimalStringToDisplay(order.totalQuantity).c_str(),</div>
+<div class="line">        Utils::doubleMaxString(order.cashQty).c_str(), Utils::doubleMaxString(order.lmtPrice).c_str(), Utils::doubleMaxString(order.auxPrice).c_str(), orderState.status.c_str(),</div>
+<div class="line">        Utils::intMaxString(order.minTradeQty).c_str(), Utils::intMaxString(order.minCompeteSize).c_str(), </div>
+<div class="line">        order.competeAgainstBestOffset == COMPETE_AGAINST_BEST_OFFSET_UP_TO_MID ? <span class="stringliteral">&quot;UpToMid&quot;</span> : Utils::doubleMaxString(order.competeAgainstBestOffset).c_str(),</div>
+<div class="line">        Utils::doubleMaxString(order.midOffsetAtWhole).c_str(), Utils::doubleMaxString(order.midOffsetAtHalf).c_str(),</div>
+<div class="line">        order.faGroup.c_str(), order.faMethod.c_str());</div>
+<div class="line">}</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line"><a name="l00001"></a><span class="lineno">    1</span>&#160;<span class="keyword">class </span>TestWrapper(wrapper.EWrapper):</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line"><a name="l00001"></a><span class="lineno">    1</span>&#160;    <span class="keyword">def </span>openOrder(self, orderId: OrderId, contract: Contract, order: Order,</div>
+<div class="line"><a name="l00002"></a><span class="lineno">    2</span>&#160;                  orderState: OrderState):</div>
+<div class="line"><a name="l00003"></a><span class="lineno">    3</span>&#160;        super().openOrder(orderId, contract, order, orderState)</div>
+<div class="line"><a name="l00004"></a><span class="lineno">    4</span>&#160;        print(<span class="stringliteral">&quot;OpenOrder. PermId:&quot;</span>, intMaxString(order.permId), <span class="stringliteral">&quot;ClientId:&quot;</span>, intMaxString(order.clientId), <span class="stringliteral">&quot; OrderId:&quot;</span>, intMaxString(orderId), </div>
+<div class="line"><a name="l00005"></a><span class="lineno">    5</span>&#160;              <span class="stringliteral">&quot;Account:&quot;</span>, order.account, <span class="stringliteral">&quot;Symbol:&quot;</span>, contract.symbol, <span class="stringliteral">&quot;SecType:&quot;</span>, contract.secType,</div>
+<div class="line"><a name="l00006"></a><span class="lineno">    6</span>&#160;              <span class="stringliteral">&quot;Exchange:&quot;</span>, contract.exchange, <span class="stringliteral">&quot;Action:&quot;</span>, order.action, <span class="stringliteral">&quot;OrderType:&quot;</span>, order.orderType,</div>
+<div class="line"><a name="l00007"></a><span class="lineno">    7</span>&#160;              <span class="stringliteral">&quot;TotalQty:&quot;</span>, decimalMaxString(order.totalQuantity), <span class="stringliteral">&quot;CashQty:&quot;</span>, floatMaxString(order.cashQty), </div>
+<div class="line"><a name="l00008"></a><span class="lineno">    8</span>&#160;              <span class="stringliteral">&quot;LmtPrice:&quot;</span>, floatMaxString(order.lmtPrice), <span class="stringliteral">&quot;AuxPrice:&quot;</span>, floatMaxString(order.auxPrice), <span class="stringliteral">&quot;Status:&quot;</span>, orderState.status,</div>
+<div class="line"><a name="l00009"></a><span class="lineno">    9</span>&#160;              <span class="stringliteral">&quot;MinTradeQty:&quot;</span>, intMaxString(order.minTradeQty), <span class="stringliteral">&quot;MinCompeteSize:&quot;</span>, intMaxString(order.minCompeteSize),</div>
+<div class="line"><a name="l00010"></a><span class="lineno">   10</span>&#160;              <span class="stringliteral">&quot;competeAgainstBestOffset:&quot;</span>, <span class="stringliteral">&quot;UpToMid&quot;</span> <span class="keywordflow">if</span> order.competeAgainstBestOffset == COMPETE_AGAINST_BEST_OFFSET_UP_TO_MID <span class="keywordflow">else</span> floatMaxString(order.competeAgainstBestOffset),</div>
+<div class="line"><a name="l00011"></a><span class="lineno">   11</span>&#160;              <span class="stringliteral">&quot;MidOffsetAtWhole:&quot;</span>, floatMaxString(order.midOffsetAtWhole),<span class="stringliteral">&quot;MidOffsetAtHalf:&quot;</span> ,floatMaxString(order.midOffsetAtHalf),</div>
+<div class="line"><a name="l00012"></a><span class="lineno">   12</span>&#160;              <span class="stringliteral">&quot;FAGroup:&quot;</span>, order.faGroup, <span class="stringliteral">&quot;FAMethod:&quot;</span>, order.faMethod)</div>
+<div class="line"><a name="l00013"></a><span class="lineno">   13</span>&#160;</div>
+<div class="line"><a name="l00014"></a><span class="lineno">   14</span>&#160;        order.contract = contract</div>
+<div class="line"><a name="l00015"></a><span class="lineno">   15</span>&#160;        self.permId2ord[order.permId] = order</div>
+</div><!-- fragment -->  </li>
+</ul>
+<h1><a class="anchor" id="order_status"></a>
+The orderStatus callback</h1>
+<p>The <a class="el" href="interfaceIBApi_1_1EWrapper.html#a27ec36f07dff982f50968c8a8887d676">IBApi.EWrapper.orderStatus</a> method contains all relevant information on the current status of the order execution-wise (i.e. amount filled and pending, filling price, etc.).</p>
+<ul id="tab">
+<li class="active">
+<div class="fragment"><div class="line">    <span class="keyword">public</span> <span class="keyword">class </span>EWrapperImpl : EWrapper </div>
+<div class="line">    {</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line">        <span class="keyword">public</span> <span class="keyword">virtual</span> <span class="keywordtype">void</span> orderStatus(<span class="keywordtype">int</span> orderId, <span class="keywordtype">string</span> status, decimal filled, decimal remaining, <span class="keywordtype">double</span> avgFillPrice, <span class="keywordtype">int</span> permId, <span class="keywordtype">int</span> parentId, <span class="keywordtype">double</span> lastFillPrice, <span class="keywordtype">int</span> clientId, <span class="keywordtype">string</span> whyHeld, <span class="keywordtype">double</span> mktCapPrice)</div>
+<div class="line">        {</div>
+<div class="line">            Console.WriteLine(<span class="stringliteral">&quot;OrderStatus. Id: &quot;</span> + orderId + <span class="stringliteral">&quot;, Status: &quot;</span> + status + <span class="stringliteral">&quot;, Filled: &quot;</span> + Util.DecimalMaxString(filled) + <span class="stringliteral">&quot;, Remaining: &quot;</span> + Util.DecimalMaxString(remaining)</div>
+<div class="line">                + <span class="stringliteral">&quot;, AvgFillPrice: &quot;</span> + Util.DoubleMaxString(avgFillPrice) + <span class="stringliteral">&quot;, PermId: &quot;</span> + Util.IntMaxString(permId) + <span class="stringliteral">&quot;, ParentId: &quot;</span> + Util.IntMaxString(parentId) + </div>
+<div class="line">                <span class="stringliteral">&quot;, LastFillPrice: &quot;</span> + Util.DoubleMaxString(lastFillPrice) + <span class="stringliteral">&quot;, ClientId: &quot;</span> + Util.IntMaxString(clientId) + <span class="stringliteral">&quot;, WhyHeld: &quot;</span> + whyHeld + <span class="stringliteral">&quot;, MktCapPrice: &quot;</span> + Util.DoubleMaxString(mktCapPrice));</div>
+<div class="line">        }</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line"><span class="keyword">public</span> <span class="keyword">class </span>EWrapperImpl <span class="keyword">implements</span> EWrapper {</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line">    @Override</div>
+<div class="line">    <span class="keyword">public</span> <span class="keywordtype">void</span> orderStatus(<span class="keywordtype">int</span> orderId, String status, Decimal filled, Decimal remaining, <span class="keywordtype">double</span> avgFillPrice, <span class="keywordtype">int</span> permId, <span class="keywordtype">int</span> parentId,</div>
+<div class="line">            <span class="keywordtype">double</span> lastFillPrice, <span class="keywordtype">int</span> clientId, String whyHeld, <span class="keywordtype">double</span> mktCapPrice) {</div>
+<div class="line">        System.out.println(EWrapperMsgGenerator.orderStatus( orderId, status, filled, remaining, avgFillPrice, permId, parentId, lastFillPrice, clientId, whyHeld, mktCapPrice));</div>
+<div class="line">    }</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line">    Public Class EWrapperImpl</div>
+<div class="line">        Implements EWrapper</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line">        Public Sub orderStatus(orderId As Integer, status As String, filled As Decimal, remaining As Decimal, avgFillPrice As Double, permId As Integer, parentId As Integer, lastFillPrice As Double, clientId As Integer, whyHeld As String, mktCapPrice As Double) Implements IBApi.EWrapper.orderStatus</div>
+<div class="line">            Console.WriteLine(<span class="stringliteral">&quot;OrderStatus. Id: &quot;</span> &amp; orderId &amp; <span class="stringliteral">&quot;, Status: &quot;</span> &amp; status &amp; <span class="stringliteral">&quot;, Filled: &quot;</span> &amp; Util.DecimalMaxString(filled) &amp; <span class="stringliteral">&quot;, Remaining: &quot;</span> &amp; Util.DecimalMaxString(remaining) &amp;</div>
+<div class="line">                <span class="stringliteral">&quot;, AvgFillPrice: &quot;</span> &amp; Util.DoubleMaxString(avgFillPrice) &amp; <span class="stringliteral">&quot;, PermId: &quot;</span> &amp; Util.IntMaxString(permId) &amp; <span class="stringliteral">&quot;, ParentId: &quot;</span> &amp; Util.IntMaxString(parentId) &amp;</div>
+<div class="line">                <span class="stringliteral">&quot;, LastFillPrice: &quot;</span> &amp; Util.DoubleMaxString(lastFillPrice) &amp; <span class="stringliteral">&quot;, ClientId: &quot;</span> &amp; Util.IntMaxString(clientId) &amp; <span class="stringliteral">&quot;, WhyHeld: &quot;</span> &amp; whyHeld &amp; <span class="stringliteral">&quot;, mktCapPrice: &quot;</span> &amp; Util.DoubleMaxString(mktCapPrice))</div>
+<div class="line">        End Sub</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line"><span class="keyword">class </span>TestCppClient : <span class="keyword">public</span> EWrapper</div>
+<div class="line">{</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line"><span class="keywordtype">void</span> TestCppClient::orderStatus(OrderId orderId, <span class="keyword">const</span> std::string&amp; status, Decimal filled,</div>
+<div class="line">        Decimal remaining, <span class="keywordtype">double</span> avgFillPrice, <span class="keywordtype">int</span> permId, <span class="keywordtype">int</span> parentId,</div>
+<div class="line">        <span class="keywordtype">double</span> lastFillPrice, <span class="keywordtype">int</span> clientId, <span class="keyword">const</span> std::string&amp; whyHeld, <span class="keywordtype">double</span> mktCapPrice){</div>
+<div class="line">    printf(<span class="stringliteral">&quot;OrderStatus. Id: %ld, Status: %s, Filled: %s, Remaining: %s, AvgFillPrice: %s, PermId: %s, LastFillPrice: %s, ClientId: %s, WhyHeld: %s, MktCapPrice: %s\n&quot;</span>, </div>
+<div class="line">        orderId, status.c_str(), DecimalFunctions::decimalStringToDisplay(filled).c_str(), DecimalFunctions::decimalStringToDisplay(remaining).c_str(), Utils::doubleMaxString(avgFillPrice).c_str(), Utils::intMaxString(permId).c_str(),</div>
+<div class="line">        Utils::doubleMaxString(lastFillPrice).c_str(), Utils::intMaxString(clientId).c_str(), whyHeld.c_str(), Utils::doubleMaxString(mktCapPrice).c_str());</div>
+<div class="line">}</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line"><a name="l00001"></a><span class="lineno">    1</span>&#160;<span class="keyword">class </span>TestWrapper(wrapper.EWrapper):</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line"><a name="l00001"></a><span class="lineno">    1</span>&#160;    <span class="keyword">def </span>orderStatus(self, orderId: OrderId, status: str, filled: Decimal,</div>
+<div class="line"><a name="l00002"></a><span class="lineno">    2</span>&#160;                    remaining: Decimal, avgFillPrice: float, permId: int,</div>
+<div class="line"><a name="l00003"></a><span class="lineno">    3</span>&#160;                    parentId: int, lastFillPrice: float, clientId: int,</div>
+<div class="line"><a name="l00004"></a><span class="lineno">    4</span>&#160;                    whyHeld: str, mktCapPrice: float):</div>
+<div class="line"><a name="l00005"></a><span class="lineno">    5</span>&#160;        super().orderStatus(orderId, status, filled, remaining,</div>
+<div class="line"><a name="l00006"></a><span class="lineno">    6</span>&#160;                            avgFillPrice, permId, parentId, lastFillPrice, clientId, whyHeld, mktCapPrice)</div>
+<div class="line"><a name="l00007"></a><span class="lineno">    7</span>&#160;        print(<span class="stringliteral">&quot;OrderStatus. Id:&quot;</span>, orderId, <span class="stringliteral">&quot;Status:&quot;</span>, status, <span class="stringliteral">&quot;Filled:&quot;</span>, decimalMaxString(filled),</div>
+<div class="line"><a name="l00008"></a><span class="lineno">    8</span>&#160;              <span class="stringliteral">&quot;Remaining:&quot;</span>, decimalMaxString(remaining), <span class="stringliteral">&quot;AvgFillPrice:&quot;</span>, floatMaxString(avgFillPrice),</div>
+<div class="line"><a name="l00009"></a><span class="lineno">    9</span>&#160;              <span class="stringliteral">&quot;PermId:&quot;</span>, intMaxString(permId), <span class="stringliteral">&quot;ParentId:&quot;</span>, intMaxString(parentId), <span class="stringliteral">&quot;LastFillPrice:&quot;</span>,</div>
+<div class="line"><a name="l00010"></a><span class="lineno">   10</span>&#160;              floatMaxString(lastFillPrice), <span class="stringliteral">&quot;ClientId:&quot;</span>, intMaxString(clientId), <span class="stringliteral">&quot;WhyHeld:&quot;</span>,</div>
+<div class="line"><a name="l00011"></a><span class="lineno">   11</span>&#160;              whyHeld, <span class="stringliteral">&quot;MktCapPrice:&quot;</span>, floatMaxString(mktCapPrice))</div>
+</div><!-- fragment -->  </li>
+</ul>
+<p><b>Automatic Order Status Messages</b> (without invoking reqOpenOrders or reqAllOpenOrders)</p>
+<ul>
+<li>Clients with the ID of the client submitting the order will receive order status messages indicating changes in the order status.</li>
+<li>The client with <a class="el" href="initial_setup.html#master_client">Master Client ID</a> (set in TWS/IBG) will receive order status messages for all clients.</li>
+<li>Client ID 0 will receive order status messages for its own (client ID 0) orders and also for orders submitted manually from TWS.</li>
+</ul>
+<p><b>Possible Order States</b></p>
+<ul>
+<li><b>ApiPending</b> - indicates order has not yet been sent to IB server, for instance if there is a delay in receiving the security definition. Uncommonly received.</li>
+<li><b>PendingSubmit</b> - indicates the order was sent from TWS, but confirmation has not been received that it has been received by the destination. Most commonly because exchange is closed.</li>
+<li><b>PendingCancel</b> - indicates that a request has been sent to cancel an order but confirmation has not been received of its cancellation.</li>
+<li><b>PreSubmitted</b> - indicates that a simulated order type has been accepted by the IB system and that this order has yet to be elected. The order is held in the IB system until the election criteria are met. At that time the order is transmitted to the order destination as specified.</li>
+<li><b>Submitted</b> - indicates that your order has been accepted at the order destination and is working.</li>
+<li><b>ApiCancelled</b> - after an order has been submitted and before it has been acknowledged, an API client can request its cancellation, producing this state.</li>
+<li><b>Cancelled</b> - indicates that the balance of your order has been confirmed cancelled by the IB system. This could occur unexpectedly when IB or the destination has rejected your order. For example, if your order is subject to price checks, it could be cancelled, as explained in <a class="el" href="automated_considerations.html#order_placement">Order Placement Considerations</a></li>
+<li><b>Filled</b> - indicates that the order has been completely filled.</li>
+<li><b>Inactive</b> - indicates an order is not working, possible reasons include:<ul>
+<li>it is invalid or triggered an error. A corresponding error code is expected to the error() function.<ul>
+<li>This error may be a reject, for example a regulatory size reject. See <a class="el" href="automated_considerations.html#order_placement">Order Placement Considerations</a></li>
+</ul>
+</li>
+<li>the order is to short shares but the order is being held while shares are being located.</li>
+<li>an order is placed manually in TWS while the exchange is closed.</li>
+<li>an order is blocked by TWS due to a precautionary setting and appears there in an untransmitted state</li>
+</ul>
+</li>
+</ul>
+<p><b>Important notes</b> concerning <a class="el" href="interfaceIBApi_1_1EWrapper.html#a27ec36f07dff982f50968c8a8887d676">IBApi.EWrapper.orderStatus</a> :</p>
+<ul>
+<li>Typically there are duplicate orderStatus messages with the same information that will be received by a client. This corresponds to messages sent back from TWS, the IB server, or the exchange.</li>
+<li>There are not guaranteed to be orderStatus callbacks for every change in order status. For example with market orders when the order is accepted and executes immediately, there commonly will not be any corresponding orderStatus callbacks. For that reason it is recommended to monitor the <a class="el" href="interfaceIBApi_1_1EWrapper.html#a09f82de3d0666d13b00b5168e8b9313d">IBApi.EWrapper.execDetails</a> function in addition to <a class="el" href="interfaceIBApi_1_1EWrapper.html#a27ec36f07dff982f50968c8a8887d676">IBApi.EWrapper.orderStatus</a>.</li>
+<li>Beginning in API v973.04, a parameter mktCapPrice is included in the orderStatus callback. If an order has been <a href="https://www.interactivebrokers.com/en/index.php?f=14186" target="_blank" class="linkexternal">price-capped</a>, mktCapPrice will indicate the price at which it has been capped.</li>
+</ul>
+<h1><a class="anchor" id="order_attach"></a>
+Attaching Orders</h1>
+<p>Advanced orders such as <a class="el" href="bracket_order.html">Bracket Orders</a> or <a class="el" href="hedging.html">Hedging</a> involve attaching child orders to a parent. This can be easily done via the <a class="el" href="classIBApi_1_1Order.html#a37c8c925a01a8a35a1dfb942afeba264">IBApi.Order.ParentId</a> attribute by assigning a child order's <a class="el" href="classIBApi_1_1Order.html#a37c8c925a01a8a35a1dfb942afeba264">IBApi.Order.ParentId</a> to an existing order's <a class="el" href="classIBApi_1_1Order.html#ac2926db25ae147030a1cf519c07d86a6">IBApi.Order.OrderId</a>. When an order is attached to another, the system will keep the child order 'on hold' until its parent fills. Once the parent order is completely filled, its children will automatically become active.</p>
+<p><b>Important:</b> When attaching orders and to prevent accidental executions it is a very good idea to make use of the <a class="el" href="classIBApi_1_1Order.html#aaa1c4f31b9580ee0715edcd78a51cbec">IBApi.Order.Transmit</a> flag as demonstrated in <a class="el" href="bracket_order.html">Bracket Orders</a></p>
+<p><br/>
+<br/>
+ </p>
+</div></div><!-- contents -->
+</div><!-- doc-content -->
+<!-- HTML footer for doxygen 1.8.4-->
+<!-- start footer part -->
+<div id="nav-path" class="navpath"><!-- id is needed for treeview function! -->
+  <ul>
+    <li class="footer">This website uses cookies. By navigating through it you agree to the use of cookies. Copyright Interactive Brokers 2016 </li>
+  </ul>
+</div>
+<!--BEGIN !SS360 SEARCH-->
+<script>
+var ss360Config = {
+    /********* General *********/
+    siteId: 'tws-api-doc',
+    animationSpeed: 250,
+    themeColor: '#A02424',
+    showErrors: false,
+    /********* Search Box *********/
+    searchBoxSelector: '#searchBox',
+    searchBoxStyle: {
+        text: {
+            color: '#ffffff',
+            size: '12px',
+        },
+        background: {
+            color: '#000000',
+        },
+        padding: '8px',        
+        icon: {
+            image: undefined,
+        },
+        border: {
+            color: '#464646',
+            radius: '7px',
+        },
+        button: {
+            text: ' ',
+            icon: 'magnifier'
+        }
+    },
+    placeholder: 'Search...',
+    searchButton: '#ss360SearchButton',
+    /********* Search Suggestions *********/
+    showSearchSuggestions: true,
+    suggestionsStyle: {
+        text: {
+            color: '#333333',
+        },
+        background: {
+            color: '#ffffff'
+        },
+        padding: '10px',
+        distanceFromTop: '7px',
+        border: {
+            color: '#dddddd',
+            radius: '7px',
+        },
+    },
+    showImagesSuggestions: true,
+    numSuggestions: 6,
+    maxQuerySuggestions: 3,
+    minChars: 3,
+    highlight: true,
+    /********* Search Results *********/
+    searchResults: undefined,
+    searchResultsCaption: 'We found #COUNT# results for your query "#QUERY#"',
+    numResults: 50,
+    navigation: 'top',
+    highlightQueryTerms: true,
+    showImagesResults: true,
+    showResultLink: true,
+    resultLinksOpenNewTab: false,
+    queryCorrectionText: 'Did you mean "#CORRECTION#"?',
+    noResultsText: 'Sorry, we have not found any matches for your query.',
+    otherContentGroupName: 'Other',
+    ignoreOtherContentGroup: false,
+    moreResultsButton: undefined,
+    moreResultsPagingSize: 50,
+    groupResults: true,
+    loader: {
+        type: 'circle'
+    }
+}
+</script>
+<script src="https://sitesearch360.com/cdn/sitesearch360-v10.min.js"></script>
+<!--END !SS360 SEARCH-->
+</body>
+</html>

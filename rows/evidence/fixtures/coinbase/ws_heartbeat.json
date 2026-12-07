@@ -1,0 +1,21 @@
+{
+  "captured_utc": "2026-12-07T03:20:40.862377+00:00",
+  "channel": "ws:public",
+  "coordinate_basis": "1Hz server heartbeat advancing sequence_num",
+  "encoding": "json",
+  "fixture_id": "coinbase/ws_heartbeat",
+  "origin": "coinbase",
+  "payload": {
+    "channel": "heartbeats",
+    "events": [
+      {
+        "current_time": "2026-12-07 03:20:40.856009067 +0000 UTC m=+81304.257826777",
+        "heartbeat_counter": 81304
+      }
+    ],
+    "sequence_num": 31,
+    "timestamp": "2026-12-07T03:20:40.856677596Z"
+  },
+  "payload_sha256": "a0dc9904336ebea2265cee393d7744e14bdbda20fb9702a5c5ebc640131d64a0",
+  "source_ref": "wss://advanced-trade-ws.coinbase.com"
+}

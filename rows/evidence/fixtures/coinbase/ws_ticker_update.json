@@ -1,0 +1,37 @@
+{
+  "captured_utc": "2026-12-07T03:20:40.225395+00:00",
+  "channel": "ws:public",
+  "coordinate_basis": "Real-time ticker update on spot or CDE futures",
+  "encoding": "json",
+  "fixture_id": "coinbase/ws_ticker_update",
+  "origin": "coinbase",
+  "payload": {
+    "channel": "ticker",
+    "events": [
+      {
+        "tickers": [
+          {
+            "best_ask": "47060",
+            "best_ask_quantity": "5",
+            "best_bid": "47055",
+            "best_bid_quantity": "54",
+            "high_24_h": "47760",
+            "high_52_w": "97975",
+            "low_24_h": "43365",
+            "low_52_w": "40795",
+            "price": "47050",
+            "price_percent_chg_24_h": "6.73774954627949",
+            "product_id": "BIP-20DEC30-CDE",
+            "type": "ticker",
+            "volume_24_h": "1042387"
+          }
+        ],
+        "type": "update"
+      }
+    ],
+    "sequence_num": 15,
+    "timestamp": "2026-12-07T03:20:40.222035128Z"
+  },
+  "payload_sha256": "bf8ae5d60b8f7a3d6849cbd1a3b3554f7a48495a754a3ba157e4edaa34610526",
+  "source_ref": "wss://advanced-trade-ws.coinbase.com"
+}

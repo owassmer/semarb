@@ -1,0 +1,17 @@
+{
+  "captured_utc": "2026-12-07T03:22:34.908895+00:00",
+  "channel": "tws:session",
+  "coordinate_basis": "TWS v228 protobuf frame wireMsgId=215 (canonical=15)",
+  "decoded_wire_fields": {
+    "canonicalMsgId": 15,
+    "protobuf_len": 11,
+    "wireMsgId": 215
+  },
+  "encoding": "tws_proto",
+  "fixture_id": "ibkr/tws_v228_frame_0",
+  "origin": "ibkr",
+  "payload_b64": "AAAA1woJRFVSNDE2MDE1",
+  "payload_len": 15,
+  "payload_sha256": "92f7943116bcc54e9cb98bff870a3f3ae6e5d83ba4daa64890d323b6e7c1e7b4",
+  "source_ref": "tcp://127.0.0.1:4001"
+}

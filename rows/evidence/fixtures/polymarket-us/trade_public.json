@@ -1,0 +1,40 @@
+{
+  "captured_utc": "2026-12-07T01:58:40.252358+00:00",
+  "channel": "ws/markets:trades",
+  "coordinate_basis": "Public trade print on ws/markets:trades (price USD/contract, quantity in contracts)",
+  "encoding": "json",
+  "fixture_id": "polymarket-us/trade_public",
+  "origin": "polymarket-us",
+  "payload": {
+    "requestId": "trades-1796605374161",
+    "subscriptionType": "SUBSCRIPTION_TYPE_TRADE",
+    "trade": {
+      "id": "E5W802405688",
+      "maker": {
+        "action": "ORDER_ACTION_UNSPECIFIED",
+        "intent": "ORDER_INTENT_UNDEFINED",
+        "outcomeSide": "OUTCOME_SIDE_UNSPECIFIED",
+        "side": "ORDER_SIDE_SELL"
+      },
+      "marketSlug": "crossd-cbe9b6ba7ccae462",
+      "price": {
+        "currency": "USD",
+        "value": "0.0079"
+      },
+      "quantity": {
+        "currency": "USD",
+        "value": "541.7700"
+      },
+      "state": "TRADE_STATE_NEW",
+      "taker": {
+        "action": "ORDER_ACTION_BUY",
+        "intent": "ORDER_INTENT_BUY_LONG",
+        "outcomeSide": "OUTCOME_SIDE_YES",
+        "side": "ORDER_SIDE_BUY"
+      },
+      "tradeTime": "2026-12-07T01:58:40.144969278Z"
+    }
+  },
+  "payload_sha256": "1a7dd87905741a41e220514b1f9c265b52fbecdc0ba89b3df5d813672231ff05",
+  "source_ref": "data/records/records-1796608720219717000.jsonl.zst#L2"
+}

@@ -1,0 +1,73 @@
+{
+  "captured_utc": "2026-12-07T02:02:55.416044+00:00",
+  "channel": "ws/markets:leg-books",
+  "coordinate_basis": "Expired market book carrying EVENT_TIER_1 endpoint settlement price",
+  "encoding": "json",
+  "fixture_id": "polymarket-us/book_expired_tier1_binary",
+  "origin": "polymarket-us",
+  "payload": {
+    "marketData": {
+      "bids": [],
+      "marketSlug": "astatc-nba-lal-okc-2026-12-06-pts-isahar-gte5",
+      "offers": [],
+      "state": "MARKET_STATE_EXPIRED",
+      "stats": {
+        "currentPx": {
+          "currency": "USD",
+          "value": "0.9900"
+        },
+        "highPx": {
+          "currency": "USD",
+          "value": "0.9900"
+        },
+        "highSetTime": "2026-12-07T00:55:31.297813784Z",
+        "lastPriceSample": {
+          "longPx": {
+            "currency": "USD",
+            "value": "0.9900"
+          },
+          "shortPx": {
+            "currency": "USD",
+            "value": "0.01"
+          },
+          "ts": "2026-12-07T01:56:07.777986834Z"
+        },
+        "lastTradePx": {
+          "currency": "USD",
+          "value": "0.9900"
+        },
+        "lastTradeQty": "1.0000",
+        "lastTradeSetTime": "2026-12-07T00:55:31.297813784Z",
+        "lowPx": {
+          "currency": "USD",
+          "value": "0.6100"
+        },
+        "lowSetTime": "2026-12-07T00:53:27.083830414Z",
+        "notionalSetTime": "2026-12-07T00:55:31.297813784Z",
+        "notionalTraded": {
+          "currency": "USD",
+          "value": "251.7778"
+        },
+        "openInterest": "0.0000",
+        "openInterestSetTime": "2026-12-07T01:56:07.108033149Z",
+        "openPx": {
+          "currency": "USD",
+          "value": "0.6800"
+        },
+        "openSetTime": "2026-12-06T01:12:39.065753469Z",
+        "settlementPriceCalculationMethod": "SETTLEMENT_PRICE_CALCULATION_METHOD_EVENT_TIER_1",
+        "settlementPx": {
+          "currency": "USD",
+          "value": "1.0000"
+        },
+        "settlementSetTime": "2026-12-07T01:56:07.777986834Z",
+        "sharesTraded": "383.6200"
+      },
+      "transactTime": "2026-12-07T01:56:07.777986834Z"
+    },
+    "requestId": "books-700-1796608975333",
+    "subscriptionType": "SUBSCRIPTION_TYPE_MARKET_DATA"
+  },
+  "payload_sha256": "2bc3c11d42b620dd78096e7c6fb8e9eaa35475ac2e584430cf1e2e39342e78e0",
+  "source_ref": "data/records/records-1796608720219717000.jsonl.zst#L124593"
+}

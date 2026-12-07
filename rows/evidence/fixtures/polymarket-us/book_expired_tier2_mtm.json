@@ -1,0 +1,36 @@
+{
+  "captured_utc": "2026-12-07T01:16:36.673001+00:00",
+  "channel": "ws/markets:books",
+  "coordinate_basis": "Expired market book carrying daily mark-to-market stats (EVENT_TIER_2..4)",
+  "encoding": "json",
+  "fixture_id": "polymarket-us/book_expired_tier2_mtm",
+  "origin": "polymarket-us",
+  "payload": {
+    "marketData": {
+      "bids": [],
+      "marketSlug": "cpceth-eth-above-hr-2026-12-07-0100z-1330",
+      "offers": [],
+      "state": "MARKET_STATE_EXPIRED",
+      "stats": {
+        "lastPriceSample": null,
+        "notionalSetTime": "2026-12-06T22:43:32.039621385Z",
+        "notionalTraded": {
+          "currency": "USD",
+          "value": "0.0000"
+        },
+        "settlementPriceCalculationMethod": "SETTLEMENT_PRICE_CALCULATION_METHOD_EVENT_TIER_4",
+        "settlementPx": {
+          "currency": "USD",
+          "value": "0.0000"
+        },
+        "settlementSetTime": "2026-12-07T01:05:15.873699029Z",
+        "sharesTraded": "0.0000"
+      },
+      "transactTime": "2026-12-07T01:15:14.061445509Z"
+    },
+    "requestId": "books-1796606192844",
+    "subscriptionType": "SUBSCRIPTION_TYPE_MARKET_DATA"
+  },
+  "payload_sha256": "bb53bc979c7c01d72718869e7319e8179fe3d2f65749f0d03ade2c71f615eef9",
+  "source_ref": "data/records/records-1796606196591676000.jsonl.zst#L82"
+}

@@ -1,0 +1,18 @@
+{
+  "captured_utc": "2026-12-07T03:22:34.857004+00:00",
+  "channel": "tws:session",
+  "coordinate_basis": "TWS handshake server reply for v100..187",
+  "decoded_wire_fields": {
+    "fields_ascii": [
+      "187",
+      "20261206 22:22:33 EST"
+    ]
+  },
+  "encoding": "tws_text",
+  "fixture_id": "ibkr/tws_v187_handshake",
+  "origin": "ibkr",
+  "payload_b64": "MTg3ADIwMjYxMjA2IDIyOjIyOjMzIEVTVAA=",
+  "payload_len": 26,
+  "payload_sha256": "e786a99969b1e898bd34f5169325fcf3e729b0f9ae51f19c357a7d2b7941e262",
+  "source_ref": "tcp://127.0.0.1:4001"
+}

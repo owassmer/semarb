@@ -1,0 +1,23 @@
+{
+  "captured_utc": "2026-12-07T03:22:53.395481+00:00",
+  "channel": "tws:whatif",
+  "coordinate_basis": "Live Paper DUR416015 whatIfOrder balance transition (canonical msgId=5)",
+  "decoded_wire_fields": {
+    "canonicalMsgId": 5,
+    "whatIfSummary": {
+      "commissionAndFees": "0.1",
+      "equityWithLoanChange": "-5.099999999976717",
+      "initMarginChange": "0.0",
+      "maintMarginChange": "0.0",
+      "status": "PreSubmitted"
+    },
+    "wireMsgId": 205
+  },
+  "encoding": "tws_proto",
+  "fixture_id": "ibkr/tws_v228_open_order_whatif",
+  "origin": "ibkr",
+  "payload_b64": "AAAAzQgSEmII+ei3xgMSBUNGQlRDGgNPUFQiCDIwMjYxMjA3KQAAAACAtOZAMgFDOQAAAAAAAPA/QglGT1JFQ0FTVFhSA1VTRFoYQ0ZCVENfMTIwNzI2MTZfNDY1MDBfWUVTYgVDRkJUQxrXAQhcEBIYh+in0gMgACoDQlVZMgIxMEIDTE1USQAAAAAAAOA/UQAAAAAAAAAAWgNEQVliCURVUjQxNjAxNXoCSUK5AQAAAAAAAPg/8AED+AEAsAIAwAIAygIETm9uZfACAIgEAagEALAEAMAE////////////AeoFBE5vbmWQBgD4BgGaBwEwsgcpTm90IGFuIGluc2lkZXIgb3Igc3Vic3RhbnRpYWwgc2hhcmVob2xkZXLABwDQBwCACAGJCHsUrkfhepQ/yggJdGJ0ZmN0MzA48AgA+AgBInIKDFByZVN1Ym1pdHRlZBEAAAAAAAAAABkAAAAAAAAAACEAAAAAgIQuQSkAAAAAAAAAADEAAAAAAAAAADkAAGZmZmYUwEEAAAAAAAAAAEkAAAAAAAAAAFHNzMzMdYQuQVmamZmZmZm5P3IDVVNEegNVU0Q=",
+  "payload_len": 440,
+  "payload_sha256": "ac583267ae225ef05d2241200297b6a69f5cf00d00f5226c484fc4058d67c803",
+  "source_ref": "tcp://127.0.0.1:4001 (DUR416015)"
+}

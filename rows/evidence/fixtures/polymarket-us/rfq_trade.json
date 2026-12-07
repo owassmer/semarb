@@ -1,0 +1,26 @@
+{
+  "captured_utc": "2026-12-07T02:01:56.209044+00:00",
+  "channel": "ws/private:rfq",
+  "coordinate_basis": "Private RFQ execution print with price, qtyDecimal, executedTime",
+  "encoding": "json",
+  "fixture_id": "polymarket-us/rfq_trade",
+  "origin": "polymarket-us",
+  "payload": {
+    "requestId": "rfq-1796608915999",
+    "rfqEvent": {
+      "rfqTrade": {
+        "trade": {
+          "aggressorSide": "SIDE_BUY",
+          "executedTime": "2026-12-07T02:01:56.095054740Z",
+          "price": "0.2745",
+          "qtyDecimal": "9.98",
+          "symbol": "crossd-793bd05d006f7be3",
+          "tradeId": "E5W9FWZGH688"
+        }
+      }
+    },
+    "subscriptionType": "SUBSCRIPTION_TYPE_RFQ"
+  },
+  "payload_sha256": "8b8b8037511948673f37041a071d0fc1cfdfddbad59ce522a42fda259bc2e6a7",
+  "source_ref": "data/records/records-1796608720219717000.jsonl.zst#L91523"
+}

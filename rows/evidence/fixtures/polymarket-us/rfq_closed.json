@@ -1,0 +1,39 @@
+{
+  "captured_utc": "2026-12-07T02:01:56.148085+00:00",
+  "channel": "ws/private:rfq",
+  "coordinate_basis": "Private RFQ closure transition with reason",
+  "encoding": "json",
+  "fixture_id": "polymarket-us/rfq_closed",
+  "origin": "polymarket-us",
+  "payload": {
+    "requestId": "rfq-1796608915999",
+    "rfqEvent": {
+      "rfqClosed": {
+        "rfq": {
+          "comboLegs": [
+            {
+              "side": "SIDE_BUY",
+              "symbol": "astatc-nfl-dal-sea-2026-12-07-rec-ceelam-gte10"
+            },
+            {
+              "side": "SIDE_BUY",
+              "symbol": "astatc-nfl-dal-sea-2026-12-07-recyd-ceelam-gte110"
+            }
+          ],
+          "createdTime": "2026-12-07T02:01:49.949836996Z",
+          "id": "d0ab8ef1-8eb9-4934-8433-bb2e6685e7da",
+          "qtyDecimal": "50",
+          "restRemainder": false,
+          "rfqCreatorUserId": "IV4o2kAix-tvKgWv9YJtgXF9RIlEl8GUTXxBBQKE7rI",
+          "status": "RFQ_STATUS_CLOSED",
+          "symbol": "crossd-77d1490633b6c94f",
+          "tickSize": 0.0001,
+          "updatedTime": "2026-12-07T02:01:56.125936151Z"
+        }
+      }
+    },
+    "subscriptionType": "SUBSCRIPTION_TYPE_RFQ"
+  },
+  "payload_sha256": "174c08e2e7c0dc220d56a978348e8159bc86dfc9e569a65e18ff430b9cd0cc71",
+  "source_ref": "data/records/records-1796608720219717000.jsonl.zst#L91502"
+}

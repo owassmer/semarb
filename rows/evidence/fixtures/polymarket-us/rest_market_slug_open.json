@@ -1,0 +1,188 @@
+{
+  "captured_utc": "2026-12-07T03:21:06.577431+00:00",
+  "channel": "rest:market_slug",
+  "coordinate_basis": "Authoritative retail market lifecycle status MARKET_STATUS_OPEN",
+  "encoding": "json",
+  "fixture_id": "polymarket-us/rest_market_slug_open",
+  "origin": "polymarket-us",
+  "payload": {
+    "market": {
+      "active": true,
+      "archived": false,
+      "assetPriceTerms": null,
+      "bestAskQuote": {
+        "currency": "USD",
+        "value": "0.8100"
+      },
+      "bestBidQuote": {
+        "currency": "USD",
+        "value": "0.8000"
+      },
+      "category": "sports",
+      "closed": false,
+      "color": "#00338D",
+      "comboEnabled": false,
+      "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/AACHC.pdf",
+      "createdAt": "2026-07-21T23:02:45Z",
+      "description": "This market will settle to Yes if Buffalo finishes the 2026 Pro Football regular season with over 12.5 wins. Statistics are based on official regular season games only. Outcome sourced from the relevant governing body.",
+      "endDate": "2027-01-25T04:00:00Z",
+      "ep3Status": "OPEN",
+      "ep3SyncedAt": "2026-11-05T12:40:37Z",
+      "eventSubcategory": "FOOTBALL",
+      "feeCoefficient": 0.11,
+      "gameStartTime": "2026-09-10T00:00:00Z",
+      "hidden": false,
+      "id": "272112",
+      "image": "https://polymarket-upload.s3.us-east-2.amazonaws.com/NFL+Team+Logos/BUF.png",
+      "manualActivation": false,
+      "marketSides": [
+        {
+          "createdAt": "2026-07-21T23:02:45Z",
+          "description": "Yes",
+          "id": "543788",
+          "identifier": "aachc-nfl-wins-2027-01-10-buf-12pt5wins",
+          "long": true,
+          "marketId": 272112,
+          "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+          "price": "0.8100",
+          "quote": {
+            "currency": "USD",
+            "value": "0.8100"
+          },
+          "team": {
+            "abbreviation": "buf",
+            "alias": "Bills",
+            "awayIcon": "https://static.polymarket.us/images/teams/nfl-buf/BUF_away.png",
+            "color": {
+              "dark": "#00338D",
+              "light": "#00338D"
+            },
+            "colorPrimary": "#00338D",
+            "conference": "",
+            "displayAbbreviation": "BUF",
+            "homeIcon": "https://static.polymarket.us/images/teams/nfl-buf/BUF_home.png",
+            "id": 51,
+            "imageDisplayType": "IMAGE_DISPLAY_TYPE_LOGO",
+            "league": "nfl",
+            "logo": "https://polymarket-upload.s3.us-east-2.amazonaws.com/NFL+Team+Logos/BUF.png",
+            "longIcon": "https://static.polymarket.us/images/teams/nfl-buf/BUF_home.png",
+            "longIconDark": "https://static.polymarket.us/images/teams/nfl-buf/BUF_home.png",
+            "name": "Buffalo Bills",
+            "ordering": "away",
+            "providerId": 4,
+            "providerIds": [
+              {
+                "provider": "PROVIDER_SPORTSDATAIO",
+                "providerId": "4"
+              },
+              {
+                "provider": "PROVIDER_SPORTRADAR",
+                "providerId": "768c92aa-75ff-4a43-bcc0-f2798c2e1724"
+              },
+              {
+                "provider": "PROVIDER_OPTICODDS",
+                "providerId": "0787D09E47B9"
+              }
+            ],
+            "record": "10-2",
+            "safeName": "BUF Bills",
+            "shortIcon": "https://static.polymarket.us/images/teams/nfl-buf/BUF_away.png",
+            "shortIconDark": "https://static.polymarket.us/images/teams/nfl-buf/BUF_away.png"
+          },
+          "teamId": 51,
+          "tradable": true,
+          "updatedAt": "2026-07-21T23:02:45Z"
+        },
+        {
+          "createdAt": "2026-07-21T23:02:45Z",
+          "description": "No",
+          "id": "543789",
+          "identifier": "aachc-nfl-wins-2027-01-10-buf-12pt5wins",
+          "long": false,
+          "marketId": 272112,
+          "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+          "price": "0.2",
+          "quote": {
+            "currency": "USD",
+            "value": "0.2"
+          },
+          "team": {
+            "abbreviation": "buf",
+            "alias": "Bills",
+            "awayIcon": "https://static.polymarket.us/images/teams/nfl-buf/BUF_away.png",
+            "color": {
+              "dark": "#00338D",
+              "light": "#00338D"
+            },
+            "colorPrimary": "#00338D",
+            "conference": "",
+            "displayAbbreviation": "BUF",
+            "homeIcon": "https://static.polymarket.us/images/teams/nfl-buf/BUF_home.png",
+            "id": 51,
+            "imageDisplayType": "IMAGE_DISPLAY_TYPE_LOGO",
+            "league": "nfl",
+            "logo": "https://polymarket-upload.s3.us-east-2.amazonaws.com/NFL+Team+Logos/BUF.png",
+            "longIcon": "https://static.polymarket.us/images/teams/nfl-buf/BUF_home.png",
+            "longIconDark": "https://static.polymarket.us/images/teams/nfl-buf/BUF_home.png",
+            "name": "Buffalo Bills",
+            "ordering": "home",
+            "providerId": 4,
+            "providerIds": [
+              {
+                "provider": "PROVIDER_SPORTSDATAIO",
+                "providerId": "4"
+              },
+              {
+                "provider": "PROVIDER_SPORTRADAR",
+                "providerId": "768c92aa-75ff-4a43-bcc0-f2798c2e1724"
+              },
+              {
+                "provider": "PROVIDER_OPTICODDS",
+                "providerId": "0787D09E47B9"
+              }
+            ],
+            "record": "10-2",
+            "safeName": "BUF Bills",
+            "shortIcon": "https://static.polymarket.us/images/teams/nfl-buf/BUF_away.png",
+            "shortIconDark": "https://static.polymarket.us/images/teams/nfl-buf/BUF_away.png"
+          },
+          "teamId": 51,
+          "tradable": true,
+          "updatedAt": "2026-07-21T23:02:45Z"
+        }
+      ],
+      "marketType": "futures",
+      "minimumTradeQty": 0.01,
+      "orderPriceMinTickSize": 0.01,
+      "outcomePrices": "[\"0.8100\",\"0.2\"]",
+      "outcomes": "[\"No\",\"Yes\"]",
+      "politics": null,
+      "question": "Buffalo Regular Season Win Total",
+      "singlesRfqConfig": {
+        "enabled": true,
+        "maxQuoteAgeSeconds": 30,
+        "midpointDeviation": 0.2,
+        "minOrderValueUsd": 500,
+        "quoteWindows": [
+          {
+            "windowMs": "400"
+          }
+        ],
+        "ruleName": "singles-rfq-half-markets",
+        "version": "singles-half-markets-v3"
+      },
+      "slug": "aachc-nfl-wins-2027-01-10-buf-12pt5wins",
+      "sportsMarketType": "futures",
+      "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_FUTURE",
+      "startDate": "2026-07-21T23:02:44Z",
+      "status": "MARKET_STATUS_OPEN",
+      "subtitle": "10-2",
+      "tags": [],
+      "title": "12.5+ Wins",
+      "titleShort": "12.5+ Wins",
+      "updatedAt": "2026-12-07T02:22:20Z"
+    }
+  },
+  "payload_sha256": "50325565b5556c64416eed2cf5fe5e4651088dbcc5acec7b506a763eaed5552b",
+  "source_ref": "https://gateway.polymarket.us/v1/market/slug/aachc-nfl-wins-2027-01-10-buf-12pt5wins"
+}

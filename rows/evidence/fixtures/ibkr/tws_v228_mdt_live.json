@@ -1,0 +1,17 @@
+{
+  "captured_utc": "2026-12-07T03:22:53.392397+00:00",
+  "channel": "tws:mkt_data",
+  "coordinate_basis": "In-band MarketDataType=1 (Live) attestation (canonical msgId=58)",
+  "decoded_wire_fields": {
+    "canonicalMsgId": 58,
+    "marketDataType": 1,
+    "wireMsgId": 258
+  },
+  "encoding": "tws_proto",
+  "fixture_id": "ibkr/tws_v228_mdt_live",
+  "origin": "ibkr",
+  "payload_b64": "AAABAggPEAE=",
+  "payload_len": 8,
+  "payload_sha256": "b7ad5b8bd0e9d23562515f855b3f38c46e73554b3bf27fe403dd10954e7093cd",
+  "source_ref": "tcp://127.0.0.1:4001 (DUR416015)"
+}

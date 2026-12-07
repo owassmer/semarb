@@ -1,0 +1,23 @@
+{
+  "captured_utc": "2026-12-07T02:01:13.942316+00:00",
+  "channel": "ws/v2:market_lifecycle_v2",
+  "coordinate_basis": "Graded cash determination at endpoint 0 or 1 carrying scalar result label",
+  "encoding": "json",
+  "fixture_id": "kalshi/lifecycle_determined_scalar_unit",
+  "origin": "kalshi",
+  "payload": {
+    "msg": {
+      "determination_ts": 1796608873,
+      "event_type": "determined",
+      "market_ticker": "KXNBAESCALATOR3PT-26DEC06WASNYK-WASADAVIS23",
+      "result": "scalar",
+      "settlement_value": "0.0000"
+    },
+    "sending_ts_ms": 1796608873933,
+    "seq": 19632,
+    "sid": 1,
+    "type": "market_lifecycle_v2"
+  },
+  "payload_sha256": "9d5ea4bb30dec0000ff801e96f19df5c18712733c11ee8b5e385e7972f25a792",
+  "source_ref": "data/records/records-1796608720219717000.jsonl.zst#L67852"
+}

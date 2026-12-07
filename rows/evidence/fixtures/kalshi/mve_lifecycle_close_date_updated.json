@@ -1,0 +1,21 @@
+{
+  "captured_utc": "2026-12-07T01:20:21.088376+00:00",
+  "channel": "ws/v2:multivariate_market_lifecycle",
+  "coordinate_basis": "Multivariate market close schedule revision",
+  "encoding": "json",
+  "fixture_id": "kalshi/mve_lifecycle_close_date_updated",
+  "origin": "kalshi",
+  "payload": {
+    "msg": {
+      "close_ts": 1796606421,
+      "event_type": "close_date_updated",
+      "market_ticker": "KXMVECROSSCATEGORY-S2026LKVWKN4V6YW64IPB-KLBOVGDMD"
+    },
+    "sending_ts_ms": 1796606421019,
+    "seq": 100,
+    "sid": 1,
+    "type": "multivariate_market_lifecycle"
+  },
+  "payload_sha256": "a9fa69fea98aa241a6d7aac79f64380c0ecccf7e235cbdc9811e8a91fceaff26",
+  "source_ref": "data/records/records-1796606420550140000.jsonl.zst#L6"
+}

@@ -1,0 +1,21 @@
+{
+  "captured_utc": "2026-12-07T02:00:23.350695+00:00",
+  "channel": "ws/v2:market_lifecycle_v2",
+  "coordinate_basis": "Market listing deactivated transition",
+  "encoding": "json",
+  "fixture_id": "kalshi/lifecycle_deactivated",
+  "origin": "kalshi",
+  "payload": {
+    "msg": {
+      "event_type": "deactivated",
+      "is_deactivated": true,
+      "market_ticker": "KXLMPGAME-26DEC061800NAVMXL-NAV"
+    },
+    "sending_ts_ms": 1796608823338,
+    "seq": 16220,
+    "sid": 1,
+    "type": "market_lifecycle_v2"
+  },
+  "payload_sha256": "de762ce268a8a828c7298f923bfe2a7cdc601e9e6d789892d6c7fa6f1063faa1",
+  "source_ref": "data/records/records-1796608720219717000.jsonl.zst#L35619"
+}

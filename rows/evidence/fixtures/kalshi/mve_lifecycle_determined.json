@@ -1,0 +1,23 @@
+{
+  "captured_utc": "2026-12-07T01:20:21.088441+00:00",
+  "channel": "ws/v2:multivariate_market_lifecycle",
+  "coordinate_basis": "Multivariate market graded determination on 1-in-20 cohort stream",
+  "encoding": "json",
+  "fixture_id": "kalshi/mve_lifecycle_determined",
+  "origin": "kalshi",
+  "payload": {
+    "msg": {
+      "determination_ts": 1796606421,
+      "event_type": "determined",
+      "market_ticker": "KXMVECROSSCATEGORY-S2026LKVWKN4V6YW64IPB-KLBOVGDMD",
+      "result": "no",
+      "settlement_value": "0.0000"
+    },
+    "sending_ts_ms": 1796606421021,
+    "seq": 104,
+    "sid": 1,
+    "type": "multivariate_market_lifecycle"
+  },
+  "payload_sha256": "25ffd4ee15c4b10757f1b2ea6002b1ebbf47cafe0fc8a804123139bc042ff652",
+  "source_ref": "data/records/records-1796606420550140000.jsonl.zst#L8"
+}

@@ -1,0 +1,14 @@
+{
+  "captured_utc": "2026-12-07T03:21:06.772928+00:00",
+  "channel": "rest:market_settlement",
+  "coordinate_basis": "Authoritative retail settlement value response (HTTP 200 decimal)",
+  "encoding": "json",
+  "fixture_id": "polymarket-us/rest_settlement_resolved",
+  "origin": "polymarket-us",
+  "payload": {
+    "settlement": 0,
+    "slug": "cpc-btc-updown-15m-2026-12-07-0045z"
+  },
+  "payload_sha256": "681e5409801e41ec01c73e022ec6a2811104bbdc179488fd4f2b2509cdd6aabc",
+  "source_ref": "https://gateway.polymarket.us/v1/markets/cpc-btc-updown-15m-2026-12-07-0045z/settlement"
+}

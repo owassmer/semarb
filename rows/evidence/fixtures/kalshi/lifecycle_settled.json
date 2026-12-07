@@ -1,0 +1,21 @@
+{
+  "captured_utc": "2026-12-07T01:58:44.171816+00:00",
+  "channel": "ws/v2:market_lifecycle_v2",
+  "coordinate_basis": "Post-determination cash settlement release event",
+  "encoding": "json",
+  "fixture_id": "kalshi/lifecycle_settled",
+  "origin": "kalshi",
+  "payload": {
+    "msg": {
+      "event_type": "settled",
+      "market_ticker": "KXNBAREB-26DEC06WASNYK-WASKGEORGE18-6",
+      "settled_ts": 1796608724
+    },
+    "sending_ts_ms": 1796608724162,
+    "seq": 15832,
+    "sid": 1,
+    "type": "market_lifecycle_v2"
+  },
+  "payload_sha256": "481ca847d5baa3fda7e3daf5d792c3d2d4057f160e960b24b24327642f9e4387",
+  "source_ref": "data/records/records-1796608720219717000.jsonl.zst#L1135"
+}

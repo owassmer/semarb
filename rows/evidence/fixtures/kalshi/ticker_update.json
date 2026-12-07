@@ -1,0 +1,32 @@
+{
+  "captured_utc": "2026-12-07T02:02:58.361718+00:00",
+  "channel": "ws/v2:ticker",
+  "coordinate_basis": "Unsequenced 1s conflated top-of-book and volume/OI summary",
+  "encoding": "json",
+  "fixture_id": "kalshi/ticker_update",
+  "origin": "kalshi",
+  "payload": {
+    "msg": {
+      "dollar_open_interest": 3873,
+      "dollar_volume": 3873,
+      "last_trade_size_fp": "22.06",
+      "market_id": "01a24df6-6e42-7ed4-abef-05575badfe58",
+      "market_ticker": "KXMVECROSSCATEGORY-S2026SNJCSRPXWLBVIRAU-QRN4EMD7Y",
+      "open_interest_fp": "7746.02",
+      "price_dollars": "0.4360",
+      "time": "2026-12-07T02:02:57.309Z",
+      "ts": 1796608977,
+      "ts_ms": 1796608977309,
+      "volume_fp": "7746.02",
+      "yes_ask_dollars": "0.6530",
+      "yes_ask_size_fp": "306.00",
+      "yes_bid_dollars": "0.0005",
+      "yes_bid_size_fp": "508.27"
+    },
+    "sending_ts_ms": 1796608978345,
+    "sid": 1,
+    "type": "ticker"
+  },
+  "payload_sha256": "11bf860cdd348551349bbc8170629245a511a44ea89e5a63f7217f79fe87a01c",
+  "source_ref": "data/records/records-1796608720219717000.jsonl.zst#L133081"
+}

@@ -1,0 +1,24 @@
+{
+  "captured_utc": "2026-12-07T03:20:40.053537+00:00",
+  "channel": "ws/v2:communications",
+  "coordinate_basis": "Kalshi RFQ deletion/cancellation event on communications channel",
+  "encoding": "json",
+  "fixture_id": "kalshi/comm_rfq_deleted",
+  "origin": "kalshi",
+  "payload": {
+    "msg": {
+      "contracts_fp": "594.53",
+      "creator_id": "c9e8d2ea0720a4ed6b959016c0bf7dafa06ae825e0cf6a549965c5a9995b75b0",
+      "deleted_ts": "2026-12-07T03:20:40.042164Z",
+      "event_ticker": "KXMVECROSSCATEGORY-S2026QYQKIUSGZESR77HN",
+      "id": "dfc46f5b-9b7e-4514-8531-1fd3ee9c2ffa",
+      "market_ticker": "KXMVECROSSCATEGORY-S2026QYQKIUSGZESR77HN-IXYVNUSCV"
+    },
+    "sending_ts_ms": 1796613640044,
+    "seq": 2,
+    "sid": 2,
+    "type": "rfq_deleted"
+  },
+  "payload_sha256": "1004242a2c697409a41824dc63a9b57e8de2803226f568371d7de7d097193e14",
+  "source_ref": "wss://api.elections.kalshi.com/trade-api/ws/v2"
+}

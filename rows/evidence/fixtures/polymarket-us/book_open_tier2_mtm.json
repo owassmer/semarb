@@ -1,0 +1,149 @@
+{
+  "captured_utc": "2026-12-07T02:02:55.419170+00:00",
+  "channel": "ws/markets:leg-books",
+  "coordinate_basis": "Open market book carrying daily mark-to-market stats (EVENT_TIER_2..4)",
+  "encoding": "json",
+  "fixture_id": "polymarket-us/book_open_tier2_mtm",
+  "origin": "polymarket-us",
+  "payload": {
+    "marketData": {
+      "bids": [],
+      "marketSlug": "tec-nfl-champ-2027-02-14-w-pitste",
+      "offers": [
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.0100"
+          },
+          "qty": "37560.6000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.0200"
+          },
+          "qty": "4000.0000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.0400"
+          },
+          "qty": "657.5000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.0600"
+          },
+          "qty": "3500.0000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.0900"
+          },
+          "qty": "6501.0000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.1100"
+          },
+          "qty": "500.0000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.1500"
+          },
+          "qty": "50.0000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.3600"
+          },
+          "qty": "679.0000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.6100"
+          },
+          "qty": "9.0000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.9900"
+          },
+          "qty": "32500.0000"
+        }
+      ],
+      "state": "MARKET_STATE_OPEN",
+      "stats": {
+        "closePx": {
+          "currency": "USD",
+          "value": "0.0100"
+        },
+        "closeSetTime": "2026-09-12T21:00:48.080639746Z",
+        "currentPx": {
+          "currency": "USD",
+          "value": "0.0100"
+        },
+        "highPx": {
+          "currency": "USD",
+          "value": "0.0700"
+        },
+        "highSetTime": "2026-09-18T12:52:49.445983253Z",
+        "lastPriceSample": {
+          "longPx": {
+            "currency": "USD",
+            "value": "0.0100"
+          },
+          "shortPx": {
+            "currency": "USD",
+            "value": "0.99"
+          },
+          "ts": "2026-12-07T02:02:26.461667637Z"
+        },
+        "lastTradePx": {
+          "currency": "USD",
+          "value": "0.0100"
+        },
+        "lastTradeQty": "763.0000",
+        "lastTradeSetTime": "2026-12-07T01:47:47.597918269Z",
+        "lowPx": {
+          "currency": "USD",
+          "value": "0.0100"
+        },
+        "lowSetTime": "2026-09-12T22:17:50.904627848Z",
+        "notionalSetTime": "2026-12-07T01:47:47.597918269Z",
+        "notionalTraded": {
+          "currency": "USD",
+          "value": "879267.2420"
+        },
+        "openInterest": "1209774.4200",
+        "openInterestSetTime": "2026-12-07T01:47:47.630831965Z",
+        "openPx": {
+          "currency": "USD",
+          "value": "0.0200"
+        },
+        "openSetTime": "2026-09-12T21:56:08.216526970Z",
+        "settlementPriceCalculationMethod": "SETTLEMENT_PRICE_CALCULATION_METHOD_EVENT_TIER_2",
+        "settlementPx": {
+          "currency": "USD",
+          "value": "0.0100"
+        },
+        "settlementSetTime": "2026-09-12T21:00:48.080682206Z",
+        "sharesTraded": "65366822.9600"
+      },
+      "transactTime": "2026-12-07T02:02:26.461667637Z"
+    },
+    "requestId": "books-0-1796608975386",
+    "subscriptionType": "SUBSCRIPTION_TYPE_MARKET_DATA"
+  },
+  "payload_sha256": "f9db7f09a9010bcf1e4cc063f33755e94246c2f4ab067faeb9a0732393126b2f",
+  "source_ref": "data/records/records-1796608720219717000.jsonl.zst#L124652"
+}

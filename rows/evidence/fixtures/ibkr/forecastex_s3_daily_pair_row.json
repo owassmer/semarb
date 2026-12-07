@@ -1,0 +1,19 @@
+{
+  "captured_utc": "2026-12-07T03:22:36.180318+00:00",
+  "channel": "catalog:forecastex_s3_pairs",
+  "coordinate_basis": "ForecastEx official executed pair trade row with nanosecond pair_time",
+  "encoding": "json",
+  "fixture_id": "ibkr/forecastex_s3_daily_pair_row",
+  "origin": "forecastex",
+  "payload": {
+    "event_contract": "UHLAX_120526_65",
+    "expiration_date": "2026-12-06T02:45:00-06:00",
+    "no_price": "0.25",
+    "pair_id": "E4NY0SKJPGNC",
+    "pair_time": "2026-12-05T16:15:17.204388944-06:00",
+    "quantity": "100",
+    "yes_price": "0.75"
+  },
+  "payload_sha256": "a1353e4cdd8c286f07693172392a1550416e128b7ae99e4521a7188d80f3aadb",
+  "source_ref": "https://forecastex.com/api/download?type=pairs&date=20261206"
+}

@@ -1,0 +1,64 @@
+{
+  "captured_utc": "2026-12-07T03:20:40.053372+00:00",
+  "channel": "ws/v2:communications",
+  "coordinate_basis": "Kalshi RFQ creation event on communications channel",
+  "encoding": "json",
+  "fixture_id": "kalshi/comm_rfq_created",
+  "origin": "kalshi",
+  "payload": {
+    "msg": {
+      "allowed_leg_misses": 0,
+      "contracts_fp": "665.27",
+      "created_ts": "2026-12-07T03:20:40.039047Z",
+      "creator_id": "185610496579b23491e28a064505c810c6fb2b16a74dd77588684963dfc1a514",
+      "event_ticker": "KXMVECROSSCATEGORY-S2026IE4YPW6OP524NRYP",
+      "id": "84efaf4c-a30c-40f4-a658-2bee806b91e8",
+      "market_ticker": "KXMVECROSSCATEGORY-S2026IE4YPW6OP524NRYP-ZUEUD5JFB",
+      "mve_collection_ticker": "KXMVECROSSCATEGORY-R",
+      "mve_selected_legs": [
+        {
+          "event_ticker": "KXNFLGAME-26DEC06HOUPIT",
+          "market_ticker": "KXNFLGAME-26DEC06HOUPIT-PIT",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNFLPASSTDS-26DEC06HOUPIT",
+          "market_ticker": "KXNFLPASSTDS-26DEC06HOUPIT-HOUCSTROUD7-1",
+          "side": "yes",
+          "yes_settlement_value_dollars": "1.0000"
+        },
+        {
+          "event_ticker": "KXNFLPASSTDS-26DEC06HOUPIT",
+          "market_ticker": "KXNFLPASSTDS-26DEC06HOUPIT-PITMRUDOLPH2-2",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNFLPASSYDS-26DEC06HOUPIT",
+          "market_ticker": "KXNFLPASSYDS-26DEC06HOUPIT-PITMRUDOLPH2-275",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNFLRECYDS-26DEC06HOUPIT",
+          "market_ticker": "KXNFLRECYDS-26DEC06HOUPIT-HOUNCOLLINS12-25",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNFLRECYDS-26DEC06HOUPIT",
+          "market_ticker": "KXNFLRECYDS-26DEC06HOUPIT-PITDMETCALF4-70",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNFLRSHYDS-26DEC06HOUPIT",
+          "market_ticker": "KXNFLRSHYDS-26DEC06HOUPIT-HOUWMARKS4-30",
+          "side": "yes"
+        }
+      ]
+    },
+    "sending_ts_ms": 1796613640043,
+    "seq": 1,
+    "sid": 2,
+    "type": "rfq_created"
+  },
+  "payload_sha256": "184f3e0ceaa130191d4ab547b7c482ed1e509f3ae1cc5bf330e2d98e6985bad2",
+  "source_ref": "wss://api.elections.kalshi.com/trade-api/ws/v2"
+}

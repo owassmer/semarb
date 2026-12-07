@@ -1,0 +1,83 @@
+{
+  "captured_utc": "2026-12-07T02:01:56.142208+00:00",
+  "channel": "ws/private:rfq",
+  "coordinate_basis": "Private RFQ creation notification with comboLegs and cashOrderQty/qtyDecimal",
+  "encoding": "json",
+  "fixture_id": "polymarket-us/rfq_created",
+  "origin": "polymarket-us",
+  "payload": {
+    "requestId": "rfq-1796608915999",
+    "rfqEvent": {
+      "rfqCreated": {
+        "rfq": {
+          "cashOrderQty": "10",
+          "comboLegs": [
+            {
+              "side": "SIDE_BUY",
+              "symbol": "astatc-nba-lac-min-2026-12-06-pts-ayodos-gte10"
+            },
+            {
+              "side": "SIDE_BUY",
+              "symbol": "astatc-nba-lac-min-2026-12-06-reb-ruihac-gte2"
+            },
+            {
+              "side": "SIDE_BUY",
+              "symbol": "astatc-nba-lal-okc-2026-12-06-pts-lukdon-gte20"
+            },
+            {
+              "side": "SIDE_BUY",
+              "symbol": "astatc-nba-lal-okc-2026-12-06-pts-shaale-gte20"
+            },
+            {
+              "side": "SIDE_BUY",
+              "symbol": "astatc-nba-sac-den-2026-12-06-ast-daracu-gte4"
+            },
+            {
+              "side": "SIDE_BUY",
+              "symbol": "astatc-nba-sac-den-2026-12-06-ast-domsab-gte2"
+            },
+            {
+              "side": "SIDE_BUY",
+              "symbol": "astatc-nba-sac-den-2026-12-06-ast-jammur-gte2"
+            },
+            {
+              "side": "SIDE_BUY",
+              "symbol": "astatc-nba-sac-den-2026-12-06-pts-chrbra-gte5"
+            },
+            {
+              "side": "SIDE_BUY",
+              "symbol": "astatc-nba-sac-den-2026-12-06-pts-daracu-gte10"
+            },
+            {
+              "side": "SIDE_BUY",
+              "symbol": "astatc-nba-sac-den-2026-12-06-pts-jammur-gte10"
+            },
+            {
+              "side": "SIDE_BUY",
+              "symbol": "astatc-nba-sac-den-2026-12-06-pts-nikjok-gte15"
+            },
+            {
+              "side": "SIDE_BUY",
+              "symbol": "astatc-nba-sac-den-2026-12-06-reb-domsab-gte6"
+            },
+            {
+              "side": "SIDE_BUY",
+              "symbol": "astatc-nba-sac-den-2026-12-06-reb-nikjok-gte6"
+            }
+          ],
+          "createdTime": "2026-12-07T02:01:56.116861072Z",
+          "id": "c3328b96-0ccc-4a54-b47b-1ca7dc427891",
+          "restRemainder": false,
+          "rfqCreatorUserId": "VhYebRsfuQ3rcmGWgBbsFWOvs5AlJGzzMtXdXJJ4LmY",
+          "status": "RFQ_STATUS_OPEN",
+          "symbol": "crossd-68f4e1ef4e7627a3",
+          "tickSize": 0.0001,
+          "updatedTime": "2026-12-07T02:01:56.116861072Z"
+        }
+      }
+    },
+    "subscriptionType": "SUBSCRIPTION_TYPE_RFQ"
+  },
+  "payload_sha256": "abaec4319b89fe4034be6f919c49ee456972f923f303e17877836cb007ece366",
+  "source_ref": "data/records/records-1796608720219717000.jsonl.zst#L91501"
+}

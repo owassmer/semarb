@@ -1,0 +1,21 @@
+{
+  "captured_utc": "2026-12-07T03:20:40.053161+00:00",
+  "channel": "ws/v2:orderbook_delta",
+  "coordinate_basis": "Initial L2 orderbook snapshot with exchange clock",
+  "encoding": "json",
+  "fixture_id": "kalshi/orderbook_snapshot",
+  "origin": "kalshi",
+  "payload": {
+    "msg": {
+      "clock": 0,
+      "market_id": "",
+      "market_ticker": "KXMVECROSSCATEGORY-S20262Q2RHJZS36MQ7R67-WUBFXHI3I"
+    },
+    "sending_ts_ms": 1796613640043,
+    "seq": 1,
+    "sid": 1,
+    "type": "orderbook_snapshot"
+  },
+  "payload_sha256": "20fe2c508840f75ef53a1307672f3e167da75f55684d283c18a265adb9728976",
+  "source_ref": "wss://api.elections.kalshi.com/trade-api/ws/v2"
+}

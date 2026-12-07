@@ -1,0 +1,97 @@
+{
+  "captured_utc": "2026-12-07T03:20:39.226195+00:00",
+  "channel": "rest:markets",
+  "coordinate_basis": "Kalshi REST market contract specification record",
+  "encoding": "json",
+  "fixture_id": "kalshi/rest_market_catalog",
+  "origin": "kalshi",
+  "payload": {
+    "allowed_leg_misses": 0,
+    "can_close_early": true,
+    "close_time": "2026-12-09T01:20:00Z",
+    "created_time": "2026-12-07T03:20:09.238394Z",
+    "custom_strike": {
+      "Associated Events": "KXNFLGAME-26DEC06HOUPIT,KXNFLPASSYDS-26DEC06HOUPIT,KXNFLRECYDS-26DEC06HOUPIT,KXNFLRSHYDS-26DEC06HOUPIT",
+      "Associated Market Sides": "yes,yes,yes,yes",
+      "Associated Markets": "KXNFLGAME-26DEC06HOUPIT-PIT,KXNFLPASSYDS-26DEC06HOUPIT-PITMRUDOLPH2-275,KXNFLRECYDS-26DEC06HOUPIT-PITDMETCALF4-60,KXNFLRSHYDS-26DEC06HOUPIT-PITJWARREN30-50",
+      "Multivariate Event Ticker": "KXMVECROSSCATEGORY-S2026PYE32FAENWBODORD"
+    },
+    "event_ticker": "KXMVECROSSCATEGORY-S2026PYE32FAENWBODORD",
+    "exchange_index": 1,
+    "expected_expiration_time": "2026-12-07T07:20:00Z",
+    "expiration_value": "",
+    "is_provisional": true,
+    "last_price_dollars": "0.0000",
+    "latest_expiration_time": "2026-12-09T01:20:00Z",
+    "market_type": "binary",
+    "mve_collection_ticker": "KXMVECROSSCATEGORY-R",
+    "mve_selected_legs": [
+      {
+        "event_ticker": "KXNFLGAME-26DEC06HOUPIT",
+        "market_ticker": "KXNFLGAME-26DEC06HOUPIT-PIT",
+        "side": "yes"
+      },
+      {
+        "event_ticker": "KXNFLPASSYDS-26DEC06HOUPIT",
+        "market_ticker": "KXNFLPASSYDS-26DEC06HOUPIT-PITMRUDOLPH2-275",
+        "side": "yes"
+      },
+      {
+        "event_ticker": "KXNFLRECYDS-26DEC06HOUPIT",
+        "market_ticker": "KXNFLRECYDS-26DEC06HOUPIT-PITDMETCALF4-60",
+        "side": "yes"
+      },
+      {
+        "event_ticker": "KXNFLRSHYDS-26DEC06HOUPIT",
+        "market_ticker": "KXNFLRSHYDS-26DEC06HOUPIT-PITJWARREN30-50",
+        "side": "yes"
+      }
+    ],
+    "no_ask_dollars": "1.0000",
+    "no_bid_dollars": "1.0000",
+    "no_sub_title": "yes Pittsburgh,yes Mason Rudolph: 275+,yes DK Metcalf: 60+,yes Jaylen Warren: 50+",
+    "notional_value_dollars": "1.0000",
+    "open_interest_fp": "0.00",
+    "open_time": "2026-12-07T03:20:09Z",
+    "previous_price_dollars": "0.0000",
+    "previous_yes_ask_dollars": "0.0000",
+    "previous_yes_bid_dollars": "0.0000",
+    "price_level_structure": "center_deci_edge_centi_cent",
+    "price_ranges": [
+      {
+        "end": "0.0100",
+        "start": "0.0000",
+        "step": "0.0001"
+      },
+      {
+        "end": "0.9900",
+        "start": "0.0100",
+        "step": "0.0010"
+      },
+      {
+        "end": "1.0000",
+        "start": "0.9900",
+        "step": "0.0001"
+      }
+    ],
+    "result": "",
+    "rules_primary": "",
+    "rules_secondary": "Kalshi is not affiliated, associated, authorized, endorsed by, or in any way officially connected with the Governing League. All trademarks, logos, and brand names are the property of their respective owners.",
+    "settlement_bounds_type": "default",
+    "settlement_timer_seconds": 5,
+    "status": "active",
+    "strike_type": "custom",
+    "ticker": "KXMVECROSSCATEGORY-S2026PYE32FAENWBODORD-HUDZU3LWM",
+    "title": "yes Pittsburgh,yes Mason Rudolph: 275+,yes DK Metcalf: 60+,yes Jaylen Warren: 50+",
+    "updated_time": "2026-12-07T03:20:09.962835Z",
+    "volume_24h_fp": "0.00",
+    "volume_fp": "0.00",
+    "yes_ask_dollars": "0.0000",
+    "yes_ask_size_fp": "0.00",
+    "yes_bid_dollars": "0.0000",
+    "yes_bid_size_fp": "0.00",
+    "yes_sub_title": "yes Pittsburgh,yes Mason Rudolph: 275+,yes DK Metcalf: 60+,yes Jaylen Warren: 50+"
+  },
+  "payload_sha256": "f9679a925720d9b441004621a6806c29cb8b1ab337d5d786e118cb7d71c4f8d5",
+  "source_ref": "https://api.elections.kalshi.com/trade-api/v2/markets?status=open&limit=20"
+}

@@ -1,0 +1,19 @@
+{
+  "captured_utc": "2026-12-07T03:20:40.052841+00:00",
+  "channel": "ws/v2:control",
+  "coordinate_basis": "In-band subscription confirmation assigning sid",
+  "encoding": "json",
+  "fixture_id": "kalshi/ws_subscribed_ack",
+  "origin": "kalshi",
+  "payload": {
+    "id": 1,
+    "msg": {
+      "channel": "orderbook_delta",
+      "sid": 1
+    },
+    "sending_ts_ms": 1796613640043,
+    "type": "subscribed"
+  },
+  "payload_sha256": "c54a7f9269c9b53e793755206da435855a6a1e8613033c145aa38074a99ca469",
+  "source_ref": "wss://api.elections.kalshi.com/trade-api/ws/v2"
+}

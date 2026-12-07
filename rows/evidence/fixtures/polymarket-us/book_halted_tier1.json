@@ -1,0 +1,53 @@
+{
+  "captured_utc": "2026-12-07T01:16:40.887757+00:00",
+  "channel": "ws/markets:books",
+  "coordinate_basis": "Halted market book carrying EVENT_TIER_1 settlement price",
+  "encoding": "json",
+  "fixture_id": "polymarket-us/book_halted_tier1",
+  "origin": "polymarket-us",
+  "payload": {
+    "marketData": {
+      "bids": [],
+      "marketSlug": "astatc-cfb-kentst-sc-2026-09-05-rectd-h-0pt5",
+      "offers": [],
+      "state": "MARKET_STATE_HALTED",
+      "stats": {
+        "currentPx": {
+          "currency": "USD",
+          "value": "1.0000"
+        },
+        "lastPriceSample": {
+          "longPx": {
+            "currency": "USD",
+            "value": "1.0000"
+          },
+          "shortPx": {
+            "currency": "USD",
+            "value": "0"
+          },
+          "ts": "2026-09-06T04:26:40.078807081Z"
+        },
+        "lastTradeSetTime": "2026-09-05T17:35:50.333731392Z",
+        "notionalSetTime": "2026-09-05T22:14:03.037892618Z",
+        "notionalTraded": {
+          "currency": "USD",
+          "value": "23.8806"
+        },
+        "openInterest": "0.0000",
+        "openInterestSetTime": "2026-09-06T04:26:36.261148598Z",
+        "settlementPriceCalculationMethod": "SETTLEMENT_PRICE_CALCULATION_METHOD_EVENT_TIER_1",
+        "settlementPx": {
+          "currency": "USD",
+          "value": "1.0000"
+        },
+        "settlementSetTime": "2026-09-06T04:26:40.078807081Z",
+        "sharesTraded": "25.0000"
+      },
+      "transactTime": "2026-09-06T04:26:40.078807081Z"
+    },
+    "requestId": "books-1796606192844",
+    "subscriptionType": "SUBSCRIPTION_TYPE_MARKET_DATA"
+  },
+  "payload_sha256": "c8261a3ba37d273b5e3aa8d51a24414941dbf93abc40d7ae5a19e0f7bbd61320",
+  "source_ref": "data/records/records-1796606196591676000.jsonl.zst#L76830"
+}

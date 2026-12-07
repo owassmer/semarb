@@ -1,0 +1,27 @@
+{
+  "captured_utc": "2026-12-07T01:58:41.032746+00:00",
+  "channel": "ws/v2:cfbenchmarks_value",
+  "coordinate_basis": "1Hz CF Benchmarks reference index report with 60s average window",
+  "encoding": "json",
+  "fixture_id": "kalshi/cfbenchmarks_1hz",
+  "origin": "kalshi",
+  "payload": {
+    "msg": {
+      "avg_60s_data": {
+        "value": "0.00000324",
+        "window_end_ts_exclusive": 1796608721000,
+        "window_size": 60,
+        "window_start_ts_ms": 1796608661000
+      },
+      "data": "{\"type\":\"value\",\"time\":1796608721000,\"id\":\"SHIBUSD_RTI\",\"value\":\"0.000003236\"}",
+      "index_id": "SHIBUSD_RTI",
+      "received_at": 1796608721020
+    },
+    "sending_ts_ms": 1796608721023,
+    "seq": 76959,
+    "sid": 1,
+    "type": "cfbenchmarks_value"
+  },
+  "payload_sha256": "2505b7e91f47fc70620ea7810a0e3e0edd7bacd8fef6525a8126a2b6691baa2c",
+  "source_ref": "data/records/records-1796608720219717000.jsonl.zst#L221"
+}

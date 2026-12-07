@@ -1,0 +1,384 @@
+{
+  "captured_utc": "2026-12-07T02:02:55.374355+00:00",
+  "channel": "ws/markets:leg-books",
+  "coordinate_basis": "Open two-sided book snapshot without settlement mark",
+  "encoding": "json",
+  "fixture_id": "polymarket-us/book_open_no_settlement",
+  "origin": "polymarket-us",
+  "payload": {
+    "marketData": {
+      "bids": [
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.7600"
+          },
+          "qty": "11741.7800"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.7500"
+          },
+          "qty": "15442.3300"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.7400"
+          },
+          "qty": "89.0000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.7300"
+          },
+          "qty": "94.4500"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.7200"
+          },
+          "qty": "3.0000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.6900"
+          },
+          "qty": "3283.0000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.6800"
+          },
+          "qty": "630.7100"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.6700"
+          },
+          "qty": "1067.0500"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.6500"
+          },
+          "qty": "128.0300"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.6400"
+          },
+          "qty": "2280.0000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.6100"
+          },
+          "qty": "19.2000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.5900"
+          },
+          "qty": "18.4800"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.5000"
+          },
+          "qty": "63.6400"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.3000"
+          },
+          "qty": "121.0000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.2900"
+          },
+          "qty": "382.2000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.2600"
+          },
+          "qty": "289.0000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.2400"
+          },
+          "qty": "14.0300"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.2200"
+          },
+          "qty": "136.0000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.2100"
+          },
+          "qty": "1652.0000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.2000"
+          },
+          "qty": "38.4500"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.1900"
+          },
+          "qty": "492.0000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.1500"
+          },
+          "qty": "378.0000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.1300"
+          },
+          "qty": "1389.0000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.1200"
+          },
+          "qty": "14.0000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.0800"
+          },
+          "qty": "14.0000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.0600"
+          },
+          "qty": "23.0800"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.0500"
+          },
+          "qty": "88.6800"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.0400"
+          },
+          "qty": "1011.5400"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.0300"
+          },
+          "qty": "1522.0000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.0200"
+          },
+          "qty": "1237.0000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.0100"
+          },
+          "qty": "4057.2500"
+        }
+      ],
+      "marketSlug": "aadc-lmx-gua-cmf-2026-12-06-to-advance",
+      "offers": [
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.7700"
+          },
+          "qty": "2829.5800"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.7800"
+          },
+          "qty": "4120.5000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.7900"
+          },
+          "qty": "1987.0000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.8000"
+          },
+          "qty": "27.0000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.8600"
+          },
+          "qty": "19.0000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.8800"
+          },
+          "qty": "10.0000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.8900"
+          },
+          "qty": "1655.0000"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.9200"
+          },
+          "qty": "13.6200"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.9300"
+          },
+          "qty": "358.2800"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.9400"
+          },
+          "qty": "226.2900"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.9600"
+          },
+          "qty": "1864.1600"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.9700"
+          },
+          "qty": "1679.8100"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.9800"
+          },
+          "qty": "5215.2700"
+        },
+        {
+          "px": {
+            "currency": "USD",
+            "value": "0.9900"
+          },
+          "qty": "2752.8000"
+        }
+      ],
+      "state": "MARKET_STATE_OPEN",
+      "stats": {
+        "currentPx": {
+          "currency": "USD",
+          "value": "0.7650"
+        },
+        "highPx": {
+          "currency": "USD",
+          "value": "0.7800"
+        },
+        "highSetTime": "2026-12-06T06:52:04.063844348Z",
+        "lastPriceSample": {
+          "longPx": {
+            "currency": "USD",
+            "value": "0.7600"
+          },
+          "shortPx": {
+            "currency": "USD",
+            "value": "0.24"
+          },
+          "ts": "2026-12-07T02:02:55.188484941Z"
+        },
+        "lastTradePx": {
+          "currency": "USD",
+          "value": "0.7600"
+        },
+        "lastTradeQty": "206.5800",
+        "lastTradeSetTime": "2026-12-07T02:02:55.110120129Z",
+        "lowPx": {
+          "currency": "USD",
+          "value": "0.4600"
+        },
+        "lowSetTime": "2026-12-04T09:46:03.464000965Z",
+        "notionalSetTime": "2026-12-07T02:02:55.110120129Z",
+        "notionalTraded": {
+          "currency": "USD",
+          "value": "76324.3297"
+        },
+        "openInterest": "63187.2100",
+        "openInterestSetTime": "2026-12-07T02:02:55.146399431Z",
+        "openPx": {
+          "currency": "USD",
+          "value": "0.6800"
+        },
+        "openSetTime": "2026-12-03T07:23:41.364078365Z",
+        "sharesTraded": "104752.3400"
+      },
+      "transactTime": "2026-12-07T02:02:55.188484941Z"
+    },
+    "requestId": "books-0-1796608975333",
+    "subscriptionType": "SUBSCRIPTION_TYPE_MARKET_DATA"
+  },
+  "payload_sha256": "7a510e77128c10375d77f5c1012bf7bd43c4c8da64ff1133f17119947e831ff4",
+  "source_ref": "data/records/records-1796608720219717000.jsonl.zst#L124455"
+}

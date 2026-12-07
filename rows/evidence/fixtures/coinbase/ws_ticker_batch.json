@@ -1,0 +1,33 @@
+{
+  "captured_utc": "2026-12-07T03:20:40.212169+00:00",
+  "channel": "ws:public",
+  "coordinate_basis": "5s batched ticker update across subscribed products",
+  "encoding": "json",
+  "fixture_id": "coinbase/ws_ticker_batch",
+  "origin": "coinbase",
+  "payload": {
+    "channel": "ticker_batch",
+    "events": [
+      {
+        "tickers": [
+          {
+            "high_24_h": "1478.05",
+            "high_52_w": "3477.44",
+            "low_24_h": "1378.12",
+            "low_52_w": "1242.22",
+            "price": "1468.32",
+            "price_percent_chg_24_h": "6.11855513637743",
+            "product_id": "ETH-USD",
+            "type": "ticker",
+            "volume_24_h": "181491.50339213"
+          }
+        ],
+        "type": "snapshot"
+      }
+    ],
+    "sequence_num": 7,
+    "timestamp": "2026-12-07T03:20:40.125135492Z"
+  },
+  "payload_sha256": "db0d649189e0a82d2cd26d7981c048481fe92c1ba6e600390102ecd1f0d19cfa",
+  "source_ref": "wss://advanced-trade-ws.coinbase.com"
+}

@@ -1,0 +1,21 @@
+{
+  "captured_utc": "2026-12-07T01:58:42.394174+00:00",
+  "channel": "ws/v2:market_lifecycle_v2",
+  "coordinate_basis": "Market close schedule revision",
+  "encoding": "json",
+  "fixture_id": "kalshi/lifecycle_close_date_updated",
+  "origin": "kalshi",
+  "payload": {
+    "msg": {
+      "close_ts": 1796608663,
+      "event_type": "close_date_updated",
+      "market_ticker": "KXNBASTL-26DEC06WASNYK-WASTYOUNG3-3"
+    },
+    "sending_ts_ms": 1796608722380,
+    "seq": 15788,
+    "sid": 1,
+    "type": "market_lifecycle_v2"
+  },
+  "payload_sha256": "cb2bc1c06d302c79d461f4f7095242cc56497102bee0c1da8f85d754c26a7a7a",
+  "source_ref": "data/records/records-1796608720219717000.jsonl.zst#L573"
+}

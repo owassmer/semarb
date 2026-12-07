@@ -1,0 +1,23 @@
+{
+  "captured_utc": "2026-12-07T01:58:41.299914+00:00",
+  "channel": "ws/v2:market_lifecycle_v2",
+  "coordinate_basis": "Graded cash determination at endpoint 0 or 1 (binary result label)",
+  "encoding": "json",
+  "fixture_id": "kalshi/lifecycle_determined_binary",
+  "origin": "kalshi",
+  "payload": {
+    "msg": {
+      "determination_ts": 1796608721,
+      "event_type": "determined",
+      "market_ticker": "KXNBASTL-26DEC06WASNYK-WASTYOUNG3-2",
+      "result": "no",
+      "settlement_value": "0.0000"
+    },
+    "sending_ts_ms": 1796608721229,
+    "seq": 15787,
+    "sid": 1,
+    "type": "market_lifecycle_v2"
+  },
+  "payload_sha256": "a45781c977056c3d50c31942eb3b0235c1b9e114f1045d0c11d3f8c77a509515",
+  "source_ref": "data/records/records-1796608720219717000.jsonl.zst#L297"
+}

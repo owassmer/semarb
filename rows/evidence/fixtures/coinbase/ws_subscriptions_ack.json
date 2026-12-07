@@ -1,0 +1,24 @@
+{
+  "captured_utc": "2026-12-07T03:20:40.121901+00:00",
+  "channel": "ws:public",
+  "coordinate_basis": "In-band subscription confirmation with sequence_num=0",
+  "encoding": "json",
+  "fixture_id": "coinbase/ws_subscriptions_ack",
+  "origin": "coinbase",
+  "payload": {
+    "channel": "subscriptions",
+    "events": [
+      {
+        "subscriptions": {
+          "heartbeats": [
+            "heartbeats"
+          ]
+        }
+      }
+    ],
+    "sequence_num": 0,
+    "timestamp": "2026-12-07T03:20:40.119210831Z"
+  },
+  "payload_sha256": "9de8a22924899fa738c76c20a8c8d68d2b35880997b5b399cd88e6cc7b3481b5",
+  "source_ref": "wss://advanced-trade-ws.coinbase.com"
+}

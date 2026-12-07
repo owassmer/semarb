@@ -1,0 +1,50 @@
+{
+  "captured_utc": "2026-12-07T01:16:36.703760+00:00",
+  "channel": "ws/markets:books",
+  "coordinate_basis": "Closed market book carrying EVENT_TIER_1 settlement price",
+  "encoding": "json",
+  "fixture_id": "polymarket-us/book_closed_tier1",
+  "origin": "polymarket-us",
+  "payload": {
+    "marketData": {
+      "bids": [],
+      "marketSlug": "cpc-btc-above-hr-2026-12-06-0900z-40300",
+      "offers": [],
+      "state": "MARKET_STATE_CLOSED",
+      "stats": {
+        "currentPx": {
+          "currency": "USD",
+          "value": "1.0000"
+        },
+        "lastPriceSample": {
+          "longPx": {
+            "currency": "USD",
+            "value": "1.0000"
+          },
+          "shortPx": {
+            "currency": "USD",
+            "value": "0"
+          },
+          "ts": "2026-12-06T09:00:21.830511735Z"
+        },
+        "notionalSetTime": "2026-12-06T08:00:00.068764945Z",
+        "notionalTraded": {
+          "currency": "USD",
+          "value": "0.0000"
+        },
+        "settlementPriceCalculationMethod": "SETTLEMENT_PRICE_CALCULATION_METHOD_EVENT_TIER_1",
+        "settlementPx": {
+          "currency": "USD",
+          "value": "1.0000"
+        },
+        "settlementSetTime": "2026-12-06T09:00:21.830511735Z",
+        "sharesTraded": "0.0000"
+      },
+      "transactTime": "2026-12-06T09:00:21.830511735Z"
+    },
+    "requestId": "books-1796606192844",
+    "subscriptionType": "SUBSCRIPTION_TYPE_MARKET_DATA"
+  },
+  "payload_sha256": "42bd49843578fde2a3515127d99eab8273abe143994ce2cc77375d7e3e7a2f9e",
+  "source_ref": "data/records/records-1796606196591676000.jsonl.zst#L1401"
+}

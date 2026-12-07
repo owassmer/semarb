@@ -1,0 +1,24 @@
+{
+  "captured_utc": "2026-12-07T01:58:43.651931+00:00",
+  "channel": "ws/v2:cover_market_lifecycle",
+  "coordinate_basis": "Cover/RFQ market lifecycle transition",
+  "encoding": "json",
+  "fixture_id": "kalshi/cover_lifecycle",
+  "origin": "kalshi",
+  "payload": {
+    "msg": {
+      "collateral_return_type": "",
+      "event_ticker": "KXRFQRAINHOURS-47635N121394W-26DEC0810Z-24H",
+      "exchange_index": 0,
+      "series_ticker": "KXRFQRAINHOURS",
+      "subtitle": "",
+      "title": "Rain hours in King County, WA (47.635\u00b0N, 121.394\u00b0W) from 2am PST Tue, Dec 8 to 2am PST Wed, Dec 9, 2026"
+    },
+    "sending_ts_ms": 1796608723640,
+    "seq": 5572,
+    "sid": 1,
+    "type": "event_lifecycle"
+  },
+  "payload_sha256": "fe144892bede6c9717eccbb8fc9466c0df8f88da6f6b1ca09062bdb18b22e10f",
+  "source_ref": "data/records/records-1796608720219717000.jsonl.zst#L984"
+}

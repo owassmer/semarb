@@ -1,0 +1,15 @@
+{
+  "captured_utc": "2026-12-06T08:34:09.127977+00:00",
+  "channel": "ws/markets:leg-books",
+  "coordinate_basis": "Subscription error response frame (no marketData object)",
+  "encoding": "json",
+  "fixture_id": "polymarket-us/book_error_envelope",
+  "origin": "polymarket-us",
+  "payload": {
+    "error": "max subscriptions per connection reached",
+    "requestId": "legs-1000-1796546048913",
+    "subscriptionType": "SUBSCRIPTION_TYPE_MARKET_DATA"
+  },
+  "payload_sha256": "d5cec2a7c2d4c1ca036350ef42a54151692d3b41c965512b91a1be30d2851262",
+  "source_ref": "data/records/records-1796545928568185000.jsonl.zst#L35061"
+}

@@ -1,0 +1,23 @@
+{
+  "captured_utc": "2026-12-07T03:22:34.860127+00:00",
+  "channel": "tws:session",
+  "coordinate_basis": "TWS v187 NUL-delimited text frame msgId=4",
+  "decoded_wire_fields": {
+    "fields": [
+      "4",
+      "2",
+      "-1",
+      "2104",
+      "Market data farm connection is OK:usfuture",
+      ""
+    ],
+    "msgId": 4
+  },
+  "encoding": "tws_text",
+  "fixture_id": "ibkr/tws_v187_frame_2",
+  "origin": "ibkr",
+  "payload_b64": "NAAyAC0xADIxMDQATWFya2V0IGRhdGEgZmFybSBjb25uZWN0aW9uIGlzIE9LOnVzZnV0dXJlAAA=",
+  "payload_len": 56,
+  "payload_sha256": "b653cff90360a5e8bab054e4c97427a0a1b2eb630b9a2b6fb9241f2bbc0b7750",
+  "source_ref": "tcp://127.0.0.1:4001"
+}

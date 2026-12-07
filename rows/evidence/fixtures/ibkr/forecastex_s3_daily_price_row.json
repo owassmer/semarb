@@ -1,0 +1,24 @@
+{
+  "captured_utc": "2026-12-07T03:22:35.523945+00:00",
+  "channel": "catalog:forecastex_s3_prices",
+  "coordinate_basis": "ForecastEx official daily catalog & settlement row from public S3",
+  "encoding": "json",
+  "fixture_id": "ibkr/forecastex_s3_daily_price_row",
+  "origin": "forecastex",
+  "payload": {
+    "date": "2026-12-06",
+    "end_price": "0.06",
+    "event_contract": "ACD_1226_432.0",
+    "expiration_date": "2027-01-05T08:00:00-06:00",
+    "high_price": "0.00",
+    "low_price": "0.00",
+    "open_interest": "110",
+    "pair_quantity": "0",
+    "settlement_price": "0.06",
+    "start_price": "0.06",
+    "subtype": "YES",
+    "vwap": "0.00"
+  },
+  "payload_sha256": "4ed2399708ac6eb45422f2143df59a452bff36e2c54eb242a5627f68daaa3fa0",
+  "source_ref": "https://forecastex.com/api/download?type=prices&date=20261206"
+}

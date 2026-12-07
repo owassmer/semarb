@@ -1,0 +1,20 @@
+{
+  "captured_utc": "2026-12-07T03:24:31.047925+00:00",
+  "channel": "ws/v2:orderbook_delta",
+  "coordinate_basis": "Binary SBE orderbook_delta frame (templateId=2)",
+  "decoded_wire_fields": {
+    "blockLength": 75,
+    "schemaId": 1,
+    "seq": 9,
+    "sid": 3,
+    "templateId": 2,
+    "version": 1
+  },
+  "encoding": "sbe",
+  "fixture_id": "kalshi/sbe_orderbook_delta",
+  "origin": "kalshi",
+  "payload_b64": "SwACAAEAAQADAAAAAAAAAAkAAAAAAAAAvRWITqIBAAAAAAAAAAAAAA+9TNMHAAAAAaJIAvq2cbKa01q+wctYBZQRKfz///////8BfxWITqIBAAAXAAAAS1hCVEMxNU0tMjZERUMwNjIyMzAtMzA=",
+  "payload_len": 110,
+  "payload_sha256": "71296f0152448f398db78f5ee139bb6edb43020c63c243983d00784d54200eb6",
+  "source_ref": "wss://api.elections.kalshi.com/trade-api/ws/v2 (kalshi.predictions.sbe.v1)"
+}

@@ -1,0 +1,16 @@
+{
+  "captured_utc": "2026-12-07T03:22:53.394316+00:00",
+  "channel": "tws:mkt_data",
+  "coordinate_basis": "Live TWS TickPrice (canonical msgId=1, zero source instant)",
+  "decoded_wire_fields": {
+    "canonicalMsgId": 1,
+    "wireMsgId": 201
+  },
+  "encoding": "tws_proto",
+  "fixture_id": "ibkr/tws_v228_tick_price",
+  "origin": "ibkr",
+  "payload_b64": "AAAAyQgPEAEZSOF6FK5H4T8iAzcwMCgB",
+  "payload_len": 24,
+  "payload_sha256": "d463d645775f88740650997dcc7165d8411483c11de5406ea700435f6003c93b",
+  "source_ref": "tcp://127.0.0.1:4001 (DUR416015)"
+}
