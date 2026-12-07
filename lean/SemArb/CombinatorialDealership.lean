@@ -550,11 +550,11 @@ theorem order_polytope_weighted_power_bound
   have hrs_pos : (0 : ℝ) < (r : ℝ) + (s : ℝ) := by linarith
   -- Step 1: Monotonicity of products on `[0, t]^r × [0, 1 - t]^s`
   have hprod_u : ∏ i : Fin r, u i ≤ t ^ r := by
-    have hle := Finset.prod_le_prod (s := (Finset.univ : Finset (Fin r)))
+    have hle := Finset.prod_le_prod₀ (s := (Finset.univ : Finset (Fin r)))
       (fun i _ => (hu i).1) (fun i _ => (hu i).2)
     simpa [Finset.prod_const, Finset.card_univ, Fintype.card_fin] using hle
   have hprod_v : ∏ j : Fin s, (1 - v j) ≤ (1 - t) ^ s := by
-    have hle := Finset.prod_le_prod (s := (Finset.univ : Finset (Fin s)))
+    have hle := Finset.prod_le_prod₀ (s := (Finset.univ : Finset (Fin s)))
       (fun j _ => sub_nonneg.mpr (hv j).2) (fun j _ => sub_le_sub_left (hv j).1 1)
     simpa [Finset.prod_const, Finset.card_univ, Fintype.card_fin] using hle
   have hstep1 : (∏ i : Fin r, u i) * (∏ j : Fin s, (1 - v j)) ≤ t ^ r * (1 - t) ^ s :=
@@ -611,14 +611,13 @@ theorem order_polytope_weighted_power_bound
           rw [div_pow, div_pow, mul_pow, mul_pow, pow_add]
           field_simp [ne_of_gt (pow_pos hr_pos r), ne_of_gt (pow_pos hs_pos s),
             ne_of_gt (pow_pos hrs_pos r), ne_of_gt (pow_pos hrs_pos s)]
-          ring
         simpa [hlhs_simp, one_mul] using hmul
   -- Step 3: Sharp attainment at `t* = r / (r + s)`
   have hsharp :
       ((r : ℝ) / ((r : ℝ) + (s : ℝ))) ^ r * (1 - (r : ℝ) / ((r : ℝ) + (s : ℝ))) ^ s =
       ((r : ℝ) ^ r * (s : ℝ) ^ s) / (((r : ℝ) + (s : ℝ)) ^ (r + s)) := by
     have h1sub : 1 - (r : ℝ) / ((r : ℝ) + (s : ℝ)) = (s : ℝ) / ((r : ℝ) + (s : ℝ)) := by
-      field_simp [ne_of_gt hrs_pos]
+      field_simp [ne_of_gt hrs_pos]; ring
     rw [h1sub, div_pow, div_pow, pow_add]
     field_simp [ne_of_gt (pow_pos hrs_pos r), ne_of_gt (pow_pos hrs_pos s)]
   exact ⟨hstep1, hstep2, hsharp⟩
@@ -696,7 +695,6 @@ theorem projected_dual_mirror_descent_step_bound
       (sqDist θ_t θ - sqDist θ_next θ + η ^ 2 * sqNorm g_t) / (2 * η) =
       (sqDist θ_t θ - sqDist θ_next θ) / (2 * η) + (η / 2) * sqNorm g_t := by
     field_simp [ne_of_gt hη]
-    ring
   have hlhs_eq : (2 * η * ∑ k : K, g_t k * (θ_t k - θ k)) / (2 * η) =
       ∑ k : K, g_t k * (θ_t k - θ k) := by
     field_simp [ne_of_gt hη]
@@ -845,7 +843,7 @@ theorem optimal_rfq_markup_inverse_hazard_global
   have hval : surplus δ_star = (A / k) * Real.exp (-(1 + k * ζ)) := by
     dsimp only [surplus, δ_star]
     have hexp_arg : -k * (1 / k + ζ) = -(1 + k * ζ) := by
-      field_simp [ne_of_gt hk]; ring
+      field_simp [ne_of_gt hk]
     have hsub : 1 / k + ζ - ζ = 1 / k := by ring
     rw [hexp_arg, hsub]
     ring
@@ -879,11 +877,10 @@ theorem optimal_rfq_markup_inverse_hazard_global
   have hlhs_s : (A / k) * (k * (δ - ζ) * Real.exp (-k * δ)) = surplus δ := by
     dsimp only [surplus]
     field_simp [ne_of_gt hk]
-    ring
   have hrhs_s : (A / k) * Real.exp (-k * δ_star) = surplus δ_star := by
     rw [hval]
     have hexp_arg : -k * δ_star = -(1 + k * ζ) := by
-      dsimp only [δ_star]; field_simp [ne_of_gt hk]; ring
+      dsimp only [δ_star]; field_simp [ne_of_gt hk]
     rw [hexp_arg]
   linarith
 
