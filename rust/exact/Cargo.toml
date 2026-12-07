@@ -1,5 +1,6 @@
-# The proved crate: the schema, the evidence, the laws, the bindings, the checkers.
-# No dependencies. Charon and Aeneas translate it whole, and Lean proves the model equal to World/.
+# The proved crate: exact numbers, the schema, what a record establishes, the view, the laws and
+# the checker. No dependencies. Charon and Aeneas translate it whole, and Lean proves the model
+# equal to World/.
 [package]
 name = "exact"
 version.workspace = true

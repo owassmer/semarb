@@ -49,9 +49,9 @@
 //! fits its object's. Where a function in such a cycle goes over a sequence, it does so by
 //! calling itself on the rest (`fit_parts`, `elements_from`, `rest_made`), not with a loop.
 //! Lean takes a recursive definition only where it can show each recursive call is used
-//! monotonely, and it cannot see through the combinator Aeneas writes a loop as (Lean 4.36,
-//! measured at `c3c683e`: "Could not prove ... to be monotone in its recursive calls"). A loop
-//! whose body calls nothing in the cycle is as good as any other.
+//! monotonely, and it cannot see through the combinator Aeneas writes a loop as (Lean 4.36:
+//! "Could not prove ... to be monotone in its recursive calls"). A loop whose body calls nothing
+//! in the cycle is as good as any other.
 //!
 //! A place may be in a group around the one it is read from. The groups around are read from
 //! copies of their values, outermost first (`within`). Aeneas does not translate a vector of

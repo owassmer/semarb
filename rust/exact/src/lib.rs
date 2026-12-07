@@ -13,9 +13,8 @@
 //!
 //! No local of a function, and no field of a struct, bears the name of a module of this crate.
 //! In the model Aeneas writes, a module is a namespace and a local of its name hides it, so
-//! `shape.Instant` after a binder named `shape` is read as a field of that binder and Lean
-//! refuses the model (measured at `c3c683e`, where a module `shape` held a field `shape`). The
-//! check is Lean itself, run on the generated model before a commit.
+//! `instant.UtcInstant` after a binder named `instant` is read as a field of that binder and Lean
+//! refuses the model. The check is Lean itself, run on the generated model before a commit.
 //!
 //! The kernel's types have no constructor outside the crate, so a claim about one that needs a
 //! value of it is tested in a `#[cfg(test)]` module beside it. Those modules are the only code

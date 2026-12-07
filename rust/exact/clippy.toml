@@ -8,7 +8,7 @@ disallowed-methods = [
     { path = "core::result::Result::unwrap_or", reason = "a default is a gap carried as a value" },
     { path = "core::result::Result::unwrap_or_else", reason = "a default is a gap carried as a value" },
     { path = "core::result::Result::unwrap_or_default", reason = "a default is a gap carried as a value" },
-    { path = "core::result::Result::ok", reason = "it drops the refusal and the part to fetch" },
+    { path = "core::result::Result::ok", reason = "it drops what the error says" },
 
     # Aeneas's step lemma for a signed checked operation says nothing of its result
     # (nightly-2026.12.06-7d2dc39). `Q` is sign and magnitude over unsigned words.
@@ -47,9 +47,9 @@ disallowed-methods = [
 ]
 
 disallowed-types = [
-    { path = "alloc::string::String", reason = "a name is a typed identifier and a kind is an enum" },
-    { path = "alloc::collections::BTreeMap", reason = "Aeneas models it by axioms; a finite map is `table::Table` or `table::Sorted`" },
-    { path = "alloc::collections::BTreeSet", reason = "Aeneas models it by axioms; a finite map is `table::Table` or `table::Sorted`" },
+    { path = "alloc::string::String", reason = "a name is its writer's bytes under its kind's type, and a symbol is an enum" },
+    { path = "alloc::collections::BTreeMap", reason = "Aeneas models it by axioms; what is looked up is held in a `Vec` and read by its place" },
+    { path = "alloc::collections::BTreeSet", reason = "Aeneas models it by axioms; what is looked up is held in a `Vec` and read by its place" },
     { path = "alloc::rc::Rc", reason = "shared ownership is outside what Aeneas translates" },
     { path = "alloc::sync::Arc", reason = "shared ownership is outside what Aeneas translates" },
     { path = "core::cell::Cell", reason = "a read cannot disturb the state" },
