@@ -1,7 +1,7 @@
-import Mathlib.Analysis.NormedSpace.HahnBanach.Separation
+import Mathlib.Analysis.LocallyConvex.Separation
 import Mathlib.Analysis.Normed.Module.FiniteDimension
 import Mathlib.Data.Fintype.BigOperators
-import Mathlib.Data.Real.EReal
+import Mathlib.Data.EReal.Inv
 import Mathlib.Tactic.Linarith
 import Mathlib.Tactic.Ring
 
@@ -393,19 +393,19 @@ theorem theorem_9_2_strong_duality_ereal
     intro p₁ hp₁ p₂ hp₂ a b ha hb _
     exact hK_add (hK_smul ha hp₁) (hK_smul hb hp₂)
   have hmapK_cont : Continuous mapK := by
-    refine Continuous.prod_mk ?_ (Continuous.prod_mk ?_ ?_)
-    · exact continuous_finset_sum _ fun ω _ =>
+    refine Continuous.prodMk ?_ (Continuous.prodMk ?_ ?_)
+    · exact continuous_finsetSum _ fun ω _ =>
         ((continuous_apply ω).comp continuous_fst).sub
           ((continuous_apply ω).comp (continuous_fst.comp continuous_snd))
     · refine continuous_pi fun k => continuous_pi fun x => ?_
-      refine continuous_finset_sum _ fun ω _ => ?_
+      refine continuous_finsetSum _ fun ω _ => ?_
       by_cases hkx : G.proj k ω = x
       · simp only [hkx, ↓reduceIte]
         exact ((continuous_apply ω).comp continuous_fst).sub
           ((continuous_apply ω).comp (continuous_fst.comp continuous_snd))
       · simp only [hkx, ↓reduceIte]
         exact continuous_const
-    · exact (continuous_finset_sum _ fun ω _ =>
+    · exact (continuous_finsetSum _ fun ω _ =>
         (continuous_apply ω).comp (continuous_fst.comp continuous_snd)).add
         (continuous_snd.comp continuous_snd)
   have hK_closed : IsClosed K := by

@@ -90,7 +90,7 @@ theorem segregated_collateral_weak_duality
     KKT condition rather than a heuristic. -/
 theorem scarce_venue_kkt_ratio (edge a_K lam_K : ℝ) (ha : 0 < a_K) :
     0 < edge - lam_K * a_K ↔ lam_K < edge / a_K := by
-  rw [lt_div_iff ha]
+  rw [lt_div_iff₀ ha]
   constructor <;> intro h <;> linarith
 
 end SegregatedCollateral
@@ -148,7 +148,7 @@ theorem exploit_inventory_swap_collateral_release
 theorem early_unwind_compression_iff
     (b lam0 lamT : ℝ) (h0 : 0 < 1 + lam0) :
     (1 + lamT) < (1 + lam0) * b ↔ 1 - b < (lam0 - lamT) / (1 + lam0) := by
-  rw [lt_div_iff h0]
+  rw [lt_div_iff₀ h0]
   constructor <;> intro h <;> nlinarith
 
 /-- Theorem 3.2e (Exact Physical Bridge Trigger & Synthetic-vs-Physical Dominance):
@@ -169,7 +169,7 @@ theorem physical_bridge_shadow_profitable_iff
       (pi_dst_lat / pi_src) * (1 - κ) - 1 := by
     field_simp [ne_of_gt hsrc, ne_of_gt hx]
     ring
-  rw [← h3, div_lt_div_iff hx hprod]
+  rw [← h3, div_lt_div_iff₀ hx hprod]
   constructor <;> intro h <;> nlinarith
 
 theorem synthetic_vs_physical_bridge_dominance

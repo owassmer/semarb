@@ -52,9 +52,9 @@ theorem subset_coverable_liability_bound {α : Type*} [DecidableEq α]
   have hS_nonneg : 0 ≤ ∏ i ∈ S, X i :=
     Finset.prod_nonneg (fun i hi => (h01 i (hSI hi)).1)
   have hS_le_one : ∏ i ∈ S, X i ≤ 1 :=
-    Finset.prod_le_one (fun i hi => (h01 i (hSI hi)).1) (fun i hi => (h01 i (hSI hi)).2)
+    Finset.prod_le_one₀ (fun i hi => (h01 i (hSI hi)).1) (fun i hi => (h01 i (hSI hi)).2)
   have hDiff_le_one : ∏ i ∈ I \ S, X i ≤ 1 :=
-    Finset.prod_le_one
+    Finset.prod_le_one₀
       (fun i hi => (h01 i (Finset.mem_sdiff.mp hi).1).1)
       (fun i hi => (h01 i (Finset.mem_sdiff.mp hi).1).2)
   have hsplit : ∏ i ∈ I, X i = (∏ i ∈ S, X i) * (∏ i ∈ I \ S, X i) := by
@@ -156,7 +156,7 @@ theorem topk_cvar_strong_duality_exact (n k : ℕ) (hkn : k ≤ n)
     let A' := insert j (A.erase i)
     have hj_not_erase : j ∉ A.erase i := fun h => hj (Finset.mem_of_mem_erase h)
     have hA'_card : A'.card = k := by
-      rw [Finset.card_insert_of_not_mem hj_not_erase, Finset.card_erase_of_mem hi, hAcard]
+      rw [Finset.card_insert_of_notMem hj_not_erase, Finset.card_erase_of_mem hi, hAcard]
       have hpos : 0 < k := by
         rw [← hAcard]
         exact Finset.card_pos.mpr ⟨i, hi⟩

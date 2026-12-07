@@ -448,7 +448,7 @@ theorem dealership_reservation_ask_and_penny_collateral_tax
       lam * (1 - p_high + f) < lam * (1 - p_low + f)) := by
   have h1lam : 0 < 1 + lam := by linarith
   refine ⟨?_, ?_⟩
-  · rw [gt_iff_lt, gt_iff_lt, div_lt_iff h1lam]
+  · rw [gt_iff_lt, gt_iff_lt, div_lt_iff₀ h1lam]
     constructor <;> intro h <;> nlinarith
   · rintro ⟨hlam_pos, hlt⟩
     nlinarith
@@ -919,7 +919,7 @@ theorem reusable_shared_bp_multiwave_compounding_dominance
   have hd2 : 0 < 1 + n * α * τ_P9 := by
     have hna : 0 ≤ n * α * τ_P9 := mul_nonneg (mul_nonneg (le_of_lt hn_pos) (le_of_lt hα)) hτ_nn
     linarith
-  rw [div_lt_div_iff hd1 hd2]
+  rw [div_lt_div_iff₀ hd1 hd2]
   have hdiff :
       (n * α * g_P9) * (1 + α * τ_1) - (α * g_1) * (1 + n * α * τ_P9) =
       α * ((n - 1) * g_P9 + (g_P9 - g_1)) +

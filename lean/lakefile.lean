@@ -1,15 +1,32 @@
 import Lake
 open Lake DSL
 
-package «semarb» where
+package «semarb»
+
+-- Mathlib v4.36.0 = fc4f59e577feb1a4956671bc04ac18aaaf8cd842, the revision the Aeneas release
+-- nightly-2026.12.06-7d2dc39 is built against (its backends/lean/lake-manifest.json), on the Lean
+-- it pins (lean-toolchain), so the model Aeneas generates and this project share one Lean and one
+-- Mathlib. Any script that calls Lake unsets CI first (plan 2.5).
+require mathlib from git
+  "https://github.com/leanprover-community/mathlib4.git" @ "v4.36.0"
+
+@[default_target]
+lean_lib «SemArb» where
+  roots := #[`SemArb]
   leanOptions := #[
     ⟨`pp.unicode.fun, true⟩,
     ⟨`autoImplicit, false⟩
   ]
 
-require mathlib from git
-  "https://github.com/leanprover-community/mathlib4.git" @ "v4.12.0"
-
+-- The s1-lab modules the plan cites and what they import, carried from s1-lab at the commit
+-- S1/PROVENANCE.md names, with s1-lab's own options (Lean's defaults), changed in proofs only
+-- apart from the recorded exceptions.
 @[default_target]
-lean_lib «SemArb» where
-  roots := #[`SemArb]
+lean_lib «S1» where
+  globs := #[.submodules `S1]
+
+-- The recorded exceptions: for each statement changed only because Mathlib's `Set` is now a
+-- structure, a kernel-checked line that the new statement is the old proposition.
+@[default_target]
+lean_lib «PortChecks» where
+  globs := #[.submodules `PortChecks]

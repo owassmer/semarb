@@ -2,6 +2,8 @@ import Mathlib.Data.Finset.Basic
 import Mathlib.Data.Fintype.Basic
 import Mathlib.Data.Real.Basic
 import Mathlib.Tactic.DeriveFintype
+import Mathlib.Data.Fintype.Sigma
+import Mathlib.Data.Fintype.Sum
 
 /-!
 # Pre-Collapse Epistemic Algebra (`N4`, `B3`, `B3Subset`, `V5`, and `kand5`)
@@ -21,7 +23,9 @@ inductive N4 where
   | top
   | bot
   | kRule
-  deriving DecidableEq, Repr, Fintype
+  deriving DecidableEq, Repr
+
+instance : Fintype N4 := derive_fintype% _
 
 namespace N4
 
@@ -67,7 +71,9 @@ inductive B3 where
   | T
   | F
   | disp
-  deriving DecidableEq, Repr, Fintype
+  deriving DecidableEq, Repr
+
+instance : Fintype B3 := derive_fintype% _
 
 /-- Exact 8-subset powerset `2^{B3}` encoded as a bitmask triple `(hasT, hasF, hasDisp)`. -/
 structure B3Subset where
@@ -136,7 +142,9 @@ inductive V5 where
   | U
   | D
   | K
-  deriving DecidableEq, Repr, Fintype
+  deriving DecidableEq, Repr
+
+instance : Fintype V5 := derive_fintype% _
 
 /-- Canonical quotient map `q5 : 2^{B3} → V5`. -/
 def q5 (s : B3Subset) : V5 :=

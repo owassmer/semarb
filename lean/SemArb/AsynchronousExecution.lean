@@ -115,7 +115,7 @@ theorem jointCashInventory_min_exact {n k : ℕ}
   refine ⟨?_, ?_, ?_⟩
   · intro f hf
     unfold jointWorstCasePnL jointMarkToSettlementPnL
-    apply add_le_add_left
+    apply add_le_add_right
     refine Finset.sum_le_sum fun i _ => ?_
     set coef := (orders i).sign * (y (orders i).contractIdx - (orders i).price)
     have hmul : ∀ x : ℝ, x * (orders i).sign * (y (orders i).contractIdx - (orders i).price) = x * coef :=
@@ -132,7 +132,6 @@ theorem jointCashInventory_min_exact {n k : ℕ}
   · unfold jointMarkToSettlementPnL jointWorstCasePnL worstFillVector
     congr 1
     refine Finset.sum_congr rfl fun i _ => ?_
-    dsimp only
     set coef := (orders i).sign * (y (orders i).contractIdx - (orders i).price)
     have hmul : ∀ x : ℝ, x * (orders i).sign * (y (orders i).contractIdx - (orders i).price) = x * coef :=
       fun x => by dsimp [coef]; ring
@@ -359,7 +358,7 @@ theorem proper_subset_partial_fill_exact {n : ℕ} (hn : 2 ≤ n) (r : Fin n →
         have hsplit : ∑ i ∈ neg, r i = (∑ i ∈ S ∩ neg, r i) + ∑ i ∈ neg \ S, r i := by
           rw [Finset.inter_comm S neg, ← Finset.sum_union (Finset.disjoint_sdiff_inter neg S).symm]
           congr 1
-          ext x; simp [and_comm]; tauto
+          ext x; simp [and_comm]
         have hrest : ∑ i ∈ neg \ S, r i ≤ 0 := by
           refine Finset.sum_nonpos fun i hi => ?_
           have hmem : i ∈ neg := (Finset.mem_sdiff.mp hi).1
@@ -369,7 +368,7 @@ theorem proper_subset_partial_fill_exact {n : ℕ} (hn : 2 ≤ n) (r : Fin n →
         have hsplit : ∑ i ∈ S, r i = (∑ i ∈ S ∩ neg, r i) + ∑ i ∈ S \ neg, r i := by
           rw [← Finset.sum_union (Finset.disjoint_sdiff_inter S neg).symm]
           congr 1
-          ext x; simp [and_comm]; tauto
+          ext x; simp [and_comm]
         have hrest : 0 ≤ ∑ i ∈ S \ neg, r i := by
           refine Finset.sum_nonneg fun i hi => ?_
           have hnot : i ∉ neg := (Finset.mem_sdiff.mp hi).2
@@ -649,7 +648,7 @@ lemma seqUnwindGo_move_head_le (P U : ℝ) (hP : 0 ≤ P)
       linarith
     have hstep : seqUnwindGo P U (x :: a :: (xs ++ suf)) ≤ seqUnwindGo P U (x :: (xs ++ a :: suf)) := by
       simp only [seqUnwindGo]
-      exact add_le_add_left
+      exact add_le_add_right
         (ih (P * x.1) (U + x.2) (mul_nonneg hP hx_nn)
           (fun y hy => hprob y (by simp [hy]))
           (fun y hy => hmin y (by simp [hy]))) _
@@ -687,7 +686,7 @@ theorem seqExpectedUnwindCost_global_perm_optimal
           seqUnwindGo_affine (1 * a.1) (0 + a.2) (pre ++ suf),
           hprod_eq]
       have ha_nn : 0 ≤ 1 * a.1 := by linarith [hprob a (by simp)]
-      exact add_le_add_left (add_le_add_left (mul_le_mul_of_nonneg_left hrest_le ha_nn) _) _
+      exact add_le_add_right (add_le_add_right (mul_le_mul_of_nonneg_left hrest_le ha_nn) _) _
     have hstep2 : seqUnwindTotal (a :: (pre ++ suf)) ≤ seqUnwindTotal (pre ++ a :: suf) := by
       refine seqUnwindGo_move_head_le 1 0 (by norm_num) a pre suf ?_ ?_
       · intro x hx
@@ -769,7 +768,7 @@ private theorem nonAtomic_fillOfPairs {Q : Type*} (b c : Q → ℝ)
       rintro x (hx | ⟨i, hi, rfl⟩)
       · rw [Set.mem_singleton_iff.mp hx]
         exact div_nonneg (neg_nonneg.mpr hbj) hj.le
-      · apply (div_le_div_iff (neg_pos.mpr hi) hj).2
+      · apply (div_le_div_iff₀ (neg_pos.mpr hi) hj).2
         linarith only [compatible i j hi hj]
     have := (le_div_iff₀ hj).1 upper
     linarith only [this]
@@ -845,10 +844,9 @@ theorem nonAtomic_depthDual {Q : Type*} (levels : List (Q → ℝ)) (b : Q → �
         (fun i j t ht ht' => by
           obtain ⟨k, hb', hc⟩ := mix i j t ht ht'
           refine ⟨k, ?_, hc c (by simp)⟩
-          dsimp only
           rw [linear i j k t (fun a ha => hc a (by simp [ha]))]
           linarith only [hb'])
-        (fun i => by dsimp only; have := hb i; change b i + min 0 (c i) + cost i ≤ v at this; linarith)
+        (fun i => by have := hb i; change b i + min 0 (c i) + cost i ≤ v at this; linarith)
       refine ⟨x :: xs, .cons hx hxs, fun i => ?_⟩
       have hgood := good i
       simp only [List.zipWith_cons_cons, List.sum_cons]
@@ -872,7 +870,7 @@ theorem nonAtomic_depthDual {Q : Type*} (levels : List (Q → ℝ)) (b : Q → �
             · simpa [min_eq_left hp] using mul_nonneg hp hy.1
             · rw [min_eq_right hn]
               nlinarith only [mul_nonneg (neg_nonneg.mpr hn) (sub_nonneg.mpr hy.2)]
-        exact (add_le_add_left (weak _ _ (.cons hx hxs)) _).trans (h i)
+        exact (add_le_add_right (weak _ _ (.cons hx hxs)) _).trans (h i)
 
 /-- One executable order-book level subject to state-coupled random fill fraction `phi : S → ℝ`,
     depth `depth`, signed direction `sign` (`+1` ask/buy, `-1` bid/sell), limit `price`,

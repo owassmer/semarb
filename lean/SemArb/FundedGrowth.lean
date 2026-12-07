@@ -1,5 +1,5 @@
 import Mathlib.Analysis.SpecialFunctions.Log.Basic
-import Mathlib.Analysis.NormedSpace.HahnBanach.Separation
+import Mathlib.Analysis.LocallyConvex.Separation
 import Mathlib.Analysis.Normed.Module.FiniteDimension
 import Mathlib.Topology.Order.IntermediateValue
 import Mathlib.Data.Finset.Basic
@@ -101,9 +101,9 @@ theorem renewal_growth_rate_add_iff {m : ℕ}
     rw [Finset.sum_insert hj]; ring
   have hden : 1 + ∑ k ∈ insert j A, α k * τ k = D + α j * τ j := by
     rw [Finset.sum_insert hj]; dsimp only [D]; ring
-  rw [hnum, hden, div_lt_div_iff hD_pos hD'_pos]
+  rw [hnum, hden, div_lt_div_iff₀ hD_pos hD'_pos]
   have hmul : (N / D) * τ j < g j ↔ N * τ j < g j * D := by
-    rw [div_mul_eq_mul_div, div_lt_iff hD_pos]
+    rw [div_mul_eq_mul_div, div_lt_iff₀ hD_pos]
   rw [hmul]
   constructor
   · intro h
@@ -132,7 +132,7 @@ theorem breadth_multiplier_exact (n : ℝ) (α g τ : ℝ)
   refine ⟨?_, ?_, ?_⟩
   · field_simp [ne_of_gt hα, ne_of_gt hg, ne_of_gt h1, ne_of_gt hn1]; ring
   · intro hτ_pos
-    rw [div_lt_div_iff hn1 hτ_pos]
+    rw [div_lt_div_iff₀ hn1 hτ_pos]
     nlinarith
   · intro hτ0
     rw [hτ0]
@@ -181,7 +181,7 @@ theorem dinkelbach_optimal_quote_set_exact {m : ℕ}
   have hcont : Continuous (dinkelbachResidual α g τ) := by
     unfold dinkelbachResidual
     refine Continuous.sub ?_ continuous_id
-    refine continuous_finset_sum Finset.univ fun j _ => ?_
+    refine continuous_finsetSum Finset.univ fun j _ => ?_
     exact continuous_const.mul (continuous_const.max (continuous_const.sub (continuous_id.mul continuous_const)))
   have h0 : 0 ≤ dinkelbachResidual α g τ 0 := by
     unfold dinkelbachResidual
@@ -516,7 +516,7 @@ theorem concave_transfer_marginal_monotone (f : ℝ → ℝ)
   have hle := hconc.2 hz₀ hz₂ ha hb hab
   simp only [smul_eq_mul] at hle
   rw [hcomb] at hle
-  rw [div_le_div_iff h21 h10]
+  rw [div_le_div_iff₀ h21 h10]
   have hmul : (z₂ - z₁) * f z₀ + (z₁ - z₀) * f z₂ ≤ (z₂ - z₀) * f z₁ := by
     have hscaled := mul_le_mul_of_nonneg_left hle (le_of_lt h02)
     have hl : (z₂ - z₀) * (a * f z₀ + b * f z₂) = (z₂ - z₁) * f z₀ + (z₁ - z₀) * f z₂ := by
@@ -636,7 +636,7 @@ theorem minimax_dual_prob_exists {S : Type*} [Fintype S] [DecidableEq S]
       rw [isOpen_iff_mem_nhds]
       intro y₀ hy₀
       have hcontP : Continuous (fun P : S → ℝ => ∑ s : S, P s * y₀ s) :=
-        continuous_finset_sum Finset.univ fun s _ => (continuous_apply s).mul continuous_const
+        continuous_finsetSum Finset.univ fun s _ => (continuous_apply s).mul continuous_const
       obtain ⟨P_min, hP_min_mem, hP_min⟩ := hP_comp.exists_isMinOn hP_ne hcontP.continuousOn
       let m₀ := ∑ s : S, P_min s * y₀ s
       have hm₀ : V + ε < m₀ := hy₀ P_min hP_min_mem
@@ -1078,7 +1078,7 @@ theorem attainable_wealth_log_growth_strong_duality {S : Type*} [Fintype S] [Dec
       ∀ P' ∈ Pset, φ X ≤ ∑ s : S, P' s * Real.log (X s) := by
     intro X _
     have hcontP : Continuous (fun P : S → ℝ => ∑ s : S, P s * Real.log (X s)) :=
-      continuous_finset_sum Finset.univ fun s _ => (continuous_apply s).mul continuous_const
+      continuous_finsetSum Finset.univ fun s _ => (continuous_apply s).mul continuous_const
     obtain ⟨P₀, hP₀_mem, hP₀_min⟩ := hP_comp.exists_isMinOn hP_ne hcontP.continuousOn
     have hcsInf : φ X = ∑ s : S, P₀ s * Real.log (X s) := by
       apply le_antisymm

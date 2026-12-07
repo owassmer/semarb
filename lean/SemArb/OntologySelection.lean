@@ -292,7 +292,7 @@ theorem log_has_one_writer (k : K) :
     OnlyMovedBy (happen (I := I) (E := E)) Sigma.fst k (fun t : Tape I E => t k) := by
   intro t o ho
   show Function.update t o.1 ((t o.1).insert o.2.1 o.2.2) k = t k
-  exact Function.update_noteq (fun h => ho h.symm) _ _
+  exact Function.update_of_ne (fun h => ho h.symm) _ _
 
 /-- The keys are independent: the logs together determine the tape. -/
 theorem tape_kinds_independent : Independent (happen (I := I) (E := E)) Sigma.fst :=
@@ -356,7 +356,7 @@ theorem blend_insert (t t' : Tape I E) (a : K) (s : Finset K) :
   by_cases hj : j = a
   · subst hj
     simp [blend]
-  · simp [blend, hj, Function.update_noteq hj]
+  · simp [blend, hj, Function.update_of_ne hj]
 
 /-- Two tapes with equal `k` logs are joined, key by key, by occurrences of other keys. -/
 theorem joined_blend (k : K) (t t' : Tape I E) (hk : t k = t' k) (T : Finset K) :
@@ -410,7 +410,7 @@ theorem written_happen {t : Tape I E} (h : Written t) (o : Σ k, I × E k) :
   have hne : j ≠ o.1 := fun e => hj (Finset.mem_insert.mpr (Or.inl e))
   have hnot : j ∉ T := fun hm => hj (Finset.mem_insert_of_mem hm)
   show Function.update t o.1 ((t o.1).insert o.2.1 o.2.2) j = Log.empty
-  rw [Function.update_noteq hne]
+  rw [Function.update_of_ne hne]
   exact hT j hnot
 
 /-- **Each log is its key's finest part.** Each log is moved by its own key alone; the logs
@@ -432,7 +432,7 @@ theorem tape_logs_are_finest (k : K) :
     intro j hj
     have hne : j ≠ k := fun e => hj (Finset.mem_insert.mpr (Or.inl e))
     have hnot : j ∉ T := fun hm => hj (Finset.mem_insert_of_mem hm)
-    rw [Function.update_noteq hne]
+    rw [Function.update_of_ne hne]
     exact (hT j hnot).symm
   have hpart :=
     (log_is_the_finest_part k (Function.update (fun _ => Log.empty) k (t k)) t (insert k T)

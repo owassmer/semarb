@@ -144,7 +144,7 @@ theorem tranche_update_invariants
     · subst hfe
       simp only [q', Function.update_same]
       exact ⟨by linarith [(hq.1 f).1], hδ_depth⟩
-    · simp only [q', Function.update_noteq hfe]
+    · simp only [q', Function.update_of_ne hfe]
       exact hq.1 f
   · intro f
     by_cases hfe : f = e
@@ -160,7 +160,7 @@ theorem fundedState_cash_le_capacityMap
     (hq : IsFundedMultiEventState B0 G r D q) :
     multiEventCash B0 G q ≤ capacityMap B0 G r D (multiEventCash B0 G q) := by
   unfold multiEventCash capacityMap
-  refine add_le_add_left (Finset.sum_le_sum fun e _ => ?_) B0
+  refine add_le_add_right (Finset.sum_le_sum fun e _ => ?_) B0
   have hqe_nn : 0 ≤ q e := (hq.1 e).1
   have hqe_le_D : q e ≤ D e := (hq.1 e).2
   have hqe_le_Cr : q e ≤ multiEventCash B0 G q / r e := by
@@ -258,7 +258,7 @@ theorem capacityMap_unique_fixed_point_and_upper_bound
     rw [← hG0 e]; exact hG_mono e le_rfl (hD e) (hD e)
   have hH_le : ∀ C : ℝ, 0 ≤ C → H C ≤ B0 + totalProfit := fun C hC => by
     dsimp only [H, totalProfit]; unfold capacityMap
-    refine add_le_add_left (Finset.sum_le_sum fun e _ => ?_) B0
+    refine add_le_add_right (Finset.sum_le_sum fun e _ => ?_) B0
     have hmin_nn : 0 ≤ min (D e) (C / r e) := le_min (hD e) (div_nonneg hC (le_of_lt (hr e)))
     exact hG_mono e hmin_nn (hD e) (min_le_left _ _)
   let C_hi : ℝ := B0 + totalProfit + 1
@@ -1219,7 +1219,7 @@ theorem log_optimal_numeraire_inequality
       have hneg : -(1 / 2 : ℝ) ≤ -|t * r s| := neg_le_neg htr_abs
       have hge := le_trans hneg h
       calc (1 / 2 : ℝ) = 1 + -(1 / 2 : ℝ) := by norm_num
-        _ ≤ 1 + t * r s := add_le_add_left hge 1
+        _ ≤ 1 + t * r s := add_le_add_right hge 1
     have hden_pos : 0 < 1 + t * r s := lt_of_lt_of_le (by norm_num) hden_ge
     have hlog := div_one_add_le_log (u := t * r s) hden_pos
     have hlog_eq : Real.log (1 + t * r s) = Real.log (Xt s) - Real.log (X_q s) := by

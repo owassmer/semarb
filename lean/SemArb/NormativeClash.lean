@@ -2,11 +2,11 @@ import Mathlib.Analysis.Convex.Hull
 import Mathlib.Analysis.Convex.Caratheodory
 import Mathlib.Analysis.Convex.Function
 import Mathlib.Analysis.Convex.Topology
-import Mathlib.Analysis.NormedSpace.HahnBanach.Separation
+import Mathlib.Analysis.LocallyConvex.Separation
 import Mathlib.Analysis.Normed.Module.FiniteDimension
 import Mathlib.Data.Fintype.BigOperators
-import Mathlib.Data.Real.EReal
-import Mathlib.Topology.Semicontinuous
+import Mathlib.Data.EReal.Inv
+import Mathlib.Topology.Semicontinuity.Basic
 import Mathlib.Tactic.Linarith
 import Mathlib.Tactic.Ring
 import SemArb.Epistemic
@@ -151,7 +151,7 @@ lemma lemma_10_4_support_function
     exact (Finset.inf'_le _ (Finset.mem_univ ω)).trans (advPayoff_le_dot specs w ω p hp)
   refine ⟨?_, ?_⟩
   · rintro v ⟨p, hp, rfl⟩
-    exact convexHull_min h_union (convex_halfspace_ge hlinear a) hp
+    exact convexHull_min h_union (convex_halfSpace_ge hlinear a) hp
   · intro b hb
     apply Finset.le_inf' Finset.univ_nonempty (fun ω => advPayoff specs w ω)
     intro ω _
@@ -319,7 +319,7 @@ private lemma isClosed_normativeCredalPolytope
       · simp [h, contractWorldBounds_le (specs i) ω]
       · simp [h, contractWorldBounds_le (specs i) ω]
   rw [heq]
-  exact (Set.finite_range _).isClosed_convexHull
+  exact (Set.finite_range _).isClosed_convexHull ℝ
 
 private def singleCoord (i : Fin n) : Fin n → ℝ :=
   fun j => if j = i then 1 else 0
@@ -434,11 +434,11 @@ theorem theorem_10_5_clash_superhedging_duality
     linarith [hg_zero, hC_zero]
   have hg_cont : Continuous g := by
     refine continuous_finset_inf' Finset.univ Finset.univ_nonempty _ fun ω _ => ?_
-    refine continuous_finset_sum _ fun i _ => ?_
+    refine continuous_finsetSum _ fun i _ => ?_
     have h1 : Continuous (fun w : Fin n → ℝ => max 0 (w i) * (contractWorldBounds (specs i) ω).1) :=
-      (continuous_const.max (continuous_apply i)).mul continuous_const
+      (continuous_const.max (continuous_apply i)).fun_mul continuous_const
     have h2 : Continuous (fun w : Fin n → ℝ => max 0 (-w i) * (contractWorldBounds (specs i) ω).2) :=
-      (continuous_const.max (continuous_apply i).neg).mul continuous_const
+      (continuous_const.max (continuous_apply i).neg).fun_mul continuous_const
     exact h1.sub h2
   have hg_conc : ∀ (w₁ w₂ : Fin n → ℝ) (a b : ℝ), 0 ≤ a → 0 ≤ b → a + b = 1 →
       a * g w₁ + b * g w₂ ≤ g (a • w₁ + b • w₂) := by
@@ -502,7 +502,7 @@ theorem theorem_10_5_clash_superhedging_duality
       rcases eq_or_lt_of_le ha with rfl | ha_pos
       · have hb1 : b = 1 := by linarith
         subst hb1
-        simpa using ht₂
+        simpa [U] using ht₂
       · have h1 : a * t₁ < a * (g w₁ - r) := mul_lt_mul_of_pos_left ht₁ ha_pos
         have h2 : b * t₂ ≤ b * (g w₂ - r) := mul_le_mul_of_nonneg_left (le_of_lt ht₂) hb
         linarith

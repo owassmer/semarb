@@ -23,7 +23,7 @@
 
 import Mathlib.Tactic
 import Mathlib.Data.Finset.Basic
-import Mathlib.Algebra.BigOperators.Group.Finset
+import Mathlib.Algebra.BigOperators.Group.Finset.Basic
 
 open scoped BigOperators
 
@@ -97,10 +97,10 @@ theorem whittle_sequence_index_iff
   have hBT : 0 < ΔB * τ := mul_pos hB hτ
   constructor
   · intro h
-    rw [lt_div_iff hBT]
+    rw [lt_div_iff₀ hBT]
     linarith
   · intro h
-    rw [lt_div_iff hBT] at h
+    rw [lt_div_iff₀ hBT] at h
     linarith
 
 /-- Early-Exit vs. Hold-to-Settlement Reinvestment Threshold:
@@ -117,10 +117,10 @@ theorem early_exit_dominates_hold_iff_reinvestment
   have hRT : 0 < R_cash * τ_saved := mul_pos hR hτ
   constructor
   · intro h
-    rw [div_lt_iff hRT]
+    rw [div_lt_iff₀ hRT]
     linarith
   · intro h
-    rw [div_lt_iff hRT] at h
+    rw [div_lt_iff₀ hRT] at h
     linarith
 
 /-- Interval-Valued Dynamic Sequence Dominance & Uncertainty-Resolution Bound:
@@ -417,7 +417,7 @@ theorem successor_residual_incremental_delivery_pricing
   have hpos : 0 < p2_net - V_fb := by linarith
   have hrew : p1_net - κ_1 + α * p2_net + (1 - α) * V_fb =
       (p1_net - κ_1 + V_fb) + α * (p2_net - V_fb) := by ring
-  rw [hrew, div_lt_iff hpos]
+  rw [hrew, div_lt_iff₀ hpos]
   constructor <;> intro h <;> linarith
 
 /-- Prefix Cash Feasibility Under Confirmed Partial Release or Missed Exit:
