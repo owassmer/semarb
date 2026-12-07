@@ -1134,6 +1134,68 @@ impl<
             self.permitted_hasher = h;
             self.permitted_digest = tentative_digest;
             self.last_newly_visible_start = orig_cache_len;
+            // Natively replay recorded CoverageUpdate & ClockBridgeUpdate assertions directly
+            // inside the shared permitted transition so live & cold reconstruction agree bit-for-bit
+            // (`sierra-centre-c1ddd7d.md` §3)!
+            let record_psid = match &record.what {
+                What::Received { stream, .. } | What::Sent { stream, .. } => {
+                    match self.permitted_streams.get(stream) {
+                        Some(&psid) => psid,
+                        None => 0,
+                    }
+                }
+                What::Began(_)
+                | What::Stopped { .. }
+                | What::Opened(_)
+                | What::Ended { .. }
+                | What::Stated { .. } => 0,
+            };
+            for (entry, &(ev_seq, _, _)) in self.permitted_cache[orig_cache_len..]
+                .iter()
+                .zip(newly_exposed_custody.iter())
+            {
+                match &entry.content {
+                    AssertionContent::CoverageUpdate {
+                        projection,
+                        window,
+                        checkpoint,
+                    } => {
+                        self.permitted_stream_projections
+                            .entry(record_psid)
+                            .or_default()
+                            .push(projection.clone());
+                        self.permitted_stream_windows
+                            .entry(record_psid)
+                            .or_default()
+                            .push(window.clone());
+                        self.permitted_stream_checkpoints
+                            .entry(record_psid)
+                            .or_default()
+                            .push(checkpoint.clone());
+                    }
+                    AssertionContent::ClockBridgeUpdate {
+                        from_domain,
+                        to_domain,
+                        min_offset_ns,
+                        max_offset_ns,
+                    } => {
+                        self.clock_bridges.push(ClockBridge {
+                            from_domain: from_domain.clone(),
+                            to_domain: to_domain.clone(),
+                            min_offset_ns: *min_offset_ns,
+                            max_offset_ns: *max_offset_ns,
+                            evidence_seqs: vec![ev_seq],
+                        });
+                    }
+                    AssertionContent::Scalar(_)
+                    | AssertionContent::CashCompletion { .. }
+                    | AssertionContent::Settlement { .. }
+                    | AssertionContent::OrderBookLevel { .. }
+                    | AssertionContent::TradePrint { .. }
+                    | AssertionContent::Trigger { .. }
+                    | AssertionContent::StructuredSchema { .. } => {}
+                }
+            }
             self.permitted_custody.extend(newly_exposed_custody);
         }
         if matches!(record.what, What::Opened(_)) && matches!(clearance, RecordClearance::Permitted)

@@ -455,22 +455,23 @@ where
             newly_usable.push(rec_idx);
         }
 
-        // Unified 2-phase causal batch pass (IDENTICAL to `Fold::step_record`!):
-        // Phase A: emit all newly usable `Permitted` items (or already-released barred items)
-        //          first in receipt order, collecting all releases established in this batch.
-        //          Queue still-barred items into `pending_barred_by_key`.
+        // Unified 2-phase causal batch pass (BIT-IDENTICAL to `Fold::step_record` across ALL
+        // simultaneous batch orderings, including `[release(B), B, A]` — `sierra-centre-c1ddd7d.md` §3!):
+        // Phase A: emit all newly usable `Permitted` items (or items released at a PRIOR cut)
+        //          first in receipt order, collecting batch-new releases separately in `batch_released`
+        //          so barred items unlocked by THIS batch always wait for Phase B!
         let mut to_emit_this_step: Vec<usize> = Vec::new();
         let mut release_queue: Vec<String> = Vec::new();
+        let mut batch_released: BTreeSet<String> = BTreeSet::new();
         for idx in newly_usable {
             let candidate = &records_through_cut[idx];
             match classify(candidate) {
                 RecordClearance::Permitted => {
                     to_emit_this_step.push(idx);
                     for rel in extract_releases(candidate) {
-                        if let std::collections::btree_map::Entry::Vacant(v) =
-                            released_keys_at_cut.entry(rel.clone())
+                        if !released_keys_at_cut.contains_key(&rel)
+                            && batch_released.insert(rel.clone())
                         {
-                            v.insert(computed_cut.next);
                             release_queue.push(rel);
                         }
                     }
@@ -487,20 +488,22 @@ where
                 }
             }
         }
-        // Phase B (fixed-point): drain every release key established in Phase A (including chained
-        // releases!), appending newly unlocked barred items AFTER Phase A's permitted items!
+        // Phase B (fixed-point): commit batch-new releases and drain every newly unlocked barred
+        // item (including chained releases!) AFTER Phase A's permitted items!
         let mut q_head = 0usize;
         while q_head < release_queue.len() {
             let rel_key = release_queue[q_head].clone();
             q_head += 1;
+            released_keys_at_cut
+                .entry(rel_key.clone())
+                .or_insert(computed_cut.next);
             if let Some(released_indices) = pending_barred_by_key.remove(&rel_key) {
                 for ridx in released_indices {
                     to_emit_this_step.push(ridx);
                     for chained_rel in extract_releases(&records_through_cut[ridx]) {
-                        if let std::collections::btree_map::Entry::Vacant(v) =
-                            released_keys_at_cut.entry(chained_rel.clone())
+                        if !released_keys_at_cut.contains_key(&chained_rel)
+                            && batch_released.insert(chained_rel.clone())
                         {
-                            v.insert(computed_cut.next);
                             release_queue.push(chained_rel);
                         }
                     }

@@ -2242,6 +2242,32 @@ fn three_claim_scoring_schedule_bound_escrow_and_exact_rat_256bit() {
     assert!(enc_one.lo_outer < ExactRat::new(976, 1000).expect("0.976"));
     assert!(enc_one.lo_outer > ExactRat::new(970, 1000).expect("0.970"));
     assert!(enc_one.lo_kl_lower_cert.expect("lo cert") >= rho);
+
+    // Sierra c1ddd7d §4 control: `q = 1`, `p_cand = 1/4`, `alpha = 1/2`, `R = 0`, `rho = 1`:
+    // candidate diverges by `ln(4) > ln(2) = ln(1/alpha)` -> FAILS survival inequality and MUST be refused!
+    assert!(LikelihoodKlBallCertificate::verified_from_observations(
+        &[ExactRat::ONE],
+        &[ExactRat::new(1, 4).expect("1/4")],
+        ExactRat::ZERO,
+        half,
+        ExactRat::ONE,
+        "scope",
+        "pop",
+    )
+    .is_err());
+
+    // Surviving candidate (`q = 3/4`, `p_cand = 3/4`, `alpha = 1/2`, `R = 0`, `rho = 1`) succeeds!
+    let obs_cert = LikelihoodKlBallCertificate::verified_from_observations(
+        &[ExactRat::new(3, 4).expect("3/4")],
+        &[ExactRat::new(3, 4).expect("3/4")],
+        ExactRat::ZERO,
+        half,
+        ExactRat::ONE,
+        "scope",
+        "pop",
+    )
+    .expect("surviving obs-verified KL cert");
+    assert_eq!(obs_cert.sample_count_t, 1);
 }
 
 #[test]

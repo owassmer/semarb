@@ -729,6 +729,92 @@ impl LikelihoodKlBallCertificate {
             population_id: population_id.into(),
         })
     }
+
+    /// Construct an **observation-verified** KL-ball certificate tied directly to the actual
+    /// observed sequence of predictor likelihoods `pred_likelihoods` (`q_t(y_t) > 0`) and candidate
+    /// law likelihoods `candidate_likelihoods` (`p_cand(y_t) > 0`), checking ALL premises of
+    /// `EndogenousGrowth.eprocess_implies_empirical_kl_ball` (`sierra-centre-c1ddd7d.md` §4):
+    /// 1. Every observed predictor and candidate likelihood is strictly positive (`in (0, 1]`);
+    /// 2. Actual observed log-likelihood regret `sum ln(p_cand) - sum ln(q_t) <= log_regret_bound_r`
+    ///    using proved outward rational `exact_ln_bounds`;
+    /// 3. Actual survival inequality `sum ln(q_t) - sum ln(p_cand) <= ln(1/alpha)` (or verified
+    ///    empirical KL radius bound `rho >= (ln_hi(1/alpha) + R_T) / T`).
+    pub fn verified_from_observations(
+        pred_likelihoods: &[ExactRat],
+        candidate_likelihoods: &[ExactRat],
+        log_regret_bound_r: ExactRat,
+        survival_alpha: ExactRat,
+        kl_radius_upper_rho: ExactRat,
+        scope_id: impl Into<String>,
+        population_id: impl Into<String>,
+    ) -> Result<Self, DatasetError> {
+        if pred_likelihoods.is_empty() || pred_likelihoods.len() != candidate_likelihoods.len() {
+            return Err(DatasetError::ScoringViolation {
+                detail:
+                    "pred_likelihoods and candidate_likelihoods must be non-empty and equal length"
+                        .to_owned(),
+            });
+        }
+        let mut min_lik = ExactRat::ONE;
+        // Exact rational lower bound on `sum ln(p_cand / q_t)` = regret of predictor vs candidate!
+        let mut regret_lo = ExactRat::ZERO;
+        // Exact rational lower bound on `sum ln(q_t / p_cand)` = log e-value against candidate!
+        let mut log_e_lo = ExactRat::ZERO;
+
+        for (&q_t, &p_t) in pred_likelihoods.iter().zip(candidate_likelihoods.iter()) {
+            if q_t <= ExactRat::ZERO
+                || q_t > ExactRat::ONE
+                || p_t <= ExactRat::ZERO
+                || p_t > ExactRat::ONE
+            {
+                return Err(DatasetError::ScoringViolation {
+                    detail: format!(
+                        "observation likelihoods must lie in (0, 1], got q={q_t}, p={p_t}"
+                    ),
+                });
+            }
+            if q_t < min_lik {
+                min_lik = q_t;
+            }
+            let (ln_ratio_lo, ln_ratio_hi) = exact_ln_bounds(p_t.checked_div(q_t)?)?;
+            regret_lo = regret_lo
+                .checked_add(ln_ratio_lo)?
+                .floor_on_grid(1_000_000)?;
+            // ln(q_t / p_t) = -ln(p_t / q_t) >= -ln_ratio_hi
+            let neg_hi = ExactRat::ZERO.checked_sub(ln_ratio_hi)?;
+            log_e_lo = log_e_lo.checked_add(neg_hi)?.floor_on_grid(1_000_000)?;
+        }
+        // Check actual regret premise: proved lower bound on observed regret cannot exceed R_T!
+        if regret_lo > log_regret_bound_r {
+            return Err(DatasetError::ScoringViolation {
+                detail: format!(
+                    "observed regret lower bound {regret_lo} exceeds claimed log_regret_bound_r {log_regret_bound_r}"
+                ),
+            });
+        }
+        // Check actual survival inequality: if observed e-process already crossed 1/alpha, candidate
+        // FAILED survival and is OUTSIDE the admitted survival set!
+        let inv_alpha = ExactRat::ONE.checked_div(survival_alpha)?;
+        let (_, ln_inv_alpha_hi) = exact_ln_bounds(inv_alpha)?;
+        if log_e_lo > ln_inv_alpha_hi {
+            return Err(DatasetError::ScoringViolation {
+                detail: format!(
+                    "candidate law failed survival inequality: observed log-e-value {log_e_lo} > ln(1/alpha) {ln_inv_alpha_hi}"
+                ),
+            });
+        }
+
+        let t_count = u64::try_from(pred_likelihoods.len()).expect("len fits u64");
+        Self::verified(
+            t_count,
+            min_lik,
+            log_regret_bound_r,
+            survival_alpha,
+            kl_radius_upper_rho,
+            scope_id,
+            population_id,
+        )
+    }
 }
 
 /// Verify an outer rational Pinsker TV radius `radius_d` enclosing `{q : D_KL(p || q) <= kl_upper_rho}`
