@@ -1,0 +1,1210 @@
+//! Engine 5 (Pillars 2, 3, 4, 5, 6, 8): The Unified 100x Continuation-Value & Compound-Growth
+//! Engine over `exact::num::Q`.
+//!
+//! Directly realizes:
+//! - Pillar 4 (`FundedGrowth.lean::dinkelbach_optimal_quote_set_exact`): Exact unique fixed point
+//!   `rho* = sum_j alpha_j * [g_j - rho* * tau_j]_+` over ALL `2^m` quote subsets in `O(m log m)`!
+//! - Pillar 5 (`EndogenousGrowth.lean::marshallOlkinRenewalRate`, `exploit_simultaneous_sweep_offset_maker`):
+//!   Marshall-Olkin common-shock shared-BP renewal rate (catching toxic correlated sweeps AND
+//!   harvesting zero-margin simultaneous sweeps!);
+//! - Pillar 5 (`EndogenousGrowth.lean::semi_markov_log_growth_strong_duality`,
+//!   `endogenous_transfer_wedge_iff`, `exploit_endogenous_two_office_teleportation`):
+//!   Endogenous multi-venue Semi-Markov log-growth strong LP duality solving stationary occupancy
+//!   `mu*(s, a)` AND Bellman bias potentials `(rho*, h*(s))`, deriving the exact Davis-Norman
+//!   transfer wedge `h*(s') - h*(s) < ln(1 + f) + rho* * tau_tr` and 4.5x synthetic teleportation!
+//! - Pillar 2 + 3 + 8 (`CollateralNetwork.lean::unified_nonAtomic_collateral_strong_duality`,
+//!   `SequenceFinancing.lean::coupled_sequence_allocation_weak_duality`):
+//!   Unified Non-Atomic Fill-Coupled + Signed Collateral Strong Minimax LP (three-term reduced
+//!   profit: static edge + fill-tilt `Cov(phi, Y)` - signed shadow carry/teleportation, supporting
+//!   cash-releasing exits `lockup < 0` that unlock cash-constrained entries!);
+//! - Pillar 4 (`FundedGrowth.lean::counterexample_linear_ev_vs_kelly_log_growth`):
+//!   Exact Rational Concave-Log Credal Kelly Hypograph LP (`q_ln_bracket` provable lower envelope
+//!   of `ln(W)`) refuting expected-dollar over-betting with zero floating-point arithmetic;
+//! - Anti-Martingale Treasury Transfer & Funded Value-of-Information (`VoI_C(Z)`) proposals.
+
+use std::collections::BTreeMap;
+
+use exact::num::{PosQ, Sign, Q};
+
+use crate::credal::DiscreteLaw;
+use crate::execution::{
+    build_and_verify_funding_witness, verify_funding_witness, FundingSpec, FundingWitness,
+    PoolBalance, PoolKey,
+};
+use crate::qmath::{
+    q_cmp, q_div, q_gt, q_is_nonneg, q_le, q_ln_bracket, q_lt, q_pos_from_q, ProposerError,
+};
+use crate::simplex::{solve_standard_form, verify_lp_solution, LpSolution, StandardFormLp};
+
+// =================================================================================================
+// Part A — Pillar 4: Exact Dinkelbach Optimal Quote-Set Fixed Point (`dinkelbach_optimal_quote_set_exact`)
+// =================================================================================================
+
+/// One competing shared-BP opportunity `(alpha_j, g_j, tau_j)` in Pillar 4's renewal model.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RenewalOpportunity {
+    pub id: String,
+    /// Fill intensity `alpha_j >= 0`.
+    pub intensity_alpha: Q,
+    /// Expected cycle log-wealth gain `g_j`.
+    pub log_gain_g: Q,
+    /// Mean capital occupation duration `tau_j >= 0`.
+    pub occupation_tau: Q,
+}
+
+/// Exact globally optimal quote subset across all `2^m` subsets (`dinkelbach_optimal_quote_set_exact`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct DinkelbachQuoteSet {
+    pub optimal_growth_rate_rho: Q,
+    pub selected_indices: Vec<usize>,
+}
+
+/// Solve the exact unique nonnegative fixed point `rho* = sum_j alpha_j * max(0, g_j - rho* * tau_j)`
+/// via exact Dinkelbach Newton iterations (finite exact termination over rational ratios `g_j / tau_j`!).
+pub fn solve_dinkelbach_optimal_quote_set(
+    opps: &[RenewalOpportunity],
+) -> Result<DinkelbachQuoteSet, ProposerError> {
+    for op in opps {
+        if !q_is_nonneg(&op.intensity_alpha) || !q_is_nonneg(&op.occupation_tau) {
+            return Err(ProposerError::InvalidInput(
+                "RenewalOpportunity requires intensity_alpha >= 0 and occupation_tau >= 0"
+                    .to_owned(),
+            ));
+        }
+    }
+    let mut rho = Q::zero();
+    let max_iter = opps.len() + 2;
+    let mut iter: usize = 0;
+    loop {
+        let mut num = Q::zero();
+        let mut den = Q::one();
+        let mut selected: Vec<usize> = Vec::new();
+        let mut j: usize = 0;
+        while j < opps.len() {
+            let op = &opps[j];
+            let margin = op.log_gain_g.sub(&rho.mul(&op.occupation_tau));
+            if op.intensity_alpha.is_positive() && margin.is_positive() {
+                selected.push(j);
+                num = num.add(&op.intensity_alpha.mul(&op.log_gain_g));
+                den = den.add(&op.intensity_alpha.mul(&op.occupation_tau));
+            }
+            j += 1;
+        }
+        let next_rho = q_div(&num, &den)?;
+        if next_rho == rho || iter >= max_iter {
+            // Verify exact fixed-point identity `rho* == sum_j alpha_j * [g_j - rho* * tau_j]_+`.
+            let mut rhs = Q::zero();
+            for op in opps {
+                let m = op.log_gain_g.sub(&next_rho.mul(&op.occupation_tau));
+                if m.is_positive() {
+                    rhs = rhs.add(&op.intensity_alpha.mul(&m));
+                }
+            }
+            if rhs != next_rho {
+                return Err(ProposerError::VerificationFailed(
+                    "Dinkelbach fixed point failed exact equality verification".to_owned(),
+                ));
+            }
+            return Ok(DinkelbachQuoteSet {
+                optimal_growth_rate_rho: next_rho,
+                selected_indices: selected,
+            });
+        }
+        rho = next_rho;
+        iter += 1;
+    }
+}
+
+// =================================================================================================
+// Part B — Pillar 5: Marshall-Olkin Common-Shock Shared Buying Power Renewal Rate
+//          (`marshallOlkinRenewalRate`, `orthogonal_clusters_zero_shock_collision`,
+//           `exploit_simultaneous_sweep_offset_maker`)
+// =================================================================================================
+
+/// One common-shock channel hitting subset `footprint` of quoted instruments at rate `beta_k >= 0`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CommonShockSpec {
+    pub rate_beta: Q,
+    /// Indices of instruments simultaneously swept by this common shock.
+    pub footprint: Vec<usize>,
+    /// Joint log-wealth gain when `>= 2` active quoted instruments are simultaneously hit
+    /// (negative for toxic correlated sweeps; strictly positive `G_joint > 0` for recognized
+    /// zero-post-margin directional/mutually-exclusive offset making!).
+    pub joint_collision_gain: Q,
+    /// Joint capital occupation duration on a multi-instrument collision (`0` for zero-margin offsets!).
+    pub joint_collision_tau: Q,
+}
+
+/// Evaluate exact Pillar 5 `marshallOlkinRenewalRate` on active subset `active_indices`:
+/// - Idiosyncratic arrivals: `alpha_j` -> `(g_j, tau_j)`;
+/// - Common shock `k` hitting exactly 1 active instrument `j`: adds `beta_k` to `j`'s effective intensity;
+/// - Common shock `k` hitting `>= 2` active instruments: triggers `(joint_collision_gain, joint_collision_tau)`
+///   at rate `beta_k`.
+pub fn marshall_olkin_renewal_rate(
+    opps: &[RenewalOpportunity],
+    shocks: &[CommonShockSpec],
+    active_indices: &[usize],
+) -> Result<Q, ProposerError> {
+    let mut num = Q::zero();
+    let mut den = Q::one();
+    for &idx in active_indices {
+        if idx >= opps.len() {
+            return Err(ProposerError::InvalidInput(
+                "active opportunity index out of bounds".to_owned(),
+            ));
+        }
+        let op = &opps[idx];
+        num = num.add(&op.intensity_alpha.mul(&op.log_gain_g));
+        den = den.add(&op.intensity_alpha.mul(&op.occupation_tau));
+    }
+    for sh in shocks {
+        if !q_is_nonneg(&sh.rate_beta) || !q_is_nonneg(&sh.joint_collision_tau) {
+            return Err(ProposerError::InvalidInput(
+                "CommonShockSpec requires rate_beta >= 0 and joint_collision_tau >= 0".to_owned(),
+            ));
+        }
+        let mut hit_active: Vec<usize> = Vec::new();
+        for &fi in &sh.footprint {
+            if active_indices.contains(&fi) && !hit_active.contains(&fi) {
+                hit_active.push(fi);
+            }
+        }
+        if hit_active.len() == 1 {
+            let op = &opps[hit_active[0]];
+            num = num.add(&sh.rate_beta.mul(&op.log_gain_g));
+            den = den.add(&sh.rate_beta.mul(&op.occupation_tau));
+        } else if hit_active.len() >= 2 {
+            num = num.add(&sh.rate_beta.mul(&sh.joint_collision_gain));
+            den = den.add(&sh.rate_beta.mul(&sh.joint_collision_tau));
+        }
+    }
+    q_div(&num, &den)
+}
+
+// =================================================================================================
+// Part C — Pillar 5: Endogenous Multi-Venue Semi-Markov Log-Growth Strong LP Duality
+//          (`semi_markov_log_growth_strong_duality`, `endogenous_transfer_wedge_iff`,
+//           `exploit_endogenous_two_office_teleportation`)
+// =================================================================================================
+
+/// One feasible action `(s, a)` in a finite Semi-Markov funding-state model.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SemiMarkovAction {
+    pub name: String,
+    pub from_state: usize,
+    /// Expected log-wealth gain `g(s, a)` on taking action `a` in funding state `s`.
+    pub expected_log_gain: Q,
+    /// Strictly positive expected duration `tau(s, a) > 0`.
+    pub duration_tau: PosQ,
+    /// Next-state transition distribution `P(s' | s, a)` over `0..num_states`.
+    pub next_state_law: DiscreteLaw,
+}
+
+/// Self-witnessing exact solution to Pillar 5's Semi-Markov Log-Growth LP (`semi_markov_log_growth_strong_duality`):
+///
+///   maximize    sum_{s,a} mu(s,a) * g(s,a)
+///   subject to  forall s': sum_a mu(s',a) - sum_{s,a} mu(s,a) P(s'|s,a) = 0  (flow balance)
+///               sum_{s,a} mu(s,a) * tau(s,a) = 1                             (unit wall-clock time)
+///               mu(s,a) >= 0
+///
+/// Extracts BOTH exact stationary occupancy `mu*(s, a)` AND exact dual Bellman bias potentials
+/// `(optimal_growth_rho, bias_potential_h)` satisfying
+/// `g(s,a) + sum_{s'} P(s'|s,a) h*(s') - h*(s) <= rho* * tau(s,a)` for every action!
+#[derive(Clone, PartialEq, Eq)]
+pub struct SemiMarkovGrowthSolution {
+    pub occupancy_mu: Vec<Q>,
+    pub optimal_growth_rho: Q,
+    pub bias_potential_h: Vec<Q>,
+}
+
+pub fn solve_semi_markov_log_growth(
+    num_states: usize,
+    actions: &[SemiMarkovAction],
+) -> Result<SemiMarkovGrowthSolution, ProposerError> {
+    if num_states == 0 || actions.is_empty() {
+        return Err(ProposerError::InvalidInput(
+            "Semi-Markov model requires >= 1 state and >= 1 action".to_owned(),
+        ));
+    }
+    let m_act = actions.len();
+    for act in actions {
+        if act.from_state >= num_states {
+            return Err(ProposerError::InvalidInput(
+                "SemiMarkovAction from_state out of bounds".to_owned(),
+            ));
+        }
+        if act.next_state_law.len() != num_states {
+            return Err(ProposerError::DimensionMismatch {
+                expected: num_states,
+                actual: act.next_state_law.len(),
+            });
+        }
+    }
+
+    // Rows `0..num_states`: flow balance `sum_{a: from=s'} mu_a - sum_a P(s'|a) mu_a = 0`.
+    // Row `num_states`: unit wall-clock time `sum_a tau_a * mu_a = 1`.
+    // Structural row reduction (`RA = 0`) in `simplex.rs` automatically removes the 1 redundant
+    // flow-balance row (sum of flow rows = 0) and pins one bias potential to 0!
+    let mut a: Vec<Vec<Q>> = Vec::with_capacity(num_states + 1);
+    let mut b: Vec<Q> = Vec::with_capacity(num_states + 1);
+
+    let mut sp: usize = 0;
+    while sp < num_states {
+        let mut row = vec![Q::zero(); m_act];
+        let mut ai: usize = 0;
+        while ai < m_act {
+            let out_flow = if actions[ai].from_state == sp {
+                Q::one()
+            } else {
+                Q::zero()
+            };
+            let in_flow = &actions[ai].next_state_law.probs()[sp];
+            row[ai] = out_flow.sub(in_flow);
+            ai += 1;
+        }
+        a.push(row);
+        b.push(Q::zero());
+        sp += 1;
+    }
+    let mut time_row = Vec::with_capacity(m_act);
+    for act in actions {
+        time_row.push(act.duration_tau.to_q());
+    }
+    a.push(time_row);
+    b.push(Q::one());
+
+    // Minimize `-sum_a g_a * mu_a`.
+    let mut c: Vec<Q> = Vec::with_capacity(m_act);
+    for act in actions {
+        c.push(act.expected_log_gain.neg());
+    }
+
+    let lp = StandardFormLp::build(a, b, c)?;
+    let sol = solve_standard_form(&lp)?;
+    verify_lp_solution(&lp, &sol)?;
+
+    let (primal, dual, obj) = match sol {
+        LpSolution::Optimal {
+            primal,
+            dual,
+            objective,
+            basis: _,
+            pivots: _,
+        } => (primal, dual, objective),
+        LpSolution::Infeasible {
+            farkas_ray: _,
+            from_structural_reduction: _,
+        }
+        | LpSolution::Unbounded { point: _, ray: _ } => {
+            return Err(ProposerError::VerificationFailed(
+                "Semi-Markov growth LP failed feasibility/boundedness".to_owned(),
+            ));
+        }
+    };
+
+    // Dual interpretation: `A^T y <= c = -g` where `A[s', a] = 1_{from=s'} - P(s'|a)` and `A[S, a] = tau_a`.
+    // Expanding: `y[from] - sum_{s'} P(s'|a) y[s'] + tau_a * y[S] <= -g_a`.
+    // Rearranging with `h(s) = -y[s]` and `rho = -y[S]`:
+    //   `g_a + sum_{s'} P(s'|a) h(s') - h(from) <= rho * tau_a`!
+    let optimal_growth_rho = obj.neg();
+    let mut bias_potential_h: Vec<Q> = Vec::with_capacity(num_states);
+    let mut s_i: usize = 0;
+    while s_i < num_states {
+        bias_potential_h.push(dual[s_i].neg());
+        s_i += 1;
+    }
+
+    // Independent Bellman optimality inequality check across EVERY action!
+    for act in actions {
+        let next_h = act.next_state_law.expected_value(&bias_potential_h)?;
+        let lhs = act
+            .expected_log_gain
+            .add(&next_h)
+            .sub(&bias_potential_h[act.from_state]);
+        let rhs = optimal_growth_rho.mul(&act.duration_tau.to_q());
+        if !q_le(&lhs, &rhs) {
+            return Err(ProposerError::VerificationFailed(
+                "Semi-Markov Bellman dual inequality violated".to_owned(),
+            ));
+        }
+    }
+
+    Ok(SemiMarkovGrowthSolution {
+        occupancy_mu: primal,
+        optimal_growth_rho,
+        bias_potential_h,
+    })
+}
+
+/// **Exact Davis-Norman Endogenous Transfer Wedge Check (`endogenous_transfer_wedge_iff`):**
+/// A physical transfer `from_state -> to_state` with proportional fee `fee_rate >= 0` and latency
+/// `transit_tau >= 0` strictly exits the Davis-Norman no-trade wedge ONLY when:
+///   `h*(to_state) - h*(from_state) > ln_upper(1 + fee_rate) + rho* * transit_tau`
+/// (computed with provably conservative `q_ln_bracket` upper bound on `ln(1 + fee_rate)` so a
+/// transfer NEVER fires inside the no-trade wedge!).
+pub fn clears_davis_norman_transfer_wedge(
+    sol: &SemiMarkovGrowthSolution,
+    from_state: usize,
+    to_state: usize,
+    fee_rate: &Q,
+    transit_tau: &Q,
+) -> Result<(bool, Q), ProposerError> {
+    if from_state >= sol.bias_potential_h.len() || to_state >= sol.bias_potential_h.len() {
+        return Err(ProposerError::InvalidInput(
+            "transfer state index out of bounds".to_owned(),
+        ));
+    }
+    if !q_is_nonneg(fee_rate) || !q_is_nonneg(transit_tau) {
+        return Err(ProposerError::InvalidInput(
+            "fee_rate and transit_tau must be non-negative".to_owned(),
+        ));
+    }
+    let one_plus_f = q_pos_from_q(&Q::one().add(fee_rate))?;
+    let (_ln_lo, ln_hi) = q_ln_bracket(&one_plus_f, 5);
+    let threshold = ln_hi.add(&sol.optimal_growth_rho.mul(transit_tau));
+    let spread = sol.bias_potential_h[to_state].sub(&sol.bias_potential_h[from_state]);
+    let excess = spread.sub(&threshold);
+    Ok((excess.is_positive(), excess))
+}
+
+// =================================================================================================
+// Part D — Pillar 2 + 3 + 8: Unified Non-Atomic Fill-Coupled + Signed Collateral Strong Minimax LP
+//          (`unified_nonAtomic_collateral_strong_duality`,
+//           `unified_shadow_fill_tilt_master_decomposition`,
+//           `cash_releasing_exit_unlocks_coupled_gain`)
+// =================================================================================================
+
+/// One executable level / swap / cash-releasing exit / bridge inside Pillar 2+3+8's unified LP.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CollateralFillLevel {
+    pub id: String,
+    /// Depth cap `d_l > 0`.
+    pub depth: Q,
+    /// Signed direction `sigma_l` (`+1` buy, `-1` sell).
+    pub direction_sign: Q,
+    /// Execution price `p_l` (net of per-unit fees).
+    pub price: Q,
+    /// Per-law expected fill `E_P[phi_l]`, expected settlement `E_P[Y_l]`, and exact fill-payout
+    /// covariance `Cov_P(phi_l, Y_l)` across every law `P in P_exec` (length `= num_laws`).
+    pub expected_fill_by_law: Vec<Q>,
+    pub expected_payoff_by_law: Vec<Q>,
+    pub fill_payoff_cov_by_law: Vec<Q>,
+    /// **Signed** collateral consumption vector across segregated pools/venue-time nodes:
+    /// POSITIVE for capital-consuming opens, **NEGATIVE for cash-releasing exits/buybacks**!
+    pub signed_pool_lockup: BTreeMap<PoolKey, Q>,
+}
+
+impl CollateralFillLevel {
+    /// Pillar 2 exact expected profit at full depth `u_l = 1` under law index `law_idx`:
+    /// `d_l * sigma_l * (E_P[phi_l] * (E_P[Y_l] - p_l) + Cov_P(phi_l, Y_l))`.
+    pub fn expected_profit_under_law(&self, law_idx: usize) -> Q {
+        let static_part = self.expected_fill_by_law[law_idx]
+            .mul(&self.expected_payoff_by_law[law_idx].sub(&self.price));
+        let total_unit = static_part.add(&self.fill_payoff_cov_by_law[law_idx]);
+        self.depth.mul(&self.direction_sign).mul(&total_unit)
+    }
+}
+
+/// Self-witnessing solution to Pillar 2+3+8's Unified Non-Atomic Fill-Coupled + Signed Collateral LP.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UnifiedFillCollateralSolution {
+    /// Optimal submission fractions `u_l in [0, 1]`.
+    pub fractions: Vec<Q>,
+    /// Guaranteed worst-case expected profit across ALL laws `P in P_exec`.
+    pub guaranteed_worst_law_profit: Q,
+    /// Endogenous minimax worst-case mixture over laws `alpha*(P)` (`sum = 1`).
+    pub dual_law_weights: Vec<Q>,
+    /// Exact segregated-pool shadow multipliers `lambda*_p >= 0`.
+    pub pool_shadow_prices: BTreeMap<PoolKey, Q>,
+    /// Three-term master reduced profit per level `tilde_pi_l = static + cov - shadow_carry`.
+    pub level_reduced_profits: Vec<Q>,
+}
+
+/// **Pillar 2 + 3 + 8 Unified Non-Atomic Fill-Coupled + Signed Collateral Strong Minimax LP:**
+///
+///   maximize    v
+///   subject to  forall law P:  sum_l u_l * E_P[pi_l] >= v
+///               forall pool p: sum_l signed_lockup(l, p) * u_l <= free_headroom(p)
+///               forall l:      0 <= u_l <= 1
+///
+/// Handles negative-static-spread synthetic teleportation, favorable fill-tilt covariance (`Cov(phi,Y) > 0`),
+/// adverse-selection killing static arb (`Cov(phi,Y) < 0`), and cash-releasing exits (`signed_lockup < 0`)
+/// unlocking cash-constrained entries in ONE exact LP!
+pub fn solve_unified_fill_collateral_lp(
+    pools: &[PoolBalance],
+    levels: &[CollateralFillLevel],
+    num_laws: usize,
+) -> Result<UnifiedFillCollateralSolution, ProposerError> {
+    if num_laws == 0 {
+        return Err(ProposerError::EmptyWorldSet);
+    }
+    let m_pools = pools.len();
+    let n_lvl = levels.len();
+    let mut pool_idx: BTreeMap<&PoolKey, usize> = BTreeMap::new();
+    let mut budgets: Vec<Q> = Vec::with_capacity(m_pools);
+    let mut pi: usize = 0;
+    while pi < m_pools {
+        if pool_idx.insert(&pools[pi].pool, pi).is_some() {
+            return Err(ProposerError::InvalidInput(
+                "duplicate pool in solve_unified_fill_collateral_lp".to_owned(),
+            ));
+        }
+        let free = pools[pi].free_headroom();
+        if free.is_negative() {
+            return Err(ProposerError::VerificationFailed(
+                "pool has negative free headroom".to_owned(),
+            ));
+        }
+        budgets.push(free);
+        pi += 1;
+    }
+    for lv in levels {
+        if lv.expected_fill_by_law.len() != num_laws
+            || lv.expected_payoff_by_law.len() != num_laws
+            || lv.fill_payoff_cov_by_law.len() != num_laws
+        {
+            return Err(ProposerError::DimensionMismatch {
+                expected: num_laws,
+                actual: lv.expected_fill_by_law.len(),
+            });
+        }
+        for pk in lv.signed_pool_lockup.keys() {
+            if !pool_idx.contains_key(pk) {
+                return Err(ProposerError::InvalidInput(
+                    "level references unknown pool".to_owned(),
+                ));
+            }
+        }
+    }
+
+    // Columns:
+    //   0..n_lvl                       : u_l in [0, 1]
+    //   v_pos, v_neg                   : free variable v = v_pos - v_neg
+    //   law_slack: .. + num_laws       : r_p >= 0
+    //   pool_slack: .. + m_pools       : s_k >= 0
+    //   cap_slack: .. + n_lvl          : w_l >= 0
+    let v_pos = n_lvl;
+    let v_neg = v_pos + 1;
+    let law_slack_start = v_neg + 1;
+    let pool_slack_start = law_slack_start + num_laws;
+    let cap_slack_start = pool_slack_start + m_pools;
+    let total_cols = cap_slack_start + n_lvl;
+    let total_rows = num_laws + m_pools + n_lvl;
+
+    let mut a: Vec<Vec<Q>> = Vec::with_capacity(total_rows);
+    let mut b: Vec<Q> = Vec::with_capacity(total_rows);
+
+    // 1. Law rows: sum_l E_P[pi_l] u_l - v_pos + v_neg - r_p = 0.
+    let mut lw: usize = 0;
+    while lw < num_laws {
+        let mut row = vec![Q::zero(); total_cols];
+        let mut l: usize = 0;
+        while l < n_lvl {
+            row[l] = levels[l].expected_profit_under_law(lw);
+            l += 1;
+        }
+        row[v_pos] = Q::one().neg();
+        row[v_neg] = Q::one();
+        row[law_slack_start + lw] = Q::one().neg();
+        a.push(row);
+        b.push(Q::zero());
+        lw += 1;
+    }
+
+    // 2. Signed segregated-pool budget rows: sum_l signed_lockup(l, p) u_l + s_p = free_headroom(p).
+    let mut p_i: usize = 0;
+    while p_i < m_pools {
+        let mut row = vec![Q::zero(); total_cols];
+        let mut l: usize = 0;
+        while l < n_lvl {
+            if let Some(lock) = levels[l].signed_pool_lockup.get(&pools[p_i].pool) {
+                row[l] = lock.clone();
+            }
+            l += 1;
+        }
+        row[pool_slack_start + p_i] = Q::one();
+        a.push(row);
+        b.push(budgets[p_i].clone());
+        p_i += 1;
+    }
+
+    // 3. Unit cap rows: u_l + w_l = 1.
+    let mut l2: usize = 0;
+    while l2 < n_lvl {
+        let mut row = vec![Q::zero(); total_cols];
+        row[l2] = Q::one();
+        row[cap_slack_start + l2] = Q::one();
+        a.push(row);
+        b.push(Q::one());
+        l2 += 1;
+    }
+
+    // Minimize `-v = -v_pos + v_neg`.
+    let mut c = vec![Q::zero(); total_cols];
+    c[v_pos] = Q::one().neg();
+    c[v_neg] = Q::one();
+
+    let lp = StandardFormLp::build(a, b, c)?;
+    let sol = solve_standard_form(&lp)?;
+    verify_lp_solution(&lp, &sol)?;
+
+    let (primal, dual, obj) = match sol {
+        LpSolution::Optimal {
+            primal,
+            dual,
+            objective,
+            basis: _,
+            pivots: _,
+        } => (primal, dual, objective),
+        LpSolution::Infeasible {
+            farkas_ray: _,
+            from_structural_reduction: _,
+        }
+        | LpSolution::Unbounded { point: _, ray: _ } => {
+            return Err(ProposerError::VerificationFailed(
+                "unified fill-collateral LP must be feasible (u=0) and bounded".to_owned(),
+            ));
+        }
+    };
+
+    let fractions = primal[0..n_lvl].to_vec();
+    let guaranteed_worst_law_profit = obj.neg();
+    let dual_law_weights = dual[0..num_laws].to_vec();
+    let mut pool_shadow_prices: BTreeMap<PoolKey, Q> = BTreeMap::new();
+    let mut p2: usize = 0;
+    while p2 < m_pools {
+        pool_shadow_prices.insert(pools[p2].pool.clone(), dual[num_laws + p2].neg());
+        p2 += 1;
+    }
+
+    // Compute Pillar 3 master three-term reduced profit at `(alpha*, lambda*)`:
+    // `tilde_pi_l = sum_P alpha*(P) E_P[pi_l] - sum_p lambda*_p signed_lockup(l, p)`.
+    let mut level_reduced_profits = Vec::with_capacity(n_lvl);
+    let mut l3: usize = 0;
+    while l3 < n_lvl {
+        let mut exp_pi = Q::zero();
+        let mut lw2: usize = 0;
+        while lw2 < num_laws {
+            exp_pi =
+                exp_pi.add(&dual_law_weights[lw2].mul(&levels[l3].expected_profit_under_law(lw2)));
+            lw2 += 1;
+        }
+        let mut shadow_carry = Q::zero();
+        for (pk, lock) in &levels[l3].signed_pool_lockup {
+            if let Some(lam) = pool_shadow_prices.get(pk) {
+                shadow_carry = shadow_carry.add(&lam.mul(lock));
+            }
+        }
+        level_reduced_profits.push(exp_pi.sub(&shadow_carry));
+        l3 += 1;
+    }
+
+    Ok(UnifiedFillCollateralSolution {
+        fractions,
+        guaranteed_worst_law_profit,
+        dual_law_weights,
+        pool_shadow_prices,
+        level_reduced_profits,
+    })
+}
+
+// =================================================================================================
+// Part E — Pillar 4: Exact Rational Concave-Log Credal Kelly Hypograph LP
+//          (`attainable_wealth_log_growth_strong_duality`,
+//           `counterexample_linear_ev_vs_kelly_log_growth`)
+// =================================================================================================
+
+/// Self-witnessing exact rational Credal Kelly log-growth allocation over `M` candidate strategies
+/// and `S` outcomes across a family of credal probability anchors `anchors` (zero floats!).
+#[derive(Clone, PartialEq, Eq)]
+pub struct CredalKellyAllocation {
+    /// Optimal fractional sizes `f_i >= 0` (`sum f_i <= max_total_fraction`).
+    pub fractions: Vec<Q>,
+    /// Terminal wealth multiplier `W(s) = 1 + sum_i f_i * r_i(s)` in every outcome `s`.
+    pub terminal_wealth_by_state: Vec<Q>,
+    /// Provably sound exact rational worst-anchor expected log-growth LOWER bound
+    /// (`<= min_{P in anchors} E_P[ln W(s)]`, computed via `q_ln_bracket`!).
+    pub certified_log_growth_lower_bound: Q,
+}
+
+/// **Pillar 4 Exact Rational Concave-Log Credal Kelly Hypograph LP:**
+/// Given candidate net return vectors `strategy_returns[i][s]` (net return per unit fraction in
+/// outcome `s`, so `W(s) = 1 + sum_i f_i * r_i(s)`), credal probability laws `anchors`, strictly
+/// positive wealth knot grid `wealth_knots` (`0 < u_0 < u_1 < ... < u_{K-1}`), and per-strategy
+/// upper caps `max_fractions`:
+///
+/// Maximizes the exact concave piecewise-linear secant lower envelope of `min_{P in anchors} E_P[ln W]`
+/// (using `q_ln_bracket(u_k).0 <= ln(u_k)` at every knot!) subject to `W(s) >= u_0 > 0` (ruin
+/// impossible!) and `0 <= f_i <= max_fractions[i]`.
+pub fn solve_credal_kelly_log_growth_lp(
+    anchors: &[DiscreteLaw],
+    strategy_returns: &[Vec<Q>],
+    max_fractions: &[Q],
+    wealth_knots: &[PosQ],
+    ln_series_terms: u64,
+) -> Result<CredalKellyAllocation, ProposerError> {
+    if anchors.is_empty() {
+        return Err(ProposerError::EmptyWorldSet);
+    }
+    let n_states = anchors[0].len();
+    let n_strat = strategy_returns.len();
+    let n_knots = wealth_knots.len();
+    if n_strat == 0 || max_fractions.len() != n_strat || n_knots < 2 {
+        return Err(ProposerError::InvalidInput(
+            "Credal Kelly LP requires >= 1 strategy, matching max_fractions, and >= 2 wealth knots"
+                .to_owned(),
+        ));
+    }
+    for anc in anchors {
+        if anc.len() != n_states {
+            return Err(ProposerError::DimensionMismatch {
+                expected: n_states,
+                actual: anc.len(),
+            });
+        }
+    }
+    for sr in strategy_returns {
+        if sr.len() != n_states {
+            return Err(ProposerError::DimensionMismatch {
+                expected: n_states,
+                actual: sr.len(),
+            });
+        }
+    }
+    let mut knot_ln_lo: Vec<Q> = Vec::with_capacity(n_knots);
+    let mut k_i: usize = 0;
+    while k_i < n_knots {
+        if k_i > 0 && !q_lt(&wealth_knots[k_i - 1].to_q(), &wealth_knots[k_i].to_q()) {
+            return Err(ProposerError::InvalidInput(
+                "wealth_knots must be strictly increasing".to_owned(),
+            ));
+        }
+        let (lo, _hi) = q_ln_bracket(&wealth_knots[k_i], ln_series_terms);
+        knot_ln_lo.push(lo);
+        k_i += 1;
+    }
+
+    // Convex-combination representation of concave piecewise-linear lower envelope of `ln(W(s))`:
+    // For each state `s`, introduce weights `lam_{s, k} >= 0` (`k = 0..n_knots`) with:
+    //   `sum_k lam_{s, k} = 1`
+    //   `sum_k lam_{s, k} * u_k - sum_i r_i(s) * f_i = 1`   (since `W(s) = 1 + sum_i r_i(s) f_i`)
+    // Because `ln` is strictly concave, maximizing `g` subject to
+    //   `forall anchor a: sum_s P_a(s) * sum_k lam_{s,k} * ln_lo(u_k) - g >= 0`
+    // automatically puts weight strictly on the two adjacent knots bracketing `W(s)`, producing
+    // an EXACT rational lower bound on `min_a E_{P_a}[ln W]`!
+    let n_anc = anchors.len();
+    let lam_start = n_strat;
+    let g_pos = lam_start + n_states * n_knots;
+    let g_neg = g_pos + 1;
+    let anc_slack_start = g_neg + 1;
+    let cap_slack_start = anc_slack_start + n_anc;
+    let total_cols = cap_slack_start + n_strat;
+    let total_rows = n_states + n_states + n_anc + n_strat;
+
+    let mut a: Vec<Vec<Q>> = Vec::with_capacity(total_rows);
+    let mut b: Vec<Q> = Vec::with_capacity(total_rows);
+
+    // 1. State convexity rows: `sum_k lam_{s, k} = 1`.
+    let mut s: usize = 0;
+    while s < n_states {
+        let mut row = vec![Q::zero(); total_cols];
+        let mut k: usize = 0;
+        while k < n_knots {
+            row[lam_start + s * n_knots + k] = Q::one();
+            k += 1;
+        }
+        a.push(row);
+        b.push(Q::one());
+        s += 1;
+    }
+    // 2. State wealth identity rows: `sum_k u_k * lam_{s, k} - sum_i r_i(s) * f_i = 1`.
+    let mut s2: usize = 0;
+    while s2 < n_states {
+        let mut row = vec![Q::zero(); total_cols];
+        let mut i: usize = 0;
+        while i < n_strat {
+            row[i] = strategy_returns[i][s2].neg();
+            i += 1;
+        }
+        let mut k: usize = 0;
+        while k < n_knots {
+            row[lam_start + s2 * n_knots + k] = wealth_knots[k].to_q();
+            k += 1;
+        }
+        a.push(row);
+        b.push(Q::one());
+        s2 += 1;
+    }
+    // 3. Anchor expected log-growth rows: `sum_{s,k} P_a(s) ln_lo(u_k) lam_{s,k} - g_pos + g_neg - r_a = 0`.
+    let mut a_idx: usize = 0;
+    while a_idx < n_anc {
+        let mut row = vec![Q::zero(); total_cols];
+        let mut s3: usize = 0;
+        while s3 < n_states {
+            let p_s = &anchors[a_idx].probs()[s3];
+            let mut k: usize = 0;
+            while k < n_knots {
+                row[lam_start + s3 * n_knots + k] = p_s.mul(&knot_ln_lo[k]);
+                k += 1;
+            }
+            s3 += 1;
+        }
+        row[g_pos] = Q::one().neg();
+        row[g_neg] = Q::one();
+        row[anc_slack_start + a_idx] = Q::one().neg();
+        a.push(row);
+        b.push(Q::zero());
+        a_idx += 1;
+    }
+    // 4. Strategy cap rows: `f_i + cap_i = max_fractions[i]`.
+    let mut i2: usize = 0;
+    while i2 < n_strat {
+        let mut row = vec![Q::zero(); total_cols];
+        row[i2] = Q::one();
+        row[cap_slack_start + i2] = Q::one();
+        a.push(row);
+        b.push(max_fractions[i2].clone());
+        i2 += 1;
+    }
+
+    // Minimize `-g = -g_pos + g_neg`.
+    let mut c = vec![Q::zero(); total_cols];
+    c[g_pos] = Q::one().neg();
+    c[g_neg] = Q::one();
+
+    let lp = StandardFormLp::build(a, b, c)?;
+    let sol = solve_standard_form(&lp)?;
+    verify_lp_solution(&lp, &sol)?;
+
+    let (primal, obj) = match sol {
+        LpSolution::Optimal {
+            primal,
+            dual: _,
+            objective,
+            basis: _,
+            pivots: _,
+        } => (primal, objective),
+        LpSolution::Infeasible {
+            farkas_ray: _,
+            from_structural_reduction: _,
+        }
+        | LpSolution::Unbounded { point: _, ray: _ } => {
+            return Err(ProposerError::VerificationFailed(
+                "Credal Kelly LP infeasible (ensure wealth_knots span W=1)".to_owned(),
+            ));
+        }
+    };
+
+    let fractions = primal[0..n_strat].to_vec();
+    let mut terminal_wealth_by_state = Vec::with_capacity(n_states);
+    let mut s4: usize = 0;
+    while s4 < n_states {
+        let mut w_s = Q::one();
+        let mut i3: usize = 0;
+        while i3 < n_strat {
+            w_s = w_s.add(&fractions[i3].mul(&strategy_returns[i3][s4]));
+            i3 += 1;
+        }
+        terminal_wealth_by_state.push(w_s);
+        s4 += 1;
+    }
+
+    Ok(CredalKellyAllocation {
+        fractions,
+        terminal_wealth_by_state,
+        certified_log_growth_lower_bound: obj.neg(),
+    })
+}
+
+// =================================================================================================
+// Part F — Unified Multi-Pool Allocation, Counterfactual Shadow Prices, Anti-Martingale Transfer &
+//          Funded Value-of-Information (`VoI_C(Z)`) DeskWork Proposals
+// =================================================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProposalTier {
+    Tier1CertifiedSurplus,
+    Tier2RiskBudgeted,
+    RiskReducingCancel,
+    TreasuryTransfer,
+    FundedDeskWork,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct CandidateMove {
+    pub id: String,
+    pub tier: ProposalTier,
+    pub net_gain: Q,
+    pub recovery_seconds: PosQ,
+    pub pool_lockup: BTreeMap<PoolKey, Q>,
+    pub funding: FundingWitness,
+}
+
+impl CandidateMove {
+    pub fn net_gain_per_second(&self) -> Q {
+        self.net_gain.over(Sign::Pos, &self.recovery_seconds)
+    }
+
+    pub fn capital_velocity(&self) -> Result<Option<Q>, ProposerError> {
+        let mut total_lock = Q::zero();
+        for amt in self.pool_lockup.values() {
+            if !q_is_nonneg(amt) {
+                return Err(ProposerError::InvalidInput(
+                    "pool lockup must be non-negative".to_owned(),
+                ));
+            }
+            total_lock = total_lock.add(amt);
+        }
+        if total_lock.is_zero() {
+            return Ok(None);
+        }
+        let denom = total_lock.mul(&self.recovery_seconds.to_q());
+        Ok(Some(q_div(&self.net_gain, &denom)?))
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct MultiPoolAllocation {
+    pub fractions: Vec<Q>,
+    pub total_gain_per_second: Q,
+    pub pool_shadow_prices_per_sec: BTreeMap<PoolKey, Q>,
+    /// Verified joint segregated-pool funding witness across ALL simultaneously allocated candidates.
+    pub aggregate_funding: FundingWitness,
+}
+
+pub fn allocate_across_pools(
+    pools: &[PoolBalance],
+    candidates: &[CandidateMove],
+) -> Result<MultiPoolAllocation, ProposerError> {
+    let m_pools = pools.len();
+    let n_cand = candidates.len();
+
+    let mut pool_index: BTreeMap<&PoolKey, usize> = BTreeMap::new();
+    let mut budgets: Vec<Q> = Vec::with_capacity(m_pools);
+    let mut pi: usize = 0;
+    while pi < m_pools {
+        if pool_index.insert(&pools[pi].pool, pi).is_some() {
+            return Err(ProposerError::InvalidInput(
+                "duplicate pool in allocate_across_pools".to_owned(),
+            ));
+        }
+        let free = pools[pi].free_headroom();
+        if free.is_negative() {
+            return Err(ProposerError::VerificationFailed(
+                "pool has negative free headroom before allocation".to_owned(),
+            ));
+        }
+        budgets.push(free);
+        pi += 1;
+    }
+
+    if n_cand == 0 {
+        let mut shadows = BTreeMap::new();
+        for pb in pools {
+            shadows.insert(pb.pool.clone(), Q::zero());
+        }
+        let empty_funding = FundingWitness {
+            per_pool_additional_reserve: BTreeMap::new(),
+            per_pool_post_encumbrance_floor: BTreeMap::new(),
+        };
+        verify_funding_witness(pools, &empty_funding)?;
+        return Ok(MultiPoolAllocation {
+            fractions: Vec::new(),
+            total_gain_per_second: Q::zero(),
+            pool_shadow_prices_per_sec: shadows,
+            aggregate_funding: empty_funding,
+        });
+    }
+
+    let s_pool_start = n_cand;
+    let u_cap_start = s_pool_start + m_pools;
+    let total_cols = u_cap_start + n_cand;
+    let total_rows = m_pools + n_cand;
+
+    let mut a: Vec<Vec<Q>> = Vec::with_capacity(total_rows);
+    let mut b: Vec<Q> = Vec::with_capacity(total_rows);
+
+    let mut p_idx: usize = 0;
+    while p_idx < m_pools {
+        let mut row = vec![Q::zero(); total_cols];
+        let mut ci: usize = 0;
+        while ci < n_cand {
+            if let Some(lock) = candidates[ci].pool_lockup.get(&pools[p_idx].pool) {
+                if !q_is_nonneg(lock) {
+                    return Err(ProposerError::InvalidInput(
+                        "negative pool lockup".to_owned(),
+                    ));
+                }
+                row[ci] = lock.clone();
+            }
+            ci += 1;
+        }
+        row[s_pool_start + p_idx] = Q::one();
+        a.push(row);
+        b.push(budgets[p_idx].clone());
+        p_idx += 1;
+    }
+
+    for cand in candidates {
+        for (pk, amt) in &cand.pool_lockup {
+            if amt.is_positive() && !pool_index.contains_key(pk) {
+                return Err(ProposerError::InvalidInput(
+                    "candidate references unknown pool".to_owned(),
+                ));
+            }
+        }
+    }
+
+    let mut ci2: usize = 0;
+    while ci2 < n_cand {
+        let mut row = vec![Q::zero(); total_cols];
+        row[ci2] = Q::one();
+        row[u_cap_start + ci2] = Q::one();
+        a.push(row);
+        b.push(Q::one());
+        ci2 += 1;
+    }
+
+    let mut c = vec![Q::zero(); total_cols];
+    let mut ci3: usize = 0;
+    while ci3 < n_cand {
+        c[ci3] = candidates[ci3].net_gain_per_second().neg();
+        ci3 += 1;
+    }
+
+    let lp = StandardFormLp::build(a, b, c)?;
+    let sol = solve_standard_form(&lp)?;
+    verify_lp_solution(&lp, &sol)?;
+
+    let (primal, dual, obj) = match sol {
+        LpSolution::Optimal {
+            primal,
+            dual,
+            objective,
+            basis: _,
+            pivots: _,
+        } => (primal, dual, objective),
+        LpSolution::Infeasible {
+            farkas_ray: _,
+            from_structural_reduction: _,
+        }
+        | LpSolution::Unbounded { point: _, ray: _ } => {
+            return Err(ProposerError::VerificationFailed(
+                "allocation LP must be feasible (x=0) and bounded (x<=1)".to_owned(),
+            ));
+        }
+    };
+
+    let fractions = primal[0..n_cand].to_vec();
+    let total_gain_per_second = obj.neg();
+    let mut shadows: BTreeMap<PoolKey, Q> = BTreeMap::new();
+    let mut p2: usize = 0;
+    while p2 < m_pools {
+        shadows.insert(pools[p2].pool.clone(), dual[p2].neg());
+        p2 += 1;
+    }
+
+    // Build and independently verify joint multi-candidate segregated-pool funding!
+    let mut agg_res: BTreeMap<PoolKey, Q> = BTreeMap::new();
+    let mut ci4: usize = 0;
+    while ci4 < n_cand {
+        if fractions[ci4].is_positive() {
+            for (pk, lock) in &candidates[ci4].pool_lockup {
+                let scaled = fractions[ci4].mul(lock);
+                if scaled.is_positive() {
+                    match agg_res.get_mut(pk) {
+                        Some(prev) => *prev = prev.add(&scaled),
+                        None => {
+                            agg_res.insert(pk.clone(), scaled);
+                        }
+                    }
+                }
+            }
+        }
+        ci4 += 1;
+    }
+    let aggregate_funding = FundingWitness {
+        per_pool_additional_reserve: agg_res,
+        per_pool_post_encumbrance_floor: BTreeMap::new(),
+    };
+    verify_funding_witness(pools, &aggregate_funding)?;
+
+    Ok(MultiPoolAllocation {
+        fractions,
+        total_gain_per_second,
+        pool_shadow_prices_per_sec: shadows,
+        aggregate_funding,
+    })
+}
+
+pub fn counterfactual_pool_shadow_price(
+    pools: &[PoolBalance],
+    candidates: &[CandidateMove],
+    target_pool: &PoolKey,
+    delta: &PosQ,
+) -> Result<Q, ProposerError> {
+    let base = allocate_across_pools(pools, candidates)?;
+    let mut bumped: Vec<PoolBalance> = pools.to_vec();
+    let mut found = false;
+    for pb in &mut bumped {
+        if &pb.pool == target_pool {
+            pb.cash = pb.cash.add(&delta.to_q());
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return Err(ProposerError::InvalidInput(
+            "target_pool not found in pools".to_owned(),
+        ));
+    }
+    let after = allocate_across_pools(&bumped, candidates)?;
+    let diff = after.total_gain_per_second.sub(&base.total_gain_per_second);
+    Ok(diff.over(Sign::Pos, delta))
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct TreasuryTransferRequest {
+    pub id: String,
+    pub from_pool: PoolKey,
+    pub to_pool: PoolKey,
+    pub amount: PosQ,
+    pub transfer_fee: Q,
+    pub transit_secs: Q,
+    pub horizon_secs: PosQ,
+    pub verified_equity_migration: Q,
+}
+
+pub fn propose_treasury_transfer(
+    pools: &[PoolBalance],
+    shadow_prices_per_sec: &BTreeMap<PoolKey, Q>,
+    req: TreasuryTransferRequest,
+) -> Result<Option<CandidateMove>, ProposerError> {
+    if !q_is_nonneg(&req.transfer_fee) || !q_is_nonneg(&req.transit_secs) {
+        return Err(ProposerError::InvalidInput(
+            "transfer_fee and transit_secs must be non-negative".to_owned(),
+        ));
+    }
+    if !req.verified_equity_migration.is_positive() {
+        return Ok(None);
+    }
+    let lam_from = match shadow_prices_per_sec.get(&req.from_pool) {
+        Some(v) => v,
+        None => {
+            return Err(ProposerError::InvalidInput(
+                "from_pool missing from shadow_prices".to_owned(),
+            ));
+        }
+    };
+    let lam_to = match shadow_prices_per_sec.get(&req.to_pool) {
+        Some(v) => v,
+        None => {
+            return Err(ProposerError::InvalidInput(
+                "to_pool missing from shadow_prices".to_owned(),
+            ));
+        }
+    };
+    let amt_q = req.amount.to_q();
+    let gross_benefit = lam_to
+        .sub(lam_from)
+        .mul(&amt_q)
+        .mul(&req.horizon_secs.to_q());
+    let transit_opp_cost = lam_from.mul(&amt_q).mul(&req.transit_secs);
+    let net_gain = gross_benefit.sub(&req.transfer_fee).sub(&transit_opp_cost);
+    if !net_gain.is_positive() {
+        return Ok(None);
+    }
+
+    let spec = FundingSpec::Transfer {
+        from_pool: req.from_pool.clone(),
+        to_pool: req.to_pool,
+        amount: amt_q.clone(),
+        fee: req.transfer_fee.clone(),
+    };
+    let funding = build_and_verify_funding_witness(pools, &spec)?;
+    let mut pool_lockup = BTreeMap::new();
+    pool_lockup.insert(req.from_pool, amt_q.add(&req.transfer_fee));
+    Ok(Some(CandidateMove {
+        id: req.id,
+        tier: ProposalTier::TreasuryTransfer,
+        net_gain,
+        recovery_seconds: req.horizon_secs,
+        pool_lockup,
+        funding,
+    }))
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct DeskWorkVoiRequest {
+    pub id: String,
+    pub cost_pool: PoolKey,
+    pub current_lower_bound: Q,
+    pub current_upper_bound: Q,
+    pub expected_voi_gain: Q,
+    pub liquidity_decay_cost: Q,
+    pub max_cost: Q,
+    pub expected_latency_secs: PosQ,
+}
+
+pub fn propose_desk_work_voi(
+    pools: &[PoolBalance],
+    req: DeskWorkVoiRequest,
+) -> Result<Option<CandidateMove>, ProposerError> {
+    if !q_is_nonneg(&req.expected_voi_gain)
+        || !q_is_nonneg(&req.liquidity_decay_cost)
+        || !q_is_nonneg(&req.max_cost)
+    {
+        return Err(ProposerError::InvalidInput(
+            "VoI gain, decay cost, and max_cost must be non-negative".to_owned(),
+        ));
+    }
+    let gap = req.current_upper_bound.sub(&req.current_lower_bound);
+    if !gap.is_positive() {
+        return Ok(None);
+    }
+    if !q_le(&req.expected_voi_gain, &gap) {
+        return Err(ProposerError::VerificationFailed(
+            "expected_voi_gain exceeds current bracket gap U - L".to_owned(),
+        ));
+    }
+    let net_gain = req
+        .expected_voi_gain
+        .sub(&req.liquidity_decay_cost)
+        .sub(&req.max_cost);
+    if !net_gain.is_positive() {
+        return Ok(None);
+    }
+    let funding = build_and_verify_funding_witness(
+        pools,
+        &FundingSpec::DeskWork {
+            cost_pool: req.cost_pool.clone(),
+            max_cost: req.max_cost.clone(),
+        },
+    )?;
+    let mut pool_lockup = BTreeMap::new();
+    pool_lockup.insert(req.cost_pool, req.max_cost);
+    Ok(Some(CandidateMove {
+        id: req.id,
+        tier: ProposalTier::FundedDeskWork,
+        net_gain,
+        recovery_seconds: req.expected_latency_secs,
+        pool_lockup,
+        funding,
+    }))
+}
+
+pub fn rank_candidates_by_growth_rate(candidates: &[CandidateMove]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..candidates.len()).collect();
+    order.sort_by(|&a, &b| {
+        let ga = candidates[a].net_gain_per_second();
+        let gb = candidates[b].net_gain_per_second();
+        if q_gt(&gb, &ga) {
+            std::cmp::Ordering::Greater
+        } else if q_gt(&ga, &gb) {
+            std::cmp::Ordering::Less
+        } else {
+            q_cmp(&candidates[b].net_gain, &candidates[a].net_gain)
+        }
+    });
+    order
+}
