@@ -18,7 +18,9 @@ use sha2::{Digest as _, Sha256};
 use tape::record::{Digest, Seq};
 
 use crate::capture::plan::ChosenSetSignal;
-use crate::capture::statements::{FrontierStatement, MissingDependency, RotationStatement};
+use crate::capture::statements::{
+    EncodedGraphDelta, FrontierStatement, MissingDependency, RotationStatement,
+};
 
 /// Canonical root hash predicate on the tape (`2026-12-07-capture.md` §3.4):
 /// first 8 bytes of `SHA-256(key)` interpreted big-endian.
@@ -164,6 +166,86 @@ impl GraphDelta {
             weight: -1,
         }
     }
+
+    pub fn to_encoded(&self) -> EncodedGraphDelta {
+        match self {
+            GraphDelta::Node { id, weight } => EncodedGraphDelta::Node {
+                id: id.clone(),
+                weight: *weight,
+            },
+            GraphDelta::PullEdge {
+                from,
+                relation,
+                to,
+                weight,
+            } => EncodedGraphDelta::PullEdge {
+                from: from.clone(),
+                relation: relation.clone(),
+                to: to.clone(),
+                weight: *weight,
+            },
+            GraphDelta::PushDependency {
+                authority,
+                relation,
+                target,
+                weight,
+            } => EncodedGraphDelta::PushDependency {
+                authority: authority.clone(),
+                relation: relation.clone(),
+                target: target.clone(),
+                weight: *weight,
+            },
+            GraphDelta::MarkPushScopeOpen { scope, reason } => {
+                EncodedGraphDelta::MarkPushScopeOpen {
+                    scope: scope.clone(),
+                    reason: reason.clone(),
+                }
+            }
+            GraphDelta::ClosePushScope { scope } => EncodedGraphDelta::ClosePushScope {
+                scope: scope.clone(),
+            },
+        }
+    }
+
+    pub fn from_encoded(encoded: &EncodedGraphDelta) -> Self {
+        match encoded {
+            EncodedGraphDelta::Node { id, weight } => GraphDelta::Node {
+                id: id.clone(),
+                weight: *weight,
+            },
+            EncodedGraphDelta::PullEdge {
+                from,
+                relation,
+                to,
+                weight,
+            } => GraphDelta::PullEdge {
+                from: from.clone(),
+                relation: relation.clone(),
+                to: to.clone(),
+                weight: *weight,
+            },
+            EncodedGraphDelta::PushDependency {
+                authority,
+                relation,
+                target,
+                weight,
+            } => GraphDelta::PushDependency {
+                authority: authority.clone(),
+                relation: relation.clone(),
+                target: target.clone(),
+                weight: *weight,
+            },
+            EncodedGraphDelta::MarkPushScopeOpen { scope, reason } => {
+                GraphDelta::MarkPushScopeOpen {
+                    scope: scope.clone(),
+                    reason: reason.clone(),
+                }
+            }
+            EncodedGraphDelta::ClosePushScope { scope } => GraphDelta::ClosePushScope {
+                scope: scope.clone(),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -274,15 +356,86 @@ impl VersionedGraph {
         self.applied_cut
     }
 
-    /// Integrate one batch of signed changes at `cut`, advancing the graph version.
+    /// Integrate one batch of signed changes at `cut` **atomically**, advancing the graph version.
+    ///
+    /// If ANY delta in the batch overflows `i64` (or `version` overflows `u64`), `Err` is
+    /// returned with ZERO mutations applied to nodes, edges, open push scopes, version, or cut.
     pub fn apply_batch(&mut self, cut: Seq, deltas: &[GraphDelta]) -> Result<(), GraphError> {
-        for delta in deltas {
-            self.apply_delta(delta)?;
-        }
-        self.version = self
+        let next_version = self
             .version
             .checked_add(1)
             .ok_or_else(|| GraphError("graph version overflowed u64".to_owned()))?;
+
+        // Stage ONLY keys touched by `deltas` in O(|deltas| log |graph|) so failure leaves `self`
+        // bit-for-bit untouched.
+        let mut staged_nodes: BTreeMap<String, i64> = BTreeMap::new();
+        let mut staged_pulls: BTreeMap<EdgeKey, i64> = BTreeMap::new();
+        let mut staged_pushes: BTreeMap<EdgeKey, i64> = BTreeMap::new();
+        let mut staged_scopes: BTreeMap<String, Option<String>> = BTreeMap::new();
+
+        for delta in deltas {
+            match delta {
+                GraphDelta::Node { id, weight } => {
+                    stage_signed(&self.nodes, &mut staged_nodes, id.clone(), *weight)?;
+                }
+                GraphDelta::PullEdge {
+                    from,
+                    relation,
+                    to,
+                    weight,
+                } => {
+                    stage_signed(
+                        &self.pull_edges,
+                        &mut staged_pulls,
+                        EdgeKey {
+                            from: from.clone(),
+                            relation: relation.clone(),
+                            to: to.clone(),
+                        },
+                        *weight,
+                    )?;
+                }
+                GraphDelta::PushDependency {
+                    authority,
+                    relation,
+                    target,
+                    weight,
+                } => {
+                    stage_signed(
+                        &self.push_deps,
+                        &mut staged_pushes,
+                        EdgeKey {
+                            from: authority.clone(),
+                            relation: relation.clone(),
+                            to: target.clone(),
+                        },
+                        *weight,
+                    )?;
+                }
+                GraphDelta::MarkPushScopeOpen { scope, reason } => {
+                    staged_scopes.insert(scope.clone(), Some(reason.clone()));
+                }
+                GraphDelta::ClosePushScope { scope } => {
+                    staged_scopes.insert(scope.clone(), None);
+                }
+            }
+        }
+
+        // All checks succeeded: commit atomically!
+        commit_staged(&mut self.nodes, staged_nodes);
+        commit_staged(&mut self.pull_edges, staged_pulls);
+        commit_staged(&mut self.push_deps, staged_pushes);
+        for (scope, update) in staged_scopes {
+            match update {
+                Some(reason) => {
+                    self.open_push_scopes.insert(scope, reason);
+                }
+                None => {
+                    self.open_push_scopes.remove(&scope);
+                }
+            }
+        }
+        self.version = next_version;
         self.applied_cut = cut;
         Ok(())
     }
@@ -603,6 +756,39 @@ fn add_signed<K: Ord>(map: &mut BTreeMap<K, i64>, key: K, delta: i64) -> Result<
     Ok(())
 }
 
+fn stage_signed<K: Ord + Clone>(
+    base: &BTreeMap<K, i64>,
+    staged: &mut BTreeMap<K, i64>,
+    key: K,
+    delta: i64,
+) -> Result<(), GraphError> {
+    if delta == 0 {
+        return Ok(());
+    }
+    let current = match staged.get(&key) {
+        Some(&v) => v,
+        None => match base.get(&key) {
+            Some(&v) => v,
+            None => 0,
+        },
+    };
+    let next = current
+        .checked_add(delta)
+        .ok_or_else(|| GraphError("signed graph multiplicity overflowed i64".to_owned()))?;
+    staged.insert(key, next);
+    Ok(())
+}
+
+fn commit_staged<K: Ord>(base: &mut BTreeMap<K, i64>, staged: BTreeMap<K, i64>) {
+    for (k, v) in staged {
+        if v == 0 {
+            base.remove(&k);
+        } else {
+            base.insert(k, v);
+        }
+    }
+}
+
 // --- Rule 5.3(n)(vii)-clean Chosen Leg Set Tracker -----------------------------------------------
 
 /// An observation strictly released by the information term (`2026-12-07-capture.md` §3.4).
@@ -777,7 +963,9 @@ impl ChosenLegSetTracker {
 ///
 /// Designed for allowance-capped depth streams (e.g. IBKR's 3 concurrent `reqMktDepth` lines):
 /// completing one epoch visits every distinct member of the frozen population exactly once,
-/// realizing `worZeroHitDepletion`.
+/// realizing `worZeroHitDepletion`: keeps **issued requests** (`requested_in_epoch`) strictly
+/// separate from **source-established observations** (`observed_in_epoch`), so `epoch_complete()`
+/// holds ONLY once every distinct member of the frozen population has an evidenced observation.
 #[derive(Debug, Clone)]
 pub struct SlotRotator {
     entry_id: String,
@@ -787,10 +975,12 @@ pub struct SlotRotator {
     epoch: u64,
     cursor: usize,
     active_slots: Vec<Option<String>>,
-    observed_in_epoch: BTreeSet<String>,
+    requested_in_epoch: BTreeSet<String>,
+    observed_in_epoch: BTreeMap<String, Seq>,
+    completed_epochs: u64,
 }
 
-/// One slot rotation step returned by [`SlotRotator::rotate_slot`].
+/// One slot rotation request step returned by [`SlotRotator::rotate_slot`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlotTurn {
     pub slot_index: usize,
@@ -817,7 +1007,9 @@ impl SlotRotator {
             epoch: 0,
             cursor: 0,
             active_slots: vec![None; max_slots],
-            observed_in_epoch: BTreeSet::new(),
+            requested_in_epoch: BTreeSet::new(),
+            observed_in_epoch: BTreeMap::new(),
+            completed_epochs: 0,
         }
     }
 
@@ -833,25 +1025,94 @@ impl SlotRotator {
         self.epoch
     }
 
+    pub fn completed_epochs(&self) -> u64 {
+        self.completed_epochs
+    }
+
     pub fn active_slots(&self) -> &[Option<String>] {
         &self.active_slots
     }
 
-    pub fn observed_in_epoch(&self) -> &BTreeSet<String> {
+    pub fn requested_in_epoch(&self) -> &BTreeSet<String> {
+        &self.requested_in_epoch
+    }
+
+    pub fn observed_in_epoch(&self) -> &BTreeMap<String, Seq> {
         &self.observed_in_epoch
     }
 
-    /// True once every distinct member of the frozen population has been visited in this epoch.
+    /// True once every distinct member of the frozen population has been requested in this epoch
+    /// (does NOT establish observation!).
+    pub fn all_requested_in_epoch(&self) -> bool {
+        !self.order.is_empty() && self.requested_in_epoch.len() == self.order.len()
+    }
+
+    /// True ONLY once every distinct member of the frozen population has a source-evidenced
+    /// observation recorded via [`SlotRotator::record_observation`] in this epoch
+    /// (`worZeroHitDepletion`).
     pub fn epoch_complete(&self) -> bool {
         !self.order.is_empty() && self.observed_in_epoch.len() == self.order.len()
     }
 
-    /// Advance `slot_index` to the next unvisited subject in the current epoch (rolling to the
-    /// next deterministically permuted epoch once the frozen population is exhausted).
+    /// Record source reply evidence at `evidence_seq` establishing that `subject` was actually
+    /// observed in the current epoch, returning the [`RotationStatement`] to state on tape.
+    pub fn record_observation(
+        &mut self,
+        slot_index: usize,
+        subject: &str,
+        evidence_seq: Seq,
+        detail: &str,
+    ) -> Result<RotationStatement, GraphError> {
+        if slot_index >= self.max_slots {
+            return Err(GraphError(format!(
+                "slot_index {slot_index} out of bounds for max_slots {}",
+                self.max_slots
+            )));
+        }
+        if !self.requested_in_epoch.contains(subject) {
+            return Err(GraphError(format!(
+                "subject {subject:?} was not requested in epoch {}",
+                self.epoch
+            )));
+        }
+        let step_in_epoch = match self.order.iter().position(|s| s == subject) {
+            Some(idx) => u64::try_from(idx).expect("idx fits u64"),
+            None => {
+                return Err(GraphError(format!(
+                    "subject {subject:?} is not in frozen population"
+                )));
+            }
+        };
+        let was_complete = self.epoch_complete();
+        self.observed_in_epoch
+            .insert(subject.to_owned(), evidence_seq);
+        if !was_complete && self.epoch_complete() {
+            self.completed_epochs = self
+                .completed_epochs
+                .checked_add(1)
+                .ok_or_else(|| GraphError("completed_epochs overflowed u64".to_owned()))?;
+        }
+        Ok(RotationStatement {
+            entry_id: self.entry_id.clone(),
+            population_version: self.population_version,
+            population_size: u64::try_from(self.order.len()).expect("pop size fits u64"),
+            draw_law: format!("sha256_wor_permutation_epoch_{}", self.epoch),
+            slot_index: u64::try_from(slot_index).expect("slot fits u64"),
+            step_in_epoch,
+            subject: subject.to_owned(),
+            observation_status: format!("observed_at_seq_{}: {detail}", evidence_seq.0),
+        })
+    }
+
+    /// Advance `slot_index` to request the next unvisited subject in the current epoch (rolling to
+    /// the next deterministically permuted epoch once all members have been requested).
+    ///
+    /// Requesting a turn marks the subject in `requested_in_epoch` ONLY; `epoch_complete()` stays
+    /// false until source evidence confirms observations via [`SlotRotator::record_observation`].
     pub fn rotate_slot(
         &mut self,
         slot_index: usize,
-        observation_status: impl Into<String>,
+        request_status: impl Into<String>,
     ) -> Result<SlotTurn, GraphError> {
         if slot_index >= self.max_slots {
             return Err(GraphError(format!(
@@ -873,6 +1134,7 @@ impl SlotRotator {
                 .ok_or_else(|| GraphError("rotation epoch overflowed u64".to_owned()))?;
             self.order = permuted_order(&pop_set, self.population_version, self.epoch);
             self.cursor = 0;
+            self.requested_in_epoch.clear();
             self.observed_in_epoch.clear();
         }
 
@@ -880,7 +1142,7 @@ impl SlotRotator {
         let next_subject = self.order[self.cursor].clone();
         self.cursor += 1;
         let cancel_subject = self.active_slots[slot_index].replace(next_subject.clone());
-        self.observed_in_epoch.insert(next_subject.clone());
+        self.requested_in_epoch.insert(next_subject.clone());
 
         let statement = RotationStatement {
             entry_id: self.entry_id.clone(),
@@ -890,7 +1152,7 @@ impl SlotRotator {
             slot_index: u64::try_from(slot_index).expect("slot fits u64"),
             step_in_epoch,
             subject: next_subject.clone(),
-            observation_status: observation_status.into(),
+            observation_status: format!("requested: {}", request_status.into()),
         };
 
         Ok(SlotTurn {

@@ -20,11 +20,11 @@ use tape::record::{Digest, Record, Seq, Stamp, StreamId, What};
 use crate::capture::graph::{ClosureResult, GraphDelta, GraphError, VersionedGraph};
 use crate::capture::plan::{AllowanceSpec, CapturePlan, EntryAuthority, PlanEntry, PlanError};
 use crate::capture::statements::{
-    ActIntent, ActStatement, FrontierStatement, GovernanceRuleStatement, HandoffResult,
-    HandoffStatement, HostDiskDecision, HostReadingStatement, IssuedAuthority, OutcomeKind,
-    OutcomeStatement, PlanStatement, RotationStatement, TraceEntry, TraceReply, Trigger,
-    CHANNEL_ACT, CHANNEL_FRONTIER, CHANNEL_GOVERNANCE, CHANNEL_HANDOFF, CHANNEL_HOST,
-    CHANNEL_OUTCOME, CHANNEL_PLAN, CHANNEL_ROTATION,
+    ActIntent, ActStatement, FrontierStatement, GovernanceRuleStatement, GraphDeltaStatement,
+    HandoffResult, HandoffStatement, HostDiskDecision, HostReadingStatement, IssuedAuthority,
+    OutcomeKind, OutcomeStatement, PlanStatement, RotationStatement, TraceEntry, TraceReply,
+    Trigger, CHANNEL_ACT, CHANNEL_FRONTIER, CHANNEL_GOVERNANCE, CHANNEL_GRAPH_DELTA,
+    CHANNEL_HANDOFF, CHANNEL_HOST, CHANNEL_OUTCOME, CHANNEL_PLAN, CHANNEL_ROTATION,
 };
 
 /// Closed set of operation names admissible under [`EntryAuthority::ReadOnly`].
@@ -527,7 +527,7 @@ pub struct TrackedAttempt {
 impl TrackedAttempt {
     pub fn is_open(&self) -> bool {
         match &self.outcome {
-            None => true,
+            None => self.unresolved_external_effect,
             Some(stmt) => match stmt.outcome {
                 OutcomeKind::StillOpen => true,
                 OutcomeKind::ConnectFailed(_)
@@ -727,6 +727,35 @@ impl Supervisor {
         Ok(seq)
     }
 
+    /// Atomically validate, state onto `capture/graph_delta`, and integrate a signed DBSP graph
+    /// transition so live supervisor state and tape replay derive the exact same versioned graph.
+    ///
+    /// If any delta in `deltas` overflows, `Err` is returned with ZERO tape records written and
+    /// ZERO mutations to `self.graph`.
+    pub fn state_graph_deltas(
+        &mut self,
+        receipt: &Receipt,
+        source_entry_id: impl Into<String>,
+        source_seq: Option<Seq>,
+        deltas: &[GraphDelta],
+        at: Stamp,
+    ) -> Result<Seq, SupervisorError> {
+        // Pre-validate atomically before committing anything onto the tape.
+        let mut preview = self.graph.clone();
+        preview.apply_batch(self.applied_cut, deltas)?;
+
+        let stmt = GraphDeltaStatement {
+            source_entry_id: source_entry_id.into(),
+            source_seq,
+            deltas: deltas.iter().map(GraphDelta::to_encoded).collect(),
+        };
+        let seq = receipt.state(CHANNEL_GRAPH_DELTA, stmt.encode(), at)?;
+        let next_cut = Seq(seq.0 + 1);
+        self.graph.apply_batch(next_cut, deltas)?;
+        self.advance_applied_cut(next_cut);
+        Ok(seq)
+    }
+
     /// State a host volume disk reading onto `capture/host`.
     pub fn state_host_reading(
         &mut self,
@@ -900,6 +929,7 @@ impl Supervisor {
             SyncMode::UnsyncedNegativeControl => None,
         };
 
+        let has_external_effect = !matches!(intent, ActIntent::StopDesk { .. });
         self.attempts.insert(
             attempt_id,
             TrackedAttempt {
@@ -907,7 +937,7 @@ impl Supervisor {
                 act,
                 handoff: None,
                 outcome: None,
-                unresolved_external_effect: true,
+                unresolved_external_effect: has_external_effect,
             },
         );
         self.advance_applied_cut(Seq(act_seq.0 + 1));
@@ -984,14 +1014,18 @@ impl Supervisor {
 
     fn apply_handoff_local(&mut self, stmt: HandoffStatement) {
         let attempt_id = stmt.attempt_id;
-        let failed_before_wire = matches!(
+        // ONLY pre-wire refusals/failures (where ZERO bytes could have touched any socket) may
+        // clear `unresolved_external_effect`. `AcceptedByTransport`, `Partial`, and
+        // `IndeterminateTransport` (socket write/flush error after bytes may have left) MUST
+        // carry the unresolved external effect forward until origin evidence settles it!
+        let failed_strictly_before_wire = matches!(
             stmt.result,
-            HandoffResult::RefusedLocalCapability { .. } | HandoffResult::Failed { .. }
+            HandoffResult::RefusedLocalCapability { .. } | HandoffResult::FailedBeforeWire { .. }
         );
         if let Some(tracked) = self.attempts.get_mut(&attempt_id) {
             let allowance_key = tracked.act.authority.allowance_key.clone();
             tracked.handoff = Some(stmt);
-            if failed_before_wire {
+            if failed_strictly_before_wire {
                 tracked.unresolved_external_effect = false;
                 if !allowance_key.is_empty() {
                     self.allowances
@@ -1017,12 +1051,26 @@ impl Supervisor {
             let handoff_never_left = match &tracked.handoff {
                 Some(h) => matches!(
                     h.result,
-                    HandoffResult::RefusedLocalCapability { .. } | HandoffResult::Failed { .. }
+                    HandoffResult::RefusedLocalCapability { .. }
+                        | HandoffResult::FailedBeforeWire { .. }
                 ),
                 None => false,
             };
+            let handoff_indeterminate_or_sent = match &tracked.handoff {
+                Some(h) => matches!(
+                    h.result,
+                    HandoffResult::AcceptedByTransport { .. }
+                        | HandoffResult::Partial { .. }
+                        | HandoffResult::IndeterminateTransport { .. }
+                ),
+                None => false,
+            };
+            let settled_by_origin = matches!(stmt.outcome, OutcomeKind::SettledByOrigin { .. });
             tracked.outcome = Some(stmt);
-            if clears_external || handoff_never_left {
+            if settled_by_origin
+                || handoff_never_left
+                || (clears_external && !handoff_indeterminate_or_sent)
+            {
                 tracked.unresolved_external_effect = false;
             }
             if release_concurrent && !allowance_key.is_empty() {
@@ -1141,6 +1189,7 @@ fn apply_record_to_option(
                         act.clock_at_choice.monotonic_ns,
                     );
                 }
+                let has_external_effect = !matches!(act.intent, ActIntent::StopDesk { .. });
                 sup.attempts.insert(
                     act.attempt_id,
                     TrackedAttempt {
@@ -1148,7 +1197,7 @@ fn apply_record_to_option(
                         act,
                         handoff: None,
                         outcome: None,
-                        unresolved_external_effect: true,
+                        unresolved_external_effect: has_external_effect,
                     },
                 );
                 sup.advance_applied_cut(next_cut);
@@ -1228,6 +1277,22 @@ fn apply_record_to_option(
                         sup.governance_rules.remove(&stmt.scope_key);
                     }
                 }
+                sup.advance_applied_cut(next_cut);
+            }
+            CHANNEL_GRAPH_DELTA => {
+                let Some(sup) = sup_slot.as_mut() else {
+                    return Err(SupervisorError::NoPlanOnTape);
+                };
+                let stmt = GraphDeltaStatement::decode(bytes).map_err(|err| {
+                    SupervisorError::CorruptStatement {
+                        seq: record.seq,
+                        channel: channel.clone(),
+                        detail: format!("{err:?}"),
+                    }
+                })?;
+                let deltas: Vec<GraphDelta> =
+                    stmt.deltas.iter().map(GraphDelta::from_encoded).collect();
+                sup.graph.apply_batch(next_cut, &deltas)?;
                 sup.advance_applied_cut(next_cut);
             }
             CHANNEL_ROTATION => {
@@ -1321,18 +1386,30 @@ pub enum ReplayMismatch {
         recorded: IssuedAuthority,
         replayed: IssuedAuthority,
     },
+    /// An evidenced trigger on the tape required an act under the policy at `expected_at_cut`,
+    /// yet no matching `capture/act` was recorded on the tape!
+    MissingRequiredAct {
+        trigger: Trigger,
+        expected_at_cut: Seq,
+        expected_intent: ActIntent,
+        expected_trace: Vec<TraceEntry>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayReport {
     pub records_read: u64,
     pub acts_checked: u64,
+    pub required_triggers_checked: u64,
     pub mismatches: Vec<ReplayMismatch>,
 }
 
-/// Replay every `capture/act` on the tape in `tape_dir` using `policy` at the exact state of each
-/// act's `applied_cut`, verifying trace equality (including empty reads!), intent equality, and
-/// authority equality (`2026-12-07-capture.md` §4 & review §8).
+/// Replay the entire tape in `tape_dir` using `policy`, verifying BOTH:
+/// 1. **Soundness:** every recorded `capture/act` matches `policy.decide(...)` at its `applied_cut`
+///    on exact trace (empty reads included), authority, and intent.
+/// 2. **Completeness:** every evidenced trigger on the tape (`capture/host` disk-floor readings and
+///    post-plan `Startup` obligations) that requires a policy decision has a matching `capture/act`
+///    recorded on the tape (omitting a required `StopDesk` or `Startup` act fails replay!).
 pub fn replay_verify(
     tape_dir: &Path,
     policy: &dyn AcquisitionPolicy,
@@ -1347,11 +1424,32 @@ pub fn replay_verify(
         }
     }
 
+    // Index all recorded acts by sequence number so forward completeness checks can match
+    // required triggers cleanly against what was actually stated on the tape.
+    let mut recorded_acts: Vec<(Seq, ActStatement)> = Vec::new();
+    for record in &all_records {
+        if let What::Stated { channel, bytes, .. } = &record.what {
+            if channel == CHANNEL_ACT {
+                let act = ActStatement::decode(bytes).map_err(|err| {
+                    SupervisorError::CorruptStatement {
+                        seq: record.seq,
+                        channel: channel.clone(),
+                        detail: format!("{err:?}"),
+                    }
+                })?;
+                recorded_acts.push((record.seq, act));
+            }
+        }
+    }
+
     let mut acts_checked = 0u64;
+    let mut required_triggers_checked = 0u64;
     let mut mismatches = Vec::new();
     let mut state_at_prefix: Option<Supervisor> = None;
+    let mut stopped_at_disk_floor = false;
 
     for record in &all_records {
+        // 1. Soundness check for every recorded `capture/act`.
         if let What::Stated { channel, bytes, .. } = &record.what {
             if channel == CHANNEL_ACT {
                 acts_checked += 1;
@@ -1370,7 +1468,6 @@ pub fn replay_verify(
                         applied_cut: act.applied_cut,
                     });
                 } else {
-                    // Build exact view at `act.applied_cut` (reconstructing strictly from prefix `< applied_cut`).
                     let view_sup = reconstruct_at_cut(&all_records, act.applied_cut)?;
                     let Some(view_sup) = view_sup else {
                         return Err(SupervisorError::NoPlanOnTape);
@@ -1419,12 +1516,87 @@ pub fn replay_verify(
                 }
             }
         }
+
+        // Advance evidenced state through `record`.
         apply_record_to_option(&mut state_at_prefix, record)?;
+
+        // 2. Completeness check on evidenced `capture/host` triggers: whenever the policy
+        //    requires a decision after a host disk reading (e.g. `StopDesk` on `StopNearFloor`),
+        //    verify that a matching `capture/act` actually exists at or after this cut!
+        if let What::Stated { channel, .. } = &record.what {
+            if channel == CHANNEL_HOST {
+                if let Some(sup) = &state_at_prefix {
+                    let after_cut = Seq(record.seq.0 + 1);
+                    let state_ref: &dyn StateView = sup;
+                    let mut recording = RecordingView::new(state_ref);
+                    let required =
+                        policy.decide(&Trigger::DiskCheck, after_cut, record.at, &mut recording);
+                    let expected_trace = recording.into_trace();
+                    required_triggers_checked += 1;
+                    if let Some(proposed) = required {
+                        stopped_at_disk_floor = true;
+                        let matched = recorded_acts.iter().any(|(seq, act)| {
+                            *seq >= after_cut
+                                && act.trigger == Trigger::DiskCheck
+                                && act.intent == proposed.intent
+                                && act.authority == proposed.authority
+                        });
+                        if !matched {
+                            mismatches.push(ReplayMismatch::MissingRequiredAct {
+                                trigger: Trigger::DiskCheck,
+                                expected_at_cut: after_cut,
+                                expected_intent: proposed.intent,
+                                expected_trace,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Completeness check for required `Startup` decisions: if a plan was stated and no disk
+    //    floor halted startup, verify that the policy does not still require an unissued `Startup`
+    //    act at the end of the tape!
+    if !stopped_at_disk_floor {
+        if let Some(final_sup) = &state_at_prefix {
+            let final_cut = final_sup.applied_cut();
+            let last_stamp = match all_records.last() {
+                Some(r) => r.at,
+                None => Stamp {
+                    wall_ns: 0,
+                    monotonic_ns: 0,
+                },
+            };
+            let state_ref: &dyn StateView = final_sup;
+            let mut recording = RecordingView::new(state_ref);
+            let still_required =
+                policy.decide(&Trigger::Startup, final_cut, last_stamp, &mut recording);
+            let expected_trace = recording.into_trace();
+            required_triggers_checked += 1;
+            if let Some(proposed) = still_required {
+                // Only flag as missing if the required entry was NEVER issued on Startup earlier
+                // (an entry that already ran and settled cleanly on a one-shot read has
+                // `pending_attempts == 0` at tape end, which is NOT an omitted startup act!).
+                let already_issued_on_startup = recorded_acts.iter().any(|(_, act)| {
+                    act.trigger == Trigger::Startup && act.intent == proposed.intent
+                });
+                if !already_issued_on_startup {
+                    mismatches.push(ReplayMismatch::MissingRequiredAct {
+                        trigger: Trigger::Startup,
+                        expected_at_cut: final_cut,
+                        expected_intent: proposed.intent,
+                        expected_trace,
+                    });
+                }
+            }
+        }
     }
 
     Ok(ReplayReport {
         records_read: u64::try_from(all_records.len()).expect("len fits u64"),
         acts_checked,
+        required_triggers_checked,
         mismatches,
     })
 }

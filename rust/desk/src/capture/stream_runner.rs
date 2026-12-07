@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use tape::receipt::{Clock, Receipt, Shut};
 use tape::record::{Seq, Stamp, StreamId};
 use wire::auth::Header;
+use wire::ftp;
 use wire::http1;
 use wire::ntp;
 use wire::poll::WakeablePoll;
@@ -121,6 +122,7 @@ pub enum StreamEvent {
     },
     GraphDeltas {
         entry_id: String,
+        source_seq: Option<Seq>,
         deltas: Vec<GraphDelta>,
         at: Stamp,
     },
@@ -632,6 +634,7 @@ pub fn run_ws_stream(
                 if !pending_deltas.is_empty() {
                     let _ = events.send(StreamEvent::GraphDeltas {
                         entry_id: entry_id.clone(),
+                        source_seq: conn.last_received_seq(),
                         deltas: pending_deltas,
                         at: delivered.at,
                     });
@@ -682,6 +685,7 @@ pub fn run_ws_stream(
                 if !pending_deltas.is_empty() {
                     let _ = events.send(StreamEvent::GraphDeltas {
                         entry_id: entry_id.clone(),
+                        source_seq: None,
                         deltas: pending_deltas,
                         at,
                     });
@@ -759,7 +763,7 @@ fn drain_ws_commands(
                             entry_id: entry_id.to_owned(),
                             attempt_id,
                             stream: Some(stream_id),
-                            result: HandoffResult::Failed { reason },
+                            result: HandoffResult::FailedBeforeWire { reason },
                             at: clock(),
                         });
                         continue;
@@ -772,9 +776,18 @@ fn drain_ws_commands(
                         wire_text,
                         tape_text,
                     } => conn.send_redacted_text(&wire_text, &tape_text),
-                    OutboundPayload::TwsUnit(_) => Err(ws::Error::Protocol(
-                        "TWS payload cannot be sent over WebSocket".to_owned(),
-                    )),
+                    OutboundPayload::TwsUnit(_) => {
+                        let _ = events.send(StreamEvent::Handoff {
+                            entry_id: entry_id.to_owned(),
+                            attempt_id,
+                            stream: Some(stream_id),
+                            result: HandoffResult::FailedBeforeWire {
+                                reason: "TWS payload cannot be sent over WebSocket".to_owned(),
+                            },
+                            at: clock(),
+                        });
+                        continue;
+                    }
                 };
                 match send_res {
                     Ok(at) => {
@@ -792,12 +805,14 @@ fn drain_ws_commands(
                     }
                     Err(ws::Error::Tape(shut)) => return CommandLoop::TapeShut(shut),
                     Err(err) => {
+                        // A write/flush error can occur AFTER bytes have already left the NIC:
+                        // emit `IndeterminateTransport` so external effect stays unresolved!
                         let reason = err.to_string();
                         let _ = events.send(StreamEvent::Handoff {
                             entry_id: entry_id.to_owned(),
                             attempt_id,
                             stream: Some(stream_id),
-                            result: HandoffResult::Failed {
+                            result: HandoffResult::IndeterminateTransport {
                                 reason: reason.clone(),
                             },
                             at: clock(),
@@ -925,12 +940,14 @@ pub fn run_tws_stream(
                                 return;
                             }
                             Err(err) => {
+                                // Socket write/flush errors may follow bytes leaving: mark
+                                // indeterminate so external effects remain unresolved until settled.
                                 let reason = err.to_string();
                                 let _ = events.send(StreamEvent::Handoff {
                                     entry_id: entry_id.clone(),
                                     attempt_id,
                                     stream: Some(stream_id),
-                                    result: HandoffResult::Failed {
+                                    result: HandoffResult::IndeterminateTransport {
                                         reason: reason.clone(),
                                     },
                                     at: clock(),
@@ -949,7 +966,7 @@ pub fn run_tws_stream(
                                 entry_id: entry_id.to_owned(),
                                 attempt_id,
                                 stream: Some(stream_id),
-                                result: HandoffResult::Failed {
+                                result: HandoffResult::FailedBeforeWire {
                                     reason: "non-TWS payload returned for TWS stream".to_owned(),
                                 },
                                 at: clock(),
@@ -961,7 +978,7 @@ pub fn run_tws_stream(
                                 entry_id: entry_id.to_owned(),
                                 attempt_id,
                                 stream: Some(stream_id),
-                                result: HandoffResult::Failed { reason },
+                                result: HandoffResult::FailedBeforeWire { reason },
                                 at: clock(),
                             });
                         }
@@ -1026,6 +1043,7 @@ pub fn run_tws_stream(
                 if !proj.graph_deltas.is_empty() {
                     let _ = events.send(StreamEvent::GraphDeltas {
                         entry_id: entry_id.clone(),
+                        source_seq: conn.last_received_seq(),
                         deltas: proj.graph_deltas,
                         at: delivered.at,
                     });
@@ -1066,11 +1084,16 @@ pub struct Http1ReadOk {
     pub response: http1::Response,
 }
 
-/// Failure details from an HTTP/1.1 read attempt.
+/// Failure details from an HTTP/1.1 read attempt, preserving the pre-wire vs. indeterminate
+/// transport boundary.
 #[derive(Debug)]
-pub struct Http1ReadErr {
-    pub stream_id: Option<StreamId>,
-    pub reason: String,
+pub enum Http1ReadErr {
+    Tape(Shut),
+    ConnectFailed(String),
+    Indeterminate {
+        stream_id: Option<StreamId>,
+        reason: String,
+    },
 }
 
 /// Perform one authorized HTTP/1.1-over-TLS read (`PagedRead` or `Document`) and report handoff
@@ -1102,12 +1125,8 @@ pub fn run_http1_read(
         clock,
     ) {
         Ok(c) => c,
-        Err(err) => {
-            return Err(Http1ReadErr {
-                stream_id: None,
-                reason: err.to_string(),
-            });
-        }
+        Err(http1::Error::Tape(shut)) => return Err(Http1ReadErr::Tape(shut)),
+        Err(err) => return Err(Http1ReadErr::ConnectFailed(err.to_string())),
     };
     let stream_id = conn.stream_id();
     match conn.exchange(req, max_body_bytes) {
@@ -1128,14 +1147,45 @@ pub fn run_http1_read(
                 response: resp,
             })
         }
+        Err(http1::Error::Tape(shut)) => {
+            let _ = conn.close();
+            Err(Http1ReadErr::Tape(shut))
+        }
         Err(err) => {
             let _ = conn.close();
-            Err(Http1ReadErr {
+            Err(Http1ReadErr::Indeterminate {
                 stream_id,
                 reason: format!("attempt {attempt_id} http exchange failed: {err}"),
             })
         }
     }
+}
+
+/// Perform one authorized anonymous FTP (RFC 959) passive binary document fetch.
+pub fn run_ftp_read(
+    entry: &PlanEntry,
+    remote_path: &str,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+    max_file_bytes: usize,
+    receipt: &Receipt,
+    clock: Clock,
+) -> Result<ftp::RetrievedFile, ftp::Error> {
+    let mut session = ftp::Session::connect_and_login(
+        receipt,
+        &entry.origin,
+        &entry.channel,
+        &entry.endpoint,
+        &entry.connect_addr,
+        "anonymous",
+        &ftp::FtpPassword::Anonymous("semarb@localhost".to_owned()),
+        connect_timeout,
+        Some(io_timeout),
+        clock,
+    )?;
+    let retrieved = session.retrieve_binary(remote_path, connect_timeout, max_file_bytes)?;
+    let _ = session.quit();
+    Ok(retrieved)
 }
 
 /// Perform one authorized NTPv4 UDP reading and return the outcome.

@@ -18,6 +18,7 @@ pub const CHANNEL_HOST: &str = "capture/host";
 pub const CHANNEL_ROTATION: &str = "capture/rotation";
 pub const CHANNEL_FRONTIER: &str = "capture/frontier";
 pub const CHANNEL_GOVERNANCE: &str = "capture/governance";
+pub const CHANNEL_GRAPH_DELTA: &str = "capture/graph_delta";
 
 /// The plan's exact bytes and digest, stated at start and at every revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,12 +210,18 @@ impl ActStatement {
 }
 
 /// How far the transport got when attempting an act.
+///
+/// Strictly separates pre-wire failures (`RefusedLocalCapability`, `FailedBeforeWire`, where zero
+/// bytes touched any socket) from post-write transport outcomes (`AcceptedByTransport`, `Partial`,
+/// `IndeterminateTransport`, where bytes may have reached the origin so external effects stay
+/// unresolved until origin evidence settles them).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HandoffResult {
     AcceptedByTransport { sent_seq: Seq },
     Partial { bytes_written: u64, reason: String },
     RefusedLocalCapability { reason: String },
-    Failed { reason: String },
+    FailedBeforeWire { reason: String },
+    IndeterminateTransport { reason: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,8 +259,12 @@ impl HandoffStatement {
                 out.push(2);
                 put_string(&mut out, reason);
             }
-            HandoffResult::Failed { reason } => {
+            HandoffResult::FailedBeforeWire { reason } => {
                 out.push(3);
+                put_string(&mut out, reason);
+            }
+            HandoffResult::IndeterminateTransport { reason } => {
+                out.push(4);
                 put_string(&mut out, reason);
             }
         }
@@ -279,7 +290,10 @@ impl HandoffStatement {
             2 => HandoffResult::RefusedLocalCapability {
                 reason: input.string()?,
             },
-            3 => HandoffResult::Failed {
+            3 => HandoffResult::FailedBeforeWire {
+                reason: input.string()?,
+            },
+            4 => HandoffResult::IndeterminateTransport {
                 reason: input.string()?,
             },
             other => return Err(Fault::Tag(other)),
@@ -637,6 +651,156 @@ impl GovernanceRuleStatement {
     }
 }
 
+/// Encoded signed DBSP graph delta stored durably on `capture/graph_delta` so live capture
+/// state and replay derive every graph transition from the exact same tape evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EncodedGraphDelta {
+    Node {
+        id: String,
+        weight: i64,
+    },
+    PullEdge {
+        from: String,
+        relation: String,
+        to: String,
+        weight: i64,
+    },
+    PushDependency {
+        authority: String,
+        relation: String,
+        target: String,
+        weight: i64,
+    },
+    MarkPushScopeOpen {
+        scope: String,
+        reason: String,
+    },
+    ClosePushScope {
+        scope: String,
+    },
+}
+
+/// Evidenced batch of signed graph transitions stated on `capture/graph_delta`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphDeltaStatement {
+    pub source_entry_id: String,
+    pub source_seq: Option<Seq>,
+    pub deltas: Vec<EncodedGraphDelta>,
+}
+
+impl GraphDeltaStatement {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_string(&mut out, &self.source_entry_id);
+        put_opt_u64(&mut out, self.source_seq.map(|s| s.0));
+        put_varint(
+            &mut out,
+            u64::try_from(self.deltas.len()).expect("deltas len fits u64"),
+        );
+        for delta in &self.deltas {
+            match delta {
+                EncodedGraphDelta::Node { id, weight } => {
+                    out.push(0);
+                    put_string(&mut out, id);
+                    out.extend_from_slice(&weight.to_le_bytes());
+                }
+                EncodedGraphDelta::PullEdge {
+                    from,
+                    relation,
+                    to,
+                    weight,
+                } => {
+                    out.push(1);
+                    put_string(&mut out, from);
+                    put_string(&mut out, relation);
+                    put_string(&mut out, to);
+                    out.extend_from_slice(&weight.to_le_bytes());
+                }
+                EncodedGraphDelta::PushDependency {
+                    authority,
+                    relation,
+                    target,
+                    weight,
+                } => {
+                    out.push(2);
+                    put_string(&mut out, authority);
+                    put_string(&mut out, relation);
+                    put_string(&mut out, target);
+                    out.extend_from_slice(&weight.to_le_bytes());
+                }
+                EncodedGraphDelta::MarkPushScopeOpen { scope, reason } => {
+                    out.push(3);
+                    put_string(&mut out, scope);
+                    put_string(&mut out, reason);
+                }
+                EncodedGraphDelta::ClosePushScope { scope } => {
+                    out.push(4);
+                    put_string(&mut out, scope);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Fault> {
+        let mut input = In { bytes };
+        let source_entry_id = input.string()?;
+        let source_seq = take_opt_u64(&mut input)?.map(Seq);
+        let len = usize::try_from(input.varint()?).map_err(|_| Fault::Short)?;
+        let mut deltas = Vec::with_capacity(len.min(1024));
+        for _ in 0..len {
+            let delta = match input.byte()? {
+                0 => {
+                    let id = input.string()?;
+                    let weight = take_i64_le(&mut input)?;
+                    EncodedGraphDelta::Node { id, weight }
+                }
+                1 => {
+                    let from = input.string()?;
+                    let relation = input.string()?;
+                    let to = input.string()?;
+                    let weight = take_i64_le(&mut input)?;
+                    EncodedGraphDelta::PullEdge {
+                        from,
+                        relation,
+                        to,
+                        weight,
+                    }
+                }
+                2 => {
+                    let authority = input.string()?;
+                    let relation = input.string()?;
+                    let target = input.string()?;
+                    let weight = take_i64_le(&mut input)?;
+                    EncodedGraphDelta::PushDependency {
+                        authority,
+                        relation,
+                        target,
+                        weight,
+                    }
+                }
+                3 => {
+                    let scope = input.string()?;
+                    let reason = input.string()?;
+                    EncodedGraphDelta::MarkPushScopeOpen { scope, reason }
+                }
+                4 => {
+                    let scope = input.string()?;
+                    EncodedGraphDelta::ClosePushScope { scope }
+                }
+                other => return Err(Fault::Tag(other)),
+            };
+            deltas.push(delta);
+        }
+        input.end()?;
+        Ok(Self {
+            source_entry_id,
+            source_seq,
+            deltas,
+        })
+    }
+}
+
 // --- helpers -------------------------------------------------------------------------------------
 
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -699,6 +863,12 @@ fn take_opt_u64(input: &mut In<'_>) -> Result<Option<u64>, Fault> {
         1 => Ok(Some(input.varint()?)),
         other => Err(Fault::Tag(other)),
     }
+}
+
+fn take_i64_le(input: &mut In<'_>) -> Result<i64, Fault> {
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(input.take(8)?);
+    Ok(i64::from_le_bytes(buf))
 }
 
 fn put_stamp(out: &mut Vec<u8>, stamp: Stamp) {

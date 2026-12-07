@@ -40,8 +40,9 @@ use crate::capture::statements::{
     ActIntent, HostDiskDecision, HostReadingStatement, IssuedAuthority, OutcomeKind, Trigger,
 };
 use crate::capture::stream_runner::{
-    run_ntp_read, run_tws_stream, run_ws_stream, FrameProjector, StreamCommand, StreamEvent,
-    TwsStreamConfig, WholePassThroughProjector, WsStreamConfig,
+    run_ftp_read, run_http1_read, run_ntp_read, run_tws_stream, run_ws_stream, FrameProjector,
+    Http1ReadErr, StreamCommand, StreamEvent, TwsStreamConfig, WholePassThroughProjector,
+    WsStreamConfig,
 };
 use crate::capture::supervisor::{
     replay_verify, AcquisitionPolicy, IssueOutcome, ProposedAct, RecordingView, StateView,
@@ -287,6 +288,7 @@ pub fn run_record_session(
 
     let (ev_tx, ev_rx): (Sender<StreamEvent>, Receiver<StreamEvent>) = mpsc::channel();
     let mut live_streams: BTreeMap<String, LiveStreamHandle> = BTreeMap::new();
+    let mut oneshot_workers: Vec<JoinHandle<()>> = Vec::new();
 
     // Launch all startup entries through the supervisor's durable act-before-bytes path.
     for _ in 0..plan.entries.len() {
@@ -305,6 +307,7 @@ pub fn run_record_session(
                     &runtime,
                     &ev_tx,
                     &mut live_streams,
+                    &mut oneshot_workers,
                 );
             }
         }
@@ -413,9 +416,19 @@ pub fn run_record_session(
                 } => {
                     let _ = supervisor.record_outcome(&receipt, attempt_id, outcome, at);
                 }
-                StreamEvent::GraphDeltas { deltas, .. } => {
-                    let cut = supervisor.applied_cut();
-                    let _ = supervisor.graph_mut().apply_batch(cut, &deltas);
+                StreamEvent::GraphDeltas {
+                    entry_id,
+                    source_seq,
+                    deltas,
+                    at,
+                } => {
+                    if let Err(SupervisorError::Tape(shut)) =
+                        supervisor.state_graph_deltas(&receipt, entry_id, source_seq, &deltas, at)
+                    {
+                        stop_reason = format!("tape_shut: {shut}");
+                        tape_shut_seen = true;
+                        break;
+                    }
                 }
                 StreamEvent::Ended { entry_id, .. } => {
                     if let Some(mut handle) = live_streams.remove(&entry_id) {
@@ -440,7 +453,7 @@ pub fn run_record_session(
     }
 
     // Orderly stop: wake every live stream thread so each closes with `Why::Desk` and flushes
-    // final `capture/passed_over`, then join all threads before closing the tape.
+    // final `capture/passed_over`, then join all stream and one-shot worker threads before closing.
     for (_entry_id, mut handle) in live_streams {
         let _ = handle.tx.send(StreamCommand::Stop {
             attempt_id: None,
@@ -451,11 +464,45 @@ pub fn run_record_session(
             let _ = j.join();
         }
     }
+    for worker in oneshot_workers {
+        let _ = worker.join();
+    }
 
-    // Drain any final events emitted while joining.
+    // Drain any final events emitted while joining so every handoff, outcome, and evidenced
+    // graph delta reaches the tape before `Tape::close()`.
     while let Ok(event) = ev_rx.try_recv() {
-        if let StreamEvent::TapeShut { .. } = event {
-            tape_shut_seen = true;
+        match event {
+            StreamEvent::Handoff {
+                attempt_id,
+                stream,
+                result,
+                at,
+                ..
+            } => {
+                let _ = supervisor.record_handoff(&receipt, attempt_id, stream, result, at);
+            }
+            StreamEvent::Outcome {
+                attempt_id,
+                outcome,
+                at,
+                ..
+            } => {
+                let _ = supervisor.record_outcome(&receipt, attempt_id, outcome, at);
+            }
+            StreamEvent::GraphDeltas {
+                entry_id,
+                source_seq,
+                deltas,
+                at,
+            } => {
+                let _ = supervisor.state_graph_deltas(&receipt, entry_id, source_seq, &deltas, at);
+            }
+            StreamEvent::TapeShut { .. } => {
+                tape_shut_seen = true;
+            }
+            StreamEvent::Connected { .. }
+            | StreamEvent::ConnectFailed { .. }
+            | StreamEvent::Ended { .. } => {}
         }
     }
 
@@ -476,6 +523,7 @@ pub fn run_record_session(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_for_intent(
     plan: &CapturePlan,
     attempt_id: u64,
@@ -484,6 +532,7 @@ fn spawn_for_intent(
     runtime: &RecordRuntime,
     ev_tx: &Sender<StreamEvent>,
     live_streams: &mut BTreeMap<String, LiveStreamHandle>,
+    oneshot_workers: &mut Vec<JoinHandle<()>>,
 ) {
     match intent {
         ActIntent::OpenStream { entry_id, .. } => {
@@ -557,7 +606,7 @@ fn spawn_for_intent(
             let receipt_c = receipt.clone();
             let clock_c = runtime.clock.clone();
             let ev_c = ev_tx.clone();
-            let _ = thread::Builder::new()
+            if let Ok(worker) = thread::Builder::new()
                 .name(format!("ntp-{entry_id}"))
                 .spawn(move || {
                     let res =
@@ -587,15 +636,218 @@ fn spawn_for_intent(
                             });
                         }
                     }
-                });
+                })
+            {
+                oneshot_workers.push(worker);
+            }
+        }
+        ActIntent::PagedRead { entry_id, .. } | ActIntent::FetchDocument { entry_id, .. } => {
+            let Some(entry) = plan.entries.iter().find(|e| &e.id == entry_id).cloned() else {
+                return;
+            };
+            let entry_id_owned = entry_id.clone();
+            let receipt_c = receipt.clone();
+            let clock_c = runtime.clock.clone();
+            let ev_c = ev_tx.clone();
+            let trust_c = runtime.trust.clone();
+            let mut projector = (runtime.projector_factory)(&entry);
+            let is_paged = matches!(intent, ActIntent::PagedRead { .. });
+
+            match entry.transport {
+                TransportKind::Http1Tls => {
+                    let (host_header, initial_target) = split_endpoint_host_and_target(&entry);
+                    let io_timeout = Duration::from_millis(entry.silence_timeout_ms);
+                    if let Ok(worker) = thread::Builder::new()
+                        .name(format!("http-{entry_id}"))
+                        .spawn(move || {
+                            let mut current_target = initial_target;
+                            let max_pages: usize = if is_paged { 256 } else { 1 };
+                            let mut final_outcome: Option<OutcomeKind> = None;
+
+                            for _page in 0..max_pages {
+                                let req = wire::http1::Request {
+                                    method: "GET".to_owned(),
+                                    target: current_target.clone(),
+                                    headers: Vec::new(),
+                                    body: Vec::new(),
+                                };
+                                match run_http1_read(
+                                    &entry,
+                                    attempt_id,
+                                    &host_header,
+                                    &req,
+                                    &trust_c,
+                                    Duration::from_secs(10),
+                                    io_timeout,
+                                    64 * 1024 * 1024,
+                                    &receipt_c,
+                                    clock_c.clone(),
+                                ) {
+                                    Ok(ok) => {
+                                        let at = clock_c();
+                                        let _ = ev_c.send(StreamEvent::Handoff {
+                                            entry_id: entry_id_owned.clone(),
+                                            attempt_id,
+                                            stream: ok.stream_id,
+                                            result: ok.handoff,
+                                            at,
+                                        });
+                                        let proj = projector.project_bytes(&ok.response.body);
+                                        if !proj.graph_deltas.is_empty() {
+                                            let source_seq = match &ok.outcome {
+                                                OutcomeKind::SettledByOrigin { ack_seq } => {
+                                                    Some(*ack_seq)
+                                                }
+                                                OutcomeKind::ConnectFailed(_)
+                                                | OutcomeKind::TimedOut { .. }
+                                                | OutcomeKind::StoppedByDesk { .. }
+                                                | OutcomeKind::StillOpen => None,
+                                            };
+                                            let _ = ev_c.send(StreamEvent::GraphDeltas {
+                                                entry_id: entry_id_owned.clone(),
+                                                source_seq,
+                                                deltas: proj.graph_deltas,
+                                                at,
+                                            });
+                                        }
+                                        final_outcome = Some(ok.outcome);
+                                        if is_paged {
+                                            if let Some(next_target) = proj.next_cursor {
+                                                current_target = next_target;
+                                                continue;
+                                            }
+                                        }
+                                        break;
+                                    }
+                                    Err(Http1ReadErr::Tape(shut)) => {
+                                        let _ = ev_c.send(StreamEvent::TapeShut {
+                                            entry_id: entry_id_owned,
+                                            shut,
+                                        });
+                                        return;
+                                    }
+                                    Err(Http1ReadErr::ConnectFailed(reason)) => {
+                                        let at = clock_c();
+                                        let _ = ev_c.send(StreamEvent::Outcome {
+                                            entry_id: entry_id_owned,
+                                            attempt_id,
+                                            outcome: OutcomeKind::ConnectFailed(reason),
+                                            at,
+                                        });
+                                        return;
+                                    }
+                                    Err(Http1ReadErr::Indeterminate { stream_id, reason }) => {
+                                        let at = clock_c();
+                                        let _ = ev_c.send(StreamEvent::Handoff {
+                                            entry_id: entry_id_owned,
+                                            attempt_id,
+                                            stream: stream_id,
+                                            result:
+                                                statements::HandoffResult::IndeterminateTransport {
+                                                    reason,
+                                                },
+                                            at,
+                                        });
+                                        return;
+                                    }
+                                }
+                            }
+                            if let Some(outcome) = final_outcome {
+                                let _ = ev_c.send(StreamEvent::Outcome {
+                                    entry_id: entry_id_owned,
+                                    attempt_id,
+                                    outcome,
+                                    at: clock_c(),
+                                });
+                            }
+                        })
+                    {
+                        oneshot_workers.push(worker);
+                    }
+                }
+                TransportKind::FtpPassive => {
+                    let remote_path = ftp_remote_path(&entry);
+                    let io_timeout = Duration::from_millis(entry.silence_timeout_ms);
+                    if let Ok(worker) = thread::Builder::new()
+                        .name(format!("ftp-{entry_id}"))
+                        .spawn(move || {
+                            match run_ftp_read(
+                                &entry,
+                                &remote_path,
+                                Duration::from_secs(10),
+                                io_timeout,
+                                64 * 1024 * 1024,
+                                &receipt_c,
+                                clock_c.clone(),
+                            ) {
+                                Ok(file) => {
+                                    let at = clock_c();
+                                    let proj = projector.project_bytes(&file.bytes);
+                                    if !proj.graph_deltas.is_empty() {
+                                        let _ = ev_c.send(StreamEvent::GraphDeltas {
+                                            entry_id: entry_id_owned.clone(),
+                                            source_seq: None,
+                                            deltas: proj.graph_deltas,
+                                            at,
+                                        });
+                                    }
+                                    let _ = ev_c.send(StreamEvent::Outcome {
+                                        entry_id: entry_id_owned,
+                                        attempt_id,
+                                        outcome: OutcomeKind::SettledByOrigin { ack_seq: Seq(0) },
+                                        at,
+                                    });
+                                }
+                                Err(wire::ftp::Error::Tape(shut)) => {
+                                    let _ = ev_c.send(StreamEvent::TapeShut {
+                                        entry_id: entry_id_owned,
+                                        shut,
+                                    });
+                                }
+                                Err(wire::ftp::Error::Connect(reason)) => {
+                                    let _ = ev_c.send(StreamEvent::Outcome {
+                                        entry_id: entry_id_owned,
+                                        attempt_id,
+                                        outcome: OutcomeKind::ConnectFailed(reason),
+                                        at: clock_c(),
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = ev_c.send(StreamEvent::Handoff {
+                                        entry_id: entry_id_owned,
+                                        attempt_id,
+                                        stream: None,
+                                        result: statements::HandoffResult::IndeterminateTransport {
+                                            reason: err.to_string(),
+                                        },
+                                        at: clock_c(),
+                                    });
+                                }
+                            }
+                        })
+                    {
+                        oneshot_workers.push(worker);
+                    }
+                }
+                TransportKind::WebSocketTls | TransportKind::TwsTcp | TransportKind::NtpUdp => {}
+            }
         }
         ActIntent::Subscribe { .. }
         | ActIntent::Unsubscribe { .. }
         | ActIntent::RotateDepthSlot { .. }
-        | ActIntent::PagedRead { .. }
-        | ActIntent::FetchDocument { .. }
         | ActIntent::CloseStream { .. }
         | ActIntent::StopDesk { .. } => {}
+    }
+}
+
+fn ftp_remote_path(entry: &PlanEntry) -> String {
+    let stripped = match entry.endpoint.strip_prefix("ftp://") {
+        Some(rest) => rest,
+        None => entry.endpoint.as_str(),
+    };
+    match stripped.find('/') {
+        Some(idx) => stripped[idx..].to_owned(),
+        None => "/".to_owned(),
     }
 }
 
@@ -1067,10 +1319,11 @@ pub fn cli_verify_replay(tape_dir: &Path) -> ExitCode {
     match replay_verify(tape_dir, &policy) {
         Ok(report) => {
             println!(
-                "replay {}: records={} acts_checked={} mismatches={}",
+                "replay {}: records={} acts_checked={} required_triggers_checked={} mismatches={}",
                 tape_dir.display(),
                 report.records_read,
                 report.acts_checked,
+                report.required_triggers_checked,
                 report.mismatches.len()
             );
             for mismatch in &report.mismatches {

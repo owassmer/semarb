@@ -435,7 +435,7 @@ fn dbsp_graph_reconciliation_bidirectional_closure_chosen_leg_set_and_rotator() 
     // --- Bounded-slot permutation without replacement (`worZeroHitDepletion`) ---
     let pop: BTreeSet<String> = (0..7).map(|i| format!("FORECASTX_{i}")).collect();
     let mut rotator = SlotRotator::new("ibkr_l2", 3, &pop);
-    let mut visited = BTreeSet::new();
+    let mut requested = BTreeSet::new();
     for step in 0..7usize {
         let slot = step % 3;
         let turn = rotator
@@ -446,20 +446,40 @@ fn dbsp_graph_reconciliation_bidirectional_closure_chosen_leg_set_and_rotator() 
         } else {
             assert!(turn.cancel_subject.is_some());
         }
-        assert!(visited.insert(turn.request_subject.clone()));
+        assert!(requested.insert(turn.request_subject.clone()));
         assert_eq!(turn.statement.population_size, 7);
         assert_eq!(
             turn.statement.step_in_epoch,
             u64::try_from(step).expect("fits")
         );
+        // Requesting alone MUST NOT establish observation or complete the epoch!
+        assert!(!rotator.epoch_complete());
+    }
+    assert!(rotator.all_requested_in_epoch());
+    assert!(!rotator.epoch_complete());
+    assert_eq!(requested, pop);
+    assert_eq!(rotator.completed_epochs(), 0);
+
+    // Record source-evidenced observations for all 7 distinct members.
+    for (idx, subject) in requested.iter().enumerate() {
+        let obs_stmt = rotator
+            .record_observation(
+                idx % 3,
+                subject,
+                Seq(100 + u64::try_from(idx).expect("fits")),
+                "l2_book_received",
+            )
+            .expect("record observation");
+        assert!(obs_stmt.observation_status.starts_with("observed_at_seq_"));
     }
     assert!(rotator.epoch_complete());
-    assert_eq!(visited, pop);
+    assert_eq!(rotator.completed_epochs(), 1);
     assert_eq!(rotator.epoch(), 0);
     // 8th step cleanly rolls to epoch 1 without replacement.
     let turn8 = rotator.rotate_slot(1, "dwelling").expect("epoch 1 step");
     assert_eq!(rotator.epoch(), 1);
     assert_eq!(turn8.statement.step_in_epoch, 0);
+    assert!(!rotator.epoch_complete());
 }
 
 // =================================================================================================
@@ -1334,6 +1354,483 @@ fn host_disk_statvfs_live_volume_check() {
     };
     let stop_reading = check_disk_guard(&dir, &stop_guard).expect("stop disk guard");
     assert_eq!(stop_reading.decision, HostDiskDecision::StopNearFloor);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// =================================================================================================
+// 9. Sierra control 1: omitted required StopDesk & omitted Startup caught by `replay_verify`
+// =================================================================================================
+
+#[test]
+fn sierra_control_replay_catches_omitted_stop_and_omitted_startup() {
+    // Control A: exact closed 4-record tape (`Began`, `Plan`, `Host(StopNearFloor)`, `Stopped`)
+    // omitting the required `StopDesk` act -> MUST fail with `MissingRequiredAct(DiskCheck)`.
+    let dir_stop = fresh_temp_dir("sierra-omitted-stop");
+    let plan = sample_plan(2_000);
+    let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+    let clock = fixed_clock(100_000);
+    let (tape, _) = receipt::open(
+        &dir_stop,
+        &plan.tape.to_receipt_settings(0),
+        this_run::run().expect("run"),
+        clock.clone(),
+    )
+    .expect("open tape");
+    let receipt = tape.receipt();
+    let mut sup = Supervisor::new(plan.clone(), plan_digest).expect("sup");
+    sup.state_plan(&receipt, plan_bytes.clone(), clock())
+        .expect("plan");
+    sup.state_host_reading(
+        &receipt,
+        HostReadingStatement {
+            volume_path: dir_stop.display().to_string(),
+            free_bytes: 512,
+            floor_bytes: 1_024,
+            margin_bytes: 1_024,
+            decision: HostDiskDecision::StopNearFloor,
+        },
+        clock(),
+    )
+    .expect("host stop reading");
+    tape.close().expect("close tape");
+
+    let report_stop = replay_verify(&dir_stop, &PlanPolicy::new(plan.clone())).expect("replay");
+    assert_eq!(report_stop.records_read, 4);
+    assert_eq!(report_stop.acts_checked, 0);
+    assert!(report_stop.required_triggers_checked >= 1);
+    assert_eq!(report_stop.mismatches.len(), 1);
+    assert!(matches!(
+        &report_stop.mismatches[0],
+        ReplayMismatch::MissingRequiredAct {
+            trigger: Trigger::DiskCheck,
+            expected_intent: ActIntent::StopDesk { .. },
+            ..
+        }
+    ));
+
+    // Control B: closed 4-record tape with `Host(Continue)` and ZERO `Startup` acts -> MUST fail
+    // with `MissingRequiredAct(Startup)`.
+    let dir_start = fresh_temp_dir("sierra-omitted-startup");
+    let (tape2, _) = receipt::open(
+        &dir_start,
+        &plan.tape.to_receipt_settings(0),
+        this_run::run().expect("run"),
+        clock.clone(),
+    )
+    .expect("open tape2");
+    let receipt2 = tape2.receipt();
+    let mut sup2 = Supervisor::new(plan.clone(), plan_digest).expect("sup2");
+    sup2.state_plan(&receipt2, plan_bytes, clock())
+        .expect("plan2");
+    sup2.state_host_reading(
+        &receipt2,
+        HostReadingStatement {
+            volume_path: dir_start.display().to_string(),
+            free_bytes: 10_000_000_000,
+            floor_bytes: 1_024,
+            margin_bytes: 1_024,
+            decision: HostDiskDecision::Continue,
+        },
+        clock(),
+    )
+    .expect("host continue");
+    tape2.close().expect("close tape2");
+
+    let report_start = replay_verify(&dir_start, &PlanPolicy::new(plan)).expect("replay2");
+    assert_eq!(report_start.mismatches.len(), 1);
+    assert!(matches!(
+        &report_start.mismatches[0],
+        ReplayMismatch::MissingRequiredAct {
+            trigger: Trigger::Startup,
+            expected_intent: ActIntent::OpenStream { .. },
+            ..
+        }
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir_stop);
+    let _ = std::fs::remove_dir_all(&dir_start);
+}
+
+// =================================================================================================
+// 10. Sierra control 2: atomic graph batch on overflow, evidenced graph deltas & 1-subject rotator
+// =================================================================================================
+
+#[test]
+fn sierra_control_atomic_graph_batch_and_rotator_observation_separation() {
+    // --- Atomic 2-delta batch overflow leaves ZERO partial mutations ---
+    let mut graph = VersionedGraph::new();
+    graph
+        .apply_batch(Seq(1), &[GraphDelta::insert_node("B")])
+        .expect("seed B");
+    assert_eq!(graph.version(), 1);
+    assert_eq!(graph.applied_cut(), Seq(1));
+
+    let overflowing_batch = vec![
+        GraphDelta::insert_node("A"),
+        GraphDelta::Node {
+            id: "B".to_owned(),
+            weight: i64::MAX,
+        },
+    ];
+    assert!(graph.apply_batch(Seq(2), &overflowing_batch).is_err());
+    assert!(
+        !graph.has_node("A"),
+        "node A from failed batch must NOT survive"
+    );
+    assert!(graph.has_node("B"));
+    assert_eq!(graph.version(), 1);
+    assert_eq!(graph.applied_cut(), Seq(1));
+
+    // --- Evidenced graph deltas written to `capture/graph_delta` and replayed on recovery ---
+    let dir = fresh_temp_dir("sierra-graph-tape");
+    let plan = sample_plan(2_000);
+    let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+    let clock = fixed_clock(200_000);
+    let (tape, _) = receipt::open(
+        &dir,
+        &plan.tape.to_receipt_settings(0),
+        this_run::run().expect("run"),
+        clock.clone(),
+    )
+    .expect("open");
+    let receipt = tape.receipt();
+    let mut sup = Supervisor::new(plan, plan_digest).expect("sup");
+    sup.state_plan(&receipt, plan_bytes, clock()).expect("plan");
+    sup.state_graph_deltas(
+        &receipt,
+        "catalog",
+        Some(Seq(1)),
+        &[
+            GraphDelta::insert_node("M1"),
+            GraphDelta::insert_node("E1"),
+            GraphDelta::insert_pull_edge("M1", "in_event", "E1"),
+        ],
+        clock(),
+    )
+    .expect("state graph deltas");
+    // Overflowing batch rejected BEFORE touching tape or memory!
+    assert!(sup
+        .state_graph_deltas(
+            &receipt,
+            "catalog",
+            None,
+            &[
+                GraphDelta::insert_node("GHOST"),
+                GraphDelta::Node {
+                    id: "M1".to_owned(),
+                    weight: i64::MAX,
+                },
+            ],
+            clock(),
+        )
+        .is_err());
+    assert!(!sup.graph().has_node("GHOST"));
+    tape.close().expect("close");
+
+    let recovered = Supervisor::recover_from_tape(&dir).expect("recover");
+    assert!(recovered.graph().has_node("M1"));
+    assert!(recovered.graph().has_node("E1"));
+    assert!(!recovered.graph().has_node("GHOST"));
+    let roots: BTreeSet<String> = ["M1".to_owned()].into_iter().collect();
+    assert!(recovered.graph().closure_of(&roots).reached.contains("E1"));
+
+    // --- 1-subject SlotRotator: request != observation ---
+    let pop1: BTreeSet<String> = ["ONLY_ONE".to_owned()].into_iter().collect();
+    let mut rot = SlotRotator::new("ibkr_l2", 1, &pop1);
+    let turn = rot.rotate_slot(0, "sent_req_mkt_depth").expect("request 1");
+    assert_eq!(turn.request_subject, "ONLY_ONE");
+    assert!(rot.all_requested_in_epoch());
+    assert!(
+        !rot.epoch_complete(),
+        "requesting a turn with zero delivered observations must NOT complete the epoch"
+    );
+    assert!(rot.observed_in_epoch().is_empty());
+    assert_eq!(rot.completed_epochs(), 0);
+
+    let obs = rot
+        .record_observation(0, "ONLY_ONE", Seq(42), "depth_snapshot_delivered")
+        .expect("record obs");
+    assert_eq!(obs.subject, "ONLY_ONE");
+    assert!(rot.epoch_complete());
+    assert_eq!(rot.completed_epochs(), 1);
+    assert_eq!(rot.observed_in_epoch().get("ONLY_ONE"), Some(&Seq(42)));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// =================================================================================================
+// 11. Sierra control 3: indeterminate transport failure keeps unresolved external effect open
+// =================================================================================================
+
+#[test]
+fn sierra_control_indeterminate_transport_preserves_unresolved_effect() {
+    let dir = fresh_temp_dir("sierra-indeterminate");
+    let plan = sample_plan(2_000);
+    let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+    let clock = fixed_clock(300_000);
+    let (tape, _) = receipt::open(
+        &dir,
+        &plan.tape.to_receipt_settings(0),
+        this_run::run().expect("run"),
+        clock.clone(),
+    )
+    .expect("open");
+    let receipt = tape.receipt();
+    let mut sup = Supervisor::new(plan, plan_digest).expect("sup");
+    sup.state_plan(&receipt, plan_bytes, clock()).expect("plan");
+
+    let auth = IssuedAuthority {
+        route: "wss://localhost/ws".to_owned(),
+        account: "DUR416015".to_owned(),
+        operation: "subscribe".to_owned(),
+        max_cash_effect_micros: 0,
+        allowance_key: "test_ws".to_owned(),
+        allowance_cost: 1,
+        read_only_enforced: true,
+    };
+    let intent = ActIntent::Subscribe {
+        entry_id: "stream_a".to_owned(),
+        subjects: vec!["M1".to_owned()],
+    };
+
+    // Attempt 1: transport write/flush fails after bytes may have left (`IndeterminateTransport`).
+    let a1 = match sup
+        .issue_act(
+            &receipt,
+            Some("stream_a"),
+            Trigger::Startup,
+            clock(),
+            auth.clone(),
+            Vec::new(),
+            intent.clone(),
+        )
+        .expect("issue a1")
+    {
+        IssueOutcome::Issued { attempt_id, .. } => attempt_id,
+        IssueOutcome::RefusedLocalCapability { reason, .. } => panic!("refused: {reason}"),
+    };
+    sup.record_handoff(
+        &receipt,
+        a1,
+        Some(StreamId(Seq(10))),
+        HandoffResult::IndeterminateTransport {
+            reason: "tls flush broken pipe after bytes may have left".to_owned(),
+        },
+        clock(),
+    )
+    .expect("indeterminate handoff");
+    assert_eq!(sup.unresolved_attempts().len(), 1);
+    assert!(
+        sup.attempts()
+            .get(&a1)
+            .expect("a1")
+            .unresolved_external_effect
+    );
+
+    // Even a local timeout MUST NOT clear the unresolved external effect!
+    sup.record_outcome(
+        &receipt,
+        a1,
+        OutcomeKind::TimedOut { after_ms: 5_000 },
+        clock(),
+    )
+    .expect("timeout a1");
+    assert!(
+        sup.attempts()
+            .get(&a1)
+            .expect("a1")
+            .unresolved_external_effect
+    );
+
+    // Attempt 2: strict pre-wire encoder refusal (`FailedBeforeWire`) DOES clear external effect.
+    let a2 = match sup
+        .issue_act(
+            &receipt,
+            Some("stream_a"),
+            Trigger::Startup,
+            clock(),
+            auth,
+            Vec::new(),
+            intent,
+        )
+        .expect("issue a2")
+    {
+        IssueOutcome::Issued { attempt_id, .. } => attempt_id,
+        IssueOutcome::RefusedLocalCapability { reason, .. } => panic!("refused: {reason}"),
+    };
+    sup.record_handoff(
+        &receipt,
+        a2,
+        Some(StreamId(Seq(10))),
+        HandoffResult::FailedBeforeWire {
+            reason: "codec refused invalid subscription".to_owned(),
+        },
+        clock(),
+    )
+    .expect("before-wire handoff");
+    assert!(
+        !sup.attempts()
+            .get(&a2)
+            .expect("a2")
+            .unresolved_external_effect
+    );
+
+    tape.close().expect("close");
+
+    // Crash recovery preserves `a1` unresolved and `a2` resolved!
+    let recovered = Supervisor::recover_from_tape(&dir).expect("recover");
+    assert!(
+        recovered
+            .attempts()
+            .get(&a1)
+            .expect("rec a1")
+            .unresolved_external_effect
+    );
+    assert!(
+        !recovered
+            .attempts()
+            .get(&a2)
+            .expect("rec a2")
+            .unresolved_external_effect
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// =================================================================================================
+// 12. Sierra control 4: end-to-end TLS HTTP/1.1 `PagedRead` cursor chain + evidenced graph deltas
+// =================================================================================================
+
+struct PagedCatalogProjector;
+
+impl FrameProjector for PagedCatalogProjector {
+    fn project_bytes(&mut self, bytes: &[u8]) -> FrameProjection {
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+            return FrameProjection::unsequenced_whole();
+        };
+        let mut deltas = Vec::new();
+        if let Some(node) = val.get("node").and_then(|v| v.as_str()) {
+            deltas.push(GraphDelta::insert_node(node));
+        }
+        let next_cursor = val
+            .get("next")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned);
+        FrameProjection {
+            subscription_id: None,
+            seq: SeqField::Unsequenced,
+            subject_key: None,
+            used_field_dependencies: Vec::new(),
+            next_cursor,
+            graph_deltas: deltas,
+        }
+    }
+
+    fn encode_intent(&mut self, _intent: &ActIntent) -> Result<Option<OutboundPayload>, String> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn end_to_end_http1_paged_read_and_graph_delta_replay() {
+    let dir = fresh_temp_dir("e2e-http1-paged");
+    let (server_cfg, trust) = generate_self_signed_tls();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind http loopback");
+    let addr = listener.local_addr().expect("addr");
+
+    let pages_served = Arc::new(AtomicU64::new(0));
+    let pages_served_s = pages_served.clone();
+
+    let server_handle = thread::spawn(move || {
+        // Serve 2 sequential TLS HTTP/1.1 connections (`/page1`, then `/page2`).
+        for _ in 0..2 {
+            let (tcp, _) = listener.accept().expect("accept http");
+            let conn = ServerConnection::new(server_cfg.clone()).expect("tls");
+            let mut tls = rustls::StreamOwned::new(conn, tcp);
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 2048];
+            while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tls.read(&mut tmp).expect("read http req");
+                assert!(n > 0);
+                req_buf.extend_from_slice(&tmp[..n]);
+            }
+            let req_str = String::from_utf8(req_buf).expect("utf8 req");
+            let first_line = req_str.lines().next().expect("request line");
+            let body = if first_line.contains("/page1") {
+                r#"{"node":"MKT_PAGE_1","next":"/page2"}"#
+            } else {
+                r#"{"node":"MKT_PAGE_2","next":null}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            tls.write_all(resp.as_bytes()).expect("write resp");
+            tls.flush().expect("flush resp");
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+            pages_served_s.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let mut plan = sample_plan(2_000);
+    plan.entries = vec![PlanEntry {
+        id: "catalog_paged".to_owned(),
+        origin: "loopback".to_owned(),
+        channel: "loopback/rest:markets".to_owned(),
+        form: StreamForm::PagedRead,
+        transport: TransportKind::Http1Tls,
+        endpoint: format!("https://localhost:{}/page1", addr.port()),
+        connect_addr: addr.to_string(),
+        server_name: "localhost".to_owned(),
+        allowance_key: "test_ws".to_owned(),
+        authority: EntryAuthority::ReadOnly {
+            account: "public".to_owned(),
+        },
+        root_rule: RootRule::Whole,
+        silence_timeout_ms: 5_000,
+        refresh_every_secs: None,
+        max_subjects_per_connection: None,
+    }];
+    let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+
+    let runtime = RecordRuntime {
+        trust,
+        clock: Arc::new(this_run::now),
+        max_duration: Some(Duration::from_millis(500)),
+        disk_probe: Box::new(|path, guard| {
+            Ok(HostReadingStatement {
+                volume_path: path.display().to_string(),
+                free_bytes: 10_000_000_000,
+                floor_bytes: guard.free_floor_bytes,
+                margin_bytes: guard.margin_bytes,
+                decision: HostDiskDecision::Continue,
+            })
+        }),
+        projector_factory: Box::new(|_| Box::new(PagedCatalogProjector)),
+    };
+
+    let summary =
+        run_record_session(plan.clone(), plan_bytes, plan_digest, &dir, runtime).expect("run");
+    server_handle.join().expect("server joined");
+
+    assert_eq!(pages_served.load(Ordering::SeqCst), 2);
+    assert!(!summary.tape_shut_seen);
+
+    // Recovered graph from tape holds BOTH paged nodes via `capture/graph_delta`!
+    let recovered = Supervisor::recover_from_tape(&dir).expect("recover paged tape");
+    assert!(recovered.graph().has_node("MKT_PAGE_1"));
+    assert!(recovered.graph().has_node("MKT_PAGE_2"));
+    assert!(recovered.unresolved_attempts().is_empty());
+
+    // Full replay of the paged session passes with ZERO mismatches!
+    let replay = replay_verify(&dir, &PlanPolicy::new(plan)).expect("replay paged");
+    assert!(
+        replay.mismatches.is_empty(),
+        "paged replay mismatches: {:?}",
+        replay.mismatches
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
