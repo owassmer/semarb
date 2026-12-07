@@ -1,4 +1,5 @@
 import SemArb
+import Exact.Funs
 import S1.WorkspaceDynamics
 import S1.CumulativeWorkspace
 import PortChecks.SetRepresentation

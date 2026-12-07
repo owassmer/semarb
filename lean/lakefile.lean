@@ -10,6 +10,12 @@ package «semarb»
 require mathlib from git
   "https://github.com/leanprover-community/mathlib4.git" @ "v4.36.0"
 
+require aeneas from "/Users/owenwassmer/.local/share/aeneas/nightly-2026.12.06-7d2dc39/backends/lean"
+
+@[default_target]
+lean_lib «Exact» where
+  roots := #[`Exact.Types, `Exact.Funs]
+
 @[default_target]
 lean_lib «SemArb» where
   roots := #[`SemArb]
