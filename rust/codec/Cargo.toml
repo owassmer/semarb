@@ -1,0 +1,21 @@
+# Origin-named session grammars: typed read-only request forms and wire projections.
+#
+# Depends on nothing of ours (`tape`, `wire`, `exact`). Decodes wire bytes into closed grammar
+# enumerations and typed request bytes, with zero defaults, zero wildcard arms, and zero reading
+# of what a message establishes (meaning belongs strictly to `exact`'s single `Establishes`
+# evaluator).
+[package]
+name = "codec"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json = "1"
+
+[dev-dependencies]
+base64 = { version = "0.23", default-features = false, features = ["std"] }
+tape = { path = "../tape" }
+
+[lints]
+workspace = true
