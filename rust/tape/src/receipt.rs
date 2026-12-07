@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 
 use crate::directory::{self, Appender};
 use crate::record::{
-    Carried, Cut, Frame, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What, Why,
+    Carried, Cut, Frame, Identity, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What, Why,
 };
 
 /// The channel of a hold. Its bytes are four little-endian 64-bit numbers: the wall and
@@ -295,6 +295,31 @@ impl Receipt {
         self.shared.hand(self.run, at, stated)
     }
 
+    /// Begin an imported writer (`Identity::Imported`) through this tape's single ordered
+    /// hand-over lock, so imported writers feed the exact same writer thread and live consumer
+    /// feeds as native receipt writers.
+    pub fn begin_imported(
+        &self,
+        process: u64,
+        monotonic_clock: &str,
+        format: &str,
+        at: Stamp,
+    ) -> Result<ImportedRun, Shut> {
+        let began = What::Began(Run {
+            process,
+            monotonic_clock: monotonic_clock.to_owned(),
+            identity: Identity::Imported {
+                format: format.to_owned(),
+            },
+        });
+        let seq = self.shared.hand(self.run, at, began)?;
+        Ok(ImportedRun {
+            receipt: self.clone(),
+            run: RunId(seq),
+            stopped: false,
+        })
+    }
+
     /// Return once every record handed over before this call is with the drive. The number of
     /// records that then are.
     pub fn sync(&self) -> Result<Seq, Shut> {
@@ -383,6 +408,73 @@ impl Drop for Stream {
                 // A tape that takes nothing more does not take this. The stream's end is then
                 // its writer's stop, which that writer or the next one states.
                 Err(Shut::Closed | Shut::Failed(_) | Shut::Panicked) => {}
+            }
+        }
+    }
+}
+
+/// An open imported writer (`Identity::Imported`) handing records over through [`Receipt`]'s
+/// single ordered lock. Ending it stops the imported writer and every stream it still holds.
+pub struct ImportedRun {
+    receipt: Receipt,
+    run: RunId,
+    stopped: bool,
+}
+
+impl ImportedRun {
+    /// The imported writer's name on the tape.
+    pub fn run(&self) -> RunId {
+        self.run
+    }
+
+    /// Open a stream whose transport carriage is not stated by the imported format.
+    pub fn open_unstated(&self, origin: &str, channel: &str, at: Stamp) -> Result<Stream, Shut> {
+        let opened = What::Opened(Opened {
+            run: self.run,
+            origin: origin.to_owned(),
+            channel: channel.to_owned(),
+            carried: Carried::Unstated,
+        });
+        let seq = self.receipt.shared.hand(self.receipt.run, at, opened)?;
+        Ok(Stream {
+            receipt: self.receipt.clone(),
+            name: StreamId(seq),
+            ended: false,
+        })
+    }
+
+    /// Hand over a statement emitted by the imported writer on one of its channels.
+    pub fn state(&self, channel: &str, bytes: Vec<u8>, at: Stamp) -> Result<Seq, Shut> {
+        let stated = What::Stated {
+            run: self.run,
+            channel: channel.to_owned(),
+            bytes,
+        };
+        self.receipt.shared.hand(self.receipt.run, at, stated)
+    }
+
+    /// Mark the imported writer stopped (ended by the native receipt writer), closing any streams
+    /// it still held.
+    pub fn stop(mut self, at: Stamp) -> Result<Seq, Shut> {
+        self.stopped = true;
+        let stopped = What::Stopped {
+            run: self.run,
+            by: self.receipt.run,
+        };
+        self.receipt.shared.hand(self.receipt.run, at, stopped)
+    }
+}
+
+impl Drop for ImportedRun {
+    fn drop(&mut self) {
+        if !self.stopped {
+            let stopped = What::Stopped {
+                run: self.run,
+                by: self.receipt.run,
+            };
+            let at = (self.receipt.shared.clock)();
+            match self.receipt.shared.hand(self.receipt.run, at, stopped) {
+                Ok(_) | Err(Shut::Closed | Shut::Failed(_) | Shut::Panicked) => {}
             }
         }
     }

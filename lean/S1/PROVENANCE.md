@@ -43,6 +43,6 @@ is now a structure. Each such change has a kernel-checked line in
 `PortChecks/SetRepresentation.lean` that the new statement is the old proposition (here by
 `Iff.rfl`); those lines are the recorded exceptions to comparing these statements with s1-lab's.
 
-The diff of every file against s1-lab's copy is produced by `carried_diff.py SOURCE_DIR CARRIED_DIR`
-(on the branch `port/lean-4.36`, `.agents/tools/carried_diff.py`); the files not named above are
-byte-identical to s1-lab's.
+The diff of every file against s1-lab's copy at commit `b87dcc0ee30f4e1df97c2e97c1e791b0526437ac`
+is self-contained on pinned Git objects (`diff -u <s1-lab@b87dcc0>/formal/lean/S1/<file>
+lean/S1/<file>`); the files not named above are byte-identical to s1-lab's.

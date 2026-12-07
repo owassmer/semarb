@@ -12,6 +12,7 @@
 //! - `jsonl`: segments of JSON lines, the format `semarb/live/record_tape.py` writes.
 //! - `import`: what a recorder wrote as JSON lines, onto the tape as what those lines state.
 
+pub mod blob;
 mod compressed;
 pub mod directory;
 pub mod encoding;
