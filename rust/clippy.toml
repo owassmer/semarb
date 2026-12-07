@@ -1,0 +1,11 @@
+# What no crate of the workspace may call. `exact` has its own, longer file.
+
+disallowed-methods = [
+    { path = "core::option::Option::unwrap_or", reason = "a default is a gap carried as a value" },
+    { path = "core::option::Option::unwrap_or_else", reason = "a default is a gap carried as a value" },
+    { path = "core::option::Option::unwrap_or_default", reason = "a default is a gap carried as a value" },
+    { path = "core::result::Result::unwrap_or", reason = "a default is a gap carried as a value" },
+    { path = "core::result::Result::unwrap_or_else", reason = "a default is a gap carried as a value" },
+    { path = "core::result::Result::unwrap_or_default", reason = "a default is a gap carried as a value" },
+    { path = "core::result::Result::ok", reason = "it drops the refusal and the part to fetch" },
+]

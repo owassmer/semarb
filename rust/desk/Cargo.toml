@@ -1,0 +1,12 @@
+# The binary: the decision loop, the dispatch boundary, replay, and the desk's tools.
+[package]
+name = "desk"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+tape = { path = "../tape" }
+
+[lints]
+workspace = true

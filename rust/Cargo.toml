@@ -1,7 +1,7 @@
 # Everything that runs: one workspace, one binary, one configuration.
 [workspace]
 resolver = "2"
-members = ["exact"]
+members = ["exact", "tape", "desk"]
 
 [workspace.package]
 version = "0.0.0"
@@ -19,3 +19,14 @@ codegen-units = 1
 
 [profile.dev]
 overflow-checks = true
+
+# For every crate but `exact`, which states its own, stricter table. What these crates may not
+# call is in `clippy.toml` beside this file.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+wildcard_enum_match_arm = "deny"
+match_wildcard_for_single_variants = "deny"
+as_conversions = "deny"
+disallowed_methods = "deny"
