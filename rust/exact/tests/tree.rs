@@ -1,57 +1,46 @@
-//! Claims about the tree of a frame: what reading a path gives, and what a builder refuses.
+//! Claims about the tree of a frame: what reading a path gives.
 
-use exact::name::Text;
-use exact::tree::{Builder, Built, Kind, Misuse, Reading, Segment, Tree};
+use exact::text::Text;
+use exact::tree::{Member, Node, Reading, Segment};
 
-/// A frame as a test writes it down.
-enum J {
-    Text(&'static str),
-    Number(&'static str),
-    Flag(bool),
-    Null,
-    Refused(&'static str),
-    Object(Vec<(&'static str, J)>),
-    Array(Vec<J>),
+fn held(text: &str) -> Text {
+    Text::from_bytes(text.as_bytes())
 }
 
-fn grow(builder: &mut Builder, value: &J) {
-    match value {
-        J::Text(text) => builder.text(text.as_bytes()),
-        J::Number(digits) => builder.number(digits.as_bytes()),
-        J::Flag(value) => builder.flag(*value),
-        J::Null => builder.null(),
-        J::Refused(reason) => builder.refused(reason.as_bytes()),
-        J::Object(members) => {
-            builder.open_object();
-            for (key, member) in members {
-                builder.key(key.as_bytes());
-                grow(builder, member);
-            }
-            builder.close();
-        }
-        J::Array(items) => {
-            builder.open_array();
-            for item in items {
-                grow(builder, item);
-            }
-            builder.close();
-        }
+fn text(value: &str) -> Node {
+    Node::Text { bytes: held(value) }
+}
+
+fn number(digits: &str) -> Node {
+    Node::Number {
+        bytes: held(digits),
     }
 }
 
-fn tree(value: &J) -> Tree {
-    let mut builder = Builder::empty();
-    grow(&mut builder, value);
-    match builder.finish() {
-        Built::Tree { tree } => tree,
-        Built::Misbuilt { .. } => panic!("the test's frame did not build"),
+fn refused(reason: &str) -> Node {
+    Node::Refused {
+        reason: held(reason),
     }
+}
+
+fn object(members: Vec<(&str, Node)>) -> Node {
+    Node::Object {
+        members: members
+            .into_iter()
+            .map(|(key, value)| Member {
+                key: held(key),
+                value,
+            })
+            .collect(),
+    }
+}
+
+fn array(items: Vec<Node>) -> Node {
+    Node::Array { items }
 }
 
 fn k(name: &str) -> Segment {
-    Segment::Key {
-        name: Text::from_bytes(name.as_bytes()),
-    }
+    Segment::Key { name: held(name) }
 }
 
 fn p(position: usize) -> Segment {
@@ -59,31 +48,46 @@ fn p(position: usize) -> Segment {
 }
 
 /// The bytes at a path, where it gives a text or number token.
-fn bytes_at<'a>(tree: &'a Tree, path: &[Segment]) -> &'a [u8] {
-    match tree.read(tree.root(), path) {
-        Reading::Node { index } => tree.bytes(index).expect("the node is a text or a number"),
+fn bytes_at<'a>(tree: &'a Node, path: &[Segment]) -> &'a [u8] {
+    match tree.read(path) {
+        Reading::Node {
+            node: Node::Text { bytes } | Node::Number { bytes },
+        } => bytes.bytes(),
+        Reading::Node { .. } => panic!("the node is not a text or a number"),
         Reading::Absent | Reading::Refused | Reading::Misplaced => panic!("the path gave no node"),
     }
 }
 
+fn is_absent(reading: Reading<'_>) -> bool {
+    matches!(reading, Reading::Absent)
+}
+
+fn is_refused(reading: Reading<'_>) -> bool {
+    matches!(reading, Reading::Refused)
+}
+
+fn is_misplaced(reading: Reading<'_>) -> bool {
+    matches!(reading, Reading::Misplaced)
+}
+
 /// A book snapshot as Kalshi sends one, with no levels on the other side.
-fn snapshot() -> J {
-    J::Object(vec![
-        ("type", J::Text("orderbook_snapshot")),
-        ("sid", J::Number("7")),
-        ("seq", J::Number("1")),
+fn snapshot() -> Node {
+    object(vec![
+        ("type", text("orderbook_snapshot")),
+        ("sid", number("7")),
+        ("seq", number("1")),
         (
             "msg",
-            J::Object(vec![
-                ("market_ticker", J::Text("KXBTC15M-26DEC071215-15")),
+            object(vec![
+                ("market_ticker", text("KXBTC15M-26DEC071215-15")),
                 (
                     "yes_dollars_fp",
-                    J::Array(vec![
-                        J::Array(vec![J::Text("0.5300"), J::Text("12.00")]),
-                        J::Array(vec![J::Text("0.5200"), J::Text("3.50")]),
+                    array(vec![
+                        array(vec![text("0.5300"), text("12.00")]),
+                        array(vec![text("0.5200"), text("3.50")]),
                     ]),
                 ),
-                ("clock", J::Number("123")),
+                ("clock", number("123")),
             ]),
         ),
     ])
@@ -91,245 +95,198 @@ fn snapshot() -> J {
 
 #[test]
 fn a_path_gives_the_node_it_names() {
-    let tree = tree(&snapshot());
+    let tree = snapshot();
     assert_eq!(bytes_at(&tree, &[k("type")]), b"orderbook_snapshot");
-    assert_eq!(bytes_at(&tree, &[k("msg"), k("yes_dollars_fp"), p(0), p(0)]), b"0.5300");
-    assert_eq!(bytes_at(&tree, &[k("msg"), k("yes_dollars_fp"), p(1), p(1)]), b"3.50");
-    assert!(tree.read(tree.root(), &[]) == Reading::Node { index: tree.root() });
+    assert_eq!(
+        bytes_at(&tree, &[k("msg"), k("yes_dollars_fp"), p(0), p(0)]),
+        b"0.5300"
+    );
+    assert_eq!(
+        bytes_at(&tree, &[k("msg"), k("yes_dollars_fp"), p(1), p(1)]),
+        b"3.50"
+    );
+    let Reading::Node { node } = tree.read(&[]) else {
+        panic!("the empty path gives the node itself");
+    };
+    assert!(core::ptr::eq(node, &tree));
 }
 
-/// What was written is what is kept: `12.00` is not `12`, and a key's number is its digits.
+/// What was written is what is kept: `12.00` is not `12`, and a number token is not a text one.
 #[test]
 fn a_number_is_kept_as_written() {
-    let tree = tree(&snapshot());
-    assert_eq!(bytes_at(&tree, &[k("msg"), k("yes_dollars_fp"), p(0), p(1)]), b"12.00");
-    assert_eq!(bytes_at(&tree, &[k("sid")]), b"7");
-    let Reading::Node { index } = tree.read(tree.root(), &[k("sid")]) else {
-        panic!("sid is there");
-    };
-    assert!(tree.kind(index) == Some(Kind::Number));
-    let Reading::Node { index } = tree.read(tree.root(), &[k("type")]) else {
-        panic!("type is there");
-    };
-    assert!(tree.kind(index) == Some(Kind::Text));
+    let tree = snapshot();
+    assert_eq!(
+        bytes_at(&tree, &[k("msg"), k("yes_dollars_fp"), p(0), p(1)]),
+        b"12.00"
+    );
+    assert!(
+        matches!(tree.read(&[k("sid")]), Reading::Node { node: Node::Number { bytes } } if bytes.is(b"7"))
+    );
+    assert!(matches!(
+        tree.read(&[k("type")]),
+        Reading::Node {
+            node: Node::Text { .. }
+        }
+    ));
 }
 
 #[test]
 fn what_is_not_there_is_absent() {
-    let tree = tree(&snapshot());
-    assert!(tree.read(tree.root(), &[k("msg"), k("no_dollars_fp")]) == Reading::Absent);
-    assert!(tree.read(tree.root(), &[k("msg"), k("yes_dollars_fp"), p(2)]) == Reading::Absent);
-    assert!(tree.read(tree.root(), &[k("msg"), k("no_dollars_fp"), p(0)]) == Reading::Absent);
-    assert!(tree.read(tree.root(), &[k("")]) == Reading::Absent);
-    assert!(tree.read(999, &[]) == Reading::Absent);
+    let tree = snapshot();
+    assert!(is_absent(tree.read(&[k("msg"), k("no_dollars_fp")])));
+    assert!(is_absent(tree.read(&[k("msg"), k("yes_dollars_fp"), p(2)])));
+    assert!(is_absent(tree.read(&[k("msg"), k("no_dollars_fp"), p(0)])));
+    assert!(is_absent(tree.read(&[k("")])));
 }
 
 /// A key is not a prefix of a key, nor a key in another case.
 #[test]
 fn a_key_is_its_bytes_whole() {
-    let tree = tree(&snapshot());
-    assert!(tree.read(tree.root(), &[k("typ")]) == Reading::Absent);
-    assert!(tree.read(tree.root(), &[k("types")]) == Reading::Absent);
-    assert!(tree.read(tree.root(), &[k("Type")]) == Reading::Absent);
+    let tree = snapshot();
+    assert!(is_absent(tree.read(&[k("typ")])));
+    assert!(is_absent(tree.read(&[k("types")])));
+    assert!(is_absent(tree.read(&[k("Type")])));
 }
 
 #[test]
 fn a_segment_of_the_wrong_kind_is_misplaced() {
-    let tree = tree(&snapshot());
-    assert!(tree.read(tree.root(), &[k("msg"), k("market_ticker"), k("x")]) == Reading::Misplaced);
-    assert!(tree.read(tree.root(), &[k("sid"), p(0)]) == Reading::Misplaced);
-    assert!(tree.read(tree.root(), &[k("msg"), p(0)]) == Reading::Misplaced);
-    assert!(tree.read(tree.root(), &[k("msg"), k("yes_dollars_fp"), k("a")]) == Reading::Misplaced);
-    assert!(tree.read(tree.root(), &[p(0)]) == Reading::Misplaced);
+    let tree = snapshot();
+    assert!(is_misplaced(tree.read(&[
+        k("msg"),
+        k("market_ticker"),
+        k("x")
+    ])));
+    assert!(is_misplaced(tree.read(&[k("sid"), p(0)])));
+    assert!(is_misplaced(tree.read(&[k("msg"), p(0)])));
+    assert!(is_misplaced(tree.read(&[
+        k("msg"),
+        k("yes_dollars_fp"),
+        k("a")
+    ])));
+    assert!(is_misplaced(tree.read(&[p(0)])));
 }
 
 #[test]
 fn a_refused_part_is_refused_and_the_rest_stands() {
-    let tree = tree(&J::Object(vec![
-        ("a", J::Refused("not UTF-8")),
-        ("b", J::Object(vec![("c", J::Number("1"))])),
-    ]));
-    assert!(tree.read(tree.root(), &[k("a")]) == Reading::Refused);
-    assert!(tree.read(tree.root(), &[k("a"), k("x")]) == Reading::Refused);
-    assert!(tree.read(tree.root(), &[k("a"), p(0)]) == Reading::Refused);
+    let tree = object(vec![
+        ("a", refused("not UTF-8")),
+        ("b", object(vec![("c", number("1"))])),
+    ]);
+    assert!(is_refused(tree.read(&[k("a")])));
+    assert!(is_refused(tree.read(&[k("a"), k("x")])));
+    assert!(is_refused(tree.read(&[k("a"), p(0)])));
     assert_eq!(bytes_at(&tree, &[k("b"), k("c")]), b"1");
-    let refused = tree.child(tree.root(), 0).expect("the object has a first child");
-    assert!(tree.kind(refused) == Some(Kind::Refused));
-    assert_eq!(tree.reason(refused), Some(b"not UTF-8".as_slice()));
-    assert!(tree.bytes(refused).is_none());
+    assert!(is_refused(refused("the whole frame").read(&[])));
 }
 
-/// A projection that gives one key twice cannot choose which value is read.
+/// A frame that holds one key twice does not have one value under it.
 #[test]
 fn a_key_held_twice_is_refused() {
-    let tree = tree(&J::Object(vec![
-        ("k", J::Number("1")),
-        ("other", J::Number("3")),
-        ("k", J::Number("2")),
-    ]));
-    assert!(tree.read(tree.root(), &[k("k")]) == Reading::Refused);
+    let tree = object(vec![
+        ("k", number("1")),
+        ("other", number("3")),
+        ("k", number("2")),
+    ]);
+    assert!(is_refused(tree.read(&[k("k")])));
     assert_eq!(bytes_at(&tree, &[k("other")]), b"3");
+    let thrice = object(vec![
+        ("k", number("1")),
+        ("k", number("2")),
+        ("k", number("3")),
+    ]);
+    assert!(is_refused(thrice.read(&[k("k")])));
 }
 
 #[test]
 fn null_and_flags_are_tokens_and_empty_containers_have_no_children() {
-    let tree = tree(&J::Object(vec![
-        ("nothing", J::Null),
-        ("yes", J::Flag(true)),
-        ("no", J::Flag(false)),
-        ("object", J::Object(vec![])),
-        ("array", J::Array(vec![])),
-    ]));
-    let at = |name: &str| match tree.read(tree.root(), &[k(name)]) {
-        Reading::Node { index } => index,
-        Reading::Absent | Reading::Refused | Reading::Misplaced => panic!("{name} is there"),
-    };
-    assert!(tree.kind(at("nothing")) == Some(Kind::Null));
-    assert!(tree.kind(at("yes")) == Some(Kind::Flag { value: true }));
-    assert!(tree.kind(at("no")) == Some(Kind::Flag { value: false }));
-    assert_eq!(tree.count(at("object")), Some(0));
-    assert_eq!(tree.count(at("array")), Some(0));
-    assert_eq!(tree.count(at("yes")), None);
-    assert!(tree.read(tree.root(), &[k("object"), k("x")]) == Reading::Absent);
-    assert!(tree.read(tree.root(), &[k("array"), p(0)]) == Reading::Absent);
-    assert!(tree.read(tree.root(), &[k("nothing"), k("x")]) == Reading::Misplaced);
+    let tree = object(vec![
+        ("nothing", Node::Null),
+        ("yes", Node::Flag { value: true }),
+        ("no", Node::Flag { value: false }),
+        ("object", object(vec![])),
+        ("array", array(vec![])),
+    ]);
+    assert!(matches!(
+        tree.read(&[k("nothing")]),
+        Reading::Node { node: Node::Null }
+    ));
+    assert!(matches!(
+        tree.read(&[k("yes")]),
+        Reading::Node {
+            node: Node::Flag { value: true }
+        }
+    ));
+    assert!(matches!(
+        tree.read(&[k("no")]),
+        Reading::Node {
+            node: Node::Flag { value: false }
+        }
+    ));
+    assert!(is_absent(tree.read(&[k("object"), k("x")])));
+    assert!(is_absent(tree.read(&[k("array"), p(0)])));
+    assert!(is_misplaced(tree.read(&[k("nothing"), k("x")])));
 }
 
 /// Two events in one frame, each with its own updates: nothing assumes there is one.
 #[test]
 fn nested_arrays_are_read_by_position_at_each_depth() {
-    let update = |side: &'static str, price: &'static str| {
-        J::Object(vec![
-            ("side", J::Text(side)),
-            ("price_level", J::Text(price)),
-            ("new_quantity", J::Text("0")),
+    let update = |side: &str, price: &str| {
+        object(vec![
+            ("side", text(side)),
+            ("price_level", text(price)),
+            ("new_quantity", text("0")),
         ])
     };
-    let event = |product: &'static str, updates: Vec<J>| {
-        J::Object(vec![
-            ("type", J::Text("update")),
-            ("product_id", J::Text(product)),
-            ("updates", J::Array(updates)),
+    let event = |product: &str, updates: Vec<Node>| {
+        object(vec![
+            ("type", text("update")),
+            ("product_id", text(product)),
+            ("updates", array(updates)),
         ])
     };
-    let tree = tree(&J::Object(vec![
-        ("channel", J::Text("l2_data")),
+    let tree = object(vec![
+        ("channel", text("l2_data")),
         (
             "events",
-            J::Array(vec![
+            array(vec![
                 event("BTC-USD", vec![update("bid", "1"), update("offer", "2")]),
                 event("ETH-USD", vec![update("bid", "3")]),
             ]),
         ),
-    ]));
-    assert_eq!(bytes_at(&tree, &[k("events"), p(0), k("updates"), p(1), k("side")]), b"offer");
-    assert_eq!(bytes_at(&tree, &[k("events"), p(1), k("product_id")]), b"ETH-USD");
-    assert_eq!(bytes_at(&tree, &[k("events"), p(1), k("updates"), p(0), k("price_level")]), b"3");
-    assert!(tree.read(tree.root(), &[k("events"), p(1), k("updates"), p(1)]) == Reading::Absent);
-    assert!(tree.read(tree.root(), &[k("events"), p(2)]) == Reading::Absent);
+    ]);
+    assert_eq!(
+        bytes_at(&tree, &[k("events"), p(0), k("updates"), p(1), k("side")]),
+        b"offer"
+    );
+    assert_eq!(
+        bytes_at(&tree, &[k("events"), p(1), k("product_id")]),
+        b"ETH-USD"
+    );
+    assert_eq!(
+        bytes_at(
+            &tree,
+            &[k("events"), p(1), k("updates"), p(0), k("price_level")]
+        ),
+        b"3"
+    );
+    assert!(is_absent(tree.read(&[
+        k("events"),
+        p(1),
+        k("updates"),
+        p(1)
+    ])));
+    assert!(is_absent(tree.read(&[k("events"), p(2)])));
 
-    // A path can be read from a node inside the tree, as a group's element is.
-    let Reading::Node { index: second } = tree.read(tree.root(), &[k("events"), p(1)]) else {
+    // A path is read from a node inside the tree, as a group's element is.
+    let Reading::Node { node: second } = tree.read(&[k("events"), p(1)]) else {
         panic!("the second event is there");
     };
-    assert!(matches!(tree.read(second, &[k("updates"), p(0), k("side")]), Reading::Node { .. }));
-}
-
-#[test]
-fn an_object_s_keys_are_in_the_order_written() {
-    let tree = tree(&J::Object(vec![
-        ("z", J::Number("1")),
-        ("a", J::Number("2")),
-        ("m", J::Number("3")),
-    ]));
-    let keys: Vec<&[u8]> = (0..3)
-        .map(|position| {
-            let child = tree.child(tree.root(), position).expect("three children");
-            tree.key(child).expect("an object's child has a key")
-        })
-        .collect();
-    assert_eq!(keys, vec![b"z".as_slice(), b"a".as_slice(), b"m".as_slice()]);
-    assert_eq!(tree.child(tree.root(), 3), None);
-    assert_eq!(tree.key(tree.root()), None);
+    assert_eq!(bytes_at(second, &[k("updates"), p(0), k("side")]), b"bid");
 }
 
 #[test]
 fn a_token_alone_is_a_tree() {
-    let tree = tree(&J::Number("5"));
+    let tree = number("5");
     assert_eq!(bytes_at(&tree, &[]), b"5");
-    assert!(tree.read(tree.root(), &[k("a")]) == Reading::Misplaced);
-}
-
-fn misbuilt(build: impl FnOnce(&mut Builder)) -> Misuse {
-    let mut builder = Builder::empty();
-    build(&mut builder);
-    match builder.finish() {
-        Built::Misbuilt { misuse } => misuse,
-        Built::Tree { .. } => panic!("a misused builder gave a tree"),
-    }
-}
-
-#[test]
-fn a_builder_holds_the_shape_of_a_tree() {
-    assert!(misbuilt(|_| {}) == Misuse::Unfinished);
-    assert!(misbuilt(|b| b.open_object()) == Misuse::Unfinished);
-    assert!(
-        misbuilt(|b| {
-            b.number(b"1");
-            b.number(b"2");
-        }) == Misuse::SecondRoot
-    );
-    assert!(
-        misbuilt(|b| {
-            b.open_object();
-            b.number(b"1");
-            b.close();
-        }) == Misuse::ValueWithoutKey
-    );
-    assert!(
-        misbuilt(|b| {
-            b.open_array();
-            b.key(b"k");
-            b.number(b"1");
-            b.close();
-        }) == Misuse::KeyOutOfPlace
-    );
-    assert!(
-        misbuilt(|b| {
-            b.open_object();
-            b.key(b"k");
-            b.key(b"k");
-            b.number(b"1");
-            b.close();
-        }) == Misuse::KeyOutOfPlace
-    );
-    assert!(misbuilt(|b| b.key(b"k")) == Misuse::KeyOutOfPlace);
-    assert!(
-        misbuilt(|b| {
-            b.open_object();
-            b.key(b"k");
-            b.close();
-        }) == Misuse::CloseOutOfPlace
-    );
-    assert!(misbuilt(|b| b.close()) == Misuse::CloseOutOfPlace);
-    assert!(
-        misbuilt(|b| {
-            b.open_array();
-            b.close();
-            b.close();
-        }) == Misuse::CloseOutOfPlace
-    );
-}
-
-/// The first misuse is the one kept, whatever follows it.
-#[test]
-fn the_first_misuse_is_kept() {
-    assert!(
-        misbuilt(|b| {
-            b.close();
-            b.number(b"1");
-            b.number(b"2");
-            b.key(b"k");
-        }) == Misuse::CloseOutOfPlace
-    );
+    assert!(is_misplaced(tree.read(&[k("a")])));
 }

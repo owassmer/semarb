@@ -4,26 +4,37 @@
 //! `0.10000000000000001` is another number. This module reads the bytes of a number token and
 //! gives the rational it denotes, exactly. Nothing passes through a binary fraction.
 //!
-//! The grammar is RFC 8259's `number`, and no other:
+//! The grammar is RFC 8259's `number`:
 //!
 //! ```text
 //! number   = [ "-" ] int [ "." 1*digit ] [ ("e" / "E") [ "+" / "-" ] 1*digit ]
 //! int      = "0" / ( digit1-9 *digit )
 //! ```
 //!
-//! The value of `[-] i . f e x` with `n` fraction digits is `±(i f as one integer) · 10^(x − n)`.
+//! The value of `[-] i . f e x` with `n` fraction digits is the digits of `i` and `f` as one
+//! integer, over ten to the `n`, times ten to the `x`, with the sign.
 //!
-//! The reading is total. Bytes that are not a number give `Malformed` with the position of the
-//! first byte that cannot stand there (the length, when the bytes stop too soon). A number whose
-//! exponent `x` is greater than `POWER_BOUND`, or whose power of ten `x − n` is beyond
-//! `POWER_BOUND` either way, gives `Beyond`: its digits would take memory out of all proportion to
-//! the token, and no quantity a venue states is of that size. That bound is this reader's and is
-//! part of the form.
+//! Which exponents a source writes is a fact about the source, and the row that reads the field
+//! states it (`Exponents`): none, where the source writes plain decimals, or up to a greatest it
+//! names. There is no bound of this reader's own. Fraction digits need none, since they cost
+//! memory in proportion to the token; an exponent does not, so the reader holds a token to what
+//! the row says its source writes.
+//!
+//! The reading is total. Bytes that are not a number in the grammar give `Malformed` with the
+//! position of the first byte that cannot stand there (the length, when the bytes stop too soon);
+//! where the source writes no exponents, an exponent's mark is such a byte. A number whose
+//! exponent is past the greatest the row states gives `Beyond`.
 
-use crate::num::{Mag, PosMag, Sign, Q};
+use crate::num::{Mag, PosMag, PosQ, Sign, Q};
 
-/// The greatest power of ten, up or down, a number may carry.
-pub const POWER_BOUND: usize = 4096;
+/// Which exponents a source writes on a number.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Exponents {
+    /// None: digits, and a point with digits after it.
+    None,
+    /// Any up to this, either way.
+    UpTo { greatest: usize },
+}
 
 /// What the bytes of a number token are.
 #[derive(Clone, PartialEq, Eq)]
@@ -32,7 +43,7 @@ pub enum Decimal {
     Value { value: Q },
     /// Not a number: `at` is the first position at which the grammar fails.
     Malformed { at: usize },
-    /// A number whose power of ten is beyond `POWER_BOUND`.
+    /// A number whose exponent is past the greatest its source writes.
     Beyond,
 }
 
@@ -71,10 +82,11 @@ pub(crate) fn digit(byte: u8) -> Option<Digit> {
     }
 }
 
-/// Ten to the `power`.
-fn power_of_ten(power: usize) -> Mag {
-    let ten = Mag::from_u64(10);
-    let mut out = Mag::one();
+/// Ten to the `power`, which is not zero whatever the power.
+pub(crate) fn ten_to(power: usize) -> PosMag {
+    // Ten as one and nine more, which is not zero by how it is made.
+    let ten = PosMag::one().plus(&Mag::from_u64(9));
+    let mut out = PosMag::one();
     let mut i: usize = 0;
     while i < power {
         out = out.mul(&ten);
@@ -118,36 +130,57 @@ fn run_of_digits(bytes: &[u8], start: usize, before: Mag) -> Run {
     }
 }
 
-/// An exponent's digits from `start` on, as a number no greater than `POWER_BOUND`, or that they
-/// pass it; and where they stop.
+/// How an exponent's digits stand to the greatest the source writes: at or under it, with their
+/// value, or past it.
+#[derive(Clone, Copy)]
+enum Extent {
+    Within { value: usize },
+    Past,
+}
+
+/// `extent` with one more digit after it.
+fn with_digit(extent: Extent, digit: usize, greatest: usize) -> Extent {
+    match extent {
+        Extent::Past => Extent::Past,
+        Extent::Within { value } => match value.checked_mul(10) {
+            // Past what a word holds is past any greatest a row can state.
+            None => Extent::Past,
+            Some(tens) => match tens.checked_add(digit) {
+                None => Extent::Past,
+                Some(next) => {
+                    if next > greatest {
+                        Extent::Past
+                    } else {
+                        Extent::Within { value: next }
+                    }
+                }
+            },
+        },
+    }
+}
+
+/// An exponent's digits from `start` on: how they stand to `greatest`, how many there are, and
+/// where they stop.
 struct Exponent {
-    value: usize,
-    beyond: bool,
+    extent: Extent,
     count: usize,
     end: usize,
 }
 
-fn exponent_digits(bytes: &[u8], start: usize) -> Exponent {
-    let mut value: usize = 0;
-    let mut beyond = false;
+fn exponent_digits(bytes: &[u8], start: usize, greatest: usize) -> Exponent {
+    let mut extent = Extent::Within { value: 0 };
     let mut count: usize = 0;
     let mut i: usize = start;
     while i < bytes.len() {
         match digit(bytes[i]) {
             Some(d) => {
-                if !beyond {
-                    value = value * 10 + d.count;
-                    if value > POWER_BOUND {
-                        beyond = true;
-                    }
-                }
+                extent = with_digit(extent, d.count, greatest);
                 count += 1;
                 i += 1;
             }
             None => {
                 return Exponent {
-                    value,
-                    beyond,
+                    extent,
                     count,
                     end: i,
                 };
@@ -155,17 +188,16 @@ fn exponent_digits(bytes: &[u8], start: usize) -> Exponent {
         }
     }
     Exponent {
-        value,
-        beyond,
+        extent,
         count,
         end: i,
     }
 }
 
-/// The rational a number token's bytes denote.
-pub fn read(bytes: &[u8]) -> Decimal {
+/// The rational a number token's bytes denote, from a source that writes these exponents.
+pub fn read(bytes: &[u8], exponents: Exponents) -> Decimal {
     let mut at: usize = 0;
-    let mut sign = Sign::NonNeg;
+    let mut sign = Sign::Pos;
     if at < bytes.len() && bytes[at] == 45 {
         sign = Sign::Neg;
         at += 1;
@@ -198,60 +230,50 @@ pub fn read(bytes: &[u8]) -> Decimal {
         at = fraction.end;
     }
 
-    // exp: e or E, an optional sign, and one digit at least.
+    // exp: e or E, an optional sign, and one digit at least, where the source writes one.
     let mut exponent_up = true;
-    let mut exponent: usize = 0;
-    let mut beyond = false;
+    let mut extent = Extent::Within { value: 0 };
     if at < bytes.len() && (bytes[at] == 101 || bytes[at] == 69) {
-        at += 1;
-        if at < bytes.len() && bytes[at] == 43 {
-            at += 1;
-        } else if at < bytes.len() && bytes[at] == 45 {
-            exponent_up = false;
-            at += 1;
+        match exponents {
+            Exponents::None => return Decimal::Malformed { at },
+            Exponents::UpTo { greatest } => {
+                at += 1;
+                if at < bytes.len() && bytes[at] == 43 {
+                    at += 1;
+                } else if at < bytes.len() && bytes[at] == 45 {
+                    exponent_up = false;
+                    at += 1;
+                }
+                let read = exponent_digits(bytes, at, greatest);
+                if read.count == 0 {
+                    return Decimal::Malformed { at };
+                }
+                extent = read.extent;
+                at = read.end;
+            }
         }
-        let read = exponent_digits(bytes, at);
-        if read.count == 0 {
-            return Decimal::Malformed { at };
-        }
-        exponent = read.value;
-        beyond = read.beyond;
-        at = read.end;
     }
 
     if at < bytes.len() {
         return Decimal::Malformed { at };
     }
-    if beyond {
-        return Decimal::Beyond;
-    }
 
-    // The power of ten is the exponent less the number of fraction digits.
-    if exponent_up && exponent >= fraction_count {
-        let up = exponent - fraction_count;
-        let numer = digits.mul(&power_of_ten(up));
-        Decimal::Value {
-            value: Q::from_ratio(sign, numer, PosMag::one()),
-        }
-    } else {
-        if fraction_count > POWER_BOUND + POWER_BOUND {
-            return Decimal::Beyond;
-        }
-        let down = if exponent_up {
-            fraction_count - exponent
-        } else {
-            exponent + fraction_count
-        };
-        if down > POWER_BOUND {
-            return Decimal::Beyond;
-        }
-        match PosMag::from_mag(power_of_ten(down)) {
-            Some(denom) => Decimal::Value {
-                value: Q::from_ratio(sign, digits, denom),
-            },
-            // Ten to any power is positive, so this arm is not reached; it is here because
-            // `PosMag::from_mag` cannot know that.
-            None => Decimal::Beyond,
+    // The digits as one integer, over ten to the number of fraction digits, then by ten to the
+    // exponent one way or the other.
+    match extent {
+        Extent::Past => Decimal::Beyond,
+        Extent::Within { value: exponent } => {
+            let before_exponent = Q::from_ratio(sign, digits, ten_to(fraction_count));
+            let by = PosQ::whole(ten_to(exponent));
+            if exponent_up {
+                Decimal::Value {
+                    value: before_exponent.scaled(Sign::Pos, &by),
+                }
+            } else {
+                Decimal::Value {
+                    value: before_exponent.over(Sign::Pos, &by),
+                }
+            }
         }
     }
 }

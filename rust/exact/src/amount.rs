@@ -5,10 +5,11 @@
 //! and `Expr ι κ`, with the same constructors, over whatever inputs its user has: a term's inputs
 //! are what a cause supplies, a row's are the fields it binds.
 //!
-//! Evaluation is total:
+//! Evaluation is total, and each case of it is one the expression states:
 //!
-//! - a rounding quantum is positive by type (`Quantum`);
-//! - division carries its own branch for a divisor of zero (`DivOr`);
+//! - a rounding quantum is a positive rational by type (`PosQ`);
+//! - `DivOr` says what it gives for a divisor of zero, and for any other divisor it divides by a
+//!   number that is not zero by what it is;
 //! - an input is looked up in an environment that has a value for every input of its type
 //!   (`Inputs`), so none is unbound;
 //! - aggregation over legs (`OverLegs`) keeps a leg's inputs inside the aggregation: its body is
@@ -30,40 +31,8 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use crate::num::{Cmp, Mag, PosMag, Sign, Q};
+use crate::num::{Cmp, Part, PosQ, Sign, Q};
 use crate::unit::Shape;
-
-/// A positive rational: a step amounts are rounded to, a unit's scale.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Quantum {
-    value: Q,
-}
-
-impl Quantum {
-    /// The quantum of this value, where the value is positive.
-    pub fn from_q(value: Q) -> Option<Quantum> {
-        if value.is_positive() {
-            Some(Quantum { value })
-        } else {
-            None
-        }
-    }
-
-    /// One over a positive whole number.
-    pub fn unit_fraction(den: PosMag) -> Quantum {
-        Quantum {
-            value: Q::from_ratio(Sign::NonNeg, Mag::one(), den),
-        }
-    }
-
-    pub fn one() -> Quantum {
-        Quantum { value: Q::one() }
-    }
-
-    pub fn value(&self) -> &Q {
-        &self.value
-    }
-}
 
 /// How an amount is rounded to a multiple of a quantum. `Amount.lean`'s `Rounding`.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -79,42 +48,36 @@ pub enum Rounding {
 }
 
 impl Rounding {
+    /// Whether a number that stands at `part` above a whole number goes to the next one up, the
+    /// whole number at or below it being even or not.
+    fn goes_up(self, part: Part, floor_is_even: bool) -> bool {
+        match self {
+            Rounding::Down => false,
+            Rounding::Up => match part {
+                Part::Whole => false,
+                Part::UnderHalf | Part::Half | Part::OverHalf => true,
+            },
+            Rounding::HalfUp => match part {
+                Part::Whole | Part::UnderHalf => false,
+                Part::Half | Part::OverHalf => true,
+            },
+            Rounding::HalfEven => match part {
+                Part::Whole | Part::UnderHalf => false,
+                Part::OverHalf => true,
+                Part::Half => !floor_is_even,
+            },
+        }
+    }
+
     /// `x` rounded to a multiple of `quantum`.
-    pub fn apply(self, quantum: &Quantum, x: &Q) -> Q {
-        let scaled = x.div_or(quantum.value(), &Q::zero());
-        let decomp = scaled.floor_decomp();
-        let steps = match self {
-            Rounding::Down => decomp.floor,
-            Rounding::Up => {
-                if decomp.rem.is_zero() {
-                    decomp.floor
-                } else {
-                    decomp.floor.add_one()
-                }
-            }
-            Rounding::HalfUp => {
-                let twice_rem = decomp.rem.mul(&Mag::from_u64(2));
-                match twice_rem.compare(decomp.den.as_mag()) {
-                    Cmp::Less => decomp.floor,
-                    Cmp::Equal | Cmp::Greater => decomp.floor.add_one(),
-                }
-            }
-            Rounding::HalfEven => {
-                let twice_rem = decomp.rem.mul(&Mag::from_u64(2));
-                match twice_rem.compare(decomp.den.as_mag()) {
-                    Cmp::Less => decomp.floor,
-                    Cmp::Greater => decomp.floor.add_one(),
-                    Cmp::Equal => {
-                        if decomp.floor.is_even() {
-                            decomp.floor
-                        } else {
-                            decomp.floor.add_one()
-                        }
-                    }
-                }
-            }
+    pub fn apply(self, quantum: &PosQ, x: &Q) -> Q {
+        let floored = x.over(Sign::Pos, quantum).floored();
+        let steps = if self.goes_up(floored.part, floored.floor.is_even()) {
+            floored.floor.plus_one()
+        } else {
+            floored.floor
         };
-        quantum.value().mul(&steps.to_q())
+        steps.to_q().scaled(Sign::Pos, quantum)
     }
 }
 
@@ -216,7 +179,7 @@ pub enum ScalarExpr<I> {
     },
     Round {
         mode: Rounding,
-        quantum: Quantum,
+        quantum: PosQ,
         a: Box<ScalarExpr<I>>,
     },
 }
@@ -291,14 +254,10 @@ impl<I> ScalarExpr<I> {
             ScalarExpr::Add { a, b } => a.eval(env).add(&b.eval(env)),
             ScalarExpr::Mul { a, b } => a.eval(env).mul(&b.eval(env)),
             ScalarExpr::Neg { a } => a.eval(env).neg(),
-            ScalarExpr::DivOr { a, b, otherwise } => {
-                let divisor = b.eval(env);
-                if divisor.is_zero() {
-                    otherwise.eval(env)
-                } else {
-                    a.eval(env).div_or(&divisor, &Q::zero())
-                }
-            }
+            ScalarExpr::DivOr { a, b, otherwise } => match b.eval(env) {
+                Q::Zero => otherwise.eval(env),
+                Q::Of { sign, size } => a.eval(env).over(sign, &size),
+            },
             ScalarExpr::Least { a, b } => a.eval(env).min(&b.eval(env)),
             ScalarExpr::Greatest { a, b } => a.eval(env).max(&b.eval(env)),
             ScalarExpr::IfLe {
@@ -418,7 +377,7 @@ pub enum Expr<I, K> {
     },
     Round {
         mode: Rounding,
-        quantum: Quantum,
+        quantum: PosQ,
         a: Box<Expr<I, K>>,
     },
     /// `body` at each leg, with the cause's inputs and that leg's, combined; and `empty_value`
@@ -440,14 +399,10 @@ impl<I, K> Expr<I, K> {
             Expr::Add { a, b } => a.eval(env, legs).add(&b.eval(env, legs)),
             Expr::Mul { a, b } => a.eval(env, legs).mul(&b.eval(env, legs)),
             Expr::Neg { a } => a.eval(env, legs).neg(),
-            Expr::DivOr { a, b, otherwise } => {
-                let divisor = b.eval(env, legs);
-                if divisor.is_zero() {
-                    otherwise.eval(env, legs)
-                } else {
-                    a.eval(env, legs).div_or(&divisor, &Q::zero())
-                }
-            }
+            Expr::DivOr { a, b, otherwise } => match b.eval(env, legs) {
+                Q::Zero => otherwise.eval(env, legs),
+                Q::Of { sign, size } => a.eval(env, legs).over(sign, &size),
+            },
             Expr::Least { a, b } => a.eval(env, legs).min(&b.eval(env, legs)),
             Expr::Greatest { a, b } => a.eval(env, legs).max(&b.eval(env, legs)),
             Expr::IfLe {
@@ -485,10 +440,10 @@ impl<I, K> Expr<I, K> {
 mod tests {
     //! Claims about an expression's dimension, on units only this crate can make.
 
-    use super::{Dimensioned, Inputs, Quantum, Rounding, ScalarExpr, Shapes};
-    use crate::name::Names;
-    use crate::num::{PosMag, Sign, Q};
-    use crate::unit::{Denominator, Dimension, Kind, Shape, Unit};
+    use super::{Dimensioned, Inputs, Rounding, ScalarExpr, Shapes};
+    use crate::name::{Asset, Scoped};
+    use crate::num::{PosMag, PosQ, Sign, Q};
+    use crate::unit::{Denominator, Dimension, Shape, Unit};
 
     /// Fields by number, each with a value and, where it is known, a unit.
     struct Fields {
@@ -510,9 +465,9 @@ mod tests {
 
     fn ratio(numer: u64, denom: u64) -> Q {
         Q::from_u64_ratio(
-            Sign::NonNeg,
+            Sign::Pos,
             numer,
-            PosMag::from_u64(denom).expect("a test's denominator is positive"),
+            PosMag::from_u64(denom).expect("a test's denominator is not zero"),
         )
     }
 
@@ -540,36 +495,48 @@ mod tests {
     const PAYOUT: usize = 2;
     const UNSTATED: usize = 3;
 
-    /// 100 contracts at $0.50 on a $1 payout, and a fourth field with no unit.
-    fn fields() -> (Fields, crate::name::Asset) {
-        let mut names = Names::empty();
-        let registry = names.registry(b"asset");
-        let dollars = names.asset(registry, b"USD");
-        let per_contract = |scale: Quantum| {
-            Unit::of(
-                Dimension::Asset { asset: dollars },
-                Denominator::Of {
-                    dimension: Dimension::Contracts,
-                },
-                scale,
-            )
-        };
-        let fields = Fields {
-            values: vec![Q::from_u64(100), ratio(1, 2), Q::one(), Q::one()],
-            units: vec![
-                Some(Unit::of(Dimension::Contracts, Denominator::One, Quantum::one())),
-                Some(per_contract(Quantum::one())),
-                Some(per_contract(Quantum::one())),
-                None,
-            ],
-        };
-        (fields, dollars)
+    fn dollars() -> Dimension {
+        Dimension::Asset {
+            asset: Asset::of(Scoped::of(b"asset", b"USD")),
+        }
     }
 
-    fn kind_of(expr: &ScalarExpr<usize>, fields: &Fields) -> Option<Kind> {
+    fn per_contract() -> Unit {
+        Unit::of(
+            dollars(),
+            Denominator::Of {
+                dimension: Dimension::Contracts,
+            },
+            PosQ::one(),
+        )
+    }
+
+    /// 100 contracts at $0.50 on a $1 payout, and a fourth field with no unit.
+    fn fields() -> Fields {
+        Fields {
+            values: vec![Q::from_u64(100), ratio(1, 2), Q::one(), Q::one()],
+            units: vec![
+                Some(Unit::of(
+                    Dimension::Contracts,
+                    Denominator::One,
+                    PosQ::one(),
+                )),
+                Some(per_contract()),
+                Some(per_contract()),
+                None,
+            ],
+        }
+    }
+
+    fn amount() -> Shape {
+        Unit::of(dollars(), Denominator::One, PosQ::one()).shape()
+    }
+
+    /// The expression has this shape.
+    fn has_shape(expr: &ScalarExpr<usize>, fields: &Fields, expected: &Shape) -> bool {
         match expr.shape(fields) {
-            Dimensioned::Of { shape } => Some(shape.kind()),
-            Dimensioned::Unequal | Dimensioned::Unknown => None,
+            Dimensioned::Of { shape } => shape.same(expected),
+            Dimensioned::Unequal | Dimensioned::Unknown => false,
         }
     }
 
@@ -584,7 +551,7 @@ mod tests {
             times(times(constant(coefficient), field(QUANTITY)), field(PRICE)),
             less(constant(Q::one()), fraction),
         );
-        let cent = Quantum::unit_fraction(PosMag::from_u64(100).expect("a hundred is positive"));
+        let cent = PosQ::unit_fraction(PosMag::from_u64(100).expect("a hundred is not zero"));
         ScalarExpr::Round {
             mode: Rounding::Up,
             quantum: cent,
@@ -594,16 +561,16 @@ mod tests {
 
     #[test]
     fn a_fee_over_a_fraction_of_the_payout_is_an_amount() {
-        let (fields, dollars) = fields();
+        let fields = fields();
         let expr = fee(ratio(7, 200));
-        assert!(kind_of(&expr, &fields) == Some(Kind::Asset { asset: dollars }));
+        assert!(has_shape(&expr, &fields, &amount()));
         assert!(expr.eval(&fields) == ratio(88, 100));
     }
 
     /// The formula as a venue prints it, `1 − price`, takes a price from a pure number.
     #[test]
     fn one_less_a_price_has_no_dimension() {
-        let (fields, _) = fields();
+        let fields = fields();
         let naive = less(constant(Q::one()), field(PRICE));
         assert!(matches!(naive.shape(&fields), Dimensioned::Unequal));
         let whole = times(times(constant(ratio(7, 200)), field(QUANTITY)), naive);
@@ -612,7 +579,7 @@ mod tests {
 
     #[test]
     fn an_input_with_no_unit_gives_no_dimension_and_is_reported_first() {
-        let (fields, _) = fields();
+        let fields = fields();
         let reads_it = times(field(QUANTITY), field(UNSTATED));
         assert!(matches!(reads_it.shape(&fields), Dimensioned::Unknown));
         let and_unequal = Box::new(ScalarExpr::Add {
@@ -624,17 +591,18 @@ mod tests {
 
     #[test]
     fn what_is_compared_and_what_is_chosen_each_need_one_shape() {
-        let (fields, dollars) = fields();
+        let fields = fields();
         let chosen = |a: usize, b: usize, when_le: usize, otherwise: usize| ScalarExpr::IfLe {
             a: field(a),
             b: field(b),
             when_le: field(when_le),
             otherwise: field(otherwise),
         };
-        assert!(
-            kind_of(&chosen(PRICE, PAYOUT, PRICE, PAYOUT), &fields)
-                == Some(Kind::AssetPerContract { asset: dollars })
-        );
+        assert!(has_shape(
+            &chosen(PRICE, PAYOUT, PRICE, PAYOUT),
+            &fields,
+            &per_contract().shape()
+        ));
         assert!(matches!(
             chosen(PRICE, QUANTITY, PRICE, PAYOUT).shape(&fields),
             Dimensioned::Unequal
@@ -647,13 +615,17 @@ mod tests {
 
     #[test]
     fn the_value_for_a_zero_divisor_needs_the_quotient_s_shape() {
-        let (fields, _) = fields();
+        let fields = fields();
         let quotient = |otherwise: Box<ScalarExpr<usize>>| ScalarExpr::DivOr {
             a: field(PRICE),
             b: field(PAYOUT),
             otherwise,
         };
-        assert!(kind_of(&quotient(constant(Q::zero())), &fields) == Some(Kind::Pure));
+        assert!(has_shape(
+            &quotient(constant(Q::zero())),
+            &fields,
+            &Shape::pure()
+        ));
         assert!(matches!(
             quotient(field(PRICE)).shape(&fields),
             Dimensioned::Unequal

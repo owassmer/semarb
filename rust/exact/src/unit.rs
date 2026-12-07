@@ -9,9 +9,9 @@
 //!
 //! A formula over quantities has a dimension of its own, which this module calls its **shape**: a
 //! product of base dimensions to whole powers, some over and some under. Dollars per contract
-//! times contracts is dollars; dollars over dollars is a pure number. Shapes form the free
-//! commutative group on the base dimensions, so every product and quotient has one and none is
-//! refused for being unusual.
+//! times contracts is dollars; dollars over dollars is a pure number. Shapes are the free
+//! commutative group on the base dimensions, so every product and quotient has one, and a shape
+//! is that product and nothing coarser: there is no list of the shapes that have names.
 //!
 //! - The **base dimensions** are each asset, contracts, nanoseconds and probability.
 //! - A **ratio** and a **count** have no base dimension: they are pure numbers. They differ in
@@ -21,17 +21,16 @@
 //!   never one either. A price becomes a probability only through a law.
 //!
 //! What uses a shape: when a row is compiled, each number slot's formula is given its shape from
-//! the units of the fields it reads, and the slot says which shapes it takes (`Kind`). A row that
+//! the units of the fields it reads, and is compared with the shape the slot takes. A row that
 //! adds a price to a quantity, or fills an amount with a price, is refused then.
 
 use alloc::vec::Vec;
 
-use crate::amount::Quantum;
 use crate::name::Asset;
-use crate::num::Q;
+use crate::num::{PosQ, Sign, Q};
 
 /// A dimension a unit is stated in. One constructor for each of `Schema.lean`'s `BaseDimension`.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Dimension {
     Asset { asset: Asset },
     Contracts,
@@ -41,10 +40,8 @@ pub enum Dimension {
     Count,
 }
 
-/// What a unit is per: nothing, or one of a dimension. It is its own type and not an `Option`
-/// because a type that derives `Clone` and `PartialEq` over an `Option` calls `Option`'s own,
-/// which Aeneas does not model (nightly-2026.12.06).
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// What a unit is per: nothing, or one of a dimension.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Denominator {
     One,
     Of { dimension: Dimension },
@@ -55,11 +52,11 @@ pub enum Denominator {
 pub struct Unit {
     numerator: Dimension,
     denominator: Denominator,
-    scale: Quantum,
+    scale: PosQ,
 }
 
 impl Unit {
-    pub(crate) fn of(numerator: Dimension, denominator: Denominator, scale: Quantum) -> Unit {
+    pub(crate) fn of(numerator: Dimension, denominator: Denominator, scale: PosQ) -> Unit {
         Unit {
             numerator,
             denominator,
@@ -67,41 +64,35 @@ impl Unit {
         }
     }
 
-    pub fn numerator(&self) -> Dimension {
-        self.numerator
+    pub fn numerator(&self) -> &Dimension {
+        &self.numerator
     }
 
-    pub fn denominator(&self) -> Denominator {
-        self.denominator
+    pub fn denominator(&self) -> &Denominator {
+        &self.denominator
     }
 
-    pub fn scale(&self) -> &Quantum {
+    pub fn scale(&self) -> &PosQ {
         &self.scale
     }
 
     /// The quantity a wire value is, in the unit's dimensions: the value times the scale.
     pub fn quantity(&self, wire: &Q) -> Q {
-        wire.mul(self.scale.value())
+        wire.scaled(Sign::Pos, &self.scale)
     }
 
     /// The unit's dimensions as a shape. A unit over its own numerator is a pure number.
     pub fn shape(&self) -> Shape {
-        let top = match base_of(self.numerator) {
-            Some(base) => multiplied(&[], &[], base),
-            None => Shape::pure(),
-        };
-        match self.denominator {
+        let top = Shape::pure().by_dimension(&self.numerator, true);
+        match &self.denominator {
             Denominator::One => top,
-            Denominator::Of { dimension } => match base_of(dimension) {
-                Some(base) => divided(&top.over, &top.under, base),
-                None => top,
-            },
+            Denominator::Of { dimension } => top.by_dimension(dimension, false),
         }
     }
 }
 
 /// A dimension that has a size. A ratio and a count have none.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Base {
     Asset { asset: Asset },
     Contracts,
@@ -109,19 +100,35 @@ enum Base {
     Probability,
 }
 
-fn base_of(dimension: Dimension) -> Option<Base> {
+/// A dimension as a base, or that it is a pure number.
+enum Sized {
+    Base { base: Base },
+    Pure,
+}
+
+fn sized(dimension: &Dimension) -> Sized {
     match dimension {
-        Dimension::Asset { asset } => Some(Base::Asset { asset }),
-        Dimension::Contracts => Some(Base::Contracts),
-        Dimension::Nanoseconds => Some(Base::Nanoseconds),
-        Dimension::Probability => Some(Base::Probability),
-        Dimension::Ratio => None,
-        Dimension::Count => None,
+        Dimension::Asset { asset } => Sized::Base {
+            base: Base::Asset {
+                asset: asset.clone(),
+            },
+        },
+        Dimension::Contracts => Sized::Base {
+            base: Base::Contracts,
+        },
+        Dimension::Nanoseconds => Sized::Base {
+            base: Base::Nanoseconds,
+        },
+        Dimension::Probability => Sized::Base {
+            base: Base::Probability,
+        },
+        Dimension::Ratio => Sized::Pure,
+        Dimension::Count => Sized::Pure,
     }
 }
 
 /// A base dimension to a power of one or more.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Factor {
     base: Base,
     power: usize,
@@ -135,38 +142,57 @@ pub struct Shape {
     under: Vec<Factor>,
 }
 
-/// Two bases are one. Taken by value, so that no borrow of a factor is held across a branch:
-/// Aeneas cannot join two branches when one is (nightly-2026.12.06).
-fn same_base(left: Base, right: Base) -> bool {
-    left == right
+// A loop over factors below has no branch in its body: each step is one call, and the branch is
+// in the function called. Aeneas cannot join the two sides of a branch that follows a borrow of
+// a slice's element inside a loop (nightly-2026.12.06).
+
+/// The factor's power where it is of `base`, and `otherwise` where it is not.
+fn power_where(factor: &Factor, base: &Base, otherwise: usize) -> usize {
+    if factor.base == *base {
+        factor.power
+    } else {
+        otherwise
+    }
 }
 
-/// The power of `base` among `factors`: zero where it is not there.
-fn power_in(factors: &[Factor], base: Base) -> usize {
+/// The power of `base` among `factors`, which is zero where it is not among them.
+fn power_in(factors: &[Factor], base: &Base) -> usize {
+    let mut power: usize = 0;
     let mut i: usize = 0;
     while i < factors.len() {
-        let factor = factors[i];
-        if same_base(factor.base, base) {
-            return factor.power;
-        }
+        power = power_where(&factors[i], base, power);
         i += 1;
     }
-    0
+    power
+}
+
+/// `kept` with `factor` after it, unless the factor is of `base`.
+///
+/// The test is written with `==`. One `!=` on a type whose equality is derived makes the trait's
+/// `ne` a method every implementation must supply to the model, and `Box`'s is one Aeneas does
+/// not have (nightly-2026.12.06).
+fn kept_unless(mut kept: Vec<Factor>, factor: &Factor, base: &Base) -> Vec<Factor> {
+    if factor.base == *base {
+        kept
+    } else {
+        kept.push(factor.clone());
+        kept
+    }
 }
 
 /// `factors` with `base` at `power`, where a power of zero is its absence.
-fn with_power(factors: &[Factor], base: Base, power: usize) -> Vec<Factor> {
+fn with_power(factors: &[Factor], base: &Base, power: usize) -> Vec<Factor> {
     let mut out: Vec<Factor> = Vec::new();
     let mut i: usize = 0;
     while i < factors.len() {
-        let factor = factors[i];
-        if !same_base(factor.base, base) {
-            out.push(factor);
-        }
+        out = kept_unless(out, &factors[i], base);
         i += 1;
     }
     if power > 0 {
-        out.push(Factor { base, power });
+        out.push(Factor {
+            base: base.clone(),
+            power,
+        });
     }
     out
 }
@@ -175,7 +201,7 @@ fn copied(factors: &[Factor]) -> Vec<Factor> {
     let mut out: Vec<Factor> = Vec::new();
     let mut i: usize = 0;
     while i < factors.len() {
-        out.push(factors[i]);
+        out.push(factors[i].clone());
         i += 1;
     }
     out
@@ -183,7 +209,7 @@ fn copied(factors: &[Factor]) -> Vec<Factor> {
 
 /// The shape `over / under` times `base`: one power of it comes off the bottom where it is there,
 /// and goes on top otherwise.
-fn multiplied(over: &[Factor], under: &[Factor], base: Base) -> Shape {
+fn multiplied(over: &[Factor], under: &[Factor], base: &Base) -> Shape {
     let below = power_in(under, base);
     if below > 0 {
         Shape {
@@ -198,62 +224,24 @@ fn multiplied(over: &[Factor], under: &[Factor], base: Base) -> Shape {
     }
 }
 
-/// The shape `over / under` divided by `base`.
-fn divided(over: &[Factor], under: &[Factor], base: Base) -> Shape {
-    let flipped = multiplied(under, over, base);
-    Shape {
-        over: flipped.under,
-        under: flipped.over,
+/// `so_far`, and `factor` is among `others` at its own power.
+fn and_within(so_far: bool, factor: &Factor, others: &[Factor]) -> bool {
+    if so_far {
+        power_in(others, &factor.base) == factor.power
+    } else {
+        false
     }
-}
-
-/// `shape` times `factor` where `on_top`, and divided by it otherwise: one power at a time.
-fn raised(shape: Shape, factor: Factor, on_top: bool) -> Shape {
-    let mut out = shape;
-    let mut k: usize = 0;
-    while k < factor.power {
-        out = if on_top {
-            multiplied(&out.over, &out.under, factor.base)
-        } else {
-            divided(&out.over, &out.under, factor.base)
-        };
-        k += 1;
-    }
-    out
 }
 
 /// Every factor of `left` is in `right` at the same power.
 fn within(left: &[Factor], right: &[Factor]) -> bool {
+    let mut all = true;
     let mut i: usize = 0;
     while i < left.len() {
-        let factor = left[i];
-        if power_in(right, factor.base) != factor.power {
-            return false;
-        }
+        all = and_within(all, &left[i], right);
         i += 1;
     }
-    true
-}
-
-/// What a shape is, among the kinds a slot can ask for.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    /// A pure number: a ratio, a count.
-    Pure,
-    /// An amount of one asset.
-    Asset { asset: Asset },
-    /// A number of contracts.
-    Contracts,
-    /// A duration.
-    Nanoseconds,
-    /// A probability.
-    Probability,
-    /// An amount of an asset for each contract.
-    AssetPerContract { asset: Asset },
-    /// An amount of one asset for each unit of another.
-    AssetPerAsset { asset: Asset, per: Asset },
-    /// Any other product of base dimensions. No slot takes one; a formula may pass through one.
-    Compound,
+    all
 }
 
 impl Shape {
@@ -265,31 +253,64 @@ impl Shape {
         }
     }
 
-    /// The shape of a product.
-    pub fn times(&self, other: &Shape) -> Shape {
-        let mut shape = self.clone();
-        let mut i: usize = 0;
-        while i < other.over.len() {
-            let factor = other.over[i];
-            shape = raised(shape, factor, true);
-            i += 1;
+    /// One over this shape.
+    fn inverse(&self) -> Shape {
+        Shape {
+            over: copied(&self.under),
+            under: copied(&self.over),
         }
-        let mut j: usize = 0;
-        while j < other.under.len() {
-            let factor = other.under[j];
-            shape = raised(shape, factor, false);
-            j += 1;
+    }
+
+    /// This shape times `base` where `on_top`, and over it otherwise.
+    fn by_base(&self, base: &Base, on_top: bool) -> Shape {
+        if on_top {
+            multiplied(&self.over, &self.under, base)
+        } else {
+            multiplied(&self.under, &self.over, base).inverse()
+        }
+    }
+
+    /// This shape times a dimension where `on_top`, and over it otherwise. A pure dimension
+    /// leaves it as it was.
+    fn by_dimension(&self, dimension: &Dimension, on_top: bool) -> Shape {
+        match sized(dimension) {
+            Sized::Base { base } => self.by_base(&base, on_top),
+            Sized::Pure => self.clone(),
+        }
+    }
+
+    /// This shape times `factor` where `on_top`, and over it otherwise: one power at a time.
+    fn by_factor(&self, factor: &Factor, on_top: bool) -> Shape {
+        let mut shape = self.clone();
+        let mut k: usize = 0;
+        while k < factor.power {
+            shape = shape.by_base(&factor.base, on_top);
+            k += 1;
         }
         shape
     }
 
+    /// This shape times each of `factors` to its power where `on_top`, and over them otherwise.
+    fn by_factors(&self, factors: &[Factor], on_top: bool) -> Shape {
+        let mut shape = self.clone();
+        let mut i: usize = 0;
+        while i < factors.len() {
+            shape = shape.by_factor(&factors[i], on_top);
+            i += 1;
+        }
+        shape
+    }
+
+    /// The shape of a product.
+    pub fn times(&self, other: &Shape) -> Shape {
+        self.by_factors(&other.over, true)
+            .by_factors(&other.under, false)
+    }
+
     /// The shape of a quotient.
     pub fn per(&self, other: &Shape) -> Shape {
-        let inverse = Shape {
-            over: copied(&other.under),
-            under: copied(&other.over),
-        };
-        self.times(&inverse)
+        self.by_factors(&other.over, false)
+            .by_factors(&other.under, true)
     }
 
     /// Two shapes are the same dimension. The order their factors are held in is not part of it.
@@ -299,72 +320,19 @@ impl Shape {
             && within(&self.under, &other.under)
             && within(&other.under, &self.under)
     }
-
-    /// What the shape is, among the kinds a slot can ask for.
-    pub fn kind(&self) -> Kind {
-        if self.over.is_empty() && self.under.is_empty() {
-            return Kind::Pure;
-        }
-        if self.over.len() != 1 || self.over[0].power != 1 {
-            return Kind::Compound;
-        }
-        let top = self.over[0].base;
-        if self.under.is_empty() {
-            return match top {
-                Base::Asset { asset } => Kind::Asset { asset },
-                Base::Contracts => Kind::Contracts,
-                Base::Nanoseconds => Kind::Nanoseconds,
-                Base::Probability => Kind::Probability,
-            };
-        }
-        if self.under.len() != 1 || self.under[0].power != 1 {
-            return Kind::Compound;
-        }
-        match (top, self.under[0].base) {
-            (Base::Asset { asset }, Base::Contracts) => Kind::AssetPerContract { asset },
-            (Base::Asset { asset }, Base::Asset { asset: per }) => {
-                Kind::AssetPerAsset { asset, per }
-            }
-            (Base::Asset { asset: _ }, Base::Nanoseconds)
-            | (Base::Asset { asset: _ }, Base::Probability)
-            | (Base::Contracts, Base::Asset { asset: _ })
-            | (Base::Contracts, Base::Contracts)
-            | (Base::Contracts, Base::Nanoseconds)
-            | (Base::Contracts, Base::Probability)
-            | (Base::Nanoseconds, Base::Asset { asset: _ })
-            | (Base::Nanoseconds, Base::Contracts)
-            | (Base::Nanoseconds, Base::Nanoseconds)
-            | (Base::Nanoseconds, Base::Probability)
-            | (Base::Probability, Base::Asset { asset: _ })
-            | (Base::Probability, Base::Contracts)
-            | (Base::Probability, Base::Nanoseconds)
-            | (Base::Probability, Base::Probability) => Kind::Compound,
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     //! Claims about shapes, on assets only this crate can name.
 
-    use super::{Denominator, Dimension, Kind, Shape, Unit};
-    use crate::amount::Quantum;
-    use crate::name::{Asset, Names};
-    use crate::num::{PosMag, Sign, Q};
+    use super::{Denominator, Dimension, Shape, Unit};
+    use crate::name::{Asset, Scoped};
+    use crate::num::{PosMag, PosQ, Sign, Q};
 
-    struct Assets {
-        dollars: Asset,
-        stablecoin: Asset,
-        bitcoin: Asset,
-    }
-
-    fn assets() -> Assets {
-        let mut names = Names::empty();
-        let registry = names.registry(b"asset");
-        Assets {
-            dollars: names.asset(registry, b"USD"),
-            stablecoin: names.asset(registry, b"USDC"),
-            bitcoin: names.asset(registry, b"BTC"),
+    fn asset(code: &str) -> Dimension {
+        Dimension::Asset {
+            asset: Asset::of(Scoped::of(b"asset", code.as_bytes())),
         }
     }
 
@@ -373,130 +341,131 @@ mod tests {
             Some(dimension) => Denominator::Of { dimension },
             None => Denominator::One,
         };
-        Unit::of(numerator, denominator, Quantum::one())
+        Unit::of(numerator, denominator, PosQ::one())
     }
 
     fn shape(numerator: Dimension, denominator: Option<Dimension>) -> Shape {
         unit(numerator, denominator).shape()
     }
 
+    fn dollars() -> Shape {
+        shape(asset("USD"), None)
+    }
+
+    fn contracts() -> Shape {
+        shape(Dimension::Contracts, None)
+    }
+
+    fn price() -> Shape {
+        shape(asset("USD"), Some(Dimension::Contracts))
+    }
+
     #[test]
     fn a_price_times_a_quantity_is_an_amount() {
-        let a = assets();
-        let price = shape(Dimension::Asset { asset: a.dollars }, Some(Dimension::Contracts));
-        let quantity = shape(Dimension::Contracts, None);
-        assert!(price.kind() == Kind::AssetPerContract { asset: a.dollars });
-        assert!(quantity.kind() == Kind::Contracts);
-        assert!(price.times(&quantity).kind() == Kind::Asset { asset: a.dollars });
-        assert!(quantity.times(&price).kind() == Kind::Asset { asset: a.dollars });
+        assert!(price().times(&contracts()).same(&dollars()));
+        assert!(contracts().times(&price()).same(&dollars()));
+        assert!(!price().same(&dollars()));
+        assert!(!price().same(&contracts()));
     }
 
     #[test]
     fn a_spot_price_is_one_asset_for_another() {
-        let a = assets();
-        let spot = shape(
-            Dimension::Asset { asset: a.dollars },
-            Some(Dimension::Asset { asset: a.bitcoin }),
-        );
-        let coins = shape(Dimension::Asset { asset: a.bitcoin }, None);
-        assert!(
-            spot.kind()
-                == Kind::AssetPerAsset {
-                    asset: a.dollars,
-                    per: a.bitcoin
-                }
-        );
-        assert!(spot.times(&coins).kind() == Kind::Asset { asset: a.dollars });
+        let spot = shape(asset("USD"), Some(asset("BTC")));
+        let coins = shape(asset("BTC"), None);
+        assert!(spot.times(&coins).same(&dollars()));
+        assert!(dollars().per(&coins).same(&spot));
+        assert!(!spot.same(&price()));
+        // The other way up is another shape.
+        assert!(!spot.same(&shape(asset("BTC"), Some(asset("USD")))));
     }
 
     #[test]
     fn a_ratio_and_a_count_are_pure_and_leave_a_shape_as_it_was() {
-        let a = assets();
-        let amount = shape(Dimension::Asset { asset: a.dollars }, None);
         let ratio = shape(Dimension::Ratio, None);
         let count = shape(Dimension::Count, None);
-        assert!(ratio.kind() == Kind::Pure);
-        assert!(count.kind() == Kind::Pure);
-        assert!(ratio.same(&count));
-        assert!(amount.times(&ratio).same(&amount));
-        assert!(count.times(&amount).same(&amount));
-        assert!(shape(Dimension::Asset { asset: a.dollars }, Some(Dimension::Ratio)).same(&amount));
-        assert!(amount.per(&amount).kind() == Kind::Pure);
-        assert!(
-            shape(
-                Dimension::Asset { asset: a.dollars },
-                Some(Dimension::Asset { asset: a.dollars })
-            )
-            .kind()
-                == Kind::Pure
-        );
+        assert!(ratio.same(&Shape::pure()));
+        assert!(count.same(&Shape::pure()));
+        assert!(dollars().times(&ratio).same(&dollars()));
+        assert!(count.times(&dollars()).same(&dollars()));
+        assert!(shape(asset("USD"), Some(Dimension::Ratio)).same(&dollars()));
+        assert!(dollars().per(&dollars()).same(&Shape::pure()));
+        assert!(shape(asset("USD"), Some(asset("USD"))).same(&Shape::pure()));
     }
 
     /// The fee formula a venue states, `coefficient · quantity · price · (1 − price / payout)`,
     /// is an amount only when the price is first made a fraction of the payout.
     #[test]
     fn a_price_is_a_fraction_only_over_a_payout() {
-        let a = assets();
-        let price = shape(Dimension::Asset { asset: a.dollars }, Some(Dimension::Contracts));
-        let payout = price.clone();
-        let quantity = shape(Dimension::Contracts, None);
-        let fraction = price.per(&payout);
-        assert!(fraction.kind() == Kind::Pure);
-        let fee = quantity.times(&price).times(&fraction);
-        assert!(fee.kind() == Kind::Asset { asset: a.dollars });
-        let naive = quantity.times(&price).times(&price);
-        assert!(naive.kind() == Kind::Compound);
-        assert!(!naive.same(&fee));
-        assert!(naive.per(&price).same(&fee));
+        let payout = price();
+        let fraction = price().per(&payout);
+        assert!(fraction.same(&Shape::pure()));
+        let fee = contracts().times(&price()).times(&fraction);
+        assert!(fee.same(&dollars()));
+        let naive = contracts().times(&price()).times(&price());
+        assert!(!naive.same(&dollars()));
+        assert!(naive.per(&price()).same(&dollars()));
     }
 
     #[test]
     fn a_price_is_not_a_probability_and_neither_is_a_fraction() {
-        let a = assets();
-        let price = shape(Dimension::Asset { asset: a.dollars }, Some(Dimension::Contracts));
         let probability = shape(Dimension::Probability, None);
-        let amount = shape(Dimension::Asset { asset: a.dollars }, None);
-        assert!(probability.kind() == Kind::Probability);
-        assert!(!price.same(&probability));
-        assert!(!price.per(&price).same(&probability));
-        assert!(probability.times(&amount).kind() == Kind::Compound);
+        assert!(!price().same(&probability));
+        assert!(!price().per(&price()).same(&probability));
+        assert!(!probability.same(&Shape::pure()));
+        assert!(!probability.times(&dollars()).same(&dollars()));
+        assert!(probability
+            .times(&dollars())
+            .per(&probability)
+            .same(&dollars()));
     }
 
     #[test]
     fn two_assets_are_two_dimensions() {
-        let a = assets();
-        let dollars = shape(Dimension::Asset { asset: a.dollars }, None);
-        let stablecoin = shape(Dimension::Asset { asset: a.stablecoin }, None);
-        assert!(!dollars.same(&stablecoin));
-        assert!(dollars.times(&stablecoin).kind() == Kind::Compound);
-        assert!(dollars.times(&stablecoin).same(&stablecoin.times(&dollars)));
-        assert!(dollars.times(&stablecoin).per(&stablecoin).same(&dollars));
+        let stablecoin = shape(asset("USDC"), None);
+        assert!(!dollars().same(&stablecoin));
+        assert!(dollars()
+            .times(&stablecoin)
+            .same(&stablecoin.times(&dollars())));
+        assert!(dollars()
+            .times(&stablecoin)
+            .per(&stablecoin)
+            .same(&dollars()));
+    }
+
+    /// Any product has a shape, and a power is counted: there is no shape that is only "other".
+    #[test]
+    fn a_shape_is_its_powers() {
+        let squared = dollars().times(&dollars());
+        let cubed = squared.times(&dollars());
+        assert!(!squared.same(&dollars()));
+        assert!(!cubed.same(&squared));
+        assert!(cubed.per(&dollars()).same(&squared));
+        assert!(cubed.per(&squared).same(&dollars()));
+        let inverse_squared = Shape::pure().per(&squared);
+        assert!(!inverse_squared.same(&squared));
+        assert!(inverse_squared.times(&cubed).same(&dollars()));
+        assert!(squared.times(&inverse_squared).same(&Shape::pure()));
     }
 
     #[test]
     fn dividing_by_a_price_gives_contracts() {
-        let a = assets();
-        let price = shape(Dimension::Asset { asset: a.dollars }, Some(Dimension::Contracts));
-        let amount = shape(Dimension::Asset { asset: a.dollars }, None);
-        assert!(amount.per(&price).kind() == Kind::Contracts);
+        assert!(dollars().per(&price()).same(&contracts()));
     }
 
     #[test]
     fn the_scale_is_a_multiplier() {
-        let a = assets();
-        let hundred = PosMag::from_u64(100).expect("a hundred is positive");
+        let hundred = PosMag::from_u64(100).expect("a hundred is not zero");
         let cents = Unit::of(
-            Dimension::Asset { asset: a.dollars },
+            asset("USD"),
             Denominator::Of {
                 dimension: Dimension::Contracts,
             },
-            Quantum::unit_fraction(hundred.clone()),
+            PosQ::unit_fraction(hundred.clone()),
         );
-        let dollars = unit(Dimension::Asset { asset: a.dollars }, Some(Dimension::Contracts));
-        let fifty_three_hundredths =
-            Q::from_u64_ratio(Sign::NonNeg, 53, hundred);
+        let in_dollars = unit(asset("USD"), Some(Dimension::Contracts));
+        let fifty_three_hundredths = Q::from_u64_ratio(Sign::Pos, 53, hundred);
         assert!(cents.quantity(&Q::from_u64(53)) == fifty_three_hundredths);
-        assert!(dollars.quantity(&fifty_three_hundredths) == fifty_three_hundredths);
-        assert!(cents.shape().same(&dollars.shape()));
+        assert!(in_dollars.quantity(&fifty_three_hundredths) == fifty_three_hundredths);
+        assert!(cents.shape().same(&in_dollars.shape()));
     }
 }

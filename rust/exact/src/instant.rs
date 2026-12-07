@@ -5,15 +5,19 @@
 //! seconds has said only that much. Two readings are ordered by their intervals, so a coarse one is
 //! before another only when all of it is.
 //!
+//! The nanoseconds are an integer, as `Schema.lean`'s `ticksNs` is: an instant before the epoch
+//! is a negative one, and there is no latest instant a reading can hold.
+//!
 //! This module holds instants on the UTC scale, which is the scale every entry of the world's
 //! logs is stated on, with `Schema.lean`'s four comparisons, and the two forms a source writes one
 //! in:
 //!
 //! - **a count since the Unix epoch**, in a step the row states (seconds, milliseconds, ...): the
-//!   count times the step must be a whole number of nanoseconds, zero or more;
-//! - **RFC 3339**: `date "T" time offset`, with the offset applied. A second of `60` is refused as
-//!   a leap second, which this scale of 86,400-second days cannot hold. A fraction finer than a
-//!   nanosecond is refused unless its further digits are zeros.
+//!   count times the step must be a whole number of nanoseconds;
+//! - **RFC 3339**: `date "T" time offset`, of the proleptic Gregorian calendar, with the offset
+//!   applied. A second of `60` is refused as a leap second, which this scale of 86,400-second
+//!   days cannot hold. A fraction finer than a nanosecond is refused unless its further digits
+//!   are zeros.
 //!
 //! Both readings are total: bytes or a number that is not an instant in the form give the reason.
 //! A reading gives nanoseconds only. The clock and the precision are the row's to state, and
@@ -21,39 +25,42 @@
 
 use crate::decimal::digit;
 use crate::name::Clock;
-use crate::num::{split_u128, Mag, Q};
+use crate::num::{Cmp, Int, Mag, PosMag, PosQ, Sign, Q};
 
-/// The step a source reports instants in, in nanoseconds. It is positive.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// The step a source reports instants in, in nanoseconds.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Precision {
-    step_ns: u64,
+    step_ns: PosMag,
 }
 
 impl Precision {
-    /// The precision of this step, where the step is not zero.
-    pub fn of(step_ns: u64) -> Option<Precision> {
-        if step_ns == 0 {
-            None
-        } else {
-            Some(Precision { step_ns })
-        }
+    pub fn of(step_ns: PosMag) -> Precision {
+        Precision { step_ns }
     }
 
-    pub fn step_ns(self) -> u64 {
-        self.step_ns
+    pub fn step_ns(&self) -> &PosMag {
+        &self.step_ns
     }
 }
 
-/// A reading of a clock on the UTC scale: the interval `[ticks_ns, ticks_ns + step)`.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// A reading of a clock on the UTC scale: the interval `[ticks_ns, ticks_ns + step)`, in
+/// nanoseconds from the Unix epoch.
+#[derive(Clone, PartialEq, Eq)]
 pub struct UtcInstant {
     clock: Clock,
-    ticks_ns: u64,
+    ticks_ns: Int,
     precision: Precision,
 }
 
+fn at_or_before(left: &Int, right: &Int) -> bool {
+    match left.compare(right) {
+        Cmp::Less | Cmp::Equal => true,
+        Cmp::Greater => false,
+    }
+}
+
 impl UtcInstant {
-    pub(crate) fn on(clock: Clock, ticks_ns: u64, precision: Precision) -> UtcInstant {
+    pub(crate) fn on(clock: Clock, ticks_ns: Int, precision: Precision) -> UtcInstant {
         UtcInstant {
             clock,
             ticks_ns,
@@ -61,87 +68,86 @@ impl UtcInstant {
         }
     }
 
-    pub fn clock(self) -> Clock {
-        self.clock
+    pub fn clock(&self) -> &Clock {
+        &self.clock
     }
 
-    pub fn ticks_ns(self) -> u64 {
-        self.ticks_ns
+    pub fn ticks_ns(&self) -> &Int {
+        &self.ticks_ns
     }
 
-    pub fn precision(self) -> Precision {
-        self.precision
+    pub fn precision(&self) -> &Precision {
+        &self.precision
     }
 
-    /// The end of the interval, which a `u64` may not hold.
-    fn end(self) -> u128 {
-        u128::from(self.ticks_ns) + u128::from(self.precision.step_ns)
+    /// The end of the interval.
+    fn end(&self) -> Int {
+        self.ticks_ns.plus(self.precision.step_ns.as_mag())
     }
 
     /// All of this instant's interval is before the other's begins.
-    pub fn strictly_before(self, other: UtcInstant) -> bool {
-        self.end() <= u128::from(other.ticks_ns)
+    pub fn strictly_before(&self, other: &UtcInstant) -> bool {
+        at_or_before(&self.end(), &other.ticks_ns)
     }
 
     /// Some of this instant's interval is before the other's ends.
-    pub fn possibly_before_or_at(self, other: UtcInstant) -> bool {
-        u128::from(self.ticks_ns) < other.end()
+    pub fn possibly_before_or_at(&self, other: &UtcInstant) -> bool {
+        match self.ticks_ns.compare(&other.end()) {
+            Cmp::Less => true,
+            Cmp::Equal | Cmp::Greater => false,
+        }
     }
 
     /// None of this instant's interval is before `low` begins.
-    pub fn starts_at_or_after(self, low: UtcInstant) -> bool {
-        low.ticks_ns <= self.ticks_ns
+    pub fn starts_at_or_after(&self, low: &UtcInstant) -> bool {
+        at_or_before(&low.ticks_ns, &self.ticks_ns)
     }
 
     /// None of this instant's interval is after `high` ends.
-    pub fn ends_at_or_before(self, high: UtcInstant) -> bool {
-        self.end() <= high.end()
+    pub fn ends_at_or_before(&self, high: &UtcInstant) -> bool {
+        at_or_before(&self.end(), &high.end())
     }
 }
 
 /// What a count since the Unix epoch is, as nanoseconds.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Counted {
-    /// An instant, this many nanoseconds after the epoch.
-    At { ns: u64 },
+    /// An instant, this many nanoseconds from the epoch.
+    At { ns: Int },
     /// The count times the step is not a whole number of nanoseconds.
     NotWhole,
-    /// The count is before the epoch.
-    Negative,
-    /// The count is past what 64 bits of nanoseconds hold (the year 2554).
-    Beyond,
 }
 
 /// A count of `step`s since the Unix epoch, as nanoseconds.
-pub fn counted(count: &Q, step: Precision) -> Counted {
-    let scaled = count.mul(&Q::from_u64(step.step_ns));
-    if scaled.is_negative() {
-        return Counted::Negative;
-    }
-    if !scaled.den().as_mag().is_one() {
-        return Counted::NotWhole;
-    }
-    match scaled.num() {
-        Mag::Small { value } => Counted::At { ns: *value },
-        Mag::Wide { limbs: _ } => Counted::Beyond,
+pub fn counted(count: &Q, step: &Precision) -> Counted {
+    match count.scaled(Sign::Pos, &PosQ::whole(step.step_ns.clone())) {
+        Q::Zero => Counted::At { ns: Int::Zero },
+        Q::Of { sign, size } => {
+            if size.denom().is_one() {
+                Counted::At {
+                    ns: Int::Of {
+                        sign,
+                        mag: size.numer().clone(),
+                    },
+                }
+            } else {
+                Counted::NotWhole
+            }
+        }
     }
 }
 
 /// What the bytes of an RFC 3339 timestamp are, as nanoseconds.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Stamped {
-    /// An instant, this many nanoseconds after the epoch.
-    At { ns: u64 },
+    /// An instant, this many nanoseconds from the epoch.
+    At { ns: Int },
     /// Not a timestamp: `at` is the first position at which the grammar or a field's range fails.
     Malformed { at: usize },
     /// The second is `60`.
     LeapSecond,
-    /// The instant is before the Unix epoch.
-    BeforeEpoch,
     /// The fraction has a digit other than zero past the ninth.
     TooFine,
-    /// The instant is past what 64 bits of nanoseconds hold.
-    Beyond,
 }
 
 /// A field of `width` digits at `at`, or the first position that is not a digit.
@@ -188,10 +194,16 @@ fn days_in_month(year: u64, month: u64) -> u64 {
     }
 }
 
-/// Days from 0000-03-01 to the given date of the proleptic Gregorian calendar, for a year of at
-/// least 1 (so that a January or February counts in the year before without going below zero).
-fn days_from_march_of_year_zero(year: u64, month: u64, day: u64) -> u64 {
-    let counted_year = if month <= 2 { year - 1 } else { year };
+/// Days from the first of March four hundred years before the year 0 to the given date of the
+/// proleptic Gregorian calendar.
+///
+/// The count runs from a March so that a leap day is the last day of its year, and from four
+/// hundred years before the calendar's year 0 so that the January and February of year 0, which
+/// count in the year before, are after its start. Four hundred years are a whole number of days
+/// and of leap cycles, so the dates of a year and of the year four hundred later fall alike.
+fn days_from_origin(year: u64, month: u64, day: u64) -> u64 {
+    let shifted = year + 400;
+    let counted_year = if month <= 2 { shifted - 1 } else { shifted };
     let era = counted_year / 400;
     let year_of_era = counted_year - era * 400;
     let month_from_march = if month > 2 { month - 3 } else { month + 9 };
@@ -200,8 +212,9 @@ fn days_from_march_of_year_zero(year: u64, month: u64, day: u64) -> u64 {
     era * 146_097 + day_of_era
 }
 
-/// Days from 0000-03-01 to 1970-01-01.
-const EPOCH_DAYS: u64 = 719_468;
+/// Days from that origin to 1970-01-01: the 146,097 days of four hundred years, and the 719,468
+/// from the March of year 0.
+const EPOCH_DAYS_FROM_ORIGIN: u64 = 146_097 + 719_468;
 
 /// The fraction's digits from `start` on, as nanoseconds, with whether a digit past the ninth
 /// was other than zero, how many digits there were and where they stop.
@@ -258,7 +271,7 @@ fn scaled_to_nine(ns: u64, count: usize) -> u64 {
     out
 }
 
-/// The instant an RFC 3339 timestamp denotes, as nanoseconds after the Unix epoch.
+/// The instant an RFC 3339 timestamp denotes, as nanoseconds from the Unix epoch.
 pub fn stamped(bytes: &[u8]) -> Stamped {
     // full-date "T" partial-time, at fixed positions.
     let year = match field(bytes, 0, 4) {
@@ -375,31 +388,28 @@ pub fn stamped(bytes: &[u8]) -> Stamped {
         return Stamped::TooFine;
     }
 
-    // The instant. No offset brings the year 0 to the epoch.
-    if year == 0 {
-        return Stamped::BeforeEpoch;
-    }
-    let days = days_from_march_of_year_zero(year, month, day);
-    let local = days * 86_400 + hour * 3600 + minute * 60 + second;
-    let epoch = EPOCH_DAYS * 86_400;
-    let universal = if offset_ahead {
-        if local < offset_seconds {
-            return Stamped::BeforeEpoch;
-        }
-        local - offset_seconds
+    // The instant is the stated date and time less the offset, less the epoch. Both sides are
+    // counted in seconds from the origin, with an offset behind universal time added to the
+    // stated side and one ahead of it to the epoch's, so that one difference of two natural
+    // numbers gives the integer.
+    let stated = days_from_origin(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second;
+    let epoch = EPOCH_DAYS_FROM_ORIGIN * 86_400;
+    let stated_side = if offset_ahead {
+        stated
     } else {
-        local + offset_seconds
+        stated + offset_seconds
     };
-    if universal < epoch {
-        return Stamped::BeforeEpoch;
+    let epoch_side = if offset_ahead {
+        epoch + offset_seconds
+    } else {
+        epoch
+    };
+    let stated_ns =
+        Mag::from_u128(u128::from(stated_side) * 1_000_000_000 + u128::from(fraction_ns));
+    let epoch_ns = Mag::from_u128(u128::from(epoch_side) * 1_000_000_000);
+    Stamped::At {
+        ns: stated_ns.difference(&epoch_ns),
     }
-    let seconds = universal - epoch;
-    let total = u128::from(seconds) * 1_000_000_000 + u128::from(fraction_ns);
-    let parts = split_u128(total);
-    if parts.hi != 0 {
-        return Stamped::Beyond;
-    }
-    Stamped::At { ns: parts.lo }
 }
 
 #[cfg(test)]
@@ -407,20 +417,18 @@ mod tests {
     //! The four comparisons, on readings only this crate can make.
 
     use super::{Precision, UtcInstant};
-    use crate::name::Names;
+    use crate::name::{Clock, Scoped};
+    use crate::num::{Int, Mag, PosMag, Sign};
 
-    fn reading(ticks_ns: u64, step_ns: u64) -> UtcInstant {
-        let mut names = Names::empty();
-        let registry = names.registry(b"clock");
-        let clock = names.clock(registry, b"a clock");
-        let precision = Precision::of(step_ns).expect("a test's step is positive");
-        UtcInstant::on(clock, ticks_ns, precision)
+    fn whole(ns: i64) -> Int {
+        let sign = if ns < 0 { Sign::Neg } else { Sign::Pos };
+        Int::of(sign, Mag::from_u64(ns.unsigned_abs()))
     }
 
-    #[test]
-    fn a_step_of_zero_is_no_precision() {
-        assert!(Precision::of(0).is_none());
-        assert!(Precision::of(1).is_some());
+    fn reading(ticks_ns: i64, step_ns: u64) -> UtcInstant {
+        let clock = Clock::of(Scoped::of(b"clock", b"a clock"));
+        let step = PosMag::from_u64(step_ns).expect("a test's step is not zero");
+        UtcInstant::on(clock, whole(ticks_ns), Precision::of(step))
     }
 
     /// A coarse reading is before another only when all of its interval is.
@@ -429,11 +437,11 @@ mod tests {
         let nine_to_eleven = reading(9, 2);
         let ten = reading(10, 1);
         let eleven = reading(11, 1);
-        assert!(!nine_to_eleven.strictly_before(ten));
-        assert!(nine_to_eleven.strictly_before(eleven));
-        assert!(nine_to_eleven.possibly_before_or_at(ten));
-        assert!(ten.possibly_before_or_at(nine_to_eleven));
-        assert!(!eleven.possibly_before_or_at(nine_to_eleven));
+        assert!(!nine_to_eleven.strictly_before(&ten));
+        assert!(nine_to_eleven.strictly_before(&eleven));
+        assert!(nine_to_eleven.possibly_before_or_at(&ten));
+        assert!(ten.possibly_before_or_at(&nine_to_eleven));
+        assert!(!eleven.possibly_before_or_at(&nine_to_eleven));
     }
 
     /// The control `Evidence.lean` states: `[9, 11)` overlaps a window that begins at 10 and is
@@ -443,21 +451,36 @@ mod tests {
         let bound = reading(10, 1);
         let straddles_start = reading(9, 2);
         let straddles_end = reading(10, 2);
-        assert!(bound.possibly_before_or_at(straddles_start));
-        assert!(!straddles_start.starts_at_or_after(bound));
-        assert!(!straddles_end.ends_at_or_before(bound));
-        assert!(bound.starts_at_or_after(bound));
-        assert!(bound.ends_at_or_before(bound));
+        assert!(bound.possibly_before_or_at(&straddles_start));
+        assert!(!straddles_start.starts_at_or_after(&bound));
+        assert!(!straddles_end.ends_at_or_before(&bound));
+        assert!(bound.starts_at_or_after(&bound));
+        assert!(bound.ends_at_or_before(&bound));
     }
 
-    /// An interval that ends past what 64 bits hold is still compared by its true end.
+    /// An interval that straddles the epoch is ordered as any other is.
     #[test]
-    fn an_end_past_a_word_is_not_wrapped() {
-        let last = reading(u64::MAX, u64::MAX);
+    fn the_epoch_is_one_instant_among_the_others() {
+        let before = reading(-5, 2);
+        let straddling = reading(-1, 2);
+        let after = reading(1, 1);
+        assert!(before.strictly_before(&straddling));
+        assert!(!straddling.strictly_before(&reading(0, 1)));
+        assert!(straddling.strictly_before(&after));
+        assert!(before.strictly_before(&after));
+        assert!(!after.possibly_before_or_at(&before));
+        assert!(straddling.starts_at_or_after(&before));
+        assert!(!before.starts_at_or_after(&straddling));
+    }
+
+    /// An interval's end is its true end, whatever the size of the numbers.
+    #[test]
+    fn an_end_past_a_word_is_its_true_end() {
+        let last = reading(i64::MAX, u64::MAX);
         let first = reading(0, 1);
-        assert!(!last.strictly_before(first));
-        assert!(first.strictly_before(last));
-        assert!(first.ends_at_or_before(last));
-        assert!(!last.ends_at_or_before(first));
+        assert!(!last.strictly_before(&first));
+        assert!(first.strictly_before(&last));
+        assert!(first.ends_at_or_before(&last));
+        assert!(!last.ends_at_or_before(&first));
     }
 }

@@ -1,20 +1,39 @@
-//! Exact total arithmetic: sign-and-magnitude rationals over unsigned words with growable wide
-//! promotion (`Plan §1.4`, `§3.1`, `World/Amount.lean`).
+//! Exact arithmetic on the naturals, the integers and the rationals.
 //!
-//! Design invariants:
-//! - `#![no_std]` + `alloc::vec::Vec` only; zero `unsafe`, zero `?`, zero `as`, zero floats,
-//!   zero signed arithmetic, zero wrapping/saturating ops, zero default arms.
-//! - Every natural number `n ∈ ℕ` has one canonical `Mag` representation:
-//!   - `Small { value }` for `n < 2^64`;
-//!   - `Wide { limbs }` (little-endian base `2^64`) with `limbs.len() >= 2` and top limb `!= 0`.
-//! - Every rational `q ∈ ℚ` has one canonical `Q` representation:
-//!   - `den.mag > 0` (`PosMag`);
-//!   - if `num == 0`, then `sign == Sign::NonNeg` and `den == 1`;
-//!   - `gcd(num, den) == 1`.
+//! Each type has one value for each number it holds, and no value that is not a number:
+//!
+//! | Type | Holds | As |
+//! |---|---|---|
+//! | `Mag` | a natural number | `Small` below 2^64; `Wide` at or above, as little-endian limbs of base 2^64, two at least, the top one not zero |
+//! | `PosMag` | a natural number that is not zero | a `Mag` |
+//! | `Int` | an integer | zero, or a sign and a `PosMag` |
+//! | `PosQ` | a positive rational | a `PosMag` over a `PosMag` with no common factor |
+//! | `Q` | a rational | zero, or a sign and a `PosQ` |
+//!
+//! So zero has no sign and no denominator, a denominator is not zero, and two values are equal
+//! exactly when the numbers are. Only this module makes a `Wide`, a `PosMag` or a `PosQ`.
+//!
+//! No function here answers for a case that cannot occur, and none has a case it cannot answer.
+//! Where a later step needs a fact, the step that establishes it hands it on in its result:
+//!
+//! - a difference is an `Int`, so whether it is negative is read from it and never assumed;
+//! - a divisor is a `PosMag` or a `PosQ`, so there is no quotient by zero to make up;
+//! - a fraction is brought to lowest terms by Euclid's algorithm carrying how the two numbers
+//!   are made of the pair it has come down to, so the reduced numbers are sums and products of
+//!   positive ones and nothing is divided by a common factor afterwards;
+//! - rounding reads the whole number at or below, and where the rest stands against a half.
+//!
+//! What is left for the proof alone: that a `Wide` is canonical, that a `PosMag` is not zero and
+//! a `PosQ` is in lowest terms, each of which this module's operations keep; and that the machine
+//! operations they use (an index within its slice, a sum within its word, a division by a word of
+//! a `PosMag`) are within their bounds.
+//!
+//! No `unsafe`, no `as`, no float, no signed machine arithmetic, no wrapping or saturating
+//! operation, and no default arm.
 
 use alloc::vec::Vec;
 
-/// Three-way total ordering enum (local positive MECE type).
+/// How one number stands to another.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Cmp {
     Less,
@@ -22,39 +41,40 @@ pub enum Cmp {
     Greater,
 }
 
-/// Sign of a rational number (`0` is always `Sign::NonNeg`).
+/// The sign of a number that is not zero.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Sign {
-    NonNeg,
+    Pos,
     Neg,
 }
 
 impl Sign {
     pub fn flip(self) -> Sign {
         match self {
-            Sign::NonNeg => Sign::Neg,
-            Sign::Neg => Sign::NonNeg,
+            Sign::Pos => Sign::Neg,
+            Sign::Neg => Sign::Pos,
         }
     }
 
-    pub fn combine(self, other: Sign) -> Sign {
+    /// The sign of a product.
+    pub fn times(self, other: Sign) -> Sign {
         match (self, other) {
-            (Sign::NonNeg, Sign::NonNeg) => Sign::NonNeg,
-            (Sign::Neg, Sign::Neg) => Sign::NonNeg,
-            (Sign::NonNeg, Sign::Neg) => Sign::Neg,
-            (Sign::Neg, Sign::NonNeg) => Sign::Neg,
+            (Sign::Pos, Sign::Pos) => Sign::Pos,
+            (Sign::Neg, Sign::Neg) => Sign::Pos,
+            (Sign::Pos, Sign::Neg) => Sign::Neg,
+            (Sign::Neg, Sign::Pos) => Sign::Neg,
         }
     }
 }
 
-/// Exact low and high `u64` words of a `u128`.
+/// The low and high words of a `u128`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct U128Parts {
     pub lo: u64,
     pub hi: u64,
 }
 
-/// Split a `u128` into `(lo, hi)` without `as` casts.
+/// A `u128` as its two words.
 pub fn split_u128(x: u128) -> U128Parts {
     let b = x.to_le_bytes();
     let lo = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
@@ -62,36 +82,71 @@ pub fn split_u128(x: u128) -> U128Parts {
     U128Parts { lo, hi }
 }
 
-/// Join `(lo, hi)` into `lo + hi * 2^64` without `as` casts.
+/// `lo + hi · 2^64`.
 pub fn join_u128(lo: u64, hi: u64) -> u128 {
     let lb = lo.to_le_bytes();
     let hb = hi.to_le_bytes();
     u128::from_le_bytes([
-        lb[0], lb[1], lb[2], lb[3], lb[4], lb[5], lb[6], lb[7], hb[0], hb[1], hb[2], hb[3],
-        hb[4], hb[5], hb[6], hb[7],
+        lb[0], lb[1], lb[2], lb[3], lb[4], lb[5], lb[6], lb[7], hb[0], hb[1], hb[2], hb[3], hb[4],
+        hb[5], hb[6], hb[7],
     ])
 }
 
-/// Arbitrary-precision unsigned natural number with a zero-allocation `Small` fast path and a
-/// canonical little-endian base-`2^64` `Wide` path.
+/// These words and one more after them.
+fn and_then(mut words: Vec<u64>, word: u64) -> Vec<u64> {
+    words.push(word);
+    words
+}
+
+/// `count` words of zero.
+fn zeros(count: usize) -> Vec<u64> {
+    let mut words: Vec<u64> = Vec::new();
+    let mut i: usize = 0;
+    while i < count {
+        words.push(0);
+        i += 1;
+    }
+    words
+}
+
+/// The limbs of a natural number at or above 2^64: little-endian, base 2^64, two at least, the
+/// top one not zero. Only this module makes one.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Limbs {
+    words: Vec<u64>,
+}
+
+/// A natural number.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Mag {
     Small { value: u64 },
-    Wide { limbs: Vec<u64> },
+    Wide { limbs: Limbs },
 }
 
-/// Quotient and remainder of unsigned division.
+/// A quotient and a remainder: `dividend = quot · divisor + rem`, and `rem < divisor`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DivRem {
     pub quot: Mag,
     pub rem: Mag,
 }
 
-/// Signed difference `(sign, |a - b|)` of two unsigned magnitudes.
-#[derive(Clone, PartialEq, Eq)]
-pub struct SignedDiff {
-    pub sign: Sign,
-    pub mag: Mag,
+/// `2^(64 · len) − value`, where `words` are the `len` limbs of `value`. The last carry is kept,
+/// so the result is that number whatever the limbs are.
+fn radix_complement(words: &[u64]) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    let mut carry: u128 = 1;
+    let mut i: usize = 0;
+    while i < words.len() {
+        let flipped = u64::MAX - words[i];
+        let parts = split_u128(u128::from(flipped) + carry);
+        out.push(parts.lo);
+        carry = u128::from(parts.hi);
+        i += 1;
+    }
+    if carry > 0 {
+        out.push(split_u128(carry).lo);
+    }
+    out
 }
 
 impl Mag {
@@ -112,48 +167,49 @@ impl Mag {
         if parts.hi == 0 {
             Mag::Small { value: parts.lo }
         } else {
-            let pair = [parts.lo, parts.hi];
-            let mut limbs: Vec<u64> = Vec::new();
-            let mut k: usize = 0;
-            while k < 2 {
-                limbs.push(pair[k]);
-                k += 1;
+            Mag::Wide {
+                limbs: Limbs {
+                    words: and_then(and_then(Vec::new(), parts.lo), parts.hi),
+                },
             }
-            Mag::Wide { limbs }
         }
     }
 
-    /// Normalize little-endian limbs into canonical `Mag` (trimming high zero limbs).
-    pub fn from_limbs(limbs: Vec<u64>) -> Mag {
-        let mut trimmed_len = limbs.len();
-        while trimmed_len > 0 {
-            if limbs[trimmed_len - 1] == 0 {
-                trimmed_len -= 1;
+    /// The number these little-endian limbs of base 2^64 are, whatever zeros stand at the top.
+    pub fn from_limbs(words: Vec<u64>) -> Mag {
+        let mut kept = words.len();
+        while kept > 0 {
+            if words[kept - 1] == 0 {
+                kept -= 1;
             } else {
                 break;
             }
         }
-        if trimmed_len == 0 {
+        if kept == 0 {
             Mag::Small { value: 0 }
-        } else if trimmed_len == 1 {
-            Mag::Small { value: limbs[0] }
-        } else if trimmed_len == limbs.len() {
-            Mag::Wide { limbs }
+        } else if kept == 1 {
+            Mag::Small { value: words[0] }
+        } else if kept == words.len() {
+            Mag::Wide {
+                limbs: Limbs { words },
+            }
         } else {
             let mut out: Vec<u64> = Vec::new();
             let mut i: usize = 0;
-            while i < trimmed_len {
-                out.push(limbs[i]);
+            while i < kept {
+                out.push(words[i]);
                 i += 1;
             }
-            Mag::Wide { limbs: out }
+            Mag::Wide {
+                limbs: Limbs { words: out },
+            }
         }
     }
 
     pub fn is_zero(&self) -> bool {
         match self {
             Mag::Small { value } => *value == 0,
-            Mag::Wide { limbs } => limbs.is_empty(),
+            Mag::Wide { limbs: _ } => false,
         }
     }
 
@@ -167,16 +223,11 @@ impl Mag {
     pub fn is_even(&self) -> bool {
         match self {
             Mag::Small { value } => (*value & 1) == 0,
-            Mag::Wide { limbs } => {
-                if limbs.is_empty() {
-                    true
-                } else {
-                    (limbs[0] & 1) == 0
-                }
-            }
+            Mag::Wide { limbs } => (limbs.words[0] & 1) == 0,
         }
     }
 
+    /// How many limbs the number has: none for zero.
     pub fn limb_len(&self) -> usize {
         match self {
             Mag::Small { value } => {
@@ -186,10 +237,11 @@ impl Mag {
                     1
                 }
             }
-            Mag::Wide { limbs } => limbs.len(),
+            Mag::Wide { limbs } => limbs.words.len(),
         }
     }
 
+    /// The limb at `index`, which past the top is zero.
     pub fn limb_at(&self, index: usize) -> u64 {
         match self {
             Mag::Small { value } => {
@@ -200,8 +252,8 @@ impl Mag {
                 }
             }
             Mag::Wide { limbs } => {
-                if index < limbs.len() {
-                    limbs[index]
+                if index < limbs.words.len() {
+                    limbs.words[index]
                 } else {
                     0
                 }
@@ -209,7 +261,6 @@ impl Mag {
         }
     }
 
-    /// Total ordering on canonical `Mag`.
     pub fn compare(&self, other: &Mag) -> Cmp {
         match (self, other) {
             (Mag::Small { value: a }, Mag::Small { value: b }) => {
@@ -224,19 +275,19 @@ impl Mag {
             (Mag::Small { value: _ }, Mag::Wide { limbs: _ }) => Cmp::Less,
             (Mag::Wide { limbs: _ }, Mag::Small { value: _ }) => Cmp::Greater,
             (Mag::Wide { limbs: a }, Mag::Wide { limbs: b }) => {
-                if a.len() < b.len() {
+                if a.words.len() < b.words.len() {
                     return Cmp::Less;
                 }
-                if a.len() > b.len() {
+                if a.words.len() > b.words.len() {
                     return Cmp::Greater;
                 }
-                let mut idx = a.len();
+                let mut idx = a.words.len();
                 while idx > 0 {
                     idx -= 1;
-                    if a[idx] < b[idx] {
+                    if a.words[idx] < b.words[idx] {
                         return Cmp::Less;
                     }
-                    if a[idx] > b[idx] {
+                    if a.words[idx] > b.words[idx] {
                         return Cmp::Greater;
                     }
                 }
@@ -245,18 +296,12 @@ impl Mag {
         }
     }
 
-    /// Exact unsigned addition with automatic promotion from `Small` to `Wide`.
     pub fn add(&self, other: &Mag) -> Mag {
         match (self, other) {
-            (Mag::Small { value: a }, Mag::Small { value: b }) => {
-                match a.checked_add(*b) {
-                    Some(sum) => Mag::Small { value: sum },
-                    None => {
-                        let wide = u128::from(*a) + u128::from(*b);
-                        Mag::from_u128(wide)
-                    }
-                }
-            }
+            (Mag::Small { value: a }, Mag::Small { value: b }) => match a.checked_add(*b) {
+                Some(sum) => Mag::Small { value: sum },
+                None => Mag::from_u128(u128::from(*a) + u128::from(*b)),
+            },
             (Mag::Small { value: _ }, Mag::Wide { limbs: _ })
             | (Mag::Wide { limbs: _ }, Mag::Small { value: _ })
             | (Mag::Wide { limbs: _ }, Mag::Wide { limbs: _ }) => {
@@ -274,89 +319,82 @@ impl Mag {
                     i += 1;
                 }
                 if carry > 0 {
-                    let parts = split_u128(carry);
-                    out.push(parts.lo);
+                    out.push(split_u128(carry).lo);
                 }
                 Mag::from_limbs(out)
             }
         }
     }
 
-    /// Exact subtraction assuming `self >= other`; returns `0` if `self < other` (total).
-    pub fn sub_ge(&self, other: &Mag) -> Mag {
-        match self.compare(other) {
-            Cmp::Less | Cmp::Equal => Mag::zero(),
-            Cmp::Greater => match (self, other) {
-                (Mag::Small { value: a }, Mag::Small { value: b }) => Mag::Small { value: *a - *b },
-                (Mag::Small { value: _ }, Mag::Wide { limbs: _ }) => Mag::zero(),
-                (Mag::Wide { limbs: _ }, Mag::Small { value: _ })
-                | (Mag::Wide { limbs: _ }, Mag::Wide { limbs: _ }) => {
-                    let len = self.limb_len();
-                    let mut out: Vec<u64> = Vec::new();
-                    let mut borrow: u128 = 0;
-                    let mut i: usize = 0;
-                    while i < len {
-                        let a_i = u128::from(self.limb_at(i));
-                        let b_i = u128::from(other.limb_at(i)) + borrow;
-                        if a_i >= b_i {
-                            let parts = split_u128(a_i - b_i);
-                            out.push(parts.lo);
-                            borrow = 0;
-                        } else {
-                            let base: u128 = join_u128(0, 1);
-                            let diff = (base + a_i) - b_i;
-                            let parts = split_u128(diff);
-                            out.push(parts.lo);
-                            borrow = 1;
-                        }
-                        i += 1;
-                    }
-                    Mag::from_limbs(out)
-                }
-            },
-        }
-    }
-
-    /// Exact total signed difference `self - other`.
-    pub fn sub_signed(&self, other: &Mag) -> SignedDiff {
-        match self.compare(other) {
-            Cmp::Equal => SignedDiff {
-                sign: Sign::NonNeg,
-                mag: Mag::zero(),
-            },
-            Cmp::Greater => SignedDiff {
-                sign: Sign::NonNeg,
-                mag: self.sub_ge(other),
-            },
-            Cmp::Less => SignedDiff {
-                sign: Sign::Neg,
-                mag: other.sub_ge(self),
-            },
-        }
-    }
-
-    /// Exact unsigned multiplication with `u128` fast path and schoolbook `Wide` promotion.
-    pub fn mul(&self, other: &Mag) -> Mag {
-        if self.is_zero() || other.is_zero() {
-            return Mag::zero();
-        }
+    /// `self − other`, as the integer it is.
+    ///
+    /// The limbs are subtracted with a borrow. A borrow left at the end means the difference is
+    /// negative, and its size is then the radix complement of what the limbs hold.
+    pub fn difference(&self, other: &Mag) -> Int {
         match (self, other) {
             (Mag::Small { value: a }, Mag::Small { value: b }) => {
-                let prod = u128::from(*a) * u128::from(*b);
-                Mag::from_u128(prod)
+                if *a >= *b {
+                    Int::of(Sign::Pos, Mag::Small { value: *a - *b })
+                } else {
+                    Int::of(Sign::Neg, Mag::Small { value: *b - *a })
+                }
             }
             (Mag::Small { value: _ }, Mag::Wide { limbs: _ })
             | (Mag::Wide { limbs: _ }, Mag::Small { value: _ })
             | (Mag::Wide { limbs: _ }, Mag::Wide { limbs: _ }) => {
                 let len_a = self.limb_len();
                 let len_b = other.limb_len();
-                let total_len = len_a + len_b;
+                let max_len = if len_a >= len_b { len_a } else { len_b };
+                let base: u128 = join_u128(0, 1);
                 let mut out: Vec<u64> = Vec::new();
-                let mut z: usize = 0;
-                while z < total_len {
-                    out.push(0);
-                    z += 1;
+                let mut borrow: u128 = 0;
+                let mut i: usize = 0;
+                while i < max_len {
+                    let a_i = u128::from(self.limb_at(i));
+                    let b_i = u128::from(other.limb_at(i)) + borrow;
+                    if a_i >= b_i {
+                        out.push(split_u128(a_i - b_i).lo);
+                        borrow = 0;
+                    } else {
+                        out.push(split_u128((base + a_i) - b_i).lo);
+                        borrow = 1;
+                    }
+                    i += 1;
                 }
+                if borrow == 0 {
+                    Int::of(Sign::Pos, Mag::from_limbs(out))
+                } else {
+                    Int::of(Sign::Neg, Mag::from_limbs(radix_complement(&out)))
+                }
+            }
+        }
+    }
+
+    /// `self − other`, where that is a natural number.
+    pub fn minus(&self, other: &Mag) -> Option<Mag> {
+        match self.difference(other) {
+            Int::Zero => Some(Mag::zero()),
+            Int::Of { sign, mag } => match sign {
+                Sign::Pos => Some(mag.into_mag()),
+                Sign::Neg => None,
+            },
+        }
+    }
+
+    pub fn mul(&self, other: &Mag) -> Mag {
+        if self.is_zero() || other.is_zero() {
+            return Mag::zero();
+        }
+        match (self, other) {
+            (Mag::Small { value: a }, Mag::Small { value: b }) => {
+                Mag::from_u128(u128::from(*a) * u128::from(*b))
+            }
+            (Mag::Small { value: _ }, Mag::Wide { limbs: _ })
+            | (Mag::Wide { limbs: _ }, Mag::Small { value: _ })
+            | (Mag::Wide { limbs: _ }, Mag::Wide { limbs: _ }) => {
+                let len_a = self.limb_len();
+                let len_b = other.limb_len();
+                let mut out = zeros(len_a + len_b);
                 let mut i: usize = 0;
                 while i < len_a {
                     let a_i = u128::from(self.limb_at(i));
@@ -370,8 +408,7 @@ impl Mag {
                         carry = u128::from(parts.hi);
                         j += 1;
                     }
-                    let parts = split_u128(carry);
-                    out[i + len_b] = parts.lo;
+                    out[i + len_b] = split_u128(carry).lo;
                     i += 1;
                 }
                 Mag::from_limbs(out)
@@ -379,19 +416,14 @@ impl Mag {
         }
     }
 
-    /// Multiply by `2` and add `bit` (`0` or `1`).
-    fn shl1_add_bit(&self, bit: u64) -> Mag {
-        if self.is_zero() {
-            return Mag::Small { value: bit };
-        }
+    /// Twice this, and one more where `and_one`.
+    fn twice_plus(&self, and_one: bool) -> Mag {
         let len = self.limb_len();
         let mut out: Vec<u64> = Vec::new();
-        let mut carry: u64 = bit;
+        let mut carry: u64 = if and_one { 1 } else { 0 };
         let mut i: usize = 0;
         while i < len {
-            let limb = self.limb_at(i);
-            let shifted = u128::from(limb) * 2 + u128::from(carry);
-            let parts = split_u128(shifted);
+            let parts = split_u128(u128::from(self.limb_at(i)) * 2 + u128::from(carry));
             out.push(parts.lo);
             carry = parts.hi;
             i += 1;
@@ -402,128 +434,74 @@ impl Mag {
         Mag::from_limbs(out)
     }
 
-    /// Exact unsigned Euclidean division `(quot, rem)`.
-    /// Total: returns `(0, 0)` when `divisor == 0`; callers using `PosMag` guarantee `divisor > 0`.
-    pub fn div_rem(&self, divisor: &Mag) -> DivRem {
-        if divisor.is_zero() {
-            return DivRem {
-                quot: Mag::zero(),
-                rem: Mag::zero(),
-            };
-        }
-        match self.compare(divisor) {
-            Cmp::Less => {
-                return DivRem {
-                    quot: Mag::zero(),
-                    rem: self.clone(),
-                };
-            }
-            Cmp::Equal => {
-                return DivRem {
-                    quot: Mag::one(),
-                    rem: Mag::zero(),
-                };
-            }
-            Cmp::Greater => {}
-        }
-        match (self, divisor) {
+    /// The quotient and the remainder of this by a number that is not zero.
+    pub fn div_rem(&self, divisor: &PosMag) -> DivRem {
+        match (self, divisor.as_mag()) {
             (Mag::Small { value: a }, Mag::Small { value: b }) => DivRem {
                 quot: Mag::Small { value: *a / *b },
                 rem: Mag::Small { value: *a % *b },
             },
-            (Mag::Wide { limbs }, Mag::Small { value: d }) => {
-                let d128 = u128::from(*d);
-                let len = limbs.len();
-                let mut q_limbs: Vec<u64> = Vec::new();
-                let mut z: usize = 0;
-                while z < len {
-                    q_limbs.push(0);
-                    z += 1;
-                }
-                let mut rem: u64 = 0;
-                let mut idx = len;
-                while idx > 0 {
-                    idx -= 1;
-                    let cur = join_u128(limbs[idx], rem);
-                    let q_val = cur / d128;
-                    let r_val = cur % d128;
-                    q_limbs[idx] = split_u128(q_val).lo;
-                    rem = split_u128(r_val).lo;
-                }
-                DivRem {
-                    quot: Mag::from_limbs(q_limbs),
-                    rem: Mag::Small { value: rem },
-                }
-            }
+            // A number below 2^64 by one at or above it.
             (Mag::Small { value: _ }, Mag::Wide { limbs: _ }) => DivRem {
                 quot: Mag::zero(),
                 rem: self.clone(),
             },
-            (Mag::Wide { limbs }, Mag::Wide { limbs: _ }) => {
-                let len = limbs.len();
-                let mut q_limbs: Vec<u64> = Vec::new();
-                let mut z: usize = 0;
-                while z < len {
-                    q_limbs.push(0);
-                    z += 1;
-                }
-                let mut rem = Mag::zero();
-                let mut limb_idx = len;
-                while limb_idx > 0 {
-                    limb_idx -= 1;
-                    let word = limbs[limb_idx];
-                    let mut bit_idx: u32 = 64;
-                    let mut q_word: u64 = 0;
-                    while bit_idx > 0 {
-                        bit_idx -= 1;
-                        let bit = (word >> bit_idx) & 1;
-                        rem = rem.shl1_add_bit(bit);
-                        match rem.compare(divisor) {
-                            Cmp::Greater | Cmp::Equal => {
-                                rem = rem.sub_ge(divisor);
-                                q_word |= 1u64 << bit_idx;
-                            }
-                            Cmp::Less => {}
-                        }
-                    }
-                    q_limbs[limb_idx] = q_word;
+            // By one word: a limb at a time from the top, carrying the remainder down.
+            (Mag::Wide { limbs }, Mag::Small { value: d }) => {
+                let by = u128::from(*d);
+                let len = limbs.words.len();
+                let mut quot = zeros(len);
+                let mut rem: u64 = 0;
+                let mut idx = len;
+                while idx > 0 {
+                    idx -= 1;
+                    let cur = join_u128(limbs.words[idx], rem);
+                    quot[idx] = split_u128(cur / by).lo;
+                    rem = split_u128(cur % by).lo;
                 }
                 DivRem {
-                    quot: Mag::from_limbs(q_limbs),
+                    quot: Mag::from_limbs(quot),
+                    rem: Mag::Small { value: rem },
+                }
+            }
+            // By several: a bit at a time from the top. The remainder is doubled and takes the
+            // next bit; where the divisor can be taken from it, it is, and that bit of the
+            // quotient is one.
+            (Mag::Wide { limbs }, Mag::Wide { limbs: _ }) => {
+                let len = limbs.words.len();
+                let mut quot = zeros(len);
+                let mut rem = Mag::zero();
+                let mut idx = len;
+                while idx > 0 {
+                    idx -= 1;
+                    let word = limbs.words[idx];
+                    let mut bit: u32 = 64;
+                    let mut quot_word: u64 = 0;
+                    while bit > 0 {
+                        bit -= 1;
+                        let next = rem.twice_plus(((word >> bit) & 1) == 1);
+                        match next.minus(divisor.as_mag()) {
+                            Some(less) => {
+                                rem = less;
+                                quot_word |= 1u64 << bit;
+                            }
+                            None => {
+                                rem = next;
+                            }
+                        }
+                    }
+                    quot[idx] = quot_word;
+                }
+                DivRem {
+                    quot: Mag::from_limbs(quot),
                     rem,
                 }
             }
         }
     }
-
-    /// Exact Euclidean greatest common divisor.
-    pub fn gcd(&self, other: &Mag) -> Mag {
-        let mut a = self.clone();
-        let mut b = other.clone();
-        while !b.is_zero() {
-            match (&a, &b) {
-                (Mag::Small { value: mut x }, Mag::Small { value: mut y }) => {
-                    while y != 0 {
-                        let r = x % y;
-                        x = y;
-                        y = r;
-                    }
-                    return Mag::Small { value: x };
-                }
-                (Mag::Small { value: _ }, Mag::Wide { limbs: _ })
-                | (Mag::Wide { limbs: _ }, Mag::Small { value: _ })
-                | (Mag::Wide { limbs: _ }, Mag::Wide { limbs: _ }) => {
-                    let dr = a.div_rem(&b);
-                    a = b;
-                    b = dr.rem;
-                }
-            }
-        }
-        a
-    }
 }
 
-/// A strictly positive unsigned natural number (`value >= 1`), guaranteed by construction.
+/// A natural number that is not zero.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PosMag {
     mag: Mag,
@@ -534,7 +512,7 @@ impl PosMag {
         PosMag { mag: Mag::one() }
     }
 
-    /// Construct from a `u64`, returning `None` iff `value == 0`.
+    /// This word, where it is not zero.
     pub fn from_u64(value: u64) -> Option<PosMag> {
         if value == 0 {
             None
@@ -545,7 +523,7 @@ impl PosMag {
         }
     }
 
-    /// Construct from a `Mag`, returning `None` iff `mag == 0`.
+    /// This number, where it is not zero.
     pub fn from_mag(mag: Mag) -> Option<PosMag> {
         if mag.is_zero() {
             None
@@ -558,199 +536,414 @@ impl PosMag {
         &self.mag
     }
 
+    pub fn into_mag(self) -> Mag {
+        self.mag
+    }
+
+    pub fn is_one(&self) -> bool {
+        self.mag.is_one()
+    }
+
+    pub fn compare(&self, other: &PosMag) -> Cmp {
+        self.mag.compare(&other.mag)
+    }
+
+    /// A product of two numbers that are not zero is not zero.
     pub fn mul(&self, other: &PosMag) -> PosMag {
         PosMag {
             mag: self.mag.mul(&other.mag),
         }
     }
+
+    /// This and a natural number more, which is not zero either.
+    pub fn plus(&self, more: &Mag) -> PosMag {
+        PosMag {
+            mag: self.mag.add(more),
+        }
+    }
 }
 
-/// Exact canonical rational `Q = sign * num / den` with `den > 0`, `gcd(num, den) = 1`, and
-/// `num == 0 ==> sign == Sign::NonNeg && den == 1`.
+/// An integer: zero, or a sign and a size.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Q {
-    sign: Sign,
-    numer: Mag,
-    denom: PosMag,
+pub enum Int {
+    Zero,
+    Of { sign: Sign, mag: PosMag },
 }
 
-/// Signed integer step (`sign * mag`, with `0` always `Sign::NonNeg`) produced by rounding.
-#[derive(Clone, PartialEq, Eq)]
-pub struct SignedInt {
-    pub sign: Sign,
-    pub mag: Mag,
-}
-
-impl SignedInt {
-    pub fn zero() -> SignedInt {
-        SignedInt {
-            sign: Sign::NonNeg,
-            mag: Mag::zero(),
+impl Int {
+    /// The integer of this sign and size, which is zero where the size is.
+    pub fn of(sign: Sign, mag: Mag) -> Int {
+        match PosMag::from_mag(mag) {
+            None => Int::Zero,
+            Some(mag) => Int::Of { sign, mag },
         }
     }
 
     pub fn is_even(&self) -> bool {
-        self.mag.is_even()
+        match self {
+            Int::Zero => true,
+            Int::Of { sign: _, mag } => mag.as_mag().is_even(),
+        }
     }
 
-    pub fn add_one(&self) -> SignedInt {
-        match self.sign {
-            Sign::NonNeg => SignedInt {
-                sign: Sign::NonNeg,
-                mag: self.mag.add(&Mag::one()),
+    /// This and a natural number more.
+    pub fn plus(&self, more: &Mag) -> Int {
+        match self {
+            Int::Zero => Int::of(Sign::Pos, more.clone()),
+            Int::Of { sign, mag } => match sign {
+                Sign::Pos => Int::Of {
+                    sign: Sign::Pos,
+                    mag: mag.plus(more),
+                },
+                Sign::Neg => more.difference(mag.as_mag()),
             },
-            Sign::Neg => {
-                if self.mag.is_one() {
-                    SignedInt::zero()
-                } else {
-                    SignedInt {
-                        sign: Sign::Neg,
-                        mag: self.mag.sub_ge(&Mag::one()),
-                    }
-                }
-            }
+        }
+    }
+
+    pub fn plus_one(&self) -> Int {
+        self.plus(&Mag::one())
+    }
+
+    pub fn compare(&self, other: &Int) -> Cmp {
+        match self {
+            Int::Zero => match other {
+                Int::Zero => Cmp::Equal,
+                Int::Of { sign, mag: _ } => match sign {
+                    Sign::Pos => Cmp::Less,
+                    Sign::Neg => Cmp::Greater,
+                },
+            },
+            Int::Of { sign, mag } => match other {
+                Int::Zero => match sign {
+                    Sign::Pos => Cmp::Greater,
+                    Sign::Neg => Cmp::Less,
+                },
+                Int::Of {
+                    sign: other_sign,
+                    mag: other_mag,
+                } => match (*sign, *other_sign) {
+                    (Sign::Pos, Sign::Pos) => mag.compare(other_mag),
+                    (Sign::Neg, Sign::Neg) => other_mag.compare(mag),
+                    (Sign::Pos, Sign::Neg) => Cmp::Greater,
+                    (Sign::Neg, Sign::Pos) => Cmp::Less,
+                },
+            },
         }
     }
 
     pub fn to_q(&self) -> Q {
-        Q {
-            sign: if self.mag.is_zero() {
-                Sign::NonNeg
-            } else {
-                self.sign
+        match self {
+            Int::Zero => Q::Zero,
+            Int::Of { sign, mag } => Q::Of {
+                sign: *sign,
+                size: PosQ::whole(mag.clone()),
             },
-            numer: self.mag.clone(),
-            denom: PosMag::one(),
         }
     }
 }
 
-/// Floor decomposition `x = floor + rem / den` with `0 <= rem < den`.
+/// A positive rational: a numerator over a denominator with no common factor.
 #[derive(Clone, PartialEq, Eq)]
-pub struct FloorDecomp {
-    pub floor: SignedInt,
-    pub rem: Mag,
-    pub den: PosMag,
+pub struct PosQ {
+    numer: PosMag,
+    denom: PosMag,
+}
+
+/// Where Euclid's algorithm stands on `n / d`: the pair `(x, y)` it has come down to, and how
+/// `n` and `d` are made of that pair, `n = a·x + b·y` and `d = c·x + e·y`.
+///
+/// It begins at `(n, d)` with `a = e = 1` and `b = c = 0`, and `a·e − b·c` stays 1.
+struct Descent {
+    x: PosMag,
+    y: PosMag,
+    a: PosMag,
+    b: Mag,
+    c: Mag,
+    e: PosMag,
+}
+
+/// One step of the descent: further down, or the fraction in lowest terms.
+enum Descended {
+    Further { at: Descent },
+    Lowest { value: PosQ },
+}
+
+/// One step. The greater of the pair is the lesser a positive number of times and a remainder:
+/// the times is one and however often the lesser goes into what the greater has over it. With no
+/// remainder the lesser divides both `n` and `d`, and what multiplies it in each is the fraction
+/// in lowest terms.
+fn descend(at: Descent) -> Descended {
+    let Descent { x, y, a, b, c, e } = at;
+    match x.as_mag().difference(y.as_mag()) {
+        // x = y: n = (a + b)·x and d = (c + e)·x.
+        Int::Zero => Descended::Lowest {
+            value: PosQ {
+                numer: a.plus(&b),
+                denom: e.plus(&c),
+            },
+        },
+        Int::Of { sign, mag: over } => match sign {
+            // x = t·y + r: n = a·r + (a·t + b)·y and d = c·r + (c·t + e)·y.
+            Sign::Pos => {
+                let parts = over.as_mag().div_rem(&y);
+                let times = PosMag::one().plus(&parts.quot);
+                let b_next = a.mul(&times).plus(&b);
+                let e_next = e.plus(&c.mul(times.as_mag()));
+                match PosMag::from_mag(parts.rem) {
+                    None => Descended::Lowest {
+                        value: PosQ {
+                            numer: b_next,
+                            denom: e_next,
+                        },
+                    },
+                    Some(rest) => Descended::Further {
+                        at: Descent {
+                            x: rest,
+                            y,
+                            a,
+                            b: b_next.into_mag(),
+                            c,
+                            e: e_next,
+                        },
+                    },
+                }
+            }
+            // y = t·x + r: n = (a + b·t)·x + b·r and d = (c + e·t)·x + e·r.
+            Sign::Neg => {
+                let parts = over.as_mag().div_rem(&x);
+                let times = PosMag::one().plus(&parts.quot);
+                let a_next = a.plus(&b.mul(times.as_mag()));
+                let c_next = e.mul(&times).plus(&c);
+                match PosMag::from_mag(parts.rem) {
+                    None => Descended::Lowest {
+                        value: PosQ {
+                            numer: a_next,
+                            denom: c_next,
+                        },
+                    },
+                    Some(rest) => Descended::Further {
+                        at: Descent {
+                            x,
+                            y: rest,
+                            a: a_next,
+                            b,
+                            c: c_next.into_mag(),
+                            e,
+                        },
+                    },
+                }
+            }
+        },
+    }
+}
+
+impl PosQ {
+    /// `numer / denom`, in lowest terms.
+    pub fn of(numer: PosMag, denom: PosMag) -> PosQ {
+        let mut at = Descent {
+            x: numer,
+            y: denom,
+            a: PosMag::one(),
+            b: Mag::zero(),
+            c: Mag::zero(),
+            e: PosMag::one(),
+        };
+        loop {
+            match descend(at) {
+                Descended::Lowest { value } => return value,
+                Descended::Further { at: next } => at = next,
+            }
+        }
+    }
+
+    /// A whole number.
+    pub fn whole(numer: PosMag) -> PosQ {
+        PosQ {
+            numer,
+            denom: PosMag::one(),
+        }
+    }
+
+    pub fn one() -> PosQ {
+        PosQ::whole(PosMag::one())
+    }
+
+    /// One over a whole number.
+    pub fn unit_fraction(denom: PosMag) -> PosQ {
+        PosQ {
+            numer: PosMag::one(),
+            denom,
+        }
+    }
+
+    pub fn numer(&self) -> &PosMag {
+        &self.numer
+    }
+
+    pub fn denom(&self) -> &PosMag {
+        &self.denom
+    }
+
+    /// One over this.
+    pub fn reciprocal(&self) -> PosQ {
+        PosQ {
+            numer: self.denom.clone(),
+            denom: self.numer.clone(),
+        }
+    }
+
+    pub fn times(&self, other: &PosQ) -> PosQ {
+        PosQ::of(self.numer.mul(&other.numer), self.denom.mul(&other.denom))
+    }
+
+    pub fn compare(&self, other: &PosQ) -> Cmp {
+        let left = self.numer.mul(&other.denom);
+        let right = other.numer.mul(&self.denom);
+        left.compare(&right)
+    }
+
+    pub fn to_q(&self) -> Q {
+        Q::Of {
+            sign: Sign::Pos,
+            size: self.clone(),
+        }
+    }
+}
+
+/// A rational: zero, or a sign and a size.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Q {
+    Zero,
+    Of { sign: Sign, size: PosQ },
+}
+
+/// Where a number stands above the whole number at or below it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    /// On it.
+    Whole,
+    /// Less than a half above.
+    UnderHalf,
+    /// A half above.
+    Half,
+    /// More than a half above.
+    OverHalf,
+}
+
+/// The whole number at or below a number, and where the number stands above it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Floored {
+    pub floor: Int,
+    pub part: Part,
+}
+
+/// An integer over a number that is not zero.
+fn int_over(numer: Int, denom: PosMag) -> Q {
+    match numer {
+        Int::Zero => Q::Zero,
+        Int::Of { sign, mag } => Q::Of {
+            sign,
+            size: PosQ::of(mag, denom),
+        },
+    }
 }
 
 impl Q {
     pub fn zero() -> Q {
-        Q {
-            sign: Sign::NonNeg,
-            numer: Mag::zero(),
-            denom: PosMag::one(),
-        }
+        Q::Zero
     }
 
     pub fn one() -> Q {
-        Q {
-            sign: Sign::NonNeg,
-            numer: Mag::one(),
-            denom: PosMag::one(),
+        Q::Of {
+            sign: Sign::Pos,
+            size: PosQ::one(),
         }
     }
 
     pub fn from_u64(value: u64) -> Q {
-        Q {
-            sign: Sign::NonNeg,
-            numer: Mag::from_u64(value),
-            denom: PosMag::one(),
-        }
+        Int::of(Sign::Pos, Mag::from_u64(value)).to_q()
     }
 
-    /// Construct a canonical reduced rational from `(sign, numer, denom)`. Total.
+    /// `numer / denom` with this sign, which is zero where `numer` is.
     pub fn from_ratio(sign: Sign, numer: Mag, denom: PosMag) -> Q {
-        if numer.is_zero() {
-            return Q::zero();
-        }
-        let g = numer.gcd(denom.as_mag());
-        if g.is_one() || g.is_zero() {
-            Q { sign, numer, denom }
-        } else {
-            let red_num = numer.div_rem(&g).quot;
-            let red_den = denom.as_mag().div_rem(&g).quot;
-            let pos_den = match PosMag::from_mag(red_den) {
-                Some(d) => d,
-                None => PosMag::one(),
-            };
-            Q {
-                sign,
-                numer: red_num,
-                denom: pos_den,
-            }
-        }
+        int_over(Int::of(sign, numer), denom)
     }
 
-    /// Convenience constructor for positive integer fractions `numer / denom` (`denom > 0`).
     pub fn from_u64_ratio(sign: Sign, numer: u64, denom: PosMag) -> Q {
         Q::from_ratio(sign, Mag::from_u64(numer), denom)
     }
 
-    pub fn sign(&self) -> Sign {
-        self.sign
-    }
-
-    pub fn num(&self) -> &Mag {
-        &self.numer
-    }
-
-    pub fn den(&self) -> &PosMag {
-        &self.denom
-    }
-
     pub fn is_zero(&self) -> bool {
-        self.numer.is_zero()
+        match self {
+            Q::Zero => true,
+            Q::Of { sign: _, size: _ } => false,
+        }
     }
 
     pub fn is_positive(&self) -> bool {
-        match self.sign {
-            Sign::NonNeg => !self.numer.is_zero(),
-            Sign::Neg => false,
+        match self {
+            Q::Zero => false,
+            Q::Of { sign, size: _ } => match sign {
+                Sign::Pos => true,
+                Sign::Neg => false,
+            },
         }
     }
 
     pub fn is_negative(&self) -> bool {
-        match self.sign {
-            Sign::NonNeg => false,
-            Sign::Neg => !self.numer.is_zero(),
+        match self {
+            Q::Zero => false,
+            Q::Of { sign, size: _ } => match sign {
+                Sign::Pos => false,
+                Sign::Neg => true,
+            },
         }
     }
 
     pub fn neg(&self) -> Q {
-        if self.numer.is_zero() {
-            Q::zero()
-        } else {
-            Q {
-                sign: self.sign.flip(),
-                numer: self.numer.clone(),
-                denom: self.denom.clone(),
-            }
+        match self {
+            Q::Zero => Q::Zero,
+            Q::Of { sign, size } => Q::Of {
+                sign: sign.flip(),
+                size: size.clone(),
+            },
         }
     }
 
     pub fn abs(&self) -> Q {
-        Q {
-            sign: Sign::NonNeg,
-            numer: self.numer.clone(),
-            denom: self.denom.clone(),
+        match self {
+            Q::Zero => Q::Zero,
+            Q::Of { sign: _, size } => Q::Of {
+                sign: Sign::Pos,
+                size: size.clone(),
+            },
         }
     }
 
-    /// Total ordering on `Q` via exact cross-multiplication over `Mag`.
     pub fn compare(&self, other: &Q) -> Cmp {
-        match (self.sign, other.sign) {
-            (Sign::Neg, Sign::NonNeg) => Cmp::Less,
-            (Sign::NonNeg, Sign::Neg) => Cmp::Greater,
-            (Sign::NonNeg, Sign::NonNeg) => {
-                let lhs = self.numer.mul(other.denom.as_mag());
-                let rhs = other.numer.mul(self.denom.as_mag());
-                lhs.compare(&rhs)
-            }
-            (Sign::Neg, Sign::Neg) => {
-                let lhs = self.numer.mul(other.denom.as_mag());
-                let rhs = other.numer.mul(self.denom.as_mag());
-                rhs.compare(&lhs)
-            }
+        match self {
+            Q::Zero => match other {
+                Q::Zero => Cmp::Equal,
+                Q::Of { sign, size: _ } => match sign {
+                    Sign::Pos => Cmp::Less,
+                    Sign::Neg => Cmp::Greater,
+                },
+            },
+            Q::Of { sign, size } => match other {
+                Q::Zero => match sign {
+                    Sign::Pos => Cmp::Greater,
+                    Sign::Neg => Cmp::Less,
+                },
+                Q::Of {
+                    sign: other_sign,
+                    size: other_size,
+                } => match (*sign, *other_sign) {
+                    (Sign::Pos, Sign::Pos) => size.compare(other_size),
+                    (Sign::Neg, Sign::Neg) => other_size.compare(size),
+                    (Sign::Pos, Sign::Neg) => Cmp::Greater,
+                    (Sign::Neg, Sign::Pos) => Cmp::Less,
+                },
+            },
         }
     }
 
@@ -768,98 +961,107 @@ impl Q {
         }
     }
 
-    /// Exact total addition `self + other`.
     pub fn add(&self, other: &Q) -> Q {
-        if self.is_zero() {
-            return other.clone();
-        }
-        if other.is_zero() {
-            return self.clone();
-        }
-        let lhs = self.numer.mul(other.denom.as_mag());
-        let rhs = other.numer.mul(self.denom.as_mag());
-        let common_den = self.denom.mul(&other.denom);
-        match (self.sign, other.sign) {
-            (Sign::NonNeg, Sign::NonNeg) => Q::from_ratio(Sign::NonNeg, lhs.add(&rhs), common_den),
-            (Sign::Neg, Sign::Neg) => Q::from_ratio(Sign::Neg, lhs.add(&rhs), common_den),
-            (Sign::NonNeg, Sign::Neg) => {
-                let diff = lhs.sub_signed(&rhs);
-                Q::from_ratio(diff.sign, diff.mag, common_den)
-            }
-            (Sign::Neg, Sign::NonNeg) => {
-                let diff = rhs.sub_signed(&lhs);
-                Q::from_ratio(diff.sign, diff.mag, common_den)
-            }
+        match self {
+            Q::Zero => other.clone(),
+            Q::Of { sign, size } => match other {
+                Q::Zero => self.clone(),
+                Q::Of {
+                    sign: other_sign,
+                    size: other_size,
+                } => {
+                    let left = size.numer.mul(&other_size.denom);
+                    let right = other_size.numer.mul(&size.denom);
+                    let common = size.denom.mul(&other_size.denom);
+                    match (*sign, *other_sign) {
+                        (Sign::Pos, Sign::Pos) => Q::Of {
+                            sign: Sign::Pos,
+                            size: PosQ::of(left.plus(right.as_mag()), common),
+                        },
+                        (Sign::Neg, Sign::Neg) => Q::Of {
+                            sign: Sign::Neg,
+                            size: PosQ::of(left.plus(right.as_mag()), common),
+                        },
+                        (Sign::Pos, Sign::Neg) => {
+                            int_over(left.as_mag().difference(right.as_mag()), common)
+                        }
+                        (Sign::Neg, Sign::Pos) => {
+                            int_over(right.as_mag().difference(left.as_mag()), common)
+                        }
+                    }
+                }
+            },
         }
     }
 
-    /// Exact total subtraction `self - other`.
     pub fn sub(&self, other: &Q) -> Q {
         self.add(&other.neg())
     }
 
-    /// Exact total multiplication `self * other`.
-    pub fn mul(&self, other: &Q) -> Q {
-        if self.is_zero() || other.is_zero() {
-            return Q::zero();
-        }
-        let sign = self.sign.combine(other.sign);
-        let numer = self.numer.mul(&other.numer);
-        let denom = self.denom.mul(&other.denom);
-        Q::from_ratio(sign, numer, denom)
-    }
-
-    /// Exact total division matching `World/Amount.lean`'s `divOr`: returns `on_zero` when
-    /// `divisor == 0`, otherwise exact `self / divisor`.
-    pub fn div_or(&self, divisor: &Q, on_zero: &Q) -> Q {
-        match PosMag::from_mag(divisor.numer.clone()) {
-            None => on_zero.clone(),
-            Some(div_num_pos) => {
-                if self.is_zero() {
-                    return Q::zero();
-                }
-                let sign = self.sign.combine(divisor.sign);
-                let numer = self.numer.mul(divisor.denom.as_mag());
-                let denom = self.denom.mul(&div_num_pos);
-                Q::from_ratio(sign, numer, denom)
-            }
-        }
-    }
-
-    /// Exact floor decomposition `self = floor + rem / den` with `0 <= rem < den`.
-    pub fn floor_decomp(&self) -> FloorDecomp {
-        let dr = self.numer.div_rem(self.denom.as_mag());
-        match self.sign {
-            Sign::NonNeg => FloorDecomp {
-                floor: SignedInt {
-                    sign: Sign::NonNeg,
-                    mag: dr.quot,
-                },
-                rem: dr.rem,
-                den: self.denom.clone(),
+    /// This times a number of that sign and size.
+    pub fn scaled(&self, by_sign: Sign, by: &PosQ) -> Q {
+        match self {
+            Q::Zero => Q::Zero,
+            Q::Of { sign, size } => Q::Of {
+                sign: sign.times(by_sign),
+                size: size.times(by),
             },
-            Sign::Neg => {
-                if dr.rem.is_zero() {
-                    FloorDecomp {
-                        floor: SignedInt {
-                            sign: if dr.quot.is_zero() {
-                                Sign::NonNeg
-                            } else {
-                                Sign::Neg
-                            },
-                            mag: dr.quot,
-                        },
-                        rem: Mag::zero(),
-                        den: self.denom.clone(),
+        }
+    }
+
+    pub fn mul(&self, other: &Q) -> Q {
+        match other {
+            Q::Zero => Q::Zero,
+            Q::Of { sign, size } => self.scaled(*sign, size),
+        }
+    }
+
+    /// This over a number of that sign and size. A divisor is not zero by what it is: a caller
+    /// with a `Q` reads which it has, and what it does at zero is its own to say.
+    pub fn over(&self, by_sign: Sign, by: &PosQ) -> Q {
+        self.scaled(by_sign, &by.reciprocal())
+    }
+
+    /// The whole number at or below this, and where this stands above it.
+    pub fn floored(&self) -> Floored {
+        match self {
+            Q::Zero => Floored {
+                floor: Int::Zero,
+                part: Part::Whole,
+            },
+            Q::Of { sign, size } => {
+                let parts = size.numer.as_mag().div_rem(&size.denom);
+                if parts.rem.is_zero() {
+                    Floored {
+                        floor: Int::of(*sign, parts.quot),
+                        part: Part::Whole,
                     }
                 } else {
-                    FloorDecomp {
-                        floor: SignedInt {
-                            sign: Sign::Neg,
-                            mag: dr.quot.add(&Mag::one()),
+                    // The size is `quot` and `rem / denom` more, and `rem / denom` is against a
+                    // half as twice `rem` is against `denom`.
+                    let against_half = parts.rem.add(&parts.rem).compare(size.denom.as_mag());
+                    match sign {
+                        Sign::Pos => Floored {
+                            floor: Int::of(Sign::Pos, parts.quot),
+                            part: match against_half {
+                                Cmp::Less => Part::UnderHalf,
+                                Cmp::Equal => Part::Half,
+                                Cmp::Greater => Part::OverHalf,
+                            },
                         },
-                        rem: self.denom.as_mag().sub_ge(&dr.rem),
-                        den: self.denom.clone(),
+                        // Below zero the whole number at or below is one further out, and the
+                        // number stands above it by what `rem / denom` leaves of one.
+                        Sign::Neg => Floored {
+                            floor: Int::Of {
+                                sign: Sign::Neg,
+                                mag: PosMag::one().plus(&parts.quot),
+                            },
+                            part: match against_half {
+                                Cmp::Less => Part::OverHalf,
+                                Cmp::Equal => Part::Half,
+                                Cmp::Greater => Part::UnderHalf,
+                            },
+                        },
                     }
                 }
             }

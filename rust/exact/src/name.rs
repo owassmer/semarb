@@ -1,89 +1,40 @@
 //! Names.
 //!
-//! A name is what a writer calls a thing: a registry, and a code within it. The kernel holds a
-//! name as the position of its first appearance among the names of its kind, so a table indexed
-//! by a name is a vector, and two names are compared in one step.
+//! A name is what a writer calls a thing: a registry, and a code within it. That pair of byte
+//! strings is the whole of a name's identity, as `Schema.lean`'s `ScopedName` has it, and a name
+//! here holds exactly that. Two names are the same name when their bytes are, wherever and
+//! whenever each was read, so a name means the same in every view, after every restart and under
+//! any order of arrival.
 //!
 //! What the types give and withhold:
 //!
+//! - **One type to a kind.** A party is not an asset, though the bytes may be equal.
 //! - **A name has equality and nothing else.** No order, no arithmetic, no literal form. Nothing
 //!   outside this crate can make one from bytes, so no code outside it can test a name against a
 //!   name it wrote down. A name is obtained from the rows or from the view.
-//! - **One name to a kind, a registry and a code.** `Names` only grows, and a name once given
-//!   keeps its meaning.
 //! - **The bytes behind a name can be read back**, for a person and for an encoder. No law reads
 //!   them: what the kernel decides is the same under any renaming of every name at once.
-//!
-//! In Lean a name of kind `k` is `Name k`, a `ScopedName`. The abstraction of a name here is the
-//! scoped name `Names` holds at its index. What is to be proved of `Names`: the map from names to
-//! scoped names is injective, and `intern` leaves every earlier name's scoped name as it was.
 
-use alloc::vec::Vec;
+use crate::text::Text;
 
-use crate::num::Cmp;
-
-/// Bytes a writer wrote: a registry's name, a code. They are not text to the kernel, which
-/// compares them and reads nothing in them.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Text {
-    bytes: Vec<u8>,
-}
-
-impl Text {
-    pub fn from_bytes(bytes: &[u8]) -> Text {
-        let mut held: Vec<u8> = Vec::new();
-        let mut i: usize = 0;
-        while i < bytes.len() {
-            held.push(bytes[i]);
-            i += 1;
-        }
-        Text { bytes: held }
-    }
-
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-
-/// The order of two byte strings: by the first byte at which they differ, and a proper prefix
-/// before what it is a prefix of. It is the order `Names` searches by; it says nothing of the
-/// things named.
-fn order_of_bytes(left: &[u8], right: &[u8]) -> Cmp {
-    let mut i: usize = 0;
-    while i < left.len() && i < right.len() {
-        if left[i] < right[i] {
-            return Cmp::Less;
-        }
-        if left[i] > right[i] {
-            return Cmp::Greater;
-        }
-        i += 1;
-    }
-    if left.len() < right.len() {
-        Cmp::Less
-    } else if left.len() > right.len() {
-        Cmp::Greater
-    } else {
-        Cmp::Equal
-    }
-}
-
-/// A registry: the scope within which a writer's codes are distinct.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Registry {
-    index: usize,
-}
-
-/// A code in its registry, as `Names` holds it.
+/// A code in its registry: a writer's own identifier for a thing.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Scoped {
-    registry: Registry,
+    registry: Text,
     code: Text,
 }
 
 impl Scoped {
-    pub fn registry(&self) -> Registry {
-        self.registry
+    pub(crate) fn of(registry: &[u8], code: &[u8]) -> Scoped {
+        Scoped {
+            registry: Text::from_bytes(registry),
+            code: Text::from_bytes(code),
+        }
+    }
+
+    /// The registry: the scope within which its writer's codes are distinct.
+    pub fn registry(&self) -> &[u8] {
+        self.registry.bytes()
     }
 
     pub fn code(&self) -> &[u8] {
@@ -91,228 +42,91 @@ impl Scoped {
     }
 }
 
-/// The order of a held name against a registry and a code: by registry index, then by code. Like
-/// `order_of_bytes` it is the order searched by and says nothing of the things named.
-fn order_of_scoped(held: &Scoped, registry: Registry, code: &[u8]) -> Cmp {
-    if held.registry.index < registry.index {
-        return Cmp::Less;
-    }
-    if held.registry.index > registry.index {
-        return Cmp::Greater;
-    }
-    order_of_bytes(held.code.bytes(), code)
-}
-
-/// Where a key stands among the keys held, in the order they are searched by.
-enum Place {
-    /// It is held, at this index.
-    Held { index: usize },
-    /// It is not held, and would stand at this position of the order.
-    Before { position: usize },
-}
-
-/// Put `index` at `position` of `order`, moving what stood from there on one place along.
-fn insert_at(order: &mut Vec<usize>, position: usize, index: usize) {
-    order.push(index);
-    let mut i: usize = order.len() - 1;
-    while i > position {
-        let moved = order[i - 1];
-        order[i] = moved;
-        i -= 1;
-    }
-    order[position] = index;
-}
-
-/// The registries named so far. `held[i]` is registry `i`'s name; `order` lists the indices of
-/// `held` by ascending name, so a name is found by bisection.
-struct Registries {
-    held: Vec<Text>,
-    order: Vec<usize>,
-}
-
-impl Registries {
-    fn empty() -> Registries {
-        Registries {
-            held: Vec::new(),
-            order: Vec::new(),
-        }
-    }
-
-    fn place(&self, name: &[u8]) -> Place {
-        let mut low: usize = 0;
-        let mut high: usize = self.order.len();
-        while low < high {
-            let middle = low + (high - low) / 2;
-            let index = self.order[middle];
-            match order_of_bytes(self.held[index].bytes(), name) {
-                Cmp::Less => low = middle + 1,
-                Cmp::Greater => high = middle,
-                Cmp::Equal => return Place::Held { index },
-            }
-        }
-        Place::Before { position: low }
-    }
-
-    fn intern(&mut self, name: &[u8]) -> usize {
-        match self.place(name) {
-            Place::Held { index } => index,
-            Place::Before { position } => {
-                let index = self.held.len();
-                self.held.push(Text::from_bytes(name));
-                insert_at(&mut self.order, position, index);
-                index
-            }
-        }
-    }
-}
-
-/// The names of one kind given so far. `held[i]` is what name `i` is; `order` lists the indices
-/// of `held` by ascending registry index and then code.
-struct Book {
-    held: Vec<Scoped>,
-    order: Vec<usize>,
-}
-
-impl Book {
-    fn empty() -> Book {
-        Book {
-            held: Vec::new(),
-            order: Vec::new(),
-        }
-    }
-
-    fn place(&self, registry: Registry, code: &[u8]) -> Place {
-        let mut low: usize = 0;
-        let mut high: usize = self.order.len();
-        while low < high {
-            let middle = low + (high - low) / 2;
-            let index = self.order[middle];
-            match order_of_scoped(&self.held[index], registry, code) {
-                Cmp::Less => low = middle + 1,
-                Cmp::Greater => high = middle,
-                Cmp::Equal => return Place::Held { index },
-            }
-        }
-        Place::Before { position: low }
-    }
-
-    fn intern(&mut self, registry: Registry, code: &[u8]) -> usize {
-        match self.place(registry, code) {
-            Place::Held { index } => index,
-            Place::Before { position } => {
-                let index = self.held.len();
-                self.held.push(Scoped {
-                    registry,
-                    code: Text::from_bytes(code),
-                });
-                insert_at(&mut self.order, position, index);
-                index
-            }
-        }
-    }
-
-    fn scoped(&self, index: usize) -> Option<&Scoped> {
-        if index < self.held.len() {
-            Some(&self.held[index])
-        } else {
-            None
-        }
-    }
-}
-
-/// The kinds of thing the schema names, each with its type, its book in `Names`, the function
-/// that gives a name (this crate's alone) and the function that reads one back.
+/// The kinds of thing the schema names, each with its type. One for each of `Schema.lean`'s
+/// `Kind`.
 macro_rules! kinds {
-    ($( $(#[$about:meta])* $name:ident, $book:ident, $intern:ident, $scoped:ident; )+) => {
+    ($( $(#[$about:meta])* $name:ident; )+) => {
         $(
             $(#[$about])*
-            #[derive(Clone, Copy, PartialEq, Eq)]
+            #[derive(Clone, PartialEq, Eq)]
             pub struct $name {
-                index: usize,
+                id: Scoped,
             }
 
             impl $name {
-                /// Where a table indexed by this kind of name holds this one's row.
-                pub(crate) fn index(self) -> usize {
-                    self.index
+                pub(crate) fn of(id: Scoped) -> $name {
+                    $name { id }
+                }
+
+                /// What the name is, in its writer's own registry and code.
+                pub fn id(&self) -> &Scoped {
+                    &self.id
                 }
             }
         )+
-
-        /// Every name given so far, by kind.
-        pub struct Names {
-            registries: Registries,
-            $( $book: Book, )+
-        }
-
-        impl Names {
-            /// No registry and no name.
-            pub fn empty() -> Names {
-                Names {
-                    registries: Registries::empty(),
-                    $( $book: Book::empty(), )+
-                }
-            }
-
-            /// The registry of this name, given now if it is new.
-            pub(crate) fn registry(&mut self, name: &[u8]) -> Registry {
-                Registry {
-                    index: self.registries.intern(name),
-                }
-            }
-
-            /// A registry's name as its writer wrote it, where this `Names` gave that registry.
-            pub fn registry_name(&self, registry: Registry) -> Option<&[u8]> {
-                if registry.index < self.registries.held.len() {
-                    Some(self.registries.held[registry.index].bytes())
-                } else {
-                    None
-                }
-            }
-
-            $(
-                /// The name of this code in this registry, given now if it is new.
-                pub(crate) fn $intern(&mut self, registry: Registry, code: &[u8]) -> $name {
-                    $name {
-                        index: self.$book.intern(registry, code),
-                    }
-                }
-
-                /// What a name is, in its writer's own registry and code, where this `Names`
-                /// gave that name.
-                pub fn $scoped(&self, name: $name) -> Option<&Scoped> {
-                    self.$book.scoped(name.index)
-                }
-            )+
-        }
     };
 }
 
 kinds! {
     /// One who can hold a role: a legal person, or a mechanism a source governs.
-    Party, parties, party, party_scoped;
+    Party;
     /// A document or feed with an issuer, of which versions are read.
-    Source, sources, source, source_scoped;
+    Source;
     /// An agreement: an account, a listing, a rail, a pool, a mandate.
-    Agreement, agreements, agreement, agreement_scoped;
+    Agreement;
     /// A role a party fills under an agreement.
-    Role, roles, role, role_scoped;
+    Role;
     /// A thing balances are counted in.
-    Asset, assets, asset, asset_scoped;
+    Asset;
     /// A clock a source or a host reads.
-    Clock, clocks, clock, clock_scoped;
+    Clock;
     /// A protocol of steps between states.
-    Protocol, protocols, protocol, protocol_scoped;
+    Protocol;
     /// A state of a protocol.
-    State, states, state, state_scoped;
+    State;
     /// A step of a protocol.
-    Step, steps, step, step_scoped;
+    Step;
     /// An interest standing under a protocol: an order, a quote, a request.
-    Interest, interests, interest, interest_scoped;
+    Interest;
     /// One occurrence in a mechanism's log, as its writer keys it.
-    Occurrence, occurrences, occurrence, occurrence_scoped;
-    /// A quantity a publisher reports.
-    Quantity, quantities, quantity, quantity_scoped;
+    Occurrence;
+    /// A quantity a publisher reports, or a term or a field states.
+    Quantity;
     /// Instruments a keeper's rule treats jointly.
-    MarginGroup, margin_groups, margin_group, margin_group_scoped;
+    MarginGroup;
+    /// A registry, as the one who issues its codes is named.
+    Registry;
+}
+
+#[cfg(test)]
+mod tests {
+    //! A name is its bytes, whole.
+
+    use super::{Asset, Scoped};
+
+    fn asset(registry: &str, code: &str) -> Asset {
+        Asset::of(Scoped::of(registry.as_bytes(), code.as_bytes()))
+    }
+
+    /// Two readings of one registry and code are one name, with no table between them.
+    #[test]
+    fn a_name_read_twice_is_one_name() {
+        assert!(asset("iso4217", "USD") == asset("iso4217", "USD"));
+    }
+
+    #[test]
+    fn a_code_is_a_name_only_in_its_registry() {
+        assert!(asset("iso4217", "USD") != asset("kalshi", "USD"));
+        assert!(asset("iso4217", "USD") != asset("iso4217", "USDC"));
+        assert!(asset("iso4217", "USD") != asset("iso4217", "usd"));
+        // The pair is two byte strings, not their concatenation.
+        assert!(asset("ab", "c") != asset("a", "bc"));
+    }
+
+    #[test]
+    fn the_bytes_are_read_back_as_written() {
+        let name = asset("iso4217", "USD");
+        assert_eq!(name.id().registry(), b"iso4217");
+        assert_eq!(name.id().code(), b"USD");
+    }
 }
