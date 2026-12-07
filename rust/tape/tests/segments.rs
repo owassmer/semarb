@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use tape::jsonl;
 use tape::record::{
@@ -338,6 +340,85 @@ fn every_cut_of_a_segment_gives_the_records_through_its_last_mark_and_says_it_is
         }
         let whole = read(&written.bytes).unwrap().unwrap();
         assert!(matches!(whole.end, Ok(End::Closed(cut)) if cut == written.closing.0));
+    }
+}
+
+/// A segment's bytes as they arrive: a reader is shown as many as `shown` says.
+struct Arriving {
+    bytes: Arc<Vec<u8>>,
+    read: usize,
+    shown: Arc<AtomicUsize>,
+}
+
+impl std::io::Read for Arriving {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let shown = self.shown.load(Ordering::Relaxed);
+        let count = buffer.len().min(shown - self.read);
+        buffer[..count].copy_from_slice(&self.bytes[self.read..self.read + count]);
+        self.read += count;
+        Ok(count)
+    }
+}
+
+#[test]
+fn a_segment_being_written_is_followed_by_asking_again() {
+    for seed in [8, 31, 77] {
+        let written = write(seed, 80);
+        let length = written.bytes.len();
+        let shown = Arc::new(AtomicUsize::new(written.before_frame));
+        let source = Arriving {
+            bytes: Arc::new(written.bytes.clone()),
+            read: 0,
+            shown: shown.clone(),
+        };
+        let Opening::Segment(mut reader) = segment::read(source).unwrap() else {
+            panic!("seed {seed}: the whole header is shown");
+        };
+        let mut dice = Dice::new(seed + 1_000);
+        let mut records = Vec::new();
+        loop {
+            // Read everything the bytes shown so far give.
+            let end = loop {
+                match reader.next_item().unwrap() {
+                    Next::Record(record) => records.push(record),
+                    Next::Marked { .. } => {}
+                    Next::End(end) => break end,
+                }
+            };
+            let visible = shown.load(Ordering::Relaxed);
+            let reached = match end {
+                End::Closed(cut) => {
+                    assert_eq!(
+                        visible, length,
+                        "seed {seed}: closed before its end was shown"
+                    );
+                    assert_eq!(cut, written.closing.0);
+                    break;
+                }
+                End::Open(cut) => cut,
+            };
+            assert!(visible < length, "seed {seed}: open with every byte shown");
+            // What has been given is what the last mark whose bytes are shown covers.
+            let given = usize::try_from(reached.next.0 - written.header.start.next.0).unwrap();
+            assert_eq!(records.len(), given, "seed {seed}, {visible} bytes shown");
+            let expected = written
+                .marks
+                .iter()
+                .rev()
+                .find(|mark| mark.0 <= visible)
+                .map_or(written.header.start, |mark| mark.1);
+            if reached != expected {
+                assert_eq!(
+                    reached, written.closing.0,
+                    "seed {seed}, {visible} bytes shown"
+                );
+            }
+            // More bytes arrive: sometimes one, sometimes thousands.
+            let most = 1 + dice.below(5_000);
+            let more = usize::try_from(1 + dice.below(most)).unwrap();
+            shown.store((visible + more).min(length), Ordering::Relaxed);
+        }
+        assert_eq!(records, written.records, "seed {seed}");
     }
 }
 

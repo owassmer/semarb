@@ -63,13 +63,15 @@
 //! has matched, so every record it gives is the record that was written, in a segment still
 //! being written as in a closed one. A closed segment ends with a mark and then the end of its
 //! frame and of its file. Where the bytes run out before that, the segment is open, and what was
-//! read past its last mark is left.
+//! read past its last mark is not given. An open segment is read again from where its bytes
+//! ran out, so a segment being written is followed by asking again.
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 
 use sha2::{Digest as _, Sha256};
+use zstd::stream::raw::{Decoder as FrameDecoder, InBuffer, Operation, OutBuffer};
 
 use crate::record::{
     ConnectionId, Cut, Digest, Frame, Identity, Opened, Record, Run, RunId, Seq, Stamp, What, Why,
@@ -665,11 +667,9 @@ pub fn read<R: Read>(mut reader: R) -> Result<Opening<R>, Error> {
     let mut sha256 = Sha256::new();
     sha256.update(fixed);
     sha256.update(&body);
-    let decoder = zstd::stream::read::Decoder::new(reader)
-        .map_err(Error::Io)?
-        .single_frame();
+    let stream = Stream::new(reader).map_err(Error::Io)?;
     Ok(Opening::Segment(Box::new(Reader {
-        stream: BufReader::with_capacity(1 << 20, decoder),
+        stream,
         verified: header.start,
         header,
         sha256,
@@ -681,10 +681,139 @@ pub fn read<R: Read>(mut reader: R) -> Result<Opening<R>, Error> {
         pending: Vec::new(),
         ready: VecDeque::new(),
         marked: false,
-        end: None,
+        closed: None,
         item: Vec::new(),
         head: Vec::new(),
     })))
+}
+
+/// How much the decoder is given room for at a time.
+const ROOM: usize = 1 << 17;
+
+/// A frame's content as far as it can be decompressed, from a source that may yet grow.
+struct Stream<R: Read> {
+    source: R,
+    decoder: FrameDecoder<'static>,
+    /// Compressed bytes read from the source, and how many of them the decoder has taken.
+    input: Vec<u8>,
+    taken: usize,
+    /// Decompressed bytes, and how many of them have been given as items.
+    output: Vec<u8>,
+    given: usize,
+    /// The decoder filled the room it had, so it may hold more without more input.
+    brimming: bool,
+    /// The frame has ended.
+    ended: bool,
+}
+
+impl<R: Read> Stream<R> {
+    fn new(source: R) -> io::Result<Self> {
+        Ok(Stream {
+            source,
+            decoder: FrameDecoder::new()?,
+            input: Vec::new(),
+            taken: 0,
+            output: Vec::new(),
+            given: 0,
+            brimming: false,
+            ended: false,
+        })
+    }
+
+    /// Decompress more of the frame. False when the source has no more bytes for now.
+    fn more(&mut self) -> Result<bool, Error> {
+        loop {
+            if self.taken == self.input.len() && !self.brimming {
+                self.input.resize(ROOM, 0);
+                let read = loop {
+                    match self.source.read(&mut self.input) {
+                        Ok(read) => break Ok(read),
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        Err(error) => break Err(error),
+                    }
+                };
+                self.taken = 0;
+                match read {
+                    Ok(read) => self.input.truncate(read),
+                    Err(error) => {
+                        self.input.clear();
+                        return Err(Error::Io(error));
+                    }
+                }
+                if self.input.is_empty() {
+                    return Ok(false);
+                }
+            }
+            if self.ended {
+                return Err(Error::AfterFrame);
+            }
+            if self.given >= ROOM {
+                self.output.drain(..self.given);
+                self.given = 0;
+            }
+            let before = self.output.len();
+            self.output.resize(before + ROOM, 0);
+            let mut source = InBuffer::around(&self.input[self.taken..]);
+            let mut room = OutBuffer::around(&mut self.output[before..]);
+            let hint = self
+                .decoder
+                .run(&mut source, &mut room)
+                .map_err(Error::Io)?;
+            let written = room.pos();
+            self.taken += source.pos();
+            self.output.truncate(before + written);
+            self.ended = hint == 0;
+            self.brimming = written == ROOM && !self.ended;
+            if written > 0 || self.ended {
+                return Ok(true);
+            }
+        }
+    }
+
+    /// One item: its length's bytes into `head`, and its bytes into `item`.
+    fn item(&mut self, after: Seq, head: &mut Vec<u8>, item: &mut Vec<u8>) -> Result<Got, Error> {
+        loop {
+            // The item's length, once all of the length's bytes are here.
+            let mut length = None;
+            let mut varint = Varint::new();
+            for (index, byte) in self.output[self.given..].iter().enumerate() {
+                match varint.push(*byte) {
+                    Ok(Some(value)) => {
+                        length = Some((index + 1, value));
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(fault) => return Err(Error::Item { after, fault }),
+                }
+            }
+            if let Some((head_length, length)) = length {
+                let length = usize::try_from(length).map_err(|_| Error::Item {
+                    after,
+                    fault: Fault::Length,
+                })?;
+                let from = self.given + head_length;
+                if self.output.len() - from >= length {
+                    head.clear();
+                    head.extend_from_slice(&self.output[self.given..from]);
+                    item.clear();
+                    item.extend_from_slice(&self.output[from..from + length]);
+                    self.given = from + length;
+                    return Ok(Got::Item);
+                }
+            }
+            if !self.more()? {
+                let part_of_an_item = self.given < self.output.len();
+                return match (self.ended, part_of_an_item) {
+                    (true, false) => Ok(Got::FrameEnd),
+                    (true, true) => Err(Error::Item {
+                        after,
+                        fault: Fault::Short,
+                    }),
+                    (false, _) => Ok(Got::RanOut),
+                };
+            }
+        }
+    }
 }
 
 /// Fill a buffer. False when the bytes run out first.
@@ -698,7 +827,7 @@ fn fill<R: Read>(reader: &mut R, buffer: &mut [u8]) -> Result<bool, Error> {
 
 /// A segment whose header has been read.
 pub struct Reader<R: Read> {
-    stream: BufReader<zstd::stream::read::Decoder<'static, BufReader<R>>>,
+    stream: Stream<R>,
     header: Header,
     sha256: Sha256,
     /// Records parsed so far in this segment.
@@ -713,7 +842,8 @@ pub struct Reader<R: Read> {
     ready: VecDeque<Next>,
     /// The last item read was a mark.
     marked: bool,
-    end: Option<End>,
+    /// The cut the segment was closed at, once its end has been read.
+    closed: Option<Cut>,
     item: Vec<u8>,
     head: Vec<u8>,
 }
@@ -721,7 +851,17 @@ pub struct Reader<R: Read> {
 enum Got {
     /// An item is in `item`, and its length's bytes in `head`.
     Item,
+    /// The frame ended, and the bytes with it.
     FrameEnd,
+    /// The bytes ran out inside the frame, for now.
+    RanOut,
+}
+
+/// Where reading stopped.
+enum Stop {
+    /// A mark matched, and what it covers is ready to be given.
+    Mark,
+    Closed,
     RanOut,
 }
 
@@ -730,51 +870,45 @@ impl<R: Read> Reader<R> {
         &self.header
     }
 
-    /// The next record or matched mark, or how the bytes stopped. Once they have stopped, every
-    /// call says so again. After an error the segment is read no further.
+    /// The next record or matched mark, or how the bytes stand. A closed segment says so on
+    /// every call after. An open one is read on from where its bytes ran out on the next call,
+    /// so a segment being written is followed by asking again. After an error the segment is
+    /// read no further.
     pub fn next_item(&mut self) -> Result<Next, Error> {
         loop {
             if let Some(next) = self.ready.pop_front() {
                 return Ok(next);
             }
-            if let Some(end) = self.end {
-                return Ok(Next::End(end));
+            if let Some(cut) = self.closed {
+                return Ok(Next::End(End::Closed(cut)));
             }
-            self.read_to_mark()?;
+            match self.read_to_mark()? {
+                Stop::Mark | Stop::Closed => {}
+                Stop::RanOut => return Ok(Next::End(End::Open(self.verified))),
+            }
         }
     }
 
     /// Read items until a mark matches or the bytes stop.
-    fn read_to_mark(&mut self) -> Result<(), Error> {
+    fn read_to_mark(&mut self) -> Result<Stop, Error> {
         loop {
-            match self.read_item()? {
+            let after = self.verified.next;
+            match self.stream.item(after, &mut self.head, &mut self.item)? {
                 Got::FrameEnd => {
                     if !self.marked {
                         return Err(Error::Unmarked);
                     }
-                    let after = self
-                        .stream
-                        .get_mut()
-                        .get_mut()
-                        .fill_buf()
-                        .map_err(Error::Io)?;
-                    if !after.is_empty() {
-                        return Err(Error::AfterFrame);
-                    }
-                    self.end = Some(End::Closed(self.verified));
-                    return Ok(());
+                    self.closed = Some(self.verified);
+                    return Ok(Stop::Closed);
                 }
-                Got::RanOut => {
-                    self.pending.clear();
-                    self.end = Some(End::Open(self.verified));
-                    return Ok(());
-                }
+                // What was read past the last mark waits for the mark that covers it.
+                Got::RanOut => return Ok(Stop::RanOut),
                 Got::Item => {
                     let item = std::mem::take(&mut self.item);
                     let matched = self.take_item(&item);
                     self.item = item;
                     if matched? {
-                        return Ok(());
+                        return Ok(Stop::Mark);
                     }
                 }
             }
@@ -823,47 +957,6 @@ impl<R: Read> Reader<R> {
         self.last = at;
         self.marked = false;
         Ok(false)
-    }
-
-    /// Read one item's length and bytes from the frame.
-    fn read_item(&mut self) -> Result<Got, Error> {
-        let after = self.verified.next;
-        self.head.clear();
-        self.item.clear();
-        let mut varint = Varint::new();
-        let length = loop {
-            let mut byte = [0u8; 1];
-            match self.stream.read(&mut byte) {
-                Ok(0) if self.head.is_empty() => return Ok(Got::FrameEnd),
-                Ok(0) => {
-                    return Err(Error::Item {
-                        after,
-                        fault: Fault::Short,
-                    })
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
-                    return Ok(Got::RanOut)
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(Error::Io(error)),
-            }
-            self.head.push(byte[0]);
-            match varint.push(byte[0]) {
-                Ok(Some(length)) => break length,
-                Ok(None) => {}
-                Err(fault) => return Err(Error::Item { after, fault }),
-            }
-        };
-        match (&mut self.stream).take(length).read_to_end(&mut self.item) {
-            Ok(read) if u64::try_from(read) == Ok(length) => Ok(Got::Item),
-            Ok(_) => Err(Error::Item {
-                after,
-                fault: Fault::Short,
-            }),
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(Got::RanOut),
-            Err(error) => Err(Error::Io(error)),
-        }
     }
 }
 
