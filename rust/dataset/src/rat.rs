@@ -395,6 +395,78 @@ impl ExactRat {
     pub fn checked_cmp(self, rhs: Self) -> Result<Ordering, DatasetError> {
         Ok(self.cmp(&rhs))
     }
+
+    /// Largest exact rational `k / grid_den <= self` (exact outward lower rounding onto `1/grid_den`).
+    pub fn floor_on_grid(self, grid_den: u64) -> Result<Self, DatasetError> {
+        if grid_den == 0 {
+            return Err(DatasetError::Arithmetic("zero grid denominator"));
+        }
+        let mag = U256::mul_u128(self.num.unsigned_abs(), u128::from(grid_den));
+        let (q, r) = mag.div_rem(U256::from_u128(self.den));
+        let den_i = i128::from(grid_den);
+        if self.num >= 0 {
+            let q_u = q.to_u128().ok_or(DatasetError::Arithmetic(
+                "floor_on_grid numerator exceeds u128",
+            ))?;
+            let q_i = i128::try_from(q_u)
+                .map_err(|_| DatasetError::Arithmetic("floor_on_grid numerator exceeds i128"))?;
+            Self::new(q_i, den_i)
+        } else {
+            let q_mag = if r.is_zero() {
+                q
+            } else {
+                q.checked_add(U256::from_u128(1))
+                    .ok_or(DatasetError::Arithmetic(
+                        "floor_on_grid negative carry overflow",
+                    ))?
+            };
+            let q_u = q_mag.to_u128().ok_or(DatasetError::Arithmetic(
+                "floor_on_grid negative numerator exceeds u128",
+            ))?;
+            let q_i = if q_u == i128::MIN.unsigned_abs() {
+                i128::MIN
+            } else {
+                -i128::try_from(q_u)
+                    .map_err(|_| DatasetError::Arithmetic("floor_on_grid numerator exceeds i128"))?
+            };
+            Self::new(q_i, den_i)
+        }
+    }
+
+    /// Smallest exact rational `k / grid_den >= self` (exact outward upper rounding onto `1/grid_den`).
+    pub fn ceil_on_grid(self, grid_den: u64) -> Result<Self, DatasetError> {
+        if grid_den == 0 {
+            return Err(DatasetError::Arithmetic("zero grid denominator"));
+        }
+        let mag = U256::mul_u128(self.num.unsigned_abs(), u128::from(grid_den));
+        let (q, r) = mag.div_rem(U256::from_u128(self.den));
+        let den_i = i128::from(grid_den);
+        if self.num >= 0 {
+            let q_mag = if r.is_zero() {
+                q
+            } else {
+                q.checked_add(U256::from_u128(1))
+                    .ok_or(DatasetError::Arithmetic("ceil_on_grid carry overflow"))?
+            };
+            let q_u = q_mag.to_u128().ok_or(DatasetError::Arithmetic(
+                "ceil_on_grid numerator exceeds u128",
+            ))?;
+            let q_i = i128::try_from(q_u)
+                .map_err(|_| DatasetError::Arithmetic("ceil_on_grid numerator exceeds i128"))?;
+            Self::new(q_i, den_i)
+        } else {
+            let q_u = q.to_u128().ok_or(DatasetError::Arithmetic(
+                "ceil_on_grid negative numerator exceeds u128",
+            ))?;
+            let q_i = if q_u == i128::MIN.unsigned_abs() {
+                i128::MIN
+            } else {
+                -i128::try_from(q_u)
+                    .map_err(|_| DatasetError::Arithmetic("ceil_on_grid numerator exceeds i128"))?
+            };
+            Self::new(q_i, den_i)
+        }
+    }
 }
 
 impl Ord for ExactRat {

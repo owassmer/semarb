@@ -1,18 +1,19 @@
-//! Availability bounds and permitted-information projection (`2026-12-07-dataset-fold.md` §3).
+//! Availability bounds, positive MECE [`InformationTerm`], and sealed [`PermittedPrefix`]
+//! projection (`2026-12-07-dataset-fold.md` §3, `reviews/sierra-centre-08cdd4e.md` §§1–2).
 //!
-//! Enforces three foundational invariants:
+//! Enforces four foundational invariants:
 //! 1. **Per-writer availability & usability:** `AtReceipt` writers publish at tape `Marked`
 //!    instants (completed `sync()`); `Imported` writers record `jsonl/available` flush-request
-//!    markers (requiring completion evidence for consumer-readability bounds). Records from an
-//!    unmarked imported writer are NOT treated as usable until covered by an availability marker.
-//! 2. **Authenticated cuts & preserved permitted source identity:** `project_permitted_prefix`
-//!    recomputes and authenticates the exact tape cut chain over `records_through_cut` (refusing
-//!    mismatched or advertised-empty cuts!), requires every release key to carry its releasing
-//!    usable cut (`release_cut <= raw_tape_cut.next`), and preserves each permitted delivery's
-//!    `(origin, channel)` source identity while stripping raw tape ordinals so barred records
-//!    never leak through sequence gaps!
-//! 3. **Whole-composition permitted-information factoring (7 axes):** Verifies that identical
-//!    [`PermittedPrefix`] inputs produce bit-identical 7-axis [`CompositionLineage`] and outputs.
+//!    markers. Records from an unmarked imported writer are withheld until covered by `jsonl/available`.
+//! 2. **Positive MECE `InformationTerm` (`Unrestricted` vs. `Restricted`):** Prevents accidentally
+//!    installing `allow_all` under a restricted term (`Fold::unrestricted` accepts ONLY `Unrestricted`).
+//! 3. **Sealed `PermittedPrefix` (`pub(crate)` fields, read-only getters):** Cannot be constructed
+//!    or forged outside `dataset`'s authenticated projection boundary.
+//! 4. **Identical simultaneous-batch release semantics across cold and incremental paths:**
+//!    Both `project_permitted_prefix` and `Fold::step_record` execute the exact same 2-phase causal
+//!    batch pass (newly usable `Permitted` items first collecting all releases, followed by a
+//!    fixed-point pass over any newly-released barred items — so an imported flush `[B, release(B), A]`
+//!    emits `[release(B), A, B]` identically in BOTH paths!).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -32,7 +33,6 @@ pub enum AvailabilityBound {
         writer: RunId,
         marker_seq: Seq,
         marker_at: Stamp,
-        /// Optional empirical upper-bound receipt lag attested for this run's configuration.
         attested_max_stamp_lag_ns: Option<u64>,
     },
     /// No availability marker or tape mark has yet covered this writer's records.
@@ -45,14 +45,9 @@ pub enum AvailabilityBound {
 /// Tracks per-writer availability and usable-record watermarks directly from `tape::record`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AvailabilityTracker {
-    /// Latest availability bound known per writer.
     pub by_writer: BTreeMap<RunId, AvailabilityBound>,
-    /// Highest tape `Seq` covered by an availability/mark event per writer (`None` while unmarked!).
     pub usable_through_by_writer: BTreeMap<RunId, Seq>,
-    /// Whether records span multiple independent imported writers (no merged publication order
-    /// unless an external host-order attestation establishes one).
     pub distinct_imported_writers: BTreeSet<RunId>,
-    /// Optional per-PID empirical stamp lag (from historical Python recorder attestation).
     pub attested_lag_ns_by_pid: BTreeMap<u64, u64>,
     run_pids: BTreeMap<RunId, u64>,
 }
@@ -132,7 +127,6 @@ impl AvailabilityTracker {
         }
     }
 
-    /// True iff `record_seq` written by `writer` has been covered by a tape mark or availability marker.
     pub fn is_record_usable(&self, writer: RunId, record_seq: Seq) -> bool {
         match self.usable_through_by_writer.get(&writer) {
             Some(&usable_until) => record_seq < usable_until,
@@ -140,7 +134,6 @@ impl AvailabilityTracker {
         }
     }
 
-    /// True iff multiple imported writers contributed records without a merged publication order.
     pub fn has_unmerged_multi_writer_availability(&self) -> bool {
         self.distinct_imported_writers.len() > 1
     }
@@ -151,106 +144,144 @@ impl AvailabilityTracker {
 pub enum RecordClearance {
     /// Permitted immediately once usable.
     Permitted,
-    /// Barred under `term_id` until `release_key` is positively established at a usable cut.
+    /// Barred under the active restricted term until `release_key` is positively established.
     BarredUntilReleased { release_key: String },
 }
 
-/// A governing information restriction (e.g. Polymarket US Rule 5.3(n)(vii) on live RFQ info).
+/// Positive MECE governing information-use regime matching `Realization/Latent.lean::InformationTerm`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InformationTerm {
-    pub term_id: String,
-    pub party: String,
-    pub purpose: String,
-    pub source_authority_ref: String,
+pub enum InformationTerm {
+    /// No information restriction active (e.g. unrestricted public-only audit or full desk view
+    /// outside any refrain obligation).
+    Unrestricted,
+    /// Active information restriction (e.g. Polymarket US Rule 5.3(n)(vii)) requiring an explicit
+    /// term-bound clearance classifier — NEVER constructible with `allow_all`!
+    Restricted {
+        term_id: String,
+        party: String,
+        purpose: String,
+        source_authority_ref: String,
+    },
 }
 
 impl InformationTerm {
     /// Canonical Rule 5.3(n)(vii) restriction: live RFQ request information is barred for
     /// non-RFQ-response purposes until closure or trade is positively established at a usable cut.
     pub fn pmus_rule_5_3_n_vii(purpose: impl Into<String>) -> Self {
-        InformationTerm {
+        InformationTerm::Restricted {
             term_id: "pmus.rule_5_3_n_vii".to_owned(),
             party: "desk".to_owned(),
             purpose: purpose.into(),
             source_authority_ref: "Polymarket US Rulebook Rule 5.3(n)(vii)".to_owned(),
         }
     }
+
+    pub fn is_restricted(&self) -> bool {
+        matches!(self, InformationTerm::Restricted { .. })
+    }
+
+    pub(crate) fn hash_into(&self, hasher: &mut Sha256) {
+        match self {
+            InformationTerm::Unrestricted => {
+                hasher.update([0u8]);
+            }
+            InformationTerm::Restricted {
+                term_id,
+                party,
+                purpose,
+                source_authority_ref,
+            } => {
+                hasher.update([1u8]);
+                for s in [term_id, party, purpose, source_authority_ref] {
+                    let len = u64::try_from(s.len()).expect("len fits u64");
+                    hasher.update(len.to_le_bytes());
+                    hasher.update(s.as_bytes());
+                }
+            }
+        }
+    }
+
+    pub fn term_digest(&self) -> Digest {
+        let mut h = Sha256::new();
+        self.hash_into(&mut h);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&h.finalize());
+        Digest(out)
+    }
 }
 
-/// One permitted record inside a [`PermittedPrefix`], preserving its writer-scoped
-/// `(origin, channel)` identity and a dense permitted-only `projected_stream_id` while stripping
-/// raw tape `Seq`/`StreamId`/`RunId` ordinals so barred record counts never leak through gaps!
-///
-/// Emitted in strict **exposure order** (identical to [`crate::fold::Fold`]): when a barred
-/// record `B` arrives before permitted record `A` and is later released by evidence at cut `c`,
-/// `A` precedes `B` in BOTH incremental and cold projections (`reviews/sierra-centre-3a26ad9c.md`).
+/// One permitted record inside a sealed [`PermittedPrefix`], preserving its writer-scoped
+/// `(origin, channel)` identity and dense permitted-only `projected_stream_id` while stripping
+/// raw tape ordinals.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermittedEntry {
-    /// Dense projected index (`0, 1, 2, ...`) inside the permitted projection ONLY.
     pub projected_index: u64,
-    /// Dense permitted transition step (`1, 2, ...`) at which this entry became usable & permitted.
     pub exposed_at_permitted_step: u64,
-    /// Dense stream ordinal (`0, 1, 2, ...`) counting ONLY permitted streams (never raw `StreamId`!).
     pub projected_stream_id: Option<u64>,
-    /// Permitted source identity (`(origin, channel)`) when the record belongs to a stream.
     pub source_stream: Option<(String, String)>,
-    /// Permitted timestamp (only when the term permits timing metadata).
     pub permitted_stamp: Option<Stamp>,
-    /// Permitted canonical payload bytes.
     pub payload_bytes: Vec<u8>,
 }
 
-/// The projected prefix visible to a restricted consumer under an [`InformationTerm`].
-///
-/// Contains ZERO raw tape cuts, ZERO raw ordinals, and ZERO barred counts.
+/// **Sealed** projected prefix visible to a restricted consumer (`reviews/sierra-centre-08cdd4e.md` §2:
+/// fields are `pub(crate)` so external callers cannot forge or mutate a `PermittedPrefix`!).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermittedPrefix {
-    pub term: InformationTerm,
-    /// Dense monotonic count of permitted transitions that produced `entries`.
-    pub permitted_step: u64,
-    /// Dense exposure-order permitted entries (preserving permitted source identities).
-    pub entries: Vec<PermittedEntry>,
-    /// Canonical SHA-256 over `(term, entries)` alone — invariant to barred records' existence,
-    /// payloads, and timing, while strictly distinguishing deliveries from different sources!
-    pub projection_digest: Digest,
+    pub(crate) term: InformationTerm,
+    pub(crate) permitted_step: u64,
+    pub(crate) entries: Vec<PermittedEntry>,
+    pub(crate) projection_digest: Digest,
+}
+
+impl PermittedPrefix {
+    pub fn term(&self) -> &InformationTerm {
+        &self.term
+    }
+
+    pub fn permitted_step(&self) -> u64 {
+        self.permitted_step
+    }
+
+    pub fn entries(&self) -> &[PermittedEntry] {
+        &self.entries
+    }
+
+    pub fn projection_digest(&self) -> Digest {
+        self.projection_digest
+    }
 }
 
 /// **Verifier-boundary ONLY** custody record binding a [`PermittedPrefix`] back to the
-/// authenticated physical tape cut (`reviews/sierra-centre-3a26ad9c.md` §1: NEVER pass
-/// `CustodyBinding` into any restricted consumer!).
+/// authenticated physical tape cut (NEVER pass into any restricted consumer!).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustodyBinding {
     pub raw_tape_cut: Cut,
     pub projection_digest: Digest,
-    /// Map of `release_key -> releasing_cut_seq` derived from permitted usable evidence inside the prefix.
     pub released_keys_at_cut: BTreeMap<String, Seq>,
     pub barred_count_redacted: u64,
-    /// Count of unmarked imported records withheld until covered by `jsonl/available`.
     pub unmarked_imported_redacted: u64,
 }
 
 /// Project an **authenticated** raw tape prefix up to `raw_tape_cut` through `term` using the
-/// **exact same exposure-order transition relation** as [`crate::fold::Fold`]:
+/// **exact same 2-phase causal simultaneous-batch release semantics** as [`crate::fold::Fold`]:
 ///
-/// 1. Authenticates every record against `Live` and the chained `Cut` digest (`computed_cut == raw_tape_cut`).
-/// 2. Withholds `Imported` writer payloads until a `jsonl/available` marker covers them.
-/// 3. Derives permission releases strictly from permitted usable records inside the prefix via
-///    `extract_release` (zero unauthenticated caller-forged release maps!).
-/// 4. Emits entries in strict **exposure order** (when `B` is barred, `A` is permitted, and a later
-///    record releases `B`, BOTH cold projection and incremental `Fold` emit `A` before `B`!).
-/// 5. Preserves permitted `(origin, channel)` + dense permitted-only `projected_stream_id` while
-///    stripping raw tape ordinals.
+/// - Pass 1 over newly usable items: emit all `Permitted` items in receipt order and collect all
+///   release keys (`extract_releases` may return `0..N` keys per record!).
+/// - Pass 2 (fixed-point): emit all barred items (previously pending OR in the current simultaneous
+///   batch!) unlocked by any active release key, repeating if a released item unlocks further keys!
+/// - Thus on a simultaneous imported flush `[B (barred), release(B), A (permitted)]`, BOTH cold
+///   projection and incremental `Fold` emit `[release(B), A, B]` identically!
 pub fn project_permitted_prefix<F, R>(
     term: InformationTerm,
     raw_tape_cut: Cut,
     records_through_cut: &[Record],
     permit_timing_metadata: bool,
     mut classify: F,
-    mut extract_release: R,
+    mut extract_releases: R,
 ) -> Result<(PermittedPrefix, CustodyBinding), DatasetError>
 where
     F: FnMut(&Record) -> RecordClearance,
-    R: FnMut(&Record) -> Option<String>,
+    R: FnMut(&Record) -> Vec<String>,
 {
     let mut live = Live::default();
     let mut availability = AvailabilityTracker::default();
@@ -258,7 +289,6 @@ where
     let mut stream_sources: BTreeMap<StreamId, (RunId, String, String)> = BTreeMap::new();
     let mut imported_runs: BTreeSet<RunId> = BTreeSet::new();
 
-    // Pending queues matching `Fold`'s exact exposure-order transition semantics:
     let mut pending_imported_by_writer: BTreeMap<RunId, Vec<usize>> = BTreeMap::new();
     let mut pending_barred_by_key: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut released_keys_at_cut: BTreeMap<String, Seq> = BTreeMap::new();
@@ -270,12 +300,7 @@ where
     let mut emitted_flags = vec![false; records_through_cut.len()];
 
     let mut hasher = Sha256::new();
-    hasher.update(term.term_id.as_bytes());
-    hasher.update([0u8]);
-    hasher.update(term.party.as_bytes());
-    hasher.update([0u8]);
-    hasher.update(term.purpose.as_bytes());
-    hasher.update([0u8]);
+    term.hash_into(&mut hasher);
 
     let emit_record = |rec: &Record,
                        step_num: u64,
@@ -397,7 +422,7 @@ where
             | What::Stated { .. } => {}
         }
 
-        // Gather records that become usable at this exact step:
+        // Gather newly usable records at this step:
         let mut newly_usable: Vec<usize> = Vec::new();
         if let What::Stated { run, channel, .. } = &rec.what {
             if channel == tape::import::AVAILABLE {
@@ -430,20 +455,23 @@ where
             newly_usable.push(rec_idx);
         }
 
-        // Process newly usable records + any barred records released by them at this exact step!
+        // Unified 2-phase causal batch pass (IDENTICAL to `Fold::step_record`!):
+        // Phase A: emit all newly usable `Permitted` items (or already-released barred items)
+        //          first in receipt order, collecting all releases established in this batch.
+        //          Queue still-barred items into `pending_barred_by_key`.
         let mut to_emit_this_step: Vec<usize> = Vec::new();
-        let mut newly_released_keys: Vec<String> = Vec::new();
+        let mut release_queue: Vec<String> = Vec::new();
         for idx in newly_usable {
             let candidate = &records_through_cut[idx];
             match classify(candidate) {
                 RecordClearance::Permitted => {
                     to_emit_this_step.push(idx);
-                    if let Some(rel) = extract_release(candidate) {
+                    for rel in extract_releases(candidate) {
                         if let std::collections::btree_map::Entry::Vacant(v) =
                             released_keys_at_cut.entry(rel.clone())
                         {
                             v.insert(computed_cut.next);
-                            newly_released_keys.push(rel);
+                            release_queue.push(rel);
                         }
                     }
                 }
@@ -459,11 +487,24 @@ where
                 }
             }
         }
-        // Append barred records awakened by releases established at THIS step (AFTER earlier
-        // permitted records — exact exposure order matching `Fold`!).
-        for rel_key in newly_released_keys {
+        // Phase B (fixed-point): drain every release key established in Phase A (including chained
+        // releases!), appending newly unlocked barred items AFTER Phase A's permitted items!
+        let mut q_head = 0usize;
+        while q_head < release_queue.len() {
+            let rel_key = release_queue[q_head].clone();
+            q_head += 1;
             if let Some(released_indices) = pending_barred_by_key.remove(&rel_key) {
-                to_emit_this_step.extend(released_indices);
+                for ridx in released_indices {
+                    to_emit_this_step.push(ridx);
+                    for chained_rel in extract_releases(&records_through_cut[ridx]) {
+                        if let std::collections::btree_map::Entry::Vacant(v) =
+                            released_keys_at_cut.entry(chained_rel.clone())
+                        {
+                            v.insert(computed_cut.next);
+                            release_queue.push(chained_rel);
+                        }
+                    }
+                }
             }
         }
 

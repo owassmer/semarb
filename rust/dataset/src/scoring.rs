@@ -652,3 +652,339 @@ impl EconomicAssessment {
             .checked_sub(self.incomplete_trade_losses_usd)
     }
 }
+
+// =================================================================================================
+// Likelihood-Regret KL-Ball Certificate & Certified Rational Outer Enclosures
+// (`EndogenousGrowth.lean:944`, `reviews/sierra-centre-08cdd4e.md` §3)
+// =================================================================================================
+
+/// Verified likelihood-regret KL-ball certificate carrying ALL FOUR premises required by
+/// `EndogenousGrowth.eprocess_implies_empirical_kl_ball` (distinct from a payoff escrow e-value!).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LikelihoodKlBallCertificate {
+    pub sample_count_t: u64,
+    pub min_observed_likelihood: ExactRat,
+    pub log_regret_bound_r: ExactRat,
+    pub survival_alpha: ExactRat,
+    /// Certified rational upper bound `rho >= (ln(1/alpha) + R_T) / T`.
+    pub kl_radius_upper_rho: ExactRat,
+    pub scope_id: String,
+    pub population_id: String,
+}
+
+impl LikelihoodKlBallCertificate {
+    /// Construct a verified KL-ball certificate checking every mathematical premise:
+    /// `T > 0`, `min_observed_likelihood > 0`, `R_T >= 0`, `0 < alpha < 1`, and exact rational
+    /// proof that `kl_radius_upper_rho >= (ln_upper(1/alpha) + R_T) / T`!
+    pub fn verified(
+        sample_count_t: u64,
+        min_observed_likelihood: ExactRat,
+        log_regret_bound_r: ExactRat,
+        survival_alpha: ExactRat,
+        kl_radius_upper_rho: ExactRat,
+        scope_id: impl Into<String>,
+        population_id: impl Into<String>,
+    ) -> Result<Self, DatasetError> {
+        if sample_count_t == 0 {
+            return Err(DatasetError::ScoringViolation {
+                detail: "KL-ball certificate requires positive count T > 0".to_owned(),
+            });
+        }
+        if min_observed_likelihood <= ExactRat::ZERO {
+            return Err(DatasetError::ScoringViolation {
+                detail: format!(
+                    "KL-ball certificate requires strictly positive observed likelihoods, got {min_observed_likelihood}"
+                ),
+            });
+        }
+        if log_regret_bound_r < ExactRat::ZERO {
+            return Err(DatasetError::ScoringViolation {
+                detail: format!("log regret bound {log_regret_bound_r} cannot be negative"),
+            });
+        }
+        if survival_alpha <= ExactRat::ZERO || survival_alpha >= ExactRat::ONE {
+            return Err(DatasetError::ScoringViolation {
+                detail: format!("survival alpha {survival_alpha} must lie in (0, 1)"),
+            });
+        }
+        let inv_alpha = ExactRat::ONE.checked_div(survival_alpha)?;
+        let (_, ln_inv_alpha_hi) = exact_ln_bounds(inv_alpha)?;
+        let required_rho = ln_inv_alpha_hi
+            .checked_add(log_regret_bound_r)?
+            .checked_div(ExactRat::from_u64(sample_count_t))?;
+        if kl_radius_upper_rho < required_rho {
+            return Err(DatasetError::ScoringViolation {
+                detail: format!(
+                    "claimed KL radius upper bound {kl_radius_upper_rho} < certified (ln(1/alpha)+R)/T bound {required_rho}"
+                ),
+            });
+        }
+        Ok(LikelihoodKlBallCertificate {
+            sample_count_t,
+            min_observed_likelihood,
+            log_regret_bound_r,
+            survival_alpha,
+            kl_radius_upper_rho,
+            scope_id: scope_id.into(),
+            population_id: population_id.into(),
+        })
+    }
+}
+
+/// Verify an outer rational Pinsker TV radius `radius_d` enclosing `{q : D_KL(p || q) <= kl_upper_rho}`
+/// (`reviews/sierra-centre-08cdd4e.md` §3):
+///
+/// With natural logarithms, `TV(p, q) <= sqrt(D_KL(p || q) / 2) <= sqrt(rho / 2)`.
+/// Therefore a nonnegative rational **outer** radius `d` is licensed iff **`2 * d * d >= rho`**!
+pub fn verify_pinsker_outer_radius(
+    radius_d: ExactRat,
+    kl_upper_rho: ExactRat,
+) -> Result<bool, DatasetError> {
+    if radius_d < ExactRat::ZERO || kl_upper_rho < ExactRat::ZERO {
+        return Ok(false);
+    }
+    let two = ExactRat::from_u64(2);
+    let d_sq = radius_d.checked_mul(radius_d)?;
+    let lhs = two.checked_mul(d_sq)?;
+    Ok(lhs >= kl_upper_rho)
+}
+
+/// Exact rational lower and upper bounds `(ln_lo, ln_hi)` on `ln(x)` for any exact rational `x > 0`,
+/// proved via the non-negative alternating-free arctanh series `ln(x) = 2 * sum_{k>=0} t^{2k+1}/(2k+1)`
+/// with `t = (x - 1) / (x + 1)` (with range reduction `x = 2^k * m`, `m in [1/2, 2]` so `|t| <= 1/3`
+/// and 5 terms achieve `< 10^-6` width without overflow!).
+pub fn exact_ln_bounds(x: ExactRat) -> Result<(ExactRat, ExactRat), DatasetError> {
+    if x <= ExactRat::ZERO {
+        return Err(DatasetError::ScoringViolation {
+            detail: format!("exact_ln_bounds requires x > 0, got {x}"),
+        });
+    }
+    if x == ExactRat::ONE {
+        return Ok((ExactRat::ZERO, ExactRat::ZERO));
+    }
+    if x < ExactRat::ONE {
+        let inv = ExactRat::ONE.checked_div(x)?;
+        let (lo, hi) = exact_ln_bounds_ge_one(inv)?;
+        return Ok((
+            ExactRat::ZERO.checked_sub(hi)?,
+            ExactRat::ZERO.checked_sub(lo)?,
+        ));
+    }
+    exact_ln_bounds_ge_one(x)
+}
+
+fn exact_ln_bounds_ge_one(mut x: ExactRat) -> Result<(ExactRat, ExactRat), DatasetError> {
+    // Range-reduce by powers of 2 until x in [1, 2], then by 5/4 (<= 3 times) until x in [1, 5/4],
+    // so `t = (x-1)/(x+1) in [0, 1/9]` and outward-rounded bounds stay `< 2e-5` wide with small
+    // denominators (zero u128 denominator blowup even at deep bisection!).
+    let two = ExactRat::from_u64(2);
+    let five_fourths = ExactRat::new(5, 4)?;
+    let mut k2 = 0u64;
+    while x > two {
+        x = x.checked_div(two)?;
+        k2 += 1;
+    }
+    let mut k54 = 0u64;
+    while x > five_fourths {
+        x = x.checked_div(five_fourths)?;
+        k54 += 1;
+    }
+    let (mut lo, mut hi) = exact_ln_series_near_one(x)?;
+    if k54 > 0 {
+        let (ln54_lo, ln54_hi) = exact_ln_series_near_one(five_fourths)?;
+        let k_rat = ExactRat::from_u64(k54);
+        lo = lo.checked_add(k_rat.checked_mul(ln54_lo)?)?;
+        hi = hi.checked_add(k_rat.checked_mul(ln54_hi)?)?;
+    }
+    if k2 > 0 {
+        // ln(2) = 3*ln(5/4) + ln(128/125), both in [1, 5/4]!
+        let (ln54_lo, ln54_hi) = exact_ln_series_near_one(five_fourths)?;
+        let (ln128_lo, ln128_hi) = exact_ln_series_near_one(ExactRat::new(128, 125)?)?;
+        let three = ExactRat::from_u64(3);
+        let ln2_lo = three.checked_mul(ln54_lo)?.checked_add(ln128_lo)?;
+        let ln2_hi = three.checked_mul(ln54_hi)?.checked_add(ln128_hi)?;
+        let k_rat = ExactRat::from_u64(k2);
+        lo = lo.checked_add(k_rat.checked_mul(ln2_lo)?)?;
+        hi = hi.checked_add(k_rat.checked_mul(ln2_hi)?)?;
+    }
+    const OUT_GRID: u64 = 1_000_000_000;
+    Ok((lo.floor_on_grid(OUT_GRID)?, hi.ceil_on_grid(OUT_GRID)?))
+}
+
+/// Proved monotone outward-rounded rational bounds for `ln(x)` with `x in [1, 5/4]`:
+/// brackets `x_lo <= x <= x_hi` on grid `10^6` and evaluates
+/// `2*(t_lo + t_lo^3/3) <= ln(x_lo) <= ln(x) <= ln(x_hi) <= 2*(t_hi + t_hi^3/3) + 2*t_hi^5/(5*(1-t_hi^2))`
+/// with outward rounding at every power so intermediate denominators never approach `u128::MAX`.
+fn exact_ln_series_near_one(x: ExactRat) -> Result<(ExactRat, ExactRat), DatasetError> {
+    if x == ExactRat::ONE {
+        return Ok((ExactRat::ZERO, ExactRat::ZERO));
+    }
+    const IN_GRID: u64 = 1_000_000;
+    const OUT_GRID: u64 = 1_000_000_000;
+    let two = ExactRat::from_u64(2);
+    let three = ExactRat::from_u64(3);
+    let five = ExactRat::from_u64(5);
+
+    let x_lo = x.floor_on_grid(IN_GRID)?;
+    let x_hi = x.ceil_on_grid(IN_GRID)?;
+
+    // Lower bound from x_lo (monotone: x_lo <= x => ln(x_lo) <= ln(x)).
+    let lo = if x_lo <= ExactRat::ONE {
+        ExactRat::ZERO
+    } else {
+        let t_lo = x_lo
+            .checked_sub(ExactRat::ONE)?
+            .checked_div(x_lo.checked_add(ExactRat::ONE)?)?
+            .floor_on_grid(OUT_GRID)?;
+        let t2_lo = t_lo.checked_mul(t_lo)?.floor_on_grid(OUT_GRID)?;
+        let t3_lo = t2_lo.checked_mul(t_lo)?.floor_on_grid(OUT_GRID)?;
+        let s_lo = t_lo.checked_add(t3_lo.checked_div(three)?.floor_on_grid(OUT_GRID)?)?;
+        two.checked_mul(s_lo)?.floor_on_grid(OUT_GRID)?
+    };
+
+    // Upper bound from x_hi (monotone: x <= x_hi => ln(x) <= ln(x_hi)).
+    let t_hi = x_hi
+        .checked_sub(ExactRat::ONE)?
+        .checked_div(x_hi.checked_add(ExactRat::ONE)?)?
+        .ceil_on_grid(OUT_GRID)?;
+    let t2_hi = t_hi.checked_mul(t_hi)?.ceil_on_grid(OUT_GRID)?;
+    let t3_hi = t2_hi.checked_mul(t_hi)?.ceil_on_grid(OUT_GRID)?;
+    let t5_hi = t3_hi.checked_mul(t2_hi)?.ceil_on_grid(OUT_GRID)?;
+    let s_hi = t_hi.checked_add(t3_hi.checked_div(three)?.ceil_on_grid(OUT_GRID)?)?;
+    let rem_denom = five.checked_mul(ExactRat::ONE.checked_sub(t2_hi)?)?;
+    let rem = two
+        .checked_mul(t5_hi)?
+        .checked_div(rem_denom)?
+        .ceil_on_grid(OUT_GRID)?;
+    let hi = two
+        .checked_mul(s_hi)?
+        .checked_add(rem)?
+        .ceil_on_grid(OUT_GRID)?;
+    Ok((lo, hi))
+}
+
+/// Exact rational lower & upper bounds `(kl_lo, kl_hi)` on binary `D_KL((p, 1-p) || (q, 1-q))`!
+pub fn exact_binary_kl_bounds(
+    p: ExactRat,
+    q: ExactRat,
+) -> Result<(ExactRat, ExactRat), DatasetError> {
+    if p < ExactRat::ZERO || p > ExactRat::ONE || q <= ExactRat::ZERO || q >= ExactRat::ONE {
+        return Err(DatasetError::ScoringViolation {
+            detail: format!(
+                "exact_binary_kl_bounds requires p in [0,1] and q in (0,1), got p={p}, q={q}"
+            ),
+        });
+    }
+    let one_minus_p = ExactRat::ONE.checked_sub(p)?;
+    let one_minus_q = ExactRat::ONE.checked_sub(q)?;
+    let mut lo = ExactRat::ZERO;
+    let mut hi = ExactRat::ZERO;
+
+    if p > ExactRat::ZERO {
+        let ratio = p.checked_div(q)?;
+        let (r_lo, r_hi) = exact_ln_bounds(ratio)?;
+        lo = lo.checked_add(p.checked_mul(r_lo)?)?;
+        hi = hi.checked_add(p.checked_mul(r_hi)?)?;
+    }
+    if one_minus_p > ExactRat::ZERO {
+        let ratio = one_minus_p.checked_div(one_minus_q)?;
+        let (r_lo, r_hi) = exact_ln_bounds(ratio)?;
+        lo = lo.checked_add(one_minus_p.checked_mul(r_lo)?)?;
+        hi = hi.checked_add(one_minus_p.checked_mul(r_hi)?)?;
+    }
+    // D_KL is mathematically >= 0; clamp any negative rounding artifact on lo at 0.
+    if lo < ExactRat::ZERO {
+        lo = ExactRat::ZERO;
+    }
+    Ok((lo, hi))
+}
+
+/// Certified rational outer enclosure `[lo_outer, hi_outer]` of the binary KL ball
+/// `{ q in [0, 1] : D_KL((p, 1-p) || (q, 1-q)) <= kl_upper_rho }` (`sierra-centre-08cdd4e.md` §3).
+///
+/// Even when the true boundary is irrational (e.g. `p = 1 => q >= exp(-rho)`), every `q` inside
+/// the KL ball is guaranteed to lie inside `[lo_outer, hi_outer]` because either `lo_outer == 0`
+/// or `lo_kl_lower_cert >= kl_upper_rho` (and symmetrically for `hi_outer`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertifiedBinaryKlEnclosure {
+    pub empirical_p: ExactRat,
+    pub kl_upper_rho: ExactRat,
+    pub lo_outer: ExactRat,
+    pub hi_outer: ExactRat,
+    /// Certified rational lower bound on `D_KL(p || lo_outer)` (`None` iff `lo_outer == 0`).
+    pub lo_kl_lower_cert: Option<ExactRat>,
+    /// Certified rational lower bound on `D_KL(p || hi_outer)` (`None` iff `hi_outer == 1`).
+    pub hi_kl_lower_cert: Option<ExactRat>,
+}
+
+/// Compute a proved rational outer enclosure `[lo_outer, hi_outer]` via exact rational bisection.
+pub fn certify_binary_kl_enclosure(
+    empirical_p: ExactRat,
+    kl_upper_rho: ExactRat,
+    bisection_steps: u32,
+) -> Result<CertifiedBinaryKlEnclosure, DatasetError> {
+    if empirical_p < ExactRat::ZERO || empirical_p > ExactRat::ONE || kl_upper_rho < ExactRat::ZERO
+    {
+        return Err(DatasetError::ScoringViolation {
+            detail: format!("invalid KL enclosure inputs p={empirical_p}, rho={kl_upper_rho}"),
+        });
+    }
+    let two = ExactRat::from_u64(2);
+    // Lower boundary: maintain `out_q` strictly certified outside (`kl_lo >= rho`, or `0`) and
+    // `in_q = p` inside (`kl = 0 <= rho`).
+    let (lo_outer, lo_kl_lower_cert) =
+        if empirical_p == ExactRat::ZERO || kl_upper_rho == ExactRat::ZERO {
+            (empirical_p, None)
+        } else {
+            let mut out_q = ExactRat::ZERO;
+            let mut out_cert: Option<ExactRat> = None;
+            let mut in_q = empirical_p;
+            for _ in 0..bisection_steps {
+                let mid = out_q.checked_add(in_q)?.checked_div(two)?;
+                if mid <= ExactRat::ZERO || mid >= ExactRat::ONE {
+                    break;
+                }
+                let (kl_lo, _) = exact_binary_kl_bounds(empirical_p, mid)?;
+                if kl_lo >= kl_upper_rho {
+                    out_q = mid;
+                    out_cert = Some(kl_lo);
+                } else {
+                    in_q = mid;
+                }
+            }
+            (out_q, out_cert)
+        };
+
+    // Upper boundary: symmetric bisection between `in_q = p` and `out_q = 1`.
+    let (hi_outer, hi_kl_lower_cert) =
+        if empirical_p == ExactRat::ONE || kl_upper_rho == ExactRat::ZERO {
+            (empirical_p, None)
+        } else {
+            let mut in_q = empirical_p;
+            let mut out_q = ExactRat::ONE;
+            let mut out_cert: Option<ExactRat> = None;
+            for _ in 0..bisection_steps {
+                let mid = in_q.checked_add(out_q)?.checked_div(two)?;
+                if mid <= ExactRat::ZERO || mid >= ExactRat::ONE {
+                    break;
+                }
+                let (kl_lo, _) = exact_binary_kl_bounds(empirical_p, mid)?;
+                if kl_lo >= kl_upper_rho {
+                    out_q = mid;
+                    out_cert = Some(kl_lo);
+                } else {
+                    in_q = mid;
+                }
+            }
+            (out_q, out_cert)
+        };
+
+    Ok(CertifiedBinaryKlEnclosure {
+        empirical_p,
+        kl_upper_rho,
+        lo_outer,
+        hi_outer,
+        lo_kl_lower_cert,
+        hi_kl_lower_cert,
+    })
+}

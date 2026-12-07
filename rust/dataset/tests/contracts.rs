@@ -27,20 +27,22 @@ use dataset::clock::{
 };
 use dataset::coverage::{
     check_join_completeness, classify_sequence_span, CheckpointEvidence, ContinuityProof,
-    CoverageClaimId, CoverageState, JoinCompleteness, JoinScope, KeepClass, SequenceSpanReport,
-    TimeWindow, WindowMembership, WriterCoverageBasis, TAPE_HELD_CHANNEL,
+    CoverageClaimId, CoverageState, JoinCompleteness, JoinScope, KeepClass, ProjectionSpec,
+    SequenceSpanReport, TimeWindow, WindowMembership, WriterCoverageBasis, TAPE_HELD_CHANNEL,
 };
 use dataset::evaluator::{
-    AssertionForce, EstablishedAssertion, EvaluatedPermittedQuery, EvidenceEvaluator,
-    PermittedAssertionView, PermittedCensoring, PermittedCoverageSummary, PermittedFinality,
-    PermittedSupport, PosingProposal, PosingRule, ProvenanceStratum,
+    AssertionContent, AssertionForce, EstablishedAssertion, EvaluatedPermittedQuery,
+    PermittedAssertionView, PermittedCensoring, PermittedCheckpointSummary,
+    PermittedCoverageSummary, PermittedFinality, PermittedSupport, PosingProposal, PosingRule,
+    ProvenanceStratum, RawRecordEvaluator, RestrictedAssessor,
 };
 use dataset::fold::{
     assert_no_posing_erased, verify_prefix_agreement, verify_reencoding_semantic_equivalence, Fold,
 };
 use dataset::objects::{
     AnswerSupport, AnswerType, AnswerValue, Assessment, Censoring, Dataset, Finality, Forecast,
-    ForecastId, OpenPremise, PosingId, Query, QueryId, SubjectId, ValidTimeTarget, VersionRule,
+    ForecastId, OccurrenceId, OpenPremise, PosingId, Query, QueryId, SubjectId, ValidTimeTarget,
+    VersionRule,
 };
 use dataset::permission::{
     project_permitted_prefix, verify_factored_composition, CompositionLineage, InformationTerm,
@@ -48,10 +50,11 @@ use dataset::permission::{
 };
 use dataset::rat::ExactRat;
 use dataset::scoring::{
-    score_proper_population, verify_schedule_under_null_laws, verify_supermartingale_null_laws,
+    certify_binary_kl_enclosure, exact_binary_kl_bounds, score_proper_population,
+    verify_pinsker_outer_radius, verify_schedule_under_null_laws, verify_supermartingale_null_laws,
     CapitalRecovery, EconomicAssessment, EscrowEProcess, EvidenceGrade, JointNullAtom,
-    NullLawCheck, OutcomePayoffRule, PayoffSchedule, PublishedPriceBaseline, ScheduleNullAtom,
-    ScheduleNullLaw, ScoredUnit, TicketId, TicketOpening,
+    LikelihoodKlBallCertificate, NullLawCheck, OutcomePayoffRule, PayoffSchedule,
+    PublishedPriceBaseline, ScheduleNullAtom, ScheduleNullLaw, ScoredUnit, TicketId, TicketOpening,
 };
 use dataset::DatasetError;
 use tape::record::{
@@ -85,36 +88,24 @@ fn compute_cut(records: &[Record]) -> Cut {
     cut
 }
 
-/// Independent specification oracle evaluator (lives strictly in tests — `dataset` library has
-/// zero private venue decoders!).
-struct SpecOracleEvaluator {
-    require_both_pmus_conditions: bool,
+/// Custody-side raw record evaluator emitting FIXED stable production `row_id`s with typed
+/// [`AssertionContent`] (zero value smuggling in `row_id`, closing `sierra-centre-08cdd4e.md` §1).
+/// Structurally separated from [`SpecRestrictedAssessor`] (`sierra-centre-08cdd4e.md` §2).
+struct SpecRawEvaluator {
     fail_once: AtomicBool,
 }
 
-impl SpecOracleEvaluator {
-    fn strict() -> Self {
-        SpecOracleEvaluator {
-            require_both_pmus_conditions: true,
-            fail_once: AtomicBool::new(false),
-        }
-    }
-
-    fn perturbed() -> Self {
-        SpecOracleEvaluator {
-            require_both_pmus_conditions: false,
+impl SpecRawEvaluator {
+    fn new() -> Self {
+        SpecRawEvaluator {
             fail_once: AtomicBool::new(false),
         }
     }
 }
 
-impl EvidenceEvaluator for SpecOracleEvaluator {
+impl RawRecordEvaluator for SpecRawEvaluator {
     fn version_digest(&self) -> Digest {
-        if self.require_both_pmus_conditions {
-            Digest::of(b"spec-oracle-v2:strict")
-        } else {
-            Digest::of(b"spec-oracle-v2:perturbed-missing-condition")
-        }
+        Digest::of(b"spec-raw-evaluator-v3")
     }
 
     fn evaluate_record(
@@ -139,28 +130,132 @@ impl EvidenceEvaluator for SpecOracleEvaluator {
             std::str::from_utf8(&frame.bytes).map_err(|_| DatasetError::ContractViolation {
                 detail: "non-utf8 test frame".to_owned(),
             })?;
-        let parts: Vec<&str> = text.split(':').collect();
-        if parts.len() < 2 {
-            return Ok(Vec::new());
-        }
-        let slug = parts[1];
-        let release = if parts[0] == "RFQ_CLOSED" {
-            Some(format!("rfq:{slug}"))
+        // Support multi-assertion frames (`MULTI:a|b`) to exercise 0..N assertions per frame!
+        let items: Vec<&str> = if let Some(rest) = text.strip_prefix("MULTI:") {
+            rest.split('|').collect()
         } else {
-            None
+            vec![text]
         };
-        Ok(vec![EstablishedAssertion {
-            record_seq: record.seq,
-            available_at: cut_after_record.next,
-            row_id: format!("spec:{text}"),
-            authority: opened.origin.clone(),
-            target_mechanism_writer: opened.origin.clone(),
-            stratum: ProvenanceStratum::RecordObs,
-            lineage: vec![format!("{}:{}", opened.origin, opened.channel)],
-            subject: SubjectId::new(format!("{}.slug", opened.origin), slug),
-            arrival: None,
-            releases_condition: release,
-        }])
+        let mut out = Vec::new();
+        for item in items {
+            let parts: Vec<&str> = item.split(':').collect();
+            if parts.len() < 2 {
+                continue;
+            }
+            let slug = parts[1];
+            let (row_id, content, release) = match parts[0] {
+                "POSE" => (
+                    "pmus.posing_trigger.v1".to_owned(),
+                    AssertionContent::Trigger {
+                        trigger_kind: "pose_settlement".to_owned(),
+                        payload_digest: Digest::of(item.as_bytes()),
+                    },
+                    None,
+                ),
+                "PRELIM" => (
+                    "pmus.settlement.v1".to_owned(),
+                    AssertionContent::Settlement {
+                        method: "EVENT_TIER_1".to_owned(),
+                        is_preliminary: Some(true),
+                        payout: parse_rat(parts[2])?,
+                        unit: "usd_per_contract".to_owned(),
+                    },
+                    None,
+                ),
+                "FINAL" => {
+                    let method = parts[2].to_owned();
+                    let is_prelim = match parts[3] {
+                        "false" => Some(false),
+                        "true" => Some(true),
+                        _ => None,
+                    };
+                    let payout = parse_rat(parts[4])?;
+                    (
+                        "pmus.settlement.v1".to_owned(),
+                        AssertionContent::Settlement {
+                            method,
+                            is_preliminary: is_prelim,
+                            payout,
+                            unit: "usd_per_contract".to_owned(),
+                        },
+                        None,
+                    )
+                }
+                "RFQ_CLOSED" => (
+                    "pmus.rfq_closure.v1".to_owned(),
+                    AssertionContent::Trigger {
+                        trigger_kind: "rfq_closed".to_owned(),
+                        payload_digest: Digest::of(item.as_bytes()),
+                    },
+                    Some(format!("rfq:{slug}")),
+                ),
+                _ => (
+                    "pmus.raw_observation.v1".to_owned(),
+                    AssertionContent::StructuredSchema {
+                        schema_tag: parts[0].to_owned(),
+                        canonical_bytes: item.as_bytes().to_vec(),
+                    },
+                    None,
+                ),
+            };
+            out.push(EstablishedAssertion {
+                record_seq: record.seq,
+                available_at: cut_after_record.next,
+                row_id,
+                content,
+                occurrence_id: Some(OccurrenceId {
+                    authority: opened.origin.clone(),
+                    occurrence_key: format!("{slug}:{}", parts[0]),
+                }),
+                revision_key: None,
+                permitted_source_instant: Some(Instant {
+                    domain: ClockDomain::OriginClock {
+                        origin: opened.origin.clone(),
+                        clock_name: "venue_utc".to_owned(),
+                    },
+                    value_ns: i128::from(record.at.wall_ns),
+                    precision: TimePrecision::Nanoseconds,
+                }),
+                authority: opened.origin.clone(),
+                target_mechanism_writer: opened.origin.clone(),
+                stratum: ProvenanceStratum::RecordObs,
+                lineage: vec![format!("{}:{}", opened.origin, opened.channel)],
+                subject: SubjectId::new(format!("{}.slug", opened.origin), slug),
+                arrival: None,
+                releases_condition: release,
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// Factored restricted assessor reading STRICTLY typed [`AssertionContent`] on
+/// [`PermittedAssertionView`] and [`PermittedCoverageSummary`] (ZERO raw tape access!).
+struct SpecRestrictedAssessor {
+    require_both_pmus_conditions: bool,
+}
+
+impl SpecRestrictedAssessor {
+    fn strict() -> Self {
+        SpecRestrictedAssessor {
+            require_both_pmus_conditions: true,
+        }
+    }
+
+    fn perturbed() -> Self {
+        SpecRestrictedAssessor {
+            require_both_pmus_conditions: false,
+        }
+    }
+}
+
+impl RestrictedAssessor for SpecRestrictedAssessor {
+    fn assessor_digest(&self) -> Digest {
+        if self.require_both_pmus_conditions {
+            Digest::of(b"spec-assessor-v3:strict")
+        } else {
+            Digest::of(b"spec-assessor-v3:perturbed")
+        }
     }
 
     fn assess_posing(
@@ -187,31 +282,34 @@ impl EvidenceEvaluator for SpecOracleEvaluator {
             {
                 continue;
             }
-            let Some(payload) = a.row_id.strip_prefix("spec:") else {
+            if a.row_id != "pmus.settlement.v1" {
                 continue;
-            };
-            let parts: Vec<&str> = payload.split(':').collect();
-            match parts[0] {
-                "PRELIM" => {
-                    let val = parse_rat(parts[2])?;
-                    preliminary = Some((val, a.projected_index));
-                    evidence_projected_indices.push(a.projected_index);
-                }
-                "FINAL" => {
-                    let method = parts[2];
-                    let prelim_flag = parts[3];
-                    let val = parse_rat(parts[4])?;
-                    let licensed = if self.require_both_pmus_conditions {
-                        method == "EVENT_TIER_1" && prelim_flag == "false"
-                    } else {
-                        prelim_flag == "false"
-                    };
-                    if licensed {
-                        finals.push((val, a.projected_index));
+            }
+            if let AssertionContent::Settlement {
+                ref method,
+                is_preliminary,
+                payout,
+                ..
+            } = a.content
+            {
+                match is_preliminary {
+                    Some(true) => {
+                        preliminary = Some((payout, a.projected_index));
                         evidence_projected_indices.push(a.projected_index);
                     }
+                    Some(false) => {
+                        let licensed = if self.require_both_pmus_conditions {
+                            method == "EVENT_TIER_1"
+                        } else {
+                            true
+                        };
+                        if licensed {
+                            finals.push((payout, a.projected_index));
+                            evidence_projected_indices.push(a.projected_index);
+                        }
+                    }
+                    None => {}
                 }
-                _ => {}
             }
         }
 
@@ -314,11 +412,11 @@ impl PosingRule for TriggerPosingRule {
     }
 
     fn rule_version(&self) -> &str {
-        "3"
+        "4"
     }
 
     fn rule_digest(&self) -> Digest {
-        Digest::of(b"pose_on_trigger:v3")
+        Digest::of(b"pose_on_trigger:v4")
     }
 
     fn propose_posings(
@@ -328,7 +426,14 @@ impl PosingRule for TriggerPosingRule {
     ) -> Result<Vec<PosingProposal>, DatasetError> {
         let mut out = Vec::new();
         for a in permitted_view.newly_visible() {
-            if a.row_id.starts_with("spec:POSE:") {
+            if a.row_id == "pmus.posing_trigger.v1"
+                && matches!(
+                    a.content,
+                    AssertionContent::Trigger {
+                        ref trigger_kind, ..
+                    } if trigger_kind == "pose_settlement"
+                )
+            {
                 let id = PosingId(*next_posing_id);
                 *next_posing_id += 1;
                 out.push(PosingProposal {
@@ -398,15 +503,15 @@ fn make_records(frames: &[&str]) -> Vec<Record> {
 
 #[test]
 fn meaning_perturbed_row_and_conflict_readback_controls() {
-    let term = InformationTerm::pmus_rule_5_3_n_vii("evaluation");
     let recs = make_records(&[
         "POSE:mkt-1",
         "FINAL:mkt-1:EVENT_TIER_4:false:45/100",
         "FINAL:mkt-1:EVENT_TIER_1:false:57/100",
     ]);
 
-    let strict = SpecOracleEvaluator::strict();
-    let mut fold_strict = Fold::new(&strict, &TriggerPosingRule, &term);
+    let raw_eval = SpecRawEvaluator::new();
+    let strict_assessor = SpecRestrictedAssessor::strict();
+    let mut fold_strict = Fold::unrestricted(&raw_eval, &strict_assessor, &TriggerPosingRule);
     for r in &recs[..4] {
         fold_strict.step_record(r).expect("step");
     }
@@ -437,9 +542,42 @@ fn meaning_perturbed_row_and_conflict_readback_controls() {
         }
     );
 
+    // Sierra 08cdd4e Probe S1a: Two DIFFERENT amounts under the EXACT SAME fixed production
+    // `row_id = "pmus.settlement.v1"` MUST produce distinct projection_digests and distinct answers!
+    let recs_zero = make_records(&["POSE:mkt-fixed", "FINAL:mkt-fixed:EVENT_TIER_1:false:0/1"]);
+    let recs_one = make_records(&["POSE:mkt-fixed", "FINAL:mkt-fixed:EVENT_TIER_1:false:1/1"]);
+    let mut f_zero = Fold::unrestricted(&raw_eval, &strict_assessor, &TriggerPosingRule);
+    for r in &recs_zero {
+        f_zero.step_record(r).expect("zero");
+    }
+    let mut f_one = Fold::unrestricted(&raw_eval, &strict_assessor, &TriggerPosingRule);
+    for r in &recs_one {
+        f_one.step_record(r).expect("one");
+    }
+    assert_eq!(
+        f_zero.permitted_view().entries()[1].row_id,
+        "pmus.settlement.v1"
+    );
+    assert_eq!(
+        f_one.permitted_view().entries()[1].row_id,
+        "pmus.settlement.v1"
+    );
+    assert_ne!(
+        f_zero.permitted_view().projection_digest(),
+        f_one.permitted_view().projection_digest(),
+        "distinct typed amounts under identical fixed row_id MUST produce distinct permitted digests!"
+    );
+    let az = f_zero
+        .assess_at_current_cut(PosingId(1), None, None)
+        .expect("az");
+    let ao = f_one
+        .assess_at_current_cut(PosingId(1), None, None)
+        .expect("ao");
+    assert_ne!(az.support, ao.support);
+
     // Perturbed row failing control (§8).
-    let perturbed = SpecOracleEvaluator::perturbed();
-    let mut fold_perturbed = Fold::new(&perturbed, &TriggerPosingRule, &term);
+    let perturbed_assessor = SpecRestrictedAssessor::perturbed();
+    let mut fold_perturbed = Fold::unrestricted(&raw_eval, &perturbed_assessor, &TriggerPosingRule);
     for r in &recs[..4] {
         fold_perturbed.step_record(r).expect("step");
     }
@@ -454,7 +592,7 @@ fn meaning_perturbed_row_and_conflict_readback_controls() {
         "FINAL:mkt-conflict:EVENT_TIER_1:false:0/1",
         "FINAL:mkt-conflict:EVENT_TIER_1:false:1/1",
     ]);
-    let mut fold_conflict = Fold::new(&strict, &TriggerPosingRule, &term);
+    let mut fold_conflict = Fold::unrestricted(&raw_eval, &strict_assessor, &TriggerPosingRule);
     for r in &conflict_recs {
         fold_conflict.step_record(r).expect("step");
     }
@@ -472,8 +610,8 @@ fn meaning_perturbed_row_and_conflict_readback_controls() {
 
 #[test]
 fn nothing_later_authenticated_cuts_atomic_rollback_and_distinct_finality_cut() {
-    let term = InformationTerm::pmus_rule_5_3_n_vii("replay");
-    let oracle = SpecOracleEvaluator::strict();
+    let raw_eval = SpecRawEvaluator::new();
+    let assessor = SpecRestrictedAssessor::strict();
     let recs = make_records(&[
         "POSE:mkt-rev",
         "PRELIM:mkt-rev:1/1",
@@ -481,11 +619,11 @@ fn nothing_later_authenticated_cuts_atomic_rollback_and_distinct_finality_cut() 
     ]);
 
     // Sierra Probe 4b: refused evaluator step MUST NOT consume its ordinal; retry succeeds!
-    let mut fold_atomic = Fold::new(&oracle, &TriggerPosingRule, &term);
+    let mut fold_atomic = Fold::unrestricted(&raw_eval, &assessor, &TriggerPosingRule);
     fold_atomic.step_record(&recs[0]).expect("step 0");
     fold_atomic.step_record(&recs[1]).expect("step 1");
     let cut_before_fail = fold_atomic.cut();
-    oracle.fail_once.store(true, Ordering::SeqCst);
+    raw_eval.fail_once.store(true, Ordering::SeqCst);
     assert!(fold_atomic.step_record(&recs[2]).is_err());
     assert_eq!(
         fold_atomic.cut(),
@@ -500,7 +638,7 @@ fn nothing_later_authenticated_cuts_atomic_rollback_and_distinct_finality_cut() 
     assert_eq!(fold_atomic.dataset().posings().len(), 1);
 
     // Prefix agreement & distinct issuance vs finality cuts (§2 & §8).
-    let mut fold_prefix = Fold::new(&oracle, &TriggerPosingRule, &term);
+    let mut fold_prefix = Fold::unrestricted(&raw_eval, &assessor, &TriggerPosingRule);
     for r in &recs[..4] {
         fold_prefix.step_record(r).expect("step");
     }
@@ -509,7 +647,7 @@ fn nothing_later_authenticated_cuts_atomic_rollback_and_distinct_finality_cut() 
         .assess_at_current_cut(PosingId(1), None, None)
         .expect("assess at cut 4");
 
-    let mut fold_full = Fold::new(&oracle, &TriggerPosingRule, &term);
+    let mut fold_full = Fold::unrestricted(&raw_eval, &assessor, &TriggerPosingRule);
     for r in &recs[..4] {
         fold_full.step_record(r).expect("step");
     }
@@ -568,7 +706,7 @@ fn nothing_later_authenticated_cuts_atomic_rollback_and_distinct_finality_cut() 
 
     // Future evidence check: citing seq 4 at cut 4 refused.
     let mut fresh = Dataset::new(
-        oracle.version_digest(),
+        raw_eval.version_digest(),
         TriggerPosingRule.rule_digest(),
         Digest::of(b"p"),
     );
@@ -618,7 +756,20 @@ fn nothing_later_authenticated_cuts_atomic_rollback_and_distinct_finality_cut() 
 #[test]
 fn permitted_information_fold_gating_unmarked_imports_and_source_distinction() {
     let term = InformationTerm::pmus_rule_5_3_n_vii("straight_book_pricing");
-    let oracle = SpecOracleEvaluator::strict();
+    let raw_eval = SpecRawEvaluator::new();
+    let assessor = SpecRestrictedAssessor::strict();
+
+    // Sierra 08cdd4e Probe S2a: Fold::restricted MUST refuse InformationTerm::Unrestricted!
+    assert!(matches!(
+        Fold::restricted(
+            &raw_eval,
+            &assessor,
+            &TriggerPosingRule,
+            InformationTerm::Unrestricted,
+            |_| RecordClearance::Permitted,
+        ),
+        Err(DatasetError::ContractViolation { .. })
+    ));
 
     // --- Sierra Probe 1a: Unmarked Imported record MUST NOT reach PosingRule before jsonl/available!
     let imported_recs = [
@@ -664,7 +815,7 @@ fn permitted_information_fold_gating_unmarked_imports_and_source_distinction() {
             },
         },
     ];
-    let mut fold_imp = Fold::new(&oracle, &TriggerPosingRule, &term);
+    let mut fold_imp = Fold::unrestricted(&raw_eval, &assessor, &TriggerPosingRule);
     fold_imp.step_record(&imported_recs[0]).expect("began");
     fold_imp.step_record(&imported_recs[1]).expect("opened");
     fold_imp
@@ -682,8 +833,7 @@ fn permitted_information_fold_gating_unmarked_imports_and_source_distinction() {
         1,
         "once jsonl/available covers seq 2, posing fires cleanly at cut 4"
     );
-    // Also verify project_permitted_prefix itself withholds unmarked imported payloads until jsonl/available!
-    let no_extract = |_: &Record| -> Option<String> { None };
+    let no_extract = |_: &Record| -> Vec<String> { Vec::new() };
     let (proj_unmarked, cust_unmarked) = project_permitted_prefix(
         term.clone(),
         compute_cut(&imported_recs[..3]),
@@ -695,7 +845,7 @@ fn permitted_information_fold_gating_unmarked_imports_and_source_distinction() {
     .expect("proj_unmarked");
     assert_eq!(cust_unmarked.unmarked_imported_redacted, 1);
     assert!(proj_unmarked
-        .entries
+        .entries()
         .iter()
         .all(|e| !e.payload_bytes.ends_with(b"POSE:mkt-imported")));
     let (proj_marked, cust_marked) = project_permitted_prefix(
@@ -709,17 +859,181 @@ fn permitted_information_fold_gating_unmarked_imports_and_source_distinction() {
     .expect("proj_marked");
     assert_eq!(cust_marked.unmarked_imported_redacted, 0);
     assert!(proj_marked
-        .entries
+        .entries()
         .iter()
         .any(|e| e.payload_bytes.ends_with(b"POSE:mkt-imported")));
+
+    // --- Sierra 08cdd4e Probe S2b: Simultaneous imported flush `[barred B, release(B), permitted A]`
+    //     + multiple assertions per frame MUST produce BIT-IDENTICAL order `[release(B), A, B]`
+    //     across live `Fold`, `Fold::cold_project_assertions`, and `project_permitted_prefix`!
+    let sim_imported = [
+        Record {
+            seq: Seq(0),
+            at: stamp(1_796_600_100, 1_000),
+            what: What::Began(Run {
+                process: 67_618,
+                monotonic_clock: tape::jsonl::MONOTONIC_CLOCK.to_owned(),
+                identity: Identity::Imported {
+                    format: tape::jsonl::FORMAT.to_owned(),
+                },
+            }),
+        },
+        Record {
+            seq: Seq(1),
+            at: stamp(1_796_600_101, 2_000),
+            what: What::Opened(Opened {
+                run: RunId(Seq(0)),
+                origin: "polymarket-us".to_owned(),
+                channel: "ws/markets:books".to_owned(),
+                carried: Carried::Unstated,
+            }),
+        },
+        Record {
+            seq: Seq(2),
+            at: stamp(1_796_600_102, 3_000),
+            what: What::Received {
+                stream: StreamId(Seq(1)),
+                frame: Frame {
+                    kind: tape::import::TEXT,
+                    bytes: b"BARRED_RFQ:rfq-sim:B".to_vec(),
+                },
+            },
+        },
+        Record {
+            seq: Seq(3),
+            at: stamp(1_796_600_103, 4_000),
+            what: What::Received {
+                stream: StreamId(Seq(1)),
+                frame: Frame {
+                    kind: tape::import::TEXT,
+                    bytes: b"RFQ_CLOSED:rfq-sim".to_vec(),
+                },
+            },
+        },
+        Record {
+            seq: Seq(4),
+            at: stamp(1_796_600_104, 5_000),
+            what: What::Received {
+                stream: StreamId(Seq(1)),
+                frame: Frame {
+                    kind: tape::import::TEXT,
+                    bytes: b"MULTI:POSE:mkt-a1|POSE:mkt-a2".to_vec(),
+                },
+            },
+        },
+        Record {
+            seq: Seq(5),
+            at: stamp(1_796_600_105, 6_000),
+            what: What::Stated {
+                run: RunId(Seq(0)),
+                channel: tape::import::AVAILABLE.to_owned(),
+                bytes: Vec::new(),
+            },
+        },
+    ];
+    let classify_rfq = |rec: &Record| -> RecordClearance {
+        if let What::Received { frame, .. } = &rec.what {
+            if let Ok(s) = std::str::from_utf8(&frame.bytes) {
+                if let Some(rest) = s.strip_prefix("BARRED_RFQ:") {
+                    let key = rest.split(':').next().expect("rfq key");
+                    return RecordClearance::BarredUntilReleased {
+                        release_key: format!("rfq:{key}"),
+                    };
+                }
+            }
+        }
+        RecordClearance::Permitted
+    };
+    let extract_rfq_releases = |rec: &Record| -> Vec<String> {
+        if let What::Received { frame, .. } = &rec.what {
+            if let Ok(s) = std::str::from_utf8(&frame.bytes) {
+                if let Some(slug) = s.strip_prefix("RFQ_CLOSED:") {
+                    return vec![format!("rfq:{slug}")];
+                }
+            }
+        }
+        Vec::new()
+    };
+    let mut fold_sim = Fold::restricted(
+        &raw_eval,
+        &assessor,
+        &TriggerPosingRule,
+        term.clone(),
+        classify_rfq,
+    )
+    .expect("restricted");
+    for r in &sim_imported {
+        fold_sim.step_record(r).expect("sim step");
+    }
+    let cold_sim_assertions = Fold::cold_project_assertions(
+        &raw_eval,
+        &assessor,
+        &TriggerPosingRule,
+        term.clone(),
+        classify_rfq,
+        compute_cut(&sim_imported),
+        &sim_imported,
+    )
+    .expect("cold assertions");
+    let sim_view = fold_sim.permitted_view();
+    assert_eq!(
+        sim_view.permitted_step(),
+        cold_sim_assertions.permitted_step
+    );
+    assert_eq!(
+        sim_view.projection_digest(),
+        cold_sim_assertions.projection_digest
+    );
+    assert_eq!(sim_view.entries(), cold_sim_assertions.entries.as_slice());
+    let sim_subjects: Vec<&str> = sim_view
+        .entries()
+        .iter()
+        .map(|e| e.subject.key.as_str())
+        .collect();
+    assert_eq!(
+        sim_subjects,
+        vec!["rfq-sim", "mkt-a1", "mkt-a2", "rfq-sim"],
+        "simultaneous imported flush must emit [release(B), A1, A2, B] identically!"
+    );
+    assert_eq!(sim_view.entries()[0].row_id, "pmus.rfq_closure.v1");
+    assert_eq!(sim_view.entries()[1].row_id, "pmus.posing_trigger.v1");
+    assert_eq!(sim_view.entries()[2].row_id, "pmus.posing_trigger.v1");
+    assert_eq!(sim_view.entries()[3].row_id, "pmus.raw_observation.v1");
+
+    let (cold_sim_raw, _) = project_permitted_prefix(
+        term.clone(),
+        compute_cut(&sim_imported),
+        &sim_imported,
+        false,
+        classify_rfq,
+        extract_rfq_releases,
+    )
+    .expect("cold raw sim");
+    let cold_sim_received: Vec<String> = cold_sim_raw
+        .entries()
+        .iter()
+        .filter(|e| e.payload_bytes.first() == Some(&b'R'))
+        .map(|e| String::from_utf8_lossy(&e.payload_bytes).into_owned())
+        .collect();
+    assert_eq!(cold_sim_received.len(), 3);
+    assert!(cold_sim_received[0].ends_with("RFQ_CLOSED:rfq-sim"));
+    assert!(cold_sim_received[1].ends_with("MULTI:POSE:mkt-a1|POSE:mkt-a2"));
+    assert!(
+        cold_sim_received[2].ends_with("BARRED_RFQ:rfq-sim:B"),
+        "cold raw projection MUST emit exact same [release(B), A, B] simultaneous flush order as live Fold!"
+    );
 
     // --- Sierra Probe 1b: Barred record inside Fold stays hidden from PosingRule until released!
     let gated_recs = make_records(&[
         "POSE:rfq-secret",       // barred until `rfq:rfq-secret` closes!
         "RFQ_CLOSED:rfq-secret", // permitted closure establishes release!
     ]);
-    let mut fold_gated =
-        Fold::with_clearance(&oracle, &TriggerPosingRule, term.clone(), |rec: &Record| {
+    let mut fold_gated = Fold::restricted(
+        &raw_eval,
+        &assessor,
+        &TriggerPosingRule,
+        term.clone(),
+        |rec: &Record| {
             if let What::Received { frame, .. } = &rec.what {
                 if frame.bytes == b"POSE:rfq-secret" {
                     return RecordClearance::BarredUntilReleased {
@@ -728,7 +1042,9 @@ fn permitted_information_fold_gating_unmarked_imports_and_source_distinction() {
                 }
             }
             RecordClearance::Permitted
-        });
+        },
+    )
+    .expect("restricted");
     fold_gated.step_record(&gated_recs[0]).expect("0");
     fold_gated.step_record(&gated_recs[1]).expect("1");
     fold_gated.step_record(&gated_recs[2]).expect("2 barred");
@@ -767,7 +1083,7 @@ fn permitted_information_fold_gating_unmarked_imports_and_source_distinction() {
             let mut out = Vec::new();
             if permitted_view.permitted_step() % 2 == 1 {
                 for a in permitted_view.newly_visible() {
-                    if a.row_id.starts_with("spec:POSE:") {
+                    if a.row_id == "pmus.posing_trigger.v1" {
                         let id = PosingId(*next_posing_id);
                         *next_posing_id += 1;
                         out.push(PosingProposal {
@@ -797,32 +1113,36 @@ fn permitted_information_fold_gating_unmarked_imports_and_source_distinction() {
             Ok(out)
         }
     }
-    let without_barred = make_records(&["POSE:mkt-parity"]);
+    let mut without_barred = make_records(&["POSE:mkt-parity"]);
     let with_barred_before = make_records(&["BARRED_RFQ:rfq-pad:100", "POSE:mkt-parity"]);
-    let classify_rfq = |rec: &Record| -> RecordClearance {
-        if let What::Received { frame, .. } = &rec.what {
-            if let Ok(s) = std::str::from_utf8(&frame.bytes) {
-                if let Some(rest) = s.strip_prefix("BARRED_RFQ:") {
-                    let key = rest.split(':').next().expect("rfq key");
-                    return RecordClearance::BarredUntilReleased {
-                        release_key: format!("rfq:{key}"),
-                    };
-                }
-            }
-        }
-        RecordClearance::Permitted
-    };
+    // Keep the permitted event's actual venue timestamp identical across both histories (only the
+    // barred RFQ arrival differs; the permitted event happens at the same wall/monotonic instant).
+    without_barred[2].at = with_barred_before[3].at;
     let rule_no_pad = CountingParityRule {
         calls: AtomicU64::new(0),
     };
     let rule_with_pad = CountingParityRule {
         calls: AtomicU64::new(0),
     };
-    let mut f_no_pad = Fold::with_clearance(&oracle, &rule_no_pad, term.clone(), classify_rfq);
+    let mut f_no_pad = Fold::restricted(
+        &raw_eval,
+        &assessor,
+        &rule_no_pad,
+        term.clone(),
+        classify_rfq,
+    )
+    .expect("restricted");
     for r in &without_barred {
         f_no_pad.step_record(r).expect("step no_pad");
     }
-    let mut f_with_pad = Fold::with_clearance(&oracle, &rule_with_pad, term.clone(), classify_rfq);
+    let mut f_with_pad = Fold::restricted(
+        &raw_eval,
+        &assessor,
+        &rule_with_pad,
+        term.clone(),
+        classify_rfq,
+    )
+    .expect("restricted");
     for r in &with_barred_before {
         f_with_pad.step_record(r).expect("step with_pad");
     }
@@ -843,66 +1163,109 @@ fn permitted_information_fold_gating_unmarked_imports_and_source_distinction() {
     assert_eq!(f_no_pad.dataset().posings().len(), 1);
     assert_eq!(f_with_pad.dataset().posings().len(), 1);
 
-    // --- Sierra Centre Probe C2: `[barred B, permitted A, release B]` MUST emit `A` BEFORE `B`
-    //     in BOTH incremental `Fold` AND cold `project_permitted_prefix`!
+    // --- Sierra Centre Probe C2: `[barred B, permitted A, release B]` across steps -> `[A, release, B]`!
     let order_recs = make_records(&[
-        "BARRED_RFQ:rfq-b:payloadB", // B arrives first, barred!
-        "POSE:mkt-a",                // A arrives second, permitted!
-        "RFQ_CLOSED:rfq-b", // releases B at step 2 -> exposure order MUST be [A, release, B]!
+        "BARRED_RFQ:rfq-b:payloadB",
+        "POSE:mkt-a",
+        "RFQ_CLOSED:rfq-b",
     ]);
-    let extract_rfq_release = |rec: &Record| -> Option<String> {
-        if let What::Received { frame, .. } = &rec.what {
-            if let Ok(s) = std::str::from_utf8(&frame.bytes) {
-                if let Some(slug) = s.strip_prefix("RFQ_CLOSED:") {
-                    return Some(format!("rfq:{slug}"));
-                }
-            }
-        }
-        None
-    };
-    let mut fold_order =
-        Fold::with_clearance(&oracle, &TriggerPosingRule, term.clone(), classify_rfq);
+    let mut fold_order = Fold::restricted(
+        &raw_eval,
+        &assessor,
+        &TriggerPosingRule,
+        term.clone(),
+        classify_rfq,
+    )
+    .expect("restricted");
     for r in &order_recs {
         fold_order.step_record(r).expect("step order");
     }
     let view_order = fold_order.permitted_view();
-    let fold_rows: Vec<&str> = view_order
+    let fold_subjects: Vec<&str> = view_order
         .entries()
         .iter()
-        .map(|e| e.row_id.as_str())
+        .map(|e| e.subject.key.as_str())
         .collect();
-    assert_eq!(
-        fold_rows,
-        vec![
-            "spec:POSE:mkt-a",
-            "spec:RFQ_CLOSED:rfq-b",
-            "spec:BARRED_RFQ:rfq-b:payloadB",
-        ],
-        "incremental Fold must expose A before later-released B!"
-    );
-    let (cold_order, cold_cust) = project_permitted_prefix(
+    assert_eq!(fold_subjects, vec!["mkt-a", "rfq-b", "rfq-b"]);
+    assert_eq!(view_order.entries()[0].row_id, "pmus.posing_trigger.v1");
+    assert_eq!(view_order.entries()[1].row_id, "pmus.rfq_closure.v1");
+    assert_eq!(view_order.entries()[2].row_id, "pmus.raw_observation.v1");
+
+    // --- Sierra 08cdd4e Probe S1b: Coverage transition updates permitted_step, projection_digest,
+    //     and exposes full `(ProjectionSpec, TimeWindow, PermittedCheckpointSummary)`!
+    let step_before_cov = fold_order.permitted_view().permitted_step();
+    let digest_before_cov = fold_order.permitted_view().projection_digest();
+    let win_a = TimeWindow {
+        domain: ClockDomain::OriginClock {
+            origin: "polymarket-us".to_owned(),
+            clock_name: "utc".to_owned(),
+        },
+        start_ns: 1_000,
+        end_ns: 2_000,
+    };
+    let win_b = TimeWindow {
+        domain: win_a.domain.clone(),
+        start_ns: 1_000,
+        end_ns: 3_000,
+    };
+    let proj_spec = ProjectionSpec {
+        projection_id: "pmus.books.l2.v1".to_owned(),
+        fields: vec!["bids".to_owned(), "asks".to_owned()],
+    };
+    let ckpt_sum = PermittedCheckpointSummary {
+        subscription_id: 1,
+        first_seq: 1,
+        last_seq: 3,
+        frames_observed: 3,
+        breaks: 0,
+        unsequenced_frames: 0,
+        sequence_law_ref: "pmus.ws.v1".to_owned(),
+        licenses_whole: true,
+    };
+    let mut fold_win_b = Fold::restricted(
+        &raw_eval,
+        &assessor,
+        &TriggerPosingRule,
         term.clone(),
-        compute_cut(&order_recs),
-        &order_recs,
-        false,
         classify_rfq,
-        extract_rfq_release,
     )
-    .expect("cold_order");
-    assert_eq!(cold_cust.barred_count_redacted, 0);
-    let cold_received: Vec<String> = cold_order
-        .entries
-        .iter()
-        .filter(|e| e.payload_bytes.first() == Some(&b'R'))
-        .map(|e| String::from_utf8_lossy(&e.payload_bytes).into_owned())
-        .collect();
-    assert_eq!(cold_received.len(), 3);
-    assert!(cold_received[0].ends_with("POSE:mkt-a"));
-    assert!(cold_received[1].ends_with("RFQ_CLOSED:rfq-b"));
-    assert!(
-        cold_received[2].ends_with("BARRED_RFQ:rfq-b:payloadB"),
-        "cold projector MUST match Fold's exposure order (A before later-released B)!"
+    .expect("restricted");
+    for r in &order_recs {
+        fold_win_b.step_record(r).expect("step");
+    }
+    let cov_step = fold_order
+        .record_permitted_coverage_transition(
+            StreamId(Seq(1)),
+            KeepClass::Whole,
+            proj_spec.clone(),
+            win_a.clone(),
+            ckpt_sum.clone(),
+        )
+        .expect("cov transition a");
+    assert_eq!(cov_step, step_before_cov + 1);
+    assert_ne!(
+        fold_order.permitted_view().projection_digest(),
+        digest_before_cov,
+        "coverage transition MUST update projection_digest even with unchanged assertions!"
     );
+    fold_win_b
+        .record_permitted_coverage_transition(
+            StreamId(Seq(1)),
+            KeepClass::Whole,
+            proj_spec,
+            win_b,
+            ckpt_sum,
+        )
+        .expect("cov transition b");
+    assert_ne!(
+        fold_order.permitted_view().projection_digest(),
+        fold_win_b.permitted_view().projection_digest(),
+        "distinct covered TimeWindows MUST yield distinct permitted digests!"
+    );
+    let perm_cov = fold_order.permitted_coverage_summary();
+    assert_eq!(perm_cov.streams.len(), 1);
+    assert_eq!(perm_cov.streams[0].licensed_windows, vec![win_a]);
+    assert_eq!(perm_cov.streams[0].licensed_checkpoints.len(), 1);
 
     // --- Sierra Centre Probe C3: Mutating target_mechanism_writer, stratum, or lineage MUST change
     //     Fold::permitted_view().projection_digest()!
@@ -911,7 +1274,7 @@ fn permitted_information_fold_gating_unmarked_imports_and_source_distinction() {
         stratum: ProvenanceStratum,
         lineage: &'static str,
     }
-    impl EvidenceEvaluator for FieldMutatingEvaluator {
+    impl RawRecordEvaluator for FieldMutatingEvaluator {
         fn version_digest(&self) -> Digest {
             Digest::of(b"field-mut-eval")
         }
@@ -926,7 +1289,11 @@ fn permitted_information_fold_gating_unmarked_imports_and_source_distinction() {
                 return Ok(vec![EstablishedAssertion {
                     record_seq: record.seq,
                     available_at: cut_after_record.next,
-                    row_id: "row:same".to_owned(),
+                    row_id: "row.fixed.v1".to_owned(),
+                    content: AssertionContent::Scalar(AnswerValue::Boolean(true)),
+                    occurrence_id: None,
+                    revision_key: None,
+                    permitted_source_instant: None,
                     authority: "kalshi".to_owned(),
                     target_mechanism_writer: self.target_writer.to_owned(),
                     stratum: self.stratum,
@@ -937,15 +1304,6 @@ fn permitted_information_fold_gating_unmarked_imports_and_source_distinction() {
                 }]);
             }
             Ok(Vec::new())
-        }
-        fn assess_posing(
-            &self,
-            _posing: &PosingProposal,
-            _posing_step: u64,
-            _view: &PermittedAssertionView<'_>,
-            _cov: &PermittedCoverageSummary,
-        ) -> Result<EvaluatedPermittedQuery, DatasetError> {
-            unreachable!()
         }
     }
     let single_rec = make_records(&["PING:1"]);
@@ -970,7 +1328,7 @@ fn permitted_information_fold_gating_unmarked_imports_and_source_distinction() {
         lineage: "lin:b",
     };
     let fold_digest = |ev: &FieldMutatingEvaluator| -> Digest {
-        let mut f = Fold::new(ev, &TriggerPosingRule, &term);
+        let mut f = Fold::unrestricted(ev, &assessor, &TriggerPosingRule);
         for r in &single_rec {
             f.step_record(r).expect("step");
         }
@@ -1001,19 +1359,18 @@ fn permitted_information_fold_gating_unmarked_imports_and_source_distinction() {
             &tape_a,
             false,
             classify_rfq,
-            extract_rfq_release,
+            extract_rfq_releases,
         ),
         Err(DatasetError::CutViolation { .. })
     ));
 
-    // Authenticated cuts with differing barred records produce bit-identical PermittedPrefix!
     let (proj_a, cust_a) = project_permitted_prefix(
         term.clone(),
         compute_cut(&tape_a),
         &tape_a,
         false,
         classify_rfq,
-        extract_rfq_release,
+        extract_rfq_releases,
     )
     .expect("proj_a");
     let (proj_b, cust_b) = project_permitted_prefix(
@@ -1022,21 +1379,21 @@ fn permitted_information_fold_gating_unmarked_imports_and_source_distinction() {
         &tape_b,
         false,
         classify_rfq,
-        extract_rfq_release,
+        extract_rfq_releases,
     )
     .expect("proj_b");
     assert_eq!(cust_a.barred_count_redacted, 1);
     assert_eq!(cust_b.barred_count_redacted, 3);
-    assert_eq!(proj_a.projection_digest, proj_b.projection_digest);
-    assert_eq!(proj_a.entries, proj_b.entries);
+    assert_eq!(proj_a.projection_digest(), proj_b.projection_digest());
+    assert_eq!(proj_a.entries(), proj_b.entries());
 
     // 7-axis factoring check + sierra's existence-leak control.
     let run_factored =
         |proj: &dataset::permission::PermittedPrefix| -> (CompositionLineage, usize) {
-            let d = proj.projection_digest;
+            let d = proj.projection_digest();
             (
                 CompositionLineage {
-                    term: proj.term.clone(),
+                    term: proj.term().clone(),
                     query_family_digest: d,
                     posing_schedule_and_eligibility_digest: d,
                     admitted_target_evidence_digest: d,
@@ -1046,15 +1403,17 @@ fn permitted_information_fold_gating_unmarked_imports_and_source_distinction() {
                     randomness_seed_digest: d,
                     decision_read_digest: d,
                 },
-                proj.entries.len(),
+                proj.entries().len(),
             )
         };
     let (lin_a, out_a) = run_factored(&proj_a);
     let (lin_b, out_b) = run_factored(&proj_b);
     verify_factored_composition(&proj_a, &proj_b, &lin_a, &lin_b, &out_a, &out_b)
         .expect("factored passes");
-    let leaky_a = proj_a.entries.len() + usize::try_from(cust_a.barred_count_redacted).expect("u");
-    let leaky_b = proj_b.entries.len() + usize::try_from(cust_b.barred_count_redacted).expect("u");
+    let leaky_a =
+        proj_a.entries().len() + usize::try_from(cust_a.barred_count_redacted).expect("u");
+    let leaky_b =
+        proj_b.entries().len() + usize::try_from(cust_b.barred_count_redacted).expect("u");
     assert!(matches!(
         verify_factored_composition(&proj_a, &proj_b, &lin_a, &lin_b, &leaky_a, &leaky_b),
         Err(DatasetError::FactoringViolation { .. })
@@ -1137,7 +1496,8 @@ fn permitted_information_fold_gating_unmarked_imports_and_source_distinction() {
     )
     .expect("pp");
     assert_ne!(
-        pk.projection_digest, pp.projection_digest,
+        pk.projection_digest(),
+        pp.projection_digest(),
         "identical bytes on two different permitted streams MUST preserve source distinction!"
     );
 }
@@ -1147,9 +1507,9 @@ fn coverage_real_slice_tape_interval_bounds_sequence_breaks_and_holes() {
     // 1. Fold REAL `.tape` segments in `/Users/owenwassmer/dev/semarb/data/slice/tape`.
     let slice_dir = Path::new("/Users/owenwassmer/dev/semarb/data/slice/tape");
     assert!(slice_dir.is_dir());
-    let term = InformationTerm::pmus_rule_5_3_n_vii("coverage_audit");
-    let oracle = SpecOracleEvaluator::strict();
-    let mut fold = Fold::new(&oracle, &TriggerPosingRule, &term);
+    let raw_eval = SpecRawEvaluator::new();
+    let assessor = SpecRestrictedAssessor::strict();
+    let mut fold = Fold::unrestricted(&raw_eval, &assessor, &TriggerPosingRule);
     let processed = fold
         .fold_tape_directory(slice_dir, Some(50_000))
         .expect("fold real data/slice/tape");
@@ -1206,7 +1566,7 @@ fn coverage_real_slice_tape_interval_bounds_sequence_breaks_and_holes() {
     //    and QueryHyp public-stratum rejection witnesses.
     let mut cov = CoverageState::new();
     let mut ds_cov = Dataset::new(
-        oracle.version_digest(),
+        raw_eval.version_digest(),
         TriggerPosingRule.rule_digest(),
         Digest::of(b"cov"),
     );
@@ -1359,7 +1719,7 @@ fn coverage_real_slice_tape_interval_bounds_sequence_breaks_and_holes() {
 
     // Sierra b3ff4b5 Witness 2: QueryHyp assertion MUST NOT enter public Fold (rejected atomically)!
     struct QueryHypLeakyEvaluator;
-    impl EvidenceEvaluator for QueryHypLeakyEvaluator {
+    impl RawRecordEvaluator for QueryHypLeakyEvaluator {
         fn version_digest(&self) -> Digest {
             Digest::of(b"leaky-queryhyp")
         }
@@ -1374,7 +1734,11 @@ fn coverage_real_slice_tape_interval_bounds_sequence_breaks_and_holes() {
                 return Ok(vec![EstablishedAssertion {
                     record_seq: record.seq,
                     available_at: cut_after_record.next,
-                    row_id: "leaky:hyp".to_owned(),
+                    row_id: "leaky.hyp.v1".to_owned(),
+                    content: AssertionContent::Scalar(AnswerValue::Boolean(true)),
+                    occurrence_id: None,
+                    revision_key: None,
+                    permitted_source_instant: None,
                     authority: "kalshi".to_owned(),
                     target_mechanism_writer: "kalshi".to_owned(),
                     stratum: ProvenanceStratum::QueryHyp,
@@ -1386,17 +1750,8 @@ fn coverage_real_slice_tape_interval_bounds_sequence_breaks_and_holes() {
             }
             Ok(Vec::new())
         }
-        fn assess_posing(
-            &self,
-            _posing: &PosingProposal,
-            _posing_step: u64,
-            _view: &PermittedAssertionView<'_>,
-            _cov: &PermittedCoverageSummary,
-        ) -> Result<EvaluatedPermittedQuery, DatasetError> {
-            unreachable!()
-        }
     }
-    let mut hyp_fold = Fold::new(&QueryHypLeakyEvaluator, &TriggerPosingRule, &term);
+    let mut hyp_fold = Fold::unrestricted(&QueryHypLeakyEvaluator, &assessor, &TriggerPosingRule);
     hyp_fold.step_record(&base_recs[0]).expect("began");
     hyp_fold.step_record(&base_recs[1]).expect("opened 1");
     hyp_fold.step_record(&base_recs[2]).expect("opened 2");
@@ -1815,12 +2170,84 @@ fn three_claim_scoring_schedule_bound_escrow_and_exact_rat_256bit() {
         near_max.checked_add(neg_near_max).expect("exact zero"),
         ExactRat::ZERO
     );
+
+    // --- Sierra 08cdd4e Probe S3: Corrected Pinsker (`2*d*d >= rho`), LikelihoodKlBallCertificate,
+    //     and proved rational outer KL-ball enclosures (including `(1/2, 1/2)` vs `(3/5, 2/5)` at
+    //     `rho = 1/40` AND irrational `p = 1 => exp(-rho)` boundary)! -----------------------------
+    let rho = ExactRat::new(1, 40).expect("1/40");
+    assert!(
+        !verify_pinsker_outer_radius(ExactRat::ZERO, rho).expect("ok"),
+        "radius 0 MUST NOT satisfy Pinsker outer bound 2*d^2 >= rho for rho > 0!"
+    );
+    assert!(
+        !verify_pinsker_outer_radius(ExactRat::new(1, 10).expect("1/10"), rho).expect("ok"),
+        "d=1/10 gives 2*d^2 = 1/50 < 1/40 -> NOT a valid outer Pinsker radius!"
+    );
+    assert!(
+        verify_pinsker_outer_radius(ExactRat::new(1, 8).expect("1/8"), rho).expect("ok"),
+        "d=1/8 gives 2*d^2 = 1/32 >= 1/40 -> valid outer Pinsker radius!"
+    );
+
+    // LikelihoodKlBallCertificate requires T>0, min_likelihood>0, and rho >= (ln_hi(1/alpha)+R)/T.
+    assert!(LikelihoodKlBallCertificate::verified(
+        0,
+        half,
+        ExactRat::ZERO,
+        ExactRat::new(1, 20).expect("0.05"),
+        ExactRat::ONE,
+        "scope",
+        "pop"
+    )
+    .is_err());
+    assert!(LikelihoodKlBallCertificate::verified(
+        200,
+        ExactRat::new(1, 10).expect("0.1"),
+        ExactRat::from_int(1),
+        ExactRat::new(1, 20).expect("0.05"),
+        ExactRat::new(1, 1000).expect("too small"),
+        "scope",
+        "pop"
+    )
+    .is_err());
+    let cert = LikelihoodKlBallCertificate::verified(
+        200,
+        ExactRat::new(1, 10).expect("0.1"),
+        ExactRat::from_int(1),
+        ExactRat::new(1, 20).expect("0.05"),
+        ExactRat::new(1, 40).expect("1/40 >= (ln(20)+1)/200 ≈ 0.01998"),
+        "kalshi.15m",
+        "oos_pop",
+    )
+    .expect("valid KL-ball certificate");
+    assert_eq!(cert.kl_radius_upper_rho, rho);
+
+    // Exact witness: empirical (1/2, 1/2), candidate (3/5, 2/5) at rho = 1/40 -> D_KL < 1/40,
+    // so certified outer enclosure MUST strictly contain 3/5 (while additive 1/2 + 1/40 drops it)!
+    let (_, kl_hi_3_5) =
+        exact_binary_kl_bounds(half, ExactRat::new(3, 5).expect("3/5")).expect("kl bounds");
+    assert!(kl_hi_3_5 < rho);
+    let enc_half = certify_binary_kl_enclosure(half, rho, 10).expect("enclosure");
+    assert!(enc_half.lo_outer < ExactRat::new(2, 5).expect("2/5"));
+    assert!(
+        enc_half.hi_outer > ExactRat::new(3, 5).expect("3/5"),
+        "certified KL enclosure MUST contain (3/5, 2/5) at rho=1/40!"
+    );
+    assert!(enc_half.lo_kl_lower_cert.expect("lo cert") >= rho);
+    assert!(enc_half.hi_kl_lower_cert.expect("hi cert") >= rho);
+
+    // Irrational endpoint witness (`p = 1 => q >= exp(-1/40) ≈ 0.9753099`): certified outer lower
+    // bound lies strictly below exp(-1/40) with exact rational proof `kl_lo(1, lo_outer) >= 1/40`!
+    let enc_one = certify_binary_kl_enclosure(ExactRat::ONE, rho, 10).expect("enclosure p=1");
+    assert_eq!(enc_one.hi_outer, ExactRat::ONE);
+    assert!(enc_one.lo_outer < ExactRat::new(976, 1000).expect("0.976"));
+    assert!(enc_one.lo_outer > ExactRat::new(970, 1000).expect("0.970"));
+    assert!(enc_one.lo_kl_lower_cert.expect("lo cert") >= rho);
 }
 
 #[test]
 fn reencoding_preserves_semantic_assessments_including_censoring() {
-    let term = InformationTerm::pmus_rule_5_3_n_vii("reencode");
-    let oracle = SpecOracleEvaluator::strict();
+    let raw_eval = SpecRawEvaluator::new();
+    let assessor = SpecRestrictedAssessor::strict();
 
     let recs_native = make_records(&["POSE:mkt-reenc", "FINAL:mkt-reenc:EVENT_TIER_1:false:1/1"]);
 
@@ -1889,7 +2316,7 @@ fn reencoding_preserves_semantic_assessments_including_censoring() {
         },
     ];
 
-    let mut fold1 = Fold::new(&oracle, &TriggerPosingRule, &term);
+    let mut fold1 = Fold::unrestricted(&raw_eval, &assessor, &TriggerPosingRule);
     for r in &recs_native {
         fold1.step_record(r).expect("step native");
     }
@@ -1897,7 +2324,7 @@ fn reencoding_preserves_semantic_assessments_including_censoring() {
         .assess_at_current_cut(PosingId(1), None, None)
         .expect("assess native");
 
-    let mut fold2 = Fold::new(&oracle, &TriggerPosingRule, &term);
+    let mut fold2 = Fold::unrestricted(&raw_eval, &assessor, &TriggerPosingRule);
     for r in &recs_imported {
         fold2.step_record(r).expect("step imported");
     }
@@ -1911,7 +2338,7 @@ fn reencoding_preserves_semantic_assessments_including_censoring() {
 
     // Control: if one dataset had RightCensored while the other had Uncensored, equivalence fails!
     recs_imported.pop(); // drop final availability marker so FINAL is NOT usable yet!
-    let mut fold3 = Fold::new(&oracle, &TriggerPosingRule, &term);
+    let mut fold3 = Fold::unrestricted(&raw_eval, &assessor, &TriggerPosingRule);
     for r in &recs_imported {
         fold3
             .step_record(r)
