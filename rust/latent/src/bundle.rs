@@ -27,19 +27,21 @@ use tape::record::{Cut, Digest, Seq};
 use crate::math::{check_finite, usize_to_f32};
 use crate::LatentError;
 
-pub const ARCHITECTURE_VERSION: &str = "semarb-zstar-v2";
+pub const ARCHITECTURE_VERSION: &str = "semarb-zstar-v3";
 
-/// Schema-driven dimensions of the neural `Z*` architecture.
+/// Schema-driven dimensions of the canonical neural `Z*` architecture (`semarb-zstar-v3`).
 ///
-/// `d_sem` is fully parameterized (`384` for `bge-small-en-v1.5`, `3072`/`4096` for Gemma 4 31B /
-/// `bison-1` cached blocks) so scaling the semantic backbone changes ZERO Rust code.
+/// - **Zero fixed `d_obs` feature-table bottleneck:** every event family enters through its own
+///   orthogonal lossless typed encoder (`enc.book`, `enc.s1`, `enc.cash`, `enc.exec`, `enc.ref`,
+///   `enc.prov`) projecting natively into `R^{d_z}`.
+/// - **`d_sem` is fully parameterized** (`384` for `bge-small-en-v1.5`, `3072`/`4096` for Gemma 4
+///   31B / `bison-1` cached blocks) so scaling the semantic backbone changes ZERO Rust code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArchSpec {
     pub d_sem: usize,
     pub d_z: usize,
     pub d_g: usize,
     pub d_h: usize,
-    pub d_obs: usize,
     pub d_act: usize,
     pub d_exog: usize,
     pub num_heads: usize,
@@ -48,14 +50,14 @@ pub struct ArchSpec {
 
 impl ArchSpec {
     /// Production default matching local 384-d `bge-small-en-v1.5` semantic blocks on Apple Silicon
-    /// with 32-channel primary-source & microstructure observation encoding (`semarb-zstar-v2`).
+    /// with orthogonal lossless typed ingress encoders and live bidirectional cross-entity
+    /// attention (`semarb-zstar-v3`).
     pub const fn bge_small_default() -> Self {
         ArchSpec {
             d_sem: 384,
             d_z: 128,
             d_g: 64,
             d_h: 128,
-            d_obs: 32,
             d_act: 16,
             d_exog: 16,
             num_heads: 4,
@@ -68,7 +70,6 @@ impl ArchSpec {
             || self.d_z == 0
             || self.d_g == 0
             || self.d_h == 0
-            || self.d_obs == 0
             || self.d_act == 0
             || self.d_exog == 0
             || self.num_heads == 0
@@ -89,19 +90,18 @@ impl ArchSpec {
         Ok(())
     }
 
-    /// Canonical ordered tensor schema shared bit-for-bit with `model/architecture.py` &
-    /// `model/export_bundle.py`.
+    /// Canonical ordered 94-tensor schema shared bit-for-bit with `model/architecture.py`!
     pub fn expected_tensors(&self) -> Vec<(String, Vec<usize>)> {
         let s = self;
-        let ssm_in = s.d_z + s.d_obs + s.d_g + 2;
-        let g_gate_in = s.d_g + s.d_obs;
+        let ssm_in = 3 * s.d_z + s.d_g + 2;
+        let g_gate_in = s.d_g + s.d_z;
         let init_in = 2 * s.d_z + s.d_g;
         let dyn_in = s.d_z + s.d_g + s.d_act + s.d_exog + 1;
         let reas_in = s.d_h + s.d_z + s.d_g + 8;
         let val_in = s.d_z + s.d_g + s.d_act;
 
         vec![
-            // 1. Source cross-block encoder E_src (S_t)
+            // 1. Source cross-block encoder E_src (S_t, 15 tensors)
             ("src.blk1.w".to_owned(), vec![s.d_z, s.d_sem]),
             ("src.blk1.b".to_owned(), vec![s.d_z]),
             ("src.blk2.w".to_owned(), vec![s.d_z, s.d_z]),
@@ -117,10 +117,55 @@ impl ArchSpec {
             ("src.wo.b".to_owned(), vec![s.d_z]),
             ("src.ln_out.gamma".to_owned(), vec![s.d_z]),
             ("src.ln_out.beta".to_owned(), vec![s.d_z]),
-            // 2. Minute-one semantic initializer (initSubjectFromMeaning)
+            // 2. Six orthogonal lossless typed ingress encoders -> R^{d_z} (27 tensors)
+            // 2a. Unbounded-depth L2 OrderBook & TradeFlow attention encoder (5 tensors)
+            ("enc.book.w1".to_owned(), vec![s.d_z, 5]),
+            ("enc.book.b1".to_owned(), vec![s.d_z]),
+            ("enc.book.pool_q".to_owned(), vec![s.d_z]),
+            ("enc.book.wo".to_owned(), vec![s.d_z, s.d_z]),
+            ("enc.book.bo".to_owned(), vec![s.d_z]),
+            // 2b. Decoded System One Reply & discrete distribution set encoder (5 tensors)
+            ("enc.s1.w1".to_owned(), vec![s.d_z, 4]),
+            ("enc.s1.b1".to_owned(), vec![s.d_z]),
+            ("enc.s1.pool_q".to_owned(), vec![s.d_z]),
+            ("enc.s1.wo".to_owned(), vec![s.d_z, s.d_z]),
+            ("enc.s1.bo".to_owned(), vec![s.d_z]),
+            // 2c. Arbitrary-arity graded CashCompletion set encoder (5 tensors)
+            ("enc.cash.w1".to_owned(), vec![s.d_z, 3]),
+            ("enc.cash.b1".to_owned(), vec![s.d_z]),
+            ("enc.cash.pool_q".to_owned(), vec![s.d_z]),
+            ("enc.cash.wo".to_owned(), vec![s.d_z, s.d_z]),
+            ("enc.cash.bo".to_owned(), vec![s.d_z]),
+            // 2d. Execution, Fill, Fee & Account collateral geometry encoder (4 tensors)
+            ("enc.exec.w1".to_owned(), vec![s.d_z, 8]),
+            ("enc.exec.b1".to_owned(), vec![s.d_z]),
+            ("enc.exec.w2".to_owned(), vec![s.d_z, s.d_z]),
+            ("enc.exec.b2".to_owned(), vec![s.d_z]),
+            // 2e. Primary-source ReferenceQuote, Scalar, Settlement & governance encoder (4 tensors)
+            ("enc.ref.w1".to_owned(), vec![s.d_z, 10]),
+            ("enc.ref.b1".to_owned(), vec![s.d_z]),
+            ("enc.ref.w2".to_owned(), vec![s.d_z, s.d_z]),
+            ("enc.ref.b2".to_owned(), vec![s.d_z]),
+            // 2f. Orthogonal Provenance, Force, Stratum & Coverage FiLM modulator (4 tensors)
+            ("enc.prov.gw".to_owned(), vec![s.d_z, 8]),
+            ("enc.prov.gb".to_owned(), vec![s.d_z]),
+            ("enc.prov.bw".to_owned(), vec![s.d_z, 8]),
+            ("enc.prov.bb".to_owned(), vec![s.d_z]),
+            // 3. Shared live bidirectional cross-entity multi-head attention xent.* (10 tensors)
+            ("xent.wq.w".to_owned(), vec![s.d_z, s.d_z]),
+            ("xent.wq.b".to_owned(), vec![s.d_z]),
+            ("xent.wk.w".to_owned(), vec![s.d_z, s.d_z]),
+            ("xent.wk.b".to_owned(), vec![s.d_z]),
+            ("xent.wv.w".to_owned(), vec![s.d_z, s.d_z]),
+            ("xent.wv.b".to_owned(), vec![s.d_z]),
+            ("xent.wo.w".to_owned(), vec![s.d_z, s.d_z]),
+            ("xent.wo.b".to_owned(), vec![s.d_z]),
+            ("xent.ln.gamma".to_owned(), vec![s.d_z]),
+            ("xent.ln.beta".to_owned(), vec![s.d_z]),
+            // 4. Minute-one semantic initializer (initSubjectFromMeaning, 2 tensors)
             ("init.w1".to_owned(), vec![s.d_z, init_in]),
             ("init.b1".to_owned(), vec![s.d_z]),
-            // 3. Continuous-time neural SSM + shared factor g_t (F_t)
+            // 5. Continuous-time neural SSM + shared factor g_t (F_t, 10 tensors)
             ("ssm.log_lambda".to_owned(), vec![s.d_z]),
             ("ssm.gate.w".to_owned(), vec![s.d_z, ssm_in]),
             ("ssm.gate.b".to_owned(), vec![s.d_z]),
@@ -131,14 +176,14 @@ impl ArchSpec {
             ("ssm.f_to_g.b".to_owned(), vec![s.d_g]),
             ("ssm.g_gate.w".to_owned(), vec![s.d_g, g_gate_in]),
             ("ssm.g_gate.b".to_owned(), vec![s.d_g]),
-            // 4. Action- and exogenous-conditioned dynamics predictor P_phi
+            // 6. Action- and exogenous-conditioned dynamics predictor P_phi (6 tensors)
             ("dyn.hidden.w".to_owned(), vec![s.d_z, dyn_in]),
             ("dyn.hidden.b".to_owned(), vec![s.d_z]),
             ("dyn.mu.w".to_owned(), vec![s.d_z, s.d_z]),
             ("dyn.mu.b".to_owned(), vec![s.d_z]),
             ("dyn.logvar.w".to_owned(), vec![s.d_z, s.d_z]),
             ("dyn.logvar.b".to_owned(), vec![s.d_z]),
-            // 5. Recurrent test-time CEGIS reasoner R_psi
+            // 7. Claim-order-permutation-equivariant FiLM CEGIS reasoner R_psi (12 tensors)
             ("reas.init.w".to_owned(), vec![s.d_h, s.d_z + s.d_g]),
             ("reas.init.b".to_owned(), vec![s.d_h]),
             ("reas.gate.w".to_owned(), vec![s.d_h, reas_in]),
@@ -147,13 +192,21 @@ impl ArchSpec {
             ("reas.cand.b".to_owned(), vec![s.d_h]),
             ("reas.voi.w".to_owned(), vec![2, s.d_h]),
             ("reas.voi.b".to_owned(), vec![2]),
-            // 6. Polymorphic readout & unified meta-agency value heads
-            //    `read.prob` has 2 rows: row 0 = semantic/primary-source mispricing `delta_logit`,
-            //    row 1 = learned market-anchor trust gate `mkt_gate_logit`!
+            ("reas.film.w".to_owned(), vec![2 * s.d_z, s.d_h]),
+            ("reas.film.b".to_owned(), vec![2 * s.d_z]),
+            ("reas.prop.w".to_owned(), vec![2, s.d_h + s.d_z + s.d_g]),
+            ("reas.prop.b".to_owned(), vec![2]),
+            // 8. Whole polymorphic readout & unified meta-agency value heads (12 tensors)
             ("read.prob.w".to_owned(), vec![2, s.d_z + s.d_g]),
             ("read.prob.b".to_owned(), vec![2]),
-            ("read.cash.w".to_owned(), vec![2, s.d_z + s.d_g]),
-            ("read.cash.b".to_owned(), vec![2]),
+            ("read.cash.w".to_owned(), vec![3, s.d_z + s.d_g]),
+            ("read.cash.b".to_owned(), vec![3]),
+            ("read.sem.wq.w".to_owned(), vec![s.d_z, s.d_z + s.d_g]),
+            ("read.sem.wq.b".to_owned(), vec![s.d_z]),
+            ("read.sem.wk.w".to_owned(), vec![s.d_z, s.d_z]),
+            ("read.sem.wk.b".to_owned(), vec![s.d_z]),
+            ("read.time.w".to_owned(), vec![1, s.d_z + s.d_g]),
+            ("read.time.b".to_owned(), vec![1]),
             ("val.cont.w".to_owned(), vec![2, val_in]),
             ("val.cont.b".to_owned(), vec![2]),
         ]
@@ -346,7 +399,6 @@ pub fn compute_bundle_digest(m: &WeightBundleManifest) -> Digest {
         m.spec.d_z,
         m.spec.d_g,
         m.spec.d_h,
-        m.spec.d_obs,
         m.spec.d_act,
         m.spec.d_exog,
         m.spec.num_heads,
@@ -463,6 +515,10 @@ impl WeightBundle {
                 weights.extend(std::iter::repeat_n(1.0f32, len));
             } else if name.ends_with(".b")
                 || name.ends_with(".b1")
+                || name.ends_with(".b2")
+                || name.ends_with(".bo")
+                || name.ends_with(".gb")
+                || name.ends_with(".bb")
                 || name.ends_with(".beta")
                 || name.ends_with(".log_lambda")
                 || name.ends_with(".g_log_lambda")
@@ -652,7 +708,6 @@ impl WeightBundle {
             d_z: req_usize(spec_obj, "d_z")?,
             d_g: req_usize(spec_obj, "d_g")?,
             d_h: req_usize(spec_obj, "d_h")?,
-            d_obs: req_usize(spec_obj, "d_obs")?,
             d_act: req_usize(spec_obj, "d_act")?,
             d_exog: req_usize(spec_obj, "d_exog")?,
             num_heads: req_usize(spec_obj, "num_heads")?,
@@ -882,12 +937,11 @@ impl WeightBundle {
             digest_hex(self.bundle_digest)
         ));
         s.push_str(&format!(
-            "  \"spec\": {{\"d_sem\": {}, \"d_z\": {}, \"d_g\": {}, \"d_h\": {}, \"d_obs\": {}, \"d_act\": {}, \"d_exog\": {}, \"num_heads\": {}, \"max_hypotheses\": {}}},\n",
+            "  \"spec\": {{\"d_sem\": {}, \"d_z\": {}, \"d_g\": {}, \"d_h\": {}, \"d_act\": {}, \"d_exog\": {}, \"num_heads\": {}, \"max_hypotheses\": {}}},\n",
             m.spec.d_sem,
             m.spec.d_z,
             m.spec.d_g,
             m.spec.d_h,
-            m.spec.d_obs,
             m.spec.d_act,
             m.spec.d_exog,
             m.spec.num_heads,

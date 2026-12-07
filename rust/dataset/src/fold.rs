@@ -35,7 +35,7 @@ use crate::evaluator::{
 use crate::objects::{
     AnswerSupport, AnswerValue, Assessment, Censoring, Dataset, DeskActionAttribution, Finality,
     OccurrenceArrival, OpenPremise, Posing, PosingId, PosingIssuance, RecordedAuthorization,
-    RecordedForecastStatement, RecordedTransformAttestation, SubjectId,
+    RecordedForecastStatement, RecordedLawAtomBound, RecordedTransformAttestation, SubjectId,
 };
 use crate::permission::{AvailabilityTracker, InformationTerm, RecordClearance};
 use crate::rat::ExactRat;
@@ -653,6 +653,16 @@ fn hash_content(h: &mut Sha256, content: &AssertionContent) {
             h.update(credal_family_digest.0);
             h.update(lineage_digest.0);
         }
+        AssertionContent::LawFamilyAtomBound {
+            atom_id,
+            law_family_digest,
+            max_prob_in_admitted_family,
+        } => {
+            h.update([20u8]);
+            hash_str(h, atom_id);
+            h.update(law_family_digest.0);
+            hash_rat(h, *max_prob_in_admitted_family);
+        }
     }
 }
 
@@ -1170,11 +1180,12 @@ impl<
                 AssertionContent::WeightActivationAuthorization { .. }
                     | AssertionContent::TransformAttestation { .. }
                     | AssertionContent::ForecastIssuance { .. }
+                    | AssertionContent::LawFamilyAtomBound { .. }
             ) {
                 if matches!(record.what, What::Began(_)) {
                     return Err(DatasetError::ContractViolation {
                         detail: format!(
-                            "What::Began record at seq {} cannot establish a WeightActivationAuthorization, TransformAttestation, or ForecastIssuance",
+                            "What::Began record at seq {} cannot establish a WeightActivationAuthorization, TransformAttestation, ForecastIssuance, or LawFamilyAtomBound",
                             record.seq.0
                         ),
                     });
@@ -1182,7 +1193,7 @@ impl<
                 if a.force() != AssertionForce::Constitutive {
                     return Err(DatasetError::ContractViolation {
                         detail: format!(
-                            "assertion at seq {} requires Constitutive writer force to establish authorization, transform attestation, or recorded forecast issuance",
+                            "assertion at seq {} requires Constitutive writer force to establish authorization, transform attestation, recorded forecast issuance, or law-family atom bound",
                             record.seq.0
                         ),
                     });
@@ -1430,9 +1441,12 @@ impl<
         let mut validated_auths: Vec<RecordedAuthorization> = Vec::new();
         let mut validated_transforms: Vec<RecordedTransformAttestation> = Vec::new();
         let mut validated_forecasts: Vec<RecordedForecastStatement> = Vec::new();
+        let mut validated_law_atoms: Vec<RecordedLawAtomBound> = Vec::new();
         let mut batch_auth_seqs: BTreeMap<Seq, RecordedAuthorization> = BTreeMap::new();
         let mut batch_transform_seqs: BTreeMap<Seq, RecordedTransformAttestation> = BTreeMap::new();
         let mut batch_forecast_seqs: BTreeMap<Seq, RecordedForecastStatement> = BTreeMap::new();
+        let mut batch_law_atom_seqs: BTreeMap<Seq, RecordedLawAtomBound> = BTreeMap::new();
+        let mut batch_law_atom_ids: BTreeMap<String, (Digest, ExactRat)> = BTreeMap::new();
         let mut batch_transform_map: BTreeMap<([u8; 32], [u8; 32]), Digest> = BTreeMap::new();
         for (entry, &(ev_seq, _, _)) in newly_exposed_entries
             .iter()
@@ -1547,6 +1561,53 @@ impl<
                     } else {
                         batch_forecast_seqs.insert(ev_seq, stmt.clone());
                         validated_forecasts.push(stmt);
+                    }
+                }
+                AssertionContent::LawFamilyAtomBound {
+                    atom_id,
+                    law_family_digest,
+                    max_prob_in_admitted_family,
+                } => {
+                    let atom = RecordedLawAtomBound {
+                        record_seq: ev_seq,
+                        recorded_at_cut: next_cut,
+                        authority: entry.authority.clone(),
+                        atom_id: atom_id.clone(),
+                        law_family_digest: *law_family_digest,
+                        max_prob_in_admitted_family: *max_prob_in_admitted_family,
+                    };
+                    self.dataset.validate_recorded_law_atom(&atom)?;
+                    if let Some(prev) = batch_law_atom_seqs.get(&ev_seq) {
+                        if prev != &atom {
+                            return Err(DatasetError::ContractViolation {
+                                detail: format!(
+                                    "conflicting RecordedLawAtomBound in same step at seq {}",
+                                    ev_seq.0
+                                ),
+                            });
+                        }
+                    }
+                    if let Some(&(prev_fam, prev_prob)) = batch_law_atom_ids.get(atom_id) {
+                        if prev_fam != *law_family_digest
+                            || prev_prob != *max_prob_in_admitted_family
+                        {
+                            return Err(DatasetError::ContractViolation {
+                                detail: format!(
+                                    "conflicting RecordedLawAtomBound in same step for atom `{atom_id}`"
+                                ),
+                            });
+                        }
+                    } else {
+                        batch_law_atom_ids.insert(
+                            atom_id.clone(),
+                            (*law_family_digest, *max_prob_in_admitted_family),
+                        );
+                    }
+                    if let std::collections::btree_map::Entry::Vacant(e) =
+                        batch_law_atom_seqs.entry(ev_seq)
+                    {
+                        e.insert(atom.clone());
+                        validated_law_atoms.push(atom);
                     }
                 }
                 AssertionContent::Scalar(_)
@@ -1715,7 +1776,8 @@ impl<
                     | AssertionContent::AccountStatement { .. }
                     | AssertionContent::OrderEvent { .. }
                     | AssertionContent::FillPosting { .. }
-                    | AssertionContent::ForecastIssuance { .. } => {}
+                    | AssertionContent::ForecastIssuance { .. }
+                    | AssertionContent::LawFamilyAtomBound { .. } => {}
                 }
             }
             self.permitted_custody.extend(newly_exposed_custody);
@@ -1746,6 +1808,9 @@ impl<
         }
         for stmt in validated_forecasts {
             self.dataset.insert_recorded_forecast_statement(stmt);
+        }
+        for atom in validated_law_atoms {
+            self.dataset.insert_recorded_law_atom(atom);
         }
         let mut new_issuances = Vec::with_capacity(new_posings.len());
         let mut emitted_posings = Vec::with_capacity(new_posings.len());

@@ -27,7 +27,7 @@ use sha2::{Digest as _, Sha256};
 use tape::record::Digest;
 
 use crate::bundle::ArchSpec;
-use crate::math::{f32_to_exact_rat, i128_to_f32, l2_distance};
+use crate::math::{f32_to_exact_rat, l2_distance};
 use crate::LatentError;
 
 /// Pretrained semantic block representation + neural cross-block-attended source state (`S_t`).
@@ -156,7 +156,9 @@ pub struct SubjectFilterState {
     /// Positive epistemic & clock-uncertainty variance accumulator (`len == d_z`).
     pub uncertainty_var: Vec<f32>,
     pub last_instant: Option<Instant>,
-    pub last_price_hint: Option<f32>,
+    /// General continuous quoted executable price/value in `R` (covers binary `[0, 1]` contracts,
+    /// `$90k` crypto futures/perps, option verticals, credit spreads, and scalar settlements alike!).
+    pub last_quoted_mid: Option<f32>,
     /// True when this subject was initialized directly from its governing meaning via
     /// `init_subject_from_meaning` BEFORE its first market print!
     pub initialized_from_meaning: bool,
@@ -310,15 +312,17 @@ impl LatentState {
                 detail: "cannot compare LatentStates with distinct ArchSpecs".to_owned(),
             });
         }
-        let mut total = l2_distance(&self.streams.market_factor, &other.streams.market_factor)?;
-        total += instant_behavioral_distance(
+        let mut continuous_total =
+            l2_distance(&self.streams.market_factor, &other.streams.market_factor)?;
+        let mut exact_temporal_total = instant_behavioral_distance_exact(
             self.streams.last_global_instant.as_ref(),
             other.streams.last_global_instant.as_ref(),
             bridges,
-        );
+        )?;
         let zero_z = vec![0.0f32; self.spec.d_z];
 
-        // Compare subject stream latents, uncertainty, price hints, and bridged instants across union.
+        // Compare subject stream latents, uncertainty, continuous quoted mids, and exact bridged
+        // instants across union.
         let mut all_subjects: BTreeSet<&SubjectId> = BTreeSet::new();
         for s in self.streams.subjects.keys() {
             all_subjects.insert(s);
@@ -331,7 +335,7 @@ impl LatentState {
                 Some(st) => (
                     st.latent.as_slice(),
                     st.uncertainty_var.as_slice(),
-                    st.last_price_hint,
+                    st.last_quoted_mid,
                     st.last_instant.as_ref(),
                 ),
                 None => (zero_z.as_slice(), zero_z.as_slice(), None, None),
@@ -340,19 +344,20 @@ impl LatentState {
                 Some(st) => (
                     st.latent.as_slice(),
                     st.uncertainty_var.as_slice(),
-                    st.last_price_hint,
+                    st.last_quoted_mid,
                     st.last_instant.as_ref(),
                 ),
                 None => (zero_z.as_slice(), zero_z.as_slice(), None, None),
             };
-            total += l2_distance(a, b)?;
-            total += l2_distance(va, vb)?;
-            total += match (pa, pb) {
-                (Some(x), Some(y)) => (x - y).abs(),
+            continuous_total += l2_distance(a, b)?;
+            continuous_total += l2_distance(va, vb)?;
+            continuous_total += match (pa, pb) {
+                (Some(x), Some(y)) => (x.asinh() - y.asinh()).abs(),
                 (Some(_), None) | (None, Some(_)) => 1.0,
                 (None, None) => 0.0,
             };
-            total += instant_behavioral_distance(ia, ib, bridges);
+            exact_temporal_total = exact_temporal_total
+                .checked_add(instant_behavioral_distance_exact(ia, ib, bridges)?)?;
         }
 
         // Compare active corpus source vectors across the union of source bindings.
@@ -372,26 +377,34 @@ impl LatentState {
                 Some(enc) => enc.vec_z.as_slice(),
                 None => zero_z.as_slice(),
             };
-            total += l2_distance(a, b)?;
+            continuous_total += l2_distance(a, b)?;
         }
 
-        f32_to_exact_rat(total, 1_000_000)
+        let cont_rat = f32_to_exact_rat(continuous_total, 1_000_000)?;
+        cont_rat
+            .checked_add(exact_temporal_total)
+            .map_err(LatentError::from)
     }
 }
 
-/// Symmetric clock-bridge-aware behavioral distance between two optional [`Instant`]s:
-/// `0.0` iff both are `None` or `compare_instants` yields `ExactEqual`; strictly `> 0.0` for any
-/// positive bridged separation, precision overlap discrepancy, or unbridged domain mismatch.
-fn instant_behavioral_distance(
+/// Exact rational clock-bridge-aware behavioral distance between two optional [`Instant`]s
+/// (ZERO float `1e-6` floor!):
+/// - `0` iff both are `None` or `compare_instants` yields `ExactEqual`;
+/// - Exact `(mid_ns + width_ns) / 10^9 > 0` for ANY positive nanosecond bridged separation
+///   (even `1 ns` yields exact `1/1_000_000_000 > 0`!);
+/// - Exact `(max_diff_ns - min_diff_ns) / 10^9` on `BoundedOverlap`;
+/// - Exact `1` on missing-vs-present instant or `Uncomparable` domains.
+fn instant_behavioral_distance_exact(
     a: Option<&Instant>,
     b: Option<&Instant>,
     bridges: &[ClockBridge],
-) -> f32 {
+) -> Result<ExactRat, LatentError> {
+    const NS_PER_SEC: i128 = 1_000_000_000;
     match (a, b) {
-        (None, None) => 0.0,
-        (Some(_), None) | (None, Some(_)) => 1.0,
+        (None, None) => Ok(ExactRat::ZERO),
+        (Some(_), None) | (None, Some(_)) => Ok(ExactRat::ONE),
         (Some(lhs), Some(rhs)) => match compare_instants(lhs, rhs, bridges) {
-            TemporalOrder::ExactEqual { .. } => 0.0,
+            TemporalOrder::ExactEqual { .. } => Ok(ExactRat::ZERO),
             TemporalOrder::StrictlyBefore {
                 min_gap_ns,
                 max_gap_ns,
@@ -402,27 +415,37 @@ fn instant_behavioral_distance(
                 max_gap_ns,
                 ..
             } => {
-                let min_s = i128_to_f32(min_gap_ns.max(0)) / 1e9;
-                let max_s = i128_to_f32(max_gap_ns.max(min_gap_ns)) / 1e9;
-                let mid_s = 0.5 * (min_s + max_s);
-                let width_s = (max_s - min_s).max(0.0);
-                // Ensure any positive nanosecond gap yields a strictly positive finite float distance.
-                let raw = mid_s.ln_1p() + width_s.ln_1p();
-                if raw > 0.0 {
-                    raw
-                } else {
-                    1e-6
-                }
+                let lo = min_gap_ns.max(0);
+                let hi = max_gap_ns.max(lo);
+                // mid_ns = (lo + hi) / 2, width_ns = hi - lo => mid_s + width_s = (3*hi - lo) / (2 * 10^9)
+                let num = hi
+                    .checked_mul(3)
+                    .and_then(|v| v.checked_sub(lo))
+                    .ok_or_else(|| LatentError::NonFiniteValue {
+                        detail: "temporal gap overflow in instant_behavioral_distance_exact"
+                            .to_owned(),
+                    })?;
+                let den = NS_PER_SEC
+                    .checked_mul(2)
+                    .ok_or_else(|| LatentError::NonFiniteValue {
+                        detail: "NS_PER_SEC overflow".to_owned(),
+                    })?;
+                Ok(ExactRat::new(num, den)?)
             }
             TemporalOrder::BoundedOverlap {
                 min_diff_ns,
                 max_diff_ns,
                 ..
             } => {
-                let width_s = i128_to_f32((max_diff_ns - min_diff_ns).max(0)) / 1e9;
-                width_s.ln_1p()
+                let width = max_diff_ns
+                    .checked_sub(min_diff_ns)
+                    .ok_or_else(|| LatentError::NonFiniteValue {
+                        detail: "overlap width overflow".to_owned(),
+                    })?
+                    .max(0);
+                Ok(ExactRat::new(width, NS_PER_SEC)?)
             }
-            TemporalOrder::Uncomparable { .. } => 1.0,
+            TemporalOrder::Uncomparable { .. } => Ok(ExactRat::ONE),
         },
     }
 }

@@ -29,6 +29,7 @@
 pub mod clock;
 pub mod coverage;
 pub mod evaluator;
+pub mod export;
 pub mod fold;
 pub mod objects;
 pub mod permission;

@@ -288,13 +288,15 @@ pub fn softmax(logits: &[f32]) -> Result<Vec<f32>, LatentError> {
 }
 
 /// Multi-head scaled dot-product attention from one query vector `q` (`d_model`) over `K` keys
-/// and values (each `d_model`), matching `model/architecture.py` bit-for-formula!
-pub fn multi_head_attend(
+/// and values (each `d_model`), returning BOTH the attended output (`[d_model]`) AND the
+/// head-averaged attention weights (`[K]`, summing to `1.0`), matching `model/architecture.py`
+/// bit-for-formula!
+pub fn multi_head_attend_with_weights(
     q: &[f32],
     keys: &[Vec<f32>],
     values: &[Vec<f32>],
     num_heads: usize,
-) -> Result<Vec<f32>, LatentError> {
+) -> Result<(Vec<f32>, Vec<f32>), LatentError> {
     let d_model = q.len();
     if num_heads == 0 || d_model == 0 || !d_model.is_multiple_of(num_heads) {
         return Err(LatentError::TensorShape {
@@ -314,7 +316,9 @@ pub fn multi_head_attend(
     }
     let d_head = d_model / num_heads;
     let scale = 1.0f32 / usize_to_f32(d_head).sqrt();
+    let inv_heads = 1.0f32 / usize_to_f32(num_heads);
     let mut out = vec![0.0f32; d_model];
+    let mut mean_weights = vec![0.0f32; keys.len()];
 
     for h in 0..num_heads {
         let start = h * d_head;
@@ -336,7 +340,8 @@ pub fn multi_head_attend(
             scores.push(dot * scale);
         }
         let weights = softmax(&scores)?;
-        for (w, v) in weights.iter().zip(values.iter()) {
+        for (idx, (&w, v)) in weights.iter().zip(values.iter()).enumerate() {
+            mean_weights[idx] += w * inv_heads;
             if v.len() != d_model {
                 return Err(LatentError::TensorShape {
                     detail: format!("attention value len {} != d_model {d_model}", v.len()),
@@ -344,10 +349,22 @@ pub fn multi_head_attend(
             }
             let v_h = &v[start..end];
             for i in 0..d_head {
-                out[start + i] += *w * v_h[i];
+                out[start + i] += w * v_h[i];
             }
         }
     }
+    Ok((out, mean_weights))
+}
+
+/// Multi-head scaled dot-product attention from one query vector `q` (`d_model`) over `K` keys
+/// and values (each `d_model`), matching `model/architecture.py` bit-for-formula!
+pub fn multi_head_attend(
+    q: &[f32],
+    keys: &[Vec<f32>],
+    values: &[Vec<f32>],
+    num_heads: usize,
+) -> Result<Vec<f32>, LatentError> {
+    let (out, _) = multi_head_attend_with_weights(q, keys, values, num_heads)?;
     Ok(out)
 }
 

@@ -426,8 +426,157 @@ fn premised_tail_widening_scout_separation_and_joint_provenance_tightening() {
         } if uncovered_passages.len() == 3
     ));
 
+    // Mint all ProvenanceAtoms strictly from constitutive Dataset LawFamilyAtomBound records!
+    struct LawAtomEval {
+        specs: Vec<(String, Digest, ExactRat)>,
+    }
+    impl RawRecordEvaluator for LawAtomEval {
+        fn version_digest(&self) -> Digest {
+            Digest::of(b"tail-law-atom-eval-v1")
+        }
+
+        fn evaluate_record(
+            &self,
+            record: &Record,
+            _run: Option<&Run>,
+            _stream: Option<&Opened>,
+            cut_after_record: Cut,
+        ) -> Result<Vec<EstablishedAssertion>, DatasetError> {
+            let What::Stated { channel, .. } = &record.what else {
+                return Ok(Vec::new());
+            };
+            let Ok(idx) = channel.parse::<usize>() else {
+                return Ok(Vec::new());
+            };
+            let Some((atom_id, fam_dig, max_p)) = self.specs.get(idx) else {
+                return Ok(Vec::new());
+            };
+            Ok(vec![EstablishedAssertion {
+                record_seq: record.seq,
+                available_at: cut_after_record.next,
+                row_id: format!("law.atom.{idx}"),
+                content: AssertionContent::LawFamilyAtomBound {
+                    atom_id: atom_id.clone(),
+                    law_family_digest: *fam_dig,
+                    max_prob_in_admitted_family: *max_p,
+                },
+                occurrence_id: None,
+                revision_key: None,
+                permitted_source_instant: None,
+                authority: "law-desk".to_owned(),
+                target_mechanism_writer: "law-desk".to_owned(),
+                stratum: ProvenanceStratum::CorpusDecl,
+                lineage: vec!["law.atoms".to_owned()],
+                subject: SubjectId::new("law", atom_id),
+                arrival: None,
+                releases_condition: None,
+            }])
+        }
+    }
+
+    let fam_v1 = Digest::of(b"family:v1");
+    let eval_main = LawAtomEval {
+        specs: vec![
+            ("atom:small".to_owned(), fam_v1, rat(1, 20)),
+            ("atom:disjoint_1".to_owned(), fam_v1, rat(1, 2)),
+            ("atom:disjoint_2".to_owned(), fam_v1, rat(1, 2)),
+            ("atom:u1".to_owned(), fam_v1, rat(3, 20)),
+            ("atom:u2".to_owned(), fam_v1, rat(2, 20)),
+            ("atom:shared_amendment".to_owned(), fam_v1, rat(3, 20)),
+        ],
+    };
+    struct TailAssessor;
+    impl RestrictedAssessor for TailAssessor {
+        fn assessor_digest(&self) -> Digest {
+            Digest::of(b"tail.assessor")
+        }
+        fn assess_posing(
+            &self,
+            _posing: &PosingProposal,
+            _posing_permitted_step: u64,
+            _permitted_view: &PermittedAssertionView<'_>,
+            _permitted_coverage: &PermittedCoverageSummary,
+        ) -> Result<EvaluatedPermittedQuery, DatasetError> {
+            Ok(EvaluatedPermittedQuery {
+                support: PermittedSupport::Enclosure {
+                    lower: None,
+                    upper: None,
+                    compatible_values: None,
+                    open_premises: Vec::new(),
+                },
+                censoring: PermittedCensoring::Uncensored,
+                coverage_refs: Vec::new(),
+                evidence_projected_indices: Vec::new(),
+                authority_lineage: Vec::new(),
+            })
+        }
+    }
+    struct TailRule;
+    impl PosingRule for TailRule {
+        fn rule_id(&self) -> &str {
+            "tail.rule"
+        }
+        fn rule_version(&self) -> &str {
+            "v1"
+        }
+        fn rule_digest(&self) -> Digest {
+            Digest::of(b"tail.rule")
+        }
+        fn propose_posings(
+            &self,
+            _permitted_view: &PermittedAssertionView<'_>,
+            _next_posing_id: &mut u64,
+        ) -> Result<Vec<PosingProposal>, DatasetError> {
+            Ok(Vec::new())
+        }
+    }
+
+    let assessor = TailAssessor;
+    let rule = TailRule;
+    let mut fold_main = Fold::unrestricted(&eval_main, &assessor, &rule);
+    fold_main
+        .step_record(&Record {
+            seq: Seq(0),
+            at: Stamp {
+                monotonic_ns: 1,
+                wall_ns: 1_000,
+            },
+            what: What::Began(Run {
+                process: 1,
+                monotonic_clock: "CLOCK_MONOTONIC".to_owned(),
+                identity: Identity::AtReceipt {
+                    host: "test".to_owned(),
+                    boot: "b".to_owned(),
+                    binary: Digest::of(b"bin"),
+                },
+            }),
+        })
+        .expect("begin");
+    for i in 0..6u64 {
+        fold_main
+            .step_record(&Record {
+                seq: Seq(i + 1),
+                at: Stamp {
+                    monotonic_ns: (i + 2) * 10,
+                    wall_ns: (i + 2) * 1_000,
+                },
+                what: What::Stated {
+                    run: RunId(Seq(0)),
+                    channel: i.to_string(),
+                    bytes: Vec::new(),
+                },
+            })
+            .expect("step law atom");
+    }
+    let main_cut = fold_main.cut();
+    let ds_main = fold_main.dataset();
+
+    // Missing seq or empty cut MUST be refused!
+    assert!(ProvenanceAtom::verified_on(ds_main, Seq(0), main_cut).is_err());
+    assert!(ProvenanceAtom::verified_on(ds_main, Seq(1), Cut::empty()).is_err());
+
     // 2. Certificate without `covers_difference_event = true` or with empty covering atoms is REFUSED!
-    let atom_small = ProvenanceAtom::new("atom:small", rat(1, 20), "family:v1").expect("atom");
+    let atom_small = ProvenanceAtom::verified_on(ds_main, Seq(1), main_cut).expect("atom");
     assert!(matches!(
         OmittedInfluenceCertificate::new(vec![OmittedInfluenceEvent {
             event_id: "e1".to_owned(),
@@ -449,8 +598,8 @@ fn premised_tail_widening_scout_separation_and_joint_provenance_tightening() {
 
     // 3. Sierra a399a10 §3 disjoint equal-mass control: two disjoint atoms `{a1: 1/2}` and `{a2: 1/2}`
     //    MUST yield constructive bound `min(1, 1/2 + 1/2) = 1` — IMPOSSIBLE to claim `1/2`!
-    let a1 = ProvenanceAtom::new("atom:disjoint_1", rat(1, 2), "family:v1").expect("a1");
-    let a2 = ProvenanceAtom::new("atom:disjoint_2", rat(1, 2), "family:v1").expect("a2");
+    let a1 = ProvenanceAtom::verified_on(ds_main, Seq(2), main_cut).expect("a1");
+    let a2 = ProvenanceAtom::verified_on(ds_main, Seq(3), main_cut).expect("a2");
     let disjoint_cert = OmittedInfluenceCertificate::new(vec![
         OmittedInfluenceEvent {
             event_id: "d1".to_owned(),
@@ -471,8 +620,8 @@ fn premised_tail_widening_scout_separation_and_joint_provenance_tightening() {
     assert_eq!(disjoint_cert.unique_atom_count(), 2);
 
     // 4. Disjoint atoms `3/20` and `2/20`: constructive bound = `5/20 = 1/4` => `2*eps = 1/2 >= gap 4/10` -> Indecisive!
-    let u1_atom = ProvenanceAtom::new("atom:u1", rat(3, 20), "family:v1").expect("u1");
-    let u2_atom = ProvenanceAtom::new("atom:u2", rat(2, 20), "family:v1").expect("u2");
+    let u1_atom = ProvenanceAtom::verified_on(ds_main, Seq(4), main_cut).expect("u1");
+    let u2_atom = ProvenanceAtom::verified_on(ds_main, Seq(5), main_cut).expect("u2");
     let cert_union = OmittedInfluenceCertificate::new(vec![
         OmittedInfluenceEvent {
             event_id: "u1".to_owned(),
@@ -508,8 +657,45 @@ fn premised_tail_widening_scout_separation_and_joint_provenance_tightening() {
         } if uncovered_passages == &vec!["clause-3".to_owned()]
     ));
 
-    // 6. Conflicting probabilities for the SAME shared atom_id across events MUST be refused!
-    let conflict_atom = ProvenanceAtom::new("atom:u1", rat(1, 20), "family:v1").expect("conflict");
+    // 6. Conflicting probabilities for the SAME shared atom_id across distinct datasets MUST be refused!
+    let eval_alt = LawAtomEval {
+        specs: vec![("atom:u1".to_owned(), fam_v1, rat(1, 20))],
+    };
+    let mut fold_alt = Fold::unrestricted(&eval_alt, &assessor, &rule);
+    fold_alt
+        .step_record(&Record {
+            seq: Seq(0),
+            at: Stamp {
+                monotonic_ns: 1,
+                wall_ns: 1_000,
+            },
+            what: What::Began(Run {
+                process: 2,
+                monotonic_clock: "CLOCK_MONOTONIC".to_owned(),
+                identity: Identity::AtReceipt {
+                    host: "test-alt".to_owned(),
+                    boot: "b".to_owned(),
+                    binary: Digest::of(b"bin"),
+                },
+            }),
+        })
+        .expect("begin alt");
+    fold_alt
+        .step_record(&Record {
+            seq: Seq(1),
+            at: Stamp {
+                monotonic_ns: 20,
+                wall_ns: 2_000,
+            },
+            what: What::Stated {
+                run: RunId(Seq(0)),
+                channel: "0".to_owned(),
+                bytes: Vec::new(),
+            },
+        })
+        .expect("step alt");
+    let conflict_atom =
+        ProvenanceAtom::verified_on(fold_alt.dataset(), Seq(1), fold_alt.cut()).expect("conflict");
     assert!(matches!(
         OmittedInfluenceCertificate::new(vec![
             OmittedInfluenceEvent {
@@ -531,8 +717,7 @@ fn premised_tail_widening_scout_separation_and_joint_provenance_tightening() {
     // 7. Constructive shared-provenance tightening (`provenanceEventStrictlyTighterThanUnionBound`):
     //    BOTH events share ONE common provenance atom `atom:shared_amendment` (mass `3/20`) ->
     //    naive Boole sum = `6/20`, constructive atom-union = `3/20`, `2*eps = 3/10 < 4/10` -> Decisive!
-    let shared_atom =
-        ProvenanceAtom::new("atom:shared_amendment", rat(3, 20), "family:v1").expect("shared");
+    let shared_atom = ProvenanceAtom::verified_on(ds_main, Seq(6), main_cut).expect("shared");
     let cert_shared = OmittedInfluenceCertificate::new(vec![
         OmittedInfluenceEvent {
             event_id: "s1".to_owned(),

@@ -317,6 +317,14 @@ pub enum AssertionContent {
         credal_family_digest: Digest,
         lineage_digest: Digest,
     },
+    /// Constitutive law-family probability upper bound on an atomic provenance event recorded onto
+    /// tape (LCF-seals `reading::tail::ProvenanceAtom` strictly against `Dataset`, refusing
+    /// caller-supplied probabilities or unauthenticated law strings!).
+    LawFamilyAtomBound {
+        atom_id: String,
+        law_family_digest: Digest,
+        max_prob_in_admitted_family: ExactRat,
+    },
 }
 
 /// One licensed assertion emitted by [`RawRecordEvaluator`] from a raw tape record (custody-side).

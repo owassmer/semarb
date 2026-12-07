@@ -1,26 +1,23 @@
 """Single-source offline loader consuming strictly `PermittedTransitionBatch` JSONL exported by
-`rust/dataset` (`PermittedTapeExporter` / `desk dataset export-permitted`).
+`rust/dataset/src/export.rs` (`PermittedTransitionBatch::to_jsonl_line`).
 
-Architectural invariants (`sierra-centre-a399a10.md` §1, `AGENTS.md`, Owen's "no arbitrary thresholds"):
-1. **ZERO duplicate tape JSONL parsing & ZERO un-cut REST catalog caches:** Every assertion,
-   source admission/withdrawal, coverage summary, clock bridge, posing, issuance, and assessment
-   comes exclusively from the authenticated `PermittedTransitionBatch` stream. Admitted text
-   payloads (`source_blobs`) are cryptographically SHA-256 verified against `payload_digest`!
-2. **Exact Rust parity (`encode_permitted_assertion` + multi-hop bridged `elapsed_tau_and_sigma`):**
-   Uses typed `BookSide` (`"Bid" | "Ask"`) & `TradeSide` (`"Buy" | "Sell"`), bijective
-   `asinh(logit(p))` (ZERO `0.002/0.998` clamp and ZERO `/ 6.0` divisor!), and canonical unit nat
-   `(0.0, 1.0)` on `Uncomparable` clocks (ZERO invented `5.0`s constant!).
-3. **Full Cross-Entity Universe Timeline (`PermittedUniverseTimeline`):** Preserves the exact
-   chronological multi-entity stream across ALL co-active venues & sources (Kalshi, PMUS, Coinbase,
-   IBKR, System One) so training rolls ONE shared `g_t` (`market_factor`) AND genuine cross-entity
-   multi-head attention `c_rel` in `init_subject_from_meaning` — NEVER isolated `g_0=0, c_rel=s_vec`!
-4. **General Multi-Outcome & Taped Funded Continuation Targets:** Retains arbitrary graded cash
-   completions (`outcome_cash` in `R`), multi-leg vectors, discrete distributions, AND actual taped
-   after-fee `funded_net_cash`, `capital_occupancy_secs`, `funded_capital_velocity`, and
-   `incomplete_fill_ratio` from taped `FillPosting`/`OrderEvent` records (NEVER fake `y - px`!).
-5. **Cut-authenticated causal roles (`DecisionPopulation` / `CausalEvaluationRole`):** Zero
-   arbitrary percentage or wall-clock split thresholds; retains ALL right-censored OOS rows
-   (`outcome_y=None`, `censoring_status="right_censored"`).
+Canonical `semarb-zstar-v3` invariants (`docs/CENTRE_CANONICAL_ARCHITECTURE.md`):
+1. **ZERO `d_obs = 32` overloaded feature tables:** Every assertion is decoded losslessly into a
+   [`TypedIngressItem`] matching `rust/latent/src/engine.rs::encode_assertion_embedding` bit-for-bit:
+   - `"book"` (`[L, 5]`): unbounded-depth L2 `OrderBookSnapshot`, `OrderBookLevel`, `TradePrint`;
+   - `"s1"` (`[K, 4]`): SHA-256-verified, canonical `S1RPLY01`-decoded `SystemOneReply` probability
+     grid + `abstention_mass` (or `Scalar(Distribution)`);
+   - `"cash"` (`[N, 3]`): arbitrary-arity graded `CashCompletion` / `CashCompletionVector`;
+   - `"exec"` (`[8]`): `AccountStatement`, `OrderEvent`, `FillPosting`;
+   - `"ref"` (`[10]`): `ReferenceQuote`, `Scalar`, trivalent `Settlement`, `CoverageUpdate`,
+     `ClockBridgeUpdate`, governance/lifecycle events;
+   - `prov_vec` (`[8]`): orthogonal `AssertionForce`, `ProvenanceStratum`, and active coverage.
+2. **General continuous `last_quoted_mid: float | None` in `R`** (never restricted to `[0, 1]`).
+3. **Full Cross-Entity Universe Timeline (`UniverseTimelineStep`):** Carries chronological
+   source admissions, chronological source withdrawals (`active_source_digests` updated in-step!),
+   subject transitions, and posing issuances across ALL co-active venues & sources.
+4. **Cut-authenticated causal roles (`DecisionPopulation`):** Zero arbitrary split thresholds;
+   retains ALL right-censored OOS rows (`outcome_y=None`, `censoring_status="right_censored"`).
 """
 from __future__ import annotations
 
@@ -28,6 +25,7 @@ import hashlib
 import heapq
 import json
 import math
+import struct
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -36,6 +34,8 @@ from typing import Any, Protocol
 import numpy as np
 
 from model.semantic_blocks import compute_blocks_digest, compute_transform_digest
+
+CANONICAL_S1_MAGIC = b"S1RPLY01"
 
 
 class SemanticEncoderLike(Protocol):
@@ -63,6 +63,31 @@ def parse_exact_rat(val: Any) -> Fraction:
             raise ValueError(f"Non-finite rational float: {val}")
         return Fraction(val).limit_denominator(1_000_000_000)
     raise ValueError(f"Unsupported ExactRat encoding: {val!r}")
+
+
+def decode_s1rply01_payload(payload_bytes: bytes) -> tuple[list[Fraction], Fraction]:
+    """Exact mirror of `rust/reading/src/client.rs::RecordedModelReply::decode_canonical_payload`!"""
+    if len(payload_bytes) < 16 or payload_bytes[:8] != CANONICAL_S1_MAGIC:
+        raise ValueError("SystemOneReply payload missing canonical S1RPLY01 header")
+    (count,) = struct.unpack_from("<Q", payload_bytes, 8)
+    expected_len = 16 + (count + 1) * 32
+    if len(payload_bytes) != expected_len:
+        raise ValueError(
+            f"SystemOneReply payload length {len(payload_bytes)} != expected {expected_len}"
+        )
+
+    def _read_rat(offset: int) -> Fraction:
+        num = int.from_bytes(payload_bytes[offset : offset + 16], byteorder="little", signed=True)
+        den = int.from_bytes(
+            payload_bytes[offset + 16 : offset + 32], byteorder="little", signed=False
+        )
+        if den <= 0:
+            raise ValueError(f"Invalid S1RPLY01 rational denominator: {den}")
+        return Fraction(num, den)
+
+    grid = [_read_rat(16 + i * 32) for i in range(count)]
+    abstention = _read_rat(16 + count * 32)
+    return grid, abstention
 
 
 def _domain_key(domain: dict[str, Any]) -> tuple[str, ...]:
@@ -147,11 +172,7 @@ def elapsed_tau_and_sigma(
     curr_inst: dict[str, Any] | None,
     bridges: list[dict[str, Any]],
 ) -> tuple[float, float]:
-    """Exact mirror of `rust/latent/src/engine.rs::elapsed_tau_and_sigma`!
-
-    Returns `(tau = ln(1 + mid_s), sigma_dt = ln(1 + width_s))` on comparable bridged intervals,
-    and canonical unit uncertainty `(0.0, 1.0)` on `Uncomparable` domains (ZERO invented `5.0`s!).
-    """
+    """Exact mirror of `rust/latent/src/engine.rs::elapsed_tau_and_sigma`!"""
     if prev_inst is None or curr_inst is None:
         return (0.0, 0.0)
     off = resolve_bridge_offset(prev_inst["domain"], curr_inst["domain"], bridges)
@@ -181,216 +202,275 @@ def elapsed_tau_and_sigma(
     return (math.log1p(mid_s), math.log1p(width_s))
 
 
-def _signed_log1p(v: float) -> float:
-    if v == 0.0:
-        return 0.0
-    sign = 1.0 if v > 0.0 else -1.0
-    return sign * math.log1p(abs(v))
+@dataclass(frozen=True)
+class TypedIngressItem:
+    """Lossless orthogonal typed ingress matching `rust/latent/src/engine.rs::encode_assertion_embedding`!"""
+
+    family: str  # "book" | "s1" | "cash" | "exec" | "ref"
+    tokens: np.ndarray  # float32: [L, 5] | [K, 4] | [N, 3] | [8] | [10]
+    prov_vec: np.ndarray  # float32: [8]
+    quoted_mid: float | None
 
 
-def encode_permitted_assertion(
+def extract_typed_ingress(
     assertion: dict[str, Any],
     coverage: dict[str, Any],
-    d_obs: int = 32,
-) -> tuple[np.ndarray, float | None]:
-    """Channel-for-channel parity mirror of `rust/latent/src/engine.rs::encode_permitted_assertion`.
-
-    Uses strictly typed `BookSide` (`"Bid" | "Ask"`) & `TradeSide` (`"Buy" | "Sell"`), and bijective
-    `asinh(logit(p))` on channel 12 (ZERO `0.002/0.998` clamp, ZERO `/ 6.0` divisor, ZERO surface-
-    string hacks!).
-    """
-    if d_obs < 24:
-        raise ValueError(f"d_obs ({d_obs}) must be >= 24")
-    x = np.zeros((d_obs,), dtype=np.float32)
-    price_hint: float | None = None
-
+) -> TypedIngressItem:
+    """Exact mirror of `rust/latent/src/engine.rs::encode_assertion_embedding` (ZERO `d_obs=32` packing!)."""
     content = assertion["content"]
     kind = str(content["kind"])
+    quoted_mid: float | None = None
 
-    if kind == "Scalar":
-        x[0] = 1.0
-        val = content["value"]
-        vkind = str(val["kind"])
-        if vkind == "Boolean":
-            v = 1.0 if bool(val["value"]) else 0.0
-            x[9] = np.float32(v)
-            price_hint = v
-        elif vkind == "GradedRational":
-            v = float(parse_exact_rat(val["value"]))
-            x[9] = np.float32(_signed_log1p(v))
-            if 0.0 < v < 1.0:
-                price_hint = v
-        elif vkind == "Instant":
-            x[10] = 1.0
-        elif vkind == "Symbol":
-            x[10] = np.float32(math.log1p(len(str(val["token"]))))
-        elif vkind == "CashCompletionVector":
-            vec = val["values"]
-            if vec:
-                vals = [_signed_log1p(float(parse_exact_rat(r))) for r in vec]
-                x[9] = np.float32(sum(vals) / len(vals))
-                x[10] = np.float32(math.log1p(len(vals)))
-        elif vkind == "Distribution":
-            entries = val["entries"]
-            if entries:
-                pf = min(max(float(parse_exact_rat(entries[0]["prob"])), 0.0), 1.0)
-                x[9] = np.float32(pf)
-                price_hint = pf
-            x[10] = np.float32(math.log1p(len(entries)))
-        else:
-            raise ValueError(f"Unknown AnswerValue kind: {vkind!r}")
-    elif kind == "CashCompletion":
-        x[1] = 1.0
-        pvec = [float(parse_exact_rat(r)) for r in content["payout_vector"]]
-        if pvec:
-            x[9] = np.float32(sum(pvec) / len(pvec))
-            x[10] = np.float32(min(pvec))
-            x[11] = np.float32(max(pvec))
-            x[12] = np.float32(math.log1p(len(pvec)))
-    elif kind == "Settlement":
-        x[2] = 1.0
-        pf = float(parse_exact_rat(content["payout"]))
-        x[9] = np.float32(pf)
-        prelim = content.get("is_preliminary")
-        x[10] = np.float32(1.0 if prelim is False else (-1.0 if prelim is True else 0.0))
-        if 0.0 <= pf <= 1.0:
-            price_hint = pf
+    if kind == "OrderBookSnapshot":
+        bids = content.get("bids") or []
+        asks = content.get("asks") or []
+        rows: list[list[float]] = []
+        for rank, lvl in enumerate(bids):
+            pf = float(parse_exact_rat(lvl[0]))
+            sf = max(0.0, float(parse_exact_rat(lvl[1])))
+            rows.append([1.0, math.asinh(pf), math.log1p(sf), math.log1p(rank), 0.0])
+        for rank, lvl in enumerate(asks):
+            pf = float(parse_exact_rat(lvl[0]))
+            sf = max(0.0, float(parse_exact_rat(lvl[1])))
+            rows.append([-1.0, math.asinh(pf), math.log1p(sf), math.log1p(rank), 0.0])
+        if not rows:
+            rows.append([0.0, 0.0, 0.0, 0.0, 0.0])
+        best_bid = float(parse_exact_rat(bids[0][0])) if bids else None
+        best_ask = float(parse_exact_rat(asks[0][0])) if asks else None
+        if best_bid is not None and best_ask is not None:
+            quoted_mid = 0.5 * (best_bid + best_ask)
+        elif best_bid is not None:
+            quoted_mid = best_bid
+        elif best_ask is not None:
+            quoted_mid = best_ask
+        family = "book"
+        tokens = np.array(rows, dtype=np.float32)
     elif kind == "OrderBookLevel":
-        x[3] = 1.0
-        pf = float(parse_exact_rat(content["price"]))
-        sf = max(0.0, float(parse_exact_rat(content["size"])))
         side = str(content["side"])
         if side == "Bid":
-            x[11] = 1.0
+            side_sign = 1.0
         elif side == "Ask":
-            x[11] = -1.0
+            side_sign = -1.0
         else:
-            raise ValueError(f"OrderBookLevel expects typed BookSide 'Bid' or 'Ask', got {side!r}")
-        x[9] = np.float32(pf)
-        x[10] = np.float32(math.log1p(sf))
-        if 0.0 < pf < 1.0:
-            price_hint = pf
+            raise ValueError(f"OrderBookLevel expects typed BookSide 'Bid' | 'Ask', got {side!r}")
+        pf = float(parse_exact_rat(content["price"]))
+        sf = max(0.0, float(parse_exact_rat(content["size"])))
+        quoted_mid = pf
+        family = "book"
+        tokens = np.array([[side_sign, math.asinh(pf), math.log1p(sf), 0.0, 0.0]], dtype=np.float32)
     elif kind == "TradePrint":
-        x[4] = 1.0
         pf = float(parse_exact_rat(content["price"]))
         sf = max(0.0, float(parse_exact_rat(content["size"])))
         agg = content.get("aggressor_side")
-        x[9] = np.float32(pf)
-        x[10] = np.float32(math.log1p(sf))
         if agg == "Buy":
-            x[11] = 1.0
+            side_sign = 1.0
         elif agg == "Sell":
-            x[11] = -1.0
+            side_sign = -1.0
         elif agg is None:
-            x[11] = 0.0
+            side_sign = 0.0
         else:
             raise ValueError(
                 f"TradePrint expects typed TradeSide 'Buy' | 'Sell' | None, got {agg!r}"
             )
-        if 0.0 < pf < 1.0:
-            price_hint = pf
+        quoted_mid = pf
+        family = "book"
+        tokens = np.array([[side_sign, math.asinh(pf), math.log1p(sf), 0.0, 1.0]], dtype=np.float32)
+    elif kind == "SystemOneReply":
+        if "payload_bytes_hex" not in content:
+            raise ValueError("SystemOneReply requires lossless payload_bytes_hex for S1RPLY01 decoding")
+        raw_bytes = bytes.fromhex(str(content["payload_bytes_hex"]))
+        expected_dig = str(content["reply_digest"])
+        actual_dig = hashlib.sha256(raw_bytes).hexdigest()
+        if actual_dig != expected_dig:
+            raise ValueError(
+                f"SystemOneReply payload SHA-256 mismatch: expected {expected_dig}, got {actual_dig}"
+            )
+        grid, abst_rat = decode_s1rply01_payload(raw_bytes)
+        abst = max(0.0, float(abst_rat))
+        k_log = math.log1p(len(grid))
+        s1_rows: list[list[float]] = []
+        for p_rat in grid:
+            pf = max(0.0, float(p_rat))
+            ent = (-pf * math.log(pf)) if pf > 0.0 else 0.0
+            s1_rows.append([pf, ent, abst, k_log])
+        if not s1_rows:
+            s1_rows.append([0.0, 0.0, abst, 0.0])
+        family = "s1"
+        tokens = np.array(s1_rows, dtype=np.float32)
+    elif kind == "Scalar" and str(content["value"]["kind"]) == "Distribution":
+        entries = content["value"]["entries"]
+        k_log = math.log1p(len(entries))
+        s1_rows = []
+        for idx, ent_obj in enumerate(entries):
+            pf = max(0.0, float(parse_exact_rat(ent_obj["prob"])))
+            if idx == 0:
+                quoted_mid = pf
+            ent = (-pf * math.log(pf)) if pf > 0.0 else 0.0
+            s1_rows.append([pf, ent, 0.0, k_log])
+        if not s1_rows:
+            s1_rows.append([0.0, 0.0, 0.0, 0.0])
+        family = "s1"
+        tokens = np.array(s1_rows, dtype=np.float32)
+    elif kind == "CashCompletion" or (
+        kind == "Scalar" and str(content["value"]["kind"]) == "CashCompletionVector"
+    ):
+        raw_vals = (
+            content["payout_vector"]
+            if kind == "CashCompletion"
+            else content["value"]["values"]
+        )
+        floats = [float(parse_exact_rat(r)) for r in raw_vals]
+        if floats:
+            mean_v = sum(floats) / len(floats)
+            n_log = math.log1p(len(floats))
+            c_rows = [[math.asinh(vf), math.asinh(vf - mean_v), n_log] for vf in floats]
+        else:
+            c_rows = [[0.0, 0.0, 0.0]]
+        family = "cash"
+        tokens = np.array(c_rows, dtype=np.float32)
+    elif kind == "AccountStatement":
+        fc = float(parse_exact_rat(content["free_cash"]))
+        rc = float(parse_exact_rat(content["reserved_cash"]))
+        tot = max(0.0, fc) + max(0.0, rc)
+        free_ratio = (max(0.0, fc) / tot) if tot > 0.0 else 0.0
+        family = "exec"
+        tokens = np.array(
+            [1.0, 0.0, 0.0, math.asinh(fc), math.asinh(rc), free_ratio, 0.0, 0.0],
+            dtype=np.float32,
+        )
+    elif kind == "OrderEvent":
+        lp = float(parse_exact_rat(content["limit_price"]))
+        rq = max(0.0, float(parse_exact_rat(content["requested_qty"])))
+        fq = max(0.0, float(parse_exact_rat(content["filled_qty"])))
+        rem = max(0.0, float(parse_exact_rat(content["remaining_qty"])))
+        fill_ratio = (fq / rq) if rq > 0.0 else 0.0
+        rem_ratio = (rem / rq) if rq > 0.0 else 0.0
+        family = "exec"
+        tokens = np.array(
+            [0.0, 1.0, 0.0, math.asinh(lp), math.log1p(rq), fill_ratio, rem_ratio, math.log1p(fq)],
+            dtype=np.float32,
+        )
+    elif kind == "FillPosting":
+        fp = float(parse_exact_rat(content["fill_price"]))
+        fq = max(0.0, float(parse_exact_rat(content["fill_qty"])))
+        fee = float(parse_exact_rat(content["fee_charged"]))
+        bd = float(parse_exact_rat(content["balance_delta"]))
+        notional = abs(fp) * fq
+        fee_rate = (fee / notional) if notional > 0.0 else 0.0
+        family = "exec"
+        tokens = np.array(
+            [
+                0.0,
+                0.0,
+                1.0,
+                math.asinh(fp),
+                math.log1p(fq),
+                math.asinh(fee),
+                math.asinh(fee_rate),
+                math.asinh(bd),
+            ],
+            dtype=np.float32,
+        )
+    elif kind == "Scalar":
+        val = content["value"]
+        vkind = str(val["kind"])
+        if vkind == "Boolean":
+            v = 1.0 if bool(val["value"]) else 0.0
+            quoted_mid = v
+            vec = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, v, 1.0, 0.0, 0.0]
+        elif vkind == "GradedRational":
+            vf = float(parse_exact_rat(val["value"]))
+            quoted_mid = vf
+            vec = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, math.asinh(vf), 0.0, 0.0, 0.0]
+        elif vkind == "Instant":
+            vec = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        elif vkind == "Symbol":
+            vec = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, math.log1p(len(str(val["token"])))]
+        else:
+            raise ValueError(f"Unknown Scalar AnswerValue kind: {vkind!r}")
+        family = "ref"
+        tokens = np.array(vec, dtype=np.float32)
+    elif kind == "Settlement":
+        pf = float(parse_exact_rat(content["payout"]))
+        prelim = content.get("is_preliminary")
+        prelim_v = 1.0 if prelim is False else (-1.0 if prelim is True else 0.0)
+        quoted_mid = pf
+        family = "ref"
+        tokens = np.array(
+            [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, math.asinh(pf), 0.0, prelim_v, 0.0], dtype=np.float32
+        )
+    elif kind == "ReferenceQuote":
+        vf = float(parse_exact_rat(content["value"]))
+        quoted_mid = vf
+        family = "ref"
+        tokens = np.array(
+            [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, math.asinh(vf), 0.0, 0.0, 0.0], dtype=np.float32
+        )
     elif kind == "CoverageUpdate":
-        x[5] = 1.0
         ckpt = content["checkpoint"]
-        x[9] = 1.0 if bool(ckpt["licenses_whole"]) else -1.0
-        x[10] = np.float32(math.log1p(int(ckpt["breaks"])))
+        whole = 1.0 if bool(ckpt["licenses_whole"]) else -1.0
+        breaks = math.log1p(int(ckpt["breaks"]))
+        family = "ref"
+        tokens = np.array(
+            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, whole, breaks, 0.0, 0.0], dtype=np.float32
+        )
     elif kind == "ClockBridgeUpdate":
-        x[6] = 1.0
         width_s = max(
             0.0, float(int(content["max_offset_ns"]) - int(content["min_offset_ns"])) / 1e9
         )
-        x[9] = np.float32(math.log1p(width_s))
+        family = "ref"
+        tokens = np.array(
+            [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, math.log1p(width_s), 0.0, 0.0, 0.0], dtype=np.float32
+        )
     elif kind == "Trigger":
-        x[7] = 1.0
+        family = "ref"
+        tokens = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.25, 0.0, 0.0, 0.0], dtype=np.float32)
     elif kind == "StructuredSchema":
-        x[8] = 1.0
-        raw_len = int(content.get("canonical_bytes_len", len(content.get("canonical_bytes", b""))))
-        x[9] = np.float32(math.log1p(raw_len))
-    elif kind == "OrderBookSnapshot":
-        x[3] = 1.0
-        bids = content.get("bids") or []
-        asks = content.get("asks") or []
-        best_bid = float(parse_exact_rat(bids[0][0])) if bids else None
-        best_ask = float(parse_exact_rat(asks[0][0])) if asks else None
-        if best_bid is not None and best_ask is not None:
-            x[13] = np.float32(max(0.0, best_ask - best_bid))
-            mid: float | None = 0.5 * (best_bid + best_ask)
-        elif best_bid is not None:
-            mid = best_bid
-        elif best_ask is not None:
-            mid = best_ask
-        else:
-            mid = None
-        if mid is not None:
-            x[9] = np.float32(mid)
-            if 0.0 < mid < 1.0:
-                price_hint = mid
-        bid_sz = max(0.0, float(parse_exact_rat(bids[0][1]))) if bids else 0.0
-        ask_sz = max(0.0, float(parse_exact_rat(asks[0][1]))) if asks else 0.0
-        total_sz = bid_sz + ask_sz
-        x[10] = np.float32(math.log1p(total_sz))
-        if total_sz > 0.0:
-            x[14] = np.float32((bid_sz - ask_sz) / total_sz)
-        x[15] = np.float32(math.log1p(len(bids) + len(asks)))
-    elif kind == "ReferenceQuote":
-        x[8] = 1.0
-        vf = float(parse_exact_rat(content["value"]))
-        x[13] = 1.0
-        x[14] = np.float32(_signed_log1p(vf))
-    elif kind == "SystemOneReply":
-        x[8] = 1.0
-        x[13] = -1.0
-        plen = int(content.get("payload_bytes_len", len(content.get("payload_bytes", b""))))
-        x[14] = np.float32(math.log1p(plen))
-    elif kind == "AccountStatement":
-        x[8] = 1.0
-        x[14] = np.float32(_signed_log1p(float(parse_exact_rat(content["free_cash"]))))
-        x[15] = np.float32(_signed_log1p(float(parse_exact_rat(content["reserved_cash"]))))
-    elif kind == "OrderEvent":
-        x[8] = 1.0
-        x[13] = np.float32(_signed_log1p(float(parse_exact_rat(content["limit_price"]))))
-        x[14] = np.float32(math.log1p(max(0.0, float(parse_exact_rat(content["requested_qty"])))))
-        x[15] = np.float32(math.log1p(max(0.0, float(parse_exact_rat(content["filled_qty"])))))
-    elif kind == "FillPosting":
-        x[8] = 1.0
-        x[13] = np.float32(_signed_log1p(float(parse_exact_rat(content["fill_price"]))))
-        x[14] = np.float32(math.log1p(max(0.0, float(parse_exact_rat(content["fill_qty"])))))
-        x[15] = np.float32(_signed_log1p(float(parse_exact_rat(content["balance_delta"]))))
-    elif kind in (
-        "WeightActivationAuthorization",
-        "TransformAttestation",
-        "SourceBindingAdmission",
-        "SourceWithdrawal",
-        "ForecastIssuance",
-    ):
-        x[8] = 1.0
+        raw_len = int(content.get("canonical_bytes_len", 0))
+        family = "ref"
+        tokens = np.array(
+            [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.5, math.log1p(raw_len), 0.0, 0.0], dtype=np.float32
+        )
+    elif kind == "SourceBindingAdmission":
+        family = "ref"
+        tokens = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    elif kind == "SourceWithdrawal":
+        family = "ref"
+        tokens = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    elif kind == "LawFamilyAtomBound":
+        p = float(parse_exact_rat(content["max_prob_in_admitted_family"]))
+        family = "ref"
+        tokens = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, p, 1.0, 0.0, 0.0], dtype=np.float32)
+    elif kind in ("WeightActivationAuthorization", "TransformAttestation", "ForecastIssuance"):
+        family = "ref"
+        tokens = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
     else:
         raise ValueError(f"Unknown AssertionContent kind: {kind!r}")
 
-    # Channels 16..20: Force + Stratum.
+    # Orthogonal Provenance, Force, Stratum & Coverage FiLM vector `[8]`:
+    prov = np.zeros((8,), dtype=np.float32)
     force = str(assertion["force"])
     if force == "Constitutive":
-        x[16] = 1.0
+        prov[0] = 1.0
     elif force == "Reportive":
-        x[16] = -1.0
+        prov[0] = -1.0
     else:
         raise ValueError(f"Unknown AssertionForce: {force!r}")
 
     stratum = str(assertion["stratum"])
     if stratum == "RecordObs":
-        x[17] = 1.0
+        prov[1] = 1.0
     elif stratum == "CorpusDecl":
-        x[18] = 1.0
+        prov[2] = 1.0
     elif stratum == "DefEq":
-        x[19] = 1.0
+        prov[3] = 1.0
     elif stratum == "NormConseq":
-        x[20] = 1.0
+        prov[4] = 1.0
     elif stratum == "QueryHyp":
         raise ValueError("QueryHyp assertion is forbidden in permitted dataset stream")
     else:
         raise ValueError(f"Unknown ProvenanceStratum: {stratum!r}")
 
-    # Channels 21..24: Active coverage wholeness & attested stream density.
     streams = coverage.get("streams") or []
     n_streams = len(streams)
     if n_streams > 0:
@@ -400,17 +480,11 @@ def encode_permitted_assertion(
             for s in streams
             if any(bool(c.get("licenses_whole")) for c in (s.get("licensed_checkpoints") or []))
         )
-        x[21] = np.float32(attested / n_streams)
-        x[22] = np.float32(whole_ckpts / n_streams)
-        x[23] = np.float32(math.log1p(n_streams) * 0.25)
+        prov[5] = np.float32(attested / n_streams)
+        prov[6] = np.float32(whole_ckpts / n_streams)
+        prov[7] = np.float32(math.log1p(n_streams))
 
-    # Channel 12: smooth bijective asinh(logit(p)) (ZERO [0.002, 0.998] clamp, ZERO `/ 6.0`!)
-    if kind != "CashCompletion" and price_hint is not None and 0.0 < price_hint < 1.0:
-        lg = math.log(price_hint / (1.0 - price_hint))
-        if math.isfinite(lg):
-            x[12] = np.float32(math.asinh(lg))
-
-    return x, price_hint
+    return TypedIngressItem(family=family, tokens=tokens, prov_vec=prov, quoted_mid=quoted_mid)
 
 
 @dataclass(frozen=True)
@@ -432,38 +506,28 @@ class RecordedFillRecord:
 
 @dataclass(frozen=True)
 class UniverseTimelineStep:
-    """One chronological cross-entity permitted transition step across the WHOLE active universe!
-
-    Enables `train_and_export.py` to roll ONE shared `g_t` (`market_factor`) AND genuine cross-
-    entity multi-head attention `c_rel` across Coinbase, Kalshi, PMUS, IBKR, and System One
-    identically to `rust/latent/src/engine.rs`!
-    """
+    """One chronological cross-entity permitted transition step across the WHOLE active universe!"""
 
     tape_cut_next: int
     subject_key: tuple[str, str]
-    obs_vec: np.ndarray  # `[d_obs]` float32
+    ingress: TypedIngressItem | None
     tau: float
     sigma_dt: float
     tau_g: float
-    price_hint: float | None
-    admitted_payload_digests: tuple[str, ...]
+    subject_source_digests: tuple[str, ...]
+    universe_active_source_digests: tuple[str, ...]
     issued_posing_ids: tuple[int, ...]
 
 
 @dataclass(frozen=True)
 class PermittedTrajectory:
-    """One cut-authenticated causal trajectory reconstructed strictly from `PermittedTransitionBatch`es.
-
-    Carries general multi-outcome targets (`outcome_kind`, `outcome_y`, `outcome_cash`,
-    `outcome_cash_vec`) AND actual taped funded continuation targets (`funded_net_cash`,
-    `capital_occupancy_secs`, `funded_capital_velocity`, `incomplete_fill_ratio`,
-    `acquisition_cost_usd`) — ZERO fake `y - px` proxy and ZERO truncation!
-    """
+    """One cut-authenticated causal trajectory reconstructed strictly from `PermittedTransitionBatch`es."""
 
     posing_id: int
     query_id: str
     subject_namespace: str
     subject_key: str
+    all_subject_keys: tuple[tuple[str, str], ...]
     event_cluster: str
     causal_role: str  # "PriorToSelectionCut" | "OutOfSampleFromSelectionCut"
     issued_cut_next: int
@@ -475,24 +539,23 @@ class PermittedTrajectory:
     assessment_evaluation_cut_next: int | None
     assessment_wall_ns: int | None
     censoring_status: str  # "uncensored" | "right_censored" | "interval_censored" | "conflict"
-    outcome_kind: str  # "boolean" | "graded_rational" | "cash_vector" | "distribution" | "censored"
-    outcome_y: float | None  # Probability/binary [0,1] target when applicable, else None
-    outcome_cash: float | None  # Unbounded graded cash completion in `R` when applicable!
+    outcome_kind: str  # "boolean" | "graded_rational" | "cash_vector" | "distribution" | "instant" | "censored"
+    outcome_y: float | None
+    outcome_cash: float | None
     outcome_cash_vec: tuple[float, ...] | None
+    outcome_dist_labels: tuple[str, ...] | None
+    outcome_dist_probs: tuple[float, ...] | None
     outcome_value: Any
     semantic_blocks: np.ndarray  # `[K_i, d_sem]` variable-length float32 (zero `max_blocks` cap!)
     has_admitted_source_text: bool
     source_payload_digests: tuple[str, ...]
     transform_digests: tuple[str, ...]
-    obs_seq: np.ndarray  # `[T_i, d_obs]` variable-length float32 (zero `max_obs` cap!)
-    tau_seq: np.ndarray  # `[T_i, 1]` float32
-    sigma_dt_seq: np.ndarray  # `[T_i, 1]` float32
-    last_price_hint: float | None
+    last_quoted_mid: float | None  # General continuous quoted price in `R`!
     last_bid: float | None
     last_ask: float | None
     last_content_kind: str | None
     recorded_fills: tuple[RecordedFillRecord, ...]
-    funded_net_cash: float | None  # Actual taped after-fee sum(balance_delta) carrying partial fills!
+    funded_net_cash: float | None
     capital_occupancy_secs: float | None
     funded_capital_velocity: float | None
     incomplete_fill_ratio: float | None
@@ -515,9 +578,10 @@ class PermittedDataset:
     window_end_cut_next: int | None
     prior_train: list[PermittedTrajectory]
     prior_val: list[PermittedTrajectory]
-    oos_all: list[PermittedTrajectory]  # Includes BOTH resolved AND right-censored (`outcome_y=None`)!
+    oos_all: list[PermittedTrajectory]
     universe_timeline: list[UniverseTimelineStep]
     encoded_sources_by_digest: dict[str, np.ndarray]
+    encoded_labels_by_text: dict[str, np.ndarray]
     total_batches: int
     total_permitted_assertions: int
     unique_admitted_sources: int
@@ -533,36 +597,58 @@ class PermittedDataset:
 
 def _extract_outcome_from_assessment(
     assessment: dict[str, Any],
-) -> tuple[str, str, float | None, float | None, tuple[float, ...] | None, Any]:
+) -> tuple[
+    str,
+    str,
+    float | None,
+    float | None,
+    tuple[float, ...] | None,
+    tuple[str, ...] | None,
+    tuple[float, ...] | None,
+    Any,
+]:
     support = assessment["support"]
     censoring = assessment.get("censoring", {"kind": "Uncensored"})
     ckind = str(censoring.get("kind", "Uncensored"))
     skind = str(support["kind"])
 
     if skind == "Conflict":
-        return "conflict", "censored", None, None, None, None
+        return "conflict", "censored", None, None, None, None, None, None
     if skind == "Established":
         val = support["value"]
         vkind = str(val["kind"])
         if vkind == "Boolean":
             yv = 1.0 if bool(val["value"]) else 0.0
-            return "uncensored", "boolean", yv, yv, None, val
+            return (
+                "uncensored",
+                "boolean",
+                yv,
+                yv,
+                None,
+                ("Event resolves true / positive payout", "Event resolves false / zero payout"),
+                (yv, 1.0 - yv),
+                val,
+            )
         if vkind == "GradedRational":
             cv = float(parse_exact_rat(val["value"]))
             yv = cv if (0.0 <= cv <= 1.0) else None
-            return "uncensored", "graded_rational", yv, cv, None, val
+            return "uncensored", "graded_rational", yv, cv, None, None, None, val
         if vkind == "CashCompletionVector":
             vec = tuple(float(parse_exact_rat(r)) for r in val["values"])
             mean_c = (sum(vec) / len(vec)) if vec else None
-            return "uncensored", "cash_vector", None, mean_c, vec, val
+            return "uncensored", "cash_vector", None, mean_c, vec, None, None, val
         if vkind == "Distribution":
             entries = val["entries"]
-            p0 = float(parse_exact_rat(entries[0]["prob"])) if entries else None
-            return "uncensored", "distribution", p0, p0, None, val
-        return "uncensored", "graded_rational", None, None, None, val
+            labels = tuple(str(e["label"]) for e in entries)
+            probs = tuple(float(parse_exact_rat(e["prob"])) for e in entries)
+            p0 = probs[0] if probs else None
+            return "uncensored", "distribution", p0, p0, None, labels, probs, val
+        if vkind == "Instant":
+            return "uncensored", "instant", None, None, None, None, None, val
+        return "uncensored", "graded_rational", None, None, None, None, None, val
     if ckind == "IntervalCensored":
-        return "interval_censored", "censored", None, None, None, None
-    return "right_censored", "censored", None, None, None, None
+        return "interval_censored", "censored", None, None, None, None, None, None
+    return "right_censored", "censored", None, None, None, None, None, None
 
 
 def load_permitted_dataset(
@@ -572,10 +658,9 @@ def load_permitted_dataset(
     selection_cut_next: int,
     validation_cut_next: int | None = None,
     window_end_cut_next: int | None = None,
-    d_obs: int = 32,
     d_sem: int = 384,
 ) -> PermittedDataset:
-    """Reconstruct a strictly causal multi-entity `PermittedDataset` from `PermittedTransitionBatch` JSONL."""
+    """Reconstruct a strictly causal multi-entity `PermittedDataset` from Rust `export.rs` JSONL."""
     path = Path(export_jsonl_path)
     if validation_cut_next is not None and validation_cut_next >= selection_cut_next:
         raise ValueError(
@@ -590,12 +675,9 @@ def load_permitted_dataset(
     active_bindings: dict[tuple[str, str, str], str] = {}
     subject_bindings: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
 
-    subj_obs: dict[tuple[str, str], list[np.ndarray]] = {}
-    subj_tau: dict[tuple[str, str], list[float]] = {}
-    subj_sig: dict[tuple[str, str], list[float]] = {}
     subj_last_inst: dict[tuple[str, str], dict[str, Any] | None] = {}
     last_global_inst: dict[str, Any] | None = None
-    subj_last_price: dict[tuple[str, str], float | None] = {}
+    subj_last_mid: dict[tuple[str, str], float | None] = {}
     subj_last_bid: dict[tuple[str, str], float | None] = {}
     subj_last_ask: dict[tuple[str, str], float | None] = {}
     subj_last_kind: dict[tuple[str, str], str | None] = {}
@@ -720,19 +802,16 @@ def load_permitted_dataset(
                         )
                     )
 
-                obs_vec, price_hint = encode_permitted_assertion(assertion, coverage, d_obs=d_obs)
+                ingress = extract_typed_ingress(assertion, coverage)
                 curr_inst = assertion.get("permitted_source_instant")
                 prev_inst = subj_last_inst.get(skey)
                 tau, sigma_dt = elapsed_tau_and_sigma(prev_inst, curr_inst, running_bridges)
                 tau_g, _ = elapsed_tau_and_sigma(last_global_inst, curr_inst, running_bridges)
-                subj_obs.setdefault(skey, []).append(obs_vec)
-                subj_tau.setdefault(skey, []).append(tau)
-                subj_sig.setdefault(skey, []).append(sigma_dt)
                 if curr_inst is not None:
                     subj_last_inst[skey] = curr_inst
                     last_global_inst = curr_inst
-                if price_hint is not None:
-                    subj_last_price[skey] = price_hint
+                if ingress.quoted_mid is not None:
+                    subj_last_mid[skey] = ingress.quoted_mid
                 subj_last_kind[skey] = ckind
                 if ckind == "OrderBookSnapshot":
                     bids = content.get("bids") or []
@@ -743,21 +822,22 @@ def load_permitted_dataset(
                     subj_last_bid[skey] = None
                     subj_last_ask[skey] = None
 
-                active_pdigs = tuple(
+                subj_pdigs = tuple(
                     active_bindings[bk]
                     for bk in subject_bindings.get(skey, ())
                     if bk in active_bindings
                 )
+                univ_pdigs = tuple(sorted(set(active_bindings.values())))
                 raw_timeline.append(
                     {
                         "tape_cut_next": cut_next,
                         "subject_key": skey,
-                        "obs_vec": obs_vec,
+                        "ingress": ingress,
                         "tau": tau,
                         "sigma_dt": sigma_dt,
                         "tau_g": tau_g,
-                        "price_hint": price_hint,
-                        "admitted_payload_digests": active_pdigs,
+                        "subject_source_digests": subj_pdigs,
+                        "universe_active_source_digests": univ_pdigs,
                         "issued_posing_ids": [],
                     }
                 )
@@ -800,13 +880,10 @@ def load_permitted_dataset(
                 subjs = posing.get("subjects") or []
                 if not subjs:
                     raise ValueError(f"Posing {pid} has empty subjects list")
-                primary = subjs[0]
-                skey = (str(primary["namespace"]), str(primary["key"]))
+                all_skeys = tuple((str(sb["namespace"]), str(sb["key"])) for sb in subjs)
+                skey = all_skeys[0]
 
-                obs_list = list(subj_obs.get(skey) or [])
-                tau_list = list(subj_tau.get(skey) or [])
-                sig_list = list(subj_sig.get(skey) or [])
-                active_pdigs = tuple(
+                subj_pdigs = tuple(
                     active_bindings[bk]
                     for bk in subject_bindings.get(skey, ())
                     if bk in active_bindings
@@ -814,20 +891,18 @@ def load_permitted_dataset(
                 posed_snapshots[pid] = {
                     "posing": posing,
                     "skey": skey,
+                    "all_skeys": all_skeys,
                     "issued_cut_next": int(iss_cut["next"]),
                     "issued_cut_digest": str(iss_cut["digest"]),
                     "issued_permitted_step": int(iss["issued_permitted_step"]),
                     "issued_wall_ns": iss_wall,
                     "last_observation_wall_ns": last_obs_wall,
                     "observation_age_ns": obs_age,
-                    "obs_list": obs_list,
-                    "tau_list": tau_list,
-                    "sig_list": sig_list,
-                    "last_price_hint": subj_last_price.get(skey),
+                    "last_quoted_mid": subj_last_mid.get(skey),
                     "last_bid": subj_last_bid.get(skey),
                     "last_ask": subj_last_ask.get(skey),
                     "last_content_kind": subj_last_kind.get(skey),
-                    "source_payload_digests": active_pdigs,
+                    "source_payload_digests": subj_pdigs,
                     "system_one_reply_count": subj_s1_count.get(skey, 0),
                     "acquisition_cost_usd": float(posing.get("acquisition_cost_usd", 0.0)),
                 }
@@ -837,20 +912,20 @@ def load_permitted_dataset(
                 if len(raw_timeline) > batch_start_step:
                     raw_timeline[-1]["issued_posing_ids"].extend(batch_iss_pids)
                 else:
-                    # Minute-one posing issued on a cut with zero assertions in that batch!
                     first_skey = posed_snapshots[batch_iss_pids[0]]["skey"]
+                    univ_pdigs = tuple(sorted(set(active_bindings.values())))
                     raw_timeline.append(
                         {
                             "tape_cut_next": cut_next,
                             "subject_key": first_skey,
-                            "obs_vec": np.zeros((d_obs,), dtype=np.float32),
+                            "ingress": None,
                             "tau": 0.0,
                             "sigma_dt": 0.0,
                             "tau_g": 0.0,
-                            "price_hint": None,
-                            "admitted_payload_digests": posed_snapshots[batch_iss_pids[0]][
+                            "subject_source_digests": posed_snapshots[batch_iss_pids[0]][
                                 "source_payload_digests"
                             ],
+                            "universe_active_source_digests": univ_pdigs,
                             "issued_posing_ids": list(batch_iss_pids),
                         }
                     )
@@ -864,19 +939,37 @@ def load_permitted_dataset(
                     )
                 assessments_by_posing.setdefault(pid, []).append((assmt, rec_wall_ns))
 
-    all_texts = list(verified_blobs.values())
+    # Encode all admitted governing source texts + all distinct semantic label texts via the SAME encoder!
+    label_texts_set: set[str] = set()
+    for assmt_list in assessments_by_posing.values():
+        for assmt, _ in assmt_list:
+            _, _, _, _, _, dist_labels, _, _ = _extract_outcome_from_assessment(assmt)
+            if dist_labels:
+                label_texts_set.update(dist_labels)
+    for snap in posed_snapshots.values():
+        aty = snap["posing"].get("answer_type") or {}
+        if aty.get("kind") == "Distribution":
+            for lbl in aty.get("labels") or []:
+                label_texts_set.add(str(lbl))
+
+    all_texts = list(verified_blobs.values()) + sorted(label_texts_set)
     encoded_by_digest = encoder.encode_many_texts(all_texts) if all_texts else {}
+    encoded_labels_by_text: dict[str, np.ndarray] = {}
+    for lbl in label_texts_set:
+        ldig = hashlib.sha256(lbl.encode("utf-8")).hexdigest()
+        if ldig in encoded_by_digest:
+            encoded_labels_by_text[lbl] = encoded_by_digest[ldig]
 
     universe_timeline = [
         UniverseTimelineStep(
             tape_cut_next=int(step["tape_cut_next"]),
             subject_key=step["subject_key"],
-            obs_vec=step["obs_vec"],
+            ingress=step["ingress"],
             tau=float(step["tau"]),
             sigma_dt=float(step["sigma_dt"]),
             tau_g=float(step["tau_g"]),
-            price_hint=step["price_hint"],
-            admitted_payload_digests=tuple(step["admitted_payload_digests"]),
+            subject_source_digests=tuple(step["subject_source_digests"]),
+            universe_active_source_digests=tuple(step["universe_active_source_digests"]),
             issued_posing_ids=tuple(step["issued_posing_ids"]),
         )
         for step in raw_timeline
@@ -914,6 +1007,8 @@ def load_permitted_dataset(
                 outcome_y,
                 outcome_cash,
                 outcome_cash_vec,
+                outcome_dist_labels,
+                outcome_dist_probs,
                 outcome_val,
             ) = _extract_outcome_from_assessment(latest)
         else:
@@ -924,6 +1019,8 @@ def load_permitted_dataset(
             outcome_y = None
             outcome_cash = None
             outcome_cash_vec = None
+            outcome_dist_labels = None
+            outcome_dist_probs = None
             outcome_val = None
 
         block_parts: list[np.ndarray] = []
@@ -942,19 +1039,8 @@ def load_permitted_dataset(
             sem_blocks = np.zeros((1, d_sem), dtype=np.float32)
             has_text = False
 
-        obs_list = snap["obs_list"]
-        if obs_list:
-            obs_arr = np.stack(obs_list, axis=0).astype(np.float32)
-            tau_arr = np.array(snap["tau_list"], dtype=np.float32).reshape(-1, 1)
-            sig_arr = np.array(snap["sig_list"], dtype=np.float32).reshape(-1, 1)
-        else:
-            obs_arr = np.zeros((0, d_obs), dtype=np.float32)
-            tau_arr = np.zeros((0, 1), dtype=np.float32)
-            sig_arr = np.zeros((0, 1), dtype=np.float32)
-
         posing = snap["posing"]
         skey = snap["skey"]
-        # Respect selection_cut on fills/orders for PriorToSelectionCut posings too!
         fill_upper_cut = selection_cut_next if role == "PriorToSelectionCut" else (10**18)
         fills_for_posing = tuple(
             f
@@ -994,6 +1080,7 @@ def load_permitted_dataset(
             query_id=str(posing["query_id"]),
             subject_namespace=skey[0],
             subject_key=skey[1],
+            all_subject_keys=snap["all_skeys"],
             event_cluster=str(posing.get("event_cluster") or f"{skey[0]}:{skey[1]}"),
             causal_role=role,
             issued_cut_next=iss_next,
@@ -1009,15 +1096,14 @@ def load_permitted_dataset(
             outcome_y=outcome_y,
             outcome_cash=outcome_cash,
             outcome_cash_vec=outcome_cash_vec,
+            outcome_dist_labels=outcome_dist_labels,
+            outcome_dist_probs=outcome_dist_probs,
             outcome_value=outcome_val,
             semantic_blocks=sem_blocks,
             has_admitted_source_text=has_text,
             source_payload_digests=tuple(snap["source_payload_digests"]),
             transform_digests=tuple(t_digests),
-            obs_seq=obs_arr,
-            tau_seq=tau_arr,
-            sigma_dt_seq=sig_arr,
-            last_price_hint=snap["last_price_hint"],
+            last_quoted_mid=snap["last_quoted_mid"],
             last_bid=snap["last_bid"],
             last_ask=snap["last_ask"],
             last_content_kind=snap["last_content_kind"],
@@ -1054,6 +1140,7 @@ def load_permitted_dataset(
         oos_all=oos_all,
         universe_timeline=universe_timeline,
         encoded_sources_by_digest=encoded_by_digest,
+        encoded_labels_by_text=encoded_labels_by_text,
         total_batches=total_batches,
         total_permitted_assertions=total_assertions,
         unique_admitted_sources=len(verified_blobs),

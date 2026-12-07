@@ -18,8 +18,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use dataset::objects::OpenPremise;
+use dataset::objects::{Dataset, OpenPremise};
 use dataset::rat::ExactRat;
+use tape::record::{Cut, Digest, Seq};
 
 use crate::ReadingError;
 
@@ -31,49 +32,69 @@ pub struct ScoutSignal {
     pub priority_score: ExactRat,
 }
 
-/// **Sealed** atomic provenance event whose probability is bounded inside an admitted law family.
+/// **LCF-sealed** atomic provenance event whose probability bound and law-family digest are
+/// authenticated strictly against a constitutive [`dataset::objects::RecordedLawAtomBound`]
+/// committed on [`Dataset`] (`record_seq < cut.next`).
 ///
+/// Constructible ONLY via [`Self::verified_on`] — zero caller-supplied probability or law string!
 /// Constructive tightening across multiple [`OmittedInfluenceEvent`]s comes strictly from sharing
 /// identical [`ProvenanceAtom`] identities (`atom_id`), NEVER from an opaque digest claim!
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProvenanceAtom {
     atom_id: String,
-    /// Upper bound on `P(atom)` licensed inside `law_family_ref` (`∈ [0, 1]`).
+    /// Upper bound on `P(atom)` licensed inside `law_family_digest` (`∈ [0, 1]`).
     max_prob_in_admitted_family: ExactRat,
-    law_family_ref: String,
+    law_family_digest: Digest,
+    record_seq: Seq,
+    authenticated_at_cut: Cut,
 }
 
 impl ProvenanceAtom {
-    pub fn new(
-        atom_id: impl Into<String>,
-        max_prob_in_admitted_family: ExactRat,
-        law_family_ref: impl Into<String>,
-    ) -> Result<Self, ReadingError> {
-        let atom_id = atom_id.into();
-        let law_family_ref = law_family_ref.into();
-        if atom_id.is_empty() {
+    /// Authenticate a [`ProvenanceAtom`] strictly against a constitutive `RecordedLawAtomBound`
+    /// committed on `dataset` before `cut`.
+    pub fn verified_on(dataset: &Dataset, record_seq: Seq, cut: Cut) -> Result<Self, ReadingError> {
+        if cut == Cut::empty() || cut.next.0 == 0 {
             return Err(ReadingError::UnlicensedOmittedInfluence {
-                detail: "ProvenanceAtom requires non-empty atom_id".to_owned(),
+                detail: "ProvenanceAtom requires a non-empty authenticated cut".to_owned(),
             });
         }
-        if law_family_ref.is_empty() {
+        if record_seq >= cut.next {
             return Err(ReadingError::UnlicensedOmittedInfluence {
-                detail: format!("ProvenanceAtom `{atom_id}` cites no admitted law family"),
-            });
-        }
-        if max_prob_in_admitted_family < ExactRat::ZERO
-            || max_prob_in_admitted_family > ExactRat::ONE
-        {
-            return Err(ReadingError::InvalidProbability {
                 detail: format!(
-                    "ProvenanceAtom `{atom_id}` probability {max_prob_in_admitted_family} outside [0, 1]"
+                    "ProvenanceAtom record_seq {} >= cut {}",
+                    record_seq.0, cut.next.0
+                ),
+            });
+        }
+        dataset.assert_authenticated_cut(cut).map_err(|err| {
+            ReadingError::UnlicensedOmittedInfluence {
+                detail: format!("ProvenanceAtom cut not authenticated on dataset: {err}"),
+            }
+        })?;
+        let Some(rec) = dataset.recorded_law_atom(record_seq) else {
+            return Err(ReadingError::UnlicensedOmittedInfluence {
+                detail: format!(
+                    "no constitutive RecordedLawAtomBound exists on dataset at seq {}",
+                    record_seq.0
+                ),
+            });
+        };
+        if rec.recorded_at_cut().next > cut.next {
+            return Err(ReadingError::UnlicensedOmittedInfluence {
+                detail: format!(
+                    "RecordedLawAtomBound at seq {} became usable at cut {} > cut {}",
+                    record_seq.0,
+                    rec.recorded_at_cut().next.0,
+                    cut.next.0
                 ),
             });
         }
         Ok(ProvenanceAtom {
-            atom_id,
-            max_prob_in_admitted_family,
-            law_family_ref,
+            atom_id: rec.atom_id().to_owned(),
+            max_prob_in_admitted_family: rec.max_prob_in_admitted_family(),
+            law_family_digest: rec.law_family_digest(),
+            record_seq,
+            authenticated_at_cut: cut,
         })
     }
 
@@ -85,8 +106,16 @@ impl ProvenanceAtom {
         self.max_prob_in_admitted_family
     }
 
-    pub fn law_family_ref(&self) -> &str {
-        &self.law_family_ref
+    pub fn law_family_digest(&self) -> Digest {
+        self.law_family_digest
+    }
+
+    pub fn record_seq(&self) -> Seq {
+        self.record_seq
+    }
+
+    pub fn authenticated_at_cut(&self) -> Cut {
+        self.authenticated_at_cut
     }
 }
 
@@ -140,8 +169,8 @@ impl OmittedInfluenceEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OmittedInfluenceCertificate {
     events: Vec<OmittedInfluenceEvent>,
-    /// Unique union of covering provenance atoms across all certified events (`atom_id -> (mass, law_family)`).
-    unique_atoms: BTreeMap<String, (ExactRat, String)>,
+    /// Unique union of covering provenance atoms across all certified events (`atom_id -> (mass, law_family_digest)`).
+    unique_atoms: BTreeMap<String, (ExactRat, Digest)>,
     /// Union of all unacquired passage keys covered by this certificate.
     covered_passages: BTreeSet<String>,
     /// Constructive atom-union bound `min(1, sum_{a in unique_atoms} mass(a))`.
@@ -160,7 +189,7 @@ impl OmittedInfluenceCertificate {
                     .to_owned(),
             });
         }
-        let mut unique_atoms: BTreeMap<String, (ExactRat, String)> = BTreeMap::new();
+        let mut unique_atoms: BTreeMap<String, (ExactRat, Digest)> = BTreeMap::new();
         let mut covered_passages: BTreeSet<String> = BTreeSet::new();
         let mut boole_sum = ExactRat::ZERO;
 
@@ -210,24 +239,21 @@ impl OmittedInfluenceCertificate {
             for atom in &ev.covering_atoms {
                 if let Some((prev_p, prev_fam)) = unique_atoms.get(atom.atom_id()) {
                     if *prev_p != atom.max_prob_in_admitted_family()
-                        || prev_fam != atom.law_family_ref()
+                        || *prev_fam != atom.law_family_digest()
                     {
                         return Err(ReadingError::UnlicensedOmittedInfluence {
                             detail: format!(
                                 "conflicting specification for shared ProvenanceAtom `{}` across events: ({prev_p}, {prev_fam}) vs ({}, {})",
                                 atom.atom_id(),
                                 atom.max_prob_in_admitted_family(),
-                                atom.law_family_ref()
+                                atom.law_family_digest()
                             ),
                         });
                     }
                 } else {
                     unique_atoms.insert(
                         atom.atom_id().to_owned(),
-                        (
-                            atom.max_prob_in_admitted_family(),
-                            atom.law_family_ref().to_owned(),
-                        ),
+                        (atom.max_prob_in_admitted_family(), atom.law_family_digest()),
                     );
                 }
             }

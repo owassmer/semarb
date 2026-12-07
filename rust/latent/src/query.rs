@@ -133,15 +133,31 @@ pub struct DiscoveredScope {
     pub trigger_kind: String,
 }
 
+/// One open-vocabulary semantic candidate label with its pretrained semantic block embeddings
+/// (`K x d_sem`), scored directly via bilinear semantic compatibility `read.sem.{wq, wk}` (ZERO
+/// SHA-256 bit-flip hash hacks!).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SemanticLabelCandidate {
+    pub label: String,
+    pub semantic_blocks: Vec<Vec<f32>>,
+}
+
 /// Open polymorphic query universe of `Z*` (`Latent.lean:69–98`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum LatentQuery {
-    /// Embedded `ScalarLeafUniverse` (`Boolean | GradedRational | Instant | Symbol`).
+    /// Embedded `ScalarLeafUniverse` (`Boolean | GradedRational | Instant | Symbol | CashCompletionVector | Distribution`).
     ScalarLeaf {
         question_id: String,
         subject: SubjectId,
         answer_type: AnswerType,
+    },
+    /// Open-vocabulary semantic multi-class distribution scored directly via `read.sem.{wq, wk}`
+    /// over candidate label semantic blocks (supports arbitrary unseen vocabularies of any size!).
+    SemanticDistribution {
+        question_id: String,
+        subject: SubjectId,
+        candidates: Vec<SemanticLabelCandidate>,
     },
     /// Graded set-valued cash-completion correspondence `C : Omega => Q^n`.
     CashCompletion {
@@ -181,6 +197,9 @@ impl LatentQuery {
     pub fn query_id(&self) -> String {
         match self {
             LatentQuery::ScalarLeaf { question_id, .. } => question_id.clone(),
+            LatentQuery::SemanticDistribution { question_id, .. } => {
+                format!("semdist:{question_id}")
+            }
             LatentQuery::CashCompletion { scope_id, .. } => format!("cash:{scope_id}"),
             LatentQuery::CredalDistribution { scope_id, .. } => format!("credal:{scope_id}"),
             LatentQuery::ContinuationValue { policy_id, .. } => format!("cont:{policy_id}"),
@@ -205,6 +224,7 @@ impl LatentQuery {
     pub fn primary_subject(&self) -> Option<&SubjectId> {
         match self {
             LatentQuery::ScalarLeaf { subject, .. }
+            | LatentQuery::SemanticDistribution { subject, .. }
             | LatentQuery::CredalDistribution { subject, .. }
             | LatentQuery::ContinuationValue { subject, .. } => Some(subject),
             LatentQuery::CashCompletion { subjects, .. }
@@ -255,6 +275,10 @@ impl LatentAnswer {
             (LatentQuery::ScalarLeaf { answer_type, .. }, LatentAnswer::Scalar(val)) => {
                 val.matches_type(answer_type)
             }
+            (LatentQuery::SemanticDistribution { candidates, .. }, LatentAnswer::Scalar(val)) => {
+                let labels: Vec<String> = candidates.iter().map(|c| c.label.clone()).collect();
+                val.matches_type(&AnswerType::Distribution { labels })
+            }
             (
                 LatentQuery::CashCompletion { subjects, .. },
                 LatentAnswer::CashCorrespondence(corr),
@@ -275,7 +299,7 @@ impl LatentAnswer {
             )
             | (LatentQuery::DualProposal { .. }, LatentAnswer::Proposal(_)) => true,
             (
-                LatentQuery::ScalarLeaf { .. },
+                LatentQuery::ScalarLeaf { .. } | LatentQuery::SemanticDistribution { .. },
                 LatentAnswer::CashCorrespondence(_)
                 | LatentAnswer::CredalProbability { .. }
                 | LatentAnswer::Continuation { .. }

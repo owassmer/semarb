@@ -1,9 +1,25 @@
-//! Full 7-map [`LatentEngine`] realizing `lean/SemArb/Realization/Latent.lean` (`assimilate`,
-//! `step`, `read`, `predict`, `reasoner`, `discover`, `continuation_value`, `move_value`) plus
-//! minute-one semantic initialization (`init_subject_from_meaning`).
+//! Canonical zero-backward-compatibility `semarb-zstar-v3` 7-map [`LatentEngine`] realizing
+//! `lean/SemArb/Realization/Latent.lean` (`assimilate`, `step`, `read`, `predict`, `reasoner`,
+//! `discover`, `continuation_value`, `move_value`) plus minute-one semantic initialization
+//! (`init_subject_from_meaning`).
 //!
-//! Every neural operation matches `model/architecture.py` (`mlx.nn` Metal GPU autodiff)
-//! formula-for-formula with ZERO `unsafe`, ZERO `as` casts, and ZERO hashed-n-gram toys.
+//! Structural properties (`docs/CENTRE_CANONICAL_ARCHITECTURE.md`):
+//! 1. **Six Orthogonal Lossless Typed Ingress Encoders (`→ R^{d_z}`):** ZERO fixed `d_obs = 32`
+//!    overloaded feature table! Unbounded-depth L2 books (`enc.book`), decoded `S1RPLY01` System One
+//!    judgments (`enc.s1`), arbitrary-arity graded cash completions (`enc.cash`), execution/fill/
+//!    collateral geometry (`enc.exec`), primary-source reference quotes & governance (`enc.ref`),
+//!    and orthogonal provenance/force/stratum/coverage FiLM modulation (`enc.prov`).
+//! 2. **Live Bidirectional Cross-Entity Attention (`xent.*`):** Shared multi-head attention runs
+//!    at BOTH step time (`c_rel` inside continuous-time SSM) AND read/predict/reason/value time
+//!    (`z_eff = LN(z_s + CrossAttn_xent(z_s, {z_j}_{j != s} U {S_k}_active))`), so any external
+//!    tick, source admission, or withdrawal reprices every dependent contract instantaneously at
+//!    read time while preserving exact Eq. 2 non-disturbance and Eq. 4 permutation invariance;
+//!    learned attention weights `alpha_xent` directly drive 3-direction `discover`!
+//! 3. **Whole Polymorphic Readouts over `z_eff`:** General continuous `last_quoted_mid` in `R`
+//!    residualizing both `read.prob` (when in `(0, 1)`) and unbounded `read.cash` (in `R`),
+//!    open-vocabulary semantic multi-class scoring (`read.sem`), learned positive time-to-event
+//!    horizon (`read.time`), FiLM permutation-equivariant multi-world `CashCompletion` +
+//!    `CashCompletionVector`, and attention-pooled multi-subject `move_value`.
 
 use std::collections::BTreeSet;
 
@@ -18,20 +34,21 @@ use dataset::objects::{AnswerType, AnswerValue, Dataset, SubjectId};
 use dataset::permission::InformationTerm;
 use dataset::rat::ExactRat;
 use dataset::scoring::certify_binary_kl_enclosure;
-use reading::compose::{CashCompletionCorrespondence, CashCompletionWorld};
+use reading::client::RecordedModelReply;
 use reading::passage::{SourceVersionBinding, WriterScopedSourceId};
 use sha2::{Digest as _, Sha256};
 use tape::record::{Digest, Seq};
 
 use crate::bundle::{AuthorizedActivation, WeightBundle};
 use crate::math::{
-    check_finite, cosine_similarity, exact_rat_to_f32, f32_to_exact_rat, gelu, i128_to_f32,
-    layer_norm, linear, multi_head_attend, sigmoid, sigmoid_scalar, softmax, softplus,
+    check_finite, exact_rat_to_f32, f32_to_exact_rat, gelu, i128_to_f32, layer_norm, linear,
+    multi_head_attend, multi_head_attend_with_weights, sigmoid, sigmoid_scalar, softmax, softplus,
     softplus_scalar, tanh_vec, usize_to_f32,
 };
 use crate::query::{
     govern_answer, CheckedAnswerEnclosure, CheckedExactAnswer, DeskMove, DiscoveredScope,
     DiscoveryTrigger, LatentAnswer, LatentQuery, PredictedLatentDist, ReadResult,
+    SemanticLabelCandidate,
 };
 use crate::reason::RecurrentReasoner;
 use crate::state::{EncodedSource, LatentState, SubjectFilterState, WorkspaceFact};
@@ -268,11 +285,11 @@ pub enum TimelineEvent {
     Assertion(PermittedAssertion),
 }
 
-/// Calibrated market-anchored log-odds fusion:
-/// - At minute one (`last_price_hint == None`): returns pure semantic `delta_logit`;
-/// - With live market prices (`Some(p)` in `(0, 1)`): `(2.0 * sigmoid(mkt_gate_logit)) * logit(p) + delta_logit`.
-pub fn fuse_prob_logit(delta_logit: f32, mkt_gate_logit: f32, last_price_hint: Option<f32>) -> f32 {
-    match last_price_hint {
+/// Calibrated market-anchored log-odds fusion for unit-bounded `(0, 1)` probabilities:
+/// - At minute one or on non-unit-bounded quotes: returns pure semantic `delta_logit`;
+/// - With live quote `p in (0, 1)`: `(2.0 * sigmoid(mkt_gate_logit)) * logit(p) + delta_logit`.
+pub fn fuse_prob_logit(delta_logit: f32, mkt_gate_logit: f32, last_quoted_mid: Option<f32>) -> f32 {
+    match last_quoted_mid {
         Some(p) if p > 0.0 && p < 1.0 && p.is_finite() => {
             let mkt_logit = (p / (1.0 - p)).ln();
             if mkt_logit.is_finite() {
@@ -283,6 +300,149 @@ pub fn fuse_prob_logit(delta_logit: f32, mkt_gate_logit: f32, last_price_hint: O
         }
         Some(_) | None => delta_logit,
     }
+}
+
+/// General continuous quoted-price residualization for arbitrary asset classes in `R` (`$0.65`
+/// binary contracts, `$90k` crypto futures/perps, `$4.50` option spreads, scalar settlements):
+/// - At minute one (`None`): returns pure semantic `delta_cash`;
+/// - With live finite quote `m in R`: `(2.0 * sigmoid(anchor_gate_logit)) * m + delta_cash`.
+pub fn fuse_cash_mid(delta_cash: f32, anchor_gate_logit: f32, last_quoted_mid: Option<f32>) -> f32 {
+    match last_quoted_mid {
+        Some(m) if m.is_finite() => (2.0 * sigmoid_scalar(anchor_gate_logit)) * m + delta_cash,
+        Some(_) | None => delta_cash,
+    }
+}
+
+/// Shared learned cross-entity multi-head attention (`xent.{wq, wk, wv, wo}`), returning BOTH
+/// the projected cross-entity context `c_rel in R^{d_z}` AND head-averaged attention weights
+/// `alpha_xent` (`len == ctx_vecs.len()`, summing to `1.0`).
+pub(crate) fn cross_entity_attend_with_weights(
+    bundle: &WeightBundle,
+    query_z: &[f32],
+    ctx_vecs: &[Vec<f32>],
+) -> Result<(Vec<f32>, Vec<f32>), LatentError> {
+    if ctx_vecs.is_empty() {
+        return Ok((query_z.to_vec(), Vec::new()));
+    }
+    let spec = bundle.spec();
+    let q_proj = linear(
+        query_z,
+        bundle.tensor("xent.wq.w")?,
+        bundle.tensor("xent.wq.b")?,
+    )?;
+    let wk_w = bundle.tensor("xent.wk.w")?;
+    let wk_b = bundle.tensor("xent.wk.b")?;
+    let wv_w = bundle.tensor("xent.wv.w")?;
+    let wv_b = bundle.tensor("xent.wv.b")?;
+    let mut keys = Vec::with_capacity(ctx_vecs.len());
+    let mut vals = Vec::with_capacity(ctx_vecs.len());
+    for v in ctx_vecs {
+        keys.push(linear(v, wk_w, wk_b)?);
+        vals.push(linear(v, wv_w, wv_b)?);
+    }
+    let (attended, weights) =
+        multi_head_attend_with_weights(&q_proj, &keys, &vals, spec.num_heads)?;
+    let out = linear(
+        &attended,
+        bundle.tensor("xent.wo.w")?,
+        bundle.tensor("xent.wo.b")?,
+    )?;
+    Ok((out, weights))
+}
+
+/// Gather canonical permutation-invariant cross-entity context vectors `{S_k}_active U {z_j}_{j != exclude}`
+/// in deterministic `BTreeMap` order.
+fn gather_cross_entity_context(
+    state: &LatentState,
+    exclude_source: Option<&WriterScopedSourceId>,
+    exclude_subject: Option<&SubjectId>,
+) -> Vec<Vec<f32>> {
+    let mut ctx = Vec::new();
+    for (id, enc) in state.corpus.active_encoded_sources() {
+        if exclude_source != Some(id) {
+            ctx.push(enc.vec_z.clone());
+        }
+    }
+    for (subj, st) in &state.streams.subjects {
+        if exclude_subject != Some(subj) {
+            ctx.push(st.latent.clone());
+        }
+    }
+    ctx
+}
+
+/// **Live Read-Time Cross-Entity Contextualization:**
+/// Computes `z_eff(s, t) = LayerNorm_xent(z_s + CrossAttn_xent(z_s, {S_k}_active U {z_j}_{j != s}))`
+/// functionally from immutable `&LatentState` (preserving Eq. 2 non-disturbance & Eq. 4 permutation
+/// invariance while instantly propagating external shocks, source admissions, and withdrawals!).
+pub(crate) fn contextualize_subject_latent(
+    bundle: &WeightBundle,
+    state: &LatentState,
+    subject: &SubjectId,
+) -> Result<Vec<f32>, LatentError> {
+    let spec = bundle.spec();
+    let z_s = match state.streams.subjects.get(subject) {
+        Some(st) => st.latent.clone(),
+        None => vec![0.0f32; spec.d_z],
+    };
+    let ctx = gather_cross_entity_context(state, None, Some(subject));
+    if ctx.is_empty() {
+        return Ok(z_s);
+    }
+    let (c_rel, _) = cross_entity_attend_with_weights(bundle, &z_s, &ctx)?;
+    let mut resid = Vec::with_capacity(spec.d_z);
+    for i in 0..spec.d_z {
+        resid.push(z_s[i] + c_rel[i]);
+    }
+    layer_norm(
+        &resid,
+        bundle.tensor("xent.ln.gamma")?,
+        bundle.tensor("xent.ln.beta")?,
+        LAYER_NORM_EPS,
+    )
+}
+
+/// **Permutation-Invariant Attention Pooling Over an Arbitrary Subject Set:**
+/// Contextualizes EVERY subject in `subjects`, averages to a symmetric anchor query `mean_z`, and
+/// applies residual `xent` attention + `xent.ln` across all contextualized members (used by
+/// multi-subject `move_value` and `RecurrentReasoner` — NEVER dropping subjects `1..m`!).
+pub(crate) fn pool_subject_set_latent(
+    bundle: &WeightBundle,
+    state: &LatentState,
+    subjects: &[SubjectId],
+) -> Result<Vec<f32>, LatentError> {
+    let spec = bundle.spec();
+    if subjects.is_empty() {
+        if state.streams.subjects.is_empty() {
+            return Ok(vec![0.0f32; spec.d_z]);
+        }
+        let all_subjs: Vec<SubjectId> = state.streams.subjects.keys().cloned().collect();
+        return pool_subject_set_latent(bundle, state, &all_subjs);
+    }
+    if subjects.len() == 1 {
+        return contextualize_subject_latent(bundle, state, &subjects[0]);
+    }
+    let mut member_vecs = Vec::with_capacity(subjects.len());
+    let mut mean_z = vec![0.0f32; spec.d_z];
+    let inv = 1.0f32 / usize_to_f32(subjects.len());
+    for s in subjects {
+        let z_eff = contextualize_subject_latent(bundle, state, s)?;
+        for (acc, &v) in mean_z.iter_mut().zip(z_eff.iter()) {
+            *acc += v * inv;
+        }
+        member_vecs.push(z_eff);
+    }
+    let (pooled, _) = cross_entity_attend_with_weights(bundle, &mean_z, &member_vecs)?;
+    let mut resid = Vec::with_capacity(spec.d_z);
+    for i in 0..spec.d_z {
+        resid.push(mean_z[i] + pooled[i]);
+    }
+    layer_norm(
+        &resid,
+        bundle.tensor("xent.ln.gamma")?,
+        bundle.tensor("xent.ln.beta")?,
+        LAYER_NORM_EPS,
+    )
 }
 
 /// Runtime mode separating off-path evaluation/training verification from cut-authorized live desk use.
@@ -344,7 +504,7 @@ impl LatentEngine {
 
     /// Encode pretrained semantic text blocks (`K x d_sem` from `bge-small-en-v1.5` / `bison-1` /
     /// Gemma 4 31B) into a single `d_z` source vector via residual MLP + multi-head attentive
-    /// pooling (exact parity with `model/architecture.py::SourceBlockEncoder`).
+    /// pooling (exact parity with `model/architecture.py::ZStarModel.encode_source_blocks`).
     pub fn encode_source_blocks(
         &self,
         semantic_blocks: &[Vec<f32>],
@@ -394,6 +554,444 @@ impl LatentEngine {
         let pooled = multi_head_attend(pool_q, &keys, &values, spec.num_heads)?;
         let out_proj = linear(&pooled, wo_w, wo_b)?;
         layer_norm(&out_proj, ln_out_g, ln_out_b, LAYER_NORM_EPS)
+    }
+
+    /// Encode ANY sealed [`PermittedAssertion`] + [`PermittedCoverageSummary`] losslessly through
+    /// its dedicated orthogonal typed ingress encoder (`enc.book`, `enc.s1`, `enc.cash`, `enc.exec`,
+    /// `enc.ref`) modulated by `enc.prov` FiLM -> `(u_t in R^{d_z}, Option<quoted_mid in R>)`!
+    pub fn encode_assertion_embedding(
+        &self,
+        assertion: &PermittedAssertion,
+        coverage: &PermittedCoverageSummary,
+    ) -> Result<(Vec<f32>, Option<f32>), LatentError> {
+        let spec = self.bundle.spec();
+        let (u_payload, quoted_mid) = match assertion.content() {
+            AssertionContent::OrderBookSnapshot { bids, asks, .. } => {
+                let mut tokens: Vec<[f32; 5]> =
+                    Vec::with_capacity((bids.len() + asks.len()).max(1));
+                for (rank, &(p, s)) in bids.iter().enumerate() {
+                    let pf = exact_rat_to_f32(p)?;
+                    let sf = exact_rat_to_f32(s)?.max(0.0);
+                    tokens.push([
+                        1.0,
+                        pf.asinh(),
+                        (1.0 + sf).ln(),
+                        (1.0 + usize_to_f32(rank)).ln(),
+                        0.0,
+                    ]);
+                }
+                for (rank, &(p, s)) in asks.iter().enumerate() {
+                    let pf = exact_rat_to_f32(p)?;
+                    let sf = exact_rat_to_f32(s)?.max(0.0);
+                    tokens.push([
+                        -1.0,
+                        pf.asinh(),
+                        (1.0 + sf).ln(),
+                        (1.0 + usize_to_f32(rank)).ln(),
+                        0.0,
+                    ]);
+                }
+                if tokens.is_empty() {
+                    tokens.push([0.0; 5]);
+                }
+                let best_bid = bids
+                    .first()
+                    .map(|&(p, _)| exact_rat_to_f32(p))
+                    .transpose()?;
+                let best_ask = asks
+                    .first()
+                    .map(|&(p, _)| exact_rat_to_f32(p))
+                    .transpose()?;
+                let mid = match (best_bid, best_ask) {
+                    (Some(b), Some(a)) => Some(0.5 * (b + a)),
+                    (Some(b), None) => Some(b),
+                    (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                };
+                (self.encode_book_tokens(&tokens)?, mid)
+            }
+            AssertionContent::OrderBookLevel { side, price, size } => {
+                let pf = exact_rat_to_f32(*price)?;
+                let sf = exact_rat_to_f32(*size)?.max(0.0);
+                let side_sign = match side {
+                    BookSide::Bid => 1.0,
+                    BookSide::Ask => -1.0,
+                };
+                let tok = [[side_sign, pf.asinh(), (1.0 + sf).ln(), 0.0, 0.0]];
+                (self.encode_book_tokens(&tok)?, Some(pf))
+            }
+            AssertionContent::TradePrint {
+                price,
+                size,
+                aggressor_side,
+            } => {
+                let pf = exact_rat_to_f32(*price)?;
+                let sf = exact_rat_to_f32(*size)?.max(0.0);
+                let side_sign = match aggressor_side {
+                    Some(TradeSide::Buy) => 1.0,
+                    Some(TradeSide::Sell) => -1.0,
+                    None => 0.0,
+                };
+                let tok = [[side_sign, pf.asinh(), (1.0 + sf).ln(), 0.0, 1.0]];
+                (self.encode_book_tokens(&tok)?, Some(pf))
+            }
+            AssertionContent::SystemOneReply { .. } => {
+                let (_q_dig, reply) = RecordedModelReply::from_system_one_assertion(assertion)?;
+                let abst = exact_rat_to_f32(reply.abstention_mass())?.max(0.0);
+                let grid = reply.probability_grid();
+                let k_log = (1.0 + usize_to_f32(grid.len())).ln();
+                let mut tokens: Vec<[f32; 4]> = Vec::with_capacity(grid.len().max(1));
+                for &p_rat in grid {
+                    let pf = exact_rat_to_f32(p_rat)?.max(0.0);
+                    let ent = if pf > 0.0 { -pf * pf.ln() } else { 0.0 };
+                    tokens.push([pf, ent, abst, k_log]);
+                }
+                if tokens.is_empty() {
+                    tokens.push([0.0, 0.0, abst, 0.0]);
+                }
+                (self.encode_s1_tokens(&tokens)?, None)
+            }
+            AssertionContent::Scalar(AnswerValue::Distribution(entries)) => {
+                let k_log = (1.0 + usize_to_f32(entries.len())).ln();
+                let mut tokens: Vec<[f32; 4]> = Vec::with_capacity(entries.len().max(1));
+                let mut first_p = None;
+                for (idx, (_, p_rat)) in entries.iter().enumerate() {
+                    let pf = exact_rat_to_f32(*p_rat)?.max(0.0);
+                    if idx == 0 {
+                        first_p = Some(pf);
+                    }
+                    let ent = if pf > 0.0 { -pf * pf.ln() } else { 0.0 };
+                    tokens.push([pf, ent, 0.0, k_log]);
+                }
+                if tokens.is_empty() {
+                    tokens.push([0.0; 4]);
+                }
+                (self.encode_s1_tokens(&tokens)?, first_p)
+            }
+            AssertionContent::CashCompletion { payout_vector, .. } => {
+                (self.encode_cash_set(payout_vector)?, None)
+            }
+            AssertionContent::Scalar(AnswerValue::CashCompletionVector(vals)) => {
+                (self.encode_cash_set(vals)?, None)
+            }
+            AssertionContent::AccountStatement {
+                free_cash,
+                reserved_cash,
+                ..
+            } => {
+                let fc = exact_rat_to_f32(*free_cash)?;
+                let rc = exact_rat_to_f32(*reserved_cash)?;
+                let tot = fc.max(0.0) + rc.max(0.0);
+                let free_ratio = if tot > 0.0 { fc.max(0.0) / tot } else { 0.0 };
+                let x = [1.0, 0.0, 0.0, fc.asinh(), rc.asinh(), free_ratio, 0.0, 0.0];
+                (self.encode_exec_vec(&x)?, None)
+            }
+            AssertionContent::OrderEvent {
+                limit_price,
+                requested_qty,
+                filled_qty,
+                remaining_qty,
+                ..
+            } => {
+                let lp = exact_rat_to_f32(*limit_price)?;
+                let rq = exact_rat_to_f32(*requested_qty)?.max(0.0);
+                let fq = exact_rat_to_f32(*filled_qty)?.max(0.0);
+                let rem = exact_rat_to_f32(*remaining_qty)?.max(0.0);
+                let fill_ratio = if rq > 0.0 { fq / rq } else { 0.0 };
+                let rem_ratio = if rq > 0.0 { rem / rq } else { 0.0 };
+                let x = [
+                    0.0,
+                    1.0,
+                    0.0,
+                    lp.asinh(),
+                    (1.0 + rq).ln(),
+                    fill_ratio,
+                    rem_ratio,
+                    (1.0 + fq).ln(),
+                ];
+                (self.encode_exec_vec(&x)?, None)
+            }
+            AssertionContent::FillPosting {
+                fill_price,
+                fill_qty,
+                fee_charged,
+                balance_delta,
+                ..
+            } => {
+                let fp = exact_rat_to_f32(*fill_price)?;
+                let fq = exact_rat_to_f32(*fill_qty)?.max(0.0);
+                let fee = exact_rat_to_f32(*fee_charged)?;
+                let bd = exact_rat_to_f32(*balance_delta)?;
+                let notional = fp.abs() * fq;
+                let fee_rate = if notional > 0.0 { fee / notional } else { 0.0 };
+                let x = [
+                    0.0,
+                    0.0,
+                    1.0,
+                    fp.asinh(),
+                    (1.0 + fq).ln(),
+                    fee.asinh(),
+                    fee_rate.asinh(),
+                    bd.asinh(),
+                ];
+                (self.encode_exec_vec(&x)?, None)
+            }
+            AssertionContent::Scalar(val) => {
+                let (x, mid) = match val {
+                    AnswerValue::Boolean(b) => {
+                        let v = if *b { 1.0 } else { 0.0 };
+                        ([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, v, 1.0, 0.0, 0.0], Some(v))
+                    }
+                    AnswerValue::GradedRational { value, .. } => {
+                        let vf = exact_rat_to_f32(*value)?;
+                        (
+                            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, vf.asinh(), 0.0, 0.0, 0.0],
+                            Some(vf),
+                        )
+                    }
+                    AnswerValue::Instant(_) => {
+                        ([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], None)
+                    }
+                    AnswerValue::Symbol { token, .. } => (
+                        [
+                            1.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                            (1.0 + usize_to_f32(token.len())).ln(),
+                        ],
+                        None,
+                    ),
+                    AnswerValue::CashCompletionVector(_) | AnswerValue::Distribution(_) => {
+                        unreachable!("handled by dedicated enc.cash / enc.s1 arms above")
+                    }
+                };
+                (self.encode_ref_vec(&x)?, mid)
+            }
+            AssertionContent::Settlement {
+                is_preliminary,
+                payout,
+                ..
+            } => {
+                let pf = exact_rat_to_f32(*payout)?;
+                let prelim_v = match is_preliminary {
+                    Some(false) => 1.0,
+                    Some(true) => -1.0,
+                    None => 0.0,
+                };
+                let x = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, pf.asinh(), 0.0, prelim_v, 0.0];
+                (self.encode_ref_vec(&x)?, Some(pf))
+            }
+            AssertionContent::ReferenceQuote { value, .. } => {
+                let vf = exact_rat_to_f32(*value)?;
+                let x = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, vf.asinh(), 0.0, 0.0, 0.0];
+                (self.encode_ref_vec(&x)?, Some(vf))
+            }
+            AssertionContent::CoverageUpdate { checkpoint, .. } => {
+                let whole = if checkpoint.licenses_whole { 1.0 } else { -1.0 };
+                let breaks = (1.0 + crate::math::u64_to_f32(checkpoint.breaks)).ln();
+                let x = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, whole, breaks, 0.0, 0.0];
+                (self.encode_ref_vec(&x)?, None)
+            }
+            AssertionContent::ClockBridgeUpdate {
+                min_offset_ns,
+                max_offset_ns,
+                ..
+            } => {
+                let width_s = (i128_to_f32(max_offset_ns - min_offset_ns) / 1e9).max(0.0);
+                let x = [
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    0.0,
+                    (1.0 + width_s).ln(),
+                    0.0,
+                    0.0,
+                    0.0,
+                ];
+                (self.encode_ref_vec(&x)?, None)
+            }
+            AssertionContent::Trigger { .. } => {
+                let x = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.25, 0.0, 0.0, 0.0];
+                (self.encode_ref_vec(&x)?, None)
+            }
+            AssertionContent::StructuredSchema {
+                canonical_bytes, ..
+            } => {
+                let x = [
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    0.5,
+                    (1.0 + usize_to_f32(canonical_bytes.len())).ln(),
+                    0.0,
+                    0.0,
+                ];
+                (self.encode_ref_vec(&x)?, None)
+            }
+            AssertionContent::SourceBindingAdmission { .. } => {
+                let x = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0];
+                (self.encode_ref_vec(&x)?, None)
+            }
+            AssertionContent::SourceWithdrawal { .. } => {
+                let x = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0];
+                (self.encode_ref_vec(&x)?, None)
+            }
+            AssertionContent::LawFamilyAtomBound {
+                max_prob_in_admitted_family,
+                ..
+            } => {
+                let p = exact_rat_to_f32(*max_prob_in_admitted_family)?;
+                let x = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, p, 1.0, 0.0, 0.0];
+                (self.encode_ref_vec(&x)?, None)
+            }
+            AssertionContent::WeightActivationAuthorization { .. }
+            | AssertionContent::TransformAttestation { .. }
+            | AssertionContent::ForecastIssuance { .. } => {
+                let x = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+                (self.encode_ref_vec(&x)?, None)
+            }
+        };
+
+        // Orthogonal Provenance, Force, Stratum & Coverage FiLM modulation (`enc.prov.*`):
+        let mut p_vec = [0.0f32; 8];
+        p_vec[0] = match assertion.force() {
+            AssertionForce::Constitutive => 1.0,
+            AssertionForce::Reportive => -1.0,
+        };
+        match assertion.stratum() {
+            ProvenanceStratum::RecordObs => p_vec[1] = 1.0,
+            ProvenanceStratum::CorpusDecl => p_vec[2] = 1.0,
+            ProvenanceStratum::DefEq => p_vec[3] = 1.0,
+            ProvenanceStratum::NormConseq => p_vec[4] = 1.0,
+            ProvenanceStratum::QueryHyp => {}
+        }
+        let n_streams = coverage.streams.len();
+        if n_streams > 0 {
+            let attested = coverage
+                .streams
+                .iter()
+                .filter(|s| s.has_attested_basis)
+                .count();
+            let whole = coverage
+                .streams
+                .iter()
+                .filter(|s| s.licensed_checkpoints.iter().any(|c| c.licenses_whole))
+                .count();
+            p_vec[5] = usize_to_f32(attested) / usize_to_f32(n_streams);
+            p_vec[6] = usize_to_f32(whole) / usize_to_f32(n_streams);
+            p_vec[7] = (1.0 + usize_to_f32(n_streams)).ln();
+        }
+        let gamma = tanh_vec(&linear(
+            &p_vec,
+            self.bundle.tensor("enc.prov.gw")?,
+            self.bundle.tensor("enc.prov.gb")?,
+        )?);
+        let beta = linear(
+            &p_vec,
+            self.bundle.tensor("enc.prov.bw")?,
+            self.bundle.tensor("enc.prov.bb")?,
+        )?;
+        let mut u_t = Vec::with_capacity(spec.d_z);
+        for i in 0..spec.d_z {
+            u_t.push(u_payload[i] * (1.0 + gamma[i]) + beta[i]);
+        }
+        Ok((u_t, quoted_mid))
+    }
+
+    fn encode_book_tokens(&self, tokens: &[[f32; 5]]) -> Result<Vec<f32>, LatentError> {
+        let w1 = self.bundle.tensor("enc.book.w1")?;
+        let b1 = self.bundle.tensor("enc.book.b1")?;
+        let pool_q = self.bundle.tensor("enc.book.pool_q")?;
+        let wo = self.bundle.tensor("enc.book.wo")?;
+        let bo = self.bundle.tensor("enc.book.bo")?;
+        let mut hs = Vec::with_capacity(tokens.len());
+        for tok in tokens {
+            hs.push(gelu(&linear(tok, w1, b1)?));
+        }
+        let pooled = multi_head_attend(pool_q, &hs, &hs, self.bundle.spec().num_heads)?;
+        linear(&pooled, wo, bo)
+    }
+
+    fn encode_s1_tokens(&self, tokens: &[[f32; 4]]) -> Result<Vec<f32>, LatentError> {
+        let w1 = self.bundle.tensor("enc.s1.w1")?;
+        let b1 = self.bundle.tensor("enc.s1.b1")?;
+        let pool_q = self.bundle.tensor("enc.s1.pool_q")?;
+        let wo = self.bundle.tensor("enc.s1.wo")?;
+        let bo = self.bundle.tensor("enc.s1.bo")?;
+        let mut hs = Vec::with_capacity(tokens.len());
+        for tok in tokens {
+            hs.push(gelu(&linear(tok, w1, b1)?));
+        }
+        let pooled = multi_head_attend(pool_q, &hs, &hs, self.bundle.spec().num_heads)?;
+        linear(&pooled, wo, bo)
+    }
+
+    fn encode_cash_set(&self, vals: &[ExactRat]) -> Result<Vec<f32>, LatentError> {
+        let w1 = self.bundle.tensor("enc.cash.w1")?;
+        let b1 = self.bundle.tensor("enc.cash.b1")?;
+        let pool_q = self.bundle.tensor("enc.cash.pool_q")?;
+        let wo = self.bundle.tensor("enc.cash.wo")?;
+        let bo = self.bundle.tensor("enc.cash.bo")?;
+        let mut tokens: Vec<[f32; 3]> = Vec::with_capacity(vals.len().max(1));
+        if vals.is_empty() {
+            tokens.push([0.0; 3]);
+        } else {
+            let mut floats = Vec::with_capacity(vals.len());
+            let mut sum = 0.0f32;
+            for &r in vals {
+                let vf = exact_rat_to_f32(r)?;
+                sum += vf;
+                floats.push(vf);
+            }
+            let mean = sum / usize_to_f32(floats.len());
+            let n_log = (1.0 + usize_to_f32(floats.len())).ln();
+            for vf in floats {
+                tokens.push([vf.asinh(), (vf - mean).asinh(), n_log]);
+            }
+        }
+        let mut hs = Vec::with_capacity(tokens.len());
+        for tok in &tokens {
+            hs.push(gelu(&linear(tok, w1, b1)?));
+        }
+        let pooled = multi_head_attend(pool_q, &hs, &hs, self.bundle.spec().num_heads)?;
+        linear(&pooled, wo, bo)
+    }
+
+    fn encode_exec_vec(&self, x: &[f32; 8]) -> Result<Vec<f32>, LatentError> {
+        let h = gelu(&linear(
+            x,
+            self.bundle.tensor("enc.exec.w1")?,
+            self.bundle.tensor("enc.exec.b1")?,
+        )?);
+        linear(
+            &h,
+            self.bundle.tensor("enc.exec.w2")?,
+            self.bundle.tensor("enc.exec.b2")?,
+        )
+    }
+
+    fn encode_ref_vec(&self, x: &[f32; 10]) -> Result<Vec<f32>, LatentError> {
+        let h = gelu(&linear(
+            x,
+            self.bundle.tensor("enc.ref.w1")?,
+            self.bundle.tensor("enc.ref.b1")?,
+        )?);
+        linear(
+            &h,
+            self.bundle.tensor("enc.ref.w2")?,
+            self.bundle.tensor("enc.ref.b2")?,
+        )
     }
 
     /// Private inner admission helper invoked ONLY after [`Self::admit_source_bound`] verifies
@@ -487,8 +1085,9 @@ impl LatentEngine {
     }
 
     /// **Minute-one semantic initialization (`Latent.lean:466` `initSubjectFromMeaning`):**
-    /// Position and price a newly listed contract inside `F_t` directly from its governing text
-    /// (`S_t`) and cross-universe active geometry (`S_t x F_t`) BEFORE its first trade prints!
+    /// Positions a newly listed contract inside `F_t` directly from its governing text (`S_t`)
+    /// and learned cross-entity attention `xent.*` over all co-active sources & subjects BEFORE
+    /// its first trade prints!
     pub fn init_subject_from_meaning(
         &self,
         state: &mut LatentState,
@@ -507,28 +1106,8 @@ impl LatentEngine {
             });
         };
         let s_new = enc.vec_z.clone();
-
-        // Attend from `s_new` over all active other sources + active subjects in `Z*` so the new
-        // listing inherits cross-venue/cross-asset relations immediately at minute one!
-        let mut keys: Vec<Vec<f32>> = Vec::new();
-        let mut values: Vec<Vec<f32>> = Vec::new();
-        for (id, other_enc) in state.corpus.active_encoded_sources() {
-            if id != governing_source {
-                keys.push(other_enc.vec_z.clone());
-                values.push(other_enc.vec_z.clone());
-            }
-        }
-        for (other_subj, st) in &state.streams.subjects {
-            if other_subj != &subject {
-                keys.push(st.latent.clone());
-                values.push(st.latent.clone());
-            }
-        }
-        let c_rel = if keys.is_empty() {
-            s_new.clone()
-        } else {
-            multi_head_attend(&s_new, &keys, &values, spec.num_heads)?
-        };
+        let ctx = gather_cross_entity_context(state, Some(governing_source), Some(&subject));
+        let (c_rel, _) = cross_entity_attend_with_weights(&self.bundle, &s_new, &ctx)?;
 
         let mut inp = Vec::with_capacity(2 * spec.d_z + spec.d_g);
         inp.extend_from_slice(&s_new);
@@ -551,7 +1130,7 @@ impl LatentEngine {
                 latent: f_init,
                 uncertainty_var: init_var,
                 last_instant: None,
-                last_price_hint: None,
+                last_quoted_mid: None,
                 initialized_from_meaning: true,
                 update_count: 0,
             },
@@ -560,10 +1139,10 @@ impl LatentEngine {
     }
 
     /// **Step `z_t` by one sealed [`PermittedAssertion`] (`Latent.lean:272` `LatentSystem.step`):**
-    /// Consumes strictly custody-free [`PermittedAssertion`] + [`PermittedCoverageSummary`] +
-    /// [`ClockBridge`]s, advancing the subject's continuous-time neural SSM and shared cross-entity
-    /// market factor `g_t` with bridge-exact clock-interval uncertainty propagation (ZERO domain-specific
-    /// `PrimarySourceContext` feature table!).
+    /// Encodes the assertion losslessly through its dedicated orthogonal typed encoder + `enc.prov`
+    /// FiLM (`u_t in R^{d_z}`), attends live across all co-active sources & sibling subjects via
+    /// `xent.*` (`c_rel in R^{d_z}`), and advances the continuous-time neural SSM + shared factor
+    /// `g_t` with bridge-exact clock-interval uncertainty propagation!
     pub fn step_assertion(
         &self,
         state: &mut LatentState,
@@ -616,7 +1195,7 @@ impl LatentEngine {
                         latent: zero_z,
                         uncertainty_var: init_var,
                         last_instant: None,
-                        last_price_hint: None,
+                        last_quoted_mid: None,
                         initialized_from_meaning: false,
                         update_count: 0,
                     },
@@ -624,7 +1203,7 @@ impl LatentEngine {
             }
         }
 
-        let (x_obs, price_hint) = encode_permitted_assertion(assertion, coverage, spec.d_obs)?;
+        let (u_t, quoted_mid) = self.encode_assertion_embedding(assertion, coverage)?;
 
         let prev_subject = state
             .streams
@@ -639,16 +1218,20 @@ impl LatentEngine {
             clock_bridges,
         );
 
-        // Subject continuous-time neural SSM transition (exact parity with `model/architecture.py`).
         let lambda = softplus(self.bundle.tensor("ssm.log_lambda")?);
         let mut f_decayed = Vec::with_capacity(spec.d_z);
         for i in 0..spec.d_z {
             f_decayed.push((-lambda[i] * tau).exp() * prev_subject.latent[i]);
         }
 
-        let mut ssm_inp = Vec::with_capacity(spec.d_z + spec.d_obs + spec.d_g + 2);
+        // Live cross-entity attention `c_rel` over all co-active sources & sibling subjects!
+        let ctx = gather_cross_entity_context(state, None, Some(assertion.subject()));
+        let (c_rel, _) = cross_entity_attend_with_weights(&self.bundle, &f_decayed, &ctx)?;
+
+        let mut ssm_inp = Vec::with_capacity(3 * spec.d_z + spec.d_g + 2);
         ssm_inp.extend_from_slice(&f_decayed);
-        ssm_inp.extend_from_slice(&x_obs);
+        ssm_inp.extend_from_slice(&c_rel);
+        ssm_inp.extend_from_slice(&u_t);
         ssm_inp.extend_from_slice(&state.streams.market_factor);
         ssm_inp.push(tau);
         ssm_inp.push(sigma_dt);
@@ -672,7 +1255,7 @@ impl LatentEngine {
             delta_f.push(next_v - prev_subject.latent[i]);
         }
 
-        // Update shared multi-venue market-factor summary `g_t` (cross-coordinate coupling!).
+        // Update shared multi-venue market-factor summary `g_t`!
         let (tau_g, _) = elapsed_tau_and_sigma(
             state.streams.last_global_instant.as_ref(),
             assertion.permitted_source_instant(),
@@ -684,9 +1267,9 @@ impl LatentEngine {
             self.bundle.tensor("ssm.f_to_g.w")?,
             self.bundle.tensor("ssm.f_to_g.b")?,
         )?);
-        let mut g_gate_inp = Vec::with_capacity(spec.d_g + spec.d_obs);
+        let mut g_gate_inp = Vec::with_capacity(spec.d_g + spec.d_z);
         g_gate_inp.extend_from_slice(&state.streams.market_factor);
-        g_gate_inp.extend_from_slice(&x_obs);
+        g_gate_inp.extend_from_slice(&u_t);
         let g_gate = sigmoid(&linear(
             &g_gate_inp,
             self.bundle.tensor("ssm.g_gate.w")?,
@@ -696,9 +1279,7 @@ impl LatentEngine {
             let g_dec = (-lambda_g[i] * tau_g).exp() * state.streams.market_factor[i];
             state.streams.market_factor[i] = (g_dec + g_upd[i] * g_gate[i]).tanh();
         }
-        // Compute updated epistemic variance strictly from the bundle's OWN learned `dyn.*` head
-        // at horizon `tau + sigma_dt`, blended smoothly by the learned SSM update gate `gate[i]`
-        // (ZERO hardcoded 0.72/0.88/0.02/0.08/0.005/4.0 constants!).
+
         let pred_var =
             self.learned_dynamics_variance(&f_next, &state.streams.market_factor, tau + sigma_dt)?;
         let mut var_next = Vec::with_capacity(spec.d_z);
@@ -717,7 +1298,7 @@ impl LatentEngine {
                 .permitted_source_instant()
                 .cloned()
                 .or(prev_subject.last_instant),
-            last_price_hint: price_hint.or(prev_subject.last_price_hint),
+            last_quoted_mid: quoted_mid.or(prev_subject.last_quoted_mid),
             initialized_from_meaning: prev_subject.initialized_from_meaning,
             update_count: prev_subject.update_count + 1,
         };
@@ -728,10 +1309,37 @@ impl LatentEngine {
 
         state.permitted_step = assertion.exposed_at_permitted_step();
         state.active_coverage = coverage.clone();
+        let fact_digest = match assertion.content() {
+            AssertionContent::SystemOneReply { reply_digest, .. } => *reply_digest,
+            AssertionContent::SourceBindingAdmission { payload_digest, .. }
+            | AssertionContent::Trigger { payload_digest, .. } => *payload_digest,
+            AssertionContent::AccountStatement {
+                statement_digest, ..
+            } => *statement_digest,
+            AssertionContent::Scalar(_)
+            | AssertionContent::CashCompletion { .. }
+            | AssertionContent::Settlement { .. }
+            | AssertionContent::OrderBookLevel { .. }
+            | AssertionContent::TradePrint { .. }
+            | AssertionContent::CoverageUpdate { .. }
+            | AssertionContent::ClockBridgeUpdate { .. }
+            | AssertionContent::StructuredSchema { .. }
+            | AssertionContent::WeightActivationAuthorization { .. }
+            | AssertionContent::TransformAttestation { .. }
+            | AssertionContent::SourceWithdrawal { .. }
+            | AssertionContent::OrderBookSnapshot { .. }
+            | AssertionContent::ReferenceQuote { .. }
+            | AssertionContent::OrderEvent { .. }
+            | AssertionContent::FillPosting { .. }
+            | AssertionContent::ForecastIssuance { .. }
+            | AssertionContent::LawFamilyAtomBound { .. } => {
+                Digest::of(assertion.row_id().as_bytes())
+            }
+        };
         state.workspace.insert_checked(WorkspaceFact {
             fact_id: format!("obs:{}:{}", assertion.row_id(), assertion.projected_index()),
             stratum: assertion.stratum(),
-            payload_digest: Digest::of(assertion.row_id().as_bytes()),
+            payload_digest: fact_digest,
             source_strata: vec![assertion.stratum()],
         })?;
         Ok(())
@@ -754,9 +1362,8 @@ impl LatentEngine {
     }
 
     /// **Unified chronological assimilation (`assimilate_view`, `sierra-centre-a399a10.md` §2):**
-    /// Replays [`TimelineEvent`]s (`SourceAdmission` with LCF-sealed [`BoundSemanticBlocks`],
-    /// `SubjectSourceLink`, `Assertion` with chronological coverage & clock-bridge updates) strictly
-    /// at their own permitted steps — ZERO upfront bulk admission of future sources!
+    /// Replays [`TimelineEvent`]s strictly at their own permitted steps — ZERO upfront bulk
+    /// admission of future sources!
     pub fn assimilate_view(
         &self,
         term: &InformationTerm,
@@ -808,7 +1415,6 @@ impl LatentEngine {
     }
 
     /// **Assimilate an authenticated permitted assertion view (`Latent.lean:271`):**
-    /// Replays all entries in `permitted_view` chronologically with causal coverage & bridge updates.
     pub fn assimilate(
         &self,
         permitted_view: &PermittedAssertionView,
@@ -831,12 +1437,7 @@ impl LatentEngine {
         )
     }
 
-    /// **Compile-time non-disturbing, LCF-sealed polymorphic read (`Latent.lean:273, 283, 510`,
-    /// `sierra-centre-a399a10.md` §3):**
-    /// Takes strictly immutable `&LatentState` AND LCF-sealed `Option<CheckedExactAnswer>` and
-    /// `&CheckedAnswerEnclosure` bound to `(state.permitted_step, state.projection_digest)`,
-    /// computes `raw_learned` BEFORE any exact override (honest Eq. 2 scoring), and returns BOTH
-    /// `raw_learned` and `GovernedAnswer`.
+    /// **Compile-time non-disturbing, LCF-sealed polymorphic read (`Latent.lean:273, 283, 510`):**
     pub fn read(
         &self,
         state: &LatentState,
@@ -887,6 +1488,101 @@ impl LatentEngine {
         Ok(govern_answer(enclosure, exact_override, raw_learned))
     }
 
+    /// Open-vocabulary semantic multi-class scoring (`read.sem.{wq, wk}`):
+    /// encodes each candidate's semantic blocks through `E_src` (`encode_source_blocks`) and
+    /// computes scaled bilinear compatibility `<W_q [z_eff, g_t], W_k e(label_k)> / sqrt(d_z)` ->
+    /// exact normalized `ExactRat` distribution summing strictly to `ExactRat::ONE`!
+    pub fn score_semantic_distribution(
+        &self,
+        state: &LatentState,
+        subject: &SubjectId,
+        candidates: &[SemanticLabelCandidate],
+    ) -> Result<Vec<(String, ExactRat)>, LatentError> {
+        if candidates.is_empty() {
+            return Err(LatentError::QueryError {
+                detail: "SemanticDistribution requires at least one candidate".to_owned(),
+            });
+        }
+        if candidates.len() == 1 {
+            return Ok(vec![(candidates[0].label.clone(), ExactRat::ONE)]);
+        }
+        let spec = self.bundle.spec();
+        let z_eff = contextualize_subject_latent(&self.bundle, state, subject)?;
+        let mut zg = Vec::with_capacity(spec.d_z + spec.d_g);
+        zg.extend_from_slice(&z_eff);
+        zg.extend_from_slice(&state.streams.market_factor);
+        let q = linear(
+            &zg,
+            self.bundle.tensor("read.sem.wq.w")?,
+            self.bundle.tensor("read.sem.wq.b")?,
+        )?;
+        let wk_w = self.bundle.tensor("read.sem.wk.w")?;
+        let wk_b = self.bundle.tensor("read.sem.wk.b")?;
+        let scale = 1.0f32 / usize_to_f32(spec.d_z).sqrt();
+
+        let mut logits = Vec::with_capacity(candidates.len());
+        for cand in candidates {
+            if cand.label.is_empty() {
+                return Err(LatentError::QueryError {
+                    detail: "SemanticDistribution candidate label cannot be empty".to_owned(),
+                });
+            }
+            let lbl_z = self.encode_source_blocks(&cand.semantic_blocks)?;
+            let k = linear(&lbl_z, wk_w, wk_b)?;
+            let mut dot = 0.0f32;
+            for j in 0..spec.d_z {
+                dot += q[j] * k[j];
+            }
+            logits.push(dot * scale);
+        }
+        let probs = softmax(&logits)?;
+        let mut out_entries = Vec::with_capacity(candidates.len());
+        let mut acc = ExactRat::ZERO;
+        for (idx, (cand, &pf)) in candidates.iter().zip(probs.iter()).enumerate() {
+            if idx + 1 == candidates.len() {
+                let rem = ExactRat::ONE.checked_sub(acc)?;
+                out_entries.push((cand.label.clone(), rem));
+            } else {
+                let pr = f32_to_exact_rat(pf, 1_000_000)?.floor_on_grid(1_000_000)?;
+                let capped = if acc.checked_add(pr)? > ExactRat::ONE {
+                    ExactRat::ONE.checked_sub(acc)?
+                } else {
+                    pr
+                };
+                acc = acc.checked_add(capped)?;
+                out_entries.push((cand.label.clone(), capped));
+            }
+        }
+        Ok(out_entries)
+    }
+
+    /// Learned positive time-to-event / capital-occupancy horizon in seconds (`read.time` head):
+    /// `delta_secs = expm1(softplus(read.time([z_eff, g_t]))) >= 0`.
+    pub fn subject_time_horizon_secs(
+        &self,
+        state: &LatentState,
+        subject: &SubjectId,
+    ) -> Result<f32, LatentError> {
+        let spec = self.bundle.spec();
+        let z_eff = contextualize_subject_latent(&self.bundle, state, subject)?;
+        let mut zg = Vec::with_capacity(spec.d_z + spec.d_g);
+        zg.extend_from_slice(&z_eff);
+        zg.extend_from_slice(&state.streams.market_factor);
+        let out = linear(
+            &zg,
+            self.bundle.tensor("read.time.w")?,
+            self.bundle.tensor("read.time.b")?,
+        )?;
+        let log1p_secs = softplus_scalar(out[0]);
+        let secs = log1p_secs.exp_m1();
+        if !secs.is_finite() || secs < 0.0 {
+            return Err(LatentError::NonFiniteValue {
+                detail: format!("non-finite or negative predicted time horizon: {secs}"),
+            });
+        }
+        Ok(secs)
+    }
+
     fn read_raw_learned(
         &self,
         state: &LatentState,
@@ -894,16 +1590,16 @@ impl LatentEngine {
     ) -> Result<LatentAnswer, LatentError> {
         match query {
             LatentQuery::ScalarLeaf {
+                question_id,
                 subject,
                 answer_type,
-                ..
             } => {
-                let p_yes = self.subject_probability_f32(state, subject)?;
                 let ans = match answer_type {
-                    AnswerType::Boolean => AnswerValue::Boolean(p_yes >= 0.5),
+                    AnswerType::Boolean => {
+                        let p_yes = self.subject_probability_f32(state, subject)?;
+                        AnswerValue::Boolean(p_yes >= 0.5)
+                    }
                     AnswerType::GradedRational { unit } => {
-                        // General unbounded continuous scalar readout directly from `read.cash`
-                        // in the query's declared unit (ZERO surface-string matching on unit!).
                         let (lo, hi) = self.subject_cash_interval(state, subject)?;
                         let value = lo.checked_add(hi)?.checked_div(ExactRat::from_u64(2))?;
                         AnswerValue::GradedRational {
@@ -912,40 +1608,50 @@ impl LatentEngine {
                         }
                     }
                     AnswerType::Instant => {
-                        let (domain, base_ns) = match state.streams.subjects.get(subject) {
-                            Some(st) => match &st.last_instant {
-                                Some(inst) => (inst.domain.clone(), inst.value_ns),
-                                None => (
-                                    dataset::clock::ClockDomain::HostWallUtc {
-                                        host: "latent".to_owned(),
-                                    },
-                                    0,
+                        let Some(base_inst) = state
+                            .streams
+                            .subjects
+                            .get(subject)
+                            .and_then(|st| st.last_instant.as_ref())
+                        else {
+                            return Err(LatentError::QueryError {
+                                detail: format!(
+                                    "AnswerType::Instant requires an authenticated clock instant for subject `{}` (never fabricating epoch 0 on host `latent`)",
+                                    subject.key
                                 ),
-                            },
-                            None => (
-                                dataset::clock::ClockDomain::HostWallUtc {
-                                    host: "latent".to_owned(),
-                                },
-                                0,
-                            ),
+                            });
                         };
+                        let horizon_secs = self.subject_time_horizon_secs(state, subject)?;
+                        let horizon_rat = f32_to_exact_rat(horizon_secs, 1_000_000)?;
+                        let scaled = horizon_rat.checked_mul(ExactRat::from_u64(1_000_000_000))?;
+                        let target_ns =
+                            base_inst
+                                .value_ns
+                                .checked_add(scaled.num())
+                                .ok_or_else(|| LatentError::NonFiniteValue {
+                                    detail: "predicted Instant value_ns overflow".to_owned(),
+                                })?;
                         AnswerValue::Instant(Instant {
-                            domain,
-                            value_ns: base_ns,
-                            precision: dataset::clock::TimePrecision::Seconds,
+                            domain: base_inst.domain.clone(),
+                            value_ns: target_ns,
+                            precision: base_inst.precision,
                         })
                     }
                     AnswerType::Symbol { vocabulary } => {
                         return Err(LatentError::QueryError {
                             detail: format!(
-                                "AnswerType::Symbol vocabulary `{vocabulary}` carries no finite candidate token list; use AnswerType::Distribution {{ labels }} instead of hardcoded yes/no fallback"
+                                "AnswerType::Symbol vocabulary `{vocabulary}` carries no semantic candidate embeddings; use LatentQuery::SemanticDistribution"
                             ),
                         });
                     }
                     AnswerType::CashCompletionVector { claim_count } => {
-                        let (lo, hi) = self.subject_cash_interval(state, subject)?;
-                        let mid = lo.checked_add(hi)?.checked_div(ExactRat::from_u64(2))?;
-                        AnswerValue::CashCompletionVector(vec![mid; *claim_count])
+                        let vec = self.reasoner().component_cash_vector(
+                            state,
+                            question_id,
+                            subject,
+                            *claim_count,
+                        )?;
+                        AnswerValue::CashCompletionVector(vec)
                     }
                     AnswerType::Distribution { labels } => {
                         if labels.is_empty() {
@@ -953,97 +1659,39 @@ impl LatentEngine {
                                 detail: "Distribution query requires non-empty labels".to_owned(),
                             });
                         }
-                        let entries = if labels.len() == 1 {
-                            vec![(labels[0].clone(), ExactRat::ONE)]
+                        if labels.len() == 1 {
+                            AnswerValue::Distribution(vec![(labels[0].clone(), ExactRat::ONE)])
                         } else if labels.len() == 2 {
+                            let p_yes = self.subject_probability_f32(state, subject)?;
                             let p_rat = f32_to_exact_rat(p_yes, 1_000_000)?;
-                            vec![
+                            AnswerValue::Distribution(vec![
                                 (labels[0].clone(), p_rat),
                                 (labels[1].clone(), ExactRat::ONE.checked_sub(p_rat)?),
-                            ]
+                            ])
                         } else {
-                            // Genuine latent-state-dependent multi-class softmax over ALL `n >= 3`
-                            // labels (ZERO constant `1/n` stub!): scores each label via learned
-                            // `read.prob`/`read.cash` projections over cyclic shifts of `(z_subj, g_t)`.
-                            let spec = self.bundle.spec();
-                            let z_subj = match state.streams.subjects.get(subject) {
-                                Some(st) => st.latent.clone(),
-                                None => vec![0.0f32; spec.d_z],
-                            };
-                            let w_prob = self.bundle.tensor("read.prob.w")?;
-                            let b_prob = self.bundle.tensor("read.prob.b")?;
-                            let mut logits = Vec::with_capacity(labels.len());
-                            for (k, lbl) in labels.iter().enumerate() {
-                                let dig = Digest::of(lbl.as_bytes());
-                                let shift = (usize::from(dig.0[0]) + k) % spec.d_z;
-                                let mut zg = Vec::with_capacity(spec.d_z + spec.d_g);
-                                for j in 0..spec.d_z {
-                                    let sign = if ((dig.0[(j / 8) % 32] >> (j % 8)) & 1) == 0 {
-                                        1.0f32
-                                    } else {
-                                        -1.0f32
-                                    };
-                                    zg.push(z_subj[(j + shift) % spec.d_z] * sign);
-                                }
-                                zg.extend_from_slice(&state.streams.market_factor);
-                                let out = linear(&zg, w_prob, b_prob)?;
-                                logits.push(out[0]);
-                            }
-                            let probs = softmax(&logits)?;
-                            let mut out_entries = Vec::with_capacity(labels.len());
-                            let mut acc = ExactRat::ZERO;
-                            for (idx, (lbl, &pf)) in labels.iter().zip(probs.iter()).enumerate() {
-                                if idx + 1 == labels.len() {
-                                    let rem = ExactRat::ONE.checked_sub(acc)?;
-                                    out_entries.push((lbl.clone(), rem));
-                                } else {
-                                    let pr = f32_to_exact_rat(pf, 1_000_000)?
-                                        .floor_on_grid(1_000_000)?;
-                                    let capped = if acc.checked_add(pr)? > ExactRat::ONE {
-                                        ExactRat::ONE.checked_sub(acc)?
-                                    } else {
-                                        pr
-                                    };
-                                    acc = acc.checked_add(capped)?;
-                                    out_entries.push((lbl.clone(), capped));
-                                }
-                            }
-                            out_entries
-                        };
-                        AnswerValue::Distribution(entries)
+                            return Err(LatentError::QueryError {
+                                detail: format!(
+                                    "multi-class Distribution with {} unembedded label strings requires LatentQuery::SemanticDistribution (zero SHA-256 hash projection!)",
+                                    labels.len()
+                                ),
+                            });
+                        }
                     }
                 };
                 Ok(LatentAnswer::Scalar(ans))
             }
-            LatentQuery::CashCompletion { subjects, .. } => {
-                if subjects.is_empty() {
-                    return Err(LatentError::QueryError {
-                        detail: "CashCompletion query requires at least one subject".to_owned(),
-                    });
-                }
-                let claim_ids: Vec<String> = subjects.iter().map(|s| s.key.clone()).collect();
-                let mut low_vec = Vec::with_capacity(subjects.len());
-                let mut high_vec = Vec::with_capacity(subjects.len());
-                for subj in subjects {
-                    let (lo, hi) = self.subject_cash_interval(state, subj)?;
-                    low_vec.push(lo);
-                    high_vec.push(hi);
-                }
-                let corr = CashCompletionCorrespondence::new(
-                    claim_ids,
-                    vec![
-                        CashCompletionWorld {
-                            world_id: "latent_low_completion".to_owned(),
-                            payout_vector: low_vec,
-                            citing_passages: Vec::new(),
-                        },
-                        CashCompletionWorld {
-                            world_id: "latent_high_completion".to_owned(),
-                            payout_vector: high_vec,
-                            citing_passages: Vec::new(),
-                        },
-                    ],
-                )?;
+            LatentQuery::SemanticDistribution {
+                subject,
+                candidates,
+                ..
+            } => {
+                let entries = self.score_semantic_distribution(state, subject, candidates)?;
+                Ok(LatentAnswer::Scalar(AnswerValue::Distribution(entries)))
+            }
+            LatentQuery::CashCompletion { scope_id, subjects } => {
+                let corr = self
+                    .reasoner()
+                    .joint_cash_correspondence(state, scope_id, subjects)?;
                 Ok(LatentAnswer::CashCorrespondence(corr))
             }
             LatentQuery::CredalDistribution {
@@ -1055,7 +1703,6 @@ impl LatentEngine {
                 let p_f = self.subject_probability_f32(state, subject)?;
                 let point_p = f32_to_exact_rat(p_f, 1_000_000)?;
                 let mean_var = self.subject_mean_uncertainty(state, subject);
-                // Smooth monotone epistemic half-width in [0, 1/2) with zero arbitrary clamp cutoffs!
                 let std_v = mean_var.max(0.0).sqrt();
                 let epistemic_half = f32_to_exact_rat(0.5 * (std_v / (1.0 + std_v)), 1_000_000)?;
 
@@ -1075,8 +1722,9 @@ impl LatentEngine {
                     Some(cert) => {
                         if !cert.is_observation_verified() {
                             return Err(LatentError::QueryError {
-                                detail: "LikelihoodKlBallCertificate lacks observation-level verification"
-                                    .to_owned(),
+                                detail:
+                                    "LikelihoodKlBallCertificate lacks observation-level verification"
+                                        .to_owned(),
                             });
                         }
                         if cert.scope_id() != scope_id.as_str() {
@@ -1087,10 +1735,6 @@ impl LatentEngine {
                                 ),
                             });
                         }
-                        // Sierra a399a10 §3: anchor the single-law empirical KL enclosure strictly
-                        // at `cert.empirical_yes_rate()` (NEVER silently re-center an empirical KL
-                        // ball around an arbitrary neural network output without transport!) and
-                        // enclose the union of the certified empirical KL ball and epistemic interval.
                         let enc = certify_binary_kl_enclosure(
                             cert.empirical_yes_rate(),
                             cert.kl_radius_upper_rho(),
@@ -1139,8 +1783,11 @@ impl LatentEngine {
                 ..
             } => {
                 let policy_f = decode_millis_vec(policy_features_millis, self.bundle.spec().d_act);
-                let (cv, vel) =
-                    self.continuation_value_for_subject(state, Some(subject), &policy_f)?;
+                let (cv, vel) = self.continuation_value_for_subjects(
+                    state,
+                    std::slice::from_ref(subject),
+                    &policy_f,
+                )?;
                 Ok(LatentAnswer::Continuation {
                     continuation_value: cv,
                     capital_velocity: vel,
@@ -1157,35 +1804,49 @@ impl LatentEngine {
                     });
                 }
                 let mut implied = Vec::with_capacity(subjects.len());
-                let mut latents = Vec::with_capacity(subjects.len());
+                let mut z_effs = Vec::with_capacity(subjects.len());
                 let mut mispricing_sum = 0.0f32;
                 for subj in subjects {
                     let p = self.subject_probability_f32(state, subj)?;
                     implied.push(f32_to_exact_rat(p, 1_000_000)?);
+                    z_effs.push(contextualize_subject_latent(&self.bundle, state, subj)?);
                     if let Some(st) = state.streams.subjects.get(subj) {
-                        latents.push(st.latent.as_slice());
-                        if let Some(mkt_px) = st.last_price_hint {
-                            mispricing_sum += (p - mkt_px).abs();
+                        if let Some(mkt_px) = st.last_quoted_mid {
+                            if mkt_px > 0.0 && mkt_px < 1.0 {
+                                mispricing_sum += (p - mkt_px).abs();
+                            }
                         }
                     }
                 }
-                let mut sim_sum = 0.0f32;
-                let mut pair_count = 0usize;
-                for i in 0..latents.len() {
-                    for j in (i + 1)..latents.len() {
-                        sim_sum += cosine_similarity(latents[i], latents[j])?.abs();
-                        pair_count += 1;
+                // Compute learned cross-entity attention coupling directly from `xent.{wq, wk}`!
+                let mut attn_peak_sum = 0.0f32;
+                if z_effs.len() > 1 {
+                    for i in 0..z_effs.len() {
+                        let others: Vec<Vec<f32>> = z_effs
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(j, v)| if j != i { Some(v.clone()) } else { None })
+                            .collect();
+                        let (_, weights) =
+                            cross_entity_attend_with_weights(&self.bundle, &z_effs[i], &others)?;
+                        let mut max_w = 0.0f32;
+                        for &w in &weights {
+                            if w > max_w {
+                                max_w = w;
+                            }
+                        }
+                        attn_peak_sum += max_w;
                     }
                 }
-                let coupling = if pair_count > 0 {
-                    sim_sum / usize_to_f32(pair_count)
+                let coupling = if z_effs.len() > 1 {
+                    (attn_peak_sum / usize_to_f32(z_effs.len())).clamp(0.0, 1.0)
                 } else {
                     1.0f32
                 };
                 Ok(LatentAnswer::JointScopeAssessment {
                     scope_id: scope_id.clone(),
                     implied_fair_values: implied,
-                    pairwise_coupling_mean: f32_to_exact_rat(coupling.clamp(0.0, 1.0), 1_000_000)?,
+                    pairwise_coupling_mean: f32_to_exact_rat(coupling, 1_000_000)?,
                     estimated_surplus: f32_to_exact_rat(mispricing_sum, 1_000_000)?,
                 })
             }
@@ -1199,7 +1860,8 @@ impl LatentEngine {
     }
 
     /// **Action- & exogenous-conditioned successor dynamics (`Latent.lean:274` `predict`):**
-    /// `hat{z}_{t+delta} ~ P_phi(z_t, a_t, u_t, delta)` over any horizon `delta >= 0`.
+    /// Evaluates over live contextualized `z_eff(subject, t)` so external cross-venue ticks
+    /// immediately inform successor trajectory predictions!
     pub fn predict(
         &self,
         state: &LatentState,
@@ -1235,12 +1897,9 @@ impl LatentEngine {
             });
         }
 
-        let z_subj = match state.streams.subjects.get(subject) {
-            Some(st) => st.latent.clone(),
-            None => vec![0.0f32; spec.d_z],
-        };
+        let z_eff = contextualize_subject_latent(&self.bundle, state, subject)?;
         let mut inp = Vec::with_capacity(spec.d_z + spec.d_g + spec.d_act + spec.d_exog + 1);
-        inp.extend_from_slice(&z_subj);
+        inp.extend_from_slice(&z_eff);
         inp.extend_from_slice(&state.streams.market_factor);
         inp.extend_from_slice(policy_features);
         inp.extend_from_slice(exog_features);
@@ -1265,7 +1924,7 @@ impl LatentEngine {
         let mut mean_latent = Vec::with_capacity(spec.d_z);
         let mut variance = Vec::with_capacity(spec.d_z);
         for i in 0..spec.d_z {
-            mean_latent.push((z_subj[i] + delta_mu[i]).tanh());
+            mean_latent.push((z_eff[i] + delta_mu[i]).tanh());
             variance.push(softplus_scalar(raw_logvar[i]));
         }
 
@@ -1277,12 +1936,12 @@ impl LatentEngine {
             self.bundle.tensor("read.prob.w")?,
             self.bundle.tensor("read.prob.b")?,
         )?;
-        let last_px = state
+        let last_mid = state
             .streams
             .subjects
             .get(subject)
-            .and_then(|st| st.last_price_hint);
-        let prob_logit = fuse_prob_logit(prob_out[0], prob_out[1], last_px);
+            .and_then(|st| st.last_quoted_mid);
+        let prob_logit = fuse_prob_logit(prob_out[0], prob_out[1], last_mid);
         let predicted_p_yes = f32_to_exact_rat(sigmoid_scalar(prob_logit), 1_000_000)?;
 
         Ok(PredictedLatentDist {
@@ -1294,13 +1953,10 @@ impl LatentEngine {
         })
     }
 
-    /// **3-Direction Universe Discovery (`Latent.lean:197, 276` `discover`):**
-    /// Searches over `S_t x F_t` with ZERO hardcoded pair/candidate caps or venue taxonomies:
-    /// 1. `NewListing`: links a newly listed contract to every semantically related governing source
-    ///    and contract across all venues/asset classes at minute one;
-    /// 2. `SourceArrival`: propagates an arriving governing source/ruling to every exposure it touches;
-    /// 3. `JointUniverse`: discovers arbitrary-arity coupled claim scopes where latent valuations
-    ///    diverge from observed prices.
+    /// **3-Direction Learned-Attention Universe Discovery (`Latent.lean:197, 276` `discover`):**
+    /// Uses the bundle's OWN learned cross-entity attention weights `alpha_xent` (`xent.{wq, wk}`)
+    /// across ALL active sources & subjects — ZERO hardcoded pair caps, ZERO cosine heuristics,
+    /// ZERO venue taxonomies!
     pub fn discover(
         &self,
         state: &LatentState,
@@ -1315,68 +1971,73 @@ impl LatentEngine {
             } => {
                 let source_anchor = state.corpus.encoded.get(governing_source).map(|e| &e.vec_z);
                 let stream_anchor = state.streams.subjects.get(listing).map(|st| &st.latent);
-                if source_anchor.is_none() && stream_anchor.is_none() {
-                    return Err(LatentError::QueryError {
-                        detail: format!(
-                            "NewListing `{}` has neither admitted source nor initialized latent",
-                            listing.key
-                        ),
-                    });
-                }
+                let anchor = match (stream_anchor, source_anchor) {
+                    (Some(f), _) => f,
+                    (None, Some(s)) => s,
+                    (None, None) => {
+                        return Err(LatentError::QueryError {
+                            detail: format!(
+                                "NewListing `{}` has neither admitted source nor initialized latent",
+                                listing.key
+                            ),
+                        });
+                    }
+                };
                 let mut related_subjects_set: BTreeSet<SubjectId> = BTreeSet::new();
                 related_subjects_set.insert(listing.clone());
-                let mut related_sources = vec![governing_source.clone()];
-                let mut matched_source_ids: BTreeSet<WriterScopedSourceId> = BTreeSet::new();
-                matched_source_ids.insert(governing_source.clone());
-                let mut score_sum = 0.0f32;
-                let mut score_n = 0usize;
+                let mut related_sources: BTreeSet<WriterScopedSourceId> = BTreeSet::new();
+                related_sources.insert(governing_source.clone());
 
-                // 1. Source-space semantic similarity (`S_t <-> S_t`) + linked exposures (zero arbitrary threshold!).
-                if let Some(s_anchor) = source_anchor {
-                    for (other_src, enc) in state.corpus.active_encoded_sources() {
-                        if other_src == governing_source {
-                            continue;
-                        }
-                        let sim = cosine_similarity(s_anchor, &enc.vec_z)?.abs();
-                        if sim > 0.0 {
-                            related_sources.push(other_src.clone());
-                            matched_source_ids.insert(other_src.clone());
-                            score_sum += sim;
-                            score_n += 1;
-                        }
-                    }
-                    for (subj, src_set) in &state.corpus.subject_sources {
-                        if src_set.iter().any(|sid| matched_source_ids.contains(sid)) {
-                            related_subjects_set.insert(subj.clone());
-                        }
+                let mut cand_vecs: Vec<Vec<f32>> = Vec::new();
+                let mut cand_sources: Vec<Option<WriterScopedSourceId>> = Vec::new();
+                let mut cand_subjects: Vec<Option<SubjectId>> = Vec::new();
+                for (other_src, enc) in state.corpus.active_encoded_sources() {
+                    if other_src != governing_source {
+                        cand_vecs.push(enc.vec_z.clone());
+                        cand_sources.push(Some(other_src.clone()));
+                        cand_subjects.push(None);
                     }
                 }
-                // 2. Stream-space behavioral similarity (`F_t <-> F_t`, zero arbitrary threshold!).
-                if let Some(f_anchor) = stream_anchor {
-                    for (other_subj, st) in &state.streams.subjects {
-                        if other_subj == listing {
-                            continue;
-                        }
-                        let sim = cosine_similarity(f_anchor, &st.latent)?.abs();
-                        if sim > 0.0 {
-                            related_subjects_set.insert(other_subj.clone());
-                            score_sum += sim;
-                            score_n += 1;
-                        }
+                for (other_subj, st) in &state.streams.subjects {
+                    if other_subj != listing {
+                        cand_vecs.push(st.latent.clone());
+                        cand_sources.push(None);
+                        cand_subjects.push(Some(other_subj.clone()));
                     }
                 }
-                let mean_sim = if score_n > 0 {
-                    (score_sum / usize_to_f32(score_n)).clamp(0.0, 1.0)
+                let max_attn = if cand_vecs.is_empty() {
+                    0.0f32
                 } else {
-                    0.0
+                    let (_, weights) =
+                        cross_entity_attend_with_weights(&self.bundle, anchor, &cand_vecs)?;
+                    let mut peak = 0.0f32;
+                    for (idx, &w) in weights.iter().enumerate() {
+                        if w > peak {
+                            peak = w;
+                        }
+                        if w > 0.0 {
+                            if let Some(ref sid) = cand_sources[idx] {
+                                related_sources.insert(sid.clone());
+                            }
+                            if let Some(ref subj) = cand_subjects[idx] {
+                                related_subjects_set.insert(subj.clone());
+                            }
+                        }
+                    }
+                    peak.clamp(0.0, 1.0)
                 };
+                for (subj, src_set) in &state.corpus.subject_sources {
+                    if src_set.iter().any(|sid| related_sources.contains(sid)) {
+                        related_subjects_set.insert(subj.clone());
+                    }
+                }
                 let p_new = self.subject_probability_f32(state, listing)?;
-                let est_opp = (p_new - 0.5).abs() + mean_sim;
+                let est_opp = (p_new - 0.5).abs() + max_attn;
                 scopes.push(DiscoveredScope {
                     scope_id: format!("new_listing:{}", listing.key),
                     subjects: related_subjects_set.into_iter().collect(),
-                    governing_sources: related_sources,
-                    coupling_score: f32_to_exact_rat(mean_sim, 1_000_000)?,
+                    governing_sources: related_sources.into_iter().collect(),
+                    coupling_score: f32_to_exact_rat(max_attn, 1_000_000)?,
                     estimated_opportunity: f32_to_exact_rat(est_opp, 1_000_000)?,
                     trigger_kind: "new_listing".to_owned(),
                 });
@@ -1393,28 +2054,46 @@ impl LatentEngine {
                 let mut touched: BTreeSet<SubjectId> = BTreeSet::new();
                 let mut related_sources: BTreeSet<WriterScopedSourceId> = BTreeSet::new();
                 related_sources.insert(version.clone());
-                let mut sim_sum = 0.0f32;
-                let mut sim_n = 0usize;
 
-                // Source-space propagation (`S_t <-> S_t`, unsigned coupling magnitude, zero arbitrary cutoff!).
+                let mut cand_vecs: Vec<Vec<f32>> = Vec::new();
+                let mut cand_sources: Vec<Option<WriterScopedSourceId>> = Vec::new();
+                let mut cand_subjects: Vec<Option<SubjectId>> = Vec::new();
                 for (other_src, other_enc) in state.corpus.active_encoded_sources() {
-                    let sim = cosine_similarity(&enc.vec_z, &other_enc.vec_z)?.abs();
-                    if other_src == version || sim > 0.0 {
-                        related_sources.insert(other_src.clone());
-                        sim_sum += sim;
-                        sim_n += 1;
-                    }
+                    cand_vecs.push(other_enc.vec_z.clone());
+                    cand_sources.push(Some(other_src.clone()));
+                    cand_subjects.push(None);
                 }
+                for (subj, st) in &state.streams.subjects {
+                    cand_vecs.push(st.latent.clone());
+                    cand_sources.push(None);
+                    cand_subjects.push(Some(subj.clone()));
+                }
+                let peak_attn = if cand_vecs.is_empty() {
+                    0.0f32
+                } else {
+                    let (_, weights) =
+                        cross_entity_attend_with_weights(&self.bundle, &enc.vec_z, &cand_vecs)?;
+                    let mut peak = 0.0f32;
+                    for (idx, &w) in weights.iter().enumerate() {
+                        if w > peak {
+                            peak = w;
+                        }
+                        if w > 0.0 {
+                            if let Some(ref sid) = cand_sources[idx] {
+                                related_sources.insert(sid.clone());
+                            }
+                            if let Some(ref subj) = cand_subjects[idx] {
+                                touched.insert(subj.clone());
+                            }
+                        }
+                    }
+                    peak.clamp(0.0, 1.0)
+                };
                 for (subj, src_set) in &state.corpus.subject_sources {
                     if src_set.iter().any(|sid| related_sources.contains(sid)) {
                         touched.insert(subj.clone());
                     }
                 }
-                let mean_sim = if sim_n > 0 {
-                    (sim_sum / usize_to_f32(sim_n)).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
                 scopes.push(DiscoveredScope {
                     scope_id: format!(
                         "source_arrival:{}:{}",
@@ -1422,8 +2101,8 @@ impl LatentEngine {
                     ),
                     subjects: touched.into_iter().collect(),
                     governing_sources: related_sources.into_iter().collect(),
-                    coupling_score: f32_to_exact_rat(mean_sim, 1_000_000)?,
-                    estimated_opportunity: f32_to_exact_rat(mean_sim, 1_000_000)?,
+                    coupling_score: f32_to_exact_rat(peak_attn, 1_000_000)?,
+                    estimated_opportunity: f32_to_exact_rat(peak_attn, 1_000_000)?,
                     trigger_kind: "source_arrival".to_owned(),
                 });
             }
@@ -1434,25 +2113,41 @@ impl LatentEngine {
                     focus.clone()
                 };
                 if !candidates.is_empty() {
-                    let mut sim_sum = 0.0f32;
-                    let mut pairs = 0usize;
                     let mut total_div = 0.0f32;
-                    for (idx, s_i) in candidates.iter().enumerate() {
+                    let mut z_effs = Vec::with_capacity(candidates.len());
+                    for s_i in &candidates {
                         let p_i = self.subject_probability_f32(state, s_i)?;
+                        z_effs.push(contextualize_subject_latent(&self.bundle, state, s_i)?);
                         if let Some(st_i) = state.streams.subjects.get(s_i) {
-                            if let Some(px) = st_i.last_price_hint {
-                                total_div += (p_i - px).abs();
-                            }
-                            for s_j in candidates.iter().skip(idx + 1) {
-                                if let Some(st_j) = state.streams.subjects.get(s_j) {
-                                    sim_sum += cosine_similarity(&st_i.latent, &st_j.latent)?.abs();
-                                    pairs += 1;
+                            if let Some(px) = st_i.last_quoted_mid {
+                                if px > 0.0 && px < 1.0 {
+                                    total_div += (p_i - px).abs();
                                 }
                             }
                         }
                     }
-                    let mean_sim = if pairs > 0 {
-                        (sim_sum / usize_to_f32(pairs)).clamp(0.0, 1.0)
+                    let coupling = if z_effs.len() > 1 {
+                        let mut peak_sum = 0.0f32;
+                        for i in 0..z_effs.len() {
+                            let others: Vec<Vec<f32>> = z_effs
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(j, v)| if j != i { Some(v.clone()) } else { None })
+                                .collect();
+                            let (_, weights) = cross_entity_attend_with_weights(
+                                &self.bundle,
+                                &z_effs[i],
+                                &others,
+                            )?;
+                            let mut max_w = 0.0f32;
+                            for &w in &weights {
+                                if w > max_w {
+                                    max_w = w;
+                                }
+                            }
+                            peak_sum += max_w;
+                        }
+                        (peak_sum / usize_to_f32(z_effs.len())).clamp(0.0, 1.0)
                     } else {
                         1.0
                     };
@@ -1468,7 +2163,7 @@ impl LatentEngine {
                         scope_id: format!("joint_universe:n{}", candidates.len()),
                         subjects: candidates,
                         governing_sources: all_srcs.into_iter().collect(),
-                        coupling_score: f32_to_exact_rat(mean_sim, 1_000_000)?,
+                        coupling_score: f32_to_exact_rat(coupling, 1_000_000)?,
                         estimated_opportunity: f32_to_exact_rat(total_div, 1_000_000)?,
                         trigger_kind: "joint_universe".to_owned(),
                     });
@@ -1485,13 +2180,13 @@ impl LatentEngine {
         state: &LatentState,
         policy_features: &[f32],
     ) -> Result<(ExactRat, ExactRat), LatentError> {
-        self.continuation_value_for_subject(state, None, policy_features)
+        self.continuation_value_for_subjects(state, &[], policy_features)
     }
 
-    fn continuation_value_for_subject(
+    fn continuation_value_for_subjects(
         &self,
         state: &LatentState,
-        subject: Option<&SubjectId>,
+        subjects: &[SubjectId],
         policy_features: &[f32],
     ) -> Result<(ExactRat, ExactRat), LatentError> {
         let spec = self.bundle.spec();
@@ -1505,15 +2200,9 @@ impl LatentEngine {
             });
         }
         check_finite(policy_features, "policy_features")?;
-        let z_vec = match subject {
-            Some(s) => match state.streams.subjects.get(s) {
-                Some(st) => st.latent.clone(),
-                None => vec![0.0f32; spec.d_z],
-            },
-            None => self.aggregate_subject_latent(state),
-        };
+        let z_scope = pool_subject_set_latent(&self.bundle, state, subjects)?;
         let mut inp = Vec::with_capacity(spec.d_z + spec.d_g + spec.d_act);
-        inp.extend_from_slice(&z_vec);
+        inp.extend_from_slice(&z_scope);
         inp.extend_from_slice(&state.streams.market_factor);
         inp.extend_from_slice(policy_features);
         let out = linear(
@@ -1522,13 +2211,14 @@ impl LatentEngine {
             self.bundle.tensor("val.cont.b")?,
         )?;
         let cv = f32_to_exact_rat(out[0], 1_000_000)?;
-        let velocity = f32_to_exact_rat(crate::math::softplus_scalar(out[1]), 1_000_000)?;
+        let velocity = f32_to_exact_rat(softplus_scalar(out[1]), 1_000_000)?;
         Ok((cv, velocity))
     }
 
-    /// **Unified Meta-Agency Valuation (`Latent.lean:183, 278` `moveValue`):**
-    /// Every admissible `DeskMove` (venue execution, source acquisition, reasoning step, exact
-    /// verification, model training/scaling) competes under ONE continuation-value objective!
+    /// **Unified Attention-Pooled Multi-Subject Meta-Agency Valuation (`Latent.lean:183, 278` `moveValue`):**
+    /// Pools EVERY touched subject in `desk_move` via permutation-invariant `xent` attention into
+    /// `val.cont` (NEVER dropping subjects `1..m`!), so multi-leg trades, shared-source
+    /// acquisitions, joint CEGIS steps, and model scaling genuinely value the full touched scope!
     pub fn move_value(
         &self,
         state: &LatentState,
@@ -1579,7 +2269,6 @@ impl LatentEngine {
             }
         };
         act[5] = usize_to_f32(touched_subjects.len()).ln_1p();
-        // Incorporate mean epistemic uncertainty across the subjects actually touched by this move!
         if !touched_subjects.is_empty() && spec.d_act > 8 {
             let mut var_sum = 0.0f32;
             for s in touched_subjects {
@@ -1589,8 +2278,7 @@ impl LatentEngine {
         }
         let cost_f = exact_rat_to_f32(direct_cost)?;
         act[7] = cost_f.signum() * (1.0 + cost_f.abs()).ln();
-        let (gross_cv, _) =
-            self.continuation_value_for_subject(state, touched_subjects.first(), &act)?;
+        let (gross_cv, _) = self.continuation_value_for_subjects(state, touched_subjects, &act)?;
         gross_cv.checked_sub(direct_cost).map_err(LatentError::from)
     }
 
@@ -1600,19 +2288,21 @@ impl LatentEngine {
         subject: &SubjectId,
     ) -> Result<f32, LatentError> {
         let spec = self.bundle.spec();
-        let (z, last_px) = match state.streams.subjects.get(subject) {
-            Some(st) => (st.latent.clone(), st.last_price_hint),
-            None => (vec![0.0f32; spec.d_z], None),
-        };
+        let z_eff = contextualize_subject_latent(&self.bundle, state, subject)?;
+        let last_mid = state
+            .streams
+            .subjects
+            .get(subject)
+            .and_then(|st| st.last_quoted_mid);
         let mut zg = Vec::with_capacity(spec.d_z + spec.d_g);
-        zg.extend_from_slice(&z);
+        zg.extend_from_slice(&z_eff);
         zg.extend_from_slice(&state.streams.market_factor);
         let prob_out = linear(
             &zg,
             self.bundle.tensor("read.prob.w")?,
             self.bundle.tensor("read.prob.b")?,
         )?;
-        let logit = fuse_prob_logit(prob_out[0], prob_out[1], last_px);
+        let logit = fuse_prob_logit(prob_out[0], prob_out[1], last_mid);
         Ok(sigmoid_scalar(logit))
     }
 
@@ -1622,19 +2312,21 @@ impl LatentEngine {
         subject: &SubjectId,
     ) -> Result<(ExactRat, ExactRat), LatentError> {
         let spec = self.bundle.spec();
-        let z = match state.streams.subjects.get(subject) {
-            Some(st) => st.latent.clone(),
-            None => vec![0.0f32; spec.d_z],
-        };
+        let z_eff = contextualize_subject_latent(&self.bundle, state, subject)?;
+        let last_mid = state
+            .streams
+            .subjects
+            .get(subject)
+            .and_then(|st| st.last_quoted_mid);
         let mut zg = Vec::with_capacity(spec.d_z + spec.d_g);
-        zg.extend_from_slice(&z);
+        zg.extend_from_slice(&z_eff);
         zg.extend_from_slice(&state.streams.market_factor);
         let out = linear(
             &zg,
             self.bundle.tensor("read.cash.w")?,
             self.bundle.tensor("read.cash.b")?,
         )?;
-        let mid = out[0];
+        let mid = fuse_cash_mid(out[0], out[2], last_mid);
         let half_width = softplus_scalar(out[1]);
         let lo = f32_to_exact_rat(mid - half_width, 1_000_000)?;
         let hi = f32_to_exact_rat(mid + half_width, 1_000_000)?;
@@ -1653,325 +2345,11 @@ impl LatentEngine {
             Some(_) | None => 1.0f32,
         }
     }
-
-    fn aggregate_subject_latent(&self, state: &LatentState) -> Vec<f32> {
-        let d_z = self.bundle.spec().d_z;
-        if state.streams.subjects.is_empty() {
-            return vec![0.0f32; d_z];
-        }
-        let inv = 1.0f32 / usize_to_f32(state.streams.subjects.len());
-        let mut mean = vec![0.0f32; d_z];
-        for st in state.streams.subjects.values() {
-            for (acc, &v) in mean.iter_mut().zip(st.latent.iter()) {
-                *acc += v * inv;
-            }
-        }
-        mean
-    }
-}
-
-/// Canonical custody-free typed encoding of a sealed [`PermittedAssertion`] into `d_obs` floats
-/// across ALL market, source, and account assertion types (ZERO `PrimarySourceContext` hardcoding,
-/// ZERO raw `Seq`/`Cut`/`RunId`!).
-pub fn encode_permitted_assertion(
-    assertion: &PermittedAssertion,
-    coverage: &PermittedCoverageSummary,
-    d_obs: usize,
-) -> Result<(Vec<f32>, Option<f32>), LatentError> {
-    if d_obs < 24 {
-        return Err(LatentError::TensorShape {
-            detail: format!("d_obs ({d_obs}) must be >= 24"),
-        });
-    }
-    let mut x = vec![0.0f32; d_obs];
-    let mut price_hint: Option<f32> = None;
-
-    // Channels 0..9: AssertionContent variant one-hot + typed numerical payloads in channels 9..16.
-    match assertion.content() {
-        AssertionContent::Scalar(val) => {
-            x[0] = 1.0;
-            match val {
-                AnswerValue::Boolean(b) => {
-                    let v = if *b { 1.0 } else { 0.0 };
-                    x[9] = v;
-                    price_hint = Some(v);
-                }
-                AnswerValue::GradedRational { value: r, .. } => {
-                    let v = exact_rat_to_f32(*r)?;
-                    x[9] = v.signum() * (1.0 + v.abs()).ln();
-                    if v > 0.0 && v < 1.0 {
-                        price_hint = Some(v);
-                    }
-                }
-                AnswerValue::Instant(_) => x[10] = 1.0,
-                AnswerValue::Symbol { token, .. } => {
-                    x[10] = (usize_to_f32(token.len()) + 1.0).ln();
-                }
-                AnswerValue::CashCompletionVector(vec) => {
-                    if !vec.is_empty() {
-                        let mut sum = 0.0f32;
-                        for &r in vec {
-                            let vf = exact_rat_to_f32(r)?;
-                            sum += vf.signum() * (1.0 + vf.abs()).ln();
-                        }
-                        x[9] = sum / usize_to_f32(vec.len());
-                        x[10] = (usize_to_f32(vec.len()) + 1.0).ln();
-                    }
-                }
-                AnswerValue::Distribution(entries) => {
-                    if let Some((_, first_p)) = entries.first() {
-                        let pf = exact_rat_to_f32(*first_p)?.clamp(0.0, 1.0);
-                        x[9] = pf;
-                        price_hint = Some(pf);
-                    }
-                    x[10] = (usize_to_f32(entries.len()) + 1.0).ln();
-                }
-            }
-        }
-        AssertionContent::CashCompletion { payout_vector, .. } => {
-            x[1] = 1.0;
-            if !payout_vector.is_empty() {
-                let mut sum = 0.0f32;
-                let mut min_p = f32::MAX;
-                let mut max_p = f32::MIN;
-                for &p in payout_vector {
-                    let pf = exact_rat_to_f32(p)?;
-                    sum += pf;
-                    if pf < min_p {
-                        min_p = pf;
-                    }
-                    if pf > max_p {
-                        max_p = pf;
-                    }
-                }
-                x[9] = sum / usize_to_f32(payout_vector.len());
-                x[10] = min_p;
-                x[11] = max_p;
-                x[12] = (usize_to_f32(payout_vector.len()) + 1.0).ln();
-            }
-        }
-        AssertionContent::Settlement {
-            is_preliminary,
-            payout,
-            ..
-        } => {
-            x[2] = 1.0;
-            let pf = exact_rat_to_f32(*payout)?;
-            x[9] = pf;
-            x[10] = match is_preliminary {
-                Some(false) => 1.0,
-                Some(true) => -1.0,
-                None => 0.0,
-            };
-            if (0.0..=1.0).contains(&pf) {
-                price_hint = Some(pf);
-            }
-        }
-        AssertionContent::OrderBookLevel { side, price, size } => {
-            x[3] = 1.0;
-            let pf = exact_rat_to_f32(*price)?;
-            let sf = exact_rat_to_f32(*size)?.max(0.0);
-            x[9] = pf;
-            x[10] = (1.0 + sf).ln();
-            x[11] = match side {
-                BookSide::Bid => 1.0,
-                BookSide::Ask => -1.0,
-            };
-            if pf > 0.0 && pf < 1.0 {
-                price_hint = Some(pf);
-            }
-        }
-        AssertionContent::TradePrint {
-            price,
-            size,
-            aggressor_side,
-        } => {
-            x[4] = 1.0;
-            let pf = exact_rat_to_f32(*price)?;
-            let sf = exact_rat_to_f32(*size)?.max(0.0);
-            x[9] = pf;
-            x[10] = (1.0 + sf).ln();
-            x[11] = match aggressor_side {
-                Some(TradeSide::Buy) => 1.0,
-                Some(TradeSide::Sell) => -1.0,
-                None => 0.0,
-            };
-            if pf > 0.0 && pf < 1.0 {
-                price_hint = Some(pf);
-            }
-        }
-        AssertionContent::CoverageUpdate { checkpoint, .. } => {
-            x[5] = 1.0;
-            x[9] = if checkpoint.licenses_whole { 1.0 } else { -1.0 };
-            x[10] = (crate::math::u64_to_f32(checkpoint.breaks) + 1.0).ln();
-        }
-        AssertionContent::ClockBridgeUpdate {
-            min_offset_ns,
-            max_offset_ns,
-            ..
-        } => {
-            x[6] = 1.0;
-            let width_s = i128_to_f32(max_offset_ns - min_offset_ns) / 1e9;
-            x[9] = (1.0 + width_s.max(0.0)).ln();
-        }
-        AssertionContent::Trigger { .. } => {
-            x[7] = 1.0;
-        }
-        AssertionContent::StructuredSchema {
-            canonical_bytes, ..
-        } => {
-            x[8] = 1.0;
-            x[9] = (usize_to_f32(canonical_bytes.len()) + 1.0).ln();
-        }
-        AssertionContent::OrderBookSnapshot { bids, asks, .. } => {
-            x[3] = 1.0;
-            let best_bid = bids
-                .first()
-                .map(|&(p, _)| exact_rat_to_f32(p))
-                .transpose()?;
-            let best_ask = asks
-                .first()
-                .map(|&(p, _)| exact_rat_to_f32(p))
-                .transpose()?;
-            let mid = match (best_bid, best_ask) {
-                (Some(b), Some(a)) => {
-                    x[13] = (a - b).max(0.0);
-                    Some(0.5 * (b + a))
-                }
-                (Some(b), None) => Some(b),
-                (None, Some(a)) => Some(a),
-                (None, None) => None,
-            };
-            if let Some(m) = mid {
-                x[9] = m;
-                if m > 0.0 && m < 1.0 {
-                    price_hint = Some(m);
-                }
-            }
-            let bid_sz = match bids.first() {
-                Some(&(_, s)) => exact_rat_to_f32(s)?.max(0.0),
-                None => 0.0,
-            };
-            let ask_sz = match asks.first() {
-                Some(&(_, s)) => exact_rat_to_f32(s)?.max(0.0),
-                None => 0.0,
-            };
-            let total_sz = bid_sz + ask_sz;
-            x[10] = (1.0 + total_sz).ln();
-            if total_sz > 0.0 {
-                x[14] = (bid_sz - ask_sz) / total_sz;
-            }
-            x[15] = (usize_to_f32(bids.len() + asks.len()) + 1.0).ln();
-        }
-        AssertionContent::ReferenceQuote { value, .. } => {
-            x[8] = 1.0;
-            let vf = exact_rat_to_f32(*value)?;
-            x[13] = 1.0; // Dedicated reference-quote channel (NEVER collides with [0,1] price_hint!)
-            x[14] = vf.signum() * (1.0 + vf.abs()).ln();
-        }
-        AssertionContent::SystemOneReply { payload_bytes, .. } => {
-            x[8] = 1.0;
-            x[13] = -1.0;
-            x[14] = (usize_to_f32(payload_bytes.len()) + 1.0).ln();
-        }
-        AssertionContent::AccountStatement {
-            free_cash,
-            reserved_cash,
-            ..
-        } => {
-            x[8] = 1.0;
-            let fc = exact_rat_to_f32(*free_cash)?;
-            let rc = exact_rat_to_f32(*reserved_cash)?;
-            x[14] = fc.signum() * (1.0 + fc.abs()).ln();
-            x[15] = rc.signum() * (1.0 + rc.abs()).ln();
-        }
-        AssertionContent::OrderEvent {
-            limit_price,
-            requested_qty,
-            filled_qty,
-            ..
-        } => {
-            x[8] = 1.0;
-            let lp = exact_rat_to_f32(*limit_price)?;
-            let rq = exact_rat_to_f32(*requested_qty)?.max(0.0);
-            let fq = exact_rat_to_f32(*filled_qty)?.max(0.0);
-            x[13] = lp.signum() * (1.0 + lp.abs()).ln();
-            x[14] = (1.0 + rq).ln();
-            x[15] = (1.0 + fq).ln();
-        }
-        AssertionContent::FillPosting {
-            fill_price,
-            fill_qty,
-            balance_delta,
-            ..
-        } => {
-            x[8] = 1.0;
-            let fp = exact_rat_to_f32(*fill_price)?;
-            let fq = exact_rat_to_f32(*fill_qty)?.max(0.0);
-            let bd = exact_rat_to_f32(*balance_delta)?;
-            x[13] = fp.signum() * (1.0 + fp.abs()).ln();
-            x[14] = (1.0 + fq).ln();
-            x[15] = bd.signum() * (1.0 + bd.abs()).ln();
-        }
-        AssertionContent::WeightActivationAuthorization { .. }
-        | AssertionContent::TransformAttestation { .. }
-        | AssertionContent::SourceBindingAdmission { .. }
-        | AssertionContent::SourceWithdrawal { .. }
-        | AssertionContent::ForecastIssuance { .. } => {
-            x[8] = 1.0;
-        }
-    }
-
-    // Channels 16..20: Force + Stratum.
-    x[16] = match assertion.force() {
-        AssertionForce::Constitutive => 1.0,
-        AssertionForce::Reportive => -1.0,
-    };
-    match assertion.stratum() {
-        ProvenanceStratum::RecordObs => x[17] = 1.0,
-        ProvenanceStratum::CorpusDecl => x[18] = 1.0,
-        ProvenanceStratum::DefEq => x[19] = 1.0,
-        ProvenanceStratum::NormConseq => x[20] = 1.0,
-        ProvenanceStratum::QueryHyp => {}
-    }
-
-    // Channels 21..24: Active coverage wholeness & attested stream density.
-    let n_streams = coverage.streams.len();
-    if n_streams > 0 {
-        let attested = coverage
-            .streams
-            .iter()
-            .filter(|s| s.has_attested_basis)
-            .count();
-        let whole_ckpts = coverage
-            .streams
-            .iter()
-            .filter(|s| s.licensed_checkpoints.iter().any(|c| c.licenses_whole))
-            .count();
-        x[21] = usize_to_f32(attested) / usize_to_f32(n_streams);
-        x[22] = usize_to_f32(whole_ckpts) / usize_to_f32(n_streams);
-        x[23] = (usize_to_f32(n_streams) + 1.0).ln() * 0.25;
-    }
-
-    // Channel 12 (when not already used by CashCompletion): smooth bijective asinh(logit(p))
-    // with ZERO arbitrary [0.002, 0.998] clamp and ZERO `/ 6.0` magic divisor!
-    if !matches!(assertion.content(), AssertionContent::CashCompletion { .. }) {
-        if let Some(p) = price_hint {
-            if p > 0.0 && p < 1.0 && p.is_finite() {
-                let lg = (p / (1.0 - p)).ln();
-                if lg.is_finite() {
-                    x[12] = lg.asinh();
-                }
-            }
-        }
-    }
-
-    Ok((x, price_hint))
 }
 
 /// Compute dimensionless `(tau, sigma_dt)` between two optional [`Instant`]s using bridged
-/// `dataset::clock::compare_instants`, returning unit uncertainty `(0.0, 1.0)` on `Uncomparable`
-/// domains (matching `state.rs`, ZERO invented 5.0-second constant!).
+/// `dataset::clock::compare_instants`, returning canonical unit uncertainty `(0.0, 1.0)` on
+/// `Uncomparable` domains (ZERO invented 5.0-second constant!).
 fn elapsed_tau_and_sigma(
     prev: Option<&Instant>,
     curr: Option<&Instant>,
@@ -2005,10 +2383,7 @@ fn elapsed_tau_and_sigma(
             let width_s = (max_s - min_s).max(0.0);
             ((1.0 + mid_s).ln(), (1.0 + width_s).ln())
         }
-        TemporalOrder::Uncomparable { .. } => {
-            // Unbridged clock domains carry canonical unit uncertainty nat `1.0` (never 0, never magic 5.0s!).
-            (0.0, 1.0)
-        }
+        TemporalOrder::Uncomparable { .. } => (0.0, 1.0),
     }
 }
 
@@ -2091,6 +2466,7 @@ fn apply_causal_meta_transition(
         | AssertionContent::AccountStatement { .. }
         | AssertionContent::OrderEvent { .. }
         | AssertionContent::FillPosting { .. }
-        | AssertionContent::ForecastIssuance { .. } => {}
+        | AssertionContent::ForecastIssuance { .. }
+        | AssertionContent::LawFamilyAtomBound { .. } => {}
     }
 }

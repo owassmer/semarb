@@ -27,7 +27,7 @@ use latent::gate::{
 use latent::math::usize_to_f32;
 use latent::query::{
     CheckedAnswerEnclosure, CheckedExactAnswer, CheckerVerdict, DeskMove, DiscoveryTrigger,
-    GovernedAnswer, LatentAnswer, LatentQuery, ProposalKind,
+    GovernedAnswer, LatentAnswer, LatentQuery, ProposalKind, SemanticLabelCandidate,
 };
 use latent::state::{LatentState, WorkspaceFact};
 use latent::LatentError;
@@ -44,7 +44,6 @@ fn test_spec() -> ArchSpec {
         d_z: 16,
         d_g: 8,
         d_h: 16,
-        d_obs: 24,
         d_act: 16,
         d_exog: 16,
         num_heads: 4,
@@ -1127,11 +1126,12 @@ fn polymorphic_query_universe_checked_enclosure_and_kl_ball_credal_reads() {
         GovernedAnswer::RejectedOutsideEnclosure { .. }
     ));
 
-    //    (d) Multi-class `AnswerType::Distribution` with >= 3 labels MUST depend on latent state
-    //        (NEVER constant 1/n!) and sum strictly to 1, while unenumerated `AnswerType::Symbol`
-    //        MUST be refused instead of fabricating hardcoded "yes"/"no"!
-    let q_multi = LatentQuery::ScalarLeaf {
-        question_id: "q-multi-4".to_owned(),
+    //    (d) Open-vocabulary multi-class `LatentQuery::SemanticDistribution` MUST score real
+    //        semantic candidate blocks via `read.sem.{wq, wk}` and sum strictly to 1, while
+    //        unembedded 3+ label `ScalarLeaf { Distribution }` and `AnswerType::Symbol` MUST be
+    //        refused (ZERO SHA-256 bit-flip hash projection and ZERO hardcoded yes/no)!
+    let q_unembedded_multi = LatentQuery::ScalarLeaf {
+        question_id: "q-unembedded-4".to_owned(),
         subject: s1.clone(),
         answer_type: AnswerType::Distribution {
             labels: vec![
@@ -1142,9 +1142,38 @@ fn polymorphic_query_universe_checked_enclosure_and_kl_ball_credal_reads() {
             ],
         },
     };
+    assert!(
+        engine
+            .read(&state, &q_unembedded_multi, None, &open_enc)
+            .is_err(),
+        "unembedded >=3-label Distribution MUST be refused (directing to SemanticDistribution!)"
+    );
+
+    let q_sem_multi = LatentQuery::SemanticDistribution {
+        question_id: "q-sem-4".to_owned(),
+        subject: s1.clone(),
+        candidates: vec![
+            SemanticLabelCandidate {
+                label: "ALPHA".to_owned(),
+                semantic_blocks: vec![unit_vec(16, 101)],
+            },
+            SemanticLabelCandidate {
+                label: "BETA".to_owned(),
+                semantic_blocks: vec![unit_vec(16, 202)],
+            },
+            SemanticLabelCandidate {
+                label: "GAMMA".to_owned(),
+                semantic_blocks: vec![unit_vec(16, 303)],
+            },
+            SemanticLabelCandidate {
+                label: "DELTA".to_owned(),
+                semantic_blocks: vec![unit_vec(16, 404)],
+            },
+        ],
+    };
     let r_multi = engine
-        .read(&state, &q_multi, None, &open_enc)
-        .expect("4-class distribution");
+        .read(&state, &q_sem_multi, None, &open_enc)
+        .expect("4-class semantic distribution");
     if let LatentAnswer::Scalar(AnswerValue::Distribution(entries)) = &r_multi.raw_learned {
         assert_eq!(entries.len(), 4);
         let mut sum = ExactRat::ZERO;
@@ -1155,7 +1184,7 @@ fn polymorphic_query_universe_checked_enclosure_and_kl_ball_credal_reads() {
         let uniform = ExactRat::new(1, 4).expect("1/4");
         assert!(
             entries.iter().any(|(_, p)| *p != uniform),
-            "4-class distribution MUST depend on latent state rather than returning constant 1/n!"
+            "4-class SemanticDistribution MUST depend on semantic embeddings & latent state!"
         );
     } else {
         panic!("expected Distribution scalar answer");
@@ -1762,7 +1791,7 @@ fn gate_step_10_two_sided_bisimulation_and_wrong_system_controls() {
     assert!(!vacuous_fail.eq3_gauge_collapse_passed);
 
     // Control 4 (`sierra-4170bd1` §5): `state_distance` MUST be > 0 when only `uncertainty_var` OR
-    // `last_price_hint` differs!
+    // `last_quoted_mid` differs!
     let mut s_var_shift = s_high.clone();
     if let Some(st) = s_var_shift.streams.subjects.values_mut().next() {
         st.uncertainty_var[0] += 0.5;
@@ -1771,7 +1800,7 @@ fn gate_step_10_two_sided_bisimulation_and_wrong_system_controls() {
 
     let mut s_px_shift = s_high.clone();
     if let Some(st) = s_px_shift.streams.subjects.values_mut().next() {
-        st.last_price_hint = Some(0.75);
+        st.last_quoted_mid = Some(0.75);
     }
     assert!(s_high.state_distance(&s_px_shift).expect("px") > ExactRat::ZERO);
 
@@ -2289,7 +2318,619 @@ fn verify_exported_mlx_bundle_parity_if_present() {
                         );
                     }
                 }
+
+                // Verify semantic distribution (`read.sem`) parity if present!
+                if let (
+                    Some(codec::json::JsonValue::Array(cand_blocks_arr)),
+                    Some(codec::json::JsonValue::Array(exp_sem_probs_arr)),
+                ) = (
+                    obj.get("semantic_label_blocks"),
+                    obj.get("expected_sem_probs"),
+                ) {
+                    let mut cands = Vec::with_capacity(cand_blocks_arr.len());
+                    for (idx, cv) in cand_blocks_arr.iter().enumerate() {
+                        if let codec::json::JsonValue::Array(vec_arr) = cv {
+                            let vec_f: Vec<f32> = vec_arr
+                                .iter()
+                                .map(|v| match v {
+                                    codec::json::JsonValue::Number(n) => {
+                                        n.raw_token().parse::<f32>().expect("f32")
+                                    }
+                                    codec::json::JsonValue::Null
+                                    | codec::json::JsonValue::Bool(_)
+                                    | codec::json::JsonValue::String(_)
+                                    | codec::json::JsonValue::Array(_)
+                                    | codec::json::JsonValue::Object(_) => panic!("expected f32"),
+                                })
+                                .collect();
+                            cands.push(SemanticLabelCandidate {
+                                label: format!("L{idx}"),
+                                semantic_blocks: vec![vec_f],
+                            });
+                        }
+                    }
+                    let got_dist = engine
+                        .score_semantic_distribution(
+                            &st,
+                            &SubjectId::new("parity", "probe"),
+                            &cands,
+                        )
+                        .expect("semantic dist");
+                    assert_eq!(got_dist.len(), exp_sem_probs_arr.len());
+                    for ((_, got_rat), exp_v) in got_dist.iter().zip(exp_sem_probs_arr.iter()) {
+                        let exp_f = match exp_v {
+                            codec::json::JsonValue::Number(n) => {
+                                n.raw_token().parse::<f32>().expect("f32")
+                            }
+                            codec::json::JsonValue::Null
+                            | codec::json::JsonValue::Bool(_)
+                            | codec::json::JsonValue::String(_)
+                            | codec::json::JsonValue::Array(_)
+                            | codec::json::JsonValue::Object(_) => panic!("expected f32"),
+                        };
+                        let got_f = latent::math::exact_rat_to_f32(*got_rat).expect("f32");
+                        assert!(
+                            (got_f - exp_f).abs() < 1e-4,
+                            "Rust vs MLX read.sem mismatch: got={got_f} vs mlx={exp_f}"
+                        );
+                    }
+                }
+
+                // Verify learned time-to-event horizon (`read.time`) parity if present!
+                if let Some(codec::json::JsonValue::Number(exp_t_num)) =
+                    obj.get("expected_time_horizon_secs")
+                {
+                    let exp_t: f32 = exp_t_num.raw_token().parse().expect("exp_t");
+                    let got_t = engine
+                        .subject_time_horizon_secs(&st, &SubjectId::new("parity", "probe"))
+                        .expect("time horizon");
+                    assert!(
+                        (got_t - exp_t).abs() < 1e-3,
+                        "Rust vs MLX read.time mismatch: got={got_t} vs mlx={exp_t}"
+                    );
+                }
+
+                // Verify FiLM multi-world `RecurrentReasoner` cash payouts parity if present!
+                if let Some(codec::json::JsonValue::Array(exp_worlds)) =
+                    obj.get("expected_film_world_payouts")
+                {
+                    let corr = engine
+                        .reasoner()
+                        .joint_cash_correspondence(
+                            &st,
+                            "parity-film",
+                            &[SubjectId::new("parity", "probe")],
+                        )
+                        .expect("film correspondence");
+                    assert_eq!(corr.admissible_completions.len(), exp_worlds.len());
+                    for (w, exp_v) in corr.admissible_completions.iter().zip(exp_worlds.iter()) {
+                        let exp_f = match exp_v {
+                            codec::json::JsonValue::Number(n) => {
+                                n.raw_token().parse::<f32>().expect("f32")
+                            }
+                            codec::json::JsonValue::Null
+                            | codec::json::JsonValue::Bool(_)
+                            | codec::json::JsonValue::String(_)
+                            | codec::json::JsonValue::Array(_)
+                            | codec::json::JsonValue::Object(_) => panic!("expected f32"),
+                        };
+                        let got_f =
+                            latent::math::exact_rat_to_f32(w.payout_vector[0]).expect("f32");
+                        assert!(
+                            (got_f - exp_f).abs() < 1e-4,
+                            "Rust vs MLX FiLM world payout mismatch: got={got_f} vs mlx={exp_f}"
+                        );
+                    }
+                }
             }
         }
     }
+}
+
+#[test]
+fn semarb_zstar_v3_orthogonal_ingress_live_xent_film_and_exact_time() {
+    let spec = test_spec();
+    let bundle = WeightBundle::deterministic_init(
+        spec,
+        "semarb-zstar-v3-canonical-test",
+        Digest::of(b"eval-v3"),
+        InformationTerm::Unrestricted,
+        Digest::of(b"train-v3"),
+        1337,
+    )
+    .expect("v3 bundle");
+    assert_eq!(bundle.manifest().architecture_version, "semarb-zstar-v3");
+    assert_eq!(bundle.manifest().tensors.len(), 94);
+    let engine = LatentEngine::for_off_path_evaluation(bundle.clone());
+
+    // Helper emitting arbitrary `AssertionContent` through a real `dataset::Fold`!
+    struct ContentEval(Vec<(SubjectId, AssertionContent, Option<Instant>)>);
+    impl RawRecordEvaluator for ContentEval {
+        fn version_digest(&self) -> Digest {
+            Digest::of(b"v3-content-eval")
+        }
+        fn evaluate_record(
+            &self,
+            record: &Record,
+            _run: Option<&Run>,
+            _stream: Option<&Opened>,
+            next_cut: Cut,
+        ) -> Result<Vec<EstablishedAssertion>, dataset::DatasetError> {
+            let What::Stated { channel, .. } = &record.what else {
+                return Ok(Vec::new());
+            };
+            let idx: usize = channel.parse().expect("idx");
+            let (ref subj, ref content, ref inst) = self.0[idx];
+            Ok(vec![EstablishedAssertion {
+                record_seq: record.seq,
+                available_at: next_cut.next,
+                row_id: format!("v3.row.{idx}"),
+                content: content.clone(),
+                occurrence_id: None,
+                revision_key: None,
+                permitted_source_instant: inst.clone(),
+                authority: "venue".to_owned(),
+                target_mechanism_writer: "venue".to_owned(),
+                stratum: ProvenanceStratum::RecordObs,
+                lineage: vec!["v3".to_owned()],
+                subject: subj.clone(),
+                arrival: None,
+                releases_condition: None,
+            }])
+        }
+    }
+    let emit = |items: Vec<(SubjectId, AssertionContent, Option<Instant>)>| {
+        let n = items.len();
+        let ev = ContentEval(items);
+        let mut f = Fold::unrestricted(&ev, &NoopAssessor, &NoopPosingRule);
+        f.step_record(&Record {
+            seq: Seq(0),
+            at: stamp(1_796_600_000, 100),
+            what: What::Began(Run {
+                process: 1,
+                monotonic_clock: "CLOCK_MONOTONIC".to_owned(),
+                identity: Identity::AtReceipt {
+                    host: "h".to_owned(),
+                    boot: "b".to_owned(),
+                    binary: Digest::of(b"v3"),
+                },
+            }),
+        })
+        .expect("begin");
+        for i in 0..n {
+            let sq = u64::try_from(i + 1).expect("sq");
+            f.step_record(&Record {
+                seq: Seq(sq),
+                at: stamp(1_796_600_000 + sq, (sq + 1) * 100),
+                what: What::Stated {
+                    run: RunId(Seq(0)),
+                    channel: i.to_string(),
+                    bytes: Vec::new(),
+                },
+            })
+            .expect("step");
+        }
+        f.permitted_view().entries().to_vec()
+    };
+
+    let cov = PermittedCoverageSummary {
+        streams: Vec::new(),
+    };
+    let s_kalshi = SubjectId::new("kalshi", "KXBTC15M-A");
+    let s_coinbase = SubjectId::new("coinbase", "BTC-USD");
+    let s_pmus = SubjectId::new("pmus", "btc-15m-up");
+
+    // 1. Unbounded L2 depth sensitivity (`enc.book`): identical L1 touch, distinct behind-touch ladder!
+    let l2_shallow = AssertionContent::OrderBookSnapshot {
+        bids: vec![
+            (
+                ExactRat::new(62, 100).expect("0.62"),
+                ExactRat::from_u64(40),
+            ),
+            (
+                ExactRat::new(60, 100).expect("0.60"),
+                ExactRat::from_u64(10),
+            ),
+        ],
+        asks: vec![
+            (
+                ExactRat::new(64, 100).expect("0.64"),
+                ExactRat::from_u64(35),
+            ),
+            (
+                ExactRat::new(66, 100).expect("0.66"),
+                ExactRat::from_u64(10),
+            ),
+        ],
+        unit: "usd".to_owned(),
+    };
+    let l2_deep_bid = AssertionContent::OrderBookSnapshot {
+        bids: vec![
+            (
+                ExactRat::new(62, 100).expect("0.62"),
+                ExactRat::from_u64(40),
+            ),
+            (
+                ExactRat::new(61, 100).expect("0.61"),
+                ExactRat::from_u64(5_000),
+            ),
+            (
+                ExactRat::new(58, 100).expect("0.58"),
+                ExactRat::from_u64(12_000),
+            ),
+        ],
+        asks: vec![
+            (
+                ExactRat::new(64, 100).expect("0.64"),
+                ExactRat::from_u64(35),
+            ),
+            (ExactRat::new(72, 100).expect("0.72"), ExactRat::from_u64(5)),
+        ],
+        unit: "usd".to_owned(),
+    };
+    let l2_assertions = emit(vec![
+        (s_kalshi.clone(), l2_shallow, None),
+        (s_kalshi.clone(), l2_deep_bid, None),
+    ]);
+    let mut st_shallow = LatentState::empty(spec, InformationTerm::Unrestricted).expect("empty");
+    let mut st_deep = LatentState::empty(spec, InformationTerm::Unrestricted).expect("empty");
+    engine
+        .step_assertion(&mut st_shallow, &l2_assertions[0], &cov, &[])
+        .expect("step shallow");
+    engine
+        .step_assertion(&mut st_deep, &l2_assertions[1], &cov, &[])
+        .expect("step deep");
+    assert!(
+        st_shallow.state_distance(&st_deep).expect("dist") > ExactRat::ZERO,
+        "behind-touch L2 ladder depth MUST change LatentState via enc.book!"
+    );
+
+    // 2. Decoded `S1RPLY01` sensitivity (`enc.s1`): identical byte length, distinct probabilities/abstention!
+    let s1_payload_a = reading::client::RecordedModelReply::encode_canonical_payload(
+        &[
+            ExactRat::new(85, 100).expect("0.85"),
+            ExactRat::new(10, 100).expect("0.10"),
+        ],
+        ExactRat::new(5, 100).expect("0.05"),
+    );
+    let s1_payload_b = reading::client::RecordedModelReply::encode_canonical_payload(
+        &[
+            ExactRat::new(20, 100).expect("0.20"),
+            ExactRat::new(30, 100).expect("0.30"),
+        ],
+        ExactRat::new(50, 100).expect("0.50"),
+    );
+    assert_eq!(s1_payload_a.len(), s1_payload_b.len());
+    let s1_assertions = emit(vec![
+        (
+            s_kalshi.clone(),
+            AssertionContent::SystemOneReply {
+                question_digest: Digest::of(b"q-s1"),
+                request_digest: Digest::of(b"req-s1"),
+                reply_digest: Digest::of(&s1_payload_a),
+                deployment_id: "dep".to_owned(),
+                model_version: "bison-1".to_owned(),
+                payload_bytes: s1_payload_a,
+            },
+            None,
+        ),
+        (
+            s_kalshi.clone(),
+            AssertionContent::SystemOneReply {
+                question_digest: Digest::of(b"q-s1"),
+                request_digest: Digest::of(b"req-s1"),
+                reply_digest: Digest::of(&s1_payload_b),
+                deployment_id: "dep".to_owned(),
+                model_version: "bison-1".to_owned(),
+                payload_bytes: s1_payload_b,
+            },
+            None,
+        ),
+        (
+            s_kalshi.clone(),
+            AssertionContent::SystemOneReply {
+                question_digest: Digest::of(b"q-s1"),
+                request_digest: Digest::of(b"req-s1"),
+                reply_digest: Digest::of(b"tampered-digest"),
+                deployment_id: "dep".to_owned(),
+                model_version: "bison-1".to_owned(),
+                payload_bytes: b"not-s1rply01".to_vec(),
+            },
+            None,
+        ),
+    ]);
+    let mut st_s1a = LatentState::empty(spec, InformationTerm::Unrestricted).expect("empty");
+    let mut st_s1b = LatentState::empty(spec, InformationTerm::Unrestricted).expect("empty");
+    engine
+        .step_assertion(&mut st_s1a, &s1_assertions[0], &cov, &[])
+        .expect("step s1a");
+    engine
+        .step_assertion(&mut st_s1b, &s1_assertions[1], &cov, &[])
+        .expect("step s1b");
+    assert!(
+        st_s1a.state_distance(&st_s1b).expect("dist") > ExactRat::ZERO,
+        "equal-length SystemOneReply payloads with distinct probability grids/abstention MUST yield distinct LatentStates!"
+    );
+    assert!(
+        engine
+            .step_assertion(&mut st_s1a, &s1_assertions[2], &cov, &[])
+            .is_err(),
+        "tampered/malformed SystemOneReply MUST be refused!"
+    );
+
+    // 3. Live Read-Time Cross-Entity Shock Propagation (`xent.*`):
+    //    Step Kalshi once, read Kalshi, then tick Coinbase `BTC-USD` (WITHOUT ticking Kalshi!),
+    //    and verify Kalshi's readout IMMEDIATELY reprices!
+    let t_base = Instant {
+        domain: ClockDomain::OriginClock {
+            origin: "kalshi".to_owned(),
+            clock_name: "utc".to_owned(),
+        },
+        value_ns: 1_796_600_000_000_000_000,
+        precision: TimePrecision::Nanoseconds,
+    };
+    let shock_assertions = emit(vec![
+        (
+            s_kalshi.clone(),
+            AssertionContent::TradePrint {
+                price: ExactRat::new(50, 100).expect("0.50"),
+                size: ExactRat::from_u64(10),
+                aggressor_side: Some(TradeSide::Buy),
+            },
+            Some(t_base.clone()),
+        ),
+        (
+            s_coinbase.clone(),
+            AssertionContent::ReferenceQuote {
+                value: ExactRat::from_u64(98_500),
+                unit: "usd".to_owned(),
+                metric_kind: "spot_mid".to_owned(),
+            },
+            Some(Instant {
+                domain: t_base.domain.clone(),
+                value_ns: t_base.value_ns + 10_000_000,
+                precision: TimePrecision::Nanoseconds,
+            }),
+        ),
+        (
+            s_pmus.clone(),
+            AssertionContent::TradePrint {
+                price: ExactRat::new(55, 100).expect("0.55"),
+                size: ExactRat::from_u64(25),
+                aggressor_side: Some(TradeSide::Sell),
+            },
+            Some(Instant {
+                domain: t_base.domain.clone(),
+                value_ns: t_base.value_ns + 20_000_000,
+                precision: TimePrecision::Nanoseconds,
+            }),
+        ),
+    ]);
+    let mut st_live = LatentState::empty(spec, InformationTerm::Unrestricted).expect("empty");
+    engine
+        .step_assertion(&mut st_live, &shock_assertions[0], &cov, &[])
+        .expect("step kalshi");
+    let q_kalshi = LatentQuery::CredalDistribution {
+        scope_id: "live-shock".to_owned(),
+        subject: s_kalshi.clone(),
+        kl_certificate: None,
+        trajectory_certificate: None,
+    };
+    let enc_before =
+        CheckedAnswerEnclosure::unbounded_open(st_live.permitted_step, st_live.projection_digest);
+    let r_before = engine
+        .read(&st_live, &q_kalshi, None, &enc_before)
+        .expect("read before coinbase tick");
+    engine
+        .step_assertion(&mut st_live, &shock_assertions[1], &cov, &[])
+        .expect("step coinbase shock");
+    let enc_after =
+        CheckedAnswerEnclosure::unbounded_open(st_live.permitted_step, st_live.projection_digest);
+    let r_after = engine
+        .read(&st_live, &q_kalshi, None, &enc_after)
+        .expect("read after coinbase tick");
+    assert_ne!(
+        r_before.raw_learned, r_after.raw_learned,
+        "Coinbase shock MUST instantaneously reprice passive Kalshi subject via live xent attention!"
+    );
+
+    // 4. Claim-Order Permutation Equivariance (`reas.film` + `reas.prop`):
+    engine
+        .step_assertion(&mut st_live, &shock_assertions[2], &cov, &[])
+        .expect("step pmus");
+    let enc_full =
+        CheckedAnswerEnclosure::unbounded_open(st_live.permitted_step, st_live.projection_digest);
+    let LatentAnswer::CashCorrespondence(corr_ab) = engine
+        .read(
+            &st_live,
+            &LatentQuery::CashCompletion {
+                scope_id: "perm-ab".to_owned(),
+                subjects: vec![s_kalshi.clone(), s_pmus.clone()],
+            },
+            None,
+            &enc_full,
+        )
+        .expect("corr ab")
+        .raw_learned
+    else {
+        panic!("expected CashCorrespondence");
+    };
+    let LatentAnswer::CashCorrespondence(corr_ba) = engine
+        .read(
+            &st_live,
+            &LatentQuery::CashCompletion {
+                scope_id: "perm-ba".to_owned(),
+                subjects: vec![s_pmus.clone(), s_kalshi.clone()],
+            },
+            None,
+            &enc_full,
+        )
+        .expect("corr ba")
+        .raw_learned
+    else {
+        panic!("expected CashCorrespondence");
+    };
+    assert_eq!(
+        corr_ab.admissible_completions.len(),
+        spec.max_hypotheses,
+        "CashCompletion MUST emit M-world FiLM superposition correspondence!"
+    );
+    for (wa, wb) in corr_ab
+        .admissible_completions
+        .iter()
+        .zip(corr_ba.admissible_completions.iter())
+    {
+        assert_eq!(wa.payout_vector[0], wb.payout_vector[1]);
+        assert_eq!(wa.payout_vector[1], wb.payout_vector[0]);
+    }
+    let LatentAnswer::Proposal(prop_ab) = engine
+        .read(
+            &st_live,
+            &LatentQuery::DualProposal {
+                scope_id: "prop-ab".to_owned(),
+                subjects: vec![s_kalshi.clone(), s_pmus.clone()],
+                kind: ProposalKind::PrimalAndDual,
+            },
+            None,
+            &enc_full,
+        )
+        .expect("prop ab")
+        .raw_learned
+    else {
+        panic!("expected Proposal");
+    };
+    let LatentAnswer::Proposal(prop_ba) = engine
+        .read(
+            &st_live,
+            &LatentQuery::DualProposal {
+                scope_id: "prop-ba".to_owned(),
+                subjects: vec![s_pmus.clone(), s_kalshi.clone()],
+                kind: ProposalKind::PrimalAndDual,
+            },
+            None,
+            &enc_full,
+        )
+        .expect("prop ba")
+        .raw_learned
+    else {
+        panic!("expected Proposal");
+    };
+    assert_eq!(prop_ab.weights[0], prop_ba.weights[1]);
+    assert_eq!(prop_ab.weights[1], prop_ba.weights[0]);
+
+    // 5. Distinct per-component `AnswerType::CashCompletionVector` (zero `vec![mid; n]` cloning!):
+    let LatentAnswer::Scalar(AnswerValue::CashCompletionVector(cvec)) = engine
+        .read(
+            &st_live,
+            &LatentQuery::ScalarLeaf {
+                question_id: "q-cvec".to_owned(),
+                subject: s_kalshi.clone(),
+                answer_type: AnswerType::CashCompletionVector { claim_count: 3 },
+            },
+            None,
+            &enc_full,
+        )
+        .expect("cvec")
+        .raw_learned
+    else {
+        panic!("expected CashCompletionVector");
+    };
+    assert_eq!(cvec.len(), 3);
+    assert!(
+        cvec[0] != cvec[1] || cvec[1] != cvec[2],
+        "CashCompletionVector MUST emit distinct FiLM component payouts, not cloned scalars!"
+    );
+
+    // 6. Learned `AnswerType::Instant` advances authenticated clock AND refuses unauthenticated subjects!
+    let LatentAnswer::Scalar(AnswerValue::Instant(inst_ans)) = engine
+        .read(
+            &st_live,
+            &LatentQuery::ScalarLeaf {
+                question_id: "q-inst".to_owned(),
+                subject: s_kalshi.clone(),
+                answer_type: AnswerType::Instant,
+            },
+            None,
+            &enc_full,
+        )
+        .expect("instant")
+        .raw_learned
+    else {
+        panic!("expected Instant");
+    };
+    assert_eq!(inst_ans.domain, t_base.domain);
+    assert!(
+        inst_ans.value_ns > t_base.value_ns,
+        "read.time MUST advance subject's authenticated clock forward!"
+    );
+    assert!(
+        engine
+            .read(
+                &st_live,
+                &LatentQuery::ScalarLeaf {
+                    question_id: "q-inst-unseen".to_owned(),
+                    subject: SubjectId::new("unseen", "no-clock"),
+                    answer_type: AnswerType::Instant,
+                },
+                None,
+                &enc_full,
+            )
+            .is_err(),
+        "AnswerType::Instant MUST refuse subjects without an authenticated clock instant!"
+    );
+
+    // 7. Attention-pooled multi-subject `move_value`: sensitive to subject #2 AND permutation-invariant!
+    let mv_ab = engine
+        .move_value(
+            &st_live,
+            &DeskMove::VenueAct {
+                intent_id: "m-ab".to_owned(),
+                subjects: vec![s_kalshi.clone(), s_pmus.clone()],
+                estimated_cost_usd: ExactRat::ZERO,
+            },
+        )
+        .expect("mv ab");
+    let mv_ba = engine
+        .move_value(
+            &st_live,
+            &DeskMove::VenueAct {
+                intent_id: "m-ba".to_owned(),
+                subjects: vec![s_pmus.clone(), s_kalshi.clone()],
+                estimated_cost_usd: ExactRat::ZERO,
+            },
+        )
+        .expect("mv ba");
+    assert_eq!(
+        mv_ab, mv_ba,
+        "attention-pooled multi-subject move_value MUST be permutation-invariant in subject order!"
+    );
+    let mv_ac = engine
+        .move_value(
+            &st_live,
+            &DeskMove::VenueAct {
+                intent_id: "m-ac".to_owned(),
+                subjects: vec![s_kalshi.clone(), s_coinbase.clone()],
+                estimated_cost_usd: ExactRat::ZERO,
+            },
+        )
+        .expect("mv ac");
+    assert_ne!(
+        mv_ab, mv_ac,
+        "move_value MUST depend on subject #2 (NOT just touched_subjects.first())!"
+    );
+
+    // 8. Exact `1 ns` rational temporal distance (ZERO `1e-6` float floor!):
+    let mut st_t0 = LatentState::empty(spec, InformationTerm::Unrestricted).expect("empty");
+    let mut st_t1ns = LatentState::empty(spec, InformationTerm::Unrestricted).expect("empty");
+    st_t0.streams.last_global_instant = Some(t_base.clone());
+    st_t1ns.streams.last_global_instant = Some(Instant {
+        domain: t_base.domain,
+        value_ns: t_base.value_ns + 1,
+        precision: TimePrecision::Nanoseconds,
+    });
+    assert_eq!(
+        st_t0.state_distance(&st_t1ns).expect("1ns dist"),
+        ExactRat::new(1, 1_000_000_000).expect("1e-9 exact"),
+        "1 ns bridged gap MUST yield exact rational 1/1_000_000_000 with zero 1e-6 float floor!"
+    );
 }

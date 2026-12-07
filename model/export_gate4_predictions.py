@@ -69,15 +69,15 @@ def build_forecast_record(
         "market_id": f"{traj.subject_namespace}:{traj.subject_key}",
         "event_id": traj.event_cluster,
         "p_market": (
-            round(float(traj.last_price_hint), 6) if traj.last_price_hint is not None else None
+            round(float(traj.last_quoted_mid), 6) if traj.last_quoted_mid is not None else None
         ),
         "p_law": round(float(p_law), 6),
         "p_minute_one": round(float(p_minute_one), 6),
         "censoring_status": traj.censoring_status,
         "outcome_y": float(traj.outcome_y) if traj.outcome_y is not None else None,
+        "outcome_cash": float(traj.outcome_cash) if traj.outcome_cash is not None else None,
         "assessment_evaluation_cut_next": traj.assessment_evaluation_cut_next,
         "n_semantic_blocks": int(traj.semantic_blocks.shape[0]),
-        "n_observations": int(traj.obs_seq.shape[0]),
         "recorded_fills": [
             {
                 "fill_id": f.fill_id,
@@ -112,7 +112,6 @@ def export_oos_predictions_jsonl(
         enc,
         selection_cut_next=selection_cut_next,
         window_end_cut_next=window_end_cut_next,
-        d_obs=model.spec.d_obs,
         d_sem=model.spec.d_sem,
     )
     probs, m1_probs, _ = evaluate_cohort_on_universe(model, ds, ds.oos_all)

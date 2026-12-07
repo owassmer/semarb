@@ -1,99 +1,69 @@
 {
-  "architecture_version": "semarb-zstar-v2",
+  "architecture_version": "semarb-zstar-v3",
+  "tensor_count": 94,
   "device": "Device(gpu, 0)",
-  "elapsed_sec": 19.02,
-  "bundle_digest": "8cd354df2799477155c11287f93725a1340e49996dcd5078840f988edc9f2d97",
-  "weights_sha256": "dbb5c3bb14b000183891cfd5cfe64992fef23cce63dd7e98b34d29a83ec1bf6c",
-  "weights_bytes": 1608608,
-  "permitted_training_digest": "ebb67e80e12844fb1896745c79714bcab16eeb3c26957f2a464c9354ecacbf9d",
-  "barred_rfq_frames_stripped": 390789,
-  "total_permitted_frames": 12955754,
-  "segments_read_count": 12,
-  "posing_rule": "immutable expected_expiration_time-320s (fixed-schedule) | online_stopping_4obs_60s (variable-close); strictly flush-released available_wall_ns",
-  "causal_steps_unclamped": {
-    "val_selected_step": 9073672,
-    "oos_min_issued_step": 9076374,
-    "oos_max_revealed_step": 12777344
-  },
-  "n_train_fit": 5223,
-  "n_val_select": 965,
-  "selected_epoch": 15,
-  "n_oos_resolved": 2948,
-  "n_oos_censored": 15,
-  "n_oos_clusters": 325,
-  "total_posed_count": 11546,
-  "total_censored_count": 187,
-  "verbatim_rules_attached": 11359,
-  "cfb_primary_source_linked": 1929,
-  "unique_governing_texts": 11357,
-  "oos_model_brier": 0.015026,
+  "elapsed_sec": 0.43,
+  "export_path": "rust/dataset/tests/contracts.rs::canonical_jsonl_exporter_full_multi_venue_roundtrip",
+  "bundle_digest": "262b38cd2a576df6cfea0a44b4bb3cac1b1e628e0d0e58178c0bcbff059baab2",
+  "weights_sha256": "37f966fb8c1222624b91714d309fd2ae0565da50d996ca6f8b81055fce713a0a",
+  "permitted_training_digest": "30d4ac4bdd820fcff0904b1e1574dfa4dc450e6674eef439b587672d5ec59d61",
+  "selection_cut_next": 6,
+  "validation_cut_next": null,
+  "window_end_cut_next": null,
+  "window_size": 8,
+  "n_prior_train": 3,
+  "n_prior_val": 0,
+  "selected_epoch": 8,
+  "learned_task_log_vars": [
+    -0.015,
+    -0.0149,
+    0.0115,
+    -0.0148,
+    0.0143,
+    0.0147,
+    -0.0149,
+    0.0139,
+    -0.0148,
+    -0.0148
+  ],
+  "n_oos_issued": 3,
+  "n_oos_resolved": 2,
+  "n_oos_censored": 1,
+  "n_resolved_clusters": 2,
+  "oos_model_brier": 0.303032,
   "oos_model_brier_censoring_bracket": [
-    0.01495,
-    0.020013
+    0.202022,
+    0.535355
   ],
-  "oos_market_baseline_brier": 0.025224,
-  "oos_market_brier_censoring_bracket": [
-    0.025096,
-    0.030159
+  "oos_baseline_brier": 0.04,
+  "oos_baseline_brier_censoring_bracket": [
+    0.013333,
+    0.68
   ],
-  "oos_const_baseline_brier": 0.248025,
-  "oos_cluster_model_brier": 0.022396,
-  "oos_cluster_market_brier": 0.017934,
-  "oos_minute_one_brier": 0.250022,
-  "oos_model_mean_loglik": -0.062981,
-  "oos_market_mean_loglik": -0.098491,
-  "oos_liquid_real_trade_prints": {
-    "n_markets": 891,
-    "n_clusters": 313,
-    "model_brier": 0.011917,
-    "market_brier": 0.008919,
-    "cluster_model_brier": 0.022392,
-    "cluster_market_brier": 0.014861,
-    "cluster_brier_t_stat": -2.353,
-    "model_mean_loglik": -0.052066,
-    "market_mean_loglik": -0.043794
+  "oos_minute_one_brier": 0.309218,
+  "oos_minute_one_censoring_bracket": [
+    0.206145,
+    0.539478
+  ],
+  "oos_cluster_model_brier": 0.303032,
+  "oos_cluster_baseline_brier": 0.04,
+  "oos_cluster_brier_diff_t_stat": null,
+  "oos_mean_resolved_loglik": -0.770134,
+  "oos_observation_age_ns": {
+    "count_with_age": 0,
+    "count_without_prior_obs": 3,
+    "min": null,
+    "median": null,
+    "p90": null,
+    "max": null
   },
-  "oos_liquid_fresh_two_sided_tickers": {
-    "n_markets": 509,
-    "n_clusters": 24,
-    "model_brier": 0.002309,
-    "market_brier": 0.004197,
-    "cluster_model_brier": 0.002533,
-    "cluster_market_brier": 0.005278,
-    "cluster_brier_t_stat": 2.741,
-    "model_mean_loglik": -0.026337,
-    "market_mean_loglik": -0.047901
-  },
-  "oos_liquid_cfb_trade_prints": {
-    "n_markets": 246,
-    "n_clusters": 38,
-    "model_brier": 0.001664,
-    "market_brier": 0.001318,
-    "model_mean_loglik": -0.012977,
-    "market_mean_loglik": -0.017759
-  },
-  "simulated_price_null_e_product_liquid": 0.801346,
-  "heterogeneous_kl_certificate": null,
-  "oos_yes_no_centroid_l2_sep": 2.5374,
-  "oos_replay": {
-    "grade": "CausalReplay(zero_stale_quotes_kalshi_exact_fees)",
-    "full_spread_fresh_ticker_trades": 11,
-    "full_spread_fresh_ticker_hits": 11,
-    "full_spread_fresh_ticker_gross_usd": 1.64,
-    "full_spread_fresh_ticker_net_centicent_usd": 1.5463,
-    "full_spread_fresh_ticker_net_cent_usd": 1.49,
-    "trade_print_1c_slip_trades": 82,
-    "trade_print_1c_slip_hits": 33,
-    "trade_print_1c_slip_clusters": 63,
-    "trade_print_1c_slip_gross_usd": 0.029,
-    "trade_print_1c_slip_fees_centicent_usd": 0.7239,
-    "trade_print_1c_slip_net_centicent_usd": -0.6949,
-    "trade_print_1c_slip_net_cent_usd": -1.081,
-    "trade_print_1c_slip_cluster_t_stat": -0.292,
-    "maker_trades": 82,
-    "maker_hits": 36,
-    "maker_net_zero_fee_usd": 1.389,
-    "bankroll_20_taker_net_usd": -7.5294,
-    "bankroll_20_max_drawdown_usd": 9.1915
+  "taped_fills": {
+    "fill_count": 1,
+    "total_fees_by_currency": {
+      "USD": "7/625"
+    },
+    "realized_balance_delta_by_currency": {
+      "USD": "118/625"
+    }
   }
 }

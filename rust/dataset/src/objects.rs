@@ -503,6 +503,46 @@ impl RecordedForecastStatement {
     }
 }
 
+/// **Sealed** constitutive law-family provenance-atom upper bound recorded onto `Dataset` strictly
+/// through `Fold::step_record` from a non-`Began` constitutive `AssertionContent::LawFamilyAtomBound`
+/// record (LCF-seals `reading::tail::ProvenanceAtom` so probabilities and law families come
+/// strictly from authenticated tape statements!).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedLawAtomBound {
+    pub(crate) record_seq: Seq,
+    pub(crate) recorded_at_cut: Cut,
+    pub(crate) authority: String,
+    pub(crate) atom_id: String,
+    pub(crate) law_family_digest: Digest,
+    pub(crate) max_prob_in_admitted_family: ExactRat,
+}
+
+impl RecordedLawAtomBound {
+    pub fn record_seq(&self) -> Seq {
+        self.record_seq
+    }
+
+    pub fn recorded_at_cut(&self) -> Cut {
+        self.recorded_at_cut
+    }
+
+    pub fn authority(&self) -> &str {
+        &self.authority
+    }
+
+    pub fn atom_id(&self) -> &str {
+        &self.atom_id
+    }
+
+    pub fn law_family_digest(&self) -> Digest {
+        self.law_family_digest
+    }
+
+    pub fn max_prob_in_admitted_family(&self) -> ExactRat {
+        self.max_prob_in_admitted_family
+    }
+}
+
 /// **Sealed** tape-recorded pre-determination forecast issuance witness (LCF Rules 1 & 3,
 /// `sierra-centre-a399a10.md` §1):
 ///
@@ -880,6 +920,11 @@ pub struct Dataset {
     transforms_by_input: BTreeMap<([u8; 32], [u8; 32]), Digest>,
     /// Constitutive live pre-determination forecast issuances recorded strictly via `Fold::step_record`.
     recorded_forecast_statements: BTreeMap<Seq, RecordedForecastStatement>,
+    /// Constitutive law-family provenance-atom bounds recorded strictly via `Fold::step_record`.
+    recorded_law_atoms: BTreeMap<Seq, RecordedLawAtomBound>,
+    /// Uniqueness map `atom_id -> (law_family_digest, max_prob_in_admitted_family)` refusing
+    /// conflicting specifications for the same provenance atom across `Dataset`.
+    law_atoms_by_id: BTreeMap<String, (Digest, ExactRat)>,
 }
 
 impl Dataset {
@@ -906,6 +951,8 @@ impl Dataset {
             recorded_transforms: BTreeMap::new(),
             transforms_by_input: BTreeMap::new(),
             recorded_forecast_statements: BTreeMap::new(),
+            recorded_law_atoms: BTreeMap::new(),
+            law_atoms_by_id: BTreeMap::new(),
         }
     }
 
@@ -1075,6 +1122,82 @@ impl Dataset {
     pub(crate) fn insert_recorded_forecast_statement(&mut self, stmt: RecordedForecastStatement) {
         self.recorded_forecast_statements
             .insert(stmt.record_seq, stmt);
+    }
+
+    pub(crate) fn validate_recorded_law_atom(
+        &self,
+        atom: &RecordedLawAtomBound,
+    ) -> Result<(), DatasetError> {
+        let zero = Digest([0u8; 32]);
+        if atom.atom_id.is_empty() {
+            return Err(DatasetError::ContractViolation {
+                detail: "RecordedLawAtomBound requires non-empty atom_id".to_owned(),
+            });
+        }
+        if atom.law_family_digest == zero {
+            return Err(DatasetError::ContractViolation {
+                detail: format!(
+                    "RecordedLawAtomBound `{}` refuses all-zero law_family_digest",
+                    atom.atom_id
+                ),
+            });
+        }
+        if atom.max_prob_in_admitted_family < ExactRat::ZERO
+            || atom.max_prob_in_admitted_family > ExactRat::ONE
+        {
+            return Err(DatasetError::ContractViolation {
+                detail: format!(
+                    "RecordedLawAtomBound `{}` probability {} outside [0, 1]",
+                    atom.atom_id, atom.max_prob_in_admitted_family
+                ),
+            });
+        }
+        if atom.record_seq >= atom.recorded_at_cut.next {
+            return Err(DatasetError::CutViolation {
+                detail: format!(
+                    "RecordedLawAtomBound seq {} >= recorded_at_cut {}",
+                    atom.record_seq.0, atom.recorded_at_cut.next.0
+                ),
+            });
+        }
+        if let Some(existing) = self.recorded_law_atoms.get(&atom.record_seq) {
+            if existing != atom {
+                return Err(DatasetError::ContractViolation {
+                    detail: format!(
+                        "conflicting RecordedLawAtomBound at seq {}",
+                        atom.record_seq.0
+                    ),
+                });
+            }
+        }
+        if let Some(&(prev_fam, prev_prob)) = self.law_atoms_by_id.get(&atom.atom_id) {
+            if prev_fam != atom.law_family_digest || prev_prob != atom.max_prob_in_admitted_family {
+                return Err(DatasetError::ContractViolation {
+                    detail: format!(
+                        "conflicting RecordedLawAtomBound for atom `{}`: existing ({prev_fam}, {prev_prob}) vs new ({}, {})",
+                        atom.atom_id, atom.law_family_digest, atom.max_prob_in_admitted_family
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn insert_recorded_law_atom(&mut self, atom: RecordedLawAtomBound) {
+        self.law_atoms_by_id.insert(
+            atom.atom_id.clone(),
+            (atom.law_family_digest, atom.max_prob_in_admitted_family),
+        );
+        self.recorded_law_atoms.insert(atom.record_seq, atom);
+    }
+
+    /// Look up a recorded constitutive law-family provenance-atom bound at `seq`.
+    pub fn recorded_law_atom(&self, seq: Seq) -> Option<&RecordedLawAtomBound> {
+        self.recorded_law_atoms.get(&seq)
+    }
+
+    pub fn recorded_law_atoms(&self) -> &BTreeMap<Seq, RecordedLawAtomBound> {
+        &self.recorded_law_atoms
     }
 
     /// Look up a recorded constitutive pre-determination forecast statement at `seq`.
@@ -1402,6 +1525,8 @@ impl Dataset {
             recorded_transforms: BTreeMap::new(),
             transforms_by_input: BTreeMap::new(),
             recorded_forecast_statements: BTreeMap::new(),
+            recorded_law_atoms: BTreeMap::new(),
+            law_atoms_by_id: BTreeMap::new(),
         };
         for (&seq, auth) in &self.recorded_authorizations {
             if seq < prefix_cut.next && auth.recorded_at_cut.next <= prefix_cut.next {
@@ -1420,6 +1545,15 @@ impl Dataset {
         for (&seq, stmt) in &self.recorded_forecast_statements {
             if seq < prefix_cut.next && stmt.recorded_at_cut.next <= prefix_cut.next {
                 sub.recorded_forecast_statements.insert(seq, stmt.clone());
+            }
+        }
+        for (&seq, atom) in &self.recorded_law_atoms {
+            if seq < prefix_cut.next && atom.recorded_at_cut.next <= prefix_cut.next {
+                sub.law_atoms_by_id.insert(
+                    atom.atom_id.clone(),
+                    (atom.law_family_digest, atom.max_prob_in_admitted_family),
+                );
+                sub.recorded_law_atoms.insert(seq, atom.clone());
             }
         }
         for (id, p) in &self.posings {

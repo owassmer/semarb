@@ -3383,3 +3383,1215 @@ fn wave1_sierra_a399a10_controls_clock_auth_transform_posing_exporter_and_transp
         ExactRat::ONE
     );
 }
+
+#[test]
+fn canonical_jsonl_exporter_and_recorded_law_atom_sealing() {
+    struct LawAndExportEval;
+    impl RawRecordEvaluator for LawAndExportEval {
+        fn version_digest(&self) -> Digest {
+            Digest::of(b"law-and-export-eval-v1")
+        }
+
+        fn evaluate_record(
+            &self,
+            record: &Record,
+            _run: Option<&Run>,
+            _stream: Option<&Opened>,
+            cut_after_record: Cut,
+        ) -> Result<Vec<EstablishedAssertion>, DatasetError> {
+            let What::Stated { channel, bytes, .. } = &record.what else {
+                if matches!(record.what, What::Began(_)) && record.seq == Seq(99) {
+                    return Ok(vec![EstablishedAssertion {
+                        record_seq: record.seq,
+                        available_at: cut_after_record.next,
+                        row_id: "bad.began.law_atom".to_owned(),
+                        content: AssertionContent::LawFamilyAtomBound {
+                            atom_id: "atom:began".to_owned(),
+                            law_family_digest: Digest::of(b"fam"),
+                            max_prob_in_admitted_family: ExactRat::new(1, 10).expect("1/10"),
+                        },
+                        occurrence_id: None,
+                        revision_key: None,
+                        permitted_source_instant: None,
+                        authority: "desk".to_owned(),
+                        target_mechanism_writer: "desk".to_owned(),
+                        stratum: ProvenanceStratum::CorpusDecl,
+                        lineage: vec![],
+                        subject: SubjectId::new("law", "atom"),
+                        arrival: None,
+                        releases_condition: None,
+                    }]);
+                }
+                return Ok(Vec::new());
+            };
+            let content = match channel.as_str() {
+                "law/atom" => AssertionContent::LawFamilyAtomBound {
+                    atom_id: "atom:amendment".to_owned(),
+                    law_family_digest: Digest::of(b"law-family-v1"),
+                    max_prob_in_admitted_family: ExactRat::new(3, 20).expect("3/20"),
+                },
+                "law/atom_conflict" => AssertionContent::LawFamilyAtomBound {
+                    atom_id: "atom:amendment".to_owned(),
+                    law_family_digest: Digest::of(b"law-family-v1"),
+                    max_prob_in_admitted_family: ExactRat::new(1, 20).expect("1/20"),
+                },
+                "law/atom_reportive" => AssertionContent::LawFamilyAtomBound {
+                    atom_id: "atom:rep".to_owned(),
+                    law_family_digest: Digest::of(b"law-family-v1"),
+                    max_prob_in_admitted_family: ExactRat::new(1, 20).expect("1/20"),
+                },
+                "book/l2" => AssertionContent::OrderBookSnapshot {
+                    bids: vec![
+                        (
+                            ExactRat::new(62, 100).expect("0.62"),
+                            ExactRat::new(40, 1).expect("40"),
+                        ),
+                        (
+                            ExactRat::new(60, 100).expect("0.60"),
+                            ExactRat::new(120, 1).expect("120"),
+                        ),
+                    ],
+                    asks: vec![
+                        (
+                            ExactRat::new(64, 100).expect("0.64"),
+                            ExactRat::new(35, 1).expect("35"),
+                        ),
+                        (
+                            ExactRat::new(67, 100).expect("0.67"),
+                            ExactRat::new(90, 1).expect("90"),
+                        ),
+                    ],
+                    unit: "usd".to_owned(),
+                },
+                "s1/reply" => AssertionContent::SystemOneReply {
+                    question_digest: Digest::of(b"q1"),
+                    request_digest: Digest::of(b"req1"),
+                    reply_digest: Digest::of(bytes),
+                    deployment_id: "dep-1".to_owned(),
+                    model_version: "bison-1".to_owned(),
+                    payload_bytes: bytes.clone(),
+                },
+                _ => return Ok(Vec::new()),
+            };
+            let target_writer = if channel == "law/atom_reportive" {
+                "other-authority"
+            } else {
+                "desk"
+            };
+            Ok(vec![EstablishedAssertion {
+                record_seq: record.seq,
+                available_at: cut_after_record.next,
+                row_id: format!("row.{channel}"),
+                content,
+                occurrence_id: None,
+                revision_key: None,
+                permitted_source_instant: Some(Instant {
+                    domain: ClockDomain::OriginClock {
+                        origin: "kalshi".to_owned(),
+                        clock_name: "utc".to_owned(),
+                    },
+                    value_ns: 1_796_600_000_000_000_000 + i128::from(record.seq.0) * 1_000_000_000,
+                    precision: TimePrecision::Milliseconds,
+                }),
+                authority: "desk".to_owned(),
+                target_mechanism_writer: target_writer.to_owned(),
+                stratum: ProvenanceStratum::RecordObs,
+                lineage: vec![channel.clone()],
+                subject: SubjectId::new("kalshi", "KX-L2-TEST"),
+                arrival: None,
+                releases_condition: None,
+            }])
+        }
+    }
+
+    struct EmptyAssessor;
+    impl RestrictedAssessor for EmptyAssessor {
+        fn assessor_digest(&self) -> Digest {
+            Digest::of(b"empty-assessor")
+        }
+
+        fn assess_posing(
+            &self,
+            _posing: &PosingProposal,
+            _posing_permitted_step: u64,
+            _permitted_view: &PermittedAssertionView<'_>,
+            _permitted_coverage: &PermittedCoverageSummary,
+        ) -> Result<EvaluatedPermittedQuery, DatasetError> {
+            Ok(EvaluatedPermittedQuery {
+                support: PermittedSupport::Enclosure {
+                    lower: None,
+                    upper: None,
+                    compatible_values: None,
+                    open_premises: Vec::new(),
+                },
+                censoring: PermittedCensoring::Uncensored,
+                coverage_refs: Vec::new(),
+                evidence_projected_indices: Vec::new(),
+                authority_lineage: Vec::new(),
+            })
+        }
+    }
+
+    struct EmptyRule;
+    impl PosingRule for EmptyRule {
+        fn rule_id(&self) -> &str {
+            "empty.rule"
+        }
+
+        fn rule_version(&self) -> &str {
+            "v1"
+        }
+
+        fn rule_digest(&self) -> Digest {
+            Digest::of(b"empty-rule")
+        }
+
+        fn propose_posings(
+            &self,
+            _permitted_view: &PermittedAssertionView<'_>,
+            _next_posing_id: &mut u64,
+        ) -> Result<Vec<PosingProposal>, DatasetError> {
+            Ok(Vec::new())
+        }
+    }
+
+    let eval = LawAndExportEval;
+    let assessor = EmptyAssessor;
+    let rule = EmptyRule;
+    let mut fold = Fold::unrestricted(&eval, &assessor, &rule);
+
+    let r0 = Record {
+        seq: Seq(0),
+        at: stamp(100, 1_000),
+        what: What::Began(at_receipt_run(700)),
+    };
+    let r1 = Record {
+        seq: Seq(1),
+        at: stamp(200, 2_000),
+        what: What::Stated {
+            run: RunId(Seq(0)),
+            channel: "law/atom".to_owned(),
+            bytes: Vec::new(),
+        },
+    };
+    let r2 = Record {
+        seq: Seq(2),
+        at: stamp(300, 3_000),
+        what: What::Stated {
+            run: RunId(Seq(0)),
+            channel: "book/l2".to_owned(),
+            bytes: Vec::new(),
+        },
+    };
+    let r3 = Record {
+        seq: Seq(3),
+        at: stamp(400, 4_000),
+        what: What::Stated {
+            run: RunId(Seq(0)),
+            channel: "s1/reply".to_owned(),
+            bytes: b"S1RPLY01payload".to_vec(),
+        },
+    };
+
+    let _ = fold.step_record_transition(&r0).expect("r0");
+    let cut_before_law = fold.cut();
+    let _ = fold.step_record_transition(&r1).expect("r1 law atom");
+    let cut_after_law = fold.cut();
+    let b2 = fold.step_record_transition(&r2).expect("r2 l2 book");
+    let b3 = fold.step_record_transition(&r3).expect("r3 s1 reply");
+
+    // Verify constitutive RecordedLawAtomBound stored & restricted strictly by cut.
+    let rec_atom = fold
+        .dataset()
+        .recorded_law_atom(Seq(1))
+        .expect("recorded law atom at seq 1");
+    assert_eq!(rec_atom.atom_id(), "atom:amendment");
+    assert_eq!(
+        rec_atom.max_prob_in_admitted_family(),
+        ExactRat::new(3, 20).expect("3/20")
+    );
+    let ds_before = fold
+        .dataset()
+        .restrict_to_cut(cut_before_law)
+        .expect("restrict before");
+    assert!(ds_before.recorded_law_atom(Seq(1)).is_none());
+    let ds_after = fold
+        .dataset()
+        .restrict_to_cut(cut_after_law)
+        .expect("restrict after");
+    assert_eq!(ds_after.recorded_law_atom(Seq(1)), Some(rec_atom));
+
+    // Reportive LawFamilyAtomBound MUST be refused!
+    let bad_rep = Record {
+        seq: Seq(4),
+        at: stamp(500, 5_000),
+        what: What::Stated {
+            run: RunId(Seq(0)),
+            channel: "law/atom_reportive".to_owned(),
+            bytes: Vec::new(),
+        },
+    };
+    assert!(
+        fold.step_record_transition(&bad_rep).is_err(),
+        "reportive LawFamilyAtomBound MUST be refused"
+    );
+
+    // Conflicting mass for the same atom_id MUST be refused atomically!
+    let bad_conflict = Record {
+        seq: Seq(4),
+        at: stamp(500, 5_000),
+        what: What::Stated {
+            run: RunId(Seq(0)),
+            channel: "law/atom_conflict".to_owned(),
+            bytes: Vec::new(),
+        },
+    };
+    assert!(
+        fold.step_record_transition(&bad_conflict).is_err(),
+        "conflicting LawFamilyAtomBound mass for same atom_id MUST be refused"
+    );
+
+    // Canonical JSONL serialization preserves L2 levels, hex S1 payload, and verifies source blobs!
+    let blob_text = "Governing contract text with \"quotes\"\nand newline.";
+    let blob_dig = Digest::of(blob_text.as_bytes());
+    let line2 = b2
+        .to_jsonl_line(
+            &InformationTerm::Unrestricted,
+            &[],
+            &[(blob_dig, blob_text)],
+        )
+        .expect("serialize l2 batch");
+    assert!(line2.contains("\"kind\":\"OrderBookSnapshot\""));
+    assert!(line2.contains("\"31/50\"")); // 62/100 reduced
+    assert!(line2.contains("\"3/5\"")); // 60/100 reduced
+    assert!(line2.contains("Governing contract text with \\\"quotes\\\"\\nand newline."));
+
+    let line3 = b3
+        .to_jsonl_line(&InformationTerm::Unrestricted, &[], &[])
+        .expect("serialize s1 batch");
+    assert!(line3.contains("\"kind\":\"SystemOneReply\""));
+    assert!(line3.contains("\"payload_bytes_hex\":\"533152504c5930317061796c6f6164\""));
+
+    // Tampered source_blob digest MUST be refused by to_jsonl_line!
+    assert!(
+        b2.to_jsonl_line(
+            &InformationTerm::Unrestricted,
+            &[],
+            &[(Digest::of(b"wrong-text"), blob_text)]
+        )
+        .is_err(),
+        "mismatched source_blob SHA-256 MUST fail export"
+    );
+}
+
+#[test]
+fn canonical_jsonl_exporter_full_multi_venue_roundtrip() {
+    use dataset::evaluator::{
+        AssertionContent, BookSide, EstablishedAssertion, EvaluatedPermittedQuery,
+        PermittedAssertionView, PermittedCensoring, PermittedCoverageSummary, PermittedFinality,
+        PermittedSupport, PosingProposal, PosingRule, ProvenanceStratum, RawRecordEvaluator,
+        RestrictedAssessor, TradeSide,
+    };
+    use dataset::fold::Fold;
+    use dataset::objects::{AnswerType, AnswerValue, Query, QueryId, ValidTimeTarget, VersionRule};
+    use dataset::permission::InformationTerm;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // Canonical S1RPLY01 wire payload: 3-way probability grid + 5% abstention mass!
+    let encode_s1rply01 = |grid: &[ExactRat], abst: ExactRat| -> Vec<u8> {
+        let mut buf = Vec::with_capacity(16 + (grid.len() + 1) * 32);
+        buf.extend_from_slice(b"S1RPLY01");
+        let cnt = u64::try_from(grid.len()).expect("len u64");
+        buf.extend_from_slice(&cnt.to_le_bytes());
+        for &r in grid.iter().chain(std::iter::once(&abst)) {
+            buf.extend_from_slice(&r.num().to_le_bytes());
+            buf.extend_from_slice(&r.den().to_le_bytes());
+        }
+        buf
+    };
+
+    let rule_kalshi = "Section 1. Underlying Reference Index and Primary Settlement Source. The settlement payout of KXBTC15M depends on the 60-second simple arithmetic average of the CF Benchmarks Bitcoin Real Time Index (BRTI) published immediately preceding expiration.\n\
+        Section 2. Observation Window and Clock Domain Discipline. Every constituent index observation within the sixty-second settlement window is timestamped on the authoritative reference clock and reconciled against exchange receipt clocks via attested clock bridges.\n\
+        Section 3. Market Integrity, Source Outages, and Extraordinary Determinations. In the event that the primary calculation agent experiences an outage, delayed publication, or manifest calculation error during the final observation window, the Exchange Settlement Committee exercises constitutive authority under Rule 12.4 to designate a fallback settlement reference or delay final determination.\n\
+        Section 4. Clearing, Collateralization, and Fee Mechanics. Fully collateralized binary positions settle to one United States Dollar per winning contract and zero dollars per non-winning contract, net of applicable series maker and taker clearing fee schedules.\n\
+        Section 5. Late Discretion and Void Contingencies. If extraordinary market disruption prevents determination of an authoritative settlement index within the statutory cure period, the exchange may declare the contract void and return settlement collateral strictly as specified in published clearing notices.\n\
+        Section 6. Finality. Preliminary market lifecycle notices remain subject to review until a constitutive Final determination is published by Kalshi Clearing.";
+    let rule_ibkr = "Graded ForecastEx / XSP vertical spread pays exact dollar difference between strike bounds up to $5.00.";
+    let rule_fomc = "Three-way FOMC federal funds target rate decision settles to Rate cut 25bps, Rates unchanged, or Rate hike 25bps.";
+    let rule_temp =
+        "Preliminary exchange bulletin subject to formal withdrawal prior to settlement.";
+
+    let dig_kalshi = Digest::of(rule_kalshi.as_bytes());
+    let dig_ibkr = Digest::of(rule_ibkr.as_bytes());
+    let dig_fomc = Digest::of(rule_fomc.as_bytes());
+    let dig_temp = Digest::of(rule_temp.as_bytes());
+
+    let s1_payload = encode_s1rply01(
+        &[
+            ExactRat::new(65, 100).expect("0.65"),
+            ExactRat::new(25, 100).expect("0.25"),
+            ExactRat::new(5, 100).expect("0.05"),
+        ],
+        ExactRat::new(5, 100).expect("0.05"),
+    );
+
+    let dom_kalshi = ClockDomain::OriginClock {
+        origin: "kalshi".to_owned(),
+        clock_name: "exchange_utc".to_owned(),
+    };
+    let dom_host = ClockDomain::HostWallUtc {
+        host: "desk-host".to_owned(),
+    };
+    let dom_cb = ClockDomain::OriginClock {
+        origin: "coinbase".to_owned(),
+        clock_name: "spot_utc".to_owned(),
+    };
+
+    struct MultiVenueEval {
+        dig_kalshi: Digest,
+        dig_ibkr: Digest,
+        dig_fomc: Digest,
+        dig_temp: Digest,
+        s1_payload: Vec<u8>,
+        dom_kalshi: ClockDomain,
+        dom_host: ClockDomain,
+        dom_cb: ClockDomain,
+    }
+    impl RawRecordEvaluator for MultiVenueEval {
+        fn version_digest(&self) -> Digest {
+            Digest::of(b"multi-venue-roundtrip-eval-v3")
+        }
+
+        fn evaluate_record(
+            &self,
+            record: &Record,
+            _run: Option<&Run>,
+            _stream: Option<&Opened>,
+            cut_after: Cut,
+        ) -> Result<Vec<EstablishedAssertion>, DatasetError> {
+            let What::Stated { channel, .. } = &record.what else {
+                return Ok(Vec::new());
+            };
+            let inst_k = |s: i128| {
+                Some(Instant {
+                    domain: self.dom_kalshi.clone(),
+                    value_ns: 1_796_600_000_000_000_000 + s * 1_000_000_000,
+                    precision: TimePrecision::Nanoseconds,
+                })
+            };
+            let inst_cb = |s: i128| {
+                Some(Instant {
+                    domain: self.dom_cb.clone(),
+                    value_ns: 1_796_600_000_000_000_000 + (s + 60) * 1_000_000_000,
+                    precision: TimePrecision::Nanoseconds,
+                })
+            };
+            let mk = |row_id: &str,
+                      content: AssertionContent,
+                      auth: &str,
+                      writer: &str,
+                      stratum: ProvenanceStratum,
+                      subj: SubjectId,
+                      inst: Option<Instant>| EstablishedAssertion {
+                record_seq: record.seq,
+                available_at: cut_after.next,
+                row_id: row_id.to_owned(),
+                content,
+                occurrence_id: None,
+                revision_key: None,
+                permitted_source_instant: inst,
+                authority: auth.to_owned(),
+                target_mechanism_writer: writer.to_owned(),
+                stratum,
+                lineage: vec![channel.clone()],
+                subject: subj,
+                arrival: None,
+                releases_condition: None,
+            };
+
+            let s_k1 = SubjectId::new("kalshi", "KXBTC15M-TR1");
+            let s_ibkr = SubjectId::new("ibkr", "XSP-VERT-TR2");
+            let s_cb = SubjectId::new("coinbase", "BTC-USD");
+            let s_fomc = SubjectId::new("kalshi", "FOMC-3WAY-TR3");
+            let s_oos1 = SubjectId::new("kalshi", "KXBTC15M-OOS1");
+            let s_oos2 = SubjectId::new("ibkr", "MKT-OOS2-M1");
+            let s_oos3 = SubjectId::new("pmus", "MKT-OOS3-CENS");
+
+            let out = match channel.as_str() {
+                "step/bridges_and_sources" => vec![
+                    mk(
+                        "clk.bridge.k_h",
+                        AssertionContent::ClockBridgeUpdate {
+                            from_domain: self.dom_kalshi.clone(),
+                            to_domain: self.dom_host.clone(),
+                            min_offset_ns: 100_000_000_000,
+                            max_offset_ns: 100_000_000_000,
+                        },
+                        "desk",
+                        "desk",
+                        ProvenanceStratum::RecordObs,
+                        s_k1.clone(),
+                        inst_k(1),
+                    ),
+                    mk(
+                        "clk.bridge.h_cb",
+                        AssertionContent::ClockBridgeUpdate {
+                            from_domain: self.dom_host.clone(),
+                            to_domain: self.dom_cb.clone(),
+                            min_offset_ns: -40_000_000_000,
+                            max_offset_ns: -40_000_000_000,
+                        },
+                        "desk",
+                        "desk",
+                        ProvenanceStratum::RecordObs,
+                        s_cb.clone(),
+                        inst_cb(2),
+                    ),
+                    mk(
+                        "src.k1",
+                        AssertionContent::SourceBindingAdmission {
+                            authority: "kalshi".to_owned(),
+                            source_key: "rule-kxbtc15m".to_owned(),
+                            version_id: "v1".to_owned(),
+                            payload_digest: self.dig_kalshi,
+                            valid_from: None,
+                            valid_until: None,
+                            precedence: 10,
+                        },
+                        "kalshi",
+                        "kalshi",
+                        ProvenanceStratum::CorpusDecl,
+                        s_k1.clone(),
+                        inst_k(3),
+                    ),
+                    mk(
+                        "src.temp",
+                        AssertionContent::SourceBindingAdmission {
+                            authority: "kalshi".to_owned(),
+                            source_key: "rule-temp".to_owned(),
+                            version_id: "v1".to_owned(),
+                            payload_digest: self.dig_temp,
+                            valid_from: None,
+                            valid_until: None,
+                            precedence: 5,
+                        },
+                        "kalshi",
+                        "kalshi",
+                        ProvenanceStratum::CorpusDecl,
+                        s_k1.clone(),
+                        inst_k(4),
+                    ),
+                    mk(
+                        "src.ibkr",
+                        AssertionContent::SourceBindingAdmission {
+                            authority: "ibkr".to_owned(),
+                            source_key: "rule-xsp-vert".to_owned(),
+                            version_id: "v1".to_owned(),
+                            payload_digest: self.dig_ibkr,
+                            valid_from: None,
+                            valid_until: None,
+                            precedence: 10,
+                        },
+                        "ibkr",
+                        "ibkr",
+                        ProvenanceStratum::CorpusDecl,
+                        s_ibkr.clone(),
+                        inst_k(5),
+                    ),
+                    mk(
+                        "src.fomc",
+                        AssertionContent::SourceBindingAdmission {
+                            authority: "kalshi".to_owned(),
+                            source_key: "rule-fomc".to_owned(),
+                            version_id: "v1".to_owned(),
+                            payload_digest: self.dig_fomc,
+                            valid_from: None,
+                            valid_until: None,
+                            precedence: 10,
+                        },
+                        "kalshi",
+                        "kalshi",
+                        ProvenanceStratum::CorpusDecl,
+                        s_fomc.clone(),
+                        inst_k(6),
+                    ),
+                    mk(
+                        "law.atom.1",
+                        AssertionContent::LawFamilyAtomBound {
+                            atom_id: "atom:source_outage".to_owned(),
+                            law_family_digest: Digest::of(b"family-outage-v1"),
+                            max_prob_in_admitted_family: ExactRat::new(1, 20)?,
+                        },
+                        "desk",
+                        "desk",
+                        ProvenanceStratum::CorpusDecl,
+                        s_k1.clone(),
+                        inst_k(7),
+                    ),
+                ],
+                "step/ingress_all_families" => vec![
+                    mk(
+                        "cb.spot.1",
+                        AssertionContent::ReferenceQuote {
+                            value: ExactRat::from_int(90_000),
+                            unit: "USD".to_owned(),
+                            metric_kind: "spot".to_owned(),
+                        },
+                        "coinbase",
+                        "coinbase",
+                        ProvenanceStratum::RecordObs,
+                        s_cb.clone(),
+                        inst_cb(10),
+                    ),
+                    mk(
+                        "s1.reply.1",
+                        AssertionContent::SystemOneReply {
+                            question_digest: Digest::of(b"q:tr1"),
+                            request_digest: Digest::of(b"req:tr1"),
+                            reply_digest: Digest::of(&self.s1_payload),
+                            deployment_id: "baseten-bison-1".to_owned(),
+                            model_version: "bison-1".to_owned(),
+                            payload_bytes: self.s1_payload.clone(),
+                        },
+                        "system_one",
+                        "kalshi",
+                        ProvenanceStratum::NormConseq,
+                        s_k1.clone(),
+                        inst_k(12),
+                    ),
+                    mk(
+                        "cash.comp.1",
+                        AssertionContent::CashCompletion {
+                            claim_ids: vec![
+                                "leg1".to_owned(),
+                                "leg2".to_owned(),
+                                "leg3".to_owned(),
+                            ],
+                            world_id: "w-joint-1".to_owned(),
+                            payout_vector: vec![
+                                ExactRat::ONE,
+                                ExactRat::new(7, 2)?,
+                                ExactRat::new(-1, 4)?,
+                            ],
+                        },
+                        "exact",
+                        "exact",
+                        ProvenanceStratum::DefEq,
+                        s_ibkr.clone(),
+                        inst_k(13),
+                    ),
+                    mk(
+                        "acct.stmt.1",
+                        AssertionContent::AccountStatement {
+                            account_key: "kalshi:main".to_owned(),
+                            currency: "USD".to_owned(),
+                            free_cash: ExactRat::new(2269, 100)?,
+                            reserved_cash: ExactRat::new(500, 100)?,
+                            statement_digest: Digest::of(b"stmt-1"),
+                        },
+                        "kalshi",
+                        "kalshi",
+                        ProvenanceStratum::RecordObs,
+                        s_k1.clone(),
+                        inst_k(14),
+                    ),
+                ],
+                "step/withdraw_shock_books_fills_pose_train" => vec![
+                    mk(
+                        "src.withdraw.temp",
+                        AssertionContent::SourceWithdrawal {
+                            authority: "kalshi".to_owned(),
+                            source_key: "rule-temp".to_owned(),
+                            version_id: "v1".to_owned(),
+                            reason: "superseded".to_owned(),
+                        },
+                        "kalshi",
+                        "kalshi",
+                        ProvenanceStratum::CorpusDecl,
+                        s_k1.clone(),
+                        inst_k(16),
+                    ),
+                    mk(
+                        "cb.spot.2",
+                        AssertionContent::ReferenceQuote {
+                            value: ExactRat::from_int(91_250),
+                            unit: "USD".to_owned(),
+                            metric_kind: "spot".to_owned(),
+                        },
+                        "coinbase",
+                        "coinbase",
+                        ProvenanceStratum::RecordObs,
+                        s_cb.clone(),
+                        inst_cb(18),
+                    ),
+                    mk(
+                        "kalshi.tr1",
+                        AssertionContent::TradePrint {
+                            price: ExactRat::new(72, 100)?,
+                            size: ExactRat::from_int(15),
+                            aggressor_side: Some(TradeSide::Buy),
+                        },
+                        "kalshi",
+                        "kalshi",
+                        ProvenanceStratum::RecordObs,
+                        s_k1.clone(),
+                        inst_k(20),
+                    ),
+                    mk(
+                        "ibkr.ob2",
+                        AssertionContent::OrderBookSnapshot {
+                            bids: vec![
+                                (ExactRat::new(28, 100)?, ExactRat::from_int(40)),
+                                (ExactRat::new(26, 100)?, ExactRat::from_int(120)),
+                                (ExactRat::new(24, 100)?, ExactRat::from_int(300)),
+                            ],
+                            asks: vec![
+                                (ExactRat::new(32, 100)?, ExactRat::from_int(20)),
+                                (ExactRat::new(35, 100)?, ExactRat::from_int(85)),
+                            ],
+                            unit: "USD".to_owned(),
+                        },
+                        "ibkr",
+                        "ibkr",
+                        ProvenanceStratum::RecordObs,
+                        s_ibkr.clone(),
+                        inst_k(21),
+                    ),
+                    mk(
+                        "fomc.lvl",
+                        AssertionContent::OrderBookLevel {
+                            side: BookSide::Bid,
+                            price: ExactRat::new(40, 100)?,
+                            size: ExactRat::from_int(50),
+                        },
+                        "kalshi",
+                        "kalshi",
+                        ProvenanceStratum::RecordObs,
+                        s_fomc.clone(),
+                        inst_k(22),
+                    ),
+                    mk(
+                        "kalshi.ord1",
+                        AssertionContent::OrderEvent {
+                            account_key: "kalshi:main".to_owned(),
+                            client_order_id: "cid-tr1".to_owned(),
+                            venue_order_id: Some("vid-tr1".to_owned()),
+                            instrument_id: "KXBTC15M-TR1".to_owned(),
+                            side: "buy".to_owned(),
+                            limit_price: ExactRat::new(72, 100)?,
+                            requested_qty: ExactRat::from_int(2),
+                            filled_qty: ExactRat::ONE,
+                            remaining_qty: ExactRat::ONE,
+                            status: "partially_filled".to_owned(),
+                        },
+                        "kalshi",
+                        "kalshi",
+                        ProvenanceStratum::RecordObs,
+                        s_k1.clone(),
+                        inst_k(23),
+                    ),
+                    mk(
+                        "kalshi.fill1",
+                        AssertionContent::FillPosting {
+                            account_key: "kalshi:main".to_owned(),
+                            client_order_id: "cid-tr1".to_owned(),
+                            fill_id: "fill-tr1".to_owned(),
+                            instrument_id: "KXBTC15M-TR1".to_owned(),
+                            side: "buy".to_owned(),
+                            fill_price: ExactRat::new(72, 100)?,
+                            fill_qty: ExactRat::ONE,
+                            fee_charged: ExactRat::new(141, 10_000)?,
+                            balance_delta: ExactRat::new(2659, 10_000)?,
+                            currency: "USD".to_owned(),
+                        },
+                        "kalshi",
+                        "kalshi",
+                        ProvenanceStratum::RecordObs,
+                        s_k1,
+                        inst_k(24),
+                    ),
+                ],
+                "step/resolve_train" => vec![
+                    mk(
+                        "settle.k1",
+                        AssertionContent::Settlement {
+                            method: "cfb_brti_60s".to_owned(),
+                            is_preliminary: Some(false),
+                            payout: ExactRat::ONE,
+                            unit: "USD".to_owned(),
+                        },
+                        "kalshi",
+                        "kalshi",
+                        ProvenanceStratum::RecordObs,
+                        s_k1,
+                        inst_k(30),
+                    ),
+                    mk(
+                        "settle.ibkr",
+                        AssertionContent::Settlement {
+                            method: "occ_exp".to_owned(),
+                            is_preliminary: Some(false),
+                            payout: ExactRat::new(7, 2)?,
+                            unit: "USD".to_owned(),
+                        },
+                        "ibkr",
+                        "ibkr",
+                        ProvenanceStratum::RecordObs,
+                        s_ibkr,
+                        inst_k(31),
+                    ),
+                    mk(
+                        "settle.fomc",
+                        AssertionContent::Scalar(AnswerValue::Distribution(vec![
+                            ("Rate cut 25bps".to_owned(), ExactRat::new(7, 10)?),
+                            ("Rates unchanged".to_owned(), ExactRat::new(2, 10)?),
+                            ("Rate hike 25bps".to_owned(), ExactRat::new(1, 10)?),
+                        ])),
+                        "kalshi",
+                        "kalshi",
+                        ProvenanceStratum::RecordObs,
+                        s_fomc,
+                        inst_k(32),
+                    ),
+                ],
+                "step/pose_oos" => vec![
+                    mk(
+                        "src.oos1",
+                        AssertionContent::SourceBindingAdmission {
+                            authority: "kalshi".to_owned(),
+                            source_key: "rule-oos1".to_owned(),
+                            version_id: "v1".to_owned(),
+                            payload_digest: self.dig_kalshi,
+                            valid_from: None,
+                            valid_until: None,
+                            precedence: 10,
+                        },
+                        "kalshi",
+                        "kalshi",
+                        ProvenanceStratum::CorpusDecl,
+                        s_oos1.clone(),
+                        inst_k(40),
+                    ),
+                    mk(
+                        "kalshi.oos1.tr",
+                        AssertionContent::TradePrint {
+                            price: ExactRat::new(80, 100)?,
+                            size: ExactRat::from_int(30),
+                            aggressor_side: Some(TradeSide::Buy),
+                        },
+                        "kalshi",
+                        "kalshi",
+                        ProvenanceStratum::RecordObs,
+                        s_oos1.clone(),
+                        inst_k(42),
+                    ),
+                    mk(
+                        "kalshi.oos1.fill",
+                        AssertionContent::FillPosting {
+                            account_key: "kalshi:main".to_owned(),
+                            client_order_id: "cid-oos1".to_owned(),
+                            fill_id: "fill-oos1".to_owned(),
+                            instrument_id: "KXBTC15M-OOS1".to_owned(),
+                            side: "buy".to_owned(),
+                            fill_price: ExactRat::new(80, 100)?,
+                            fill_qty: ExactRat::ONE,
+                            fee_charged: ExactRat::new(112, 10_000)?,
+                            balance_delta: ExactRat::new(1888, 10_000)?,
+                            currency: "USD".to_owned(),
+                        },
+                        "kalshi",
+                        "kalshi",
+                        ProvenanceStratum::RecordObs,
+                        s_oos1,
+                        inst_k(43),
+                    ),
+                    mk(
+                        "pmus.oos3.ob",
+                        AssertionContent::OrderBookSnapshot {
+                            bids: vec![(ExactRat::new(45, 100)?, ExactRat::from_int(10))],
+                            asks: vec![(ExactRat::new(55, 100)?, ExactRat::from_int(10))],
+                            unit: "USD".to_owned(),
+                        },
+                        "pmus",
+                        "pmus",
+                        ProvenanceStratum::RecordObs,
+                        s_oos3,
+                        inst_k(44),
+                    ),
+                    mk(
+                        "ibkr.oos2.src",
+                        AssertionContent::SourceBindingAdmission {
+                            authority: "ibkr".to_owned(),
+                            source_key: "rule-oos2".to_owned(),
+                            version_id: "v1".to_owned(),
+                            payload_digest: self.dig_ibkr,
+                            valid_from: None,
+                            valid_until: None,
+                            precedence: 10,
+                        },
+                        "ibkr",
+                        "ibkr",
+                        ProvenanceStratum::CorpusDecl,
+                        s_oos2,
+                        inst_k(45),
+                    ),
+                ],
+                "step/resolve_oos" => vec![
+                    mk(
+                        "settle.oos1",
+                        AssertionContent::Settlement {
+                            method: "cfb_brti_60s".to_owned(),
+                            is_preliminary: Some(false),
+                            payout: ExactRat::ONE,
+                            unit: "USD".to_owned(),
+                        },
+                        "kalshi",
+                        "kalshi",
+                        ProvenanceStratum::RecordObs,
+                        s_oos1,
+                        inst_k(55),
+                    ),
+                    mk(
+                        "settle.oos2",
+                        AssertionContent::Settlement {
+                            method: "occ_exp".to_owned(),
+                            is_preliminary: Some(false),
+                            payout: ExactRat::ZERO,
+                            unit: "USD".to_owned(),
+                        },
+                        "ibkr",
+                        "ibkr",
+                        ProvenanceStratum::RecordObs,
+                        s_oos2,
+                        inst_k(56),
+                    ),
+                ],
+                _ => Vec::new(),
+            };
+            Ok(out)
+        }
+    }
+
+    struct MultiVenuePosingRule {
+        emitted_train: AtomicU64,
+        emitted_oos: AtomicU64,
+    }
+    impl PosingRule for MultiVenuePosingRule {
+        fn rule_id(&self) -> &str {
+            "multi_venue.canonical_roundtrip"
+        }
+        fn rule_version(&self) -> &str {
+            "v3"
+        }
+        fn rule_digest(&self) -> Digest {
+            Digest::of(b"multi-venue-posing-rule-v3")
+        }
+        fn propose_posings(
+            &self,
+            permitted_view: &PermittedAssertionView<'_>,
+            next_posing_id: &mut u64,
+        ) -> Result<Vec<PosingProposal>, DatasetError> {
+            let mut out = Vec::new();
+            let has_tr1_fill = permitted_view
+                .entries()
+                .iter()
+                .any(|e| e.row_id() == "kalshi.fill1");
+            if has_tr1_fill && self.emitted_train.swap(1, Ordering::SeqCst) == 0 {
+                let id1 = *next_posing_id;
+                *next_posing_id += 1;
+                out.push(PosingProposal {
+                    id: dataset::objects::PosingId(id1),
+                    query: Query {
+                        id: QueryId(id1),
+                        schema_kind: "cross_venue.binary".to_owned(),
+                        subjects: vec![
+                            SubjectId::new("kalshi", "KXBTC15M-TR1"),
+                            SubjectId::new("coinbase", "BTC-USD"),
+                        ],
+                        answer_type: AnswerType::Boolean,
+                        target: ValidTimeTarget::Continuation { horizon_ns: None },
+                    },
+                    version_rule: VersionRule::FixedAtInputCut,
+                    posing_rule_id: self.rule_id().to_owned(),
+                    posing_rule_version: self.rule_version().to_owned(),
+                    desk_action: None,
+                });
+                let id2 = *next_posing_id;
+                *next_posing_id += 1;
+                out.push(PosingProposal {
+                    id: dataset::objects::PosingId(id2),
+                    query: Query {
+                        id: QueryId(id2),
+                        schema_kind: "ibkr.graded".to_owned(),
+                        subjects: vec![SubjectId::new("ibkr", "XSP-VERT-TR2")],
+                        answer_type: AnswerType::GradedRational {
+                            unit: "USD".to_owned(),
+                        },
+                        target: ValidTimeTarget::Continuation { horizon_ns: None },
+                    },
+                    version_rule: VersionRule::FixedAtInputCut,
+                    posing_rule_id: self.rule_id().to_owned(),
+                    posing_rule_version: self.rule_version().to_owned(),
+                    desk_action: None,
+                });
+                let id3 = *next_posing_id;
+                *next_posing_id += 1;
+                out.push(PosingProposal {
+                    id: dataset::objects::PosingId(id3),
+                    query: Query {
+                        id: QueryId(id3),
+                        schema_kind: "fomc.distribution".to_owned(),
+                        subjects: vec![SubjectId::new("kalshi", "FOMC-3WAY-TR3")],
+                        answer_type: AnswerType::Distribution {
+                            labels: vec![
+                                "Rate cut 25bps".to_owned(),
+                                "Rates unchanged".to_owned(),
+                                "Rate hike 25bps".to_owned(),
+                            ],
+                        },
+                        target: ValidTimeTarget::Continuation { horizon_ns: None },
+                    },
+                    version_rule: VersionRule::FixedAtInputCut,
+                    posing_rule_id: self.rule_id().to_owned(),
+                    posing_rule_version: self.rule_version().to_owned(),
+                    desk_action: None,
+                });
+            }
+            let has_oos = permitted_view
+                .entries()
+                .iter()
+                .any(|e| e.row_id() == "ibkr.oos2.src");
+            if has_oos && self.emitted_oos.swap(1, Ordering::SeqCst) == 0 {
+                for (schema, subj) in [
+                    ("oos.binary", SubjectId::new("kalshi", "KXBTC15M-OOS1")),
+                    ("oos.minute_one", SubjectId::new("ibkr", "MKT-OOS2-M1")),
+                    ("oos.censored", SubjectId::new("pmus", "MKT-OOS3-CENS")),
+                ] {
+                    let id = *next_posing_id;
+                    *next_posing_id += 1;
+                    out.push(PosingProposal {
+                        id: dataset::objects::PosingId(id),
+                        query: Query {
+                            id: QueryId(id),
+                            schema_kind: schema.to_owned(),
+                            subjects: vec![subj],
+                            answer_type: AnswerType::Boolean,
+                            target: ValidTimeTarget::Continuation { horizon_ns: None },
+                        },
+                        version_rule: VersionRule::FixedAtInputCut,
+                        posing_rule_id: self.rule_id().to_owned(),
+                        posing_rule_version: self.rule_version().to_owned(),
+                        desk_action: None,
+                    });
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    struct MultiVenueAssessor;
+    impl RestrictedAssessor for MultiVenueAssessor {
+        fn assessor_digest(&self) -> Digest {
+            Digest::of(b"multi-venue-assessor-v3")
+        }
+        fn assess_posing(
+            &self,
+            posing: &PosingProposal,
+            _posing_permitted_step: u64,
+            permitted_view: &PermittedAssertionView<'_>,
+            _permitted_coverage: &PermittedCoverageSummary,
+        ) -> Result<EvaluatedPermittedQuery, DatasetError> {
+            let subj = &posing.query.subjects[0];
+            for e in permitted_view.entries() {
+                if e.subject() != subj {
+                    continue;
+                }
+                match e.content() {
+                    AssertionContent::Settlement {
+                        payout,
+                        is_preliminary: Some(false),
+                        unit,
+                        ..
+                    } => {
+                        let val = match posing.query.answer_type {
+                            AnswerType::Boolean => AnswerValue::Boolean(*payout == ExactRat::ONE),
+                            AnswerType::GradedRational { .. } => AnswerValue::GradedRational {
+                                value: *payout,
+                                unit: unit.clone(),
+                            },
+                            AnswerType::Instant
+                            | AnswerType::Symbol { .. }
+                            | AnswerType::CashCompletionVector { .. }
+                            | AnswerType::Distribution { .. } => {
+                                AnswerValue::Boolean(*payout == ExactRat::ONE)
+                            }
+                        };
+                        return Ok(EvaluatedPermittedQuery {
+                            support: PermittedSupport::Established {
+                                value: val,
+                                finality: PermittedFinality::Final {
+                                    authority_rule: "official.settlement".to_owned(),
+                                    finality_projected_indices: vec![e.projected_index()],
+                                },
+                            },
+                            censoring: PermittedCensoring::Uncensored,
+                            coverage_refs: Vec::new(),
+                            evidence_projected_indices: vec![e.projected_index()],
+                            authority_lineage: vec![e.authority().to_owned()],
+                        });
+                    }
+                    AssertionContent::Scalar(AnswerValue::Distribution(entries)) => {
+                        return Ok(EvaluatedPermittedQuery {
+                            support: PermittedSupport::Established {
+                                value: AnswerValue::Distribution(entries.clone()),
+                                finality: PermittedFinality::Final {
+                                    authority_rule: "official.fomc".to_owned(),
+                                    finality_projected_indices: vec![e.projected_index()],
+                                },
+                            },
+                            censoring: PermittedCensoring::Uncensored,
+                            coverage_refs: Vec::new(),
+                            evidence_projected_indices: vec![e.projected_index()],
+                            authority_lineage: vec![e.authority().to_owned()],
+                        });
+                    }
+                    AssertionContent::Scalar(_)
+                    | AssertionContent::CashCompletion { .. }
+                    | AssertionContent::Settlement { .. }
+                    | AssertionContent::OrderBookLevel { .. }
+                    | AssertionContent::TradePrint { .. }
+                    | AssertionContent::CoverageUpdate { .. }
+                    | AssertionContent::ClockBridgeUpdate { .. }
+                    | AssertionContent::Trigger { .. }
+                    | AssertionContent::StructuredSchema { .. }
+                    | AssertionContent::WeightActivationAuthorization { .. }
+                    | AssertionContent::TransformAttestation { .. }
+                    | AssertionContent::SourceBindingAdmission { .. }
+                    | AssertionContent::SourceWithdrawal { .. }
+                    | AssertionContent::SystemOneReply { .. }
+                    | AssertionContent::OrderBookSnapshot { .. }
+                    | AssertionContent::ReferenceQuote { .. }
+                    | AssertionContent::AccountStatement { .. }
+                    | AssertionContent::OrderEvent { .. }
+                    | AssertionContent::FillPosting { .. }
+                    | AssertionContent::ForecastIssuance { .. }
+                    | AssertionContent::LawFamilyAtomBound { .. } => {}
+                }
+            }
+            Ok(EvaluatedPermittedQuery {
+                support: PermittedSupport::Enclosure {
+                    lower: Some(ExactRat::ZERO),
+                    upper: Some(ExactRat::ONE),
+                    compatible_values: None,
+                    open_premises: Vec::new(),
+                },
+                censoring: PermittedCensoring::RightCensored {
+                    still_due_horizon: None,
+                    prior_absence_evidence: None,
+                },
+                coverage_refs: Vec::new(),
+                evidence_projected_indices: Vec::new(),
+                authority_lineage: Vec::new(),
+            })
+        }
+    }
+
+    let eval = MultiVenueEval {
+        dig_kalshi,
+        dig_ibkr,
+        dig_fomc,
+        dig_temp,
+        s1_payload,
+        dom_kalshi,
+        dom_host,
+        dom_cb,
+    };
+    let assessor = MultiVenueAssessor;
+    let rule = MultiVenuePosingRule {
+        emitted_train: AtomicU64::new(0),
+        emitted_oos: AtomicU64::new(0),
+    };
+    let mut fold = Fold::unrestricted(&eval, &assessor, &rule);
+
+    let step_channels = [
+        ("step/bridges_and_sources", 1_796_600_005u64),
+        ("step/ingress_all_families", 1_796_600_010u64),
+        (
+            "step/withdraw_shock_books_fills_pose_train",
+            1_796_600_020u64,
+        ),
+        ("step/resolve_train", 1_796_600_035u64),
+        ("step/pose_oos", 1_796_600_045u64),
+        ("step/resolve_oos", 1_796_600_060u64),
+    ];
+
+    let mut jsonl_lines = Vec::new();
+    let r0 = Record {
+        seq: Seq(0),
+        at: stamp(1_796_600_000, 1_000),
+        what: What::Began(at_receipt_run(900)),
+    };
+    let b0 = fold.step_record_transition(&r0).expect("b0");
+    let blobs_init = [
+        (dig_kalshi, rule_kalshi),
+        (dig_ibkr, rule_ibkr),
+        (dig_fomc, rule_fomc),
+        (dig_temp, rule_temp),
+    ];
+    jsonl_lines.push(
+        b0.to_jsonl_line(&InformationTerm::Unrestricted, &[], &blobs_init)
+            .expect("line 0"),
+    );
+
+    for (idx, &(ch, wall_ns)) in step_channels.iter().enumerate() {
+        let seq_n = u64::try_from(idx + 1).expect("seq");
+        let rec = Record {
+            seq: Seq(seq_n),
+            at: stamp(wall_ns, (seq_n + 1) * 1_000),
+            what: What::Stated {
+                run: RunId(Seq(0)),
+                channel: ch.to_owned(),
+                bytes: Vec::new(),
+            },
+        };
+        let batch = fold.step_record_transition(&rec).expect("step");
+        if ch == "step/resolve_train" || ch == "step/resolve_oos" {
+            let pids: Vec<_> = fold.dataset().posings().keys().copied().collect();
+            for pid in pids {
+                fold.assess_at_current_cut(pid, None, None)
+                    .expect("assess at current cut");
+            }
+        }
+        let mut new_refs = Vec::new();
+        for &pid in fold.dataset().posings().keys() {
+            for a in fold.dataset().assessments_for(pid) {
+                if a.evaluation_cut == batch.tape_cut {
+                    new_refs.push(a);
+                }
+            }
+        }
+        jsonl_lines.push(
+            batch
+                .to_jsonl_line(&InformationTerm::Unrestricted, &new_refs, &[])
+                .expect("serialize batch"),
+        );
+    }
+
+    assert_eq!(jsonl_lines.len(), 7);
+    assert_eq!(fold.dataset().posings().len(), 6);
+    assert_eq!(fold.dataset().recorded_law_atoms().len(), 1);
+    let full_jsonl = format!("{}\n", jsonl_lines.join("\n"));
+    assert!(full_jsonl.contains("\"kind\":\"OrderBookSnapshot\""));
+    assert!(full_jsonl.contains("\"kind\":\"SystemOneReply\""));
+    assert!(full_jsonl.contains("\"kind\":\"CashCompletion\""));
+    assert!(full_jsonl.contains("\"kind\":\"AccountStatement\""));
+    assert!(full_jsonl.contains("\"kind\":\"FillPosting\""));
+    assert!(full_jsonl.contains("\"kind\":\"ReferenceQuote\""));
+    assert!(full_jsonl.contains("\"kind\":\"SourceWithdrawal\""));
+    assert!(full_jsonl.contains("\"kind\":\"LawFamilyAtomBound\""));
+    assert!(full_jsonl.contains("\"kind\":\"Distribution\""));
+
+    if let Ok(out_path) = std::env::var("SEMARB_WRITE_CANONICAL_EXPORT_JSONL") {
+        std::fs::write(&out_path, full_jsonl.as_bytes()).expect("write canonical export jsonl");
+    }
+}
