@@ -1,7 +1,7 @@
 # Everything that runs: one workspace, one binary, one configuration.
 [workspace]
 resolver = "2"
-members = ["exact", "tape", "codec", "dataset", "desk"]
+members = ["exact", "tape", "codec", "dataset", "reading", "desk"]
 
 [workspace.package]
 version = "0.0.0"
