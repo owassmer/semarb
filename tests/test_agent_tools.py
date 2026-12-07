@@ -196,18 +196,38 @@ def test_digest_reads_an_open_segment_to_its_last_whole_line(tmp_path: Path) -> 
 
 
 def test_digest_with_closed_leaves_out_open_segments(tmp_path: Path) -> None:
-    (tmp_path / "a.jsonl.zst").write_bytes(closed(lines_bytes([HEADER])))
-    (tmp_path / "b.jsonl.zst").write_bytes(opened(lines_bytes([HEADER])))
+    (tmp_path / "records-1.jsonl.zst").write_bytes(closed(lines_bytes([HEADER])))
+    (tmp_path / "records-2.jsonl.zst").write_bytes(opened(lines_bytes([HEADER])))
     done = run_tool("record_tape_digest.py", "--closed", tmp_path)
     assert done.returncode == 0, done.stdout + done.stderr
-    assert [line.split("  ")[0] for line in done.stdout.splitlines()] == ["a.jsonl.zst"]
+    assert [line.split("  ")[0] for line in done.stdout.splitlines()] == ["records-1.jsonl.zst"]
+
+
+def test_digest_reads_the_segments_desk_reads_in_the_order_of_their_instants(tmp_path: Path) -> None:
+    for name in ("records-10.jsonl.zst", "records-9.jsonl.zst", "other.jsonl.zst", "records-x.jsonl.zst"):
+        (tmp_path / name).write_bytes(closed(lines_bytes([HEADER])))
+    (tmp_path / "records-11.jsonl.zst.d").mkdir()
+    done = run_tool("record_tape_digest.py", tmp_path)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert [line.split("  ")[0] for line in done.stdout.splitlines()] == ["records-9.jsonl.zst", "records-10.jsonl.zst"]
+
+
+def test_digest_leaves_a_segment_open_in_the_other_reading_outside_the_comparison(tmp_path: Path) -> None:
+    (tmp_path / "records-1.jsonl.zst").write_bytes(closed(lines_bytes([HEADER])))
+    ours = run_tool("record_tape_digest.py", tmp_path).stdout.splitlines()[0]
+    theirs = tmp_path.parent / f"{tmp_path.name}-theirs.txt"
+    theirs.write_text(ours.replace("  closed  ", "  open  ") + "\n", encoding="utf-8")
+    done = run_tool("record_tape_digest.py", "--closed", tmp_path, theirs)
+    lines = done.stdout.splitlines()
+    assert "open in one reader's reading, outside the comparison" in lines[0]
+    assert lines[1].startswith("0 closed segments compared")
 
 
 def test_digest_compares_with_another_readers_lines(tmp_path: Path) -> None:
     segments = tmp_path / "segments"
     segments.mkdir()
-    for name in ("a", "b", "c"):
-        (segments / f"{name}.jsonl.zst").write_bytes(closed(lines_bytes([HEADER, [1, 2, "o", name, "f"]])))
+    for name in ("1", "2", "3"):
+        (segments / f"records-{name}.jsonl.zst").write_bytes(closed(lines_bytes([HEADER, [1, 2, "o", name, "f"]])))
     ours = run_tool("record_tape_digest.py", "--closed", segments).stdout.splitlines()
     theirs = tmp_path / "theirs.txt"
     theirs.write_text(ours[0] + "\n" + ours[1].replace("sha256 ", "sha256 0") + "\n", encoding="utf-8")

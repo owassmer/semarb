@@ -2,8 +2,9 @@
 
 Usage: record_tape_digest.py [--closed] PATH [OTHER]
 
-PATH is one segment or a directory of them, read in name order. A segment is one zstd frame of JSON
-lines, each ended by a newline. For each segment it prints
+PATH is one segment or a directory of them. In a directory the segments are the files named
+`records-<digits>.jsonl.zst`, read in the order of the instant the digits give; anything else there
+is no segment. A segment is one zstd frame of JSON lines, each ended by a newline. For each segment it prints
 
     NAME  pid P  records R  markers M  END  sha256 HEX  keeps K1,K2
 
@@ -38,9 +39,9 @@ integer is 8 bytes little-endian unsigned (u64).
   marker:  0x41; available_wall_ns; available_monotonic_ns
 
 With OTHER, a file of another reader's lines of the same form, each closed segment's line is
-followed by whether OTHER has the same line for it. A fault on either side, an open segment, and a
-segment OTHER has no line for (one closed after OTHER was written) are outside the comparison and
-said so. The last line counts the segments compared and those that agree.
+followed by whether OTHER has the same line for it. A fault on either side, a segment open in either
+reader's reading, and a segment OTHER has no line for (one closed after OTHER was written) are
+outside the comparison and said so. The last line counts the segments compared and those that agree.
 
 Read-only. The segments are streamed; nothing is written.
 """
@@ -51,6 +52,7 @@ import base64
 import binascii
 import hashlib
 import json
+import re
 import struct
 import sys
 from pathlib import Path
@@ -63,6 +65,7 @@ MONOTONIC_CLOCK = "nanoseconds of this host's monotonic clock, time.monotonic_ns
 HEADER_KEYS = {"record_tape", "fields", "host_pid", "wall_clock", "monotonic_clock"}
 MARKER_KEYS = {"available_wall_ns", "available_monotonic_ns"}
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+SEGMENT_NAME = re.compile(r"records-(\d+)\.jsonl\.zst")
 U64 = 1 << 64
 
 
@@ -236,7 +239,11 @@ def main() -> None:
     if not 1 <= len(args) <= 2:
         raise SystemExit(__doc__)
     path = Path(args[0])
-    segments = sorted(path.glob("*.jsonl.zst")) if path.is_dir() else [path]
+    if path.is_dir():
+        segments = [p for p in path.iterdir() if p.is_file() and SEGMENT_NAME.fullmatch(p.name)]
+        segments.sort(key=lambda p: int(SEGMENT_NAME.fullmatch(p.name).group(1)))
+    else:
+        segments = [path]
     other = None
     if len(args) > 1:
         other = {}
@@ -262,8 +269,8 @@ def main() -> None:
             print(f"{segment.name}  {found}  not in the other reader's file, outside the comparison")
         elif found.startswith("fault") or (theirs or "").startswith("fault"):
             print(f"{segment.name}  {found}  outside the comparison: the other reader has {theirs!r}")
-        elif " closed " not in f" {found} ":
-            print(f"{segment.name}  {found}  open, outside the comparison")
+        elif " closed " not in f" {found} " or " closed " not in f" {theirs} ":
+            print(f"{segment.name}  {found}  open in one reader's reading, outside the comparison: the other has {theirs!r}")
         elif theirs == found:
             same += 1
             compared += 1
