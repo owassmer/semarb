@@ -74,6 +74,7 @@ use crate::instant::{civil, counted, Date, Offset, Time, TimeOfDay, UtcInstant};
 use crate::name::{Clock, Scoped};
 use crate::num::{Int, Mag, Sign, Q};
 use crate::opt::Opt;
+use crate::row::Row;
 use crate::schema::Digest;
 use crate::text::Text;
 use crate::tree::{held_under, Held, Member, Node, Segment};
@@ -1419,6 +1420,13 @@ pub(crate) fn fit_group(group: &Group, root: &Node) -> Fitted {
             }
         }
     }
+}
+
+/// Whether a frame is the message a row describes: what it binds, or that it is not, with a
+/// place. Every place the row names is one its groups have, which is what makes the reading
+/// of each a reading of something that is there.
+pub fn fit(described: &Row, root: &Node) -> Fitted {
+    fit_group(&described.written().message, root)
 }
 
 fn kind_among(kinds: &[Told], node: &Node) -> Entry {

@@ -34,6 +34,7 @@ pub mod instant;
 pub mod name;
 pub mod num;
 pub mod opt;
+pub mod row;
 pub mod schema;
 pub mod text;
 pub mod tree;

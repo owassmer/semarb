@@ -195,6 +195,13 @@ pub struct Group {
     pub instants: Vec<Instant>,
 }
 
+/// The description of one kind of message, as it is written: a proposal, which anyone may put
+/// together. `row::compile` is what makes one a row.
+pub struct Description {
+    /// The message, whole: its shape, and the instants made of what the shape binds.
+    pub message: Group,
+}
+
 /// What a kind of message is, at one node of its frame.
 pub enum Shape {
     /// An object of these members, and of what else its source's protocol provides for.
