@@ -1,0 +1,20 @@
+# The proved crate: the schema, the evidence, the laws, the bindings, the checkers.
+# No dependencies. Charon and Aeneas translate it whole, and Lean proves the model equal to World/.
+[package]
+name = "exact"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# A law has no failure case, a value of a type is a thing that can exist, and a unit is a type.
+[lints.clippy]
+question_mark_used = "deny"
+wildcard_enum_match_arm = "deny"
+match_wildcard_for_single_variants = "deny"
+as_conversions = "deny"
+float_arithmetic = "deny"
+disallowed_methods = "deny"
+disallowed_types = "deny"

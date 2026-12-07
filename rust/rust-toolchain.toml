@@ -1,0 +1,4 @@
+# The one compiler for the release and for extraction: the nightly Charon e24d7237 pins.
+[toolchain]
+channel = "nightly-2026-11-25"
+components = ["clippy", "rustfmt"]

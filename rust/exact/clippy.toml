@@ -1,0 +1,57 @@
+# What `exact` may not call or name.
+
+disallowed-methods = [
+    # A default is a gap carried as a value.
+    { path = "core::option::Option::unwrap_or", reason = "a default is a gap carried as a value" },
+    { path = "core::option::Option::unwrap_or_else", reason = "a default is a gap carried as a value" },
+    { path = "core::option::Option::unwrap_or_default", reason = "a default is a gap carried as a value" },
+    { path = "core::result::Result::unwrap_or", reason = "a default is a gap carried as a value" },
+    { path = "core::result::Result::unwrap_or_else", reason = "a default is a gap carried as a value" },
+    { path = "core::result::Result::unwrap_or_default", reason = "a default is a gap carried as a value" },
+    { path = "core::result::Result::ok", reason = "it drops the refusal and the part to fetch" },
+
+    # Aeneas's step lemma for a signed checked operation says nothing of its result
+    # (nightly-2026.12.06-7d2dc39). `Q` is sign and magnitude over unsigned words.
+    "i8::checked_add", "i8::checked_sub", "i8::checked_mul", "i8::checked_div", "i8::checked_rem",
+    "i16::checked_add", "i16::checked_sub", "i16::checked_mul", "i16::checked_div", "i16::checked_rem",
+    "i32::checked_add", "i32::checked_sub", "i32::checked_mul", "i32::checked_div", "i32::checked_rem",
+    "i64::checked_add", "i64::checked_sub", "i64::checked_mul", "i64::checked_div", "i64::checked_rem",
+    "i128::checked_add", "i128::checked_sub", "i128::checked_mul", "i128::checked_div", "i128::checked_rem",
+    "isize::checked_add", "isize::checked_sub", "isize::checked_mul", "isize::checked_div", "isize::checked_rem",
+
+    # Exact arithmetic stays in range or promotes. It never wraps and never saturates.
+    "u8::wrapping_add", "u8::wrapping_sub", "u8::wrapping_mul", "u8::wrapping_neg", "u8::wrapping_div", "u8::wrapping_rem", "u8::wrapping_shl", "u8::wrapping_shr", "u8::wrapping_pow",
+    "u16::wrapping_add", "u16::wrapping_sub", "u16::wrapping_mul", "u16::wrapping_neg", "u16::wrapping_div", "u16::wrapping_rem", "u16::wrapping_shl", "u16::wrapping_shr", "u16::wrapping_pow",
+    "u32::wrapping_add", "u32::wrapping_sub", "u32::wrapping_mul", "u32::wrapping_neg", "u32::wrapping_div", "u32::wrapping_rem", "u32::wrapping_shl", "u32::wrapping_shr", "u32::wrapping_pow",
+    "u64::wrapping_add", "u64::wrapping_sub", "u64::wrapping_mul", "u64::wrapping_neg", "u64::wrapping_div", "u64::wrapping_rem", "u64::wrapping_shl", "u64::wrapping_shr", "u64::wrapping_pow",
+    "u128::wrapping_add", "u128::wrapping_sub", "u128::wrapping_mul", "u128::wrapping_neg", "u128::wrapping_div", "u128::wrapping_rem", "u128::wrapping_shl", "u128::wrapping_shr", "u128::wrapping_pow",
+    "usize::wrapping_add", "usize::wrapping_sub", "usize::wrapping_mul", "usize::wrapping_neg", "usize::wrapping_div", "usize::wrapping_rem", "usize::wrapping_shl", "usize::wrapping_shr", "usize::wrapping_pow",
+    "i8::wrapping_add", "i8::wrapping_sub", "i8::wrapping_mul", "i8::wrapping_neg", "i8::wrapping_div", "i8::wrapping_rem", "i8::wrapping_shl", "i8::wrapping_shr", "i8::wrapping_pow", "i8::wrapping_abs",
+    "i16::wrapping_add", "i16::wrapping_sub", "i16::wrapping_mul", "i16::wrapping_neg", "i16::wrapping_div", "i16::wrapping_rem", "i16::wrapping_shl", "i16::wrapping_shr", "i16::wrapping_pow", "i16::wrapping_abs",
+    "i32::wrapping_add", "i32::wrapping_sub", "i32::wrapping_mul", "i32::wrapping_neg", "i32::wrapping_div", "i32::wrapping_rem", "i32::wrapping_shl", "i32::wrapping_shr", "i32::wrapping_pow", "i32::wrapping_abs",
+    "i64::wrapping_add", "i64::wrapping_sub", "i64::wrapping_mul", "i64::wrapping_neg", "i64::wrapping_div", "i64::wrapping_rem", "i64::wrapping_shl", "i64::wrapping_shr", "i64::wrapping_pow", "i64::wrapping_abs",
+    "i128::wrapping_add", "i128::wrapping_sub", "i128::wrapping_mul", "i128::wrapping_neg", "i128::wrapping_div", "i128::wrapping_rem", "i128::wrapping_shl", "i128::wrapping_shr", "i128::wrapping_pow", "i128::wrapping_abs",
+    "isize::wrapping_add", "isize::wrapping_sub", "isize::wrapping_mul", "isize::wrapping_neg", "isize::wrapping_div", "isize::wrapping_rem", "isize::wrapping_shl", "isize::wrapping_shr", "isize::wrapping_pow", "isize::wrapping_abs",
+    "u8::saturating_add", "u8::saturating_sub", "u8::saturating_mul", "u8::saturating_div", "u8::saturating_pow",
+    "u16::saturating_add", "u16::saturating_sub", "u16::saturating_mul", "u16::saturating_div", "u16::saturating_pow",
+    "u32::saturating_add", "u32::saturating_sub", "u32::saturating_mul", "u32::saturating_div", "u32::saturating_pow",
+    "u64::saturating_add", "u64::saturating_sub", "u64::saturating_mul", "u64::saturating_div", "u64::saturating_pow",
+    "u128::saturating_add", "u128::saturating_sub", "u128::saturating_mul", "u128::saturating_div", "u128::saturating_pow",
+    "usize::saturating_add", "usize::saturating_sub", "usize::saturating_mul", "usize::saturating_div", "usize::saturating_pow",
+    "i8::saturating_add", "i8::saturating_sub", "i8::saturating_mul", "i8::saturating_div", "i8::saturating_pow", "i8::saturating_neg", "i8::saturating_abs",
+    "i16::saturating_add", "i16::saturating_sub", "i16::saturating_mul", "i16::saturating_div", "i16::saturating_pow", "i16::saturating_neg", "i16::saturating_abs",
+    "i32::saturating_add", "i32::saturating_sub", "i32::saturating_mul", "i32::saturating_div", "i32::saturating_pow", "i32::saturating_neg", "i32::saturating_abs",
+    "i64::saturating_add", "i64::saturating_sub", "i64::saturating_mul", "i64::saturating_div", "i64::saturating_pow", "i64::saturating_neg", "i64::saturating_abs",
+    "i128::saturating_add", "i128::saturating_sub", "i128::saturating_mul", "i128::saturating_div", "i128::saturating_pow", "i128::saturating_neg", "i128::saturating_abs",
+    "isize::saturating_add", "isize::saturating_sub", "isize::saturating_mul", "isize::saturating_div", "isize::saturating_pow", "isize::saturating_neg", "isize::saturating_abs",
+]
+
+disallowed-types = [
+    { path = "alloc::string::String", reason = "a name is a typed identifier and a kind is an enum" },
+    { path = "alloc::collections::BTreeMap", reason = "Aeneas models it by axioms; a finite map is `table::Table` or `table::Sorted`" },
+    { path = "alloc::collections::BTreeSet", reason = "Aeneas models it by axioms; a finite map is `table::Table` or `table::Sorted`" },
+    { path = "alloc::rc::Rc", reason = "shared ownership is outside what Aeneas translates" },
+    { path = "alloc::sync::Arc", reason = "shared ownership is outside what Aeneas translates" },
+    { path = "core::cell::Cell", reason = "a read cannot disturb the state" },
+    { path = "core::cell::RefCell", reason = "a read cannot disturb the state" },
+]

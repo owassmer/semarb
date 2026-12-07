@@ -5,6 +5,7 @@ __pycache__/
 .hypothesis/
 .DS_Store
 lean/.lake/
+rust/target/
 lean/lake-manifest.json
 semarb.egg-info/
 .env

@@ -1,0 +1,21 @@
+# Everything that runs: one workspace, one binary, one configuration.
+[workspace]
+resolver = "2"
+members = ["exact"]
+
+[workspace.package]
+version = "0.0.0"
+# The edition every probe went through Charon and Aeneas in.
+edition = "2021"
+publish = false
+
+# The release configuration. The gate builds the binary and extracts the proved crate's model in
+# this profile, so a proof is of the function that ships. With overflow checks off, plain addition
+# extracts as wrapping addition; with them on it extracts as checked addition and the binary panics
+# where the model fails.
+[profile.release]
+overflow-checks = true
+codegen-units = 1
+
+[profile.dev]
+overflow-checks = true
