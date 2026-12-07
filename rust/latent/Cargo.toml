@@ -1,0 +1,21 @@
+# The Centre (`rust/latent`): learned canonical realization Z* = W / ~_{Q,T}.
+#
+# Realizes all 6 pillars of `lean/SemArb/Realization/Latent.lean` (605 lines) and
+# `docs/NORTH_STAR_AND_REALITY.md` §2 in pure `#![forbid(unsafe_code)]` Rust with
+# exact tensor-for-tensor parity against `model/` (`mlx` Metal GPU autodiff + pretrained
+# semantic backbones `bge-small-en-v1.5` ONNX CoreML / `bison-1` / Gemma 4 31B).
+[package]
+name = "latent"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+codec = { path = "../codec" }
+dataset = { path = "../dataset" }
+reading = { path = "../reading" }
+sha2 = "0.10"
+tape = { path = "../tape" }
+
+[lints]
+workspace = true
