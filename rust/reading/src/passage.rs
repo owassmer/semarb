@@ -12,7 +12,8 @@
 
 use std::collections::BTreeMap;
 
-use dataset::clock::Instant;
+use dataset::clock::{ClockId, ClockInstant};
+use dataset::num_util::{hash_int, hash_precision};
 use sha2::{Digest as _, Sha256};
 use tape::record::Digest;
 
@@ -56,8 +57,8 @@ pub enum SourceStatus {
 pub struct SourceVersionBinding {
     pub id: WriterScopedSourceId,
     pub payload_digest: Digest,
-    pub valid_from: Option<Instant>,
-    pub valid_until: Option<Instant>,
+    pub valid_from: Option<ClockInstant>,
+    pub valid_until: Option<ClockInstant>,
     pub precedence: u32,
     pub status: SourceStatus,
     /// Optional extraction provenance digest when bytes represent a transcript extracted from an
@@ -246,37 +247,33 @@ fn hash_str(h: &mut Sha256, s: &str) {
     h.update(s.as_bytes());
 }
 
-fn hash_opt_instant(h: &mut Sha256, opt: Option<&Instant>) {
+fn hash_opt_instant(h: &mut Sha256, opt: Option<&ClockInstant>) {
     match opt {
         Some(inst) => {
             h.update([1u8]);
-            match &inst.domain {
-                dataset::clock::ClockDomain::HostMonotonic {
+            match &inst.clock {
+                ClockId::ExactClock { registry, code } => {
+                    h.update([0u8]);
+                    h.update(u64::try_from(registry.len()).expect("len").to_le_bytes());
+                    h.update(registry);
+                    h.update(u64::try_from(code.len()).expect("len").to_le_bytes());
+                    h.update(code);
+                }
+                ClockId::HostMonotonic {
                     host_boot,
                     clock_name,
                 } => {
-                    h.update([0u8]);
+                    h.update([1u8]);
                     hash_str(h, host_boot);
                     hash_str(h, clock_name);
                 }
-                dataset::clock::ClockDomain::HostWallUtc { host } => {
-                    h.update([1u8]);
+                ClockId::HostWallUtc { host } => {
+                    h.update([2u8]);
                     hash_str(h, host);
                 }
-                dataset::clock::ClockDomain::OriginClock { origin, clock_name } => {
-                    h.update([2u8]);
-                    hash_str(h, origin);
-                    hash_str(h, clock_name);
-                }
             }
-            h.update(inst.value_ns.to_le_bytes());
-            let prec_tag = match inst.precision {
-                dataset::clock::TimePrecision::Seconds => 0u8,
-                dataset::clock::TimePrecision::Milliseconds => 1u8,
-                dataset::clock::TimePrecision::Microseconds => 2u8,
-                dataset::clock::TimePrecision::Nanoseconds => 3u8,
-            };
-            h.update([prec_tag]);
+            hash_int(h, &inst.ticks_ns);
+            hash_precision(h, &inst.precision);
         }
         None => h.update([0u8]),
     }

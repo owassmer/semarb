@@ -1,28 +1,24 @@
-//! The dataset fold, realized from canonical realization (`2026-12-07-dataset-fold.md`).
+//! Kernel-native dataset fold (`2026-12-07-dataset-fold.md`, `2026-12-07-lcf-kernel-spec.md`).
 //!
-//! The fold reconstructs each input at its recorded cut and assesses its typed target at each
-//! evaluation cut the measurement requires. It holds references to evidence on the canonical
-//! `tape`, never copies payloads into feature tables, and grows **zero private `Establishes`
-//! evaluator**: evidence evaluation enters through the single [`evaluator::EvidenceEvaluator`]
-//! contract so `exact`'s verified evaluator plugs in directly once `World/Evidence.lean` lands.
+//! Zero duplicate arithmetic (`exact::num::Q` everywhere), zero duplicate counterparty ontology
+//! (`exact::history::Occurrence` enters unmodified), zero dataset-forged force or finality
+//! (`ViewAttribution` enters strictly from `exact::view`), and streaming `.jsonl.zst` export.
 //!
 //! Orthogonal modules:
-//! - [`rat`]: exact checked reduced rationals (`ExactRat`), matching Lean's `ℚ` with zero floats
-//!   or saturating arithmetic.
-//! - [`clock`]: clock domains, precision intervals, clock-bridge evidence, and positive MECE
-//!   temporal ordering (`Uncomparable` names the acquisition job).
-//! - [`objects`]: the five canonical objects (`Query`, `Posing`, `Forecast`, `Assessment`,
-//!   `Dataset`), with immutable cut-indexed accumulation and distinct issuance vs. finality cuts.
-//! - [`evaluator`]: the single injected `Establishes` boundary and provenance types.
+//! - [`num_util`]: arbitrary-precision formatting, parsing, ordering, and hashing over `exact`.
+//! - [`clock`]: opaque `exact::name::Clock`-backed instants, `exact::instant::Precision`, and
+//!   unbounded `exact::num::Int` multi-hop clock bridges.
+//! - [`objects`]: opaque [`EntityKey`] and the five canonical fold objects (`Query`, `Posing`,
+//!   `Forecast`, `Assessment`, `Dataset`) with revision-chain tracking (`revises: Opt<Scoped>`).
+//! - [`evaluator`]: kernel-native [`AssertionPayload`] (`World(exact::history::Occurrence)` |
+//!   `Protocol(ProtocolObservation)` | `DeskReader(DeskReaderRecord)`) + sealed `PermittedAssertion`.
 //! - [`permission`]: per-writer availability bounds, Rule 5.3(n)(vii) release-at-evidenced-cut
 //!   information terms, and 7-axis full-composition factoring verification.
 //! - [`coverage`]: desk-writer coverage fold over `tape::record`, keeping `KeepClass` orthogonal
 //!   to `ContinuityProof` and `AtReceipt` distinct from `Imported`.
-//! - [`scoring`]: three separated scoring claims — (A) proper scores + exact `[s/n, (s+m)/n]`
-//!   censoring brackets, (B) escrow-grounded anytime e-processes enforcing conditional
-//!   supermartingale checks over every null law, and (C) keeper-tied economic assessments.
-//! - [`fold`]: incremental and from-scratch fold over `tape::directory::Reader`, prefix agreement,
-//!   and physical re-encoding invariance checks.
+//! - [`scoring`]: three separated scoring claims on arbitrary-precision `exact::num::Q`.
+//! - [`fold`]: unified incremental and cold fold over `tape::directory::Reader`.
+//! - [`export`]: lossless streaming `.jsonl` / `.jsonl.zst` serializer over every `Written` variant.
 
 #![forbid(unsafe_code)]
 
@@ -31,9 +27,9 @@ pub mod coverage;
 pub mod evaluator;
 pub mod export;
 pub mod fold;
+pub mod num_util;
 pub mod objects;
 pub mod permission;
-pub mod rat;
 pub mod scoring;
 
 use std::fmt;
@@ -43,19 +39,17 @@ use tape::record::{Cut, Seq};
 /// Refusals and contract violations surfaced positively by the dataset fold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DatasetError {
-    /// Checked exact arithmetic overflowed `i128`/`u128` or divided by zero.
+    /// Exact arithmetic failure (e.g. division by zero or invalid rational string).
     Arithmetic(&'static str),
     /// A cut or record violated prefix monotonicity or non-mutation invariants.
     CutViolation { detail: String },
-    /// An assessment or posing violated its contract (e.g. evaluation cut precedes posing cut,
-    /// duplicate distinct assessment at the same cut, or missing referenced posing).
+    /// An assessment, revision, or posing violated its contract.
     ContractViolation { detail: String },
     /// A restricted read or pipeline failed full-composition permitted-information factoring.
     FactoringViolation { detail: String },
-    /// A statistical or escrow scoring claim violated its mathematical premise (e.g. negative
-    /// capital, or conditional supermartingale mean exceeding `1` under a null law).
+    /// A statistical or escrow scoring claim violated its mathematical premise.
     ScoringViolation { detail: String },
-    /// Underlying tape reader error.
+    /// Underlying tape or streaming I/O error.
     Tape { detail: String },
 }
 
@@ -69,7 +63,7 @@ impl fmt::Display for DatasetError {
                 write!(f, "permitted-information factoring violation: {detail}")
             }
             DatasetError::ScoringViolation { detail } => write!(f, "scoring violation: {detail}"),
-            DatasetError::Tape { detail } => write!(f, "tape read error: {detail}"),
+            DatasetError::Tape { detail } => write!(f, "tape/io error: {detail}"),
         }
     }
 }

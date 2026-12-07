@@ -1,77 +1,142 @@
-//! Open polymorphic `QueryUniverse`, checked-enclosure `GovernedAnswer`, 3-way `CheckerVerdict`,
-//! 3-direction `DiscoveryTrigger`, 4-kind `ProposalKind`, and unified meta-agency `DeskMove`
-//! (`lean/SemArb/Realization/Latent.lean` §§1, 3, 6).
+//! Kernel-native polymorphic `QueryUniverse`, checked-enclosure `GovernedAnswer`, 3-way
+//! `CheckerVerdict`, 3-direction `DiscoveryTrigger`, 4-kind `ProposalKind`, and unified
+//! meta-agency `DeskMove` on opaque [`EntityKey`] identities and arbitrary-precision
+//! `exact::num::Q` (`lean/SemArb/Realization/Latent.lean` §§1, 3, 6).
 
+use std::fmt;
+
+use dataset::num_util::{q_ge, q_gt, q_le, q_to_ratio_string};
 use dataset::objects::{
-    AnswerSupport, AnswerType, AnswerValue, Dataset, OpenPremise, PosingId, SubjectId,
+    AnswerSupport, AnswerType, AnswerValue, Dataset, EntityKey, OpenPremise, PosingId,
 };
-use dataset::rat::ExactRat;
 use dataset::scoring::{
     CertifiedBinaryKlEnclosure, LikelihoodKlBallCertificate, TrajectoryLawTransportCertificate,
 };
+use exact::num::Q;
 use reading::closure::ClosureResult;
 use reading::compose::CashCompletionCorrespondence;
 use reading::passage::{Passage, PayloadStore, SourceBindingMap, WriterScopedSourceId};
 use tape::record::{Cut, Digest};
 
+use crate::bridge::entity_qid;
 use crate::LatentError;
 
-/// Every admissible move competing under one long-run bankroll-growth objective in `Z*`
-/// (`Latent.lean:183`, `NORTH_STAR_AND_REALITY.md` §2).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Every admissible move competing under one long-run bankroll-growth objective in `Z*`.
+#[derive(Clone, PartialEq, Eq)]
 pub enum DeskMove {
-    /// Venue/account execution intent (orders, cancels, transfers, collateral moves).
     VenueAct {
         intent_id: String,
-        subjects: Vec<SubjectId>,
-        estimated_cost_usd: ExactRat,
+        subjects: Vec<EntityKey>,
+        estimated_cost_usd: Q,
     },
-    /// Acquire missing governing text, authoritative settlement read-back, or market stream.
     AcquireSource {
         job_id: String,
-        subjects: Vec<SubjectId>,
+        subjects: Vec<EntityKey>,
         premise: OpenPremise,
-        estimated_cost_usd: ExactRat,
+        estimated_cost_usd: Q,
     },
-    /// Execute one additional test-time recurrent CEGIS reasoning step on a scope.
     ReasonStep {
         scope_id: String,
-        subjects: Vec<SubjectId>,
+        subjects: Vec<EntityKey>,
         step_index: u64,
-        latency_decay_usd: ExactRat,
+        latency_decay_usd: Q,
     },
-    /// Submit a typed proposal to `exact` for machine-checked verification.
     VerifyWithExact {
         scope_id: String,
-        subjects: Vec<SubjectId>,
+        subjects: Vec<EntityKey>,
         proposal_kind: ProposalKind,
-        compute_cost_usd: ExactRat,
+        compute_cost_usd: Q,
     },
-    /// Train, adapt, or scale model weights / compute capacity on earned capital.
     TrainOrScaleModel {
         target_model_id: String,
-        subjects: Vec<SubjectId>,
+        subjects: Vec<EntityKey>,
         cost_asset: String,
-        cost_usd: ExactRat,
+        cost_usd: Q,
     },
 }
 
-/// The three live discovery directions in `Z*` (`Latent.lean:197`, `NORTH_STAR_AND_REALITY.md` §2).
+impl fmt::Debug for DeskMove {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DeskMove::VenueAct {
+                intent_id,
+                subjects,
+                estimated_cost_usd,
+            } => f
+                .debug_struct("VenueAct")
+                .field("intent_id", intent_id)
+                .field("subjects", subjects)
+                .field("estimated_cost_usd", &q_to_ratio_string(estimated_cost_usd))
+                .finish(),
+            DeskMove::AcquireSource {
+                job_id,
+                subjects,
+                premise,
+                estimated_cost_usd,
+            } => f
+                .debug_struct("AcquireSource")
+                .field("job_id", job_id)
+                .field("subjects", subjects)
+                .field("premise", premise)
+                .field("estimated_cost_usd", &q_to_ratio_string(estimated_cost_usd))
+                .finish(),
+            DeskMove::ReasonStep {
+                scope_id,
+                subjects,
+                step_index,
+                latency_decay_usd,
+            } => f
+                .debug_struct("ReasonStep")
+                .field("scope_id", scope_id)
+                .field("subjects", subjects)
+                .field("step_index", step_index)
+                .field("latency_decay_usd", &q_to_ratio_string(latency_decay_usd))
+                .finish(),
+            DeskMove::VerifyWithExact {
+                scope_id,
+                subjects,
+                proposal_kind,
+                compute_cost_usd,
+            } => f
+                .debug_struct("VerifyWithExact")
+                .field("scope_id", scope_id)
+                .field("subjects", subjects)
+                .field("proposal_kind", proposal_kind)
+                .field("compute_cost_usd", &q_to_ratio_string(compute_cost_usd))
+                .finish(),
+            DeskMove::TrainOrScaleModel {
+                target_model_id,
+                subjects,
+                cost_asset,
+                cost_usd,
+            } => f
+                .debug_struct("TrainOrScaleModel")
+                .field("target_model_id", target_model_id)
+                .field("subjects", subjects)
+                .field("cost_asset", cost_asset)
+                .field("cost_usd", &q_to_ratio_string(cost_usd))
+                .finish(),
+        }
+    }
+}
+
+/// The three live discovery directions in `Z*`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiscoveryTrigger {
-    /// Minute-one reach from a newly listed contract to every governing text and related claim.
     NewListing {
-        listing: SubjectId,
+        listing: EntityKey,
         governing_source: WriterScopedSourceId,
         terms: Vec<Passage>,
     },
-    /// Impact propagation from an arriving source, amendment, ruling, or filing to every exposure.
-    SourceArrival { version: WriterScopedSourceId },
-    /// Arbitrary-arity multi-claim configuration discovery across venues and asset classes.
-    JointUniverse { focus: Vec<SubjectId> },
+    SourceArrival {
+        version: WriterScopedSourceId,
+    },
+    JointUniverse {
+        focus: Vec<EntityKey>,
+    },
 }
 
-/// Every exact-checkable primal or dual object `Z*` proposes (`Latent.lean:205`).
+/// Every exact-checkable primal or dual object `Z*` proposes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProposalKind {
     PrimalAndDual,
@@ -80,115 +145,170 @@ pub enum ProposalKind {
     Custom(String),
 }
 
-/// Positive MECE 3-way verdict returned by `exact` (`Latent.lean:535`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Positive MECE 3-way verdict returned by `exact`.
+#[derive(Clone, PartialEq, Eq)]
 pub enum CheckerVerdict {
-    /// Claim proved and certified on `(view, constraints)`.
     Established {
         certificate_digest: Digest,
-        verified_lower_bound: ExactRat,
-        verified_upper_bound: ExactRat,
+        verified_lower_bound: Q,
+        verified_upper_bound: Q,
     },
-    /// Admissible counterexample history violates the proposed claim — feeds directly back into
-    /// `RecurrentReasoner` (test-time CEGIS) and off-path co-training supervision!
     Refuted {
         witness_id: String,
         violated_claim: String,
-        witness_payout_vector: Vec<ExactRat>,
+        witness_payout_vector: Vec<Q>,
         witness_digest: Digest,
     },
-    /// Submission failed to check; establishes NOTHING about the claim and names concrete jobs.
     Rejected {
         reason: String,
         open_jobs: Vec<OpenPremise>,
     },
 }
 
-/// Exact-checkable proposal extracted from `RecurrentReasoner` (`Latent.lean:226`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl fmt::Debug for CheckerVerdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CheckerVerdict::Established {
+                certificate_digest,
+                verified_lower_bound,
+                verified_upper_bound,
+            } => f
+                .debug_struct("Established")
+                .field("certificate_digest", certificate_digest)
+                .field(
+                    "verified_lower_bound",
+                    &q_to_ratio_string(verified_lower_bound),
+                )
+                .field(
+                    "verified_upper_bound",
+                    &q_to_ratio_string(verified_upper_bound),
+                )
+                .finish(),
+            CheckerVerdict::Refuted {
+                witness_id,
+                violated_claim,
+                witness_payout_vector,
+                witness_digest,
+            } => {
+                let pv: Vec<String> = witness_payout_vector
+                    .iter()
+                    .map(q_to_ratio_string)
+                    .collect();
+                f.debug_struct("Refuted")
+                    .field("witness_id", witness_id)
+                    .field("violated_claim", violated_claim)
+                    .field("witness_payout_vector", &pv)
+                    .field("witness_digest", witness_digest)
+                    .finish()
+            }
+            CheckerVerdict::Rejected { reason, open_jobs } => f
+                .debug_struct("Rejected")
+                .field("reason", reason)
+                .field("open_jobs", open_jobs)
+                .finish(),
+        }
+    }
+}
+
+/// Exact-checkable proposal extracted from `RecurrentReasoner`.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExactCheckableProposal {
     pub proposal_id: String,
     pub scope_id: String,
     pub kind: ProposalKind,
     pub claim_ids: Vec<String>,
-    /// Proposed portfolio weights (for `PrimalAndDual`) or world mixture weights (for `AdversarialMixture`).
-    pub weights: Vec<ExactRat>,
-    /// Candidate adversarial world completions (when proposing an upper-bound witness or clash).
-    pub candidate_world_payouts: Vec<(String, Vec<ExactRat>)>,
-    /// Predicted certified surplus or invariant margin (for exact verification — NEVER trusted unverified!).
-    pub proposed_margin: ExactRat,
+    pub weights: Vec<Q>,
+    pub candidate_world_payouts: Vec<(String, Vec<Q>)>,
+    pub proposed_margin: Q,
     pub supporting_hypothesis_ids: Vec<String>,
 }
 
-/// Discovered economic scope returned by 3-direction `discover` (`Latent.lean:276`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl fmt::Debug for ExactCheckableProposal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ws: Vec<String> = self.weights.iter().map(q_to_ratio_string).collect();
+        f.debug_struct("ExactCheckableProposal")
+            .field("proposal_id", &self.proposal_id)
+            .field("scope_id", &self.scope_id)
+            .field("kind", &self.kind)
+            .field("claim_ids", &self.claim_ids)
+            .field("weights", &ws)
+            .field("proposed_margin", &q_to_ratio_string(&self.proposed_margin))
+            .finish()
+    }
+}
+
+/// Discovered economic scope returned by 3-direction `discover`.
+#[derive(Clone, PartialEq, Eq)]
 pub struct DiscoveredScope {
     pub scope_id: String,
-    pub subjects: Vec<SubjectId>,
+    pub subjects: Vec<EntityKey>,
     pub governing_sources: Vec<WriterScopedSourceId>,
-    /// Continuous semantic/economic coupling score converted to exact rational (`[0, 1]`).
-    pub coupling_score: ExactRat,
-    /// Estimated mispricing / continuation-value priority across the scope.
-    pub estimated_opportunity: ExactRat,
+    pub coupling_score: Q,
+    pub estimated_opportunity: Q,
     pub trigger_kind: String,
 }
 
-/// One open-vocabulary semantic candidate label with its pretrained semantic block embeddings
-/// (`K x d_sem`), scored directly via bilinear semantic compatibility `read.sem.{wq, wk}` (ZERO
-/// SHA-256 bit-flip hash hacks!).
+impl fmt::Debug for DiscoveredScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DiscoveredScope")
+            .field("scope_id", &self.scope_id)
+            .field("subjects", &self.subjects)
+            .field("coupling_score", &q_to_ratio_string(&self.coupling_score))
+            .field(
+                "estimated_opportunity",
+                &q_to_ratio_string(&self.estimated_opportunity),
+            )
+            .field("trigger_kind", &self.trigger_kind)
+            .finish()
+    }
+}
+
+/// One open-vocabulary semantic candidate label with pretrained semantic block embeddings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SemanticLabelCandidate {
     pub label: String,
     pub semantic_blocks: Vec<Vec<f32>>,
 }
 
-/// Open polymorphic query universe of `Z*` (`Latent.lean:69–98`).
+/// Open polymorphic query universe of `Z*`.
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum LatentQuery {
-    /// Embedded `ScalarLeafUniverse` (`Boolean | GradedRational | Instant | Symbol | CashCompletionVector | Distribution`).
     ScalarLeaf {
         question_id: String,
-        subject: SubjectId,
+        subject: EntityKey,
         answer_type: AnswerType,
     },
-    /// Open-vocabulary semantic multi-class distribution scored directly via `read.sem.{wq, wk}`
-    /// over candidate label semantic blocks (supports arbitrary unseen vocabularies of any size!).
     SemanticDistribution {
         question_id: String,
-        subject: SubjectId,
+        subject: EntityKey,
         candidates: Vec<SemanticLabelCandidate>,
     },
-    /// Graded set-valued cash-completion correspondence `C : Omega => Q^n`.
     CashCompletion {
         scope_id: String,
-        subjects: Vec<SubjectId>,
+        subjects: Vec<EntityKey>,
     },
-    /// Scoped credal probability / trajectory law query with optional observation-verified
-    /// KL-ball certificate AND/OR general calibrated [`TrajectoryLawTransportCertificate`].
     CredalDistribution {
         scope_id: String,
-        subject: SubjectId,
+        subject: EntityKey,
         kl_certificate: Option<LikelihoodKlBallCertificate>,
         trajectory_certificate: Option<TrajectoryLawTransportCertificate>,
     },
-    /// Continuation value and capital velocity under an admissible policy feature vector.
     ContinuationValue {
         policy_id: String,
-        subject: SubjectId,
+        subject: EntityKey,
         policy_features_millis: Vec<i64>,
     },
-    /// Funded value of information / move value for any [`DeskMove`].
-    FundedVoI { desk_move: DeskMove },
-    /// Arbitrary-arity multi-claim joint mispricing and coupling query.
+    FundedVoI {
+        desk_move: DeskMove,
+    },
     ArbitraryArityScope {
         scope_id: String,
-        subjects: Vec<SubjectId>,
+        subjects: Vec<EntityKey>,
     },
-    /// Exact-checkable primal, dual, adversarial, or funding-invariant proposal request.
     DualProposal {
         scope_id: String,
-        subjects: Vec<SubjectId>,
+        subjects: Vec<EntityKey>,
         kind: ProposalKind,
     },
 }
@@ -221,7 +341,7 @@ impl LatentQuery {
         }
     }
 
-    pub fn primary_subject(&self) -> Option<&SubjectId> {
+    pub fn primary_subject(&self) -> Option<&EntityKey> {
         match self {
             LatentQuery::ScalarLeaf { subject, .. }
             | LatentQuery::SemanticDistribution { subject, .. }
@@ -241,35 +361,85 @@ impl LatentQuery {
     }
 }
 
-/// Polymorphic typed answer family `QU.Answer q` returned by `Z*` (`Latent.lean:71`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Polymorphic typed answer family `QU.Answer q` returned by `Z*` on arbitrary-precision `Q`.
+#[derive(Clone, PartialEq, Eq)]
 pub enum LatentAnswer {
     Scalar(AnswerValue),
     CashCorrespondence(CashCompletionCorrespondence),
     CredalProbability {
-        point_p_yes: ExactRat,
-        /// Certified outer interval `[lo, hi]` widened by KL-ball certificate and/or clock uncertainty.
-        outer_lo: ExactRat,
-        outer_hi: ExactRat,
-        kl_enclosure: Option<CertifiedBinaryKlEnclosure>,
+        point_p_yes: Q,
+        outer_lo: Q,
+        outer_hi: Q,
+        kl_enclosure: Option<Box<CertifiedBinaryKlEnclosure>>,
     },
     Continuation {
-        continuation_value: ExactRat,
-        capital_velocity: ExactRat,
+        continuation_value: Q,
+        capital_velocity: Q,
     },
-    MoveValue(ExactRat),
+    MoveValue(Q),
     JointScopeAssessment {
         scope_id: String,
-        implied_fair_values: Vec<ExactRat>,
-        pairwise_coupling_mean: ExactRat,
-        estimated_surplus: ExactRat,
+        implied_fair_values: Vec<Q>,
+        pairwise_coupling_mean: Q,
+        estimated_surplus: Q,
     },
     Proposal(ExactCheckableProposal),
 }
 
+impl fmt::Debug for LatentAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LatentAnswer::Scalar(v) => f.debug_tuple("Scalar").field(v).finish(),
+            LatentAnswer::CashCorrespondence(c) => {
+                f.debug_tuple("CashCorrespondence").field(c).finish()
+            }
+            LatentAnswer::CredalProbability {
+                point_p_yes,
+                outer_lo,
+                outer_hi,
+                kl_enclosure,
+            } => f
+                .debug_struct("CredalProbability")
+                .field("point_p_yes", &q_to_ratio_string(point_p_yes))
+                .field("outer_lo", &q_to_ratio_string(outer_lo))
+                .field("outer_hi", &q_to_ratio_string(outer_hi))
+                .field("kl_enclosure", kl_enclosure)
+                .finish(),
+            LatentAnswer::Continuation {
+                continuation_value,
+                capital_velocity,
+            } => f
+                .debug_struct("Continuation")
+                .field("continuation_value", &q_to_ratio_string(continuation_value))
+                .field("capital_velocity", &q_to_ratio_string(capital_velocity))
+                .finish(),
+            LatentAnswer::MoveValue(v) => f
+                .debug_tuple("MoveValue")
+                .field(&q_to_ratio_string(v))
+                .finish(),
+            LatentAnswer::JointScopeAssessment {
+                scope_id,
+                implied_fair_values,
+                pairwise_coupling_mean,
+                estimated_surplus,
+            } => {
+                let fv: Vec<String> = implied_fair_values.iter().map(q_to_ratio_string).collect();
+                f.debug_struct("JointScopeAssessment")
+                    .field("scope_id", scope_id)
+                    .field("implied_fair_values", &fv)
+                    .field(
+                        "pairwise_coupling_mean",
+                        &q_to_ratio_string(pairwise_coupling_mean),
+                    )
+                    .field("estimated_surplus", &q_to_ratio_string(estimated_surplus))
+                    .finish()
+            }
+            LatentAnswer::Proposal(p) => f.debug_tuple("Proposal").field(p).finish(),
+        }
+    }
+}
+
 impl LatentAnswer {
-    /// Positive type check matching `self` against the authored [`LatentQuery`]'s answer family
-    /// (`sierra-centre-4170bd1.md` §3: prevents a Boolean from overriding a CredalDistribution!).
     pub fn matches_query(&self, query: &LatentQuery) -> bool {
         match (query, self) {
             (LatentQuery::ScalarLeaf { answer_type, .. }, LatentAnswer::Scalar(val)) => {
@@ -288,7 +458,7 @@ impl LatentAnswer {
                         .claim_ids
                         .iter()
                         .zip(subjects.iter())
-                        .all(|(cid, subj)| cid == &subj.key)
+                        .all(|(cid, subj)| cid == &entity_qid(subj))
             }
             (LatentQuery::CredalDistribution { .. }, LatentAnswer::CredalProbability { .. })
             | (LatentQuery::ContinuationValue { .. }, LatentAnswer::Continuation { .. })
@@ -365,31 +535,52 @@ impl LatentAnswer {
     }
 }
 
-/// Checked exact enclosure constraining learned predictions on open queries (`Latent.lean:502`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Checked exact enclosure constraining learned predictions on open queries.
+#[derive(Clone, PartialEq, Eq)]
 pub enum AnswerEnclosure {
-    /// Open probability / scalar rational interval `[lo, hi]` established by `exact`.
-    RationalInterval { lo: ExactRat, hi: ExactRat },
-    /// Exact correspondence `C : Omega => Q^n` constraining every claim's payout range.
-    CashBounds {
-        min_per_claim: Vec<ExactRat>,
-        max_per_claim: Vec<ExactRat>,
+    RationalInterval {
+        lo: Q,
+        hi: Q,
     },
-    /// Unconstrained open scope (explicitly attested when `exact` imposes no tighter bound yet).
+    CashBounds {
+        min_per_claim: Vec<Q>,
+        max_per_claim: Vec<Q>,
+    },
     UnboundedOpen,
 }
 
+impl fmt::Debug for AnswerEnclosure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AnswerEnclosure::RationalInterval { lo, hi } => f
+                .debug_struct("RationalInterval")
+                .field("lo", &q_to_ratio_string(lo))
+                .field("hi", &q_to_ratio_string(hi))
+                .finish(),
+            AnswerEnclosure::CashBounds {
+                min_per_claim,
+                max_per_claim,
+            } => {
+                let mn: Vec<String> = min_per_claim.iter().map(q_to_ratio_string).collect();
+                let mx: Vec<String> = max_per_claim.iter().map(q_to_ratio_string).collect();
+                f.debug_struct("CashBounds")
+                    .field("min_per_claim", &mn)
+                    .field("max_per_claim", &mx)
+                    .finish()
+            }
+            AnswerEnclosure::UnboundedOpen => f.write_str("UnboundedOpen"),
+        }
+    }
+}
+
 impl AnswerEnclosure {
-    /// Exact decidable membership predicate `enclosure a` (`Latent.lean:510`, `sierra-centre-4170bd1.md` §3):
-    /// for credal probability answers, requires the **FULL credal support** `[outer_lo, outer_hi]`
-    /// to lie inside `[lo, hi]`, NOT just the point prediction!
     pub fn contains(&self, ans: &LatentAnswer) -> bool {
         match (self, ans) {
             (AnswerEnclosure::UnboundedOpen, _) => true,
             (
                 AnswerEnclosure::RationalInterval { lo, hi },
                 LatentAnswer::Scalar(AnswerValue::GradedRational { value: v, .. }),
-            ) => v >= lo && v <= hi,
+            ) => q_ge(v, lo) && q_le(v, hi),
             (
                 AnswerEnclosure::RationalInterval { lo, hi },
                 LatentAnswer::CredalProbability {
@@ -398,15 +589,20 @@ impl AnswerEnclosure {
                     outer_hi,
                     ..
                 },
-            ) => outer_lo >= lo && outer_hi <= hi && point_p_yes >= lo && point_p_yes <= hi,
+            ) => {
+                q_ge(outer_lo, lo)
+                    && q_le(outer_hi, hi)
+                    && q_ge(point_p_yes, lo)
+                    && q_le(point_p_yes, hi)
+            }
             (
                 AnswerEnclosure::RationalInterval { lo, hi },
                 LatentAnswer::Continuation {
                     continuation_value, ..
                 },
-            ) => continuation_value >= lo && continuation_value <= hi,
+            ) => q_ge(continuation_value, lo) && q_le(continuation_value, hi),
             (AnswerEnclosure::RationalInterval { lo, hi }, LatentAnswer::MoveValue(v)) => {
-                v >= lo && v <= hi
+                q_ge(v, lo) && q_le(v, hi)
             }
             (
                 AnswerEnclosure::CashBounds {
@@ -424,7 +620,7 @@ impl AnswerEnclosure {
                     w.payout_vector
                         .iter()
                         .enumerate()
-                        .all(|(i, y)| y >= &min_per_claim[i] && y <= &max_per_claim[i])
+                        .all(|(i, y)| q_ge(y, &min_per_claim[i]) && q_le(y, &max_per_claim[i]))
                 })
             }
             (
@@ -453,7 +649,6 @@ impl AnswerEnclosure {
     }
 }
 
-/// Checked-enclosure governed answer (`Latent.lean:502` `GovernedAnswer`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GovernedAnswer<A> {
     Exact(A),
@@ -461,21 +656,14 @@ pub enum GovernedAnswer<A> {
     RejectedOutsideEnclosure { reason: String },
 }
 
-/// Combined non-disturbing readout preserving `raw_learned` BEFORE exact override (for honest Eq.
-/// 2 scoring!) alongside the governed decision output (`sierra-centre-3a26ad9c.md` §2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadResult<A> {
     pub raw_learned: A,
     pub governed: GovernedAnswer<A>,
 }
 
-/// **LCF-sealed** checker-bound exact answer (`sierra-centre-a399a10.md` §3,
-/// `2026-12-07-lcf-kernel-spec.md`):
-///
-/// External callers CANNOT forge contradictory `Boolean(true)` and `Boolean(false)` exact
-/// overrides for the same `(query, state)`. Every [`CheckedExactAnswer`] is minted strictly from
-/// an authenticated [`Dataset`] `AnswerSupport::Established` assessment (NEVER from a bare value
-/// or public caller-constructible enum!), bound to `(query_id, permitted_step, projection_digest)`.
+/// **LCF-sealed** checker-bound exact answer minted strictly from authenticated [`Dataset`]
+/// `AnswerSupport::Established`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedExactAnswer {
     query_id: String,
@@ -486,8 +674,6 @@ pub struct CheckedExactAnswer {
 }
 
 impl CheckedExactAnswer {
-    /// Mint a [`CheckedExactAnswer`] strictly from an authenticated [`Dataset`] assessment whose
-    /// support is [`AnswerSupport::Established`] and matches `query`'s typed answer family!
     pub fn from_established_assessment(
         dataset: &Dataset,
         posing_id: PosingId,
@@ -553,12 +739,7 @@ impl CheckedExactAnswer {
     }
 }
 
-/// **LCF-sealed** checker-bound enclosure (`sierra-centre-a399a10.md` §3,
-/// `2026-12-07-lcf-kernel-spec.md`):
-///
-/// Constructible ONLY via [`Self::unbounded_open`], [`Self::from_dataset_assessment`], or
-/// [`Self::from_checked_correspondence`] — never from bare caller-chosen numbers or unsealed
-/// enums — and cryptographically bound to `(permitted_step, projection_digest)`!
+/// **LCF-sealed** checker-bound enclosure bound to `(permitted_step, projection_digest)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedAnswerEnclosure {
     enclosure: AnswerEnclosure,
@@ -568,7 +749,6 @@ pub struct CheckedAnswerEnclosure {
 }
 
 impl CheckedAnswerEnclosure {
-    /// Explicitly attested open scope when `exact` imposes no tighter bound at `(permitted_step, projection_digest)`.
     pub fn unbounded_open(permitted_step: u64, projection_digest: Digest) -> Self {
         CheckedAnswerEnclosure {
             enclosure: AnswerEnclosure::UnboundedOpen,
@@ -578,7 +758,6 @@ impl CheckedAnswerEnclosure {
         }
     }
 
-    /// Derive a [`CheckedAnswerEnclosure`] strictly from an authenticated [`Dataset`] assessment.
     pub fn from_dataset_assessment(
         dataset: &Dataset,
         posing_id: PosingId,
@@ -601,19 +780,26 @@ impl CheckedAnswerEnclosure {
                 upper: Some(hi),
                 ..
             } => {
-                if lo > hi {
+                if q_gt(lo, hi) {
                     return Err(LatentError::QueryError {
-                        detail: format!("inverted dataset enclosure [{lo}, {hi}]"),
+                        detail: format!(
+                            "inverted dataset enclosure [{}, {}]",
+                            q_to_ratio_string(lo),
+                            q_to_ratio_string(hi)
+                        ),
                     });
                 }
-                AnswerEnclosure::RationalInterval { lo: *lo, hi: *hi }
+                AnswerEnclosure::RationalInterval {
+                    lo: lo.clone(),
+                    hi: hi.clone(),
+                }
             }
             AnswerSupport::Established {
                 value: AnswerValue::GradedRational { value, .. },
                 ..
             } => AnswerEnclosure::RationalInterval {
-                lo: *value,
-                hi: *value,
+                lo: value.clone(),
+                hi: value.clone(),
             },
             AnswerSupport::Enclosure { .. }
             | AnswerSupport::Established { .. }
@@ -627,8 +813,6 @@ impl CheckedAnswerEnclosure {
         })
     }
 
-    /// Derive exact per-claim `CashBounds` strictly from a closure-verified, active-provenance
-    /// [`CashCompletionCorrespondence`]!
     pub fn from_checked_correspondence(
         correspondence: &CashCompletionCorrespondence,
         payloads: &PayloadStore,
@@ -637,11 +821,10 @@ impl CheckedAnswerEnclosure {
         permitted_step: u64,
         projection_digest: Digest,
     ) -> Result<Self, LatentError> {
-        // Re-use `reading`'s active-provenance + full-closure verifier with zero-weight probe.
-        let zeros = vec![ExactRat::ZERO; correspondence.claim_ids.len()];
+        let zeros = vec![Q::zero(); correspondence.claim_ids.len()];
         let _ = correspondence.evaluate_checked_provenance_bracket(
             &zeros,
-            ExactRat::ZERO,
+            &Q::zero(),
             payloads,
             bindings,
             closure,
@@ -653,12 +836,8 @@ impl CheckedAnswerEnclosure {
         let mut maxs = mins.clone();
         for w in &correspondence.admissible_completions[1..] {
             for i in 0..n {
-                if w.payout_vector[i] < mins[i] {
-                    mins[i] = w.payout_vector[i];
-                }
-                if w.payout_vector[i] > maxs[i] {
-                    maxs[i] = w.payout_vector[i];
-                }
+                mins[i] = mins[i].min(&w.payout_vector[i]);
+                maxs[i] = maxs[i].max(&w.payout_vector[i]);
             }
         }
         Ok(CheckedAnswerEnclosure {
@@ -689,9 +868,6 @@ impl CheckedAnswerEnclosure {
     }
 }
 
-/// Realizes `Latent.lean:510` `governingAnswer` over LCF-sealed [`CheckedAnswerEnclosure`] and
-/// [`CheckedExactAnswer`]: exact governs unconditionally when established; on an open query,
-/// `learned` is admitted iff `enclosure.contains(&learned)`.
 pub fn govern_answer(
     enclosure: &CheckedAnswerEnclosure,
     exact_opt: Option<CheckedExactAnswer>,
@@ -716,11 +892,21 @@ pub fn govern_answer(
 }
 
 /// Action- and exogenous-branch-conditioned successor latent distribution `P_phi(z_t, a_t, u_t, delta)`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct PredictedLatentDist {
-    pub subject: SubjectId,
+    pub subject: EntityKey,
     pub horizon_secs: f32,
     pub mean_latent: Vec<f32>,
     pub variance: Vec<f32>,
-    pub predicted_p_yes: ExactRat,
+    pub predicted_p_yes: Q,
+}
+
+impl fmt::Debug for PredictedLatentDist {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PredictedLatentDist")
+            .field("subject", &self.subject)
+            .field("horizon_secs", &self.horizon_secs)
+            .field("predicted_p_yes", &q_to_ratio_string(&self.predicted_p_yes))
+            .finish()
+    }
 }

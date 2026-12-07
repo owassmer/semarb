@@ -1,44 +1,37 @@
 //! Content-addressed, custody-free [`WeightBundle`] (`manifest.json` + little-endian `f32`
-//! `weights.bin`) with canonical SHA-256 `bundle_digest` and cut-authenticated activation
-//! (`2026-12-07-centre-latent-reading-model.md` §4.1, `reviews/sierra-centre-3a26ad9c.md` §3).
-//!
-//! Key structural guarantees:
-//! 1. **Zero run-specific custody inside restricted bundles:** `WeightBundleManifest` commits
-//!    strictly to architecture schema, model/evaluator versions, parent digest, `InformationTerm`,
-//!    custody-free `permitted_training_digest`, scoped calibration certificates, and `weights_sha256`
-//!    — NEVER raw `RunId`, `Seq`, or `Cut`, so Rule 5.3(n)(vii) permitted-factoring yields
-//!    **bit-identical `bundle_digest`** across tapes differing only in barred records!
-//! 2. **Strict duplicate-key-refusing JSON parsing:** uses `codec::json::parse_value` (zero extra
-//!    dependencies, zero silent defaults, rejects NaN/Inf/truncated/tampered tensors on load).
-//! 3. **Cut-authenticated activation:** deploying a bundle onto the live desk requires an
-//!    [`AuthorizedActivation`] binding `bundle_digest` and `authorization_digest` to an
-//!    authenticated cut on [`Dataset`].
+//! `weights.bin`) for kernel-native **`semarb-zstar-v5`** (109 gauge-free canonical tensors) on
+//! arbitrary-precision `exact::num::Q`, with canonical SHA-256 `bundle_digest` and
+//! cut-authenticated activation (`2026-12-07-lcf-kernel-spec.md` §2).
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use codec::json::{parse_value, JsonObject, JsonValue};
+use dataset::num_util::{hash_q, parse_q_ratio, q_to_ratio_string};
 use dataset::objects::Dataset;
 use dataset::permission::InformationTerm;
-use dataset::rat::ExactRat;
 use dataset::scoring::LikelihoodKlBallCertificate;
+use exact::num::Q;
 use sha2::{Digest as _, Sha256};
 use tape::record::{Cut, Digest, Seq};
 
 use crate::math::{check_finite, usize_to_f32};
 use crate::LatentError;
 
-pub const ARCHITECTURE_VERSION: &str = "semarb-zstar-v4";
+pub const ARCHITECTURE_VERSION: &str = "semarb-zstar-v5";
 
-/// Schema-driven dimensions of the canonical neural `Z*` architecture (`semarb-zstar-v4`).
+/// Schema-driven dimensions of kernel-native **`semarb-zstar-v5`** (109 gauge-free canonical tensors):
 ///
-/// - **Zero fixed `d_obs` feature-table bottleneck:** every event family enters through its own
-///   orthogonal lossless typed encoder (`enc.book`, `enc.s1`, `enc.cash`, `enc.exec`, `enc.ref`,
-///   `enc.prov`) projecting natively into `R^{d_z}`.
-/// - **$O(1)$-per-entity exact induced universe memory (`num_inducing`):** learned QK-norm inducing
-///   slots backed by an exact `i128` commutative additive monoid scale live cross-entity coupling
-///   and discovery to `180,000+` active markets in constant `O(num_inducing * d_z)` time per tick.
-/// - **`d_sem` is fully parameterized** (`384` for `bge-small-en-v1.5`, `3072`/`4096` for Gemma 4
-///   31B / `bison-1` cached blocks) so scaling the semantic backbone changes ZERO Rust code.
+/// - **8 mechanism-orthogonal lossless typed encoders (`-> R^{d_z}`)** matching ALL 7
+///   `exact::history::Written` mechanisms + `ProtocolObservation` + `DeskReaderRecord`
+///   exhaustively with ZERO wildcards, exact `UnitSpec::quantity` scaling, and renaming-invariant
+///   `Shape` topology (Gate §6.4 equivariant by construction!).
+/// - **Minute-one algebraic leg incidence (`init.leg_proj` + `init.leg_q`):** initializes new
+///   multi-leg agreements by attending over BOTH `constituting_source` blocks AND live states
+///   `{(sign_i, ln(1+ratio_i), z_{leg_i})}` of constituent legs before the first print!
+/// - **$O(M \cdot d_z)$ exact `i128` ($2^{30}$) learned-sharpness `InducedUniverseBank`**
+///   ($B = 16\ln 2$, `4.29B : 1` dynamic selectivity) and exact $O(N \cdot M)$ Chapman-Kolmogorov
+///   2-hop learned-attention `discover`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArchSpec {
     pub d_sem: usize,
@@ -53,9 +46,6 @@ pub struct ArchSpec {
 }
 
 impl ArchSpec {
-    /// Production default matching local 384-d `bge-small-en-v1.5` semantic blocks on Apple Silicon
-    /// with orthogonal lossless typed ingress encoders and $O(1)$ exact induced cross-entity
-    /// universe attention (`semarb-zstar-v4`).
     pub const fn bge_small_default() -> Self {
         ArchSpec {
             d_sem: 384,
@@ -96,18 +86,19 @@ impl ArchSpec {
         Ok(())
     }
 
-    /// Canonical ordered 99-tensor schema shared bit-for-bit with `model/architecture.py`!
+    /// Canonical ordered 109-tensor gauge-free schema shared bit-for-bit with `model/architecture.py`!
+    /// (Zero dead additive key biases before softmax — every tensor is strictly identifiable!)
     pub fn expected_tensors(&self) -> Vec<(String, Vec<usize>)> {
         let s = self;
         let ssm_in = 3 * s.d_z + s.d_g + 2;
         let g_gate_in = s.d_g + s.d_z;
-        let init_in = 2 * s.d_z + s.d_g;
+        let init_in = 3 * s.d_z + s.d_g;
         let dyn_in = s.d_z + s.d_g + s.d_act + s.d_exog + 1;
         let reas_in = s.d_h + s.d_z + s.d_g + 8;
         let val_in = s.d_z + s.d_g + s.d_act;
 
         vec![
-            // 1. Source cross-block encoder E_src (S_t, 15 tensors)
+            // 1. Source cross-block encoder E_src (S_t, 14 gauge-free tensors)
             ("src.blk1.w".to_owned(), vec![s.d_z, s.d_sem]),
             ("src.blk1.b".to_owned(), vec![s.d_z]),
             ("src.blk2.w".to_owned(), vec![s.d_z, s.d_z]),
@@ -116,48 +107,59 @@ impl ArchSpec {
             ("src.ln_blk.beta".to_owned(), vec![s.d_z]),
             ("src.pool_q".to_owned(), vec![s.d_z]),
             ("src.wk.w".to_owned(), vec![s.d_z, s.d_z]),
-            ("src.wk.b".to_owned(), vec![s.d_z]),
             ("src.wv.w".to_owned(), vec![s.d_z, s.d_z]),
             ("src.wv.b".to_owned(), vec![s.d_z]),
             ("src.wo.w".to_owned(), vec![s.d_z, s.d_z]),
             ("src.wo.b".to_owned(), vec![s.d_z]),
             ("src.ln_out.gamma".to_owned(), vec![s.d_z]),
             ("src.ln_out.beta".to_owned(), vec![s.d_z]),
-            // 2. Six orthogonal lossless typed ingress encoders -> R^{d_z} (27 tensors)
-            // 2a. Unbounded-depth L2 OrderBook & TradeFlow attention encoder (5 tensors; 6 orthogonal features incl. signed innovation)
-            ("enc.book.w1".to_owned(), vec![s.d_z, 6]),
-            ("enc.book.b1".to_owned(), vec![s.d_z]),
-            ("enc.book.pool_q".to_owned(), vec![s.d_z]),
-            ("enc.book.wo".to_owned(), vec![s.d_z, s.d_z]),
-            ("enc.book.bo".to_owned(), vec![s.d_z]),
-            // 2b. Decoded System One Reply & discrete distribution set encoder (5 tensors)
-            ("enc.s1.w1".to_owned(), vec![s.d_z, 4]),
-            ("enc.s1.b1".to_owned(), vec![s.d_z]),
-            ("enc.s1.pool_q".to_owned(), vec![s.d_z]),
-            ("enc.s1.wo".to_owned(), vec![s.d_z, s.d_z]),
-            ("enc.s1.bo".to_owned(), vec![s.d_z]),
-            // 2c. Arbitrary-arity graded CashCompletion set encoder (5 tensors)
-            ("enc.cash.w1".to_owned(), vec![s.d_z, 3]),
-            ("enc.cash.b1".to_owned(), vec![s.d_z]),
-            ("enc.cash.pool_q".to_owned(), vec![s.d_z]),
-            ("enc.cash.wo".to_owned(), vec![s.d_z, s.d_z]),
-            ("enc.cash.bo".to_owned(), vec![s.d_z]),
-            // 2d. Execution, Fill, Fee & Account collateral geometry encoder (4 tensors)
-            ("enc.exec.w1".to_owned(), vec![s.d_z, 8]),
-            ("enc.exec.b1".to_owned(), vec![s.d_z]),
-            ("enc.exec.w2".to_owned(), vec![s.d_z, s.d_z]),
-            ("enc.exec.b2".to_owned(), vec![s.d_z]),
-            // 2e. Primary-source ReferenceQuote, Scalar, Settlement & governance encoder (4 tensors)
-            ("enc.ref.w1".to_owned(), vec![s.d_z, 10]),
-            ("enc.ref.b1".to_owned(), vec![s.d_z]),
-            ("enc.ref.w2".to_owned(), vec![s.d_z, s.d_z]),
-            ("enc.ref.b2".to_owned(), vec![s.d_z]),
-            // 2f. Orthogonal Provenance, Force, Stratum & Coverage FiLM modulator (4 tensors)
-            ("enc.prov.gw".to_owned(), vec![s.d_z, 8]),
+            // 2. Eight mechanism-orthogonal lossless typed ingress encoders -> R^{d_z} (37 tensors)
+            // 2a. Venue Book & TradeFlow (BookSnapshot | BookDelta | Trade + multi-leg deliveries; 5 tensors)
+            ("enc.venue_book.w1".to_owned(), vec![s.d_z, 7]),
+            ("enc.venue_book.b1".to_owned(), vec![s.d_z]),
+            ("enc.venue_book.pool_q".to_owned(), vec![s.d_z]),
+            ("enc.venue_book.wo".to_owned(), vec![s.d_z, s.d_z]),
+            ("enc.venue_book.bo".to_owned(), vec![s.d_z]),
+            // 2b. Venue Flow & RFQ firehose (Fill | InterestStep | Refusal | ListingTerms; 5 tensors)
+            ("enc.venue_flow.w1".to_owned(), vec![s.d_z, 8]),
+            ("enc.venue_flow.b1".to_owned(), vec![s.d_z]),
+            ("enc.venue_flow.pool_q".to_owned(), vec![s.d_z]),
+            ("enc.venue_flow.wo".to_owned(), vec![s.d_z, s.d_z]),
+            ("enc.venue_flow.bo".to_owned(), vec![s.d_z]),
+            // 2c. Power & Catastrophic-Tail ExerciseEntry (Fix | Convert | Halt | Bust | Liquidate | Amend | Terminate; 5 tensors)
+            ("enc.power.w1".to_owned(), vec![s.d_z, 16]),
+            ("enc.power.b1".to_owned(), vec![s.d_z]),
+            ("enc.power.pool_q".to_owned(), vec![s.d_z]),
+            ("enc.power.wo".to_owned(), vec![s.d_z, s.d_z]),
+            ("enc.power.bo".to_owned(), vec![s.d_z]),
+            // 2d. Publisher ReportEntry (unit-normalized value, signed innovation, relative return, revises, 5-dim Shape; 4 tensors)
+            ("enc.publisher.w1".to_owned(), vec![s.d_z, 10]),
+            ("enc.publisher.b1".to_owned(), vec![s.d_z]),
+            ("enc.publisher.w2".to_owned(), vec![s.d_z, s.d_z]),
+            ("enc.publisher.b2".to_owned(), vec![s.d_z]),
+            // 2e. Keeper (Posting | Attestation | Entitlement) & Rail (RailEntry) encoder (4 tensors)
+            ("enc.keeper_rail.w1".to_owned(), vec![s.d_z, 16]),
+            ("enc.keeper_rail.b1".to_owned(), vec![s.d_z]),
+            ("enc.keeper_rail.w2".to_owned(), vec![s.d_z, s.d_z]),
+            ("enc.keeper_rail.b2".to_owned(), vec![s.d_z]),
+            // 2f. Corpus, Parties, SystemOneReply (S1RPLY02) & Protocol/Desk meta set encoder (5 tensors)
+            ("enc.corpus_parties.w1".to_owned(), vec![s.d_z, 8]),
+            ("enc.corpus_parties.b1".to_owned(), vec![s.d_z]),
+            ("enc.corpus_parties.pool_q".to_owned(), vec![s.d_z]),
+            ("enc.corpus_parties.wo".to_owned(), vec![s.d_z, s.d_z]),
+            ("enc.corpus_parties.bo".to_owned(), vec![s.d_z]),
+            // 2g. ExactCoreVerdict & arbitrary-arity graded CashCompletion set encoder (5 tensors)
+            ("enc.exact_core.w1".to_owned(), vec![s.d_z, 5]),
+            ("enc.exact_core.b1".to_owned(), vec![s.d_z]),
+            ("enc.exact_core.pool_q".to_owned(), vec![s.d_z]),
+            ("enc.exact_core.wo".to_owned(), vec![s.d_z, s.d_z]),
+            ("enc.exact_core.bo".to_owned(), vec![s.d_z]),
+            // 2h. Orthogonal ViewAttribution, Coverage, Revision & TransportNotice FiLM modulator (4 tensors)
+            ("enc.prov.gw".to_owned(), vec![s.d_z, 10]),
             ("enc.prov.gb".to_owned(), vec![s.d_z]),
-            ("enc.prov.bw".to_owned(), vec![s.d_z, 8]),
+            ("enc.prov.bw".to_owned(), vec![s.d_z, 10]),
             ("enc.prov.bb".to_owned(), vec![s.d_z]),
-            // 3. Shared O(1) Induced Universe Memory + live cross-entity attention xent.* (15 tensors)
+            // 3. Shared O(1) Induced Universe Memory + live cross-entity attention xent.* (14 gauge-free tensors)
             ("xent.induce".to_owned(), vec![s.num_inducing, s.d_z]),
             ("xent.ind_wk.w".to_owned(), vec![s.d_z, s.d_z]),
             ("xent.ind_wk.b".to_owned(), vec![s.d_z]),
@@ -166,14 +168,16 @@ impl ArchSpec {
             ("xent.wq.w".to_owned(), vec![s.d_z, s.d_z]),
             ("xent.wq.b".to_owned(), vec![s.d_z]),
             ("xent.wk.w".to_owned(), vec![s.d_z, s.d_z]),
-            ("xent.wk.b".to_owned(), vec![s.d_z]),
             ("xent.wv.w".to_owned(), vec![s.d_z, s.d_z]),
             ("xent.wv.b".to_owned(), vec![s.d_z]),
             ("xent.wo.w".to_owned(), vec![s.d_z, s.d_z]),
             ("xent.wo.b".to_owned(), vec![s.d_z]),
             ("xent.ln.gamma".to_owned(), vec![s.d_z]),
             ("xent.ln.beta".to_owned(), vec![s.d_z]),
-            // 4. Minute-one semantic initializer (initSubjectFromMeaning, 2 tensors)
+            // 4. Minute-one semantic + algebraic leg-incidence initializer (5 tensors)
+            ("init.leg_proj.w".to_owned(), vec![s.d_z, s.d_z + 2]),
+            ("init.leg_proj.b".to_owned(), vec![s.d_z]),
+            ("init.leg_q".to_owned(), vec![s.d_z]),
             ("init.w1".to_owned(), vec![s.d_z, init_in]),
             ("init.b1".to_owned(), vec![s.d_z]),
             // 5. Continuous-time neural SSM + shared factor g_t (F_t, 10 tensors)
@@ -207,7 +211,7 @@ impl ArchSpec {
             ("reas.film.b".to_owned(), vec![2 * s.d_z]),
             ("reas.prop.w".to_owned(), vec![2, s.d_h + s.d_z + s.d_g]),
             ("reas.prop.b".to_owned(), vec![2]),
-            // 8. Whole polymorphic readout & unified meta-agency value heads (12 tensors)
+            // 8. Whole polymorphic readout & unified meta-agency value heads (11 gauge-free tensors)
             ("read.prob.w".to_owned(), vec![2, s.d_z + s.d_g]),
             ("read.prob.b".to_owned(), vec![2]),
             ("read.cash.w".to_owned(), vec![3, s.d_z + s.d_g]),
@@ -215,7 +219,6 @@ impl ArchSpec {
             ("read.sem.wq.w".to_owned(), vec![s.d_z, s.d_z + s.d_g]),
             ("read.sem.wq.b".to_owned(), vec![s.d_z]),
             ("read.sem.wk.w".to_owned(), vec![s.d_z, s.d_z]),
-            ("read.sem.wk.b".to_owned(), vec![s.d_z]),
             ("read.time.w".to_owned(), vec![1, s.d_z + s.d_g]),
             ("read.time.b".to_owned(), vec![1]),
             ("val.cont.w".to_owned(), vec![2, val_in]),
@@ -233,18 +236,41 @@ pub struct TensorMeta {
     pub len_floats: usize,
 }
 
-/// Scoped calibration certificate record embedded canonically inside [`WeightBundleManifest`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Scoped calibration certificate record embedded canonically inside [`WeightBundleManifest`]
+/// using arbitrary-precision `exact::num::Q`.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ScopedCalibrationSummary {
     pub scope_id: String,
     pub population_id: String,
     pub causal_selected_step: u64,
     pub causal_issued_step: u64,
     pub causal_revealed_step: u64,
-    pub proper_brier: Option<ExactRat>,
-    pub escrow_e_value: Option<ExactRat>,
+    pub proper_brier: Option<Q>,
+    pub escrow_e_value: Option<Q>,
     pub kl_certificate: Option<LikelihoodKlBallCertificate>,
-    pub realized_net_cash_usd: Option<ExactRat>,
+    pub realized_net_cash_usd: Option<Q>,
+}
+
+impl fmt::Debug for ScopedCalibrationSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScopedCalibrationSummary")
+            .field("scope_id", &self.scope_id)
+            .field("population_id", &self.population_id)
+            .field(
+                "proper_brier",
+                &self.proper_brier.as_ref().map(q_to_ratio_string),
+            )
+            .field(
+                "escrow_e_value",
+                &self.escrow_e_value.as_ref().map(q_to_ratio_string),
+            )
+            .field("kl_certificate", &self.kl_certificate)
+            .field(
+                "realized_net_cash_usd",
+                &self.realized_net_cash_usd.as_ref().map(q_to_ratio_string),
+            )
+            .finish()
+    }
 }
 
 /// Canonical manifest of a portable [`WeightBundle`] (ZERO raw tape custody fields!).
@@ -256,7 +282,6 @@ pub struct WeightBundleManifest {
     pub evaluator_version_digest: Digest,
     pub parent_bundle_digest: Option<Digest>,
     pub information_term: InformationTerm,
-    /// Custody-free digest of the permitted training prefix (ZERO raw `RunId`/`Seq`/`Cut`!).
     pub permitted_training_digest: Digest,
     pub weights_sha256: Digest,
     pub tensors: Vec<TensorMeta>,
@@ -264,9 +289,6 @@ pub struct WeightBundleManifest {
 }
 
 /// Loaded, verified, immutable content-addressed [`WeightBundle`].
-///
-/// Interpreted fields are strictly private (`sierra-centre-4170bd1.md` §2) so verified digests,
-/// architecture schemas, and `InformationTerm` bindings cannot be mutated after construction.
 #[derive(Debug, Clone)]
 pub struct WeightBundle {
     manifest: WeightBundleManifest,
@@ -276,13 +298,7 @@ pub struct WeightBundle {
 }
 
 /// **LCF-sealed** cut-authenticated authorization activating a specific [`WeightBundle`] for desk
-/// use (`sierra-centre-a399a10.md` §2, `2026-12-07-lcf-kernel-spec.md` §2).
-///
-/// Constructible ONLY via [`Self::verify_on`], which authenticates an actual constitutive
-/// [`dataset::objects::RecordedAuthorization`] committed on [`Dataset`] at
-/// `recorded_authorization_seq < activated_at_cut.next` (refusing `What::Began`-only prefixes,
-/// unrecorded seqs, empty cuts, and mismatched bundle digests!). Derives `authorized_scope` and
-/// `authorization_digest` directly from `Dataset` — zero caller-supplied authority facts!
+/// use (`2026-12-07-lcf-kernel-spec.md` §2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizedActivation {
     bundle_digest: Digest,
@@ -293,8 +309,6 @@ pub struct AuthorizedActivation {
 }
 
 impl AuthorizedActivation {
-    /// Authenticate activation strictly against a constitutive [`dataset::objects::RecordedAuthorization`]
-    /// on `dataset` (`Latent.lean`, `sierra-centre-a399a10.md` §2).
     pub fn verify_on(
         bundle: &WeightBundle,
         recorded_authorization_seq: Seq,
@@ -384,16 +398,11 @@ fn hash_str(h: &mut Sha256, s: &str) {
     h.update(s.as_bytes());
 }
 
-fn hash_rat(h: &mut Sha256, r: ExactRat) {
-    h.update(r.num().to_le_bytes());
-    h.update(r.den().to_le_bytes());
-}
-
-fn hash_opt_rat(h: &mut Sha256, opt: Option<ExactRat>) {
+fn hash_opt_q(h: &mut Sha256, opt: Option<&Q>) {
     match opt {
         Some(r) => {
             h.update([1u8]);
-            hash_rat(h, r);
+            hash_q(h, r);
         }
         None => h.update([0u8]),
     }
@@ -476,22 +485,22 @@ pub fn compute_bundle_digest(m: &WeightBundleManifest) -> Digest {
         h.update(c.causal_selected_step.to_le_bytes());
         h.update(c.causal_issued_step.to_le_bytes());
         h.update(c.causal_revealed_step.to_le_bytes());
-        hash_opt_rat(&mut h, c.proper_brier);
-        hash_opt_rat(&mut h, c.escrow_e_value);
+        hash_opt_q(&mut h, c.proper_brier.as_ref());
+        hash_opt_q(&mut h, c.escrow_e_value.as_ref());
         match &c.kl_certificate {
             Some(kl) => {
                 h.update([1u8]);
                 h.update(kl.sample_count_t().to_le_bytes());
-                hash_rat(&mut h, kl.min_observed_likelihood());
-                hash_rat(&mut h, kl.log_regret_bound_r());
-                hash_rat(&mut h, kl.survival_alpha());
-                hash_rat(&mut h, kl.kl_radius_upper_rho());
+                hash_q(&mut h, kl.min_observed_likelihood());
+                hash_q(&mut h, kl.log_regret_bound_r());
+                hash_q(&mut h, kl.survival_alpha());
+                hash_q(&mut h, kl.kl_radius_upper_rho());
                 hash_str(&mut h, kl.scope_id());
                 hash_str(&mut h, kl.population_id());
             }
             None => h.update([0u8]),
         }
-        hash_opt_rat(&mut h, c.realized_net_cash_usd);
+        hash_opt_q(&mut h, c.realized_net_cash_usd.as_ref());
     }
     let mut out = [0u8; 32];
     out.copy_from_slice(&h.finalize());
@@ -499,8 +508,6 @@ pub fn compute_bundle_digest(m: &WeightBundleManifest) -> Digest {
 }
 
 impl WeightBundle {
-    /// Deterministic cold-start initialization (explicitly uncalibrated — for tests, architecture
-    /// verification, and pre-training starting weights).
     pub fn deterministic_init(
         spec: ArchSpec,
         model_id: impl Into<String>,
@@ -545,7 +552,6 @@ impl WeightBundle {
                 let fan_in = if shape.len() >= 2 { shape[1] } else { shape[0] };
                 let scale = (1.0f32 / usize_to_f32(fan_in).max(1.0)).sqrt() * 0.5;
                 for _ in 0..len {
-                    // SplitMix64 deterministic PRNG -> uniform in [-scale, +scale] (zero `as` casts).
                     rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
                     let mut z = rng_state;
                     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -581,8 +587,6 @@ impl WeightBundle {
         Self::from_parts(manifest, weights)
     }
 
-    /// Construct a verified [`WeightBundle`] from manifest + float vector, verifying shapes,
-    /// finiteness, and `weights_sha256`.
     pub fn from_parts(
         manifest: WeightBundleManifest,
         weights: Vec<f32>,
@@ -661,7 +665,6 @@ impl WeightBundle {
             });
         }
 
-        // Verify per-forecast causality on every embedded calibration summary (`Statement.lean`).
         for cal in &manifest.calibration {
             if !(cal.causal_selected_step <= cal.causal_issued_step
                 && cal.causal_issued_step < cal.causal_revealed_step)
@@ -687,8 +690,6 @@ impl WeightBundle {
         })
     }
 
-    /// Parse and cryptographically verify a `WeightBundle` from `manifest.json` + little-endian
-    /// `weights.bin` bytes (exported by `model/export_bundle.py` or [`Self::to_json_and_bytes`]).
     pub fn load_and_verify(
         manifest_json_bytes: &[u8],
         weights_le_bytes: &[u8],
@@ -794,8 +795,8 @@ impl WeightBundle {
             let causal_selected_step = req_u64(c_obj, "causal_selected_step")?;
             let causal_issued_step = req_u64(c_obj, "causal_issued_step")?;
             let causal_revealed_step = req_u64(c_obj, "causal_revealed_step")?;
-            let proper_brier = opt_rat(req_field(c_obj, "proper_brier")?)?;
-            let escrow_e_value = opt_rat(req_field(c_obj, "escrow_e_value")?)?;
+            let proper_brier = opt_q(req_field(c_obj, "proper_brier")?)?;
+            let escrow_e_value = opt_q(req_field(c_obj, "escrow_e_value")?)?;
             let kl_certificate = match req_field(c_obj, "kl_certificate")? {
                 JsonValue::Null => None,
                 JsonValue::Object(kl_obj) => {
@@ -820,12 +821,12 @@ impl WeightBundle {
                         as_array(req_field(kl_obj, "pred_yes_probs")?, "pred_yes_probs")?;
                     let mut pred_yes_probs = Vec::with_capacity(probs_arr.len());
                     for pv in probs_arr {
-                        pred_yes_probs.push(parse_rat_value(pv, "pred_yes_prob")?);
+                        pred_yes_probs.push(parse_q_value(pv, "pred_yes_prob")?);
                     }
-                    let cand_yes_prob = req_rat(kl_obj, "cand_yes_prob")?;
-                    let regret_r = req_rat(kl_obj, "log_regret_bound_r")?;
-                    let alpha = req_rat(kl_obj, "survival_alpha")?;
-                    let rho = req_rat(kl_obj, "kl_radius_upper_rho")?;
+                    let cand_yes_prob = req_q(kl_obj, "cand_yes_prob")?;
+                    let regret_r = req_q(kl_obj, "log_regret_bound_r")?;
+                    let alpha = req_q(kl_obj, "survival_alpha")?;
+                    let rho = req_q(kl_obj, "kl_radius_upper_rho")?;
                     let kl_scope = req_str(kl_obj, "scope_id")?;
                     let kl_pop = req_str(kl_obj, "population_id")?;
                     let cert = LikelihoodKlBallCertificate::verified_from_observations(
@@ -849,7 +850,7 @@ impl WeightBundle {
                     });
                 }
             };
-            let realized_net_cash_usd = opt_rat(req_field(c_obj, "realized_net_cash_usd")?)?;
+            let realized_net_cash_usd = opt_q(req_field(c_obj, "realized_net_cash_usd")?)?;
             calibration.push(ScopedCalibrationSummary {
                 scope_id,
                 population_id,
@@ -902,27 +903,22 @@ impl WeightBundle {
         Ok(bundle)
     }
 
-    /// Read-only access to the cryptographically verified [`WeightBundleManifest`].
     pub fn manifest(&self) -> &WeightBundleManifest {
         &self.manifest
     }
 
-    /// Read-only access to the canonical SHA-256 `bundle_digest`.
     pub fn bundle_digest(&self) -> Digest {
         self.bundle_digest
     }
 
-    /// Read-only access to the verified architecture specification.
     pub fn spec(&self) -> ArchSpec {
         self.manifest.spec
     }
 
-    /// Read-only access to the bound [`InformationTerm`].
     pub fn information_term(&self) -> &InformationTerm {
         &self.manifest.information_term
     }
 
-    /// Borrow a verified named tensor slice.
     pub fn tensor(&self, name: &str) -> Result<&[f32], LatentError> {
         let Some(&(offset, len)) = self.tensor_index.get(name) else {
             return Err(LatentError::TensorShape {
@@ -932,7 +928,6 @@ impl WeightBundle {
         Ok(&self.weights[offset..offset + len])
     }
 
-    /// Serialize canonically to `(manifest.json bytes, weights.bin little-endian bytes)`.
     pub fn to_json_and_bytes(&self) -> (Vec<u8>, Vec<u8>) {
         let m = &self.manifest;
         let mut s = String::new();
@@ -1023,10 +1018,10 @@ impl WeightBundle {
                 Some(kl) => format!(
                     "{{\"sample_count_t\": {}, \"min_observed_likelihood\": \"{}\", \"log_regret_bound_r\": \"{}\", \"survival_alpha\": \"{}\", \"kl_radius_upper_rho\": \"{}\", \"scope_id\": \"{}\", \"population_id\": \"{}\"}}",
                     kl.sample_count_t(),
-                    rat_str(kl.min_observed_likelihood()),
-                    rat_str(kl.log_regret_bound_r()),
-                    rat_str(kl.survival_alpha()),
-                    rat_str(kl.kl_radius_upper_rho()),
+                    q_to_ratio_string(kl.min_observed_likelihood()),
+                    q_to_ratio_string(kl.log_regret_bound_r()),
+                    q_to_ratio_string(kl.survival_alpha()),
+                    q_to_ratio_string(kl.kl_radius_upper_rho()),
                     escape_json(kl.scope_id()),
                     escape_json(kl.population_id())
                 ),
@@ -1039,9 +1034,9 @@ impl WeightBundle {
                 c.causal_selected_step,
                 c.causal_issued_step,
                 c.causal_revealed_step,
-                opt_rat_json(c.proper_brier),
-                opt_rat_json(c.escrow_e_value),
-                opt_rat_json(c.realized_net_cash_usd)
+                opt_q_json(c.proper_brier.as_ref()),
+                opt_q_json(c.escrow_e_value.as_ref()),
+                opt_q_json(c.realized_net_cash_usd.as_ref())
             ));
         }
         s.push_str("  ]\n");
@@ -1108,13 +1103,9 @@ fn escape_json(s: &str) -> String {
     out
 }
 
-fn rat_str(r: ExactRat) -> String {
-    format!("{}/{}", r.num(), r.den())
-}
-
-fn opt_rat_json(opt: Option<ExactRat>) -> String {
+fn opt_q_json(opt: Option<&Q>) -> String {
     match opt {
-        Some(r) => format!("\"{}\"", rat_str(r)),
+        Some(r) => format!("\"{}\"", q_to_ratio_string(r)),
         None => "null".to_owned(),
     }
 }
@@ -1198,41 +1189,13 @@ fn req_usize(obj: &JsonObject, key: &str) -> Result<usize, LatentError> {
     parse_json_usize(req_field(obj, key)?, key)
 }
 
-fn parse_rat_str(s: &str) -> Result<ExactRat, LatentError> {
-    let parts: Vec<&str> = s.split('/').collect();
-    if parts.len() == 1 {
-        let num = parts[0]
-            .parse::<i128>()
-            .map_err(|_| LatentError::BundleIntegrity {
-                detail: format!("invalid rational integer `{s}`"),
-            })?;
-        return ExactRat::new(num, 1).map_err(LatentError::from);
-    }
-    if parts.len() == 2 {
-        let num = parts[0]
-            .parse::<i128>()
-            .map_err(|_| LatentError::BundleIntegrity {
-                detail: format!("invalid rational numerator in `{s}`"),
-            })?;
-        let den = parts[1]
-            .parse::<i128>()
-            .map_err(|_| LatentError::BundleIntegrity {
-                detail: format!("invalid rational denominator in `{s}`"),
-            })?;
-        return ExactRat::new(num, den).map_err(LatentError::from);
-    }
-    Err(LatentError::BundleIntegrity {
-        detail: format!("invalid rational string `{s}`"),
-    })
+fn req_q(obj: &JsonObject, key: &str) -> Result<Q, LatentError> {
+    parse_q_ratio(&req_str(obj, key)?).map_err(LatentError::from)
 }
 
-fn req_rat(obj: &JsonObject, key: &str) -> Result<ExactRat, LatentError> {
-    parse_rat_str(&req_str(obj, key)?)
-}
-
-fn parse_rat_value(v: &JsonValue, label: &str) -> Result<ExactRat, LatentError> {
+fn parse_q_value(v: &JsonValue, label: &str) -> Result<Q, LatentError> {
     match v {
-        JsonValue::String(s) => parse_rat_str(s),
+        JsonValue::String(s) => parse_q_ratio(s).map_err(LatentError::from),
         JsonValue::Null
         | JsonValue::Bool(_)
         | JsonValue::Number(_)
@@ -1243,10 +1206,10 @@ fn parse_rat_value(v: &JsonValue, label: &str) -> Result<ExactRat, LatentError> 
     }
 }
 
-fn opt_rat(v: &JsonValue) -> Result<Option<ExactRat>, LatentError> {
+fn opt_q(v: &JsonValue) -> Result<Option<Q>, LatentError> {
     match v {
         JsonValue::Null => Ok(None),
-        JsonValue::String(s) => Ok(Some(parse_rat_str(s)?)),
+        JsonValue::String(s) => Ok(Some(parse_q_ratio(s).map_err(LatentError::from)?)),
         JsonValue::Bool(_) | JsonValue::Number(_) | JsonValue::Array(_) | JsonValue::Object(_) => {
             Err(LatentError::BundleIntegrity {
                 detail: "expected rational string or null".to_owned(),

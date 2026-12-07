@@ -1,26 +1,28 @@
 r"""Apple Silicon Metal GPU (`mlx`) batched cross-entity streaming co-trainer & exporter over
-authenticated `PermittedTransitionBatch` streams from `rust/dataset/src/export.rs`.
+authenticated `semarb-permitted-v5` `.jsonl` and framed `.jsonl.zst` streams from
+`rust/dataset/src/export.rs`.
 
-Canonical `semarb-zstar-v4` invariants (zero backward compatibility, zero arbitrary thresholds,
-zero cosine proxies, zero dead gradients):
-1. **Batched Metal GPU Windowed Ingress (`_precompute_window_ingress`):** Packs every T-BPTT
-   window's assertions by orthogonal family (`book`, `s1`, `cash`, `exec`, `ref`) and executes
-   ALL 5 encoders + `enc.prov` FiLM in at most 6 batched GPU matmuls per window (100% `< 1e-5`
-   equivalence with single-event Rust!).
-2. **$O(M \cdot d_z)$ Exact Induced Universe Monoid Carry (`xent.induce`, `xent.ind_wk`,
-   `xent.ind_wv`, `xent.{wq, wk, wv, wo, ln}`):** Maintains the exact QK-norm additive monoid
-   incrementally across every admission, `SourceWithdrawal`, minute-one init, and SSM step with
-   exact self-exclusion (`O(M)` constant time regardless of universe size!).
-3. **Windowed Streaming Truncated-BPTT (`train_epoch_windowed`):** Detaches carry tensors
-   (`g_t`, `F_t`, and induced monoid bank) cleanly across window boundaries.
-4. **Real Taped `ExactCoreVerdict` CEGIS & Multi-Leg Joint World Supervision:** Feeds actual taped
-   `ExactCoreVerdict` counterexample witness worlds (`Refuted`) and certified brackets (`Established`)
-   directly into `RecurrentReasoner`'s 8-channel CEGIS feedback vector (exact `reason.rs` layout!)
-   and supervises multi-leg `outcome_cash_vec` vectors across `all_subject_keys` on `reas.film`.
-5. **Exact Rational GROW `escrow_e_value` & Rust-Verified `LikelihoodKlBallCertificate`:** Computes
-   exact Radon-Nikodym GROW e-value and exact outward-rounded `EndogenousGrowth` KL-ball certificate
-   when honestly supported by the OOS cohort (verified directly by Rust `WeightBundle::load_and_verify`),
-   all 10 training tasks combined via learned Kendall-Gal `TaskUncertaintyWeights`!
+Canonical kernel-native **`semarb-zstar-v5`** (109 gauge-free tensors) invariants:
+1. **Batched Metal GPU Windowed Ingress across ALL 8 Orthogonal Families (`_precompute_window_ingress`):**
+   - Variable-length set encoders: `venue_book` (7), `venue_flow` (8), `power` (16),
+     `corpus_parties` (8), `exact_core` (5);
+   - Fixed-dim vector encoders: `publisher` (10), `keeper_rail` (16);
+   - Orthogonal `enc.prov` FiLM modulation (10) in one batched GPU launch (`< 1e-5` parity vs Rust!).
+2. **Minute-One Algebraic Leg Incidence (`init.leg_proj`, `init.leg_q`, `init.w1`):**
+   Initializes multi-leg agreements/combos (`Parties::Begun.spec.legs`, `Venue::ListingTerms.legs`,
+   `Power::Amend.updated_legs`) by attending over BOTH `constituting_source` blocks AND live
+   contextualized constituent leg states `{(sign_i, ln(1+ratio_i), z_{leg_i})}` at $t = 0$!
+3. **Zero-Drift Dual-Precision `InducedUniverseBank` + `mx.compile`-Fused Step Kernel:**
+   Exact 53-bit `np.float64` background universe + purely additive live in-window tensors
+   (zero `float32` subtraction drift across 50M+ frames!) paired with `mx.compile`-fused SSM +
+   learned-sharpness induced-monoid stepping ($B = 16\ln 2$, `4.29B : 1` dynamic selectivity).
+4. **Bounded-Memory Streaming T-BPTT (`train_epoch_streaming` & `rollout_universe_streaming`):**
+   Streams framed `.jsonl.zst` directly from disk via `iter_timeline_windows` in constant
+   $O(\text{active entities} + \text{window\_size})$ RAM for 42M-frame multi-venue tapes!
+5. **Strictly Proper Nonnegative CRPS + Exact Unit Inverse-Gamma(1, 1) MAP Weighting + Arbitrary-Precision `Q` Digest:**
+   Laplace CRPS (`read.cash`) + Gaussian CRPS (`dyn.*`) + `log1p` velocity + GROW `escrow_e_value` +
+   observation-verified `LikelihoodKlBallCertificate` hashed bit-for-bit identically to
+   `rust/dataset/src/num_util.rs::hash_q` (arbitrary-precision 64-bit little-endian limbs!).
 """
 from __future__ import annotations
 
@@ -30,6 +32,7 @@ import json
 import math
 import struct
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -48,11 +51,14 @@ from model.calibration import (
     compute_proper_score_report,
 )
 from model.permitted_dataset import (
+    EntityKeyTuple,
+    LegIncidenceSpec,
     PermittedDataset,
     PermittedTrajectory,
     SemanticEncoderLike,
     UniverseTimelineStep,
     extract_typed_ingress,
+    iter_timeline_windows,
     load_permitted_dataset,
 )
 from model.semantic_blocks import BgeSemanticBlockEncoder
@@ -86,8 +92,8 @@ class TaskUncertaintyWeights(nn.Module):
 
 
 class JointTrainingModule(nn.Module):
-    """Pairs canonical 99-tensor `ZStarModel` with learned `TaskUncertaintyWeights` (only
-    `ZStarModel`'s 99 canonical tensors are exported into `WeightBundle`!)."""
+    """Pairs canonical 109-tensor gauge-free `semarb-zstar-v5` `ZStarModel` with learned
+    `TaskUncertaintyWeights` (only `ZStarModel`'s 109 canonical tensors are exported into `WeightBundle`!)."""
 
     def __init__(self, spec: ArchSpec = ArchSpec(), num_tasks: int = NUM_TASKS, seed: int = 42) -> None:
         super().__init__()
@@ -100,10 +106,10 @@ class PosingRolloutSnapshot:
     posing_id: int
     s_vec: mx.array  # `[d_z]`
     s_vec_rev: mx.array  # `[d_z]` for exact Eq. 4 block-permutation gauge invariance
-    z_eff_0: mx.array  # `[d_z]` live contextualized minute-one latent
+    z_eff_0: mx.array  # `[d_z]` live contextualized minute-one latent (source + leg incidence!)
     g_0: mx.array  # `[d_g]`
     z_eff_cur: mx.array  # `[d_z]` live contextualized current latent
-    all_subject_z_effs: tuple[mx.array, ...]  # contextualized latent for every leg in `all_subject_keys`
+    all_subject_z_effs: tuple[mx.array, ...]  # contextualized latent for every leg in `all_entity_keys`
     z_scope: mx.array  # `[d_z]` attention-pooled multi-subject latent
     g_cur: mx.array  # `[d_g]`
     z_eff_prev: mx.array  # `[d_z]` contextualized latent before most recent step
@@ -122,12 +128,7 @@ def _project_exog_shock(delta_g: mx.array, d_exog: int) -> mx.array:
 
 
 def _new_rollout_carry(spec: ArchSpec) -> dict[str, Any]:
-    """Initialize a zero-drift dual-precision universe carry:
-    - Detached background universe (`bg_*_f64`) accumulates in 53-bit `np.float64` (21 full bits of
-      spare precision beyond the `2^{32}` dyadic dynamic range — matching Rust's exact `i128` monoid
-      with ZERO `float32` subtraction cancellation across 50M+ frames!);
-    - Live in-window differentiable contribs (`live_*`) are strictly additive (key-replaced, never
-      subtracted in `float32`) and folded cleanly into `bg_*_f64` at every window boundary!"""
+    """Initialize a zero-drift dual-precision universe carry keyed by opaque `EntityKeyTuple`."""
     d_head = spec.d_z // spec.num_heads
     return {
         "g_cur": mx.zeros((spec.d_g,), dtype=mx.float32),
@@ -145,10 +146,12 @@ def _detach_rollout_carry(carry: dict[str, Any]) -> dict[str, Any]:
     """Fold all live in-window monoid contributions into exact 53-bit `np.float64` and re-anchor
     `bg_num_f64` / `bg_den_f64` directly from active entries so ZERO cumulative drift can ever
     survive across T-BPTT window boundaries!"""
-    detached_subjs: dict[tuple[str, str], dict[str, Any]] = {}
-    for skey, st in carry["subject_states"].items():
-        detached_subjs[skey] = {
+    detached_subjs: dict[EntityKeyTuple, dict[str, Any]] = {}
+    for ek, st in carry["subject_states"].items():
+        detached_subjs[ek] = {
             "pdigs": st["pdigs"],
+            "legs": st["legs"],
+            "has_quoted_mid": st["has_quoted_mid"],
             "f_0": mx.stop_gradient(st["f_0"]),
             "z_eff_0": mx.stop_gradient(st["z_eff_0"]),
             "g_0": mx.stop_gradient(st["g_0"]),
@@ -160,7 +163,6 @@ def _detach_rollout_carry(carry: dict[str, Any]) -> dict[str, Any]:
             "last_tau": mx.stop_gradient(st["last_tau"]),
         }
 
-    # Evaluate live MLX contribs once in batch, then absorb into exact float64 background map.
     live_arrs: list[mx.array] = []
     for n, d in carry["live_src"].values():
         live_arrs.extend([n, d])
@@ -173,11 +175,10 @@ def _detach_rollout_carry(carry: dict[str, Any]) -> dict[str, Any]:
     for pd, (n, d) in carry["live_src"].items():
         bg_src_f64[pd] = (np.array(n, dtype=np.float64), np.array(d, dtype=np.float64))
 
-    bg_subj_f64: dict[tuple[str, str], tuple[np.ndarray, np.ndarray]] = dict(carry["bg_subj_f64"])
-    for sk, (n, d) in carry["live_subj"].items():
-        bg_subj_f64[sk] = (np.array(n, dtype=np.float64), np.array(d, dtype=np.float64))
+    bg_subj_f64: dict[EntityKeyTuple, tuple[np.ndarray, np.ndarray]] = dict(carry["bg_subj_f64"])
+    for ek, (n, d) in carry["live_subj"].items():
+        bg_subj_f64[ek] = (np.array(n, dtype=np.float64), np.array(d, dtype=np.float64))
 
-    # Re-anchor totals from scratch in exact float64 (zero accumulated subtraction drift!).
     bg_num_f64 = np.zeros_like(carry["bg_num_f64"], dtype=np.float64)
     bg_den_f64 = np.zeros_like(carry["bg_den_f64"], dtype=np.float64)
     for n_arr, d_arr in bg_src_f64.values():
@@ -225,8 +226,9 @@ def _eval_rollout_carry(carry: dict[str, Any]) -> None:
 def _precompute_window_ingress(
     model: ZStarModel, steps: list[UniverseTimelineStep]
 ) -> dict[int, mx.array]:
-    """Batched Metal GPU ingress across an entire T-BPTT window: runs ALL `book`, `s1`, `cash`,
-    `exec`, and `ref` assertions in at most 5 batched matmuls + 1 batched FiLM modulation!"""
+    """Batched Metal GPU ingress across an entire T-BPTT window: executes ALL 7 orthogonal v5
+    payload families (`venue_book`, `venue_flow`, `power`, `publisher`, `keeper_rail`,
+    `corpus_parties`, `exact_core`) + 1 batched `enc.prov` FiLM modulation (`< 1e-5` parity)!"""
     indexed: list[tuple[int, str, np.ndarray, np.ndarray]] = []
     for idx, step in enumerate(steps):
         if step.ingress is not None:
@@ -235,11 +237,13 @@ def _precompute_window_ingress(
         return {}
 
     by_family: dict[str, list[tuple[int, np.ndarray]]] = {
-        "book": [],
-        "s1": [],
-        "cash": [],
-        "exec": [],
-        "ref": [],
+        "venue_book": [],
+        "venue_flow": [],
+        "power": [],
+        "publisher": [],
+        "keeper_rail": [],
+        "corpus_parties": [],
+        "exact_core": [],
     }
     for pos, (_, fam, toks, _) in enumerate(indexed):
         by_family[fam].append((pos, toks))
@@ -262,11 +266,16 @@ def _precompute_window_ingress(
         for bi, (pos, _) in enumerate(items):
             u_pay_by_pos[pos] = out[bi]
 
-    _run_varlen("book", 6, model.encode_book_tokens_batched)
-    _run_varlen("s1", 4, model.encode_s1_tokens_batched)
-    _run_varlen("cash", 3, model.encode_cash_tokens_batched)
+    _run_varlen("venue_book", 7, model.encode_venue_book_tokens_batched)
+    _run_varlen("venue_flow", 8, model.encode_venue_flow_tokens_batched)
+    _run_varlen("power", 16, model.encode_power_tokens_batched)
+    _run_varlen("corpus_parties", 8, model.encode_corpus_parties_tokens_batched)
+    _run_varlen("exact_core", 5, model.encode_exact_core_tokens_batched)
 
-    for fam, fn in (("exec", model.encode_exec_vec), ("ref", model.encode_ref_vec)):
+    for fam, fn in (
+        ("publisher", model.encode_publisher_vec),
+        ("keeper_rail", model.encode_keeper_rail_vec),
+    ):
         items = by_family[fam]
         if items:
             mat = np.stack([toks for _, toks in items], axis=0).astype(np.float32)
@@ -287,28 +296,27 @@ def _rollout_steps(
     traj_by_pid: dict[int, PermittedTrajectory],
     carry: dict[str, Any],
 ) -> tuple[dict[int, PosingRolloutSnapshot], dict[str, Any]]:
-    """Run one chronological cross-entity T-BPTT slice using batched GPU ingress, `mx.compile`-fused
-    SSM + induced-monoid stepping, and zero-drift `float64` background / purely-additive live
-    `InducedUniverseBank` matching `rust/latent/src/engine.rs` (`i128`) 1:1!"""
+    """Run one chronological cross-entity T-BPTT slice using batched GPU ingress across all 8
+    `semarb-zstar-v5` encoders, minute-one algebraic leg incidence (`init.leg_proj` + `init.leg_q`),
+    `mx.compile`-fused SSM + induced-monoid stepping, and zero-drift `float64` background /
+    purely-additive live `InducedUniverseBank` matching `rust/latent/src/engine.rs` (`i128`) 1:1!"""
     spec = model.spec
     g_cur: mx.array = carry["g_cur"]
-    subject_states: dict[tuple[str, str], dict[str, Any]] = {
+    subject_states: dict[EntityKeyTuple, dict[str, Any]] = {
         k: dict(v) for k, v in carry["subject_states"].items()
     }
     bg_num_f64: np.ndarray = carry["bg_num_f64"].copy()
     bg_den_f64: np.ndarray = carry["bg_den_f64"].copy()
     bg_src_f64: dict[str, tuple[np.ndarray, np.ndarray]] = dict(carry["bg_src_f64"])
-    bg_subj_f64: dict[tuple[str, str], tuple[np.ndarray, np.ndarray]] = dict(carry["bg_subj_f64"])
+    bg_subj_f64: dict[EntityKeyTuple, tuple[np.ndarray, np.ndarray]] = dict(carry["bg_subj_f64"])
     live_src: dict[str, tuple[mx.array, mx.array]] = dict(carry["live_src"])
-    live_subj: dict[tuple[str, str], tuple[mx.array, mx.array]] = dict(carry["live_subj"])
+    live_subj: dict[EntityKeyTuple, tuple[mx.array, mx.array]] = dict(carry["live_subj"])
 
     zero_z = mx.zeros((spec.d_z,), dtype=mx.float32)
     zero_exog = mx.zeros((spec.d_exog,), dtype=mx.float32)
 
-    # Pre-encode EVERY assertion in this window on Metal GPU in at most 6 batched matmuls!
     window_u_t = _precompute_window_ingress(model, steps)
 
-    # Window-local source encoding cache + batched monoid precomputation across all window sources!
     single_src_cache: dict[str, tuple[mx.array, mx.array]] = {}
     multi_src_cache: dict[tuple[str, ...], tuple[mx.array, mx.array]] = {}
     refreshed_src_in_window: set[str] = set()
@@ -327,7 +335,6 @@ def _rollout_steps(
         single_src_cache[pd] = (v_fwd, v_rev)
         return v_fwd, v_rev
 
-    # Batch-compute monoid contributions for all unique active sources in this window in ONE GPU call!
     window_src_digests: list[str] = []
     seen_win_src: set[str] = set()
     for step in steps:
@@ -380,7 +387,6 @@ def _rollout_steps(
     def _sync_active_sources(active_digests: tuple[str, ...]) -> None:
         nonlocal bg_num_f64, bg_den_f64
         desired = set(active_digests)
-        # Remove any withdrawn sources (`SourceWithdrawal` -> exact f64 bg subtraction or live pop!)
         for pd in list(bg_src_f64.keys()):
             if pd not in desired:
                 old_n, old_d = bg_src_f64.pop(pd)
@@ -389,7 +395,6 @@ def _rollout_steps(
         for pd in list(live_src.keys()):
             if pd not in desired:
                 live_src.pop(pd)
-        # Upsert newly admitted / refreshed sources into live_src (evicting any carried bg entry in f64!)
         for pd in active_digests:
             if pd not in refreshed_src_in_window:
                 new_c = precomputed_src_monoid.get(pd)
@@ -405,21 +410,20 @@ def _rollout_steps(
                     live_src[pd] = new_c
                     refreshed_src_in_window.add(pd)
 
-    def _upsert_subject_contrib(skey: tuple[str, str], new_c: tuple[mx.array, mx.array]) -> None:
+    def _upsert_subject_contrib(ek: EntityKeyTuple, new_c: tuple[mx.array, mx.array]) -> None:
         nonlocal bg_num_f64, bg_den_f64
-        if skey in bg_subj_f64:
-            old_n, old_d = bg_subj_f64.pop(skey)
+        if ek in bg_subj_f64:
+            old_n, old_d = bg_subj_f64.pop(ek)
             bg_num_f64 = bg_num_f64 - old_n
             bg_den_f64 = bg_den_f64 - old_d
-        live_subj[skey] = new_c
+        live_subj[ek] = new_c
 
     def _slots_excluding(
         *,
         exclude_digests: tuple[str, ...] = (),
-        exclude_subject: tuple[str, str] | None = None,
+        exclude_subject: EntityKeyTuple | None = None,
     ) -> mx.array | None:
         excl_d_set = set(exclude_digests)
-        # Exact 53-bit float64 subtraction strictly on detached background universe (`O(M * d_z)`)!
         bg_rem_count = len(bg_src_f64) + len(bg_subj_f64)
         bg_n = bg_num_f64
         bg_d = bg_den_f64
@@ -445,7 +449,6 @@ def _rollout_steps(
                 bg_d -= c_bg[1]
                 bg_rem_count -= 1
 
-        # Purely ADDITIVE summation over live in-window entities excluding self (ZERO f32 subtraction!)
         live_nums: list[mx.array] = []
         live_dens: list[mx.array] = []
         for pd, (cn, cd) in live_src.items():
@@ -473,28 +476,56 @@ def _rollout_steps(
         slots = tot_num / mx.maximum(tot_den[:, :, None], 1e-12)
         return mx.reshape(slots, (spec.num_inducing, spec.d_z))
 
+    def _contextualize_existing_or_zero(ek: EntityKeyTuple) -> mx.array:
+        existing = subject_states.get(ek)
+        f_l = existing["f_cur"] if existing is not None else zero_z
+        slots_l = _slots_excluding(exclude_subject=ek)
+        return model.contextualize_subject_slots(f_l, slots_l)
+
     def _ensure_subject(
-        skey: tuple[str, str],
+        ek: EntityKeyTuple,
         subj_pdigs: tuple[str, ...],
+        subj_legs: tuple[LegIncidenceSpec, ...],
         g_now: mx.array,
     ) -> dict[str, Any]:
-        existing = subject_states.get(skey)
-        if existing is not None:
+        existing = subject_states.get(ek)
+        needs_leg_composition_init = (
+            existing is not None
+            and bool(subj_legs)
+            and not existing["legs"]
+            and not existing["has_quoted_mid"]
+        )
+        if existing is not None and not needs_leg_composition_init:
             if subj_pdigs and existing["pdigs"] != subj_pdigs:
                 existing["pdigs"] = subj_pdigs
+            if subj_legs and existing["legs"] != subj_legs:
+                existing["legs"] = subj_legs
             return existing
-        s_vec, _ = _encode_digests(subj_pdigs)
-        slots_init = _slots_excluding(exclude_digests=subj_pdigs, exclude_subject=skey)
-        if subj_pdigs:
-            c_rel_init = model.cross_entity_attend_slots(s_vec, slots_init)
-            f_0 = model.init_subject_from_meaning(s_vec, c_rel_init, g_now)
+
+        eff_pdigs = subj_pdigs if subj_pdigs else (existing["pdigs"] if existing is not None else ())
+        if eff_pdigs or subj_legs:
+            s_new = _encode_digests(eff_pdigs)[0] if eff_pdigs else zero_z
+            slots_init = _slots_excluding(exclude_digests=eff_pdigs, exclude_subject=ek)
+            c_rel_init = model.cross_entity_attend_slots(s_new, slots_init)
+            if subj_legs:
+                leg_z_effs = [_contextualize_existing_or_zero(lg.leg_entity_key) for lg in subj_legs]
+                c_leg = model.attend_leg_incidence(
+                    leg_z_effs,
+                    [lg.sign for lg in subj_legs],
+                    [lg.log1p_ratio for lg in subj_legs],
+                )
+            else:
+                c_leg = None
+            f_0 = model.init_subject_from_meaning(s_new, c_rel_init, g_now, c_leg=c_leg)
         else:
             f_0 = zero_z
-        _upsert_subject_contrib(skey, model.compute_entity_monoid_contrib(f_0))
-        slots_read_0 = _slots_excluding(exclude_subject=skey)
+        _upsert_subject_contrib(ek, model.compute_entity_monoid_contrib(f_0))
+        slots_read_0 = _slots_excluding(exclude_subject=ek)
         z_eff_0 = model.contextualize_subject_slots(f_0, slots_read_0)
         st = {
-            "pdigs": subj_pdigs,
+            "pdigs": eff_pdigs,
+            "legs": subj_legs,
+            "has_quoted_mid": False,
             "f_0": f_0,
             "z_eff_0": z_eff_0,
             "g_0": g_now,
@@ -505,13 +536,13 @@ def _rollout_steps(
             "delta_g_exog": zero_exog,
             "last_tau": mx.array([0.0], dtype=mx.float32),
         }
-        subject_states[skey] = st
+        subject_states[ek] = st
         return st
 
     for step_idx, step in enumerate(steps):
         _sync_active_sources(step.universe_active_source_digests)
-        skey = step.subject_key
-        st = _ensure_subject(skey, step.subject_source_digests, g_cur)
+        ek = step.entity_key
+        st = _ensure_subject(ek, step.subject_source_digests, step.subject_legs, g_cur)
 
         if step_idx in window_u_t:
             dg_other = g_cur - st["g_after_last_step"]
@@ -519,10 +550,9 @@ def _rollout_steps(
 
             f_prev = st["f_cur"]
             g_prev = g_cur
-            slots_step = _slots_excluding(exclude_subject=skey)
+            slots_step = _slots_excluding(exclude_subject=ek)
             u_t = window_u_t[step_idx]
 
-            # Single `mx.compile`-fused Metal GPU shader graph for contextualization + SSM + monoid!
             z_eff_prev, f_next_v, g_cur, new_n, new_d = model.fused_ssm_induced_step(
                 f_prev,
                 g_prev,
@@ -532,35 +562,37 @@ def _rollout_steps(
                 float(step.sigma_dt),
                 float(step.tau_g),
             )
-            _upsert_subject_contrib(skey, (new_n, new_d))
+            _upsert_subject_contrib(ek, (new_n, new_d))
             st["z_eff_prev"] = z_eff_prev
             st["g_prev"] = g_prev
             st["f_cur"] = f_next_v
             st["g_after_last_step"] = g_cur
             st["delta_g_exog"] = exog_vec
             st["last_tau"] = mx.array([step.tau], dtype=mx.float32)
+            if step.ingress is not None and step.ingress.quoted_mid is not None:
+                st["has_quoted_mid"] = True
 
         for pid in step.issued_posing_ids:
             traj = traj_by_pid.get(pid)
             if traj is None:
                 continue
-            p_skey = (traj.subject_namespace, traj.subject_key)
-            p_st = _ensure_subject(p_skey, traj.source_payload_digests, g_cur)
+            p_ek = traj.entity_key
+            p_st = _ensure_subject(p_ek, traj.source_payload_digests, traj.subject_legs, g_cur)
             s_vec, s_rev = _encode_digests(traj.source_payload_digests)
-            slots_now = _slots_excluding(exclude_subject=p_skey)
+            slots_now = _slots_excluding(exclude_subject=p_ek)
             z_eff_cur = model.contextualize_subject_slots(p_st["f_cur"], slots_now)
 
-            if len(traj.all_subject_keys) <= 1:
+            if len(traj.all_entity_keys) <= 1:
                 all_z_effs = (z_eff_cur,)
                 z_scope = z_eff_cur
             else:
                 z_eff_list: list[mx.array] = []
-                for sk in traj.all_subject_keys:
-                    if sk == p_skey:
+                for oek in traj.all_entity_keys:
+                    if oek == p_ek:
                         z_eff_list.append(z_eff_cur)
                     else:
-                        ost = _ensure_subject(sk, (), g_cur)
-                        oslots = _slots_excluding(exclude_subject=sk)
+                        ost = _ensure_subject(oek, (), (), g_cur)
+                        oslots = _slots_excluding(exclude_subject=oek)
                         z_eff_list.append(model.contextualize_subject_slots(ost["f_cur"], oslots))
                 all_z_effs = tuple(z_eff_list)
                 z_scope = model.pool_subject_set(z_eff_list)
@@ -594,6 +626,14 @@ def _rollout_steps(
     return snapshots, new_carry
 
 
+def _traj_map(dataset: PermittedDataset) -> dict[int, PermittedTrajectory]:
+    traj_by_pid: dict[int, PermittedTrajectory] = {}
+    for coll in (dataset.prior_train, dataset.prior_val, dataset.oos_all):
+        for t in coll:
+            traj_by_pid[t.posing_id] = t
+    return traj_by_pid
+
+
 def rollout_universe(
     model: ZStarModel,
     dataset: PermittedDataset,
@@ -601,10 +641,15 @@ def rollout_universe(
     max_cut_next: int | None = None,
     detach_window_size: int | None = None,
 ) -> dict[int, PosingRolloutSnapshot]:
-    traj_by_pid: dict[int, PermittedTrajectory] = {}
-    for coll in (dataset.prior_train, dataset.prior_val, dataset.oos_all):
-        for t in coll:
-            traj_by_pid[t.posing_id] = t
+    traj_by_pid = _traj_map(dataset)
+    if not dataset.universe_timeline and dataset.export_path:
+        return rollout_universe_streaming(
+            model,
+            dataset.export_path,
+            dataset,
+            max_cut_next=max_cut_next,
+            detach_window_size=detach_window_size or 256,
+        )
     steps = [
         s
         for s in dataset.universe_timeline
@@ -620,6 +665,29 @@ def rollout_universe(
     for start in range(0, len(steps), detach_window_size):
         win = steps[start : start + detach_window_size]
         snaps, carry = _rollout_steps(model, dataset, win, traj_by_pid, carry)
+        all_snaps.update(snaps)
+        carry = _detach_rollout_carry(carry)
+        _eval_rollout_carry(carry)
+    return all_snaps
+
+
+def rollout_universe_streaming(
+    model: ZStarModel,
+    export_path: Path | str,
+    dataset: PermittedDataset,
+    *,
+    max_cut_next: int | None = None,
+    detach_window_size: int = 256,
+) -> dict[int, PosingRolloutSnapshot]:
+    """Bounded-memory streaming rollout directly over `.jsonl` or framed `.jsonl.zst` via
+    `iter_timeline_windows` — zero whole-tape timeline materialization in RAM!"""
+    traj_by_pid = _traj_map(dataset)
+    carry = _new_rollout_carry(model.spec)
+    all_snaps: dict[int, PosingRolloutSnapshot] = {}
+    for win_steps in iter_timeline_windows(
+        export_path, window_size=detach_window_size, max_cut_next=max_cut_next
+    ):
+        snaps, carry = _rollout_steps(model, dataset, win_steps, traj_by_pid, carry)
         all_snaps.update(snaps)
         carry = _detach_rollout_carry(carry)
         _eval_rollout_carry(carry)
@@ -678,10 +746,9 @@ def _compute_realization_loss_from_snapshots(
     active_items: list[PermittedTrajectory],
     snaps: dict[int, PosingRolloutSnapshot],
 ) -> mx.array:
-    """Compute all 9 active canonical `semarb-zstar-v4` task losses combined via Liebel-Körner
-    nonnegative active-masked `TaskUncertaintyWeights` (Eq. 4 block-permutation invariance holds
-    algebraically by set-attention construction — ZERO hand-tuned loss weights, ZERO dead grads,
-    ZERO `s_k -> -inf` singularity!)."""
+    """Compute all 9 active canonical `semarb-zstar-v5` task losses combined via exact unit
+    Inverse-Gamma(1, 1) MAP `TaskUncertaintyWeights` (ZERO hand-tuned loss weights, ZERO dead
+    gradients, ZERO `s_k -> -inf` singularity!)."""
     if not active_items:
         return mx.array(0.0, dtype=mx.float32)
 
@@ -729,7 +796,7 @@ def _compute_realization_loss_from_snapshots(
         )
     )
 
-    # Task 0 & 1: Proper binary/prob BCE + Brier + minute-one BCE (`read.prob`)
+    # Task 0 & 1: Proper binary/prob BCE + Brier + minute-one BCE & graded-cash CRPS (`src.*`, `init.leg_*`)
     m1_logits = model.read_prob_logit(z_eff_0, g_0, last_quoted_mid=None)
     final_logits = model.read_prob_logit(
         z_eff_cur, g_cur, last_quoted_mid=unit_mid, has_unit_mid=has_unit_mid
@@ -750,21 +817,24 @@ def _compute_realization_loss_from_snapshots(
     bce_vec = nn.losses.binary_cross_entropy(final_logits, y_prob, with_logits=True, reduction="none")
     brier_vec = (p_final - y_prob) * (p_final - y_prob)
     l_prob = mx.sum(prob_mask * (bce_vec + brier_vec)) / prob_denom
+
+    has_m1_basis = [
+        bool(t.has_admitted_source_text or t.subject_legs) for t in active_items
+    ]
     m1_mask = mx.array(
         np.array(
             [
-                1.0 if (t.outcome_y is not None and t.has_admitted_source_text) else 0.0
-                for t in active_items
+                1.0 if (t.outcome_y is not None and has_m1) else 0.0
+                for t, has_m1 in zip(active_items, has_m1_basis)
             ],
             dtype=np.float32,
         )
     )
     m1_denom = mx.maximum(mx.sum(m1_mask), 1.0)
     m1_bce_vec = nn.losses.binary_cross_entropy(m1_logits, y_prob, with_logits=True, reduction="none")
-    l_m1 = mx.sum(m1_mask * m1_bce_vec) / m1_denom
+    l_m1_prob = mx.sum(m1_mask * m1_bce_vec) / m1_denom
 
-    # Task 2: Strictly proper, strictly nonnegative exact Laplace CRPS (`read.cash`):
-    # `CRPS_Laplace(mu, b; y) = |y - mu| + b * (exp(-|y - mu| / b) - 3/4) >= b/4 > 0`!
+    # Task 2: Strictly proper, strictly nonnegative exact Laplace CRPS (`read.cash`)
     cash_mid, cash_hw = model.read_cash_params(
         z_eff_cur, g_cur, last_quoted_mid=quoted_mid, has_quoted_mid=has_mid
     )
@@ -782,6 +852,25 @@ def _compute_realization_loss_from_snapshots(
     safe_hw = mx.maximum(cash_hw, 1e-6)
     cash_crps = cash_err + cash_hw * (mx.exp(-cash_err / safe_hw) - 0.75)
     l_cash = mx.sum(cash_mask * cash_crps) / cash_denom
+
+    # Also train minute-one graded cash on zero-print multi-leg combos / rulebooks!
+    m1_cash_mask = mx.array(
+        np.array(
+            [
+                1.0
+                if (t.outcome_cash is not None and t.outcome_y is None and has_m1)
+                else 0.0
+                for t, has_m1 in zip(active_items, has_m1_basis)
+            ],
+            dtype=np.float32,
+        )
+    )
+    cash_mid_0, cash_hw_0 = model.read_cash_params(z_eff_0, g_0, last_quoted_mid=None)
+    cash_err_0 = mx.abs(cash_y - cash_mid_0)
+    safe_hw_0 = mx.maximum(cash_hw_0, 1e-6)
+    cash_crps_0 = cash_err_0 + cash_hw_0 * (mx.exp(-cash_err_0 / safe_hw_0) - 0.75)
+    l_m1_cash = mx.sum(m1_cash_mask * cash_crps_0) / mx.maximum(mx.sum(m1_cash_mask), 1.0)
+    l_m1 = l_m1_prob + l_m1_cash
 
     # Task 3: Open-vocabulary semantic multi-class cross-entropy (`read.sem.{wq, wk}`)
     label_z_cache: dict[str, mx.array] = {}
@@ -840,14 +929,14 @@ def _compute_realization_loss_from_snapshots(
         mx.sum(time_mask), 1.0
     )
 
-    # Task 5: Real funded continuation value & capital velocity (`val.cont` on `z_scope`)
+    # Task 5: Real funded continuation value & `log1p` capital velocity (`val.cont` on `z_scope`)
     venue_pol = mx.array(
         np.stack(
             [
                 _policy_vec_for_move(
                     spec.d_act,
                     move_slot=0,
-                    n_subjects=len(t.all_subject_keys),
+                    n_subjects=len(t.all_entity_keys),
                     direct_cost_usd=float(sum(f.fee_charged for f in t.recorded_fills))
                     if t.recorded_fills
                     else 0.0,
@@ -900,7 +989,7 @@ def _compute_realization_loss_from_snapshots(
                 _policy_vec_for_move(
                     spec.d_act,
                     move_slot=1,
-                    n_subjects=len(t.all_subject_keys),
+                    n_subjects=len(t.all_entity_keys),
                     direct_cost_usd=t.acquisition_cost_usd,
                 )
                 for t in active_items
@@ -916,7 +1005,6 @@ def _compute_realization_loss_from_snapshots(
     l_cont = l_funded_cash + l_funded_vel + l_acq_voi
 
     # Task 6: Action- & REAL concurrent exogenous-shock-conditioned dynamics exact Gaussian CRPS
-    # (`dyn.*`: strictly proper for BOTH `pred_mu` and `pred_var`, strictly `>= 0` everywhere!)
     pred_mu, pred_var = model.predict_dynamics(
         z_eff_prev, g_prev, venue_pol, delta_g_exog, last_tau
     )
@@ -934,7 +1022,7 @@ def _compute_realization_loss_from_snapshots(
     l_dyn = mx.mean(mx.maximum(dyn_crps, 0.0))
 
     # Task 7: REAL Differentiable 2-Step FiLM CEGIS Loop driven FIRST by actual taped
-    # `AssertionContent::ExactCoreVerdict` refutations/brackets, plus multi-leg `outcome_cash_vec`!
+    # `DeskReader::ExactCoreVerdict` refutations/brackets, plus multi-leg `outcome_cash_vec`!
     h_0 = model.reason_init(z_scope, g_cur)
     p_0 = model.reason_film_payouts(
         h_0, z_eff_cur, g_cur, last_quoted_mid=quoted_mid, has_quoted_mid=has_mid
@@ -986,7 +1074,6 @@ def _compute_realization_loss_from_snapshots(
         mx.sum(cash_mask * (((mean_p0 - cash_y) ** 2) + ((mean_p1 - cash_y) ** 2))) / cash_denom
     )
 
-    # Multi-leg joint cash vector supervision across EVERY leg in `all_subject_keys` when present!
     leg_losses: list[mx.array] = []
     for idx, traj in enumerate(active_items):
         if traj.outcome_cash_vec and len(traj.outcome_cash_vec) >= 2:
@@ -1044,9 +1131,7 @@ def _compute_realization_loss_from_snapshots(
     )
     l_reas = l_reas_pay + l_reas_multileg + l_reas_voi + l_reas_decay + l_reas_prop
 
-    # Task 8: Exact 1-Lipschitz Eq. 3 Funded Bisimulation (`distZ >= |V_i - V_j|`, ZERO `0.75` margin!)
-    # Anchored to realized continuation value (taped `funded_net_cash` when available, else resolved
-    # `outcome_cash`, else model continuation value) so unsupervised slots never distort latent geometry!
+    # Task 8: Exact 1-Lipschitz Eq. 3 Funded Bisimulation (`distZ >= |V_i - V_j|`, ZERO magic margin!)
     if B >= 2:
         z_shifted = mx.concatenate([z_eff_cur[1:], z_eff_cur[:1]], axis=0)
         val_anchor = mx.where(
@@ -1061,8 +1146,6 @@ def _compute_realization_loss_from_snapshots(
     else:
         l_eq3 = mx.array(0.0, dtype=mx.float32)
 
-    # Eq. 4 block-permutation invariance holds algebraically by order-free set attention (verified
-    # directly in tests; NEVER passed as an identically-zero loss into uncertainty weighting!).
     return joint_mod.task_weights.combine(
         [l_prob, l_m1, l_cash, l_sem, l_time, l_cont, l_dyn, l_reas, l_eq3]
     )
@@ -1078,32 +1161,23 @@ def _cross_entity_realization_loss(
     return _compute_realization_loss_from_snapshots(joint_mod, dataset, active_items, snaps)
 
 
-def train_epoch_windowed(
+def _train_over_window_iter(
     joint_mod: JointTrainingModule,
     optimizer: optim.Optimizer,
     dataset: PermittedDataset,
     train_items: list[PermittedTrajectory],
-    *,
-    window_size: int = 256,
+    windows: Iterable[list[UniverseTimelineStep]],
 ) -> float:
-    if window_size <= 0:
-        raise ValueError(f"window_size must be positive, got {window_size}")
-
-    prior_steps = [
-        s for s in dataset.universe_timeline if s.tape_cut_next <= dataset.selection_cut_next
-    ]
     train_by_pid = {t.posing_id: t for t in train_items}
-    all_traj_by_pid: dict[int, PermittedTrajectory] = {}
-    for coll in (dataset.prior_train, dataset.prior_val, dataset.oos_all):
-        for t in coll:
-            all_traj_by_pid[t.posing_id] = t
+    all_traj_by_pid = _traj_map(dataset)
 
     carry = _new_rollout_carry(joint_mod.zstar.spec)
     total_loss = 0.0
     n_updates = 0
 
-    for start in range(0, len(prior_steps), window_size):
-        win_steps = prior_steps[start : start + window_size]
+    for win_steps in windows:
+        if not win_steps:
+            continue
         win_train_items: list[PermittedTrajectory] = []
         seen_pids: set[int] = set()
         for st in win_steps:
@@ -1139,6 +1213,56 @@ def train_epoch_windowed(
         _eval_rollout_carry(carry)
 
     return total_loss / max(1, n_updates)
+
+
+def train_epoch_windowed(
+    joint_mod: JointTrainingModule,
+    optimizer: optim.Optimizer,
+    dataset: PermittedDataset,
+    train_items: list[PermittedTrajectory],
+    *,
+    window_size: int = 256,
+) -> float:
+    if window_size <= 0:
+        raise ValueError(f"window_size must be positive, got {window_size}")
+    if not dataset.universe_timeline and dataset.export_path:
+        return train_epoch_streaming(
+            joint_mod,
+            optimizer,
+            dataset.export_path,
+            dataset,
+            train_items,
+            window_size=window_size,
+        )
+    prior_steps = [
+        s for s in dataset.universe_timeline if s.tape_cut_next <= dataset.selection_cut_next
+    ]
+    windows = (
+        prior_steps[start : start + window_size]
+        for start in range(0, len(prior_steps), window_size)
+    )
+    return _train_over_window_iter(joint_mod, optimizer, dataset, train_items, windows)
+
+
+def train_epoch_streaming(
+    joint_mod: JointTrainingModule,
+    optimizer: optim.Optimizer,
+    export_path: Path | str,
+    dataset: PermittedDataset,
+    train_items: list[PermittedTrajectory],
+    *,
+    window_size: int = 256,
+) -> float:
+    """**Bounded-Memory Streaming T-BPTT Epoch:** streams `.jsonl` or framed `.jsonl.zst` directly
+    from disk via `iter_timeline_windows` in $O(\\text{active entities} + \\text{window\\_size})$ RAM!"""
+    if window_size <= 0:
+        raise ValueError(f"window_size must be positive, got {window_size}")
+    windows = iter_timeline_windows(
+        export_path,
+        window_size=window_size,
+        max_cut_next=dataset.selection_cut_next,
+    )
+    return _train_over_window_iter(joint_mod, optimizer, dataset, train_items, windows)
 
 
 def evaluate_cohort_on_universe(
@@ -1183,17 +1307,37 @@ def _hash_str(h: Any, s: str) -> None:
     h.update(b)
 
 
-def _hash_rat_str(h: Any, rat_str: str) -> None:
-    parts = rat_str.split("/")
-    num = int(parts[0])
-    den = int(parts[1]) if len(parts) == 2 else 1
-    h.update(num.to_bytes(16, byteorder="little", signed=True))
-    h.update(den.to_bytes(16, byteorder="little", signed=False))
+def _hash_mag_int(h: Any, m: int) -> None:
+    """Bit-exact mirror of `rust/dataset/src/num_util.rs::hash_mag` (little-endian base-2^64 limbs!)."""
+    if m < 0:
+        raise ValueError(f"Mag must be non-negative, got {m}")
+    if m == 0:
+        h.update(struct.pack("<Q", 0))
+        return
+    limbs: list[int] = []
+    cur = m
+    while cur > 0:
+        limbs.append(cur & 0xFFFFFFFFFFFFFFFF)
+        cur >>= 64
+    h.update(struct.pack("<Q", len(limbs)))
+    for w in limbs:
+        h.update(struct.pack("<Q", w))
+
+
+def _hash_q_str(h: Any, q_str: str) -> None:
+    """Bit-exact mirror of `rust/dataset/src/num_util.rs::hash_q` over arbitrary-precision `exact::num::Q`!"""
+    f = Fraction(q_str)
+    if f == 0:
+        h.update(b"\x00")
+        return
+    h.update(b"\x01" if f > 0 else b"\x02")
+    _hash_mag_int(h, abs(f.numerator))
+    _hash_mag_int(h, f.denominator)
 
 
 def compute_canonical_bundle_digest(manifest: dict[str, Any]) -> str:
-    """Bit-exact mirror of `rust/latent/src/bundle.rs::compute_bundle_digest` (`semarb-zstar-v4`,
-    9-field `ArchSpec` including `num_inducing`!)."""
+    """Bit-exact mirror of `rust/latent/src/bundle.rs::compute_bundle_digest` (`semarb-zstar-v5`,
+    109 gauge-free tensors, arbitrary-precision `exact::num::Q` limb hashing!)."""
     h = hashlib.sha256()
     _hash_str(h, manifest["architecture_version"])
     _hash_str(h, manifest["model_id"])
@@ -1250,24 +1394,24 @@ def compute_canonical_bundle_digest(manifest: dict[str, Any]) -> str:
                 h.update(b"\x00")
             else:
                 h.update(b"\x01")
-                _hash_rat_str(h, c[opt_key])
+                _hash_q_str(h, c[opt_key])
         kl = c["kl_certificate"]
         if kl is None:
             h.update(b"\x00")
         else:
             h.update(b"\x01")
             h.update(struct.pack("<Q", int(kl["sample_count_t"])))
-            _hash_rat_str(h, kl["min_observed_likelihood"])
-            _hash_rat_str(h, kl["log_regret_bound_r"])
-            _hash_rat_str(h, kl["survival_alpha"])
-            _hash_rat_str(h, kl["kl_radius_upper_rho"])
+            _hash_q_str(h, kl["min_observed_likelihood"])
+            _hash_q_str(h, kl["log_regret_bound_r"])
+            _hash_q_str(h, kl["survival_alpha"])
+            _hash_q_str(h, kl["kl_radius_upper_rho"])
             _hash_str(h, kl["scope_id"])
             _hash_str(h, kl["population_id"])
         if c["realized_net_cash_usd"] is None:
             h.update(b"\x00")
         else:
             h.update(b"\x01")
-            _hash_rat_str(h, c["realized_net_cash_usd"])
+            _hash_q_str(h, c["realized_net_cash_usd"])
     return h.hexdigest()
 
 
@@ -1286,58 +1430,118 @@ def _restore_weights(model: ZStarModel, snap: list[tuple[str, np.ndarray]]) -> N
 
 
 def compute_rust_parity_probe(model: ZStarModel, probe_block: np.ndarray) -> dict[str, Any]:
-    """Compute exact `semarb-zstar-v4` Rust-vs-MLX parity probe matching
+    """Compute exact `semarb-zstar-v5` (109 gauge-free tensors) Rust-vs-MLX parity probe matching
     `rust/latent/tests/contracts.rs::verify_exported_mlx_bundle_parity_if_present` across
-    `src.*`, `xent.induce`/`ind_wk`/`ind_wv`, minute-one `init` + induced read, `enc.book` +
-    induced SSM step, `read.sem`, `read.time`, and FiLM `RecurrentReasoner`!"""
+    `src.*`, `xent.induce` / `InducedUniverseBank`, minute-one `init` + **2-leg algebraic
+    `init.leg_proj`/`init.leg_q`**, `enc.corpus_parties`, `enc.exact_core`, `enc.prov`,
+    `ssm.*`, `read.prob`, `read.sem`, `read.time`, and FiLM `RecurrentReasoner`!"""
     blk_np = probe_block.astype(np.float32)
     blk_mx = mx.array(blk_np)[None, :]
     src_z = model.encode_source_blocks(blk_mx)
+    zero_z = mx.zeros((model.spec.d_z,), dtype=mx.float32)
     g_zero = mx.zeros((model.spec.d_g,), dtype=mx.float32)
 
-    # Admit 1 source -> bank has {src_c}; init excludes src_c -> empty bank -> c_rel = src_z.
+    # 1. Admit 1 source -> bank has {src_c}; init subj_a excludes src_c -> empty bank -> c_rel = src_z.
     src_c = model.compute_entity_monoid_contrib(src_z)
-    f_init = model.init_subject_from_meaning(src_z, src_z, g_zero)
+    f_init = model.init_subject_from_meaning(src_z, src_z, g_zero, c_leg=None)
     f_init_c = model.compute_entity_monoid_contrib(f_init)
 
-    # Bank now holds {src_c, f_init_c}; reading or stepping subj excludes f_init_c -> slots from {src_c}!
+    # Bank holds {src_c, f_init_c}; reading or stepping subj_a excludes f_init_c -> slots from {src_c}!
     slots_from_src = model.materialize_induced_slots(
         src_c[0] + f_init_c[0], src_c[1] + f_init_c[1], 2, excl_contribs=[f_init_c]
     )
     z_eff_init = model.contextualize_subject_slots(f_init, slots_from_src)
     init_p = mx.sigmoid(model.read_prob_logit(z_eff_init, g_zero, last_quoted_mid=None))
 
-    trade_assertion = {
-        "content": {
-            "kind": "TradePrint",
-            "price": "65/100",
-            "size": "25/1",
-            "aggressor_side": "Buy",
+    # 2. Step subj_a with `DeskReader::Scalar(GradedRational 65/100)` (`enc.corpus_parties` + `enc.prov`).
+    scalar_assertion = {
+        "payload": {
+            "family": "DeskReader",
+            "record": {
+                "kind": "Scalar",
+                "value": {"kind": "GradedRational", "value": "65/100", "unit_label": "usd"},
+            },
         },
         "force": "Constitutive",
         "stratum": "RecordObs",
+        "revises": None,
     }
-    trade_item = extract_typed_ingress(trade_assertion, {"streams": []})
-    assert trade_item.quoted_mid is not None
-    u_t = model.encode_ingress(trade_item.family, trade_item.tokens, trade_item.prov_vec)
-    c_rel_step = model.cross_entity_attend_slots(f_init, slots_from_src)
+    scalar_item = extract_typed_ingress(scalar_assertion, {"streams": []})
+    assert scalar_item.quoted_mid is not None
+    u_t1 = model.encode_ingress(scalar_item.family, scalar_item.tokens, scalar_item.prov_vec)
+    c_rel_s1 = model.cross_entity_attend_slots(f_init, slots_from_src)
     f_s1, g_s1 = model.step_ssm(
         f_init[None, :],
-        c_rel_step[None, :],
-        u_t[None, :],
+        c_rel_s1[None, :],
+        u_t1[None, :],
         g_zero[None, :],
         mx.zeros((1, 1), dtype=mx.float32),
         mx.zeros((1, 1), dtype=mx.float32),
     )
-    z_eff_s1 = model.contextualize_subject_slots(f_s1[0], slots_from_src)
+    f_s1_v = f_s1[0]
+    g_s1_v = g_s1[0]
+    z_eff_s1 = model.contextualize_subject_slots(f_s1_v, slots_from_src)
     stepped_p = mx.sigmoid(
         model.read_prob_logit(
             z_eff_s1,
-            g_s1[0],
-            last_quoted_mid=mx.array(trade_item.quoted_mid, dtype=mx.float32),
+            g_s1_v,
+            last_quoted_mid=mx.array(scalar_item.quoted_mid, dtype=mx.float32),
         )
     )
 
+    # 3. Step subj_a with `DeskReader::ExactCoreVerdict` (`enc.exact_core` + `enc.prov`).
+    verdict_assertion = {
+        "payload": {
+            "family": "DeskReader",
+            "record": {
+                "kind": "ExactCoreVerdict",
+                "proposal_digest": "0" * 64,
+                "scope_id": "parity_scope",
+                "established": False,
+                "verified_lower_bound": "0/1",
+                "verified_upper_bound": "1/1",
+                "witness_world_id": "w_refute",
+                "witness_payout_vector": ["0/1", "1/1"],
+            },
+        },
+        "force": "Constitutive",
+        "stratum": "NormConseq",
+        "revises": None,
+    }
+    verdict_item = extract_typed_ingress(verdict_assertion, {"streams": []})
+    u_t2 = model.encode_ingress(verdict_item.family, verdict_item.tokens, verdict_item.prov_vec)
+    c_rel_s2 = model.cross_entity_attend_slots(f_s1_v, slots_from_src)
+    f_s2, g_s2 = model.step_ssm(
+        f_s1_v[None, :],
+        c_rel_s2[None, :],
+        u_t2[None, :],
+        g_s1_v[None, :],
+        mx.zeros((1, 1), dtype=mx.float32),
+        mx.zeros((1, 1), dtype=mx.float32),
+    )
+    f_s2_v = f_s2[0]
+    g_s2_v = g_s2[0]
+    f_s2_c = model.compute_entity_monoid_contrib(f_s2_v)
+    z_eff_s2 = model.contextualize_subject_slots(f_s2_v, slots_from_src)
+
+    # 4. Minute-one 2-leg algebraic incidence (`init.leg_proj` + `init.leg_q` + `init.w1`):
+    #    Bank currently holds {src_c, f_s2_c}. Combo `combo_c` has legs:
+    #      Leg 0: subj_a (+1.0, ratio = 1/1 -> log1p(1.0) = ln 2)
+    #      Leg 1: unseen subj_b (-1.0, ratio = 1/2 -> log1p(0.5) = ln 1.5)
+    slots_all_2 = model.materialize_induced_slots(src_c[0] + f_s2_c[0], src_c[1] + f_s2_c[1], 2)
+    c_rel_combo = model.cross_entity_attend_slots(zero_z, slots_all_2)
+    z_leg_a = z_eff_s2
+    z_leg_b = model.contextualize_subject_slots(zero_z, slots_all_2)
+    c_leg = model.attend_leg_incidence(
+        [z_leg_a, z_leg_b],
+        [1.0, -1.0],
+        [math.log1p(1.0), math.log1p(0.5)],
+    )
+    f_combo = model.init_subject_from_meaning(zero_z, c_rel_combo, g_s2_v, c_leg=c_leg)
+    z_eff_combo = model.contextualize_subject_slots(f_combo, slots_all_2)
+    combo_m1_p = mx.sigmoid(model.read_prob_logit(z_eff_combo, g_s2_v, last_quoted_mid=None))
+
+    # 5. Semantic distribution, time horizon, and FiLM CEGIS reasoner from `(z_eff_s1, g_s1_v)`
     d_sem = int(blk_np.shape[0])
     cand_blocks: list[np.ndarray] = []
     for cid in range(3):
@@ -1348,24 +1552,25 @@ def compute_rust_parity_probe(model: ZStarModel, probe_block: np.ndarray) -> dic
     cand_zs = mx.stack(
         [model.encode_source_blocks(mx.array(c)[None, :]) for c in cand_blocks], axis=0
     )
-    sem_probs = mx.softmax(model.read_semantic_logits(z_eff_s1, g_s1[0], cand_zs), axis=-1)
-    time_log1p = model.read_time_log1p_secs(z_eff_s1, g_s1[0])
+    sem_probs = mx.softmax(model.read_semantic_logits(z_eff_s1, g_s1_v, cand_zs), axis=-1)
+    time_log1p = model.read_time_log1p_secs(z_eff_s1, g_s1_v)
 
-    h_0 = model.reason_init(z_eff_s1[None, :], g_s1[0][None, :])
+    h_0 = model.reason_init(z_eff_s1[None, :], g_s1_v[None, :])
     film_worlds = model.reason_film_payouts(
         h_0,
         z_eff_s1[None, :],
-        g_s1[0][None, :],
-        last_quoted_mid=mx.array([trade_item.quoted_mid], dtype=mx.float32),
+        g_s1_v[None, :],
+        last_quoted_mid=mx.array([scalar_item.quoted_mid], dtype=mx.float32),
     )[0]
 
-    mx.eval(src_z, init_p, stepped_p, sem_probs, time_log1p, film_worlds)
+    mx.eval(src_z, init_p, stepped_p, combo_m1_p, sem_probs, time_log1p, film_worlds)
     time_secs = float(math.expm1(float(np.array(time_log1p, dtype=np.float32).item())))
     return {
         "semantic_block": [float(v) for v in blk_np.tolist()],
         "expected_src_vec_z": [float(v) for v in np.array(src_z, dtype=np.float32).tolist()],
         "expected_init_p_yes": float(np.array(init_p, dtype=np.float32).item()),
         "expected_stepped_p_yes": float(np.array(stepped_p, dtype=np.float32).item()),
+        "expected_combo_m1_p_yes": float(np.array(combo_m1_p, dtype=np.float32).item()),
         "semantic_label_blocks": [[float(v) for v in c.tolist()] for c in cand_blocks],
         "expected_sem_probs": [float(v) for v in np.array(sem_probs, dtype=np.float32).tolist()],
         "expected_time_horizon_secs": time_secs,
@@ -1384,7 +1589,7 @@ def export_verified_bundle(
     *,
     escrow_e_value: Fraction | None = None,
     kl_certificate: dict[str, object] | None = None,
-    model_id: str = "semarb-zstar-v4-induced-mlx",
+    model_id: str = "semarb-zstar-v5-kernel-mlx",
     parent_bundle_digest: str | None = None,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1413,7 +1618,7 @@ def export_verified_bundle(
     weights_bytes = all_weights.tobytes()
     weights_sha256 = hashlib.sha256(weights_bytes).hexdigest()
 
-    eval_digest = hashlib.sha256(b"semarb-permitted-transition-exporter-v4").hexdigest()
+    eval_digest = hashlib.sha256(b"semarb-permitted-v5-exporter").hexdigest()
     oos_issued_steps = [t.issued_permitted_step for t in dataset.oos_all]
     selected_step = max(
         (t.issued_permitted_step for t in (dataset.prior_val or dataset.prior_train)),
@@ -1487,6 +1692,7 @@ def train_from_permitted_export(
     epochs: int = 16,
     lr: float = 3.5e-4,
     window_size: int = 256,
+    streaming: bool = False,
     kl_survival_alpha: Fraction | None = Fraction(1, 20),
     scope_id: str = "permitted_universe_causal",
     population_id: str = "cut_authenticated_oos_population",
@@ -1501,6 +1707,7 @@ def train_from_permitted_export(
         validation_cut_next=validation_cut_next,
         window_end_cut_next=window_end_cut_next,
         d_sem=spec.d_sem,
+        materialize_timeline=not streaming,
     )
     if not ds.prior_train:
         raise ValueError("No resolved PriorToSelectionCut training trajectories available")
@@ -1515,7 +1722,11 @@ def train_from_permitted_export(
 
     def _val_score() -> float:
         vp, _, _ = evaluate_cohort_on_universe(
-            joint_mod.zstar, ds, val_items, max_cut_next=ds.selection_cut_next
+            joint_mod.zstar,
+            ds,
+            val_items,
+            max_cut_next=ds.selection_cut_next,
+            detach_window_size=window_size,
         )
         sq = [
             (p - float(t.outcome_y)) ** 2
@@ -1529,13 +1740,23 @@ def train_from_permitted_export(
     best_snap = _snapshot_weights(joint_mod.zstar)
 
     for ep in range(1, epochs + 1):
-        train_epoch_windowed(
-            joint_mod,
-            optimizer,
-            ds,
-            ds.prior_train,
-            window_size=window_size,
-        )
+        if streaming:
+            train_epoch_streaming(
+                joint_mod,
+                optimizer,
+                export_jsonl_path,
+                ds,
+                ds.prior_train,
+                window_size=window_size,
+            )
+        else:
+            train_epoch_windowed(
+                joint_mod,
+                optimizer,
+                ds,
+                ds.prior_train,
+                window_size=window_size,
+            )
         vs = _val_score()
         if vs < best_val:
             best_val = vs
@@ -1545,13 +1766,10 @@ def train_from_permitted_export(
     _restore_weights(joint_mod.zstar, best_snap)
 
     oos_probs_all, oos_m1_probs_all, _ = evaluate_cohort_on_universe(
-        joint_mod.zstar, ds, ds.oos_all
+        joint_mod.zstar, ds, ds.oos_all, detach_window_size=window_size
     )
     all_oos_fills = [f for t in ds.oos_all for f in t.recorded_fills]
 
-    # Partition OOS cleanly by answer type so resolved non-binary graded cash verticals (`$3.50`)
-    # or multi-class distributions are NEVER misclassified as right-censored binary contracts, while
-    # 100% of right-censored posings remain inside the full-population binary censoring bracket!
     bin_indices = [
         i
         for i, t in enumerate(ds.oos_all)
@@ -1626,6 +1844,7 @@ def train_from_permitted_export(
         "architecture_version": ARCHITECTURE_VERSION,
         "tensor_count": len(manifest["tensors"]),
         "device": str(mx.default_device()),
+        "streaming": streaming,
         "elapsed_sec": round(time.perf_counter() - t0, 2),
         "export_path": ds.export_path,
         "bundle_digest": manifest["bundle_digest"],
@@ -1712,7 +1931,7 @@ def train_from_permitted_export(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Batched cross-entity co-train and export canonical semarb-zstar-v4 WeightBundle"
+        description="Batched cross-entity streaming co-trainer & exporter for kernel-native semarb-zstar-v5 WeightBundle"
     )
     parser.add_argument("--export-jsonl", required=True, type=Path)
     parser.add_argument("--selection-cut-next", required=True, type=int)
@@ -1722,6 +1941,7 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=16)
     parser.add_argument("--lr", type=float, default=3.5e-4)
     parser.add_argument("--window-size", type=int, default=256)
+    parser.add_argument("--streaming", action="store_true")
     args = parser.parse_args()
 
     summary = train_from_permitted_export(
@@ -1733,6 +1953,7 @@ def main() -> None:
         epochs=args.epochs,
         lr=args.lr,
         window_size=args.window_size,
+        streaming=args.streaming,
     )
     print(json.dumps(summary, indent=2), flush=True)
 

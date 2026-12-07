@@ -1,41 +1,44 @@
-"""Single-source offline loader consuming strictly `PermittedTransitionBatch` JSONL exported by
-`rust/dataset/src/export.rs` (`PermittedTransitionBatch::to_jsonl_line`).
+r"""Kernel-native offline & streaming loader consuming `semarb-permitted-v5` `.jsonl` and
+framed `.jsonl.zst` exports emitted by `rust/dataset/src/export.rs`.
 
-Canonical `semarb-zstar-v3` invariants (`docs/CENTRE_CANONICAL_ARCHITECTURE.md`):
-1. **ZERO `d_obs = 32` overloaded feature tables:** Every assertion is decoded losslessly into a
-   [`TypedIngressItem`] matching `rust/latent/src/engine.rs::encode_assertion_embedding` bit-for-bit:
-   - `"book"` (`[L, 5]`): unbounded-depth L2 `OrderBookSnapshot`, `OrderBookLevel`, `TradePrint`;
-   - `"s1"` (`[K, 4]`): SHA-256-verified, canonical `S1RPLY01`-decoded `SystemOneReply` probability
-     grid + `abstention_mass` (or `Scalar(Distribution)`);
-   - `"cash"` (`[N, 3]`): arbitrary-arity graded `CashCompletion` / `CashCompletionVector`;
-   - `"exec"` (`[8]`): `AccountStatement`, `OrderEvent`, `FillPosting`;
-   - `"ref"` (`[10]`): `ReferenceQuote`, `Scalar`, trivalent `Settlement`, `CoverageUpdate`,
-     `ClockBridgeUpdate`, governance/lifecycle events;
-   - `prov_vec` (`[8]`): orthogonal `AssertionForce`, `ProvenanceStratum`, and active coverage.
-2. **General continuous `last_quoted_mid: float | None` in `R`** (never restricted to `[0, 1]`).
-3. **Full Cross-Entity Universe Timeline (`UniverseTimelineStep`):** Carries chronological
-   source admissions, chronological source withdrawals (`active_source_digests` updated in-step!),
-   subject transitions, and posing issuances across ALL co-active venues & sources.
-4. **Cut-authenticated causal roles (`DecisionPopulation`):** Zero arbitrary split thresholds;
-   retains ALL right-censored OOS rows (`outcome_y=None`, `censoring_status="right_censored"`).
+Canonical **`semarb-zstar-v5`** invariants:
+1. **Transparent `.jsonl` & `.jsonl.zst` streaming:** decompresses framed zstd streams on the fly
+   (`zstandard.ZstdDecompressor().stream_reader`) with zero uncompressed temp files on disk!
+2. **Bounded-memory streaming windowed timeline (`iter_timeline_windows`):** yields T-BPTT
+   windows of `UniverseTimelineStep` in $O(\text{active entities} + \text{window\_size})$ RAM,
+   scaling cleanly to 42M-frame multi-venue tapes inside 8 GB M2 memory!
+3. **8 mechanism-orthogonal lossless encoders + Gate §6.4 equivariance by construction:**
+   - Opaque `exact::name` byte-hex keys route entities strictly by equality (NEVER hashed/parsed into features);
+   - Every unit-bearing value (`ReportEntry`, `ExerciseEntry::Fix`, `KeeperEntry::Attestation`) is
+     multiplied by `UnitSpec.scale` in arbitrary-precision `fractions.Fraction` BEFORE `float(...)`;
+   - `unit_shape_features` encodes ONLY structural dimensional cancellation (bit-identical under
+     arbitrary renaming bijections and `$`↔`¢`↔`10^-6` unit rescalings!).
+4. **Minute-one algebraic leg incidence (`LegIncidenceSpec`):** extracted directly from
+   `Parties::Begun.spec.legs`, `Venue::ListingTerms.legs`, and `Power::Amend.updated_legs`!
 """
 from __future__ import annotations
 
 import hashlib
 import heapq
+import io
 import json
 import math
 import struct
+from collections.abc import Iterator
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Protocol
 
 import numpy as np
+import zstandard as zstd
 
 from model.semantic_blocks import compute_blocks_digest, compute_transform_digest
 
-CANONICAL_S1_MAGIC = b"S1RPLY01"
+CANONICAL_S1_MAGIC_V2 = b"S1RPLY02"
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+
+EntityKeyTuple = tuple[str, str, str, str, str]  # (kind, p_reg, p_code, s_reg, s_code)
 
 
 class SemanticEncoderLike(Protocol):
@@ -44,8 +47,31 @@ class SemanticEncoderLike(Protocol):
     def encode_many_texts(self, texts: list[str], **kwargs: Any) -> dict[str, np.ndarray]: ...
 
 
+def iter_jsonl_lines(path: Path | str) -> Iterator[tuple[int, str]]:
+    """Transparently stream lines from plain `.jsonl` or framed `.jsonl.zst` (zero temp files!)."""
+    p = Path(path)
+    with p.open("rb") as raw_fh:
+        head = raw_fh.read(4)
+        raw_fh.seek(0)
+        is_zst = head == ZSTD_MAGIC or p.suffix == ".zst"
+        if is_zst:
+            dctx = zstd.ZstdDecompressor()
+            with dctx.stream_reader(raw_fh) as reader:
+                text_fh = io.TextIOWrapper(reader, encoding="utf-8")
+                for line_no, raw_line in enumerate(text_fh, start=1):
+                    s = raw_line.strip()
+                    if s:
+                        yield line_no, s
+        else:
+            text_fh = io.TextIOWrapper(raw_fh, encoding="utf-8")
+            for line_no, raw_line in enumerate(text_fh, start=1):
+                s = raw_line.strip()
+                if s:
+                    yield line_no, s
+
+
 def parse_exact_rat(val: Any) -> Fraction:
-    """Parse exact rational from `\"num/den\"`, `{\"num\": int, \"den\": int}`, int, or string."""
+    """Parse arbitrary-precision `exact::num::Q` from `"num/den"`, `"int"`, int, or Fraction."""
     if isinstance(val, Fraction):
         return val
     if isinstance(val, dict):
@@ -57,85 +83,103 @@ def parse_exact_rat(val: Any) -> Fraction:
         if "/" in s:
             num_s, den_s = s.split("/", 1)
             return Fraction(int(num_s), int(den_s))
-        return Fraction(s)
+        return Fraction(int(s), 1)
     if isinstance(val, float):
         if not math.isfinite(val):
             raise ValueError(f"Non-finite rational float: {val}")
         return Fraction(val).limit_denominator(1_000_000_000)
-    raise ValueError(f"Unsupported ExactRat encoding: {val!r}")
+    raise ValueError(f"Unsupported Q encoding: {val!r}")
 
 
-def decode_s1rply01_payload(payload_bytes: bytes) -> tuple[list[Fraction], Fraction]:
-    """Exact mirror of `rust/reading/src/client.rs::RecordedModelReply::decode_canonical_payload`!"""
-    if len(payload_bytes) < 16 or payload_bytes[:8] != CANONICAL_S1_MAGIC:
-        raise ValueError("SystemOneReply payload missing canonical S1RPLY01 header")
+def encode_s1rply02_payload(probability_grid: list[Fraction], abstention_mass: Fraction) -> bytes:
+    """Exact mirror of `rust/reading/src/client.rs::RecordedModelReply::encode_canonical_payload`."""
+    parts = [CANONICAL_S1_MAGIC_V2, struct.pack("<Q", len(probability_grid))]
+    for q in [*probability_grid, abstention_mass]:
+        s = f"{q.numerator}/{q.denominator}".encode("utf-8")
+        parts.append(struct.pack("<I", len(s)))
+        parts.append(s)
+    return b"".join(parts)
+
+
+def decode_s1rply02_payload(payload_bytes: bytes) -> tuple[list[Fraction], Fraction]:
+    """Exact mirror of `rust/reading/src/client.rs::RecordedModelReply::decode_canonical_payload`."""
+    if len(payload_bytes) < 16 or payload_bytes[:8] != CANONICAL_S1_MAGIC_V2:
+        raise ValueError("SystemOneReply payload missing canonical S1RPLY02 header")
     (count,) = struct.unpack_from("<Q", payload_bytes, 8)
-    expected_len = 16 + (count + 1) * 32
-    if len(payload_bytes) != expected_len:
-        raise ValueError(
-            f"SystemOneReply payload length {len(payload_bytes)} != expected {expected_len}"
-        )
+    cursor = 16
 
-    def _read_rat(offset: int) -> Fraction:
-        num = int.from_bytes(payload_bytes[offset : offset + 16], byteorder="little", signed=True)
-        den = int.from_bytes(
-            payload_bytes[offset + 16 : offset + 32], byteorder="little", signed=False
-        )
-        if den <= 0:
-            raise ValueError(f"Invalid S1RPLY01 rational denominator: {den}")
-        return Fraction(num, den)
+    def _read_q() -> Fraction:
+        nonlocal cursor
+        if cursor + 4 > len(payload_bytes):
+            raise ValueError("truncated S1RPLY02 ratio length")
+        (slen,) = struct.unpack_from("<I", payload_bytes, cursor)
+        cursor += 4
+        if cursor + slen > len(payload_bytes):
+            raise ValueError("truncated S1RPLY02 ratio payload")
+        s = payload_bytes[cursor : cursor + slen].decode("utf-8")
+        cursor += slen
+        return parse_exact_rat(s)
 
-    grid = [_read_rat(16 + i * 32) for i in range(count)]
-    abstention = _read_rat(16 + count * 32)
+    grid = [_read_q() for _ in range(count)]
+    abstention = _read_q()
+    if cursor != len(payload_bytes):
+        raise ValueError(f"trailing bytes in S1RPLY02 payload: {cursor} != {len(payload_bytes)}")
     return grid, abstention
 
 
-def _domain_key(domain: dict[str, Any]) -> tuple[str, ...]:
-    kind = str(domain["kind"])
+def entity_key_tuple(e: dict[str, Any]) -> EntityKeyTuple:
+    prim = e["primary"]
+    sec = e.get("secondary")
+    return (
+        str(e["kind"]),
+        str(prim["registry_hex"]),
+        str(prim["code_hex"]),
+        str(sec["registry_hex"]) if sec is not None else "",
+        str(sec["code_hex"]) if sec is not None else "",
+    )
+
+
+def entity_key_str(ek: EntityKeyTuple) -> str:
+    base = f"{ek[0]}:{ek[1]}/{ek[2]}"
+    if ek[3] or ek[4]:
+        return f"{base}:{ek[3]}/{ek[4]}"
+    return base
+
+
+def _clock_key(clock: dict[str, Any]) -> tuple[str, ...]:
+    kind = str(clock["kind"])
+    if kind == "ExactClock":
+        sc = clock["scoped"]
+        return ("ExactClock", str(sc["registry_hex"]), str(sc["code_hex"]))
     if kind == "HostMonotonic":
-        return ("HostMonotonic", str(domain["host_boot"]), str(domain["clock_name"]))
+        return ("HostMonotonic", str(clock["host_boot"]), str(clock["clock_name"]))
     if kind == "HostWallUtc":
-        return ("HostWallUtc", str(domain["host"]))
-    if kind == "OriginClock":
-        return ("OriginClock", str(domain["origin"]), str(domain["clock_name"]))
-    raise ValueError(f"Unknown ClockDomain kind: {kind!r}")
-
-
-def _precision_quantum_ns(precision: str | int) -> int:
-    if isinstance(precision, int):
-        return precision
-    table = {
-        "Seconds": 1_000_000_000,
-        "Milliseconds": 1_000_000,
-        "Microseconds": 1_000,
-        "Nanoseconds": 1,
-    }
-    if precision not in table:
-        raise ValueError(f"Unknown TimePrecision: {precision!r}")
-    return table[precision]
+        return ("HostWallUtc", str(clock["host"]))
+    raise ValueError(f"Unknown ClockId kind: {kind!r}")
 
 
 def _instant_bounds_ns(inst: dict[str, Any]) -> tuple[int, int]:
-    val = int(inst["value_ns"])
-    q = _precision_quantum_ns(inst["precision"])
-    return val, val + q - 1
+    ticks = int(inst["ticks_ns"])
+    step = int(inst["step_ns"])
+    return ticks, ticks + step - 1
 
 
 def resolve_bridge_offset(
-    from_domain: dict[str, Any],
-    to_domain: dict[str, Any],
+    from_clock: dict[str, Any],
+    to_clock: dict[str, Any],
     bridges: list[dict[str, Any]],
 ) -> tuple[int, int] | None:
-    """Multi-hop acyclic transitive bridge composition matching `rust/dataset/src/clock.rs`."""
-    src = _domain_key(from_domain)
-    dst = _domain_key(to_domain)
+    src = _clock_key(from_clock)
+    dst = _clock_key(to_clock)
     if src == dst:
         return (0, 0)
 
     adj: dict[tuple[str, ...], list[tuple[tuple[str, ...], int, int]]] = {}
     for b in bridges:
-        u = _domain_key(b["from_domain"])
-        v = _domain_key(b["to_domain"])
+        if "evidence_seqs" in b and len(b["evidence_seqs"]) == 0:
+            continue
+        u = _clock_key(b["from_clock"])
+        v = _clock_key(b["to_clock"])
         lo = int(b["min_offset_ns"])
         hi = int(b["max_offset_ns"])
         if lo > hi:
@@ -152,7 +196,7 @@ def resolve_bridge_offset(
         width, hops, node, lo, hi, visited = heapq.heappop(pq)
         if node == dst:
             return (lo, hi)
-        if (width, hops) > best_cost.get(node, (10**36, 10**9)):
+        if (width, hops) > best_cost.get(node, (10**60, 10**9)):
             continue
         for nxt, e_lo, e_hi in adj.get(node, ()):
             if nxt in visited:
@@ -161,7 +205,7 @@ def resolve_bridge_offset(
             n_hi = hi + e_hi
             n_width = n_hi - n_lo
             n_hops = hops + 1
-            if (n_width, n_hops) < best_cost.get(nxt, (10**36, 10**9)):
+            if (n_width, n_hops) < best_cost.get(nxt, (10**60, 10**9)):
                 best_cost[nxt] = (n_width, n_hops)
                 heapq.heappush(pq, (n_width, n_hops, nxt, n_lo, n_hi, visited | {nxt}))
     return None
@@ -175,7 +219,7 @@ def elapsed_tau_and_sigma(
     """Exact mirror of `rust/latent/src/engine.rs::elapsed_tau_and_sigma`!"""
     if prev_inst is None or curr_inst is None:
         return (0.0, 0.0)
-    off = resolve_bridge_offset(prev_inst["domain"], curr_inst["domain"], bridges)
+    off = resolve_bridge_offset(prev_inst["clock"], curr_inst["clock"], bridges)
     if off is None:
         return (0.0, 1.0)
     a_lo, a_hi = _instant_bounds_ns(prev_inst)
@@ -202,13 +246,128 @@ def elapsed_tau_and_sigma(
     return (math.log1p(mid_s), math.log1p(width_s))
 
 
+def unit_quantity_f32(value_raw: Any, unit_obj: dict[str, Any]) -> float:
+    """Exact Gate §6.4 unit-scale normalization: `value * unit.scale` in arbitrary-precision
+    `Fraction` BEFORE converting to float32!"""
+    q = parse_exact_rat(value_raw) * parse_exact_rat(unit_obj["scale"])
+    return float(np.float32(float(q)))
+
+
+def unit_shape_features(unit_obj: dict[str, Any]) -> list[float]:
+    """Exact mirror of `rust/latent/src/engine.rs::unit_shape_features`:
+    `[is_pure, asset_num_pow, asset_den_pow, ns_net_pow, prob_net_pow]`.
+    100% invariant under arbitrary name bijections and `$`↔`¢`↔`10^-6` unit rescalings!"""
+    num = unit_obj["numerator"]
+    den = unit_obj.get("denominator")
+
+    def _dim_powers(d: dict[str, Any]) -> tuple[float, float, float]:
+        k = str(d["kind"])
+        if k == "Asset":
+            return (1.0, 0.0, 0.0)
+        if k == "Nanoseconds":
+            return (0.0, 1.0, 0.0)
+        if k == "Probability":
+            return (0.0, 0.0, 1.0)
+        if k in ("Ratio", "Count"):
+            return (0.0, 0.0, 0.0)
+        raise ValueError(f"Unknown Dimension kind: {k!r}")
+
+    def _same_base(d1: dict[str, Any], d2: dict[str, Any]) -> bool:
+        k1, k2 = str(d1["kind"]), str(d2["kind"])
+        if k1 != k2:
+            return False
+        if k1 == "Asset":
+            a1, a2 = d1["asset"], d2["asset"]
+            return (
+                str(a1["registry_hex"]) == str(a2["registry_hex"])
+                and str(a1["code_hex"]) == str(a2["code_hex"])
+            )
+        return k1 in ("Nanoseconds", "Probability")
+
+    if den is not None:
+        if _same_base(num, den):
+            return [1.0, 0.0, 0.0, 0.0, 0.0]
+        a_n, ns_n, pr_n = _dim_powers(num)
+        a_d, ns_d, pr_d = _dim_powers(den)
+        ns_net = ns_n - ns_d
+        pr_net = pr_n - pr_d
+        is_pure = 1.0 if (a_n == 0.0 and a_d == 0.0 and ns_net == 0.0 and pr_net == 0.0) else 0.0
+        return [is_pure, a_n, a_d, ns_net, pr_net]
+    a_n, ns_n, pr_n = _dim_powers(num)
+    is_pure = 1.0 if (a_n == 0.0 and ns_n == 0.0 and pr_n == 0.0) else 0.0
+    return [is_pure, a_n, 0.0, ns_n, pr_n]
+
+
+def _encode_param_scalar(p: dict[str, Any]) -> tuple[float, float]:
+    val = p["value"]
+    k = str(val["kind"])
+    if k == "Scalar":
+        return (1.0, math.asinh(float(parse_exact_rat(val["value"]))))
+    if k == "Instant":
+        return (2.0, 1.0)
+    if k == "Asset":
+        return (3.0, 1.0)
+    if k == "Quantity":
+        return (4.0, 1.0)
+    if k == "Legs":
+        return (5.0, math.log1p(len(val.get("items") or [])))
+    raise ValueError(f"Unknown ParamValue kind: {k!r}")
+
+
+def _power_leg_delivery_token(kind_idx: int, leg: dict[str, Any]) -> list[float]:
+    sq = float(parse_exact_rat(leg["signed_qty"]))
+    lp_raw = leg.get("price")
+    lp = math.asinh(float(parse_exact_rat(lp_raw))) if lp_raw is not None else 0.0
+    has_lp = 1.0 if lp_raw is not None else 0.0
+    tok = [0.0] * 16
+    tok[kind_idx] = 1.0
+    sgn = 1.0 if sq > 0.0 else (-1.0 if sq < 0.0 else 0.0)
+    tok[7] = sgn * math.log1p(abs(sq))
+    tok[8] = lp
+    tok[9] = has_lp
+    tok[10] = 1.0
+    return tok
+
+
+@dataclass(frozen=True)
+class LegIncidenceSpec:
+    """One constituent algebraic leg (`AgreementSpec.legs`, `ListingTerms.legs`, `Amend.updated_legs`)."""
+
+    leg_entity_key: EntityKeyTuple
+    sign: float  # +1.0 for Pos, -1.0 for Neg
+    log1p_ratio: float  # ln(1 + ratio)
+
+
+def _extract_legs(legs_raw: list[dict[str, Any]]) -> tuple[LegIncidenceSpec, ...]:
+    out: list[LegIncidenceSpec] = []
+    for leg in legs_raw:
+        inst = leg["instrument"]
+        ek: EntityKeyTuple = (
+            "Asset",
+            str(inst["registry_hex"]),
+            str(inst["code_hex"]),
+            "",
+            "",
+        )
+        sgn_str = str(leg["sign"])
+        if sgn_str == "Pos":
+            sgn = 1.0
+        elif sgn_str == "Neg":
+            sgn = -1.0
+        else:
+            raise ValueError(f"Unknown Leg sign: {sgn_str!r}")
+        rf = max(0.0, float(parse_exact_rat(leg["ratio"])))
+        out.append(LegIncidenceSpec(leg_entity_key=ek, sign=sgn, log1p_ratio=math.log1p(rf)))
+    return tuple(out)
+
+
 @dataclass(frozen=True)
 class TypedIngressItem:
-    """Lossless orthogonal typed ingress matching `rust/latent/src/engine.rs::encode_assertion_embedding`!"""
+    """Lossless 8-mechanism orthogonal typed ingress matching `rust/latent/src/engine.rs` bit-for-bit!"""
 
-    family: str  # "book" | "s1" | "cash" | "exec" | "ref"
-    tokens: np.ndarray  # float32: [L, 6] | [K, 4] | [N, 3] | [8] | [10]
-    prov_vec: np.ndarray  # float32: [8]
+    family: str  # "venue_book" | "venue_flow" | "power" | "publisher" | "keeper_rail" | "corpus_parties" | "exact_core"
+    tokens: np.ndarray  # float32
+    prov_vec: np.ndarray  # float32: [10]
     quoted_mid: float | None
 
 
@@ -216,284 +375,472 @@ def extract_typed_ingress(
     assertion: dict[str, Any],
     coverage: dict[str, Any],
     *,
+    clock_bridges: list[dict[str, Any]] | None = None,
     prev_quoted_mid: float | None = None,
 ) -> TypedIngressItem:
-    """Exact mirror of `rust/latent/src/engine.rs::encode_assertion_embedding` (ZERO `d_obs=32` packing!)."""
-    content = assertion["content"]
-    kind = str(content["kind"])
+    """Exact mirror of `rust/latent/src/engine.rs::encode_assertion_embedding` (`semarb-zstar-v5`)!"""
+    payload = assertion["payload"]
+    pfam = str(payload["family"])
+    bridges = clock_bridges if clock_bridges is not None else []
+    valid_time = assertion.get("valid_time")
     quoted_mid: float | None = None
+    is_transport_notice = False
 
-    if kind == "OrderBookSnapshot":
-        bids = content.get("bids") or []
-        asks = content.get("asks") or []
-        best_bid = float(parse_exact_rat(bids[0][0])) if bids else None
-        best_ask = float(parse_exact_rat(asks[0][0])) if asks else None
-        if best_bid is not None and best_ask is not None:
-            quoted_mid = 0.5 * (best_bid + best_ask)
-        elif best_bid is not None:
-            quoted_mid = best_bid
-        elif best_ask is not None:
-            quoted_mid = best_ask
-        if prev_quoted_mid is not None and math.isfinite(prev_quoted_mid):
-            anchor = float(prev_quoted_mid)
-        elif quoted_mid is not None and math.isfinite(quoted_mid):
-            anchor = float(quoted_mid)
-        else:
-            anchor = 0.0
-        rows: list[list[float]] = []
-        for rank, lvl in enumerate(bids):
-            pf = float(parse_exact_rat(lvl[0]))
-            sf = max(0.0, float(parse_exact_rat(lvl[1])))
-            rows.append([1.0, math.asinh(pf), math.asinh(pf - anchor), math.log1p(sf), math.log1p(rank), 0.0])
-        for rank, lvl in enumerate(asks):
-            pf = float(parse_exact_rat(lvl[0]))
-            sf = max(0.0, float(parse_exact_rat(lvl[1])))
-            rows.append([-1.0, math.asinh(pf), math.asinh(pf - anchor), math.log1p(sf), math.log1p(rank), 0.0])
-        if not rows:
-            rows.append([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-        family = "book"
-        tokens = np.array(rows, dtype=np.float32)
-    elif kind == "OrderBookLevel":
-        side = str(content["side"])
-        if side == "Bid":
-            side_sign = 1.0
-        elif side == "Ask":
-            side_sign = -1.0
-        else:
-            raise ValueError(f"OrderBookLevel expects typed BookSide 'Bid' | 'Ask', got {side!r}")
-        pf = float(parse_exact_rat(content["price"]))
-        sf = max(0.0, float(parse_exact_rat(content["size"])))
-        anchor = float(prev_quoted_mid) if (prev_quoted_mid is not None and math.isfinite(prev_quoted_mid)) else pf
-        quoted_mid = pf
-        family = "book"
-        tokens = np.array(
-            [[side_sign, math.asinh(pf), math.asinh(pf - anchor), math.log1p(sf), 0.0, 0.0]],
-            dtype=np.float32,
-        )
-    elif kind == "TradePrint":
-        pf = float(parse_exact_rat(content["price"]))
-        sf = max(0.0, float(parse_exact_rat(content["size"])))
-        agg = content.get("aggressor_side")
-        if agg == "Buy":
-            side_sign = 1.0
-        elif agg == "Sell":
-            side_sign = -1.0
-        elif agg is None:
-            side_sign = 0.0
-        else:
-            raise ValueError(
-                f"TradePrint expects typed TradeSide 'Buy' | 'Sell' | None, got {agg!r}"
-            )
-        anchor = float(prev_quoted_mid) if (prev_quoted_mid is not None and math.isfinite(prev_quoted_mid)) else pf
-        quoted_mid = pf
-        family = "book"
-        tokens = np.array(
-            [[side_sign, math.asinh(pf), math.asinh(pf - anchor), math.log1p(sf), 0.0, 1.0]],
-            dtype=np.float32,
-        )
-    elif kind == "SystemOneReply":
-        if "payload_bytes_hex" not in content:
-            raise ValueError("SystemOneReply requires lossless payload_bytes_hex for S1RPLY01 decoding")
-        raw_bytes = bytes.fromhex(str(content["payload_bytes_hex"]))
-        expected_dig = str(content["reply_digest"])
-        actual_dig = hashlib.sha256(raw_bytes).hexdigest()
-        if actual_dig != expected_dig:
-            raise ValueError(
-                f"SystemOneReply payload SHA-256 mismatch: expected {expected_dig}, got {actual_dig}"
-            )
-        grid, abst_rat = decode_s1rply01_payload(raw_bytes)
-        abst = max(0.0, float(abst_rat))
-        k_log = math.log1p(len(grid))
-        s1_rows: list[list[float]] = []
-        for p_rat in grid:
-            pf = max(0.0, float(p_rat))
-            ent = (-pf * math.log(pf)) if pf > 0.0 else 0.0
-            s1_rows.append([pf, ent, abst, k_log])
-        if not s1_rows:
-            s1_rows.append([0.0, 0.0, abst, 0.0])
-        family = "s1"
-        tokens = np.array(s1_rows, dtype=np.float32)
-    elif kind == "Scalar" and str(content["value"]["kind"]) == "Distribution":
-        entries = content["value"]["entries"]
-        k_log = math.log1p(len(entries))
-        s1_rows = []
-        for idx, ent_obj in enumerate(entries):
-            pf = max(0.0, float(parse_exact_rat(ent_obj["prob"])))
-            if idx == 0:
+    if pfam == "World":
+        occ = payload["occurrence"]
+        w = occ["written"]
+        mech = str(w["mechanism"])
+
+        if mech == "Venue":
+            ent = w["entry"]
+            ekind = str(ent["kind"])
+            if ekind == "BookSnapshot":
+                bids = ent.get("bids") or []
+                asks = ent.get("asks") or []
+                best_bid = float(parse_exact_rat(bids[0]["price"])) if bids else None
+                best_ask = float(parse_exact_rat(asks[0]["price"])) if asks else None
+                if best_bid is not None and best_ask is not None:
+                    quoted_mid = 0.5 * (best_bid + best_ask)
+                elif best_bid is not None:
+                    quoted_mid = best_bid
+                elif best_ask is not None:
+                    quoted_mid = best_ask
+                if prev_quoted_mid is not None and math.isfinite(prev_quoted_mid):
+                    anchor = float(prev_quoted_mid)
+                elif quoted_mid is not None and math.isfinite(quoted_mid):
+                    anchor = float(quoted_mid)
+                else:
+                    anchor = 0.0
+                rows: list[list[float]] = []
+                for rank, lv in enumerate(bids):
+                    pf = float(parse_exact_rat(lv["price"]))
+                    sf = max(0.0, float(parse_exact_rat(lv["qty"])))
+                    rows.append(
+                        [1.0, math.asinh(pf), math.asinh(pf - anchor), math.log1p(sf), math.log1p(rank), 0.0, 0.0]
+                    )
+                for rank, lv in enumerate(asks):
+                    pf = float(parse_exact_rat(lv["price"]))
+                    sf = max(0.0, float(parse_exact_rat(lv["qty"])))
+                    rows.append(
+                        [-1.0, math.asinh(pf), math.asinh(pf - anchor), math.log1p(sf), math.log1p(rank), 0.0, 0.0]
+                    )
+                if not rows:
+                    rows.append([0.0] * 7)
+                family = "venue_book"
+                tokens = np.array(rows, dtype=np.float32)
+            elif ekind == "BookDelta":
+                side_s = str(ent["side"])
+                if side_s == "Buy":
+                    side_sign = 1.0
+                elif side_s == "Sell":
+                    side_sign = -1.0
+                else:
+                    raise ValueError(f"Unknown Side: {side_s!r}")
+                pf = float(parse_exact_rat(ent["price"]))
+                sf = max(0.0, float(parse_exact_rat(ent["new_qty"])))
+                anchor = float(prev_quoted_mid) if (prev_quoted_mid is not None and math.isfinite(prev_quoted_mid)) else pf
+                quoted_mid = pf if sf > 0.0 else None
+                family = "venue_book"
+                tokens = np.array(
+                    [[side_sign, math.asinh(pf), math.asinh(pf - anchor), math.log1p(sf), 0.0, 0.5, 0.0]],
+                    dtype=np.float32,
+                )
+            elif ekind == "Trade":
+                side_s = str(ent["aggressor_side"])
+                if side_s == "Buy":
+                    side_sign = 1.0
+                elif side_s == "Sell":
+                    side_sign = -1.0
+                else:
+                    raise ValueError(f"Unknown Side: {side_s!r}")
+                pf = float(parse_exact_rat(ent["price"]))
+                sf = max(0.0, float(parse_exact_rat(ent["qty"])))
+                anchor = float(prev_quoted_mid) if (prev_quoted_mid is not None and math.isfinite(prev_quoted_mid)) else pf
                 quoted_mid = pf
-            ent = (-pf * math.log(pf)) if pf > 0.0 else 0.0
-            s1_rows.append([pf, ent, 0.0, k_log])
-        if not s1_rows:
-            s1_rows.append([0.0, 0.0, 0.0, 0.0])
-        family = "s1"
-        tokens = np.array(s1_rows, dtype=np.float32)
-    elif kind == "CashCompletion" or (
-        kind == "Scalar" and str(content["value"]["kind"]) == "CashCompletionVector"
-    ):
-        raw_vals = (
-            content["payout_vector"]
-            if kind == "CashCompletion"
-            else content["value"]["values"]
-        )
-        floats = [float(parse_exact_rat(r)) for r in raw_vals]
-        if floats:
-            mean_v = sum(floats) / len(floats)
-            n_log = math.log1p(len(floats))
-            c_rows = [[math.asinh(vf), math.asinh(vf - mean_v), n_log] for vf in floats]
-        else:
-            c_rows = [[0.0, 0.0, 0.0]]
-        family = "cash"
-        tokens = np.array(c_rows, dtype=np.float32)
-    elif kind == "AccountStatement":
-        fc = float(parse_exact_rat(content["free_cash"]))
-        rc = float(parse_exact_rat(content["reserved_cash"]))
-        tot = max(0.0, fc) + max(0.0, rc)
-        free_ratio = (max(0.0, fc) / tot) if tot > 0.0 else 0.0
-        family = "exec"
-        tokens = np.array(
-            [1.0, 0.0, 0.0, math.asinh(fc), math.asinh(rc), free_ratio, 0.0, 0.0],
-            dtype=np.float32,
-        )
-    elif kind == "OrderEvent":
-        lp = float(parse_exact_rat(content["limit_price"]))
-        rq = max(0.0, float(parse_exact_rat(content["requested_qty"])))
-        fq = max(0.0, float(parse_exact_rat(content["filled_qty"])))
-        rem = max(0.0, float(parse_exact_rat(content["remaining_qty"])))
-        fill_ratio = (fq / rq) if rq > 0.0 else 0.0
-        rem_ratio = (rem / rq) if rq > 0.0 else 0.0
-        family = "exec"
-        tokens = np.array(
-            [0.0, 1.0, 0.0, math.asinh(lp), math.log1p(rq), fill_ratio, rem_ratio, math.log1p(fq)],
-            dtype=np.float32,
-        )
-    elif kind == "FillPosting":
-        fp = float(parse_exact_rat(content["fill_price"]))
-        fq = max(0.0, float(parse_exact_rat(content["fill_qty"])))
-        fee = float(parse_exact_rat(content["fee_charged"]))
-        bd = float(parse_exact_rat(content["balance_delta"]))
-        notional = abs(fp) * fq
-        fee_rate = (fee / notional) if notional > 0.0 else 0.0
-        family = "exec"
-        tokens = np.array(
-            [
-                0.0,
-                0.0,
-                1.0,
-                math.asinh(fp),
-                math.log1p(fq),
-                math.asinh(fee),
-                math.asinh(fee_rate),
-                math.asinh(bd),
-            ],
-            dtype=np.float32,
-        )
-    elif kind == "Scalar":
-        val = content["value"]
-        vkind = str(val["kind"])
-        if vkind == "Boolean":
-            v = 1.0 if bool(val["value"]) else 0.0
-            quoted_mid = v
-            vec = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, v, 1.0, 0.0, 0.0]
-        elif vkind == "GradedRational":
-            vf = float(parse_exact_rat(val["value"]))
-            quoted_mid = vf
-            vec = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, math.asinh(vf), 0.0, 0.0, 0.0]
-        elif vkind == "Instant":
-            vec = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
-        elif vkind == "Symbol":
-            vec = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, math.log1p(len(str(val["token"])))]
-        else:
-            raise ValueError(f"Unknown Scalar AnswerValue kind: {vkind!r}")
-        family = "ref"
-        tokens = np.array(vec, dtype=np.float32)
-    elif kind == "Settlement":
-        pf = float(parse_exact_rat(content["payout"]))
-        prelim = content.get("is_preliminary")
-        prelim_v = 1.0 if prelim is False else (-1.0 if prelim is True else 0.0)
-        quoted_mid = pf
-        family = "ref"
-        tokens = np.array(
-            [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, math.asinh(pf), 0.0, prelim_v, 0.0], dtype=np.float32
-        )
-    elif kind == "ReferenceQuote":
-        vf = float(parse_exact_rat(content["value"]))
-        if prev_quoted_mid is not None and math.isfinite(prev_quoted_mid):
-            dv = vf - float(prev_quoted_mid)
-            rel = (dv / abs(float(prev_quoted_mid))) if abs(float(prev_quoted_mid)) > 0.0 else 0.0
-            innov_asinh = math.asinh(dv)
-            rel_asinh = math.asinh(rel)
-            has_prev = 1.0
-        else:
-            innov_asinh = 0.0
-            rel_asinh = 0.0
-            has_prev = 0.0
-        quoted_mid = vf
-        family = "ref"
-        tokens = np.array(
-            [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, math.asinh(vf), innov_asinh, rel_asinh, has_prev],
-            dtype=np.float32,
-        )
-    elif kind == "CoverageUpdate":
-        ckpt = content["checkpoint"]
-        whole = 1.0 if bool(ckpt["licenses_whole"]) else -1.0
-        breaks = math.log1p(int(ckpt["breaks"]))
-        family = "ref"
-        tokens = np.array(
-            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, whole, breaks, 0.0, 0.0], dtype=np.float32
-        )
-    elif kind == "ClockBridgeUpdate":
-        width_s = max(
-            0.0, float(int(content["max_offset_ns"]) - int(content["min_offset_ns"])) / 1e9
-        )
-        family = "ref"
-        tokens = np.array(
-            [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, math.log1p(width_s), 0.0, 0.0, 0.0], dtype=np.float32
-        )
-    elif kind == "Trigger":
-        family = "ref"
-        tokens = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.25, 0.0, 0.0, 0.0], dtype=np.float32)
-    elif kind == "StructuredSchema":
-        raw_len = int(content.get("canonical_bytes_len", 0))
-        family = "ref"
-        tokens = np.array(
-            [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.5, math.log1p(raw_len), 0.0, 0.0], dtype=np.float32
-        )
-    elif kind == "SourceBindingAdmission":
-        family = "ref"
-        tokens = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0], dtype=np.float32)
-    elif kind == "SourceWithdrawal":
-        family = "ref"
-        tokens = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0], dtype=np.float32)
-    elif kind == "LawFamilyAtomBound":
-        p = float(parse_exact_rat(content["max_prob_in_admitted_family"]))
-        family = "ref"
-        tokens = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, p, 1.0, 0.0, 0.0], dtype=np.float32)
-    elif kind == "ExactCoreVerdict":
-        w_vec = content.get("witness_payout_vector") or []
-        if w_vec:
-            floats = [float(parse_exact_rat(r)) for r in w_vec]
-        else:
-            floats = []
-            if content.get("verified_lower_bound") is not None:
-                floats.append(float(parse_exact_rat(content["verified_lower_bound"])))
-            if content.get("verified_upper_bound") is not None:
-                floats.append(float(parse_exact_rat(content["verified_upper_bound"])))
-        if floats:
-            mean_v = sum(floats) / len(floats)
-            n_log = math.log1p(len(floats))
-            c_rows = [[math.asinh(vf), math.asinh(vf - mean_v), n_log] for vf in floats]
-        else:
-            c_rows = [[0.0, 0.0, 0.0]]
-        family = "cash"
-        tokens = np.array(c_rows, dtype=np.float32)
-    elif kind in ("WeightActivationAuthorization", "TransformAttestation", "ForecastIssuance"):
-        family = "ref"
-        tokens = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
-    else:
-        raise ValueError(f"Unknown AssertionContent kind: {kind!r}")
+                rows = [
+                    [side_sign, math.asinh(pf), math.asinh(pf - anchor), math.log1p(sf), 0.0, 1.0, 0.0]
+                ]
+                for idx, leg in enumerate(ent.get("legs") or []):
+                    sq = float(parse_exact_rat(leg["signed_qty"]))
+                    sgn = 1.0 if sq > 0.0 else (-1.0 if sq < 0.0 else 0.0)
+                    lp_raw = leg.get("price")
+                    lp = math.asinh(float(parse_exact_rat(lp_raw))) if lp_raw is not None else 0.0
+                    has_lp = 1.0 if lp_raw is not None else 0.0
+                    rows.append([sgn, lp, has_lp, math.log1p(abs(sq)), math.log1p(idx), 1.0, 1.0])
+                family = "venue_book"
+                tokens = np.array(rows, dtype=np.float32)
+            elif ekind == "Fill":
+                pf = float(parse_exact_rat(ent["price"]))
+                sf = abs(float(parse_exact_rat(ent["qty"])))
+                dlegs = ent.get("delivered_legs") or []
+                has_sp = 1.0 if ent.get("spawned_interest") is not None else 0.0
+                rows = [[1.0, 0.0, 0.0, 0.0, math.asinh(pf), math.log1p(sf), math.log1p(len(dlegs)), has_sp]]
+                for leg in dlegs:
+                    sq = float(parse_exact_rat(leg["signed_qty"]))
+                    sgn = 1.0 if sq > 0.0 else (-1.0 if sq < 0.0 else 0.0)
+                    lp_raw = leg.get("price")
+                    lp = math.asinh(float(parse_exact_rat(lp_raw))) if lp_raw is not None else 0.0
+                    has_lp = 1.0 if lp_raw is not None else 0.0
+                    rows.append([1.0, 0.0, 0.0, 0.0, lp, sgn * math.log1p(abs(sq)), has_lp, 1.0])
+                family = "venue_flow"
+                tokens = np.array(rows, dtype=np.float32)
+            elif ekind == "InterestStep":
+                has_acct = 1.0 if ent.get("account") is not None else 0.0
+                has_sp = 1.0 if ent.get("spawned_interest") is not None else 0.0
+                has_cause = 0.5 if ent.get("causing_act") is not None else 0.0
+                dl = ent.get("deadline")
+                dl_tau = elapsed_tau_and_sigma(valid_time, dl, bridges)[0] if dl is not None else 0.0
+                fields = ent.get("fields") or []
+                if not fields:
+                    rows = [[0.0, 1.0, 0.0, 0.0, 0.0, dl_tau, has_acct, has_sp + has_cause]]
+                else:
+                    rows = [
+                        [
+                            0.0,
+                            1.0,
+                            0.0,
+                            0.0,
+                            math.asinh(float(parse_exact_rat(f["value"]))),
+                            dl_tau,
+                            has_acct,
+                            has_sp + has_cause,
+                        ]
+                        for f in fields
+                    ]
+                family = "venue_flow"
+                tokens = np.array(rows, dtype=np.float32)
+            elif ekind == "Refusal":
+                family = "venue_flow"
+                tokens = np.array([[0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+            elif ekind == "ListingTerms":
+                has_state = 1.0 if ent.get("trading_state") is not None else 0.0
+                rows = []
+                for p in ent.get("params") or []:
+                    pk, pv = _encode_param_scalar(p)
+                    rows.append([0.0, 0.0, 0.0, 1.0, pk, pv, has_state, 0.0])
+                for l in ent.get("legs") or []:
+                    sgn = 1.0 if str(l["sign"]) == "Pos" else -1.0
+                    rf = max(0.0, float(parse_exact_rat(l["ratio"])))
+                    rows.append([0.0, 0.0, 0.0, 1.0, sgn, math.log1p(rf), has_state, 1.0])
+                if not rows:
+                    rows.append([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, has_state, 0.0])
+                family = "venue_flow"
+                tokens = np.array(rows, dtype=np.float32)
+            else:
+                raise ValueError(f"Unknown VenueEntry kind: {ekind!r}")
 
-    # Orthogonal Provenance, Force, Stratum & Coverage FiLM vector `[8]`:
-    prov = np.zeros((8,), dtype=np.float32)
+        elif mech == "Power":
+            ent = w["entry"]
+            ekind = str(ent["kind"])
+            if ekind == "Fix":
+                vf = unit_quantity_f32(ent["value"], ent["unit"])
+                basis_s = str(ent["basis"])
+                if basis_s == "Nominal":
+                    basis_v = 1.0
+                elif basis_s == "Fallback":
+                    basis_v = 0.0
+                elif basis_s == "Review":
+                    basis_v = -1.0
+                else:
+                    raise ValueError(f"Unknown FixBasis: {basis_s!r}")
+                prelim = ent.get("preliminary")
+                prelim_v = 1.0 if prelim is False else (-1.0 if prelim is True else 0.0)
+                rev_v = 1.0 if ent.get("revises") is not None else 0.0
+                sh = unit_shape_features(ent["unit"])
+                quoted_mid = vf
+                rows = [[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, math.asinh(vf), basis_v, prelim_v, rev_v, *sh]]
+            elif ekind == "Convert":
+                uf = float(parse_exact_rat(ent["units"]))
+                cf = float(parse_exact_rat(ent["cash_paid"]))
+                dlegs = ent.get("delivered_legs") or []
+                rows = [
+                    [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, math.asinh(uf), math.asinh(cf), math.log1p(len(dlegs)), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                ]
+                for leg in dlegs:
+                    rows.append(_power_leg_delivery_token(1, leg))
+            elif ekind == "Halt":
+                hv = 1.0 if bool(ent["halted"]) else -1.0
+                rows = [[0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, hv, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]]
+            elif ekind == "Bust":
+                rows = [[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]]
+            elif ekind == "Liquidate":
+                pf = float(parse_exact_rat(ent["proceeds"]))
+                clegs = ent.get("closed_legs") or []
+                rows = [
+                    [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, math.asinh(pf), math.log1p(len(clegs)), 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                ]
+                for leg in clegs:
+                    rows.append(_power_leg_delivery_token(4, leg))
+            elif ekind == "Amend":
+                rows = []
+                for p in ent.get("updated_params") or []:
+                    pk, pv = _encode_param_scalar(p)
+                    rows.append([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, pk, pv, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+                for l in ent.get("updated_legs") or []:
+                    sgn = 1.0 if str(l["sign"]) == "Pos" else -1.0
+                    rf = max(0.0, float(parse_exact_rat(l["ratio"])))
+                    rows.append([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, sgn, math.log1p(rf), 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+                if not rows:
+                    rows.append([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            elif ekind == "Terminate":
+                rows = [[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]]
+            else:
+                raise ValueError(f"Unknown ExerciseEntry kind: {ekind!r}")
+            family = "power"
+            tokens = np.array(rows, dtype=np.float32)
+
+        elif mech == "Publisher":
+            vf = unit_quantity_f32(w["value"], w["unit"])
+            if prev_quoted_mid is not None and math.isfinite(prev_quoted_mid):
+                dv = vf - float(prev_quoted_mid)
+                rel = (dv / abs(float(prev_quoted_mid))) if abs(float(prev_quoted_mid)) > 0.0 else 0.0
+                innov_asinh = math.asinh(dv)
+                rel_asinh = math.asinh(rel)
+                has_prev = 1.0
+            else:
+                innov_asinh = 0.0
+                rel_asinh = 0.0
+                has_prev = 0.0
+            has_rev = 1.0 if w.get("revises") is not None else 0.0
+            sh = unit_shape_features(w["unit"])
+            quoted_mid = vf
+            family = "publisher"
+            tokens = np.array(
+                [math.asinh(vf), innov_asinh, rel_asinh, has_prev, has_rev, *sh],
+                dtype=np.float32,
+            )
+
+        elif mech == "Keeper":
+            ent = w["entry"]
+            ekind = str(ent["kind"])
+            x = [0.0] * 16
+            if ekind == "Posting":
+                x[0] = 1.0
+                x[4] = 1.0 if str(ent["target"]["kind"]) == "Encumbrance" else 0.0
+                x[5] = math.asinh(float(parse_exact_rat(ent["amount"])))
+                rb = ent.get("resulting_balance")
+                if rb is not None:
+                    x[6] = 1.0
+                    x[7] = math.asinh(float(parse_exact_rat(rb)))
+            elif ekind == "Attestation":
+                x[1] = 1.0
+                x[4] = math.asinh(unit_quantity_f32(ent["value"], ent["unit"]))
+                x[5] = 1.0 if ent.get("prospective_act") is not None else 0.0
+                x[11:16] = unit_shape_features(ent["unit"])
+            elif ekind == "Entitlement":
+                x[2] = 1.0
+                ev = ent["value"]
+                vk = str(ev["kind"])
+                if vk == "Netting":
+                    x[4] = 1.0
+                    m = str(ev["mode"])
+                    x[9] = 0.0 if m == "Gross" else (0.5 if m == "EventNetting" else 1.0)
+                    x[10] = 0.0 if str(ev["fixed_at"]) == "AsOfCause" else 1.0
+                elif vk == "FeeTier":
+                    x[5] = 1.0
+                elif vk == "BalancePrecision":
+                    x[6] = 1.0
+                    x[9] = math.log1p(max(0.0, float(parse_exact_rat(ev["quantum"]))))
+                elif vk == "MarginRegime":
+                    x[7] = 1.0
+                elif vk == "RateAllowance":
+                    x[8] = 1.0
+                    x[9] = math.log1p(max(0.0, float(int(ev["window_ns"])) / 1e9))
+                    x[10] = math.log1p(max(0.0, float(int(ev["max_requests"]))))
+                else:
+                    raise ValueError(f"Unknown AccountEntitlement kind: {vk!r}")
+            else:
+                raise ValueError(f"Unknown KeeperEntry kind: {ekind!r}")
+            family = "keeper_rail"
+            tokens = np.array(x, dtype=np.float32)
+
+        elif mech == "Rail":
+            x = [0.0] * 16
+            x[3] = 1.0
+            x[4] = math.asinh(float(parse_exact_rat(w["amount"])))
+            x[5] = 1.0 if w.get("causing_act") is not None else 0.0
+            family = "keeper_rail"
+            tokens = np.array(x, dtype=np.float32)
+
+        elif mech == "Issuer":
+            ekind = str(w["entry"]["kind"])
+            if ekind == "VersionIssued":
+                rows = [[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]]
+            elif ekind == "Withdrawn":
+                rows = [[1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0]]
+            else:
+                raise ValueError(f"Unknown IssuerEntry kind: {ekind!r}")
+            family = "corpus_parties"
+            tokens = np.array(rows, dtype=np.float32)
+
+        elif mech == "Parties":
+            ent = w["entry"]
+            ekind = str(ent["kind"])
+            if ekind == "Begun":
+                spec_obj = ent["spec"]
+                params = spec_obj.get("params") or []
+                legs = spec_obj.get("legs") or []
+                rows = [[0.0, 1.0, 0.0, 0.0, 1.0, math.log1p(len(params)), math.log1p(len(legs)), 0.0]]
+                for p in params:
+                    pk, pv = _encode_param_scalar(p)
+                    rows.append([0.0, 1.0, 0.0, 0.0, 1.0, pk, pv, 0.5])
+                for l in legs:
+                    sgn = 1.0 if str(l["sign"]) == "Pos" else -1.0
+                    rf = max(0.0, float(parse_exact_rat(l["ratio"])))
+                    rows.append([0.0, 1.0, 0.0, 0.0, 1.0, sgn, math.log1p(rf), 1.0])
+            elif ekind == "RoleAssigned":
+                rows = [[0.0, 1.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0]]
+            elif ekind == "Ended":
+                rows = [[0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0]]
+            else:
+                raise ValueError(f"Unknown PartiesEntry kind: {ekind!r}")
+            family = "corpus_parties"
+            tokens = np.array(rows, dtype=np.float32)
+
+        else:
+            raise ValueError(f"Unknown exact::history::Written mechanism: {mech!r}")
+
+    elif pfam == "Protocol":
+        obs = payload["observation"]
+        okind = str(obs["kind"])
+        if okind == "CoverageUpdate":
+            ckpt = obs["checkpoint"]
+            whole = 1.0 if bool(ckpt["licenses_whole"]) else -1.0
+            breaks = math.log1p(int(ckpt["breaks"]))
+            rows = [[0.0, 0.0, 0.0, 1.0, -1.0, whole, breaks, 0.0]]
+        elif okind == "ClockBridgeUpdate":
+            width_s = max(0.0, float(int(obs["max_offset_ns"]) - int(obs["min_offset_ns"])) / 1e9)
+            rows = [[0.0, 0.0, 0.0, 1.0, -2.0, math.log1p(width_s), 0.0, 0.0]]
+        elif okind == "TransportNotice":
+            is_transport_notice = True
+            rows = [[0.0, 0.0, 0.0, 1.0, -3.0, 1.0, 0.0, 0.0]]
+        else:
+            raise ValueError(f"Unknown ProtocolObservation kind: {okind!r}")
+        family = "corpus_parties"
+        tokens = np.array(rows, dtype=np.float32)
+
+    elif pfam == "DeskReader":
+        rec = payload["record"]
+        rkind = str(rec["kind"])
+        if rkind == "SystemOneReply":
+            raw_bytes = bytes.fromhex(str(rec["payload_bytes_hex"]))
+            expected_dig = str(rec["reply_digest"])
+            actual_dig = hashlib.sha256(raw_bytes).hexdigest()
+            if actual_dig != expected_dig:
+                raise ValueError(
+                    f"SystemOneReply payload SHA-256 mismatch: expected {expected_dig}, got {actual_dig}"
+                )
+            grid, abst_q = decode_s1rply02_payload(raw_bytes)
+            abst = max(0.0, float(abst_q))
+            k_log = math.log1p(len(grid))
+            rows = []
+            for p_q in grid:
+                pf = max(0.0, float(p_q))
+                ent = (-pf * math.log(pf)) if pf > 0.0 else 0.0
+                rows.append([0.0, 0.0, 1.0, 0.0, pf, ent, abst, k_log])
+            if not rows:
+                rows.append([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, abst, 0.0])
+            family = "corpus_parties"
+            tokens = np.array(rows, dtype=np.float32)
+        elif rkind == "Scalar" and str(rec["value"]["kind"]) == "Distribution":
+            entries = rec["value"]["entries"]
+            k_log = math.log1p(len(entries))
+            rows = []
+            for idx, entry in enumerate(entries):
+                p_raw = entry["prob"] if isinstance(entry, dict) else entry[1]
+                pf = max(0.0, float(parse_exact_rat(p_raw)))
+                if idx == 0:
+                    quoted_mid = pf
+                ent = (-pf * math.log(pf)) if pf > 0.0 else 0.0
+                rows.append([0.0, 0.0, 1.0, 0.0, pf, ent, 0.0, k_log])
+            if not rows:
+                rows.append([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            family = "corpus_parties"
+            tokens = np.array(rows, dtype=np.float32)
+        elif rkind == "CashCompletion" or (
+            rkind == "Scalar" and str(rec["value"]["kind"]) == "CashCompletionVector"
+        ):
+            raw_vals = rec["payout_vector"] if rkind == "CashCompletion" else rec["value"]["values"]
+            floats = [float(parse_exact_rat(r)) for r in raw_vals]
+            if floats:
+                mean_v = sum(floats) / len(floats)
+                n_log = math.log1p(len(floats))
+                c_rows = [[math.asinh(vf), math.asinh(vf - mean_v), n_log, 0.0, 1.0] for vf in floats]
+            else:
+                c_rows = [[0.0, 0.0, 0.0, 0.0, 1.0]]
+            family = "exact_core"
+            tokens = np.array(c_rows, dtype=np.float32)
+        elif rkind == "ExactCoreVerdict":
+            vflag = 1.0 if bool(rec["established"]) else -1.0
+            w_vec = rec.get("witness_payout_vector") or []
+            if w_vec:
+                floats = [float(parse_exact_rat(r)) for r in w_vec]
+                is_wit = 1.0
+            else:
+                floats = []
+                if rec.get("verified_lower_bound") is not None:
+                    floats.append(float(parse_exact_rat(rec["verified_lower_bound"])))
+                if rec.get("verified_upper_bound") is not None:
+                    floats.append(float(parse_exact_rat(rec["verified_upper_bound"])))
+                is_wit = 0.0
+            if floats:
+                mean_v = sum(floats) / len(floats)
+                n_log = math.log1p(len(floats))
+                c_rows = [
+                    [math.asinh(vf), math.asinh(vf - mean_v), n_log, vflag, is_wit] for vf in floats
+                ]
+            else:
+                c_rows = [[0.0, 0.0, 0.0, vflag, is_wit]]
+            family = "exact_core"
+            tokens = np.array(c_rows, dtype=np.float32)
+        elif rkind == "SourcePayloadBinding":
+            prec = int(rec.get("precedence", 0))
+            family = "corpus_parties"
+            tokens = np.array(
+                [[1.0, 0.0, 0.0, 0.0, 1.0, math.log1p(prec), 0.0, 0.0]], dtype=np.float32
+            )
+        elif rkind == "SourcePayloadWithdrawal":
+            family = "corpus_parties"
+            tokens = np.array([[1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+        elif rkind == "Scalar":
+            val = rec["value"]
+            vk = str(val["kind"])
+            if vk == "Boolean":
+                v = 1.0 if bool(val["value"]) else 0.0
+                quoted_mid = v
+                rows = [[0.0, 0.0, 0.0, 1.0, 1.0, v, 0.0, 0.0]]
+            elif vk == "GradedRational":
+                vf = float(parse_exact_rat(val["value"]))
+                quoted_mid = vf
+                rows = [[0.0, 0.0, 0.0, 1.0, 2.0, math.asinh(vf), 0.0, 0.0]]
+            elif vk == "Instant":
+                rows = [[0.0, 0.0, 0.0, 1.0, 3.0, 1.0, 0.0, 0.0]]
+            elif vk == "Symbol":
+                rows = [[0.0, 0.0, 0.0, 1.0, 4.0, 1.0, 0.0, 0.0]]
+            else:
+                raise ValueError(f"Unknown Scalar AnswerValue kind: {vk!r}")
+            family = "corpus_parties"
+            tokens = np.array(rows, dtype=np.float32)
+        elif rkind == "OntologySchema":
+            raw_len = len(bytes.fromhex(str(rec.get("canonical_bytes_hex", ""))))
+            family = "corpus_parties"
+            tokens = np.array(
+                [[0.0, 0.0, 0.0, 1.0, 5.0, math.log1p(raw_len), 0.0, 0.0]], dtype=np.float32
+            )
+        elif rkind == "LawFamilyAtomBound":
+            p = float(parse_exact_rat(rec["max_prob_in_admitted_family"]))
+            family = "corpus_parties"
+            tokens = np.array([[0.0, 0.0, 0.0, 1.0, 6.0, p, 0.0, 0.0]], dtype=np.float32)
+        elif rkind in ("WeightActivationAuthorization", "TransformAttestation", "ForecastIssuance"):
+            family = "corpus_parties"
+            tokens = np.array([[0.0, 0.0, 0.0, 1.0, 7.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+        else:
+            raise ValueError(f"Unknown DeskReaderRecord kind: {rkind!r}")
+    else:
+        raise ValueError(f"Unknown AssertionPayload family: {pfam!r}")
+
+    # Orthogonal Provenance, Force, Stratum, Coverage, Revision & TransportNotice FiLM vector `[10]`:
+    prov = np.zeros((10,), dtype=np.float32)
     force = str(assertion["force"])
     if force == "Constitutive":
         prov[0] = 1.0
@@ -528,13 +875,15 @@ def extract_typed_ingress(
         prov[5] = np.float32(attested / n_streams)
         prov[6] = np.float32(whole_ckpts / n_streams)
         prov[7] = np.float32(math.log1p(n_streams))
+    prov[8] = 1.0 if assertion.get("revises") is not None else 0.0
+    prov[9] = 1.0 if is_transport_notice else 0.0
 
     return TypedIngressItem(family=family, tokens=tokens, prov_vec=prov, quoted_mid=quoted_mid)
 
 
 @dataclass(frozen=True)
 class RecordedFillRecord:
-    """Actual taped `AssertionContent::FillPosting` attached to a posing/subject (never simulated!)."""
+    """Actual taped `Venue::Fill` or `Keeper::Posting` economic record (never simulated!)."""
 
     account_key: str
     client_order_id: str
@@ -551,9 +900,6 @@ class RecordedFillRecord:
 
 @dataclass(frozen=True)
 class RecordedExactVerdict:
-    """Actual taped constitutive `AssertionContent::ExactCoreVerdict` (Established bracket OR
-    Refuted counterexample witness world) feeding CEGIS supervision directly!"""
-
     proposal_digest: str
     scope_id: str
     established: bool
@@ -569,25 +915,25 @@ class UniverseTimelineStep:
     """One chronological cross-entity permitted transition step across the WHOLE active universe!"""
 
     tape_cut_next: int
-    subject_key: tuple[str, str]
+    entity_key: EntityKeyTuple
     ingress: TypedIngressItem | None
     tau: float
     sigma_dt: float
     tau_g: float
     subject_source_digests: tuple[str, ...]
+    subject_legs: tuple[LegIncidenceSpec, ...]
     universe_active_source_digests: tuple[str, ...]
     issued_posing_ids: tuple[int, ...]
 
 
 @dataclass(frozen=True)
 class PermittedTrajectory:
-    """One cut-authenticated causal trajectory reconstructed strictly from `PermittedTransitionBatch`es."""
+    """One cut-authenticated causal trajectory reconstructed strictly from `semarb-permitted-v5`."""
 
     posing_id: int
     query_id: str
-    subject_namespace: str
-    subject_key: str
-    all_subject_keys: tuple[tuple[str, str], ...]
+    entity_key: EntityKeyTuple
+    all_entity_keys: tuple[EntityKeyTuple, ...]
     event_cluster: str
     causal_role: str  # "PriorToSelectionCut" | "OutOfSampleFromSelectionCut"
     issued_cut_next: int
@@ -598,19 +944,20 @@ class PermittedTrajectory:
     observation_age_ns: int | None
     assessment_evaluation_cut_next: int | None
     assessment_wall_ns: int | None
-    censoring_status: str  # "uncensored" | "right_censored" | "interval_censored" | "conflict"
-    outcome_kind: str  # "boolean" | "graded_rational" | "cash_vector" | "distribution" | "instant" | "censored"
+    censoring_status: str
+    outcome_kind: str
     outcome_y: float | None
     outcome_cash: float | None
     outcome_cash_vec: tuple[float, ...] | None
     outcome_dist_labels: tuple[str, ...] | None
     outcome_dist_probs: tuple[float, ...] | None
     outcome_value: Any
-    semantic_blocks: np.ndarray  # `[K_i, d_sem]` variable-length float32 (zero `max_blocks` cap!)
+    semantic_blocks: np.ndarray
     has_admitted_source_text: bool
     source_payload_digests: tuple[str, ...]
     transform_digests: tuple[str, ...]
-    last_quoted_mid: float | None  # General continuous quoted price in `R`!
+    subject_legs: tuple[LegIncidenceSpec, ...]
+    last_quoted_mid: float | None
     all_subject_quoted_mids: tuple[float | None, ...]
     last_bid: float | None
     last_ask: float | None
@@ -627,8 +974,6 @@ class PermittedTrajectory:
 
 @dataclass(frozen=True)
 class PermittedDataset:
-    """Authenticated multi-venue offline dataset reconstructed strictly from `PermittedTransitionBatch`es."""
-
     export_path: str
     information_term: dict[str, Any]
     permitted_training_digest: str
@@ -670,8 +1015,8 @@ def _extract_outcome_from_assessment(
     Any,
 ]:
     support = assessment["support"]
-    censoring = assessment.get("censoring", {"kind": "Uncensored"})
-    ckind = str(censoring.get("kind", "Uncensored"))
+    censoring = assessment.get("censoring", "Uncensored")
+    ckind = str(censoring["kind"]) if isinstance(censoring, dict) else str(censoring)
     skind = str(support["kind"])
 
     if skind == "Conflict":
@@ -701,8 +1046,12 @@ def _extract_outcome_from_assessment(
             return "uncensored", "cash_vector", None, mean_c, vec, None, None, val
         if vkind == "Distribution":
             entries = val["entries"]
-            labels = tuple(str(e["label"]) for e in entries)
-            probs = tuple(float(parse_exact_rat(e["prob"])) for e in entries)
+            labels = tuple(
+                str(e["label"]) if isinstance(e, dict) else str(e[0]) for e in entries
+            )
+            probs = tuple(
+                float(parse_exact_rat(e["prob"] if isinstance(e, dict) else e[1])) for e in entries
+            )
             p0 = probs[0] if probs else None
             return "uncensored", "distribution", p0, p0, None, labels, probs, val
         if vkind == "Instant":
@@ -713,6 +1062,187 @@ def _extract_outcome_from_assessment(
     return "right_censored", "censored", None, None, None, None, None, None
 
 
+def iter_timeline_windows(
+    export_path: Path | str,
+    *,
+    window_size: int = 256,
+    max_cut_next: int | None = None,
+) -> Iterator[list[UniverseTimelineStep]]:
+    """**Bounded-Memory Streaming Windowed Timeline Iterator:**
+    Streams `semarb-permitted-v5` `.jsonl` OR `.jsonl.zst` directly from disk and yields
+    `list[UniverseTimelineStep]` chunks of at most `window_size` steps in constant
+    $O(\\text{active entities} + \\text{window\\_size})$ RAM — bit-identical to slicing
+    `load_permitted_dataset(...).universe_timeline` while scaling cleanly to 42M-frame tapes!"""
+    if window_size <= 0:
+        raise ValueError(f"window_size must be positive, got {window_size}")
+
+    active_bindings: dict[tuple[EntityKeyTuple, str], str] = {}
+    subject_bindings: dict[EntityKeyTuple, list[tuple[EntityKeyTuple, str]]] = {}
+    entity_legs: dict[EntityKeyTuple, tuple[LegIncidenceSpec, ...]] = {}
+    subj_last_inst: dict[EntityKeyTuple, dict[str, Any] | None] = {}
+    last_global_inst: dict[str, Any] | None = None
+    subj_last_mid: dict[EntityKeyTuple, float | None] = {}
+    running_bridges: list[dict[str, Any]] = []
+    window_buf: list[UniverseTimelineStep] = []
+
+    for line_no, raw_line in iter_jsonl_lines(export_path):
+        batch = json.loads(raw_line)
+        if batch.get("schema") != "semarb-permitted-v5":
+            raise ValueError(
+                f"Expected schema 'semarb-permitted-v5' at line {line_no}, got {batch.get('schema')!r}"
+            )
+        cut_next = int(batch["tape_cut"]["next"])
+        if max_cut_next is not None and cut_next > max_cut_next:
+            break
+        if batch.get("clock_bridges") is not None:
+            running_bridges = list(batch["clock_bridges"])
+        coverage = batch.get("coverage") or {"streams": []}
+
+        batch_steps: list[UniverseTimelineStep] = []
+        for assertion in batch.get("newly_visible") or []:
+            ek = entity_key_tuple(assertion["entity"])
+            payload = assertion["payload"]
+            pfam = str(payload["family"])
+            if pfam == "DeskReader":
+                rec = payload["record"]
+                rk = str(rec["kind"])
+                if rk == "SourcePayloadBinding":
+                    src_ek = entity_key_tuple(rec["source"])
+                    bkey = (src_ek, str(rec["version_id"]))
+                    active_bindings[bkey] = str(rec["payload_digest"])
+                    bl = subject_bindings.setdefault(ek, [])
+                    if bkey not in bl:
+                        bl.append(bkey)
+                elif rk == "SourcePayloadWithdrawal":
+                    src_ek = entity_key_tuple(rec["source"])
+                    bkey = (src_ek, str(rec["version_id"]))
+                    active_bindings.pop(bkey, None)
+                    if ek in subject_bindings:
+                        subject_bindings[ek] = [b for b in subject_bindings[ek] if b != bkey]
+            elif pfam == "World":
+                w = payload["occurrence"]["written"]
+                mech = str(w["mechanism"])
+                if mech == "Parties" and str(w["entry"]["kind"]) == "Begun":
+                    legs_raw = w["entry"]["spec"].get("legs") or []
+                    if legs_raw:
+                        entity_legs[ek] = _extract_legs(legs_raw)
+                elif mech == "Venue" and str(w["entry"]["kind"]) == "ListingTerms":
+                    legs_raw = w["entry"].get("legs") or []
+                    if legs_raw:
+                        entity_legs[ek] = _extract_legs(legs_raw)
+                elif mech == "Power" and str(w["entry"]["kind"]) == "Amend":
+                    legs_raw = w["entry"].get("updated_legs") or []
+                    if legs_raw:
+                        entity_legs[ek] = _extract_legs(legs_raw)
+                elif mech == "Issuer" and str(w["entry"]["kind"]) == "Withdrawn":
+                    sv = w["entry"]["version"]
+                    src_ek = (
+                        "Source",
+                        str(sv["source"]["registry_hex"]),
+                        str(sv["source"]["code_hex"]),
+                        "",
+                        "",
+                    )
+                    bkey = (src_ek, str(sv["digest"]))
+                    active_bindings.pop(bkey, None)
+            elif pfam == "Protocol":
+                obs = payload["observation"]
+                if str(obs["kind"]) == "ClockBridgeUpdate":
+                    running_bridges.append(
+                        {
+                            "from_clock": obs["from_clock"],
+                            "to_clock": obs["to_clock"],
+                            "min_offset_ns": int(obs["min_offset_ns"]),
+                            "max_offset_ns": int(obs["max_offset_ns"]),
+                        }
+                    )
+
+            ingress = extract_typed_ingress(
+                assertion,
+                coverage,
+                clock_bridges=running_bridges,
+                prev_quoted_mid=subj_last_mid.get(ek),
+            )
+            curr_inst = assertion.get("valid_time")
+            prev_inst = subj_last_inst.get(ek)
+            tau, sigma_dt = elapsed_tau_and_sigma(prev_inst, curr_inst, running_bridges)
+            tau_g, _ = elapsed_tau_and_sigma(last_global_inst, curr_inst, running_bridges)
+            if curr_inst is not None:
+                subj_last_inst[ek] = curr_inst
+                last_global_inst = curr_inst
+            if ingress.quoted_mid is not None:
+                subj_last_mid[ek] = ingress.quoted_mid
+
+            subj_pdigs = tuple(
+                active_bindings[bk] for bk in subject_bindings.get(ek, ()) if bk in active_bindings
+            )
+            univ_pdigs = tuple(sorted(set(active_bindings.values())))
+            batch_steps.append(
+                UniverseTimelineStep(
+                    tape_cut_next=cut_next,
+                    entity_key=ek,
+                    ingress=ingress,
+                    tau=tau,
+                    sigma_dt=sigma_dt,
+                    tau_g=tau_g,
+                    subject_source_digests=subj_pdigs,
+                    subject_legs=entity_legs.get(ek, ()),
+                    universe_active_source_digests=univ_pdigs,
+                    issued_posing_ids=(),
+                )
+            )
+
+        posings_in_batch = {int(p["id"]): p for p in (batch.get("new_posings") or [])}
+        batch_iss_pids = tuple(int(iss["posing_id"]) for iss in (batch.get("new_issuances") or []))
+        if batch_iss_pids:
+            if batch_steps:
+                last = batch_steps[-1]
+                batch_steps[-1] = UniverseTimelineStep(
+                    tape_cut_next=last.tape_cut_next,
+                    entity_key=last.entity_key,
+                    ingress=last.ingress,
+                    tau=last.tau,
+                    sigma_dt=last.sigma_dt,
+                    tau_g=last.tau_g,
+                    subject_source_digests=last.subject_source_digests,
+                    subject_legs=last.subject_legs,
+                    universe_active_source_digests=last.universe_active_source_digests,
+                    issued_posing_ids=batch_iss_pids,
+                )
+            else:
+                p0 = posings_in_batch[batch_iss_pids[0]]
+                ek0 = entity_key_tuple(p0["query"]["entities"][0])
+                subj_pdigs = tuple(
+                    active_bindings[bk]
+                    for bk in subject_bindings.get(ek0, ())
+                    if bk in active_bindings
+                )
+                univ_pdigs = tuple(sorted(set(active_bindings.values())))
+                batch_steps.append(
+                    UniverseTimelineStep(
+                        tape_cut_next=cut_next,
+                        entity_key=ek0,
+                        ingress=None,
+                        tau=0.0,
+                        sigma_dt=0.0,
+                        tau_g=0.0,
+                        subject_source_digests=subj_pdigs,
+                        subject_legs=entity_legs.get(ek0, ()),
+                        universe_active_source_digests=univ_pdigs,
+                        issued_posing_ids=batch_iss_pids,
+                    )
+                )
+
+        for st in batch_steps:
+            window_buf.append(st)
+            if len(window_buf) >= window_size:
+                yield window_buf
+                window_buf = []
+
+    if window_buf:
+        yield window_buf
+
+
 def load_permitted_dataset(
     export_jsonl_path: Path | str,
     encoder: SemanticEncoderLike,
@@ -721,8 +1251,11 @@ def load_permitted_dataset(
     validation_cut_next: int | None = None,
     window_end_cut_next: int | None = None,
     d_sem: int = 384,
+    materialize_timeline: bool = True,
 ) -> PermittedDataset:
-    """Reconstruct a strictly causal multi-entity `PermittedDataset` from Rust `export.rs` JSONL."""
+    """Reconstruct a strictly causal multi-entity `PermittedDataset` from `semarb-permitted-v5`
+    `.jsonl` or framed `.jsonl.zst` export! Pass `materialize_timeline=False` to pair with
+    bounded-memory `iter_timeline_windows(...)` on 42M-frame tapes!"""
     path = Path(export_jsonl_path)
     if validation_cut_next is not None and validation_cut_next >= selection_cut_next:
         raise ValueError(
@@ -734,23 +1267,23 @@ def load_permitted_dataset(
         )
 
     verified_blobs: dict[str, str] = {}
-    active_bindings: dict[tuple[str, str, str], str] = {}
-    subject_bindings: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
+    active_bindings: dict[tuple[EntityKeyTuple, str], str] = {}
+    subject_bindings: dict[EntityKeyTuple, list[tuple[EntityKeyTuple, str]]] = {}
+    entity_legs: dict[EntityKeyTuple, tuple[LegIncidenceSpec, ...]] = {}
 
-    subj_last_inst: dict[tuple[str, str], dict[str, Any] | None] = {}
+    subj_last_inst: dict[EntityKeyTuple, dict[str, Any] | None] = {}
     last_global_inst: dict[str, Any] | None = None
-    subj_last_mid: dict[tuple[str, str], float | None] = {}
-    subj_last_bid: dict[tuple[str, str], float | None] = {}
-    subj_last_ask: dict[tuple[str, str], float | None] = {}
-    subj_last_kind: dict[tuple[str, str], str | None] = {}
-    subj_s1_count: dict[tuple[str, str], int] = {}
-    subj_fills: dict[tuple[str, str], list[RecordedFillRecord]] = {}
-    subj_verdicts: dict[tuple[str, str], list[RecordedExactVerdict]] = {}
-    subj_orders: dict[tuple[str, str], list[tuple[int, Fraction, Fraction]]] = {}
+    subj_last_mid: dict[EntityKeyTuple, float | None] = {}
+    subj_last_bid: dict[EntityKeyTuple, float | None] = {}
+    subj_last_ask: dict[EntityKeyTuple, float | None] = {}
+    subj_last_kind: dict[EntityKeyTuple, str | None] = {}
+    subj_s1_count: dict[EntityKeyTuple, int] = {}
+    subj_fills: dict[EntityKeyTuple, list[RecordedFillRecord]] = {}
+    subj_verdicts: dict[EntityKeyTuple, list[RecordedExactVerdict]] = {}
 
     posed_snapshots: dict[int, dict[str, Any]] = {}
     assessments_by_posing: dict[int, list[tuple[dict[str, Any], int]]] = {}
-    raw_timeline: list[dict[str, Any]] = []
+    universe_timeline: list[UniverseTimelineStep] = []
 
     running_bridges: list[dict[str, Any]] = []
     info_term: dict[str, Any] = {"kind": "unrestricted"}
@@ -761,282 +1294,355 @@ def load_permitted_dataset(
     total_batches = 0
     total_assertions = 0
 
-    with path.open("r", encoding="utf-8") as fh:
-        for line_no, raw_line in enumerate(fh, start=1):
-            s = raw_line.strip()
-            if not s:
-                continue
-            batch = json.loads(s)
-            total_batches += 1
+    for line_no, raw_line in iter_jsonl_lines(path):
+        batch = json.loads(raw_line)
+        if batch.get("schema") != "semarb-permitted-v5":
+            raise ValueError(
+                f"Expected schema 'semarb-permitted-v5' at line {line_no}, got {batch.get('schema')!r}"
+            )
+        total_batches += 1
 
-            tape_cut = batch["tape_cut"]
-            cut_next = int(tape_cut["next"])
-            cut_digest = str(tape_cut["digest"])
-            rec_wall_ns = int(batch.get("record_wall_ns", 0))
-            if cut_next < last_cut_next:
+        tape_cut = batch["tape_cut"]
+        cut_next = int(tape_cut["next"])
+        cut_digest = str(tape_cut["digest"])
+        rec_wall_ns = int(batch.get("record_wall_ns", 0))
+        if cut_next < last_cut_next:
+            raise ValueError(
+                f"Non-monotonic tape_cut at line {line_no}: {cut_next} < {last_cut_next}"
+            )
+        perm_step = int(batch["permitted_step"])
+        if perm_step < last_permitted_step:
+            raise ValueError(
+                f"Non-monotonic permitted_step at line {line_no}: {perm_step} < {last_permitted_step}"
+            )
+        last_cut_next = cut_next
+        last_cut_digest = cut_digest
+        last_permitted_step = perm_step
+        if "information_term" in batch:
+            info_term = batch["information_term"]
+        if cut_next <= selection_cut_next:
+            permitted_training_digest = str(batch["projection_digest"])
+
+        for blob in batch.get("source_blobs") or []:
+            expected_dig = str(blob["payload_digest"])
+            utf8_text = str(blob["utf8_text"])
+            actual_dig = hashlib.sha256(utf8_text.encode("utf-8")).hexdigest()
+            if actual_dig != expected_dig:
                 raise ValueError(
-                    f"Non-monotonic tape_cut at line {line_no}: {cut_next} < {last_cut_next}"
+                    f"Source blob SHA-256 mismatch at line {line_no}: expected {expected_dig}, got {actual_dig}"
                 )
-            perm_step = int(batch["permitted_step"])
-            if perm_step < last_permitted_step:
-                raise ValueError(
-                    f"Non-monotonic permitted_step at line {line_no}: {perm_step} < {last_permitted_step}"
-                )
-            last_cut_next = cut_next
-            last_cut_digest = cut_digest
-            last_permitted_step = perm_step
-            if "information_term" in batch:
-                info_term = batch["information_term"]
-            if cut_next <= selection_cut_next:
-                permitted_training_digest = str(batch["projection_digest"])
+            verified_blobs[expected_dig] = utf8_text
 
-            for blob in batch.get("source_blobs") or []:
-                expected_dig = str(blob["payload_digest"])
-                utf8_text = str(blob["utf8_text"])
-                actual_dig = hashlib.sha256(utf8_text.encode("utf-8")).hexdigest()
-                if actual_dig != expected_dig:
-                    raise ValueError(
-                        f"Source blob SHA-256 mismatch at line {line_no}: expected {expected_dig}, got {actual_dig}"
-                    )
-                verified_blobs[expected_dig] = utf8_text
+        if batch.get("clock_bridges") is not None:
+            running_bridges = list(batch["clock_bridges"])
+        coverage = batch.get("coverage") or {"streams": []}
 
-            if "clock_bridges" in batch and batch["clock_bridges"] is not None:
-                running_bridges = list(batch["clock_bridges"])
+        batch_start_step = len(universe_timeline)
+        for assertion in batch.get("newly_visible") or []:
+            total_assertions += 1
+            ek = entity_key_tuple(assertion["entity"])
+            payload = assertion["payload"]
+            pfam = str(payload["family"])
+            label_kind = pfam
 
-            coverage = batch.get("coverage") or {"streams": []}
-
-            batch_start_step = len(raw_timeline)
-            for assertion in batch.get("newly_visible") or []:
-                total_assertions += 1
-                subj = assertion["subject"]
-                skey = (str(subj["namespace"]), str(subj["key"]))
-                content = assertion["content"]
-                ckind = str(content["kind"])
-
-                if ckind == "SourceBindingAdmission":
-                    bkey = (
-                        str(content["authority"]),
-                        str(content["source_key"]),
-                        str(content["version_id"]),
-                    )
-                    pdig = str(content["payload_digest"])
-                    active_bindings[bkey] = pdig
-                    blist = subject_bindings.setdefault(skey, [])
-                    if bkey not in blist:
-                        blist.append(bkey)
-                elif ckind == "SourceWithdrawal":
-                    bkey = (
-                        str(content["authority"]),
-                        str(content["source_key"]),
-                        str(content["version_id"]),
-                    )
+            if pfam == "DeskReader":
+                rec = payload["record"]
+                rk = str(rec["kind"])
+                label_kind = f"DeskReader:{rk}"
+                if rk == "SourcePayloadBinding":
+                    src_ek = entity_key_tuple(rec["source"])
+                    bkey = (src_ek, str(rec["version_id"]))
+                    active_bindings[bkey] = str(rec["payload_digest"])
+                    bl = subject_bindings.setdefault(ek, [])
+                    if bkey not in bl:
+                        bl.append(bkey)
+                elif rk == "SourcePayloadWithdrawal":
+                    src_ek = entity_key_tuple(rec["source"])
+                    bkey = (src_ek, str(rec["version_id"]))
                     active_bindings.pop(bkey, None)
-                    if skey in subject_bindings:
-                        subject_bindings[skey] = [b for b in subject_bindings[skey] if b != bkey]
-                elif ckind == "ClockBridgeUpdate":
-                    running_bridges.append(
-                        {
-                            "from_domain": content["from_domain"],
-                            "to_domain": content["to_domain"],
-                            "min_offset_ns": int(content["min_offset_ns"]),
-                            "max_offset_ns": int(content["max_offset_ns"]),
-                        }
-                    )
-                elif ckind == "SystemOneReply":
-                    subj_s1_count[skey] = subj_s1_count.get(skey, 0) + 1
-                elif ckind == "OrderEvent":
-                    req_q = parse_exact_rat(content["requested_qty"])
-                    rem_q = parse_exact_rat(content["remaining_qty"])
-                    subj_orders.setdefault(skey, []).append((cut_next, req_q, rem_q))
-                elif ckind == "FillPosting":
-                    subj_fills.setdefault(skey, []).append(
-                        RecordedFillRecord(
-                            account_key=str(content["account_key"]),
-                            client_order_id=str(content["client_order_id"]),
-                            fill_id=str(content["fill_id"]),
-                            instrument_id=str(content["instrument_id"]),
-                            side=str(content["side"]),
-                            fill_price=parse_exact_rat(content["fill_price"]),
-                            fill_qty=parse_exact_rat(content["fill_qty"]),
-                            fee_charged=parse_exact_rat(content["fee_charged"]),
-                            balance_delta=parse_exact_rat(content["balance_delta"]),
-                            currency=str(content["currency"]),
-                            tape_cut_next=cut_next,
-                        )
-                    )
-                elif ckind == "ExactCoreVerdict":
+                    if ek in subject_bindings:
+                        subject_bindings[ek] = [b for b in subject_bindings[ek] if b != bkey]
+                elif rk == "SystemOneReply":
+                    subj_s1_count[ek] = subj_s1_count.get(ek, 0) + 1
+                elif rk == "ExactCoreVerdict":
                     lo_v = (
-                        float(parse_exact_rat(content["verified_lower_bound"]))
-                        if content.get("verified_lower_bound") is not None
+                        float(parse_exact_rat(rec["verified_lower_bound"]))
+                        if rec.get("verified_lower_bound") is not None
                         else None
                     )
                     hi_v = (
-                        float(parse_exact_rat(content["verified_upper_bound"]))
-                        if content.get("verified_upper_bound") is not None
+                        float(parse_exact_rat(rec["verified_upper_bound"]))
+                        if rec.get("verified_upper_bound") is not None
                         else None
                     )
                     w_vec = tuple(
-                        float(parse_exact_rat(r))
-                        for r in (content.get("witness_payout_vector") or [])
+                        float(parse_exact_rat(r)) for r in (rec.get("witness_payout_vector") or [])
                     )
-                    subj_verdicts.setdefault(skey, []).append(
+                    subj_verdicts.setdefault(ek, []).append(
                         RecordedExactVerdict(
-                            proposal_digest=str(content["proposal_digest"]),
-                            scope_id=str(content["scope_id"]),
-                            established=bool(content["established"]),
+                            proposal_digest=str(rec["proposal_digest"]),
+                            scope_id=str(rec["scope_id"]),
+                            established=bool(rec["established"]),
                             verified_lower_bound=lo_v,
                             verified_upper_bound=hi_v,
                             witness_world_id=(
-                                str(content["witness_world_id"])
-                                if content.get("witness_world_id") is not None
+                                str(rec["witness_world_id"])
+                                if rec.get("witness_world_id") is not None
                                 else None
                             ),
                             witness_payout_vector=w_vec,
                             tape_cut_next=cut_next,
                         )
                     )
-
-                ingress = extract_typed_ingress(
-                    assertion, coverage, prev_quoted_mid=subj_last_mid.get(skey)
-                )
-                curr_inst = assertion.get("permitted_source_instant")
-                prev_inst = subj_last_inst.get(skey)
-                tau, sigma_dt = elapsed_tau_and_sigma(prev_inst, curr_inst, running_bridges)
-                tau_g, _ = elapsed_tau_and_sigma(last_global_inst, curr_inst, running_bridges)
-                if curr_inst is not None:
-                    subj_last_inst[skey] = curr_inst
-                    last_global_inst = curr_inst
-                if ingress.quoted_mid is not None:
-                    subj_last_mid[skey] = ingress.quoted_mid
-                subj_last_kind[skey] = ckind
-                if ckind == "OrderBookSnapshot":
-                    bids = content.get("bids") or []
-                    asks = content.get("asks") or []
-                    subj_last_bid[skey] = float(parse_exact_rat(bids[0][0])) if bids else None
-                    subj_last_ask[skey] = float(parse_exact_rat(asks[0][0])) if asks else None
-                elif ckind == "TradePrint":
-                    subj_last_bid[skey] = None
-                    subj_last_ask[skey] = None
-
-                subj_pdigs = tuple(
-                    active_bindings[bk]
-                    for bk in subject_bindings.get(skey, ())
-                    if bk in active_bindings
-                )
-                univ_pdigs = tuple(sorted(set(active_bindings.values())))
-                raw_timeline.append(
-                    {
-                        "tape_cut_next": cut_next,
-                        "subject_key": skey,
-                        "ingress": ingress,
-                        "tau": tau,
-                        "sigma_dt": sigma_dt,
-                        "tau_g": tau_g,
-                        "subject_source_digests": subj_pdigs,
-                        "universe_active_source_digests": univ_pdigs,
-                        "issued_posing_ids": [],
-                    }
-                )
-
-            posings_in_batch = {int(p["posing_id"]): p for p in (batch.get("new_posings") or [])}
-            batch_iss_pids: list[int] = []
-            for iss in batch.get("new_issuances") or []:
-                pid = int(iss["posing_id"])
-                if pid in posed_snapshots:
-                    raise ValueError(f"Duplicate PosingIssuance for posing_id {pid}")
-                posing = posings_in_batch.get(pid)
-                if posing is None:
-                    raise ValueError(
-                        f"PosingIssuance {pid} at line {line_no} missing matching Posing in batch"
-                    )
-                iss_cut = iss["issued_cut"]
-                p_cut = posing["input_cut"]
-                if int(iss_cut["next"]) != int(p_cut["next"]) or str(iss_cut["digest"]) != str(
-                    p_cut["digest"]
-                ):
-                    raise ValueError(
-                        f"PosingIssuance {pid} cut {iss_cut} != posing.input_cut {p_cut} (backdating forbidden!)"
-                    )
-                if int(iss_cut["next"]) != cut_next:
-                    raise ValueError(
-                        f"PosingIssuance {pid} cut {iss_cut['next']} != batch tape_cut {cut_next}"
-                    )
-                iss_wall = int(iss["issued_wall_ns"])
-                last_obs_wall = (
-                    int(iss["last_observation_wall_ns"])
-                    if iss.get("last_observation_wall_ns") is not None
-                    else None
-                )
-                if last_obs_wall is not None and last_obs_wall > iss_wall:
-                    raise ValueError(
-                        f"PosingIssuance {pid} last_observation_wall_ns ({last_obs_wall}) > issued_wall_ns ({iss_wall})"
-                    )
-                obs_age = (iss_wall - last_obs_wall) if last_obs_wall is not None else None
-
-                subjs = posing.get("subjects") or []
-                if not subjs:
-                    raise ValueError(f"Posing {pid} has empty subjects list")
-                all_skeys = tuple((str(sb["namespace"]), str(sb["key"])) for sb in subjs)
-                skey = all_skeys[0]
-
-                subj_pdigs = tuple(
-                    active_bindings[bk]
-                    for bk in subject_bindings.get(skey, ())
-                    if bk in active_bindings
-                )
-                posed_snapshots[pid] = {
-                    "posing": posing,
-                    "skey": skey,
-                    "all_skeys": all_skeys,
-                    "issued_cut_next": int(iss_cut["next"]),
-                    "issued_cut_digest": str(iss_cut["digest"]),
-                    "issued_permitted_step": int(iss["issued_permitted_step"]),
-                    "issued_wall_ns": iss_wall,
-                    "last_observation_wall_ns": last_obs_wall,
-                    "observation_age_ns": obs_age,
-                    "last_quoted_mid": subj_last_mid.get(skey),
-                    "all_subject_quoted_mids": tuple(subj_last_mid.get(sk) for sk in all_skeys),
-                    "last_bid": subj_last_bid.get(skey),
-                    "last_ask": subj_last_ask.get(skey),
-                    "last_content_kind": subj_last_kind.get(skey),
-                    "source_payload_digests": subj_pdigs,
-                    "system_one_reply_count": subj_s1_count.get(skey, 0),
-                    "acquisition_cost_usd": float(posing.get("acquisition_cost_usd", 0.0)),
-                }
-                batch_iss_pids.append(pid)
-
-            if batch_iss_pids:
-                if len(raw_timeline) > batch_start_step:
-                    raw_timeline[-1]["issued_posing_ids"].extend(batch_iss_pids)
+            elif pfam == "World":
+                w = payload["occurrence"]["written"]
+                mech = str(w["mechanism"])
+                if mech == "Venue":
+                    ent = w["entry"]
+                    ekind = str(ent["kind"])
+                    label_kind = f"Venue:{ekind}"
+                    if ekind == "BookSnapshot":
+                        bids = ent.get("bids") or []
+                        asks = ent.get("asks") or []
+                        subj_last_bid[ek] = float(parse_exact_rat(bids[0]["price"])) if bids else None
+                        subj_last_ask[ek] = float(parse_exact_rat(asks[0]["price"])) if asks else None
+                    elif ekind == "Trade":
+                        subj_last_bid[ek] = None
+                        subj_last_ask[ek] = None
+                    elif ekind == "ListingTerms":
+                        legs_raw = ent.get("legs") or []
+                        if legs_raw:
+                            entity_legs[ek] = _extract_legs(legs_raw)
+                    elif ekind == "Fill":
+                        fp = parse_exact_rat(ent["price"])
+                        fq = parse_exact_rat(ent["qty"])
+                        subj_fills.setdefault(ek, []).append(
+                            RecordedFillRecord(
+                                account_key=str(ent["account"]["code_hex"]),
+                                client_order_id=str(ent["interest"]["code_hex"]),
+                                fill_id=str(ent["trade_id"]["code_hex"]),
+                                instrument_id=entity_key_str(ek),
+                                side=str(ent["liquidity_role"]["code_hex"]),
+                                fill_price=fp,
+                                fill_qty=fq,
+                                fee_charged=Fraction(0, 1),
+                                balance_delta=fp * fq,
+                                currency="USD",
+                                tape_cut_next=cut_next,
+                            )
+                        )
+                elif mech == "Keeper":
+                    ent = w["entry"]
+                    ekind = str(ent["kind"])
+                    label_kind = f"Keeper:{ekind}"
+                    if ekind == "Posting" and str(ent["target"]["kind"]) == "Balance":
+                        amt = parse_exact_rat(ent["amount"])
+                        subj_fills.setdefault(ek, []).append(
+                            RecordedFillRecord(
+                                account_key=entity_key_str(ek),
+                                client_order_id=str(ent["cause"]["code_hex"]),
+                                fill_id=str(ent["cause"]["code_hex"]),
+                                instrument_id=str(ent["asset"]["code_hex"]),
+                                side="Posting",
+                                fill_price=Fraction(1, 1),
+                                fill_qty=abs(amt),
+                                fee_charged=Fraction(0, 1),
+                                balance_delta=amt,
+                                currency="USD",
+                                tape_cut_next=cut_next,
+                            )
+                        )
+                elif mech == "Parties":
+                    ent = w["entry"]
+                    label_kind = f"Parties:{ent['kind']}"
+                    if str(ent["kind"]) == "Begun":
+                        legs_raw = ent["spec"].get("legs") or []
+                        if legs_raw:
+                            entity_legs[ek] = _extract_legs(legs_raw)
+                elif mech == "Power":
+                    ent = w["entry"]
+                    label_kind = f"Power:{ent['kind']}"
+                    if str(ent["kind"]) == "Amend":
+                        legs_raw = ent.get("updated_legs") or []
+                        if legs_raw:
+                            entity_legs[ek] = _extract_legs(legs_raw)
+                elif mech == "Issuer":
+                    ent = w["entry"]
+                    label_kind = f"Issuer:{ent['kind']}"
+                    if str(ent["kind"]) == "Withdrawn":
+                        sv = ent["version"]
+                        src_ek = (
+                            "Source",
+                            str(sv["source"]["registry_hex"]),
+                            str(sv["source"]["code_hex"]),
+                            "",
+                            "",
+                        )
+                        active_bindings.pop((src_ek, str(sv["digest"])), None)
                 else:
-                    first_skey = posed_snapshots[batch_iss_pids[0]]["skey"]
-                    univ_pdigs = tuple(sorted(set(active_bindings.values())))
-                    raw_timeline.append(
+                    label_kind = f"World:{mech}"
+            elif pfam == "Protocol":
+                obs = payload["observation"]
+                label_kind = f"Protocol:{obs['kind']}"
+                if str(obs["kind"]) == "ClockBridgeUpdate":
+                    running_bridges.append(
                         {
-                            "tape_cut_next": cut_next,
-                            "subject_key": first_skey,
-                            "ingress": None,
-                            "tau": 0.0,
-                            "sigma_dt": 0.0,
-                            "tau_g": 0.0,
-                            "subject_source_digests": posed_snapshots[batch_iss_pids[0]][
-                                "source_payload_digests"
-                            ],
-                            "universe_active_source_digests": univ_pdigs,
-                            "issued_posing_ids": list(batch_iss_pids),
+                            "from_clock": obs["from_clock"],
+                            "to_clock": obs["to_clock"],
+                            "min_offset_ns": int(obs["min_offset_ns"]),
+                            "max_offset_ns": int(obs["max_offset_ns"]),
                         }
                     )
 
-            for assmt in batch.get("assessments") or []:
-                pid = int(assmt["posing_id"])
-                eval_next = int(assmt["evaluation_cut"]["next"])
-                if eval_next > cut_next:
-                    raise ValueError(
-                        f"Assessment for posing {pid} has evaluation_cut {eval_next} > batch tape_cut {cut_next}"
-                    )
-                assessments_by_posing.setdefault(pid, []).append((assmt, rec_wall_ns))
+            ingress = extract_typed_ingress(
+                assertion,
+                coverage,
+                clock_bridges=running_bridges,
+                prev_quoted_mid=subj_last_mid.get(ek),
+            )
+            curr_inst = assertion.get("valid_time")
+            prev_inst = subj_last_inst.get(ek)
+            tau, sigma_dt = elapsed_tau_and_sigma(prev_inst, curr_inst, running_bridges)
+            tau_g, _ = elapsed_tau_and_sigma(last_global_inst, curr_inst, running_bridges)
+            if curr_inst is not None:
+                subj_last_inst[ek] = curr_inst
+                last_global_inst = curr_inst
+            if ingress.quoted_mid is not None:
+                subj_last_mid[ek] = ingress.quoted_mid
+            subj_last_kind[ek] = label_kind
 
-    # Encode all admitted governing source texts + all distinct semantic label texts via the SAME encoder!
+            if materialize_timeline:
+                subj_pdigs = tuple(
+                    active_bindings[bk]
+                    for bk in subject_bindings.get(ek, ())
+                    if bk in active_bindings
+                )
+                univ_pdigs = tuple(sorted(set(active_bindings.values())))
+                universe_timeline.append(
+                    UniverseTimelineStep(
+                        tape_cut_next=cut_next,
+                        entity_key=ek,
+                        ingress=ingress,
+                        tau=tau,
+                        sigma_dt=sigma_dt,
+                        tau_g=tau_g,
+                        subject_source_digests=subj_pdigs,
+                        subject_legs=entity_legs.get(ek, ()),
+                        universe_active_source_digests=univ_pdigs,
+                        issued_posing_ids=(),
+                    )
+                )
+
+        posings_in_batch = {int(p["id"]): p for p in (batch.get("new_posings") or [])}
+        batch_iss_pids: list[int] = []
+        for iss in batch.get("new_issuances") or []:
+            pid = int(iss["posing_id"])
+            if pid in posed_snapshots:
+                raise ValueError(f"Duplicate PosingIssuance for posing_id {pid}")
+            posing = posings_in_batch.get(pid)
+            if posing is None:
+                raise ValueError(
+                    f"PosingIssuance {pid} at line {line_no} missing matching Posing in batch"
+                )
+            iss_cut = iss["issued_cut"]
+            p_cut = posing["input_cut"]
+            if int(iss_cut["next"]) != int(p_cut["next"]) or str(iss_cut["digest"]) != str(
+                p_cut["digest"]
+            ):
+                raise ValueError(
+                    f"PosingIssuance {pid} cut {iss_cut} != posing.input_cut {p_cut} (backdating forbidden!)"
+                )
+            if int(iss_cut["next"]) != cut_next:
+                raise ValueError(
+                    f"PosingIssuance {pid} cut {iss_cut['next']} != batch tape_cut {cut_next}"
+                )
+            iss_wall = int(iss["issued_wall_ns"])
+            last_obs_wall = (
+                int(iss["last_observation_wall_ns"])
+                if iss.get("last_observation_wall_ns") is not None
+                else None
+            )
+            if last_obs_wall is not None and last_obs_wall > iss_wall:
+                raise ValueError(
+                    f"PosingIssuance {pid} last_observation_wall_ns ({last_obs_wall}) > issued_wall_ns ({iss_wall})"
+                )
+            obs_age = (iss_wall - last_obs_wall) if last_obs_wall is not None else None
+
+            ents = posing["query"].get("entities") or []
+            if not ents:
+                raise ValueError(f"Posing {pid} has empty entities list")
+            all_eks = tuple(entity_key_tuple(e) for e in ents)
+            ek0 = all_eks[0]
+
+            subj_pdigs = tuple(
+                active_bindings[bk] for bk in subject_bindings.get(ek0, ()) if bk in active_bindings
+            )
+            posed_snapshots[pid] = {
+                "posing": posing,
+                "ek": ek0,
+                "all_eks": all_eks,
+                "issued_cut_next": int(iss_cut["next"]),
+                "issued_cut_digest": str(iss_cut["digest"]),
+                "issued_permitted_step": int(iss["issued_permitted_step"]),
+                "issued_wall_ns": iss_wall,
+                "last_observation_wall_ns": last_obs_wall,
+                "observation_age_ns": obs_age,
+                "last_quoted_mid": subj_last_mid.get(ek0),
+                "all_subject_quoted_mids": tuple(subj_last_mid.get(sk) for sk in all_eks),
+                "last_bid": subj_last_bid.get(ek0),
+                "last_ask": subj_last_ask.get(ek0),
+                "last_content_kind": subj_last_kind.get(ek0),
+                "source_payload_digests": subj_pdigs,
+                "subject_legs": entity_legs.get(ek0, ()),
+                "system_one_reply_count": subj_s1_count.get(ek0, 0),
+                "acquisition_cost_usd": float(posing.get("acquisition_cost_usd", 0.0)),
+            }
+            batch_iss_pids.append(pid)
+
+        if materialize_timeline and batch_iss_pids:
+            if len(universe_timeline) > batch_start_step:
+                last = universe_timeline[-1]
+                universe_timeline[-1] = UniverseTimelineStep(
+                    tape_cut_next=last.tape_cut_next,
+                    entity_key=last.entity_key,
+                    ingress=last.ingress,
+                    tau=last.tau,
+                    sigma_dt=last.sigma_dt,
+                    tau_g=last.tau_g,
+                    subject_source_digests=last.subject_source_digests,
+                    subject_legs=last.subject_legs,
+                    universe_active_source_digests=last.universe_active_source_digests,
+                    issued_posing_ids=last.issued_posing_ids + tuple(batch_iss_pids),
+                )
+            else:
+                first_ek = posed_snapshots[batch_iss_pids[0]]["ek"]
+                univ_pdigs = tuple(sorted(set(active_bindings.values())))
+                universe_timeline.append(
+                    UniverseTimelineStep(
+                        tape_cut_next=cut_next,
+                        entity_key=first_ek,
+                        ingress=None,
+                        tau=0.0,
+                        sigma_dt=0.0,
+                        tau_g=0.0,
+                        subject_source_digests=posed_snapshots[batch_iss_pids[0]][
+                            "source_payload_digests"
+                        ],
+                        subject_legs=posed_snapshots[batch_iss_pids[0]]["subject_legs"],
+                        universe_active_source_digests=univ_pdigs,
+                        issued_posing_ids=tuple(batch_iss_pids),
+                    )
+                )
+
+        for assmt in batch.get("assessments") or []:
+            pid = int(assmt["posing_id"])
+            eval_next = int(assmt["evaluation_cut"]["next"])
+            if eval_next > cut_next:
+                raise ValueError(
+                    f"Assessment for posing {pid} has evaluation_cut {eval_next} > batch tape_cut {cut_next}"
+                )
+            assessments_by_posing.setdefault(pid, []).append((assmt, rec_wall_ns))
+
     label_texts_set: set[str] = set()
     for assmt_list in assessments_by_posing.values():
         for assmt, _ in assmt_list:
@@ -1044,7 +1650,7 @@ def load_permitted_dataset(
             if dist_labels:
                 label_texts_set.update(dist_labels)
     for snap in posed_snapshots.values():
-        aty = snap["posing"].get("answer_type") or {}
+        aty = snap["posing"]["query"].get("answer_type") or {}
         if aty.get("kind") == "Distribution":
             for lbl in aty.get("labels") or []:
                 label_texts_set.add(str(lbl))
@@ -1056,21 +1662,6 @@ def load_permitted_dataset(
         ldig = hashlib.sha256(lbl.encode("utf-8")).hexdigest()
         if ldig in encoded_by_digest:
             encoded_labels_by_text[lbl] = encoded_by_digest[ldig]
-
-    universe_timeline = [
-        UniverseTimelineStep(
-            tape_cut_next=int(step["tape_cut_next"]),
-            subject_key=step["subject_key"],
-            ingress=step["ingress"],
-            tau=float(step["tau"]),
-            sigma_dt=float(step["sigma_dt"]),
-            tau_g=float(step["tau_g"]),
-            subject_source_digests=tuple(step["subject_source_digests"]),
-            universe_active_source_digests=tuple(step["universe_active_source_digests"]),
-            issued_posing_ids=tuple(step["issued_posing_ids"]),
-        )
-        for step in raw_timeline
-    ]
 
     prior_train: list[PermittedTrajectory] = []
     prior_val: list[PermittedTrajectory] = []
@@ -1137,24 +1728,15 @@ def load_permitted_dataset(
             has_text = False
 
         posing = snap["posing"]
-        skey = snap["skey"]
+        ek = snap["ek"]
         fill_upper_cut = selection_cut_next if role == "PriorToSelectionCut" else (10**18)
         fills_for_posing = tuple(
-            f
-            for f in subj_fills.get(skey, [])
-            if iss_next <= f.tape_cut_next <= fill_upper_cut
+            f for f in subj_fills.get(ek, []) if iss_next <= f.tape_cut_next <= fill_upper_cut
         )
         verdict_upper_cut = eval_cut_next if eval_cut_next is not None else fill_upper_cut
         verdicts_for_posing = tuple(
-            v
-            for v in subj_verdicts.get(skey, [])
-            if v.tape_cut_next <= verdict_upper_cut
+            v for v in subj_verdicts.get(ek, []) if v.tape_cut_next <= verdict_upper_cut
         )
-        orders_for_posing = [
-            (req_q, rem_q)
-            for (c_n, req_q, rem_q) in subj_orders.get(skey, [])
-            if iss_next <= c_n <= fill_upper_cut and req_q > 0
-        ]
 
         funded_net_cash: float | None = (
             float(sum((f.balance_delta for f in fills_for_posing), Fraction(0, 1)))
@@ -1171,20 +1753,13 @@ def load_permitted_dataset(
             if (funded_net_cash is not None and occ_secs is not None and occ_secs > 0.0)
             else None
         )
-        incomp_ratio: float | None = (
-            float(sum((rem_q / req_q for req_q, rem_q in orders_for_posing), Fraction(0, 1)))
-            / len(orders_for_posing)
-            if orders_for_posing
-            else None
-        )
 
         traj = PermittedTrajectory(
             posing_id=pid,
-            query_id=str(posing["query_id"]),
-            subject_namespace=skey[0],
-            subject_key=skey[1],
-            all_subject_keys=snap["all_skeys"],
-            event_cluster=str(posing.get("event_cluster") or f"{skey[0]}:{skey[1]}"),
+            query_id=str(posing["query"]["id"]),
+            entity_key=ek,
+            all_entity_keys=snap["all_eks"],
+            event_cluster=str(posing.get("event_cluster") or entity_key_str(ek)),
             causal_role=role,
             issued_cut_next=iss_next,
             issued_cut_digest=str(snap["issued_cut_digest"]),
@@ -1206,6 +1781,7 @@ def load_permitted_dataset(
             has_admitted_source_text=has_text,
             source_payload_digests=tuple(snap["source_payload_digests"]),
             transform_digests=tuple(t_digests),
+            subject_legs=snap["subject_legs"],
             last_quoted_mid=snap["last_quoted_mid"],
             all_subject_quoted_mids=snap["all_subject_quoted_mids"],
             last_bid=snap["last_bid"],
@@ -1216,7 +1792,7 @@ def load_permitted_dataset(
             funded_net_cash=funded_net_cash,
             capital_occupancy_secs=occ_secs,
             funded_capital_velocity=funded_vel,
-            incomplete_fill_ratio=incomp_ratio,
+            incomplete_fill_ratio=None,
             acquisition_cost_usd=float(snap["acquisition_cost_usd"]),
             system_one_reply_count=int(snap["system_one_reply_count"]),
         )

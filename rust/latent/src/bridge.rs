@@ -1,17 +1,11 @@
-//! Unified I/O-free **`reading` → `latent` DBSP Push/Pull Closure Bridge** (`CorpusClosureBridge`).
-//!
-//! Connects `reading::closure::DbspClosureIndex`, `reading::tail::OmittedInfluenceCertificate`,
-//! and `reading::client::RecordedModelReply` directly to [`LatentEngine`] and [`LatentState`]
-//! so any rulebook admission, cyclic `Pull`/`Push` amendment, `SourceWithdrawal`, or taped
-//! `SystemOneReply` invalidates **strictly the exact transitively dependent subjects** in
-//! `O(|Δ|)` time, records verified tail-bound provenance into `ProvenanceWorkspace` (`A_t`),
-//! and leaves every unrelated subject untouched!
+//! Unified I/O-free **`reading` -> `latent` DBSP Push/Pull Closure Bridge** (`CorpusClosureBridge`)
+//! on opaque [`EntityKey`] identities and arbitrary-precision `exact::num::Q`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use dataset::evaluator::{PermittedAssertion, ProvenanceStratum};
-use dataset::objects::{OpenPremise, SubjectId};
-use dataset::rat::ExactRat;
+use dataset::objects::{EntityKey, OpenPremise};
+use exact::num::Q;
 use reading::client::RecordedModelReply;
 use reading::closure::{
     ClosureResult, DbspClosureIndex, DbspDeltaReport, DependencyGraph, IncomingPushCoverage,
@@ -24,31 +18,21 @@ use crate::engine::{BoundSemanticBlocks, LatentEngine};
 use crate::state::{LatentState, WorkspaceFact};
 use crate::LatentError;
 
-/// Canonical subject-level invalidation report emitted by [`CorpusClosureBridge`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClosureInvalidationReport {
-    /// Exact set of subjects whose governing rulebook closure changed and must be repriced /
-    /// have resting orders re-verified immediately.
-    pub invalidated_subjects: BTreeSet<SubjectId>,
-    /// Subjects whose closure did NOT intersect the amendment delta (zero recomputation needed!).
-    pub preserved_subjects: BTreeSet<SubjectId>,
-    /// Underlying exact DBSP delta report across registered subject roots.
+    pub invalidated_subjects: BTreeSet<EntityKey>,
+    pub preserved_subjects: BTreeSet<EntityKey>,
     pub dbsp_report: DbspDeltaReport,
-    /// Open incoming-push coverage premises across invalidated subjects (empty iff every governing
-    /// authority in their closures is attested covered).
     pub open_premises: Vec<OpenPremise>,
 }
 
-/// Stateful, pure I/O-free bridge linking `reading`'s cyclic DBSP rulebook closure and
-/// `Dataset`-sealed tail bounds directly to `latent`'s [`LatentState`] (`S_t`, `A_t`, and
-/// `InducedUniverseBank`).
 #[derive(Debug, Clone)]
 pub struct CorpusClosureBridge {
     graph: DependencyGraph,
     coverage: IncomingPushCoverage,
     index: DbspClosureIndex<Digest>,
-    subject_roots: BTreeMap<SubjectId, Vec<WriterScopedSourceId>>,
-    subject_by_qid: BTreeMap<String, SubjectId>,
+    subject_roots: BTreeMap<EntityKey, Vec<WriterScopedSourceId>>,
+    subject_by_qid: BTreeMap<String, EntityKey>,
 }
 
 impl CorpusClosureBridge {
@@ -70,16 +54,15 @@ impl CorpusClosureBridge {
         &self.coverage
     }
 
-    /// Register a subject with its root governing source versions in the DBSP closure index.
     pub fn register_subject_roots(
         &mut self,
-        subject: SubjectId,
+        subject: EntityKey,
         roots: Vec<WriterScopedSourceId>,
     ) -> ClosureResult {
         for r in &roots {
             self.graph.add_node(r.clone());
         }
-        let qid = subject_qid(&subject);
+        let qid = entity_qid(&subject);
         self.subject_roots.insert(subject.clone(), roots.clone());
         self.subject_by_qid.insert(qid.clone(), subject);
         self.index.insert_question(
@@ -95,14 +78,11 @@ impl CorpusClosureBridge {
             .expect("registered question present")
     }
 
-    /// Inspect the current cyclic bidirectional closure for a registered subject.
-    pub fn subject_closure(&self, subject: &SubjectId) -> Option<&ClosureResult> {
-        let qid = subject_qid(subject);
+    pub fn subject_closure(&self, subject: &EntityKey) -> Option<&ClosureResult> {
+        let qid = entity_qid(subject);
         self.index.get(&qid).map(|(c, _)| c)
     }
 
-    /// Apply cyclic `Pull`/`Push` rulebook dependency deltas and return the **exact**
-    /// invalidated vs. zero-work preserved subject sets!
     #[allow(clippy::too_many_arguments)]
     pub fn apply_dependency_delta(
         &mut self,
@@ -169,9 +149,6 @@ impl CorpusClosureBridge {
         }
     }
 
-    /// Admit a sealed governing source into [`LatentState`] (updating `S_t` and `InducedUniverseBank`
-    /// in `O(M * d_z)`) AND propagate any `Pull`/`Push` amendment edges through DBSP closure to
-    /// identify every affected subject instantaneously!
     #[allow(clippy::too_many_arguments)]
     pub fn propagate_source_admission(
         &mut self,
@@ -193,8 +170,6 @@ impl CorpusClosureBridge {
         Ok((digest, report))
     }
 
-    /// Withdraw a governing source from `CorpusState` + `InducedUniverseBank` (`O(M * d_z)`) AND
-    /// immediately surface every subject transitively invalidated via cyclic DBSP push/pull closure!
     pub fn propagate_source_withdrawal(
         &mut self,
         state: &mut LatentState,
@@ -224,18 +199,15 @@ impl CorpusClosureBridge {
         Ok(report)
     }
 
-    /// Record a `Dataset`-sealed [`OmittedInfluenceCertificate`] tail bound and verified taped
-    /// `SystemOneReply` directly into `state.workspace` (`ProvenanceStratum::NormConseq`),
-    /// returning the certified constructive tail probability upper bound (`<= 1`).
     pub fn record_taped_reading_with_tail_certificate(
         &self,
         state: &mut LatentState,
         system_one_assertion: &PermittedAssertion,
         tail_cert: &OmittedInfluenceCertificate,
-    ) -> Result<(RecordedModelReply, ExactRat), LatentError> {
+    ) -> Result<(RecordedModelReply, Q), LatentError> {
         let (question_digest, reply) =
             RecordedModelReply::from_system_one_assertion(system_one_assertion)?;
-        let tail_bound = tail_cert.omitted_mass_bound();
+        let tail_bound = tail_cert.omitted_mass_bound().clone();
         state.workspace.insert_checked(WorkspaceFact {
             fact_id: format!(
                 "reading:s1_tail:{}:{}",
@@ -250,8 +222,28 @@ impl CorpusClosureBridge {
     }
 }
 
-fn subject_qid(subject: &SubjectId) -> String {
-    format!("{}:{}", subject.namespace, subject.key)
+pub(crate) fn entity_qid(entity: &EntityKey) -> String {
+    let mut out = String::new();
+    out.push_str(entity.kind().as_str());
+    out.push(':');
+    for &b in entity.primary().registry() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out.push('/');
+    for &b in entity.primary().code() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    if let Some(sec) = entity.secondary() {
+        out.push(':');
+        for &b in sec.registry() {
+            out.push_str(&format!("{b:02x}"));
+        }
+        out.push('/');
+        for &b in sec.code() {
+            out.push_str(&format!("{b:02x}"));
+        }
+    }
+    out
 }
 
 fn closure_digest(c: &ClosureResult) -> Digest {

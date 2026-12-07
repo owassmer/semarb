@@ -16,11 +16,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use exact::num::{Int, Mag, Sign};
 use tape::record::{
     Carried, Cut, Digest, Identity, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What, Why,
 };
 
-use crate::clock::{ClockDomain, Instant};
+use crate::clock::{ClockId, ClockInstant};
+use crate::num_util::{int_add, int_cmp, int_sub};
 use crate::objects::Dataset;
 use crate::DatasetError;
 
@@ -49,63 +51,79 @@ pub enum WindowMembership {
     DifferentDomain,
 }
 
-/// Valid-time half-open window `[start_ns, end_ns)` on an explicit [`ClockDomain`]
+/// Valid-time half-open window `[start_ns, end_ns)` on an explicit [`ClockId`] in unbounded `Int`
 /// (`World/Evidence.lean` `TimeWindow`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TimeWindow {
-    pub domain: ClockDomain,
-    pub start_ns: i128,
-    pub end_ns: i128,
+    pub clock: ClockId,
+    pub start_ns: Int,
+    pub end_ns: Int,
+}
+
+impl std::fmt::Debug for TimeWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TimeWindow")
+            .field("clock", &self.clock)
+            .field(
+                "start_ns",
+                &crate::num_util::int_to_decimal_string(&self.start_ns),
+            )
+            .field(
+                "end_ns",
+                &crate::num_util::int_to_decimal_string(&self.end_ns),
+            )
+            .finish()
+    }
 }
 
 impl TimeWindow {
-    /// Classify a closed nanosecond bucket `[lo_ns, lo_ns + width_ns - 1]` against `[start_ns, end_ns)`.
+    /// Classify a half-open nanosecond bucket `[lo_ns, lo_ns + width_ns)` against `[start_ns, end_ns)`.
     pub fn classify_bucket(
         &self,
-        domain: &ClockDomain,
-        lo_ns: i128,
-        width_ns: i128,
+        clock: &ClockId,
+        lo_ns: &Int,
+        width_ns: &Mag,
     ) -> WindowMembership {
-        if &self.domain != domain {
+        use std::cmp::Ordering;
+        if &self.clock != clock {
             return WindowMembership::DifferentDomain;
         }
-        if self.end_ns <= self.start_ns || width_ns <= 0 {
+        if int_cmp(&self.end_ns, &self.start_ns) != Ordering::Greater || width_ns.is_zero() {
             return WindowMembership::CertainlyOutside;
         }
-        let hi_ns = lo_ns + (width_ns - 1);
-        if lo_ns >= self.start_ns && hi_ns < self.end_ns {
+        let end_bucket = int_add(lo_ns, &Int::of(Sign::Pos, width_ns.clone()));
+        let hi_ns = int_sub(&end_bucket, &Int::of(Sign::Pos, Mag::one()));
+        if int_cmp(lo_ns, &self.start_ns) != Ordering::Less
+            && int_cmp(&hi_ns, &self.end_ns) == Ordering::Less
+        {
             WindowMembership::CertainlyInside
-        } else if hi_ns < self.start_ns || lo_ns >= self.end_ns {
+        } else if int_cmp(&hi_ns, &self.start_ns) == Ordering::Less
+            || int_cmp(lo_ns, &self.end_ns) != Ordering::Less
+        {
             WindowMembership::CertainlyOutside
         } else {
             WindowMembership::BoundaryOverlap
         }
     }
 
-    /// Classify a typed [`Instant`] at its full stated precision interval.
-    pub fn classify_instant(&self, instant: &Instant) -> WindowMembership {
+    /// Classify a typed [`ClockInstant`] at its full stated `exact::instant::Precision` interval.
+    pub fn classify_instant(&self, instant: &ClockInstant) -> WindowMembership {
         self.classify_bucket(
-            &instant.domain,
-            instant.value_ns,
-            instant.precision.quantum_ns(),
+            &instant.clock,
+            &instant.ticks_ns,
+            instant.precision.step_ns().as_mag(),
         )
     }
 
     /// Strict whole-range containment (`certainlyContains`): `true` ONLY when every instant
     /// compatible with the precision bucket lies inside `[start_ns, end_ns)`.
-    pub fn certainly_contains(&self, instant: &Instant) -> bool {
+    pub fn certainly_contains(&self, instant: &ClockInstant) -> bool {
         self.classify_instant(instant) == WindowMembership::CertainlyInside
     }
 
-    /// Strict containment for an arbitrary bucket `[lo_ns, lo_ns + width_ns)` (e.g. `sierra`'s
-    /// witness: window `[10, 20)` does NOT certainly contain `[9, 11)`).
-    pub fn certainly_contains_bucket(
-        &self,
-        domain: &ClockDomain,
-        lo_ns: i128,
-        width_ns: i128,
-    ) -> bool {
-        self.classify_bucket(domain, lo_ns, width_ns) == WindowMembership::CertainlyInside
+    /// Strict containment for an arbitrary bucket `[lo_ns, lo_ns + width_ns)`.
+    pub fn certainly_contains_bucket(&self, clock: &ClockId, lo_ns: &Int, width_ns: &Mag) -> bool {
+        self.classify_bucket(clock, lo_ns, width_ns) == WindowMembership::CertainlyInside
     }
 }
 
@@ -690,7 +708,7 @@ pub struct CatalogSnapshotCoverage {
     pub scope_description: String,
     pub snapshot_digest: Digest,
     pub observed_at_cut: Cut,
-    pub observed_instant: Instant,
+    pub observed_instant: ClockInstant,
     pub pagination_complete: bool,
     pub record_seqs: Vec<Seq>,
     /// Explicit missing premise whenever `pagination_complete == false` (e.g. page budget cap).

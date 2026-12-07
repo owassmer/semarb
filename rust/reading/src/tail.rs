@@ -1,57 +1,44 @@
-//! Constructive premised omitted-influence credal tail widening (`lean/S1/CorpusClosure.lean`
-//! `unreadMassCredalWidening`, `adaptiveTailAdmissionDecisive`,
-//! `provenanceEventStrictlyTighterThanUnionBound`; hardened for `reviews/sierra-centre-a399a10.md` §3).
-//!
-//! Eliminates fixed top-$k$ retrieval cutoffs, deletes opaque caller-asserted tightening witnesses,
-//! and enforces three structural invariants:
-//! 1. **Zero scout-to-certificate conversion:** [`ScoutSignal`] prioritizes passage acquisition
-//!    only and has ZERO constructor into [`OmittedInfluenceCertificate`].
-//! 2. **Constructive shared-provenance tightening ONLY:** Every [`OmittedInfluenceEvent`] names
-//!    its covered unacquired passage keys AND its non-empty covering [`ProvenanceAtom`]s; the
-//!    certificate computes the sub-Boole bound constructively as `min(1, sum_{a in union(atoms)} mass(a))`
-//!    (refusing conflicting masses for the same `atom_id`), so disjoint equal-mass events (`1/2`,
-//!    `1/2`) ALWAYS yield `1` while genuinely shared provenance atoms constructively tighten!
-//! 3. **Explicit uncovered passage set check:** [`evaluate_tail_decisiveness`] checks the exact set
-//!    of unacquired passage keys against `certificate.covered_passages()`, returning
-//!    [`TailDecision::UnboundedOmittedInfluence`] naming every uncovered key whenever ANY passage
-//!    lacks coverage!
+//! Constructive premised omitted-influence credal tail widening on arbitrary-precision
+//! `exact::num::Q` (`lean/S1/CorpusClosure.lean`, `reviews/sierra-centre-a399a10.md` §3).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
+use dataset::num_util::{q_gt, q_lt, q_to_ratio_string};
 use dataset::objects::{Dataset, OpenPremise};
-use dataset::rat::ExactRat;
+use exact::num::Q;
 use tape::record::{Cut, Digest, Seq};
 
 use crate::ReadingError;
 
-/// Heuristic retrieval/ranking signal used strictly to order which unacquired passage to fetch next.
-/// Deliberately carries NO conversion into [`OmittedInfluenceCertificate`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ScoutSignal {
     pub passage_key: String,
-    pub priority_score: ExactRat,
+    pub priority_score: Q,
 }
 
-/// **LCF-sealed** atomic provenance event whose probability bound and law-family digest are
-/// authenticated strictly against a constitutive [`dataset::objects::RecordedLawAtomBound`]
-/// committed on [`Dataset`] (`record_seq < cut.next`).
-///
-/// Constructible ONLY via [`Self::verified_on`] — zero caller-supplied probability or law string!
-/// Constructive tightening across multiple [`OmittedInfluenceEvent`]s comes strictly from sharing
-/// identical [`ProvenanceAtom`] identities (`atom_id`), NEVER from an opaque digest claim!
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProvenanceAtom {
     atom_id: String,
-    /// Upper bound on `P(atom)` licensed inside `law_family_digest` (`∈ [0, 1]`).
-    max_prob_in_admitted_family: ExactRat,
+    max_prob_in_admitted_family: Q,
     law_family_digest: Digest,
     record_seq: Seq,
     authenticated_at_cut: Cut,
 }
 
+impl fmt::Debug for ProvenanceAtom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProvenanceAtom")
+            .field("atom_id", &self.atom_id)
+            .field(
+                "max_prob_in_admitted_family",
+                &q_to_ratio_string(&self.max_prob_in_admitted_family),
+            )
+            .finish()
+    }
+}
+
 impl ProvenanceAtom {
-    /// Authenticate a [`ProvenanceAtom`] strictly against a constitutive `RecordedLawAtomBound`
-    /// committed on `dataset` before `cut`.
     pub fn verified_on(dataset: &Dataset, record_seq: Seq, cut: Cut) -> Result<Self, ReadingError> {
         if cut == Cut::empty() || cut.next.0 == 0 {
             return Err(ReadingError::UnlicensedOmittedInfluence {
@@ -91,7 +78,7 @@ impl ProvenanceAtom {
         }
         Ok(ProvenanceAtom {
             atom_id: rec.atom_id().to_owned(),
-            max_prob_in_admitted_family: rec.max_prob_in_admitted_family(),
+            max_prob_in_admitted_family: rec.max_prob_in_admitted_family().clone(),
             law_family_digest: rec.law_family_digest(),
             record_seq,
             authenticated_at_cut: cut,
@@ -102,8 +89,8 @@ impl ProvenanceAtom {
         &self.atom_id
     }
 
-    pub fn max_prob_in_admitted_family(&self) -> ExactRat {
-        self.max_prob_in_admitted_family
+    pub fn max_prob_in_admitted_family(&self) -> &Q {
+        &self.max_prob_in_admitted_family
     }
 
     pub fn law_family_digest(&self) -> Digest {
@@ -119,31 +106,26 @@ impl ProvenanceAtom {
     }
 }
 
-/// One formal omitted-influence event covering an explicit set of unacquired passage keys and
-/// constructively bounded by a non-empty family of [`ProvenanceAtom`]s (`E_j ⊆ ⋃ a`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OmittedInfluenceEvent {
     pub event_id: String,
-    /// Must be `true`: certifies this event covers its portion of the answer-difference event.
     pub covers_difference_event: bool,
-    /// Explicit set of unacquired passage keys covered by this omitted-influence event.
     pub covered_passages: BTreeSet<String>,
-    /// Non-empty covering provenance atoms (`E_j ⊆ ⋃ covering_atoms`).
     pub covering_atoms: Vec<ProvenanceAtom>,
 }
 
 impl OmittedInfluenceEvent {
-    /// Constructive marginal upper bound `min(1, sum_{a in unique(covering_atoms)} mass(a))`.
-    pub fn marginal_bound(&self) -> Result<ExactRat, ReadingError> {
-        let mut unique: BTreeMap<&str, ExactRat> = BTreeMap::new();
+    pub fn marginal_bound(&self) -> Result<Q, ReadingError> {
+        let mut unique: BTreeMap<&str, &Q> = BTreeMap::new();
         for atom in &self.covering_atoms {
             if let Some(&prev) = unique.get(atom.atom_id()) {
                 if prev != atom.max_prob_in_admitted_family() {
                     return Err(ReadingError::UnlicensedOmittedInfluence {
                         detail: format!(
-                            "event `{}` assigns conflicting probabilities ({prev} vs {}) to atom `{}`",
+                            "event `{}` assigns conflicting probabilities ({} vs {}) to atom `{}`",
                             self.event_id,
-                            atom.max_prob_in_admitted_family(),
+                            q_to_ratio_string(prev),
+                            q_to_ratio_string(atom.max_prob_in_admitted_family()),
                             atom.atom_id()
                         ),
                     });
@@ -152,36 +134,40 @@ impl OmittedInfluenceEvent {
                 unique.insert(atom.atom_id(), atom.max_prob_in_admitted_family());
             }
         }
-        let mut sum = ExactRat::ZERO;
+        let mut sum = Q::zero();
         for (_, p) in unique {
-            sum = sum.checked_add(p)?;
+            sum = sum.add(p);
         }
-        Ok(if sum > ExactRat::ONE {
-            ExactRat::ONE
-        } else {
-            sum
-        })
+        Ok(sum.min(&Q::one()))
     }
 }
 
-/// **Sealed** constructive omitted-influence certificate over unacquired passages `U`
-/// (`sierra-centre-a399a10.md` §3: zero opaque tightening witnesses!).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OmittedInfluenceCertificate {
     events: Vec<OmittedInfluenceEvent>,
-    /// Unique union of covering provenance atoms across all certified events (`atom_id -> (mass, law_family_digest)`).
-    unique_atoms: BTreeMap<String, (ExactRat, Digest)>,
-    /// Union of all unacquired passage keys covered by this certificate.
+    unique_atoms: BTreeMap<String, (Q, Digest)>,
     covered_passages: BTreeSet<String>,
-    /// Constructive atom-union bound `min(1, sum_{a in unique_atoms} mass(a))`.
-    constructive_bound: ExactRat,
-    /// Naive Boole sum over per-event marginal bounds `min(1, sum_j marginal_bound(E_j))`.
-    boole_union_bound: ExactRat,
+    constructive_bound: Q,
+    boole_union_bound: Q,
+}
+
+impl fmt::Debug for OmittedInfluenceCertificate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OmittedInfluenceCertificate")
+            .field(
+                "constructive_bound",
+                &q_to_ratio_string(&self.constructive_bound),
+            )
+            .field(
+                "boole_union_bound",
+                &q_to_ratio_string(&self.boole_union_bound),
+            )
+            .field("unique_atoms", &self.unique_atoms.len())
+            .finish()
+    }
 }
 
 impl OmittedInfluenceCertificate {
-    /// Construct and verify a constructive [`OmittedInfluenceCertificate`], refusing uncertified
-    /// difference coverage, empty passage sets, empty atom sets, or conflicting atom weights!
     pub fn new(events: Vec<OmittedInfluenceEvent>) -> Result<Self, ReadingError> {
         if events.is_empty() {
             return Err(ReadingError::EmptyNonemptyWitness {
@@ -189,9 +175,9 @@ impl OmittedInfluenceCertificate {
                     .to_owned(),
             });
         }
-        let mut unique_atoms: BTreeMap<String, (ExactRat, Digest)> = BTreeMap::new();
+        let mut unique_atoms: BTreeMap<String, (Q, Digest)> = BTreeMap::new();
         let mut covered_passages: BTreeSet<String> = BTreeSet::new();
-        let mut boole_sum = ExactRat::ZERO;
+        let mut boole_sum = Q::zero();
 
         for ev in &events {
             if ev.event_id.is_empty() {
@@ -224,7 +210,7 @@ impl OmittedInfluenceCertificate {
                 });
             }
             let marg = ev.marginal_bound()?;
-            boole_sum = boole_sum.checked_add(marg)?;
+            boole_sum = boole_sum.add(&marg);
             for pk in &ev.covered_passages {
                 if pk.is_empty() {
                     return Err(ReadingError::UnlicensedOmittedInfluence {
@@ -238,42 +224,35 @@ impl OmittedInfluenceCertificate {
             }
             for atom in &ev.covering_atoms {
                 if let Some((prev_p, prev_fam)) = unique_atoms.get(atom.atom_id()) {
-                    if *prev_p != atom.max_prob_in_admitted_family()
+                    if prev_p != atom.max_prob_in_admitted_family()
                         || *prev_fam != atom.law_family_digest()
                     {
                         return Err(ReadingError::UnlicensedOmittedInfluence {
                             detail: format!(
-                                "conflicting specification for shared ProvenanceAtom `{}` across events: ({prev_p}, {prev_fam}) vs ({}, {})",
-                                atom.atom_id(),
-                                atom.max_prob_in_admitted_family(),
-                                atom.law_family_digest()
+                                "conflicting specification for shared ProvenanceAtom `{}` across events",
+                                atom.atom_id()
                             ),
                         });
                     }
                 } else {
                     unique_atoms.insert(
                         atom.atom_id().to_owned(),
-                        (atom.max_prob_in_admitted_family(), atom.law_family_digest()),
+                        (
+                            atom.max_prob_in_admitted_family().clone(),
+                            atom.law_family_digest(),
+                        ),
                     );
                 }
             }
         }
 
-        let boole_union_bound = if boole_sum > ExactRat::ONE {
-            ExactRat::ONE
-        } else {
-            boole_sum
-        };
-
-        let mut atom_sum = ExactRat::ZERO;
+        let q1 = Q::one();
+        let boole_union_bound = boole_sum.min(&q1);
+        let mut atom_sum = Q::zero();
         for (p, _) in unique_atoms.values() {
-            atom_sum = atom_sum.checked_add(*p)?;
+            atom_sum = atom_sum.add(p);
         }
-        let constructive_bound = if atom_sum > ExactRat::ONE {
-            ExactRat::ONE
-        } else {
-            atom_sum
-        };
+        let constructive_bound = atom_sum.min(&q1);
 
         Ok(OmittedInfluenceCertificate {
             events,
@@ -292,7 +271,6 @@ impl OmittedInfluenceCertificate {
         &self.covered_passages
     }
 
-    /// Return any passage keys in `unacquired` NOT covered by this certificate.
     pub fn uncovered_passages(&self, unacquired: &BTreeSet<String>) -> Vec<String> {
         unacquired
             .iter()
@@ -301,71 +279,105 @@ impl OmittedInfluenceCertificate {
             .collect()
     }
 
-    /// Naive Boole sum across event marginals `min(1, sum_j marginal_bound(E_j))`.
-    pub fn union_bound(&self) -> ExactRat {
-        self.boole_union_bound
+    pub fn union_bound(&self) -> &Q {
+        &self.boole_union_bound
     }
 
-    /// Constructive atom-union omitted mass bound `min(1, sum_{a in union(atoms)} mass(a))`.
-    /// Strictly `<= union_bound()` whenever events share provenance atoms, and strictly equals
-    /// `union_bound()` whenever covering atoms are pairwise disjoint!
-    pub fn omitted_mass_bound(&self) -> ExactRat {
-        self.constructive_bound
+    pub fn omitted_mass_bound(&self) -> &Q {
+        &self.constructive_bound
     }
 
-    /// Unique count of distinct provenance atoms backing this certificate.
     pub fn unique_atom_count(&self) -> usize {
         self.unique_atoms.len()
     }
 }
 
-/// Exact probability bracket `[lo, hi]` for one discrete outcome on the acquired subset `S`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OutcomeBracket {
-    pub lo: ExactRat,
-    pub hi: ExactRat,
+    pub lo: Q,
+    pub hi: Q,
+}
+
+impl fmt::Debug for OutcomeBracket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OutcomeBracket")
+            .field("lo", &q_to_ratio_string(&self.lo))
+            .field("hi", &q_to_ratio_string(&self.hi))
+            .finish()
+    }
 }
 
 impl OutcomeBracket {
-    pub fn new(lo: ExactRat, hi: ExactRat) -> Result<Self, ReadingError> {
-        if lo < ExactRat::ZERO || hi > ExactRat::ONE || lo > hi {
+    pub fn new(lo: Q, hi: Q) -> Result<Self, ReadingError> {
+        let q0 = Q::zero();
+        let q1 = Q::one();
+        if q_lt(&lo, &q0) || q_gt(&hi, &q1) || q_gt(&lo, &hi) {
             return Err(ReadingError::InvalidProbability {
-                detail: format!("invalid outcome bracket [{lo}, {hi}]"),
+                detail: format!(
+                    "invalid outcome bracket [{}, {}]",
+                    q_to_ratio_string(&lo),
+                    q_to_ratio_string(&hi)
+                ),
             });
         }
         Ok(OutcomeBracket { lo, hi })
     }
 }
 
-/// Positive MECE stopping verdict for adaptive passage acquisition (`adaptiveTailAdmissionDecisive`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum TailDecision {
-    /// Strict argmax certified under the supplied brackets and constructive omitted-influence bound:
-    /// `2 * eps(U) < lo_winner - max_{o != winner} hi_o`.
     Decisive {
         winner: String,
-        /// Exact positive certified margin `(lo_winner - runner_up_hi) - 2 * eps(U) > 0`.
-        certified_margin: ExactRat,
-        omitted_mass: ExactRat,
+        certified_margin: Q,
+        omitted_mass: Q,
         widened_brackets: BTreeMap<String, OutcomeBracket>,
     },
-    /// Omitted mass still permits reversal: fetch more passages (ordered by optional scout signals).
     IndecisiveFetchMore {
-        omitted_mass: ExactRat,
+        omitted_mass: Q,
         widened_brackets: BTreeMap<String, OutcomeBracket>,
         open_premise: OpenPremise,
     },
-    /// One or more unacquired passages lack coverage by a licensed omitted-influence certificate:
-    /// cannot widen or declare decisiveness; leave influence open and acquire the named passages!
     UnboundedOmittedInfluence {
         uncovered_passages: Vec<String>,
         open_premise: OpenPremise,
     },
 }
 
-/// Apply assumption-free credal tail widening strictly when every passage key in
-/// `unacquired_passages` is covered by a constructive [`OmittedInfluenceCertificate`]; otherwise
-/// leave unbounded omitted influence explicitly open naming the exact uncovered passage keys!
+impl fmt::Debug for TailDecision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TailDecision::Decisive {
+                winner,
+                certified_margin,
+                omitted_mass,
+                ..
+            } => f
+                .debug_struct("Decisive")
+                .field("winner", winner)
+                .field("certified_margin", &q_to_ratio_string(certified_margin))
+                .field("omitted_mass", &q_to_ratio_string(omitted_mass))
+                .finish(),
+            TailDecision::IndecisiveFetchMore {
+                omitted_mass,
+                open_premise,
+                ..
+            } => f
+                .debug_struct("IndecisiveFetchMore")
+                .field("omitted_mass", &q_to_ratio_string(omitted_mass))
+                .field("open_premise", open_premise)
+                .finish(),
+            TailDecision::UnboundedOmittedInfluence {
+                uncovered_passages,
+                open_premise,
+            } => f
+                .debug_struct("UnboundedOmittedInfluence")
+                .field("uncovered_passages", uncovered_passages)
+                .field("open_premise", open_premise)
+                .finish(),
+        }
+    }
+}
+
 pub fn evaluate_tail_decisiveness(
     acquired_brackets: &BTreeMap<String, OutcomeBracket>,
     unacquired_passages: &BTreeSet<String>,
@@ -379,9 +391,8 @@ pub fn evaluate_tail_decisiveness(
     }
     let job = acquisition_job.into();
 
-    // Every unacquired passage MUST be explicitly covered by `certificate`!
     let eps = if unacquired_passages.is_empty() {
-        ExactRat::ZERO
+        Q::zero()
     } else {
         match certificate {
             None => {
@@ -413,34 +424,27 @@ pub fn evaluate_tail_decisiveness(
                         uncovered_passages: uncovered,
                     });
                 }
-                cert.omitted_mass_bound()
+                cert.omitted_mass_bound().clone()
             }
         }
     };
 
+    let q0 = Q::zero();
+    let q1 = Q::one();
     let mut widened = BTreeMap::new();
     for (outcome, br) in acquired_brackets {
-        let w_lo = if br.lo > eps {
-            br.lo.checked_sub(eps)?
-        } else {
-            ExactRat::ZERO
-        };
-        let sum_hi = br.hi.checked_add(eps)?;
-        let w_hi = if sum_hi > ExactRat::ONE {
-            ExactRat::ONE
-        } else {
-            sum_hi
-        };
+        let w_lo = br.lo.sub(&eps).max(&q0);
+        let w_hi = br.hi.add(&eps).min(&q1);
         widened.insert(outcome.clone(), OutcomeBracket { lo: w_lo, hi: w_hi });
     }
 
+    let two_eps = eps.add(&eps);
     if acquired_brackets.len() == 1 {
         let (only, br) = acquired_brackets.iter().next().expect("nonempty");
-        let two_eps = eps.checked_add(eps)?;
-        if br.lo > two_eps {
+        if q_gt(&br.lo, &two_eps) {
             return Ok(TailDecision::Decisive {
                 winner: only.clone(),
-                certified_margin: br.lo.checked_sub(two_eps)?,
+                certified_margin: br.lo.sub(&two_eps),
                 omitted_mass: eps,
                 widened_brackets: widened,
             });
@@ -449,28 +453,29 @@ pub fn evaluate_tail_decisiveness(
             omitted_mass: eps,
             widened_brackets: widened,
             open_premise: OpenPremise {
-                premise: format!("single outcome lower bound {} <= 2*eps {}", br.lo, two_eps),
+                premise: format!(
+                    "single outcome lower bound {} <= 2*eps {}",
+                    q_to_ratio_string(&br.lo),
+                    q_to_ratio_string(&two_eps)
+                ),
                 job,
             },
         });
     }
 
-    // Check strict argmax inequality: `lo_winner - max_{o != winner} hi_o > 2 * eps`.
-    let two_eps = eps.checked_add(eps)?;
     for (cand, cand_br) in acquired_brackets {
-        let mut runner_up_hi = ExactRat::ZERO;
+        let mut runner_up_hi = Q::zero();
         for (other, other_br) in acquired_brackets {
-            if other != cand && other_br.hi > runner_up_hi {
-                runner_up_hi = other_br.hi;
+            if other != cand {
+                runner_up_hi = runner_up_hi.max(&other_br.hi);
             }
         }
-        if cand_br.lo > runner_up_hi {
-            let raw_gap = cand_br.lo.checked_sub(runner_up_hi)?;
-            if raw_gap > two_eps {
-                let margin = raw_gap.checked_sub(two_eps)?;
+        if q_gt(&cand_br.lo, &runner_up_hi) {
+            let raw_gap = cand_br.lo.sub(&runner_up_hi);
+            if q_gt(&raw_gap, &two_eps) {
                 return Ok(TailDecision::Decisive {
                     winner: cand.clone(),
-                    certified_margin: margin,
+                    certified_margin: raw_gap.sub(&two_eps),
                     omitted_mass: eps,
                     widened_brackets: widened,
                 });
@@ -479,11 +484,13 @@ pub fn evaluate_tail_decisiveness(
     }
 
     Ok(TailDecision::IndecisiveFetchMore {
-        omitted_mass: eps,
+        omitted_mass: eps.clone(),
         widened_brackets: widened,
         open_premise: OpenPremise {
             premise: format!(
-                "omitted-influence mass {eps} does not separate any outcome (2*eps = {two_eps})"
+                "omitted-influence mass {} does not separate any outcome (2*eps = {})",
+                q_to_ratio_string(&eps),
+                q_to_ratio_string(&two_eps)
             ),
             job,
         },

@@ -1,33 +1,31 @@
-//! Separated custody-side [`RawRecordEvaluator`] and factored [`RestrictedAssessor`] contracts
-//! (`2026-12-07-dataset-fold.md` §§6, 11; aligned 1:1 with `lean/SemArb/World/Evidence.lean`,
-//! `lean/S1/WorkspaceProvenance.lean`, and `reviews/sierra-centre-08cdd4e.md`).
+//! Kernel-native custody evaluator and restricted assessor contracts
+//! (`2026-12-07-lcf-kernel-spec.md` §5, `2026-12-07-dataset-fold.md` §§6, 11).
 //!
-//! Key structural invariants enforced by types:
-//! - **Full typed schema content on permitted assertions (`sierra-centre-08cdd4e.md` §1):**
-//!   [`PermittedAssertion`] carries the actual typed [`AssertionContent`] (scalars, graded cash
-//!   completions, settlements, book levels, trades, coverage/clock updates, or structured schema
-//!   payloads), its [`OccurrenceId`], optional revision key, and permitted [`Instant`] — never
-//!   forcing consumers to smuggle values inside `row_id`!
-//! - **Full licensed coverage projections (not Booleans):** [`PermittedStreamCoverage`] carries
-//!   actual `(ProjectionSpec, TimeWindow, PermittedCheckpointSummary)` evidence, and coverage
-//!   updates emit their own permitted transitions.
-//! - **Separated evaluator vs. assessor capabilities (`sierra-centre-08cdd4e.md` §2):**
-//!   [`RawRecordEvaluator`] decodes raw tape records at the custody boundary; [`RestrictedAssessor`]
-//!   reads ONLY the sealed [`PermittedAssertionView`] and [`PermittedCoverageSummary`] (with ZERO
-//!   shared raw-record state, ZERO raw `Cut`/`Seq`/`StreamId`, and ZERO barred counts).
-//! - **Desk actions as permitted handles:** [`PosingProposal`] carries [`PermittedDeskAction`]
-//!   without raw `act_seq`; [`crate::fold::Fold`] binds custody `Seq`/`Cut` at the verifier boundary.
+//! Total purge of duplicate counterparty ontology & dataset-forged force:
+//! - Counterparty world history enters **unmodified** as [`AssertionPayload::World`] carrying
+//!   `exact::history::Occurrence` (all 7 independent mechanisms: `Publisher`, `Power`, `Venue`,
+//!   `Rail`, `Keeper`, `Issuer`, `Parties`) — ZERO translation layer, ZERO legacy book/trade/
+//!   settlement/account variants, ZERO `i128` `ExactRat` truncation!
+//! - Force (`Constitutive` vs. `Reportive`) and `usable_from_cut` are supplied strictly via
+//!   [`ViewAttribution`] from `exact::view` — NEVER computed or guessed inside `dataset`!
+//! - `revises: Opt<exact::name::Scoped>` is extracted directly from `Occurrence` so `Dataset`
+//!   maintains exact revision chains without mistaking a revised entry for final.
 
+use std::fmt;
+
+use exact::history::{ExerciseEntry, Occurrence, ReportEntry, Written};
+use exact::num::{Int, Q};
+use exact::opt::Opt;
 use tape::record::{Cut, Digest, Opened, Record, Run, Seq};
 
-use crate::clock::{ClockDomain, Instant};
+use crate::clock::{ClockId, ClockInstant};
 use crate::coverage::{CoverageClaimId, KeepClass, ProjectionSpec, TimeWindow};
+use crate::num_util::{int_to_decimal_string, q_to_ratio_string};
 use crate::objects::{
-    AnswerValue, ForecastId, OccurrenceArrival, OccurrenceId, OpenPremise, PosingId, Query,
-    SubjectId, VersionRule,
+    AnswerValue, EntityKey, ForecastId, OccurrenceArrival, OpaqueScopedKey, OpenPremise, PosingId,
+    Query, VersionRule,
 };
 use crate::permission::InformationTerm;
-use crate::rat::ExactRat;
 use crate::DatasetError;
 
 /// The five MECE epistemic provenance strata (`lean/S1/WorkspaceProvenance.lean`).
@@ -51,8 +49,6 @@ impl ProvenanceStratum {
         }
     }
 
-    /// Information-flow partial order `self <= target` (`S1.stratumLe`): no downward flow into
-    /// `RecordObs`, and `RecordObs` is orthogonal to `CorpusDecl`.
     pub fn flows_to(self, target: Self) -> bool {
         match (self, target) {
             (ProvenanceStratum::RecordObs, ProvenanceStratum::RecordObs)
@@ -92,13 +88,13 @@ impl ProvenanceStratum {
     }
 }
 
-/// Derived force of an assertion (`lean/SemArb/World/Evidence.lean` `forceOf`).
-/// NEVER stored on a row; always computed from writer attribution.
+/// View-derived force of an assertion (`lean/SemArb/World/Evidence.lean` `forceOf`).
+/// Supplied strictly by `exact::view` — NEVER computed by string comparison inside `dataset`!
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AssertionForce {
-    /// The record's writer is the constitutive writer of the target mechanism's log.
+    /// The record's speaker is the constitutive writer of the target mechanism's log.
     Constitutive,
-    /// Relayed or secondary report from a writer other than the mechanism's constitutive writer.
+    /// Relayed or secondary report from a speaker other than the mechanism's constitutive writer.
     Reportive,
 }
 
@@ -111,40 +107,25 @@ impl AssertionForce {
     }
 }
 
-/// Typed resting order-book side (eliminates downstream surface-string matching).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum BookSide {
-    Bid,
-    Ask,
+/// Explicit view-supplied attribution for an assertion (constructed by `exact::view` / custody
+/// evaluator — `dataset` NEVER derives force or usable cut itself!).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewAttribution {
+    pub force: AssertionForce,
+    /// Least cut sequence at which this assertion becomes usable (`usable_from_cut >= record_seq + 1`).
+    pub usable_from_cut: Seq,
+    /// Optional valid-time instant licensed by the view/entry.
+    pub valid_time: Option<ClockInstant>,
+    /// Stable sourced row stamp `(row_id, row_version)`.
+    pub row_id: String,
+    pub row_version: String,
+    pub stratum: ProvenanceStratum,
+    pub lineage: Vec<String>,
+    /// Named release event (e.g. established RFQ closure/trade under Rule 5.3(n)(vii)).
+    pub releases_condition: Option<String>,
 }
 
-impl BookSide {
-    pub fn as_tag(self) -> u8 {
-        match self {
-            BookSide::Bid => 0,
-            BookSide::Ask => 1,
-        }
-    }
-}
-
-/// Typed executed trade aggressor side (eliminates downstream surface-string matching).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum TradeSide {
-    Buy,
-    Sell,
-}
-
-impl TradeSide {
-    pub fn as_tag(self) -> u8 {
-        match self {
-            TradeSide::Buy => 0,
-            TradeSide::Sell => 1,
-        }
-    }
-}
-
-/// Custody-free checkpoint summary exposed inside [`PermittedStreamCoverage`] (carries sequence
-/// span & wholeness status with ZERO raw tape `Seq` or `Cut`!).
+/// Custody-free checkpoint summary exposed inside [`PermittedStreamCoverage`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermittedCheckpointSummary {
     pub subscription_id: u64,
@@ -157,96 +138,105 @@ pub struct PermittedCheckpointSummary {
     pub licenses_whole: bool,
 }
 
-/// Full typed schema content carried on both [`EstablishedAssertion`] and [`PermittedAssertion`]
-/// (`reviews/sierra-centre-08cdd4e.md` §1: fixed production `row_id`s distinguish distinct values,
-/// settlements, cash completions, books, trades, and covered windows strictly through typed content!).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AssertionContent {
-    /// Typed scalar value (`Boolean`, `GradedRational`, `Instant`, `Symbol`).
-    Scalar(AnswerValue),
-    /// Graded multi-claim cash completion vector `y in C(omega) subset Q^n`.
-    CashCompletion {
-        claim_ids: Vec<String>,
-        world_id: String,
-        payout_vector: Vec<ExactRat>,
-    },
-    /// Venue/authority settlement determination (keeps `is_preliminary` strictly `Option<bool>`!).
-    Settlement {
-        method: String,
-        is_preliminary: Option<bool>,
-        payout: ExactRat,
-        unit: String,
-    },
-    /// Order-book level update in exact rationals with typed [`BookSide`].
-    OrderBookLevel {
-        side: BookSide,
-        price: ExactRat,
-        size: ExactRat,
-    },
-    /// Executed trade print in exact rationals with optional typed [`TradeSide`].
-    TradePrint {
-        price: ExactRat,
-        size: ExactRat,
-        aggressor_side: Option<TradeSide>,
-    },
-    /// Coverage projection / window / checkpoint attestation on a permitted stream.
+/// Protocol coverage, clock-bridge, and transport observations emitted by `exact::establish`
+/// apart from counterparty `exact::history::Written`.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ProtocolObservation {
     CoverageUpdate {
         projection: ProjectionSpec,
         window: TimeWindow,
         checkpoint: PermittedCheckpointSummary,
     },
-    /// Attested clock-offset interval between two clock domains.
     ClockBridgeUpdate {
-        from_domain: ClockDomain,
-        to_domain: ClockDomain,
-        min_offset_ns: i128,
-        max_offset_ns: i128,
+        from_clock: ClockId,
+        to_clock: ClockId,
+        min_offset_ns: Int,
+        max_offset_ns: Int,
     },
-    /// Typed posing or lifecycle trigger with content digest.
-    Trigger {
-        trigger_kind: String,
+    /// Transport notice `(code, detail)` emitted by a wire/protocol frame apart from `Written`.
+    TransportNotice { code: String, detail: String },
+}
+
+impl fmt::Debug for ProtocolObservation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ProtocolObservation::CoverageUpdate {
+                projection,
+                window,
+                checkpoint,
+            } => f
+                .debug_struct("CoverageUpdate")
+                .field("projection", projection)
+                .field("window", window)
+                .field("checkpoint", checkpoint)
+                .finish(),
+            ProtocolObservation::ClockBridgeUpdate {
+                from_clock,
+                to_clock,
+                min_offset_ns,
+                max_offset_ns,
+            } => f
+                .debug_struct("ClockBridgeUpdate")
+                .field("from_clock", from_clock)
+                .field("to_clock", to_clock)
+                .field("min_offset_ns", &int_to_decimal_string(min_offset_ns))
+                .field("max_offset_ns", &int_to_decimal_string(max_offset_ns))
+                .finish(),
+            ProtocolObservation::TransportNotice { code, detail } => f
+                .debug_struct("TransportNotice")
+                .field("code", code)
+                .field("detail", detail)
+                .finish(),
+        }
+    }
+}
+
+/// Desk & Reader records (`exact::history` comments: *"still to come in `history`"* — shaped 1:1
+/// to drop straight into `exact::history::{DeskEntry, ReaderEntry}` the moment `delta` adds them!).
+#[derive(Clone, PartialEq, Eq)]
+pub enum DeskReaderRecord {
+    /// Typed scalar value (`Boolean`, `GradedRational`, `Instant`, `Symbol`).
+    Scalar(AnswerValue),
+    /// Graded multi-claim cash completion vector `y in C(omega) subset Q^n`.
+    CashCompletion {
+        claim_entities: Vec<EntityKey>,
+        world_id: String,
+        payout_vector: Vec<Q>,
+    },
+    /// Governing source payload binding (what the reader enters for an issuer's `SourceVersion`).
+    SourcePayloadBinding {
+        source: EntityKey,
+        version_id: String,
         payload_digest: Digest,
+        valid_from: Option<ClockInstant>,
+        valid_until: Option<ClockInstant>,
+        precedence: u32,
     },
-    /// Extensible canonical schema payload for arbitrary new instrument/source forms.
-    StructuredSchema {
+    /// Governing source payload withdrawal recorded by the reader.
+    SourcePayloadWithdrawal {
+        source: EntityKey,
+        version_id: String,
+        reason: String,
+    },
+    /// Constitutive ontology projection schema backing conservative question framing.
+    OntologySchema {
         schema_tag: String,
         canonical_bytes: Vec<u8>,
     },
-    /// Constitutive authorization activating a specific `WeightBundle` for an authorized scope
-    /// (`sierra-centre-a399a10.md` §2: recorded on tape as an explicit statement, never `What::Began`!).
+    /// Constitutive authorization activating a specific `WeightBundle` for an authorized scope.
     WeightActivationAuthorization {
         bundle_digest: Digest,
         authorized_scope: String,
         authorization_digest: Digest,
     },
-    /// Constitutive attestation recording a deterministic semantic-block transform from an
-    /// identified encoder on exact input bytes (`sierra-centre-a399a10.md` §2).
+    /// Constitutive attestation recording a deterministic semantic-block transform.
     TransformAttestation {
         encoder_digest: Digest,
         payload_digest: Digest,
         output_blocks_digest: Digest,
         transform_digest: Digest,
     },
-    /// Governing source version admission (binding writer-scoped identity to admitted payload digest
-    /// and valid-time window strictly at its own permitted cut).
-    SourceBindingAdmission {
-        authority: String,
-        source_key: String,
-        version_id: String,
-        payload_digest: Digest,
-        valid_from: Option<Instant>,
-        valid_until: Option<Instant>,
-        precedence: u32,
-    },
-    /// Governing source version withdrawal strictly at its own permitted cut.
-    SourceWithdrawal {
-        authority: String,
-        source_key: String,
-        version_id: String,
-        reason: String,
-    },
-    /// Tape-recorded System One decision-model reply (`bison-1` / `groundhog-1`) binding question,
-    /// request, reply digests, deployment metadata, and exact response payload bytes.
+    /// Tape-recorded System One decision-model reply (`bison-1` / `groundhog-1`).
     SystemOneReply {
         question_digest: Digest,
         request_digest: Digest,
@@ -255,59 +245,7 @@ pub enum AssertionContent {
         model_version: String,
         payload_bytes: Vec<u8>,
     },
-    /// Full two-sided order-book ladder snapshot in exact rationals (`(price, size)` per level)
-    /// carrying explicit price unit (never conflated with `TradePrint`!).
-    OrderBookSnapshot {
-        bids: Vec<(ExactRat, ExactRat)>,
-        asks: Vec<(ExactRat, ExactRat)>,
-        unit: String,
-    },
-    /// Primary-source / cross-asset reference measurement (e.g. CFB 5Hz / 60s avg, Coinbase spot,
-    /// Treasury yields, NWS temperature, option IV) with explicit unit & metric kind — never
-    /// colliding with `[0, 1]` binary contract price channels!
-    ReferenceQuote {
-        value: ExactRat,
-        unit: String,
-        metric_kind: String,
-    },
-    /// Private account cash/reserve statement reconciled from venue/keeper evidence.
-    AccountStatement {
-        account_key: String,
-        currency: String,
-        free_cash: ExactRat,
-        reserved_cash: ExactRat,
-        statement_digest: Digest,
-    },
-    /// Private venue order lifecycle event (submission ack, working remainder, cancel, terminal).
-    OrderEvent {
-        account_key: String,
-        client_order_id: String,
-        venue_order_id: Option<String>,
-        instrument_id: String,
-        side: String,
-        limit_price: ExactRat,
-        requested_qty: ExactRat,
-        filled_qty: ExactRat,
-        remaining_qty: ExactRat,
-        status: String,
-    },
-    /// Private venue fill and cash-posting debit/credit record.
-    FillPosting {
-        account_key: String,
-        client_order_id: String,
-        fill_id: String,
-        instrument_id: String,
-        side: String,
-        fill_price: ExactRat,
-        fill_qty: ExactRat,
-        fee_charged: ExactRat,
-        balance_delta: ExactRat,
-        currency: String,
-    },
-    /// Constitutive live forecast recorded onto tape BEFORE determination (`sierra-centre-a399a10` §1,
-    /// LCF Rule 3: distinct from offline `HistoricalReplayForecast` so `TrajectoryLawTransportCertificate`
-    /// accepts ONLY tape-recorded pre-determination forecast issuances across arbitrary typed answer
-    /// spaces — zero binary-only ceiling!).
+    /// Constitutive live pre-determination forecast recorded onto tape.
     ForecastIssuance {
         posing_id: PosingId,
         forecast_id: ForecastId,
@@ -317,104 +255,274 @@ pub enum AssertionContent {
         credal_family_digest: Digest,
         lineage_digest: Digest,
     },
-    /// Constitutive law-family probability upper bound on an atomic provenance event recorded onto
-    /// tape (LCF-seals `reading::tail::ProvenanceAtom` strictly against `Dataset`, refusing
-    /// caller-supplied probabilities or unauthenticated law strings!).
+    /// Constitutive law-family probability upper bound on an atomic provenance event.
     LawFamilyAtomBound {
         atom_id: String,
         law_family_digest: Digest,
-        max_prob_in_admitted_family: ExactRat,
+        max_prob_in_admitted_family: Q,
     },
-    /// Constitutive exact-core verification or CEGIS counterexample refutation recorded onto tape
-    /// (`NORTH_STAR_AND_REALITY.md` §2: every counterexample world the exact core proves becomes
-    /// first-class permanent supervision for `RecurrentReasoner` and `Z*`!).
+    /// Constitutive exact-core verification or CEGIS counterexample refutation recorded onto tape.
     ExactCoreVerdict {
         proposal_digest: Digest,
         scope_id: String,
-        /// `true` = `Established` certified bracket; `false` = `Refuted` counterexample witness!
         established: bool,
-        verified_lower_bound: Option<ExactRat>,
-        verified_upper_bound: Option<ExactRat>,
+        verified_lower_bound: Option<Q>,
+        verified_upper_bound: Option<Q>,
         witness_world_id: Option<String>,
-        witness_payout_vector: Vec<ExactRat>,
+        witness_payout_vector: Vec<Q>,
     },
 }
 
-/// One licensed assertion emitted by [`RawRecordEvaluator`] from a raw tape record (custody-side).
+impl fmt::Debug for DeskReaderRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DeskReaderRecord::Scalar(v) => f.debug_tuple("Scalar").field(v).finish(),
+            DeskReaderRecord::CashCompletion {
+                claim_entities,
+                world_id,
+                payout_vector,
+            } => {
+                let p: Vec<String> = payout_vector.iter().map(q_to_ratio_string).collect();
+                f.debug_struct("CashCompletion")
+                    .field("claim_entities", claim_entities)
+                    .field("world_id", world_id)
+                    .field("payout_vector", &p)
+                    .finish()
+            }
+            DeskReaderRecord::SourcePayloadBinding {
+                source,
+                version_id,
+                payload_digest,
+                ..
+            } => f
+                .debug_struct("SourcePayloadBinding")
+                .field("source", source)
+                .field("version_id", version_id)
+                .field("payload_digest", payload_digest)
+                .finish(),
+            DeskReaderRecord::SourcePayloadWithdrawal {
+                source,
+                version_id,
+                reason,
+            } => f
+                .debug_struct("SourcePayloadWithdrawal")
+                .field("source", source)
+                .field("version_id", version_id)
+                .field("reason", reason)
+                .finish(),
+            DeskReaderRecord::OntologySchema { schema_tag, .. } => f
+                .debug_struct("OntologySchema")
+                .field("schema_tag", schema_tag)
+                .finish(),
+            DeskReaderRecord::WeightActivationAuthorization {
+                bundle_digest,
+                authorized_scope,
+                ..
+            } => f
+                .debug_struct("WeightActivationAuthorization")
+                .field("bundle_digest", bundle_digest)
+                .field("authorized_scope", authorized_scope)
+                .finish(),
+            DeskReaderRecord::TransformAttestation {
+                encoder_digest,
+                payload_digest,
+                output_blocks_digest,
+                ..
+            } => f
+                .debug_struct("TransformAttestation")
+                .field("encoder_digest", encoder_digest)
+                .field("payload_digest", payload_digest)
+                .field("output_blocks_digest", output_blocks_digest)
+                .finish(),
+            DeskReaderRecord::SystemOneReply {
+                question_digest,
+                reply_digest,
+                deployment_id,
+                ..
+            } => f
+                .debug_struct("SystemOneReply")
+                .field("question_digest", question_digest)
+                .field("reply_digest", reply_digest)
+                .field("deployment_id", deployment_id)
+                .finish(),
+            DeskReaderRecord::ForecastIssuance {
+                posing_id,
+                forecast_id,
+                scope_id,
+                ..
+            } => f
+                .debug_struct("ForecastIssuance")
+                .field("posing_id", posing_id)
+                .field("forecast_id", forecast_id)
+                .field("scope_id", scope_id)
+                .finish(),
+            DeskReaderRecord::LawFamilyAtomBound {
+                atom_id,
+                max_prob_in_admitted_family,
+                ..
+            } => f
+                .debug_struct("LawFamilyAtomBound")
+                .field("atom_id", atom_id)
+                .field(
+                    "max_prob_in_admitted_family",
+                    &q_to_ratio_string(max_prob_in_admitted_family),
+                )
+                .finish(),
+            DeskReaderRecord::ExactCoreVerdict {
+                scope_id,
+                established,
+                verified_lower_bound,
+                verified_upper_bound,
+                ..
+            } => f
+                .debug_struct("ExactCoreVerdict")
+                .field("scope_id", scope_id)
+                .field("established", established)
+                .field(
+                    "verified_lower_bound",
+                    &verified_lower_bound.as_ref().map(q_to_ratio_string),
+                )
+                .field(
+                    "verified_upper_bound",
+                    &verified_upper_bound.as_ref().map(q_to_ratio_string),
+                )
+                .finish(),
+        }
+    }
+}
+
+/// ONE canonical assertion payload (zero duplicate counterparty ontology, zero lossy bridge!).
+#[derive(Clone, PartialEq, Eq)]
+pub enum AssertionPayload {
+    /// Unmodified counterparty occurrence from `exact::history::Occurrence` (all 7 mechanisms:
+    /// `Publisher | Power | Venue | Rail | Keeper | Issuer | Parties`).
+    World(Box<Occurrence>),
+    /// Protocol coverage, clock-bridge, or transport notice emitted apart from `Written`.
+    Protocol(ProtocolObservation),
+    /// Desk / Reader statement (`exact::history::{Desk, Reader}` pending addition in `exact`).
+    DeskReader(DeskReaderRecord),
+}
+
+impl fmt::Debug for AssertionPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AssertionPayload::World(occ) => f
+                .debug_struct("World")
+                .field("key_id", &OpaqueScopedKey::from_scoped(&occ.key.id))
+                .field(
+                    "entity",
+                    &EntityKey::from_mechanism(&occ.written.mechanism()),
+                )
+                .finish(),
+            AssertionPayload::Protocol(obs) => f.debug_tuple("Protocol").field(obs).finish(),
+            AssertionPayload::DeskReader(rec) => f.debug_tuple("DeskReader").field(rec).finish(),
+        }
+    }
+}
+
+/// Extract `(occurrence_id, revises_target)` directly from an `exact::history::Occurrence`
+/// (zero wildcards across all 7 mechanisms!).
+pub fn occurrence_revision_links(occ: &Occurrence) -> (OpaqueScopedKey, Option<OpaqueScopedKey>) {
+    let occ_id = OpaqueScopedKey::from_scoped(&occ.key.id);
+    let revises = match &occ.written {
+        Written::Publisher {
+            entry: ReportEntry { revises, .. },
+            ..
+        } => match revises {
+            Opt::None => None,
+            Opt::Some { value } => Some(OpaqueScopedKey::from_scoped(value)),
+        },
+        Written::Power { entry, .. } => match entry {
+            ExerciseEntry::Fix { revises, .. } => match revises {
+                Opt::None => None,
+                Opt::Some { value } => Some(OpaqueScopedKey::from_scoped(value)),
+            },
+            ExerciseEntry::Convert { .. }
+            | ExerciseEntry::Halt { .. }
+            | ExerciseEntry::Bust { .. }
+            | ExerciseEntry::Liquidate { .. }
+            | ExerciseEntry::Amend { .. }
+            | ExerciseEntry::Terminate { .. } => None,
+        },
+        Written::Venue { .. }
+        | Written::Rail { .. }
+        | Written::Keeper { .. }
+        | Written::Issuer { .. }
+        | Written::Parties { .. } => None,
+    };
+    (occ_id, revises)
+}
+
+/// One licensed assertion emitted by [`RawRecordEvaluator`] at the custody boundary.
+///
+/// Force and usable cut come strictly from [`ViewAttribution`] — NEVER computed inside `dataset`!
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EstablishedAssertion {
-    /// Tape sequence index where the record arrived (`receipt`).
     pub record_seq: Seq,
-    /// Least cut sequence at which this assertion becomes usable (`available_at >= record_seq + 1`).
-    pub available_at: Seq,
-    /// Stable sourced row identifier (e.g. `"pmus.settlement.v1"` — never carries smuggled values!).
-    pub row_id: String,
-    /// Full typed schema content of the assertion.
-    pub content: AssertionContent,
-    /// Optional authoritative occurrence identity so repeated arrivals keep one identity.
-    pub occurrence_id: Option<OccurrenceId>,
-    /// Optional revision identifier under the writer's revision rule.
-    pub revision_key: Option<String>,
-    /// Optional permitted source-clock instant & precision licensed by the writer.
-    pub permitted_source_instant: Option<Instant>,
-    /// Origin/writer that emitted the record.
-    pub authority: String,
-    /// Constitutive writer attributed to the target mechanism (`force()` compares `authority == target_mechanism_writer`).
-    pub target_mechanism_writer: String,
-    pub stratum: ProvenanceStratum,
-    pub lineage: Vec<String>,
-    pub subject: SubjectId,
-    /// Custody-only arrival locator (physical `record_seq` stays in custody!).
+    pub view: ViewAttribution,
+    pub entity: EntityKey,
+    pub payload: AssertionPayload,
+    pub occurrence_id: Option<OpaqueScopedKey>,
+    pub revises: Option<OpaqueScopedKey>,
     pub arrival: Option<OccurrenceArrival>,
-    /// Named release event (e.g. established RFQ closure/trade under Rule 5.3(n)(vii)) if this
-    /// record establishes a permission-release condition at this cut.
-    pub releases_condition: Option<String>,
 }
 
 impl EstablishedAssertion {
-    /// Derive constitutive vs. reportive force strictly from writer attribution (`forceOf`).
-    pub fn force(&self) -> AssertionForce {
-        if self.authority == self.target_mechanism_writer {
-            AssertionForce::Constitutive
-        } else {
-            AssertionForce::Reportive
+    /// Construct from an unmodified `exact::history::Occurrence` + `exact::view` attribution,
+    /// deriving `entity`, `occurrence_id`, `revises`, and `valid_time` canonically!
+    pub fn from_world_occurrence(
+        record_seq: Seq,
+        mut view: ViewAttribution,
+        occurrence: Occurrence,
+        arrival: Option<OccurrenceArrival>,
+    ) -> Self {
+        let entity = EntityKey::from_mechanism(&occurrence.written.mechanism());
+        let (occ_id, revises) = occurrence_revision_links(&occurrence);
+        if view.valid_time.is_none() {
+            if let Opt::Some { value } = &occurrence.key.at_utc {
+                view.valid_time = Some(ClockInstant::from_utc(value));
+            }
+        }
+        EstablishedAssertion {
+            record_seq,
+            view,
+            entity,
+            payload: AssertionPayload::World(Box::new(occurrence)),
+            occurrence_id: Some(occ_id),
+            revises,
+            arrival,
         }
     }
 
-    /// True iff this assertion is public (not `QueryHyp`), received before `cut`, and usable by `cut`
-    /// (`World/Evidence.lean` + `reviews/sierra-world-b3ff4b5.md` public-stratum guard).
+    pub fn force(&self) -> AssertionForce {
+        self.view.force
+    }
+
     pub fn is_usable_at(&self, cut: Cut) -> bool {
-        self.stratum != ProvenanceStratum::QueryHyp
+        self.view.stratum != ProvenanceStratum::QueryHyp
             && self.record_seq < cut.next
-            && self.available_at <= cut.next
+            && self.view.usable_from_cut <= cut.next
     }
 }
 
-/// **Sealed** permitted assertion exposed to restricted consumers (`PosingRule`,
-/// `RestrictedAssessor`, `rust/latent`, `model/`): carries full typed schema content,
-/// occurrence/revision identity, permitted clock bounds, and provenance — with ZERO raw tape
-/// `Seq`/`Cut` and **ONE** `pub(crate)` constructor strictly inside `dataset::fold::Fold`!
-///
-/// External crates CANNOT hand-fabricate a `PermittedAssertion` or smuggle a book quote as a
-/// `TradePrint` (compile-time LCF enforcement!).
+/// **LCF-sealed** permitted assertion exposed to restricted consumers (`PosingRule`,
+/// `RestrictedAssessor`, `rust/latent`, `model/`): ONE `pub(crate)` constructor strictly inside
+/// `dataset::fold::Fold`, ZERO raw tape `Seq`/`Cut`, ZERO forged force!
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermittedAssertion {
-    /// Dense index within the permitted assertion stream (`0, 1, 2, ...` — leaks zero barred count!).
     pub(crate) projected_index: u64,
-    /// Dense permitted transition step at which this assertion first became usable & permitted.
     pub(crate) exposed_at_permitted_step: u64,
-    /// True iff this permitted assertion became newly visible on the latest permitted transition.
     pub(crate) newly_visible_at_cut: bool,
+    pub(crate) force: AssertionForce,
     pub(crate) row_id: String,
-    pub(crate) content: AssertionContent,
-    pub(crate) occurrence_id: Option<OccurrenceId>,
-    pub(crate) revision_key: Option<String>,
-    pub(crate) permitted_source_instant: Option<Instant>,
-    pub(crate) authority: String,
-    pub(crate) target_mechanism_writer: String,
+    pub(crate) row_version: String,
     pub(crate) stratum: ProvenanceStratum,
     pub(crate) lineage: Vec<String>,
-    pub(crate) subject: SubjectId,
+    pub(crate) valid_time: Option<ClockInstant>,
+    pub(crate) entity: EntityKey,
+    pub(crate) payload: AssertionPayload,
+    pub(crate) occurrence_id: Option<OpaqueScopedKey>,
+    pub(crate) revises: Option<OpaqueScopedKey>,
     pub(crate) releases_condition: Option<String>,
 }
 
@@ -428,17 +536,17 @@ impl PermittedAssertion {
             projected_index,
             exposed_at_permitted_step,
             newly_visible_at_cut: true,
-            row_id: a.row_id.clone(),
-            content: a.content.clone(),
+            force: a.view.force,
+            row_id: a.view.row_id.clone(),
+            row_version: a.view.row_version.clone(),
+            stratum: a.view.stratum,
+            lineage: a.view.lineage.clone(),
+            valid_time: a.view.valid_time.clone(),
+            entity: a.entity.clone(),
+            payload: a.payload.clone(),
             occurrence_id: a.occurrence_id.clone(),
-            revision_key: a.revision_key.clone(),
-            permitted_source_instant: a.permitted_source_instant.clone(),
-            authority: a.authority.clone(),
-            target_mechanism_writer: a.target_mechanism_writer.clone(),
-            stratum: a.stratum,
-            lineage: a.lineage.clone(),
-            subject: a.subject.clone(),
-            releases_condition: a.releases_condition.clone(),
+            revises: a.revises.clone(),
+            releases_condition: a.view.releases_condition.clone(),
         }
     }
 
@@ -454,32 +562,16 @@ impl PermittedAssertion {
         self.newly_visible_at_cut
     }
 
+    pub fn force(&self) -> AssertionForce {
+        self.force
+    }
+
     pub fn row_id(&self) -> &str {
         &self.row_id
     }
 
-    pub fn content(&self) -> &AssertionContent {
-        &self.content
-    }
-
-    pub fn occurrence_id(&self) -> Option<&OccurrenceId> {
-        self.occurrence_id.as_ref()
-    }
-
-    pub fn revision_key(&self) -> Option<&str> {
-        self.revision_key.as_deref()
-    }
-
-    pub fn permitted_source_instant(&self) -> Option<&Instant> {
-        self.permitted_source_instant.as_ref()
-    }
-
-    pub fn authority(&self) -> &str {
-        &self.authority
-    }
-
-    pub fn target_mechanism_writer(&self) -> &str {
-        &self.target_mechanism_writer
+    pub fn row_version(&self) -> &str {
+        &self.row_version
     }
 
     pub fn stratum(&self) -> ProvenanceStratum {
@@ -490,29 +582,32 @@ impl PermittedAssertion {
         &self.lineage
     }
 
-    pub fn subject(&self) -> &SubjectId {
-        &self.subject
+    pub fn valid_time(&self) -> Option<&ClockInstant> {
+        self.valid_time.as_ref()
+    }
+
+    pub fn entity(&self) -> &EntityKey {
+        &self.entity
+    }
+
+    pub fn payload(&self) -> &AssertionPayload {
+        &self.payload
+    }
+
+    pub fn occurrence_id(&self) -> Option<&OpaqueScopedKey> {
+        self.occurrence_id.as_ref()
+    }
+
+    pub fn revises(&self) -> Option<&OpaqueScopedKey> {
+        self.revises.as_ref()
     }
 
     pub fn releases_condition(&self) -> Option<&str> {
         self.releases_condition.as_deref()
     }
-
-    pub fn force(&self) -> AssertionForce {
-        if self.authority == self.target_mechanism_writer {
-            AssertionForce::Constitutive
-        } else {
-            AssertionForce::Reportive
-        }
-    }
 }
 
-/// Sealed, structurally filtered view passed into restricted consumers (`PosingRule`,
-/// `RestrictedAssessor`, `rust/latent`, `model/`) by [`crate::fold::Fold`].
-///
-/// Contains ZERO raw tape `Cut`, ZERO raw `Seq`, and ZERO barred record counts; `permitted_step`
-/// advances ONLY on permitted assertion or coverage transitions and `projection_digest` commits
-/// to EVERY visible semantic field including typed content and coverage projections.
+/// Sealed, structurally filtered view passed into restricted consumers by [`crate::fold::Fold`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermittedAssertionView<'a> {
     term: &'a InformationTerm,
@@ -543,14 +638,10 @@ impl<'a> PermittedAssertionView<'a> {
         self.term
     }
 
-    /// Dense monotonic counter of permitted transitions (`0, 1, 2, ...`) — invariant to inserting
-    /// any number of barred records!
     pub fn permitted_step(&self) -> u64 {
         self.permitted_step
     }
 
-    /// Digest derived strictly from `(term, permitted entries, permitted coverage transitions)`
-    /// covering EVERY visible semantic field!
     pub fn projection_digest(&self) -> Digest {
         self.projection_digest
     }
@@ -559,16 +650,12 @@ impl<'a> PermittedAssertionView<'a> {
         self.entries
     }
 
-    /// Contiguous tail slice of permitted assertions that became newly visible on this permitted
-    /// transition (O(Δ) access without scanning the entire history!).
     pub fn newly_visible(&self) -> &[PermittedAssertion] {
         &self.entries[self.newly_visible_start..]
     }
 }
 
-/// Custody-free per-stream coverage summary carrying full licensed `(ProjectionSpec, TimeWindow,
-/// PermittedCheckpointSummary)` evidence (NOT a stripped Boolean!) with dense permitted-only
-/// `projected_stream_id` and ZERO raw `StreamId`/`RunId`/`Seq`.
+/// Custody-free per-stream coverage summary carrying full licensed evidence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermittedStreamCoverage {
     pub projected_stream_id: u64,
@@ -581,14 +668,11 @@ pub struct PermittedStreamCoverage {
     pub licensed_checkpoints: Vec<PermittedCheckpointSummary>,
 }
 
-/// Custody-free coverage summary passed into [`RestrictedAssessor::assess_posing`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PermittedCoverageSummary {
     pub streams: Vec<PermittedStreamCoverage>,
 }
 
-/// Custody-free desk-action handle carried inside [`PosingProposal`] (`sierra-centre-08cdd4e.md` §2:
-/// carries ZERO raw `act_seq: Seq`; [`crate::fold::Fold`] binds physical `act_seq` at custody!).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermittedDeskAction {
     pub action_key: String,
@@ -597,10 +681,6 @@ pub struct PermittedDeskAction {
     pub action_permitted_step: u64,
 }
 
-/// Cut-free posing proposal emitted by a restricted [`PosingRule`].
-///
-/// [`crate::fold::Fold`] attaches custody `input_cut` and physical `act_seq` strictly at the
-/// verification boundary outside the restricted rule!
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PosingProposal {
     pub id: PosingId,
@@ -611,8 +691,6 @@ pub struct PosingProposal {
     pub desk_action: Option<PermittedDeskAction>,
 }
 
-/// Finality result inside a custody-free [`EvaluatedPermittedQuery`] referencing dense
-/// `projected_index` entries instead of raw `Seq` ordinals.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermittedFinality {
     Preliminary {
@@ -625,17 +703,15 @@ pub enum PermittedFinality {
     },
 }
 
-/// Custody-free answer support emitted by [`RestrictedAssessor::assess_posing`]; [`crate::fold::Fold`]
-/// resolves every `projected_index` to its authenticated `Seq` at the verification boundary.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum PermittedSupport {
     Established {
         value: AnswerValue,
         finality: PermittedFinality,
     },
     Enclosure {
-        lower: Option<ExactRat>,
-        upper: Option<ExactRat>,
+        lower: Option<Q>,
+        upper: Option<Q>,
         compatible_values: Option<Vec<AnswerValue>>,
         open_premises: Vec<OpenPremise>,
     },
@@ -645,14 +721,47 @@ pub enum PermittedSupport {
     },
 }
 
-/// Custody-free censoring status emitted by [`RestrictedAssessor::assess_posing`]; [`crate::fold::Fold`]
-/// binds custody `endpoint_cut` strictly at the verification boundary.
+impl fmt::Debug for PermittedSupport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PermittedSupport::Established { value, finality } => f
+                .debug_struct("Established")
+                .field("value", value)
+                .field("finality", finality)
+                .finish(),
+            PermittedSupport::Enclosure {
+                lower,
+                upper,
+                compatible_values,
+                open_premises,
+            } => f
+                .debug_struct("Enclosure")
+                .field("lower", &lower.as_ref().map(q_to_ratio_string))
+                .field("upper", &upper.as_ref().map(q_to_ratio_string))
+                .field("compatible_values", compatible_values)
+                .field("open_premises", open_premises)
+                .finish(),
+            PermittedSupport::Conflict {
+                conflicting_projected_indices,
+                readback_job,
+            } => f
+                .debug_struct("Conflict")
+                .field(
+                    "conflicting_projected_indices",
+                    conflicting_projected_indices,
+                )
+                .field("readback_job", readback_job)
+                .finish(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermittedCensoring {
     Uncensored,
     RightCensored {
         prior_absence_evidence: Option<Vec<CoverageClaimId>>,
-        still_due_horizon: Option<Instant>,
+        still_due_horizon: Option<ClockInstant>,
     },
     IntervalCensored {
         lower_projected_index: u64,
@@ -661,8 +770,6 @@ pub enum PermittedCensoring {
     },
 }
 
-/// Custody-free output of evaluating a posing against [`PermittedAssertionView`] and
-/// [`PermittedCoverageSummary`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvaluatedPermittedQuery {
     pub support: PermittedSupport,
@@ -672,16 +779,10 @@ pub struct EvaluatedPermittedQuery {
     pub authority_lineage: Vec<String>,
 }
 
-/// Custody-side raw record evaluator (`Establishes` row decoder).
-///
-/// Structurally separated from [`RestrictedAssessor`] so raw tape records can NEVER share mutable
-/// state with restricted assessment (`reviews/sierra-centre-08cdd4e.md` §2).
+/// Custody-side raw record evaluator (`exact::evidence` / `exact::view` boundary).
 pub trait RawRecordEvaluator {
-    /// Cryptographic digest identifying the exact set of sourced rows and evaluator version.
     fn version_digest(&self) -> Digest;
 
-    /// Map one raw tape record (plus its live `Run` and optional `Opened` stream metadata) into
-    /// zero or more typed licensed assertions, without mutating earlier cuts.
     fn evaluate_record(
         &self,
         record: &Record,
@@ -691,10 +792,7 @@ pub trait RawRecordEvaluator {
     ) -> Result<Vec<EstablishedAssertion>, DatasetError>;
 }
 
-/// Factored restricted assessment capability (`sierra-centre-08cdd4e.md` §2).
-///
-/// Sees ONLY the sealed [`PermittedAssertionView`] and [`PermittedCoverageSummary`] — NEVER raw
-/// tape records, raw `Cut`, raw `Seq`, or barred metadata!
+/// Factored restricted assessment capability (sees ONLY sealed `PermittedAssertionView` & `PermittedCoverageSummary`).
 pub trait RestrictedAssessor {
     fn assessor_digest(&self) -> Digest;
 
@@ -707,14 +805,12 @@ pub trait RestrictedAssessor {
     ) -> Result<EvaluatedPermittedQuery, DatasetError>;
 }
 
-/// A prefix-only posing rule: invoked by [`crate::fold::Fold`] ONLY when a permitted transition
-/// advances `permitted_view`, receiving ZERO raw tape `Cut` or `Seq`!
+/// Prefix-only posing rule (receives ZERO raw tape `Cut` or `Seq`).
 pub trait PosingRule {
     fn rule_id(&self) -> &str;
     fn rule_version(&self) -> &str;
     fn rule_digest(&self) -> Digest;
 
-    /// Propose cut-free [`PosingProposal`]s strictly from `permitted_view`.
     fn propose_posings(
         &self,
         permitted_view: &PermittedAssertionView<'_>,

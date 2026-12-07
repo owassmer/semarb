@@ -199,8 +199,10 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 name = "dataset"
 version = "0.0.0"
 dependencies = [
+ "exact",
  "sha2 0.10.9",
  "tape",
+ "zstd",
 ]
 
 [[package]]
@@ -378,6 +380,7 @@ version = "0.0.0"
 dependencies = [
  "codec",
  "dataset",
+ "exact",
  "reading",
  "sha2 0.10.9",
  "tape",
@@ -538,6 +541,7 @@ version = "0.0.0"
 dependencies = [
  "codec",
  "dataset",
+ "exact",
  "sha2 0.10.9",
  "tape",
 ]

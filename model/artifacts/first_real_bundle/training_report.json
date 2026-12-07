@@ -1,72 +1,69 @@
 {
-  "architecture_version": "semarb-zstar-v4",
-  "tensor_count": 99,
+  "architecture_version": "semarb-zstar-v5",
+  "tensor_count": 109,
   "device": "Device(gpu, 0)",
-  "elapsed_sec": 0.72,
-  "export_path": "rust/dataset/tests/contracts.rs::canonical_jsonl_exporter_full_multi_venue_roundtrip",
-  "bundle_digest": "cd7521c3d3d98bc942b05ad7067d16d4a22678979f5d415d99148e0113c4a640",
-  "weights_sha256": "f5a3c5d55b5044049aeca286f0dbec2e9245d7c062ee4b16b74e2c8f0fce8071",
-  "permitted_training_digest": "af6b06bd70ba842cf777dea95ebc0c65f2c40de36aab8ae652a4c8c095277d4d",
-  "selection_cut_next": 6,
+  "streaming": true,
+  "elapsed_sec": 5.12,
+  "export_path": "synthetic://semarb_zstar_v5_multi_mechanism_zstd_parity_fixture",
+  "bundle_digest": "a4f12de4fe47d24f45a1411f0d94ff90ab8879aa7484e5f256a223eb3ee966cc",
+  "weights_sha256": "ce9c93af16b3ac47eb34f3c865770aacd5d83eb6635ad9919aa995716dec43ba",
+  "permitted_training_digest": "edda17f2a0e0de30594b43f680c80c7c996e44d086a1b660df21355c965936a4",
+  "selection_cut_next": 33,
   "validation_cut_next": null,
   "window_end_cut_next": null,
   "window_size": 64,
-  "n_prior_train": 3,
+  "n_prior_train": 24,
   "n_prior_val": 0,
-  "selected_epoch": 7,
+  "selected_epoch": 10,
   "learned_task_log_vars": [
-    0.0401,
-    0.0421,
-    0.0402,
-    0.0421,
-    0.0318,
-    0.0299,
-    0.0415,
-    0.0353,
-    0.0228
+    0.0652,
+    0.0653,
+    0.0547,
+    0.0653,
+    0.0381,
+    0.06,
+    0.0624,
+    0.0437,
+    0.0349
   ],
-  "escrow_e_value": "76343/62500",
+  "escrow_e_value": "1459219/500000",
   "has_verified_kl_certificate": true,
-  "n_oos_issued": 3,
-  "n_oos_resolved": 2,
+  "n_oos_issued": 9,
+  "n_oos_resolved": 8,
   "n_oos_censored": 1,
   "n_oos_nonbinary_graded": 0,
-  "n_oos_multiclass_dist": 2,
-  "n_resolved_clusters": 2,
-  "oos_model_brier": 0.164781,
+  "n_oos_multiclass_dist": 6,
+  "n_resolved_clusters": 8,
+  "oos_model_brier": 0.111411,
   "oos_model_brier_censoring_bracket": [
-    0.109854,
-    0.443187
+    0.099032,
+    0.210143
   ],
-  "oos_baseline_brier": 0.04,
+  "oos_baseline_brier": 0.090833,
   "oos_baseline_brier_censoring_bracket": [
-    0.013333,
-    0.68
+    0.060556,
+    0.393889
   ],
-  "oos_minute_one_brier": 0.332132,
+  "oos_minute_one_brier": 0.181579,
   "oos_minute_one_censoring_bracket": [
-    0.221421,
-    0.554754
+    0.161403,
+    0.272514
   ],
-  "oos_cluster_model_brier": 0.164781,
-  "oos_cluster_baseline_brier": 0.04,
-  "oos_cluster_brier_diff_t_stat": null,
-  "oos_mean_resolved_loglik": -0.43775,
+  "oos_cluster_model_brier": 0.111411,
+  "oos_cluster_baseline_brier": 0.090833,
+  "oos_cluster_brier_diff_t_stat": 1.302,
+  "oos_mean_resolved_loglik": -0.497174,
   "oos_observation_age_ns": {
-    "count_with_age": 0,
-    "count_without_prior_obs": 3,
-    "min": null,
-    "median": null,
-    "p90": null,
-    "max": null
+    "count_with_age": 7,
+    "count_without_prior_obs": 2,
+    "min": 1000000000,
+    "median": 1000000000,
+    "p90": 1000000000,
+    "max": 1000000000
   },
   "taped_fills": {
-    "fill_count": 1,
-    "total_fees_by_currency": {
-      "USD": "7/625"
-    },
-    "realized_balance_delta_by_currency": {
-      "USD": "118/625"
-    }
+    "fill_count": 0,
+    "total_fees_by_currency": {},
+    "realized_balance_delta_by_currency": {}
   }
 }

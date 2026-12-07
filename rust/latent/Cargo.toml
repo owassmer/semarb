@@ -13,6 +13,7 @@ publish.workspace = true
 [dependencies]
 codec = { path = "../codec" }
 dataset = { path = "../dataset" }
+exact = { path = "../exact" }
 reading = { path = "../reading" }
 sha2 = "0.10"
 tape = { path = "../tape" }

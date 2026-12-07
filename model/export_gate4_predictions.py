@@ -25,6 +25,7 @@ from model.architecture import ArchSpec, ZStarModel
 from model.permitted_dataset import (
     PermittedTrajectory,
     SemanticEncoderLike,
+    entity_key_str,
     load_permitted_dataset,
 )
 from model.semantic_blocks import BgeSemanticBlockEncoder
@@ -66,7 +67,7 @@ def build_forecast_record(
         "observation_age_ns": (
             int(traj.observation_age_ns) if traj.observation_age_ns is not None else None
         ),
-        "market_id": f"{traj.subject_namespace}:{traj.subject_key}",
+        "entity_key": entity_key_str(traj.entity_key),
         "event_id": traj.event_cluster,
         "p_market": (
             round(float(traj.last_quoted_mid), 6) if traj.last_quoted_mid is not None else None
