@@ -70,6 +70,31 @@ pub struct Reading {
     pub host_monotonic_rtt_ns: u64,
 }
 
+impl Reading {
+    /// Conservative RFC 5905 clock-bridge offset interval `(min_offset_ns, max_offset_ns)`
+    /// representing `server_utc - host_wall_utc`:
+    /// `offset_ns +/- (ceil(max(0, round_trip_delay_ns)/2) + ceil(max(0, root_delay_ns)/2) + max(0, root_dispersion_ns))`.
+    pub fn clock_bridge_bounds(&self) -> (i128, i128) {
+        let rtt = self.round_trip_delay_ns.max(0);
+        let half_rtt = (rtt + 1) / 2;
+        let root_delay = i128::from(self.root_delay_ns.max(0));
+        let half_root_delay = (root_delay + 1) / 2;
+        let root_disp = i128::from(self.root_dispersion_ns.max(0));
+        let half_width = half_rtt
+            .checked_add(half_root_delay)
+            .and_then(|v| v.checked_add(root_disp))
+            .expect("ntp clock bridge half-width fits i128");
+        (
+            self.offset_ns
+                .checked_sub(half_width)
+                .expect("ntp min_offset_ns fits i128"),
+            self.offset_ns
+                .checked_add(half_width)
+                .expect("ntp max_offset_ns fits i128"),
+        )
+    }
+}
+
 #[derive(Debug)]
 pub enum Error {
     Tape(Shut),

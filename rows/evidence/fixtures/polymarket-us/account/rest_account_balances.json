@@ -1,0 +1,35 @@
+{
+  "fixture_id": "polymarket-us/account/rest_account_balances",
+  "origin": "polymarket-us",
+  "channel": "polymarket-us/v1/rest",
+  "encoding": "json",
+  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
+  "source_ref": "GET https://api.polymarket.us/v1/account/balances (live read-only capture)",
+  "coordinate_basis": "Live PMUS account balances attestation",
+  "payload": {
+    "balances": [
+      {
+        "currentBalance": 155.4499,
+        "currency": "USD",
+        "lastUpdated": null,
+        "buyingPower": 155.4499,
+        "assetNotional": 0,
+        "assetAvailable": 0,
+        "pendingCredit": 0,
+        "openOrders": 0,
+        "unsettledFunds": 0,
+        "pendingWithdrawals": [],
+        "marginRequirement": 0,
+        "balanceReservation": 0,
+        "depositReservation": 0,
+        "bonusReservation": 0,
+        "displayedBonus": 0,
+        "displayedAvailableSoon": 0,
+        "displayedCash": 155.4499,
+        "availableToWithdraw": 155.44,
+        "bonusHold": 0,
+        "bonusPositions": null
+      }
+    ]
+  }
+}

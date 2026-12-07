@@ -1,0 +1,46 @@
+{
+  "fixture_id": "kalshi/account/rest_portfolio_settlements",
+  "origin": "kalshi",
+  "channel": "kalshi/trade-api/v2",
+  "encoding": "json",
+  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
+  "source_ref": "GET https://api.elections.kalshi.com/trade-api/v2/portfolio/settlements?limit=2 (live read-only capture)",
+  "coordinate_basis": "Live Kalshi paginated settlements read-back",
+  "payload": {
+    "cursor": "CgsIy5XH2AYQqIelThIaS1hCVENELTI2REVDMDMxNS1UNTE0OTkuOTk",
+    "settlements": [
+      {
+        "event_ticker": "KXETH15M-26DEC031515",
+        "exchange_index": 2,
+        "fee_cost": "0.192200",
+        "market_result": "yes",
+        "no_count_fp": "11.00",
+        "no_total_cost_dollars": "5.280000",
+        "revenue": 0,
+        "revenue_dollars": "0.0000",
+        "settled_time": "2026-12-03T20:15:04.157402Z",
+        "ticker": "KXETH15M-26DEC031515-15",
+        "value": 100,
+        "value_dollars": "1.0000",
+        "yes_count_fp": "10.37",
+        "yes_total_cost_dollars": "5.392400"
+      },
+      {
+        "event_ticker": "KXBTCD-26DEC0315",
+        "exchange_index": 2,
+        "fee_cost": "0.000000",
+        "market_result": "no",
+        "no_count_fp": "0.00",
+        "no_total_cost_dollars": "0.000000",
+        "revenue": 0,
+        "revenue_dollars": "0.0000",
+        "settled_time": "2026-12-03T20:02:19.164185Z",
+        "ticker": "KXBTCD-26DEC0315-T51499.99",
+        "value": 0,
+        "value_dollars": "0.0000",
+        "yes_count_fp": "7.00",
+        "yes_total_cost_dollars": "2.800000"
+      }
+    ]
+  }
+}

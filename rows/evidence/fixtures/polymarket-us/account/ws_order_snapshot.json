@@ -1,0 +1,33 @@
+{
+  "fixture_id": "polymarket-us/account/ws_order_snapshot",
+  "origin": "polymarket-us",
+  "channel": "polymarket-us/v1/ws/private",
+  "encoding": "json",
+  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
+  "source_ref": "docs.polymarket.us/api-reference/websocket/private.md (archived primary example)",
+  "coordinate_basis": "PMUS private WS orderSubscriptionSnapshot with eof marker",
+  "payload": {
+    "requestId": "order-sub-1",
+    "subscriptionType": "SUBSCRIPTION_TYPE_ORDER",
+    "orderSubscriptionSnapshot": {
+      "orders": [
+        {
+          "id": "order-123",
+          "marketSlug": "market-slug-1",
+          "side": "ORDER_SIDE_BUY",
+          "type": "ORDER_TYPE_LIMIT",
+          "price": {
+            "value": "0.555",
+            "currency": "USD"
+          },
+          "quantity": 0.5,
+          "leavesQuantity": 0.5,
+          "state": "ORDER_STATE_PENDING_NEW",
+          "intent": "ORDER_INTENT_BUY_LONG",
+          "tif": "TIME_IN_FORCE_GOOD_TILL_CANCEL"
+        }
+      ],
+      "eof": true
+    }
+  }
+}

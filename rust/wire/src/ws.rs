@@ -59,7 +59,43 @@ pub const KIND_PARTIAL_OR_MALFORMED: u8 = 9;
 
 const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_UPGRADE_HEAD_BYTES: usize = 32 * 1024;
-const MAX_UPGRADE_HEADERS: usize = 64;
+
+/// Move-consumed authorization witness for outbound WebSocket frames.
+pub trait AuthorizedMessage {
+    type Rejection: Into<String>;
+
+    /// Consume the authorization token at `gate_at` and yield the outbound [`Message`] to transmit.
+    fn materialize_at(self, gate_at: Stamp) -> Result<Message, Self::Rejection>;
+}
+
+/// Checked WebSocket send fault separating pre-wire refusals from post-write-entry socket errors.
+#[derive(Debug)]
+pub enum SendError {
+    BeforeWire(Error),
+    AfterWrite {
+        stream_id: Option<StreamId>,
+        sent_seq: Option<Seq>,
+        cause: Error,
+    },
+}
+
+impl fmt::Display for SendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SendError::BeforeWire(err) => write!(f, "ws send refused before wire: {err}"),
+            SendError::AfterWrite {
+                stream_id,
+                sent_seq,
+                cause,
+            } => write!(
+                f,
+                "ws send fault after write entry (stream={stream_id:?}, sent_seq={sent_seq:?}): {cause}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SendError {}
 
 /// A completed WebSocket unit delivered in completion order after being recorded on the tape.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,12 +182,13 @@ pub struct Connection {
     last_sent_seq: Option<Seq>,
     last_received_seq: Option<Seq>,
     last_ended_seq: Option<Seq>,
+    negotiated_protocol: Option<String>,
 }
 
 impl Connection {
     /// Open a TLS WebSocket connection and complete the RFC 6455 upgrade handshake (offering no
-    /// extensions). Records addresses, peer verification, redacted upgrade request, and upgrade
-    /// response onto `receipt`.
+    /// extensions or subprotocols). Records addresses, peer verification, redacted upgrade request,
+    /// and upgrade response onto `receipt`.
     #[allow(clippy::too_many_arguments)]
     pub fn connect(
         receipt: &Receipt,
@@ -163,6 +200,44 @@ impl Connection {
         host_header: &str,
         target: &str,
         extra_headers: &[Header],
+        trust: &TrustStore,
+        connect_timeout: Duration,
+        max_message_bytes: usize,
+        clock: Clock,
+    ) -> Result<Self, Error> {
+        Self::connect_with_subprotocols(
+            receipt,
+            origin,
+            channel,
+            endpoint_label,
+            connect_addr,
+            server_name,
+            host_header,
+            target,
+            extra_headers,
+            &[],
+            trust,
+            connect_timeout,
+            max_message_bytes,
+            clock,
+        )
+    }
+
+    /// Open a TLS WebSocket connection offering optional RFC 6455 `Sec-WebSocket-Protocol` tokens
+    /// (e.g. `["kalshi.predictions.sbe.v1"]`) and validating that any echoed subprotocol matches
+    /// an offered token.
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_with_subprotocols(
+        receipt: &Receipt,
+        origin: &str,
+        channel: &str,
+        endpoint_label: &str,
+        connect_addr: &str,
+        server_name: &str,
+        host_header: &str,
+        target: &str,
+        extra_headers: &[Header],
+        subprotocols: &[&str],
         trust: &TrustStore,
         connect_timeout: Duration,
         max_message_bytes: usize,
@@ -220,7 +295,7 @@ impl Connection {
         let expected_accept = compute_accept_key(&ws_key);
 
         let (wire_req, tape_req) =
-            build_upgrade_request(host_header, target, &ws_key, extra_headers);
+            build_upgrade_request(host_header, target, &ws_key, extra_headers, subprotocols);
         let stream_id = stream.name();
         let mut ws = Self {
             tls: conn.stream,
@@ -237,6 +312,7 @@ impl Connection {
             last_sent_seq: None,
             last_received_seq: None,
             last_ended_seq: None,
+            negotiated_protocol: None,
         };
 
         if let Err(err) = ws.tls.write_all(&wire_req).and_then(|()| ws.tls.flush()) {
@@ -261,10 +337,15 @@ impl Connection {
             (ws.clock)(),
         )?;
 
-        if let Err(reason) = validate_upgrade_response(&resp_raw, &expected_accept) {
-            ws.record_partial(&reason, resp_raw)?;
-            ws.finish_stream(Why::Failed(reason.clone()))?;
-            return Err(Error::Upgrade(reason));
+        match validate_upgrade_response(&resp_raw, &expected_accept, subprotocols) {
+            Ok(negotiated) => {
+                ws.negotiated_protocol = negotiated;
+            }
+            Err(reason) => {
+                ws.record_partial(&reason, resp_raw)?;
+                ws.finish_stream(Why::Failed(reason.clone()))?;
+                return Err(Error::Upgrade(reason));
+            }
         }
 
         Ok(ws)
@@ -294,6 +375,11 @@ impl Connection {
         self.last_ended_seq
     }
 
+    /// The `Sec-WebSocket-Protocol` token negotiated during the upgrade handshake, if any.
+    pub fn negotiated_protocol(&self) -> Option<&str> {
+        self.negotiated_protocol.as_deref()
+    }
+
     /// Wait until either decrypted/buffered bytes are already ready, the socket is readable or
     /// errored, the supervisor wakes us, or `timeout` elapses.
     pub fn wait(&self, poll: &WakeablePoll, timeout: Option<Duration>) -> io::Result<Ready> {
@@ -305,6 +391,77 @@ impl Connection {
             });
         }
         poll.wait(&self.tls.sock, timeout)
+    }
+
+    /// Send one WebSocket frame consuming a single-use [`AuthorizedMessage`] witness immediately
+    /// before socket `write_all`, recording the unmasked frame on write entry and separating
+    /// pre-wire refusals (`SendError::BeforeWire`) from post-write faults (`SendError::AfterWrite`).
+    pub fn send_authorized<A>(&mut self, auth: A) -> Result<(Seq, Stamp), SendError>
+    where
+        A: AuthorizedMessage,
+    {
+        let Some(stream_id) = self.stream_id() else {
+            return Err(SendError::BeforeWire(Error::Closed));
+        };
+        let gate_at = (self.clock)();
+        let message = match auth.materialize_at(gate_at) {
+            Ok(msg) => msg,
+            Err(rejection) => {
+                return Err(SendError::BeforeWire(Error::Protocol(rejection.into())));
+            }
+        };
+        let (opcode, kind, payload): (u8, u8, Vec<u8>) = match message {
+            Message::Text(text) => (0x1, KIND_TEXT, text.into_bytes()),
+            Message::Binary(bytes) => (0x2, KIND_BINARY, bytes),
+            Message::Ping(bytes) => {
+                if bytes.len() > 125 {
+                    return Err(SendError::BeforeWire(Error::Protocol(
+                        "ping payload exceeds 125 bytes".to_owned(),
+                    )));
+                }
+                (0x9, KIND_PING, bytes)
+            }
+            Message::Pong(bytes) => {
+                if bytes.len() > 125 {
+                    return Err(SendError::BeforeWire(Error::Protocol(
+                        "pong payload exceeds 125 bytes".to_owned(),
+                    )));
+                }
+                (0xA, KIND_PONG, bytes)
+            }
+            Message::Close(bytes) => {
+                if bytes.len() > 125 || bytes.len() == 1 {
+                    return Err(SendError::BeforeWire(Error::Protocol(
+                        "invalid close payload length".to_owned(),
+                    )));
+                }
+                (0x8, KIND_CLOSE, bytes)
+            }
+        };
+
+        let mut mask = [0u8; 4];
+        if let Err(err) = getrandom::fill(&mut mask) {
+            return Err(SendError::BeforeWire(Error::Protocol(format!(
+                "getrandom mask: {err}"
+            ))));
+        }
+        let encoded = encode_client_frame(opcode, &payload, mask);
+        let at = (self.clock)();
+        if let Err(shut) = self.record_sent(kind, payload, at) {
+            return Err(SendError::BeforeWire(Error::Tape(shut)));
+        }
+        let sent_seq = self.last_sent_seq;
+        if let Err(err) = self.tls.write_all(&encoded).and_then(|()| self.tls.flush()) {
+            let msg = format!("ws write: {err}");
+            let _ = self.finish_stream(Why::Failed(msg));
+            return Err(SendError::AfterWrite {
+                stream_id: Some(stream_id),
+                sent_seq,
+                cause: Error::Io(err),
+            });
+        }
+        let seq = sent_seq.expect("stream was verified open");
+        Ok((seq, at))
     }
 
     /// Send one WebSocket frame (client-masked per RFC 6455 §5.3), recording the unmasked frame
@@ -916,6 +1073,7 @@ fn build_upgrade_request(
     target: &str,
     ws_key: &str,
     extra_headers: &[Header],
+    subprotocols: &[&str],
 ) -> (Vec<u8>, Vec<u8>) {
     let mut wire = Vec::new();
     let mut tape = Vec::new();
@@ -929,6 +1087,12 @@ fn build_upgrade_request(
     );
     wire.extend_from_slice(base.as_bytes());
     tape.extend_from_slice(base.as_bytes());
+    if !subprotocols.is_empty() {
+        let joined = subprotocols.join(", ");
+        let proto_line = format!("Sec-WebSocket-Protocol: {joined}\r\n");
+        wire.extend_from_slice(proto_line.as_bytes());
+        tape.extend_from_slice(proto_line.as_bytes());
+    }
     for h in extra_headers {
         let wline = format!("{}: {}\r\n", h.name, h.wire_value());
         let tline = format!("{}: {}\r\n", h.name, h.tape_value());
@@ -940,50 +1104,91 @@ fn build_upgrade_request(
     (wire, tape)
 }
 
-fn validate_upgrade_response(raw: &[u8], expected_accept: &str) -> Result<(), String> {
-    let mut headers_buf = [httparse::EMPTY_HEADER; MAX_UPGRADE_HEADERS];
-    let mut resp = httparse::Response::new(&mut headers_buf);
-    match resp.parse(raw) {
-        Ok(httparse::Status::Complete(_)) => {}
-        Ok(httparse::Status::Partial) => return Err("incomplete ws upgrade response".to_owned()),
-        Err(err) => return Err(format!("malformed ws upgrade response: {err}")),
-    }
-    if resp.code != Some(101) {
-        return Err(format!("expected HTTP 101, got {:?}", resp.code));
-    }
-    let mut upgrade_ok = false;
-    let mut conn_ok = false;
-    let mut accept_ok = false;
-    for h in resp.headers {
-        let val = std::str::from_utf8(h.value)
-            .map_err(|_| format!("non-utf8 upgrade header {:?}", h.name))?
-            .trim();
-        if h.name.eq_ignore_ascii_case("upgrade") && val.eq_ignore_ascii_case("websocket") {
-            upgrade_ok = true;
-        } else if h.name.eq_ignore_ascii_case("connection") {
-            for tok in val.split(',') {
-                if tok.trim().eq_ignore_ascii_case("upgrade") {
-                    conn_ok = true;
+fn validate_upgrade_response(
+    raw: &[u8],
+    expected_accept: &str,
+    offered_subprotocols: &[&str],
+) -> Result<Option<String>, String> {
+    let max_cap = (raw.len() / 2).max(64);
+    let mut cap = 64usize;
+    loop {
+        let mut headers_buf = vec![httparse::EMPTY_HEADER; cap];
+        let mut resp = httparse::Response::new(&mut headers_buf);
+        match resp.parse(raw) {
+            Ok(httparse::Status::Complete(_)) => {
+                if resp.code != Some(101) {
+                    return Err(format!("expected HTTP 101, got {:?}", resp.code));
                 }
+                let mut upgrade_ok = false;
+                let mut conn_ok = false;
+                let mut accept_ok = false;
+                let mut negotiated_protocol: Option<String> = None;
+                for h in resp.headers {
+                    let val = std::str::from_utf8(h.value)
+                        .map_err(|_| format!("non-utf8 upgrade header {:?}", h.name))?
+                        .trim();
+                    if h.name.eq_ignore_ascii_case("upgrade")
+                        && val.eq_ignore_ascii_case("websocket")
+                    {
+                        upgrade_ok = true;
+                    } else if h.name.eq_ignore_ascii_case("connection") {
+                        for tok in val.split(',') {
+                            if tok.trim().eq_ignore_ascii_case("upgrade") {
+                                conn_ok = true;
+                            }
+                        }
+                    } else if h.name.eq_ignore_ascii_case("sec-websocket-accept")
+                        && val == expected_accept
+                    {
+                        accept_ok = true;
+                    } else if h.name.eq_ignore_ascii_case("sec-websocket-extensions")
+                        && !val.is_empty()
+                    {
+                        return Err(format!(
+                            "server negotiated unoffered websocket extension: {val:?}"
+                        ));
+                    } else if h.name.eq_ignore_ascii_case("sec-websocket-protocol") {
+                        if negotiated_protocol.is_some() {
+                            return Err(
+                                "duplicate Sec-WebSocket-Protocol response header".to_owned()
+                            );
+                        }
+                        if offered_subprotocols.is_empty() {
+                            return Err(format!(
+                                "server negotiated unoffered websocket subprotocol: {val:?}"
+                            ));
+                        }
+                        if !offered_subprotocols.contains(&val) {
+                            return Err(format!(
+                                "server negotiated unknown websocket subprotocol {val:?} (offered {offered_subprotocols:?})"
+                            ));
+                        }
+                        negotiated_protocol = Some(val.to_owned());
+                    }
+                }
+                if !upgrade_ok {
+                    return Err("missing Upgrade: websocket header".to_owned());
+                }
+                if !conn_ok {
+                    return Err("missing Connection: Upgrade header".to_owned());
+                }
+                if !accept_ok {
+                    return Err("invalid or missing Sec-WebSocket-Accept header".to_owned());
+                }
+                return Ok(negotiated_protocol);
             }
-        } else if h.name.eq_ignore_ascii_case("sec-websocket-accept") && val == expected_accept {
-            accept_ok = true;
-        } else if h.name.eq_ignore_ascii_case("sec-websocket-extensions") && !val.is_empty() {
-            return Err(format!(
-                "server negotiated unoffered websocket extension: {val:?}"
-            ));
+            Ok(httparse::Status::Partial) => {
+                return Err("incomplete ws upgrade response".to_owned());
+            }
+            Err(httparse::Error::TooManyHeaders) if cap < max_cap => {
+                cap = match cap.checked_mul(2) {
+                    Some(next) => next.min(max_cap),
+                    None => max_cap,
+                };
+            }
+            Err(err) => return Err(format!("malformed ws upgrade response: {err}")),
         }
     }
-    if !upgrade_ok {
-        return Err("missing Upgrade: websocket header".to_owned());
-    }
-    if !conn_ok {
-        return Err("missing Connection: Upgrade header".to_owned());
-    }
-    if !accept_ok {
-        return Err("invalid or missing Sec-WebSocket-Accept header".to_owned());
-    }
-    Ok(())
 }
 
 /// RFC 6455 §1.3 `Sec-WebSocket-Accept = Base64(SHA-1(key || GUID))`.

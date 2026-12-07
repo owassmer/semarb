@@ -1,0 +1,22 @@
+{
+  "fixture_id": "ibkr/account/tws_v228_order_status",
+  "origin": "ibkr",
+  "channel": "ibkr/tws-api",
+  "encoding": "tws_proto",
+  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
+  "source_ref": "interactivebrokers.github.io/tws-api/order_submission.html (TWS v228 canonicalMsgId=3 OrderStatus)",
+  "coordinate_basis": "IBKR TWS v228 OrderStatus protobuf lifecycle frame",
+  "payload_len": 36,
+  "payload_sha256": "f14309c2b7a8d7cc51138a19c5118a4536efed3676025c8d94036605c52e9667",
+  "payload_b64": "AAAAywhlEglTdWJtaXR0ZWQaATAiATUpAAAAAAAAAAAwhfg2",
+  "decoded_wire_fields": {
+    "handshake": false,
+    "wireMsgId": 203,
+    "canonicalMsgId": 3,
+    "isProtobuf": true,
+    "orderId": 101,
+    "status": "Submitted",
+    "filled": "0",
+    "remaining": "5"
+  }
+}

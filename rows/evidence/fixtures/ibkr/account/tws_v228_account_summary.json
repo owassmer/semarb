@@ -1,0 +1,23 @@
+{
+  "fixture_id": "ibkr/account/tws_v228_account_summary",
+  "origin": "ibkr",
+  "channel": "ibkr/tws-api",
+  "encoding": "tws_proto",
+  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
+  "source_ref": "interactivebrokers.github.io/tws-api/account_summary.html (TWS v228 canonicalMsgId=63 AccountSummary)",
+  "coordinate_basis": "IBKR TWS v228 AccountSummary attestation protobuf frame",
+  "payload_len": 51,
+  "payload_sha256": "1510a132d6f47604f686cbaca45db62693dc3abe7756efff0450190b894d1637",
+  "payload_b64": "AAABBwipRhIJRFVSNDE2MDE1Gg5BdmFpbGFibGVGdW5kcyIKMTAwMDAwMC4wMCoDVVNE",
+  "decoded_wire_fields": {
+    "handshake": false,
+    "wireMsgId": 263,
+    "canonicalMsgId": 63,
+    "isProtobuf": true,
+    "reqId": 9001,
+    "account": "DUR416015",
+    "tag": "AvailableFunds",
+    "value": "1000000.00",
+    "currency": "USD"
+  }
+}

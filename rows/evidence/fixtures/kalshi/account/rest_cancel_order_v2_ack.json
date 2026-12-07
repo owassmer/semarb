@@ -1,0 +1,15 @@
+{
+  "fixture_id": "kalshi/account/rest_cancel_order_v2_ack",
+  "origin": "kalshi",
+  "channel": "kalshi/trade-api/v2",
+  "encoding": "json",
+  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
+  "source_ref": "docs.kalshi.com/api-reference/orders/cancel-order-v2.md (archived CancelOrderV2Response example)",
+  "coordinate_basis": "Kalshi V2 order cancel ack carrying reduced_by and ts_ms",
+  "payload": {
+    "order_id": "3b23c1c7-f4ef-4f0d-8b9a-9e53c61f1a0d",
+    "client_order_id": "8c35ecb3-328f-4f52-8c7c-0f4b9862f8d1",
+    "reduced_by": "10.00",
+    "ts_ms": 1715793660456
+  }
+}

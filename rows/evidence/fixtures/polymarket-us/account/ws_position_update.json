@@ -1,0 +1,34 @@
+{
+  "fixture_id": "polymarket-us/account/ws_position_update",
+  "origin": "polymarket-us",
+  "channel": "polymarket-us/v1/ws/private",
+  "encoding": "json",
+  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
+  "source_ref": "docs.polymarket.us/api-reference/websocket/private.md (archived primary example)",
+  "coordinate_basis": "PMUS private WS positionSubscription update",
+  "payload": {
+    "requestId": "pos-sub-1",
+    "subscriptionType": "SUBSCRIPTION_TYPE_POSITION",
+    "positionSubscription": {
+      "beforePosition": {
+        "netPosition": "1",
+        "netPositionDecimal": "1.0000",
+        "cost": {
+          "value": "55.00",
+          "currency": "USD"
+        }
+      },
+      "afterPosition": {
+        "netPosition": "2",
+        "netPositionDecimal": "1.5000",
+        "cost": {
+          "value": "82.50",
+          "currency": "USD"
+        }
+      },
+      "updateTime": "2024-01-15T10:30:00Z",
+      "entryType": "LEDGER_ENTRY_TYPE_ORDER_EXECUTION",
+      "tradeId": "trade-789"
+    }
+  }
+}

@@ -1,0 +1,356 @@
+<!-- HTML header for doxygen 1.8.4-->
+<!DOCTYPE html
+    PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+    <meta http-equiv="Content-Type" content="text/xhtml;charset=UTF-8" />
+    <meta http-equiv="X-UA-Compatible" content="IE=9" />
+    <meta name="generator" content="Doxygen 1.8.4" />
+    <title>TWS API v9.72+: Executions and Commissions</title>
+    <script type="text/javascript" src="jquery.js"></script>
+    <script type="text/javascript" src="dynsections.js"></script>
+    <link href="https://www.interactivebrokers.com/favicon.ico" rel="shortcut icon">
+    <script>
+        $(document).ready(function () {
+            var picked = getCookie("picked");
+            if (picked != "") {
+                if (!$(this).hasClass("active")) {
+                    var tabNum = $(this).index();
+                    var nthChild = picked;
+                    $("ul#tabs li.active").removeClass("active");
+                    $(this).addClass("active");
+                    $("ul#tab li.active").removeClass("active");
+                    $("ul#tab li:nth-child(" + nthChild + ")").addClass("active");
+                    $("ul#tabs li:nth-child(" + nthChild + ")").addClass("active");
+                    setCookie("picked", nthChild, 1);
+                }
+            }
+            $("ul#tabs li").click(function (e) {
+                if (!$(this).hasClass("active")) {
+                    var tabNum = $(this).index();
+                    var nthChild = tabNum + 1;
+                    $("ul#tabs li.active").removeClass("active");
+                    $(this).addClass("active");
+                    $("ul#tab li.active").removeClass("active");
+                    $("ul#tab li:nth-child(" + nthChild + ")").addClass("active");
+                    setCookie("picked", nthChild, 1);
+                }
+            });
+        });
+        function setCookie(cname, cvalue, exdays) {
+            var d = new Date();
+            d.setTime(d.getTime() + (exdays * 24 * 60 * 60 * 1000));
+            var expires = "expires=" + d.toUTCString();
+            document.cookie = cname + "=" + cvalue + "; " + expires;
+        }
+        function getCookie(cname) {
+            var name = cname + "=";
+            var ca = document.cookie.split(';');
+            for (var i = 0; i < ca.length; i++) {
+                var c = ca[i];
+                while (c.charAt(0) == ' ') c = c.substring(1);
+                if (c.indexOf(name) == 0) return c.substring(name.length, c.length);
+            }
+            return "";
+        }
+        function checkCookie() {
+            var picked = getCookie("picked");
+            if (picked != "") {
+                alert("Welcome again " + picked);
+            } else {
+                //username = prompt("Please enter your name:", "");
+                if (picked != "" && picked != null) {
+                    setCookie("picked", 1, 365);
+                }
+            }
+        }
+    </script>
+    <link href="navtree.css" rel="stylesheet" type="text/css"/>
+<script type="text/javascript" src="resize.js"></script>
+<script type="text/javascript" src="navtree.js"></script>
+<script type="text/javascript">
+  $(document).ready(initResizable);
+  $(window).load(resizeHeight);
+</script>
+    <link href="doxygen.css" rel="stylesheet" type="text/css" />
+    <link href="ib_theme.css" rel="stylesheet" type="text/css"/>
+</head>
+<body>
+    <div id="top"><!-- do not remove this div, it is closed by doxygen! -->
+        <div id="titlearea" style="background-color:black;">
+            <table cellspacing="0" cellpadding="0">
+                <tbody>
+                    <tr>
+                        <td id="projectlogo"><img alt="Logo" src="nav_iblogo.png" /></a></td>
+                        <td style="padding: 0 0 0 1em;">
+                            <ul id="tabs">
+                                <li class="active">C#</li>
+                                <li>Java</li>
+                                <li>VB</li>
+                                <li>C++</li>
+                                <li>Python</li>
+                            </ul>
+                        </td>
+                        <!--BEGIN SS360 SEARCH-->
+                        <td>
+                            <div id="site-search-360" align="right" style="padding-left: 1em;">
+                                <input id="searchBox" type="search" placeholder="Search..." />
+                                <input id="ss360SearchButton" type="submit" />
+                            </div>
+                        </td>
+                        <!--END SS360 SEARCH-->
+                        <div id="contact-us" align="right">
+                            <td><a href="https://www.interactivebrokers.com/en/index.php?f=customerService&p=email"
+                                    style="color:#C7C7C7;font-weight:bold;padding: 0 0 0 1em;">Contact us
+                                </a>
+                            </td>
+                        </div>
+                        <td>
+                            <div id="Banner"
+                                style="background-color:#ffc107; margin-inline: 1rem; padding-inline: 1rem; ">
+                                <p style="color: black; font-size: 14px;">This documentation is now deprecated. Please
+                                    switch to the <a href="https://ibkrcampus.com/ibkr-api-page/trader-workstation-api/" style="font-weight: bold;"
+                                        target="_blank">IBKR Campus</a> for up-to-date information regarding IBKR's API
+                                    solutions.</p>
+                            </div>
+                        </td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+        <!-- end header part -->
+<!-- Generated by Doxygen 1.8.4 -->
+</div><!-- top -->
+<div id="side-nav" class="ui-resizable side-nav-resizable">
+  <div id="nav-tree">
+    <div id="nav-tree-contents">
+      <div id="nav-sync" class="sync"></div>
+    </div>
+  </div>
+  <div id="splitbar" style="-moz-user-select:none;" 
+       class="ui-resizable-handle">
+  </div>
+</div>
+<script type="text/javascript">
+$(document).ready(function(){initNavTree('executions_commissions.html','');});
+</script>
+<div id="doc-content">
+<div class="header">
+  <div class="headertitle">
+<div class="title">Executions and Commissions </div>  </div>
+</div><!--header-->
+<div class="contents">
+<div class="textblock"><p>When an order is filled either fully or partially, the <a class="el" href="interfaceIBApi_1_1EWrapper.html#a09f82de3d0666d13b00b5168e8b9313d">IBApi.EWrapper.execDetails</a> and <a class="el" href="interfaceIBApi_1_1EWrapper.html#a7ebfc18d5d03189ab5bf895db4a1a204">IBApi.EWrapper.commissionReport</a> events will deliver <a class="el" href="classIBApi_1_1Execution.html">IBApi.Execution</a> and <a class="el" href="classIBApi_1_1CommissionReport.html">IBApi.CommissionReport</a> objects. This allows to obtain the full picture of the order's execution and the resulting commissions.</p>
+<ul>
+<li>Advisors executing allocation orders will receive execution details and commissions for the allocation order itself. To receive allocation details and commissions for a specific subaccount <a class="el" href="classIBApi_1_1EClient.html#ae17dbb7d7c37591de983b2b74af2d9b5">IBApi.EClient.reqExecutions</a> can be used.</li>
+</ul>
+<p><b>Important:</b> To receive commissions reports for all clients it is necessary to connect as the <a class="el" href="initial_setup.html#master_client">Master Client ID</a>.</p>
+<ul id="tab">
+<li class="active">
+<div class="fragment"><div class="line">    <span class="keyword">public</span> <span class="keyword">class </span>EWrapperImpl : EWrapper </div>
+<div class="line">    {</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line">        <span class="keyword">public</span> <span class="keyword">virtual</span> <span class="keywordtype">void</span> execDetails(<span class="keywordtype">int</span> reqId, Contract contract, Execution execution)</div>
+<div class="line">        {</div>
+<div class="line">            Console.WriteLine(<span class="stringliteral">&quot;ExecDetails. &quot;</span> + reqId + <span class="stringliteral">&quot; - &quot;</span> + contract.Symbol + <span class="stringliteral">&quot;, &quot;</span> + contract.SecType+<span class="stringliteral">&quot;, &quot;</span> + contract.Currency+<span class="stringliteral">&quot; - &quot;</span> + execution.ExecId + <span class="stringliteral">&quot;, &quot;</span> + Util.IntMaxString(execution.OrderId) + </div>
+<div class="line">                <span class="stringliteral">&quot;, &quot;</span> + Util.DecimalMaxString(execution.Shares) + <span class="stringliteral">&quot;, &quot;</span> + Util.DecimalMaxString(execution.CumQty) + <span class="stringliteral">&quot;, &quot;</span> + execution.LastLiquidity + <span class="stringliteral">&quot;, &quot;</span> + execution.PendingPriceRevision);</div>
+<div class="line">        }</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line">        <span class="keyword">public</span> <span class="keyword">virtual</span> <span class="keywordtype">void</span> commissionReport(CommissionReport commissionReport)</div>
+<div class="line">        {</div>
+<div class="line">            Console.WriteLine(<span class="stringliteral">&quot;CommissionReport. &quot;</span> + commissionReport.ExecId + <span class="stringliteral">&quot; - &quot;</span> + Util.DoubleMaxString(commissionReport.Commission) + <span class="stringliteral">&quot; &quot;</span> + commissionReport.Currency + <span class="stringliteral">&quot; RPNL &quot;</span> + Util.DoubleMaxString(commissionReport.RealizedPNL));</div>
+<div class="line">        }</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line"><span class="keyword">public</span> <span class="keyword">class </span>EWrapperImpl <span class="keyword">implements</span> EWrapper {</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line">    @Override</div>
+<div class="line">    <span class="keyword">public</span> <span class="keywordtype">void</span> execDetails(<span class="keywordtype">int</span> reqId, Contract contract, Execution execution) {</div>
+<div class="line">        System.out.println(EWrapperMsgGenerator.execDetails( reqId, contract, execution));</div>
+<div class="line">    }</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line">    @Override</div>
+<div class="line">    <span class="keyword">public</span> <span class="keywordtype">void</span> commissionReport(CommissionReport commissionReport) {</div>
+<div class="line">        System.out.println(EWrapperMsgGenerator.commissionReport(commissionReport));</div>
+<div class="line">    }</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line">    Public Class EWrapperImpl</div>
+<div class="line">        Implements EWrapper</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line">        Public Sub execDetails(reqId As Integer, contract As IBApi.Contract, execution As IBApi.Execution) Implements IBApi.EWrapper.execDetails</div>
+<div class="line">            Console.WriteLine(<span class="stringliteral">&quot;ExecDetails - ReqId [&quot;</span> &amp; reqId &amp; <span class="stringliteral">&quot;] Contract [&quot;</span> &amp; contract.Symbol &amp; <span class="stringliteral">&quot;, &quot;</span> &amp; contract.SecType &amp;</div>
+<div class="line">                          <span class="stringliteral">&quot;] Execution [Price: &quot;</span> &amp; Util.DoubleMaxString(execution.Price) &amp; <span class="stringliteral">&quot;, Exchange: &quot;</span> &amp; execution.Exchange &amp; <span class="stringliteral">&quot;, Last Liquidity: &quot;</span> &amp; execution.LastLiquidity.ToString() &amp; <span class="stringliteral">&quot;, Shares: &quot;</span> &amp; Util.DecimalMaxString(execution.Shares) &amp; <span class="stringliteral">&quot;, Cum Qty: &quot;</span> &amp; Util.DecimalMaxString(execution.CumQty) &amp; <span class="stringliteral">&quot;, Pending Price Revision: &quot;</span> &amp; execution.PendingPriceRevision &amp; <span class="stringliteral">&quot;]&quot;</span>)</div>
+<div class="line">        End Sub</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line">        Public Sub commissionReport(commissionReport As IBApi.CommissionReport) Implements IBApi.EWrapper.commissionReport</div>
+<div class="line">            Console.WriteLine(<span class="stringliteral">&quot;CommissionReport - CommissionReport [&quot;</span> &amp; Util.DoubleMaxString(commissionReport.Commission) &amp; <span class="stringliteral">&quot; &quot;</span> &amp; commissionReport.Currency &amp; <span class="stringliteral">&quot;]&quot;</span>)</div>
+<div class="line">        End Sub</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line"><span class="keyword">class </span>TestCppClient : <span class="keyword">public</span> EWrapper</div>
+<div class="line">{</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line"><span class="keywordtype">void</span> TestCppClient::execDetails( <span class="keywordtype">int</span> reqId, <span class="keyword">const</span> Contract&amp; contract, <span class="keyword">const</span> Execution&amp; execution) {</div>
+<div class="line">    printf( <span class="stringliteral">&quot;ExecDetails. ReqId: %d - %s, %s, %s - %s, %s, %s, %s, %s, %s\n&quot;</span>, reqId, contract.symbol.c_str(), contract.secType.c_str(), contract.currency.c_str(), execution.execId.c_str(), Utils::longMaxString(execution.orderId).c_str(), DecimalFunctions::decimalStringToDisplay(execution.shares).c_str(), DecimalFunctions::decimalStringToDisplay(execution.cumQty).c_str(), Utils::intMaxString(execution.lastLiquidity).c_str(), (execution.pendingPriceRevision ? <span class="stringliteral">&quot;yes&quot;</span> : <span class="stringliteral">&quot;no&quot;</span>));</div>
+<div class="line">}</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line"><span class="keywordtype">void</span> TestCppClient::commissionReport( <span class="keyword">const</span> CommissionReport&amp; commissionReport) {</div>
+<div class="line">    printf( <span class="stringliteral">&quot;CommissionReport. %s - %s %s RPNL %s\n&quot;</span>, commissionReport.execId.c_str(), Utils::doubleMaxString(commissionReport.commission).c_str(), commissionReport.currency.c_str(), Utils::doubleMaxString(commissionReport.realizedPNL).c_str());</div>
+<div class="line">}</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line"><a name="l00001"></a><span class="lineno">    1</span>&#160;<span class="keyword">class </span>TestWrapper(wrapper.EWrapper):</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line"><a name="l00001"></a><span class="lineno">    1</span>&#160;    <span class="keyword">def </span>execDetails(self, reqId: int, contract: Contract, execution: Execution):</div>
+<div class="line"><a name="l00002"></a><span class="lineno">    2</span>&#160;        super().execDetails(reqId, contract, execution)</div>
+<div class="line"><a name="l00003"></a><span class="lineno">    3</span>&#160;        print(<span class="stringliteral">&quot;ExecDetails. ReqId:&quot;</span>, reqId, <span class="stringliteral">&quot;Symbol:&quot;</span>, contract.symbol, <span class="stringliteral">&quot;SecType:&quot;</span>, contract.secType, <span class="stringliteral">&quot;Currency:&quot;</span>, contract.currency, execution)</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line"><a name="l00001"></a><span class="lineno">    1</span>&#160;    <span class="keyword">def </span>commissionReport(self, commissionReport: CommissionReport):</div>
+<div class="line"><a name="l00002"></a><span class="lineno">    2</span>&#160;        super().commissionReport(commissionReport)</div>
+<div class="line"><a name="l00003"></a><span class="lineno">    3</span>&#160;        print(<span class="stringliteral">&quot;CommissionReport.&quot;</span>, commissionReport)</div>
+</div><!-- fragment -->  </li>
+</ul>
+<ul>
+<li>Note if a correction to an execution is published it will be received as an additional <a class="el" href="interfaceIBApi_1_1EWrapper.html#a09f82de3d0666d13b00b5168e8b9313d">IBApi.EWrapper.execDetails</a> callback with all parameters identical except for the execID in the Execution object. The execID will differ only in the digits after the final period.</li>
+</ul>
+<h1><a class="anchor" id="execution_request"></a>
+Requesting Executions</h1>
+<p><a class="el" href="classIBApi_1_1Execution.html">IBApi.Execution</a> and <a class="el" href="classIBApi_1_1CommissionReport.html">IBApi.CommissionReport</a> can be requested on demand via the <a class="el" href="classIBApi_1_1EClient.html#ae17dbb7d7c37591de983b2b74af2d9b5">IBApi.EClient.reqExecutions</a> method which receives a <a class="el" href="classIBApi_1_1ExecutionFilter.html">IBApi.ExecutionFilter</a> object as parameter to obtain only those executions matching the given criteria. An empty <a class="el" href="classIBApi_1_1ExecutionFilter.html">IBApi.ExecutionFilter</a> object can be passed to obtain all previous executions.</p>
+<ul id="tab">
+<li class="active">
+<div class="fragment"><div class="line">            client.reqExecutions(10001, <span class="keyword">new</span> ExecutionFilter());</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line">        client.reqExecutions(10001, <span class="keyword">new</span> ExecutionFilter());</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line">        client.reqExecutions(10001, New ExecutionFilter())</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line">    m_pClient-&gt;reqExecutions(10001, ExecutionFilter());</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line"><a name="l00001"></a><span class="lineno">    1</span>&#160;        self.reqExecutions(10001, ExecutionFilter())</div>
+</div><!-- fragment -->  </li>
+</ul>
+<p>Once all matching executions have been delivered, an <a class="el" href="interfaceIBApi_1_1EWrapper.html#ac9b605c48d60da99ef595d2bc7ca39e2">IBApi.EWrapper.execDetailsEnd</a> event will be triggered.</p>
+<ul id="tab">
+<li class="active">
+<div class="fragment"><div class="line">    <span class="keyword">public</span> <span class="keyword">class </span>EWrapperImpl : EWrapper </div>
+<div class="line">    {</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line">        <span class="keyword">public</span> <span class="keyword">virtual</span> <span class="keywordtype">void</span> execDetailsEnd(<span class="keywordtype">int</span> reqId)</div>
+<div class="line">        {</div>
+<div class="line">            Console.WriteLine(<span class="stringliteral">&quot;ExecDetailsEnd. &quot;</span>+reqId+<span class="stringliteral">&quot;\n&quot;</span>);</div>
+<div class="line">        }</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line"><span class="keyword">public</span> <span class="keyword">class </span>EWrapperImpl <span class="keyword">implements</span> EWrapper {</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line">    @Override</div>
+<div class="line">    <span class="keyword">public</span> <span class="keywordtype">void</span> execDetailsEnd(<span class="keywordtype">int</span> reqId) {</div>
+<div class="line">        System.out.println(<span class="stringliteral">&quot;Exec Details End: &quot;</span> + EWrapperMsgGenerator.execDetailsEnd( reqId));</div>
+<div class="line">    }</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line">    Public Class EWrapperImpl</div>
+<div class="line">        Implements EWrapper</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line">        Public Sub execDetailsEnd(reqId As Integer) Implements IBApi.EWrapper.execDetailsEnd</div>
+<div class="line">            Console.WriteLine(<span class="stringliteral">&quot;ExecDetailsEnd - ReqId [&quot;</span> &amp; reqId &amp; <span class="stringliteral">&quot;]&quot;</span>)</div>
+<div class="line">        End Sub</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line"><span class="keyword">class </span>TestCppClient : <span class="keyword">public</span> EWrapper</div>
+<div class="line">{</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line"><span class="keywordtype">void</span> TestCppClient::execDetailsEnd( <span class="keywordtype">int</span> reqId) {</div>
+<div class="line">    printf( <span class="stringliteral">&quot;ExecDetailsEnd. %d\n&quot;</span>, reqId);</div>
+<div class="line">}</div>
+</div><!-- fragment -->  </li>
+<li>
+<div class="fragment"><div class="line"><a name="l00001"></a><span class="lineno">    1</span>&#160;<span class="keyword">class </span>TestWrapper(wrapper.EWrapper):</div>
+</div><!-- fragment --> ... <div class="fragment"><div class="line"><a name="l00001"></a><span class="lineno">    1</span>&#160;    <span class="keyword">def </span>execDetailsEnd(self, reqId: int):</div>
+<div class="line"><a name="l00002"></a><span class="lineno">    2</span>&#160;        super().execDetailsEnd(reqId)</div>
+<div class="line"><a name="l00003"></a><span class="lineno">    3</span>&#160;        print(<span class="stringliteral">&quot;ExecDetailsEnd. ReqId:&quot;</span>, reqId)</div>
+</div><!-- fragment -->  </li>
+</ul>
+<p><b>Important:</b> By default, only those executions occurring since midnight for that particular account will be delivered. If you want to request executions up to last 7 days, TWS's Trade Log setting <em>"Show trades for ..."</em> must be adjusted to your requirement. Please note, that <em>IB Gateway</em> would be unable to change the Trade Log's settings, thus limited to only executions since midnight to be delivered.</p>
+<p><br/>
+<br/>
+ </p>
+</div></div><!-- contents -->
+</div><!-- doc-content -->
+<!-- HTML footer for doxygen 1.8.4-->
+<!-- start footer part -->
+<div id="nav-path" class="navpath"><!-- id is needed for treeview function! -->
+  <ul>
+    <li class="footer">This website uses cookies. By navigating through it you agree to the use of cookies. Copyright Interactive Brokers 2016 </li>
+  </ul>
+</div>
+<!--BEGIN !SS360 SEARCH-->
+<script>
+var ss360Config = {
+    /********* General *********/
+    siteId: 'tws-api-doc',
+    animationSpeed: 250,
+    themeColor: '#A02424',
+    showErrors: false,
+    /********* Search Box *********/
+    searchBoxSelector: '#searchBox',
+    searchBoxStyle: {
+        text: {
+            color: '#ffffff',
+            size: '12px',
+        },
+        background: {
+            color: '#000000',
+        },
+        padding: '8px',        
+        icon: {
+            image: undefined,
+        },
+        border: {
+            color: '#464646',
+            radius: '7px',
+        },
+        button: {
+            text: ' ',
+            icon: 'magnifier'
+        }
+    },
+    placeholder: 'Search...',
+    searchButton: '#ss360SearchButton',
+    /********* Search Suggestions *********/
+    showSearchSuggestions: true,
+    suggestionsStyle: {
+        text: {
+            color: '#333333',
+        },
+        background: {
+            color: '#ffffff'
+        },
+        padding: '10px',
+        distanceFromTop: '7px',
+        border: {
+            color: '#dddddd',
+            radius: '7px',
+        },
+    },
+    showImagesSuggestions: true,
+    numSuggestions: 6,
+    maxQuerySuggestions: 3,
+    minChars: 3,
+    highlight: true,
+    /********* Search Results *********/
+    searchResults: undefined,
+    searchResultsCaption: 'We found #COUNT# results for your query "#QUERY#"',
+    numResults: 50,
+    navigation: 'top',
+    highlightQueryTerms: true,
+    showImagesResults: true,
+    showResultLink: true,
+    resultLinksOpenNewTab: false,
+    queryCorrectionText: 'Did you mean "#CORRECTION#"?',
+    noResultsText: 'Sorry, we have not found any matches for your query.',
+    otherContentGroupName: 'Other',
+    ignoreOtherContentGroup: false,
+    moreResultsButton: undefined,
+    moreResultsPagingSize: 50,
+    groupResults: true,
+    loader: {
+        type: 'circle'
+    }
+}
+</script>
+<script src="https://sitesearch360.com/cdn/sitesearch360-v10.min.js"></script>
+<!--END !SS360 SEARCH-->
+</body>
+</html>

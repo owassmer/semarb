@@ -1,0 +1,26 @@
+{
+  "fixture_id": "sources/pyth_hermes_price_feed",
+  "origin": "pyth",
+  "channel": "pyth/hermes",
+  "encoding": "json",
+  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
+  "source_ref": "GET https://hermes.pyth.network/v2/price_feeds?query=btc&asset_type=crypto (live read-only capture, item 0)",
+  "coordinate_basis": "Live Pyth Hermes v2 price feed catalog metadata",
+  "payload": {
+    "id": "e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43",
+    "market_hours": {
+      "is_open": true,
+      "next_open": null,
+      "next_close": null
+    },
+    "attributes": {
+      "asset_type": "Crypto",
+      "description": "BITCOIN / US DOLLAR",
+      "display_symbol": "BTCUSD",
+      "quote_currency": "USD",
+      "schedule": "America/New_York;O,O,O,O,O,O,O;",
+      "symbol": "Crypto.BTC/USD",
+      "min_channel": "real_time"
+    }
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "fixture_id": "reading/bison_recorded_judgment_reply",
+  "origin": "bison_reader",
+  "channel": "bison/reply",
+  "encoding": "json",
+  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
+  "source_ref": "huggingface.co/baselabs/bison-1/raw/main/README.md + rust/reading/src/client.rs::RecordedModelReply",
+  "coordinate_basis": "Typed decision-model judgment reply carrying exact rational probability_grid, explicit abstention_mass, and request/passage digest lineage",
+  "payload": {
+    "deployment_id": "local-mlx-bison-1",
+    "model_id": "baselabs/bison-1",
+    "model_version": "bison-1-31b-apache2-mit",
+    "question_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "request_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "reply_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "source_passage_digests": [
+      "de3dc0453cfe2ff17b4694211464fa98b7d1f00ec64e4f1797c3ee05f0ea87ce"
+    ],
+    "candidate_labels": [
+      "IDENTICAL_PAYOFF",
+      "DISTINCT_PAYOFF"
+    ],
+    "probability_grid": [
+      "0.94",
+      "0.02"
+    ],
+    "abstention_mass": "0.04",
+    "replied_ts_ms": 1796662805000
+  }
+}
