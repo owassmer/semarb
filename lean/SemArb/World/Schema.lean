@@ -146,6 +146,18 @@ def Instant.strictlyBefore {s : ClockScale} (a b : Instant s) : Prop :=
 def Instant.possiblyBeforeOrAt {s : ClockScale} (a b : Instant s) : Prop :=
   a.ticksNs < b.ticksNs + (b.precision.stepNs : Int)
 
+/-- Every real instant in `x`'s precision bucket `[x.ticksNs, x.ticksNs + x.precision.stepNs)`
+lies at or after the lower window boundary `lo.ticksNs` (preventing a coarse bucket starting
+before `lo.ticksNs` from being treated as covered by `[lo, ...)`). -/
+def Instant.bucketStartsAtOrAfter {s : ClockScale} (lo x : Instant s) : Prop :=
+  lo.ticksNs ≤ x.ticksNs
+
+/-- Every real instant in `x`'s precision bucket lies within the upper window boundary
+`hi.ticksNs + hi.precision.stepNs` (preventing a coarse bucket extending past `hi` from being
+treated as covered by `(..., hi]`). -/
+def Instant.bucketEndsAtOrBefore {s : ClockScale} (x hi : Instant s) : Prop :=
+  x.ticksNs + (x.precision.stepNs : Int) ≤ hi.ticksNs + (hi.precision.stepNs : Int)
+
 /-- Base physical or financial dimension of a numeric field or quantity. -/
 inductive BaseDimension where
   | asset (a : Name .asset)
@@ -278,6 +290,7 @@ inductive Cause where
 accumulator or a monthly volume tier). -/
 inductive SlotScope where
   | perOrder
+  | perOrderPriceLevel
   | perAccountPeriod (clock : Name .clock) (period : PosDuration)
   | perAccountLifetime
   | perMarginGroup (group : Name .marginGroup)

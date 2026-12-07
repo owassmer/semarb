@@ -77,6 +77,33 @@ def s1DerivationValidForEvent {A D L : Type*}
   (∀ e ∈ trace, curDigest e.accessor = e.recordedDigest) ∧
   (∀ l ∈ activeListings, coveredListings l)
 
+/-- Dependency-complete admission certificate closing the empty-trace loophole: in addition to
+    `s1DerivationValidForEvent`, every listing in `activeListings` must be covered by at least one
+    recorded read-trace entry (including recorded empty reads) under `accessorCoversListing`. -/
+def s1DerivationCompleteForEvent {A D L : Type*}
+    (stratum : S1ProvenanceStratum)
+    (trace : List (S1ReadTraceEntry A D))
+    (curDigest : A → D)
+    (coveredListings : L → Prop)
+    (accessorCoversListing : A → L → Prop)
+    (activeListings : List L) : Prop :=
+  s1DerivationValidForEvent stratum trace curDigest coveredListings activeListings ∧
+  (∀ l ∈ activeListings, ∃ e ∈ trace, accessorCoversListing e.accessor l)
+
+/-- **Empty-trace rejection on nonempty scope:** `s1DerivationCompleteForEvent` unconditionally
+    rejects an empty read trace whenever `activeListings` is nonempty. -/
+theorem empty_trace_rejected_on_nonempty_scope {A D L : Type*}
+    (stratum : S1ProvenanceStratum)
+    (curDigest : A → D)
+    (coveredListings : L → Prop)
+    (accessorCoversListing : A → L → Prop)
+    (l₀ : L) (rest : List L) :
+    ¬ s1DerivationCompleteForEvent stratum ([] : List (S1ReadTraceEntry A D))
+        curDigest coveredListings accessorCoversListing (l₀ :: rest) := by
+  rintro ⟨_, hcomplete⟩
+  obtain ⟨e, he, _⟩ := hcomplete l₀ (List.mem_cons_self ..)
+  cases he
+
 /-- **Theorem S1.1 (`s1_derivation_stratum_and_trace_sound`):**
     1. Any `queryHyp` derivation is unconditionally rejected;
     2. Any single changed accessor digest (including an empty governance read `(gov(d), [])`

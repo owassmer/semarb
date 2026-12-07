@@ -423,8 +423,8 @@ structure TimeWindow where
 /-- Unbounded valid-time window. -/
 def TimeWindow.all : TimeWindow := ⟨none, none⟩
 
-/-- Whether an optional entry timestamp lies inside `w`. When an endpoint is bounded, an entry
-lacking a timestamp is NOT claimed to lie inside the bounded interval. -/
+/-- Whether an optional entry timestamp overlaps `w` (used for existence checks, NEVER for
+whole-range exclusion). -/
 def TimeWindow.contains (w : TimeWindow) (t : Option (Instant .utc)) : Prop :=
   (match w.fromUtc with
    | none => True
@@ -432,6 +432,17 @@ def TimeWindow.contains (w : TimeWindow) (t : Option (Instant .utc)) : Prop :=
   (match w.throughUtc with
    | none => True
    | some hi => ∃ inst, t = some inst ∧ Instant.possiblyBeforeOrAt inst hi)
+
+/-- Strict whole-bucket inclusion used by whole-range coverage exclusion: EVERY admissible real
+instant in `t`'s precision bucket `[inst.ticksNs, inst.ticksNs + inst.precision.stepNs)` must lie
+inside `w`. Coarse buckets straddling either boundary fail `certainlyContains` and stay open. -/
+def TimeWindow.certainlyContains (w : TimeWindow) (t : Option (Instant .utc)) : Prop :=
+  (match w.fromUtc with
+   | none => True
+   | some lo => ∃ inst, t = some inst ∧ Instant.bucketStartsAtOrAfter lo inst) ∧
+  (match w.throughUtc with
+   | none => True
+   | some hi => ∃ inst, t = some inst ∧ Instant.bucketEndsAtOrBefore inst hi)
 
 /-- Typed projection of entries within `MechanismEntry m` covered by a `CoverageStatement`.
 Prevents a coverage statement on one projection (e.g., public trades) from falsely closing an
@@ -471,47 +482,6 @@ inductive CheckpointEvidence where
   | partialOnly (detail : String) (checkpointCut : Cut)
   deriving DecidableEq
 
-/-- Whether `ev` genuinely licenses whole-range coverage under `proto` at `viewCut`. Notice that
-`sampledKeepClass`, `unsequencedBestEffort`, `requestScopedStream _ none`, any sequence with
-`breaks ≠ 0 ∨ unsequenced ≠ 0 ∨ lastSeq - firstSeq + 1 ≠ frames`, any incomplete pagination, or
-any checkpoint whose cut exceeds `viewCut.next` ALL evaluate to `False`. -/
-def CheckpointEvidence.licensesWhole (proto : CoverageProtocol) (ev : CheckpointEvidence)
-    (viewCut : Cut) : Prop :=
-  match proto, ev with
-  | .perSubscriptionSeq _ _, .contiguousSequence _ first last frames breaks unseq ck =>
-    first ≤ last ∧ last - first + 1 = frames ∧ breaks = 0 ∧ unseq = 0 ∧ ck.next ≤ viewCut.next
-  | .perConnectionSeq _, .contiguousSequence _ first last frames breaks unseq ck =>
-    first ≤ last ∧ last - first + 1 = frames ∧ breaks = 0 ∧ unseq = 0 ∧ ck.next ≤ viewCut.next
-  | .snapshotAtClock _, .exchangeSnapshot clock ck =>
-    clock ≠ "" ∧ ck.next ≤ viewCut.next
-  | .pagedToDecodedEnd _, .pagedToEnd _ pages endOk ck =>
-    0 < pages ∧ endOk = true ∧ ck.next ≤ viewCut.next
-  | .requestScopedStream _ (some _), .scopedEndMarker _ endOk resetObs ck =>
-    endOk = true ∧ resetObs = false ∧ ck.next ≤ viewCut.next
-  | .requestResponse, .completedExchange _ ck =>
-    ck.next ≤ viewCut.next
-  | .snapshotFile, .completedExchange _ ck =>
-    ck.next ≤ viewCut.next
-  | _, _ => False
-
-theorem CheckpointEvidence.licensesWhole_implies_canEstablishWhole
-    (proto : CoverageProtocol) (ev : CheckpointEvidence) (viewCut : Cut)
-    (h : ev.licensesWhole proto viewCut) :
-    proto.canEstablishWhole = true := by
-  cases proto with
-  | perSubscriptionSeq _ _ => rfl
-  | perConnectionSeq _ => rfl
-  | snapshotAtClock _ => rfl
-  | pagedToDecodedEnd _ => rfl
-  | requestScopedStream _ em =>
-    cases em with
-    | some _ => rfl
-    | none => cases ev <;> exact False.elim h
-  | requestResponse => rfl
-  | snapshotFile => rfl
-  | sampledKeepClass _ => cases ev <;> exact False.elim h
-  | unsequencedBestEffort => cases ev <;> exact False.elim h
-
 /-- A coverage statement established on the tape: names the mechanism, typed entry projection,
 key scope, valid-time window, protocol, and structured usable checkpoint evidence. -/
 structure CoverageStatement where
@@ -522,9 +492,10 @@ structure CoverageStatement where
   protocol : CoverageProtocol
   checkpoint : CheckpointEvidence
 
-/-- Whether `cov` covers key `k` (both inside `subjectScope` and inside `validWindow`). -/
+/-- Whether `cov` certainly covers key `k` for whole-range exclusion: `k` lies inside `subjectScope`
+AND its entire precision bucket lies inside `validWindow` (`certainlyContains`). -/
 def CoverageStatement.coversKey (cov : CoverageStatement) (k : EntryKey) : Prop :=
-  cov.subjectScope k = true ∧ cov.validWindow.contains k.atUtc
+  cov.subjectScope k = true ∧ cov.validWindow.certainlyContains k.atUtc
 
 /-- A named defect or acquisition job opened when a record cannot be read in full, a wire enum
 value falls outside `allowedValues`, or a required premise is absent. Keeps coverage open over
@@ -565,62 +536,183 @@ structure StampedAssertion where
   availableAt : Seq
   lineage : List String
 
-/-- The desk's epistemic view at a tape cut `cut`. -/
+/-- The desk's epistemic view at an authenticated tape cut `cut`.
+`tapePrefix` holds the ordered tape records up to `cut`, and `prefixCut` maps each prefix ordinal
+`n ≤ cut.next` to its cryptographic `Cut` (with `prefixCut 0 = some Cut.empty` and
+`prefixCut cut.next = some cut`), preventing foreign-digest checkpoints at the same ordinal. -/
 structure View where
   cut : Cut
+  tapePrefix : List Record
+  prefixCut : Nat → Option Cut
   attr : WriterAttribution
   assertions : List StampedAssertion
+
+/-- Canonical `prefixCut` table derived from `cutFold` over `records`. -/
+def prefixCutOf (hash : CutHash) (encodeFields : What → List UInt8)
+    (records : List Record) (n : Nat) : Option Cut :=
+  if n ≤ records.length then some (cutFold hash encodeFields (records.take n)) else none
+
+/-- Whether `ck` is an authenticated prefix cut of `view` (matching exact cryptographic digest,
+not ordinal alone). -/
+def View.authenticatedCut (view : View) (ck : Cut) : Prop :=
+  view.prefixCut 0 = some Cut.empty ∧
+  view.prefixCut view.cut.next = some view.cut ∧
+  ck.next ≤ view.cut.next ∧
+  view.prefixCut ck.next = some ck
+
+/-- Whether stream `sid` was actually opened in `view.tapePrefix` strictly before ordinal `n`. -/
+def View.streamOpenedBefore (view : View) (sid : StreamId) (n : Nat) : Prop :=
+  ∃ r ∈ view.tapePrefix, r.seq < n ∧ ∃ op, r.what = .opened op ∧ sid = ⟨r.seq⟩
+
+/-- Whether `ev` genuinely licenses whole-range coverage under `proto` against the authenticated
+tape prefix and cut chain of `view`. Notice:
+- Every checkpoint cut `ck` must be an authenticated prefix cut of `view` (`view.authenticatedCut ck`),
+  rejecting foreign digests even at the same ordinal;
+- Sequenced stream checkpoints additionally require `view.streamOpenedBefore sid ck.next`,
+  rejecting absent/fabricated stream IDs;
+- `sampledKeepClass`, `unsequencedBestEffort`, `requestScopedStream _ none`, and any sequence with
+  `breaks ≠ 0 ∨ unsequenced ≠ 0 ∨ last - first + 1 ≠ frames` unconditionally evaluate to `False`. -/
+def CheckpointEvidence.licensesWhole (proto : CoverageProtocol) (ev : CheckpointEvidence)
+    (view : View) : Prop :=
+  match proto, ev with
+  | .perSubscriptionSeq _ _, .contiguousSequence sid first last frames breaks unseq ck =>
+    first ≤ last ∧ last - first + 1 = frames ∧ breaks = 0 ∧ unseq = 0 ∧
+    view.authenticatedCut ck ∧ view.streamOpenedBefore sid ck.next
+  | .perConnectionSeq _, .contiguousSequence sid first last frames breaks unseq ck =>
+    first ≤ last ∧ last - first + 1 = frames ∧ breaks = 0 ∧ unseq = 0 ∧
+    view.authenticatedCut ck ∧ view.streamOpenedBefore sid ck.next
+  | .snapshotAtClock _, .exchangeSnapshot clock ck =>
+    clock ≠ "" ∧ view.authenticatedCut ck
+  | .pagedToDecodedEnd _, .pagedToEnd _ pages endOk ck =>
+    0 < pages ∧ endOk = true ∧ view.authenticatedCut ck
+  | .requestScopedStream _ (some _), .scopedEndMarker _ endOk resetObs ck =>
+    endOk = true ∧ resetObs = false ∧ view.authenticatedCut ck
+  | .requestResponse, .completedExchange _ ck =>
+    view.authenticatedCut ck
+  | .snapshotFile, .completedExchange _ ck =>
+    view.authenticatedCut ck
+  | _, _ => False
+
+theorem CheckpointEvidence.licensesWhole_implies_canEstablishWhole
+    (proto : CoverageProtocol) (ev : CheckpointEvidence) (view : View)
+    (h : ev.licensesWhole proto view) :
+    proto.canEstablishWhole = true := by
+  cases proto with
+  | perSubscriptionSeq _ _ => rfl
+  | perConnectionSeq _ => rfl
+  | snapshotAtClock _ => rfl
+  | pagedToDecodedEnd _ => rfl
+  | requestScopedStream _ em =>
+    cases em with
+    | some _ => rfl
+    | none => cases ev <;> exact False.elim h
+  | requestResponse => rfl
+  | snapshotFile => rfl
+  | sampledKeepClass _ => cases ev <;> exact False.elim h
+  | unsequencedBestEffort => cases ev <;> exact False.elim h
 
 /-- An assertion in `view` is usable at `view.cut` iff its record lies before `view.cut.next` AND
 its availability cut has been reached. -/
 def View.usable (view : View) (sa : StampedAssertion) : Prop :=
   sa ∈ view.assertions ∧ sa.recordSeq < view.cut.next ∧ sa.availableAt ≤ view.cut.next
 
-/-- Whether a usable constitutive assertion in `view` asserts `(k, e)` in mechanism `m`'s log
-(directly, via a joint bundle, or via a keeper `stateAttestation`). -/
+/-- Public eligibility (Goguen–Meseguer non-interference): question-local `.queryHyp` assertions
+NEVER enter global `Compatible` histories. -/
+def View.publicUsable (view : View) (sa : StampedAssertion) : Prop :=
+  view.usable sa ∧ sa.stratum ≠ .queryHyp
+
+/-- Whether a publicly usable constitutive assertion in `view` asserts `(k, e)` in mechanism `m`'s
+log (directly, via a joint bundle, or via a keeper `stateAttestation`). -/
 def View.assertsConstitutive (view : View) (m : Mechanism) (k : EntryKey)
     (e : MechanismEntry m) : Prop :=
-  ∃ sa, view.usable sa ∧ forceOf view.attr sa.origin m = .constitutive ∧
+  ∃ sa, view.publicUsable sa ∧ forceOf view.attr sa.origin m = .constitutive ∧
     ((∃ t, sa.assertion = .occurrence ⟨m, (k, e)⟩ t) ∨
      (∃ occs t, sa.assertion = .jointBundle occs t ∧ ⟨m, (k, e)⟩ ∈ occs) ∨
      (∃ acc ke, sa.assertion = .stateAttestation acc k ke ∧
        (⟨m, (k, e)⟩ : WorldOccurrence) = ⟨.keeper acc, (k, ke)⟩))
 
-/-- Two usable constitutive assertions in `view` disagree on key `k` of mechanism `m`. When this
-holds, neither value is forced into compatible histories and a read-back from the writer is
-required. -/
+/-- Two publicly usable constitutive assertions in `view` disagree on key `k` of mechanism `m`.
+When this holds, neither value is forced into compatible histories and a read-back from the writer
+is required. -/
 def View.hasConflict (view : View) (m : Mechanism) (k : EntryKey) : Prop :=
   ∃ e₁ e₂ : MechanismEntry m,
     view.assertsConstitutive m k e₁ ∧ view.assertsConstitutive m k e₂ ∧ e₁ ≠ e₂
 
-/-- The keeper's attested state functional on `h`: at valid instant `atUtc`, the keeper of `account`
-attests `val` for `(projection, asset, valuationBasis, prospectiveAct)` and NO entry in
-`h (.keeper account)` at that valid instant attests a conflicting value for the same functional. -/
+/-- Competing admissible values attested by the keeper of `account` at valid instant `atUtc`
+(preserving every issued log entry even when distinct keys carry distinct values). -/
+def History.admissibleAccountState
+    (h : History) (account : Name .agreement) (atUtc : Option (Instant .utc))
+    (projection : String) (asset : Name .asset) (valuationBasis : String)
+    (prospectiveAct : Option ScopedName) (val : ℚ) : Prop :=
+  ∃ k, k.atUtc = atUtc ∧
+    (k, KeeperEntry.attestation projection asset valuationBasis val prospectiveAct) ∈
+      h (.keeper account)
+
+/-- The keeper's uncontested attested state functional on `h`: at valid instant `atUtc`, the keeper
+of `account` attests `val` and NO entry in `h (.keeper account)` at `atUtc` attests a conflicting
+value for the same functional. -/
 def History.attestsAccountState
     (h : History) (account : Name .agreement) (atUtc : Option (Instant .utc))
     (projection : String) (asset : Name .asset) (valuationBasis : String)
     (prospectiveAct : Option ScopedName) (val : ℚ) : Prop :=
-  (∃ k, k.atUtc = atUtc ∧
-    (k, KeeperEntry.attestation projection asset valuationBasis val prospectiveAct) ∈
-      h (.keeper account)) ∧
+  h.admissibleAccountState account atUtc projection asset valuationBasis prospectiveAct val ∧
   (∀ k' val', k'.atUtc = atUtc →
     (k', KeeperEntry.attestation projection asset valuationBasis val' prospectiveAct) ∈
       h (.keeper account) →
     val' = val)
 
-/-- A usable constitutive `stateAttestation` in `view` attests `val` for the named account state
-functional at `atUtc`. -/
+/-- Resolved keeper account state under a licensed `RevisionRule`:
+- `appendOnly`: requires uncontested uniqueness (`attestsAccountState`);
+- `latestBySequence`: resolves to the maximal-`seq` (`some n`) attestation at `atUtc`
+  (provided no tie at that maximal `n` disagrees);
+- `latestBySourceClock` / `revisesByKey`: preserves each key's competing admissible value
+  (`admissibleAccountState`). -/
+def History.resolvedAccountState
+    (h : History) (account : Name .agreement) (atUtc : Option (Instant .utc))
+    (projection : String) (asset : Name .asset) (valuationBasis : String)
+    (prospectiveAct : Option ScopedName) (rule : RevisionRule) (val : ℚ) : Prop :=
+  match rule with
+  | .appendOnly =>
+    h.attestsAccountState account atUtc projection asset valuationBasis prospectiveAct val
+  | .latestBySequence =>
+    ∃ k n, k.atUtc = atUtc ∧ k.seq = some n ∧
+      (k, KeeperEntry.attestation projection asset valuationBasis val prospectiveAct) ∈
+        h (.keeper account) ∧
+      (∀ k' n' val', k'.atUtc = atUtc → k'.seq = some n' →
+        (k', KeeperEntry.attestation projection asset valuationBasis val' prospectiveAct) ∈
+          h (.keeper account) →
+        n' ≤ n ∧ (n' = n → val' = val))
+  | .latestBySourceClock _ | .revisesByKey _ =>
+    h.admissibleAccountState account atUtc projection asset valuationBasis prospectiveAct val
+
+/-- Canonical role name for the account keeper in `PartiesEntry.roleAssigned`. -/
+def keeperRoleName : Name .role := ⟨⟨"schema", "keeper"⟩⟩
+
+/-- Writer attribution grounding against active agreement role assignments in `h`: whenever `h`'s
+constituting parties uniquely assign `p` to `keeperRoleName` for `account`, `attr.writerOf
+(.keeper account)` must equal `p` (preventing arbitrary writer maps from flipping force against
+the active agreement terms). -/
+def AttributionGrounded (attr : WriterAttribution) (h : History) : Prop :=
+  ∀ account p,
+    (∃ k t, (k, PartiesEntry.roleAssigned keeperRoleName p t) ∈ h (.parties account)) →
+    (∀ k' p' t', (k', PartiesEntry.roleAssigned keeperRoleName p' t') ∈ h (.parties account) →
+      p' = p) →
+    attr.writerOf (.keeper account) = p
+
+/-- A publicly usable constitutive `stateAttestation` in `view` attests `val` for the named account
+state functional at `atUtc`. -/
 def View.assertsAccountState (view : View) (account : Name .agreement)
     (atUtc : Option (Instant .utc)) (projection : String) (asset : Name .asset)
     (valuationBasis : String) (prospectiveAct : Option ScopedName) (val : ℚ) : Prop :=
-  ∃ sa key, view.usable sa ∧
+  ∃ sa key, view.publicUsable sa ∧
     forceOf view.attr sa.origin (.keeper account) = .constitutive ∧
     sa.assertion = .stateAttestation account key
       (.attestation projection asset valuationBasis val prospectiveAct) ∧
     key.atUtc = atUtc
 
-/-- Two usable constitutive keeper attestations disagree on the value of the same account state
-functional at the same valid instant, leaving resolution open until read-back. -/
+/-- Two publicly usable constitutive keeper attestations disagree on the value of the same account
+state functional at the same valid instant, leaving resolution open across competing values until
+a licensed revision or read-back settles it. -/
 def View.hasStateConflict (view : View) (account : Name .agreement)
     (atUtc : Option (Instant .utc)) (projection : String) (asset : Name .asset)
     (valuationBasis : String) (prospectiveAct : Option ScopedName) : Prop :=
@@ -631,24 +723,28 @@ def View.hasStateConflict (view : View) (account : Name .agreement)
 
 /-- An open job in `view` touches mechanism `m`, keeping whole-range closure open on `m`. -/
 def View.hasOpenJobOn (view : View) (m : Mechanism) : Prop :=
-  ∃ sa job, view.usable sa ∧ sa.assertion = .openJob job ∧ job.scope = m
+  ∃ sa job, view.publicUsable sa ∧ sa.assertion = .openJob job ∧ job.scope = m
 
 /-- A complete history `h` is compatible with `view` iff:
-1. `h` is a `LawfulHistory`;
-2. every non-conflicting usable constitutive occurrence, joint bundle member, or keeper
-   `stateAttestation` lies in `h`;
-3. every non-conflicting usable constitutive keeper `stateAttestation` constrains the named account
-   state functional `h.attestsAccountState` at its attested valid instant;
-4. for every usable constitutive `CoverageStatement` whose structured checkpoint licenses wholeness
-   under its protocol at `view.cut` (`cov.checkpoint.licensesWhole cov.protocol view.cut`), with no
-   open job on `cov.mechanism` and no key conflict in its covered key scope/window, every entry
-   `(k, e) ∈ h cov.mechanism` inside `cov.coversKey k` AND matching `cov.projection.matchesEntry e`
-   was constitutively observed in `view`.
+1. `h` is a `LawfulHistory` and `AttributionGrounded view.attr h` holds;
+2. every non-conflicting publicly usable constitutive occurrence, joint bundle member, or keeper
+   `stateAttestation` lies in `h` (preserving all issued reports, including distinct-key competing
+   attestations);
+3. every uncontested publicly usable constitutive keeper `stateAttestation` constrains the named
+   account state functional `h.attestsAccountState` at its attested valid instant (while contested
+   distinct-key attestations leave competing admissible resolutions open in `h.admissibleAccountState`
+   or resolvable under `h.resolvedAccountState`);
+4. for every publicly usable constitutive `CoverageStatement` whose authenticated checkpoint
+   licenses wholeness under its protocol against `view` (`cov.checkpoint.licensesWhole cov.protocol
+   view`), with no open job on `cov.mechanism` and no key conflict in its certainly-covered key
+   scope/window, every entry `(k, e) ∈ h cov.mechanism` inside `cov.coversKey k` AND matching
+   `cov.projection.matchesEntry e` was constitutively observed in `view`.
 
-Notice: reportive assertions (such as a relayed vendor feed) never force the target mechanism's
-log on their own; bridging them requires an explicit sourced hypothesis or law. -/
+Notice: `.queryHyp` assertions never enter `Compatible`, and reportive assertions (such as a
+relayed vendor feed) never force the target mechanism's log on their own. -/
 def Compatible (view : View) (h : History) : Prop :=
   LawfulHistory h ∧
+  AttributionGrounded view.attr h ∧
   (∀ m k e,
     view.assertsConstitutive m k e →
     ¬ view.hasConflict m k →
@@ -658,10 +754,10 @@ def Compatible (view : View) (h : History) : Prop :=
     ¬ view.hasStateConflict account atUtc proj asset basis act →
     h.attestsAccountState account atUtc proj asset basis act val) ∧
   (∀ sa cov,
-    view.usable sa →
+    view.publicUsable sa →
     sa.assertion = .coverage cov →
     forceOf view.attr sa.origin cov.mechanism = .constitutive →
-    cov.checkpoint.licensesWhole cov.protocol view.cut →
+    cov.checkpoint.licensesWhole cov.protocol view →
     ¬ view.hasOpenJobOn cov.mechanism →
     (∀ k, cov.coversKey k → ¬ view.hasConflict cov.mechanism k) →
     ∀ k e, (k, e) ∈ h cov.mechanism →
@@ -695,25 +791,27 @@ theorem established_of_trace {A : Type}
   exact congrArg Prod.fst hrun
 
 /-- **Eventual account (`eventual_account`).** Two views sharing the same writer attribution,
-the exact same set of usable assertions, and the exact same checkpoint wholeness status on usable
-coverage statements — regardless of the order in which records arrived on the tape — admit the
-exact same set of compatible histories and establish the exact same answers to every query. -/
+the exact same set of usable assertions, and the exact same checkpoint wholeness status on publicly
+usable coverage statements — regardless of the order in which records arrived on the tape — admit
+the exact same set of compatible histories and establish the exact same answers to every query. -/
 theorem eventual_account (v₁ v₂ : View)
     (hattr : v₁.attr = v₂.attr)
     (husable : ∀ sa, v₁.usable sa ↔ v₂.usable sa)
-    (hck : ∀ sa cov, v₁.usable sa → sa.assertion = .coverage cov →
-      (cov.checkpoint.licensesWhole cov.protocol v₁.cut ↔
-       cov.checkpoint.licensesWhole cov.protocol v₂.cut)) :
+    (hck : ∀ sa cov, v₁.publicUsable sa → sa.assertion = .coverage cov →
+      (cov.checkpoint.licensesWhole cov.protocol v₁ ↔
+       cov.checkpoint.licensesWhole cov.protocol v₂)) :
     (∀ h, Compatible v₁ h ↔ Compatible v₂ h) ∧
     (∀ {A : Type} (q : History → A) (a : A), Established v₁ q a ↔ Established v₂ q a) := by
+  have hpub : ∀ sa, v₁.publicUsable sa ↔ v₂.publicUsable sa := fun sa =>
+    ⟨fun ⟨hu, hq⟩ => ⟨(husable sa).mp hu, hq⟩, fun ⟨hu, hq⟩ => ⟨(husable sa).mpr hu, hq⟩⟩
   have hassert : ∀ m k e, v₁.assertsConstitutive m k e ↔ v₂.assertsConstitutive m k e := by
     intro m k e
     unfold View.assertsConstitutive
     constructor
     · rintro ⟨sa, hu, hf, hmem⟩
-      exact ⟨sa, (husable sa).mp hu, hattr ▸ hf, hmem⟩
+      exact ⟨sa, (hpub sa).mp hu, hattr ▸ hf, hmem⟩
     · rintro ⟨sa, hu, hf, hmem⟩
-      exact ⟨sa, (husable sa).mpr hu, hattr.symm ▸ hf, hmem⟩
+      exact ⟨sa, (hpub sa).mpr hu, hattr.symm ▸ hf, hmem⟩
   have hconf : ∀ m k, v₁.hasConflict m k ↔ v₂.hasConflict m k := by
     intro m k
     unfold View.hasConflict
@@ -728,9 +826,9 @@ theorem eventual_account (v₁ v₂ : View)
     unfold View.assertsAccountState
     constructor
     · rintro ⟨sa, k, hu, hf, ha, ht⟩
-      exact ⟨sa, k, (husable sa).mp hu, hattr ▸ hf, ha, ht⟩
+      exact ⟨sa, k, (hpub sa).mp hu, hattr ▸ hf, ha, ht⟩
     · rintro ⟨sa, k, hu, hf, ha, ht⟩
-      exact ⟨sa, k, (husable sa).mpr hu, hattr.symm ▸ hf, ha, ht⟩
+      exact ⟨sa, k, (hpub sa).mpr hu, hattr.symm ▸ hf, ha, ht⟩
   have hsconf : ∀ acc t p a b act,
       v₁.hasStateConflict acc t p a b act ↔ v₂.hasStateConflict acc t p a b act := by
     intro acc t p a b act
@@ -745,40 +843,40 @@ theorem eventual_account (v₁ v₂ : View)
     unfold View.hasOpenJobOn
     constructor
     · rintro ⟨sa, job, hu, ha, hs⟩
-      exact ⟨sa, job, (husable sa).mp hu, ha, hs⟩
+      exact ⟨sa, job, (hpub sa).mp hu, ha, hs⟩
     · rintro ⟨sa, job, hu, ha, hs⟩
-      exact ⟨sa, job, (husable sa).mpr hu, ha, hs⟩
+      exact ⟨sa, job, (hpub sa).mpr hu, ha, hs⟩
   have hcompat : ∀ h, Compatible v₁ h ↔ Compatible v₂ h := by
     intro h
     unfold Compatible
     constructor
-    · rintro ⟨hlaw, hocc, hatt, hcov⟩
-      refine ⟨hlaw, ?_, ?_, ?_⟩
+    · rintro ⟨hlaw, hgr, hocc, hatt, hcov⟩
+      refine ⟨hlaw, hattr ▸ hgr, ?_, ?_, ?_⟩
       · intro m k e ha hnc
         exact hocc m k e ((hassert m k e).mpr ha) (fun hc => hnc ((hconf m k).mp hc))
       · intro acc t p a b act val ha hnc
         exact hatt acc t p a b act val ((hstate acc t p a b act val).mpr ha)
           (fun hc => hnc ((hsconf acc t p a b act).mp hc))
       · intro sa cov hu ha hf hlic hnoj hnoc k e hmem hr hproj
-        have hu1 : v₁.usable sa := (husable sa).mpr hu
-        have hlic1 : cov.checkpoint.licensesWhole cov.protocol v₁.cut :=
+        have hu1 : v₁.publicUsable sa := (hpub sa).mpr hu
+        have hlic1 : cov.checkpoint.licensesWhole cov.protocol v₁ :=
           (hck sa cov hu1 ha).mpr hlic
         have h1 := hcov sa cov hu1 ha (hattr.symm ▸ hf) hlic1
           (fun hj => hnoj ((hjob cov.mechanism).mp hj))
           (fun k' hr' hc => hnoc k' hr' ((hconf cov.mechanism k').mp hc))
           k e hmem hr hproj
         exact (hassert cov.mechanism k e).mp h1
-    · rintro ⟨hlaw, hocc, hatt, hcov⟩
-      refine ⟨hlaw, ?_, ?_, ?_⟩
+    · rintro ⟨hlaw, hgr, hocc, hatt, hcov⟩
+      refine ⟨hlaw, hattr.symm ▸ hgr, ?_, ?_, ?_⟩
       · intro m k e ha hnc
         exact hocc m k e ((hassert m k e).mp ha) (fun hc => hnc ((hconf m k).mpr hc))
       · intro acc t p a b act val ha hnc
         exact hatt acc t p a b act val ((hstate acc t p a b act val).mp ha)
           (fun hc => hnc ((hsconf acc t p a b act).mpr hc))
       · intro sa cov hu ha hf hlic hnoj hnoc k e hmem hr hproj
-        have hlic2 : cov.checkpoint.licensesWhole cov.protocol v₂.cut :=
+        have hlic2 : cov.checkpoint.licensesWhole cov.protocol v₂ :=
           (hck sa cov hu ha).mp hlic
-        have h2 := hcov sa cov ((husable sa).mp hu) ha (hattr ▸ hf) hlic2
+        have h2 := hcov sa cov ((hpub sa).mp hu) ha (hattr ▸ hf) hlic2
           (fun hj => hnoj ((hjob cov.mechanism).mpr hj))
           (fun k' hr' hc => hnoc k' hr' ((hconf cov.mechanism k').mpr hc))
           k e hmem hr hproj
@@ -792,10 +890,12 @@ theorem eventual_account (v₁ v₂ : View)
   · rintro ⟨⟨h₀, hh₀⟩, hall⟩
     exact ⟨⟨h₀, (hcompat h₀).mpr hh₀⟩, fun h hh => hall h ((hcompat h).mp hh)⟩
 
-/-! ## 6. Six wrong-system witnesses
+/-! ## 6. Wrong-system witnesses
 
 Each theorem exhibits a concrete failure of one rejected evidence shortcut against the contract
-above.
+above, including the six core witnesses and the hardening witnesses on cut authentication,
+whole-bucket window containment, query-hypothesis isolation, multi-key keeper state, and sourced
+writer grounding.
 -/
 
 section WrongSystemWitnesses
@@ -837,6 +937,11 @@ private theorem mem_of_hasEntry {h : History} {m : Mechanism} {k : EntryKey}
     {e : MechanismEntry m} (he : hasEntry h m k e = true) : (k, e) ∈ h m :=
   of_decide_eq_true he
 
+private def witnessPrefixCut (c : Cut) (n : Nat) : Option Cut :=
+  if n = 0 then some Cut.empty
+  else if n = c.next then some c
+  else none
+
 private theorem history_apply_other (h : History) (o : WorldOccurrence) (m : Mechanism)
     (hne : m ≠ o.1) : History.apply h o m = h m :=
   Function.update_of_ne hne _ _
@@ -857,6 +962,11 @@ private theorem lawful_empty : LawfulHistory History.empty := by
     · intro _ _ h; exact absurd h (Finset.notMem_empty _)
   · intro s _ _ _ h
     exact absurd h (Finset.notMem_empty _)
+
+private theorem grounded_empty (attr : WriterAttribution) :
+    AttributionGrounded attr History.empty := by
+  intro _ _ ⟨_, _, hmem⟩ _
+  exact absurd hmem (Finset.notMem_empty _)
 
 private theorem lawful_single_nonnormative (o : WorldOccurrence)
     (hnp : ∀ a, o.1 ≠ .parties a) (hni : ∀ s, o.1 ≠ .issuer s) :
@@ -887,6 +997,27 @@ private theorem lawful_single_nonnormative (o : WorldOccurrence)
       history_apply_other History.empty o (.issuer s) (fun h => hni s h.symm)
     rw [hempty] at h; exact absurd h (Finset.notMem_empty _)
 
+private theorem grounded_single_nonnormative (attr : WriterAttribution) (o : WorldOccurrence)
+    (hnp : ∀ a, o.1 ≠ .parties a) :
+    AttributionGrounded attr (History.apply History.empty o) := by
+  intro ag _ ⟨_, _, hmem⟩ _
+  have hempty : History.apply History.empty o (.parties ag) = ∅ :=
+    history_apply_other History.empty o (.parties ag) (fun h => hnp ag h.symm)
+  rw [hempty] at hmem
+  exact absurd hmem (Finset.notMem_empty _)
+
+private theorem grounded_double_nonnormative (attr : WriterAttribution) (o₁ o₂ : WorldOccurrence)
+    (hnp₁ : ∀ a, o₁.1 ≠ .parties a) (hnp₂ : ∀ a, o₂.1 ≠ .parties a) :
+    AttributionGrounded attr (History.apply (History.apply History.empty o₁) o₂) := by
+  intro ag _ ⟨_, _, hmem⟩ _
+  have he1 : History.apply (History.apply History.empty o₁) o₂ (.parties ag) =
+      History.apply History.empty o₁ (.parties ag) :=
+    history_apply_other _ o₂ (.parties ag) (fun h => hnp₂ ag h.symm)
+  have he2 : History.apply History.empty o₁ (.parties ag) = ∅ :=
+    history_apply_other History.empty o₁ (.parties ag) (fun h => hnp₁ ag h.symm)
+  rw [he1.trans he2] at hmem
+  exact absurd hmem (Finset.notMem_empty _)
+
 /-- **Witness 2 (Absent wire field read as `false`).** When a frame carries no
 `settlementPreliminaryFlag` assertion (empty view on that coordinate), two lawful histories — one
 preliminary (`some true`) and one final (`some false`) — are both compatible, so finality is NOT
@@ -894,7 +1025,7 @@ established. Coercing absence to `false` fabricates finality. -/
 theorem witness2_absent_field_does_not_establish_finality
     (attr : WriterAttribution) (a : Name .agreement) (prov : ProvisionId)
     (k : EntryKey) (unit : UnitSpec) :
-    let v : View := ⟨Cut.empty, attr, []⟩
+    let v : View := ⟨Cut.empty, [], witnessPrefixCut Cut.empty, attr, []⟩
     let ePrelim : ExerciseEntry := .fix 1 unit .nominal (some true) none none
     let eFinal  : ExerciseEntry := .fix 1 unit .nominal (some false) none none
     let hPrelim := History.apply History.empty ⟨.power a prov, (k, ePrelim)⟩
@@ -904,16 +1035,18 @@ theorem witness2_absent_field_does_not_establish_finality
   intro v ePrelim eFinal hPrelim hFinal
   have hp : Compatible v hPrelim := by
     refine ⟨lawful_single_nonnormative _ (fun _ h => by cases h) (fun _ h => by cases h),
+      grounded_single_nonnormative attr _ (fun _ h => by cases h),
       ?_, ?_, ?_⟩
-    · intro _ _ _ ⟨_, ⟨hmem, _, _⟩, _, _⟩ _; simp [v] at hmem
-    · intro _ _ _ _ _ _ _ ⟨_, _, ⟨hmem, _, _⟩, _, _, _⟩ _; simp [v] at hmem
-    · intro _ _ ⟨hmem, _, _⟩; simp [v] at hmem
+    · intro _ _ _ ⟨_, ⟨⟨hmem, _, _⟩, _⟩, _, _⟩ _; simp [v] at hmem
+    · intro _ _ _ _ _ _ _ ⟨_, _, ⟨⟨hmem, _, _⟩, _⟩, _, _, _⟩ _; simp [v] at hmem
+    · intro _ _ ⟨⟨hmem, _, _⟩, _⟩; simp [v] at hmem
   have hf : Compatible v hFinal := by
     refine ⟨lawful_single_nonnormative _ (fun _ h => by cases h) (fun _ h => by cases h),
+      grounded_single_nonnormative attr _ (fun _ h => by cases h),
       ?_, ?_, ?_⟩
-    · intro _ _ _ ⟨_, ⟨hmem, _, _⟩, _, _⟩ _; simp [v] at hmem
-    · intro _ _ _ _ _ _ _ ⟨_, _, ⟨hmem, _, _⟩, _, _, _⟩ _; simp [v] at hmem
-    · intro _ _ ⟨hmem, _, _⟩; simp [v] at hmem
+    · intro _ _ _ ⟨_, ⟨⟨hmem, _, _⟩, _⟩, _, _⟩ _; simp [v] at hmem
+    · intro _ _ _ _ _ _ _ ⟨_, _, ⟨⟨hmem, _, _⟩, _⟩, _, _, _⟩ _; simp [v] at hmem
+    · intro _ _ ⟨⟨hmem, _, _⟩, _⟩; simp [v] at hmem
   refine ⟨hp, hf, ?_⟩
   intro ⟨_, hall⟩
   have h1 := hall hPrelim hp
@@ -939,7 +1072,7 @@ theorem witness3_daily_mark_does_not_establish_settlement
     let markOcc : WorldOccurrence := ⟨.venue a, (kMark, markEntry)⟩
     let sa : StampedAssertion :=
       ⟨.occurrence markOcc none, 0, attr.writerOf (.venue a), ⟨"r", "mark"⟩, .recordObs, 1, []⟩
-    let v : View := ⟨⟨1, Digest.zero⟩, attr, [sa]⟩
+    let v : View := ⟨⟨1, Digest.zero⟩, [], witnessPrefixCut ⟨1, Digest.zero⟩, attr, [sa]⟩
     let eZero : ExerciseEntry := .fix 0 unit .nominal (some false) none none
     let eOne  : ExerciseEntry := .fix 1 unit .nominal (some false) none none
     let hZero := History.apply (History.apply History.empty markOcc) ⟨.power a prov, (kFix, eZero)⟩
@@ -993,8 +1126,11 @@ theorem witness3_daily_mark_does_not_establish_settlement
   have hCompat : ∀ (e : ExerciseEntry),
       Compatible v (History.apply (History.apply History.empty markOcc) ⟨.power a prov, (kFix, e)⟩) := by
     intro e
-    refine ⟨hLaw e, ?_, ?_, ?_⟩
-    · intro m k' e' ⟨sa', ⟨hmem, _, _⟩, _, hcase⟩ _
+    refine ⟨hLaw e,
+      grounded_double_nonnormative attr markOcc ⟨.power a prov, (kFix, e)⟩
+        (fun _ h => by cases h) (fun _ h => by cases h),
+      ?_, ?_, ?_⟩
+    · intro m k' e' ⟨sa', ⟨⟨hmem, _, _⟩, _⟩, _, hcase⟩ _
       simp only [v, List.mem_singleton] at hmem
       subst hmem
       rcases hcase with ⟨t, heq⟩ | ⟨occs, t, heq, _⟩ | ⟨acc, ke, heq, _⟩
@@ -1007,11 +1143,11 @@ theorem witness3_daily_mark_does_not_establish_settlement
           ⟨.power a prov, (kFix, e)⟩ (.venue a) (kMark, markEntry)).mpr (Or.inl hm1)
       · cases heq
       · cases heq
-    · intro _ _ _ _ _ _ _ ⟨sa', _, ⟨hmem, _, _⟩, _, ha, _⟩ _
+    · intro _ _ _ _ _ _ _ ⟨sa', _, ⟨⟨hmem, _, _⟩, _⟩, _, ha, _⟩ _
       simp only [v, List.mem_singleton] at hmem
       subst hmem
       cases ha
-    · intro sa' cov ⟨hmem, _, _⟩ ha
+    · intro sa' cov ⟨⟨hmem, _, _⟩, _⟩ ha
       simp only [v, List.mem_singleton] at hmem
       subst hmem
       cases ha
@@ -1046,7 +1182,7 @@ theorem witness4_sampled_channel_does_not_establish_absence
         .partialOnly "keep-1-in-20" ⟨1, Digest.zero⟩⟩
     let sa : StampedAssertion :=
       ⟨.coverage cov, 0, attr.writerOf (.power a prov), ⟨"r", "cov"⟩, .recordObs, 1, []⟩
-    let v : View := ⟨⟨1, Digest.zero⟩, attr, [sa]⟩
+    let v : View := ⟨⟨1, Digest.zero⟩, [], witnessPrefixCut ⟨1, Digest.zero⟩, attr, [sa]⟩
     let hNonEmpty := History.apply History.empty ⟨.power a prov, (k, e)⟩
     cov.protocol.canEstablishWhole = false ∧
     Compatible v History.empty ∧
@@ -1054,25 +1190,26 @@ theorem witness4_sampled_channel_does_not_establish_absence
     ¬ Established v (fun h => decide (h (.power a prov) = ∅)) true := by
   intro cov sa v hNonEmpty
   have hcan : cov.protocol.canEstablishWhole = false := rfl
-  have hCompatOf : ∀ h, LawfulHistory h → Compatible v h := by
-    intro h hlaw
-    refine ⟨hlaw, ?_, ?_, ?_⟩
-    · intro _ _ _ ⟨sa', ⟨hmem, _, _⟩, _, hcase⟩ _
+  have hCompatOf : ∀ h, LawfulHistory h → AttributionGrounded attr h → Compatible v h := by
+    intro h hlaw hgr
+    refine ⟨hlaw, hgr, ?_, ?_, ?_⟩
+    · intro _ _ _ ⟨sa', ⟨⟨hmem, _, _⟩, _⟩, _, hcase⟩ _
       simp only [v, List.mem_singleton] at hmem
       subst hmem
       rcases hcase with ⟨_, heq⟩ | ⟨_, _, heq, _⟩ | ⟨_, _, heq, _⟩ <;> cases heq
-    · intro _ _ _ _ _ _ _ ⟨sa', _, ⟨hmem, _, _⟩, _, ha, _⟩ _
+    · intro _ _ _ _ _ _ _ ⟨sa', _, ⟨⟨hmem, _, _⟩, _⟩, _, ha, _⟩ _
       simp only [v, List.mem_singleton] at hmem
       subst hmem
       cases ha
-    · intro sa' cov' ⟨hmem, _, _⟩ ha _ hlic
+    · intro sa' cov' ⟨⟨hmem, _, _⟩, _⟩ ha _ hlic
       simp only [v, List.mem_singleton] at hmem
       subst hmem
       cases ha
       exact False.elim hlic
-  have hempty := hCompatOf History.empty lawful_empty
+  have hempty := hCompatOf History.empty lawful_empty (grounded_empty attr)
   have hne := hCompatOf hNonEmpty
     (lawful_single_nonnormative _ (fun _ h => by cases h) (fun _ h => by cases h))
+    (grounded_single_nonnormative attr _ (fun _ h => by cases h))
   refine ⟨hcan, hempty, hne, ?_⟩
   intro ⟨_, hall⟩
   have h1 := hall hNonEmpty hne
@@ -1112,7 +1249,7 @@ theorem witness6_relayed_report_is_reportive
     let eActual : ReportEntry := ⟨101, unit, none⟩
     let sa : StampedAssertion :=
       ⟨.occurrence ⟨m, (k, eRelay)⟩ none, 0, relay, ⟨"r", "relay"⟩, .recordObs, 1, []⟩
-    let v : View := ⟨⟨1, Digest.zero⟩, attr, [sa]⟩
+    let v : View := ⟨⟨1, Digest.zero⟩, [], witnessPrefixCut ⟨1, Digest.zero⟩, attr, [sa]⟩
     let hSame := History.apply History.empty ⟨m, (k, eRelay)⟩
     let hDiff := History.apply History.empty ⟨m, (k, eActual)⟩
     forceOf attr relay m = .reportive ∧
@@ -1125,8 +1262,9 @@ theorem witness6_relayed_report_is_reportive
   have hCompatOf : ∀ (e : ReportEntry), Compatible v (History.apply History.empty ⟨m, (k, e)⟩) := by
     intro e
     refine ⟨lawful_single_nonnormative ⟨m, (k, e)⟩ (fun _ h => by cases h) (fun _ h => by cases h),
+      grounded_single_nonnormative attr ⟨m, (k, e)⟩ (fun _ h => by cases h),
       ?_, ?_, ?_⟩
-    · intro m' k' e' ⟨sa', ⟨hmem, _, _⟩, hf, hcase⟩ _
+    · intro m' k' e' ⟨sa', ⟨⟨hmem, _, _⟩, _⟩, hf, hcase⟩ _
       simp only [v, List.mem_singleton] at hmem
       subst hmem
       rcases hcase with ⟨_, heq⟩ | ⟨_, _, heq, _⟩ | ⟨_, _, heq, _⟩
@@ -1138,11 +1276,11 @@ theorem witness6_relayed_report_is_reportive
         cases hf
       · cases heq
       · cases heq
-    · intro _ _ _ _ _ _ _ ⟨sa', _, ⟨hmem, _, _⟩, _, ha, _⟩ _
+    · intro _ _ _ _ _ _ _ ⟨sa', _, ⟨⟨hmem, _, _⟩, _⟩, _, ha, _⟩ _
       simp only [v, List.mem_singleton] at hmem
       subst hmem
       cases ha
-    · intro sa' cov ⟨hmem, _, _⟩ ha
+    · intro sa' cov ⟨⟨hmem, _, _⟩, _⟩ ha
       simp only [v, List.mem_singleton] at hmem
       subst hmem
       cases ha
@@ -1170,8 +1308,8 @@ theorem view_receipt_does_not_establish_availability
     (attr : WriterAttribution) (o : WorldOccurrence) :
     let sa : StampedAssertion :=
       ⟨.occurrence o none, 8, attr.writerOf o.1, ⟨"r", "rel"⟩, .recordObs, 20, []⟩
-    let v10 : View := ⟨⟨10, Digest.zero⟩, attr, [sa]⟩
-    let v20 : View := ⟨⟨20, Digest.zero⟩, attr, [sa]⟩
+    let v10 : View := ⟨⟨10, Digest.zero⟩, [], witnessPrefixCut ⟨10, Digest.zero⟩, attr, [sa]⟩
+    let v20 : View := ⟨⟨20, Digest.zero⟩, [], witnessPrefixCut ⟨20, Digest.zero⟩, attr, [sa]⟩
     sa.recordSeq < v10.cut.next ∧ ¬ v10.usable sa ∧ v20.usable sa := by
   intro sa v10 v20
   refine ⟨by show (8 : Nat) < 10; decide, ?_, ?_⟩
@@ -1197,7 +1335,7 @@ theorem view_conflict_under_whole_coverage_leaves_resolution_open
       ⟨m, ProjectionSpec.all m "determination", fun _ => true, TimeWindow.all,
         .requestResponse, .completedExchange ⟨"req", "1"⟩ ⟨3, Digest.zero⟩⟩
     let saCov : StampedAssertion := ⟨.coverage cov, 2, w, ⟨"r", "cov"⟩, .recordObs, 3, []⟩
-    let v : View := ⟨⟨3, Digest.zero⟩, attr, [sa₁, sa₂, saCov]⟩
+    let v : View := ⟨⟨3, Digest.zero⟩, [], witnessPrefixCut ⟨3, Digest.zero⟩, attr, [sa₁, sa₂, saCov]⟩
     let h₁ := History.apply History.empty ⟨m, (k, e₁)⟩
     let h₂ := History.apply History.empty ⟨m, (k, e₂)⟩
     v.hasConflict m k ∧ Compatible v h₁ ∧ Compatible v h₂ ∧
@@ -1211,17 +1349,18 @@ theorem view_conflict_under_whole_coverage_leaves_resolution_open
       cases heq
     norm_num at this
   have ha₁ : v.assertsConstitutive m k e₁ :=
-    ⟨sa₁, ⟨by simp [v], by show (0 : Nat) < 3; decide, by show (1 : Nat) ≤ 3; decide⟩,
+    ⟨sa₁, ⟨⟨by simp [v], by show (0 : Nat) < 3; decide, by show (1 : Nat) ≤ 3; decide⟩, by intro h; cases h⟩,
       hf, Or.inl ⟨none, rfl⟩⟩
   have ha₂ : v.assertsConstitutive m k e₂ :=
-    ⟨sa₂, ⟨by simp [v], by show (1 : Nat) < 3; decide, by show (2 : Nat) ≤ 3; decide⟩,
+    ⟨sa₂, ⟨⟨by simp [v], by show (1 : Nat) < 3; decide, by show (2 : Nat) ≤ 3; decide⟩, by intro h; cases h⟩,
       hf, Or.inl ⟨none, rfl⟩⟩
   have hconf : v.hasConflict m k := ⟨e₁, e₂, ha₁, ha₂, hne⟩
   have hCompatOf : ∀ (e : ExerciseEntry), Compatible v (History.apply History.empty ⟨m, (k, e)⟩) := by
     intro e
     refine ⟨lawful_single_nonnormative ⟨m, (k, e)⟩ (fun _ h => by cases h) (fun _ h => by cases h),
+      grounded_single_nonnormative attr ⟨m, (k, e)⟩ (fun _ h => by cases h),
       ?_, ?_, ?_⟩
-    · intro m' k' e' ⟨sa', ⟨hmem, _, _⟩, _, hcase⟩ hnc
+    · intro m' k' e' ⟨sa', ⟨⟨hmem, _, _⟩, _⟩, _, hcase⟩ hnc
       simp only [v, List.mem_cons, List.not_mem_nil, or_false] at hmem
       rcases hmem with rfl | rfl | rfl
       · rcases hcase with ⟨_, heq⟩ | ⟨_, _, heq, _⟩ | ⟨_, _, heq, _⟩
@@ -1245,10 +1384,10 @@ theorem view_conflict_under_whole_coverage_leaves_resolution_open
         · cases heq
         · cases heq
       · rcases hcase with ⟨_, heq⟩ | ⟨_, _, heq, _⟩ | ⟨_, _, heq, _⟩ <;> cases heq
-    · intro _ _ _ _ _ _ _ ⟨sa', _, ⟨hmem, _, _⟩, _, ha, _⟩ _
+    · intro _ _ _ _ _ _ _ ⟨sa', _, ⟨⟨hmem, _, _⟩, _⟩, _, ha, _⟩ _
       simp only [v, List.mem_cons, List.not_mem_nil, or_false] at hmem
       rcases hmem with rfl | rfl | rfl <;> cases ha
-    · intro sa' cov' ⟨hmem, _, _⟩ ha _ _ _ hnoc
+    · intro sa' cov' ⟨⟨hmem, _, _⟩, _⟩ ha _ _ _ hnoc
       simp only [v, List.mem_cons, List.not_mem_nil, or_false] at hmem
       rcases hmem with rfl | rfl | rfl
       · cases ha
@@ -1281,7 +1420,7 @@ theorem constitutive_stateAttestation_excludes_disagreeing_history
     let sa : StampedAssertion :=
       ⟨.stateAttestation account k e100, 0, attr.writerOf (.keeper account),
         ⟨"r", "bal"⟩, .recordObs, 1, []⟩
-    let v : View := ⟨⟨1, Digest.zero⟩, attr, [sa]⟩
+    let v : View := ⟨⟨1, Digest.zero⟩, [], witnessPrefixCut ⟨1, Digest.zero⟩, attr, [sa]⟩
     let h100 := History.apply History.empty ⟨.keeper account, (k, e100)⟩
     let h50  := History.apply History.empty ⟨.keeper account, (k, e50)⟩
     Compatible v h100 ∧
@@ -1292,10 +1431,10 @@ theorem constitutive_stateAttestation_excludes_disagreeing_history
   have hf : forceOf attr (attr.writerOf (.keeper account)) (.keeper account) = .constitutive :=
     (forceOf_eq_constitutive_iff attr _ _).mpr rfl
   have hsa : v.assertsAccountState account k.atUtc "available_funds" asset "cash" none 100 :=
-    ⟨sa, k, ⟨by simp [v], by show (0 : Nat) < 1; decide, by show (1 : Nat) ≤ 1; decide⟩,
+    ⟨sa, k, ⟨⟨by simp [v], by show (0 : Nat) < 1; decide, by show (1 : Nat) ≤ 1; decide⟩, by intro h; cases h⟩,
       hf, rfl, rfl⟩
   have hnoStateConf : ¬ v.hasStateConflict account k.atUtc "available_funds" asset "cash" none := by
-    rintro ⟨v₁, v₂, ⟨sa₁, k₁, ⟨hm1, _, _⟩, _, ha1, _⟩, ⟨sa₂, k₂, ⟨hm2, _, _⟩, _, ha2, _⟩, hne⟩
+    rintro ⟨v₁, v₂, ⟨sa₁, k₁, ⟨⟨hm1, _, _⟩, _⟩, _, ha1, _⟩, ⟨sa₂, k₂, ⟨⟨hm2, _, _⟩, _⟩, _, ha2, _⟩, hne⟩
     simp only [v, List.mem_singleton] at hm1 hm2
     subst hm1; subst hm2
     have hv1 : v₁ = 100 := by
@@ -1311,11 +1450,13 @@ theorem constitutive_stateAttestation_excludes_disagreeing_history
     exact hne (hv1.trans hv2.symm)
   have hAll : ∀ h, Compatible v h →
       h.attestsAccountState account k.atUtc "available_funds" asset "cash" none 100 :=
-    fun h hc => hc.2.2.1 account k.atUtc "available_funds" asset "cash" none 100 hsa hnoStateConf
+    fun h hc => hc.2.2.2.1 account k.atUtc "available_funds" asset "cash" none 100 hsa hnoStateConf
   have hc100 : Compatible v h100 := by
     refine ⟨lawful_single_nonnormative ⟨.keeper account, (k, e100)⟩
-      (fun _ h => by cases h) (fun _ h => by cases h), ?_, ?_, ?_⟩
-    · intro m k' e' ⟨sa', ⟨hmem, _, _⟩, _, hcase⟩ _
+      (fun _ h => by cases h) (fun _ h => by cases h),
+      grounded_single_nonnormative attr ⟨.keeper account, (k, e100)⟩ (fun _ h => by cases h),
+      ?_, ?_, ?_⟩
+    · intro m k' e' ⟨sa', ⟨⟨hmem, _, _⟩, _⟩, _, hcase⟩ _
       simp only [v, List.mem_singleton] at hmem
       subst hmem
       rcases hcase with ⟨_, heq⟩ | ⟨_, _, heq, _⟩ | ⟨acc, ke, heq, hocc⟩
@@ -1326,7 +1467,7 @@ theorem constitutive_stateAttestation_excludes_disagreeing_history
         cases hocc
         exact (mem_history_apply History.empty ⟨.keeper account, (k, e100)⟩
           (.keeper account) (k, e100)).mpr (Or.inr rfl)
-    · intro acc t p a b act val ⟨sa', k', ⟨hmem, _, _⟩, _, ha, ht⟩ _
+    · intro acc t p a b act val ⟨sa', k', ⟨⟨hmem, _, _⟩, _⟩, _, ha, ht⟩ _
       simp only [v, List.mem_singleton] at hmem
       subst hmem
       injection ha with hacc hk' he
@@ -1345,7 +1486,7 @@ theorem constitutive_stateAttestation_excludes_disagreeing_history
           congrArg Prod.snd hpair
         dsimp only [e100] at hke
         injection hke
-    · intro sa' cov ⟨hmem, _, _⟩ ha
+    · intro sa' cov ⟨⟨hmem, _, _⟩, _⟩ ha
       simp only [v, List.mem_singleton] at hmem
       subst hmem
       cases ha
@@ -1362,8 +1503,9 @@ theorem constitutive_stateAttestation_excludes_disagreeing_history
     norm_num at hEq
 
 /-- **Projection-scoped coverage leaves unrelated projections open.** Whole-range coverage on the
-`"trades"` projection of a venue listing leaves unobserved `VenueEntry.fill` entries on the same
-listing compatible, never falsely closing fills from trade-feed coverage. -/
+`"trades"` projection of a venue listing (with an authenticated checkpoint cut and an opened stream
+on the tape prefix) leaves unobserved `VenueEntry.fill` entries on the same listing compatible,
+never falsely closing fills from trade-feed coverage. -/
 theorem projection_coverage_leaves_other_projection_open
     (attr : WriterAttribution) (listing : Name .agreement)
     (k : EntryKey) (fillEntry : VenueEntry)
@@ -1371,29 +1513,42 @@ theorem projection_coverage_leaves_other_projection_open
     let m := Mechanism.venue listing
     let tradesOnly : ProjectionSpec m :=
       ⟨"trades", fun e => match e with | .trade .. => true | _ => false⟩
+    let openedRec : Record :=
+      ⟨0, ⟨0, 0⟩, .opened ⟨⟨0⟩, "venue", "trades", .unstated⟩⟩
+    let ck : Cut := ⟨1, Digest.zero⟩
     let cov : CoverageStatement :=
       ⟨m, tradesOnly, fun _ => true, TimeWindow.all,
         .perSubscriptionSeq ["sid"] ["seq"],
-        .contiguousSequence ⟨1⟩ 1 10 10 0 0 ⟨1, Digest.zero⟩⟩
+        .contiguousSequence ⟨0⟩ 1 10 10 0 0 ck⟩
     let sa : StampedAssertion :=
       ⟨.coverage cov, 0, attr.writerOf m, ⟨"r", "trades-cov"⟩, .recordObs, 1, []⟩
-    let v : View := ⟨⟨1, Digest.zero⟩, attr, [sa]⟩
+    let v : View := ⟨ck, [openedRec], witnessPrefixCut ck, attr, [sa]⟩
     let hWithFill := History.apply History.empty ⟨m, (k, fillEntry)⟩
-    cov.checkpoint.licensesWhole cov.protocol v.cut ∧
+    cov.checkpoint.licensesWhole cov.protocol v ∧
     Compatible v hWithFill := by
-  intro m tradesOnly cov sa v hWithFill
-  refine ⟨⟨by decide, by decide, rfl, rfl, by show (1 : Nat) ≤ 1; decide⟩, ?_⟩
+  intro m tradesOnly openedRec ck cov sa v hWithFill
+  have hAuth : v.authenticatedCut ck := by
+    refine ⟨?_, ?_, le_refl _, ?_⟩
+    · simp [v, witnessPrefixCut]
+    · simp [v, witnessPrefixCut, ck]
+    · simp [v, witnessPrefixCut, ck]
+  have hOpened : v.streamOpenedBefore ⟨0⟩ ck.next :=
+    ⟨openedRec, by simp [v], by show (0 : Nat) < 1; decide,
+      ⟨⟨⟨0⟩, "venue", "trades", .unstated⟩, rfl, rfl⟩⟩
+  refine ⟨⟨by decide, by decide, rfl, rfl, hAuth, hOpened⟩, ?_⟩
   refine ⟨lawful_single_nonnormative ⟨m, (k, fillEntry)⟩
-    (fun _ h => by cases h) (fun _ h => by cases h), ?_, ?_, ?_⟩
-  · intro _ _ _ ⟨sa', ⟨hmem, _, _⟩, _, hcase⟩ _
+    (fun _ h => by cases h) (fun _ h => by cases h),
+    grounded_single_nonnormative attr ⟨m, (k, fillEntry)⟩ (fun _ h => by cases h),
+    ?_, ?_, ?_⟩
+  · intro _ _ _ ⟨sa', ⟨⟨hmem, _, _⟩, _⟩, _, hcase⟩ _
     simp only [v, List.mem_singleton] at hmem
     subst hmem
     rcases hcase with ⟨_, heq⟩ | ⟨_, _, heq, _⟩ | ⟨_, _, heq, _⟩ <;> cases heq
-  · intro _ _ _ _ _ _ _ ⟨sa', _, ⟨hmem, _, _⟩, _, ha, _⟩ _
+  · intro _ _ _ _ _ _ _ ⟨sa', _, ⟨⟨hmem, _, _⟩, _⟩, _, ha, _⟩ _
     simp only [v, List.mem_singleton] at hmem
     subst hmem
     cases ha
-  · intro sa' cov' ⟨hmem, _, _⟩ ha _ _ _ _ k' e' hmem' _ hproj
+  · intro sa' cov' ⟨⟨hmem, _, _⟩, _⟩ ha _ _ _ _ k' e' hmem' _ hproj
     simp only [v, List.mem_singleton] at hmem
     subst hmem
     cases ha
@@ -1417,30 +1572,353 @@ theorem sequence_breaks_do_not_license_whole_coverage
         .contiguousSequence ⟨1⟩ 1 10 10 1 0 ⟨1, Digest.zero⟩⟩
     let sa : StampedAssertion :=
       ⟨.coverage cov, 0, attr.writerOf m, ⟨"r", "broken-seq"⟩, .recordObs, 1, []⟩
-    let v : View := ⟨⟨1, Digest.zero⟩, attr, [sa]⟩
+    let v : View := ⟨⟨1, Digest.zero⟩, [], witnessPrefixCut ⟨1, Digest.zero⟩, attr, [sa]⟩
     let hUnseen := History.apply History.empty ⟨m, (k, e)⟩
-    ¬ cov.checkpoint.licensesWhole cov.protocol v.cut ∧
+    ¬ cov.checkpoint.licensesWhole cov.protocol v ∧
     Compatible v hUnseen := by
   intro m cov sa v hUnseen
-  have hNotLic : ¬ cov.checkpoint.licensesWhole cov.protocol v.cut := by
-    rintro ⟨_, _, hbr, _, _⟩
+  have hNotLic : ¬ cov.checkpoint.licensesWhole cov.protocol v := by
+    rintro ⟨_, _, hbr, _, _, _⟩
     exact Nat.succ_ne_zero 0 hbr
   refine ⟨hNotLic, ?_⟩
   refine ⟨lawful_single_nonnormative ⟨m, (k, e)⟩
-    (fun _ h => by cases h) (fun _ h => by cases h), ?_, ?_, ?_⟩
-  · intro _ _ _ ⟨sa', ⟨hmem, _, _⟩, _, hcase⟩ _
+    (fun _ h => by cases h) (fun _ h => by cases h),
+    grounded_single_nonnormative attr ⟨m, (k, e)⟩ (fun _ h => by cases h),
+    ?_, ?_, ?_⟩
+  · intro _ _ _ ⟨sa', ⟨⟨hmem, _, _⟩, _⟩, _, hcase⟩ _
     simp only [v, List.mem_singleton] at hmem
     subst hmem
     rcases hcase with ⟨_, heq⟩ | ⟨_, _, heq, _⟩ | ⟨_, _, heq, _⟩ <;> cases heq
-  · intro _ _ _ _ _ _ _ ⟨sa', _, ⟨hmem, _, _⟩, _, ha, _⟩ _
+  · intro _ _ _ _ _ _ _ ⟨sa', _, ⟨⟨hmem, _, _⟩, _⟩, _, ha, _⟩ _
     simp only [v, List.mem_singleton] at hmem
     subst hmem
     cases ha
-  · intro sa' cov' ⟨hmem, _, _⟩ ha _ hlic
+  · intro sa' cov' ⟨⟨hmem, _, _⟩, _⟩ ha _ hlic
     simp only [v, List.mem_singleton] at hmem
     subst hmem
     cases ha
     exact absurd hlic hNotLic
+
+/-- **Foreign checkpoint digest and absent stream cannot license whole coverage.** Even at the
+exact same ordinal (`1`), a checkpoint with a foreign digest (`digest ≠ Digest.zero`) fails
+`view.authenticatedCut`, and an absent stream (`StreamId := ⟨999⟩`) fails `view.streamOpenedBefore`,
+so neither can close a mechanism log empty. -/
+theorem foreign_checkpoint_does_not_license_whole
+    (attr : WriterAttribution) (listing : Name .agreement) (digest : Digest)
+    (hforeign : digest ≠ Digest.zero) (k : EntryKey) (e : VenueEntry) :
+    let m := Mechanism.venue listing
+    let foreignCk : Cut := ⟨1, digest⟩
+    let openedRec : Record :=
+      ⟨0, ⟨0, 0⟩, .opened ⟨⟨0⟩, "venue", "trades", .unstated⟩⟩
+    let v : View :=
+      ⟨⟨1, Digest.zero⟩, [openedRec], witnessPrefixCut ⟨1, Digest.zero⟩, attr, []⟩
+    let covForeignDigest : CoverageStatement :=
+      ⟨m, ProjectionSpec.all m "whole", fun _ => true, TimeWindow.all,
+        .perSubscriptionSeq ["sid"] ["seq"],
+        .contiguousSequence ⟨0⟩ 42 42 1 0 0 foreignCk⟩
+    let covAbsentStream : CoverageStatement :=
+      ⟨m, ProjectionSpec.all m "whole", fun _ => true, TimeWindow.all,
+        .perSubscriptionSeq ["sid"] ["seq"],
+        .contiguousSequence ⟨999⟩ 42 42 1 0 0 ⟨1, Digest.zero⟩⟩
+    let saForeign : StampedAssertion :=
+      ⟨.coverage covForeignDigest, 0, attr.writerOf m, ⟨"r", "foreign"⟩, .recordObs, 1, []⟩
+    let vForeign : View :=
+      ⟨⟨1, Digest.zero⟩, [openedRec], witnessPrefixCut ⟨1, Digest.zero⟩, attr, [saForeign]⟩
+    let hUnseen := History.apply History.empty ⟨m, (k, e)⟩
+    ¬ covForeignDigest.checkpoint.licensesWhole covForeignDigest.protocol vForeign ∧
+    ¬ covAbsentStream.checkpoint.licensesWhole covAbsentStream.protocol v ∧
+    Compatible vForeign hUnseen ∧
+    ¬ Established vForeign (fun h => h m) ∅ := by
+  intro m foreignCk openedRec v covForeignDigest covAbsentStream saForeign vForeign hUnseen
+  have hNoForeign : ¬ covForeignDigest.checkpoint.licensesWhole covForeignDigest.protocol vForeign := by
+    rintro ⟨_, _, _, _, ⟨_, _, _, hEq⟩, _⟩
+    simp only [vForeign, witnessPrefixCut, foreignCk] at hEq
+    have hCut : (⟨1, Digest.zero⟩ : Cut) = ⟨1, digest⟩ := Option.some.inj hEq
+    exact hforeign (congrArg Cut.digest hCut).symm
+  have hNoAbsent : ¬ covAbsentStream.checkpoint.licensesWhole covAbsentStream.protocol v := by
+    rintro ⟨_, _, _, _, _, ⟨r, hr, _, _, _, hsid⟩⟩
+    simp only [v, List.mem_singleton] at hr
+    subst hr
+    have hSeq : (999 : Nat) = 0 := congrArg StreamId.seq hsid
+    omega
+  have hCompat : Compatible vForeign hUnseen := by
+    refine ⟨lawful_single_nonnormative ⟨m, (k, e)⟩ (fun _ h => by cases h) (fun _ h => by cases h),
+      grounded_single_nonnormative attr ⟨m, (k, e)⟩ (fun _ h => by cases h),
+      ?_, ?_, ?_⟩
+    · intro _ _ _ ⟨sa', ⟨⟨hmem, _, _⟩, _⟩, _, hcase⟩ _
+      simp only [vForeign, List.mem_singleton] at hmem
+      subst hmem
+      rcases hcase with ⟨_, heq⟩ | ⟨_, _, heq, _⟩ | ⟨_, _, heq, _⟩ <;> cases heq
+    · intro _ _ _ _ _ _ _ ⟨sa', _, ⟨⟨hmem, _, _⟩, _⟩, _, ha, _⟩ _
+      simp only [vForeign, List.mem_singleton] at hmem
+      subst hmem
+      cases ha
+    · intro sa' cov' ⟨⟨hmem, _, _⟩, _⟩ ha _ hlic
+      simp only [vForeign, List.mem_singleton] at hmem
+      subst hmem
+      cases ha
+      exact absurd hlic hNoForeign
+  refine ⟨hNoForeign, hNoAbsent, hCompat, ?_⟩
+  intro ⟨_, hall⟩
+  have hEmpty : hUnseen m = ∅ := hall hUnseen hCompat
+  have hMem : (k, e) ∈ hUnseen m :=
+    (mem_history_apply History.empty ⟨m, (k, e)⟩ m (k, e)).mpr (Or.inr rfl)
+  rw [hEmpty] at hMem
+  exact Finset.notMem_empty _ hMem
+
+/-- **Whole-bucket containment rejects coarse buckets straddling either boundary.** A precision
+bucket `[9, 11)` overlaps `[10, ∞)` under `contains`, but fails `certainlyContains` because it
+starts before `10`; similarly `[10, 12)` fails `certainlyContains` on `(-∞, 11)`. -/
+theorem window_certainlyContains_rejects_straddling_bucket :
+    let clock : Name .clock := ⟨⟨"clock", "utc"⟩⟩
+    let lower : Instant .utc := ⟨clock, 10, ⟨1, by decide⟩⟩
+    let coarseLo : Instant .utc := ⟨clock, 9, ⟨2, by decide⟩⟩
+    let coarseHi : Instant .utc := ⟨clock, 10, ⟨2, by decide⟩⟩
+    (TimeWindow.mk (some lower) none).contains (some coarseLo) ∧
+    ¬ (TimeWindow.mk (some lower) none).certainlyContains (some coarseLo) ∧
+    ¬ (TimeWindow.mk none (some lower)).certainlyContains (some coarseHi) := by
+  intro clock lower coarseLo coarseHi
+  refine ⟨⟨⟨coarseLo, rfl, by change (10 : Int) < 9 + 2; decide⟩, trivial⟩, ?_, ?_⟩
+  · rintro ⟨⟨inst, hEq, hStart⟩, _⟩
+    injection hEq with hInst
+    subst hInst
+    change (10 : Int) ≤ 9 at hStart
+    omega
+  · rintro ⟨_, ⟨inst, hEq, hEnd⟩⟩
+    injection hEq with hInst
+    subst hInst
+    change (10 : Int) + 2 ≤ 10 + 1 at hEnd
+    omega
+
+/-- **Query-local hypotheses never enter global `Compatible` histories.** A `.queryHyp` assertion
+fails `View.publicUsable`, so `assertsConstitutive` is false, `History.empty` remains compatible,
+and the hypothetical entry is never established globally. -/
+theorem query_hypothesis_excluded_from_compatible
+    (attr : WriterAttribution) (m : Mechanism) (k : EntryKey) (e : MechanismEntry m) :
+    let sa : StampedAssertion :=
+      ⟨.occurrence ⟨m, (k, e)⟩ none, 0, attr.writerOf m, ⟨"r", "hyp"⟩, .queryHyp, 1, []⟩
+    let v : View := ⟨⟨1, Digest.zero⟩, [], witnessPrefixCut ⟨1, Digest.zero⟩, attr, [sa]⟩
+    ¬ v.assertsConstitutive m k e ∧
+    Compatible v History.empty ∧
+    ¬ Established v (fun h => hasEntry h m k e) true := by
+  intro sa v
+  have hNoPub : ∀ sa', ¬ v.publicUsable sa' := by
+    rintro sa' ⟨⟨hmem, _, _⟩, hne⟩
+    simp only [v, List.mem_singleton] at hmem
+    subst hmem
+    exact hne rfl
+  have hNoAssert : ¬ v.assertsConstitutive m k e := by
+    rintro ⟨sa', hpub, _, _⟩
+    exact hNoPub sa' hpub
+  have hCompatEmpty : Compatible v History.empty := by
+    refine ⟨lawful_empty, grounded_empty attr, ?_, ?_, ?_⟩
+    · intro _ _ _ ⟨sa', hpub, _, _⟩ _; exact (hNoPub sa' hpub).elim
+    · intro _ _ _ _ _ _ _ ⟨sa', _, hpub, _, _, _⟩ _; exact (hNoPub sa' hpub).elim
+    · intro sa' _ hpub; exact (hNoPub sa' hpub).elim
+  refine ⟨hNoAssert, hCompatEmpty, ?_⟩
+  intro ⟨_, hall⟩
+  have h1 := hall History.empty hCompatEmpty
+  exact Finset.notMem_empty _ (mem_of_hasEntry h1)
+
+/-- **Distinct keeper keys preserve competing admissible states and resolve by `RevisionRule`.**
+When a keeper issues two attestations at the same `atUtc` under distinct keys `k₁` (`seq = some 1`,
+value `100`) and `k₂` (`seq = some 2`, value `50`), `hasStateConflict` keeps `Γ` inhabited (both
+log entries preserved in `hBoth.admissibleAccountState`), while `.latestBySequence` resolves
+uniquely to `50`. -/
+theorem distinct_keeper_keys_preserve_competing_resolutions
+    (attr : WriterAttribution) (account : Name .agreement) (asset : Name .asset)
+    (atUtc : Option (Instant .utc)) :
+    let k₁ : EntryKey := ⟨⟨"keeper", "b1"⟩, atUtc, some 1⟩
+    let k₂ : EntryKey := ⟨⟨"keeper", "b2"⟩, atUtc, some 2⟩
+    let e₁ : KeeperEntry := .attestation "available_funds" asset "cash" 100 none
+    let e₂ : KeeperEntry := .attestation "available_funds" asset "cash" 50 none
+    let w := attr.writerOf (.keeper account)
+    let sa₁ : StampedAssertion := ⟨.stateAttestation account k₁ e₁, 0, w, ⟨"r", "b1"⟩, .recordObs, 1, []⟩
+    let sa₂ : StampedAssertion := ⟨.stateAttestation account k₂ e₂, 1, w, ⟨"r", "b2"⟩, .recordObs, 2, []⟩
+    let v : View := ⟨⟨2, Digest.zero⟩, [], witnessPrefixCut ⟨2, Digest.zero⟩, attr, [sa₁, sa₂]⟩
+    let hBoth := History.apply (History.apply History.empty ⟨.keeper account, (k₁, e₁)⟩)
+      ⟨.keeper account, (k₂, e₂)⟩
+    v.hasStateConflict account atUtc "available_funds" asset "cash" none ∧
+    Compatible v hBoth ∧
+    hBoth.admissibleAccountState account atUtc "available_funds" asset "cash" none 100 ∧
+    hBoth.admissibleAccountState account atUtc "available_funds" asset "cash" none 50 ∧
+    hBoth.resolvedAccountState account atUtc "available_funds" asset "cash" none .latestBySequence 50 ∧
+    ¬ hBoth.resolvedAccountState account atUtc "available_funds" asset "cash" none .latestBySequence 100 := by
+  intro k₁ k₂ e₁ e₂ w sa₁ sa₂ v hBoth
+  have hf : forceOf attr w (.keeper account) = .constitutive :=
+    (forceOf_eq_constitutive_iff attr w (.keeper account)).mpr rfl
+  have hsa₁ : v.assertsAccountState account atUtc "available_funds" asset "cash" none 100 :=
+    ⟨sa₁, k₁, ⟨⟨by simp [v], by show (0 : Nat) < 2; decide, by show (1 : Nat) ≤ 2; decide⟩, by intro h; cases h⟩,
+      hf, rfl, rfl⟩
+  have hsa₂ : v.assertsAccountState account atUtc "available_funds" asset "cash" none 50 :=
+    ⟨sa₂, k₂, ⟨⟨by simp [v], by show (1 : Nat) < 2; decide, by show (2 : Nat) ≤ 2; decide⟩, by intro h; cases h⟩,
+      hf, rfl, rfl⟩
+  have hStateConf : v.hasStateConflict account atUtc "available_funds" asset "cash" none :=
+    ⟨100, 50, hsa₁, hsa₂, by norm_num⟩
+  have hkNe : k₁ ≠ k₂ := by
+    intro hEq
+    have : (some 1 : Option Nat) = some 2 := congrArg EntryKey.seq hEq
+    injection this with h12
+    omega
+  have hMem1 : (k₁, e₁) ∈ hBoth (.keeper account) := by
+    have hm1 : (k₁, e₁) ∈ History.apply History.empty ⟨.keeper account, (k₁, e₁)⟩ (.keeper account) :=
+      (mem_history_apply History.empty _ (.keeper account) (k₁, e₁)).mpr (Or.inr rfl)
+    exact (mem_history_apply _ _ (.keeper account) (k₁, e₁)).mpr (Or.inl hm1)
+  have hMem2 : (k₂, e₂) ∈ hBoth (.keeper account) :=
+    (mem_history_apply _ _ (.keeper account) (k₂, e₂)).mpr (Or.inr rfl)
+  have hUnwrap : ∀ {m : Mechanism} {k' : EntryKey} {ex : MechanismEntry m},
+      (k', ex) ∈ hBoth m →
+      (⟨m, (k', ex)⟩ : WorldOccurrence) = ⟨.keeper account, (k₁, e₁)⟩ ∨
+      (⟨m, (k', ex)⟩ : WorldOccurrence) = ⟨.keeper account, (k₂, e₂)⟩ := by
+    intro m k' ex hmem
+    rcases (mem_history_apply _ _ m (k', ex)).mp hmem with hprev | h2
+    · rcases (mem_history_apply History.empty _ m (k', ex)).mp hprev with hemp | h1
+      · exact absurd hemp (Finset.notMem_empty _)
+      · exact Or.inl h1
+    · exact Or.inr h2
+  have hLaw : LawfulHistory hBoth := by
+    refine ⟨written_happen (written_happen written_empty _) _, ?_, ?_, ?_⟩
+    · intro m k' ex₁ ex₂ h1 h2
+      rcases hUnwrap h1 with h1a | h1b <;> rcases hUnwrap h2 with h2a | h2b
+      · have heq := h1a.trans h2a.symm; cases heq; rfl
+      · have hm : m = .keeper account := congrArg Sigma.fst h1a
+        subst hm
+        have hk1 : k' = k₁ := congrArg Prod.fst (eq_of_heq (Sigma.mk.inj h1a).2)
+        have hk2 : k' = k₂ := congrArg Prod.fst (eq_of_heq (Sigma.mk.inj h2b).2)
+        exact absurd (hk1.symm.trans hk2) hkNe
+      · have hm : m = .keeper account := congrArg Sigma.fst h1b
+        subst hm
+        have hk1 : k' = k₂ := congrArg Prod.fst (eq_of_heq (Sigma.mk.inj h1b).2)
+        have hk2 : k' = k₁ := congrArg Prod.fst (eq_of_heq (Sigma.mk.inj h2a).2)
+        exact absurd (hk2.symm.trans hk1) hkNe
+      · have heq := h1b.trans h2b.symm; cases heq; rfl
+    · intro ag
+      have he1 : hBoth (.parties ag) =
+          History.apply History.empty ⟨.keeper account, (k₁, e₁)⟩ (.parties ag) :=
+        history_apply_other _ _ (.parties ag) (by intro h; cases h)
+      have he2 : History.apply History.empty ⟨.keeper account, (k₁, e₁)⟩ (.parties ag) = ∅ :=
+        history_apply_other History.empty _ (.parties ag) (by intro h; cases h)
+      have hempty : hBoth (.parties ag) = ∅ := he1.trans he2
+      refine ⟨?_, ?_, ?_⟩
+      · intro _ _ _ _ _ _ h _; rw [hempty] at h; exact absurd h (Finset.notMem_empty _)
+      · intro _ _ _ _ h; rw [hempty] at h; exact absurd h (Finset.notMem_empty _)
+      · intro _ _ h; rw [hempty] at h; exact absurd h (Finset.notMem_empty _)
+    · intro s _ _ _ h
+      have he1 : hBoth (.issuer s) =
+          History.apply History.empty ⟨.keeper account, (k₁, e₁)⟩ (.issuer s) :=
+        history_apply_other _ _ (.issuer s) (by intro h; cases h)
+      have he2 : History.apply History.empty ⟨.keeper account, (k₁, e₁)⟩ (.issuer s) = ∅ :=
+        history_apply_other History.empty _ (.issuer s) (by intro h; cases h)
+      rw [he1.trans he2] at h; exact absurd h (Finset.notMem_empty _)
+  have hCompat : Compatible v hBoth := by
+    refine ⟨hLaw,
+      grounded_double_nonnormative attr _ _ (fun _ h => by cases h) (fun _ h => by cases h),
+      ?_, ?_, ?_⟩
+    · intro m k' e' ⟨sa', ⟨⟨hmem, _, _⟩, _⟩, _, hcase⟩ _
+      simp only [v, List.mem_cons, List.not_mem_nil, or_false] at hmem
+      rcases hmem with rfl | rfl
+      · rcases hcase with ⟨_, heq⟩ | ⟨_, _, heq, _⟩ | ⟨acc, ke, heq, hocc⟩
+        · cases heq
+        · cases heq
+        · injection heq with hacc hk' hke
+          subst hacc; subst hk'; subst hke
+          cases hocc
+          exact hMem1
+      · rcases hcase with ⟨_, heq⟩ | ⟨_, _, heq, _⟩ | ⟨acc, ke, heq, hocc⟩
+        · cases heq
+        · cases heq
+        · injection heq with hacc hk' hke
+          subst hacc; subst hk'; subst hke
+          cases hocc
+          exact hMem2
+    · intro acc t p a b act val ⟨sa', k', ⟨⟨hmem, _, _⟩, _⟩, _, ha, ht⟩ hnc
+      simp only [v, List.mem_cons, List.not_mem_nil, or_false] at hmem
+      rcases hmem with rfl | rfl
+      · injection ha with hacc hk' he
+        subst hacc; subst hk'; subst ht
+        dsimp only [e₁] at he
+        injection he with hp ha' hb _ hact
+        subst hp; subst ha'; subst hb; subst hact
+        exact absurd hStateConf hnc
+      · injection ha with hacc hk' he
+        subst hacc; subst hk'; subst ht
+        dsimp only [e₂] at he
+        injection he with hp ha' hb _ hact
+        subst hp; subst ha'; subst hb; subst hact
+        exact absurd hStateConf hnc
+    · intro sa' cov ⟨⟨hmem, _, _⟩, _⟩ ha
+      simp only [v, List.mem_cons, List.not_mem_nil, or_false] at hmem
+      rcases hmem with rfl | rfl <;> cases ha
+  have hRes50 :
+      hBoth.resolvedAccountState account atUtc "available_funds" asset "cash" none .latestBySequence 50 := by
+    refine ⟨k₂, 2, rfl, rfl, hMem2, ?_⟩
+    intro k' n' val' _ hseq' hmem'
+    rcases hUnwrap hmem' with h1 | h2
+    · have hpair := eq_of_heq (Sigma.mk.inj h1).2
+      have hk : k' = k₁ := congrArg Prod.fst hpair
+      subst hk
+      change (some 1 : Option Nat) = some n' at hseq'
+      injection hseq' with hn1
+      subst hn1
+      refine ⟨by decide, fun h12 => by omega⟩
+    · have hpair := eq_of_heq (Sigma.mk.inj h2).2
+      have hk : k' = k₂ := congrArg Prod.fst hpair
+      have he : KeeperEntry.attestation "available_funds" asset "cash" val' none = e₂ :=
+        congrArg Prod.snd hpair
+      subst hk
+      change (some 2 : Option Nat) = some n' at hseq'
+      injection hseq' with hn2
+      subst hn2
+      refine ⟨le_refl _, fun _ => ?_⟩
+      dsimp only [e₂] at he
+      injection he
+  have hNotRes100 :
+      ¬ hBoth.resolvedAccountState account atUtc "available_funds" asset "cash" none .latestBySequence 100 := by
+    rintro ⟨k', n', _, hseq', hmem', hmax⟩
+    rcases hUnwrap hmem' with h1 | h2
+    · have hk : k' = k₁ := congrArg Prod.fst (eq_of_heq (Sigma.mk.inj h1).2)
+      subst hk
+      change (some 1 : Option Nat) = some n' at hseq'
+      injection hseq' with hn1
+      subst hn1
+      have hle := (hmax k₂ 2 50 rfl rfl hMem2).1
+      omega
+    · have he : KeeperEntry.attestation "available_funds" asset "cash" 100 none = e₂ :=
+        congrArg Prod.snd (eq_of_heq (Sigma.mk.inj h2).2)
+      dsimp only [e₂] at he
+      injection he with _ _ _ hval _
+      norm_num at hval
+  exact ⟨hStateConf, hCompat, ⟨k₁, rfl, hMem1⟩, ⟨k₂, rfl, hMem2⟩, hRes50, hNotRes100⟩
+
+/-- **Sourced keeper role assignment rejects ungrounded writer attribution.** When `h` uniquely
+assigns `realKeeper` to `keeperRoleName` on `.parties account`, any `View` attributing
+`.keeper account` to a different party `bogusKeeper ≠ realKeeper` fails `AttributionGrounded`
+and is incompatible with `h`. -/
+theorem ungrounded_writer_attribution_excluded_by_sourced_role
+    (attr : WriterAttribution) (account : Name .agreement)
+    (realKeeper : Name .party) (kRole : EntryKey) (t : Instant .utc)
+    (hMismatch : attr.writerOf (.keeper account) ≠ realKeeper)
+    (v : View) (hvAttr : v.attr = attr) :
+    let h := History.apply History.empty
+      ⟨.parties account, (kRole, PartiesEntry.roleAssigned keeperRoleName realKeeper t)⟩
+    ¬ AttributionGrounded attr h ∧ ¬ Compatible v h := by
+  intro h
+  have hMem : (kRole, PartiesEntry.roleAssigned keeperRoleName realKeeper t) ∈ h (.parties account) :=
+    (mem_history_apply History.empty _ (.parties account) _).mpr (Or.inr rfl)
+  have hNotGrounded : ¬ AttributionGrounded attr h := by
+    intro hgr
+    have hEq := hgr account realKeeper ⟨kRole, t, hMem⟩ (by
+      intro k' p' t' hm'
+      rcases (mem_history_apply History.empty _ (.parties account) _).mp hm' with hemp | heq
+      · exact absurd hemp (Finset.notMem_empty _)
+      · have hpair := eq_of_heq (Sigma.mk.inj heq).2
+        have hpe : PartiesEntry.roleAssigned keeperRoleName p' t' =
+            PartiesEntry.roleAssigned keeperRoleName realKeeper t := congrArg Prod.snd hpair
+        injection hpe)
+    exact hMismatch hEq
+  refine ⟨hNotGrounded, ?_⟩
+  intro hc
+  exact hNotGrounded (hvAttr ▸ hc.2.1)
 
 end WrongSystemWitnesses
 

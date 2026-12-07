@@ -4,6 +4,12 @@ import SemArb.World.Schema
 import SemArb.World.History
 import SemArb.World.Evidence
 import SemArb.World.Witnesses
+import SemArb.World.Statement
+import SemArb.World.Judgment
+import SemArb.World.Authority
+import SemArb.World.Query
+import SemArb.Realization.Desk
+import SemArb.Realization.Latent
 import SemArb.Epistemic
 import SemArb.NormativeClash
 import SemArb.ContextualArb
