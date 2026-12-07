@@ -130,7 +130,7 @@ theorem breadth_multiplier_exact (n : ℝ) (α g τ : ℝ)
   have hnat_nn : 0 ≤ n * α * τ := mul_nonneg (mul_nonneg (le_of_lt hn) (le_of_lt hα)) hτ
   have hn1 : 0 < 1 + n * α * τ := by linarith
   refine ⟨?_, ?_, ?_⟩
-  · field_simp [ne_of_gt hα, ne_of_gt hg, ne_of_gt h1, ne_of_gt hn1]; ring
+  · field_simp [ne_of_gt hα, ne_of_gt hg, ne_of_gt h1, ne_of_gt hn1]
   · intro hτ_pos
     rw [div_lt_div_iff₀ hn1 hτ_pos]
     nlinarith
@@ -181,8 +181,8 @@ theorem dinkelbach_optimal_quote_set_exact {m : ℕ}
   have hcont : Continuous (dinkelbachResidual α g τ) := by
     unfold dinkelbachResidual
     refine Continuous.sub ?_ continuous_id
-    refine continuous_finsetSum Finset.univ fun j _ => ?_
-    exact continuous_const.mul (continuous_const.max (continuous_const.sub (continuous_id.mul continuous_const)))
+    refine continuous_finsetSum (Finset.univ : Finset (Fin m)) fun j _ => ?_
+    fun_prop
   have h0 : 0 ≤ dinkelbachResidual α g τ 0 := by
     unfold dinkelbachResidual
     have hsum : 0 ≤ ∑ j : Fin m, α j * max 0 (g j - 0 * τ j) :=
@@ -444,7 +444,6 @@ theorem tranche_chunked_recycling_breakthrough (B₀ a b : ℝ) (K : ℕ)
       simp only [trancheBP, ih, pow_succ]
       dsimp only [c_peak, edge]
       field_simp [ne_of_gt hcp]
-      ring
   refine ⟨fun Q hlt => not_le.mpr hlt, ⟨hcp, hedge, hbp_eq K⟩, ?_⟩
   intro k
   refine ⟨by rw [div_mul_cancel₀ _ (ne_of_gt hcp)], ?_⟩
@@ -511,7 +510,7 @@ theorem concave_transfer_marginal_monotone (f : ℝ → ℝ)
   let b := (z₁ - z₀) / (z₂ - z₀)
   have ha : 0 ≤ a := div_nonneg (le_of_lt h21) (le_of_lt h02)
   have hb : 0 ≤ b := div_nonneg (le_of_lt h10) (le_of_lt h02)
-  have hab : a + b = 1 := by dsimp only [a, b]; field_simp [ne_of_gt h02]
+  have hab : a + b = 1 := by dsimp only [a, b]; field_simp [ne_of_gt h02]; ring
   have hcomb : a * z₀ + b * z₂ = z₁ := by dsimp only [a, b]; field_simp [ne_of_gt h02]; ring
   have hle := hconc.2 hz₀ hz₂ ha hb hab
   simp only [smul_eq_mul] at hle
@@ -578,6 +577,7 @@ lemma div_one_add_le_log {u : ℝ} (hu : 0 < 1 + u) :
   rw [Real.log_inv] at h
   have hr : (1 + u)⁻¹ - 1 = -(u / (1 + u)) := by
     field_simp [ne_of_gt hu]
+    ring
   linarith
 
 /-- Standard basis vector in `S → ℝ` (avoids heavy `Pi.single` typeclass synthesis). -/
@@ -808,7 +808,7 @@ theorem minimax_dual_prob_exists {S : Type*} [Fintype S] [DecidableEq S]
   refine ⟨P_star, hP_star_mem, fun y hy => ?_⟩
   have hlhs : Filter.Tendsto (fun n : ℕ => ∑ s : S, seq (φ n) s * y s) Filter.atTop
       (nhds (∑ s : S, P_star s * y s)) := by
-    refine tendsto_finset_sum Finset.univ fun s _ => ?_
+    refine tendsto_finsetSum Finset.univ fun s _ => ?_
     exact ((continuous_apply s).continuousAt.tendsto.comp hφ_tendsto).mul tendsto_const_nhds
   have hrhs : Filter.Tendsto (fun n : ℕ => V + 1 / ((φ n : ℝ) + 1)) Filter.atTop (nhds (V + 0)) := by
     refine tendsto_const_nhds.add ?_
@@ -895,7 +895,7 @@ theorem log_growth_kl_weak_duality {S : Type*} [Fintype S]
       have hmul := mul_le_mul_of_nonneg_left hineq (le_of_lt hP_pos)
       have hsimp : P s * ((R s * X s) / (P s * ∑ s' : S, R s' * X s') - 1) =
           (R s * X s) / (∑ s' : S, R s' * X s') - P s := by
-        field_simp [ne_of_gt hP_pos, ne_of_gt hEX_pos]; ring
+        field_simp [ne_of_gt hP_pos, ne_of_gt hEX_pos]
       linarith
   have hsum := Finset.sum_le_sum fun s (_ : s ∈ Finset.univ) => hterm s
   rw [Finset.sum_sub_distrib, Finset.sum_add_distrib, Finset.sum_add_distrib,
@@ -994,20 +994,23 @@ theorem log_growth_saddle_exact_duality {S : Type*} [Fintype S]
         (fun n : ℕ => ∑ s : S, P_star s * ((X s - X_star s) /
           ((1 - 1 / ((n : ℝ) + 2)) * X_star s + (1 / ((n : ℝ) + 2)) * X s)))
         Filter.atTop (nhds (∑ s : S, P_star s * ((X s - X_star s) / X_star s))) := by
-      refine tendsto_finset_sum Finset.univ fun s _ => ?_
-      refine tendsto_const_nhds.mul (tendsto_const_nhds.div ?_ (ne_of_gt (hXs_pos s)))
-      have hden : Filter.Tendsto
+      refine tendsto_finsetSum Finset.univ fun s _ => ?_
+      have hden0 : Filter.Tendsto
           (fun n : ℕ => (1 - 1 / ((n : ℝ) + 2)) * X_star s + (1 / ((n : ℝ) + 2)) * X s)
           Filter.atTop (nhds ((1 - 0) * X_star s + 0 * X s)) :=
         ((tendsto_const_nhds.sub ht_zero).mul tendsto_const_nhds).add (ht_zero.mul tendsto_const_nhds)
-      simpa using hden
+      have hden : Filter.Tendsto
+          (fun n : ℕ => (1 - 1 / ((n : ℝ) + 2)) * X_star s + (1 / ((n : ℝ) + 2)) * X s)
+          Filter.atTop (nhds (X_star s)) := by
+        simpa using hden0
+      exact tendsto_const_nhds.mul (tendsto_const_nhds.div hden (ne_of_gt (hXs_pos s)))
     have hlim : (∑ s : S, P_star s * ((X s - X_star s) / X_star s)) ≤ 0 :=
       le_of_tendsto htend (Filter.Eventually.of_forall hstep)
     have hsplit : (∑ s : S, P_star s * ((X s - X_star s) / X_star s)) =
         (∑ s : S, P_star s * (X s / X_star s)) - 1 := by
       have hterm : ∀ s : S, P_star s * ((X s - X_star s) / X_star s) =
           P_star s * (X s / X_star s) - P_star s := fun s => by
-        field_simp [ne_of_gt (hXs_pos s)]; ring
+        field_simp [ne_of_gt (hXs_pos s)]
       simp_rw [hterm]
       rw [Finset.sum_sub_distrib, hP.2]
     linarith
@@ -1021,7 +1024,7 @@ theorem log_growth_saddle_exact_duality {S : Type*} [Fintype S]
   have hsup_eq : (∑ s : S, R_star s * X_star s) = 1 / a := by
     have hrew : (∑ s : S, R_star s * X_star s) = (∑ s : S, P_star s) / a := by
       dsimp only [R_star]; rw [Finset.sum_div]
-      exact Finset.sum_congr rfl fun s _ => by field_simp [ne_of_gt (hXs_pos s), ne_of_gt ha_pos]; ring
+      exact Finset.sum_congr rfl fun s _ => by field_simp [ne_of_gt (hXs_pos s), ne_of_gt ha_pos]
     rw [hrew, hP.2]
   have hkl_eq : Real.log (1 / a) + klDiv P_star R_star = ∑ s : S, P_star s * Real.log (X_star s) := by
     unfold klDiv
@@ -1688,6 +1691,7 @@ theorem causal_martingale_fill_covariance {I : Type*} [Fintype I]
     have hterm : ∀ i : I, P_cell i * (D i * (M i - p_t)) =
         P_cell i * (D i * M i) - p_t * (P_cell i * D i) := fun i => by ring
     simp_rw [hterm, Finset.sum_sub_distrib, ← Finset.mul_sum]
+    rfl
   rw [hlhs]
   ring
 
