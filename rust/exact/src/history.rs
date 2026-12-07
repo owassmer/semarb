@@ -1,0 +1,461 @@
+//! The world's logs: the mechanisms, and what each writes.
+//!
+//! The world is a set of independent mechanisms, each writing its own log under its own keys: a
+//! publisher reporting a quantity, the holder of a power exercising it, a venue for a listing, a
+//! rail, the keeper of an account, the issuer of a source, the parties to an agreement. These
+//! are `History.lean`'s `Mechanism`, its `EntryKey` and its entry types, one constructor for one.
+//!
+//! This file holds the entries a counterparty writes, which are what a message can establish.
+//! The desk's own (what it dispatched, what arrived, what it read) are written by the desk's
+//! statements and the tape's structure, and come with the view; so does an issuer's `issued`
+//! entry that carries a version's definitions, which is the reader's and is built of the terms.
+//!
+//! What the types hold:
+//!
+//! - **An entry is what its writer wrote.** It holds no arrival order, no force and no time of
+//!   use; those are the view's.
+//! - **An occurrence is a mechanism and an entry of that mechanism's kind**, as one value
+//!   (`Written`). A venue's log cannot hold a keeper's posting, because there is no value that
+//!   says so.
+//! - **A part the writer may leave unsaid is an `Opt`**, and unsaid is not zero, false or empty.
+//! - **A number is bare where the subject's terms fix what it is in** (a venue's price and
+//!   quantity), is of the asset the entry names where it names one (a posting's amount), and
+//!   carries its unit where nothing else fixes it (a report, a fix, an attestation).
+//! - **A liquidity role is a role** the venue's source names, never a flag.
+
+use alloc::vec::Vec;
+
+use crate::instant::UtcInstant;
+use crate::name::{
+    Agreement, Asset, Interest, MarginGroup, Party, Protocol, Quantity, Role, Scoped, Source,
+    State, Step,
+};
+use crate::num::{Mag, Q};
+use crate::opt::Opt;
+use crate::schema::{
+    AccountEntitlement, AgreementSpec, Leg, Param, PostingTarget, ProvisionId, Route, SourceVersion,
+};
+use crate::text::Text;
+use crate::unit::Unit;
+
+/// An independent mechanism of the world, which writes its own log.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Mechanism {
+    /// A publisher reporting values of a quantity.
+    Publisher { party: Party, quantity: Quantity },
+    /// The holder of a power under a provision, exercising it on an agreement.
+    Power {
+        agreement: Agreement,
+        provision: ProvisionId,
+    },
+    /// A venue, for a listing.
+    Venue { listing: Agreement },
+    /// A rail that moves an asset, under its agreement.
+    Rail { rail_agreement: Agreement },
+    /// The keeper of an account.
+    Keeper { account: Agreement },
+    /// The issuer of a source.
+    Issuer { source: Source },
+    /// The parties who constitute an agreement.
+    Parties { agreement: Agreement },
+    /// The desk, dispatching acts and doing its own work.
+    Desk,
+    /// The desk's receipt of records.
+    Arrival,
+    /// The desk's reading, checking and reconciling.
+    Reader,
+}
+
+/// The key a writer files an entry under: its own identifier, and the instant and the sequence
+/// number it states with it, where it states them. The order of arrival on the desk's tape is
+/// no part of a key.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EntryKey {
+    pub id: Scoped,
+    pub at_utc: Opt<UtcInstant>,
+    pub seq: Opt<Mag>,
+}
+
+/// A side of a book, or of a trade's aggressor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Buy,
+    Sell,
+}
+
+/// One level of a resting book.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BookLevel {
+    pub price: Q,
+    pub qty: Q,
+}
+
+/// What one leg of a trade or a fill delivered.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LegDelivery {
+    pub instrument: Asset,
+    pub signed_qty: Q,
+    pub price: Opt<Q>,
+}
+
+/// A named number of an interest's step: the step's field, and what it holds.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NamedNumber {
+    pub name: Quantity,
+    pub value: Q,
+}
+
+/// What a publisher writes of a quantity.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReportEntry {
+    pub value: Q,
+    pub unit: Unit,
+    pub revises: Opt<Scoped>,
+}
+
+/// On what basis a claim's payout was fixed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FixBasis {
+    Nominal,
+    Fallback,
+    Review,
+}
+
+/// What the holder of a power writes when it exercises it.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ExerciseEntry {
+    /// A claim's payout fixed. The label its source gives the result is kept apart from the
+    /// value, and whether it is preliminary is said only where the source says.
+    Fix {
+        value: Q,
+        unit: Unit,
+        basis: FixBasis,
+        preliminary: Opt<bool>,
+        revises: Opt<Scoped>,
+        result_label: Opt<Text>,
+    },
+    /// Holdings converted or extinguished.
+    Convert {
+        account: Agreement,
+        units: Q,
+        delivered_legs: Vec<LegDelivery>,
+        cash_asset: Asset,
+        cash_paid: Q,
+    },
+    /// Trading on the agreement halted, or resumed.
+    Halt { halted: bool },
+    /// A matched trade busted.
+    Bust { trade_id: Scoped, reason: Text },
+    /// Positions of a margin group liquidated.
+    Liquidate {
+        account: Agreement,
+        margin_group: MarginGroup,
+        closed_legs: Vec<LegDelivery>,
+        proceeds_asset: Asset,
+        proceeds: Q,
+    },
+    /// The agreement's parameters or legs amended.
+    Amend {
+        updated_params: Vec<Param>,
+        updated_legs: Vec<Leg>,
+    },
+    /// The agreement terminated early.
+    Terminate { effective_at: UtcInstant },
+}
+
+/// What a venue writes for a listing.
+#[derive(Clone, PartialEq, Eq)]
+pub enum VenueEntry {
+    /// The whole resting book.
+    BookSnapshot {
+        protocol: Protocol,
+        bids: Vec<BookLevel>,
+        asks: Vec<BookLevel>,
+    },
+    /// One level's new quantity, of which zero removes the level.
+    BookDelta {
+        protocol: Protocol,
+        side: Side,
+        price: Q,
+        new_qty: Q,
+    },
+    /// A trade printed.
+    Trade {
+        protocol: Protocol,
+        trade_id: Scoped,
+        aggressor_side: Side,
+        price: Q,
+        qty: Q,
+        legs: Vec<LegDelivery>,
+    },
+    /// A trade allotted to an interest and an account.
+    Fill {
+        interest: Interest,
+        account: Agreement,
+        route: Route,
+        liquidity_role: Role,
+        trade_id: Scoped,
+        price: Q,
+        qty: Q,
+        delivered_legs: Vec<LegDelivery>,
+        spawned_interest: Opt<Interest>,
+    },
+    /// A step in the life of an interest.
+    InterestStep {
+        interest: Interest,
+        protocol: Protocol,
+        step: Step,
+        account: Opt<Agreement>,
+        fields: Vec<NamedNumber>,
+        deadline: Opt<UtcInstant>,
+        causing_act: Opt<Scoped>,
+        spawned_interest: Opt<Interest>,
+    },
+    /// An act refused.
+    Refusal {
+        causing_act: Scoped,
+        code: Text,
+        reason: Text,
+    },
+    /// The listing's terms published or changed.
+    ListingTerms {
+        params: Vec<Param>,
+        legs: Vec<Leg>,
+        trading_state: Opt<State>,
+    },
+}
+
+/// What a rail writes: one step of a transfer.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RailEntry {
+    pub transfer_key: Scoped,
+    pub from_account: Agreement,
+    pub to_account: Agreement,
+    pub asset: Asset,
+    pub amount: Q,
+    pub step: Step,
+    pub causing_act: Opt<Scoped>,
+}
+
+/// What the keeper of an account writes.
+#[derive(Clone, PartialEq, Eq)]
+pub enum KeeperEntry {
+    /// A posting to the balance or to an encumbrance, performing a term on a cause.
+    Posting {
+        term: ProvisionId,
+        cause: Scoped,
+        asset: Asset,
+        target: PostingTarget,
+        amount: Q,
+        resulting_balance: Opt<Q>,
+    },
+    /// The keeper's own statement of a quantity of the account.
+    Attestation {
+        projection: Quantity,
+        asset: Asset,
+        valuation_basis: Quantity,
+        value: Q,
+        unit: Unit,
+        prospective_act: Opt<Scoped>,
+    },
+    /// The keeper's statement of what the account is entitled to.
+    Entitlement { value: AccountEntitlement },
+}
+
+/// What the issuer of a source writes that a message can establish: a version issued, or
+/// withdrawn. What a version says is the reader's to enter.
+#[derive(Clone, PartialEq, Eq)]
+pub enum IssuerEntry {
+    VersionIssued {
+        version: SourceVersion,
+        effective_at: UtcInstant,
+    },
+    Withdrawn {
+        version: SourceVersion,
+        effective_at: UtcInstant,
+    },
+}
+
+/// What the parties to an agreement write.
+#[derive(Clone, PartialEq, Eq)]
+pub enum PartiesEntry {
+    Begun {
+        spec: AgreementSpec,
+        effective_at: UtcInstant,
+    },
+    RoleAssigned {
+        role: Role,
+        party: Party,
+        effective_at: UtcInstant,
+    },
+    Ended {
+        effective_at: UtcInstant,
+    },
+}
+
+/// A counterparty's mechanism with an entry of its kind: `History.lean`'s `MechanismEntry`, as
+/// the pairs that exist.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Written {
+    Publisher {
+        party: Party,
+        quantity: Quantity,
+        entry: ReportEntry,
+    },
+    Power {
+        agreement: Agreement,
+        provision: ProvisionId,
+        entry: ExerciseEntry,
+    },
+    Venue {
+        listing: Agreement,
+        entry: VenueEntry,
+    },
+    Rail {
+        rail_agreement: Agreement,
+        entry: RailEntry,
+    },
+    Keeper {
+        account: Agreement,
+        entry: KeeperEntry,
+    },
+    Issuer {
+        source: Source,
+        entry: IssuerEntry,
+    },
+    Parties {
+        agreement: Agreement,
+        entry: PartiesEntry,
+    },
+}
+
+impl Written {
+    /// The mechanism whose log this is an entry of.
+    pub fn mechanism(&self) -> Mechanism {
+        match self {
+            Written::Publisher {
+                party,
+                quantity,
+                entry: _,
+            } => Mechanism::Publisher {
+                party: party.clone(),
+                quantity: quantity.clone(),
+            },
+            Written::Power {
+                agreement,
+                provision,
+                entry: _,
+            } => Mechanism::Power {
+                agreement: agreement.clone(),
+                provision: provision.clone(),
+            },
+            Written::Venue { listing, entry: _ } => Mechanism::Venue {
+                listing: listing.clone(),
+            },
+            Written::Rail {
+                rail_agreement,
+                entry: _,
+            } => Mechanism::Rail {
+                rail_agreement: rail_agreement.clone(),
+            },
+            Written::Keeper { account, entry: _ } => Mechanism::Keeper {
+                account: account.clone(),
+            },
+            Written::Issuer { source, entry: _ } => Mechanism::Issuer {
+                source: source.clone(),
+            },
+            Written::Parties {
+                agreement,
+                entry: _,
+            } => Mechanism::Parties {
+                agreement: agreement.clone(),
+            },
+        }
+    }
+}
+
+/// One occurrence in the world: a mechanism writing one entry under its writer's key.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Occurrence {
+    pub key: EntryKey,
+    pub written: Written,
+}
+
+#[cfg(test)]
+mod tests {
+    //! Claims about entries, on names only this crate can give.
+
+    use super::{EntryKey, KeeperEntry, Mechanism, Occurrence, Written};
+    use crate::name::{Agreement, Asset, Scoped};
+    use crate::num::{Mag, Q};
+    use crate::opt::Opt;
+    use crate::schema::{ByteSpan, Digest, PostingTarget, ProvisionId};
+    use crate::text::Text;
+
+    fn scoped(code: &str) -> Scoped {
+        Scoped::of(b"a registry", code.as_bytes())
+    }
+
+    fn posting(amount: Q, resulting_balance: Opt<Q>) -> KeeperEntry {
+        KeeperEntry::Posting {
+            term: ProvisionId {
+                source: crate::name::Source::of(scoped("a fee schedule")),
+                locator: Text::from_bytes(b"section 2"),
+            },
+            cause: scoped("a fill"),
+            asset: Asset::of(scoped("USD")),
+            target: PostingTarget::Balance,
+            amount,
+            resulting_balance,
+        }
+    }
+
+    /// A balance the keeper did not state is not a balance of zero.
+    #[test]
+    fn unsaid_is_not_zero() {
+        let unsaid = posting(Q::one(), Opt::None);
+        let zero = posting(Q::one(), Opt::Some { value: Q::zero() });
+        assert!(unsaid != zero);
+        assert!(unsaid == posting(Q::one(), Opt::None));
+    }
+
+    /// An occurrence's mechanism is the one its entry is of.
+    #[test]
+    fn an_entry_is_of_its_mechanism() {
+        let account = Agreement::of(scoped("an account"));
+        let occurrence = Occurrence {
+            key: EntryKey {
+                id: scoped("posting 1"),
+                at_utc: Opt::None,
+                seq: Opt::Some {
+                    value: Mag::from_u64(7),
+                },
+            },
+            written: Written::Keeper {
+                account: account.clone(),
+                entry: posting(Q::one(), Opt::None),
+            },
+        };
+        assert!(occurrence.written.mechanism() == Mechanism::Keeper { account });
+        let other = Agreement::of(scoped("another account"));
+        assert!(occurrence.written.mechanism() != Mechanism::Keeper { account: other });
+    }
+
+    #[test]
+    fn a_digest_is_thirty_two_bytes() {
+        assert!(Digest::from_bytes(&[7u8; 32]).is_some());
+        assert!(Digest::from_bytes(&[7u8; 31]).is_none());
+        assert!(Digest::from_bytes(&[7u8; 33]).is_none());
+        assert!(Digest::from_bytes(&[]).is_none());
+        let digest = Digest::from_bytes(&[7u8; 32]).expect("32 bytes are a digest");
+        assert_eq!(digest.bytes(), &[7u8; 32]);
+    }
+
+    #[test]
+    fn a_span_starts_at_or_before_its_stop() {
+        let n = Mag::from_u64;
+        assert!(ByteSpan::of(n(3), n(9)).is_some());
+        assert!(ByteSpan::of(n(9), n(9)).is_some());
+        assert!(ByteSpan::of(n(10), n(9)).is_none());
+    }
+}
