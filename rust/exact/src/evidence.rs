@@ -346,7 +346,7 @@ fn is_wanted(shape: &Shape, wanted: &Wanted) -> bool {
                 also: _,
                 unsaid: _,
             }
-            | Shape::NotHeld => false,
+            | Shape::NotHeld { form: _ } => false,
         },
         Wanted::Holding { keys, chosen } => match shape {
             Shape::Object {
@@ -362,7 +362,7 @@ fn is_wanted(shape: &Shape, wanted: &Wanted) -> bool {
                 also: _,
                 unsaid: _,
             }
-            | Shape::NotHeld => false,
+            | Shape::NotHeld { form: _ } => false,
         },
     }
 }
@@ -432,7 +432,7 @@ fn leads_to(shape: &Shape, path: &[Segment], from: usize, wanted: &Wanted) -> bo
                 unsaid: _,
             }
             | Shape::Telling
-            | Shape::NotHeld => false,
+            | Shape::NotHeld { form: _ } => false,
         }
     } else {
         is_wanted(shape, wanted)
@@ -457,7 +457,7 @@ fn telling_parts(shape: &Shape, so_far: usize) -> usize {
             also: _,
             unsaid: _,
         }
-        | Shape::NotHeld => so_far,
+        | Shape::NotHeld { form: _ } => so_far,
     }
 }
 
@@ -876,9 +876,9 @@ mod tests {
     use crate::amount::ScalarExpr;
     use crate::decimal::Exponents;
     use crate::description::{
-        Additional, Binding, Code, Condition, Description, Group, Key, KeyAt, Measure, NameSlot,
-        NumberAt, NumberSlot, Output, Part, Presence, Shape, SideSlot, Telling, Template, Token,
-        Told, ToldByKey, VenueTemplate, Written,
+        Additional, Binding, Code, Condition, Description, Form, Group, Key, KeyAt, Measure,
+        NameSlot, NumberAt, NumberSlot, Output, Part, Presence, Shape, SideSlot, Telling, Template,
+        Token, Told, ToldByKey, VenueTemplate, Written,
     };
     use crate::history::{Side, VenueEntry};
     use crate::num::{Mag, PosMag, PosQ, Sign, Q};
@@ -1005,7 +1005,7 @@ mod tests {
 
     /// The level's row with no telling part: its `type` is a part the desk does not hold.
     fn untyped() -> Description {
-        level(always("type", Shape::NotHeld))
+        level(always("type", Shape::NotHeld { form: Form::Any }))
     }
 
     fn by_type(row: usize) -> Telling {
@@ -1357,7 +1357,7 @@ mod tests {
         let may_leave_out = level(Part::Of {
             key: held("type"),
             presence: Presence::MayBeLeftOut,
-            shape: Shape::NotHeld,
+            shape: Shape::NotHeld { form: Form::Any },
         });
         assert!(!is_set(
             vec![channel("levels", by_keys(&["type"]))],

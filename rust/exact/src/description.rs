@@ -25,6 +25,11 @@
 //!   source's own: where its protocol says it may add keys and that a client does not read a key
 //!   it does not know, the shape says so with the passage that states it
 //!   (`Additional::Unread`), and such a key is then no part of the message.
+//! - **A part the desk does not hold still has its form.** Where the row says such a part is
+//!   text, a numeral or a flag, a frame in which it is anything else is not the message
+//!   described, and nothing of it is bound. So a description made from a source's schema alone,
+//!   with no meaning written yet, is held to the frame in every part, and gives no number a
+//!   measure that nobody stated.
 //! - **A member is there, or its source may leave it out, or write null for it**, as the row
 //!   says its source does (`Presence`). A list whose absence means it has no elements is its own
 //!   kind of member (`Part::ListOrNone`), said of nothing but a list and only with the passage
@@ -439,6 +444,21 @@ pub struct Output {
     pub written: Template,
 }
 
+/// What a part the desk does not hold is, so far as its row says.
+pub enum Form {
+    /// Any node: an object, an array or a token.
+    Any,
+    /// A text token.
+    Text,
+    /// A decimal numeral, as its source writes numbers.
+    Numeral {
+        written: Written,
+        exponents: Exponents,
+    },
+    /// A flag.
+    Flag,
+}
+
 /// What a kind of message is, at one node of its frame.
 pub enum Shape {
     /// An object of these members, and of what else its source's protocol provides for.
@@ -462,8 +482,9 @@ pub enum Shape {
     Map { key: Binding, element: Box<Group> },
     /// The token the channel's telling read.
     Telling,
-    /// A part the row says the desk does not hold.
-    NotHeld,
+    /// A part the row says the desk does not hold. The frame's node is of the form the row
+    /// says, and nothing of it is bound.
+    NotHeld { form: Form },
 }
 
 /// One member of an object's shape.

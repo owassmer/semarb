@@ -173,7 +173,7 @@ fn counted(shape: &Shape, so_far: Counts) -> Counts {
             additional: _,
         } => counted_members(members, 0, so_far),
         Shape::Tuple { parts } => counted_parts(parts, 0, so_far),
-        Shape::Telling | Shape::NotHeld => so_far,
+        Shape::Telling | Shape::NotHeld { form: _ } => so_far,
     }
 }
 
@@ -598,7 +598,7 @@ fn shape_is_sound(shape: &Shape, env: &[Counts]) -> bool {
             both(distinct, within)
         }
         Shape::Tuple { parts } => parts_are_sound(parts, 0, env),
-        Shape::Telling | Shape::NotHeld => true,
+        Shape::Telling | Shape::NotHeld { form: _ } => true,
     }
 }
 
@@ -642,7 +642,7 @@ fn lists_of(shape: &Shape, so_far: Vec<Counted>) -> Vec<Counted> {
             unsaid: _,
         }
         | Shape::Telling
-        | Shape::NotHeld => so_far,
+        | Shape::NotHeld { form: _ } => so_far,
     }
 }
 

@@ -34,7 +34,9 @@
 //!   one of the tokens its source writes there where it has nothing to say;
 //! - a **map**: the node is an object, and each of its members has a key the object holds once,
 //!   which is of the map's key binding, and holds what the map's element describes;
-//! - a **telling part** and a part **not held**: any node.
+//! - a **telling part**: any node;
+//! - a part **not held**: a node of the form its row says, which may be any node. Nothing of it
+//!   is bound.
 //!
 //! And a frame is as a group describes when its node is as the group's shape describes and each
 //! instant of the group whose parts are all said is an instant.
@@ -65,7 +67,7 @@ use alloc::vec::Vec;
 
 use crate::decimal::{read, Exponents};
 use crate::description::{
-    Additional, Binding, Choice, Code, CountAt, Direction, DirectionAt, Group, Instant, Made,
+    Additional, Binding, Choice, Code, CountAt, Direction, DirectionAt, Form, Group, Instant, Made,
     NumberAt, OffsetFrom, Part, Presence, Shape, Telling, Token, Told, ToldByKey, Unsaid, Written,
 };
 use crate::history::{FixBasis, Side};
@@ -662,7 +664,7 @@ fn unsaid(shape: &Shape, walking: Walking) -> Walking {
             additional: _,
         } => unsaid_members(members, 0, walking),
         Shape::Tuple { parts } => unsaid_parts(parts, 0, walking),
-        Shape::Telling | Shape::NotHeld => walking,
+        Shape::Telling | Shape::NotHeld { form: _ } => walking,
     }
 }
 
@@ -1034,11 +1036,44 @@ fn positions_from(parts: &[Shape], items: &[Node], from: usize, so_far: Walked) 
     }
 }
 
+/// Whether a node is of the form its row says a part the desk does not hold has.
+fn is_of_form(form: &Form, node: &Node) -> bool {
+    match form {
+        Form::Any => true,
+        Form::Text => match node {
+            Node::Text { bytes: _ } => true,
+            Node::Number { bytes: _ }
+            | Node::Flag { value: _ }
+            | Node::Null
+            | Node::Object { members: _ }
+            | Node::Array { items: _ } => false,
+        },
+        Form::Numeral { written, exponents } => numeral(*written, *exponents, node).is_some(),
+        Form::Flag => match node {
+            Node::Flag { value: _ } => true,
+            Node::Text { bytes: _ }
+            | Node::Number { bytes: _ }
+            | Node::Null
+            | Node::Object { members: _ }
+            | Node::Array { items: _ } => false,
+        },
+    }
+}
+
+/// A part the desk does not hold: of the form its row says, with nothing bound; or not.
+fn fit_not_held(form: &Form, node: &Node, walking: Walking) -> Walked {
+    if is_of_form(form, node) {
+        Walked::As { walking }
+    } else {
+        not_here()
+    }
+}
+
 /// What a node binds as its shape describes, after what was bound before it; or that the node
 /// is not as described, with the place from the part outward.
 fn fit_onto(shape: &Shape, node: &Node, walking: Walking) -> Walked {
     match shape {
-        Shape::NotHeld => Walked::As { walking },
+        Shape::NotHeld { form } => fit_not_held(form, node, walking),
         Shape::Telling => Walked::As { walking },
         Shape::Token {
             read,
@@ -1534,7 +1569,7 @@ mod tests {
     use super::{fit_group, kind_of, Fitted, Kinded, Scope};
     use crate::decimal::Exponents;
     use crate::description::{
-        Additional, Binding, Choice, Citation, Code, CountAt, Direction, DirectionAt, Group,
+        Additional, Binding, Choice, Citation, Code, CountAt, Direction, DirectionAt, Form, Group,
         Instant, Made, Measure, NumberAt, OffsetFrom, Part, Presence, Shape, Telling, Token, Told,
         ToldByKey, Unsaid, Written,
     };
@@ -1696,7 +1731,7 @@ mod tests {
                         element: level(),
                         by: passage(),
                     },
-                    always("clock", Shape::NotHeld),
+                    always("clock", Shape::NotHeld { form: Form::Any }),
                 ]),
             ),
         ]
@@ -1910,6 +1945,72 @@ mod tests {
         assert_eq!(not_as_described(&provided_for, &no_seq), "seq");
         let sid_twice = with_member(snapshot(), "sid", number("8"));
         assert_eq!(not_as_described(&provided_for, &sid_twice), "sid");
+    }
+
+    /// A part the desk does not hold is still a part of the message: where its row says what
+    /// form it has, a frame in which it has another is not the message described. Nothing of it
+    /// is bound.
+    #[test]
+    fn a_part_the_desk_does_not_hold_is_of_the_form_its_row_says() {
+        let not_held = |form: Form| Shape::NotHeld { form };
+        let shape = group(of(vec![
+            always("title", not_held(Form::Text)),
+            always(
+                "volume",
+                not_held(Form::Numeral {
+                    written: Written::Either,
+                    exponents: Exponents::None,
+                }),
+            ),
+            always("open", not_held(Form::Flag)),
+            may("note", Presence::MayBeNull, not_held(Form::Text)),
+            always("extra", not_held(Form::Any)),
+        ]));
+        let frame = |title: Node, volume: Node, open: Node, note: Node| {
+            object(vec![
+                ("title", title),
+                ("volume", volume),
+                ("open", open),
+                ("note", note),
+                ("extra", object(vec![("anything", array(vec![]))])),
+            ])
+        };
+        let flag = || Node::Flag { value: true };
+        let scope = as_described(
+            &shape,
+            &frame(text("Will it rain?"), text("12.5"), flag(), Node::Null),
+        );
+        // Nothing is bound of a part that is not held.
+        assert!(scope.values.texts.is_empty() && scope.values.numbers.is_empty());
+        assert!(scope.values.flags.is_empty() && scope.lists.is_empty());
+        as_described(&shape, &frame(text("x"), number("-3"), flag(), text("y")));
+
+        // Each part in another form than its row says.
+        assert_eq!(
+            not_as_described(&shape, &frame(number("7"), number("1"), flag(), Node::Null)),
+            "title"
+        );
+        assert_eq!(
+            not_as_described(&shape, &frame(text("x"), text("many"), flag(), Node::Null)),
+            "volume"
+        );
+        // An exponent, from a source said to write none, is not that source's numeral.
+        assert_eq!(
+            not_as_described(&shape, &frame(text("x"), number("1e3"), flag(), Node::Null)),
+            "volume"
+        );
+        assert_eq!(
+            not_as_described(
+                &shape,
+                &frame(text("x"), number("1"), text("true"), Node::Null)
+            ),
+            "open"
+        );
+        // A null is not text, where the row does not say its source writes null for the part.
+        assert_eq!(
+            not_as_described(&shape, &frame(Node::Null, number("1"), flag(), Node::Null)),
+            "title"
+        );
     }
 
     #[test]
