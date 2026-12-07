@@ -134,7 +134,7 @@ version = "0.0.0"
 dependencies = [
  "base64",
  "serde_json",
- "zstd",
+ "tape",
 ]
 
 [[package]]

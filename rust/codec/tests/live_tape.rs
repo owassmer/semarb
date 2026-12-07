@@ -1,48 +1,60 @@
-//! Real-tape codec verification against captured segments in `data/records/`.
+//! Real-tape codec verification via the canonical `tape::jsonl` reader against `data/records/`.
 //!
-//! - `real_live_tape_frames_decode_with_zero_refusals`: fast default check sampling recent closed
-//!   segments across distinct recorders/channels and asserting zero refusals.
-//! - `exhaustive_all_closed_records_archive_decode_zero_refusals`: `#[ignore]` sweep over 100% of
-//!   closed `.jsonl.zst` segments in `data/records/` (every frame, zero cap), reporting exact
-//!   per-(origin, channel) tallies and failing on any single refusal.
+//! Uses `tape::jsonl::open` + `tape::jsonl::begun` (canonical zstd frame & checksum verification —
+//! zero mtime heuristics!) and accounts positively for **every** segment and **every** record by
+//! origin, channel, frame kind (`Text` vs `Binary`), desk own statements, availability markers,
+//! and segment termination (`End::Closed` vs `End::Open` vs `Opened::Empty`).
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
 
-use serde_json::Value;
+use tape::jsonl::{self, End, Frame, Next, Opened};
 
 use codec::{kalshi_ws_v2, pmus_ws_retail};
 
-fn closed_record_segments() -> Vec<PathBuf> {
+#[derive(Default)]
+struct ArchiveTally {
+    segments_closed: u64,
+    segments_open: u64,
+    segments_empty: u64,
+    segments_capped: u64,
+    open_segment_names: Vec<String>,
+    availability_markers: u64,
+    desk_own_records: u64,
+    text_decoded_by_channel: BTreeMap<(String, String), u64>,
+    binary_seen_by_channel: BTreeMap<(String, String), u64>,
+    kalshi_text_decoded: u64,
+    pmus_text_decoded: u64,
+    total_records_examined: u64,
+}
+
+impl ArchiveTally {
+    fn total_binary_seen(&self) -> u64 {
+        self.binary_seen_by_channel.values().copied().sum()
+    }
+
+    fn total_text_decoded(&self) -> u64 {
+        self.text_decoded_by_channel.values().copied().sum()
+    }
+}
+
+fn discover_record_segments() -> Vec<PathBuf> {
     let dir = Path::new("/Users/owenwassmer/dev/semarb/data/records");
     if !dir.is_dir() {
         return Vec::new();
     }
-    let now = SystemTime::now();
-    let quiet_window = Duration::from_secs(120);
     let mut segs: Vec<PathBuf> = Vec::new();
     for entry in fs::read_dir(dir).expect("read data/records") {
         let item = entry.expect("dir entry in data/records");
         let path = item.path();
-        let is_record = path
+        if path
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with("records-") && n.ends_with(".jsonl.zst"));
-        if !is_record {
-            continue;
+            .is_some_and(|name| jsonl::begun(name).is_some())
+        {
+            segs.push(path);
         }
-        let meta = fs::metadata(&path).expect("segment metadata");
-        let modified = meta.modified().expect("segment mtime");
-        // Skip files written within the quiet window (actively open recorder segments).
-        if let Ok(age) = now.duration_since(modified) {
-            if age < quiet_window {
-                continue;
-            }
-        }
-        segs.push(path);
     }
     segs.sort();
     segs
@@ -51,117 +63,143 @@ fn closed_record_segments() -> Vec<PathBuf> {
 fn scan_segment(
     seg_path: &Path,
     frame_cap: Option<u64>,
-    counts: &mut BTreeMap<(String, String), u64>,
+    tally: &mut ArchiveTally,
     refusals: &mut Vec<String>,
-) -> (u64, u64) {
-    let file = File::open(seg_path).expect("open segment");
-    let dec = zstd::stream::read::Decoder::new(file).expect("zstd decoder");
-    let mut reader = BufReader::new(dec);
-    let mut line = String::new();
-    // Read header line (skip non-array metadata header).
-    let _ = reader.read_line(&mut line).expect("read header");
-    let mut kalshi_ok = 0u64;
-    let mut pmus_ok = 0u64;
-    let mut seen = 0u64;
+) {
+    let file_name = seg_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("segment path has UTF-8 filename")
+        .to_owned();
+    let mut seg = match jsonl::open(seg_path) {
+        Ok(Opened::Empty) => {
+            tally.segments_empty += 1;
+            tally.open_segment_names.push(file_name);
+            return;
+        }
+        Ok(Opened::Segment(seg)) => seg,
+        Err(err) => {
+            refusals.push(format!("jsonl::open fault in {file_name}: {err}"));
+            return;
+        }
+    };
 
+    let mut venue_seen = 0u64;
     loop {
-        line.clear();
-        let n = match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(err) => {
-                refusals.push(format!(
-                    "zstd read error in {} after {seen} frames: {err}",
-                    seg_path.display()
-                ));
+        match seg.next_line() {
+            Ok(Next::Available(_)) => {
+                tally.availability_markers += 1;
+            }
+            Ok(Next::End(End::Closed)) => {
+                tally.segments_closed += 1;
                 break;
             }
-        };
-        if n == 0 || !line.starts_with('[') {
-            continue;
-        }
-        let rec: Value = serde_json::from_str(&line).expect("valid record line");
-        let arr = rec.as_array().expect("record is array");
-        let origin = arr[2].as_str().expect("origin string");
-        let channel = arr[3].as_str().expect("channel string");
-        if origin == "desk" {
-            continue;
-        }
-        let Some(frame_text) = arr[4].as_str() else {
-            continue;
-        };
-        match origin {
-            "kalshi" => match kalshi_ws_v2::decode(frame_text.as_bytes()) {
-                Ok(_) => {
-                    kalshi_ok += 1;
-                    *counts
-                        .entry((origin.to_owned(), channel.to_owned()))
-                        .or_insert(0) += 1;
+            Ok(Next::End(End::Open)) => {
+                tally.segments_open += 1;
+                tally.open_segment_names.push(file_name);
+                break;
+            }
+            Ok(Next::Record(rec)) => {
+                tally.total_records_examined += 1;
+                if rec.origin == jsonl::OWN {
+                    tally.desk_own_records += 1;
+                    continue;
                 }
-                Err(err) => {
-                    if refusals.len() < 30 {
-                        let preview: String = frame_text.chars().take(240).collect();
-                        refusals.push(format!(
-                            "kalshi/{channel} in {}: {err} | {preview}",
-                            seg_path.display()
-                        ));
+                match rec.frame {
+                    Frame::Binary(_bytes) => {
+                        *tally
+                            .binary_seen_by_channel
+                            .entry((rec.origin, rec.channel))
+                            .or_insert(0) += 1;
                     }
-                }
-            },
-            "polymarket-us" => match pmus_ws_retail::decode(frame_text.as_bytes()) {
-                Ok(_) => {
-                    pmus_ok += 1;
-                    *counts
-                        .entry((origin.to_owned(), channel.to_owned()))
-                        .or_insert(0) += 1;
-                }
-                Err(err) => {
-                    if refusals.len() < 30 {
-                        let preview: String = frame_text.chars().take(240).collect();
-                        refusals.push(format!(
-                            "polymarket-us/{channel} in {}: {err} | {preview}",
-                            seg_path.display()
-                        ));
+                    Frame::Text(frame_text) => {
+                        match rec.origin.as_str() {
+                            "kalshi" => match kalshi_ws_v2::decode(frame_text.as_bytes()) {
+                                Ok(_) => {
+                                    tally.kalshi_text_decoded += 1;
+                                    *tally
+                                        .text_decoded_by_channel
+                                        .entry((rec.origin, rec.channel))
+                                        .or_insert(0) += 1;
+                                }
+                                Err(err) => {
+                                    if refusals.len() < 30 {
+                                        let preview: String =
+                                            frame_text.chars().take(240).collect();
+                                        refusals.push(format!(
+                                            "kalshi/{} in {file_name}: {err} | {preview}",
+                                            rec.channel
+                                        ));
+                                    }
+                                }
+                            },
+                            "polymarket-us" => {
+                                match pmus_ws_retail::decode(frame_text.as_bytes()) {
+                                    Ok(_) => {
+                                        tally.pmus_text_decoded += 1;
+                                        *tally
+                                            .text_decoded_by_channel
+                                            .entry((rec.origin, rec.channel))
+                                            .or_insert(0) += 1;
+                                    }
+                                    Err(err) => {
+                                        if refusals.len() < 30 {
+                                            let preview: String =
+                                                frame_text.chars().take(240).collect();
+                                            refusals.push(format!(
+                                            "polymarket-us/{} in {file_name}: {err} | {preview}",
+                                            rec.channel
+                                        ));
+                                        }
+                                    }
+                                }
+                            }
+                            other => {
+                                if refusals.len() < 30 {
+                                    refusals.push(format!(
+                                        "unexpected origin `{other}` in {file_name}"
+                                    ));
+                                }
+                            }
+                        }
+                        venue_seen += 1;
+                        if let Some(cap) = frame_cap {
+                            if venue_seen >= cap {
+                                tally.segments_capped += 1;
+                                break;
+                            }
+                        }
                     }
-                }
-            },
-            other => {
-                if refusals.len() < 30 {
-                    refusals.push(format!(
-                        "unexpected origin `{other}` in {}",
-                        seg_path.display()
-                    ));
                 }
             }
-        }
-        seen += 1;
-        if let Some(cap) = frame_cap {
-            if seen >= cap {
+            Err(err) => {
+                refusals.push(format!(
+                    "tape::jsonl read fault in {file_name} after {venue_seen} venue frames: {err}"
+                ));
                 break;
             }
         }
     }
-    (kalshi_ok, pmus_ok)
 }
 
 #[test]
 fn real_live_tape_frames_decode_with_zero_refusals() {
-    let segs = closed_record_segments();
+    let segs = discover_record_segments();
     assert!(
-        segs.len() >= 4,
-        "expected >=4 closed real segments in /Users/owenwassmer/dev/semarb/data/records, found {}",
+        segs.len() >= 9,
+        "expected >=9 real segments in /Users/owenwassmer/dev/semarb/data/records, found {}",
         segs.len()
     );
-    let sample = &segs[segs.len() - 6..];
-    let mut kalshi_ok = 0u64;
-    let mut pmus_ok = 0u64;
-    let mut counts: BTreeMap<(String, String), u64> = BTreeMap::new();
+    // Sample 6 recent segments (taking older-than-tail-3 to hit closed segments deterministically
+    // while still accounting for any open segment via canonical `tape::jsonl::End`).
+    let start = segs.len() - 9;
+    let end = segs.len() - 3;
+    let sample = &segs[start..end];
+    let mut tally = ArchiveTally::default();
     let mut refusals: Vec<String> = Vec::new();
 
     for seg in sample {
-        let (k, p) = scan_segment(seg, Some(25_000), &mut counts, &mut refusals);
-        kalshi_ok += k;
-        pmus_ok += p;
+        scan_segment(seg, Some(25_000), &mut tally, &mut refusals);
     }
 
     assert!(
@@ -170,47 +208,85 @@ fn real_live_tape_frames_decode_with_zero_refusals() {
         refusals.len(),
         refusals.join("\n")
     );
-    assert!(
-        kalshi_ok > 10_000,
-        "expected >10k real Kalshi frames decoded, got {kalshi_ok}"
+    assert_eq!(
+        tally.total_records_examined,
+        tally.desk_own_records + tally.total_text_decoded() + tally.total_binary_seen(),
+        "every examined record must be positively accounted for by kind"
     );
     assert!(
-        pmus_ok > 10_000,
-        "expected >10k real PMUS frames decoded, got {pmus_ok}"
+        tally.kalshi_text_decoded > 10_000,
+        "expected >10k real Kalshi frames decoded, got {}",
+        tally.kalshi_text_decoded
     );
-    eprintln!("sample live tape ok: kalshi={kalshi_ok}, pmus={pmus_ok}, channels={counts:?}");
+    assert!(
+        tally.pmus_text_decoded > 10_000,
+        "expected >10k real PMUS frames decoded, got {}",
+        tally.pmus_text_decoded
+    );
+    eprintln!(
+        "canonical tape::jsonl sample ok: examined={}, desk_own={}, kalshi_text={}, pmus_text={}, binary={}, avail_marks={}, closed={}, open={}, capped={}, channels={:?}",
+        tally.total_records_examined,
+        tally.desk_own_records,
+        tally.kalshi_text_decoded,
+        tally.pmus_text_decoded,
+        tally.total_binary_seen(),
+        tally.availability_markers,
+        tally.segments_closed,
+        tally.segments_open,
+        tally.segments_capped,
+        tally.text_decoded_by_channel
+    );
 }
 
 #[test]
 #[ignore = "full multi-GiB archive sweep; run explicitly with --release -- --ignored --nocapture"]
-fn exhaustive_all_closed_records_archive_decode_zero_refusals() {
-    let segs = closed_record_segments();
+fn exhaustive_all_records_archive_decode_zero_refusals() {
+    let segs = discover_record_segments();
     assert!(
         !segs.is_empty(),
-        "expected closed real segments in /Users/owenwassmer/dev/semarb/data/records"
+        "expected real segments in /Users/owenwassmer/dev/semarb/data/records"
     );
-    let mut kalshi_ok = 0u64;
-    let mut pmus_ok = 0u64;
-    let mut counts: BTreeMap<(String, String), u64> = BTreeMap::new();
+    let mut tally = ArchiveTally::default();
     let mut refusals: Vec<String> = Vec::new();
 
     for seg in &segs {
-        let (k, p) = scan_segment(seg, None, &mut counts, &mut refusals);
-        kalshi_ok += k;
-        pmus_ok += p;
+        scan_segment(seg, None, &mut tally, &mut refusals);
     }
 
     eprintln!(
-        "EXHAUSTIVE archive sweep across {} closed segments: kalshi={kalshi_ok}, pmus={pmus_ok}",
-        segs.len()
+        "EXHAUSTIVE canonical tape::jsonl archive sweep across {} segments (closed={}, open={}, empty={}):",
+        segs.len(),
+        tally.segments_closed,
+        tally.segments_open,
+        tally.segments_empty
     );
-    for ((origin, ch), n) in &counts {
-        eprintln!("  {origin:14} {ch:45} {n}");
+    eprintln!(
+        "  total_records_examined={}, desk_own={}, kalshi_text={}, pmus_text={}, binary_frames={}, availability_markers={}",
+        tally.total_records_examined,
+        tally.desk_own_records,
+        tally.kalshi_text_decoded,
+        tally.pmus_text_decoded,
+        tally.total_binary_seen(),
+        tally.availability_markers
+    );
+    if !tally.open_segment_names.is_empty() {
+        eprintln!("  open/empty segments: {:?}", tally.open_segment_names);
+    }
+    for ((origin, ch), n) in &tally.text_decoded_by_channel {
+        eprintln!("  TEXT   {origin:14} {ch:45} {n}");
+    }
+    for ((origin, ch), n) in &tally.binary_seen_by_channel {
+        eprintln!("  BINARY {origin:14} {ch:45} {n}");
     }
     assert!(
         refusals.is_empty(),
         "archive sweep refusals ({} shown):\n{}",
         refusals.len(),
         refusals.join("\n")
+    );
+    assert_eq!(
+        tally.total_records_examined,
+        tally.desk_own_records + tally.total_text_decoded() + tally.total_binary_seen(),
+        "100% of examined archive records must reconcile by grammar & kind"
     );
 }
