@@ -281,7 +281,9 @@ inductive EpistemicCell5 : Type
   | valueFalse
   | undefinedPartial
   | factualConflict
-  deriving DecidableEq, Fintype
+  deriving DecidableEq
+
+instance : Fintype EpistemicCell5 := derive_fintype% _
 
 /-- **Flat-Nullable Schema Impossibility Theorem:**
 No function `enc : EpistemicCell5 → Option Bool` can be injective (`5 > 3`), proving that a flat
@@ -349,7 +351,7 @@ theorem evVsNormAlgebraicObstruction {V : Type} [Nonempty V]
   have h1 := hidem v
   have h2 := hconf v
   rw [h1] at h2
-  exact FlatInfo.noConfusion h2
+  cases h2
 
 /-- **Algebraic Laws of Factual Accumulation (`⊕_ev`):**
 Commutative, associative, idempotent on values, unit `unknown`, absorbing `conflict`. -/
