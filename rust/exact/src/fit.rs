@@ -43,23 +43,34 @@
 //! its type is the place of its value. What reads the third number of a group is given a number
 //! or that it was not said, and can be given nothing else.
 //!
+//! ## Walking by recursion
+//!
+//! A shape is recursive, so fitting one is: a member's shape is fitted by the function that
+//! fits its object's. Where a function in such a cycle goes over a sequence, it does so by
+//! calling itself on the rest (`fit_parts`, `elements_from`, `rest_made`), not with a loop.
+//! Lean takes a recursive definition only where it can show each recursive call is used
+//! monotonely, and it cannot see through the combinator Aeneas writes a loop as (Lean 4.36,
+//! measured at `c3c683e`: "Could not prove ... to be monotone in its recursive calls"). A loop
+//! whose body calls nothing in the cycle is as good as any other.
+//!
 //! A place may be in a group around the one it is read from. The groups around are read from
 //! copies of their values, outermost first (`within`). Aeneas does not translate a vector of
 //! borrows (nightly-2026.12.06: "unsupported nested borrows").
 
+use alloc::vec::IntoIter;
 use alloc::vec::Vec;
 
 use crate::decimal::{read, Exponents};
+use crate::description::{
+    Additional, Binding, Choice, Code, CountAt, Direction, DirectionAt, Group, Instant, Made,
+    NumberAt, OffsetFrom, Part, Presence, Shape, Telling, Token, Told, Written,
+};
 use crate::history::{FixBasis, Side};
 use crate::instant::{civil, counted, Date, Offset, Time, TimeOfDay, UtcInstant};
 use crate::name::{Clock, Scoped};
 use crate::num::{Int, Mag, Sign, Q};
 use crate::opt::Opt;
 use crate::schema::Digest;
-use crate::shape::{
-    Additional, Binding, Choice, Code, CountAt, Direction, DirectionAt, Group, Instant, Made,
-    NumberAt, OffsetFrom, Part, Presence, Shape, Telling, Token, Told, Written,
-};
 use crate::text::Text;
 use crate::tree::{held_under, Held, Member, Node, Segment};
 
@@ -592,25 +603,27 @@ fn unsaid(shape: &Shape, walking: Walking) -> Walking {
         Shape::Object {
             members,
             additional: _,
-        } => {
-            let mut walking = walking;
-            let mut i: usize = 0;
-            while i < members.len() {
-                walking = unsaid_part(&members[i], walking);
-                i += 1;
-            }
-            walking
-        }
-        Shape::Tuple { parts } => {
-            let mut walking = walking;
-            let mut i: usize = 0;
-            while i < parts.len() {
-                walking = unsaid(&parts[i], walking);
-                i += 1;
-            }
-            walking
-        }
+        } => unsaid_members(members, 0, walking),
+        Shape::Tuple { parts } => unsaid_parts(parts, 0, walking),
         Shape::Telling | Shape::NotHeld => walking,
+    }
+}
+
+/// The members of an object's shape from `from` on, each bound as not said.
+fn unsaid_members(members: &[Part], from: usize, walking: Walking) -> Walking {
+    if from < members.len() {
+        unsaid_members(members, from + 1, unsaid_part(&members[from], walking))
+    } else {
+        walking
+    }
+}
+
+/// The parts of a tuple's shape from `from` on, each bound as not said.
+fn unsaid_parts(parts: &[Shape], from: usize, walking: Walking) -> Walking {
+    if from < parts.len() {
+        unsaid_parts(parts, from + 1, unsaid(&parts[from], walking))
+    } else {
+        walking
     }
 }
 
@@ -772,15 +785,19 @@ fn fit_object(
     held: &[Member],
     walking: Walking,
 ) -> Walked {
-    let mut so_far = Walked::As { walking };
-    let mut i: usize = 0;
-    while i < parts.len() {
-        so_far = and_part(so_far, &parts[i], held);
-        i += 1;
-    }
+    let so_far = fit_parts(parts, held, 0, Walked::As { walking });
     match additional {
         Additional::Unread { by: _ } => so_far,
         Additional::Absent => and_no_other(so_far, parts, held),
+    }
+}
+
+/// The members of an object's shape from `from` on, each fitted after those before it.
+fn fit_parts(parts: &[Part], held: &[Member], from: usize, so_far: Walked) -> Walked {
+    if from < parts.len() {
+        fit_parts(parts, held, from + 1, and_part(so_far, &parts[from], held))
+    } else {
+        so_far
     }
 }
 
@@ -806,14 +823,22 @@ fn and_element(so_far: Elements, element: &Group, item: &Node, position: usize) 
     }
 }
 
-fn fit_elements(element: &Group, items: &[Node], walking: Walking) -> Walked {
-    let mut so_far = Elements::As { groups: Vec::new() };
-    let mut i: usize = 0;
-    while i < items.len() {
-        so_far = and_element(so_far, element, &items[i], i);
-        i += 1;
+/// The elements of a list from `from` on, each fitted after those before it.
+fn elements_from(element: &Group, items: &[Node], from: usize, so_far: Elements) -> Elements {
+    if from < items.len() {
+        elements_from(
+            element,
+            items,
+            from + 1,
+            and_element(so_far, element, &items[from], from),
+        )
+    } else {
+        so_far
     }
-    match so_far {
+}
+
+fn fit_elements(element: &Group, items: &[Node], walking: Walking) -> Walked {
+    match elements_from(element, items, 0, Elements::As { groups: Vec::new() }) {
         Elements::As { groups } => bound(with_list(walking, element, Opt::Some { value: groups })),
         Elements::Not { place } => Walked::Not { place },
     }
@@ -840,15 +865,24 @@ fn and_position(so_far: Walked, part: &Shape, item: &Node, position: usize) -> W
 
 fn fit_tuple(parts: &[Shape], items: &[Node], walking: Walking) -> Walked {
     if items.len() == parts.len() {
-        let mut so_far = Walked::As { walking };
-        let mut i: usize = 0;
-        while i < parts.len() {
-            so_far = and_position(so_far, &parts[i], &items[i], i);
-            i += 1;
-        }
-        so_far
+        positions_from(parts, items, 0, Walked::As { walking })
     } else {
         not_here()
+    }
+}
+
+/// The parts of a tuple from `from` on, each fitted to the element at its position after those
+/// before it. The tuple has as many elements as parts.
+fn positions_from(parts: &[Shape], items: &[Node], from: usize, so_far: Walked) -> Walked {
+    if from < parts.len() {
+        positions_from(
+            parts,
+            items,
+            from + 1,
+            and_position(so_far, &parts[from], &items[from], from),
+        )
+    } else {
+        so_far
     }
 }
 
@@ -1062,14 +1096,20 @@ enum Instants {
     Not,
 }
 
-fn and_instant(so_far: Instants, instant: &Instant, env: &[Values]) -> Instants {
+// The instant a row describes is `described` here and not `instant`: a local of a module's name
+// hides the module in the model (see `lib.rs`).
+fn and_instant(so_far: Instants, described: &Instant, env: &[Values]) -> Instants {
     match so_far {
         Instants::Not => Instants::Not,
-        Instants::So { made } => match stamp(&instant.made, env) {
+        Instants::So { made } => match stamp(&described.made, env) {
             Stamp::At { ns } => {
                 let mut made = made;
                 made.push(Opt::Some {
-                    value: UtcInstant::on(clock_of(&instant.clock), ns, instant.precision.clone()),
+                    value: UtcInstant::on(
+                        clock_of(&described.clock),
+                        ns,
+                        described.precision.clone(),
+                    ),
                 });
                 Instants::So { made }
             }
@@ -1124,11 +1164,26 @@ fn elements_made(
     instants: &[Instant],
     around: &[Values],
 ) -> Option<Vec<Scope>> {
-    let mut so_far: Option<Vec<Scope>> = Some(Vec::new());
-    for element in elements {
-        so_far = and_made(so_far, element, instants, around);
+    rest_made(elements.into_iter(), instants, around, Some(Vec::new()))
+}
+
+/// The elements still to come, each made after those before it.
+fn rest_made(
+    elements: IntoIter<Walking>,
+    instants: &[Instant],
+    around: &[Values],
+    so_far: Option<Vec<Scope>>,
+) -> Option<Vec<Scope>> {
+    let mut elements = elements;
+    match elements.next() {
+        None => so_far,
+        Some(element) => rest_made(
+            elements,
+            instants,
+            around,
+            and_made(so_far, element, instants, around),
+        ),
     }
-    so_far
 }
 
 /// The lists of a group made so far.
@@ -1161,11 +1216,20 @@ fn and_list(
 }
 
 fn lists_made(lists: Vec<WalkedList>, around: &[Values]) -> Option<Vec<Opt<Vec<Scope>>>> {
-    let mut so_far: Option<Vec<Opt<Vec<Scope>>>> = Some(Vec::new());
-    for list in lists {
-        so_far = and_list(so_far, list, around);
+    rest_of_lists(lists.into_iter(), around, Some(Vec::new()))
+}
+
+/// The lists still to come, each made after those before it.
+fn rest_of_lists(
+    lists: IntoIter<WalkedList>,
+    around: &[Values],
+    so_far: Option<Vec<Opt<Vec<Scope>>>>,
+) -> Option<Vec<Opt<Vec<Scope>>>> {
+    let mut lists = lists;
+    match lists.next() {
+        None => so_far,
+        Some(list) => rest_of_lists(lists, around, and_list(so_far, list, around)),
     }
-    so_far
 }
 
 /// A group with its instants made, and those of every group within it; or that some instant's
@@ -1250,17 +1314,17 @@ mod tests {
 
     use super::{fit_group, kind_of, Fitted, Kinded, Scope};
     use crate::decimal::Exponents;
+    use crate::description::{
+        Additional, Binding, Choice, Citation, Code, CountAt, Direction, DirectionAt, Group,
+        Instant, Made, Measure, NumberAt, OffsetFrom, Part, Presence, Shape, Telling, Token, Told,
+        Written,
+    };
     use crate::history::{FixBasis, Side};
     use crate::instant::{Offset, Precision};
     use crate::name::Scoped;
     use crate::num::{Int, Mag, PosMag, PosQ, Sign, Q};
     use crate::opt::Opt;
     use crate::schema::{ByteSpan, Digest};
-    use crate::shape::{
-        Additional, Binding, Choice, Citation, Code, CountAt, Direction, DirectionAt, Group,
-        Instant, Made, Measure, NumberAt, OffsetFrom, Part, Presence, Shape, Telling, Token, Told,
-        Written,
-    };
     use crate::text::Text;
     use crate::tree::{Member, Node, Segment};
 
@@ -1800,7 +1864,7 @@ mod tests {
                         exponents: Exponents::None,
                         scale: PosQ::one(),
                         measure: Measure::Stated {
-                            numerator: crate::shape::StatedDimension::Count,
+                            numerator: crate::description::StatedDimension::Count,
                             denominator: Opt::None,
                         },
                     }),
@@ -1821,7 +1885,7 @@ mod tests {
                                 exponents: Exponents::None,
                                 scale: PosQ::one(),
                                 measure: Measure::Stated {
-                                    numerator: crate::shape::StatedDimension::Ratio,
+                                    numerator: crate::description::StatedDimension::Ratio,
                                     denominator: Opt::None,
                                 },
                             }),
@@ -2001,7 +2065,7 @@ mod tests {
                         exponents: Exponents::None,
                         scale: PosQ::one(),
                         measure: Measure::Stated {
-                            numerator: crate::shape::StatedDimension::Ratio,
+                            numerator: crate::description::StatedDimension::Ratio,
                             denominator: Opt::None,
                         },
                     }),
