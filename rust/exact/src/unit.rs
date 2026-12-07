@@ -1,7 +1,8 @@
 //! Units, and the dimension of a formula.
 //!
-//! A number on the wire is a quantity only with its unit. A unit is what `Schema.lean` calls a
-//! `UnitSpec`: a numerator dimension, an optional denominator dimension, and a scale.
+//! A number on the wire is a quantity only with its unit. A unit is `Schema.lean`'s `UnitSpec`: a
+//! numerator dimension, an optional denominator dimension, and a scale. (It has the Lean's name
+//! here too. A type named `Unit` would be read, in the model Aeneas writes, as Lean's own `Unit`.)
 //!
 //! - **The scale is a multiplier.** A wire value `v` in a unit of scale `s` is the quantity
 //!   `v · s` in the unit's dimensions. A field in whole cents has scale 1/100 in dollars; a field
@@ -13,7 +14,10 @@
 //! commutative group on the base dimensions, so every product and quotient has one, and a shape
 //! is that product and nothing coarser: there is no list of the shapes that have names.
 //!
-//! - The **base dimensions** are each asset, contracts, nanoseconds and probability.
+//! - The **base dimensions** are each asset, nanoseconds and probability.
+//! - **A contract is an asset.** A listing's instrument is one (`AssetKind.instrument`), so a
+//!   number of contracts is an amount of that asset, and contracts of two listings are two
+//!   dimensions, as dollars and euros are.
 //! - A **ratio** and a **count** have no base dimension: they are pure numbers. They differ in
 //!   which values they take (a count is a whole number), and that is checked where a field is
 //!   read, not here.
@@ -33,7 +37,6 @@ use crate::num::{PosQ, Sign, Q};
 #[derive(Clone, PartialEq, Eq)]
 pub enum Dimension {
     Asset { asset: Asset },
-    Contracts,
     Nanoseconds,
     Ratio,
     Probability,
@@ -49,15 +52,15 @@ pub enum Denominator {
 
 /// The unit a field or a constant is stated in.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Unit {
+pub struct UnitSpec {
     numerator: Dimension,
     denominator: Denominator,
     scale: PosQ,
 }
 
-impl Unit {
-    pub(crate) fn of(numerator: Dimension, denominator: Denominator, scale: PosQ) -> Unit {
-        Unit {
+impl UnitSpec {
+    pub(crate) fn of(numerator: Dimension, denominator: Denominator, scale: PosQ) -> UnitSpec {
+        UnitSpec {
             numerator,
             denominator,
             scale,
@@ -95,7 +98,6 @@ impl Unit {
 #[derive(Clone, PartialEq, Eq)]
 enum Base {
     Asset { asset: Asset },
-    Contracts,
     Nanoseconds,
     Probability,
 }
@@ -112,9 +114,6 @@ fn sized(dimension: &Dimension) -> Sized {
             base: Base::Asset {
                 asset: asset.clone(),
             },
-        },
-        Dimension::Contracts => Sized::Base {
-            base: Base::Contracts,
         },
         Dimension::Nanoseconds => Sized::Base {
             base: Base::Nanoseconds,
@@ -326,7 +325,7 @@ impl Shape {
 mod tests {
     //! Claims about shapes, on assets only this crate can name.
 
-    use super::{Denominator, Dimension, Shape, Unit};
+    use super::{Denominator, Dimension, Shape, UnitSpec};
     use crate::name::{Asset, Scoped};
     use crate::num::{PosMag, PosQ, Sign, Q};
 
@@ -336,12 +335,12 @@ mod tests {
         }
     }
 
-    fn unit(numerator: Dimension, denominator: Option<Dimension>) -> Unit {
+    fn unit(numerator: Dimension, denominator: Option<Dimension>) -> UnitSpec {
         let denominator = match denominator {
             Some(dimension) => Denominator::Of { dimension },
             None => Denominator::One,
         };
-        Unit::of(numerator, denominator, PosQ::one())
+        UnitSpec::of(numerator, denominator, PosQ::one())
     }
 
     fn shape(numerator: Dimension, denominator: Option<Dimension>) -> Shape {
@@ -352,12 +351,13 @@ mod tests {
         shape(asset("USD"), None)
     }
 
+    /// A number of contracts of one listing: an amount of its instrument.
     fn contracts() -> Shape {
-        shape(Dimension::Contracts, None)
+        shape(asset("a listing's instrument"), None)
     }
 
     fn price() -> Shape {
-        shape(asset("USD"), Some(Dimension::Contracts))
+        shape(asset("USD"), Some(asset("a listing's instrument")))
     }
 
     #[test]
@@ -366,6 +366,20 @@ mod tests {
         assert!(contracts().times(&price()).same(&dollars()));
         assert!(!price().same(&dollars()));
         assert!(!price().same(&contracts()));
+    }
+
+    /// Contracts of two listings are two dimensions: a price of one times a quantity of the
+    /// other is not an amount of dollars.
+    #[test]
+    fn contracts_of_two_listings_are_two_dimensions() {
+        let others = shape(asset("another listing's instrument"), None);
+        assert!(!contracts().same(&others));
+        assert!(!price().times(&others).same(&dollars()));
+        assert!(price()
+            .times(&others)
+            .per(&others)
+            .times(&contracts())
+            .same(&dollars()));
     }
 
     #[test]
@@ -455,14 +469,14 @@ mod tests {
     #[test]
     fn the_scale_is_a_multiplier() {
         let hundred = PosMag::from_u64(100).expect("a hundred is not zero");
-        let cents = Unit::of(
+        let cents = UnitSpec::of(
             asset("USD"),
             Denominator::Of {
-                dimension: Dimension::Contracts,
+                dimension: asset("a listing's instrument"),
             },
             PosQ::unit_fraction(hundred.clone()),
         );
-        let in_dollars = unit(asset("USD"), Some(Dimension::Contracts));
+        let in_dollars = unit(asset("USD"), Some(asset("a listing's instrument")));
         let fifty_three_hundredths = Q::from_u64_ratio(Sign::Pos, 53, hundred);
         assert!(cents.quantity(&Q::from_u64(53)) == fifty_three_hundredths);
         assert!(in_dollars.quantity(&fifty_three_hundredths) == fifty_three_hundredths);
