@@ -1,7 +1,7 @@
 {
  "source": "lean/SemArb/Epistemic.lean",
- "source_sha256": "b9a85866ce736dcaaa163425b4af533c921b988301456ba4422631a5f8c26557",
- "lean": "Lean (version 4.12.0, x86_64-unknown-linux-gnu, commit dc2533473114, Release)",
+ "source_sha256": "0f88120f8eafd9b1c9bb03607632df699ef98e581b7772686a9f44f5523b0f2c",
+ "lean": "Lean (version 4.36.0, arm64-apple-darwin24.6.0, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)",
  "tables": {
   "op_norm": ["uGap", "top", "bot", "kRule", "top", "kRule", "kRule", "kRule", "bot", "kRule", "kRule", "kRule", "kRule", "kRule", "kRule", "kRule"],
   "override": ["uGap", "top", "bot", "kRule", "top", "top", "top", "top", "bot", "bot", "bot", "bot", "kRule", "kRule", "kRule", "kRule"],
