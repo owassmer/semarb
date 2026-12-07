@@ -3,22 +3,24 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "semarb"
+name = "semarb-model"
 version = "0.1.0"
-description = "Exact semantic-world pricing, arbitrage certificates, and funded execution"
+description = "Apple Silicon MLX training pipeline and read-only audit tools for SemArb"
 requires-python = ">=3.11"
-dependencies = ["numpy", "highspy", "python-flint", "z3-solver", "onnxruntime>=1.20", "tokenizers>=0.20", "zstandard>=0.23"]
-
-[project.scripts]
-semarb-prepare-encoder = "semarb.latent.semantic_memory:prepare"
+dependencies = ["numpy", "zstandard>=0.23"]
 
 [project.optional-dependencies]
-test = ["pytest", "hypothesis"]
-live = ["httpx", "websockets", "cryptography", "PyJWT"]
+test = ["pytest", "ruff"]
 
 [tool.setuptools.packages.find]
-include = ["semarb*"]
+include = ["model*"]
+
+[tool.ruff.lint]
+select = ["TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"re".msg = "a regular expression matches the surface of a thing, and this project represents the thing itself."
+"regex".msg = "a regular expression matches the surface of a thing, and this project represents the thing itself."
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["slow: larger exact-solver regression"]

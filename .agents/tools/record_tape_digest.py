@@ -52,7 +52,6 @@ import base64
 import binascii
 import hashlib
 import json
-import re
 import struct
 import sys
 from pathlib import Path
@@ -65,8 +64,15 @@ MONOTONIC_CLOCK = "nanoseconds of this host's monotonic clock, time.monotonic_ns
 HEADER_KEYS = {"record_tape", "fields", "host_pid", "wall_clock", "monotonic_clock"}
 MARKER_KEYS = {"available_wall_ns", "available_monotonic_ns"}
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
-SEGMENT_NAME = re.compile(r"records-(\d+)\.jsonl\.zst")
 U64 = 1 << 64
+
+
+def segment_timestamp(name: str) -> int | None:
+    prefix, suffix = "records-", ".jsonl.zst"
+    if not (name.startswith(prefix) and name.endswith(suffix)):
+        return None
+    digits = name[len(prefix) : -len(suffix)]
+    return int(digits) if digits.isascii() and digits.isdigit() else None
 
 
 class Fault(Exception):
@@ -240,8 +246,13 @@ def main() -> None:
         raise SystemExit(__doc__)
     path = Path(args[0])
     if path.is_dir():
-        segments = [p for p in path.iterdir() if p.is_file() and SEGMENT_NAME.fullmatch(p.name)]
-        segments.sort(key=lambda p: int(SEGMENT_NAME.fullmatch(p.name).group(1)))
+        numbered = [
+            (ts, p)
+            for p in path.iterdir()
+            if p.is_file() and (ts := segment_timestamp(p.name)) is not None
+        ]
+        numbered.sort(key=lambda pair: pair[0])
+        segments = [p for _, p in numbered]
     else:
         segments = [path]
     other = None
