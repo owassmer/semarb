@@ -94,6 +94,19 @@ pub fn evaluate_gate_step_10(
         });
     }
     let mut failures = Vec::new();
+    // Sierra 4170bd1 §5: Gate Step 10 MUST NOT pass vacuously on empty evidence lists!
+    if equiv_pairs.is_empty() {
+        failures.push("Eq1 vacuous: equiv_pairs must be non-empty".to_owned());
+    }
+    if raw_learned_errors.is_empty() {
+        failures.push("Eq2 vacuous: raw_learned_errors must be non-empty".to_owned());
+    }
+    if bisim_probes.len() < 2 {
+        failures.push("Eq3 vacuous: bisim_probes requires at least 2 states".to_owned());
+    }
+    if gauge_pairs.is_empty() {
+        failures.push("Eq3 vacuous: gauge_pairs must be non-empty".to_owned());
+    }
 
     // Eq. 1: Measured update equivariance.
     let mut eq1_max = ExactRat::ZERO;
@@ -103,8 +116,8 @@ pub fn evaluate_gate_step_10(
             eq1_max = d;
         }
     }
-    let eq1_passed = eq1_max <= thresholds.tol_equiv;
-    if !eq1_passed {
+    let eq1_passed = !equiv_pairs.is_empty() && eq1_max <= thresholds.tol_equiv;
+    if !equiv_pairs.is_empty() && !eq1_passed {
         failures.push(format!(
             "Eq1 failed: max_equiv_dist {} > tol_equiv {}",
             eq1_max, thresholds.tol_equiv
@@ -123,8 +136,8 @@ pub fn evaluate_gate_step_10(
             eq2_max = abs_err;
         }
     }
-    let eq2_passed = eq2_max <= thresholds.tol_faith;
-    if !eq2_passed {
+    let eq2_passed = !raw_learned_errors.is_empty() && eq2_max <= thresholds.tol_faith;
+    if !raw_learned_errors.is_empty() && !eq2_passed {
         failures.push(format!(
             "Eq2 failed: max_raw_error {} > tol_faith {}",
             eq2_max, thresholds.tol_faith
@@ -132,8 +145,8 @@ pub fn evaluate_gate_step_10(
     }
 
     // Eq. 3a & 3b: Sufficiency AND Consequential Separation across all bisimulation probe pairs.
-    let mut eq3_suff = true;
-    let mut eq3_sep = true;
+    let mut eq3_suff = bisim_probes.len() >= 2;
+    let mut eq3_sep = bisim_probes.len() >= 2;
     let mut min_sep_dist: Option<ExactRat> = None;
 
     for i in 0..bisim_probes.len() {
@@ -171,8 +184,17 @@ pub fn evaluate_gate_step_10(
         }
     }
 
+    // Require at least one separated pair (`dv > margin_val`) so vacuous equal-value probes fail Eq3b!
+    if bisim_probes.len() >= 2 && min_sep_dist.is_none() {
+        eq3_sep = false;
+        failures.push(
+            "Eq3 vacuous: no bisim_probes pair exceeded margin_val to witness separation"
+                .to_owned(),
+        );
+    }
+
     // Eq. 3c: Gauge collapse (rules out vacuous raw-tape copies!).
-    let mut eq3_gauge = true;
+    let mut eq3_gauge = !gauge_pairs.is_empty();
     let mut eq3_max_gauge = ExactRat::ZERO;
     for gp in gauge_pairs {
         let dz = gp.state_a.state_distance(gp.state_b)?;

@@ -22,12 +22,12 @@ use dataset::permission::InformationTerm;
 use dataset::rat::ExactRat;
 use dataset::scoring::LikelihoodKlBallCertificate;
 use sha2::{Digest as _, Sha256};
-use tape::record::{Cut, Digest};
+use tape::record::{Cut, Digest, Seq};
 
 use crate::math::{check_finite, usize_to_f32};
 use crate::LatentError;
 
-pub const ARCHITECTURE_VERSION: &str = "semarb-zstar-v1";
+pub const ARCHITECTURE_VERSION: &str = "semarb-zstar-v2";
 
 /// Schema-driven dimensions of the neural `Z*` architecture.
 ///
@@ -47,14 +47,15 @@ pub struct ArchSpec {
 }
 
 impl ArchSpec {
-    /// Production default matching local 384-d `bge-small-en-v1.5` semantic blocks on Apple Silicon.
+    /// Production default matching local 384-d `bge-small-en-v1.5` semantic blocks on Apple Silicon
+    /// with 32-channel primary-source & microstructure observation encoding (`semarb-zstar-v2`).
     pub const fn bge_small_default() -> Self {
         ArchSpec {
             d_sem: 384,
             d_z: 128,
             d_g: 64,
             d_h: 128,
-            d_obs: 24,
+            d_obs: 32,
             d_act: 16,
             d_exog: 16,
             num_heads: 4,
@@ -147,8 +148,10 @@ impl ArchSpec {
             ("reas.voi.w".to_owned(), vec![2, s.d_h]),
             ("reas.voi.b".to_owned(), vec![2]),
             // 6. Polymorphic readout & unified meta-agency value heads
-            ("read.prob.w".to_owned(), vec![1, s.d_z + s.d_g]),
-            ("read.prob.b".to_owned(), vec![1]),
+            //    `read.prob` has 2 rows: row 0 = semantic/primary-source mispricing `delta_logit`,
+            //    row 1 = learned market-anchor trust gate `mkt_gate_logit`!
+            ("read.prob.w".to_owned(), vec![2, s.d_z + s.d_g]),
+            ("read.prob.b".to_owned(), vec![2]),
             ("read.cash.w".to_owned(), vec![2, s.d_z + s.d_g]),
             ("read.cash.b".to_owned(), vec![2]),
             ("val.cont.w".to_owned(), vec![2, val_in]),
@@ -197,30 +200,55 @@ pub struct WeightBundleManifest {
 }
 
 /// Loaded, verified, immutable content-addressed [`WeightBundle`].
+///
+/// Interpreted fields are strictly private (`sierra-centre-4170bd1.md` §2) so verified digests,
+/// architecture schemas, and `InformationTerm` bindings cannot be mutated after construction.
 #[derive(Debug, Clone)]
 pub struct WeightBundle {
-    pub manifest: WeightBundleManifest,
-    pub bundle_digest: Digest,
+    manifest: WeightBundleManifest,
+    bundle_digest: Digest,
     weights: Vec<f32>,
     tensor_index: BTreeMap<String, (usize, usize)>,
 }
 
 /// Cut-authenticated authorization activating a specific [`WeightBundle`] for desk use.
+///
+/// Binds `bundle_digest`, `authorization_digest`, AND the explicit `recorded_authorization_seq`
+/// issued strictly before `activated_at_cut` (`sierra-centre-4170bd1.md` §2: refuses empty cuts
+/// and unissued authorizations!).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizedActivation {
-    pub bundle_digest: Digest,
-    pub authorization_digest: Digest,
-    pub activated_at_cut: Cut,
+    bundle_digest: Digest,
+    authorization_digest: Digest,
+    recorded_authorization_seq: Seq,
+    activated_at_cut: Cut,
 }
 
 impl AuthorizedActivation {
-    /// Authenticate activation against the folded [`Dataset`] cut history (`Latent.lean`).
+    /// Authenticate activation against the folded [`Dataset`] cut history (`Latent.lean`,
+    /// `sierra-centre-4170bd1.md` §2).
     pub fn verify_on(
         bundle: &WeightBundle,
         authorization_digest: Digest,
+        recorded_authorization_seq: Seq,
         activated_at_cut: Cut,
         dataset: &Dataset,
     ) -> Result<Self, LatentError> {
+        if activated_at_cut == Cut::empty() || activated_at_cut.next.0 == 0 {
+            return Err(LatentError::UnauthorizedActivation {
+                detail:
+                    "cannot activate a WeightBundle on the empty cut without recorded authority"
+                        .to_owned(),
+            });
+        }
+        if recorded_authorization_seq.0 >= activated_at_cut.next.0 {
+            return Err(LatentError::UnauthorizedActivation {
+                detail: format!(
+                    "authorization seq {} was not issued before activation cut {}",
+                    recorded_authorization_seq.0, activated_at_cut.next.0
+                ),
+            });
+        }
         dataset
             .assert_authenticated_cut(activated_at_cut)
             .map_err(|err| LatentError::UnauthorizedActivation {
@@ -229,8 +257,25 @@ impl AuthorizedActivation {
         Ok(AuthorizedActivation {
             bundle_digest: bundle.bundle_digest,
             authorization_digest,
+            recorded_authorization_seq,
             activated_at_cut,
         })
+    }
+
+    pub fn bundle_digest(&self) -> Digest {
+        self.bundle_digest
+    }
+
+    pub fn authorization_digest(&self) -> Digest {
+        self.authorization_digest
+    }
+
+    pub fn recorded_authorization_seq(&self) -> Seq {
+        self.recorded_authorization_seq
+    }
+
+    pub fn activated_at_cut(&self) -> Cut {
+        self.activated_at_cut
     }
 }
 
@@ -729,6 +774,26 @@ impl WeightBundle {
             }
         }
         Ok(bundle)
+    }
+
+    /// Read-only access to the cryptographically verified [`WeightBundleManifest`].
+    pub fn manifest(&self) -> &WeightBundleManifest {
+        &self.manifest
+    }
+
+    /// Read-only access to the canonical SHA-256 `bundle_digest`.
+    pub fn bundle_digest(&self) -> Digest {
+        self.bundle_digest
+    }
+
+    /// Read-only access to the verified architecture specification.
+    pub fn spec(&self) -> ArchSpec {
+        self.manifest.spec
+    }
+
+    /// Read-only access to the bound [`InformationTerm`].
+    pub fn information_term(&self) -> &InformationTerm {
+        &self.manifest.information_term
     }
 
     /// Borrow a verified named tensor slice.

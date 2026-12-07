@@ -731,80 +731,130 @@ impl LikelihoodKlBallCertificate {
     }
 
     /// Construct an **observation-verified** KL-ball certificate tied directly to the actual
-    /// observed sequence of predictor likelihoods `pred_likelihoods` (`q_t(y_t) > 0`) and candidate
-    /// law likelihoods `candidate_likelihoods` (`p_cand(y_t) > 0`), checking ALL premises of
-    /// `EndogenousGrowth.eprocess_implies_empirical_kl_ball` (`sierra-centre-c1ddd7d.md` §4):
-    /// 1. Every observed predictor and candidate likelihood is strictly positive (`in (0, 1]`);
-    /// 2. Actual observed log-likelihood regret `sum ln(p_cand) - sum ln(q_t) <= log_regret_bound_r`
-    ///    using proved outward rational `exact_ln_bounds`;
-    /// 3. Actual survival inequality `sum ln(q_t) - sum ln(p_cand) <= ln(1/alpha)` (or verified
-    ///    empirical KL radius bound `rho >= (ln_hi(1/alpha) + R_T) / T`).
+    /// observed binary outcomes `outcomes`, sequential predictor YES probabilities
+    /// `pred_yes_probs` (`q_t`), and fixed Bernoulli candidate law `cand_yes_prob` (`P`), verifying
+    /// BOTH premises of `EndogenousGrowth.eprocess_implies_empirical_kl_ball` (`EndogenousGrowth.lean:944`)
+    /// in their **sufficient** outward-rounded directions (`sierra-centre-4170bd1.md` §3):
+    /// 1. Every observed predictor likelihood `q_t(y_t)` and candidate likelihood `P(y_t)` lies in `(0, 1]`;
+    /// 2. **Empirical MLE Regret (`hregret`):** `L_emp_hi - logQ_lo <= log_regret_bound_r`, where
+    ///    `L_emp = k * ln(k/T) + (T-k) * ln((T-k)/T)` is the exact empirical maximum-likelihood
+    ///    log-likelihood and `logQ = sum ln(q_t(y_t))`;
+    /// 3. **Candidate Survival (`hsurvive`):** `logQ_hi - L_P_lo <= ln_lo(1/alpha)`, proving
+    ///    `logQ - L_P <= ln(1/alpha)`;
+    /// 4. **Radius Upper Bound:** `kl_radius_upper_rho >= (ln_hi(1/alpha) + R_T) / T`.
+    ///
+    /// Note: this certificate applies strictly to an **i.i.d. fixed-Bernoulli candidate law** over
+    /// a homogeneous binary cohort; heterogeneous multi-market cohorts MUST NOT claim a single
+    /// fixed-Bernoulli KL-ball certificate!
+    #[allow(clippy::too_many_arguments)]
     pub fn verified_from_observations(
-        pred_likelihoods: &[ExactRat],
-        candidate_likelihoods: &[ExactRat],
+        outcomes: &[bool],
+        pred_yes_probs: &[ExactRat],
+        cand_yes_prob: ExactRat,
         log_regret_bound_r: ExactRat,
         survival_alpha: ExactRat,
         kl_radius_upper_rho: ExactRat,
         scope_id: impl Into<String>,
         population_id: impl Into<String>,
     ) -> Result<Self, DatasetError> {
-        if pred_likelihoods.is_empty() || pred_likelihoods.len() != candidate_likelihoods.len() {
+        if outcomes.is_empty() || outcomes.len() != pred_yes_probs.len() {
             return Err(DatasetError::ScoringViolation {
-                detail:
-                    "pred_likelihoods and candidate_likelihoods must be non-empty and equal length"
-                        .to_owned(),
+                detail: "outcomes and pred_yes_probs must be non-empty and equal length".to_owned(),
             });
         }
-        let mut min_lik = ExactRat::ONE;
-        // Exact rational lower bound on `sum ln(p_cand / q_t)` = regret of predictor vs candidate!
-        let mut regret_lo = ExactRat::ZERO;
-        // Exact rational lower bound on `sum ln(q_t / p_cand)` = log e-value against candidate!
-        let mut log_e_lo = ExactRat::ZERO;
+        if cand_yes_prob < ExactRat::ZERO || cand_yes_prob > ExactRat::ONE {
+            return Err(DatasetError::ScoringViolation {
+                detail: format!("candidate probability {cand_yes_prob} must lie in [0, 1]"),
+            });
+        }
+        if survival_alpha <= ExactRat::ZERO || survival_alpha >= ExactRat::ONE {
+            return Err(DatasetError::ScoringViolation {
+                detail: format!("survival alpha {survival_alpha} must lie in (0, 1)"),
+            });
+        }
 
-        for (&q_t, &p_t) in pred_likelihoods.iter().zip(candidate_likelihoods.iter()) {
-            if q_t <= ExactRat::ZERO
-                || q_t > ExactRat::ONE
-                || p_t <= ExactRat::ZERO
-                || p_t > ExactRat::ONE
-            {
+        const GRID: u64 = 1_000_000;
+        let t_count = u64::try_from(outcomes.len()).expect("len fits u64");
+        let mut yes_count: u64 = 0;
+        let mut min_lik = ExactRat::ONE;
+        let mut log_q_lo = ExactRat::ZERO;
+        let mut log_q_hi = ExactRat::ZERO;
+        let mut log_p_lo = ExactRat::ZERO;
+
+        for (&y, &p_yes) in outcomes.iter().zip(pred_yes_probs.iter()) {
+            if p_yes < ExactRat::ZERO || p_yes > ExactRat::ONE {
+                return Err(DatasetError::ScoringViolation {
+                    detail: format!("predictor YES probability {p_yes} outside [0, 1]"),
+                });
+            }
+            let q_t = if y {
+                yes_count += 1;
+                p_yes
+            } else {
+                ExactRat::ONE.checked_sub(p_yes)?
+            };
+            let p_t = if y {
+                cand_yes_prob
+            } else {
+                ExactRat::ONE.checked_sub(cand_yes_prob)?
+            };
+            if q_t <= ExactRat::ZERO || p_t <= ExactRat::ZERO {
                 return Err(DatasetError::ScoringViolation {
                     detail: format!(
-                        "observation likelihoods must lie in (0, 1], got q={q_t}, p={p_t}"
+                        "observed likelihoods must be strictly positive, got q={q_t}, p_cand={p_t}"
                     ),
                 });
             }
             if q_t < min_lik {
                 min_lik = q_t;
             }
-            let (ln_ratio_lo, ln_ratio_hi) = exact_ln_bounds(p_t.checked_div(q_t)?)?;
-            regret_lo = regret_lo
-                .checked_add(ln_ratio_lo)?
-                .floor_on_grid(1_000_000)?;
-            // ln(q_t / p_t) = -ln(p_t / q_t) >= -ln_ratio_hi
-            let neg_hi = ExactRat::ZERO.checked_sub(ln_ratio_hi)?;
-            log_e_lo = log_e_lo.checked_add(neg_hi)?.floor_on_grid(1_000_000)?;
+            let (lq_lo, lq_hi) = exact_ln_bounds(q_t)?;
+            log_q_lo = log_q_lo.checked_add(lq_lo)?.floor_on_grid(GRID)?;
+            log_q_hi = log_q_hi.checked_add(lq_hi)?.ceil_on_grid(GRID)?;
+
+            let (lp_lo, _) = exact_ln_bounds(p_t)?;
+            log_p_lo = log_p_lo.checked_add(lp_lo)?.floor_on_grid(GRID)?;
         }
-        // Check actual regret premise: proved lower bound on observed regret cannot exceed R_T!
-        if regret_lo > log_regret_bound_r {
+
+        // Exact empirical maximum-likelihood log-likelihood UPPER bound `L_emp_hi >= L_emp`:
+        // `L_emp = k * ln(k/T) + (T - k) * ln((T - k)/T)`, with `0 * ln(0) = 0`.
+        let no_count = t_count - yes_count;
+        let mut l_emp_hi = ExactRat::ZERO;
+        if yes_count > 0 && yes_count < t_count {
+            let p_hat_yes =
+                ExactRat::from_u64(yes_count).checked_div(ExactRat::from_u64(t_count))?;
+            let p_hat_no = ExactRat::from_u64(no_count).checked_div(ExactRat::from_u64(t_count))?;
+            let (_, ln_yes_hi) = exact_ln_bounds(p_hat_yes)?;
+            let (_, ln_no_hi) = exact_ln_bounds(p_hat_no)?;
+            let term_yes = ExactRat::from_u64(yes_count).checked_mul(ln_yes_hi)?;
+            let term_no = ExactRat::from_u64(no_count).checked_mul(ln_no_hi)?;
+            l_emp_hi = term_yes.checked_add(term_no)?.ceil_on_grid(GRID)?;
+        }
+
+        // 1. Sufficient empirical-MLE regret premise (`hregret`):
+        //    `L_emp - logQ <= L_emp_hi - logQ_lo <= log_regret_bound_r`.
+        let regret_upper = l_emp_hi.checked_sub(log_q_lo)?;
+        if regret_upper > log_regret_bound_r {
             return Err(DatasetError::ScoringViolation {
                 detail: format!(
-                    "observed regret lower bound {regret_lo} exceeds claimed log_regret_bound_r {log_regret_bound_r}"
-                ),
-            });
-        }
-        // Check actual survival inequality: if observed e-process already crossed 1/alpha, candidate
-        // FAILED survival and is OUTSIDE the admitted survival set!
-        let inv_alpha = ExactRat::ONE.checked_div(survival_alpha)?;
-        let (_, ln_inv_alpha_hi) = exact_ln_bounds(inv_alpha)?;
-        if log_e_lo > ln_inv_alpha_hi {
-            return Err(DatasetError::ScoringViolation {
-                detail: format!(
-                    "candidate law failed survival inequality: observed log-e-value {log_e_lo} > ln(1/alpha) {ln_inv_alpha_hi}"
+                    "empirical MLE regret upper bound {regret_upper} exceeds claimed log_regret_bound_r {log_regret_bound_r}"
                 ),
             });
         }
 
-        let t_count = u64::try_from(pred_likelihoods.len()).expect("len fits u64");
+        // 2. Sufficient candidate survival premise (`hsurvive`):
+        //    `logQ - L_P <= logQ_hi - L_P_lo <= ln_lo(1/alpha) <= ln(1/alpha)`.
+        let inv_alpha = ExactRat::ONE.checked_div(survival_alpha)?;
+        let (ln_inv_alpha_lo, _) = exact_ln_bounds(inv_alpha)?;
+        let log_e_upper = log_q_hi.checked_sub(log_p_lo)?;
+        if log_e_upper > ln_inv_alpha_lo {
+            return Err(DatasetError::ScoringViolation {
+                detail: format!(
+                    "candidate law fails sufficient survival check: log-e-value upper bound {log_e_upper} > ln_lo(1/alpha) {ln_inv_alpha_lo}"
+                ),
+            });
+        }
+
         Self::verified(
             t_count,
             min_lik,

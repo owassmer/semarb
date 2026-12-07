@@ -379,7 +379,8 @@ fn premised_tail_widening_scout_separation_and_joint_provenance_tightening() {
         TailDecision::IndecisiveFetchMore { .. }
     ));
 
-    // 4. Sierra c1ddd7d §2 control: unsupported joint bound 0 under positive marginal MUST be refused!
+    // 4. Sierra 4170bd1 §3 control: ANY sub-marginal joint bound (< max_marginal = 3/20) MUST be
+    //    refused by universal Fréchet law (zero boolean vacuity bypasses)!
     assert!(matches!(
         OmittedInfluenceCertificate::new(
             evs.clone(),
@@ -387,20 +388,29 @@ fn premised_tail_widening_scout_separation_and_joint_provenance_tightening() {
                 bound: ExactRat::ZERO,
                 law_family_ref: "family:v1".to_owned(),
                 proof_digest: Digest::of(b"unverified"),
-                attests_structural_vacuity: false,
+            })
+        ),
+        Err(ReadingError::UnlicensedOmittedInfluence { .. })
+    ));
+    assert!(matches!(
+        OmittedInfluenceCertificate::new(
+            evs.clone(),
+            Some(JointTighteningWitness {
+                bound: rat(1, 20), // strictly < max_marginal = 3/20!
+                law_family_ref: "family:v1".to_owned(),
+                proof_digest: Digest::of(b"unverified-sub-marginal"),
             })
         ),
         Err(ReadingError::UnlicensedOmittedInfluence { .. })
     ));
 
-    // 5. Tighter certified joint provenance bound `3/20 < union(5/20)` with witness: `2*eps = 3/10 < 4/10` => Decisive!
+    // 5. Tighter Fréchet-valid joint provenance bound `max_marginal(3/20) <= 3/20 < union(5/20)`: `2*eps = 3/10 < 4/10` => Decisive!
     let cert_joint = OmittedInfluenceCertificate::new(
         evs,
         Some(JointTighteningWitness {
             bound: rat(3, 20),
             law_family_ref: "family:v1".to_owned(),
             proof_digest: Digest::of(b"joint-provenance-proof-v1"),
-            attests_structural_vacuity: false,
         }),
     )
     .expect("joint cert");
@@ -521,7 +531,7 @@ fn kleene_frechet_credal_choices_and_real_148_kalshi_buy_baskets() {
         .evaluate_portfolio_bracket(&[rat(1, 1); 5], nv_cost)
         .expect("bracket");
     assert_eq!(nv_br.min_gross_payout, ExactRat::ZERO);
-    assert!(nv_br.certified_net_floor < ExactRat::ZERO);
+    assert!(nv_br.table_net_floor < ExactRat::ZERO);
     assert_eq!(
         nv_br.adversarial_witness_world_id,
         "contest_cancelled_or_unlisted_winner_all_no"
@@ -556,7 +566,7 @@ fn kleene_frechet_credal_choices_and_real_148_kalshi_buy_baskets() {
         .expect("spread bracket");
     assert_eq!(sp_br.min_gross_payout, ExactRat::ZERO);
     assert_eq!(sp_br.max_gross_payout, rat(10, 1));
-    assert_eq!(sp_br.certified_net_floor, rat(1, 2));
+    assert_eq!(sp_br.table_net_floor, rat(1, 2));
 }
 
 #[test]

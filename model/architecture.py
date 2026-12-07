@@ -14,7 +14,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-ARCHITECTURE_VERSION = "semarb-zstar-v1"
+ARCHITECTURE_VERSION = "semarb-zstar-v2"
 LAYER_NORM_EPS = 1e-5
 
 
@@ -24,7 +24,7 @@ class ArchSpec:
     d_z: int = 128
     d_g: int = 64
     d_h: int = 128
-    d_obs: int = 24
+    d_obs: int = 32
     d_act: int = 16
     d_exog: int = 16
     num_heads: int = 4
@@ -179,8 +179,11 @@ class ZStarModel(nn.Module):
         self.reas_voi_b = mx.zeros((2,), dtype=mx.float32)
 
         # 6. Polymorphic readout & unified meta-agency value heads
-        self.read_prob_w = _xavier_init((1, s.d_z + s.d_g), rng)
-        self.read_prob_b = mx.zeros((1,), dtype=mx.float32)
+        #    `read.prob` has 2 rows: row 0 = semantic/primary-source mispricing `delta_logit`,
+        #    row 1 = market-anchor slope gate `mkt_gate_logit` (`2 * sigmoid(0.0) == 1.0` exact
+        #    identity at init, smoothly expressing both shrinkage `< 1` and FLB sharpening `> 1`!).
+        self.read_prob_w = _xavier_init((2, s.d_z + s.d_g), rng, gain=0.02)
+        self.read_prob_b = mx.array([0.0, 0.0], dtype=mx.float32)
         self.read_cash_w = _xavier_init((2, s.d_z + s.d_g), rng)
         self.read_cash_b = mx.zeros((2,), dtype=mx.float32)
         self.val_cont_w = _xavier_init((2, val_in), rng)
@@ -253,9 +256,19 @@ class ZStarModel(nn.Module):
         logvar_z = mx.clip(linear_mlx(hidden, self.dyn_logvar_w, self.dyn_logvar_b), -8.0, 4.0)
         return mean_z, logvar_z
 
-    def read_prob_logit(self, z_subj: mx.array, g_t: mx.array) -> mx.array:
+    def read_prob_logit(
+        self, z_subj: mx.array, g_t: mx.array, last_price_hint: mx.array | None = None
+    ) -> mx.array:
+        """Exact parity with `rust/latent/src/engine.rs::fuse_prob_logit`."""
         zg = mx.concatenate([z_subj, g_t], axis=-1)
-        return linear_mlx(zg, self.read_prob_w, self.read_prob_b)[..., 0]
+        out = linear_mlx(zg, self.read_prob_w, self.read_prob_b)
+        delta_logit = out[..., 0]
+        if last_price_hint is None:
+            return delta_logit
+        gate = 2.0 * mx.sigmoid(out[..., 1])
+        pc = mx.clip(last_price_hint, 0.002, 0.998)
+        mkt_logit = mx.log(pc / (1.0 - pc))
+        return gate * mkt_logit + delta_logit
 
     def read_cash_params(self, z_subj: mx.array, g_t: mx.array) -> mx.array:
         zg = mx.concatenate([z_subj, g_t], axis=-1)

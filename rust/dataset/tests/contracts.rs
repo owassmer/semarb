@@ -2243,11 +2243,12 @@ fn three_claim_scoring_schedule_bound_escrow_and_exact_rat_256bit() {
     assert!(enc_one.lo_outer > ExactRat::new(970, 1000).expect("0.970"));
     assert!(enc_one.lo_kl_lower_cert.expect("lo cert") >= rho);
 
-    // Sierra c1ddd7d §4 control: `q = 1`, `p_cand = 1/4`, `alpha = 1/2`, `R = 0`, `rho = 1`:
+    // Sierra c1ddd7d §4 control: `obs=[true], q = 1, p_cand = 1/4, alpha = 1/2, R = 0, rho = 1`:
     // candidate diverges by `ln(4) > ln(2) = ln(1/alpha)` -> FAILS survival inequality and MUST be refused!
     assert!(LikelihoodKlBallCertificate::verified_from_observations(
+        &[true],
         &[ExactRat::ONE],
-        &[ExactRat::new(1, 4).expect("1/4")],
+        ExactRat::new(1, 4).expect("1/4"),
         ExactRat::ZERO,
         half,
         ExactRat::ONE,
@@ -2256,18 +2257,40 @@ fn three_claim_scoring_schedule_bound_escrow_and_exact_rat_256bit() {
     )
     .is_err());
 
-    // Surviving candidate (`q = 3/4`, `p_cand = 3/4`, `alpha = 1/2`, `R = 0`, `rho = 1`) succeeds!
-    let obs_cert = LikelihoodKlBallCertificate::verified_from_observations(
-        &[ExactRat::new(3, 4).expect("3/4")],
-        &[ExactRat::new(3, 4).expect("3/4")],
+    // Sierra 4170bd1 §3 control: `obs=[true], q = 1/4, p_cand = 1/4, alpha = 1/2, R = 0, rho = 7/10`:
+    // survival holds (log e = 0 <= ln 2), BUT empirical MLE is P_hat(true)=1 so true empirical
+    // regret is `ln(4) ≈ 1.386 > R = 0` and true `D_KL(P_hat || P_cand) = ln(4) > 7/10` -> MUST be refused!
+    assert!(LikelihoodKlBallCertificate::verified_from_observations(
+        &[true],
+        &[ExactRat::new(1, 4).expect("1/4")],
+        ExactRat::new(1, 4).expect("1/4"),
         ExactRat::ZERO,
         half,
-        ExactRat::ONE,
+        ExactRat::new(7, 10).expect("7/10"),
+        "scope",
+        "pop",
+    )
+    .is_err());
+
+    // Valid surviving candidate on homogeneous cohort (`obs=[true, true, false, true]`, emp=3/4,
+    // predictor=3/4, cand=3/4 => regret <= 1/100, survival <= ln(2), rho = 1/4 >= (ln(2)+0.01)/4)!
+    let obs_cert = LikelihoodKlBallCertificate::verified_from_observations(
+        &[true, true, false, true],
+        &[
+            ExactRat::new(3, 4).expect("3/4"),
+            ExactRat::new(3, 4).expect("3/4"),
+            ExactRat::new(3, 4).expect("3/4"),
+            ExactRat::new(3, 4).expect("3/4"),
+        ],
+        ExactRat::new(3, 4).expect("3/4"),
+        ExactRat::new(1, 100).expect("1/100"),
+        half,
+        ExactRat::new(1, 4).expect("1/4"),
         "scope",
         "pop",
     )
     .expect("surviving obs-verified KL cert");
-    assert_eq!(obs_cert.sample_count_t, 1);
+    assert_eq!(obs_cert.sample_count_t, 4);
 }
 
 #[test]

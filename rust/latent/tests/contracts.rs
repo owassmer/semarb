@@ -250,7 +250,7 @@ fn weight_bundle_integrity_roundtrip_custody_free_and_tamper_controls() {
     // Round-trip through canonical manifest.json + weights.bin.
     let (json_bytes, bin_bytes) = base.to_json_and_bytes();
     let reloaded = WeightBundle::load_and_verify(&json_bytes, &bin_bytes).expect("round-trip load");
-    assert_eq!(base.bundle_digest, reloaded.bundle_digest);
+    assert_eq!(base.bundle_digest(), reloaded.bundle_digest());
 
     // Tampering 1 byte of weights.bin MUST be rejected with DigestMismatch.
     let mut tampered = bin_bytes.clone();
@@ -263,7 +263,7 @@ fn weight_bundle_integrity_roundtrip_custody_free_and_tamper_controls() {
     let mut nan_bin = bin_bytes.clone();
     let nan_bytes = f32::NAN.to_le_bytes();
     nan_bin[0..4].copy_from_slice(&nan_bytes);
-    let mut bad_manifest = base.manifest.clone();
+    let mut bad_manifest = base.manifest().clone();
     bad_manifest.weights_sha256 = Digest::of(&nan_bin);
     let bad_weights: Vec<f32> = nan_bin
         .as_chunks::<4>()
@@ -275,7 +275,7 @@ fn weight_bundle_integrity_roundtrip_custody_free_and_tamper_controls() {
     assert!(matches!(err_nan, LatentError::NonFiniteValue { .. }));
 
     // Non-causal calibration summary (`issued >= revealed`) MUST be refused!
-    let mut non_causal_m: WeightBundleManifest = base.manifest.clone();
+    let mut non_causal_m: WeightBundleManifest = base.manifest().clone();
     non_causal_m.calibration.push(ScopedCalibrationSummary {
         scope_id: "kalshi.15m".to_owned(),
         population_id: "oos".to_owned(),
@@ -320,17 +320,38 @@ fn weight_bundle_integrity_roundtrip_custody_free_and_tamper_controls() {
     let valid_cut = ds
         .step_authenticated_cut(rec.at, &rec.what)
         .expect("auth cut");
-    let act = AuthorizedActivation::verify_on(&base, Digest::of(b"owen-auth"), valid_cut, &ds)
-        .expect("verified activation");
+    // Cut-authenticated activation: refuses empty cut & unissued authorization seq; succeeds on
+    // authenticated cut with `recorded_authorization_seq < activated_at_cut.next` (`sierra-4170bd1` §2)!
+    assert!(matches!(
+        AuthorizedActivation::verify_on(&base, Digest::of(b"unissued"), Seq(0), Cut::empty(), &ds,),
+        Err(LatentError::UnauthorizedActivation { .. })
+    ));
+    let act =
+        AuthorizedActivation::verify_on(&base, Digest::of(b"owen-auth"), Seq(0), valid_cut, &ds)
+            .expect("verified activation");
+    assert_eq!(act.recorded_authorization_seq(), Seq(0));
+    assert_eq!(act.activated_at_cut(), valid_cut);
     let engine = LatentEngine::authorized(base.clone(), act).expect("authorized engine");
-    assert_eq!(engine.bundle().bundle_digest, base.bundle_digest);
+    assert_eq!(engine.bundle().bundle_digest(), base.bundle_digest());
+
+    // Unissued seq == valid_cut.next MUST be refused!
+    assert!(matches!(
+        AuthorizedActivation::verify_on(
+            &base,
+            Digest::of(b"future-auth"),
+            valid_cut.next,
+            valid_cut,
+            &ds,
+        ),
+        Err(LatentError::UnauthorizedActivation { .. })
+    ));
 
     let forged_cut = Cut {
         next: valid_cut.next,
         digest: Digest::of(b"forged-cut-digest"),
     };
     assert!(matches!(
-        AuthorizedActivation::verify_on(&base, Digest::of(b"owen-auth"), forged_cut, &ds),
+        AuthorizedActivation::verify_on(&base, Digest::of(b"owen-auth"), Seq(0), forged_cut, &ds,),
         Err(LatentError::UnauthorizedActivation { .. })
     ));
 }
@@ -744,6 +765,18 @@ fn polymorphic_query_universe_checked_enclosure_and_kl_ball_credal_reads() {
         GovernedAnswer::RejectedOutsideEnclosure { .. }
     ));
 
+    //    (c) Arbitrary unsupported GradedRational unit MUST be refused (`sierra-4170bd1` §3)!
+    let q_bad_unit = LatentQuery::ScalarLeaf {
+        question_id: "q-bad-unit".to_owned(),
+        subject: s1.clone(),
+        answer_type: AnswerType::GradedRational {
+            unit: "barrels_of_oil".to_owned(),
+        },
+    };
+    assert!(engine
+        .read(&state, &q_bad_unit, None, &AnswerEnclosure::UnboundedOpen)
+        .is_err());
+
     // 3. Graded set-valued CashCompletionCorrespondence + ArbitraryArityScope + all 5 DeskMoves.
     let q_cash = LatentQuery::CashCompletion {
         scope_id: "multi-venue-btc".to_owned(),
@@ -1119,6 +1152,85 @@ fn gate_step_10_two_sided_bisimulation_and_wrong_system_controls() {
     .expect("raw copy fail");
     assert!(!raw_copy_fail.all_passed);
     assert!(!raw_copy_fail.eq3_gauge_collapse_passed);
+
+    // Wrong-system control 3 (`sierra-4170bd1` §5): vacuous empty GateStep10 MUST fail!
+    let vacuous_fail =
+        evaluate_gate_step_10(&thresholds, &[], &[], &[], &[], true, true, true, true)
+            .expect("vacuous fail");
+    assert!(!vacuous_fail.all_passed);
+    assert!(!vacuous_fail.eq1_passed);
+    assert!(!vacuous_fail.eq2_passed);
+    assert!(!vacuous_fail.eq3_consequential_separation_passed);
+    assert!(!vacuous_fail.eq3_gauge_collapse_passed);
+
+    // Control 4 (`sierra-4170bd1` §5): `state_distance` MUST be > 0 when only `uncertainty_var` differs!
+    let mut s_var_shift = s_high.clone();
+    if let Some(st) = s_var_shift.streams.subjects.values_mut().next() {
+        st.uncertainty_var[0] += 0.5;
+    }
+    let dist_var = s_high.state_distance(&s_var_shift).expect("var distance");
+    assert!(
+        dist_var > ExactRat::ZERO,
+        "uncertainty_var shift must produce positive state_distance"
+    );
+
+    // Control 5 (`sierra-4170bd1` §3): mismatched exact_override family & point-only credal enclosure refused!
+    let credal_q = LatentQuery::CredalDistribution {
+        scope_id: "sierra.ctrl".to_owned(),
+        subject: SubjectId::new("kalshi", "TEST"),
+        kl_certificate: None,
+    };
+    assert!(engine
+        .read(
+            &s_high,
+            &credal_q,
+            Some(LatentAnswer::Scalar(AnswerValue::Boolean(true))),
+            &AnswerEnclosure::UnboundedOpen,
+        )
+        .is_err());
+    let learned_r = engine
+        .read(&s_high, &credal_q, None, &AnswerEnclosure::UnboundedOpen)
+        .expect("learned credal");
+    if let LatentAnswer::CredalProbability { point_p_yes, .. } = learned_r.raw_learned {
+        let point_only_enc = AnswerEnclosure::RationalInterval {
+            lo: point_p_yes,
+            hi: point_p_yes,
+        };
+        let point_check = engine
+            .read(&s_high, &credal_q, None, &point_only_enc)
+            .expect("point check");
+        assert!(
+            matches!(
+                point_check.governed,
+                GovernedAnswer::RejectedOutsideEnclosure { .. }
+            ),
+            "wide credal interval [outer_lo, outer_hi] MUST NOT pass point-only enclosure!"
+        );
+    }
+
+    // Control 6 (`sierra-4170bd1` §2): BoundSemanticBlocks refuses tampered semantic blocks on fixed source bytes!
+    let src_bytes = b"Resolves to 60s arithmetic average of CF Benchmarks BRTI.".to_vec();
+    let src_dig = Digest::of(&src_bytes);
+    let enc_dig = Digest::of(b"bge-small-en-v1.5-onnx-sha256");
+    let mut bound =
+        latent::engine::BoundSemanticBlocks::bind(enc_dig, src_dig, vec![vec![0.1f32; spec.d_sem]])
+            .expect("bind");
+    bound.blocks[0][0] += 0.25; // Tamper semantic block without changing source bytes or digest!
+    let mut st_ctrl = LatentState::empty(spec, InformationTerm::Unrestricted).expect("empty ctrl");
+    let ctrl_binding = SourceVersionBinding {
+        id: WriterScopedSourceId::new("kalshi", "CTRL-BOUND", "v1"),
+        payload_digest: src_dig,
+        valid_from: None,
+        valid_until: None,
+        precedence: 1,
+        status: SourceStatus::Active,
+        extraction_ref: None,
+        licensed_dependencies: Vec::new(),
+    };
+    assert!(matches!(
+        engine.admit_source_bound(&mut st_ctrl, ctrl_binding, src_bytes, bound),
+        Err(LatentError::DigestMismatch { .. })
+    ));
 }
 
 #[test]
@@ -1196,11 +1308,8 @@ fn verify_exported_mlx_bundle_parity_if_present() {
                 );
 
                 // Verify minute-one init + probability readout matches MLX to < 1e-4!
-                let mut st = LatentState::empty(
-                    bundle.manifest.spec,
-                    bundle.manifest.information_term.clone(),
-                )
-                .expect("empty");
+                let mut st = LatentState::empty(bundle.spec(), bundle.information_term().clone())
+                    .expect("empty");
                 let dummy = b"parity-probe-source".to_vec();
                 let binding = SourceVersionBinding {
                     id: WriterScopedSourceId::new("parity", "probe", "v1"),
@@ -1287,6 +1396,109 @@ fn verify_exported_mlx_bundle_parity_if_present() {
                         assert!(
                             (got_step_p - exp_step_p).abs() < 1e-4,
                             "Rust vs MLX stepped SSM p_yes mismatch: got={got_step_p} vs mlx={exp_step_p}"
+                        );
+                    }
+                }
+
+                // Also verify full 32-channel `step_assertion_with_context` with real CFB
+                // moneyness, elapsed `dt = 15s`, and market-anchored log-odds fusion!
+                if let Some(codec::json::JsonValue::Number(exp_ctx_num)) =
+                    obj.get("expected_context_step_p_yes")
+                {
+                    let exp_ctx_p: f32 = exp_ctx_num.raw_token().parse().expect("exp_ctx_p");
+                    let t0 = dataset::clock::Instant {
+                        domain: dataset::clock::ClockDomain::HostWallUtc {
+                            host: "parity".to_owned(),
+                        },
+                        value_ns: 1_796_600_000_000_000_000,
+                        precision: dataset::clock::TimePrecision::Nanoseconds,
+                    };
+                    let t1 = dataset::clock::Instant {
+                        domain: dataset::clock::ClockDomain::HostWallUtc {
+                            host: "parity".to_owned(),
+                        },
+                        value_ns: 1_796_600_015_000_000_000, // +15.0 seconds elapsed!
+                        precision: dataset::clock::TimePrecision::Nanoseconds,
+                    };
+                    let ctx = latent::engine::PrimarySourceContext {
+                        remaining_secs: Some(45.0),
+                        avg60s_moneyness_pct: Some(0.18),
+                        spot_moneyness_pct: Some(0.24),
+                        spot_minus_avg60s_scaled: Some(0.30),
+                        z_moneyness: Some(1.75),
+                        realized_vol_bps: Some(8.5),
+                        asian_60s_window_active: true,
+                        flow_imbalance_30s: 0.42,
+                        price_momentum_30s: 0.35,
+                        pmus_cross_venue_flow: 0.12,
+                        has_verbatim_rule: true,
+                    };
+                    let p0 = dataset::evaluator::PermittedAssertion {
+                        projected_index: 1,
+                        exposed_at_permitted_step: 2,
+                        newly_visible_at_cut: true,
+                        row_id: "kalshi.trade.ctx0".to_owned(),
+                        content: AssertionContent::TradePrint {
+                            price: ExactRat::new(62, 100).expect("0.62"),
+                            size: ExactRat::from_int(10),
+                            aggressor_side: Some("buy".to_owned()),
+                        },
+                        occurrence_id: None,
+                        revision_key: None,
+                        permitted_source_instant: Some(t0),
+                        authority: "kalshi".to_owned(),
+                        target_mechanism_writer: "kalshi".to_owned(),
+                        stratum: ProvenanceStratum::RecordObs,
+                        lineage: vec!["kalshi:ws/v2:trade".to_owned()],
+                        subject: SubjectId::new("parity", "probe"),
+                        releases_condition: None,
+                    };
+                    let p1 = dataset::evaluator::PermittedAssertion {
+                        projected_index: 2,
+                        exposed_at_permitted_step: 3,
+                        newly_visible_at_cut: true,
+                        row_id: "kalshi.trade.ctx1".to_owned(),
+                        content: AssertionContent::TradePrint {
+                            price: ExactRat::new(68, 100).expect("0.68"),
+                            size: ExactRat::from_int(35),
+                            aggressor_side: Some("buy".to_owned()),
+                        },
+                        occurrence_id: None,
+                        revision_key: None,
+                        permitted_source_instant: Some(t1),
+                        authority: "kalshi".to_owned(),
+                        target_mechanism_writer: "kalshi".to_owned(),
+                        stratum: ProvenanceStratum::RecordObs,
+                        lineage: vec!["kalshi:ws/v2:trade".to_owned()],
+                        subject: SubjectId::new("parity", "probe"),
+                        releases_condition: None,
+                    };
+                    let empty_cov = PermittedCoverageSummary {
+                        streams: Vec::new(),
+                    };
+                    engine
+                        .step_assertion_with_context(&mut st, &p0, &empty_cov, &[], Some(&ctx))
+                        .expect("step ctx0");
+                    engine
+                        .step_assertion_with_context(&mut st, &p1, &empty_cov, &[], Some(&ctx))
+                        .expect("step ctx1");
+                    let r3 = engine
+                        .read(
+                            &st,
+                            &LatentQuery::CredalDistribution {
+                                scope_id: "parity-ctx".to_owned(),
+                                subject: SubjectId::new("parity", "probe"),
+                                kl_certificate: None,
+                            },
+                            None,
+                            &AnswerEnclosure::UnboundedOpen,
+                        )
+                        .expect("read after ctx step");
+                    if let LatentAnswer::CredalProbability { point_p_yes, .. } = r3.raw_learned {
+                        let got_ctx_p = latent::math::exact_rat_to_f32(point_p_yes).expect("f32");
+                        assert!(
+                            (got_ctx_p - exp_ctx_p).abs() < 1e-4,
+                            "Rust vs MLX 32-ch PrimarySourceContext+dt=15s p_yes mismatch: got={got_ctx_p} vs mlx={exp_ctx_p}"
                         );
                     }
                 }
