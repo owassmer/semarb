@@ -512,6 +512,14 @@ impl PosMag {
         PosMag { mag: Mag::one() }
     }
 
+    /// The number after a natural number, which is not zero whatever that number is. A constant
+    /// that is not zero is written this way: ten is the number after nine.
+    pub fn after(n: &Mag) -> PosMag {
+        PosMag {
+            mag: n.add(&Mag::one()),
+        }
+    }
+
     /// This word, where it is not zero.
     pub fn from_u64(value: u64) -> Option<PosMag> {
         if value == 0 {

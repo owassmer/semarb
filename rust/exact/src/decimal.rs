@@ -4,15 +4,19 @@
 //! `0.10000000000000001` is another number. This module reads the bytes of a number token and
 //! gives the rational it denotes, exactly. Nothing passes through a binary fraction.
 //!
-//! The grammar is RFC 8259's `number`:
+//! What is read is a decimal numeral, which is positional notation and no one format's rule for
+//! writing it:
 //!
 //! ```text
-//! number   = [ "-" ] int [ "." 1*digit ] [ ("e" / "E") [ "+" / "-" ] 1*digit ]
-//! int      = "0" / ( digit1-9 *digit )
+//! numeral  = [ "+" / "-" ] mantissa [ exponent ]
+//! mantissa = 1*digit [ "." *digit ]  /  "." 1*digit
+//! exponent = ("e" / "E") [ "+" / "-" ] 1*digit
 //! ```
 //!
-//! The value of `[-] i . f e x` with `n` fraction digits is the digits of `i` and `f` as one
-//! integer, over ten to the `n`, times ten to the `x`, with the sign.
+//! Its value is the mantissa's digits as one integer, over ten to the number of them after the
+//! point, times ten to the exponent, with the sign. So `+1`, `007`, `.5` and `1.` are numerals:
+//! they are ways of writing numbers. A space, a separator or a letter among the bytes makes them
+//! no numeral; a source that writes such things has them sliced apart by its codec.
 //!
 //! Which exponents a source writes is a fact about the source, and the row that reads the field
 //! states it (`Exponents`): none, where the source writes plain decimals, or up to a greatest it
@@ -20,7 +24,7 @@
 //! memory in proportion to the token; an exponent does not, so the reader holds a token to what
 //! the row says its source writes.
 //!
-//! The reading is total. Bytes that are not a number in the grammar give `Malformed` with the
+//! The reading is total. Bytes that are not a numeral give `Malformed` with the
 //! position of the first byte that cannot stand there (the length, when the bytes stop too soon);
 //! where the source writes no exponents, an exponent's mark is such a byte. A number whose
 //! exponent is past the greatest the row states gives `Beyond`.
@@ -84,8 +88,7 @@ pub(crate) fn digit(byte: u8) -> Option<Digit> {
 
 /// Ten to the `power`, which is not zero whatever the power.
 pub(crate) fn ten_to(power: usize) -> PosMag {
-    // Ten as one and nine more, which is not zero by how it is made.
-    let ten = PosMag::one().plus(&Mag::from_u64(9));
+    let ten = PosMag::after(&Mag::from_u64(9));
     let mut out = PosMag::one();
     let mut i: usize = 0;
     while i < power {
@@ -198,36 +201,29 @@ fn exponent_digits(bytes: &[u8], start: usize, greatest: usize) -> Exponent {
 pub fn read(bytes: &[u8], exponents: Exponents) -> Decimal {
     let mut at: usize = 0;
     let mut sign = Sign::Pos;
-    if at < bytes.len() && bytes[at] == 45 {
+    if at < bytes.len() && bytes[at] == 43 {
+        at += 1;
+    } else if at < bytes.len() && bytes[at] == 45 {
         sign = Sign::Neg;
         at += 1;
     }
 
-    // int: one digit at least, and no digit after a leading zero.
-    if at >= bytes.len() {
-        return Decimal::Malformed { at };
-    }
-    let leading_zero = bytes[at] == 48;
+    // The mantissa: digits, with at most one point among them, before them or after them.
     let whole = run_of_digits(bytes, at, Mag::zero());
-    if whole.count == 0 {
-        return Decimal::Malformed { at };
-    }
-    if leading_zero && whole.count > 1 {
-        return Decimal::Malformed { at: at + 1 };
-    }
     at = whole.end;
     let mut digits = whole.digits;
-
-    // frac: a point and one digit at least.
+    let mut digit_count = whole.count;
     let mut fraction_count: usize = 0;
     if at < bytes.len() && bytes[at] == 46 {
         let fraction = run_of_digits(bytes, at + 1, digits);
-        if fraction.count == 0 {
-            return Decimal::Malformed { at: at + 1 };
-        }
         fraction_count = fraction.count;
+        digit_count += fraction.count;
         digits = fraction.digits;
         at = fraction.end;
+    }
+    // One digit at least: where there is none, a digit was wanted here.
+    if digit_count == 0 {
+        return Decimal::Malformed { at };
     }
 
     // exp: e or E, an optional sign, and one digit at least, where the source writes one.
