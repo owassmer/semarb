@@ -25,6 +25,9 @@
 
 extern crate alloc;
 
+#[macro_use]
+mod table;
+
 pub mod amount;
 pub mod decimal;
 pub mod description;

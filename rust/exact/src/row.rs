@@ -29,10 +29,12 @@ use alloc::vec::Vec;
 
 use crate::amount::ScalarExpr;
 use crate::description::{
-    BasisAt, Binding, Choice, CodeSlot, Condition, CountAt, CountSlot, Description, DigestAt,
-    DirectionAt, FlagAt, Group, Instant, InstantAt, Key, KeyAt, Legs, Levels, Made, NameSlot,
-    NumberAt, NumberSlot, OffsetFrom, Output, Part, Place, Shape, SideAt, SideSlot, Template,
-    TextAt, Token, Unsaid, VenueTemplate,
+    AssetFrom, BasisAt, BasisSlot, Binding, Choice, CodeSlot, Condition, CountAt, CountSlot,
+    Description, DigestAt, DirectionAt, ExerciseTemplate, FlagAt, FlagSlot, Group, Instant,
+    InstantAt, IssuerTemplate, KeeperTemplate, Key, KeyAt, Legs, Levels, Made, NameSlot, NamedSlot,
+    NumberAt, NumberSlot, OffsetFrom, Output, Part, PartiesTemplate, Place, ProvisionSlot,
+    ReportTemplate, Shape, SideAt, SideSlot, StatedDimension, TargetSlot, Template, TextAt,
+    TextSlot, Token, UnitSlot, Unsaid, VenueTemplate, VersionSlot,
 };
 use crate::opt::Opt;
 
@@ -902,93 +904,162 @@ fn optional_legs_are_placed(legs: &Opt<Legs>, here: &Counted, env: &[Counts]) ->
     }
 }
 
-fn venue_entry_is_placed(entry: &VenueTemplate, here: &Counted, env: &[Counts]) -> bool {
-    match entry {
-        VenueTemplate::BookSnapshot {
-            protocol,
-            bids,
-            asks,
-        } => {
-            let named = name_is_placed(protocol, env);
-            let of_bids = levels_are_placed(bids, here, env);
-            let of_asks = levels_are_placed(asks, here, env);
-            both(named, both(of_bids, of_asks))
-        }
-        VenueTemplate::LevelNow {
-            protocol,
-            side,
-            price,
-            qty,
-        } => {
-            let named = both(name_is_placed(protocol, env), side_is_placed(side, env));
-            let numbered = both(number_is_placed(price, env), number_is_placed(qty, env));
-            both(named, numbered)
-        }
-        VenueTemplate::LevelChange {
-            protocol,
-            side,
-            price,
-            by,
-        } => {
-            let named = both(name_is_placed(protocol, env), side_is_placed(side, env));
-            let numbered = both(number_is_placed(price, env), number_is_placed(by, env));
-            both(named, numbered)
-        }
-        VenueTemplate::RowInserted {
-            protocol,
-            side,
-            position,
-            price,
-            qty,
-        } => {
-            let named = both(name_is_placed(protocol, env), side_is_placed(side, env));
-            let ranked = count_is_placed(position, env);
-            let numbered = both(number_is_placed(price, env), number_is_placed(qty, env));
-            both(named, both(ranked, numbered))
-        }
-        VenueTemplate::RowUpdated {
-            protocol,
-            side,
-            position,
-            price,
-            qty,
-        } => {
-            let named = both(name_is_placed(protocol, env), side_is_placed(side, env));
-            let ranked = count_is_placed(position, env);
-            let numbered = both(number_is_placed(price, env), number_is_placed(qty, env));
-            both(named, both(ranked, numbered))
-        }
-        VenueTemplate::RowDeleted {
-            protocol,
-            side,
-            position,
-        } => {
-            let named = both(name_is_placed(protocol, env), side_is_placed(side, env));
-            let ranked = count_is_placed(position, env);
-            both(named, ranked)
-        }
-        VenueTemplate::Trade {
-            protocol,
-            trade_id,
-            aggressor_side,
-            price,
-            qty,
-            legs,
-        } => {
-            let named = both(name_is_placed(protocol, env), code_is_placed(trade_id, env));
-            let sided = side_is_placed(aggressor_side, env);
-            let numbered = both(number_is_placed(price, env), number_is_placed(qty, env));
-            let with_legs = optional_legs_are_placed(legs, here, env);
-            both(both(named, sided), both(numbered, with_legs))
-        }
+fn optional_name_is_placed(slot: &Opt<NameSlot>, env: &[Counts]) -> bool {
+    match slot {
+        Opt::None => true,
+        Opt::Some { value } => name_is_placed(value, env),
     }
 }
 
+fn optional_code_is_placed(slot: &Opt<CodeSlot>, env: &[Counts]) -> bool {
+    match slot {
+        Opt::None => true,
+        Opt::Some { value } => code_is_placed(value, env),
+    }
+}
+
+fn flag_is_placed(slot: &FlagSlot, env: &[Counts]) -> bool {
+    match slot {
+        FlagSlot::At { flag } => is_flag(env, *flag),
+        FlagSlot::Stated { flag: _ } => true,
+    }
+}
+
+fn optional_flag_is_placed(slot: &Opt<FlagSlot>, env: &[Counts]) -> bool {
+    match slot {
+        Opt::None => true,
+        Opt::Some { value } => flag_is_placed(value, env),
+    }
+}
+
+fn basis_is_placed(slot: &BasisSlot, env: &[Counts]) -> bool {
+    match slot {
+        BasisSlot::At { basis } => is_basis(env, *basis),
+        BasisSlot::Stated { basis: _ } => true,
+    }
+}
+
+fn text_is_placed(slot: &TextSlot, env: &[Counts]) -> bool {
+    match slot {
+        TextSlot::At { at } => is_text(env, *at),
+        TextSlot::Stated { stated: _ } => true,
+    }
+}
+
+fn optional_text_is_placed(slot: &Opt<TextSlot>, env: &[Counts]) -> bool {
+    match slot {
+        Opt::None => true,
+        Opt::Some { value } => text_is_placed(value, env),
+    }
+}
+
+/// A stated dimension names an asset by a key only where that key is a place.
+fn dimension_is_placed(stated: &StatedDimension, env: &[Counts]) -> bool {
+    match stated {
+        StatedDimension::Asset { asset } => match asset {
+            AssetFrom::Stated { asset: _ } => true,
+            AssetFrom::Key { key } => is_key(env, *key),
+        },
+        StatedDimension::Nanoseconds
+        | StatedDimension::Ratio
+        | StatedDimension::Probability
+        | StatedDimension::Count => true,
+    }
+}
+
+fn optional_dimension_is_placed(stated: &Opt<StatedDimension>, env: &[Counts]) -> bool {
+    match stated {
+        Opt::None => true,
+        Opt::Some { value } => dimension_is_placed(value, env),
+    }
+}
+
+fn unit_is_placed(slot: &UnitSlot, env: &[Counts]) -> bool {
+    let over = dimension_is_placed(&slot.numerator, env);
+    let under = optional_dimension_is_placed(&slot.denominator, env);
+    both(over, under)
+}
+
+fn provision_is_placed(slot: &ProvisionSlot, env: &[Counts]) -> bool {
+    let of_source = name_is_placed(&slot.source, env);
+    let located = text_is_placed(&slot.locator, env);
+    both(of_source, located)
+}
+
+fn target_is_placed(slot: &TargetSlot, env: &[Counts]) -> bool {
+    match slot {
+        TargetSlot::Balance => true,
+        TargetSlot::Encumbrance { purpose } => provision_is_placed(purpose, env),
+    }
+}
+
+fn version_is_placed(slot: &VersionSlot, env: &[Counts]) -> bool {
+    let of_source = name_is_placed(&slot.source, env);
+    let digested = is_digest(env, slot.digest);
+    both(of_source, digested)
+}
+
+fn named_are_placed(named: &[NamedSlot], env: &[Counts]) -> bool {
+    let mut all = true;
+    let mut i: usize = 0;
+    while i < named.len() {
+        let of_quantity = name_is_placed(&named[i].quantity, env);
+        let of_value = number_is_placed(&named[i].value, env);
+        all = both(all, both(of_quantity, of_value));
+        i += 1;
+    }
+    all
+}
+
+// The check of each entry's slots, generated from its table in `table.rs`.
+venue_entries!(placed_of);
+report_entries!(placed_of);
+exercise_entries!(placed_of);
+keeper_entries!(placed_of);
+issuer_entries!(placed_of);
+parties_entries!(placed_of);
+
 fn template_is_placed(written: &Template, here: &Counted, env: &[Counts]) -> bool {
     match written {
+        Template::Publisher {
+            party,
+            quantity,
+            entry,
+        } => {
+            let named = both(name_is_placed(party, env), name_is_placed(quantity, env));
+            let filled = report_is_placed(entry, here, env);
+            both(named, filled)
+        }
+        Template::Power {
+            agreement,
+            provision,
+            entry,
+        } => {
+            let named = both(
+                name_is_placed(agreement, env),
+                provision_is_placed(provision, env),
+            );
+            let filled = exercise_is_placed(entry, here, env);
+            both(named, filled)
+        }
         Template::Venue { listing, entry } => {
             let named = name_is_placed(listing, env);
             let filled = venue_entry_is_placed(entry, here, env);
+            both(named, filled)
+        }
+        Template::Keeper { account, entry } => {
+            let named = name_is_placed(account, env);
+            let filled = keeper_entry_is_placed(entry, here, env);
+            both(named, filled)
+        }
+        Template::Issuer { source, entry } => {
+            let named = name_is_placed(source, env);
+            let filled = issuer_entry_is_placed(entry, here, env);
+            both(named, filled)
+        }
+        Template::Parties { agreement, entry } => {
+            let named = name_is_placed(agreement, env);
+            let filled = parties_entry_is_placed(entry, here, env);
             both(named, filled)
         }
     }

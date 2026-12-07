@@ -24,17 +24,27 @@ use alloc::vec::Vec;
 
 use crate::amount::Inputs;
 use crate::description::{
-    BasisAt, CodeSlot, Condition, CountAt, CountSlot, DigestAt, DirectionAt, FlagAt, InstantAt,
-    Key, KeyAt, Legs, Levels, NameSlot, NumberAt, NumberSlot, Output, Place, SideAt, SideSlot,
-    Template, TextAt, VenueTemplate,
+    AssetFrom, BasisAt, BasisSlot, CodeSlot, Condition, CountAt, CountSlot, DigestAt, DirectionAt,
+    ExerciseTemplate, FlagAt, FlagSlot, InstantAt, IssuerTemplate, KeeperTemplate, Key, KeyAt,
+    Legs, Levels, NameSlot, NamedSlot, NumberAt, NumberSlot, Output, PartiesTemplate, Place,
+    ProvisionSlot, ReportTemplate, SideAt, SideSlot, StatedDimension, TargetSlot, Template, TextAt,
+    TextSlot, UnitSlot, VenueTemplate, VersionSlot,
 };
 use crate::fit::{group_at, within, Scope, Values};
-use crate::history::{BookLevel, EntryKey, LegDelivery, Occurrence, Side, VenueEntry, Written};
+use crate::history::{
+    BookLevel, EntryKey, ExerciseEntry, FixBasis, IssuerEntry, KeeperEntry, LegDelivery,
+    NamedNumber, Occurrence, PartiesEntry, ReportEntry, Reported, Side, VenueEntry, Written,
+};
 use crate::instant::UtcInstant;
-use crate::name::{Agreement, Asset, Protocol, Scoped};
-use crate::num::{Mag, Q};
+use crate::name::{
+    Agreement, Asset, Interest, Party, Protocol, Quantity, Role, Scoped, Source, Step,
+};
+use crate::num::{Mag, PosQ, Q};
 use crate::opt::Opt;
 use crate::row::Row;
+use crate::schema::{Digest, PostingTarget, ProvisionId, SourceVersion};
+use crate::text::Text;
+use crate::unit::{Denominator, Dimension, UnitSpec};
 
 /// One thing a message establishes: an occurrence in a mechanism's log, and the instant it is
 /// valid at where the message says one.
@@ -538,162 +548,319 @@ fn optional_legs_of(legs: &Opt<Legs>, env: &[Values], own: &Scope) -> Opt<Vec<Le
     }
 }
 
-// Entries. Each is built from its slots where all that are not optional are said.
+// The slots an entry's table names (`table.rs`), each read where what it reads is said.
 
-/// A protocol, a side and a price: what each update of a level names.
-fn level_named(
-    protocol: &NameSlot,
-    side: &SideSlot,
-    price: &NumberSlot,
-    env: &[Values],
-) -> Option<Pair<Pair<Scoped, Side>, Q>> {
-    both_said(
-        both_said(code_of_name(protocol, env), side_of(side, env)),
-        number_of(price, env),
-    )
-}
-
-/// A protocol, a side and a position: what each operation on a ranked row names.
-fn row_named(
-    protocol: &NameSlot,
-    side: &SideSlot,
-    position: &CountSlot,
-    env: &[Values],
-) -> Option<Pair<Pair<Scoped, Side>, Mag>> {
-    both_said(
-        both_said(code_of_name(protocol, env), side_of(side, env)),
-        count_of(position, env),
-    )
-}
-
-fn venue_entry_of(entry: &VenueTemplate, env: &[Values], own: &Scope) -> Option<VenueEntry> {
-    match entry {
-        VenueTemplate::BookSnapshot {
-            protocol,
-            bids,
-            asks,
-        } => match both_said(
-            code_of_name(protocol, env),
-            both_said(levels_of(bids, env, own), levels_of(asks, env, own)),
-        ) {
-            Some(said) => Some(VenueEntry::BookSnapshot {
-                protocol: Protocol::of(said.left),
-                bids: said.right.left,
-                asks: said.right.right,
-            }),
-            None => None,
-        },
-        VenueTemplate::LevelNow {
-            protocol,
-            side,
-            price,
-            qty,
-        } => match both_said(level_named(protocol, side, price, env), number_of(qty, env)) {
-            Some(said) => Some(VenueEntry::LevelNow {
-                protocol: Protocol::of(said.left.left.left),
-                side: said.left.left.right,
-                price: said.left.right,
-                qty: said.right,
-            }),
-            None => None,
-        },
-        VenueTemplate::LevelChange {
-            protocol,
-            side,
-            price,
-            by,
-        } => match both_said(level_named(protocol, side, price, env), number_of(by, env)) {
-            Some(said) => Some(VenueEntry::LevelChange {
-                protocol: Protocol::of(said.left.left.left),
-                side: said.left.left.right,
-                price: said.left.right,
-                by: said.right,
-            }),
-            None => None,
-        },
-        VenueTemplate::RowInserted {
-            protocol,
-            side,
-            position,
-            price,
-            qty,
-        } => match both_said(
-            row_named(protocol, side, position, env),
-            both_said(number_of(price, env), number_of(qty, env)),
-        ) {
-            Some(said) => Some(VenueEntry::RowInserted {
-                protocol: Protocol::of(said.left.left.left),
-                side: said.left.left.right,
-                position: said.left.right,
-                price: said.right.left,
-                qty: said.right.right,
-            }),
-            None => None,
-        },
-        VenueTemplate::RowUpdated {
-            protocol,
-            side,
-            position,
-            price,
-            qty,
-        } => match both_said(
-            row_named(protocol, side, position, env),
-            both_said(number_of(price, env), number_of(qty, env)),
-        ) {
-            Some(said) => Some(VenueEntry::RowUpdated {
-                protocol: Protocol::of(said.left.left.left),
-                side: said.left.left.right,
-                position: said.left.right,
-                price: said.right.left,
-                qty: said.right.right,
-            }),
-            None => None,
-        },
-        VenueTemplate::RowDeleted {
-            protocol,
-            side,
-            position,
-        } => match row_named(protocol, side, position, env) {
-            Some(said) => Some(VenueEntry::RowDeleted {
-                protocol: Protocol::of(said.left.left),
-                side: said.left.right,
-                position: said.right,
-            }),
-            None => None,
-        },
-        VenueTemplate::Trade {
-            protocol,
-            trade_id,
-            aggressor_side,
-            price,
-            qty,
-            legs,
-        } => match both_said(
-            both_said(
-                both_said(code_of_name(protocol, env), code_of(trade_id, env)),
-                side_of(aggressor_side, env),
-            ),
-            both_said(number_of(price, env), number_of(qty, env)),
-        ) {
-            Some(said) => Some(VenueEntry::Trade {
-                protocol: Protocol::of(said.left.left.left),
-                trade_id: said.left.left.right,
-                aggressor_side: said.left.right,
-                price: said.right.left,
-                qty: said.right.right,
-                legs: optional_legs_of(legs, env, own),
-            }),
-            None => None,
-        },
+fn text_at(env: &[Values], place: TextAt) -> Option<Text> {
+    match &group_at(env, place.out).texts[place.at] {
+        Opt::Some { value } => Some(value.clone()),
+        Opt::None => None,
     }
 }
 
+fn basis_at(env: &[Values], place: BasisAt) -> Option<FixBasis> {
+    match &group_at(env, place.out).bases[place.at] {
+        Opt::Some { value } => Some(*value),
+        Opt::None => None,
+    }
+}
+
+fn digest_at(env: &[Values], place: DigestAt) -> Option<Digest> {
+    match &group_at(env, place.out).digests[place.at] {
+        Opt::Some { value } => Some(value.clone()),
+        Opt::None => None,
+    }
+}
+
+fn agreement_or_none(code: Option<Scoped>) -> Opt<Agreement> {
+    match code {
+        Some(code) => Opt::Some {
+            value: Agreement::of(code),
+        },
+        None => Opt::None,
+    }
+}
+
+fn interest_or_none(code: Option<Scoped>) -> Opt<Interest> {
+    match code {
+        Some(code) => Opt::Some {
+            value: Interest::of(code),
+        },
+        None => Opt::None,
+    }
+}
+
+fn role_or_none(code: Option<Scoped>) -> Opt<Role> {
+    match code {
+        Some(code) => Opt::Some {
+            value: Role::of(code),
+        },
+        None => Opt::None,
+    }
+}
+
+fn optional_agreement_of(slot: &Opt<NameSlot>, env: &[Values]) -> Opt<Agreement> {
+    match slot {
+        Opt::None => Opt::None,
+        Opt::Some { value } => agreement_or_none(code_of_name(value, env)),
+    }
+}
+
+fn optional_interest_of(slot: &Opt<NameSlot>, env: &[Values]) -> Opt<Interest> {
+    match slot {
+        Opt::None => Opt::None,
+        Opt::Some { value } => interest_or_none(code_of_name(value, env)),
+    }
+}
+
+fn optional_role_of(slot: &Opt<NameSlot>, env: &[Values]) -> Opt<Role> {
+    match slot {
+        Opt::None => Opt::None,
+        Opt::Some { value } => role_or_none(code_of_name(value, env)),
+    }
+}
+
+/// What was said, or none: how an optional part holds a reading.
+fn or_none<T>(said: Option<T>) -> Opt<T> {
+    match said {
+        Some(value) => Opt::Some { value },
+        None => Opt::None,
+    }
+}
+
+fn optional_code_of(slot: &Opt<CodeSlot>, env: &[Values]) -> Opt<Scoped> {
+    match slot {
+        Opt::None => Opt::None,
+        Opt::Some { value } => or_none(code_of(value, env)),
+    }
+}
+
+fn flag_of(slot: &FlagSlot, env: &[Values]) -> Option<bool> {
+    match slot {
+        FlagSlot::At { flag } => flag_at(env, *flag),
+        FlagSlot::Stated { flag } => Some(*flag),
+    }
+}
+
+fn optional_flag_of(slot: &Opt<FlagSlot>, env: &[Values]) -> Opt<bool> {
+    match slot {
+        Opt::None => Opt::None,
+        Opt::Some { value } => or_none(flag_of(value, env)),
+    }
+}
+
+fn basis_of(slot: &BasisSlot, env: &[Values]) -> Option<FixBasis> {
+    match slot {
+        BasisSlot::At { basis } => basis_at(env, *basis),
+        BasisSlot::Stated { basis } => Some(*basis),
+    }
+}
+
+fn text_of(slot: &TextSlot, env: &[Values]) -> Option<Text> {
+    match slot {
+        TextSlot::At { at } => text_at(env, *at),
+        TextSlot::Stated { stated } => Some(stated.clone()),
+    }
+}
+
+fn optional_text_of(slot: &Opt<TextSlot>, env: &[Values]) -> Opt<Text> {
+    match slot {
+        Opt::None => Opt::None,
+        Opt::Some { value } => or_none(text_of(value, env)),
+    }
+}
+
+fn asset_of(from: &AssetFrom, env: &[Values]) -> Option<Scoped> {
+    match from {
+        AssetFrom::Stated { asset } => Some(Scoped::of(asset.registry.bytes(), asset.code.bytes())),
+        AssetFrom::Key { key } => key_at(env, *key),
+    }
+}
+
+fn asset_dimension(code: Option<Scoped>) -> Option<Dimension> {
+    match code {
+        Some(code) => Some(Dimension::Asset {
+            asset: Asset::of(code),
+        }),
+        None => None,
+    }
+}
+
+/// A stated dimension, with its asset named where it is one: by the row, or by a key that is
+/// said.
+fn dimension_of(stated: &StatedDimension, env: &[Values]) -> Option<Dimension> {
+    match stated {
+        StatedDimension::Asset { asset } => asset_dimension(asset_of(asset, env)),
+        StatedDimension::Nanoseconds => Some(Dimension::Nanoseconds),
+        StatedDimension::Ratio => Some(Dimension::Ratio),
+        StatedDimension::Probability => Some(Dimension::Probability),
+        StatedDimension::Count => Some(Dimension::Count),
+    }
+}
+
+fn per(under: Option<Dimension>) -> Option<Denominator> {
+    match under {
+        Some(dimension) => Some(Denominator::Of { dimension }),
+        None => None,
+    }
+}
+
+fn denominator_of(stated: &Opt<StatedDimension>, env: &[Values]) -> Option<Denominator> {
+    match stated {
+        Opt::None => Some(Denominator::One),
+        Opt::Some { value } => per(dimension_of(value, env)),
+    }
+}
+
+/// The unit an entry carries: the row's stated dimensions, at a scale of one. The scale of what
+/// was written is the binding's, and the quantity it gave is already in whole units.
+fn unit_of(slot: &UnitSlot, env: &[Values]) -> Option<UnitSpec> {
+    match both_said(
+        dimension_of(&slot.numerator, env),
+        denominator_of(&slot.denominator, env),
+    ) {
+        Some(said) => Some(UnitSpec::of(said.left, said.right, PosQ::one())),
+        None => None,
+    }
+}
+
+fn provision_of(slot: &ProvisionSlot, env: &[Values]) -> Option<ProvisionId> {
+    match both_said(code_of_name(&slot.source, env), text_of(&slot.locator, env)) {
+        Some(said) => Some(ProvisionId {
+            source: Source::of(said.left),
+            locator: said.right,
+        }),
+        None => None,
+    }
+}
+
+fn encumbrance_for(purpose: Option<ProvisionId>) -> Option<PostingTarget> {
+    match purpose {
+        Some(purpose) => Some(PostingTarget::Encumbrance { purpose }),
+        None => None,
+    }
+}
+
+fn target_of(slot: &TargetSlot, env: &[Values]) -> Option<PostingTarget> {
+    match slot {
+        TargetSlot::Balance => Some(PostingTarget::Balance),
+        TargetSlot::Encumbrance { purpose } => encumbrance_for(provision_of(purpose, env)),
+    }
+}
+
+fn version_of(slot: &VersionSlot, env: &[Values]) -> Option<SourceVersion> {
+    match both_said(code_of_name(&slot.source, env), digest_at(env, slot.digest)) {
+        Some(said) => Some(SourceVersion {
+            source: Source::of(said.left),
+            digest: said.right,
+        }),
+        None => None,
+    }
+}
+
+/// The named numbers so far, and this one where its name and its number are said.
+fn and_named(so_far: Vec<NamedNumber>, slot: &NamedSlot, env: &[Values]) -> Vec<NamedNumber> {
+    match both_said(
+        code_of_name(&slot.quantity, env),
+        number_of(&slot.value, env),
+    ) {
+        Some(said) => {
+            let mut held = so_far;
+            held.push(NamedNumber {
+                quantity: Quantity::of(said.left),
+                value: said.right,
+            });
+            held
+        }
+        None => so_far,
+    }
+}
+
+/// A step's named numbers: those of the row's list that the message says.
+fn named_of(named: &[NamedSlot], env: &[Values]) -> Vec<NamedNumber> {
+    let mut held: Vec<NamedNumber> = Vec::new();
+    let mut i: usize = 0;
+    while i < named.len() {
+        held = and_named(held, &named[i], env);
+        i += 1;
+    }
+    held
+}
+
+// The builder of each entry, generated from its table in `table.rs`: the entry where every slot
+// it needs is said.
+venue_entries!(built_of);
+report_entries!(built_of);
+exercise_entries!(built_of);
+keeper_entries!(built_of);
+issuer_entries!(built_of);
+parties_entries!(built_of);
+
 fn written_of(written: &Template, env: &[Values], own: &Scope) -> Option<Written> {
     match written {
+        Template::Publisher {
+            party,
+            quantity,
+            entry,
+        } => match both_said(
+            both_said(code_of_name(party, env), code_of_name(quantity, env)),
+            report_of(entry, env, own),
+        ) {
+            Some(said) => Some(Written::Publisher {
+                party: Party::of(said.left.left),
+                quantity: Quantity::of(said.left.right),
+                entry: said.right,
+            }),
+            None => None,
+        },
+        Template::Power {
+            agreement,
+            provision,
+            entry,
+        } => match both_said(
+            both_said(code_of_name(agreement, env), provision_of(provision, env)),
+            exercise_of(entry, env, own),
+        ) {
+            Some(said) => Some(Written::Power {
+                agreement: Agreement::of(said.left.left),
+                provision: said.left.right,
+                entry: said.right,
+            }),
+            None => None,
+        },
         Template::Venue { listing, entry } => {
             match both_said(code_of_name(listing, env), venue_entry_of(entry, env, own)) {
                 Some(said) => Some(Written::Venue {
                     listing: Agreement::of(said.left),
+                    entry: said.right,
+                }),
+                None => None,
+            }
+        }
+        Template::Keeper { account, entry } => {
+            match both_said(code_of_name(account, env), keeper_entry_of(entry, env, own)) {
+                Some(said) => Some(Written::Keeper {
+                    account: Agreement::of(said.left),
+                    entry: said.right,
+                }),
+                None => None,
+            }
+        }
+        Template::Issuer { source, entry } => {
+            match both_said(code_of_name(source, env), issuer_entry_of(entry, env, own)) {
+                Some(said) => Some(Written::Issuer {
+                    source: Source::of(said.left),
+                    entry: said.right,
+                }),
+                None => None,
+            }
+        }
+        Template::Parties { agreement, entry } => {
+            match both_said(
+                code_of_name(agreement, env),
+                parties_entry_of(entry, env, own),
+            ) {
+                Some(said) => Some(Written::Parties {
+                    agreement: Agreement::of(said.left),
                     entry: said.right,
                 }),
                 None => None,
@@ -801,19 +968,25 @@ mod tests {
     use crate::amount::ScalarExpr;
     use crate::decimal::Exponents;
     use crate::description::{
-        Additional, Binding, Choice, Citation, Code, CodeSlot, Condition, Description, Group, Key,
-        KeyAt, LegSlots, Legs, LevelSlots, Levels, Measure, NameSlot, NumberAt, NumberSlot, Output,
-        Part, Place, Presence, Shape, SideAt, SideSlot, Template, Token, VenueTemplate, Written,
+        Additional, AssetFrom, BasisAt, BasisSlot, Binding, Choice, Citation, Code, CodeSlot,
+        Condition, Description, ExerciseTemplate, Group, KeeperTemplate, Key, KeyAt, LegSlots,
+        Legs, LevelSlots, Levels, Measure, NameSlot, NamedSlot, NumberAt, NumberSlot, Output, Part,
+        Place, Presence, ProvisionSlot, ReportTemplate, Shape, SideAt, SideSlot, StatedDimension,
+        Template, TextAt, TextSlot, Token, UnitSlot, VenueTemplate, Written,
     };
     use crate::fit::{fit, Fitted};
-    use crate::history::{BookLevel, Side, VenueEntry, Written as Entry};
-    use crate::name::{Agreement, Protocol, Scoped};
+    use crate::history::{
+        BookLevel, ExerciseEntry, FixBasis, KeeperEntry, Reported, Side, VenueEntry,
+        Written as Entry,
+    };
+    use crate::name::{Agreement, Asset, Protocol, Quantity, Scoped};
     use crate::num::{Mag, PosMag, PosQ, Sign, Q};
     use crate::opt::Opt;
     use crate::row::compile;
     use crate::schema::{ByteSpan, Digest};
     use crate::text::Text;
     use crate::tree::{Member, Node};
+    use crate::unit::{Denominator, Dimension, UnitSpec};
 
     fn held(text: &str) -> Text {
         Text::from_bytes(text.as_bytes())
@@ -1373,5 +1546,252 @@ mod tests {
             by: Q::from_u64(54).neg(),
         };
         assert!(*venue_entry(&all.given[1]).1 == change);
+    }
+
+    fn code(registry: &str, code: &str) -> Code {
+        Code {
+            registry: held(registry),
+            code: held(code),
+        }
+    }
+
+    fn dollars() -> UnitSlot {
+        UnitSlot {
+            numerator: StatedDimension::Asset {
+                asset: AssetFrom::Stated {
+                    asset: code("asset", "USD"),
+                },
+            },
+            denominator: Opt::None,
+        }
+    }
+
+    fn at_root(registry: &str, first: usize, written: Template) -> Output {
+        Output {
+            scope: Vec::new(),
+            condition: Condition::Always,
+            key: key(registry, KeyAt { out: 0, at: first }, Vec::new()),
+            valid: Opt::None,
+            written,
+        }
+    }
+
+    /// One frame, read by four mechanisms' entries, each built by the one table: a keeper's
+    /// attestation, a publisher's report of a code, a fix under a power, and a step of an
+    /// interest whose named numbers are those the frame says.
+    #[test]
+    fn each_mechanism_s_entry_is_built_from_its_line_of_the_table() {
+        let basis = |token: &str, symbol: FixBasis| Choice {
+            token: Token::Text { bytes: held(token) },
+            symbol,
+        };
+        let written = Description {
+            message: Group {
+                shape: of(vec![
+                    always("account", key_in("account", Written::Text)),
+                    always("balance", amount(Measure::SubjectQuantity)),
+                    always("status", key_in("milestone status", Written::Text)),
+                    always(
+                        "result",
+                        Shape::Token {
+                            read: Binding::Text,
+                            also: vec![Binding::BasisOf {
+                                table: vec![
+                                    basis("yes", FixBasis::Nominal),
+                                    basis("void", FixBasis::Fallback),
+                                ],
+                            }],
+                            unsaid: Opt::None,
+                        },
+                    ),
+                    always("value", amount(Measure::SubjectQuantity)),
+                    always("price", amount(Measure::SubjectPrice)),
+                    member(
+                        "count",
+                        Presence::MayBeNull,
+                        amount(Measure::SubjectQuantity),
+                    ),
+                ]),
+                instants: Vec::new(),
+            },
+            outputs: vec![
+                at_root(
+                    "attested",
+                    0,
+                    Template::Keeper {
+                        account: NameSlot::At {
+                            key: KeyAt { out: 0, at: 0 },
+                        },
+                        entry: KeeperTemplate::Attestation {
+                            projection: stated("quantity", "balance"),
+                            asset: stated("asset", "USD"),
+                            valuation_basis: stated("quantity", "cash"),
+                            value: the_number(0, 0),
+                            in_unit: dollars(),
+                            prospective_act: Opt::None,
+                        },
+                    },
+                ),
+                at_root(
+                    "reported",
+                    1,
+                    Template::Publisher {
+                        party: stated("party", "a milestone provider"),
+                        quantity: stated("quantity", "game status"),
+                        entry: ReportTemplate::Code {
+                            code: CodeSlot::At {
+                                key: KeyAt { out: 0, at: 1 },
+                            },
+                            revises: Opt::None,
+                        },
+                    },
+                ),
+                at_root(
+                    "fixed",
+                    0,
+                    Template::Power {
+                        agreement: stated("kalshi market", "KXBTC"),
+                        provision: ProvisionSlot {
+                            source: stated("source", "a rulebook"),
+                            locator: TextSlot::Stated {
+                                stated: held("rule 7.1"),
+                            },
+                        },
+                        entry: ExerciseTemplate::Fix {
+                            value: the_number(0, 1),
+                            in_unit: dollars(),
+                            basis: BasisSlot::At {
+                                basis: BasisAt { out: 0, at: 0 },
+                            },
+                            preliminary: Opt::None,
+                            revises: Opt::None,
+                            result_label: Opt::Some {
+                                value: TextSlot::At {
+                                    at: TextAt { out: 0, at: 0 },
+                                },
+                            },
+                        },
+                    },
+                ),
+                at_root(
+                    "stepped",
+                    0,
+                    Template::Venue {
+                        listing: stated("kalshi market", "KXBTC"),
+                        entry: VenueTemplate::InterestStep {
+                            interest: stated("order", "o-1"),
+                            protocol: stated("protocol", "kalshi.clob"),
+                            step: stated("step", "resting"),
+                            account: Opt::Some {
+                                value: NameSlot::At {
+                                    key: KeyAt { out: 0, at: 0 },
+                                },
+                            },
+                            fields: vec![
+                                NamedSlot {
+                                    quantity: stated("quantity", "price"),
+                                    value: the_number(0, 2),
+                                },
+                                NamedSlot {
+                                    quantity: stated("quantity", "count"),
+                                    value: the_number(0, 3),
+                                },
+                            ],
+                            deadline: Opt::None,
+                            causing_act: Opt::None,
+                            spawned_interest: Opt::None,
+                        },
+                    },
+                ),
+            ],
+        };
+        let frame = object(vec![
+            ("account", text("A1")),
+            ("balance", text("12.50")),
+            ("status", text("scheduled")),
+            ("result", text("yes")),
+            ("value", text("1.00")),
+            ("price", text("0.42")),
+            ("count", Node::Null),
+        ]);
+        let all = established(written, &frame);
+        assert!(all.given.len() == 4);
+        let usd = || Asset::of(Scoped::of(b"asset", b"USD"));
+        let in_dollars = || {
+            UnitSpec::of(
+                Dimension::Asset { asset: usd() },
+                Denominator::One,
+                PosQ::one(),
+            )
+        };
+        let account = Agreement::of(Scoped::of(b"account", b"A1"));
+        let quantity = |name: &str| Quantity::of(Scoped::of(b"quantity", name.as_bytes()));
+
+        let attested = Entry::Keeper {
+            account: account.clone(),
+            entry: KeeperEntry::Attestation {
+                projection: quantity("balance"),
+                asset: usd(),
+                valuation_basis: quantity("cash"),
+                value: ratio(Sign::Pos, 25, 2),
+                unit: in_dollars(),
+                prospective_act: Opt::None,
+            },
+        };
+        assert!(all.given[0].occurrence.written == attested);
+
+        // A status is one of its publisher's codes. It is not the number 1.
+        match &all.given[1].occurrence.written {
+            Entry::Publisher {
+                party: _,
+                quantity: _,
+                entry,
+            } => {
+                let status = Scoped::of(b"milestone status", b"scheduled");
+                assert!(entry.reported == Reported::Code { code: status });
+            }
+            _ => panic!("the second entry is a report"),
+        }
+
+        match &all.given[2].occurrence.written {
+            Entry::Power {
+                agreement: _,
+                provision,
+                entry,
+            } => {
+                assert!(provision.locator.is(b"rule 7.1"));
+                let fixed = ExerciseEntry::Fix {
+                    value: Q::one(),
+                    unit: in_dollars(),
+                    basis: FixBasis::Nominal,
+                    // The message did not say whether the fix is preliminary.
+                    preliminary: Opt::None,
+                    revises: Opt::None,
+                    result_label: Opt::Some { value: held("yes") },
+                };
+                assert!(*entry == fixed);
+            }
+            _ => panic!("the third entry is a fix"),
+        }
+
+        // The step holds the named numbers the frame says: the price, and not the count.
+        match venue_entry(&all.given[3]).1 {
+            VenueEntry::InterestStep {
+                interest: _,
+                protocol: _,
+                step: _,
+                account: of_account,
+                fields,
+                deadline: _,
+                causing_act: _,
+                spawned_interest: _,
+            } => {
+                assert!(*of_account == Opt::Some { value: account });
+                assert!(fields.len() == 1);
+                assert!(fields[0].quantity == quantity("price"));
+                assert!(fields[0].value == ratio(Sign::Pos, 42, 100));
+            }
+            _ => panic!("the fourth entry is a step"),
+        }
     }
 }

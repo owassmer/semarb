@@ -344,63 +344,92 @@ pub struct Legs {
     pub each: LegSlots,
 }
 
-/// A venue's entry for a listing, as slots: one for each of `history::VenueEntry`'s that a
-/// description can give so far.
-pub enum VenueTemplate {
-    BookSnapshot {
-        protocol: NameSlot,
-        bids: Levels,
-        asks: Levels,
-    },
-    LevelNow {
-        protocol: NameSlot,
-        side: SideSlot,
-        price: NumberSlot,
-        qty: NumberSlot,
-    },
-    LevelChange {
-        protocol: NameSlot,
-        side: SideSlot,
-        price: NumberSlot,
-        by: NumberSlot,
-    },
-    RowInserted {
-        protocol: NameSlot,
-        side: SideSlot,
-        position: CountSlot,
-        price: NumberSlot,
-        qty: NumberSlot,
-    },
-    RowUpdated {
-        protocol: NameSlot,
-        side: SideSlot,
-        position: CountSlot,
-        price: NumberSlot,
-        qty: NumberSlot,
-    },
-    RowDeleted {
-        protocol: NameSlot,
-        side: SideSlot,
-        position: CountSlot,
-    },
-    /// A trade printed. Where the row fills no legs, or the message does not say them, the
-    /// entry's legs are not said: that is not a trade of no legs.
-    Trade {
-        protocol: NameSlot,
-        trade_id: CodeSlot,
-        aggressor_side: SideSlot,
-        price: NumberSlot,
-        qty: NumberSlot,
-        legs: Opt<Legs>,
-    },
+pub enum FlagSlot {
+    At { flag: FlagAt },
+    Stated { flag: bool },
 }
 
-/// A mechanism and an entry of its kind, as slots: `history::Written`'s, for the mechanisms a
-/// description can write so far.
+pub enum BasisSlot {
+    At { basis: BasisAt },
+    Stated { basis: FixBasis },
+}
+
+/// Text a writer attached, which no law reads: a text binding, or text the row states.
+pub enum TextSlot {
+    At { at: TextAt },
+    Stated { stated: Text },
+}
+
+/// The unit an entry carries with its number, where nothing else fixes it: the dimensions the
+/// row states, an asset among them by a code or by a key binding, at a scale of one.
+pub struct UnitSlot {
+    pub numerator: StatedDimension,
+    pub denominator: Opt<StatedDimension>,
+}
+
+/// A provision by its source and its issuer's own locator for it.
+pub struct ProvisionSlot {
+    pub source: NameSlot,
+    pub locator: TextSlot,
+}
+
+/// Where a posting lands.
+pub enum TargetSlot {
+    Balance,
+    Encumbrance { purpose: ProvisionSlot },
+}
+
+/// A version of a source: the source's name, and the digest of the version's bytes.
+pub struct VersionSlot {
+    pub source: NameSlot,
+    pub digest: DigestAt,
+}
+
+/// One named number of a step: the quantity it is, and what it holds. A step's fields are a
+/// list of these, and the entry holds those of them that are said.
+pub struct NamedSlot {
+    pub quantity: NameSlot,
+    pub value: NumberSlot,
+}
+
+// The templates. Each is generated from its table in `table.rs`, one variant a line. A legs
+// part that the row does not fill, or that the message does not say, is not said: that is not
+// an entry of no legs.
+venue_entries!(template_of);
+report_entries!(template_of);
+exercise_entries!(template_of);
+keeper_entries!(template_of);
+issuer_entries!(template_of);
+parties_entries!(template_of);
+
+/// A mechanism and an entry of its kind, as slots: `history::Written`'s. The rail's entry and
+/// the entries that hold an agreement's parameters are not here yet.
 pub enum Template {
+    Publisher {
+        party: NameSlot,
+        quantity: NameSlot,
+        entry: ReportTemplate,
+    },
+    Power {
+        agreement: NameSlot,
+        provision: ProvisionSlot,
+        entry: ExerciseTemplate,
+    },
     Venue {
         listing: NameSlot,
         entry: VenueTemplate,
+    },
+    Keeper {
+        account: NameSlot,
+        entry: KeeperTemplate,
+    },
+    Issuer {
+        source: NameSlot,
+        entry: IssuerTemplate,
+    },
+    Parties {
+        agreement: NameSlot,
+        entry: PartiesTemplate,
     },
 }
 
