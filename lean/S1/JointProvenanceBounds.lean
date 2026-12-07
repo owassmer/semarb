@@ -532,7 +532,6 @@ theorem dobrushinContraction {X O : Type} [Fintype X] [Fintype O]
             simp_rw [hinner, ← Finset.sum_mul, hT_eq]
           rw [hsum_prod]
           field_simp [hT0]
-          ring
 
 /-- Projection from `ChainPrefix M (k + r)` down to `ChainPrefix M k` (zero casts). -/
 def prefixProj {M : ℕ → Type} (k : ℕ) : ∀ r, ChainPrefix M (k + r) → ChainPrefix M k
@@ -697,14 +696,18 @@ lemma push_hybrid_eq_downstream (M : ℕ → Type) [∀ i, Fintype (M i)] [∀ i
         rcases hpr : prefixProj (k + 1) r full with ⟨h₀, x₀⟩
         by_cases hh : hist = h₀ <;> by_cases hx : x = x₀
         · subst hh; subst hx; simp
+          exact fun h => absurd rfl h
         · subst hh
           have hne : (hist, x₀) ≠ (hist, x) := fun h => hx (Prod.mk.inj h).2.symm
           simp [hx, hne]
+          exact fun h => absurd h hne
         · subst hx
           have hne : (h₀, x) ≠ (hist, x) := fun h => hh (Prod.mk.inj h).1.symm
           simp [hh, hne]
+          exact fun h => absurd h hne
         · have hne : (h₀, x₀) ≠ (hist, x) := fun h => hh (Prod.mk.inj h).1.symm
           simp [hh, hne]
+          exact fun h => absurd h hne
       simp_rw [hpair]
       symm
       calc (∑ hist : ChainPrefix M k,

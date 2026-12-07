@@ -13,7 +13,8 @@ The plan (2.5) cites nine: `CanonicalRealization`, `EffectMECE`, `WorldConservat
 
 ## What changed in the port
 
-Proofs only, with one kind of exception. Every change, file by file, against s1-lab's source:
+Proofs only, with two kinds of exception: a replaced generated instance, and one statement. Every
+change, file by file, against s1-lab's source:
 
 | File | Declaration | Change | Why |
 |---|---|---|---|
@@ -29,10 +30,15 @@ Proofs only, with one kind of exception. Every change, file by file, against s1-
 | `QuantitativeCredal.lean` | `belPlDualityAndOrder` | `simp [hsub, hne]` → `simp [hsub, hne, hF_ne i]` | `simp` now rewrites `F i ∩ A` to `F i` first and needs `(F i).Nonempty` |
 | `JointProvenanceBounds.lean` | line 184 | `Nat.strong_induction_on` case `h` → `ind` | as above |
 | `JointProvenanceBounds.lean` | line 1724 | `Finset.not_mem_empty` → `Finset.notMem_empty` | renamed, same statement |
+| `JointProvenanceBounds.lean` | `dobrushinContraction` | `ring` after `field_simp [hT0]` removed | `field_simp` now closes the goal |
+| `JointProvenanceBounds.lean` | `push_hybrid_eq_downstream`, the four cases of `hpair` | each `simp` followed by one closing term (`absurd rfl h` or `absurd h hne`) | `simp` now stops at an implication whose premise is a pair equation that is trivially true or refuted by `hne` |
+| `WorkspaceProvenance.lean` | `EpistemicCell5` | **instance**: `deriving …, Fintype` → `instance : Fintype EpistemicCell5 := derive_fintype% _` | Mathlib v4.36's enumeration branch of the `Fintype` derive handler produces an ill-typed `nodup` proof; the type is unchanged and `Fintype` is a subsingleton, so every statement reads the same |
+| `WorkspaceProvenance.lean` | `evVsNormAlgebraicObstruction` | `exact FlatInfo.noConfusion h2` → `cases h2` | `noConfusion`'s signature changed |
 | `WorkspaceProvenance.lean` | line 514 | `Set.not_mem_empty` → `Set.notMem_empty` | renamed, same statement |
 | `Consequences.lean` | `selectionExact`, hypothesis `complete` | **statement**: `needs ⊆ Closure dep roots` → `needs ⊆ {x \| Closure dep roots x}` | Mathlib v4.36 made `Set α` a structure wrapping a predicate, so a predicate no longer stands for a set |
 
-The exception is the last row: a statement whose text had to change only because Mathlib's `Set`
+The instance row replaces a generated instance and changes no statement. The statement exception
+is the `Consequences.lean` row: a statement whose text had to change only because Mathlib's `Set`
 is now a structure. Each such change has a kernel-checked line in
 `PortChecks/SetRepresentation.lean` that the new statement is the old proposition (here by
 `Iff.rfl`); those lines are the recorded exceptions to comparing these statements with s1-lab's.

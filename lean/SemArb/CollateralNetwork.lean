@@ -168,7 +168,6 @@ theorem physical_bridge_shadow_profitable_iff
   have h3 : (pi_dst_lat * (1 - κ) * x - pi_src * x) / (pi_src * x) =
       (pi_dst_lat / pi_src) * (1 - κ) - 1 := by
     field_simp [ne_of_gt hsrc, ne_of_gt hx]
-    ring
   rw [← h3, div_lt_div_iff₀ hx hprod]
   constructor <;> intro h <;> nlinarith
 
@@ -215,7 +214,7 @@ theorem no_positive_gain_cycle_of_potentials {N : Type*} {m : ℕ} (hm : 0 < m)
         simp [nxt, heq, Nat.mod_eq_of_lt (show y.val < m from y.isLt)]
   have hprod_le :
       (∏ r : Fin m, (pi (nodes (nxt r)) * gain r)) ≤ ∏ r : Fin m, pi (nodes r) := by
-    refine Finset.prod_le_prod ?_ fun r _ => hdual r
+    refine Finset.prod_le_prod₀ ?_ fun r _ => hdual r
     intro r _
     exact mul_nonneg (le_of_lt (hpi _)) (hgain r)
   rw [Finset.prod_mul_distrib] at hprod_le
