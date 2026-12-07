@@ -66,7 +66,7 @@ impl<'a> RecurrentReasoner<'a> {
     }
 
     fn context_zg(&self, state: &LatentState, query: &LatentQuery) -> Vec<f32> {
-        let d_z = self.bundle.manifest.spec.d_z;
+        let d_z = self.bundle.spec().d_z;
         let subject_z = match query.primary_subject() {
             Some(subj) => match state.streams.subjects.get(subj) {
                 Some(st) => st.latent.clone(),
@@ -88,7 +88,7 @@ impl<'a> RecurrentReasoner<'a> {
                 }
             }
         };
-        let mut zg = Vec::with_capacity(d_z + self.bundle.manifest.spec.d_g);
+        let mut zg = Vec::with_capacity(d_z + self.bundle.spec().d_g);
         zg.extend_from_slice(&subject_z);
         zg.extend_from_slice(&state.streams.market_factor);
         zg
@@ -107,8 +107,8 @@ impl<'a> RecurrentReasoner<'a> {
             self.bundle.tensor("reas.init.w")?,
             self.bundle.tensor("reas.init.b")?,
         )?);
-        let m = self.bundle.manifest.spec.max_hypotheses;
-        let d_h = self.bundle.manifest.spec.d_h;
+        let m = self.bundle.spec().max_hypotheses;
+        let d_h = self.bundle.spec().d_h;
         let mut hypotheses = Vec::with_capacity(m);
         for idx in 0..m {
             let mut h = base_h.clone();
@@ -374,7 +374,7 @@ impl<'a> RecurrentReasoner<'a> {
     }
 
     fn weighted_hypothesis_mean(&self, rstate: &ReasoningState) -> Result<Vec<f32>, LatentError> {
-        let d_h = self.bundle.manifest.spec.d_h;
+        let d_h = self.bundle.spec().d_h;
         let ws = rstate.hypothesis_weights()?;
         let mut acc = vec![0.0f32; d_h];
         for (w, hyp) in ws.iter().zip(rstate.hypotheses.iter()) {

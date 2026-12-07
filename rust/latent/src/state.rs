@@ -283,15 +283,16 @@ impl LatentState {
             all_subjects.insert(s);
         }
         for s in all_subjects {
-            let a = match self.streams.subjects.get(s) {
-                Some(st) => st.latent.as_slice(),
-                None => zero_z.as_slice(),
+            let (a, va) = match self.streams.subjects.get(s) {
+                Some(st) => (st.latent.as_slice(), st.uncertainty_var.as_slice()),
+                None => (zero_z.as_slice(), zero_z.as_slice()),
             };
-            let b = match other.streams.subjects.get(s) {
-                Some(st) => st.latent.as_slice(),
-                None => zero_z.as_slice(),
+            let (b, vb) = match other.streams.subjects.get(s) {
+                Some(st) => (st.latent.as_slice(), st.uncertainty_var.as_slice()),
+                None => (zero_z.as_slice(), zero_z.as_slice()),
             };
             total += l2_distance(a, b)?;
+            total += l2_distance(va, vb)?;
         }
 
         // Compare active corpus source vectors across the union of source bindings.

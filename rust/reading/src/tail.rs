@@ -37,16 +37,16 @@ pub struct OmittedInfluenceEvent {
     pub law_family_ref: String,
 }
 
-/// Explicit proof witness required whenever claiming a joint omitted-influence bound strictly
-/// tighter than the assumption-free Boole union bound (`sierra-centre-c1ddd7d.md` §2).
+/// Explicit Fréchet-bounded tightening witness required whenever claiming a joint omitted-influence
+/// bound strictly tighter than the Boole union bound (`sierra-centre-4170bd1.md` §3).
+///
+/// Always enforces the assumption-free Fréchet probability law `max_j p_j <= bound <= min(1, sum_j p_j)`
+/// with zero unverified boolean vacuity bypasses!
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JointTighteningWitness {
     pub bound: ExactRat,
     pub law_family_ref: String,
     pub proof_digest: tape::record::Digest,
-    /// Must be `true` ONLY when the proof explicitly establishes structural vacuity (zero joint
-    /// difference probability) despite positive individual event upper bounds.
-    pub attests_structural_vacuity: bool,
 }
 
 /// Licensed omitted-influence certificate over unacquired passages `U`.
@@ -110,22 +110,13 @@ impl OmittedInfluenceCertificate {
                     detail: "joint tightening witness must cite an admitted law family".to_owned(),
                 });
             }
-            if witness.bound < ExactRat::ZERO || witness.bound > capped_union {
+            // Universal Fréchet lower bound (`sierra-4170bd1` §3): `P(Union E_j) >= max_j P(E_j)`!
+            // Refuses any sub-marginal or zero joint bound without an unverified flag bypass.
+            if witness.bound < max_marginal || witness.bound > capped_union {
                 return Err(ReadingError::UnlicensedOmittedInfluence {
                     detail: format!(
-                        "joint provenance bound {} outside [0, union_bound={capped_union}]",
+                        "joint provenance bound {} violates Fréchet/Boole bounds [max_marginal={max_marginal}, union_bound={capped_union}]",
                         witness.bound
-                    ),
-                });
-            }
-            // Refuse unsupported zero (or sub-marginal) joint bound without explicit vacuity proof!
-            if witness.bound == ExactRat::ZERO
-                && max_marginal > ExactRat::ZERO
-                && !witness.attests_structural_vacuity
-            {
-                return Err(ReadingError::UnlicensedOmittedInfluence {
-                    detail: format!(
-                        "joint bound 0 under positive marginal {max_marginal} refused without explicit structural vacuity proof"
                     ),
                 });
             }

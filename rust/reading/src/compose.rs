@@ -241,15 +241,28 @@ pub struct CashCompletionCorrespondence {
     pub admissible_completions: Vec<CashCompletionWorld>,
 }
 
-/// Exact certified payoff bracket `min/max_{omega in Γ} <w, C(omega)> - execution_cost` together
-/// with the explicit adversarial witness world achieving the floor.
+/// Evidence grade of a finite-table payoff bracket (`sierra-centre-4170bd1.md` §3):
+/// explicitly separates finite-table minima from full `exact`-certified completeness over all
+/// admissible worlds `Γ`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableBracketGrade {
+    /// Minimum/maximum over caller-supplied worlds (may omit admissible worlds or lack citations).
+    SuppliedTableOnly,
+    /// Minimum/maximum over worlds where every listed row cites at least one admitted [`Passage`]
+    /// (still does NOT by itself prove semantic completeness of the world list over all `Γ`!).
+    PassageCitedTableOnly,
+}
+
+/// Finite-table payoff bracket `min/max_{omega in table} <w, C(omega)> - execution_cost` together
+/// with the explicit adversarial witness world achieving the table floor and its honest [`TableBracketGrade`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CertifiedPayoffBracket {
+pub struct TablePayoffBracket {
+    pub grade: TableBracketGrade,
     pub min_gross_payout: ExactRat,
     pub max_gross_payout: ExactRat,
-    pub certified_net_floor: ExactRat,
+    pub table_net_floor: ExactRat,
     pub max_net_upside: ExactRat,
-    /// Admissible world completion attaining `min_gross_payout` (direct counterexample witness when
+    /// Table world completion attaining `min_gross_payout` (direct counterexample witness when
     /// a proposed arbitrage fails!).
     pub adversarial_witness_world_id: String,
 }
@@ -295,7 +308,7 @@ impl CashCompletionCorrespondence {
         &self,
         weights: &[ExactRat],
         execution_cost: ExactRat,
-    ) -> Result<CertifiedPayoffBracket, ReadingError> {
+    ) -> Result<TablePayoffBracket, ReadingError> {
         if weights.len() != self.claim_ids.len() {
             return Err(ReadingError::InvalidProbability {
                 detail: format!(
@@ -326,36 +339,39 @@ impl CashCompletionCorrespondence {
         }
         let (min_gross_payout, witness_id) = min_pay.expect("inhabited Γ");
         let max_gross_payout = max_pay.expect("inhabited Γ");
-        let certified_net_floor = min_gross_payout.checked_sub(execution_cost)?;
+        let table_net_floor = min_gross_payout.checked_sub(execution_cost)?;
         let max_net_upside = max_gross_payout.checked_sub(execution_cost)?;
-        Ok(CertifiedPayoffBracket {
+        Ok(TablePayoffBracket {
+            grade: TableBracketGrade::SuppliedTableOnly,
             min_gross_payout,
             max_gross_payout,
-            certified_net_floor,
+            table_net_floor,
             max_net_upside,
             adversarial_witness_world_id: witness_id.to_owned(),
         })
     }
 
-    /// Evaluate a **provenance-grounded** payoff bracket requiring EVERY admissible world
-    /// completion in `self` to cite at least one admitted [`Passage`] (`sierra-centre-c1ddd7d.md`
-    /// §2: refuses an ungrounded one-world table with empty provenance!).
+    /// Evaluate a **passage-cited finite-table** payoff bracket requiring EVERY listed world row in
+    /// `self` to cite at least one admitted [`Passage`] (`sierra-centre-4170bd1.md` §3: honestly
+    /// graded as [`TableBracketGrade::PassageCitedTableOnly`], NOT a proof of `Γ` completeness!).
     pub fn evaluate_provenance_backed_bracket(
         &self,
         weights: &[ExactRat],
         execution_cost: ExactRat,
-    ) -> Result<CertifiedPayoffBracket, ReadingError> {
+    ) -> Result<TablePayoffBracket, ReadingError> {
         for world in &self.admissible_completions {
             if world.citing_passages.is_empty() {
                 return Err(ReadingError::EmptyNonemptyWitness {
                     detail: format!(
-                        "world `{}` lacks citing_passages provenance for grounded cash bracket",
+                        "world `{}` lacks citing_passages provenance for passage-cited table bracket",
                         world.world_id
                     ),
                 });
             }
         }
-        self.evaluate_portfolio_bracket(weights, execution_cost)
+        let mut br = self.evaluate_portfolio_bracket(weights, execution_cost)?;
+        br.grade = TableBracketGrade::PassageCitedTableOnly;
+        Ok(br)
     }
 }
 

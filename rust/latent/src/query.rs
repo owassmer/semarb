@@ -233,6 +233,100 @@ pub enum LatentAnswer {
     Proposal(ExactCheckableProposal),
 }
 
+impl LatentAnswer {
+    /// Positive type check matching `self` against the authored [`LatentQuery`]'s answer family
+    /// (`sierra-centre-4170bd1.md` §3: prevents a Boolean from overriding a CredalDistribution!).
+    pub fn matches_query(&self, query: &LatentQuery) -> bool {
+        match (query, self) {
+            (LatentQuery::ScalarLeaf { answer_type, .. }, LatentAnswer::Scalar(val)) => {
+                val.matches_type(answer_type)
+            }
+            (
+                LatentQuery::CashCompletion { subjects, .. },
+                LatentAnswer::CashCorrespondence(corr),
+            ) => {
+                corr.claim_ids.len() == subjects.len()
+                    && corr
+                        .claim_ids
+                        .iter()
+                        .zip(subjects.iter())
+                        .all(|(cid, subj)| cid == &subj.key)
+            }
+            (LatentQuery::CredalDistribution { .. }, LatentAnswer::CredalProbability { .. })
+            | (LatentQuery::ContinuationValue { .. }, LatentAnswer::Continuation { .. })
+            | (LatentQuery::FundedVoI { .. }, LatentAnswer::MoveValue(_))
+            | (
+                LatentQuery::ArbitraryArityScope { .. },
+                LatentAnswer::JointScopeAssessment { .. },
+            )
+            | (LatentQuery::DualProposal { .. }, LatentAnswer::Proposal(_)) => true,
+            (
+                LatentQuery::ScalarLeaf { .. },
+                LatentAnswer::CashCorrespondence(_)
+                | LatentAnswer::CredalProbability { .. }
+                | LatentAnswer::Continuation { .. }
+                | LatentAnswer::MoveValue(_)
+                | LatentAnswer::JointScopeAssessment { .. }
+                | LatentAnswer::Proposal(_),
+            )
+            | (
+                LatentQuery::CashCompletion { .. },
+                LatentAnswer::Scalar(_)
+                | LatentAnswer::CredalProbability { .. }
+                | LatentAnswer::Continuation { .. }
+                | LatentAnswer::MoveValue(_)
+                | LatentAnswer::JointScopeAssessment { .. }
+                | LatentAnswer::Proposal(_),
+            )
+            | (
+                LatentQuery::CredalDistribution { .. },
+                LatentAnswer::Scalar(_)
+                | LatentAnswer::CashCorrespondence(_)
+                | LatentAnswer::Continuation { .. }
+                | LatentAnswer::MoveValue(_)
+                | LatentAnswer::JointScopeAssessment { .. }
+                | LatentAnswer::Proposal(_),
+            )
+            | (
+                LatentQuery::ContinuationValue { .. },
+                LatentAnswer::Scalar(_)
+                | LatentAnswer::CashCorrespondence(_)
+                | LatentAnswer::CredalProbability { .. }
+                | LatentAnswer::MoveValue(_)
+                | LatentAnswer::JointScopeAssessment { .. }
+                | LatentAnswer::Proposal(_),
+            )
+            | (
+                LatentQuery::FundedVoI { .. },
+                LatentAnswer::Scalar(_)
+                | LatentAnswer::CashCorrespondence(_)
+                | LatentAnswer::CredalProbability { .. }
+                | LatentAnswer::Continuation { .. }
+                | LatentAnswer::JointScopeAssessment { .. }
+                | LatentAnswer::Proposal(_),
+            )
+            | (
+                LatentQuery::ArbitraryArityScope { .. },
+                LatentAnswer::Scalar(_)
+                | LatentAnswer::CashCorrespondence(_)
+                | LatentAnswer::CredalProbability { .. }
+                | LatentAnswer::Continuation { .. }
+                | LatentAnswer::MoveValue(_)
+                | LatentAnswer::Proposal(_),
+            )
+            | (
+                LatentQuery::DualProposal { .. },
+                LatentAnswer::Scalar(_)
+                | LatentAnswer::CashCorrespondence(_)
+                | LatentAnswer::CredalProbability { .. }
+                | LatentAnswer::Continuation { .. }
+                | LatentAnswer::MoveValue(_)
+                | LatentAnswer::JointScopeAssessment { .. },
+            ) => false,
+        }
+    }
+}
+
 /// Checked exact enclosure constraining learned predictions on open queries (`Latent.lean:502`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnswerEnclosure {
@@ -248,7 +342,9 @@ pub enum AnswerEnclosure {
 }
 
 impl AnswerEnclosure {
-    /// Exact decidable membership predicate `enclosure a` (`Latent.lean:510`).
+    /// Exact decidable membership predicate `enclosure a` (`Latent.lean:510`, `sierra-centre-4170bd1.md` §3):
+    /// for credal probability answers, requires the **FULL credal support** `[outer_lo, outer_hi]`
+    /// to lie inside `[lo, hi]`, NOT just the point prediction!
     pub fn contains(&self, ans: &LatentAnswer) -> bool {
         match (self, ans) {
             (AnswerEnclosure::UnboundedOpen, _) => true,
@@ -258,8 +354,13 @@ impl AnswerEnclosure {
             ) => v >= lo && v <= hi,
             (
                 AnswerEnclosure::RationalInterval { lo, hi },
-                LatentAnswer::CredalProbability { point_p_yes, .. },
-            ) => point_p_yes >= lo && point_p_yes <= hi,
+                LatentAnswer::CredalProbability {
+                    point_p_yes,
+                    outer_lo,
+                    outer_hi,
+                    ..
+                },
+            ) => outer_lo >= lo && outer_hi <= hi && point_p_yes >= lo && point_p_yes <= hi,
             (
                 AnswerEnclosure::RationalInterval { lo, hi },
                 LatentAnswer::Continuation {
