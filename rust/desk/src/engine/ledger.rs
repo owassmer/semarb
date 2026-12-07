@@ -1,0 +1,476 @@
+//! Exact rational multi-venue account ledger and decimal string ↔ `exact::num::Q` codec.
+//!
+//! Realizes exact cash conservation, worst-prefix encumbrance tracking, open-lot worst-case floor,
+//! and live balance reconciliation with ZERO floating-point rounding.
+
+use std::collections::BTreeMap;
+
+use exact::funding::{
+    check_prefix_funded, fee_and_worst_prefix, unit_outlay, FeeSchedule, FundingStep,
+    PrefixFundingVerdict, Side,
+};
+use exact::num::{Cmp, Mag, PosMag, Sign, Q};
+
+/// Parse a signed or unsigned decimal string (`"155.4499"`, `"-0.50"`, `"20"`, `"10.37"`) into an
+/// exact `exact::num::Q` without floating-point intermediaries.
+pub fn parse_decimal_q(raw: &str) -> Result<Q, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("empty decimal string".to_owned());
+    }
+    let (sign, rest) = if let Some(stripped) = s.strip_prefix('-') {
+        (Sign::Neg, stripped)
+    } else if let Some(stripped) = s.strip_prefix('+') {
+        (Sign::NonNeg, stripped)
+    } else {
+        (Sign::NonNeg, s)
+    };
+    if rest.is_empty() {
+        return Err(format!("invalid decimal {raw:?}"));
+    }
+
+    // Also accept rational form `a/b` directly.
+    if let Some((num_s, den_s)) = rest.split_once('/') {
+        let num = parse_u128_digits(num_s)?;
+        let den = parse_u128_digits(den_s)?;
+        let pos_den = PosMag::from_mag(mag_from_u128(den))
+            .ok_or_else(|| format!("zero denominator in {raw:?}"))?;
+        return Ok(Q::from_ratio(sign, mag_from_u128(num), pos_den));
+    }
+
+    let (int_part, frac_part) = match rest.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (rest, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return Err(format!("invalid decimal {raw:?}"));
+    }
+    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+    for ch in int_part.chars().chain(frac_part.chars()) {
+        if !ch.is_ascii_digit() {
+            return Err(format!("non-digit {ch:?} in decimal {raw:?}"));
+        }
+        digits.push(ch);
+    }
+    let mut numer = Mag::zero();
+    let ten = Mag::from_u64(10);
+    for b in digits.bytes() {
+        let d = u64::from(b - b'0');
+        numer = numer.mul(&ten).add(&Mag::from_u64(d));
+    }
+    let mut denom = Mag::one();
+    for _ in 0..frac_part.len() {
+        denom = denom.mul(&ten);
+    }
+    let pos_den = PosMag::from_mag(denom).ok_or_else(|| "internal non-positive denom".to_owned())?;
+    Ok(Q::from_ratio(sign, numer, pos_den))
+}
+
+fn parse_u128_digits(s: &str) -> Result<u128, String> {
+    let t = s.trim();
+    if t.is_empty() {
+        return Err("empty integer".to_owned());
+    }
+    t.parse::<u128>()
+        .map_err(|err| format!("invalid integer {t:?}: {err}"))
+}
+
+pub fn mag_from_u128(v: u128) -> Mag {
+    let lo_bytes = v.to_le_bytes();
+    let lo = u64::from_le_bytes([
+        lo_bytes[0],
+        lo_bytes[1],
+        lo_bytes[2],
+        lo_bytes[3],
+        lo_bytes[4],
+        lo_bytes[5],
+        lo_bytes[6],
+        lo_bytes[7],
+    ]);
+    let hi = u64::from_le_bytes([
+        lo_bytes[8],
+        lo_bytes[9],
+        lo_bytes[10],
+        lo_bytes[11],
+        lo_bytes[12],
+        lo_bytes[13],
+        lo_bytes[14],
+        lo_bytes[15],
+    ]);
+    if hi == 0 {
+        Mag::from_u64(lo)
+    } else {
+        let shift = Mag::from_u64(1u64 << 32).mul(&Mag::from_u64(1u64 << 32));
+        Mag::from_u64(hi).mul(&shift).add(&Mag::from_u64(lo))
+    }
+}
+
+/// Format `exact::num::Q` to a fixed decimal string with `places` fractional digits (exact
+/// truncation toward zero after exact `10^places` scaling; returns `Err` if non-terminating when
+/// `require_exact` is true).
+pub fn format_decimal_q(q: &Q, places: usize, require_exact: bool) -> Result<String, String> {
+    let mut scale = Mag::one();
+    let ten = Mag::from_u64(10);
+    for _ in 0..places {
+        scale = scale.mul(&ten);
+    }
+    let scaled_q = q.abs().mul(&Q::from_ratio(
+        Sign::NonNeg,
+        scale.clone(),
+        PosMag::one(),
+    ));
+    let decomp = scaled_q.floor_decomp();
+    if require_exact && !decomp.rem.is_zero() {
+        return Err(format!(
+            "rational is not representable with exact {places} decimal places"
+        ));
+    }
+    let scaled_digits = mag_to_decimal_string(&decomp.floor.mag);
+    let prefix = if q.is_negative() && !decomp.floor.mag.is_zero() {
+        "-"
+    } else {
+        ""
+    };
+    if places == 0 {
+        return Ok(format!("{prefix}{scaled_digits}"));
+    }
+    let padded = if scaled_digits.len() <= places {
+        let zeros = "0".repeat(places + 1 - scaled_digits.len());
+        format!("{zeros}{scaled_digits}")
+    } else {
+        scaled_digits
+    };
+    let split = padded.len() - places;
+    Ok(format!("{prefix}{}.{}", &padded[..split], &padded[split..]))
+}
+
+/// Total fixed-decimal formatting of `exact::num::Q` (truncated toward zero at `places` digits).
+pub fn format_decimal_q_lossy(q: &Q, places: usize) -> String {
+    let mut scale = Mag::one();
+    let ten = Mag::from_u64(10);
+    for _ in 0..places {
+        scale = scale.mul(&ten);
+    }
+    let scaled_q = q.abs().mul(&Q::from_ratio(
+        Sign::NonNeg,
+        scale,
+        PosMag::one(),
+    ));
+    let decomp = scaled_q.floor_decomp();
+    let scaled_digits = mag_to_decimal_string(&decomp.floor.mag);
+    let prefix = if q.is_negative() && !decomp.floor.mag.is_zero() {
+        "-"
+    } else {
+        ""
+    };
+    if places == 0 {
+        return format!("{prefix}{scaled_digits}");
+    }
+    let padded = if scaled_digits.len() <= places {
+        let zeros = "0".repeat(places + 1 - scaled_digits.len());
+        format!("{zeros}{scaled_digits}")
+    } else {
+        scaled_digits
+    };
+    let split = padded.len() - places;
+    format!("{prefix}{}.{}", &padded[..split], &padded[split..])
+}
+
+fn mag_to_decimal_string(m: &Mag) -> String {
+    if m.is_zero() {
+        return "0".to_owned();
+    }
+    let ten = Mag::from_u64(10);
+    let mut cur = m.clone();
+    let mut rev_digits: Vec<u8> = Vec::new();
+    while !cur.is_zero() {
+        let dr = cur.div_rem(&ten);
+        let rem_u64 = dr.rem.limb_at(0);
+        let digit = u8::try_from(rem_u64).expect("remainder mod 10 fits u8");
+        rev_digits.push(b'0' + digit);
+        cur = dr.quot;
+    }
+    rev_digits.reverse();
+    match String::from_utf8(rev_digits) {
+        Ok(s) => s,
+        Err(_) => "0".to_owned(),
+    }
+}
+
+/// Convert `exact::num::Q` to a decimal string trimmed of trailing fractional zeros (for PMUS API).
+pub fn format_decimal_q_trimmed(q: &Q, max_places: usize) -> Result<String, String> {
+    let raw = format_decimal_q(q, max_places, false)?;
+    if raw.contains('.') {
+        let trimmed = raw.trim_end_matches('0').trim_end_matches('.');
+        Ok(if trimmed.is_empty() {
+            "0".to_owned()
+        } else {
+            trimmed.to_owned()
+        })
+    } else {
+        Ok(raw)
+    }
+}
+
+/// Approximate `exact::num::Q` as `f64` strictly for read-only logging / telemetry (NEVER used in
+/// funding, fees, authority, or cash conservation!).
+pub fn q_to_f64_telemetry(q: &Q) -> f64 {
+    let s = format_decimal_q_lossy(q, 8);
+    s.parse::<f64>().expect("formatted decimal parses as f64")
+}
+
+/// One open or working position lot tracked at exact rational cost & fee basis.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PositionLot {
+    pub lot_id: String,
+    pub account_key: String,
+    pub instrument_id: String,
+    pub side: Side,
+    pub qty: Q,
+    pub fill_price: Q,
+    pub fee_paid: Q,
+    pub reserved_outlay: Q,
+}
+
+/// One reconciled venue/shard account state in exact `exact::num::Q`.
+#[derive(Clone)]
+pub struct AccountState {
+    pub account_key: String,
+    pub initial_cash: Q,
+    pub free_cash: Q,
+    pub encumbered_cash: Q,
+    pub realized_pnl: Q,
+    pub total_fees_paid: Q,
+    pub buy_only: bool,
+}
+
+impl AccountState {
+    pub fn new(account_key: impl Into<String>, initial_cash: Q, buy_only: bool) -> Self {
+        Self {
+            account_key: account_key.into(),
+            initial_cash: initial_cash.clone(),
+            free_cash: initial_cash,
+            encumbered_cash: Q::zero(),
+            realized_pnl: Q::zero(),
+            total_fees_paid: Q::zero(),
+            buy_only,
+        }
+    }
+
+    /// Exact cash conservation check:
+    /// `free_cash + encumbered_cash == initial_cash + realized_pnl - total_fees_paid`
+    /// (with realized_pnl already net of fees, `free_cash + encumbered_cash == initial_cash + realized_pnl`).
+    pub fn conservation_residual(&self) -> Q {
+        let lhs = self.free_cash.add(&self.encumbered_cash);
+        let rhs = self.initial_cash.add(&self.realized_pnl);
+        lhs.sub(&rhs)
+    }
+}
+
+/// Unified exact multi-venue bankroll ledger.
+#[derive(Clone, Default)]
+pub struct DeskLedger {
+    pub accounts: BTreeMap<String, AccountState>,
+    pub open_lots: Vec<PositionLot>,
+    pub settled_count: u64,
+    pub filled_count: u64,
+}
+
+impl DeskLedger {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_account(&mut self, account: AccountState) {
+        self.accounts.insert(account.account_key.clone(), account);
+    }
+
+    pub fn free_cash(&self, account_key: &str) -> Option<&Q> {
+        self.accounts.get(account_key).map(|a| &a.free_cash)
+    }
+
+    pub fn total_free_cash(&self) -> Q {
+        let mut acc = Q::zero();
+        for a in self.accounts.values() {
+            acc = acc.add(&a.free_cash);
+        }
+        acc
+    }
+
+    pub fn total_realized_pnl(&self) -> Q {
+        let mut acc = Q::zero();
+        for a in self.accounts.values() {
+            acc = acc.add(&a.realized_pnl);
+        }
+        acc
+    }
+
+    pub fn total_fees_paid(&self) -> Q {
+        let mut acc = Q::zero();
+        for a in self.accounts.values() {
+            acc = acc.add(&a.total_fees_paid);
+        }
+        acc
+    }
+
+    /// Full-denominator worst-case floor across all open lots (`realized_pnl - sum(open_lot_outlays)`).
+    pub fn full_denominator_floor(&self) -> Q {
+        let mut open_risk = Q::zero();
+        for lot in &self.open_lots {
+            open_risk = open_risk.add(&lot.reserved_outlay);
+        }
+        self.total_realized_pnl().sub(&open_risk)
+    }
+
+    /// Verify exact zero cash-conservation drift across EVERY account.
+    pub fn verify_conservation(&self) -> Result<(), String> {
+        for (k, a) in &self.accounts {
+            let resid = a.conservation_residual();
+            if !resid.is_zero() {
+                return Err(format!(
+                    "cash conservation drift on {k}: residual={}",
+                    format_decimal_q_lossy(&resid, 8)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reserve worst-prefix cash for an order via `exact::funding::check_prefix_funded`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reserve_order(
+        &mut self,
+        lot_id: String,
+        account_key: &str,
+        instrument_id: String,
+        side: Side,
+        limit_price: Q,
+        qty: Q,
+        schedule: FeeSchedule,
+    ) -> Result<Q, String> {
+        let Some(acct) = self.accounts.get_mut(account_key) else {
+            return Err(format!("unknown ledger account {account_key:?}"));
+        };
+        let step = FundingStep {
+            buy_only_venue: acct.buy_only,
+            side,
+            limit_price: limit_price.clone(),
+            qty: qty.clone(),
+            schedule: schedule.clone(),
+        };
+        match check_prefix_funded(&acct.free_cash, &step) {
+            PrefixFundingVerdict::Funded {
+                next_free_cash,
+                act_worst_loss,
+                expected_fee,
+                ..
+            } => {
+                acct.free_cash = next_free_cash;
+                acct.encumbered_cash = acct.encumbered_cash.add(&act_worst_loss);
+                self.open_lots.push(PositionLot {
+                    lot_id,
+                    account_key: account_key.to_owned(),
+                    instrument_id,
+                    side,
+                    qty,
+                    fill_price: limit_price,
+                    fee_paid: expected_fee,
+                    reserved_outlay: act_worst_loss.clone(),
+                });
+                self.filled_count += 1;
+                Ok(act_worst_loss)
+            }
+            PrefixFundingVerdict::RefusedBuyOnlyVenue => {
+                Err(format!("{account_key} refuses SELL (buy-only venue)"))
+            }
+            PrefixFundingVerdict::RefusedInvalidPrice => {
+                Err("limit price outside (0, 1)".to_owned())
+            }
+            PrefixFundingVerdict::RefusedNonPositiveQty => {
+                Err("quantity must be strictly positive".to_owned())
+            }
+            PrefixFundingVerdict::RefusedPrefixCashDeficit { shortfall } => Err(format!(
+                "prefix cash deficit on {account_key}: shortfall=${}",
+                format_decimal_q_lossy(&shortfall, 6)
+            )),
+        }
+    }
+
+    /// Cancel an unfilled reserved lot, releasing 100% of its encumbered cash back to free cash.
+    pub fn cancel_unfilled_lot(&mut self, lot_id: &str) -> Result<(), String> {
+        let Some(pos) = self.open_lots.iter().position(|l| l.lot_id == lot_id) else {
+            return Err(format!("lot {lot_id:?} not found"));
+        };
+        let lot = self.open_lots.remove(pos);
+        let Some(acct) = self.accounts.get_mut(&lot.account_key) else {
+            return Err(format!("missing account {}", lot.account_key));
+        };
+        acct.encumbered_cash = acct.encumbered_cash.sub(&lot.reserved_outlay);
+        acct.free_cash = acct.free_cash.add(&lot.reserved_outlay);
+        Ok(())
+    }
+
+    /// Settle all open lots for `instrument_id` at binary determination outcome `y_yes` (`0` or `1`
+    /// or scalar `[0, 1]`), releasing encumbered collateral and crediting exact after-fee cash.
+    pub fn settle_instrument(
+        &mut self,
+        instrument_id: &str,
+        y_yes: &Q,
+        actual_schedule: Option<&FeeSchedule>,
+    ) -> Result<Q, String> {
+        let mut net_cash_delta = Q::zero();
+        let mut remaining = Vec::with_capacity(self.open_lots.len());
+        for lot in self.open_lots.drain(..) {
+            if lot.instrument_id != instrument_id {
+                remaining.push(lot);
+                continue;
+            }
+            let Some(acct) = self.accounts.get_mut(&lot.account_key) else {
+                return Err(format!("missing account {}", lot.account_key));
+            };
+            let fee = match actual_schedule {
+                Some(sched) => fee_and_worst_prefix(sched, &lot.fill_price, &lot.qty).expected_fee,
+                None => lot.fee_paid.clone(),
+            };
+            let uo = unit_outlay(lot.side, &lot.fill_price);
+            let cost = lot.qty.mul(&uo);
+            let payout = match lot.side {
+                Side::Buy => lot.qty.mul(y_yes),
+                Side::Sell => lot.qty.mul(&Q::one().sub(y_yes)),
+            };
+            let net_pnl = payout.sub(&cost).sub(&fee);
+
+            // Release full encumbrance and credit `reserved_outlay + net_pnl` to free_cash.
+            acct.encumbered_cash = acct.encumbered_cash.sub(&lot.reserved_outlay);
+            acct.free_cash = acct.free_cash.add(&lot.reserved_outlay).add(&net_pnl);
+            acct.realized_pnl = acct.realized_pnl.add(&net_pnl);
+            acct.total_fees_paid = acct.total_fees_paid.add(&fee);
+            net_cash_delta = net_cash_delta.add(&net_pnl);
+            self.settled_count += 1;
+        }
+        self.open_lots = remaining;
+        Ok(net_cash_delta)
+    }
+
+    /// Reconcile an observed live venue balance against expected free cash within `max_drift`.
+    pub fn check_reconciled_balance(
+        &self,
+        account_key: &str,
+        observed_free_cash: &Q,
+        max_drift: &Q,
+    ) -> Result<Q, String> {
+        let Some(acct) = self.accounts.get(account_key) else {
+            return Err(format!("unknown account {account_key:?}"));
+        };
+        let drift = observed_free_cash.sub(&acct.free_cash).abs();
+        if matches!(drift.compare(max_drift), Cmp::Greater) {
+            return Err(format!(
+                "RECONCILIATION DRIFT on {account_key}: expected=${} observed=${} drift=${}",
+                format_decimal_q_lossy(&acct.free_cash, 6),
+                format_decimal_q_lossy(observed_free_cash, 6),
+                format_decimal_q_lossy(&drift, 6),
+            ));
+        }
+        Ok(drift)
+    }
+}

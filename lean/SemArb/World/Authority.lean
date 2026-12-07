@@ -34,6 +34,10 @@ inductive ActScope where
       (fromAccount : Name .agreement)
       (toAccount : Name .agreement)
       (asset : Name .asset)
+  | exercise
+      (account : Name .agreement)
+      (agreement : Name .agreement)
+      (provision : ProvisionId)
   | deskWork (kind : DeskWorkKind) (costAsset : Name .asset)
   deriving DecidableEq
 
@@ -80,11 +84,13 @@ def StopScope.coversAct (scope : StopScope) (act : ActScope) : Bool :=
     match act with
     | .orderOnRoute r _ _ => decide (r.account = a)
     | .transferOnRail _ fromAcc toAcc _ => decide (fromAcc = a || toAcc = a)
+    | .exercise acc _ _ => decide (acc = a)
     | .deskWork _ _ => false
   | .route r =>
     match act with
     | .orderOnRoute r' _ _ => decide (r' = r)
     | .transferOnRail _ _ _ _ => false
+    | .exercise _ _ _ => false
     | .deskWork _ _ => false
 
 /-- Owen's stop instruction recorded on the tape at `issuedAtCut`. -/
@@ -143,14 +149,15 @@ def LiveDispatchAuthorized
     auth.attemptsUsed m.mandateId < m.bounds.maxAttempts ∧
     actNotional ≤ m.bounds.maxNotionalPerAct ∧
     auth.cumulativeWorstLoss m.mandateId + actWorstLoss ≤ m.bounds.maxLoss ∧
-    Instant.possiblyBeforeOrAt m.bounds.validFromUtc dispatchUtc ∧
-    Instant.possiblyBeforeOrAt dispatchUtc m.bounds.validUntilUtc ∧
+    Instant.bucketStartsAtOrAfter m.bounds.validFromUtc dispatchUtc ∧
+    Instant.bucketEndsAtOrBefore dispatchUtc m.bounds.validUntilUtc ∧
     match basis with
     | .certified => True
     | .riskBudgeted budget =>
       m.bounds.admitsRiskBudgeted = true ∧ budget ≤ m.bounds.riskBudgetLimit
 
-/-- Authorization of a distressed-account risk reduction under an explicit recovery mandate. -/
+/-- Authorization of a distressed-account risk reduction under an explicit recovery mandate,
+requiring whole-bucket validity containment (`bucketEndsAtOrBefore`). -/
 def RecoveryDispatchAuthorized
     (auth : AuthorityState) (account : Name .agreement) (act : ActScope)
     (dispatchCut : Cut) (dispatchUtc : Instant .utc) (recoveryLoss : ℚ) : Prop :=
@@ -160,7 +167,7 @@ def RecoveryDispatchAuthorized
     rm.issuedAtCut.next ≤ dispatchCut.next ∧
     act ∈ rm.permittedReductions ∧
     recoveryLoss ≤ rm.maxRecoveryLoss ∧
-    Instant.possiblyBeforeOrAt dispatchUtc rm.validUntilUtc
+    Instant.bucketEndsAtOrBefore dispatchUtc rm.validUntilUtc
 
 /-- Behavioral contract of a stop instruction at `cut`:
 1. every cancelable open interest on the stopped scope has a cancellation requested;
@@ -221,6 +228,19 @@ theorem unapproved_riskBudgeted_blocks_dispatch
   rintro ⟨m, hm, _, _, _, _, _, _, _, _, _, ⟨hopt, _⟩⟩
   rw [hcertOnly m hm] at hopt
   cases hopt
+
+/-- **Closing witness (`sierra-world-c88f39b.md` §1):** A coarse dispatch instant whose precision
+bucket extends past every mandate's `validUntilUtc` fails `LiveDispatchAuthorized` even if the
+start of its bucket overlaps the mandate window. -/
+theorem coarse_straddling_dispatch_instant_unauthorized
+    (auth : AuthorityState) (act : ActScope) (cut : Cut) (utc : Instant .utc)
+    (hStraddle : ∀ m ∈ auth.mandates,
+      m.bounds.validUntilUtc.ticksNs + (m.bounds.validUntilUtc.precision.stepNs : Int) <
+        utc.ticksNs + (utc.precision.stepNs : Int))
+    (notional loss : ℚ) (basis : ClaimBasis) :
+    ¬ LiveDispatchAuthorized auth act cut utc notional loss basis := by
+  rintro ⟨m, hm, _, _, _, _, _, _, _, _, hEnd, _⟩
+  exact absurd (hStraddle m hm) (not_lt_of_ge hEnd)
 
 end World
 end SemArb

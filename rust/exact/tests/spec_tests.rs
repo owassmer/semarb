@@ -211,3 +211,290 @@ fn forecastex_cme_and_over_legs_evaluation() {
     };
     assert!(expr.eval(&env, &legs) == Q::from_u64(6));
 }
+
+#[test]
+fn authority_funding_and_certificate_enforce_all_live_gates() {
+    use exact::authority::{
+        check_live_dispatch_authorized, check_recovery_dispatch_authorized, ActScope,
+        AuthorityVerdict, ClaimBasis, DistressedRecoveryMandate, Mandate, MandateBounds,
+        MandateUsage, StopInstruction, StopScope, UtcBucket,
+    };
+    use exact::certificate::{
+        check_binary_kl_risk_budget, check_certified_floor, CheckerVerdict, REASON_EMPTY_WORLDS,
+    };
+    use exact::funding::{
+        check_prefix_funded, check_sequence_prefix_funded, FeeSchedule, FundingStep,
+        PrefixFundingVerdict, SequenceFundingVerdict, Side,
+    };
+
+    let q_centicent = Quantum::unit_fraction(PosMag::from_u64(10_000).unwrap());
+    let hard_cap = Q::from_u64(20);
+    let act_kalshi = ActScope::OrderOnRoute {
+        account_id: 2,
+        route_id: 20,
+        protocol_id: 200,
+        step_id: 2000,
+    };
+    let act_exercise = ActScope::Exercise {
+        account_id: 2,
+        agreement_id: 99,
+        provision_id: 7,
+    };
+
+    let base_mandate = Mandate {
+        mandate_id: 1,
+        issuer_id: 42,
+        issued_at_cut: 100,
+        covered_acts: vec![act_kalshi],
+        bounds: MandateBounds {
+            max_loss: Q::from_u64(20),
+            max_notional_per_act: Q::from_u64(10),
+            max_attempts: 5,
+            valid_from: UtcBucket {
+                ticks_ns: 1_000,
+                step_ns: 1,
+            },
+            valid_until: UtcBucket {
+                ticks_ns: 2_000,
+                step_ns: 1,
+            },
+            admits_risk_budgeted: true,
+            risk_budget_limit: Q::from_u64(20),
+        },
+    };
+    let good_utc = UtcBucket {
+        ticks_ns: 1_500,
+        step_ns: 1,
+    };
+
+    // 1. $20.01 mandate exceeds $20 hard cap -> RefusedInvalidBounds
+    let mut bad_cap = base_mandate.clone();
+    bad_cap.bounds.max_loss = rat(2001, 100);
+    assert!(
+        check_live_dispatch_authorized(
+            42,
+            &[bad_cap],
+            &[],
+            &[],
+            act_kalshi,
+            120,
+            good_utc,
+            &Q::from_u64(5),
+            &Q::from_u64(5),
+            &ClaimBasis::Certified,
+            &[1],
+            &[999],
+            &hard_cap,
+        ) == AuthorityVerdict::RefusedInvalidBounds
+    );
+
+    // 2. Coarse straddling dispatch instant (step_ns=600 -> 1500+600=2100 > 2001) -> RefusedOutsideTimeWindow
+    let straddling_utc = UtcBucket {
+        ticks_ns: 1_500,
+        step_ns: 600,
+    };
+    assert!(
+        check_live_dispatch_authorized(
+            42,
+            core::slice::from_ref(&base_mandate),
+            &[],
+            &[],
+            act_kalshi,
+            120,
+            straddling_utc,
+            &Q::from_u64(5),
+            &Q::from_u64(5),
+            &ClaimBasis::Certified,
+            &[1],
+            &[999],
+            &hard_cap,
+        ) == AuthorityVerdict::RefusedOutsideTimeWindow
+    );
+
+    // 3. PMUS Rule 5.3(n)(vii) barred lineage class -> RefusedBarredLineage
+    assert!(
+        check_live_dispatch_authorized(
+            42,
+            core::slice::from_ref(&base_mandate),
+            &[],
+            &[],
+            act_kalshi,
+            120,
+            good_utc,
+            &Q::from_u64(5),
+            &Q::from_u64(5),
+            &ClaimBasis::Certified,
+            &[1, 999],
+            &[999],
+            &hard_cap,
+        ) == AuthorityVerdict::RefusedBarredLineage
+    );
+
+    // 4. Exercise without mandate coverage -> RefusedNoMatchingMandate (no Option bypass!)
+    assert!(
+        check_live_dispatch_authorized(
+            42,
+            core::slice::from_ref(&base_mandate),
+            &[],
+            &[],
+            act_exercise,
+            120,
+            good_utc,
+            &Q::from_u64(5),
+            &Q::from_u64(5),
+            &ClaimBasis::Certified,
+            &[1],
+            &[999],
+            &hard_cap,
+        ) == AuthorityVerdict::RefusedNoMatchingMandate
+    );
+
+    // 5. Active stop blocks dispatch -> RefusedStopped
+    let stop = StopInstruction {
+        stop_id: 7,
+        issuer_id: 42,
+        issued_at_cut: 110,
+        scope: StopScope::Account { account_id: 2 },
+    };
+    assert!(
+        check_live_dispatch_authorized(
+            42,
+            core::slice::from_ref(&base_mandate),
+            &[stop],
+            &[],
+            act_kalshi,
+            120,
+            good_utc,
+            &Q::from_u64(5),
+            &Q::from_u64(5),
+            &ClaimBasis::Certified,
+            &[1],
+            &[999],
+            &hard_cap,
+        ) == AuthorityVerdict::RefusedStopped
+    );
+
+    // 6. Clean dispatch under $20 cap -> AuthorizedLive
+    let usage = MandateUsage {
+        mandate_id: 1,
+        attempts_used: 1,
+        cumulative_worst_loss: Q::from_u64(5),
+    };
+    assert!(
+        check_live_dispatch_authorized(
+            42,
+            core::slice::from_ref(&base_mandate),
+            &[],
+            &[usage],
+            act_kalshi,
+            120,
+            good_utc,
+            &Q::from_u64(5),
+            &Q::from_u64(5),
+            &ClaimBasis::RiskBudgeted {
+                downside_budget: Q::from_u64(5),
+            },
+            &[1],
+            &[999],
+            &hard_cap,
+        ) == AuthorityVerdict::AuthorizedLive { mandate_id: 1 }
+    );
+
+    // 7. Distressed recovery mandate authorizes exercise reduction explicitly
+    let rec = DistressedRecoveryMandate {
+        mandate_id: 9,
+        issuer_id: 42,
+        account_id: 2,
+        issued_at_cut: 105,
+        permitted_reductions: vec![act_exercise],
+        max_recovery_loss: Q::from_u64(2),
+        valid_until: UtcBucket {
+            ticks_ns: 2_000,
+            step_ns: 1,
+        },
+    };
+    assert!(
+        check_recovery_dispatch_authorized(42, &[rec], 2, act_exercise, 120, good_utc, &Q::one())
+            == AuthorityVerdict::AuthorizedRecovery { mandate_id: 9 }
+    );
+
+    // 8. Kalshi KXMVE two-pass prefix trap ($5.10 cash, 10 ct @ $0.50 -> pass0 fee $0.175 -> $5.175 > $5.10!)
+    let kxmve_step = FundingStep {
+        buy_only_venue: false,
+        side: Side::Buy,
+        limit_price: rat(50, 100),
+        qty: Q::from_u64(10),
+        schedule: FeeSchedule::TwoPassQuadraticRoundUp {
+            pass0_coeff: rat(7, 100),
+            pass1_coeff: rat(7, 200),
+            quantum: q_centicent.clone(),
+        },
+    };
+    assert!(matches!(
+        check_prefix_funded(&rat(510, 100), &kxmve_step),
+        PrefixFundingVerdict::RefusedPrefixCashDeficit { .. }
+    ));
+
+    // 9. ForecastEx buy-only SELL rejected
+    let fx_sell = FundingStep {
+        buy_only_venue: true,
+        side: Side::Sell,
+        limit_price: rat(50, 100),
+        qty: Q::from_u64(5),
+        schedule: FeeSchedule::Zero,
+    };
+    assert!(
+        check_prefix_funded(&Q::from_u64(59), &fx_sell)
+            == PrefixFundingVerdict::RefusedBuyOnlyVenue
+    );
+
+    // 10. Clean multi-leg sequence funded through every prefix
+    let leg_buy = FundingStep {
+        buy_only_venue: false,
+        side: Side::Buy,
+        limit_price: rat(45, 100),
+        qty: Q::from_u64(10),
+        schedule: FeeSchedule::Zero,
+    };
+    let seq = check_sequence_prefix_funded(&rat(226911, 10000), &[leg_buy.clone(), leg_buy]);
+    assert!(matches!(seq, SequenceFundingVerdict::FundedSequence { .. }));
+
+    // 11. Certificate: empty worlds rejected; non-exhaustive 0-payout basket refuted with counterexample idx!
+    assert!(
+        check_certified_floor(&[], &rat(95, 100), &Q::zero())
+            == CheckerVerdict::RejectedMissingEvidence {
+                reason_code: REASON_EMPTY_WORLDS,
+            }
+    );
+    assert!(
+        check_certified_floor(&[Q::one(), Q::one(), Q::zero()], &rat(95, 100), &Q::zero())
+            == CheckerVerdict::Refuted {
+                counterexample_idx: 2,
+                realized_or_worst_net: Q::zero().sub(&rat(95, 100)),
+                worst_case_downside: rat(95, 100),
+            }
+    );
+    assert!(
+        check_certified_floor(&[Q::one(), Q::one()], &rat(95, 100), &rat(1, 100))
+            == CheckerVerdict::CertifiedEstablished {
+                certified_floor: rat(5, 100),
+            }
+    );
+
+    // 12. KL-ball risk-budgeted check: p_emp=0.70, outer_d=0.10 -> p_lo=0.60 > limit=0.50, fee=0 -> edge=+$1.00 on 10 ct!
+    assert!(
+        check_binary_kl_risk_budget(
+            &rat(70, 100),
+            &rat(10, 100),
+            Side::Buy,
+            &rat(50, 100),
+            &Q::from_u64(10),
+            &Q::zero(),
+            &rat(1, 10),
+            &Q::from_u64(6),
+        ) == CheckerVerdict::RiskBudgetedEstablished {
+            min_expected_net: Q::one(),
+            worst_case_downside: Q::from_u64(5),
+        }
+    );
+}

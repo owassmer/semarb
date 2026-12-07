@@ -218,10 +218,12 @@ structure CalibrationRecord where
   scopeDescription : String
   lineageClasses : List String
 
-/-- Causal authentication of a `CalibrationRecord` at `view`:
+/-- Causal authentication of a `CalibrationRecord` at `view` (hardened per `sierra-world-c88f39b.md` §3):
 1. Both `fittedBeforeCut` and `scoredThroughCut` are authenticated prefix cuts of `view` with
    `fittedBeforeCut.next ≤ scoredThroughCut.next ≤ view.cut.next`;
-2. Every scored forecast in `cohortCuts` carries authenticated cuts satisfying per-forecast
+2. `eligibleCount` and `revealedCount` match the actual length and revealed count of `cohortCuts`
+   (preventing declared counts from detaching from the authenticated cohort);
+3. Every scored forecast in `cohortCuts` carries authenticated cuts satisfying per-forecast
    causality (`selectedCut ≤ issuedCut`, `fittedBeforeCut ≤ issuedCut ≤ scoredThroughCut`, and
    for every revealed forecast `issuedCut < revealedCut ≤ scoredThroughCut`). -/
 def CalibrationRecord.causalAt (cal : CalibrationRecord) (view : View) : Prop :=
@@ -229,6 +231,8 @@ def CalibrationRecord.causalAt (cal : CalibrationRecord) (view : View) : Prop :=
   view.authenticatedCut cal.scoredThroughCut ∧
   cal.fittedBeforeCut.next ≤ cal.scoredThroughCut.next ∧
   cal.scoredThroughCut.next ≤ view.cut.next ∧
+  cal.cohortCuts.length = cal.eligibleCount ∧
+  (cal.cohortCuts.filter (fun fc => fc.revealedCut.isSome)).length = cal.revealedCount ∧
   ∀ fc ∈ cal.cohortCuts,
     view.authenticatedCut fc.selectedCut ∧
     view.authenticatedCut fc.issuedCut ∧
@@ -265,9 +269,14 @@ structure CredalLaw where
   klFromEmpirical : ProbabilityLaw History → ℚ
   klFromEmpirical_nonneg : ∀ μ, 0 ≤ klFromEmpirical μ
 
-/-- Every law in `K` is supported on the admissible histories `admittedBy view cs`. -/
+/-- Every law in `K` is supported on the time-scoped admissible histories `admittedByAt view asOf cs`. -/
+def CredalLaw.supportedOnViewAt (K : CredalLaw) (view : View) (asOf : Option (Instant .utc))
+    (cs : List Constraint) : Prop :=
+  ∀ μ ∈ K.laws, μ.supportedOn (admittedByAt view asOf cs)
+
+/-- Convenience wrapper for time-unconstrained support (`asOf = none`). -/
 def CredalLaw.supportedOnView (K : CredalLaw) (view : View) (cs : List Constraint) : Prop :=
-  ∀ μ ∈ K.laws, μ.supportedOn (admittedBy view cs)
+  K.supportedOnViewAt view none cs
 
 /-- Every probability law supported on `S` within `K.calibration.klBallRadius` of the empirical
 scoring reference is retained inside `K.laws` (never falsely narrowed below the empirical
@@ -280,25 +289,37 @@ def CredalLaw.containsKlBallOn (K : CredalLaw) (S : Set History) : Prop :=
 
 /-! ## 4. Certified surplus, risk-budgeted edge, and crossing rules -/
 
-/-- **Certified cash floor (`CertifiedFloor`).** Every hypothesis is a constraint in `cs` over
-`view`: `Γ(view, cs)` is inhabited and every admissible history achieves payoff at least `floor`. -/
-def CertifiedFloor (view : View) (cs : List Constraint) (payoff : History → ℚ) (floor : ℚ) : Prop :=
-  (∃ h, h ∈ admittedBy view cs) ∧ ∀ h, h ∈ admittedBy view cs → floor ≤ payoff h
+/-- **Time-scoped certified cash floor (`CertifiedFloorAt`, closing `sierra-world-c88f39b.md` §3).**
+Retains all constraints active at `asOf` (never discarding in-force dated terms). -/
+def CertifiedFloorAt (view : View) (asOf : Option (Instant .utc)) (cs : List Constraint)
+    (payoff : History → ℚ) (floor : ℚ) : Prop :=
+  (∃ h, h ∈ admittedByAt view asOf cs) ∧ ∀ h, h ∈ admittedByAt view asOf cs → floor ≤ payoff h
 
-/-- **Risk-budgeted edge (`RiskBudgeted`).** Rests on a causally calibrated credal law family `K`
-supported on inhabited `Γ(view, cs)` that is in scope for `payoff` and retains its full empirical
-KL uncertainty ball: every law `μ ∈ K` achieves expected payoff at least `minExpected` and keeps
-expected downside loss within `lossBudget`. -/
+/-- **Certified cash floor (`CertifiedFloor`)** at `asOf = none`. -/
+def CertifiedFloor (view : View) (cs : List Constraint) (payoff : History → ℚ) (floor : ℚ) : Prop :=
+  CertifiedFloorAt view none cs payoff floor
+
+/-- **Time-scoped risk-budgeted edge (`RiskBudgetedAt`, closing `sierra-world-c88f39b.md` §3).**
+Rests on a causally calibrated credal law family `K` supported on inhabited
+`admittedByAt view asOf cs`, in scope for BOTH `payoff` and `downsideLoss`, and retaining its full
+empirical KL uncertainty ball. -/
+def RiskBudgetedAt (view : View) (asOf : Option (Instant .utc)) (cs : List Constraint) (K : CredalLaw)
+    (payoff : History → ℚ) (minExpected : ℚ)
+    (downsideLoss : History → ℚ) (lossBudget : ℚ) : Prop :=
+  (∃ h, h ∈ admittedByAt view asOf cs) ∧
+  K.calibration.causalAt view ∧
+  K.scopePred payoff ∧
+  K.scopePred downsideLoss ∧
+  (∃ μ, μ ∈ K.laws) ∧
+  K.supportedOnViewAt view asOf cs ∧
+  K.containsKlBallOn (admittedByAt view asOf cs) ∧
+  ∀ μ ∈ K.laws, minExpected ≤ μ.expect payoff ∧ μ.expect downsideLoss ≤ lossBudget
+
+/-- **Risk-budgeted edge (`RiskBudgeted`)** at `asOf = none`. -/
 def RiskBudgeted (view : View) (cs : List Constraint) (K : CredalLaw)
     (payoff : History → ℚ) (minExpected : ℚ)
     (downsideLoss : History → ℚ) (lossBudget : ℚ) : Prop :=
-  (∃ h, h ∈ admittedBy view cs) ∧
-  K.calibration.causalAt view ∧
-  K.scopePred payoff ∧
-  (∃ μ, μ ∈ K.laws) ∧
-  K.supportedOnView view cs ∧
-  K.containsKlBallOn (admittedBy view cs) ∧
-  ∀ μ ∈ K.laws, minExpected ≤ μ.expect payoff ∧ μ.expect downsideLoss ≤ lossBudget
+  RiskBudgetedAt view none cs K payoff minExpected downsideLoss lossBudget
 
 /-- **Crossing rule 1:** A `CredalLaw` weights histories inside `Γ` and never changes `admittedBy`. -/
 theorem law_never_shrinks_admitted (view : View) (cs : List Constraint) (_K : CredalLaw) :
@@ -320,7 +341,7 @@ theorem confident_law_does_not_certify_floor
         expect_mono := fun _ _ hle => hle hWin
         expect_add := fun _ _ => rfl }
     let cal : CalibrationRecord :=
-      ⟨Cut.empty, Cut.empty, [], 1, 1, le_refl 1, 0, 1, by norm_num, 0, by norm_num, "witness", []⟩
+      ⟨Cut.empty, Cut.empty, [], 0, 0, le_refl 0, 0, 1, by norm_num, 0, by norm_num, "witness", []⟩
     let K : CredalLaw :=
       { laws := {μ | μ = δWin}
         calibration := cal
@@ -333,8 +354,8 @@ theorem confident_law_does_not_certify_floor
   intro δWin cal K
   constructor
   · refine ⟨⟨hWin, hWin_mem⟩,
-      ⟨hAuthEmpty, hAuthEmpty, le_refl 0, Nat.zero_le _, fun _ hmem => by cases hmem⟩,
-      trivial,
+      ⟨hAuthEmpty, hAuthEmpty, le_refl 0, Nat.zero_le _, rfl, rfl, fun _ hmem => by cases hmem⟩,
+      trivial, trivial,
       ⟨δWin, rfl⟩,
       ?_, ?_, ?_⟩
     · intro μ hμ
@@ -384,7 +405,7 @@ theorem post_reveal_forecast_fails_riskBudgeted
     (hBad : rc.next ≤ fc.issuedCut.next) :
     ¬ RiskBudgeted view cs K payoff minExpected downsideLoss lossBudget := by
   intro hrb
-  have hfc := hrb.2.1.2.2.2.2 fc hMem
+  have hfc := hrb.2.1.2.2.2.2.2.2 fc hMem
   have hrc := hfc.2.2.2.2.2
   rw [hRev] at hrc
   have hlt : fc.issuedCut.next < rc.next := hrc.2.1
@@ -414,7 +435,7 @@ theorem narrowed_kl_ball_fails_riskBudgeted
     (hDropped : μBad ∉ K.laws) :
     ¬ RiskBudgeted view cs K payoff minExpected downsideLoss lossBudget := by
   intro hrb
-  exact hDropped (hrb.2.2.2.2.2.1 μBad hSupp hInBall)
+  exact hDropped (hrb.2.2.2.2.2.2.1 μBad hSupp hInBall)
 
 /-- Any `CertifiedFloor` immediately satisfies `RiskBudgeted` under every inhabited, causally
 calibrated, in-scope, KL-complete supported law family `K` whenever the certified floor exceeds
@@ -424,14 +445,15 @@ theorem certified_implies_riskBudgeted
     (payoff downsideLoss : History → ℚ) (floor minExpected lossBudget : ℚ)
     (hcert : CertifiedFloor view cs payoff floor)
     (hCal : K.calibration.causalAt view)
-    (hScope : K.scopePred payoff)
+    (hScopePay : K.scopePred payoff)
+    (hScopeDown : K.scopePred downsideLoss)
     (hK_ne : ∃ μ, μ ∈ K.laws)
     (hK_supp : K.supportedOnView view cs)
     (hK_ball : K.containsKlBallOn (admittedBy view cs))
     (hmin : minExpected ≤ floor)
     (hloss : ∀ h ∈ admittedBy view cs, downsideLoss h ≤ lossBudget) :
     RiskBudgeted view cs K payoff minExpected downsideLoss lossBudget := by
-  refine ⟨hcert.1, hCal, hScope, hK_ne, hK_supp, hK_ball, ?_⟩
+  refine ⟨hcert.1, hCal, hScopePay, hScopeDown, hK_ne, hK_supp, hK_ball, ?_⟩
   intro μ hμ
   have hsupp := hK_supp μ hμ
   constructor

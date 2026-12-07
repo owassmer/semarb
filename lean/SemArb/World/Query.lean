@@ -73,14 +73,15 @@ inductive Intent where
       (idempotencyKey : ScopedName)
   deriving DecidableEq
 
-/-- The authorization scope covered by an `Intent`. -/
-def Intent.actScope (intent : Intent) : Option ActScope :=
+/-- The authorization scope covered by an `Intent` (total across every live action, including
+`.exercise`, so no live intent can bypass `LiveDispatchAuthorized` / `RecoveryDispatchAuthorized`). -/
+def Intent.actScope (intent : Intent) : ActScope :=
   match intent with
-  | .order r p s _ _ _ _ _ => some (.orderOnRoute r p s)
-  | .cancel r p s _ _ => some (.orderOnRoute r p s)
-  | .transfer rail fromAcc toAcc asset _ _ => some (.transferOnRail rail fromAcc toAcc asset)
-  | .exercise _ _ _ _ => none
-  | .deskWork kind asset _ _ => some (.deskWork kind asset)
+  | .order r p s _ _ _ _ _ => .orderOnRoute r p s
+  | .cancel r p s _ _ => .orderOnRoute r p s
+  | .transfer rail fromAcc toAcc asset _ _ => .transferOnRail rail fromAcc toAcc asset
+  | .exercise acc ag prov _ => .exercise acc ag prov
+  | .deskWork kind asset _ _ => .deskWork kind asset
 
 /-- A policy maps the desk's current `View` to at most one instant-free `Intent`. -/
 abbrev Policy := View → Option Intent
@@ -298,31 +299,42 @@ theorem cancel_raising_exposure_fails_funded (attr : WriterAttribution) :
 
 /-! ## 4. `maySend`: unified dispatch gate with information-use factoring -/
 
+/-- **Distressed recovery funding (`RecoveryFunded`, closing `sierra-world-c88f39b.md` §1):**
+A distressed recovery policy on an initially impaired account `account` is governed by its own
+recovery invariant `recoveryInv` (covering impairment reduction and bounded transition effects
+across every reachable successor state) without requiring ordinary maintenance at `start`. -/
+def RecoveryFunded {S : Type} (sys : EconomicSystem S) (policy : Policy) (start : S)
+    (recoveryInv : S → Prop) : Prop :=
+  ∀ s, Reaches sys policy start s → recoveryInv s
+
 /-- A refrain obligation attached to a route/intent, evaluated against compatible histories `Γ`.
-For `.purposiveIndependentOf coveredClasses _`, compliance requires true `Witnesses.Independent`
-factoring through the permitted projection `permittedOf coveredClasses : History → Permitted`
-(NOT merely a class summary on the observed trace — see
-`Witnesses.classesAndObservedResultCannotDecideIndependence`). -/
+- `.unconditional`: always bars the act (`False`);
+- `.whileState cond`: evaluates the positive state predicate `whileStateClear cond` (holds iff the
+  named prohibitive state is established absent/released);
+- `.purposiveIndependentOf coveredClasses _`: requires true `Witnesses.Independent` factoring
+  through `permittedOf coveredClasses`. -/
 def RefrainSatisfied {Permitted : Type}
     (compatible : History → Prop)
     (permittedOf : List String → History → Permitted)
+    (whileStateClear : Name .state → Prop)
     (choose : History → Option Intent)
     (cond : RefrainCondition) : Prop :=
   match cond with
   | .unconditional => False
-  | .whileState _ => False
+  | .whileState stateName => whileStateClear stateName
   | .purposiveIndependentOf coveredClasses _ =>
     Witnesses.Independent compatible (permittedOf coveredClasses) choose
 
-/-- **Unified dispatch gate (`maySend`, Plan §1.3 & §1.6).** Every intent — order, cancel,
-transfer, exercise, or paid desk work — must pass ALL five conditions before wire dispatch:
-1. Active route permission (`hasPermission`);
-2. Pool/venue admission (`poolAdmits`);
-3. Prefix-closed `Funded` across every reachable economic prefix;
-4. Every governing `RefrainCondition` satisfied (with genuine projection independence for purposive
-   rules such as PMUS Rule 5.3(n)(vii));
-5. Explicit `LiveDispatchAuthorized` (or `RecoveryDispatchAuthorized`) under Owen's recorded
-   mandate on the tape. -/
+/-- **Unified dispatch gate (`maySend`, Plan §1.3 & §1.6, hardened per `sierra-world-c88f39b.md` §1).**
+Binds ONE actual `intent` chosen by `policy (sys.viewOf start)` to its authorization, funding,
+route admission, and refrain obligations:
+1. `policySelected`: `policy` actually selects `intent` at `sys.viewOf start` (preventing borrowing
+   an idle/unrelated policy's funding proof);
+2. Active route permission (`hasPermission`) and pool/venue admission (`poolAdmits`);
+3. Every governing `RefrainCondition` satisfied (including genuine projection independence for
+   purposive rules such as PMUS Rule 5.3(n)(vii));
+4. Either ordinary prefix-closed `Funded` + `LiveDispatchAuthorized` OR distressed `RecoveryFunded`
+   + `RecoveryDispatchAuthorized`, across EVERY `Intent` including `.exercise`. -/
 structure MaySendObligations {S Permitted : Type}
     (sys : EconomicSystem S)
     (policy : Policy)
@@ -336,18 +348,22 @@ structure MaySendObligations {S Permitted : Type}
     (hasPermission poolAdmits : Prop)
     (compatible : History → Prop)
     (permittedOf : List String → History → Permitted)
+    (whileStateClear : Name .state → Prop)
     (chooseHistory : History → Option Intent)
-    (refrainRules : List RefrainCondition) : Prop where
+    (refrainRules : List RefrainCondition)
+    (recoveryInv : S → Prop) : Prop where
+  policySelected : policy (sys.viewOf start) = some intent
   routePermitted : hasPermission
   admitted : poolAdmits
-  funded : Funded sys policy start
-  refrainsHold : ∀ r ∈ refrainRules, RefrainSatisfied compatible permittedOf chooseHistory r
-  authorized :
-    match intent.actScope with
-    | some scope =>
-      LiveDispatchAuthorized auth scope dispatchCut dispatchUtc actNotional actWorstLoss basis ∨
-      ∃ acc, RecoveryDispatchAuthorized auth acc scope dispatchCut dispatchUtc actWorstLoss
-    | none => True
+  refrainsHold :
+    ∀ r ∈ refrainRules, RefrainSatisfied compatible permittedOf whileStateClear chooseHistory r
+  fundedAndAuthorized :
+    (Funded sys policy start ∧
+      LiveDispatchAuthorized auth intent.actScope dispatchCut dispatchUtc
+        actNotional actWorstLoss basis) ∨
+    (∃ acc,
+      RecoveryFunded sys policy start recoveryInv ∧
+      RecoveryDispatchAuthorized auth acc intent.actScope dispatchCut dispatchUtc actWorstLoss)
 
 /-- **Wrong-system witness (Information use):** A policy whose choice varies across two compatible
 histories that share the exact same permitted projection (differing only in a forbidden live-RFQ
@@ -357,25 +373,54 @@ theorem unfactored_rfq_signal_fails_maySend
     {Permitted : Type}
     (compatible : History → Prop)
     (permittedOf : List String → History → Permitted)
+    (whileStateClear : Name .state → Prop)
     (choose : History → Option Intent)
     (h₁ h₂ : History)
     (hc₁ : compatible h₁) (hc₂ : compatible h₂)
     (hSamePerm : permittedOf ["pmus.rfq.live"] h₁ = permittedOf ["pmus.rfq.live"] h₂)
     (hDiffChoice : choose h₁ ≠ choose h₂) :
-    ¬ RefrainSatisfied compatible permittedOf choose
+    ¬ RefrainSatisfied compatible permittedOf whileStateClear choose
         (.purposiveIndependentOf ["pmus.rfq.live"] "closed_or_printed_or_expired") := by
   intro hind
   exact hDiffChoice (hind h₁ h₂ hc₁ hc₂ hSamePerm)
 
+/-- **Closing witness (`sierra-world-c88f39b.md` §1):** An `.exercise` intent with empty authority
+(`mandates = []` and `recoveryMandates = []`) CANNOT pass `MaySendObligations`. -/
+theorem exercise_without_mandate_fails_maySend
+    {S Permitted : Type}
+    (sys : EconomicSystem S) (policy : Policy) (start : S)
+    (auth : AuthorityState)
+    (hNoM : auth.mandates = []) (hNoR : auth.recoveryMandates = [])
+    (acc ag : Name .agreement) (prov : ProvisionId) (idem : ScopedName)
+    (dispatchCut : Cut) (dispatchUtc : Instant .utc)
+    (notional loss : ℚ) (basis : ClaimBasis)
+    (hasPermission poolAdmits : Prop)
+    (compatible : History → Prop)
+    (permittedOf : List String → History → Permitted)
+    (whileStateClear : Name .state → Prop)
+    (chooseHistory : History → Option Intent)
+    (refrainRules : List RefrainCondition)
+    (recoveryInv : S → Prop) :
+    ¬ MaySendObligations sys policy start auth (.exercise acc ag prov idem)
+        dispatchCut dispatchUtc notional loss basis hasPermission poolAdmits
+        compatible permittedOf whileStateClear chooseHistory refrainRules recoveryInv := by
+  intro h
+  rcases h.fundedAndAuthorized with ⟨_, hLive⟩ | ⟨_, _, hRec⟩
+  · exact dispatch_without_mandate_unauthorized auth hNoM _ dispatchCut dispatchUtc notional loss basis hLive
+  · rcases hRec with ⟨rm, hrm, _⟩
+    rw [hNoR] at hrm
+    cases hrm
+
 /-! ## 5. `Certificate` and enclosure lifting -/
 
-/-- A machine-checkable certificate (Plan §1.3): binds the exact intent, cut, constraints,
-scope projection `project : History → ScopeVal`, verified enclosure `enclosure`, projected claim
-`projectedClaim`, and whole-trajectory claim `wholeClaim`. The checker consumes the exact same
-`Certificate` object regardless of who proposed it (exact search, System One, or `Z*`). -/
+/-- A machine-checkable certificate (Plan §1.3, time-indexed per `sierra-world-c88f39b.md` §3):
+binds the exact intent, cut, target valid-time `asOf`, constraints, scope projection
+`project : History → ScopeVal`, verified enclosure `enclosure`, projected claim `projectedClaim`,
+and whole-trajectory claim `wholeClaim`. -/
 structure Certificate (ScopeVal : Type) where
   intent : Intent
   view : View
+  asOf : Option (Instant .utc)
   constraints : List Constraint
   evidenceCut : Cut
   evidenceCut_auth : view.authenticatedCut evidenceCut
@@ -383,21 +428,22 @@ structure Certificate (ScopeVal : Type) where
   enclosure : ScopeVal → Prop
   projectedClaim : ScopeVal → Prop
   wholeClaim : History → Prop
-  inhabited : ∃ h, h ∈ admittedBy view constraints
-  covers : ∀ h, h ∈ admittedBy view constraints → enclosure (project h)
+  inhabited : ∃ h, h ∈ admittedByAt view asOf constraints
+  covers : ∀ h, h ∈ admittedByAt view asOf constraints → enclosure (project h)
   checked : ∀ y, enclosure y → projectedClaim y
-  liftsToWhole : ∀ h, h ∈ admittedBy view constraints → projectedClaim (project h) → wholeClaim h
+  liftsToWhole :
+    ∀ h, h ∈ admittedByAt view asOf constraints → projectedClaim (project h) → wholeClaim h
 
 /-- **Soundness of enclosure-lifted certificates (`certificate_sound`).** Any valid `Certificate`
-establishes `wholeClaim` across an inhabited `Γ(view, constraints)`. -/
+establishes `wholeClaim` across an inhabited time-scoped `Γ(view, asOf, constraints)`. -/
 theorem certificate_sound {ScopeVal : Type} (cert : Certificate ScopeVal) :
-    (∃ h, h ∈ admittedBy cert.view cert.constraints) ∧
-    ∀ h, h ∈ admittedBy cert.view cert.constraints → cert.wholeClaim h := by
+    (∃ h, h ∈ admittedByAt cert.view cert.asOf cert.constraints) ∧
+    ∀ h, h ∈ admittedByAt cert.view cert.asOf cert.constraints → cert.wholeClaim h := by
   refine ⟨cert.inhabited, ?_⟩
   intro h hh
   have hproj : cert.projectedClaim (cert.project h) :=
     Witnesses.checkedClaimLifts
-      (fun x => x ∈ admittedBy cert.view cert.constraints)
+      (fun x => x ∈ admittedByAt cert.view cert.asOf cert.constraints)
       cert.project cert.enclosure cert.projectedClaim
       cert.covers cert.checked h hh
   exact cert.liftsToWhole h hh hproj

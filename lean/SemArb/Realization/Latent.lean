@@ -117,10 +117,18 @@ structure AuthenticatedPermittedView where
   permittedRecords : List Record
   recordsBeforeCut : ∀ r ∈ permittedRecords, r.seq < cut.next
 
-/-- Two authenticated permitted views expose the exact same permitted stream under the same
-`InformationTerm` (even if underlying raw tape cuts differ because barred records arrived). -/
+/-- Custody-free content projection of a tape record (stripping physical tape ordinal `seq` so
+barred-record padding that shifts physical `seq` stays gauge-equivalent in `PermittedViewEquiv`,
+closing `sierra-world-c88f39b.md` §4). -/
+def Record.contentProjection (r : Record) : Stamp × What :=
+  (r.atStamp, r.what)
+
+/-- Two authenticated permitted views expose the exact same custody-free permitted stream under
+the same `InformationTerm`, invariant to barred-record padding and raw tape ordinal shifts. -/
 def PermittedViewEquiv (pv₁ pv₂ : AuthenticatedPermittedView) : Prop :=
-  pv₁.term = pv₂.term ∧ pv₁.permittedRecords = pv₂.permittedRecords
+  pv₁.term = pv₂.term ∧
+  pv₁.permittedRecords.map Record.contentProjection =
+    pv₂.permittedRecords.map Record.contentProjection
 
 /-- One permitted record stamped with the `InformationTerm` that admitted it and its causal
 availability ordinal (`record.seq < availableAt`). -/
@@ -130,14 +138,17 @@ structure PermittedRecord where
   availableAt : Seq
   causal : record.seq < availableAt
 
-/-- One authenticated step advancing an `AuthenticatedPermittedView` with a `PermittedRecord`. -/
+/-- One authenticated step advancing an `AuthenticatedPermittedView` with a `PermittedRecord`,
+requiring full availability at `nextCut` (`record.availableAt ≤ nextCut.next`, closing
+`sierra-world-c88f39b.md` §4 so a record received at `0` with `availableAt = 2` cannot enter at
+cut `1`). -/
 structure PermittedStep where
   record : PermittedRecord
   nextCut : Cut
   nextPrefixCut : Nat → Option Cut
   nextAuthEmpty : nextPrefixCut 0 = some Cut.empty
   nextAuthCut : nextPrefixCut nextCut.next = some nextCut
-  seqLtNext : record.record.seq < nextCut.next
+  availLeNext : record.availableAt ≤ nextCut.next
 
 /-- Advance an `AuthenticatedPermittedView` by one authenticated `PermittedStep`: advances `cut`
 and appends `st.record.record` iff `st.nextCut` is monotonic and `st.record.term = pv.term`. -/
@@ -169,7 +180,7 @@ def advancePermittedView (pv : AuthenticatedPermittedView) (st : PermittedStep) 
       · exact Nat.lt_of_lt_of_le (pv.recordsBeforeCut r hmem) hle
       · simp only [List.mem_singleton] at hmem
         subst hmem
-        exact st.seqLtNext
+        exact Nat.lt_of_lt_of_le st.record.causal st.availLeNext
     · split
       · rename_i hle
         exact Nat.lt_of_lt_of_le (pv.recordsBeforeCut r hr) hle
@@ -225,7 +236,7 @@ structure RecurrentReasoner (Z Theta H Query Proposal Feedback : Type) where
   shouldContinue : Theta → Z → Query → H → Bool
   extractProposal : Theta → Z → Query → H → ProposalKind × Proposal
   halt_sound : ∀ θ z q h,
-    shouldContinue θ z q h = true → decayCost θ z q h < marginalVoI θ z q h
+    shouldContinue θ z q h = true ↔ decayCost θ z q h < marginalVoI θ z q h
 
 /-- Run `RecurrentReasoner` across a finite sequence of test-time CEGIS feedback items at fixed
 latent state `z`, halting immediately whenever `shouldContinue` turns `false`. -/
@@ -236,7 +247,8 @@ def RecurrentReasoner.runTrace {Z Theta H Query Proposal Feedback : Type}
     (fun h fb => if R.shouldContinue θ z q h then R.step θ z q h fb else h)
     (R.init θ z q)
 
-/-- **Optimal halting stops immediately when marginal VoI does not beat decay.** -/
+/-- **Optimal halting stops immediately when marginal VoI does not beat decay, and continues
+whenever marginal VoI strictly beats decay (eliminating always-stop degenerate policies).** -/
 theorem RecurrentReasoner.halts_when_voi_le_decay
     {Z Theta H Query Proposal Feedback : Type}
     (R : RecurrentReasoner Z Theta H Query Proposal Feedback)
@@ -246,8 +258,16 @@ theorem RecurrentReasoner.halts_when_voi_le_decay
   cases hc : R.shouldContinue θ z q h with
   | false => rfl
   | true =>
-    have hlt := R.halt_sound θ z q h hc
+    have hlt := (R.halt_sound θ z q h).mp hc
     exact False.elim ((not_lt_of_ge hle) hlt)
+
+theorem RecurrentReasoner.continues_when_voi_gt_decay
+    {Z Theta H Query Proposal Feedback : Type}
+    (R : RecurrentReasoner Z Theta H Query Proposal Feedback)
+    (θ : Theta) (z : Z) (q : Query) (h : H)
+    (hgt : R.decayCost θ z q h < R.marginalVoI θ z q h) :
+    R.shouldContinue θ z q h = true :=
+  (R.halt_sound θ z q h).mpr hgt
 
 /-! ## 4. The full latent centre (`LatentSystem`) -/
 

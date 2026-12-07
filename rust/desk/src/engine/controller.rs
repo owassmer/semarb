@@ -1,0 +1,666 @@
+//! Unified single pinned `desk` controller tying together EVERY layer of SemArb:
+//! - Layer 0/2/3 (`exact::{num,amount,fees,authority,funding,certificate}` + `rows_loader`),
+//! - Custody & causal folding (`tape::receipt`, `dataset::fold`, `EstablishesEvaluator`),
+//! - The Centre (`latent::bundle::WeightBundle`, `latent::engine::LatentEngine`, `reading`),
+//! - Live venue reconciliation & output-committed dispatch (`ledger`, `live_order`).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::time::{Duration, Instant as MonoInstant};
+
+use dataset::clock::{ClockDomain, Instant, TimePrecision};
+use dataset::evaluator::{
+    AssertionContent, PermittedAssertion, PermittedCoverageSummary, ProvenanceStratum,
+};
+use dataset::objects::{AnswerValue, OccurrenceId, SubjectId};
+use exact::certificate::{check_binary_kl_risk_budget, check_certified_floor, CheckerVerdict};
+use exact::funding::{fee_and_worst_prefix, FeeSchedule, Side};
+use exact::num::{Cmp, Q};
+use latent::bundle::WeightBundle;
+use latent::engine::LatentEngine;
+use latent::query::{AnswerEnclosure, LatentAnswer, LatentQuery};
+use latent::state::LatentState;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tape::receipt::{Clock, Receipt};
+use tape::record::{Digest, Stamp};
+
+use crate::engine::ledger::{
+    format_decimal_q_lossy, mag_from_u128, parse_decimal_q, q_to_f64_telemetry, AccountState,
+    DeskLedger,
+};
+use crate::engine::live_order::{
+    dispatch_order_may_send, now_unix_ns, AuthorityGate, LiveSigners, OrderProposal, TimeInForce,
+};
+use crate::engine::rows_loader::{parse_exact_rat_dec, CanonicalRows};
+
+/// Observed live top-of-book quote on one venue for a binary contract.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VenueTouch {
+    pub venue: String,
+    pub account_key: String,
+    pub protocol: String,
+    pub instrument_id: String,
+    pub exchange_index: Option<u64>,
+    pub best_bid_yes: String,
+    pub best_bid_qty: String,
+    pub best_ask_yes: String,
+    pub best_ask_qty: String,
+    pub maker_fee_rule: String,
+    pub taker_fee_rule: String,
+    pub fee_multiplier: String,
+}
+
+/// Verified identical-payoff cross-venue contract pair (ONLY admitted when verbatim governing
+/// rules match 100%, e.g., Kalshi `KX{BTC,ETH,SOL}15M` == PMUS `cpc-{btc,eth,sol}-updown-15m`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VerbatimIdenticalPair {
+    pub pair_id: String,
+    pub rule_equivalence_digest: String,
+    pub venue_a: VenueTouch,
+    pub venue_b: VenueTouch,
+    pub coinbase_lead_product: String,
+    pub coinbase_quiet_500ms: bool,
+}
+
+/// Certified cross-venue quote/hedge opportunity verified by `exact::certificate::check_certified_floor`.
+#[derive(Clone)]
+pub struct CertifiedCrossVenuePlan {
+    pub pair_id: String,
+    pub maker_leg: OrderProposal,
+    pub hedge_leg: OrderProposal,
+    pub certified_floor_usd: Q,
+}
+
+/// Load a verified `WeightBundle` (`manifest.json` + `weights.bin`) from `bundle_dir` and check
+/// its cryptographic `bundle_digest` + `weights_sha256` before constructing a `LatentEngine`.
+pub fn load_verified_weight_bundle(bundle_dir: &Path) -> Result<WeightBundle, String> {
+    let manifest_path = bundle_dir.join("manifest.json");
+    let weights_path = bundle_dir.join("weights.bin");
+    let manifest_bytes = fs::read(&manifest_path)
+        .map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
+    let weights_bytes = fs::read(&weights_path)
+        .map_err(|e| format!("read {}: {e}", weights_path.display()))?;
+    WeightBundle::load_and_verify(&manifest_bytes, &weights_bytes)
+        .map_err(|e| format!("verify WeightBundle {}: {e}", bundle_dir.display()))
+}
+
+/// Extract conservative exact-rational Pinsker outer radius `d` from a `WeightBundle`'s scoped
+/// calibration record (returns `Err` if no verified KL certificate exists!).
+///
+/// Computes exact conservative rational upper bound `d` satisfying `2 * d^2 >= rho` via exact
+/// `exact::num::Mag` arithmetic and binary search over `10_000`ths (ZERO floats, ZERO saturation).
+pub fn verified_bundle_pinsker_d(bundle: &WeightBundle) -> Result<Q, String> {
+    for cal in &bundle.manifest.calibration {
+        if let Some(cert) = &cal.kl_certificate {
+            let num_u = u128::try_from(cert.kl_radius_upper_rho.num().max(0))
+                .map_err(|_| "negative rho num")?;
+            let den_u = cert.kl_radius_upper_rho.den().max(1);
+            let num_m = mag_from_u128(num_u);
+            let den_m = mag_from_u128(den_u);
+            // Smallest k in 0..=10_000 with 2 * k^2 * den >= num * 100_000_000.
+            let rhs = num_m.mul(&exact::num::Mag::from_u64(100_000_000));
+            let two = exact::num::Mag::from_u64(2);
+            let mut lo: u64 = 0;
+            let mut hi: u64 = 10_000;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let mid_m = exact::num::Mag::from_u64(mid);
+                let lhs = two.mul(&mid_m.mul(&mid_m)).mul(&den_m);
+                match lhs.compare(&rhs) {
+                    Cmp::Greater | Cmp::Equal => hi = mid,
+                    Cmp::Less => lo = mid + 1,
+                }
+            }
+            let d_str = format!("{}.{:04}", lo / 10_000, lo % 10_000);
+            return parse_decimal_q(&d_str);
+        }
+    }
+    Err("WeightBundle carries no verified LikelihoodKlBallCertificate".to_owned())
+}
+
+/// Evaluate a verbatim-identical cross-venue pair (`C(YES) = $1.00`, `C(NO) = $1.00` across both
+/// worlds) for a certified maker-on-A + immediate-hedge-on-B arbitrage checked strictly by
+/// `exact::certificate::check_certified_floor`.
+pub fn evaluate_certified_cross_venue_pair(
+    pair: &VerbatimIdenticalPair,
+    rows: &CanonicalRows,
+    qty: &Q,
+    min_certified_floor_usd: &Q,
+    order_seq: u64,
+) -> Result<Option<CertifiedCrossVenuePlan>, String> {
+    if !pair.coinbase_quiet_500ms {
+        return Ok(None);
+    }
+
+    let bid_a = parse_decimal_q(&pair.venue_a.best_bid_yes)?;
+    let ask_a = parse_decimal_q(&pair.venue_a.best_ask_yes)?;
+    let bid_b = parse_decimal_q(&pair.venue_b.best_bid_yes)?;
+    let ask_b = parse_decimal_q(&pair.venue_b.best_ask_yes)?;
+
+    let mult_a = parse_decimal_q(&pair.venue_a.fee_multiplier)?;
+    let mult_b = parse_decimal_q(&pair.venue_b.fee_multiplier)?;
+    let maker_sched_a = rows.fee_schedule(&pair.venue_a.maker_fee_rule, &mult_a)?;
+    let taker_sched_b = rows.fee_schedule(&pair.venue_b.taker_fee_rule, &mult_b)?;
+    let maker_sched_b = rows.fee_schedule(&pair.venue_b.maker_fee_rule, &mult_b)?;
+    let taker_sched_a = rows.fee_schedule(&pair.venue_a.taker_fee_rule, &mult_a)?;
+
+    struct PairCandidate<'a> {
+        m_venue: &'a VenueTouch,
+        m_side: Side,
+        m_px: Q,
+        m_sched: FeeSchedule,
+        h_venue: &'a VenueTouch,
+        h_side: Side,
+        h_px: Q,
+        h_sched: FeeSchedule,
+    }
+
+    let candidates = vec![
+        PairCandidate {
+            m_venue: &pair.venue_a,
+            m_side: Side::Buy,
+            m_px: bid_a.clone(),
+            m_sched: maker_sched_a.clone(),
+            h_venue: &pair.venue_b,
+            h_side: Side::Sell,
+            h_px: bid_b.clone(),
+            h_sched: taker_sched_b.clone(),
+        },
+        PairCandidate {
+            m_venue: &pair.venue_a,
+            m_side: Side::Sell,
+            m_px: ask_a.clone(),
+            m_sched: maker_sched_a,
+            h_venue: &pair.venue_b,
+            h_side: Side::Buy,
+            h_px: ask_b.clone(),
+            h_sched: taker_sched_b,
+        },
+        PairCandidate {
+            m_venue: &pair.venue_b,
+            m_side: Side::Buy,
+            m_px: bid_b,
+            m_sched: maker_sched_b.clone(),
+            h_venue: &pair.venue_a,
+            h_side: Side::Sell,
+            h_px: bid_a,
+            h_sched: taker_sched_a.clone(),
+        },
+        PairCandidate {
+            m_venue: &pair.venue_b,
+            m_side: Side::Sell,
+            m_px: ask_b,
+            m_sched: maker_sched_b,
+            h_venue: &pair.venue_a,
+            h_side: Side::Buy,
+            h_px: ask_a,
+            h_sched: taker_sched_a,
+        },
+    ];
+
+    let mut best_plan: Option<CertifiedCrossVenuePlan> = None;
+
+    for (idx, c) in candidates.into_iter().enumerate() {
+        let (m_venue, m_side, m_px, m_sched, h_venue, h_side, h_px, h_sched) = (
+            c.m_venue, c.m_side, c.m_px, c.m_sched, c.h_venue, c.h_side, c.h_px, c.h_sched,
+        );
+        if !m_px.is_positive()
+            || !matches!(m_px.compare(&Q::one()), Cmp::Less)
+            || !h_px.is_positive()
+            || !matches!(h_px.compare(&Q::one()), Cmp::Less)
+        {
+            continue;
+        }
+        let m_uo = match m_side {
+            Side::Buy => m_px.clone(),
+            Side::Sell => Q::one().sub(&m_px),
+        };
+        let h_uo = match h_side {
+            Side::Buy => h_px.clone(),
+            Side::Sell => Q::one().sub(&h_px),
+        };
+        let m_fee = fee_and_worst_prefix(&m_sched, &m_px, qty).worst_prefix_fee;
+        let h_fee = fee_and_worst_prefix(&h_sched, &h_px, qty).worst_prefix_fee;
+        let total_cost = qty
+            .mul(&m_uo)
+            .add(&qty.mul(&h_uo))
+            .add(&m_fee)
+            .add(&h_fee);
+
+        // Both admissible worlds (`YES` and `NO`) pay exact `qty * $1.00` on a verbatim-identical pair!
+        let worlds = [qty.clone(), qty.clone()];
+        let verdict = check_certified_floor(&worlds, &total_cost, min_certified_floor_usd);
+
+        if let CheckerVerdict::CertifiedEstablished { certified_floor } = &verdict {
+            let dominates = match &best_plan {
+                None => true,
+                Some(prev) => matches!(
+                    certified_floor.compare(&prev.certified_floor_usd),
+                    Cmp::Greater
+                ),
+            };
+            if dominates {
+                let maker_leg = OrderProposal {
+                    client_order_id: format!("semarb-xvm-{order_seq}-{idx}"),
+                    account_key: m_venue.account_key.clone(),
+                    route_key: format!("{}:{}", m_venue.venue, m_venue.protocol),
+                    protocol: m_venue.protocol.clone(),
+                    step: "create_order".to_owned(),
+                    instrument_id: m_venue.instrument_id.clone(),
+                    side: m_side,
+                    limit_price: m_px,
+                    qty: qty.clone(),
+                    time_in_force: TimeInForce::Gtc,
+                    post_only: true,
+                    reduce_only: false,
+                    exchange_index: m_venue.exchange_index,
+                    fee_schedule: m_sched,
+                    lineage_classes: vec![
+                        "public.market_data".to_owned(),
+                        "publisher.reference".to_owned(),
+                    ],
+                    verdict: verdict.clone(),
+                };
+                let hedge_leg = OrderProposal {
+                    client_order_id: format!("semarb-xvh-{order_seq}-{idx}"),
+                    account_key: h_venue.account_key.clone(),
+                    route_key: format!("{}:{}", h_venue.venue, h_venue.protocol),
+                    protocol: h_venue.protocol.clone(),
+                    step: "create_order".to_owned(),
+                    instrument_id: h_venue.instrument_id.clone(),
+                    side: h_side,
+                    limit_price: h_px,
+                    qty: qty.clone(),
+                    time_in_force: TimeInForce::Ioc,
+                    post_only: false,
+                    reduce_only: false,
+                    exchange_index: h_venue.exchange_index,
+                    fee_schedule: h_sched,
+                    lineage_classes: vec![
+                        "public.market_data".to_owned(),
+                        "publisher.reference".to_owned(),
+                    ],
+                    verdict: verdict.clone(),
+                };
+                best_plan = Some(CertifiedCrossVenuePlan {
+                    pair_id: pair.pair_id.clone(),
+                    maker_leg,
+                    hedge_leg,
+                    certified_floor_usd: certified_floor.clone(),
+                });
+            }
+        }
+    }
+
+    Ok(best_plan)
+}
+
+/// Evaluate a directional risk-budgeted trade directly from `LatentEngine` (`Z*`) + exact
+/// `check_binary_kl_risk_budget` over the bundle's verified KL/Pinsker outer radius.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_zstar_risk_budgeted_quote(
+    engine: &LatentEngine,
+    state: &LatentState,
+    subject: &SubjectId,
+    touch: &VenueTouch,
+    rows: &CanonicalRows,
+    qty: &Q,
+    min_expected_edge_usd: &Q,
+    max_downside_budget_usd: &Q,
+    order_seq: u64,
+) -> Result<Option<(Q, OrderProposal)>, String> {
+    let pinsker_d = verified_bundle_pinsker_d(engine.bundle())?;
+    let kl_cert = engine
+        .bundle()
+        .manifest
+        .calibration
+        .iter()
+        .find_map(|c| c.kl_certificate.clone());
+    let query = LatentQuery::CredalDistribution {
+        scope_id: format!("desk:{}", touch.instrument_id),
+        subject: subject.clone(),
+        kl_certificate: kl_cert,
+    };
+    let read_res = engine
+        .read(state, &query, None, &AnswerEnclosure::UnboundedOpen)
+        .map_err(|e| format!("Z* read failed: {e}"))?;
+    let p_emp = match read_res.raw_learned {
+        LatentAnswer::CredalProbability { point_p_yes, .. } => {
+            let rat_str = format!("{}/{}", point_p_yes.num(), point_p_yes.den());
+            parse_decimal_q(&rat_str)?
+        }
+        LatentAnswer::Scalar(_)
+        | LatentAnswer::CashCorrespondence(_)
+        | LatentAnswer::Continuation { .. }
+        | LatentAnswer::MoveValue(_)
+        | LatentAnswer::JointScopeAssessment { .. }
+        | LatentAnswer::Proposal(_) => {
+            return Err("unexpected Z* answer variant for CredalDistribution".to_owned());
+        }
+    };
+
+    let mult = parse_decimal_q(&touch.fee_multiplier)?;
+    let maker_sched = rows.fee_schedule(&touch.maker_fee_rule, &mult)?;
+    let bid_px = parse_decimal_q(&touch.best_bid_yes)?;
+    let ask_px = parse_decimal_q(&touch.best_ask_yes)?;
+
+    // Check passive maker BUY YES at `bid_px` AND passive maker SELL YES at `ask_px` through
+    // `exact::certificate::check_binary_kl_risk_budget`.
+    for (side, px, tag) in [(Side::Buy, bid_px, "b"), (Side::Sell, ask_px, "s")] {
+        if !px.is_positive() || !matches!(px.compare(&Q::one()), Cmp::Less) {
+            continue;
+        }
+        let worst_fee = fee_and_worst_prefix(&maker_sched, &px, qty).worst_prefix_fee;
+        let verdict = check_binary_kl_risk_budget(
+            &p_emp,
+            &pinsker_d,
+            side,
+            &px,
+            qty,
+            &worst_fee,
+            min_expected_edge_usd,
+            max_downside_budget_usd,
+        );
+        if matches!(verdict, CheckerVerdict::RiskBudgetedEstablished { .. }) {
+            let proposal = OrderProposal {
+                client_order_id: format!("semarb-zrb-{order_seq}-{tag}"),
+                account_key: touch.account_key.clone(),
+                route_key: format!("{}:{}", touch.venue, touch.protocol),
+                protocol: touch.protocol.clone(),
+                step: "create_order".to_owned(),
+                instrument_id: touch.instrument_id.clone(),
+                side,
+                limit_price: px,
+                qty: qty.clone(),
+                time_in_force: TimeInForce::Gtc,
+                post_only: true,
+                reduce_only: false,
+                exchange_index: touch.exchange_index,
+                fee_schedule: maker_sched,
+                lineage_classes: vec![
+                    "public.market_data".to_owned(),
+                    "publisher.reference".to_owned(),
+                ],
+                verdict,
+            };
+            return Ok(Some((p_emp, proposal)));
+        }
+    }
+
+    Ok(None)
+}
+
+/// Live read-only venue balance reconciliation via `wire::http1` + `wire::sign` (ZERO orders sent!).
+pub fn reconcile_live_balances(
+    signers: &LiveSigners,
+    receipt: &Receipt,
+    clock: Clock,
+) -> Result<BTreeMap<String, Q>, String> {
+    let mut balances = BTreeMap::new();
+
+    if signers.kalshi.is_some() {
+        let resp = signers.signed_get(
+            receipt,
+            clock.clone(),
+            "kalshi",
+            "/trade-api/v2/portfolio/balance?subaccount=0&exchange_index=2",
+        )?;
+        if resp.status != 200 {
+            return Err(format!(
+                "Kalshi balance HTTP {}: {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            ));
+        }
+        let val: Value = serde_json::from_slice(&resp.body)
+            .map_err(|e| format!("parse Kalshi balance JSON: {e}"))?;
+        let bal_q = if let Some(s) = val.get("balance_dollars").and_then(Value::as_str) {
+            parse_decimal_q(s)?
+        } else if let Some(cents) = val.get("balance").and_then(Value::as_u64) {
+            parse_decimal_q(&format!("{}.{:02}", cents / 100, cents % 100))?
+        } else {
+            return Err("Kalshi balance JSON missing balance_dollars/balance".to_owned());
+        };
+        balances.insert("kalshi:shard2".to_owned(), bal_q);
+    }
+
+    if signers.pmus.is_some() {
+        let resp = signers.signed_get(receipt, clock, "pmus", "/v1/account/balances")?;
+        if resp.status != 200 {
+            return Err(format!(
+                "PMUS balances HTTP {}: {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            ));
+        }
+        let val: Value = serde_json::from_slice(&resp.body)
+            .map_err(|e| format!("parse PMUS balances JSON: {e}"))?;
+        let bp_val = val
+            .get("balances")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|b| b.get("buyingPower"))
+            .or_else(|| val.get("buyingPower"))
+            .ok_or_else(|| "PMUS balances JSON missing buyingPower".to_owned())?;
+        let bp_str = match bp_val {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => {
+                return Err("PMUS buyingPower must be string or number".to_owned());
+            }
+        };
+        balances.insert("pmus:retail".to_owned(), parse_decimal_q(&bp_str)?);
+    }
+
+    Ok(balances)
+}
+
+/// Feed one decoded price observation into `LatentEngine` as a custody-free `PermittedAssertion`.
+#[allow(clippy::too_many_arguments)]
+pub fn step_latent_trade_observation(
+    engine: &LatentEngine,
+    state: &mut LatentState,
+    subject: &SubjectId,
+    price_str: &str,
+    size_str: &str,
+    aggressor_side: Option<String>,
+    wall_ns: u64,
+    step_idx: u64,
+) -> Result<(), String> {
+    let price = parse_exact_rat_dec(price_str)
+        .ok_or_else(|| format!("bad price decimal {price_str:?}"))?;
+    let size =
+        parse_exact_rat_dec(size_str).ok_or_else(|| format!("bad size decimal {size_str:?}"))?;
+    let assertion = PermittedAssertion {
+        projected_index: step_idx,
+        exposed_at_permitted_step: step_idx,
+        newly_visible_at_cut: true,
+        row_id: "desk.live.trade".to_owned(),
+        content: AssertionContent::TradePrint {
+            price,
+            size,
+            aggressor_side,
+        },
+        occurrence_id: Some(OccurrenceId {
+            authority: "venue.public".to_owned(),
+            occurrence_key: format!("obs:{step_idx}"),
+        }),
+        revision_key: None,
+        permitted_source_instant: Some(Instant {
+            domain: ClockDomain::HostWallUtc {
+                host: "desk".to_owned(),
+            },
+            value_ns: i128::from(wall_ns),
+            precision: TimePrecision::Nanoseconds,
+        }),
+        authority: "venue.public".to_owned(),
+        target_mechanism_writer: "venue.public".to_owned(),
+        stratum: ProvenanceStratum::RecordObs,
+        lineage: vec!["public.market_data".to_owned()],
+        subject: subject.clone(),
+        releases_condition: None,
+    };
+    let cov = PermittedCoverageSummary {
+        streams: Vec::new(),
+    };
+    engine
+        .step_assertion(state, &assertion, &cov, &[])
+        .map_err(|e| format!("LatentEngine step_assertion: {e}"))
+}
+
+/// Summary JSON emitted by `desk engine` CLI runs (`check-bundle`, `reconcile`, `paper`, `live`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EngineRunReport {
+    pub mode: String,
+    pub rows_version_sha256: String,
+    pub bundle_digest_sha256: String,
+    pub accounts_free_cash_usd: BTreeMap<String, String>,
+    pub realized_pnl_usd: String,
+    pub total_fees_usd: String,
+    pub full_denominator_floor_usd: String,
+    pub conservation_verified: bool,
+    pub orders_dispatched: u64,
+    pub elapsed_ms: u128,
+}
+
+/// Execute a verified paper/live cycle over a JSON list of `VerbatimIdenticalPair` snapshots,
+/// enforcing `exact::certificate` + `exact::funding` + `exact::authority` + durable `Receipt::sync()`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_cross_venue_cycle(
+    mode: &str,
+    rows: &CanonicalRows,
+    bundle: &WeightBundle,
+    pairs: &[VerbatimIdenticalPair],
+    gate: &mut AuthorityGate,
+    ledger: &mut DeskLedger,
+    receipt: &Receipt,
+    clock: Clock,
+    qty: &Q,
+    min_certified_floor_usd: &Q,
+    live_signers: Option<&LiveSigners>,
+) -> Result<EngineRunReport, String> {
+    let t0 = MonoInstant::now();
+    let engine = LatentEngine::for_off_path_evaluation(bundle.clone());
+    let mut z_state = LatentState::empty(
+        bundle.manifest.spec,
+        bundle.manifest.information_term.clone(),
+    )
+    .map_err(|e| format!("LatentState::empty: {e}"))?;
+
+    let mut dispatched: u64 = 0;
+    let mut seq_counter: u64 = 1;
+
+    for pair in pairs {
+        // Step Z* on both venues' current live mid observations so latent state tracks live flow.
+        let subj_a = SubjectId::new(&pair.venue_a.venue, &pair.venue_a.instrument_id);
+        let subj_b = SubjectId::new(&pair.venue_b.venue, &pair.venue_b.instrument_id);
+        let ts = now_unix_ns();
+        let _ = step_latent_trade_observation(
+            &engine,
+            &mut z_state,
+            &subj_a,
+            &pair.venue_a.best_bid_yes,
+            &pair.venue_a.best_bid_qty,
+            None,
+            ts,
+            seq_counter,
+        );
+        seq_counter += 1;
+        let _ = step_latent_trade_observation(
+            &engine,
+            &mut z_state,
+            &subj_b,
+            &pair.venue_b.best_bid_yes,
+            &pair.venue_b.best_bid_qty,
+            None,
+            ts,
+            seq_counter,
+        );
+        seq_counter += 1;
+
+        if let Some(plan) = evaluate_certified_cross_venue_pair(
+            pair,
+            rows,
+            qty,
+            min_certified_floor_usd,
+            seq_counter,
+        )? {
+            let dispatch_cut = 1_000 + seq_counter;
+            let dispatch_utc_ns = now_unix_ns();
+            let _out = dispatch_order_may_send(
+                &plan.maker_leg,
+                gate,
+                ledger,
+                receipt,
+                clock.clone(),
+                dispatch_cut,
+                dispatch_utc_ns,
+                live_signers,
+            )?;
+            dispatched += 1;
+        }
+    }
+
+    ledger.verify_conservation()?;
+    let mut accounts_free_cash_usd = BTreeMap::new();
+    for (k, a) in &ledger.accounts {
+        accounts_free_cash_usd.insert(k.clone(), format_decimal_q_lossy(&a.free_cash, 6));
+    }
+
+    let elapsed_ms = t0.elapsed().as_millis();
+
+    Ok(EngineRunReport {
+        mode: mode.to_owned(),
+        rows_version_sha256: hex32(rows.version_digest),
+        bundle_digest_sha256: hex32(bundle.bundle_digest),
+        accounts_free_cash_usd,
+        realized_pnl_usd: format_decimal_q_lossy(&ledger.total_realized_pnl(), 6),
+        total_fees_usd: format_decimal_q_lossy(&ledger.total_fees_paid(), 6),
+        full_denominator_floor_usd: format_decimal_q_lossy(&ledger.full_denominator_floor(), 6),
+        conservation_verified: true,
+        orders_dispatched: dispatched,
+        elapsed_ms,
+    })
+}
+
+pub fn hex32(digest: Digest) -> String {
+    let mut s = String::with_capacity(64);
+    for b in digest.0 {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+/// Build a canonical monotonic + wall-clock `Stamp` closure for `tape::receipt::Receipt`.
+pub fn make_system_clock() -> Clock {
+    std::sync::Arc::new(|| Stamp {
+        wall_ns: now_unix_ns(),
+        monotonic_ns: now_unix_ns(),
+    })
+}
+
+/// Convenience helper for read-only startup ledger construction from reconciled balances.
+pub fn ledger_from_balances(balances: &BTreeMap<String, Q>) -> DeskLedger {
+    let mut ledger = DeskLedger::new();
+    for (k, v) in balances {
+        let buy_only = k.starts_with("ibkr:fx") || k.starts_with("ibkr:cme");
+        ledger.add_account(AccountState::new(k.clone(), v.clone(), buy_only));
+    }
+    ledger
+}
+
+/// Read-only helper returning a concise telemetry summary string of a `Q` amount.
+pub fn fmt_usd_telemetry(q: &Q) -> String {
+    format!("${:.4}", q_to_f64_telemetry(q))
+}
+
+/// Keep `Duration` and `AnswerValue` referenced cleanly for live loop timing and tests.
+pub fn default_cycle_interval() -> Duration {
+    Duration::from_millis(250)
+}
+
+pub fn scalar_yes_answer() -> AnswerValue {
+    AnswerValue::Boolean(true)
+}

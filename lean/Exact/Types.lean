@@ -240,6 +240,136 @@ inductive amount.Expr where
   amount.LegScalarExpr →
   amount.Expr
 
+/-- [exact::authority::UtcBucket]
+    Source: 'exact/src/authority.rs', lines 15:0-18:1
+    Visibility: public -/
+structure authority.UtcBucket where
+  ticks_ns : Std.U64
+  step_ns : Std.U64
+
+/-- [exact::authority::ActScope]
+    Source: 'exact/src/authority.rs', lines 38:0-60:1
+    Visibility: public -/
+@[discriminant isize]
+inductive authority.ActScope where
+| OrderOnRoute :
+  Std.U64 →
+  Std.U64 →
+  Std.U64 →
+  Std.U64 →
+  authority.ActScope
+| TransferOnRail :
+  Std.U64 →
+  Std.U64 →
+  Std.U64 →
+  Std.U64 →
+  authority.ActScope
+| Exercise : Std.U64 → Std.U64 → Std.U64 → authority.ActScope
+| DeskWork : Std.U64 → Std.U64 → authority.ActScope
+
+/-- [exact::authority::ClaimBasis]
+    Source: 'exact/src/authority.rs', lines 65:0-68:1
+    Visibility: public -/
+@[discriminant isize]
+inductive authority.ClaimBasis where
+| Certified : authority.ClaimBasis
+| RiskBudgeted : num.Q → authority.ClaimBasis
+
+/-- [exact::authority::MandateBounds]
+    Source: 'exact/src/authority.rs', lines 72:0-80:1
+    Visibility: public -/
+structure authority.MandateBounds where
+  max_loss : num.Q
+  max_notional_per_act : num.Q
+  max_attempts : Std.U64
+  valid_from : authority.UtcBucket
+  valid_until : authority.UtcBucket
+  admits_risk_budgeted : Bool
+  risk_budget_limit : num.Q
+
+/-- [exact::authority::Mandate]
+    Source: 'exact/src/authority.rs', lines 84:0-90:1
+    Visibility: public -/
+structure authority.Mandate where
+  mandate_id : Std.U64
+  issuer_id : Std.U64
+  issued_at_cut : Std.U64
+  covered_acts : alloc.vec.Vec authority.ActScope
+  bounds : authority.MandateBounds
+
+/-- [exact::authority::StopScope]
+    Source: 'exact/src/authority.rs', lines 94:0-98:1
+    Visibility: public -/
+@[discriminant isize]
+inductive authority.StopScope where
+| AllAccounts : authority.StopScope
+| Account : Std.U64 → authority.StopScope
+| Route : Std.U64 → authority.StopScope
+
+/-- [exact::authority::StopInstruction]
+    Source: 'exact/src/authority.rs', lines 130:0-135:1
+    Visibility: public -/
+structure authority.StopInstruction where
+  stop_id : Std.U64
+  issuer_id : Std.U64
+  issued_at_cut : Std.U64
+  scope : authority.StopScope
+
+/-- [exact::authority::DistressedRecoveryMandate]
+    Source: 'exact/src/authority.rs', lines 139:0-147:1
+    Visibility: public -/
+structure authority.DistressedRecoveryMandate where
+  mandate_id : Std.U64
+  issuer_id : Std.U64
+  account_id : Std.U64
+  issued_at_cut : Std.U64
+  permitted_reductions : alloc.vec.Vec authority.ActScope
+  max_recovery_loss : num.Q
+  valid_until : authority.UtcBucket
+
+/-- [exact::authority::MandateUsage]
+    Source: 'exact/src/authority.rs', lines 151:0-155:1
+    Visibility: public -/
+structure authority.MandateUsage where
+  mandate_id : Std.U64
+  attempts_used : Std.U64
+  cumulative_worst_loss : num.Q
+
+/-- [exact::authority::AuthorityVerdict]
+    Source: 'exact/src/authority.rs', lines 159:0-171:1
+    Visibility: public -/
+@[discriminant isize]
+inductive authority.AuthorityVerdict where
+| AuthorizedLive : Std.U64 → authority.AuthorityVerdict
+| AuthorizedRecovery : Std.U64 → authority.AuthorityVerdict
+| RefusedBarredLineage : authority.AuthorityVerdict
+| RefusedInvalidBounds : authority.AuthorityVerdict
+| RefusedNoMatchingMandate : authority.AuthorityVerdict
+| RefusedStopped : authority.AuthorityVerdict
+| RefusedAttemptsExhausted : authority.AuthorityVerdict
+| RefusedNotionalExceeded : authority.AuthorityVerdict
+| RefusedLossCapExceeded : authority.AuthorityVerdict
+| RefusedOutsideTimeWindow : authority.AuthorityVerdict
+| RefusedRiskBudgetUnauthorized : authority.AuthorityVerdict
+
+/-- [exact::certificate::CheckerVerdict]
+    Source: 'exact/src/certificate.rs', lines 13:0-30:1
+    Visibility: public -/
+@[discriminant isize]
+inductive certificate.CheckerVerdict where
+| CertifiedEstablished : num.Q → certificate.CheckerVerdict
+| RiskBudgetedEstablished : num.Q → num.Q → certificate.CheckerVerdict
+| Refuted : Std.U64 → num.Q → num.Q → certificate.CheckerVerdict
+| RejectedMissingEvidence : Std.U64 → certificate.CheckerVerdict
+
+/-- [exact::funding::Side]
+    Source: 'exact/src/funding.rs', lines 15:0-18:1
+    Visibility: public -/
+@[discriminant isize]
+inductive funding.Side where
+| Buy : funding.Side
+| Sell : funding.Side
+
 /-- [exact::fees::FillFeeStep]
     Source: 'exact/src/fees.rs', lines 13:0-18:1
     Visibility: public -/
@@ -248,5 +378,74 @@ structure fees.FillFeeStep where
   charged_fee : num.Q
   next_exact_sum : num.Q
   next_charged_sum : num.Q
+
+/-- [exact::funding::FeeSchedule]
+    Source: 'exact/src/funding.rs', lines 22:0-54:1
+    Visibility: public -/
+@[discriminant isize]
+inductive funding.FeeSchedule where
+| Zero : funding.FeeSchedule
+| QuadraticRoundUp : num.Q → amount.Quantum → funding.FeeSchedule
+| TwoPassQuadraticRoundUp :
+  num.Q →
+  num.Q →
+  amount.Quantum →
+  funding.FeeSchedule
+| QuadraticCappedBankers : num.Q → amount.Quantum → funding.FeeSchedule
+| ComboTakerCappedBankers :
+  num.Q →
+  num.Q →
+  amount.Quantum →
+  funding.FeeSchedule
+| LinearPerContract :
+  num.Q →
+  amount.Rounding →
+  amount.Quantum →
+  funding.FeeSchedule
+
+/-- [exact::funding::FeeReserve]
+    Source: 'exact/src/funding.rs', lines 58:0-61:1
+    Visibility: public -/
+structure funding.FeeReserve where
+  expected_fee : num.Q
+  worst_prefix_fee : num.Q
+
+/-- [exact::funding::FundingStep]
+    Source: 'exact/src/funding.rs', lines 148:0-154:1
+    Visibility: public -/
+structure funding.FundingStep where
+  buy_only_venue : Bool
+  side : funding.Side
+  limit_price : num.Q
+  qty : num.Q
+  schedule : funding.FeeSchedule
+
+/-- [exact::funding::PrefixFundingVerdict]
+    Source: 'exact/src/funding.rs', lines 159:0-173:1
+    Visibility: public -/
+@[discriminant isize]
+inductive funding.PrefixFundingVerdict where
+| Funded :
+  num.Q →
+  num.Q →
+  num.Q →
+  num.Q →
+  num.Q →
+  funding.PrefixFundingVerdict
+| RefusedBuyOnlyVenue : funding.PrefixFundingVerdict
+| RefusedInvalidPrice : funding.PrefixFundingVerdict
+| RefusedNonPositiveQty : funding.PrefixFundingVerdict
+| RefusedPrefixCashDeficit : num.Q → funding.PrefixFundingVerdict
+
+/-- [exact::funding::SequenceFundingVerdict]
+    Source: 'exact/src/funding.rs', lines 220:0-230:1
+    Visibility: public -/
+@[discriminant isize]
+inductive funding.SequenceFundingVerdict where
+| FundedSequence : num.Q → num.Q → num.Q → funding.SequenceFundingVerdict
+| RefusedAtLeg :
+  Std.U64 →
+  funding.PrefixFundingVerdict →
+  funding.SequenceFundingVerdict
 
 end exact

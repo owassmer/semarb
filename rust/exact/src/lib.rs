@@ -13,5 +13,8 @@
 extern crate alloc;
 
 pub mod amount;
+pub mod authority;
+pub mod certificate;
 pub mod fees;
+pub mod funding;
 pub mod num;

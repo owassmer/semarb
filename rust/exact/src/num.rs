@@ -709,6 +709,13 @@ impl Q {
         }
     }
 
+    pub fn is_negative(&self) -> bool {
+        match self.sign {
+            Sign::NonNeg => false,
+            Sign::Neg => !self.numer.is_zero(),
+        }
+    }
+
     pub fn neg(&self) -> Q {
         if self.numer.is_zero() {
             Q::zero()

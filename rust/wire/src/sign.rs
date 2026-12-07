@@ -101,6 +101,11 @@ fn load_ed25519_keypair(secret: &str) -> Result<Ed25519KeyPair, SignError> {
         let raw = base64::engine::general_purpose::STANDARD
             .decode(cleaned.as_bytes())
             .map_err(|err| SignError::Key(format!("ed25519 base64: {err}")))?;
+        if let Ok(kp) = Ed25519KeyPair::from_pkcs8(&raw)
+            .or_else(|_| Ed25519KeyPair::from_pkcs8_maybe_unchecked(&raw))
+        {
+            return Ok(kp);
+        }
         if raw.len() < 32 {
             return Err(SignError::Key(format!(
                 "ed25519 secret must decode to >= 32 bytes, got {}",

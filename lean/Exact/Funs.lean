@@ -1193,7 +1193,7 @@ def num.Mag.add (self : num.Mag) (other : num.Mag) : Result num.Mag := do
     num.Mag.from_limbs out1
 
 /-- [exact::num::{exact::num::Q}::floor_decomp]:
-    Source: 'exact/src/num.rs', lines 823:4-860:5
+    Source: 'exact/src/num.rs', lines 830:4-867:5
     Visibility: public -/
 def num.Q.floor_decomp (self : num.Q) : Result num.FloorDecomp := do
   let m ← num.PosMag.as_mag self.denom
@@ -1523,7 +1523,7 @@ def num.Sign.combine
     | num.Sign.Neg => ok num.Sign.NonNeg
 
 /-- [exact::num::{exact::num::Q}::div_or]:
-    Source: 'exact/src/num.rs', lines 807:4-820:5
+    Source: 'exact/src/num.rs', lines 814:4-827:5
     Visibility: public -/
 def num.Q.div_or
   (self : num.Q) (divisor : num.Q) (on_zero : num.Q) : Result num.Q := do
@@ -1543,7 +1543,7 @@ def num.Q.div_or
       num.Q.from_ratio sign numer denom
 
 /-- [exact::num::{exact::num::Q}::mul]:
-    Source: 'exact/src/num.rs', lines 795:4-803:5
+    Source: 'exact/src/num.rs', lines 802:4-810:5
     Visibility: public -/
 def num.Q.mul (self : num.Q) (other : num.Q) : Result num.Q := do
   let b ← num.Q.is_zero self
@@ -1747,7 +1747,7 @@ def num.Mag.sub_signed
     ok { sign := num.Sign.NonNeg, mag := m }
 
 /-- [exact::num::{exact::num::Q}::add]:
-    Source: 'exact/src/num.rs', lines 765:4-787:5
+    Source: 'exact/src/num.rs', lines 772:4-794:5
     Visibility: public -/
 def num.Q.add (self : num.Q) (other : num.Q) : Result num.Q := do
   let b ← num.Q.is_zero self
@@ -1782,7 +1782,7 @@ def num.Q.add (self : num.Q) (other : num.Q) : Result num.Q := do
           num.Q.from_ratio num.Sign.Neg m2 common_den
 
 /-- [exact::num::{exact::num::Q}::compare]:
-    Source: 'exact/src/num.rs', lines 733:4-748:5
+    Source: 'exact/src/num.rs', lines 740:4-755:5
     Visibility: public -/
 def num.Q.compare (self : num.Q) (other : num.Q) : Result num.Cmp := do
   match self.sign with
@@ -1806,7 +1806,7 @@ def num.Q.compare (self : num.Q) (other : num.Q) : Result num.Cmp := do
       num.Mag.compare rhs lhs
 
 /-- [exact::num::{exact::num::Q}::max]:
-    Source: 'exact/src/num.rs', lines 757:4-762:5
+    Source: 'exact/src/num.rs', lines 764:4-769:5
     Visibility: public -/
 def num.Q.max (self : num.Q) (other : num.Q) : Result num.Q := do
   let c ← num.Q.compare self other
@@ -1816,7 +1816,7 @@ def num.Q.max (self : num.Q) (other : num.Q) : Result num.Q := do
   | num.Cmp.Greater => num.Q.Insts.CoreCloneClone.clone self
 
 /-- [exact::num::{exact::num::Q}::min]:
-    Source: 'exact/src/num.rs', lines 750:4-755:5
+    Source: 'exact/src/num.rs', lines 757:4-762:5
     Visibility: public -/
 def num.Q.min (self : num.Q) (other : num.Q) : Result num.Q := do
   let c ← num.Q.compare self other
@@ -2626,7 +2626,7 @@ def num.Sign.flip (self : num.Sign) : Result num.Sign := do
   | num.Sign.Neg => ok num.Sign.NonNeg
 
 /-- [exact::num::{exact::num::Q}::neg]:
-    Source: 'exact/src/num.rs', lines 712:4-722:5
+    Source: 'exact/src/num.rs', lines 719:4-729:5
     Visibility: public -/
 def num.Q.neg (self : num.Q) : Result num.Q := do
   let b ← num.Mag.is_zero self.numer
@@ -3092,6 +3092,1795 @@ def amount.Expr.eval
     amount.LegCombine.fold combine empty_value s
 partial_fixpoint
 
+/-- [exact::authority::{impl core::clone::Clone for exact::authority::UtcBucket}::clone]:
+    Source: 'exact/src/authority.rs', lines 14:9-14:14
+    Visibility: public -/
+def authority.UtcBucket.Insts.CoreCloneClone.clone
+  (self : authority.UtcBucket) : Result authority.UtcBucket := do
+  ok self
+
+/-- Trait implementation: [exact::authority::{impl core::clone::Clone for exact::authority::UtcBucket}]
+    Source: 'exact/src/authority.rs', lines 14:9-14:14 -/
+@[reducible]
+def authority.UtcBucket.Insts.CoreCloneClone : core.clone.Clone
+  authority.UtcBucket := {
+  clone := authority.UtcBucket.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::authority::{impl core::marker::Copy for exact::authority::UtcBucket}]
+    Source: 'exact/src/authority.rs', lines 14:16-14:20 -/
+@[reducible]
+def authority.UtcBucket.Insts.CoreMarkerCopy : core.marker.Copy
+  authority.UtcBucket := {
+  cloneInst := authority.UtcBucket.Insts.CoreCloneClone
+}
+
+/-- [exact::authority::{impl core::cmp::PartialEq<exact::authority::UtcBucket> for exact::authority::UtcBucket}::eq]:
+    Source: 'exact/src/authority.rs', lines 14:22-14:31
+    Visibility: public -/
+def authority.UtcBucket.Insts.CoreCmpPartialEqUtcBucket.eq
+  (self : authority.UtcBucket) (other : authority.UtcBucket) :
+  Result Bool
+  := do
+  if self.ticks_ns = other.ticks_ns
+  then ok (self.step_ns = other.step_ns)
+  else ok false
+
+/-- Trait implementation: [exact::authority::{impl core::cmp::PartialEq<exact::authority::UtcBucket> for exact::authority::UtcBucket}]
+    Source: 'exact/src/authority.rs', lines 14:22-14:31 -/
+@[reducible]
+def authority.UtcBucket.Insts.CoreCmpPartialEqUtcBucket : core.cmp.PartialEq
+  authority.UtcBucket authority.UtcBucket := {
+  eq := authority.UtcBucket.Insts.CoreCmpPartialEqUtcBucket.eq
+}
+
+/-- Trait implementation: [exact::authority::{impl core::marker::StructuralPartialEq for exact::authority::UtcBucket}]
+    Source: 'exact/src/authority.rs', lines 14:22-14:31 -/
+@[reducible]
+def authority.UtcBucket.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq authority.UtcBucket := {
+}
+
+/-- [exact::authority::{impl core::cmp::Eq for exact::authority::UtcBucket}::assert_fields_are_eq]:
+    Source: 'exact/src/authority.rs', lines 14:33-14:35
+    Visibility: public -/
+def authority.UtcBucket.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : authority.UtcBucket) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::authority::{impl core::cmp::Eq for exact::authority::UtcBucket}]
+    Source: 'exact/src/authority.rs', lines 14:33-14:35 -/
+@[reducible]
+def authority.UtcBucket.Insts.CoreCmpEq : core.cmp.Eq authority.UtcBucket := {
+  partialEqInst := authority.UtcBucket.Insts.CoreCmpPartialEqUtcBucket
+  assert_fields_are_eq :=
+    authority.UtcBucket.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::authority::{exact::authority::UtcBucket}::starts_at_or_after]:
+    Source: 'exact/src/authority.rs', lines 22:4-24:5
+    Visibility: public -/
+def authority.UtcBucket.starts_at_or_after
+  (self : authority.UtcBucket) (lo : authority.UtcBucket) : Result Bool := do
+  ok (lo.ticks_ns <= self.ticks_ns)
+
+/-- [exact::authority::{exact::authority::UtcBucket}::ends_at_or_before]:
+    Source: 'exact/src/authority.rs', lines 28:4-32:5
+    Visibility: public -/
+def authority.UtcBucket.ends_at_or_before
+  (self : authority.UtcBucket) (hi : authority.UtcBucket) : Result Bool := do
+  let i ← lift (core.convert.num.FromU128U64.from self.ticks_ns)
+  let i1 ← lift (core.convert.num.FromU128U64.from self.step_ns)
+  let self_end ← i + i1
+  let i2 ← lift (core.convert.num.FromU128U64.from hi.ticks_ns)
+  let i3 ← lift (core.convert.num.FromU128U64.from hi.step_ns)
+  let hi_end ← i2 + i3
+  ok (self_end <= hi_end)
+
+/-- [exact::authority::{impl core::clone::Clone for exact::authority::ActScope}::clone]:
+    Source: 'exact/src/authority.rs', lines 37:9-37:14
+    Visibility: public -/
+def authority.ActScope.Insts.CoreCloneClone.clone
+  (self : authority.ActScope) : Result authority.ActScope := do
+  ok self
+
+/-- Trait implementation: [exact::authority::{impl core::clone::Clone for exact::authority::ActScope}]
+    Source: 'exact/src/authority.rs', lines 37:9-37:14 -/
+@[reducible]
+def authority.ActScope.Insts.CoreCloneClone : core.clone.Clone
+  authority.ActScope := {
+  clone := authority.ActScope.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::authority::{impl core::marker::Copy for exact::authority::ActScope}]
+    Source: 'exact/src/authority.rs', lines 37:16-37:20 -/
+@[reducible]
+def authority.ActScope.Insts.CoreMarkerCopy : core.marker.Copy
+  authority.ActScope := {
+  cloneInst := authority.ActScope.Insts.CoreCloneClone
+}
+
+/-- [exact::authority::{impl core::cmp::PartialEq<exact::authority::ActScope> for exact::authority::ActScope}::eq]:
+    Source: 'exact/src/authority.rs', lines 37:22-37:31
+    Visibility: public -/
+def authority.ActScope.Insts.CoreCmpPartialEqActScope.eq
+  (self : authority.ActScope) (other : authority.ActScope) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | authority.ActScope.OrderOnRoute __self_0 __self_1 __self_2 __self_3 =>
+      match other with
+      | authority.ActScope.OrderOnRoute __arg1_0 __arg1_1 __arg1_2 __arg1_3 =>
+        let b ← lift (core.cmp.impls.PartialEqU64.eq __self_0 __arg1_0)
+        if b
+        then
+          let b1 ← lift (core.cmp.impls.PartialEqU64.eq __self_1 __arg1_1)
+          if b1
+          then
+            let b2 ← lift (core.cmp.impls.PartialEqU64.eq __self_2 __arg1_2)
+            if b2
+            then lift (core.cmp.impls.PartialEqU64.eq __self_3 __arg1_3)
+            else ok false
+          else ok false
+        else ok false
+      | authority.ActScope.TransferOnRail _ _ _ _ => fail panic
+      | authority.ActScope.Exercise _ _ _ => fail panic
+      | authority.ActScope.DeskWork _ _ => fail panic
+    | authority.ActScope.TransferOnRail __self_0 __self_1 __self_2 __self_3 =>
+      match other with
+      | authority.ActScope.OrderOnRoute _ _ _ _ => fail panic
+      | authority.ActScope.TransferOnRail __arg1_0 __arg1_1 __arg1_2 __arg1_3
+        =>
+        let b ← lift (core.cmp.impls.PartialEqU64.eq __self_0 __arg1_0)
+        if b
+        then
+          let b1 ← lift (core.cmp.impls.PartialEqU64.eq __self_1 __arg1_1)
+          if b1
+          then
+            let b2 ← lift (core.cmp.impls.PartialEqU64.eq __self_2 __arg1_2)
+            if b2
+            then lift (core.cmp.impls.PartialEqU64.eq __self_3 __arg1_3)
+            else ok false
+          else ok false
+        else ok false
+      | authority.ActScope.Exercise _ _ _ => fail panic
+      | authority.ActScope.DeskWork _ _ => fail panic
+    | authority.ActScope.Exercise __self_0 __self_1 __self_2 =>
+      match other with
+      | authority.ActScope.OrderOnRoute _ _ _ _ => fail panic
+      | authority.ActScope.TransferOnRail _ _ _ _ => fail panic
+      | authority.ActScope.Exercise __arg1_0 __arg1_1 __arg1_2 =>
+        let b ← lift (core.cmp.impls.PartialEqU64.eq __self_0 __arg1_0)
+        if b
+        then
+          let b1 ← lift (core.cmp.impls.PartialEqU64.eq __self_1 __arg1_1)
+          if b1
+          then lift (core.cmp.impls.PartialEqU64.eq __self_2 __arg1_2)
+          else ok false
+        else ok false
+      | authority.ActScope.DeskWork _ _ => fail panic
+    | authority.ActScope.DeskWork __self_0 __self_1 =>
+      match other with
+      | authority.ActScope.OrderOnRoute _ _ _ _ => fail panic
+      | authority.ActScope.TransferOnRail _ _ _ _ => fail panic
+      | authority.ActScope.Exercise _ _ _ => fail panic
+      | authority.ActScope.DeskWork __arg1_0 __arg1_1 =>
+        let b ← lift (core.cmp.impls.PartialEqU64.eq __self_0 __arg1_0)
+        if b
+        then lift (core.cmp.impls.PartialEqU64.eq __self_1 __arg1_1)
+        else ok false
+  else ok false
+
+/-- Trait implementation: [exact::authority::{impl core::cmp::PartialEq<exact::authority::ActScope> for exact::authority::ActScope}]
+    Source: 'exact/src/authority.rs', lines 37:22-37:31 -/
+@[reducible]
+def authority.ActScope.Insts.CoreCmpPartialEqActScope : core.cmp.PartialEq
+  authority.ActScope authority.ActScope := {
+  eq := authority.ActScope.Insts.CoreCmpPartialEqActScope.eq
+}
+
+/-- Trait implementation: [exact::authority::{impl core::marker::StructuralPartialEq for exact::authority::ActScope}]
+    Source: 'exact/src/authority.rs', lines 37:22-37:31 -/
+@[reducible]
+def authority.ActScope.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq authority.ActScope := {
+}
+
+/-- [exact::authority::{impl core::cmp::Eq for exact::authority::ActScope}::assert_fields_are_eq]:
+    Source: 'exact/src/authority.rs', lines 37:33-37:35
+    Visibility: public -/
+def authority.ActScope.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : authority.ActScope) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::authority::{impl core::cmp::Eq for exact::authority::ActScope}]
+    Source: 'exact/src/authority.rs', lines 37:33-37:35 -/
+@[reducible]
+def authority.ActScope.Insts.CoreCmpEq : core.cmp.Eq authority.ActScope := {
+  partialEqInst := authority.ActScope.Insts.CoreCmpPartialEqActScope
+  assert_fields_are_eq :=
+    authority.ActScope.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::authority::{impl core::clone::Clone for exact::authority::ClaimBasis}::clone]:
+    Source: 'exact/src/authority.rs', lines 64:9-64:14
+    Visibility: public -/
+def authority.ClaimBasis.Insts.CoreCloneClone.clone
+  (self : authority.ClaimBasis) : Result authority.ClaimBasis := do
+  match self with
+  | authority.ClaimBasis.Certified => ok authority.ClaimBasis.Certified
+  | authority.ClaimBasis.RiskBudgeted __self_0 =>
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
+    ok (authority.ClaimBasis.RiskBudgeted q)
+
+/-- Trait implementation: [exact::authority::{impl core::clone::Clone for exact::authority::ClaimBasis}]
+    Source: 'exact/src/authority.rs', lines 64:9-64:14 -/
+@[reducible]
+def authority.ClaimBasis.Insts.CoreCloneClone : core.clone.Clone
+  authority.ClaimBasis := {
+  clone := authority.ClaimBasis.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::authority::{impl core::cmp::PartialEq<exact::authority::ClaimBasis> for exact::authority::ClaimBasis}::eq]:
+    Source: 'exact/src/authority.rs', lines 64:16-64:25
+    Visibility: public -/
+def authority.ClaimBasis.Insts.CoreCmpPartialEqClaimBasis.eq
+  (self : authority.ClaimBasis) (other : authority.ClaimBasis) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | authority.ClaimBasis.Certified => ok true
+    | authority.ClaimBasis.RiskBudgeted __self_0 =>
+      match other with
+      | authority.ClaimBasis.Certified => ok true
+      | authority.ClaimBasis.RiskBudgeted __arg1_0 =>
+        num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
+  else ok false
+
+/-- Trait implementation: [exact::authority::{impl core::cmp::PartialEq<exact::authority::ClaimBasis> for exact::authority::ClaimBasis}]
+    Source: 'exact/src/authority.rs', lines 64:16-64:25 -/
+@[reducible]
+def authority.ClaimBasis.Insts.CoreCmpPartialEqClaimBasis : core.cmp.PartialEq
+  authority.ClaimBasis authority.ClaimBasis := {
+  eq := authority.ClaimBasis.Insts.CoreCmpPartialEqClaimBasis.eq
+}
+
+/-- Trait implementation: [exact::authority::{impl core::marker::StructuralPartialEq for exact::authority::ClaimBasis}]
+    Source: 'exact/src/authority.rs', lines 64:16-64:25 -/
+@[reducible]
+def authority.ClaimBasis.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq authority.ClaimBasis := {
+}
+
+/-- [exact::authority::{impl core::cmp::Eq for exact::authority::ClaimBasis}::assert_fields_are_eq]:
+    Source: 'exact/src/authority.rs', lines 64:27-64:29
+    Visibility: public -/
+def authority.ClaimBasis.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : authority.ClaimBasis) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::authority::{impl core::cmp::Eq for exact::authority::ClaimBasis}]
+    Source: 'exact/src/authority.rs', lines 64:27-64:29 -/
+@[reducible]
+def authority.ClaimBasis.Insts.CoreCmpEq : core.cmp.Eq authority.ClaimBasis
+  := {
+  partialEqInst := authority.ClaimBasis.Insts.CoreCmpPartialEqClaimBasis
+  assert_fields_are_eq :=
+    authority.ClaimBasis.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::authority::{impl core::clone::Clone for exact::authority::MandateBounds}::clone]:
+    Source: 'exact/src/authority.rs', lines 71:9-71:14
+    Visibility: public -/
+def authority.MandateBounds.Insts.CoreCloneClone.clone
+  (self : authority.MandateBounds) : Result authority.MandateBounds := do
+  let q ← num.Q.Insts.CoreCloneClone.clone self.max_loss
+  let q1 ← num.Q.Insts.CoreCloneClone.clone self.max_notional_per_act
+  let i ← lift (core.clone.impls.CloneU64.clone self.max_attempts)
+  let ub ← authority.UtcBucket.Insts.CoreCloneClone.clone self.valid_from
+  let ub1 ← authority.UtcBucket.Insts.CoreCloneClone.clone self.valid_until
+  let b ← lift (core.clone.impls.CloneBool.clone self.admits_risk_budgeted)
+  let q2 ← num.Q.Insts.CoreCloneClone.clone self.risk_budget_limit
+  ok
+    {
+      max_loss := q,
+      max_notional_per_act := q1,
+      max_attempts := i,
+      valid_from := ub,
+      valid_until := ub1,
+      admits_risk_budgeted := b,
+      risk_budget_limit := q2
+    }
+
+/-- Trait implementation: [exact::authority::{impl core::clone::Clone for exact::authority::MandateBounds}]
+    Source: 'exact/src/authority.rs', lines 71:9-71:14 -/
+@[reducible]
+def authority.MandateBounds.Insts.CoreCloneClone : core.clone.Clone
+  authority.MandateBounds := {
+  clone := authority.MandateBounds.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::authority::{impl core::cmp::PartialEq<exact::authority::MandateBounds> for exact::authority::MandateBounds}::eq]:
+    Source: 'exact/src/authority.rs', lines 71:16-71:25
+    Visibility: public -/
+def authority.MandateBounds.Insts.CoreCmpPartialEqMandateBounds.eq
+  (self : authority.MandateBounds) (other : authority.MandateBounds) :
+  Result Bool
+  := do
+  if self.max_attempts = other.max_attempts
+  then
+    if self.admits_risk_budgeted = other.admits_risk_budgeted
+    then
+      let b ← num.Q.Insts.CoreCmpPartialEqQ.eq self.max_loss other.max_loss
+      if b
+      then
+        let b1 ←
+          num.Q.Insts.CoreCmpPartialEqQ.eq self.max_notional_per_act
+            other.max_notional_per_act
+        if b1
+        then
+          let b2 ←
+            authority.UtcBucket.Insts.CoreCmpPartialEqUtcBucket.eq
+              self.valid_from other.valid_from
+          if b2
+          then
+            let b3 ←
+              authority.UtcBucket.Insts.CoreCmpPartialEqUtcBucket.eq
+                self.valid_until other.valid_until
+            if b3
+            then
+              num.Q.Insts.CoreCmpPartialEqQ.eq self.risk_budget_limit
+                other.risk_budget_limit
+            else ok false
+          else ok false
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- Trait implementation: [exact::authority::{impl core::cmp::PartialEq<exact::authority::MandateBounds> for exact::authority::MandateBounds}]
+    Source: 'exact/src/authority.rs', lines 71:16-71:25 -/
+@[reducible]
+def authority.MandateBounds.Insts.CoreCmpPartialEqMandateBounds :
+  core.cmp.PartialEq authority.MandateBounds authority.MandateBounds := {
+  eq := authority.MandateBounds.Insts.CoreCmpPartialEqMandateBounds.eq
+}
+
+/-- Trait implementation: [exact::authority::{impl core::marker::StructuralPartialEq for exact::authority::MandateBounds}]
+    Source: 'exact/src/authority.rs', lines 71:16-71:25 -/
+@[reducible]
+def authority.MandateBounds.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq authority.MandateBounds := {
+}
+
+/-- [exact::authority::{impl core::cmp::Eq for exact::authority::MandateBounds}::assert_fields_are_eq]:
+    Source: 'exact/src/authority.rs', lines 71:27-71:29
+    Visibility: public -/
+def authority.MandateBounds.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : authority.MandateBounds) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::authority::{impl core::cmp::Eq for exact::authority::MandateBounds}]
+    Source: 'exact/src/authority.rs', lines 71:27-71:29 -/
+@[reducible]
+def authority.MandateBounds.Insts.CoreCmpEq : core.cmp.Eq
+  authority.MandateBounds := {
+  partialEqInst := authority.MandateBounds.Insts.CoreCmpPartialEqMandateBounds
+  assert_fields_are_eq :=
+    authority.MandateBounds.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::authority::{impl core::clone::Clone for exact::authority::Mandate}::clone]:
+    Source: 'exact/src/authority.rs', lines 83:9-83:14
+    Visibility: public -/
+def authority.Mandate.Insts.CoreCloneClone.clone
+  (self : authority.Mandate) : Result authority.Mandate := do
+  let i ← lift (core.clone.impls.CloneU64.clone self.mandate_id)
+  let i1 ← lift (core.clone.impls.CloneU64.clone self.issuer_id)
+  let i2 ← lift (core.clone.impls.CloneU64.clone self.issued_at_cut)
+  let v ←
+    alloc.vec.CloneVec.clone authority.ActScope.Insts.CoreCloneClone
+      self.covered_acts
+  let mb ← authority.MandateBounds.Insts.CoreCloneClone.clone self.bounds
+  ok
+    {
+      mandate_id := i,
+      issuer_id := i1,
+      issued_at_cut := i2,
+      covered_acts := v,
+      bounds := mb
+    }
+
+/-- Trait implementation: [exact::authority::{impl core::clone::Clone for exact::authority::Mandate}]
+    Source: 'exact/src/authority.rs', lines 83:9-83:14 -/
+@[reducible]
+def authority.Mandate.Insts.CoreCloneClone : core.clone.Clone authority.Mandate
+  := {
+  clone := authority.Mandate.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::authority::{impl core::cmp::PartialEq<exact::authority::Mandate> for exact::authority::Mandate}::eq]:
+    Source: 'exact/src/authority.rs', lines 83:16-83:25
+    Visibility: public -/
+def authority.Mandate.Insts.CoreCmpPartialEqMandate.eq
+  (self : authority.Mandate) (other : authority.Mandate) : Result Bool := do
+  if self.mandate_id = other.mandate_id
+  then
+    if self.issuer_id = other.issuer_id
+    then
+      if self.issued_at_cut = other.issued_at_cut
+      then
+        let b ←
+          alloc.vec.partial_eq.PartialEqVec.eq
+            authority.ActScope.Insts.CoreCmpPartialEqActScope self.covered_acts
+            other.covered_acts
+        if b
+        then
+          authority.MandateBounds.Insts.CoreCmpPartialEqMandateBounds.eq
+            self.bounds other.bounds
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- Trait implementation: [exact::authority::{impl core::cmp::PartialEq<exact::authority::Mandate> for exact::authority::Mandate}]
+    Source: 'exact/src/authority.rs', lines 83:16-83:25 -/
+@[reducible]
+def authority.Mandate.Insts.CoreCmpPartialEqMandate : core.cmp.PartialEq
+  authority.Mandate authority.Mandate := {
+  eq := authority.Mandate.Insts.CoreCmpPartialEqMandate.eq
+}
+
+/-- Trait implementation: [exact::authority::{impl core::marker::StructuralPartialEq for exact::authority::Mandate}]
+    Source: 'exact/src/authority.rs', lines 83:16-83:25 -/
+@[reducible]
+def authority.Mandate.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq authority.Mandate := {
+}
+
+/-- [exact::authority::{impl core::cmp::Eq for exact::authority::Mandate}::assert_fields_are_eq]:
+    Source: 'exact/src/authority.rs', lines 83:27-83:29
+    Visibility: public -/
+def authority.Mandate.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : authority.Mandate) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::authority::{impl core::cmp::Eq for exact::authority::Mandate}]
+    Source: 'exact/src/authority.rs', lines 83:27-83:29 -/
+@[reducible]
+def authority.Mandate.Insts.CoreCmpEq : core.cmp.Eq authority.Mandate := {
+  partialEqInst := authority.Mandate.Insts.CoreCmpPartialEqMandate
+  assert_fields_are_eq :=
+    authority.Mandate.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::authority::{impl core::clone::Clone for exact::authority::StopScope}::clone]:
+    Source: 'exact/src/authority.rs', lines 93:9-93:14
+    Visibility: public -/
+def authority.StopScope.Insts.CoreCloneClone.clone
+  (self : authority.StopScope) : Result authority.StopScope := do
+  ok self
+
+/-- Trait implementation: [exact::authority::{impl core::clone::Clone for exact::authority::StopScope}]
+    Source: 'exact/src/authority.rs', lines 93:9-93:14 -/
+@[reducible]
+def authority.StopScope.Insts.CoreCloneClone : core.clone.Clone
+  authority.StopScope := {
+  clone := authority.StopScope.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::authority::{impl core::marker::Copy for exact::authority::StopScope}]
+    Source: 'exact/src/authority.rs', lines 93:16-93:20 -/
+@[reducible]
+def authority.StopScope.Insts.CoreMarkerCopy : core.marker.Copy
+  authority.StopScope := {
+  cloneInst := authority.StopScope.Insts.CoreCloneClone
+}
+
+/-- [exact::authority::{impl core::cmp::PartialEq<exact::authority::StopScope> for exact::authority::StopScope}::eq]:
+    Source: 'exact/src/authority.rs', lines 93:22-93:31
+    Visibility: public -/
+def authority.StopScope.Insts.CoreCmpPartialEqStopScope.eq
+  (self : authority.StopScope) (other : authority.StopScope) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | authority.StopScope.AllAccounts => ok true
+    | authority.StopScope.Account __self_0 =>
+      match other with
+      | authority.StopScope.AllAccounts => ok true
+      | authority.StopScope.Account __arg1_0 =>
+        lift (core.cmp.impls.PartialEqU64.eq __self_0 __arg1_0)
+      | authority.StopScope.Route _ => ok true
+    | authority.StopScope.Route __self_0 =>
+      match other with
+      | authority.StopScope.AllAccounts => ok true
+      | authority.StopScope.Account _ => ok true
+      | authority.StopScope.Route __arg1_0 =>
+        lift (core.cmp.impls.PartialEqU64.eq __self_0 __arg1_0)
+  else ok false
+
+/-- Trait implementation: [exact::authority::{impl core::cmp::PartialEq<exact::authority::StopScope> for exact::authority::StopScope}]
+    Source: 'exact/src/authority.rs', lines 93:22-93:31 -/
+@[reducible]
+def authority.StopScope.Insts.CoreCmpPartialEqStopScope : core.cmp.PartialEq
+  authority.StopScope authority.StopScope := {
+  eq := authority.StopScope.Insts.CoreCmpPartialEqStopScope.eq
+}
+
+/-- Trait implementation: [exact::authority::{impl core::marker::StructuralPartialEq for exact::authority::StopScope}]
+    Source: 'exact/src/authority.rs', lines 93:22-93:31 -/
+@[reducible]
+def authority.StopScope.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq authority.StopScope := {
+}
+
+/-- [exact::authority::{impl core::cmp::Eq for exact::authority::StopScope}::assert_fields_are_eq]:
+    Source: 'exact/src/authority.rs', lines 93:33-93:35
+    Visibility: public -/
+def authority.StopScope.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : authority.StopScope) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::authority::{impl core::cmp::Eq for exact::authority::StopScope}]
+    Source: 'exact/src/authority.rs', lines 93:33-93:35 -/
+@[reducible]
+def authority.StopScope.Insts.CoreCmpEq : core.cmp.Eq authority.StopScope := {
+  partialEqInst := authority.StopScope.Insts.CoreCmpPartialEqStopScope
+  assert_fields_are_eq :=
+    authority.StopScope.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::authority::{exact::authority::StopScope}::covers_act]:
+    Source: 'exact/src/authority.rs', lines 101:4-125:5
+    Visibility: public -/
+def authority.StopScope.covers_act
+  (self : authority.StopScope) (act : authority.ActScope) : Result Bool := do
+  match self with
+  | authority.StopScope.AllAccounts => ok true
+  | authority.StopScope.Account account_id =>
+    match act with
+    | authority.ActScope.OrderOnRoute acc _ _ _ => ok (acc = account_id)
+    | authority.ActScope.TransferOnRail _ from_account_id to_account_id _ =>
+      if from_account_id = account_id
+      then ok true
+      else ok (to_account_id = account_id)
+    | authority.ActScope.Exercise acc _ _ => ok (acc = account_id)
+    | authority.ActScope.DeskWork _ _ => ok false
+  | authority.StopScope.Route route_id =>
+    match act with
+    | authority.ActScope.OrderOnRoute _ rid _ _ => ok (rid = route_id)
+    | authority.ActScope.TransferOnRail _ _ _ _ => ok false
+    | authority.ActScope.Exercise _ _ _ => ok false
+    | authority.ActScope.DeskWork _ _ => ok false
+
+/-- [exact::authority::{impl core::clone::Clone for exact::authority::StopInstruction}::clone]:
+    Source: 'exact/src/authority.rs', lines 129:9-129:14
+    Visibility: public -/
+def authority.StopInstruction.Insts.CoreCloneClone.clone
+  (self : authority.StopInstruction) : Result authority.StopInstruction := do
+  ok self
+
+/-- Trait implementation: [exact::authority::{impl core::clone::Clone for exact::authority::StopInstruction}]
+    Source: 'exact/src/authority.rs', lines 129:9-129:14 -/
+@[reducible]
+def authority.StopInstruction.Insts.CoreCloneClone : core.clone.Clone
+  authority.StopInstruction := {
+  clone := authority.StopInstruction.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::authority::{impl core::marker::Copy for exact::authority::StopInstruction}]
+    Source: 'exact/src/authority.rs', lines 129:16-129:20 -/
+@[reducible]
+def authority.StopInstruction.Insts.CoreMarkerCopy : core.marker.Copy
+  authority.StopInstruction := {
+  cloneInst := authority.StopInstruction.Insts.CoreCloneClone
+}
+
+/-- [exact::authority::{impl core::cmp::PartialEq<exact::authority::StopInstruction> for exact::authority::StopInstruction}::eq]:
+    Source: 'exact/src/authority.rs', lines 129:22-129:31
+    Visibility: public -/
+def authority.StopInstruction.Insts.CoreCmpPartialEqStopInstruction.eq
+  (self : authority.StopInstruction) (other : authority.StopInstruction) :
+  Result Bool
+  := do
+  if self.stop_id = other.stop_id
+  then
+    if self.issuer_id = other.issuer_id
+    then
+      if self.issued_at_cut = other.issued_at_cut
+      then
+        authority.StopScope.Insts.CoreCmpPartialEqStopScope.eq self.scope
+          other.scope
+      else ok false
+    else ok false
+  else ok false
+
+/-- Trait implementation: [exact::authority::{impl core::cmp::PartialEq<exact::authority::StopInstruction> for exact::authority::StopInstruction}]
+    Source: 'exact/src/authority.rs', lines 129:22-129:31 -/
+@[reducible]
+def authority.StopInstruction.Insts.CoreCmpPartialEqStopInstruction :
+  core.cmp.PartialEq authority.StopInstruction authority.StopInstruction := {
+  eq := authority.StopInstruction.Insts.CoreCmpPartialEqStopInstruction.eq
+}
+
+/-- Trait implementation: [exact::authority::{impl core::marker::StructuralPartialEq for exact::authority::StopInstruction}]
+    Source: 'exact/src/authority.rs', lines 129:22-129:31 -/
+@[reducible]
+def authority.StopInstruction.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq authority.StopInstruction := {
+}
+
+/-- [exact::authority::{impl core::cmp::Eq for exact::authority::StopInstruction}::assert_fields_are_eq]:
+    Source: 'exact/src/authority.rs', lines 129:33-129:35
+    Visibility: public -/
+def authority.StopInstruction.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : authority.StopInstruction) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::authority::{impl core::cmp::Eq for exact::authority::StopInstruction}]
+    Source: 'exact/src/authority.rs', lines 129:33-129:35 -/
+@[reducible]
+def authority.StopInstruction.Insts.CoreCmpEq : core.cmp.Eq
+  authority.StopInstruction := {
+  partialEqInst :=
+    authority.StopInstruction.Insts.CoreCmpPartialEqStopInstruction
+  assert_fields_are_eq :=
+    authority.StopInstruction.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::authority::{impl core::clone::Clone for exact::authority::DistressedRecoveryMandate}::clone]:
+    Source: 'exact/src/authority.rs', lines 138:9-138:14
+    Visibility: public -/
+def authority.DistressedRecoveryMandate.Insts.CoreCloneClone.clone
+  (self : authority.DistressedRecoveryMandate) :
+  Result authority.DistressedRecoveryMandate
+  := do
+  let i ← lift (core.clone.impls.CloneU64.clone self.mandate_id)
+  let i1 ← lift (core.clone.impls.CloneU64.clone self.issuer_id)
+  let i2 ← lift (core.clone.impls.CloneU64.clone self.account_id)
+  let i3 ← lift (core.clone.impls.CloneU64.clone self.issued_at_cut)
+  let v ←
+    alloc.vec.CloneVec.clone authority.ActScope.Insts.CoreCloneClone
+      self.permitted_reductions
+  let q ← num.Q.Insts.CoreCloneClone.clone self.max_recovery_loss
+  let ub ← authority.UtcBucket.Insts.CoreCloneClone.clone self.valid_until
+  ok
+    {
+      mandate_id := i,
+      issuer_id := i1,
+      account_id := i2,
+      issued_at_cut := i3,
+      permitted_reductions := v,
+      max_recovery_loss := q,
+      valid_until := ub
+    }
+
+/-- Trait implementation: [exact::authority::{impl core::clone::Clone for exact::authority::DistressedRecoveryMandate}]
+    Source: 'exact/src/authority.rs', lines 138:9-138:14 -/
+@[reducible]
+def authority.DistressedRecoveryMandate.Insts.CoreCloneClone : core.clone.Clone
+  authority.DistressedRecoveryMandate := {
+  clone := authority.DistressedRecoveryMandate.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::authority::{impl core::cmp::PartialEq<exact::authority::DistressedRecoveryMandate> for exact::authority::DistressedRecoveryMandate}::eq]:
+    Source: 'exact/src/authority.rs', lines 138:16-138:25
+    Visibility: public -/
+def
+  authority.DistressedRecoveryMandate.Insts.CoreCmpPartialEqDistressedRecoveryMandate.eq
+  (self : authority.DistressedRecoveryMandate)
+  (other : authority.DistressedRecoveryMandate) :
+  Result Bool
+  := do
+  if self.mandate_id = other.mandate_id
+  then
+    if self.issuer_id = other.issuer_id
+    then
+      if self.account_id = other.account_id
+      then
+        if self.issued_at_cut = other.issued_at_cut
+        then
+          let b ←
+            alloc.vec.partial_eq.PartialEqVec.eq
+              authority.ActScope.Insts.CoreCmpPartialEqActScope
+              self.permitted_reductions other.permitted_reductions
+          if b
+          then
+            let b1 ←
+              num.Q.Insts.CoreCmpPartialEqQ.eq self.max_recovery_loss
+                other.max_recovery_loss
+            if b1
+            then
+              authority.UtcBucket.Insts.CoreCmpPartialEqUtcBucket.eq
+                self.valid_until other.valid_until
+            else ok false
+          else ok false
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- Trait implementation: [exact::authority::{impl core::cmp::PartialEq<exact::authority::DistressedRecoveryMandate> for exact::authority::DistressedRecoveryMandate}]
+    Source: 'exact/src/authority.rs', lines 138:16-138:25 -/
+@[reducible]
+def
+  authority.DistressedRecoveryMandate.Insts.CoreCmpPartialEqDistressedRecoveryMandate
+  : core.cmp.PartialEq authority.DistressedRecoveryMandate
+  authority.DistressedRecoveryMandate := {
+  eq :=
+    authority.DistressedRecoveryMandate.Insts.CoreCmpPartialEqDistressedRecoveryMandate.eq
+}
+
+/-- Trait implementation: [exact::authority::{impl core::marker::StructuralPartialEq for exact::authority::DistressedRecoveryMandate}]
+    Source: 'exact/src/authority.rs', lines 138:16-138:25 -/
+@[reducible]
+def authority.DistressedRecoveryMandate.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq authority.DistressedRecoveryMandate := {
+}
+
+/-- [exact::authority::{impl core::cmp::Eq for exact::authority::DistressedRecoveryMandate}::assert_fields_are_eq]:
+    Source: 'exact/src/authority.rs', lines 138:27-138:29
+    Visibility: public -/
+def authority.DistressedRecoveryMandate.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : authority.DistressedRecoveryMandate) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::authority::{impl core::cmp::Eq for exact::authority::DistressedRecoveryMandate}]
+    Source: 'exact/src/authority.rs', lines 138:27-138:29 -/
+@[reducible]
+def authority.DistressedRecoveryMandate.Insts.CoreCmpEq : core.cmp.Eq
+  authority.DistressedRecoveryMandate := {
+  partialEqInst :=
+    authority.DistressedRecoveryMandate.Insts.CoreCmpPartialEqDistressedRecoveryMandate
+  assert_fields_are_eq :=
+    authority.DistressedRecoveryMandate.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::authority::{impl core::clone::Clone for exact::authority::MandateUsage}::clone]:
+    Source: 'exact/src/authority.rs', lines 150:9-150:14
+    Visibility: public -/
+def authority.MandateUsage.Insts.CoreCloneClone.clone
+  (self : authority.MandateUsage) : Result authority.MandateUsage := do
+  let i ← lift (core.clone.impls.CloneU64.clone self.mandate_id)
+  let i1 ← lift (core.clone.impls.CloneU64.clone self.attempts_used)
+  let q ← num.Q.Insts.CoreCloneClone.clone self.cumulative_worst_loss
+  ok { mandate_id := i, attempts_used := i1, cumulative_worst_loss := q }
+
+/-- Trait implementation: [exact::authority::{impl core::clone::Clone for exact::authority::MandateUsage}]
+    Source: 'exact/src/authority.rs', lines 150:9-150:14 -/
+@[reducible]
+def authority.MandateUsage.Insts.CoreCloneClone : core.clone.Clone
+  authority.MandateUsage := {
+  clone := authority.MandateUsage.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::authority::{impl core::cmp::PartialEq<exact::authority::MandateUsage> for exact::authority::MandateUsage}::eq]:
+    Source: 'exact/src/authority.rs', lines 150:16-150:25
+    Visibility: public -/
+def authority.MandateUsage.Insts.CoreCmpPartialEqMandateUsage.eq
+  (self : authority.MandateUsage) (other : authority.MandateUsage) :
+  Result Bool
+  := do
+  if self.mandate_id = other.mandate_id
+  then
+    if self.attempts_used = other.attempts_used
+    then
+      num.Q.Insts.CoreCmpPartialEqQ.eq self.cumulative_worst_loss
+        other.cumulative_worst_loss
+    else ok false
+  else ok false
+
+/-- Trait implementation: [exact::authority::{impl core::cmp::PartialEq<exact::authority::MandateUsage> for exact::authority::MandateUsage}]
+    Source: 'exact/src/authority.rs', lines 150:16-150:25 -/
+@[reducible]
+def authority.MandateUsage.Insts.CoreCmpPartialEqMandateUsage :
+  core.cmp.PartialEq authority.MandateUsage authority.MandateUsage := {
+  eq := authority.MandateUsage.Insts.CoreCmpPartialEqMandateUsage.eq
+}
+
+/-- Trait implementation: [exact::authority::{impl core::marker::StructuralPartialEq for exact::authority::MandateUsage}]
+    Source: 'exact/src/authority.rs', lines 150:16-150:25 -/
+@[reducible]
+def authority.MandateUsage.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq authority.MandateUsage := {
+}
+
+/-- [exact::authority::{impl core::cmp::Eq for exact::authority::MandateUsage}::assert_fields_are_eq]:
+    Source: 'exact/src/authority.rs', lines 150:27-150:29
+    Visibility: public -/
+def authority.MandateUsage.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : authority.MandateUsage) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::authority::{impl core::cmp::Eq for exact::authority::MandateUsage}]
+    Source: 'exact/src/authority.rs', lines 150:27-150:29 -/
+@[reducible]
+def authority.MandateUsage.Insts.CoreCmpEq : core.cmp.Eq authority.MandateUsage
+  := {
+  partialEqInst := authority.MandateUsage.Insts.CoreCmpPartialEqMandateUsage
+  assert_fields_are_eq :=
+    authority.MandateUsage.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::authority::{impl core::clone::Clone for exact::authority::AuthorityVerdict}::clone]:
+    Source: 'exact/src/authority.rs', lines 158:9-158:14
+    Visibility: public -/
+def authority.AuthorityVerdict.Insts.CoreCloneClone.clone
+  (self : authority.AuthorityVerdict) : Result authority.AuthorityVerdict := do
+  ok self
+
+/-- Trait implementation: [exact::authority::{impl core::clone::Clone for exact::authority::AuthorityVerdict}]
+    Source: 'exact/src/authority.rs', lines 158:9-158:14 -/
+@[reducible]
+def authority.AuthorityVerdict.Insts.CoreCloneClone : core.clone.Clone
+  authority.AuthorityVerdict := {
+  clone := authority.AuthorityVerdict.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::authority::{impl core::marker::Copy for exact::authority::AuthorityVerdict}]
+    Source: 'exact/src/authority.rs', lines 158:16-158:20 -/
+@[reducible]
+def authority.AuthorityVerdict.Insts.CoreMarkerCopy : core.marker.Copy
+  authority.AuthorityVerdict := {
+  cloneInst := authority.AuthorityVerdict.Insts.CoreCloneClone
+}
+
+/-- [exact::authority::{impl core::cmp::PartialEq<exact::authority::AuthorityVerdict> for exact::authority::AuthorityVerdict}::eq]:
+    Source: 'exact/src/authority.rs', lines 158:22-158:31
+    Visibility: public -/
+def authority.AuthorityVerdict.Insts.CoreCmpPartialEqAuthorityVerdict.eq
+  (self : authority.AuthorityVerdict) (other : authority.AuthorityVerdict) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | authority.AuthorityVerdict.AuthorizedLive __self_0 =>
+      match other with
+      | authority.AuthorityVerdict.AuthorizedLive __arg1_0 =>
+        lift (core.cmp.impls.PartialEqU64.eq __self_0 __arg1_0)
+      | authority.AuthorityVerdict.AuthorizedRecovery _ => ok true
+      | authority.AuthorityVerdict.RefusedBarredLineage => ok true
+      | authority.AuthorityVerdict.RefusedInvalidBounds => ok true
+      | authority.AuthorityVerdict.RefusedNoMatchingMandate => ok true
+      | authority.AuthorityVerdict.RefusedStopped => ok true
+      | authority.AuthorityVerdict.RefusedAttemptsExhausted => ok true
+      | authority.AuthorityVerdict.RefusedNotionalExceeded => ok true
+      | authority.AuthorityVerdict.RefusedLossCapExceeded => ok true
+      | authority.AuthorityVerdict.RefusedOutsideTimeWindow => ok true
+      | authority.AuthorityVerdict.RefusedRiskBudgetUnauthorized => ok true
+    | authority.AuthorityVerdict.AuthorizedRecovery __self_0 =>
+      match other with
+      | authority.AuthorityVerdict.AuthorizedLive _ => ok true
+      | authority.AuthorityVerdict.AuthorizedRecovery __arg1_0 =>
+        lift (core.cmp.impls.PartialEqU64.eq __self_0 __arg1_0)
+      | authority.AuthorityVerdict.RefusedBarredLineage => ok true
+      | authority.AuthorityVerdict.RefusedInvalidBounds => ok true
+      | authority.AuthorityVerdict.RefusedNoMatchingMandate => ok true
+      | authority.AuthorityVerdict.RefusedStopped => ok true
+      | authority.AuthorityVerdict.RefusedAttemptsExhausted => ok true
+      | authority.AuthorityVerdict.RefusedNotionalExceeded => ok true
+      | authority.AuthorityVerdict.RefusedLossCapExceeded => ok true
+      | authority.AuthorityVerdict.RefusedOutsideTimeWindow => ok true
+      | authority.AuthorityVerdict.RefusedRiskBudgetUnauthorized => ok true
+    | authority.AuthorityVerdict.RefusedBarredLineage => ok true
+    | authority.AuthorityVerdict.RefusedInvalidBounds => ok true
+    | authority.AuthorityVerdict.RefusedNoMatchingMandate => ok true
+    | authority.AuthorityVerdict.RefusedStopped => ok true
+    | authority.AuthorityVerdict.RefusedAttemptsExhausted => ok true
+    | authority.AuthorityVerdict.RefusedNotionalExceeded => ok true
+    | authority.AuthorityVerdict.RefusedLossCapExceeded => ok true
+    | authority.AuthorityVerdict.RefusedOutsideTimeWindow => ok true
+    | authority.AuthorityVerdict.RefusedRiskBudgetUnauthorized => ok true
+  else ok false
+
+/-- Trait implementation: [exact::authority::{impl core::cmp::PartialEq<exact::authority::AuthorityVerdict> for exact::authority::AuthorityVerdict}]
+    Source: 'exact/src/authority.rs', lines 158:22-158:31 -/
+@[reducible]
+def authority.AuthorityVerdict.Insts.CoreCmpPartialEqAuthorityVerdict :
+  core.cmp.PartialEq authority.AuthorityVerdict authority.AuthorityVerdict := {
+  eq := authority.AuthorityVerdict.Insts.CoreCmpPartialEqAuthorityVerdict.eq
+}
+
+/-- Trait implementation: [exact::authority::{impl core::marker::StructuralPartialEq for exact::authority::AuthorityVerdict}]
+    Source: 'exact/src/authority.rs', lines 158:22-158:31 -/
+@[reducible]
+def authority.AuthorityVerdict.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq authority.AuthorityVerdict := {
+}
+
+/-- [exact::authority::{impl core::cmp::Eq for exact::authority::AuthorityVerdict}::assert_fields_are_eq]:
+    Source: 'exact/src/authority.rs', lines 158:33-158:35
+    Visibility: public -/
+def authority.AuthorityVerdict.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : authority.AuthorityVerdict) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::authority::{impl core::cmp::Eq for exact::authority::AuthorityVerdict}]
+    Source: 'exact/src/authority.rs', lines 158:33-158:35 -/
+@[reducible]
+def authority.AuthorityVerdict.Insts.CoreCmpEq : core.cmp.Eq
+  authority.AuthorityVerdict := {
+  partialEqInst :=
+    authority.AuthorityVerdict.Insts.CoreCmpPartialEqAuthorityVerdict
+  assert_fields_are_eq :=
+    authority.AuthorityVerdict.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::authority::contains_act]: loop body 0:
+    Source: 'exact/src/authority.rs', lines 175:4-182:1 -/
+@[rust_loop_body]
+def authority.contains_act_loop.body
+  (list : Slice authority.ActScope) (target : authority.ActScope)
+  (i : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  let i1 := Slice.len list
+  if i < i1
+  then
+    let «as» ← Slice.index_usize list i
+    let b ←
+      authority.ActScope.Insts.CoreCmpPartialEqActScope.eq «as» target
+    if b
+    then ok (done true)
+    else let i2 ← i + 1#usize
+         ok (cont i2)
+  else ok (done false)
+
+/-- [exact::authority::contains_act]: loop 0:
+    Source: 'exact/src/authority.rs', lines 175:4-182:1 -/
+@[rust_loop]
+def authority.contains_act_loop
+  (list : Slice authority.ActScope) (target : authority.ActScope)
+  (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun i1 => authority.contains_act_loop.body list target i1)
+    i
+
+/-- [exact::authority::contains_act]:
+    Source: 'exact/src/authority.rs', lines 173:0-182:1 -/
+@[reducible]
+def authority.contains_act
+  (list : Slice authority.ActScope) (target : authority.ActScope) :
+  Result Bool
+  := do
+  authority.contains_act_loop list target 0#usize
+
+/-- [exact::authority::contains_u64]: loop body 0:
+    Source: 'exact/src/authority.rs', lines 186:4-193:1 -/
+@[rust_loop_body]
+def authority.contains_u64_loop.body
+  (list : Slice Std.U64) (target : Std.U64) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  let i1 := Slice.len list
+  if i < i1
+  then
+    let i2 ← Slice.index_usize list i
+    if i2 = target
+    then ok (done true)
+    else let i3 ← i + 1#usize
+         ok (cont i3)
+  else ok (done false)
+
+/-- [exact::authority::contains_u64]: loop 0:
+    Source: 'exact/src/authority.rs', lines 186:4-193:1 -/
+@[rust_loop]
+def authority.contains_u64_loop
+  (list : Slice Std.U64) (target : Std.U64) (i : Std.Usize) : Result Bool := do
+  loop
+    (fun i1 => authority.contains_u64_loop.body list target i1)
+    i
+
+/-- [exact::authority::contains_u64]:
+    Source: 'exact/src/authority.rs', lines 184:0-193:1 -/
+@[reducible]
+def authority.contains_u64
+  (list : Slice Std.U64) (target : Std.U64) : Result Bool := do
+  authority.contains_u64_loop list target 0#usize
+
+/-- [exact::authority::has_barred_lineage]: loop body 0:
+    Source: 'exact/src/authority.rs', lines 197:4-204:1 -/
+@[rust_loop_body]
+def authority.has_barred_lineage_loop.body
+  (act_lineage : Slice Std.U64) (barred_classes : Slice Std.U64)
+  (i : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  let i1 := Slice.len act_lineage
+  if i < i1
+  then
+    let i2 ← Slice.index_usize act_lineage i
+    let b ← authority.contains_u64 barred_classes i2
+    if b
+    then ok (done true)
+    else let i3 ← i + 1#usize
+         ok (cont i3)
+  else ok (done false)
+
+/-- [exact::authority::has_barred_lineage]: loop 0:
+    Source: 'exact/src/authority.rs', lines 197:4-204:1 -/
+@[rust_loop]
+def authority.has_barred_lineage_loop
+  (act_lineage : Slice Std.U64) (barred_classes : Slice Std.U64)
+  (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun i1 => authority.has_barred_lineage_loop.body act_lineage
+      barred_classes i1)
+    i
+
+/-- [exact::authority::has_barred_lineage]:
+    Source: 'exact/src/authority.rs', lines 195:0-204:1 -/
+@[reducible]
+def authority.has_barred_lineage
+  (act_lineage : Slice Std.U64) (barred_classes : Slice Std.U64) :
+  Result Bool
+  := do
+  authority.has_barred_lineage_loop act_lineage barred_classes 0#usize
+
+/-- [exact::authority::stop_active]: loop body 0:
+    Source: 'exact/src/authority.rs', lines 214:4-226:1 -/
+@[rust_loop_body]
+def authority.stop_active_loop.body
+  (principal_id : Std.U64) (stops : Slice authority.StopInstruction)
+  (mandate_issued_cut : Std.U64) (act : authority.ActScope)
+  (dispatch_cut : Std.U64) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  let i1 := Slice.len stops
+  if i < i1
+  then
+    let s ← Slice.index_usize stops i
+    if s.issuer_id = principal_id
+    then
+      if mandate_issued_cut <= s.issued_at_cut
+      then
+        if s.issued_at_cut <= dispatch_cut
+        then
+          let b ← authority.StopScope.covers_act s.scope act
+          if b
+          then ok (done true)
+          else let i2 ← i + 1#usize
+               ok (cont i2)
+        else let i2 ← i + 1#usize
+             ok (cont i2)
+      else let i2 ← i + 1#usize
+           ok (cont i2)
+    else let i2 ← i + 1#usize
+         ok (cont i2)
+  else ok (done false)
+
+/-- [exact::authority::stop_active]: loop 0:
+    Source: 'exact/src/authority.rs', lines 214:4-226:1 -/
+@[rust_loop]
+def authority.stop_active_loop
+  (principal_id : Std.U64) (stops : Slice authority.StopInstruction)
+  (mandate_issued_cut : Std.U64) (act : authority.ActScope)
+  (dispatch_cut : Std.U64) (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun i1 => authority.stop_active_loop.body principal_id stops
+      mandate_issued_cut act dispatch_cut i1)
+    i
+
+/-- [exact::authority::stop_active]:
+    Source: 'exact/src/authority.rs', lines 206:0-226:1 -/
+@[reducible]
+def authority.stop_active
+  (principal_id : Std.U64) (stops : Slice authority.StopInstruction)
+  (mandate_issued_cut : Std.U64) (act : authority.ActScope)
+  (dispatch_cut : Std.U64) :
+  Result Bool
+  := do
+  authority.stop_active_loop principal_id stops mandate_issued_cut act
+    dispatch_cut 0#usize
+
+/-- [exact::authority::lookup_usage]: loop body 0:
+    Source: 'exact/src/authority.rs', lines 230:4-240:1 -/
+@[rust_loop_body]
+def authority.lookup_usage_loop.body
+  (usages : Slice authority.MandateUsage) (mandate_id : Std.U64)
+  (i : Std.Usize) :
+  Result (ControlFlow Std.Usize (Std.U64 × num.Q))
+  := do
+  let i1 := Slice.len usages
+  if i < i1
+  then
+    let mu ← Slice.index_usize usages i
+    if mu.mandate_id = mandate_id
+    then
+      let q ← num.Q.Insts.CoreCloneClone.clone mu.cumulative_worst_loss
+      ok (done (mu.attempts_used, q))
+    else let i2 ← i + 1#usize
+         ok (cont i2)
+  else let q ← num.Q.zero
+       ok (done (0#u64, q))
+
+/-- [exact::authority::lookup_usage]: loop 0:
+    Source: 'exact/src/authority.rs', lines 230:4-240:1 -/
+@[rust_loop]
+def authority.lookup_usage_loop
+  (usages : Slice authority.MandateUsage) (mandate_id : Std.U64)
+  (i : Std.Usize) :
+  Result (Std.U64 × num.Q)
+  := do
+  loop
+    (fun i1 => authority.lookup_usage_loop.body usages mandate_id i1)
+    i
+
+/-- [exact::authority::lookup_usage]:
+    Source: 'exact/src/authority.rs', lines 228:0-240:1 -/
+@[reducible]
+def authority.lookup_usage
+  (usages : Slice authority.MandateUsage) (mandate_id : Std.U64) :
+  Result (Std.U64 × num.Q)
+  := do
+  authority.lookup_usage_loop usages mandate_id 0#usize
+
+/-- [exact::authority::q_le]:
+    Source: 'exact/src/authority.rs', lines 242:0-247:1 -/
+def authority.q_le (a : num.Q) (b : num.Q) : Result Bool := do
+  let c ← num.Q.compare a b
+  match c with
+  | num.Cmp.Less => ok true
+  | num.Cmp.Equal => ok true
+  | num.Cmp.Greater => ok false
+
+/-- [exact::num::{exact::num::Q}::is_negative]:
+    Source: 'exact/src/num.rs', lines 712:4-717:5
+    Visibility: public -/
+def num.Q.is_negative (self : num.Q) : Result Bool := do
+  match self.sign with
+  | num.Sign.NonNeg => ok false
+  | num.Sign.Neg => let b ← num.Mag.is_zero self.numer
+                    ok (¬ b)
+
+/-- [exact::authority::basis_admitted]:
+    Source: 'exact/src/authority.rs', lines 249:0-258:1 -/
+def authority.basis_admitted
+  (bounds : authority.MandateBounds) (basis : authority.ClaimBasis) :
+  Result Bool
+  := do
+  match basis with
+  | authority.ClaimBasis.Certified => ok true
+  | authority.ClaimBasis.RiskBudgeted downside_budget =>
+    if bounds.admits_risk_budgeted
+    then
+      let b ← num.Q.is_negative downside_budget
+      if b
+      then ok false
+      else authority.q_le downside_budget bounds.risk_budget_limit
+    else ok false
+
+/-- [exact::authority::check_single_mandate]:
+    Source: 'exact/src/authority.rs', lines 261:0-320:1 -/
+def authority.check_single_mandate
+  (principal_id : Std.U64) (m : authority.Mandate)
+  (stops : Slice authority.StopInstruction)
+  (usages : Slice authority.MandateUsage) (act : authority.ActScope)
+  (dispatch_cut : Std.U64) (dispatch_utc : authority.UtcBucket)
+  (act_notional : num.Q) (act_worst_loss : num.Q)
+  (basis : authority.ClaimBasis) (hard_cap_max_loss : num.Q) :
+  Result (Option authority.AuthorityVerdict)
+  := do
+  if m.issuer_id != principal_id
+  then ok none
+  else
+    if m.issued_at_cut > dispatch_cut
+    then ok none
+    else
+      let s := alloc.vec.Vec.deref m.covered_acts
+      let b ← authority.contains_act s act
+      if b
+      then
+        let b1 ← num.Q.is_negative m.bounds.max_loss
+        if b1
+        then ok (some authority.AuthorityVerdict.RefusedInvalidBounds)
+        else
+          let b2 ← num.Q.is_positive m.bounds.max_notional_per_act
+          if b2
+          then
+            if m.bounds.max_attempts = 0#u64
+            then ok (some authority.AuthorityVerdict.RefusedInvalidBounds)
+            else
+              let b3 ← authority.q_le m.bounds.max_loss hard_cap_max_loss
+              if b3
+              then
+                let b4 ←
+                  authority.stop_active principal_id stops m.issued_at_cut act
+                    dispatch_cut
+                if b4
+                then ok (some authority.AuthorityVerdict.RefusedStopped)
+                else
+                  let b5 ←
+                    authority.UtcBucket.starts_at_or_after dispatch_utc
+                      m.bounds.valid_from
+                  if b5
+                  then
+                    let b6 ←
+                      authority.UtcBucket.ends_at_or_before dispatch_utc
+                        m.bounds.valid_until
+                    if b6
+                    then
+                      let (attempts_used, cum_loss) ←
+                        authority.lookup_usage usages m.mandate_id
+                      if attempts_used >= m.bounds.max_attempts
+                      then
+                        ok (some
+                          authority.AuthorityVerdict.RefusedAttemptsExhausted)
+                      else
+                        let b7 ←
+                          authority.q_le act_notional
+                            m.bounds.max_notional_per_act
+                        if b7
+                        then
+                          let next_cum_loss ←
+                            num.Q.add cum_loss act_worst_loss
+                          let b8 ←
+                            authority.q_le next_cum_loss m.bounds.max_loss
+                          if b8
+                          then
+                            let b9 ← authority.basis_admitted m.bounds basis
+                            if b9
+                            then
+                              ok (some
+                                (authority.AuthorityVerdict.AuthorizedLive
+                                m.mandate_id))
+                            else
+                              ok (some
+                                authority.AuthorityVerdict.RefusedRiskBudgetUnauthorized)
+                          else
+                            ok (some
+                              authority.AuthorityVerdict.RefusedLossCapExceeded)
+                        else
+                          ok (some
+                            authority.AuthorityVerdict.RefusedNotionalExceeded)
+                    else
+                      ok (some
+                        authority.AuthorityVerdict.RefusedOutsideTimeWindow)
+                  else
+                    ok (some
+                      authority.AuthorityVerdict.RefusedOutsideTimeWindow)
+              else ok (some authority.AuthorityVerdict.RefusedInvalidBounds)
+          else ok (some authority.AuthorityVerdict.RefusedInvalidBounds)
+      else ok none
+
+/-- [exact::authority::check_live_dispatch_authorized]: loop body 0:
+    Source: 'exact/src/authority.rs', lines 351:4-375:1
+    Visibility: public -/
+@[rust_loop_body]
+def authority.check_live_dispatch_authorized_loop.body
+  (principal_id : Std.U64) (mandates : Slice authority.Mandate)
+  (stops : Slice authority.StopInstruction)
+  (usages : Slice authority.MandateUsage) (act : authority.ActScope)
+  (dispatch_cut : Std.U64) (dispatch_utc : authority.UtcBucket)
+  (act_notional : num.Q) (act_worst_loss : num.Q)
+  (basis : authority.ClaimBasis) (hard_cap_max_loss : num.Q)
+  (first_failure : authority.AuthorityVerdict) (i : Std.Usize) :
+  Result (ControlFlow (authority.AuthorityVerdict × Std.Usize)
+    authority.AuthorityVerdict)
+  := do
+  let i1 := Slice.len mandates
+  if i < i1
+  then
+    let m ← Slice.index_usize mandates i
+    let i2 ← i + 1#usize
+    let o ←
+      authority.check_single_mandate principal_id m stops usages act
+        dispatch_cut dispatch_utc act_notional act_worst_loss basis
+        hard_cap_max_loss
+    match o with
+    | none => ok (cont (first_failure, i2))
+    | some verdict =>
+      let b ←
+        match verdict with
+        | authority.AuthorityVerdict.AuthorizedLive _ => ok true
+        | authority.AuthorityVerdict.AuthorizedRecovery _ => ok false
+        | authority.AuthorityVerdict.RefusedBarredLineage => ok false
+        | authority.AuthorityVerdict.RefusedInvalidBounds => ok false
+        | authority.AuthorityVerdict.RefusedNoMatchingMandate => ok false
+        | authority.AuthorityVerdict.RefusedStopped => ok false
+        | authority.AuthorityVerdict.RefusedAttemptsExhausted => ok false
+        | authority.AuthorityVerdict.RefusedNotionalExceeded => ok false
+        | authority.AuthorityVerdict.RefusedLossCapExceeded => ok false
+        | authority.AuthorityVerdict.RefusedOutsideTimeWindow => ok false
+        | authority.AuthorityVerdict.RefusedRiskBudgetUnauthorized => ok false
+      if b
+      then ok (done verdict)
+      else ok (cont (verdict, i2))
+  else ok (done first_failure)
+
+/-- [exact::authority::check_live_dispatch_authorized]: loop 0:
+    Source: 'exact/src/authority.rs', lines 351:4-375:1
+    Visibility: public -/
+@[rust_loop]
+def authority.check_live_dispatch_authorized_loop
+  (principal_id : Std.U64) (mandates : Slice authority.Mandate)
+  (stops : Slice authority.StopInstruction)
+  (usages : Slice authority.MandateUsage) (act : authority.ActScope)
+  (dispatch_cut : Std.U64) (dispatch_utc : authority.UtcBucket)
+  (act_notional : num.Q) (act_worst_loss : num.Q)
+  (basis : authority.ClaimBasis) (hard_cap_max_loss : num.Q)
+  (first_failure : authority.AuthorityVerdict) (i : Std.Usize) :
+  Result authority.AuthorityVerdict
+  := do
+  loop
+    (fun (first_failure1, i1) =>
+      authority.check_live_dispatch_authorized_loop.body principal_id mandates
+      stops usages act dispatch_cut dispatch_utc act_notional act_worst_loss
+      basis hard_cap_max_loss first_failure1 i1)
+    (first_failure, i)
+
+/-- [exact::authority::check_live_dispatch_authorized]:
+    Source: 'exact/src/authority.rs', lines 326:0-375:1
+    Visibility: public -/
+def authority.check_live_dispatch_authorized
+  (principal_id : Std.U64) (mandates : Slice authority.Mandate)
+  (stops : Slice authority.StopInstruction)
+  (usages : Slice authority.MandateUsage) (act : authority.ActScope)
+  (dispatch_cut : Std.U64) (dispatch_utc : authority.UtcBucket)
+  (act_notional : num.Q) (act_worst_loss : num.Q)
+  (basis : authority.ClaimBasis) (act_lineage : Slice Std.U64)
+  (barred_classes : Slice Std.U64) (hard_cap_max_loss : num.Q) :
+  Result authority.AuthorityVerdict
+  := do
+  let b ← authority.has_barred_lineage act_lineage barred_classes
+  if b
+  then ok authority.AuthorityVerdict.RefusedBarredLineage
+  else
+    let b1 ← num.Q.is_negative act_notional
+    if b1
+    then ok authority.AuthorityVerdict.RefusedInvalidBounds
+    else
+      let b2 ← num.Q.is_negative act_worst_loss
+      if b2
+      then ok authority.AuthorityVerdict.RefusedInvalidBounds
+      else
+        let b3 ← num.Q.is_negative hard_cap_max_loss
+        if b3
+        then ok authority.AuthorityVerdict.RefusedInvalidBounds
+        else
+          authority.check_live_dispatch_authorized_loop principal_id mandates
+            stops usages act dispatch_cut dispatch_utc act_notional
+            act_worst_loss basis hard_cap_max_loss
+            authority.AuthorityVerdict.RefusedNoMatchingMandate 0#usize
+
+/-- [exact::authority::check_recovery_dispatch_authorized]: loop body 0:
+    Source: 'exact/src/authority.rs', lines 392:4-409:1
+    Visibility: public -/
+@[rust_loop_body]
+def authority.check_recovery_dispatch_authorized_loop.body
+  (principal_id : Std.U64)
+  (recovery_mandates : Slice authority.DistressedRecoveryMandate)
+  (account_id : Std.U64) (act : authority.ActScope) (dispatch_cut : Std.U64)
+  (dispatch_utc : authority.UtcBucket) (recovery_loss : num.Q) (i : Std.Usize)
+  :
+  Result (ControlFlow Std.Usize authority.AuthorityVerdict)
+  := do
+  let i1 := Slice.len recovery_mandates
+  if i < i1
+  then
+    let rm ← Slice.index_usize recovery_mandates i
+    let i2 ← i + 1#usize
+    if rm.issuer_id = principal_id
+    then
+      if rm.account_id = account_id
+      then
+        if rm.issued_at_cut <= dispatch_cut
+        then
+          let s := alloc.vec.Vec.deref rm.permitted_reductions
+          let b ← authority.contains_act s act
+          if b
+          then
+            let b1 ← num.Q.is_negative rm.max_recovery_loss
+            if b1
+            then ok (cont i2)
+            else
+              let b2 ← authority.q_le recovery_loss rm.max_recovery_loss
+              if b2
+              then
+                let b3 ←
+                  authority.UtcBucket.ends_at_or_before dispatch_utc
+                    rm.valid_until
+                if b3
+                then
+                  ok (done (authority.AuthorityVerdict.AuthorizedRecovery
+                    rm.mandate_id))
+                else ok (cont i2)
+              else ok (cont i2)
+          else ok (cont i2)
+        else ok (cont i2)
+      else ok (cont i2)
+    else ok (cont i2)
+  else ok (done authority.AuthorityVerdict.RefusedNoMatchingMandate)
+
+/-- [exact::authority::check_recovery_dispatch_authorized]: loop 0:
+    Source: 'exact/src/authority.rs', lines 392:4-409:1
+    Visibility: public -/
+@[rust_loop]
+def authority.check_recovery_dispatch_authorized_loop
+  (principal_id : Std.U64)
+  (recovery_mandates : Slice authority.DistressedRecoveryMandate)
+  (account_id : Std.U64) (act : authority.ActScope) (dispatch_cut : Std.U64)
+  (dispatch_utc : authority.UtcBucket) (recovery_loss : num.Q) (i : Std.Usize)
+  :
+  Result authority.AuthorityVerdict
+  := do
+  loop
+    (fun i1 => authority.check_recovery_dispatch_authorized_loop.body
+      principal_id recovery_mandates account_id act dispatch_cut dispatch_utc
+      recovery_loss i1)
+    i
+
+/-- [exact::authority::check_recovery_dispatch_authorized]:
+    Source: 'exact/src/authority.rs', lines 379:0-409:1
+    Visibility: public -/
+def authority.check_recovery_dispatch_authorized
+  (principal_id : Std.U64)
+  (recovery_mandates : Slice authority.DistressedRecoveryMandate)
+  (account_id : Std.U64) (act : authority.ActScope) (dispatch_cut : Std.U64)
+  (dispatch_utc : authority.UtcBucket) (recovery_loss : num.Q) :
+  Result authority.AuthorityVerdict
+  := do
+  let b ← num.Q.is_negative recovery_loss
+  if b
+  then ok authority.AuthorityVerdict.RefusedInvalidBounds
+  else
+    authority.check_recovery_dispatch_authorized_loop principal_id
+      recovery_mandates account_id act dispatch_cut dispatch_utc recovery_loss
+      0#usize
+
+/-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CheckerVerdict}::clone]:
+    Source: 'exact/src/certificate.rs', lines 12:9-12:14
+    Visibility: public -/
+def certificate.CheckerVerdict.Insts.CoreCloneClone.clone
+  (self : certificate.CheckerVerdict) : Result certificate.CheckerVerdict := do
+  match self with
+  | certificate.CheckerVerdict.CertifiedEstablished __self_0 =>
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
+    ok (certificate.CheckerVerdict.CertifiedEstablished q)
+  | certificate.CheckerVerdict.RiskBudgetedEstablished __self_0 __self_1 =>
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
+    let q1 ← num.Q.Insts.CoreCloneClone.clone __self_1
+    ok (certificate.CheckerVerdict.RiskBudgetedEstablished q q1)
+  | certificate.CheckerVerdict.Refuted __self_0 __self_1 __self_2 =>
+    let i ← lift (core.clone.impls.CloneU64.clone __self_0)
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_1
+    let q1 ← num.Q.Insts.CoreCloneClone.clone __self_2
+    ok (certificate.CheckerVerdict.Refuted i q q1)
+  | certificate.CheckerVerdict.RejectedMissingEvidence __self_0 =>
+    let i ← lift (core.clone.impls.CloneU64.clone __self_0)
+    ok (certificate.CheckerVerdict.RejectedMissingEvidence i)
+
+/-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::CheckerVerdict}]
+    Source: 'exact/src/certificate.rs', lines 12:9-12:14 -/
+@[reducible]
+def certificate.CheckerVerdict.Insts.CoreCloneClone : core.clone.Clone
+  certificate.CheckerVerdict := {
+  clone := certificate.CheckerVerdict.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CheckerVerdict> for exact::certificate::CheckerVerdict}::eq]:
+    Source: 'exact/src/certificate.rs', lines 12:16-12:25
+    Visibility: public -/
+def certificate.CheckerVerdict.Insts.CoreCmpPartialEqCheckerVerdict.eq
+  (self : certificate.CheckerVerdict) (other : certificate.CheckerVerdict) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | certificate.CheckerVerdict.CertifiedEstablished __self_0 =>
+      match other with
+      | certificate.CheckerVerdict.CertifiedEstablished __arg1_0 =>
+        num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
+      | certificate.CheckerVerdict.RiskBudgetedEstablished _ _ => fail panic
+      | certificate.CheckerVerdict.Refuted _ _ _ => fail panic
+      | certificate.CheckerVerdict.RejectedMissingEvidence _ => fail panic
+    | certificate.CheckerVerdict.RiskBudgetedEstablished __self_0 __self_1 =>
+      match other with
+      | certificate.CheckerVerdict.CertifiedEstablished _ => fail panic
+      | certificate.CheckerVerdict.RiskBudgetedEstablished __arg1_0 __arg1_1 =>
+        let b ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
+        if b
+        then num.Q.Insts.CoreCmpPartialEqQ.eq __self_1 __arg1_1
+        else ok false
+      | certificate.CheckerVerdict.Refuted _ _ _ => fail panic
+      | certificate.CheckerVerdict.RejectedMissingEvidence _ => fail panic
+    | certificate.CheckerVerdict.Refuted __self_0 __self_1 __self_2 =>
+      match other with
+      | certificate.CheckerVerdict.CertifiedEstablished _ => fail panic
+      | certificate.CheckerVerdict.RiskBudgetedEstablished _ _ => fail panic
+      | certificate.CheckerVerdict.Refuted __arg1_0 __arg1_1 __arg1_2 =>
+        let b ← lift (core.cmp.impls.PartialEqU64.eq __self_0 __arg1_0)
+        if b
+        then
+          let b1 ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_1 __arg1_1
+          if b1
+          then num.Q.Insts.CoreCmpPartialEqQ.eq __self_2 __arg1_2
+          else ok false
+        else ok false
+      | certificate.CheckerVerdict.RejectedMissingEvidence _ => fail panic
+    | certificate.CheckerVerdict.RejectedMissingEvidence __self_0 =>
+      match other with
+      | certificate.CheckerVerdict.CertifiedEstablished _ => fail panic
+      | certificate.CheckerVerdict.RiskBudgetedEstablished _ _ => fail panic
+      | certificate.CheckerVerdict.Refuted _ _ _ => fail panic
+      | certificate.CheckerVerdict.RejectedMissingEvidence __arg1_0 =>
+        lift (core.cmp.impls.PartialEqU64.eq __self_0 __arg1_0)
+  else ok false
+
+/-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CheckerVerdict> for exact::certificate::CheckerVerdict}]
+    Source: 'exact/src/certificate.rs', lines 12:16-12:25 -/
+@[reducible]
+def certificate.CheckerVerdict.Insts.CoreCmpPartialEqCheckerVerdict :
+  core.cmp.PartialEq certificate.CheckerVerdict certificate.CheckerVerdict := {
+  eq := certificate.CheckerVerdict.Insts.CoreCmpPartialEqCheckerVerdict.eq
+}
+
+/-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::CheckerVerdict}]
+    Source: 'exact/src/certificate.rs', lines 12:16-12:25 -/
+@[reducible]
+def certificate.CheckerVerdict.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq certificate.CheckerVerdict := {
+}
+
+/-- [exact::certificate::{impl core::cmp::Eq for exact::certificate::CheckerVerdict}::assert_fields_are_eq]:
+    Source: 'exact/src/certificate.rs', lines 12:27-12:29
+    Visibility: public -/
+def certificate.CheckerVerdict.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : certificate.CheckerVerdict) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::CheckerVerdict}]
+    Source: 'exact/src/certificate.rs', lines 12:27-12:29 -/
+@[reducible]
+def certificate.CheckerVerdict.Insts.CoreCmpEq : core.cmp.Eq
+  certificate.CheckerVerdict := {
+  partialEqInst :=
+    certificate.CheckerVerdict.Insts.CoreCmpPartialEqCheckerVerdict
+  assert_fields_are_eq :=
+    certificate.CheckerVerdict.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::certificate::REASON_EMPTY_WORLDS]
+    Source: 'exact/src/certificate.rs', lines 32:0-32:39
+    Visibility: public -/
+@[global_simps, irreducible]
+def certificate.REASON_EMPTY_WORLDS : Std.U64 := 1#u64
+
+/-- [exact::certificate::REASON_INVALID_PROBABILITY]
+    Source: 'exact/src/certificate.rs', lines 33:0-33:46
+    Visibility: public -/
+@[global_simps, irreducible]
+def certificate.REASON_INVALID_PROBABILITY : Std.U64 := 2#u64
+
+/-- [exact::certificate::REASON_INVALID_PRICE_OR_QTY]
+    Source: 'exact/src/certificate.rs', lines 34:0-34:47
+    Visibility: public -/
+@[global_simps, irreducible]
+def certificate.REASON_INVALID_PRICE_OR_QTY : Std.U64 := 3#u64
+
+/-- [exact::certificate::REASON_NEGATIVE_RADIUS]
+    Source: 'exact/src/certificate.rs', lines 35:0-35:42
+    Visibility: public -/
+@[global_simps, irreducible]
+def certificate.REASON_NEGATIVE_RADIUS : Std.U64 := 4#u64
+
+/-- [exact::certificate::q_lt]:
+    Source: 'exact/src/certificate.rs', lines 37:0-39:1 -/
+def certificate.q_lt (a : num.Q) (b : num.Q) : Result Bool := do
+  let c ← num.Q.compare a b
+  match c with
+  | num.Cmp.Less => ok true
+  | num.Cmp.Equal => ok false
+  | num.Cmp.Greater => ok false
+
+/-- [exact::certificate::q_le]:
+    Source: 'exact/src/certificate.rs', lines 41:0-46:1 -/
+def certificate.q_le (a : num.Q) (b : num.Q) : Result Bool := do
+  let c ← num.Q.compare a b
+  match c with
+  | num.Cmp.Less => ok true
+  | num.Cmp.Equal => ok true
+  | num.Cmp.Greater => ok false
+
+/-- [exact::num::{exact::num::Q}::sub]:
+    Source: 'exact/src/num.rs', lines 797:4-799:5
+    Visibility: public -/
+def num.Q.sub (self : num.Q) (other : num.Q) : Result num.Q := do
+  let q ← num.Q.neg other
+  num.Q.add self q
+
+/-- [exact::num::{exact::num::Q}::abs]:
+    Source: 'exact/src/num.rs', lines 731:4-737:5
+    Visibility: public -/
+def num.Q.abs (self : num.Q) : Result num.Q := do
+  let m ← num.Mag.Insts.CoreCloneClone.clone self.numer
+  let pm ← num.PosMag.Insts.CoreCloneClone.clone self.denom
+  ok { sign := num.Sign.NonNeg, numer := m, denom := pm }
+
+/-- [exact::certificate::check_certified_floor]: loop body 0:
+    Source: 'exact/src/certificate.rs', lines 69:4-77:5
+    Visibility: public -/
+@[rust_loop_body]
+def certificate.check_certified_floor_loop.body
+  (world_gross_payoffs : Slice num.Q) (total_cost_with_worst_fees : num.Q)
+  (min_idx : Std.U64) (min_net : num.Q) (i : Std.Usize) (cur_idx : Std.U64) :
+  Result (ControlFlow (Std.U64 × num.Q × Std.Usize × Std.U64) (Std.U64 ×
+    num.Q))
+  := do
+  let i1 := Slice.len world_gross_payoffs
+  if i < i1
+  then
+    let q ← Slice.index_usize world_gross_payoffs i
+    let net ← num.Q.sub q total_cost_with_worst_fees
+    let b ← certificate.q_lt net min_net
+    let (min_idx1, min_net1) ←
+      if b
+      then ok (cur_idx, net)
+      else ok (min_idx, min_net)
+    let i2 ← i + 1#usize
+    let cur_idx1 ← cur_idx + 1#u64
+    ok (cont (min_idx1, min_net1, i2, cur_idx1))
+  else ok (done (min_idx, min_net))
+
+/-- [exact::certificate::check_certified_floor]: loop 0:
+    Source: 'exact/src/certificate.rs', lines 69:4-77:5
+    Visibility: public -/
+@[rust_loop]
+def certificate.check_certified_floor_loop
+  (world_gross_payoffs : Slice num.Q) (total_cost_with_worst_fees : num.Q)
+  (min_idx : Std.U64) (min_net : num.Q) (i : Std.Usize) (cur_idx : Std.U64) :
+  Result (Std.U64 × num.Q)
+  := do
+  loop
+    (fun (min_idx1, min_net1, i1, cur_idx1) =>
+      certificate.check_certified_floor_loop.body world_gross_payoffs
+      total_cost_with_worst_fees min_idx1 min_net1 i1 cur_idx1)
+    (min_idx, min_net, i, cur_idx)
+
+/-- [exact::certificate::check_certified_floor]:
+    Source: 'exact/src/certificate.rs', lines 54:0-96:1
+    Visibility: public -/
+def certificate.check_certified_floor
+  (world_gross_payoffs : Slice num.Q) (total_cost_with_worst_fees : num.Q)
+  (min_required_floor : num.Q) :
+  Result certificate.CheckerVerdict
+  := do
+  let b ← core.slice.Slice.is_empty world_gross_payoffs
+  if b
+  then
+    ok (certificate.CheckerVerdict.RejectedMissingEvidence
+      certificate.REASON_EMPTY_WORLDS)
+  else
+    let q ← Slice.index_usize world_gross_payoffs 0#usize
+    let min_net ← num.Q.sub q total_cost_with_worst_fees
+    let (min_idx, min_net1) ←
+      certificate.check_certified_floor_loop world_gross_payoffs
+        total_cost_with_worst_fees 0#u64 min_net 1#usize 1#u64
+    let b1 ← num.Q.is_negative min_net1
+    let worst_downside ← if b1
+                           then num.Q.abs min_net1
+                           else num.Q.zero
+    let b2 ← certificate.q_lt min_net1 min_required_floor
+    if b2
+    then
+      ok (certificate.CheckerVerdict.Refuted min_idx min_net1 worst_downside)
+    else ok (certificate.CheckerVerdict.CertifiedEstablished min_net1)
+
+/-- [exact::certificate::check_binary_kl_risk_budget]:
+    Source: 'exact/src/certificate.rs', lines 110:0-179:1
+    Visibility: public -/
+def certificate.check_binary_kl_risk_budget
+  (p_emp : num.Q) (pinsker_outer_d : num.Q) (side : funding.Side)
+  (limit_price : num.Q) (qty : num.Q) (worst_prefix_fee : num.Q)
+  (min_required_edge : num.Q) (max_downside_budget : num.Q) :
+  Result certificate.CheckerVerdict
+  := do
+  let b ← num.Q.is_negative p_emp
+  if b
+  then
+    ok (certificate.CheckerVerdict.RejectedMissingEvidence
+      certificate.REASON_INVALID_PROBABILITY)
+  else
+    let q ← num.Q.one
+    let b1 ← certificate.q_le p_emp q
+    if b1
+    then
+      let b2 ← num.Q.is_negative pinsker_outer_d
+      if b2
+      then
+        ok (certificate.CheckerVerdict.RejectedMissingEvidence
+          certificate.REASON_NEGATIVE_RADIUS)
+      else
+        let b3 ← num.Q.is_positive limit_price
+        if b3
+        then
+          let b4 ← certificate.q_lt limit_price q
+          if b4
+          then
+            let b5 ← num.Q.is_positive qty
+            if b5
+            then
+              let b6 ← num.Q.is_negative worst_prefix_fee
+              if b6
+              then
+                ok (certificate.CheckerVerdict.RejectedMissingEvidence
+                  certificate.REASON_INVALID_PRICE_OR_QTY)
+              else
+                let q1 ← num.Q.sub p_emp pinsker_outer_d
+                let q2 ← num.Q.zero
+                let p_lo ← num.Q.max q1 q2
+                let q3 ← num.Q.add p_emp pinsker_outer_d
+                let p_hi ← num.Q.min q3 q
+                let (min_expected_net, worst_downside) ←
+                  match side with
+                  | funding.Side.Buy =>
+                    do
+                    let gross_edge ← num.Q.sub p_lo limit_price
+                    let q4 ← num.Q.mul qty gross_edge
+                    let exp_net ← num.Q.sub q4 worst_prefix_fee
+                    let q5 ← num.Q.mul qty limit_price
+                    let downside ← num.Q.add q5 worst_prefix_fee
+                    ok (exp_net, downside)
+                  | funding.Side.Sell =>
+                    do
+                    let gross_edge ← num.Q.sub limit_price p_hi
+                    let q4 ← num.Q.mul qty gross_edge
+                    let exp_net ← num.Q.sub q4 worst_prefix_fee
+                    let one_minus_p ← num.Q.sub q limit_price
+                    let q5 ← num.Q.mul qty one_minus_p
+                    let downside ← num.Q.add q5 worst_prefix_fee
+                    ok (exp_net, downside)
+                let b7 ← certificate.q_lt min_expected_net min_required_edge
+                if b7
+                then
+                  ok (certificate.CheckerVerdict.Refuted 0#u64 min_expected_net
+                    worst_downside)
+                else
+                  let b8 ←
+                    certificate.q_le worst_downside max_downside_budget
+                  if b8
+                  then
+                    ok (certificate.CheckerVerdict.RiskBudgetedEstablished
+                      min_expected_net worst_downside)
+                  else
+                    ok (certificate.CheckerVerdict.Refuted 1#u64
+                      min_expected_net worst_downside)
+            else
+              ok (certificate.CheckerVerdict.RejectedMissingEvidence
+                certificate.REASON_INVALID_PRICE_OR_QTY)
+          else
+            ok (certificate.CheckerVerdict.RejectedMissingEvidence
+              certificate.REASON_INVALID_PRICE_OR_QTY)
+        else
+          ok (certificate.CheckerVerdict.RejectedMissingEvidence
+            certificate.REASON_INVALID_PRICE_OR_QTY)
+    else
+      ok (certificate.CheckerVerdict.RejectedMissingEvidence
+        certificate.REASON_INVALID_PROBABILITY)
+
 /-- [exact::fees::{impl core::clone::Clone for exact::fees::FillFeeStep}::clone]:
     Source: 'exact/src/fees.rs', lines 12:9-12:14
     Visibility: public -/
@@ -3169,13 +4958,6 @@ def fees.FillFeeStep.Insts.CoreCmpEq : core.cmp.Eq fees.FillFeeStep := {
   partialEqInst := fees.FillFeeStep.Insts.CoreCmpPartialEqFillFeeStep
   assert_fields_are_eq := fees.FillFeeStep.Insts.CoreCmpEq.assert_fields_are_eq
 }
-
-/-- [exact::num::{exact::num::Q}::sub]:
-    Source: 'exact/src/num.rs', lines 790:4-792:5
-    Visibility: public -/
-def num.Q.sub (self : num.Q) (other : num.Q) : Result num.Q := do
-  let q ← num.Q.neg other
-  num.Q.add self q
 
 /-- [exact::fees::quadratic_exact_fee]:
     Source: 'exact/src/fees.rs', lines 24:0-27:1
@@ -3284,6 +5066,821 @@ def fees.eval_scalar_expr
   (expr : amount.Expr) (env : amount.CauseEnv) : Result num.Q := do
   let s ← lift (Array.to_slice (Std.Array.empty amount.LegEnv))
   amount.Expr.eval expr env s
+
+/-- [exact::funding::{impl core::clone::Clone for exact::funding::Side}::clone]:
+    Source: 'exact/src/funding.rs', lines 14:9-14:14
+    Visibility: public -/
+def funding.Side.Insts.CoreCloneClone.clone
+  (self : funding.Side) : Result funding.Side := do
+  ok self
+
+/-- Trait implementation: [exact::funding::{impl core::clone::Clone for exact::funding::Side}]
+    Source: 'exact/src/funding.rs', lines 14:9-14:14 -/
+@[reducible]
+def funding.Side.Insts.CoreCloneClone : core.clone.Clone funding.Side := {
+  clone := funding.Side.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::funding::{impl core::marker::Copy for exact::funding::Side}]
+    Source: 'exact/src/funding.rs', lines 14:16-14:20 -/
+@[reducible]
+def funding.Side.Insts.CoreMarkerCopy : core.marker.Copy funding.Side := {
+  cloneInst := funding.Side.Insts.CoreCloneClone
+}
+
+/-- [exact::funding::{impl core::cmp::PartialEq<exact::funding::Side> for exact::funding::Side}::eq]:
+    Source: 'exact/src/funding.rs', lines 14:22-14:31
+    Visibility: public -/
+def funding.Side.Insts.CoreCmpPartialEqSide.eq
+  (self : funding.Side) (other : funding.Side) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [exact::funding::{impl core::cmp::PartialEq<exact::funding::Side> for exact::funding::Side}]
+    Source: 'exact/src/funding.rs', lines 14:22-14:31 -/
+@[reducible]
+def funding.Side.Insts.CoreCmpPartialEqSide : core.cmp.PartialEq funding.Side
+  funding.Side := {
+  eq := funding.Side.Insts.CoreCmpPartialEqSide.eq
+}
+
+/-- Trait implementation: [exact::funding::{impl core::marker::StructuralPartialEq for exact::funding::Side}]
+    Source: 'exact/src/funding.rs', lines 14:22-14:31 -/
+@[reducible]
+def funding.Side.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq funding.Side := {
+}
+
+/-- Trait implementation: [exact::funding::{impl core::cmp::Eq for exact::funding::Side}]
+    Source: 'exact/src/funding.rs', lines 14:33-14:35 -/
+@[reducible]
+impl_def funding.Side.Insts.CoreCmpEq : core.cmp.Eq funding.Side := {
+  partialEqInst := funding.Side.Insts.CoreCmpPartialEqSide
+  assert_fields_are_eq := core.cmp.Eq.assert_fields_are_eq.default
+    funding.Side.Insts.CoreCmpEq
+}
+
+/-- [exact::funding::{impl core::clone::Clone for exact::funding::FeeSchedule}::clone]:
+    Source: 'exact/src/funding.rs', lines 21:9-21:14
+    Visibility: public -/
+def funding.FeeSchedule.Insts.CoreCloneClone.clone
+  (self : funding.FeeSchedule) : Result funding.FeeSchedule := do
+  match self with
+  | funding.FeeSchedule.Zero => ok funding.FeeSchedule.Zero
+  | funding.FeeSchedule.QuadraticRoundUp __self_0 __self_1 =>
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
+    let q1 ← amount.Quantum.Insts.CoreCloneClone.clone __self_1
+    ok (funding.FeeSchedule.QuadraticRoundUp q q1)
+  | funding.FeeSchedule.TwoPassQuadraticRoundUp __self_0 __self_1 __self_2 =>
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
+    let q1 ← num.Q.Insts.CoreCloneClone.clone __self_1
+    let q2 ← amount.Quantum.Insts.CoreCloneClone.clone __self_2
+    ok (funding.FeeSchedule.TwoPassQuadraticRoundUp q q1 q2)
+  | funding.FeeSchedule.QuadraticCappedBankers __self_0 __self_1 =>
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
+    let q1 ← amount.Quantum.Insts.CoreCloneClone.clone __self_1
+    ok (funding.FeeSchedule.QuadraticCappedBankers q q1)
+  | funding.FeeSchedule.ComboTakerCappedBankers __self_0 __self_1 __self_2 =>
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
+    let q1 ← num.Q.Insts.CoreCloneClone.clone __self_1
+    let q2 ← amount.Quantum.Insts.CoreCloneClone.clone __self_2
+    ok (funding.FeeSchedule.ComboTakerCappedBankers q q1 q2)
+  | funding.FeeSchedule.LinearPerContract __self_0 __self_1 __self_2 =>
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
+    let r ← amount.Rounding.Insts.CoreCloneClone.clone __self_1
+    let q1 ← amount.Quantum.Insts.CoreCloneClone.clone __self_2
+    ok (funding.FeeSchedule.LinearPerContract q r q1)
+
+/-- Trait implementation: [exact::funding::{impl core::clone::Clone for exact::funding::FeeSchedule}]
+    Source: 'exact/src/funding.rs', lines 21:9-21:14 -/
+@[reducible]
+def funding.FeeSchedule.Insts.CoreCloneClone : core.clone.Clone
+  funding.FeeSchedule := {
+  clone := funding.FeeSchedule.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::funding::{impl core::cmp::PartialEq<exact::funding::FeeSchedule> for exact::funding::FeeSchedule}::eq]:
+    Source: 'exact/src/funding.rs', lines 21:16-21:25
+    Visibility: public -/
+def funding.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule.eq
+  (self : funding.FeeSchedule) (other : funding.FeeSchedule) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | funding.FeeSchedule.Zero => ok true
+    | funding.FeeSchedule.QuadraticRoundUp __self_0 __self_1 =>
+      match other with
+      | funding.FeeSchedule.Zero => ok true
+      | funding.FeeSchedule.QuadraticRoundUp __arg1_0 __arg1_1 =>
+        let b ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
+        if b
+        then amount.Quantum.Insts.CoreCmpPartialEqQuantum.eq __self_1 __arg1_1
+        else ok false
+      | funding.FeeSchedule.TwoPassQuadraticRoundUp _ _ _ => ok true
+      | funding.FeeSchedule.QuadraticCappedBankers _ _ => ok true
+      | funding.FeeSchedule.ComboTakerCappedBankers _ _ _ => ok true
+      | funding.FeeSchedule.LinearPerContract _ _ _ => ok true
+    | funding.FeeSchedule.TwoPassQuadraticRoundUp __self_0 __self_1 __self_2 =>
+      match other with
+      | funding.FeeSchedule.Zero => ok true
+      | funding.FeeSchedule.QuadraticRoundUp _ _ => ok true
+      | funding.FeeSchedule.TwoPassQuadraticRoundUp __arg1_0 __arg1_1 __arg1_2
+        =>
+        let b ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
+        if b
+        then
+          let b1 ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_1 __arg1_1
+          if b1
+          then
+            amount.Quantum.Insts.CoreCmpPartialEqQuantum.eq __self_2 __arg1_2
+          else ok false
+        else ok false
+      | funding.FeeSchedule.QuadraticCappedBankers _ _ => ok true
+      | funding.FeeSchedule.ComboTakerCappedBankers _ _ _ => ok true
+      | funding.FeeSchedule.LinearPerContract _ _ _ => ok true
+    | funding.FeeSchedule.QuadraticCappedBankers __self_0 __self_1 =>
+      match other with
+      | funding.FeeSchedule.Zero => ok true
+      | funding.FeeSchedule.QuadraticRoundUp _ _ => ok true
+      | funding.FeeSchedule.TwoPassQuadraticRoundUp _ _ _ => ok true
+      | funding.FeeSchedule.QuadraticCappedBankers __arg1_0 __arg1_1 =>
+        let b ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
+        if b
+        then amount.Quantum.Insts.CoreCmpPartialEqQuantum.eq __self_1 __arg1_1
+        else ok false
+      | funding.FeeSchedule.ComboTakerCappedBankers _ _ _ => ok true
+      | funding.FeeSchedule.LinearPerContract _ _ _ => ok true
+    | funding.FeeSchedule.ComboTakerCappedBankers __self_0 __self_1 __self_2 =>
+      match other with
+      | funding.FeeSchedule.Zero => ok true
+      | funding.FeeSchedule.QuadraticRoundUp _ _ => ok true
+      | funding.FeeSchedule.TwoPassQuadraticRoundUp _ _ _ => ok true
+      | funding.FeeSchedule.QuadraticCappedBankers _ _ => ok true
+      | funding.FeeSchedule.ComboTakerCappedBankers __arg1_0 __arg1_1 __arg1_2
+        =>
+        let b ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
+        if b
+        then
+          let b1 ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_1 __arg1_1
+          if b1
+          then
+            amount.Quantum.Insts.CoreCmpPartialEqQuantum.eq __self_2 __arg1_2
+          else ok false
+        else ok false
+      | funding.FeeSchedule.LinearPerContract _ _ _ => ok true
+    | funding.FeeSchedule.LinearPerContract __self_0 __self_1 __self_2 =>
+      match other with
+      | funding.FeeSchedule.Zero => ok true
+      | funding.FeeSchedule.QuadraticRoundUp _ _ => ok true
+      | funding.FeeSchedule.TwoPassQuadraticRoundUp _ _ _ => ok true
+      | funding.FeeSchedule.QuadraticCappedBankers _ _ => ok true
+      | funding.FeeSchedule.ComboTakerCappedBankers _ _ _ => ok true
+      | funding.FeeSchedule.LinearPerContract __arg1_0 __arg1_1 __arg1_2 =>
+        let b ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
+        if b
+        then
+          let b1 ←
+            amount.Rounding.Insts.CoreCmpPartialEqRounding.eq __self_1 __arg1_1
+          if b1
+          then
+            amount.Quantum.Insts.CoreCmpPartialEqQuantum.eq __self_2 __arg1_2
+          else ok false
+        else ok false
+  else ok false
+
+/-- Trait implementation: [exact::funding::{impl core::cmp::PartialEq<exact::funding::FeeSchedule> for exact::funding::FeeSchedule}]
+    Source: 'exact/src/funding.rs', lines 21:16-21:25 -/
+@[reducible]
+def funding.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule : core.cmp.PartialEq
+  funding.FeeSchedule funding.FeeSchedule := {
+  eq := funding.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule.eq
+}
+
+/-- Trait implementation: [exact::funding::{impl core::marker::StructuralPartialEq for exact::funding::FeeSchedule}]
+    Source: 'exact/src/funding.rs', lines 21:16-21:25 -/
+@[reducible]
+def funding.FeeSchedule.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq funding.FeeSchedule := {
+}
+
+/-- [exact::funding::{impl core::cmp::Eq for exact::funding::FeeSchedule}::assert_fields_are_eq]:
+    Source: 'exact/src/funding.rs', lines 21:27-21:29
+    Visibility: public -/
+def funding.FeeSchedule.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : funding.FeeSchedule) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::funding::{impl core::cmp::Eq for exact::funding::FeeSchedule}]
+    Source: 'exact/src/funding.rs', lines 21:27-21:29 -/
+@[reducible]
+def funding.FeeSchedule.Insts.CoreCmpEq : core.cmp.Eq funding.FeeSchedule := {
+  partialEqInst := funding.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule
+  assert_fields_are_eq :=
+    funding.FeeSchedule.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::funding::{impl core::clone::Clone for exact::funding::FeeReserve}::clone]:
+    Source: 'exact/src/funding.rs', lines 57:9-57:14
+    Visibility: public -/
+def funding.FeeReserve.Insts.CoreCloneClone.clone
+  (self : funding.FeeReserve) : Result funding.FeeReserve := do
+  let q ← num.Q.Insts.CoreCloneClone.clone self.expected_fee
+  let q1 ← num.Q.Insts.CoreCloneClone.clone self.worst_prefix_fee
+  ok { expected_fee := q, worst_prefix_fee := q1 }
+
+/-- Trait implementation: [exact::funding::{impl core::clone::Clone for exact::funding::FeeReserve}]
+    Source: 'exact/src/funding.rs', lines 57:9-57:14 -/
+@[reducible]
+def funding.FeeReserve.Insts.CoreCloneClone : core.clone.Clone
+  funding.FeeReserve := {
+  clone := funding.FeeReserve.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::funding::{impl core::cmp::PartialEq<exact::funding::FeeReserve> for exact::funding::FeeReserve}::eq]:
+    Source: 'exact/src/funding.rs', lines 57:16-57:25
+    Visibility: public -/
+def funding.FeeReserve.Insts.CoreCmpPartialEqFeeReserve.eq
+  (self : funding.FeeReserve) (other : funding.FeeReserve) : Result Bool := do
+  let b ←
+    num.Q.Insts.CoreCmpPartialEqQ.eq self.expected_fee other.expected_fee
+  if b
+  then
+    num.Q.Insts.CoreCmpPartialEqQ.eq self.worst_prefix_fee
+      other.worst_prefix_fee
+  else ok false
+
+/-- Trait implementation: [exact::funding::{impl core::cmp::PartialEq<exact::funding::FeeReserve> for exact::funding::FeeReserve}]
+    Source: 'exact/src/funding.rs', lines 57:16-57:25 -/
+@[reducible]
+def funding.FeeReserve.Insts.CoreCmpPartialEqFeeReserve : core.cmp.PartialEq
+  funding.FeeReserve funding.FeeReserve := {
+  eq := funding.FeeReserve.Insts.CoreCmpPartialEqFeeReserve.eq
+}
+
+/-- Trait implementation: [exact::funding::{impl core::marker::StructuralPartialEq for exact::funding::FeeReserve}]
+    Source: 'exact/src/funding.rs', lines 57:16-57:25 -/
+@[reducible]
+def funding.FeeReserve.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq funding.FeeReserve := {
+}
+
+/-- [exact::funding::{impl core::cmp::Eq for exact::funding::FeeReserve}::assert_fields_are_eq]:
+    Source: 'exact/src/funding.rs', lines 57:27-57:29
+    Visibility: public -/
+def funding.FeeReserve.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : funding.FeeReserve) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::funding::{impl core::cmp::Eq for exact::funding::FeeReserve}]
+    Source: 'exact/src/funding.rs', lines 57:27-57:29 -/
+@[reducible]
+def funding.FeeReserve.Insts.CoreCmpEq : core.cmp.Eq funding.FeeReserve := {
+  partialEqInst := funding.FeeReserve.Insts.CoreCmpPartialEqFeeReserve
+  assert_fields_are_eq :=
+    funding.FeeReserve.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::num::{exact::num::Q}::from_u64]:
+    Source: 'exact/src/num.rs', lines 653:4-659:5
+    Visibility: public -/
+def num.Q.from_u64 (value : Std.U64) : Result num.Q := do
+  let m ← num.Mag.from_u64 value
+  let pm ← num.PosMag.one
+  ok { sign := num.Sign.NonNeg, numer := m, denom := pm }
+
+/-- [exact::funding::fee_and_worst_prefix]:
+    Source: 'exact/src/funding.rs', lines 64:0-136:1
+    Visibility: public -/
+def funding.fee_and_worst_prefix
+  (schedule : funding.FeeSchedule) (price : num.Q) (qty : num.Q) :
+  Result funding.FeeReserve
+  := do
+  match schedule with
+  | funding.FeeSchedule.Zero =>
+    let q ← num.Q.zero
+    ok { expected_fee := q, worst_prefix_fee := q }
+  | funding.FeeSchedule.QuadraticRoundUp coeff quantum =>
+    let exact ← fees.quadratic_exact_fee coeff price qty
+    let fee ← amount.Rounding.apply amount.Rounding.Up quantum exact
+    let q ← num.Q.Insts.CoreCloneClone.clone fee
+    ok { expected_fee := q, worst_prefix_fee := fee }
+  | funding.FeeSchedule.TwoPassQuadraticRoundUp pass0_coeff pass1_coeff quantum
+    =>
+    let e0 ← fees.quadratic_exact_fee pass0_coeff price qty
+    let e1 ← fees.quadratic_exact_fee pass1_coeff price qty
+    let pass0 ← amount.Rounding.apply amount.Rounding.Up quantum e0
+    let pass1 ← amount.Rounding.apply amount.Rounding.Up quantum e1
+    let worst ← num.Q.max pass0 pass1
+    ok { expected_fee := pass1, worst_prefix_fee := worst }
+  | funding.FeeSchedule.QuadraticCappedBankers coeff quantum =>
+    let exact ← fees.quadratic_exact_fee coeff price qty
+    let single ← amount.Rounding.apply amount.Rounding.HalfEven quantum exact
+    let q ← num.Q.from_u64 2#u64
+    let twice ← num.Q.mul exact q
+    let part_bound ← amount.Rounding.apply amount.Rounding.Up quantum twice
+    let worst ← num.Q.max single part_bound
+    ok { expected_fee := single, worst_prefix_fee := worst }
+  | funding.FeeSchedule.ComboTakerCappedBankers linear_coeff quartic_coeff
+    quantum =>
+    let q ← num.Q.one
+    let omp ← num.Q.sub q price
+    let omp2 ← num.Q.mul omp omp
+    let omp4 ← num.Q.mul omp2 omp2
+    let term1 ← num.Q.mul linear_coeff omp
+    let term2 ← num.Q.mul quartic_coeff omp4
+    let q1 ← num.Q.mul qty price
+    let q2 ← num.Q.add term1 term2
+    let exact ← num.Q.mul q1 q2
+    let single ← amount.Rounding.apply amount.Rounding.HalfEven quantum exact
+    let q3 ← num.Q.from_u64 2#u64
+    let twice ← num.Q.mul exact q3
+    let part_bound ← amount.Rounding.apply amount.Rounding.Up quantum twice
+    let worst ← num.Q.max single part_bound
+    ok { expected_fee := single, worst_prefix_fee := worst }
+  | funding.FeeSchedule.LinearPerContract rate mode quantum =>
+    let fee ← fees.per_contract_fee rate qty mode quantum
+    let q ← num.Q.Insts.CoreCloneClone.clone fee
+    ok { expected_fee := q, worst_prefix_fee := fee }
+
+/-- [exact::funding::unit_outlay]:
+    Source: 'exact/src/funding.rs', lines 139:0-144:1
+    Visibility: public -/
+def funding.unit_outlay
+  (side : funding.Side) (limit_price : num.Q) : Result num.Q := do
+  match side with
+  | funding.Side.Buy => num.Q.Insts.CoreCloneClone.clone limit_price
+  | funding.Side.Sell => let q ← num.Q.one
+                         num.Q.sub q limit_price
+
+/-- [exact::funding::{impl core::clone::Clone for exact::funding::FundingStep}::clone]:
+    Source: 'exact/src/funding.rs', lines 147:9-147:14
+    Visibility: public -/
+def funding.FundingStep.Insts.CoreCloneClone.clone
+  (self : funding.FundingStep) : Result funding.FundingStep := do
+  let b ← lift (core.clone.impls.CloneBool.clone self.buy_only_venue)
+  let s ← funding.Side.Insts.CoreCloneClone.clone self.side
+  let q ← num.Q.Insts.CoreCloneClone.clone self.limit_price
+  let q1 ← num.Q.Insts.CoreCloneClone.clone self.qty
+  let fs ← funding.FeeSchedule.Insts.CoreCloneClone.clone self.schedule
+  ok
+    {
+      buy_only_venue := b,
+      side := s,
+      limit_price := q,
+      qty := q1,
+      schedule := fs
+    }
+
+/-- Trait implementation: [exact::funding::{impl core::clone::Clone for exact::funding::FundingStep}]
+    Source: 'exact/src/funding.rs', lines 147:9-147:14 -/
+@[reducible]
+def funding.FundingStep.Insts.CoreCloneClone : core.clone.Clone
+  funding.FundingStep := {
+  clone := funding.FundingStep.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::funding::{impl core::cmp::PartialEq<exact::funding::FundingStep> for exact::funding::FundingStep}::eq]:
+    Source: 'exact/src/funding.rs', lines 147:16-147:25
+    Visibility: public -/
+def funding.FundingStep.Insts.CoreCmpPartialEqFundingStep.eq
+  (self : funding.FundingStep) (other : funding.FundingStep) :
+  Result Bool
+  := do
+  if self.buy_only_venue = other.buy_only_venue
+  then
+    let b ← funding.Side.Insts.CoreCmpPartialEqSide.eq self.side other.side
+    if b
+    then
+      let b1 ←
+        num.Q.Insts.CoreCmpPartialEqQ.eq self.limit_price other.limit_price
+      if b1
+      then
+        let b2 ← num.Q.Insts.CoreCmpPartialEqQ.eq self.qty other.qty
+        if b2
+        then
+          funding.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule.eq
+            self.schedule other.schedule
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- Trait implementation: [exact::funding::{impl core::cmp::PartialEq<exact::funding::FundingStep> for exact::funding::FundingStep}]
+    Source: 'exact/src/funding.rs', lines 147:16-147:25 -/
+@[reducible]
+def funding.FundingStep.Insts.CoreCmpPartialEqFundingStep : core.cmp.PartialEq
+  funding.FundingStep funding.FundingStep := {
+  eq := funding.FundingStep.Insts.CoreCmpPartialEqFundingStep.eq
+}
+
+/-- Trait implementation: [exact::funding::{impl core::marker::StructuralPartialEq for exact::funding::FundingStep}]
+    Source: 'exact/src/funding.rs', lines 147:16-147:25 -/
+@[reducible]
+def funding.FundingStep.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq funding.FundingStep := {
+}
+
+/-- [exact::funding::{impl core::cmp::Eq for exact::funding::FundingStep}::assert_fields_are_eq]:
+    Source: 'exact/src/funding.rs', lines 147:27-147:29
+    Visibility: public -/
+def funding.FundingStep.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : funding.FundingStep) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::funding::{impl core::cmp::Eq for exact::funding::FundingStep}]
+    Source: 'exact/src/funding.rs', lines 147:27-147:29 -/
+@[reducible]
+def funding.FundingStep.Insts.CoreCmpEq : core.cmp.Eq funding.FundingStep := {
+  partialEqInst := funding.FundingStep.Insts.CoreCmpPartialEqFundingStep
+  assert_fields_are_eq :=
+    funding.FundingStep.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::funding::{impl core::clone::Clone for exact::funding::PrefixFundingVerdict}::clone]:
+    Source: 'exact/src/funding.rs', lines 157:9-157:14
+    Visibility: public -/
+def funding.PrefixFundingVerdict.Insts.CoreCloneClone.clone
+  (self : funding.PrefixFundingVerdict) :
+  Result funding.PrefixFundingVerdict
+  := do
+  match self with
+  | funding.PrefixFundingVerdict.Funded __self_0 __self_1 __self_2 __self_3
+    __self_4 =>
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
+    let q1 ← num.Q.Insts.CoreCloneClone.clone __self_1
+    let q2 ← num.Q.Insts.CoreCloneClone.clone __self_2
+    let q3 ← num.Q.Insts.CoreCloneClone.clone __self_3
+    let q4 ← num.Q.Insts.CoreCloneClone.clone __self_4
+    ok (funding.PrefixFundingVerdict.Funded q q1 q2 q3 q4)
+  | funding.PrefixFundingVerdict.RefusedBuyOnlyVenue =>
+    ok funding.PrefixFundingVerdict.RefusedBuyOnlyVenue
+  | funding.PrefixFundingVerdict.RefusedInvalidPrice =>
+    ok funding.PrefixFundingVerdict.RefusedInvalidPrice
+  | funding.PrefixFundingVerdict.RefusedNonPositiveQty =>
+    ok funding.PrefixFundingVerdict.RefusedNonPositiveQty
+  | funding.PrefixFundingVerdict.RefusedPrefixCashDeficit __self_0 =>
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
+    ok (funding.PrefixFundingVerdict.RefusedPrefixCashDeficit q)
+
+/-- Trait implementation: [exact::funding::{impl core::clone::Clone for exact::funding::PrefixFundingVerdict}]
+    Source: 'exact/src/funding.rs', lines 157:9-157:14 -/
+@[reducible]
+def funding.PrefixFundingVerdict.Insts.CoreCloneClone : core.clone.Clone
+  funding.PrefixFundingVerdict := {
+  clone := funding.PrefixFundingVerdict.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::funding::{impl core::cmp::PartialEq<exact::funding::PrefixFundingVerdict> for exact::funding::PrefixFundingVerdict}::eq]:
+    Source: 'exact/src/funding.rs', lines 157:16-157:25
+    Visibility: public -/
+def funding.PrefixFundingVerdict.Insts.CoreCmpPartialEqPrefixFundingVerdict.eq
+  (self : funding.PrefixFundingVerdict) (other : funding.PrefixFundingVerdict)
+  :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | funding.PrefixFundingVerdict.Funded __self_0 __self_1 __self_2 __self_3
+      __self_4 =>
+      match other with
+      | funding.PrefixFundingVerdict.Funded __arg1_0 __arg1_1 __arg1_2 __arg1_3
+        __arg1_4 =>
+        let b ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
+        if b
+        then
+          let b1 ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_1 __arg1_1
+          if b1
+          then
+            let b2 ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_2 __arg1_2
+            if b2
+            then
+              let b3 ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_3 __arg1_3
+              if b3
+              then num.Q.Insts.CoreCmpPartialEqQ.eq __self_4 __arg1_4
+              else ok false
+            else ok false
+          else ok false
+        else ok false
+      | funding.PrefixFundingVerdict.RefusedBuyOnlyVenue => ok true
+      | funding.PrefixFundingVerdict.RefusedInvalidPrice => ok true
+      | funding.PrefixFundingVerdict.RefusedNonPositiveQty => ok true
+      | funding.PrefixFundingVerdict.RefusedPrefixCashDeficit _ => ok true
+    | funding.PrefixFundingVerdict.RefusedBuyOnlyVenue => ok true
+    | funding.PrefixFundingVerdict.RefusedInvalidPrice => ok true
+    | funding.PrefixFundingVerdict.RefusedNonPositiveQty => ok true
+    | funding.PrefixFundingVerdict.RefusedPrefixCashDeficit __self_0 =>
+      match other with
+      | funding.PrefixFundingVerdict.Funded _ _ _ _ _ => ok true
+      | funding.PrefixFundingVerdict.RefusedBuyOnlyVenue => ok true
+      | funding.PrefixFundingVerdict.RefusedInvalidPrice => ok true
+      | funding.PrefixFundingVerdict.RefusedNonPositiveQty => ok true
+      | funding.PrefixFundingVerdict.RefusedPrefixCashDeficit __arg1_0 =>
+        num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
+  else ok false
+
+/-- Trait implementation: [exact::funding::{impl core::cmp::PartialEq<exact::funding::PrefixFundingVerdict> for exact::funding::PrefixFundingVerdict}]
+    Source: 'exact/src/funding.rs', lines 157:16-157:25 -/
+@[reducible]
+def funding.PrefixFundingVerdict.Insts.CoreCmpPartialEqPrefixFundingVerdict :
+  core.cmp.PartialEq funding.PrefixFundingVerdict funding.PrefixFundingVerdict
+  := {
+  eq :=
+    funding.PrefixFundingVerdict.Insts.CoreCmpPartialEqPrefixFundingVerdict.eq
+}
+
+/-- Trait implementation: [exact::funding::{impl core::marker::StructuralPartialEq for exact::funding::PrefixFundingVerdict}]
+    Source: 'exact/src/funding.rs', lines 157:16-157:25 -/
+@[reducible]
+def funding.PrefixFundingVerdict.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq funding.PrefixFundingVerdict := {
+}
+
+/-- [exact::funding::{impl core::cmp::Eq for exact::funding::PrefixFundingVerdict}::assert_fields_are_eq]:
+    Source: 'exact/src/funding.rs', lines 157:27-157:29
+    Visibility: public -/
+def funding.PrefixFundingVerdict.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : funding.PrefixFundingVerdict) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::funding::{impl core::cmp::Eq for exact::funding::PrefixFundingVerdict}]
+    Source: 'exact/src/funding.rs', lines 157:27-157:29 -/
+@[reducible]
+def funding.PrefixFundingVerdict.Insts.CoreCmpEq : core.cmp.Eq
+  funding.PrefixFundingVerdict := {
+  partialEqInst :=
+    funding.PrefixFundingVerdict.Insts.CoreCmpPartialEqPrefixFundingVerdict
+  assert_fields_are_eq :=
+    funding.PrefixFundingVerdict.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::funding::q_le]:
+    Source: 'exact/src/funding.rs', lines 175:0-180:1 -/
+def funding.q_le (a : num.Q) (b : num.Q) : Result Bool := do
+  let c ← num.Q.compare a b
+  match c with
+  | num.Cmp.Less => ok true
+  | num.Cmp.Equal => ok true
+  | num.Cmp.Greater => ok false
+
+/-- [exact::funding::check_prefix_funded]:
+    Source: 'exact/src/funding.rs', lines 185:0-216:1
+    Visibility: public -/
+def funding.check_prefix_funded
+  (free_cash : num.Q) (step : funding.FundingStep) :
+  Result funding.PrefixFundingVerdict
+  := do
+  if step.buy_only_venue
+  then
+    let b ←
+      funding.Side.Insts.CoreCmpPartialEqSide.eq step.side funding.Side.Sell
+    if b
+    then ok funding.PrefixFundingVerdict.RefusedBuyOnlyVenue
+    else
+      let b1 ← num.Q.is_positive step.limit_price
+      if b1
+      then
+        let q ← num.Q.one
+        let c ← num.Q.compare step.limit_price q
+        let b2 ←
+          match c with
+          | num.Cmp.Less => ok true
+          | num.Cmp.Equal => ok false
+          | num.Cmp.Greater => ok false
+        if b2
+        then
+          let b3 ← num.Q.is_positive step.qty
+          if b3
+          then
+            let uo ← funding.unit_outlay step.side step.limit_price
+            let notional ← num.Q.mul step.qty uo
+            let fees ←
+              funding.fee_and_worst_prefix step.schedule step.limit_price
+                step.qty
+            let worst_loss ← num.Q.add notional fees.worst_prefix_fee
+            let b4 ← funding.q_le worst_loss free_cash
+            if b4
+            then
+              let next_free_cash ← num.Q.sub free_cash worst_loss
+              ok (funding.PrefixFundingVerdict.Funded next_free_cash notional
+                fees.expected_fee fees.worst_prefix_fee worst_loss)
+            else
+              let q1 ← num.Q.sub worst_loss free_cash
+              ok (funding.PrefixFundingVerdict.RefusedPrefixCashDeficit q1)
+          else ok funding.PrefixFundingVerdict.RefusedNonPositiveQty
+        else ok funding.PrefixFundingVerdict.RefusedInvalidPrice
+      else ok funding.PrefixFundingVerdict.RefusedInvalidPrice
+  else
+    let b ← num.Q.is_positive step.limit_price
+    if b
+    then
+      let q ← num.Q.one
+      let c ← num.Q.compare step.limit_price q
+      let b1 ←
+        match c with
+        | num.Cmp.Less => ok true
+        | num.Cmp.Equal => ok false
+        | num.Cmp.Greater => ok false
+      if b1
+      then
+        let b2 ← num.Q.is_positive step.qty
+        if b2
+        then
+          let uo ← funding.unit_outlay step.side step.limit_price
+          let notional ← num.Q.mul step.qty uo
+          let fees ←
+            funding.fee_and_worst_prefix step.schedule step.limit_price
+              step.qty
+          let worst_loss ← num.Q.add notional fees.worst_prefix_fee
+          let b3 ← funding.q_le worst_loss free_cash
+          if b3
+          then
+            let next_free_cash ← num.Q.sub free_cash worst_loss
+            ok (funding.PrefixFundingVerdict.Funded next_free_cash notional
+              fees.expected_fee fees.worst_prefix_fee worst_loss)
+          else
+            let q1 ← num.Q.sub worst_loss free_cash
+            ok (funding.PrefixFundingVerdict.RefusedPrefixCashDeficit q1)
+        else ok funding.PrefixFundingVerdict.RefusedNonPositiveQty
+      else ok funding.PrefixFundingVerdict.RefusedInvalidPrice
+    else ok funding.PrefixFundingVerdict.RefusedInvalidPrice
+
+/-- [exact::funding::{impl core::clone::Clone for exact::funding::SequenceFundingVerdict}::clone]:
+    Source: 'exact/src/funding.rs', lines 219:9-219:14
+    Visibility: public -/
+def funding.SequenceFundingVerdict.Insts.CoreCloneClone.clone
+  (self : funding.SequenceFundingVerdict) :
+  Result funding.SequenceFundingVerdict
+  := do
+  match self with
+  | funding.SequenceFundingVerdict.FundedSequence __self_0 __self_1 __self_2 =>
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
+    let q1 ← num.Q.Insts.CoreCloneClone.clone __self_1
+    let q2 ← num.Q.Insts.CoreCloneClone.clone __self_2
+    ok (funding.SequenceFundingVerdict.FundedSequence q q1 q2)
+  | funding.SequenceFundingVerdict.RefusedAtLeg __self_0 __self_1 =>
+    let i ← lift (core.clone.impls.CloneU64.clone __self_0)
+    let pfv ←
+      funding.PrefixFundingVerdict.Insts.CoreCloneClone.clone __self_1
+    ok (funding.SequenceFundingVerdict.RefusedAtLeg i pfv)
+
+/-- Trait implementation: [exact::funding::{impl core::clone::Clone for exact::funding::SequenceFundingVerdict}]
+    Source: 'exact/src/funding.rs', lines 219:9-219:14 -/
+@[reducible]
+def funding.SequenceFundingVerdict.Insts.CoreCloneClone : core.clone.Clone
+  funding.SequenceFundingVerdict := {
+  clone := funding.SequenceFundingVerdict.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::funding::{impl core::cmp::PartialEq<exact::funding::SequenceFundingVerdict> for exact::funding::SequenceFundingVerdict}::eq]:
+    Source: 'exact/src/funding.rs', lines 219:16-219:25
+    Visibility: public -/
+def
+  funding.SequenceFundingVerdict.Insts.CoreCmpPartialEqSequenceFundingVerdict.eq
+  (self : funding.SequenceFundingVerdict)
+  (other : funding.SequenceFundingVerdict) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | funding.SequenceFundingVerdict.FundedSequence __self_0 __self_1 __self_2
+      =>
+      match other with
+      | funding.SequenceFundingVerdict.FundedSequence __arg1_0 __arg1_1
+        __arg1_2 =>
+        let b ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
+        if b
+        then
+          let b1 ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_1 __arg1_1
+          if b1
+          then num.Q.Insts.CoreCmpPartialEqQ.eq __self_2 __arg1_2
+          else ok false
+        else ok false
+      | funding.SequenceFundingVerdict.RefusedAtLeg _ _ => fail panic
+    | funding.SequenceFundingVerdict.RefusedAtLeg __self_0 __self_1 =>
+      match other with
+      | funding.SequenceFundingVerdict.FundedSequence _ _ _ => fail panic
+      | funding.SequenceFundingVerdict.RefusedAtLeg __arg1_0 __arg1_1 =>
+        let b ← lift (core.cmp.impls.PartialEqU64.eq __self_0 __arg1_0)
+        if b
+        then
+          funding.PrefixFundingVerdict.Insts.CoreCmpPartialEqPrefixFundingVerdict.eq
+            __self_1 __arg1_1
+        else ok false
+  else ok false
+
+/-- Trait implementation: [exact::funding::{impl core::cmp::PartialEq<exact::funding::SequenceFundingVerdict> for exact::funding::SequenceFundingVerdict}]
+    Source: 'exact/src/funding.rs', lines 219:16-219:25 -/
+@[reducible]
+def funding.SequenceFundingVerdict.Insts.CoreCmpPartialEqSequenceFundingVerdict
+  : core.cmp.PartialEq funding.SequenceFundingVerdict
+  funding.SequenceFundingVerdict := {
+  eq :=
+    funding.SequenceFundingVerdict.Insts.CoreCmpPartialEqSequenceFundingVerdict.eq
+}
+
+/-- Trait implementation: [exact::funding::{impl core::marker::StructuralPartialEq for exact::funding::SequenceFundingVerdict}]
+    Source: 'exact/src/funding.rs', lines 219:16-219:25 -/
+@[reducible]
+def funding.SequenceFundingVerdict.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq funding.SequenceFundingVerdict := {
+}
+
+/-- [exact::funding::{impl core::cmp::Eq for exact::funding::SequenceFundingVerdict}::assert_fields_are_eq]:
+    Source: 'exact/src/funding.rs', lines 219:27-219:29
+    Visibility: public -/
+def funding.SequenceFundingVerdict.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : funding.SequenceFundingVerdict) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::funding::{impl core::cmp::Eq for exact::funding::SequenceFundingVerdict}]
+    Source: 'exact/src/funding.rs', lines 219:27-219:29 -/
+@[reducible]
+def funding.SequenceFundingVerdict.Insts.CoreCmpEq : core.cmp.Eq
+  funding.SequenceFundingVerdict := {
+  partialEqInst :=
+    funding.SequenceFundingVerdict.Insts.CoreCmpPartialEqSequenceFundingVerdict
+  assert_fields_are_eq :=
+    funding.SequenceFundingVerdict.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::funding::check_sequence_prefix_funded]: loop body 0:
+    Source: 'exact/src/funding.rs', lines 242:4-272:1
+    Visibility: public -/
+@[rust_loop_body]
+def funding.check_sequence_prefix_funded_loop.body
+  (steps : Slice funding.FundingStep) (cur_cash : num.Q)
+  (total_notional : num.Q) (total_worst_loss : num.Q) (i : Std.Usize)
+  (leg_index : Std.U64) :
+  Result (ControlFlow (num.Q × num.Q × num.Q × Std.Usize × Std.U64)
+    funding.SequenceFundingVerdict)
+  := do
+  let i1 := Slice.len steps
+  if i < i1
+  then
+    let fs ← Slice.index_usize steps i
+    let pfv ← funding.check_prefix_funded cur_cash fs
+    match pfv with
+    | funding.PrefixFundingVerdict.Funded next_free_cash act_notional _ _
+      act_worst_loss =>
+      let total_notional1 ← num.Q.add total_notional act_notional
+      let total_worst_loss1 ← num.Q.add total_worst_loss act_worst_loss
+      let i2 ← i + 1#usize
+      let leg_index1 ← leg_index + 1#u64
+      ok (cont (next_free_cash, total_notional1, total_worst_loss1, i2,
+        leg_index1))
+    | funding.PrefixFundingVerdict.RefusedBuyOnlyVenue =>
+      ok (done (funding.SequenceFundingVerdict.RefusedAtLeg leg_index
+        funding.PrefixFundingVerdict.RefusedBuyOnlyVenue))
+    | funding.PrefixFundingVerdict.RefusedInvalidPrice =>
+      ok (done (funding.SequenceFundingVerdict.RefusedAtLeg leg_index
+        funding.PrefixFundingVerdict.RefusedInvalidPrice))
+    | funding.PrefixFundingVerdict.RefusedNonPositiveQty =>
+      ok (done (funding.SequenceFundingVerdict.RefusedAtLeg leg_index
+        funding.PrefixFundingVerdict.RefusedNonPositiveQty))
+    | funding.PrefixFundingVerdict.RefusedPrefixCashDeficit _ =>
+      ok (done (funding.SequenceFundingVerdict.RefusedAtLeg leg_index pfv))
+  else
+    ok (done (funding.SequenceFundingVerdict.FundedSequence cur_cash
+      total_notional total_worst_loss))
+
+/-- [exact::funding::check_sequence_prefix_funded]: loop 0:
+    Source: 'exact/src/funding.rs', lines 242:4-272:1
+    Visibility: public -/
+@[rust_loop]
+def funding.check_sequence_prefix_funded_loop
+  (steps : Slice funding.FundingStep) (cur_cash : num.Q)
+  (total_notional : num.Q) (total_worst_loss : num.Q) (i : Std.Usize)
+  (leg_index : Std.U64) :
+  Result funding.SequenceFundingVerdict
+  := do
+  loop
+    (fun (cur_cash1, total_notional1, total_worst_loss1, i1, leg_index1) =>
+      funding.check_sequence_prefix_funded_loop.body steps cur_cash1
+      total_notional1 total_worst_loss1 i1 leg_index1)
+    (cur_cash, total_notional, total_worst_loss, i, leg_index)
+
+/-- [exact::funding::check_sequence_prefix_funded]:
+    Source: 'exact/src/funding.rs', lines 233:0-272:1
+    Visibility: public -/
+def funding.check_sequence_prefix_funded
+  (initial_free_cash : num.Q) (steps : Slice funding.FundingStep) :
+  Result funding.SequenceFundingVerdict
+  := do
+  let cur_cash ← num.Q.Insts.CoreCloneClone.clone initial_free_cash
+  let total_notional ← num.Q.zero
+  funding.check_sequence_prefix_funded_loop steps cur_cash total_notional
+    total_notional 0#usize 0#u64
 
 /-- [exact::num::{impl core::clone::Clone for exact::num::Cmp}::clone]:
     Source: 'exact/src/num.rs', lines 18:9-18:14
@@ -3777,14 +6374,6 @@ def num.FloorDecomp.Insts.CoreCmpEq : core.cmp.Eq num.FloorDecomp := {
   assert_fields_are_eq := num.FloorDecomp.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
-/-- [exact::num::{exact::num::Q}::from_u64]:
-    Source: 'exact/src/num.rs', lines 653:4-659:5
-    Visibility: public -/
-def num.Q.from_u64 (value : Std.U64) : Result num.Q := do
-  let m ← num.Mag.from_u64 value
-  let pm ← num.PosMag.one
-  ok { sign := num.Sign.NonNeg, numer := m, denom := pm }
-
 /-- [exact::num::{exact::num::Q}::from_u64_ratio]:
     Source: 'exact/src/num.rs', lines 685:4-687:5
     Visibility: public -/
@@ -3810,13 +6399,5 @@ def num.Q.num (self : num.Q) : Result num.Mag := do
     Visibility: public -/
 def num.Q.den (self : num.Q) : Result num.PosMag := do
   ok self.denom
-
-/-- [exact::num::{exact::num::Q}::abs]:
-    Source: 'exact/src/num.rs', lines 724:4-730:5
-    Visibility: public -/
-def num.Q.abs (self : num.Q) : Result num.Q := do
-  let m ← num.Mag.Insts.CoreCloneClone.clone self.numer
-  let pm ← num.PosMag.Insts.CoreCloneClone.clone self.denom
-  ok { sign := num.Sign.NonNeg, numer := m, denom := pm }
 
 end exact
