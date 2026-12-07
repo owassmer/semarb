@@ -15,6 +15,8 @@ Sections 3 and 6 of [`docs/NORTH_STAR_AND_REALITY.md`](../../../docs/NORTH_STAR_
 
 The script reads the executor state and the recorded tape read-only and prints both tables with their sources. Pass `--tape` for another tape and `--snapshot` for a specific capture.
 
+The tapes under `data/tapes` are stored compressed without loss as `.sqlite.zst`, so a run needs `.venv/bin/python .agents/tools/zstd_pack.py unpack data/tapes/universal_shadow_24h.sqlite.zst` first (it writes the 2.3 GB SQLite file beside the `.zst` and keeps the `.zst`); remove the unpacked file after the run to return the space.
+
 ## What the figures mean
 
 - **Customer combo flow** sums `price × qty_decimal` over `rfq_trades`. `qty_decimal` is the venue's `qtyDecimal` in contracts, and `price` is dollars per contract.

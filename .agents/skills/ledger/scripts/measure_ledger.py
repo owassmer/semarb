@@ -3,7 +3,8 @@
 
     .venv/bin/python .agents/skills/ledger/scripts/measure_ledger.py [--tape PATH] [--snapshot ID] [--state PATH]
 
-Every source is opened read-only.
+Every source is opened read-only. A tape stored compressed as FILE.sqlite.zst is read from
+FILE.sqlite, which `.agents/tools/zstd_pack.py unpack` restores beside it.
 """
 import argparse
 import json
@@ -28,6 +29,17 @@ def attained(state_path):
         ("Mean capital recovery hours", board.get("mean_hours_to_cash_recovery")),
     ]
     return rows
+
+
+def sqlite_file(tape):
+    """The SQLite file of a tape: itself, or for FILE.sqlite.zst the restored FILE.sqlite."""
+    if tape.suffix != ".zst":
+        return tape
+    restored = tape.with_suffix("")
+    if not restored.exists():
+        raise SystemExit(f"{tape} is stored compressed; restore it first with\n"
+                         f"  .venv/bin/python .agents/tools/zstd_pack.py unpack {tape}")
+    return restored
 
 
 def available(tape_path, snapshot_id):
@@ -90,7 +102,7 @@ def available(tape_path, snapshot_id):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--tape", type=Path, default=REPO / "data/tapes/universal_shadow_24h.sqlite")
+    parser.add_argument("--tape", type=Path, default=REPO / "data/tapes/universal_shadow_24h.sqlite.zst")
     parser.add_argument("--state", type=Path, default=REPO / "data/universal_executor_state.json")
     parser.add_argument("--snapshot", help="capture id; defaults to the latest in the tape")
     args = parser.parse_args()
@@ -101,7 +113,7 @@ def main():
     for name, value in attained(args.state):
         print(f"| {name} | {value} |")
 
-    snapshot_id, captured, rows = available(args.tape, args.snapshot)
+    snapshot_id, captured, rows = available(sqlite_file(args.tape), args.snapshot)
     print(f"\n**Available.** Source: {args.tape.relative_to(REPO)}, capture `{snapshot_id}` ({utc(captured)})\n")
     print("| Measure | Value |\n|---|---|")
     for name, value in rows:
