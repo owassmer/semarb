@@ -24,9 +24,10 @@
 //! and a writer that stops takes with it only records that nothing sent rested on.
 //!
 //! **A hold.** If more is handed over than the writer has appended and the consumers have
-//! taken, beyond a bound, the hand-over waits, and then says so: a statement on the channel
-//! [`HELD`] with the instants the wait began and ended. Receipts stamped after a wait began may
-//! have waited in the transport, and the tape says for how long.
+//! taken, beyond a bound, the hand-over waits until the writer or a consumer has made room, and
+//! then says so: a statement on the channel [`HELD`] with the instants the wait began and
+//! ended. Receipts stamped after a wait began may have waited in the transport, and the tape
+//! says for how long.
 //!
 //! **Beginning and stopping.** A writer's first record is its beginning. If a writer at
 //! receipt before it stopped without saying so, its next records say that it has. Its last
@@ -41,7 +42,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::directory::{self, Appender};
-use crate::record::{Cut, Frame, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What, Why};
+use crate::record::{
+    Carried, Cut, Frame, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What, Why,
+};
 
 /// The channel of a hold. Its bytes are four little-endian 64-bit numbers: the wall and
 /// monotonic instants at which the hand-over began to wait, and those at which it went on.
@@ -68,14 +71,23 @@ pub struct Settings {
 pub type Clock = Arc<dyn Fn() -> Stamp + Send + Sync>;
 
 /// The tape is shut: it takes nothing more, and why.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Shut {
-    pub why: String,
+#[derive(Debug, Clone)]
+pub enum Shut {
+    /// It was closed.
+    Closed,
+    /// The tape could not be taken, or its writer thread stopped at this fault.
+    Failed(Arc<directory::Error>),
+    /// Its writer thread panicked.
+    Panicked,
 }
 
 impl fmt::Display for Shut {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the tape takes nothing more: {}", self.why)
+        match self {
+            Shut::Closed => write!(f, "the tape is closed"),
+            Shut::Failed(error) => write!(f, "the tape takes nothing more: {error}"),
+            Shut::Panicked => write!(f, "the tape's writer thread panicked"),
+        }
     }
 }
 
@@ -101,14 +113,16 @@ struct Order {
 struct Progress {
     /// Every record before this place is with the drive.
     synced: u64,
-    /// Why the writer stopped, once it has.
-    stopped: Option<String>,
+    /// The fault the writer stopped at, once it has.
+    stopped: Option<Arc<directory::Error>>,
 }
 
 struct Shared {
     order: Mutex<Order>,
-    /// Signalled when the writer appends, for a hand-over that waits.
+    /// Signalled when room is made or the tape shuts, for a hand-over that waits.
     room: Condvar,
+    /// The hand-overs that wait for room.
+    waiting: AtomicU64,
     progress: Mutex<Progress>,
     progressed: Condvar,
     /// The bytes of every record the writer has appended.
@@ -141,20 +155,36 @@ impl Shared {
     }
 
     fn shut(&self) -> Shut {
-        let why = match &self.progress().stopped {
-            Some(why) => why.clone(),
-            None => "it is closed".to_owned(),
-        };
-        Shut { why }
+        match &self.progress().stopped {
+            Some(error) => Shut::Failed(error.clone()),
+            None => Shut::Closed,
+        }
     }
 
     /// The bytes handed over that the writer has not appended or some consumer has not taken.
     fn outstanding(&self, order: &Order) -> u64 {
-        let mut done = self.appended.load(Ordering::Acquire);
+        let mut done = self.appended.load(Ordering::SeqCst);
         for (_, taken) in &order.feeds {
-            done = done.min(taken.load(Ordering::Acquire));
+            done = done.min(taken.load(Ordering::SeqCst));
         }
         order.handed - done
+    }
+
+    /// Whether a record of a weight must wait for room.
+    fn full(&self, order: &Order, bytes: u64) -> bool {
+        let outstanding = self.outstanding(order);
+        outstanding > 0 && outstanding + bytes > self.hold_bytes
+    }
+
+    /// Room was made, or the tape shut: wake the hand-overs that wait. A waiter counts itself
+    /// while it holds the order, before it looks at what is outstanding, and whoever makes
+    /// room counts the room before looking at the waiters; so one of the two sees the other.
+    fn wake(&self) {
+        if self.waiting.load(Ordering::SeqCst) > 0 {
+            // A waiter that has counted itself holds the order until it waits.
+            drop(self.order());
+            self.room.notify_all();
+        }
     }
 
     /// Give a record its place, and give it to the writer and to every consumer.
@@ -181,20 +211,23 @@ impl Shared {
     fn hand(&self, run: RunId, at: Stamp, what: What) -> Result<Seq, Shut> {
         let bytes = weight(&what);
         let mut order = self.order();
-        if self.outstanding(&order) > 0 && self.outstanding(&order) + bytes > self.hold_bytes {
+        if self.full(&order, bytes) {
             let from = (self.clock)();
-            while self.outstanding(&order) > 0 && self.outstanding(&order) + bytes > self.hold_bytes
-            {
-                if order.writer.is_none() || self.progress().stopped.is_some() {
-                    return Err(self.shut());
+            self.waiting.fetch_add(1, Ordering::SeqCst);
+            let waited = loop {
+                if !self.full(&order, bytes) {
+                    break Ok(());
                 }
-                // A consumer taking a record signals nobody, so the wait also ends by itself.
+                if order.writer.is_none() || self.progress().stopped.is_some() {
+                    break Err(self.shut());
+                }
                 order = self
                     .room
-                    .wait_timeout(order, Duration::from_millis(2))
-                    .expect("no thread panics holding the order")
-                    .0;
-            }
+                    .wait(order)
+                    .expect("no thread panics holding the order");
+            };
+            self.waiting.fetch_sub(1, Ordering::SeqCst);
+            waited?;
             let to = (self.clock)();
             let mut interval = Vec::with_capacity(32);
             for instant in [from.wall_ns, from.monotonic_ns, to.wall_ns, to.monotonic_ns] {
@@ -225,8 +258,8 @@ impl Receipt {
     }
 
     /// A stream opened, at an instant: one connection of a transport to an origin, on which
-    /// bytes arrive in one grammar. The transport is named in the writer's words, and it says
-    /// what the kinds of the stream's frames mean.
+    /// bytes arrive in one grammar. The transport is named as the document that defines it
+    /// names it, and it says what the kinds of the stream's frames mean.
     pub fn open(
         &self,
         origin: &str,
@@ -239,8 +272,10 @@ impl Receipt {
             run: self.run,
             origin: origin.to_owned(),
             channel: channel.to_owned(),
-            transport: transport.to_owned(),
-            endpoint: endpoint.to_owned(),
+            carried: Carried::Connection {
+                transport: transport.to_owned(),
+                endpoint: endpoint.to_owned(),
+            },
         });
         let seq = self.shared.hand(self.run, at, opened)?;
         Ok(Stream {
@@ -278,8 +313,8 @@ impl Receipt {
             if progress.synced >= wanted {
                 return Ok(Seq(progress.synced));
             }
-            if let Some(why) = &progress.stopped {
-                return Err(Shut { why: why.clone() });
+            if let Some(error) = &progress.stopped {
+                return Err(Shut::Failed(error.clone()));
             }
             progress = self
                 .shared
@@ -343,32 +378,47 @@ impl Drop for Stream {
                 why: Why::Failed("the stream was given up without its end stated".to_owned()),
             };
             let at = (self.receipt.shared.clock)();
-            // A tape that takes nothing more cannot take this either. Its writer's stop has
-            // ended the stream, and there is nobody to tell.
-            let _ = self.receipt.shared.hand(self.receipt.run, at, ended);
+            match self.receipt.shared.hand(self.receipt.run, at, ended) {
+                Ok(_) => {}
+                // A tape that takes nothing more does not take this. The stream's end is then
+                // its writer's stop, which that writer or the next one states.
+                Err(Shut::Closed | Shut::Failed(_) | Shut::Panicked) => {}
+            }
         }
     }
+}
+
+/// What a consumer finds when it asks without waiting.
+#[derive(Debug)]
+pub enum Polled {
+    Record(Arc<Record>),
+    /// Nothing has been handed over since the last record it took.
+    Nothing,
+    /// The tape is closed, and every record has been given.
+    Closed,
 }
 
 /// A consumer's feed: every record, in the tape's order, from the writer's beginning.
 pub struct Feed {
     records: Receiver<Arc<Record>>,
     taken: Arc<AtomicU64>,
+    shared: Arc<Shared>,
 }
 
 impl Feed {
     /// The next record if one has been handed over.
-    pub fn poll(&mut self) -> Option<Arc<Record>> {
+    pub fn poll(&mut self) -> Polled {
         match self.records.try_recv() {
-            Ok(record) => Some(self.tally(record)),
-            Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => None,
+            Ok(record) => Polled::Record(self.tally(record)),
+            Err(mpsc::TryRecvError::Empty) => Polled::Nothing,
+            Err(mpsc::TryRecvError::Disconnected) => Polled::Closed,
         }
     }
 
     /// Count a record as taken, against the bound of a hold.
     fn tally(&self, record: Arc<Record>) -> Arc<Record> {
-        self.taken
-            .fetch_add(weight(&record.what), Ordering::Release);
+        self.taken.fetch_add(weight(&record.what), Ordering::SeqCst);
+        self.shared.wake();
         record
     }
 }
@@ -385,10 +435,22 @@ impl Iterator for Feed {
     }
 }
 
+impl Drop for Feed {
+    /// A consumer that has gone takes nothing more, and no hold waits for it.
+    fn drop(&mut self) {
+        let mut order = self.shared.order();
+        order
+            .feeds
+            .retain(|(_, taken)| !Arc::ptr_eq(taken, &self.taken));
+        drop(order);
+        self.shared.room.notify_all();
+    }
+}
+
 /// An open tape: its writer thread, for as long as this lives.
 pub struct Tape {
     receipt: Receipt,
-    writer: JoinHandle<Result<Cut, directory::Error>>,
+    writer: JoinHandle<Result<Cut, Arc<directory::Error>>>,
 }
 
 /// Open the tape of a directory for one writer at receipt. The writer's beginning is its first
@@ -398,18 +460,20 @@ pub fn open(
     settings: &Settings,
     run: Run,
     clock: Clock,
-) -> Result<(Tape, Vec<Feed>), directory::Error> {
-    let appender = Appender::open(directory, settings.level, settings.segment_bytes)?;
+) -> Result<(Tape, Vec<Feed>), Shut> {
+    let failed = |error| Shut::Failed(Arc::new(error));
+    let appender =
+        Appender::open(directory, settings.level, settings.segment_bytes).map_err(failed)?;
     let name = RunId(appender.next());
     let beginning = appender.beginning(run);
     let (to_writer, inbox) = mpsc::channel();
-    let mut feeds = Vec::new();
+    let mut queues = Vec::new();
     let mut senders = Vec::new();
     for _ in 0..settings.feeds {
         let (sender, records) = mpsc::channel();
         let taken = Arc::new(AtomicU64::new(0));
         senders.push((sender, taken.clone()));
-        feeds.push(Feed { records, taken });
+        queues.push((records, taken));
     }
     let shared = Arc::new(Shared {
         order: Mutex::new(Order {
@@ -419,6 +483,7 @@ pub fn open(
             feeds: senders,
         }),
         room: Condvar::new(),
+        waiting: AtomicU64::new(0),
         progress: Mutex::new(Progress {
             synced: name.0 .0,
             stopped: None,
@@ -428,38 +493,42 @@ pub fn open(
         clock,
         hold_bytes: settings.hold_bytes,
     });
+    let feeds = queues
+        .into_iter()
+        .map(|(records, taken)| Feed {
+            records,
+            taken,
+            shared: shared.clone(),
+        })
+        .collect();
     let mark_every = settings.mark_every;
     let writer = {
         let shared = shared.clone();
         thread::Builder::new()
             .name("tape writer".to_owned())
             .spawn(move || {
-                let result = write(appender, &inbox, &shared, mark_every);
+                let result = write(appender, &inbox, &shared, mark_every).map_err(Arc::new);
                 let mut progress = shared.progress();
                 match &result {
                     Ok(cut) => progress.synced = cut.next.0,
-                    Err(error) => progress.stopped = Some(error.to_string()),
+                    Err(error) => progress.stopped = Some(error.clone()),
                 }
                 drop(progress);
                 shared.progressed.notify_all();
+                // A hand-over that waits for room is told the tape takes nothing more.
+                drop(shared.order());
                 shared.room.notify_all();
                 result
             })
-            .map_err(directory::Error::Io)?
+            .map_err(|error| failed(directory::Error::Io(error)))?
     };
     let receipt = Receipt { shared, run: name };
-    // Its beginning, and of each writer before it that did not say it stopped, that it has.
+    // Its beginning, whose place is its name, and of each writer before it that did not say it
+    // stopped, that it has.
     let began = (receipt.shared.clock)();
-    let mut first = None;
     for what in beginning {
-        let handed = receipt.shared.hand(name, began, what);
-        first = first.or(Some(handed));
+        receipt.shared.hand(name, began, what)?;
     }
-    assert_eq!(
-        first,
-        Some(Ok(name.0)),
-        "the writer's beginning is its first record"
-    );
     Ok((Tape { receipt, writer }, feeds))
 }
 
@@ -473,29 +542,36 @@ impl Tape {
     /// nothing more is taken. The writer thread appends what was handed over, marks, and
     /// closes its segment, and every consumer's feed ends. The cut the tape stops at.
     pub fn close(self) -> Result<Cut, Shut> {
-        {
-            let shared = &self.receipt.shared;
+        let shared = &self.receipt.shared;
+        let said = {
             let mut order = shared.order();
             let stopped = What::Stopped {
                 run: self.receipt.run,
                 by: self.receipt.run,
             };
-            // A writer thread that has stopped takes this no more than anything else, and the
-            // join below says why.
-            let _ = shared.place(&mut order, (shared.clock)(), stopped);
+            let said = shared.place(&mut order, (shared.clock)(), stopped);
             order.writer = None;
             order.feeds.clear();
-        }
+            said
+        };
+        // A hand-over that waits for room is told the tape takes nothing more.
+        shared.room.notify_all();
         match self.writer.join() {
-            Ok(Ok(cut)) => Ok(cut),
-            Ok(Err(error)) => Err(Shut {
-                why: error.to_string(),
-            }),
-            Err(_) => Err(Shut {
-                why: "the writer thread panicked".to_owned(),
-            }),
+            // The writer thread closed the tape, so it took the writer's word that it stopped.
+            Ok(Ok(cut)) => said.map(|_| cut),
+            Ok(Err(error)) => Err(Shut::Failed(error)),
+            Err(_) => Err(Shut::Panicked),
         }
     }
+}
+
+/// What the writer thread does next.
+enum Step {
+    Took(Message),
+    /// The oldest record no mark covers has waited the interval.
+    Due,
+    /// The tape is closed, and everything handed over is appended.
+    Done,
 }
 
 /// The writer thread: append what is handed over, in its order, and mark within the interval
@@ -509,15 +585,22 @@ fn write(
     // When the oldest record not yet covered by a mark was appended.
     let mut unmarked: Option<Instant> = None;
     loop {
-        let message = match unmarked {
-            None => inbox
-                .recv()
-                .map_err(|mpsc::RecvError| RecvTimeoutError::Disconnected),
-            Some(since) => inbox.recv_timeout(mark_every.saturating_sub(since.elapsed())),
+        let step = match unmarked {
+            None => match inbox.recv() {
+                Ok(message) => Step::Took(message),
+                Err(mpsc::RecvError) => Step::Done,
+            },
+            Some(since) => match mark_every.checked_sub(since.elapsed()) {
+                None => Step::Due,
+                Some(left) => match inbox.recv_timeout(left) {
+                    Ok(message) => Step::Took(message),
+                    Err(RecvTimeoutError::Timeout) => Step::Due,
+                    Err(RecvTimeoutError::Disconnected) => Step::Done,
+                },
+            },
         };
-        let mut sync = false;
-        match message {
-            Ok(Message::Record(record)) => {
+        match step {
+            Step::Took(Message::Record(record)) => {
                 let seq = appender.append(record.at, &record.what)?;
                 assert_eq!(
                     seq, record.seq,
@@ -525,21 +608,19 @@ fn write(
                 );
                 shared
                     .appended
-                    .fetch_add(weight(&record.what), Ordering::Release);
-                shared.room.notify_all();
+                    .fetch_add(weight(&record.what), Ordering::SeqCst);
+                shared.wake();
                 if unmarked.is_none() {
                     unmarked = Some(Instant::now());
                 }
             }
-            Ok(Message::Sync) => sync = true,
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return appender.close((shared.clock)()),
-        }
-        if sync || unmarked.is_some_and(|since| since.elapsed() >= mark_every) {
-            let cut = appender.mark((shared.clock)())?;
-            shared.progress().synced = cut.next.0;
-            shared.progressed.notify_all();
-            unmarked = None;
+            Step::Took(Message::Sync) | Step::Due => {
+                let cut = appender.mark((shared.clock)())?;
+                shared.progress().synced = cut.next.0;
+                shared.progressed.notify_all();
+                unmarked = None;
+            }
+            Step::Done => return appender.close((shared.clock)()),
         }
     }
 }

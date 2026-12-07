@@ -6,14 +6,15 @@ use std::path::{Path, PathBuf};
 
 use tape::directory::{Appender, End, Error, Next, Reader};
 use tape::record::{
-    Cut, Digest, Frame, Identity, Live, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What, Why,
+    Carried, Cut, Digest, Frame, Identity, Live, Opened, Record, Run, RunId, Seq, Stamp, StreamId,
+    What, Why,
 };
-use tape::segment;
+use tape::segment::{self, First};
 
 /// A directory of this test's own, empty.
 fn scratch(name: &str) -> PathBuf {
     let directory = std::env::temp_dir().join(format!("semarb-tape-{}-{name}", std::process::id()));
-    if directory.exists() {
+    if directory.try_exists().unwrap() {
         fs::remove_dir_all(&directory).unwrap();
     }
     directory
@@ -44,8 +45,10 @@ fn opened(run: RunId) -> Opened {
         run,
         origin: "kalshi".to_owned(),
         channel: "ws/v2".to_owned(),
-        transport: "a test's transport".to_owned(),
-        endpoint: "wss://example".to_owned(),
+        carried: Carried::Connection {
+            transport: "a test's transport".to_owned(),
+            endpoint: "wss://example".to_owned(),
+        },
     }
 }
 
@@ -100,8 +103,12 @@ fn fault(directory: &Path) -> Error {
     loop {
         match reader.next_item() {
             Ok(Next::End(end)) => panic!("read to {end:?}"),
-            Ok(_) => {}
-            Err(error) => return error,
+            Ok(Next::Record(_) | Next::Marked { .. }) => {}
+            Err(error) => {
+                // After a fault a reader reads no further.
+                assert!(matches!(reader.next_item(), Err(Error::AfterFault)));
+                return error;
+            }
         }
     }
 }
@@ -118,16 +125,13 @@ fn segment_files(directory: &Path) -> Vec<String> {
 
 /// The header of a segment's file, which its reader gives once a mark has matched.
 fn header(path: &Path) -> segment::Header {
-    let segment::Opening::Segment(mut reader) =
-        segment::read(fs::File::open(path).unwrap()).unwrap()
+    let segment::Opening::Segment(unmarked) = segment::read(fs::File::open(path).unwrap()).unwrap()
     else {
         panic!("{} has no header", path.display());
     };
-    match reader.next_item().unwrap() {
-        segment::Next::Header(header) => header,
-        segment::Next::Record(_) | segment::Next::Marked { .. } | segment::Next::End(_) => {
-            panic!("{}: no mark has covered its header", path.display())
-        }
+    match unmarked.first_mark().unwrap() {
+        First::Marked(header, _) => header,
+        First::NotYet(_) => panic!("{}: no mark has covered its header", path.display()),
     }
 }
 

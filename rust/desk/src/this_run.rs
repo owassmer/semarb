@@ -1,5 +1,15 @@
 //! What this process is, as a writer of the tape: its host, the boot it runs in, its binary,
 //! and its two clocks.
+//!
+//! - **The host** is the machine: the identifier its platform gives its hardware, the same
+//!   across boots and across updates of its operating system, and no other machine's. On macOS
+//!   that is `IOPlatformUUID`, a property of the `IOPlatformExpertDevice` in the I/O registry.
+//!   (`kern.uuid` names the kernel's build, and is every machine's that runs that build.) On
+//!   Linux it is `/etc/machine-id`, which names the installed system.
+//! - **The boot** is the identifier the kernel gives each boot: `kern.bootsessionuuid` on
+//!   macOS, `/proc/sys/kernel/random/boot_id` on Linux.
+//! - **The binary** is the SHA-256 of this process's executable.
+//! - **The monotonic clock** is `CLOCK_MONOTONIC`, as `clock_gettime` names it.
 
 use std::env;
 use std::fs;
@@ -8,8 +18,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tape::record::{Digest, Identity, Run, Stamp};
 
-/// The monotonic clock this process stamps with, in its own words.
-pub const MONOTONIC_CLOCK: &str = "CLOCK_MONOTONIC, nanoseconds";
+/// The monotonic clock this process stamps with, by the name `clock_gettime` gives it.
+pub const MONOTONIC_CLOCK: &str = "CLOCK_MONOTONIC";
 
 /// This moment on the host's two clocks.
 pub fn now() -> Stamp {
@@ -37,10 +47,21 @@ pub fn run() -> io::Result<Run> {
     })
 }
 
-/// The host's own name for itself, and for the boot it is in.
 #[cfg(target_os = "macos")]
 fn host_and_boot() -> io::Result<(String, String)> {
-    Ok((sysctl("kern.uuid")?, sysctl("kern.bootsessionuuid")?))
+    Ok((platform_uuid()?, sysctl("kern.bootsessionuuid")?))
+}
+
+/// What a program printed, as one line of text, if it ended well and printed something.
+#[cfg(target_os = "macos")]
+fn printed(program: &str, output: std::process::Output) -> io::Result<String> {
+    let text = String::from_utf8(output.stdout)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let text = text.trim();
+    if !output.status.success() || text.is_empty() {
+        return Err(io::Error::other(format!("{program} gave no value")));
+    }
+    Ok(text.to_owned())
 }
 
 #[cfg(target_os = "macos")]
@@ -48,13 +69,41 @@ fn sysctl(name: &str) -> io::Result<String> {
     let output = std::process::Command::new("/usr/sbin/sysctl")
         .args(["-n", name])
         .output()?;
-    let value = String::from_utf8(output.stdout)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    let value = value.trim();
-    if !output.status.success() || value.is_empty() {
-        return Err(io::Error::other(format!("sysctl gives no {name}")));
+    printed("sysctl", output)
+}
+
+/// The machine's `IOPlatformUUID`: the I/O registry's entry for the platform expert device, as
+/// a property list, and that key of it, read by the system's own reader of property lists.
+#[cfg(target_os = "macos")]
+fn platform_uuid() -> io::Result<String> {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let registry = Command::new("/usr/sbin/ioreg")
+        .args(["-a", "-d", "2", "-c", "IOPlatformExpertDevice"])
+        .output()?;
+    if !registry.status.success() {
+        return Err(io::Error::other("ioreg gave no registry entry"));
     }
-    Ok(value.to_owned())
+    let mut reader = Command::new("/usr/bin/plutil")
+        .args([
+            "-extract",
+            "IORegistryEntryChildren.0.IOPlatformUUID",
+            "raw",
+            "-o",
+            "-",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let Some(mut input) = reader.stdin.take() else {
+        return Err(io::Error::other("plutil took no input"));
+    };
+    input.write_all(&registry.stdout)?;
+    drop(input);
+    printed("plutil", reader.wait_with_output()?)
 }
 
 #[cfg(target_os = "linux")]

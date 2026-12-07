@@ -8,9 +8,10 @@ use std::sync::Arc;
 
 use tape::jsonl;
 use tape::record::{
-    Cut, Digest, Frame, Identity, Live, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What, Why,
+    Carried, Cut, Digest, Frame, Identity, Live, Opened, Record, Run, RunId, Seq, Stamp, StreamId,
+    What, Why,
 };
-use tape::segment::{self, End, Error, Header, Next, Opening, Writer};
+use tape::segment::{self, Error, First, Header, Next, Opening, Refusal, WriteError, Writer};
 
 /// A sequence of numbers fixed by its seed (xorshift64*), so a failure names the seed that made it.
 struct Dice(u64);
@@ -109,7 +110,9 @@ impl Dice {
             process: self.below(100_000),
             monotonic_clock: self.text(),
             identity: if self.below(2) == 0 {
-                Identity::Imported
+                Identity::Imported {
+                    format: self.text(),
+                }
             } else {
                 Identity::AtReceipt {
                     host: self.text(),
@@ -125,8 +128,14 @@ impl Dice {
             run,
             origin: self.text(),
             channel: self.text(),
-            transport: self.text(),
-            endpoint: self.text(),
+            carried: if self.below(3) == 0 {
+                Carried::Unstated
+            } else {
+                Carried::Connection {
+                    transport: self.text(),
+                    endpoint: self.text(),
+                }
+            },
         }
     }
 
@@ -211,6 +220,18 @@ struct Written {
     before_body: usize,
 }
 
+impl Written {
+    /// The cut of the last mark whose bytes are all within a length. The closing mark's bytes
+    /// end somewhere after the mark before it, and its cut is that mark's.
+    fn reached(&self, length: usize) -> Option<Cut> {
+        self.marks
+            .iter()
+            .rev()
+            .find(|mark| mark.0 <= length)
+            .map(|mark| mark.1)
+    }
+}
+
 fn write_as(header: Header, records: &[(Stamp, What)], dice: &mut Dice, level: i32) -> Written {
     let mut writer = Writer::create(Vec::new(), &header, level).expect("a segment begins");
     let before_body = writer.sink().len();
@@ -264,8 +285,17 @@ fn write(seed: u64, count: u64) -> Written {
     write_as(header, &records, &mut dice, 3)
 }
 
+/// How some bytes stopped: closed at a cut, or run out after the last mark that matched, if
+/// one had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    Closed(Cut),
+    Open(Option<Cut>),
+}
+
 /// What a reader gave of some bytes.
 struct Seen {
+    /// The header, if a mark matched.
     header: Option<Header>,
     records: Vec<Record>,
     marks: Vec<(Cut, Stamp)>,
@@ -274,9 +304,9 @@ struct Seen {
 
 /// None when the bytes hold no whole header.
 fn read(bytes: &[u8]) -> Result<Option<Seen>, Error> {
-    let mut reader = match segment::read(bytes)? {
+    let unmarked = match segment::read(bytes)? {
         Opening::Unwritten => return Ok(None),
-        Opening::Segment(reader) => reader,
+        Opening::Segment(unmarked) => unmarked,
     };
     let mut seen = Seen {
         header: None,
@@ -284,28 +314,35 @@ fn read(bytes: &[u8]) -> Result<Option<Seen>, Error> {
         marks: Vec::new(),
         end: Ok(End::Open(None)),
     };
+    let (start, mut reader) = match unmarked.first_mark() {
+        Ok(First::NotYet(_)) => return Ok(Some(seen)),
+        Ok(First::Marked(header, reader)) => {
+            let start = header.start.next.0;
+            seen.header = Some(header);
+            (start, reader)
+        }
+        Err(error) => {
+            seen.end = Err(error);
+            return Ok(Some(seen));
+        }
+    };
     loop {
         match reader.next_item() {
-            Ok(Next::Header(header)) => {
-                // The header is the first thing given, and is given once.
-                assert!(seen.header.is_none() && seen.records.is_empty() && seen.marks.is_empty());
-                seen.header = Some(header);
-            }
-            Ok(Next::Record(record)) => {
-                assert!(seen.header.is_some(), "a record before the header");
-                seen.records.push(record);
-            }
+            Ok(Next::Record(record)) => seen.records.push(record),
             Ok(Next::Marked { cut, written }) => {
                 // A mark is given after every record before its cut, and before any after.
-                let start = seen.header.as_ref().expect("a mark after the header").start;
                 assert_eq!(
                     cut.next.0,
-                    start.next.0 + u64::try_from(seen.records.len()).unwrap()
+                    start + u64::try_from(seen.records.len()).unwrap()
                 );
                 seen.marks.push((cut, written));
             }
-            Ok(Next::End(end)) => {
-                seen.end = Ok(end);
+            Ok(Next::End(segment::End::Closed(cut))) => {
+                seen.end = Ok(End::Closed(cut));
+                return Ok(Some(seen));
+            }
+            Ok(Next::End(segment::End::Open(cut))) => {
+                seen.end = Ok(End::Open(Some(cut)));
                 return Ok(Some(seen));
             }
             Err(error) => {
@@ -349,7 +386,7 @@ fn every_cut_of_a_segment_gives_the_records_through_its_last_mark_and_says_it_is
         // Every length near the start and the end, and a spread between.
         let mut cuts: Vec<usize> = (0..length.min(400)).collect();
         cuts.extend((0..600).map(|step| length * step / 600));
-        cuts.extend(length.saturating_sub(40)..length);
+        cuts.extend(length - 40..length);
         for cut in cuts {
             let seen = read(&written.bytes[..cut]).expect("a cut is not a fault");
             if cut < written.before_body {
@@ -363,15 +400,7 @@ fn every_cut_of_a_segment_gives_the_records_through_its_last_mark_and_says_it_is
             let Ok(End::Open(reached)) = seen.end else {
                 panic!("seed {seed}, cut at {cut}: {:?}", seen.end);
             };
-            // The cut reached is that of the last mark whose bytes are all there. The closing
-            // mark's bytes end somewhere after the mark before it, and its cut is that mark's.
-            let expected = written
-                .marks
-                .iter()
-                .rev()
-                .find(|mark| mark.0 <= cut)
-                .map(|mark| mark.1);
-            assert_eq!(reached, expected, "seed {seed}, cut at {cut}");
+            assert_eq!(reached, written.reached(cut), "seed {seed}, cut at {cut}");
             match reached {
                 // Before a mark has matched nothing is given, the header included.
                 None => {
@@ -422,20 +451,37 @@ fn a_segment_being_written_is_followed_by_asking_again() {
             read: 0,
             shown: shown.clone(),
         };
-        let Opening::Segment(mut reader) = segment::read(source).unwrap() else {
+        let Opening::Segment(mut unmarked) = segment::read(source).unwrap() else {
             panic!("seed {seed}: everything before the body is shown");
         };
         let mut dice = Dice::new(seed + 1_000);
+        // More bytes arrive: sometimes one, sometimes thousands.
+        let mut show_more = |visible: usize| {
+            let most = 1 + dice.below(5_000);
+            let more = usize::try_from(1 + dice.below(most)).unwrap();
+            shown.store((visible + more).min(length), Ordering::Relaxed);
+        };
+        // Until the first mark's bytes are all shown, nothing is given.
+        let (header, mut reader) = loop {
+            let visible = shown.load(Ordering::Relaxed);
+            match unmarked.first_mark().unwrap() {
+                First::Marked(header, reader) => {
+                    assert!(written.reached(visible).is_some(), "seed {seed}");
+                    break (header, reader);
+                }
+                First::NotYet(again) => {
+                    assert_eq!(written.reached(visible), None, "seed {seed}");
+                    unmarked = again;
+                    show_more(visible);
+                }
+            }
+        };
+        assert_eq!(header, written.header, "seed {seed}");
         let mut records = Vec::new();
-        let mut headers = 0;
         loop {
             // Read everything the bytes shown so far give.
             let end = loop {
                 match reader.next_item().unwrap() {
-                    Next::Header(header) => {
-                        assert_eq!(header, written.header);
-                        headers += 1;
-                    }
                     Next::Record(record) => records.push(record),
                     Next::Marked { .. } => {}
                     Next::End(end) => break end,
@@ -443,7 +489,7 @@ fn a_segment_being_written_is_followed_by_asking_again() {
             };
             let visible = shown.load(Ordering::Relaxed);
             let reached = match end {
-                End::Closed(cut) => {
+                segment::End::Closed(cut) => {
                     assert_eq!(
                         visible, length,
                         "seed {seed}: closed before its end was shown"
@@ -451,29 +497,20 @@ fn a_segment_being_written_is_followed_by_asking_again() {
                     assert_eq!(cut, written.closing.0);
                     break;
                 }
-                End::Open(reached) => reached,
+                segment::End::Open(reached) => reached,
             };
             assert!(visible < length, "seed {seed}: open with every byte shown");
             // What has been given is what the last mark whose bytes are shown covers.
-            let expected = written
-                .marks
-                .iter()
-                .rev()
-                .find(|mark| mark.0 <= visible)
-                .map(|mark| mark.1);
-            assert_eq!(reached, expected, "seed {seed}, {visible} bytes shown");
-            let given = match reached {
-                Some(cut) => usize::try_from(cut.next.0 - written.header.start.next.0).unwrap(),
-                None => 0,
-            };
+            assert_eq!(
+                Some(reached),
+                written.reached(visible),
+                "seed {seed}, {visible} bytes shown"
+            );
+            let given = usize::try_from(reached.next.0 - written.header.start.next.0).unwrap();
             assert_eq!(records.len(), given, "seed {seed}, {visible} bytes shown");
-            // More bytes arrive: sometimes one, sometimes thousands.
-            let most = 1 + dice.below(5_000);
-            let more = usize::try_from(1 + dice.below(most)).unwrap();
-            shown.store((visible + more).min(length), Ordering::Relaxed);
+            show_more(visible);
         }
         assert_eq!(records, written.records, "seed {seed}");
-        assert_eq!(headers, 1, "seed {seed}");
     }
 }
 
@@ -483,6 +520,9 @@ fn damage_gives_nothing_that_was_not_written() {
         let written = write(seed, 60);
         let length = written.bytes.len();
         let step = (length / 700).max(1);
+        let mut marks: Vec<(Cut, Stamp)> =
+            written.marks.iter().map(|mark| (mark.1, mark.2)).collect();
+        marks.push(written.closing);
         for at in (0..length).step_by(step) {
             for flip in [0x01, 0x10, 0x80] {
                 let mut damaged = written.bytes.clone();
@@ -504,9 +544,6 @@ fn damage_gives_nothing_that_was_not_written() {
                 if let Some(header) = &seen.header {
                     assert_eq!(header, &written.header, "seed {seed}, {flip:#04x} at {at}");
                 }
-                let mut marks: Vec<(Cut, Stamp)> =
-                    written.marks.iter().map(|mark| (mark.1, mark.2)).collect();
-                marks.push(written.closing);
                 assert_eq!(
                     seen.marks[..],
                     marks[..seen.marks.len()],
@@ -540,7 +577,9 @@ fn a_header_changed_alone_gives_nothing() {
         Run {
             process: 77,
             monotonic_clock: "a clock".to_owned(),
-            identity: Identity::Imported,
+            identity: Identity::Imported {
+                format: "a format".to_owned(),
+            },
         },
     );
     let records = records(&mut dice, 30);
@@ -691,7 +730,10 @@ fn a_segment_continues_from_the_cut_the_one_before_it_closed_at() {
     };
     let mut writer = Writer::create(Vec::new(), &header, 3).unwrap();
     assert_eq!(writer.append(at, &what).unwrap(), Seq(u64::MAX - 1));
-    assert!(writer.append(at, &what).is_err());
+    assert!(matches!(
+        writer.append(at, &what),
+        Err(WriteError::Refused(Refusal::Full))
+    ));
     let (bytes, stopped) = writer.close(at).unwrap();
     assert_eq!(stopped.next, Seq(u64::MAX));
     assert_eq!(read(&bytes).unwrap().unwrap().records.len(), 1);
@@ -741,8 +783,7 @@ fn from_json_lines(bytes: &[u8]) -> (Vec<u8>, Vec<jsonl::Record>) {
                             run: RunId(Seq(0)),
                             origin: record.origin.clone(),
                             channel: record.channel.clone(),
-                            transport: String::new(),
-                            endpoint: String::new(),
+                            carried: Carried::Unstated,
                         });
                         // A stream's name is the place of the record that opened it.
                         let stream = StreamId(writer.append(at, &opened).unwrap());

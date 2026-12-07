@@ -1,11 +1,40 @@
 # What no crate of the workspace may call. `exact` has its own, longer file.
+#
+# A list of what may not be called names spellings, and the thing it is after can be spelled
+# another way: a default written as a match arm, a wildcard inside `matches!`. So this list
+# catches the spellings it names and nothing more. What a crate may call, stated positively, is
+# the gate's to hold.
 
 disallowed-methods = [
     { path = "core::option::Option::unwrap_or", reason = "a default is a gap carried as a value" },
     { path = "core::option::Option::unwrap_or_else", reason = "a default is a gap carried as a value" },
     { path = "core::option::Option::unwrap_or_default", reason = "a default is a gap carried as a value" },
+    { path = "core::option::Option::map_or", reason = "a default is a gap carried as a value; a predicate is `is_some_and` or `is_none_or`" },
+    { path = "core::option::Option::map_or_else", reason = "a default is a gap carried as a value" },
     { path = "core::result::Result::unwrap_or", reason = "a default is a gap carried as a value" },
     { path = "core::result::Result::unwrap_or_else", reason = "a default is a gap carried as a value" },
     { path = "core::result::Result::unwrap_or_default", reason = "a default is a gap carried as a value" },
+    { path = "core::result::Result::map_or", reason = "a default is a gap carried as a value" },
+    { path = "core::result::Result::map_or_else", reason = "a default is a gap carried as a value" },
     { path = "core::result::Result::ok", reason = "it drops the refusal and the part to fetch" },
+    { path = "core::result::Result::err", reason = "it drops the value" },
+    { path = "core::result::Result::is_ok_and", reason = "it drops the refusal and the part to fetch" },
+
+    # A difference that stops at a bound is a default: say what holds past the bound.
+    "u8::saturating_add", "u8::saturating_sub", "u8::saturating_mul", "u8::saturating_div", "u8::saturating_pow",
+    "u16::saturating_add", "u16::saturating_sub", "u16::saturating_mul", "u16::saturating_div", "u16::saturating_pow",
+    "u32::saturating_add", "u32::saturating_sub", "u32::saturating_mul", "u32::saturating_div", "u32::saturating_pow",
+    "u64::saturating_add", "u64::saturating_sub", "u64::saturating_mul", "u64::saturating_div", "u64::saturating_pow",
+    "u128::saturating_add", "u128::saturating_sub", "u128::saturating_mul", "u128::saturating_div", "u128::saturating_pow",
+    "usize::saturating_add", "usize::saturating_sub", "usize::saturating_mul", "usize::saturating_div", "usize::saturating_pow",
+    "i8::saturating_add", "i8::saturating_sub", "i8::saturating_mul", "i8::saturating_div", "i8::saturating_pow", "i8::saturating_neg", "i8::saturating_abs",
+    "i16::saturating_add", "i16::saturating_sub", "i16::saturating_mul", "i16::saturating_div", "i16::saturating_pow", "i16::saturating_neg", "i16::saturating_abs",
+    "i32::saturating_add", "i32::saturating_sub", "i32::saturating_mul", "i32::saturating_div", "i32::saturating_pow", "i32::saturating_neg", "i32::saturating_abs",
+    "i64::saturating_add", "i64::saturating_sub", "i64::saturating_mul", "i64::saturating_div", "i64::saturating_pow", "i64::saturating_neg", "i64::saturating_abs",
+    "i128::saturating_add", "i128::saturating_sub", "i128::saturating_mul", "i128::saturating_div", "i128::saturating_pow", "i128::saturating_neg", "i128::saturating_abs",
+    "isize::saturating_add", "isize::saturating_sub", "isize::saturating_mul", "isize::saturating_div", "isize::saturating_pow", "isize::saturating_neg", "isize::saturating_abs",
+    { path = "core::time::Duration::saturating_sub", reason = "say what holds once the time has passed" },
+    { path = "core::time::Duration::saturating_add", reason = "say what holds past the bound" },
+    { path = "core::time::Duration::saturating_mul", reason = "say what holds past the bound" },
+    { path = "std::time::Instant::saturating_duration_since", reason = "say what holds where the instant is later" },
 ]

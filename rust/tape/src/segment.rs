@@ -44,8 +44,9 @@
 //!   7 stated   := the run's name (varint), the channel (string), then the statement's bytes:
 //!                 the rest of the item, which may be none
 //! run      := process (varint), monotonic-clock (string), then a byte: 0 followed by host
-//!             (string), boot (string) and binary (digest); or 1 followed by nothing
-//! stream   := the run's name (varint), then origin, channel, transport and endpoint (strings)
+//!             (string), boot (string) and binary (digest); or 1 followed by format (string)
+//! stream   := the run's name (varint), origin (string), channel (string), then a byte: 0
+//!             followed by transport (string) and endpoint (string); or 1 followed by nothing
 //! frame    := kind (byte), then the frame's bytes: the rest of the item, which may be none
 //! ```
 //!
@@ -96,9 +97,10 @@
 //! Where the file's bytes run out inside the frame, the segment is open: its writer is still
 //! writing, or stopped without closing. Where they run out before the header's end, the
 //! segment is unwritten. A frame that ends with no mark, or with a record after its last
-//! mark, is a fault, and so are bytes after the frame's end. The frame has no dictionary and a
-//! window of at most 2^27 bytes; it may carry zstd's own checksum or not (this writer writes
-//! none, since the marks check the content).
+//! mark, is a fault, and so are bytes after the frame's end. The body begins with the four
+//! bytes a zstd frame begins with (0x28 0xB5 0x2F 0xFD), has no dictionary and a window of at
+//! most 2^27 bytes, and may carry zstd's own checksum or not (this writer writes none, since
+//! the marks check the content).
 //!
 //! # What a reader is given
 //!
@@ -109,17 +111,16 @@
 //! that was written, the header and each mark's stamp are as they were written, and all this
 //! holds of a segment still being written as of a closed one. What it read past the last mark
 //! that matched is not given. An item that is malformed is a fault wherever it stands, and so
-//! is a mark that does not match. After a fault the reader gives that fault again and nothing
-//! else. An open segment is read on from where its bytes ran out, so a segment being written
-//! is followed by asking again.
+//! is a mark that does not match. After a fault nothing more is read. An open segment is read
+//! on from where its bytes ran out, so a segment being written is followed by asking again.
 
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read, Write};
 
 use sha2::{Digest as _, Sha256};
-use zstd::stream::raw::{Decoder as FrameDecoder, InBuffer, Operation, OutBuffer};
 
+use crate::compressed::{self, Compressed};
 pub use crate::encoding::Fault;
 use crate::encoding::{put_varint, In, Varint};
 use crate::record::{
@@ -148,8 +149,6 @@ pub struct Header {
 /// What a reader gives next.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Next {
-    /// The segment's header, once, after the first mark has matched.
-    Header(Header),
     Record(Record),
     /// A mark matched: every record before `cut` has been given and is as it was written.
     /// `written` is the writer's stamp of the mark, by which those records were in the file.
@@ -160,19 +159,18 @@ pub enum Next {
     End(End),
 }
 
-/// How a segment's bytes stopped.
+/// How a segment's bytes stopped, and the cut of the last mark that matched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
-    /// A mark, then the end of the frame and of the bytes: the writer closed the segment at
-    /// this cut.
+    /// A mark, then the end of the frame and of the bytes: the writer closed the segment.
     Closed(Cut),
-    /// The bytes ran out before that. The cut of the last mark that matched, if one has.
-    Open(Option<Cut>),
+    /// The bytes ran out before that.
+    Open(Cut),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
-    /// The bytes could not be read, or the body is not a zstd frame.
+    /// The bytes could not be read.
     Io {
         kind: io::ErrorKind,
         message: String,
@@ -182,6 +180,12 @@ pub enum Error {
     /// A layout this reader does not read.
     Layout(u32),
     Header(Fault),
+    /// The body does not begin as a zstd frame does.
+    NotAFrame,
+    /// The body is not a frame zstd decodes, in zstd's words.
+    Decode {
+        message: String,
+    },
     /// An item after record `after` is not an item.
     Item {
         after: Seq,
@@ -204,6 +208,8 @@ impl fmt::Display for Error {
             Error::NotASegment => write!(f, "not a segment of the tape"),
             Error::Layout(layout) => write!(f, "layout {layout}"),
             Error::Header(fault) => write!(f, "header: {fault:?}"),
+            Error::NotAFrame => write!(f, "the body does not begin as a zstd frame does"),
+            Error::Decode { message } => write!(f, "the body: {message}"),
             Error::Item { after, fault } => {
                 write!(f, "an item after record {}: {fault:?}", after.0)
             }
@@ -216,10 +222,51 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-fn io_error(error: &io::Error) -> Error {
-    Error::Io {
-        kind: error.kind(),
-        message: error.to_string(),
+impl From<compressed::Fault> for Error {
+    fn from(fault: compressed::Fault) -> Self {
+        match fault {
+            compressed::Fault::Io { kind, message } => Error::Io { kind, message },
+            compressed::Fault::NotAFrame => Error::NotAFrame,
+            compressed::Fault::Decode { message } => Error::Decode { message },
+            compressed::Fault::AfterEnd => Error::AfterBody,
+        }
+    }
+}
+
+/// What a writer does not write, because the format has no place for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// A header over [`HEADER_BYTES`].
+    Header,
+    /// A record over [`ITEM_BYTES`].
+    Item,
+    /// A record after the tape's 2^64 - 1.
+    Full,
+}
+
+/// Why a writer did not write.
+#[derive(Debug)]
+pub enum WriteError {
+    Io(io::Error),
+    Refused(Refusal),
+}
+
+impl fmt::Display for WriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WriteError::Io(error) => write!(f, "{error}"),
+            WriteError::Refused(Refusal::Header) => write!(f, "a header over 2^24 bytes"),
+            WriteError::Refused(Refusal::Item) => write!(f, "a record over 2^28 bytes"),
+            WriteError::Refused(Refusal::Full) => write!(f, "the tape holds 2^64 - 1 records"),
+        }
+    }
+}
+
+impl std::error::Error for WriteError {}
+
+impl From<io::Error> for WriteError {
+    fn from(error: io::Error) -> Self {
+        WriteError::Io(error)
     }
 }
 
@@ -242,7 +289,7 @@ fn undo_step(from: u64, coded: u64) -> u64 {
 }
 
 /// Everything before the body.
-fn before_body(header: &Header) -> io::Result<Vec<u8>> {
+fn before_body(header: &Header) -> Result<Vec<u8>, Refusal> {
     let count = |length: usize| u64::try_from(length).expect("a count in memory fits 64 bits");
     let mut body = Vec::new();
     put_varint(&mut body, header.start.next.0);
@@ -259,12 +306,7 @@ fn before_body(header: &Header) -> io::Result<Vec<u8>> {
     }
     let length = match u32::try_from(body.len()) {
         Ok(length) if length <= HEADER_BYTES => length,
-        Ok(_) | Err(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "a header over 2^24 bytes",
-            ))
-        }
+        Ok(_) | Err(_) => return Err(Refusal::Header),
     };
     let mut out = Vec::with_capacity(16 + body.len());
     out.extend_from_slice(&MAGIC);
@@ -340,8 +382,8 @@ pub struct Writer<W: Write> {
 impl<W: Write> Writer<W> {
     /// Begin a segment on a sink: write what comes before the body, and begin the body at a
     /// zstd level.
-    pub fn create(mut sink: W, header: &Header, level: i32) -> io::Result<Self> {
-        let before = before_body(header)?;
+    pub fn create(mut sink: W, header: &Header, level: i32) -> Result<Self, WriteError> {
+        let before = before_body(header).map_err(WriteError::Refused)?;
         sink.write_all(&before)?;
         let mut encoder = zstd::stream::write::Encoder::new(sink, level)?;
         // A 32 MiB window with long-distance matching: frames of one channel repeat one another
@@ -369,8 +411,7 @@ impl<W: Write> Writer<W> {
     }
 
     /// Append a record, and say which record of the tape it is.
-    pub fn append(&mut self, at: Stamp, what: &What) -> io::Result<Seq> {
-        let refuse = |why| io::Error::new(io::ErrorKind::InvalidInput, why);
+    pub fn append(&mut self, at: Stamp, what: &What) -> Result<Seq, WriteError> {
         self.fields.clear();
         what.put_fields(&mut self.fields);
         self.item.clear();
@@ -383,12 +424,12 @@ impl<W: Write> Writer<W> {
         );
         self.item.extend_from_slice(&self.fields);
         if self.item.len() > ITEM_BYTES {
-            return Err(refuse("a record over 2^28 bytes"));
+            return Err(WriteError::Refused(Refusal::Item));
         }
         let cut = self
             .cut
             .then(what.tag(), at, &self.fields)
-            .ok_or_else(|| refuse("the tape holds 2^64 - 1 records"))?;
+            .ok_or(WriteError::Refused(Refusal::Full))?;
         self.write_item()?;
         let seq = self.cut.next;
         self.cut = cut;
@@ -441,9 +482,8 @@ impl<W: Write> Writer<W> {
 pub enum Opening<R: Read> {
     /// The bytes run out before the header ends: its writer has written nothing whole yet.
     Unwritten,
-    /// A header's bytes. The header and the records follow from [`Reader::next_item`], once a
-    /// mark covers them.
-    Segment(Box<Reader<R>>),
+    /// A header's bytes, which no mark has covered yet.
+    Segment(Box<Unmarked<R>>),
 }
 
 /// Read as far as a buffer's end. The number of bytes read, which is fewer where they run out.
@@ -454,7 +494,12 @@ fn fill<R: Read>(reader: &mut R, buffer: &mut [u8]) -> Result<usize, Error> {
             Ok(0) => break,
             Ok(read) => filled += read,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(io_error(&error)),
+            Err(error) => {
+                return Err(Error::Io {
+                    kind: error.kind(),
+                    message: error.to_string(),
+                })
+            }
         }
     }
     Ok(filled)
@@ -492,125 +537,57 @@ pub fn read<R: Read>(mut reader: R) -> Result<Opening<R>, Error> {
     sha256.update(&body);
     let mut before = [0u8; 32];
     before.copy_from_slice(&sha256.finalize());
-    let frame = Body::new(reader).map_err(|error| io_error(&error))?;
-    Ok(Opening::Segment(Box::new(Reader {
-        body: frame,
-        before: Digest(before),
-        start: header.start.next,
-        parsed: header.start,
-        header: Some(header),
-        last: Stamp {
-            wall_ns: 0,
-            monotonic_ns: 0,
+    Ok(Opening::Segment(Box::new(Unmarked {
+        items: Items {
+            compressed: Compressed::new(reader)?,
+            before: Digest(before),
+            parsed: header.start,
+            last: Stamp {
+                wall_ns: 0,
+                monotonic_ns: 0,
+            },
+            pending: Vec::new(),
+            item: Vec::new(),
         },
-        verified: None,
-        pending: Vec::new(),
-        ready: VecDeque::new(),
-        marked: false,
-        closed: None,
-        failed: None,
-        item: Vec::new(),
+        header,
     })))
 }
 
-/// How much the decoder is given room for at a time.
-const ROOM: usize = 1 << 17;
-
-/// A body's content as far as it can be decompressed, from a source that may yet grow.
-struct Body<R: Read> {
-    source: R,
-    decoder: FrameDecoder<'static>,
-    /// Compressed bytes read from the source, and how many of them the decoder has taken.
-    input: Vec<u8>,
-    taken: usize,
-    /// Decompressed bytes, and how many of them have been given as items.
-    output: Vec<u8>,
-    given: usize,
-    /// The decoder filled the room it had, so it may hold more without more input.
-    brimming: bool,
-    /// The frame has ended.
-    ended: bool,
+/// A body's items as they are read, and the records among them that no mark has covered yet.
+struct Items<R: Read> {
+    compressed: Compressed<R>,
+    /// The SHA-256 of everything before the body.
+    before: Digest,
+    /// The cut the records parsed so far make.
+    parsed: Cut,
+    /// The stamp of the last of them.
+    last: Stamp,
+    /// Records parsed after the last mark.
+    pending: Vec<Record>,
+    item: Vec<u8>,
 }
 
+/// How the body stands where an item was asked for.
 enum Got {
-    /// An item's bytes, after its length, are in the buffer it was asked into.
-    Item,
+    /// A record was parsed, and waits for its mark.
+    Record,
+    /// A mark, which matched: what was pending is covered.
+    Mark { cut: Cut, written: Stamp },
     /// The frame ended, and the bytes with it.
     BodyEnd,
     /// The bytes ran out inside the frame, for now.
     RanOut,
 }
 
-impl<R: Read> Body<R> {
-    fn new(source: R) -> io::Result<Self> {
-        Ok(Body {
-            source,
-            decoder: FrameDecoder::new()?,
-            input: Vec::new(),
-            taken: 0,
-            output: Vec::new(),
-            given: 0,
-            brimming: false,
-            ended: false,
-        })
-    }
-
-    /// Decompress more of the frame. False when the source has no more bytes for now.
-    fn more(&mut self) -> Result<bool, Error> {
-        loop {
-            if self.taken == self.input.len() && !self.brimming {
-                self.input.resize(ROOM, 0);
-                let read = loop {
-                    match self.source.read(&mut self.input) {
-                        Ok(read) => break Ok(read),
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                        Err(error) => break Err(error),
-                    }
-                };
-                self.taken = 0;
-                match read {
-                    Ok(read) => self.input.truncate(read),
-                    Err(error) => {
-                        self.input.clear();
-                        return Err(io_error(&error));
-                    }
-                }
-                if self.input.is_empty() {
-                    return Ok(false);
-                }
-            }
-            if self.ended {
-                return Err(Error::AfterBody);
-            }
-            if self.given >= ROOM {
-                self.output.drain(..self.given);
-                self.given = 0;
-            }
-            let before = self.output.len();
-            self.output.resize(before + ROOM, 0);
-            let mut source = InBuffer::around(&self.input[self.taken..]);
-            let mut room = OutBuffer::around(&mut self.output[before..]);
-            let hint = self.decoder.run(&mut source, &mut room);
-            let written = room.pos();
-            self.taken += source.pos();
-            self.output.truncate(before + written);
-            let hint = hint.map_err(|error| io_error(&error))?;
-            self.ended = hint == 0;
-            self.brimming = written == ROOM && !self.ended;
-            if written > 0 || self.ended {
-                return Ok(true);
-            }
-        }
-    }
-
-    /// The next item's bytes, after its length, into `item`.
-    fn item(&mut self, after: Seq, item: &mut Vec<u8>) -> Result<Got, Error> {
+impl<R: Read> Items<R> {
+    /// Read the next item. A fault is placed after the record `after`.
+    fn next(&mut self, after: Seq) -> Result<Got, Error> {
         let fault = |fault| Error::Item { after, fault };
         loop {
             // The item's length, once all of the length's bytes are here.
             let mut length = None;
             let mut varint = Varint::new();
-            for (index, byte) in self.output[self.given..].iter().enumerate() {
+            for (index, byte) in self.compressed.ahead().iter().enumerate() {
                 if let Some(value) = varint.push(*byte).map_err(fault)? {
                     length = Some((index + 1, value));
                     break;
@@ -622,17 +599,20 @@ impl<R: Read> Body<R> {
                     Ok(length) if length <= ITEM_BYTES => length,
                     Ok(_) | Err(_) => return Err(fault(Fault::Length)),
                 };
-                let from = self.given + head;
-                if self.output.len() - from >= length {
-                    item.clear();
-                    item.extend_from_slice(&self.output[from..from + length]);
-                    self.given = from + length;
-                    return Ok(Got::Item);
+                let ahead = self.compressed.ahead();
+                if ahead.len() - head >= length {
+                    self.item.clear();
+                    self.item.extend_from_slice(&ahead[head..head + length]);
+                    self.compressed.take(head + length);
+                    let item = std::mem::take(&mut self.item);
+                    let taken = self.take(after, &item);
+                    self.item = item;
+                    return taken;
                 }
             }
-            if !self.more()? {
-                let part_of_an_item = self.given < self.output.len();
-                return match (self.ended, part_of_an_item) {
+            if !self.compressed.more()? {
+                let part_of_an_item = !self.compressed.ahead().is_empty();
+                return match (self.compressed.ended(), part_of_an_item) {
                     (true, false) => Ok(Got::BodyEnd),
                     (true, true) => Err(fault(Fault::Short)),
                     (false, _) => Ok(Got::RanOut),
@@ -640,108 +620,9 @@ impl<R: Read> Body<R> {
             }
         }
     }
-}
 
-/// A segment whose bytes before the body have been read.
-pub struct Reader<R: Read> {
-    body: Body<R>,
-    /// The SHA-256 of everything before the body.
-    before: Digest,
-    /// The number of the segment's first record, as its header states it.
-    start: Seq,
-    /// The header, until the first mark has matched and it is given.
-    header: Option<Header>,
-    /// The cut the records parsed so far make.
-    parsed: Cut,
-    /// The stamp of the last of them.
-    last: Stamp,
-    /// The cut the last matching mark established.
-    verified: Option<Cut>,
-    /// Records parsed after that cut.
-    pending: Vec<Record>,
-    /// What marks have established and the caller has not been given.
-    ready: VecDeque<Next>,
-    /// The last item read was a mark.
-    marked: bool,
-    /// The cut the segment was closed at, once its end has been read.
-    closed: Option<Cut>,
-    /// The first fault, which every later call gives again.
-    failed: Option<Error>,
-    item: Vec<u8>,
-}
-
-/// Where reading stopped.
-enum Stop {
-    /// A mark matched, and what it covers is ready to be given.
-    Mark,
-    Closed,
-    RanOut,
-}
-
-impl<R: Read> Reader<R> {
-    /// The next thing a mark has covered, or how the bytes stand. A closed segment says so on
-    /// every call after. An open one is read on from where its bytes ran out on the next call.
-    /// After a fault every call gives the fault.
-    pub fn next_item(&mut self) -> Result<Next, Error> {
-        loop {
-            if let Some(next) = self.ready.pop_front() {
-                return Ok(next);
-            }
-            if let Some(error) = &self.failed {
-                return Err(error.clone());
-            }
-            if let Some(cut) = self.closed {
-                return Ok(Next::End(End::Closed(cut)));
-            }
-            match self.read_to_mark() {
-                Ok(Stop::Mark | Stop::Closed) => {}
-                Ok(Stop::RanOut) => return Ok(Next::End(End::Open(self.verified))),
-                Err(error) => {
-                    self.pending.clear();
-                    self.failed = Some(error.clone());
-                    return Err(error);
-                }
-            }
-        }
-    }
-
-    /// Read items until a mark matches or the bytes stop.
-    fn read_to_mark(&mut self) -> Result<Stop, Error> {
-        loop {
-            // A fault is placed by the last record a mark has covered, or by the segment's
-            // first where none has.
-            let after = match self.verified {
-                Some(cut) => cut.next,
-                None => self.start,
-            };
-            let mut item = std::mem::take(&mut self.item);
-            let got = self.body.item(after, &mut item);
-            let stop = match got {
-                Ok(Got::BodyEnd) => match self.verified {
-                    Some(cut) if self.marked => {
-                        self.closed = Some(cut);
-                        Some(Ok(Stop::Closed))
-                    }
-                    Some(_) | None => Some(Err(Error::Unmarked)),
-                },
-                // What was read past the last mark waits for the mark that covers it.
-                Ok(Got::RanOut) => Some(Ok(Stop::RanOut)),
-                Ok(Got::Item) => match self.take_item(after, &item) {
-                    Ok(true) => Some(Ok(Stop::Mark)),
-                    Ok(false) => None,
-                    Err(error) => Some(Err(error)),
-                },
-                Err(error) => Some(Err(error)),
-            };
-            self.item = item;
-            if let Some(stop) = stop {
-                return stop;
-            }
-        }
-    }
-
-    /// Take one item in. True when it is a mark, which then matched.
-    fn take_item(&mut self, after: Seq, item: &[u8]) -> Result<bool, Error> {
+    /// Take one item in: a record, or a mark, which must match.
+    fn take(&mut self, after: Seq, item: &[u8]) -> Result<Got, Error> {
         let fault = |fault| Error::Item { after, fault };
         let mut input = In { bytes: item };
         let tag = input.byte().map_err(fault)?;
@@ -759,14 +640,7 @@ impl<R: Read> Reader<R> {
             if cut != self.parsed || stated != seal(&self.before, &item[..sealed]) {
                 return Err(Error::Mark { after });
             }
-            self.verified = Some(cut);
-            if let Some(header) = self.header.take() {
-                self.ready.push_back(Next::Header(header));
-            }
-            self.ready.extend(self.pending.drain(..).map(Next::Record));
-            self.ready.push_back(Next::Marked { cut, written });
-            self.marked = true;
-            return Ok(true);
+            return Ok(Got::Mark { cut, written });
         }
         let wall_ns = undo_step(self.last.wall_ns, input.varint().map_err(fault)?);
         let step = undo_step(
@@ -790,15 +664,113 @@ impl<R: Read> Reader<R> {
         });
         self.parsed = cut;
         self.last = at;
-        self.marked = false;
-        Ok(false)
+        Ok(Got::Record)
+    }
+}
+
+/// A segment none of whose marks has matched yet: nothing of it is given, its header included.
+pub struct Unmarked<R: Read> {
+    items: Items<R>,
+    header: Header,
+}
+
+/// What reading a segment to its first mark came to.
+pub enum First<R: Read> {
+    /// The bytes ran out before a mark. Asking again reads on.
+    NotYet(Box<Unmarked<R>>),
+    /// The first mark matched: the header as it was written, and a reader that gives the
+    /// records before the mark, the mark, and what follows.
+    Marked(Header, Box<Reader<R>>),
+}
+
+impl<R: Read> Unmarked<R> {
+    /// Read to the segment's first mark. A fault ends the reading.
+    pub fn first_mark(mut self: Box<Self>) -> Result<First<R>, Error> {
+        let after = self.header.start.next;
+        loop {
+            match self.items.next(after)? {
+                Got::Record => {}
+                Got::RanOut => return Ok(First::NotYet(self)),
+                Got::BodyEnd => return Err(Error::Unmarked),
+                Got::Mark { cut, written } => {
+                    let Unmarked { mut items, header } = *self;
+                    let mut ready: VecDeque<Next> =
+                        items.pending.drain(..).map(Next::Record).collect();
+                    ready.push_back(Next::Marked { cut, written });
+                    let reader = Reader {
+                        items,
+                        verified: cut,
+                        ready,
+                        marked: true,
+                        closed: false,
+                        failed: None,
+                    };
+                    return Ok(First::Marked(header, Box::new(reader)));
+                }
+            }
+        }
+    }
+}
+
+/// A segment at least one of whose marks has matched.
+pub struct Reader<R: Read> {
+    items: Items<R>,
+    /// The cut the last matching mark established.
+    verified: Cut,
+    /// What marks have established and the caller has not been given.
+    ready: VecDeque<Next>,
+    /// The last item read was a mark.
+    marked: bool,
+    /// The segment's end has been read: it was closed at `verified`.
+    closed: bool,
+    /// The first fault, which every later call gives again.
+    failed: Option<Error>,
+}
+
+impl<R: Read> Reader<R> {
+    /// The next thing a mark has covered, or how the bytes stand. A closed segment says so on
+    /// every call after. An open one is read on from where its bytes ran out on the next call.
+    /// After a fault every call gives the fault.
+    pub fn next_item(&mut self) -> Result<Next, Error> {
+        loop {
+            if let Some(next) = self.ready.pop_front() {
+                return Ok(next);
+            }
+            if let Some(error) = &self.failed {
+                return Err(error.clone());
+            }
+            if self.closed {
+                return Ok(Next::End(End::Closed(self.verified)));
+            }
+            match self.items.next(self.verified.next) {
+                Ok(Got::Record) => self.marked = false,
+                Ok(Got::Mark { cut, written }) => {
+                    self.verified = cut;
+                    self.ready
+                        .extend(self.items.pending.drain(..).map(Next::Record));
+                    self.ready.push_back(Next::Marked { cut, written });
+                    self.marked = true;
+                }
+                // What was read past the last mark waits for the mark that covers it.
+                Ok(Got::RanOut) => return Ok(Next::End(End::Open(self.verified))),
+                Ok(Got::BodyEnd) if self.marked => self.closed = true,
+                Ok(Got::BodyEnd) => return Err(self.fail(Error::Unmarked)),
+                Err(error) => return Err(self.fail(error)),
+            }
+        }
+    }
+
+    fn fail(&mut self, error: Error) -> Error {
+        self.items.pending.clear();
+        self.failed = Some(error.clone());
+        error
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::record::{Identity, Opened, Run};
+    use crate::record::{Carried, Identity, Opened, Run};
 
     #[test]
     fn a_step_between_any_two_instants_is_read_back() {
@@ -858,9 +830,9 @@ mod tests {
         monotonic_ns: 0,
     };
 
-    /// What comes before a body, then a body holding the given items.
-    fn segment_of(items: &[Vec<u8>]) -> Vec<u8> {
-        let mut bytes = before_body(&header()).expect("a header");
+    /// What comes before a body under a header, then a closed body holding the given items.
+    fn segment_under(header: &Header, items: &[Vec<u8>]) -> Vec<u8> {
+        let mut bytes = before_body(header).expect("a header");
         let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).expect("an encoder");
         for item in items {
             let mut head = Vec::new();
@@ -872,6 +844,10 @@ mod tests {
         bytes
     }
 
+    fn segment_of(items: &[Vec<u8>]) -> Vec<u8> {
+        segment_under(&header(), items)
+    }
+
     fn record_item() -> Vec<u8> {
         let mut item = vec![stated().tag()];
         put_step(&mut item, 0, 0);
@@ -880,7 +856,7 @@ mod tests {
         item
     }
 
-    /// A mark as a writer of the given header would write it at a cut.
+    /// A mark as a writer of the first header would write it at a cut.
     fn mark_item(cut: Cut, written: Stamp) -> Vec<u8> {
         let before = Digest::of(&before_body(&header()).expect("a header"));
         let mut item = vec![MARK];
@@ -893,19 +869,26 @@ mod tests {
         item
     }
 
-    fn all_of(bytes: &[u8]) -> (Vec<Next>, Result<End, Error>) {
-        let Ok(Opening::Segment(mut reader)) = read(bytes) else {
+    /// Everything a segment's bytes give: its header if a mark matched, what its reader gave,
+    /// and how it stopped.
+    fn all_of(bytes: &[u8]) -> (Option<Header>, Vec<Next>, Result<End, Error>) {
+        let Ok(Opening::Segment(unmarked)) = read(bytes) else {
             panic!("the bytes before the body are there");
+        };
+        let (header, mut reader) = match unmarked.first_mark() {
+            Ok(First::Marked(header, reader)) => (header, reader),
+            Ok(First::NotYet(_)) => panic!("the bytes run out before a mark"),
+            Err(error) => return (None, Vec::new(), Err(error)),
         };
         let mut given = Vec::new();
         loop {
             match reader.next_item() {
-                Ok(Next::End(end)) => return (given, Ok(end)),
+                Ok(Next::End(end)) => return (Some(header), given, Ok(end)),
                 Ok(next) => given.push(next),
                 Err(error) => {
                     // The fault is given again, and nothing after it.
                     assert_eq!(reader.next_item(), Err(error.clone()));
-                    return (given, Err(error));
+                    return (Some(header), given, Err(error));
                 }
             }
         }
@@ -913,19 +896,19 @@ mod tests {
 
     #[test]
     fn a_body_that_ends_without_a_mark_is_a_fault() {
-        assert_eq!(all_of(&segment_of(&[])).1, Err(Error::Unmarked));
+        assert_eq!(all_of(&segment_of(&[])).2, Err(Error::Unmarked));
         assert_eq!(
-            all_of(&segment_of(&[record_item()])).1,
+            all_of(&segment_of(&[record_item()])).2,
             Err(Error::Unmarked)
         );
         // A record after the last mark, then the end of the body.
         let one = Cut::empty().after(ZERO, &stated()).expect("a cut");
-        let (given, end) = all_of(&segment_of(&[
+        let (_, given, end) = all_of(&segment_of(&[
             record_item(),
             mark_item(one, ZERO),
             record_item(),
         ]));
-        assert_eq!(given.len(), 3);
+        assert_eq!(given.len(), 2);
         assert_eq!(end, Err(Error::Unmarked));
     }
 
@@ -937,10 +920,10 @@ mod tests {
             monotonic_ns: 7,
         };
         let good = mark_item(one, written);
-        let (given, end) = all_of(&segment_of(&[record_item(), good.clone()]));
+        let (given_header, given, end) = all_of(&segment_of(&[record_item(), good.clone()]));
         assert_eq!(end, Ok(End::Closed(one)));
-        assert_eq!(given[0], Next::Header(header()));
-        assert_eq!(given[2], Next::Marked { cut: one, written });
+        assert_eq!(given_header, Some(header()));
+        assert_eq!(given[1], Next::Marked { cut: one, written });
         // Another number, another digest, a stamp changed under its seal, and a seal of
         // another segment's: each gives nothing, the header included.
         let wrong_number = mark_item(
@@ -964,27 +947,24 @@ mod tests {
         let last = wrong_seal.len() - 1;
         wrong_seal[last] ^= 1;
         for mark in [wrong_number, wrong_digest, forged_stamp, wrong_seal] {
-            let (given, end) = all_of(&segment_of(&[record_item(), mark]));
-            assert!(given.is_empty(), "{given:?}");
+            let (given_header, given, end) = all_of(&segment_of(&[record_item(), mark]));
+            assert!(given_header.is_none() && given.is_empty());
             assert_eq!(end, Err(Error::Mark { after: Seq(0) }));
         }
     }
 
     #[test]
     fn an_item_has_a_tag_and_a_length_the_format_allows() {
-        assert_eq!(
-            all_of(&segment_of(&[Vec::new()])).1,
+        let fault = |fault| {
             Err(Error::Item {
                 after: Seq(0),
-                fault: Fault::Short
+                fault,
             })
-        );
+        };
+        assert_eq!(all_of(&segment_of(&[Vec::new()])).2, fault(Fault::Short));
         assert_eq!(
-            all_of(&segment_of(&[vec![9, 0, 0]])).1,
-            Err(Error::Item {
-                after: Seq(0),
-                fault: Fault::Tag(9)
-            })
+            all_of(&segment_of(&[vec![9, 0, 0]])).2,
+            fault(Fault::Tag(9))
         );
         // An item that states a length over 2^28 is refused before any of it is waited for.
         let mut bytes = before_body(&header()).expect("a header");
@@ -995,34 +975,20 @@ mod tests {
         encoder.write_all(&content).expect("written");
         encoder.flush().expect("flushed");
         bytes.extend_from_slice(encoder.get_ref());
-        assert_eq!(
-            all_of(&bytes).1,
-            Err(Error::Item {
-                after: Seq(0),
-                fault: Fault::Length
-            })
-        );
+        assert_eq!(all_of(&bytes).2, fault(Fault::Length));
     }
 
     #[test]
     fn a_record_past_the_last_number_is_a_fault() {
-        let header = Header {
+        let last = Header {
             start: Cut {
                 next: Seq(u64::MAX),
                 digest: Digest([1; 32]),
             },
             live: Live::default(),
         };
-        let mut bytes = before_body(&header).expect("a header");
-        let mut content = Vec::new();
-        let item = record_item();
-        put_varint(&mut content, u64::try_from(item.len()).expect("a length"));
-        content.extend_from_slice(&item);
-        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).expect("an encoder");
-        encoder.write_all(&content).expect("written");
-        bytes.extend_from_slice(&encoder.finish().expect("a frame"));
         assert_eq!(
-            all_of(&bytes).1,
+            all_of(&segment_under(&last, &[record_item()])).2,
             Err(Error::Item {
                 after: Seq(u64::MAX),
                 fault: Fault::Number
@@ -1031,13 +997,64 @@ mod tests {
     }
 
     #[test]
-    fn bytes_after_the_body_are_a_fault() {
+    fn a_writer_refuses_what_the_format_has_no_place_for() {
+        let last = Header {
+            start: Cut {
+                next: Seq(u64::MAX),
+                digest: Digest([1; 32]),
+            },
+            live: Live::default(),
+        };
+        let mut writer = Writer::create(Vec::new(), &last, 3).expect("a segment");
+        assert!(matches!(
+            writer.append(ZERO, &stated()),
+            Err(WriteError::Refused(Refusal::Full))
+        ));
+        let mut crowded = header();
+        crowded.start = Cut {
+            next: Seq(1 << 40),
+            digest: Digest([1; 32]),
+        };
+        let clock = "c".repeat(1 << 16);
+        for name in 0..300 {
+            let run = Run {
+                process: name,
+                monotonic_clock: clock.clone(),
+                identity: Identity::Imported {
+                    format: String::new(),
+                },
+            };
+            crowded.live.runs.insert(RunId(Seq(name)), run);
+        }
+        assert!(matches!(
+            Writer::create(Vec::new(), &crowded, 3),
+            Err(WriteError::Refused(Refusal::Header))
+        ));
+    }
+
+    #[test]
+    fn a_body_is_one_zstd_frame_and_nothing_after_it() {
         let mut writer = Writer::create(Vec::new(), &header(), 3).expect("a segment");
         writer.append(ZERO, &stated()).expect("appended");
         let (mut bytes, cut) = writer.close(ZERO).expect("closed");
-        assert_eq!(all_of(&bytes).1, Ok(End::Closed(cut)));
+        assert_eq!(all_of(&bytes).2, Ok(End::Closed(cut)));
         bytes.push(0);
-        assert_eq!(all_of(&bytes).1, Err(Error::AfterBody));
+        assert_eq!(all_of(&bytes).2, Err(Error::AfterBody));
+        // A body that does not begin as a frame does is a fault, however little of it is there.
+        let before = before_body(&header()).expect("a header");
+        for body in [&b"X"[..], b"\x28X", b"\x28\xb5\x2fX", b"not a frame"] {
+            let bytes = [&before[..], body].concat();
+            let Ok(Opening::Segment(unmarked)) = read(&bytes[..]) else {
+                panic!("the bytes before the body are there");
+            };
+            assert!(matches!(unmarked.first_mark(), Err(Error::NotAFrame)));
+        }
+        // The beginning of a frame's first bytes is a body with nothing in it yet.
+        let bytes = [&before[..], b"\x28\xb5"].concat();
+        let Ok(Opening::Segment(unmarked)) = read(&bytes[..]) else {
+            panic!("the bytes before the body are there");
+        };
+        assert!(matches!(unmarked.first_mark(), Ok(First::NotYet(_))));
     }
 
     #[test]
@@ -1068,14 +1085,15 @@ mod tests {
         let run = Run {
             process: 1,
             monotonic_clock: String::new(),
-            identity: Identity::Imported,
+            identity: Identity::Imported {
+                format: String::new(),
+            },
         };
         let opened = |run: u64| Opened {
             run: RunId(Seq(run)),
             origin: String::new(),
             channel: String::new(),
-            transport: String::new(),
-            endpoint: String::new(),
+            carried: Carried::Unstated,
         };
         // The bytes of a header that continues from record 10 with the given runs and streams.
         let bytes = |runs: &[u64], streams: &[(u64, u64)]| {

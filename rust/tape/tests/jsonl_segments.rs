@@ -46,6 +46,7 @@ fn read(bytes: &[u8]) -> Result<Option<Seen>, Error> {
     let mut markers = 0;
     let mut digest = SegmentDigest::of(segment.header());
     let end = loop {
+        // A segment's reader is asked here as any caller asks it.
         match segment.next_line() {
             Ok(Next::Record(record)) => {
                 digest.record(&record);
@@ -67,7 +68,7 @@ fn read(bytes: &[u8]) -> Result<Option<Seen>, Error> {
         header: segment.header().clone(),
         records,
         markers,
-        digest: digest.hex(),
+        digest: digest.so_far().to_string(),
         end,
     }))
 }
@@ -196,11 +197,15 @@ fn a_frame_whose_checksum_does_not_match_is_an_error_and_never_a_closed_segment(
     let last = bytes.len() - 1;
     bytes[last] ^= 1;
     match read(&bytes) {
-        Err(Error::Io { .. }) => {}
+        Err(Error::Decode { .. }) => {}
         Err(error) => panic!("{error:?}"),
         Ok(None) => panic!("read as a segment with no line yet"),
         Ok(Some(seen)) => {
-            assert!(matches!(seen.end, Err(Error::Io { .. })), "{:?}", seen.end);
+            assert!(
+                matches!(seen.end, Err(Error::Decode { .. })),
+                "{:?}",
+                seen.end
+            );
             assert!(seen.records.len() <= all.records.len());
             assert_eq!(seen.records[..], all.records[..seen.records.len()]);
         }
@@ -271,7 +276,7 @@ fn bytes_that_do_not_begin_as_a_frame_are_an_error_however_few() {
         b"XXXX",
         b"NOT A FRAME AT ALL",
     ] {
-        assert!(matches!(read(other), Err(Error::Io { .. })), "{other:?}");
+        assert!(matches!(read(other), Err(Error::NotAFrame)), "{other:?}");
     }
 }
 

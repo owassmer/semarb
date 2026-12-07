@@ -32,7 +32,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::record::{Cut, Live, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What};
-use crate::segment::{self, Header, Opening};
+use crate::segment::{self, First, Header, Opening, Refusal, WriteError};
 
 #[derive(Debug)]
 pub enum Error {
@@ -69,6 +69,13 @@ pub enum Error {
     Unlawful {
         seq: Seq,
     },
+    /// The record that would stand at `seq` is one a segment has no place for.
+    Refused {
+        seq: Seq,
+        why: Refusal,
+    },
+    /// The reader came to a fault before this call, and reads no further.
+    AfterFault,
 }
 
 impl fmt::Display for Error {
@@ -98,6 +105,10 @@ impl fmt::Display for Error {
                 "record {} names a writer that is not live or a stream that is not open",
                 seq.0
             ),
+            Error::Refused { seq, why } => {
+                write!(f, "record {}: {}", seq.0, WriteError::Refused(*why))
+            }
+            Error::AfterFault => write!(f, "the reader came to a fault and reads no further"),
         }
     }
 }
@@ -108,8 +119,9 @@ fn name_of(first: Seq) -> String {
     format!("{:020}.tape", first.0)
 }
 
-/// The segments of a directory, by the number each is named for.
-fn segments(directory: &Path) -> io::Result<Vec<(Seq, PathBuf)>> {
+/// The segments of a tape's directory, by the number each is named for. A file not named as a
+/// segment is named is not one.
+pub fn segments(directory: &Path) -> io::Result<Vec<(Seq, PathBuf)>> {
     let mut found = Vec::new();
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
@@ -120,6 +132,7 @@ fn segments(directory: &Path) -> io::Result<Vec<(Seq, PathBuf)>> {
         if digits.len() != 20 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
             continue;
         }
+        // Twenty digits that are over 2^64 - 1 number no record.
         if let Ok(number) = digits.parse() {
             found.push((Seq(number), entry.path()));
         }
@@ -156,31 +169,30 @@ fn through(name: &str, path: &Path) -> Result<Option<Through>, Error> {
         error,
     };
     let file = File::open(path).map_err(Error::Io)?;
-    let mut reader = match segment::read(file).map_err(fault)? {
+    let unmarked = match segment::read(file).map_err(fault)? {
         Opening::Unwritten => return Ok(None),
-        Opening::Segment(reader) => reader,
+        Opening::Segment(unmarked) => unmarked,
     };
-    let mut found: Option<Through> = None;
+    let (header, mut reader) = match unmarked.first_mark().map_err(fault)? {
+        First::NotYet(_) => return Ok(None),
+        First::Marked(header, reader) => (header, reader),
+    };
+    let mut through = Through {
+        start: header.start,
+        records: 0,
+        reached: header.start,
+        live: header.live,
+    };
     loop {
-        match (reader.next_item().map_err(fault)?, &mut found) {
-            (segment::Next::Header(header), found) => {
-                *found = Some(Through {
-                    start: header.start,
-                    records: 0,
-                    reached: header.start,
-                    live: header.live,
-                });
-            }
-            (segment::Next::Record(record), Some(through)) => {
+        match reader.next_item().map_err(fault)? {
+            segment::Next::Record(record) => {
                 if !through.live.take(record.seq, &record.what) {
                     return Err(Error::Unlawful { seq: record.seq });
                 }
                 through.records += 1;
             }
-            (segment::Next::Marked { cut, .. }, Some(through)) => through.reached = cut,
-            // A segment's reader gives its header before anything else.
-            (segment::Next::Record(_) | segment::Next::Marked { .. }, None) => {}
-            (segment::Next::End(_), _) => return Ok(found),
+            segment::Next::Marked { cut, .. } => through.reached = cut,
+            segment::Next::End(_) => return Ok(Some(through)),
         }
     }
 }
@@ -282,11 +294,17 @@ impl Appender {
     }
 
     /// Append a record, and say which record of the tape it is. A record that names a writer
-    /// that is not live or a stream that is not open is refused, and nothing is written.
+    /// that is not live or a stream that is not open is refused, and so is one a segment has no
+    /// place for; nothing of either is written.
     pub fn append(&mut self, at: Stamp, what: &What) -> Result<Seq, Error> {
+        let seq = self.cut.next;
         if !self.live.admits(what) {
-            return Err(Error::Unlawful { seq: self.cut.next });
+            return Err(Error::Unlawful { seq });
         }
+        let refused = |error| match error {
+            WriteError::Io(error) => Error::Io(error),
+            WriteError::Refused(why) => Error::Refused { seq, why },
+        };
         let writer = match &mut self.writer {
             Some(writer) => writer,
             empty => {
@@ -299,14 +317,13 @@ impl Appender {
                     .create_new(true)
                     .open(self.directory.join(name_of(self.start.next)))
                     .map_err(Error::Io)?;
-                let writer =
-                    segment::Writer::create(file, &header, self.level).map_err(Error::Io)?;
+                let writer = segment::Writer::create(file, &header, self.level).map_err(refused)?;
                 // The file's place in the directory is with the drive before any record is.
                 sync(&File::open(&self.directory).map_err(Error::Io)?).map_err(Error::Io)?;
                 empty.insert(writer)
             }
         };
-        let seq = writer.append(at, what).map_err(Error::Io)?;
+        let seq = writer.append(at, what).map_err(refused)?;
         self.cut = writer.cut();
         self.live.take(seq, what);
         Ok(seq)
@@ -371,11 +388,17 @@ pub enum End {
     Open(Option<Cut>),
 }
 
-/// The segment a reader is in.
+/// The segment a reader is in, and how far.
+enum State {
+    /// None of its marks has matched yet.
+    Unmarked(Box<segment::Unmarked<File>>),
+    Marked(Box<segment::Reader<File>>),
+}
+
 struct Current {
     name: String,
     first: Seq,
-    reader: Box<segment::Reader<File>>,
+    state: State,
     /// Its bytes ran out while a later segment was there, and it is being asked once more.
     asked_again: bool,
 }
@@ -390,6 +413,8 @@ pub struct Reader {
     at: Option<Cut>,
     /// The writers live and the streams open at the reader's place.
     live: Live,
+    /// It has come to a fault, and reads no further.
+    faulted: bool,
 }
 
 impl Reader {
@@ -409,6 +434,7 @@ impl Reader {
             current: None,
             at: None,
             live: Live::default(),
+            faulted: false,
         }
     }
 
@@ -443,10 +469,62 @@ impl Reader {
         Ok(place.map(|place| found[place].clone()))
     }
 
-    /// The next record or matched mark, or where the tape stops for now.
+    /// Where the tape stands in a segment whose bytes have run out: at the last mark passed,
+    /// or, in a tape's first segment before any mark, at the cut before any record.
+    fn stands(&self, first: Seq) -> Option<Cut> {
+        match self.at {
+            Some(cut) => Some(cut),
+            None if first == Seq(0) => Some(Cut::empty()),
+            None => None,
+        }
+    }
+
+    /// The bytes of the segment the reader is in have run out. Either another segment
+    /// continues from its last mark, and the reader goes on to it (true); or the tape stops
+    /// here for now (false); or a later segment is there that the tape does not lead to.
+    fn ran_out(&mut self, mut current: Current) -> Result<bool, Error> {
+        let found = segments(&self.directory).map_err(Error::Io)?;
+        let first = current.first;
+        // If another segment continues from this one's last mark, its writer stopped there.
+        let continued = self.at.is_some_and(|cut| {
+            cut.next != first && found.iter().any(|(later, _)| *later == cut.next)
+        });
+        if continued {
+            return Ok(true);
+        }
+        if found.iter().any(|(later, _)| *later > first) {
+            // A later segment is there and does not continue from the last mark. This one may
+            // have been written on and closed since its bytes ran out, so it is asked once more.
+            if current.asked_again {
+                return Err(Error::Gap {
+                    at: match self.at {
+                        Some(cut) => cut.next,
+                        None => first,
+                    },
+                });
+            }
+            current.asked_again = true;
+            self.current = Some(current);
+            return Ok(true);
+        }
+        self.current = Some(current);
+        Ok(false)
+    }
+
+    /// The next record or matched mark, or where the tape stops for now. After a fault every
+    /// call says that there was one.
     pub fn next_item(&mut self) -> Result<Next, Error> {
+        if self.faulted {
+            return Err(Error::AfterFault);
+        }
+        let next = self.read_on();
+        self.faulted = next.is_err();
+        next
+    }
+
+    fn read_on(&mut self) -> Result<Next, Error> {
         loop {
-            let Some(current) = &mut self.current else {
+            let Some(mut current) = self.current.take() else {
                 let found = segments(&self.directory).map_err(Error::Io)?;
                 let Some((first, path)) = self.following(&found)? else {
                     return match self.at {
@@ -465,7 +543,7 @@ impl Reader {
                     name: name.clone(),
                     error,
                 })?;
-                let reader = match opening {
+                match opening {
                     Opening::Unwritten => {
                         // A segment after it was there when this one was found, so this one
                         // was whole by then.
@@ -473,100 +551,91 @@ impl Reader {
                             return Err(Error::Gap { at: first });
                         }
                         // Its writer has created the file and written nothing whole to it yet.
-                        let stands = match self.at {
-                            Some(cut) => Some(cut),
-                            None if first == Seq(0) => Some(Cut::empty()),
-                            None => None,
-                        };
-                        return Ok(Next::End(End::Open(stands)));
+                        return Ok(Next::End(End::Open(self.stands(first))));
                     }
-                    Opening::Segment(reader) => reader,
-                };
-                self.current = Some(Current {
-                    name,
-                    first,
-                    reader,
-                    asked_again: false,
-                });
-                continue;
-            };
-            let next = current.reader.next_item().map_err(|error| Error::Segment {
-                name: current.name.clone(),
-                error,
-            })?;
-            match next {
-                segment::Next::Header(header) => {
-                    if header.start.next != current.first {
-                        return Err(Error::Named {
-                            name: current.name.clone(),
+                    Opening::Segment(unmarked) => {
+                        self.current = Some(Current {
+                            name,
+                            first,
+                            state: State::Unmarked(unmarked),
+                            asked_again: false,
                         });
                     }
-                    match self.at {
-                        Some(cut) if cut != header.start => {
-                            return Err(Error::Chain {
-                                name: current.name.clone(),
-                            })
+                }
+                continue;
+            };
+            let fault = |name: &str, error| Error::Segment {
+                name: name.to_owned(),
+                error,
+            };
+            match current.state {
+                State::Unmarked(unmarked) => {
+                    match unmarked
+                        .first_mark()
+                        .map_err(|error| fault(&current.name, error))?
+                    {
+                        First::NotYet(unmarked) => {
+                            current.state = State::Unmarked(unmarked);
+                            let first = current.first;
+                            if !self.ran_out(current)? {
+                                return Ok(Next::End(End::Open(self.stands(first))));
+                            }
                         }
-                        Some(_) if header.live != self.live => {
-                            return Err(Error::Restated {
-                                name: current.name.clone(),
-                            })
+                        First::Marked(header, reader) => {
+                            if header.start.next != current.first {
+                                return Err(Error::Named { name: current.name });
+                            }
+                            match self.at {
+                                Some(cut) if cut != header.start => {
+                                    return Err(Error::Chain { name: current.name })
+                                }
+                                Some(_) if header.live != self.live => {
+                                    return Err(Error::Restated { name: current.name })
+                                }
+                                Some(_) => {}
+                                // Reading begins here, and what the segment restates is taken
+                                // as given.
+                                None => self.live = header.live,
+                            }
+                            current.state = State::Marked(reader);
+                            current.asked_again = false;
+                            self.current = Some(current);
                         }
-                        Some(_) => {}
-                        // Reading begins here, and what the segment restates is taken as given.
-                        None => self.live = header.live,
                     }
                 }
-                segment::Next::Record(record) => {
-                    current.asked_again = false;
-                    if !self.live.take(record.seq, &record.what) {
-                        return Err(Error::Unlawful { seq: record.seq });
-                    }
-                    if record.seq >= self.from {
-                        return Ok(Next::Record(record));
-                    }
-                }
-                segment::Next::Marked { cut, written } => {
-                    current.asked_again = false;
-                    self.at = Some(cut);
-                    if cut.next > self.from {
-                        return Ok(Next::Marked { cut, written });
-                    }
-                }
-                segment::Next::End(segment::End::Closed(_)) => self.current = None,
-                segment::Next::End(segment::End::Open(_)) => {
-                    let first = current.first;
-                    let found = segments(&self.directory).map_err(Error::Io)?;
-                    // If another segment continues from this one's last mark, its writer
-                    // stopped there.
-                    let continued = self.at.is_some_and(|cut| {
-                        cut.next != first && found.iter().any(|(later, _)| *later == cut.next)
-                    });
-                    if continued {
-                        self.current = None;
-                        continue;
-                    }
-                    if found.iter().any(|(later, _)| *later > first) {
-                        // A later segment is there and does not continue from the last mark.
-                        // This one may have been written on and closed since its bytes ran
-                        // out, so it is asked once more.
-                        if current.asked_again {
-                            return Err(Error::Gap {
-                                at: match self.at {
-                                    Some(cut) => cut.next,
-                                    None => first,
-                                },
-                            });
+                State::Marked(mut reader) => {
+                    let next = reader
+                        .next_item()
+                        .map_err(|error| fault(&current.name, error))?;
+                    current.state = State::Marked(reader);
+                    match next {
+                        segment::Next::Record(record) => {
+                            current.asked_again = false;
+                            self.current = Some(current);
+                            if !self.live.take(record.seq, &record.what) {
+                                return Err(Error::Unlawful { seq: record.seq });
+                            }
+                            if record.seq >= self.from {
+                                return Ok(Next::Record(record));
+                            }
                         }
-                        current.asked_again = true;
-                        continue;
+                        segment::Next::Marked { cut, written } => {
+                            current.asked_again = false;
+                            self.current = Some(current);
+                            self.at = Some(cut);
+                            if cut.next > self.from {
+                                return Ok(Next::Marked { cut, written });
+                            }
+                        }
+                        // The reader goes on to the segment that continues from its cut.
+                        segment::Next::End(segment::End::Closed(_)) => {}
+                        segment::Next::End(segment::End::Open(_)) => {
+                            let first = current.first;
+                            if !self.ran_out(current)? {
+                                return Ok(Next::End(End::Open(self.stands(first))));
+                            }
+                        }
                     }
-                    let stands = match self.at {
-                        Some(cut) => Some(cut),
-                        None if first == Seq(0) => Some(Cut::empty()),
-                        None => None,
-                    };
-                    return Ok(Next::End(End::Open(stands)));
                 }
             }
         }

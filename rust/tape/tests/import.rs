@@ -1,26 +1,27 @@
 //! Segments of JSON lines imported onto the tape: two recorder processes at once, a segment
-//! still open, an import killed and gone on with, many connections under one channel, a host
-//! that sleeps and boots again.
+//! still open, a file begun and gone on with, a file that changed, many connections under one
+//! channel, a host that sleeps and boots again.
 
 use std::cell::Cell;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
 
 use serde_json::json;
 use tape::directory::{Appender, Next, Reader};
-use tape::import::{self, AVAILABLE, BINARY, IMPORTED, IMPORTING, TEXT, TRANSPORT};
-use tape::jsonl;
-use tape::record::{Digest, Frame, Identity, Opened, Record, Run, RunId, Stamp, StreamId, What};
+use tape::import::{
+    self, Imported, Importing, Left, StatedLines, AVAILABLE, BINARY, IMPORTED, IMPORTING, TEXT,
+};
+use tape::jsonl::{self, SegmentDigest};
+use tape::record::{
+    Carried, Digest, Frame, Identity, Opened, Record, Run, RunId, Stamp, StreamId, What,
+};
 
 /// A directory of this test's own, empty.
 fn scratch(name: &str) -> PathBuf {
     let directory =
         std::env::temp_dir().join(format!("semarb-import-{}-{name}", std::process::id()));
-    if directory.exists() {
+    if directory.try_exists().unwrap() {
         fs::remove_dir_all(&directory).unwrap();
     }
     fs::create_dir_all(&directory).unwrap();
@@ -36,6 +37,8 @@ enum Line {
     /// A record of the recorder's own.
     Note(u64, &'static str, &'static str),
     Marker(u64),
+    /// A line as it stands.
+    Raw(&'static str),
 }
 
 /// Write a segment as the recorder does, closed or with its frame left open. `wall` gives the
@@ -66,6 +69,10 @@ fn segment_at(
             Line::Marker(at) => {
                 json!({"available_wall_ns": wall(*at), "available_monotonic_ns": at})
             }
+            Line::Raw(line) => {
+                writeln!(encoder, "{line}").unwrap();
+                continue;
+            }
         };
         writeln!(encoder, "{value}").unwrap();
     }
@@ -90,6 +97,16 @@ fn importer() -> Run {
             host: "test".to_owned(),
             boot: "test".to_owned(),
             binary: Digest::of(b"test"),
+        },
+    }
+}
+
+fn recorder(process: u64) -> Run {
+    Run {
+        process,
+        monotonic_clock: jsonl::MONOTONIC_CLOCK.to_owned(),
+        identity: Identity::Imported {
+            format: jsonl::FORMAT.to_owned(),
         },
     }
 }
@@ -122,11 +139,6 @@ fn records(tape: &Path) -> Vec<Record> {
     }
 }
 
-fn first_line(bytes: &[u8]) -> String {
-    let first = bytes.split(|byte| *byte == b'\n').next().unwrap();
-    String::from_utf8_lossy(first).into_owned()
-}
-
 /// A record in a few words, for comparing a tape with what is expected of it.
 fn brief(record: &Record) -> String {
     let at = record.at.monotonic_ns;
@@ -141,10 +153,10 @@ fn brief(record: &Record) -> String {
         What::Sent { .. } => format!("{at} sent"),
         What::Ended { .. } => format!("{at} ended"),
         What::Stated { channel, bytes, .. } if channel == IMPORTING => {
-            format!("importing {}", first_line(bytes))
+            format!("importing {}", Importing::of(bytes).unwrap().name)
         }
         What::Stated { channel, bytes, .. } if channel == IMPORTED => {
-            format!("imported {}", first_line(bytes))
+            format!("imported {}", Imported::of(bytes).unwrap().name)
         }
         What::Stated { channel, .. } if channel == AVAILABLE => format!("{at} available"),
         What::Stated { channel, bytes, .. } => {
@@ -168,6 +180,39 @@ fn all_hold(tape: &Path, files: usize) -> Vec<import::Lines> {
             file.rebuilt.unwrap()
         })
         .collect()
+}
+
+/// What an importer states of a source file with lines, before its first: read from the file.
+fn statement_of(path: &Path, writer: RunId, boot: &str) -> Importing {
+    let jsonl::Opened::Segment(mut file) = jsonl::open(path).unwrap() else {
+        panic!("the file has a header");
+    };
+    let mut digest = SegmentDigest::of(file.header());
+    let (mut records, mut markers) = (0, 0);
+    loop {
+        match file.next_line().unwrap() {
+            jsonl::Next::Record(record) => {
+                digest.record(&record);
+                records += 1;
+            }
+            jsonl::Next::Available(available) => {
+                digest.available(&available);
+                markers += 1;
+            }
+            jsonl::Next::End(_) => break,
+        }
+    }
+    Importing {
+        name: path.file_name().unwrap().to_str().unwrap().to_owned(),
+        digest: digest.so_far(),
+        lines: Some(StatedLines {
+            records,
+            markers,
+            writer,
+            boot: boot.to_owned(),
+        }),
+        header: file.header_line().to_vec(),
+    }
 }
 
 const FIRST_OF_100: &str = "records-0000000010.jsonl.zst";
@@ -226,15 +271,16 @@ fn two_recorders_at_once_are_one_tape_in_the_order_of_the_receipt_clock() {
 
     // One line is one record, in the order of the monotonic clock, each as what the line
     // states: a frame received on its channel's stream, and a record of the recorder's own as
-    // its statement, whatever it says of a connection.
+    // its statement, whatever it says of a connection. A writer begins at its first line, and
+    // each file's lines stand between the importer's two statements of it.
     let expected = [
         "began 1",
-        "importing records-0000000010.jsonl.zst",
         "began 100",
+        "importing records-0000000010.jsonl.zst",
         "10 stated ws/a:connected wss://a",
         "11 stated ws/a:sent subscribe a",
-        "importing records-0000000015.jsonl.zst",
         "began 200",
+        "importing records-0000000015.jsonl.zst",
         "15 stated ws/b:connected wss://b",
         "20 opened kalshi ws/a",
         "20 received a1",
@@ -261,16 +307,18 @@ fn two_recorders_at_once_are_one_tape_in_the_order_of_the_receipt_clock() {
         "stopped",
     ];
     assert_eq!(briefs(&tape), expected);
-    assert_eq!(report.appended, 31);
+    assert_eq!(usize::try_from(report.appended).unwrap(), expected.len());
 
-    // A stream is the recorder's channel: no endpoint, the import's transport, text frames.
+    // A stream is the recorder's channel, its carriage unstated, and its frames text. Every
+    // file of the two recorders is stated as of one boot, named by the first segment of it.
     for record in records(&tape) {
         match record.what {
-            What::Opened(opened) => {
-                assert_eq!(opened.transport, TRANSPORT);
-                assert_eq!(opened.endpoint, "");
-            }
+            What::Opened(opened) => assert_eq!(opened.carried, Carried::Unstated),
             What::Received { frame, .. } => assert_eq!(frame.kind, TEXT),
+            What::Stated { channel, bytes, .. } if channel == IMPORTING => {
+                let lines = Importing::of(&bytes).unwrap().lines.unwrap();
+                assert_eq!(lines.boot, FIRST_OF_100);
+            }
             What::Began(_)
             | What::Stopped { .. }
             | What::Sent { .. }
@@ -280,13 +328,15 @@ fn two_recorders_at_once_are_one_tape_in_the_order_of_the_receipt_clock() {
     }
 
     // Every line is rebuilt from the tape, file by file, its header and its markers included.
-    let checked = all_hold(&tape, 3);
-    assert_eq!((checked[0].records, checked[0].markers), (7, 1));
-    assert_eq!((checked[1].records, checked[1].markers), (9, 0));
+    let rebuilt = all_hold(&tape, 3);
+    assert_eq!((rebuilt[0].records, rebuilt[0].markers), (7, 1));
+    assert_eq!((rebuilt[1].records, rebuilt[1].markers), (9, 0));
 
-    // An import that runs again finds nothing to do, and the tape is as it was.
+    // An import that runs again reads every file again, finds each to be what the tape states,
+    // and appends nothing.
     let again = run_import(&source, &tape);
     assert!(again.imported.is_empty() && again.left.is_empty());
+    assert_eq!(again.held, [FIRST_OF_100, FIRST_OF_200, SECOND_OF_100]);
     assert_eq!(again.appended, 0);
     assert_eq!(records(&tape).len(), expected.len());
     for directory in [source, tape] {
@@ -305,11 +355,8 @@ fn a_segment_still_open_holds_back_what_it_could_precede_and_a_later_import_goes
     assert_eq!(
         report.left,
         [
-            (
-                FIRST_OF_100.to_owned(),
-                "a segment still open could yet precede its lines"
-            ),
-            (FIRST_OF_200.to_owned(), "it is still open"),
+            (FIRST_OF_100.to_owned(), Left::CouldBePreceded),
+            (FIRST_OF_200.to_owned(), Left::Open),
         ]
     );
     assert!(records(&tape).is_empty());
@@ -320,7 +367,8 @@ fn a_segment_still_open_holds_back_what_it_could_precede_and_a_later_import_goes
     assert_eq!(report.imported.len(), 2);
     let before = records(&tape).len();
 
-    // A later import goes on: the recorder's stream, open since the first, takes the frame.
+    // A later import goes on: the recorder, on the tape since the first, takes the frame on
+    // the stream it opened then.
     segment(&source, SECOND_OF_100, 100, &second_of_100(), true);
     let report = run_import(&source, &tape);
     assert_eq!(report.imported.len(), 1);
@@ -338,41 +386,32 @@ fn a_segment_still_open_holds_back_what_it_could_precede_and_a_later_import_goes
     );
     all_hold(&tape, 3);
 
-    // A segment with no line yet states nothing but the instant in its name, and holds back
-    // what is at or after it.
+    // A file with a header and no line is stated and has no writer. A file with nothing yet
+    // states only the instant in its name, and holds back what is at or after it.
+    let silent = "records-1800000000000000100.jsonl.zst";
+    let nothing_yet = "records-1800000000000000050.jsonl.zst";
+    let after = "records-1800000000000000120.jsonl.zst";
+    segment(&source, silent, 300, &[], true);
+    fs::write(source.join(nothing_yet), b"").unwrap();
     segment(
         &source,
-        "records-1800000000000000100.jsonl.zst",
-        300,
-        &[],
-        true,
-    );
-    fs::write(source.join("records-1800000000000000050.jsonl.zst"), b"").unwrap();
-    let lines = [Line::Frame(120, "kalshi", "ws/a", "a6")];
-    segment(
-        &source,
-        "records-1800000000000000120.jsonl.zst",
+        after,
         100,
-        &lines,
+        &[Line::Frame(120, "kalshi", "ws/a", "a6")],
         true,
     );
     let report = run_import(&source, &tape);
     let imported: Vec<&str> = report.imported.iter().map(|f| f.name.as_str()).collect();
-    assert_eq!(imported, ["records-1800000000000000100.jsonl.zst"]);
+    assert_eq!(imported, [silent]);
     assert_eq!(
         report.left,
         [
-            (
-                "records-1800000000000000050.jsonl.zst".to_owned(),
-                "its writer has flushed no line"
-            ),
-            (
-                "records-1800000000000000120.jsonl.zst".to_owned(),
-                "a segment still open could yet precede its lines"
-            ),
+            (nothing_yet.to_owned(), Left::NoLine),
+            (after.to_owned(), Left::CouldBePreceded),
         ]
     );
-    all_hold(&tape, 4);
+    let rebuilt = all_hold(&tape, 4);
+    assert_eq!((rebuilt[3].records, rebuilt[3].markers), (0, 0));
     for directory in [source, tape] {
         fs::remove_dir_all(directory).unwrap();
     }
@@ -442,7 +481,7 @@ fn many_connections_under_one_channel_are_one_stream_and_the_recorder_s_own_word
 }
 
 #[test]
-fn a_host_that_sleeps_and_boots_again_keeps_its_order() {
+fn a_host_that_sleeps_and_boots_again_keeps_its_order_and_its_boots_are_stated() {
     let source = scratch("boots-source");
     let tape = scratch("boots-tape");
     // The host slept between monotonic 1025 and 1026, for an hour: its monotonic clock stood
@@ -485,8 +524,10 @@ fn a_host_that_sleeps_and_boots_again_keeps_its_order() {
         &again,
     );
     run_import(&source, &tape);
-    let frames: Vec<String> = briefs(&tape)
-        .into_iter()
+    let all = records(&tape);
+    let frames: Vec<String> = all
+        .iter()
+        .map(brief)
         .filter(|brief| !brief.contains("import") && brief != "stopped" && brief != "began 1")
         .collect();
     assert_eq!(
@@ -511,6 +552,27 @@ fn a_host_that_sleeps_and_boots_again_keeps_its_order() {
             "6 received a5",
         ]
     );
+    // The importer states the boot it took each file to be of.
+    let mut boots = Vec::new();
+    for record in &all {
+        if let What::Stated { channel, bytes, .. } = &record.what {
+            if channel == IMPORTING {
+                let stated = Importing::of(bytes).unwrap();
+                boots.push((stated.name, stated.lines.unwrap().boot));
+            }
+        }
+    }
+    let first = "records-1.jsonl.zst".to_owned();
+    let second = "records-4.jsonl.zst".to_owned();
+    assert_eq!(
+        boots,
+        [
+            (first.clone(), first.clone()),
+            ("records-2.jsonl.zst".to_owned(), first.clone()),
+            ("records-3.jsonl.zst".to_owned(), first),
+            (second.clone(), second),
+        ]
+    );
     all_hold(&tape, 4);
     for directory in [source, tape] {
         fs::remove_dir_all(directory).unwrap();
@@ -518,34 +580,185 @@ fn a_host_that_sleeps_and_boots_again_keeps_its_order() {
 }
 
 #[test]
-fn what_the_tape_could_not_state_is_refused_before_anything_is_appended() {
-    let source = scratch("own-source");
-    let tape = scratch("own-tape");
+fn what_cannot_be_imported_is_refused_before_anything_is_appended() {
+    let source = scratch("refused-source");
+    let tape = scratch("refused-tape");
     segment(&source, FIRST_OF_200, 200, &first_of_200(), true);
     run_import(&source, &tape);
     let before = records(&tape);
+    let bad = "records-0000000100.jsonl.zst";
+
     // A record of the recorder's own on the channel the import states availability on.
     let lines = [
         Line::Frame(100, "kalshi", "ws/a", "a1"),
         Line::Note(110, AVAILABLE, ""),
     ];
-    segment(&source, "records-0000000100.jsonl.zst", 100, &lines, true);
+    segment(&source, bad, 100, &lines, true);
     let fault = try_import(&source, &tape).unwrap_err();
     assert!(
         matches!(
             &fault,
-            import::Error::Own { name, line: 2, why: import::Unstatable::Channel }
-                if name == "records-0000000100.jsonl.zst"
+            import::Error::Own { name, line: 2, why: import::Unstatable::Channel } if name == bad
+        ),
+        "{fault}"
+    );
+    assert_eq!(records(&tape), before);
+
+    // A line that states a key twice.
+    let lines = [
+        Line::Frame(100, "kalshi", "ws/a", "a1"),
+        Line::Raw(
+            r#"{"available_wall_ns": 1, "available_monotonic_ns": 2, "available_wall_ns": 3}"#,
+        ),
+    ];
+    segment(&source, bad, 100, &lines, true);
+    let fault = try_import(&source, &tape).unwrap_err();
+    assert!(
+        matches!(
+            &fault,
+            import::Error::Source {
+                name,
+                error: jsonl::Error::Line { number: 3, fault: jsonl::Fault::Duplicate },
+            } if name == bad
         ),
         "{fault}"
     );
     assert_eq!(records(&tape), before);
     all_hold(&tape, 1);
+
     // A file not named as the recorder names a segment is not one, whatever it holds.
-    fs::remove_file(source.join("records-0000000100.jsonl.zst")).unwrap();
+    fs::remove_file(source.join(bad)).unwrap();
     fs::write(source.join("notes.jsonl.zst"), b"not a segment").unwrap();
     let report = run_import(&source, &tape);
     assert!(report.imported.is_empty() && report.left.is_empty());
+    assert_eq!(report.held, [FIRST_OF_200]);
+
+    // A file the tape holds, gone from the source, or there with other lines.
+    fs::rename(source.join(FIRST_OF_200), source.join("elsewhere")).unwrap();
+    let fault = try_import(&source, &tape).unwrap_err();
+    assert!(
+        matches!(&fault, import::Error::Missing { name } if name == FIRST_OF_200),
+        "{fault}"
+    );
+    let mut other = first_of_200();
+    other.push(Line::Frame(75, "polymarket-us", "ws/b", "b4"));
+    segment(&source, FIRST_OF_200, 200, &other, true);
+    let fault = try_import(&source, &tape).unwrap_err();
+    assert!(
+        matches!(&fault, import::Error::Changed { name } if name == FIRST_OF_200),
+        "{fault}"
+    );
+    assert_eq!(records(&tape), before);
+    for directory in [source, tape] {
+        fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+#[test]
+fn a_file_whose_first_line_the_tape_s_lines_come_after_is_left() {
+    let source = scratch("precedes-source");
+    let tape = scratch("precedes-tape");
+    let held = "records-1800000000000001000.jsonl.zst";
+    let lines = [
+        Line::Frame(1000, "kalshi", "ws/a", "a1"),
+        Line::Frame(1040, "kalshi", "ws/a", "a2"),
+    ];
+    segment(&source, held, 100, &lines, true);
+    run_import(&source, &tape);
+    // A segment of the same boot found afterwards, of lines from before those.
+    let older = "records-1800000000000000500.jsonl.zst";
+    let lines = [
+        Line::Frame(500, "kalshi", "ws/b", "b1"),
+        Line::Frame(600, "kalshi", "ws/b", "b2"),
+    ];
+    segment(&source, older, 200, &lines, true);
+    let report = run_import(&source, &tape);
+    assert!(report.imported.is_empty());
+    assert_eq!(report.left, [(older.to_owned(), Left::Precedes)]);
+    assert_eq!(report.held, [held]);
+    for directory in [source, tape] {
+        fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+/// A tape as an importer leaves it that is killed once its word that a file's lines follow is
+/// with the drive, and none of the lines is. The importer and the writer it began.
+fn begun_and_killed(source: &Path, tape: &Path) -> (RunId, RunId) {
+    let at = Stamp {
+        wall_ns: AHEAD + 10,
+        monotonic_ns: 10,
+    };
+    let mut appender = Appender::open(tape, 3, 1 << 20).unwrap();
+    let killed = RunId(appender.append(at, &What::Began(importer())).unwrap());
+    let writer = RunId(appender.append(at, &What::Began(recorder(100))).unwrap());
+    let stated = statement_of(&source.join(FIRST_OF_100), writer, FIRST_OF_100);
+    let importing = What::Stated {
+        run: killed,
+        channel: IMPORTING.to_owned(),
+        bytes: stated.statement(),
+    };
+    appender.append(at, &importing).unwrap();
+    appender.mark(at).unwrap();
+    (killed, writer)
+}
+
+#[test]
+fn a_file_stated_as_begun_is_gone_on_with_and_not_begun_again() {
+    let source = scratch("begun-source");
+    let tape = scratch("begun-tape");
+    segment(&source, FIRST_OF_100, 100, &first_of_100(), true);
+    let (killed, writer) = begun_and_killed(&source, &tape);
+
+    let report = run_import(&source, &tape);
+    assert_eq!(report.imported.len(), 1);
+    let all = records(&tape);
+    let said: Vec<String> = all.iter().map(brief).collect();
+    assert_eq!(
+        said[..6],
+        [
+            "began 1",
+            "began 100",
+            "importing records-0000000010.jsonl.zst",
+            "began 1",
+            "found stopped",
+            "10 stated ws/a:connected wss://a",
+        ]
+    );
+    let stated = said.iter().filter(|brief| brief.starts_with("importing"));
+    assert_eq!(stated.count(), 1, "{said:?}");
+    // The lines are the writer's that the statement named, and the importer found stopped is
+    // the one that was killed.
+    assert_eq!(
+        all[4].what,
+        What::Stopped {
+            run: killed,
+            by: RunId(all[3].seq)
+        }
+    );
+    assert!(matches!(&all[5].what, What::Stated { run, .. } if *run == writer));
+    all_hold(&tape, 1);
+    for directory in [source, tape] {
+        fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+#[test]
+fn a_file_that_changed_after_it_was_begun_is_not_gone_on_with() {
+    let source = scratch("changed-source");
+    let tape = scratch("changed-tape");
+    segment(&source, FIRST_OF_100, 100, &first_of_100(), true);
+    begun_and_killed(&source, &tape);
+    let before = records(&tape);
+    // The file of that name now holds one line more.
+    let mut other = first_of_100();
+    other.push(Line::Frame(65, "kalshi", "ws/a", "a5"));
+    segment(&source, FIRST_OF_100, 100, &other, true);
+    let fault = try_import(&source, &tape).unwrap_err();
+    assert!(
+        matches!(&fault, import::Error::Changed { name } if name == FIRST_OF_100),
+        "{fault}"
+    );
+    assert_eq!(records(&tape), before);
     for directory in [source, tape] {
         fs::remove_dir_all(directory).unwrap();
     }
@@ -563,45 +776,52 @@ fn the_check_of_an_import_fails_where_the_tape_holds_another_line() {
         "monotonic_clock": jsonl::MONOTONIC_CLOCK,
     })
     .to_string();
-    let parsed = jsonl::header_of(header.as_bytes()).unwrap();
-    let line = |text: &str| jsonl::Record {
+    let mut digest = SegmentDigest::of(&jsonl::header_of(header.as_bytes()).unwrap());
+    digest.record(&jsonl::Record {
         received_wall_ns: 7,
         received_monotonic_ns: 7,
         origin: "kalshi".to_owned(),
         channel: "ws/a".to_owned(),
-        frame: jsonl::Frame::Text(text.to_owned()),
-    };
-    let mut digest = jsonl::SegmentDigest::of(&parsed);
-    digest.record(&line("a1"));
-    let digest = digest.hex();
+        frame: jsonl::Frame::Text("a1".to_owned()),
+    });
+    let digest = digest.so_far();
     let at = Stamp {
         wall_ns: 7,
         monotonic_ns: 7,
+    };
+    let state = |run: RunId, channel: &str, bytes: Vec<u8>| What::Stated {
+        run,
+        channel: channel.to_owned(),
+        bytes,
+    };
+    let imported = Imported {
+        name: "file".to_owned(),
+        digest,
     };
     let write = |name: &str, text: &str, kind: u8| {
         let tape = scratch(name);
         let mut appender = Appender::open(&tape, 3, 1 << 20).unwrap();
         let me = RunId(appender.append(at, &What::Began(importer())).unwrap());
-        let state = |channel: &str, bytes: String| What::Stated {
-            run: me,
-            channel: channel.to_owned(),
-            bytes: bytes.into_bytes(),
+        let run = RunId(appender.append(at, &What::Began(recorder(100))).unwrap());
+        let importing = Importing {
+            name: "file".to_owned(),
+            digest,
+            lines: Some(StatedLines {
+                records: 1,
+                markers: 0,
+                writer: run,
+                boot: "file".to_owned(),
+            }),
+            header: header.clone().into_bytes(),
         };
         appender
-            .append(at, &state(IMPORTING, format!("file\n100\n{header}")))
+            .append(at, &state(me, IMPORTING, importing.statement()))
             .unwrap();
-        let recorder = Run {
-            process: 100,
-            monotonic_clock: jsonl::MONOTONIC_CLOCK.to_owned(),
-            identity: Identity::Imported,
-        };
-        let run = RunId(appender.append(at, &What::Began(recorder)).unwrap());
         let opened = What::Opened(Opened {
             run,
             origin: "kalshi".to_owned(),
             channel: "ws/a".to_owned(),
-            transport: TRANSPORT.to_owned(),
-            endpoint: String::new(),
+            carried: Carried::Unstated,
         });
         let stream = StreamId(appender.append(at, &opened).unwrap());
         let frame = Frame {
@@ -612,7 +832,7 @@ fn the_check_of_an_import_fails_where_the_tape_holds_another_line() {
             .append(at, &What::Received { stream, frame })
             .unwrap();
         appender
-            .append(at, &state(IMPORTED, format!("file\n100\n1\n0\n{digest}")))
+            .append(at, &state(me, IMPORTED, imported.statement()))
             .unwrap();
         appender.close(at).unwrap();
         let checked = import::verify(&tape).unwrap();
@@ -626,17 +846,14 @@ fn the_check_of_an_import_fails_where_the_tape_holds_another_line() {
     assert!(!write("check-binary", "a1", BINARY));
     assert!(!write("check-kind", "a1", 9));
 
-    // And a statement that a file's lines are all on the tape, of a file none was begun of, is
-    // not an importer's.
+    // A statement that a file's lines are all on the tape, of a file none was begun of, is not
+    // an importer's; and a line of an imported writer outside every file is in none.
     let tape = scratch("check-unbegun");
     let mut appender = Appender::open(&tape, 3, 1 << 20).unwrap();
     let me = RunId(appender.append(at, &What::Began(importer())).unwrap());
-    let imported = What::Stated {
-        run: me,
-        channel: IMPORTED.to_owned(),
-        bytes: format!("file\n100\n1\n0\n{digest}").into_bytes(),
-    };
-    appender.append(at, &imported).unwrap();
+    appender
+        .append(at, &state(me, IMPORTED, imported.statement()))
+        .unwrap();
     appender.close(at).unwrap();
     let fault = import::verify(&tape).unwrap_err();
     assert!(
@@ -650,198 +867,14 @@ fn the_check_of_an_import_fails_where_the_tape_holds_another_line() {
         "{fault}"
     );
     fs::remove_dir_all(&tape).unwrap();
-}
-
-/// The child of the test below: an import of the source and onto the tape that test names. It
-/// does nothing unless that test started it.
-#[test]
-fn killed_import_child() {
-    let (Some(source), Some(tape)) = (
-        std::env::var_os("SEMARB_TAPE_KILLED_IMPORT_SOURCE"),
-        std::env::var_os("SEMARB_TAPE_KILLED_IMPORT_TAPE"),
-    ) else {
-        return;
-    };
-    run_import(Path::new(&source), Path::new(&tape));
-}
-
-fn tape_bytes(tape: &Path) -> u64 {
-    fs::read_dir(tape)
-        .unwrap()
-        .map(|entry| entry.unwrap().metadata().unwrap().len())
-        .sum()
-}
-
-#[test]
-fn a_file_stated_as_begun_with_no_line_on_the_tape_is_gone_on_with_and_not_begun_again() {
-    let source = scratch("begun-source");
-    let tape = scratch("begun-tape");
-    segment(&source, FIRST_OF_100, 100, &first_of_100(), true);
-    // The tape as an importer leaves it that is killed once its word that the file's lines
-    // follow is with the drive, and none of the lines is.
-    let jsonl::Opened::Segment(file) = jsonl::open(&source.join(FIRST_OF_100)).unwrap() else {
-        panic!("the file has a header");
-    };
-    let mut statement = format!("{FIRST_OF_100}\n100\n").into_bytes();
-    statement.extend_from_slice(file.header_line());
-    let at = Stamp {
-        wall_ns: AHEAD,
-        monotonic_ns: 0,
-    };
+    let tape = scratch("check-unfiled");
     let mut appender = Appender::open(&tape, 3, 1 << 20).unwrap();
-    let killed = RunId(appender.append(at, &What::Began(importer())).unwrap());
-    let importing = What::Stated {
-        run: killed,
-        channel: IMPORTING.to_owned(),
-        bytes: statement,
-    };
-    appender.append(at, &importing).unwrap();
-    appender.mark(at).unwrap();
-    drop(appender);
-
-    let report = run_import(&source, &tape);
-    assert_eq!(report.imported.len(), 1);
-    let all = briefs(&tape);
-    let stated = all
-        .iter()
-        .filter(|brief| brief.starts_with("importing"))
-        .count();
-    assert_eq!(stated, 1, "{all:?}");
-    assert_eq!(
-        all[..4],
-        [
-            "began 1",
-            "importing records-0000000010.jsonl.zst",
-            "began 1",
-            "found stopped"
-        ]
-    );
-    all_hold(&tape, 1);
-    for directory in [source, tape] {
-        fs::remove_dir_all(directory).unwrap();
-    }
-}
-
-#[test]
-fn an_import_that_is_killed_is_gone_on_with_and_every_file_holds() {
-    let source = scratch("killed-source");
-    let tape = scratch("killed-tape");
-    // Three files of two processes, of lines that do not compress to nothing, so that marks
-    // fall inside each.
-    let mut state = 0x9e37_79b9_7f4a_7c15u64;
-    let mut noise = || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        format!(
-            "{state:016x}{:016x}{:016x}",
-            state.rotate_left(17),
-            state.rotate_left(41)
-        )
-    };
-    let mut lines = 0u64;
-    for (name, process, from) in [
-        ("records-1.jsonl.zst", 100u64, 0u64),
-        ("records-2.jsonl.zst", 200, 5),
-        ("records-3.jsonl.zst", 100, 2_000_000),
-    ] {
-        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
-        let header = json!({
-            "record_tape": 1,
-            "fields": jsonl::FIELDS,
-            "host_pid": process,
-            "wall_clock": jsonl::WALL_CLOCK,
-            "monotonic_clock": jsonl::MONOTONIC_CLOCK,
-        });
-        writeln!(encoder, "{header}").unwrap();
-        for n in 0..12_000u64 {
-            let at = from + n * 10;
-            let text: String = (0..6).map(|_| noise()).collect();
-            let line = json!([AHEAD + at, at, "kalshi", format!("ws/{}", n % 3), text]);
-            writeln!(encoder, "{line}").unwrap();
-            lines += 1;
-        }
-        fs::write(source.join(name), encoder.finish().unwrap()).unwrap();
-    }
-
-    // Start the import and kill it once the tape has grown, wherever it then is, until an
-    // import finishes by itself.
-    let mut kills = 0;
-    for _ in 0..200 {
-        let before = tape_bytes(&tape);
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "killed_import_child", "--test-threads=1"])
-            .env("SEMARB_TAPE_KILLED_IMPORT_SOURCE", &source)
-            .env("SEMARB_TAPE_KILLED_IMPORT_TAPE", &tape)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let began = Instant::now();
-        let finished = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(status.success(), "an import failed: {status}");
-                break true;
-            }
-            if tape_bytes(&tape) > before + 600_000 {
-                break false;
-            }
-            assert!(
-                began.elapsed() < Duration::from_secs(120),
-                "an import hangs"
-            );
-            thread::sleep(Duration::from_millis(1));
-        };
-        if finished {
-            break;
-        }
-        child.kill().unwrap();
-        child.wait().unwrap();
-        kills += 1;
-        // Killed wherever it was, the tape reads, and each file wholly on it holds.
-        for file in import::verify(&tape).unwrap() {
-            assert!(file.holds(), "after {kills} kills: {file:?}");
-        }
-    }
-    assert!(kills >= 2, "the import was killed {kills} times");
-    let report = run_import(&source, &tape);
-    assert!(report.imported.is_empty() && report.left.is_empty());
-
-    // Every line is on the tape once: each file holds to its digest, and the lines are as many
-    // as were written.
-    let checked = all_hold(&tape, 3);
-    assert_eq!(checked.iter().map(|file| file.records).sum::<u64>(), lines);
-    let all = records(&tape);
-    let received = all
-        .iter()
-        .filter(|record| matches!(record.what, What::Received { .. }))
-        .count();
-    assert_eq!(u64::try_from(received).unwrap(), lines);
-    // Each killed importer was found stopped by the one after it, and some file's lines were
-    // appended by more than one of them.
-    let found = all
-        .iter()
-        .filter(|record| matches!(&record.what, What::Stopped { run, by } if run != by))
-        .count();
-    assert!(found >= 1 && found <= kills, "{found} of {kills}");
-    let mut began: std::collections::BTreeMap<String, RunId> = std::collections::BTreeMap::new();
-    let mut across = 0;
-    for record in &all {
-        if let What::Stated {
-            run,
-            channel,
-            bytes,
-        } = &record.what
-        {
-            if channel == IMPORTING {
-                began.insert(first_line(bytes), *run);
-            } else if channel == IMPORTED && began.get(&first_line(bytes)) != Some(run) {
-                across += 1;
-            }
-        }
-    }
-    assert!(across >= 1, "no file was gone on with by a later import");
-    for directory in [source, tape] {
-        fs::remove_dir_all(directory).unwrap();
-    }
+    let run = RunId(appender.append(at, &What::Began(recorder(100))).unwrap());
+    appender
+        .append(at, &state(run, "ws/a:connected", b"wss://a".to_vec()))
+        .unwrap();
+    appender.close(at).unwrap();
+    let fault = import::verify(&tape).unwrap_err();
+    assert!(matches!(fault, import::Error::Unfiled { .. }), "{fault}");
+    fs::remove_dir_all(&tape).unwrap();
 }

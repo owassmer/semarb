@@ -1,5 +1,6 @@
 //! How the tape writes numbers, strings and digests as bytes, and reads them back. The forms
-//! are stated at the head of `segment`.
+//! are stated at the head of `segment`. A statement on one of the desk's own channels is
+//! written in the same forms.
 
 use crate::record::Digest;
 
@@ -27,7 +28,8 @@ pub enum Fault {
     Number,
 }
 
-pub(crate) fn put_varint(out: &mut Vec<u8>, mut value: u64) {
+/// Write a varint.
+pub fn put_varint(out: &mut Vec<u8>, mut value: u64) {
     loop {
         let low = value.to_le_bytes()[0] & 0x7f;
         value >>= 7;
@@ -39,7 +41,8 @@ pub(crate) fn put_varint(out: &mut Vec<u8>, mut value: u64) {
     }
 }
 
-pub(crate) fn put_string(out: &mut Vec<u8>, text: &str) {
+/// Write a string: its length in bytes as a varint, then its UTF-8.
+pub fn put_string(out: &mut Vec<u8>, text: &str) {
     let length = u64::try_from(text.len()).expect("a length in memory fits 64 bits");
     put_varint(out, length);
     out.extend_from_slice(text.as_bytes());
@@ -78,19 +81,20 @@ impl Varint {
     }
 }
 
-/// The bytes of a header or of an item, read from the front.
-pub(crate) struct In<'a> {
-    pub(crate) bytes: &'a [u8],
+/// The bytes of a header, of an item or of a statement, read from the front.
+pub struct In<'a> {
+    /// What has not been read yet.
+    pub bytes: &'a [u8],
 }
 
 impl<'a> In<'a> {
-    pub(crate) fn byte(&mut self) -> Result<u8, Fault> {
+    pub fn byte(&mut self) -> Result<u8, Fault> {
         let (first, rest) = self.bytes.split_first().ok_or(Fault::Short)?;
         self.bytes = rest;
         Ok(*first)
     }
 
-    pub(crate) fn varint(&mut self) -> Result<u64, Fault> {
+    pub fn varint(&mut self) -> Result<u64, Fault> {
         let mut varint = Varint::new();
         loop {
             if let Some(value) = varint.push(self.byte()?)? {
@@ -99,7 +103,8 @@ impl<'a> In<'a> {
         }
     }
 
-    pub(crate) fn take(&mut self, length: usize) -> Result<&'a [u8], Fault> {
+    /// The next bytes, as many as asked for.
+    pub fn take(&mut self, length: usize) -> Result<&'a [u8], Fault> {
         if length > self.bytes.len() {
             return Err(Fault::Short);
         }
@@ -108,20 +113,21 @@ impl<'a> In<'a> {
         Ok(taken)
     }
 
-    pub(crate) fn string(&mut self) -> Result<String, Fault> {
+    pub fn string(&mut self) -> Result<String, Fault> {
         let length = self.varint()?;
         // A length that does not fit this machine's memory is longer than what is left.
         let length = usize::try_from(length).map_err(|_| Fault::Short)?;
         String::from_utf8(self.take(length)?.to_vec()).map_err(|_| Fault::Utf8)
     }
 
-    pub(crate) fn digest(&mut self) -> Result<Digest, Fault> {
+    pub fn digest(&mut self) -> Result<Digest, Fault> {
         let mut bytes = [0u8; 32];
         bytes.copy_from_slice(self.take(32)?);
         Ok(Digest(bytes))
     }
 
-    pub(crate) fn end(&self) -> Result<(), Fault> {
+    /// That nothing is left.
+    pub fn end(&self) -> Result<(), Fault> {
         if self.bytes.is_empty() {
             Ok(())
         } else {
@@ -130,7 +136,7 @@ impl<'a> In<'a> {
     }
 
     /// Everything that is left.
-    pub(crate) fn rest(&mut self) -> &'a [u8] {
+    pub fn rest(&mut self) -> &'a [u8] {
         std::mem::take(&mut self.bytes)
     }
 }

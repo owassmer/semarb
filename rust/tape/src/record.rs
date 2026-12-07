@@ -24,8 +24,13 @@
 //! gives it. On such a stream bytes arrive in the order the origin sent them, and what was
 //! asked for on it is the bytes the writer sent on it. A writer imported from files that state
 //! an origin and a channel for each frame, and no connection, has one stream to a channel:
-//! everything it received there, over however many connections. The tape asserts of a writer
-//! what the writer established, and nothing it did not.
+//! everything it received there, over however many connections, and how it was carried is
+//! not stated. The tape asserts of a writer what the writer established, and nothing it did
+//! not.
+//!
+//! A transport, a file format and a clock are each named by the name the code or the document
+//! that defines it gives it, and the name is what is compared. What a frame's kind means is
+//! the transport's to say, or, of a stream whose carriage is not stated, the file format's.
 //!
 //! # What is live
 //!
@@ -163,10 +168,11 @@ pub enum Identity {
         boot: String,
         binary: Digest,
     },
-    /// Another writer brought them from files this writer wrote. They state its process and
-    /// its clocks, and nothing of its host, its boot or its program. It begins, on this tape,
-    /// at the first instant those files show it, and so does each of its streams.
-    Imported,
+    /// Another writer brought them from files this writer wrote, in a format of this name.
+    /// What such files state of their writer is the format's to say; none states its host, its
+    /// boot or its program. It begins, on this tape, at the first instant those files show it,
+    /// and so does each of its streams.
+    Imported { format: String },
 }
 
 /// A stream: what one writer reads from one origin in one grammar.
@@ -178,11 +184,18 @@ pub struct Opened {
     pub origin: String,
     /// The grammar its bytes are in.
     pub channel: String,
-    /// What carries the bytes and makes frames of them, in the writer's words. It says what
-    /// the kinds of the stream's frames mean.
-    pub transport: String,
-    /// Where it was opened to, as the transport names it. Empty where the writer states none.
-    pub endpoint: String,
+    pub carried: Carried,
+}
+
+/// How a stream's bytes are carried, as its writer states it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Carried {
+    /// By one connection of a transport, opened to an endpoint as the transport names it. A
+    /// frame's kind is the transport's own.
+    Connection { transport: String, endpoint: String },
+    /// Not stated: the writer's files give each frame an origin and a channel, and no
+    /// connection. A frame's kind is the file format's own.
+    Unstated,
 }
 
 /// One unit of a stream, as its transport delivered it or took it.
@@ -302,7 +315,10 @@ impl Live {
     pub fn at_receipt(&self) -> Vec<RunId> {
         self.runs
             .iter()
-            .filter(|(_, run)| matches!(run.identity, Identity::AtReceipt { .. }))
+            .filter(|(_, run)| match run.identity {
+                Identity::AtReceipt { .. } => true,
+                Identity::Imported { .. } => false,
+            })
             .map(|(name, _)| *name)
             .collect()
     }
@@ -331,7 +347,10 @@ pub(crate) fn put_run(out: &mut Vec<u8>, run: &Run) {
             put_string(out, boot);
             out.extend_from_slice(&binary.0);
         }
-        Identity::Imported => out.push(1),
+        Identity::Imported { format } => {
+            out.push(1);
+            put_string(out, format);
+        }
     }
 }
 
@@ -339,8 +358,17 @@ pub(crate) fn put_opened(out: &mut Vec<u8>, opened: &Opened) {
     put_varint(out, opened.run.0 .0);
     put_string(out, &opened.origin);
     put_string(out, &opened.channel);
-    put_string(out, &opened.transport);
-    put_string(out, &opened.endpoint);
+    match &opened.carried {
+        Carried::Connection {
+            transport,
+            endpoint,
+        } => {
+            out.push(0);
+            put_string(out, transport);
+            put_string(out, endpoint);
+        }
+        Carried::Unstated => out.push(1),
+    }
 }
 
 pub(crate) fn run_of(input: &mut In<'_>) -> Result<Run, Fault> {
@@ -352,7 +380,9 @@ pub(crate) fn run_of(input: &mut In<'_>) -> Result<Run, Fault> {
             boot: input.string()?,
             binary: input.digest()?,
         },
-        1 => Identity::Imported,
+        1 => Identity::Imported {
+            format: input.string()?,
+        },
         other => return Err(Fault::Tag(other)),
     };
     Ok(Run {
@@ -367,8 +397,14 @@ pub(crate) fn opened_of(input: &mut In<'_>) -> Result<Opened, Fault> {
         run: RunId(Seq(input.varint()?)),
         origin: input.string()?,
         channel: input.string()?,
-        transport: input.string()?,
-        endpoint: input.string()?,
+        carried: match input.byte()? {
+            0 => Carried::Connection {
+                transport: input.string()?,
+                endpoint: input.string()?,
+            },
+            1 => Carried::Unstated,
+            other => return Err(Fault::Tag(other)),
+        },
     })
 }
 
@@ -498,9 +534,17 @@ mod tests {
             run,
             origin: "origin".to_owned(),
             channel: "channel".to_owned(),
-            transport: "transport".to_owned(),
-            endpoint: String::new(),
+            carried: Carried::Connection {
+                transport: "transport".to_owned(),
+                endpoint: "endpoint".to_owned(),
+            },
         })
+    }
+
+    fn imported() -> Identity {
+        Identity::Imported {
+            format: "a format".to_owned(),
+        }
     }
 
     fn received(stream: StreamId) -> What {
@@ -527,7 +571,7 @@ mod tests {
         assert_eq!(live.at_receipt(), [first]);
         // A second writer takes the tape and says the first stopped: its stream goes with it.
         let second = RunId(Seq(3));
-        assert!(live.take(Seq(3), &What::Began(run(Identity::Imported))));
+        assert!(live.take(Seq(3), &What::Began(run(imported()))));
         assert!(!live.take(
             Seq(4),
             &What::Stopped {
@@ -596,12 +640,18 @@ mod tests {
     fn a_record_s_fields_are_read_back_and_end_where_they_end() {
         let all = [
             What::Began(run(at_receipt())),
-            What::Began(run(Identity::Imported)),
+            What::Began(run(imported())),
             What::Stopped {
                 run: RunId(Seq(3)),
                 by: RunId(Seq(300)),
             },
             opened(RunId(Seq(5))),
+            What::Opened(Opened {
+                run: RunId(Seq(5)),
+                origin: "origin".to_owned(),
+                channel: "channel".to_owned(),
+                carried: Carried::Unstated,
+            }),
             received(StreamId(Seq(6))),
             What::Sent {
                 stream: StreamId(Seq(6)),
