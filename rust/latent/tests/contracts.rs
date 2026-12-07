@@ -1163,7 +1163,8 @@ fn gate_step_10_two_sided_bisimulation_and_wrong_system_controls() {
     assert!(!vacuous_fail.eq3_consequential_separation_passed);
     assert!(!vacuous_fail.eq3_gauge_collapse_passed);
 
-    // Control 4 (`sierra-4170bd1` §5): `state_distance` MUST be > 0 when only `uncertainty_var` differs!
+    // Control 4 (`sierra-4170bd1` §5): `state_distance` MUST be > 0 when only `uncertainty_var` OR
+    // `last_price_hint` differs (both directly influence `read`!), AND cross-scope KL cert is refused!
     let mut s_var_shift = s_high.clone();
     if let Some(st) = s_var_shift.streams.subjects.values_mut().next() {
         st.uncertainty_var[0] += 0.5;
@@ -1173,6 +1174,33 @@ fn gate_step_10_two_sided_bisimulation_and_wrong_system_controls() {
         dist_var > ExactRat::ZERO,
         "uncertainty_var shift must produce positive state_distance"
     );
+
+    let mut s_px_shift = s_high.clone();
+    if let Some(st) = s_px_shift.streams.subjects.values_mut().next() {
+        st.last_price_hint = Some(0.75);
+    }
+    let dist_px = s_high.state_distance(&s_px_shift).expect("price distance");
+    assert!(
+        dist_px > ExactRat::ZERO,
+        "last_price_hint shift must produce positive state_distance"
+    );
+
+    // Control 4b: PrimarySourceContext::from_benchmark_and_flow exact Asian-window formula check!
+    let live_ctx = latent::engine::PrimarySourceContext::from_benchmark_and_flow(
+        Some(latent::engine::StrikeGeometry::GreaterOrEqual { strike: 50_000.0 }),
+        Some(50_100.0),
+        Some(50_050.0),
+        Some(8.0),
+        Some(30.0),
+        0.25,
+        0.10,
+        0.05,
+        true,
+    );
+    assert!(live_ctx.asian_60s_window_active);
+    assert!(live_ctx.z_moneyness.expect("z_moneyness") > 0.0);
+    assert!((live_ctx.spot_moneyness_pct.expect("spot_m") - 0.2).abs() < 1e-4);
+    assert!((live_ctx.avg60s_moneyness_pct.expect("avg_m") - 0.1).abs() < 1e-4);
 
     // Control 5 (`sierra-4170bd1` §3): mismatched exact_override family & point-only credal enclosure refused!
     let credal_q = LatentQuery::CredalDistribution {
