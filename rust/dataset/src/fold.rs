@@ -1,35 +1,38 @@
 //! Incremental & from-scratch fold engine over `tape::directory::Reader` and record slices
-//! (`2026-12-07-dataset-fold.md` §§0, 2, 3, 6, 8).
+//! (`2026-12-07-dataset-fold.md` §§0, 2, 3, 6, 8; hardened for `reviews/sierra-centre-3a26ad9c.md`).
 //!
 //! Enforces structurally inside the fold boundary:
-//! - **Atomic transitions:** `step_record` validates `Live::admits`, evaluates the record through
-//!   `EvidenceEvaluator`, and proposes posings BEFORE committing mutations to `live`, `cut`,
-//!   `dataset`, `coverage`, `availability`, or `tracked_assertions` — a refused evaluation never
-//!   consumes its tape ordinal!
-//! - **Authenticated single-chain cuts:** `Dataset::step_authenticated_cut` guarantees one
-//!   cryptographic digest chain; two distinct digests at the same ordinal are impossible.
-//! - **Usability + permitted-information factoring INSIDE `Fold`:**
-//!   - Imported writers' records remain unusable until covered by `jsonl/available` (never handed
-//!     to `PosingRule` or `assess_posing` while unmarked!).
-//!   - Barred records stay hidden until a permitted usable record establishes their `release_key`.
-//!   - `PosingRule::propose_posings` receives ONLY a dense [`PermittedAssertionView`].
-//! - **Full semantic re-encoding verification:** compares `support`, `censoring` kind,
-//!   `authority_lineage`, and `temporal_order` across distinct physical custody digests.
+//! - **Strict custody / restricted-consumer separation:** `PosingRule::propose_posings` is invoked
+//!   ONLY on permitted transitions and receives ZERO raw `Cut`/`Seq` (returning cut-free
+//!   [`PosingProposal`]s); `EvidenceEvaluator::assess_posing` receives ONLY [`PermittedAssertionView`]
+//!   and [`PermittedCoverageSummary`] (ZERO raw `Cut`/`Seq`/barred metadata). `Fold` attaches
+//!   custody `Cut`/`Seq` strictly at the verification boundary outside both restricted consumers!
+//! - **Full semantic identity digest:** `projection_digest` commits to EVERY visible field of
+//!   [`PermittedAssertion`] (`projected_index`, `exposed_at_permitted_step`, `row_id`, `authority`,
+//!   `target_mechanism_writer`, `force`, `stratum`, `lineage`, `subject`, `releases_condition`).
+//! - **Exposure-order agreement with cold projection:** Newly usable permitted assertions emit
+//!   first; barred assertions awakened by a release at step `k` append AFTER them — identical to
+//!   [`crate::permission::project_permitted_prefix`].
+//! - **O(1)-amortized atomic transitions:** pure Phase-1 pre-validation + orthogonally indexed
+//!   pending queues + O(Δ) rollback so evaluator/posing errors mutate zero fold state.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use sha2::{Digest as _, Sha256};
 use tape::directory::{self, Reader};
-use tape::record::{Cut, Digest, Identity, Live, Record, RunId, Seq, What};
+use tape::record::{Cut, Digest, Identity, Live, Record, RunId, Seq, StreamId, What};
 
 use crate::clock::{compare_instants, ClockBridge, Instant, TemporalOrder};
-use crate::coverage::CoverageState;
+use crate::coverage::{ContinuityProof, CoverageState, WriterCoverageBasis};
 use crate::evaluator::{
-    EstablishedAssertion, EvidenceEvaluator, PermittedAssertion, PermittedAssertionView, PosingRule,
+    EstablishedAssertion, EvidenceEvaluator, PermittedAssertion, PermittedAssertionView,
+    PermittedCensoring, PermittedCoverageSummary, PermittedFinality, PermittedStreamCoverage,
+    PermittedSupport, PosingProposal, PosingRule, ProvenanceStratum,
 };
 use crate::objects::{
-    AnswerSupport, AnswerValue, Assessment, Censoring, Dataset, Finality, OpenPremise, PosingId,
+    AnswerSupport, AnswerValue, Assessment, Censoring, Dataset, Finality, OccurrenceArrival,
+    OpenPremise, Posing, PosingId,
 };
 use crate::permission::{AvailabilityTracker, InformationTerm, RecordClearance};
 use crate::rat::ExactRat;
@@ -58,23 +61,29 @@ pub struct Fold<'a, E: EvidenceEvaluator, P: PosingRule, C: Fn(&Record) -> Recor
     coverage: CoverageState,
     availability: AvailabilityTracker,
     tracked_assertions: Vec<TrackedAssertion>,
-    /// Orthogonally indexed pending queues so `step_record` is O(1) amortized (zero full-history scan):
-    /// - Imported assertions waiting on `jsonl/available` for their writer `RunId`.
+    /// Orthogonally indexed pending queues so `step_record` is O(1) amortized:
     pending_imported_by_writer: BTreeMap<RunId, Vec<usize>>,
-    /// - Assertions waiting on `available_at > current_cut.next`.
     pending_by_available_at: BTreeMap<Seq, Vec<usize>>,
-    /// - Barred assertions waiting on `release_key`.
     pending_by_release_key: BTreeMap<String, Vec<usize>>,
-    /// Incrementally maintained exposure-order permitted assertion cache (monotonic prefix-extending
-    /// so later releases never retroactively shift earlier `projected_index` values!).
+    /// Dense monotonic counter incremented ONLY when a permitted transition occurs!
+    permitted_step: u64,
+    /// Incrementally maintained exposure-order permitted assertion cache.
     permitted_cache: Vec<PermittedAssertion>,
-    /// Running SHA-256 over `(term, permitted_cache)` for O(1) incremental digest computation.
+    /// Verifier-boundary custody map: `projected_index -> (raw_seq, raw_cut_after_exposure, arrival)`.
+    /// NEVER exposed to restricted consumers!
+    permitted_custody: Vec<(Seq, Cut, Option<OccurrenceArrival>)>,
+    /// Dense permitted stream mapping (`raw StreamId -> projected_stream_id`) for custody-free coverage.
+    permitted_streams: BTreeMap<StreamId, u64>,
+    next_permitted_stream_id: u64,
+    /// Running SHA-256 over `(term, permitted_cache)` covering EVERY visible semantic field.
     permitted_hasher: Sha256,
     permitted_digest: Digest,
     /// Start index in `permitted_cache` of entries that currently have `newly_visible_at_cut == true`.
     last_newly_visible_start: usize,
     /// Map `release_key -> releasing_cut_seq` established by permitted usable records.
     released_conditions: BTreeMap<String, Seq>,
+    /// Custody-free posing proposals + the dense `permitted_step` at which each was proposed.
+    posing_proposals: BTreeMap<PosingId, (PosingProposal, u64)>,
     clock_bridges: Vec<ClockBridge>,
     next_posing_id: u64,
     dataset: Dataset,
@@ -103,16 +112,34 @@ fn finalize_hasher_clone(hasher: &Sha256) -> Digest {
     Digest(bytes)
 }
 
+fn hash_str_field(hasher: &mut Sha256, s: &str) {
+    let len = u64::try_from(s.len()).expect("string len fits u64");
+    hasher.update(len.to_le_bytes());
+    hasher.update(s.as_bytes());
+}
+
+/// Commit to EVERY visible semantic field of [`PermittedAssertion`] (`reviews/sierra-centre-3a26ad9c.md`).
 fn hash_permitted_entry(hasher: &mut Sha256, entry: &PermittedAssertion) {
     hasher.update(entry.projected_index.to_le_bytes());
-    hasher.update(entry.row_id.as_bytes());
-    hasher.update([0u8]);
-    hasher.update(entry.authority.as_bytes());
-    hasher.update([0u8]);
-    hasher.update(entry.subject.namespace.as_bytes());
-    hasher.update([0u8]);
-    hasher.update(entry.subject.key.as_bytes());
-    hasher.update([0u8]);
+    hasher.update(entry.exposed_at_permitted_step.to_le_bytes());
+    hash_str_field(hasher, &entry.row_id);
+    hash_str_field(hasher, &entry.authority);
+    hash_str_field(hasher, &entry.target_mechanism_writer);
+    hasher.update([entry.force().as_tag(), entry.stratum.as_tag()]);
+    let lineage_len = u64::try_from(entry.lineage.len()).expect("lineage len fits u64");
+    hasher.update(lineage_len.to_le_bytes());
+    for item in &entry.lineage {
+        hash_str_field(hasher, item);
+    }
+    hash_str_field(hasher, &entry.subject.namespace);
+    hash_str_field(hasher, &entry.subject.key);
+    match &entry.releases_condition {
+        Some(rel) => {
+            hasher.update([1u8]);
+            hash_str_field(hasher, rel);
+        }
+        None => hasher.update([0u8]),
+    }
 }
 
 impl<'a, E: EvidenceEvaluator, P: PosingRule> Fold<'a, E, P, fn(&Record) -> RecordClearance> {
@@ -152,11 +179,16 @@ impl<'a, E: EvidenceEvaluator, P: PosingRule, C: Fn(&Record) -> RecordClearance>
             pending_imported_by_writer: BTreeMap::new(),
             pending_by_available_at: BTreeMap::new(),
             pending_by_release_key: BTreeMap::new(),
+            permitted_step: 0,
             permitted_cache: Vec::new(),
+            permitted_custody: Vec::new(),
+            permitted_streams: BTreeMap::new(),
+            next_permitted_stream_id: 0,
             permitted_hasher,
             permitted_digest,
             last_newly_visible_start: 0,
             released_conditions: BTreeMap::new(),
+            posing_proposals: BTreeMap::new(),
             clock_bridges: Vec::new(),
             next_posing_id: 1,
             dataset,
@@ -191,15 +223,44 @@ impl<'a, E: EvidenceEvaluator, P: PosingRule, C: Fn(&Record) -> RecordClearance>
         &self.released_conditions
     }
 
-    /// Borrow the current authenticated usable & permitted assertion view directly (for consumers
-    /// such as `rust/latent`, `rust/reading`, and `model/`).
+    /// Borrow the current authenticated usable & permitted assertion view directly (for restricted
+    /// consumers: `rust/latent`, `rust/reading`, `model/`). Contains ZERO raw cuts or barred counts.
     pub fn permitted_view(&self) -> PermittedAssertionView<'_> {
         PermittedAssertionView::new(
             &self.term,
+            self.permitted_step,
             self.permitted_digest,
             &self.permitted_cache,
             self.last_newly_visible_start,
         )
+    }
+
+    /// Build a custody-free coverage summary containing strictly permitted streams (ZERO raw
+    /// `StreamId`, `RunId`, `Seq`, or barred streams).
+    pub fn permitted_coverage_summary(&self) -> PermittedCoverageSummary {
+        let mut streams = Vec::with_capacity(self.permitted_streams.len());
+        for (&raw_sid, &psid) in &self.permitted_streams {
+            if let Some(cov) = self.coverage.streams.get(&raw_sid) {
+                let has_attested_basis = match &cov.basis {
+                    WriterCoverageBasis::NativeAtReceipt { .. } => true,
+                    WriterCoverageBasis::ImportedRequiresAttestation {
+                        attestation_ref, ..
+                    } => attestation_ref.is_some(),
+                };
+                let has_contiguous_sequence =
+                    matches!(cov.continuity, ContinuityProof::ContiguousSequence { .. });
+                streams.push(PermittedStreamCoverage {
+                    projected_stream_id: psid,
+                    origin: cov.origin.clone(),
+                    channel: cov.channel.clone(),
+                    keep_class: cov.keep_class.clone(),
+                    has_attested_basis,
+                    has_contiguous_sequence,
+                });
+            }
+        }
+        streams.sort_by_key(|s| s.projected_stream_id);
+        PermittedCoverageSummary { streams }
     }
 
     pub fn dataset(&self) -> &Dataset {
@@ -249,26 +310,6 @@ impl<'a, E: EvidenceEvaluator, P: PosingRule, C: Fn(&Record) -> RecordClearance>
         }
     }
 
-    fn usable_permitted_assertions(&self) -> Vec<EstablishedAssertion> {
-        let mut out = Vec::new();
-        for tracked in &self.tracked_assertions {
-            if !Self::is_tracked_usable_with_delta(tracked, self.cut, &self.availability, None) {
-                continue;
-            }
-            let permitted = match &tracked.clearance {
-                RecordClearance::Permitted => true,
-                RecordClearance::BarredUntilReleased { release_key } => self
-                    .released_conditions
-                    .get(release_key)
-                    .is_some_and(|&s| s <= self.cut.next),
-            };
-            if permitted {
-                out.push(tracked.assertion.clone());
-            }
-        }
-        out
-    }
-
     fn register_pending(&mut self, idx: usize) {
         let tracked = &self.tracked_assertions[idx];
         let writer_ready = !tracked.writer_is_imported
@@ -297,12 +338,42 @@ impl<'a, E: EvidenceEvaluator, P: PosingRule, C: Fn(&Record) -> RecordClearance>
         }
     }
 
+    fn resolve_projected_seq(&self, projected_idx: u64) -> Result<Seq, DatasetError> {
+        let idx = usize::try_from(projected_idx).map_err(|_| DatasetError::ContractViolation {
+            detail: format!("projected_index {projected_idx} exceeds addressable range"),
+        })?;
+        self.permitted_custody
+            .get(idx)
+            .map(|(seq, _, _)| *seq)
+            .ok_or_else(|| DatasetError::ContractViolation {
+                detail: format!(
+                    "evaluator cited out-of-range projected_index {projected_idx} (len={})",
+                    self.permitted_custody.len()
+                ),
+            })
+    }
+
+    fn resolve_projected_cut(&self, projected_idx: u64) -> Result<Cut, DatasetError> {
+        let idx = usize::try_from(projected_idx).map_err(|_| DatasetError::ContractViolation {
+            detail: format!("projected_index {projected_idx} exceeds addressable range"),
+        })?;
+        self.permitted_custody
+            .get(idx)
+            .map(|(_, cut, _)| *cut)
+            .ok_or_else(|| DatasetError::ContractViolation {
+                detail: format!(
+                    "evaluator cited out-of-range projected_index {projected_idx} (len={})",
+                    self.permitted_custody.len()
+                ),
+            })
+    }
+
     /// Advance the fold atomically in O(1) amortized by one lawful tape record.
     ///
-    /// If `EvidenceEvaluator::evaluate_record`, `PosingRule::propose_posings`, or `Dataset`
-    /// validation returns `Err`, **zero** fold state (`live`, `cut`, `dataset`, `coverage`,
-    /// `availability`, `tracked_assertions`, `permitted_cache`) is mutated and the exact same
-    /// ordinal can be retried cleanly.
+    /// - `PosingRule::propose_posings` is called ONLY when a permitted transition actually exposes
+    ///   new usable permitted assertions, receiving ZERO raw `Cut`/`Seq`.
+    /// - `Fold` attaches the custody `input_cut = next_cut` strictly at the verification boundary.
+    /// - Any error in evaluation, posing, or dataset validation leaves ZERO state mutated.
     pub fn step_record(&mut self, record: &Record) -> Result<(), DatasetError> {
         if record.seq != self.cut.next {
             return Err(DatasetError::CutViolation {
@@ -347,8 +418,7 @@ impl<'a, E: EvidenceEvaluator, P: PosingRule, C: Fn(&Record) -> RecordClearance>
             Some(Identity::Imported { .. })
         );
 
-        // Phase 1 (pure / fallible): evaluate record & compute tentative deltas WITHOUT mutating
-        // `Dataset`, `CoverageState`, `AvailabilityTracker`, or `tracked_assertions`.
+        // Phase 1 (pure / fallible): evaluate record & compute tentative deltas WITHOUT mutating `self`.
         let new_assertions = self.evaluator.evaluate_record(
             record,
             run_meta.as_ref(),
@@ -372,7 +442,7 @@ impl<'a, E: EvidenceEvaluator, P: PosingRule, C: Fn(&Record) -> RecordClearance>
 
         let mut tentative_new_tracked = Vec::with_capacity(new_assertions.len());
         for a in new_assertions {
-            if a.stratum == crate::evaluator::ProvenanceStratum::QueryHyp {
+            if a.stratum == ProvenanceStratum::QueryHyp {
                 return Err(DatasetError::ContractViolation {
                     detail: format!(
                         "evaluator emitted question-local QueryHyp assertion at record {} into public fold",
@@ -405,20 +475,21 @@ impl<'a, E: EvidenceEvaluator, P: PosingRule, C: Fn(&Record) -> RecordClearance>
             });
         }
 
-        // Gather ONLY the pending indices whose blocking trigger fired at this exact record (O(Δ)!).
-        let mut awakened_candidates: BTreeSet<usize> = BTreeSet::new();
+        // Gather ONLY the pending indices awakened by usability at this step (O(Δ)).
+        let mut awakened_usable: BTreeSet<usize> = BTreeSet::new();
         if let Some((marked_run, _)) = newly_marked {
             if let Some(indices) = self.pending_imported_by_writer.get(&marked_run) {
-                awakened_candidates.extend(indices.iter().copied());
+                awakened_usable.extend(indices.iter().copied());
             }
         }
         for (_, indices) in self.pending_by_available_at.range(..=next_cut.next) {
-            awakened_candidates.extend(indices.iter().copied());
+            awakened_usable.extend(indices.iter().copied());
         }
 
-        // Compute newly established release conditions strictly from permitted & now-usable items.
+        // Compute newly established releases strictly from permitted & now-usable assertions.
         let mut newly_released: BTreeMap<String, Seq> = BTreeMap::new();
-        for &idx in &awakened_candidates {
+        let mut newly_released_order: Vec<String> = Vec::new();
+        for &idx in &awakened_usable {
             let tracked = &self.tracked_assertions[idx];
             if tracked.first_exposed_cut.is_none()
                 && matches!(tracked.clearance, RecordClearance::Permitted)
@@ -430,8 +501,11 @@ impl<'a, E: EvidenceEvaluator, P: PosingRule, C: Fn(&Record) -> RecordClearance>
                 )
             {
                 if let Some(ref rel) = tracked.assertion.releases_condition {
-                    if !self.released_conditions.contains_key(rel) {
-                        newly_released.entry(rel.clone()).or_insert(next_cut.next);
+                    if !self.released_conditions.contains_key(rel)
+                        && !newly_released.contains_key(rel)
+                    {
+                        newly_released.insert(rel.clone(), next_cut.next);
+                        newly_released_order.push(rel.clone());
                     }
                 }
             }
@@ -446,26 +520,51 @@ impl<'a, E: EvidenceEvaluator, P: PosingRule, C: Fn(&Record) -> RecordClearance>
                 )
             {
                 if let Some(ref rel) = tracked.assertion.releases_condition {
-                    if !self.released_conditions.contains_key(rel) {
-                        newly_released.entry(rel.clone()).or_insert(next_cut.next);
+                    if !self.released_conditions.contains_key(rel)
+                        && !newly_released.contains_key(rel)
+                    {
+                        newly_released.insert(rel.clone(), next_cut.next);
+                        newly_released_order.push(rel.clone());
                     }
                 }
             }
         }
-        for rel_key in newly_released.keys() {
-            if let Some(indices) = self.pending_by_release_key.get(rel_key) {
-                awakened_candidates.extend(indices.iter().copied());
-            }
-        }
 
-        // Determine newly exposed entries from awakened pending indices + tentative_new_tracked.
+        // Collect newly exposed assertions in exact exposure order matching cold `project_permitted_prefix`:
+        // 1. Newly usable already-permitted pending assertions;
+        // 2. Newly usable permitted assertions from this record;
+        // 3. Previously barred assertions awakened by releases established at THIS step!
+        let next_permitted_step = self.permitted_step + 1;
         let mut newly_exposed_pending: Vec<usize> = Vec::new();
+        let mut newly_exposed_pending_seen: BTreeSet<usize> = BTreeSet::new();
         let mut newly_exposed_new: Vec<usize> = Vec::new();
         let mut newly_exposed_entries: Vec<PermittedAssertion> = Vec::new();
+        let mut newly_exposed_custody: Vec<(Seq, Cut, Option<OccurrenceArrival>)> = Vec::new();
         let mut next_proj_idx =
             u64::try_from(self.permitted_cache.len()).expect("permitted_cache len fits u64");
 
-        for &idx in &awakened_candidates {
+        let push_entry =
+            |a: &EstablishedAssertion,
+             next_proj_idx: &mut u64,
+             entries: &mut Vec<PermittedAssertion>,
+             custody: &mut Vec<(Seq, Cut, Option<OccurrenceArrival>)>| {
+                entries.push(PermittedAssertion {
+                    projected_index: *next_proj_idx,
+                    exposed_at_permitted_step: next_permitted_step,
+                    newly_visible_at_cut: true,
+                    row_id: a.row_id.clone(),
+                    authority: a.authority.clone(),
+                    target_mechanism_writer: a.target_mechanism_writer.clone(),
+                    stratum: a.stratum,
+                    lineage: a.lineage.clone(),
+                    subject: a.subject.clone(),
+                    releases_condition: a.releases_condition.clone(),
+                });
+                custody.push((a.record_seq, next_cut, a.arrival.clone()));
+                *next_proj_idx += 1;
+            };
+
+        for &idx in &awakened_usable {
             let tracked = &self.tracked_assertions[idx];
             if tracked.first_exposed_cut.is_none()
                 && Self::is_tracked_usable_with_delta(
@@ -482,17 +581,13 @@ impl<'a, E: EvidenceEvaluator, P: PosingRule, C: Fn(&Record) -> RecordClearance>
                 )
             {
                 newly_exposed_pending.push(idx);
-                newly_exposed_entries.push(PermittedAssertion {
-                    projected_index: next_proj_idx,
-                    newly_visible_at_cut: true,
-                    row_id: tracked.assertion.row_id.clone(),
-                    authority: tracked.assertion.authority.clone(),
-                    target_mechanism_writer: tracked.assertion.target_mechanism_writer.clone(),
-                    stratum: tracked.assertion.stratum,
-                    lineage: tracked.assertion.lineage.clone(),
-                    subject: tracked.assertion.subject.clone(),
-                });
-                next_proj_idx += 1;
+                newly_exposed_pending_seen.insert(idx);
+                push_entry(
+                    &tracked.assertion,
+                    &mut next_proj_idx,
+                    &mut newly_exposed_entries,
+                    &mut newly_exposed_custody,
+                );
             }
         }
         for (offset, tracked) in tentative_new_tracked.iter().enumerate() {
@@ -508,73 +603,121 @@ impl<'a, E: EvidenceEvaluator, P: PosingRule, C: Fn(&Record) -> RecordClearance>
                 &newly_released,
             ) {
                 newly_exposed_new.push(offset);
-                newly_exposed_entries.push(PermittedAssertion {
-                    projected_index: next_proj_idx,
-                    newly_visible_at_cut: true,
-                    row_id: tracked.assertion.row_id.clone(),
-                    authority: tracked.assertion.authority.clone(),
-                    target_mechanism_writer: tracked.assertion.target_mechanism_writer.clone(),
-                    stratum: tracked.assertion.stratum,
-                    lineage: tracked.assertion.lineage.clone(),
-                    subject: tracked.assertion.subject.clone(),
-                });
-                next_proj_idx += 1;
+                push_entry(
+                    &tracked.assertion,
+                    &mut next_proj_idx,
+                    &mut newly_exposed_entries,
+                    &mut newly_exposed_custody,
+                );
+            }
+        }
+        for rel_key in &newly_released_order {
+            if let Some(indices) = self.pending_by_release_key.get(rel_key) {
+                for &idx in indices {
+                    if newly_exposed_pending_seen.contains(&idx) {
+                        continue;
+                    }
+                    let tracked = &self.tracked_assertions[idx];
+                    if tracked.first_exposed_cut.is_none()
+                        && Self::is_tracked_usable_with_delta(
+                            tracked,
+                            next_cut,
+                            &self.availability,
+                            newly_marked,
+                        )
+                    {
+                        newly_exposed_pending.push(idx);
+                        newly_exposed_pending_seen.insert(idx);
+                        push_entry(
+                            &tracked.assertion,
+                            &mut next_proj_idx,
+                            &mut newly_exposed_entries,
+                            &mut newly_exposed_custody,
+                        );
+                    }
+                }
             }
         }
 
-        // Temporarily project `permitted_cache` with reversible rollback so `propose_posings` and
-        // `validate_posing_batch` can fail cleanly with ZERO net mutation!
+        // Invoke `PosingRule::propose_posings` ONLY when a permitted transition actually occurred!
+        // A barred record or non-exposing step NEVER ticks `permitted_step` and NEVER invokes `PosingRule`!
+        let has_permitted_transition = !newly_exposed_entries.is_empty();
         let orig_cache_len = self.permitted_cache.len();
         let prev_start = self.last_newly_visible_start;
-        for entry in &mut self.permitted_cache[prev_start..orig_cache_len] {
-            entry.newly_visible_at_cut = false;
-        }
-        let (tentative_hasher, tentative_digest) = if newly_exposed_entries.is_empty() {
-            (None, self.permitted_digest)
-        } else {
-            let mut h = self.permitted_hasher.clone();
-            for entry in &newly_exposed_entries {
-                hash_permitted_entry(&mut h, entry);
-            }
-            let d = finalize_hasher_clone(&h);
-            self.permitted_cache.extend(newly_exposed_entries);
-            (Some(h), d)
-        };
-
         let mut tentative_next_id = self.next_posing_id;
-        let posing_validation = {
-            let permitted_view = PermittedAssertionView::new(
-                &self.term,
-                tentative_digest,
-                &self.permitted_cache,
-                orig_cache_len,
-            );
-            self.posing_rule
-                .propose_posings(next_cut, &permitted_view, &mut tentative_next_id)
-                .and_then(|posings| {
-                    self.dataset.validate_posing_batch(next_cut, &posings)?;
-                    Ok(posings)
-                })
-        };
 
-        let new_posings = match posing_validation {
-            Ok(posings) => posings,
-            Err(err) => {
-                // Exact O(Δ) rollback of temporary `permitted_cache` edits.
-                self.permitted_cache.truncate(orig_cache_len);
+        let (tentative_hasher, tentative_digest, proposals, new_posings) =
+            if has_permitted_transition {
                 for entry in &mut self.permitted_cache[prev_start..orig_cache_len] {
-                    entry.newly_visible_at_cut = true;
+                    entry.newly_visible_at_cut = false;
                 }
-                return Err(err);
-            }
-        };
+                let mut h = self.permitted_hasher.clone();
+                for entry in &newly_exposed_entries {
+                    hash_permitted_entry(&mut h, entry);
+                }
+                let d = finalize_hasher_clone(&h);
+                self.permitted_cache.extend(newly_exposed_entries);
 
-        // Phase 2 (infallible commit): every validation passed, commit all state in place!
+                let validation = {
+                    let permitted_view = PermittedAssertionView::new(
+                        &self.term,
+                        next_permitted_step,
+                        d,
+                        &self.permitted_cache,
+                        orig_cache_len,
+                    );
+                    self.posing_rule
+                        .propose_posings(&permitted_view, &mut tentative_next_id)
+                        .and_then(|props| {
+                            // Bind custody `input_cut = next_cut` strictly OUTSIDE the restricted rule!
+                            let bound: Vec<Posing> = props
+                                .iter()
+                                .map(|p| Posing {
+                                    id: p.id,
+                                    query: p.query.clone(),
+                                    input_cut: next_cut,
+                                    version_rule: p.version_rule.clone(),
+                                    posing_rule_id: p.posing_rule_id.clone(),
+                                    posing_rule_version: p.posing_rule_version.clone(),
+                                    desk_action: p.desk_action.clone(),
+                                })
+                                .collect();
+                            self.dataset.validate_posing_batch(next_cut, &bound)?;
+                            Ok((props, bound))
+                        })
+                };
+
+                match validation {
+                    Ok((props, bound)) => (Some(h), d, props, bound),
+                    Err(err) => {
+                        self.permitted_cache.truncate(orig_cache_len);
+                        for entry in &mut self.permitted_cache[prev_start..orig_cache_len] {
+                            entry.newly_visible_at_cut = true;
+                        }
+                        return Err(err);
+                    }
+                }
+            } else {
+                (None, self.permitted_digest, Vec::new(), Vec::new())
+            };
+
+        // Phase 2 (infallible commit): every check passed, commit all state in place!
         if let Some(h) = tentative_hasher {
+            self.permitted_step = next_permitted_step;
             self.permitted_hasher = h;
             self.permitted_digest = tentative_digest;
+            self.last_newly_visible_start = orig_cache_len;
+            self.permitted_custody.extend(newly_exposed_custody);
         }
-        self.last_newly_visible_start = orig_cache_len;
+        if matches!(record.what, What::Opened(_)) && matches!(clearance, RecordClearance::Permitted)
+        {
+            let sid = StreamId(record.seq);
+            let next_id = self.next_permitted_stream_id;
+            self.permitted_streams.entry(sid).or_insert_with(|| {
+                self.next_permitted_stream_id += 1;
+                next_id
+            });
+        }
 
         let took = self.live.take(record.seq, &record.what);
         debug_assert!(took);
@@ -584,9 +727,11 @@ impl<'a, E: EvidenceEvaluator, P: PosingRule, C: Fn(&Record) -> RecordClearance>
             .step_authenticated_cut(record.at, &record.what)
             .expect("pre-validated cut step cannot fail");
         debug_assert_eq!(committed_cut, next_cut);
-        for p in new_posings {
+        for (prop, bound) in proposals.into_iter().zip(new_posings) {
+            self.posing_proposals
+                .insert(prop.id, (prop, self.permitted_step));
             self.dataset
-                .add_posing(p)
+                .add_posing(bound)
                 .expect("pre-validated posing batch cannot fail");
         }
         self.coverage.take_record(record, self.cut);
@@ -595,8 +740,6 @@ impl<'a, E: EvidenceEvaluator, P: PosingRule, C: Fn(&Record) -> RecordClearance>
             self.released_conditions.entry(k.clone()).or_insert(*v);
         }
 
-        // Update awakened pending queues: drain fired buckets and re-register any items still
-        // blocked on a second premise (e.g. imported writer now marked, still waiting on release_key).
         let mut to_requeue: Vec<usize> = Vec::new();
         if let Some((marked_run, _)) = newly_marked {
             if let Some(indices) = self.pending_imported_by_writer.remove(&marked_run) {
@@ -644,27 +787,121 @@ impl<'a, E: EvidenceEvaluator, P: PosingRule, C: Fn(&Record) -> RecordClearance>
         Ok(())
     }
 
-    /// Evaluate and record an immutable [`Assessment`] for `posing_id` at the current fold cut,
-    /// feeding ONLY usable assertions permitted under `self.term` to the evaluator.
+    /// Evaluate and record an immutable [`Assessment`] for `posing_id` at the current fold cut.
+    ///
+    /// Passes strictly the custody-free [`PermittedAssertionView`] and [`PermittedCoverageSummary`]
+    /// into [`EvidenceEvaluator::assess_posing`], then resolves projected indices back to custody
+    /// `Seq`/`Cut` strictly at the verification boundary!
     pub fn assess_at_current_cut(
         &mut self,
         posing_id: PosingId,
         input_instant: Option<&Instant>,
         target_instant: Option<&Instant>,
     ) -> Result<Assessment, DatasetError> {
-        let Some(posing) = self.dataset.posings().get(&posing_id).cloned() else {
+        let Some((proposal, posing_step)) = self.posing_proposals.get(&posing_id).cloned() else {
             return Err(DatasetError::ContractViolation {
                 detail: format!("cannot assess unknown posing {}", posing_id.0),
             });
         };
-        let usable_permitted = self.usable_permitted_assertions();
-        let evaluated = self.evaluator.assess_posing(
-            &posing,
-            &posing.version_rule,
-            self.cut,
-            &usable_permitted,
-            &self.coverage,
-        )?;
+        let permitted_coverage = self.permitted_coverage_summary();
+        let evaluated = {
+            let view = self.permitted_view();
+            self.evaluator
+                .assess_posing(&proposal, posing_step, &view, &permitted_coverage)?
+        };
+
+        // Resolve custody `Seq` / `Cut` strictly at the verification boundary OUTSIDE `assess_posing`!
+        let support = match evaluated.support {
+            PermittedSupport::Established { value, finality } => AnswerSupport::Established {
+                value,
+                finality: match finality {
+                    PermittedFinality::Preliminary {
+                        authority_rule,
+                        remaining_premise,
+                    } => Finality::Preliminary {
+                        authority_rule,
+                        remaining_premise,
+                    },
+                    PermittedFinality::Final {
+                        authority_rule,
+                        finality_projected_indices,
+                    } => {
+                        let mut finality_evidence =
+                            Vec::with_capacity(finality_projected_indices.len());
+                        for pidx in finality_projected_indices {
+                            finality_evidence.push(self.resolve_projected_seq(pidx)?);
+                        }
+                        Finality::Final {
+                            authority_rule,
+                            finality_evidence,
+                        }
+                    }
+                },
+            },
+            PermittedSupport::Enclosure {
+                lower,
+                upper,
+                compatible_values,
+                open_premises,
+            } => AnswerSupport::Enclosure {
+                lower,
+                upper,
+                compatible_values,
+                open_premises,
+            },
+            PermittedSupport::Conflict {
+                conflicting_projected_indices,
+                readback_job,
+            } => {
+                let mut conflicting_seqs = Vec::with_capacity(conflicting_projected_indices.len());
+                for pidx in conflicting_projected_indices {
+                    conflicting_seqs.push(self.resolve_projected_seq(pidx)?);
+                }
+                AnswerSupport::Conflict {
+                    conflicting_seqs,
+                    readback_job,
+                }
+            }
+        };
+
+        let censoring = match evaluated.censoring {
+            PermittedCensoring::Uncensored => Censoring::Uncensored,
+            PermittedCensoring::RightCensored {
+                prior_absence_evidence,
+                still_due_horizon,
+            } => Censoring::RightCensored {
+                endpoint_cut: self.cut,
+                prior_absence_evidence,
+                still_due_horizon,
+            },
+            PermittedCensoring::IntervalCensored {
+                lower_projected_index,
+                upper_projected_index,
+                evidence_projected_indices,
+            } => {
+                let mut evidence_seqs = Vec::with_capacity(evidence_projected_indices.len());
+                for pidx in evidence_projected_indices {
+                    evidence_seqs.push(self.resolve_projected_seq(pidx)?);
+                }
+                Censoring::IntervalCensored {
+                    lower_cut: self.resolve_projected_cut(lower_projected_index)?,
+                    upper_cut: self.resolve_projected_cut(upper_projected_index)?,
+                    evidence_seqs,
+                }
+            }
+        };
+
+        let mut evidence_seqs = Vec::with_capacity(evaluated.evidence_projected_indices.len());
+        let mut arrivals = Vec::new();
+        for pidx in evaluated.evidence_projected_indices {
+            let seq = self.resolve_projected_seq(pidx)?;
+            evidence_seqs.push(seq);
+            let idx = usize::try_from(pidx).expect("resolved index fits usize");
+            if let Some(ref arr) = self.permitted_custody[idx].2 {
+                arrivals.push(arr.clone());
+            }
+        }
+
         let temporal_order = match (input_instant, target_instant) {
             (Some(lhs), Some(rhs)) => compare_instants(lhs, rhs, &self.clock_bridges),
             (None, _) | (_, None) => TemporalOrder::Uncomparable {
@@ -675,11 +912,11 @@ impl<'a, E: EvidenceEvaluator, P: PosingRule, C: Fn(&Record) -> RecordClearance>
         let assessment = Assessment {
             posing_id,
             evaluation_cut: self.cut,
-            support: evaluated.support,
-            censoring: evaluated.censoring,
+            support,
+            censoring,
             coverage_refs: evaluated.coverage_refs,
-            evidence_seqs: evaluated.evidence_seqs,
-            arrivals: evaluated.arrivals,
+            evidence_seqs,
+            arrivals,
             temporal_order,
             authority_lineage: evaluated.authority_lineage,
         };
@@ -746,8 +983,7 @@ fn semantic_censoring(c: &Censoring) -> SemanticCensoring {
     }
 }
 
-/// Semantic support projection independent of physical tape `Seq` ordinals (which are physical
-/// encoding gauge when extra availability markers shift record ordinals under re-encoding).
+/// Semantic support projection independent of physical tape `Seq` ordinals.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SemanticFinality {
     Preliminary {

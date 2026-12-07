@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use dataset::clock::{
     compare_instants, ClockBridge, ClockDomain, Instant, TemporalOrder, TimePrecision,
@@ -31,16 +31,16 @@ use dataset::coverage::{
     TimeWindow, WindowMembership, WriterCoverageBasis, TAPE_HELD_CHANNEL,
 };
 use dataset::evaluator::{
-    AssertionForce, EstablishedAssertion, EvaluatedQuery, EvidenceEvaluator,
-    PermittedAssertionView, PosingRule, ProvenanceStratum,
+    AssertionForce, EstablishedAssertion, EvaluatedPermittedQuery, EvidenceEvaluator,
+    PermittedAssertionView, PermittedCensoring, PermittedCoverageSummary, PermittedFinality,
+    PermittedSupport, PosingProposal, PosingRule, ProvenanceStratum,
 };
 use dataset::fold::{
     assert_no_posing_erased, verify_prefix_agreement, verify_reencoding_semantic_equivalence, Fold,
 };
 use dataset::objects::{
     AnswerSupport, AnswerType, AnswerValue, Assessment, Censoring, Dataset, Finality, Forecast,
-    ForecastId, OpenPremise, Posing, PosingId, Query, QueryId, SubjectId, ValidTimeTarget,
-    VersionRule,
+    ForecastId, OpenPremise, PosingId, Query, QueryId, SubjectId, ValidTimeTarget, VersionRule,
 };
 use dataset::permission::{
     project_permitted_prefix, verify_factored_composition, CompositionLineage, InformationTerm,
@@ -165,26 +165,25 @@ impl EvidenceEvaluator for SpecOracleEvaluator {
 
     fn assess_posing(
         &self,
-        posing: &Posing,
-        version_rule: &VersionRule,
-        evaluation_cut: Cut,
-        usable_permitted_assertions: &[EstablishedAssertion],
-        _coverage_through_cut: &CoverageState,
-    ) -> Result<EvaluatedQuery, DatasetError> {
+        posing: &PosingProposal,
+        posing_permitted_step: u64,
+        permitted_view: &PermittedAssertionView<'_>,
+        _permitted_coverage: &PermittedCoverageSummary,
+    ) -> Result<EvaluatedPermittedQuery, DatasetError> {
         let target_subject = &posing.query.subjects[0];
-        let mut preliminary: Option<(ExactRat, Seq)> = None;
-        let mut finals: Vec<(ExactRat, Seq)> = Vec::new();
-        let mut evidence_seqs = Vec::new();
+        let mut preliminary: Option<(ExactRat, u64)> = None;
+        let mut finals: Vec<(ExactRat, u64)> = Vec::new();
+        let mut evidence_projected_indices = Vec::new();
 
-        for a in usable_permitted_assertions {
-            if !a.is_usable_at(evaluation_cut) || &a.subject != target_subject {
+        for a in permitted_view.entries() {
+            if &a.subject != target_subject {
                 continue;
             }
             if a.force() != AssertionForce::Constitutive {
                 continue;
             }
-            if matches!(version_rule, VersionRule::FixedAtInputCut)
-                && a.record_seq >= posing.input_cut.next
+            if matches!(posing.version_rule, VersionRule::FixedAtInputCut)
+                && a.exposed_at_permitted_step > posing_permitted_step
             {
                 continue;
             }
@@ -195,8 +194,8 @@ impl EvidenceEvaluator for SpecOracleEvaluator {
             match parts[0] {
                 "PRELIM" => {
                     let val = parse_rat(parts[2])?;
-                    preliminary = Some((val, a.record_seq));
-                    evidence_seqs.push(a.record_seq);
+                    preliminary = Some((val, a.projected_index));
+                    evidence_projected_indices.push(a.projected_index);
                 }
                 "FINAL" => {
                     let method = parts[2];
@@ -208,8 +207,8 @@ impl EvidenceEvaluator for SpecOracleEvaluator {
                         prelim_flag == "false"
                     };
                     if licensed {
-                        finals.push((val, a.record_seq));
-                        evidence_seqs.push(a.record_seq);
+                        finals.push((val, a.projected_index));
+                        evidence_projected_indices.push(a.projected_index);
                     }
                 }
                 _ => {}
@@ -219,69 +218,65 @@ impl EvidenceEvaluator for SpecOracleEvaluator {
         if finals.len() >= 2 {
             let distinct: BTreeSet<ExactRat> = finals.iter().map(|(v, _)| *v).collect();
             if distinct.len() > 1 {
-                return Ok(EvaluatedQuery {
-                    support: AnswerSupport::Conflict {
-                        conflicting_seqs: finals.iter().map(|(_, s)| *s).collect(),
+                return Ok(EvaluatedPermittedQuery {
+                    support: PermittedSupport::Conflict {
+                        conflicting_projected_indices: finals.iter().map(|(_, i)| *i).collect(),
                         readback_job: format!(
                             "GET /v1/markets/{}/settlement authoritative read-back",
                             target_subject.key
                         ),
                     },
-                    censoring: Censoring::Uncensored,
+                    censoring: PermittedCensoring::Uncensored,
                     coverage_refs: vec![CoverageClaimId(1)],
-                    evidence_seqs,
-                    arrivals: Vec::new(),
+                    evidence_projected_indices,
                     authority_lineage: vec!["pmus.settlement.v1".to_owned()],
                 });
             }
         }
 
         if let Some((val, _)) = finals.last() {
-            return Ok(EvaluatedQuery {
-                support: AnswerSupport::Established {
+            return Ok(EvaluatedPermittedQuery {
+                support: PermittedSupport::Established {
                     value: AnswerValue::GradedRational {
                         value: *val,
                         unit: "usd_per_contract".to_owned(),
                     },
-                    finality: Finality::Final {
+                    finality: PermittedFinality::Final {
                         authority_rule: "pmus.event_tier_1_final".to_owned(),
-                        finality_evidence: finals.iter().map(|(_, s)| *s).collect(),
+                        finality_projected_indices: finals.iter().map(|(_, i)| *i).collect(),
                     },
                 },
-                censoring: Censoring::Uncensored,
+                censoring: PermittedCensoring::Uncensored,
                 coverage_refs: vec![CoverageClaimId(1)],
-                evidence_seqs,
-                arrivals: Vec::new(),
+                evidence_projected_indices,
                 authority_lineage: vec!["pmus.settlement.v1".to_owned()],
             });
         }
 
         if let Some((val, _)) = preliminary {
-            return Ok(EvaluatedQuery {
-                support: AnswerSupport::Established {
+            return Ok(EvaluatedPermittedQuery {
+                support: PermittedSupport::Established {
                     value: AnswerValue::GradedRational {
                         value: val,
                         unit: "usd_per_contract".to_owned(),
                     },
-                    finality: Finality::Preliminary {
+                    finality: PermittedFinality::Preliminary {
                         authority_rule: "pmus.event_tier_1_final".to_owned(),
                         remaining_premise: "await settlement_preliminary=false".to_owned(),
                     },
                 },
-                censoring: Censoring::RightCensored {
-                    endpoint_cut: evaluation_cut,
+                censoring: PermittedCensoring::RightCensored {
                     prior_absence_evidence: None,
                     still_due_horizon: None,
                 },
                 coverage_refs: vec![CoverageClaimId(1)],
-                evidence_seqs,
-                arrivals: Vec::new(),
+                evidence_projected_indices,
                 authority_lineage: vec!["pmus.preliminary.v1".to_owned()],
             });
         }
 
-        Ok(EvaluatedQuery {
-            support: AnswerSupport::Enclosure {
+        Ok(EvaluatedPermittedQuery {
+            support: PermittedSupport::Enclosure {
                 lower: Some(ExactRat::ZERO),
                 upper: Some(ExactRat::ONE),
                 compatible_values: None,
@@ -290,14 +285,12 @@ impl EvidenceEvaluator for SpecOracleEvaluator {
                     job: format!("monitor settlement for {}", target_subject.key),
                 }],
             },
-            censoring: Censoring::RightCensored {
-                endpoint_cut: evaluation_cut,
+            censoring: PermittedCensoring::RightCensored {
                 prior_absence_evidence: None,
                 still_due_horizon: None,
             },
             coverage_refs: vec![CoverageClaimId(1)],
-            evidence_seqs,
-            arrivals: Vec::new(),
+            evidence_projected_indices,
             authority_lineage: vec!["pmus.settlement.v1".to_owned()],
         })
     }
@@ -321,25 +314,24 @@ impl PosingRule for TriggerPosingRule {
     }
 
     fn rule_version(&self) -> &str {
-        "2"
+        "3"
     }
 
     fn rule_digest(&self) -> Digest {
-        Digest::of(b"pose_on_trigger:v2")
+        Digest::of(b"pose_on_trigger:v3")
     }
 
     fn propose_posings(
         &self,
-        input_cut: Cut,
         permitted_view: &PermittedAssertionView<'_>,
         next_posing_id: &mut u64,
-    ) -> Result<Vec<Posing>, DatasetError> {
+    ) -> Result<Vec<PosingProposal>, DatasetError> {
         let mut out = Vec::new();
         for a in permitted_view.newly_visible() {
             if a.row_id.starts_with("spec:POSE:") {
                 let id = PosingId(*next_posing_id);
                 *next_posing_id += 1;
-                out.push(Posing {
+                out.push(PosingProposal {
                     id,
                     query: Query {
                         id: QueryId(id.0),
@@ -353,7 +345,6 @@ impl PosingRule for TriggerPosingRule {
                             authority_namespace: a.authority.clone(),
                         },
                     },
-                    input_cut,
                     version_rule: VersionRule::GoverningTargetAtEvaluation {
                         authority_rule_id: "pmus.event_tier_1_final".to_owned(),
                     },
@@ -692,13 +683,14 @@ fn permitted_information_fold_gating_unmarked_imports_and_source_distinction() {
         "once jsonl/available covers seq 2, posing fires cleanly at cut 4"
     );
     // Also verify project_permitted_prefix itself withholds unmarked imported payloads until jsonl/available!
+    let no_extract = |_: &Record| -> Option<String> { None };
     let (proj_unmarked, cust_unmarked) = project_permitted_prefix(
         term.clone(),
         compute_cut(&imported_recs[..3]),
         &imported_recs[..3],
-        &BTreeMap::new(),
         false,
         |_| RecordClearance::Permitted,
+        no_extract,
     )
     .expect("proj_unmarked");
     assert_eq!(cust_unmarked.unmarked_imported_redacted, 1);
@@ -710,9 +702,9 @@ fn permitted_information_fold_gating_unmarked_imports_and_source_distinction() {
         term.clone(),
         compute_cut(&imported_recs),
         &imported_recs,
-        &BTreeMap::new(),
         false,
         |_| RecordClearance::Permitted,
+        no_extract,
     )
     .expect("proj_marked");
     assert_eq!(cust_marked.unmarked_imported_redacted, 0);
@@ -751,6 +743,244 @@ fn permitted_information_fold_gating_unmarked_imports_and_source_distinction() {
         Seq(4)
     );
 
+    // --- Sierra Centre Probe C1: Barred record inserted before permitted trigger CANNOT flip
+    //     a PosingRule or change its invocation count or permitted_step parity!
+    struct CountingParityRule {
+        calls: AtomicU64,
+    }
+    impl PosingRule for CountingParityRule {
+        fn rule_id(&self) -> &str {
+            "counting_parity"
+        }
+        fn rule_version(&self) -> &str {
+            "1"
+        }
+        fn rule_digest(&self) -> Digest {
+            Digest::of(b"counting_parity:v1")
+        }
+        fn propose_posings(
+            &self,
+            permitted_view: &PermittedAssertionView<'_>,
+            next_posing_id: &mut u64,
+        ) -> Result<Vec<PosingProposal>, DatasetError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut out = Vec::new();
+            if permitted_view.permitted_step() % 2 == 1 {
+                for a in permitted_view.newly_visible() {
+                    if a.row_id.starts_with("spec:POSE:") {
+                        let id = PosingId(*next_posing_id);
+                        *next_posing_id += 1;
+                        out.push(PosingProposal {
+                            id,
+                            query: Query {
+                                id: QueryId(id.0),
+                                schema_kind: "settlement_value".to_owned(),
+                                subjects: vec![a.subject.clone()],
+                                answer_type: AnswerType::GradedRational {
+                                    unit: "usd_per_contract".to_owned(),
+                                },
+                                target: ValidTimeTarget::Determination {
+                                    horizon_end: None,
+                                    authority_namespace: a.authority.clone(),
+                                },
+                            },
+                            version_rule: VersionRule::GoverningTargetAtEvaluation {
+                                authority_rule_id: "pmus.event_tier_1_final".to_owned(),
+                            },
+                            posing_rule_id: self.rule_id().to_owned(),
+                            posing_rule_version: self.rule_version().to_owned(),
+                            desk_action: None,
+                        });
+                    }
+                }
+            }
+            Ok(out)
+        }
+    }
+    let without_barred = make_records(&["POSE:mkt-parity"]);
+    let with_barred_before = make_records(&["BARRED_RFQ:rfq-pad:100", "POSE:mkt-parity"]);
+    let classify_rfq = |rec: &Record| -> RecordClearance {
+        if let What::Received { frame, .. } = &rec.what {
+            if let Ok(s) = std::str::from_utf8(&frame.bytes) {
+                if let Some(rest) = s.strip_prefix("BARRED_RFQ:") {
+                    let key = rest.split(':').next().expect("rfq key");
+                    return RecordClearance::BarredUntilReleased {
+                        release_key: format!("rfq:{key}"),
+                    };
+                }
+            }
+        }
+        RecordClearance::Permitted
+    };
+    let rule_no_pad = CountingParityRule {
+        calls: AtomicU64::new(0),
+    };
+    let rule_with_pad = CountingParityRule {
+        calls: AtomicU64::new(0),
+    };
+    let mut f_no_pad = Fold::with_clearance(&oracle, &rule_no_pad, term.clone(), classify_rfq);
+    for r in &without_barred {
+        f_no_pad.step_record(r).expect("step no_pad");
+    }
+    let mut f_with_pad = Fold::with_clearance(&oracle, &rule_with_pad, term.clone(), classify_rfq);
+    for r in &with_barred_before {
+        f_with_pad.step_record(r).expect("step with_pad");
+    }
+    assert_eq!(rule_no_pad.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        rule_with_pad.calls.load(Ordering::SeqCst),
+        1,
+        "barred step MUST NOT invoke PosingRule!"
+    );
+    assert_eq!(
+        f_no_pad.permitted_view().permitted_step(),
+        f_with_pad.permitted_view().permitted_step()
+    );
+    assert_eq!(
+        f_no_pad.permitted_view().projection_digest(),
+        f_with_pad.permitted_view().projection_digest()
+    );
+    assert_eq!(f_no_pad.dataset().posings().len(), 1);
+    assert_eq!(f_with_pad.dataset().posings().len(), 1);
+
+    // --- Sierra Centre Probe C2: `[barred B, permitted A, release B]` MUST emit `A` BEFORE `B`
+    //     in BOTH incremental `Fold` AND cold `project_permitted_prefix`!
+    let order_recs = make_records(&[
+        "BARRED_RFQ:rfq-b:payloadB", // B arrives first, barred!
+        "POSE:mkt-a",                // A arrives second, permitted!
+        "RFQ_CLOSED:rfq-b", // releases B at step 2 -> exposure order MUST be [A, release, B]!
+    ]);
+    let extract_rfq_release = |rec: &Record| -> Option<String> {
+        if let What::Received { frame, .. } = &rec.what {
+            if let Ok(s) = std::str::from_utf8(&frame.bytes) {
+                if let Some(slug) = s.strip_prefix("RFQ_CLOSED:") {
+                    return Some(format!("rfq:{slug}"));
+                }
+            }
+        }
+        None
+    };
+    let mut fold_order =
+        Fold::with_clearance(&oracle, &TriggerPosingRule, term.clone(), classify_rfq);
+    for r in &order_recs {
+        fold_order.step_record(r).expect("step order");
+    }
+    let view_order = fold_order.permitted_view();
+    let fold_rows: Vec<&str> = view_order
+        .entries()
+        .iter()
+        .map(|e| e.row_id.as_str())
+        .collect();
+    assert_eq!(
+        fold_rows,
+        vec![
+            "spec:POSE:mkt-a",
+            "spec:RFQ_CLOSED:rfq-b",
+            "spec:BARRED_RFQ:rfq-b:payloadB",
+        ],
+        "incremental Fold must expose A before later-released B!"
+    );
+    let (cold_order, cold_cust) = project_permitted_prefix(
+        term.clone(),
+        compute_cut(&order_recs),
+        &order_recs,
+        false,
+        classify_rfq,
+        extract_rfq_release,
+    )
+    .expect("cold_order");
+    assert_eq!(cold_cust.barred_count_redacted, 0);
+    let cold_received: Vec<String> = cold_order
+        .entries
+        .iter()
+        .filter(|e| e.payload_bytes.first() == Some(&b'R'))
+        .map(|e| String::from_utf8_lossy(&e.payload_bytes).into_owned())
+        .collect();
+    assert_eq!(cold_received.len(), 3);
+    assert!(cold_received[0].ends_with("POSE:mkt-a"));
+    assert!(cold_received[1].ends_with("RFQ_CLOSED:rfq-b"));
+    assert!(
+        cold_received[2].ends_with("BARRED_RFQ:rfq-b:payloadB"),
+        "cold projector MUST match Fold's exposure order (A before later-released B)!"
+    );
+
+    // --- Sierra Centre Probe C3: Mutating target_mechanism_writer, stratum, or lineage MUST change
+    //     Fold::permitted_view().projection_digest()!
+    struct FieldMutatingEvaluator {
+        target_writer: &'static str,
+        stratum: ProvenanceStratum,
+        lineage: &'static str,
+    }
+    impl EvidenceEvaluator for FieldMutatingEvaluator {
+        fn version_digest(&self) -> Digest {
+            Digest::of(b"field-mut-eval")
+        }
+        fn evaluate_record(
+            &self,
+            record: &Record,
+            _run: Option<&Run>,
+            stream: Option<&Opened>,
+            cut_after_record: Cut,
+        ) -> Result<Vec<EstablishedAssertion>, DatasetError> {
+            if stream.is_some() && matches!(record.what, What::Received { .. }) {
+                return Ok(vec![EstablishedAssertion {
+                    record_seq: record.seq,
+                    available_at: cut_after_record.next,
+                    row_id: "row:same".to_owned(),
+                    authority: "kalshi".to_owned(),
+                    target_mechanism_writer: self.target_writer.to_owned(),
+                    stratum: self.stratum,
+                    lineage: vec![self.lineage.to_owned()],
+                    subject: SubjectId::new("kalshi.ticker", "KXBTC"),
+                    arrival: None,
+                    releases_condition: None,
+                }]);
+            }
+            Ok(Vec::new())
+        }
+        fn assess_posing(
+            &self,
+            _posing: &PosingProposal,
+            _posing_step: u64,
+            _view: &PermittedAssertionView<'_>,
+            _cov: &PermittedCoverageSummary,
+        ) -> Result<EvaluatedPermittedQuery, DatasetError> {
+            unreachable!()
+        }
+    }
+    let single_rec = make_records(&["PING:1"]);
+    let eval_base = FieldMutatingEvaluator {
+        target_writer: "kalshi",
+        stratum: ProvenanceStratum::RecordObs,
+        lineage: "lin:a",
+    };
+    let eval_writer = FieldMutatingEvaluator {
+        target_writer: "other-writer",
+        stratum: ProvenanceStratum::RecordObs,
+        lineage: "lin:a",
+    };
+    let eval_stratum = FieldMutatingEvaluator {
+        target_writer: "kalshi",
+        stratum: ProvenanceStratum::CorpusDecl,
+        lineage: "lin:a",
+    };
+    let eval_lineage = FieldMutatingEvaluator {
+        target_writer: "kalshi",
+        stratum: ProvenanceStratum::RecordObs,
+        lineage: "lin:b",
+    };
+    let fold_digest = |ev: &FieldMutatingEvaluator| -> Digest {
+        let mut f = Fold::new(ev, &TriggerPosingRule, &term);
+        for r in &single_rec {
+            f.step_record(r).expect("step");
+        }
+        f.permitted_view().projection_digest()
+    };
+    let d_base = fold_digest(&eval_base);
+    assert_ne!(d_base, fold_digest(&eval_writer));
+    assert_ne!(d_base, fold_digest(&eval_stratum));
+    assert_ne!(d_base, fold_digest(&eval_lineage));
+
     // --- Sierra Probe 1c: project_permitted_prefix refuses advertised Cut::empty() with records!
     let tape_a = make_records(&[
         "PUBLIC_TRADE:slug-x:0.50",
@@ -764,28 +994,14 @@ fn permitted_information_fold_gating_unmarked_imports_and_source_distinction() {
         "BARRED_RFQ:rfq-101:size=42",
         "PUBLIC_TRADE:slug-x:0.52",
     ]);
-    let classify = |rec: &Record| -> RecordClearance {
-        if let What::Received { frame, .. } = &rec.what {
-            if let Ok(s) = std::str::from_utf8(&frame.bytes) {
-                if let Some(rest) = s.strip_prefix("BARRED_RFQ:") {
-                    let key = rest.split(':').next().expect("rfq key");
-                    return RecordClearance::BarredUntilReleased {
-                        release_key: format!("rfq:{key}"),
-                    };
-                }
-            }
-        }
-        RecordClearance::Permitted
-    };
-    let no_releases = BTreeMap::new();
     assert!(matches!(
         project_permitted_prefix(
             term.clone(),
             Cut::empty(),
             &tape_a,
-            &no_releases,
             false,
-            classify
+            classify_rfq,
+            extract_rfq_release,
         ),
         Err(DatasetError::CutViolation { .. })
     ));
@@ -795,18 +1011,18 @@ fn permitted_information_fold_gating_unmarked_imports_and_source_distinction() {
         term.clone(),
         compute_cut(&tape_a),
         &tape_a,
-        &no_releases,
         false,
-        classify,
+        classify_rfq,
+        extract_rfq_release,
     )
     .expect("proj_a");
     let (proj_b, cust_b) = project_permitted_prefix(
         term.clone(),
         compute_cut(&tape_b),
         &tape_b,
-        &no_releases,
         false,
-        classify,
+        classify_rfq,
+        extract_rfq_release,
     )
     .expect("proj_b");
     assert_eq!(cust_a.barred_count_redacted, 1);
@@ -843,24 +1059,6 @@ fn permitted_information_fold_gating_unmarked_imports_and_source_distinction() {
         verify_factored_composition(&proj_a, &proj_b, &lin_a, &lin_b, &leaky_a, &leaky_b),
         Err(DatasetError::FactoringViolation { .. })
     ));
-
-    // Release at evidenced cut: release at future cut (> raw_tape_cut) does NOT unlock yet!
-    let mut future_release = BTreeMap::new();
-    future_release.insert("rfq:rfq-1".to_owned(), Seq(999));
-    let (proj_still_barred, cust_still) = project_permitted_prefix(
-        term.clone(),
-        compute_cut(&tape_a),
-        &tape_a,
-        &future_release,
-        false,
-        classify,
-    )
-    .expect("future release ignored");
-    assert_eq!(cust_still.barred_count_redacted, 1);
-    assert_eq!(
-        proj_still_barred.projection_digest,
-        proj_a.projection_digest
-    );
 
     // --- Sierra Probe 2: identical received bytes on TWO DIFFERENT permitted streams MUST differ!
     let two_stream_header = vec![
@@ -924,18 +1122,18 @@ fn permitted_information_fold_gating_unmarked_imports_and_source_distinction() {
         term.clone(),
         compute_cut(&from_kalshi),
         &from_kalshi,
-        &no_releases,
         false,
         |_| RecordClearance::Permitted,
+        no_extract,
     )
     .expect("pk");
     let (pp, _) = project_permitted_prefix(
         term,
         compute_cut(&from_pmus),
         &from_pmus,
-        &no_releases,
         false,
         |_| RecordClearance::Permitted,
+        no_extract,
     )
     .expect("pp");
     assert_ne!(
@@ -1190,12 +1388,11 @@ fn coverage_real_slice_tape_interval_bounds_sequence_breaks_and_holes() {
         }
         fn assess_posing(
             &self,
-            _posing: &Posing,
-            _version_rule: &VersionRule,
-            _evaluation_cut: Cut,
-            _usable: &[EstablishedAssertion],
-            _coverage: &CoverageState,
-        ) -> Result<EvaluatedQuery, DatasetError> {
+            _posing: &PosingProposal,
+            _posing_step: u64,
+            _view: &PermittedAssertionView<'_>,
+            _cov: &PermittedCoverageSummary,
+        ) -> Result<EvaluatedPermittedQuery, DatasetError> {
             unreachable!()
         }
     }
