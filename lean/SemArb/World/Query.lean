@@ -655,5 +655,586 @@ theorem certificate_sound {ScopeVal : Type} (cert : Certificate ScopeVal) :
       cert.covers cert.checked h hh
   exact cert.liftsToWhole h hh hproj
 
+/-! ## 6. General multi-venue collateral, margin, atomic vertical (`BAG`), and partial-fill funding
+
+Venue-agnostic prefix-closed `Funded` invariants over arbitrary segregated pools (`Name .agreement`),
+arbitrary rational limits/fees/strikes/multipliers, and arbitrary asynchronous fill/cancel/unwind
+interleavings — zero hardcoded venue identifiers or fixed contract constants:
+
+1. **Segregated multi-pool independence (`funded_iff_each_pool_funded`,
+   `segregated_pool_shortfall_refutes_funded`, `segregated_pools_no_cross_subsidy`):** A surplus
+   in one clearing pool/shard never discharges a maintenance shortfall in another.
+2. **Cash-secured / linear-and-bounded-fee contracts (`linear_fee_contract_funded`):** Reserving
+   `qty * (limitPx + maxFeePerCt) + maxFlatFee` funds every partial fill, cancel, bounded-headroom
+   unwind, and non-negative settlement across arbitrary cash-secured event/binary/scalar contracts.
+3. **General atomic vertical (`BAG`) spreads (`call_vertical_payoff_bounded`,
+   `put_vertical_payoff_bounded`, `vertical_put_call_parity`, `atomic_debit_vertical_funded`,
+   `atomic_credit_vertical_funded`):** Exact piecewise-linear payoff bounds `[0, M * (K_hi - K_lo)]`
+   and static box parity across every underlying spot price `S ∈ ℚ`, proving zero extra maintenance
+   margin on atomic debit verticals and width-capped `filled * M * (K_hi - K_lo)` funding on atomic
+   credit verticals across arbitrary strikes, multipliers, commissions, and partial fills.
+4. **Two-pool asynchronous partial-fill + unwind (`two_pool_partial_fill_prefix_funded`) and
+   wrong-system witness (`naive_net_hedged_reserve_fails_partial_fill`):** Independent gross prefix
+   reserves on each segregated pool guarantee `Funded` across every asynchronous interleaving, while
+   reserving only completed-pair net cost fails `Funded` on the reachable 1-legged prefix.
+-/
+
+/-! ### 6.1 Segregated multi-pool independence -/
+
+/-- `Funded` across a multi-pool system holds iff every pool independently satisfies maintenance at
+every reachable economic prefix. -/
+theorem funded_iff_each_pool_funded {S : Type} (sys : EconomicSystem S) (policy : Policy)
+    (start : S) :
+    Funded sys policy start ↔
+      ∀ p ∈ sys.pools, ∀ s, Reaches sys policy start s → sys.maintenanceHolds s p :=
+  ⟨fun h p hp s hs => h s hs p hp, fun h s hs p hp => h p hp s hs⟩
+
+/-- A strictly positive maintenance shortfall in any single pool at any reachable prefix refutes
+`Funded`, regardless of aggregate `totalEquity` or surplus held in other segregated pools. -/
+theorem segregated_pool_shortfall_refutes_funded {S : Type} (sys : EconomicSystem S)
+    (policy : Policy) (start s : S) (p : Name .agreement)
+    (hreach : Reaches sys policy start s) (hp : p ∈ sys.pools)
+    (hshort : 0 < sys.maintenanceShortfall s p) :
+    ¬ Funded sys policy start := by
+  intro hfunded
+  have hle : sys.maintenanceShortfall s p ≤ 0 := hfunded s hreach p hp
+  linarith
+
+/-- **Wrong-system witness (`segregated_pools_no_cross_subsidy`):** Across ANY two distinct
+segregated pools `p₁ ≠ p₂` and ANY `0 < deficit < surplus`, aggregate `totalEquity = surplus - deficit > 0`
+still fails `Funded` because pool `p₁`'s surplus cannot cross-subsidize pool `p₂`'s shortfall. -/
+theorem segregated_pools_no_cross_subsidy (attr : WriterAttribution)
+    (p₁ p₂ : Name .agreement) (hneq : p₁ ≠ p₂) (surplus deficit : ℚ)
+    (hdef : 0 < deficit) (hsurp : deficit < surplus) :
+    let sys : EconomicSystem Unit := {
+      viewOf := fun _ => emptyCutView attr
+      pools := [p₁, p₂]
+      deskStep := fun _ _ _ => False
+      worldStep := fun _ _ => False
+      maintenanceShortfall := fun _ p => if p = p₁ then -surplus else deficit
+      poolEquity := fun _ p => if p = p₁ then surplus else -deficit
+    }
+    let policy : Policy := fun _ => none
+    0 < sys.totalEquity () ∧ ¬ Funded sys policy () := by
+  intro sys policy
+  constructor
+  · simp only [EconomicSystem.totalEquity, sys, List.map_cons, List.map_nil, List.sum_cons,
+      List.sum_nil, add_zero, ↓reduceIte, hneq.symm]
+    linarith
+  · apply segregated_pool_shortfall_refutes_funded sys policy () () p₂ .initial
+    · exact List.mem_cons_of_mem p₁ (List.mem_cons_self ..)
+    · simp only [sys, hneq.symm, ↓reduceIte]
+      exact hdef
+
+/-! ### 6.2 General cash-secured / linear-and-bounded-fee contract funding -/
+
+/-- State of a single-pool cash-secured contract order across partial fills, cancels, unwinds, and
+settlement. -/
+structure CashContractState where
+  cash : ℚ
+  workingQty : ℚ
+  filledQty : ℚ
+  remFlatFee : ℚ
+  settled : Bool
+
+/-- Admissible world transitions for any cash-secured contract with limit price `limitPx`,
+per-contract fee ceiling `maxFeePerCt`, and bounded flat ticket fee: arbitrary partial/full fills
+at any `execPx ∈ [0, limitPx]` and `actualFee ∈ [0, maxFeePerCt]`, arbitrary cancels, and
+settlement paying any non-negative payout per filled contract. -/
+def cashContractWorldStep (limitPx maxFeePerCt : ℚ) (s₁ s₂ : CashContractState) : Prop :=
+  (∃ dq execPx actualFee flatDraw,
+    0 ≤ dq ∧ dq ≤ s₁.workingQty ∧
+    0 ≤ execPx ∧ execPx ≤ limitPx ∧
+    0 ≤ actualFee ∧ actualFee ≤ maxFeePerCt ∧
+    0 ≤ flatDraw ∧ flatDraw ≤ s₁.remFlatFee ∧
+    s₂ = { s₁ with
+      cash := s₁.cash - dq * (execPx + actualFee) - flatDraw
+      workingQty := s₁.workingQty - dq
+      filledQty := s₁.filledQty + dq
+      remFlatFee := s₁.remFlatFee - flatDraw }) ∨
+  (∃ dq, 0 ≤ dq ∧ dq ≤ s₁.workingQty ∧
+    s₂ = { s₁ with workingQty := s₁.workingQty - dq }) ∨
+  (∃ payout, s₁.settled = false ∧ 0 ≤ payout ∧
+    s₂ = { s₁ with
+      cash := s₁.cash + s₁.filledQty * payout
+      filledQty := 0
+      settled := true })
+
+/-- Admissible desk actions on a cash-secured contract: cancel any working quantity or unwind any
+filled quantity while preserving the remaining working-order + flat-fee reserve headroom. -/
+def cashContractDeskStep (limitPx maxFeePerCt : ℚ) (s₁ s₂ : CashContractState) : Prop :=
+  (∃ dq, 0 ≤ dq ∧ dq ≤ s₁.workingQty ∧
+    s₂ = { s₁ with workingQty := s₁.workingQty - dq }) ∨
+  (∃ dq netDelta, 0 ≤ dq ∧ dq ≤ s₁.filledQty ∧
+    s₁.workingQty * (limitPx + maxFeePerCt) + s₁.remFlatFee ≤ s₁.cash + netDelta ∧
+    s₂ = { s₁ with
+      cash := s₁.cash + netDelta
+      filledQty := s₁.filledQty - dq })
+
+/-- The `EconomicSystem` induced by a single cash-secured contract on pool `pool`. -/
+def cashContractSystem (viewOf : CashContractState → View) (pool : Name .agreement)
+    (limitPx maxFeePerCt : ℚ) : EconomicSystem CashContractState where
+  viewOf := viewOf
+  pools := [pool]
+  deskStep := fun _ => cashContractDeskStep limitPx maxFeePerCt
+  worldStep := cashContractWorldStep limitPx maxFeePerCt
+  maintenanceShortfall := fun s _ => -s.cash
+  poolEquity := fun s _ => s.cash
+
+/-- **Cash-secured / linear-and-bounded-fee contract prefix funding (`linear_fee_contract_funded`):**
+Reserving `qty * (limitPx + maxFeePerCt) + maxFlatFee ≤ cash₀` guarantees `Funded` (`0 ≤ cash`)
+across EVERY reachable sequence of partial fills, cancels, headroom-preserving unwinds, and
+non-negative settlements. Covers exact linear-fee event contracts (`maxFeePerCt` = per-contract
+fee, `maxFlatFee = 0`) and convex/capped fee schedules alike. -/
+theorem linear_fee_contract_funded
+    (viewOf : CashContractState → View) (pool : Name .agreement) (policy : Policy)
+    (limitPx maxFeePerCt maxFlatFee qty cash₀ : ℚ)
+    (hlim : 0 ≤ limitPx) (hfee : 0 ≤ maxFeePerCt) (hflat : 0 ≤ maxFlatFee)
+    (hqty : 0 ≤ qty)
+    (hres : qty * (limitPx + maxFeePerCt) + maxFlatFee ≤ cash₀) :
+    Funded (cashContractSystem viewOf pool limitPx maxFeePerCt) policy
+      { cash := cash₀, workingQty := qty, filledQty := 0, remFlatFee := maxFlatFee, settled := false } := by
+  let Inv : CashContractState → Prop := fun s =>
+    0 ≤ s.workingQty ∧ 0 ≤ s.filledQty ∧ 0 ≤ s.remFlatFee ∧
+    s.workingQty * (limitPx + maxFeePerCt) + s.remFlatFee ≤ s.cash
+  apply funded_of_reaches (cashContractSystem viewOf pool limitPx maxFeePerCt) policy _ Inv
+  · exact ⟨hqty, le_rfl, hflat, hres⟩
+  · intro x y hdesk ⟨hw, hf, hr, hcash⟩
+    rcases hdesk with ⟨dq, hdq0, hdqle, rfl⟩ | ⟨dq, netDelta, hdq0, hdqle, hhead, rfl⟩
+    · refine ⟨by linarith, hf, hr, ?_⟩
+      nlinarith
+    · exact ⟨hw, by linarith, hr, hhead⟩
+  · intro x y hworld ⟨hw, hf, hr, hcash⟩
+    rcases hworld with
+      ⟨dq, execPx, actualFee, flatDraw, hdq0, hdqle, _, hexecLe, _, hactLe, _, hflatLe, rfl⟩ |
+      ⟨dq, hdq0, hdqle, rfl⟩ |
+      ⟨payout, _, hpay0, rfl⟩
+    · refine ⟨by linarith, by linarith, by linarith, ?_⟩
+      have hcost : dq * (execPx + actualFee) ≤ dq * (limitPx + maxFeePerCt) :=
+        mul_le_mul_of_nonneg_left (by linarith) hdq0
+      nlinarith
+    · refine ⟨by linarith, hf, hr, ?_⟩
+      nlinarith
+    · refine ⟨hw, le_rfl, hr, ?_⟩
+      have hgain : 0 ≤ x.filledQty * payout := mul_nonneg hf hpay0
+      linarith
+  · intro x ⟨hw, _, hr, hcash⟩ p _
+    show -x.cash ≤ 0
+    have hwork : 0 ≤ x.workingQty * (limitPx + maxFeePerCt) := mul_nonneg hw (by linarith)
+    linarith
+
+/-! ### 6.3 General atomic vertical (`BAG`) spread payoff bounds and margin invariants -/
+
+/-- Exact terminal payoff of one call vertical spread `Long Call(K_lo) - Short Call(K_hi)` with
+contract multiplier `M` at underlying settlement price `S`. -/
+def callVerticalPayoff (M K_lo K_hi S : ℚ) : ℚ :=
+  M * (max 0 (S - K_lo) - max 0 (S - K_hi))
+
+/-- Exact terminal payoff of one put vertical spread `Long Put(K_hi) - Short Put(K_lo)` with
+contract multiplier `M` at underlying settlement price `S`. -/
+def putVerticalPayoff (M K_lo K_hi S : ℚ) : ℚ :=
+  M * (max 0 (K_hi - S) - max 0 (K_lo - S))
+
+/-- **Call vertical payoff bounds (`call_vertical_payoff_bounded`):** For ANY multiplier `M ≥ 0`,
+strikes `K_lo ≤ K_hi`, and spot price `S ∈ ℚ`, the call vertical payoff lies in
+`[0, M * (K_hi - K_lo)]`. -/
+theorem call_vertical_payoff_bounded (M K_lo K_hi S : ℚ) (hM : 0 ≤ M) (hK : K_lo ≤ K_hi) :
+    0 ≤ callVerticalPayoff M K_lo K_hi S ∧ callVerticalPayoff M K_lo K_hi S ≤ M * (K_hi - K_lo) := by
+  unfold callVerticalPayoff
+  rcases le_total S K_lo with hlo | hlo
+  · rw [max_eq_left (by linarith : S - K_lo ≤ 0), max_eq_left (by linarith : S - K_hi ≤ 0)]
+    constructor
+    · simp
+    · simp only [sub_self, mul_zero]
+      exact mul_nonneg hM (by linarith)
+  · rcases le_total S K_hi with hhi | hhi
+    · rw [max_eq_right (by linarith : 0 ≤ S - K_lo), max_eq_left (by linarith : S - K_hi ≤ 0)]
+      constructor <;> nlinarith
+    · rw [max_eq_right (by linarith : 0 ≤ S - K_lo), max_eq_right (by linarith : 0 ≤ S - K_hi)]
+      have heq : M * (S - K_lo - (S - K_hi)) = M * (K_hi - K_lo) := by ring
+      rw [heq]
+      exact ⟨mul_nonneg hM (by linarith), le_rfl⟩
+
+/-- **Put vertical payoff bounds (`put_vertical_payoff_bounded`):** For ANY multiplier `M ≥ 0`,
+strikes `K_lo ≤ K_hi`, and spot price `S ∈ ℚ`, the put vertical payoff lies in
+`[0, M * (K_hi - K_lo)]`. -/
+theorem put_vertical_payoff_bounded (M K_lo K_hi S : ℚ) (hM : 0 ≤ M) (hK : K_lo ≤ K_hi) :
+    0 ≤ putVerticalPayoff M K_lo K_hi S ∧ putVerticalPayoff M K_lo K_hi S ≤ M * (K_hi - K_lo) := by
+  unfold putVerticalPayoff
+  rcases le_total S K_lo with hlo | hlo
+  · rw [max_eq_right (by linarith : 0 ≤ K_hi - S), max_eq_right (by linarith : 0 ≤ K_lo - S)]
+    have heq : M * (K_hi - S - (K_lo - S)) = M * (K_hi - K_lo) := by ring
+    rw [heq]
+    exact ⟨mul_nonneg hM (by linarith), le_rfl⟩
+  · rcases le_total S K_hi with hhi | hhi
+    · rw [max_eq_right (by linarith : 0 ≤ K_hi - S), max_eq_left (by linarith : K_lo - S ≤ 0)]
+      constructor <;> nlinarith
+    · rw [max_eq_left (by linarith : K_hi - S ≤ 0), max_eq_left (by linarith : K_lo - S ≤ 0)]
+      constructor
+      · simp
+      · simp only [sub_self, mul_zero]
+        exact mul_nonneg hM (by linarith)
+
+/-- **Exact vertical put–call box parity (`vertical_put_call_parity`):** Across every strike pair
+`K_lo ≤ K_hi`, multiplier `M`, and underlying settlement price `S ∈ ℚ`, the sum of a call vertical
+and a put vertical equals the deterministic box value `M * (K_hi - K_lo)`. -/
+theorem vertical_put_call_parity (M K_lo K_hi S : ℚ) (hK : K_lo ≤ K_hi) :
+    callVerticalPayoff M K_lo K_hi S + putVerticalPayoff M K_lo K_hi S = M * (K_hi - K_lo) := by
+  unfold callVerticalPayoff putVerticalPayoff
+  rcases le_total S K_lo with hlo | hlo
+  · rw [max_eq_left (by linarith : S - K_lo ≤ 0), max_eq_left (by linarith : S - K_hi ≤ 0),
+        max_eq_right (by linarith : 0 ≤ K_hi - S), max_eq_right (by linarith : 0 ≤ K_lo - S)]
+    ring
+  · rcases le_total S K_hi with hhi | hhi
+    · rw [max_eq_right (by linarith : 0 ≤ S - K_lo), max_eq_left (by linarith : S - K_hi ≤ 0),
+          max_eq_right (by linarith : 0 ≤ K_hi - S), max_eq_left (by linarith : K_lo - S ≤ 0)]
+      ring
+    · rw [max_eq_right (by linarith : 0 ≤ S - K_lo), max_eq_right (by linarith : 0 ≤ S - K_hi),
+          max_eq_left (by linarith : K_hi - S ≤ 0), max_eq_left (by linarith : K_lo - S ≤ 0)]
+      ring
+
+/-- Unified call/put atomic vertical spread payoff selector. -/
+def verticalPayoff (isCall : Bool) (M K_lo K_hi S : ℚ) : ℚ :=
+  if isCall then callVerticalPayoff M K_lo K_hi S else putVerticalPayoff M K_lo K_hi S
+
+theorem verticalPayoff_bounded (isCall : Bool) (M K_lo K_hi S : ℚ) (hM : 0 ≤ M) (hK : K_lo ≤ K_hi) :
+    0 ≤ verticalPayoff isCall M K_lo K_hi S ∧ verticalPayoff isCall M K_lo K_hi S ≤ M * (K_hi - K_lo) := by
+  cases isCall
+  · exact put_vertical_payoff_bounded M K_lo K_hi S hM hK
+  · exact call_vertical_payoff_bounded M K_lo K_hi S hM hK
+
+/-- World transitions for buying an atomic debit vertical (`BAG`) settled at ANY spot `S ∈ ℚ`. -/
+def debitVerticalWorldStep (isCall : Bool) (M K_lo K_hi maxDebit maxFeePerCt : ℚ)
+    (s₁ s₂ : CashContractState) : Prop :=
+  (∃ dq debit actualFee flatDraw,
+    0 ≤ dq ∧ dq ≤ s₁.workingQty ∧
+    0 ≤ debit ∧ debit ≤ maxDebit ∧
+    0 ≤ actualFee ∧ actualFee ≤ maxFeePerCt ∧
+    0 ≤ flatDraw ∧ flatDraw ≤ s₁.remFlatFee ∧
+    s₂ = { s₁ with
+      cash := s₁.cash - dq * (debit + actualFee) - flatDraw
+      workingQty := s₁.workingQty - dq
+      filledQty := s₁.filledQty + dq
+      remFlatFee := s₁.remFlatFee - flatDraw }) ∨
+  (∃ dq, 0 ≤ dq ∧ dq ≤ s₁.workingQty ∧
+    s₂ = { s₁ with workingQty := s₁.workingQty - dq }) ∨
+  (∃ S : ℚ, s₁.settled = false ∧
+    s₂ = { s₁ with
+      cash := s₁.cash + s₁.filledQty * verticalPayoff isCall M K_lo K_hi S
+      filledQty := 0
+      settled := true })
+
+/-- **Atomic debit vertical (`BAG`) zero-additional-margin funding (`atomic_debit_vertical_funded`):**
+Buying `qty ≥ 0` atomic call or put verticals requires ZERO maintenance margin beyond the upfront
+debit + fee reserve `qty * (maxDebit + maxFeePerCt) + maxFlatFee ≤ cash₀` across EVERY partial
+fill, cancel, headroom-preserving unwind, and EVERY underlying settlement price `S ∈ ℚ`. -/
+theorem atomic_debit_vertical_funded
+    (viewOf : CashContractState → View) (pool : Name .agreement) (policy : Policy)
+    (isCall : Bool) (M K_lo K_hi maxDebit maxFeePerCt maxFlatFee qty cash₀ : ℚ)
+    (hM : 0 ≤ M) (hK : K_lo ≤ K_hi) (hdeb : 0 ≤ maxDebit)
+    (hfee : 0 ≤ maxFeePerCt) (hflat : 0 ≤ maxFlatFee) (hqty : 0 ≤ qty)
+    (hres : qty * (maxDebit + maxFeePerCt) + maxFlatFee ≤ cash₀) :
+    let sys : EconomicSystem CashContractState := {
+      viewOf := viewOf
+      pools := [pool]
+      deskStep := fun _ => cashContractDeskStep maxDebit maxFeePerCt
+      worldStep := debitVerticalWorldStep isCall M K_lo K_hi maxDebit maxFeePerCt
+      maintenanceShortfall := fun s _ => -s.cash
+      poolEquity := fun s _ => s.cash
+    }
+    Funded sys policy
+      { cash := cash₀, workingQty := qty, filledQty := 0, remFlatFee := maxFlatFee, settled := false } := by
+  intro sys
+  have hfunded := linear_fee_contract_funded viewOf pool policy maxDebit maxFeePerCt maxFlatFee qty
+    cash₀ hdeb hfee hflat hqty hres
+  intro s hreach
+  have hreach' : Reaches (cashContractSystem viewOf pool maxDebit maxFeePerCt) policy
+      { cash := cash₀, workingQty := qty, filledQty := 0, remFlatFee := maxFlatFee, settled := false } s := by
+    induction hreach with
+    | initial => exact .initial
+    | @advance y z _ hstep ih =>
+      apply Witnesses.Reach.advance ih
+      rcases hstep with hdesk | hworld
+      · exact Or.inl hdesk
+      · right
+        rcases hworld with hfill | hcan | ⟨S, hset, rfl⟩
+        · exact Or.inl hfill
+        · exact Or.inr (Or.inl hcan)
+        · exact Or.inr (Or.inr ⟨verticalPayoff isCall M K_lo K_hi S, hset,
+            (verticalPayoff_bounded isCall M K_lo K_hi S hM hK).1, rfl⟩)
+  exact hfunded s hreach'
+
+/-- State of an atomic credit vertical (`BAG`) spread with width-capped margin requirement
+`filledQty * M * (K_hi - K_lo)`. -/
+structure CreditVerticalState where
+  cash : ℚ
+  workingQty : ℚ
+  filledQty : ℚ
+  remFlatFee : ℚ
+  settled : Bool
+
+/-- World transitions for selling an atomic credit vertical (`BAG`): arbitrary partial fills
+receiving credit `≥ minCredit` less per-contract fee `≤ dq * maxFeePerCt` and bounded flat fee,
+arbitrary cancels, and settlement at ANY underlying spot price `S ∈ ℚ` debiting
+`filledQty * verticalPayoff`. -/
+def creditVerticalWorldStep (isCall : Bool) (M K_lo K_hi minCredit maxFeePerCt : ℚ)
+    (s₁ s₂ : CreditVerticalState) : Prop :=
+  (∃ dq credit perCtFee flatDraw,
+    0 ≤ dq ∧ dq ≤ s₁.workingQty ∧
+    minCredit ≤ credit ∧
+    0 ≤ perCtFee ∧ perCtFee ≤ dq * maxFeePerCt ∧
+    0 ≤ flatDraw ∧ flatDraw ≤ s₁.remFlatFee ∧
+    s₂ = { s₁ with
+      cash := s₁.cash + dq * credit - perCtFee - flatDraw
+      workingQty := s₁.workingQty - dq
+      filledQty := s₁.filledQty + dq
+      remFlatFee := s₁.remFlatFee - flatDraw }) ∨
+  (∃ dq, 0 ≤ dq ∧ dq ≤ s₁.workingQty ∧
+    s₂ = { s₁ with workingQty := s₁.workingQty - dq }) ∨
+  (∃ S : ℚ, s₁.settled = false ∧
+    s₂ = { s₁ with
+      cash := s₁.cash - s₁.filledQty * verticalPayoff isCall M K_lo K_hi S
+      filledQty := 0
+      settled := true })
+
+/-- Admissible desk actions on an atomic credit vertical: cancel working quantity or buy-to-close
+filled spreads while preserving the width-capped reserve invariant. -/
+def creditVerticalDeskStep (M K_lo K_hi minCredit maxFeePerCt : ℚ)
+    (s₁ s₂ : CreditVerticalState) : Prop :=
+  let width := M * (K_hi - K_lo)
+  let netReservePerCt := max 0 (width + maxFeePerCt - minCredit)
+  (∃ dq, 0 ≤ dq ∧ dq ≤ s₁.workingQty ∧
+    s₂ = { s₁ with workingQty := s₁.workingQty - dq }) ∨
+  (∃ dq closeCost, 0 ≤ dq ∧ dq ≤ s₁.filledQty ∧
+    (s₁.filledQty - dq) * width + s₁.workingQty * netReservePerCt + s₁.remFlatFee ≤ s₁.cash - closeCost ∧
+    s₂ = { s₁ with
+      cash := s₁.cash - closeCost
+      filledQty := s₁.filledQty - dq })
+
+/-- **Atomic credit vertical (`BAG`) width-capped margin funding (`atomic_credit_vertical_funded`):**
+For ANY multiplier `M ≥ 0`, strikes `K_lo ≤ K_hi`, credit floor `minCredit`, fee caps
+`maxFeePerCt, maxFlatFee ≥ 0`, and quantity `qty ≥ 0`, reserving
+`qty * max 0 (M * (K_hi - K_lo) + maxFeePerCt - minCredit) + maxFlatFee ≤ cash₀` guarantees
+`Funded` (maintaining `filledQty * M * (K_hi - K_lo) ≤ cash` at every prefix, and `0 ≤ cash` after
+settlement) across EVERY partial fill, cancel, buy-to-close unwind, and EVERY terminal spot price
+`S ∈ ℚ`. -/
+theorem atomic_credit_vertical_funded
+    (viewOf : CreditVerticalState → View) (pool : Name .agreement) (policy : Policy)
+    (isCall : Bool) (M K_lo K_hi minCredit maxFeePerCt maxFlatFee qty cash₀ : ℚ)
+    (hM : 0 ≤ M) (hK : K_lo ≤ K_hi) (hflat : 0 ≤ maxFlatFee) (hqty : 0 ≤ qty)
+    (hres : qty * max 0 (M * (K_hi - K_lo) + maxFeePerCt - minCredit) + maxFlatFee ≤ cash₀) :
+    let width := M * (K_hi - K_lo)
+    let sys : EconomicSystem CreditVerticalState := {
+      viewOf := viewOf
+      pools := [pool]
+      deskStep := fun _ => creditVerticalDeskStep M K_lo K_hi minCredit maxFeePerCt
+      worldStep := creditVerticalWorldStep isCall M K_lo K_hi minCredit maxFeePerCt
+      maintenanceShortfall := fun s _ => s.filledQty * width - s.cash
+      poolEquity := fun s _ => s.cash - s.filledQty * width
+    }
+    Funded sys policy
+      { cash := cash₀, workingQty := qty, filledQty := 0, remFlatFee := maxFlatFee, settled := false } := by
+  intro width sys
+  let netRes : ℚ := max 0 (width + maxFeePerCt - minCredit)
+  have hnet0 : 0 ≤ netRes := le_max_left 0 _
+  have hnetGe : width + maxFeePerCt - minCredit ≤ netRes := le_max_right 0 _
+  let Inv : CreditVerticalState → Prop := fun s =>
+    0 ≤ s.workingQty ∧ 0 ≤ s.filledQty ∧ 0 ≤ s.remFlatFee ∧
+    s.filledQty * width + s.workingQty * netRes + s.remFlatFee ≤ s.cash
+  apply funded_of_reaches sys policy _ Inv
+  · refine ⟨hqty, le_rfl, hflat, ?_⟩
+    simpa [width, netRes] using hres
+  · intro x y hdesk ⟨hw, hf, hr, hcash⟩
+    rcases hdesk with ⟨dq, hdq0, hdqle, rfl⟩ | ⟨dq, closeCost, hdq0, hdqle, hhead, rfl⟩
+    · refine ⟨by linarith, hf, hr, ?_⟩
+      have hdqNet : 0 ≤ dq * netRes := mul_nonneg hdq0 hnet0
+      nlinarith
+    · exact ⟨hw, by linarith, hr, hhead⟩
+  · intro x y hworld ⟨hw, hf, hr, hcash⟩
+    rcases hworld with
+      ⟨dq, credit, perCtFee, flatDraw, hdq0, hdqle, hcred, _, hfeeLe, _, hflatLe, rfl⟩ |
+      ⟨dq, hdq0, hdqle, rfl⟩ |
+      ⟨S, _, rfl⟩
+    · refine ⟨by linarith, by linarith, by linarith, ?_⟩
+      have hcredMul : dq * minCredit ≤ dq * credit := mul_le_mul_of_nonneg_left hcred hdq0
+      have hnetMul : dq * (width + maxFeePerCt - minCredit) ≤ dq * netRes :=
+        mul_le_mul_of_nonneg_left hnetGe hdq0
+      nlinarith
+    · refine ⟨by linarith, hf, hr, ?_⟩
+      have hdqNet : 0 ≤ dq * netRes := mul_nonneg hdq0 hnet0
+      nlinarith
+    · refine ⟨hw, le_rfl, hr, ?_⟩
+      have hpayLe : verticalPayoff isCall M K_lo K_hi S ≤ width :=
+        (verticalPayoff_bounded isCall M K_lo K_hi S hM hK).2
+      have hliab : x.filledQty * verticalPayoff isCall M K_lo K_hi S ≤ x.filledQty * width :=
+        mul_le_mul_of_nonneg_left hpayLe hf
+      nlinarith
+  · intro x ⟨hw, _, hr, hcash⟩ p _
+    show x.filledQty * width - x.cash ≤ 0
+    have hwork : 0 ≤ x.workingQty * netRes := mul_nonneg hw hnet0
+    linarith
+
+/-! ### 6.4 Two-pool asynchronous partial-fill + unwind funding and naive-net-reserve witness -/
+
+/-- State of a two-leg execution across two segregated pools `p₁ ≠ p₂` (any pair of venues,
+clearinghouses, or matching-engine shards). -/
+structure TwoPoolState where
+  cash₁ : ℚ
+  cash₂ : ℚ
+  work₁ : ℚ
+  work₂ : ℚ
+  fill₁ : ℚ
+  fill₂ : ℚ
+
+/-- Asynchronous world transitions across two segregated pools `p₁ ≠ p₂`: arbitrary interleaved
+partial fills on either leg, arbitrary cancels on either leg, and independent per-pool settlement
+with terminal loss per filled contract bounded by `m₁` (pool 1) or `m₂` (pool 2). -/
+def twoPoolWorldStep (c₁ f₁ m₁ c₂ f₂ m₂ : ℚ) (s₁ s₂ : TwoPoolState) : Prop :=
+  (∃ dq execPx fee,
+    0 ≤ dq ∧ dq ≤ s₁.work₁ ∧ 0 ≤ execPx ∧ execPx ≤ c₁ ∧ 0 ≤ fee ∧ fee ≤ f₁ ∧
+    s₂ = { s₁ with
+      cash₁ := s₁.cash₁ - dq * (execPx + fee)
+      work₁ := s₁.work₁ - dq
+      fill₁ := s₁.fill₁ + dq }) ∨
+  (∃ dq execPx fee,
+    0 ≤ dq ∧ dq ≤ s₁.work₂ ∧ 0 ≤ execPx ∧ execPx ≤ c₂ ∧ 0 ≤ fee ∧ fee ≤ f₂ ∧
+    s₂ = { s₁ with
+      cash₂ := s₁.cash₂ - dq * (execPx + fee)
+      work₂ := s₁.work₂ - dq
+      fill₂ := s₁.fill₂ + dq }) ∨
+  (∃ dq, 0 ≤ dq ∧ dq ≤ s₁.work₁ ∧ s₂ = { s₁ with work₁ := s₁.work₁ - dq }) ∨
+  (∃ dq, 0 ≤ dq ∧ dq ≤ s₁.work₂ ∧ s₂ = { s₁ with work₂ := s₁.work₂ - dq }) ∨
+  (∃ delta₁, -s₁.fill₁ * m₁ ≤ delta₁ ∧
+    s₂ = { s₁ with cash₁ := s₁.cash₁ + delta₁, fill₁ := 0 }) ∨
+  (∃ delta₂, -s₁.fill₂ * m₂ ≤ delta₂ ∧
+    s₂ = { s₁ with cash₂ := s₁.cash₂ + delta₂, fill₂ := 0 })
+
+/-- Admissible desk cancel or unwind steps on either segregated pool that preserve that pool's
+independent reserve invariant. -/
+def twoPoolDeskStep (c₁ f₁ m₁ c₂ f₂ m₂ : ℚ) (s₁ s₂ : TwoPoolState) : Prop :=
+  (∃ dq, 0 ≤ dq ∧ dq ≤ s₁.work₁ ∧ s₂ = { s₁ with work₁ := s₁.work₁ - dq }) ∨
+  (∃ dq, 0 ≤ dq ∧ dq ≤ s₁.work₂ ∧ s₂ = { s₁ with work₂ := s₁.work₂ - dq }) ∨
+  (∃ dq delta₁, 0 ≤ dq ∧ dq ≤ s₁.fill₁ ∧
+    (s₁.fill₁ - dq) * m₁ + s₁.work₁ * (c₁ + f₁ + m₁) ≤ s₁.cash₁ + delta₁ ∧
+    s₂ = { s₁ with cash₁ := s₁.cash₁ + delta₁, fill₁ := s₁.fill₁ - dq }) ∨
+  (∃ dq delta₂, 0 ≤ dq ∧ dq ≤ s₁.fill₂ ∧
+    (s₁.fill₂ - dq) * m₂ + s₁.work₂ * (c₂ + f₂ + m₂) ≤ s₁.cash₂ + delta₂ ∧
+    s₂ = { s₁ with cash₂ := s₁.cash₂ + delta₂, fill₂ := s₁.fill₂ - dq })
+
+/-- The two-pool `EconomicSystem` over distinct segregated pools `p₁ ≠ p₂`. -/
+def twoPoolSystem (viewOf : TwoPoolState → View) (p₁ p₂ : Name .agreement)
+    (c₁ f₁ m₁ c₂ f₂ m₂ : ℚ) : EconomicSystem TwoPoolState where
+  viewOf := viewOf
+  pools := [p₁, p₂]
+  deskStep := fun _ => twoPoolDeskStep c₁ f₁ m₁ c₂ f₂ m₂
+  worldStep := twoPoolWorldStep c₁ f₁ m₁ c₂ f₂ m₂
+  maintenanceShortfall := fun s p => if p = p₁ then s.fill₁ * m₁ - s.cash₁ else s.fill₂ * m₂ - s.cash₂
+  poolEquity := fun s p => if p = p₁ then s.cash₁ - s.fill₁ * m₁ else s.cash₂ - s.fill₂ * m₂
+
+/-- **Two-pool asynchronous partial-fill + unwind prefix funding (`two_pool_partial_fill_prefix_funded`):**
+Reserving gross worst-case outlay + fee + post-fill collateral independently in each segregated
+pool (`qty₁ * (c₁ + f₁ + m₁) ≤ cash₁` and `qty₂ * (c₂ + f₂ + m₂) ≤ cash₂`) guarantees `Funded` on
+BOTH pools across EVERY asynchronous partial-fill interleaving, cancel, headroom-preserving unwind,
+and settlement. -/
+theorem two_pool_partial_fill_prefix_funded
+    (viewOf : TwoPoolState → View) (p₁ p₂ : Name .agreement) (hneq : p₁ ≠ p₂) (policy : Policy)
+    (c₁ f₁ m₁ c₂ f₂ m₂ qty₁ qty₂ cash₁ cash₂ : ℚ)
+    (hc₁ : 0 ≤ c₁) (hf₁ : 0 ≤ f₁) (hm₁ : 0 ≤ m₁)
+    (hc₂ : 0 ≤ c₂) (hf₂ : 0 ≤ f₂) (hm₂ : 0 ≤ m₂)
+    (hq₁ : 0 ≤ qty₁) (hq₂ : 0 ≤ qty₂)
+    (hres₁ : qty₁ * (c₁ + f₁ + m₁) ≤ cash₁)
+    (hres₂ : qty₂ * (c₂ + f₂ + m₂) ≤ cash₂) :
+    Funded (twoPoolSystem viewOf p₁ p₂ c₁ f₁ m₁ c₂ f₂ m₂) policy
+      { cash₁ := cash₁, cash₂ := cash₂, work₁ := qty₁, work₂ := qty₂, fill₁ := 0, fill₂ := 0 } := by
+  let Inv : TwoPoolState → Prop := fun s =>
+    0 ≤ s.work₁ ∧ 0 ≤ s.work₂ ∧ 0 ≤ s.fill₁ ∧ 0 ≤ s.fill₂ ∧
+    s.fill₁ * m₁ + s.work₁ * (c₁ + f₁ + m₁) ≤ s.cash₁ ∧
+    s.fill₂ * m₂ + s.work₂ * (c₂ + f₂ + m₂) ≤ s.cash₂
+  apply funded_of_reaches (twoPoolSystem viewOf p₁ p₂ c₁ f₁ m₁ c₂ f₂ m₂) policy _ Inv
+  · refine ⟨hq₁, hq₂, le_rfl, le_rfl, ?_, ?_⟩
+    · simpa using hres₁
+    · simpa using hres₂
+  · intro x y hdesk ⟨hw₁, hw₂, hfl₁, hfl₂, hbal₁, hbal₂⟩
+    rcases hdesk with
+      ⟨dq, hdq0, hdqle, rfl⟩ |
+      ⟨dq, hdq0, hdqle, rfl⟩ |
+      ⟨dq, delta₁, hdq0, hdqle, hhead₁, rfl⟩ |
+      ⟨dq, delta₂, hdq0, hdqle, hhead₂, rfl⟩
+    · refine ⟨by linarith, hw₂, hfl₁, hfl₂, ?_, hbal₂⟩
+      nlinarith
+    · refine ⟨hw₁, by linarith, hfl₁, hfl₂, hbal₁, ?_⟩
+      nlinarith
+    · exact ⟨hw₁, hw₂, by linarith, hfl₂, hhead₁, hbal₂⟩
+    · exact ⟨hw₁, hw₂, hfl₁, by linarith, hbal₁, hhead₂⟩
+  · intro x y hworld ⟨hw₁, hw₂, hfl₁, hfl₂, hbal₁, hbal₂⟩
+    rcases hworld with
+      ⟨dq, execPx, fee, hdq0, hdqle, _, hexLe, _, hfeLe, rfl⟩ |
+      ⟨dq, execPx, fee, hdq0, hdqle, _, hexLe, _, hfeLe, rfl⟩ |
+      ⟨dq, hdq0, hdqle, rfl⟩ |
+      ⟨dq, hdq0, hdqle, rfl⟩ |
+      ⟨delta₁, hdel₁, rfl⟩ |
+      ⟨delta₂, hdel₂, rfl⟩
+    · refine ⟨by linarith, hw₂, by linarith, hfl₂, ?_, hbal₂⟩
+      have hcost : dq * (execPx + fee) ≤ dq * (c₁ + f₁) :=
+        mul_le_mul_of_nonneg_left (by linarith) hdq0
+      nlinarith
+    · refine ⟨hw₁, by linarith, hfl₁, by linarith, hbal₁, ?_⟩
+      have hcost : dq * (execPx + fee) ≤ dq * (c₂ + f₂) :=
+        mul_le_mul_of_nonneg_left (by linarith) hdq0
+      nlinarith
+    · refine ⟨by linarith, hw₂, hfl₁, hfl₂, ?_, hbal₂⟩
+      nlinarith
+    · refine ⟨hw₁, by linarith, hfl₁, hfl₂, hbal₁, ?_⟩
+      nlinarith
+    · refine ⟨hw₁, hw₂, le_rfl, hfl₂, ?_, hbal₂⟩
+      nlinarith
+    · refine ⟨hw₁, hw₂, hfl₁, le_rfl, hbal₁, ?_⟩
+      nlinarith
+  · intro x ⟨hw₁, hw₂, _, _, hbal₁, hbal₂⟩ p hpMem
+    simp only [twoPoolSystem, List.mem_cons, List.not_mem_nil, or_false] at hpMem
+    rcases hpMem with hpEq | hpEq
+    · change (if p = p₁ then x.fill₁ * m₁ - x.cash₁ else x.fill₂ * m₂ - x.cash₂) ≤ 0
+      rw [hpEq]
+      simp only [↓reduceIte]
+      have hw : 0 ≤ x.work₁ * (c₁ + f₁ + m₁) := mul_nonneg hw₁ (by linarith)
+      linarith
+    · change (if p = p₁ then x.fill₁ * m₁ - x.cash₁ else x.fill₂ * m₂ - x.cash₂) ≤ 0
+      rw [hpEq]
+      simp only [hneq.symm, ↓reduceIte]
+      have hw : 0 ≤ x.work₂ * (c₂ + f₂ + m₂) := mul_nonneg hw₂ (by linarith)
+      linarith
+
+/-- **Wrong-system witness (`naive_net_hedged_reserve_fails_partial_fill`):** Even for a strictly
+profitable locked arbitrage (`c₁ + c₂ < 1`, so completed-pair net deficit `max 0 (qty * (c₁ + c₂ - 1)) = 0`),
+reserving less than gross Leg-1 outlay on pool `p₁` (`cash₁ < qty * c₁`) fails `Funded` on the
+reachable 1-legged prefix where Leg 1 fills `qty` at `c₁` and Leg 2 cancels unfilled! -/
+theorem naive_net_hedged_reserve_fails_partial_fill
+    (viewOf : TwoPoolState → View) (p₁ p₂ : Name .agreement) (policy : Policy)
+    (c₁ f₁ m₁ c₂ f₂ m₂ qty cash₁ cash₂ : ℚ)
+    (hc₁ : 0 ≤ c₁) (hf₁ : 0 ≤ f₁) (hm₁ : 0 ≤ m₁)
+    (hqty : 0 < qty) (hunder : cash₁ < qty * c₁) :
+    ¬ Funded (twoPoolSystem viewOf p₁ p₂ c₁ f₁ m₁ c₂ f₂ m₂) policy
+      { cash₁ := cash₁, cash₂ := cash₂, work₁ := qty, work₂ := qty, fill₁ := 0, fill₂ := 0 } := by
+  let sys := twoPoolSystem viewOf p₁ p₂ c₁ f₁ m₁ c₂ f₂ m₂
+  let s₀ : TwoPoolState :=
+    { cash₁ := cash₁, cash₂ := cash₂, work₁ := qty, work₂ := qty, fill₁ := 0, fill₂ := 0 }
+  let s₁ : TwoPoolState :=
+    { cash₁ := cash₁ - qty * (c₁ + 0), cash₂ := cash₂, work₁ := qty - qty, work₂ := qty,
+      fill₁ := 0 + qty, fill₂ := 0 }
+  let s₂ : TwoPoolState :=
+    { cash₁ := cash₁ - qty * (c₁ + 0), cash₂ := cash₂, work₁ := qty - qty, work₂ := qty - qty,
+      fill₁ := 0 + qty, fill₂ := 0 }
+  have hstep1 : sys.worldStep s₀ s₁ :=
+    Or.inl ⟨qty, c₁, 0, le_of_lt hqty, le_rfl, hc₁, le_rfl, le_rfl, hf₁, rfl⟩
+  have hstep2 : sys.worldStep s₁ s₂ :=
+    Or.inr (Or.inr (Or.inr (Or.inl ⟨qty, le_of_lt hqty, le_rfl, rfl⟩)))
+  have hreach1 : Reaches sys policy s₀ s₁ := .advance .initial (Or.inr hstep1)
+  have hreach2 : Reaches sys policy s₀ s₂ := .advance hreach1 (Or.inr hstep2)
+  apply segregated_pool_shortfall_refutes_funded sys policy s₀ s₂ p₁ hreach2 (List.mem_cons_self ..)
+  show 0 < (if p₁ = p₁ then s₂.fill₁ * m₁ - s₂.cash₁ else s₂.fill₂ * m₂ - s₂.cash₂)
+  simp only [↓reduceIte, s₂, zero_add, add_zero]
+  have hm : 0 ≤ qty * m₁ := mul_nonneg (le_of_lt hqty) hm₁
+  linarith
+
 end World
 end SemArb

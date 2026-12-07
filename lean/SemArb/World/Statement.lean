@@ -532,5 +532,277 @@ theorem unconditioned_trajectory_fails_transport
   rintro ⟨_, hcov, _, _⟩
   exact houtside (hcov h hh htarget)
 
+/-! ## 6. Exact GROW e-values, outward Pinsker / Kantorovich–Rubinstein transport, and censoring brackets
+
+Machine-checked exact rational soundness theorems tying `TrajectoryLawTransport` and `RiskBudgeted`
+directly to the finite-outcome credal certificates (`LikelihoodKlBallCertificate`,
+`TrajectoryLawTransportCertificate`, GROW Radon–Nikodym `escrow_e_value`, and full-denominator
+right-censoring Brier brackets) over arbitrary finite outcome spaces `Fin n`.
+-/
+
+/-- A discrete probability distribution over `Fin n` in exact rationals. -/
+structure DiscreteLaw (n : Nat) where
+  prob : Fin n → ℚ
+  nonneg : ∀ i, 0 ≤ prob i
+  sum_one : Finset.univ.sum prob = 1
+
+/-- Expectation of `f : Fin n → ℚ` under `μ : DiscreteLaw n`. -/
+def DiscreteLaw.expect {n : Nat} (μ : DiscreteLaw n) (f : Fin n → ℚ) : ℚ :=
+  Finset.univ.sum (fun i => μ.prob i * f i)
+
+/-- Total variation distance `TV(p, q) = (1/2) * ∑_i |p(i) - q(i)|` in exact rationals. -/
+def DiscreteLaw.tv {n : Nat} (p q : DiscreteLaw n) : ℚ :=
+  (1 / 2) * Finset.univ.sum (fun i => |p.prob i - q.prob i|)
+
+theorem DiscreteLaw.tv_nonneg {n : Nat} (p q : DiscreteLaw n) : 0 ≤ p.tv q := by
+  unfold DiscreteLaw.tv
+  apply mul_nonneg (by norm_num)
+  exact Finset.sum_nonneg (fun i _ => abs_nonneg _)
+
+/-- **GROW Radon–Nikodym E-variable identity (`grow_step_expect_eq_one`):** Over any finite
+outcome space `Fin n`, for any strictly positive market baseline law `p_mkt` and any model law
+`p_model`, the exact likelihood-ratio step `f(i) = p_model(i) / p_mkt(i)` has exact unit
+expectation under `p_mkt` (`E_{p_mkt}[p_model / p_mkt] = 1`, zero arbitrary mixing constants). -/
+theorem grow_step_expect_eq_one {n : Nat} (p_mkt p_model : DiscreteLaw n)
+    (hmkt_pos : ∀ i, 0 < p_mkt.prob i) :
+    p_mkt.expect (fun i => p_model.prob i / p_mkt.prob i) = 1 := by
+  unfold DiscreteLaw.expect
+  have hterm : ∀ i : Fin n, p_mkt.prob i * (p_model.prob i / p_mkt.prob i) = p_model.prob i := by
+    intro i
+    exact mul_div_cancel₀ _ (ne_of_gt (hmkt_pos i))
+  simp_rw [hterm]
+  exact p_model.sum_one
+
+/-- **Outward-conservative floored GROW step validity (`grow_floored_step_valid`):** Flooring each
+likelihood ratio onto any finite rational grid (`f_floor i ≤ p_model i / p_mkt i`) preserves
+exact E-variable validity (`E_{p_mkt}[f_floor] ≤ 1`). -/
+theorem grow_floored_step_valid {n : Nat} (p_mkt p_model : DiscreteLaw n)
+    (hmkt_pos : ∀ i, 0 < p_mkt.prob i)
+    (f_floor : Fin n → ℚ)
+    (hle : ∀ i, f_floor i ≤ p_model.prob i / p_mkt.prob i) :
+    p_mkt.expect f_floor ≤ 1 := by
+  rw [← grow_step_expect_eq_one p_mkt p_model hmkt_pos]
+  unfold DiscreteLaw.expect
+  apply Finset.sum_le_sum
+  intro i _
+  exact mul_le_mul_of_nonneg_left (hle i) (p_mkt.nonneg i)
+
+/-- **Discrete Markov / Ville alarm bound (`evalue_alarm_prob_le_inv`):** For any non-negative
+E-variable `E : Fin n → ℚ` with `E_p[E] ≤ 1` and threshold `A > 0`, the probability mass of
+outcomes triggering `A ≤ E(i)` is at most `1 / A`. -/
+theorem evalue_alarm_prob_le_inv {n : Nat} (p : DiscreteLaw n) (E : Fin n → ℚ) (A : ℚ)
+    (hE_nonneg : ∀ i, 0 ≤ E i) (hE_valid : p.expect E ≤ 1) (hA : 0 < A) :
+    Finset.univ.sum (fun i => if A ≤ E i then p.prob i else 0) ≤ 1 / A := by
+  have hmul : A * Finset.univ.sum (fun i => if A ≤ E i then p.prob i else 0) ≤ p.expect E := by
+    rw [Finset.mul_sum]
+    unfold DiscreteLaw.expect
+    apply Finset.sum_le_sum
+    intro i _
+    by_cases h : A ≤ E i
+    · simp only [h, ↓reduceIte]
+      rw [mul_comm]
+      exact mul_le_mul_of_nonneg_left h (p.nonneg i)
+    · simp only [h, ↓reduceIte, mul_zero]
+      exact mul_nonneg (p.nonneg i) (hE_nonneg i)
+  have hle1 : A * Finset.univ.sum (fun i => if A ≤ E i then p.prob i else 0) ≤ 1 :=
+    le_trans hmul hE_valid
+  rw [le_div_iff₀ hA, mul_comm]
+  exact hle1
+
+/-- **Exact rational outward Pinsker check (`outward_pinsker_tv_bound`):** Whenever the exact
+rational check `2 * d^2 ≥ rho` passes (`0 ≤ d`) and `2 * TV(p, q)^2 ≤ rho` (as implied by
+`D_KL(p ‖ q) ≤ rho` via Pinsker's inequality), we have `TV(p, q) ≤ d`. -/
+theorem outward_pinsker_tv_bound {n : Nat} (p q : DiscreteLaw n) (rho d : ℚ)
+    (hd : 0 ≤ d) (hPinsker : 2 * (p.tv q) ^ 2 ≤ rho) (hCheck : rho ≤ 2 * d ^ 2) :
+    p.tv q ≤ d := by
+  have hsq : (p.tv q) ^ 2 ≤ d ^ 2 := by linarith
+  have htv : 0 ≤ p.tv q := p.tv_nonneg q
+  by_contra hgt
+  have hlt : d < p.tv q := lt_of_not_ge hgt
+  have hstrict : d ^ 2 < (p.tv q) ^ 2 := by nlinarith
+  linarith
+
+/-- **Sharp TV–oscillation expectation transport (`tv_expect_bound`):** For ANY two discrete laws
+`p, q` over `Fin n` and ANY observable `f` bounded inside `[lo, hi]`,
+`|E_p[f] - E_q[f]| ≤ (hi - lo) * TV(p, q)`. -/
+theorem tv_expect_bound {n : Nat} (p q : DiscreteLaw n) (f : Fin n → ℚ) (lo hi : ℚ)
+    (hbound : ∀ i, lo ≤ f i ∧ f i ≤ hi) :
+    |p.expect f - q.expect f| ≤ (hi - lo) * p.tv q := by
+  let mid : ℚ := (lo + hi) / 2
+  have hzero_sum : Finset.univ.sum (fun i => (p.prob i - q.prob i) * mid) = 0 := by
+    rw [← Finset.sum_mul, Finset.sum_sub_distrib, p.sum_one, q.sum_one, sub_self, zero_mul]
+  have hdiff_eq : p.expect f - q.expect f =
+      Finset.univ.sum (fun i => (p.prob i - q.prob i) * (f i - mid)) := by
+    unfold DiscreteLaw.expect
+    rw [← Finset.sum_sub_distrib]
+    have h1 : Finset.univ.sum (fun i => (p.prob i - q.prob i) * (f i - mid)) =
+        Finset.univ.sum (fun i => p.prob i * f i - q.prob i * f i) -
+        Finset.univ.sum (fun i => (p.prob i - q.prob i) * mid) := by
+      rw [← Finset.sum_sub_distrib]
+      apply Finset.sum_congr rfl
+      intro i _; ring
+    rw [h1, hzero_sum, sub_zero]
+  rw [hdiff_eq]
+  have hterm : ∀ i : Fin n,
+      |(p.prob i - q.prob i) * (f i - mid)| ≤ |p.prob i - q.prob i| * ((hi - lo) / 2) := by
+    intro i
+    rw [abs_mul]
+    have hrad : |f i - mid| ≤ (hi - lo) / 2 := by
+      have ⟨hlo, hhi⟩ := hbound i
+      rw [abs_le]
+      constructor <;> dsimp only [mid] <;> linarith
+    exact mul_le_mul_of_nonneg_left hrad (abs_nonneg _)
+  calc |Finset.univ.sum (fun i => (p.prob i - q.prob i) * (f i - mid))|
+      ≤ Finset.univ.sum (fun i => |(p.prob i - q.prob i) * (f i - mid)|) :=
+        Finset.abs_sum_le_sum_abs _ _
+    _ ≤ Finset.univ.sum (fun i => |p.prob i - q.prob i| * ((hi - lo) / 2)) :=
+        Finset.sum_le_sum (fun i _ => hterm i)
+    _ = (Finset.univ.sum (fun i => |p.prob i - q.prob i|)) * ((hi - lo) / 2) :=
+        (Finset.sum_mul _ _ _).symm
+    _ = (hi - lo) * p.tv q := by
+        unfold DiscreteLaw.tv; ring
+
+/-- **Kantorovich–Rubinstein / TV-ball credal trajectory transport soundness (`kr_credal_transport_sound`):**
+Given a non-empty anchor credal family `anchors` over `Fin n`, an outer TV/KL radius `d ≥ 0`,
+payoff bounds `payLo ≤ payoff ≤ payHi`, and downside bounds `downLo ≤ downside ≤ downHi`:
+if every anchor `q ∈ anchors` satisfies `minAnchorPay ≤ E_q[payoff]` and
+`E_q[downside] ≤ maxAnchorDown`, then EVERY transported law `μ` within TV distance `d` of ANY
+anchor `q ∈ anchors` satisfies BOTH:
+- `minAnchorPay - (payHi - payLo) * d ≤ E_μ[payoff]`, and
+- `E_μ[downside] ≤ maxAnchorDown + (downHi - downLo) * d`. -/
+theorem kr_credal_transport_sound {n : Nat}
+    (anchors : Set (DiscreteLaw n)) (d : ℚ)
+    (payoff downside : Fin n → ℚ)
+    (payLo payHi downLo downHi minAnchorPay maxAnchorDown : ℚ)
+    (hPayB : ∀ i, payLo ≤ payoff i ∧ payoff i ≤ payHi)
+    (hDownB : ∀ i, downLo ≤ downside i ∧ downside i ≤ downHi)
+    (hAnchPay : ∀ q ∈ anchors, minAnchorPay ≤ q.expect payoff)
+    (hAnchDown : ∀ q ∈ anchors, q.expect downside ≤ maxAnchorDown)
+    (μ : DiscreteLaw n) (hNear : ∃ q ∈ anchors, μ.tv q ≤ d) :
+    minAnchorPay - (payHi - payLo) * d ≤ μ.expect payoff ∧
+    μ.expect downside ≤ maxAnchorDown + (downHi - downLo) * d := by
+  rcases hNear with ⟨q, hq_mem, htv_le⟩
+  have hPaySpan : 0 ≤ payHi - payLo := by
+    by_cases hn : n = 0
+    · exfalso
+      have h0 : Finset.univ.sum q.prob = 0 := by
+        subst hn; simp
+      linarith [q.sum_one]
+    · have i0 : Fin n := ⟨0, Nat.pos_of_ne_zero hn⟩
+      have ⟨h1, h2⟩ := hPayB i0
+      linarith
+  have hDownSpan : 0 ≤ downHi - downLo := by
+    by_cases hn : n = 0
+    · exfalso
+      have h0 : Finset.univ.sum q.prob = 0 := by
+        subst hn; simp
+      linarith [q.sum_one]
+    · have i0 : Fin n := ⟨0, Nat.pos_of_ne_zero hn⟩
+      have ⟨h1, h2⟩ := hDownB i0
+      linarith
+  have hPayDiff := tv_expect_bound μ q payoff payLo payHi hPayB
+  have hDownDiff := tv_expect_bound μ q downside downLo downHi hDownB
+  have hPayShift : (payHi - payLo) * μ.tv q ≤ (payHi - payLo) * d :=
+    mul_le_mul_of_nonneg_left htv_le hPaySpan
+  have hDownShift : (downHi - downLo) * μ.tv q ≤ (downHi - downLo) * d :=
+    mul_le_mul_of_nonneg_left htv_le hDownSpan
+  have hPayAbs := abs_le.mp hPayDiff
+  have hDownAbs := abs_le.mp hDownDiff
+  have hqPay := hAnchPay q hq_mem
+  have hqDown := hAnchDown q hq_mem
+  constructor <;> linarith
+
+/-- **Lifting discrete TV/KL-ball transport into `TrajectoryLawTransport.admitsDecision`
+(`discrete_kr_ball_admits_trajectory_transport`):** Any finite-outcome projection
+`proj : History → Fin n` whose conditioned credal family `t.law.laws` consists of pushforward
+expectations inside the outer Pinsker/TV ball of radius `d` around `anchors` automatically
+satisfies `TrajectoryLawTransport.admitsDecision` whenever the shifted KR floor meets
+`minExpected` and the shifted KR downside meets `lossBudget`! -/
+theorem discrete_kr_ball_admits_trajectory_transport {n : Nat}
+    (t : TrajectoryLawTransport) (view : View) (cs : List Constraint)
+    (targetConditioning : History → Prop)
+    (proj : History → Fin n)
+    (payoffVec downsideVec : Fin n → ℚ)
+    (payLo payHi downLo downHi minAnchorPay maxAnchorDown minExpected lossBudget d : ℚ)
+    (anchors : Set (DiscreteLaw n))
+    (hiss : t.issuedCut.next ≤ view.cut.next)
+    (hcov : ∀ h ∈ admittedBy view cs, targetConditioning h → t.conditioning h)
+    (hInhab : ∃ h, h ∈ admittedBy view cs)
+    (hCal : t.law.calibration.causalAt view)
+    (hScopePay : t.law.scopePred (fun h => payoffVec (proj h)))
+    (hScopeDown : t.law.scopePred (fun h => downsideVec (proj h)))
+    (hK_ne : ∃ μ, μ ∈ t.law.laws)
+    (hK_supp : t.law.supportedOnView view cs)
+    (hK_condSupp : ∀ μ ∈ t.law.laws, μ.supportedOn { h | h ∈ admittedBy view cs ∧ targetConditioning h })
+    (hK_ball : t.law.containsKlBallOn (admittedBy view cs))
+    (hPush : ∀ μ ∈ t.law.laws, ∃ ν : DiscreteLaw n,
+      (∀ f : Fin n → ℚ, μ.expect (fun h => f (proj h)) = ν.expect f) ∧
+      (∃ q ∈ anchors, ν.tv q ≤ d))
+    (hPayB : ∀ i, payLo ≤ payoffVec i ∧ payoffVec i ≤ payHi)
+    (hDownB : ∀ i, downLo ≤ downsideVec i ∧ downsideVec i ≤ downHi)
+    (hAnchPay : ∀ q ∈ anchors, minAnchorPay ≤ q.expect payoffVec)
+    (hAnchDown : ∀ q ∈ anchors, q.expect downsideVec ≤ maxAnchorDown)
+    (hFloorOk : minExpected ≤ minAnchorPay - (payHi - payLo) * d)
+    (hLossOk : maxAnchorDown + (downHi - downLo) * d ≤ lossBudget) :
+    t.admitsDecision view cs targetConditioning
+      (fun h => payoffVec (proj h)) (fun h => downsideVec (proj h)) minExpected lossBudget := by
+  refine ⟨hiss, hcov, hK_condSupp, hInhab, hCal, hScopePay, hScopeDown, hK_ne, hK_supp, hK_ball, ?_⟩
+  intro μ hμ
+  rcases hPush μ hμ with ⟨ν, hν_eq, hν_near⟩
+  have ⟨hPay, hDown⟩ := kr_credal_transport_sound anchors d payoffVec downsideVec
+    payLo payHi downLo downHi minAnchorPay maxAnchorDown hPayB hDownB hAnchPay hAnchDown ν hν_near
+  rw [hν_eq payoffVec, hν_eq downsideVec]
+  exact ⟨le_trans hFloorOk hPay, le_trans hDown hLossOk⟩
+
+/-- **Tightness / wrong-system witness (`kr_tv_shift_is_tight`):** On a 2-outcome payoff
+`(1, -1)` (span `2`) with anchor `(1/2, 1/2)` and TV radius `d = 1/4`, dropping the KR shift
+claims `E[payoff] = 0`, whereas the law `(1/4, 3/4)` lies at exact TV distance `1/4` and suffers
+`E[payoff] = -1/2 = 0 - 2 * (1/4)`. -/
+theorem kr_tv_shift_is_tight :
+    let anchor : DiscreteLaw 2 :=
+      ⟨fun _ => 1 / 2, fun _ => by norm_num, by simp⟩
+    let adv : DiscreteLaw 2 :=
+      ⟨fun i => if i.val = 0 then 1 / 4 else 3 / 4,
+       fun i => by
+         rcases i with ⟨v, hv⟩
+         by_cases h0 : v = 0
+         · simp only [h0, ↓reduceIte]; norm_num
+         · simp only [h0, ↓reduceIte]; norm_num,
+       by simp [Fin.sum_univ_two]; norm_num⟩
+    let payoff : Fin 2 → ℚ := fun i => if i.val = 0 then 1 else -1
+    adv.tv anchor = 1 / 4 ∧ anchor.expect payoff = 0 ∧ adv.expect payoff = -1 / 2 := by
+  refine ⟨?_, ?_, ?_⟩
+  · simp [DiscreteLaw.tv, Fin.sum_univ_two]; norm_num
+  · simp [DiscreteLaw.expect, Fin.sum_univ_two]
+  · simp [DiscreteLaw.expect, Fin.sum_univ_two]; norm_num
+
+/-- **Assumption-free right-censoring Brier bracket (`censoring_brier_bracket_sound`):**
+Given `n_res` resolved forecasts with squared errors `resErr` and `n_cens` right-censored
+forecasts whose unknown true squared errors `censErr` lie anywhere in `[0, 1]` (`n_res + n_cens > 0`),
+the true full-population Brier score lies strictly inside
+`[sum(resErr) / (n_res + n_cens), (sum(resErr) + n_cens) / (n_res + n_cens)]`. -/
+theorem censoring_brier_bracket_sound {n_res n_cens : Nat}
+    (resErr : Fin n_res → ℚ) (censErr : Fin n_cens → ℚ)
+    (hcens_unit : ∀ j, 0 ≤ censErr j ∧ censErr j ≤ 1)
+    (hne : 0 < n_res + n_cens) :
+    let total : ℚ := ((n_res + n_cens : Nat) : ℚ)
+    let sumRes : ℚ := Finset.univ.sum resErr
+    let sumAll : ℚ := sumRes + Finset.univ.sum censErr
+    sumRes / total ≤ sumAll / total ∧ sumAll / total ≤ (sumRes + (n_cens : ℚ)) / total := by
+  intro total sumRes sumAll
+  have htot_pos : (0 : ℚ) < total := by
+    dsimp only [total]
+    exact_mod_cast hne
+  have hsum_ge : 0 ≤ Finset.univ.sum censErr :=
+    Finset.sum_nonneg (fun j _ => (hcens_unit j).1)
+  have hsum_le : Finset.univ.sum censErr ≤ (n_cens : ℚ) := by
+    calc Finset.univ.sum censErr
+        ≤ Finset.univ.sum (fun _ : Fin n_cens => (1 : ℚ)) :=
+          Finset.sum_le_sum (fun j _ => (hcens_unit j).2)
+      _ = (n_cens : ℚ) := by simp
+  constructor
+  · exact div_le_div_of_nonneg_right (by dsimp only [sumAll]; linarith) (le_of_lt htot_pos)
+  · exact div_le_div_of_nonneg_right (by dsimp only [sumAll]; linarith) (le_of_lt htot_pos)
+
 end World
 end SemArb
