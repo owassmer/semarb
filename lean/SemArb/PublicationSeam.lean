@@ -2,7 +2,7 @@ import Mathlib.Data.Finset.Basic
 import Mathlib.Data.Fintype.BigOperators
 import Mathlib.Data.Real.Basic
 import Mathlib.Tactic
-import SemArb.Ontology
+import S1.WorkspaceProvenance
 import SemArb.CoverableSubBasketPolicy
 import SemArb.SequenceFinancing
 import SemArb.CombinatorialDealership
@@ -50,9 +50,9 @@ namespace SemArb
 -- PART 1: `s1-lab` PublishedDerivation Stratum & ReadTrace Certification Guard
 -- ============================================================================
 
-/-- The five strata of `s1-lab/formal/lean/S1/WorkspaceProvenance.lean`. They are declared once,
-    in `Ontology.Stratum`, and this is the seam's name for them. -/
-abbrev S1ProvenanceStratum : Type := Ontology.Stratum
+/-- The five strata of `S1/WorkspaceProvenance.lean`. Declared once in `S1.ProvenanceStratum`,
+    and this is the seam's name for them. -/
+abbrev S1ProvenanceStratum : Type := S1.ProvenanceStratum
 
 /-- Public publishability predicate: forbids `queryHyp` leakage (Goguen–Meseguer non-interference). -/
 def S1ProvenanceStratum.isPublicPublishable : S1ProvenanceStratum → Prop
@@ -211,8 +211,8 @@ theorem credal_pbox_settlement_short_basket_floor {ι J : Type*} [Fintype ι] [F
         ∑ j : J, m j * (P_net - S_real j * q_max)
             = ∑ j : J, (m j * P_net - (m j * S_real j) * q_max) := by
                 apply Finset.sum_congr rfl; intro j _; ring
-        _ = (∑ j : J, m j * P_net) - ∑ j : J, (m j * S_real j) * q_max :=
-              Finset.sum_sub_distrib
+        _ = (∑ j : J, m j * P_net) - ∑ j : J, (m j * S_real j) * q_max := by
+              rw [Finset.sum_sub_distrib]
         _ = (∑ j : J, m j) * P_net - (∑ j : J, m j * S_real j) * q_max := by
               rw [← Finset.sum_mul, ← Finset.sum_mul]
         _ = P_net - (∑ j : J, m j * S_real j) * q_max := by

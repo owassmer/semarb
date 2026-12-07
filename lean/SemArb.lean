@@ -1,6 +1,10 @@
-import SemArb.OntologySelection
+import SemArb.World.Selection
+import SemArb.World.Amount
+import SemArb.World.Schema
+import SemArb.World.History
+import SemArb.World.Evidence
+import SemArb.World.Witnesses
 import SemArb.Epistemic
-import SemArb.Ontology
 import SemArb.NormativeClash
 import SemArb.ContextualArb
 import SemArb.ExecutionGuards
@@ -16,4 +20,3 @@ import SemArb.CoverableSubBasketPolicy
 import SemArb.SequenceFinancing
 import SemArb.CombinatorialDealership
 import SemArb.PublicationSeam
-import SemArb.OntologyBindings
