@@ -161,11 +161,24 @@ def test_digest_takes_instants_across_the_whole_unsigned_range(tmp_path: Path) -
     assert sha_of(done) == statement_digest(HEADER, entries)
 
 
-def test_digest_takes_the_last_value_of_a_key_written_twice(tmp_path: Path) -> None:
-    twice = b'{"available_wall_ns": 1, "available_wall_ns": 30, "available_monotonic_ns": 31}\n'
-    done = digest_line(tmp_path, "d.jsonl.zst", closed(lines_bytes([HEADER]) + twice))
-    assert done.returncode == 0, done.stdout + done.stderr
-    assert sha_of(done) == statement_digest(HEADER, [MARKER])
+HEADER_LINE = json.dumps(HEADER)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        (HEADER_LINE[:-1] + ', "host_pid": 8}\n').encode(),
+        (HEADER_LINE[:-1] + ', "keeps": {"k": "a", "k": "b"}}\n').encode(),
+        (HEADER_LINE + '\n{"available_wall_ns": 1, "available_wall_ns": 30, "available_monotonic_ns": 31}\n').encode(),
+        (HEADER_LINE + '\n{"available_wall_ns": 1, "available_wall\\u005fns": 30, "available_monotonic_ns": 31}\n').encode(),
+        (HEADER_LINE + '\n[1, 2, "o", "c", {"base64": "AA==", "base64": "AA=="}]\n').encode(),
+    ],
+    ids=["header", "keeps", "marker", "marker-escaped-key", "base64-object"],
+)
+def test_digest_reports_a_key_written_twice_as_a_fault(tmp_path: Path, data: bytes) -> None:
+    done = digest_line(tmp_path, "d.jsonl.zst", closed(data))
+    assert_fault(done, "d.jsonl.zst")
+    assert "written twice" in done.stdout
 
 
 def test_digest_reads_an_escaped_surrogate_pair_as_one_character(tmp_path: Path) -> None:

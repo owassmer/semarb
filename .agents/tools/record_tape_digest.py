@@ -23,9 +23,10 @@ received_monotonic_ns, origin, channel, frame]`, where the frame is a string (a 
 `available_wall_ns` and `available_monotonic_ns`. Every instant is an unsigned 64-bit integer
 written as a JSON integer: "-0", a fraction or an exponent is a fault. Every string must have
 UTF-8 (an escaped lone surrogate has none). Base64 is the standard alphabet with padding, and the
-text must be the one encoding of its bytes. A key written twice in one object takes its last
-value. Any line outside this, bytes after the frame's end, or a closed frame ending inside a line
-or holding no line, is a fault of the segment.
+text must be the one encoding of its bytes. A key written twice in one object (keys compared after
+their escapes are decoded, so "a" and "\\u0061" are one key) is a fault. Any line outside this,
+bytes after the frame's end, or a closed frame ending inside a line or holding no line, is a fault
+of the segment.
 
 The digest: SHA-256 over the header, then every line after it in file order. Every length and
 integer is 8 bytes little-endian unsigned (u64).
@@ -80,6 +81,18 @@ def _constant(token: str):
     raise ValueError(f"{token} is not JSON")
 
 
+def _object(number: int):
+    """An object's pairs as a dict, refusing a key written twice."""
+    def build(pairs: list) -> dict:
+        out = {}
+        for key, value in pairs:
+            if key in out:
+                raise Fault(f"line {number}: the key {key!r} is written twice in one object")
+            out[key] = value
+        return out
+    return build
+
+
 def parse(line: bytes, number: int):
     try:
         text = line.decode("utf-8")
@@ -91,6 +104,7 @@ def parse(line: bytes, number: int):
             parse_int=lambda token: NotInteger(token) if token.startswith("-") else int(token),
             parse_float=NotInteger,
             parse_constant=_constant,
+            object_pairs_hook=_object(number),
         )
     except ValueError as exc:
         raise Fault(f"line {number} is not JSON: {exc}") from None
