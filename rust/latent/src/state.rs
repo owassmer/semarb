@@ -27,7 +27,7 @@ use sha2::{Digest as _, Sha256};
 use tape::record::Digest;
 
 use crate::bundle::ArchSpec;
-use crate::math::{f32_to_exact_rat, l2_distance};
+use crate::math::{f32_to_exact_rat, i128_to_f32, l2_distance};
 use crate::LatentError;
 
 /// Pretrained semantic block representation + neural cross-block-attended source state (`S_t`).
@@ -257,6 +257,243 @@ impl ProvenanceWorkspace {
     }
 }
 
+/// One entity's exact fixed-point (`2^30`) QK-norm additive monoid contribution to the
+/// `M = spec.num_inducing` canonical universe slots (enabling constant `O(M * d_z)` incremental
+/// updates/withdrawals/self-exclusion and exact `O(N * M)` 2-hop Chapman-Kolmogorov attention
+/// discovery across 180,000+ active markets!).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EntityMonoidContrib {
+    /// Fixed-point weighted value numerators (`len == num_inducing * d_z`).
+    pub num_scaled: Vec<i128>,
+    /// Fixed-point attention weight denominators (`len == num_inducing * num_heads`).
+    pub den_scaled: Vec<i128>,
+}
+
+/// Exact `i128` commutative/associative additive monoid maintaining the `M = spec.num_inducing`
+/// induced universe summary slots across ALL active sources `S_t` and subjects `F_t`.
+///
+/// Purely derived from `(S_t, F_t)` — NOT an independent coordinate in `state_distance` — and
+/// algebraically invariant to insertion, update, and withdrawal order (`Eq. 1` & `Eq. 4` exact!).
+#[derive(Debug, Clone)]
+pub struct InducedUniverseBank {
+    pub num_inducing: usize,
+    pub num_heads: usize,
+    pub d_z: usize,
+    pub total_num: Vec<i128>,
+    pub total_den: Vec<i128>,
+    pub entity_count: usize,
+    pub source_contribs: BTreeMap<WriterScopedSourceId, EntityMonoidContrib>,
+    pub subject_contribs: BTreeMap<SubjectId, EntityMonoidContrib>,
+}
+
+impl InducedUniverseBank {
+    pub fn empty(spec: ArchSpec) -> Self {
+        InducedUniverseBank {
+            num_inducing: spec.num_inducing,
+            num_heads: spec.num_heads,
+            d_z: spec.d_z,
+            total_num: vec![0i128; spec.num_inducing * spec.d_z],
+            total_den: vec![0i128; spec.num_inducing * spec.num_heads],
+            entity_count: 0,
+            source_contribs: BTreeMap::new(),
+            subject_contribs: BTreeMap::new(),
+        }
+    }
+
+    fn add_contrib(&mut self, c: &EntityMonoidContrib) -> Result<(), LatentError> {
+        if c.num_scaled.len() != self.total_num.len() || c.den_scaled.len() != self.total_den.len()
+        {
+            return Err(LatentError::TensorShape {
+                detail: "EntityMonoidContrib shape mismatch against InducedUniverseBank".to_owned(),
+            });
+        }
+        for (acc, &v) in self.total_num.iter_mut().zip(c.num_scaled.iter()) {
+            *acc = acc
+                .checked_add(v)
+                .ok_or_else(|| LatentError::NonFiniteValue {
+                    detail: "InducedUniverseBank numerator i128 overflow".to_owned(),
+                })?;
+        }
+        for (acc, &v) in self.total_den.iter_mut().zip(c.den_scaled.iter()) {
+            *acc = acc
+                .checked_add(v)
+                .ok_or_else(|| LatentError::NonFiniteValue {
+                    detail: "InducedUniverseBank denominator i128 overflow".to_owned(),
+                })?;
+        }
+        self.entity_count += 1;
+        Ok(())
+    }
+
+    fn sub_contrib(&mut self, c: &EntityMonoidContrib) -> Result<(), LatentError> {
+        for (acc, &v) in self.total_num.iter_mut().zip(c.num_scaled.iter()) {
+            *acc = acc
+                .checked_sub(v)
+                .ok_or_else(|| LatentError::NonFiniteValue {
+                    detail: "InducedUniverseBank numerator i128 underflow".to_owned(),
+                })?;
+        }
+        for (acc, &v) in self.total_den.iter_mut().zip(c.den_scaled.iter()) {
+            *acc = acc
+                .checked_sub(v)
+                .ok_or_else(|| LatentError::NonFiniteValue {
+                    detail: "InducedUniverseBank denominator i128 underflow".to_owned(),
+                })?;
+        }
+        self.entity_count =
+            self.entity_count
+                .checked_sub(1)
+                .ok_or_else(|| LatentError::NonFiniteValue {
+                    detail: "InducedUniverseBank entity_count underflow".to_owned(),
+                })?;
+        Ok(())
+    }
+
+    pub fn upsert_source(
+        &mut self,
+        id: WriterScopedSourceId,
+        contrib: EntityMonoidContrib,
+    ) -> Result<(), LatentError> {
+        if let Some(prev) = self.source_contribs.remove(&id) {
+            self.sub_contrib(&prev)?;
+        }
+        self.add_contrib(&contrib)?;
+        self.source_contribs.insert(id, contrib);
+        Ok(())
+    }
+
+    pub fn remove_source(&mut self, id: &WriterScopedSourceId) -> Result<(), LatentError> {
+        if let Some(prev) = self.source_contribs.remove(id) {
+            self.sub_contrib(&prev)?;
+        }
+        Ok(())
+    }
+
+    pub fn upsert_subject(
+        &mut self,
+        subject: SubjectId,
+        contrib: EntityMonoidContrib,
+    ) -> Result<(), LatentError> {
+        if let Some(prev) = self.subject_contribs.remove(&subject) {
+            self.sub_contrib(&prev)?;
+        }
+        self.add_contrib(&contrib)?;
+        self.subject_contribs.insert(subject, contrib);
+        Ok(())
+    }
+
+    /// Materialize the `M = num_inducing` universe summary slots in `O(M * d_z)` constant time,
+    /// excluding optional `exclude_source` and `exclude_subject` by exact `i128` subtraction!
+    pub fn materialize_slots(
+        &self,
+        exclude_source: Option<&WriterScopedSourceId>,
+        exclude_subject: Option<&SubjectId>,
+    ) -> Result<Option<Vec<Vec<f32>>>, LatentError> {
+        let excl_src = exclude_source.and_then(|id| self.source_contribs.get(id));
+        let excl_subj = exclude_subject.and_then(|s| self.subject_contribs.get(s));
+        let excl_count = usize::from(excl_src.is_some()) + usize::from(excl_subj.is_some());
+        if self.entity_count <= excl_count {
+            return Ok(None);
+        }
+        let d_head = self.d_z / self.num_heads;
+        let mut slots = Vec::with_capacity(self.num_inducing);
+        for m in 0..self.num_inducing {
+            let mut slot_vec = vec![0.0f32; self.d_z];
+            for h in 0..self.num_heads {
+                let den_idx = m * self.num_heads + h;
+                let mut den = self.total_den[den_idx];
+                if let Some(c) = excl_src {
+                    den = den.checked_sub(c.den_scaled[den_idx]).ok_or_else(|| {
+                        LatentError::NonFiniteValue {
+                            detail: "InducedUniverseBank self-exclude den underflow".to_owned(),
+                        }
+                    })?;
+                }
+                if let Some(c) = excl_subj {
+                    den = den.checked_sub(c.den_scaled[den_idx]).ok_or_else(|| {
+                        LatentError::NonFiniteValue {
+                            detail: "InducedUniverseBank self-exclude den underflow".to_owned(),
+                        }
+                    })?;
+                }
+                if den <= 0 {
+                    return Err(LatentError::NonFiniteValue {
+                        detail: format!(
+                            "InducedUniverseBank non-positive denominator ({den}) at slot {m} head {h}"
+                        ),
+                    });
+                }
+                let den_f = i128_to_f32(den);
+                let head_base = m * self.d_z + h * d_head;
+                let out_base = h * d_head;
+                for d in 0..d_head {
+                    let num_idx = head_base + d;
+                    let mut num = self.total_num[num_idx];
+                    if let Some(c) = excl_src {
+                        num = num.checked_sub(c.num_scaled[num_idx]).ok_or_else(|| {
+                            LatentError::NonFiniteValue {
+                                detail: "InducedUniverseBank self-exclude num underflow".to_owned(),
+                            }
+                        })?;
+                    }
+                    if let Some(c) = excl_subj {
+                        num = num.checked_sub(c.num_scaled[num_idx]).ok_or_else(|| {
+                            LatentError::NonFiniteValue {
+                                detail: "InducedUniverseBank self-exclude num underflow".to_owned(),
+                            }
+                        })?;
+                    }
+                    slot_vec[out_base + d] = i128_to_f32(num) / den_f;
+                }
+            }
+            slots.push(slot_vec);
+        }
+        Ok(Some(slots))
+    }
+
+    /// Exact head-averaged Stage-1 attention share `alpha_{m -> e} = (1/H) sum_h w_{m,h}(e) / Z_{m,h}`
+    /// (`len == num_inducing`, summing to `1.0` across all active entities `e` for every slot `m`).
+    /// Combines with Stage-2 slot attention `beta(q)` via Chapman-Kolmogorov `sum_m beta_m * alpha_{m -> e}`
+    /// for exact `O(N * M)` learned-attention `discover` with ZERO cosine proxy!
+    pub fn stage1_attention_share(
+        &self,
+        contrib: &EntityMonoidContrib,
+        exclude_source: Option<&WriterScopedSourceId>,
+        exclude_subject: Option<&SubjectId>,
+    ) -> Result<Vec<f32>, LatentError> {
+        let excl_src = exclude_source.and_then(|id| self.source_contribs.get(id));
+        let excl_subj = exclude_subject.and_then(|s| self.subject_contribs.get(s));
+        let inv_h = 1.0f32 / crate::math::usize_to_f32(self.num_heads);
+        let mut out = vec![0.0f32; self.num_inducing];
+        for (m, dst) in out.iter_mut().enumerate() {
+            let mut acc = 0.0f32;
+            for h in 0..self.num_heads {
+                let idx = m * self.num_heads + h;
+                let mut z_mh = self.total_den[idx];
+                if let Some(c) = excl_src {
+                    z_mh = z_mh.checked_sub(c.den_scaled[idx]).ok_or_else(|| {
+                        LatentError::NonFiniteValue {
+                            detail: "stage1_attention_share den underflow".to_owned(),
+                        }
+                    })?;
+                }
+                if let Some(c) = excl_subj {
+                    z_mh = z_mh.checked_sub(c.den_scaled[idx]).ok_or_else(|| {
+                        LatentError::NonFiniteValue {
+                            detail: "stage1_attention_share den underflow".to_owned(),
+                        }
+                    })?;
+                }
+                if z_mh > 0 {
+                    acc += (i128_to_f32(contrib.den_scaled[idx]) / i128_to_f32(z_mh)) * inv_h;
+                }
+            }
+            *dst = acc;
+        }
+        Ok(out)
+    }
+}
+
 /// Complete orthogonal latent state `z_t = (S_t, F_t, A_t)` bound strictly to an active
 /// [`InformationTerm`] and custody-free permitted projection progress (ZERO raw tape `Seq`/`Cut`!).
 #[derive(Debug, Clone)]
@@ -269,6 +506,8 @@ pub struct LatentState {
     pub streams: StreamFilterBank,
     pub workspace: ProvenanceWorkspace,
     pub active_coverage: PermittedCoverageSummary,
+    /// Exact `O(1)`-updatable additive-monoid induced universe summary bank (derived from `S_t ∪ F_t`).
+    pub induced_bank: InducedUniverseBank,
 }
 
 impl LatentState {
@@ -285,6 +524,7 @@ impl LatentState {
             active_coverage: PermittedCoverageSummary {
                 streams: Vec::new(),
             },
+            induced_bank: InducedUniverseBank::empty(spec),
         })
     }
 

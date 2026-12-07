@@ -1,14 +1,15 @@
-"""Apple Silicon Metal GPU (`mlx.core` + `mlx.nn`) realization of canonical `semarb-zstar-v3`
-with EXACT 94-tensor, formula-for-formula parity against `#![forbid(unsafe_code)]` `rust/latent`!
+"""Apple Silicon Metal GPU (`mlx.core` + `mlx.nn`) realization of canonical `semarb-zstar-v4`
+with EXACT 99-tensor, formula-for-formula parity against `#![forbid(unsafe_code)]` `rust/latent`!
 
-Zero backward compatibility, zero arbitrary thresholds, zero overloaded `d_obs = 32` feature tables:
+Zero backward compatibility, zero arbitrary thresholds, zero `d_obs = 32` feature tables, zero
+cosine similarity proxies:
 - Six orthogonal lossless typed ingress encoders (`enc.book`, `enc.s1`, `enc.cash`, `enc.exec`,
-  `enc.ref`, `enc.prov`) projecting variable-depth books, decoded `S1RPLY01` probability grids,
-  arbitrary-arity cash completions, execution/funding geometry, and primary-source quotes natively
-  into `R^{d_z}` with provenance/coverage FiLM modulation;
-- Live bidirectional cross-entity multi-head attention (`xent.{wq, wk, wv, wo, ln}`) at BOTH step
-  time (`c_rel` inside continuous-time SSM) AND read/predict/reason/value time (`z_eff`), plus
-  permutation-invariant subject-set pooling for multi-subject `move_value` and `RecurrentReasoner`;
+  `enc.ref`, `enc.prov`) with **batched Metal GPU window kernels** matching single-event Rust
+  bit-for-bit (`< 1e-5`);
+- **$O(1)$-per-entity exact Induced Universe Memory (`xent.induce`, `xent.ind_wk`, `xent.ind_wv`,
+  `xent.{wq, wk, wv, wo, ln}`):** QK-norm additive monoid over `M = spec.num_inducing` canonical
+  universe slots with exact self-exclusion at step time (`c_rel`) and read time (`z_eff`), scaling
+  live cross-entity coupling cleanly to `180,000+` active markets;
 - Whole polymorphic readouts: general continuous `last_quoted_mid` in `R` residualizing both
   `read.prob` (when in `(0, 1)`) and unbounded `read.cash` (in `R`), open-vocabulary semantic
   bilinear multi-class scoring (`read.sem.{wq, wk}`), learned positive time-to-event horizon
@@ -24,7 +25,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-ARCHITECTURE_VERSION = "semarb-zstar-v3"
+ARCHITECTURE_VERSION = "semarb-zstar-v4"
 LAYER_NORM_EPS = 1e-5
 
 
@@ -37,6 +38,7 @@ class ArchSpec:
     d_act: int = 16
     d_exog: int = 16
     num_heads: int = 4
+    num_inducing: int = 16
     max_hypotheses: int = 4
 
     def to_dict(self) -> dict[str, int]:
@@ -48,6 +50,7 @@ class ArchSpec:
             "d_act": self.d_act,
             "d_exog": self.d_exog,
             "num_heads": self.num_heads,
+            "num_inducing": self.num_inducing,
             "max_hypotheses": self.max_hypotheses,
         }
 
@@ -78,19 +81,16 @@ def linear_mlx(x: mx.array, w: mx.array, b: mx.array) -> mx.array:
 def multi_head_attend_single(
     q: mx.array, keys: mx.array, values: mx.array, num_heads: int
 ) -> mx.array:
-    """Single-query multi-head attention matching `rust/latent/src/math.rs::multi_head_attend`.
-
-    q: `[d_model]`, keys/values: `[K, d_model]` -> `[d_model]`.
-    """
+    """Single-query multi-head attention matching `rust/latent/src/math.rs::multi_head_attend`."""
     d_model = q.shape[-1]
     d_head = d_model // num_heads
     scale = 1.0 / math.sqrt(float(d_head))
-    qh = mx.reshape(q, (num_heads, 1, d_head))  # [H, 1, d_head]
-    kh = mx.transpose(mx.reshape(keys, (-1, num_heads, d_head)), (1, 0, 2))  # [H, K, d_head]
-    vh = mx.transpose(mx.reshape(values, (-1, num_heads, d_head)), (1, 0, 2))  # [H, K, d_head]
-    scores = mx.matmul(qh, mx.transpose(kh, (0, 2, 1))) * scale  # [H, 1, K]
+    qh = mx.reshape(q, (num_heads, 1, d_head))
+    kh = mx.transpose(mx.reshape(keys, (-1, num_heads, d_head)), (1, 0, 2))
+    vh = mx.transpose(mx.reshape(values, (-1, num_heads, d_head)), (1, 0, 2))
+    scores = mx.matmul(qh, mx.transpose(kh, (0, 2, 1))) * scale
     weights = mx.softmax(scores, axis=-1)
-    out = mx.matmul(weights, vh)  # [H, 1, d_head]
+    out = mx.matmul(weights, vh)
     return mx.reshape(out, (d_model,))
 
 
@@ -110,12 +110,12 @@ def multi_head_attend_batched(
     qh = mx.reshape(q, (B, num_heads, 1, d_head))
     kh = mx.transpose(mx.reshape(keys, (B, K, num_heads, d_head)), (0, 2, 1, 3))
     vh = mx.transpose(mx.reshape(values, (B, K, num_heads, d_head)), (0, 2, 1, 3))
-    scores = mx.matmul(qh, mx.transpose(kh, (0, 1, 3, 2))) * scale  # [B, H, 1, K]
+    scores = mx.matmul(qh, mx.transpose(kh, (0, 1, 3, 2))) * scale
     if key_mask is not None:
         pad_bias = (1.0 - key_mask.astype(mx.float32))[:, None, None, :] * (-1e9)
         scores = scores + pad_bias
     weights = mx.softmax(scores, axis=-1)
-    out = mx.matmul(weights, vh)  # [B, H, 1, d_head]
+    out = mx.matmul(weights, vh)
     return mx.reshape(out, (B, d_model))
 
 
@@ -126,7 +126,7 @@ def _xavier_init(shape: tuple[int, ...], rng: np.random.Generator, gain: float =
 
 
 class ZStarModel(nn.Module):
-    """Canonical `semarb-zstar-v3` neural architecture in `mlx.nn` with exact 94-tensor Rust parity."""
+    """Canonical `semarb-zstar-v4` neural architecture in `mlx.nn` with exact 99-tensor Rust parity."""
 
     def __init__(self, spec: ArchSpec = ArchSpec(), seed: int = 42) -> None:
         super().__init__()
@@ -159,41 +159,45 @@ class ZStarModel(nn.Module):
         self.src_ln_out_beta = mx.zeros((s.d_z,), dtype=mx.float32)
 
         # 2. Six orthogonal lossless typed ingress encoders -> R^{d_z} (27 tensors)
-        # 2a. Unbounded-depth L2 OrderBook & TradeFlow attention encoder
-        self.enc_book_w1 = _xavier_init((s.d_z, 5), rng)
+        self.enc_book_w1 = _xavier_init((s.d_z, 6), rng)
         self.enc_book_b1 = mx.zeros((s.d_z,), dtype=mx.float32)
         self.enc_book_pool_q = _xavier_init((s.d_z,), rng)
         self.enc_book_wo = _xavier_init((s.d_z, s.d_z), rng)
         self.enc_book_bo = mx.zeros((s.d_z,), dtype=mx.float32)
-        # 2b. Decoded System One Reply & discrete distribution set encoder
+
         self.enc_s1_w1 = _xavier_init((s.d_z, 4), rng)
         self.enc_s1_b1 = mx.zeros((s.d_z,), dtype=mx.float32)
         self.enc_s1_pool_q = _xavier_init((s.d_z,), rng)
         self.enc_s1_wo = _xavier_init((s.d_z, s.d_z), rng)
         self.enc_s1_bo = mx.zeros((s.d_z,), dtype=mx.float32)
-        # 2c. Arbitrary-arity graded CashCompletion set encoder
+
         self.enc_cash_w1 = _xavier_init((s.d_z, 3), rng)
         self.enc_cash_b1 = mx.zeros((s.d_z,), dtype=mx.float32)
         self.enc_cash_pool_q = _xavier_init((s.d_z,), rng)
         self.enc_cash_wo = _xavier_init((s.d_z, s.d_z), rng)
         self.enc_cash_bo = mx.zeros((s.d_z,), dtype=mx.float32)
-        # 2d. Execution, Fill, Fee & Account collateral geometry encoder
+
         self.enc_exec_w1 = _xavier_init((s.d_z, 8), rng)
         self.enc_exec_b1 = mx.zeros((s.d_z,), dtype=mx.float32)
         self.enc_exec_w2 = _xavier_init((s.d_z, s.d_z), rng)
         self.enc_exec_b2 = mx.zeros((s.d_z,), dtype=mx.float32)
-        # 2e. Primary-source ReferenceQuote, Scalar, Settlement & governance encoder
+
         self.enc_ref_w1 = _xavier_init((s.d_z, 10), rng)
         self.enc_ref_b1 = mx.zeros((s.d_z,), dtype=mx.float32)
         self.enc_ref_w2 = _xavier_init((s.d_z, s.d_z), rng)
         self.enc_ref_b2 = mx.zeros((s.d_z,), dtype=mx.float32)
-        # 2f. Orthogonal Provenance, Force, Stratum & Coverage FiLM modulator
+
         self.enc_prov_gw = _xavier_init((s.d_z, 8), rng)
         self.enc_prov_gb = mx.zeros((s.d_z,), dtype=mx.float32)
         self.enc_prov_bw = _xavier_init((s.d_z, 8), rng)
         self.enc_prov_bb = mx.zeros((s.d_z,), dtype=mx.float32)
 
-        # 3. Shared live bidirectional cross-entity multi-head attention xent.* (10 tensors)
+        # 3. Shared O(1) Induced Universe Memory + live cross-entity attention xent.* (15 tensors)
+        self.xent_induce = _xavier_init((s.num_inducing, s.d_z), rng)
+        self.xent_ind_wk_w = _xavier_init((s.d_z, s.d_z), rng)
+        self.xent_ind_wk_b = mx.zeros((s.d_z,), dtype=mx.float32)
+        self.xent_ind_wv_w = _xavier_init((s.d_z, s.d_z), rng)
+        self.xent_ind_wv_b = mx.zeros((s.d_z,), dtype=mx.float32)
         self.xent_wq_w = _xavier_init((s.d_z, s.d_z), rng)
         self.xent_wq_b = mx.zeros((s.d_z,), dtype=mx.float32)
         self.xent_wk_w = _xavier_init((s.d_z, s.d_z), rng)
@@ -279,44 +283,65 @@ class ZStarModel(nn.Module):
         out = layer_norm_mlx(out_proj, self.src_ln_out_gamma, self.src_ln_out_beta)
         return out[0] if unbatched else out
 
-    # --- 2. Six orthogonal lossless typed ingress encoders -> R^{d_z} ---
+    # --- 2. Six orthogonal lossless typed ingress encoders (single + batched GPU!) ---
 
     def encode_book_tokens(self, tokens: mx.array) -> mx.array:
-        """tokens: `[L, 5]` -> `[d_z]` matching `engine.rs::encode_book_tokens`."""
         hs = gelu_approx_mlx(linear_mlx(tokens, self.enc_book_w1, self.enc_book_b1))
         pooled = multi_head_attend_single(self.enc_book_pool_q, hs, hs, self.spec.num_heads)
         return linear_mlx(pooled, self.enc_book_wo, self.enc_book_bo)
 
+    def encode_book_tokens_batched(self, tokens: mx.array, mask: mx.array) -> mx.array:
+        """tokens: `[B, L_max, 6]`, mask: `[B, L_max]` -> `[B, d_z]` (exact single-event parity!)."""
+        hs = gelu_approx_mlx(linear_mlx(tokens, self.enc_book_w1, self.enc_book_b1))
+        pooled = multi_head_attend_batched(
+            self.enc_book_pool_q, hs, hs, self.spec.num_heads, key_mask=mask
+        )
+        return linear_mlx(pooled, self.enc_book_wo, self.enc_book_bo)
+
     def encode_s1_tokens(self, tokens: mx.array) -> mx.array:
-        """tokens: `[K, 4]` -> `[d_z]` matching `engine.rs::encode_s1_tokens`."""
         hs = gelu_approx_mlx(linear_mlx(tokens, self.enc_s1_w1, self.enc_s1_b1))
         pooled = multi_head_attend_single(self.enc_s1_pool_q, hs, hs, self.spec.num_heads)
         return linear_mlx(pooled, self.enc_s1_wo, self.enc_s1_bo)
 
+    def encode_s1_tokens_batched(self, tokens: mx.array, mask: mx.array) -> mx.array:
+        """tokens: `[B, K_max, 4]`, mask: `[B, K_max]` -> `[B, d_z]`."""
+        hs = gelu_approx_mlx(linear_mlx(tokens, self.enc_s1_w1, self.enc_s1_b1))
+        pooled = multi_head_attend_batched(
+            self.enc_s1_pool_q, hs, hs, self.spec.num_heads, key_mask=mask
+        )
+        return linear_mlx(pooled, self.enc_s1_wo, self.enc_s1_bo)
+
     def encode_cash_tokens(self, tokens: mx.array) -> mx.array:
-        """tokens: `[N, 3]` -> `[d_z]` matching `engine.rs::encode_cash_set`."""
         hs = gelu_approx_mlx(linear_mlx(tokens, self.enc_cash_w1, self.enc_cash_b1))
         pooled = multi_head_attend_single(self.enc_cash_pool_q, hs, hs, self.spec.num_heads)
         return linear_mlx(pooled, self.enc_cash_wo, self.enc_cash_bo)
 
+    def encode_cash_tokens_batched(self, tokens: mx.array, mask: mx.array) -> mx.array:
+        """tokens: `[B, N_max, 3]`, mask: `[B, N_max]` -> `[B, d_z]`."""
+        hs = gelu_approx_mlx(linear_mlx(tokens, self.enc_cash_w1, self.enc_cash_b1))
+        pooled = multi_head_attend_batched(
+            self.enc_cash_pool_q, hs, hs, self.spec.num_heads, key_mask=mask
+        )
+        return linear_mlx(pooled, self.enc_cash_wo, self.enc_cash_bo)
+
     def encode_exec_vec(self, x: mx.array) -> mx.array:
-        """x: `[8]` -> `[d_z]` matching `engine.rs::encode_exec_vec`."""
+        """x: `[..., 8]` -> `[..., d_z]` (handles both single `[8]` and batched `[B, 8]`)."""
         h = gelu_approx_mlx(linear_mlx(x, self.enc_exec_w1, self.enc_exec_b1))
         return linear_mlx(h, self.enc_exec_w2, self.enc_exec_b2)
 
     def encode_ref_vec(self, x: mx.array) -> mx.array:
-        """x: `[10]` -> `[d_z]` matching `engine.rs::encode_ref_vec`."""
+        """x: `[..., 10]` -> `[..., d_z]` (handles both single `[10]` and batched `[B, 10]`)."""
         h = gelu_approx_mlx(linear_mlx(x, self.enc_ref_w1, self.enc_ref_b1))
         return linear_mlx(h, self.enc_ref_w2, self.enc_ref_b2)
 
     def modulate_provenance(self, u_payload: mx.array, prov_vec: mx.array) -> mx.array:
-        """u_payload: `[d_z]`, prov_vec: `[8]` -> `[d_z]` matching `engine.rs::enc.prov.*`."""
+        """u_payload: `[..., d_z]`, prov_vec: `[..., 8]` -> `[..., d_z]`."""
         gamma = mx.tanh(linear_mlx(prov_vec, self.enc_prov_gw, self.enc_prov_gb))
         beta = linear_mlx(prov_vec, self.enc_prov_bw, self.enc_prov_bb)
         return u_payload * (1.0 + gamma) + beta
 
     def encode_ingress(self, family: str, tokens_np: np.ndarray, prov_np: np.ndarray) -> mx.array:
-        """Dispatch one lossless typed ingress payload through its orthogonal encoder + prov FiLM."""
+        """Single-event ingress dispatch matching `engine.rs::encode_assertion_embedding`."""
         arr = mx.array(tokens_np.astype(np.float32))
         if family == "book":
             u_pay = self.encode_book_tokens(arr)
@@ -332,24 +357,67 @@ class ZStarModel(nn.Module):
             raise ValueError(f"Unknown orthogonal ingress family: {family!r}")
         return self.modulate_provenance(u_pay, mx.array(prov_np.astype(np.float32)))
 
-    # --- 3. Live bidirectional cross-entity multi-head attention xent.* ---
+    # --- 3. O(1) QK-Norm Induced Universe Memory + live cross-entity attention xent.* ---
 
-    def cross_entity_attend(self, query_z: mx.array, ctx_vecs: list[mx.array]) -> mx.array:
-        """Exact parity with `engine.rs::cross_entity_attend_with_weights`."""
-        if not ctx_vecs:
+    def compute_entity_monoid_contrib(self, vec_z: mx.array) -> tuple[mx.array, mx.array]:
+        """Exact parity with `rust/latent/src/engine.rs::compute_entity_monoid_contrib`!
+
+        L2-normalizes keys `k` while preserving `xent.induce`'s learned per-slot/per-head norm as
+        inverse temperature, smoothly bounded by the symmetric dyadic half-mantissa precision bound
+        `B = 16 * ln(2)` (`2^{32} ≈ 4.29e9 : 1` selectivity across 180k+ markets!).
+        vec_z: `[d_z]` -> `(num: [M, H, d_head], den: [M, H])`.
+        """
+        M = self.spec.num_inducing
+        H = self.spec.num_heads
+        d_head = self.spec.d_z // H
+        sqrt_dh = math.sqrt(float(d_head))
+        dyadic_cap = 16.0 * math.log(2.0)
+
+        k = mx.reshape(linear_mlx(vec_z, self.xent_ind_wk_w, self.xent_ind_wk_b), (H, d_head))
+        v = mx.reshape(linear_mlx(vec_z, self.xent_ind_wv_w, self.xent_ind_wv_b), (H, d_head))
+        ind = mx.reshape(self.xent_induce, (M, H, d_head))
+
+        k_hat = k * mx.rsqrt(mx.sum(k * k, axis=-1, keepdims=True) + LAYER_NORM_EPS)  # [H, d_head]
+        raw = mx.sum(ind * k_hat[None, :, :], axis=-1) * sqrt_dh  # [M, H]
+        logit = dyadic_cap * mx.tanh(raw / dyadic_cap)
+        w = mx.exp(logit)  # [M, H]
+        num = w[:, :, None] * v[None, :, :]  # [M, H, d_head]
+        return num, w
+
+    def materialize_induced_slots(
+        self,
+        total_num: mx.array,
+        total_den: mx.array,
+        entity_count: int,
+        *,
+        excl_contribs: list[tuple[mx.array, mx.array]] = (),
+    ) -> mx.array | None:
+        """Exact parity with `InducedUniverseBank::materialize_slots` (`[M, d_z]` or `None`)."""
+        if entity_count <= len(excl_contribs):
+            return None
+        num = total_num
+        den = total_den
+        for e_num, e_den in excl_contribs:
+            num = num - e_num
+            den = den - e_den
+        slots = num / mx.maximum(den[:, :, None], 1e-12)  # [M, H, d_head]
+        return mx.reshape(slots, (self.spec.num_inducing, self.spec.d_z))
+
+    def cross_entity_attend_slots(self, query_z: mx.array, slots: mx.array | None) -> mx.array:
+        """Stage-2 multi-head softmax attention over `[M, d_z]` induced slots (or `[K, d_z]`)."""
+        if slots is None:
             return query_z
-        ctx = mx.stack(ctx_vecs, axis=0)  # [M, d_z]
         q_proj = linear_mlx(query_z, self.xent_wq_w, self.xent_wq_b)
-        keys = linear_mlx(ctx, self.xent_wk_w, self.xent_wk_b)
-        vals = linear_mlx(ctx, self.xent_wv_w, self.xent_wv_b)
+        keys = linear_mlx(slots, self.xent_wk_w, self.xent_wk_b)
+        vals = linear_mlx(slots, self.xent_wv_w, self.xent_wv_b)
         attended = multi_head_attend_single(q_proj, keys, vals, self.spec.num_heads)
         return linear_mlx(attended, self.xent_wo_w, self.xent_wo_b)
 
-    def contextualize_subject(self, z_s: mx.array, ctx_vecs: list[mx.array]) -> mx.array:
-        """Exact parity with `engine.rs::contextualize_subject_latent`."""
-        if not ctx_vecs:
+    def contextualize_subject_slots(self, z_s: mx.array, slots: mx.array | None) -> mx.array:
+        """Exact parity with `engine.rs::contextualize_subject_latent` (`O(M * d_z)`!)."""
+        if slots is None:
             return z_s
-        c_rel = self.cross_entity_attend(z_s, ctx_vecs)
+        c_rel = self.cross_entity_attend_slots(z_s, slots)
         return layer_norm_mlx(z_s + c_rel, self.xent_ln_gamma, self.xent_ln_beta)
 
     def pool_subject_set(self, z_effs: list[mx.array]) -> mx.array:
@@ -358,8 +426,9 @@ class ZStarModel(nn.Module):
             return mx.zeros((self.spec.d_z,), dtype=mx.float32)
         if len(z_effs) == 1:
             return z_effs[0]
-        mean_z = mx.mean(mx.stack(z_effs, axis=0), axis=0)
-        pooled = self.cross_entity_attend(mean_z, z_effs)
+        members = mx.stack(z_effs, axis=0)
+        mean_z = mx.mean(members, axis=0)
+        pooled = self.cross_entity_attend_slots(mean_z, members)
         return layer_norm_mlx(mean_z + pooled, self.xent_ln_gamma, self.xent_ln_beta)
 
     # --- 4. Minute-one semantic initialization ---
@@ -369,16 +438,6 @@ class ZStarModel(nn.Module):
     ) -> mx.array:
         inp = mx.concatenate([s_new, c_rel, g_t], axis=-1)
         return mx.tanh(linear_mlx(inp, self.init_w1, self.init_b1))
-
-    def cross_entity_init_subject(
-        self,
-        s_new: mx.array,
-        active_context_vecs: list[mx.array],
-        g_t: mx.array,
-    ) -> mx.array:
-        """Exact parity with `engine.rs::init_subject_from_meaning` using learned `xent.*`!"""
-        c_rel = self.cross_entity_attend(s_new, active_context_vecs)
-        return self.init_subject_from_meaning(s_new, c_rel, g_t)
 
     # --- 5. Continuous-time neural SSM + shared factor g_t ---
 
@@ -392,7 +451,6 @@ class ZStarModel(nn.Module):
         sigma_dt: mx.array,
         tau_g: mx.array | None = None,
     ) -> tuple[mx.array, mx.array]:
-        """Exact parity with `engine.rs::step_assertion` (`ssm_in = 3*d_z + d_g + 2`)!"""
         lam = softplus_mlx(self.ssm_log_lambda)
         f_dec = mx.exp(-lam * tau) * f_prev
         ssm_inp = mx.concatenate([f_dec, c_rel, u_t, g_prev, tau, sigma_dt], axis=-1)
@@ -430,7 +488,6 @@ class ZStarModel(nn.Module):
     # --- 7. Claim-order-permutation-equivariant FiLM CEGIS reasoner R_psi ---
 
     def reason_init(self, scope_z: mx.array, g_t: mx.array) -> mx.array:
-        """Exact parity with `rust/latent/src/reason.rs::RecurrentReasoner::init` -> `[B, M, d_h]`."""
         B = scope_z.shape[0]
         M = self.spec.max_hypotheses
         zg = mx.concatenate([scope_z, g_t], axis=-1)
@@ -452,7 +509,6 @@ class ZStarModel(nn.Module):
     def reason_step(
         self, h_hyps: mx.array, scope_z: mx.array, g_t: mx.array, fb_vec: mx.array
     ) -> tuple[mx.array, mx.array]:
-        """Exact parity with `rust/latent/src/reason.rs::RecurrentReasoner::step`."""
         B, M, _ = h_hyps.shape
         zg = mx.concatenate([scope_z, g_t], axis=-1)
         zg_exp = mx.broadcast_to(zg[:, None, :], (B, M, self.spec.d_z + self.spec.d_g))
@@ -472,19 +528,16 @@ class ZStarModel(nn.Module):
         last_quoted_mid: mx.array | None = None,
         has_quoted_mid: mx.array | None = None,
     ) -> mx.array:
-        """Exact parity with `rust/latent/src/reason.rs::hypothesis_subject_payout_f32`:
-        applies FiLM `(gamma, beta)` from `reas.film(h_hyps)` onto `z_eff` and projects through
-        `read.cash` -> `[B, M]` unbounded graded payouts in `R`!"""
         B, M, _ = h_hyps.shape
         d_z = self.spec.d_z
-        film = linear_mlx(h_hyps, self.reas_film_w, self.reas_film_b)  # [B, M, 2*d_z]
+        film = linear_mlx(h_hyps, self.reas_film_w, self.reas_film_b)
         gamma = mx.tanh(film[:, :, :d_z])
         beta = film[:, :, d_z:]
         z_exp = mx.broadcast_to(z_eff[:, None, :], (B, M, d_z))
         g_exp = mx.broadcast_to(g_t[:, None, :], (B, M, self.spec.d_g))
         z_mod = z_exp * (1.0 + gamma) + beta
         zg = mx.concatenate([z_mod, g_exp], axis=-1)
-        out = linear_mlx(zg, self.read_cash_w, self.read_cash_b)  # [B, M, 3]
+        out = linear_mlx(zg, self.read_cash_w, self.read_cash_b)
         delta = out[:, :, 0]
         if last_quoted_mid is None:
             return delta
@@ -498,7 +551,6 @@ class ZStarModel(nn.Module):
     def reason_proposal_outputs(
         self, weighted_h: mx.array, z_eff: mx.array, g_t: mx.array
     ) -> mx.array:
-        """Exact parity with `reason.rs::extract_proposal` (`reas.prop`) -> `[B, 2]`."""
         inp = mx.concatenate([weighted_h, z_eff, g_t], axis=-1)
         return linear_mlx(inp, self.reas_prop_w, self.reas_prop_b)
 
@@ -511,7 +563,6 @@ class ZStarModel(nn.Module):
         last_quoted_mid: mx.array | None = None,
         has_unit_mid: mx.array | None = None,
     ) -> mx.array:
-        """Exact parity with `engine.rs::fuse_prob_logit` (ZERO arbitrary `0.002/0.998` clamp!)."""
         zg = mx.concatenate([z_eff, g_t], axis=-1)
         out = linear_mlx(zg, self.read_prob_w, self.read_prob_b)
         delta_logit = out[..., 0]
@@ -534,7 +585,6 @@ class ZStarModel(nn.Module):
         last_quoted_mid: mx.array | None = None,
         has_quoted_mid: mx.array | None = None,
     ) -> tuple[mx.array, mx.array]:
-        """Exact parity with `engine.rs::subject_cash_interval` -> `(mid, half_width)` in `R`!"""
         zg = mx.concatenate([z_eff, g_t], axis=-1)
         out = linear_mlx(zg, self.read_cash_w, self.read_cash_b)
         delta = out[..., 0]
@@ -551,16 +601,13 @@ class ZStarModel(nn.Module):
     def read_semantic_logits(
         self, z_eff: mx.array, g_t: mx.array, label_vecs_z: mx.array
     ) -> mx.array:
-        """Exact parity with `engine.rs::score_semantic_distribution` (`read.sem.{wq, wk}`):
-        `z_eff: [..., d_z], g_t: [..., d_g], label_vecs_z: [C, d_z]` -> `[..., C]`."""
         zg = mx.concatenate([z_eff, g_t], axis=-1)
-        q = linear_mlx(zg, self.read_sem_wq_w, self.read_sem_wq_b)  # [..., d_z]
-        k = linear_mlx(label_vecs_z, self.read_sem_wk_w, self.read_sem_wk_b)  # [C, d_z]
+        q = linear_mlx(zg, self.read_sem_wq_w, self.read_sem_wq_b)
+        k = linear_mlx(label_vecs_z, self.read_sem_wk_w, self.read_sem_wk_b)
         scale = 1.0 / math.sqrt(float(self.spec.d_z))
         return (q @ mx.transpose(k)) * scale
 
     def read_time_log1p_secs(self, z_eff: mx.array, g_t: mx.array) -> mx.array:
-        """Exact parity with `engine.rs::subject_time_horizon_secs` (`expm1(out)` -> secs)."""
         zg = mx.concatenate([z_eff, g_t], axis=-1)
         raw = linear_mlx(zg, self.read_time_w, self.read_time_b)[..., 0]
         return softplus_mlx(raw)
@@ -570,7 +617,7 @@ class ZStarModel(nn.Module):
         return linear_mlx(inp, self.val_cont_w, self.val_cont_b)
 
     def ordered_named_tensors(self) -> list[tuple[str, mx.array]]:
-        """Exact 94 tensors in canonical order matching `rust/latent/src/bundle.rs`!"""
+        """Exact 99 tensors in canonical order matching `rust/latent/src/bundle.rs`!"""
         return [
             # 1. Source cross-block encoder (15)
             ("src.blk1.w", self.src_blk1_w),
@@ -616,7 +663,12 @@ class ZStarModel(nn.Module):
             ("enc.prov.gb", self.enc_prov_gb),
             ("enc.prov.bw", self.enc_prov_bw),
             ("enc.prov.bb", self.enc_prov_bb),
-            # 3. Shared live cross-entity attention xent.* (10)
+            # 3. Shared O(1) Induced Universe Memory + live cross-entity attention xent.* (15)
+            ("xent.induce", self.xent_induce),
+            ("xent.ind_wk.w", self.xent_ind_wk_w),
+            ("xent.ind_wk.b", self.xent_ind_wk_b),
+            ("xent.ind_wv.w", self.xent_ind_wv_w),
+            ("xent.ind_wv.b", self.xent_ind_wv_b),
             ("xent.wq.w", self.xent_wq_w),
             ("xent.wq.b", self.xent_wq_b),
             ("xent.wk.w", self.xent_wk_w),

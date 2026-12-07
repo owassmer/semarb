@@ -41,9 +41,9 @@ use tape::record::{Digest, Seq};
 
 use crate::bundle::{AuthorizedActivation, WeightBundle};
 use crate::math::{
-    check_finite, exact_rat_to_f32, f32_to_exact_rat, gelu, i128_to_f32, layer_norm, linear,
-    multi_head_attend, multi_head_attend_with_weights, sigmoid, sigmoid_scalar, softmax, softplus,
-    softplus_scalar, tanh_vec, usize_to_f32,
+    check_finite, exact_rat_to_f32, f32_to_exact_rat, f64_to_fixed_i128, gelu, i128_to_f32,
+    layer_norm, linear, multi_head_attend, multi_head_attend_with_weights, sigmoid, sigmoid_scalar,
+    softmax, softplus, softplus_scalar, tanh_vec, usize_to_f32,
 };
 use crate::query::{
     govern_answer, CheckedAnswerEnclosure, CheckedExactAnswer, DeskMove, DiscoveredScope,
@@ -51,7 +51,9 @@ use crate::query::{
     SemanticLabelCandidate,
 };
 use crate::reason::RecurrentReasoner;
-use crate::state::{EncodedSource, LatentState, SubjectFilterState, WorkspaceFact};
+use crate::state::{
+    EncodedSource, EntityMonoidContrib, LatentState, SubjectFilterState, WorkspaceFact,
+};
 use crate::LatentError;
 
 const LAYER_NORM_EPS: f32 = 1e-5;
@@ -350,31 +352,103 @@ pub(crate) fn cross_entity_attend_with_weights(
     Ok((out, weights))
 }
 
-/// Gather canonical permutation-invariant cross-entity context vectors `{S_k}_active U {z_j}_{j != exclude}`
-/// in deterministic `BTreeMap` order.
-fn gather_cross_entity_context(
-    state: &LatentState,
-    exclude_source: Option<&WriterScopedSourceId>,
-    exclude_subject: Option<&SubjectId>,
-) -> Vec<Vec<f32>> {
-    let mut ctx = Vec::new();
-    for (id, enc) in state.corpus.active_encoded_sources() {
-        if exclude_source != Some(id) {
-            ctx.push(enc.vec_z.clone());
+/// Compute one entity's exact fixed-point (`2^30`) learned-sharpness induced monoid contribution
+/// to the `M = spec.num_inducing` canonical universe slots (`xent.induce`, `xent.ind_wk`,
+/// `xent.ind_wv`).
+///
+/// Keys `k` are L2-normalized while `xent.induce` retains its learned per-slot/per-head norm as
+/// inverse temperature, smoothly bounded by the exact symmetric dyadic precision bound
+/// `B = 16 * ln(2)` (`exp(±B) = 2^{±16}`, giving `2^{32} ≈ 4.29e9 : 1` dynamic selectivity across
+/// 180,000+ markets while keeping 14 bits of exact `i128` integer precision at the floor and >50
+/// bits of `i128` overflow headroom at the ceiling!).
+pub(crate) fn compute_entity_monoid_contrib(
+    bundle: &WeightBundle,
+    vec_z: &[f32],
+) -> Result<EntityMonoidContrib, LatentError> {
+    let spec = bundle.spec();
+    let m_cnt = spec.num_inducing;
+    let h_cnt = spec.num_heads;
+    let d_z = spec.d_z;
+    let d_head = d_z / h_cnt;
+
+    let k = linear(
+        vec_z,
+        bundle.tensor("xent.ind_wk.w")?,
+        bundle.tensor("xent.ind_wk.b")?,
+    )?;
+    let v = linear(
+        vec_z,
+        bundle.tensor("xent.ind_wv.w")?,
+        bundle.tensor("xent.ind_wv.b")?,
+    )?;
+    let induce = bundle.tensor("xent.induce")?;
+    let sqrt_dh = f64::from(usize_to_f32(d_head)).sqrt();
+    let dyadic_cap = 16.0 * std::f64::consts::LN_2;
+    let eps = f64::from(LAYER_NORM_EPS);
+
+    let mut inv_norm_k = Vec::with_capacity(h_cnt);
+    for h in 0..h_cnt {
+        let base = h * d_head;
+        let mut sq = 0.0f64;
+        for d in 0..d_head {
+            let kf = f64::from(k[base + d]);
+            sq += kf * kf;
+        }
+        inv_norm_k.push(1.0 / (sq + eps).sqrt());
+    }
+
+    let mut num_scaled = vec![0i128; m_cnt * d_z];
+    let mut den_scaled = vec![0i128; m_cnt * h_cnt];
+
+    for m in 0..m_cnt {
+        for h in 0..h_cnt {
+            let h_base = h * d_head;
+            let ind_base = m * d_z + h_base;
+            let mut dot = 0.0f64;
+            for d in 0..d_head {
+                let ind_f = f64::from(induce[ind_base + d]);
+                let k_f = f64::from(k[h_base + d]);
+                dot += ind_f * k_f;
+            }
+            let raw = sqrt_dh * dot * inv_norm_k[h];
+            let logit = dyadic_cap * (raw / dyadic_cap).tanh();
+            let w = logit.exp();
+            den_scaled[m * h_cnt + h] = f64_to_fixed_i128(w)?;
+            for d in 0..d_head {
+                num_scaled[ind_base + d] = f64_to_fixed_i128(w * f64::from(v[h_base + d]))?;
+            }
         }
     }
-    for (subj, st) in &state.streams.subjects {
-        if exclude_subject != Some(subj) {
-            ctx.push(st.latent.clone());
-        }
-    }
-    ctx
+
+    Ok(EntityMonoidContrib {
+        num_scaled,
+        den_scaled,
+    })
 }
 
-/// **Live Read-Time Cross-Entity Contextualization:**
-/// Computes `z_eff(s, t) = LayerNorm_xent(z_s + CrossAttn_xent(z_s, {S_k}_active U {z_j}_{j != s}))`
-/// functionally from immutable `&LatentState` (preserving Eq. 2 non-disturbance & Eq. 4 permutation
-/// invariance while instantly propagating external shocks, source admissions, and withdrawals!).
+/// **$O(M \cdot d_z)$ Constant-Time Induced Universe Cross-Entity Attention:**
+/// Materializes the `M = spec.num_inducing` universe summary slots from `state.induced_bank`
+/// excluding optional `exclude_source` / `exclude_subject` by exact `i128` subtraction, then
+/// attends with full multi-head softmax (`xent.{wq, wk, wv, wo}`) over those `M` slots!
+pub(crate) fn cross_entity_attend_induced(
+    bundle: &WeightBundle,
+    state: &LatentState,
+    query_z: &[f32],
+    exclude_source: Option<&WriterScopedSourceId>,
+    exclude_subject: Option<&SubjectId>,
+) -> Result<(Vec<f32>, Vec<f32>), LatentError> {
+    let Some(slots) = state
+        .induced_bank
+        .materialize_slots(exclude_source, exclude_subject)?
+    else {
+        return Ok((query_z.to_vec(), Vec::new()));
+    };
+    cross_entity_attend_with_weights(bundle, query_z, &slots)
+}
+
+/// **Live Read-Time $O(M \cdot d_z)$ Cross-Entity Contextualization:**
+/// Computes `z_eff(s, t) = LayerNorm_xent(z_s + CrossAttn_xent(z_s, U_t^{(-s)}))` functionally
+/// from immutable `&LatentState` in constant time regardless of universe cardinality (`N = 180k+`)!
 pub(crate) fn contextualize_subject_latent(
     bundle: &WeightBundle,
     state: &LatentState,
@@ -385,11 +459,10 @@ pub(crate) fn contextualize_subject_latent(
         Some(st) => st.latent.clone(),
         None => vec![0.0f32; spec.d_z],
     };
-    let ctx = gather_cross_entity_context(state, None, Some(subject));
-    if ctx.is_empty() {
+    let Some(slots) = state.induced_bank.materialize_slots(None, Some(subject))? else {
         return Ok(z_s);
-    }
-    let (c_rel, _) = cross_entity_attend_with_weights(bundle, &z_s, &ctx)?;
+    };
+    let (c_rel, _) = cross_entity_attend_with_weights(bundle, &z_s, &slots)?;
     let mut resid = Vec::with_capacity(spec.d_z);
     for i in 0..spec.d_z {
         resid.push(z_s[i] + c_rel[i]);
@@ -559,41 +632,20 @@ impl LatentEngine {
     /// Encode ANY sealed [`PermittedAssertion`] + [`PermittedCoverageSummary`] losslessly through
     /// its dedicated orthogonal typed ingress encoder (`enc.book`, `enc.s1`, `enc.cash`, `enc.exec`,
     /// `enc.ref`) modulated by `enc.prov` FiLM -> `(u_t in R^{d_z}, Option<quoted_mid in R>)`!
+    ///
+    /// Uses `prev_quoted_mid` (from `SubjectFilterState`) to compute scale-invariant signed price
+    /// innovations `asinh(price - anchor)` on `enc.book` and `enc.ref` (`ReferenceQuote`), so
+    /// high-frequency basis-point shocks on `$90k` assets carry full signal instead of drowning in
+    /// `asinh(90000)`.
     pub fn encode_assertion_embedding(
         &self,
         assertion: &PermittedAssertion,
         coverage: &PermittedCoverageSummary,
+        prev_quoted_mid: Option<f32>,
     ) -> Result<(Vec<f32>, Option<f32>), LatentError> {
         let spec = self.bundle.spec();
         let (u_payload, quoted_mid) = match assertion.content() {
             AssertionContent::OrderBookSnapshot { bids, asks, .. } => {
-                let mut tokens: Vec<[f32; 5]> =
-                    Vec::with_capacity((bids.len() + asks.len()).max(1));
-                for (rank, &(p, s)) in bids.iter().enumerate() {
-                    let pf = exact_rat_to_f32(p)?;
-                    let sf = exact_rat_to_f32(s)?.max(0.0);
-                    tokens.push([
-                        1.0,
-                        pf.asinh(),
-                        (1.0 + sf).ln(),
-                        (1.0 + usize_to_f32(rank)).ln(),
-                        0.0,
-                    ]);
-                }
-                for (rank, &(p, s)) in asks.iter().enumerate() {
-                    let pf = exact_rat_to_f32(p)?;
-                    let sf = exact_rat_to_f32(s)?.max(0.0);
-                    tokens.push([
-                        -1.0,
-                        pf.asinh(),
-                        (1.0 + sf).ln(),
-                        (1.0 + usize_to_f32(rank)).ln(),
-                        0.0,
-                    ]);
-                }
-                if tokens.is_empty() {
-                    tokens.push([0.0; 5]);
-                }
                 let best_bid = bids
                     .first()
                     .map(|&(p, _)| exact_rat_to_f32(p))
@@ -608,6 +660,42 @@ impl LatentEngine {
                     (None, Some(a)) => Some(a),
                     (None, None) => None,
                 };
+                let anchor = match prev_quoted_mid {
+                    Some(prev) if prev.is_finite() => prev,
+                    Some(_) | None => match mid {
+                        Some(m) if m.is_finite() => m,
+                        Some(_) | None => 0.0,
+                    },
+                };
+                let mut tokens: Vec<[f32; 6]> =
+                    Vec::with_capacity((bids.len() + asks.len()).max(1));
+                for (rank, &(p, s)) in bids.iter().enumerate() {
+                    let pf = exact_rat_to_f32(p)?;
+                    let sf = exact_rat_to_f32(s)?.max(0.0);
+                    tokens.push([
+                        1.0,
+                        pf.asinh(),
+                        (pf - anchor).asinh(),
+                        (1.0 + sf).ln(),
+                        (1.0 + usize_to_f32(rank)).ln(),
+                        0.0,
+                    ]);
+                }
+                for (rank, &(p, s)) in asks.iter().enumerate() {
+                    let pf = exact_rat_to_f32(p)?;
+                    let sf = exact_rat_to_f32(s)?.max(0.0);
+                    tokens.push([
+                        -1.0,
+                        pf.asinh(),
+                        (pf - anchor).asinh(),
+                        (1.0 + sf).ln(),
+                        (1.0 + usize_to_f32(rank)).ln(),
+                        0.0,
+                    ]);
+                }
+                if tokens.is_empty() {
+                    tokens.push([0.0; 6]);
+                }
                 (self.encode_book_tokens(&tokens)?, mid)
             }
             AssertionContent::OrderBookLevel { side, price, size } => {
@@ -617,7 +705,18 @@ impl LatentEngine {
                     BookSide::Bid => 1.0,
                     BookSide::Ask => -1.0,
                 };
-                let tok = [[side_sign, pf.asinh(), (1.0 + sf).ln(), 0.0, 0.0]];
+                let anchor = match prev_quoted_mid {
+                    Some(prev) if prev.is_finite() => prev,
+                    Some(_) | None => pf,
+                };
+                let tok = [[
+                    side_sign,
+                    pf.asinh(),
+                    (pf - anchor).asinh(),
+                    (1.0 + sf).ln(),
+                    0.0,
+                    0.0,
+                ]];
                 (self.encode_book_tokens(&tok)?, Some(pf))
             }
             AssertionContent::TradePrint {
@@ -632,7 +731,18 @@ impl LatentEngine {
                     Some(TradeSide::Sell) => -1.0,
                     None => 0.0,
                 };
-                let tok = [[side_sign, pf.asinh(), (1.0 + sf).ln(), 0.0, 1.0]];
+                let anchor = match prev_quoted_mid {
+                    Some(prev) if prev.is_finite() => prev,
+                    Some(_) | None => pf,
+                };
+                let tok = [[
+                    side_sign,
+                    pf.asinh(),
+                    (pf - anchor).asinh(),
+                    (1.0 + sf).ln(),
+                    0.0,
+                    1.0,
+                ]];
                 (self.encode_book_tokens(&tok)?, Some(pf))
             }
             AssertionContent::SystemOneReply { .. } => {
@@ -789,7 +899,30 @@ impl LatentEngine {
             }
             AssertionContent::ReferenceQuote { value, .. } => {
                 let vf = exact_rat_to_f32(*value)?;
-                let x = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, vf.asinh(), 0.0, 0.0, 0.0];
+                let (innov_asinh, rel_ret_asinh, has_prev) = match prev_quoted_mid {
+                    Some(prev) if prev.is_finite() => {
+                        let dv = vf - prev;
+                        let rel = if prev.abs() > 0.0 {
+                            dv / prev.abs()
+                        } else {
+                            0.0
+                        };
+                        (dv.asinh(), rel.asinh(), 1.0)
+                    }
+                    Some(_) | None => (0.0, 0.0, 0.0),
+                };
+                let x = [
+                    0.0,
+                    0.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    vf.asinh(),
+                    innov_asinh,
+                    rel_ret_asinh,
+                    has_prev,
+                ];
                 (self.encode_ref_vec(&x)?, Some(vf))
             }
             AssertionContent::CoverageUpdate { checkpoint, .. } => {
@@ -855,6 +988,25 @@ impl LatentEngine {
                 let x = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, p, 1.0, 0.0, 0.0];
                 (self.encode_ref_vec(&x)?, None)
             }
+            AssertionContent::ExactCoreVerdict {
+                verified_lower_bound,
+                verified_upper_bound,
+                witness_payout_vector,
+                ..
+            } => {
+                if !witness_payout_vector.is_empty() {
+                    (self.encode_cash_set(witness_payout_vector)?, None)
+                } else {
+                    let mut bounds = Vec::new();
+                    if let Some(lo) = verified_lower_bound {
+                        bounds.push(*lo);
+                    }
+                    if let Some(hi) = verified_upper_bound {
+                        bounds.push(*hi);
+                    }
+                    (self.encode_cash_set(&bounds)?, None)
+                }
+            }
             AssertionContent::WeightActivationAuthorization { .. }
             | AssertionContent::TransformAttestation { .. }
             | AssertionContent::ForecastIssuance { .. } => {
@@ -909,7 +1061,7 @@ impl LatentEngine {
         Ok((u_t, quoted_mid))
     }
 
-    fn encode_book_tokens(&self, tokens: &[[f32; 5]]) -> Result<Vec<f32>, LatentError> {
+    fn encode_book_tokens(&self, tokens: &[[f32; 6]]) -> Result<Vec<f32>, LatentError> {
         let w1 = self.bundle.tensor("enc.book.w1")?;
         let b1 = self.bundle.tensor("enc.book.b1")?;
         let pool_q = self.bundle.tensor("enc.book.pool_q")?;
@@ -1011,6 +1163,7 @@ impl LatentEngine {
             });
         }
         let vec_z = self.encode_source_blocks(&semantic_blocks)?;
+        let contrib = compute_entity_monoid_contrib(&self.bundle, &vec_z)?;
         let binding_id = binding.id.clone();
         state
             .corpus
@@ -1025,6 +1178,9 @@ impl LatentEngine {
                 vec_z,
             },
         );
+        state
+            .induced_bank
+            .upsert_source(binding_id.clone(), contrib)?;
         state.workspace.insert_checked(WorkspaceFact {
             fact_id: format!(
                 "corpus:{}/{}/{}",
@@ -1106,8 +1262,13 @@ impl LatentEngine {
             });
         };
         let s_new = enc.vec_z.clone();
-        let ctx = gather_cross_entity_context(state, Some(governing_source), Some(&subject));
-        let (c_rel, _) = cross_entity_attend_with_weights(&self.bundle, &s_new, &ctx)?;
+        let (c_rel, _) = cross_entity_attend_induced(
+            &self.bundle,
+            state,
+            &s_new,
+            Some(governing_source),
+            Some(&subject),
+        )?;
 
         let mut inp = Vec::with_capacity(2 * spec.d_z + spec.d_g);
         inp.extend_from_slice(&s_new);
@@ -1121,11 +1282,12 @@ impl LatentEngine {
 
         let init_var =
             self.learned_dynamics_variance(&f_init, &state.streams.market_factor, 0.0)?;
+        let subj_contrib = compute_entity_monoid_contrib(&self.bundle, &f_init)?;
         state
             .corpus
             .link_subject_source(subject.clone(), governing_source.clone())?;
         state.streams.subjects.insert(
-            subject,
+            subject.clone(),
             SubjectFilterState {
                 latent: f_init,
                 uncertainty_var: init_var,
@@ -1135,6 +1297,7 @@ impl LatentEngine {
                 update_count: 0,
             },
         );
+        state.induced_bank.upsert_subject(subject, subj_contrib)?;
         Ok(())
     }
 
@@ -1170,6 +1333,7 @@ impl LatentEngine {
                     assertion.exposed_at_permitted_step(),
                     reason,
                 )?;
+                state.induced_bank.remove_source(&sid)?;
             }
         }
         let spec = self.bundle.spec();
@@ -1189,6 +1353,7 @@ impl LatentEngine {
                 let zero_z = vec![0.0f32; spec.d_z];
                 let init_var =
                     self.learned_dynamics_variance(&zero_z, &state.streams.market_factor, 0.0)?;
+                let zero_contrib = compute_entity_monoid_contrib(&self.bundle, &zero_z)?;
                 state.streams.subjects.insert(
                     assertion.subject().clone(),
                     SubjectFilterState {
@@ -1200,10 +1365,11 @@ impl LatentEngine {
                         update_count: 0,
                     },
                 );
+                state
+                    .induced_bank
+                    .upsert_subject(assertion.subject().clone(), zero_contrib)?;
             }
         }
-
-        let (u_t, quoted_mid) = self.encode_assertion_embedding(assertion, coverage)?;
 
         let prev_subject = state
             .streams
@@ -1211,6 +1377,9 @@ impl LatentEngine {
             .get(assertion.subject())
             .expect("subject initialized above")
             .clone();
+
+        let (u_t, quoted_mid) =
+            self.encode_assertion_embedding(assertion, coverage, prev_subject.last_quoted_mid)?;
 
         let (tau, sigma_dt) = elapsed_tau_and_sigma(
             prev_subject.last_instant.as_ref(),
@@ -1224,9 +1393,14 @@ impl LatentEngine {
             f_decayed.push((-lambda[i] * tau).exp() * prev_subject.latent[i]);
         }
 
-        // Live cross-entity attention `c_rel` over all co-active sources & sibling subjects!
-        let ctx = gather_cross_entity_context(state, None, Some(assertion.subject()));
-        let (c_rel, _) = cross_entity_attend_with_weights(&self.bundle, &f_decayed, &ctx)?;
+        // Live O(M * d_z) induced cross-entity attention `c_rel` over ALL co-active sources & sibling subjects!
+        let (c_rel, _) = cross_entity_attend_induced(
+            &self.bundle,
+            state,
+            &f_decayed,
+            None,
+            Some(assertion.subject()),
+        )?;
 
         let mut ssm_inp = Vec::with_capacity(3 * spec.d_z + spec.d_g + 2);
         ssm_inp.extend_from_slice(&f_decayed);
@@ -1291,6 +1465,7 @@ impl LatentEngine {
             state.streams.last_global_instant = Some(inst.clone());
         }
 
+        let next_contrib = compute_entity_monoid_contrib(&self.bundle, &f_next)?;
         let updated_subject = SubjectFilterState {
             latent: f_next,
             uncertainty_var: var_next,
@@ -1306,6 +1481,9 @@ impl LatentEngine {
             .streams
             .subjects
             .insert(assertion.subject().clone(), updated_subject);
+        state
+            .induced_bank
+            .upsert_subject(assertion.subject().clone(), next_contrib)?;
 
         state.permitted_step = assertion.exposed_at_permitted_step();
         state.active_coverage = coverage.clone();
@@ -1316,6 +1494,9 @@ impl LatentEngine {
             AssertionContent::AccountStatement {
                 statement_digest, ..
             } => *statement_digest,
+            AssertionContent::ExactCoreVerdict {
+                proposal_digest, ..
+            } => *proposal_digest,
             AssertionContent::Scalar(_)
             | AssertionContent::CashCompletion { .. }
             | AssertionContent::Settlement { .. }
@@ -1988,44 +2169,57 @@ impl LatentEngine {
                 let mut related_sources: BTreeSet<WriterScopedSourceId> = BTreeSet::new();
                 related_sources.insert(governing_source.clone());
 
-                let mut cand_vecs: Vec<Vec<f32>> = Vec::new();
-                let mut cand_sources: Vec<Option<WriterScopedSourceId>> = Vec::new();
-                let mut cand_subjects: Vec<Option<SubjectId>> = Vec::new();
-                for (other_src, enc) in state.corpus.active_encoded_sources() {
-                    if other_src != governing_source {
-                        cand_vecs.push(enc.vec_z.clone());
-                        cand_sources.push(Some(other_src.clone()));
-                        cand_subjects.push(None);
-                    }
-                }
-                for (other_subj, st) in &state.streams.subjects {
-                    if other_subj != listing {
-                        cand_vecs.push(st.latent.clone());
-                        cand_sources.push(None);
-                        cand_subjects.push(Some(other_subj.clone()));
-                    }
-                }
-                let max_attn = if cand_vecs.is_empty() {
-                    0.0f32
-                } else {
-                    let (_, weights) =
-                        cross_entity_attend_with_weights(&self.bundle, anchor, &cand_vecs)?;
-                    let mut peak = 0.0f32;
-                    for (idx, &w) in weights.iter().enumerate() {
-                        if w > peak {
-                            peak = w;
-                        }
-                        if w > 0.0 {
-                            if let Some(ref sid) = cand_sources[idx] {
-                                related_sources.insert(sid.clone());
+                // Exact O(N * M) Chapman-Kolmogorov 2-hop learned attention `A(q -> e) = sum_m beta_m(q) * alpha_{m -> e}`
+                // directly from trained `xent` weights (ZERO cosine similarity proxy!).
+                let (_, beta) = cross_entity_attend_induced(
+                    &self.bundle,
+                    state,
+                    anchor,
+                    Some(governing_source),
+                    Some(listing),
+                )?;
+                let mut peak = 0.0f32;
+                if !beta.is_empty() {
+                    for (other_src, c) in &state.induced_bank.source_contribs {
+                        if other_src != governing_source {
+                            let alpha = state.induced_bank.stage1_attention_share(
+                                c,
+                                Some(governing_source),
+                                Some(listing),
+                            )?;
+                            let mut w = 0.0f32;
+                            for (&b_m, &a_m) in beta.iter().zip(alpha.iter()) {
+                                w += b_m * a_m;
                             }
-                            if let Some(ref subj) = cand_subjects[idx] {
-                                related_subjects_set.insert(subj.clone());
+                            if w > peak {
+                                peak = w;
+                            }
+                            if w > 0.0 {
+                                related_sources.insert(other_src.clone());
                             }
                         }
                     }
-                    peak.clamp(0.0, 1.0)
-                };
+                    for (other_subj, c) in &state.induced_bank.subject_contribs {
+                        if other_subj != listing {
+                            let alpha = state.induced_bank.stage1_attention_share(
+                                c,
+                                Some(governing_source),
+                                Some(listing),
+                            )?;
+                            let mut w = 0.0f32;
+                            for (&b_m, &a_m) in beta.iter().zip(alpha.iter()) {
+                                w += b_m * a_m;
+                            }
+                            if w > peak {
+                                peak = w;
+                            }
+                            if w > 0.0 {
+                                related_subjects_set.insert(other_subj.clone());
+                            }
+                        }
+                    }
+                }
+                let max_attn = peak.clamp(0.0, 1.0);
                 for (subj, src_set) in &state.corpus.subject_sources {
                     if src_set.iter().any(|sid| related_sources.contains(sid)) {
                         related_subjects_set.insert(subj.clone());
@@ -2055,40 +2249,39 @@ impl LatentEngine {
                 let mut related_sources: BTreeSet<WriterScopedSourceId> = BTreeSet::new();
                 related_sources.insert(version.clone());
 
-                let mut cand_vecs: Vec<Vec<f32>> = Vec::new();
-                let mut cand_sources: Vec<Option<WriterScopedSourceId>> = Vec::new();
-                let mut cand_subjects: Vec<Option<SubjectId>> = Vec::new();
-                for (other_src, other_enc) in state.corpus.active_encoded_sources() {
-                    cand_vecs.push(other_enc.vec_z.clone());
-                    cand_sources.push(Some(other_src.clone()));
-                    cand_subjects.push(None);
-                }
-                for (subj, st) in &state.streams.subjects {
-                    cand_vecs.push(st.latent.clone());
-                    cand_sources.push(None);
-                    cand_subjects.push(Some(subj.clone()));
-                }
-                let peak_attn = if cand_vecs.is_empty() {
-                    0.0f32
-                } else {
-                    let (_, weights) =
-                        cross_entity_attend_with_weights(&self.bundle, &enc.vec_z, &cand_vecs)?;
-                    let mut peak = 0.0f32;
-                    for (idx, &w) in weights.iter().enumerate() {
+                // Exact O(N * M) Chapman-Kolmogorov 2-hop learned attention `A(src -> e) = sum_m beta_m(src) * alpha_{m -> e}`!
+                let (_, beta) =
+                    cross_entity_attend_induced(&self.bundle, state, &enc.vec_z, None, None)?;
+                let mut peak = 0.0f32;
+                if !beta.is_empty() {
+                    for (other_src, c) in &state.induced_bank.source_contribs {
+                        let alpha = state.induced_bank.stage1_attention_share(c, None, None)?;
+                        let mut w = 0.0f32;
+                        for (&b_m, &a_m) in beta.iter().zip(alpha.iter()) {
+                            w += b_m * a_m;
+                        }
                         if w > peak {
                             peak = w;
                         }
                         if w > 0.0 {
-                            if let Some(ref sid) = cand_sources[idx] {
-                                related_sources.insert(sid.clone());
-                            }
-                            if let Some(ref subj) = cand_subjects[idx] {
-                                touched.insert(subj.clone());
-                            }
+                            related_sources.insert(other_src.clone());
                         }
                     }
-                    peak.clamp(0.0, 1.0)
-                };
+                    for (subj, c) in &state.induced_bank.subject_contribs {
+                        let alpha = state.induced_bank.stage1_attention_share(c, None, None)?;
+                        let mut w = 0.0f32;
+                        for (&b_m, &a_m) in beta.iter().zip(alpha.iter()) {
+                            w += b_m * a_m;
+                        }
+                        if w > peak {
+                            peak = w;
+                        }
+                        if w > 0.0 {
+                            touched.insert(subj.clone());
+                        }
+                    }
+                }
+                let peak_attn = peak.clamp(0.0, 1.0);
                 for (subj, src_set) in &state.corpus.subject_sources {
                     if src_set.iter().any(|sid| related_sources.contains(sid)) {
                         touched.insert(subj.clone());
@@ -2113,11 +2306,16 @@ impl LatentEngine {
                     focus.clone()
                 };
                 if !candidates.is_empty() {
+                    // Exact O(N * M) Chapman-Kolmogorov 2-hop learned self-attention mass of the
+                    // focus cohort `C`: `A(C -> C) = sum_m mean_{q in C}(beta_m(q)) * sum_{e in C}(alpha_{m -> e})`
+                    // (ZERO O(N^2) pairs and ZERO cosine similarity proxy!).
+                    let m_cnt = self.bundle.spec().num_inducing;
                     let mut total_div = 0.0f32;
-                    let mut z_effs = Vec::with_capacity(candidates.len());
+                    let mut mean_beta = vec![0.0f32; m_cnt];
+                    let mut total_alpha_in_cohort = vec![0.0f32; m_cnt];
+                    let inv_n = 1.0f32 / usize_to_f32(candidates.len());
                     for s_i in &candidates {
                         let p_i = self.subject_probability_f32(state, s_i)?;
-                        z_effs.push(contextualize_subject_latent(&self.bundle, state, s_i)?);
                         if let Some(st_i) = state.streams.subjects.get(s_i) {
                             if let Some(px) = st_i.last_quoted_mid {
                                 if px > 0.0 && px < 1.0 {
@@ -2125,29 +2323,27 @@ impl LatentEngine {
                                 }
                             }
                         }
-                    }
-                    let coupling = if z_effs.len() > 1 {
-                        let mut peak_sum = 0.0f32;
-                        for i in 0..z_effs.len() {
-                            let others: Vec<Vec<f32>> = z_effs
-                                .iter()
-                                .enumerate()
-                                .filter_map(|(j, v)| if j != i { Some(v.clone()) } else { None })
-                                .collect();
-                            let (_, weights) = cross_entity_attend_with_weights(
-                                &self.bundle,
-                                &z_effs[i],
-                                &others,
-                            )?;
-                            let mut max_w = 0.0f32;
-                            for &w in &weights {
-                                if w > max_w {
-                                    max_w = w;
-                                }
-                            }
-                            peak_sum += max_w;
+                        let z_eff = contextualize_subject_latent(&self.bundle, state, s_i)?;
+                        let (_, beta_i) =
+                            cross_entity_attend_induced(&self.bundle, state, &z_eff, None, None)?;
+                        for (acc, &b_m) in mean_beta.iter_mut().zip(beta_i.iter()) {
+                            *acc += b_m * inv_n;
                         }
-                        (peak_sum / usize_to_f32(z_effs.len())).clamp(0.0, 1.0)
+                        if let Some(c) = state.induced_bank.subject_contribs.get(s_i) {
+                            let alpha_i =
+                                state.induced_bank.stage1_attention_share(c, None, None)?;
+                            for (acc, &a_m) in total_alpha_in_cohort.iter_mut().zip(alpha_i.iter())
+                            {
+                                *acc += a_m;
+                            }
+                        }
+                    }
+                    let mut self_attn_mass = 0.0f32;
+                    for (&b_m, &a_m) in mean_beta.iter().zip(total_alpha_in_cohort.iter()) {
+                        self_attn_mass += b_m * a_m;
+                    }
+                    let coupling = if candidates.len() > 1 {
+                        self_attn_mass.clamp(0.0, 1.0)
                     } else {
                         1.0
                     };
@@ -2211,7 +2407,13 @@ impl LatentEngine {
             self.bundle.tensor("val.cont.b")?,
         )?;
         let cv = f32_to_exact_rat(out[0], 1_000_000)?;
-        let velocity = f32_to_exact_rat(softplus_scalar(out[1]), 1_000_000)?;
+        let vel_raw = softplus_scalar(out[1]).exp_m1();
+        if !vel_raw.is_finite() || vel_raw < 0.0 {
+            return Err(LatentError::NonFiniteValue {
+                detail: format!("non-finite or negative predicted capital velocity: {vel_raw}"),
+            });
+        }
+        let velocity = f32_to_exact_rat(vel_raw, 1_000_000)?;
         Ok((cv, velocity))
     }
 
@@ -2467,6 +2669,7 @@ fn apply_causal_meta_transition(
         | AssertionContent::OrderEvent { .. }
         | AssertionContent::FillPosting { .. }
         | AssertionContent::ForecastIssuance { .. }
-        | AssertionContent::LawFamilyAtomBound { .. } => {}
+        | AssertionContent::LawFamilyAtomBound { .. }
+        | AssertionContent::ExactCoreVerdict { .. } => {}
     }
 }

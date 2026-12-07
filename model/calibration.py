@@ -346,3 +346,186 @@ def trajectory_worst_prefix_downside_upper_bound(
             raise ValueError(f"Law {law.law_id} probabilities sum to {p_sum} != 1")
         exps.append(exp_val)
     return max(exps) + downside_lipschitz * wasserstein_radius
+
+
+def _floor_on_grid(r: Fraction, grid: int) -> Fraction:
+    return Fraction((r.numerator * grid) // r.denominator, grid)
+
+
+def _ceil_on_grid(r: Fraction, grid: int) -> Fraction:
+    num = r.numerator * grid
+    den = r.denominator
+    q = -((-num) // den)
+    return Fraction(q, grid)
+
+
+def _exact_ln_series_near_one(x: Fraction) -> tuple[Fraction, Fraction]:
+    """Exact mirror of `rust/dataset/src/scoring.rs::exact_ln_series_near_one` (`x in [1, 5/4]`)."""
+    if x == Fraction(1, 1):
+        return Fraction(0, 1), Fraction(0, 1)
+    g = 1_000_000
+    x_lo = max(Fraction(1, 1), _floor_on_grid(x, g))
+    x_hi = _ceil_on_grid(x, g)
+    t_lo = _floor_on_grid((x_lo - 1) / (x_lo + 1), g)
+    t_hi = _ceil_on_grid((x_hi - 1) / (x_hi + 1), g)
+
+    t_lo_3 = _floor_on_grid(t_lo * t_lo * t_lo, g)
+    lo = Fraction(2, 1) * (t_lo + _floor_on_grid(t_lo_3 / 3, g))
+
+    t_hi_2 = _ceil_on_grid(t_hi * t_hi, g)
+    t_hi_3 = _ceil_on_grid(t_hi_2 * t_hi, g)
+    t_hi_5 = _ceil_on_grid(t_hi_3 * t_hi_2, g)
+    rem = _ceil_on_grid((Fraction(2, 1) * t_hi_5) / (Fraction(5, 1) * (Fraction(1, 1) - t_hi_2)), g)
+    hi = Fraction(2, 1) * (t_hi + _ceil_on_grid(t_hi_3 / 3, g)) + rem
+    return _floor_on_grid(lo, g), _ceil_on_grid(hi, g)
+
+
+def exact_ln_bounds(x: Fraction) -> tuple[Fraction, Fraction]:
+    """Exact outward-rounded rational bounds `(lo, hi)` with `lo <= ln(x) <= hi`, matching
+    `rust/dataset/src/scoring.rs::exact_ln_bounds` bit-for-bit!"""
+    if x <= 0:
+        raise ValueError(f"exact_ln_bounds requires x > 0, got {x}")
+    if x == 1:
+        return Fraction(0, 1), Fraction(0, 1)
+    if x < 1:
+        lo, hi = exact_ln_bounds(Fraction(1, 1) / x)
+        return -hi, -lo
+    two = Fraction(2, 1)
+    five_fourths = Fraction(5, 4)
+    k2 = 0
+    while x > two:
+        x = x / two
+        k2 += 1
+    k54 = 0
+    while x > five_fourths:
+        x = x / five_fourths
+        k54 += 1
+    lo, hi = _exact_ln_series_near_one(x)
+    if k54 > 0:
+        ln54_lo, ln54_hi = _exact_ln_series_near_one(five_fourths)
+        lo += k54 * ln54_lo
+        hi += k54 * ln54_hi
+    if k2 > 0:
+        ln54_lo, ln54_hi = _exact_ln_series_near_one(five_fourths)
+        ln128_lo, ln128_hi = _exact_ln_series_near_one(Fraction(128, 125))
+        lo += k2 * (3 * ln54_lo + ln128_lo)
+        hi += k2 * (3 * ln54_hi + ln128_hi)
+    out_grid = 1_000_000_000
+    return _floor_on_grid(lo, out_grid), _ceil_on_grid(hi, out_grid)
+
+
+def compute_exact_grow_escrow_e_value(
+    probs: Sequence[float],
+    baseline_prices: Sequence[float | None],
+    outcomes: Sequence[float | None],
+    *,
+    grid: int = 1_000_000,
+) -> Fraction | None:
+    """Exact GROW-optimal Radon-Nikodym likelihood-ratio e-value `prod_t (p_model(y_t) / p_mkt(y_t))`
+    over all resolved binary OOS rows with a market touch `p_mkt in (0, 1)` (ZERO arbitrary mixing
+    constants: `E_{p_mkt}[p_model(Y) / p_mkt(Y)] == 1` identically!)."""
+    wealth = Fraction(1, 1)
+    used = 0
+    for p_f, b_f, y_f in zip(probs, baseline_prices, outcomes):
+        if y_f is None or b_f is None:
+            continue
+        if y_f not in (0.0, 1.0):
+            continue
+        p_m = rat_from_float(float(b_f), denom=grid)
+        p_q = rat_from_float(float(p_f), denom=grid)
+        if not (0 < p_m < 1) or not (0 < p_q < 1):
+            continue
+        if y_f == 1.0:
+            factor = p_q / p_m
+        else:
+            factor = (Fraction(1, 1) - p_q) / (Fraction(1, 1) - p_m)
+        wealth = _floor_on_grid(wealth * factor, grid)
+        used += 1
+    return wealth if used > 0 else None
+
+
+def compute_exact_kl_ball_certificate(
+    *,
+    outcomes: Sequence[float | None],
+    pred_yes_probs: Sequence[float],
+    scope_id: str,
+    population_id: str,
+    survival_alpha: Fraction = Fraction(1, 20),
+) -> dict[str, object] | None:
+    """Mint an observation-verified `LikelihoodKlBallCertificate` payload matching
+    `rust/dataset/src/scoring.rs::LikelihoodKlBallCertificate::verified_from_observations`
+    inequality-for-inequality!
+
+    Returns `None` honestly whenever the resolved binary cohort has `0` samples, degenerate
+    `yes_count in {0, T}`, non-positive likelihoods, or fails the i.i.d. fixed-Bernoulli
+    candidate survival check (heterogeneous cohorts NEVER forge a fixed-Bernoulli KL ball!)."""
+    if not (0 < survival_alpha < 1) or not scope_id or not population_id:
+        return None
+    grid = 1_000_000
+    bin_outcomes: list[bool] = []
+    bin_probs: list[Fraction] = []
+    for y_f, p_f in zip(outcomes, pred_yes_probs):
+        if y_f is None or y_f not in (0.0, 1.0):
+            continue
+        p_r = rat_from_float(float(p_f), denom=grid)
+        if not (0 < p_r < 1):
+            return None
+        bin_outcomes.append(bool(y_f == 1.0))
+        bin_probs.append(p_r)
+
+    t_count = len(bin_outcomes)
+    yes_count = sum(1 for y in bin_outcomes if y)
+    if t_count == 0 or yes_count == 0 or yes_count == t_count:
+        return None
+
+    cand_yes_prob = Fraction(yes_count, t_count)
+    min_lik = Fraction(1, 1)
+    log_q_lo = Fraction(0, 1)
+    log_q_hi = Fraction(0, 1)
+    log_p_lo = Fraction(0, 1)
+
+    for y, p_yes in zip(bin_outcomes, bin_probs):
+        q_t = p_yes if y else (Fraction(1, 1) - p_yes)
+        p_t = cand_yes_prob if y else (Fraction(1, 1) - cand_yes_prob)
+        if q_t <= 0 or p_t <= 0:
+            return None
+        if q_t < min_lik:
+            min_lik = q_t
+        lq_lo, lq_hi = exact_ln_bounds(q_t)
+        log_q_lo = _floor_on_grid(log_q_lo + lq_lo, grid)
+        log_q_hi = _ceil_on_grid(log_q_hi + lq_hi, grid)
+        lp_lo, _ = exact_ln_bounds(p_t)
+        log_p_lo = _floor_on_grid(log_p_lo + lp_lo, grid)
+
+    no_count = t_count - yes_count
+    p_hat_no = Fraction(no_count, t_count)
+    _, ln_yes_hi = exact_ln_bounds(cand_yes_prob)
+    _, ln_no_hi = exact_ln_bounds(p_hat_no)
+    l_emp_hi = _ceil_on_grid(yes_count * ln_yes_hi + no_count * ln_no_hi, grid)
+
+    regret_upper = l_emp_hi - log_q_lo
+    log_regret_bound_r = max(Fraction(0, 1), _ceil_on_grid(regret_upper, grid))
+
+    inv_alpha = Fraction(1, 1) / survival_alpha
+    ln_inv_alpha_lo, ln_inv_alpha_hi = exact_ln_bounds(inv_alpha)
+    if (log_q_hi - log_p_lo) > ln_inv_alpha_lo:
+        # Honest refusal: predictor rejected the fixed Bernoulli candidate at level alpha!
+        return None
+
+    kl_radius_upper_rho = _ceil_on_grid((ln_inv_alpha_hi + log_regret_bound_r) / t_count, grid)
+
+    def _rstr(r: Fraction) -> str:
+        return f"{r.numerator}/{r.denominator}"
+
+    return {
+        "outcomes": bin_outcomes,
+        "pred_yes_probs": [_rstr(p) for p in bin_probs],
+        "cand_yes_prob": _rstr(cand_yes_prob),
+        "sample_count_t": t_count,
+        "min_observed_likelihood": _rstr(min_lik),
+        "log_regret_bound_r": _rstr(log_regret_bound_r),
+        "survival_alpha": _rstr(survival_alpha),
+        "kl_radius_upper_rho": _rstr(kl_radius_upper_rho),
+        "scope_id": scope_id,
+        "population_id": population_id,
+    }

@@ -207,7 +207,7 @@ class TypedIngressItem:
     """Lossless orthogonal typed ingress matching `rust/latent/src/engine.rs::encode_assertion_embedding`!"""
 
     family: str  # "book" | "s1" | "cash" | "exec" | "ref"
-    tokens: np.ndarray  # float32: [L, 5] | [K, 4] | [N, 3] | [8] | [10]
+    tokens: np.ndarray  # float32: [L, 6] | [K, 4] | [N, 3] | [8] | [10]
     prov_vec: np.ndarray  # float32: [8]
     quoted_mid: float | None
 
@@ -215,6 +215,8 @@ class TypedIngressItem:
 def extract_typed_ingress(
     assertion: dict[str, Any],
     coverage: dict[str, Any],
+    *,
+    prev_quoted_mid: float | None = None,
 ) -> TypedIngressItem:
     """Exact mirror of `rust/latent/src/engine.rs::encode_assertion_embedding` (ZERO `d_obs=32` packing!)."""
     content = assertion["content"]
@@ -224,17 +226,6 @@ def extract_typed_ingress(
     if kind == "OrderBookSnapshot":
         bids = content.get("bids") or []
         asks = content.get("asks") or []
-        rows: list[list[float]] = []
-        for rank, lvl in enumerate(bids):
-            pf = float(parse_exact_rat(lvl[0]))
-            sf = max(0.0, float(parse_exact_rat(lvl[1])))
-            rows.append([1.0, math.asinh(pf), math.log1p(sf), math.log1p(rank), 0.0])
-        for rank, lvl in enumerate(asks):
-            pf = float(parse_exact_rat(lvl[0]))
-            sf = max(0.0, float(parse_exact_rat(lvl[1])))
-            rows.append([-1.0, math.asinh(pf), math.log1p(sf), math.log1p(rank), 0.0])
-        if not rows:
-            rows.append([0.0, 0.0, 0.0, 0.0, 0.0])
         best_bid = float(parse_exact_rat(bids[0][0])) if bids else None
         best_ask = float(parse_exact_rat(asks[0][0])) if asks else None
         if best_bid is not None and best_ask is not None:
@@ -243,6 +234,23 @@ def extract_typed_ingress(
             quoted_mid = best_bid
         elif best_ask is not None:
             quoted_mid = best_ask
+        if prev_quoted_mid is not None and math.isfinite(prev_quoted_mid):
+            anchor = float(prev_quoted_mid)
+        elif quoted_mid is not None and math.isfinite(quoted_mid):
+            anchor = float(quoted_mid)
+        else:
+            anchor = 0.0
+        rows: list[list[float]] = []
+        for rank, lvl in enumerate(bids):
+            pf = float(parse_exact_rat(lvl[0]))
+            sf = max(0.0, float(parse_exact_rat(lvl[1])))
+            rows.append([1.0, math.asinh(pf), math.asinh(pf - anchor), math.log1p(sf), math.log1p(rank), 0.0])
+        for rank, lvl in enumerate(asks):
+            pf = float(parse_exact_rat(lvl[0]))
+            sf = max(0.0, float(parse_exact_rat(lvl[1])))
+            rows.append([-1.0, math.asinh(pf), math.asinh(pf - anchor), math.log1p(sf), math.log1p(rank), 0.0])
+        if not rows:
+            rows.append([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
         family = "book"
         tokens = np.array(rows, dtype=np.float32)
     elif kind == "OrderBookLevel":
@@ -255,9 +263,13 @@ def extract_typed_ingress(
             raise ValueError(f"OrderBookLevel expects typed BookSide 'Bid' | 'Ask', got {side!r}")
         pf = float(parse_exact_rat(content["price"]))
         sf = max(0.0, float(parse_exact_rat(content["size"])))
+        anchor = float(prev_quoted_mid) if (prev_quoted_mid is not None and math.isfinite(prev_quoted_mid)) else pf
         quoted_mid = pf
         family = "book"
-        tokens = np.array([[side_sign, math.asinh(pf), math.log1p(sf), 0.0, 0.0]], dtype=np.float32)
+        tokens = np.array(
+            [[side_sign, math.asinh(pf), math.asinh(pf - anchor), math.log1p(sf), 0.0, 0.0]],
+            dtype=np.float32,
+        )
     elif kind == "TradePrint":
         pf = float(parse_exact_rat(content["price"]))
         sf = max(0.0, float(parse_exact_rat(content["size"])))
@@ -272,9 +284,13 @@ def extract_typed_ingress(
             raise ValueError(
                 f"TradePrint expects typed TradeSide 'Buy' | 'Sell' | None, got {agg!r}"
             )
+        anchor = float(prev_quoted_mid) if (prev_quoted_mid is not None and math.isfinite(prev_quoted_mid)) else pf
         quoted_mid = pf
         family = "book"
-        tokens = np.array([[side_sign, math.asinh(pf), math.log1p(sf), 0.0, 1.0]], dtype=np.float32)
+        tokens = np.array(
+            [[side_sign, math.asinh(pf), math.asinh(pf - anchor), math.log1p(sf), 0.0, 1.0]],
+            dtype=np.float32,
+        )
     elif kind == "SystemOneReply":
         if "payload_bytes_hex" not in content:
             raise ValueError("SystemOneReply requires lossless payload_bytes_hex for S1RPLY01 decoding")
@@ -401,10 +417,21 @@ def extract_typed_ingress(
         )
     elif kind == "ReferenceQuote":
         vf = float(parse_exact_rat(content["value"]))
+        if prev_quoted_mid is not None and math.isfinite(prev_quoted_mid):
+            dv = vf - float(prev_quoted_mid)
+            rel = (dv / abs(float(prev_quoted_mid))) if abs(float(prev_quoted_mid)) > 0.0 else 0.0
+            innov_asinh = math.asinh(dv)
+            rel_asinh = math.asinh(rel)
+            has_prev = 1.0
+        else:
+            innov_asinh = 0.0
+            rel_asinh = 0.0
+            has_prev = 0.0
         quoted_mid = vf
         family = "ref"
         tokens = np.array(
-            [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, math.asinh(vf), 0.0, 0.0, 0.0], dtype=np.float32
+            [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, math.asinh(vf), innov_asinh, rel_asinh, has_prev],
+            dtype=np.float32,
         )
     elif kind == "CoverageUpdate":
         ckpt = content["checkpoint"]
@@ -441,6 +468,24 @@ def extract_typed_ingress(
         p = float(parse_exact_rat(content["max_prob_in_admitted_family"]))
         family = "ref"
         tokens = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, p, 1.0, 0.0, 0.0], dtype=np.float32)
+    elif kind == "ExactCoreVerdict":
+        w_vec = content.get("witness_payout_vector") or []
+        if w_vec:
+            floats = [float(parse_exact_rat(r)) for r in w_vec]
+        else:
+            floats = []
+            if content.get("verified_lower_bound") is not None:
+                floats.append(float(parse_exact_rat(content["verified_lower_bound"])))
+            if content.get("verified_upper_bound") is not None:
+                floats.append(float(parse_exact_rat(content["verified_upper_bound"])))
+        if floats:
+            mean_v = sum(floats) / len(floats)
+            n_log = math.log1p(len(floats))
+            c_rows = [[math.asinh(vf), math.asinh(vf - mean_v), n_log] for vf in floats]
+        else:
+            c_rows = [[0.0, 0.0, 0.0]]
+        family = "cash"
+        tokens = np.array(c_rows, dtype=np.float32)
     elif kind in ("WeightActivationAuthorization", "TransformAttestation", "ForecastIssuance"):
         family = "ref"
         tokens = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
@@ -505,6 +550,21 @@ class RecordedFillRecord:
 
 
 @dataclass(frozen=True)
+class RecordedExactVerdict:
+    """Actual taped constitutive `AssertionContent::ExactCoreVerdict` (Established bracket OR
+    Refuted counterexample witness world) feeding CEGIS supervision directly!"""
+
+    proposal_digest: str
+    scope_id: str
+    established: bool
+    verified_lower_bound: float | None
+    verified_upper_bound: float | None
+    witness_world_id: str | None
+    witness_payout_vector: tuple[float, ...]
+    tape_cut_next: int
+
+
+@dataclass(frozen=True)
 class UniverseTimelineStep:
     """One chronological cross-entity permitted transition step across the WHOLE active universe!"""
 
@@ -551,10 +611,12 @@ class PermittedTrajectory:
     source_payload_digests: tuple[str, ...]
     transform_digests: tuple[str, ...]
     last_quoted_mid: float | None  # General continuous quoted price in `R`!
+    all_subject_quoted_mids: tuple[float | None, ...]
     last_bid: float | None
     last_ask: float | None
     last_content_kind: str | None
     recorded_fills: tuple[RecordedFillRecord, ...]
+    recorded_verdicts: tuple[RecordedExactVerdict, ...]
     funded_net_cash: float | None
     capital_occupancy_secs: float | None
     funded_capital_velocity: float | None
@@ -683,6 +745,7 @@ def load_permitted_dataset(
     subj_last_kind: dict[tuple[str, str], str | None] = {}
     subj_s1_count: dict[tuple[str, str], int] = {}
     subj_fills: dict[tuple[str, str], list[RecordedFillRecord]] = {}
+    subj_verdicts: dict[tuple[str, str], list[RecordedExactVerdict]] = {}
     subj_orders: dict[tuple[str, str], list[tuple[int, Fraction, Fraction]]] = {}
 
     posed_snapshots: dict[int, dict[str, Any]] = {}
@@ -801,8 +864,41 @@ def load_permitted_dataset(
                             tape_cut_next=cut_next,
                         )
                     )
+                elif ckind == "ExactCoreVerdict":
+                    lo_v = (
+                        float(parse_exact_rat(content["verified_lower_bound"]))
+                        if content.get("verified_lower_bound") is not None
+                        else None
+                    )
+                    hi_v = (
+                        float(parse_exact_rat(content["verified_upper_bound"]))
+                        if content.get("verified_upper_bound") is not None
+                        else None
+                    )
+                    w_vec = tuple(
+                        float(parse_exact_rat(r))
+                        for r in (content.get("witness_payout_vector") or [])
+                    )
+                    subj_verdicts.setdefault(skey, []).append(
+                        RecordedExactVerdict(
+                            proposal_digest=str(content["proposal_digest"]),
+                            scope_id=str(content["scope_id"]),
+                            established=bool(content["established"]),
+                            verified_lower_bound=lo_v,
+                            verified_upper_bound=hi_v,
+                            witness_world_id=(
+                                str(content["witness_world_id"])
+                                if content.get("witness_world_id") is not None
+                                else None
+                            ),
+                            witness_payout_vector=w_vec,
+                            tape_cut_next=cut_next,
+                        )
+                    )
 
-                ingress = extract_typed_ingress(assertion, coverage)
+                ingress = extract_typed_ingress(
+                    assertion, coverage, prev_quoted_mid=subj_last_mid.get(skey)
+                )
                 curr_inst = assertion.get("permitted_source_instant")
                 prev_inst = subj_last_inst.get(skey)
                 tau, sigma_dt = elapsed_tau_and_sigma(prev_inst, curr_inst, running_bridges)
@@ -899,6 +995,7 @@ def load_permitted_dataset(
                     "last_observation_wall_ns": last_obs_wall,
                     "observation_age_ns": obs_age,
                     "last_quoted_mid": subj_last_mid.get(skey),
+                    "all_subject_quoted_mids": tuple(subj_last_mid.get(sk) for sk in all_skeys),
                     "last_bid": subj_last_bid.get(skey),
                     "last_ask": subj_last_ask.get(skey),
                     "last_content_kind": subj_last_kind.get(skey),
@@ -1047,6 +1144,9 @@ def load_permitted_dataset(
             for f in subj_fills.get(skey, [])
             if iss_next <= f.tape_cut_next <= fill_upper_cut
         )
+        verdicts_for_posing = tuple(
+            v for v in subj_verdicts.get(skey, []) if v.tape_cut_next <= fill_upper_cut
+        )
         orders_for_posing = [
             (req_q, rem_q)
             for (c_n, req_q, rem_q) in subj_orders.get(skey, [])
@@ -1104,10 +1204,12 @@ def load_permitted_dataset(
             source_payload_digests=tuple(snap["source_payload_digests"]),
             transform_digests=tuple(t_digests),
             last_quoted_mid=snap["last_quoted_mid"],
+            all_subject_quoted_mids=snap["all_subject_quoted_mids"],
             last_bid=snap["last_bid"],
             last_ask=snap["last_ask"],
             last_content_kind=snap["last_content_kind"],
             recorded_fills=fills_for_posing,
+            recorded_verdicts=verdicts_for_posing,
             funded_net_cash=funded_net_cash,
             capital_occupancy_secs=occ_secs,
             funded_capital_velocity=funded_vel,

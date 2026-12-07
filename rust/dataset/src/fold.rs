@@ -663,6 +663,49 @@ fn hash_content(h: &mut Sha256, content: &AssertionContent) {
             h.update(law_family_digest.0);
             hash_rat(h, *max_prob_in_admitted_family);
         }
+        AssertionContent::ExactCoreVerdict {
+            proposal_digest,
+            scope_id,
+            established,
+            verified_lower_bound,
+            verified_upper_bound,
+            witness_world_id,
+            witness_payout_vector,
+        } => {
+            h.update([21u8]);
+            h.update(proposal_digest.0);
+            hash_str(h, scope_id);
+            h.update([u8::from(*established)]);
+            match verified_lower_bound {
+                Some(r) => {
+                    h.update([1u8]);
+                    hash_rat(h, *r);
+                }
+                None => h.update([0u8]),
+            }
+            match verified_upper_bound {
+                Some(r) => {
+                    h.update([1u8]);
+                    hash_rat(h, *r);
+                }
+                None => h.update([0u8]),
+            }
+            match witness_world_id {
+                Some(w) => {
+                    h.update([1u8]);
+                    hash_str(h, w);
+                }
+                None => h.update([0u8]),
+            }
+            h.update(
+                u64::try_from(witness_payout_vector.len())
+                    .expect("witness vector len fits u64")
+                    .to_le_bytes(),
+            );
+            for &p in witness_payout_vector {
+                hash_rat(h, p);
+            }
+        }
     }
 }
 
@@ -1626,7 +1669,8 @@ impl<
                 | AssertionContent::ReferenceQuote { .. }
                 | AssertionContent::AccountStatement { .. }
                 | AssertionContent::OrderEvent { .. }
-                | AssertionContent::FillPosting { .. } => {}
+                | AssertionContent::FillPosting { .. }
+                | AssertionContent::ExactCoreVerdict { .. } => {}
             }
         }
 
@@ -1777,7 +1821,8 @@ impl<
                     | AssertionContent::OrderEvent { .. }
                     | AssertionContent::FillPosting { .. }
                     | AssertionContent::ForecastIssuance { .. }
-                    | AssertionContent::LawFamilyAtomBound { .. } => {}
+                    | AssertionContent::LawFamilyAtomBound { .. }
+                    | AssertionContent::ExactCoreVerdict { .. } => {}
                 }
             }
             self.permitted_custody.extend(newly_exposed_custody);

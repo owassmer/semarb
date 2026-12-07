@@ -871,6 +871,46 @@ fn push_assertion_content(out: &mut String, c: &AssertionContent) {
             push_rat(out, *max_prob_in_admitted_family);
             out.push('}');
         }
+        AssertionContent::ExactCoreVerdict {
+            proposal_digest,
+            scope_id,
+            established,
+            verified_lower_bound,
+            verified_upper_bound,
+            witness_world_id,
+            witness_payout_vector,
+        } => {
+            out.push_str("{\"kind\":\"ExactCoreVerdict\",\"proposal_digest\":");
+            push_digest(out, *proposal_digest);
+            out.push_str(",\"scope_id\":");
+            push_json_str(out, scope_id);
+            let _ = write!(
+                out,
+                ",\"established\":{established},\"verified_lower_bound\":"
+            );
+            match verified_lower_bound {
+                Some(r) => push_rat(out, *r),
+                None => out.push_str("null"),
+            }
+            out.push_str(",\"verified_upper_bound\":");
+            match verified_upper_bound {
+                Some(r) => push_rat(out, *r),
+                None => out.push_str("null"),
+            }
+            out.push_str(",\"witness_world_id\":");
+            match witness_world_id {
+                Some(w) => push_json_str(out, w),
+                None => out.push_str("null"),
+            }
+            out.push_str(",\"witness_payout_vector\":[");
+            for (i, &p) in witness_payout_vector.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                push_rat(out, p);
+            }
+            out.push_str("]}");
+        }
     }
 }
 

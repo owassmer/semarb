@@ -125,7 +125,7 @@ def export_oos_predictions_jsonl(
         )
         rec = build_forecast_record(traj, p, p_m1)
         rows.append(rec)
-        if traj.outcome_y is None:
+        if traj.censoring_status == "right_censored":
             n_censored += 1
         else:
             n_resolved += 1

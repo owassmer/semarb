@@ -47,6 +47,7 @@ fn test_spec() -> ArchSpec {
         d_act: 16,
         d_exog: 16,
         num_heads: 4,
+        num_inducing: 4,
         max_hypotheses: 4,
     }
 }
@@ -2439,8 +2440,8 @@ fn semarb_zstar_v3_orthogonal_ingress_live_xent_film_and_exact_time() {
         1337,
     )
     .expect("v3 bundle");
-    assert_eq!(bundle.manifest().architecture_version, "semarb-zstar-v3");
-    assert_eq!(bundle.manifest().tensors.len(), 94);
+    assert_eq!(bundle.manifest().architecture_version, "semarb-zstar-v4");
+    assert_eq!(bundle.manifest().tensors.len(), 99);
     let engine = LatentEngine::for_off_path_evaluation(bundle.clone());
 
     // Helper emitting arbitrary `AssertionContent` through a real `dataset::Fold`!
@@ -2933,4 +2934,327 @@ fn semarb_zstar_v3_orthogonal_ingress_live_xent_film_and_exact_time() {
         ExactRat::new(1, 1_000_000_000).expect("1e-9 exact"),
         "1 ns bridged gap MUST yield exact rational 1/1_000_000_000 with zero 1e-6 float floor!"
     );
+}
+
+#[test]
+fn semarb_zstar_v4_induced_monoid_exact_invariance_verdicts_and_dbsp_closure_bridge() {
+    use latent::bridge::CorpusClosureBridge;
+    use reading::closure::IncomingPushCoverage;
+    use reading::tail::{OmittedInfluenceCertificate, OmittedInfluenceEvent, ProvenanceAtom};
+    use std::collections::BTreeSet;
+
+    let spec = test_spec();
+    let bundle = WeightBundle::deterministic_init(
+        spec,
+        "semarb-zstar-v4-monoid-bridge",
+        Digest::of(b"eval-v4"),
+        InformationTerm::Unrestricted,
+        Digest::of(b"train-v4"),
+        2026,
+    )
+    .expect("v4 bundle");
+    let engine = LatentEngine::for_off_path_evaluation(bundle);
+
+    struct VecExtractor {
+        tag: &'static str,
+        vec: Vec<f32>,
+    }
+    impl SemanticBlockExtractor for VecExtractor {
+        fn encoder_digest(&self) -> Digest {
+            Digest::of(self.tag.as_bytes())
+        }
+        fn extract_blocks(&self, _raw_bytes: &[u8]) -> Result<Vec<Vec<f32>>, LatentError> {
+            Ok(vec![self.vec.clone()])
+        }
+    }
+
+    // 1. Exact i128 InducedUniverseBank permutation invariance across 12 admitted sources in
+    //    forward vs. reversed order: BIT-EXACT monoid sums AND state_distance == 0!
+    let mut st_fwd = LatentState::empty(spec, InformationTerm::Unrestricted).expect("fwd");
+    let mut st_rev = LatentState::empty(spec, InformationTerm::Unrestricted).expect("rev");
+    let mut items = Vec::new();
+    for i in 0..12usize {
+        let bytes = format!("Governing rulebook clause set number {i}.").into_bytes();
+        let dig = Digest::of(&bytes);
+        let binding = SourceVersionBinding {
+            id: WriterScopedSourceId::new("kalshi", format!("rule-{i:02}"), "v1"),
+            payload_digest: dig,
+            valid_from: None,
+            valid_until: None,
+            precedence: 10,
+            status: SourceStatus::Active,
+            extraction_ref: None,
+            licensed_dependencies: Vec::new(),
+        };
+        let ext = VecExtractor {
+            tag: "v4-unit-ext",
+            vec: unit_vec(spec.d_sem, i + 100),
+        };
+        let bb = BoundSemanticBlocks::extract_deterministic(&ext, &bytes).expect("bound");
+        items.push((binding, bytes, bb));
+    }
+    for (b, bytes, bb) in &items {
+        engine
+            .admit_source_bound(&mut st_fwd, b.clone(), bytes.clone(), bb.clone())
+            .expect("admit fwd");
+    }
+    for (b, bytes, bb) in items.iter().rev() {
+        engine
+            .admit_source_bound(&mut st_rev, b.clone(), bytes.clone(), bb.clone())
+            .expect("admit rev");
+    }
+    assert_eq!(st_fwd.induced_bank.entity_count, 12);
+    assert_eq!(
+        st_fwd.induced_bank.total_num, st_rev.induced_bank.total_num,
+        "i128 additive monoid numerator MUST be BIT-IDENTICAL under arbitrary source admission order!"
+    );
+    assert_eq!(
+        st_fwd.induced_bank.total_den, st_rev.induced_bank.total_den,
+        "i128 additive monoid denominator MUST be BIT-IDENTICAL under arbitrary source admission order!"
+    );
+    assert_eq!(
+        st_fwd.state_distance(&st_rev).expect("eq4 dist"),
+        ExactRat::ZERO
+    );
+
+    // 2. O(N * M) discover across 20 subjects (NewListing, SourceArrival, JointUniverse)
+    let mut subjs = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let s = SubjectId::new("kalshi", format!("MKT-{i:02}"));
+        engine
+            .init_subject_from_meaning(&mut st_fwd, s.clone(), &item.0.id)
+            .expect("init mkt");
+        subjs.push(s);
+    }
+    let disc_new = engine
+        .discover(
+            &st_fwd,
+            &DiscoveryTrigger::NewListing {
+                listing: subjs[0].clone(),
+                governing_source: items[0].0.id.clone(),
+                terms: Vec::new(),
+            },
+        )
+        .expect("discover new");
+    assert_eq!(disc_new.len(), 1);
+    assert!(disc_new[0].coupling_score > ExactRat::ZERO);
+    assert!(disc_new[0].subjects.len() >= 2);
+
+    let disc_joint = engine
+        .discover(
+            &st_fwd,
+            &DiscoveryTrigger::JointUniverse {
+                focus: subjs.clone(),
+            },
+        )
+        .expect("discover joint");
+    assert_eq!(disc_joint.len(), 1);
+    assert!(disc_joint[0].coupling_score > ExactRat::ZERO);
+
+    // 3. AssertionContent::ExactCoreVerdict ingress (Refuted counterexample vs Established bracket)
+    struct VerdictEval(AssertionContent);
+    impl RawRecordEvaluator for VerdictEval {
+        fn version_digest(&self) -> Digest {
+            Digest::of(b"verdict-eval")
+        }
+        fn evaluate_record(
+            &self,
+            record: &Record,
+            _run: Option<&Run>,
+            _stream: Option<&Opened>,
+            next_cut: Cut,
+        ) -> Result<Vec<EstablishedAssertion>, dataset::DatasetError> {
+            let What::Stated { .. } = &record.what else {
+                return Ok(Vec::new());
+            };
+            Ok(vec![EstablishedAssertion {
+                record_seq: record.seq,
+                available_at: next_cut.next,
+                row_id: "exact.verdict.v1".to_owned(),
+                content: self.0.clone(),
+                occurrence_id: None,
+                revision_key: None,
+                permitted_source_instant: None,
+                authority: "exact".to_owned(),
+                target_mechanism_writer: "exact".to_owned(),
+                stratum: ProvenanceStratum::NormConseq,
+                lineage: vec!["exact".to_owned()],
+                subject: SubjectId::new("kalshi", "MKT-00"),
+                arrival: None,
+                releases_condition: None,
+            }])
+        }
+    }
+    let emit_one = |content: AssertionContent| {
+        let ev = VerdictEval(content);
+        let mut f = Fold::unrestricted(&ev, &NoopAssessor, &NoopPosingRule);
+        f.step_record(&Record {
+            seq: Seq(0),
+            at: stamp(1_796_600_000, 10),
+            what: What::Began(Run {
+                process: 1,
+                monotonic_clock: "CLOCK_MONOTONIC".to_owned(),
+                identity: Identity::AtReceipt {
+                    host: "h".to_owned(),
+                    boot: "b".to_owned(),
+                    binary: Digest::of(b"bin"),
+                },
+            }),
+        })
+        .expect("began");
+        f.step_record(&Record {
+            seq: Seq(1),
+            at: stamp(1_796_600_001, 20),
+            what: What::Stated {
+                run: RunId(Seq(0)),
+                channel: "exact".to_owned(),
+                bytes: Vec::new(),
+            },
+        })
+        .expect("stated");
+        (
+            f.permitted_view().entries()[0].clone(),
+            f.dataset().clone(),
+            f.cut(),
+        )
+    };
+    let (pa_refute, _, _) = emit_one(AssertionContent::ExactCoreVerdict {
+        proposal_digest: Digest::of(b"prop-1"),
+        scope_id: "s1".to_owned(),
+        established: false,
+        verified_lower_bound: None,
+        verified_upper_bound: None,
+        witness_world_id: Some("w-ce-1".to_owned()),
+        witness_payout_vector: vec![ExactRat::ONE, ExactRat::ZERO],
+    });
+    let (pa_est, _, _) = emit_one(AssertionContent::ExactCoreVerdict {
+        proposal_digest: Digest::of(b"prop-1"),
+        scope_id: "s1".to_owned(),
+        established: true,
+        verified_lower_bound: Some(ExactRat::new(1, 20).expect("5c")),
+        verified_upper_bound: Some(ExactRat::new(1, 10).expect("10c")),
+        witness_world_id: None,
+        witness_payout_vector: Vec::new(),
+    });
+    let cov = PermittedCoverageSummary {
+        streams: Vec::new(),
+    };
+    let mut st_refute = st_fwd.clone();
+    let mut st_est = st_fwd.clone();
+    engine
+        .step_assertion(&mut st_refute, &pa_refute, &cov, &[])
+        .expect("step refute");
+    engine
+        .step_assertion(&mut st_est, &pa_est, &cov, &[])
+        .expect("step est");
+    assert!(
+        st_refute.state_distance(&st_est).expect("verdict dist") > ExactRat::ZERO,
+        "Refuted counterexample witness vs Established bracket MUST produce distinct Z* states!"
+    );
+
+    // 4. Unified reading -> latent DBSP CorpusClosureBridge (cyclic pull/push invalidation,
+    //    SourceWithdrawal propagation, and Dataset-sealed tail certificate into ProvenanceWorkspace!)
+    let mut covered_auths = BTreeSet::new();
+    covered_auths.insert("kalshi".to_owned());
+    let mut bridge = CorpusClosureBridge::new(IncomingPushCoverage::Covered {
+        governing_authorities: covered_auths,
+        coverage_claim_ids: vec![dataset::coverage::CoverageClaimId(1)],
+        permitted_step: 1,
+    });
+    let root_a = items[0].0.id.clone();
+    let root_b = items[1].0.id.clone();
+    let shared_def = items[2].0.id.clone();
+    let amend_node = WriterScopedSourceId::new("kalshi", "amendment-99", "v1");
+
+    bridge.register_subject_roots(subjs[0].clone(), vec![root_a.clone()]);
+    bridge.register_subject_roots(subjs[1].clone(), vec![root_b.clone()]);
+    // Subject 0 pulls `shared_def`; Subject 1 is completely unrelated!
+    let r_pull = bridge.apply_dependency_delta(
+        &BTreeSet::new(),
+        &[(root_a.clone(), shared_def.clone())],
+        &[],
+        &[],
+        &[],
+        None,
+    );
+    assert!(r_pull.invalidated_subjects.contains(&subjs[0]));
+    assert!(r_pull.preserved_subjects.contains(&subjs[1]));
+
+    // External Push amendment hits `shared_def`: MUST transitively invalidate Subject 0 while
+    // keeping Subject 1 zero-work preserved!
+    let amend_bytes = b"Emergency clearing amendment overriding fallback definition.".to_vec();
+    let amend_binding = SourceVersionBinding {
+        id: amend_node.clone(),
+        payload_digest: Digest::of(&amend_bytes),
+        valid_from: None,
+        valid_until: None,
+        precedence: 20,
+        status: SourceStatus::Active,
+        extraction_ref: None,
+        licensed_dependencies: Vec::new(),
+    };
+    let amend_ext = VecExtractor {
+        tag: "v4-unit-ext",
+        vec: unit_vec(spec.d_sem, 777),
+    };
+    let amend_bb =
+        BoundSemanticBlocks::extract_deterministic(&amend_ext, &amend_bytes).expect("amend bb");
+    let (_, r_push) = bridge
+        .propagate_source_admission(
+            &engine,
+            &mut st_fwd,
+            amend_binding,
+            amend_bytes,
+            amend_bb,
+            &[],
+            &[(amend_node.clone(), shared_def.clone())],
+        )
+        .expect("propagate push");
+    assert!(r_push.invalidated_subjects.contains(&subjs[0]));
+    assert!(r_push.preserved_subjects.contains(&subjs[1]));
+    assert_eq!(st_fwd.induced_bank.entity_count, 25); // 13 sources + 12 subjects!
+
+    // Withdrawing `amend_node` removes it from `induced_bank` in O(M*d_z) AND invalidates Subject 0!
+    let r_wd = bridge
+        .propagate_source_withdrawal(&mut st_fwd, &amend_node, 99, "retracted")
+        .expect("propagate withdrawal");
+    assert!(r_wd.invalidated_subjects.contains(&subjs[0]));
+    assert!(r_wd.preserved_subjects.contains(&subjs[1]));
+    assert_eq!(st_fwd.induced_bank.entity_count, 24);
+
+    // Record Dataset-sealed ProvenanceAtom -> OmittedInfluenceCertificate + taped SystemOneReply!
+    let (_, ds_law, cut_law) = emit_one(AssertionContent::LawFamilyAtomBound {
+        atom_id: "atom:amend_outage".to_owned(),
+        law_family_digest: Digest::of(b"fam-outage"),
+        max_prob_in_admitted_family: ExactRat::new(1, 20).expect("0.05"),
+    });
+    let atom = ProvenanceAtom::verified_on(&ds_law, Seq(1), cut_law)
+        .expect("dataset-sealed provenance atom");
+    let tail_cert = OmittedInfluenceCertificate::new(vec![OmittedInfluenceEvent {
+        event_id: "ev:amend_outage".to_owned(),
+        covered_passages: BTreeSet::from(["p:omitted".to_owned()]),
+        covering_atoms: vec![atom],
+        covers_difference_event: true,
+    }])
+    .expect("tail cert");
+    let s1_raw = reading::client::RecordedModelReply::encode_canonical_payload(
+        &[
+            ExactRat::new(7, 10).expect("0.7"),
+            ExactRat::new(25, 100).expect("0.25"),
+        ],
+        ExactRat::new(5, 100).expect("0.05"),
+    );
+    let (pa_s1, _, _) = emit_one(AssertionContent::SystemOneReply {
+        question_digest: Digest::of(b"q:bridge"),
+        request_digest: Digest::of(b"req:bridge"),
+        reply_digest: Digest::of(&s1_raw),
+        deployment_id: "baseten".to_owned(),
+        model_version: "bison-1".to_owned(),
+        payload_bytes: s1_raw,
+    });
+    let (reply, tail_ub) = bridge
+        .record_taped_reading_with_tail_certificate(&mut st_fwd, &pa_s1, &tail_cert)
+        .expect("record taped reading with tail cert");
+    assert_eq!(reply.probability_grid().len(), 2);
+    assert_eq!(tail_ub, ExactRat::new(1, 20).expect("0.05"));
 }

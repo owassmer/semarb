@@ -3995,6 +3995,23 @@ fn canonical_jsonl_exporter_full_multi_venue_roundtrip() {
                         s_k1.clone(),
                         inst_k(14),
                     ),
+                    mk(
+                        "exact.verdict.refute.1",
+                        AssertionContent::ExactCoreVerdict {
+                            proposal_digest: Digest::of(b"prop:tr1:step0"),
+                            scope_id: "cross_venue.binary".to_owned(),
+                            established: false,
+                            verified_lower_bound: None,
+                            verified_upper_bound: None,
+                            witness_world_id: Some("w:cfb_non_exhaustive".to_owned()),
+                            witness_payout_vector: vec![ExactRat::ONE, ExactRat::ZERO],
+                        },
+                        "exact",
+                        "exact",
+                        ProvenanceStratum::NormConseq,
+                        s_k1.clone(),
+                        inst_k(15),
+                    ),
                 ],
                 "step/withdraw_shock_books_fills_pose_train" => vec![
                     mk(
@@ -4475,7 +4492,8 @@ fn canonical_jsonl_exporter_full_multi_venue_roundtrip() {
                     | AssertionContent::OrderEvent { .. }
                     | AssertionContent::FillPosting { .. }
                     | AssertionContent::ForecastIssuance { .. }
-                    | AssertionContent::LawFamilyAtomBound { .. } => {}
+                    | AssertionContent::LawFamilyAtomBound { .. }
+                    | AssertionContent::ExactCoreVerdict { .. } => {}
                 }
             }
             Ok(EvaluatedPermittedQuery {
@@ -4589,6 +4607,7 @@ fn canonical_jsonl_exporter_full_multi_venue_roundtrip() {
     assert!(full_jsonl.contains("\"kind\":\"ReferenceQuote\""));
     assert!(full_jsonl.contains("\"kind\":\"SourceWithdrawal\""));
     assert!(full_jsonl.contains("\"kind\":\"LawFamilyAtomBound\""));
+    assert!(full_jsonl.contains("\"kind\":\"ExactCoreVerdict\""));
     assert!(full_jsonl.contains("\"kind\":\"Distribution\""));
 
     if let Ok(out_path) = std::env::var("SEMARB_WRITE_CANONICAL_EXPORT_JSONL") {

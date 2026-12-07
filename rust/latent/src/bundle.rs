@@ -27,13 +27,16 @@ use tape::record::{Cut, Digest, Seq};
 use crate::math::{check_finite, usize_to_f32};
 use crate::LatentError;
 
-pub const ARCHITECTURE_VERSION: &str = "semarb-zstar-v3";
+pub const ARCHITECTURE_VERSION: &str = "semarb-zstar-v4";
 
-/// Schema-driven dimensions of the canonical neural `Z*` architecture (`semarb-zstar-v3`).
+/// Schema-driven dimensions of the canonical neural `Z*` architecture (`semarb-zstar-v4`).
 ///
 /// - **Zero fixed `d_obs` feature-table bottleneck:** every event family enters through its own
 ///   orthogonal lossless typed encoder (`enc.book`, `enc.s1`, `enc.cash`, `enc.exec`, `enc.ref`,
 ///   `enc.prov`) projecting natively into `R^{d_z}`.
+/// - **$O(1)$-per-entity exact induced universe memory (`num_inducing`):** learned QK-norm inducing
+///   slots backed by an exact `i128` commutative additive monoid scale live cross-entity coupling
+///   and discovery to `180,000+` active markets in constant `O(num_inducing * d_z)` time per tick.
 /// - **`d_sem` is fully parameterized** (`384` for `bge-small-en-v1.5`, `3072`/`4096` for Gemma 4
 ///   31B / `bison-1` cached blocks) so scaling the semantic backbone changes ZERO Rust code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,13 +48,14 @@ pub struct ArchSpec {
     pub d_act: usize,
     pub d_exog: usize,
     pub num_heads: usize,
+    pub num_inducing: usize,
     pub max_hypotheses: usize,
 }
 
 impl ArchSpec {
     /// Production default matching local 384-d `bge-small-en-v1.5` semantic blocks on Apple Silicon
-    /// with orthogonal lossless typed ingress encoders and live bidirectional cross-entity
-    /// attention (`semarb-zstar-v3`).
+    /// with orthogonal lossless typed ingress encoders and $O(1)$ exact induced cross-entity
+    /// universe attention (`semarb-zstar-v4`).
     pub const fn bge_small_default() -> Self {
         ArchSpec {
             d_sem: 384,
@@ -61,6 +65,7 @@ impl ArchSpec {
             d_act: 16,
             d_exog: 16,
             num_heads: 4,
+            num_inducing: 16,
             max_hypotheses: 4,
         }
     }
@@ -73,6 +78,7 @@ impl ArchSpec {
             || self.d_act == 0
             || self.d_exog == 0
             || self.num_heads == 0
+            || self.num_inducing == 0
             || self.max_hypotheses == 0
         {
             return Err(LatentError::TensorShape {
@@ -90,7 +96,7 @@ impl ArchSpec {
         Ok(())
     }
 
-    /// Canonical ordered 94-tensor schema shared bit-for-bit with `model/architecture.py`!
+    /// Canonical ordered 99-tensor schema shared bit-for-bit with `model/architecture.py`!
     pub fn expected_tensors(&self) -> Vec<(String, Vec<usize>)> {
         let s = self;
         let ssm_in = 3 * s.d_z + s.d_g + 2;
@@ -118,8 +124,8 @@ impl ArchSpec {
             ("src.ln_out.gamma".to_owned(), vec![s.d_z]),
             ("src.ln_out.beta".to_owned(), vec![s.d_z]),
             // 2. Six orthogonal lossless typed ingress encoders -> R^{d_z} (27 tensors)
-            // 2a. Unbounded-depth L2 OrderBook & TradeFlow attention encoder (5 tensors)
-            ("enc.book.w1".to_owned(), vec![s.d_z, 5]),
+            // 2a. Unbounded-depth L2 OrderBook & TradeFlow attention encoder (5 tensors; 6 orthogonal features incl. signed innovation)
+            ("enc.book.w1".to_owned(), vec![s.d_z, 6]),
             ("enc.book.b1".to_owned(), vec![s.d_z]),
             ("enc.book.pool_q".to_owned(), vec![s.d_z]),
             ("enc.book.wo".to_owned(), vec![s.d_z, s.d_z]),
@@ -151,7 +157,12 @@ impl ArchSpec {
             ("enc.prov.gb".to_owned(), vec![s.d_z]),
             ("enc.prov.bw".to_owned(), vec![s.d_z, 8]),
             ("enc.prov.bb".to_owned(), vec![s.d_z]),
-            // 3. Shared live bidirectional cross-entity multi-head attention xent.* (10 tensors)
+            // 3. Shared O(1) Induced Universe Memory + live cross-entity attention xent.* (15 tensors)
+            ("xent.induce".to_owned(), vec![s.num_inducing, s.d_z]),
+            ("xent.ind_wk.w".to_owned(), vec![s.d_z, s.d_z]),
+            ("xent.ind_wk.b".to_owned(), vec![s.d_z]),
+            ("xent.ind_wv.w".to_owned(), vec![s.d_z, s.d_z]),
+            ("xent.ind_wv.b".to_owned(), vec![s.d_z]),
             ("xent.wq.w".to_owned(), vec![s.d_z, s.d_z]),
             ("xent.wq.b".to_owned(), vec![s.d_z]),
             ("xent.wk.w".to_owned(), vec![s.d_z, s.d_z]),
@@ -402,6 +413,7 @@ pub fn compute_bundle_digest(m: &WeightBundleManifest) -> Digest {
         m.spec.d_act,
         m.spec.d_exog,
         m.spec.num_heads,
+        m.spec.num_inducing,
         m.spec.max_hypotheses,
     ] {
         h.update(u64::try_from(dim).expect("dim fits u64").to_le_bytes());
@@ -711,6 +723,7 @@ impl WeightBundle {
             d_act: req_usize(spec_obj, "d_act")?,
             d_exog: req_usize(spec_obj, "d_exog")?,
             num_heads: req_usize(spec_obj, "num_heads")?,
+            num_inducing: req_usize(spec_obj, "num_inducing")?,
             max_hypotheses: req_usize(spec_obj, "max_hypotheses")?,
         };
         let evaluator_version_digest =
@@ -937,7 +950,7 @@ impl WeightBundle {
             digest_hex(self.bundle_digest)
         ));
         s.push_str(&format!(
-            "  \"spec\": {{\"d_sem\": {}, \"d_z\": {}, \"d_g\": {}, \"d_h\": {}, \"d_act\": {}, \"d_exog\": {}, \"num_heads\": {}, \"max_hypotheses\": {}}},\n",
+            "  \"spec\": {{\"d_sem\": {}, \"d_z\": {}, \"d_g\": {}, \"d_h\": {}, \"d_act\": {}, \"d_exog\": {}, \"num_heads\": {}, \"num_inducing\": {}, \"max_hypotheses\": {}}},\n",
             m.spec.d_sem,
             m.spec.d_z,
             m.spec.d_g,
@@ -945,6 +958,7 @@ impl WeightBundle {
             m.spec.d_act,
             m.spec.d_exog,
             m.spec.num_heads,
+            m.spec.num_inducing,
             m.spec.max_hypotheses
         ));
         s.push_str(&format!(

@@ -325,6 +325,19 @@ pub enum AssertionContent {
         law_family_digest: Digest,
         max_prob_in_admitted_family: ExactRat,
     },
+    /// Constitutive exact-core verification or CEGIS counterexample refutation recorded onto tape
+    /// (`NORTH_STAR_AND_REALITY.md` §2: every counterexample world the exact core proves becomes
+    /// first-class permanent supervision for `RecurrentReasoner` and `Z*`!).
+    ExactCoreVerdict {
+        proposal_digest: Digest,
+        scope_id: String,
+        /// `true` = `Established` certified bracket; `false` = `Refuted` counterexample witness!
+        established: bool,
+        verified_lower_bound: Option<ExactRat>,
+        verified_upper_bound: Option<ExactRat>,
+        witness_world_id: Option<String>,
+        witness_payout_vector: Vec<ExactRat>,
+    },
 }
 
 /// One licensed assertion emitted by [`RawRecordEvaluator`] from a raw tape record (custody-side).

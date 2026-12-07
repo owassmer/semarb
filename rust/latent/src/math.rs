@@ -51,6 +51,64 @@ pub fn u64_to_f32(v: u64) -> f32 {
     u128_to_f32(u128::from(v))
 }
 
+/// Exact IEEE-754 `f64::to_bits` conversion of `round(v * 2^30)` into `i128` (ZERO `as` casts!).
+///
+/// Used by [`crate::state::InducedUniverseBank`] so additive monoid accumulation and subtraction
+/// across arbitrarily many entities (`N = 180,000+`) is an exact commutative, associative abelian
+/// group with ZERO floating-point drift across incremental updates or source permutations.
+pub fn f64_to_fixed_i128(v: f64) -> Result<i128, LatentError> {
+    if !v.is_finite() {
+        return Err(LatentError::NonFiniteValue {
+            detail: format!("cannot convert non-finite f64 ({v}) to fixed i128"),
+        });
+    }
+    if v == 0.0 {
+        return Ok(0);
+    }
+    let bits = v.to_bits();
+    let neg = (bits >> 63) != 0;
+    let exp_bits = (bits >> 52) & 0x7FF;
+    let frac_bits = bits & 0x000F_FFFF_FFFF_FFFF;
+    if exp_bits == 0 {
+        return Ok(0);
+    }
+    let mant = frac_bits | 0x0010_0000_0000_0000;
+    let exp_i = i32::try_from(exp_bits).expect("11-bit exp fits i32");
+    // Exact value = (-1)^neg * mant * 2^(exp_i - 1023 - 52), scaled by 2^30 => exp_pow2 = exp_i - 1045.
+    let exp_pow2 = exp_i - 1045;
+    if exp_pow2 < -60 {
+        return Ok(0);
+    }
+    if exp_pow2 > 70 {
+        return Err(LatentError::NonFiniteValue {
+            detail: format!("f64 value {v} magnitude exceeds fixed-point i128 range"),
+        });
+    }
+    let base = u128::from(mant);
+    let scaled_u: u128 = if exp_pow2 >= 0 {
+        let sh = u32::try_from(exp_pow2).expect("non-negative shift");
+        base.checked_shl(sh)
+            .ok_or_else(|| LatentError::NonFiniteValue {
+                detail: format!("fixed-point shift overflow for f64 {v}"),
+            })?
+    } else {
+        let sh = u32::try_from(-exp_pow2).expect("positive shift");
+        if sh >= 128 {
+            0
+        } else {
+            let half = 1u128 << (sh - 1);
+            match base.checked_add(half) {
+                Some(sum) => sum >> sh,
+                None => (base >> sh) + 1,
+            }
+        }
+    };
+    let scaled_i = i128::try_from(scaled_u).map_err(|_| LatentError::NonFiniteValue {
+        detail: format!("scaled f64 {v} exceeds i128"),
+    })?;
+    Ok(if neg { -scaled_i } else { scaled_i })
+}
+
 /// Convert an [`ExactRat`] into a finite `f32` (never returns NaN/Inf on normal market quantities).
 pub fn exact_rat_to_f32(r: ExactRat) -> Result<f32, LatentError> {
     let num_f = i128_to_f32(r.num());
@@ -380,22 +438,4 @@ pub fn l2_distance(a: &[f32], b: &[f32]) -> Result<f32, LatentError> {
         sum_sq += d * d;
     }
     Ok(sum_sq.sqrt())
-}
-
-pub fn cosine_similarity(a: &[f32], b: &[f32]) -> Result<f32, LatentError> {
-    if a.len() != b.len() || a.is_empty() {
-        return Err(LatentError::TensorShape {
-            detail: format!("cosine_similarity len mismatch: {} vs {}", a.len(), b.len()),
-        });
-    }
-    let mut dot = 0.0f32;
-    let mut na = 0.0f32;
-    let mut nb = 0.0f32;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        dot += x * y;
-        na += x * x;
-        nb += y * y;
-    }
-    let denom = (na.sqrt() * nb.sqrt()).max(1e-8);
-    Ok(dot / denom)
 }
