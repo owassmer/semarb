@@ -1144,8 +1144,11 @@ def load_permitted_dataset(
             for f in subj_fills.get(skey, [])
             if iss_next <= f.tape_cut_next <= fill_upper_cut
         )
+        verdict_upper_cut = eval_cut_next if eval_cut_next is not None else fill_upper_cut
         verdicts_for_posing = tuple(
-            v for v in subj_verdicts.get(skey, []) if v.tape_cut_next <= fill_upper_cut
+            v
+            for v in subj_verdicts.get(skey, [])
+            if v.tape_cut_next <= verdict_upper_cut
         )
         orders_for_posing = [
             (req_q, rem_q)

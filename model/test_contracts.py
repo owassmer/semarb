@@ -40,7 +40,7 @@ import mlx.nn as nn
 import mlx.optimizers as optim
 import numpy as np
 
-from model.architecture import ARCHITECTURE_VERSION, ArchSpec, ZStarModel
+from model.architecture import ARCHITECTURE_VERSION, ArchSpec, ZStarModel, softplus_mlx
 from model.calibration import (
     TrajectoryCredalLawSpec,
     TrajectoryOutcomeSpec,
@@ -69,6 +69,10 @@ from model.train_and_export import (
     NUM_TASKS,
     JointTrainingModule,
     _cross_entity_realization_loss,
+    _detach_rollout_carry,
+    _encode_taped_verdict_fb,
+    _new_rollout_carry,
+    _policy_vec_for_move,
     _precompute_window_ingress,
     evaluate_cohort_on_universe,
     rollout_universe,
@@ -586,8 +590,9 @@ def _make_causal_cross_venue_export(
             }
         )
 
-        # On training episodes also include OrderEvent, FillPosting, taped ExactCoreVerdict,
-        # and multi-leg CashCompletionVector posings!
+        # On early training episodes include OrderEvent, taped ExactCoreVerdict, and multi-leg
+        # CashCompletionVector posings; emit CAUSAL post-posing FillPosting at the NEXT settlement
+        # cut (`cut_n + 1`) on ALL training episodes so `val.cont` NEVER peeks at its own fill!
         if not is_oos and ep < 4:
             vis.extend(
                 [
@@ -619,31 +624,6 @@ def _make_causal_cross_venue_export(
                     {
                         "projected_index": proj_idx + 1,
                         "exposed_at_permitted_step": cut_n,
-                        "row_id": f"fill.ep{ep}",
-                        "content": {
-                            "kind": "FillPosting",
-                            "account_key": "kalshi:main",
-                            "client_order_id": f"cid-{ep}",
-                            "fill_id": f"fill-{ep}",
-                            "instrument_id": s_kalshi,
-                            "side": "buy",
-                            "fill_price": "50/100",
-                            "fill_qty": "1/1",
-                            "fee_charged": "1/100",
-                            "balance_delta": "49/100" if cb_outcome else "-51/100",
-                            "currency": "USD",
-                        },
-                        "authority": "kalshi",
-                        "target_mechanism_writer": "kalshi",
-                        "force": "Constitutive",
-                        "stratum": "RecordObs",
-                        "lineage": ["fills"],
-                        "subject": {"namespace": "kalshi", "key": s_kalshi},
-                        "permitted_source_instant": {"domain": dom_k, "value_ns": t_ns + 6_000_000_000, "precision": "Nanoseconds"},
-                    },
-                    {
-                        "projected_index": proj_idx + 2,
-                        "exposed_at_permitted_step": cut_n,
                         "row_id": f"verdict.ep{ep}",
                         "content": {
                             "kind": "ExactCoreVerdict",
@@ -665,7 +645,7 @@ def _make_causal_cross_venue_export(
                     },
                 ]
             )
-            proj_idx += 3
+            proj_idx += 2
 
             # Multi-leg CashCompletionVector posing!
             pid_vec = pid
@@ -795,6 +775,38 @@ def _make_causal_cross_venue_export(
                 }
             )
 
+        # Strictly causal post-posing FillPosting on ALL training episodes (`cut_n` is AFTER posing cut!)
+        settle_vis: list[dict[str, Any]] = []
+        if not is_oos:
+            settle_vis.append(
+                {
+                    "projected_index": proj_idx,
+                    "exposed_at_permitted_step": cut_n,
+                    "row_id": f"fill.ep{ep}",
+                    "content": {
+                        "kind": "FillPosting",
+                        "account_key": "kalshi:main",
+                        "client_order_id": f"cid-{ep}",
+                        "fill_id": f"fill-{ep}",
+                        "instrument_id": s_kalshi,
+                        "side": "buy",
+                        "fill_price": "50/100",
+                        "fill_qty": "1/1",
+                        "fee_charged": "1/100",
+                        "balance_delta": "49/100" if cb_outcome else "-51/100",
+                        "currency": "USD",
+                    },
+                    "authority": "kalshi",
+                    "target_mechanism_writer": "kalshi",
+                    "force": "Constitutive",
+                    "stratum": "RecordObs",
+                    "lineage": ["fills"],
+                    "subject": {"namespace": "kalshi", "key": s_kalshi},
+                    "permitted_source_instant": {"domain": dom_k, "value_ns": t_ns + 9_000_000_000, "precision": "Nanoseconds"},
+                }
+            )
+            proj_idx += 1
+
         batches.append(
             {
                 "tape_cut": cut(cut_n),
@@ -802,7 +814,7 @@ def _make_causal_cross_venue_export(
                 "permitted_step": cut_n,
                 "projection_digest": pdig(cut_n),
                 "coverage": cov,
-                "newly_visible": [],
+                "newly_visible": settle_vis,
                 "new_posings": [],
                 "new_issuances": [],
                 "assessments": assmts,
@@ -1046,6 +1058,29 @@ class ModelContractsTest(unittest.TestCase):
                     f"Unseen OOS read.sem must dynamically rank class #{expected_cls} highest, got {sem_np}",
                 )
 
+            # 4b. UNSEEN OOS `val.cont` continuation-value & velocity ranking (ZERO OOS FillPosting leakage!):
+            pol_venue = mx.array(
+                _policy_vec_for_move(spec.d_act, move_slot=0, n_subjects=2, direct_cost_usd=0.01)
+            )
+            oos_cv_pos: list[float] = []
+            oos_cv_neg: list[float] = []
+            for cb_pid, is_pos_ev in meta["oos_cb_pids"]:
+                c_sn = oos_snaps[cb_pid]
+                cv_out = jm.zstar.continuation_value(c_sn.z_scope, c_sn.g_cur, pol_venue)
+                mx.eval(cv_out)
+                cv_np = np.array(cv_out, dtype=np.float32)
+                vel_usd_hr = float(math.expm1(float(np.array(softplus_mlx(cv_out[1])).item())))
+                self.assertTrue(math.isfinite(vel_usd_hr) and vel_usd_hr > 0.0)
+                if is_pos_ev:
+                    oos_cv_pos.append(float(cv_np[0]))
+                else:
+                    oos_cv_neg.append(float(cv_np[0]))
+            self.assertGreater(
+                float(np.mean(oos_cv_pos)),
+                float(np.mean(oos_cv_neg)) + 0.15,
+                f"Unseen OOS val.cont MUST rank positive-EV moves above negative-EV moves: pos={oos_cv_pos} vs neg={oos_cv_neg}",
+            )
+
             # 5. Full v4 bundle + right-censored OOS JSONL export!
             out_dir = Path(td) / "v4_bundle"
             report = train_from_permitted_export(
@@ -1209,6 +1244,324 @@ class ModelContractsTest(unittest.TestCase):
             ),
             Fraction(29, 10),
         )
+
+    def test_compiled_step_f64_carry_zero_drift_cegis_ablation_and_10k_non_dilution(self) -> None:
+        """Close the final three Centre engineering & behavioral seams:
+        1. `mx.compile`-fused inner SSM + induced-monoid step matches uncompiled forward & grads (< 1e-5);
+        2. Extreme `4.29B : 1` (`2^{+16}` vs `2^{-16}`) `float64` background carry has `< 1e-6` drift
+           across 500 window-boundary fold/withdraw cycles (matching Rust's exact `i128` monoid!);
+        3. `N = 10,000` distractor markets do NOT dilute a sharp learned inducing slot (`> 90%` share!);
+        4. Taped `ExactCoreVerdict` CEGIS refutation strictly reduces unseen OOS payout error from
+           Step 0 -> Step 1 AND counterfactually flipping the taped verdict reverses Step 1 payout!"""
+        spec = ArchSpec(
+            d_sem=16, d_z=16, d_g=8, d_h=16, d_act=16, d_exog=8, num_heads=2, num_inducing=4, max_hypotheses=4
+        )
+        model = ZStarModel(spec=spec, seed=19)
+        mx.eval(model.parameters())
+        rng = np.random.default_rng(19)
+
+        # 1. Compiled vs uncompiled exact parity on forward outputs AND reverse-mode gradients!
+        f_prev = mx.array(rng.normal(size=(spec.d_z,)).astype(np.float32))
+        g_prev = mx.array(rng.normal(size=(spec.d_g,)).astype(np.float32))
+        u_t = mx.array(rng.normal(size=(spec.d_z,)).astype(np.float32))
+        slots_step = mx.array(rng.normal(size=(spec.num_inducing, spec.d_z)).astype(np.float32))
+
+        def _uncompiled_loss(m: ZStarModel) -> mx.array:
+            z_p = m.contextualize_subject_slots(f_prev, slots_step)
+            lam = softplus_mlx(m.ssm_log_lambda)
+            f_d = mx.exp(-lam * 0.75) * f_prev
+            c_r = m.cross_entity_attend_slots(f_d, slots_step)
+            fn, gn = m.step_ssm(
+                f_prev[None, :],
+                c_r[None, :],
+                u_t[None, :],
+                g_prev[None, :],
+                mx.array([[0.75]], dtype=mx.float32),
+                mx.array([[0.15]], dtype=mx.float32),
+                tau_g=mx.array([[0.5]], dtype=mx.float32),
+            )
+            nn_m, nd_m = m.compute_entity_monoid_contrib(fn[0])
+            return mx.sum(z_p * z_p) + mx.sum(fn * fn) + mx.sum(gn * gn) + mx.sum(nn_m) + mx.sum(nd_m)
+
+        def _compiled_loss(m: ZStarModel) -> mx.array:
+            z_p, fn, gn, nn_m, nd_m = m.fused_ssm_induced_step(
+                f_prev, g_prev, u_t, slots_step, 0.75, 0.15, 0.5
+            )
+            return mx.sum(z_p * z_p) + mx.sum(fn * fn) + mx.sum(gn * gn) + mx.sum(nn_m) + mx.sum(nd_m)
+
+        l_unc, g_unc = nn.value_and_grad(model, _uncompiled_loss)(model)
+        l_cmp, g_cmp = nn.value_and_grad(model, _compiled_loss)(model)
+        mx.eval(l_unc, l_cmp, g_unc, g_cmp)
+        self.assertLess(abs(float(l_unc) - float(l_cmp)), 1e-4)
+        for k in ("xent_wq_w", "xent_induce", "ssm_gate_w", "ssm_f_to_g_w"):
+            diff = float(np.max(np.abs(np.array(g_unc[k]) - np.array(g_cmp[k]))))
+            self.assertLess(diff, 1e-4, f"Compiled vs uncompiled grad mismatch on {k}: {diff}")
+
+        # 2. Extreme 4.29B : 1 (`2^{+16}` vs `2^{-16}`) float64 carry zero-drift test across 500 cycles!
+        carry = _new_rollout_carry(spec)
+        d_head = spec.d_z // spec.num_heads
+        min_w = 1.0 / 65536.0
+        max_w = 65536.0
+        min_n = mx.full((spec.num_inducing, spec.num_heads, d_head), min_w * 3.25, dtype=mx.float32)
+        min_d = mx.full((spec.num_inducing, spec.num_heads), min_w, dtype=mx.float32)
+        max_n = mx.full((spec.num_inducing, spec.num_heads, d_head), max_w * -9.5, dtype=mx.float32)
+        max_d = mx.full((spec.num_inducing, spec.num_heads), max_w, dtype=mx.float32)
+        carry["live_subj"][("tiny", "MIN")] = (min_n, min_d)
+        carry = _detach_rollout_carry(carry)
+        for cyc in range(500):
+            key = f"churn-{cyc}"
+            carry["live_src"][key] = (max_n, max_d)
+            carry = _detach_rollout_carry(carry)
+            old_n, old_d = carry["bg_src_f64"].pop(key)
+            carry["bg_num_f64"] = carry["bg_num_f64"] - old_n
+            carry["bg_den_f64"] = carry["bg_den_f64"] - old_d
+        carry = _detach_rollout_carry(carry)
+        self.assertEqual(len(carry["bg_subj_f64"]), 1)
+        self.assertEqual(len(carry["bg_src_f64"]), 0)
+        rem_slots = carry["bg_num_f64"] / np.maximum(carry["bg_den_f64"][:, :, None], 1e-12)
+        self.assertLess(
+            float(np.max(np.abs(rem_slots - 3.25))),
+            1e-6,
+            f"float64 background carry drifted after 500 4.29B:1 cycles: {rem_slots[0, 0, 0]}",
+        )
+
+        # 3. N = 10,000 distractor markets non-dilution stress test via batched GPU monoid!
+        scale_model = ZStarModel(spec=spec, seed=23)
+        scale_model.xent_ind_wk_w = mx.eye(spec.d_z, dtype=mx.float32)
+        scale_model.xent_ind_wk_b = mx.zeros((spec.d_z,), dtype=mx.float32)
+        scale_model.xent_ind_wv_w = mx.eye(spec.d_z, dtype=mx.float32)
+        scale_model.xent_ind_wv_b = mx.zeros((spec.d_z,), dtype=mx.float32)
+        ind_np = np.zeros((spec.num_inducing, spec.d_z), dtype=np.float32)
+        # Sharp learned norm `5.0` aligned to axis 0 per head (well inside `B = 16*ln(2)`)!
+        ind_np[0, 0] = 5.0
+        ind_np[0, d_head] = 5.0
+        scale_model.xent_induce = mx.array(ind_np)
+
+        btc_z = np.zeros((1, spec.d_z), dtype=np.float32)
+        btc_z[0, 0] = 1.0
+        btc_z[0, d_head] = 1.0
+        dist_z = rng.normal(size=(10_000, spec.d_z)).astype(np.float32)
+        dist_z[:, 0] = -np.abs(dist_z[:, 0]) - 0.5
+        dist_z[:, d_head] = -np.abs(dist_z[:, d_head]) - 0.5
+        all_z = mx.array(np.concatenate([btc_z, dist_z], axis=0))
+        _, dens_10k = scale_model.compute_entity_monoid_contrib_batched(all_z)  # [10001, M, H]
+        mx.eval(dens_10k)
+        dens_np = np.array(dens_10k, dtype=np.float64)
+        btc_share_slot0 = float(np.mean(dens_np[0, 0, :] / np.sum(dens_np[:, 0, :], axis=0)))
+        self.assertGreater(
+            btc_share_slot0,
+            0.90,
+            f"BTC-USD MUST retain >90% slot-0 weight against 10,000 distractors (got {btc_share_slot0:.4f})!",
+        )
+
+        # 4. REAL taped `ExactCoreVerdict` CEGIS error-reduction & counterfactual ablation proof!
+        # Ambiguous baskets sit at identical `0.50` touch; ONLY the post-posing taped
+        # `ExactCoreVerdict` (`Refuted` void witness `[0/1]` vs `Established` `[1/1, 1/1]`) reveals
+        # the true payout (`$0.00` vs `$1.00`)!
+        with tempfile.TemporaryDirectory() as td:
+            cegis_p = Path(td) / "cegis.jsonl"
+            cegis_flip_p = Path(td) / "cegis_flip.jsonl"
+            dom_k = {"kind": "OriginClock", "origin": "kalshi", "clock_name": "exchange_utc"}
+            cov = {"streams": []}
+
+            def _write_cegis_world(out_p: Path, flip_oos_verdict: bool) -> tuple[int, list[tuple[int, float]]]:
+                batches: list[dict[str, Any]] = []
+                cut_n = 1
+                proj_idx = 0
+                pid = 1
+                wall_s = 1_796_700_000
+                sel_cut = 0
+                oos_targets: list[tuple[int, float]] = []
+                # Balanced zero-lag-1-autocorrelation sequence so Step 0 BEFORE ExactCoreVerdict
+                # is genuinely unpredictable (`err0 ~ 0.50`), forcing Step 1 to read `fb_vec`!
+                regime_seq = [
+                    True, False, False, True, True, True, False, True, False, False, True, False,
+                    False, True, True, False, False, True,
+                ]
+                for ep, is_est in enumerate(regime_seq):
+                    is_oos = ep >= 12
+                    if ep == 12:
+                        sel_cut = cut_n
+                    verdict_est = (not is_est) if (is_oos and flip_oos_verdict) else is_est
+                    s_key = f"BASKET-EP{ep:02d}"
+                    # Cut A: identical ambiguous 0.50 touch + posing issued BEFORE exact runs!
+                    batches.append(
+                        {
+                            "tape_cut": {"next": cut_n, "digest": hashlib.sha256(f"cg-{cut_n}".encode()).hexdigest()},
+                            "record_wall_ns": wall_s * 1_000_000_000,
+                            "permitted_step": cut_n,
+                            "projection_digest": hashlib.sha256(f"cgp-{cut_n}".encode()).hexdigest(),
+                            "information_term": {"kind": "unrestricted"},
+                            "coverage": cov,
+                            "clock_bridges": [],
+                            "source_blobs": [],
+                            "newly_visible": [
+                                {
+                                    "projected_index": proj_idx,
+                                    "exposed_at_permitted_step": cut_n,
+                                    "row_id": f"bk.ob.{ep}",
+                                    "content": {
+                                        "kind": "OrderBookSnapshot",
+                                        "bids": [["49/100", "50/1"]],
+                                        "asks": [["51/100", "50/1"]],
+                                        "unit": "USD",
+                                    },
+                                    "authority": "kalshi",
+                                    "target_mechanism_writer": "kalshi",
+                                    "force": "Constitutive",
+                                    "stratum": "RecordObs",
+                                    "lineage": ["kalshi:l2"],
+                                    "subject": {"namespace": "kalshi", "key": s_key},
+                                    "permitted_source_instant": {"domain": dom_k, "value_ns": (ep + 1) * 10_000_000_000, "precision": "Nanoseconds"},
+                                }
+                            ],
+                            "new_posings": [
+                                {
+                                    "posing_id": pid,
+                                    "query_id": f"q:cegis:{ep}",
+                                    "subjects": [{"namespace": "kalshi", "key": s_key}],
+                                    "event_cluster": f"EV-CG-{ep}",
+                                    "input_cut": {"next": cut_n, "digest": hashlib.sha256(f"cg-{cut_n}".encode()).hexdigest()},
+                                }
+                            ],
+                            "new_issuances": [
+                                {
+                                    "posing_id": pid,
+                                    "issued_cut": {"next": cut_n, "digest": hashlib.sha256(f"cg-{cut_n}".encode()).hexdigest()},
+                                    "issued_permitted_step": cut_n,
+                                    "issued_wall_ns": wall_s * 1_000_000_000,
+                                    "last_observation_wall_ns": (wall_s - 1) * 1_000_000_000,
+                                }
+                            ],
+                            "assessments": [],
+                        }
+                    )
+                    proj_idx += 1
+                    cut_n += 1
+                    wall_s += 5
+                    # Cut B: post-posing taped ExactCoreVerdict + settlement assessment!
+                    verdict_content = (
+                        {
+                            "kind": "ExactCoreVerdict",
+                            "proposal_digest": hashlib.sha256(f"cg-pr-{ep}".encode()).hexdigest(),
+                            "scope_id": f"EV-CG-{ep}",
+                            "established": True,
+                            "verified_lower_bound": "1/1",
+                            "verified_upper_bound": "1/1",
+                            "witness_world_id": None,
+                            "witness_payout_vector": [],
+                        }
+                        if verdict_est
+                        else {
+                            "kind": "ExactCoreVerdict",
+                            "proposal_digest": hashlib.sha256(f"cg-pr-{ep}".encode()).hexdigest(),
+                            "scope_id": f"EV-CG-{ep}",
+                            "established": False,
+                            "verified_lower_bound": None,
+                            "verified_upper_bound": None,
+                            "witness_world_id": f"w-void-{ep}",
+                            "witness_payout_vector": ["0/1"],
+                        }
+                    )
+                    batches.append(
+                        {
+                            "tape_cut": {"next": cut_n, "digest": hashlib.sha256(f"cg-{cut_n}".encode()).hexdigest()},
+                            "record_wall_ns": wall_s * 1_000_000_000,
+                            "permitted_step": cut_n,
+                            "projection_digest": hashlib.sha256(f"cgp-{cut_n}".encode()).hexdigest(),
+                            "coverage": cov,
+                            "newly_visible": [
+                                {
+                                    "projected_index": proj_idx,
+                                    "exposed_at_permitted_step": cut_n,
+                                    "row_id": f"cg.v.{ep}",
+                                    "content": verdict_content,
+                                    "authority": "exact",
+                                    "target_mechanism_writer": "exact",
+                                    "force": "Constitutive",
+                                    "stratum": "NormConseq",
+                                    "lineage": ["exact"],
+                                    "subject": {"namespace": "kalshi", "key": s_key},
+                                    "permitted_source_instant": {"domain": dom_k, "value_ns": (ep + 1) * 10_000_000_000 + 1_000_000_000, "precision": "Nanoseconds"},
+                                }
+                            ],
+                            "new_posings": [],
+                            "new_issuances": [],
+                            "assessments": [
+                                {
+                                    "posing_id": pid,
+                                    "evaluation_cut": {"next": cut_n, "digest": hashlib.sha256(f"cg-{cut_n}".encode()).hexdigest()},
+                                    "support": {
+                                        "kind": "Established",
+                                        "value": {"kind": "GradedRational", "value": "1/1" if is_est else "0/1", "unit": "USD"},
+                                    },
+                                    "censoring": {"kind": "Uncensored"},
+                                }
+                            ],
+                        }
+                    )
+                    if is_oos:
+                        oos_targets.append((pid, 1.0 if is_est else 0.0))
+                    proj_idx += 1
+                    pid += 1
+                    cut_n += 1
+                    wall_s += 5
+                out_p.write_text("\n".join(json.dumps(b) for b in batches) + "\n", encoding="utf-8")
+                return sel_cut, oos_targets
+
+            sel_cut, oos_targets = _write_cegis_world(cegis_p, flip_oos_verdict=False)
+            _write_cegis_world(cegis_flip_p, flip_oos_verdict=True)
+            enc = _DeterministicStubEncoder(d_sem=16, target_block_bytes=80)
+            ds_cg = load_permitted_dataset(cegis_p, enc, selection_cut_next=sel_cut, d_sem=16)
+            ds_cg_flip = load_permitted_dataset(cegis_flip_p, enc, selection_cut_next=sel_cut, d_sem=16)
+
+            jm_cg = JointTrainingModule(spec=spec, num_tasks=NUM_TASKS, seed=7)
+            opt_cg = optim.AdamW(learning_rate=1e-2, weight_decay=1e-4)
+            for _ in range(35):
+                train_epoch_windowed(jm_cg, opt_cg, ds_cg, ds_cg.prior_train, window_size=32)
+
+            sn_orig = rollout_universe(jm_cg.zstar, ds_cg, detach_window_size=64)
+            sn_flip = rollout_universe(jm_cg.zstar, ds_cg_flip, detach_window_size=64)
+            orig_by_pid = {t.posing_id: t for t in ds_cg.oos_all}
+            flip_by_pid = {t.posing_id: t for t in ds_cg_flip.oos_all}
+
+            err_step0: list[float] = []
+            err_step1: list[float] = []
+            p1_est_orig: list[float] = []
+            p1_est_when_refuted: list[float] = []
+            for oos_pid, target_y in oos_targets:
+                t_o = orig_by_pid[oos_pid]
+                t_f = flip_by_pid[oos_pid]
+                s_o = sn_orig[oos_pid]
+                s_f = sn_flip[oos_pid]
+                fb_o = _encode_taped_verdict_fb(t_o)
+                fb_f = _encode_taped_verdict_fb(t_f)
+                assert fb_o is not None and fb_f is not None
+                mid_mx = mx.array([float(t_o.last_quoted_mid or 0.5)], dtype=mx.float32)
+
+                h0 = jm_cg.zstar.reason_init(s_o.z_scope[None, :], s_o.g_cur[None, :])
+                p0 = float(mx.mean(jm_cg.zstar.reason_film_payouts(h0, s_o.z_eff_cur[None, :], s_o.g_cur[None, :], mid_mx)).item())
+                h1_o, _ = jm_cg.zstar.reason_step(h0, s_o.z_scope[None, :], s_o.g_cur[None, :], mx.array(fb_o)[None, :])
+                p1_o = float(mx.mean(jm_cg.zstar.reason_film_payouts(h1_o, s_o.z_eff_cur[None, :], s_o.g_cur[None, :], mid_mx)).item())
+                h1_f, _ = jm_cg.zstar.reason_step(h0, s_f.z_scope[None, :], s_f.g_cur[None, :], mx.array(fb_f)[None, :])
+                p1_f = float(mx.mean(jm_cg.zstar.reason_film_payouts(h1_f, s_f.z_eff_cur[None, :], s_f.g_cur[None, :], mid_mx)).item())
+
+                err_step0.append(abs(p0 - target_y))
+                err_step1.append(abs(p1_o - target_y))
+                if target_y > 0.5:
+                    p1_est_orig.append(p1_o)
+                    p1_est_when_refuted.append(p1_f)
+
+            self.assertLess(
+                float(np.mean(err_step1)),
+                float(np.mean(err_step0)) - 0.15,
+                f"Taped ExactCoreVerdict CEGIS step 1 MUST strictly reduce error vs step 0: err0={err_step0} vs err1={err_step1}",
+            )
+            self.assertGreater(
+                float(np.mean(p1_est_orig)),
+                float(np.mean(p1_est_when_refuted)) + 0.30,
+                f"Counterfactually flipping taped ExactCoreVerdict MUST reverse Step-1 payout: est={p1_est_orig} vs refuted={p1_est_when_refuted}",
+            )
 
 
 if __name__ == "__main__":

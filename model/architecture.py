@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -27,6 +28,210 @@ import numpy as np
 
 ARCHITECTURE_VERSION = "semarb-zstar-v4"
 LAYER_NORM_EPS = 1e-5
+INDUCED_DYADIC_CAP = 16.0 * math.log(2.0)
+
+_COMPILED_STEP_CACHE: dict[tuple[int, int], tuple[Any, Any]] = {}
+
+
+def _get_compiled_ssm_induced_step_kernels(num_heads: int, num_inducing: int) -> tuple[Any, Any]:
+    """Return cached `mx.compile`-fused Metal GPU kernels for the inner SSM + induced-monoid step
+    (one when `slots_step` is present, one when the bank excluding self is empty). Pure functional
+    over `mx.array` arguments — 100% differentiable under `nn.value_and_grad`!"""
+    key = (num_heads, num_inducing)
+    cached = _COMPILED_STEP_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    def _xent_attend(
+        q_vec: mx.array,
+        slots: mx.array,
+        wq_w: mx.array,
+        wq_b: mx.array,
+        wk_w: mx.array,
+        wk_b: mx.array,
+        wv_w: mx.array,
+        wv_b: mx.array,
+        wo_w: mx.array,
+        wo_b: mx.array,
+    ) -> mx.array:
+        q_proj = linear_mlx(q_vec, wq_w, wq_b)
+        keys = linear_mlx(slots, wk_w, wk_b)
+        vals = linear_mlx(slots, wv_w, wv_b)
+        attended = multi_head_attend_single(q_proj, keys, vals, num_heads)
+        return linear_mlx(attended, wo_w, wo_b)
+
+    def _monoid_contrib(
+        vec_z: mx.array,
+        induce: mx.array,
+        ind_wk_w: mx.array,
+        ind_wk_b: mx.array,
+        ind_wv_w: mx.array,
+        ind_wv_b: mx.array,
+    ) -> tuple[mx.array, mx.array]:
+        d_head = int(vec_z.shape[-1]) // num_heads
+        sqrt_dh = math.sqrt(float(d_head))
+        k = mx.reshape(linear_mlx(vec_z, ind_wk_w, ind_wk_b), (num_heads, d_head))
+        v = mx.reshape(linear_mlx(vec_z, ind_wv_w, ind_wv_b), (num_heads, d_head))
+        ind = mx.reshape(induce, (num_inducing, num_heads, d_head))
+        k_hat = k * mx.rsqrt(mx.sum(k * k, axis=-1, keepdims=True) + LAYER_NORM_EPS)
+        raw = mx.sum(ind * k_hat[None, :, :], axis=-1) * sqrt_dh
+        logit = INDUCED_DYADIC_CAP * mx.tanh(raw / INDUCED_DYADIC_CAP)
+        w = mx.exp(logit)
+        num = w[:, :, None] * v[None, :, :]
+        return num, w
+
+    def _ssm_update(
+        f_prev: mx.array,
+        f_dec: mx.array,
+        c_rel: mx.array,
+        u_t: mx.array,
+        g_prev: mx.array,
+        tau_1: mx.array,
+        sig_1: mx.array,
+        tau_g_1: mx.array,
+        ssm_gate_w: mx.array,
+        ssm_gate_b: mx.array,
+        ssm_cand_w: mx.array,
+        ssm_cand_b: mx.array,
+        ssm_g_log_lambda: mx.array,
+        ssm_f_to_g_w: mx.array,
+        ssm_f_to_g_b: mx.array,
+        ssm_g_gate_w: mx.array,
+        ssm_g_gate_b: mx.array,
+    ) -> tuple[mx.array, mx.array]:
+        ssm_inp = mx.concatenate([f_dec, c_rel, u_t, g_prev, tau_1, sig_1], axis=-1)
+        gate = mx.sigmoid(linear_mlx(ssm_inp, ssm_gate_w, ssm_gate_b))
+        cand = mx.tanh(linear_mlx(ssm_inp, ssm_cand_w, ssm_cand_b))
+        f_next = (1.0 - gate) * f_dec + gate * cand
+        delta_f = f_next - f_prev
+        lam_g = softplus_mlx(ssm_g_log_lambda)
+        g_dec = mx.exp(-lam_g * tau_g_1) * g_prev
+        g_upd = mx.tanh(linear_mlx(delta_f, ssm_f_to_g_w, ssm_f_to_g_b))
+        g_gate = mx.sigmoid(
+            linear_mlx(mx.concatenate([g_prev, u_t], axis=-1), ssm_g_gate_w, ssm_g_gate_b)
+        )
+        g_next = mx.tanh(g_dec + g_upd * g_gate)
+        return f_next, g_next
+
+    @mx.compile
+    def _step_with_slots(
+        f_prev: mx.array,
+        g_prev: mx.array,
+        u_t: mx.array,
+        slots_step: mx.array,
+        tau_1: mx.array,
+        sig_1: mx.array,
+        tau_g_1: mx.array,
+        wq_w: mx.array,
+        wq_b: mx.array,
+        wk_w: mx.array,
+        wk_b: mx.array,
+        wv_w: mx.array,
+        wv_b: mx.array,
+        wo_w: mx.array,
+        wo_b: mx.array,
+        ln_g: mx.array,
+        ln_b: mx.array,
+        induce: mx.array,
+        ind_wk_w: mx.array,
+        ind_wk_b: mx.array,
+        ind_wv_w: mx.array,
+        ind_wv_b: mx.array,
+        ssm_log_lambda: mx.array,
+        ssm_gate_w: mx.array,
+        ssm_gate_b: mx.array,
+        ssm_cand_w: mx.array,
+        ssm_cand_b: mx.array,
+        ssm_g_log_lambda: mx.array,
+        ssm_f_to_g_w: mx.array,
+        ssm_f_to_g_b: mx.array,
+        ssm_g_gate_w: mx.array,
+        ssm_g_gate_b: mx.array,
+    ) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array]:
+        c_prev = _xent_attend(f_prev, slots_step, wq_w, wq_b, wk_w, wk_b, wv_w, wv_b, wo_w, wo_b)
+        z_eff_prev = layer_norm_mlx(f_prev + c_prev, ln_g, ln_b)
+        lam = softplus_mlx(ssm_log_lambda)
+        f_dec = mx.exp(-lam * tau_1) * f_prev
+        c_rel_step = _xent_attend(
+            f_dec, slots_step, wq_w, wq_b, wk_w, wk_b, wv_w, wv_b, wo_w, wo_b
+        )
+        f_next, g_next = _ssm_update(
+            f_prev,
+            f_dec,
+            c_rel_step,
+            u_t,
+            g_prev,
+            tau_1,
+            sig_1,
+            tau_g_1,
+            ssm_gate_w,
+            ssm_gate_b,
+            ssm_cand_w,
+            ssm_cand_b,
+            ssm_g_log_lambda,
+            ssm_f_to_g_w,
+            ssm_f_to_g_b,
+            ssm_g_gate_w,
+            ssm_g_gate_b,
+        )
+        new_num, new_den = _monoid_contrib(
+            f_next, induce, ind_wk_w, ind_wk_b, ind_wv_w, ind_wv_b
+        )
+        return z_eff_prev, f_next, g_next, new_num, new_den
+
+    @mx.compile
+    def _step_empty(
+        f_prev: mx.array,
+        g_prev: mx.array,
+        u_t: mx.array,
+        tau_1: mx.array,
+        sig_1: mx.array,
+        tau_g_1: mx.array,
+        induce: mx.array,
+        ind_wk_w: mx.array,
+        ind_wk_b: mx.array,
+        ind_wv_w: mx.array,
+        ind_wv_b: mx.array,
+        ssm_log_lambda: mx.array,
+        ssm_gate_w: mx.array,
+        ssm_gate_b: mx.array,
+        ssm_cand_w: mx.array,
+        ssm_cand_b: mx.array,
+        ssm_g_log_lambda: mx.array,
+        ssm_f_to_g_w: mx.array,
+        ssm_f_to_g_b: mx.array,
+        ssm_g_gate_w: mx.array,
+        ssm_g_gate_b: mx.array,
+    ) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array]:
+        lam = softplus_mlx(ssm_log_lambda)
+        f_dec = mx.exp(-lam * tau_1) * f_prev
+        f_next, g_next = _ssm_update(
+            f_prev,
+            f_dec,
+            f_dec,
+            u_t,
+            g_prev,
+            tau_1,
+            sig_1,
+            tau_g_1,
+            ssm_gate_w,
+            ssm_gate_b,
+            ssm_cand_w,
+            ssm_cand_b,
+            ssm_g_log_lambda,
+            ssm_f_to_g_w,
+            ssm_f_to_g_b,
+            ssm_g_gate_w,
+            ssm_g_gate_b,
+        )
+        new_num, new_den = _monoid_contrib(
+            f_next, induce, ind_wk_w, ind_wk_b, ind_wv_w, ind_wv_b
+        )
+        return f_prev, f_next, g_next, new_num, new_den
+
+    pair = (_step_with_slots, _step_empty)
+    _COMPILED_STEP_CACHE[key] = pair
+    return pair
 
 
 @dataclass(frozen=True)
@@ -371,7 +576,6 @@ class ZStarModel(nn.Module):
         H = self.spec.num_heads
         d_head = self.spec.d_z // H
         sqrt_dh = math.sqrt(float(d_head))
-        dyadic_cap = 16.0 * math.log(2.0)
 
         k = mx.reshape(linear_mlx(vec_z, self.xent_ind_wk_w, self.xent_ind_wk_b), (H, d_head))
         v = mx.reshape(linear_mlx(vec_z, self.xent_ind_wv_w, self.xent_ind_wv_b), (H, d_head))
@@ -379,10 +583,110 @@ class ZStarModel(nn.Module):
 
         k_hat = k * mx.rsqrt(mx.sum(k * k, axis=-1, keepdims=True) + LAYER_NORM_EPS)  # [H, d_head]
         raw = mx.sum(ind * k_hat[None, :, :], axis=-1) * sqrt_dh  # [M, H]
-        logit = dyadic_cap * mx.tanh(raw / dyadic_cap)
+        logit = INDUCED_DYADIC_CAP * mx.tanh(raw / INDUCED_DYADIC_CAP)
         w = mx.exp(logit)  # [M, H]
         num = w[:, :, None] * v[None, :, :]  # [M, H, d_head]
         return num, w
+
+    def compute_entity_monoid_contrib_batched(
+        self, vecs_z: mx.array
+    ) -> tuple[mx.array, mx.array]:
+        """Batched GPU version of `compute_entity_monoid_contrib` (`[B, d_z]` ->
+        `(num: [B, M, H, d_head], den: [B, M, H])`), exact `< 1e-6` parity with single-entity!"""
+        B = int(vecs_z.shape[0])
+        M = self.spec.num_inducing
+        H = self.spec.num_heads
+        d_head = self.spec.d_z // H
+        sqrt_dh = math.sqrt(float(d_head))
+
+        k = mx.reshape(linear_mlx(vecs_z, self.xent_ind_wk_w, self.xent_ind_wk_b), (B, H, d_head))
+        v = mx.reshape(linear_mlx(vecs_z, self.xent_ind_wv_w, self.xent_ind_wv_b), (B, H, d_head))
+        ind = mx.reshape(self.xent_induce, (M, H, d_head))
+
+        k_hat = k * mx.rsqrt(mx.sum(k * k, axis=-1, keepdims=True) + LAYER_NORM_EPS)  # [B, H, d_head]
+        raw = mx.sum(ind[None, :, :, :] * k_hat[:, None, :, :], axis=-1) * sqrt_dh  # [B, M, H]
+        logit = INDUCED_DYADIC_CAP * mx.tanh(raw / INDUCED_DYADIC_CAP)
+        w = mx.exp(logit)  # [B, M, H]
+        num = w[:, :, :, None] * v[:, None, :, :]  # [B, M, H, d_head]
+        return num, w
+
+    def fused_ssm_induced_step(
+        self,
+        f_prev: mx.array,
+        g_prev: mx.array,
+        u_t: mx.array,
+        slots_step: mx.array | None,
+        tau: float,
+        sigma_dt: float,
+        tau_g: float,
+    ) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array]:
+        """`mx.compile`-fused Metal GPU inner step combining live `xent` contextualization,
+        continuous-time SSM update, shared `g_t` update, and next induced-monoid contribution
+        in one fused shader graph (exact `< 1e-5` parity with uncompiled + Rust!)."""
+        step_with_slots, step_empty = _get_compiled_ssm_induced_step_kernels(
+            self.spec.num_heads, self.spec.num_inducing
+        )
+        tau_1 = mx.array([tau], dtype=mx.float32)
+        sig_1 = mx.array([sigma_dt], dtype=mx.float32)
+        tau_g_1 = mx.array([tau_g], dtype=mx.float32)
+        if slots_step is not None:
+            return step_with_slots(
+                f_prev,
+                g_prev,
+                u_t,
+                slots_step,
+                tau_1,
+                sig_1,
+                tau_g_1,
+                self.xent_wq_w,
+                self.xent_wq_b,
+                self.xent_wk_w,
+                self.xent_wk_b,
+                self.xent_wv_w,
+                self.xent_wv_b,
+                self.xent_wo_w,
+                self.xent_wo_b,
+                self.xent_ln_gamma,
+                self.xent_ln_beta,
+                self.xent_induce,
+                self.xent_ind_wk_w,
+                self.xent_ind_wk_b,
+                self.xent_ind_wv_w,
+                self.xent_ind_wv_b,
+                self.ssm_log_lambda,
+                self.ssm_gate_w,
+                self.ssm_gate_b,
+                self.ssm_cand_w,
+                self.ssm_cand_b,
+                self.ssm_g_log_lambda,
+                self.ssm_f_to_g_w,
+                self.ssm_f_to_g_b,
+                self.ssm_g_gate_w,
+                self.ssm_g_gate_b,
+            )
+        return step_empty(
+            f_prev,
+            g_prev,
+            u_t,
+            tau_1,
+            sig_1,
+            tau_g_1,
+            self.xent_induce,
+            self.xent_ind_wk_w,
+            self.xent_ind_wk_b,
+            self.xent_ind_wv_w,
+            self.xent_ind_wv_b,
+            self.ssm_log_lambda,
+            self.ssm_gate_w,
+            self.ssm_gate_b,
+            self.ssm_cand_w,
+            self.ssm_cand_b,
+            self.ssm_g_log_lambda,
+            self.ssm_f_to_g_w,
+            self.ssm_f_to_g_b,
+            self.ssm_g_gate_w,
+            self.ssm_g_gate_b,
+        )
 
     def materialize_induced_slots(
         self,

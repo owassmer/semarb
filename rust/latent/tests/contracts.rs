@@ -3258,3 +3258,152 @@ fn semarb_zstar_v4_induced_monoid_exact_invariance_verdicts_and_dbsp_closure_bri
     assert_eq!(reply.probability_grid().len(), 2);
     assert_eq!(tail_ub, ExactRat::new(1, 20).expect("0.05"));
 }
+
+#[test]
+fn semarb_zstar_v4_10k_markets_non_dilution_and_exact_i128_zero_drift() {
+    use latent::state::{EntityMonoidContrib, InducedUniverseBank};
+
+    let spec = ArchSpec {
+        d_sem: 8,
+        d_z: 8,
+        d_g: 4,
+        d_h: 8,
+        d_act: 16,
+        d_exog: 4,
+        num_heads: 2,
+        num_inducing: 4,
+        max_hypotheses: 4,
+    };
+
+    // 1. Insert 10,000 orthogonal distractor markets + 1 aligned BTC-USD entity into InducedUniverseBank!
+    let mut bank = InducedUniverseBank::empty(spec);
+    let m_cnt = spec.num_inducing;
+    let h_cnt = spec.num_heads;
+    let d_z = spec.d_z;
+    let d_head = d_z / h_cnt;
+    let dyadic_cap = 16.0 * std::f64::consts::LN_2;
+    let sqrt_dh = f64::from(latent::math::usize_to_f32(d_head)).sqrt();
+
+    let make_contrib = |k_vec: [f64; 8], v_vec: [f64; 8]| -> EntityMonoidContrib {
+        let mut num_scaled = vec![0i128; m_cnt * d_z];
+        let mut den_scaled = vec![0i128; m_cnt * h_cnt];
+        for h in 0..h_cnt {
+            let hb = h * d_head;
+            let mut sq = 0.0f64;
+            for d in 0..d_head {
+                sq += k_vec[hb + d] * k_vec[hb + d];
+            }
+            let inv_n = 1.0 / (sq + 1e-5).sqrt();
+            for m in 0..m_cnt {
+                // Sharp learned slot-0 norm `5.0` aligned to axis 0 (`raw = +10.0`, well inside `B = 16*ln(2)`)!
+                let raw = if m == 0 {
+                    sqrt_dh * 5.0 * k_vec[hb] * inv_n
+                } else {
+                    0.0
+                };
+                let logit = dyadic_cap * (raw / dyadic_cap).tanh();
+                let w = logit.exp();
+                den_scaled[m * h_cnt + h] = latent::math::f64_to_fixed_i128(w).expect("fixed");
+                for d in 0..d_head {
+                    num_scaled[m * d_z + hb + d] =
+                        latent::math::f64_to_fixed_i128(w * v_vec[hb + d]).expect("fixed");
+                }
+            }
+        }
+        EntityMonoidContrib {
+            num_scaled,
+            den_scaled,
+        }
+    };
+
+    // BTC-USD aligned along +axis 0 (`k = [+1, 0, 0, 0]` per head) -> `raw = +10.0`!
+    let btc_subj = SubjectId::new("coinbase", "BTC-USD");
+    let btc_c = make_contrib(
+        [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+        [7.5, -2.0, 1.0, 0.5, 7.5, -2.0, 1.0, 0.5],
+    );
+    bank.upsert_subject(btc_subj, btc_c.clone())
+        .expect("upsert btc");
+
+    // 10,000 unrelated/anti-aligned distractor markets (`k[0] = -0.5` orthogonal/negative)
+    for i in 0..10_000usize {
+        let ang = latent::math::usize_to_f32(i) * 0.0137;
+        let k = [
+            -0.5,
+            f64::from(ang.cos()),
+            f64::from(ang.sin()),
+            0.25,
+            -0.5,
+            f64::from(ang.sin()),
+            f64::from(ang.cos()),
+            -0.25,
+        ];
+        let v = [
+            f64::from(ang.sin()),
+            0.1,
+            -0.1,
+            0.2,
+            f64::from(ang.cos()),
+            0.1,
+            -0.1,
+            0.2,
+        ];
+        bank.upsert_subject(
+            SubjectId::new("distractor", format!("MKT-{i:05}")),
+            make_contrib(k, v),
+        )
+        .expect("upsert distractor");
+    }
+    assert_eq!(bank.entity_count, 10_001);
+
+    // BTC-USD MUST keep >90% of slot 0's stage-1 attention weight even among 10,000 distractors
+    // (exact analytical share ≈ 0.9476 at norm 5.0 — >9,400x uniform 1/10001 and >500x fixed sqrt(d_h)!).
+    let btc_share = bank
+        .stage1_attention_share(&btc_c, None, None)
+        .expect("stage1 share");
+    assert!(
+        btc_share[0] > 0.90,
+        "Learned-sharpness InducedUniverseBank MUST NOT dilute across 10,000 distractors (got slot0 share = {})!",
+        btc_share[0]
+    );
+
+    // 2. Extreme 2^32 dynamic-range (`w = 2^{+16}` vs `w = 2^{-16}`) 1,000-cycle zero-drift i128 proof!
+    let mut drift_bank = InducedUniverseBank::empty(spec);
+    let min_subj = SubjectId::new("tiny", "MIN-WEIGHT");
+    let min_c = EntityMonoidContrib {
+        num_scaled: vec![
+            latent::math::f64_to_fixed_i128((1.0 / 65536.0) * 3.25).expect("min num");
+            m_cnt * d_z
+        ],
+        den_scaled: vec![
+            latent::math::f64_to_fixed_i128(1.0 / 65536.0).expect("min den");
+            m_cnt * h_cnt
+        ],
+    };
+    drift_bank
+        .upsert_subject(min_subj, min_c.clone())
+        .expect("insert min");
+    let max_c = EntityMonoidContrib {
+        num_scaled: vec![
+            latent::math::f64_to_fixed_i128(65536.0 * -9.5).expect("max num");
+            m_cnt * d_z
+        ],
+        den_scaled: vec![latent::math::f64_to_fixed_i128(65536.0).expect("max den"); m_cnt * h_cnt],
+    };
+    for cycle in 0..1_000usize {
+        let sid = WriterScopedSourceId::new("churn", format!("BIG-{cycle}"), "v1");
+        drift_bank
+            .upsert_source(sid.clone(), max_c.clone())
+            .expect("upsert max");
+        drift_bank.remove_source(&sid).expect("remove max");
+    }
+    assert_eq!(drift_bank.entity_count, 1);
+    assert_eq!(
+        drift_bank.total_num, min_c.num_scaled,
+        "Exact i128 monoid MUST have ZERO residual drift after 1,000 4.29B:1 cycles!"
+    );
+    assert_eq!(
+        drift_bank.total_den, min_c.den_scaled,
+        "Exact i128 monoid denominator MUST have ZERO residual drift!"
+    );
+}

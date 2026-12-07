@@ -122,19 +122,29 @@ def _project_exog_shock(delta_g: mx.array, d_exog: int) -> mx.array:
 
 
 def _new_rollout_carry(spec: ArchSpec) -> dict[str, Any]:
+    """Initialize a zero-drift dual-precision universe carry:
+    - Detached background universe (`bg_*_f64`) accumulates in 53-bit `np.float64` (21 full bits of
+      spare precision beyond the `2^{32}` dyadic dynamic range — matching Rust's exact `i128` monoid
+      with ZERO `float32` subtraction cancellation across 50M+ frames!);
+    - Live in-window differentiable contribs (`live_*`) are strictly additive (key-replaced, never
+      subtracted in `float32`) and folded cleanly into `bg_*_f64` at every window boundary!"""
     d_head = spec.d_z // spec.num_heads
     return {
         "g_cur": mx.zeros((spec.d_g,), dtype=mx.float32),
         "subject_states": {},
-        "bank_num": mx.zeros((spec.num_inducing, spec.num_heads, d_head), dtype=mx.float32),
-        "bank_den": mx.zeros((spec.num_inducing, spec.num_heads), dtype=mx.float32),
-        "bank_count": 0,
-        "bank_src_contribs": {},
-        "bank_subj_contribs": {},
+        "bg_num_f64": np.zeros((spec.num_inducing, spec.num_heads, d_head), dtype=np.float64),
+        "bg_den_f64": np.zeros((spec.num_inducing, spec.num_heads), dtype=np.float64),
+        "bg_src_f64": {},
+        "bg_subj_f64": {},
+        "live_src": {},
+        "live_subj": {},
     }
 
 
 def _detach_rollout_carry(carry: dict[str, Any]) -> dict[str, Any]:
+    """Fold all live in-window monoid contributions into exact 53-bit `np.float64` and re-anchor
+    `bg_num_f64` / `bg_den_f64` directly from active entries so ZERO cumulative drift can ever
+    survive across T-BPTT window boundaries!"""
     detached_subjs: dict[tuple[str, str], dict[str, Any]] = {}
     for skey, st in carry["subject_states"].items():
         detached_subjs[skey] = {
@@ -149,25 +159,48 @@ def _detach_rollout_carry(carry: dict[str, Any]) -> dict[str, Any]:
             "delta_g_exog": mx.stop_gradient(st["delta_g_exog"]),
             "last_tau": mx.stop_gradient(st["last_tau"]),
         }
+
+    # Evaluate live MLX contribs once in batch, then absorb into exact float64 background map.
+    live_arrs: list[mx.array] = []
+    for n, d in carry["live_src"].values():
+        live_arrs.extend([n, d])
+    for n, d in carry["live_subj"].values():
+        live_arrs.extend([n, d])
+    if live_arrs:
+        mx.eval(*live_arrs)
+
+    bg_src_f64: dict[str, tuple[np.ndarray, np.ndarray]] = dict(carry["bg_src_f64"])
+    for pd, (n, d) in carry["live_src"].items():
+        bg_src_f64[pd] = (np.array(n, dtype=np.float64), np.array(d, dtype=np.float64))
+
+    bg_subj_f64: dict[tuple[str, str], tuple[np.ndarray, np.ndarray]] = dict(carry["bg_subj_f64"])
+    for sk, (n, d) in carry["live_subj"].items():
+        bg_subj_f64[sk] = (np.array(n, dtype=np.float64), np.array(d, dtype=np.float64))
+
+    # Re-anchor totals from scratch in exact float64 (zero accumulated subtraction drift!).
+    bg_num_f64 = np.zeros_like(carry["bg_num_f64"], dtype=np.float64)
+    bg_den_f64 = np.zeros_like(carry["bg_den_f64"], dtype=np.float64)
+    for n_arr, d_arr in bg_src_f64.values():
+        bg_num_f64 += n_arr
+        bg_den_f64 += d_arr
+    for n_arr, d_arr in bg_subj_f64.values():
+        bg_num_f64 += n_arr
+        bg_den_f64 += d_arr
+
     return {
         "g_cur": mx.stop_gradient(carry["g_cur"]),
         "subject_states": detached_subjs,
-        "bank_num": mx.stop_gradient(carry["bank_num"]),
-        "bank_den": mx.stop_gradient(carry["bank_den"]),
-        "bank_count": int(carry["bank_count"]),
-        "bank_src_contribs": {
-            pd: (mx.stop_gradient(n), mx.stop_gradient(d))
-            for pd, (n, d) in carry["bank_src_contribs"].items()
-        },
-        "bank_subj_contribs": {
-            sk: (mx.stop_gradient(n), mx.stop_gradient(d))
-            for sk, (n, d) in carry["bank_subj_contribs"].items()
-        },
+        "bg_num_f64": bg_num_f64,
+        "bg_den_f64": bg_den_f64,
+        "bg_src_f64": bg_src_f64,
+        "bg_subj_f64": bg_subj_f64,
+        "live_src": {},
+        "live_subj": {},
     }
 
 
 def _eval_rollout_carry(carry: dict[str, Any]) -> None:
-    arrs: list[mx.array] = [carry["g_cur"], carry["bank_num"], carry["bank_den"]]
+    arrs: list[mx.array] = [carry["g_cur"]]
     for st in carry["subject_states"].values():
         arrs.extend(
             [
@@ -182,9 +215,9 @@ def _eval_rollout_carry(carry: dict[str, Any]) -> None:
                 st["last_tau"],
             ]
         )
-    for n, d in carry["bank_src_contribs"].values():
+    for n, d in carry["live_src"].values():
         arrs.extend([n, d])
-    for n, d in carry["bank_subj_contribs"].values():
+    for n, d in carry["live_subj"].values():
         arrs.extend([n, d])
     mx.eval(*arrs)
 
@@ -254,32 +287,32 @@ def _rollout_steps(
     traj_by_pid: dict[int, PermittedTrajectory],
     carry: dict[str, Any],
 ) -> tuple[dict[int, PosingRolloutSnapshot], dict[str, Any]]:
-    """Run one chronological cross-entity T-BPTT slice using batched GPU ingress + `O(M)` exact
-    Induced Universe Monoid matching `rust/latent/src/engine.rs` 1:1!"""
+    """Run one chronological cross-entity T-BPTT slice using batched GPU ingress, `mx.compile`-fused
+    SSM + induced-monoid stepping, and zero-drift `float64` background / purely-additive live
+    `InducedUniverseBank` matching `rust/latent/src/engine.rs` (`i128`) 1:1!"""
     spec = model.spec
     g_cur: mx.array = carry["g_cur"]
     subject_states: dict[tuple[str, str], dict[str, Any]] = {
         k: dict(v) for k, v in carry["subject_states"].items()
     }
-    bank_num: mx.array = carry["bank_num"]
-    bank_den: mx.array = carry["bank_den"]
-    bank_count: int = int(carry["bank_count"])
-    bank_src_contribs: dict[str, tuple[mx.array, mx.array]] = dict(carry["bank_src_contribs"])
-    bank_subj_contribs: dict[tuple[str, str], tuple[mx.array, mx.array]] = dict(
-        carry["bank_subj_contribs"]
-    )
+    bg_num_f64: np.ndarray = carry["bg_num_f64"].copy()
+    bg_den_f64: np.ndarray = carry["bg_den_f64"].copy()
+    bg_src_f64: dict[str, tuple[np.ndarray, np.ndarray]] = dict(carry["bg_src_f64"])
+    bg_subj_f64: dict[tuple[str, str], tuple[np.ndarray, np.ndarray]] = dict(carry["bg_subj_f64"])
+    live_src: dict[str, tuple[mx.array, mx.array]] = dict(carry["live_src"])
+    live_subj: dict[tuple[str, str], tuple[mx.array, mx.array]] = dict(carry["live_subj"])
 
     zero_z = mx.zeros((spec.d_z,), dtype=mx.float32)
     zero_exog = mx.zeros((spec.d_exog,), dtype=mx.float32)
-    lam_s = softplus_mlx(model.ssm_log_lambda)
 
     # Pre-encode EVERY assertion in this window on Metal GPU in at most 6 batched matmuls!
     window_u_t = _precompute_window_ingress(model, steps)
 
-    # Window-local source encoding cache so `src.*` and `xent.ind*` receive live gradients in EVERY window!
+    # Window-local source encoding cache + batched monoid precomputation across all window sources!
     single_src_cache: dict[str, tuple[mx.array, mx.array]] = {}
     multi_src_cache: dict[tuple[str, ...], tuple[mx.array, mx.array]] = {}
     refreshed_src_in_window: set[str] = set()
+    precomputed_src_monoid: dict[str, tuple[mx.array, mx.array]] = {}
     snapshots: dict[int, PosingRolloutSnapshot] = {}
 
     def _encode_single(pd: str) -> tuple[mx.array, mx.array] | None:
@@ -293,6 +326,29 @@ def _rollout_steps(
         v_rev = model.encode_source_blocks(mx.array(blk[::-1].copy().astype(np.float32)))
         single_src_cache[pd] = (v_fwd, v_rev)
         return v_fwd, v_rev
+
+    # Batch-compute monoid contributions for all unique active sources in this window in ONE GPU call!
+    window_src_digests: list[str] = []
+    seen_win_src: set[str] = set()
+    for step in steps:
+        for pd in step.universe_active_source_digests:
+            if pd not in seen_win_src and pd in dataset.encoded_sources_by_digest:
+                seen_win_src.add(pd)
+                window_src_digests.append(pd)
+    if window_src_digests:
+        src_vecs_list: list[mx.array] = []
+        valid_pds: list[str] = []
+        for pd in window_src_digests:
+            enc = _encode_single(pd)
+            if enc is not None:
+                src_vecs_list.append(enc[0])
+                valid_pds.append(pd)
+        if src_vecs_list:
+            batched_n, batched_d = model.compute_entity_monoid_contrib_batched(
+                mx.stack(src_vecs_list, axis=0)
+            )
+            for bi, pd in enumerate(valid_pds):
+                precomputed_src_monoid[pd] = (batched_n[bi], batched_d[bi])
 
     def _encode_digests(pdigs: tuple[str, ...]) -> tuple[mx.array, mx.array]:
         if not pdigs:
@@ -322,62 +378,100 @@ def _rollout_steps(
         return v_fwd, v_rev
 
     def _sync_active_sources(active_digests: tuple[str, ...]) -> None:
-        nonlocal bank_num, bank_den, bank_count
+        nonlocal bg_num_f64, bg_den_f64
         desired = set(active_digests)
-        # Remove any withdrawn sources (`SourceWithdrawal` -> O(M * d_z) subtraction!)
-        for pd in list(bank_src_contribs.keys()):
+        # Remove any withdrawn sources (`SourceWithdrawal` -> exact f64 bg subtraction or live pop!)
+        for pd in list(bg_src_f64.keys()):
             if pd not in desired:
-                old_n, old_d = bank_src_contribs.pop(pd)
-                bank_num = bank_num - old_n
-                bank_den = bank_den - old_d
-                bank_count -= 1
-        # Upsert newly admitted sources (and refresh carried sources once per window for live grads!)
+                old_n, old_d = bg_src_f64.pop(pd)
+                bg_num_f64 = bg_num_f64 - old_n
+                bg_den_f64 = bg_den_f64 - old_d
+        for pd in list(live_src.keys()):
+            if pd not in desired:
+                live_src.pop(pd)
+        # Upsert newly admitted / refreshed sources into live_src (evicting any carried bg entry in f64!)
         for pd in active_digests:
             if pd not in refreshed_src_in_window:
-                enc = _encode_single(pd)
-                if enc is not None:
-                    new_c = model.compute_entity_monoid_contrib(enc[0])
-                    if pd in bank_src_contribs:
-                        old_n, old_d = bank_src_contribs[pd]
-                        bank_num = bank_num - old_n + new_c[0]
-                        bank_den = bank_den - old_d + new_c[1]
-                    else:
-                        bank_num = bank_num + new_c[0]
-                        bank_den = bank_den + new_c[1]
-                        bank_count += 1
-                    bank_src_contribs[pd] = new_c
+                new_c = precomputed_src_monoid.get(pd)
+                if new_c is None:
+                    enc = _encode_single(pd)
+                    if enc is not None:
+                        new_c = model.compute_entity_monoid_contrib(enc[0])
+                if new_c is not None:
+                    if pd in bg_src_f64:
+                        old_n, old_d = bg_src_f64.pop(pd)
+                        bg_num_f64 = bg_num_f64 - old_n
+                        bg_den_f64 = bg_den_f64 - old_d
+                    live_src[pd] = new_c
                     refreshed_src_in_window.add(pd)
 
-    def _upsert_subject_in_bank(skey: tuple[str, str], vec_z: mx.array) -> None:
-        nonlocal bank_num, bank_den, bank_count
-        new_c = model.compute_entity_monoid_contrib(vec_z)
-        if skey in bank_subj_contribs:
-            old_n, old_d = bank_subj_contribs[skey]
-            bank_num = bank_num - old_n + new_c[0]
-            bank_den = bank_den - old_d + new_c[1]
-        else:
-            bank_num = bank_num + new_c[0]
-            bank_den = bank_den + new_c[1]
-            bank_count += 1
-        bank_subj_contribs[skey] = new_c
+    def _upsert_subject_contrib(skey: tuple[str, str], new_c: tuple[mx.array, mx.array]) -> None:
+        nonlocal bg_num_f64, bg_den_f64
+        if skey in bg_subj_f64:
+            old_n, old_d = bg_subj_f64.pop(skey)
+            bg_num_f64 = bg_num_f64 - old_n
+            bg_den_f64 = bg_den_f64 - old_d
+        live_subj[skey] = new_c
 
     def _slots_excluding(
         *,
         exclude_digests: tuple[str, ...] = (),
         exclude_subject: tuple[str, str] | None = None,
     ) -> mx.array | None:
-        excls: list[tuple[mx.array, mx.array]] = []
-        for pd in exclude_digests:
-            c = bank_src_contribs.get(pd)
-            if c is not None:
-                excls.append(c)
+        excl_d_set = set(exclude_digests)
+        # Exact 53-bit float64 subtraction strictly on detached background universe (`O(M * d_z)`)!
+        bg_rem_count = len(bg_src_f64) + len(bg_subj_f64)
+        bg_n = bg_num_f64
+        bg_d = bg_den_f64
+        bg_copied = False
+        for pd in excl_d_set:
+            c_bg = bg_src_f64.get(pd)
+            if c_bg is not None:
+                if not bg_copied:
+                    bg_n = bg_n.copy()
+                    bg_d = bg_d.copy()
+                    bg_copied = True
+                bg_n -= c_bg[0]
+                bg_d -= c_bg[1]
+                bg_rem_count -= 1
         if exclude_subject is not None:
-            c = bank_subj_contribs.get(exclude_subject)
-            if c is not None:
-                excls.append(c)
-        return model.materialize_induced_slots(
-            bank_num, bank_den, bank_count, excl_contribs=excls
-        )
+            c_bg = bg_subj_f64.get(exclude_subject)
+            if c_bg is not None:
+                if not bg_copied:
+                    bg_n = bg_n.copy()
+                    bg_d = bg_d.copy()
+                    bg_copied = True
+                bg_n -= c_bg[0]
+                bg_d -= c_bg[1]
+                bg_rem_count -= 1
+
+        # Purely ADDITIVE summation over live in-window entities excluding self (ZERO f32 subtraction!)
+        live_nums: list[mx.array] = []
+        live_dens: list[mx.array] = []
+        for pd, (cn, cd) in live_src.items():
+            if pd not in excl_d_set:
+                live_nums.append(cn)
+                live_dens.append(cd)
+        for sk, (cn, cd) in live_subj.items():
+            if sk != exclude_subject:
+                live_nums.append(cn)
+                live_dens.append(cd)
+
+        if bg_rem_count <= 0 and not live_nums:
+            return None
+
+        if live_nums:
+            tot_num = mx.sum(mx.stack(live_nums, axis=0), axis=0)
+            tot_den = mx.sum(mx.stack(live_dens, axis=0), axis=0)
+            if bg_rem_count > 0:
+                tot_num = tot_num + mx.array(bg_n.astype(np.float32))
+                tot_den = tot_den + mx.array(bg_d.astype(np.float32))
+        else:
+            tot_num = mx.array(bg_n.astype(np.float32))
+            tot_den = mx.array(bg_d.astype(np.float32))
+
+        slots = tot_num / mx.maximum(tot_den[:, :, None], 1e-12)
+        return mx.reshape(slots, (spec.num_inducing, spec.d_z))
 
     def _ensure_subject(
         skey: tuple[str, str],
@@ -396,7 +490,7 @@ def _rollout_steps(
             f_0 = model.init_subject_from_meaning(s_vec, c_rel_init, g_now)
         else:
             f_0 = zero_z
-        _upsert_subject_in_bank(skey, f_0)
+        _upsert_subject_contrib(skey, model.compute_entity_monoid_contrib(f_0))
         slots_read_0 = _slots_excluding(exclude_subject=skey)
         z_eff_0 = model.contextualize_subject_slots(f_0, slots_read_0)
         st = {
@@ -426,27 +520,19 @@ def _rollout_steps(
             f_prev = st["f_cur"]
             g_prev = g_cur
             slots_step = _slots_excluding(exclude_subject=skey)
-            z_eff_prev = model.contextualize_subject_slots(f_prev, slots_step)
-
             u_t = window_u_t[step_idx]
-            f_dec = mx.exp(-lam_s * float(step.tau)) * f_prev
-            c_rel_step = model.cross_entity_attend_slots(f_dec, slots_step)
 
-            tau_mx = mx.array([[step.tau]], dtype=mx.float32)
-            sig_mx = mx.array([[step.sigma_dt]], dtype=mx.float32)
-            tau_g_mx = mx.array([[step.tau_g]], dtype=mx.float32)
-            f_next, g_next = model.step_ssm(
-                f_prev[None, :],
-                c_rel_step[None, :],
-                u_t[None, :],
-                g_prev[None, :],
-                tau_mx,
-                sig_mx,
-                tau_g=tau_g_mx,
+            # Single `mx.compile`-fused Metal GPU shader graph for contextualization + SSM + monoid!
+            z_eff_prev, f_next_v, g_cur, new_n, new_d = model.fused_ssm_induced_step(
+                f_prev,
+                g_prev,
+                u_t,
+                slots_step,
+                float(step.tau),
+                float(step.sigma_dt),
+                float(step.tau_g),
             )
-            g_cur = g_next[0]
-            f_next_v = f_next[0]
-            _upsert_subject_in_bank(skey, f_next_v)
+            _upsert_subject_contrib(skey, (new_n, new_d))
             st["z_eff_prev"] = z_eff_prev
             st["g_prev"] = g_prev
             st["f_cur"] = f_next_v
@@ -498,11 +584,12 @@ def _rollout_steps(
     new_carry = {
         "g_cur": g_cur,
         "subject_states": subject_states,
-        "bank_num": bank_num,
-        "bank_den": bank_den,
-        "bank_count": bank_count,
-        "bank_src_contribs": bank_src_contribs,
-        "bank_subj_contribs": bank_subj_contribs,
+        "bg_num_f64": bg_num_f64,
+        "bg_den_f64": bg_den_f64,
+        "bg_src_f64": bg_src_f64,
+        "bg_subj_f64": bg_subj_f64,
+        "live_src": live_src,
+        "live_subj": live_subj,
     }
     return snapshots, new_carry
 
@@ -512,6 +599,7 @@ def rollout_universe(
     dataset: PermittedDataset,
     *,
     max_cut_next: int | None = None,
+    detach_window_size: int | None = None,
 ) -> dict[int, PosingRolloutSnapshot]:
     traj_by_pid: dict[int, PermittedTrajectory] = {}
     for coll in (dataset.prior_train, dataset.prior_val, dataset.oos_all):
@@ -522,10 +610,20 @@ def rollout_universe(
         for s in dataset.universe_timeline
         if max_cut_next is None or s.tape_cut_next <= max_cut_next
     ]
-    snaps, _ = _rollout_steps(
-        model, dataset, steps, traj_by_pid, _new_rollout_carry(model.spec)
-    )
-    return snaps
+    if detach_window_size is None or len(steps) <= detach_window_size:
+        snaps, _ = _rollout_steps(
+            model, dataset, steps, traj_by_pid, _new_rollout_carry(model.spec)
+        )
+        return snaps
+    carry = _new_rollout_carry(model.spec)
+    all_snaps: dict[int, PosingRolloutSnapshot] = {}
+    for start in range(0, len(steps), detach_window_size):
+        win = steps[start : start + detach_window_size]
+        snaps, carry = _rollout_steps(model, dataset, win, traj_by_pid, carry)
+        all_snaps.update(snaps)
+        carry = _detach_rollout_carry(carry)
+        _eval_rollout_carry(carry)
+    return all_snaps
 
 
 def _policy_vec_for_move(
@@ -1049,10 +1147,13 @@ def evaluate_cohort_on_universe(
     items: list[PermittedTrajectory],
     *,
     max_cut_next: int | None = None,
+    detach_window_size: int = 256,
 ) -> tuple[list[float], list[float], np.ndarray]:
     if not items:
         return [], [], np.zeros((0, model.spec.d_z), dtype=np.float32)
-    snaps = rollout_universe(model, dataset, max_cut_next=max_cut_next)
+    snaps = rollout_universe(
+        model, dataset, max_cut_next=max_cut_next, detach_window_size=detach_window_size
+    )
     probs: list[float] = []
     m1_probs: list[float] = []
     latents: list[np.ndarray] = []
