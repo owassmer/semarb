@@ -66,6 +66,86 @@ fn main() -> ExitCode {
             Path::new(pairs),
             Path::new(tape),
         ),
+        [
+            "engine",
+            "live-crossvenue",
+            "--mode",
+            mode,
+            "--rows",
+            rows,
+            "--bundle",
+            bundle,
+            "--mandate",
+            mandate,
+            "--tape",
+            tape,
+            "--duration",
+            secs,
+        ] => match (*mode, secs.parse::<u64>()) {
+            ("paper", Ok(d)) => engine::cli_live_crossvenue(
+                false,
+                Path::new(rows),
+                Path::new(bundle),
+                Path::new(mandate),
+                Path::new(tape),
+                d,
+                None,
+            ),
+            ("live", Ok(d)) => engine::cli_live_crossvenue(
+                true,
+                Path::new(rows),
+                Path::new(bundle),
+                Path::new(mandate),
+                Path::new(tape),
+                d,
+                None,
+            ),
+            _ => {
+                eprintln!("invalid --mode {mode:?} (expected paper|live) or --duration {secs:?}");
+                ExitCode::from(2)
+            }
+        },
+        [
+            "engine",
+            "live-crossvenue",
+            "--mode",
+            mode,
+            "--rows",
+            rows,
+            "--bundle",
+            bundle,
+            "--mandate",
+            mandate,
+            "--tape",
+            tape,
+            "--duration",
+            secs,
+            "--log",
+            log_path,
+        ] => match (*mode, secs.parse::<u64>()) {
+            ("paper", Ok(d)) => engine::cli_live_crossvenue(
+                false,
+                Path::new(rows),
+                Path::new(bundle),
+                Path::new(mandate),
+                Path::new(tape),
+                d,
+                Some(Path::new(log_path)),
+            ),
+            ("live", Ok(d)) => engine::cli_live_crossvenue(
+                true,
+                Path::new(rows),
+                Path::new(bundle),
+                Path::new(mandate),
+                Path::new(tape),
+                d,
+                Some(Path::new(log_path)),
+            ),
+            _ => {
+                eprintln!("invalid --mode {mode:?} (expected paper|live) or --duration {secs:?}");
+                ExitCode::from(2)
+            }
+        },
         ["host"] => match this_run::run() {
             Ok(run) => {
                 println!("{run:#?}");

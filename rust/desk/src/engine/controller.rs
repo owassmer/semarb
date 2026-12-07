@@ -31,7 +31,8 @@ use crate::engine::ledger::{
     DeskLedger,
 };
 use crate::engine::live_order::{
-    dispatch_order_may_send, now_unix_ns, AuthorityGate, LiveSigners, OrderProposal, TimeInForce,
+    dispatch_order_may_send, now_unix_ns, AuthorityGate, CertificateInputs, LiveSigners,
+    OrderProposal, TimeInForce,
 };
 use crate::engine::rows_loader::{parse_exact_rat_dec, CanonicalRows};
 
@@ -121,13 +122,25 @@ pub fn verified_bundle_pinsker_d(bundle: &WeightBundle) -> Result<Q, String> {
 }
 
 /// Evaluate a verbatim-identical cross-venue pair (`C(YES) = $1.00`, `C(NO) = $1.00` across both
-/// worlds) for a certified maker-on-A + immediate-hedge-on-B arbitrage checked strictly by
-/// `exact::certificate::check_certified_floor`.
+/// completed legs) for a **risk-budgeted** cross-venue maker-on-A + immediate-hedge-on-B plan.
+///
+/// Honest Layer-0 classification (`sierra` review of `0f4e914`): because Leg 1 and Leg 2 execute
+/// across two separate venues non-atomically, an unhedged Leg-1 fill IS a reachable continuation.
+/// Therefore:
+/// 1. We verify positive completed-pair surplus via `check_certified_floor(&[qty, qty], total_cost,
+///    min_completed_pair_surplus)` as a necessary economic screen; AND
+/// 2. Each individual non-atomic leg carries `CertificateInputs::BinaryKlRiskBudget` (NEVER copying
+///    a two-leg completed `Certified` verdict onto a single unhedged leg!), verified at the write
+///    boundary against the opposite venue's implied fair probability, conservative `outer_d`
+///    uncertainty/adverse-selection radius, and FULL unhedged worst-case downside `max_downside_budget`!
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_certified_cross_venue_pair(
     pair: &VerbatimIdenticalPair,
     rows: &CanonicalRows,
     qty: &Q,
-    min_certified_floor_usd: &Q,
+    min_completed_pair_surplus_usd: &Q,
+    legging_uncertainty_d: &Q,
+    max_unhedged_downside_usd: &Q,
     order_seq: u64,
 ) -> Result<Option<CertifiedCrossVenuePlan>, String> {
     if !pair.coinbase_quiet_500ms {
@@ -155,6 +168,8 @@ pub fn evaluate_certified_cross_venue_pair(
         h_side: Side,
         h_px: Q,
         h_sched: FeeSchedule,
+        /// Implied fair probability of YES from the opposite venue's executable hedge quote.
+        opp_implied_yes: Q,
     }
 
     let candidates = vec![
@@ -167,6 +182,7 @@ pub fn evaluate_certified_cross_venue_pair(
             h_side: Side::Sell,
             h_px: bid_b.clone(),
             h_sched: taker_sched_b.clone(),
+            opp_implied_yes: bid_b.clone(),
         },
         PairCandidate {
             m_venue: &pair.venue_a,
@@ -177,6 +193,7 @@ pub fn evaluate_certified_cross_venue_pair(
             h_side: Side::Buy,
             h_px: ask_b.clone(),
             h_sched: taker_sched_b,
+            opp_implied_yes: ask_b.clone(),
         },
         PairCandidate {
             m_venue: &pair.venue_b,
@@ -185,8 +202,9 @@ pub fn evaluate_certified_cross_venue_pair(
             m_sched: maker_sched_b.clone(),
             h_venue: &pair.venue_a,
             h_side: Side::Sell,
-            h_px: bid_a,
+            h_px: bid_a.clone(),
             h_sched: taker_sched_a.clone(),
+            opp_implied_yes: bid_a,
         },
         PairCandidate {
             m_venue: &pair.venue_b,
@@ -195,16 +213,25 @@ pub fn evaluate_certified_cross_venue_pair(
             m_sched: maker_sched_b,
             h_venue: &pair.venue_a,
             h_side: Side::Buy,
-            h_px: ask_a,
+            h_px: ask_a.clone(),
             h_sched: taker_sched_a,
+            opp_implied_yes: ask_a,
         },
     ];
 
     let mut best_plan: Option<CertifiedCrossVenuePlan> = None;
 
     for (idx, c) in candidates.into_iter().enumerate() {
-        let (m_venue, m_side, m_px, m_sched, h_venue, h_side, h_px, h_sched) = (
-            c.m_venue, c.m_side, c.m_px, c.m_sched, c.h_venue, c.h_side, c.h_px, c.h_sched,
+        let (m_venue, m_side, m_px, m_sched, h_venue, h_side, h_px, h_sched, opp_yes) = (
+            c.m_venue,
+            c.m_side,
+            c.m_px,
+            c.m_sched,
+            c.h_venue,
+            c.h_side,
+            c.h_px,
+            c.h_sched,
+            c.opp_implied_yes,
         );
         if !m_px.is_positive()
             || !matches!(m_px.compare(&Q::one()), Cmp::Less)
@@ -229,11 +256,26 @@ pub fn evaluate_certified_cross_venue_pair(
             .add(&m_fee)
             .add(&h_fee);
 
-        // Both admissible worlds (`YES` and `NO`) pay exact `qty * $1.00` on a verbatim-identical pair!
         let worlds = [qty.clone(), qty.clone()];
-        let verdict = check_certified_floor(&worlds, &total_cost, min_certified_floor_usd);
+        let pair_verdict = check_certified_floor(&worlds, &total_cost, min_completed_pair_surplus_usd);
 
-        if let CheckerVerdict::CertifiedEstablished { certified_floor } = &verdict {
+        // Also check single-leg risk-budgeted edge under `legging_uncertainty_d` so Leg 1 alone
+        // has a genuine positive expected value even before Leg 2 executes!
+        let maker_rb = check_binary_kl_risk_budget(
+            &opp_yes,
+            legging_uncertainty_d,
+            m_side,
+            &m_px,
+            qty,
+            &m_fee,
+            min_completed_pair_surplus_usd,
+            max_unhedged_downside_usd,
+        );
+        if !matches!(maker_rb, CheckerVerdict::RiskBudgetedEstablished { .. }) {
+            continue;
+        }
+
+        if let CheckerVerdict::CertifiedEstablished { certified_floor } = &pair_verdict {
             let dominates = match &best_plan {
                 None => true,
                 Some(prev) => matches!(
@@ -242,15 +284,17 @@ pub fn evaluate_certified_cross_venue_pair(
                 ),
             };
             if dominates {
+                let maker_id = format!("semarb-xvm-{order_seq}-{idx}");
                 let maker_leg = OrderProposal {
-                    client_order_id: format!("semarb-xvm-{order_seq}-{idx}"),
+                    client_order_id: maker_id.clone(),
                     account_key: m_venue.account_key.clone(),
                     route_key: format!("{}:{}", m_venue.venue, m_venue.protocol),
                     protocol: m_venue.protocol.clone(),
                     step: "create_order".to_owned(),
                     instrument_id: m_venue.instrument_id.clone(),
+                    settlement_group_id: pair.pair_id.clone(),
                     side: m_side,
-                    limit_price: m_px,
+                    limit_price: m_px.clone(),
                     qty: qty.clone(),
                     time_in_force: TimeInForce::Gtc,
                     post_only: true,
@@ -261,8 +305,17 @@ pub fn evaluate_certified_cross_venue_pair(
                         "public.market_data".to_owned(),
                         "publisher.reference".to_owned(),
                     ],
-                    verdict: verdict.clone(),
+                    // Honest RiskBudgeted certificate for non-atomic Leg 1 (re-checked at MaySend!).
+                    certificate: CertificateInputs::BinaryKlRiskBudget {
+                        p_emp: opp_yes,
+                        pinsker_outer_d: legging_uncertainty_d.clone(),
+                        min_required_edge: min_completed_pair_surplus_usd.clone(),
+                        max_downside_budget: max_unhedged_downside_usd.clone(),
+                    },
                 };
+                // Once Leg 1 IS CONFIRMED FILLED on `ledger`, Leg 2 locks in exact `$qty` across
+                // both worlds `{YES, NO}` against `prior_cost + leg2_cost` (verified right inside
+                // `MaySend` via `CertifiedHedgeOfOpenLot`!).
                 let hedge_leg = OrderProposal {
                     client_order_id: format!("semarb-xvh-{order_seq}-{idx}"),
                     account_key: h_venue.account_key.clone(),
@@ -270,6 +323,7 @@ pub fn evaluate_certified_cross_venue_pair(
                     protocol: h_venue.protocol.clone(),
                     step: "create_order".to_owned(),
                     instrument_id: h_venue.instrument_id.clone(),
+                    settlement_group_id: pair.pair_id.clone(),
                     side: h_side,
                     limit_price: h_px,
                     qty: qty.clone(),
@@ -282,7 +336,10 @@ pub fn evaluate_certified_cross_venue_pair(
                         "public.market_data".to_owned(),
                         "publisher.reference".to_owned(),
                     ],
-                    verdict: verdict.clone(),
+                    certificate: CertificateInputs::CertifiedHedgeOfOpenLot {
+                        prior_lot_id: maker_id,
+                        min_required_floor: min_completed_pair_surplus_usd.clone(),
+                    },
                 };
                 best_plan = Some(CertifiedCrossVenuePlan {
                     pair_id: pair.pair_id.clone(),
@@ -371,6 +428,7 @@ pub fn evaluate_zstar_risk_budgeted_quote(
                 protocol: touch.protocol.clone(),
                 step: "create_order".to_owned(),
                 instrument_id: touch.instrument_id.clone(),
+                settlement_group_id: touch.instrument_id.clone(),
                 side,
                 limit_price: px,
                 qty: qty.clone(),
@@ -383,7 +441,12 @@ pub fn evaluate_zstar_risk_budgeted_quote(
                     "public.market_data".to_owned(),
                     "publisher.reference".to_owned(),
                 ],
-                verdict,
+                certificate: CertificateInputs::BinaryKlRiskBudget {
+                    p_emp: p_emp.clone(),
+                    pinsker_outer_d: pinsker_d.clone(),
+                    min_required_edge: min_expected_edge_usd.clone(),
+                    max_downside_budget: max_downside_budget_usd.clone(),
+                },
             };
             return Ok(Some((p_emp, proposal)));
         }
@@ -580,14 +643,17 @@ pub fn run_cross_venue_cycle(
         );
         seq_counter += 1;
 
+        let legg_d = parse_decimal_q("0.01")?;
+        let max_down = parse_decimal_q("10.00")?;
         if let Some(plan) = evaluate_certified_cross_venue_pair(
             pair,
             rows,
             qty,
             min_certified_floor_usd,
+            &legg_d,
+            &max_down,
             seq_counter,
         )? {
-            let dispatch_cut = 1_000 + seq_counter;
             let dispatch_utc_ns = now_unix_ns();
             let _out = dispatch_order_may_send(
                 &plan.maker_leg,
@@ -595,7 +661,6 @@ pub fn run_cross_venue_cycle(
                 ledger,
                 receipt,
                 clock.clone(),
-                dispatch_cut,
                 dispatch_utc_ns,
                 live_signers,
             )?;

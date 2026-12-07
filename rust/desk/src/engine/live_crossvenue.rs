@@ -1,0 +1,1184 @@
+//! Live & Paper continuous cross-venue certified-hedge + `Z*` + Coinbase-lead engine.
+//!
+//! Operates ONLY on verbatim-rulebook-verified identical 15-minute payoff pairs:
+//! - Kalshi `KXBTC15M` == PMUS `cpc-btc-updown-15m` (96/96 exact match, `$0.000000` diff)
+//! - Kalshi `KXETH15M` == PMUS `cpceth-eth-updown-15m` (96/96 exact match, `$0.000000` diff)
+//! - Kalshi `KXSOL15M` == PMUS `cpcsol-sol-updown-15m` (96/96 exact match, `$0.000000` diff)
+//!
+//! Strictly excludes `KXXRP15M` (verified 4dp vs 5dp mismatch).
+//!
+//! Both `--mode paper` and `--mode live` execute the exact same live market discovery, `Z*` state
+//! stepping, Coinbase quietness filter, `exact::certificate::check_certified_floor`,
+//! `exact::funding::check_sequence_prefix_funded`, `exact::authority::check_live_dispatch_authorized`,
+//! and durable `Receipt::sync()` path; ONLY `--mode live` transmits signed `POST`/`DELETE` writes.
+
+use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant as MonoInstant};
+
+use dataset::objects::SubjectId;
+use exact::certificate::{check_binary_kl_risk_budget, check_certified_floor, CheckerVerdict};
+use exact::funding::{
+    check_sequence_prefix_funded, fee_and_worst_prefix, FundingStep, SequenceFundingVerdict, Side,
+};
+use exact::num::{Cmp, Q};
+use latent::bundle::WeightBundle;
+use latent::engine::LatentEngine;
+use latent::state::LatentState;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tape::receipt::{Clock, Receipt};
+
+use crate::engine::controller::{
+    evaluate_certified_cross_venue_pair, hex32, ledger_from_balances, reconcile_live_balances,
+    step_latent_trade_observation, VenueTouch, VerbatimIdenticalPair,
+};
+use crate::engine::ledger::{format_decimal_q_lossy, parse_decimal_q, DeskLedger};
+use crate::engine::live_order::{
+    dispatch_order_may_send, now_unix_ns, parse_rfc3339_utc_ns, AuthorityGate, CertificateInputs,
+    LiveSigners, OrderProposal, TimeInForce,
+};
+use crate::engine::rows_loader::CanonicalRows;
+
+pub const COINBASE_EXCHANGE_HOST: &str = "api.exchange.coinbase.com";
+
+/// Runtime configuration for the continuous cross-venue + `Z*` engine.
+#[derive(Clone, Debug)]
+pub struct LiveCrossVenueConfig {
+    pub live_mode: bool,
+    pub duration_secs: u64,
+    pub poll_interval_ms: u64,
+    pub order_qty: String,
+    pub min_certified_floor_usd: String,
+    pub maker_slippage_buffer_usd: String,
+    pub legging_uncertainty_d: String,
+    pub max_unhedged_downside_usd: String,
+    pub coinbase_quiet_bps: f64,
+    pub min_secs_to_close: u64,
+    pub allow_maker_hedge: bool,
+}
+
+impl Default for LiveCrossVenueConfig {
+    fn default() -> Self {
+        Self {
+            live_mode: false,
+            duration_secs: 180,
+            poll_interval_ms: 1_000,
+            order_qty: "5".to_owned(),
+            min_certified_floor_usd: "0.02".to_owned(),
+            maker_slippage_buffer_usd: "0.005".to_owned(),
+            legging_uncertainty_d: "0.01".to_owned(),
+            max_unhedged_downside_usd: "5.00".to_owned(),
+            coinbase_quiet_bps: 2.0,
+            min_secs_to_close: 120,
+            allow_maker_hedge: true,
+        }
+    }
+}
+
+/// Asset specification for verbatim-verified 15-minute identical payoff pairs.
+struct IdenticalAssetSpec {
+    asset: &'static str,
+    kalshi_series: &'static str,
+    pmus_slug_prefix: &'static str,
+    coinbase_product: &'static str,
+}
+
+const VERBATIM_IDENTICAL_15M_ASSETS: &[IdenticalAssetSpec] = &[
+    IdenticalAssetSpec {
+        asset: "BTC",
+        kalshi_series: "KXBTC15M",
+        pmus_slug_prefix: "cpc-btc-updown-15m",
+        coinbase_product: "BTC-USD",
+    },
+    IdenticalAssetSpec {
+        asset: "ETH",
+        kalshi_series: "KXETH15M",
+        pmus_slug_prefix: "cpceth-eth-updown-15m",
+        coinbase_product: "ETH-USD",
+    },
+    IdenticalAssetSpec {
+        asset: "SOL",
+        kalshi_series: "KXSOL15M",
+        pmus_slug_prefix: "cpcsol-sol-updown-15m",
+        coinbase_product: "SOL-USD",
+    },
+];
+
+/// Convert Kalshi `open_time` (`"2026-12-07T08:00:00Z"`) into PMUS slug suffix
+/// (`"2026-12-07-0800z"`). Returns `Err` on unexpected format (zero silent guessing).
+pub fn kalshi_open_time_to_pmus_suffix(open_time: &str) -> Result<String, String> {
+    let stripped = open_time
+        .trim()
+        .strip_suffix('Z')
+        .ok_or_else(|| format!("Kalshi open_time must end in Z: {open_time:?}"))?;
+    let (date_part, time_part) = stripped
+        .split_once('T')
+        .ok_or_else(|| format!("Kalshi open_time missing T: {open_time:?}"))?;
+    let mut tparts = time_part.split(':');
+    let hh = tparts
+        .next()
+        .ok_or_else(|| format!("missing hour in {open_time:?}"))?;
+    let mm = tparts
+        .next()
+        .ok_or_else(|| format!("missing minute in {open_time:?}"))?;
+    if date_part.len() != 10 || hh.len() != 2 || mm.len() != 2 {
+        return Err(format!("unexpected Kalshi open_time shape: {open_time:?}"));
+    }
+    Ok(format!("{date_part}-{hh}{mm}z"))
+}
+
+struct KalshiOpen15m {
+    ticker: String,
+    open_time: String,
+    close_time: String,
+    exchange_index: u64,
+    best_bid_yes: String,
+    best_bid_qty: String,
+    best_ask_yes: String,
+    best_ask_qty: String,
+}
+
+fn parse_kalshi_ob_best_yes_bid_ask(ob_json: &Value) -> Option<(String, String, String, String)> {
+    let ob = ob_json
+        .get("orderbook_fp")
+        .or_else(|| ob_json.get("orderbook"))?;
+    let yes_arr = ob.get("yes_dollars").and_then(Value::as_array)?;
+    let no_arr = ob.get("no_dollars").and_then(Value::as_array)?;
+    let best_yes = yes_arr.last()?.as_array()?;
+    let best_no = no_arr.last()?.as_array()?;
+    if best_yes.len() < 2 || best_no.len() < 2 {
+        return None;
+    }
+    let yb_px = best_yes[0].as_str()?.to_owned();
+    let yb_qty = best_yes[1].as_str()?.to_owned();
+    let nb_px_str = best_no[0].as_str()?;
+    let nb_qty = best_no[1].as_str()?.to_owned();
+    let nb_q = match parse_decimal_q(nb_px_str) {
+        Ok(q) => q,
+        Err(_) => return None,
+    };
+    let ya_q = Q::one().sub(&nb_q);
+    if !ya_q.is_positive() {
+        return None;
+    }
+    let ya_px = format_decimal_q_lossy(&ya_q, 4);
+    Some((yb_px, yb_qty, ya_px, nb_qty))
+}
+
+fn fetch_kalshi_open_15m(
+    signers: &LiveSigners,
+    receipt: &Receipt,
+    clock: Clock,
+    series: &str,
+) -> Result<Option<KalshiOpen15m>, String> {
+    let path = format!("/trade-api/v2/markets?series_ticker={series}&status=open&limit=2");
+    let resp = signers.signed_get(receipt, clock.clone(), "kalshi", &path)?;
+    if resp.status != 200 {
+        return Err(format!("Kalshi open markets HTTP {}", resp.status));
+    }
+    let val: Value =
+        serde_json::from_slice(&resp.body).map_err(|e| format!("parse kalshi markets: {e}"))?;
+    let Some(m) = val
+        .get("markets")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+    else {
+        return Ok(None);
+    };
+    let Some(ticker) = m.get("ticker").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let Some(open_time) = m.get("open_time").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let Some(close_time) = m.get("close_time").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let exchange_index = m
+        .get("exchange_index")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("Kalshi market {ticker} missing exchange_index"))?;
+
+    let ob_path = format!("/trade-api/v2/markets/{ticker}/orderbook?depth=3");
+    let ob_resp = signers.signed_get(receipt, clock, "kalshi", &ob_path)?;
+    if ob_resp.status != 200 {
+        return Err(format!("Kalshi orderbook {ticker} HTTP {}", ob_resp.status));
+    }
+    let ob_val: Value =
+        serde_json::from_slice(&ob_resp.body).map_err(|e| format!("parse kalshi ob: {e}"))?;
+    let Some((yb, ybq, ya, yaq)) = parse_kalshi_ob_best_yes_bid_ask(&ob_val) else {
+        return Ok(None);
+    };
+    Ok(Some(KalshiOpen15m {
+        ticker: ticker.to_owned(),
+        open_time: open_time.to_owned(),
+        close_time: close_time.to_owned(),
+        exchange_index,
+        best_bid_yes: yb,
+        best_bid_qty: ybq,
+        best_ask_yes: ya,
+        best_ask_qty: yaq,
+    }))
+}
+
+fn fetch_pmus_open_book(
+    signers: &LiveSigners,
+    receipt: &Receipt,
+    clock: Clock,
+    slug: &str,
+) -> Result<Option<(String, String, String, String)>, String> {
+    let path = format!("/v1/markets/{slug}/book");
+    let resp = signers.signed_get(receipt, clock, "pmus", &path)?;
+    if resp.status != 200 {
+        return Ok(None);
+    }
+    let val: Value =
+        serde_json::from_slice(&resp.body).map_err(|e| format!("parse pmus book: {e}"))?;
+    let Some(md) = val.get("marketData") else {
+        return Ok(None);
+    };
+    if md.get("state").and_then(Value::as_str) != Some("MARKET_STATE_OPEN") {
+        return Ok(None);
+    }
+    let Some(b0) = md
+        .get("bids")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+    else {
+        return Ok(None);
+    };
+    let Some(a0) = md
+        .get("offers")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+    else {
+        return Ok(None);
+    };
+    let Some(bp) = b0.get("px").and_then(|p| p.get("value")).and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let Some(bq) = b0.get("qty").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let Some(ap) = a0.get("px").and_then(|p| p.get("value")).and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let Some(aq) = a0.get("qty").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    Ok(Some((
+        bp.to_owned(),
+        bq.to_owned(),
+        ap.to_owned(),
+        aq.to_owned(),
+    )))
+}
+
+fn fetch_coinbase_mid(
+    signers: &LiveSigners,
+    receipt: &Receipt,
+    clock: Clock,
+    product: &str,
+) -> Result<Option<f64>, String> {
+    let path = format!("/products/{product}/ticker");
+    let resp = signers.public_get(receipt, clock, "coinbase", COINBASE_EXCHANGE_HOST, &path)?;
+    if resp.status != 200 {
+        return Ok(None);
+    }
+    let val: Value =
+        serde_json::from_slice(&resp.body).map_err(|e| format!("parse coinbase ticker: {e}"))?;
+    let bid_s = val.get("bid").and_then(Value::as_str);
+    let ask_s = val.get("ask").and_then(Value::as_str);
+    match (bid_s, ask_s) {
+        (Some(b), Some(a)) => match (b.parse::<f64>(), a.parse::<f64>()) {
+            (Ok(bf), Ok(af)) if bf > 0.0 && af > 0.0 => Ok(Some(0.5 * (bf + af))),
+            _ => Ok(None),
+        },
+        _ => Ok(None),
+    }
+}
+
+/// Active live/paper resting Leg-1 order awaiting fill or Coinbase/spread cancel.
+struct ActiveMakerLeg {
+    pair_id: String,
+    asset: String,
+    order_id: String,
+    venue: String,
+    instrument_id: String,
+    maker_leg: OrderProposal,
+    hedge_leg: OrderProposal,
+    certified_floor_usd: Q,
+    placed_at: MonoInstant,
+    close_ns: u64,
+}
+
+/// Evaluate non-atomic Tier-1 Taker-Taker IOC pair across two separate venues.
+/// Leg 1 is honestly classified as `BinaryKlRiskBudget` (checking BOTH completed-pair surplus AND
+/// single-leg risk-budgeted edge under `legging_uncertainty_d` & `max_unhedged_downside_usd`);
+/// Leg 2 is classified as `CertifiedHedgeOfOpenLot` verified against confirmed Leg 1 fill!
+#[allow(clippy::too_many_arguments)]
+fn check_instant_taker_taker(
+    pair: &VerbatimIdenticalPair,
+    rows: &CanonicalRows,
+    qty: &Q,
+    min_floor_usd: &Q,
+    legging_uncertainty_d: &Q,
+    max_unhedged_downside_usd: &Q,
+    seq: u64,
+) -> Result<Option<(OrderProposal, OrderProposal, Q)>, String> {
+    let ask_a = parse_decimal_q(&pair.venue_a.best_ask_yes)?;
+    let bid_a = parse_decimal_q(&pair.venue_a.best_bid_yes)?;
+    let ask_b = parse_decimal_q(&pair.venue_b.best_ask_yes)?;
+    let bid_b = parse_decimal_q(&pair.venue_b.best_bid_yes)?;
+    let ma = parse_decimal_q(&pair.venue_a.fee_multiplier)?;
+    let mb = parse_decimal_q(&pair.venue_b.fee_multiplier)?;
+    let ta = rows.fee_schedule(&pair.venue_a.taker_fee_rule, &ma)?;
+    let tb = rows.fee_schedule(&pair.venue_b.taker_fee_rule, &mb)?;
+
+    // Dir 1: Buy YES on A @ ask_a + Sell YES (Buy NO) on B @ bid_b (outlay 1 - bid_b)
+    // Dir 2: Buy YES on B @ ask_b + Sell YES (Buy NO) on A @ bid_a (outlay 1 - bid_a)
+    let dirs = [
+        (&pair.venue_a, Side::Buy, ask_a, ta.clone(), &pair.venue_b, Side::Sell, bid_b.clone(), tb.clone(), bid_b),
+        (&pair.venue_b, Side::Buy, ask_b, tb, &pair.venue_a, Side::Sell, bid_a.clone(), ta, bid_a),
+    ];
+    for (idx, (v1, s1, p1, f1, v2, s2, p2, f2, opp_yes)) in dirs.into_iter().enumerate() {
+        if !p1.is_positive()
+            || !matches!(p1.compare(&Q::one()), Cmp::Less)
+            || !p2.is_positive()
+            || !matches!(p2.compare(&Q::one()), Cmp::Less)
+        {
+            continue;
+        }
+        let uo1 = match s1 {
+            Side::Buy => p1.clone(),
+            Side::Sell => Q::one().sub(&p1),
+        };
+        let uo2 = match s2 {
+            Side::Buy => p2.clone(),
+            Side::Sell => Q::one().sub(&p2),
+        };
+        let wf1 = fee_and_worst_prefix(&f1, &p1, qty).worst_prefix_fee;
+        let wf2 = fee_and_worst_prefix(&f2, &p2, qty).worst_prefix_fee;
+        let cost = qty.mul(&uo1).add(&qty.mul(&uo2)).add(&wf1).add(&wf2);
+        let worlds = [qty.clone(), qty.clone()];
+        let verdict = check_certified_floor(&worlds, &cost, min_floor_usd);
+        let leg1_rb = check_binary_kl_risk_budget(
+            &opp_yes,
+            legging_uncertainty_d,
+            s1,
+            &p1,
+            qty,
+            &wf1,
+            min_floor_usd,
+            max_unhedged_downside_usd,
+        );
+        if !matches!(leg1_rb, CheckerVerdict::RiskBudgetedEstablished { .. }) {
+            continue;
+        }
+        if let CheckerVerdict::CertifiedEstablished { certified_floor } = &verdict {
+            let leg1_id = format!("semarb-xvtt-{seq}-{idx}-1");
+            let leg1 = OrderProposal {
+                client_order_id: leg1_id.clone(),
+                account_key: v1.account_key.clone(),
+                route_key: format!("{}:{}", v1.venue, v1.protocol),
+                protocol: v1.protocol.clone(),
+                step: "create_order".to_owned(),
+                instrument_id: v1.instrument_id.clone(),
+                settlement_group_id: pair.pair_id.clone(),
+                side: s1,
+                limit_price: p1,
+                qty: qty.clone(),
+                time_in_force: TimeInForce::Ioc,
+                post_only: false,
+                reduce_only: false,
+                exchange_index: v1.exchange_index,
+                fee_schedule: f1,
+                lineage_classes: vec![
+                    "public.market_data".to_owned(),
+                    "publisher.reference".to_owned(),
+                ],
+                certificate: CertificateInputs::BinaryKlRiskBudget {
+                    p_emp: opp_yes,
+                    pinsker_outer_d: legging_uncertainty_d.clone(),
+                    min_required_edge: min_floor_usd.clone(),
+                    max_downside_budget: max_unhedged_downside_usd.clone(),
+                },
+            };
+            let leg2 = OrderProposal {
+                client_order_id: format!("semarb-xvtt-{seq}-{idx}-2"),
+                account_key: v2.account_key.clone(),
+                route_key: format!("{}:{}", v2.venue, v2.protocol),
+                protocol: v2.protocol.clone(),
+                step: "create_order".to_owned(),
+                instrument_id: v2.instrument_id.clone(),
+                settlement_group_id: pair.pair_id.clone(),
+                side: s2,
+                limit_price: p2,
+                qty: qty.clone(),
+                time_in_force: TimeInForce::Ioc,
+                post_only: false,
+                reduce_only: false,
+                exchange_index: v2.exchange_index,
+                fee_schedule: f2,
+                lineage_classes: vec![
+                    "public.market_data".to_owned(),
+                    "publisher.reference".to_owned(),
+                ],
+                certificate: CertificateInputs::CertifiedHedgeOfOpenLot {
+                    prior_lot_id: leg1_id,
+                    min_required_floor: min_floor_usd.clone(),
+                },
+            };
+            return Ok(Some((leg1, leg2, certified_floor.clone())));
+        }
+    }
+    Ok(None)
+}
+
+fn check_both_legs_funded(
+    ledger: &DeskLedger,
+    leg1: &OrderProposal,
+    leg2: &OrderProposal,
+) -> bool {
+    let check_one = |leg: &OrderProposal| -> bool {
+        let Some(acct) = ledger.accounts.get(&leg.account_key) else {
+            return false;
+        };
+        let step = FundingStep {
+            buy_only_venue: acct.buy_only,
+            side: leg.side,
+            limit_price: leg.limit_price.clone(),
+            qty: leg.qty.clone(),
+            schedule: leg.fee_schedule.clone(),
+        };
+        matches!(
+            check_sequence_prefix_funded(&acct.free_cash, &[step]),
+            SequenceFundingVerdict::FundedSequence { .. }
+        )
+    };
+    check_one(leg1) && check_one(leg2)
+}
+
+fn parse_order_id_from_response(venue: &str, body: &str) -> Option<String> {
+    let val: Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    match venue {
+        "kalshi" => val
+            .get("order")
+            .and_then(|o| o.get("order_id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        "pmus" => val
+            .get("id")
+            .or_else(|| val.get("orderId"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        _ => None,
+    }
+}
+
+/// Authoritative single-order status & cumulative fill read-back on Kalshi (`GET /trade-api/v2/portfolio/orders/{id}?subaccount=0`)
+/// and Polymarket US (`GET /v2/order/{id}`). Fails closed (`Err`) on HTTP errors or unknown schemas
+/// — NEVER guesses `filled == 0` when an order disappears from an open-orders list!
+fn check_live_order_filled_qty(
+    signers: &LiveSigners,
+    receipt: &Receipt,
+    clock: Clock,
+    venue: &str,
+    order_id: &str,
+) -> Result<(bool, Q), String> {
+    match venue {
+        "kalshi" => {
+            let path = format!("/trade-api/v2/portfolio/orders/{order_id}?subaccount=0");
+            let resp = signers.signed_get(receipt, clock, "kalshi", &path)?;
+            if resp.status != 200 {
+                return Err(format!(
+                    "Kalshi order lookup {order_id} returned HTTP {}",
+                    resp.status
+                ));
+            }
+            let val: Value = serde_json::from_slice(&resp.body)
+                .map_err(|e| format!("parse kalshi order status: {e}"))?;
+            let ord = val
+                .get("order")
+                .ok_or_else(|| format!("Kalshi order lookup {order_id} missing `order` object"))?;
+            let status = ord
+                .get("status")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("Kalshi order {order_id} missing `status`"))?;
+            let fill_str = match ord.get("fill_count_fp").and_then(Value::as_str) {
+                Some(s) => s.to_owned(),
+                None => match ord.get("fill_count").and_then(Value::as_u64) {
+                    Some(n) => n.to_string(),
+                    None => {
+                        return Err(format!("Kalshi order {order_id} missing fill_count_fp"));
+                    }
+                },
+            };
+            let filled = parse_decimal_q(&fill_str)?;
+            let is_terminal = match status {
+                "resting" => false,
+                "executed" | "canceled" => true,
+                other => return Err(format!("unknown Kalshi order status {other:?}")),
+            };
+            Ok((is_terminal, filled))
+        }
+        "pmus" => {
+            let path = format!("/v2/order/{order_id}");
+            let resp = signers.signed_get(receipt, clock, "pmus", &path)?;
+            if resp.status != 200 {
+                return Err(format!(
+                    "PMUS order lookup {order_id} returned HTTP {}",
+                    resp.status
+                ));
+            }
+            let val: Value = serde_json::from_slice(&resp.body)
+                .map_err(|e| format!("parse pmus order status: {e}"))?;
+            let ord = val
+                .get("order")
+                .ok_or_else(|| format!("PMUS order lookup {order_id} missing `order` object"))?;
+            let state = ord
+                .get("state")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("PMUS order {order_id} missing `state`"))?;
+            let filled = match ord.get("cumQuantity").and_then(Value::as_str) {
+                Some(s) => parse_decimal_q(s)?,
+                None => match ord.get("cumQuantity").and_then(Value::as_u64) {
+                    Some(n) => parse_decimal_q(&n.to_string())?,
+                    None => Q::zero(),
+                },
+            };
+            let is_terminal = match state {
+                "ORDER_STATE_NEW"
+                | "ORDER_STATE_PENDING_NEW"
+                | "ORDER_STATE_PENDING_RISK"
+                | "ORDER_STATE_PARTIALLY_FILLED"
+                | "ORDER_STATE_PENDING_REPLACE"
+                | "ORDER_STATE_PENDING_CANCEL" => false,
+                "ORDER_STATE_FILLED"
+                | "ORDER_STATE_CANCELED"
+                | "ORDER_STATE_REJECTED"
+                | "ORDER_STATE_EXPIRED"
+                | "ORDER_STATE_REPLACED" => true,
+                other => return Err(format!("unknown PMUS order state {other:?}")),
+            };
+            Ok((is_terminal, filled))
+        }
+        other => Err(format!("unknown venue {other:?}")),
+    }
+}
+
+/// Dispatch Leg-2 hedge against an ALREADY-CONFIRMED-FILLED `prior_lot_id`:
+/// tries `CertifiedHedgeOfOpenLot` first; if Venue B slipped past `$1.00` total pair cost, falls
+/// back honestly to `RiskReducingHedgeOfOpenLot` (capped by `max_unhedged_downside_usd`)!
+#[allow(clippy::too_many_arguments)]
+fn dispatch_confirmed_hedge(
+    base_hedge: &OrderProposal,
+    prior_lot_id: &str,
+    filled_qty: &Q,
+    max_unhedged_downside: &Q,
+    gate: &mut AuthorityGate,
+    ledger: &mut DeskLedger,
+    receipt: &Receipt,
+    clock: Clock,
+    live_signers: Option<&LiveSigners>,
+) -> Result<(), String> {
+    let mut hedge = base_hedge.clone();
+    hedge.qty = filled_qty.clone();
+    hedge.certificate = CertificateInputs::CertifiedHedgeOfOpenLot {
+        prior_lot_id: prior_lot_id.to_owned(),
+        min_required_floor: Q::zero(),
+    };
+    let now_ns = now_unix_ns();
+    if dispatch_order_may_send(
+        &hedge,
+        gate,
+        ledger,
+        receipt,
+        clock.clone(),
+        now_ns,
+        live_signers,
+    )
+    .is_ok()
+    {
+        return Ok(());
+    }
+    // Adverse slippage beyond `$1.00` total pair cost: route honestly as RiskReducingHedgeOfOpenLot!
+    hedge.client_order_id = format!("{}-rr", hedge.client_order_id);
+    hedge.certificate = CertificateInputs::RiskReducingHedgeOfOpenLot {
+        prior_lot_id: prior_lot_id.to_owned(),
+        max_locked_loss: max_unhedged_downside.clone(),
+    };
+    dispatch_order_may_send(
+        &hedge,
+        gate,
+        ledger,
+        receipt,
+        clock,
+        now_unix_ns(),
+        live_signers,
+    )
+    .map(|_| ())
+}
+
+/// Summary report emitted at the end of a live or paper cross-venue run.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LiveCrossVenueSummary {
+    pub mode: String,
+    pub rows_version_sha256: String,
+    pub bundle_digest_sha256: String,
+    pub cycles_completed: u64,
+    pub slices_observed: u64,
+    pub quiet_slices: u64,
+    pub taker_taker_certified_count: u64,
+    pub maker_hedge_certified_count: u64,
+    pub orders_dispatched: u64,
+    pub hedges_completed: u64,
+    pub cancels_issued: u64,
+    pub start_balances_usd: BTreeMap<String, String>,
+    pub end_balances_usd: BTreeMap<String, String>,
+    pub ledger_realized_pnl_usd: String,
+    pub ledger_full_denom_floor_usd: String,
+    pub conservation_verified: bool,
+    pub elapsed_secs: u64,
+}
+
+/// Run the live or paper continuous cross-venue certified-hedge + `Z*` + Coinbase-lead engine.
+#[allow(clippy::too_many_arguments)]
+pub fn run_live_crossvenue_loop(
+    cfg: &LiveCrossVenueConfig,
+    rows: &CanonicalRows,
+    bundle: &WeightBundle,
+    gate: &mut AuthorityGate,
+    signers: &LiveSigners,
+    receipt: &Receipt,
+    clock: Clock,
+    event_log_path: Option<&Path>,
+) -> Result<LiveCrossVenueSummary, String> {
+    let started = MonoInstant::now();
+    let start_balances = reconcile_live_balances(signers, receipt, clock.clone())?;
+    if !start_balances.contains_key("kalshi:shard2") || !start_balances.contains_key("pmus:retail")
+    {
+        return Err("both kalshi:shard2 and pmus:retail balances are required".to_owned());
+    }
+    let mut ledger = ledger_from_balances(&start_balances);
+    let mut start_bal_fmt = BTreeMap::new();
+    for (k, v) in &start_balances {
+        start_bal_fmt.insert(k.clone(), format_decimal_q_lossy(v, 6));
+    }
+
+    let engine = LatentEngine::for_off_path_evaluation(bundle.clone());
+    let mut z_state = LatentState::empty(
+        bundle.manifest.spec,
+        bundle.manifest.information_term.clone(),
+    )
+    .map_err(|e| format!("LatentState::empty: {e}"))?;
+
+    let qty = parse_decimal_q(&cfg.order_qty)?;
+    let min_floor = parse_decimal_q(&cfg.min_certified_floor_usd)?;
+    let slip_buf = parse_decimal_q(&cfg.maker_slippage_buffer_usd)?;
+    let maker_req_floor = min_floor.add(&slip_buf);
+    let legging_d = parse_decimal_q(&cfg.legging_uncertainty_d)?;
+    let max_unhedged_downside = parse_decimal_q(&cfg.max_unhedged_downside_usd)?;
+
+    let mut prev_cb_mid: BTreeMap<String, f64> = BTreeMap::new();
+    let mut active_makers: BTreeMap<String, ActiveMakerLeg> = BTreeMap::new();
+
+    let mut cycles: u64 = 0;
+    let mut slices_observed: u64 = 0;
+    let mut quiet_slices: u64 = 0;
+    let mut tt_count: u64 = 0;
+    let mut mh_count: u64 = 0;
+    let mut orders_dispatched: u64 = 0;
+    let mut hedges_completed: u64 = 0;
+    let mut cancels_issued: u64 = 0;
+    let mut seq_counter: u64 = 1;
+
+    let log_event = |ev: &Value| {
+        if let Some(p) = event_log_path {
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
+                if let Ok(line) = serde_json::to_string(ev) {
+                    let _ = writeln!(f, "{line}");
+                }
+            }
+        }
+    };
+
+    while started.elapsed() < Duration::from_secs(cfg.duration_secs) {
+        cycles += 1;
+        let cycle_ns = now_unix_ns();
+
+        for spec in VERBATIM_IDENTICAL_15M_ASSETS {
+            // 1. Coinbase real-time lead spot mid + rolling quietness check.
+            let cb_mid = match fetch_coinbase_mid(signers, receipt, clock.clone(), spec.coinbase_product) {
+                Ok(Some(m)) => m,
+                Ok(None) | Err(_) => continue,
+            };
+            let move_bps = match prev_cb_mid.get(spec.coinbase_product) {
+                Some(&prev) if prev > 0.0 => ((cb_mid - prev).abs() / prev) * 10_000.0,
+                _ => 0.0,
+            };
+            prev_cb_mid.insert(spec.coinbase_product.to_owned(), cb_mid);
+            let cb_quiet = move_bps <= cfg.coinbase_quiet_bps;
+
+            // Step Z* on Coinbase real-time spot observation.
+            let cb_subj = SubjectId::new("coinbase.product", spec.coinbase_product);
+            let cb_str = format!("{cb_mid:.4}");
+            let _ = step_latent_trade_observation(
+                &engine,
+                &mut z_state,
+                &cb_subj,
+                &cb_str,
+                "1",
+                None,
+                cycle_ns,
+                seq_counter,
+            );
+            seq_counter += 1;
+
+            // 2. Fetch Kalshi open 15m market + live orderbook.
+            let Ok(Some(km)) = fetch_kalshi_open_15m(signers, receipt, clock.clone(), spec.kalshi_series) else {
+                continue;
+            };
+            let Ok(close_ns) = parse_rfc3339_utc_ns(&km.close_time) else {
+                continue;
+            };
+            let secs_to_close = if close_ns >= cycle_ns {
+                (close_ns - cycle_ns) / 1_000_000_000
+            } else {
+                0
+            };
+            let Ok(suffix) = kalshi_open_time_to_pmus_suffix(&km.open_time) else {
+                continue;
+            };
+            let pmus_slug = format!("{}-{suffix}", spec.pmus_slug_prefix);
+
+            // 3. Fetch exact matching PMUS live book (requires MARKET_STATE_OPEN).
+            let Ok(Some((pb, pbq, pa, paq))) = fetch_pmus_open_book(signers, receipt, clock.clone(), &pmus_slug) else {
+                continue;
+            };
+
+            slices_observed += 1;
+            if cb_quiet {
+                quiet_slices += 1;
+            }
+
+            // Step Z* on live Kalshi & PMUS touches.
+            let _ = step_latent_trade_observation(
+                &engine,
+                &mut z_state,
+                &SubjectId::new("kalshi.market", &km.ticker),
+                &km.best_bid_yes,
+                &km.best_bid_qty,
+                None,
+                cycle_ns,
+                seq_counter,
+            );
+            seq_counter += 1;
+            let _ = step_latent_trade_observation(
+                &engine,
+                &mut z_state,
+                &SubjectId::new("pmus.market", &pmus_slug),
+                &pb,
+                &pbq,
+                None,
+                cycle_ns,
+                seq_counter,
+            );
+            seq_counter += 1;
+
+            let pair = VerbatimIdenticalPair {
+                pair_id: format!("{}:{}<->{}", spec.asset, km.ticker, pmus_slug),
+                rule_equivalence_digest: "verbatim-288-of-288-0.000000".to_owned(),
+                venue_a: VenueTouch {
+                    venue: "pmus".to_owned(),
+                    account_key: "pmus:retail".to_owned(),
+                    protocol: "pmus.clob".to_owned(),
+                    instrument_id: pmus_slug.clone(),
+                    exchange_index: None,
+                    best_bid_yes: pb.clone(),
+                    best_bid_qty: pbq,
+                    best_ask_yes: pa.clone(),
+                    best_ask_qty: paq,
+                    maker_fee_rule: "pmus_straight_maker".to_owned(),
+                    taker_fee_rule: "pmus_straight_taker_net_rebated".to_owned(),
+                    fee_multiplier: "1".to_owned(),
+                },
+                venue_b: VenueTouch {
+                    venue: "kalshi".to_owned(),
+                    account_key: "kalshi:shard2".to_owned(),
+                    protocol: "kalshi.clob".to_owned(),
+                    instrument_id: km.ticker.clone(),
+                    exchange_index: Some(km.exchange_index),
+                    best_bid_yes: km.best_bid_yes.clone(),
+                    best_bid_qty: km.best_bid_qty,
+                    best_ask_yes: km.best_ask_yes.clone(),
+                    best_ask_qty: km.best_ask_qty,
+                    maker_fee_rule: "kalshi_maker".to_owned(),
+                    taker_fee_rule: "kalshi_taker".to_owned(),
+                    fee_multiplier: "0".to_owned(),
+                },
+                coinbase_lead_product: spec.coinbase_product.to_owned(),
+                coinbase_quiet_500ms: cb_quiet,
+            };
+
+            // 4. Manage any active resting maker leg for this asset FIRST!
+            if let Some(active) = active_makers.get(spec.asset) {
+                let must_cancel = !cb_quiet
+                    || secs_to_close + 15 < cfg.min_secs_to_close
+                    || active.placed_at.elapsed() > Duration::from_secs(20);
+                if cfg.live_mode {
+                    let (mut is_term, mut filled_qty) = check_live_order_filled_qty(
+                        signers,
+                        receipt,
+                        clock.clone(),
+                        &active.venue,
+                        &active.order_id,
+                    )?;
+                    if !is_term && (must_cancel || filled_qty.is_positive()) {
+                        if active.venue == "kalshi" {
+                            let _ = signers.cancel_kalshi_order(
+                                receipt,
+                                clock.clone(),
+                                &active.order_id,
+                                &active.instrument_id,
+                            );
+                        } else {
+                            let _ = signers.cancel_pmus_order(
+                                receipt,
+                                clock.clone(),
+                                &active.order_id,
+                                &active.instrument_id,
+                            );
+                        }
+                        cancels_issued += 1;
+                        // Re-query authoritative terminal fill state AFTER cancel so a fill in
+                        // the cancel race window is NEVER falsely released as unfilled!
+                        if let Ok((t2, f2)) = check_live_order_filled_qty(
+                            signers,
+                            receipt,
+                            clock.clone(),
+                            &active.venue,
+                            &active.order_id,
+                        ) {
+                            is_term = t2;
+                            filled_qty = f2;
+                        }
+                    }
+                    if filled_qty.is_positive() {
+                        ledger.mark_lot_filled(&active.maker_leg.client_order_id, filled_qty.clone())?;
+                        // Refresh hedge limit price to current live opposite touch!
+                        let mut live_hedge = active.hedge_leg.clone();
+                        let fresh_px_str = if live_hedge.protocol == "pmus.clob" {
+                            match live_hedge.side {
+                                Side::Buy => &pa,
+                                Side::Sell => &pb,
+                            }
+                        } else {
+                            match live_hedge.side {
+                                Side::Buy => &km.best_ask_yes,
+                                Side::Sell => &km.best_bid_yes,
+                            }
+                        };
+                        if let Ok(fp) = parse_decimal_q(fresh_px_str) {
+                            if fp.is_positive() && matches!(fp.compare(&Q::one()), Cmp::Less) {
+                                live_hedge.limit_price = fp;
+                            }
+                        }
+                        if dispatch_confirmed_hedge(
+                            &live_hedge,
+                            &active.maker_leg.client_order_id,
+                            &filled_qty,
+                            &max_unhedged_downside,
+                            gate,
+                            &mut ledger,
+                            receipt,
+                            clock.clone(),
+                            Some(signers),
+                        )
+                        .is_ok()
+                        {
+                            orders_dispatched += 1;
+                            hedges_completed += 1;
+                            log_event(&serde_json::json!({
+                                "ts_ns": now_unix_ns(),
+                                "kind": "maker_fill_hedged",
+                                "pair": active.pair_id,
+                                "asset": active.asset,
+                                "filled_qty": format_decimal_q_lossy(&filled_qty, 4),
+                                "target_floor_usd": format_decimal_q_lossy(&active.certified_floor_usd, 6),
+                                "close_ns": active.close_ns,
+                            }));
+                        }
+                        active_makers.remove(spec.asset);
+                        continue;
+                    } else if is_term {
+                        // Confirmed terminal with ZERO fill -> safe to release ledger reservation!
+                        let _ = ledger.cancel_unfilled_lot(&active.maker_leg.client_order_id);
+                        active_makers.remove(spec.asset);
+                    }
+                } else if must_cancel {
+                    let _ = ledger.cancel_unfilled_lot(&active.maker_leg.client_order_id);
+                    cancels_issued += 1;
+                    active_makers.remove(spec.asset);
+                }
+            }
+
+            if secs_to_close < cfg.min_secs_to_close {
+                continue;
+            }
+
+            // 5. Tier 1: Check non-atomic Taker-Taker IOC pair (Leg 1 RiskBudgeted -> verify fill -> Leg 2 CertifiedHedge)!
+            if let Some((leg1, leg2, cert_floor)) = check_instant_taker_taker(
+                &pair,
+                rows,
+                &qty,
+                &min_floor,
+                &legging_d,
+                &max_unhedged_downside,
+                seq_counter,
+            )? {
+                tt_count += 1;
+                log_event(&serde_json::json!({
+                    "ts_ns": cycle_ns,
+                    "kind": "taker_taker_pair_candidate",
+                    "pair": pair.pair_id,
+                    "asset": spec.asset,
+                    "completed_pair_floor_usd": format_decimal_q_lossy(&cert_floor, 6),
+                    "cb_move_bps": move_bps,
+                    "secs_to_close": secs_to_close,
+                }));
+                if check_both_legs_funded(&ledger, &leg1, &leg2) {
+                    let live_opt = if cfg.live_mode { Some(signers) } else { None };
+                    if let Ok(out1) = dispatch_order_may_send(
+                        &leg1,
+                        gate,
+                        &mut ledger,
+                        receipt,
+                        clock.clone(),
+                        now_unix_ns(),
+                        live_opt,
+                    ) {
+                        orders_dispatched += 1;
+                        let leg1_filled = if cfg.live_mode {
+                            let v1 = if leg1.protocol == "kalshi.clob" {
+                                "kalshi"
+                            } else {
+                                "pmus"
+                            };
+                            let oid1 = match &out1.wire_body {
+                                Some(b) => match parse_order_id_from_response(v1, b) {
+                                    Some(id) => id,
+                                    None => leg1.client_order_id.clone(),
+                                },
+                                None => leg1.client_order_id.clone(),
+                            };
+                            match check_live_order_filled_qty(
+                                signers,
+                                receipt,
+                                clock.clone(),
+                                v1,
+                                &oid1,
+                            ) {
+                                Ok((is_t, fq)) => {
+                                    if is_t && fq.is_zero() {
+                                        let _ = ledger.cancel_unfilled_lot(&leg1.client_order_id);
+                                    }
+                                    fq
+                                }
+                                Err(_) => Q::zero(),
+                            }
+                        } else {
+                            // Paper mode: exercise exact same filled-lot hedge path!
+                            leg1.qty.clone()
+                        };
+                        if leg1_filled.is_positive() {
+                            ledger.mark_lot_filled(&leg1.client_order_id, leg1_filled.clone())?;
+                            if dispatch_confirmed_hedge(
+                                &leg2,
+                                &leg1.client_order_id,
+                                &leg1_filled,
+                                &max_unhedged_downside,
+                                gate,
+                                &mut ledger,
+                                receipt,
+                                clock.clone(),
+                                live_opt,
+                            )
+                            .is_ok()
+                            {
+                                orders_dispatched += 1;
+                                hedges_completed += 1;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // 6. Tier 2: Check Maker-Hedge when Coinbase is quiet and no active maker leg!
+            if cfg.allow_maker_hedge && cb_quiet && !active_makers.contains_key(spec.asset) {
+                if let Some(plan) = evaluate_certified_cross_venue_pair(
+                    &pair,
+                    rows,
+                    &qty,
+                    &maker_req_floor,
+                    &legging_d,
+                    &max_unhedged_downside,
+                    seq_counter,
+                )? {
+                    mh_count += 1;
+                    log_event(&serde_json::json!({
+                        "ts_ns": cycle_ns,
+                        "kind": "maker_hedge_candidate",
+                        "pair": pair.pair_id,
+                        "asset": spec.asset,
+                        "maker_venue": plan.maker_leg.account_key,
+                        "hedge_venue": plan.hedge_leg.account_key,
+                        "maker_px": format_decimal_q_lossy(&plan.maker_leg.limit_price, 4),
+                        "hedge_px": format_decimal_q_lossy(&plan.hedge_leg.limit_price, 4),
+                        "completed_pair_floor_usd": format_decimal_q_lossy(&plan.certified_floor_usd, 6),
+                        "cb_move_bps": move_bps,
+                        "secs_to_close": secs_to_close,
+                    }));
+                    if check_both_legs_funded(&ledger, &plan.maker_leg, &plan.hedge_leg) {
+                        let live_opt = if cfg.live_mode { Some(signers) } else { None };
+                        if let Ok(out) = dispatch_order_may_send(
+                            &plan.maker_leg,
+                            gate,
+                            &mut ledger,
+                            receipt,
+                            clock.clone(),
+                            now_unix_ns(),
+                            live_opt,
+                        ) {
+                            orders_dispatched += 1;
+                            let venue_name = if plan.maker_leg.protocol == "kalshi.clob" {
+                                "kalshi"
+                            } else {
+                                "pmus"
+                            };
+                            let oid = match &out.wire_body {
+                                Some(b) => match parse_order_id_from_response(venue_name, b) {
+                                    Some(id) => id,
+                                    None => plan.maker_leg.client_order_id.clone(),
+                                },
+                                None => plan.maker_leg.client_order_id.clone(),
+                            };
+                            active_makers.insert(
+                                spec.asset.to_owned(),
+                                ActiveMakerLeg {
+                                    pair_id: plan.pair_id,
+                                    asset: spec.asset.to_owned(),
+                                    order_id: oid,
+                                    venue: venue_name.to_owned(),
+                                    instrument_id: plan.maker_leg.instrument_id.clone(),
+                                    maker_leg: plan.maker_leg,
+                                    hedge_leg: plan.hedge_leg,
+                                    certified_floor_usd: plan.certified_floor_usd,
+                                    placed_at: MonoInstant::now(),
+                                    close_ns,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        ledger.verify_conservation()?;
+        thread::sleep(Duration::from_millis(cfg.poll_interval_ms));
+    }
+
+    // Clean shutdown: cancel any remaining resting maker legs on BOTH venues and verify terminal
+    // fill state (hedging any late fill before releasing ledger encumbrance!).
+    for (_asset, active) in active_makers {
+        if cfg.live_mode {
+            if active.venue == "kalshi" {
+                let _ = signers.cancel_kalshi_order(
+                    receipt,
+                    clock.clone(),
+                    &active.order_id,
+                    &active.instrument_id,
+                );
+            } else {
+                let _ = signers.cancel_pmus_order(
+                    receipt,
+                    clock.clone(),
+                    &active.order_id,
+                    &active.instrument_id,
+                );
+            }
+            cancels_issued += 1;
+            if let Ok((is_t, fq)) = check_live_order_filled_qty(
+                signers,
+                receipt,
+                clock.clone(),
+                &active.venue,
+                &active.order_id,
+            ) {
+                if fq.is_positive() {
+                    let _ = ledger.mark_lot_filled(&active.maker_leg.client_order_id, fq.clone());
+                    if dispatch_confirmed_hedge(
+                        &active.hedge_leg,
+                        &active.maker_leg.client_order_id,
+                        &fq,
+                        &max_unhedged_downside,
+                        gate,
+                        &mut ledger,
+                        receipt,
+                        clock.clone(),
+                        Some(signers),
+                    )
+                    .is_ok()
+                    {
+                        orders_dispatched += 1;
+                        hedges_completed += 1;
+                    }
+                } else if is_t {
+                    let _ = ledger.cancel_unfilled_lot(&active.maker_leg.client_order_id);
+                }
+            }
+        } else {
+            let _ = ledger.cancel_unfilled_lot(&active.maker_leg.client_order_id);
+            cancels_issued += 1;
+        }
+    }
+
+    ledger.verify_conservation()?;
+    let end_balances = reconcile_live_balances(signers, receipt, clock)?;
+    let mut end_bal_fmt = BTreeMap::new();
+    for (k, v) in &end_balances {
+        end_bal_fmt.insert(k.clone(), format_decimal_q_lossy(v, 6));
+    }
+
+    Ok(LiveCrossVenueSummary {
+        mode: if cfg.live_mode {
+            "live_crossvenue".to_owned()
+        } else {
+            "paper_crossvenue".to_owned()
+        },
+        rows_version_sha256: hex32(rows.version_digest),
+        bundle_digest_sha256: hex32(bundle.bundle_digest),
+        cycles_completed: cycles,
+        slices_observed,
+        quiet_slices,
+        taker_taker_certified_count: tt_count,
+        maker_hedge_certified_count: mh_count,
+        orders_dispatched,
+        hedges_completed,
+        cancels_issued,
+        start_balances_usd: start_bal_fmt,
+        end_balances_usd: end_bal_fmt,
+        ledger_realized_pnl_usd: format_decimal_q_lossy(&ledger.total_realized_pnl(), 6),
+        ledger_full_denom_floor_usd: format_decimal_q_lossy(&ledger.full_denominator_floor(), 6),
+        conservation_verified: true,
+        elapsed_secs: started.elapsed().as_secs(),
+    })
+}

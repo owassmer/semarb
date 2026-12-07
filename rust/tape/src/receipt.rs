@@ -257,6 +257,11 @@ impl Receipt {
         self.run
     }
 
+    /// The current tape sequence cut (the index the next handed-over record will take).
+    pub fn next_seq(&self) -> Seq {
+        Seq(self.shared.order().next)
+    }
+
     /// A stream opened, at an instant: one connection of a transport to an origin, on which
     /// bytes arrive in one grammar. The transport is named as the document that defines it
     /// names it, and it says what the kinds of the stream's frames mean.

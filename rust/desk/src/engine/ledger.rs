@@ -219,17 +219,29 @@ pub fn q_to_f64_telemetry(q: &Q) -> f64 {
     s.parse::<f64>().expect("formatted decimal parses as f64")
 }
 
+/// Lifecycle state of an encumbered position lot on the ledger.
+#[derive(Clone, PartialEq, Eq)]
+pub enum LotStatus {
+    /// Order committed/working on venue; fill not yet confirmed by venue evidence.
+    Working,
+    /// Venue-confirmed execution of `filled_qty` contracts (`0 < filled_qty <= qty`).
+    Filled { filled_qty: Q },
+}
+
 /// One open or working position lot tracked at exact rational cost & fee basis.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PositionLot {
     pub lot_id: String,
     pub account_key: String,
     pub instrument_id: String,
+    pub settlement_group_id: String,
     pub side: Side,
     pub qty: Q,
     pub fill_price: Q,
     pub fee_paid: Q,
     pub reserved_outlay: Q,
+    pub status: LotStatus,
+    pub hedged_qty: Q,
 }
 
 /// One reconciled venue/shard account state in exact `exact::num::Q`.
@@ -343,6 +355,7 @@ impl DeskLedger {
         lot_id: String,
         account_key: &str,
         instrument_id: String,
+        settlement_group_id: String,
         side: Side,
         limit_price: Q,
         qty: Q,
@@ -371,11 +384,14 @@ impl DeskLedger {
                     lot_id,
                     account_key: account_key.to_owned(),
                     instrument_id,
+                    settlement_group_id,
                     side,
                     qty,
                     fill_price: limit_price,
                     fee_paid: expected_fee,
                     reserved_outlay: act_worst_loss.clone(),
+                    status: LotStatus::Working,
+                    hedged_qty: Q::zero(),
                 });
                 self.filled_count += 1;
                 Ok(act_worst_loss)
@@ -396,11 +412,59 @@ impl DeskLedger {
         }
     }
 
-    /// Cancel an unfilled reserved lot, releasing 100% of its encumbered cash back to free cash.
+    /// Look up an open/working lot by its `lot_id`.
+    pub fn get_lot(&self, lot_id: &str) -> Option<&PositionLot> {
+        self.open_lots.iter().find(|l| l.lot_id == lot_id)
+    }
+
+    /// Record venue-confirmed filled quantity on a reserved lot (required before any paired hedge
+    /// may invoke `CertifiedHedgeOfOpenLot` against this lot!).
+    pub fn mark_lot_filled(&mut self, lot_id: &str, filled_qty: Q) -> Result<(), String> {
+        if !filled_qty.is_positive() {
+            return Err("mark_lot_filled requires strictly positive filled_qty".to_owned());
+        }
+        let Some(lot) = self.open_lots.iter_mut().find(|l| l.lot_id == lot_id) else {
+            return Err(format!("lot {lot_id:?} not found"));
+        };
+        if matches!(filled_qty.compare(&lot.qty), Cmp::Greater) {
+            return Err(format!(
+                "filled_qty exceeds reserved lot qty on {lot_id:?}"
+            ));
+        }
+        lot.status = LotStatus::Filled { filled_qty };
+        Ok(())
+    }
+
+    /// Record hedged quantity claimed against an already-filled lot (prevents double-hedging!).
+    pub fn record_lot_hedged(&mut self, lot_id: &str, hedge_qty: &Q) -> Result<(), String> {
+        let Some(lot) = self.open_lots.iter_mut().find(|l| l.lot_id == lot_id) else {
+            return Err(format!("lot {lot_id:?} not found"));
+        };
+        let filled_qty = match &lot.status {
+            LotStatus::Filled { filled_qty } => filled_qty,
+            LotStatus::Working => {
+                return Err(format!("cannot hedge unfilled Working lot {lot_id:?}"));
+            }
+        };
+        let next_hedged = lot.hedged_qty.add(hedge_qty);
+        if matches!(next_hedged.compare(filled_qty), Cmp::Greater) {
+            return Err(format!("hedge_qty exceeds unhedged filled qty on {lot_id:?}"));
+        }
+        lot.hedged_qty = next_hedged;
+        Ok(())
+    }
+
+    /// Cancel an unfilled `Working` reserved lot, releasing 100% of its encumbered cash back to
+    /// free cash. Refuses to cancel a lot that has confirmed fills!
     pub fn cancel_unfilled_lot(&mut self, lot_id: &str) -> Result<(), String> {
         let Some(pos) = self.open_lots.iter().position(|l| l.lot_id == lot_id) else {
             return Err(format!("lot {lot_id:?} not found"));
         };
+        if matches!(self.open_lots[pos].status, LotStatus::Filled { .. }) {
+            return Err(format!(
+                "refused to cancel_unfilled_lot on filled lot {lot_id:?}"
+            ));
+        }
         let lot = self.open_lots.remove(pos);
         let Some(acct) = self.accounts.get_mut(&lot.account_key) else {
             return Err(format!("missing account {}", lot.account_key));
@@ -410,14 +474,23 @@ impl DeskLedger {
         Ok(())
     }
 
-    /// Settle all open lots for `instrument_id` at binary determination outcome `y_yes` (`0` or `1`
-    /// or scalar `[0, 1]`), releasing encumbered collateral and crediting exact after-fee cash.
+    /// Settle all confirmed `Filled` open lots for `instrument_id` at binary determination outcome
+    /// `y_yes` (`0` or `1` or scalar `[0, 1]`), releasing encumbered collateral and crediting exact
+    /// after-fee cash. Refuses to settle while an unresolved `Working` lot exists on the instrument!
     pub fn settle_instrument(
         &mut self,
         instrument_id: &str,
         y_yes: &Q,
         actual_schedule: Option<&FeeSchedule>,
     ) -> Result<Q, String> {
+        for lot in &self.open_lots {
+            if lot.instrument_id == instrument_id && matches!(lot.status, LotStatus::Working) {
+                return Err(format!(
+                    "cannot settle {instrument_id:?}: unresolved Working lot {} must be confirmed filled or canceled first",
+                    lot.lot_id
+                ));
+            }
+        }
         let mut net_cash_delta = Q::zero();
         let mut remaining = Vec::with_capacity(self.open_lots.len());
         for lot in self.open_lots.drain(..) {
@@ -425,18 +498,32 @@ impl DeskLedger {
                 remaining.push(lot);
                 continue;
             }
+            let filled_qty = match &lot.status {
+                LotStatus::Filled { filled_qty } => filled_qty.clone(),
+                LotStatus::Working => {
+                    remaining.push(lot);
+                    continue;
+                }
+            };
             let Some(acct) = self.accounts.get_mut(&lot.account_key) else {
                 return Err(format!("missing account {}", lot.account_key));
             };
             let fee = match actual_schedule {
-                Some(sched) => fee_and_worst_prefix(sched, &lot.fill_price, &lot.qty).expected_fee,
-                None => lot.fee_paid.clone(),
+                Some(sched) => fee_and_worst_prefix(sched, &lot.fill_price, &filled_qty).expected_fee,
+                None => {
+                    // Pro-rata fee if partially filled and no schedule override was given.
+                    if filled_qty == lot.qty {
+                        lot.fee_paid.clone()
+                    } else {
+                        lot.fee_paid.mul(&filled_qty).div_or(&lot.qty, &lot.fee_paid)
+                    }
+                }
             };
             let uo = unit_outlay(lot.side, &lot.fill_price);
-            let cost = lot.qty.mul(&uo);
+            let cost = filled_qty.mul(&uo);
             let payout = match lot.side {
-                Side::Buy => lot.qty.mul(y_yes),
-                Side::Sell => lot.qty.mul(&Q::one().sub(y_yes)),
+                Side::Buy => filled_qty.mul(y_yes),
+                Side::Sell => filled_qty.mul(&Q::one().sub(y_yes)),
             };
             let net_pnl = payout.sub(&cost).sub(&fee);
 

@@ -3,6 +3,7 @@
 
 pub mod controller;
 pub mod ledger;
+pub mod live_crossvenue;
 pub mod live_order;
 pub mod rows_loader;
 
@@ -18,6 +19,7 @@ use crate::engine::controller::{
     VerbatimIdenticalPair,
 };
 use crate::engine::ledger::{format_decimal_q_lossy, parse_decimal_q};
+use crate::engine::live_crossvenue::{run_live_crossvenue_loop, LiveCrossVenueConfig};
 use crate::engine::live_order::{AuthorityGate, LiveSigners};
 use crate::engine::rows_loader::CanonicalRows;
 use crate::this_run;
@@ -160,6 +162,7 @@ pub fn cli_paper_crossvenue(
         };
         let (tape_handle, _) = receipt::open(tape_dir, &settings, run, clock.clone())
             .map_err(|e| format!("open tape: {e}"))?;
+        let _ = gate.recover_from_tape(tape_dir)?;
         let receipt = tape_handle.receipt();
 
         let qty = parse_decimal_q("5")?;
@@ -192,6 +195,74 @@ pub fn cli_paper_crossvenue(
         }
         Err(err) => {
             eprintln!("desk engine paper-crossvenue failed: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// `desk engine live-crossvenue --mode paper|live --rows ROWS --bundle BUNDLE --mandate MANDATE --tape TAPE --duration SECS [--log PATH]`
+#[allow(clippy::too_many_arguments)]
+pub fn cli_live_crossvenue(
+    live_mode: bool,
+    rows_dir: &Path,
+    bundle_dir: &Path,
+    mandate_path: &Path,
+    tape_dir: &Path,
+    duration_secs: u64,
+    event_log: Option<&Path>,
+) -> ExitCode {
+    let res = (|| -> Result<serde_json::Value, String> {
+        let rows = CanonicalRows::load_from_dir(rows_dir)?;
+        let bundle = load_verified_weight_bundle(bundle_dir)?;
+        let mut gate = AuthorityGate::load_from_file(mandate_path)?;
+        let signers = LiveSigners::from_env()?;
+
+        let clock = make_system_clock();
+        let run = this_run::run().map_err(|e| format!("this_run: {e}"))?;
+        let settings = Settings {
+            level: 3,
+            segment_bytes: 64 * 1024 * 1024,
+            mark_every: Duration::from_secs(1),
+            hold_bytes: 16 * 1024 * 1024,
+            feeds: 0,
+        };
+        // Acquire exclusive tape writer lock FIRST, then recover prior mandate consumption & stops!
+        let (tape_handle, _) = receipt::open(tape_dir, &settings, run, clock.clone())
+            .map_err(|e| format!("open tape: {e}"))?;
+        let _ = gate.recover_from_tape(tape_dir)?;
+        let receipt = tape_handle.receipt();
+
+        let cfg = LiveCrossVenueConfig {
+            live_mode,
+            duration_secs,
+            ..LiveCrossVenueConfig::default()
+        };
+        let summary = run_live_crossvenue_loop(
+            &cfg,
+            &rows,
+            &bundle,
+            &mut gate,
+            &signers,
+            &receipt,
+            clock,
+            event_log,
+        )?;
+        receipt.sync().map_err(|e| format!("final receipt sync: {e}"))?;
+        tape_handle
+            .close()
+            .map_err(|e| format!("tape close: {e}"))?;
+        serde_json::to_value(&summary).map_err(|e| format!("serialize summary: {e}"))
+    })();
+
+    match res {
+        Ok(v) => {
+            if let Ok(s) = serde_json::to_string_pretty(&v) {
+                println!("{s}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("desk engine live-crossvenue failed: {err}");
             ExitCode::from(1)
         }
     }
