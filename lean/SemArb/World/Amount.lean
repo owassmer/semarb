@@ -503,31 +503,58 @@ theorem Expr.eval_eq_of_legs_agree {ι κ : Type} [DecidableEq ι] [DecidableEq 
       | inl i => rfl
       | inr l => exact hf l (ScalarExpr.mem_legReads_of_mem_reads body l hx)
 
-/-! ## 6. Keeper balance-alignment posting law and partition supremum (`sierra-prelive-c791237` §3) -/
+/-! ## 6. Universal keeper balance-alignment posting law and partition supremum -/
 
 /-- Exact parameters of a balance-aligned per-fill keeper posting law on an atomic quantity grid:
-- `coeff`: quadratic fee coefficient (`0 ≤ coeff ≤ 1`, e.g., `7/100` for Kalshi taker);
-- `feeMicroQuantum`: per-fill trade-fee rounding quantum (`$0.000001` = `1 / 1_000_000`);
-- `alignQuantum`: per-fill balance-alignment debit quantum (`$0.0001` = `1 / 10_000`);
-- `minFillQty`: minimum admissible fractional fill size (`1 / 100` on fractional listings, `1` on integer listings). -/
+- `rawFee p q`: exact per-fill raw fee expression as a function of price `p` and fill quantity `q`,
+  homogeneous of degree 1 in quantity (`rawFee p (m * q) = m * rawFee p q` — satisfied by linear
+  per-contract fees, quadratic binary fees `coeff * q * p * (1 - p)`, tiered series multipliers,
+  and combo fees);
+- `feeMicroQuantum`: per-fill trade-fee upward rounding quantum (e.g. `$0.000001`);
+- `alignQuantum`: per-fill balance-alignment upward debit quantum (e.g. `$0.0001`);
+- `minFillQty`: minimum admissible fractional fill size (`1 / 100` on fractional listings, `1` on
+  integer listings). -/
 structure KeeperPostingLaw where
-  coeff : ℚ
-  coeff_nonneg : 0 ≤ coeff
-  coeff_le_one : coeff ≤ 1
+  rawFee : ℚ → ℚ → ℚ
+  rawFee_homog_qty : ∀ (m : ℕ) (p q : ℚ), rawFee p ((m : ℚ) * q) = (m : ℚ) * rawFee p q
   feeMicroQuantum : Quantum
   alignQuantum : Quantum
   minFillQty : ℚ
   minFillQty_pos : 0 < minFillQty
 
-/-- Exact raw quadratic fee for quantity `q` at YES price `p`. -/
+/-- Exact raw quadratic fee for quantity `q` at YES price `p` (one venue family instance). -/
 def quadraticRawFee (coeff p q : ℚ) : ℚ :=
   coeff * q * p * (1 - p)
 
+/-- Exact raw linear per-contract fee `rate * q` (e.g. ForecastEx `$0.01/ct`, CME `$0.02/ct`). -/
+def linearRawFee (rate _p q : ℚ) : ℚ :=
+  rate * q
+
+/-- Quadratic binary-contract instance of `KeeperPostingLaw`. -/
+def KeeperPostingLaw.ofQuadratic (coeff : ℚ) (feeMicroQuantum alignQuantum : Quantum)
+    (minFillQty : ℚ) (minFillQty_pos : 0 < minFillQty) : KeeperPostingLaw where
+  rawFee := quadraticRawFee coeff
+  rawFee_homog_qty := fun m p q => by unfold quadraticRawFee; ring
+  feeMicroQuantum := feeMicroQuantum
+  alignQuantum := alignQuantum
+  minFillQty := minFillQty
+  minFillQty_pos := minFillQty_pos
+
+/-- Linear per-contract instance of `KeeperPostingLaw`. -/
+def KeeperPostingLaw.ofLinear (rate : ℚ) (feeMicroQuantum alignQuantum : Quantum)
+    (minFillQty : ℚ) (minFillQty_pos : 0 < minFillQty) : KeeperPostingLaw where
+  rawFee := linearRawFee rate
+  rawFee_homog_qty := fun m p q => by unfold linearRawFee; ring
+  feeMicroQuantum := feeMicroQuantum
+  alignQuantum := alignQuantum
+  minFillQty := minFillQty
+  minFillQty_pos := minFillQty_pos
+
 /-- Exact aligned cash debit posted by the keeper for one fill of quantity `q`, unit outlay `u`,
-and YES price `p`: `ceil_align(q * u + ceil_micro(coeff * q * p * (1 - p)))`. -/
+and price `p`: `ceil_align(q * u + ceil_micro(rawFee p q))`. -/
 def KeeperPostingLaw.fillAlignedDebit (law : KeeperPostingLaw) (u p q : ℚ) : ℚ :=
   Rounding.up.apply law.alignQuantum
-    (q * u + Rounding.up.apply law.feeMicroQuantum (quadraticRawFee law.coeff p q))
+    (q * u + Rounding.up.apply law.feeMicroQuantum (law.rawFee p q))
 
 /-- Exact atomic-fill aligned debit for one `minFillQty` fill. -/
 def KeeperPostingLaw.atomicFillDebit (law : KeeperPostingLaw) (u p : ℚ) : ℚ :=
@@ -578,50 +605,51 @@ theorem roundUp_add_nat_mul (q : Quantum) (x : ℚ) (k : ℕ) :
   push_cast
   ring
 
-/-- **Single-fill subadditivity:** Any fill of `m * minFillQty` contracts has aligned balance debit
-at most `m * atomicFillDebit`. -/
+/-- **Single-fill subadditivity (general degree-1 quantity-homogeneous fees):** Any fill of
+`m * minFillQty` contracts has aligned balance debit at most `m * atomicFillDebit`. -/
 theorem KeeperPostingLaw.fillAlignedDebit_le_mul_atomic
     (law : KeeperPostingLaw) (u p : ℚ) (m : ℕ) :
     law.fillAlignedDebit u p ((m : ℚ) * law.minFillQty) ≤
       (m : ℚ) * law.atomicFillDebit u p := by
   unfold KeeperPostingLaw.fillAlignedDebit KeeperPostingLaw.atomicFillDebit
   have hraw :
-      quadraticRawFee law.coeff p ((m : ℚ) * law.minFillQty) =
-        (m : ℚ) * quadraticRawFee law.coeff p law.minFillQty := by
-    unfold quadraticRawFee; ring
+      law.rawFee p ((m : ℚ) * law.minFillQty) =
+        (m : ℚ) * law.rawFee p law.minFillQty :=
+    law.rawFee_homog_qty m p law.minFillQty
   have hfee :
       Rounding.up.apply law.feeMicroQuantum
-          (quadraticRawFee law.coeff p ((m : ℚ) * law.minFillQty)) ≤
+          (law.rawFee p ((m : ℚ) * law.minFillQty)) ≤
         (m : ℚ) * Rounding.up.apply law.feeMicroQuantum
-          (quadraticRawFee law.coeff p law.minFillQty) := by
+          (law.rawFee p law.minFillQty) := by
     rw [hraw]
     exact roundUp_nat_mul_le law.feeMicroQuantum m _
   have hinner :
       (m : ℚ) * law.minFillQty * u +
           Rounding.up.apply law.feeMicroQuantum
-            (quadraticRawFee law.coeff p ((m : ℚ) * law.minFillQty)) ≤
+            (law.rawFee p ((m : ℚ) * law.minFillQty)) ≤
         (m : ℚ) * (law.minFillQty * u +
           Rounding.up.apply law.feeMicroQuantum
-            (quadraticRawFee law.coeff p law.minFillQty)) := by
+            (law.rawFee p law.minFillQty)) := by
     linarith
   calc
     Rounding.up.apply law.alignQuantum
         ((m : ℚ) * law.minFillQty * u +
           Rounding.up.apply law.feeMicroQuantum
-            (quadraticRawFee law.coeff p ((m : ℚ) * law.minFillQty)))
+            (law.rawFee p ((m : ℚ) * law.minFillQty)))
         ≤ Rounding.up.apply law.alignQuantum
             ((m : ℚ) * (law.minFillQty * u +
               Rounding.up.apply law.feeMicroQuantum
-                (quadraticRawFee law.coeff p law.minFillQty))) :=
+                (law.rawFee p law.minFillQty))) :=
           roundUp_mono law.alignQuantum hinner
     _ ≤ (m : ℚ) * Rounding.up.apply law.alignQuantum
             (law.minFillQty * u +
               Rounding.up.apply law.feeMicroQuantum
-                (quadraticRawFee law.coeff p law.minFillQty)) :=
+                (law.rawFee p law.minFillQty)) :=
           roundUp_nat_mul_le law.alignQuantum m _
 
 /-- **Universal partition supremum theorem (`partition_debit_sum_le`):** Across EVERY finite fill
-partition `[m₁, ..., mₖ]` of `N = ∑ mᵢ` atomic grid units, total balance-aligned debits NEVER
+partition `[m₁, ..., mₖ]` of `N = ∑ mᵢ` atomic grid units, for ANY degree-1 quantity-homogeneous
+fee law with upward micro-fee and balance-alignment rounding, total balance-aligned debits NEVER
 exceed `worstPartitionDebit u p N` (and equality holds at the `N`-fill atomic partition!). -/
 theorem KeeperPostingLaw.partition_debit_sum_le
     (law : KeeperPostingLaw) (u p : ℚ) (parts : List ℕ) :
@@ -638,123 +666,68 @@ theorem KeeperPostingLaw.partition_debit_sum_le
           (ms.sum : ℚ) * law.atomicFillDebit u p := ih
     linarith
 
-/-- **Price-improvement monotonicity (BUY, `0 ≤ coeff ≤ 1`):** Filling a BUY order at a strictly
-better price `p' ≤ p` in `[0, 1]` NEVER increases exact outlay + raw fee. -/
-theorem buy_outlay_plus_raw_fee_mono
-    {coeff p' p q : ℚ} (hc0 : 0 ≤ coeff) (hc1 : coeff ≤ 1)
-    (hq : 0 ≤ q) (_hp'0 : 0 ≤ p') (hp1 : p ≤ 1) (hle : p' ≤ p) :
-    q * p' + quadraticRawFee coeff p' q ≤ q * p + quadraticRawFee coeff p q := by
-  unfold quadraticRawFee
-  have hdiff :
-      (q * p + coeff * q * p * (1 - p)) - (q * p' + coeff * q * p' * (1 - p')) =
-        q * (p - p') * (1 + coeff * (1 - p - p')) := by ring
-  have hterm : 0 ≤ 1 + coeff * (1 - p - p') := by
-    have : -1 ≤ 1 - p - p' := by linarith
-    nlinarith
-  have hprod : 0 ≤ q * (p - p') * (1 + coeff * (1 - p - p')) := by
-    have : 0 ≤ p - p' := sub_nonneg.mpr hle
-    exact mul_nonneg (mul_nonneg hq this) hterm
-  linarith
-
-/-- **Price-improvement monotonicity (SELL, `0 ≤ coeff ≤ 1`):** Filling a SELL order at a strictly
-better YES price `p ≤ p'` in `[0, 1]` NEVER increases exact outlay + raw fee. -/
-theorem sell_outlay_plus_raw_fee_anti
-    {coeff p p' q : ℚ} (hc0 : 0 ≤ coeff) (hc1 : coeff ≤ 1)
-    (hq : 0 ≤ q) (hp0 : 0 ≤ p) (_hp'1 : p' ≤ 1) (hle : p ≤ p') :
-    q * (1 - p') + quadraticRawFee coeff p' q ≤ q * (1 - p) + quadraticRawFee coeff p q := by
-  unfold quadraticRawFee
-  have hdiff :
-      (q * (1 - p) + coeff * q * p * (1 - p)) - (q * (1 - p') + coeff * q * p' * (1 - p')) =
-        q * (p' - p) * (1 - coeff * (1 - p - p')) := by ring
-  have hterm : 0 ≤ 1 - coeff * (1 - p - p') := by
-    have : 1 - p - p' ≤ 1 := by linarith
-    nlinarith
-  have hprod : 0 ≤ q * (p' - p) * (1 - coeff * (1 - p - p')) := by
-    have : 0 ≤ p' - p := sub_nonneg.mpr hle
-    exact mul_nonneg (mul_nonneg hq this) hterm
-  linarith
-
-/-- **Grid price-improvement monotonicity of aligned debit (BUY):** Whenever `q * (p - p')` is a
-natural multiple of `feeMicroQuantum` (automatic on Kalshi where `0.01 * $0.0001 = $0.000001`),
-filling a BUY order at any improved grid price `p' ≤ p` in `[0, 1]` NEVER increases `fillAlignedDebit`. -/
+/-- **Universal grid price-improvement monotonicity (BUY):** For any `KeeperPostingLaw` whose raw
+fee increases by at most the outlay saved `q * (p - p')` when price improves from `p` to `p'`,
+and whenever `q * (p - p')` is a natural multiple of `feeMicroQuantum`, `fillAlignedDebit` never
+increases. -/
 theorem KeeperPostingLaw.buy_fillAlignedDebit_mono_on_grid
-    (law : KeeperPostingLaw) {p' p q : ℚ} (hq : 0 ≤ q) (hp1 : p ≤ 1) (hle : p' ≤ p)
+    (law : KeeperPostingLaw) {p' p q : ℚ}
+    (hlip : law.rawFee p' q ≤ law.rawFee p q + q * (p - p'))
     (k : ℕ) (hgrid : q * (p - p') = (k : ℚ) * law.feeMicroQuantum.val) :
     law.fillAlignedDebit p' p' q ≤ law.fillAlignedDebit p p q := by
   unfold KeeperPostingLaw.fillAlignedDebit
   apply roundUp_mono law.alignQuantum
-  have hraw : quadraticRawFee law.coeff p' q ≤ quadraticRawFee law.coeff p q + (k : ℚ) * law.feeMicroQuantum.val := by
-    unfold quadraticRawFee
-    have hc0 := law.coeff_nonneg
-    have hc1 := law.coeff_le_one
-    have hdp : 0 ≤ p - p' := sub_nonneg.mpr hle
-    have hdiff :
-        law.coeff * q * p' * (1 - p') - law.coeff * q * p * (1 - p) =
-          law.coeff * (q * (p - p')) * (p + p' - 1) := by ring
-    have hbound : law.coeff * (q * (p - p')) * (p + p' - 1) ≤ q * (p - p') := by
-      have hqp : 0 ≤ q * (p - p') := mul_nonneg hq hdp
-      have h1 : p + p' - 1 ≤ 1 := by linarith
-      have h2 : law.coeff * (p + p' - 1) ≤ 1 := by nlinarith
-      nlinarith
+  have hraw : law.rawFee p' q ≤ law.rawFee p q + (k : ℚ) * law.feeMicroQuantum.val := by
     linarith
   have hfee :
-      Rounding.up.apply law.feeMicroQuantum (quadraticRawFee law.coeff p' q) ≤
-        Rounding.up.apply law.feeMicroQuantum (quadraticRawFee law.coeff p q) + (k : ℚ) * law.feeMicroQuantum.val := by
+      Rounding.up.apply law.feeMicroQuantum (law.rawFee p' q) ≤
+        Rounding.up.apply law.feeMicroQuantum (law.rawFee p q) + (k : ℚ) * law.feeMicroQuantum.val := by
     calc
-      Rounding.up.apply law.feeMicroQuantum (quadraticRawFee law.coeff p' q)
+      Rounding.up.apply law.feeMicroQuantum (law.rawFee p' q)
           ≤ Rounding.up.apply law.feeMicroQuantum
-              (quadraticRawFee law.coeff p q + (k : ℚ) * law.feeMicroQuantum.val) :=
+              (law.rawFee p q + (k : ℚ) * law.feeMicroQuantum.val) :=
             roundUp_mono law.feeMicroQuantum hraw
-      _ = Rounding.up.apply law.feeMicroQuantum (quadraticRawFee law.coeff p q) +
+      _ = Rounding.up.apply law.feeMicroQuantum (law.rawFee p q) +
             (k : ℚ) * law.feeMicroQuantum.val :=
             roundUp_add_nat_mul law.feeMicroQuantum _ k
   linarith
 
-/-- **Grid price-improvement monotonicity of aligned debit (SELL):** Whenever `q * (p' - p)` is a
-natural multiple of `feeMicroQuantum`, filling a SELL order at any improved grid price `p ≤ p'` in
-`[0, 1]` NEVER increases `fillAlignedDebit`. -/
+/-- **Universal grid price-improvement monotonicity (SELL):** For any `KeeperPostingLaw` whose raw
+fee increases by at most the outlay saved `q * (p' - p)` when YES price improves from `p` to `p'`,
+and whenever `q * (p' - p)` is a natural multiple of `feeMicroQuantum`, `fillAlignedDebit` never
+increases. -/
 theorem KeeperPostingLaw.sell_fillAlignedDebit_anti_on_grid
-    (law : KeeperPostingLaw) {p p' q : ℚ} (hq : 0 ≤ q) (hp0 : 0 ≤ p) (hle : p ≤ p')
+    (law : KeeperPostingLaw) {p p' q : ℚ}
+    (hlip : law.rawFee p' q ≤ law.rawFee p q + q * (p' - p))
     (k : ℕ) (hgrid : q * (p' - p) = (k : ℚ) * law.feeMicroQuantum.val) :
     law.fillAlignedDebit (1 - p') p' q ≤ law.fillAlignedDebit (1 - p) p q := by
   unfold KeeperPostingLaw.fillAlignedDebit
   apply roundUp_mono law.alignQuantum
-  have hraw : quadraticRawFee law.coeff p' q ≤ quadraticRawFee law.coeff p q + (k : ℚ) * law.feeMicroQuantum.val := by
-    unfold quadraticRawFee
-    have hc0 := law.coeff_nonneg
-    have hc1 := law.coeff_le_one
-    have hdp : 0 ≤ p' - p := sub_nonneg.mpr hle
-    have hdiff :
-        law.coeff * q * p' * (1 - p') - law.coeff * q * p * (1 - p) =
-          law.coeff * (q * (p' - p)) * (1 - p - p') := by ring
-    have hbound : law.coeff * (q * (p' - p)) * (1 - p - p') ≤ q * (p' - p) := by
-      have hqp : 0 ≤ q * (p' - p) := mul_nonneg hq hdp
-      have h1 : 1 - p - p' ≤ 1 := by linarith
-      have h2 : law.coeff * (1 - p - p') ≤ 1 := by nlinarith
-      nlinarith
+  have hraw : law.rawFee p' q ≤ law.rawFee p q + (k : ℚ) * law.feeMicroQuantum.val := by
     linarith
   have hfee :
-      Rounding.up.apply law.feeMicroQuantum (quadraticRawFee law.coeff p' q) ≤
-        Rounding.up.apply law.feeMicroQuantum (quadraticRawFee law.coeff p q) + (k : ℚ) * law.feeMicroQuantum.val := by
+      Rounding.up.apply law.feeMicroQuantum (law.rawFee p' q) ≤
+        Rounding.up.apply law.feeMicroQuantum (law.rawFee p q) + (k : ℚ) * law.feeMicroQuantum.val := by
     calc
-      Rounding.up.apply law.feeMicroQuantum (quadraticRawFee law.coeff p' q)
+      Rounding.up.apply law.feeMicroQuantum (law.rawFee p' q)
           ≤ Rounding.up.apply law.feeMicroQuantum
-              (quadraticRawFee law.coeff p q + (k : ℚ) * law.feeMicroQuantum.val) :=
+              (law.rawFee p q + (k : ℚ) * law.feeMicroQuantum.val) :=
             roundUp_mono law.feeMicroQuantum hraw
-      _ = Rounding.up.apply law.feeMicroQuantum (quadraticRawFee law.coeff p q) +
+      _ = Rounding.up.apply law.feeMicroQuantum (law.rawFee p q) +
             (k : ℚ) * law.feeMicroQuantum.val :=
             roundUp_add_nat_mul law.feeMicroQuantum _ k
   linarith
 
 /-- **Universal heterogeneous (multi-price, multi-fill) supremum theorem (BUY):** Across EVERY
-reachable sequence of fills `[(m₁, p₁), ..., (mₖ, pₖ)]` at improved grid prices `pᵢ ≤ p ≤ 1` where
-each `(mᵢ * minFillQty) * (p - pᵢ)` is a natural multiple of `feeMicroQuantum`, total balance-aligned
-debits NEVER exceed `worstPartitionDebit p p (∑ mᵢ)`. -/
+reachable sequence of fills `[(m₁, p₁), ..., (mₖ, pₖ)]` satisfying the fee-Lipschitz and grid
+hypotheses, total balance-aligned debits NEVER exceed `worstPartitionDebit p p (∑ mᵢ)`. -/
 theorem KeeperPostingLaw.buy_heterogeneous_fills_debit_sum_le
-    (law : KeeperPostingLaw) {p : ℚ} (hp1 : p ≤ 1)
+    (law : KeeperPostingLaw) {p : ℚ}
     (fills : List (ℕ × ℚ))
     (hfills : ∀ f ∈ fills,
-      f.2 ≤ p ∧ ∃ k : ℕ, ((f.1 : ℚ) * law.minFillQty) * (p - f.2) = (k : ℚ) * law.feeMicroQuantum.val) :
+      law.rawFee f.2 ((f.1 : ℚ) * law.minFillQty) ≤
+        law.rawFee p ((f.1 : ℚ) * law.minFillQty) + ((f.1 : ℚ) * law.minFillQty) * (p - f.2) ∧
+      ∃ k : ℕ, ((f.1 : ℚ) * law.minFillQty) * (p - f.2) = (k : ℚ) * law.feeMicroQuantum.val) :
     (fills.map (fun (f : ℕ × ℚ) => law.fillAlignedDebit f.2 f.2 ((f.1 : ℚ) * law.minFillQty))).sum ≤
       law.worstPartitionDebit p p (fills.map Prod.fst).sum := by
   induction fills with
@@ -762,23 +735,23 @@ theorem KeeperPostingLaw.buy_heterogeneous_fills_debit_sum_le
     simp [KeeperPostingLaw.worstPartitionDebit]
   | cons f fs ih =>
     simp only [List.map_cons, List.sum_cons, KeeperPostingLaw.worstPartitionDebit, Nat.cast_add]
-    obtain ⟨hle, k, hgrid⟩ := hfills f (List.mem_cons_self ..)
-    have hq : 0 ≤ (f.1 : ℚ) * law.minFillQty := mul_nonneg (Nat.cast_nonneg _) (le_of_lt law.minFillQty_pos)
-    have hprice := law.buy_fillAlignedDebit_mono_on_grid hq hp1 hle k hgrid
+    obtain ⟨hlip, k, hgrid⟩ := hfills f (List.mem_cons_self ..)
+    have hprice := law.buy_fillAlignedDebit_mono_on_grid hlip k hgrid
     have hpart := law.fillAlignedDebit_le_mul_atomic p p f.1
     have htail := ih (fun g hg => hfills g (List.mem_cons_of_mem f hg))
     unfold KeeperPostingLaw.worstPartitionDebit at htail
     linarith
 
 /-- **Universal heterogeneous (multi-price, multi-fill) supremum theorem (SELL):** Across EVERY
-reachable sequence of fills `[(m₁, p₁), ..., (mₖ, pₖ)]` at improved grid prices `0 ≤ p ≤ pᵢ` where
-each `(mᵢ * minFillQty) * (pᵢ - p)` is a natural multiple of `feeMicroQuantum`, total balance-aligned
-debits NEVER exceed `worstPartitionDebit (1 - p) p (∑ mᵢ)`. -/
+reachable sequence of fills `[(m₁, p₁), ..., (mₖ, pₖ)]` satisfying the fee-Lipschitz and grid
+hypotheses, total balance-aligned debits NEVER exceed `worstPartitionDebit (1 - p) p (∑ mᵢ)`. -/
 theorem KeeperPostingLaw.sell_heterogeneous_fills_debit_sum_le
-    (law : KeeperPostingLaw) {p : ℚ} (hp0 : 0 ≤ p)
+    (law : KeeperPostingLaw) {p : ℚ}
     (fills : List (ℕ × ℚ))
     (hfills : ∀ f ∈ fills,
-      p ≤ f.2 ∧ ∃ k : ℕ, ((f.1 : ℚ) * law.minFillQty) * (f.2 - p) = (k : ℚ) * law.feeMicroQuantum.val) :
+      law.rawFee f.2 ((f.1 : ℚ) * law.minFillQty) ≤
+        law.rawFee p ((f.1 : ℚ) * law.minFillQty) + ((f.1 : ℚ) * law.minFillQty) * (f.2 - p) ∧
+      ∃ k : ℕ, ((f.1 : ℚ) * law.minFillQty) * (f.2 - p) = (k : ℚ) * law.feeMicroQuantum.val) :
     (fills.map (fun (f : ℕ × ℚ) => law.fillAlignedDebit (1 - f.2) f.2 ((f.1 : ℚ) * law.minFillQty))).sum ≤
       law.worstPartitionDebit (1 - p) p (fills.map Prod.fst).sum := by
   induction fills with
@@ -786,31 +759,82 @@ theorem KeeperPostingLaw.sell_heterogeneous_fills_debit_sum_le
     simp [KeeperPostingLaw.worstPartitionDebit]
   | cons f fs ih =>
     simp only [List.map_cons, List.sum_cons, KeeperPostingLaw.worstPartitionDebit, Nat.cast_add]
-    obtain ⟨hle, k, hgrid⟩ := hfills f (List.mem_cons_self ..)
-    have hq : 0 ≤ (f.1 : ℚ) * law.minFillQty := mul_nonneg (Nat.cast_nonneg _) (le_of_lt law.minFillQty_pos)
-    have hprice := law.sell_fillAlignedDebit_anti_on_grid hq hp0 hle k hgrid
+    obtain ⟨hlip, k, hgrid⟩ := hfills f (List.mem_cons_self ..)
+    have hprice := law.sell_fillAlignedDebit_anti_on_grid hlip k hgrid
     have hpart := law.fillAlignedDebit_le_mul_atomic (1 - p) p f.1
     have htail := ih (fun g hg => hfills g (List.mem_cons_of_mem f hg))
     unfold KeeperPostingLaw.worstPartitionDebit at htail
     linarith
 
-/-- **Closing witness (`sierra-prelive-c791237` §3):** On Kalshi's direct-member posting law
-(`coeff = 0.07`, microdollar fee `$0.000001`, `$0.0001` alignment, `0.01`-ct grid), buying `2`
+/-! ### Specialized instances: quadratic binary fees & linear per-contract fees -/
+
+/-- **Quadratic Lipschitz bound (BUY, `0 ≤ coeff ≤ 1`):** Filling a BUY order at `p' ≤ p ≤ 1`
+never increases `quadraticRawFee` by more than the outlay saved `q * (p - p')`. -/
+theorem quadraticRawFee_buy_lip
+    {coeff p' p q : ℚ} (hc0 : 0 ≤ coeff) (hc1 : coeff ≤ 1)
+    (hq : 0 ≤ q) (hp1 : p ≤ 1) (hle : p' ≤ p) :
+    quadraticRawFee coeff p' q ≤ quadraticRawFee coeff p q + q * (p - p') := by
+  unfold quadraticRawFee
+  have hdp : 0 ≤ p - p' := sub_nonneg.mpr hle
+  have hdiff :
+      coeff * q * p' * (1 - p') - coeff * q * p * (1 - p) =
+        coeff * (q * (p - p')) * (p + p' - 1) := by ring
+  have hqp : 0 ≤ q * (p - p') := mul_nonneg hq hdp
+  have h1 : p + p' - 1 ≤ 1 := by linarith
+  have h2 : coeff * (p + p' - 1) ≤ 1 := by nlinarith
+  nlinarith
+
+/-- **Quadratic Lipschitz bound (SELL, `0 ≤ coeff ≤ 1`):** Filling a SELL order at `0 ≤ p ≤ p'`
+never increases `quadraticRawFee` by more than the outlay saved `q * (p' - p)`. -/
+theorem quadraticRawFee_sell_lip
+    {coeff p p' q : ℚ} (hc0 : 0 ≤ coeff) (hc1 : coeff ≤ 1)
+    (hq : 0 ≤ q) (hp0 : 0 ≤ p) (hle : p ≤ p') :
+    quadraticRawFee coeff p' q ≤ quadraticRawFee coeff p q + q * (p' - p) := by
+  unfold quadraticRawFee
+  have hdp : 0 ≤ p' - p := sub_nonneg.mpr hle
+  have hdiff :
+      coeff * q * p' * (1 - p') - coeff * q * p * (1 - p) =
+        coeff * (q * (p' - p)) * (1 - p - p') := by ring
+  have hqp : 0 ≤ q * (p' - p) := mul_nonneg hq hdp
+  have h1 : 1 - p - p' ≤ 1 := by linarith
+  have h2 : coeff * (1 - p - p') ≤ 1 := by nlinarith
+  nlinarith
+
+/-- **Price-improvement monotonicity (BUY, quadratic `0 ≤ coeff ≤ 1`).** -/
+theorem buy_outlay_plus_raw_fee_mono
+    {coeff p' p q : ℚ} (hc0 : 0 ≤ coeff) (hc1 : coeff ≤ 1)
+    (hq : 0 ≤ q) (_hp'0 : 0 ≤ p') (hp1 : p ≤ 1) (hle : p' ≤ p) :
+    q * p' + quadraticRawFee coeff p' q ≤ q * p + quadraticRawFee coeff p q := by
+  have := quadraticRawFee_buy_lip hc0 hc1 hq hp1 hle
+  linarith
+
+/-- **Price-improvement monotonicity (SELL, quadratic `0 ≤ coeff ≤ 1`).** -/
+theorem sell_outlay_plus_raw_fee_anti
+    {coeff p p' q : ℚ} (hc0 : 0 ≤ coeff) (hc1 : coeff ≤ 1)
+    (hq : 0 ≤ q) (hp0 : 0 ≤ p) (_hp'1 : p' ≤ 1) (hle : p ≤ p') :
+    q * (1 - p') + quadraticRawFee coeff p' q ≤ q * (1 - p) + quadraticRawFee coeff p q := by
+  have := quadraticRawFee_sell_lip hc0 hc1 hq hp0 hle
+  linarith
+
+/-- **Linear per-contract Lipschitz bound (BUY/SELL):** A constant per-contract fee `rate * q`
+satisfies the price-improvement Lipschitz bound trivially for any improved price. -/
+theorem linearRawFee_price_lip {rate p₁ p₂ q : ℚ} (hq : 0 ≤ q) (hdp : 0 ≤ p₂ - p₁) :
+    linearRawFee rate p₁ q ≤ linearRawFee rate p₂ q + q * (p₂ - p₁) := by
+  unfold linearRawFee
+  have : 0 ≤ q * (p₂ - p₁) := mul_nonneg hq hdp
+  linarith
+
+/-- **Closing witness (`sierra-prelive-c791237` §3):** On Kalshi's direct-member quadratic posting
+law (`coeff = 0.07`, microdollar fee `$0.000001`, `$0.0001` alignment, `0.01`-ct grid), buying `2`
 contracts at `$0.981` (`200` atomic `0.01`-ct fills) has exact partition supremum `$1.9800`
 (`198 / 100`). -/
 theorem kalshi_0981_200_fills_exact :
-    let law : KeeperPostingLaw := {
-      coeff := 7 / 100
-      coeff_nonneg := by norm_num
-      coeff_le_one := by norm_num
-      feeMicroQuantum := ⟨1 / 1000000, by norm_num⟩
-      alignQuantum := ⟨1 / 10000, by norm_num⟩
-      minFillQty := 1 / 100
-      minFillQty_pos := by norm_num
-    }
+    let law := KeeperPostingLaw.ofQuadratic (7 / 100)
+      ⟨1 / 1000000, by norm_num⟩ ⟨1 / 10000, by norm_num⟩ (1 / 100) (by norm_num)
     law.worstPartitionDebit (981 / 1000) (981 / 1000) 200 = 198 / 100 := by
-  dsimp only [KeeperPostingLaw.worstPartitionDebit, KeeperPostingLaw.atomicFillDebit,
-    KeeperPostingLaw.fillAlignedDebit, quadraticRawFee, Rounding.apply, Rounding.steps]
+  dsimp only [KeeperPostingLaw.ofQuadratic, KeeperPostingLaw.worstPartitionDebit,
+    KeeperPostingLaw.atomicFillDebit, KeeperPostingLaw.fillAlignedDebit,
+    quadraticRawFee, Rounding.apply, Rounding.steps]
   have h1 : ⌈(7 / 100 * (1 / 100) * (981 / 1000) * (1 - 981 / 1000) : ℚ) / (1 / 1000000)⌉ = 14 := by
     rw [Int.ceil_eq_iff]
     norm_num

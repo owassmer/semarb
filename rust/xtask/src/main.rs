@@ -96,6 +96,7 @@ const ALLOWED_EXTERNAL_SYMBOLS: &[&str] = &[
     "core.cmp.PartialEqU128",
     "core.cmp.PartialEqUsize",
     "core.cmp.impls.PartialEqBool.eq",
+    "core.cmp.impls.PartialEqShared.eq",
     "core.cmp.impls.PartialEqU8.eq",
     "core.cmp.impls.PartialEqU16.eq",
     "core.cmp.impls.PartialEqU32.eq",
@@ -110,6 +111,7 @@ const ALLOWED_EXTERNAL_SYMBOLS: &[&str] = &[
     "core.marker.StructuralPartialEq",
     "core.num.U128.from_le_bytes",
     "core.num.U128.to_le_bytes",
+    "core.num.U64.MAX",
     "core.num.U64.from_le_bytes",
     "core.num.U64.to_le_bytes",
     "core.num.U32.from_le_bytes",
@@ -120,29 +122,9 @@ const ALLOWED_EXTERNAL_SYMBOLS: &[&str] = &[
 
 /// Dotted prefixes audited strictly against `ALLOWED_EXTERNAL_SYMBOLS`.
 const AUDITED_EXTERNAL_PREFIXES: &[&str] = &[
-    "core.",
-    "alloc.",
-    "std.",
-    "Std.",
-    "Aeneas.",
-    "U8.",
-    "U16.",
-    "U32.",
-    "U64.",
-    "U128.",
-    "Usize.",
-    "I8.",
-    "I16.",
-    "I32.",
-    "I64.",
-    "I128.",
-    "Isize.",
-    "F32.",
-    "F64.",
-    "UScalar.",
-    "IScalar.",
-    "Slice.",
-    "Array.",
+    "core.", "alloc.", "std.", "Std.", "Aeneas.", "U8.", "U16.", "U32.", "U64.", "U128.", "Usize.",
+    "I8.", "I16.", "I32.", "I64.", "I128.", "Isize.", "F32.", "F64.", "UScalar.", "IScalar.",
+    "Slice.", "Array.",
 ];
 
 /// Standalone tokens strictly disallowed in `exact`'s extracted Lean model.
@@ -381,8 +363,7 @@ fn audit_extracted_lean(lean_out_dir: &Path) -> Result<ExtractionAudit, String> 
 
     for (label, src) in [("Types.lean", &types_src), ("Funs.lean", &funs_src)] {
         for tok in lean_tokens(src) {
-            if forbidden.contains(tok.as_str())
-                || tok.split('.').any(|seg| forbidden.contains(seg))
+            if forbidden.contains(tok.as_str()) || tok.split('.').any(|seg| forbidden.contains(seg))
             {
                 violations.insert(format!("{label}: forbidden token `{tok}`"));
                 continue;
@@ -459,8 +440,7 @@ fn extract_crate_to(
         .arg(&llbc_path);
     run_checked(&mut aeneas, "aeneas Lean generation")?;
 
-    fs::remove_file(&llbc_path)
-        .map_err(|err| format!("failed to remove temporary llbc: {err}"))?;
+    fs::remove_file(&llbc_path).map_err(|err| format!("failed to remove temporary llbc: {err}"))?;
     Ok(())
 }
 
@@ -499,7 +479,13 @@ fn run_in_tree_controls(paths: &Paths, scratch_root: &Path) -> Result<Value, Str
     // Control 1: unmodeled_external MUST fail Aeneas zero-template / positive allowlist check.
     let unmodeled_dir = controls_dir.join("unmodeled_external");
     let unmodeled_out = scratch_root.join("ctrl_unmodeled");
-    extract_crate_to(paths, &unmodeled_dir, "unmodeled_external", &["--lib"], &unmodeled_out)?;
+    extract_crate_to(
+        paths,
+        &unmodeled_dir,
+        "unmodeled_external",
+        &["--lib"],
+        &unmodeled_out,
+    )?;
     let unmodeled_err = match audit_extracted_lean(&unmodeled_out) {
         Ok(_) => {
             return Err(
@@ -548,7 +534,13 @@ fn run_in_tree_controls(paths: &Paths, scratch_root: &Path) -> Result<Value, Str
         ));
     }
     let rem_out = scratch_root.join("ctrl_rem_lean");
-    extract_crate_to(paths, &rem_dir, "signed_rem_divergence", &["--lib"], &rem_out)?;
+    extract_crate_to(
+        paths,
+        &rem_dir,
+        "signed_rem_divergence",
+        &["--lib"],
+        &rem_out,
+    )?;
     let rem_allowlist_err = match audit_extracted_lean(&rem_out) {
         Ok(_) => {
             return Err(
@@ -610,7 +602,10 @@ fn run_in_tree_controls(paths: &Paths, scratch_root: &Path) -> Result<Value, Str
 fn verify_reproducible_release_desk(paths: &Paths, scratch_root: &Path) -> Result<String, String> {
     let t1 = scratch_root.join("repro_build_1");
     let t2 = scratch_root.join("repro_build_2");
-    let remap_rust = format!("--remap-path-prefix={}=/semarb/rust", paths.rust_dir.display());
+    let remap_rust = format!(
+        "--remap-path-prefix={}=/semarb/rust",
+        paths.rust_dir.display()
+    );
     let home = env::var("HOME").map_err(|_| "HOME unset".to_owned())?;
     let remap_home = format!("--remap-path-prefix={home}=/home/builder");
     let rustflags = format!("{remap_rust} {remap_home}");
@@ -699,8 +694,7 @@ fn cmd_gate(
     if scratch.exists() {
         let _ = fs::remove_dir_all(&scratch);
     }
-    fs::create_dir_all(&scratch)
-        .map_err(|err| format!("failed to create scratch dir: {err}"))?;
+    fs::create_dir_all(&scratch).map_err(|err| format!("failed to create scratch dir: {err}"))?;
 
     let result = cmd_gate_inner(paths, &scratch, skip_lean, skip_repro_build, skip_controls);
     let _ = fs::remove_dir_all(&scratch);
@@ -714,7 +708,6 @@ fn cmd_gate_inner(
     skip_repro_build: bool,
     skip_controls: bool,
 ) -> Result<(), String> {
-
     // 1. Strict Clippy on workspace & exact in --release.
     let mut clippy = Command::new(&paths.cargo_bin);
     clippy
@@ -811,7 +804,9 @@ fn cmd_gate_inner(
 
     // 7. Gather pins and emit manifest.
     let rustc_v = run_checked(
-        Command::new("rustc").env("PATH", &paths.path_env).arg("-vV"),
+        Command::new("rustc")
+            .env("PATH", &paths.path_env)
+            .arg("-vV"),
         "rustc -vV",
     )?;
     let lean_toolchain = fs::read_to_string(paths.lean_dir.join("lean-toolchain"))

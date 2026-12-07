@@ -27,9 +27,14 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub enum Error {
     Io(io::Error),
     /// Another distinct byte sequence was already stored under the same 256-bit digest.
-    DigestCollision { digest: Digest },
+    DigestCollision {
+        digest: Digest,
+    },
     /// Stored bytes on disk no longer hash to their filename digest.
-    Corrupt { expected: Digest, actual: Digest },
+    Corrupt {
+        expected: Digest,
+        actual: Digest,
+    },
 }
 
 impl fmt::Display for Error {
@@ -40,7 +45,10 @@ impl fmt::Display for Error {
                 write!(f, "digest collision on admitted payload {digest}")
             }
             Error::Corrupt { expected, actual } => {
-                write!(f, "stored payload {expected} corrupted on disk (got {actual})")
+                write!(
+                    f,
+                    "stored payload {expected} corrupted on disk (got {actual})"
+                )
             }
         }
     }

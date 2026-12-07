@@ -132,7 +132,7 @@ inductive ExerciseEntry where
       (proceedsAsset : Name .asset)
       (proceeds : ℚ)
   /-- Amending parameters or legs of the agreement. -/
-  | amend (updatedParams : List (String × ParamValue)) (updatedLegs : List Leg)
+  | amend (updatedParams : List (Name .quantity × ParamValue)) (updatedLegs : List Leg)
   /-- Terminating the agreement early. -/
   | terminate (effectiveAt : Instant .utc)
   deriving DecidableEq
@@ -170,7 +170,7 @@ inductive VenueEntry where
       (protocol : Name .protocol)
       (step : Name .step)
       (account : Option (Name .agreement))
-      (fields : List (String × ℚ))
+      (fields : List (Name .quantity × ℚ))
       (deadline : Option (Instant .utc))
       (causingAct : Option ScopedName)
       (spawnedInterest : Option (Name .interest))
@@ -179,7 +179,7 @@ inductive VenueEntry where
   /-- Venue publication or update of listing terms, dynamic parameters (such as strike fixed at
   window open), combo legs (from keyed REST catalog reads), and trading state. -/
   | listingTerms
-      (params : List (String × ParamValue))
+      (params : List (Name .quantity × ParamValue))
       (legs : List Leg)
       (tradingState : Option (Name .state))
   deriving DecidableEq
@@ -206,21 +206,25 @@ inductive KeeperEntry where
       (amount : ℚ)
       (resultingBalance : Option ℚ)
   /-- Direct attestation of a named state projection (such as live balance, available funds, or a
-  prospective `whatIf` margin transition for `prospectiveAct`). -/
+  prospective `whatIf` margin transition for `prospectiveAct`), carrying its exact unit. -/
   | attestation
-      (projection : String)
+      (projection : Name .quantity)
       (asset : Name .asset)
-      (valuationBasis : String)
+      (valuationBasis : Name .quantity)
       (value : ℚ)
+      (unit : UnitSpec)
       (prospectiveAct : Option ScopedName)
   /-- Keeper statement of an account entitlement (netting mode, fee tier, balance precision,
   margin regime, rate allowance). -/
   | entitlement (value : AccountEntitlement)
   deriving DecidableEq
 
-/-- What a source issuer writes: issuing a version with its structured definitions, or
-withdrawing a version. -/
+/-- What a source issuer writes: issuing a version (either bare version issuance from a venue
+message or with reader-loaded structured definitions), or withdrawing a version. -/
 inductive IssuerEntry where
+  | versionIssued
+      (version : SourceVersion)
+      (effectiveAt : Instant .utc)
   | issued
       (version : SourceVersion)
       (effectiveAt : Instant .utc)
@@ -250,14 +254,18 @@ inductive DeskWorkKind where
   | train
   deriving DecidableEq, Repr
 
-/-- What the desk writes when dispatching actions or undertaking its own work. -/
+/-- What the desk writes when dispatching actions or undertaking its own work, carrying the
+authorizing mandate and exact worst-loss charge so usage and cumulative loss are derived purely
+from folded instruction entries (`2026-12-07-view-statement.md` §8 & §10.6). -/
 inductive DeskEntry where
   | intentDispatched
       (actionKey : ScopedName)
       (route : Route)
       (protocol : Name .protocol)
       (step : Name .step)
-      (fields : List (String × ℚ))
+      (fields : List (Name .quantity × ℚ))
+      (mandate : Name .agreement)
+      (worstLossCharge : ℚ)
       (cutDigest : Digest)
   | transferDispatched
       (actionKey : ScopedName)
@@ -266,12 +274,16 @@ inductive DeskEntry where
       (toAccount : Name .agreement)
       (asset : Name .asset)
       (amount : ℚ)
+      (mandate : Name .agreement)
+      (worstLossCharge : ℚ)
       (cutDigest : Digest)
   | workAct
       (actionKey : ScopedName)
       (kind : DeskWorkKind)
       (costAsset : Name .asset)
       (costAmount : ℚ)
+      (mandate : Name .agreement)
+      (worstLossCharge : ℚ)
       (cutDigest : Digest)
   deriving DecidableEq
 
@@ -412,8 +424,10 @@ not withdrawn strictly before its effective issue instant. -/
 def SourceLineageLawful (h : History) : Prop :=
   ∀ s : Name .source, ∀ kW ver tW,
     (kW, IssuerEntry.withdrawn ver tW) ∈ h (.issuer s) →
-    ∃ kI tI provs prots ps as cs mgs,
-      (kI, IssuerEntry.issued ver tI provs prots ps as cs mgs) ∈ h (.issuer s) ∧
+    ∃ kI tI,
+      ((kI, IssuerEntry.versionIssued ver tI) ∈ h (.issuer s) ∨
+       ∃ provs prots ps as cs mgs,
+        (kI, IssuerEntry.issued ver tI provs prots ps as cs mgs) ∈ h (.issuer s)) ∧
       ¬ Instant.strictlyBefore tW tI
 
 /-- Conditions satisfied by a lawful history. Evidence that departs from them is still retained

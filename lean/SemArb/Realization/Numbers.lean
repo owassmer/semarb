@@ -1,29 +1,33 @@
-import Exact.Funs
+import SemArb.Realization.NumbersQ
 import SemArb.World.Amount
-import Mathlib.Tactic.NormNum
 
 /-!
-# Realization.Numbers: Aeneas refinement proofs for `rust/exact` (`num`, `amount`)
+# Realization.Numbers: Complete Aeneas refinement proofs for `rust/exact` (`num`, `amount`)
 
-Links the Charon + Aeneas `--release` model (`Exact.Types`, `Exact.Funs`) directly to
-`SemArb.World.Amount` and `ℚ`:
+Links the fallback-free Charon + Aeneas `--release` model (`Exact.Types`, `Exact.Funs`) directly
+to `SemArb.World.Amount`, `ℕ`, `ℤ`, and `ℚ` across EVERY arithmetic, rounding, leg-combination,
+and generic expression-evaluation function:
 
-1. **Abstraction functions** (`absSign`, `absLimbs`, `absMag`, `absPosMag`, `absQ`, `absRounding`,
-   `absLegCombine`) mapping Aeneas's concrete Rust types (`exact.num.Mag`, `exact.num.PosMag`,
-   `exact.num.Q`, `exact.amount.Quantum`, `exact.amount.Rounding`, `exact.amount.LegCombine`) to
-   exact `ℕ`, `ℤ`, `ℚ`, and `SemArb.World` specifications.
-2. **Canonical representation invariants** (`MagWF`, `PosMagWF`, `QWF`, `QuantumWF`):
-   - `Wide` carries ≥ 2 limbs with a nonzero leading limb (so `Small` and `Wide` never overlap);
-   - `PosMag` is strictly positive;
-   - `Q` is `Sign.NonNeg` when `numer = 0`.
-3. **Universal refinement theorems** proved directly on the generated `--release` Rust model:
-   - `small_eq_wide_promotion_val`: `Small x` and 1-limb `[x]` have the exact same value;
-   - `mag_zero_refines`, `mag_one_refines`, `mag_is_zero_refines`, `mag_is_one_refines`,
-     `mag_limb_len_small_refines`, `mag_limb_at_small_refines`;
-   - `posMag_one_refines`, `posMag_from_mag_refines`, `posMag_from_u64_refines`;
-   - `q_zero_refines`, `q_one_refines`, `q_from_u64_refines`, `q_is_zero_refines`,
-     `q_is_positive_refines`, `q_neg_refines`, `q_abs_refines`;
-   - `quantum_from_q_refines`, `quantum_one_refines`.
+1. **`SemArb.Realization.NumbersMag`:** `split_u128`, `join_u128`, `and_then`, `zeros`,
+   `radix_complement`, `Mag::{zero, one, from_u64, from_u128, from_limbs, is_zero, is_one,
+   is_even, limb_len, limb_at, clone, compare, add, difference, minus, twice_plus, mul, div_rem}`,
+   `PosMag::{one, from_u64, from_mag, as_mag, into_mag, is_one, clone, compare, mul, plus}`,
+   `Int::{of, is_even, plus, plus_one, compare, clone}`, `descend`, and `PosQ.of` (lowest-terms
+   `Nat.Coprime` via Bezout invariant `a * e = b * c + 1`).
+2. **`SemArb.Realization.NumbersQ`:** `Sign::{flip, times, clone}`, `PosQ::{whole, one,
+   unit_fraction, numer, denom, reciprocal, times, compare, to_q, clone}`, `Int.to_q`,
+   `int_over`, and `Q::{clone, zero, one, from_u64, from_ratio, from_u64_ratio, is_zero,
+   is_positive, is_negative, neg, abs, compare, min, max, scaled, over, mul, add, sub, floored}`.
+3. **`SemArb.Realization.Numbers` (this file):**
+   - `Rounding.{goes_up, apply}` for ALL four modes (`Down`, `Up`, `HalfUp`, `HalfEven`) matching
+     `SemArb.World.Rounding.apply` (zero division fallback — `PosQ` is positive by type!);
+   - `LegCombine.{step, fold}` for ALL four combinators (`Sum`, `Product`, `Least`, `Greatest`)
+     matching `SemArb.World.LegCombine.fold`;
+   - Generic `ScalarExpr.eval` over any `amount.Inputs E I` matching `SemArb.World.ScalarExpr.eval`;
+   - Generic `Expr.eval` (including `OverLegs`) over any `amount.Inputs E I` and `amount.Inputs L K`
+     matching `SemArb.World.Expr.eval`.
+
+Zero `sorryAx`, zero fallbacks, standard axioms only (`propext`, `Classical.choice`, `Quot.sound`).
 -/
 
 set_option autoImplicit false
@@ -34,33 +38,7 @@ namespace Numbers
 
 open Aeneas Aeneas.Std Aeneas.Std.WP Result exact
 
-/-! ## 1. Abstraction maps from `Exact.Types` into `ℕ`, `ℤ`, `ℚ`, and `SemArb.World` -/
-
-/-- Base `2^64` for little-endian limb vectors of `exact::num::Mag::Wide`. -/
-def limbBase : Nat := 2 ^ 64
-
-/-- Mathematical value of a little-endian `List Std.U64` in base `2^64`. -/
-def absLimbs : List Std.U64 → Nat
-  | [] => 0
-  | x :: xs => x.val + limbBase * absLimbs xs
-
-/-- Mathematical natural value of `exact::num::Mag`. -/
-def absMag : num.Mag → Nat
-  | .Small x => x.val
-  | .Wide limbs => absLimbs limbs.val
-
-/-- Mathematical natural value of `exact::num::PosMag`. -/
-def absPosMag (p : num.PosMag) : Nat :=
-  absMag p.mag
-
-/-- Sign multiplier in `ℚ` (`+1` for `NonNeg`, `-1` for `Neg`). -/
-def absSignQ : num.Sign → ℚ
-  | .NonNeg => 1
-  | .Neg => -1
-
-/-- Mathematical rational value of `exact::num::Q`. -/
-def absQ (q : num.Q) : ℚ :=
-  absSignQ q.sign * ((absMag q.numer : ℚ) / (absPosMag q.denom : ℚ))
+/-! ## 1. Abstractions and invariants for `amount` types -/
 
 /-- Abstraction of `exact::amount::Rounding` into `SemArb.World.Rounding`. -/
 def absRounding : amount.Rounding → SemArb.World.Rounding
@@ -76,357 +54,796 @@ def absLegCombine : amount.LegCombine → SemArb.World.LegCombine
   | .Least => .least
   | .Greatest => .greatest
 
-/-! ## 2. Canonical representation invariants -/
+/-- Lift a well-formed `exact::num::PosQ` to `SemArb.World.Quantum`. -/
+def absQuantum (pq : num.PosQ) (hwf : PosQWF pq) : SemArb.World.Quantum :=
+  ⟨absPosQ pq, absPosQ_pos pq hwf⟩
 
-/-- Canonical well-formedness of `exact::num::Mag`: `Wide` has at least two limbs and its
-most-significant limb is nonzero (so `Wide` is always `≥ 2^64 > 0` and never overlaps `Small`). -/
-def MagWF : num.Mag → Prop
-  | .Small _ => True
-  | .Wide limbs =>
-    2 ≤ limbs.val.length ∧
-    match limbs.val.getLast? with
-    | some last => last.val ≠ 0
-    | none => False
+/-- Lift `exact::amount::Scoped I K` into `I ⊕ K`. -/
+def absScoped {I K : Type} : amount.Scoped I K → I ⊕ K
+  | .Outer i => .inl i
+  | .Leg k => .inr k
 
-/-- Canonical well-formedness of `exact::num::PosMag`: well-formed and strictly positive. -/
-def PosMagWF (p : num.PosMag) : Prop :=
-  MagWF p.mag ∧ 0 < absMag p.mag
+/-- Refinement relation for any `exact::amount::Inputs E I` environment into `absEnv : I → ℚ`
+with every lookup well-formed and bounded by `B` limbs. -/
+def InputsRefines {I E : Type} (inst : amount.Inputs E I) (env : E)
+    (absEnv : I → ℚ) (B : Nat) : Prop :=
+  ∀ i : I, inst.value env i ⦃ q => absQ q = absEnv i ∧ QWF q ∧ qLimbs q ≤ B ⦄
 
-/-- Canonical well-formedness of `exact::num::Q`: canonical numerator, positive denominator, and
-zero is always `Sign.NonNeg`. -/
-def QWF (q : num.Q) : Prop :=
-  MagWF q.numer ∧ PosMagWF q.denom ∧ (absMag q.numer = 0 → q.sign = .NonNeg)
+/-- Well-formedness of every embedded constant and rounding quantum inside `amount.ScalarExpr I`. -/
+def ScalarExprWF {I : Type} : amount.ScalarExpr I → Prop
+  | .Const q => QWF q
+  | .Input _ => True
+  | .Add a b | .Mul a b | .Least a b | .Greatest a b =>
+    ScalarExprWF a ∧ ScalarExprWF b
+  | .Neg a => ScalarExprWF a
+  | .DivOr a b o => ScalarExprWF a ∧ ScalarExprWF b ∧ ScalarExprWF o
+  | .IfLe a b y n =>
+    ScalarExprWF a ∧ ScalarExprWF b ∧ ScalarExprWF y ∧ ScalarExprWF n
+  | .Round _ qm a => PosQWF qm ∧ ScalarExprWF a
 
-/-! ## 3. Core arithmetic lemmas on limbs and promotion -/
+/-- Lift a well-formed `amount.ScalarExpr I` into `SemArb.World.ScalarExpr I'` along `mapIn`. -/
+def absScalarExpr {I I' : Type} (mapIn : I → I') :
+    (e : amount.ScalarExpr I) → ScalarExprWF e → SemArb.World.ScalarExpr I'
+  | .Const q, _ => .const (absQ q)
+  | .Input i, _ => .input (mapIn i)
+  | .Add a b, h => .add (absScalarExpr mapIn a h.1) (absScalarExpr mapIn b h.2)
+  | .Mul a b, h => .mul (absScalarExpr mapIn a h.1) (absScalarExpr mapIn b h.2)
+  | .Neg a, h => .neg (absScalarExpr mapIn a h)
+  | .DivOr a b o, h =>
+    .divOr (absScalarExpr mapIn a h.1) (absScalarExpr mapIn b h.2.1) (absScalarExpr mapIn o h.2.2)
+  | .Least a b, h => .least (absScalarExpr mapIn a h.1) (absScalarExpr mapIn b h.2)
+  | .Greatest a b, h => .greatest (absScalarExpr mapIn a h.1) (absScalarExpr mapIn b h.2)
+  | .IfLe a b y n, h =>
+    .ifLe (absScalarExpr mapIn a h.1) (absScalarExpr mapIn b h.2.1)
+      (absScalarExpr mapIn y h.2.2.1) (absScalarExpr mapIn n h.2.2.2)
+  | .Round mode qm a, h =>
+    .round (absRounding mode) (absQuantum qm h.1) (absScalarExpr mapIn a h.2)
 
-/-- **Promotion value preservation:** `Small x` has the exact same natural value as the 1-limb
-little-endian vector `[x]`. -/
-theorem small_eq_wide_promotion_val (x : Std.U64) :
-    absMag (.Small x) = absLimbs [x] := by
-  simp [absMag, absLimbs]
+/-- Well-formedness of every embedded constant, quantum, and leg body inside `amount.Expr I K`. -/
+def ExprWF {I K : Type} : amount.Expr I K → Prop
+  | .Const q => QWF q
+  | .Input _ => True
+  | .Add a b | .Mul a b | .Least a b | .Greatest a b => ExprWF a ∧ ExprWF b
+  | .Neg a => ExprWF a
+  | .DivOr a b o => ExprWF a ∧ ExprWF b ∧ ExprWF o
+  | .IfLe a b y n => ExprWF a ∧ ExprWF b ∧ ExprWF y ∧ ExprWF n
+  | .Round _ qm a => PosQWF qm ∧ ExprWF a
+  | .OverLegs _ empty body => QWF empty ∧ ScalarExprWF body
 
-/-- A non-empty little-endian limb list whose last limb is nonzero represents a strictly positive
-natural number (in fact `≥ 2^(64 * (len - 1))`). -/
-theorem absLimbs_pos_of_last_ne_zero :
-    ∀ (l : List Std.U64) (last : Std.U64),
-      l.getLast? = some last → last.val ≠ 0 → 0 < absLimbs l
-  | [], _, h, _ => by simp at h
-  | [x], last, h, hnz => by
-    simp only [List.getLast?_singleton, Option.some.injEq] at h
-    subst h
-    simp only [absLimbs, mul_zero, add_zero]
-    exact Nat.pos_of_ne_zero hnz
-  | x :: y :: xs, last, h, hnz => by
-    have hlast : (y :: xs).getLast? = some last := by
-      simpa [List.getLast?_cons_cons] using h
-    have hpos : 0 < absLimbs (y :: xs) := absLimbs_pos_of_last_ne_zero (y :: xs) last hlast hnz
-    have hbase : 0 < limbBase := by unfold limbBase; positivity
-    have hmul : 0 < limbBase * absLimbs (y :: xs) := Nat.mul_pos hbase hpos
-    unfold absLimbs
-    omega
+/-- Lift a well-formed `amount.Expr I K` into `SemArb.World.Expr I K`. -/
+def absExpr {I K : Type} : (e : amount.Expr I K) → ExprWF e → SemArb.World.Expr I K
+  | .Const q, _ => .const (absQ q)
+  | .Input i, _ => .input i
+  | .Add a b, h => .add (absExpr a h.1) (absExpr b h.2)
+  | .Mul a b, h => .mul (absExpr a h.1) (absExpr b h.2)
+  | .Neg a, h => .neg (absExpr a h)
+  | .DivOr a b o, h => .divOr (absExpr a h.1) (absExpr b h.2.1) (absExpr o h.2.2)
+  | .Least a b, h => .least (absExpr a h.1) (absExpr b h.2)
+  | .Greatest a b, h => .greatest (absExpr a h.1) (absExpr b h.2)
+  | .IfLe a b y n, h =>
+    .ifLe (absExpr a h.1) (absExpr b h.2.1) (absExpr y h.2.2.1) (absExpr n h.2.2.2)
+  | .Round mode qm a, h => .round (absRounding mode) (absQuantum qm h.1) (absExpr a h.2)
+  | .OverLegs comb empty body, h =>
+    .overLegs (absLegCombine comb) (absQ empty) (absScalarExpr absScoped body h.2)
 
-/-- Any well-formed `Wide` magnitude is strictly greater than `0` (and in fact `≥ 2^64`). -/
-theorem wide_wf_pos (limbs : alloc.vec.Vec Std.U64) (hwf : MagWF (.Wide limbs)) :
-    0 < absMag (.Wide limbs) := by
-  rcases hwf with ⟨_, hlast⟩
-  cases hl : limbs.val.getLast? with
-  | none => rw [hl] at hlast; exact False.elim hlast
-  | some last =>
-    rw [hl] at hlast
-    exact absLimbs_pos_of_last_ne_zero limbs.val last hl hlast
+/-! ## 2. Complete `Rounding.{goes_up, apply}` refinement across ALL four modes -/
 
-/-- Any well-formed `Wide` magnitude is strictly greater than `1`. -/
-theorem wide_wf_gt_one (limbs : alloc.vec.Vec Std.U64) (hwf : MagWF (.Wide limbs)) :
-    1 < absMag (.Wide limbs) := by
-  rcases hwf with ⟨hlen, hlast⟩
-  cases hlist : limbs.val with
-  | nil => rw [hlist] at hlen; simp at hlen
-  | cons x rest =>
-    cases hrest : rest with
-    | nil => rw [hlist, hrest] at hlen; simp at hlen
-    | cons y ys =>
-      have hlast' : (y :: ys).getLast? = limbs.val.getLast? := by
-        rw [hlist, hrest]; rfl
-      cases hl : limbs.val.getLast? with
-      | none => rw [hl] at hlast; exact False.elim hlast
-      | some last =>
-        rw [hl] at hlast
-        have hpos : 0 < absLimbs (y :: ys) :=
-          absLimbs_pos_of_last_ne_zero (y :: ys) last (hlast'.trans hl) hlast
-        have hval : absMag (.Wide limbs) = x.val + limbBase * absLimbs (y :: ys) := by
-          simp [absMag, hlist, hrest, absLimbs]
-        have hbase : 2 ≤ limbBase := by unfold limbBase; norm_num
-        have hmul : 2 ≤ limbBase * absLimbs (y :: ys) := by
-          calc 2 ≤ limbBase := hbase
-            _ = limbBase * 1 := (Nat.mul_one _).symm
-            _ ≤ limbBase * absLimbs (y :: ys) := Nat.mul_le_mul_left _ hpos
+theorem rounding_goes_up_spec (mode : amount.Rounding) (part : num.Part) (floor_is_even : Bool)
+    (x : ℚ) (hpart : PartSpec part (x - ((⌊x⌋ : ℤ) : ℚ)))
+    (heven : floor_is_even = true ↔ ⌊x⌋ % 2 = 0) :
+    amount.Rounding.goes_up mode part floor_is_even ⦃ up =>
+      ⌊x⌋ + (if up then 1 else 0) = (absRounding mode).steps x ⦄ := by
+  have hceil_eq : (x - ((⌊x⌋ : ℤ) : ℚ) = 0) → ⌈x⌉ = ⌊x⌋ := by
+    intro h0; rw [Int.ceil_eq_iff]; constructor <;> linarith
+  have hceil_succ : (0 < x - ((⌊x⌋ : ℤ) : ℚ) ∧ x - ((⌊x⌋ : ℤ) : ℚ) < 1) → ⌈x⌉ = ⌊x⌋ + 1 := by
+    intro ⟨h1, h2⟩; rw [Int.ceil_eq_iff]; push_cast; constructor <;> linarith
+  have hhalf_lo : (0 ≤ x - ((⌊x⌋ : ℤ) : ℚ) ∧ x - ((⌊x⌋ : ℤ) : ℚ) < 1 / 2) → ⌊x + 1 / 2⌋ = ⌊x⌋ := by
+    intro ⟨h1, h2⟩; rw [Int.floor_eq_iff]; constructor <;> linarith
+  have hhalf_hi : (1 / 2 ≤ x - ((⌊x⌋ : ℤ) : ℚ) ∧ x - ((⌊x⌋ : ℤ) : ℚ) < 1) → ⌊x + 1 / 2⌋ = ⌊x⌋ + 1 := by
+    intro ⟨h1, h2⟩; rw [Int.floor_eq_iff]; push_cast; constructor <;> linarith
+  cases mode with
+  | Down =>
+    simp [amount.Rounding.goes_up, absRounding, SemArb.World.Rounding.steps]
+  | Up =>
+    cases part with
+    | Whole =>
+      simp only [PartSpec] at hpart
+      simp [amount.Rounding.goes_up, absRounding, SemArb.World.Rounding.steps, hceil_eq hpart]
+    | UnderHalf =>
+      simp only [PartSpec] at hpart
+      simp [amount.Rounding.goes_up, absRounding, SemArb.World.Rounding.steps,
+        hceil_succ ⟨hpart.1, by linarith⟩]
+    | Half =>
+      simp only [PartSpec] at hpart
+      simp [amount.Rounding.goes_up, absRounding, SemArb.World.Rounding.steps,
+        hceil_succ ⟨by linarith, by linarith⟩]
+    | OverHalf =>
+      simp only [PartSpec] at hpart
+      simp [amount.Rounding.goes_up, absRounding, SemArb.World.Rounding.steps,
+        hceil_succ ⟨by linarith, hpart.2⟩]
+  | HalfUp =>
+    cases part with
+    | Whole =>
+      simp only [PartSpec] at hpart
+      simp only [amount.Rounding.goes_up, absRounding, SemArb.World.Rounding.steps,
+        spec_ok, Bool.false_eq_true, ite_false, add_zero]
+      exact (hhalf_lo ⟨by linarith, by linarith⟩).symm
+    | UnderHalf =>
+      simp only [PartSpec] at hpart
+      simp only [amount.Rounding.goes_up, absRounding, SemArb.World.Rounding.steps,
+        spec_ok, Bool.false_eq_true, ite_false, add_zero]
+      exact (hhalf_lo ⟨by linarith, hpart.2⟩).symm
+    | Half =>
+      simp only [PartSpec] at hpart
+      simp only [amount.Rounding.goes_up, absRounding, SemArb.World.Rounding.steps,
+        spec_ok, ite_true]
+      exact (hhalf_hi ⟨by linarith, by linarith⟩).symm
+    | OverHalf =>
+      simp only [PartSpec] at hpart
+      simp only [amount.Rounding.goes_up, absRounding, SemArb.World.Rounding.steps,
+        spec_ok, ite_true]
+      exact (hhalf_hi ⟨by linarith, hpart.2⟩).symm
+  | HalfEven =>
+    cases part with
+    | Whole =>
+      simp only [PartSpec] at hpart
+      have hlt : x - ((⌊x⌋ : ℤ) : ℚ) < 1 / 2 := by linarith
+      simp only [amount.Rounding.goes_up, absRounding, SemArb.World.Rounding.steps,
+        spec_ok, Bool.false_eq_true, ite_false, add_zero, if_pos hlt]
+    | UnderHalf =>
+      simp only [PartSpec] at hpart
+      simp only [amount.Rounding.goes_up, absRounding, SemArb.World.Rounding.steps,
+        spec_ok, Bool.false_eq_true, ite_false, add_zero, if_pos hpart.2]
+    | OverHalf =>
+      simp only [PartSpec] at hpart
+      have hnotlt : ¬ (x - ((⌊x⌋ : ℤ) : ℚ) < 1 / 2) := by linarith
+      simp only [amount.Rounding.goes_up, absRounding, SemArb.World.Rounding.steps,
+        spec_ok, ite_true, if_neg hnotlt, if_pos hpart.1]
+    | Half =>
+      simp only [PartSpec] at hpart
+      have hnotlt : ¬ (x - ((⌊x⌋ : ℤ) : ℚ) < 1 / 2) := by linarith
+      have hnotgt : ¬ (1 / 2 < x - ((⌊x⌋ : ℤ) : ℚ)) := by linarith
+      cases hfe : floor_is_even with
+      | true =>
+        have hev : ⌊x⌋ % 2 = 0 := heven.mp hfe
+        simp only [amount.Rounding.goes_up, absRounding, SemArb.World.Rounding.steps,
+          spec_ok, if_neg hnotlt, if_neg hnotgt, if_pos hev]
+        simp
+      | false =>
+        have hodd : ¬ (⌊x⌋ % 2 = 0) := fun h => by have := heven.mpr h; rw [hfe] at this; cases this
+        simp only [amount.Rounding.goes_up, absRounding, SemArb.World.Rounding.steps,
+          spec_ok, if_neg hnotlt, if_neg hnotgt, if_neg hodd]
+        simp
+
+theorem rounding_apply_spec (mode : amount.Rounding) (quantum : num.PosQ) (x : num.Q)
+    (hwfqm : PosQWF quantum) (hwfx : QWF x)
+    (hcap : 2 * (qLimbs x + 2 * posQLimbs quantum) + 10 < Usize.max) :
+    amount.Rounding.apply mode quantum x ⦃ r =>
+      absQ r = (absRounding mode).apply (absQuantum quantum hwfqm) (absQ x) ∧
+      QWF r ∧
+      qLimbs r ≤ qLimbs x + 2 * posQLimbs quantum + 2 ⦄ := by
+  have hqm_pos : 1 ≤ posQLimbs quantum := posQLimbs_pos quantum hwfqm
+  unfold amount.Rounding.apply
+  apply WP.spec_bind (q_over_spec x .Pos quantum hwfx hwfqm (by omega))
+  intro scaled ⟨hsc_val, hsc_wf, hsc_lc⟩
+  have hsc_eq : absQ scaled = absQ x / absPosQ quantum := by
+    simpa [absSignQ] using hsc_val
+  apply WP.spec_bind (q_floored_spec scaled hsc_wf (by omega))
+  intro fl ⟨hfl_wf, hfl_eq, hfl_part, hfl_lc⟩
+  apply WP.spec_bind (int_is_even_spec fl.floor hfl_wf)
+  intro be hbe
+  have hbe' : be = true ↔ ⌊absQ scaled⌋ % 2 = 0 := by rw [← hfl_eq]; exact hbe
+  apply WP.spec_bind (rounding_goes_up_spec mode fl.part be (absQ scaled) hfl_part hbe')
+  intro up hup
+  have hsteps_spec :
+      (if up = true then num.Int.plus_one fl.floor else ok fl.floor) ⦃ st =>
+        IntWF st ∧
+        absInt st = (absRounding mode).steps (absQ x / absPosQ quantum) ∧
+        intLimbs st ≤ qLimbs x + posQLimbs quantum + 2 ⦄ := by
+    by_cases hupt : up = true
+    · rw [if_pos hupt]
+      refine spec_mono (int_plus_one_spec fl.floor hfl_wf (by omega)) ?_
+      rintro st ⟨hst_v, hst_wf, hst_lc⟩
+      refine ⟨hst_wf, ?_, by omega⟩
+      rw [hst_v, hfl_eq, ← hsc_eq]
+      simpa [hupt] using hup
+    · rw [if_neg hupt, spec_ok]
+      refine ⟨hfl_wf, ?_, by omega⟩
+      rw [hfl_eq, ← hsc_eq]
+      simpa [hupt] using hup
+  apply WP.spec_bind hsteps_spec
+  intro st ⟨hst_wf, hst_eq, hst_lc⟩
+  apply WP.spec_bind (int_to_q_spec st hst_wf)
+  intro q1 ⟨hq1_v, hq1_wf, hq1_lc⟩
+  refine spec_mono (q_scaled_spec q1 .Pos quantum hq1_wf hwfqm (by omega)) ?_
+  rintro r ⟨hrv, hrwf, hrlc⟩
+  refine ⟨?_, hrwf, by omega⟩
+  rw [hrv, absSignQ, one_mul, hq1_v, hst_eq, mul_comm]
+  rfl
+
+/-! ## 3. `LegCombine.step` and `LegCombine.fold` refinements -/
+
+theorem legCombine_step_spec (comb : amount.LegCombine) (acc x : num.Q)
+    (hwfa : QWF acc) (hwfx : QWF x)
+    (hcap : 2 * (qLimbs acc + qLimbs x) + 4 < Usize.max) :
+    amount.LegCombine.step comb acc x ⦃ r =>
+      absQ r = (absLegCombine comb).step (absQ acc) (absQ x) ∧
+      QWF r ∧
+      qLimbs r ≤ qLimbs acc + qLimbs x + 1 ⦄ := by
+  unfold amount.LegCombine.step
+  cases comb with
+  | Sum =>
+    exact spec_mono (q_add_spec acc x hwfa hwfx hcap)
+      (fun r ⟨hv, hw, hl⟩ => ⟨by simpa [absLegCombine, SemArb.World.LegCombine.step] using hv, hw, hl⟩)
+  | Product =>
+    exact spec_mono (q_mul_spec acc x hwfa hwfx (by omega))
+      (fun r ⟨hv, hw, hl⟩ => ⟨by simpa [absLegCombine, SemArb.World.LegCombine.step] using hv, hw, by omega⟩)
+  | Least =>
+    exact spec_mono (q_min_spec acc x hwfa hwfx (by omega))
+      (fun r ⟨hv, hw, hl⟩ => ⟨by simpa [absLegCombine, SemArb.World.LegCombine.step] using hv, hw, by omega⟩)
+  | Greatest =>
+    exact spec_mono (q_max_spec acc x hwfa hwfx (by omega))
+      (fun r ⟨hv, hw, hl⟩ => ⟨by simpa [absLegCombine, SemArb.World.LegCombine.step] using hv, hw, by omega⟩)
+
+theorem legCombine_fold_spec (comb : amount.LegCombine) (empty_value : num.Q) (items : Slice num.Q)
+    (B : Nat) (hwfe : QWF empty_value) (hle : qLimbs empty_value ≤ B)
+    (hwfitems : ∀ q ∈ items.val, QWF q ∧ qLimbs q ≤ B)
+    (hcap : 2 * (items.val.length + 2) * (B + 2) + 4 < Usize.max) :
+    amount.LegCombine.fold comb empty_value items ⦃ r =>
+      absQ r = (absLegCombine comb).fold (absQ empty_value) (items.val.map absQ) ∧
+      QWF r ∧
+      qLimbs r ≤ (items.val.length + 1) * (B + 1) ⦄ := by
+  unfold amount.LegCombine.fold
+  cases hlist : items.val with
+  | nil =>
+    have hemp : core.slice.Slice.is_empty items = ok true := by
+      simp [core.slice.Slice.is_empty, Slice.length, hlist]
+    rw [hemp]
+    simp only [ok_bind, ↓reduceIte, q_clone_eq, spec_ok]
+    refine ⟨by simp [SemArb.World.LegCombine.fold], hwfe, ?_⟩
+    have : B ≤ B + 1 := by omega
+    simpa using le_trans hle this
+  | cons x0 xs =>
+    have hne : core.slice.Slice.is_empty items = ok false := by
+      simp [core.slice.Slice.is_empty, Slice.length, hlist]
+    have hidx0 : Slice.index_usize items 0#usize = ok x0 := by
+      have h := eq_ok_of_spec_eq (Slice.index_usize_spec items 0#usize (by simp [Slice.length, hlist]))
+      simpa [hlist] using h
+    rw [hne]
+    simp only [ok_bind, Bool.false_eq_true, ↓reduceIte, hidx0, q_clone_eq]
+    have hx0 : QWF x0 ∧ qLimbs x0 ≤ B := hwfitems x0 (by rw [hlist]; exact List.mem_cons_self ..)
+    unfold amount.LegCombine.fold_loop
+    have hlen : items.val.length = xs.length + 1 := by simp [hlist]
+    have hloop :
+        loop (fun (acc1, i1) => amount.LegCombine.fold_loop.body comb items acc1 i1) (x0, 1#usize) ⦃ r =>
+          absQ r = (xs.map absQ).foldl (absLegCombine comb).step (absQ x0) ∧
+          QWF r ∧
+          qLimbs r ≤ (items.val.length + 1) * (B + 1) ⦄ := by
+      apply loop.spec_decr_nat
+        (measure := fun st : num.Q × Std.Usize => items.val.length - st.2.val)
+        (inv := fun st : num.Q × Std.Usize =>
+          1 ≤ st.2.val ∧ st.2.val ≤ items.val.length ∧
+          QWF st.1 ∧
+          qLimbs st.1 ≤ st.2.val * (B + 1) ∧
+          absQ st.1 = ((xs.take (st.2.val - 1)).map absQ).foldl (absLegCombine comb).step (absQ x0))
+      · rintro ⟨acc, i⟩ ⟨hi1, hile, hacc_wf, hacc_lc, hacc_val⟩
+        dsimp only at *
+        unfold amount.LegCombine.fold_loop.body
+        by_cases hlt : i < Slice.len items
+        · rw [if_pos hlt]
+          have hilt : i.val < items.val.length := by simpa [Slice.len] using hlt
+          have hidx : Slice.index_usize items i = ok (items.val[i.val]'hilt) :=
+            eq_ok_of_spec_eq (Slice.index_usize_spec items i (by simpa [Slice.length] using hilt))
+          rw [hidx]
+          simp only [ok_bind]
+          let qi := items.val[i.val]'hilt
+          have hqi : QWF qi ∧ qLimbs qi ≤ B := hwfitems qi (List.getElem_mem hilt)
+          have hstep_cap : 2 * (qLimbs acc + qLimbs qi) + 4 < Usize.max := by
+            have hle1 : i.val ≤ items.val.length := Nat.le_of_lt hilt
+            have h1 : 2 * (qLimbs acc + qLimbs qi) + 4 ≤ 2 * (items.val.length + 2) * (B + 2) + 4 := by
+              nlinarith [hacc_lc, hqi.2]
+            exact lt_of_le_of_lt h1 hcap
+          apply WP.spec_bind (legCombine_step_spec comb acc qi hacc_wf hqi.1 hstep_cap)
+          intro acc1 ⟨hacc1_v, hacc1_wf, hacc1_lc⟩
+          apply WP.spec_bind (Usize.add_spec (x := i) (y := 1#usize) (by
+            have : items.val.length ≤ Usize.max := items.length_ineq
+            simp; omega))
+          intro i2 hi2
+          simp only [spec_ok]
+          have hi2v : i2.val = i.val + 1 := by simpa using hi2
+          have hxs_lt : i.val - 1 < xs.length := by omega
+          have hqi_eq : qi = xs[i.val - 1]'hxs_lt := by
+            have h1 : (items.val[i.val]? : Option num.Q) = some qi := List.getElem?_eq_getElem hilt
+            have h2 : (items.val[i.val]? : Option num.Q) = some (xs[i.val - 1]'hxs_lt) := by
+              calc (items.val[i.val]? : Option num.Q)
+                  = (x0 :: xs)[(i.val - 1) + 1]? := by rw [hlist]; congr 1; omega
+                _ = xs[i.val - 1]? := List.getElem?_cons_succ
+                _ = some (xs[i.val - 1]'hxs_lt) := List.getElem?_eq_getElem hxs_lt
+            exact Option.some.inj (h1.symm.trans h2)
+          refine ⟨⟨by omega, by omega, hacc1_wf, ?_, ?_⟩, by omega⟩
+          · rw [hi2v, Nat.add_mul, one_mul]; omega
+          · have htake : xs.take (i2.val - 1) = xs.take (i.val - 1) ++ [xs[i.val - 1]'hxs_lt] := by
+              have : i2.val - 1 = (i.val - 1) + 1 := by omega
+              rw [this, List.take_succ_eq_append_getElem hxs_lt]
+            rw [htake, List.map_append, List.map_singleton, List.foldl_append, List.foldl_cons,
+                List.foldl_nil, ← hacc_val, ← hqi_eq, hacc1_v]
+        · rw [if_neg hlt]
+          simp only [spec_ok]
+          have hieq : i.val = items.val.length := by
+            have : ¬ (i.val < items.val.length) := by simpa [Slice.len] using hlt
+            omega
+          have htake_all : xs.take (i.val - 1) = xs := by
+            rw [List.take_of_length_le (by omega)]
+          rw [htake_all] at hacc_val
+          refine ⟨hacc_val, hacc_wf, ?_⟩
+          have : i.val * (B + 1) ≤ (items.val.length + 1) * (B + 1) :=
+            Nat.mul_le_mul_right _ (by omega)
+          omega
+      · refine ⟨by simp, by simp [hlen], hx0.1, by simp; omega, by simp⟩
+    exact spec_mono hloop (fun r ⟨hv, hw, hl⟩ =>
+      ⟨by simpa [SemArb.World.LegCombine.fold] using hv, hw, by rw [← hlist]; exact hl⟩)
+
+/-! ## 4. Complete generic `ScalarExpr.eval` and `Expr.eval` refinements -/
+
+/-- Structural limb-capacity upper bound for evaluating `amount.ScalarExpr I` with environment
+inputs bounded by `envB` limbs. Bounds BOTH every intermediate operation AND the output limb count. -/
+def scalarExprLimbCap {I : Type} (envB : Nat) : amount.ScalarExpr I → Nat
+  | .Const q => max (qLimbs q) 1
+  | .Input _ => max envB 1
+  | .Add a b => 2 * (scalarExprLimbCap envB a + scalarExprLimbCap envB b) + 4
+  | .Mul a b => 2 * (scalarExprLimbCap envB a + scalarExprLimbCap envB b) + 2
+  | .Neg a => scalarExprLimbCap envB a + 1
+  | .DivOr a b o =>
+    2 * (scalarExprLimbCap envB a + scalarExprLimbCap envB b) + scalarExprLimbCap envB o + 2
+  | .Least a b => scalarExprLimbCap envB a + scalarExprLimbCap envB b + 1
+  | .Greatest a b => scalarExprLimbCap envB a + scalarExprLimbCap envB b + 1
+  | .IfLe a b y n =>
+    scalarExprLimbCap envB a + scalarExprLimbCap envB b +
+    scalarExprLimbCap envB y + scalarExprLimbCap envB n + 1
+  | .Round _ qm a => 2 * (scalarExprLimbCap envB a + 2 * posQLimbs qm) + 10
+
+/-- **Full generic `ScalarExpr.eval` refinement:** For ANY input type `I` and environment `E`
+implementing `amount.Inputs E I`, `ScalarExpr.eval` evaluates without error to the exact rational
+defined by `SemArb.World.ScalarExpr.eval`. -/
+theorem scalarExpr_eval_spec {I I' E : Type} (mapIn : I → I')
+    (inst : amount.Inputs E I) (e : amount.ScalarExpr I) (env : E)
+    (absEnv : I' → ℚ) (envB : Nat)
+    (he : ScalarExprWF e) (henv : InputsRefines inst env (fun i => absEnv (mapIn i)) envB)
+    (hcap : scalarExprLimbCap envB e < Usize.max) :
+    amount.ScalarExpr.eval inst e env ⦃ r =>
+      absQ r = (absScalarExpr mapIn e he).eval absEnv ∧
+      QWF r ∧
+      qLimbs r ≤ scalarExprLimbCap envB e ⦄ := by
+  induction e with
+  | Const q =>
+    rw [amount.ScalarExpr.eval]
+    rw [q_clone_eq q, spec_ok]
+    exact ⟨rfl, he, by simp [scalarExprLimbCap]⟩
+  | Input i =>
+    rw [amount.ScalarExpr.eval]
+    exact spec_mono (henv i)
+      (fun r ⟨hv, hw, hlc⟩ => ⟨by simpa [absScalarExpr, SemArb.World.ScalarExpr.eval] using hv,
+        hw, by simp [scalarExprLimbCap]; omega⟩)
+  | Add a b iha ihb =>
+    rw [amount.ScalarExpr.eval]
+    simp only [scalarExprLimbCap] at hcap ⊢
+    apply WP.spec_bind (iha he.1 (by omega))
+    intro qa ⟨hqav, hqawf, hqalc⟩
+    apply WP.spec_bind (ihb he.2 (by omega))
+    intro qb ⟨hqbv, hqbwf, hqblc⟩
+    refine spec_mono (q_add_spec qa qb hqawf hqbwf (by omega)) ?_
+    rintro r ⟨hrv, hrwf, hrlc⟩
+    exact ⟨by simp [absScalarExpr, SemArb.World.ScalarExpr.eval, hrv, hqav, hqbv], hrwf, by omega⟩
+  | Mul a b iha ihb =>
+    rw [amount.ScalarExpr.eval]
+    simp only [scalarExprLimbCap] at hcap ⊢
+    apply WP.spec_bind (iha he.1 (by omega))
+    intro qa ⟨hqav, hqawf, hqalc⟩
+    apply WP.spec_bind (ihb he.2 (by omega))
+    intro qb ⟨hqbv, hqbwf, hqblc⟩
+    refine spec_mono (q_mul_spec qa qb hqawf hqbwf (by omega)) ?_
+    rintro r ⟨hrv, hrwf, hrlc⟩
+    exact ⟨by simp [absScalarExpr, SemArb.World.ScalarExpr.eval, hrv, hqav, hqbv], hrwf, by omega⟩
+  | Neg a iha =>
+    rw [amount.ScalarExpr.eval]
+    simp only [scalarExprLimbCap] at hcap ⊢
+    apply WP.spec_bind (iha he (by omega))
+    intro qa ⟨hqav, hqawf, hqalc⟩
+    refine spec_mono (q_neg_spec qa hqawf) ?_
+    rintro r ⟨hrv, hrwf, hrlc⟩
+    exact ⟨by simp [absScalarExpr, SemArb.World.ScalarExpr.eval, hrv, hqav], hrwf, by omega⟩
+  | DivOr a b o iha ihb iho =>
+    rw [amount.ScalarExpr.eval]
+    simp only [scalarExprLimbCap] at hcap ⊢
+    apply WP.spec_bind (ihb he.2.1 (by omega))
+    intro d ⟨hdv, hdwf, hdlc⟩
+    cases d with
+    | Zero =>
+      have hd0 : (absScalarExpr mapIn b he.2.1).eval absEnv = 0 := by simpa [absQ] using hdv.symm
+      refine spec_mono (iho he.2.2 (by omega)) ?_
+      rintro r ⟨hrv, hrwf, hrlc⟩
+      exact ⟨by simp [absScalarExpr, SemArb.World.ScalarExpr.eval, hd0, hrv], hrwf, by omega⟩
+    | Of sign size =>
+      have hdnz : absQ (.Of sign size) ≠ 0 := by
+        have hpos := absPosQ_pos size hdwf
+        cases sign <;> simp [absQ, absSignQ] <;> linarith
+      apply WP.spec_bind (iha he.1 (by omega))
+      intro qa ⟨hqav, hqawf, hqalc⟩
+      refine spec_mono (q_over_spec qa sign size hqawf hdwf (by simp only [qLimbs] at hdlc; omega)) ?_
+      rintro r ⟨hrv, hrwf, hrlc⟩
+      refine ⟨?_, hrwf, by simp only [qLimbs] at hdlc; omega⟩
+      simp only [absScalarExpr, SemArb.World.ScalarExpr.eval]
+      rw [← hdv, if_neg hdnz, hrv, hqav, absQ]
+  | Least a b iha ihb =>
+    rw [amount.ScalarExpr.eval]
+    simp only [scalarExprLimbCap] at hcap ⊢
+    apply WP.spec_bind (iha he.1 (by omega))
+    intro qa ⟨hqav, hqawf, hqalc⟩
+    apply WP.spec_bind (ihb he.2 (by omega))
+    intro qb ⟨hqbv, hqbwf, hqblc⟩
+    refine spec_mono (q_min_spec qa qb hqawf hqbwf (by omega)) ?_
+    rintro r ⟨hrv, hrwf, hrlc⟩
+    exact ⟨by simp [absScalarExpr, SemArb.World.ScalarExpr.eval, hrv, hqav, hqbv], hrwf, by omega⟩
+  | Greatest a b iha ihb =>
+    rw [amount.ScalarExpr.eval]
+    simp only [scalarExprLimbCap] at hcap ⊢
+    apply WP.spec_bind (iha he.1 (by omega))
+    intro qa ⟨hqav, hqawf, hqalc⟩
+    apply WP.spec_bind (ihb he.2 (by omega))
+    intro qb ⟨hqbv, hqbwf, hqblc⟩
+    refine spec_mono (q_max_spec qa qb hqawf hqbwf (by omega)) ?_
+    rintro r ⟨hrv, hrwf, hrlc⟩
+    exact ⟨by simp [absScalarExpr, SemArb.World.ScalarExpr.eval, hrv, hqav, hqbv], hrwf, by omega⟩
+  | IfLe a b y n iha ihb ihy ihn =>
+    rw [amount.ScalarExpr.eval]
+    simp only [scalarExprLimbCap] at hcap ⊢
+    apply WP.spec_bind (iha he.1 (by omega))
+    intro qa ⟨hqav, hqawf, hqalc⟩
+    apply WP.spec_bind (ihb he.2.1 (by omega))
+    intro qb ⟨hqbv, hqbwf, hqblc⟩
+    apply WP.spec_bind (q_compare_spec qa qb hqawf hqbwf (by omega))
+    intro c hc
+    cases c with
+    | Less =>
+      simp only [cmpRel] at hc
+      refine spec_mono (ihy he.2.2.1 (by omega)) ?_
+      rintro r ⟨hrv, hrwf, hrlc⟩
+      refine ⟨?_, hrwf, by omega⟩
+      simp only [absScalarExpr, SemArb.World.ScalarExpr.eval]
+      rw [← hqav, ← hqbv, if_pos (le_of_lt hc), hrv]
+    | Equal =>
+      simp only [cmpRel] at hc
+      refine spec_mono (ihy he.2.2.1 (by omega)) ?_
+      rintro r ⟨hrv, hrwf, hrlc⟩
+      refine ⟨?_, hrwf, by omega⟩
+      simp only [absScalarExpr, SemArb.World.ScalarExpr.eval]
+      rw [← hqav, ← hqbv, if_pos (le_of_eq hc), hrv]
+    | Greater =>
+      simp only [cmpRel] at hc
+      refine spec_mono (ihn he.2.2.2 (by omega)) ?_
+      rintro r ⟨hrv, hrwf, hrlc⟩
+      refine ⟨?_, hrwf, by omega⟩
+      simp only [absScalarExpr, SemArb.World.ScalarExpr.eval]
+      rw [← hqav, ← hqbv, if_neg (not_le_of_gt hc), hrv]
+  | Round mode qm a iha =>
+    rw [amount.ScalarExpr.eval]
+    simp only [scalarExprLimbCap] at hcap ⊢
+    apply WP.spec_bind (iha he.2 (by omega))
+    intro qa ⟨hqav, hqawf, hqalc⟩
+    refine spec_mono (rounding_apply_spec mode qm qa he.1 hqawf (by omega)) ?_
+    rintro r ⟨hrv, hrwf, hrlc⟩
+    exact ⟨by simp [absScalarExpr, SemArb.World.ScalarExpr.eval, hrv, hqav], hrwf, by omega⟩
+
+theorem inLeg_inputsRefines {I K E L : Type}
+    (instE : amount.Inputs E I) (instL : amount.Inputs L K)
+    (outer : E) (leg : L) (absOuter : I → ℚ) (absLeg : K → ℚ) (B : Nat)
+    (hE : InputsRefines instE outer absOuter B)
+    (hL : InputsRefines instL leg absLeg B) :
+    InputsRefines (amount.InLeg.Insts.ExactAmountInputsScoped instE instL)
+      { outer := outer, leg := leg }
+      (fun s => Sum.elim absOuter absLeg (absScoped s)) B := by
+  intro s
+  cases s with
+  | Outer i => exact hE i
+  | Leg k => exact hL k
+
+/-- Structural limb-capacity upper bound for evaluating `amount.Expr I K`. -/
+def exprLimbCap {I K : Type} (envB nLegs : Nat) : amount.Expr I K → Nat
+  | .Const q => max (qLimbs q) 1
+  | .Input _ => max envB 1
+  | .Add a b => 2 * (exprLimbCap envB nLegs a + exprLimbCap envB nLegs b) + 4
+  | .Mul a b => 2 * (exprLimbCap envB nLegs a + exprLimbCap envB nLegs b) + 2
+  | .Neg a => exprLimbCap envB nLegs a + 1
+  | .DivOr a b o =>
+    2 * (exprLimbCap envB nLegs a + exprLimbCap envB nLegs b) + exprLimbCap envB nLegs o + 2
+  | .Least a b => exprLimbCap envB nLegs a + exprLimbCap envB nLegs b + 1
+  | .Greatest a b => exprLimbCap envB nLegs a + exprLimbCap envB nLegs b + 1
+  | .IfLe a b y n =>
+    exprLimbCap envB nLegs a + exprLimbCap envB nLegs b +
+    exprLimbCap envB nLegs y + exprLimbCap envB nLegs n + 1
+  | .Round _ qm a => 2 * (exprLimbCap envB nLegs a + 2 * posQLimbs qm) + 10
+  | .OverLegs _ empty body =>
+    2 * (nLegs + 2) * (max (qLimbs empty) (scalarExprLimbCap envB body) + 2) + 4
+
+private theorem expr_eval_loop_spec {I K E L : Type}
+    (instE : amount.Inputs E I) (instL : amount.Inputs L K)
+    (body : amount.ScalarExpr (amount.Scoped I K)) (env : E) (legs : Slice L)
+    (absOuter : I → ℚ) (absLeg : L → K → ℚ) (envB : Nat)
+    (hbody : ScalarExprWF body)
+    (henv : InputsRefines instE env absOuter envB)
+    (hlegs : ∀ l ∈ legs.val, InputsRefines instL l (absLeg l) envB)
+    (hcap_body : scalarExprLimbCap envB body < Usize.max)
+    (hcap_len : legs.val.length < Usize.max) :
+    amount.Expr.eval_loop instE instL body env legs (alloc.vec.Vec.new num.Q) 0#usize ⦃ vals =>
+      vals.val.length = legs.val.length ∧
+      (∀ q ∈ vals.val, QWF q ∧ qLimbs q ≤ scalarExprLimbCap envB body) ∧
+      vals.val.map absQ =
+        legs.val.map (fun l => (absScalarExpr absScoped body hbody).eval (Sum.elim absOuter (absLeg l))) ⦄ := by
+  unfold amount.Expr.eval_loop
+  apply loop.spec_decr_nat
+    (measure := fun st : alloc.vec.Vec num.Q × Std.Usize => legs.val.length - st.2.val)
+    (inv := fun st : alloc.vec.Vec num.Q × Std.Usize =>
+      st.2.val ≤ legs.val.length ∧
+      st.1.val.length = st.2.val ∧
+      (∀ q ∈ st.1.val, QWF q ∧ qLimbs q ≤ scalarExprLimbCap envB body) ∧
+      st.1.val.map absQ =
+        (legs.val.take st.2.val).map
+          (fun l => (absScalarExpr absScoped body hbody).eval (Sum.elim absOuter (absLeg l))))
+  · rintro ⟨vals, i⟩ ⟨hle, hvlen, hvwf, hvmap⟩
+    dsimp only at *
+    unfold amount.Expr.eval_loop.body
+    by_cases hlt : i < Slice.len legs
+    · rw [if_pos hlt]
+      have hilt : i.val < legs.val.length := by simpa [Slice.len] using hlt
+      have hidx : Slice.index_usize legs i = ok (legs.val[i.val]'hilt) :=
+        eq_ok_of_spec_eq (Slice.index_usize_spec legs i (by simpa [Slice.length] using hilt))
+      rw [hidx]
+      simp only [ok_bind]
+      let le := legs.val[i.val]'hilt
+      have hle_ref := hlegs le (List.getElem_mem hilt)
+      have hscoped := inLeg_inputsRefines instE instL env le absOuter (absLeg le) envB henv hle_ref
+      apply WP.spec_bind (scalarExpr_eval_spec absScoped
+        (amount.InLeg.Insts.ExactAmountInputsScoped instE instL) body { outer := env, leg := le }
+        (Sum.elim absOuter (absLeg le)) envB hbody hscoped hcap_body)
+      intro q ⟨hqv, hqwf, hqlc⟩
+      apply WP.spec_bind (alloc.vec.Vec.push_spec vals q (by omega))
+      intro vals1 hvals1
+      apply WP.spec_bind (Usize.add_spec (x := i) (y := 1#usize) (by simp; omega))
+      intro i2 hi2
+      simp only [spec_ok]
+      have hi2v : i2.val = i.val + 1 := by simpa using hi2
+      refine ⟨⟨by omega, by simp [hvals1, hvlen, hi2v], ?_, ?_⟩, by omega⟩
+      · intro x hx
+        rw [hvals1, List.mem_append, List.mem_singleton] at hx
+        rcases hx with hx | rfl
+        · exact hvwf x hx
+        · exact ⟨hqwf, hqlc⟩
+      · rw [hvals1, List.map_append, List.map_singleton, hvmap, hi2v,
+            List.take_succ_eq_append_getElem hilt, List.map_append, List.map_singleton, hqv]
+    · rw [if_neg hlt]
+      simp only [spec_ok]
+      have hieq : i.val = legs.val.length := by
+        have : ¬ (i.val < legs.val.length) := by simpa [Slice.len] using hlt
         omega
+      rw [hieq, List.take_length] at hvmap
+      exact ⟨by omega, hvwf, hvmap⟩
+  · simp [alloc.vec.Vec.new]
 
-/-! ## 4. Universal refinement theorems on Aeneas-generated `Exact.Funs` -/
+/-- **Full generic `Expr.eval` refinement (including `OverLegs`):** For ANY input types `I, K` and
+environments `E, L`, `Expr.eval` evaluates without error to the exact rational defined by
+`SemArb.World.Expr.eval`. -/
+theorem expr_eval_spec {I K E L : Type}
+    (instE : amount.Inputs E I) (instL : amount.Inputs L K)
+    (e : amount.Expr I K) (env : E) (legs : Slice L)
+    (absOuter : I → ℚ) (absLeg : L → K → ℚ) (envB : Nat)
+    (he : ExprWF e)
+    (henv : InputsRefines instE env absOuter envB)
+    (hlegs : ∀ l ∈ legs.val, InputsRefines instL l (absLeg l) envB)
+    (hcap : exprLimbCap envB legs.val.length e < Usize.max) :
+    amount.Expr.eval instE instL e env legs ⦃ r =>
+      absQ r = (absExpr e he).eval absOuter (legs.val.map absLeg) ∧
+      QWF r ∧
+      qLimbs r ≤ exprLimbCap envB legs.val.length e ⦄ := by
+  induction e with
+  | Const q =>
+    rw [amount.Expr.eval]
+    rw [q_clone_eq q, spec_ok]
+    exact ⟨rfl, he, by simp [exprLimbCap]⟩
+  | Input i =>
+    rw [amount.Expr.eval]
+    exact spec_mono (henv i)
+      (fun r ⟨hv, hw, hlc⟩ => ⟨by simpa [absExpr, SemArb.World.Expr.eval] using hv,
+        hw, by simp [exprLimbCap]; omega⟩)
+  | Add a b iha ihb =>
+    rw [amount.Expr.eval]
+    simp only [exprLimbCap] at hcap ⊢
+    apply WP.spec_bind (iha he.1 (by omega))
+    intro qa ⟨hqav, hqawf, hqalc⟩
+    apply WP.spec_bind (ihb he.2 (by omega))
+    intro qb ⟨hqbv, hqbwf, hqblc⟩
+    refine spec_mono (q_add_spec qa qb hqawf hqbwf (by omega)) ?_
+    rintro r ⟨hrv, hrwf, hrlc⟩
+    exact ⟨by simp [absExpr, SemArb.World.Expr.eval, hrv, hqav, hqbv], hrwf, by omega⟩
+  | Mul a b iha ihb =>
+    rw [amount.Expr.eval]
+    simp only [exprLimbCap] at hcap ⊢
+    apply WP.spec_bind (iha he.1 (by omega))
+    intro qa ⟨hqav, hqawf, hqalc⟩
+    apply WP.spec_bind (ihb he.2 (by omega))
+    intro qb ⟨hqbv, hqbwf, hqblc⟩
+    refine spec_mono (q_mul_spec qa qb hqawf hqbwf (by omega)) ?_
+    rintro r ⟨hrv, hrwf, hrlc⟩
+    exact ⟨by simp [absExpr, SemArb.World.Expr.eval, hrv, hqav, hqbv], hrwf, by omega⟩
+  | Neg a iha =>
+    rw [amount.Expr.eval]
+    simp only [exprLimbCap] at hcap ⊢
+    apply WP.spec_bind (iha he (by omega))
+    intro qa ⟨hqav, hqawf, hqalc⟩
+    refine spec_mono (q_neg_spec qa hqawf) ?_
+    rintro r ⟨hrv, hrwf, hrlc⟩
+    exact ⟨by simp [absExpr, SemArb.World.Expr.eval, hrv, hqav], hrwf, by omega⟩
+  | DivOr a b o iha ihb iho =>
+    rw [amount.Expr.eval]
+    simp only [exprLimbCap] at hcap ⊢
+    apply WP.spec_bind (ihb he.2.1 (by omega))
+    intro d ⟨hdv, hdwf, hdlc⟩
+    cases d with
+    | Zero =>
+      have hd0 : (absExpr b he.2.1).eval absOuter (legs.val.map absLeg) = 0 := by
+        simpa [absQ] using hdv.symm
+      refine spec_mono (iho he.2.2 (by omega)) ?_
+      rintro r ⟨hrv, hrwf, hrlc⟩
+      exact ⟨by simp [absExpr, SemArb.World.Expr.eval, hd0, hrv], hrwf, by omega⟩
+    | Of sign size =>
+      have hdnz : absQ (.Of sign size) ≠ 0 := by
+        have hpos := absPosQ_pos size hdwf
+        cases sign <;> simp [absQ, absSignQ] <;> linarith
+      apply WP.spec_bind (iha he.1 (by omega))
+      intro qa ⟨hqav, hqawf, hqalc⟩
+      refine spec_mono (q_over_spec qa sign size hqawf hdwf (by simp only [qLimbs] at hdlc; omega)) ?_
+      rintro r ⟨hrv, hrwf, hrlc⟩
+      refine ⟨?_, hrwf, by simp only [qLimbs] at hdlc; omega⟩
+      simp only [absExpr, SemArb.World.Expr.eval]
+      rw [← hdv, if_neg hdnz, hrv, hqav, absQ]
+  | Least a b iha ihb =>
+    rw [amount.Expr.eval]
+    simp only [exprLimbCap] at hcap ⊢
+    apply WP.spec_bind (iha he.1 (by omega))
+    intro qa ⟨hqav, hqawf, hqalc⟩
+    apply WP.spec_bind (ihb he.2 (by omega))
+    intro qb ⟨hqbv, hqbwf, hqblc⟩
+    refine spec_mono (q_min_spec qa qb hqawf hqbwf (by omega)) ?_
+    rintro r ⟨hrv, hrwf, hrlc⟩
+    exact ⟨by simp [absExpr, SemArb.World.Expr.eval, hrv, hqav, hqbv], hrwf, by omega⟩
+  | Greatest a b iha ihb =>
+    rw [amount.Expr.eval]
+    simp only [exprLimbCap] at hcap ⊢
+    apply WP.spec_bind (iha he.1 (by omega))
+    intro qa ⟨hqav, hqawf, hqalc⟩
+    apply WP.spec_bind (ihb he.2 (by omega))
+    intro qb ⟨hqbv, hqbwf, hqblc⟩
+    refine spec_mono (q_max_spec qa qb hqawf hqbwf (by omega)) ?_
+    rintro r ⟨hrv, hrwf, hrlc⟩
+    exact ⟨by simp [absExpr, SemArb.World.Expr.eval, hrv, hqav, hqbv], hrwf, by omega⟩
+  | IfLe a b y n iha ihb ihy ihn =>
+    rw [amount.Expr.eval]
+    simp only [exprLimbCap] at hcap ⊢
+    apply WP.spec_bind (iha he.1 (by omega))
+    intro qa ⟨hqav, hqawf, hqalc⟩
+    apply WP.spec_bind (ihb he.2.1 (by omega))
+    intro qb ⟨hqbv, hqbwf, hqblc⟩
+    apply WP.spec_bind (q_compare_spec qa qb hqawf hqbwf (by omega))
+    intro c hc
+    cases c with
+    | Less =>
+      simp only [cmpRel] at hc
+      refine spec_mono (ihy he.2.2.1 (by omega)) ?_
+      rintro r ⟨hrv, hrwf, hrlc⟩
+      refine ⟨?_, hrwf, by omega⟩
+      simp only [absExpr, SemArb.World.Expr.eval]
+      rw [← hqav, ← hqbv, if_pos (le_of_lt hc), hrv]
+    | Equal =>
+      simp only [cmpRel] at hc
+      refine spec_mono (ihy he.2.2.1 (by omega)) ?_
+      rintro r ⟨hrv, hrwf, hrlc⟩
+      refine ⟨?_, hrwf, by omega⟩
+      simp only [absExpr, SemArb.World.Expr.eval]
+      rw [← hqav, ← hqbv, if_pos (le_of_eq hc), hrv]
+    | Greater =>
+      simp only [cmpRel] at hc
+      refine spec_mono (ihn he.2.2.2 (by omega)) ?_
+      rintro r ⟨hrv, hrwf, hrlc⟩
+      refine ⟨?_, hrwf, by omega⟩
+      simp only [absExpr, SemArb.World.Expr.eval]
+      rw [← hqav, ← hqbv, if_neg (not_le_of_gt hc), hrv]
+  | Round mode qm a iha =>
+    rw [amount.Expr.eval]
+    simp only [exprLimbCap] at hcap ⊢
+    apply WP.spec_bind (iha he.2 (by omega))
+    intro qa ⟨hqav, hqawf, hqalc⟩
+    refine spec_mono (rounding_apply_spec mode qm qa he.1 hqawf (by omega)) ?_
+    rintro r ⟨hrv, hrwf, hrlc⟩
+    exact ⟨by simp [absExpr, SemArb.World.Expr.eval, hrv, hqav], hrwf, by omega⟩
+  | OverLegs comb empty body =>
+    rw [amount.Expr.eval]
+    simp only [exprLimbCap] at hcap ⊢
+    let B := max (qLimbs empty) (scalarExprLimbCap envB body)
+    change 2 * (legs.val.length + 2) * (B + 2) + 4 < Usize.max at hcap
+    have hcap_body : scalarExprLimbCap envB body < Usize.max := by
+      have h1 : B + 2 ≤ 2 * (legs.val.length + 2) * (B + 2) := by
+        have hpos : 1 ≤ 2 * (legs.val.length + 2) := by omega
+        exact Nat.le_mul_of_pos_left _ hpos
+      have h2 : scalarExprLimbCap envB body ≤ B := Nat.le_max_right _ _
+      omega
+    have hcap_len : legs.val.length < Usize.max := by
+      have h1 : legs.val.length + 2 ≤ 2 * (legs.val.length + 2) * (B + 2) := by
+        nlinarith
+      omega
+    apply WP.spec_bind (expr_eval_loop_spec instE instL body env legs absOuter absLeg envB
+      he.2 henv hlegs hcap_body hcap_len)
+    intro vals ⟨hvlen, hvwf, hvmap⟩
+    have hslice_val : (alloc.vec.Vec.deref vals).val = vals.val := by
+      simp [alloc.vec.Vec.deref, Slice.from_val]
+    have hfold_cap : 2 * ((alloc.vec.Vec.deref vals).val.length + 2) * (B + 2) + 4 < Usize.max := by
+      rw [hslice_val, hvlen]; exact hcap
+    have hfold_items : ∀ q ∈ (alloc.vec.Vec.deref vals).val, QWF q ∧ qLimbs q ≤ B := by
+      intro q hq
+      rw [hslice_val] at hq
+      have ⟨hw, hl⟩ := hvwf q hq
+      exact ⟨hw, le_trans hl (Nat.le_max_right _ _)⟩
+    refine spec_mono (legCombine_fold_spec comb empty (alloc.vec.Vec.deref vals) B he.1
+      (Nat.le_max_left _ _) hfold_items hfold_cap) ?_
+    rintro r ⟨hrv, hrwf, hrlc⟩
+    refine ⟨?_, hrwf, ?_⟩
+    · simp only [absExpr, SemArb.World.Expr.eval]
+      rw [hrv, hslice_val, hvmap, List.map_map]
+      rfl
+    · rw [hslice_val, hvlen] at hrlc
+      change qLimbs r ≤ 2 * (legs.val.length + 2) * (B + 2) + 4
+      have hle : (legs.val.length + 1) * (B + 1) ≤ 2 * (legs.val.length + 2) * (B + 2) := by
+        nlinarith
+      omega
 
-theorem mag_zero_refines :
-    ∃ m, num.Mag.zero = ok m ∧ absMag m = 0 ∧ MagWF m := by
-  refine ⟨.Small 0#u64, rfl, ?_, trivial⟩
-  simp [absMag]
+/-! ## 5. Direct `∃ r, ... = ok r` refinement corollaries -/
 
-theorem mag_one_refines :
-    ∃ m, num.Mag.one = ok m ∧ absMag m = 1 ∧ MagWF m := by
-  refine ⟨.Small 1#u64, rfl, ?_, trivial⟩
-  simp [absMag]
+theorem mag_zero_refines : ∃ m, num.Mag.zero = ok m ∧ absMag m = 0 ∧ MagWF m := by
+  obtain ⟨m, hok, hv, hwf, _⟩ := exists_ok_of_spec mag_zero_spec
+  exact ⟨m, hok, hv, hwf⟩
 
-theorem mag_is_zero_refines (m : num.Mag) (hwf : MagWF m) :
-    ∃ b, num.Mag.is_zero m = ok b ∧ (b = true ↔ absMag m = 0) := by
-  cases m with
-  | Small v =>
-    refine ⟨decide (v = 0#u64), rfl, ?_⟩
-    simp only [decide_eq_true_eq, absMag]
-    constructor
-    · intro h; subst h; simp
-    · intro h
-      have hv : v.val = (0#u64).val := by simpa using h
-      exact UScalar.eq_of_val_eq hv
-  | Wide limbs =>
-    have hpos : 0 < absMag (.Wide limbs) := wide_wf_pos limbs hwf
-    have hlen : 2 ≤ limbs.val.length := hwf.1
-    refine ⟨decide (limbs.length = 0), rfl, ?_⟩
-    simp only [decide_eq_true_eq, alloc.vec.Vec.length]
-    constructor
-    · intro h; omega
-    · intro h; omega
+theorem mag_one_refines : ∃ m, num.Mag.one = ok m ∧ absMag m = 1 ∧ MagWF m := by
+  obtain ⟨m, hok, hv, hwf, _⟩ := exists_ok_of_spec mag_one_spec
+  exact ⟨m, hok, hv, hwf⟩
 
-theorem mag_is_one_refines (m : num.Mag) (hwf : MagWF m) :
-    ∃ b, num.Mag.is_one m = ok b ∧ (b = true ↔ absMag m = 1) := by
-  cases m with
-  | Small v =>
-    refine ⟨decide (v = 1#u64), rfl, ?_⟩
-    simp only [decide_eq_true_eq, absMag]
-    constructor
-    · intro h; subst h; simp
-    · intro h
-      have hv : v.val = (1#u64).val := by simpa using h
-      exact UScalar.eq_of_val_eq hv
-  | Wide limbs =>
-    have hgt : 1 < absMag (.Wide limbs) := wide_wf_gt_one limbs hwf
-    refine ⟨false, rfl, ?_⟩
-    constructor
-    · intro h; cases h
-    · intro h; omega
+theorem posMag_one_refines : ∃ p, num.PosMag.one = ok p ∧ absPosMag p = 1 ∧ PosMagWF p := by
+  obtain ⟨p, hok, hv, hwf, _⟩ := exists_ok_of_spec posMag_one_spec
+  exact ⟨p, hok, hv, hwf⟩
 
-theorem mag_limb_len_small_refines (v : Std.U64) :
-    ∃ n, num.Mag.limb_len (.Small v) = ok n ∧ n.val = (if v.val = 0 then 0 else 1) := by
-  unfold num.Mag.limb_len
-  by_cases hv : v = 0#u64
-  · subst hv
-    refine ⟨0#usize, by simp, by simp⟩
-  · have hnz : v.val ≠ 0 := by
-      intro h0
-      exact hv (UScalar.eq_of_val_eq (by simpa using h0))
-    refine ⟨1#usize, by simp [hv], by simp [hnz]⟩
+theorem posQ_one_refines : ∃ pq, num.PosQ.one = ok pq ∧ absPosQ pq = 1 ∧ PosQWF pq := by
+  obtain ⟨pq, hok, hwf, hv, _⟩ := exists_ok_of_spec posQ_one_spec
+  exact ⟨pq, hok, hv, hwf⟩
 
-theorem mag_limb_at_small_refines (v : Std.U64) (idx : Std.Usize) :
-    ∃ r, num.Mag.limb_at (.Small v) idx = ok r ∧
-      r.val = (if idx.val = 0 then v.val else 0) := by
-  unfold num.Mag.limb_at
-  by_cases hi : idx = 0#usize
-  · subst hi
-    refine ⟨v, by simp, by simp⟩
-  · have hnz : idx.val ≠ 0 := by
-      intro h0
-      exact hi (UScalar.eq_of_val_eq (by simpa using h0))
-    refine ⟨0#u64, by simp [hi], by simp [hnz]⟩
+theorem q_zero_refines : ∃ q, num.Q.zero = ok q ∧ absQ q = 0 ∧ QWF q := by
+  obtain ⟨q, hok, hv, hwf, _⟩ := exists_ok_of_spec q_zero_spec
+  exact ⟨q, hok, hv, hwf⟩
 
-theorem posMag_one_refines :
-    ∃ p, num.PosMag.one = ok p ∧ absPosMag p = 1 ∧ PosMagWF p := by
-  refine ⟨⟨.Small 1#u64⟩, ?_, by simp [absPosMag, absMag], ⟨trivial, by simp [absMag]⟩⟩
-  simp [num.PosMag.one, num.Mag.one]
-
-theorem posMag_from_mag_refines (m : num.Mag) (hwf : MagWF m) :
-    (absMag m = 0 → num.PosMag.from_mag m = ok none) ∧
-    (0 < absMag m → ∃ p, num.PosMag.from_mag m = ok (some p) ∧ absPosMag p = absMag m ∧ PosMagWF p) := by
-  obtain ⟨b, hiz, hiff⟩ := mag_is_zero_refines m hwf
-  constructor
-  · intro h0
-    have hb : b = true := hiff.mpr h0
-    unfold num.PosMag.from_mag
-    rw [hiz, hb]
-    simp
-  · intro hpos
-    have hb : b = false := by
-      cases hb' : b with
-      | false => rfl
-      | true => exact absurd (hiff.mp hb') (Nat.ne_of_gt hpos)
-    refine ⟨⟨m⟩, ?_, rfl, ⟨hwf, hpos⟩⟩
-    unfold num.PosMag.from_mag
-    rw [hiz, hb]
-    simp
-
-theorem posMag_from_u64_refines (v : Std.U64) :
-    (v.val = 0 → num.PosMag.from_u64 v = ok none) ∧
-    (0 < v.val → ∃ p, num.PosMag.from_u64 v = ok (some p) ∧ absPosMag p = v.val ∧ PosMagWF p) := by
-  unfold num.PosMag.from_u64
-  by_cases hv : v = 0#u64
-  · subst hv
-    constructor
-    · intro _; simp
-    · intro h; simp at h
-  · have hnz : v.val ≠ 0 := fun h0 => hv (UScalar.eq_of_val_eq (by simpa using h0))
-    constructor
-    · intro h0; exact absurd h0 hnz
-    · intro hpos
-      refine ⟨⟨.Small v⟩, ?_, by simp [absPosMag, absMag], ⟨trivial, by simpa [absMag] using hpos⟩⟩
-      simp [hv, num.Mag.from_u64]
-
-theorem q_zero_refines :
-    ∃ q, num.Q.zero = ok q ∧ absQ q = 0 ∧ QWF q := by
-  refine ⟨⟨.NonNeg, .Small 0#u64, ⟨.Small 1#u64⟩⟩, ?_, ?_, ?_⟩
-  · simp [num.Q.zero, num.Mag.zero, num.PosMag.one, num.Mag.one]
-  · simp [absQ, absSignQ, absMag, absPosMag]
-  · exact ⟨trivial, ⟨trivial, by simp [absMag]⟩, fun _ => rfl⟩
-
-theorem q_one_refines :
-    ∃ q, num.Q.one = ok q ∧ absQ q = 1 ∧ QWF q := by
-  refine ⟨⟨.NonNeg, .Small 1#u64, ⟨.Small 1#u64⟩⟩, ?_, ?_, ?_⟩
-  · simp [num.Q.one, num.Mag.one, num.PosMag.one]
-  · simp [absQ, absSignQ, absMag, absPosMag]
-  · exact ⟨trivial, ⟨trivial, by simp [absMag]⟩, fun h => by simp [absMag] at h⟩
+theorem q_one_refines : ∃ q, num.Q.one = ok q ∧ absQ q = 1 ∧ QWF q := by
+  obtain ⟨q, hok, hv, hwf, _⟩ := exists_ok_of_spec q_one_spec
+  exact ⟨q, hok, hv, hwf⟩
 
 theorem q_from_u64_refines (v : Std.U64) :
     ∃ q, num.Q.from_u64 v = ok q ∧ absQ q = (v.val : ℚ) ∧ QWF q := by
-  refine ⟨⟨.NonNeg, .Small v, ⟨.Small 1#u64⟩⟩, ?_, ?_, ?_⟩
-  · simp [num.Q.from_u64, num.Mag.from_u64, num.PosMag.one, num.Mag.one]
-  · simp [absQ, absSignQ, absMag, absPosMag]
-  · exact ⟨trivial, ⟨trivial, by simp [absMag]⟩, fun _ => rfl⟩
+  obtain ⟨q, hok, hv, hwf, _⟩ := exists_ok_of_spec (q_from_u64_spec v)
+  exact ⟨q, hok, hv, hwf⟩
 
-theorem q_is_zero_refines (q : num.Q) (hwf : QWF q) :
-    ∃ b, num.Q.is_zero q = ok b ∧ (b = true ↔ absQ q = 0) := by
-  obtain ⟨b, hiz, hiff⟩ := mag_is_zero_refines q.numer hwf.1
-  have hden_pos : (0 : ℚ) < (absPosMag q.denom : ℚ) := by
-    exact_mod_cast hwf.2.1.2
-  have hden_ne : (absPosMag q.denom : ℚ) ≠ 0 := ne_of_gt hden_pos
-  refine ⟨b, ?_, ?_⟩
-  · unfold num.Q.is_zero; exact hiz
-  · rw [hiff]
-    unfold absQ
-    cases q.sign with
-    | NonNeg =>
-      simp only [absSignQ, one_mul, div_eq_zero_iff, Nat.cast_eq_zero, hden_ne, or_false]
-    | Neg =>
-      simp only [absSignQ, neg_mul, one_mul, neg_eq_zero, div_eq_zero_iff, Nat.cast_eq_zero,
-        hden_ne, or_false]
-
-theorem q_is_positive_refines (q : num.Q) (hwf : QWF q) :
-    ∃ b, num.Q.is_positive q = ok b ∧ (b = true ↔ 0 < absQ q) := by
-  have hden_pos : (0 : ℚ) < (absPosMag q.denom : ℚ) := by
-    exact_mod_cast hwf.2.1.2
-  cases hs : q.sign with
-  | NonNeg =>
-    obtain ⟨b, hiz, hiff⟩ := mag_is_zero_refines q.numer hwf.1
-    refine ⟨!b, ?_, ?_⟩
-    · unfold num.Q.is_positive
-      rw [hs, hiz]
-      cases b <;> simp
-    · simp only [Bool.not_eq_true', absQ, hs, absSignQ, one_mul]
-      constructor
-      · intro hbf
-        have hnz : absMag q.numer ≠ 0 := by
-          intro h0
-          have ht := hiff.mpr h0
-          rw [hbf] at ht
-          cases ht
-        have hnum_pos : (0 : ℚ) < (absMag q.numer : ℚ) := by
-          exact_mod_cast Nat.pos_of_ne_zero hnz
-        exact div_pos hnum_pos hden_pos
-      · intro hpos
-        cases hb : b with
-        | false => rfl
-        | true =>
-          have h0 : absMag q.numer = 0 := hiff.mp hb
-          rw [h0] at hpos
-          simp at hpos
-  | Neg =>
-    refine ⟨false, ?_, ?_⟩
-    · unfold num.Q.is_positive; rw [hs]
-    · constructor
-      · intro h; cases h
-      · intro hpos
-        have hnum_nonneg : (0 : ℚ) ≤ (absMag q.numer : ℚ) := Nat.cast_nonneg _
-        have hdiv_nonneg : (0 : ℚ) ≤ (absMag q.numer : ℚ) / (absPosMag q.denom : ℚ) :=
-          div_nonneg hnum_nonneg (le_of_lt hden_pos)
-        simp only [absQ, hs, absSignQ, neg_mul, one_mul] at hpos
-        linarith
-
-theorem quantum_one_refines :
-    ∃ qm, amount.Quantum.one = ok qm ∧ absQ qm.value = 1 ∧ QWF qm.value := by
-  obtain ⟨q, hq, hval, hwf⟩ := q_one_refines
-  refine ⟨⟨q⟩, ?_, hval, hwf⟩
-  unfold amount.Quantum.one
-  rw [hq]
-  simp
-
-theorem quantum_from_q_refines (q : num.Q) (hwf : QWF q) :
-    (0 < absQ q → ∃ qm, amount.Quantum.from_q q = ok (some qm) ∧ absQ qm.value = absQ q) ∧
-    (absQ q ≤ 0 → amount.Quantum.from_q q = ok none) := by
-  obtain ⟨b, hp, hiff⟩ := q_is_positive_refines q hwf
-  constructor
-  · intro hpos
-    have hb : b = true := hiff.mpr hpos
-    refine ⟨⟨q⟩, ?_, rfl⟩
-    unfold amount.Quantum.from_q
-    rw [hp, hb]
-    simp
-  · intro hle
-    have hb : b = false := by
-      cases hb' : b with
-      | false => rfl
-      | true => exact False.elim ((not_lt_of_ge hle) (hiff.mp hb'))
-    unfold amount.Quantum.from_q
-    rw [hp, hb]
-    simp
-
-private theorem eq_ok_of_spec_eq {α : Type _} {m : Result α} {a : α}
-    (h : spec m (fun x => x = a)) : m = ok a := by
-  refine Result.cases m ?_ ?_ ?_ h
-  · intro r hr; rw [spec_ok] at hr; exact congrArg ok hr
-  · intro e k hk; exact False.elim ((spec_vis e k).mp hk)
-  · intro hd; exact False.elim (spec_div.mp hd)
-
-private theorem slice_clone_u64_eq (s : Slice Std.U64) :
-    Slice.clone core.clone.CloneU64.clone s = ok s := by
-  have hclone : ∀ x ∈ s.val, core.clone.CloneU64.clone x = ok x := by
-    intro x _
-    simp [core.clone.impls.CloneU64.clone, liftFun1]
-  have hspec : spec (Slice.clone core.clone.CloneU64.clone s) (fun s' => s' = s) :=
-    spec_mono (Slice.clone_spec hclone) (fun _ h => h.symm)
-  exact eq_ok_of_spec_eq hspec
-
-private theorem mag_clone_eq (m : num.Mag) :
-    num.Mag.Insts.CoreCloneClone.clone m = ok m := by
-  cases m with
-  | Small x =>
-    simp [num.Mag.Insts.CoreCloneClone.clone, core.clone.impls.CloneU64.clone, lift]
-  | Wide v =>
-    unfold num.Mag.Insts.CoreCloneClone.clone
-    dsimp only
-    unfold alloc.vec.CloneVec.clone
-    rw [slice_clone_u64_eq v.slice]
-    simp
+theorem q_neg_refines (q : num.Q) (hwf : QWF q) :
+    ∃ r, num.Q.neg q = ok r ∧ absQ r = -absQ q ∧ QWF r := by
+  obtain ⟨r, hok, hv, hrwf, _⟩ := exists_ok_of_spec (q_neg_spec q hwf)
+  exact ⟨r, hok, hv, hrwf⟩
 
 theorem q_abs_refines (q : num.Q) (hwf : QWF q) :
     ∃ r, num.Q.abs q = ok r ∧ absQ r = |absQ q| ∧ QWF r := by
-  have hden_pos : (0 : ℚ) < (absPosMag q.denom : ℚ) := by
-    exact_mod_cast hwf.2.1.2
-  have hdiv_nonneg : (0 : ℚ) ≤ (absMag q.numer : ℚ) / (absPosMag q.denom : ℚ) :=
-    div_nonneg (Nat.cast_nonneg _) (le_of_lt hden_pos)
-  refine ⟨⟨.NonNeg, q.numer, q.denom⟩, ?_, ?_, ?_⟩
-  · unfold num.Q.abs num.PosMag.Insts.CoreCloneClone.clone
-    rw [mag_clone_eq q.numer, mag_clone_eq q.denom.mag]
-    simp
-  · cases hs : q.sign with
-    | NonNeg =>
-      simp only [absQ, hs, absSignQ, one_mul, abs_of_nonneg hdiv_nonneg]
-    | Neg =>
-      simp only [absQ, hs, absSignQ, one_mul, neg_mul, abs_neg, abs_of_nonneg hdiv_nonneg]
-  · exact ⟨hwf.1, hwf.2.1, fun _ => rfl⟩
+  obtain ⟨r, hok, hv, hrwf, _⟩ := exists_ok_of_spec (q_abs_spec q hwf)
+  exact ⟨r, hok, hv, hrwf⟩
 
 end Numbers
 end Realization

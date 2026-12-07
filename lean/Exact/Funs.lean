@@ -21,209 +21,99 @@ set_option maxRecDepth 2048
 
 namespace exact
 
-/-- [exact::num::{impl core::clone::Clone for exact::num::Mag}::clone]:
-    Source: 'exact/src/num.rs', lines 77:9-77:14
+/-- [exact::amount::{impl core::clone::Clone for exact::amount::Rounding}::clone]:
+    Source: 'exact/src/amount.rs', lines 38:9-38:14
     Visibility: public -/
-def num.Mag.Insts.CoreCloneClone.clone (self : num.Mag) : Result num.Mag := do
-  match self with
-  | num.Mag.Small __self_0 =>
-    let i ← lift (core.clone.impls.CloneU64.clone __self_0)
-    ok (num.Mag.Small i)
-  | num.Mag.Wide __self_0 =>
-    let v ← alloc.vec.CloneVec.clone core.clone.CloneU64 __self_0
-    ok (num.Mag.Wide v)
-
-/-- [exact::num::{impl core::clone::Clone for exact::num::PosMag}::clone]:
-    Source: 'exact/src/num.rs', lines 527:9-527:14
-    Visibility: public -/
-def num.PosMag.Insts.CoreCloneClone.clone
-  (self : num.PosMag) : Result num.PosMag := do
-  let m ← num.Mag.Insts.CoreCloneClone.clone self.mag
-  ok { mag := m }
-
-/-- [exact::num::{impl core::clone::Clone for exact::num::Sign}::clone]:
-    Source: 'exact/src/num.rs', lines 26:9-26:14
-    Visibility: public -/
-def num.Sign.Insts.CoreCloneClone.clone
-  (self : num.Sign) : Result num.Sign := do
+def amount.Rounding.Insts.CoreCloneClone.clone
+  (self : amount.Rounding) : Result amount.Rounding := do
   ok self
 
-/-- [exact::num::{impl core::clone::Clone for exact::num::Q}::clone]:
-    Source: 'exact/src/num.rs', lines 570:9-570:14
-    Visibility: public -/
-def num.Q.Insts.CoreCloneClone.clone (self : num.Q) : Result num.Q := do
-  let s ← num.Sign.Insts.CoreCloneClone.clone self.sign
-  let m ← num.Mag.Insts.CoreCloneClone.clone self.numer
-  let pm ← num.PosMag.Insts.CoreCloneClone.clone self.denom
-  ok { sign := s, numer := m, denom := pm }
-
-/-- [exact::amount::{impl core::clone::Clone for exact::amount::Quantum}::clone]:
-    Source: 'exact/src/amount.rs', lines 19:9-19:14
-    Visibility: public -/
-def amount.Quantum.Insts.CoreCloneClone.clone
-  (self : amount.Quantum) : Result amount.Quantum := do
-  let q ← num.Q.Insts.CoreCloneClone.clone self.value
-  ok { value := q }
-
-/-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::Quantum}]
-    Source: 'exact/src/amount.rs', lines 19:9-19:14 -/
+/-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::Rounding}]
+    Source: 'exact/src/amount.rs', lines 38:9-38:14 -/
 @[reducible]
-def amount.Quantum.Insts.CoreCloneClone : core.clone.Clone amount.Quantum := {
-  clone := amount.Quantum.Insts.CoreCloneClone.clone
+def amount.Rounding.Insts.CoreCloneClone : core.clone.Clone amount.Rounding
+  := {
+  clone := amount.Rounding.Insts.CoreCloneClone.clone
 }
 
-/-- [exact::num::{impl core::cmp::PartialEq<exact::num::Mag> for exact::num::Mag}::eq]:
-    Source: 'exact/src/num.rs', lines 77:16-77:25
-    Visibility: public -/
-def num.Mag.Insts.CoreCmpPartialEqMag.eq
-  (self : num.Mag) (other : num.Mag) : Result Bool := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  if self1 = other1
-  then
-    match self with
-    | num.Mag.Small __self_0 =>
-      match other with
-      | num.Mag.Small __arg1_0 =>
-        lift (core.cmp.impls.PartialEqU64.eq __self_0 __arg1_0)
-      | num.Mag.Wide _ => fail panic
-    | num.Mag.Wide __self_0 =>
-      match other with
-      | num.Mag.Small _ => fail panic
-      | num.Mag.Wide __arg1_0 =>
-        alloc.vec.partial_eq.PartialEqVec.eq core.cmp.PartialEqU64 __self_0
-          __arg1_0
-  else ok false
+/-- Trait implementation: [exact::amount::{impl core::marker::Copy for exact::amount::Rounding}]
+    Source: 'exact/src/amount.rs', lines 38:16-38:20 -/
+@[reducible]
+def amount.Rounding.Insts.CoreMarkerCopy : core.marker.Copy amount.Rounding
+  := {
+  cloneInst := amount.Rounding.Insts.CoreCloneClone
+}
 
-/-- [exact::num::{impl core::cmp::PartialEq<exact::num::PosMag> for exact::num::PosMag}::eq]:
-    Source: 'exact/src/num.rs', lines 527:16-527:25
+/-- [exact::amount::{impl core::cmp::PartialEq<exact::amount::Rounding> for exact::amount::Rounding}::eq]:
+    Source: 'exact/src/amount.rs', lines 38:22-38:31
     Visibility: public -/
-def num.PosMag.Insts.CoreCmpPartialEqPosMag.eq
-  (self : num.PosMag) (other : num.PosMag) : Result Bool := do
-  num.Mag.Insts.CoreCmpPartialEqMag.eq self.mag other.mag
-
-/-- [exact::num::{impl core::cmp::PartialEq<exact::num::Sign> for exact::num::Sign}::eq]:
-    Source: 'exact/src/num.rs', lines 26:22-26:31
-    Visibility: public -/
-def num.Sign.Insts.CoreCmpPartialEqSign.eq
-  (self : num.Sign) (other : num.Sign) : Result Bool := do
+def amount.Rounding.Insts.CoreCmpPartialEqRounding.eq
+  (self : amount.Rounding) (other : amount.Rounding) : Result Bool := do
   let self1 := read_discriminant self
   let other1 := read_discriminant other
   ok (self1 = other1)
 
-/-- [exact::num::{impl core::cmp::PartialEq<exact::num::Q> for exact::num::Q}::eq]:
-    Source: 'exact/src/num.rs', lines 570:16-570:25
-    Visibility: public -/
-def num.Q.Insts.CoreCmpPartialEqQ.eq
-  (self : num.Q) (other : num.Q) : Result Bool := do
-  let b ← num.Sign.Insts.CoreCmpPartialEqSign.eq self.sign other.sign
-  if b
-  then
-    let b1 ← num.Mag.Insts.CoreCmpPartialEqMag.eq self.numer other.numer
-    if b1
-    then num.PosMag.Insts.CoreCmpPartialEqPosMag.eq self.denom other.denom
-    else ok false
-  else ok false
-
-/-- [exact::amount::{impl core::cmp::PartialEq<exact::amount::Quantum> for exact::amount::Quantum}::eq]:
-    Source: 'exact/src/amount.rs', lines 19:16-19:25
-    Visibility: public -/
-def amount.Quantum.Insts.CoreCmpPartialEqQuantum.eq
-  (self : amount.Quantum) (other : amount.Quantum) : Result Bool := do
-  num.Q.Insts.CoreCmpPartialEqQ.eq self.value other.value
-
-/-- Trait implementation: [exact::amount::{impl core::cmp::PartialEq<exact::amount::Quantum> for exact::amount::Quantum}]
-    Source: 'exact/src/amount.rs', lines 19:16-19:25 -/
+/-- Trait implementation: [exact::amount::{impl core::cmp::PartialEq<exact::amount::Rounding> for exact::amount::Rounding}]
+    Source: 'exact/src/amount.rs', lines 38:22-38:31 -/
 @[reducible]
-def amount.Quantum.Insts.CoreCmpPartialEqQuantum : core.cmp.PartialEq
-  amount.Quantum amount.Quantum := {
-  eq := amount.Quantum.Insts.CoreCmpPartialEqQuantum.eq
+def amount.Rounding.Insts.CoreCmpPartialEqRounding : core.cmp.PartialEq
+  amount.Rounding amount.Rounding := {
+  eq := amount.Rounding.Insts.CoreCmpPartialEqRounding.eq
 }
 
-/-- Trait implementation: [exact::amount::{impl core::marker::StructuralPartialEq for exact::amount::Quantum}]
-    Source: 'exact/src/amount.rs', lines 19:16-19:25 -/
+/-- Trait implementation: [exact::amount::{impl core::marker::StructuralPartialEq for exact::amount::Rounding}]
+    Source: 'exact/src/amount.rs', lines 38:22-38:31 -/
 @[reducible]
-def amount.Quantum.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq amount.Quantum := {
+def amount.Rounding.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq amount.Rounding := {
 }
 
-/-- [exact::amount::{impl core::cmp::Eq for exact::amount::Quantum}::assert_fields_are_eq]:
-    Source: 'exact/src/amount.rs', lines 19:27-19:29
-    Visibility: public -/
-def amount.Quantum.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : amount.Quantum) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::amount::{impl core::cmp::Eq for exact::amount::Quantum}]
-    Source: 'exact/src/amount.rs', lines 19:27-19:29 -/
+/-- Trait implementation: [exact::amount::{impl core::cmp::Eq for exact::amount::Rounding}]
+    Source: 'exact/src/amount.rs', lines 38:33-38:35 -/
 @[reducible]
-def amount.Quantum.Insts.CoreCmpEq : core.cmp.Eq amount.Quantum := {
-  partialEqInst := amount.Quantum.Insts.CoreCmpPartialEqQuantum
-  assert_fields_are_eq := amount.Quantum.Insts.CoreCmpEq.assert_fields_are_eq
+impl_def amount.Rounding.Insts.CoreCmpEq : core.cmp.Eq amount.Rounding := {
+  partialEqInst := amount.Rounding.Insts.CoreCmpPartialEqRounding
+  assert_fields_are_eq := core.cmp.Eq.assert_fields_are_eq.default
+    amount.Rounding.Insts.CoreCmpEq
 }
+
+/-- [exact::amount::{exact::amount::Rounding}::goes_up]:
+    Source: 'exact/src/amount.rs', lines 53:4-70:5 -/
+def amount.Rounding.goes_up
+  (self : amount.Rounding) (part : num.Part) (floor_is_even : Bool) :
+  Result Bool
+  := do
+  match self with
+  | amount.Rounding.Down => ok false
+  | amount.Rounding.Up =>
+    match part with
+    | num.Part.Whole => ok false
+    | num.Part.UnderHalf => ok true
+    | num.Part.Half => ok true
+    | num.Part.OverHalf => ok true
+  | amount.Rounding.HalfUp =>
+    match part with
+    | num.Part.Whole => ok false
+    | num.Part.UnderHalf => ok false
+    | num.Part.Half => ok true
+    | num.Part.OverHalf => ok true
+  | amount.Rounding.HalfEven =>
+    match part with
+    | num.Part.Whole => ok false
+    | num.Part.UnderHalf => ok false
+    | num.Part.Half => ok (¬ floor_is_even)
+    | num.Part.OverHalf => ok true
 
 /-- [exact::num::{exact::num::Mag}::is_zero]:
-    Source: 'exact/src/num.rs', lines 153:4-158:5
+    Source: 'exact/src/num.rs', lines 209:4-214:5
     Visibility: public -/
 def num.Mag.is_zero (self : num.Mag) : Result Bool := do
   match self with
   | num.Mag.Small value => ok (value = 0#u64)
-  | num.Mag.Wide limbs => alloc.vec.Vec.is_empty limbs
-
-/-- [exact::num::{exact::num::Q}::is_positive]:
-    Source: 'exact/src/num.rs', lines 705:4-710:5
-    Visibility: public -/
-def num.Q.is_positive (self : num.Q) : Result Bool := do
-  match self.sign with
-  | num.Sign.NonNeg => let b ← num.Mag.is_zero self.numer
-                       ok (¬ b)
-  | num.Sign.Neg => ok false
-
-/-- [exact::amount::{exact::amount::Quantum}::from_q]:
-    Source: 'exact/src/amount.rs', lines 26:4-32:5
-    Visibility: public -/
-def amount.Quantum.from_q
-  (value : num.Q) : Result (Option amount.Quantum) := do
-  let b ← num.Q.is_positive value
-  if b
-  then ok (some { value })
-  else ok none
-
-/-- [exact::num::{exact::num::Mag}::one]:
-    Source: 'exact/src/num.rs', lines 102:4-104:5
-    Visibility: public -/
-def num.Mag.one : Result num.Mag := do
-  ok (num.Mag.Small 1#u64)
-
-/-- [exact::num::{exact::num::PosMag}::one]:
-    Source: 'exact/src/num.rs', lines 533:4-535:5
-    Visibility: public -/
-def num.PosMag.one : Result num.PosMag := do
-  let m ← num.Mag.one
-  ok { mag := m }
-
-/-- [exact::num::{exact::num::Mag}::zero]:
-    Source: 'exact/src/num.rs', lines 98:4-100:5
-    Visibility: public -/
-def num.Mag.zero : Result num.Mag := do
-  ok (num.Mag.Small 0#u64)
-
-/-- [exact::num::{exact::num::Q}::zero]:
-    Source: 'exact/src/num.rs', lines 637:4-643:5
-    Visibility: public -/
-def num.Q.zero : Result num.Q := do
-  let m ← num.Mag.zero
-  let pm ← num.PosMag.one
-  ok { sign := num.Sign.NonNeg, numer := m, denom := pm }
-
-/-- [exact::num::{exact::num::PosMag}::as_mag]:
-    Source: 'exact/src/num.rs', lines 557:4-559:5
-    Visibility: public -/
-def num.PosMag.as_mag (self : num.PosMag) : Result num.Mag := do
-  ok self.mag
+  | num.Mag.Wide _ => ok false
 
 /-- [exact::num::{exact::num::PosMag}::from_mag]:
-    Source: 'exact/src/num.rs', lines 549:4-555:5
+    Source: 'exact/src/num.rs', lines 535:4-541:5
     Visibility: public -/
 def num.PosMag.from_mag (mag : num.Mag) : Result (Option num.PosMag) := do
   let b ← num.Mag.is_zero mag
@@ -231,8 +121,17 @@ def num.PosMag.from_mag (mag : num.Mag) : Result (Option num.PosMag) := do
   then ok none
   else ok (some { mag })
 
+/-- [exact::num::{exact::num::Int}::of]:
+    Source: 'exact/src/num.rs', lines 583:4-588:5
+    Visibility: public -/
+def num.Int.of (sign : num.Sign) (mag : num.Mag) : Result num.Int := do
+  let o ← num.PosMag.from_mag mag
+  match o with
+  | none => ok num.Int.Zero
+  | some mag1 => ok (num.Int.Of sign mag1)
+
 /-- [exact::num::{exact::num::Mag}::limb_at]:
-    Source: 'exact/src/num.rs', lines 193:4-210:5
+    Source: 'exact/src/num.rs', lines 245:4-262:5
     Visibility: public -/
 def num.Mag.limb_at (self : num.Mag) (index : Std.Usize) : Result Std.U64 := do
   match self with
@@ -240,68 +139,66 @@ def num.Mag.limb_at (self : num.Mag) (index : Std.Usize) : Result Std.U64 := do
                            then ok value
                            else ok 0#u64
   | num.Mag.Wide limbs =>
-    let i := alloc.vec.Vec.len limbs
+    let i := alloc.vec.Vec.len limbs.words
     if index < i
     then
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64) limbs
-        index
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64)
+        limbs.words index
     else ok 0#u64
 
 /-- [exact::num::{exact::num::Mag}::limb_len]:
-    Source: 'exact/src/num.rs', lines 180:4-191:5
+    Source: 'exact/src/num.rs', lines 231:4-242:5
     Visibility: public -/
 def num.Mag.limb_len (self : num.Mag) : Result Std.Usize := do
   match self with
   | num.Mag.Small value => if value = 0#u64
                            then ok 0#usize
                            else ok 1#usize
-  | num.Mag.Wide limbs => ok (alloc.vec.Vec.len limbs)
+  | num.Mag.Wide limbs => ok (alloc.vec.Vec.len limbs.words)
 
 /-- [exact::num::{exact::num::Mag}::from_limbs]: loop body 0:
-    Source: 'exact/src/num.rs', lines 129:8-135:9
+    Source: 'exact/src/num.rs', lines 181:8-187:9
     Visibility: public -/
 @[rust_loop_body]
 def num.Mag.from_limbs_loop0.body
-  (limbs : alloc.vec.Vec Std.U64) (trimmed_len : Std.Usize) :
+  (words : alloc.vec.Vec Std.U64) (kept : Std.Usize) :
   Result (ControlFlow Std.Usize Std.Usize)
   := do
-  if trimmed_len > 0#usize
+  if kept > 0#usize
   then
-    let i ← trimmed_len - 1#usize
+    let i ← kept - 1#usize
     let i1 ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64) limbs
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64) words
         i
     if i1 = 0#u64
     then ok (cont i)
-    else ok (done trimmed_len)
-  else ok (done trimmed_len)
+    else ok (done kept)
+  else ok (done kept)
 
 /-- [exact::num::{exact::num::Mag}::from_limbs]: loop 0:
-    Source: 'exact/src/num.rs', lines 129:8-135:9
+    Source: 'exact/src/num.rs', lines 181:8-187:9
     Visibility: public -/
 @[rust_loop]
 def num.Mag.from_limbs_loop0
-  (limbs : alloc.vec.Vec Std.U64) (trimmed_len : Std.Usize) :
-  Result Std.Usize
-  := do
+  (words : alloc.vec.Vec Std.U64) (kept : Std.Usize) : Result Std.Usize := do
   loop
-    (fun trimmed_len1 => num.Mag.from_limbs_loop0.body limbs trimmed_len1)
-    trimmed_len
+    (fun kept1 => num.Mag.from_limbs_loop0.body words kept1)
+    kept
 
 /-- [exact::num::{exact::num::Mag}::from_limbs]: loop body 1:
-    Source: 'exact/src/num.rs', lines 145:12-148:13
+    Source: 'exact/src/num.rs', lines 199:12-202:13
     Visibility: public -/
 @[rust_loop_body]
 def num.Mag.from_limbs_loop1.body
-  (limbs : alloc.vec.Vec Std.U64) (trimmed_len : Std.Usize)
+  (words : alloc.vec.Vec Std.U64) (kept : Std.Usize)
   (out : alloc.vec.Vec Std.U64) (i : Std.Usize) :
   Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.Usize) (alloc.vec.Vec
     Std.U64))
   := do
-  if i < trimmed_len
+  if i < kept
   then
     let i1 ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64) limbs
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64) words
         i
     let out1 ← alloc.vec.Vec.push out i1
     let i2 ← i + 1#usize
@@ -309,45 +206,53 @@ def num.Mag.from_limbs_loop1.body
   else ok (done out)
 
 /-- [exact::num::{exact::num::Mag}::from_limbs]: loop 1:
-    Source: 'exact/src/num.rs', lines 145:12-148:13
+    Source: 'exact/src/num.rs', lines 199:12-202:13
     Visibility: public -/
 @[rust_loop]
 def num.Mag.from_limbs_loop1
-  (limbs : alloc.vec.Vec Std.U64) (trimmed_len : Std.Usize)
+  (words : alloc.vec.Vec Std.U64) (kept : Std.Usize)
   (out : alloc.vec.Vec Std.U64) (i : Std.Usize) :
   Result (alloc.vec.Vec Std.U64)
   := do
   loop
-    (fun (out1, i1) => num.Mag.from_limbs_loop1.body limbs trimmed_len out1 i1)
+    (fun (out1, i1) => num.Mag.from_limbs_loop1.body words kept out1 i1)
     (out, i)
 
 /-- [exact::num::{exact::num::Mag}::from_limbs]:
-    Source: 'exact/src/num.rs', lines 127:4-151:5
+    Source: 'exact/src/num.rs', lines 179:4-207:5
     Visibility: public -/
-def num.Mag.from_limbs (limbs : alloc.vec.Vec Std.U64) : Result num.Mag := do
-  let trimmed_len := alloc.vec.Vec.len limbs
-  let trimmed_len1 ← num.Mag.from_limbs_loop0 limbs trimmed_len
-  if trimmed_len1 = 0#usize
+def num.Mag.from_limbs (words : alloc.vec.Vec Std.U64) : Result num.Mag := do
+  let kept := alloc.vec.Vec.len words
+  let kept1 ← num.Mag.from_limbs_loop0 words kept
+  if kept1 = 0#usize
   then ok (num.Mag.Small 0#u64)
   else
-    if trimmed_len1 = 1#usize
+    if kept1 = 1#usize
     then
       let i ←
         alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64)
-          limbs 0#usize
+          words 0#usize
       ok (num.Mag.Small i)
     else
-      let i := alloc.vec.Vec.len limbs
-      if trimmed_len1 = i
-      then ok (num.Mag.Wide limbs)
+      let i := alloc.vec.Vec.len words
+      if kept1 = i
+      then ok (num.Mag.Wide { words })
       else
         let out ←
-          num.Mag.from_limbs_loop1 limbs trimmed_len1 (alloc.vec.Vec.new
-            Std.U64) 0#usize
-        ok (num.Mag.Wide out)
+          num.Mag.from_limbs_loop1 words kept1 (alloc.vec.Vec.new Std.U64)
+            0#usize
+        ok (num.Mag.Wide { words := out })
+
+/-- [exact::num::and_then]:
+    Source: 'exact/src/num.rs', lines 96:0-99:1 -/
+def num.and_then
+  (words : alloc.vec.Vec Std.U64) (word : Std.U64) :
+  Result (alloc.vec.Vec Std.U64)
+  := do
+  alloc.vec.Vec.push words word
 
 /-- [exact::num::split_u128]:
-    Source: 'exact/src/num.rs', lines 58:0-63:1
+    Source: 'exact/src/num.rs', lines 78:0-83:1
     Visibility: public -/
 def num.split_u128 (x : Std.U128) : Result num.U128Parts := do
   let b ← lift (core.num.U128.to_le_bytes x)
@@ -375,10 +280,176 @@ def num.split_u128 (x : Std.U128) : Result num.U128Parts := do
       (Array.make 8#usize [ i8, i9, i10, i11, i12, i13, i14, i15 ]))
   ok { lo, hi }
 
-/-- [exact::num::{exact::num::Mag}::shl1_add_bit]: loop body 0:
-    Source: 'exact/src/num.rs', lines 391:8-398:9 -/
+/-- [exact::num::{exact::num::Mag}::from_u128]:
+    Source: 'exact/src/num.rs', lines 165:4-176:5
+    Visibility: public -/
+def num.Mag.from_u128 (value : Std.U128) : Result num.Mag := do
+  let parts ← num.split_u128 value
+  if parts.hi = 0#u64
+  then ok (num.Mag.Small parts.lo)
+  else
+    let v ← num.and_then (alloc.vec.Vec.new Std.U64) parts.lo
+    let v1 ← num.and_then v parts.hi
+    ok (num.Mag.Wide { words := v1 })
+
+/-- [exact::num::{exact::num::Mag}::add]: loop body 0:
+    Source: 'exact/src/num.rs', lines 314:16-320:17
+    Visibility: public -/
 @[rust_loop_body]
-def num.Mag.shl1_add_bit_loop.body
+def num.Mag.add_loop0.body
+  (self : num.Mag) (other : num.Mag) (max_len : Std.Usize)
+  (out : alloc.vec.Vec Std.U64) (carry : Std.U128) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.U128 × Std.Usize)
+    ((alloc.vec.Vec Std.U64) × Std.U128))
+  := do
+  if i < max_len
+  then
+    let i1 ← num.Mag.limb_at self i
+    let i2 ← lift (core.convert.num.FromU128U64.from i1)
+    let i3 ← num.Mag.limb_at other i
+    let i4 ← lift (core.convert.num.FromU128U64.from i3)
+    let i5 ← i2 + i4
+    let sum ← i5 + carry
+    let parts ← num.split_u128 sum
+    let out1 ← alloc.vec.Vec.push out parts.lo
+    let carry1 ← lift (core.convert.num.FromU128U64.from parts.hi)
+    let i6 ← i + 1#usize
+    ok (cont (out1, carry1, i6))
+  else ok (done (out, carry))
+
+/-- [exact::num::{exact::num::Mag}::add]: loop 0:
+    Source: 'exact/src/num.rs', lines 314:16-320:17
+    Visibility: public -/
+@[rust_loop]
+def num.Mag.add_loop0
+  (self : num.Mag) (other : num.Mag) (max_len : Std.Usize)
+  (out : alloc.vec.Vec Std.U64) (carry : Std.U128) (i : Std.Usize) :
+  Result ((alloc.vec.Vec Std.U64) × Std.U128)
+  := do
+  loop
+    (fun (out1, carry1, i1) => num.Mag.add_loop0.body self other max_len out1
+      carry1 i1)
+    (out, carry, i)
+
+/-- [exact::num::{exact::num::Mag}::add]: loop body 1:
+    Source: 'exact/src/num.rs', lines 314:16-320:17
+    Visibility: public -/
+@[rust_loop_body]
+def num.Mag.add_loop1.body
+  (self : num.Mag) (other : num.Mag) (max_len : Std.Usize)
+  (out : alloc.vec.Vec Std.U64) (carry : Std.U128) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.U128 × Std.Usize)
+    ((alloc.vec.Vec Std.U64) × Std.U128))
+  := do
+  if i < max_len
+  then
+    let i1 ← num.Mag.limb_at self i
+    let i2 ← lift (core.convert.num.FromU128U64.from i1)
+    let i3 ← num.Mag.limb_at other i
+    let i4 ← lift (core.convert.num.FromU128U64.from i3)
+    let i5 ← i2 + i4
+    let sum ← i5 + carry
+    let parts ← num.split_u128 sum
+    let out1 ← alloc.vec.Vec.push out parts.lo
+    let carry1 ← lift (core.convert.num.FromU128U64.from parts.hi)
+    let i6 ← i + 1#usize
+    ok (cont (out1, carry1, i6))
+  else ok (done (out, carry))
+
+/-- [exact::num::{exact::num::Mag}::add]: loop 1:
+    Source: 'exact/src/num.rs', lines 314:16-320:17
+    Visibility: public -/
+@[rust_loop]
+def num.Mag.add_loop1
+  (self : num.Mag) (other : num.Mag) (max_len : Std.Usize)
+  (out : alloc.vec.Vec Std.U64) (carry : Std.U128) (i : Std.Usize) :
+  Result ((alloc.vec.Vec Std.U64) × Std.U128)
+  := do
+  loop
+    (fun (out1, carry1, i1) => num.Mag.add_loop1.body self other max_len out1
+      carry1 i1)
+    (out, carry, i)
+
+/-- [exact::num::{exact::num::Mag}::add]:
+    Source: 'exact/src/num.rs', lines 299:4-327:5
+    Visibility: public -/
+def num.Mag.add (self : num.Mag) (other : num.Mag) : Result num.Mag := do
+  match self with
+  | num.Mag.Small a =>
+    match other with
+    | num.Mag.Small b =>
+      let o ← lift (U64.checked_add a b)
+      match o with
+      | none =>
+        let i ← lift (core.convert.num.FromU128U64.from a)
+        let i1 ← lift (core.convert.num.FromU128U64.from b)
+        let i2 ← i + i1
+        num.Mag.from_u128 i2
+      | some sum => ok (num.Mag.Small sum)
+    | num.Mag.Wide _ =>
+      let len_a ← num.Mag.limb_len self
+      let len_b ← num.Mag.limb_len other
+      let max_len ← if len_a >= len_b
+                      then ok len_a
+                      else ok len_b
+      let (out, carry) ←
+        num.Mag.add_loop0 self other max_len (alloc.vec.Vec.new Std.U64) 0#u128
+          0#usize
+      let out1 ←
+        if carry > 0#u128
+        then do
+             let up ← num.split_u128 carry
+             alloc.vec.Vec.push out up.lo
+        else ok out
+      num.Mag.from_limbs out1
+  | num.Mag.Wide _ =>
+    let len_a ← num.Mag.limb_len self
+    let len_b ← num.Mag.limb_len other
+    let max_len ← if len_a >= len_b
+                    then ok len_a
+                    else ok len_b
+    let (out, carry) ←
+      num.Mag.add_loop1 self other max_len (alloc.vec.Vec.new Std.U64) 0#u128
+        0#usize
+    let out1 ←
+      if carry > 0#u128
+      then do
+           let up ← num.split_u128 carry
+           alloc.vec.Vec.push out up.lo
+      else ok out
+    num.Mag.from_limbs out1
+
+/-- [exact::num::{exact::num::PosMag}::plus]:
+    Source: 'exact/src/num.rs', lines 567:4-571:5
+    Visibility: public -/
+def num.PosMag.plus
+  (self : num.PosMag) (more : num.Mag) : Result num.PosMag := do
+  let m ← num.Mag.add self.mag more
+  ok { mag := m }
+
+/-- [exact::num::{exact::num::PosMag}::as_mag]:
+    Source: 'exact/src/num.rs', lines 543:4-545:5
+    Visibility: public -/
+def num.PosMag.as_mag (self : num.PosMag) : Result num.Mag := do
+  ok self.mag
+
+/-- [exact::num::{exact::num::Mag}::one]:
+    Source: 'exact/src/num.rs', lines 157:4-159:5
+    Visibility: public -/
+def num.Mag.one : Result num.Mag := do
+  ok (num.Mag.Small 1#u64)
+
+/-- [exact::num::{exact::num::PosMag}::one]:
+    Source: 'exact/src/num.rs', lines 511:4-513:5
+    Visibility: public -/
+def num.PosMag.one : Result num.PosMag := do
+  let m ← num.Mag.one
+  ok { mag := m }
+
+/-- [exact::num::{exact::num::Mag}::twice_plus]: loop body 0:
+    Source: 'exact/src/num.rs', lines 425:8-430:9 -/
+@[rust_loop_body]
+def num.Mag.twice_plus_loop.body
   (self : num.Mag) (len : Std.Usize) (out : alloc.vec.Vec Std.U64)
   (carry : Std.U64) (i : Std.Usize) :
   Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.U64 × Std.Usize)
@@ -386,115 +457,99 @@ def num.Mag.shl1_add_bit_loop.body
   := do
   if i < len
   then
-    let limb ← num.Mag.limb_at self i
-    let i1 ← lift (core.convert.num.FromU128U64.from limb)
-    let i2 ← i1 * 2#u128
-    let i3 ← lift (core.convert.num.FromU128U64.from carry)
-    let shifted ← i2 + i3
-    let parts ← num.split_u128 shifted
+    let i1 ← num.Mag.limb_at self i
+    let i2 ← lift (core.convert.num.FromU128U64.from i1)
+    let i3 ← i2 * 2#u128
+    let i4 ← lift (core.convert.num.FromU128U64.from carry)
+    let i5 ← i3 + i4
+    let parts ← num.split_u128 i5
     let out1 ← alloc.vec.Vec.push out parts.lo
-    let i4 ← i + 1#usize
-    ok (cont (out1, parts.hi, i4))
+    let i6 ← i + 1#usize
+    ok (cont (out1, parts.hi, i6))
   else ok (done (out, carry))
 
-/-- [exact::num::{exact::num::Mag}::shl1_add_bit]: loop 0:
-    Source: 'exact/src/num.rs', lines 391:8-398:9 -/
+/-- [exact::num::{exact::num::Mag}::twice_plus]: loop 0:
+    Source: 'exact/src/num.rs', lines 425:8-430:9 -/
 @[rust_loop]
-def num.Mag.shl1_add_bit_loop
+def num.Mag.twice_plus_loop
   (self : num.Mag) (len : Std.Usize) (out : alloc.vec.Vec Std.U64)
   (carry : Std.U64) (i : Std.Usize) :
   Result ((alloc.vec.Vec Std.U64) × Std.U64)
   := do
   loop
-    (fun (out1, carry1, i1) => num.Mag.shl1_add_bit_loop.body self len out1
+    (fun (out1, carry1, i1) => num.Mag.twice_plus_loop.body self len out1
       carry1 i1)
     (out, carry, i)
 
-/-- [exact::num::{exact::num::Mag}::shl1_add_bit]:
-    Source: 'exact/src/num.rs', lines 383:4-403:5 -/
-def num.Mag.shl1_add_bit
-  (self : num.Mag) (bit : Std.U64) : Result num.Mag := do
-  let b ← num.Mag.is_zero self
-  if b
-  then ok (num.Mag.Small bit)
-  else
-    let len ← num.Mag.limb_len self
-    let (out, carry) ←
-      num.Mag.shl1_add_bit_loop self len (alloc.vec.Vec.new Std.U64) bit
-        0#usize
-    let out1 ← if carry > 0#u64
-                 then alloc.vec.Vec.push out carry
-                 else ok out
-    num.Mag.from_limbs out1
+/-- [exact::num::{exact::num::Mag}::twice_plus]:
+    Source: 'exact/src/num.rs', lines 420:4-435:5 -/
+def num.Mag.twice_plus (self : num.Mag) (and_one : Bool) : Result num.Mag := do
+  let len ← num.Mag.limb_len self
+  let carry ← if and_one
+                then ok 1#u64
+                else ok 0#u64
+  let (out, carry1) ←
+    num.Mag.twice_plus_loop self len (alloc.vec.Vec.new Std.U64) carry 0#usize
+  let out1 ← if carry1 > 0#u64
+               then alloc.vec.Vec.push out carry1
+               else ok out
+  num.Mag.from_limbs out1
 
-/-- [exact::num::{exact::num::Mag}::compare]: loop body 0:
-    Source: 'exact/src/num.rs', lines 234:16-246:5
+/-- [exact::num::{exact::num::PosMag}::into_mag]:
+    Source: 'exact/src/num.rs', lines 547:4-549:5
     Visibility: public -/
+def num.PosMag.into_mag (self : num.PosMag) : Result num.Mag := do
+  ok self.mag
+
+/-- [exact::num::radix_complement]: loop body 0:
+    Source: 'exact/src/num.rs', lines 139:4-145:5 -/
 @[rust_loop_body]
-def num.Mag.compare_loop.body
-  (a : alloc.vec.Vec Std.U64) (b : alloc.vec.Vec Std.U64) (idx : Std.Usize) :
-  Result (ControlFlow Std.Usize num.Cmp)
+def num.radix_complement_loop.body
+  (words : Slice Std.U64) (out : alloc.vec.Vec Std.U64) (carry : Std.U128)
+  (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.U128 × Std.Usize)
+    ((alloc.vec.Vec Std.U64) × Std.U128))
   := do
-  if idx > 0#usize
+  let i1 := Slice.len words
+  if i < i1
   then
-    let idx1 ← idx - 1#usize
-    let i ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64) a
-        idx1
-    let i1 ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64) b
-        idx1
-    if i < i1
-    then ok (done num.Cmp.Less)
-    else if i > i1
-         then ok (done num.Cmp.Greater)
-         else ok (cont idx1)
-  else ok (done num.Cmp.Equal)
+    let i2 ← Slice.index_usize words i
+    let flipped ← core.num.U64.MAX - i2
+    let i3 ← lift (core.convert.num.FromU128U64.from flipped)
+    let i4 ← i3 + carry
+    let parts ← num.split_u128 i4
+    let out1 ← alloc.vec.Vec.push out parts.lo
+    let carry1 ← lift (core.convert.num.FromU128U64.from parts.hi)
+    let i5 ← i + 1#usize
+    ok (cont (out1, carry1, i5))
+  else ok (done (out, carry))
 
-/-- [exact::num::{exact::num::Mag}::compare]: loop 0:
-    Source: 'exact/src/num.rs', lines 234:16-246:5
-    Visibility: public -/
+/-- [exact::num::radix_complement]: loop 0:
+    Source: 'exact/src/num.rs', lines 139:4-145:5 -/
 @[rust_loop]
-def num.Mag.compare_loop
-  (a : alloc.vec.Vec Std.U64) (b : alloc.vec.Vec Std.U64) (idx : Std.Usize) :
-  Result num.Cmp
+def num.radix_complement_loop
+  (words : Slice Std.U64) (out : alloc.vec.Vec Std.U64) (carry : Std.U128)
+  (i : Std.Usize) :
+  Result ((alloc.vec.Vec Std.U64) × Std.U128)
   := do
   loop
-    (fun idx1 => num.Mag.compare_loop.body a b idx1)
-    idx
+    (fun (out1, carry1, i1) => num.radix_complement_loop.body words out1 carry1
+      i1)
+    (out, carry, i)
 
-/-- [exact::num::{exact::num::Mag}::compare]:
-    Source: 'exact/src/num.rs', lines 213:4-246:5
-    Visibility: public -/
-def num.Mag.compare (self : num.Mag) (other : num.Mag) : Result num.Cmp := do
-  match self with
-  | num.Mag.Small a =>
-    match other with
-    | num.Mag.Small b =>
-      if a < b
-      then ok num.Cmp.Less
-      else if a > b
-           then ok num.Cmp.Greater
-           else ok num.Cmp.Equal
-    | num.Mag.Wide _ => ok num.Cmp.Less
-  | num.Mag.Wide a =>
-    match other with
-    | num.Mag.Small _ => ok num.Cmp.Greater
-    | num.Mag.Wide b =>
-      let i := alloc.vec.Vec.len a
-      let i1 := alloc.vec.Vec.len b
-      if i < i1
-      then ok num.Cmp.Less
-      else
-        let i2 := alloc.vec.Vec.len a
-        let i3 := alloc.vec.Vec.len b
-        if i2 > i3
-        then ok num.Cmp.Greater
-        else let idx := alloc.vec.Vec.len a
-             num.Mag.compare_loop a b idx
+/-- [exact::num::radix_complement]:
+    Source: 'exact/src/num.rs', lines 135:0-150:1 -/
+def num.radix_complement
+  (words : Slice Std.U64) : Result (alloc.vec.Vec Std.U64) := do
+  let (out, carry) ←
+    num.radix_complement_loop words (alloc.vec.Vec.new Std.U64) 1#u128 0#usize
+  if carry > 0#u128
+  then let up ← num.split_u128 carry
+       alloc.vec.Vec.push out up.lo
+  else ok out
 
 /-- [exact::num::join_u128]:
-    Source: 'exact/src/num.rs', lines 66:0-73:1
+    Source: 'exact/src/num.rs', lines 86:0-93:1
     Visibility: public -/
 def num.join_u128 (lo : Std.U64) (hi : Std.U64) : Result Std.U128 := do
   let lb ← lift (core.num.U64.to_le_bytes lo)
@@ -520,19 +575,19 @@ def num.join_u128 (lo : Std.U64) (hi : Std.U64) : Result Std.U128 := do
       i, i1, i2, i3, i4, i5, i6, i7, i8, i9, i10, i11, i12, i13, i14, i15
       ]))
 
-/-- [exact::num::{exact::num::Mag}::sub_ge]: loop body 0:
-    Source: 'exact/src/num.rs', lines 298:20-313:21
+/-- [exact::num::{exact::num::Mag}::difference]: loop body 0:
+    Source: 'exact/src/num.rs', lines 352:16-363:17
     Visibility: public -/
 @[rust_loop_body]
-def num.Mag.sub_ge_loop.body
-  (v : alloc.vec.Vec Std.U64) (other : num.Mag) (len : Std.Usize)
+def num.Mag.difference_loop0.body
+  (self : num.Mag) (other : num.Mag) (max_len : Std.Usize) (base : Std.U128)
   (out : alloc.vec.Vec Std.U64) (borrow : Std.U128) (i : Std.Usize) :
   Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.U128 × Std.Usize)
-    (alloc.vec.Vec Std.U64))
+    ((alloc.vec.Vec Std.U64) × Std.U128))
   := do
-  if i < len
+  if i < max_len
   then
-    let i1 ← num.Mag.limb_at (num.Mag.Wide v) i
+    let i1 ← num.Mag.limb_at self i
     let a_i ← lift (core.convert.num.FromU128U64.from i1)
     let i2 ← num.Mag.limb_at other i
     let i3 ← lift (core.convert.num.FromU128U64.from i2)
@@ -542,96 +597,215 @@ def num.Mag.sub_ge_loop.body
       then
         do
         let i4 ← a_i - b_i
-        let parts ← num.split_u128 i4
-        let out2 ← alloc.vec.Vec.push out parts.lo
+        let up ← num.split_u128 i4
+        let out2 ← alloc.vec.Vec.push out up.lo
         ok (out2, 0#u128)
       else
         do
-        let base ← num.join_u128 0#u64 1#u64
         let i4 ← base + a_i
-        let diff ← i4 - b_i
-        let parts ← num.split_u128 diff
-        let out2 ← alloc.vec.Vec.push out parts.lo
+        let i5 ← i4 - b_i
+        let up ← num.split_u128 i5
+        let out2 ← alloc.vec.Vec.push out up.lo
         ok (out2, 1#u128)
     let i4 ← i + 1#usize
     ok (cont (out1, borrow1, i4))
-  else ok (done out)
+  else ok (done (out, borrow))
 
-/-- [exact::num::{exact::num::Mag}::sub_ge]: loop 0:
-    Source: 'exact/src/num.rs', lines 298:20-313:21
+/-- [exact::num::{exact::num::Mag}::difference]: loop 0:
+    Source: 'exact/src/num.rs', lines 352:16-363:17
     Visibility: public -/
 @[rust_loop]
-def num.Mag.sub_ge_loop
-  (v : alloc.vec.Vec Std.U64) (other : num.Mag) (len : Std.Usize)
+def num.Mag.difference_loop0
+  (self : num.Mag) (other : num.Mag) (max_len : Std.Usize) (base : Std.U128)
   (out : alloc.vec.Vec Std.U64) (borrow : Std.U128) (i : Std.Usize) :
-  Result (alloc.vec.Vec Std.U64)
+  Result ((alloc.vec.Vec Std.U64) × Std.U128)
   := do
   loop
-    (fun (out1, borrow1, i1) => num.Mag.sub_ge_loop.body v other len out1
-      borrow1 i1)
+    (fun (out1, borrow1, i1) => num.Mag.difference_loop0.body self other
+      max_len base out1 borrow1 i1)
     (out, borrow, i)
 
-/-- [exact::num::{exact::num::Mag}::sub_ge]:
-    Source: 'exact/src/num.rs', lines 286:4-318:5
-    Visibility: public -/
-def num.Mag.sub_ge (self : num.Mag) (other : num.Mag) : Result num.Mag := do
-  let c ← num.Mag.compare self other
-  match c with
-  | num.Cmp.Less => num.Mag.zero
-  | num.Cmp.Equal => num.Mag.zero
-  | num.Cmp.Greater =>
-    match self with
-    | num.Mag.Small a =>
-      match other with
-      | num.Mag.Small b => let i ← a - b
-                           ok (num.Mag.Small i)
-      | num.Mag.Wide _ => num.Mag.zero
-    | num.Mag.Wide v =>
-      let other1 ←
-        match other with
-        | num.Mag.Small _ => ok other
-        | num.Mag.Wide _ => ok other
-      let len ← num.Mag.limb_len self
-      let out ←
-        num.Mag.sub_ge_loop v other1 len (alloc.vec.Vec.new Std.U64) 0#u128
-          0#usize
-      num.Mag.from_limbs out
-
-/-- [exact::num::{exact::num::Mag}::div_rem]: loop body 0:
-    Source: 'exact/src/num.rs', lines 439:16-442:17
+/-- [exact::num::{exact::num::Mag}::difference]: loop body 1:
+    Source: 'exact/src/num.rs', lines 352:16-363:17
     Visibility: public -/
 @[rust_loop_body]
-def num.Mag.div_rem_loop0.body
-  (len : Std.Usize) (q_limbs : alloc.vec.Vec Std.U64) (z : Std.Usize) :
+def num.Mag.difference_loop1.body
+  (self : num.Mag) (other : num.Mag) (max_len : Std.Usize) (base : Std.U128)
+  (out : alloc.vec.Vec Std.U64) (borrow : Std.U128) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.U128 × Std.Usize)
+    ((alloc.vec.Vec Std.U64) × Std.U128))
+  := do
+  if i < max_len
+  then
+    let i1 ← num.Mag.limb_at self i
+    let a_i ← lift (core.convert.num.FromU128U64.from i1)
+    let i2 ← num.Mag.limb_at other i
+    let i3 ← lift (core.convert.num.FromU128U64.from i2)
+    let b_i ← i3 + borrow
+    let (out1, borrow1) ←
+      if a_i >= b_i
+      then
+        do
+        let i4 ← a_i - b_i
+        let up ← num.split_u128 i4
+        let out2 ← alloc.vec.Vec.push out up.lo
+        ok (out2, 0#u128)
+      else
+        do
+        let i4 ← base + a_i
+        let i5 ← i4 - b_i
+        let up ← num.split_u128 i5
+        let out2 ← alloc.vec.Vec.push out up.lo
+        ok (out2, 1#u128)
+    let i4 ← i + 1#usize
+    ok (cont (out1, borrow1, i4))
+  else ok (done (out, borrow))
+
+/-- [exact::num::{exact::num::Mag}::difference]: loop 1:
+    Source: 'exact/src/num.rs', lines 352:16-363:17
+    Visibility: public -/
+@[rust_loop]
+def num.Mag.difference_loop1
+  (self : num.Mag) (other : num.Mag) (max_len : Std.Usize) (base : Std.U128)
+  (out : alloc.vec.Vec Std.U64) (borrow : Std.U128) (i : Std.Usize) :
+  Result ((alloc.vec.Vec Std.U64) × Std.U128)
+  := do
+  loop
+    (fun (out1, borrow1, i1) => num.Mag.difference_loop1.body self other
+      max_len base out1 borrow1 i1)
+    (out, borrow, i)
+
+/-- [exact::num::{exact::num::Mag}::difference]:
+    Source: 'exact/src/num.rs', lines 333:4-371:5
+    Visibility: public -/
+def num.Mag.difference
+  (self : num.Mag) (other : num.Mag) : Result num.Int := do
+  match self with
+  | num.Mag.Small a =>
+    match other with
+    | num.Mag.Small b =>
+      if a >= b
+      then let i ← a - b
+           num.Int.of num.Sign.Pos (num.Mag.Small i)
+      else let i ← b - a
+           num.Int.of num.Sign.Neg (num.Mag.Small i)
+    | num.Mag.Wide _ =>
+      let len_a ← num.Mag.limb_len self
+      let len_b ← num.Mag.limb_len other
+      let max_len ← if len_a >= len_b
+                      then ok len_a
+                      else ok len_b
+      let base ← num.join_u128 0#u64 1#u64
+      let (out, borrow) ←
+        num.Mag.difference_loop0 self other max_len base (alloc.vec.Vec.new
+          Std.U64) 0#u128 0#usize
+      if borrow = 0#u128
+      then let m ← num.Mag.from_limbs out
+           num.Int.of num.Sign.Pos m
+      else
+        let s := alloc.vec.Vec.deref out
+        let v ← num.radix_complement s
+        let m ← num.Mag.from_limbs v
+        num.Int.of num.Sign.Neg m
+  | num.Mag.Wide _ =>
+    let len_a ← num.Mag.limb_len self
+    let len_b ← num.Mag.limb_len other
+    let max_len ← if len_a >= len_b
+                    then ok len_a
+                    else ok len_b
+    let base ← num.join_u128 0#u64 1#u64
+    let (out, borrow) ←
+      num.Mag.difference_loop1 self other max_len base (alloc.vec.Vec.new
+        Std.U64) 0#u128 0#usize
+    if borrow = 0#u128
+    then let m ← num.Mag.from_limbs out
+         num.Int.of num.Sign.Pos m
+    else
+      let s := alloc.vec.Vec.deref out
+      let v ← num.radix_complement s
+      let m ← num.Mag.from_limbs v
+      num.Int.of num.Sign.Neg m
+
+/-- [exact::num::{exact::num::Mag}::zero]:
+    Source: 'exact/src/num.rs', lines 153:4-155:5
+    Visibility: public -/
+def num.Mag.zero : Result num.Mag := do
+  ok (num.Mag.Small 0#u64)
+
+/-- [exact::num::{exact::num::Mag}::minus]:
+    Source: 'exact/src/num.rs', lines 374:4-382:5
+    Visibility: public -/
+def num.Mag.minus
+  (self : num.Mag) (other : num.Mag) : Result (Option num.Mag) := do
+  let i ← num.Mag.difference self other
+  match i with
+  | num.Int.Zero => let m ← num.Mag.zero
+                    ok (some m)
+  | num.Int.Of sign mag =>
+    match sign with
+    | num.Sign.Pos => let m ← num.PosMag.into_mag mag
+                      ok (some m)
+    | num.Sign.Neg => ok none
+
+/-- [exact::num::{impl core::clone::Clone for exact::num::Limbs}::clone]:
+    Source: 'exact/src/num.rs', lines 114:9-114:14
+    Visibility: public -/
+def num.Limbs.Insts.CoreCloneClone.clone
+  (self : num.Limbs) : Result num.Limbs := do
+  let v ← alloc.vec.CloneVec.clone core.clone.CloneU64 self.words
+  ok { words := v }
+
+/-- [exact::num::{impl core::clone::Clone for exact::num::Mag}::clone]:
+    Source: 'exact/src/num.rs', lines 120:9-120:14
+    Visibility: public -/
+def num.Mag.Insts.CoreCloneClone.clone (self : num.Mag) : Result num.Mag := do
+  match self with
+  | num.Mag.Small __self_0 =>
+    let i ← lift (core.clone.impls.CloneU64.clone __self_0)
+    ok (num.Mag.Small i)
+  | num.Mag.Wide __self_0 =>
+    let l ← num.Limbs.Insts.CoreCloneClone.clone __self_0
+    ok (num.Mag.Wide l)
+
+/-- [exact::num::zeros]: loop body 0:
+    Source: 'exact/src/num.rs', lines 105:4-108:5 -/
+@[rust_loop_body]
+def num.zeros_loop.body
+  (count : Std.Usize) (words : alloc.vec.Vec Std.U64) (i : Std.Usize) :
   Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.Usize) (alloc.vec.Vec
     Std.U64))
   := do
-  if z < len
+  if i < count
   then
-    let q_limbs1 ← alloc.vec.Vec.push q_limbs 0#u64
-    let z1 ← z + 1#usize
-    ok (cont (q_limbs1, z1))
-  else ok (done q_limbs)
+    let words1 ← alloc.vec.Vec.push words 0#u64
+    let i1 ← i + 1#usize
+    ok (cont (words1, i1))
+  else ok (done words)
 
-/-- [exact::num::{exact::num::Mag}::div_rem]: loop 0:
-    Source: 'exact/src/num.rs', lines 439:16-442:17
-    Visibility: public -/
+/-- [exact::num::zeros]: loop 0:
+    Source: 'exact/src/num.rs', lines 105:4-108:5 -/
 @[rust_loop]
-def num.Mag.div_rem_loop0
-  (len : Std.Usize) (q_limbs : alloc.vec.Vec Std.U64) (z : Std.Usize) :
+def num.zeros_loop
+  (count : Std.Usize) (words : alloc.vec.Vec Std.U64) (i : Std.Usize) :
   Result (alloc.vec.Vec Std.U64)
   := do
   loop
-    (fun (q_limbs1, z1) => num.Mag.div_rem_loop0.body len q_limbs1 z1)
-    (q_limbs, z)
+    (fun (words1, i1) => num.zeros_loop.body count words1 i1)
+    (words, i)
 
-/-- [exact::num::{exact::num::Mag}::div_rem]: loop body 1:
-    Source: 'exact/src/num.rs', lines 445:16-452:17
+/-- [exact::num::zeros]:
+    Source: 'exact/src/num.rs', lines 102:0-110:1 -/
+@[reducible]
+def num.zeros (count : Std.Usize) : Result (alloc.vec.Vec Std.U64) := do
+  num.zeros_loop count (alloc.vec.Vec.new Std.U64) 0#usize
+
+/-- [exact::num::{exact::num::Mag}::div_rem]: loop body 0:
+    Source: 'exact/src/num.rs', lines 456:16-461:17
     Visibility: public -/
 @[rust_loop_body]
-def num.Mag.div_rem_loop1.body
-  (limbs : alloc.vec.Vec Std.U64) (d128 : Std.U128)
-  (q_limbs : alloc.vec.Vec Std.U64) (rem : Std.U64) (idx : Std.Usize) :
+def num.Mag.div_rem_loop0.body
+  (v : alloc.vec.Vec Std.U64) («by» : Std.U128)
+  (quot : alloc.vec.Vec Std.U64) (rem : Std.U64) (idx : Std.Usize) :
   Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.U64 × Std.Usize)
     ((alloc.vec.Vec Std.U64) × Std.U64))
   := do
@@ -639,640 +813,270 @@ def num.Mag.div_rem_loop1.body
   then
     let idx1 ← idx - 1#usize
     let i ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64) limbs
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64) v
         idx1
     let cur ← num.join_u128 i rem
-    let q_val ← cur / d128
-    let r_val ← cur % d128
-    let up ← num.split_u128 q_val
+    let i1 ← cur / «by»
+    let up ← num.split_u128 i1
     let (_, index_mut_back) ←
       alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice Std.U64)
-        q_limbs idx1
-    let up1 ← num.split_u128 r_val
-    let q_limbs1 := index_mut_back up.lo
-    ok (cont (q_limbs1, up1.lo, idx1))
-  else ok (done (q_limbs, rem))
+        quot idx1
+    let i2 ← cur % «by»
+    let up1 ← num.split_u128 i2
+    let quot1 := index_mut_back up.lo
+    ok (cont (quot1, up1.lo, idx1))
+  else ok (done (quot, rem))
 
-/-- [exact::num::{exact::num::Mag}::div_rem]: loop 1:
-    Source: 'exact/src/num.rs', lines 445:16-452:17
+/-- [exact::num::{exact::num::Mag}::div_rem]: loop 0:
+    Source: 'exact/src/num.rs', lines 456:16-461:17
     Visibility: public -/
 @[rust_loop]
-def num.Mag.div_rem_loop1
-  (limbs : alloc.vec.Vec Std.U64) (d128 : Std.U128)
-  (q_limbs : alloc.vec.Vec Std.U64) (rem : Std.U64) (idx : Std.Usize) :
+def num.Mag.div_rem_loop0
+  (v : alloc.vec.Vec Std.U64) («by» : Std.U128)
+  (quot : alloc.vec.Vec Std.U64) (rem : Std.U64) (idx : Std.Usize) :
   Result ((alloc.vec.Vec Std.U64) × Std.U64)
   := do
   loop
-    (fun (q_limbs1, rem1, idx1) => num.Mag.div_rem_loop1.body limbs d128
-      q_limbs1 rem1 idx1)
-    (q_limbs, rem, idx)
+    (fun (quot1, rem1, idx1) => num.Mag.div_rem_loop0.body v «by» quot1 rem1
+      idx1)
+    (quot, rem, idx)
 
 /-- [exact::num::{exact::num::Mag}::div_rem]: loop body 2:
-    Source: 'exact/src/num.rs', lines 466:16-469:17
+    Source: 'exact/src/num.rs', lines 480:20-492:21
     Visibility: public -/
 @[rust_loop_body]
-def num.Mag.div_rem_loop2.body
-  (len : Std.Usize) (q_limbs : alloc.vec.Vec Std.U64) (z : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.Usize) (alloc.vec.Vec
-    Std.U64))
-  := do
-  if z < len
-  then
-    let q_limbs1 ← alloc.vec.Vec.push q_limbs 0#u64
-    let z1 ← z + 1#usize
-    ok (cont (q_limbs1, z1))
-  else ok (done q_limbs)
-
-/-- [exact::num::{exact::num::Mag}::div_rem]: loop 2:
-    Source: 'exact/src/num.rs', lines 466:16-469:17
-    Visibility: public -/
-@[rust_loop]
-def num.Mag.div_rem_loop2
-  (len : Std.Usize) (q_limbs : alloc.vec.Vec Std.U64) (z : Std.Usize) :
-  Result (alloc.vec.Vec Std.U64)
-  := do
-  loop
-    (fun (q_limbs1, z1) => num.Mag.div_rem_loop2.body len q_limbs1 z1)
-    (q_limbs, z)
-
-/-- [exact::num::{exact::num::Mag}::div_rem]: loop body 4:
-    Source: 'exact/src/num.rs', lines 477:20-488:21
-    Visibility: public -/
-@[rust_loop_body]
-def num.Mag.div_rem_loop3_loop0.body
-  (v : alloc.vec.Vec Std.U64) (word : Std.U64) (rem : num.Mag)
-  (bit_idx : Std.U32) (q_word : Std.U64) :
+def num.Mag.div_rem_loop1_loop0.body
+  (divisor : num.PosMag) (word : Std.U64) (rem : num.Mag) (bit : Std.U32)
+  (quot_word : Std.U64) :
   Result (ControlFlow (num.Mag × Std.U32 × Std.U64) (num.Mag × Std.U64))
   := do
-  if bit_idx > 0#u32
+  if bit > 0#u32
   then
-    let bit_idx1 ← bit_idx - 1#u32
-    let i ← word >>> bit_idx1
-    let bit ← lift (i &&& 1#u64)
-    let rem1 ← num.Mag.shl1_add_bit rem bit
-    let c ← num.Mag.compare rem1 (num.Mag.Wide v)
-    match c with
-    | num.Cmp.Less => ok (cont (rem1, bit_idx1, q_word))
-    | num.Cmp.Equal =>
-      let rem2 ← num.Mag.sub_ge rem1 (num.Mag.Wide v)
-      let i1 ← 1#u64 <<< bit_idx1
-      let q_word1 ← lift (q_word ||| i1)
-      ok (cont (rem2, bit_idx1, q_word1))
-    | num.Cmp.Greater =>
-      let rem2 ← num.Mag.sub_ge rem1 (num.Mag.Wide v)
-      let i1 ← 1#u64 <<< bit_idx1
-      let q_word1 ← lift (q_word ||| i1)
-      ok (cont (rem2, bit_idx1, q_word1))
-  else ok (done (rem, q_word))
+    let bit1 ← bit - 1#u32
+    let i ← word >>> bit1
+    let i1 ← lift (i &&& 1#u64)
+    let next ← num.Mag.twice_plus rem (i1 = 1#u64)
+    let m ← num.PosMag.as_mag divisor
+    let o ← num.Mag.minus next m
+    match o with
+    | none => ok (cont (next, bit1, quot_word))
+    | some less =>
+      let i2 ← 1#u64 <<< bit1
+      let quot_word1 ← lift (quot_word ||| i2)
+      ok (cont (less, bit1, quot_word1))
+  else ok (done (rem, quot_word))
 
-/-- [exact::num::{exact::num::Mag}::div_rem]: loop 4:
-    Source: 'exact/src/num.rs', lines 477:20-488:21
+/-- [exact::num::{exact::num::Mag}::div_rem]: loop 2:
+    Source: 'exact/src/num.rs', lines 480:20-492:21
     Visibility: public -/
 @[rust_loop]
-def num.Mag.div_rem_loop3_loop0
-  (v : alloc.vec.Vec Std.U64) (rem : num.Mag) (word : Std.U64)
-  (bit_idx : Std.U32) (q_word : Std.U64) :
+def num.Mag.div_rem_loop1_loop0
+  (divisor : num.PosMag) (rem : num.Mag) (word : Std.U64) (bit : Std.U32)
+  (quot_word : Std.U64) :
   Result (num.Mag × Std.U64)
   := do
   loop
-    (fun (rem1, bit_idx1, q_word1) => num.Mag.div_rem_loop3_loop0.body v word
-      rem1 bit_idx1 q_word1)
-    (rem, bit_idx, q_word)
+    (fun (rem1, bit1, quot_word1) => num.Mag.div_rem_loop1_loop0.body divisor
+      word rem1 bit1 quot_word1)
+    (rem, bit, quot_word)
 
-/-- [exact::num::{exact::num::Mag}::div_rem]: loop body 3:
-    Source: 'exact/src/num.rs', lines 472:16-490:17
+/-- [exact::num::{exact::num::Mag}::div_rem]: loop body 1:
+    Source: 'exact/src/num.rs', lines 475:16-494:17
     Visibility: public -/
 @[rust_loop_body]
-def num.Mag.div_rem_loop3.body
-  (limbs : alloc.vec.Vec Std.U64) (v : alloc.vec.Vec Std.U64)
-  (q_limbs : alloc.vec.Vec Std.U64) (rem : num.Mag) (limb_idx : Std.Usize) :
+def num.Mag.div_rem_loop1.body
+  (divisor : num.PosMag) (v : alloc.vec.Vec Std.U64)
+  (quot : alloc.vec.Vec Std.U64) (rem : num.Mag) (idx : Std.Usize) :
   Result (ControlFlow ((alloc.vec.Vec Std.U64) × num.Mag × Std.Usize)
     ((alloc.vec.Vec Std.U64) × num.Mag))
   := do
-  if limb_idx > 0#usize
+  if idx > 0#usize
   then
-    let limb_idx1 ← limb_idx - 1#usize
+    let idx1 ← idx - 1#usize
     let word ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64) limbs
-        limb_idx1
-    let (rem1, q_word) ← num.Mag.div_rem_loop3_loop0 v rem word 64#u32 0#u64
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64) v
+        idx1
+    let (rem1, quot_word) ←
+      num.Mag.div_rem_loop1_loop0 divisor rem word 64#u32 0#u64
     let (_, index_mut_back) ←
       alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice Std.U64)
-        q_limbs limb_idx1
-    let q_limbs1 := index_mut_back q_word
-    ok (cont (q_limbs1, rem1, limb_idx1))
-  else ok (done (q_limbs, rem))
+        quot idx1
+    let quot1 := index_mut_back quot_word
+    ok (cont (quot1, rem1, idx1))
+  else ok (done (quot, rem))
 
-/-- [exact::num::{exact::num::Mag}::div_rem]: loop 3:
-    Source: 'exact/src/num.rs', lines 472:16-490:17
+/-- [exact::num::{exact::num::Mag}::div_rem]: loop 1:
+    Source: 'exact/src/num.rs', lines 475:16-494:17
     Visibility: public -/
 @[rust_loop]
-def num.Mag.div_rem_loop3
-  (limbs : alloc.vec.Vec Std.U64) (v : alloc.vec.Vec Std.U64)
-  (q_limbs : alloc.vec.Vec Std.U64) (rem : num.Mag) (limb_idx : Std.Usize) :
+def num.Mag.div_rem_loop1
+  (divisor : num.PosMag) (v : alloc.vec.Vec Std.U64)
+  (quot : alloc.vec.Vec Std.U64) (rem : num.Mag) (idx : Std.Usize) :
   Result ((alloc.vec.Vec Std.U64) × num.Mag)
   := do
   loop
-    (fun (q_limbs1, rem1, limb_idx1) => num.Mag.div_rem_loop3.body limbs v
-      q_limbs1 rem1 limb_idx1)
-    (q_limbs, rem, limb_idx)
+    (fun (quot1, rem1, idx1) => num.Mag.div_rem_loop1.body divisor v quot1 rem1
+      idx1)
+    (quot, rem, idx)
 
 /-- [exact::num::{exact::num::Mag}::div_rem]:
-    Source: 'exact/src/num.rs', lines 407:4-497:5
+    Source: 'exact/src/num.rs', lines 438:4-501:5
     Visibility: public -/
 def num.Mag.div_rem
-  (self : num.Mag) (divisor : num.Mag) : Result num.DivRem := do
-  let b ← num.Mag.is_zero divisor
-  if b
-  then let m ← num.Mag.zero
-       ok { quot := m, rem := m }
-  else
-    let c ← num.Mag.compare self divisor
-    match c with
-    | num.Cmp.Less =>
-      let m ← num.Mag.zero
-      let m1 ← num.Mag.Insts.CoreCloneClone.clone self
-      ok { quot := m, rem := m1 }
-    | num.Cmp.Equal =>
-      let m ← num.Mag.one
-      let m1 ← num.Mag.zero
-      ok { quot := m, rem := m1 }
-    | num.Cmp.Greater =>
-      match self with
-      | num.Mag.Small a =>
-        match divisor with
-        | num.Mag.Small b1 =>
-          let i ← a / b1
-          let i1 ← a % b1
-          ok { quot := (num.Mag.Small i), rem := (num.Mag.Small i1) }
-        | num.Mag.Wide _ =>
-          let m ← num.Mag.zero
-          let m1 ← num.Mag.Insts.CoreCloneClone.clone self
-          ok { quot := m, rem := m1 }
-      | num.Mag.Wide limbs =>
-        match divisor with
-        | num.Mag.Small d =>
-          let d128 ← lift (core.convert.num.FromU128U64.from d)
-          let len := alloc.vec.Vec.len limbs
-          let q_limbs ←
-            num.Mag.div_rem_loop0 len (alloc.vec.Vec.new Std.U64) 0#usize
-          let (q_limbs1, rem) ←
-            num.Mag.div_rem_loop1 limbs d128 q_limbs 0#u64 len
-          let m ← num.Mag.from_limbs q_limbs1
-          ok { quot := m, rem := (num.Mag.Small rem) }
-        | num.Mag.Wide v =>
-          let len := alloc.vec.Vec.len limbs
-          let q_limbs ←
-            num.Mag.div_rem_loop2 len (alloc.vec.Vec.new Std.U64) 0#usize
-          let rem ← num.Mag.zero
-          let (q_limbs1, rem1) ←
-            num.Mag.div_rem_loop3 limbs v q_limbs rem len
-          let m ← num.Mag.from_limbs q_limbs1
-          ok { quot := m, rem := rem1 }
-
-/-- [exact::num::{exact::num::Mag}::gcd]: loop body 1:
-    Source: 'exact/src/num.rs', lines 506:20-510:21
-    Visibility: public -/
-@[rust_loop_body]
-def num.Mag.gcd_loop0_loop0.body
-  (x : Std.U64) (y : Std.U64) :
-  Result (ControlFlow (Std.U64 × Std.U64) Std.U64)
-  := do
-  if y != 0#u64
-  then let r ← x % y
-       ok (cont (y, r))
-  else ok (done x)
-
-/-- [exact::num::{exact::num::Mag}::gcd]: loop 1:
-    Source: 'exact/src/num.rs', lines 506:20-510:21
-    Visibility: public -/
-@[rust_loop]
-def num.Mag.gcd_loop0_loop0 (x : Std.U64) (y : Std.U64) : Result Std.U64 := do
-  loop
-    (fun (x1, y1) => num.Mag.gcd_loop0_loop0.body x1 y1)
-    (x, y)
-
-/-- [exact::num::{exact::num::Mag}::gcd]: loop body 0:
-    Source: 'exact/src/num.rs', lines 503:8-523:5
-    Visibility: public -/
-@[rust_loop_body]
-def num.Mag.gcd_loop0.body
-  (a : num.Mag) (b : num.Mag) :
-  Result (ControlFlow (num.Mag × num.Mag) num.Mag)
-  := do
-  let b1 ← num.Mag.is_zero b
-  if b1
-  then ok (done a)
-  else
-    match a with
-    | num.Mag.Small x =>
-      match b with
-      | num.Mag.Small y =>
-        let x1 ← num.Mag.gcd_loop0_loop0 x y
-        ok (done (num.Mag.Small x1))
-      | num.Mag.Wide _ => let dr ← num.Mag.div_rem a b
-                          ok (cont (b, dr.rem))
-    | num.Mag.Wide _ =>
-      let b2 ←
-        match b with
-        | num.Mag.Small _ => ok b
-        | num.Mag.Wide _ => ok b
-      let dr ← num.Mag.div_rem a b2
-      ok (cont (b2, dr.rem))
-
-/-- [exact::num::{exact::num::Mag}::gcd]: loop 0:
-    Source: 'exact/src/num.rs', lines 503:8-523:5
-    Visibility: public -/
-@[rust_loop]
-def num.Mag.gcd_loop0 (a : num.Mag) (b : num.Mag) : Result num.Mag := do
-  loop
-    (fun (a1, b1) => num.Mag.gcd_loop0.body a1 b1)
-    (a, b)
-
-/-- [exact::num::{exact::num::Mag}::gcd]:
-    Source: 'exact/src/num.rs', lines 500:4-523:5
-    Visibility: public -/
-def num.Mag.gcd (self : num.Mag) (other : num.Mag) : Result num.Mag := do
-  let a ← num.Mag.Insts.CoreCloneClone.clone self
-  let b ← num.Mag.Insts.CoreCloneClone.clone other
-  num.Mag.gcd_loop0 a b
-
-/-- [exact::num::{exact::num::Mag}::is_one]:
-    Source: 'exact/src/num.rs', lines 160:4-165:5
-    Visibility: public -/
-def num.Mag.is_one (self : num.Mag) : Result Bool := do
+  (self : num.Mag) (divisor : num.PosMag) : Result num.DivRem := do
+  let m ← num.PosMag.as_mag divisor
   match self with
-  | num.Mag.Small value => ok (value = 1#u64)
-  | num.Mag.Wide _ => ok false
+  | num.Mag.Small a =>
+    match m with
+    | num.Mag.Small b =>
+      let i ← a / b
+      let i1 ← a % b
+      ok { quot := (num.Mag.Small i), rem := (num.Mag.Small i1) }
+    | num.Mag.Wide _ =>
+      let m1 ← num.Mag.zero
+      let m2 ← num.Mag.Insts.CoreCloneClone.clone self
+      ok { quot := m1, rem := m2 }
+  | num.Mag.Wide limbs =>
+    match m with
+    | num.Mag.Small d =>
+      let «by» ← lift (core.convert.num.FromU128U64.from d)
+      let len := alloc.vec.Vec.len limbs.words
+      let quot ← num.zeros len
+      let (quot1, rem) ←
+        num.Mag.div_rem_loop0 limbs.words «by» quot 0#u64 len
+      let m1 ← num.Mag.from_limbs quot1
+      ok { quot := m1, rem := (num.Mag.Small rem) }
+    | num.Mag.Wide _ =>
+      let len := alloc.vec.Vec.len limbs.words
+      let quot ← num.zeros len
+      let rem ← num.Mag.zero
+      let (quot1, rem1) ←
+        num.Mag.div_rem_loop1 divisor limbs.words quot rem len
+      let m1 ← num.Mag.from_limbs quot1
+      ok { quot := m1, rem := rem1 }
 
-/-- [exact::num::{exact::num::Q}::from_ratio]:
-    Source: 'exact/src/num.rs', lines 662:4-682:5
-    Visibility: public -/
-def num.Q.from_ratio
-  (sign : num.Sign) (numer : num.Mag) (denom : num.PosMag) : Result num.Q := do
-  let b ← num.Mag.is_zero numer
-  if b
-  then num.Q.zero
-  else
-    let m ← num.PosMag.as_mag denom
-    let g ← num.Mag.gcd numer m
-    let b1 ← num.Mag.is_one g
-    if b1
-    then ok { sign, numer, denom }
-    else
-      let b2 ← num.Mag.is_zero g
-      if b2
-      then ok { sign, numer, denom }
-      else
-        let dr ← num.Mag.div_rem numer g
-        let dr1 ← num.Mag.div_rem m g
-        let o ← num.PosMag.from_mag dr1.quot
-        match o with
-        | none =>
-          let pos_den ← num.PosMag.one
-          ok { sign, numer := dr.quot, denom := pos_den }
-        | some d => ok { sign, numer := dr.quot, denom := d }
-
-/-- [exact::amount::{exact::amount::Quantum}::unit_fraction]:
-    Source: 'exact/src/amount.rs', lines 35:4-39:5
-    Visibility: public -/
-def amount.Quantum.unit_fraction
-  (den : num.PosMag) : Result amount.Quantum := do
-  let m ← num.Mag.one
-  let q ← num.Q.from_ratio num.Sign.NonNeg m den
-  ok { value := q }
-
-/-- [exact::num::{exact::num::Q}::one]:
-    Source: 'exact/src/num.rs', lines 645:4-651:5
-    Visibility: public -/
-def num.Q.one : Result num.Q := do
-  let m ← num.Mag.one
-  let pm ← num.PosMag.one
-  ok { sign := num.Sign.NonNeg, numer := m, denom := pm }
-
-/-- [exact::amount::{exact::amount::Quantum}::one]:
-    Source: 'exact/src/amount.rs', lines 41:4-43:5
-    Visibility: public -/
-def amount.Quantum.one : Result amount.Quantum := do
-  let q ← num.Q.one
-  ok { value := q }
-
-/-- [exact::amount::{exact::amount::Quantum}::value]:
-    Source: 'exact/src/amount.rs', lines 45:4-47:5
-    Visibility: public -/
-def amount.Quantum.impl.value (self : amount.Quantum) : Result num.Q := do
-  ok self.value
-
-/-- [exact::amount::{impl core::clone::Clone for exact::amount::Rounding}::clone]:
-    Source: 'exact/src/amount.rs', lines 51:9-51:14
-    Visibility: public -/
-def amount.Rounding.Insts.CoreCloneClone.clone
-  (self : amount.Rounding) : Result amount.Rounding := do
-  ok self
-
-/-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::Rounding}]
-    Source: 'exact/src/amount.rs', lines 51:9-51:14 -/
-@[reducible]
-def amount.Rounding.Insts.CoreCloneClone : core.clone.Clone amount.Rounding
-  := {
-  clone := amount.Rounding.Insts.CoreCloneClone.clone
-}
-
-/-- Trait implementation: [exact::amount::{impl core::marker::Copy for exact::amount::Rounding}]
-    Source: 'exact/src/amount.rs', lines 51:16-51:20 -/
-@[reducible]
-def amount.Rounding.Insts.CoreMarkerCopy : core.marker.Copy amount.Rounding
-  := {
-  cloneInst := amount.Rounding.Insts.CoreCloneClone
-}
-
-/-- [exact::amount::{impl core::cmp::PartialEq<exact::amount::Rounding> for exact::amount::Rounding}::eq]:
-    Source: 'exact/src/amount.rs', lines 51:22-51:31
-    Visibility: public -/
-def amount.Rounding.Insts.CoreCmpPartialEqRounding.eq
-  (self : amount.Rounding) (other : amount.Rounding) : Result Bool := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  ok (self1 = other1)
-
-/-- Trait implementation: [exact::amount::{impl core::cmp::PartialEq<exact::amount::Rounding> for exact::amount::Rounding}]
-    Source: 'exact/src/amount.rs', lines 51:22-51:31 -/
-@[reducible]
-def amount.Rounding.Insts.CoreCmpPartialEqRounding : core.cmp.PartialEq
-  amount.Rounding amount.Rounding := {
-  eq := amount.Rounding.Insts.CoreCmpPartialEqRounding.eq
-}
-
-/-- Trait implementation: [exact::amount::{impl core::marker::StructuralPartialEq for exact::amount::Rounding}]
-    Source: 'exact/src/amount.rs', lines 51:22-51:31 -/
-@[reducible]
-def amount.Rounding.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq amount.Rounding := {
-}
-
-/-- Trait implementation: [exact::amount::{impl core::cmp::Eq for exact::amount::Rounding}]
-    Source: 'exact/src/amount.rs', lines 51:33-51:35 -/
-@[reducible]
-impl_def amount.Rounding.Insts.CoreCmpEq : core.cmp.Eq amount.Rounding := {
-  partialEqInst := amount.Rounding.Insts.CoreCmpPartialEqRounding
-  assert_fields_are_eq := core.cmp.Eq.assert_fields_are_eq.default
-    amount.Rounding.Insts.CoreCmpEq
-}
-
-/-- [exact::num::{exact::num::Mag}::from_u128]: loop body 0:
-    Source: 'exact/src/num.rs', lines 118:12-121:13
+/-- [exact::num::{exact::num::Mag}::compare]: loop body 0:
+    Source: 'exact/src/num.rs', lines 285:16-297:5
     Visibility: public -/
 @[rust_loop_body]
-def num.Mag.from_u128_loop.body
-  (pair : Array Std.U64 2#usize) (limbs : alloc.vec.Vec Std.U64)
-  (k : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.Usize) (alloc.vec.Vec
-    Std.U64))
+def num.Mag.compare_loop.body
+  (v : alloc.vec.Vec Std.U64) (v1 : alloc.vec.Vec Std.U64) (idx : Std.Usize) :
+  Result (ControlFlow Std.Usize num.Cmp)
   := do
-  if k < 2#usize
+  if idx > 0#usize
   then
-    let i ← Array.index_usize pair k
-    let limbs1 ← alloc.vec.Vec.push limbs i
-    let k1 ← k + 1#usize
-    ok (cont (limbs1, k1))
-  else ok (done limbs)
+    let idx1 ← idx - 1#usize
+    let i ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64) v
+        idx1
+    let i1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64) v1
+        idx1
+    if i < i1
+    then ok (done num.Cmp.Less)
+    else if i > i1
+         then ok (done num.Cmp.Greater)
+         else ok (cont idx1)
+  else ok (done num.Cmp.Equal)
 
-/-- [exact::num::{exact::num::Mag}::from_u128]: loop 0:
-    Source: 'exact/src/num.rs', lines 118:12-121:13
+/-- [exact::num::{exact::num::Mag}::compare]: loop 0:
+    Source: 'exact/src/num.rs', lines 285:16-297:5
     Visibility: public -/
 @[rust_loop]
-def num.Mag.from_u128_loop
-  (pair : Array Std.U64 2#usize) (limbs : alloc.vec.Vec Std.U64)
-  (k : Std.Usize) :
-  Result (alloc.vec.Vec Std.U64)
+def num.Mag.compare_loop
+  (v : alloc.vec.Vec Std.U64) (v1 : alloc.vec.Vec Std.U64) (idx : Std.Usize) :
+  Result num.Cmp
   := do
   loop
-    (fun (limbs1, k1) => num.Mag.from_u128_loop.body pair limbs1 k1)
-    (limbs, k)
+    (fun idx1 => num.Mag.compare_loop.body v v1 idx1)
+    idx
 
-/-- [exact::num::{exact::num::Mag}::from_u128]:
-    Source: 'exact/src/num.rs', lines 110:4-124:5
+/-- [exact::num::{exact::num::Mag}::compare]:
+    Source: 'exact/src/num.rs', lines 264:4-297:5
     Visibility: public -/
-def num.Mag.from_u128 (value : Std.U128) : Result num.Mag := do
-  let parts ← num.split_u128 value
-  if parts.hi = 0#u64
-  then ok (num.Mag.Small parts.lo)
-  else
-    let limbs ←
-      num.Mag.from_u128_loop (Array.make 2#usize [ parts.lo, parts.hi ])
-        (alloc.vec.Vec.new Std.U64) 0#usize
-    ok (num.Mag.Wide limbs)
-
-/-- [exact::num::{exact::num::Mag}::add]: loop body 0:
-    Source: 'exact/src/num.rs', lines 269:16-275:17
-    Visibility: public -/
-@[rust_loop_body]
-def num.Mag.add_loop0.body
-  (self : num.Mag) (other : num.Mag) (max_len : Std.Usize)
-  (out : alloc.vec.Vec Std.U64) (carry : Std.U128) (i : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.U128 × Std.Usize)
-    ((alloc.vec.Vec Std.U64) × Std.U128))
-  := do
-  if i < max_len
-  then
-    let i1 ← num.Mag.limb_at self i
-    let i2 ← lift (core.convert.num.FromU128U64.from i1)
-    let i3 ← num.Mag.limb_at other i
-    let i4 ← lift (core.convert.num.FromU128U64.from i3)
-    let i5 ← i2 + i4
-    let sum ← i5 + carry
-    let parts ← num.split_u128 sum
-    let out1 ← alloc.vec.Vec.push out parts.lo
-    let carry1 ← lift (core.convert.num.FromU128U64.from parts.hi)
-    let i6 ← i + 1#usize
-    ok (cont (out1, carry1, i6))
-  else ok (done (out, carry))
-
-/-- [exact::num::{exact::num::Mag}::add]: loop 0:
-    Source: 'exact/src/num.rs', lines 269:16-275:17
-    Visibility: public -/
-@[rust_loop]
-def num.Mag.add_loop0
-  (self : num.Mag) (other : num.Mag) (max_len : Std.Usize)
-  (out : alloc.vec.Vec Std.U64) (carry : Std.U128) (i : Std.Usize) :
-  Result ((alloc.vec.Vec Std.U64) × Std.U128)
-  := do
-  loop
-    (fun (out1, carry1, i1) => num.Mag.add_loop0.body self other max_len out1
-      carry1 i1)
-    (out, carry, i)
-
-/-- [exact::num::{exact::num::Mag}::add]: loop body 1:
-    Source: 'exact/src/num.rs', lines 269:16-275:17
-    Visibility: public -/
-@[rust_loop_body]
-def num.Mag.add_loop1.body
-  (self : num.Mag) (other : num.Mag) (max_len : Std.Usize)
-  (out : alloc.vec.Vec Std.U64) (carry : Std.U128) (i : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.U128 × Std.Usize)
-    ((alloc.vec.Vec Std.U64) × Std.U128))
-  := do
-  if i < max_len
-  then
-    let i1 ← num.Mag.limb_at self i
-    let i2 ← lift (core.convert.num.FromU128U64.from i1)
-    let i3 ← num.Mag.limb_at other i
-    let i4 ← lift (core.convert.num.FromU128U64.from i3)
-    let i5 ← i2 + i4
-    let sum ← i5 + carry
-    let parts ← num.split_u128 sum
-    let out1 ← alloc.vec.Vec.push out parts.lo
-    let carry1 ← lift (core.convert.num.FromU128U64.from parts.hi)
-    let i6 ← i + 1#usize
-    ok (cont (out1, carry1, i6))
-  else ok (done (out, carry))
-
-/-- [exact::num::{exact::num::Mag}::add]: loop 1:
-    Source: 'exact/src/num.rs', lines 269:16-275:17
-    Visibility: public -/
-@[rust_loop]
-def num.Mag.add_loop1
-  (self : num.Mag) (other : num.Mag) (max_len : Std.Usize)
-  (out : alloc.vec.Vec Std.U64) (carry : Std.U128) (i : Std.Usize) :
-  Result ((alloc.vec.Vec Std.U64) × Std.U128)
-  := do
-  loop
-    (fun (out1, carry1, i1) => num.Mag.add_loop1.body self other max_len out1
-      carry1 i1)
-    (out, carry, i)
-
-/-- [exact::num::{exact::num::Mag}::add]:
-    Source: 'exact/src/num.rs', lines 249:4-283:5
-    Visibility: public -/
-def num.Mag.add (self : num.Mag) (other : num.Mag) : Result num.Mag := do
+def num.Mag.compare (self : num.Mag) (other : num.Mag) : Result num.Cmp := do
   match self with
   | num.Mag.Small a =>
     match other with
     | num.Mag.Small b =>
-      let o ← lift (U64.checked_add a b)
-      match o with
-      | none =>
-        let i ← lift (core.convert.num.FromU128U64.from a)
-        let i1 ← lift (core.convert.num.FromU128U64.from b)
-        let wide ← i + i1
-        num.Mag.from_u128 wide
-      | some sum => ok (num.Mag.Small sum)
-    | num.Mag.Wide _ =>
-      let len_a ← num.Mag.limb_len self
-      let len_b ← num.Mag.limb_len other
-      let max_len ← if len_a >= len_b
-                      then ok len_a
-                      else ok len_b
-      let (out, carry) ←
-        num.Mag.add_loop0 self other max_len (alloc.vec.Vec.new Std.U64) 0#u128
-          0#usize
-      let out1 ←
-        if carry > 0#u128
-        then
-          do
-          let parts ← num.split_u128 carry
-          alloc.vec.Vec.push out parts.lo
-        else ok out
-      num.Mag.from_limbs out1
-  | num.Mag.Wide _ =>
-    let len_a ← num.Mag.limb_len self
-    let len_b ← num.Mag.limb_len other
-    let max_len ← if len_a >= len_b
-                    then ok len_a
-                    else ok len_b
-    let (out, carry) ←
-      num.Mag.add_loop1 self other max_len (alloc.vec.Vec.new Std.U64) 0#u128
-        0#usize
-    let out1 ←
-      if carry > 0#u128
-      then
-        do
-        let parts ← num.split_u128 carry
-        alloc.vec.Vec.push out parts.lo
-      else ok out
-    num.Mag.from_limbs out1
+      if a < b
+      then ok num.Cmp.Less
+      else if a > b
+           then ok num.Cmp.Greater
+           else ok num.Cmp.Equal
+    | num.Mag.Wide _ => ok num.Cmp.Less
+  | num.Mag.Wide a =>
+    match other with
+    | num.Mag.Small _ => ok num.Cmp.Greater
+    | num.Mag.Wide b =>
+      let i := alloc.vec.Vec.len a.words
+      let i1 := alloc.vec.Vec.len b.words
+      if i < i1
+      then ok num.Cmp.Less
+      else
+        let i2 := alloc.vec.Vec.len a.words
+        let i3 := alloc.vec.Vec.len b.words
+        if i2 > i3
+        then ok num.Cmp.Greater
+        else
+          let idx := alloc.vec.Vec.len a.words
+          num.Mag.compare_loop a.words b.words idx
 
-/-- [exact::num::{exact::num::Q}::floor_decomp]:
-    Source: 'exact/src/num.rs', lines 830:4-867:5
+/-- [exact::num::{exact::num::Q}::floored]:
+    Source: 'exact/src/num.rs', lines 1034:4-1077:5
     Visibility: public -/
-def num.Q.floor_decomp (self : num.Q) : Result num.FloorDecomp := do
-  let m ← num.PosMag.as_mag self.denom
-  let dr ← num.Mag.div_rem self.numer m
-  match self.sign with
-  | num.Sign.NonNeg =>
-    let pm ← num.PosMag.Insts.CoreCloneClone.clone self.denom
-    ok
-      {
-        floor := { sign := num.Sign.NonNeg, mag := dr.quot },
-        rem := dr.rem,
-        den := pm
-      }
-  | num.Sign.Neg =>
-    let b ← num.Mag.is_zero dr.rem
+def num.Q.floored (self : num.Q) : Result num.Floored := do
+  match self with
+  | num.Q.Zero => ok { floor := num.Int.Zero, part := num.Part.Whole }
+  | num.Q.Of sign size =>
+    let m ← num.PosMag.as_mag size.numer
+    let parts ← num.Mag.div_rem m size.denom
+    let b ← num.Mag.is_zero parts.rem
     if b
     then
-      let b1 ← num.Mag.is_zero dr.quot
-      let s ← if b1
-                then ok num.Sign.NonNeg
-                else ok num.Sign.Neg
-      let m1 ← num.Mag.zero
-      let pm ← num.PosMag.Insts.CoreCloneClone.clone self.denom
-      ok { floor := { sign := s, mag := dr.quot }, rem := m1, den := pm }
+      let i ← num.Int.of sign parts.quot
+      ok { floor := i, part := num.Part.Whole }
     else
-      let m1 ← num.Mag.one
-      let m2 ← num.Mag.add dr.quot m1
-      let m3 ← num.Mag.sub_ge m dr.rem
-      let pm ← num.PosMag.Insts.CoreCloneClone.clone self.denom
-      ok { floor := { sign := num.Sign.Neg, mag := m2 }, rem := m3, den := pm }
+      let m1 ← num.Mag.add parts.rem parts.rem
+      let m2 ← num.PosMag.as_mag size.denom
+      let against_half ← num.Mag.compare m1 m2
+      match sign with
+      | num.Sign.Pos =>
+        let i ← num.Int.of num.Sign.Pos parts.quot
+        match against_half with
+        | num.Cmp.Less => ok { floor := i, part := num.Part.UnderHalf }
+        | num.Cmp.Equal => ok { floor := i, part := num.Part.Half }
+        | num.Cmp.Greater => ok { floor := i, part := num.Part.OverHalf }
+      | num.Sign.Neg =>
+        let pm ← num.PosMag.one
+        let pm1 ← num.PosMag.plus pm parts.quot
+        match against_half with
+        | num.Cmp.Less =>
+          ok
+            { floor := (num.Int.Of num.Sign.Neg pm1), part := num.Part.OverHalf
+            }
+        | num.Cmp.Equal =>
+          ok { floor := (num.Int.Of num.Sign.Neg pm1), part := num.Part.Half }
+        | num.Cmp.Greater =>
+          ok
+            {
+              floor := (num.Int.Of num.Sign.Neg pm1),
+              part := num.Part.UnderHalf
+            }
 
-/-- [exact::num::{exact::num::Q}::is_zero]:
-    Source: 'exact/src/num.rs', lines 701:4-703:5
-    Visibility: public -/
-def num.Q.is_zero (self : num.Q) : Result Bool := do
-  num.Mag.is_zero self.numer
-
-/-- [exact::num::{exact::num::Mag}::mul]: loop body 0:
-    Source: 'exact/src/num.rs', lines 356:16-359:17
-    Visibility: public -/
-@[rust_loop_body]
-def num.Mag.mul_loop0.body
-  (total_len : Std.Usize) (out : alloc.vec.Vec Std.U64) (z : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.Usize) (alloc.vec.Vec
-    Std.U64))
-  := do
-  if z < total_len
-  then
-    let out1 ← alloc.vec.Vec.push out 0#u64
-    let z1 ← z + 1#usize
-    ok (cont (out1, z1))
-  else ok (done out)
-
-/-- [exact::num::{exact::num::Mag}::mul]: loop 0:
-    Source: 'exact/src/num.rs', lines 356:16-359:17
-    Visibility: public -/
-@[rust_loop]
-def num.Mag.mul_loop0
-  (total_len : Std.Usize) (out : alloc.vec.Vec Std.U64) (z : Std.Usize) :
-  Result (alloc.vec.Vec Std.U64)
-  := do
-  loop
-    (fun (out1, z1) => num.Mag.mul_loop0.body total_len out1 z1)
-    (out, z)
-
-/-- [exact::num::{exact::num::Mag}::mul]: loop body 2:
-    Source: 'exact/src/num.rs', lines 365:20-372:21
+/-- [exact::num::{exact::num::Mag}::mul]: loop body 1:
+    Source: 'exact/src/num.rs', lines 403:20-410:21
     Visibility: public -/
 @[rust_loop_body]
-def num.Mag.mul_loop1_loop0.body
-  (v : alloc.vec.Vec Std.U64) (len_b : Std.Usize) (i : Std.Usize)
-  (a_i : Std.U128) (out : alloc.vec.Vec Std.U64) (carry : Std.U128)
-  (j : Std.Usize) :
+def num.Mag.mul_loop0_loop0.body
+  (l : num.Limbs) (len_b : Std.Usize) (i : Std.Usize) (a_i : Std.U128)
+  (out : alloc.vec.Vec Std.U64) (carry : Std.U128) (j : Std.Usize) :
   Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.U128 × Std.Usize)
     ((alloc.vec.Vec Std.U64) × Std.U128))
   := do
   if j < len_b
   then
-    let i1 ← num.Mag.limb_at (num.Mag.Wide v) j
+    let i1 ← num.Mag.limb_at (num.Mag.Wide l) j
     let b_j ← lift (core.convert.num.FromU128U64.from i1)
     let i2 ← a_i * b_j
     let i3 ← i + j
@@ -1292,92 +1096,64 @@ def num.Mag.mul_loop1_loop0.body
     ok (cont (out1, carry1, j1))
   else ok (done (out, carry))
 
-/-- [exact::num::{exact::num::Mag}::mul]: loop 2:
-    Source: 'exact/src/num.rs', lines 365:20-372:21
+/-- [exact::num::{exact::num::Mag}::mul]: loop 1:
+    Source: 'exact/src/num.rs', lines 403:20-410:21
     Visibility: public -/
 @[rust_loop]
-def num.Mag.mul_loop1_loop0
-  (v : alloc.vec.Vec Std.U64) (len_b : Std.Usize) (out : alloc.vec.Vec Std.U64)
+def num.Mag.mul_loop0_loop0
+  (l : num.Limbs) (len_b : Std.Usize) (out : alloc.vec.Vec Std.U64)
   (i : Std.Usize) (a_i : Std.U128) (carry : Std.U128) (j : Std.Usize) :
   Result ((alloc.vec.Vec Std.U64) × Std.U128)
   := do
   loop
-    (fun (out1, carry1, j1) => num.Mag.mul_loop1_loop0.body v len_b i a_i out1
+    (fun (out1, carry1, j1) => num.Mag.mul_loop0_loop0.body l len_b i a_i out1
       carry1 j1)
     (out, carry, j)
 
-/-- [exact::num::{exact::num::Mag}::mul]: loop body 1:
-    Source: 'exact/src/num.rs', lines 361:16-376:17
+/-- [exact::num::{exact::num::Mag}::mul]: loop body 0:
+    Source: 'exact/src/num.rs', lines 399:16-413:17
     Visibility: public -/
 @[rust_loop_body]
-def num.Mag.mul_loop1.body
-  (i : Std.U64) (v : alloc.vec.Vec Std.U64) (len_a : Std.Usize)
-  (len_b : Std.Usize) (out : alloc.vec.Vec Std.U64) (i1 : Std.Usize) :
+def num.Mag.mul_loop0.body
+  (a : Std.U64) (l : num.Limbs) (len_a : Std.Usize) (len_b : Std.Usize)
+  (out : alloc.vec.Vec Std.U64) (i : Std.Usize) :
   Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.Usize) (alloc.vec.Vec
     Std.U64))
   := do
-  if i1 < len_a
+  if i < len_a
   then
-    let i2 ← num.Mag.limb_at (num.Mag.Small i) i1
-    let a_i ← lift (core.convert.num.FromU128U64.from i2)
+    let i1 ← num.Mag.limb_at (num.Mag.Small a) i
+    let a_i ← lift (core.convert.num.FromU128U64.from i1)
     let (out1, carry) ←
-      num.Mag.mul_loop1_loop0 v len_b out i1 a_i 0#u128 0#usize
-    let parts ← num.split_u128 carry
-    let i3 ← i1 + len_b
+      num.Mag.mul_loop0_loop0 l len_b out i a_i 0#u128 0#usize
+    let up ← num.split_u128 carry
+    let i2 ← i + len_b
     let (_, index_mut_back) ←
       alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice Std.U64)
-        out1 i3
-    let i4 ← i1 + 1#usize
-    let out2 := index_mut_back parts.lo
-    ok (cont (out2, i4))
+        out1 i2
+    let i3 ← i + 1#usize
+    let out2 := index_mut_back up.lo
+    ok (cont (out2, i3))
   else ok (done out)
 
-/-- [exact::num::{exact::num::Mag}::mul]: loop 1:
-    Source: 'exact/src/num.rs', lines 361:16-376:17
+/-- [exact::num::{exact::num::Mag}::mul]: loop 0:
+    Source: 'exact/src/num.rs', lines 399:16-413:17
     Visibility: public -/
 @[rust_loop]
-def num.Mag.mul_loop1
-  (i : Std.U64) (v : alloc.vec.Vec Std.U64) (len_a : Std.Usize)
-  (len_b : Std.Usize) (out : alloc.vec.Vec Std.U64) (i1 : Std.Usize) :
+def num.Mag.mul_loop0
+  (a : Std.U64) (l : num.Limbs) (len_a : Std.Usize) (len_b : Std.Usize)
+  (out : alloc.vec.Vec Std.U64) (i : Std.Usize) :
   Result (alloc.vec.Vec Std.U64)
   := do
   loop
-    (fun (out1, i2) => num.Mag.mul_loop1.body i v len_a len_b out1 i2)
-    (out, i1)
+    (fun (out1, i1) => num.Mag.mul_loop0.body a l len_a len_b out1 i1)
+    (out, i)
 
 /-- [exact::num::{exact::num::Mag}::mul]: loop body 3:
-    Source: 'exact/src/num.rs', lines 356:16-359:17
+    Source: 'exact/src/num.rs', lines 403:20-410:21
     Visibility: public -/
 @[rust_loop_body]
-def num.Mag.mul_loop2.body
-  (total_len : Std.Usize) (out : alloc.vec.Vec Std.U64) (z : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.Usize) (alloc.vec.Vec
-    Std.U64))
-  := do
-  if z < total_len
-  then
-    let out1 ← alloc.vec.Vec.push out 0#u64
-    let z1 ← z + 1#usize
-    ok (cont (out1, z1))
-  else ok (done out)
-
-/-- [exact::num::{exact::num::Mag}::mul]: loop 3:
-    Source: 'exact/src/num.rs', lines 356:16-359:17
-    Visibility: public -/
-@[rust_loop]
-def num.Mag.mul_loop2
-  (total_len : Std.Usize) (out : alloc.vec.Vec Std.U64) (z : Std.Usize) :
-  Result (alloc.vec.Vec Std.U64)
-  := do
-  loop
-    (fun (out1, z1) => num.Mag.mul_loop2.body total_len out1 z1)
-    (out, z)
-
-/-- [exact::num::{exact::num::Mag}::mul]: loop body 5:
-    Source: 'exact/src/num.rs', lines 365:20-372:21
-    Visibility: public -/
-@[rust_loop_body]
-def num.Mag.mul_loop3_loop0.body
+def num.Mag.mul_loop1_loop0.body
   (other : num.Mag) (len_b : Std.Usize) (i : Std.Usize) (a_i : Std.U128)
   (out : alloc.vec.Vec Std.U64) (carry : Std.U128) (j : Std.Usize) :
   Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.U128 × Std.Usize)
@@ -1405,61 +1181,61 @@ def num.Mag.mul_loop3_loop0.body
     ok (cont (out1, carry1, j1))
   else ok (done (out, carry))
 
-/-- [exact::num::{exact::num::Mag}::mul]: loop 5:
-    Source: 'exact/src/num.rs', lines 365:20-372:21
+/-- [exact::num::{exact::num::Mag}::mul]: loop 3:
+    Source: 'exact/src/num.rs', lines 403:20-410:21
     Visibility: public -/
 @[rust_loop]
-def num.Mag.mul_loop3_loop0
+def num.Mag.mul_loop1_loop0
   (other : num.Mag) (len_b : Std.Usize) (out : alloc.vec.Vec Std.U64)
   (i : Std.Usize) (a_i : Std.U128) (carry : Std.U128) (j : Std.Usize) :
   Result ((alloc.vec.Vec Std.U64) × Std.U128)
   := do
   loop
-    (fun (out1, carry1, j1) => num.Mag.mul_loop3_loop0.body other len_b i a_i
+    (fun (out1, carry1, j1) => num.Mag.mul_loop1_loop0.body other len_b i a_i
       out1 carry1 j1)
     (out, carry, j)
 
-/-- [exact::num::{exact::num::Mag}::mul]: loop body 4:
-    Source: 'exact/src/num.rs', lines 361:16-376:17
+/-- [exact::num::{exact::num::Mag}::mul]: loop body 2:
+    Source: 'exact/src/num.rs', lines 399:16-413:17
     Visibility: public -/
 @[rust_loop_body]
-def num.Mag.mul_loop3.body
-  (v : alloc.vec.Vec Std.U64) (other : num.Mag) (len_a : Std.Usize)
-  (len_b : Std.Usize) (out : alloc.vec.Vec Std.U64) (i : Std.Usize) :
+def num.Mag.mul_loop1.body
+  (l : num.Limbs) (other : num.Mag) (len_a : Std.Usize) (len_b : Std.Usize)
+  (out : alloc.vec.Vec Std.U64) (i : Std.Usize) :
   Result (ControlFlow ((alloc.vec.Vec Std.U64) × Std.Usize) (alloc.vec.Vec
     Std.U64))
   := do
   if i < len_a
   then
-    let i1 ← num.Mag.limb_at (num.Mag.Wide v) i
+    let i1 ← num.Mag.limb_at (num.Mag.Wide l) i
     let a_i ← lift (core.convert.num.FromU128U64.from i1)
     let (out1, carry) ←
-      num.Mag.mul_loop3_loop0 other len_b out i a_i 0#u128 0#usize
-    let parts ← num.split_u128 carry
+      num.Mag.mul_loop1_loop0 other len_b out i a_i 0#u128 0#usize
+    let up ← num.split_u128 carry
     let i2 ← i + len_b
     let (_, index_mut_back) ←
       alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice Std.U64)
         out1 i2
     let i3 ← i + 1#usize
-    let out2 := index_mut_back parts.lo
+    let out2 := index_mut_back up.lo
     ok (cont (out2, i3))
   else ok (done out)
 
-/-- [exact::num::{exact::num::Mag}::mul]: loop 4:
-    Source: 'exact/src/num.rs', lines 361:16-376:17
+/-- [exact::num::{exact::num::Mag}::mul]: loop 2:
+    Source: 'exact/src/num.rs', lines 399:16-413:17
     Visibility: public -/
 @[rust_loop]
-def num.Mag.mul_loop3
-  (v : alloc.vec.Vec Std.U64) (other : num.Mag) (len_a : Std.Usize)
-  (len_b : Std.Usize) (out : alloc.vec.Vec Std.U64) (i : Std.Usize) :
+def num.Mag.mul_loop1
+  (l : num.Limbs) (other : num.Mag) (len_a : Std.Usize) (len_b : Std.Usize)
+  (out : alloc.vec.Vec Std.U64) (i : Std.Usize) :
   Result (alloc.vec.Vec Std.U64)
   := do
   loop
-    (fun (out1, i1) => num.Mag.mul_loop3.body v other len_a len_b out1 i1)
+    (fun (out1, i1) => num.Mag.mul_loop1.body l other len_a len_b out1 i1)
     (out, i)
 
 /-- [exact::num::{exact::num::Mag}::mul]:
-    Source: 'exact/src/num.rs', lines 339:4-380:5
+    Source: 'exact/src/num.rs', lines 384:4-417:5
     Visibility: public -/
 def num.Mag.mul (self : num.Mag) (other : num.Mag) : Result num.Mag := do
   let b ← num.Mag.is_zero self
@@ -1476,212 +1252,260 @@ def num.Mag.mul (self : num.Mag) (other : num.Mag) : Result num.Mag := do
         | num.Mag.Small b2 =>
           let i ← lift (core.convert.num.FromU128U64.from a)
           let i1 ← lift (core.convert.num.FromU128U64.from b2)
-          let prod ← i * i1
-          num.Mag.from_u128 prod
-        | num.Mag.Wide v =>
+          let i2 ← i * i1
+          num.Mag.from_u128 i2
+        | num.Mag.Wide l =>
           let len_a ← num.Mag.limb_len self
           let len_b ← num.Mag.limb_len other
-          let total_len ← len_a + len_b
-          let out ←
-            num.Mag.mul_loop0 total_len (alloc.vec.Vec.new Std.U64) 0#usize
-          let out1 ← num.Mag.mul_loop1 a v len_a len_b out 0#usize
+          let i ← len_a + len_b
+          let out ← num.zeros i
+          let out1 ← num.Mag.mul_loop0 a l len_a len_b out 0#usize
           num.Mag.from_limbs out1
-      | num.Mag.Wide v =>
+      | num.Mag.Wide l =>
         let other1 ←
           match other with
           | num.Mag.Small _ => ok other
           | num.Mag.Wide _ => ok other
         let len_a ← num.Mag.limb_len self
         let len_b ← num.Mag.limb_len other1
-        let total_len ← len_a + len_b
-        let out ←
-          num.Mag.mul_loop2 total_len (alloc.vec.Vec.new Std.U64) 0#usize
-        let out1 ← num.Mag.mul_loop3 v other1 len_a len_b out 0#usize
+        let i ← len_a + len_b
+        let out ← num.zeros i
+        let out1 ← num.Mag.mul_loop1 l other1 len_a len_b out 0#usize
         num.Mag.from_limbs out1
 
 /-- [exact::num::{exact::num::PosMag}::mul]:
-    Source: 'exact/src/num.rs', lines 561:4-565:5
+    Source: 'exact/src/num.rs', lines 560:4-564:5
     Visibility: public -/
 def num.PosMag.mul
   (self : num.PosMag) (other : num.PosMag) : Result num.PosMag := do
   let m ← num.Mag.mul self.mag other.mag
   ok { mag := m }
 
-/-- [exact::num::{exact::num::Sign}::combine]:
-    Source: 'exact/src/num.rs', lines 40:4-47:5
+/-- [exact::num::descend]:
+    Source: 'exact/src/num.rs', lines 683:0-746:1 -/
+def num.descend («at» : num.Descent) : Result num.Descended := do
+  let m ← num.PosMag.as_mag «at».x
+  let m1 ← num.PosMag.as_mag «at».y
+  let i ← num.Mag.difference m m1
+  match i with
+  | num.Int.Zero =>
+    let pm ← num.PosMag.plus «at».a «at».b
+    let pm1 ← num.PosMag.plus «at».e «at».c
+    ok (num.Descended.Lowest { numer := pm, denom := pm1 })
+  | num.Int.Of sign over =>
+    match sign with
+    | num.Sign.Pos =>
+      let m2 ← num.PosMag.as_mag over
+      let parts ← num.Mag.div_rem m2 «at».y
+      let pm ← num.PosMag.one
+      let times ← num.PosMag.plus pm parts.quot
+      let pm1 ← num.PosMag.mul «at».a times
+      let b_next ← num.PosMag.plus pm1 «at».b
+      let m3 ← num.PosMag.as_mag times
+      let m4 ← num.Mag.mul «at».c m3
+      let e_next ← num.PosMag.plus «at».e m4
+      let o ← num.PosMag.from_mag parts.rem
+      match o with
+      | none => ok (num.Descended.Lowest { numer := b_next, denom := e_next })
+      | some rest =>
+        let m5 ← num.PosMag.into_mag b_next
+        ok (num.Descended.Further
+          { «at» with x := rest, b := m5, e := e_next })
+    | num.Sign.Neg =>
+      let m2 ← num.PosMag.as_mag over
+      let parts ← num.Mag.div_rem m2 «at».x
+      let pm ← num.PosMag.one
+      let times ← num.PosMag.plus pm parts.quot
+      let m3 ← num.PosMag.as_mag times
+      let m4 ← num.Mag.mul «at».b m3
+      let a_next ← num.PosMag.plus «at».a m4
+      let pm1 ← num.PosMag.mul «at».e times
+      let c_next ← num.PosMag.plus pm1 «at».c
+      let o ← num.PosMag.from_mag parts.rem
+      match o with
+      | none => ok (num.Descended.Lowest { numer := a_next, denom := c_next })
+      | some rest =>
+        let m5 ← num.PosMag.into_mag c_next
+        ok (num.Descended.Further
+          { «at» with y := rest, a := a_next, c := m5 })
+
+/-- [exact::num::{exact::num::PosQ}::of]: loop body 0:
+    Source: 'exact/src/num.rs', lines 759:8-764:9
     Visibility: public -/
-def num.Sign.combine
-  (self : num.Sign) (other : num.Sign) : Result num.Sign := do
+@[rust_loop_body]
+def num.PosQ.of_loop.body
+  («at» : num.Descent) : Result (ControlFlow num.Descent num.PosQ) := do
+  let d ← num.descend «at»
+  match d with
+  | num.Descended.Further next => ok (cont next)
+  | num.Descended.Lowest pq => ok (done pq)
+
+/-- [exact::num::{exact::num::PosQ}::of]: loop 0:
+    Source: 'exact/src/num.rs', lines 759:8-764:9
+    Visibility: public -/
+@[rust_loop]
+def num.PosQ.of_loop («at» : num.Descent) : Result num.PosQ := do
+  loop
+    (fun at1 => num.PosQ.of_loop.body at1)
+    «at»
+
+/-- [exact::num::{exact::num::PosQ}::of]:
+    Source: 'exact/src/num.rs', lines 750:4-765:5
+    Visibility: public -/
+def num.PosQ.of
+  (numer : num.PosMag) (denom : num.PosMag) : Result num.PosQ := do
+  let pm ← num.PosMag.one
+  let m ← num.Mag.zero
+  num.PosQ.of_loop { x := numer, y := denom, a := pm, b := m, c := m, e := pm }
+
+/-- [exact::num::{exact::num::PosQ}::times]:
+    Source: 'exact/src/num.rs', lines 803:4-805:5
+    Visibility: public -/
+def num.PosQ.times (self : num.PosQ) (other : num.PosQ) : Result num.PosQ := do
+  let pm ← num.PosMag.mul self.numer other.numer
+  let pm1 ← num.PosMag.mul self.denom other.denom
+  num.PosQ.of pm pm1
+
+/-- [exact::num::{exact::num::Sign}::times]:
+    Source: 'exact/src/num.rs', lines 60:4-67:5
+    Visibility: public -/
+def num.Sign.times (self : num.Sign) (other : num.Sign) : Result num.Sign := do
   match self with
-  | num.Sign.NonNeg =>
+  | num.Sign.Pos =>
     match other with
-    | num.Sign.NonNeg => ok num.Sign.NonNeg
+    | num.Sign.Pos => ok num.Sign.Pos
     | num.Sign.Neg => ok num.Sign.Neg
   | num.Sign.Neg =>
     match other with
-    | num.Sign.NonNeg => ok num.Sign.Neg
-    | num.Sign.Neg => ok num.Sign.NonNeg
+    | num.Sign.Pos => ok num.Sign.Neg
+    | num.Sign.Neg => ok num.Sign.Pos
 
-/-- [exact::num::{exact::num::Q}::div_or]:
-    Source: 'exact/src/num.rs', lines 814:4-827:5
+/-- [exact::num::{exact::num::Q}::scaled]:
+    Source: 'exact/src/num.rs', lines 1010:4-1018:5
     Visibility: public -/
-def num.Q.div_or
-  (self : num.Q) (divisor : num.Q) (on_zero : num.Q) : Result num.Q := do
-  let m ← num.Mag.Insts.CoreCloneClone.clone divisor.numer
-  let o ← num.PosMag.from_mag m
-  match o with
-  | none => num.Q.Insts.CoreCloneClone.clone on_zero
-  | some div_num_pos =>
-    let b ← num.Q.is_zero self
-    if b
-    then num.Q.zero
-    else
-      let sign ← num.Sign.combine self.sign divisor.sign
-      let m1 ← num.PosMag.as_mag divisor.denom
-      let numer ← num.Mag.mul self.numer m1
-      let denom ← num.PosMag.mul self.denom div_num_pos
-      num.Q.from_ratio sign numer denom
+def num.Q.scaled
+  (self : num.Q) (by_sign : num.Sign) («by» : num.PosQ) : Result num.Q := do
+  match self with
+  | num.Q.Zero => ok num.Q.Zero
+  | num.Q.Of sign size =>
+    let s ← num.Sign.times sign by_sign
+    let pq ← num.PosQ.times size «by»
+    ok (num.Q.Of s pq)
 
-/-- [exact::num::{exact::num::Q}::mul]:
-    Source: 'exact/src/num.rs', lines 802:4-810:5
+/-- [exact::num::{impl core::clone::Clone for exact::num::PosMag}::clone]:
+    Source: 'exact/src/num.rs', lines 505:9-505:14
     Visibility: public -/
-def num.Q.mul (self : num.Q) (other : num.Q) : Result num.Q := do
-  let b ← num.Q.is_zero self
-  if b
-  then num.Q.zero
-  else
-    let b1 ← num.Q.is_zero other
-    if b1
-    then num.Q.zero
-    else
-      let sign ← num.Sign.combine self.sign other.sign
-      let numer ← num.Mag.mul self.numer other.numer
-      let denom ← num.PosMag.mul self.denom other.denom
-      num.Q.from_ratio sign numer denom
-
-/-- [exact::num::{exact::num::SignedInt}::to_q]:
-    Source: 'exact/src/num.rs', lines 615:4-625:5
-    Visibility: public -/
-def num.SignedInt.to_q (self : num.SignedInt) : Result num.Q := do
-  let b ← num.Mag.is_zero self.mag
-  let s ← if b
-            then ok num.Sign.NonNeg
-            else ok self.sign
+def num.PosMag.Insts.CoreCloneClone.clone
+  (self : num.PosMag) : Result num.PosMag := do
   let m ← num.Mag.Insts.CoreCloneClone.clone self.mag
+  ok { mag := m }
+
+/-- [exact::num::{exact::num::PosQ}::reciprocal]:
+    Source: 'exact/src/num.rs', lines 796:4-801:5
+    Visibility: public -/
+def num.PosQ.reciprocal (self : num.PosQ) : Result num.PosQ := do
+  let pm ← num.PosMag.Insts.CoreCloneClone.clone self.denom
+  let pm1 ← num.PosMag.Insts.CoreCloneClone.clone self.numer
+  ok { numer := pm, denom := pm1 }
+
+/-- [exact::num::{exact::num::Q}::over]:
+    Source: 'exact/src/num.rs', lines 1029:4-1031:5
+    Visibility: public -/
+def num.Q.over
+  (self : num.Q) (by_sign : num.Sign) («by» : num.PosQ) : Result num.Q := do
+  let pq ← num.PosQ.reciprocal «by»
+  num.Q.scaled self by_sign pq
+
+/-- [exact::num::{exact::num::PosQ}::whole]:
+    Source: 'exact/src/num.rs', lines 768:4-773:5
+    Visibility: public -/
+def num.PosQ.whole (numer : num.PosMag) : Result num.PosQ := do
   let pm ← num.PosMag.one
-  ok { sign := s, numer := m, denom := pm }
+  ok { numer, denom := pm }
 
-/-- [exact::num::{exact::num::SignedInt}::zero]:
-    Source: 'exact/src/num.rs', lines 585:4-590:5
+/-- [exact::num::{exact::num::Int}::to_q]:
+    Source: 'exact/src/num.rs', lines 642:4-650:5
     Visibility: public -/
-def num.SignedInt.zero : Result num.SignedInt := do
-  let m ← num.Mag.zero
-  ok { sign := num.Sign.NonNeg, mag := m }
+def num.Int.to_q (self : num.Int) : Result num.Q := do
+  match self with
+  | num.Int.Zero => ok num.Q.Zero
+  | num.Int.Of sign mag =>
+    let pm ← num.PosMag.Insts.CoreCloneClone.clone mag
+    let pq ← num.PosQ.whole pm
+    ok (num.Q.Of sign pq)
 
-/-- [exact::num::{exact::num::SignedInt}::add_one]:
-    Source: 'exact/src/num.rs', lines 596:4-613:5
+/-- [exact::num::{exact::num::Int}::plus]:
+    Source: 'exact/src/num.rs', lines 598:4-609:5
     Visibility: public -/
-def num.SignedInt.add_one (self : num.SignedInt) : Result num.SignedInt := do
-  match self.sign with
-  | num.Sign.NonNeg =>
-    let m ← num.Mag.one
-    let m1 ← num.Mag.add self.mag m
-    ok { sign := num.Sign.NonNeg, mag := m1 }
-  | num.Sign.Neg =>
-    let b ← num.Mag.is_one self.mag
-    if b
-    then num.SignedInt.zero
-    else
-      let m ← num.Mag.one
-      let m1 ← num.Mag.sub_ge self.mag m
-      ok { sign := num.Sign.Neg, mag := m1 }
+def num.Int.plus (self : num.Int) (more : num.Mag) : Result num.Int := do
+  match self with
+  | num.Int.Zero =>
+    let m ← num.Mag.Insts.CoreCloneClone.clone more
+    num.Int.of num.Sign.Pos m
+  | num.Int.Of sign mag =>
+    match sign with
+    | num.Sign.Pos =>
+      let pm ← num.PosMag.plus mag more
+      ok (num.Int.Of num.Sign.Pos pm)
+    | num.Sign.Neg => let m ← num.PosMag.as_mag mag
+                      num.Mag.difference more m
+
+/-- [exact::num::{exact::num::Int}::plus_one]:
+    Source: 'exact/src/num.rs', lines 611:4-613:5
+    Visibility: public -/
+def num.Int.plus_one (self : num.Int) : Result num.Int := do
+  let m ← num.Mag.one
+  num.Int.plus self m
 
 /-- [exact::num::{exact::num::Mag}::is_even]:
-    Source: 'exact/src/num.rs', lines 167:4-178:5
+    Source: 'exact/src/num.rs', lines 223:4-228:5
     Visibility: public -/
 def num.Mag.is_even (self : num.Mag) : Result Bool := do
   match self with
   | num.Mag.Small value => let i ← lift (value &&& 1#u64)
                            ok (i = 0#u64)
   | num.Mag.Wide limbs =>
-    let b ← alloc.vec.Vec.is_empty limbs
-    if b
-    then ok true
-    else
-      let i ←
-        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64)
-          limbs 0#usize
-      let i1 ← lift (i &&& 1#u64)
-      ok (i1 = 0#u64)
+    let i ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64)
+        limbs.words 0#usize
+    let i1 ← lift (i &&& 1#u64)
+    ok (i1 = 0#u64)
 
-/-- [exact::num::{exact::num::SignedInt}::is_even]:
-    Source: 'exact/src/num.rs', lines 592:4-594:5
+/-- [exact::num::{exact::num::Int}::is_even]:
+    Source: 'exact/src/num.rs', lines 590:4-595:5
     Visibility: public -/
-def num.SignedInt.is_even (self : num.SignedInt) : Result Bool := do
-  num.Mag.is_even self.mag
-
-/-- [exact::num::{exact::num::Mag}::from_u64]:
-    Source: 'exact/src/num.rs', lines 106:4-108:5
-    Visibility: public -/
-def num.Mag.from_u64 (value : Std.U64) : Result num.Mag := do
-  ok (num.Mag.Small value)
+def num.Int.is_even (self : num.Int) : Result Bool := do
+  match self with
+  | num.Int.Zero => ok true
+  | num.Int.Of _ mag => let m ← num.PosMag.as_mag mag
+                        num.Mag.is_even m
 
 /-- [exact::amount::{exact::amount::Rounding}::apply]:
-    Source: 'exact/src/amount.rs', lines 63:4-98:5
+    Source: 'exact/src/amount.rs', lines 73:4-81:5
     Visibility: public -/
 def amount.Rounding.apply
-  (self : amount.Rounding) (quantum : amount.Quantum) (x : num.Q) :
+  (self : amount.Rounding) (quantum : num.PosQ) (x : num.Q) :
   Result num.Q
   := do
-  let q ← amount.Quantum.impl.value quantum
-  let q1 ← num.Q.zero
-  let scaled ← num.Q.div_or x q q1
-  let decomp ← num.Q.floor_decomp scaled
-  let steps ←
-    match self with
-    | amount.Rounding.Down => ok decomp.floor
-    | amount.Rounding.Up =>
-      do
-      let b ← num.Mag.is_zero decomp.rem
-      if b
-      then ok decomp.floor
-      else num.SignedInt.add_one decomp.floor
-    | amount.Rounding.HalfUp =>
-      do
-      let m ← num.Mag.from_u64 2#u64
-      let twice_rem ← num.Mag.mul decomp.rem m
-      let m1 ← num.PosMag.as_mag decomp.den
-      let c ← num.Mag.compare twice_rem m1
-      match c with
-      | num.Cmp.Less => ok decomp.floor
-      | num.Cmp.Equal => num.SignedInt.add_one decomp.floor
-      | num.Cmp.Greater => num.SignedInt.add_one decomp.floor
-    | amount.Rounding.HalfEven =>
-      do
-      let m ← num.Mag.from_u64 2#u64
-      let twice_rem ← num.Mag.mul decomp.rem m
-      let m1 ← num.PosMag.as_mag decomp.den
-      let c ← num.Mag.compare twice_rem m1
-      match c with
-      | num.Cmp.Less => ok decomp.floor
-      | num.Cmp.Equal =>
-        let b ← num.SignedInt.is_even decomp.floor
-        if b
-        then ok decomp.floor
-        else num.SignedInt.add_one decomp.floor
-      | num.Cmp.Greater => num.SignedInt.add_one decomp.floor
-  let q2 ← num.SignedInt.to_q steps
-  num.Q.mul q q2
+  let q ← num.Q.over x num.Sign.Pos quantum
+  let floored ← num.Q.floored q
+  let b ← num.Int.is_even floored.floor
+  let b1 ← amount.Rounding.goes_up self floored.part b
+  let steps ← if b1
+                then num.Int.plus_one floored.floor
+                else ok floored.floor
+  let q1 ← num.Int.to_q steps
+  num.Q.scaled q1 num.Sign.Pos quantum
 
 /-- [exact::amount::{impl core::clone::Clone for exact::amount::LegCombine}::clone]:
-    Source: 'exact/src/amount.rs', lines 102:9-102:14
+    Source: 'exact/src/amount.rs', lines 85:9-85:14
     Visibility: public -/
 def amount.LegCombine.Insts.CoreCloneClone.clone
   (self : amount.LegCombine) : Result amount.LegCombine := do
   ok self
 
 /-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::LegCombine}]
-    Source: 'exact/src/amount.rs', lines 102:9-102:14 -/
+    Source: 'exact/src/amount.rs', lines 85:9-85:14 -/
 @[reducible]
 def amount.LegCombine.Insts.CoreCloneClone : core.clone.Clone amount.LegCombine
   := {
@@ -1689,7 +1513,7 @@ def amount.LegCombine.Insts.CoreCloneClone : core.clone.Clone amount.LegCombine
 }
 
 /-- Trait implementation: [exact::amount::{impl core::marker::Copy for exact::amount::LegCombine}]
-    Source: 'exact/src/amount.rs', lines 102:16-102:20 -/
+    Source: 'exact/src/amount.rs', lines 85:16-85:20 -/
 @[reducible]
 def amount.LegCombine.Insts.CoreMarkerCopy : core.marker.Copy amount.LegCombine
   := {
@@ -1697,7 +1521,7 @@ def amount.LegCombine.Insts.CoreMarkerCopy : core.marker.Copy amount.LegCombine
 }
 
 /-- [exact::amount::{impl core::cmp::PartialEq<exact::amount::LegCombine> for exact::amount::LegCombine}::eq]:
-    Source: 'exact/src/amount.rs', lines 102:22-102:31
+    Source: 'exact/src/amount.rs', lines 85:22-85:31
     Visibility: public -/
 def amount.LegCombine.Insts.CoreCmpPartialEqLegCombine.eq
   (self : amount.LegCombine) (other : amount.LegCombine) : Result Bool := do
@@ -1706,7 +1530,7 @@ def amount.LegCombine.Insts.CoreCmpPartialEqLegCombine.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [exact::amount::{impl core::cmp::PartialEq<exact::amount::LegCombine> for exact::amount::LegCombine}]
-    Source: 'exact/src/amount.rs', lines 102:22-102:31 -/
+    Source: 'exact/src/amount.rs', lines 85:22-85:31 -/
 @[reducible]
 def amount.LegCombine.Insts.CoreCmpPartialEqLegCombine : core.cmp.PartialEq
   amount.LegCombine amount.LegCombine := {
@@ -1714,14 +1538,14 @@ def amount.LegCombine.Insts.CoreCmpPartialEqLegCombine : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::amount::{impl core::marker::StructuralPartialEq for exact::amount::LegCombine}]
-    Source: 'exact/src/amount.rs', lines 102:22-102:31 -/
+    Source: 'exact/src/amount.rs', lines 85:22-85:31 -/
 @[reducible]
 def amount.LegCombine.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq amount.LegCombine := {
 }
 
 /-- Trait implementation: [exact::amount::{impl core::cmp::Eq for exact::amount::LegCombine}]
-    Source: 'exact/src/amount.rs', lines 102:33-102:35 -/
+    Source: 'exact/src/amount.rs', lines 85:33-85:35 -/
 @[reducible]
 impl_def amount.LegCombine.Insts.CoreCmpEq : core.cmp.Eq amount.LegCombine := {
   partialEqInst := amount.LegCombine.Insts.CoreCmpPartialEqLegCombine
@@ -1729,84 +1553,136 @@ impl_def amount.LegCombine.Insts.CoreCmpEq : core.cmp.Eq amount.LegCombine := {
     amount.LegCombine.Insts.CoreCmpEq
 }
 
-/-- [exact::num::{exact::num::Mag}::sub_signed]:
-    Source: 'exact/src/num.rs', lines 321:4-336:5
+/-- [exact::num::{exact::num::Q}::mul]:
+    Source: 'exact/src/num.rs', lines 1020:4-1025:5
     Visibility: public -/
-def num.Mag.sub_signed
-  (self : num.Mag) (other : num.Mag) : Result num.SignedDiff := do
-  let c ← num.Mag.compare self other
-  match c with
-  | num.Cmp.Less =>
-    let m ← num.Mag.sub_ge other self
-    ok { sign := num.Sign.Neg, mag := m }
-  | num.Cmp.Equal =>
-    let m ← num.Mag.zero
-    ok { sign := num.Sign.NonNeg, mag := m }
-  | num.Cmp.Greater =>
-    let m ← num.Mag.sub_ge self other
-    ok { sign := num.Sign.NonNeg, mag := m }
+def num.Q.mul (self : num.Q) (other : num.Q) : Result num.Q := do
+  match other with
+  | num.Q.Zero => ok num.Q.Zero
+  | num.Q.Of sign size => num.Q.scaled self sign size
+
+/-- [exact::num::int_over]:
+    Source: 'exact/src/num.rs', lines 849:0-857:1 -/
+def num.int_over (numer : num.Int) (denom : num.PosMag) : Result num.Q := do
+  match numer with
+  | num.Int.Zero => ok num.Q.Zero
+  | num.Int.Of sign mag =>
+    let pq ← num.PosQ.of mag denom
+    ok (num.Q.Of sign pq)
+
+/-- [exact::num::{impl core::clone::Clone for exact::num::PosQ}::clone]:
+    Source: 'exact/src/num.rs', lines 654:9-654:14
+    Visibility: public -/
+def num.PosQ.Insts.CoreCloneClone.clone
+  (self : num.PosQ) : Result num.PosQ := do
+  let pm ← num.PosMag.Insts.CoreCloneClone.clone self.numer
+  let pm1 ← num.PosMag.Insts.CoreCloneClone.clone self.denom
+  ok { numer := pm, denom := pm1 }
+
+/-- [exact::num::{impl core::clone::Clone for exact::num::Sign}::clone]:
+    Source: 'exact/src/num.rs', lines 45:9-45:14
+    Visibility: public -/
+def num.Sign.Insts.CoreCloneClone.clone
+  (self : num.Sign) : Result num.Sign := do
+  ok self
+
+/-- [exact::num::{impl core::clone::Clone for exact::num::Q}::clone]:
+    Source: 'exact/src/num.rs', lines 822:9-822:14
+    Visibility: public -/
+def num.Q.Insts.CoreCloneClone.clone (self : num.Q) : Result num.Q := do
+  match self with
+  | num.Q.Zero => ok num.Q.Zero
+  | num.Q.Of __self_0 __self_1 =>
+    let s ← num.Sign.Insts.CoreCloneClone.clone __self_0
+    let pq ← num.PosQ.Insts.CoreCloneClone.clone __self_1
+    ok (num.Q.Of s pq)
 
 /-- [exact::num::{exact::num::Q}::add]:
-    Source: 'exact/src/num.rs', lines 772:4-794:5
+    Source: 'exact/src/num.rs', lines 972:4-1003:5
     Visibility: public -/
 def num.Q.add (self : num.Q) (other : num.Q) : Result num.Q := do
-  let b ← num.Q.is_zero self
-  if b
-  then num.Q.Insts.CoreCloneClone.clone other
-  else
-    let b1 ← num.Q.is_zero other
-    if b1
-    then num.Q.Insts.CoreCloneClone.clone self
-    else
-      let m ← num.PosMag.as_mag other.denom
-      let lhs ← num.Mag.mul self.numer m
-      let m1 ← num.PosMag.as_mag self.denom
-      let rhs ← num.Mag.mul other.numer m1
-      let common_den ← num.PosMag.mul self.denom other.denom
-      match self.sign with
-      | num.Sign.NonNeg =>
-        match other.sign with
-        | num.Sign.NonNeg =>
-          let m2 ← num.Mag.add lhs rhs
-          num.Q.from_ratio num.Sign.NonNeg m2 common_den
+  match self with
+  | num.Q.Zero => num.Q.Insts.CoreCloneClone.clone other
+  | num.Q.Of sign size =>
+    match other with
+    | num.Q.Zero => num.Q.Insts.CoreCloneClone.clone self
+    | num.Q.Of other_sign other_size =>
+      let left ← num.PosMag.mul size.numer other_size.denom
+      let right ← num.PosMag.mul other_size.numer size.denom
+      let common ← num.PosMag.mul size.denom other_size.denom
+      match sign with
+      | num.Sign.Pos =>
+        match other_sign with
+        | num.Sign.Pos =>
+          let m ← num.PosMag.as_mag right
+          let pm ← num.PosMag.plus left m
+          let pq ← num.PosQ.of pm common
+          ok (num.Q.Of num.Sign.Pos pq)
         | num.Sign.Neg =>
-          let diff ← num.Mag.sub_signed lhs rhs
-          num.Q.from_ratio diff.sign diff.mag common_den
+          let m ← num.PosMag.as_mag left
+          let m1 ← num.PosMag.as_mag right
+          let i ← num.Mag.difference m m1
+          num.int_over i common
       | num.Sign.Neg =>
-        match other.sign with
-        | num.Sign.NonNeg =>
-          let diff ← num.Mag.sub_signed rhs lhs
-          num.Q.from_ratio diff.sign diff.mag common_den
+        match other_sign with
+        | num.Sign.Pos =>
+          let m ← num.PosMag.as_mag right
+          let m1 ← num.PosMag.as_mag left
+          let i ← num.Mag.difference m m1
+          num.int_over i common
         | num.Sign.Neg =>
-          let m2 ← num.Mag.add lhs rhs
-          num.Q.from_ratio num.Sign.Neg m2 common_den
+          let m ← num.PosMag.as_mag right
+          let pm ← num.PosMag.plus left m
+          let pq ← num.PosQ.of pm common
+          ok (num.Q.Of num.Sign.Neg pq)
+
+/-- [exact::num::{exact::num::PosMag}::compare]:
+    Source: 'exact/src/num.rs', lines 555:4-557:5
+    Visibility: public -/
+def num.PosMag.compare
+  (self : num.PosMag) (other : num.PosMag) : Result num.Cmp := do
+  num.Mag.compare self.mag other.mag
+
+/-- [exact::num::{exact::num::PosQ}::compare]:
+    Source: 'exact/src/num.rs', lines 807:4-811:5
+    Visibility: public -/
+def num.PosQ.compare
+  (self : num.PosQ) (other : num.PosQ) : Result num.Cmp := do
+  let left ← num.PosMag.mul self.numer other.denom
+  let right ← num.PosMag.mul other.numer self.denom
+  num.PosMag.compare left right
 
 /-- [exact::num::{exact::num::Q}::compare]:
-    Source: 'exact/src/num.rs', lines 740:4-755:5
+    Source: 'exact/src/num.rs', lines 931:4-956:5
     Visibility: public -/
 def num.Q.compare (self : num.Q) (other : num.Q) : Result num.Cmp := do
-  match self.sign with
-  | num.Sign.NonNeg =>
-    match other.sign with
-    | num.Sign.NonNeg =>
-      let m ← num.PosMag.as_mag other.denom
-      let lhs ← num.Mag.mul self.numer m
-      let m1 ← num.PosMag.as_mag self.denom
-      let rhs ← num.Mag.mul other.numer m1
-      num.Mag.compare lhs rhs
-    | num.Sign.Neg => ok num.Cmp.Greater
-  | num.Sign.Neg =>
-    match other.sign with
-    | num.Sign.NonNeg => ok num.Cmp.Less
-    | num.Sign.Neg =>
-      let m ← num.PosMag.as_mag other.denom
-      let lhs ← num.Mag.mul self.numer m
-      let m1 ← num.PosMag.as_mag self.denom
-      let rhs ← num.Mag.mul other.numer m1
-      num.Mag.compare rhs lhs
+  match self with
+  | num.Q.Zero =>
+    match other with
+    | num.Q.Zero => ok num.Cmp.Equal
+    | num.Q.Of sign _ =>
+      match sign with
+      | num.Sign.Pos => ok num.Cmp.Less
+      | num.Sign.Neg => ok num.Cmp.Greater
+  | num.Q.Of sign size =>
+    match other with
+    | num.Q.Zero =>
+      match sign with
+      | num.Sign.Pos => ok num.Cmp.Greater
+      | num.Sign.Neg => ok num.Cmp.Less
+    | num.Q.Of other_sign other_size =>
+      match sign with
+      | num.Sign.Pos =>
+        match other_sign with
+        | num.Sign.Pos => num.PosQ.compare size other_size
+        | num.Sign.Neg => ok num.Cmp.Greater
+      | num.Sign.Neg =>
+        match other_sign with
+        | num.Sign.Pos => ok num.Cmp.Less
+        | num.Sign.Neg => num.PosQ.compare other_size size
 
 /-- [exact::num::{exact::num::Q}::max]:
-    Source: 'exact/src/num.rs', lines 764:4-769:5
+    Source: 'exact/src/num.rs', lines 965:4-970:5
     Visibility: public -/
 def num.Q.max (self : num.Q) (other : num.Q) : Result num.Q := do
   let c ← num.Q.compare self other
@@ -1816,7 +1692,7 @@ def num.Q.max (self : num.Q) (other : num.Q) : Result num.Q := do
   | num.Cmp.Greater => num.Q.Insts.CoreCloneClone.clone self
 
 /-- [exact::num::{exact::num::Q}::min]:
-    Source: 'exact/src/num.rs', lines 757:4-762:5
+    Source: 'exact/src/num.rs', lines 958:4-963:5
     Visibility: public -/
 def num.Q.min (self : num.Q) (other : num.Q) : Result num.Q := do
   let c ← num.Q.compare self other
@@ -1826,7 +1702,7 @@ def num.Q.min (self : num.Q) (other : num.Q) : Result num.Q := do
   | num.Cmp.Greater => num.Q.Insts.CoreCloneClone.clone other
 
 /-- [exact::amount::{exact::amount::LegCombine}::step]:
-    Source: 'exact/src/amount.rs', lines 111:4-118:5
+    Source: 'exact/src/amount.rs', lines 94:4-101:5
     Visibility: public -/
 def amount.LegCombine.step
   (self : amount.LegCombine) (acc : num.Q) (x : num.Q) : Result num.Q := do
@@ -1837,7 +1713,7 @@ def amount.LegCombine.step
   | amount.LegCombine.Greatest => num.Q.max acc x
 
 /-- [exact::amount::{exact::amount::LegCombine}::fold]: loop body 0:
-    Source: 'exact/src/amount.rs', lines 126:8-129:9
+    Source: 'exact/src/amount.rs', lines 110:8-113:9
     Visibility: public -/
 @[rust_loop_body]
 def amount.LegCombine.fold_loop.body
@@ -1855,7 +1731,7 @@ def amount.LegCombine.fold_loop.body
   else ok (done acc)
 
 /-- [exact::amount::{exact::amount::LegCombine}::fold]: loop 0:
-    Source: 'exact/src/amount.rs', lines 126:8-129:9
+    Source: 'exact/src/amount.rs', lines 110:8-113:9
     Visibility: public -/
 @[rust_loop]
 def amount.LegCombine.fold_loop
@@ -1868,7 +1744,7 @@ def amount.LegCombine.fold_loop
     (acc, i)
 
 /-- [exact::amount::{exact::amount::LegCombine}::fold]:
-    Source: 'exact/src/amount.rs', lines 120:4-131:5
+    Source: 'exact/src/amount.rs', lines 104:4-115:5
     Visibility: public -/
 def amount.LegCombine.fold
   (self : amount.LegCombine) (empty_value : num.Q) (items : Slice num.Q) :
@@ -1882,496 +1758,280 @@ def amount.LegCombine.fold
     let acc ← num.Q.Insts.CoreCloneClone.clone q
     amount.LegCombine.fold_loop self items acc 1#usize
 
-/-- [exact::amount::{impl core::clone::Clone for exact::amount::CauseInput}::clone]:
-    Source: 'exact/src/amount.rs', lines 135:9-135:14
+/-- [exact::text::{impl core::clone::Clone for exact::text::Text}::clone]:
+    Source: 'exact/src/text.rs', lines 10:9-10:14
     Visibility: public -/
-def amount.CauseInput.Insts.CoreCloneClone.clone
-  (self : amount.CauseInput) : Result amount.CauseInput := do
-  ok self
+def text.Text.Insts.CoreCloneClone.clone
+  (self : text.Text) : Result text.Text := do
+  let v ← alloc.vec.CloneVec.clone core.clone.CloneU8 self.bytes
+  ok { bytes := v }
 
-/-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::CauseInput}]
-    Source: 'exact/src/amount.rs', lines 135:9-135:14 -/
-@[reducible]
-def amount.CauseInput.Insts.CoreCloneClone : core.clone.Clone amount.CauseInput
-  := {
-  clone := amount.CauseInput.Insts.CoreCloneClone.clone
-}
-
-/-- Trait implementation: [exact::amount::{impl core::marker::Copy for exact::amount::CauseInput}]
-    Source: 'exact/src/amount.rs', lines 135:16-135:20 -/
-@[reducible]
-def amount.CauseInput.Insts.CoreMarkerCopy : core.marker.Copy amount.CauseInput
-  := {
-  cloneInst := amount.CauseInput.Insts.CoreCloneClone
-}
-
-/-- [exact::amount::{impl core::cmp::PartialEq<exact::amount::CauseInput> for exact::amount::CauseInput}::eq]:
-    Source: 'exact/src/amount.rs', lines 135:22-135:31
+/-- [exact::name::{impl core::clone::Clone for exact::name::Scoped}::clone]:
+    Source: 'exact/src/name.rs', lines 21:9-21:14
     Visibility: public -/
-def amount.CauseInput.Insts.CoreCmpPartialEqCauseInput.eq
-  (self : amount.CauseInput) (other : amount.CauseInput) : Result Bool := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  ok (self1 = other1)
+def name.Scoped.Insts.CoreCloneClone.clone
+  (self : name.Scoped) : Result name.Scoped := do
+  let t ← text.Text.Insts.CoreCloneClone.clone self.registry
+  let t1 ← text.Text.Insts.CoreCloneClone.clone self.code
+  ok { registry := t, code := t1 }
 
-/-- Trait implementation: [exact::amount::{impl core::cmp::PartialEq<exact::amount::CauseInput> for exact::amount::CauseInput}]
-    Source: 'exact/src/amount.rs', lines 135:22-135:31 -/
-@[reducible]
-def amount.CauseInput.Insts.CoreCmpPartialEqCauseInput : core.cmp.PartialEq
-  amount.CauseInput amount.CauseInput := {
-  eq := amount.CauseInput.Insts.CoreCmpPartialEqCauseInput.eq
-}
-
-/-- Trait implementation: [exact::amount::{impl core::marker::StructuralPartialEq for exact::amount::CauseInput}]
-    Source: 'exact/src/amount.rs', lines 135:22-135:31 -/
-@[reducible]
-def amount.CauseInput.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq amount.CauseInput := {
-}
-
-/-- Trait implementation: [exact::amount::{impl core::cmp::Eq for exact::amount::CauseInput}]
-    Source: 'exact/src/amount.rs', lines 135:33-135:35 -/
-@[reducible]
-impl_def amount.CauseInput.Insts.CoreCmpEq : core.cmp.Eq amount.CauseInput := {
-  partialEqInst := amount.CauseInput.Insts.CoreCmpPartialEqCauseInput
-  assert_fields_are_eq := core.cmp.Eq.assert_fields_are_eq.default
-    amount.CauseInput.Insts.CoreCmpEq
-}
-
-/-- [exact::amount::{impl core::clone::Clone for exact::amount::CauseEnv}::clone]:
-    Source: 'exact/src/amount.rs', lines 151:9-151:14
+/-- [exact::name::{impl core::clone::Clone for exact::name::Asset}::clone]:
+    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
     Visibility: public -/
-def amount.CauseEnv.Insts.CoreCloneClone.clone
-  (self : amount.CauseEnv) : Result amount.CauseEnv := do
-  let q ← num.Q.Insts.CoreCloneClone.clone self.fill_price
-  let q1 ← num.Q.Insts.CoreCloneClone.clone self.fill_qty
-  let q2 ← num.Q.Insts.CoreCloneClone.clone self.fill_notional
-  let q3 ← num.Q.Insts.CoreCloneClone.clone self.fill_multiplier
-  let q4 ← num.Q.Insts.CoreCloneClone.clone self.series_multiplier
-  let q5 ← num.Q.Insts.CoreCloneClone.clone self.prior_exact_sum
-  let q6 ← num.Q.Insts.CoreCloneClone.clone self.prior_charged_sum
-  let q7 ← num.Q.Insts.CoreCloneClone.clone self.prior_qty_at_price
-  let q8 ← num.Q.Insts.CoreCloneClone.clone self.pass_one_net
-  let q9 ← num.Q.Insts.CoreCloneClone.clone self.period_duration_ns
-  ok
-    {
-      fill_price := q,
-      fill_qty := q1,
-      fill_notional := q2,
-      fill_multiplier := q3,
-      series_multiplier := q4,
-      prior_exact_sum := q5,
-      prior_charged_sum := q6,
-      prior_qty_at_price := q7,
-      pass_one_net := q8,
-      period_duration_ns := q9
-    }
+def name.Asset.Insts.CoreCloneClone.clone
+  (self : name.Asset) : Result name.Asset := do
+  let s ← name.Scoped.Insts.CoreCloneClone.clone self.id
+  ok { id := s }
 
-/-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::CauseEnv}]
-    Source: 'exact/src/amount.rs', lines 151:9-151:14 -/
-@[reducible]
-def amount.CauseEnv.Insts.CoreCloneClone : core.clone.Clone amount.CauseEnv
-  := {
-  clone := amount.CauseEnv.Insts.CoreCloneClone.clone
-}
-
-/-- [exact::amount::{impl core::cmp::PartialEq<exact::amount::CauseEnv> for exact::amount::CauseEnv}::eq]:
-    Source: 'exact/src/amount.rs', lines 151:16-151:25
+/-- [exact::unit::{impl core::clone::Clone for exact::unit::Base}::clone]:
+    Source: 'exact/src/unit.rs', lines 98:9-98:14
     Visibility: public -/
-def amount.CauseEnv.Insts.CoreCmpPartialEqCauseEnv.eq
-  (self : amount.CauseEnv) (other : amount.CauseEnv) : Result Bool := do
-  let b ← num.Q.Insts.CoreCmpPartialEqQ.eq self.fill_price other.fill_price
-  if b
-  then
-    let b1 ← num.Q.Insts.CoreCmpPartialEqQ.eq self.fill_qty other.fill_qty
-    if b1
-    then
-      let b2 ←
-        num.Q.Insts.CoreCmpPartialEqQ.eq self.fill_notional other.fill_notional
-      if b2
-      then
-        let b3 ←
-          num.Q.Insts.CoreCmpPartialEqQ.eq self.fill_multiplier
-            other.fill_multiplier
-        if b3
-        then
-          let b4 ←
-            num.Q.Insts.CoreCmpPartialEqQ.eq self.series_multiplier
-              other.series_multiplier
-          if b4
-          then
-            let b5 ←
-              num.Q.Insts.CoreCmpPartialEqQ.eq self.prior_exact_sum
-                other.prior_exact_sum
-            if b5
-            then
-              let b6 ←
-                num.Q.Insts.CoreCmpPartialEqQ.eq self.prior_charged_sum
-                  other.prior_charged_sum
-              if b6
-              then
-                let b7 ←
-                  num.Q.Insts.CoreCmpPartialEqQ.eq self.prior_qty_at_price
-                    other.prior_qty_at_price
-                if b7
-                then
-                  let b8 ←
-                    num.Q.Insts.CoreCmpPartialEqQ.eq self.pass_one_net
-                      other.pass_one_net
-                  if b8
-                  then
-                    num.Q.Insts.CoreCmpPartialEqQ.eq self.period_duration_ns
-                      other.period_duration_ns
-                  else ok false
-                else ok false
-              else ok false
-            else ok false
-          else ok false
-        else ok false
-      else ok false
-    else ok false
-  else ok false
+def unit.Base.Insts.CoreCloneClone.clone
+  (self : unit.Base) : Result unit.Base := do
+  match self with
+  | unit.Base.Asset __self_0 =>
+    let a ← name.Asset.Insts.CoreCloneClone.clone __self_0
+    ok (unit.Base.Asset a)
+  | unit.Base.Nanoseconds => ok unit.Base.Nanoseconds
+  | unit.Base.Probability => ok unit.Base.Probability
 
-/-- Trait implementation: [exact::amount::{impl core::cmp::PartialEq<exact::amount::CauseEnv> for exact::amount::CauseEnv}]
-    Source: 'exact/src/amount.rs', lines 151:16-151:25 -/
-@[reducible]
-def amount.CauseEnv.Insts.CoreCmpPartialEqCauseEnv : core.cmp.PartialEq
-  amount.CauseEnv amount.CauseEnv := {
-  eq := amount.CauseEnv.Insts.CoreCmpPartialEqCauseEnv.eq
-}
-
-/-- Trait implementation: [exact::amount::{impl core::marker::StructuralPartialEq for exact::amount::CauseEnv}]
-    Source: 'exact/src/amount.rs', lines 151:16-151:25 -/
-@[reducible]
-def amount.CauseEnv.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq amount.CauseEnv := {
-}
-
-/-- [exact::amount::{impl core::cmp::Eq for exact::amount::CauseEnv}::assert_fields_are_eq]:
-    Source: 'exact/src/amount.rs', lines 151:27-151:29
+/-- [exact::unit::{impl core::clone::Clone for exact::unit::Factor}::clone]:
+    Source: 'exact/src/unit.rs', lines 130:9-130:14
     Visibility: public -/
-def amount.CauseEnv.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : amount.CauseEnv) : Result Unit := do
-  ok ()
+def unit.Factor.Insts.CoreCloneClone.clone
+  (self : unit.Factor) : Result unit.Factor := do
+  let b ← unit.Base.Insts.CoreCloneClone.clone self.base
+  let i ← lift (core.clone.impls.CloneUsize.clone self.power)
+  ok { base := b, power := i }
 
-/-- Trait implementation: [exact::amount::{impl core::cmp::Eq for exact::amount::CauseEnv}]
-    Source: 'exact/src/amount.rs', lines 151:27-151:29 -/
+/-- Trait implementation: [exact::unit::{impl core::clone::Clone for exact::unit::Factor}]
+    Source: 'exact/src/unit.rs', lines 130:9-130:14 -/
 @[reducible]
-def amount.CauseEnv.Insts.CoreCmpEq : core.cmp.Eq amount.CauseEnv := {
-  partialEqInst := amount.CauseEnv.Insts.CoreCmpPartialEqCauseEnv
-  assert_fields_are_eq := amount.CauseEnv.Insts.CoreCmpEq.assert_fields_are_eq
+def unit.Factor.Insts.CoreCloneClone : core.clone.Clone unit.Factor := {
+  clone := unit.Factor.Insts.CoreCloneClone.clone
 }
 
-/-- [exact::amount::{exact::amount::CauseEnv}::get]:
-    Source: 'exact/src/amount.rs', lines 166:4-179:5
+/-- [exact::unit::{impl core::clone::Clone for exact::unit::Shape}::clone]:
+    Source: 'exact/src/unit.rs', lines 138:9-138:14
     Visibility: public -/
-def amount.CauseEnv.get
-  (self : amount.CauseEnv) (input : amount.CauseInput) : Result num.Q := do
-  match input with
-  | amount.CauseInput.FillPrice =>
-    num.Q.Insts.CoreCloneClone.clone self.fill_price
-  | amount.CauseInput.FillQty => num.Q.Insts.CoreCloneClone.clone self.fill_qty
-  | amount.CauseInput.FillNotional =>
-    num.Q.Insts.CoreCloneClone.clone self.fill_notional
-  | amount.CauseInput.FillMultiplier =>
-    num.Q.Insts.CoreCloneClone.clone self.fill_multiplier
-  | amount.CauseInput.SeriesMultiplier =>
-    num.Q.Insts.CoreCloneClone.clone self.series_multiplier
-  | amount.CauseInput.PriorExactSum =>
-    num.Q.Insts.CoreCloneClone.clone self.prior_exact_sum
-  | amount.CauseInput.PriorChargedSum =>
-    num.Q.Insts.CoreCloneClone.clone self.prior_charged_sum
-  | amount.CauseInput.PriorQtyAtPrice =>
-    num.Q.Insts.CoreCloneClone.clone self.prior_qty_at_price
-  | amount.CauseInput.PassOneNet =>
-    num.Q.Insts.CoreCloneClone.clone self.pass_one_net
-  | amount.CauseInput.PeriodDurationNs =>
-    num.Q.Insts.CoreCloneClone.clone self.period_duration_ns
+def unit.Shape.Insts.CoreCloneClone.clone
+  (self : unit.Shape) : Result unit.Shape := do
+  let v ← alloc.vec.CloneVec.clone unit.Factor.Insts.CoreCloneClone self.over
+  let v1 ←
+    alloc.vec.CloneVec.clone unit.Factor.Insts.CoreCloneClone self.under
+  ok { over := v, under := v1 }
 
-/-- [exact::amount::{impl core::clone::Clone for exact::amount::LegInput}::clone]:
-    Source: 'exact/src/amount.rs', lines 183:9-183:14
+/-- [exact::amount::{impl core::clone::Clone for exact::amount::Dimensioned}::clone]:
+    Source: 'exact/src/amount.rs', lines 129:9-129:14
     Visibility: public -/
-def amount.LegInput.Insts.CoreCloneClone.clone
-  (self : amount.LegInput) : Result amount.LegInput := do
-  ok self
+def amount.Dimensioned.Insts.CoreCloneClone.clone
+  (self : amount.Dimensioned) : Result amount.Dimensioned := do
+  match self with
+  | amount.Dimensioned.Of __self_0 =>
+    let s ← unit.Shape.Insts.CoreCloneClone.clone __self_0
+    ok (amount.Dimensioned.Of s)
+  | amount.Dimensioned.Unequal => ok amount.Dimensioned.Unequal
+  | amount.Dimensioned.Unknown => ok amount.Dimensioned.Unknown
 
-/-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::LegInput}]
-    Source: 'exact/src/amount.rs', lines 183:9-183:14 -/
+/-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::Dimensioned}]
+    Source: 'exact/src/amount.rs', lines 129:9-129:14 -/
 @[reducible]
-def amount.LegInput.Insts.CoreCloneClone : core.clone.Clone amount.LegInput
-  := {
-  clone := amount.LegInput.Insts.CoreCloneClone.clone
+def amount.Dimensioned.Insts.CoreCloneClone : core.clone.Clone
+  amount.Dimensioned := {
+  clone := amount.Dimensioned.Insts.CoreCloneClone.clone
 }
 
-/-- Trait implementation: [exact::amount::{impl core::marker::Copy for exact::amount::LegInput}]
-    Source: 'exact/src/amount.rs', lines 183:16-183:20 -/
-@[reducible]
-def amount.LegInput.Insts.CoreMarkerCopy : core.marker.Copy amount.LegInput
-  := {
-  cloneInst := amount.LegInput.Insts.CoreCloneClone
-}
-
-/-- [exact::amount::{impl core::cmp::PartialEq<exact::amount::LegInput> for exact::amount::LegInput}::eq]:
-    Source: 'exact/src/amount.rs', lines 183:22-183:31
+/-- [exact::amount::{impl core::clone::Clone for exact::amount::ScalarExpr<I>}::clone]:
+    Source: 'exact/src/amount.rs', lines 140:9-140:14
     Visibility: public -/
-def amount.LegInput.Insts.CoreCmpPartialEqLegInput.eq
-  (self : amount.LegInput) (other : amount.LegInput) : Result Bool := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  ok (self1 = other1)
-
-/-- Trait implementation: [exact::amount::{impl core::cmp::PartialEq<exact::amount::LegInput> for exact::amount::LegInput}]
-    Source: 'exact/src/amount.rs', lines 183:22-183:31 -/
-@[reducible]
-def amount.LegInput.Insts.CoreCmpPartialEqLegInput : core.cmp.PartialEq
-  amount.LegInput amount.LegInput := {
-  eq := amount.LegInput.Insts.CoreCmpPartialEqLegInput.eq
-}
-
-/-- Trait implementation: [exact::amount::{impl core::marker::StructuralPartialEq for exact::amount::LegInput}]
-    Source: 'exact/src/amount.rs', lines 183:22-183:31 -/
-@[reducible]
-def amount.LegInput.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq amount.LegInput := {
-}
-
-/-- Trait implementation: [exact::amount::{impl core::cmp::Eq for exact::amount::LegInput}]
-    Source: 'exact/src/amount.rs', lines 183:33-183:35 -/
-@[reducible]
-impl_def amount.LegInput.Insts.CoreCmpEq : core.cmp.Eq amount.LegInput := {
-  partialEqInst := amount.LegInput.Insts.CoreCmpPartialEqLegInput
-  assert_fields_are_eq := core.cmp.Eq.assert_fields_are_eq.default
-    amount.LegInput.Insts.CoreCmpEq
-}
-
-/-- [exact::amount::{impl core::clone::Clone for exact::amount::LegEnv}::clone]:
-    Source: 'exact/src/amount.rs', lines 192:9-192:14
-    Visibility: public -/
-def amount.LegEnv.Insts.CoreCloneClone.clone
-  (self : amount.LegEnv) : Result amount.LegEnv := do
-  let q ← num.Q.Insts.CoreCloneClone.clone self.leg_ratio
-  let q1 ← num.Q.Insts.CoreCloneClone.clone self.leg_price
-  let q2 ← num.Q.Insts.CoreCloneClone.clone self.leg_qty
-  let q3 ← num.Q.Insts.CoreCloneClone.clone self.leg_determined
-  ok { leg_ratio := q, leg_price := q1, leg_qty := q2, leg_determined := q3 }
-
-/-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::LegEnv}]
-    Source: 'exact/src/amount.rs', lines 192:9-192:14 -/
-@[reducible]
-def amount.LegEnv.Insts.CoreCloneClone : core.clone.Clone amount.LegEnv := {
-  clone := amount.LegEnv.Insts.CoreCloneClone.clone
-}
-
-/-- [exact::amount::{impl core::cmp::PartialEq<exact::amount::LegEnv> for exact::amount::LegEnv}::eq]:
-    Source: 'exact/src/amount.rs', lines 192:16-192:25
-    Visibility: public -/
-def amount.LegEnv.Insts.CoreCmpPartialEqLegEnv.eq
-  (self : amount.LegEnv) (other : amount.LegEnv) : Result Bool := do
-  let b ← num.Q.Insts.CoreCmpPartialEqQ.eq self.leg_ratio other.leg_ratio
-  if b
-  then
-    let b1 ← num.Q.Insts.CoreCmpPartialEqQ.eq self.leg_price other.leg_price
-    if b1
-    then
-      let b2 ← num.Q.Insts.CoreCmpPartialEqQ.eq self.leg_qty other.leg_qty
-      if b2
-      then
-        num.Q.Insts.CoreCmpPartialEqQ.eq self.leg_determined
-          other.leg_determined
-      else ok false
-    else ok false
-  else ok false
-
-/-- Trait implementation: [exact::amount::{impl core::cmp::PartialEq<exact::amount::LegEnv> for exact::amount::LegEnv}]
-    Source: 'exact/src/amount.rs', lines 192:16-192:25 -/
-@[reducible]
-def amount.LegEnv.Insts.CoreCmpPartialEqLegEnv : core.cmp.PartialEq
-  amount.LegEnv amount.LegEnv := {
-  eq := amount.LegEnv.Insts.CoreCmpPartialEqLegEnv.eq
-}
-
-/-- Trait implementation: [exact::amount::{impl core::marker::StructuralPartialEq for exact::amount::LegEnv}]
-    Source: 'exact/src/amount.rs', lines 192:16-192:25 -/
-@[reducible]
-def amount.LegEnv.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq amount.LegEnv := {
-}
-
-/-- [exact::amount::{impl core::cmp::Eq for exact::amount::LegEnv}::assert_fields_are_eq]:
-    Source: 'exact/src/amount.rs', lines 192:27-192:29
-    Visibility: public -/
-def amount.LegEnv.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : amount.LegEnv) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::amount::{impl core::cmp::Eq for exact::amount::LegEnv}]
-    Source: 'exact/src/amount.rs', lines 192:27-192:29 -/
-@[reducible]
-def amount.LegEnv.Insts.CoreCmpEq : core.cmp.Eq amount.LegEnv := {
-  partialEqInst := amount.LegEnv.Insts.CoreCmpPartialEqLegEnv
-  assert_fields_are_eq := amount.LegEnv.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
-/-- [exact::amount::{exact::amount::LegEnv}::get]:
-    Source: 'exact/src/amount.rs', lines 201:4-208:5
-    Visibility: public -/
-def amount.LegEnv.get
-  (self : amount.LegEnv) (input : amount.LegInput) : Result num.Q := do
-  match input with
-  | amount.LegInput.LegRatio => num.Q.Insts.CoreCloneClone.clone self.leg_ratio
-  | amount.LegInput.LegPrice => num.Q.Insts.CoreCloneClone.clone self.leg_price
-  | amount.LegInput.LegQty => num.Q.Insts.CoreCloneClone.clone self.leg_qty
-  | amount.LegInput.LegDetermined =>
-    num.Q.Insts.CoreCloneClone.clone self.leg_determined
-
-/-- [exact::amount::{impl core::clone::Clone for exact::amount::LegScopeInput}::clone]:
-    Source: 'exact/src/amount.rs', lines 213:9-213:14
-    Visibility: public -/
-def amount.LegScopeInput.Insts.CoreCloneClone.clone
-  (self : amount.LegScopeInput) : Result amount.LegScopeInput := do
-  ok self
-
-/-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::LegScopeInput}]
-    Source: 'exact/src/amount.rs', lines 213:9-213:14 -/
-@[reducible]
-def amount.LegScopeInput.Insts.CoreCloneClone : core.clone.Clone
-  amount.LegScopeInput := {
-  clone := amount.LegScopeInput.Insts.CoreCloneClone.clone
-}
-
-/-- Trait implementation: [exact::amount::{impl core::marker::Copy for exact::amount::LegScopeInput}]
-    Source: 'exact/src/amount.rs', lines 213:16-213:20 -/
-@[reducible]
-def amount.LegScopeInput.Insts.CoreMarkerCopy : core.marker.Copy
-  amount.LegScopeInput := {
-  cloneInst := amount.LegScopeInput.Insts.CoreCloneClone
-}
-
-/-- [exact::amount::{impl core::cmp::PartialEq<exact::amount::LegScopeInput> for exact::amount::LegScopeInput}::eq]:
-    Source: 'exact/src/amount.rs', lines 213:22-213:31
-    Visibility: public -/
-def amount.LegScopeInput.Insts.CoreCmpPartialEqLegScopeInput.eq
-  (self : amount.LegScopeInput) (other : amount.LegScopeInput) :
-  Result Bool
+def amount.ScalarExpr.Insts.CoreCloneClone.clone
+  {I : Type _} (corecloneCloneInst : core.clone.Clone I)
+  (self : amount.ScalarExpr I) :
+  Result (amount.ScalarExpr I)
   := do
+  match self with
+  | amount.ScalarExpr.Const __self_0 =>
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
+    ok (amount.ScalarExpr.Const q)
+  | amount.ScalarExpr.Input __self_0 =>
+    let t ← corecloneCloneInst.clone __self_0
+    ok (amount.ScalarExpr.Input t)
+  | amount.ScalarExpr.Add __self_0 __self_1 =>
+    let se ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_0
+    let se1 ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_1
+    ok (amount.ScalarExpr.Add se se1)
+  | amount.ScalarExpr.Mul __self_0 __self_1 =>
+    let se ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_0
+    let se1 ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_1
+    ok (amount.ScalarExpr.Mul se se1)
+  | amount.ScalarExpr.Neg __self_0 =>
+    let se ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_0
+    ok (amount.ScalarExpr.Neg se)
+  | amount.ScalarExpr.DivOr __self_0 __self_1 __self_2 =>
+    let se ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_0
+    let se1 ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_1
+    let se2 ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_2
+    ok (amount.ScalarExpr.DivOr se se1 se2)
+  | amount.ScalarExpr.Least __self_0 __self_1 =>
+    let se ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_0
+    let se1 ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_1
+    ok (amount.ScalarExpr.Least se se1)
+  | amount.ScalarExpr.Greatest __self_0 __self_1 =>
+    let se ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_0
+    let se1 ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_1
+    ok (amount.ScalarExpr.Greatest se se1)
+  | amount.ScalarExpr.IfLe __self_0 __self_1 __self_2 __self_3 =>
+    let se ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_0
+    let se1 ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_1
+    let se2 ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_2
+    let se3 ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_3
+    ok (amount.ScalarExpr.IfLe se se1 se2 se3)
+  | amount.ScalarExpr.Round __self_0 __self_1 __self_2 =>
+    let r ← amount.Rounding.Insts.CoreCloneClone.clone __self_0
+    let pq ← num.PosQ.Insts.CoreCloneClone.clone __self_1
+    let se ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_2
+    ok (amount.ScalarExpr.Round r pq se)
+partial_fixpoint
+
+/-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::ScalarExpr<I>}]
+    Source: 'exact/src/amount.rs', lines 140:9-140:14 -/
+@[reducible]
+def amount.ScalarExpr.Insts.CoreCloneClone {I : Type _} (corecloneCloneInst :
+  core.clone.Clone I) : core.clone.Clone (amount.ScalarExpr I) := {
+  clone := amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst
+}
+
+/-- [exact::num::{impl core::cmp::PartialEq<exact::num::Limbs> for exact::num::Limbs}::eq]:
+    Source: 'exact/src/num.rs', lines 114:16-114:25
+    Visibility: public -/
+def num.Limbs.Insts.CoreCmpPartialEqLimbs.eq
+  (self : num.Limbs) (other : num.Limbs) : Result Bool := do
+  alloc.vec.partial_eq.PartialEqVec.eq core.cmp.PartialEqU64 self.words
+    other.words
+
+/-- Trait implementation: [exact::num::{impl core::cmp::PartialEq<exact::num::Limbs> for exact::num::Limbs}]
+    Source: 'exact/src/num.rs', lines 114:16-114:25 -/
+@[reducible]
+def num.Limbs.Insts.CoreCmpPartialEqLimbs : core.cmp.PartialEq num.Limbs
+  num.Limbs := {
+  eq := num.Limbs.Insts.CoreCmpPartialEqLimbs.eq
+}
+
+/-- [exact::num::{impl core::cmp::PartialEq<exact::num::Mag> for exact::num::Mag}::eq]:
+    Source: 'exact/src/num.rs', lines 120:16-120:25
+    Visibility: public -/
+def num.Mag.Insts.CoreCmpPartialEqMag.eq
+  (self : num.Mag) (other : num.Mag) : Result Bool := do
   let self1 := read_discriminant self
   let other1 := read_discriminant other
   if self1 = other1
   then
     match self with
-    | amount.LegScopeInput.Outer __self_0 =>
+    | num.Mag.Small __self_0 =>
       match other with
-      | amount.LegScopeInput.Outer __arg1_0 =>
-        amount.CauseInput.Insts.CoreCmpPartialEqCauseInput.eq __self_0 __arg1_0
-      | amount.LegScopeInput.Leg _ => fail panic
-    | amount.LegScopeInput.Leg __self_0 =>
+      | num.Mag.Small __arg1_0 =>
+        lift (core.cmp.impls.PartialEqU64.eq __self_0 __arg1_0)
+      | num.Mag.Wide _ => fail panic
+    | num.Mag.Wide __self_0 =>
       match other with
-      | amount.LegScopeInput.Outer _ => fail panic
-      | amount.LegScopeInput.Leg __arg1_0 =>
-        amount.LegInput.Insts.CoreCmpPartialEqLegInput.eq __self_0 __arg1_0
+      | num.Mag.Small _ => fail panic
+      | num.Mag.Wide __arg1_0 =>
+        num.Limbs.Insts.CoreCmpPartialEqLimbs.eq __self_0 __arg1_0
   else ok false
 
-/-- Trait implementation: [exact::amount::{impl core::cmp::PartialEq<exact::amount::LegScopeInput> for exact::amount::LegScopeInput}]
-    Source: 'exact/src/amount.rs', lines 213:22-213:31 -/
-@[reducible]
-def amount.LegScopeInput.Insts.CoreCmpPartialEqLegScopeInput :
-  core.cmp.PartialEq amount.LegScopeInput amount.LegScopeInput := {
-  eq := amount.LegScopeInput.Insts.CoreCmpPartialEqLegScopeInput.eq
-}
-
-/-- Trait implementation: [exact::amount::{impl core::marker::StructuralPartialEq for exact::amount::LegScopeInput}]
-    Source: 'exact/src/amount.rs', lines 213:22-213:31 -/
-@[reducible]
-def amount.LegScopeInput.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq amount.LegScopeInput := {
-}
-
-/-- [exact::amount::{impl core::cmp::Eq for exact::amount::LegScopeInput}::assert_fields_are_eq]:
-    Source: 'exact/src/amount.rs', lines 213:33-213:35
+/-- [exact::num::{impl core::cmp::PartialEq<exact::num::PosMag> for exact::num::PosMag}::eq]:
+    Source: 'exact/src/num.rs', lines 505:16-505:25
     Visibility: public -/
-def amount.LegScopeInput.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : amount.LegScopeInput) : Result Unit := do
-  ok ()
+def num.PosMag.Insts.CoreCmpPartialEqPosMag.eq
+  (self : num.PosMag) (other : num.PosMag) : Result Bool := do
+  num.Mag.Insts.CoreCmpPartialEqMag.eq self.mag other.mag
 
-/-- Trait implementation: [exact::amount::{impl core::cmp::Eq for exact::amount::LegScopeInput}]
-    Source: 'exact/src/amount.rs', lines 213:33-213:35 -/
+/-- [exact::num::{impl core::cmp::PartialEq<exact::num::PosQ> for exact::num::PosQ}::eq]:
+    Source: 'exact/src/num.rs', lines 654:16-654:25
+    Visibility: public -/
+def num.PosQ.Insts.CoreCmpPartialEqPosQ.eq
+  (self : num.PosQ) (other : num.PosQ) : Result Bool := do
+  let b ← num.PosMag.Insts.CoreCmpPartialEqPosMag.eq self.numer other.numer
+  if b
+  then num.PosMag.Insts.CoreCmpPartialEqPosMag.eq self.denom other.denom
+  else ok false
+
+/-- Trait implementation: [exact::num::{impl core::cmp::PartialEq<exact::num::PosQ> for exact::num::PosQ}]
+    Source: 'exact/src/num.rs', lines 654:16-654:25 -/
 @[reducible]
-def amount.LegScopeInput.Insts.CoreCmpEq : core.cmp.Eq amount.LegScopeInput
+def num.PosQ.Insts.CoreCmpPartialEqPosQ : core.cmp.PartialEq num.PosQ num.PosQ
   := {
-  partialEqInst := amount.LegScopeInput.Insts.CoreCmpPartialEqLegScopeInput
-  assert_fields_are_eq :=
-    amount.LegScopeInput.Insts.CoreCmpEq.assert_fields_are_eq
+  eq := num.PosQ.Insts.CoreCmpPartialEqPosQ.eq
 }
 
-/-- [exact::amount::{impl core::clone::Clone for exact::amount::LegScalarExpr}::clone]:
-    Source: 'exact/src/amount.rs', lines 220:9-220:14
+/-- [exact::num::{impl core::cmp::PartialEq<exact::num::Sign> for exact::num::Sign}::eq]:
+    Source: 'exact/src/num.rs', lines 45:22-45:31
     Visibility: public -/
-def amount.LegScalarExpr.Insts.CoreCloneClone.clone
-  (self : amount.LegScalarExpr) : Result amount.LegScalarExpr := do
-  match self with
-  | amount.LegScalarExpr.Const __self_0 =>
-    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
-    ok (amount.LegScalarExpr.Const q)
-  | amount.LegScalarExpr.Input __self_0 =>
-    let lsi ← amount.LegScopeInput.Insts.CoreCloneClone.clone __self_0
-    ok (amount.LegScalarExpr.Input lsi)
-  | amount.LegScalarExpr.Add __self_0 __self_1 =>
-    let lse ← amount.LegScalarExpr.Insts.CoreCloneClone.clone __self_0
-    let lse1 ← amount.LegScalarExpr.Insts.CoreCloneClone.clone __self_1
-    ok (amount.LegScalarExpr.Add lse lse1)
-  | amount.LegScalarExpr.Mul __self_0 __self_1 =>
-    let lse ← amount.LegScalarExpr.Insts.CoreCloneClone.clone __self_0
-    let lse1 ← amount.LegScalarExpr.Insts.CoreCloneClone.clone __self_1
-    ok (amount.LegScalarExpr.Mul lse lse1)
-  | amount.LegScalarExpr.Neg __self_0 =>
-    let lse ← amount.LegScalarExpr.Insts.CoreCloneClone.clone __self_0
-    ok (amount.LegScalarExpr.Neg lse)
-  | amount.LegScalarExpr.DivOr __self_0 __self_1 __self_2 =>
-    let lse ← amount.LegScalarExpr.Insts.CoreCloneClone.clone __self_0
-    let lse1 ← amount.LegScalarExpr.Insts.CoreCloneClone.clone __self_1
-    let lse2 ← amount.LegScalarExpr.Insts.CoreCloneClone.clone __self_2
-    ok (amount.LegScalarExpr.DivOr lse lse1 lse2)
-  | amount.LegScalarExpr.Least __self_0 __self_1 =>
-    let lse ← amount.LegScalarExpr.Insts.CoreCloneClone.clone __self_0
-    let lse1 ← amount.LegScalarExpr.Insts.CoreCloneClone.clone __self_1
-    ok (amount.LegScalarExpr.Least lse lse1)
-  | amount.LegScalarExpr.Greatest __self_0 __self_1 =>
-    let lse ← amount.LegScalarExpr.Insts.CoreCloneClone.clone __self_0
-    let lse1 ← amount.LegScalarExpr.Insts.CoreCloneClone.clone __self_1
-    ok (amount.LegScalarExpr.Greatest lse lse1)
-  | amount.LegScalarExpr.IfLe __self_0 __self_1 __self_2 __self_3 =>
-    let lse ← amount.LegScalarExpr.Insts.CoreCloneClone.clone __self_0
-    let lse1 ← amount.LegScalarExpr.Insts.CoreCloneClone.clone __self_1
-    let lse2 ← amount.LegScalarExpr.Insts.CoreCloneClone.clone __self_2
-    let lse3 ← amount.LegScalarExpr.Insts.CoreCloneClone.clone __self_3
-    ok (amount.LegScalarExpr.IfLe lse lse1 lse2 lse3)
-  | amount.LegScalarExpr.Round __self_0 __self_1 __self_2 =>
-    let r ← amount.Rounding.Insts.CoreCloneClone.clone __self_0
-    let q ← amount.Quantum.Insts.CoreCloneClone.clone __self_1
-    let lse ← amount.LegScalarExpr.Insts.CoreCloneClone.clone __self_2
-    ok (amount.LegScalarExpr.Round r q lse)
-partial_fixpoint
+def num.Sign.Insts.CoreCmpPartialEqSign.eq
+  (self : num.Sign) (other : num.Sign) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
 
-/-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::LegScalarExpr}]
-    Source: 'exact/src/amount.rs', lines 220:9-220:14 -/
+/-- Trait implementation: [exact::num::{impl core::cmp::PartialEq<exact::num::Sign> for exact::num::Sign}]
+    Source: 'exact/src/num.rs', lines 45:22-45:31 -/
 @[reducible]
-def amount.LegScalarExpr.Insts.CoreCloneClone : core.clone.Clone
-  amount.LegScalarExpr := {
-  clone := amount.LegScalarExpr.Insts.CoreCloneClone.clone
+def num.Sign.Insts.CoreCmpPartialEqSign : core.cmp.PartialEq num.Sign num.Sign
+  := {
+  eq := num.Sign.Insts.CoreCmpPartialEqSign.eq
 }
+
+/-- [exact::num::{impl core::cmp::PartialEq<exact::num::Q> for exact::num::Q}::eq]:
+    Source: 'exact/src/num.rs', lines 822:16-822:25
+    Visibility: public -/
+def num.Q.Insts.CoreCmpPartialEqQ.eq
+  (self : num.Q) (other : num.Q) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | num.Q.Zero => ok true
+    | num.Q.Of __self_0 __self_1 =>
+      match other with
+      | num.Q.Zero => ok true
+      | num.Q.Of __arg1_0 __arg1_1 =>
+        let b ← num.Sign.Insts.CoreCmpPartialEqSign.eq __self_0 __arg1_0
+        if b
+        then num.PosQ.Insts.CoreCmpPartialEqPosQ.eq __self_1 __arg1_1
+        else ok false
+  else ok false
 
 /-- Trait implementation: [exact::num::{impl core::cmp::PartialEq<exact::num::Q> for exact::num::Q}]
-    Source: 'exact/src/num.rs', lines 570:16-570:25 -/
+    Source: 'exact/src/num.rs', lines 822:16-822:25 -/
 @[reducible]
 def num.Q.Insts.CoreCmpPartialEqQ : core.cmp.PartialEq num.Q num.Q := {
   eq := num.Q.Insts.CoreCmpPartialEqQ.eq
 }
 
-/-- [exact::amount::{impl core::cmp::PartialEq<exact::amount::LegScalarExpr> for exact::amount::LegScalarExpr}::eq]:
-    Source: 'exact/src/amount.rs', lines 220:16-220:25
+/-- [exact::amount::{impl core::cmp::PartialEq<exact::amount::ScalarExpr<I>> for exact::amount::ScalarExpr<I>}::eq]:
+    Source: 'exact/src/amount.rs', lines 140:16-140:25
     Visibility: public -/
-def amount.LegScalarExpr.Insts.CoreCmpPartialEqLegScalarExpr.eq
-  (self : amount.LegScalarExpr) (other : amount.LegScalarExpr) :
+def amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr.eq
+  {I : Type _} (corecmpPartialEqInst : core.cmp.PartialEq I I)
+  (self : amount.ScalarExpr I) (other : amount.ScalarExpr I) :
   Result Bool
   := do
   let self1 := read_discriminant self
@@ -2379,386 +2039,1094 @@ def amount.LegScalarExpr.Insts.CoreCmpPartialEqLegScalarExpr.eq
   if self1 = other1
   then
     match self with
-    | amount.LegScalarExpr.Const __self_0 =>
+    | amount.ScalarExpr.Const __self_0 =>
       match other with
-      | amount.LegScalarExpr.Const __arg1_0 =>
+      | amount.ScalarExpr.Const __arg1_0 =>
         num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
-      | amount.LegScalarExpr.Input _ => fail panic
-      | amount.LegScalarExpr.Add _ _ => fail panic
-      | amount.LegScalarExpr.Mul _ _ => fail panic
-      | amount.LegScalarExpr.Neg _ => fail panic
-      | amount.LegScalarExpr.DivOr _ _ _ => fail panic
-      | amount.LegScalarExpr.Least _ _ => fail panic
-      | amount.LegScalarExpr.Greatest _ _ => fail panic
-      | amount.LegScalarExpr.IfLe _ _ _ _ => fail panic
-      | amount.LegScalarExpr.Round _ _ _ => fail panic
-    | amount.LegScalarExpr.Input __self_0 =>
+      | amount.ScalarExpr.Input _ => fail panic
+      | amount.ScalarExpr.Add _ _ => fail panic
+      | amount.ScalarExpr.Mul _ _ => fail panic
+      | amount.ScalarExpr.Neg _ => fail panic
+      | amount.ScalarExpr.DivOr _ _ _ => fail panic
+      | amount.ScalarExpr.Least _ _ => fail panic
+      | amount.ScalarExpr.Greatest _ _ => fail panic
+      | amount.ScalarExpr.IfLe _ _ _ _ => fail panic
+      | amount.ScalarExpr.Round _ _ _ => fail panic
+    | amount.ScalarExpr.Input __self_0 =>
       match other with
-      | amount.LegScalarExpr.Const _ => fail panic
-      | amount.LegScalarExpr.Input __arg1_0 =>
-        amount.LegScopeInput.Insts.CoreCmpPartialEqLegScopeInput.eq __self_0
+      | amount.ScalarExpr.Const _ => fail panic
+      | amount.ScalarExpr.Input __arg1_0 =>
+        core.cmp.impls.PartialEqShared.eq corecmpPartialEqInst __self_0
           __arg1_0
-      | amount.LegScalarExpr.Add _ _ => fail panic
-      | amount.LegScalarExpr.Mul _ _ => fail panic
-      | amount.LegScalarExpr.Neg _ => fail panic
-      | amount.LegScalarExpr.DivOr _ _ _ => fail panic
-      | amount.LegScalarExpr.Least _ _ => fail panic
-      | amount.LegScalarExpr.Greatest _ _ => fail panic
-      | amount.LegScalarExpr.IfLe _ _ _ _ => fail panic
-      | amount.LegScalarExpr.Round _ _ _ => fail panic
-    | amount.LegScalarExpr.Add __self_0 __self_1 =>
+      | amount.ScalarExpr.Add _ _ => fail panic
+      | amount.ScalarExpr.Mul _ _ => fail panic
+      | amount.ScalarExpr.Neg _ => fail panic
+      | amount.ScalarExpr.DivOr _ _ _ => fail panic
+      | amount.ScalarExpr.Least _ _ => fail panic
+      | amount.ScalarExpr.Greatest _ _ => fail panic
+      | amount.ScalarExpr.IfLe _ _ _ _ => fail panic
+      | amount.ScalarExpr.Round _ _ _ => fail panic
+    | amount.ScalarExpr.Add __self_0 __self_1 =>
       match other with
-      | amount.LegScalarExpr.Const _ => fail panic
-      | amount.LegScalarExpr.Input _ => fail panic
-      | amount.LegScalarExpr.Add __arg1_0 __arg1_1 =>
+      | amount.ScalarExpr.Const _ => fail panic
+      | amount.ScalarExpr.Input _ => fail panic
+      | amount.ScalarExpr.Add __arg1_0 __arg1_1 =>
         let b ←
-          amount.LegScalarExpr.Insts.CoreCmpPartialEqLegScalarExpr.eq __self_0
-            __arg1_0
+          amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr.eq
+            corecmpPartialEqInst __self_0 __arg1_0
         if b
         then
-          amount.LegScalarExpr.Insts.CoreCmpPartialEqLegScalarExpr.eq __self_1
-            __arg1_1
+          amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr.eq
+            corecmpPartialEqInst __self_1 __arg1_1
         else ok false
-      | amount.LegScalarExpr.Mul _ _ => fail panic
-      | amount.LegScalarExpr.Neg _ => fail panic
-      | amount.LegScalarExpr.DivOr _ _ _ => fail panic
-      | amount.LegScalarExpr.Least _ _ => fail panic
-      | amount.LegScalarExpr.Greatest _ _ => fail panic
-      | amount.LegScalarExpr.IfLe _ _ _ _ => fail panic
-      | amount.LegScalarExpr.Round _ _ _ => fail panic
-    | amount.LegScalarExpr.Mul __self_0 __self_1 =>
+      | amount.ScalarExpr.Mul _ _ => fail panic
+      | amount.ScalarExpr.Neg _ => fail panic
+      | amount.ScalarExpr.DivOr _ _ _ => fail panic
+      | amount.ScalarExpr.Least _ _ => fail panic
+      | amount.ScalarExpr.Greatest _ _ => fail panic
+      | amount.ScalarExpr.IfLe _ _ _ _ => fail panic
+      | amount.ScalarExpr.Round _ _ _ => fail panic
+    | amount.ScalarExpr.Mul __self_0 __self_1 =>
       match other with
-      | amount.LegScalarExpr.Const _ => fail panic
-      | amount.LegScalarExpr.Input _ => fail panic
-      | amount.LegScalarExpr.Add _ _ => fail panic
-      | amount.LegScalarExpr.Mul __arg1_0 __arg1_1 =>
+      | amount.ScalarExpr.Const _ => fail panic
+      | amount.ScalarExpr.Input _ => fail panic
+      | amount.ScalarExpr.Add _ _ => fail panic
+      | amount.ScalarExpr.Mul __arg1_0 __arg1_1 =>
         let b ←
-          amount.LegScalarExpr.Insts.CoreCmpPartialEqLegScalarExpr.eq __self_0
-            __arg1_0
+          amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr.eq
+            corecmpPartialEqInst __self_0 __arg1_0
         if b
         then
-          amount.LegScalarExpr.Insts.CoreCmpPartialEqLegScalarExpr.eq __self_1
-            __arg1_1
+          amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr.eq
+            corecmpPartialEqInst __self_1 __arg1_1
         else ok false
-      | amount.LegScalarExpr.Neg _ => fail panic
-      | amount.LegScalarExpr.DivOr _ _ _ => fail panic
-      | amount.LegScalarExpr.Least _ _ => fail panic
-      | amount.LegScalarExpr.Greatest _ _ => fail panic
-      | amount.LegScalarExpr.IfLe _ _ _ _ => fail panic
-      | amount.LegScalarExpr.Round _ _ _ => fail panic
-    | amount.LegScalarExpr.Neg __self_0 =>
+      | amount.ScalarExpr.Neg _ => fail panic
+      | amount.ScalarExpr.DivOr _ _ _ => fail panic
+      | amount.ScalarExpr.Least _ _ => fail panic
+      | amount.ScalarExpr.Greatest _ _ => fail panic
+      | amount.ScalarExpr.IfLe _ _ _ _ => fail panic
+      | amount.ScalarExpr.Round _ _ _ => fail panic
+    | amount.ScalarExpr.Neg __self_0 =>
       match other with
-      | amount.LegScalarExpr.Const _ => fail panic
-      | amount.LegScalarExpr.Input _ => fail panic
-      | amount.LegScalarExpr.Add _ _ => fail panic
-      | amount.LegScalarExpr.Mul _ _ => fail panic
-      | amount.LegScalarExpr.Neg __arg1_0 =>
-        amount.LegScalarExpr.Insts.CoreCmpPartialEqLegScalarExpr.eq __self_0
-          __arg1_0
-      | amount.LegScalarExpr.DivOr _ _ _ => fail panic
-      | amount.LegScalarExpr.Least _ _ => fail panic
-      | amount.LegScalarExpr.Greatest _ _ => fail panic
-      | amount.LegScalarExpr.IfLe _ _ _ _ => fail panic
-      | amount.LegScalarExpr.Round _ _ _ => fail panic
-    | amount.LegScalarExpr.DivOr __self_0 __self_1 __self_2 =>
+      | amount.ScalarExpr.Const _ => fail panic
+      | amount.ScalarExpr.Input _ => fail panic
+      | amount.ScalarExpr.Add _ _ => fail panic
+      | amount.ScalarExpr.Mul _ _ => fail panic
+      | amount.ScalarExpr.Neg __arg1_0 =>
+        amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr.eq
+          corecmpPartialEqInst __self_0 __arg1_0
+      | amount.ScalarExpr.DivOr _ _ _ => fail panic
+      | amount.ScalarExpr.Least _ _ => fail panic
+      | amount.ScalarExpr.Greatest _ _ => fail panic
+      | amount.ScalarExpr.IfLe _ _ _ _ => fail panic
+      | amount.ScalarExpr.Round _ _ _ => fail panic
+    | amount.ScalarExpr.DivOr __self_0 __self_1 __self_2 =>
       match other with
-      | amount.LegScalarExpr.Const _ => fail panic
-      | amount.LegScalarExpr.Input _ => fail panic
-      | amount.LegScalarExpr.Add _ _ => fail panic
-      | amount.LegScalarExpr.Mul _ _ => fail panic
-      | amount.LegScalarExpr.Neg _ => fail panic
-      | amount.LegScalarExpr.DivOr __arg1_0 __arg1_1 __arg1_2 =>
+      | amount.ScalarExpr.Const _ => fail panic
+      | amount.ScalarExpr.Input _ => fail panic
+      | amount.ScalarExpr.Add _ _ => fail panic
+      | amount.ScalarExpr.Mul _ _ => fail panic
+      | amount.ScalarExpr.Neg _ => fail panic
+      | amount.ScalarExpr.DivOr __arg1_0 __arg1_1 __arg1_2 =>
         let b ←
-          amount.LegScalarExpr.Insts.CoreCmpPartialEqLegScalarExpr.eq __self_0
-            __arg1_0
+          amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr.eq
+            corecmpPartialEqInst __self_0 __arg1_0
         if b
         then
           let b1 ←
-            amount.LegScalarExpr.Insts.CoreCmpPartialEqLegScalarExpr.eq
-              __self_1 __arg1_1
+            amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr.eq
+              corecmpPartialEqInst __self_1 __arg1_1
           if b1
           then
-            amount.LegScalarExpr.Insts.CoreCmpPartialEqLegScalarExpr.eq
-              __self_2 __arg1_2
+            amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr.eq
+              corecmpPartialEqInst __self_2 __arg1_2
           else ok false
         else ok false
-      | amount.LegScalarExpr.Least _ _ => fail panic
-      | amount.LegScalarExpr.Greatest _ _ => fail panic
-      | amount.LegScalarExpr.IfLe _ _ _ _ => fail panic
-      | amount.LegScalarExpr.Round _ _ _ => fail panic
-    | amount.LegScalarExpr.Least __self_0 __self_1 =>
+      | amount.ScalarExpr.Least _ _ => fail panic
+      | amount.ScalarExpr.Greatest _ _ => fail panic
+      | amount.ScalarExpr.IfLe _ _ _ _ => fail panic
+      | amount.ScalarExpr.Round _ _ _ => fail panic
+    | amount.ScalarExpr.Least __self_0 __self_1 =>
       match other with
-      | amount.LegScalarExpr.Const _ => fail panic
-      | amount.LegScalarExpr.Input _ => fail panic
-      | amount.LegScalarExpr.Add _ _ => fail panic
-      | amount.LegScalarExpr.Mul _ _ => fail panic
-      | amount.LegScalarExpr.Neg _ => fail panic
-      | amount.LegScalarExpr.DivOr _ _ _ => fail panic
-      | amount.LegScalarExpr.Least __arg1_0 __arg1_1 =>
+      | amount.ScalarExpr.Const _ => fail panic
+      | amount.ScalarExpr.Input _ => fail panic
+      | amount.ScalarExpr.Add _ _ => fail panic
+      | amount.ScalarExpr.Mul _ _ => fail panic
+      | amount.ScalarExpr.Neg _ => fail panic
+      | amount.ScalarExpr.DivOr _ _ _ => fail panic
+      | amount.ScalarExpr.Least __arg1_0 __arg1_1 =>
         let b ←
-          amount.LegScalarExpr.Insts.CoreCmpPartialEqLegScalarExpr.eq __self_0
-            __arg1_0
+          amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr.eq
+            corecmpPartialEqInst __self_0 __arg1_0
         if b
         then
-          amount.LegScalarExpr.Insts.CoreCmpPartialEqLegScalarExpr.eq __self_1
-            __arg1_1
+          amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr.eq
+            corecmpPartialEqInst __self_1 __arg1_1
         else ok false
-      | amount.LegScalarExpr.Greatest _ _ => fail panic
-      | amount.LegScalarExpr.IfLe _ _ _ _ => fail panic
-      | amount.LegScalarExpr.Round _ _ _ => fail panic
-    | amount.LegScalarExpr.Greatest __self_0 __self_1 =>
+      | amount.ScalarExpr.Greatest _ _ => fail panic
+      | amount.ScalarExpr.IfLe _ _ _ _ => fail panic
+      | amount.ScalarExpr.Round _ _ _ => fail panic
+    | amount.ScalarExpr.Greatest __self_0 __self_1 =>
       match other with
-      | amount.LegScalarExpr.Const _ => fail panic
-      | amount.LegScalarExpr.Input _ => fail panic
-      | amount.LegScalarExpr.Add _ _ => fail panic
-      | amount.LegScalarExpr.Mul _ _ => fail panic
-      | amount.LegScalarExpr.Neg _ => fail panic
-      | amount.LegScalarExpr.DivOr _ _ _ => fail panic
-      | amount.LegScalarExpr.Least _ _ => fail panic
-      | amount.LegScalarExpr.Greatest __arg1_0 __arg1_1 =>
+      | amount.ScalarExpr.Const _ => fail panic
+      | amount.ScalarExpr.Input _ => fail panic
+      | amount.ScalarExpr.Add _ _ => fail panic
+      | amount.ScalarExpr.Mul _ _ => fail panic
+      | amount.ScalarExpr.Neg _ => fail panic
+      | amount.ScalarExpr.DivOr _ _ _ => fail panic
+      | amount.ScalarExpr.Least _ _ => fail panic
+      | amount.ScalarExpr.Greatest __arg1_0 __arg1_1 =>
         let b ←
-          amount.LegScalarExpr.Insts.CoreCmpPartialEqLegScalarExpr.eq __self_0
-            __arg1_0
+          amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr.eq
+            corecmpPartialEqInst __self_0 __arg1_0
         if b
         then
-          amount.LegScalarExpr.Insts.CoreCmpPartialEqLegScalarExpr.eq __self_1
-            __arg1_1
+          amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr.eq
+            corecmpPartialEqInst __self_1 __arg1_1
         else ok false
-      | amount.LegScalarExpr.IfLe _ _ _ _ => fail panic
-      | amount.LegScalarExpr.Round _ _ _ => fail panic
-    | amount.LegScalarExpr.IfLe __self_0 __self_1 __self_2 __self_3 =>
+      | amount.ScalarExpr.IfLe _ _ _ _ => fail panic
+      | amount.ScalarExpr.Round _ _ _ => fail panic
+    | amount.ScalarExpr.IfLe __self_0 __self_1 __self_2 __self_3 =>
       match other with
-      | amount.LegScalarExpr.Const _ => fail panic
-      | amount.LegScalarExpr.Input _ => fail panic
-      | amount.LegScalarExpr.Add _ _ => fail panic
-      | amount.LegScalarExpr.Mul _ _ => fail panic
-      | amount.LegScalarExpr.Neg _ => fail panic
-      | amount.LegScalarExpr.DivOr _ _ _ => fail panic
-      | amount.LegScalarExpr.Least _ _ => fail panic
-      | amount.LegScalarExpr.Greatest _ _ => fail panic
-      | amount.LegScalarExpr.IfLe __arg1_0 __arg1_1 __arg1_2 __arg1_3 =>
+      | amount.ScalarExpr.Const _ => fail panic
+      | amount.ScalarExpr.Input _ => fail panic
+      | amount.ScalarExpr.Add _ _ => fail panic
+      | amount.ScalarExpr.Mul _ _ => fail panic
+      | amount.ScalarExpr.Neg _ => fail panic
+      | amount.ScalarExpr.DivOr _ _ _ => fail panic
+      | amount.ScalarExpr.Least _ _ => fail panic
+      | amount.ScalarExpr.Greatest _ _ => fail panic
+      | amount.ScalarExpr.IfLe __arg1_0 __arg1_1 __arg1_2 __arg1_3 =>
         let b ←
-          amount.LegScalarExpr.Insts.CoreCmpPartialEqLegScalarExpr.eq __self_0
-            __arg1_0
+          amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr.eq
+            corecmpPartialEqInst __self_0 __arg1_0
         if b
         then
           let b1 ←
-            amount.LegScalarExpr.Insts.CoreCmpPartialEqLegScalarExpr.eq
-              __self_1 __arg1_1
+            amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr.eq
+              corecmpPartialEqInst __self_1 __arg1_1
           if b1
           then
             let b2 ←
-              amount.LegScalarExpr.Insts.CoreCmpPartialEqLegScalarExpr.eq
-                __self_2 __arg1_2
+              amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr.eq
+                corecmpPartialEqInst __self_2 __arg1_2
             if b2
             then
-              amount.LegScalarExpr.Insts.CoreCmpPartialEqLegScalarExpr.eq
-                __self_3 __arg1_3
+              amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr.eq
+                corecmpPartialEqInst __self_3 __arg1_3
             else ok false
           else ok false
         else ok false
-      | amount.LegScalarExpr.Round _ _ _ => fail panic
-    | amount.LegScalarExpr.Round __self_0 __self_1 __self_2 =>
+      | amount.ScalarExpr.Round _ _ _ => fail panic
+    | amount.ScalarExpr.Round __self_0 __self_1 __self_2 =>
       match other with
-      | amount.LegScalarExpr.Const _ => fail panic
-      | amount.LegScalarExpr.Input _ => fail panic
-      | amount.LegScalarExpr.Add _ _ => fail panic
-      | amount.LegScalarExpr.Mul _ _ => fail panic
-      | amount.LegScalarExpr.Neg _ => fail panic
-      | amount.LegScalarExpr.DivOr _ _ _ => fail panic
-      | amount.LegScalarExpr.Least _ _ => fail panic
-      | amount.LegScalarExpr.Greatest _ _ => fail panic
-      | amount.LegScalarExpr.IfLe _ _ _ _ => fail panic
-      | amount.LegScalarExpr.Round __arg1_0 __arg1_1 __arg1_2 =>
+      | amount.ScalarExpr.Const _ => fail panic
+      | amount.ScalarExpr.Input _ => fail panic
+      | amount.ScalarExpr.Add _ _ => fail panic
+      | amount.ScalarExpr.Mul _ _ => fail panic
+      | amount.ScalarExpr.Neg _ => fail panic
+      | amount.ScalarExpr.DivOr _ _ _ => fail panic
+      | amount.ScalarExpr.Least _ _ => fail panic
+      | amount.ScalarExpr.Greatest _ _ => fail panic
+      | amount.ScalarExpr.IfLe _ _ _ _ => fail panic
+      | amount.ScalarExpr.Round __arg1_0 __arg1_1 __arg1_2 =>
         let b ←
           amount.Rounding.Insts.CoreCmpPartialEqRounding.eq __self_0 __arg1_0
         if b
         then
-          let b1 ←
-            amount.Quantum.Insts.CoreCmpPartialEqQuantum.eq __self_1 __arg1_1
+          let b1 ← num.PosQ.Insts.CoreCmpPartialEqPosQ.eq __self_1 __arg1_1
           if b1
           then
-            amount.LegScalarExpr.Insts.CoreCmpPartialEqLegScalarExpr.eq
-              __self_2 __arg1_2
+            amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr.eq
+              corecmpPartialEqInst __self_2 __arg1_2
           else ok false
         else ok false
   else ok false
 partial_fixpoint
 
-/-- Trait implementation: [exact::amount::{impl core::cmp::PartialEq<exact::amount::LegScalarExpr> for exact::amount::LegScalarExpr}]
-    Source: 'exact/src/amount.rs', lines 220:16-220:25 -/
+/-- Trait implementation: [exact::amount::{impl core::cmp::PartialEq<exact::amount::ScalarExpr<I>> for exact::amount::ScalarExpr<I>}]
+    Source: 'exact/src/amount.rs', lines 140:16-140:25 -/
 @[reducible]
-def amount.LegScalarExpr.Insts.CoreCmpPartialEqLegScalarExpr :
-  core.cmp.PartialEq amount.LegScalarExpr amount.LegScalarExpr := {
-  eq := amount.LegScalarExpr.Insts.CoreCmpPartialEqLegScalarExpr.eq
+def amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr {I : Type _}
+  (corecmpPartialEqInst : core.cmp.PartialEq I I) : core.cmp.PartialEq
+  (amount.ScalarExpr I) (amount.ScalarExpr I) := {
+  eq := amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr.eq
+    corecmpPartialEqInst
 }
 
-/-- Trait implementation: [exact::amount::{impl core::marker::StructuralPartialEq for exact::amount::LegScalarExpr}]
-    Source: 'exact/src/amount.rs', lines 220:16-220:25 -/
+/-- Trait implementation: [exact::amount::{impl core::marker::StructuralPartialEq for exact::amount::ScalarExpr<I>}]
+    Source: 'exact/src/amount.rs', lines 140:16-140:25 -/
 @[reducible]
-def amount.LegScalarExpr.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq amount.LegScalarExpr := {
+def amount.ScalarExpr.Insts.CoreMarkerStructuralPartialEq {I : Type _}
+  (corecmpPartialEqInst : core.cmp.PartialEq I I) :
+  core.marker.StructuralPartialEq (amount.ScalarExpr I) := {
 }
 
-/-- [exact::amount::{impl core::cmp::Eq for exact::amount::LegScalarExpr}::assert_fields_are_eq]:
-    Source: 'exact/src/amount.rs', lines 220:27-220:29
+/-- [exact::amount::{impl core::cmp::Eq for exact::amount::ScalarExpr<I>}::assert_fields_are_eq]:
+    Source: 'exact/src/amount.rs', lines 140:27-140:29
     Visibility: public -/
-def amount.LegScalarExpr.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : amount.LegScalarExpr) : Result Unit := do
+def amount.ScalarExpr.Insts.CoreCmpEq.assert_fields_are_eq
+  {I : Type _} (corecmpEqInst : core.cmp.Eq I) (self : amount.ScalarExpr I) :
+  Result Unit
+  := do
   ok ()
 
-/-- Trait implementation: [exact::amount::{impl core::cmp::Eq for exact::amount::LegScalarExpr}]
-    Source: 'exact/src/amount.rs', lines 220:27-220:29 -/
+/-- Trait implementation: [exact::amount::{impl core::cmp::Eq for exact::amount::ScalarExpr<I>}]
+    Source: 'exact/src/amount.rs', lines 140:27-140:29 -/
 @[reducible]
-def amount.LegScalarExpr.Insts.CoreCmpEq : core.cmp.Eq amount.LegScalarExpr
-  := {
-  partialEqInst := amount.LegScalarExpr.Insts.CoreCmpPartialEqLegScalarExpr
+def amount.ScalarExpr.Insts.CoreCmpEq {I : Type _} (corecmpEqInst : core.cmp.Eq
+  I) : core.cmp.Eq (amount.ScalarExpr I) := {
+  partialEqInst := amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr
+    corecmpEqInst.partialEqInst
   assert_fields_are_eq :=
-    amount.LegScalarExpr.Insts.CoreCmpEq.assert_fields_are_eq
+    amount.ScalarExpr.Insts.CoreCmpEq.assert_fields_are_eq corecmpEqInst
 }
 
+/-- [exact::amount::pair]:
+    Source: 'exact/src/amount.rs', lines 195:0-209:1 -/
+def amount.pair
+  (left : amount.Dimensioned) (right : amount.Dimensioned) :
+  Result amount.Pair
+  := do
+  match left with
+  | amount.Dimensioned.Of left1 =>
+    match right with
+    | amount.Dimensioned.Of right1 => ok (amount.Pair.Both left1 right1)
+    | amount.Dimensioned.Unequal => ok amount.Pair.Unequal
+    | amount.Dimensioned.Unknown => ok amount.Pair.Unknown
+  | amount.Dimensioned.Unequal =>
+    match right with
+    | amount.Dimensioned.Of _ => ok amount.Pair.Unequal
+    | amount.Dimensioned.Unequal => ok amount.Pair.Unequal
+    | amount.Dimensioned.Unknown => ok amount.Pair.Unknown
+  | amount.Dimensioned.Unknown =>
+    match right with
+    | amount.Dimensioned.Of _ => ok amount.Pair.Unknown
+    | amount.Dimensioned.Unequal => ok amount.Pair.Unknown
+    | amount.Dimensioned.Unknown => ok amount.Pair.Unknown
+
+/-- [exact::text::{impl core::cmp::PartialEq<exact::text::Text> for exact::text::Text}::eq]:
+    Source: 'exact/src/text.rs', lines 10:16-10:25
+    Visibility: public -/
+def text.Text.Insts.CoreCmpPartialEqText.eq
+  (self : text.Text) (other : text.Text) : Result Bool := do
+  alloc.vec.partial_eq.PartialEqVec.eq core.cmp.PartialEqU8 self.bytes
+    other.bytes
+
+/-- [exact::name::{impl core::cmp::PartialEq<exact::name::Scoped> for exact::name::Scoped}::eq]:
+    Source: 'exact/src/name.rs', lines 21:16-21:25
+    Visibility: public -/
+def name.Scoped.Insts.CoreCmpPartialEqScoped.eq
+  (self : name.Scoped) (other : name.Scoped) : Result Bool := do
+  let b ←
+    text.Text.Insts.CoreCmpPartialEqText.eq self.registry other.registry
+  if b
+  then text.Text.Insts.CoreCmpPartialEqText.eq self.code other.code
+  else ok false
+
+/-- [exact::name::{impl core::cmp::PartialEq<exact::name::Asset> for exact::name::Asset}::eq]:
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Asset.Insts.CoreCmpPartialEqAsset.eq
+  (self : name.Asset) (other : name.Asset) : Result Bool := do
+  name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.id other.id
+
+/-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::Asset> for exact::name::Asset}]
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Asset.Insts.CoreCmpPartialEqAsset : core.cmp.PartialEq name.Asset
+  name.Asset := {
+  eq := name.Asset.Insts.CoreCmpPartialEqAsset.eq
+}
+
+/-- [exact::unit::{impl core::cmp::PartialEq<exact::unit::Base> for exact::unit::Base}::eq]:
+    Source: 'exact/src/unit.rs', lines 98:16-98:25
+    Visibility: public -/
+def unit.Base.Insts.CoreCmpPartialEqBase.eq
+  (self : unit.Base) (other : unit.Base) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | unit.Base.Asset __self_0 =>
+      match other with
+      | unit.Base.Asset __arg1_0 =>
+        name.Asset.Insts.CoreCmpPartialEqAsset.eq __self_0 __arg1_0
+      | unit.Base.Nanoseconds => ok true
+      | unit.Base.Probability => ok true
+    | unit.Base.Nanoseconds => ok true
+    | unit.Base.Probability => ok true
+  else ok false
+
+/-- [exact::unit::power_where]:
+    Source: 'exact/src/unit.rs', lines 149:0-155:1 -/
+def unit.power_where
+  (factor : unit.Factor) (base : unit.Base) (otherwise : Std.Usize) :
+  Result Std.Usize
+  := do
+  let b ← unit.Base.Insts.CoreCmpPartialEqBase.eq factor.base base
+  if b
+  then ok factor.power
+  else ok otherwise
+
+/-- [exact::unit::power_in]: loop body 0:
+    Source: 'exact/src/unit.rs', lines 161:4-164:5 -/
+@[rust_loop_body]
+def unit.power_in_loop.body
+  (factors : Slice unit.Factor) (base : unit.Base) (power : Std.Usize)
+  (i : Std.Usize) :
+  Result (ControlFlow (Std.Usize × Std.Usize) Std.Usize)
+  := do
+  let i1 := Slice.len factors
+  if i < i1
+  then
+    let f ← Slice.index_usize factors i
+    let power1 ← unit.power_where f base power
+    let i2 ← i + 1#usize
+    ok (cont (power1, i2))
+  else ok (done power)
+
+/-- [exact::unit::power_in]: loop 0:
+    Source: 'exact/src/unit.rs', lines 161:4-164:5 -/
+@[rust_loop]
+def unit.power_in_loop
+  (factors : Slice unit.Factor) (base : unit.Base) (power : Std.Usize)
+  (i : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun (power1, i1) => unit.power_in_loop.body factors base power1 i1)
+    (power, i)
+
+/-- [exact::unit::power_in]:
+    Source: 'exact/src/unit.rs', lines 158:0-166:1 -/
+@[reducible]
+def unit.power_in
+  (factors : Slice unit.Factor) (base : unit.Base) : Result Std.Usize := do
+  unit.power_in_loop factors base 0#usize 0#usize
+
+/-- [exact::unit::and_within]:
+    Source: 'exact/src/unit.rs', lines 227:0-233:1 -/
+def unit.and_within
+  (so_far : Bool) (factor : unit.Factor) (others : Slice unit.Factor) :
+  Result Bool
+  := do
+  if so_far
+  then let i ← unit.power_in others factor.base
+       ok (i = factor.power)
+  else ok false
+
+/-- [exact::unit::within]: loop body 0:
+    Source: 'exact/src/unit.rs', lines 239:4-242:5 -/
+@[rust_loop_body]
+def unit.within_loop.body
+  (left : Slice unit.Factor) (right : Slice unit.Factor) (all : Bool)
+  (i : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i1 := Slice.len left
+  if i < i1
+  then
+    let f ← Slice.index_usize left i
+    let all1 ← unit.and_within all f right
+    let i2 ← i + 1#usize
+    ok (cont (all1, i2))
+  else ok (done all)
+
+/-- [exact::unit::within]: loop 0:
+    Source: 'exact/src/unit.rs', lines 239:4-242:5 -/
+@[rust_loop]
+def unit.within_loop
+  (left : Slice unit.Factor) (right : Slice unit.Factor) (all : Bool)
+  (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (all1, i1) => unit.within_loop.body left right all1 i1)
+    (all, i)
+
+/-- [exact::unit::within]:
+    Source: 'exact/src/unit.rs', lines 236:0-244:1 -/
+@[reducible]
+def unit.within
+  (left : Slice unit.Factor) (right : Slice unit.Factor) : Result Bool := do
+  unit.within_loop left right true 0#usize
+
+/-- [exact::unit::{exact::unit::Shape}::same]:
+    Source: 'exact/src/unit.rs', lines 316:4-321:5
+    Visibility: public -/
+def unit.Shape.same
+  (self : unit.Shape) (other : unit.Shape) : Result Bool := do
+  let s := alloc.vec.Vec.deref self.over
+  let s1 := alloc.vec.Vec.deref other.over
+  let b ← unit.within s s1
+  if b
+  then
+    let s2 := alloc.vec.Vec.deref other.over
+    let s3 := alloc.vec.Vec.deref self.over
+    let b1 ← unit.within s2 s3
+    if b1
+    then
+      let s4 := alloc.vec.Vec.deref self.under
+      let s5 := alloc.vec.Vec.deref other.under
+      let b2 ← unit.within s4 s5
+      if b2
+      then
+        let s6 := alloc.vec.Vec.deref other.under
+        let s7 := alloc.vec.Vec.deref self.under
+        unit.within s6 s7
+      else ok false
+    else ok false
+  else ok false
+
+/-- [exact::amount::one_shape]:
+    Source: 'exact/src/amount.rs', lines 212:0-224:1 -/
+def amount.one_shape
+  (left : amount.Dimensioned) (right : amount.Dimensioned) :
+  Result amount.Dimensioned
+  := do
+  let p ← amount.pair left right
+  match p with
+  | amount.Pair.Both left1 right1 =>
+    let b ← unit.Shape.same left1 right1
+    if b
+    then ok (amount.Dimensioned.Of left1)
+    else ok amount.Dimensioned.Unequal
+  | amount.Pair.Unequal => ok amount.Dimensioned.Unequal
+  | amount.Pair.Unknown => ok amount.Dimensioned.Unknown
+
+/-- [exact::unit::copied]: loop body 0:
+    Source: 'exact/src/unit.rs', lines 202:4-205:5 -/
+@[rust_loop_body]
+def unit.copied_loop.body
+  (factors : Slice unit.Factor) (out : alloc.vec.Vec unit.Factor)
+  (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec unit.Factor) × Std.Usize) (alloc.vec.Vec
+    unit.Factor))
+  := do
+  let i1 := Slice.len factors
+  if i < i1
+  then
+    let f ← Slice.index_usize factors i
+    let f1 ← unit.Factor.Insts.CoreCloneClone.clone f
+    let out1 ← alloc.vec.Vec.push out f1
+    let i2 ← i + 1#usize
+    ok (cont (out1, i2))
+  else ok (done out)
+
+/-- [exact::unit::copied]: loop 0:
+    Source: 'exact/src/unit.rs', lines 202:4-205:5 -/
+@[rust_loop]
+def unit.copied_loop
+  (factors : Slice unit.Factor) (out : alloc.vec.Vec unit.Factor)
+  (i : Std.Usize) :
+  Result (alloc.vec.Vec unit.Factor)
+  := do
+  loop
+    (fun (out1, i1) => unit.copied_loop.body factors out1 i1)
+    (out, i)
+
+/-- [exact::unit::copied]:
+    Source: 'exact/src/unit.rs', lines 199:0-207:1 -/
+@[reducible]
+def unit.copied
+  (factors : Slice unit.Factor) : Result (alloc.vec.Vec unit.Factor) := do
+  unit.copied_loop factors (alloc.vec.Vec.new unit.Factor) 0#usize
+
+/-- [exact::unit::{exact::unit::Shape}::inverse]:
+    Source: 'exact/src/unit.rs', lines 256:4-261:5 -/
+def unit.Shape.inverse (self : unit.Shape) : Result unit.Shape := do
+  let s := alloc.vec.Vec.deref self.under
+  let v ← unit.copied s
+  let s1 := alloc.vec.Vec.deref self.over
+  let v1 ← unit.copied s1
+  ok { over := v, under := v1 }
+
+/-- [exact::unit::kept_unless]:
+    Source: 'exact/src/unit.rs', lines 173:0-180:1 -/
+def unit.kept_unless
+  (kept : alloc.vec.Vec unit.Factor) (factor : unit.Factor) (base : unit.Base)
+  :
+  Result (alloc.vec.Vec unit.Factor)
+  := do
+  let b ← unit.Base.Insts.CoreCmpPartialEqBase.eq factor.base base
+  if b
+  then ok kept
+  else
+    let f ← unit.Factor.Insts.CoreCloneClone.clone factor
+    alloc.vec.Vec.push kept f
+
+/-- [exact::unit::with_power]: loop body 0:
+    Source: 'exact/src/unit.rs', lines 186:4-189:5 -/
+@[rust_loop_body]
+def unit.with_power_loop.body
+  (factors : Slice unit.Factor) (base : unit.Base)
+  (out : alloc.vec.Vec unit.Factor) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec unit.Factor) × Std.Usize) (alloc.vec.Vec
+    unit.Factor))
+  := do
+  let i1 := Slice.len factors
+  if i < i1
+  then
+    let f ← Slice.index_usize factors i
+    let out1 ← unit.kept_unless out f base
+    let i2 ← i + 1#usize
+    ok (cont (out1, i2))
+  else ok (done out)
+
+/-- [exact::unit::with_power]: loop 0:
+    Source: 'exact/src/unit.rs', lines 186:4-189:5 -/
+@[rust_loop]
+def unit.with_power_loop
+  (factors : Slice unit.Factor) (base : unit.Base)
+  (out : alloc.vec.Vec unit.Factor) (i : Std.Usize) :
+  Result (alloc.vec.Vec unit.Factor)
+  := do
+  loop
+    (fun (out1, i1) => unit.with_power_loop.body factors base out1 i1)
+    (out, i)
+
+/-- [exact::unit::with_power]:
+    Source: 'exact/src/unit.rs', lines 183:0-197:1 -/
+def unit.with_power
+  (factors : Slice unit.Factor) (base : unit.Base) (power : Std.Usize) :
+  Result (alloc.vec.Vec unit.Factor)
+  := do
+  let out ←
+    unit.with_power_loop factors base (alloc.vec.Vec.new unit.Factor) 0#usize
+  if power > 0#usize
+  then
+    let b ← unit.Base.Insts.CoreCloneClone.clone base
+    alloc.vec.Vec.push out ({ base := b, power } : unit.Factor)
+  else ok out
+
+/-- [exact::unit::multiplied]:
+    Source: 'exact/src/unit.rs', lines 211:0-224:1 -/
+def unit.multiplied
+  (over : Slice unit.Factor) (under : Slice unit.Factor) (base : unit.Base) :
+  Result unit.Shape
+  := do
+  let below ← unit.power_in under base
+  if below > 0#usize
+  then
+    let v ← unit.copied over
+    let i ← below - 1#usize
+    let v1 ← unit.with_power under base i
+    ok { over := v, under := v1 }
+  else
+    let i ← unit.power_in over base
+    let i1 ← i + 1#usize
+    let v ← unit.with_power over base i1
+    let v1 ← unit.copied under
+    ok { over := v, under := v1 }
+
+/-- [exact::unit::{exact::unit::Shape}::by_base]:
+    Source: 'exact/src/unit.rs', lines 264:4-270:5 -/
+def unit.Shape.by_base
+  (self : unit.Shape) (base : unit.Base) (on_top : Bool) :
+  Result unit.Shape
+  := do
+  if on_top
+  then
+    let s := alloc.vec.Vec.deref self.over
+    let s1 := alloc.vec.Vec.deref self.under
+    unit.multiplied s s1 base
+  else
+    let s := alloc.vec.Vec.deref self.under
+    let s1 := alloc.vec.Vec.deref self.over
+    let s2 ← unit.multiplied s s1 base
+    unit.Shape.inverse s2
+
+/-- [exact::unit::{exact::unit::Shape}::by_factor]: loop body 0:
+    Source: 'exact/src/unit.rs', lines 285:8-288:9 -/
+@[rust_loop_body]
+def unit.Shape.by_factor_loop.body
+  (factor : unit.Factor) (on_top : Bool) (shape : unit.Shape) (k : Std.Usize) :
+  Result (ControlFlow (unit.Shape × Std.Usize) unit.Shape)
+  := do
+  if k < factor.power
+  then
+    let shape1 ← unit.Shape.by_base shape factor.base on_top
+    let k1 ← k + 1#usize
+    ok (cont (shape1, k1))
+  else ok (done shape)
+
+/-- [exact::unit::{exact::unit::Shape}::by_factor]: loop 0:
+    Source: 'exact/src/unit.rs', lines 285:8-288:9 -/
+@[rust_loop]
+def unit.Shape.by_factor_loop
+  (factor : unit.Factor) (on_top : Bool) (shape : unit.Shape) (k : Std.Usize) :
+  Result unit.Shape
+  := do
+  loop
+    (fun (shape1, k1) => unit.Shape.by_factor_loop.body factor on_top shape1
+      k1)
+    (shape, k)
+
+/-- [exact::unit::{exact::unit::Shape}::by_factor]:
+    Source: 'exact/src/unit.rs', lines 282:4-290:5 -/
+def unit.Shape.by_factor
+  (self : unit.Shape) (factor : unit.Factor) (on_top : Bool) :
+  Result unit.Shape
+  := do
+  let shape ← unit.Shape.Insts.CoreCloneClone.clone self
+  unit.Shape.by_factor_loop factor on_top shape 0#usize
+
+/-- [exact::unit::{exact::unit::Shape}::by_factors]: loop body 0:
+    Source: 'exact/src/unit.rs', lines 296:8-299:9 -/
+@[rust_loop_body]
+def unit.Shape.by_factors_loop.body
+  (factors : Slice unit.Factor) (on_top : Bool) (shape : unit.Shape)
+  (i : Std.Usize) :
+  Result (ControlFlow (unit.Shape × Std.Usize) unit.Shape)
+  := do
+  let i1 := Slice.len factors
+  if i < i1
+  then
+    let f ← Slice.index_usize factors i
+    let shape1 ← unit.Shape.by_factor shape f on_top
+    let i2 ← i + 1#usize
+    ok (cont (shape1, i2))
+  else ok (done shape)
+
+/-- [exact::unit::{exact::unit::Shape}::by_factors]: loop 0:
+    Source: 'exact/src/unit.rs', lines 296:8-299:9 -/
+@[rust_loop]
+def unit.Shape.by_factors_loop
+  (factors : Slice unit.Factor) (on_top : Bool) (shape : unit.Shape)
+  (i : Std.Usize) :
+  Result unit.Shape
+  := do
+  loop
+    (fun (shape1, i1) => unit.Shape.by_factors_loop.body factors on_top shape1
+      i1)
+    (shape, i)
+
+/-- [exact::unit::{exact::unit::Shape}::by_factors]:
+    Source: 'exact/src/unit.rs', lines 293:4-301:5 -/
+def unit.Shape.by_factors
+  (self : unit.Shape) (factors : Slice unit.Factor) (on_top : Bool) :
+  Result unit.Shape
+  := do
+  let shape ← unit.Shape.Insts.CoreCloneClone.clone self
+  unit.Shape.by_factors_loop factors on_top shape 0#usize
+
+/-- [exact::unit::{exact::unit::Shape}::times]:
+    Source: 'exact/src/unit.rs', lines 304:4-307:5
+    Visibility: public -/
+def unit.Shape.times
+  (self : unit.Shape) (other : unit.Shape) : Result unit.Shape := do
+  let s := alloc.vec.Vec.deref other.over
+  let s1 ← unit.Shape.by_factors self s true
+  let s2 := alloc.vec.Vec.deref other.under
+  unit.Shape.by_factors s1 s2 false
+
+/-- [exact::amount::product_shape]:
+    Source: 'exact/src/amount.rs', lines 227:0-235:1 -/
+def amount.product_shape
+  (left : amount.Dimensioned) (right : amount.Dimensioned) :
+  Result amount.Dimensioned
+  := do
+  let p ← amount.pair left right
+  match p with
+  | amount.Pair.Both left1 right1 =>
+    let s ← unit.Shape.times left1 right1
+    ok (amount.Dimensioned.Of s)
+  | amount.Pair.Unequal => ok amount.Dimensioned.Unequal
+  | amount.Pair.Unknown => ok amount.Dimensioned.Unknown
+
+/-- [exact::unit::{exact::unit::Shape}::per]:
+    Source: 'exact/src/unit.rs', lines 310:4-313:5
+    Visibility: public -/
+def unit.Shape.per
+  (self : unit.Shape) (other : unit.Shape) : Result unit.Shape := do
+  let s := alloc.vec.Vec.deref other.over
+  let s1 ← unit.Shape.by_factors self s false
+  let s2 := alloc.vec.Vec.deref other.under
+  unit.Shape.by_factors s1 s2 true
+
+/-- [exact::amount::quotient_shape]:
+    Source: 'exact/src/amount.rs', lines 238:0-246:1 -/
+def amount.quotient_shape
+  (left : amount.Dimensioned) (right : amount.Dimensioned) :
+  Result amount.Dimensioned
+  := do
+  let p ← amount.pair left right
+  match p with
+  | amount.Pair.Both left1 right1 =>
+    let s ← unit.Shape.per left1 right1
+    ok (amount.Dimensioned.Of s)
+  | amount.Pair.Unequal => ok amount.Dimensioned.Unequal
+  | amount.Pair.Unknown => ok amount.Dimensioned.Unknown
+
 /-- [exact::num::{exact::num::Sign}::flip]:
-    Source: 'exact/src/num.rs', lines 33:4-38:5
+    Source: 'exact/src/num.rs', lines 52:4-57:5
     Visibility: public -/
 def num.Sign.flip (self : num.Sign) : Result num.Sign := do
   match self with
-  | num.Sign.NonNeg => ok num.Sign.Neg
-  | num.Sign.Neg => ok num.Sign.NonNeg
+  | num.Sign.Pos => ok num.Sign.Neg
+  | num.Sign.Neg => ok num.Sign.Pos
 
 /-- [exact::num::{exact::num::Q}::neg]:
-    Source: 'exact/src/num.rs', lines 719:4-729:5
+    Source: 'exact/src/num.rs', lines 911:4-919:5
     Visibility: public -/
 def num.Q.neg (self : num.Q) : Result num.Q := do
-  let b ← num.Mag.is_zero self.numer
-  if b
-  then num.Q.zero
-  else
-    let s ← num.Sign.flip self.sign
-    let m ← num.Mag.Insts.CoreCloneClone.clone self.numer
-    let pm ← num.PosMag.Insts.CoreCloneClone.clone self.denom
-    ok { sign := s, numer := m, denom := pm }
+  match self with
+  | num.Q.Zero => ok num.Q.Zero
+  | num.Q.Of sign size =>
+    let s ← num.Sign.flip sign
+    let pq ← num.PosQ.Insts.CoreCloneClone.clone size
+    ok (num.Q.Of s pq)
 
-/-- [exact::amount::{exact::amount::LegScalarExpr}::eval]:
-    Source: 'exact/src/amount.rs', lines 249:4-280:5
+/-- [exact::amount::{exact::amount::ScalarExpr<I>}::eval]:
+    Source: 'exact/src/amount.rs', lines 250:4-274:5
     Visibility: public -/
-def amount.LegScalarExpr.eval
-  (self : amount.LegScalarExpr) (outer : amount.CauseEnv) (leg : amount.LegEnv)
-  :
+def amount.ScalarExpr.eval
+  {I : Type _} {E : Type _} (InputsInst : amount.Inputs E I)
+  (self : amount.ScalarExpr I) (env : E) :
   Result num.Q
   := do
   match self with
-  | amount.LegScalarExpr.Const value => num.Q.Insts.CoreCloneClone.clone value
-  | amount.LegScalarExpr.Input «name» =>
-    match «name» with
-    | amount.LegScopeInput.Outer input => amount.CauseEnv.get outer input
-    | amount.LegScopeInput.Leg input => amount.LegEnv.get leg input
-  | amount.LegScalarExpr.Add a b =>
-    let q ← amount.LegScalarExpr.eval a outer leg
-    let q1 ← amount.LegScalarExpr.eval b outer leg
+  | amount.ScalarExpr.Const value => num.Q.Insts.CoreCloneClone.clone value
+  | amount.ScalarExpr.Input «name» => InputsInst.value env «name»
+  | amount.ScalarExpr.Add a b =>
+    let q ← amount.ScalarExpr.eval InputsInst a env
+    let q1 ← amount.ScalarExpr.eval InputsInst b env
     num.Q.add q q1
-  | amount.LegScalarExpr.Mul a b =>
-    let q ← amount.LegScalarExpr.eval a outer leg
-    let q1 ← amount.LegScalarExpr.eval b outer leg
+  | amount.ScalarExpr.Mul a b =>
+    let q ← amount.ScalarExpr.eval InputsInst a env
+    let q1 ← amount.ScalarExpr.eval InputsInst b env
     num.Q.mul q q1
-  | amount.LegScalarExpr.Neg a =>
-    let q ← amount.LegScalarExpr.eval a outer leg
+  | amount.ScalarExpr.Neg a =>
+    let q ← amount.ScalarExpr.eval InputsInst a env
     num.Q.neg q
-  | amount.LegScalarExpr.DivOr a b otherwise =>
-    let d ← amount.LegScalarExpr.eval b outer leg
-    let b1 ← num.Q.is_zero d
-    if b1
-    then amount.LegScalarExpr.eval otherwise outer leg
-    else
-      let q ← amount.LegScalarExpr.eval a outer leg
-      let q1 ← num.Q.zero
-      num.Q.div_or q d q1
-  | amount.LegScalarExpr.Least a b =>
-    let q ← amount.LegScalarExpr.eval a outer leg
-    let q1 ← amount.LegScalarExpr.eval b outer leg
+  | amount.ScalarExpr.DivOr a b otherwise =>
+    let q ← amount.ScalarExpr.eval InputsInst b env
+    match q with
+    | num.Q.Zero => amount.ScalarExpr.eval InputsInst otherwise env
+    | num.Q.Of sign size =>
+      let q1 ← amount.ScalarExpr.eval InputsInst a env
+      num.Q.over q1 sign size
+  | amount.ScalarExpr.Least a b =>
+    let q ← amount.ScalarExpr.eval InputsInst a env
+    let q1 ← amount.ScalarExpr.eval InputsInst b env
     num.Q.min q q1
-  | amount.LegScalarExpr.Greatest a b =>
-    let q ← amount.LegScalarExpr.eval a outer leg
-    let q1 ← amount.LegScalarExpr.eval b outer leg
+  | amount.ScalarExpr.Greatest a b =>
+    let q ← amount.ScalarExpr.eval InputsInst a env
+    let q1 ← amount.ScalarExpr.eval InputsInst b env
     num.Q.max q q1
-  | amount.LegScalarExpr.IfLe a b when_le otherwise =>
-    let q ← amount.LegScalarExpr.eval a outer leg
-    let q1 ← amount.LegScalarExpr.eval b outer leg
+  | amount.ScalarExpr.IfLe a b when_le otherwise =>
+    let q ← amount.ScalarExpr.eval InputsInst a env
+    let q1 ← amount.ScalarExpr.eval InputsInst b env
     let c ← num.Q.compare q q1
     match c with
-    | num.Cmp.Less => amount.LegScalarExpr.eval when_le outer leg
-    | num.Cmp.Equal => amount.LegScalarExpr.eval when_le outer leg
-    | num.Cmp.Greater => amount.LegScalarExpr.eval otherwise outer leg
-  | amount.LegScalarExpr.Round mode quantum a =>
-    let q ← amount.LegScalarExpr.eval a outer leg
+    | num.Cmp.Less => amount.ScalarExpr.eval InputsInst when_le env
+    | num.Cmp.Equal => amount.ScalarExpr.eval InputsInst when_le env
+    | num.Cmp.Greater => amount.ScalarExpr.eval InputsInst otherwise env
+  | amount.ScalarExpr.Round mode quantum a =>
+    let q ← amount.ScalarExpr.eval InputsInst a env
     amount.Rounding.apply mode quantum q
 partial_fixpoint
 
-/-- [exact::amount::{impl core::clone::Clone for exact::amount::Expr}::clone]:
-    Source: 'exact/src/amount.rs', lines 284:9-284:14
+/-- [exact::unit::{exact::unit::Shape}::pure]:
+    Source: 'exact/src/unit.rs', lines 248:4-253:5
+    Visibility: public -/
+def unit.Shape.pure : Result unit.Shape := do
+  ok
+    {
+      over := (alloc.vec.Vec.new unit.Factor),
+      under := (alloc.vec.Vec.new unit.Factor)
+    }
+
+/-- [exact::amount::{exact::amount::ScalarExpr<I>}::shape]:
+    Source: 'exact/src/amount.rs', lines 277:4-313:5
+    Visibility: public -/
+def amount.ScalarExpr.shape
+  {I : Type _} {S : Type _} (ShapesInst : amount.Shapes S I)
+  (self : amount.ScalarExpr I) (shapes : S) :
+  Result amount.Dimensioned
+  := do
+  match self with
+  | amount.ScalarExpr.Const _ =>
+    let s ← unit.Shape.pure
+    ok (amount.Dimensioned.Of s)
+  | amount.ScalarExpr.Input «name» =>
+    let o ← ShapesInst.shape shapes «name»
+    match o with
+    | none => ok amount.Dimensioned.Unknown
+    | some shape => ok (amount.Dimensioned.Of shape)
+  | amount.ScalarExpr.Add a b =>
+    let d ← amount.ScalarExpr.shape ShapesInst a shapes
+    let d1 ← amount.ScalarExpr.shape ShapesInst b shapes
+    amount.one_shape d d1
+  | amount.ScalarExpr.Mul a b =>
+    let d ← amount.ScalarExpr.shape ShapesInst a shapes
+    let d1 ← amount.ScalarExpr.shape ShapesInst b shapes
+    amount.product_shape d d1
+  | amount.ScalarExpr.Neg a => amount.ScalarExpr.shape ShapesInst a shapes
+  | amount.ScalarExpr.DivOr a b otherwise =>
+    let d ← amount.ScalarExpr.shape ShapesInst a shapes
+    let d1 ← amount.ScalarExpr.shape ShapesInst b shapes
+    let d2 ← amount.quotient_shape d d1
+    let d3 ← amount.ScalarExpr.shape ShapesInst otherwise shapes
+    amount.one_shape d2 d3
+  | amount.ScalarExpr.Least a b =>
+    let d ← amount.ScalarExpr.shape ShapesInst a shapes
+    let d1 ← amount.ScalarExpr.shape ShapesInst b shapes
+    amount.one_shape d d1
+  | amount.ScalarExpr.Greatest a b =>
+    let d ← amount.ScalarExpr.shape ShapesInst a shapes
+    let d1 ← amount.ScalarExpr.shape ShapesInst b shapes
+    amount.one_shape d d1
+  | amount.ScalarExpr.IfLe a b when_le otherwise =>
+    let d ← amount.ScalarExpr.shape ShapesInst a shapes
+    let d1 ← amount.ScalarExpr.shape ShapesInst b shapes
+    let d2 ← amount.one_shape d d1
+    match d2 with
+    | amount.Dimensioned.Of _ =>
+      let d3 ← amount.ScalarExpr.shape ShapesInst when_le shapes
+      let d4 ← amount.ScalarExpr.shape ShapesInst otherwise shapes
+      amount.one_shape d3 d4
+    | amount.Dimensioned.Unequal => ok amount.Dimensioned.Unequal
+    | amount.Dimensioned.Unknown => ok amount.Dimensioned.Unknown
+  | amount.ScalarExpr.Round _ _ a =>
+    amount.ScalarExpr.shape ShapesInst a shapes
+partial_fixpoint
+
+/-- [exact::amount::{impl core::clone::Clone for exact::amount::Scoped<I, K>}::clone]:
+    Source: 'exact/src/amount.rs', lines 318:9-318:14
+    Visibility: public -/
+def amount.Scoped.Insts.CoreCloneClone.clone
+  {I : Type _} {K : Type _} (corecloneCloneInst : core.clone.Clone I)
+  (corecloneCloneInst1 : core.clone.Clone K) (self : amount.Scoped I K) :
+  Result (amount.Scoped I K)
+  := do
+  match self with
+  | amount.Scoped.Outer __self_0 =>
+    let t ← corecloneCloneInst.clone __self_0
+    ok (amount.Scoped.Outer t)
+  | amount.Scoped.Leg __self_0 =>
+    let t ← corecloneCloneInst1.clone __self_0
+    ok (amount.Scoped.Leg t)
+
+/-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::Scoped<I, K>}]
+    Source: 'exact/src/amount.rs', lines 318:9-318:14 -/
+@[reducible]
+def amount.Scoped.Insts.CoreCloneClone {I : Type _} {K : Type _}
+  (corecloneCloneInst : core.clone.Clone I) (corecloneCloneInst1 :
+  core.clone.Clone K) : core.clone.Clone (amount.Scoped I K) := {
+  clone := amount.Scoped.Insts.CoreCloneClone.clone corecloneCloneInst
+    corecloneCloneInst1
+}
+
+/-- [exact::amount::{impl core::cmp::PartialEq<exact::amount::Scoped<I, K>> for exact::amount::Scoped<I, K>}::eq]:
+    Source: 'exact/src/amount.rs', lines 318:16-318:25
+    Visibility: public -/
+def amount.Scoped.Insts.CoreCmpPartialEqScoped.eq
+  {I : Type _} {K : Type _} (corecmpPartialEqInst : core.cmp.PartialEq I I)
+  (corecmpPartialEqInst1 : core.cmp.PartialEq K K) (self : amount.Scoped I K)
+  (other : amount.Scoped I K) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | amount.Scoped.Outer __self_0 =>
+      match other with
+      | amount.Scoped.Outer __arg1_0 =>
+        core.cmp.impls.PartialEqShared.eq corecmpPartialEqInst __self_0
+          __arg1_0
+      | amount.Scoped.Leg _ => fail panic
+    | amount.Scoped.Leg __self_0 =>
+      match other with
+      | amount.Scoped.Outer _ => fail panic
+      | amount.Scoped.Leg __arg1_0 =>
+        core.cmp.impls.PartialEqShared.eq corecmpPartialEqInst1 __self_0
+          __arg1_0
+  else ok false
+
+/-- Trait implementation: [exact::amount::{impl core::cmp::PartialEq<exact::amount::Scoped<I, K>> for exact::amount::Scoped<I, K>}]
+    Source: 'exact/src/amount.rs', lines 318:16-318:25 -/
+@[reducible]
+def amount.Scoped.Insts.CoreCmpPartialEqScoped {I : Type _} {K : Type _}
+  (corecmpPartialEqInst : core.cmp.PartialEq I I) (corecmpPartialEqInst1 :
+  core.cmp.PartialEq K K) : core.cmp.PartialEq (amount.Scoped I K)
+  (amount.Scoped I K) := {
+  eq := amount.Scoped.Insts.CoreCmpPartialEqScoped.eq corecmpPartialEqInst
+    corecmpPartialEqInst1
+}
+
+/-- Trait implementation: [exact::amount::{impl core::marker::StructuralPartialEq for exact::amount::Scoped<I, K>}]
+    Source: 'exact/src/amount.rs', lines 318:16-318:25 -/
+@[reducible]
+def amount.Scoped.Insts.CoreMarkerStructuralPartialEq {I : Type _} {K : Type _}
+  (corecmpPartialEqInst : core.cmp.PartialEq I I) (corecmpPartialEqInst1 :
+  core.cmp.PartialEq K K) : core.marker.StructuralPartialEq (amount.Scoped I K)
+  := {
+}
+
+/-- [exact::amount::{impl core::cmp::Eq for exact::amount::Scoped<I, K>}::assert_fields_are_eq]:
+    Source: 'exact/src/amount.rs', lines 318:27-318:29
+    Visibility: public -/
+def amount.Scoped.Insts.CoreCmpEq.assert_fields_are_eq
+  {I : Type _} {K : Type _} (corecmpEqInst : core.cmp.Eq I) (corecmpEqInst1 :
+  core.cmp.Eq K) (self : amount.Scoped I K) :
+  Result Unit
+  := do
+  ok ()
+
+/-- Trait implementation: [exact::amount::{impl core::cmp::Eq for exact::amount::Scoped<I, K>}]
+    Source: 'exact/src/amount.rs', lines 318:27-318:29 -/
+@[reducible]
+def amount.Scoped.Insts.CoreCmpEq {I : Type _} {K : Type _} (corecmpEqInst :
+  core.cmp.Eq I) (corecmpEqInst1 : core.cmp.Eq K) : core.cmp.Eq (amount.Scoped
+  I K) := {
+  partialEqInst := amount.Scoped.Insts.CoreCmpPartialEqScoped
+    corecmpEqInst.partialEqInst corecmpEqInst1.partialEqInst
+  assert_fields_are_eq := amount.Scoped.Insts.CoreCmpEq.assert_fields_are_eq
+    corecmpEqInst corecmpEqInst1
+}
+
+/-- [exact::amount::{impl exact::amount::Inputs<exact::amount::Scoped<I, K>> for exact::amount::InLeg<'_0, E, L>}::value]:
+    Source: 'exact/src/amount.rs', lines 331:4-336:5
+    Visibility: public -/
+def amount.InLeg.Insts.ExactAmountInputsScoped.value
+  {I : Type _} {K : Type _} {E : Type _} {L : Type _} (InputsInst :
+  amount.Inputs E I) (InputsInst1 : amount.Inputs L K)
+  (self : amount.InLeg E L) (input : amount.Scoped I K) :
+  Result num.Q
+  := do
+  match input with
+  | amount.Scoped.Outer input1 => InputsInst.value self.outer input1
+  | amount.Scoped.Leg input1 => InputsInst1.value self.leg input1
+
+/-- Trait implementation: [exact::amount::{impl exact::amount::Inputs<exact::amount::Scoped<I, K>> for exact::amount::InLeg<'_0, E, L>}]
+    Source: 'exact/src/amount.rs', lines 330:0-337:1 -/
+@[reducible]
+def amount.InLeg.Insts.ExactAmountInputsScoped {I : Type _} {K : Type _} {E :
+  Type _} {L : Type _} (InputsInst : amount.Inputs E I) (InputsInst1 :
+  amount.Inputs L K) : amount.Inputs (amount.InLeg E L) (amount.Scoped I K)
+  := {
+  value := amount.InLeg.Insts.ExactAmountInputsScoped.value InputsInst
+    InputsInst1
+}
+
+/-- [exact::amount::{impl core::clone::Clone for exact::amount::Expr<I, K>}::clone]:
+    Source: 'exact/src/amount.rs', lines 340:9-340:14
     Visibility: public -/
 def amount.Expr.Insts.CoreCloneClone.clone
-  (self : amount.Expr) : Result amount.Expr := do
+  {I : Type _} {K : Type _} (corecloneCloneInst : core.clone.Clone I)
+  (corecloneCloneInst1 : core.clone.Clone K) (self : amount.Expr I K) :
+  Result (amount.Expr I K)
+  := do
   match self with
   | amount.Expr.Const __self_0 =>
     let q ← num.Q.Insts.CoreCloneClone.clone __self_0
     ok (amount.Expr.Const q)
   | amount.Expr.Input __self_0 =>
-    let ci ← amount.CauseInput.Insts.CoreCloneClone.clone __self_0
-    ok (amount.Expr.Input ci)
+    let t ← corecloneCloneInst.clone __self_0
+    ok (amount.Expr.Input t)
   | amount.Expr.Add __self_0 __self_1 =>
-    let e ← amount.Expr.Insts.CoreCloneClone.clone __self_0
-    let e1 ← amount.Expr.Insts.CoreCloneClone.clone __self_1
+    let e ←
+      amount.Expr.Insts.CoreCloneClone.clone corecloneCloneInst
+        corecloneCloneInst1 __self_0
+    let e1 ←
+      amount.Expr.Insts.CoreCloneClone.clone corecloneCloneInst
+        corecloneCloneInst1 __self_1
     ok (amount.Expr.Add e e1)
   | amount.Expr.Mul __self_0 __self_1 =>
-    let e ← amount.Expr.Insts.CoreCloneClone.clone __self_0
-    let e1 ← amount.Expr.Insts.CoreCloneClone.clone __self_1
+    let e ←
+      amount.Expr.Insts.CoreCloneClone.clone corecloneCloneInst
+        corecloneCloneInst1 __self_0
+    let e1 ←
+      amount.Expr.Insts.CoreCloneClone.clone corecloneCloneInst
+        corecloneCloneInst1 __self_1
     ok (amount.Expr.Mul e e1)
   | amount.Expr.Neg __self_0 =>
-    let e ← amount.Expr.Insts.CoreCloneClone.clone __self_0
+    let e ←
+      amount.Expr.Insts.CoreCloneClone.clone corecloneCloneInst
+        corecloneCloneInst1 __self_0
     ok (amount.Expr.Neg e)
   | amount.Expr.DivOr __self_0 __self_1 __self_2 =>
-    let e ← amount.Expr.Insts.CoreCloneClone.clone __self_0
-    let e1 ← amount.Expr.Insts.CoreCloneClone.clone __self_1
-    let e2 ← amount.Expr.Insts.CoreCloneClone.clone __self_2
+    let e ←
+      amount.Expr.Insts.CoreCloneClone.clone corecloneCloneInst
+        corecloneCloneInst1 __self_0
+    let e1 ←
+      amount.Expr.Insts.CoreCloneClone.clone corecloneCloneInst
+        corecloneCloneInst1 __self_1
+    let e2 ←
+      amount.Expr.Insts.CoreCloneClone.clone corecloneCloneInst
+        corecloneCloneInst1 __self_2
     ok (amount.Expr.DivOr e e1 e2)
   | amount.Expr.Least __self_0 __self_1 =>
-    let e ← amount.Expr.Insts.CoreCloneClone.clone __self_0
-    let e1 ← amount.Expr.Insts.CoreCloneClone.clone __self_1
+    let e ←
+      amount.Expr.Insts.CoreCloneClone.clone corecloneCloneInst
+        corecloneCloneInst1 __self_0
+    let e1 ←
+      amount.Expr.Insts.CoreCloneClone.clone corecloneCloneInst
+        corecloneCloneInst1 __self_1
     ok (amount.Expr.Least e e1)
   | amount.Expr.Greatest __self_0 __self_1 =>
-    let e ← amount.Expr.Insts.CoreCloneClone.clone __self_0
-    let e1 ← amount.Expr.Insts.CoreCloneClone.clone __self_1
+    let e ←
+      amount.Expr.Insts.CoreCloneClone.clone corecloneCloneInst
+        corecloneCloneInst1 __self_0
+    let e1 ←
+      amount.Expr.Insts.CoreCloneClone.clone corecloneCloneInst
+        corecloneCloneInst1 __self_1
     ok (amount.Expr.Greatest e e1)
   | amount.Expr.IfLe __self_0 __self_1 __self_2 __self_3 =>
-    let e ← amount.Expr.Insts.CoreCloneClone.clone __self_0
-    let e1 ← amount.Expr.Insts.CoreCloneClone.clone __self_1
-    let e2 ← amount.Expr.Insts.CoreCloneClone.clone __self_2
-    let e3 ← amount.Expr.Insts.CoreCloneClone.clone __self_3
+    let e ←
+      amount.Expr.Insts.CoreCloneClone.clone corecloneCloneInst
+        corecloneCloneInst1 __self_0
+    let e1 ←
+      amount.Expr.Insts.CoreCloneClone.clone corecloneCloneInst
+        corecloneCloneInst1 __self_1
+    let e2 ←
+      amount.Expr.Insts.CoreCloneClone.clone corecloneCloneInst
+        corecloneCloneInst1 __self_2
+    let e3 ←
+      amount.Expr.Insts.CoreCloneClone.clone corecloneCloneInst
+        corecloneCloneInst1 __self_3
     ok (amount.Expr.IfLe e e1 e2 e3)
   | amount.Expr.Round __self_0 __self_1 __self_2 =>
     let r ← amount.Rounding.Insts.CoreCloneClone.clone __self_0
-    let q ← amount.Quantum.Insts.CoreCloneClone.clone __self_1
-    let e ← amount.Expr.Insts.CoreCloneClone.clone __self_2
-    ok (amount.Expr.Round r q e)
+    let pq ← num.PosQ.Insts.CoreCloneClone.clone __self_1
+    let e ←
+      amount.Expr.Insts.CoreCloneClone.clone corecloneCloneInst
+        corecloneCloneInst1 __self_2
+    ok (amount.Expr.Round r pq e)
   | amount.Expr.OverLegs __self_0 __self_1 __self_2 =>
     let lc ← amount.LegCombine.Insts.CoreCloneClone.clone __self_0
     let q ← num.Q.Insts.CoreCloneClone.clone __self_1
-    let lse ← amount.LegScalarExpr.Insts.CoreCloneClone.clone __self_2
-    ok (amount.Expr.OverLegs lc q lse)
+    let se ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone
+        (amount.Scoped.Insts.CoreCloneClone corecloneCloneInst
+        corecloneCloneInst1) __self_2
+    ok (amount.Expr.OverLegs lc q se)
 partial_fixpoint
 
-/-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::Expr}]
-    Source: 'exact/src/amount.rs', lines 284:9-284:14 -/
+/-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::Expr<I, K>}]
+    Source: 'exact/src/amount.rs', lines 340:9-340:14 -/
 @[reducible]
-def amount.Expr.Insts.CoreCloneClone : core.clone.Clone amount.Expr := {
-  clone := amount.Expr.Insts.CoreCloneClone.clone
+def amount.Expr.Insts.CoreCloneClone {I : Type _} {K : Type _}
+  (corecloneCloneInst : core.clone.Clone I) (corecloneCloneInst1 :
+  core.clone.Clone K) : core.clone.Clone (amount.Expr I K) := {
+  clone := amount.Expr.Insts.CoreCloneClone.clone corecloneCloneInst
+    corecloneCloneInst1
 }
 
-/-- [exact::amount::{impl core::cmp::PartialEq<exact::amount::Expr> for exact::amount::Expr}::eq]:
-    Source: 'exact/src/amount.rs', lines 284:16-284:25
+/-- [exact::amount::{impl core::cmp::PartialEq<exact::amount::Expr<I, K>> for exact::amount::Expr<I, K>}::eq]:
+    Source: 'exact/src/amount.rs', lines 340:16-340:25
     Visibility: public -/
 def amount.Expr.Insts.CoreCmpPartialEqExpr.eq
-  (self : amount.Expr) (other : amount.Expr) : Result Bool := do
+  {I : Type _} {K : Type _} (corecmpPartialEqInst : core.cmp.PartialEq I I)
+  (corecmpPartialEqInst1 : core.cmp.PartialEq K K) (self : amount.Expr I K)
+  (other : amount.Expr I K) :
+  Result Bool
+  := do
   let self1 := read_discriminant self
   let other1 := read_discriminant other
   if self1 = other1
@@ -2782,7 +3150,8 @@ def amount.Expr.Insts.CoreCmpPartialEqExpr.eq
       match other with
       | amount.Expr.Const _ => fail panic
       | amount.Expr.Input __arg1_0 =>
-        amount.CauseInput.Insts.CoreCmpPartialEqCauseInput.eq __self_0 __arg1_0
+        core.cmp.impls.PartialEqShared.eq corecmpPartialEqInst __self_0
+          __arg1_0
       | amount.Expr.Add _ _ => fail panic
       | amount.Expr.Mul _ _ => fail panic
       | amount.Expr.Neg _ => fail panic
@@ -2797,9 +3166,13 @@ def amount.Expr.Insts.CoreCmpPartialEqExpr.eq
       | amount.Expr.Const _ => fail panic
       | amount.Expr.Input _ => fail panic
       | amount.Expr.Add __arg1_0 __arg1_1 =>
-        let b ← amount.Expr.Insts.CoreCmpPartialEqExpr.eq __self_0 __arg1_0
+        let b ←
+          amount.Expr.Insts.CoreCmpPartialEqExpr.eq corecmpPartialEqInst
+            corecmpPartialEqInst1 __self_0 __arg1_0
         if b
-        then amount.Expr.Insts.CoreCmpPartialEqExpr.eq __self_1 __arg1_1
+        then
+          amount.Expr.Insts.CoreCmpPartialEqExpr.eq corecmpPartialEqInst
+            corecmpPartialEqInst1 __self_1 __arg1_1
         else ok false
       | amount.Expr.Mul _ _ => fail panic
       | amount.Expr.Neg _ => fail panic
@@ -2815,9 +3188,13 @@ def amount.Expr.Insts.CoreCmpPartialEqExpr.eq
       | amount.Expr.Input _ => fail panic
       | amount.Expr.Add _ _ => fail panic
       | amount.Expr.Mul __arg1_0 __arg1_1 =>
-        let b ← amount.Expr.Insts.CoreCmpPartialEqExpr.eq __self_0 __arg1_0
+        let b ←
+          amount.Expr.Insts.CoreCmpPartialEqExpr.eq corecmpPartialEqInst
+            corecmpPartialEqInst1 __self_0 __arg1_0
         if b
-        then amount.Expr.Insts.CoreCmpPartialEqExpr.eq __self_1 __arg1_1
+        then
+          amount.Expr.Insts.CoreCmpPartialEqExpr.eq corecmpPartialEqInst
+            corecmpPartialEqInst1 __self_1 __arg1_1
         else ok false
       | amount.Expr.Neg _ => fail panic
       | amount.Expr.DivOr _ _ _ => fail panic
@@ -2833,7 +3210,8 @@ def amount.Expr.Insts.CoreCmpPartialEqExpr.eq
       | amount.Expr.Add _ _ => fail panic
       | amount.Expr.Mul _ _ => fail panic
       | amount.Expr.Neg __arg1_0 =>
-        amount.Expr.Insts.CoreCmpPartialEqExpr.eq __self_0 __arg1_0
+        amount.Expr.Insts.CoreCmpPartialEqExpr.eq corecmpPartialEqInst
+          corecmpPartialEqInst1 __self_0 __arg1_0
       | amount.Expr.DivOr _ _ _ => fail panic
       | amount.Expr.Least _ _ => fail panic
       | amount.Expr.Greatest _ _ => fail panic
@@ -2848,13 +3226,18 @@ def amount.Expr.Insts.CoreCmpPartialEqExpr.eq
       | amount.Expr.Mul _ _ => fail panic
       | amount.Expr.Neg _ => fail panic
       | amount.Expr.DivOr __arg1_0 __arg1_1 __arg1_2 =>
-        let b ← amount.Expr.Insts.CoreCmpPartialEqExpr.eq __self_0 __arg1_0
+        let b ←
+          amount.Expr.Insts.CoreCmpPartialEqExpr.eq corecmpPartialEqInst
+            corecmpPartialEqInst1 __self_0 __arg1_0
         if b
         then
           let b1 ←
-            amount.Expr.Insts.CoreCmpPartialEqExpr.eq __self_1 __arg1_1
+            amount.Expr.Insts.CoreCmpPartialEqExpr.eq corecmpPartialEqInst
+              corecmpPartialEqInst1 __self_1 __arg1_1
           if b1
-          then amount.Expr.Insts.CoreCmpPartialEqExpr.eq __self_2 __arg1_2
+          then
+            amount.Expr.Insts.CoreCmpPartialEqExpr.eq corecmpPartialEqInst
+              corecmpPartialEqInst1 __self_2 __arg1_2
           else ok false
         else ok false
       | amount.Expr.Least _ _ => fail panic
@@ -2871,9 +3254,13 @@ def amount.Expr.Insts.CoreCmpPartialEqExpr.eq
       | amount.Expr.Neg _ => fail panic
       | amount.Expr.DivOr _ _ _ => fail panic
       | amount.Expr.Least __arg1_0 __arg1_1 =>
-        let b ← amount.Expr.Insts.CoreCmpPartialEqExpr.eq __self_0 __arg1_0
+        let b ←
+          amount.Expr.Insts.CoreCmpPartialEqExpr.eq corecmpPartialEqInst
+            corecmpPartialEqInst1 __self_0 __arg1_0
         if b
-        then amount.Expr.Insts.CoreCmpPartialEqExpr.eq __self_1 __arg1_1
+        then
+          amount.Expr.Insts.CoreCmpPartialEqExpr.eq corecmpPartialEqInst
+            corecmpPartialEqInst1 __self_1 __arg1_1
         else ok false
       | amount.Expr.Greatest _ _ => fail panic
       | amount.Expr.IfLe _ _ _ _ => fail panic
@@ -2889,9 +3276,13 @@ def amount.Expr.Insts.CoreCmpPartialEqExpr.eq
       | amount.Expr.DivOr _ _ _ => fail panic
       | amount.Expr.Least _ _ => fail panic
       | amount.Expr.Greatest __arg1_0 __arg1_1 =>
-        let b ← amount.Expr.Insts.CoreCmpPartialEqExpr.eq __self_0 __arg1_0
+        let b ←
+          amount.Expr.Insts.CoreCmpPartialEqExpr.eq corecmpPartialEqInst
+            corecmpPartialEqInst1 __self_0 __arg1_0
         if b
-        then amount.Expr.Insts.CoreCmpPartialEqExpr.eq __self_1 __arg1_1
+        then
+          amount.Expr.Insts.CoreCmpPartialEqExpr.eq corecmpPartialEqInst
+            corecmpPartialEqInst1 __self_1 __arg1_1
         else ok false
       | amount.Expr.IfLe _ _ _ _ => fail panic
       | amount.Expr.Round _ _ _ => fail panic
@@ -2907,17 +3298,23 @@ def amount.Expr.Insts.CoreCmpPartialEqExpr.eq
       | amount.Expr.Least _ _ => fail panic
       | amount.Expr.Greatest _ _ => fail panic
       | amount.Expr.IfLe __arg1_0 __arg1_1 __arg1_2 __arg1_3 =>
-        let b ← amount.Expr.Insts.CoreCmpPartialEqExpr.eq __self_0 __arg1_0
+        let b ←
+          amount.Expr.Insts.CoreCmpPartialEqExpr.eq corecmpPartialEqInst
+            corecmpPartialEqInst1 __self_0 __arg1_0
         if b
         then
           let b1 ←
-            amount.Expr.Insts.CoreCmpPartialEqExpr.eq __self_1 __arg1_1
+            amount.Expr.Insts.CoreCmpPartialEqExpr.eq corecmpPartialEqInst
+              corecmpPartialEqInst1 __self_1 __arg1_1
           if b1
           then
             let b2 ←
-              amount.Expr.Insts.CoreCmpPartialEqExpr.eq __self_2 __arg1_2
+              amount.Expr.Insts.CoreCmpPartialEqExpr.eq corecmpPartialEqInst
+                corecmpPartialEqInst1 __self_2 __arg1_2
             if b2
-            then amount.Expr.Insts.CoreCmpPartialEqExpr.eq __self_3 __arg1_3
+            then
+              amount.Expr.Insts.CoreCmpPartialEqExpr.eq corecmpPartialEqInst
+                corecmpPartialEqInst1 __self_3 __arg1_3
             else ok false
           else ok false
         else ok false
@@ -2939,10 +3336,11 @@ def amount.Expr.Insts.CoreCmpPartialEqExpr.eq
           amount.Rounding.Insts.CoreCmpPartialEqRounding.eq __self_0 __arg1_0
         if b
         then
-          let b1 ←
-            amount.Quantum.Insts.CoreCmpPartialEqQuantum.eq __self_1 __arg1_1
+          let b1 ← num.PosQ.Insts.CoreCmpPartialEqPosQ.eq __self_1 __arg1_1
           if b1
-          then amount.Expr.Insts.CoreCmpPartialEqExpr.eq __self_2 __arg1_2
+          then
+            amount.Expr.Insts.CoreCmpPartialEqExpr.eq corecmpPartialEqInst
+              corecmpPartialEqInst1 __self_2 __arg1_2
           else ok false
         else ok false
       | amount.Expr.OverLegs _ _ _ => fail panic
@@ -2967,2236 +3365,2056 @@ def amount.Expr.Insts.CoreCmpPartialEqExpr.eq
           let b1 ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_1 __arg1_1
           if b1
           then
-            amount.LegScalarExpr.Insts.CoreCmpPartialEqLegScalarExpr.eq
-              __self_2 __arg1_2
+            amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr.eq
+              (amount.Scoped.Insts.CoreCmpPartialEqScoped corecmpPartialEqInst
+              corecmpPartialEqInst1) __self_2 __arg1_2
           else ok false
         else ok false
   else ok false
 partial_fixpoint
 
-/-- Trait implementation: [exact::amount::{impl core::cmp::PartialEq<exact::amount::Expr> for exact::amount::Expr}]
-    Source: 'exact/src/amount.rs', lines 284:16-284:25 -/
+/-- Trait implementation: [exact::amount::{impl core::cmp::PartialEq<exact::amount::Expr<I, K>> for exact::amount::Expr<I, K>}]
+    Source: 'exact/src/amount.rs', lines 340:16-340:25 -/
 @[reducible]
-def amount.Expr.Insts.CoreCmpPartialEqExpr : core.cmp.PartialEq amount.Expr
-  amount.Expr := {
-  eq := amount.Expr.Insts.CoreCmpPartialEqExpr.eq
+def amount.Expr.Insts.CoreCmpPartialEqExpr {I : Type _} {K : Type _}
+  (corecmpPartialEqInst : core.cmp.PartialEq I I) (corecmpPartialEqInst1 :
+  core.cmp.PartialEq K K) : core.cmp.PartialEq (amount.Expr I K) (amount.Expr I
+  K) := {
+  eq := amount.Expr.Insts.CoreCmpPartialEqExpr.eq corecmpPartialEqInst
+    corecmpPartialEqInst1
 }
 
-/-- Trait implementation: [exact::amount::{impl core::marker::StructuralPartialEq for exact::amount::Expr}]
-    Source: 'exact/src/amount.rs', lines 284:16-284:25 -/
+/-- Trait implementation: [exact::amount::{impl core::marker::StructuralPartialEq for exact::amount::Expr<I, K>}]
+    Source: 'exact/src/amount.rs', lines 340:16-340:25 -/
 @[reducible]
-def amount.Expr.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq amount.Expr := {
+def amount.Expr.Insts.CoreMarkerStructuralPartialEq {I : Type _} {K : Type _}
+  (corecmpPartialEqInst : core.cmp.PartialEq I I) (corecmpPartialEqInst1 :
+  core.cmp.PartialEq K K) : core.marker.StructuralPartialEq (amount.Expr I K)
+  := {
 }
 
-/-- [exact::amount::{impl core::cmp::Eq for exact::amount::Expr}::assert_fields_are_eq]:
-    Source: 'exact/src/amount.rs', lines 284:27-284:29
+/-- [exact::amount::{impl core::cmp::Eq for exact::amount::Expr<I, K>}::assert_fields_are_eq]:
+    Source: 'exact/src/amount.rs', lines 340:27-340:29
     Visibility: public -/
 def amount.Expr.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : amount.Expr) : Result Unit := do
+  {I : Type _} {K : Type _} (corecmpEqInst : core.cmp.Eq I) (corecmpEqInst1 :
+  core.cmp.Eq K) (self : amount.Expr I K) :
+  Result Unit
+  := do
   ok ()
 
-/-- Trait implementation: [exact::amount::{impl core::cmp::Eq for exact::amount::Expr}]
-    Source: 'exact/src/amount.rs', lines 284:27-284:29 -/
+/-- Trait implementation: [exact::amount::{impl core::cmp::Eq for exact::amount::Expr<I, K>}]
+    Source: 'exact/src/amount.rs', lines 340:27-340:29 -/
 @[reducible]
-def amount.Expr.Insts.CoreCmpEq : core.cmp.Eq amount.Expr := {
+def amount.Expr.Insts.CoreCmpEq {I : Type _} {K : Type _} (corecmpEqInst :
+  core.cmp.Eq I) (corecmpEqInst1 : core.cmp.Eq K) : core.cmp.Eq (amount.Expr I
+  K) := {
   partialEqInst := amount.Expr.Insts.CoreCmpPartialEqExpr
+    corecmpEqInst.partialEqInst corecmpEqInst1.partialEqInst
   assert_fields_are_eq := amount.Expr.Insts.CoreCmpEq.assert_fields_are_eq
+    corecmpEqInst corecmpEqInst1
 }
 
-/-- [exact::amount::{exact::amount::Expr}::eval]: loop body 0:
-    Source: 'exact/src/amount.rs', lines 352:16-355:17
+/-- [exact::amount::{exact::amount::Expr<I, K>}::eval]: loop body 0:
+    Source: 'exact/src/amount.rs', lines 425:16-432:17
     Visibility: public -/
 @[rust_loop_body]
 def amount.Expr.eval_loop.body
-  (body : amount.LegScalarExpr) (env : amount.CauseEnv)
-  (legs : Slice amount.LegEnv) (vals : alloc.vec.Vec num.Q) (i : Std.Usize) :
+  {I : Type _} {K : Type _} {E : Type _} {L : Type _} (InputsInst :
+  amount.Inputs E I) (InputsInst1 : amount.Inputs L K)
+  (body : amount.ScalarExpr (amount.Scoped I K)) (env : E) (legs : Slice L)
+  (values : alloc.vec.Vec num.Q) (i : Std.Usize) :
   Result (ControlFlow ((alloc.vec.Vec num.Q) × Std.Usize) (alloc.vec.Vec
     num.Q))
   := do
   let i1 := Slice.len legs
   if i < i1
   then
-    let le ← Slice.index_usize legs i
-    let q ← amount.LegScalarExpr.eval body env le
-    let vals1 ← alloc.vec.Vec.push vals q
+    let t ← Slice.index_usize legs i
+    let q ←
+      amount.ScalarExpr.eval (amount.InLeg.Insts.ExactAmountInputsScoped
+        InputsInst InputsInst1) body { outer := env, leg := t }
+    let values1 ← alloc.vec.Vec.push values q
     let i2 ← i + 1#usize
-    ok (cont (vals1, i2))
-  else ok (done vals)
+    ok (cont (values1, i2))
+  else ok (done values)
 
-/-- [exact::amount::{exact::amount::Expr}::eval]: loop 0:
-    Source: 'exact/src/amount.rs', lines 352:16-355:17
+/-- [exact::amount::{exact::amount::Expr<I, K>}::eval]: loop 0:
+    Source: 'exact/src/amount.rs', lines 425:16-432:17
     Visibility: public -/
 @[rust_loop]
 def amount.Expr.eval_loop
-  (body : amount.LegScalarExpr) (env : amount.CauseEnv)
-  (legs : Slice amount.LegEnv) (vals : alloc.vec.Vec num.Q) (i : Std.Usize) :
+  {I : Type _} {K : Type _} {E : Type _} {L : Type _} (InputsInst :
+  amount.Inputs E I) (InputsInst1 : amount.Inputs L K)
+  (body : amount.ScalarExpr (amount.Scoped I K)) (env : E) (legs : Slice L)
+  (values : alloc.vec.Vec num.Q) (i : Std.Usize) :
   Result (alloc.vec.Vec num.Q)
   := do
   loop
-    (fun (vals1, i1) => amount.Expr.eval_loop.body body env legs vals1 i1)
-    (vals, i)
+    (fun (values1, i1) => amount.Expr.eval_loop.body InputsInst InputsInst1
+      body env legs values1 i1)
+    (values, i)
 
-/-- [exact::amount::{exact::amount::Expr}::eval]:
-    Source: 'exact/src/amount.rs', lines 318:4-359:5
+/-- [exact::amount::{exact::amount::Expr<I, K>}::eval]:
+    Source: 'exact/src/amount.rs', lines 395:4-436:5
     Visibility: public -/
 def amount.Expr.eval
-  (self : amount.Expr) (env : amount.CauseEnv) (legs : Slice amount.LegEnv) :
+  {I : Type _} {K : Type _} {E : Type _} {L : Type _} (InputsInst :
+  amount.Inputs E I) (InputsInst1 : amount.Inputs L K) (self : amount.Expr I K)
+  (env : E) (legs : Slice L) :
   Result num.Q
   := do
   match self with
   | amount.Expr.Const value => num.Q.Insts.CoreCloneClone.clone value
-  | amount.Expr.Input «name» => amount.CauseEnv.get env «name»
+  | amount.Expr.Input «name» => InputsInst.value env «name»
   | amount.Expr.Add a b =>
-    let q ← amount.Expr.eval a env legs
-    let q1 ← amount.Expr.eval b env legs
+    let q ← amount.Expr.eval InputsInst InputsInst1 a env legs
+    let q1 ← amount.Expr.eval InputsInst InputsInst1 b env legs
     num.Q.add q q1
   | amount.Expr.Mul a b =>
-    let q ← amount.Expr.eval a env legs
-    let q1 ← amount.Expr.eval b env legs
+    let q ← amount.Expr.eval InputsInst InputsInst1 a env legs
+    let q1 ← amount.Expr.eval InputsInst InputsInst1 b env legs
     num.Q.mul q q1
-  | amount.Expr.Neg a => let q ← amount.Expr.eval a env legs
-                         num.Q.neg q
+  | amount.Expr.Neg a =>
+    let q ← amount.Expr.eval InputsInst InputsInst1 a env legs
+    num.Q.neg q
   | amount.Expr.DivOr a b otherwise =>
-    let d ← amount.Expr.eval b env legs
-    let b1 ← num.Q.is_zero d
-    if b1
-    then amount.Expr.eval otherwise env legs
-    else
-      let q ← amount.Expr.eval a env legs
-      let q1 ← num.Q.zero
-      num.Q.div_or q d q1
+    let q ← amount.Expr.eval InputsInst InputsInst1 b env legs
+    match q with
+    | num.Q.Zero => amount.Expr.eval InputsInst InputsInst1 otherwise env legs
+    | num.Q.Of sign size =>
+      let q1 ← amount.Expr.eval InputsInst InputsInst1 a env legs
+      num.Q.over q1 sign size
   | amount.Expr.Least a b =>
-    let q ← amount.Expr.eval a env legs
-    let q1 ← amount.Expr.eval b env legs
+    let q ← amount.Expr.eval InputsInst InputsInst1 a env legs
+    let q1 ← amount.Expr.eval InputsInst InputsInst1 b env legs
     num.Q.min q q1
   | amount.Expr.Greatest a b =>
-    let q ← amount.Expr.eval a env legs
-    let q1 ← amount.Expr.eval b env legs
+    let q ← amount.Expr.eval InputsInst InputsInst1 a env legs
+    let q1 ← amount.Expr.eval InputsInst InputsInst1 b env legs
     num.Q.max q q1
   | amount.Expr.IfLe a b when_le otherwise =>
-    let q ← amount.Expr.eval a env legs
-    let q1 ← amount.Expr.eval b env legs
+    let q ← amount.Expr.eval InputsInst InputsInst1 a env legs
+    let q1 ← amount.Expr.eval InputsInst InputsInst1 b env legs
     let c ← num.Q.compare q q1
     match c with
-    | num.Cmp.Less => amount.Expr.eval when_le env legs
-    | num.Cmp.Equal => amount.Expr.eval when_le env legs
-    | num.Cmp.Greater => amount.Expr.eval otherwise env legs
+    | num.Cmp.Less => amount.Expr.eval InputsInst InputsInst1 when_le env legs
+    | num.Cmp.Equal => amount.Expr.eval InputsInst InputsInst1 when_le env legs
+    | num.Cmp.Greater =>
+      amount.Expr.eval InputsInst InputsInst1 otherwise env legs
   | amount.Expr.Round mode quantum a =>
-    let q ← amount.Expr.eval a env legs
+    let q ← amount.Expr.eval InputsInst InputsInst1 a env legs
     amount.Rounding.apply mode quantum q
   | amount.Expr.OverLegs combine empty_value body =>
-    let vals ←
-      amount.Expr.eval_loop body env legs (alloc.vec.Vec.new num.Q) 0#usize
-    let s := alloc.vec.Vec.deref vals
+    let values ←
+      amount.Expr.eval_loop InputsInst InputsInst1 body env legs
+        (alloc.vec.Vec.new num.Q) 0#usize
+    let s := alloc.vec.Vec.deref values
     amount.LegCombine.fold combine empty_value s
 partial_fixpoint
 
-/-- [exact::authority::{impl core::clone::Clone for exact::authority::UtcBucket}::clone]:
-    Source: 'exact/src/authority.rs', lines 14:9-14:14
+/-- [exact::decimal::{impl core::clone::Clone for exact::decimal::Exponents}::clone]:
+    Source: 'exact/src/decimal.rs', lines 35:9-35:14
     Visibility: public -/
-def authority.UtcBucket.Insts.CoreCloneClone.clone
-  (self : authority.UtcBucket) : Result authority.UtcBucket := do
+def decimal.Exponents.Insts.CoreCloneClone.clone
+  (self : decimal.Exponents) : Result decimal.Exponents := do
   ok self
 
-/-- Trait implementation: [exact::authority::{impl core::clone::Clone for exact::authority::UtcBucket}]
-    Source: 'exact/src/authority.rs', lines 14:9-14:14 -/
+/-- Trait implementation: [exact::decimal::{impl core::clone::Clone for exact::decimal::Exponents}]
+    Source: 'exact/src/decimal.rs', lines 35:9-35:14 -/
 @[reducible]
-def authority.UtcBucket.Insts.CoreCloneClone : core.clone.Clone
-  authority.UtcBucket := {
-  clone := authority.UtcBucket.Insts.CoreCloneClone.clone
+def decimal.Exponents.Insts.CoreCloneClone : core.clone.Clone decimal.Exponents
+  := {
+  clone := decimal.Exponents.Insts.CoreCloneClone.clone
 }
 
-/-- Trait implementation: [exact::authority::{impl core::marker::Copy for exact::authority::UtcBucket}]
-    Source: 'exact/src/authority.rs', lines 14:16-14:20 -/
+/-- Trait implementation: [exact::decimal::{impl core::marker::Copy for exact::decimal::Exponents}]
+    Source: 'exact/src/decimal.rs', lines 35:16-35:20 -/
 @[reducible]
-def authority.UtcBucket.Insts.CoreMarkerCopy : core.marker.Copy
-  authority.UtcBucket := {
-  cloneInst := authority.UtcBucket.Insts.CoreCloneClone
+def decimal.Exponents.Insts.CoreMarkerCopy : core.marker.Copy decimal.Exponents
+  := {
+  cloneInst := decimal.Exponents.Insts.CoreCloneClone
 }
 
-/-- [exact::authority::{impl core::cmp::PartialEq<exact::authority::UtcBucket> for exact::authority::UtcBucket}::eq]:
-    Source: 'exact/src/authority.rs', lines 14:22-14:31
+/-- [exact::decimal::{impl core::cmp::PartialEq<exact::decimal::Exponents> for exact::decimal::Exponents}::eq]:
+    Source: 'exact/src/decimal.rs', lines 35:22-35:31
     Visibility: public -/
-def authority.UtcBucket.Insts.CoreCmpPartialEqUtcBucket.eq
-  (self : authority.UtcBucket) (other : authority.UtcBucket) :
-  Result Bool
-  := do
-  if self.ticks_ns = other.ticks_ns
-  then ok (self.step_ns = other.step_ns)
-  else ok false
-
-/-- Trait implementation: [exact::authority::{impl core::cmp::PartialEq<exact::authority::UtcBucket> for exact::authority::UtcBucket}]
-    Source: 'exact/src/authority.rs', lines 14:22-14:31 -/
-@[reducible]
-def authority.UtcBucket.Insts.CoreCmpPartialEqUtcBucket : core.cmp.PartialEq
-  authority.UtcBucket authority.UtcBucket := {
-  eq := authority.UtcBucket.Insts.CoreCmpPartialEqUtcBucket.eq
-}
-
-/-- Trait implementation: [exact::authority::{impl core::marker::StructuralPartialEq for exact::authority::UtcBucket}]
-    Source: 'exact/src/authority.rs', lines 14:22-14:31 -/
-@[reducible]
-def authority.UtcBucket.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq authority.UtcBucket := {
-}
-
-/-- [exact::authority::{impl core::cmp::Eq for exact::authority::UtcBucket}::assert_fields_are_eq]:
-    Source: 'exact/src/authority.rs', lines 14:33-14:35
-    Visibility: public -/
-def authority.UtcBucket.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : authority.UtcBucket) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::authority::{impl core::cmp::Eq for exact::authority::UtcBucket}]
-    Source: 'exact/src/authority.rs', lines 14:33-14:35 -/
-@[reducible]
-def authority.UtcBucket.Insts.CoreCmpEq : core.cmp.Eq authority.UtcBucket := {
-  partialEqInst := authority.UtcBucket.Insts.CoreCmpPartialEqUtcBucket
-  assert_fields_are_eq :=
-    authority.UtcBucket.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
-/-- [exact::authority::{exact::authority::UtcBucket}::starts_at_or_after]:
-    Source: 'exact/src/authority.rs', lines 22:4-24:5
-    Visibility: public -/
-def authority.UtcBucket.starts_at_or_after
-  (self : authority.UtcBucket) (lo : authority.UtcBucket) : Result Bool := do
-  ok (lo.ticks_ns <= self.ticks_ns)
-
-/-- [exact::authority::{exact::authority::UtcBucket}::ends_at_or_before]:
-    Source: 'exact/src/authority.rs', lines 28:4-32:5
-    Visibility: public -/
-def authority.UtcBucket.ends_at_or_before
-  (self : authority.UtcBucket) (hi : authority.UtcBucket) : Result Bool := do
-  let i ← lift (core.convert.num.FromU128U64.from self.ticks_ns)
-  let i1 ← lift (core.convert.num.FromU128U64.from self.step_ns)
-  let self_end ← i + i1
-  let i2 ← lift (core.convert.num.FromU128U64.from hi.ticks_ns)
-  let i3 ← lift (core.convert.num.FromU128U64.from hi.step_ns)
-  let hi_end ← i2 + i3
-  ok (self_end <= hi_end)
-
-/-- [exact::authority::{impl core::clone::Clone for exact::authority::ActScope}::clone]:
-    Source: 'exact/src/authority.rs', lines 37:9-37:14
-    Visibility: public -/
-def authority.ActScope.Insts.CoreCloneClone.clone
-  (self : authority.ActScope) : Result authority.ActScope := do
-  ok self
-
-/-- Trait implementation: [exact::authority::{impl core::clone::Clone for exact::authority::ActScope}]
-    Source: 'exact/src/authority.rs', lines 37:9-37:14 -/
-@[reducible]
-def authority.ActScope.Insts.CoreCloneClone : core.clone.Clone
-  authority.ActScope := {
-  clone := authority.ActScope.Insts.CoreCloneClone.clone
-}
-
-/-- Trait implementation: [exact::authority::{impl core::marker::Copy for exact::authority::ActScope}]
-    Source: 'exact/src/authority.rs', lines 37:16-37:20 -/
-@[reducible]
-def authority.ActScope.Insts.CoreMarkerCopy : core.marker.Copy
-  authority.ActScope := {
-  cloneInst := authority.ActScope.Insts.CoreCloneClone
-}
-
-/-- [exact::authority::{impl core::cmp::PartialEq<exact::authority::ActScope> for exact::authority::ActScope}::eq]:
-    Source: 'exact/src/authority.rs', lines 37:22-37:31
-    Visibility: public -/
-def authority.ActScope.Insts.CoreCmpPartialEqActScope.eq
-  (self : authority.ActScope) (other : authority.ActScope) : Result Bool := do
+def decimal.Exponents.Insts.CoreCmpPartialEqExponents.eq
+  (self : decimal.Exponents) (other : decimal.Exponents) : Result Bool := do
   let self1 := read_discriminant self
   let other1 := read_discriminant other
   if self1 = other1
   then
     match self with
-    | authority.ActScope.OrderOnRoute __self_0 __self_1 __self_2 __self_3 =>
+    | decimal.Exponents.None => ok true
+    | decimal.Exponents.UpTo __self_0 =>
       match other with
-      | authority.ActScope.OrderOnRoute __arg1_0 __arg1_1 __arg1_2 __arg1_3 =>
-        let b ← lift (core.cmp.impls.PartialEqU64.eq __self_0 __arg1_0)
-        if b
-        then
-          let b1 ← lift (core.cmp.impls.PartialEqU64.eq __self_1 __arg1_1)
-          if b1
-          then
-            let b2 ← lift (core.cmp.impls.PartialEqU64.eq __self_2 __arg1_2)
-            if b2
-            then lift (core.cmp.impls.PartialEqU64.eq __self_3 __arg1_3)
-            else ok false
-          else ok false
-        else ok false
-      | authority.ActScope.TransferOnRail _ _ _ _ => fail panic
-      | authority.ActScope.Exercise _ _ _ => fail panic
-      | authority.ActScope.DeskWork _ _ => fail panic
-    | authority.ActScope.TransferOnRail __self_0 __self_1 __self_2 __self_3 =>
-      match other with
-      | authority.ActScope.OrderOnRoute _ _ _ _ => fail panic
-      | authority.ActScope.TransferOnRail __arg1_0 __arg1_1 __arg1_2 __arg1_3
-        =>
-        let b ← lift (core.cmp.impls.PartialEqU64.eq __self_0 __arg1_0)
-        if b
-        then
-          let b1 ← lift (core.cmp.impls.PartialEqU64.eq __self_1 __arg1_1)
-          if b1
-          then
-            let b2 ← lift (core.cmp.impls.PartialEqU64.eq __self_2 __arg1_2)
-            if b2
-            then lift (core.cmp.impls.PartialEqU64.eq __self_3 __arg1_3)
-            else ok false
-          else ok false
-        else ok false
-      | authority.ActScope.Exercise _ _ _ => fail panic
-      | authority.ActScope.DeskWork _ _ => fail panic
-    | authority.ActScope.Exercise __self_0 __self_1 __self_2 =>
-      match other with
-      | authority.ActScope.OrderOnRoute _ _ _ _ => fail panic
-      | authority.ActScope.TransferOnRail _ _ _ _ => fail panic
-      | authority.ActScope.Exercise __arg1_0 __arg1_1 __arg1_2 =>
-        let b ← lift (core.cmp.impls.PartialEqU64.eq __self_0 __arg1_0)
-        if b
-        then
-          let b1 ← lift (core.cmp.impls.PartialEqU64.eq __self_1 __arg1_1)
-          if b1
-          then lift (core.cmp.impls.PartialEqU64.eq __self_2 __arg1_2)
-          else ok false
-        else ok false
-      | authority.ActScope.DeskWork _ _ => fail panic
-    | authority.ActScope.DeskWork __self_0 __self_1 =>
-      match other with
-      | authority.ActScope.OrderOnRoute _ _ _ _ => fail panic
-      | authority.ActScope.TransferOnRail _ _ _ _ => fail panic
-      | authority.ActScope.Exercise _ _ _ => fail panic
-      | authority.ActScope.DeskWork __arg1_0 __arg1_1 =>
-        let b ← lift (core.cmp.impls.PartialEqU64.eq __self_0 __arg1_0)
-        if b
-        then lift (core.cmp.impls.PartialEqU64.eq __self_1 __arg1_1)
-        else ok false
+      | decimal.Exponents.None => ok true
+      | decimal.Exponents.UpTo __arg1_0 =>
+        lift (core.cmp.impls.PartialEqUsize.eq __self_0 __arg1_0)
   else ok false
 
-/-- Trait implementation: [exact::authority::{impl core::cmp::PartialEq<exact::authority::ActScope> for exact::authority::ActScope}]
-    Source: 'exact/src/authority.rs', lines 37:22-37:31 -/
+/-- Trait implementation: [exact::decimal::{impl core::cmp::PartialEq<exact::decimal::Exponents> for exact::decimal::Exponents}]
+    Source: 'exact/src/decimal.rs', lines 35:22-35:31 -/
 @[reducible]
-def authority.ActScope.Insts.CoreCmpPartialEqActScope : core.cmp.PartialEq
-  authority.ActScope authority.ActScope := {
-  eq := authority.ActScope.Insts.CoreCmpPartialEqActScope.eq
+def decimal.Exponents.Insts.CoreCmpPartialEqExponents : core.cmp.PartialEq
+  decimal.Exponents decimal.Exponents := {
+  eq := decimal.Exponents.Insts.CoreCmpPartialEqExponents.eq
 }
 
-/-- Trait implementation: [exact::authority::{impl core::marker::StructuralPartialEq for exact::authority::ActScope}]
-    Source: 'exact/src/authority.rs', lines 37:22-37:31 -/
+/-- Trait implementation: [exact::decimal::{impl core::marker::StructuralPartialEq for exact::decimal::Exponents}]
+    Source: 'exact/src/decimal.rs', lines 35:22-35:31 -/
 @[reducible]
-def authority.ActScope.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq authority.ActScope := {
+def decimal.Exponents.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq decimal.Exponents := {
 }
 
-/-- [exact::authority::{impl core::cmp::Eq for exact::authority::ActScope}::assert_fields_are_eq]:
-    Source: 'exact/src/authority.rs', lines 37:33-37:35
+/-- [exact::decimal::{impl core::cmp::Eq for exact::decimal::Exponents}::assert_fields_are_eq]:
+    Source: 'exact/src/decimal.rs', lines 35:33-35:35
     Visibility: public -/
-def authority.ActScope.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : authority.ActScope) : Result Unit := do
+def decimal.Exponents.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : decimal.Exponents) : Result Unit := do
   ok ()
 
-/-- Trait implementation: [exact::authority::{impl core::cmp::Eq for exact::authority::ActScope}]
-    Source: 'exact/src/authority.rs', lines 37:33-37:35 -/
+/-- Trait implementation: [exact::decimal::{impl core::cmp::Eq for exact::decimal::Exponents}]
+    Source: 'exact/src/decimal.rs', lines 35:33-35:35 -/
 @[reducible]
-def authority.ActScope.Insts.CoreCmpEq : core.cmp.Eq authority.ActScope := {
-  partialEqInst := authority.ActScope.Insts.CoreCmpPartialEqActScope
+def decimal.Exponents.Insts.CoreCmpEq : core.cmp.Eq decimal.Exponents := {
+  partialEqInst := decimal.Exponents.Insts.CoreCmpPartialEqExponents
   assert_fields_are_eq :=
-    authority.ActScope.Insts.CoreCmpEq.assert_fields_are_eq
+    decimal.Exponents.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
-/-- [exact::authority::{impl core::clone::Clone for exact::authority::ClaimBasis}::clone]:
-    Source: 'exact/src/authority.rs', lines 64:9-64:14
+/-- [exact::decimal::{impl core::clone::Clone for exact::decimal::Decimal}::clone]:
+    Source: 'exact/src/decimal.rs', lines 44:9-44:14
     Visibility: public -/
-def authority.ClaimBasis.Insts.CoreCloneClone.clone
-  (self : authority.ClaimBasis) : Result authority.ClaimBasis := do
+def decimal.Decimal.Insts.CoreCloneClone.clone
+  (self : decimal.Decimal) : Result decimal.Decimal := do
   match self with
-  | authority.ClaimBasis.Certified => ok authority.ClaimBasis.Certified
-  | authority.ClaimBasis.RiskBudgeted __self_0 =>
+  | decimal.Decimal.Value __self_0 =>
     let q ← num.Q.Insts.CoreCloneClone.clone __self_0
-    ok (authority.ClaimBasis.RiskBudgeted q)
+    ok (decimal.Decimal.Value q)
+  | decimal.Decimal.Malformed __self_0 =>
+    let i ← lift (core.clone.impls.CloneUsize.clone __self_0)
+    ok (decimal.Decimal.Malformed i)
+  | decimal.Decimal.Beyond => ok decimal.Decimal.Beyond
 
-/-- Trait implementation: [exact::authority::{impl core::clone::Clone for exact::authority::ClaimBasis}]
-    Source: 'exact/src/authority.rs', lines 64:9-64:14 -/
+/-- Trait implementation: [exact::decimal::{impl core::clone::Clone for exact::decimal::Decimal}]
+    Source: 'exact/src/decimal.rs', lines 44:9-44:14 -/
 @[reducible]
-def authority.ClaimBasis.Insts.CoreCloneClone : core.clone.Clone
-  authority.ClaimBasis := {
-  clone := authority.ClaimBasis.Insts.CoreCloneClone.clone
+def decimal.Decimal.Insts.CoreCloneClone : core.clone.Clone decimal.Decimal
+  := {
+  clone := decimal.Decimal.Insts.CoreCloneClone.clone
 }
 
-/-- [exact::authority::{impl core::cmp::PartialEq<exact::authority::ClaimBasis> for exact::authority::ClaimBasis}::eq]:
-    Source: 'exact/src/authority.rs', lines 64:16-64:25
+/-- [exact::decimal::{impl core::cmp::PartialEq<exact::decimal::Decimal> for exact::decimal::Decimal}::eq]:
+    Source: 'exact/src/decimal.rs', lines 44:16-44:25
     Visibility: public -/
-def authority.ClaimBasis.Insts.CoreCmpPartialEqClaimBasis.eq
-  (self : authority.ClaimBasis) (other : authority.ClaimBasis) :
-  Result Bool
-  := do
+def decimal.Decimal.Insts.CoreCmpPartialEqDecimal.eq
+  (self : decimal.Decimal) (other : decimal.Decimal) : Result Bool := do
   let self1 := read_discriminant self
   let other1 := read_discriminant other
   if self1 = other1
   then
     match self with
-    | authority.ClaimBasis.Certified => ok true
-    | authority.ClaimBasis.RiskBudgeted __self_0 =>
+    | decimal.Decimal.Value __self_0 =>
       match other with
-      | authority.ClaimBasis.Certified => ok true
-      | authority.ClaimBasis.RiskBudgeted __arg1_0 =>
+      | decimal.Decimal.Value __arg1_0 =>
         num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
+      | decimal.Decimal.Malformed _ => ok true
+      | decimal.Decimal.Beyond => ok true
+    | decimal.Decimal.Malformed __self_0 =>
+      match other with
+      | decimal.Decimal.Value _ => ok true
+      | decimal.Decimal.Malformed __arg1_0 =>
+        lift (core.cmp.impls.PartialEqUsize.eq __self_0 __arg1_0)
+      | decimal.Decimal.Beyond => ok true
+    | decimal.Decimal.Beyond => ok true
   else ok false
 
-/-- Trait implementation: [exact::authority::{impl core::cmp::PartialEq<exact::authority::ClaimBasis> for exact::authority::ClaimBasis}]
-    Source: 'exact/src/authority.rs', lines 64:16-64:25 -/
+/-- Trait implementation: [exact::decimal::{impl core::cmp::PartialEq<exact::decimal::Decimal> for exact::decimal::Decimal}]
+    Source: 'exact/src/decimal.rs', lines 44:16-44:25 -/
 @[reducible]
-def authority.ClaimBasis.Insts.CoreCmpPartialEqClaimBasis : core.cmp.PartialEq
-  authority.ClaimBasis authority.ClaimBasis := {
-  eq := authority.ClaimBasis.Insts.CoreCmpPartialEqClaimBasis.eq
+def decimal.Decimal.Insts.CoreCmpPartialEqDecimal : core.cmp.PartialEq
+  decimal.Decimal decimal.Decimal := {
+  eq := decimal.Decimal.Insts.CoreCmpPartialEqDecimal.eq
 }
 
-/-- Trait implementation: [exact::authority::{impl core::marker::StructuralPartialEq for exact::authority::ClaimBasis}]
-    Source: 'exact/src/authority.rs', lines 64:16-64:25 -/
+/-- Trait implementation: [exact::decimal::{impl core::marker::StructuralPartialEq for exact::decimal::Decimal}]
+    Source: 'exact/src/decimal.rs', lines 44:16-44:25 -/
 @[reducible]
-def authority.ClaimBasis.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq authority.ClaimBasis := {
+def decimal.Decimal.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq decimal.Decimal := {
 }
 
-/-- [exact::authority::{impl core::cmp::Eq for exact::authority::ClaimBasis}::assert_fields_are_eq]:
-    Source: 'exact/src/authority.rs', lines 64:27-64:29
+/-- [exact::decimal::{impl core::cmp::Eq for exact::decimal::Decimal}::assert_fields_are_eq]:
+    Source: 'exact/src/decimal.rs', lines 44:27-44:29
     Visibility: public -/
-def authority.ClaimBasis.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : authority.ClaimBasis) : Result Unit := do
+def decimal.Decimal.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : decimal.Decimal) : Result Unit := do
   ok ()
 
-/-- Trait implementation: [exact::authority::{impl core::cmp::Eq for exact::authority::ClaimBasis}]
-    Source: 'exact/src/authority.rs', lines 64:27-64:29 -/
+/-- Trait implementation: [exact::decimal::{impl core::cmp::Eq for exact::decimal::Decimal}]
+    Source: 'exact/src/decimal.rs', lines 44:27-44:29 -/
 @[reducible]
-def authority.ClaimBasis.Insts.CoreCmpEq : core.cmp.Eq authority.ClaimBasis
-  := {
-  partialEqInst := authority.ClaimBasis.Insts.CoreCmpPartialEqClaimBasis
-  assert_fields_are_eq :=
-    authority.ClaimBasis.Insts.CoreCmpEq.assert_fields_are_eq
+def decimal.Decimal.Insts.CoreCmpEq : core.cmp.Eq decimal.Decimal := {
+  partialEqInst := decimal.Decimal.Insts.CoreCmpPartialEqDecimal
+  assert_fields_are_eq := decimal.Decimal.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
-/-- [exact::authority::{impl core::clone::Clone for exact::authority::MandateBounds}::clone]:
-    Source: 'exact/src/authority.rs', lines 71:9-71:14
+/-- [exact::decimal::{impl core::clone::Clone for exact::decimal::Digit}::clone]:
+    Source: 'exact/src/decimal.rs', lines 56:9-56:14
     Visibility: public -/
-def authority.MandateBounds.Insts.CoreCloneClone.clone
-  (self : authority.MandateBounds) : Result authority.MandateBounds := do
-  let q ← num.Q.Insts.CoreCloneClone.clone self.max_loss
-  let q1 ← num.Q.Insts.CoreCloneClone.clone self.max_notional_per_act
-  let i ← lift (core.clone.impls.CloneU64.clone self.max_attempts)
-  let ub ← authority.UtcBucket.Insts.CoreCloneClone.clone self.valid_from
-  let ub1 ← authority.UtcBucket.Insts.CoreCloneClone.clone self.valid_until
-  let b ← lift (core.clone.impls.CloneBool.clone self.admits_risk_budgeted)
-  let q2 ← num.Q.Insts.CoreCloneClone.clone self.risk_budget_limit
-  ok
-    {
-      max_loss := q,
-      max_notional_per_act := q1,
-      max_attempts := i,
-      valid_from := ub,
-      valid_until := ub1,
-      admits_risk_budgeted := b,
-      risk_budget_limit := q2
-    }
-
-/-- Trait implementation: [exact::authority::{impl core::clone::Clone for exact::authority::MandateBounds}]
-    Source: 'exact/src/authority.rs', lines 71:9-71:14 -/
-@[reducible]
-def authority.MandateBounds.Insts.CoreCloneClone : core.clone.Clone
-  authority.MandateBounds := {
-  clone := authority.MandateBounds.Insts.CoreCloneClone.clone
-}
-
-/-- [exact::authority::{impl core::cmp::PartialEq<exact::authority::MandateBounds> for exact::authority::MandateBounds}::eq]:
-    Source: 'exact/src/authority.rs', lines 71:16-71:25
-    Visibility: public -/
-def authority.MandateBounds.Insts.CoreCmpPartialEqMandateBounds.eq
-  (self : authority.MandateBounds) (other : authority.MandateBounds) :
-  Result Bool
-  := do
-  if self.max_attempts = other.max_attempts
-  then
-    if self.admits_risk_budgeted = other.admits_risk_budgeted
-    then
-      let b ← num.Q.Insts.CoreCmpPartialEqQ.eq self.max_loss other.max_loss
-      if b
-      then
-        let b1 ←
-          num.Q.Insts.CoreCmpPartialEqQ.eq self.max_notional_per_act
-            other.max_notional_per_act
-        if b1
-        then
-          let b2 ←
-            authority.UtcBucket.Insts.CoreCmpPartialEqUtcBucket.eq
-              self.valid_from other.valid_from
-          if b2
-          then
-            let b3 ←
-              authority.UtcBucket.Insts.CoreCmpPartialEqUtcBucket.eq
-                self.valid_until other.valid_until
-            if b3
-            then
-              num.Q.Insts.CoreCmpPartialEqQ.eq self.risk_budget_limit
-                other.risk_budget_limit
-            else ok false
-          else ok false
-        else ok false
-      else ok false
-    else ok false
-  else ok false
-
-/-- Trait implementation: [exact::authority::{impl core::cmp::PartialEq<exact::authority::MandateBounds> for exact::authority::MandateBounds}]
-    Source: 'exact/src/authority.rs', lines 71:16-71:25 -/
-@[reducible]
-def authority.MandateBounds.Insts.CoreCmpPartialEqMandateBounds :
-  core.cmp.PartialEq authority.MandateBounds authority.MandateBounds := {
-  eq := authority.MandateBounds.Insts.CoreCmpPartialEqMandateBounds.eq
-}
-
-/-- Trait implementation: [exact::authority::{impl core::marker::StructuralPartialEq for exact::authority::MandateBounds}]
-    Source: 'exact/src/authority.rs', lines 71:16-71:25 -/
-@[reducible]
-def authority.MandateBounds.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq authority.MandateBounds := {
-}
-
-/-- [exact::authority::{impl core::cmp::Eq for exact::authority::MandateBounds}::assert_fields_are_eq]:
-    Source: 'exact/src/authority.rs', lines 71:27-71:29
-    Visibility: public -/
-def authority.MandateBounds.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : authority.MandateBounds) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::authority::{impl core::cmp::Eq for exact::authority::MandateBounds}]
-    Source: 'exact/src/authority.rs', lines 71:27-71:29 -/
-@[reducible]
-def authority.MandateBounds.Insts.CoreCmpEq : core.cmp.Eq
-  authority.MandateBounds := {
-  partialEqInst := authority.MandateBounds.Insts.CoreCmpPartialEqMandateBounds
-  assert_fields_are_eq :=
-    authority.MandateBounds.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
-/-- [exact::authority::{impl core::clone::Clone for exact::authority::Mandate}::clone]:
-    Source: 'exact/src/authority.rs', lines 83:9-83:14
-    Visibility: public -/
-def authority.Mandate.Insts.CoreCloneClone.clone
-  (self : authority.Mandate) : Result authority.Mandate := do
-  let i ← lift (core.clone.impls.CloneU64.clone self.mandate_id)
-  let i1 ← lift (core.clone.impls.CloneU64.clone self.issuer_id)
-  let i2 ← lift (core.clone.impls.CloneU64.clone self.issued_at_cut)
-  let v ←
-    alloc.vec.CloneVec.clone authority.ActScope.Insts.CoreCloneClone
-      self.covered_acts
-  let mb ← authority.MandateBounds.Insts.CoreCloneClone.clone self.bounds
-  ok
-    {
-      mandate_id := i,
-      issuer_id := i1,
-      issued_at_cut := i2,
-      covered_acts := v,
-      bounds := mb
-    }
-
-/-- Trait implementation: [exact::authority::{impl core::clone::Clone for exact::authority::Mandate}]
-    Source: 'exact/src/authority.rs', lines 83:9-83:14 -/
-@[reducible]
-def authority.Mandate.Insts.CoreCloneClone : core.clone.Clone authority.Mandate
-  := {
-  clone := authority.Mandate.Insts.CoreCloneClone.clone
-}
-
-/-- [exact::authority::{impl core::cmp::PartialEq<exact::authority::Mandate> for exact::authority::Mandate}::eq]:
-    Source: 'exact/src/authority.rs', lines 83:16-83:25
-    Visibility: public -/
-def authority.Mandate.Insts.CoreCmpPartialEqMandate.eq
-  (self : authority.Mandate) (other : authority.Mandate) : Result Bool := do
-  if self.mandate_id = other.mandate_id
-  then
-    if self.issuer_id = other.issuer_id
-    then
-      if self.issued_at_cut = other.issued_at_cut
-      then
-        let b ←
-          alloc.vec.partial_eq.PartialEqVec.eq
-            authority.ActScope.Insts.CoreCmpPartialEqActScope self.covered_acts
-            other.covered_acts
-        if b
-        then
-          authority.MandateBounds.Insts.CoreCmpPartialEqMandateBounds.eq
-            self.bounds other.bounds
-        else ok false
-      else ok false
-    else ok false
-  else ok false
-
-/-- Trait implementation: [exact::authority::{impl core::cmp::PartialEq<exact::authority::Mandate> for exact::authority::Mandate}]
-    Source: 'exact/src/authority.rs', lines 83:16-83:25 -/
-@[reducible]
-def authority.Mandate.Insts.CoreCmpPartialEqMandate : core.cmp.PartialEq
-  authority.Mandate authority.Mandate := {
-  eq := authority.Mandate.Insts.CoreCmpPartialEqMandate.eq
-}
-
-/-- Trait implementation: [exact::authority::{impl core::marker::StructuralPartialEq for exact::authority::Mandate}]
-    Source: 'exact/src/authority.rs', lines 83:16-83:25 -/
-@[reducible]
-def authority.Mandate.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq authority.Mandate := {
-}
-
-/-- [exact::authority::{impl core::cmp::Eq for exact::authority::Mandate}::assert_fields_are_eq]:
-    Source: 'exact/src/authority.rs', lines 83:27-83:29
-    Visibility: public -/
-def authority.Mandate.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : authority.Mandate) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::authority::{impl core::cmp::Eq for exact::authority::Mandate}]
-    Source: 'exact/src/authority.rs', lines 83:27-83:29 -/
-@[reducible]
-def authority.Mandate.Insts.CoreCmpEq : core.cmp.Eq authority.Mandate := {
-  partialEqInst := authority.Mandate.Insts.CoreCmpPartialEqMandate
-  assert_fields_are_eq :=
-    authority.Mandate.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
-/-- [exact::authority::{impl core::clone::Clone for exact::authority::StopScope}::clone]:
-    Source: 'exact/src/authority.rs', lines 93:9-93:14
-    Visibility: public -/
-def authority.StopScope.Insts.CoreCloneClone.clone
-  (self : authority.StopScope) : Result authority.StopScope := do
+def decimal.Digit.Insts.CoreCloneClone.clone
+  (self : decimal.Digit) : Result decimal.Digit := do
   ok self
 
-/-- Trait implementation: [exact::authority::{impl core::clone::Clone for exact::authority::StopScope}]
-    Source: 'exact/src/authority.rs', lines 93:9-93:14 -/
+/-- Trait implementation: [exact::decimal::{impl core::clone::Clone for exact::decimal::Digit}]
+    Source: 'exact/src/decimal.rs', lines 56:9-56:14 -/
 @[reducible]
-def authority.StopScope.Insts.CoreCloneClone : core.clone.Clone
-  authority.StopScope := {
-  clone := authority.StopScope.Insts.CoreCloneClone.clone
+def decimal.Digit.Insts.CoreCloneClone : core.clone.Clone decimal.Digit := {
+  clone := decimal.Digit.Insts.CoreCloneClone.clone
 }
 
-/-- Trait implementation: [exact::authority::{impl core::marker::Copy for exact::authority::StopScope}]
-    Source: 'exact/src/authority.rs', lines 93:16-93:20 -/
+/-- Trait implementation: [exact::decimal::{impl core::marker::Copy for exact::decimal::Digit}]
+    Source: 'exact/src/decimal.rs', lines 56:16-56:20 -/
 @[reducible]
-def authority.StopScope.Insts.CoreMarkerCopy : core.marker.Copy
-  authority.StopScope := {
-  cloneInst := authority.StopScope.Insts.CoreCloneClone
+def decimal.Digit.Insts.CoreMarkerCopy : core.marker.Copy decimal.Digit := {
+  cloneInst := decimal.Digit.Insts.CoreCloneClone
 }
 
-/-- [exact::authority::{impl core::cmp::PartialEq<exact::authority::StopScope> for exact::authority::StopScope}::eq]:
-    Source: 'exact/src/authority.rs', lines 93:22-93:31
-    Visibility: public -/
-def authority.StopScope.Insts.CoreCmpPartialEqStopScope.eq
-  (self : authority.StopScope) (other : authority.StopScope) :
-  Result Bool
-  := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  if self1 = other1
-  then
-    match self with
-    | authority.StopScope.AllAccounts => ok true
-    | authority.StopScope.Account __self_0 =>
-      match other with
-      | authority.StopScope.AllAccounts => ok true
-      | authority.StopScope.Account __arg1_0 =>
-        lift (core.cmp.impls.PartialEqU64.eq __self_0 __arg1_0)
-      | authority.StopScope.Route _ => ok true
-    | authority.StopScope.Route __self_0 =>
-      match other with
-      | authority.StopScope.AllAccounts => ok true
-      | authority.StopScope.Account _ => ok true
-      | authority.StopScope.Route __arg1_0 =>
-        lift (core.cmp.impls.PartialEqU64.eq __self_0 __arg1_0)
-  else ok false
-
-/-- Trait implementation: [exact::authority::{impl core::cmp::PartialEq<exact::authority::StopScope> for exact::authority::StopScope}]
-    Source: 'exact/src/authority.rs', lines 93:22-93:31 -/
-@[reducible]
-def authority.StopScope.Insts.CoreCmpPartialEqStopScope : core.cmp.PartialEq
-  authority.StopScope authority.StopScope := {
-  eq := authority.StopScope.Insts.CoreCmpPartialEqStopScope.eq
-}
-
-/-- Trait implementation: [exact::authority::{impl core::marker::StructuralPartialEq for exact::authority::StopScope}]
-    Source: 'exact/src/authority.rs', lines 93:22-93:31 -/
-@[reducible]
-def authority.StopScope.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq authority.StopScope := {
-}
-
-/-- [exact::authority::{impl core::cmp::Eq for exact::authority::StopScope}::assert_fields_are_eq]:
-    Source: 'exact/src/authority.rs', lines 93:33-93:35
-    Visibility: public -/
-def authority.StopScope.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : authority.StopScope) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::authority::{impl core::cmp::Eq for exact::authority::StopScope}]
-    Source: 'exact/src/authority.rs', lines 93:33-93:35 -/
-@[reducible]
-def authority.StopScope.Insts.CoreCmpEq : core.cmp.Eq authority.StopScope := {
-  partialEqInst := authority.StopScope.Insts.CoreCmpPartialEqStopScope
-  assert_fields_are_eq :=
-    authority.StopScope.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
-/-- [exact::authority::{exact::authority::StopScope}::covers_act]:
-    Source: 'exact/src/authority.rs', lines 101:4-125:5
-    Visibility: public -/
-def authority.StopScope.covers_act
-  (self : authority.StopScope) (act : authority.ActScope) : Result Bool := do
-  match self with
-  | authority.StopScope.AllAccounts => ok true
-  | authority.StopScope.Account account_id =>
-    match act with
-    | authority.ActScope.OrderOnRoute acc _ _ _ => ok (acc = account_id)
-    | authority.ActScope.TransferOnRail _ from_account_id to_account_id _ =>
-      if from_account_id = account_id
-      then ok true
-      else ok (to_account_id = account_id)
-    | authority.ActScope.Exercise acc _ _ => ok (acc = account_id)
-    | authority.ActScope.DeskWork _ _ => ok false
-  | authority.StopScope.Route route_id =>
-    match act with
-    | authority.ActScope.OrderOnRoute _ rid _ _ => ok (rid = route_id)
-    | authority.ActScope.TransferOnRail _ _ _ _ => ok false
-    | authority.ActScope.Exercise _ _ _ => ok false
-    | authority.ActScope.DeskWork _ _ => ok false
-
-/-- [exact::authority::{impl core::clone::Clone for exact::authority::StopInstruction}::clone]:
-    Source: 'exact/src/authority.rs', lines 129:9-129:14
-    Visibility: public -/
-def authority.StopInstruction.Insts.CoreCloneClone.clone
-  (self : authority.StopInstruction) : Result authority.StopInstruction := do
-  ok self
-
-/-- Trait implementation: [exact::authority::{impl core::clone::Clone for exact::authority::StopInstruction}]
-    Source: 'exact/src/authority.rs', lines 129:9-129:14 -/
-@[reducible]
-def authority.StopInstruction.Insts.CoreCloneClone : core.clone.Clone
-  authority.StopInstruction := {
-  clone := authority.StopInstruction.Insts.CoreCloneClone.clone
-}
-
-/-- Trait implementation: [exact::authority::{impl core::marker::Copy for exact::authority::StopInstruction}]
-    Source: 'exact/src/authority.rs', lines 129:16-129:20 -/
-@[reducible]
-def authority.StopInstruction.Insts.CoreMarkerCopy : core.marker.Copy
-  authority.StopInstruction := {
-  cloneInst := authority.StopInstruction.Insts.CoreCloneClone
-}
-
-/-- [exact::authority::{impl core::cmp::PartialEq<exact::authority::StopInstruction> for exact::authority::StopInstruction}::eq]:
-    Source: 'exact/src/authority.rs', lines 129:22-129:31
-    Visibility: public -/
-def authority.StopInstruction.Insts.CoreCmpPartialEqStopInstruction.eq
-  (self : authority.StopInstruction) (other : authority.StopInstruction) :
-  Result Bool
-  := do
-  if self.stop_id = other.stop_id
-  then
-    if self.issuer_id = other.issuer_id
-    then
-      if self.issued_at_cut = other.issued_at_cut
-      then
-        authority.StopScope.Insts.CoreCmpPartialEqStopScope.eq self.scope
-          other.scope
-      else ok false
-    else ok false
-  else ok false
-
-/-- Trait implementation: [exact::authority::{impl core::cmp::PartialEq<exact::authority::StopInstruction> for exact::authority::StopInstruction}]
-    Source: 'exact/src/authority.rs', lines 129:22-129:31 -/
-@[reducible]
-def authority.StopInstruction.Insts.CoreCmpPartialEqStopInstruction :
-  core.cmp.PartialEq authority.StopInstruction authority.StopInstruction := {
-  eq := authority.StopInstruction.Insts.CoreCmpPartialEqStopInstruction.eq
-}
-
-/-- Trait implementation: [exact::authority::{impl core::marker::StructuralPartialEq for exact::authority::StopInstruction}]
-    Source: 'exact/src/authority.rs', lines 129:22-129:31 -/
-@[reducible]
-def authority.StopInstruction.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq authority.StopInstruction := {
-}
-
-/-- [exact::authority::{impl core::cmp::Eq for exact::authority::StopInstruction}::assert_fields_are_eq]:
-    Source: 'exact/src/authority.rs', lines 129:33-129:35
-    Visibility: public -/
-def authority.StopInstruction.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : authority.StopInstruction) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::authority::{impl core::cmp::Eq for exact::authority::StopInstruction}]
-    Source: 'exact/src/authority.rs', lines 129:33-129:35 -/
-@[reducible]
-def authority.StopInstruction.Insts.CoreCmpEq : core.cmp.Eq
-  authority.StopInstruction := {
-  partialEqInst :=
-    authority.StopInstruction.Insts.CoreCmpPartialEqStopInstruction
-  assert_fields_are_eq :=
-    authority.StopInstruction.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
-/-- [exact::authority::{impl core::clone::Clone for exact::authority::DistressedRecoveryMandate}::clone]:
-    Source: 'exact/src/authority.rs', lines 138:9-138:14
-    Visibility: public -/
-def authority.DistressedRecoveryMandate.Insts.CoreCloneClone.clone
-  (self : authority.DistressedRecoveryMandate) :
-  Result authority.DistressedRecoveryMandate
-  := do
-  let i ← lift (core.clone.impls.CloneU64.clone self.mandate_id)
-  let i1 ← lift (core.clone.impls.CloneU64.clone self.issuer_id)
-  let i2 ← lift (core.clone.impls.CloneU64.clone self.account_id)
-  let i3 ← lift (core.clone.impls.CloneU64.clone self.issued_at_cut)
-  let v ←
-    alloc.vec.CloneVec.clone authority.ActScope.Insts.CoreCloneClone
-      self.permitted_reductions
-  let q ← num.Q.Insts.CoreCloneClone.clone self.max_recovery_loss
-  let ub ← authority.UtcBucket.Insts.CoreCloneClone.clone self.valid_until
-  ok
-    {
-      mandate_id := i,
-      issuer_id := i1,
-      account_id := i2,
-      issued_at_cut := i3,
-      permitted_reductions := v,
-      max_recovery_loss := q,
-      valid_until := ub
-    }
-
-/-- Trait implementation: [exact::authority::{impl core::clone::Clone for exact::authority::DistressedRecoveryMandate}]
-    Source: 'exact/src/authority.rs', lines 138:9-138:14 -/
-@[reducible]
-def authority.DistressedRecoveryMandate.Insts.CoreCloneClone : core.clone.Clone
-  authority.DistressedRecoveryMandate := {
-  clone := authority.DistressedRecoveryMandate.Insts.CoreCloneClone.clone
-}
-
-/-- [exact::authority::{impl core::cmp::PartialEq<exact::authority::DistressedRecoveryMandate> for exact::authority::DistressedRecoveryMandate}::eq]:
-    Source: 'exact/src/authority.rs', lines 138:16-138:25
-    Visibility: public -/
-def
-  authority.DistressedRecoveryMandate.Insts.CoreCmpPartialEqDistressedRecoveryMandate.eq
-  (self : authority.DistressedRecoveryMandate)
-  (other : authority.DistressedRecoveryMandate) :
-  Result Bool
-  := do
-  if self.mandate_id = other.mandate_id
-  then
-    if self.issuer_id = other.issuer_id
-    then
-      if self.account_id = other.account_id
-      then
-        if self.issued_at_cut = other.issued_at_cut
-        then
-          let b ←
-            alloc.vec.partial_eq.PartialEqVec.eq
-              authority.ActScope.Insts.CoreCmpPartialEqActScope
-              self.permitted_reductions other.permitted_reductions
-          if b
-          then
-            let b1 ←
-              num.Q.Insts.CoreCmpPartialEqQ.eq self.max_recovery_loss
-                other.max_recovery_loss
-            if b1
-            then
-              authority.UtcBucket.Insts.CoreCmpPartialEqUtcBucket.eq
-                self.valid_until other.valid_until
-            else ok false
-          else ok false
-        else ok false
-      else ok false
-    else ok false
-  else ok false
-
-/-- Trait implementation: [exact::authority::{impl core::cmp::PartialEq<exact::authority::DistressedRecoveryMandate> for exact::authority::DistressedRecoveryMandate}]
-    Source: 'exact/src/authority.rs', lines 138:16-138:25 -/
-@[reducible]
-def
-  authority.DistressedRecoveryMandate.Insts.CoreCmpPartialEqDistressedRecoveryMandate
-  : core.cmp.PartialEq authority.DistressedRecoveryMandate
-  authority.DistressedRecoveryMandate := {
-  eq :=
-    authority.DistressedRecoveryMandate.Insts.CoreCmpPartialEqDistressedRecoveryMandate.eq
-}
-
-/-- Trait implementation: [exact::authority::{impl core::marker::StructuralPartialEq for exact::authority::DistressedRecoveryMandate}]
-    Source: 'exact/src/authority.rs', lines 138:16-138:25 -/
-@[reducible]
-def authority.DistressedRecoveryMandate.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq authority.DistressedRecoveryMandate := {
-}
-
-/-- [exact::authority::{impl core::cmp::Eq for exact::authority::DistressedRecoveryMandate}::assert_fields_are_eq]:
-    Source: 'exact/src/authority.rs', lines 138:27-138:29
-    Visibility: public -/
-def authority.DistressedRecoveryMandate.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : authority.DistressedRecoveryMandate) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::authority::{impl core::cmp::Eq for exact::authority::DistressedRecoveryMandate}]
-    Source: 'exact/src/authority.rs', lines 138:27-138:29 -/
-@[reducible]
-def authority.DistressedRecoveryMandate.Insts.CoreCmpEq : core.cmp.Eq
-  authority.DistressedRecoveryMandate := {
-  partialEqInst :=
-    authority.DistressedRecoveryMandate.Insts.CoreCmpPartialEqDistressedRecoveryMandate
-  assert_fields_are_eq :=
-    authority.DistressedRecoveryMandate.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
-/-- [exact::authority::{impl core::clone::Clone for exact::authority::MandateUsage}::clone]:
-    Source: 'exact/src/authority.rs', lines 150:9-150:14
-    Visibility: public -/
-def authority.MandateUsage.Insts.CoreCloneClone.clone
-  (self : authority.MandateUsage) : Result authority.MandateUsage := do
-  let i ← lift (core.clone.impls.CloneU64.clone self.mandate_id)
-  let i1 ← lift (core.clone.impls.CloneU64.clone self.attempts_used)
-  let q ← num.Q.Insts.CoreCloneClone.clone self.cumulative_worst_loss
-  ok { mandate_id := i, attempts_used := i1, cumulative_worst_loss := q }
-
-/-- Trait implementation: [exact::authority::{impl core::clone::Clone for exact::authority::MandateUsage}]
-    Source: 'exact/src/authority.rs', lines 150:9-150:14 -/
-@[reducible]
-def authority.MandateUsage.Insts.CoreCloneClone : core.clone.Clone
-  authority.MandateUsage := {
-  clone := authority.MandateUsage.Insts.CoreCloneClone.clone
-}
-
-/-- [exact::authority::{impl core::cmp::PartialEq<exact::authority::MandateUsage> for exact::authority::MandateUsage}::eq]:
-    Source: 'exact/src/authority.rs', lines 150:16-150:25
-    Visibility: public -/
-def authority.MandateUsage.Insts.CoreCmpPartialEqMandateUsage.eq
-  (self : authority.MandateUsage) (other : authority.MandateUsage) :
-  Result Bool
-  := do
-  if self.mandate_id = other.mandate_id
-  then
-    if self.attempts_used = other.attempts_used
-    then
-      num.Q.Insts.CoreCmpPartialEqQ.eq self.cumulative_worst_loss
-        other.cumulative_worst_loss
-    else ok false
-  else ok false
-
-/-- Trait implementation: [exact::authority::{impl core::cmp::PartialEq<exact::authority::MandateUsage> for exact::authority::MandateUsage}]
-    Source: 'exact/src/authority.rs', lines 150:16-150:25 -/
-@[reducible]
-def authority.MandateUsage.Insts.CoreCmpPartialEqMandateUsage :
-  core.cmp.PartialEq authority.MandateUsage authority.MandateUsage := {
-  eq := authority.MandateUsage.Insts.CoreCmpPartialEqMandateUsage.eq
-}
-
-/-- Trait implementation: [exact::authority::{impl core::marker::StructuralPartialEq for exact::authority::MandateUsage}]
-    Source: 'exact/src/authority.rs', lines 150:16-150:25 -/
-@[reducible]
-def authority.MandateUsage.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq authority.MandateUsage := {
-}
-
-/-- [exact::authority::{impl core::cmp::Eq for exact::authority::MandateUsage}::assert_fields_are_eq]:
-    Source: 'exact/src/authority.rs', lines 150:27-150:29
-    Visibility: public -/
-def authority.MandateUsage.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : authority.MandateUsage) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::authority::{impl core::cmp::Eq for exact::authority::MandateUsage}]
-    Source: 'exact/src/authority.rs', lines 150:27-150:29 -/
-@[reducible]
-def authority.MandateUsage.Insts.CoreCmpEq : core.cmp.Eq authority.MandateUsage
-  := {
-  partialEqInst := authority.MandateUsage.Insts.CoreCmpPartialEqMandateUsage
-  assert_fields_are_eq :=
-    authority.MandateUsage.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
-/-- [exact::authority::{impl core::clone::Clone for exact::authority::AuthorityVerdict}::clone]:
-    Source: 'exact/src/authority.rs', lines 158:9-158:14
-    Visibility: public -/
-def authority.AuthorityVerdict.Insts.CoreCloneClone.clone
-  (self : authority.AuthorityVerdict) : Result authority.AuthorityVerdict := do
-  ok self
-
-/-- Trait implementation: [exact::authority::{impl core::clone::Clone for exact::authority::AuthorityVerdict}]
-    Source: 'exact/src/authority.rs', lines 158:9-158:14 -/
-@[reducible]
-def authority.AuthorityVerdict.Insts.CoreCloneClone : core.clone.Clone
-  authority.AuthorityVerdict := {
-  clone := authority.AuthorityVerdict.Insts.CoreCloneClone.clone
-}
-
-/-- Trait implementation: [exact::authority::{impl core::marker::Copy for exact::authority::AuthorityVerdict}]
-    Source: 'exact/src/authority.rs', lines 158:16-158:20 -/
-@[reducible]
-def authority.AuthorityVerdict.Insts.CoreMarkerCopy : core.marker.Copy
-  authority.AuthorityVerdict := {
-  cloneInst := authority.AuthorityVerdict.Insts.CoreCloneClone
-}
-
-/-- [exact::authority::{impl core::cmp::PartialEq<exact::authority::AuthorityVerdict> for exact::authority::AuthorityVerdict}::eq]:
-    Source: 'exact/src/authority.rs', lines 158:22-158:31
-    Visibility: public -/
-def authority.AuthorityVerdict.Insts.CoreCmpPartialEqAuthorityVerdict.eq
-  (self : authority.AuthorityVerdict) (other : authority.AuthorityVerdict) :
-  Result Bool
-  := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  if self1 = other1
-  then
-    match self with
-    | authority.AuthorityVerdict.AuthorizedLive __self_0 =>
-      match other with
-      | authority.AuthorityVerdict.AuthorizedLive __arg1_0 =>
-        lift (core.cmp.impls.PartialEqU64.eq __self_0 __arg1_0)
-      | authority.AuthorityVerdict.AuthorizedRecovery _ => ok true
-      | authority.AuthorityVerdict.RefusedBarredLineage => ok true
-      | authority.AuthorityVerdict.RefusedInvalidBounds => ok true
-      | authority.AuthorityVerdict.RefusedNoMatchingMandate => ok true
-      | authority.AuthorityVerdict.RefusedStopped => ok true
-      | authority.AuthorityVerdict.RefusedAttemptsExhausted => ok true
-      | authority.AuthorityVerdict.RefusedNotionalExceeded => ok true
-      | authority.AuthorityVerdict.RefusedLossCapExceeded => ok true
-      | authority.AuthorityVerdict.RefusedOutsideTimeWindow => ok true
-      | authority.AuthorityVerdict.RefusedRiskBudgetUnauthorized => ok true
-    | authority.AuthorityVerdict.AuthorizedRecovery __self_0 =>
-      match other with
-      | authority.AuthorityVerdict.AuthorizedLive _ => ok true
-      | authority.AuthorityVerdict.AuthorizedRecovery __arg1_0 =>
-        lift (core.cmp.impls.PartialEqU64.eq __self_0 __arg1_0)
-      | authority.AuthorityVerdict.RefusedBarredLineage => ok true
-      | authority.AuthorityVerdict.RefusedInvalidBounds => ok true
-      | authority.AuthorityVerdict.RefusedNoMatchingMandate => ok true
-      | authority.AuthorityVerdict.RefusedStopped => ok true
-      | authority.AuthorityVerdict.RefusedAttemptsExhausted => ok true
-      | authority.AuthorityVerdict.RefusedNotionalExceeded => ok true
-      | authority.AuthorityVerdict.RefusedLossCapExceeded => ok true
-      | authority.AuthorityVerdict.RefusedOutsideTimeWindow => ok true
-      | authority.AuthorityVerdict.RefusedRiskBudgetUnauthorized => ok true
-    | authority.AuthorityVerdict.RefusedBarredLineage => ok true
-    | authority.AuthorityVerdict.RefusedInvalidBounds => ok true
-    | authority.AuthorityVerdict.RefusedNoMatchingMandate => ok true
-    | authority.AuthorityVerdict.RefusedStopped => ok true
-    | authority.AuthorityVerdict.RefusedAttemptsExhausted => ok true
-    | authority.AuthorityVerdict.RefusedNotionalExceeded => ok true
-    | authority.AuthorityVerdict.RefusedLossCapExceeded => ok true
-    | authority.AuthorityVerdict.RefusedOutsideTimeWindow => ok true
-    | authority.AuthorityVerdict.RefusedRiskBudgetUnauthorized => ok true
-  else ok false
-
-/-- Trait implementation: [exact::authority::{impl core::cmp::PartialEq<exact::authority::AuthorityVerdict> for exact::authority::AuthorityVerdict}]
-    Source: 'exact/src/authority.rs', lines 158:22-158:31 -/
-@[reducible]
-def authority.AuthorityVerdict.Insts.CoreCmpPartialEqAuthorityVerdict :
-  core.cmp.PartialEq authority.AuthorityVerdict authority.AuthorityVerdict := {
-  eq := authority.AuthorityVerdict.Insts.CoreCmpPartialEqAuthorityVerdict.eq
-}
-
-/-- Trait implementation: [exact::authority::{impl core::marker::StructuralPartialEq for exact::authority::AuthorityVerdict}]
-    Source: 'exact/src/authority.rs', lines 158:22-158:31 -/
-@[reducible]
-def authority.AuthorityVerdict.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq authority.AuthorityVerdict := {
-}
-
-/-- [exact::authority::{impl core::cmp::Eq for exact::authority::AuthorityVerdict}::assert_fields_are_eq]:
-    Source: 'exact/src/authority.rs', lines 158:33-158:35
-    Visibility: public -/
-def authority.AuthorityVerdict.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : authority.AuthorityVerdict) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::authority::{impl core::cmp::Eq for exact::authority::AuthorityVerdict}]
-    Source: 'exact/src/authority.rs', lines 158:33-158:35 -/
-@[reducible]
-def authority.AuthorityVerdict.Insts.CoreCmpEq : core.cmp.Eq
-  authority.AuthorityVerdict := {
-  partialEqInst :=
-    authority.AuthorityVerdict.Insts.CoreCmpPartialEqAuthorityVerdict
-  assert_fields_are_eq :=
-    authority.AuthorityVerdict.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
-/-- [exact::authority::contains_act]: loop body 0:
-    Source: 'exact/src/authority.rs', lines 175:4-182:1 -/
-@[rust_loop_body]
-def authority.contains_act_loop.body
-  (list : Slice authority.ActScope) (target : authority.ActScope)
-  (i : Std.Usize) :
-  Result (ControlFlow Std.Usize Bool)
-  := do
-  let i1 := Slice.len list
-  if i < i1
-  then
-    let «as» ← Slice.index_usize list i
-    let b ←
-      authority.ActScope.Insts.CoreCmpPartialEqActScope.eq «as» target
-    if b
-    then ok (done true)
-    else let i2 ← i + 1#usize
-         ok (cont i2)
-  else ok (done false)
-
-/-- [exact::authority::contains_act]: loop 0:
-    Source: 'exact/src/authority.rs', lines 175:4-182:1 -/
-@[rust_loop]
-def authority.contains_act_loop
-  (list : Slice authority.ActScope) (target : authority.ActScope)
-  (i : Std.Usize) :
-  Result Bool
-  := do
-  loop
-    (fun i1 => authority.contains_act_loop.body list target i1)
-    i
-
-/-- [exact::authority::contains_act]:
-    Source: 'exact/src/authority.rs', lines 173:0-182:1 -/
-@[reducible]
-def authority.contains_act
-  (list : Slice authority.ActScope) (target : authority.ActScope) :
-  Result Bool
-  := do
-  authority.contains_act_loop list target 0#usize
-
-/-- [exact::authority::contains_u64]: loop body 0:
-    Source: 'exact/src/authority.rs', lines 186:4-193:1 -/
-@[rust_loop_body]
-def authority.contains_u64_loop.body
-  (list : Slice Std.U64) (target : Std.U64) (i : Std.Usize) :
-  Result (ControlFlow Std.Usize Bool)
-  := do
-  let i1 := Slice.len list
-  if i < i1
-  then
-    let i2 ← Slice.index_usize list i
-    if i2 = target
-    then ok (done true)
-    else let i3 ← i + 1#usize
-         ok (cont i3)
-  else ok (done false)
-
-/-- [exact::authority::contains_u64]: loop 0:
-    Source: 'exact/src/authority.rs', lines 186:4-193:1 -/
-@[rust_loop]
-def authority.contains_u64_loop
-  (list : Slice Std.U64) (target : Std.U64) (i : Std.Usize) : Result Bool := do
-  loop
-    (fun i1 => authority.contains_u64_loop.body list target i1)
-    i
-
-/-- [exact::authority::contains_u64]:
-    Source: 'exact/src/authority.rs', lines 184:0-193:1 -/
-@[reducible]
-def authority.contains_u64
-  (list : Slice Std.U64) (target : Std.U64) : Result Bool := do
-  authority.contains_u64_loop list target 0#usize
-
-/-- [exact::authority::has_barred_lineage]: loop body 0:
-    Source: 'exact/src/authority.rs', lines 197:4-204:1 -/
-@[rust_loop_body]
-def authority.has_barred_lineage_loop.body
-  (act_lineage : Slice Std.U64) (barred_classes : Slice Std.U64)
-  (i : Std.Usize) :
-  Result (ControlFlow Std.Usize Bool)
-  := do
-  let i1 := Slice.len act_lineage
-  if i < i1
-  then
-    let i2 ← Slice.index_usize act_lineage i
-    let b ← authority.contains_u64 barred_classes i2
-    if b
-    then ok (done true)
-    else let i3 ← i + 1#usize
-         ok (cont i3)
-  else ok (done false)
-
-/-- [exact::authority::has_barred_lineage]: loop 0:
-    Source: 'exact/src/authority.rs', lines 197:4-204:1 -/
-@[rust_loop]
-def authority.has_barred_lineage_loop
-  (act_lineage : Slice Std.U64) (barred_classes : Slice Std.U64)
-  (i : Std.Usize) :
-  Result Bool
-  := do
-  loop
-    (fun i1 => authority.has_barred_lineage_loop.body act_lineage
-      barred_classes i1)
-    i
-
-/-- [exact::authority::has_barred_lineage]:
-    Source: 'exact/src/authority.rs', lines 195:0-204:1 -/
-@[reducible]
-def authority.has_barred_lineage
-  (act_lineage : Slice Std.U64) (barred_classes : Slice Std.U64) :
-  Result Bool
-  := do
-  authority.has_barred_lineage_loop act_lineage barred_classes 0#usize
-
-/-- [exact::authority::stop_active]: loop body 0:
-    Source: 'exact/src/authority.rs', lines 214:4-226:1 -/
-@[rust_loop_body]
-def authority.stop_active_loop.body
-  (principal_id : Std.U64) (stops : Slice authority.StopInstruction)
-  (mandate_issued_cut : Std.U64) (act : authority.ActScope)
-  (dispatch_cut : Std.U64) (i : Std.Usize) :
-  Result (ControlFlow Std.Usize Bool)
-  := do
-  let i1 := Slice.len stops
-  if i < i1
-  then
-    let s ← Slice.index_usize stops i
-    if s.issuer_id = principal_id
-    then
-      if mandate_issued_cut <= s.issued_at_cut
-      then
-        if s.issued_at_cut <= dispatch_cut
-        then
-          let b ← authority.StopScope.covers_act s.scope act
-          if b
-          then ok (done true)
-          else let i2 ← i + 1#usize
-               ok (cont i2)
-        else let i2 ← i + 1#usize
-             ok (cont i2)
-      else let i2 ← i + 1#usize
-           ok (cont i2)
-    else let i2 ← i + 1#usize
-         ok (cont i2)
-  else ok (done false)
-
-/-- [exact::authority::stop_active]: loop 0:
-    Source: 'exact/src/authority.rs', lines 214:4-226:1 -/
-@[rust_loop]
-def authority.stop_active_loop
-  (principal_id : Std.U64) (stops : Slice authority.StopInstruction)
-  (mandate_issued_cut : Std.U64) (act : authority.ActScope)
-  (dispatch_cut : Std.U64) (i : Std.Usize) :
-  Result Bool
-  := do
-  loop
-    (fun i1 => authority.stop_active_loop.body principal_id stops
-      mandate_issued_cut act dispatch_cut i1)
-    i
-
-/-- [exact::authority::stop_active]:
-    Source: 'exact/src/authority.rs', lines 206:0-226:1 -/
-@[reducible]
-def authority.stop_active
-  (principal_id : Std.U64) (stops : Slice authority.StopInstruction)
-  (mandate_issued_cut : Std.U64) (act : authority.ActScope)
-  (dispatch_cut : Std.U64) :
-  Result Bool
-  := do
-  authority.stop_active_loop principal_id stops mandate_issued_cut act
-    dispatch_cut 0#usize
-
-/-- [exact::authority::lookup_usage]: loop body 0:
-    Source: 'exact/src/authority.rs', lines 230:4-240:1 -/
-@[rust_loop_body]
-def authority.lookup_usage_loop.body
-  (usages : Slice authority.MandateUsage) (mandate_id : Std.U64)
-  (i : Std.Usize) :
-  Result (ControlFlow Std.Usize (Std.U64 × num.Q))
-  := do
-  let i1 := Slice.len usages
-  if i < i1
-  then
-    let mu ← Slice.index_usize usages i
-    if mu.mandate_id = mandate_id
-    then
-      let q ← num.Q.Insts.CoreCloneClone.clone mu.cumulative_worst_loss
-      ok (done (mu.attempts_used, q))
-    else let i2 ← i + 1#usize
-         ok (cont i2)
-  else let q ← num.Q.zero
-       ok (done (0#u64, q))
-
-/-- [exact::authority::lookup_usage]: loop 0:
-    Source: 'exact/src/authority.rs', lines 230:4-240:1 -/
-@[rust_loop]
-def authority.lookup_usage_loop
-  (usages : Slice authority.MandateUsage) (mandate_id : Std.U64)
-  (i : Std.Usize) :
-  Result (Std.U64 × num.Q)
-  := do
-  loop
-    (fun i1 => authority.lookup_usage_loop.body usages mandate_id i1)
-    i
-
-/-- [exact::authority::lookup_usage]:
-    Source: 'exact/src/authority.rs', lines 228:0-240:1 -/
-@[reducible]
-def authority.lookup_usage
-  (usages : Slice authority.MandateUsage) (mandate_id : Std.U64) :
-  Result (Std.U64 × num.Q)
-  := do
-  authority.lookup_usage_loop usages mandate_id 0#usize
-
-/-- [exact::authority::q_le]:
-    Source: 'exact/src/authority.rs', lines 242:0-247:1 -/
-def authority.q_le (a : num.Q) (b : num.Q) : Result Bool := do
-  let c ← num.Q.compare a b
-  match c with
-  | num.Cmp.Less => ok true
-  | num.Cmp.Equal => ok true
-  | num.Cmp.Greater => ok false
-
-/-- [exact::num::{exact::num::Q}::is_negative]:
-    Source: 'exact/src/num.rs', lines 712:4-717:5
-    Visibility: public -/
-def num.Q.is_negative (self : num.Q) : Result Bool := do
-  match self.sign with
-  | num.Sign.NonNeg => ok false
-  | num.Sign.Neg => let b ← num.Mag.is_zero self.numer
-                    ok (¬ b)
-
-/-- [exact::authority::basis_admitted]:
-    Source: 'exact/src/authority.rs', lines 249:0-258:1 -/
-def authority.basis_admitted
-  (bounds : authority.MandateBounds) (basis : authority.ClaimBasis) :
-  Result Bool
-  := do
-  match basis with
-  | authority.ClaimBasis.Certified => ok true
-  | authority.ClaimBasis.RiskBudgeted downside_budget =>
-    if bounds.admits_risk_budgeted
-    then
-      let b ← num.Q.is_negative downside_budget
-      if b
-      then ok false
-      else authority.q_le downside_budget bounds.risk_budget_limit
-    else ok false
-
-/-- [exact::authority::check_single_mandate]:
-    Source: 'exact/src/authority.rs', lines 261:0-320:1 -/
-def authority.check_single_mandate
-  (principal_id : Std.U64) (m : authority.Mandate)
-  (stops : Slice authority.StopInstruction)
-  (usages : Slice authority.MandateUsage) (act : authority.ActScope)
-  (dispatch_cut : Std.U64) (dispatch_utc : authority.UtcBucket)
-  (act_notional : num.Q) (act_worst_loss : num.Q)
-  (basis : authority.ClaimBasis) (hard_cap_max_loss : num.Q) :
-  Result (Option authority.AuthorityVerdict)
-  := do
-  if m.issuer_id != principal_id
-  then ok none
+/-- [exact::decimal::digit]:
+    Source: 'exact/src/decimal.rs', lines 63:0-87:1 -/
+def decimal.digit (byte : Std.U8) : Result (Option decimal.Digit) := do
+  if byte = 48#u8
+  then ok (some { word := 0#u64, count := 0#usize })
   else
-    if m.issued_at_cut > dispatch_cut
-    then ok none
+    if byte = 49#u8
+    then ok (some { word := 1#u64, count := 1#usize })
     else
-      let s := alloc.vec.Vec.deref m.covered_acts
-      let b ← authority.contains_act s act
-      if b
-      then
-        let b1 ← num.Q.is_negative m.bounds.max_loss
-        if b1
-        then ok (some authority.AuthorityVerdict.RefusedInvalidBounds)
-        else
-          let b2 ← num.Q.is_positive m.bounds.max_notional_per_act
-          if b2
-          then
-            if m.bounds.max_attempts = 0#u64
-            then ok (some authority.AuthorityVerdict.RefusedInvalidBounds)
-            else
-              let b3 ← authority.q_le m.bounds.max_loss hard_cap_max_loss
-              if b3
-              then
-                let b4 ←
-                  authority.stop_active principal_id stops m.issued_at_cut act
-                    dispatch_cut
-                if b4
-                then ok (some authority.AuthorityVerdict.RefusedStopped)
-                else
-                  let b5 ←
-                    authority.UtcBucket.starts_at_or_after dispatch_utc
-                      m.bounds.valid_from
-                  if b5
-                  then
-                    let b6 ←
-                      authority.UtcBucket.ends_at_or_before dispatch_utc
-                        m.bounds.valid_until
-                    if b6
-                    then
-                      let (attempts_used, cum_loss) ←
-                        authority.lookup_usage usages m.mandate_id
-                      if attempts_used >= m.bounds.max_attempts
-                      then
-                        ok (some
-                          authority.AuthorityVerdict.RefusedAttemptsExhausted)
-                      else
-                        let b7 ←
-                          authority.q_le act_notional
-                            m.bounds.max_notional_per_act
-                        if b7
-                        then
-                          let next_cum_loss ←
-                            num.Q.add cum_loss act_worst_loss
-                          let b8 ←
-                            authority.q_le next_cum_loss m.bounds.max_loss
-                          if b8
-                          then
-                            let b9 ← authority.basis_admitted m.bounds basis
-                            if b9
-                            then
-                              ok (some
-                                (authority.AuthorityVerdict.AuthorizedLive
-                                m.mandate_id))
-                            else
-                              ok (some
-                                authority.AuthorityVerdict.RefusedRiskBudgetUnauthorized)
-                          else
-                            ok (some
-                              authority.AuthorityVerdict.RefusedLossCapExceeded)
-                        else
-                          ok (some
-                            authority.AuthorityVerdict.RefusedNotionalExceeded)
-                    else
-                      ok (some
-                        authority.AuthorityVerdict.RefusedOutsideTimeWindow)
-                  else
-                    ok (some
-                      authority.AuthorityVerdict.RefusedOutsideTimeWindow)
-              else ok (some authority.AuthorityVerdict.RefusedInvalidBounds)
-          else ok (some authority.AuthorityVerdict.RefusedInvalidBounds)
-      else ok none
-
-/-- [exact::authority::check_live_dispatch_authorized]: loop body 0:
-    Source: 'exact/src/authority.rs', lines 351:4-375:1
-    Visibility: public -/
-@[rust_loop_body]
-def authority.check_live_dispatch_authorized_loop.body
-  (principal_id : Std.U64) (mandates : Slice authority.Mandate)
-  (stops : Slice authority.StopInstruction)
-  (usages : Slice authority.MandateUsage) (act : authority.ActScope)
-  (dispatch_cut : Std.U64) (dispatch_utc : authority.UtcBucket)
-  (act_notional : num.Q) (act_worst_loss : num.Q)
-  (basis : authority.ClaimBasis) (hard_cap_max_loss : num.Q)
-  (first_failure : authority.AuthorityVerdict) (i : Std.Usize) :
-  Result (ControlFlow (authority.AuthorityVerdict × Std.Usize)
-    authority.AuthorityVerdict)
-  := do
-  let i1 := Slice.len mandates
-  if i < i1
-  then
-    let m ← Slice.index_usize mandates i
-    let i2 ← i + 1#usize
-    let o ←
-      authority.check_single_mandate principal_id m stops usages act
-        dispatch_cut dispatch_utc act_notional act_worst_loss basis
-        hard_cap_max_loss
-    match o with
-    | none => ok (cont (first_failure, i2))
-    | some verdict =>
-      let b ←
-        match verdict with
-        | authority.AuthorityVerdict.AuthorizedLive _ => ok true
-        | authority.AuthorityVerdict.AuthorizedRecovery _ => ok false
-        | authority.AuthorityVerdict.RefusedBarredLineage => ok false
-        | authority.AuthorityVerdict.RefusedInvalidBounds => ok false
-        | authority.AuthorityVerdict.RefusedNoMatchingMandate => ok false
-        | authority.AuthorityVerdict.RefusedStopped => ok false
-        | authority.AuthorityVerdict.RefusedAttemptsExhausted => ok false
-        | authority.AuthorityVerdict.RefusedNotionalExceeded => ok false
-        | authority.AuthorityVerdict.RefusedLossCapExceeded => ok false
-        | authority.AuthorityVerdict.RefusedOutsideTimeWindow => ok false
-        | authority.AuthorityVerdict.RefusedRiskBudgetUnauthorized => ok false
-      if b
-      then ok (done verdict)
-      else ok (cont (verdict, i2))
-  else ok (done first_failure)
-
-/-- [exact::authority::check_live_dispatch_authorized]: loop 0:
-    Source: 'exact/src/authority.rs', lines 351:4-375:1
-    Visibility: public -/
-@[rust_loop]
-def authority.check_live_dispatch_authorized_loop
-  (principal_id : Std.U64) (mandates : Slice authority.Mandate)
-  (stops : Slice authority.StopInstruction)
-  (usages : Slice authority.MandateUsage) (act : authority.ActScope)
-  (dispatch_cut : Std.U64) (dispatch_utc : authority.UtcBucket)
-  (act_notional : num.Q) (act_worst_loss : num.Q)
-  (basis : authority.ClaimBasis) (hard_cap_max_loss : num.Q)
-  (first_failure : authority.AuthorityVerdict) (i : Std.Usize) :
-  Result authority.AuthorityVerdict
-  := do
-  loop
-    (fun (first_failure1, i1) =>
-      authority.check_live_dispatch_authorized_loop.body principal_id mandates
-      stops usages act dispatch_cut dispatch_utc act_notional act_worst_loss
-      basis hard_cap_max_loss first_failure1 i1)
-    (first_failure, i)
-
-/-- [exact::authority::check_live_dispatch_authorized]:
-    Source: 'exact/src/authority.rs', lines 326:0-375:1
-    Visibility: public -/
-def authority.check_live_dispatch_authorized
-  (principal_id : Std.U64) (mandates : Slice authority.Mandate)
-  (stops : Slice authority.StopInstruction)
-  (usages : Slice authority.MandateUsage) (act : authority.ActScope)
-  (dispatch_cut : Std.U64) (dispatch_utc : authority.UtcBucket)
-  (act_notional : num.Q) (act_worst_loss : num.Q)
-  (basis : authority.ClaimBasis) (act_lineage : Slice Std.U64)
-  (barred_classes : Slice Std.U64) (hard_cap_max_loss : num.Q) :
-  Result authority.AuthorityVerdict
-  := do
-  let b ← authority.has_barred_lineage act_lineage barred_classes
-  if b
-  then ok authority.AuthorityVerdict.RefusedBarredLineage
-  else
-    let b1 ← num.Q.is_negative act_notional
-    if b1
-    then ok authority.AuthorityVerdict.RefusedInvalidBounds
-    else
-      let b2 ← num.Q.is_negative act_worst_loss
-      if b2
-      then ok authority.AuthorityVerdict.RefusedInvalidBounds
+      if byte = 50#u8
+      then ok (some { word := 2#u64, count := 2#usize })
       else
-        let b3 ← num.Q.is_negative hard_cap_max_loss
-        if b3
-        then ok authority.AuthorityVerdict.RefusedInvalidBounds
+        if byte = 51#u8
+        then ok (some { word := 3#u64, count := 3#usize })
         else
-          authority.check_live_dispatch_authorized_loop principal_id mandates
-            stops usages act dispatch_cut dispatch_utc act_notional
-            act_worst_loss basis hard_cap_max_loss
-            authority.AuthorityVerdict.RefusedNoMatchingMandate 0#usize
-
-/-- [exact::authority::check_recovery_dispatch_authorized]: loop body 0:
-    Source: 'exact/src/authority.rs', lines 392:4-409:1
-    Visibility: public -/
-@[rust_loop_body]
-def authority.check_recovery_dispatch_authorized_loop.body
-  (principal_id : Std.U64)
-  (recovery_mandates : Slice authority.DistressedRecoveryMandate)
-  (account_id : Std.U64) (act : authority.ActScope) (dispatch_cut : Std.U64)
-  (dispatch_utc : authority.UtcBucket) (recovery_loss : num.Q) (i : Std.Usize)
-  :
-  Result (ControlFlow Std.Usize authority.AuthorityVerdict)
-  := do
-  let i1 := Slice.len recovery_mandates
-  if i < i1
-  then
-    let rm ← Slice.index_usize recovery_mandates i
-    let i2 ← i + 1#usize
-    if rm.issuer_id = principal_id
-    then
-      if rm.account_id = account_id
-      then
-        if rm.issued_at_cut <= dispatch_cut
-        then
-          let s := alloc.vec.Vec.deref rm.permitted_reductions
-          let b ← authority.contains_act s act
-          if b
-          then
-            let b1 ← num.Q.is_negative rm.max_recovery_loss
-            if b1
-            then ok (cont i2)
-            else
-              let b2 ← authority.q_le recovery_loss rm.max_recovery_loss
-              if b2
-              then
-                let b3 ←
-                  authority.UtcBucket.ends_at_or_before dispatch_utc
-                    rm.valid_until
-                if b3
-                then
-                  ok (done (authority.AuthorityVerdict.AuthorizedRecovery
-                    rm.mandate_id))
-                else ok (cont i2)
-              else ok (cont i2)
-          else ok (cont i2)
-        else ok (cont i2)
-      else ok (cont i2)
-    else ok (cont i2)
-  else ok (done authority.AuthorityVerdict.RefusedNoMatchingMandate)
-
-/-- [exact::authority::check_recovery_dispatch_authorized]: loop 0:
-    Source: 'exact/src/authority.rs', lines 392:4-409:1
-    Visibility: public -/
-@[rust_loop]
-def authority.check_recovery_dispatch_authorized_loop
-  (principal_id : Std.U64)
-  (recovery_mandates : Slice authority.DistressedRecoveryMandate)
-  (account_id : Std.U64) (act : authority.ActScope) (dispatch_cut : Std.U64)
-  (dispatch_utc : authority.UtcBucket) (recovery_loss : num.Q) (i : Std.Usize)
-  :
-  Result authority.AuthorityVerdict
-  := do
-  loop
-    (fun i1 => authority.check_recovery_dispatch_authorized_loop.body
-      principal_id recovery_mandates account_id act dispatch_cut dispatch_utc
-      recovery_loss i1)
-    i
-
-/-- [exact::authority::check_recovery_dispatch_authorized]:
-    Source: 'exact/src/authority.rs', lines 379:0-409:1
-    Visibility: public -/
-def authority.check_recovery_dispatch_authorized
-  (principal_id : Std.U64)
-  (recovery_mandates : Slice authority.DistressedRecoveryMandate)
-  (account_id : Std.U64) (act : authority.ActScope) (dispatch_cut : Std.U64)
-  (dispatch_utc : authority.UtcBucket) (recovery_loss : num.Q) :
-  Result authority.AuthorityVerdict
-  := do
-  let b ← num.Q.is_negative recovery_loss
-  if b
-  then ok authority.AuthorityVerdict.RefusedInvalidBounds
-  else
-    authority.check_recovery_dispatch_authorized_loop principal_id
-      recovery_mandates account_id act dispatch_cut dispatch_utc recovery_loss
-      0#usize
-
-/-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CheckerVerdict}::clone]:
-    Source: 'exact/src/certificate.rs', lines 12:9-12:14
-    Visibility: public -/
-def certificate.CheckerVerdict.Insts.CoreCloneClone.clone
-  (self : certificate.CheckerVerdict) : Result certificate.CheckerVerdict := do
-  match self with
-  | certificate.CheckerVerdict.CertifiedEstablished __self_0 =>
-    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
-    ok (certificate.CheckerVerdict.CertifiedEstablished q)
-  | certificate.CheckerVerdict.RiskBudgetedEstablished __self_0 __self_1 =>
-    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
-    let q1 ← num.Q.Insts.CoreCloneClone.clone __self_1
-    ok (certificate.CheckerVerdict.RiskBudgetedEstablished q q1)
-  | certificate.CheckerVerdict.Refuted __self_0 __self_1 __self_2 =>
-    let i ← lift (core.clone.impls.CloneU64.clone __self_0)
-    let q ← num.Q.Insts.CoreCloneClone.clone __self_1
-    let q1 ← num.Q.Insts.CoreCloneClone.clone __self_2
-    ok (certificate.CheckerVerdict.Refuted i q q1)
-  | certificate.CheckerVerdict.RejectedMissingEvidence __self_0 =>
-    let i ← lift (core.clone.impls.CloneU64.clone __self_0)
-    ok (certificate.CheckerVerdict.RejectedMissingEvidence i)
-
-/-- Trait implementation: [exact::certificate::{impl core::clone::Clone for exact::certificate::CheckerVerdict}]
-    Source: 'exact/src/certificate.rs', lines 12:9-12:14 -/
-@[reducible]
-def certificate.CheckerVerdict.Insts.CoreCloneClone : core.clone.Clone
-  certificate.CheckerVerdict := {
-  clone := certificate.CheckerVerdict.Insts.CoreCloneClone.clone
-}
-
-/-- [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CheckerVerdict> for exact::certificate::CheckerVerdict}::eq]:
-    Source: 'exact/src/certificate.rs', lines 12:16-12:25
-    Visibility: public -/
-def certificate.CheckerVerdict.Insts.CoreCmpPartialEqCheckerVerdict.eq
-  (self : certificate.CheckerVerdict) (other : certificate.CheckerVerdict) :
-  Result Bool
-  := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  if self1 = other1
-  then
-    match self with
-    | certificate.CheckerVerdict.CertifiedEstablished __self_0 =>
-      match other with
-      | certificate.CheckerVerdict.CertifiedEstablished __arg1_0 =>
-        num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
-      | certificate.CheckerVerdict.RiskBudgetedEstablished _ _ => fail panic
-      | certificate.CheckerVerdict.Refuted _ _ _ => fail panic
-      | certificate.CheckerVerdict.RejectedMissingEvidence _ => fail panic
-    | certificate.CheckerVerdict.RiskBudgetedEstablished __self_0 __self_1 =>
-      match other with
-      | certificate.CheckerVerdict.CertifiedEstablished _ => fail panic
-      | certificate.CheckerVerdict.RiskBudgetedEstablished __arg1_0 __arg1_1 =>
-        let b ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
-        if b
-        then num.Q.Insts.CoreCmpPartialEqQ.eq __self_1 __arg1_1
-        else ok false
-      | certificate.CheckerVerdict.Refuted _ _ _ => fail panic
-      | certificate.CheckerVerdict.RejectedMissingEvidence _ => fail panic
-    | certificate.CheckerVerdict.Refuted __self_0 __self_1 __self_2 =>
-      match other with
-      | certificate.CheckerVerdict.CertifiedEstablished _ => fail panic
-      | certificate.CheckerVerdict.RiskBudgetedEstablished _ _ => fail panic
-      | certificate.CheckerVerdict.Refuted __arg1_0 __arg1_1 __arg1_2 =>
-        let b ← lift (core.cmp.impls.PartialEqU64.eq __self_0 __arg1_0)
-        if b
-        then
-          let b1 ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_1 __arg1_1
-          if b1
-          then num.Q.Insts.CoreCmpPartialEqQ.eq __self_2 __arg1_2
-          else ok false
-        else ok false
-      | certificate.CheckerVerdict.RejectedMissingEvidence _ => fail panic
-    | certificate.CheckerVerdict.RejectedMissingEvidence __self_0 =>
-      match other with
-      | certificate.CheckerVerdict.CertifiedEstablished _ => fail panic
-      | certificate.CheckerVerdict.RiskBudgetedEstablished _ _ => fail panic
-      | certificate.CheckerVerdict.Refuted _ _ _ => fail panic
-      | certificate.CheckerVerdict.RejectedMissingEvidence __arg1_0 =>
-        lift (core.cmp.impls.PartialEqU64.eq __self_0 __arg1_0)
-  else ok false
-
-/-- Trait implementation: [exact::certificate::{impl core::cmp::PartialEq<exact::certificate::CheckerVerdict> for exact::certificate::CheckerVerdict}]
-    Source: 'exact/src/certificate.rs', lines 12:16-12:25 -/
-@[reducible]
-def certificate.CheckerVerdict.Insts.CoreCmpPartialEqCheckerVerdict :
-  core.cmp.PartialEq certificate.CheckerVerdict certificate.CheckerVerdict := {
-  eq := certificate.CheckerVerdict.Insts.CoreCmpPartialEqCheckerVerdict.eq
-}
-
-/-- Trait implementation: [exact::certificate::{impl core::marker::StructuralPartialEq for exact::certificate::CheckerVerdict}]
-    Source: 'exact/src/certificate.rs', lines 12:16-12:25 -/
-@[reducible]
-def certificate.CheckerVerdict.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq certificate.CheckerVerdict := {
-}
-
-/-- [exact::certificate::{impl core::cmp::Eq for exact::certificate::CheckerVerdict}::assert_fields_are_eq]:
-    Source: 'exact/src/certificate.rs', lines 12:27-12:29
-    Visibility: public -/
-def certificate.CheckerVerdict.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : certificate.CheckerVerdict) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::certificate::{impl core::cmp::Eq for exact::certificate::CheckerVerdict}]
-    Source: 'exact/src/certificate.rs', lines 12:27-12:29 -/
-@[reducible]
-def certificate.CheckerVerdict.Insts.CoreCmpEq : core.cmp.Eq
-  certificate.CheckerVerdict := {
-  partialEqInst :=
-    certificate.CheckerVerdict.Insts.CoreCmpPartialEqCheckerVerdict
-  assert_fields_are_eq :=
-    certificate.CheckerVerdict.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
-/-- [exact::certificate::REASON_EMPTY_WORLDS]
-    Source: 'exact/src/certificate.rs', lines 32:0-32:39
-    Visibility: public -/
-@[global_simps, irreducible]
-def certificate.REASON_EMPTY_WORLDS : Std.U64 := 1#u64
-
-/-- [exact::certificate::REASON_INVALID_PROBABILITY]
-    Source: 'exact/src/certificate.rs', lines 33:0-33:46
-    Visibility: public -/
-@[global_simps, irreducible]
-def certificate.REASON_INVALID_PROBABILITY : Std.U64 := 2#u64
-
-/-- [exact::certificate::REASON_INVALID_PRICE_OR_QTY]
-    Source: 'exact/src/certificate.rs', lines 34:0-34:47
-    Visibility: public -/
-@[global_simps, irreducible]
-def certificate.REASON_INVALID_PRICE_OR_QTY : Std.U64 := 3#u64
-
-/-- [exact::certificate::REASON_NEGATIVE_RADIUS]
-    Source: 'exact/src/certificate.rs', lines 35:0-35:42
-    Visibility: public -/
-@[global_simps, irreducible]
-def certificate.REASON_NEGATIVE_RADIUS : Std.U64 := 4#u64
-
-/-- [exact::certificate::q_lt]:
-    Source: 'exact/src/certificate.rs', lines 37:0-39:1 -/
-def certificate.q_lt (a : num.Q) (b : num.Q) : Result Bool := do
-  let c ← num.Q.compare a b
-  match c with
-  | num.Cmp.Less => ok true
-  | num.Cmp.Equal => ok false
-  | num.Cmp.Greater => ok false
-
-/-- [exact::certificate::q_le]:
-    Source: 'exact/src/certificate.rs', lines 41:0-46:1 -/
-def certificate.q_le (a : num.Q) (b : num.Q) : Result Bool := do
-  let c ← num.Q.compare a b
-  match c with
-  | num.Cmp.Less => ok true
-  | num.Cmp.Equal => ok true
-  | num.Cmp.Greater => ok false
-
-/-- [exact::num::{exact::num::Q}::sub]:
-    Source: 'exact/src/num.rs', lines 797:4-799:5
-    Visibility: public -/
-def num.Q.sub (self : num.Q) (other : num.Q) : Result num.Q := do
-  let q ← num.Q.neg other
-  num.Q.add self q
-
-/-- [exact::num::{exact::num::Q}::abs]:
-    Source: 'exact/src/num.rs', lines 731:4-737:5
-    Visibility: public -/
-def num.Q.abs (self : num.Q) : Result num.Q := do
-  let m ← num.Mag.Insts.CoreCloneClone.clone self.numer
-  let pm ← num.PosMag.Insts.CoreCloneClone.clone self.denom
-  ok { sign := num.Sign.NonNeg, numer := m, denom := pm }
-
-/-- [exact::certificate::check_certified_floor]: loop body 0:
-    Source: 'exact/src/certificate.rs', lines 69:4-77:5
-    Visibility: public -/
-@[rust_loop_body]
-def certificate.check_certified_floor_loop.body
-  (world_gross_payoffs : Slice num.Q) (total_cost_with_worst_fees : num.Q)
-  (min_idx : Std.U64) (min_net : num.Q) (i : Std.Usize) (cur_idx : Std.U64) :
-  Result (ControlFlow (Std.U64 × num.Q × Std.Usize × Std.U64) (Std.U64 ×
-    num.Q))
-  := do
-  let i1 := Slice.len world_gross_payoffs
-  if i < i1
-  then
-    let q ← Slice.index_usize world_gross_payoffs i
-    let net ← num.Q.sub q total_cost_with_worst_fees
-    let b ← certificate.q_lt net min_net
-    let (min_idx1, min_net1) ←
-      if b
-      then ok (cur_idx, net)
-      else ok (min_idx, min_net)
-    let i2 ← i + 1#usize
-    let cur_idx1 ← cur_idx + 1#u64
-    ok (cont (min_idx1, min_net1, i2, cur_idx1))
-  else ok (done (min_idx, min_net))
-
-/-- [exact::certificate::check_certified_floor]: loop 0:
-    Source: 'exact/src/certificate.rs', lines 69:4-77:5
-    Visibility: public -/
-@[rust_loop]
-def certificate.check_certified_floor_loop
-  (world_gross_payoffs : Slice num.Q) (total_cost_with_worst_fees : num.Q)
-  (min_idx : Std.U64) (min_net : num.Q) (i : Std.Usize) (cur_idx : Std.U64) :
-  Result (Std.U64 × num.Q)
-  := do
-  loop
-    (fun (min_idx1, min_net1, i1, cur_idx1) =>
-      certificate.check_certified_floor_loop.body world_gross_payoffs
-      total_cost_with_worst_fees min_idx1 min_net1 i1 cur_idx1)
-    (min_idx, min_net, i, cur_idx)
-
-/-- [exact::certificate::check_certified_floor]:
-    Source: 'exact/src/certificate.rs', lines 54:0-96:1
-    Visibility: public -/
-def certificate.check_certified_floor
-  (world_gross_payoffs : Slice num.Q) (total_cost_with_worst_fees : num.Q)
-  (min_required_floor : num.Q) :
-  Result certificate.CheckerVerdict
-  := do
-  let b ← core.slice.Slice.is_empty world_gross_payoffs
-  if b
-  then
-    ok (certificate.CheckerVerdict.RejectedMissingEvidence
-      certificate.REASON_EMPTY_WORLDS)
-  else
-    let q ← Slice.index_usize world_gross_payoffs 0#usize
-    let min_net ← num.Q.sub q total_cost_with_worst_fees
-    let (min_idx, min_net1) ←
-      certificate.check_certified_floor_loop world_gross_payoffs
-        total_cost_with_worst_fees 0#u64 min_net 1#usize 1#u64
-    let b1 ← num.Q.is_negative min_net1
-    let worst_downside ← if b1
-                           then num.Q.abs min_net1
-                           else num.Q.zero
-    let b2 ← certificate.q_lt min_net1 min_required_floor
-    if b2
-    then
-      ok (certificate.CheckerVerdict.Refuted min_idx min_net1 worst_downside)
-    else ok (certificate.CheckerVerdict.CertifiedEstablished min_net1)
-
-/-- [exact::certificate::check_binary_kl_risk_budget]:
-    Source: 'exact/src/certificate.rs', lines 110:0-179:1
-    Visibility: public -/
-def certificate.check_binary_kl_risk_budget
-  (p_emp : num.Q) (pinsker_outer_d : num.Q) (side : funding.Side)
-  (limit_price : num.Q) (qty : num.Q) (worst_prefix_fee : num.Q)
-  (min_required_edge : num.Q) (max_downside_budget : num.Q) :
-  Result certificate.CheckerVerdict
-  := do
-  let b ← num.Q.is_negative p_emp
-  if b
-  then
-    ok (certificate.CheckerVerdict.RejectedMissingEvidence
-      certificate.REASON_INVALID_PROBABILITY)
-  else
-    let q ← num.Q.one
-    let b1 ← certificate.q_le p_emp q
-    if b1
-    then
-      let b2 ← num.Q.is_negative pinsker_outer_d
-      if b2
-      then
-        ok (certificate.CheckerVerdict.RejectedMissingEvidence
-          certificate.REASON_NEGATIVE_RADIUS)
-      else
-        let b3 ← num.Q.is_positive limit_price
-        if b3
-        then
-          let b4 ← certificate.q_lt limit_price q
-          if b4
-          then
-            let b5 ← num.Q.is_positive qty
-            if b5
-            then
-              let b6 ← num.Q.is_negative worst_prefix_fee
-              if b6
-              then
-                ok (certificate.CheckerVerdict.RejectedMissingEvidence
-                  certificate.REASON_INVALID_PRICE_OR_QTY)
-              else
-                let q1 ← num.Q.sub p_emp pinsker_outer_d
-                let q2 ← num.Q.zero
-                let p_lo ← num.Q.max q1 q2
-                let q3 ← num.Q.add p_emp pinsker_outer_d
-                let p_hi ← num.Q.min q3 q
-                let (min_expected_net, worst_downside) ←
-                  match side with
-                  | funding.Side.Buy =>
-                    do
-                    let gross_edge ← num.Q.sub p_lo limit_price
-                    let q4 ← num.Q.mul qty gross_edge
-                    let exp_net ← num.Q.sub q4 worst_prefix_fee
-                    let q5 ← num.Q.mul qty limit_price
-                    let downside ← num.Q.add q5 worst_prefix_fee
-                    ok (exp_net, downside)
-                  | funding.Side.Sell =>
-                    do
-                    let gross_edge ← num.Q.sub limit_price p_hi
-                    let q4 ← num.Q.mul qty gross_edge
-                    let exp_net ← num.Q.sub q4 worst_prefix_fee
-                    let one_minus_p ← num.Q.sub q limit_price
-                    let q5 ← num.Q.mul qty one_minus_p
-                    let downside ← num.Q.add q5 worst_prefix_fee
-                    ok (exp_net, downside)
-                let b7 ← certificate.q_lt min_expected_net min_required_edge
-                if b7
-                then
-                  ok (certificate.CheckerVerdict.Refuted 0#u64 min_expected_net
-                    worst_downside)
-                else
-                  let b8 ←
-                    certificate.q_le worst_downside max_downside_budget
-                  if b8
-                  then
-                    ok (certificate.CheckerVerdict.RiskBudgetedEstablished
-                      min_expected_net worst_downside)
-                  else
-                    ok (certificate.CheckerVerdict.Refuted 1#u64
-                      min_expected_net worst_downside)
-            else
-              ok (certificate.CheckerVerdict.RejectedMissingEvidence
-                certificate.REASON_INVALID_PRICE_OR_QTY)
+          if byte = 52#u8
+          then ok (some { word := 4#u64, count := 4#usize })
           else
-            ok (certificate.CheckerVerdict.RejectedMissingEvidence
-              certificate.REASON_INVALID_PRICE_OR_QTY)
-        else
-          ok (certificate.CheckerVerdict.RejectedMissingEvidence
-            certificate.REASON_INVALID_PRICE_OR_QTY)
-    else
-      ok (certificate.CheckerVerdict.RejectedMissingEvidence
-        certificate.REASON_INVALID_PROBABILITY)
+            if byte = 53#u8
+            then ok (some { word := 5#u64, count := 5#usize })
+            else
+              if byte = 54#u8
+              then ok (some { word := 6#u64, count := 6#usize })
+              else
+                if byte = 55#u8
+                then ok (some { word := 7#u64, count := 7#usize })
+                else
+                  if byte = 56#u8
+                  then ok (some { word := 8#u64, count := 8#usize })
+                  else
+                    if byte = 57#u8
+                    then ok (some { word := 9#u64, count := 9#usize })
+                    else ok none
 
-/-- [exact::fees::{impl core::clone::Clone for exact::fees::FillFeeStep}::clone]:
-    Source: 'exact/src/fees.rs', lines 12:9-12:14
+/-- [exact::num::{exact::num::PosMag}::after]:
+    Source: 'exact/src/num.rs', lines 517:4-521:5
     Visibility: public -/
-def fees.FillFeeStep.Insts.CoreCloneClone.clone
-  (self : fees.FillFeeStep) : Result fees.FillFeeStep := do
-  let q ← num.Q.Insts.CoreCloneClone.clone self.exact_fee
-  let q1 ← num.Q.Insts.CoreCloneClone.clone self.charged_fee
-  let q2 ← num.Q.Insts.CoreCloneClone.clone self.next_exact_sum
-  let q3 ← num.Q.Insts.CoreCloneClone.clone self.next_charged_sum
-  ok
-    {
-      exact_fee := q,
-      charged_fee := q1,
-      next_exact_sum := q2,
-      next_charged_sum := q3
-    }
+def num.PosMag.after (n : num.Mag) : Result num.PosMag := do
+  let m ← num.Mag.one
+  let m1 ← num.Mag.add n m
+  ok { mag := m1 }
 
-/-- Trait implementation: [exact::fees::{impl core::clone::Clone for exact::fees::FillFeeStep}]
-    Source: 'exact/src/fees.rs', lines 12:9-12:14 -/
+/-- [exact::num::{exact::num::Mag}::from_u64]:
+    Source: 'exact/src/num.rs', lines 161:4-163:5
+    Visibility: public -/
+def num.Mag.from_u64 (value : Std.U64) : Result num.Mag := do
+  ok (num.Mag.Small value)
+
+/-- [exact::decimal::ten_to]: loop body 0:
+    Source: 'exact/src/decimal.rs', lines 94:4-97:5 -/
+@[rust_loop_body]
+def decimal.ten_to_loop.body
+  (power : Std.Usize) (ten : num.PosMag) (out : num.PosMag) (i : Std.Usize) :
+  Result (ControlFlow (num.PosMag × Std.Usize) num.PosMag)
+  := do
+  if i < power
+  then
+    let out1 ← num.PosMag.mul out ten
+    let i1 ← i + 1#usize
+    ok (cont (out1, i1))
+  else ok (done out)
+
+/-- [exact::decimal::ten_to]: loop 0:
+    Source: 'exact/src/decimal.rs', lines 94:4-97:5 -/
+@[rust_loop]
+def decimal.ten_to_loop
+  (power : Std.Usize) (ten : num.PosMag) (out : num.PosMag) (i : Std.Usize) :
+  Result num.PosMag
+  := do
+  loop
+    (fun (out1, i1) => decimal.ten_to_loop.body power ten out1 i1)
+    (out, i)
+
+/-- [exact::decimal::ten_to]:
+    Source: 'exact/src/decimal.rs', lines 90:0-99:1 -/
+def decimal.ten_to (power : Std.Usize) : Result num.PosMag := do
+  let m ← num.Mag.from_u64 9#u64
+  let ten ← num.PosMag.after m
+  let out ← num.PosMag.one
+  decimal.ten_to_loop power ten out 0#usize
+
+/-- [exact::decimal::run_of_digits]: loop body 0:
+    Source: 'exact/src/decimal.rs', lines 113:4-134:1 -/
+@[rust_loop_body]
+def decimal.run_of_digits_loop.body
+  (bytes : Slice Std.U8) (ten : num.Mag) (digits : num.Mag) (count : Std.Usize)
+  (i : Std.Usize) :
+  Result (ControlFlow (num.Mag × Std.Usize × Std.Usize) (num.Mag × Std.Usize
+    × Std.Usize))
+  := do
+  let i1 := Slice.len bytes
+  if i < i1
+  then
+    let i2 ← Slice.index_usize bytes i
+    let o ← decimal.digit i2
+    match o with
+    | none => ok (done (digits, count, i))
+    | some d =>
+      let m ← num.Mag.mul digits ten
+      let m1 ← num.Mag.from_u64 d.word
+      let digits1 ← num.Mag.add m m1
+      let count1 ← count + 1#usize
+      let i3 ← i + 1#usize
+      ok (cont (digits1, count1, i3))
+  else ok (done (digits, count, i))
+
+/-- [exact::decimal::run_of_digits]: loop 0:
+    Source: 'exact/src/decimal.rs', lines 113:4-134:1 -/
+@[rust_loop]
+def decimal.run_of_digits_loop
+  (bytes : Slice Std.U8) (ten : num.Mag) (digits : num.Mag) (count : Std.Usize)
+  (i : Std.Usize) :
+  Result (num.Mag × Std.Usize × Std.Usize)
+  := do
+  loop
+    (fun (digits1, count1, i1) => decimal.run_of_digits_loop.body bytes ten
+      digits1 count1 i1)
+    (digits, count, i)
+
+/-- [exact::decimal::run_of_digits]:
+    Source: 'exact/src/decimal.rs', lines 108:0-134:1 -/
+def decimal.run_of_digits
+  (bytes : Slice Std.U8) (start : Std.Usize) (before : num.Mag) :
+  Result decimal.Run
+  := do
+  let ten ← num.Mag.from_u64 10#u64
+  let (m, i, i1) ← decimal.run_of_digits_loop bytes ten before 0#usize start
+  ok { digits := m, count := i, «end» := i1 }
+
+/-- [exact::decimal::{impl core::clone::Clone for exact::decimal::Extent}::clone]:
+    Source: 'exact/src/decimal.rs', lines 138:9-138:14
+    Visibility: public -/
+def decimal.Extent.Insts.CoreCloneClone.clone
+  (self : decimal.Extent) : Result decimal.Extent := do
+  ok self
+
+/-- Trait implementation: [exact::decimal::{impl core::clone::Clone for exact::decimal::Extent}]
+    Source: 'exact/src/decimal.rs', lines 138:9-138:14 -/
 @[reducible]
-def fees.FillFeeStep.Insts.CoreCloneClone : core.clone.Clone fees.FillFeeStep
-  := {
-  clone := fees.FillFeeStep.Insts.CoreCloneClone.clone
+def decimal.Extent.Insts.CoreCloneClone : core.clone.Clone decimal.Extent := {
+  clone := decimal.Extent.Insts.CoreCloneClone.clone
 }
 
-/-- [exact::fees::{impl core::cmp::PartialEq<exact::fees::FillFeeStep> for exact::fees::FillFeeStep}::eq]:
-    Source: 'exact/src/fees.rs', lines 12:16-12:25
+/-- Trait implementation: [exact::decimal::{impl core::marker::Copy for exact::decimal::Extent}]
+    Source: 'exact/src/decimal.rs', lines 138:16-138:20 -/
+@[reducible]
+def decimal.Extent.Insts.CoreMarkerCopy : core.marker.Copy decimal.Extent := {
+  cloneInst := decimal.Extent.Insts.CoreCloneClone
+}
+
+/-- [exact::decimal::with_digit]:
+    Source: 'exact/src/decimal.rs', lines 145:0-163:1 -/
+def decimal.with_digit
+  (extent : decimal.Extent) (digit : Std.Usize) (greatest : Std.Usize) :
+  Result decimal.Extent
+  := do
+  match extent with
+  | decimal.Extent.Within value =>
+    let o ← lift (Usize.checked_mul value 10#usize)
+    match o with
+    | none => ok decimal.Extent.Past
+    | some tens =>
+      let o1 ← lift (Usize.checked_add tens digit)
+      match o1 with
+      | none => ok decimal.Extent.Past
+      | some next =>
+        if next > greatest
+        then ok decimal.Extent.Past
+        else ok (decimal.Extent.Within next)
+  | decimal.Extent.Past => ok decimal.Extent.Past
+
+/-- [exact::decimal::exponent_digits]: loop body 0:
+    Source: 'exact/src/decimal.rs', lines 177:4-198:1 -/
+@[rust_loop_body]
+def decimal.exponent_digits_loop.body
+  (bytes : Slice Std.U8) (greatest : Std.Usize) (extent : decimal.Extent)
+  (count : Std.Usize) (i : Std.Usize) :
+  Result (ControlFlow (decimal.Extent × Std.Usize × Std.Usize)
+    (decimal.Extent × Std.Usize × Std.Usize))
+  := do
+  let i1 := Slice.len bytes
+  if i < i1
+  then
+    let i2 ← Slice.index_usize bytes i
+    let o ← decimal.digit i2
+    match o with
+    | none => ok (done (extent, count, i))
+    | some d =>
+      let extent1 ← decimal.with_digit extent d.count greatest
+      let count1 ← count + 1#usize
+      let i3 ← i + 1#usize
+      ok (cont (extent1, count1, i3))
+  else ok (done (extent, count, i))
+
+/-- [exact::decimal::exponent_digits]: loop 0:
+    Source: 'exact/src/decimal.rs', lines 177:4-198:1 -/
+@[rust_loop]
+def decimal.exponent_digits_loop
+  (bytes : Slice Std.U8) (greatest : Std.Usize) (extent : decimal.Extent)
+  (count : Std.Usize) (i : Std.Usize) :
+  Result (decimal.Extent × Std.Usize × Std.Usize)
+  := do
+  loop
+    (fun (extent1, count1, i1) => decimal.exponent_digits_loop.body bytes
+      greatest extent1 count1 i1)
+    (extent, count, i)
+
+/-- [exact::decimal::exponent_digits]:
+    Source: 'exact/src/decimal.rs', lines 173:0-198:1 -/
+def decimal.exponent_digits
+  (bytes : Slice Std.U8) (start : Std.Usize) (greatest : Std.Usize) :
+  Result decimal.Exponent
+  := do
+  let (e, i, i1) ←
+    decimal.exponent_digits_loop bytes greatest (decimal.Extent.Within 0#usize)
+      0#usize start
+  ok { extent := e, count := i, «end» := i1 }
+
+/-- [exact::num::{exact::num::Q}::from_ratio]:
+    Source: 'exact/src/num.rs', lines 876:4-878:5
     Visibility: public -/
-def fees.FillFeeStep.Insts.CoreCmpPartialEqFillFeeStep.eq
-  (self : fees.FillFeeStep) (other : fees.FillFeeStep) : Result Bool := do
-  let b ← num.Q.Insts.CoreCmpPartialEqQ.eq self.exact_fee other.exact_fee
+def num.Q.from_ratio
+  (sign : num.Sign) (numer : num.Mag) (denom : num.PosMag) : Result num.Q := do
+  let i ← num.Int.of sign numer
+  num.int_over i denom
+
+/-- [exact::decimal::read]:
+    Source: 'exact/src/decimal.rs', lines 201:0-275:1
+    Visibility: public -/
+def decimal.read
+  (bytes : Slice Std.U8) (exponents : decimal.Exponents) :
+  Result decimal.Decimal
+  := do
+  let i := Slice.len bytes
+  let («at», sign) ←
+    if 0#usize < i
+    then
+      do
+      let i1 ← Slice.index_usize bytes 0#usize
+      if i1 = 43#u8
+      then let at1 ← 0#usize + 1#usize
+           ok (at1, num.Sign.Pos)
+      else
+        let i2 := Slice.len bytes
+        if 0#usize < i2
+        then
+          if i1 = 45#u8
+          then let at1 ← 0#usize + 1#usize
+               ok (at1, num.Sign.Neg)
+          else ok (0#usize, num.Sign.Pos)
+        else ok (0#usize, num.Sign.Pos)
+    else
+      let i1 := Slice.len bytes
+      if 0#usize < i1
+      then
+        do
+        let i2 ← Slice.index_usize bytes 0#usize
+        if i2 = 45#u8
+        then let at1 ← 0#usize + 1#usize
+             ok (at1, num.Sign.Neg)
+        else ok (0#usize, num.Sign.Pos)
+      else ok (0#usize, num.Sign.Pos)
+  let m ← num.Mag.zero
+  let whole ← decimal.run_of_digits bytes «at» m
+  let i1 := Slice.len bytes
+  let (at1, digits, digit_count, fraction_count) ←
+    if whole.end < i1
+    then
+      do
+      let i2 ← Slice.index_usize bytes whole.end
+      if i2 = 46#u8
+      then
+        let i3 ← whole.end + 1#usize
+        let fraction ← decimal.run_of_digits bytes i3 whole.digits
+        let digit_count1 ← whole.count + fraction.count
+        ok (fraction.end, fraction.digits, digit_count1, fraction.count)
+      else ok (whole.end, whole.digits, whole.count, 0#usize)
+    else ok (whole.end, whole.digits, whole.count, 0#usize)
+  if digit_count = 0#usize
+  then ok (decimal.Decimal.Malformed at1)
+  else
+    let i2 := Slice.len bytes
+    if at1 < i2
+    then
+      let i3 ← Slice.index_usize bytes at1
+      if i3 = 101#u8
+      then
+        match exponents with
+        | decimal.Exponents.None => ok (decimal.Decimal.Malformed at1)
+        | decimal.Exponents.UpTo greatest =>
+          let at2 ← at1 + 1#usize
+          let i4 := Slice.len bytes
+          let (at3, exponent_up) ←
+            if at2 < i4
+            then
+              do
+              let i5 ← Slice.index_usize bytes at2
+              if i5 = 43#u8
+              then let at4 ← at2 + 1#usize
+                   ok (at4, true)
+              else
+                let i6 := Slice.len bytes
+                if at2 < i6
+                then
+                  if i5 = 45#u8
+                  then let at4 ← at2 + 1#usize
+                       ok (at4, false)
+                  else ok (at2, true)
+                else ok (at2, true)
+            else
+              let i5 := Slice.len bytes
+              if at2 < i5
+              then
+                do
+                let i6 ← Slice.index_usize bytes at2
+                if i6 = 45#u8
+                then let at4 ← at2 + 1#usize
+                     ok (at4, false)
+                else ok (at2, true)
+              else ok (at2, true)
+          let read ← decimal.exponent_digits bytes at3 greatest
+          if read.count = 0#usize
+          then ok (decimal.Decimal.Malformed at3)
+          else
+            let i5 := Slice.len bytes
+            if read.end < i5
+            then ok (decimal.Decimal.Malformed read.end)
+            else
+              match read.extent with
+              | decimal.Extent.Within exponent =>
+                let pm ← decimal.ten_to fraction_count
+                let before_exponent ← num.Q.from_ratio sign digits pm
+                let pm1 ← decimal.ten_to exponent
+                let «by» ← num.PosQ.whole pm1
+                if exponent_up
+                then
+                  let q ← num.Q.scaled before_exponent num.Sign.Pos «by»
+                  ok (decimal.Decimal.Value q)
+                else
+                  let q ← num.Q.over before_exponent num.Sign.Pos «by»
+                  ok (decimal.Decimal.Value q)
+              | decimal.Extent.Past => ok decimal.Decimal.Beyond
+      else
+        if i3 = 69#u8
+        then
+          match exponents with
+          | decimal.Exponents.None => ok (decimal.Decimal.Malformed at1)
+          | decimal.Exponents.UpTo greatest =>
+            let at2 ← at1 + 1#usize
+            let i4 := Slice.len bytes
+            let (at3, exponent_up) ←
+              if at2 < i4
+              then
+                do
+                let i5 ← Slice.index_usize bytes at2
+                if i5 = 43#u8
+                then let at4 ← at2 + 1#usize
+                     ok (at4, true)
+                else
+                  let i6 := Slice.len bytes
+                  if at2 < i6
+                  then
+                    if i5 = 45#u8
+                    then let at4 ← at2 + 1#usize
+                         ok (at4, false)
+                    else ok (at2, true)
+                  else ok (at2, true)
+              else
+                let i5 := Slice.len bytes
+                if at2 < i5
+                then
+                  do
+                  let i6 ← Slice.index_usize bytes at2
+                  if i6 = 45#u8
+                  then let at4 ← at2 + 1#usize
+                       ok (at4, false)
+                  else ok (at2, true)
+                else ok (at2, true)
+            let read ← decimal.exponent_digits bytes at3 greatest
+            if read.count = 0#usize
+            then ok (decimal.Decimal.Malformed at3)
+            else
+              let i5 := Slice.len bytes
+              if read.end < i5
+              then ok (decimal.Decimal.Malformed read.end)
+              else
+                match read.extent with
+                | decimal.Extent.Within exponent =>
+                  let pm ← decimal.ten_to fraction_count
+                  let before_exponent ← num.Q.from_ratio sign digits pm
+                  let pm1 ← decimal.ten_to exponent
+                  let «by» ← num.PosQ.whole pm1
+                  if exponent_up
+                  then
+                    let q ← num.Q.scaled before_exponent num.Sign.Pos «by»
+                    ok (decimal.Decimal.Value q)
+                  else
+                    let q ← num.Q.over before_exponent num.Sign.Pos «by»
+                    ok (decimal.Decimal.Value q)
+                | decimal.Extent.Past => ok decimal.Decimal.Beyond
+        else
+          let i4 := Slice.len bytes
+          if at1 < i4
+          then ok (decimal.Decimal.Malformed at1)
+          else
+            let pm ← decimal.ten_to fraction_count
+            let before_exponent ← num.Q.from_ratio sign digits pm
+            let pm1 ← decimal.ten_to 0#usize
+            let «by» ← num.PosQ.whole pm1
+            let q ← num.Q.scaled before_exponent num.Sign.Pos «by»
+            ok (decimal.Decimal.Value q)
+    else
+      let i3 := Slice.len bytes
+      if at1 < i3
+      then ok (decimal.Decimal.Malformed at1)
+      else
+        let pm ← decimal.ten_to fraction_count
+        let before_exponent ← num.Q.from_ratio sign digits pm
+        let pm1 ← decimal.ten_to 0#usize
+        let «by» ← num.PosQ.whole pm1
+        let q ← num.Q.scaled before_exponent num.Sign.Pos «by»
+        ok (decimal.Decimal.Value q)
+
+/-- [exact::name::{impl core::clone::Clone for exact::name::Source}::clone]:
+    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Source.Insts.CoreCloneClone.clone
+  (self : name.Source) : Result name.Source := do
+  let s ← name.Scoped.Insts.CoreCloneClone.clone self.id
+  ok { id := s }
+
+/-- [exact::schema::{impl core::clone::Clone for exact::schema::ProvisionId}::clone]:
+    Source: 'exact/src/schema.rs', lines 93:9-93:14
+    Visibility: public -/
+def schema.ProvisionId.Insts.CoreCloneClone.clone
+  (self : schema.ProvisionId) : Result schema.ProvisionId := do
+  let s ← name.Source.Insts.CoreCloneClone.clone self.source
+  let t ← text.Text.Insts.CoreCloneClone.clone self.locator
+  ok { source := s, locator := t }
+
+/-- [exact::name::{impl core::clone::Clone for exact::name::Quantity}::clone]:
+    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Quantity.Insts.CoreCloneClone.clone
+  (self : name.Quantity) : Result name.Quantity := do
+  let s ← name.Scoped.Insts.CoreCloneClone.clone self.id
+  ok { id := s }
+
+/-- [exact::name::{impl core::clone::Clone for exact::name::Party}::clone]:
+    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Party.Insts.CoreCloneClone.clone
+  (self : name.Party) : Result name.Party := do
+  let s ← name.Scoped.Insts.CoreCloneClone.clone self.id
+  ok { id := s }
+
+/-- [exact::name::{impl core::clone::Clone for exact::name::Agreement}::clone]:
+    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Agreement.Insts.CoreCloneClone.clone
+  (self : name.Agreement) : Result name.Agreement := do
+  let s ← name.Scoped.Insts.CoreCloneClone.clone self.id
+  ok { id := s }
+
+/-- [exact::history::{impl core::clone::Clone for exact::history::Mechanism}::clone]:
+    Source: 'exact/src/history.rs', lines 42:9-42:14
+    Visibility: public -/
+def history.Mechanism.Insts.CoreCloneClone.clone
+  (self : history.Mechanism) : Result history.Mechanism := do
+  match self with
+  | history.Mechanism.Publisher __self_0 __self_1 =>
+    let p ← name.Party.Insts.CoreCloneClone.clone __self_0
+    let q ← name.Quantity.Insts.CoreCloneClone.clone __self_1
+    ok (history.Mechanism.Publisher p q)
+  | history.Mechanism.Power __self_0 __self_1 =>
+    let a ← name.Agreement.Insts.CoreCloneClone.clone __self_0
+    let pi ← schema.ProvisionId.Insts.CoreCloneClone.clone __self_1
+    ok (history.Mechanism.Power a pi)
+  | history.Mechanism.Venue __self_0 =>
+    let a ← name.Agreement.Insts.CoreCloneClone.clone __self_0
+    ok (history.Mechanism.Venue a)
+  | history.Mechanism.Rail __self_0 =>
+    let a ← name.Agreement.Insts.CoreCloneClone.clone __self_0
+    ok (history.Mechanism.Rail a)
+  | history.Mechanism.Keeper __self_0 =>
+    let a ← name.Agreement.Insts.CoreCloneClone.clone __self_0
+    ok (history.Mechanism.Keeper a)
+  | history.Mechanism.Issuer __self_0 =>
+    let s ← name.Source.Insts.CoreCloneClone.clone __self_0
+    ok (history.Mechanism.Issuer s)
+  | history.Mechanism.Parties __self_0 =>
+    let a ← name.Agreement.Insts.CoreCloneClone.clone __self_0
+    ok (history.Mechanism.Parties a)
+  | history.Mechanism.Desk => ok history.Mechanism.Desk
+  | history.Mechanism.Arrival => ok history.Mechanism.Arrival
+  | history.Mechanism.Reader => ok history.Mechanism.Reader
+
+/-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::Mechanism}]
+    Source: 'exact/src/history.rs', lines 42:9-42:14 -/
+@[reducible]
+def history.Mechanism.Insts.CoreCloneClone : core.clone.Clone history.Mechanism
+  := {
+  clone := history.Mechanism.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::name::{impl core::cmp::PartialEq<exact::name::Source> for exact::name::Source}::eq]:
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Source.Insts.CoreCmpPartialEqSource.eq
+  (self : name.Source) (other : name.Source) : Result Bool := do
+  name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.id other.id
+
+/-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::ProvisionId> for exact::schema::ProvisionId}::eq]:
+    Source: 'exact/src/schema.rs', lines 93:16-93:25
+    Visibility: public -/
+def schema.ProvisionId.Insts.CoreCmpPartialEqProvisionId.eq
+  (self : schema.ProvisionId) (other : schema.ProvisionId) : Result Bool := do
+  let b ←
+    name.Source.Insts.CoreCmpPartialEqSource.eq self.source other.source
+  if b
+  then text.Text.Insts.CoreCmpPartialEqText.eq self.locator other.locator
+  else ok false
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::ProvisionId> for exact::schema::ProvisionId}]
+    Source: 'exact/src/schema.rs', lines 93:16-93:25 -/
+@[reducible]
+def schema.ProvisionId.Insts.CoreCmpPartialEqProvisionId : core.cmp.PartialEq
+  schema.ProvisionId schema.ProvisionId := {
+  eq := schema.ProvisionId.Insts.CoreCmpPartialEqProvisionId.eq
+}
+
+/-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::Source> for exact::name::Source}]
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Source.Insts.CoreCmpPartialEqSource : core.cmp.PartialEq name.Source
+  name.Source := {
+  eq := name.Source.Insts.CoreCmpPartialEqSource.eq
+}
+
+/-- [exact::name::{impl core::cmp::PartialEq<exact::name::Quantity> for exact::name::Quantity}::eq]:
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Quantity.Insts.CoreCmpPartialEqQuantity.eq
+  (self : name.Quantity) (other : name.Quantity) : Result Bool := do
+  name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.id other.id
+
+/-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::Quantity> for exact::name::Quantity}]
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Quantity.Insts.CoreCmpPartialEqQuantity : core.cmp.PartialEq
+  name.Quantity name.Quantity := {
+  eq := name.Quantity.Insts.CoreCmpPartialEqQuantity.eq
+}
+
+/-- [exact::name::{impl core::cmp::PartialEq<exact::name::Party> for exact::name::Party}::eq]:
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Party.Insts.CoreCmpPartialEqParty.eq
+  (self : name.Party) (other : name.Party) : Result Bool := do
+  name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.id other.id
+
+/-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::Party> for exact::name::Party}]
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Party.Insts.CoreCmpPartialEqParty : core.cmp.PartialEq name.Party
+  name.Party := {
+  eq := name.Party.Insts.CoreCmpPartialEqParty.eq
+}
+
+/-- [exact::name::{impl core::cmp::PartialEq<exact::name::Agreement> for exact::name::Agreement}::eq]:
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Agreement.Insts.CoreCmpPartialEqAgreement.eq
+  (self : name.Agreement) (other : name.Agreement) : Result Bool := do
+  name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.id other.id
+
+/-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::Agreement> for exact::name::Agreement}]
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Agreement.Insts.CoreCmpPartialEqAgreement : core.cmp.PartialEq
+  name.Agreement name.Agreement := {
+  eq := name.Agreement.Insts.CoreCmpPartialEqAgreement.eq
+}
+
+/-- [exact::history::{impl core::cmp::PartialEq<exact::history::Mechanism> for exact::history::Mechanism}::eq]:
+    Source: 'exact/src/history.rs', lines 42:16-42:25
+    Visibility: public -/
+def history.Mechanism.Insts.CoreCmpPartialEqMechanism.eq
+  (self : history.Mechanism) (other : history.Mechanism) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | history.Mechanism.Publisher __self_0 __self_1 =>
+      match other with
+      | history.Mechanism.Publisher __arg1_0 __arg1_1 =>
+        let b ← name.Party.Insts.CoreCmpPartialEqParty.eq __self_0 __arg1_0
+        if b
+        then name.Quantity.Insts.CoreCmpPartialEqQuantity.eq __self_1 __arg1_1
+        else ok false
+      | history.Mechanism.Power _ _ => ok true
+      | history.Mechanism.Venue _ => ok true
+      | history.Mechanism.Rail _ => ok true
+      | history.Mechanism.Keeper _ => ok true
+      | history.Mechanism.Issuer _ => ok true
+      | history.Mechanism.Parties _ => ok true
+      | history.Mechanism.Desk => ok true
+      | history.Mechanism.Arrival => ok true
+      | history.Mechanism.Reader => ok true
+    | history.Mechanism.Power __self_0 __self_1 =>
+      match other with
+      | history.Mechanism.Publisher _ _ => ok true
+      | history.Mechanism.Power __arg1_0 __arg1_1 =>
+        let b ←
+          name.Agreement.Insts.CoreCmpPartialEqAgreement.eq __self_0 __arg1_0
+        if b
+        then
+          schema.ProvisionId.Insts.CoreCmpPartialEqProvisionId.eq __self_1
+            __arg1_1
+        else ok false
+      | history.Mechanism.Venue _ => ok true
+      | history.Mechanism.Rail _ => ok true
+      | history.Mechanism.Keeper _ => ok true
+      | history.Mechanism.Issuer _ => ok true
+      | history.Mechanism.Parties _ => ok true
+      | history.Mechanism.Desk => ok true
+      | history.Mechanism.Arrival => ok true
+      | history.Mechanism.Reader => ok true
+    | history.Mechanism.Venue __self_0 =>
+      match other with
+      | history.Mechanism.Publisher _ _ => ok true
+      | history.Mechanism.Power _ _ => ok true
+      | history.Mechanism.Venue __arg1_0 =>
+        name.Agreement.Insts.CoreCmpPartialEqAgreement.eq __self_0 __arg1_0
+      | history.Mechanism.Rail _ => ok true
+      | history.Mechanism.Keeper _ => ok true
+      | history.Mechanism.Issuer _ => ok true
+      | history.Mechanism.Parties _ => ok true
+      | history.Mechanism.Desk => ok true
+      | history.Mechanism.Arrival => ok true
+      | history.Mechanism.Reader => ok true
+    | history.Mechanism.Rail __self_0 =>
+      match other with
+      | history.Mechanism.Publisher _ _ => ok true
+      | history.Mechanism.Power _ _ => ok true
+      | history.Mechanism.Venue _ => ok true
+      | history.Mechanism.Rail __arg1_0 =>
+        name.Agreement.Insts.CoreCmpPartialEqAgreement.eq __self_0 __arg1_0
+      | history.Mechanism.Keeper _ => ok true
+      | history.Mechanism.Issuer _ => ok true
+      | history.Mechanism.Parties _ => ok true
+      | history.Mechanism.Desk => ok true
+      | history.Mechanism.Arrival => ok true
+      | history.Mechanism.Reader => ok true
+    | history.Mechanism.Keeper __self_0 =>
+      match other with
+      | history.Mechanism.Publisher _ _ => ok true
+      | history.Mechanism.Power _ _ => ok true
+      | history.Mechanism.Venue _ => ok true
+      | history.Mechanism.Rail _ => ok true
+      | history.Mechanism.Keeper __arg1_0 =>
+        name.Agreement.Insts.CoreCmpPartialEqAgreement.eq __self_0 __arg1_0
+      | history.Mechanism.Issuer _ => ok true
+      | history.Mechanism.Parties _ => ok true
+      | history.Mechanism.Desk => ok true
+      | history.Mechanism.Arrival => ok true
+      | history.Mechanism.Reader => ok true
+    | history.Mechanism.Issuer __self_0 =>
+      match other with
+      | history.Mechanism.Publisher _ _ => ok true
+      | history.Mechanism.Power _ _ => ok true
+      | history.Mechanism.Venue _ => ok true
+      | history.Mechanism.Rail _ => ok true
+      | history.Mechanism.Keeper _ => ok true
+      | history.Mechanism.Issuer __arg1_0 =>
+        name.Source.Insts.CoreCmpPartialEqSource.eq __self_0 __arg1_0
+      | history.Mechanism.Parties _ => ok true
+      | history.Mechanism.Desk => ok true
+      | history.Mechanism.Arrival => ok true
+      | history.Mechanism.Reader => ok true
+    | history.Mechanism.Parties __self_0 =>
+      match other with
+      | history.Mechanism.Publisher _ _ => ok true
+      | history.Mechanism.Power _ _ => ok true
+      | history.Mechanism.Venue _ => ok true
+      | history.Mechanism.Rail _ => ok true
+      | history.Mechanism.Keeper _ => ok true
+      | history.Mechanism.Issuer _ => ok true
+      | history.Mechanism.Parties __arg1_0 =>
+        name.Agreement.Insts.CoreCmpPartialEqAgreement.eq __self_0 __arg1_0
+      | history.Mechanism.Desk => ok true
+      | history.Mechanism.Arrival => ok true
+      | history.Mechanism.Reader => ok true
+    | history.Mechanism.Desk => ok true
+    | history.Mechanism.Arrival => ok true
+    | history.Mechanism.Reader => ok true
+  else ok false
+
+/-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::Mechanism> for exact::history::Mechanism}]
+    Source: 'exact/src/history.rs', lines 42:16-42:25 -/
+@[reducible]
+def history.Mechanism.Insts.CoreCmpPartialEqMechanism : core.cmp.PartialEq
+  history.Mechanism history.Mechanism := {
+  eq := history.Mechanism.Insts.CoreCmpPartialEqMechanism.eq
+}
+
+/-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::Mechanism}]
+    Source: 'exact/src/history.rs', lines 42:16-42:25 -/
+@[reducible]
+def history.Mechanism.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq history.Mechanism := {
+}
+
+/-- [exact::history::{impl core::cmp::Eq for exact::history::Mechanism}::assert_fields_are_eq]:
+    Source: 'exact/src/history.rs', lines 42:27-42:29
+    Visibility: public -/
+def history.Mechanism.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : history.Mechanism) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::Mechanism}]
+    Source: 'exact/src/history.rs', lines 42:27-42:29 -/
+@[reducible]
+def history.Mechanism.Insts.CoreCmpEq : core.cmp.Eq history.Mechanism := {
+  partialEqInst := history.Mechanism.Insts.CoreCmpPartialEqMechanism
+  assert_fields_are_eq :=
+    history.Mechanism.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::opt::{impl core::clone::Clone for exact::opt::Opt<T>}::clone]:
+    Source: 'exact/src/opt.rs', lines 13:9-13:14
+    Visibility: public -/
+def opt.Opt.Insts.CoreCloneClone.clone
+  {T : Type _} (corecloneCloneInst : core.clone.Clone T) (self : opt.Opt T) :
+  Result (opt.Opt T)
+  := do
+  match self with
+  | opt.Opt.None => ok opt.Opt.None
+  | opt.Opt.Some __self_0 =>
+    let t ← corecloneCloneInst.clone __self_0
+    ok (opt.Opt.Some t)
+
+/-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::Mag}]
+    Source: 'exact/src/num.rs', lines 120:9-120:14 -/
+@[reducible]
+def num.Mag.Insts.CoreCloneClone : core.clone.Clone num.Mag := {
+  clone := num.Mag.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::num::{impl core::clone::Clone for exact::num::Int}::clone]:
+    Source: 'exact/src/num.rs', lines 575:9-575:14
+    Visibility: public -/
+def num.Int.Insts.CoreCloneClone.clone (self : num.Int) : Result num.Int := do
+  match self with
+  | num.Int.Zero => ok num.Int.Zero
+  | num.Int.Of __self_0 __self_1 =>
+    let s ← num.Sign.Insts.CoreCloneClone.clone __self_0
+    let pm ← num.PosMag.Insts.CoreCloneClone.clone __self_1
+    ok (num.Int.Of s pm)
+
+/-- [exact::name::{impl core::clone::Clone for exact::name::Clock}::clone]:
+    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Clock.Insts.CoreCloneClone.clone
+  (self : name.Clock) : Result name.Clock := do
+  let s ← name.Scoped.Insts.CoreCloneClone.clone self.id
+  ok { id := s }
+
+/-- [exact::instant::{impl core::clone::Clone for exact::instant::Precision}::clone]:
+    Source: 'exact/src/instant.rs', lines 42:9-42:14
+    Visibility: public -/
+def instant.Precision.Insts.CoreCloneClone.clone
+  (self : instant.Precision) : Result instant.Precision := do
+  let pm ← num.PosMag.Insts.CoreCloneClone.clone self.step_ns
+  ok { step_ns := pm }
+
+/-- [exact::instant::{impl core::clone::Clone for exact::instant::UtcInstant}::clone]:
+    Source: 'exact/src/instant.rs', lines 59:9-59:14
+    Visibility: public -/
+def instant.UtcInstant.Insts.CoreCloneClone.clone
+  (self : instant.UtcInstant) : Result instant.UtcInstant := do
+  let c ← name.Clock.Insts.CoreCloneClone.clone self.clock
+  let i ← num.Int.Insts.CoreCloneClone.clone self.ticks_ns
+  let p ← instant.Precision.Insts.CoreCloneClone.clone self.precision
+  ok { clock := c, ticks_ns := i, precision := p }
+
+/-- Trait implementation: [exact::instant::{impl core::clone::Clone for exact::instant::UtcInstant}]
+    Source: 'exact/src/instant.rs', lines 59:9-59:14 -/
+@[reducible]
+def instant.UtcInstant.Insts.CoreCloneClone : core.clone.Clone
+  instant.UtcInstant := {
+  clone := instant.UtcInstant.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::history::{impl core::clone::Clone for exact::history::EntryKey}::clone]:
+    Source: 'exact/src/history.rs', lines 72:9-72:14
+    Visibility: public -/
+def history.EntryKey.Insts.CoreCloneClone.clone
+  (self : history.EntryKey) : Result history.EntryKey := do
+  let s ← name.Scoped.Insts.CoreCloneClone.clone self.id
+  let o ←
+    opt.Opt.Insts.CoreCloneClone.clone instant.UtcInstant.Insts.CoreCloneClone
+      self.at_utc
+  let o1 ←
+    opt.Opt.Insts.CoreCloneClone.clone num.Mag.Insts.CoreCloneClone self.seq
+  ok { id := s, at_utc := o, seq := o1 }
+
+/-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::EntryKey}]
+    Source: 'exact/src/history.rs', lines 72:9-72:14 -/
+@[reducible]
+def history.EntryKey.Insts.CoreCloneClone : core.clone.Clone history.EntryKey
+  := {
+  clone := history.EntryKey.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::opt::{impl core::cmp::PartialEq<exact::opt::Opt<T>> for exact::opt::Opt<T>}::eq]:
+    Source: 'exact/src/opt.rs', lines 13:16-13:25
+    Visibility: public -/
+def opt.Opt.Insts.CoreCmpPartialEqOpt.eq
+  {T : Type _} (corecmpPartialEqInst : core.cmp.PartialEq T T)
+  (self : opt.Opt T) (other : opt.Opt T) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | opt.Opt.None => ok true
+    | opt.Opt.Some __self_0 =>
+      match other with
+      | opt.Opt.None => ok true
+      | opt.Opt.Some __arg1_0 =>
+        core.cmp.impls.PartialEqShared.eq corecmpPartialEqInst __self_0
+          __arg1_0
+  else ok false
+
+/-- Trait implementation: [exact::num::{impl core::cmp::PartialEq<exact::num::Mag> for exact::num::Mag}]
+    Source: 'exact/src/num.rs', lines 120:16-120:25 -/
+@[reducible]
+def num.Mag.Insts.CoreCmpPartialEqMag : core.cmp.PartialEq num.Mag num.Mag := {
+  eq := num.Mag.Insts.CoreCmpPartialEqMag.eq
+}
+
+/-- Trait implementation: [exact::num::{impl core::cmp::PartialEq<exact::num::PosMag> for exact::num::PosMag}]
+    Source: 'exact/src/num.rs', lines 505:16-505:25 -/
+@[reducible]
+def num.PosMag.Insts.CoreCmpPartialEqPosMag : core.cmp.PartialEq num.PosMag
+  num.PosMag := {
+  eq := num.PosMag.Insts.CoreCmpPartialEqPosMag.eq
+}
+
+/-- [exact::num::{impl core::cmp::PartialEq<exact::num::Int> for exact::num::Int}::eq]:
+    Source: 'exact/src/num.rs', lines 575:16-575:25
+    Visibility: public -/
+def num.Int.Insts.CoreCmpPartialEqInt.eq
+  (self : num.Int) (other : num.Int) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | num.Int.Zero => ok true
+    | num.Int.Of __self_0 __self_1 =>
+      match other with
+      | num.Int.Zero => ok true
+      | num.Int.Of __arg1_0 __arg1_1 =>
+        let b ← num.Sign.Insts.CoreCmpPartialEqSign.eq __self_0 __arg1_0
+        if b
+        then num.PosMag.Insts.CoreCmpPartialEqPosMag.eq __self_1 __arg1_1
+        else ok false
+  else ok false
+
+/-- [exact::name::{impl core::cmp::PartialEq<exact::name::Clock> for exact::name::Clock}::eq]:
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Clock.Insts.CoreCmpPartialEqClock.eq
+  (self : name.Clock) (other : name.Clock) : Result Bool := do
+  name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.id other.id
+
+/-- [exact::instant::{impl core::cmp::PartialEq<exact::instant::Precision> for exact::instant::Precision}::eq]:
+    Source: 'exact/src/instant.rs', lines 42:16-42:25
+    Visibility: public -/
+def instant.Precision.Insts.CoreCmpPartialEqPrecision.eq
+  (self : instant.Precision) (other : instant.Precision) : Result Bool := do
+  num.PosMag.Insts.CoreCmpPartialEqPosMag.eq self.step_ns other.step_ns
+
+/-- [exact::instant::{impl core::cmp::PartialEq<exact::instant::UtcInstant> for exact::instant::UtcInstant}::eq]:
+    Source: 'exact/src/instant.rs', lines 59:16-59:25
+    Visibility: public -/
+def instant.UtcInstant.Insts.CoreCmpPartialEqUtcInstant.eq
+  (self : instant.UtcInstant) (other : instant.UtcInstant) : Result Bool := do
+  let b ← name.Clock.Insts.CoreCmpPartialEqClock.eq self.clock other.clock
   if b
   then
     let b1 ←
-      num.Q.Insts.CoreCmpPartialEqQ.eq self.charged_fee other.charged_fee
+      num.Int.Insts.CoreCmpPartialEqInt.eq self.ticks_ns other.ticks_ns
     if b1
     then
-      let b2 ←
-        num.Q.Insts.CoreCmpPartialEqQ.eq self.next_exact_sum
-          other.next_exact_sum
-      if b2
-      then
-        num.Q.Insts.CoreCmpPartialEqQ.eq self.next_charged_sum
-          other.next_charged_sum
-      else ok false
+      instant.Precision.Insts.CoreCmpPartialEqPrecision.eq self.precision
+        other.precision
     else ok false
   else ok false
 
-/-- Trait implementation: [exact::fees::{impl core::cmp::PartialEq<exact::fees::FillFeeStep> for exact::fees::FillFeeStep}]
-    Source: 'exact/src/fees.rs', lines 12:16-12:25 -/
+/-- Trait implementation: [exact::instant::{impl core::cmp::PartialEq<exact::instant::UtcInstant> for exact::instant::UtcInstant}]
+    Source: 'exact/src/instant.rs', lines 59:16-59:25 -/
 @[reducible]
-def fees.FillFeeStep.Insts.CoreCmpPartialEqFillFeeStep : core.cmp.PartialEq
-  fees.FillFeeStep fees.FillFeeStep := {
-  eq := fees.FillFeeStep.Insts.CoreCmpPartialEqFillFeeStep.eq
+def instant.UtcInstant.Insts.CoreCmpPartialEqUtcInstant : core.cmp.PartialEq
+  instant.UtcInstant instant.UtcInstant := {
+  eq := instant.UtcInstant.Insts.CoreCmpPartialEqUtcInstant.eq
 }
 
-/-- Trait implementation: [exact::fees::{impl core::marker::StructuralPartialEq for exact::fees::FillFeeStep}]
-    Source: 'exact/src/fees.rs', lines 12:16-12:25 -/
-@[reducible]
-def fees.FillFeeStep.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq fees.FillFeeStep := {
-}
-
-/-- [exact::fees::{impl core::cmp::Eq for exact::fees::FillFeeStep}::assert_fields_are_eq]:
-    Source: 'exact/src/fees.rs', lines 12:27-12:29
+/-- [exact::history::{impl core::cmp::PartialEq<exact::history::EntryKey> for exact::history::EntryKey}::eq]:
+    Source: 'exact/src/history.rs', lines 72:16-72:25
     Visibility: public -/
-def fees.FillFeeStep.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : fees.FillFeeStep) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::fees::{impl core::cmp::Eq for exact::fees::FillFeeStep}]
-    Source: 'exact/src/fees.rs', lines 12:27-12:29 -/
-@[reducible]
-def fees.FillFeeStep.Insts.CoreCmpEq : core.cmp.Eq fees.FillFeeStep := {
-  partialEqInst := fees.FillFeeStep.Insts.CoreCmpPartialEqFillFeeStep
-  assert_fields_are_eq := fees.FillFeeStep.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
-/-- [exact::fees::quadratic_exact_fee]:
-    Source: 'exact/src/fees.rs', lines 24:0-27:1
-    Visibility: public -/
-def fees.quadratic_exact_fee
-  (coeff : num.Q) (price : num.Q) (qty : num.Q) : Result num.Q := do
-  let q ← num.Q.one
-  let one_minus_p ← num.Q.sub q price
-  let q1 ← num.Q.mul coeff qty
-  let q2 ← num.Q.mul q1 price
-  num.Q.mul q2 one_minus_p
-
-/-- [exact::fees::quadratic_fee_expr]:
-    Source: 'exact/src/fees.rs', lines 31:0-59:1
-    Visibility: public -/
-def fees.quadratic_fee_expr
-  (coeff : num.Q) (mode : amount.Rounding) (quantum : amount.Quantum) :
-  Result amount.Expr
-  := do
-  let q ← num.Q.one
-  let e ←
-    amount.Expr.Insts.CoreCloneClone.clone (amount.Expr.Input
-      amount.CauseInput.FillPrice)
-  ok (amount.Expr.Round mode quantum (amount.Expr.Mul (amount.Expr.Mul
-    (amount.Expr.Mul (amount.Expr.Const coeff) (amount.Expr.Input
-    amount.CauseInput.FillQty)) (amount.Expr.Input
-    amount.CauseInput.FillPrice)) (amount.Expr.Add (amount.Expr.Const q)
-    (amount.Expr.Neg e))))
-
-/-- [exact::fees::accumulated_round_up_step]:
-    Source: 'exact/src/fees.rs', lines 64:0-80:1
-    Visibility: public -/
-def fees.accumulated_round_up_step
-  (quantum : amount.Quantum) (prior_exact_sum : num.Q)
-  (prior_charged_sum : num.Q) (exact_fee : num.Q) :
-  Result fees.FillFeeStep
-  := do
-  let next_exact ← num.Q.add prior_exact_sum exact_fee
-  let target_charged ←
-    amount.Rounding.apply amount.Rounding.Up quantum next_exact
-  let q ← num.Q.sub target_charged prior_charged_sum
-  let q1 ← num.Q.zero
-  let delta ← num.Q.max q q1
-  let next_charged ← num.Q.add prior_charged_sum delta
-  let q2 ← num.Q.Insts.CoreCloneClone.clone exact_fee
-  ok
-    {
-      exact_fee := q2,
-      charged_fee := delta,
-      next_exact_sum := next_exact,
-      next_charged_sum := next_charged
-    }
-
-/-- [exact::fees::capped_bankers_step]:
-    Source: 'exact/src/fees.rs', lines 85:0-103:1
-    Visibility: public -/
-def fees.capped_bankers_step
-  (quantum : amount.Quantum) (prior_exact_sum : num.Q)
-  (prior_charged_sum : num.Q) (exact_fee : num.Q) :
-  Result fees.FillFeeStep
-  := do
-  let next_exact ← num.Q.add prior_exact_sum exact_fee
-  let raw_fill ←
-    amount.Rounding.apply amount.Rounding.HalfEven quantum exact_fee
-  let cap_total ←
-    amount.Rounding.apply amount.Rounding.HalfEven quantum next_exact
-  let q ← num.Q.sub cap_total prior_charged_sum
-  let q1 ← num.Q.zero
-  let max_additional ← num.Q.max q q1
-  let charged ← num.Q.min raw_fill max_additional
-  let next_charged ← num.Q.add prior_charged_sum charged
-  let q2 ← num.Q.Insts.CoreCloneClone.clone exact_fee
-  ok
-    {
-      exact_fee := q2,
-      charged_fee := charged,
-      next_exact_sum := next_exact,
-      next_charged_sum := next_charged
-    }
-
-/-- [exact::fees::per_contract_fee]:
-    Source: 'exact/src/fees.rs', lines 106:0-109:1
-    Visibility: public -/
-def fees.per_contract_fee
-  (rate_per_contract : num.Q) (qty : num.Q) (mode : amount.Rounding)
-  (quantum : amount.Quantum) :
-  Result num.Q
-  := do
-  let raw ← num.Q.mul rate_per_contract qty
-  amount.Rounding.apply mode quantum raw
-
-/-- [exact::fees::linear_funding_requirement]:
-    Source: 'exact/src/fees.rs', lines 112:0-115:1
-    Visibility: public -/
-def fees.linear_funding_requirement
-  (limit_price : num.Q) (fee_per_contract : num.Q) (qty : num.Q) :
-  Result num.Q
-  := do
-  let unit_need ← num.Q.add limit_price fee_per_contract
-  num.Q.mul qty unit_need
-
-/-- [exact::fees::eval_scalar_expr]:
-    Source: 'exact/src/fees.rs', lines 118:0-120:1
-    Visibility: public -/
-def fees.eval_scalar_expr
-  (expr : amount.Expr) (env : amount.CauseEnv) : Result num.Q := do
-  let s ← lift (Array.to_slice (Std.Array.empty amount.LegEnv))
-  amount.Expr.eval expr env s
-
-/-- [exact::num::{exact::num::Q}::from_u64]:
-    Source: 'exact/src/num.rs', lines 653:4-659:5
-    Visibility: public -/
-def num.Q.from_u64 (value : Std.U64) : Result num.Q := do
-  let m ← num.Mag.from_u64 value
-  let pm ← num.PosMag.one
-  ok { sign := num.Sign.NonNeg, numer := m, denom := pm }
-
-/-- [exact::funding::kalshi_fractional_partition_upper]:
-    Source: 'exact/src/funding.rs', lines 21:0-32:1 -/
-def funding.kalshi_fractional_partition_upper
-  (exact_total : num.Q) (qty : num.Q) (quantum : amount.Quantum) :
-  Result num.Q
-  := do
-  let b ← num.Q.is_positive exact_total
+def history.EntryKey.Insts.CoreCmpPartialEqEntryKey.eq
+  (self : history.EntryKey) (other : history.EntryKey) : Result Bool := do
+  let b ← name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.id other.id
   if b
   then
-    let hundred ← num.Q.from_u64 100#u64
-    let q ← amount.Quantum.one
-    let q1 ← num.Q.mul qty hundred
-    let max_fills ← amount.Rounding.apply amount.Rounding.Up q q1
-    let q2 ← num.Q.one
-    let q3 ← num.Q.from_u64 1000000#u64
-    let microdollar ← num.Q.div_or q2 q3 q2
-    let partition_excess ← num.Q.mul max_fills microdollar
-    let single_fee ←
-      amount.Rounding.apply amount.Rounding.Up quantum exact_total
-    let q4 ← num.Q.add exact_total partition_excess
-    let part_fee ← amount.Rounding.apply amount.Rounding.Up quantum q4
-    num.Q.max single_fee part_fee
-  else num.Q.zero
+    let b1 ←
+      opt.Opt.Insts.CoreCmpPartialEqOpt.eq
+        instant.UtcInstant.Insts.CoreCmpPartialEqUtcInstant self.at_utc
+        other.at_utc
+    if b1
+    then
+      opt.Opt.Insts.CoreCmpPartialEqOpt.eq num.Mag.Insts.CoreCmpPartialEqMag
+        self.seq other.seq
+    else ok false
+  else ok false
 
-/-- [exact::funding::{impl core::clone::Clone for exact::funding::Side}::clone]:
-    Source: 'exact/src/funding.rs', lines 36:9-36:14
+/-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::EntryKey> for exact::history::EntryKey}]
+    Source: 'exact/src/history.rs', lines 72:16-72:25 -/
+@[reducible]
+def history.EntryKey.Insts.CoreCmpPartialEqEntryKey : core.cmp.PartialEq
+  history.EntryKey history.EntryKey := {
+  eq := history.EntryKey.Insts.CoreCmpPartialEqEntryKey.eq
+}
+
+/-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::EntryKey}]
+    Source: 'exact/src/history.rs', lines 72:16-72:25 -/
+@[reducible]
+def history.EntryKey.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq history.EntryKey := {
+}
+
+/-- [exact::history::{impl core::cmp::Eq for exact::history::EntryKey}::assert_fields_are_eq]:
+    Source: 'exact/src/history.rs', lines 72:27-72:29
     Visibility: public -/
-def funding.Side.Insts.CoreCloneClone.clone
-  (self : funding.Side) : Result funding.Side := do
+def history.EntryKey.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : history.EntryKey) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::EntryKey}]
+    Source: 'exact/src/history.rs', lines 72:27-72:29 -/
+@[reducible]
+def history.EntryKey.Insts.CoreCmpEq : core.cmp.Eq history.EntryKey := {
+  partialEqInst := history.EntryKey.Insts.CoreCmpPartialEqEntryKey
+  assert_fields_are_eq := history.EntryKey.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::history::{impl core::clone::Clone for exact::history::Side}::clone]:
+    Source: 'exact/src/history.rs', lines 80:9-80:14
+    Visibility: public -/
+def history.Side.Insts.CoreCloneClone.clone
+  (self : history.Side) : Result history.Side := do
   ok self
 
-/-- Trait implementation: [exact::funding::{impl core::clone::Clone for exact::funding::Side}]
-    Source: 'exact/src/funding.rs', lines 36:9-36:14 -/
+/-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::Side}]
+    Source: 'exact/src/history.rs', lines 80:9-80:14 -/
 @[reducible]
-def funding.Side.Insts.CoreCloneClone : core.clone.Clone funding.Side := {
-  clone := funding.Side.Insts.CoreCloneClone.clone
+def history.Side.Insts.CoreCloneClone : core.clone.Clone history.Side := {
+  clone := history.Side.Insts.CoreCloneClone.clone
 }
 
-/-- Trait implementation: [exact::funding::{impl core::marker::Copy for exact::funding::Side}]
-    Source: 'exact/src/funding.rs', lines 36:16-36:20 -/
+/-- Trait implementation: [exact::history::{impl core::marker::Copy for exact::history::Side}]
+    Source: 'exact/src/history.rs', lines 80:16-80:20 -/
 @[reducible]
-def funding.Side.Insts.CoreMarkerCopy : core.marker.Copy funding.Side := {
-  cloneInst := funding.Side.Insts.CoreCloneClone
+def history.Side.Insts.CoreMarkerCopy : core.marker.Copy history.Side := {
+  cloneInst := history.Side.Insts.CoreCloneClone
 }
 
-/-- [exact::funding::{impl core::cmp::PartialEq<exact::funding::Side> for exact::funding::Side}::eq]:
-    Source: 'exact/src/funding.rs', lines 36:22-36:31
+/-- [exact::history::{impl core::cmp::PartialEq<exact::history::Side> for exact::history::Side}::eq]:
+    Source: 'exact/src/history.rs', lines 80:22-80:31
     Visibility: public -/
-def funding.Side.Insts.CoreCmpPartialEqSide.eq
-  (self : funding.Side) (other : funding.Side) : Result Bool := do
+def history.Side.Insts.CoreCmpPartialEqSide.eq
+  (self : history.Side) (other : history.Side) : Result Bool := do
   let self1 := read_discriminant self
   let other1 := read_discriminant other
   ok (self1 = other1)
 
-/-- Trait implementation: [exact::funding::{impl core::cmp::PartialEq<exact::funding::Side> for exact::funding::Side}]
-    Source: 'exact/src/funding.rs', lines 36:22-36:31 -/
+/-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::Side> for exact::history::Side}]
+    Source: 'exact/src/history.rs', lines 80:22-80:31 -/
 @[reducible]
-def funding.Side.Insts.CoreCmpPartialEqSide : core.cmp.PartialEq funding.Side
-  funding.Side := {
-  eq := funding.Side.Insts.CoreCmpPartialEqSide.eq
+def history.Side.Insts.CoreCmpPartialEqSide : core.cmp.PartialEq history.Side
+  history.Side := {
+  eq := history.Side.Insts.CoreCmpPartialEqSide.eq
 }
 
-/-- Trait implementation: [exact::funding::{impl core::marker::StructuralPartialEq for exact::funding::Side}]
-    Source: 'exact/src/funding.rs', lines 36:22-36:31 -/
+/-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::Side}]
+    Source: 'exact/src/history.rs', lines 80:22-80:31 -/
 @[reducible]
-def funding.Side.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq funding.Side := {
+def history.Side.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq history.Side := {
 }
 
-/-- Trait implementation: [exact::funding::{impl core::cmp::Eq for exact::funding::Side}]
-    Source: 'exact/src/funding.rs', lines 36:33-36:35 -/
+/-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::Side}]
+    Source: 'exact/src/history.rs', lines 80:33-80:35 -/
 @[reducible]
-impl_def funding.Side.Insts.CoreCmpEq : core.cmp.Eq funding.Side := {
-  partialEqInst := funding.Side.Insts.CoreCmpPartialEqSide
+impl_def history.Side.Insts.CoreCmpEq : core.cmp.Eq history.Side := {
+  partialEqInst := history.Side.Insts.CoreCmpPartialEqSide
   assert_fields_are_eq := core.cmp.Eq.assert_fields_are_eq.default
-    funding.Side.Insts.CoreCmpEq
+    history.Side.Insts.CoreCmpEq
 }
 
-/-- [exact::funding::{impl core::clone::Clone for exact::funding::FeeSchedule}::clone]:
-    Source: 'exact/src/funding.rs', lines 43:9-43:14
+/-- [exact::history::{impl core::clone::Clone for exact::history::BookLevel}::clone]:
+    Source: 'exact/src/history.rs', lines 87:9-87:14
     Visibility: public -/
-def funding.FeeSchedule.Insts.CoreCloneClone.clone
-  (self : funding.FeeSchedule) : Result funding.FeeSchedule := do
-  match self with
-  | funding.FeeSchedule.Zero => ok funding.FeeSchedule.Zero
-  | funding.FeeSchedule.QuadraticRoundUp __self_0 __self_1 =>
-    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
-    let q1 ← amount.Quantum.Insts.CoreCloneClone.clone __self_1
-    ok (funding.FeeSchedule.QuadraticRoundUp q q1)
-  | funding.FeeSchedule.TwoPassQuadraticRoundUp __self_0 __self_1 __self_2 =>
-    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
-    let q1 ← num.Q.Insts.CoreCloneClone.clone __self_1
-    let q2 ← amount.Quantum.Insts.CoreCloneClone.clone __self_2
-    ok (funding.FeeSchedule.TwoPassQuadraticRoundUp q q1 q2)
-  | funding.FeeSchedule.QuadraticCappedBankers __self_0 __self_1 =>
-    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
-    let q1 ← amount.Quantum.Insts.CoreCloneClone.clone __self_1
-    ok (funding.FeeSchedule.QuadraticCappedBankers q q1)
-  | funding.FeeSchedule.ComboTakerCappedBankers __self_0 __self_1 __self_2 =>
-    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
-    let q1 ← num.Q.Insts.CoreCloneClone.clone __self_1
-    let q2 ← amount.Quantum.Insts.CoreCloneClone.clone __self_2
-    ok (funding.FeeSchedule.ComboTakerCappedBankers q q1 q2)
-  | funding.FeeSchedule.LinearPerContract __self_0 __self_1 __self_2 =>
-    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
-    let r ← amount.Rounding.Insts.CoreCloneClone.clone __self_1
-    let q1 ← amount.Quantum.Insts.CoreCloneClone.clone __self_2
-    ok (funding.FeeSchedule.LinearPerContract q r q1)
+def history.BookLevel.Insts.CoreCloneClone.clone
+  (self : history.BookLevel) : Result history.BookLevel := do
+  let q ← num.Q.Insts.CoreCloneClone.clone self.price
+  let q1 ← num.Q.Insts.CoreCloneClone.clone self.qty
+  ok { price := q, qty := q1 }
 
-/-- Trait implementation: [exact::funding::{impl core::clone::Clone for exact::funding::FeeSchedule}]
-    Source: 'exact/src/funding.rs', lines 43:9-43:14 -/
+/-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::BookLevel}]
+    Source: 'exact/src/history.rs', lines 87:9-87:14 -/
 @[reducible]
-def funding.FeeSchedule.Insts.CoreCloneClone : core.clone.Clone
-  funding.FeeSchedule := {
-  clone := funding.FeeSchedule.Insts.CoreCloneClone.clone
+def history.BookLevel.Insts.CoreCloneClone : core.clone.Clone history.BookLevel
+  := {
+  clone := history.BookLevel.Insts.CoreCloneClone.clone
 }
 
-/-- [exact::funding::{impl core::cmp::PartialEq<exact::funding::FeeSchedule> for exact::funding::FeeSchedule}::eq]:
-    Source: 'exact/src/funding.rs', lines 43:16-43:25
+/-- [exact::history::{impl core::cmp::PartialEq<exact::history::BookLevel> for exact::history::BookLevel}::eq]:
+    Source: 'exact/src/history.rs', lines 87:16-87:25
     Visibility: public -/
-def funding.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule.eq
-  (self : funding.FeeSchedule) (other : funding.FeeSchedule) :
+def history.BookLevel.Insts.CoreCmpPartialEqBookLevel.eq
+  (self : history.BookLevel) (other : history.BookLevel) : Result Bool := do
+  let b ← num.Q.Insts.CoreCmpPartialEqQ.eq self.price other.price
+  if b
+  then num.Q.Insts.CoreCmpPartialEqQ.eq self.qty other.qty
+  else ok false
+
+/-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::BookLevel> for exact::history::BookLevel}]
+    Source: 'exact/src/history.rs', lines 87:16-87:25 -/
+@[reducible]
+def history.BookLevel.Insts.CoreCmpPartialEqBookLevel : core.cmp.PartialEq
+  history.BookLevel history.BookLevel := {
+  eq := history.BookLevel.Insts.CoreCmpPartialEqBookLevel.eq
+}
+
+/-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::BookLevel}]
+    Source: 'exact/src/history.rs', lines 87:16-87:25 -/
+@[reducible]
+def history.BookLevel.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq history.BookLevel := {
+}
+
+/-- [exact::history::{impl core::cmp::Eq for exact::history::BookLevel}::assert_fields_are_eq]:
+    Source: 'exact/src/history.rs', lines 87:27-87:29
+    Visibility: public -/
+def history.BookLevel.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : history.BookLevel) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::BookLevel}]
+    Source: 'exact/src/history.rs', lines 87:27-87:29 -/
+@[reducible]
+def history.BookLevel.Insts.CoreCmpEq : core.cmp.Eq history.BookLevel := {
+  partialEqInst := history.BookLevel.Insts.CoreCmpPartialEqBookLevel
+  assert_fields_are_eq :=
+    history.BookLevel.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::Q}]
+    Source: 'exact/src/num.rs', lines 822:9-822:14 -/
+@[reducible]
+def num.Q.Insts.CoreCloneClone : core.clone.Clone num.Q := {
+  clone := num.Q.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::history::{impl core::clone::Clone for exact::history::LegDelivery}::clone]:
+    Source: 'exact/src/history.rs', lines 94:9-94:14
+    Visibility: public -/
+def history.LegDelivery.Insts.CoreCloneClone.clone
+  (self : history.LegDelivery) : Result history.LegDelivery := do
+  let a ← name.Asset.Insts.CoreCloneClone.clone self.instrument
+  let q ← num.Q.Insts.CoreCloneClone.clone self.signed_qty
+  let o ←
+    opt.Opt.Insts.CoreCloneClone.clone num.Q.Insts.CoreCloneClone self.price
+  ok { instrument := a, signed_qty := q, price := o }
+
+/-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::LegDelivery}]
+    Source: 'exact/src/history.rs', lines 94:9-94:14 -/
+@[reducible]
+def history.LegDelivery.Insts.CoreCloneClone : core.clone.Clone
+  history.LegDelivery := {
+  clone := history.LegDelivery.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::history::{impl core::cmp::PartialEq<exact::history::LegDelivery> for exact::history::LegDelivery}::eq]:
+    Source: 'exact/src/history.rs', lines 94:16-94:25
+    Visibility: public -/
+def history.LegDelivery.Insts.CoreCmpPartialEqLegDelivery.eq
+  (self : history.LegDelivery) (other : history.LegDelivery) :
+  Result Bool
+  := do
+  let b ←
+    name.Asset.Insts.CoreCmpPartialEqAsset.eq self.instrument other.instrument
+  if b
+  then
+    let b1 ←
+      num.Q.Insts.CoreCmpPartialEqQ.eq self.signed_qty other.signed_qty
+    if b1
+    then
+      opt.Opt.Insts.CoreCmpPartialEqOpt.eq num.Q.Insts.CoreCmpPartialEqQ
+        self.price other.price
+    else ok false
+  else ok false
+
+/-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::LegDelivery> for exact::history::LegDelivery}]
+    Source: 'exact/src/history.rs', lines 94:16-94:25 -/
+@[reducible]
+def history.LegDelivery.Insts.CoreCmpPartialEqLegDelivery : core.cmp.PartialEq
+  history.LegDelivery history.LegDelivery := {
+  eq := history.LegDelivery.Insts.CoreCmpPartialEqLegDelivery.eq
+}
+
+/-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::LegDelivery}]
+    Source: 'exact/src/history.rs', lines 94:16-94:25 -/
+@[reducible]
+def history.LegDelivery.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq history.LegDelivery := {
+}
+
+/-- [exact::history::{impl core::cmp::Eq for exact::history::LegDelivery}::assert_fields_are_eq]:
+    Source: 'exact/src/history.rs', lines 94:27-94:29
+    Visibility: public -/
+def history.LegDelivery.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : history.LegDelivery) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::LegDelivery}]
+    Source: 'exact/src/history.rs', lines 94:27-94:29 -/
+@[reducible]
+def history.LegDelivery.Insts.CoreCmpEq : core.cmp.Eq history.LegDelivery := {
+  partialEqInst := history.LegDelivery.Insts.CoreCmpPartialEqLegDelivery
+  assert_fields_are_eq :=
+    history.LegDelivery.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::history::{impl core::clone::Clone for exact::history::NamedNumber}::clone]:
+    Source: 'exact/src/history.rs', lines 102:9-102:14
+    Visibility: public -/
+def history.NamedNumber.Insts.CoreCloneClone.clone
+  (self : history.NamedNumber) : Result history.NamedNumber := do
+  let q ← name.Quantity.Insts.CoreCloneClone.clone self.name
+  let q1 ← num.Q.Insts.CoreCloneClone.clone self.value
+  ok { «name» := q, value := q1 }
+
+/-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::NamedNumber}]
+    Source: 'exact/src/history.rs', lines 102:9-102:14 -/
+@[reducible]
+def history.NamedNumber.Insts.CoreCloneClone : core.clone.Clone
+  history.NamedNumber := {
+  clone := history.NamedNumber.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::history::{impl core::cmp::PartialEq<exact::history::NamedNumber> for exact::history::NamedNumber}::eq]:
+    Source: 'exact/src/history.rs', lines 102:16-102:25
+    Visibility: public -/
+def history.NamedNumber.Insts.CoreCmpPartialEqNamedNumber.eq
+  (self : history.NamedNumber) (other : history.NamedNumber) :
+  Result Bool
+  := do
+  let b ←
+    name.Quantity.Insts.CoreCmpPartialEqQuantity.eq self.name other.name
+  if b
+  then num.Q.Insts.CoreCmpPartialEqQ.eq self.value other.value
+  else ok false
+
+/-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::NamedNumber> for exact::history::NamedNumber}]
+    Source: 'exact/src/history.rs', lines 102:16-102:25 -/
+@[reducible]
+def history.NamedNumber.Insts.CoreCmpPartialEqNamedNumber : core.cmp.PartialEq
+  history.NamedNumber history.NamedNumber := {
+  eq := history.NamedNumber.Insts.CoreCmpPartialEqNamedNumber.eq
+}
+
+/-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::NamedNumber}]
+    Source: 'exact/src/history.rs', lines 102:16-102:25 -/
+@[reducible]
+def history.NamedNumber.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq history.NamedNumber := {
+}
+
+/-- [exact::history::{impl core::cmp::Eq for exact::history::NamedNumber}::assert_fields_are_eq]:
+    Source: 'exact/src/history.rs', lines 102:27-102:29
+    Visibility: public -/
+def history.NamedNumber.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : history.NamedNumber) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::NamedNumber}]
+    Source: 'exact/src/history.rs', lines 102:27-102:29 -/
+@[reducible]
+def history.NamedNumber.Insts.CoreCmpEq : core.cmp.Eq history.NamedNumber := {
+  partialEqInst := history.NamedNumber.Insts.CoreCmpPartialEqNamedNumber
+  assert_fields_are_eq :=
+    history.NamedNumber.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::unit::{impl core::clone::Clone for exact::unit::Dimension}::clone]:
+    Source: 'exact/src/unit.rs', lines 37:9-37:14
+    Visibility: public -/
+def unit.Dimension.Insts.CoreCloneClone.clone
+  (self : unit.Dimension) : Result unit.Dimension := do
+  match self with
+  | unit.Dimension.Asset __self_0 =>
+    let a ← name.Asset.Insts.CoreCloneClone.clone __self_0
+    ok (unit.Dimension.Asset a)
+  | unit.Dimension.Nanoseconds => ok unit.Dimension.Nanoseconds
+  | unit.Dimension.Ratio => ok unit.Dimension.Ratio
+  | unit.Dimension.Probability => ok unit.Dimension.Probability
+  | unit.Dimension.Count => ok unit.Dimension.Count
+
+/-- [exact::unit::{impl core::clone::Clone for exact::unit::Denominator}::clone]:
+    Source: 'exact/src/unit.rs', lines 47:9-47:14
+    Visibility: public -/
+def unit.Denominator.Insts.CoreCloneClone.clone
+  (self : unit.Denominator) : Result unit.Denominator := do
+  match self with
+  | unit.Denominator.One => ok unit.Denominator.One
+  | unit.Denominator.Of __self_0 =>
+    let d ← unit.Dimension.Insts.CoreCloneClone.clone __self_0
+    ok (unit.Denominator.Of d)
+
+/-- [exact::unit::{impl core::clone::Clone for exact::unit::UnitSpec}::clone]:
+    Source: 'exact/src/unit.rs', lines 54:9-54:14
+    Visibility: public -/
+def unit.UnitSpec.Insts.CoreCloneClone.clone
+  (self : unit.UnitSpec) : Result unit.UnitSpec := do
+  let d ← unit.Dimension.Insts.CoreCloneClone.clone self.numerator
+  let d1 ← unit.Denominator.Insts.CoreCloneClone.clone self.denominator
+  let pq ← num.PosQ.Insts.CoreCloneClone.clone self.scale
+  ok { numerator := d, denominator := d1, scale := pq }
+
+/-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::Scoped}]
+    Source: 'exact/src/name.rs', lines 21:9-21:14 -/
+@[reducible]
+def name.Scoped.Insts.CoreCloneClone : core.clone.Clone name.Scoped := {
+  clone := name.Scoped.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::history::{impl core::clone::Clone for exact::history::ReportEntry}::clone]:
+    Source: 'exact/src/history.rs', lines 109:9-109:14
+    Visibility: public -/
+def history.ReportEntry.Insts.CoreCloneClone.clone
+  (self : history.ReportEntry) : Result history.ReportEntry := do
+  let q ← num.Q.Insts.CoreCloneClone.clone self.value
+  let us ← unit.UnitSpec.Insts.CoreCloneClone.clone self.unit
+  let o ←
+    opt.Opt.Insts.CoreCloneClone.clone name.Scoped.Insts.CoreCloneClone
+      self.revises
+  ok { value := q, unit := us, revises := o }
+
+/-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::ReportEntry}]
+    Source: 'exact/src/history.rs', lines 109:9-109:14 -/
+@[reducible]
+def history.ReportEntry.Insts.CoreCloneClone : core.clone.Clone
+  history.ReportEntry := {
+  clone := history.ReportEntry.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::unit::{impl core::cmp::PartialEq<exact::unit::Dimension> for exact::unit::Dimension}::eq]:
+    Source: 'exact/src/unit.rs', lines 37:16-37:25
+    Visibility: public -/
+def unit.Dimension.Insts.CoreCmpPartialEqDimension.eq
+  (self : unit.Dimension) (other : unit.Dimension) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | unit.Dimension.Asset __self_0 =>
+      match other with
+      | unit.Dimension.Asset __arg1_0 =>
+        name.Asset.Insts.CoreCmpPartialEqAsset.eq __self_0 __arg1_0
+      | unit.Dimension.Nanoseconds => ok true
+      | unit.Dimension.Ratio => ok true
+      | unit.Dimension.Probability => ok true
+      | unit.Dimension.Count => ok true
+    | unit.Dimension.Nanoseconds => ok true
+    | unit.Dimension.Ratio => ok true
+    | unit.Dimension.Probability => ok true
+    | unit.Dimension.Count => ok true
+  else ok false
+
+/-- Trait implementation: [exact::unit::{impl core::cmp::PartialEq<exact::unit::Dimension> for exact::unit::Dimension}]
+    Source: 'exact/src/unit.rs', lines 37:16-37:25 -/
+@[reducible]
+def unit.Dimension.Insts.CoreCmpPartialEqDimension : core.cmp.PartialEq
+  unit.Dimension unit.Dimension := {
+  eq := unit.Dimension.Insts.CoreCmpPartialEqDimension.eq
+}
+
+/-- [exact::unit::{impl core::cmp::PartialEq<exact::unit::Denominator> for exact::unit::Denominator}::eq]:
+    Source: 'exact/src/unit.rs', lines 47:16-47:25
+    Visibility: public -/
+def unit.Denominator.Insts.CoreCmpPartialEqDenominator.eq
+  (self : unit.Denominator) (other : unit.Denominator) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | unit.Denominator.One => ok true
+    | unit.Denominator.Of __self_0 =>
+      match other with
+      | unit.Denominator.One => ok true
+      | unit.Denominator.Of __arg1_0 =>
+        unit.Dimension.Insts.CoreCmpPartialEqDimension.eq __self_0 __arg1_0
+  else ok false
+
+/-- [exact::unit::{impl core::cmp::PartialEq<exact::unit::UnitSpec> for exact::unit::UnitSpec}::eq]:
+    Source: 'exact/src/unit.rs', lines 54:16-54:25
+    Visibility: public -/
+def unit.UnitSpec.Insts.CoreCmpPartialEqUnitSpec.eq
+  (self : unit.UnitSpec) (other : unit.UnitSpec) : Result Bool := do
+  let b ←
+    unit.Dimension.Insts.CoreCmpPartialEqDimension.eq self.numerator
+      other.numerator
+  if b
+  then
+    let b1 ←
+      unit.Denominator.Insts.CoreCmpPartialEqDenominator.eq self.denominator
+        other.denominator
+    if b1
+    then num.PosQ.Insts.CoreCmpPartialEqPosQ.eq self.scale other.scale
+    else ok false
+  else ok false
+
+/-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::Scoped> for exact::name::Scoped}]
+    Source: 'exact/src/name.rs', lines 21:16-21:25 -/
+@[reducible]
+def name.Scoped.Insts.CoreCmpPartialEqScoped : core.cmp.PartialEq name.Scoped
+  name.Scoped := {
+  eq := name.Scoped.Insts.CoreCmpPartialEqScoped.eq
+}
+
+/-- [exact::history::{impl core::cmp::PartialEq<exact::history::ReportEntry> for exact::history::ReportEntry}::eq]:
+    Source: 'exact/src/history.rs', lines 109:16-109:25
+    Visibility: public -/
+def history.ReportEntry.Insts.CoreCmpPartialEqReportEntry.eq
+  (self : history.ReportEntry) (other : history.ReportEntry) :
+  Result Bool
+  := do
+  let b ← num.Q.Insts.CoreCmpPartialEqQ.eq self.value other.value
+  if b
+  then
+    let b1 ←
+      unit.UnitSpec.Insts.CoreCmpPartialEqUnitSpec.eq self.unit other.unit
+    if b1
+    then
+      opt.Opt.Insts.CoreCmpPartialEqOpt.eq
+        name.Scoped.Insts.CoreCmpPartialEqScoped self.revises other.revises
+    else ok false
+  else ok false
+
+/-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::ReportEntry> for exact::history::ReportEntry}]
+    Source: 'exact/src/history.rs', lines 109:16-109:25 -/
+@[reducible]
+def history.ReportEntry.Insts.CoreCmpPartialEqReportEntry : core.cmp.PartialEq
+  history.ReportEntry history.ReportEntry := {
+  eq := history.ReportEntry.Insts.CoreCmpPartialEqReportEntry.eq
+}
+
+/-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::ReportEntry}]
+    Source: 'exact/src/history.rs', lines 109:16-109:25 -/
+@[reducible]
+def history.ReportEntry.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq history.ReportEntry := {
+}
+
+/-- [exact::history::{impl core::cmp::Eq for exact::history::ReportEntry}::assert_fields_are_eq]:
+    Source: 'exact/src/history.rs', lines 109:27-109:29
+    Visibility: public -/
+def history.ReportEntry.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : history.ReportEntry) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::ReportEntry}]
+    Source: 'exact/src/history.rs', lines 109:27-109:29 -/
+@[reducible]
+def history.ReportEntry.Insts.CoreCmpEq : core.cmp.Eq history.ReportEntry := {
+  partialEqInst := history.ReportEntry.Insts.CoreCmpPartialEqReportEntry
+  assert_fields_are_eq :=
+    history.ReportEntry.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::history::{impl core::clone::Clone for exact::history::FixBasis}::clone]:
+    Source: 'exact/src/history.rs', lines 117:9-117:14
+    Visibility: public -/
+def history.FixBasis.Insts.CoreCloneClone.clone
+  (self : history.FixBasis) : Result history.FixBasis := do
+  ok self
+
+/-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::FixBasis}]
+    Source: 'exact/src/history.rs', lines 117:9-117:14 -/
+@[reducible]
+def history.FixBasis.Insts.CoreCloneClone : core.clone.Clone history.FixBasis
+  := {
+  clone := history.FixBasis.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::history::{impl core::marker::Copy for exact::history::FixBasis}]
+    Source: 'exact/src/history.rs', lines 117:16-117:20 -/
+@[reducible]
+def history.FixBasis.Insts.CoreMarkerCopy : core.marker.Copy history.FixBasis
+  := {
+  cloneInst := history.FixBasis.Insts.CoreCloneClone
+}
+
+/-- [exact::history::{impl core::cmp::PartialEq<exact::history::FixBasis> for exact::history::FixBasis}::eq]:
+    Source: 'exact/src/history.rs', lines 117:22-117:31
+    Visibility: public -/
+def history.FixBasis.Insts.CoreCmpPartialEqFixBasis.eq
+  (self : history.FixBasis) (other : history.FixBasis) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::FixBasis> for exact::history::FixBasis}]
+    Source: 'exact/src/history.rs', lines 117:22-117:31 -/
+@[reducible]
+def history.FixBasis.Insts.CoreCmpPartialEqFixBasis : core.cmp.PartialEq
+  history.FixBasis history.FixBasis := {
+  eq := history.FixBasis.Insts.CoreCmpPartialEqFixBasis.eq
+}
+
+/-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::FixBasis}]
+    Source: 'exact/src/history.rs', lines 117:22-117:31 -/
+@[reducible]
+def history.FixBasis.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq history.FixBasis := {
+}
+
+/-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::FixBasis}]
+    Source: 'exact/src/history.rs', lines 117:33-117:35 -/
+@[reducible]
+impl_def history.FixBasis.Insts.CoreCmpEq : core.cmp.Eq history.FixBasis := {
+  partialEqInst := history.FixBasis.Insts.CoreCmpPartialEqFixBasis
+  assert_fields_are_eq := core.cmp.Eq.assert_fields_are_eq.default
+    history.FixBasis.Insts.CoreCmpEq
+}
+
+/-- Trait implementation: [exact::text::{impl core::clone::Clone for exact::text::Text}]
+    Source: 'exact/src/text.rs', lines 10:9-10:14 -/
+@[reducible]
+def text.Text.Insts.CoreCloneClone : core.clone.Clone text.Text := {
+  clone := text.Text.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::schema::{impl core::clone::Clone for exact::schema::Leg}::clone]:
+    Source: 'exact/src/schema.rs', lines 101:9-101:14
+    Visibility: public -/
+def schema.Leg.Insts.CoreCloneClone.clone
+  (self : schema.Leg) : Result schema.Leg := do
+  let a ← name.Asset.Insts.CoreCloneClone.clone self.instrument
+  let s ← num.Sign.Insts.CoreCloneClone.clone self.sign
+  let pq ← num.PosQ.Insts.CoreCloneClone.clone self.ratio
+  ok { instrument := a, sign := s, ratio := pq }
+
+/-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::Leg}]
+    Source: 'exact/src/schema.rs', lines 101:9-101:14 -/
+@[reducible]
+def schema.Leg.Insts.CoreCloneClone : core.clone.Clone schema.Leg := {
+  clone := schema.Leg.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::schema::{impl core::clone::Clone for exact::schema::ParamValue}::clone]:
+    Source: 'exact/src/schema.rs', lines 109:9-109:14
+    Visibility: public -/
+def schema.ParamValue.Insts.CoreCloneClone.clone
+  (self : schema.ParamValue) : Result schema.ParamValue := do
+  match self with
+  | schema.ParamValue.Scalar __self_0 =>
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
+    ok (schema.ParamValue.Scalar q)
+  | schema.ParamValue.Instant __self_0 =>
+    let ui ← instant.UtcInstant.Insts.CoreCloneClone.clone __self_0
+    ok (schema.ParamValue.Instant ui)
+  | schema.ParamValue.Asset __self_0 =>
+    let a ← name.Asset.Insts.CoreCloneClone.clone __self_0
+    ok (schema.ParamValue.Asset a)
+  | schema.ParamValue.Quantity __self_0 =>
+    let q ← name.Quantity.Insts.CoreCloneClone.clone __self_0
+    ok (schema.ParamValue.Quantity q)
+  | schema.ParamValue.Legs __self_0 =>
+    let v ← alloc.vec.CloneVec.clone schema.Leg.Insts.CoreCloneClone __self_0
+    ok (schema.ParamValue.Legs v)
+
+/-- [exact::schema::{impl core::clone::Clone for exact::schema::Param}::clone]:
+    Source: 'exact/src/schema.rs', lines 119:9-119:14
+    Visibility: public -/
+def schema.Param.Insts.CoreCloneClone.clone
+  (self : schema.Param) : Result schema.Param := do
+  let q ← name.Quantity.Insts.CoreCloneClone.clone self.name
+  let pv ← schema.ParamValue.Insts.CoreCloneClone.clone self.value
+  ok { «name» := q, value := pv }
+
+/-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::Param}]
+    Source: 'exact/src/schema.rs', lines 119:9-119:14 -/
+@[reducible]
+def schema.Param.Insts.CoreCloneClone : core.clone.Clone schema.Param := {
+  clone := schema.Param.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::name::{impl core::clone::Clone for exact::name::MarginGroup}::clone]:
+    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.MarginGroup.Insts.CoreCloneClone.clone
+  (self : name.MarginGroup) : Result name.MarginGroup := do
+  let s ← name.Scoped.Insts.CoreCloneClone.clone self.id
+  ok { id := s }
+
+/-- [exact::history::{impl core::clone::Clone for exact::history::ExerciseEntry}::clone]:
+    Source: 'exact/src/history.rs', lines 125:9-125:14
+    Visibility: public -/
+def history.ExerciseEntry.Insts.CoreCloneClone.clone
+  (self : history.ExerciseEntry) : Result history.ExerciseEntry := do
+  match self with
+  | history.ExerciseEntry.Fix __self_0 __self_1 __self_2 __self_3 __self_4
+    __self_5 =>
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
+    let us ← unit.UnitSpec.Insts.CoreCloneClone.clone __self_1
+    let fb ← history.FixBasis.Insts.CoreCloneClone.clone __self_2
+    let o ← opt.Opt.Insts.CoreCloneClone.clone core.clone.CloneBool __self_3
+    let o1 ←
+      opt.Opt.Insts.CoreCloneClone.clone name.Scoped.Insts.CoreCloneClone
+        __self_4
+    let o2 ←
+      opt.Opt.Insts.CoreCloneClone.clone text.Text.Insts.CoreCloneClone
+        __self_5
+    ok (history.ExerciseEntry.Fix q us fb o o1 o2)
+  | history.ExerciseEntry.Convert __self_0 __self_1 __self_2 __self_3 __self_4
+    =>
+    let a ← name.Agreement.Insts.CoreCloneClone.clone __self_0
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_1
+    let v ←
+      alloc.vec.CloneVec.clone history.LegDelivery.Insts.CoreCloneClone
+        __self_2
+    let a1 ← name.Asset.Insts.CoreCloneClone.clone __self_3
+    let q1 ← num.Q.Insts.CoreCloneClone.clone __self_4
+    ok (history.ExerciseEntry.Convert a q v a1 q1)
+  | history.ExerciseEntry.Halt __self_0 =>
+    let b ← lift (core.clone.impls.CloneBool.clone __self_0)
+    ok (history.ExerciseEntry.Halt b)
+  | history.ExerciseEntry.Bust __self_0 __self_1 =>
+    let s ← name.Scoped.Insts.CoreCloneClone.clone __self_0
+    let t ← text.Text.Insts.CoreCloneClone.clone __self_1
+    ok (history.ExerciseEntry.Bust s t)
+  | history.ExerciseEntry.Liquidate __self_0 __self_1 __self_2 __self_3
+    __self_4 =>
+    let a ← name.Agreement.Insts.CoreCloneClone.clone __self_0
+    let mg ← name.MarginGroup.Insts.CoreCloneClone.clone __self_1
+    let v ←
+      alloc.vec.CloneVec.clone history.LegDelivery.Insts.CoreCloneClone
+        __self_2
+    let a1 ← name.Asset.Insts.CoreCloneClone.clone __self_3
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_4
+    ok (history.ExerciseEntry.Liquidate a mg v a1 q)
+  | history.ExerciseEntry.Amend __self_0 __self_1 =>
+    let v ←
+      alloc.vec.CloneVec.clone schema.Param.Insts.CoreCloneClone __self_0
+    let v1 ←
+      alloc.vec.CloneVec.clone schema.Leg.Insts.CoreCloneClone __self_1
+    ok (history.ExerciseEntry.Amend v v1)
+  | history.ExerciseEntry.Terminate __self_0 =>
+    let ui ← instant.UtcInstant.Insts.CoreCloneClone.clone __self_0
+    ok (history.ExerciseEntry.Terminate ui)
+
+/-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::ExerciseEntry}]
+    Source: 'exact/src/history.rs', lines 125:9-125:14 -/
+@[reducible]
+def history.ExerciseEntry.Insts.CoreCloneClone : core.clone.Clone
+  history.ExerciseEntry := {
+  clone := history.ExerciseEntry.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::unit::{impl core::cmp::PartialEq<exact::unit::UnitSpec> for exact::unit::UnitSpec}]
+    Source: 'exact/src/unit.rs', lines 54:16-54:25 -/
+@[reducible]
+def unit.UnitSpec.Insts.CoreCmpPartialEqUnitSpec : core.cmp.PartialEq
+  unit.UnitSpec unit.UnitSpec := {
+  eq := unit.UnitSpec.Insts.CoreCmpPartialEqUnitSpec.eq
+}
+
+/-- Trait implementation: [exact::text::{impl core::cmp::PartialEq<exact::text::Text> for exact::text::Text}]
+    Source: 'exact/src/text.rs', lines 10:16-10:25 -/
+@[reducible]
+def text.Text.Insts.CoreCmpPartialEqText : core.cmp.PartialEq text.Text
+  text.Text := {
+  eq := text.Text.Insts.CoreCmpPartialEqText.eq
+}
+
+/-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::Leg> for exact::schema::Leg}::eq]:
+    Source: 'exact/src/schema.rs', lines 101:16-101:25
+    Visibility: public -/
+def schema.Leg.Insts.CoreCmpPartialEqLeg.eq
+  (self : schema.Leg) (other : schema.Leg) : Result Bool := do
+  let b ←
+    name.Asset.Insts.CoreCmpPartialEqAsset.eq self.instrument other.instrument
+  if b
+  then
+    let b1 ← num.Sign.Insts.CoreCmpPartialEqSign.eq self.sign other.sign
+    if b1
+    then num.PosQ.Insts.CoreCmpPartialEqPosQ.eq self.ratio other.ratio
+    else ok false
+  else ok false
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::Leg> for exact::schema::Leg}]
+    Source: 'exact/src/schema.rs', lines 101:16-101:25 -/
+@[reducible]
+def schema.Leg.Insts.CoreCmpPartialEqLeg : core.cmp.PartialEq schema.Leg
+  schema.Leg := {
+  eq := schema.Leg.Insts.CoreCmpPartialEqLeg.eq
+}
+
+/-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::ParamValue> for exact::schema::ParamValue}::eq]:
+    Source: 'exact/src/schema.rs', lines 109:16-109:25
+    Visibility: public -/
+def schema.ParamValue.Insts.CoreCmpPartialEqParamValue.eq
+  (self : schema.ParamValue) (other : schema.ParamValue) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | schema.ParamValue.Scalar __self_0 =>
+      match other with
+      | schema.ParamValue.Scalar __arg1_0 =>
+        num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
+      | schema.ParamValue.Instant _ => fail panic
+      | schema.ParamValue.Asset _ => fail panic
+      | schema.ParamValue.Quantity _ => fail panic
+      | schema.ParamValue.Legs _ => fail panic
+    | schema.ParamValue.Instant __self_0 =>
+      match other with
+      | schema.ParamValue.Scalar _ => fail panic
+      | schema.ParamValue.Instant __arg1_0 =>
+        instant.UtcInstant.Insts.CoreCmpPartialEqUtcInstant.eq __self_0
+          __arg1_0
+      | schema.ParamValue.Asset _ => fail panic
+      | schema.ParamValue.Quantity _ => fail panic
+      | schema.ParamValue.Legs _ => fail panic
+    | schema.ParamValue.Asset __self_0 =>
+      match other with
+      | schema.ParamValue.Scalar _ => fail panic
+      | schema.ParamValue.Instant _ => fail panic
+      | schema.ParamValue.Asset __arg1_0 =>
+        name.Asset.Insts.CoreCmpPartialEqAsset.eq __self_0 __arg1_0
+      | schema.ParamValue.Quantity _ => fail panic
+      | schema.ParamValue.Legs _ => fail panic
+    | schema.ParamValue.Quantity __self_0 =>
+      match other with
+      | schema.ParamValue.Scalar _ => fail panic
+      | schema.ParamValue.Instant _ => fail panic
+      | schema.ParamValue.Asset _ => fail panic
+      | schema.ParamValue.Quantity __arg1_0 =>
+        name.Quantity.Insts.CoreCmpPartialEqQuantity.eq __self_0 __arg1_0
+      | schema.ParamValue.Legs _ => fail panic
+    | schema.ParamValue.Legs __self_0 =>
+      match other with
+      | schema.ParamValue.Scalar _ => fail panic
+      | schema.ParamValue.Instant _ => fail panic
+      | schema.ParamValue.Asset _ => fail panic
+      | schema.ParamValue.Quantity _ => fail panic
+      | schema.ParamValue.Legs __arg1_0 =>
+        alloc.vec.partial_eq.PartialEqVec.eq
+          schema.Leg.Insts.CoreCmpPartialEqLeg __self_0 __arg1_0
+  else ok false
+
+/-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::Param> for exact::schema::Param}::eq]:
+    Source: 'exact/src/schema.rs', lines 119:16-119:25
+    Visibility: public -/
+def schema.Param.Insts.CoreCmpPartialEqParam.eq
+  (self : schema.Param) (other : schema.Param) : Result Bool := do
+  let b ←
+    name.Quantity.Insts.CoreCmpPartialEqQuantity.eq self.name other.name
+  if b
+  then
+    schema.ParamValue.Insts.CoreCmpPartialEqParamValue.eq self.value
+      other.value
+  else ok false
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::Param> for exact::schema::Param}]
+    Source: 'exact/src/schema.rs', lines 119:16-119:25 -/
+@[reducible]
+def schema.Param.Insts.CoreCmpPartialEqParam : core.cmp.PartialEq schema.Param
+  schema.Param := {
+  eq := schema.Param.Insts.CoreCmpPartialEqParam.eq
+}
+
+/-- Trait implementation: [exact::opt::{impl core::cmp::PartialEq<exact::opt::Opt<T>> for exact::opt::Opt<T>}]
+    Source: 'exact/src/opt.rs', lines 13:16-13:25 -/
+@[reducible]
+def opt.Opt.Insts.CoreCmpPartialEqOpt {T : Type _} (corecmpPartialEqInst :
+  core.cmp.PartialEq T T) : core.cmp.PartialEq (opt.Opt T) (opt.Opt T) := {
+  eq := opt.Opt.Insts.CoreCmpPartialEqOpt.eq corecmpPartialEqInst
+}
+
+/-- [exact::name::{impl core::cmp::PartialEq<exact::name::MarginGroup> for exact::name::MarginGroup}::eq]:
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.MarginGroup.Insts.CoreCmpPartialEqMarginGroup.eq
+  (self : name.MarginGroup) (other : name.MarginGroup) : Result Bool := do
+  name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.id other.id
+
+/-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::MarginGroup> for exact::name::MarginGroup}]
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.MarginGroup.Insts.CoreCmpPartialEqMarginGroup : core.cmp.PartialEq
+  name.MarginGroup name.MarginGroup := {
+  eq := name.MarginGroup.Insts.CoreCmpPartialEqMarginGroup.eq
+}
+
+/-- [exact::history::{impl core::cmp::PartialEq<exact::history::ExerciseEntry> for exact::history::ExerciseEntry}::eq]:
+    Source: 'exact/src/history.rs', lines 125:16-125:25
+    Visibility: public -/
+def history.ExerciseEntry.Insts.CoreCmpPartialEqExerciseEntry.eq
+  (self : history.ExerciseEntry) (other : history.ExerciseEntry) :
   Result Bool
   := do
   let self1 := read_discriminant self
@@ -5204,573 +5422,1001 @@ def funding.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule.eq
   if self1 = other1
   then
     match self with
-    | funding.FeeSchedule.Zero => ok true
-    | funding.FeeSchedule.QuadraticRoundUp __self_0 __self_1 =>
+    | history.ExerciseEntry.Fix __self_0 __self_1 __self_2 __self_3 __self_4
+      __self_5 =>
       match other with
-      | funding.FeeSchedule.Zero => ok true
-      | funding.FeeSchedule.QuadraticRoundUp __arg1_0 __arg1_1 =>
-        let b ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
-        if b
-        then amount.Quantum.Insts.CoreCmpPartialEqQuantum.eq __self_1 __arg1_1
-        else ok false
-      | funding.FeeSchedule.TwoPassQuadraticRoundUp _ _ _ => ok true
-      | funding.FeeSchedule.QuadraticCappedBankers _ _ => ok true
-      | funding.FeeSchedule.ComboTakerCappedBankers _ _ _ => ok true
-      | funding.FeeSchedule.LinearPerContract _ _ _ => ok true
-    | funding.FeeSchedule.TwoPassQuadraticRoundUp __self_0 __self_1 __self_2 =>
-      match other with
-      | funding.FeeSchedule.Zero => ok true
-      | funding.FeeSchedule.QuadraticRoundUp _ _ => ok true
-      | funding.FeeSchedule.TwoPassQuadraticRoundUp __arg1_0 __arg1_1 __arg1_2
-        =>
-        let b ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
-        if b
-        then
-          let b1 ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_1 __arg1_1
-          if b1
-          then
-            amount.Quantum.Insts.CoreCmpPartialEqQuantum.eq __self_2 __arg1_2
-          else ok false
-        else ok false
-      | funding.FeeSchedule.QuadraticCappedBankers _ _ => ok true
-      | funding.FeeSchedule.ComboTakerCappedBankers _ _ _ => ok true
-      | funding.FeeSchedule.LinearPerContract _ _ _ => ok true
-    | funding.FeeSchedule.QuadraticCappedBankers __self_0 __self_1 =>
-      match other with
-      | funding.FeeSchedule.Zero => ok true
-      | funding.FeeSchedule.QuadraticRoundUp _ _ => ok true
-      | funding.FeeSchedule.TwoPassQuadraticRoundUp _ _ _ => ok true
-      | funding.FeeSchedule.QuadraticCappedBankers __arg1_0 __arg1_1 =>
-        let b ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
-        if b
-        then amount.Quantum.Insts.CoreCmpPartialEqQuantum.eq __self_1 __arg1_1
-        else ok false
-      | funding.FeeSchedule.ComboTakerCappedBankers _ _ _ => ok true
-      | funding.FeeSchedule.LinearPerContract _ _ _ => ok true
-    | funding.FeeSchedule.ComboTakerCappedBankers __self_0 __self_1 __self_2 =>
-      match other with
-      | funding.FeeSchedule.Zero => ok true
-      | funding.FeeSchedule.QuadraticRoundUp _ _ => ok true
-      | funding.FeeSchedule.TwoPassQuadraticRoundUp _ _ _ => ok true
-      | funding.FeeSchedule.QuadraticCappedBankers _ _ => ok true
-      | funding.FeeSchedule.ComboTakerCappedBankers __arg1_0 __arg1_1 __arg1_2
-        =>
-        let b ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
-        if b
-        then
-          let b1 ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_1 __arg1_1
-          if b1
-          then
-            amount.Quantum.Insts.CoreCmpPartialEqQuantum.eq __self_2 __arg1_2
-          else ok false
-        else ok false
-      | funding.FeeSchedule.LinearPerContract _ _ _ => ok true
-    | funding.FeeSchedule.LinearPerContract __self_0 __self_1 __self_2 =>
-      match other with
-      | funding.FeeSchedule.Zero => ok true
-      | funding.FeeSchedule.QuadraticRoundUp _ _ => ok true
-      | funding.FeeSchedule.TwoPassQuadraticRoundUp _ _ _ => ok true
-      | funding.FeeSchedule.QuadraticCappedBankers _ _ => ok true
-      | funding.FeeSchedule.ComboTakerCappedBankers _ _ _ => ok true
-      | funding.FeeSchedule.LinearPerContract __arg1_0 __arg1_1 __arg1_2 =>
+      | history.ExerciseEntry.Fix __arg1_0 __arg1_1 __arg1_2 __arg1_3 __arg1_4
+        __arg1_5 =>
         let b ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
         if b
         then
           let b1 ←
-            amount.Rounding.Insts.CoreCmpPartialEqRounding.eq __self_1 __arg1_1
+            unit.UnitSpec.Insts.CoreCmpPartialEqUnitSpec.eq __self_1 __arg1_1
           if b1
           then
-            amount.Quantum.Insts.CoreCmpPartialEqQuantum.eq __self_2 __arg1_2
+            let b2 ←
+              history.FixBasis.Insts.CoreCmpPartialEqFixBasis.eq __self_2
+                __arg1_2
+            if b2
+            then
+              let b3 ←
+                opt.Opt.Insts.CoreCmpPartialEqOpt.eq core.cmp.PartialEqBool
+                  __self_3 __arg1_3
+              if b3
+              then
+                let b4 ←
+                  opt.Opt.Insts.CoreCmpPartialEqOpt.eq
+                    name.Scoped.Insts.CoreCmpPartialEqScoped __self_4 __arg1_4
+                if b4
+                then
+                  opt.Opt.Insts.CoreCmpPartialEqOpt.eq
+                    text.Text.Insts.CoreCmpPartialEqText __self_5 __arg1_5
+                else ok false
+              else ok false
+            else ok false
           else ok false
         else ok false
-  else ok false
-
-/-- Trait implementation: [exact::funding::{impl core::cmp::PartialEq<exact::funding::FeeSchedule> for exact::funding::FeeSchedule}]
-    Source: 'exact/src/funding.rs', lines 43:16-43:25 -/
-@[reducible]
-def funding.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule : core.cmp.PartialEq
-  funding.FeeSchedule funding.FeeSchedule := {
-  eq := funding.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule.eq
-}
-
-/-- Trait implementation: [exact::funding::{impl core::marker::StructuralPartialEq for exact::funding::FeeSchedule}]
-    Source: 'exact/src/funding.rs', lines 43:16-43:25 -/
-@[reducible]
-def funding.FeeSchedule.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq funding.FeeSchedule := {
-}
-
-/-- [exact::funding::{impl core::cmp::Eq for exact::funding::FeeSchedule}::assert_fields_are_eq]:
-    Source: 'exact/src/funding.rs', lines 43:27-43:29
-    Visibility: public -/
-def funding.FeeSchedule.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : funding.FeeSchedule) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::funding::{impl core::cmp::Eq for exact::funding::FeeSchedule}]
-    Source: 'exact/src/funding.rs', lines 43:27-43:29 -/
-@[reducible]
-def funding.FeeSchedule.Insts.CoreCmpEq : core.cmp.Eq funding.FeeSchedule := {
-  partialEqInst := funding.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule
-  assert_fields_are_eq :=
-    funding.FeeSchedule.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
-/-- [exact::funding::{impl core::clone::Clone for exact::funding::FeeReserve}::clone]:
-    Source: 'exact/src/funding.rs', lines 79:9-79:14
-    Visibility: public -/
-def funding.FeeReserve.Insts.CoreCloneClone.clone
-  (self : funding.FeeReserve) : Result funding.FeeReserve := do
-  let q ← num.Q.Insts.CoreCloneClone.clone self.expected_fee
-  let q1 ← num.Q.Insts.CoreCloneClone.clone self.worst_prefix_fee
-  ok { expected_fee := q, worst_prefix_fee := q1 }
-
-/-- Trait implementation: [exact::funding::{impl core::clone::Clone for exact::funding::FeeReserve}]
-    Source: 'exact/src/funding.rs', lines 79:9-79:14 -/
-@[reducible]
-def funding.FeeReserve.Insts.CoreCloneClone : core.clone.Clone
-  funding.FeeReserve := {
-  clone := funding.FeeReserve.Insts.CoreCloneClone.clone
-}
-
-/-- [exact::funding::{impl core::cmp::PartialEq<exact::funding::FeeReserve> for exact::funding::FeeReserve}::eq]:
-    Source: 'exact/src/funding.rs', lines 79:16-79:25
-    Visibility: public -/
-def funding.FeeReserve.Insts.CoreCmpPartialEqFeeReserve.eq
-  (self : funding.FeeReserve) (other : funding.FeeReserve) : Result Bool := do
-  let b ←
-    num.Q.Insts.CoreCmpPartialEqQ.eq self.expected_fee other.expected_fee
-  if b
-  then
-    num.Q.Insts.CoreCmpPartialEqQ.eq self.worst_prefix_fee
-      other.worst_prefix_fee
-  else ok false
-
-/-- Trait implementation: [exact::funding::{impl core::cmp::PartialEq<exact::funding::FeeReserve> for exact::funding::FeeReserve}]
-    Source: 'exact/src/funding.rs', lines 79:16-79:25 -/
-@[reducible]
-def funding.FeeReserve.Insts.CoreCmpPartialEqFeeReserve : core.cmp.PartialEq
-  funding.FeeReserve funding.FeeReserve := {
-  eq := funding.FeeReserve.Insts.CoreCmpPartialEqFeeReserve.eq
-}
-
-/-- Trait implementation: [exact::funding::{impl core::marker::StructuralPartialEq for exact::funding::FeeReserve}]
-    Source: 'exact/src/funding.rs', lines 79:16-79:25 -/
-@[reducible]
-def funding.FeeReserve.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq funding.FeeReserve := {
-}
-
-/-- [exact::funding::{impl core::cmp::Eq for exact::funding::FeeReserve}::assert_fields_are_eq]:
-    Source: 'exact/src/funding.rs', lines 79:27-79:29
-    Visibility: public -/
-def funding.FeeReserve.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : funding.FeeReserve) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::funding::{impl core::cmp::Eq for exact::funding::FeeReserve}]
-    Source: 'exact/src/funding.rs', lines 79:27-79:29 -/
-@[reducible]
-def funding.FeeReserve.Insts.CoreCmpEq : core.cmp.Eq funding.FeeReserve := {
-  partialEqInst := funding.FeeReserve.Insts.CoreCmpPartialEqFeeReserve
-  assert_fields_are_eq :=
-    funding.FeeReserve.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
-/-- [exact::funding::fee_and_worst_prefix]:
-    Source: 'exact/src/funding.rs', lines 86:0-160:1
-    Visibility: public -/
-def funding.fee_and_worst_prefix
-  (schedule : funding.FeeSchedule) (price : num.Q) (qty : num.Q) :
-  Result funding.FeeReserve
-  := do
-  match schedule with
-  | funding.FeeSchedule.Zero =>
-    let q ← num.Q.zero
-    ok { expected_fee := q, worst_prefix_fee := q }
-  | funding.FeeSchedule.QuadraticRoundUp coeff quantum =>
-    let exact ← fees.quadratic_exact_fee coeff price qty
-    let fee ← amount.Rounding.apply amount.Rounding.Up quantum exact
-    let worst ← funding.kalshi_fractional_partition_upper exact qty quantum
-    ok { expected_fee := fee, worst_prefix_fee := worst }
-  | funding.FeeSchedule.TwoPassQuadraticRoundUp pass0_coeff pass1_coeff quantum
-    =>
-    let e0 ← fees.quadratic_exact_fee pass0_coeff price qty
-    let e1 ← fees.quadratic_exact_fee pass1_coeff price qty
-    let pass1 ← amount.Rounding.apply amount.Rounding.Up quantum e1
-    let worst0 ← funding.kalshi_fractional_partition_upper e0 qty quantum
-    let worst1 ← funding.kalshi_fractional_partition_upper e1 qty quantum
-    let worst ← num.Q.max worst0 worst1
-    ok { expected_fee := pass1, worst_prefix_fee := worst }
-  | funding.FeeSchedule.QuadraticCappedBankers coeff quantum =>
-    let exact ← fees.quadratic_exact_fee coeff price qty
-    let single ← amount.Rounding.apply amount.Rounding.HalfEven quantum exact
-    let q ← num.Q.from_u64 2#u64
-    let twice ← num.Q.mul exact q
-    let part_bound ← amount.Rounding.apply amount.Rounding.Up quantum twice
-    let worst ← num.Q.max single part_bound
-    ok { expected_fee := single, worst_prefix_fee := worst }
-  | funding.FeeSchedule.ComboTakerCappedBankers linear_coeff quartic_coeff
-    quantum =>
-    let q ← num.Q.one
-    let omp ← num.Q.sub q price
-    let omp2 ← num.Q.mul omp omp
-    let omp4 ← num.Q.mul omp2 omp2
-    let term1 ← num.Q.mul linear_coeff omp
-    let term2 ← num.Q.mul quartic_coeff omp4
-    let q1 ← num.Q.mul qty price
-    let q2 ← num.Q.add term1 term2
-    let exact ← num.Q.mul q1 q2
-    let single ← amount.Rounding.apply amount.Rounding.HalfEven quantum exact
-    let q3 ← num.Q.from_u64 2#u64
-    let twice ← num.Q.mul exact q3
-    let part_bound ← amount.Rounding.apply amount.Rounding.Up quantum twice
-    let worst ← num.Q.max single part_bound
-    ok { expected_fee := single, worst_prefix_fee := worst }
-  | funding.FeeSchedule.LinearPerContract rate mode quantum =>
-    let fee ← fees.per_contract_fee rate qty mode quantum
-    let q ← num.Q.Insts.CoreCloneClone.clone fee
-    ok { expected_fee := q, worst_prefix_fee := fee }
-
-/-- [exact::funding::unit_outlay]:
-    Source: 'exact/src/funding.rs', lines 163:0-168:1
-    Visibility: public -/
-def funding.unit_outlay
-  (side : funding.Side) (limit_price : num.Q) : Result num.Q := do
-  match side with
-  | funding.Side.Buy => num.Q.Insts.CoreCloneClone.clone limit_price
-  | funding.Side.Sell => let q ← num.Q.one
-                         num.Q.sub q limit_price
-
-/-- [exact::funding::{impl core::clone::Clone for exact::funding::FundingStep}::clone]:
-    Source: 'exact/src/funding.rs', lines 171:9-171:14
-    Visibility: public -/
-def funding.FundingStep.Insts.CoreCloneClone.clone
-  (self : funding.FundingStep) : Result funding.FundingStep := do
-  let b ← lift (core.clone.impls.CloneBool.clone self.buy_only_venue)
-  let s ← funding.Side.Insts.CoreCloneClone.clone self.side
-  let q ← num.Q.Insts.CoreCloneClone.clone self.limit_price
-  let q1 ← num.Q.Insts.CoreCloneClone.clone self.qty
-  let fs ← funding.FeeSchedule.Insts.CoreCloneClone.clone self.schedule
-  ok
-    {
-      buy_only_venue := b,
-      side := s,
-      limit_price := q,
-      qty := q1,
-      schedule := fs
-    }
-
-/-- Trait implementation: [exact::funding::{impl core::clone::Clone for exact::funding::FundingStep}]
-    Source: 'exact/src/funding.rs', lines 171:9-171:14 -/
-@[reducible]
-def funding.FundingStep.Insts.CoreCloneClone : core.clone.Clone
-  funding.FundingStep := {
-  clone := funding.FundingStep.Insts.CoreCloneClone.clone
-}
-
-/-- [exact::funding::{impl core::cmp::PartialEq<exact::funding::FundingStep> for exact::funding::FundingStep}::eq]:
-    Source: 'exact/src/funding.rs', lines 171:16-171:25
-    Visibility: public -/
-def funding.FundingStep.Insts.CoreCmpPartialEqFundingStep.eq
-  (self : funding.FundingStep) (other : funding.FundingStep) :
-  Result Bool
-  := do
-  if self.buy_only_venue = other.buy_only_venue
-  then
-    let b ← funding.Side.Insts.CoreCmpPartialEqSide.eq self.side other.side
-    if b
-    then
-      let b1 ←
-        num.Q.Insts.CoreCmpPartialEqQ.eq self.limit_price other.limit_price
-      if b1
-      then
-        let b2 ← num.Q.Insts.CoreCmpPartialEqQ.eq self.qty other.qty
-        if b2
-        then
-          funding.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule.eq
-            self.schedule other.schedule
-        else ok false
-      else ok false
-    else ok false
-  else ok false
-
-/-- Trait implementation: [exact::funding::{impl core::cmp::PartialEq<exact::funding::FundingStep> for exact::funding::FundingStep}]
-    Source: 'exact/src/funding.rs', lines 171:16-171:25 -/
-@[reducible]
-def funding.FundingStep.Insts.CoreCmpPartialEqFundingStep : core.cmp.PartialEq
-  funding.FundingStep funding.FundingStep := {
-  eq := funding.FundingStep.Insts.CoreCmpPartialEqFundingStep.eq
-}
-
-/-- Trait implementation: [exact::funding::{impl core::marker::StructuralPartialEq for exact::funding::FundingStep}]
-    Source: 'exact/src/funding.rs', lines 171:16-171:25 -/
-@[reducible]
-def funding.FundingStep.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq funding.FundingStep := {
-}
-
-/-- [exact::funding::{impl core::cmp::Eq for exact::funding::FundingStep}::assert_fields_are_eq]:
-    Source: 'exact/src/funding.rs', lines 171:27-171:29
-    Visibility: public -/
-def funding.FundingStep.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : funding.FundingStep) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::funding::{impl core::cmp::Eq for exact::funding::FundingStep}]
-    Source: 'exact/src/funding.rs', lines 171:27-171:29 -/
-@[reducible]
-def funding.FundingStep.Insts.CoreCmpEq : core.cmp.Eq funding.FundingStep := {
-  partialEqInst := funding.FundingStep.Insts.CoreCmpPartialEqFundingStep
-  assert_fields_are_eq :=
-    funding.FundingStep.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
-/-- [exact::funding::{impl core::clone::Clone for exact::funding::PrefixFundingVerdict}::clone]:
-    Source: 'exact/src/funding.rs', lines 181:9-181:14
-    Visibility: public -/
-def funding.PrefixFundingVerdict.Insts.CoreCloneClone.clone
-  (self : funding.PrefixFundingVerdict) :
-  Result funding.PrefixFundingVerdict
-  := do
-  match self with
-  | funding.PrefixFundingVerdict.Funded __self_0 __self_1 __self_2 __self_3
-    __self_4 =>
-    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
-    let q1 ← num.Q.Insts.CoreCloneClone.clone __self_1
-    let q2 ← num.Q.Insts.CoreCloneClone.clone __self_2
-    let q3 ← num.Q.Insts.CoreCloneClone.clone __self_3
-    let q4 ← num.Q.Insts.CoreCloneClone.clone __self_4
-    ok (funding.PrefixFundingVerdict.Funded q q1 q2 q3 q4)
-  | funding.PrefixFundingVerdict.RefusedBuyOnlyVenue =>
-    ok funding.PrefixFundingVerdict.RefusedBuyOnlyVenue
-  | funding.PrefixFundingVerdict.RefusedInvalidPrice =>
-    ok funding.PrefixFundingVerdict.RefusedInvalidPrice
-  | funding.PrefixFundingVerdict.RefusedNonPositiveQty =>
-    ok funding.PrefixFundingVerdict.RefusedNonPositiveQty
-  | funding.PrefixFundingVerdict.RefusedPrefixCashDeficit __self_0 =>
-    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
-    ok (funding.PrefixFundingVerdict.RefusedPrefixCashDeficit q)
-
-/-- Trait implementation: [exact::funding::{impl core::clone::Clone for exact::funding::PrefixFundingVerdict}]
-    Source: 'exact/src/funding.rs', lines 181:9-181:14 -/
-@[reducible]
-def funding.PrefixFundingVerdict.Insts.CoreCloneClone : core.clone.Clone
-  funding.PrefixFundingVerdict := {
-  clone := funding.PrefixFundingVerdict.Insts.CoreCloneClone.clone
-}
-
-/-- [exact::funding::{impl core::cmp::PartialEq<exact::funding::PrefixFundingVerdict> for exact::funding::PrefixFundingVerdict}::eq]:
-    Source: 'exact/src/funding.rs', lines 181:16-181:25
-    Visibility: public -/
-def funding.PrefixFundingVerdict.Insts.CoreCmpPartialEqPrefixFundingVerdict.eq
-  (self : funding.PrefixFundingVerdict) (other : funding.PrefixFundingVerdict)
-  :
-  Result Bool
-  := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  if self1 = other1
-  then
-    match self with
-    | funding.PrefixFundingVerdict.Funded __self_0 __self_1 __self_2 __self_3
+      | history.ExerciseEntry.Convert _ _ _ _ _ => fail panic
+      | history.ExerciseEntry.Halt _ => fail panic
+      | history.ExerciseEntry.Bust _ _ => fail panic
+      | history.ExerciseEntry.Liquidate _ _ _ _ _ => fail panic
+      | history.ExerciseEntry.Amend _ _ => fail panic
+      | history.ExerciseEntry.Terminate _ => fail panic
+    | history.ExerciseEntry.Convert __self_0 __self_1 __self_2 __self_3
       __self_4 =>
       match other with
-      | funding.PrefixFundingVerdict.Funded __arg1_0 __arg1_1 __arg1_2 __arg1_3
+      | history.ExerciseEntry.Fix _ _ _ _ _ _ => fail panic
+      | history.ExerciseEntry.Convert __arg1_0 __arg1_1 __arg1_2 __arg1_3
         __arg1_4 =>
-        let b ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
+        let b ←
+          name.Agreement.Insts.CoreCmpPartialEqAgreement.eq __self_0 __arg1_0
         if b
         then
           let b1 ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_1 __arg1_1
           if b1
           then
-            let b2 ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_2 __arg1_2
+            let b2 ←
+              alloc.vec.partial_eq.PartialEqVec.eq
+                history.LegDelivery.Insts.CoreCmpPartialEqLegDelivery __self_2
+                __arg1_2
             if b2
             then
-              let b3 ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_3 __arg1_3
+              let b3 ←
+                name.Asset.Insts.CoreCmpPartialEqAsset.eq __self_3 __arg1_3
               if b3
               then num.Q.Insts.CoreCmpPartialEqQ.eq __self_4 __arg1_4
               else ok false
             else ok false
           else ok false
         else ok false
-      | funding.PrefixFundingVerdict.RefusedBuyOnlyVenue => ok true
-      | funding.PrefixFundingVerdict.RefusedInvalidPrice => ok true
-      | funding.PrefixFundingVerdict.RefusedNonPositiveQty => ok true
-      | funding.PrefixFundingVerdict.RefusedPrefixCashDeficit _ => ok true
-    | funding.PrefixFundingVerdict.RefusedBuyOnlyVenue => ok true
-    | funding.PrefixFundingVerdict.RefusedInvalidPrice => ok true
-    | funding.PrefixFundingVerdict.RefusedNonPositiveQty => ok true
-    | funding.PrefixFundingVerdict.RefusedPrefixCashDeficit __self_0 =>
+      | history.ExerciseEntry.Halt _ => fail panic
+      | history.ExerciseEntry.Bust _ _ => fail panic
+      | history.ExerciseEntry.Liquidate _ _ _ _ _ => fail panic
+      | history.ExerciseEntry.Amend _ _ => fail panic
+      | history.ExerciseEntry.Terminate _ => fail panic
+    | history.ExerciseEntry.Halt __self_0 =>
       match other with
-      | funding.PrefixFundingVerdict.Funded _ _ _ _ _ => ok true
-      | funding.PrefixFundingVerdict.RefusedBuyOnlyVenue => ok true
-      | funding.PrefixFundingVerdict.RefusedInvalidPrice => ok true
-      | funding.PrefixFundingVerdict.RefusedNonPositiveQty => ok true
-      | funding.PrefixFundingVerdict.RefusedPrefixCashDeficit __arg1_0 =>
-        num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
+      | history.ExerciseEntry.Fix _ _ _ _ _ _ => fail panic
+      | history.ExerciseEntry.Convert _ _ _ _ _ => fail panic
+      | history.ExerciseEntry.Halt __arg1_0 =>
+        core.cmp.impls.PartialEqBool.eq __self_0 __arg1_0
+      | history.ExerciseEntry.Bust _ _ => fail panic
+      | history.ExerciseEntry.Liquidate _ _ _ _ _ => fail panic
+      | history.ExerciseEntry.Amend _ _ => fail panic
+      | history.ExerciseEntry.Terminate _ => fail panic
+    | history.ExerciseEntry.Bust __self_0 __self_1 =>
+      match other with
+      | history.ExerciseEntry.Fix _ _ _ _ _ _ => fail panic
+      | history.ExerciseEntry.Convert _ _ _ _ _ => fail panic
+      | history.ExerciseEntry.Halt _ => fail panic
+      | history.ExerciseEntry.Bust __arg1_0 __arg1_1 =>
+        let b ← name.Scoped.Insts.CoreCmpPartialEqScoped.eq __self_0 __arg1_0
+        if b
+        then text.Text.Insts.CoreCmpPartialEqText.eq __self_1 __arg1_1
+        else ok false
+      | history.ExerciseEntry.Liquidate _ _ _ _ _ => fail panic
+      | history.ExerciseEntry.Amend _ _ => fail panic
+      | history.ExerciseEntry.Terminate _ => fail panic
+    | history.ExerciseEntry.Liquidate __self_0 __self_1 __self_2 __self_3
+      __self_4 =>
+      match other with
+      | history.ExerciseEntry.Fix _ _ _ _ _ _ => fail panic
+      | history.ExerciseEntry.Convert _ _ _ _ _ => fail panic
+      | history.ExerciseEntry.Halt _ => fail panic
+      | history.ExerciseEntry.Bust _ _ => fail panic
+      | history.ExerciseEntry.Liquidate __arg1_0 __arg1_1 __arg1_2 __arg1_3
+        __arg1_4 =>
+        let b ←
+          name.Agreement.Insts.CoreCmpPartialEqAgreement.eq __self_0 __arg1_0
+        if b
+        then
+          let b1 ←
+            name.MarginGroup.Insts.CoreCmpPartialEqMarginGroup.eq __self_1
+              __arg1_1
+          if b1
+          then
+            let b2 ←
+              alloc.vec.partial_eq.PartialEqVec.eq
+                history.LegDelivery.Insts.CoreCmpPartialEqLegDelivery __self_2
+                __arg1_2
+            if b2
+            then
+              let b3 ←
+                name.Asset.Insts.CoreCmpPartialEqAsset.eq __self_3 __arg1_3
+              if b3
+              then num.Q.Insts.CoreCmpPartialEqQ.eq __self_4 __arg1_4
+              else ok false
+            else ok false
+          else ok false
+        else ok false
+      | history.ExerciseEntry.Amend _ _ => fail panic
+      | history.ExerciseEntry.Terminate _ => fail panic
+    | history.ExerciseEntry.Amend __self_0 __self_1 =>
+      match other with
+      | history.ExerciseEntry.Fix _ _ _ _ _ _ => fail panic
+      | history.ExerciseEntry.Convert _ _ _ _ _ => fail panic
+      | history.ExerciseEntry.Halt _ => fail panic
+      | history.ExerciseEntry.Bust _ _ => fail panic
+      | history.ExerciseEntry.Liquidate _ _ _ _ _ => fail panic
+      | history.ExerciseEntry.Amend __arg1_0 __arg1_1 =>
+        let b ←
+          alloc.vec.partial_eq.PartialEqVec.eq
+            schema.Param.Insts.CoreCmpPartialEqParam __self_0 __arg1_0
+        if b
+        then
+          alloc.vec.partial_eq.PartialEqVec.eq
+            schema.Leg.Insts.CoreCmpPartialEqLeg __self_1 __arg1_1
+        else ok false
+      | history.ExerciseEntry.Terminate _ => fail panic
+    | history.ExerciseEntry.Terminate __self_0 =>
+      match other with
+      | history.ExerciseEntry.Fix _ _ _ _ _ _ => fail panic
+      | history.ExerciseEntry.Convert _ _ _ _ _ => fail panic
+      | history.ExerciseEntry.Halt _ => fail panic
+      | history.ExerciseEntry.Bust _ _ => fail panic
+      | history.ExerciseEntry.Liquidate _ _ _ _ _ => fail panic
+      | history.ExerciseEntry.Amend _ _ => fail panic
+      | history.ExerciseEntry.Terminate __arg1_0 =>
+        instant.UtcInstant.Insts.CoreCmpPartialEqUtcInstant.eq __self_0
+          __arg1_0
   else ok false
 
-/-- Trait implementation: [exact::funding::{impl core::cmp::PartialEq<exact::funding::PrefixFundingVerdict> for exact::funding::PrefixFundingVerdict}]
-    Source: 'exact/src/funding.rs', lines 181:16-181:25 -/
+/-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::ExerciseEntry> for exact::history::ExerciseEntry}]
+    Source: 'exact/src/history.rs', lines 125:16-125:25 -/
 @[reducible]
-def funding.PrefixFundingVerdict.Insts.CoreCmpPartialEqPrefixFundingVerdict :
-  core.cmp.PartialEq funding.PrefixFundingVerdict funding.PrefixFundingVerdict
-  := {
-  eq :=
-    funding.PrefixFundingVerdict.Insts.CoreCmpPartialEqPrefixFundingVerdict.eq
+def history.ExerciseEntry.Insts.CoreCmpPartialEqExerciseEntry :
+  core.cmp.PartialEq history.ExerciseEntry history.ExerciseEntry := {
+  eq := history.ExerciseEntry.Insts.CoreCmpPartialEqExerciseEntry.eq
 }
 
-/-- Trait implementation: [exact::funding::{impl core::marker::StructuralPartialEq for exact::funding::PrefixFundingVerdict}]
-    Source: 'exact/src/funding.rs', lines 181:16-181:25 -/
+/-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::ExerciseEntry}]
+    Source: 'exact/src/history.rs', lines 125:16-125:25 -/
 @[reducible]
-def funding.PrefixFundingVerdict.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq funding.PrefixFundingVerdict := {
+def history.ExerciseEntry.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq history.ExerciseEntry := {
 }
 
-/-- [exact::funding::{impl core::cmp::Eq for exact::funding::PrefixFundingVerdict}::assert_fields_are_eq]:
-    Source: 'exact/src/funding.rs', lines 181:27-181:29
+/-- [exact::history::{impl core::cmp::Eq for exact::history::ExerciseEntry}::assert_fields_are_eq]:
+    Source: 'exact/src/history.rs', lines 125:27-125:29
     Visibility: public -/
-def funding.PrefixFundingVerdict.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : funding.PrefixFundingVerdict) : Result Unit := do
+def history.ExerciseEntry.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : history.ExerciseEntry) : Result Unit := do
   ok ()
 
-/-- Trait implementation: [exact::funding::{impl core::cmp::Eq for exact::funding::PrefixFundingVerdict}]
-    Source: 'exact/src/funding.rs', lines 181:27-181:29 -/
+/-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::ExerciseEntry}]
+    Source: 'exact/src/history.rs', lines 125:27-125:29 -/
 @[reducible]
-def funding.PrefixFundingVerdict.Insts.CoreCmpEq : core.cmp.Eq
-  funding.PrefixFundingVerdict := {
-  partialEqInst :=
-    funding.PrefixFundingVerdict.Insts.CoreCmpPartialEqPrefixFundingVerdict
+def history.ExerciseEntry.Insts.CoreCmpEq : core.cmp.Eq history.ExerciseEntry
+  := {
+  partialEqInst := history.ExerciseEntry.Insts.CoreCmpPartialEqExerciseEntry
   assert_fields_are_eq :=
-    funding.PrefixFundingVerdict.Insts.CoreCmpEq.assert_fields_are_eq
+    history.ExerciseEntry.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
-/-- [exact::funding::q_le]:
-    Source: 'exact/src/funding.rs', lines 199:0-204:1 -/
-def funding.q_le (a : num.Q) (b : num.Q) : Result Bool := do
-  let c ← num.Q.compare a b
-  match c with
-  | num.Cmp.Less => ok true
-  | num.Cmp.Equal => ok true
-  | num.Cmp.Greater => ok false
-
-/-- [exact::funding::check_prefix_funded]:
-    Source: 'exact/src/funding.rs', lines 209:0-240:1
-    Visibility: public -/
-def funding.check_prefix_funded
-  (free_cash : num.Q) (step : funding.FundingStep) :
-  Result funding.PrefixFundingVerdict
-  := do
-  if step.buy_only_venue
-  then
-    let b ←
-      funding.Side.Insts.CoreCmpPartialEqSide.eq step.side funding.Side.Sell
-    if b
-    then ok funding.PrefixFundingVerdict.RefusedBuyOnlyVenue
-    else
-      let b1 ← num.Q.is_positive step.limit_price
-      if b1
-      then
-        let q ← num.Q.one
-        let c ← num.Q.compare step.limit_price q
-        let b2 ←
-          match c with
-          | num.Cmp.Less => ok true
-          | num.Cmp.Equal => ok false
-          | num.Cmp.Greater => ok false
-        if b2
-        then
-          let b3 ← num.Q.is_positive step.qty
-          if b3
-          then
-            let uo ← funding.unit_outlay step.side step.limit_price
-            let notional ← num.Q.mul step.qty uo
-            let fees ←
-              funding.fee_and_worst_prefix step.schedule step.limit_price
-                step.qty
-            let worst_loss ← num.Q.add notional fees.worst_prefix_fee
-            let b4 ← funding.q_le worst_loss free_cash
-            if b4
-            then
-              let next_free_cash ← num.Q.sub free_cash worst_loss
-              ok (funding.PrefixFundingVerdict.Funded next_free_cash notional
-                fees.expected_fee fees.worst_prefix_fee worst_loss)
-            else
-              let q1 ← num.Q.sub worst_loss free_cash
-              ok (funding.PrefixFundingVerdict.RefusedPrefixCashDeficit q1)
-          else ok funding.PrefixFundingVerdict.RefusedNonPositiveQty
-        else ok funding.PrefixFundingVerdict.RefusedInvalidPrice
-      else ok funding.PrefixFundingVerdict.RefusedInvalidPrice
-  else
-    let b ← num.Q.is_positive step.limit_price
-    if b
-    then
-      let q ← num.Q.one
-      let c ← num.Q.compare step.limit_price q
-      let b1 ←
-        match c with
-        | num.Cmp.Less => ok true
-        | num.Cmp.Equal => ok false
-        | num.Cmp.Greater => ok false
-      if b1
-      then
-        let b2 ← num.Q.is_positive step.qty
-        if b2
-        then
-          let uo ← funding.unit_outlay step.side step.limit_price
-          let notional ← num.Q.mul step.qty uo
-          let fees ←
-            funding.fee_and_worst_prefix step.schedule step.limit_price
-              step.qty
-          let worst_loss ← num.Q.add notional fees.worst_prefix_fee
-          let b3 ← funding.q_le worst_loss free_cash
-          if b3
-          then
-            let next_free_cash ← num.Q.sub free_cash worst_loss
-            ok (funding.PrefixFundingVerdict.Funded next_free_cash notional
-              fees.expected_fee fees.worst_prefix_fee worst_loss)
-          else
-            let q1 ← num.Q.sub worst_loss free_cash
-            ok (funding.PrefixFundingVerdict.RefusedPrefixCashDeficit q1)
-        else ok funding.PrefixFundingVerdict.RefusedNonPositiveQty
-      else ok funding.PrefixFundingVerdict.RefusedInvalidPrice
-    else ok funding.PrefixFundingVerdict.RefusedInvalidPrice
-
-/-- [exact::funding::{impl core::clone::Clone for exact::funding::SequenceFundingVerdict}::clone]:
-    Source: 'exact/src/funding.rs', lines 243:9-243:14
-    Visibility: public -/
-def funding.SequenceFundingVerdict.Insts.CoreCloneClone.clone
-  (self : funding.SequenceFundingVerdict) :
-  Result funding.SequenceFundingVerdict
-  := do
-  match self with
-  | funding.SequenceFundingVerdict.FundedSequence __self_0 __self_1 __self_2 =>
-    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
-    let q1 ← num.Q.Insts.CoreCloneClone.clone __self_1
-    let q2 ← num.Q.Insts.CoreCloneClone.clone __self_2
-    ok (funding.SequenceFundingVerdict.FundedSequence q q1 q2)
-  | funding.SequenceFundingVerdict.RefusedAtLeg __self_0 __self_1 =>
-    let i ← lift (core.clone.impls.CloneU64.clone __self_0)
-    let pfv ←
-      funding.PrefixFundingVerdict.Insts.CoreCloneClone.clone __self_1
-    ok (funding.SequenceFundingVerdict.RefusedAtLeg i pfv)
-
-/-- Trait implementation: [exact::funding::{impl core::clone::Clone for exact::funding::SequenceFundingVerdict}]
-    Source: 'exact/src/funding.rs', lines 243:9-243:14 -/
+/-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::Agreement}]
+    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
 @[reducible]
-def funding.SequenceFundingVerdict.Insts.CoreCloneClone : core.clone.Clone
-  funding.SequenceFundingVerdict := {
-  clone := funding.SequenceFundingVerdict.Insts.CoreCloneClone.clone
+def name.Agreement.Insts.CoreCloneClone : core.clone.Clone name.Agreement := {
+  clone := name.Agreement.Insts.CoreCloneClone.clone
 }
 
-/-- [exact::funding::{impl core::cmp::PartialEq<exact::funding::SequenceFundingVerdict> for exact::funding::SequenceFundingVerdict}::eq]:
-    Source: 'exact/src/funding.rs', lines 243:16-243:25
+/-- [exact::schema::{impl core::clone::Clone for exact::schema::Route}::clone]:
+    Source: 'exact/src/schema.rs', lines 136:9-136:14
     Visibility: public -/
-def
-  funding.SequenceFundingVerdict.Insts.CoreCmpPartialEqSequenceFundingVerdict.eq
-  (self : funding.SequenceFundingVerdict)
-  (other : funding.SequenceFundingVerdict) :
+def schema.Route.Insts.CoreCloneClone.clone
+  (self : schema.Route) : Result schema.Route := do
+  let a ← name.Agreement.Insts.CoreCloneClone.clone self.account
+  let v ←
+    alloc.vec.CloneVec.clone name.Agreement.Insts.CoreCloneClone
+      self.agreements
+  let a1 ← name.Agreement.Insts.CoreCloneClone.clone self.listing
+  ok { account := a, agreements := v, listing := a1 }
+
+/-- [exact::name::{impl core::clone::Clone for exact::name::Step}::clone]:
+    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Step.Insts.CoreCloneClone.clone
+  (self : name.Step) : Result name.Step := do
+  let s ← name.Scoped.Insts.CoreCloneClone.clone self.id
+  ok { id := s }
+
+/-- [exact::name::{impl core::clone::Clone for exact::name::State}::clone]:
+    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.State.Insts.CoreCloneClone.clone
+  (self : name.State) : Result name.State := do
+  let s ← name.Scoped.Insts.CoreCloneClone.clone self.id
+  ok { id := s }
+
+/-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::State}]
+    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.State.Insts.CoreCloneClone : core.clone.Clone name.State := {
+  clone := name.State.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::name::{impl core::clone::Clone for exact::name::Role}::clone]:
+    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Role.Insts.CoreCloneClone.clone
+  (self : name.Role) : Result name.Role := do
+  let s ← name.Scoped.Insts.CoreCloneClone.clone self.id
+  ok { id := s }
+
+/-- [exact::name::{impl core::clone::Clone for exact::name::Protocol}::clone]:
+    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Protocol.Insts.CoreCloneClone.clone
+  (self : name.Protocol) : Result name.Protocol := do
+  let s ← name.Scoped.Insts.CoreCloneClone.clone self.id
+  ok { id := s }
+
+/-- [exact::name::{impl core::clone::Clone for exact::name::Interest}::clone]:
+    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Interest.Insts.CoreCloneClone.clone
+  (self : name.Interest) : Result name.Interest := do
+  let s ← name.Scoped.Insts.CoreCloneClone.clone self.id
+  ok { id := s }
+
+/-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::Interest}]
+    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Interest.Insts.CoreCloneClone : core.clone.Clone name.Interest := {
+  clone := name.Interest.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::history::{impl core::clone::Clone for exact::history::VenueEntry}::clone]:
+    Source: 'exact/src/history.rs', lines 167:9-167:14
+    Visibility: public -/
+def history.VenueEntry.Insts.CoreCloneClone.clone
+  (self : history.VenueEntry) : Result history.VenueEntry := do
+  match self with
+  | history.VenueEntry.BookSnapshot __self_0 __self_1 __self_2 =>
+    let p ← name.Protocol.Insts.CoreCloneClone.clone __self_0
+    let v ←
+      alloc.vec.CloneVec.clone history.BookLevel.Insts.CoreCloneClone __self_1
+    let v1 ←
+      alloc.vec.CloneVec.clone history.BookLevel.Insts.CoreCloneClone __self_2
+    ok (history.VenueEntry.BookSnapshot p v v1)
+  | history.VenueEntry.BookDelta __self_0 __self_1 __self_2 __self_3 =>
+    let p ← name.Protocol.Insts.CoreCloneClone.clone __self_0
+    let s ← history.Side.Insts.CoreCloneClone.clone __self_1
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_2
+    let q1 ← num.Q.Insts.CoreCloneClone.clone __self_3
+    ok (history.VenueEntry.BookDelta p s q q1)
+  | history.VenueEntry.Trade __self_0 __self_1 __self_2 __self_3 __self_4
+    __self_5 =>
+    let p ← name.Protocol.Insts.CoreCloneClone.clone __self_0
+    let s ← name.Scoped.Insts.CoreCloneClone.clone __self_1
+    let s1 ← history.Side.Insts.CoreCloneClone.clone __self_2
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_3
+    let q1 ← num.Q.Insts.CoreCloneClone.clone __self_4
+    let v ←
+      alloc.vec.CloneVec.clone history.LegDelivery.Insts.CoreCloneClone
+        __self_5
+    ok (history.VenueEntry.Trade p s s1 q q1 v)
+  | history.VenueEntry.Fill __self_0 __self_1 __self_2 __self_3 __self_4
+    __self_5 __self_6 __self_7 __self_8 =>
+    let i ← name.Interest.Insts.CoreCloneClone.clone __self_0
+    let a ← name.Agreement.Insts.CoreCloneClone.clone __self_1
+    let r ← schema.Route.Insts.CoreCloneClone.clone __self_2
+    let r1 ← name.Role.Insts.CoreCloneClone.clone __self_3
+    let s ← name.Scoped.Insts.CoreCloneClone.clone __self_4
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_5
+    let q1 ← num.Q.Insts.CoreCloneClone.clone __self_6
+    let v ←
+      alloc.vec.CloneVec.clone history.LegDelivery.Insts.CoreCloneClone
+        __self_7
+    let o ←
+      opt.Opt.Insts.CoreCloneClone.clone name.Interest.Insts.CoreCloneClone
+        __self_8
+    ok (history.VenueEntry.Fill i a r r1 s q q1 v o)
+  | history.VenueEntry.InterestStep __self_0 __self_1 __self_2 __self_3
+    __self_4 __self_5 __self_6 __self_7 =>
+    let i ← name.Interest.Insts.CoreCloneClone.clone __self_0
+    let p ← name.Protocol.Insts.CoreCloneClone.clone __self_1
+    let s ← name.Step.Insts.CoreCloneClone.clone __self_2
+    let o ←
+      opt.Opt.Insts.CoreCloneClone.clone name.Agreement.Insts.CoreCloneClone
+        __self_3
+    let v ←
+      alloc.vec.CloneVec.clone history.NamedNumber.Insts.CoreCloneClone
+        __self_4
+    let o1 ←
+      opt.Opt.Insts.CoreCloneClone.clone
+        instant.UtcInstant.Insts.CoreCloneClone __self_5
+    let o2 ←
+      opt.Opt.Insts.CoreCloneClone.clone name.Scoped.Insts.CoreCloneClone
+        __self_6
+    let o3 ←
+      opt.Opt.Insts.CoreCloneClone.clone name.Interest.Insts.CoreCloneClone
+        __self_7
+    ok (history.VenueEntry.InterestStep i p s o v o1 o2 o3)
+  | history.VenueEntry.Refusal __self_0 __self_1 __self_2 =>
+    let s ← name.Scoped.Insts.CoreCloneClone.clone __self_0
+    let t ← text.Text.Insts.CoreCloneClone.clone __self_1
+    let t1 ← text.Text.Insts.CoreCloneClone.clone __self_2
+    ok (history.VenueEntry.Refusal s t t1)
+  | history.VenueEntry.ListingTerms __self_0 __self_1 __self_2 =>
+    let v ←
+      alloc.vec.CloneVec.clone schema.Param.Insts.CoreCloneClone __self_0
+    let v1 ←
+      alloc.vec.CloneVec.clone schema.Leg.Insts.CoreCloneClone __self_1
+    let o ←
+      opt.Opt.Insts.CoreCloneClone.clone name.State.Insts.CoreCloneClone
+        __self_2
+    ok (history.VenueEntry.ListingTerms v v1 o)
+
+/-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::VenueEntry}]
+    Source: 'exact/src/history.rs', lines 167:9-167:14 -/
+@[reducible]
+def history.VenueEntry.Insts.CoreCloneClone : core.clone.Clone
+  history.VenueEntry := {
+  clone := history.VenueEntry.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::Route> for exact::schema::Route}::eq]:
+    Source: 'exact/src/schema.rs', lines 136:16-136:25
+    Visibility: public -/
+def schema.Route.Insts.CoreCmpPartialEqRoute.eq
+  (self : schema.Route) (other : schema.Route) : Result Bool := do
+  let b ←
+    name.Agreement.Insts.CoreCmpPartialEqAgreement.eq self.account
+      other.account
+  if b
+  then
+    let b1 ←
+      alloc.vec.partial_eq.PartialEqVec.eq
+        name.Agreement.Insts.CoreCmpPartialEqAgreement self.agreements
+        other.agreements
+    if b1
+    then
+      name.Agreement.Insts.CoreCmpPartialEqAgreement.eq self.listing
+        other.listing
+    else ok false
+  else ok false
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::Route> for exact::schema::Route}]
+    Source: 'exact/src/schema.rs', lines 136:16-136:25 -/
+@[reducible]
+def schema.Route.Insts.CoreCmpPartialEqRoute : core.cmp.PartialEq schema.Route
+  schema.Route := {
+  eq := schema.Route.Insts.CoreCmpPartialEqRoute.eq
+}
+
+/-- [exact::name::{impl core::cmp::PartialEq<exact::name::Step> for exact::name::Step}::eq]:
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Step.Insts.CoreCmpPartialEqStep.eq
+  (self : name.Step) (other : name.Step) : Result Bool := do
+  name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.id other.id
+
+/-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::Step> for exact::name::Step}]
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Step.Insts.CoreCmpPartialEqStep : core.cmp.PartialEq name.Step
+  name.Step := {
+  eq := name.Step.Insts.CoreCmpPartialEqStep.eq
+}
+
+/-- [exact::name::{impl core::cmp::PartialEq<exact::name::State> for exact::name::State}::eq]:
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.State.Insts.CoreCmpPartialEqState.eq
+  (self : name.State) (other : name.State) : Result Bool := do
+  name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.id other.id
+
+/-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::State> for exact::name::State}]
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.State.Insts.CoreCmpPartialEqState : core.cmp.PartialEq name.State
+  name.State := {
+  eq := name.State.Insts.CoreCmpPartialEqState.eq
+}
+
+/-- [exact::name::{impl core::cmp::PartialEq<exact::name::Role> for exact::name::Role}::eq]:
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Role.Insts.CoreCmpPartialEqRole.eq
+  (self : name.Role) (other : name.Role) : Result Bool := do
+  name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.id other.id
+
+/-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::Role> for exact::name::Role}]
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Role.Insts.CoreCmpPartialEqRole : core.cmp.PartialEq name.Role
+  name.Role := {
+  eq := name.Role.Insts.CoreCmpPartialEqRole.eq
+}
+
+/-- [exact::name::{impl core::cmp::PartialEq<exact::name::Protocol> for exact::name::Protocol}::eq]:
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Protocol.Insts.CoreCmpPartialEqProtocol.eq
+  (self : name.Protocol) (other : name.Protocol) : Result Bool := do
+  name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.id other.id
+
+/-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::Protocol> for exact::name::Protocol}]
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Protocol.Insts.CoreCmpPartialEqProtocol : core.cmp.PartialEq
+  name.Protocol name.Protocol := {
+  eq := name.Protocol.Insts.CoreCmpPartialEqProtocol.eq
+}
+
+/-- [exact::name::{impl core::cmp::PartialEq<exact::name::Interest> for exact::name::Interest}::eq]:
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Interest.Insts.CoreCmpPartialEqInterest.eq
+  (self : name.Interest) (other : name.Interest) : Result Bool := do
+  name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.id other.id
+
+/-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::Interest> for exact::name::Interest}]
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Interest.Insts.CoreCmpPartialEqInterest : core.cmp.PartialEq
+  name.Interest name.Interest := {
+  eq := name.Interest.Insts.CoreCmpPartialEqInterest.eq
+}
+
+/-- [exact::history::{impl core::cmp::PartialEq<exact::history::VenueEntry> for exact::history::VenueEntry}::eq]:
+    Source: 'exact/src/history.rs', lines 167:16-167:25
+    Visibility: public -/
+def history.VenueEntry.Insts.CoreCmpPartialEqVenueEntry.eq
+  (self : history.VenueEntry) (other : history.VenueEntry) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | history.VenueEntry.BookSnapshot __self_0 __self_1 __self_2 =>
+      match other with
+      | history.VenueEntry.BookSnapshot __arg1_0 __arg1_1 __arg1_2 =>
+        let b ←
+          name.Protocol.Insts.CoreCmpPartialEqProtocol.eq __self_0 __arg1_0
+        if b
+        then
+          let b1 ←
+            alloc.vec.partial_eq.PartialEqVec.eq
+              history.BookLevel.Insts.CoreCmpPartialEqBookLevel __self_1
+              __arg1_1
+          if b1
+          then
+            alloc.vec.partial_eq.PartialEqVec.eq
+              history.BookLevel.Insts.CoreCmpPartialEqBookLevel __self_2
+              __arg1_2
+          else ok false
+        else ok false
+      | history.VenueEntry.BookDelta _ _ _ _ => fail panic
+      | history.VenueEntry.Trade _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.Fill _ _ _ _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.InterestStep _ _ _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.Refusal _ _ _ => fail panic
+      | history.VenueEntry.ListingTerms _ _ _ => fail panic
+    | history.VenueEntry.BookDelta __self_0 __self_1 __self_2 __self_3 =>
+      match other with
+      | history.VenueEntry.BookSnapshot _ _ _ => fail panic
+      | history.VenueEntry.BookDelta __arg1_0 __arg1_1 __arg1_2 __arg1_3 =>
+        let b ←
+          name.Protocol.Insts.CoreCmpPartialEqProtocol.eq __self_0 __arg1_0
+        if b
+        then
+          let b1 ←
+            history.Side.Insts.CoreCmpPartialEqSide.eq __self_1 __arg1_1
+          if b1
+          then
+            let b2 ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_2 __arg1_2
+            if b2
+            then num.Q.Insts.CoreCmpPartialEqQ.eq __self_3 __arg1_3
+            else ok false
+          else ok false
+        else ok false
+      | history.VenueEntry.Trade _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.Fill _ _ _ _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.InterestStep _ _ _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.Refusal _ _ _ => fail panic
+      | history.VenueEntry.ListingTerms _ _ _ => fail panic
+    | history.VenueEntry.Trade __self_0 __self_1 __self_2 __self_3 __self_4
+      __self_5 =>
+      match other with
+      | history.VenueEntry.BookSnapshot _ _ _ => fail panic
+      | history.VenueEntry.BookDelta _ _ _ _ => fail panic
+      | history.VenueEntry.Trade __arg1_0 __arg1_1 __arg1_2 __arg1_3 __arg1_4
+        __arg1_5 =>
+        let b ←
+          name.Protocol.Insts.CoreCmpPartialEqProtocol.eq __self_0 __arg1_0
+        if b
+        then
+          let b1 ←
+            name.Scoped.Insts.CoreCmpPartialEqScoped.eq __self_1 __arg1_1
+          if b1
+          then
+            let b2 ←
+              history.Side.Insts.CoreCmpPartialEqSide.eq __self_2 __arg1_2
+            if b2
+            then
+              let b3 ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_3 __arg1_3
+              if b3
+              then
+                let b4 ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_4 __arg1_4
+                if b4
+                then
+                  alloc.vec.partial_eq.PartialEqVec.eq
+                    history.LegDelivery.Insts.CoreCmpPartialEqLegDelivery
+                    __self_5 __arg1_5
+                else ok false
+              else ok false
+            else ok false
+          else ok false
+        else ok false
+      | history.VenueEntry.Fill _ _ _ _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.InterestStep _ _ _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.Refusal _ _ _ => fail panic
+      | history.VenueEntry.ListingTerms _ _ _ => fail panic
+    | history.VenueEntry.Fill __self_0 __self_1 __self_2 __self_3 __self_4
+      __self_5 __self_6 __self_7 __self_8 =>
+      match other with
+      | history.VenueEntry.BookSnapshot _ _ _ => fail panic
+      | history.VenueEntry.BookDelta _ _ _ _ => fail panic
+      | history.VenueEntry.Trade _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.Fill __arg1_0 __arg1_1 __arg1_2 __arg1_3 __arg1_4
+        __arg1_5 __arg1_6 __arg1_7 __arg1_8 =>
+        let b ←
+          name.Interest.Insts.CoreCmpPartialEqInterest.eq __self_0 __arg1_0
+        if b
+        then
+          let b1 ←
+            name.Agreement.Insts.CoreCmpPartialEqAgreement.eq __self_1 __arg1_1
+          if b1
+          then
+            let b2 ←
+              schema.Route.Insts.CoreCmpPartialEqRoute.eq __self_2 __arg1_2
+            if b2
+            then
+              let b3 ←
+                name.Role.Insts.CoreCmpPartialEqRole.eq __self_3 __arg1_3
+              if b3
+              then
+                let b4 ←
+                  name.Scoped.Insts.CoreCmpPartialEqScoped.eq __self_4 __arg1_4
+                if b4
+                then
+                  let b5 ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_5 __arg1_5
+                  if b5
+                  then
+                    let b6 ←
+                      num.Q.Insts.CoreCmpPartialEqQ.eq __self_6 __arg1_6
+                    if b6
+                    then
+                      let b7 ←
+                        alloc.vec.partial_eq.PartialEqVec.eq
+                          history.LegDelivery.Insts.CoreCmpPartialEqLegDelivery
+                          __self_7 __arg1_7
+                      if b7
+                      then
+                        opt.Opt.Insts.CoreCmpPartialEqOpt.eq
+                          name.Interest.Insts.CoreCmpPartialEqInterest __self_8
+                          __arg1_8
+                      else ok false
+                    else ok false
+                  else ok false
+                else ok false
+              else ok false
+            else ok false
+          else ok false
+        else ok false
+      | history.VenueEntry.InterestStep _ _ _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.Refusal _ _ _ => fail panic
+      | history.VenueEntry.ListingTerms _ _ _ => fail panic
+    | history.VenueEntry.InterestStep __self_0 __self_1 __self_2 __self_3
+      __self_4 __self_5 __self_6 __self_7 =>
+      match other with
+      | history.VenueEntry.BookSnapshot _ _ _ => fail panic
+      | history.VenueEntry.BookDelta _ _ _ _ => fail panic
+      | history.VenueEntry.Trade _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.Fill _ _ _ _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.InterestStep __arg1_0 __arg1_1 __arg1_2 __arg1_3
+        __arg1_4 __arg1_5 __arg1_6 __arg1_7 =>
+        let b ←
+          name.Interest.Insts.CoreCmpPartialEqInterest.eq __self_0 __arg1_0
+        if b
+        then
+          let b1 ←
+            name.Protocol.Insts.CoreCmpPartialEqProtocol.eq __self_1 __arg1_1
+          if b1
+          then
+            let b2 ←
+              name.Step.Insts.CoreCmpPartialEqStep.eq __self_2 __arg1_2
+            if b2
+            then
+              let b3 ←
+                opt.Opt.Insts.CoreCmpPartialEqOpt.eq
+                  name.Agreement.Insts.CoreCmpPartialEqAgreement __self_3
+                  __arg1_3
+              if b3
+              then
+                let b4 ←
+                  alloc.vec.partial_eq.PartialEqVec.eq
+                    history.NamedNumber.Insts.CoreCmpPartialEqNamedNumber
+                    __self_4 __arg1_4
+                if b4
+                then
+                  let b5 ←
+                    opt.Opt.Insts.CoreCmpPartialEqOpt.eq
+                      instant.UtcInstant.Insts.CoreCmpPartialEqUtcInstant
+                      __self_5 __arg1_5
+                  if b5
+                  then
+                    let b6 ←
+                      opt.Opt.Insts.CoreCmpPartialEqOpt.eq
+                        name.Scoped.Insts.CoreCmpPartialEqScoped __self_6
+                        __arg1_6
+                    if b6
+                    then
+                      opt.Opt.Insts.CoreCmpPartialEqOpt.eq
+                        name.Interest.Insts.CoreCmpPartialEqInterest __self_7
+                        __arg1_7
+                    else ok false
+                  else ok false
+                else ok false
+              else ok false
+            else ok false
+          else ok false
+        else ok false
+      | history.VenueEntry.Refusal _ _ _ => fail panic
+      | history.VenueEntry.ListingTerms _ _ _ => fail panic
+    | history.VenueEntry.Refusal __self_0 __self_1 __self_2 =>
+      match other with
+      | history.VenueEntry.BookSnapshot _ _ _ => fail panic
+      | history.VenueEntry.BookDelta _ _ _ _ => fail panic
+      | history.VenueEntry.Trade _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.Fill _ _ _ _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.InterestStep _ _ _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.Refusal __arg1_0 __arg1_1 __arg1_2 =>
+        let b ← name.Scoped.Insts.CoreCmpPartialEqScoped.eq __self_0 __arg1_0
+        if b
+        then
+          let b1 ← text.Text.Insts.CoreCmpPartialEqText.eq __self_1 __arg1_1
+          if b1
+          then text.Text.Insts.CoreCmpPartialEqText.eq __self_2 __arg1_2
+          else ok false
+        else ok false
+      | history.VenueEntry.ListingTerms _ _ _ => fail panic
+    | history.VenueEntry.ListingTerms __self_0 __self_1 __self_2 =>
+      match other with
+      | history.VenueEntry.BookSnapshot _ _ _ => fail panic
+      | history.VenueEntry.BookDelta _ _ _ _ => fail panic
+      | history.VenueEntry.Trade _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.Fill _ _ _ _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.InterestStep _ _ _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.Refusal _ _ _ => fail panic
+      | history.VenueEntry.ListingTerms __arg1_0 __arg1_1 __arg1_2 =>
+        let b ←
+          alloc.vec.partial_eq.PartialEqVec.eq
+            schema.Param.Insts.CoreCmpPartialEqParam __self_0 __arg1_0
+        if b
+        then
+          let b1 ←
+            alloc.vec.partial_eq.PartialEqVec.eq
+              schema.Leg.Insts.CoreCmpPartialEqLeg __self_1 __arg1_1
+          if b1
+          then
+            opt.Opt.Insts.CoreCmpPartialEqOpt.eq
+              name.State.Insts.CoreCmpPartialEqState __self_2 __arg1_2
+          else ok false
+        else ok false
+  else ok false
+
+/-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::VenueEntry> for exact::history::VenueEntry}]
+    Source: 'exact/src/history.rs', lines 167:16-167:25 -/
+@[reducible]
+def history.VenueEntry.Insts.CoreCmpPartialEqVenueEntry : core.cmp.PartialEq
+  history.VenueEntry history.VenueEntry := {
+  eq := history.VenueEntry.Insts.CoreCmpPartialEqVenueEntry.eq
+}
+
+/-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::VenueEntry}]
+    Source: 'exact/src/history.rs', lines 167:16-167:25 -/
+@[reducible]
+def history.VenueEntry.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq history.VenueEntry := {
+}
+
+/-- [exact::history::{impl core::cmp::Eq for exact::history::VenueEntry}::assert_fields_are_eq]:
+    Source: 'exact/src/history.rs', lines 167:27-167:29
+    Visibility: public -/
+def history.VenueEntry.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : history.VenueEntry) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::VenueEntry}]
+    Source: 'exact/src/history.rs', lines 167:27-167:29 -/
+@[reducible]
+def history.VenueEntry.Insts.CoreCmpEq : core.cmp.Eq history.VenueEntry := {
+  partialEqInst := history.VenueEntry.Insts.CoreCmpPartialEqVenueEntry
+  assert_fields_are_eq :=
+    history.VenueEntry.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::history::{impl core::clone::Clone for exact::history::RailEntry}::clone]:
+    Source: 'exact/src/history.rs', lines 229:9-229:14
+    Visibility: public -/
+def history.RailEntry.Insts.CoreCloneClone.clone
+  (self : history.RailEntry) : Result history.RailEntry := do
+  let s ← name.Scoped.Insts.CoreCloneClone.clone self.transfer_key
+  let a ← name.Agreement.Insts.CoreCloneClone.clone self.from_account
+  let a1 ← name.Agreement.Insts.CoreCloneClone.clone self.to_account
+  let a2 ← name.Asset.Insts.CoreCloneClone.clone self.asset
+  let q ← num.Q.Insts.CoreCloneClone.clone self.amount
+  let s1 ← name.Step.Insts.CoreCloneClone.clone self.step
+  let o ←
+    opt.Opt.Insts.CoreCloneClone.clone name.Scoped.Insts.CoreCloneClone
+      self.causing_act
+  ok
+    {
+      transfer_key := s,
+      from_account := a,
+      to_account := a1,
+      asset := a2,
+      amount := q,
+      step := s1,
+      causing_act := o
+    }
+
+/-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::RailEntry}]
+    Source: 'exact/src/history.rs', lines 229:9-229:14 -/
+@[reducible]
+def history.RailEntry.Insts.CoreCloneClone : core.clone.Clone history.RailEntry
+  := {
+  clone := history.RailEntry.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::history::{impl core::cmp::PartialEq<exact::history::RailEntry> for exact::history::RailEntry}::eq]:
+    Source: 'exact/src/history.rs', lines 229:16-229:25
+    Visibility: public -/
+def history.RailEntry.Insts.CoreCmpPartialEqRailEntry.eq
+  (self : history.RailEntry) (other : history.RailEntry) : Result Bool := do
+  let b ←
+    name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.transfer_key
+      other.transfer_key
+  if b
+  then
+    let b1 ←
+      name.Agreement.Insts.CoreCmpPartialEqAgreement.eq self.from_account
+        other.from_account
+    if b1
+    then
+      let b2 ←
+        name.Agreement.Insts.CoreCmpPartialEqAgreement.eq self.to_account
+          other.to_account
+      if b2
+      then
+        let b3 ←
+          name.Asset.Insts.CoreCmpPartialEqAsset.eq self.asset other.asset
+        if b3
+        then
+          let b4 ← num.Q.Insts.CoreCmpPartialEqQ.eq self.amount other.amount
+          if b4
+          then
+            let b5 ←
+              name.Step.Insts.CoreCmpPartialEqStep.eq self.step other.step
+            if b5
+            then
+              opt.Opt.Insts.CoreCmpPartialEqOpt.eq
+                name.Scoped.Insts.CoreCmpPartialEqScoped self.causing_act
+                other.causing_act
+            else ok false
+          else ok false
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::RailEntry> for exact::history::RailEntry}]
+    Source: 'exact/src/history.rs', lines 229:16-229:25 -/
+@[reducible]
+def history.RailEntry.Insts.CoreCmpPartialEqRailEntry : core.cmp.PartialEq
+  history.RailEntry history.RailEntry := {
+  eq := history.RailEntry.Insts.CoreCmpPartialEqRailEntry.eq
+}
+
+/-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::RailEntry}]
+    Source: 'exact/src/history.rs', lines 229:16-229:25 -/
+@[reducible]
+def history.RailEntry.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq history.RailEntry := {
+}
+
+/-- [exact::history::{impl core::cmp::Eq for exact::history::RailEntry}::assert_fields_are_eq]:
+    Source: 'exact/src/history.rs', lines 229:27-229:29
+    Visibility: public -/
+def history.RailEntry.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : history.RailEntry) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::RailEntry}]
+    Source: 'exact/src/history.rs', lines 229:27-229:29 -/
+@[reducible]
+def history.RailEntry.Insts.CoreCmpEq : core.cmp.Eq history.RailEntry := {
+  partialEqInst := history.RailEntry.Insts.CoreCmpPartialEqRailEntry
+  assert_fields_are_eq :=
+    history.RailEntry.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::schema::{impl core::clone::Clone for exact::schema::NettingMode}::clone]:
+    Source: 'exact/src/schema.rs', lines 165:9-165:14
+    Visibility: public -/
+def schema.NettingMode.Insts.CoreCloneClone.clone
+  (self : schema.NettingMode) : Result schema.NettingMode := do
+  ok self
+
+/-- [exact::schema::{impl core::clone::Clone for exact::schema::ValuationRule}::clone]:
+    Source: 'exact/src/schema.rs', lines 158:9-158:14
+    Visibility: public -/
+def schema.ValuationRule.Insts.CoreCloneClone.clone
+  (self : schema.ValuationRule) : Result schema.ValuationRule := do
+  ok self
+
+/-- [exact::schema::{impl core::clone::Clone for exact::schema::PosDuration}::clone]:
+    Source: 'exact/src/schema.rs', lines 151:9-151:14
+    Visibility: public -/
+def schema.PosDuration.Insts.CoreCloneClone.clone
+  (self : schema.PosDuration) : Result schema.PosDuration := do
+  let pm ← num.PosMag.Insts.CoreCloneClone.clone self.ns
+  ok { ns := pm }
+
+/-- [exact::schema::{impl core::clone::Clone for exact::schema::AccountEntitlement}::clone]:
+    Source: 'exact/src/schema.rs', lines 173:9-173:14
+    Visibility: public -/
+def schema.AccountEntitlement.Insts.CoreCloneClone.clone
+  (self : schema.AccountEntitlement) : Result schema.AccountEntitlement := do
+  match self with
+  | schema.AccountEntitlement.Netting __self_0 __self_1 =>
+    let nm ← schema.NettingMode.Insts.CoreCloneClone.clone __self_0
+    let vr ← schema.ValuationRule.Insts.CoreCloneClone.clone __self_1
+    ok (schema.AccountEntitlement.Netting nm vr)
+  | schema.AccountEntitlement.FeeTier __self_0 =>
+    let t ← text.Text.Insts.CoreCloneClone.clone __self_0
+    ok (schema.AccountEntitlement.FeeTier t)
+  | schema.AccountEntitlement.BalancePrecision __self_0 __self_1 =>
+    let a ← name.Asset.Insts.CoreCloneClone.clone __self_0
+    let pq ← num.PosQ.Insts.CoreCloneClone.clone __self_1
+    ok (schema.AccountEntitlement.BalancePrecision a pq)
+  | schema.AccountEntitlement.MarginRegime __self_0 =>
+    let t ← text.Text.Insts.CoreCloneClone.clone __self_0
+    ok (schema.AccountEntitlement.MarginRegime t)
+  | schema.AccountEntitlement.RateAllowance __self_0 __self_1 =>
+    let pd ← schema.PosDuration.Insts.CoreCloneClone.clone __self_0
+    let m ← num.Mag.Insts.CoreCloneClone.clone __self_1
+    ok (schema.AccountEntitlement.RateAllowance pd m)
+
+/-- [exact::schema::{impl core::clone::Clone for exact::schema::PostingTarget}::clone]:
+    Source: 'exact/src/schema.rs', lines 144:9-144:14
+    Visibility: public -/
+def schema.PostingTarget.Insts.CoreCloneClone.clone
+  (self : schema.PostingTarget) : Result schema.PostingTarget := do
+  match self with
+  | schema.PostingTarget.Balance => ok schema.PostingTarget.Balance
+  | schema.PostingTarget.Encumbrance __self_0 =>
+    let pi ← schema.ProvisionId.Insts.CoreCloneClone.clone __self_0
+    ok (schema.PostingTarget.Encumbrance pi)
+
+/-- [exact::history::{impl core::clone::Clone for exact::history::KeeperEntry}::clone]:
+    Source: 'exact/src/history.rs', lines 241:9-241:14
+    Visibility: public -/
+def history.KeeperEntry.Insts.CoreCloneClone.clone
+  (self : history.KeeperEntry) : Result history.KeeperEntry := do
+  match self with
+  | history.KeeperEntry.Posting __self_0 __self_1 __self_2 __self_3 __self_4
+    __self_5 =>
+    let pi ← schema.ProvisionId.Insts.CoreCloneClone.clone __self_0
+    let s ← name.Scoped.Insts.CoreCloneClone.clone __self_1
+    let a ← name.Asset.Insts.CoreCloneClone.clone __self_2
+    let pt ← schema.PostingTarget.Insts.CoreCloneClone.clone __self_3
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_4
+    let o ←
+      opt.Opt.Insts.CoreCloneClone.clone num.Q.Insts.CoreCloneClone __self_5
+    ok (history.KeeperEntry.Posting pi s a pt q o)
+  | history.KeeperEntry.Attestation __self_0 __self_1 __self_2 __self_3
+    __self_4 __self_5 =>
+    let q ← name.Quantity.Insts.CoreCloneClone.clone __self_0
+    let a ← name.Asset.Insts.CoreCloneClone.clone __self_1
+    let q1 ← name.Quantity.Insts.CoreCloneClone.clone __self_2
+    let q2 ← num.Q.Insts.CoreCloneClone.clone __self_3
+    let us ← unit.UnitSpec.Insts.CoreCloneClone.clone __self_4
+    let o ←
+      opt.Opt.Insts.CoreCloneClone.clone name.Scoped.Insts.CoreCloneClone
+        __self_5
+    ok (history.KeeperEntry.Attestation q a q1 q2 us o)
+  | history.KeeperEntry.Entitlement __self_0 =>
+    let ae ← schema.AccountEntitlement.Insts.CoreCloneClone.clone __self_0
+    ok (history.KeeperEntry.Entitlement ae)
+
+/-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::KeeperEntry}]
+    Source: 'exact/src/history.rs', lines 241:9-241:14 -/
+@[reducible]
+def history.KeeperEntry.Insts.CoreCloneClone : core.clone.Clone
+  history.KeeperEntry := {
+  clone := history.KeeperEntry.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::NettingMode> for exact::schema::NettingMode}::eq]:
+    Source: 'exact/src/schema.rs', lines 165:22-165:31
+    Visibility: public -/
+def schema.NettingMode.Insts.CoreCmpPartialEqNettingMode.eq
+  (self : schema.NettingMode) (other : schema.NettingMode) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::NettingMode> for exact::schema::NettingMode}]
+    Source: 'exact/src/schema.rs', lines 165:22-165:31 -/
+@[reducible]
+def schema.NettingMode.Insts.CoreCmpPartialEqNettingMode : core.cmp.PartialEq
+  schema.NettingMode schema.NettingMode := {
+  eq := schema.NettingMode.Insts.CoreCmpPartialEqNettingMode.eq
+}
+
+/-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::ValuationRule> for exact::schema::ValuationRule}::eq]:
+    Source: 'exact/src/schema.rs', lines 158:22-158:31
+    Visibility: public -/
+def schema.ValuationRule.Insts.CoreCmpPartialEqValuationRule.eq
+  (self : schema.ValuationRule) (other : schema.ValuationRule) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::ValuationRule> for exact::schema::ValuationRule}]
+    Source: 'exact/src/schema.rs', lines 158:22-158:31 -/
+@[reducible]
+def schema.ValuationRule.Insts.CoreCmpPartialEqValuationRule :
+  core.cmp.PartialEq schema.ValuationRule schema.ValuationRule := {
+  eq := schema.ValuationRule.Insts.CoreCmpPartialEqValuationRule.eq
+}
+
+/-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::PosDuration> for exact::schema::PosDuration}::eq]:
+    Source: 'exact/src/schema.rs', lines 151:16-151:25
+    Visibility: public -/
+def schema.PosDuration.Insts.CoreCmpPartialEqPosDuration.eq
+  (self : schema.PosDuration) (other : schema.PosDuration) : Result Bool := do
+  num.PosMag.Insts.CoreCmpPartialEqPosMag.eq self.ns other.ns
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::PosDuration> for exact::schema::PosDuration}]
+    Source: 'exact/src/schema.rs', lines 151:16-151:25 -/
+@[reducible]
+def schema.PosDuration.Insts.CoreCmpPartialEqPosDuration : core.cmp.PartialEq
+  schema.PosDuration schema.PosDuration := {
+  eq := schema.PosDuration.Insts.CoreCmpPartialEqPosDuration.eq
+}
+
+/-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::AccountEntitlement> for exact::schema::AccountEntitlement}::eq]:
+    Source: 'exact/src/schema.rs', lines 173:16-173:25
+    Visibility: public -/
+def schema.AccountEntitlement.Insts.CoreCmpPartialEqAccountEntitlement.eq
+  (self : schema.AccountEntitlement) (other : schema.AccountEntitlement) :
   Result Bool
   := do
   let self1 := read_discriminant self
@@ -5778,157 +6424,2569 @@ def
   if self1 = other1
   then
     match self with
-    | funding.SequenceFundingVerdict.FundedSequence __self_0 __self_1 __self_2
-      =>
+    | schema.AccountEntitlement.Netting __self_0 __self_1 =>
       match other with
-      | funding.SequenceFundingVerdict.FundedSequence __arg1_0 __arg1_1
-        __arg1_2 =>
-        let b ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
+      | schema.AccountEntitlement.Netting __arg1_0 __arg1_1 =>
+        let b ←
+          schema.NettingMode.Insts.CoreCmpPartialEqNettingMode.eq __self_0
+            __arg1_0
         if b
         then
-          let b1 ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_1 __arg1_1
-          if b1
-          then num.Q.Insts.CoreCmpPartialEqQ.eq __self_2 __arg1_2
-          else ok false
+          schema.ValuationRule.Insts.CoreCmpPartialEqValuationRule.eq __self_1
+            __arg1_1
         else ok false
-      | funding.SequenceFundingVerdict.RefusedAtLeg _ _ => fail panic
-    | funding.SequenceFundingVerdict.RefusedAtLeg __self_0 __self_1 =>
+      | schema.AccountEntitlement.FeeTier _ => fail panic
+      | schema.AccountEntitlement.BalancePrecision _ _ => fail panic
+      | schema.AccountEntitlement.MarginRegime _ => fail panic
+      | schema.AccountEntitlement.RateAllowance _ _ => fail panic
+    | schema.AccountEntitlement.FeeTier __self_0 =>
       match other with
-      | funding.SequenceFundingVerdict.FundedSequence _ _ _ => fail panic
-      | funding.SequenceFundingVerdict.RefusedAtLeg __arg1_0 __arg1_1 =>
-        let b ← lift (core.cmp.impls.PartialEqU64.eq __self_0 __arg1_0)
+      | schema.AccountEntitlement.Netting _ _ => fail panic
+      | schema.AccountEntitlement.FeeTier __arg1_0 =>
+        text.Text.Insts.CoreCmpPartialEqText.eq __self_0 __arg1_0
+      | schema.AccountEntitlement.BalancePrecision _ _ => fail panic
+      | schema.AccountEntitlement.MarginRegime _ => fail panic
+      | schema.AccountEntitlement.RateAllowance _ _ => fail panic
+    | schema.AccountEntitlement.BalancePrecision __self_0 __self_1 =>
+      match other with
+      | schema.AccountEntitlement.Netting _ _ => fail panic
+      | schema.AccountEntitlement.FeeTier _ => fail panic
+      | schema.AccountEntitlement.BalancePrecision __arg1_0 __arg1_1 =>
+        let b ← name.Asset.Insts.CoreCmpPartialEqAsset.eq __self_0 __arg1_0
         if b
-        then
-          funding.PrefixFundingVerdict.Insts.CoreCmpPartialEqPrefixFundingVerdict.eq
-            __self_1 __arg1_1
+        then num.PosQ.Insts.CoreCmpPartialEqPosQ.eq __self_1 __arg1_1
+        else ok false
+      | schema.AccountEntitlement.MarginRegime _ => fail panic
+      | schema.AccountEntitlement.RateAllowance _ _ => fail panic
+    | schema.AccountEntitlement.MarginRegime __self_0 =>
+      match other with
+      | schema.AccountEntitlement.Netting _ _ => fail panic
+      | schema.AccountEntitlement.FeeTier _ => fail panic
+      | schema.AccountEntitlement.BalancePrecision _ _ => fail panic
+      | schema.AccountEntitlement.MarginRegime __arg1_0 =>
+        text.Text.Insts.CoreCmpPartialEqText.eq __self_0 __arg1_0
+      | schema.AccountEntitlement.RateAllowance _ _ => fail panic
+    | schema.AccountEntitlement.RateAllowance __self_0 __self_1 =>
+      match other with
+      | schema.AccountEntitlement.Netting _ _ => fail panic
+      | schema.AccountEntitlement.FeeTier _ => fail panic
+      | schema.AccountEntitlement.BalancePrecision _ _ => fail panic
+      | schema.AccountEntitlement.MarginRegime _ => fail panic
+      | schema.AccountEntitlement.RateAllowance __arg1_0 __arg1_1 =>
+        let b ←
+          schema.PosDuration.Insts.CoreCmpPartialEqPosDuration.eq __self_0
+            __arg1_0
+        if b
+        then num.Mag.Insts.CoreCmpPartialEqMag.eq __self_1 __arg1_1
         else ok false
   else ok false
 
-/-- Trait implementation: [exact::funding::{impl core::cmp::PartialEq<exact::funding::SequenceFundingVerdict> for exact::funding::SequenceFundingVerdict}]
-    Source: 'exact/src/funding.rs', lines 243:16-243:25 -/
+/-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::AccountEntitlement> for exact::schema::AccountEntitlement}]
+    Source: 'exact/src/schema.rs', lines 173:16-173:25 -/
 @[reducible]
-def funding.SequenceFundingVerdict.Insts.CoreCmpPartialEqSequenceFundingVerdict
-  : core.cmp.PartialEq funding.SequenceFundingVerdict
-  funding.SequenceFundingVerdict := {
-  eq :=
-    funding.SequenceFundingVerdict.Insts.CoreCmpPartialEqSequenceFundingVerdict.eq
+def schema.AccountEntitlement.Insts.CoreCmpPartialEqAccountEntitlement :
+  core.cmp.PartialEq schema.AccountEntitlement schema.AccountEntitlement := {
+  eq := schema.AccountEntitlement.Insts.CoreCmpPartialEqAccountEntitlement.eq
 }
 
-/-- Trait implementation: [exact::funding::{impl core::marker::StructuralPartialEq for exact::funding::SequenceFundingVerdict}]
-    Source: 'exact/src/funding.rs', lines 243:16-243:25 -/
-@[reducible]
-def funding.SequenceFundingVerdict.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq funding.SequenceFundingVerdict := {
-}
-
-/-- [exact::funding::{impl core::cmp::Eq for exact::funding::SequenceFundingVerdict}::assert_fields_are_eq]:
-    Source: 'exact/src/funding.rs', lines 243:27-243:29
+/-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::PostingTarget> for exact::schema::PostingTarget}::eq]:
+    Source: 'exact/src/schema.rs', lines 144:16-144:25
     Visibility: public -/
-def funding.SequenceFundingVerdict.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : funding.SequenceFundingVerdict) : Result Unit := do
+def schema.PostingTarget.Insts.CoreCmpPartialEqPostingTarget.eq
+  (self : schema.PostingTarget) (other : schema.PostingTarget) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | schema.PostingTarget.Balance => ok true
+    | schema.PostingTarget.Encumbrance __self_0 =>
+      match other with
+      | schema.PostingTarget.Balance => ok true
+      | schema.PostingTarget.Encumbrance __arg1_0 =>
+        schema.ProvisionId.Insts.CoreCmpPartialEqProvisionId.eq __self_0
+          __arg1_0
+  else ok false
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::PostingTarget> for exact::schema::PostingTarget}]
+    Source: 'exact/src/schema.rs', lines 144:16-144:25 -/
+@[reducible]
+def schema.PostingTarget.Insts.CoreCmpPartialEqPostingTarget :
+  core.cmp.PartialEq schema.PostingTarget schema.PostingTarget := {
+  eq := schema.PostingTarget.Insts.CoreCmpPartialEqPostingTarget.eq
+}
+
+/-- [exact::history::{impl core::cmp::PartialEq<exact::history::KeeperEntry> for exact::history::KeeperEntry}::eq]:
+    Source: 'exact/src/history.rs', lines 241:16-241:25
+    Visibility: public -/
+def history.KeeperEntry.Insts.CoreCmpPartialEqKeeperEntry.eq
+  (self : history.KeeperEntry) (other : history.KeeperEntry) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | history.KeeperEntry.Posting __self_0 __self_1 __self_2 __self_3 __self_4
+      __self_5 =>
+      match other with
+      | history.KeeperEntry.Posting __arg1_0 __arg1_1 __arg1_2 __arg1_3
+        __arg1_4 __arg1_5 =>
+        let b ←
+          schema.ProvisionId.Insts.CoreCmpPartialEqProvisionId.eq __self_0
+            __arg1_0
+        if b
+        then
+          let b1 ←
+            name.Scoped.Insts.CoreCmpPartialEqScoped.eq __self_1 __arg1_1
+          if b1
+          then
+            let b2 ←
+              name.Asset.Insts.CoreCmpPartialEqAsset.eq __self_2 __arg1_2
+            if b2
+            then
+              let b3 ←
+                schema.PostingTarget.Insts.CoreCmpPartialEqPostingTarget.eq
+                  __self_3 __arg1_3
+              if b3
+              then
+                let b4 ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_4 __arg1_4
+                if b4
+                then
+                  opt.Opt.Insts.CoreCmpPartialEqOpt.eq
+                    num.Q.Insts.CoreCmpPartialEqQ __self_5 __arg1_5
+                else ok false
+              else ok false
+            else ok false
+          else ok false
+        else ok false
+      | history.KeeperEntry.Attestation _ _ _ _ _ _ => fail panic
+      | history.KeeperEntry.Entitlement _ => fail panic
+    | history.KeeperEntry.Attestation __self_0 __self_1 __self_2 __self_3
+      __self_4 __self_5 =>
+      match other with
+      | history.KeeperEntry.Posting _ _ _ _ _ _ => fail panic
+      | history.KeeperEntry.Attestation __arg1_0 __arg1_1 __arg1_2 __arg1_3
+        __arg1_4 __arg1_5 =>
+        let b ←
+          name.Quantity.Insts.CoreCmpPartialEqQuantity.eq __self_0 __arg1_0
+        if b
+        then
+          let b1 ←
+            name.Asset.Insts.CoreCmpPartialEqAsset.eq __self_1 __arg1_1
+          if b1
+          then
+            let b2 ←
+              name.Quantity.Insts.CoreCmpPartialEqQuantity.eq __self_2 __arg1_2
+            if b2
+            then
+              let b3 ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_3 __arg1_3
+              if b3
+              then
+                let b4 ←
+                  unit.UnitSpec.Insts.CoreCmpPartialEqUnitSpec.eq __self_4
+                    __arg1_4
+                if b4
+                then
+                  opt.Opt.Insts.CoreCmpPartialEqOpt.eq
+                    name.Scoped.Insts.CoreCmpPartialEqScoped __self_5 __arg1_5
+                else ok false
+              else ok false
+            else ok false
+          else ok false
+        else ok false
+      | history.KeeperEntry.Entitlement _ => fail panic
+    | history.KeeperEntry.Entitlement __self_0 =>
+      match other with
+      | history.KeeperEntry.Posting _ _ _ _ _ _ => fail panic
+      | history.KeeperEntry.Attestation _ _ _ _ _ _ => fail panic
+      | history.KeeperEntry.Entitlement __arg1_0 =>
+        schema.AccountEntitlement.Insts.CoreCmpPartialEqAccountEntitlement.eq
+          __self_0 __arg1_0
+  else ok false
+
+/-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::KeeperEntry> for exact::history::KeeperEntry}]
+    Source: 'exact/src/history.rs', lines 241:16-241:25 -/
+@[reducible]
+def history.KeeperEntry.Insts.CoreCmpPartialEqKeeperEntry : core.cmp.PartialEq
+  history.KeeperEntry history.KeeperEntry := {
+  eq := history.KeeperEntry.Insts.CoreCmpPartialEqKeeperEntry.eq
+}
+
+/-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::KeeperEntry}]
+    Source: 'exact/src/history.rs', lines 241:16-241:25 -/
+@[reducible]
+def history.KeeperEntry.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq history.KeeperEntry := {
+}
+
+/-- [exact::history::{impl core::cmp::Eq for exact::history::KeeperEntry}::assert_fields_are_eq]:
+    Source: 'exact/src/history.rs', lines 241:27-241:29
+    Visibility: public -/
+def history.KeeperEntry.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : history.KeeperEntry) : Result Unit := do
   ok ()
 
-/-- Trait implementation: [exact::funding::{impl core::cmp::Eq for exact::funding::SequenceFundingVerdict}]
-    Source: 'exact/src/funding.rs', lines 243:27-243:29 -/
+/-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::KeeperEntry}]
+    Source: 'exact/src/history.rs', lines 241:27-241:29 -/
 @[reducible]
-def funding.SequenceFundingVerdict.Insts.CoreCmpEq : core.cmp.Eq
-  funding.SequenceFundingVerdict := {
-  partialEqInst :=
-    funding.SequenceFundingVerdict.Insts.CoreCmpPartialEqSequenceFundingVerdict
+def history.KeeperEntry.Insts.CoreCmpEq : core.cmp.Eq history.KeeperEntry := {
+  partialEqInst := history.KeeperEntry.Insts.CoreCmpPartialEqKeeperEntry
   assert_fields_are_eq :=
-    funding.SequenceFundingVerdict.Insts.CoreCmpEq.assert_fields_are_eq
+    history.KeeperEntry.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
-/-- [exact::funding::check_sequence_prefix_funded]: loop body 0:
-    Source: 'exact/src/funding.rs', lines 266:4-296:1
+/-- [exact::schema::{impl core::clone::Clone for exact::schema::Digest}::clone]:
+    Source: 'exact/src/schema.rs', lines 30:9-30:14
+    Visibility: public -/
+def schema.Digest.Insts.CoreCloneClone.clone
+  (self : schema.Digest) : Result schema.Digest := do
+  let t ← text.Text.Insts.CoreCloneClone.clone self.bytes
+  ok { bytes := t }
+
+/-- [exact::schema::{impl core::clone::Clone for exact::schema::SourceVersion}::clone]:
+    Source: 'exact/src/schema.rs', lines 53:9-53:14
+    Visibility: public -/
+def schema.SourceVersion.Insts.CoreCloneClone.clone
+  (self : schema.SourceVersion) : Result schema.SourceVersion := do
+  let s ← name.Source.Insts.CoreCloneClone.clone self.source
+  let d ← schema.Digest.Insts.CoreCloneClone.clone self.digest
+  ok { source := s, digest := d }
+
+/-- [exact::history::{impl core::clone::Clone for exact::history::IssuerEntry}::clone]:
+    Source: 'exact/src/history.rs', lines 267:9-267:14
+    Visibility: public -/
+def history.IssuerEntry.Insts.CoreCloneClone.clone
+  (self : history.IssuerEntry) : Result history.IssuerEntry := do
+  match self with
+  | history.IssuerEntry.VersionIssued __self_0 __self_1 =>
+    let sv ← schema.SourceVersion.Insts.CoreCloneClone.clone __self_0
+    let ui ← instant.UtcInstant.Insts.CoreCloneClone.clone __self_1
+    ok (history.IssuerEntry.VersionIssued sv ui)
+  | history.IssuerEntry.Withdrawn __self_0 __self_1 =>
+    let sv ← schema.SourceVersion.Insts.CoreCloneClone.clone __self_0
+    let ui ← instant.UtcInstant.Insts.CoreCloneClone.clone __self_1
+    ok (history.IssuerEntry.Withdrawn sv ui)
+
+/-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::IssuerEntry}]
+    Source: 'exact/src/history.rs', lines 267:9-267:14 -/
+@[reducible]
+def history.IssuerEntry.Insts.CoreCloneClone : core.clone.Clone
+  history.IssuerEntry := {
+  clone := history.IssuerEntry.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::Digest> for exact::schema::Digest}::eq]:
+    Source: 'exact/src/schema.rs', lines 30:16-30:25
+    Visibility: public -/
+def schema.Digest.Insts.CoreCmpPartialEqDigest.eq
+  (self : schema.Digest) (other : schema.Digest) : Result Bool := do
+  text.Text.Insts.CoreCmpPartialEqText.eq self.bytes other.bytes
+
+/-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::SourceVersion> for exact::schema::SourceVersion}::eq]:
+    Source: 'exact/src/schema.rs', lines 53:16-53:25
+    Visibility: public -/
+def schema.SourceVersion.Insts.CoreCmpPartialEqSourceVersion.eq
+  (self : schema.SourceVersion) (other : schema.SourceVersion) :
+  Result Bool
+  := do
+  let b ←
+    name.Source.Insts.CoreCmpPartialEqSource.eq self.source other.source
+  if b
+  then schema.Digest.Insts.CoreCmpPartialEqDigest.eq self.digest other.digest
+  else ok false
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::SourceVersion> for exact::schema::SourceVersion}]
+    Source: 'exact/src/schema.rs', lines 53:16-53:25 -/
+@[reducible]
+def schema.SourceVersion.Insts.CoreCmpPartialEqSourceVersion :
+  core.cmp.PartialEq schema.SourceVersion schema.SourceVersion := {
+  eq := schema.SourceVersion.Insts.CoreCmpPartialEqSourceVersion.eq
+}
+
+/-- [exact::history::{impl core::cmp::PartialEq<exact::history::IssuerEntry> for exact::history::IssuerEntry}::eq]:
+    Source: 'exact/src/history.rs', lines 267:16-267:25
+    Visibility: public -/
+def history.IssuerEntry.Insts.CoreCmpPartialEqIssuerEntry.eq
+  (self : history.IssuerEntry) (other : history.IssuerEntry) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | history.IssuerEntry.VersionIssued __self_0 __self_1 =>
+      match other with
+      | history.IssuerEntry.VersionIssued __arg1_0 __arg1_1 =>
+        let b ←
+          schema.SourceVersion.Insts.CoreCmpPartialEqSourceVersion.eq __self_0
+            __arg1_0
+        if b
+        then
+          instant.UtcInstant.Insts.CoreCmpPartialEqUtcInstant.eq __self_1
+            __arg1_1
+        else ok false
+      | history.IssuerEntry.Withdrawn _ _ => fail panic
+    | history.IssuerEntry.Withdrawn __self_0 __self_1 =>
+      match other with
+      | history.IssuerEntry.VersionIssued _ _ => fail panic
+      | history.IssuerEntry.Withdrawn __arg1_0 __arg1_1 =>
+        let b ←
+          schema.SourceVersion.Insts.CoreCmpPartialEqSourceVersion.eq __self_0
+            __arg1_0
+        if b
+        then
+          instant.UtcInstant.Insts.CoreCmpPartialEqUtcInstant.eq __self_1
+            __arg1_1
+        else ok false
+  else ok false
+
+/-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::IssuerEntry> for exact::history::IssuerEntry}]
+    Source: 'exact/src/history.rs', lines 267:16-267:25 -/
+@[reducible]
+def history.IssuerEntry.Insts.CoreCmpPartialEqIssuerEntry : core.cmp.PartialEq
+  history.IssuerEntry history.IssuerEntry := {
+  eq := history.IssuerEntry.Insts.CoreCmpPartialEqIssuerEntry.eq
+}
+
+/-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::IssuerEntry}]
+    Source: 'exact/src/history.rs', lines 267:16-267:25 -/
+@[reducible]
+def history.IssuerEntry.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq history.IssuerEntry := {
+}
+
+/-- [exact::history::{impl core::cmp::Eq for exact::history::IssuerEntry}::assert_fields_are_eq]:
+    Source: 'exact/src/history.rs', lines 267:27-267:29
+    Visibility: public -/
+def history.IssuerEntry.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : history.IssuerEntry) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::IssuerEntry}]
+    Source: 'exact/src/history.rs', lines 267:27-267:29 -/
+@[reducible]
+def history.IssuerEntry.Insts.CoreCmpEq : core.cmp.Eq history.IssuerEntry := {
+  partialEqInst := history.IssuerEntry.Insts.CoreCmpPartialEqIssuerEntry
+  assert_fields_are_eq :=
+    history.IssuerEntry.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::schema::{impl core::clone::Clone for exact::schema::AgreementSpec}::clone]:
+    Source: 'exact/src/schema.rs', lines 127:9-127:14
+    Visibility: public -/
+def schema.AgreementSpec.Insts.CoreCloneClone.clone
+  (self : schema.AgreementSpec) : Result schema.AgreementSpec := do
+  let a ← name.Agreement.Insts.CoreCloneClone.clone self.agreement
+  let s ← name.Source.Insts.CoreCloneClone.clone self.constituting_source
+  let v ←
+    alloc.vec.CloneVec.clone schema.Param.Insts.CoreCloneClone self.params
+  let v1 ← alloc.vec.CloneVec.clone schema.Leg.Insts.CoreCloneClone self.legs
+  ok { agreement := a, constituting_source := s, params := v, legs := v1 }
+
+/-- [exact::history::{impl core::clone::Clone for exact::history::PartiesEntry}::clone]:
+    Source: 'exact/src/history.rs', lines 280:9-280:14
+    Visibility: public -/
+def history.PartiesEntry.Insts.CoreCloneClone.clone
+  (self : history.PartiesEntry) : Result history.PartiesEntry := do
+  match self with
+  | history.PartiesEntry.Begun __self_0 __self_1 =>
+    let «as» ← schema.AgreementSpec.Insts.CoreCloneClone.clone __self_0
+    let ui ← instant.UtcInstant.Insts.CoreCloneClone.clone __self_1
+    ok (history.PartiesEntry.Begun «as» ui)
+  | history.PartiesEntry.RoleAssigned __self_0 __self_1 __self_2 =>
+    let r ← name.Role.Insts.CoreCloneClone.clone __self_0
+    let p ← name.Party.Insts.CoreCloneClone.clone __self_1
+    let ui ← instant.UtcInstant.Insts.CoreCloneClone.clone __self_2
+    ok (history.PartiesEntry.RoleAssigned r p ui)
+  | history.PartiesEntry.Ended __self_0 =>
+    let ui ← instant.UtcInstant.Insts.CoreCloneClone.clone __self_0
+    ok (history.PartiesEntry.Ended ui)
+
+/-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::PartiesEntry}]
+    Source: 'exact/src/history.rs', lines 280:9-280:14 -/
+@[reducible]
+def history.PartiesEntry.Insts.CoreCloneClone : core.clone.Clone
+  history.PartiesEntry := {
+  clone := history.PartiesEntry.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::AgreementSpec> for exact::schema::AgreementSpec}::eq]:
+    Source: 'exact/src/schema.rs', lines 127:16-127:25
+    Visibility: public -/
+def schema.AgreementSpec.Insts.CoreCmpPartialEqAgreementSpec.eq
+  (self : schema.AgreementSpec) (other : schema.AgreementSpec) :
+  Result Bool
+  := do
+  let b ←
+    name.Agreement.Insts.CoreCmpPartialEqAgreement.eq self.agreement
+      other.agreement
+  if b
+  then
+    let b1 ←
+      name.Source.Insts.CoreCmpPartialEqSource.eq self.constituting_source
+        other.constituting_source
+    if b1
+    then
+      let b2 ←
+        alloc.vec.partial_eq.PartialEqVec.eq
+          schema.Param.Insts.CoreCmpPartialEqParam self.params other.params
+      if b2
+      then
+        alloc.vec.partial_eq.PartialEqVec.eq
+          schema.Leg.Insts.CoreCmpPartialEqLeg self.legs other.legs
+      else ok false
+    else ok false
+  else ok false
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::AgreementSpec> for exact::schema::AgreementSpec}]
+    Source: 'exact/src/schema.rs', lines 127:16-127:25 -/
+@[reducible]
+def schema.AgreementSpec.Insts.CoreCmpPartialEqAgreementSpec :
+  core.cmp.PartialEq schema.AgreementSpec schema.AgreementSpec := {
+  eq := schema.AgreementSpec.Insts.CoreCmpPartialEqAgreementSpec.eq
+}
+
+/-- [exact::history::{impl core::cmp::PartialEq<exact::history::PartiesEntry> for exact::history::PartiesEntry}::eq]:
+    Source: 'exact/src/history.rs', lines 280:16-280:25
+    Visibility: public -/
+def history.PartiesEntry.Insts.CoreCmpPartialEqPartiesEntry.eq
+  (self : history.PartiesEntry) (other : history.PartiesEntry) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | history.PartiesEntry.Begun __self_0 __self_1 =>
+      match other with
+      | history.PartiesEntry.Begun __arg1_0 __arg1_1 =>
+        let b ←
+          schema.AgreementSpec.Insts.CoreCmpPartialEqAgreementSpec.eq __self_0
+            __arg1_0
+        if b
+        then
+          instant.UtcInstant.Insts.CoreCmpPartialEqUtcInstant.eq __self_1
+            __arg1_1
+        else ok false
+      | history.PartiesEntry.RoleAssigned _ _ _ => fail panic
+      | history.PartiesEntry.Ended _ => fail panic
+    | history.PartiesEntry.RoleAssigned __self_0 __self_1 __self_2 =>
+      match other with
+      | history.PartiesEntry.Begun _ _ => fail panic
+      | history.PartiesEntry.RoleAssigned __arg1_0 __arg1_1 __arg1_2 =>
+        let b ← name.Role.Insts.CoreCmpPartialEqRole.eq __self_0 __arg1_0
+        if b
+        then
+          let b1 ←
+            name.Party.Insts.CoreCmpPartialEqParty.eq __self_1 __arg1_1
+          if b1
+          then
+            instant.UtcInstant.Insts.CoreCmpPartialEqUtcInstant.eq __self_2
+              __arg1_2
+          else ok false
+        else ok false
+      | history.PartiesEntry.Ended _ => fail panic
+    | history.PartiesEntry.Ended __self_0 =>
+      match other with
+      | history.PartiesEntry.Begun _ _ => fail panic
+      | history.PartiesEntry.RoleAssigned _ _ _ => fail panic
+      | history.PartiesEntry.Ended __arg1_0 =>
+        instant.UtcInstant.Insts.CoreCmpPartialEqUtcInstant.eq __self_0
+          __arg1_0
+  else ok false
+
+/-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::PartiesEntry> for exact::history::PartiesEntry}]
+    Source: 'exact/src/history.rs', lines 280:16-280:25 -/
+@[reducible]
+def history.PartiesEntry.Insts.CoreCmpPartialEqPartiesEntry :
+  core.cmp.PartialEq history.PartiesEntry history.PartiesEntry := {
+  eq := history.PartiesEntry.Insts.CoreCmpPartialEqPartiesEntry.eq
+}
+
+/-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::PartiesEntry}]
+    Source: 'exact/src/history.rs', lines 280:16-280:25 -/
+@[reducible]
+def history.PartiesEntry.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq history.PartiesEntry := {
+}
+
+/-- [exact::history::{impl core::cmp::Eq for exact::history::PartiesEntry}::assert_fields_are_eq]:
+    Source: 'exact/src/history.rs', lines 280:27-280:29
+    Visibility: public -/
+def history.PartiesEntry.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : history.PartiesEntry) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::PartiesEntry}]
+    Source: 'exact/src/history.rs', lines 280:27-280:29 -/
+@[reducible]
+def history.PartiesEntry.Insts.CoreCmpEq : core.cmp.Eq history.PartiesEntry
+  := {
+  partialEqInst := history.PartiesEntry.Insts.CoreCmpPartialEqPartiesEntry
+  assert_fields_are_eq :=
+    history.PartiesEntry.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::history::{impl core::clone::Clone for exact::history::Written}::clone]:
+    Source: 'exact/src/history.rs', lines 298:9-298:14
+    Visibility: public -/
+def history.Written.Insts.CoreCloneClone.clone
+  (self : history.Written) : Result history.Written := do
+  match self with
+  | history.Written.Publisher __self_0 __self_1 __self_2 =>
+    let p ← name.Party.Insts.CoreCloneClone.clone __self_0
+    let q ← name.Quantity.Insts.CoreCloneClone.clone __self_1
+    let re ← history.ReportEntry.Insts.CoreCloneClone.clone __self_2
+    ok (history.Written.Publisher p q re)
+  | history.Written.Power __self_0 __self_1 __self_2 =>
+    let a ← name.Agreement.Insts.CoreCloneClone.clone __self_0
+    let pi ← schema.ProvisionId.Insts.CoreCloneClone.clone __self_1
+    let ee ← history.ExerciseEntry.Insts.CoreCloneClone.clone __self_2
+    ok (history.Written.Power a pi ee)
+  | history.Written.Venue __self_0 __self_1 =>
+    let a ← name.Agreement.Insts.CoreCloneClone.clone __self_0
+    let ve ← history.VenueEntry.Insts.CoreCloneClone.clone __self_1
+    ok (history.Written.Venue a ve)
+  | history.Written.Rail __self_0 __self_1 =>
+    let a ← name.Agreement.Insts.CoreCloneClone.clone __self_0
+    let re ← history.RailEntry.Insts.CoreCloneClone.clone __self_1
+    ok (history.Written.Rail a re)
+  | history.Written.Keeper __self_0 __self_1 =>
+    let a ← name.Agreement.Insts.CoreCloneClone.clone __self_0
+    let ke ← history.KeeperEntry.Insts.CoreCloneClone.clone __self_1
+    ok (history.Written.Keeper a ke)
+  | history.Written.Issuer __self_0 __self_1 =>
+    let s ← name.Source.Insts.CoreCloneClone.clone __self_0
+    let ie ← history.IssuerEntry.Insts.CoreCloneClone.clone __self_1
+    ok (history.Written.Issuer s ie)
+  | history.Written.Parties __self_0 __self_1 =>
+    let a ← name.Agreement.Insts.CoreCloneClone.clone __self_0
+    let pe ← history.PartiesEntry.Insts.CoreCloneClone.clone __self_1
+    ok (history.Written.Parties a pe)
+
+/-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::Written}]
+    Source: 'exact/src/history.rs', lines 298:9-298:14 -/
+@[reducible]
+def history.Written.Insts.CoreCloneClone : core.clone.Clone history.Written
+  := {
+  clone := history.Written.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::history::{impl core::cmp::PartialEq<exact::history::Written> for exact::history::Written}::eq]:
+    Source: 'exact/src/history.rs', lines 298:16-298:25
+    Visibility: public -/
+def history.Written.Insts.CoreCmpPartialEqWritten.eq
+  (self : history.Written) (other : history.Written) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | history.Written.Publisher __self_0 __self_1 __self_2 =>
+      match other with
+      | history.Written.Publisher __arg1_0 __arg1_1 __arg1_2 =>
+        let b ← name.Party.Insts.CoreCmpPartialEqParty.eq __self_0 __arg1_0
+        if b
+        then
+          let b1 ←
+            name.Quantity.Insts.CoreCmpPartialEqQuantity.eq __self_1 __arg1_1
+          if b1
+          then
+            history.ReportEntry.Insts.CoreCmpPartialEqReportEntry.eq __self_2
+              __arg1_2
+          else ok false
+        else ok false
+      | history.Written.Power _ _ _ => fail panic
+      | history.Written.Venue _ _ => fail panic
+      | history.Written.Rail _ _ => fail panic
+      | history.Written.Keeper _ _ => fail panic
+      | history.Written.Issuer _ _ => fail panic
+      | history.Written.Parties _ _ => fail panic
+    | history.Written.Power __self_0 __self_1 __self_2 =>
+      match other with
+      | history.Written.Publisher _ _ _ => fail panic
+      | history.Written.Power __arg1_0 __arg1_1 __arg1_2 =>
+        let b ←
+          name.Agreement.Insts.CoreCmpPartialEqAgreement.eq __self_0 __arg1_0
+        if b
+        then
+          let b1 ←
+            schema.ProvisionId.Insts.CoreCmpPartialEqProvisionId.eq __self_1
+              __arg1_1
+          if b1
+          then
+            history.ExerciseEntry.Insts.CoreCmpPartialEqExerciseEntry.eq
+              __self_2 __arg1_2
+          else ok false
+        else ok false
+      | history.Written.Venue _ _ => fail panic
+      | history.Written.Rail _ _ => fail panic
+      | history.Written.Keeper _ _ => fail panic
+      | history.Written.Issuer _ _ => fail panic
+      | history.Written.Parties _ _ => fail panic
+    | history.Written.Venue __self_0 __self_1 =>
+      match other with
+      | history.Written.Publisher _ _ _ => fail panic
+      | history.Written.Power _ _ _ => fail panic
+      | history.Written.Venue __arg1_0 __arg1_1 =>
+        let b ←
+          name.Agreement.Insts.CoreCmpPartialEqAgreement.eq __self_0 __arg1_0
+        if b
+        then
+          history.VenueEntry.Insts.CoreCmpPartialEqVenueEntry.eq __self_1
+            __arg1_1
+        else ok false
+      | history.Written.Rail _ _ => fail panic
+      | history.Written.Keeper _ _ => fail panic
+      | history.Written.Issuer _ _ => fail panic
+      | history.Written.Parties _ _ => fail panic
+    | history.Written.Rail __self_0 __self_1 =>
+      match other with
+      | history.Written.Publisher _ _ _ => fail panic
+      | history.Written.Power _ _ _ => fail panic
+      | history.Written.Venue _ _ => fail panic
+      | history.Written.Rail __arg1_0 __arg1_1 =>
+        let b ←
+          name.Agreement.Insts.CoreCmpPartialEqAgreement.eq __self_0 __arg1_0
+        if b
+        then
+          history.RailEntry.Insts.CoreCmpPartialEqRailEntry.eq __self_1
+            __arg1_1
+        else ok false
+      | history.Written.Keeper _ _ => fail panic
+      | history.Written.Issuer _ _ => fail panic
+      | history.Written.Parties _ _ => fail panic
+    | history.Written.Keeper __self_0 __self_1 =>
+      match other with
+      | history.Written.Publisher _ _ _ => fail panic
+      | history.Written.Power _ _ _ => fail panic
+      | history.Written.Venue _ _ => fail panic
+      | history.Written.Rail _ _ => fail panic
+      | history.Written.Keeper __arg1_0 __arg1_1 =>
+        let b ←
+          name.Agreement.Insts.CoreCmpPartialEqAgreement.eq __self_0 __arg1_0
+        if b
+        then
+          history.KeeperEntry.Insts.CoreCmpPartialEqKeeperEntry.eq __self_1
+            __arg1_1
+        else ok false
+      | history.Written.Issuer _ _ => fail panic
+      | history.Written.Parties _ _ => fail panic
+    | history.Written.Issuer __self_0 __self_1 =>
+      match other with
+      | history.Written.Publisher _ _ _ => fail panic
+      | history.Written.Power _ _ _ => fail panic
+      | history.Written.Venue _ _ => fail panic
+      | history.Written.Rail _ _ => fail panic
+      | history.Written.Keeper _ _ => fail panic
+      | history.Written.Issuer __arg1_0 __arg1_1 =>
+        let b ← name.Source.Insts.CoreCmpPartialEqSource.eq __self_0 __arg1_0
+        if b
+        then
+          history.IssuerEntry.Insts.CoreCmpPartialEqIssuerEntry.eq __self_1
+            __arg1_1
+        else ok false
+      | history.Written.Parties _ _ => fail panic
+    | history.Written.Parties __self_0 __self_1 =>
+      match other with
+      | history.Written.Publisher _ _ _ => fail panic
+      | history.Written.Power _ _ _ => fail panic
+      | history.Written.Venue _ _ => fail panic
+      | history.Written.Rail _ _ => fail panic
+      | history.Written.Keeper _ _ => fail panic
+      | history.Written.Issuer _ _ => fail panic
+      | history.Written.Parties __arg1_0 __arg1_1 =>
+        let b ←
+          name.Agreement.Insts.CoreCmpPartialEqAgreement.eq __self_0 __arg1_0
+        if b
+        then
+          history.PartiesEntry.Insts.CoreCmpPartialEqPartiesEntry.eq __self_1
+            __arg1_1
+        else ok false
+  else ok false
+
+/-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::Written> for exact::history::Written}]
+    Source: 'exact/src/history.rs', lines 298:16-298:25 -/
+@[reducible]
+def history.Written.Insts.CoreCmpPartialEqWritten : core.cmp.PartialEq
+  history.Written history.Written := {
+  eq := history.Written.Insts.CoreCmpPartialEqWritten.eq
+}
+
+/-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::Written}]
+    Source: 'exact/src/history.rs', lines 298:16-298:25 -/
+@[reducible]
+def history.Written.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq history.Written := {
+}
+
+/-- [exact::history::{impl core::cmp::Eq for exact::history::Written}::assert_fields_are_eq]:
+    Source: 'exact/src/history.rs', lines 298:27-298:29
+    Visibility: public -/
+def history.Written.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : history.Written) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::Written}]
+    Source: 'exact/src/history.rs', lines 298:27-298:29 -/
+@[reducible]
+def history.Written.Insts.CoreCmpEq : core.cmp.Eq history.Written := {
+  partialEqInst := history.Written.Insts.CoreCmpPartialEqWritten
+  assert_fields_are_eq := history.Written.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::history::{exact::history::Written}::mechanism]:
+    Source: 'exact/src/history.rs', lines 334:4-374:5
+    Visibility: public -/
+def history.Written.mechanism
+  (self : history.Written) : Result history.Mechanism := do
+  match self with
+  | history.Written.Publisher party quantity _ =>
+    let p ← name.Party.Insts.CoreCloneClone.clone party
+    let q ← name.Quantity.Insts.CoreCloneClone.clone quantity
+    ok (history.Mechanism.Publisher p q)
+  | history.Written.Power agreement provision _ =>
+    let a ← name.Agreement.Insts.CoreCloneClone.clone agreement
+    let pi ← schema.ProvisionId.Insts.CoreCloneClone.clone provision
+    ok (history.Mechanism.Power a pi)
+  | history.Written.Venue listing _ =>
+    let a ← name.Agreement.Insts.CoreCloneClone.clone listing
+    ok (history.Mechanism.Venue a)
+  | history.Written.Rail rail_agreement _ =>
+    let a ← name.Agreement.Insts.CoreCloneClone.clone rail_agreement
+    ok (history.Mechanism.Rail a)
+  | history.Written.Keeper account _ =>
+    let a ← name.Agreement.Insts.CoreCloneClone.clone account
+    ok (history.Mechanism.Keeper a)
+  | history.Written.Issuer source _ =>
+    let s ← name.Source.Insts.CoreCloneClone.clone source
+    ok (history.Mechanism.Issuer s)
+  | history.Written.Parties agreement _ =>
+    let a ← name.Agreement.Insts.CoreCloneClone.clone agreement
+    ok (history.Mechanism.Parties a)
+
+/-- [exact::history::{impl core::clone::Clone for exact::history::Occurrence}::clone]:
+    Source: 'exact/src/history.rs', lines 378:9-378:14
+    Visibility: public -/
+def history.Occurrence.Insts.CoreCloneClone.clone
+  (self : history.Occurrence) : Result history.Occurrence := do
+  let ek ← history.EntryKey.Insts.CoreCloneClone.clone self.key
+  let w ← history.Written.Insts.CoreCloneClone.clone self.written
+  ok { key := ek, written := w }
+
+/-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::Occurrence}]
+    Source: 'exact/src/history.rs', lines 378:9-378:14 -/
+@[reducible]
+def history.Occurrence.Insts.CoreCloneClone : core.clone.Clone
+  history.Occurrence := {
+  clone := history.Occurrence.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::history::{impl core::cmp::PartialEq<exact::history::Occurrence> for exact::history::Occurrence}::eq]:
+    Source: 'exact/src/history.rs', lines 378:16-378:25
+    Visibility: public -/
+def history.Occurrence.Insts.CoreCmpPartialEqOccurrence.eq
+  (self : history.Occurrence) (other : history.Occurrence) : Result Bool := do
+  let b ←
+    history.EntryKey.Insts.CoreCmpPartialEqEntryKey.eq self.key other.key
+  if b
+  then
+    history.Written.Insts.CoreCmpPartialEqWritten.eq self.written other.written
+  else ok false
+
+/-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::Occurrence> for exact::history::Occurrence}]
+    Source: 'exact/src/history.rs', lines 378:16-378:25 -/
+@[reducible]
+def history.Occurrence.Insts.CoreCmpPartialEqOccurrence : core.cmp.PartialEq
+  history.Occurrence history.Occurrence := {
+  eq := history.Occurrence.Insts.CoreCmpPartialEqOccurrence.eq
+}
+
+/-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::Occurrence}]
+    Source: 'exact/src/history.rs', lines 378:16-378:25 -/
+@[reducible]
+def history.Occurrence.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq history.Occurrence := {
+}
+
+/-- [exact::history::{impl core::cmp::Eq for exact::history::Occurrence}::assert_fields_are_eq]:
+    Source: 'exact/src/history.rs', lines 378:27-378:29
+    Visibility: public -/
+def history.Occurrence.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : history.Occurrence) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::Occurrence}]
+    Source: 'exact/src/history.rs', lines 378:27-378:29 -/
+@[reducible]
+def history.Occurrence.Insts.CoreCmpEq : core.cmp.Eq history.Occurrence := {
+  partialEqInst := history.Occurrence.Insts.CoreCmpPartialEqOccurrence
+  assert_fields_are_eq :=
+    history.Occurrence.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- Trait implementation: [exact::instant::{impl core::clone::Clone for exact::instant::Precision}]
+    Source: 'exact/src/instant.rs', lines 42:9-42:14 -/
+@[reducible]
+def instant.Precision.Insts.CoreCloneClone : core.clone.Clone instant.Precision
+  := {
+  clone := instant.Precision.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::instant::{impl core::cmp::PartialEq<exact::instant::Precision> for exact::instant::Precision}]
+    Source: 'exact/src/instant.rs', lines 42:16-42:25 -/
+@[reducible]
+def instant.Precision.Insts.CoreCmpPartialEqPrecision : core.cmp.PartialEq
+  instant.Precision instant.Precision := {
+  eq := instant.Precision.Insts.CoreCmpPartialEqPrecision.eq
+}
+
+/-- Trait implementation: [exact::instant::{impl core::marker::StructuralPartialEq for exact::instant::Precision}]
+    Source: 'exact/src/instant.rs', lines 42:16-42:25 -/
+@[reducible]
+def instant.Precision.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq instant.Precision := {
+}
+
+/-- [exact::instant::{impl core::cmp::Eq for exact::instant::Precision}::assert_fields_are_eq]:
+    Source: 'exact/src/instant.rs', lines 42:27-42:29
+    Visibility: public -/
+def instant.Precision.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : instant.Precision) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::instant::{impl core::cmp::Eq for exact::instant::Precision}]
+    Source: 'exact/src/instant.rs', lines 42:27-42:29 -/
+@[reducible]
+def instant.Precision.Insts.CoreCmpEq : core.cmp.Eq instant.Precision := {
+  partialEqInst := instant.Precision.Insts.CoreCmpPartialEqPrecision
+  assert_fields_are_eq :=
+    instant.Precision.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::instant::{exact::instant::Precision}::of]:
+    Source: 'exact/src/instant.rs', lines 48:4-50:5
+    Visibility: public -/
+def instant.Precision.of
+  (step_ns : num.PosMag) : Result instant.Precision := do
+  ok { step_ns }
+
+/-- [exact::instant::{exact::instant::Precision}::step_ns]:
+    Source: 'exact/src/instant.rs', lines 52:4-54:5
+    Visibility: public -/
+def instant.Precision.impl.step_ns
+  (self : instant.Precision) : Result num.PosMag := do
+  ok self.step_ns
+
+/-- Trait implementation: [exact::instant::{impl core::marker::StructuralPartialEq for exact::instant::UtcInstant}]
+    Source: 'exact/src/instant.rs', lines 59:16-59:25 -/
+@[reducible]
+def instant.UtcInstant.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq instant.UtcInstant := {
+}
+
+/-- [exact::instant::{impl core::cmp::Eq for exact::instant::UtcInstant}::assert_fields_are_eq]:
+    Source: 'exact/src/instant.rs', lines 59:27-59:29
+    Visibility: public -/
+def instant.UtcInstant.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : instant.UtcInstant) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::instant::{impl core::cmp::Eq for exact::instant::UtcInstant}]
+    Source: 'exact/src/instant.rs', lines 59:27-59:29 -/
+@[reducible]
+def instant.UtcInstant.Insts.CoreCmpEq : core.cmp.Eq instant.UtcInstant := {
+  partialEqInst := instant.UtcInstant.Insts.CoreCmpPartialEqUtcInstant
+  assert_fields_are_eq :=
+    instant.UtcInstant.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::num::{exact::num::Int}::compare]:
+    Source: 'exact/src/num.rs', lines 615:4-640:5
+    Visibility: public -/
+def num.Int.compare (self : num.Int) (other : num.Int) : Result num.Cmp := do
+  match self with
+  | num.Int.Zero =>
+    match other with
+    | num.Int.Zero => ok num.Cmp.Equal
+    | num.Int.Of sign _ =>
+      match sign with
+      | num.Sign.Pos => ok num.Cmp.Less
+      | num.Sign.Neg => ok num.Cmp.Greater
+  | num.Int.Of sign mag =>
+    match other with
+    | num.Int.Zero =>
+      match sign with
+      | num.Sign.Pos => ok num.Cmp.Greater
+      | num.Sign.Neg => ok num.Cmp.Less
+    | num.Int.Of other_sign other_mag =>
+      match sign with
+      | num.Sign.Pos =>
+        match other_sign with
+        | num.Sign.Pos => num.PosMag.compare mag other_mag
+        | num.Sign.Neg => ok num.Cmp.Greater
+      | num.Sign.Neg =>
+        match other_sign with
+        | num.Sign.Pos => ok num.Cmp.Less
+        | num.Sign.Neg => num.PosMag.compare other_mag mag
+
+/-- [exact::instant::at_or_before]:
+    Source: 'exact/src/instant.rs', lines 66:0-71:1 -/
+def instant.at_or_before (left : num.Int) (right : num.Int) : Result Bool := do
+  let c ← num.Int.compare left right
+  match c with
+  | num.Cmp.Less => ok true
+  | num.Cmp.Equal => ok true
+  | num.Cmp.Greater => ok false
+
+/-- [exact::instant::{exact::instant::UtcInstant}::on]:
+    Source: 'exact/src/instant.rs', lines 74:4-80:5 -/
+def instant.UtcInstant.on
+  (clock : name.Clock) (ticks_ns : num.Int) (precision : instant.Precision) :
+  Result instant.UtcInstant
+  := do
+  ok { clock, ticks_ns, precision }
+
+/-- [exact::instant::{exact::instant::UtcInstant}::clock]:
+    Source: 'exact/src/instant.rs', lines 82:4-84:5
+    Visibility: public -/
+def instant.UtcInstant.impl.clock
+  (self : instant.UtcInstant) : Result name.Clock := do
+  ok self.clock
+
+/-- [exact::instant::{exact::instant::UtcInstant}::ticks_ns]:
+    Source: 'exact/src/instant.rs', lines 86:4-88:5
+    Visibility: public -/
+def instant.UtcInstant.impl.ticks_ns
+  (self : instant.UtcInstant) : Result num.Int := do
+  ok self.ticks_ns
+
+/-- [exact::instant::{exact::instant::UtcInstant}::precision]:
+    Source: 'exact/src/instant.rs', lines 90:4-92:5
+    Visibility: public -/
+def instant.UtcInstant.impl.precision
+  (self : instant.UtcInstant) : Result instant.Precision := do
+  ok self.precision
+
+/-- [exact::instant::{exact::instant::UtcInstant}::end]:
+    Source: 'exact/src/instant.rs', lines 95:4-97:5 -/
+def instant.UtcInstant.end (self : instant.UtcInstant) : Result num.Int := do
+  let m ← num.PosMag.as_mag self.precision.step_ns
+  num.Int.plus self.ticks_ns m
+
+/-- [exact::instant::{exact::instant::UtcInstant}::strictly_before]:
+    Source: 'exact/src/instant.rs', lines 100:4-102:5
+    Visibility: public -/
+def instant.UtcInstant.strictly_before
+  (self : instant.UtcInstant) (other : instant.UtcInstant) : Result Bool := do
+  let i ← instant.UtcInstant.end self
+  instant.at_or_before i other.ticks_ns
+
+/-- [exact::instant::{exact::instant::UtcInstant}::possibly_before_or_at]:
+    Source: 'exact/src/instant.rs', lines 105:4-110:5
+    Visibility: public -/
+def instant.UtcInstant.possibly_before_or_at
+  (self : instant.UtcInstant) (other : instant.UtcInstant) : Result Bool := do
+  let i ← instant.UtcInstant.end other
+  let c ← num.Int.compare self.ticks_ns i
+  match c with
+  | num.Cmp.Less => ok true
+  | num.Cmp.Equal => ok false
+  | num.Cmp.Greater => ok false
+
+/-- [exact::instant::{exact::instant::UtcInstant}::starts_at_or_after]:
+    Source: 'exact/src/instant.rs', lines 113:4-115:5
+    Visibility: public -/
+def instant.UtcInstant.starts_at_or_after
+  (self : instant.UtcInstant) (low : instant.UtcInstant) : Result Bool := do
+  instant.at_or_before low.ticks_ns self.ticks_ns
+
+/-- [exact::instant::{exact::instant::UtcInstant}::ends_at_or_before]:
+    Source: 'exact/src/instant.rs', lines 118:4-120:5
+    Visibility: public -/
+def instant.UtcInstant.ends_at_or_before
+  (self : instant.UtcInstant) (high : instant.UtcInstant) : Result Bool := do
+  let i ← instant.UtcInstant.end self
+  let i1 ← instant.UtcInstant.end high
+  instant.at_or_before i i1
+
+/-- [exact::num::{exact::num::PosQ}::denom]:
+    Source: 'exact/src/num.rs', lines 791:4-793:5
+    Visibility: public -/
+def num.PosQ.impl.denom (self : num.PosQ) : Result num.PosMag := do
+  ok self.denom
+
+/-- [exact::num::{exact::num::PosQ}::numer]:
+    Source: 'exact/src/num.rs', lines 787:4-789:5
+    Visibility: public -/
+def num.PosQ.impl.numer (self : num.PosQ) : Result num.PosMag := do
+  ok self.numer
+
+/-- [exact::num::{exact::num::Mag}::is_one]:
+    Source: 'exact/src/num.rs', lines 216:4-221:5
+    Visibility: public -/
+def num.Mag.is_one (self : num.Mag) : Result Bool := do
+  match self with
+  | num.Mag.Small value => ok (value = 1#u64)
+  | num.Mag.Wide _ => ok false
+
+/-- [exact::num::{exact::num::PosMag}::is_one]:
+    Source: 'exact/src/num.rs', lines 551:4-553:5
+    Visibility: public -/
+def num.PosMag.is_one (self : num.PosMag) : Result Bool := do
+  num.Mag.is_one self.mag
+
+/-- [exact::instant::whole_nanoseconds]:
+    Source: 'exact/src/instant.rs', lines 124:0-138:1 -/
+def instant.whole_nanoseconds (seconds : num.Q) : Result (Option num.Int) := do
+  let pm ← decimal.ten_to 9#usize
+  let pq ← num.PosQ.whole pm
+  let q ← num.Q.scaled seconds num.Sign.Pos pq
+  match q with
+  | num.Q.Zero => ok (some num.Int.Zero)
+  | num.Q.Of sign size =>
+    let pm1 ← num.PosQ.impl.denom size
+    let b ← num.PosMag.is_one pm1
+    if b
+    then
+      let pm2 ← num.PosQ.impl.numer size
+      let pm3 ← num.PosMag.Insts.CoreCloneClone.clone pm2
+      ok (some (num.Int.Of sign pm3))
+    else ok none
+
+/-- [exact::instant::{impl core::clone::Clone for exact::instant::Counted}::clone]:
+    Source: 'exact/src/instant.rs', lines 141:9-141:14
+    Visibility: public -/
+def instant.Counted.Insts.CoreCloneClone.clone
+  (self : instant.Counted) : Result instant.Counted := do
+  match self with
+  | instant.Counted.At __self_0 =>
+    let i ← num.Int.Insts.CoreCloneClone.clone __self_0
+    ok (instant.Counted.At i)
+  | instant.Counted.NotWhole => ok instant.Counted.NotWhole
+
+/-- Trait implementation: [exact::instant::{impl core::clone::Clone for exact::instant::Counted}]
+    Source: 'exact/src/instant.rs', lines 141:9-141:14 -/
+@[reducible]
+def instant.Counted.Insts.CoreCloneClone : core.clone.Clone instant.Counted
+  := {
+  clone := instant.Counted.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::num::{impl core::cmp::PartialEq<exact::num::Int> for exact::num::Int}]
+    Source: 'exact/src/num.rs', lines 575:16-575:25 -/
+@[reducible]
+def num.Int.Insts.CoreCmpPartialEqInt : core.cmp.PartialEq num.Int num.Int := {
+  eq := num.Int.Insts.CoreCmpPartialEqInt.eq
+}
+
+/-- [exact::instant::{impl core::cmp::PartialEq<exact::instant::Counted> for exact::instant::Counted}::eq]:
+    Source: 'exact/src/instant.rs', lines 141:16-141:25
+    Visibility: public -/
+def instant.Counted.Insts.CoreCmpPartialEqCounted.eq
+  (self : instant.Counted) (other : instant.Counted) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | instant.Counted.At __self_0 =>
+      match other with
+      | instant.Counted.At __arg1_0 =>
+        num.Int.Insts.CoreCmpPartialEqInt.eq __self_0 __arg1_0
+      | instant.Counted.NotWhole => ok true
+    | instant.Counted.NotWhole => ok true
+  else ok false
+
+/-- Trait implementation: [exact::instant::{impl core::cmp::PartialEq<exact::instant::Counted> for exact::instant::Counted}]
+    Source: 'exact/src/instant.rs', lines 141:16-141:25 -/
+@[reducible]
+def instant.Counted.Insts.CoreCmpPartialEqCounted : core.cmp.PartialEq
+  instant.Counted instant.Counted := {
+  eq := instant.Counted.Insts.CoreCmpPartialEqCounted.eq
+}
+
+/-- Trait implementation: [exact::instant::{impl core::marker::StructuralPartialEq for exact::instant::Counted}]
+    Source: 'exact/src/instant.rs', lines 141:16-141:25 -/
+@[reducible]
+def instant.Counted.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq instant.Counted := {
+}
+
+/-- [exact::instant::{impl core::cmp::Eq for exact::instant::Counted}::assert_fields_are_eq]:
+    Source: 'exact/src/instant.rs', lines 141:27-141:29
+    Visibility: public -/
+def instant.Counted.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : instant.Counted) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::instant::{impl core::cmp::Eq for exact::instant::Counted}]
+    Source: 'exact/src/instant.rs', lines 141:27-141:29 -/
+@[reducible]
+def instant.Counted.Insts.CoreCmpEq : core.cmp.Eq instant.Counted := {
+  partialEqInst := instant.Counted.Insts.CoreCmpPartialEqCounted
+  assert_fields_are_eq := instant.Counted.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::instant::counted]:
+    Source: 'exact/src/instant.rs', lines 150:0-166:1
+    Visibility: public -/
+def instant.counted
+  (count : num.Q) (step : instant.Precision) : Result instant.Counted := do
+  let pm ← num.PosMag.Insts.CoreCloneClone.clone step.step_ns
+  let pq ← num.PosQ.whole pm
+  let q ← num.Q.scaled count num.Sign.Pos pq
+  match q with
+  | num.Q.Zero => ok (instant.Counted.At num.Int.Zero)
+  | num.Q.Of sign size =>
+    let pm1 ← num.PosQ.impl.denom size
+    let b ← num.PosMag.is_one pm1
+    if b
+    then
+      let pm2 ← num.PosQ.impl.numer size
+      let pm3 ← num.PosMag.Insts.CoreCloneClone.clone pm2
+      ok (instant.Counted.At (num.Int.Of sign pm3))
+    else ok instant.Counted.NotWhole
+
+/-- [exact::instant::{impl core::clone::Clone for exact::instant::Date}::clone]:
+    Source: 'exact/src/instant.rs', lines 169:9-169:14
+    Visibility: public -/
+def instant.Date.Insts.CoreCloneClone.clone
+  (self : instant.Date) : Result instant.Date := do
+  let m ← num.Mag.Insts.CoreCloneClone.clone self.year
+  let m1 ← num.Mag.Insts.CoreCloneClone.clone self.month
+  let m2 ← num.Mag.Insts.CoreCloneClone.clone self.day
+  ok { year := m, month := m1, day := m2 }
+
+/-- Trait implementation: [exact::instant::{impl core::clone::Clone for exact::instant::Date}]
+    Source: 'exact/src/instant.rs', lines 169:9-169:14 -/
+@[reducible]
+def instant.Date.Insts.CoreCloneClone : core.clone.Clone instant.Date := {
+  clone := instant.Date.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::instant::{impl core::cmp::PartialEq<exact::instant::Date> for exact::instant::Date}::eq]:
+    Source: 'exact/src/instant.rs', lines 169:16-169:25
+    Visibility: public -/
+def instant.Date.Insts.CoreCmpPartialEqDate.eq
+  (self : instant.Date) (other : instant.Date) : Result Bool := do
+  let b ← num.Mag.Insts.CoreCmpPartialEqMag.eq self.year other.year
+  if b
+  then
+    let b1 ← num.Mag.Insts.CoreCmpPartialEqMag.eq self.month other.month
+    if b1
+    then num.Mag.Insts.CoreCmpPartialEqMag.eq self.day other.day
+    else ok false
+  else ok false
+
+/-- Trait implementation: [exact::instant::{impl core::cmp::PartialEq<exact::instant::Date> for exact::instant::Date}]
+    Source: 'exact/src/instant.rs', lines 169:16-169:25 -/
+@[reducible]
+def instant.Date.Insts.CoreCmpPartialEqDate : core.cmp.PartialEq instant.Date
+  instant.Date := {
+  eq := instant.Date.Insts.CoreCmpPartialEqDate.eq
+}
+
+/-- Trait implementation: [exact::instant::{impl core::marker::StructuralPartialEq for exact::instant::Date}]
+    Source: 'exact/src/instant.rs', lines 169:16-169:25 -/
+@[reducible]
+def instant.Date.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq instant.Date := {
+}
+
+/-- [exact::instant::{impl core::cmp::Eq for exact::instant::Date}::assert_fields_are_eq]:
+    Source: 'exact/src/instant.rs', lines 169:27-169:29
+    Visibility: public -/
+def instant.Date.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : instant.Date) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::instant::{impl core::cmp::Eq for exact::instant::Date}]
+    Source: 'exact/src/instant.rs', lines 169:27-169:29 -/
+@[reducible]
+def instant.Date.Insts.CoreCmpEq : core.cmp.Eq instant.Date := {
+  partialEqInst := instant.Date.Insts.CoreCmpPartialEqDate
+  assert_fields_are_eq := instant.Date.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::instant::{impl core::clone::Clone for exact::instant::TimeOfDay}::clone]:
+    Source: 'exact/src/instant.rs', lines 177:9-177:14
+    Visibility: public -/
+def instant.TimeOfDay.Insts.CoreCloneClone.clone
+  (self : instant.TimeOfDay) : Result instant.TimeOfDay := do
+  let m ← num.Mag.Insts.CoreCloneClone.clone self.hour
+  let m1 ← num.Mag.Insts.CoreCloneClone.clone self.minute
+  let q ← num.Q.Insts.CoreCloneClone.clone self.second
+  ok { hour := m, minute := m1, second := q }
+
+/-- Trait implementation: [exact::instant::{impl core::clone::Clone for exact::instant::TimeOfDay}]
+    Source: 'exact/src/instant.rs', lines 177:9-177:14 -/
+@[reducible]
+def instant.TimeOfDay.Insts.CoreCloneClone : core.clone.Clone instant.TimeOfDay
+  := {
+  clone := instant.TimeOfDay.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::instant::{impl core::cmp::PartialEq<exact::instant::TimeOfDay> for exact::instant::TimeOfDay}::eq]:
+    Source: 'exact/src/instant.rs', lines 177:16-177:25
+    Visibility: public -/
+def instant.TimeOfDay.Insts.CoreCmpPartialEqTimeOfDay.eq
+  (self : instant.TimeOfDay) (other : instant.TimeOfDay) : Result Bool := do
+  let b ← num.Mag.Insts.CoreCmpPartialEqMag.eq self.hour other.hour
+  if b
+  then
+    let b1 ← num.Mag.Insts.CoreCmpPartialEqMag.eq self.minute other.minute
+    if b1
+    then num.Q.Insts.CoreCmpPartialEqQ.eq self.second other.second
+    else ok false
+  else ok false
+
+/-- Trait implementation: [exact::instant::{impl core::cmp::PartialEq<exact::instant::TimeOfDay> for exact::instant::TimeOfDay}]
+    Source: 'exact/src/instant.rs', lines 177:16-177:25 -/
+@[reducible]
+def instant.TimeOfDay.Insts.CoreCmpPartialEqTimeOfDay : core.cmp.PartialEq
+  instant.TimeOfDay instant.TimeOfDay := {
+  eq := instant.TimeOfDay.Insts.CoreCmpPartialEqTimeOfDay.eq
+}
+
+/-- Trait implementation: [exact::instant::{impl core::marker::StructuralPartialEq for exact::instant::TimeOfDay}]
+    Source: 'exact/src/instant.rs', lines 177:16-177:25 -/
+@[reducible]
+def instant.TimeOfDay.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq instant.TimeOfDay := {
+}
+
+/-- [exact::instant::{impl core::cmp::Eq for exact::instant::TimeOfDay}::assert_fields_are_eq]:
+    Source: 'exact/src/instant.rs', lines 177:27-177:29
+    Visibility: public -/
+def instant.TimeOfDay.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : instant.TimeOfDay) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::instant::{impl core::cmp::Eq for exact::instant::TimeOfDay}]
+    Source: 'exact/src/instant.rs', lines 177:27-177:29 -/
+@[reducible]
+def instant.TimeOfDay.Insts.CoreCmpEq : core.cmp.Eq instant.TimeOfDay := {
+  partialEqInst := instant.TimeOfDay.Insts.CoreCmpPartialEqTimeOfDay
+  assert_fields_are_eq :=
+    instant.TimeOfDay.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::instant::{impl core::clone::Clone for exact::instant::Time}::clone]:
+    Source: 'exact/src/instant.rs', lines 185:9-185:14
+    Visibility: public -/
+def instant.Time.Insts.CoreCloneClone.clone
+  (self : instant.Time) : Result instant.Time := do
+  match self with
+  | instant.Time.StartOfDay => ok instant.Time.StartOfDay
+  | instant.Time.At __self_0 =>
+    let tod ← instant.TimeOfDay.Insts.CoreCloneClone.clone __self_0
+    ok (instant.Time.At tod)
+
+/-- Trait implementation: [exact::instant::{impl core::clone::Clone for exact::instant::Time}]
+    Source: 'exact/src/instant.rs', lines 185:9-185:14 -/
+@[reducible]
+def instant.Time.Insts.CoreCloneClone : core.clone.Clone instant.Time := {
+  clone := instant.Time.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::instant::{impl core::cmp::PartialEq<exact::instant::Time> for exact::instant::Time}::eq]:
+    Source: 'exact/src/instant.rs', lines 185:16-185:25
+    Visibility: public -/
+def instant.Time.Insts.CoreCmpPartialEqTime.eq
+  (self : instant.Time) (other : instant.Time) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | instant.Time.StartOfDay => ok true
+    | instant.Time.At __self_0 =>
+      match other with
+      | instant.Time.StartOfDay => ok true
+      | instant.Time.At __arg1_0 =>
+        instant.TimeOfDay.Insts.CoreCmpPartialEqTimeOfDay.eq __self_0 __arg1_0
+  else ok false
+
+/-- Trait implementation: [exact::instant::{impl core::cmp::PartialEq<exact::instant::Time> for exact::instant::Time}]
+    Source: 'exact/src/instant.rs', lines 185:16-185:25 -/
+@[reducible]
+def instant.Time.Insts.CoreCmpPartialEqTime : core.cmp.PartialEq instant.Time
+  instant.Time := {
+  eq := instant.Time.Insts.CoreCmpPartialEqTime.eq
+}
+
+/-- Trait implementation: [exact::instant::{impl core::marker::StructuralPartialEq for exact::instant::Time}]
+    Source: 'exact/src/instant.rs', lines 185:16-185:25 -/
+@[reducible]
+def instant.Time.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq instant.Time := {
+}
+
+/-- [exact::instant::{impl core::cmp::Eq for exact::instant::Time}::assert_fields_are_eq]:
+    Source: 'exact/src/instant.rs', lines 185:27-185:29
+    Visibility: public -/
+def instant.Time.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : instant.Time) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::instant::{impl core::cmp::Eq for exact::instant::Time}]
+    Source: 'exact/src/instant.rs', lines 185:27-185:29 -/
+@[reducible]
+def instant.Time.Insts.CoreCmpEq : core.cmp.Eq instant.Time := {
+  partialEqInst := instant.Time.Insts.CoreCmpPartialEqTime
+  assert_fields_are_eq := instant.Time.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::instant::{impl core::clone::Clone for exact::instant::Offset}::clone]:
+    Source: 'exact/src/instant.rs', lines 192:9-192:14
+    Visibility: public -/
+def instant.Offset.Insts.CoreCloneClone.clone
+  (self : instant.Offset) : Result instant.Offset := do
+  match self with
+  | instant.Offset.Universal => ok instant.Offset.Universal
+  | instant.Offset.Ahead __self_0 __self_1 =>
+    let m ← num.Mag.Insts.CoreCloneClone.clone __self_0
+    let m1 ← num.Mag.Insts.CoreCloneClone.clone __self_1
+    ok (instant.Offset.Ahead m m1)
+  | instant.Offset.Behind __self_0 __self_1 =>
+    let m ← num.Mag.Insts.CoreCloneClone.clone __self_0
+    let m1 ← num.Mag.Insts.CoreCloneClone.clone __self_1
+    ok (instant.Offset.Behind m m1)
+
+/-- Trait implementation: [exact::instant::{impl core::clone::Clone for exact::instant::Offset}]
+    Source: 'exact/src/instant.rs', lines 192:9-192:14 -/
+@[reducible]
+def instant.Offset.Insts.CoreCloneClone : core.clone.Clone instant.Offset := {
+  clone := instant.Offset.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::instant::{impl core::cmp::PartialEq<exact::instant::Offset> for exact::instant::Offset}::eq]:
+    Source: 'exact/src/instant.rs', lines 192:16-192:25
+    Visibility: public -/
+def instant.Offset.Insts.CoreCmpPartialEqOffset.eq
+  (self : instant.Offset) (other : instant.Offset) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | instant.Offset.Universal => ok true
+    | instant.Offset.Ahead __self_0 __self_1 =>
+      match other with
+      | instant.Offset.Universal => ok true
+      | instant.Offset.Ahead __arg1_0 __arg1_1 =>
+        let b ← num.Mag.Insts.CoreCmpPartialEqMag.eq __self_0 __arg1_0
+        if b
+        then num.Mag.Insts.CoreCmpPartialEqMag.eq __self_1 __arg1_1
+        else ok false
+      | instant.Offset.Behind _ _ => ok true
+    | instant.Offset.Behind __self_0 __self_1 =>
+      match other with
+      | instant.Offset.Universal => ok true
+      | instant.Offset.Ahead _ _ => ok true
+      | instant.Offset.Behind __arg1_0 __arg1_1 =>
+        let b ← num.Mag.Insts.CoreCmpPartialEqMag.eq __self_0 __arg1_0
+        if b
+        then num.Mag.Insts.CoreCmpPartialEqMag.eq __self_1 __arg1_1
+        else ok false
+  else ok false
+
+/-- Trait implementation: [exact::instant::{impl core::cmp::PartialEq<exact::instant::Offset> for exact::instant::Offset}]
+    Source: 'exact/src/instant.rs', lines 192:16-192:25 -/
+@[reducible]
+def instant.Offset.Insts.CoreCmpPartialEqOffset : core.cmp.PartialEq
+  instant.Offset instant.Offset := {
+  eq := instant.Offset.Insts.CoreCmpPartialEqOffset.eq
+}
+
+/-- Trait implementation: [exact::instant::{impl core::marker::StructuralPartialEq for exact::instant::Offset}]
+    Source: 'exact/src/instant.rs', lines 192:16-192:25 -/
+@[reducible]
+def instant.Offset.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq instant.Offset := {
+}
+
+/-- [exact::instant::{impl core::cmp::Eq for exact::instant::Offset}::assert_fields_are_eq]:
+    Source: 'exact/src/instant.rs', lines 192:27-192:29
+    Visibility: public -/
+def instant.Offset.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : instant.Offset) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::instant::{impl core::cmp::Eq for exact::instant::Offset}]
+    Source: 'exact/src/instant.rs', lines 192:27-192:29 -/
+@[reducible]
+def instant.Offset.Insts.CoreCmpEq : core.cmp.Eq instant.Offset := {
+  partialEqInst := instant.Offset.Insts.CoreCmpPartialEqOffset
+  assert_fields_are_eq := instant.Offset.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::instant::{impl core::clone::Clone for exact::instant::Field}::clone]:
+    Source: 'exact/src/instant.rs', lines 203:9-203:14
+    Visibility: public -/
+def instant.Field.Insts.CoreCloneClone.clone
+  (self : instant.Field) : Result instant.Field := do
+  ok self
+
+/-- Trait implementation: [exact::instant::{impl core::clone::Clone for exact::instant::Field}]
+    Source: 'exact/src/instant.rs', lines 203:9-203:14 -/
+@[reducible]
+def instant.Field.Insts.CoreCloneClone : core.clone.Clone instant.Field := {
+  clone := instant.Field.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::instant::{impl core::marker::Copy for exact::instant::Field}]
+    Source: 'exact/src/instant.rs', lines 203:16-203:20 -/
+@[reducible]
+def instant.Field.Insts.CoreMarkerCopy : core.marker.Copy instant.Field := {
+  cloneInst := instant.Field.Insts.CoreCloneClone
+}
+
+/-- [exact::instant::{impl core::cmp::PartialEq<exact::instant::Field> for exact::instant::Field}::eq]:
+    Source: 'exact/src/instant.rs', lines 203:22-203:31
+    Visibility: public -/
+def instant.Field.Insts.CoreCmpPartialEqField.eq
+  (self : instant.Field) (other : instant.Field) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [exact::instant::{impl core::cmp::PartialEq<exact::instant::Field> for exact::instant::Field}]
+    Source: 'exact/src/instant.rs', lines 203:22-203:31 -/
+@[reducible]
+def instant.Field.Insts.CoreCmpPartialEqField : core.cmp.PartialEq
+  instant.Field instant.Field := {
+  eq := instant.Field.Insts.CoreCmpPartialEqField.eq
+}
+
+/-- Trait implementation: [exact::instant::{impl core::marker::StructuralPartialEq for exact::instant::Field}]
+    Source: 'exact/src/instant.rs', lines 203:22-203:31 -/
+@[reducible]
+def instant.Field.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq instant.Field := {
+}
+
+/-- Trait implementation: [exact::instant::{impl core::cmp::Eq for exact::instant::Field}]
+    Source: 'exact/src/instant.rs', lines 203:33-203:35 -/
+@[reducible]
+impl_def instant.Field.Insts.CoreCmpEq : core.cmp.Eq instant.Field := {
+  partialEqInst := instant.Field.Insts.CoreCmpPartialEqField
+  assert_fields_are_eq := core.cmp.Eq.assert_fields_are_eq.default
+    instant.Field.Insts.CoreCmpEq
+}
+
+/-- [exact::instant::{impl core::clone::Clone for exact::instant::Civil}::clone]:
+    Source: 'exact/src/instant.rs', lines 214:9-214:14
+    Visibility: public -/
+def instant.Civil.Insts.CoreCloneClone.clone
+  (self : instant.Civil) : Result instant.Civil := do
+  match self with
+  | instant.Civil.At __self_0 =>
+    let i ← num.Int.Insts.CoreCloneClone.clone __self_0
+    ok (instant.Civil.At i)
+  | instant.Civil.OutOfRange __self_0 =>
+    let f ← instant.Field.Insts.CoreCloneClone.clone __self_0
+    ok (instant.Civil.OutOfRange f)
+  | instant.Civil.LeapSecond => ok instant.Civil.LeapSecond
+  | instant.Civil.TooFine => ok instant.Civil.TooFine
+
+/-- Trait implementation: [exact::instant::{impl core::clone::Clone for exact::instant::Civil}]
+    Source: 'exact/src/instant.rs', lines 214:9-214:14 -/
+@[reducible]
+def instant.Civil.Insts.CoreCloneClone : core.clone.Clone instant.Civil := {
+  clone := instant.Civil.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::instant::{impl core::cmp::PartialEq<exact::instant::Civil> for exact::instant::Civil}::eq]:
+    Source: 'exact/src/instant.rs', lines 214:16-214:25
+    Visibility: public -/
+def instant.Civil.Insts.CoreCmpPartialEqCivil.eq
+  (self : instant.Civil) (other : instant.Civil) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | instant.Civil.At __self_0 =>
+      match other with
+      | instant.Civil.At __arg1_0 =>
+        num.Int.Insts.CoreCmpPartialEqInt.eq __self_0 __arg1_0
+      | instant.Civil.OutOfRange _ => ok true
+      | instant.Civil.LeapSecond => ok true
+      | instant.Civil.TooFine => ok true
+    | instant.Civil.OutOfRange __self_0 =>
+      match other with
+      | instant.Civil.At _ => ok true
+      | instant.Civil.OutOfRange __arg1_0 =>
+        instant.Field.Insts.CoreCmpPartialEqField.eq __self_0 __arg1_0
+      | instant.Civil.LeapSecond => ok true
+      | instant.Civil.TooFine => ok true
+    | instant.Civil.LeapSecond => ok true
+    | instant.Civil.TooFine => ok true
+  else ok false
+
+/-- Trait implementation: [exact::instant::{impl core::cmp::PartialEq<exact::instant::Civil> for exact::instant::Civil}]
+    Source: 'exact/src/instant.rs', lines 214:16-214:25 -/
+@[reducible]
+def instant.Civil.Insts.CoreCmpPartialEqCivil : core.cmp.PartialEq
+  instant.Civil instant.Civil := {
+  eq := instant.Civil.Insts.CoreCmpPartialEqCivil.eq
+}
+
+/-- Trait implementation: [exact::instant::{impl core::marker::StructuralPartialEq for exact::instant::Civil}]
+    Source: 'exact/src/instant.rs', lines 214:16-214:25 -/
+@[reducible]
+def instant.Civil.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq instant.Civil := {
+}
+
+/-- [exact::instant::{impl core::cmp::Eq for exact::instant::Civil}::assert_fields_are_eq]:
+    Source: 'exact/src/instant.rs', lines 214:27-214:29
+    Visibility: public -/
+def instant.Civil.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : instant.Civil) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::instant::{impl core::cmp::Eq for exact::instant::Civil}]
+    Source: 'exact/src/instant.rs', lines 214:27-214:29 -/
+@[reducible]
+def instant.Civil.Insts.CoreCmpEq : core.cmp.Eq instant.Civil := {
+  partialEqInst := instant.Civil.Insts.CoreCmpPartialEqCivil
+  assert_fields_are_eq := instant.Civil.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::instant::both]:
+    Source: 'exact/src/instant.rs', lines 231:0-237:1 -/
+def instant.both (left : Bool) (right : Bool) : Result Bool := do
+  if left
+  then ok right
+  else ok false
+
+/-- [exact::instant::either]:
+    Source: 'exact/src/instant.rs', lines 239:0-245:1 -/
+def instant.either (left : Bool) (right : Bool) : Result Bool := do
+  if left
+  then ok true
+  else ok right
+
+/-- [exact::instant::natural]:
+    Source: 'exact/src/instant.rs', lines 248:0-250:1 -/
+def instant.natural (n : num.Mag) : Result num.Q := do
+  let m ← num.Mag.Insts.CoreCloneClone.clone n
+  let i ← num.Int.of num.Sign.Pos m
+  num.Int.to_q i
+
+/-- [exact::instant::of_word]:
+    Source: 'exact/src/instant.rs', lines 253:0-255:1 -/
+def instant.of_word (value : Std.U64) : Result num.Mag := do
+  num.Mag.from_u64 value
+
+/-- [exact::instant::remainder]:
+    Source: 'exact/src/instant.rs', lines 258:0-260:1 -/
+def instant.remainder (n : num.Mag) (one_less : Std.U64) : Result num.Mag := do
+  let m ← instant.of_word one_less
+  let pm ← num.PosMag.after m
+  let dr ← num.Mag.div_rem n pm
+  ok dr.rem
+
+/-- [exact::instant::quotient]:
+    Source: 'exact/src/instant.rs', lines 263:0-265:1 -/
+def instant.quotient (n : num.Mag) (one_less : Std.U64) : Result num.Mag := do
+  let m ← instant.of_word one_less
+  let pm ← num.PosMag.after m
+  let dr ← num.Mag.div_rem n pm
+  ok dr.quot
+
+/-- [exact::instant::is_leap]:
+    Source: 'exact/src/instant.rs', lines 270:0-276:1 -/
+def instant.is_leap (year : num.Mag) : Result Bool := do
+  let of_400 ← instant.remainder year 399#u64
+  let m ← instant.remainder of_400 3#u64
+  let by_4 ← num.Mag.is_zero m
+  let m1 ← instant.remainder of_400 99#u64
+  let by_100 ← num.Mag.is_zero m1
+  let by_400 ← num.Mag.is_zero of_400
+  let b ← instant.both by_4 (¬ by_100)
+  instant.either b by_400
+
+/-- [exact::instant::from_march]:
+    Source: 'exact/src/instant.rs', lines 288:0-294:1 -/
+def instant.from_march
+  (days_before : Std.U64) (days : Std.U64) : Result instant.Month := do
+  ok { days_before, days, in_year_before := false }
+
+/-- [exact::instant::month]:
+    Source: 'exact/src/instant.rs', lines 296:0-323:1 -/
+def instant.month
+  (number : num.Mag) (leap : Bool) : Result (Option instant.Month) := do
+  match number with
+  | num.Mag.Small value =>
+    match value with
+    | 1#uscalar =>
+      ok (some
+        { days_before := 306#u64, days := 31#u64, in_year_before := true })
+    | 2#uscalar =>
+      if leap
+      then
+        ok (some
+          { days_before := 337#u64, days := 29#u64, in_year_before := true })
+      else
+        ok (some
+          { days_before := 337#u64, days := 28#u64, in_year_before := true })
+    | 3#uscalar => let m ← instant.from_march 0#u64 31#u64
+                   ok (some m)
+    | 4#uscalar => let m ← instant.from_march 31#u64 30#u64
+                   ok (some m)
+    | 5#uscalar => let m ← instant.from_march 61#u64 31#u64
+                   ok (some m)
+    | 6#uscalar => let m ← instant.from_march 92#u64 30#u64
+                   ok (some m)
+    | 7#uscalar => let m ← instant.from_march 122#u64 31#u64
+                   ok (some m)
+    | 8#uscalar => let m ← instant.from_march 153#u64 31#u64
+                   ok (some m)
+    | 9#uscalar => let m ← instant.from_march 184#u64 30#u64
+                   ok (some m)
+    | 10#uscalar => let m ← instant.from_march 214#u64 31#u64
+                    ok (some m)
+    | 11#uscalar => let m ← instant.from_march 245#u64 30#u64
+                    ok (some m)
+    | 12#uscalar => let m ← instant.from_march 275#u64 31#u64
+                    ok (some m)
+    | _ => ok none
+  | num.Mag.Wide _ => ok none
+
+/-- [exact::instant::is_one_to]:
+    Source: 'exact/src/instant.rs', lines 326:0-334:1 -/
+def instant.is_one_to (n : num.Mag) (most : Std.U64) : Result Bool := do
+  match n with
+  | num.Mag.Small value => instant.both (value >= 1#u64) (value <= most)
+  | num.Mag.Wide _ => ok false
+
+/-- [exact::num::{exact::num::Q}::from_u64]:
+    Source: 'exact/src/num.rs', lines 871:4-873:5
+    Visibility: public -/
+def num.Q.from_u64 (value : Std.U64) : Result num.Q := do
+  let m ← num.Mag.from_u64 value
+  let i ← num.Int.of num.Sign.Pos m
+  num.Int.to_q i
+
+/-- [exact::instant::is_under]:
+    Source: 'exact/src/instant.rs', lines 337:0-342:1 -/
+def instant.is_under (q : num.Q) (word : Std.U64) : Result Bool := do
+  let q1 ← num.Q.from_u64 word
+  let c ← num.Q.compare q q1
+  match c with
+  | num.Cmp.Less => ok true
+  | num.Cmp.Equal => ok false
+  | num.Cmp.Greater => ok false
+
+/-- [exact::instant::is_word]:
+    Source: 'exact/src/instant.rs', lines 345:0-350:1 -/
+def instant.is_word (n : num.Mag) (word : Std.U64) : Result Bool := do
+  match n with
+  | num.Mag.Small value => ok (value = word)
+  | num.Mag.Wide _ => ok false
+
+/-- [exact::instant::is_at_most]:
+    Source: 'exact/src/instant.rs', lines 353:0-358:1 -/
+def instant.is_at_most (n : num.Mag) (most : Std.U64) : Result Bool := do
+  match n with
+  | num.Mag.Small value => ok (value <= most)
+  | num.Mag.Wide _ => ok false
+
+/-- [exact::instant::days]:
+    Source: 'exact/src/instant.rs', lines 374:0-387:1 -/
+def instant.days
+  (year : num.Mag) (of_month : instant.Month) (day : num.Mag) :
+  Result instant.Days
+  := do
+  let shift ← if of_month.in_year_before
+                then ok 399#u64
+                else ok 400#u64
+  let m ← instant.of_word shift
+  let counted_year ← num.Mag.add year m
+  let eras ← instant.quotient counted_year 399#u64
+  let year_of_era ← instant.remainder counted_year 399#u64
+  let m1 ← instant.of_word 146097#u64
+  let m2 ← num.Mag.mul eras m1
+  let m3 ← instant.of_word 365#u64
+  let m4 ← num.Mag.mul year_of_era m3
+  let m5 ← num.Mag.add m2 m4
+  let m6 ← instant.quotient year_of_era 3#u64
+  let m7 ← num.Mag.add m5 m6
+  let m8 ← instant.of_word of_month.days_before
+  let m9 ← num.Mag.add m7 m8
+  let towards ← num.Mag.add m9 day
+  let m10 ← instant.quotient year_of_era 99#u64
+  let i ← 1#u64 + 865565#u64
+  let m11 ← instant.of_word i
+  let away ← num.Mag.add m10 m11
+  ok { towards, away }
+
+/-- [exact::instant::offset_seconds]:
+    Source: 'exact/src/instant.rs', lines 390:0-396:1 -/
+def instant.offset_seconds
+  (hours : num.Mag) (minutes : num.Mag) : Result (Option num.Mag) := do
+  let b ← instant.is_at_most minutes 59#u64
+  if b
+  then
+    let m ← instant.of_word 3600#u64
+    let m1 ← num.Mag.mul hours m
+    let m2 ← instant.of_word 60#u64
+    let m3 ← num.Mag.mul minutes m2
+    let m4 ← num.Mag.add m1 m3
+    ok (some m4)
+  else ok none
+
+/-- [exact::instant::shift]:
+    Source: 'exact/src/instant.rs', lines 405:0-426:1 -/
+def instant.shift
+  (offset : instant.Offset) : Result (Option instant.Shift) := do
+  match offset with
+  | instant.Offset.Universal =>
+    let m ← num.Mag.zero
+    ok (some { towards := m, away := m })
+  | instant.Offset.Ahead hours minutes =>
+    let o ← instant.offset_seconds hours minutes
+    match o with
+    | none => ok none
+    | some seconds =>
+      let m ← num.Mag.zero
+      ok (some { towards := m, away := seconds })
+  | instant.Offset.Behind hours minutes =>
+    let o ← instant.offset_seconds hours minutes
+    match o with
+    | none => ok none
+    | some seconds =>
+      let m ← num.Mag.zero
+      ok (some { towards := seconds, away := m })
+
+/-- [exact::num::{exact::num::Q}::is_negative]:
+    Source: 'exact/src/num.rs', lines 901:4-909:5
+    Visibility: public -/
+def num.Q.is_negative (self : num.Q) : Result Bool := do
+  match self with
+  | num.Q.Zero => ok false
+  | num.Q.Of sign _ =>
+    match sign with
+    | num.Sign.Pos => ok false
+    | num.Sign.Neg => ok true
+
+/-- [exact::num::{exact::num::Q}::is_zero]:
+    Source: 'exact/src/num.rs', lines 884:4-889:5
+    Visibility: public -/
+def num.Q.is_zero (self : num.Q) : Result Bool := do
+  match self with
+  | num.Q.Zero => ok true
+  | num.Q.Of _ _ => ok false
+
+/-- [exact::num::{exact::num::Q}::zero]:
+    Source: 'exact/src/num.rs', lines 860:4-862:5
+    Visibility: public -/
+def num.Q.zero : Result num.Q := do
+  ok num.Q.Zero
+
+/-- [exact::instant::clocked]:
+    Source: 'exact/src/instant.rs', lines 436:0-474:1 -/
+def instant.clocked (time : instant.Time) : Result instant.Clocked := do
+  match time with
+  | instant.Time.StartOfDay =>
+    let q ← num.Q.zero
+    ok (instant.Clocked.Seconds q false)
+  | instant.Time.At time1 =>
+    let hour_of_a_day ← instant.is_at_most time1.hour 23#u64
+    let hour_is_24 ← instant.is_word time1.hour 24#u64
+    let no_minute ← num.Mag.is_zero time1.minute
+    let no_second ← num.Q.is_zero time1.second
+    let b ← instant.both no_minute no_second
+    let end_of_day ← instant.both hour_is_24 b
+    let b1 ← instant.either hour_of_a_day end_of_day
+    if b1
+    then
+      let minute_of_an_hour ← instant.is_at_most time1.minute 59#u64
+      if minute_of_an_hour
+      then
+        let b2 ← num.Q.is_negative time1.second
+        let under_sixty_one ← instant.is_under time1.second 61#u64
+        let b3 ← instant.both (¬ b2) under_sixty_one
+        if b3
+        then
+          let b4 ← instant.is_under time1.second 60#u64
+          let m ← instant.of_word 3600#u64
+          let m1 ← num.Mag.mul time1.hour m
+          let q ← instant.natural m1
+          let m2 ← instant.of_word 60#u64
+          let m3 ← num.Mag.mul time1.minute m2
+          let q1 ← instant.natural m3
+          let q2 ← num.Q.add q q1
+          let seconds ← num.Q.add q2 time1.second
+          ok (instant.Clocked.Seconds seconds (¬ b4))
+        else ok (instant.Clocked.OutOfRange instant.Field.Second)
+      else ok (instant.Clocked.OutOfRange instant.Field.Minute)
+    else ok (instant.Clocked.OutOfRange instant.Field.Hour)
+
+/-- [exact::num::{exact::num::Q}::sub]:
+    Source: 'exact/src/num.rs', lines 1005:4-1007:5
+    Visibility: public -/
+def num.Q.sub (self : num.Q) (other : num.Q) : Result num.Q := do
+  let q ← num.Q.neg other
+  num.Q.add self q
+
+/-- [exact::instant::civil]:
+    Source: 'exact/src/instant.rs', lines 477:0-518:1
+    Visibility: public -/
+def instant.civil
+  (date : instant.Date) (time : instant.Time) (offset : instant.Offset) :
+  Result instant.Civil
+  := do
+  let b ← instant.is_leap date.year
+  let o ← instant.month date.month b
+  match o with
+  | none => ok (instant.Civil.OutOfRange instant.Field.Month)
+  | some of_month =>
+    let b1 ← instant.is_one_to date.day of_month.days
+    if b1
+    then
+      let c ← instant.clocked time
+      match c with
+      | instant.Clocked.Seconds seconds leap_second =>
+        let o1 ← instant.shift offset
+        match o1 with
+        | none => ok (instant.Civil.OutOfRange instant.Field.OffsetMinutes)
+        | some shift =>
+          if leap_second
+          then ok instant.Civil.LeapSecond
+          else
+            let days ← instant.days date.year of_month date.day
+            let day_seconds ← instant.of_word 86400#u64
+            let m ← num.Mag.mul days.towards day_seconds
+            let m1 ← num.Mag.add m shift.towards
+            let q ← instant.natural m1
+            let towards ← num.Q.add q seconds
+            let m2 ← num.Mag.mul days.away day_seconds
+            let m3 ← num.Mag.add m2 shift.away
+            let away ← instant.natural m3
+            let q1 ← num.Q.sub towards away
+            let o2 ← instant.whole_nanoseconds q1
+            match o2 with
+            | none => ok instant.Civil.TooFine
+            | some ns => ok (instant.Civil.At ns)
+      | instant.Clocked.OutOfRange field => ok (instant.Civil.OutOfRange field)
+    else ok (instant.Civil.OutOfRange instant.Field.Day)
+
+/-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::Scoped}]
+    Source: 'exact/src/name.rs', lines 21:16-21:25 -/
+@[reducible]
+def name.Scoped.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq name.Scoped := {
+}
+
+/-- [exact::name::{impl core::cmp::Eq for exact::name::Scoped}::assert_fields_are_eq]:
+    Source: 'exact/src/name.rs', lines 21:27-21:29
+    Visibility: public -/
+def name.Scoped.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : name.Scoped) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::Scoped}]
+    Source: 'exact/src/name.rs', lines 21:27-21:29 -/
+@[reducible]
+def name.Scoped.Insts.CoreCmpEq : core.cmp.Eq name.Scoped := {
+  partialEqInst := name.Scoped.Insts.CoreCmpPartialEqScoped
+  assert_fields_are_eq := name.Scoped.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::text::{exact::text::Text}::from_bytes]: loop body 0:
+    Source: 'exact/src/text.rs', lines 25:8-28:9
     Visibility: public -/
 @[rust_loop_body]
-def funding.check_sequence_prefix_funded_loop.body
-  (steps : Slice funding.FundingStep) (cur_cash : num.Q)
-  (total_notional : num.Q) (total_worst_loss : num.Q) (i : Std.Usize)
-  (leg_index : Std.U64) :
-  Result (ControlFlow (num.Q × num.Q × num.Q × Std.Usize × Std.U64)
-    funding.SequenceFundingVerdict)
+def text.Text.from_bytes_loop.body
+  (bytes : Slice Std.U8) (held : alloc.vec.Vec Std.U8) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.U8) × Std.Usize) (alloc.vec.Vec
+    Std.U8))
   := do
-  let i1 := Slice.len steps
+  let i1 := Slice.len bytes
   if i < i1
   then
-    let fs ← Slice.index_usize steps i
-    let pfv ← funding.check_prefix_funded cur_cash fs
-    match pfv with
-    | funding.PrefixFundingVerdict.Funded next_free_cash act_notional _ _
-      act_worst_loss =>
-      let total_notional1 ← num.Q.add total_notional act_notional
-      let total_worst_loss1 ← num.Q.add total_worst_loss act_worst_loss
-      let i2 ← i + 1#usize
-      let leg_index1 ← leg_index + 1#u64
-      ok (cont (next_free_cash, total_notional1, total_worst_loss1, i2,
-        leg_index1))
-    | funding.PrefixFundingVerdict.RefusedBuyOnlyVenue =>
-      ok (done (funding.SequenceFundingVerdict.RefusedAtLeg leg_index
-        funding.PrefixFundingVerdict.RefusedBuyOnlyVenue))
-    | funding.PrefixFundingVerdict.RefusedInvalidPrice =>
-      ok (done (funding.SequenceFundingVerdict.RefusedAtLeg leg_index
-        funding.PrefixFundingVerdict.RefusedInvalidPrice))
-    | funding.PrefixFundingVerdict.RefusedNonPositiveQty =>
-      ok (done (funding.SequenceFundingVerdict.RefusedAtLeg leg_index
-        funding.PrefixFundingVerdict.RefusedNonPositiveQty))
-    | funding.PrefixFundingVerdict.RefusedPrefixCashDeficit _ =>
-      ok (done (funding.SequenceFundingVerdict.RefusedAtLeg leg_index pfv))
-  else
-    ok (done (funding.SequenceFundingVerdict.FundedSequence cur_cash
-      total_notional total_worst_loss))
+    let i2 ← Slice.index_usize bytes i
+    let held1 ← alloc.vec.Vec.push held i2
+    let i3 ← i + 1#usize
+    ok (cont (held1, i3))
+  else ok (done held)
 
-/-- [exact::funding::check_sequence_prefix_funded]: loop 0:
-    Source: 'exact/src/funding.rs', lines 266:4-296:1
+/-- [exact::text::{exact::text::Text}::from_bytes]: loop 0:
+    Source: 'exact/src/text.rs', lines 25:8-28:9
     Visibility: public -/
 @[rust_loop]
-def funding.check_sequence_prefix_funded_loop
-  (steps : Slice funding.FundingStep) (cur_cash : num.Q)
-  (total_notional : num.Q) (total_worst_loss : num.Q) (i : Std.Usize)
-  (leg_index : Std.U64) :
-  Result funding.SequenceFundingVerdict
+def text.Text.from_bytes_loop
+  (bytes : Slice Std.U8) (held : alloc.vec.Vec Std.U8) (i : Std.Usize) :
+  Result (alloc.vec.Vec Std.U8)
   := do
   loop
-    (fun (cur_cash1, total_notional1, total_worst_loss1, i1, leg_index1) =>
-      funding.check_sequence_prefix_funded_loop.body steps cur_cash1
-      total_notional1 total_worst_loss1 i1 leg_index1)
-    (cur_cash, total_notional, total_worst_loss, i, leg_index)
+    (fun (held1, i1) => text.Text.from_bytes_loop.body bytes held1 i1)
+    (held, i)
 
-/-- [exact::funding::check_sequence_prefix_funded]:
-    Source: 'exact/src/funding.rs', lines 257:0-296:1
+/-- [exact::text::{exact::text::Text}::from_bytes]:
+    Source: 'exact/src/text.rs', lines 22:4-30:5
     Visibility: public -/
-def funding.check_sequence_prefix_funded
-  (initial_free_cash : num.Q) (steps : Slice funding.FundingStep) :
-  Result funding.SequenceFundingVerdict
-  := do
-  let cur_cash ← num.Q.Insts.CoreCloneClone.clone initial_free_cash
-  let total_notional ← num.Q.zero
-  funding.check_sequence_prefix_funded_loop steps cur_cash total_notional
-    total_notional 0#usize 0#u64
+def text.Text.from_bytes (bytes : Slice Std.U8) : Result text.Text := do
+  let held ←
+    text.Text.from_bytes_loop bytes (alloc.vec.Vec.new Std.U8) 0#usize
+  ok { bytes := held }
+
+/-- [exact::name::{exact::name::Scoped}::of]:
+    Source: 'exact/src/name.rs', lines 28:4-33:5 -/
+def name.Scoped.of
+  (registry : Slice Std.U8) (code : Slice Std.U8) : Result name.Scoped := do
+  let t ← text.Text.from_bytes registry
+  let t1 ← text.Text.from_bytes code
+  ok { registry := t, code := t1 }
+
+/-- [exact::text::{exact::text::Text}::bytes]:
+    Source: 'exact/src/text.rs', lines 32:4-34:5
+    Visibility: public -/
+def text.Text.impl.bytes (self : text.Text) : Result (Slice Std.U8) := do
+  ok (alloc.vec.Vec.deref self.bytes)
+
+/-- [exact::name::{exact::name::Scoped}::registry]:
+    Source: 'exact/src/name.rs', lines 36:4-38:5
+    Visibility: public -/
+def name.Scoped.impl.registry
+  (self : name.Scoped) : Result (Slice Std.U8) := do
+  text.Text.impl.bytes self.registry
+
+/-- [exact::name::{exact::name::Scoped}::code]:
+    Source: 'exact/src/name.rs', lines 40:4-42:5
+    Visibility: public -/
+def name.Scoped.impl.code (self : name.Scoped) : Result (Slice Std.U8) := do
+  text.Text.impl.bytes self.code
+
+/-- [exact::name::{exact::name::Agreement}::id]:
+    Source: 'exact/src/name.rs', lines 62:16-64:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Agreement.impl.id (self : name.Agreement) : Result name.Scoped := do
+  ok self.id
+
+/-- [exact::name::{exact::name::Agreement}::of]:
+    Source: 'exact/src/name.rs', lines 57:16-59:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+def name.Agreement.of (id : name.Scoped) : Result name.Agreement := do
+  ok { id }
+
+/-- [exact::name::{exact::name::Asset}::id]:
+    Source: 'exact/src/name.rs', lines 62:16-64:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Asset.impl.id (self : name.Asset) : Result name.Scoped := do
+  ok self.id
+
+/-- [exact::name::{exact::name::Asset}::of]:
+    Source: 'exact/src/name.rs', lines 57:16-59:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+def name.Asset.of (id : name.Scoped) : Result name.Asset := do
+  ok { id }
+
+/-- [exact::name::{exact::name::Clock}::id]:
+    Source: 'exact/src/name.rs', lines 62:16-64:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Clock.impl.id (self : name.Clock) : Result name.Scoped := do
+  ok self.id
+
+/-- [exact::name::{exact::name::Clock}::of]:
+    Source: 'exact/src/name.rs', lines 57:16-59:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+def name.Clock.of (id : name.Scoped) : Result name.Clock := do
+  ok { id }
+
+/-- [exact::name::{exact::name::Interest}::id]:
+    Source: 'exact/src/name.rs', lines 62:16-64:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Interest.impl.id (self : name.Interest) : Result name.Scoped := do
+  ok self.id
+
+/-- [exact::name::{exact::name::Interest}::of]:
+    Source: 'exact/src/name.rs', lines 57:16-59:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+def name.Interest.of (id : name.Scoped) : Result name.Interest := do
+  ok { id }
+
+/-- [exact::name::{exact::name::MarginGroup}::id]:
+    Source: 'exact/src/name.rs', lines 62:16-64:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.MarginGroup.impl.id
+  (self : name.MarginGroup) : Result name.Scoped := do
+  ok self.id
+
+/-- [exact::name::{exact::name::MarginGroup}::of]:
+    Source: 'exact/src/name.rs', lines 57:16-59:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+def name.MarginGroup.of (id : name.Scoped) : Result name.MarginGroup := do
+  ok { id }
+
+/-- [exact::name::{exact::name::Party}::id]:
+    Source: 'exact/src/name.rs', lines 62:16-64:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Party.impl.id (self : name.Party) : Result name.Scoped := do
+  ok self.id
+
+/-- [exact::name::{exact::name::Party}::of]:
+    Source: 'exact/src/name.rs', lines 57:16-59:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+def name.Party.of (id : name.Scoped) : Result name.Party := do
+  ok { id }
+
+/-- [exact::name::{exact::name::Protocol}::id]:
+    Source: 'exact/src/name.rs', lines 62:16-64:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Protocol.impl.id (self : name.Protocol) : Result name.Scoped := do
+  ok self.id
+
+/-- [exact::name::{exact::name::Protocol}::of]:
+    Source: 'exact/src/name.rs', lines 57:16-59:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+def name.Protocol.of (id : name.Scoped) : Result name.Protocol := do
+  ok { id }
+
+/-- [exact::name::{exact::name::Quantity}::id]:
+    Source: 'exact/src/name.rs', lines 62:16-64:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Quantity.impl.id (self : name.Quantity) : Result name.Scoped := do
+  ok self.id
+
+/-- [exact::name::{exact::name::Quantity}::of]:
+    Source: 'exact/src/name.rs', lines 57:16-59:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+def name.Quantity.of (id : name.Scoped) : Result name.Quantity := do
+  ok { id }
+
+/-- [exact::name::{exact::name::Registry}::id]:
+    Source: 'exact/src/name.rs', lines 62:16-64:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Registry.impl.id (self : name.Registry) : Result name.Scoped := do
+  ok self.id
+
+/-- [exact::name::{exact::name::Registry}::of]:
+    Source: 'exact/src/name.rs', lines 57:16-59:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+def name.Registry.of (id : name.Scoped) : Result name.Registry := do
+  ok { id }
+
+/-- [exact::name::{exact::name::Role}::id]:
+    Source: 'exact/src/name.rs', lines 62:16-64:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Role.impl.id (self : name.Role) : Result name.Scoped := do
+  ok self.id
+
+/-- [exact::name::{exact::name::Role}::of]:
+    Source: 'exact/src/name.rs', lines 57:16-59:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+def name.Role.of (id : name.Scoped) : Result name.Role := do
+  ok { id }
+
+/-- [exact::name::{exact::name::Source}::id]:
+    Source: 'exact/src/name.rs', lines 62:16-64:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Source.impl.id (self : name.Source) : Result name.Scoped := do
+  ok self.id
+
+/-- [exact::name::{exact::name::Source}::of]:
+    Source: 'exact/src/name.rs', lines 57:16-59:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+def name.Source.of (id : name.Scoped) : Result name.Source := do
+  ok { id }
+
+/-- [exact::name::{exact::name::State}::id]:
+    Source: 'exact/src/name.rs', lines 62:16-64:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.State.impl.id (self : name.State) : Result name.Scoped := do
+  ok self.id
+
+/-- [exact::name::{exact::name::State}::of]:
+    Source: 'exact/src/name.rs', lines 57:16-59:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+def name.State.of (id : name.Scoped) : Result name.State := do
+  ok { id }
+
+/-- [exact::name::{exact::name::Step}::id]:
+    Source: 'exact/src/name.rs', lines 62:16-64:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Step.impl.id (self : name.Step) : Result name.Scoped := do
+  ok self.id
+
+/-- [exact::name::{exact::name::Step}::of]:
+    Source: 'exact/src/name.rs', lines 57:16-59:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+def name.Step.of (id : name.Scoped) : Result name.Step := do
+  ok { id }
+
+/-- [exact::name::{exact::name::Occurrence}::id]:
+    Source: 'exact/src/name.rs', lines 62:16-64:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Occurrence.impl.id (self : name.Occurrence) : Result name.Scoped := do
+  ok self.id
+
+/-- [exact::name::{exact::name::Occurrence}::of]:
+    Source: 'exact/src/name.rs', lines 57:16-59:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+def name.Occurrence.of (id : name.Scoped) : Result name.Occurrence := do
+  ok { id }
+
+/-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::Asset}]
+    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Asset.Insts.CoreCloneClone : core.clone.Clone name.Asset := {
+  clone := name.Asset.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::Clock}]
+    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Clock.Insts.CoreCloneClone : core.clone.Clone name.Clock := {
+  clone := name.Clock.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::MarginGroup}]
+    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.MarginGroup.Insts.CoreCloneClone : core.clone.Clone name.MarginGroup
+  := {
+  clone := name.MarginGroup.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::Party}]
+    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Party.Insts.CoreCloneClone : core.clone.Clone name.Party := {
+  clone := name.Party.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::Protocol}]
+    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Protocol.Insts.CoreCloneClone : core.clone.Clone name.Protocol := {
+  clone := name.Protocol.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::Quantity}]
+    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Quantity.Insts.CoreCloneClone : core.clone.Clone name.Quantity := {
+  clone := name.Quantity.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::name::{impl core::clone::Clone for exact::name::Registry}::clone]:
+    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Registry.Insts.CoreCloneClone.clone
+  (self : name.Registry) : Result name.Registry := do
+  let s ← name.Scoped.Insts.CoreCloneClone.clone self.id
+  ok { id := s }
+
+/-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::Registry}]
+    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Registry.Insts.CoreCloneClone : core.clone.Clone name.Registry := {
+  clone := name.Registry.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::Role}]
+    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Role.Insts.CoreCloneClone : core.clone.Clone name.Role := {
+  clone := name.Role.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::Source}]
+    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Source.Insts.CoreCloneClone : core.clone.Clone name.Source := {
+  clone := name.Source.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::Step}]
+    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Step.Insts.CoreCloneClone : core.clone.Clone name.Step := {
+  clone := name.Step.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::name::{impl core::cmp::Eq for exact::name::Agreement}::assert_fields_are_eq]:
+    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Agreement.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : name.Agreement) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::Agreement}]
+    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Agreement.Insts.CoreCmpEq : core.cmp.Eq name.Agreement := {
+  partialEqInst := name.Agreement.Insts.CoreCmpPartialEqAgreement
+  assert_fields_are_eq := name.Agreement.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::name::{impl core::cmp::Eq for exact::name::Asset}::assert_fields_are_eq]:
+    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Asset.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : name.Asset) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::Asset}]
+    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Asset.Insts.CoreCmpEq : core.cmp.Eq name.Asset := {
+  partialEqInst := name.Asset.Insts.CoreCmpPartialEqAsset
+  assert_fields_are_eq := name.Asset.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::Clock> for exact::name::Clock}]
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Clock.Insts.CoreCmpPartialEqClock : core.cmp.PartialEq name.Clock
+  name.Clock := {
+  eq := name.Clock.Insts.CoreCmpPartialEqClock.eq
+}
+
+/-- [exact::name::{impl core::cmp::Eq for exact::name::Clock}::assert_fields_are_eq]:
+    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Clock.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : name.Clock) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::Clock}]
+    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Clock.Insts.CoreCmpEq : core.cmp.Eq name.Clock := {
+  partialEqInst := name.Clock.Insts.CoreCmpPartialEqClock
+  assert_fields_are_eq := name.Clock.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::name::{impl core::cmp::Eq for exact::name::Interest}::assert_fields_are_eq]:
+    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Interest.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : name.Interest) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::Interest}]
+    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Interest.Insts.CoreCmpEq : core.cmp.Eq name.Interest := {
+  partialEqInst := name.Interest.Insts.CoreCmpPartialEqInterest
+  assert_fields_are_eq := name.Interest.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::name::{impl core::cmp::Eq for exact::name::MarginGroup}::assert_fields_are_eq]:
+    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.MarginGroup.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : name.MarginGroup) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::MarginGroup}]
+    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.MarginGroup.Insts.CoreCmpEq : core.cmp.Eq name.MarginGroup := {
+  partialEqInst := name.MarginGroup.Insts.CoreCmpPartialEqMarginGroup
+  assert_fields_are_eq := name.MarginGroup.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::name::{impl core::cmp::Eq for exact::name::Party}::assert_fields_are_eq]:
+    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Party.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : name.Party) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::Party}]
+    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Party.Insts.CoreCmpEq : core.cmp.Eq name.Party := {
+  partialEqInst := name.Party.Insts.CoreCmpPartialEqParty
+  assert_fields_are_eq := name.Party.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::name::{impl core::cmp::Eq for exact::name::Protocol}::assert_fields_are_eq]:
+    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Protocol.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : name.Protocol) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::Protocol}]
+    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Protocol.Insts.CoreCmpEq : core.cmp.Eq name.Protocol := {
+  partialEqInst := name.Protocol.Insts.CoreCmpPartialEqProtocol
+  assert_fields_are_eq := name.Protocol.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::name::{impl core::cmp::Eq for exact::name::Quantity}::assert_fields_are_eq]:
+    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Quantity.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : name.Quantity) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::Quantity}]
+    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Quantity.Insts.CoreCmpEq : core.cmp.Eq name.Quantity := {
+  partialEqInst := name.Quantity.Insts.CoreCmpPartialEqQuantity
+  assert_fields_are_eq := name.Quantity.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::name::{impl core::cmp::PartialEq<exact::name::Registry> for exact::name::Registry}::eq]:
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Registry.Insts.CoreCmpPartialEqRegistry.eq
+  (self : name.Registry) (other : name.Registry) : Result Bool := do
+  name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.id other.id
+
+/-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::Registry> for exact::name::Registry}]
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Registry.Insts.CoreCmpPartialEqRegistry : core.cmp.PartialEq
+  name.Registry name.Registry := {
+  eq := name.Registry.Insts.CoreCmpPartialEqRegistry.eq
+}
+
+/-- [exact::name::{impl core::cmp::Eq for exact::name::Registry}::assert_fields_are_eq]:
+    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Registry.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : name.Registry) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::Registry}]
+    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Registry.Insts.CoreCmpEq : core.cmp.Eq name.Registry := {
+  partialEqInst := name.Registry.Insts.CoreCmpPartialEqRegistry
+  assert_fields_are_eq := name.Registry.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::name::{impl core::cmp::Eq for exact::name::Role}::assert_fields_are_eq]:
+    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Role.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : name.Role) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::Role}]
+    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Role.Insts.CoreCmpEq : core.cmp.Eq name.Role := {
+  partialEqInst := name.Role.Insts.CoreCmpPartialEqRole
+  assert_fields_are_eq := name.Role.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::name::{impl core::cmp::Eq for exact::name::Source}::assert_fields_are_eq]:
+    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Source.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : name.Source) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::Source}]
+    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Source.Insts.CoreCmpEq : core.cmp.Eq name.Source := {
+  partialEqInst := name.Source.Insts.CoreCmpPartialEqSource
+  assert_fields_are_eq := name.Source.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::name::{impl core::cmp::Eq for exact::name::State}::assert_fields_are_eq]:
+    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.State.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : name.State) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::State}]
+    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.State.Insts.CoreCmpEq : core.cmp.Eq name.State := {
+  partialEqInst := name.State.Insts.CoreCmpPartialEqState
+  assert_fields_are_eq := name.State.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::name::{impl core::cmp::Eq for exact::name::Step}::assert_fields_are_eq]:
+    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Step.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : name.Step) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::Step}]
+    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Step.Insts.CoreCmpEq : core.cmp.Eq name.Step := {
+  partialEqInst := name.Step.Insts.CoreCmpPartialEqStep
+  assert_fields_are_eq := name.Step.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::Agreement}]
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Agreement.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq name.Agreement := {
+}
+
+/-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::Asset}]
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Asset.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq name.Asset := {
+}
+
+/-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::Clock}]
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Clock.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq name.Clock := {
+}
+
+/-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::Interest}]
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Interest.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq name.Interest := {
+}
+
+/-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::MarginGroup}]
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.MarginGroup.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq name.MarginGroup := {
+}
+
+/-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::Party}]
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Party.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq name.Party := {
+}
+
+/-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::Protocol}]
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Protocol.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq name.Protocol := {
+}
+
+/-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::Quantity}]
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Quantity.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq name.Quantity := {
+}
+
+/-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::Registry}]
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Registry.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq name.Registry := {
+}
+
+/-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::Role}]
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Role.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq name.Role := {
+}
+
+/-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::Source}]
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Source.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq name.Source := {
+}
+
+/-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::State}]
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.State.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq name.State := {
+}
+
+/-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::Step}]
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Step.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq name.Step := {
+}
+
+/-- [exact::name::{impl core::clone::Clone for exact::name::Occurrence}::clone]:
+    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Occurrence.Insts.CoreCloneClone.clone
+  (self : name.Occurrence) : Result name.Occurrence := do
+  let s ← name.Scoped.Insts.CoreCloneClone.clone self.id
+  ok { id := s }
+
+/-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::Occurrence}]
+    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Occurrence.Insts.CoreCloneClone : core.clone.Clone name.Occurrence
+  := {
+  clone := name.Occurrence.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::name::{impl core::cmp::PartialEq<exact::name::Occurrence> for exact::name::Occurrence}::eq]:
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Occurrence.Insts.CoreCmpPartialEqOccurrence.eq
+  (self : name.Occurrence) (other : name.Occurrence) : Result Bool := do
+  name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.id other.id
+
+/-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::Occurrence> for exact::name::Occurrence}]
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Occurrence.Insts.CoreCmpPartialEqOccurrence : core.cmp.PartialEq
+  name.Occurrence name.Occurrence := {
+  eq := name.Occurrence.Insts.CoreCmpPartialEqOccurrence.eq
+}
+
+/-- [exact::name::{impl core::cmp::Eq for exact::name::Occurrence}::assert_fields_are_eq]:
+    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Visibility: public -/
+def name.Occurrence.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : name.Occurrence) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::Occurrence}]
+    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Occurrence.Insts.CoreCmpEq : core.cmp.Eq name.Occurrence := {
+  partialEqInst := name.Occurrence.Insts.CoreCmpPartialEqOccurrence
+  assert_fields_are_eq := name.Occurrence.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::Occurrence}]
+    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+@[reducible]
+def name.Occurrence.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq name.Occurrence := {
+}
 
 /-- [exact::num::{impl core::clone::Clone for exact::num::Cmp}::clone]:
-    Source: 'exact/src/num.rs', lines 18:9-18:14
+    Source: 'exact/src/num.rs', lines 37:9-37:14
     Visibility: public -/
 def num.Cmp.Insts.CoreCloneClone.clone (self : num.Cmp) : Result num.Cmp := do
   ok self
 
 /-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::Cmp}]
-    Source: 'exact/src/num.rs', lines 18:9-18:14 -/
+    Source: 'exact/src/num.rs', lines 37:9-37:14 -/
 @[reducible]
 def num.Cmp.Insts.CoreCloneClone : core.clone.Clone num.Cmp := {
   clone := num.Cmp.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [exact::num::{impl core::marker::Copy for exact::num::Cmp}]
-    Source: 'exact/src/num.rs', lines 18:16-18:20 -/
+    Source: 'exact/src/num.rs', lines 37:16-37:20 -/
 @[reducible]
 def num.Cmp.Insts.CoreMarkerCopy : core.marker.Copy num.Cmp := {
   cloneInst := num.Cmp.Insts.CoreCloneClone
 }
 
 /-- [exact::num::{impl core::cmp::PartialEq<exact::num::Cmp> for exact::num::Cmp}::eq]:
-    Source: 'exact/src/num.rs', lines 18:22-18:31
+    Source: 'exact/src/num.rs', lines 37:22-37:31
     Visibility: public -/
 def num.Cmp.Insts.CoreCmpPartialEqCmp.eq
   (self : num.Cmp) (other : num.Cmp) : Result Bool := do
@@ -5937,21 +8995,21 @@ def num.Cmp.Insts.CoreCmpPartialEqCmp.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [exact::num::{impl core::cmp::PartialEq<exact::num::Cmp> for exact::num::Cmp}]
-    Source: 'exact/src/num.rs', lines 18:22-18:31 -/
+    Source: 'exact/src/num.rs', lines 37:22-37:31 -/
 @[reducible]
 def num.Cmp.Insts.CoreCmpPartialEqCmp : core.cmp.PartialEq num.Cmp num.Cmp := {
   eq := num.Cmp.Insts.CoreCmpPartialEqCmp.eq
 }
 
 /-- Trait implementation: [exact::num::{impl core::marker::StructuralPartialEq for exact::num::Cmp}]
-    Source: 'exact/src/num.rs', lines 18:22-18:31 -/
+    Source: 'exact/src/num.rs', lines 37:22-37:31 -/
 @[reducible]
 def num.Cmp.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq num.Cmp := {
 }
 
 /-- Trait implementation: [exact::num::{impl core::cmp::Eq for exact::num::Cmp}]
-    Source: 'exact/src/num.rs', lines 18:33-18:35 -/
+    Source: 'exact/src/num.rs', lines 37:33-37:35 -/
 @[reducible]
 impl_def num.Cmp.Insts.CoreCmpEq : core.cmp.Eq num.Cmp := {
   partialEqInst := num.Cmp.Insts.CoreCmpPartialEqCmp
@@ -5960,36 +9018,28 @@ impl_def num.Cmp.Insts.CoreCmpEq : core.cmp.Eq num.Cmp := {
 }
 
 /-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::Sign}]
-    Source: 'exact/src/num.rs', lines 26:9-26:14 -/
+    Source: 'exact/src/num.rs', lines 45:9-45:14 -/
 @[reducible]
 def num.Sign.Insts.CoreCloneClone : core.clone.Clone num.Sign := {
   clone := num.Sign.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [exact::num::{impl core::marker::Copy for exact::num::Sign}]
-    Source: 'exact/src/num.rs', lines 26:16-26:20 -/
+    Source: 'exact/src/num.rs', lines 45:16-45:20 -/
 @[reducible]
 def num.Sign.Insts.CoreMarkerCopy : core.marker.Copy num.Sign := {
   cloneInst := num.Sign.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [exact::num::{impl core::cmp::PartialEq<exact::num::Sign> for exact::num::Sign}]
-    Source: 'exact/src/num.rs', lines 26:22-26:31 -/
-@[reducible]
-def num.Sign.Insts.CoreCmpPartialEqSign : core.cmp.PartialEq num.Sign num.Sign
-  := {
-  eq := num.Sign.Insts.CoreCmpPartialEqSign.eq
-}
-
 /-- Trait implementation: [exact::num::{impl core::marker::StructuralPartialEq for exact::num::Sign}]
-    Source: 'exact/src/num.rs', lines 26:22-26:31 -/
+    Source: 'exact/src/num.rs', lines 45:22-45:31 -/
 @[reducible]
 def num.Sign.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq num.Sign := {
 }
 
 /-- Trait implementation: [exact::num::{impl core::cmp::Eq for exact::num::Sign}]
-    Source: 'exact/src/num.rs', lines 26:33-26:35 -/
+    Source: 'exact/src/num.rs', lines 45:33-45:35 -/
 @[reducible]
 impl_def num.Sign.Insts.CoreCmpEq : core.cmp.Eq num.Sign := {
   partialEqInst := num.Sign.Insts.CoreCmpPartialEqSign
@@ -5998,28 +9048,28 @@ impl_def num.Sign.Insts.CoreCmpEq : core.cmp.Eq num.Sign := {
 }
 
 /-- [exact::num::{impl core::clone::Clone for exact::num::U128Parts}::clone]:
-    Source: 'exact/src/num.rs', lines 51:9-51:14
+    Source: 'exact/src/num.rs', lines 71:9-71:14
     Visibility: public -/
 def num.U128Parts.Insts.CoreCloneClone.clone
   (self : num.U128Parts) : Result num.U128Parts := do
   ok self
 
 /-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::U128Parts}]
-    Source: 'exact/src/num.rs', lines 51:9-51:14 -/
+    Source: 'exact/src/num.rs', lines 71:9-71:14 -/
 @[reducible]
 def num.U128Parts.Insts.CoreCloneClone : core.clone.Clone num.U128Parts := {
   clone := num.U128Parts.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [exact::num::{impl core::marker::Copy for exact::num::U128Parts}]
-    Source: 'exact/src/num.rs', lines 51:16-51:20 -/
+    Source: 'exact/src/num.rs', lines 71:16-71:20 -/
 @[reducible]
 def num.U128Parts.Insts.CoreMarkerCopy : core.marker.Copy num.U128Parts := {
   cloneInst := num.U128Parts.Insts.CoreCloneClone
 }
 
 /-- [exact::num::{impl core::cmp::PartialEq<exact::num::U128Parts> for exact::num::U128Parts}::eq]:
-    Source: 'exact/src/num.rs', lines 51:22-51:31
+    Source: 'exact/src/num.rs', lines 71:22-71:31
     Visibility: public -/
 def num.U128Parts.Insts.CoreCmpPartialEqU128Parts.eq
   (self : num.U128Parts) (other : num.U128Parts) : Result Bool := do
@@ -6028,7 +9078,7 @@ def num.U128Parts.Insts.CoreCmpPartialEqU128Parts.eq
   else ok false
 
 /-- Trait implementation: [exact::num::{impl core::cmp::PartialEq<exact::num::U128Parts> for exact::num::U128Parts}]
-    Source: 'exact/src/num.rs', lines 51:22-51:31 -/
+    Source: 'exact/src/num.rs', lines 71:22-71:31 -/
 @[reducible]
 def num.U128Parts.Insts.CoreCmpPartialEqU128Parts : core.cmp.PartialEq
   num.U128Parts num.U128Parts := {
@@ -6036,57 +9086,72 @@ def num.U128Parts.Insts.CoreCmpPartialEqU128Parts : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::num::{impl core::marker::StructuralPartialEq for exact::num::U128Parts}]
-    Source: 'exact/src/num.rs', lines 51:22-51:31 -/
+    Source: 'exact/src/num.rs', lines 71:22-71:31 -/
 @[reducible]
 def num.U128Parts.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq num.U128Parts := {
 }
 
 /-- [exact::num::{impl core::cmp::Eq for exact::num::U128Parts}::assert_fields_are_eq]:
-    Source: 'exact/src/num.rs', lines 51:33-51:35
+    Source: 'exact/src/num.rs', lines 71:33-71:35
     Visibility: public -/
 def num.U128Parts.Insts.CoreCmpEq.assert_fields_are_eq
   (self : num.U128Parts) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::num::{impl core::cmp::Eq for exact::num::U128Parts}]
-    Source: 'exact/src/num.rs', lines 51:33-51:35 -/
+    Source: 'exact/src/num.rs', lines 71:33-71:35 -/
 @[reducible]
 def num.U128Parts.Insts.CoreCmpEq : core.cmp.Eq num.U128Parts := {
   partialEqInst := num.U128Parts.Insts.CoreCmpPartialEqU128Parts
   assert_fields_are_eq := num.U128Parts.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
-/-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::Mag}]
-    Source: 'exact/src/num.rs', lines 77:9-77:14 -/
+/-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::Limbs}]
+    Source: 'exact/src/num.rs', lines 114:9-114:14 -/
 @[reducible]
-def num.Mag.Insts.CoreCloneClone : core.clone.Clone num.Mag := {
-  clone := num.Mag.Insts.CoreCloneClone.clone
+def num.Limbs.Insts.CoreCloneClone : core.clone.Clone num.Limbs := {
+  clone := num.Limbs.Insts.CoreCloneClone.clone
 }
 
-/-- Trait implementation: [exact::num::{impl core::cmp::PartialEq<exact::num::Mag> for exact::num::Mag}]
-    Source: 'exact/src/num.rs', lines 77:16-77:25 -/
+/-- Trait implementation: [exact::num::{impl core::marker::StructuralPartialEq for exact::num::Limbs}]
+    Source: 'exact/src/num.rs', lines 114:16-114:25 -/
 @[reducible]
-def num.Mag.Insts.CoreCmpPartialEqMag : core.cmp.PartialEq num.Mag num.Mag := {
-  eq := num.Mag.Insts.CoreCmpPartialEqMag.eq
+def num.Limbs.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq num.Limbs := {
+}
+
+/-- [exact::num::{impl core::cmp::Eq for exact::num::Limbs}::assert_fields_are_eq]:
+    Source: 'exact/src/num.rs', lines 114:27-114:29
+    Visibility: public -/
+def num.Limbs.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : num.Limbs) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::num::{impl core::cmp::Eq for exact::num::Limbs}]
+    Source: 'exact/src/num.rs', lines 114:27-114:29 -/
+@[reducible]
+def num.Limbs.Insts.CoreCmpEq : core.cmp.Eq num.Limbs := {
+  partialEqInst := num.Limbs.Insts.CoreCmpPartialEqLimbs
+  assert_fields_are_eq := num.Limbs.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
 /-- Trait implementation: [exact::num::{impl core::marker::StructuralPartialEq for exact::num::Mag}]
-    Source: 'exact/src/num.rs', lines 77:16-77:25 -/
+    Source: 'exact/src/num.rs', lines 120:16-120:25 -/
 @[reducible]
 def num.Mag.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq num.Mag := {
 }
 
 /-- [exact::num::{impl core::cmp::Eq for exact::num::Mag}::assert_fields_are_eq]:
-    Source: 'exact/src/num.rs', lines 77:27-77:29
+    Source: 'exact/src/num.rs', lines 120:27-120:29
     Visibility: public -/
 def num.Mag.Insts.CoreCmpEq.assert_fields_are_eq
   (self : num.Mag) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::num::{impl core::cmp::Eq for exact::num::Mag}]
-    Source: 'exact/src/num.rs', lines 77:27-77:29 -/
+    Source: 'exact/src/num.rs', lines 120:27-120:29 -/
 @[reducible]
 def num.Mag.Insts.CoreCmpEq : core.cmp.Eq num.Mag := {
   partialEqInst := num.Mag.Insts.CoreCmpPartialEqMag
@@ -6094,7 +9159,7 @@ def num.Mag.Insts.CoreCmpEq : core.cmp.Eq num.Mag := {
 }
 
 /-- [exact::num::{impl core::clone::Clone for exact::num::DivRem}::clone]:
-    Source: 'exact/src/num.rs', lines 84:9-84:14
+    Source: 'exact/src/num.rs', lines 127:9-127:14
     Visibility: public -/
 def num.DivRem.Insts.CoreCloneClone.clone
   (self : num.DivRem) : Result num.DivRem := do
@@ -6103,14 +9168,14 @@ def num.DivRem.Insts.CoreCloneClone.clone
   ok { quot := m, rem := m1 }
 
 /-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::DivRem}]
-    Source: 'exact/src/num.rs', lines 84:9-84:14 -/
+    Source: 'exact/src/num.rs', lines 127:9-127:14 -/
 @[reducible]
 def num.DivRem.Insts.CoreCloneClone : core.clone.Clone num.DivRem := {
   clone := num.DivRem.Insts.CoreCloneClone.clone
 }
 
 /-- [exact::num::{impl core::cmp::PartialEq<exact::num::DivRem> for exact::num::DivRem}::eq]:
-    Source: 'exact/src/num.rs', lines 84:16-84:25
+    Source: 'exact/src/num.rs', lines 127:16-127:25
     Visibility: public -/
 def num.DivRem.Insts.CoreCmpPartialEqDivRem.eq
   (self : num.DivRem) (other : num.DivRem) : Result Bool := do
@@ -6120,7 +9185,7 @@ def num.DivRem.Insts.CoreCmpPartialEqDivRem.eq
   else ok false
 
 /-- Trait implementation: [exact::num::{impl core::cmp::PartialEq<exact::num::DivRem> for exact::num::DivRem}]
-    Source: 'exact/src/num.rs', lines 84:16-84:25 -/
+    Source: 'exact/src/num.rs', lines 127:16-127:25 -/
 @[reducible]
 def num.DivRem.Insts.CoreCmpPartialEqDivRem : core.cmp.PartialEq num.DivRem
   num.DivRem := {
@@ -6128,114 +9193,50 @@ def num.DivRem.Insts.CoreCmpPartialEqDivRem : core.cmp.PartialEq num.DivRem
 }
 
 /-- Trait implementation: [exact::num::{impl core::marker::StructuralPartialEq for exact::num::DivRem}]
-    Source: 'exact/src/num.rs', lines 84:16-84:25 -/
+    Source: 'exact/src/num.rs', lines 127:16-127:25 -/
 @[reducible]
 def num.DivRem.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq num.DivRem := {
 }
 
 /-- [exact::num::{impl core::cmp::Eq for exact::num::DivRem}::assert_fields_are_eq]:
-    Source: 'exact/src/num.rs', lines 84:27-84:29
+    Source: 'exact/src/num.rs', lines 127:27-127:29
     Visibility: public -/
 def num.DivRem.Insts.CoreCmpEq.assert_fields_are_eq
   (self : num.DivRem) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::num::{impl core::cmp::Eq for exact::num::DivRem}]
-    Source: 'exact/src/num.rs', lines 84:27-84:29 -/
+    Source: 'exact/src/num.rs', lines 127:27-127:29 -/
 @[reducible]
 def num.DivRem.Insts.CoreCmpEq : core.cmp.Eq num.DivRem := {
   partialEqInst := num.DivRem.Insts.CoreCmpPartialEqDivRem
   assert_fields_are_eq := num.DivRem.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
-/-- [exact::num::{impl core::clone::Clone for exact::num::SignedDiff}::clone]:
-    Source: 'exact/src/num.rs', lines 91:9-91:14
-    Visibility: public -/
-def num.SignedDiff.Insts.CoreCloneClone.clone
-  (self : num.SignedDiff) : Result num.SignedDiff := do
-  let s ← num.Sign.Insts.CoreCloneClone.clone self.sign
-  let m ← num.Mag.Insts.CoreCloneClone.clone self.mag
-  ok { sign := s, mag := m }
-
-/-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::SignedDiff}]
-    Source: 'exact/src/num.rs', lines 91:9-91:14 -/
-@[reducible]
-def num.SignedDiff.Insts.CoreCloneClone : core.clone.Clone num.SignedDiff := {
-  clone := num.SignedDiff.Insts.CoreCloneClone.clone
-}
-
-/-- [exact::num::{impl core::cmp::PartialEq<exact::num::SignedDiff> for exact::num::SignedDiff}::eq]:
-    Source: 'exact/src/num.rs', lines 91:16-91:25
-    Visibility: public -/
-def num.SignedDiff.Insts.CoreCmpPartialEqSignedDiff.eq
-  (self : num.SignedDiff) (other : num.SignedDiff) : Result Bool := do
-  let b ← num.Sign.Insts.CoreCmpPartialEqSign.eq self.sign other.sign
-  if b
-  then num.Mag.Insts.CoreCmpPartialEqMag.eq self.mag other.mag
-  else ok false
-
-/-- Trait implementation: [exact::num::{impl core::cmp::PartialEq<exact::num::SignedDiff> for exact::num::SignedDiff}]
-    Source: 'exact/src/num.rs', lines 91:16-91:25 -/
-@[reducible]
-def num.SignedDiff.Insts.CoreCmpPartialEqSignedDiff : core.cmp.PartialEq
-  num.SignedDiff num.SignedDiff := {
-  eq := num.SignedDiff.Insts.CoreCmpPartialEqSignedDiff.eq
-}
-
-/-- Trait implementation: [exact::num::{impl core::marker::StructuralPartialEq for exact::num::SignedDiff}]
-    Source: 'exact/src/num.rs', lines 91:16-91:25 -/
-@[reducible]
-def num.SignedDiff.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq num.SignedDiff := {
-}
-
-/-- [exact::num::{impl core::cmp::Eq for exact::num::SignedDiff}::assert_fields_are_eq]:
-    Source: 'exact/src/num.rs', lines 91:27-91:29
-    Visibility: public -/
-def num.SignedDiff.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : num.SignedDiff) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::num::{impl core::cmp::Eq for exact::num::SignedDiff}]
-    Source: 'exact/src/num.rs', lines 91:27-91:29 -/
-@[reducible]
-def num.SignedDiff.Insts.CoreCmpEq : core.cmp.Eq num.SignedDiff := {
-  partialEqInst := num.SignedDiff.Insts.CoreCmpPartialEqSignedDiff
-  assert_fields_are_eq := num.SignedDiff.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
 /-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::PosMag}]
-    Source: 'exact/src/num.rs', lines 527:9-527:14 -/
+    Source: 'exact/src/num.rs', lines 505:9-505:14 -/
 @[reducible]
 def num.PosMag.Insts.CoreCloneClone : core.clone.Clone num.PosMag := {
   clone := num.PosMag.Insts.CoreCloneClone.clone
 }
 
-/-- Trait implementation: [exact::num::{impl core::cmp::PartialEq<exact::num::PosMag> for exact::num::PosMag}]
-    Source: 'exact/src/num.rs', lines 527:16-527:25 -/
-@[reducible]
-def num.PosMag.Insts.CoreCmpPartialEqPosMag : core.cmp.PartialEq num.PosMag
-  num.PosMag := {
-  eq := num.PosMag.Insts.CoreCmpPartialEqPosMag.eq
-}
-
 /-- Trait implementation: [exact::num::{impl core::marker::StructuralPartialEq for exact::num::PosMag}]
-    Source: 'exact/src/num.rs', lines 527:16-527:25 -/
+    Source: 'exact/src/num.rs', lines 505:16-505:25 -/
 @[reducible]
 def num.PosMag.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq num.PosMag := {
 }
 
 /-- [exact::num::{impl core::cmp::Eq for exact::num::PosMag}::assert_fields_are_eq]:
-    Source: 'exact/src/num.rs', lines 527:27-527:29
+    Source: 'exact/src/num.rs', lines 505:27-505:29
     Visibility: public -/
 def num.PosMag.Insts.CoreCmpEq.assert_fields_are_eq
   (self : num.PosMag) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::num::{impl core::cmp::Eq for exact::num::PosMag}]
-    Source: 'exact/src/num.rs', lines 527:27-527:29 -/
+    Source: 'exact/src/num.rs', lines 505:27-505:29 -/
 @[reducible]
 def num.PosMag.Insts.CoreCmpEq : core.cmp.Eq num.PosMag := {
   partialEqInst := num.PosMag.Insts.CoreCmpPartialEqPosMag
@@ -6243,7 +9244,7 @@ def num.PosMag.Insts.CoreCmpEq : core.cmp.Eq num.PosMag := {
 }
 
 /-- [exact::num::{exact::num::PosMag}::from_u64]:
-    Source: 'exact/src/num.rs', lines 538:4-546:5
+    Source: 'exact/src/num.rs', lines 524:4-532:5
     Visibility: public -/
 def num.PosMag.from_u64 (value : Std.U64) : Result (Option num.PosMag) := do
   if value = 0#u64
@@ -6251,178 +9252,1302 @@ def num.PosMag.from_u64 (value : Std.U64) : Result (Option num.PosMag) := do
   else let m ← num.Mag.from_u64 value
        ok (some { mag := m })
 
-/-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::Q}]
-    Source: 'exact/src/num.rs', lines 570:9-570:14 -/
+/-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::Int}]
+    Source: 'exact/src/num.rs', lines 575:9-575:14 -/
 @[reducible]
-def num.Q.Insts.CoreCloneClone : core.clone.Clone num.Q := {
-  clone := num.Q.Insts.CoreCloneClone.clone
+def num.Int.Insts.CoreCloneClone : core.clone.Clone num.Int := {
+  clone := num.Int.Insts.CoreCloneClone.clone
 }
 
+/-- Trait implementation: [exact::num::{impl core::marker::StructuralPartialEq for exact::num::Int}]
+    Source: 'exact/src/num.rs', lines 575:16-575:25 -/
+@[reducible]
+def num.Int.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq num.Int := {
+}
+
+/-- [exact::num::{impl core::cmp::Eq for exact::num::Int}::assert_fields_are_eq]:
+    Source: 'exact/src/num.rs', lines 575:27-575:29
+    Visibility: public -/
+def num.Int.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : num.Int) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::num::{impl core::cmp::Eq for exact::num::Int}]
+    Source: 'exact/src/num.rs', lines 575:27-575:29 -/
+@[reducible]
+def num.Int.Insts.CoreCmpEq : core.cmp.Eq num.Int := {
+  partialEqInst := num.Int.Insts.CoreCmpPartialEqInt
+  assert_fields_are_eq := num.Int.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::PosQ}]
+    Source: 'exact/src/num.rs', lines 654:9-654:14 -/
+@[reducible]
+def num.PosQ.Insts.CoreCloneClone : core.clone.Clone num.PosQ := {
+  clone := num.PosQ.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::num::{impl core::marker::StructuralPartialEq for exact::num::PosQ}]
+    Source: 'exact/src/num.rs', lines 654:16-654:25 -/
+@[reducible]
+def num.PosQ.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq num.PosQ := {
+}
+
+/-- [exact::num::{impl core::cmp::Eq for exact::num::PosQ}::assert_fields_are_eq]:
+    Source: 'exact/src/num.rs', lines 654:27-654:29
+    Visibility: public -/
+def num.PosQ.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : num.PosQ) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::num::{impl core::cmp::Eq for exact::num::PosQ}]
+    Source: 'exact/src/num.rs', lines 654:27-654:29 -/
+@[reducible]
+def num.PosQ.Insts.CoreCmpEq : core.cmp.Eq num.PosQ := {
+  partialEqInst := num.PosQ.Insts.CoreCmpPartialEqPosQ
+  assert_fields_are_eq := num.PosQ.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::num::{exact::num::PosQ}::one]:
+    Source: 'exact/src/num.rs', lines 775:4-777:5
+    Visibility: public -/
+def num.PosQ.one : Result num.PosQ := do
+  let pm ← num.PosMag.one
+  num.PosQ.whole pm
+
+/-- [exact::num::{exact::num::PosQ}::unit_fraction]:
+    Source: 'exact/src/num.rs', lines 780:4-785:5
+    Visibility: public -/
+def num.PosQ.unit_fraction (denom : num.PosMag) : Result num.PosQ := do
+  let pm ← num.PosMag.one
+  ok { numer := pm, denom }
+
+/-- [exact::num::{exact::num::PosQ}::to_q]:
+    Source: 'exact/src/num.rs', lines 813:4-818:5
+    Visibility: public -/
+def num.PosQ.to_q (self : num.PosQ) : Result num.Q := do
+  let pq ← num.PosQ.Insts.CoreCloneClone.clone self
+  ok (num.Q.Of num.Sign.Pos pq)
+
 /-- Trait implementation: [exact::num::{impl core::marker::StructuralPartialEq for exact::num::Q}]
-    Source: 'exact/src/num.rs', lines 570:16-570:25 -/
+    Source: 'exact/src/num.rs', lines 822:16-822:25 -/
 @[reducible]
 def num.Q.Insts.CoreMarkerStructuralPartialEq : core.marker.StructuralPartialEq
   num.Q := {
 }
 
 /-- [exact::num::{impl core::cmp::Eq for exact::num::Q}::assert_fields_are_eq]:
-    Source: 'exact/src/num.rs', lines 570:27-570:29
+    Source: 'exact/src/num.rs', lines 822:27-822:29
     Visibility: public -/
 def num.Q.Insts.CoreCmpEq.assert_fields_are_eq
   (self : num.Q) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::num::{impl core::cmp::Eq for exact::num::Q}]
-    Source: 'exact/src/num.rs', lines 570:27-570:29 -/
+    Source: 'exact/src/num.rs', lines 822:27-822:29 -/
 @[reducible]
 def num.Q.Insts.CoreCmpEq : core.cmp.Eq num.Q := {
   partialEqInst := num.Q.Insts.CoreCmpPartialEqQ
   assert_fields_are_eq := num.Q.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
-/-- [exact::num::{impl core::clone::Clone for exact::num::SignedInt}::clone]:
-    Source: 'exact/src/num.rs', lines 578:9-578:14
+/-- [exact::num::{impl core::clone::Clone for exact::num::Part}::clone]:
+    Source: 'exact/src/num.rs', lines 829:9-829:14
     Visibility: public -/
-def num.SignedInt.Insts.CoreCloneClone.clone
-  (self : num.SignedInt) : Result num.SignedInt := do
-  let s ← num.Sign.Insts.CoreCloneClone.clone self.sign
-  let m ← num.Mag.Insts.CoreCloneClone.clone self.mag
-  ok { sign := s, mag := m }
+def num.Part.Insts.CoreCloneClone.clone
+  (self : num.Part) : Result num.Part := do
+  ok self
 
-/-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::SignedInt}]
-    Source: 'exact/src/num.rs', lines 578:9-578:14 -/
+/-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::Part}]
+    Source: 'exact/src/num.rs', lines 829:9-829:14 -/
 @[reducible]
-def num.SignedInt.Insts.CoreCloneClone : core.clone.Clone num.SignedInt := {
-  clone := num.SignedInt.Insts.CoreCloneClone.clone
+def num.Part.Insts.CoreCloneClone : core.clone.Clone num.Part := {
+  clone := num.Part.Insts.CoreCloneClone.clone
 }
 
-/-- [exact::num::{impl core::cmp::PartialEq<exact::num::SignedInt> for exact::num::SignedInt}::eq]:
-    Source: 'exact/src/num.rs', lines 578:16-578:25
-    Visibility: public -/
-def num.SignedInt.Insts.CoreCmpPartialEqSignedInt.eq
-  (self : num.SignedInt) (other : num.SignedInt) : Result Bool := do
-  let b ← num.Sign.Insts.CoreCmpPartialEqSign.eq self.sign other.sign
-  if b
-  then num.Mag.Insts.CoreCmpPartialEqMag.eq self.mag other.mag
-  else ok false
-
-/-- Trait implementation: [exact::num::{impl core::cmp::PartialEq<exact::num::SignedInt> for exact::num::SignedInt}]
-    Source: 'exact/src/num.rs', lines 578:16-578:25 -/
+/-- Trait implementation: [exact::num::{impl core::marker::Copy for exact::num::Part}]
+    Source: 'exact/src/num.rs', lines 829:16-829:20 -/
 @[reducible]
-def num.SignedInt.Insts.CoreCmpPartialEqSignedInt : core.cmp.PartialEq
-  num.SignedInt num.SignedInt := {
-  eq := num.SignedInt.Insts.CoreCmpPartialEqSignedInt.eq
+def num.Part.Insts.CoreMarkerCopy : core.marker.Copy num.Part := {
+  cloneInst := num.Part.Insts.CoreCloneClone
 }
 
-/-- Trait implementation: [exact::num::{impl core::marker::StructuralPartialEq for exact::num::SignedInt}]
-    Source: 'exact/src/num.rs', lines 578:16-578:25 -/
-@[reducible]
-def num.SignedInt.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq num.SignedInt := {
-}
-
-/-- [exact::num::{impl core::cmp::Eq for exact::num::SignedInt}::assert_fields_are_eq]:
-    Source: 'exact/src/num.rs', lines 578:27-578:29
+/-- [exact::num::{impl core::cmp::PartialEq<exact::num::Part> for exact::num::Part}::eq]:
+    Source: 'exact/src/num.rs', lines 829:22-829:31
     Visibility: public -/
-def num.SignedInt.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : num.SignedInt) : Result Unit := do
-  ok ()
+def num.Part.Insts.CoreCmpPartialEqPart.eq
+  (self : num.Part) (other : num.Part) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
 
-/-- Trait implementation: [exact::num::{impl core::cmp::Eq for exact::num::SignedInt}]
-    Source: 'exact/src/num.rs', lines 578:27-578:29 -/
+/-- Trait implementation: [exact::num::{impl core::cmp::PartialEq<exact::num::Part> for exact::num::Part}]
+    Source: 'exact/src/num.rs', lines 829:22-829:31 -/
 @[reducible]
-def num.SignedInt.Insts.CoreCmpEq : core.cmp.Eq num.SignedInt := {
-  partialEqInst := num.SignedInt.Insts.CoreCmpPartialEqSignedInt
-  assert_fields_are_eq := num.SignedInt.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
-/-- [exact::num::{impl core::clone::Clone for exact::num::FloorDecomp}::clone]:
-    Source: 'exact/src/num.rs', lines 629:9-629:14
-    Visibility: public -/
-def num.FloorDecomp.Insts.CoreCloneClone.clone
-  (self : num.FloorDecomp) : Result num.FloorDecomp := do
-  let si ← num.SignedInt.Insts.CoreCloneClone.clone self.floor
-  let m ← num.Mag.Insts.CoreCloneClone.clone self.rem
-  let pm ← num.PosMag.Insts.CoreCloneClone.clone self.den
-  ok { floor := si, rem := m, den := pm }
-
-/-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::FloorDecomp}]
-    Source: 'exact/src/num.rs', lines 629:9-629:14 -/
-@[reducible]
-def num.FloorDecomp.Insts.CoreCloneClone : core.clone.Clone num.FloorDecomp
+def num.Part.Insts.CoreCmpPartialEqPart : core.cmp.PartialEq num.Part num.Part
   := {
-  clone := num.FloorDecomp.Insts.CoreCloneClone.clone
+  eq := num.Part.Insts.CoreCmpPartialEqPart.eq
 }
 
-/-- [exact::num::{impl core::cmp::PartialEq<exact::num::FloorDecomp> for exact::num::FloorDecomp}::eq]:
-    Source: 'exact/src/num.rs', lines 629:16-629:25
+/-- Trait implementation: [exact::num::{impl core::marker::StructuralPartialEq for exact::num::Part}]
+    Source: 'exact/src/num.rs', lines 829:22-829:31 -/
+@[reducible]
+def num.Part.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq num.Part := {
+}
+
+/-- Trait implementation: [exact::num::{impl core::cmp::Eq for exact::num::Part}]
+    Source: 'exact/src/num.rs', lines 829:33-829:35 -/
+@[reducible]
+impl_def num.Part.Insts.CoreCmpEq : core.cmp.Eq num.Part := {
+  partialEqInst := num.Part.Insts.CoreCmpPartialEqPart
+  assert_fields_are_eq := core.cmp.Eq.assert_fields_are_eq.default
+    num.Part.Insts.CoreCmpEq
+}
+
+/-- [exact::num::{impl core::clone::Clone for exact::num::Floored}::clone]:
+    Source: 'exact/src/num.rs', lines 842:9-842:14
     Visibility: public -/
-def num.FloorDecomp.Insts.CoreCmpPartialEqFloorDecomp.eq
-  (self : num.FloorDecomp) (other : num.FloorDecomp) : Result Bool := do
-  let b ←
-    num.SignedInt.Insts.CoreCmpPartialEqSignedInt.eq self.floor other.floor
+def num.Floored.Insts.CoreCloneClone.clone
+  (self : num.Floored) : Result num.Floored := do
+  let i ← num.Int.Insts.CoreCloneClone.clone self.floor
+  let p ← num.Part.Insts.CoreCloneClone.clone self.part
+  ok { floor := i, part := p }
+
+/-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::Floored}]
+    Source: 'exact/src/num.rs', lines 842:9-842:14 -/
+@[reducible]
+def num.Floored.Insts.CoreCloneClone : core.clone.Clone num.Floored := {
+  clone := num.Floored.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::num::{impl core::cmp::PartialEq<exact::num::Floored> for exact::num::Floored}::eq]:
+    Source: 'exact/src/num.rs', lines 842:16-842:25
+    Visibility: public -/
+def num.Floored.Insts.CoreCmpPartialEqFloored.eq
+  (self : num.Floored) (other : num.Floored) : Result Bool := do
+  let b ← num.Int.Insts.CoreCmpPartialEqInt.eq self.floor other.floor
   if b
-  then
-    let b1 ← num.Mag.Insts.CoreCmpPartialEqMag.eq self.rem other.rem
-    if b1
-    then num.PosMag.Insts.CoreCmpPartialEqPosMag.eq self.den other.den
-    else ok false
+  then num.Part.Insts.CoreCmpPartialEqPart.eq self.part other.part
   else ok false
 
-/-- Trait implementation: [exact::num::{impl core::cmp::PartialEq<exact::num::FloorDecomp> for exact::num::FloorDecomp}]
-    Source: 'exact/src/num.rs', lines 629:16-629:25 -/
+/-- Trait implementation: [exact::num::{impl core::cmp::PartialEq<exact::num::Floored> for exact::num::Floored}]
+    Source: 'exact/src/num.rs', lines 842:16-842:25 -/
 @[reducible]
-def num.FloorDecomp.Insts.CoreCmpPartialEqFloorDecomp : core.cmp.PartialEq
-  num.FloorDecomp num.FloorDecomp := {
-  eq := num.FloorDecomp.Insts.CoreCmpPartialEqFloorDecomp.eq
+def num.Floored.Insts.CoreCmpPartialEqFloored : core.cmp.PartialEq num.Floored
+  num.Floored := {
+  eq := num.Floored.Insts.CoreCmpPartialEqFloored.eq
 }
 
-/-- Trait implementation: [exact::num::{impl core::marker::StructuralPartialEq for exact::num::FloorDecomp}]
-    Source: 'exact/src/num.rs', lines 629:16-629:25 -/
+/-- Trait implementation: [exact::num::{impl core::marker::StructuralPartialEq for exact::num::Floored}]
+    Source: 'exact/src/num.rs', lines 842:16-842:25 -/
 @[reducible]
-def num.FloorDecomp.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq num.FloorDecomp := {
+def num.Floored.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq num.Floored := {
 }
 
-/-- [exact::num::{impl core::cmp::Eq for exact::num::FloorDecomp}::assert_fields_are_eq]:
-    Source: 'exact/src/num.rs', lines 629:27-629:29
+/-- [exact::num::{impl core::cmp::Eq for exact::num::Floored}::assert_fields_are_eq]:
+    Source: 'exact/src/num.rs', lines 842:27-842:29
     Visibility: public -/
-def num.FloorDecomp.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : num.FloorDecomp) : Result Unit := do
+def num.Floored.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : num.Floored) : Result Unit := do
   ok ()
 
-/-- Trait implementation: [exact::num::{impl core::cmp::Eq for exact::num::FloorDecomp}]
-    Source: 'exact/src/num.rs', lines 629:27-629:29 -/
+/-- Trait implementation: [exact::num::{impl core::cmp::Eq for exact::num::Floored}]
+    Source: 'exact/src/num.rs', lines 842:27-842:29 -/
 @[reducible]
-def num.FloorDecomp.Insts.CoreCmpEq : core.cmp.Eq num.FloorDecomp := {
-  partialEqInst := num.FloorDecomp.Insts.CoreCmpPartialEqFloorDecomp
-  assert_fields_are_eq := num.FloorDecomp.Insts.CoreCmpEq.assert_fields_are_eq
+def num.Floored.Insts.CoreCmpEq : core.cmp.Eq num.Floored := {
+  partialEqInst := num.Floored.Insts.CoreCmpPartialEqFloored
+  assert_fields_are_eq := num.Floored.Insts.CoreCmpEq.assert_fields_are_eq
 }
+
+/-- [exact::num::{exact::num::Q}::one]:
+    Source: 'exact/src/num.rs', lines 864:4-869:5
+    Visibility: public -/
+def num.Q.one : Result num.Q := do
+  let pq ← num.PosQ.one
+  ok (num.Q.Of num.Sign.Pos pq)
 
 /-- [exact::num::{exact::num::Q}::from_u64_ratio]:
-    Source: 'exact/src/num.rs', lines 685:4-687:5
+    Source: 'exact/src/num.rs', lines 880:4-882:5
     Visibility: public -/
 def num.Q.from_u64_ratio
   (sign : num.Sign) (numer : Std.U64) (denom : num.PosMag) : Result num.Q := do
   let m ← num.Mag.from_u64 numer
   num.Q.from_ratio sign m denom
 
-/-- [exact::num::{exact::num::Q}::sign]:
-    Source: 'exact/src/num.rs', lines 689:4-691:5
+/-- [exact::num::{exact::num::Q}::is_positive]:
+    Source: 'exact/src/num.rs', lines 891:4-899:5
     Visibility: public -/
-def num.Q.impl.sign (self : num.Q) : Result num.Sign := do
-  ok self.sign
+def num.Q.is_positive (self : num.Q) : Result Bool := do
+  match self with
+  | num.Q.Zero => ok false
+  | num.Q.Of sign _ =>
+    match sign with
+    | num.Sign.Pos => ok true
+    | num.Sign.Neg => ok false
 
-/-- [exact::num::{exact::num::Q}::num]:
-    Source: 'exact/src/num.rs', lines 693:4-695:5
+/-- [exact::num::{exact::num::Q}::abs]:
+    Source: 'exact/src/num.rs', lines 921:4-929:5
     Visibility: public -/
-def num.Q.num (self : num.Q) : Result num.Mag := do
-  ok self.numer
+def num.Q.abs (self : num.Q) : Result num.Q := do
+  match self with
+  | num.Q.Zero => ok num.Q.Zero
+  | num.Q.Of _ size =>
+    let pq ← num.PosQ.Insts.CoreCloneClone.clone size
+    ok (num.Q.Of num.Sign.Pos pq)
 
-/-- [exact::num::{exact::num::Q}::den]:
-    Source: 'exact/src/num.rs', lines 697:4-699:5
+/-- Trait implementation: [exact::opt::{impl core::clone::Clone for exact::opt::Opt<T>}]
+    Source: 'exact/src/opt.rs', lines 13:9-13:14 -/
+@[reducible]
+def opt.Opt.Insts.CoreCloneClone {T : Type _} (corecloneCloneInst :
+  core.clone.Clone T) : core.clone.Clone (opt.Opt T) := {
+  clone := opt.Opt.Insts.CoreCloneClone.clone corecloneCloneInst
+}
+
+/-- Trait implementation: [exact::opt::{impl core::marker::StructuralPartialEq for exact::opt::Opt<T>}]
+    Source: 'exact/src/opt.rs', lines 13:16-13:25 -/
+@[reducible]
+def opt.Opt.Insts.CoreMarkerStructuralPartialEq {T : Type _}
+  (corecmpPartialEqInst : core.cmp.PartialEq T T) :
+  core.marker.StructuralPartialEq (opt.Opt T) := {
+}
+
+/-- [exact::opt::{impl core::cmp::Eq for exact::opt::Opt<T>}::assert_fields_are_eq]:
+    Source: 'exact/src/opt.rs', lines 13:27-13:29
     Visibility: public -/
-def num.Q.den (self : num.Q) : Result num.PosMag := do
-  ok self.denom
+def opt.Opt.Insts.CoreCmpEq.assert_fields_are_eq
+  {T : Type _} (corecmpEqInst : core.cmp.Eq T) (self : opt.Opt T) :
+  Result Unit
+  := do
+  ok ()
+
+/-- Trait implementation: [exact::opt::{impl core::cmp::Eq for exact::opt::Opt<T>}]
+    Source: 'exact/src/opt.rs', lines 13:27-13:29 -/
+@[reducible]
+def opt.Opt.Insts.CoreCmpEq {T : Type _} (corecmpEqInst : core.cmp.Eq T) :
+  core.cmp.Eq (opt.Opt T) := {
+  partialEqInst := opt.Opt.Insts.CoreCmpPartialEqOpt
+    corecmpEqInst.partialEqInst
+  assert_fields_are_eq := opt.Opt.Insts.CoreCmpEq.assert_fields_are_eq
+    corecmpEqInst
+}
+
+/-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::Digest}]
+    Source: 'exact/src/schema.rs', lines 30:9-30:14 -/
+@[reducible]
+def schema.Digest.Insts.CoreCloneClone : core.clone.Clone schema.Digest := {
+  clone := schema.Digest.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::Digest> for exact::schema::Digest}]
+    Source: 'exact/src/schema.rs', lines 30:16-30:25 -/
+@[reducible]
+def schema.Digest.Insts.CoreCmpPartialEqDigest : core.cmp.PartialEq
+  schema.Digest schema.Digest := {
+  eq := schema.Digest.Insts.CoreCmpPartialEqDigest.eq
+}
+
+/-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::Digest}]
+    Source: 'exact/src/schema.rs', lines 30:16-30:25 -/
+@[reducible]
+def schema.Digest.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq schema.Digest := {
+}
+
+/-- [exact::schema::{impl core::cmp::Eq for exact::schema::Digest}::assert_fields_are_eq]:
+    Source: 'exact/src/schema.rs', lines 30:27-30:29
+    Visibility: public -/
+def schema.Digest.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : schema.Digest) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::Digest}]
+    Source: 'exact/src/schema.rs', lines 30:27-30:29 -/
+@[reducible]
+def schema.Digest.Insts.CoreCmpEq : core.cmp.Eq schema.Digest := {
+  partialEqInst := schema.Digest.Insts.CoreCmpPartialEqDigest
+  assert_fields_are_eq := schema.Digest.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::schema::{exact::schema::Digest}::from_bytes]:
+    Source: 'exact/src/schema.rs', lines 37:4-45:5
+    Visibility: public -/
+def schema.Digest.from_bytes
+  (bytes : Slice Std.U8) : Result (Option schema.Digest) := do
+  let i := Slice.len bytes
+  if i = 32#usize
+  then let t ← text.Text.from_bytes bytes
+       ok (some { bytes := t })
+  else ok none
+
+/-- [exact::schema::{exact::schema::Digest}::bytes]:
+    Source: 'exact/src/schema.rs', lines 47:4-49:5
+    Visibility: public -/
+def schema.Digest.impl.bytes
+  (self : schema.Digest) : Result (Slice Std.U8) := do
+  text.Text.impl.bytes self.bytes
+
+/-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::SourceVersion}]
+    Source: 'exact/src/schema.rs', lines 53:9-53:14 -/
+@[reducible]
+def schema.SourceVersion.Insts.CoreCloneClone : core.clone.Clone
+  schema.SourceVersion := {
+  clone := schema.SourceVersion.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::SourceVersion}]
+    Source: 'exact/src/schema.rs', lines 53:16-53:25 -/
+@[reducible]
+def schema.SourceVersion.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq schema.SourceVersion := {
+}
+
+/-- [exact::schema::{impl core::cmp::Eq for exact::schema::SourceVersion}::assert_fields_are_eq]:
+    Source: 'exact/src/schema.rs', lines 53:27-53:29
+    Visibility: public -/
+def schema.SourceVersion.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : schema.SourceVersion) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::SourceVersion}]
+    Source: 'exact/src/schema.rs', lines 53:27-53:29 -/
+@[reducible]
+def schema.SourceVersion.Insts.CoreCmpEq : core.cmp.Eq schema.SourceVersion
+  := {
+  partialEqInst := schema.SourceVersion.Insts.CoreCmpPartialEqSourceVersion
+  assert_fields_are_eq :=
+    schema.SourceVersion.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::schema::{impl core::clone::Clone for exact::schema::ByteSpan}::clone]:
+    Source: 'exact/src/schema.rs', lines 60:9-60:14
+    Visibility: public -/
+def schema.ByteSpan.Insts.CoreCloneClone.clone
+  (self : schema.ByteSpan) : Result schema.ByteSpan := do
+  let m ← num.Mag.Insts.CoreCloneClone.clone self.start
+  let m1 ← num.Mag.Insts.CoreCloneClone.clone self.stop
+  ok { start := m, stop := m1 }
+
+/-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::ByteSpan}]
+    Source: 'exact/src/schema.rs', lines 60:9-60:14 -/
+@[reducible]
+def schema.ByteSpan.Insts.CoreCloneClone : core.clone.Clone schema.ByteSpan
+  := {
+  clone := schema.ByteSpan.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::ByteSpan> for exact::schema::ByteSpan}::eq]:
+    Source: 'exact/src/schema.rs', lines 60:16-60:25
+    Visibility: public -/
+def schema.ByteSpan.Insts.CoreCmpPartialEqByteSpan.eq
+  (self : schema.ByteSpan) (other : schema.ByteSpan) : Result Bool := do
+  let b ← num.Mag.Insts.CoreCmpPartialEqMag.eq self.start other.start
+  if b
+  then num.Mag.Insts.CoreCmpPartialEqMag.eq self.stop other.stop
+  else ok false
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::ByteSpan> for exact::schema::ByteSpan}]
+    Source: 'exact/src/schema.rs', lines 60:16-60:25 -/
+@[reducible]
+def schema.ByteSpan.Insts.CoreCmpPartialEqByteSpan : core.cmp.PartialEq
+  schema.ByteSpan schema.ByteSpan := {
+  eq := schema.ByteSpan.Insts.CoreCmpPartialEqByteSpan.eq
+}
+
+/-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::ByteSpan}]
+    Source: 'exact/src/schema.rs', lines 60:16-60:25 -/
+@[reducible]
+def schema.ByteSpan.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq schema.ByteSpan := {
+}
+
+/-- [exact::schema::{impl core::cmp::Eq for exact::schema::ByteSpan}::assert_fields_are_eq]:
+    Source: 'exact/src/schema.rs', lines 60:27-60:29
+    Visibility: public -/
+def schema.ByteSpan.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : schema.ByteSpan) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::ByteSpan}]
+    Source: 'exact/src/schema.rs', lines 60:27-60:29 -/
+@[reducible]
+def schema.ByteSpan.Insts.CoreCmpEq : core.cmp.Eq schema.ByteSpan := {
+  partialEqInst := schema.ByteSpan.Insts.CoreCmpPartialEqByteSpan
+  assert_fields_are_eq := schema.ByteSpan.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::schema::{exact::schema::ByteSpan}::of]:
+    Source: 'exact/src/schema.rs', lines 68:4-73:5
+    Visibility: public -/
+def schema.ByteSpan.of
+  (start : num.Mag) (stop : num.Mag) : Result (Option schema.ByteSpan) := do
+  let o ← num.Mag.minus stop start
+  match o with
+  | none => ok none
+  | some _ => ok (some { start, stop })
+
+/-- [exact::schema::{exact::schema::ByteSpan}::start]:
+    Source: 'exact/src/schema.rs', lines 75:4-77:5
+    Visibility: public -/
+def schema.ByteSpan.impl.start (self : schema.ByteSpan) : Result num.Mag := do
+  ok self.start
+
+/-- [exact::schema::{exact::schema::ByteSpan}::stop]:
+    Source: 'exact/src/schema.rs', lines 79:4-81:5
+    Visibility: public -/
+def schema.ByteSpan.impl.stop (self : schema.ByteSpan) : Result num.Mag := do
+  ok self.stop
+
+/-- [exact::schema::{impl core::clone::Clone for exact::schema::Passage}::clone]:
+    Source: 'exact/src/schema.rs', lines 85:9-85:14
+    Visibility: public -/
+def schema.Passage.Insts.CoreCloneClone.clone
+  (self : schema.Passage) : Result schema.Passage := do
+  let sv ← schema.SourceVersion.Insts.CoreCloneClone.clone self.version
+  let bs ← schema.ByteSpan.Insts.CoreCloneClone.clone self.span
+  ok { version := sv, span := bs }
+
+/-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::Passage}]
+    Source: 'exact/src/schema.rs', lines 85:9-85:14 -/
+@[reducible]
+def schema.Passage.Insts.CoreCloneClone : core.clone.Clone schema.Passage := {
+  clone := schema.Passage.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::Passage> for exact::schema::Passage}::eq]:
+    Source: 'exact/src/schema.rs', lines 85:16-85:25
+    Visibility: public -/
+def schema.Passage.Insts.CoreCmpPartialEqPassage.eq
+  (self : schema.Passage) (other : schema.Passage) : Result Bool := do
+  let b ←
+    schema.SourceVersion.Insts.CoreCmpPartialEqSourceVersion.eq self.version
+      other.version
+  if b
+  then schema.ByteSpan.Insts.CoreCmpPartialEqByteSpan.eq self.span other.span
+  else ok false
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::Passage> for exact::schema::Passage}]
+    Source: 'exact/src/schema.rs', lines 85:16-85:25 -/
+@[reducible]
+def schema.Passage.Insts.CoreCmpPartialEqPassage : core.cmp.PartialEq
+  schema.Passage schema.Passage := {
+  eq := schema.Passage.Insts.CoreCmpPartialEqPassage.eq
+}
+
+/-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::Passage}]
+    Source: 'exact/src/schema.rs', lines 85:16-85:25 -/
+@[reducible]
+def schema.Passage.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq schema.Passage := {
+}
+
+/-- [exact::schema::{impl core::cmp::Eq for exact::schema::Passage}::assert_fields_are_eq]:
+    Source: 'exact/src/schema.rs', lines 85:27-85:29
+    Visibility: public -/
+def schema.Passage.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : schema.Passage) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::Passage}]
+    Source: 'exact/src/schema.rs', lines 85:27-85:29 -/
+@[reducible]
+def schema.Passage.Insts.CoreCmpEq : core.cmp.Eq schema.Passage := {
+  partialEqInst := schema.Passage.Insts.CoreCmpPartialEqPassage
+  assert_fields_are_eq := schema.Passage.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::ProvisionId}]
+    Source: 'exact/src/schema.rs', lines 93:9-93:14 -/
+@[reducible]
+def schema.ProvisionId.Insts.CoreCloneClone : core.clone.Clone
+  schema.ProvisionId := {
+  clone := schema.ProvisionId.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::ProvisionId}]
+    Source: 'exact/src/schema.rs', lines 93:16-93:25 -/
+@[reducible]
+def schema.ProvisionId.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq schema.ProvisionId := {
+}
+
+/-- [exact::schema::{impl core::cmp::Eq for exact::schema::ProvisionId}::assert_fields_are_eq]:
+    Source: 'exact/src/schema.rs', lines 93:27-93:29
+    Visibility: public -/
+def schema.ProvisionId.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : schema.ProvisionId) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::ProvisionId}]
+    Source: 'exact/src/schema.rs', lines 93:27-93:29 -/
+@[reducible]
+def schema.ProvisionId.Insts.CoreCmpEq : core.cmp.Eq schema.ProvisionId := {
+  partialEqInst := schema.ProvisionId.Insts.CoreCmpPartialEqProvisionId
+  assert_fields_are_eq :=
+    schema.ProvisionId.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::Leg}]
+    Source: 'exact/src/schema.rs', lines 101:16-101:25 -/
+@[reducible]
+def schema.Leg.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq schema.Leg := {
+}
+
+/-- [exact::schema::{impl core::cmp::Eq for exact::schema::Leg}::assert_fields_are_eq]:
+    Source: 'exact/src/schema.rs', lines 101:27-101:29
+    Visibility: public -/
+def schema.Leg.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : schema.Leg) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::Leg}]
+    Source: 'exact/src/schema.rs', lines 101:27-101:29 -/
+@[reducible]
+def schema.Leg.Insts.CoreCmpEq : core.cmp.Eq schema.Leg := {
+  partialEqInst := schema.Leg.Insts.CoreCmpPartialEqLeg
+  assert_fields_are_eq := schema.Leg.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::ParamValue}]
+    Source: 'exact/src/schema.rs', lines 109:9-109:14 -/
+@[reducible]
+def schema.ParamValue.Insts.CoreCloneClone : core.clone.Clone schema.ParamValue
+  := {
+  clone := schema.ParamValue.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::ParamValue> for exact::schema::ParamValue}]
+    Source: 'exact/src/schema.rs', lines 109:16-109:25 -/
+@[reducible]
+def schema.ParamValue.Insts.CoreCmpPartialEqParamValue : core.cmp.PartialEq
+  schema.ParamValue schema.ParamValue := {
+  eq := schema.ParamValue.Insts.CoreCmpPartialEqParamValue.eq
+}
+
+/-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::ParamValue}]
+    Source: 'exact/src/schema.rs', lines 109:16-109:25 -/
+@[reducible]
+def schema.ParamValue.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq schema.ParamValue := {
+}
+
+/-- [exact::schema::{impl core::cmp::Eq for exact::schema::ParamValue}::assert_fields_are_eq]:
+    Source: 'exact/src/schema.rs', lines 109:27-109:29
+    Visibility: public -/
+def schema.ParamValue.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : schema.ParamValue) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::ParamValue}]
+    Source: 'exact/src/schema.rs', lines 109:27-109:29 -/
+@[reducible]
+def schema.ParamValue.Insts.CoreCmpEq : core.cmp.Eq schema.ParamValue := {
+  partialEqInst := schema.ParamValue.Insts.CoreCmpPartialEqParamValue
+  assert_fields_are_eq :=
+    schema.ParamValue.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::Param}]
+    Source: 'exact/src/schema.rs', lines 119:16-119:25 -/
+@[reducible]
+def schema.Param.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq schema.Param := {
+}
+
+/-- [exact::schema::{impl core::cmp::Eq for exact::schema::Param}::assert_fields_are_eq]:
+    Source: 'exact/src/schema.rs', lines 119:27-119:29
+    Visibility: public -/
+def schema.Param.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : schema.Param) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::Param}]
+    Source: 'exact/src/schema.rs', lines 119:27-119:29 -/
+@[reducible]
+def schema.Param.Insts.CoreCmpEq : core.cmp.Eq schema.Param := {
+  partialEqInst := schema.Param.Insts.CoreCmpPartialEqParam
+  assert_fields_are_eq := schema.Param.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::AgreementSpec}]
+    Source: 'exact/src/schema.rs', lines 127:9-127:14 -/
+@[reducible]
+def schema.AgreementSpec.Insts.CoreCloneClone : core.clone.Clone
+  schema.AgreementSpec := {
+  clone := schema.AgreementSpec.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::AgreementSpec}]
+    Source: 'exact/src/schema.rs', lines 127:16-127:25 -/
+@[reducible]
+def schema.AgreementSpec.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq schema.AgreementSpec := {
+}
+
+/-- [exact::schema::{impl core::cmp::Eq for exact::schema::AgreementSpec}::assert_fields_are_eq]:
+    Source: 'exact/src/schema.rs', lines 127:27-127:29
+    Visibility: public -/
+def schema.AgreementSpec.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : schema.AgreementSpec) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::AgreementSpec}]
+    Source: 'exact/src/schema.rs', lines 127:27-127:29 -/
+@[reducible]
+def schema.AgreementSpec.Insts.CoreCmpEq : core.cmp.Eq schema.AgreementSpec
+  := {
+  partialEqInst := schema.AgreementSpec.Insts.CoreCmpPartialEqAgreementSpec
+  assert_fields_are_eq :=
+    schema.AgreementSpec.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::Route}]
+    Source: 'exact/src/schema.rs', lines 136:9-136:14 -/
+@[reducible]
+def schema.Route.Insts.CoreCloneClone : core.clone.Clone schema.Route := {
+  clone := schema.Route.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::Route}]
+    Source: 'exact/src/schema.rs', lines 136:16-136:25 -/
+@[reducible]
+def schema.Route.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq schema.Route := {
+}
+
+/-- [exact::schema::{impl core::cmp::Eq for exact::schema::Route}::assert_fields_are_eq]:
+    Source: 'exact/src/schema.rs', lines 136:27-136:29
+    Visibility: public -/
+def schema.Route.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : schema.Route) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::Route}]
+    Source: 'exact/src/schema.rs', lines 136:27-136:29 -/
+@[reducible]
+def schema.Route.Insts.CoreCmpEq : core.cmp.Eq schema.Route := {
+  partialEqInst := schema.Route.Insts.CoreCmpPartialEqRoute
+  assert_fields_are_eq := schema.Route.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::PostingTarget}]
+    Source: 'exact/src/schema.rs', lines 144:9-144:14 -/
+@[reducible]
+def schema.PostingTarget.Insts.CoreCloneClone : core.clone.Clone
+  schema.PostingTarget := {
+  clone := schema.PostingTarget.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::PostingTarget}]
+    Source: 'exact/src/schema.rs', lines 144:16-144:25 -/
+@[reducible]
+def schema.PostingTarget.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq schema.PostingTarget := {
+}
+
+/-- [exact::schema::{impl core::cmp::Eq for exact::schema::PostingTarget}::assert_fields_are_eq]:
+    Source: 'exact/src/schema.rs', lines 144:27-144:29
+    Visibility: public -/
+def schema.PostingTarget.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : schema.PostingTarget) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::PostingTarget}]
+    Source: 'exact/src/schema.rs', lines 144:27-144:29 -/
+@[reducible]
+def schema.PostingTarget.Insts.CoreCmpEq : core.cmp.Eq schema.PostingTarget
+  := {
+  partialEqInst := schema.PostingTarget.Insts.CoreCmpPartialEqPostingTarget
+  assert_fields_are_eq :=
+    schema.PostingTarget.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::PosDuration}]
+    Source: 'exact/src/schema.rs', lines 151:9-151:14 -/
+@[reducible]
+def schema.PosDuration.Insts.CoreCloneClone : core.clone.Clone
+  schema.PosDuration := {
+  clone := schema.PosDuration.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::PosDuration}]
+    Source: 'exact/src/schema.rs', lines 151:16-151:25 -/
+@[reducible]
+def schema.PosDuration.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq schema.PosDuration := {
+}
+
+/-- [exact::schema::{impl core::cmp::Eq for exact::schema::PosDuration}::assert_fields_are_eq]:
+    Source: 'exact/src/schema.rs', lines 151:27-151:29
+    Visibility: public -/
+def schema.PosDuration.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : schema.PosDuration) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::PosDuration}]
+    Source: 'exact/src/schema.rs', lines 151:27-151:29 -/
+@[reducible]
+def schema.PosDuration.Insts.CoreCmpEq : core.cmp.Eq schema.PosDuration := {
+  partialEqInst := schema.PosDuration.Insts.CoreCmpPartialEqPosDuration
+  assert_fields_are_eq :=
+    schema.PosDuration.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::ValuationRule}]
+    Source: 'exact/src/schema.rs', lines 158:9-158:14 -/
+@[reducible]
+def schema.ValuationRule.Insts.CoreCloneClone : core.clone.Clone
+  schema.ValuationRule := {
+  clone := schema.ValuationRule.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::schema::{impl core::marker::Copy for exact::schema::ValuationRule}]
+    Source: 'exact/src/schema.rs', lines 158:16-158:20 -/
+@[reducible]
+def schema.ValuationRule.Insts.CoreMarkerCopy : core.marker.Copy
+  schema.ValuationRule := {
+  cloneInst := schema.ValuationRule.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::ValuationRule}]
+    Source: 'exact/src/schema.rs', lines 158:22-158:31 -/
+@[reducible]
+def schema.ValuationRule.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq schema.ValuationRule := {
+}
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::ValuationRule}]
+    Source: 'exact/src/schema.rs', lines 158:33-158:35 -/
+@[reducible]
+impl_def schema.ValuationRule.Insts.CoreCmpEq : core.cmp.Eq
+  schema.ValuationRule := {
+  partialEqInst := schema.ValuationRule.Insts.CoreCmpPartialEqValuationRule
+  assert_fields_are_eq := core.cmp.Eq.assert_fields_are_eq.default
+    schema.ValuationRule.Insts.CoreCmpEq
+}
+
+/-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::NettingMode}]
+    Source: 'exact/src/schema.rs', lines 165:9-165:14 -/
+@[reducible]
+def schema.NettingMode.Insts.CoreCloneClone : core.clone.Clone
+  schema.NettingMode := {
+  clone := schema.NettingMode.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::schema::{impl core::marker::Copy for exact::schema::NettingMode}]
+    Source: 'exact/src/schema.rs', lines 165:16-165:20 -/
+@[reducible]
+def schema.NettingMode.Insts.CoreMarkerCopy : core.marker.Copy
+  schema.NettingMode := {
+  cloneInst := schema.NettingMode.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::NettingMode}]
+    Source: 'exact/src/schema.rs', lines 165:22-165:31 -/
+@[reducible]
+def schema.NettingMode.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq schema.NettingMode := {
+}
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::NettingMode}]
+    Source: 'exact/src/schema.rs', lines 165:33-165:35 -/
+@[reducible]
+impl_def schema.NettingMode.Insts.CoreCmpEq : core.cmp.Eq schema.NettingMode
+  := {
+  partialEqInst := schema.NettingMode.Insts.CoreCmpPartialEqNettingMode
+  assert_fields_are_eq := core.cmp.Eq.assert_fields_are_eq.default
+    schema.NettingMode.Insts.CoreCmpEq
+}
+
+/-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::AccountEntitlement}]
+    Source: 'exact/src/schema.rs', lines 173:9-173:14 -/
+@[reducible]
+def schema.AccountEntitlement.Insts.CoreCloneClone : core.clone.Clone
+  schema.AccountEntitlement := {
+  clone := schema.AccountEntitlement.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::AccountEntitlement}]
+    Source: 'exact/src/schema.rs', lines 173:16-173:25 -/
+@[reducible]
+def schema.AccountEntitlement.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq schema.AccountEntitlement := {
+}
+
+/-- [exact::schema::{impl core::cmp::Eq for exact::schema::AccountEntitlement}::assert_fields_are_eq]:
+    Source: 'exact/src/schema.rs', lines 173:27-173:29
+    Visibility: public -/
+def schema.AccountEntitlement.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : schema.AccountEntitlement) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::AccountEntitlement}]
+    Source: 'exact/src/schema.rs', lines 173:27-173:29 -/
+@[reducible]
+def schema.AccountEntitlement.Insts.CoreCmpEq : core.cmp.Eq
+  schema.AccountEntitlement := {
+  partialEqInst :=
+    schema.AccountEntitlement.Insts.CoreCmpPartialEqAccountEntitlement
+  assert_fields_are_eq :=
+    schema.AccountEntitlement.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- Trait implementation: [exact::text::{impl core::marker::StructuralPartialEq for exact::text::Text}]
+    Source: 'exact/src/text.rs', lines 10:16-10:25 -/
+@[reducible]
+def text.Text.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq text.Text := {
+}
+
+/-- [exact::text::{impl core::cmp::Eq for exact::text::Text}::assert_fields_are_eq]:
+    Source: 'exact/src/text.rs', lines 10:27-10:29
+    Visibility: public -/
+def text.Text.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : text.Text) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::text::{impl core::cmp::Eq for exact::text::Text}]
+    Source: 'exact/src/text.rs', lines 10:27-10:29 -/
+@[reducible]
+def text.Text.Insts.CoreCmpEq : core.cmp.Eq text.Text := {
+  partialEqInst := text.Text.Insts.CoreCmpPartialEqText
+  assert_fields_are_eq := text.Text.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::text::{exact::text::Text}::of]:
+    Source: 'exact/src/text.rs', lines 17:4-19:5
+    Visibility: public -/
+def text.Text.of (bytes : alloc.vec.Vec Std.U8) : Result text.Text := do
+  ok { bytes }
+
+/-- [exact::text::same_bytes]: loop body 0:
+    Source: 'exact/src/text.rs', lines 48:4-55:1
+    Visibility: public -/
+@[rust_loop_body]
+def text.same_bytes_loop.body
+  (left : Slice Std.U8) (right : Slice Std.U8) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  let i1 := Slice.len left
+  if i < i1
+  then
+    let i2 ← Slice.index_usize left i
+    let i3 ← Slice.index_usize right i
+    if i2 != i3
+    then ok (done false)
+    else let i4 ← i + 1#usize
+         ok (cont i4)
+  else ok (done true)
+
+/-- [exact::text::same_bytes]: loop 0:
+    Source: 'exact/src/text.rs', lines 48:4-55:1
+    Visibility: public -/
+@[rust_loop]
+def text.same_bytes_loop
+  (left : Slice Std.U8) (right : Slice Std.U8) (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun i1 => text.same_bytes_loop.body left right i1)
+    i
+
+/-- [exact::text::same_bytes]:
+    Source: 'exact/src/text.rs', lines 43:0-55:1
+    Visibility: public -/
+def text.same_bytes
+  (left : Slice Std.U8) (right : Slice Std.U8) : Result Bool := do
+  let i := Slice.len left
+  let i1 := Slice.len right
+  if i != i1
+  then ok false
+  else text.same_bytes_loop left right 0#usize
+
+/-- [exact::text::{exact::text::Text}::is]:
+    Source: 'exact/src/text.rs', lines 37:4-39:5
+    Visibility: public -/
+def text.Text.is (self : text.Text) (bytes : Slice Std.U8) : Result Bool := do
+  let s := alloc.vec.Vec.deref self.bytes
+  text.same_bytes s bytes
+
+/-- [exact::tree::seen]:
+    Source: 'exact/src/tree.rs', lines 78:0-87:1 -/
+def tree.seen
+  (held : tree.Held) (place : Std.Usize) (under : Bool) :
+  Result tree.Held
+  := do
+  if under
+  then
+    match held with
+    | tree.Held.Never => ok (tree.Held.Once place)
+    | tree.Held.Once _ => ok tree.Held.Twice
+    | tree.Held.Twice => ok tree.Held.Twice
+  else ok held
+
+/-- [exact::tree::held_under]: loop body 0:
+    Source: 'exact/src/tree.rs', lines 92:4-96:5 -/
+@[rust_loop_body]
+def tree.held_under_loop.body
+  (members : Slice tree.Member) («name» : Slice Std.U8) (held : tree.Held)
+  (i : Std.Usize) :
+  Result (ControlFlow (tree.Held × Std.Usize) tree.Held)
+  := do
+  let i1 := Slice.len members
+  if i < i1
+  then
+    let m ← Slice.index_usize members i
+    let under ← text.Text.is m.key «name»
+    let held1 ← tree.seen held i under
+    let i2 ← i + 1#usize
+    ok (cont (held1, i2))
+  else ok (done held)
+
+/-- [exact::tree::held_under]: loop 0:
+    Source: 'exact/src/tree.rs', lines 92:4-96:5 -/
+@[rust_loop]
+def tree.held_under_loop
+  (members : Slice tree.Member) («name» : Slice Std.U8) (held : tree.Held)
+  (i : Std.Usize) :
+  Result tree.Held
+  := do
+  loop
+    (fun (held1, i1) => tree.held_under_loop.body members «name» held1 i1)
+    (held, i)
+
+/-- [exact::tree::held_under]:
+    Source: 'exact/src/tree.rs', lines 89:0-98:1 -/
+@[reducible]
+def tree.held_under
+  (members : Slice tree.Member) («name» : Slice Std.U8) :
+  Result tree.Held
+  := do
+  tree.held_under_loop members «name» tree.Held.Never 0#usize
+
+/-- [exact::tree::{exact::tree::Node}::step]:
+    Source: 'exact/src/tree.rs', lines 130:4-160:5 -/
+def tree.Node.step
+  (self : tree.Node) (segment : tree.Segment) : Result tree.Reading := do
+  match self with
+  | tree.Node.Object members =>
+    match segment with
+    | tree.Segment.Key «name» =>
+      let s := alloc.vec.Vec.deref members
+      let s1 ← text.Text.impl.bytes «name»
+      let h ← tree.held_under s s1
+      match h with
+      | tree.Held.Never => ok tree.Reading.Absent
+      | tree.Held.Once place =>
+        let m ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+            tree.Member) members place
+        ok (tree.Reading.Node m.value)
+      | tree.Held.Twice => ok tree.Reading.Refused
+    | tree.Segment.Position _ => ok tree.Reading.Misplaced
+  | tree.Node.Array items =>
+    match segment with
+    | tree.Segment.Key _ => ok tree.Reading.Misplaced
+    | tree.Segment.Position position =>
+      let i := alloc.vec.Vec.len items
+      if position < i
+      then
+        let n ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice tree.Node)
+            items position
+        ok (tree.Reading.Node n)
+      else ok tree.Reading.Absent
+  | tree.Node.Text _ => ok tree.Reading.Misplaced
+  | tree.Node.Number _ => ok tree.Reading.Misplaced
+  | tree.Node.Flag _ => ok tree.Reading.Misplaced
+  | tree.Node.Null => ok tree.Reading.Misplaced
+  | tree.Node.Refused _ => ok tree.Reading.Refused
+
+/-- [exact::tree::{exact::tree::Node}::read_onward]:
+    Source: 'exact/src/tree.rs', lines 107:4-126:5 -/
+def tree.Node.read_onward
+  (self : tree.Node) (path : Slice tree.Segment) (done1 : Std.Usize) :
+  Result tree.Reading
+  := do
+  let i := Slice.len path
+  if done1 < i
+  then
+    let s ← Slice.index_usize path done1
+    let r ← tree.Node.step self s
+    match r with
+    | tree.Reading.Node node =>
+      let i1 ← done1 + 1#usize
+      tree.Node.read_onward node path i1
+    | tree.Reading.Absent => ok tree.Reading.Absent
+    | tree.Reading.Refused => ok tree.Reading.Refused
+    | tree.Reading.Misplaced => ok tree.Reading.Misplaced
+  else
+    match self with
+    | tree.Node.Object _ => ok (tree.Reading.Node self)
+    | tree.Node.Array _ => ok (tree.Reading.Node self)
+    | tree.Node.Text _ => ok (tree.Reading.Node self)
+    | tree.Node.Number _ => ok (tree.Reading.Node self)
+    | tree.Node.Flag _ => ok (tree.Reading.Node self)
+    | tree.Node.Null => ok (tree.Reading.Node tree.Node.Null)
+    | tree.Node.Refused _ => ok tree.Reading.Refused
+partial_fixpoint
+
+/-- [exact::tree::{exact::tree::Node}::read]:
+    Source: 'exact/src/tree.rs', lines 102:4-104:5
+    Visibility: public -/
+def tree.Node.read
+  (self : tree.Node) (path : Slice tree.Segment) : Result tree.Reading := do
+  tree.Node.read_onward self path 0#usize
+
+/-- Trait implementation: [exact::unit::{impl core::clone::Clone for exact::unit::Dimension}]
+    Source: 'exact/src/unit.rs', lines 37:9-37:14 -/
+@[reducible]
+def unit.Dimension.Insts.CoreCloneClone : core.clone.Clone unit.Dimension := {
+  clone := unit.Dimension.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::unit::{impl core::marker::StructuralPartialEq for exact::unit::Dimension}]
+    Source: 'exact/src/unit.rs', lines 37:16-37:25 -/
+@[reducible]
+def unit.Dimension.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq unit.Dimension := {
+}
+
+/-- [exact::unit::{impl core::cmp::Eq for exact::unit::Dimension}::assert_fields_are_eq]:
+    Source: 'exact/src/unit.rs', lines 37:27-37:29
+    Visibility: public -/
+def unit.Dimension.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : unit.Dimension) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::unit::{impl core::cmp::Eq for exact::unit::Dimension}]
+    Source: 'exact/src/unit.rs', lines 37:27-37:29 -/
+@[reducible]
+def unit.Dimension.Insts.CoreCmpEq : core.cmp.Eq unit.Dimension := {
+  partialEqInst := unit.Dimension.Insts.CoreCmpPartialEqDimension
+  assert_fields_are_eq := unit.Dimension.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- Trait implementation: [exact::unit::{impl core::clone::Clone for exact::unit::Denominator}]
+    Source: 'exact/src/unit.rs', lines 47:9-47:14 -/
+@[reducible]
+def unit.Denominator.Insts.CoreCloneClone : core.clone.Clone unit.Denominator
+  := {
+  clone := unit.Denominator.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::unit::{impl core::cmp::PartialEq<exact::unit::Denominator> for exact::unit::Denominator}]
+    Source: 'exact/src/unit.rs', lines 47:16-47:25 -/
+@[reducible]
+def unit.Denominator.Insts.CoreCmpPartialEqDenominator : core.cmp.PartialEq
+  unit.Denominator unit.Denominator := {
+  eq := unit.Denominator.Insts.CoreCmpPartialEqDenominator.eq
+}
+
+/-- Trait implementation: [exact::unit::{impl core::marker::StructuralPartialEq for exact::unit::Denominator}]
+    Source: 'exact/src/unit.rs', lines 47:16-47:25 -/
+@[reducible]
+def unit.Denominator.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq unit.Denominator := {
+}
+
+/-- [exact::unit::{impl core::cmp::Eq for exact::unit::Denominator}::assert_fields_are_eq]:
+    Source: 'exact/src/unit.rs', lines 47:27-47:29
+    Visibility: public -/
+def unit.Denominator.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : unit.Denominator) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::unit::{impl core::cmp::Eq for exact::unit::Denominator}]
+    Source: 'exact/src/unit.rs', lines 47:27-47:29 -/
+@[reducible]
+def unit.Denominator.Insts.CoreCmpEq : core.cmp.Eq unit.Denominator := {
+  partialEqInst := unit.Denominator.Insts.CoreCmpPartialEqDenominator
+  assert_fields_are_eq := unit.Denominator.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- Trait implementation: [exact::unit::{impl core::clone::Clone for exact::unit::UnitSpec}]
+    Source: 'exact/src/unit.rs', lines 54:9-54:14 -/
+@[reducible]
+def unit.UnitSpec.Insts.CoreCloneClone : core.clone.Clone unit.UnitSpec := {
+  clone := unit.UnitSpec.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::unit::{impl core::marker::StructuralPartialEq for exact::unit::UnitSpec}]
+    Source: 'exact/src/unit.rs', lines 54:16-54:25 -/
+@[reducible]
+def unit.UnitSpec.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq unit.UnitSpec := {
+}
+
+/-- [exact::unit::{impl core::cmp::Eq for exact::unit::UnitSpec}::assert_fields_are_eq]:
+    Source: 'exact/src/unit.rs', lines 54:27-54:29
+    Visibility: public -/
+def unit.UnitSpec.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : unit.UnitSpec) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::unit::{impl core::cmp::Eq for exact::unit::UnitSpec}]
+    Source: 'exact/src/unit.rs', lines 54:27-54:29 -/
+@[reducible]
+def unit.UnitSpec.Insts.CoreCmpEq : core.cmp.Eq unit.UnitSpec := {
+  partialEqInst := unit.UnitSpec.Insts.CoreCmpPartialEqUnitSpec
+  assert_fields_are_eq := unit.UnitSpec.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::unit::{exact::unit::UnitSpec}::of]:
+    Source: 'exact/src/unit.rs', lines 62:4-68:5 -/
+def unit.UnitSpec.of
+  (numerator : unit.Dimension) (denominator : unit.Denominator)
+  (scale : num.PosQ) :
+  Result unit.UnitSpec
+  := do
+  ok { numerator, denominator, scale }
+
+/-- [exact::unit::{exact::unit::UnitSpec}::numerator]:
+    Source: 'exact/src/unit.rs', lines 70:4-72:5
+    Visibility: public -/
+def unit.UnitSpec.impl.numerator
+  (self : unit.UnitSpec) : Result unit.Dimension := do
+  ok self.numerator
+
+/-- [exact::unit::{exact::unit::UnitSpec}::denominator]:
+    Source: 'exact/src/unit.rs', lines 74:4-76:5
+    Visibility: public -/
+def unit.UnitSpec.impl.denominator
+  (self : unit.UnitSpec) : Result unit.Denominator := do
+  ok self.denominator
+
+/-- [exact::unit::{exact::unit::UnitSpec}::scale]:
+    Source: 'exact/src/unit.rs', lines 78:4-80:5
+    Visibility: public -/
+def unit.UnitSpec.impl.scale (self : unit.UnitSpec) : Result num.PosQ := do
+  ok self.scale
+
+/-- [exact::unit::{exact::unit::UnitSpec}::quantity]:
+    Source: 'exact/src/unit.rs', lines 83:4-85:5
+    Visibility: public -/
+def unit.UnitSpec.quantity
+  (self : unit.UnitSpec) (wire : num.Q) : Result num.Q := do
+  num.Q.scaled wire num.Sign.Pos self.scale
+
+/-- [exact::unit::sized]:
+    Source: 'exact/src/unit.rs', lines 111:0-127:1 -/
+def unit.sized (dimension : unit.Dimension) : Result unit.Sized := do
+  match dimension with
+  | unit.Dimension.Asset asset =>
+    let a ← name.Asset.Insts.CoreCloneClone.clone asset
+    ok (unit.Sized.Base (unit.Base.Asset a))
+  | unit.Dimension.Nanoseconds => ok (unit.Sized.Base unit.Base.Nanoseconds)
+  | unit.Dimension.Ratio => ok unit.Sized.Pure
+  | unit.Dimension.Probability => ok (unit.Sized.Base unit.Base.Probability)
+  | unit.Dimension.Count => ok unit.Sized.Pure
+
+/-- [exact::unit::{exact::unit::Shape}::by_dimension]:
+    Source: 'exact/src/unit.rs', lines 274:4-279:5 -/
+def unit.Shape.by_dimension
+  (self : unit.Shape) (dimension : unit.Dimension) (on_top : Bool) :
+  Result unit.Shape
+  := do
+  let s ← unit.sized dimension
+  match s with
+  | unit.Sized.Base base => unit.Shape.by_base self base on_top
+  | unit.Sized.Pure => unit.Shape.Insts.CoreCloneClone.clone self
+
+/-- [exact::unit::{exact::unit::UnitSpec}::shape]:
+    Source: 'exact/src/unit.rs', lines 88:4-94:5
+    Visibility: public -/
+def unit.UnitSpec.shape (self : unit.UnitSpec) : Result unit.Shape := do
+  let s ← unit.Shape.pure
+  let top ← unit.Shape.by_dimension s self.numerator true
+  match self.denominator with
+  | unit.Denominator.One => ok top
+  | unit.Denominator.Of dimension =>
+    unit.Shape.by_dimension top dimension false
+
+/-- Trait implementation: [exact::unit::{impl core::clone::Clone for exact::unit::Base}]
+    Source: 'exact/src/unit.rs', lines 98:9-98:14 -/
+@[reducible]
+def unit.Base.Insts.CoreCloneClone : core.clone.Clone unit.Base := {
+  clone := unit.Base.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::unit::{impl core::cmp::PartialEq<exact::unit::Base> for exact::unit::Base}]
+    Source: 'exact/src/unit.rs', lines 98:16-98:25 -/
+@[reducible]
+def unit.Base.Insts.CoreCmpPartialEqBase : core.cmp.PartialEq unit.Base
+  unit.Base := {
+  eq := unit.Base.Insts.CoreCmpPartialEqBase.eq
+}
+
+/-- Trait implementation: [exact::unit::{impl core::marker::StructuralPartialEq for exact::unit::Base}]
+    Source: 'exact/src/unit.rs', lines 98:16-98:25 -/
+@[reducible]
+def unit.Base.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq unit.Base := {
+}
+
+/-- [exact::unit::{impl core::cmp::Eq for exact::unit::Base}::assert_fields_are_eq]:
+    Source: 'exact/src/unit.rs', lines 98:27-98:29
+    Visibility: public -/
+def unit.Base.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : unit.Base) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::unit::{impl core::cmp::Eq for exact::unit::Base}]
+    Source: 'exact/src/unit.rs', lines 98:27-98:29 -/
+@[reducible]
+def unit.Base.Insts.CoreCmpEq : core.cmp.Eq unit.Base := {
+  partialEqInst := unit.Base.Insts.CoreCmpPartialEqBase
+  assert_fields_are_eq := unit.Base.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::unit::{impl core::cmp::PartialEq<exact::unit::Factor> for exact::unit::Factor}::eq]:
+    Source: 'exact/src/unit.rs', lines 130:16-130:25
+    Visibility: public -/
+def unit.Factor.Insts.CoreCmpPartialEqFactor.eq
+  (self : unit.Factor) (other : unit.Factor) : Result Bool := do
+  let b ← unit.Base.Insts.CoreCmpPartialEqBase.eq self.base other.base
+  if b
+  then ok (self.power = other.power)
+  else ok false
+
+/-- Trait implementation: [exact::unit::{impl core::cmp::PartialEq<exact::unit::Factor> for exact::unit::Factor}]
+    Source: 'exact/src/unit.rs', lines 130:16-130:25 -/
+@[reducible]
+def unit.Factor.Insts.CoreCmpPartialEqFactor : core.cmp.PartialEq unit.Factor
+  unit.Factor := {
+  eq := unit.Factor.Insts.CoreCmpPartialEqFactor.eq
+}
+
+/-- Trait implementation: [exact::unit::{impl core::marker::StructuralPartialEq for exact::unit::Factor}]
+    Source: 'exact/src/unit.rs', lines 130:16-130:25 -/
+@[reducible]
+def unit.Factor.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq unit.Factor := {
+}
+
+/-- [exact::unit::{impl core::cmp::Eq for exact::unit::Factor}::assert_fields_are_eq]:
+    Source: 'exact/src/unit.rs', lines 130:27-130:29
+    Visibility: public -/
+def unit.Factor.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : unit.Factor) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::unit::{impl core::cmp::Eq for exact::unit::Factor}]
+    Source: 'exact/src/unit.rs', lines 130:27-130:29 -/
+@[reducible]
+def unit.Factor.Insts.CoreCmpEq : core.cmp.Eq unit.Factor := {
+  partialEqInst := unit.Factor.Insts.CoreCmpPartialEqFactor
+  assert_fields_are_eq := unit.Factor.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- Trait implementation: [exact::unit::{impl core::clone::Clone for exact::unit::Shape}]
+    Source: 'exact/src/unit.rs', lines 138:9-138:14 -/
+@[reducible]
+def unit.Shape.Insts.CoreCloneClone : core.clone.Clone unit.Shape := {
+  clone := unit.Shape.Insts.CoreCloneClone.clone
+}
 
 end exact

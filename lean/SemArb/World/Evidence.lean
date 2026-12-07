@@ -642,10 +642,10 @@ def View.hasConflict (view : View) (m : Mechanism) (k : EntryKey) : Prop :=
 (preserving every issued log entry even when distinct keys carry distinct values). -/
 def History.admissibleAccountState
     (h : History) (account : Name .agreement) (atUtc : Option (Instant .utc))
-    (projection : String) (asset : Name .asset) (valuationBasis : String)
-    (prospectiveAct : Option ScopedName) (val : ℚ) : Prop :=
+    (projection : Name .quantity) (asset : Name .asset) (valuationBasis : Name .quantity)
+    (unit : UnitSpec) (prospectiveAct : Option ScopedName) (val : ℚ) : Prop :=
   ∃ k, k.atUtc = atUtc ∧
-    (k, KeeperEntry.attestation projection asset valuationBasis val prospectiveAct) ∈
+    (k, KeeperEntry.attestation projection asset valuationBasis val unit prospectiveAct) ∈
       h (.keeper account)
 
 /-- The keeper's uncontested attested state functional on `h`: at valid instant `atUtc`, the keeper
@@ -653,11 +653,11 @@ of `account` attests `val` and NO entry in `h (.keeper account)` at `atUtc` atte
 value for the same functional. -/
 def History.attestsAccountState
     (h : History) (account : Name .agreement) (atUtc : Option (Instant .utc))
-    (projection : String) (asset : Name .asset) (valuationBasis : String)
-    (prospectiveAct : Option ScopedName) (val : ℚ) : Prop :=
-  h.admissibleAccountState account atUtc projection asset valuationBasis prospectiveAct val ∧
+    (projection : Name .quantity) (asset : Name .asset) (valuationBasis : Name .quantity)
+    (unit : UnitSpec) (prospectiveAct : Option ScopedName) (val : ℚ) : Prop :=
+  h.admissibleAccountState account atUtc projection asset valuationBasis unit prospectiveAct val ∧
   (∀ k' val', k'.atUtc = atUtc →
-    (k', KeeperEntry.attestation projection asset valuationBasis val' prospectiveAct) ∈
+    (k', KeeperEntry.attestation projection asset valuationBasis val' unit prospectiveAct) ∈
       h (.keeper account) →
     val' = val)
 
@@ -669,21 +669,21 @@ def History.attestsAccountState
   (`admissibleAccountState`). -/
 def History.resolvedAccountState
     (h : History) (account : Name .agreement) (atUtc : Option (Instant .utc))
-    (projection : String) (asset : Name .asset) (valuationBasis : String)
-    (prospectiveAct : Option ScopedName) (rule : RevisionRule) (val : ℚ) : Prop :=
+    (projection : Name .quantity) (asset : Name .asset) (valuationBasis : Name .quantity)
+    (unit : UnitSpec) (prospectiveAct : Option ScopedName) (rule : RevisionRule) (val : ℚ) : Prop :=
   match rule with
   | .appendOnly =>
-    h.attestsAccountState account atUtc projection asset valuationBasis prospectiveAct val
+    h.attestsAccountState account atUtc projection asset valuationBasis unit prospectiveAct val
   | .latestBySequence =>
     ∃ k n, k.atUtc = atUtc ∧ k.seq = some n ∧
-      (k, KeeperEntry.attestation projection asset valuationBasis val prospectiveAct) ∈
+      (k, KeeperEntry.attestation projection asset valuationBasis val unit prospectiveAct) ∈
         h (.keeper account) ∧
       (∀ k' n' val', k'.atUtc = atUtc → k'.seq = some n' →
-        (k', KeeperEntry.attestation projection asset valuationBasis val' prospectiveAct) ∈
+        (k', KeeperEntry.attestation projection asset valuationBasis val' unit prospectiveAct) ∈
           h (.keeper account) →
         n' ≤ n ∧ (n' = n → val' = val))
   | .latestBySourceClock _ | .revisesByKey _ =>
-    h.admissibleAccountState account atUtc projection asset valuationBasis prospectiveAct val
+    h.admissibleAccountState account atUtc projection asset valuationBasis unit prospectiveAct val
 
 /-- Canonical role name for the account keeper in `PartiesEntry.roleAssigned`. -/
 def keeperRoleName : Name .role := ⟨⟨"schema", "keeper"⟩⟩
@@ -702,23 +702,25 @@ def AttributionGrounded (attr : WriterAttribution) (h : History) : Prop :=
 /-- A publicly usable constitutive `stateAttestation` in `view` attests `val` for the named account
 state functional at `atUtc`. -/
 def View.assertsAccountState (view : View) (account : Name .agreement)
-    (atUtc : Option (Instant .utc)) (projection : String) (asset : Name .asset)
-    (valuationBasis : String) (prospectiveAct : Option ScopedName) (val : ℚ) : Prop :=
+    (atUtc : Option (Instant .utc)) (projection : Name .quantity) (asset : Name .asset)
+    (valuationBasis : Name .quantity) (unit : UnitSpec)
+    (prospectiveAct : Option ScopedName) (val : ℚ) : Prop :=
   ∃ sa key, view.publicUsable sa ∧
     forceOf view.attr sa.origin (.keeper account) = .constitutive ∧
     sa.assertion = .stateAttestation account key
-      (.attestation projection asset valuationBasis val prospectiveAct) ∧
+      (.attestation projection asset valuationBasis val unit prospectiveAct) ∧
     key.atUtc = atUtc
 
 /-- Two publicly usable constitutive keeper attestations disagree on the value of the same account
 state functional at the same valid instant, leaving resolution open across competing values until
 a licensed revision or read-back settles it. -/
 def View.hasStateConflict (view : View) (account : Name .agreement)
-    (atUtc : Option (Instant .utc)) (projection : String) (asset : Name .asset)
-    (valuationBasis : String) (prospectiveAct : Option ScopedName) : Prop :=
+    (atUtc : Option (Instant .utc)) (projection : Name .quantity) (asset : Name .asset)
+    (valuationBasis : Name .quantity) (unit : UnitSpec)
+    (prospectiveAct : Option ScopedName) : Prop :=
   ∃ v₁ v₂,
-    view.assertsAccountState account atUtc projection asset valuationBasis prospectiveAct v₁ ∧
-    view.assertsAccountState account atUtc projection asset valuationBasis prospectiveAct v₂ ∧
+    view.assertsAccountState account atUtc projection asset valuationBasis unit prospectiveAct v₁ ∧
+    view.assertsAccountState account atUtc projection asset valuationBasis unit prospectiveAct v₂ ∧
     v₁ ≠ v₂
 
 /-- An open job in `view` touches mechanism `m`, keeping whole-range closure open on `m`. -/
@@ -749,10 +751,10 @@ def Compatible (view : View) (h : History) : Prop :=
     view.assertsConstitutive m k e →
     ¬ view.hasConflict m k →
     (k, e) ∈ h m) ∧
-  (∀ account atUtc proj asset basis act val,
-    view.assertsAccountState account atUtc proj asset basis act val →
-    ¬ view.hasStateConflict account atUtc proj asset basis act →
-    h.attestsAccountState account atUtc proj asset basis act val) ∧
+  (∀ account atUtc proj asset basis unit act val,
+    view.assertsAccountState account atUtc proj asset basis unit act val →
+    ¬ view.hasStateConflict account atUtc proj asset basis unit act →
+    h.attestsAccountState account atUtc proj asset basis unit act val) ∧
   (∀ sa cov,
     view.publicUsable sa →
     sa.assertion = .coverage cov →
@@ -820,24 +822,24 @@ theorem eventual_account (v₁ v₂ : View)
       exact ⟨e₁, e₂, (hassert m k e₁).mp h1, (hassert m k e₂).mp h2, hne⟩
     · rintro ⟨e₁, e₂, h1, h2, hne⟩
       exact ⟨e₁, e₂, (hassert m k e₁).mpr h1, (hassert m k e₂).mpr h2, hne⟩
-  have hstate : ∀ acc t p a b act val,
-      v₁.assertsAccountState acc t p a b act val ↔ v₂.assertsAccountState acc t p a b act val := by
-    intro acc t p a b act val
+  have hstate : ∀ acc t p a b u act val,
+      v₁.assertsAccountState acc t p a b u act val ↔ v₂.assertsAccountState acc t p a b u act val := by
+    intro acc t p a b u act val
     unfold View.assertsAccountState
     constructor
     · rintro ⟨sa, k, hu, hf, ha, ht⟩
       exact ⟨sa, k, (hpub sa).mp hu, hattr ▸ hf, ha, ht⟩
     · rintro ⟨sa, k, hu, hf, ha, ht⟩
       exact ⟨sa, k, (hpub sa).mpr hu, hattr.symm ▸ hf, ha, ht⟩
-  have hsconf : ∀ acc t p a b act,
-      v₁.hasStateConflict acc t p a b act ↔ v₂.hasStateConflict acc t p a b act := by
-    intro acc t p a b act
+  have hsconf : ∀ acc t p a b u act,
+      v₁.hasStateConflict acc t p a b u act ↔ v₂.hasStateConflict acc t p a b u act := by
+    intro acc t p a b u act
     unfold View.hasStateConflict
     constructor
     · rintro ⟨x₁, x₂, h1, h2, hne⟩
-      exact ⟨x₁, x₂, (hstate acc t p a b act x₁).mp h1, (hstate acc t p a b act x₂).mp h2, hne⟩
+      exact ⟨x₁, x₂, (hstate acc t p a b u act x₁).mp h1, (hstate acc t p a b u act x₂).mp h2, hne⟩
     · rintro ⟨x₁, x₂, h1, h2, hne⟩
-      exact ⟨x₁, x₂, (hstate acc t p a b act x₁).mpr h1, (hstate acc t p a b act x₂).mpr h2, hne⟩
+      exact ⟨x₁, x₂, (hstate acc t p a b u act x₁).mpr h1, (hstate acc t p a b u act x₂).mpr h2, hne⟩
   have hjob : ∀ m, v₁.hasOpenJobOn m ↔ v₂.hasOpenJobOn m := by
     intro m
     unfold View.hasOpenJobOn
@@ -854,9 +856,9 @@ theorem eventual_account (v₁ v₂ : View)
       refine ⟨hlaw, hattr ▸ hgr, ?_, ?_, ?_⟩
       · intro m k e ha hnc
         exact hocc m k e ((hassert m k e).mpr ha) (fun hc => hnc ((hconf m k).mp hc))
-      · intro acc t p a b act val ha hnc
-        exact hatt acc t p a b act val ((hstate acc t p a b act val).mpr ha)
-          (fun hc => hnc ((hsconf acc t p a b act).mp hc))
+      · intro acc t p a b u act val ha hnc
+        exact hatt acc t p a b u act val ((hstate acc t p a b u act val).mpr ha)
+          (fun hc => hnc ((hsconf acc t p a b u act).mp hc))
       · intro sa cov hu ha hf hlic hnoj hnoc k e hmem hr hproj
         have hu1 : v₁.publicUsable sa := (hpub sa).mpr hu
         have hlic1 : cov.checkpoint.licensesWhole cov.protocol v₁ :=
@@ -870,9 +872,9 @@ theorem eventual_account (v₁ v₂ : View)
       refine ⟨hlaw, hattr.symm ▸ hgr, ?_, ?_, ?_⟩
       · intro m k e ha hnc
         exact hocc m k e ((hassert m k e).mp ha) (fun hc => hnc ((hconf m k).mpr hc))
-      · intro acc t p a b act val ha hnc
-        exact hatt acc t p a b act val ((hstate acc t p a b act val).mp ha)
-          (fun hc => hnc ((hsconf acc t p a b act).mpr hc))
+      · intro acc t p a b u act val ha hnc
+        exact hatt acc t p a b u act val ((hstate acc t p a b u act val).mp ha)
+          (fun hc => hnc ((hsconf acc t p a b u act).mpr hc))
       · intro sa cov hu ha hf hlic hnoj hnoc k e hmem hr hproj
         have hlic2 : cov.checkpoint.licensesWhole cov.protocol v₂ :=
           (hck sa cov hu ha).mp hlic
@@ -1038,14 +1040,14 @@ theorem witness2_absent_field_does_not_establish_finality
       grounded_single_nonnormative attr _ (fun _ h => by cases h),
       ?_, ?_, ?_⟩
     · intro _ _ _ ⟨_, ⟨⟨hmem, _, _⟩, _⟩, _, _⟩ _; simp [v] at hmem
-    · intro _ _ _ _ _ _ _ ⟨_, _, ⟨⟨hmem, _, _⟩, _⟩, _, _, _⟩ _; simp [v] at hmem
+    · intro _ _ _ _ _ _ _ _ ⟨_, _, ⟨⟨hmem, _, _⟩, _⟩, _, _, _⟩ _; simp [v] at hmem
     · intro _ _ ⟨⟨hmem, _, _⟩, _⟩; simp [v] at hmem
   have hf : Compatible v hFinal := by
     refine ⟨lawful_single_nonnormative _ (fun _ h => by cases h) (fun _ h => by cases h),
       grounded_single_nonnormative attr _ (fun _ h => by cases h),
       ?_, ?_, ?_⟩
     · intro _ _ _ ⟨_, ⟨⟨hmem, _, _⟩, _⟩, _, _⟩ _; simp [v] at hmem
-    · intro _ _ _ _ _ _ _ ⟨_, _, ⟨⟨hmem, _, _⟩, _⟩, _, _, _⟩ _; simp [v] at hmem
+    · intro _ _ _ _ _ _ _ _ ⟨_, _, ⟨⟨hmem, _, _⟩, _⟩, _, _, _⟩ _; simp [v] at hmem
     · intro _ _ ⟨⟨hmem, _, _⟩, _⟩; simp [v] at hmem
   refine ⟨hp, hf, ?_⟩
   intro ⟨_, hall⟩
@@ -1143,7 +1145,7 @@ theorem witness3_daily_mark_does_not_establish_settlement
           ⟨.power a prov, (kFix, e)⟩ (.venue a) (kMark, markEntry)).mpr (Or.inl hm1)
       · cases heq
       · cases heq
-    · intro _ _ _ _ _ _ _ ⟨sa', _, ⟨⟨hmem, _, _⟩, _⟩, _, ha, _⟩ _
+    · intro _ _ _ _ _ _ _ _ ⟨sa', _, ⟨⟨hmem, _, _⟩, _⟩, _, ha, _⟩ _
       simp only [v, List.mem_singleton] at hmem
       subst hmem
       cases ha
@@ -1197,7 +1199,7 @@ theorem witness4_sampled_channel_does_not_establish_absence
       simp only [v, List.mem_singleton] at hmem
       subst hmem
       rcases hcase with ⟨_, heq⟩ | ⟨_, _, heq, _⟩ | ⟨_, _, heq, _⟩ <;> cases heq
-    · intro _ _ _ _ _ _ _ ⟨sa', _, ⟨⟨hmem, _, _⟩, _⟩, _, ha, _⟩ _
+    · intro _ _ _ _ _ _ _ _ ⟨sa', _, ⟨⟨hmem, _, _⟩, _⟩, _, ha, _⟩ _
       simp only [v, List.mem_singleton] at hmem
       subst hmem
       cases ha
@@ -1276,7 +1278,7 @@ theorem witness6_relayed_report_is_reportive
         cases hf
       · cases heq
       · cases heq
-    · intro _ _ _ _ _ _ _ ⟨sa', _, ⟨⟨hmem, _, _⟩, _⟩, _, ha, _⟩ _
+    · intro _ _ _ _ _ _ _ _ ⟨sa', _, ⟨⟨hmem, _, _⟩, _⟩, _, ha, _⟩ _
       simp only [v, List.mem_singleton] at hmem
       subst hmem
       cases ha
@@ -1384,7 +1386,7 @@ theorem view_conflict_under_whole_coverage_leaves_resolution_open
         · cases heq
         · cases heq
       · rcases hcase with ⟨_, heq⟩ | ⟨_, _, heq, _⟩ | ⟨_, _, heq, _⟩ <;> cases heq
-    · intro _ _ _ _ _ _ _ ⟨sa', _, ⟨⟨hmem, _, _⟩, _⟩, _, ha, _⟩ _
+    · intro _ _ _ _ _ _ _ _ ⟨sa', _, ⟨⟨hmem, _, _⟩, _⟩, _, ha, _⟩ _
       simp only [v, List.mem_cons, List.not_mem_nil, or_false] at hmem
       rcases hmem with rfl | rfl | rfl <;> cases ha
     · intro sa' cov' ⟨⟨hmem, _, _⟩, _⟩ ha _ _ _ hnoc
@@ -1414,9 +1416,11 @@ theorem view_conflict_under_whole_coverage_leaves_resolution_open
 admitting the matching history and establishing `h.attestsAccountState ... 100`. -/
 theorem constitutive_stateAttestation_excludes_disagreeing_history
     (attr : WriterAttribution) (account : Name .agreement) (asset : Name .asset)
-    (k : EntryKey) :
-    let e100 : KeeperEntry := .attestation "available_funds" asset "cash" 100 none
-    let e50  : KeeperEntry := .attestation "available_funds" asset "cash" 50 none
+    (unit : UnitSpec) (k : EntryKey) :
+    let proj : Name .quantity := ⟨⟨"keeper", "available_funds"⟩⟩
+    let basis : Name .quantity := ⟨⟨"keeper", "cash"⟩⟩
+    let e100 : KeeperEntry := .attestation proj asset basis 100 unit none
+    let e50  : KeeperEntry := .attestation proj asset basis 50 unit none
     let sa : StampedAssertion :=
       ⟨.stateAttestation account k e100, 0, attr.writerOf (.keeper account),
         ⟨"r", "bal"⟩, .recordObs, 1, []⟩
@@ -1426,31 +1430,31 @@ theorem constitutive_stateAttestation_excludes_disagreeing_history
     Compatible v h100 ∧
     ¬ Compatible v History.empty ∧
     ¬ Compatible v h50 ∧
-    ∀ h, Compatible v h → h.attestsAccountState account k.atUtc "available_funds" asset "cash" none 100 := by
-  intro e100 e50 sa v h100 h50
+    ∀ h, Compatible v h → h.attestsAccountState account k.atUtc proj asset basis unit none 100 := by
+  intro proj basis e100 e50 sa v h100 h50
   have hf : forceOf attr (attr.writerOf (.keeper account)) (.keeper account) = .constitutive :=
     (forceOf_eq_constitutive_iff attr _ _).mpr rfl
-  have hsa : v.assertsAccountState account k.atUtc "available_funds" asset "cash" none 100 :=
+  have hsa : v.assertsAccountState account k.atUtc proj asset basis unit none 100 :=
     ⟨sa, k, ⟨⟨by simp [v], by show (0 : Nat) < 1; decide, by show (1 : Nat) ≤ 1; decide⟩, by intro h; cases h⟩,
       hf, rfl, rfl⟩
-  have hnoStateConf : ¬ v.hasStateConflict account k.atUtc "available_funds" asset "cash" none := by
+  have hnoStateConf : ¬ v.hasStateConflict account k.atUtc proj asset basis unit none := by
     rintro ⟨v₁, v₂, ⟨sa₁, k₁, ⟨⟨hm1, _, _⟩, _⟩, _, ha1, _⟩, ⟨sa₂, k₂, ⟨⟨hm2, _, _⟩, _⟩, _, ha2, _⟩, hne⟩
     simp only [v, List.mem_singleton] at hm1 hm2
     subst hm1; subst hm2
     have hv1 : v₁ = 100 := by
       injection ha1 with _ _ he1
       dsimp only [e100] at he1
-      injection he1 with _ _ _ hval1 _
+      injection he1 with _ _ _ hval1 _ _
       exact hval1.symm
     have hv2 : v₂ = 100 := by
       injection ha2 with _ _ he2
       dsimp only [e100] at he2
-      injection he2 with _ _ _ hval2 _
+      injection he2 with _ _ _ hval2 _ _
       exact hval2.symm
     exact hne (hv1.trans hv2.symm)
   have hAll : ∀ h, Compatible v h →
-      h.attestsAccountState account k.atUtc "available_funds" asset "cash" none 100 :=
-    fun h hc => hc.2.2.2.1 account k.atUtc "available_funds" asset "cash" none 100 hsa hnoStateConf
+      h.attestsAccountState account k.atUtc proj asset basis unit none 100 :=
+    fun h hc => hc.2.2.2.1 account k.atUtc proj asset basis unit none 100 hsa hnoStateConf
   have hc100 : Compatible v h100 := by
     refine ⟨lawful_single_nonnormative ⟨.keeper account, (k, e100)⟩
       (fun _ h => by cases h) (fun _ h => by cases h),
@@ -1467,14 +1471,14 @@ theorem constitutive_stateAttestation_excludes_disagreeing_history
         cases hocc
         exact (mem_history_apply History.empty ⟨.keeper account, (k, e100)⟩
           (.keeper account) (k, e100)).mpr (Or.inr rfl)
-    · intro acc t p a b act val ⟨sa', k', ⟨⟨hmem, _, _⟩, _⟩, _, ha, ht⟩ _
+    · intro acc t p a b u act val ⟨sa', k', ⟨⟨hmem, _, _⟩, _⟩, _, ha, ht⟩ _
       simp only [v, List.mem_singleton] at hmem
       subst hmem
       injection ha with hacc hk' he
       subst hacc; subst hk'; subst ht
       dsimp only [e100] at he
-      injection he with hp ha' hb hval hact
-      subst hp; subst ha'; subst hb; subst hval; subst hact
+      injection he with hp ha' hb hval hu hact
+      subst hp; subst ha'; subst hb; subst hval; subst hu; subst hact
       refine ⟨⟨k, rfl, (mem_history_apply History.empty ⟨.keeper account, (k, e100)⟩
         (.keeper account) (k, e100)).mpr (Or.inr rfl)⟩, ?_⟩
       intro k'' val' _ hmem'
@@ -1482,7 +1486,7 @@ theorem constitutive_stateAttestation_excludes_disagreeing_history
         (.keeper account) _).mp hmem' with hempty | heq
       · exact absurd hempty (Finset.notMem_empty _)
       · have hpair := eq_of_heq (Sigma.mk.inj heq).2
-        have hke : KeeperEntry.attestation "available_funds" asset "cash" val' none = e100 :=
+        have hke : KeeperEntry.attestation proj asset basis val' unit none = e100 :=
           congrArg Prod.snd hpair
         dsimp only [e100] at hke
         injection hke
@@ -1544,7 +1548,7 @@ theorem projection_coverage_leaves_other_projection_open
     simp only [v, List.mem_singleton] at hmem
     subst hmem
     rcases hcase with ⟨_, heq⟩ | ⟨_, _, heq, _⟩ | ⟨_, _, heq, _⟩ <;> cases heq
-  · intro _ _ _ _ _ _ _ ⟨sa', _, ⟨⟨hmem, _, _⟩, _⟩, _, ha, _⟩ _
+  · intro _ _ _ _ _ _ _ _ ⟨sa', _, ⟨⟨hmem, _, _⟩, _⟩, _, ha, _⟩ _
     simp only [v, List.mem_singleton] at hmem
     subst hmem
     cases ha
@@ -1589,7 +1593,7 @@ theorem sequence_breaks_do_not_license_whole_coverage
     simp only [v, List.mem_singleton] at hmem
     subst hmem
     rcases hcase with ⟨_, heq⟩ | ⟨_, _, heq, _⟩ | ⟨_, _, heq, _⟩ <;> cases heq
-  · intro _ _ _ _ _ _ _ ⟨sa', _, ⟨⟨hmem, _, _⟩, _⟩, _, ha, _⟩ _
+  · intro _ _ _ _ _ _ _ _ ⟨sa', _, ⟨⟨hmem, _, _⟩, _⟩, _, ha, _⟩ _
     simp only [v, List.mem_singleton] at hmem
     subst hmem
     cases ha
@@ -1649,7 +1653,7 @@ theorem foreign_checkpoint_does_not_license_whole
       simp only [vForeign, List.mem_singleton] at hmem
       subst hmem
       rcases hcase with ⟨_, heq⟩ | ⟨_, _, heq, _⟩ | ⟨_, _, heq, _⟩ <;> cases heq
-    · intro _ _ _ _ _ _ _ ⟨sa', _, ⟨⟨hmem, _, _⟩, _⟩, _, ha, _⟩ _
+    · intro _ _ _ _ _ _ _ _ ⟨sa', _, ⟨⟨hmem, _, _⟩, _⟩, _, ha, _⟩ _
       simp only [vForeign, List.mem_singleton] at hmem
       subst hmem
       cases ha
@@ -1713,7 +1717,7 @@ theorem query_hypothesis_excluded_from_compatible
   have hCompatEmpty : Compatible v History.empty := by
     refine ⟨lawful_empty, grounded_empty attr, ?_, ?_, ?_⟩
     · intro _ _ _ ⟨sa', hpub, _, _⟩ _; exact (hNoPub sa' hpub).elim
-    · intro _ _ _ _ _ _ _ ⟨sa', _, hpub, _, _, _⟩ _; exact (hNoPub sa' hpub).elim
+    · intro _ _ _ _ _ _ _ _ ⟨sa', _, hpub, _, _, _⟩ _; exact (hNoPub sa' hpub).elim
     · intro sa' _ hpub; exact (hNoPub sa' hpub).elim
   refine ⟨hNoAssert, hCompatEmpty, ?_⟩
   intro ⟨_, hall⟩
@@ -1727,33 +1731,35 @@ log entries preserved in `hBoth.admissibleAccountState`), while `.latestBySequen
 uniquely to `50`. -/
 theorem distinct_keeper_keys_preserve_competing_resolutions
     (attr : WriterAttribution) (account : Name .agreement) (asset : Name .asset)
-    (atUtc : Option (Instant .utc)) :
+    (unit : UnitSpec) (atUtc : Option (Instant .utc)) :
+    let proj : Name .quantity := ⟨⟨"keeper", "available_funds"⟩⟩
+    let basis : Name .quantity := ⟨⟨"keeper", "cash"⟩⟩
     let k₁ : EntryKey := ⟨⟨"keeper", "b1"⟩, atUtc, some 1⟩
     let k₂ : EntryKey := ⟨⟨"keeper", "b2"⟩, atUtc, some 2⟩
-    let e₁ : KeeperEntry := .attestation "available_funds" asset "cash" 100 none
-    let e₂ : KeeperEntry := .attestation "available_funds" asset "cash" 50 none
+    let e₁ : KeeperEntry := .attestation proj asset basis 100 unit none
+    let e₂ : KeeperEntry := .attestation proj asset basis 50 unit none
     let w := attr.writerOf (.keeper account)
     let sa₁ : StampedAssertion := ⟨.stateAttestation account k₁ e₁, 0, w, ⟨"r", "b1"⟩, .recordObs, 1, []⟩
     let sa₂ : StampedAssertion := ⟨.stateAttestation account k₂ e₂, 1, w, ⟨"r", "b2"⟩, .recordObs, 2, []⟩
     let v : View := ⟨⟨2, Digest.zero⟩, [], witnessPrefixCut ⟨2, Digest.zero⟩, attr, [sa₁, sa₂]⟩
     let hBoth := History.apply (History.apply History.empty ⟨.keeper account, (k₁, e₁)⟩)
       ⟨.keeper account, (k₂, e₂)⟩
-    v.hasStateConflict account atUtc "available_funds" asset "cash" none ∧
+    v.hasStateConflict account atUtc proj asset basis unit none ∧
     Compatible v hBoth ∧
-    hBoth.admissibleAccountState account atUtc "available_funds" asset "cash" none 100 ∧
-    hBoth.admissibleAccountState account atUtc "available_funds" asset "cash" none 50 ∧
-    hBoth.resolvedAccountState account atUtc "available_funds" asset "cash" none .latestBySequence 50 ∧
-    ¬ hBoth.resolvedAccountState account atUtc "available_funds" asset "cash" none .latestBySequence 100 := by
-  intro k₁ k₂ e₁ e₂ w sa₁ sa₂ v hBoth
+    hBoth.admissibleAccountState account atUtc proj asset basis unit none 100 ∧
+    hBoth.admissibleAccountState account atUtc proj asset basis unit none 50 ∧
+    hBoth.resolvedAccountState account atUtc proj asset basis unit none .latestBySequence 50 ∧
+    ¬ hBoth.resolvedAccountState account atUtc proj asset basis unit none .latestBySequence 100 := by
+  intro proj basis k₁ k₂ e₁ e₂ w sa₁ sa₂ v hBoth
   have hf : forceOf attr w (.keeper account) = .constitutive :=
     (forceOf_eq_constitutive_iff attr w (.keeper account)).mpr rfl
-  have hsa₁ : v.assertsAccountState account atUtc "available_funds" asset "cash" none 100 :=
+  have hsa₁ : v.assertsAccountState account atUtc proj asset basis unit none 100 :=
     ⟨sa₁, k₁, ⟨⟨by simp [v], by show (0 : Nat) < 2; decide, by show (1 : Nat) ≤ 2; decide⟩, by intro h; cases h⟩,
       hf, rfl, rfl⟩
-  have hsa₂ : v.assertsAccountState account atUtc "available_funds" asset "cash" none 50 :=
+  have hsa₂ : v.assertsAccountState account atUtc proj asset basis unit none 50 :=
     ⟨sa₂, k₂, ⟨⟨by simp [v], by show (1 : Nat) < 2; decide, by show (2 : Nat) ≤ 2; decide⟩, by intro h; cases h⟩,
       hf, rfl, rfl⟩
-  have hStateConf : v.hasStateConflict account atUtc "available_funds" asset "cash" none :=
+  have hStateConf : v.hasStateConflict account atUtc proj asset basis unit none :=
     ⟨100, 50, hsa₁, hsa₂, by norm_num⟩
   have hkNe : k₁ ≠ k₂ := by
     intro hEq
@@ -1831,26 +1837,26 @@ theorem distinct_keeper_keys_preserve_competing_resolutions
           subst hacc; subst hk'; subst hke
           cases hocc
           exact hMem2
-    · intro acc t p a b act val ⟨sa', k', ⟨⟨hmem, _, _⟩, _⟩, _, ha, ht⟩ hnc
+    · intro acc t p a b u act val ⟨sa', k', ⟨⟨hmem, _, _⟩, _⟩, _, ha, ht⟩ hnc
       simp only [v, List.mem_cons, List.not_mem_nil, or_false] at hmem
       rcases hmem with rfl | rfl
       · injection ha with hacc hk' he
         subst hacc; subst hk'; subst ht
         dsimp only [e₁] at he
-        injection he with hp ha' hb _ hact
-        subst hp; subst ha'; subst hb; subst hact
+        injection he with hp ha' hb _ hu hact
+        subst hp; subst ha'; subst hb; subst hu; subst hact
         exact absurd hStateConf hnc
       · injection ha with hacc hk' he
         subst hacc; subst hk'; subst ht
         dsimp only [e₂] at he
-        injection he with hp ha' hb _ hact
-        subst hp; subst ha'; subst hb; subst hact
+        injection he with hp ha' hb _ hu hact
+        subst hp; subst ha'; subst hb; subst hu; subst hact
         exact absurd hStateConf hnc
     · intro sa' cov ⟨⟨hmem, _, _⟩, _⟩ ha
       simp only [v, List.mem_cons, List.not_mem_nil, or_false] at hmem
       rcases hmem with rfl | rfl <;> cases ha
   have hRes50 :
-      hBoth.resolvedAccountState account atUtc "available_funds" asset "cash" none .latestBySequence 50 := by
+      hBoth.resolvedAccountState account atUtc proj asset basis unit none .latestBySequence 50 := by
     refine ⟨k₂, 2, rfl, rfl, hMem2, ?_⟩
     intro k' n' val' _ hseq' hmem'
     rcases hUnwrap hmem' with h1 | h2
@@ -1863,7 +1869,7 @@ theorem distinct_keeper_keys_preserve_competing_resolutions
       refine ⟨by decide, fun h12 => by omega⟩
     · have hpair := eq_of_heq (Sigma.mk.inj h2).2
       have hk : k' = k₂ := congrArg Prod.fst hpair
-      have he : KeeperEntry.attestation "available_funds" asset "cash" val' none = e₂ :=
+      have he : KeeperEntry.attestation proj asset basis val' unit none = e₂ :=
         congrArg Prod.snd hpair
       subst hk
       change (some 2 : Option Nat) = some n' at hseq'
@@ -1873,7 +1879,7 @@ theorem distinct_keeper_keys_preserve_competing_resolutions
       dsimp only [e₂] at he
       injection he
   have hNotRes100 :
-      ¬ hBoth.resolvedAccountState account atUtc "available_funds" asset "cash" none .latestBySequence 100 := by
+      ¬ hBoth.resolvedAccountState account atUtc proj asset basis unit none .latestBySequence 100 := by
     rintro ⟨k', n', _, hseq', hmem', hmax⟩
     rcases hUnwrap hmem' with h1 | h2
     · have hk : k' = k₁ := congrArg Prod.fst (eq_of_heq (Sigma.mk.inj h1).2)
@@ -1883,10 +1889,10 @@ theorem distinct_keeper_keys_preserve_competing_resolutions
       subst hn1
       have hle := (hmax k₂ 2 50 rfl rfl hMem2).1
       omega
-    · have he : KeeperEntry.attestation "available_funds" asset "cash" 100 none = e₂ :=
+    · have he : KeeperEntry.attestation proj asset basis 100 unit none = e₂ :=
         congrArg Prod.snd (eq_of_heq (Sigma.mk.inj h2).2)
       dsimp only [e₂] at he
-      injection he with _ _ _ hval _
+      injection he with _ _ _ hval _ _
       norm_num at hval
   exact ⟨hStateConf, hCompat, ⟨k₁, rfl, hMem1⟩, ⟨k₂, rfl, hMem2⟩, hRes50, hNotRes100⟩
 

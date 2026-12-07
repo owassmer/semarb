@@ -15,10 +15,12 @@ require aeneas from "/Users/owenwassmer/.local/share/aeneas/nightly-2026.12.06-7
 @[default_target]
 lean_lib «Exact» where
   roots := #[`Exact.Types, `Exact.Funs]
+  defaultFacets := #[LeanLib.elabArtsFacet]
 
 @[default_target]
 lean_lib «SemArb» where
   roots := #[`SemArb]
+  defaultFacets := #[LeanLib.elabArtsFacet]
   leanOptions := #[
     ⟨`pp.unicode.fun, true⟩,
     ⟨`autoImplicit, false⟩
@@ -30,9 +32,11 @@ lean_lib «SemArb» where
 @[default_target]
 lean_lib «S1» where
   globs := #[.submodules `S1]
+  defaultFacets := #[LeanLib.elabArtsFacet]
 
 -- The recorded exceptions: for each statement changed only because Mathlib's `Set` is now a
 -- structure, a kernel-checked line that the new statement is the old proposition.
 @[default_target]
 lean_lib «PortChecks» where
   globs := #[.submodules `PortChecks]
+  defaultFacets := #[LeanLib.elabArtsFacet]

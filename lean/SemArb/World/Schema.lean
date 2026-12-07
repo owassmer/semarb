@@ -158,10 +158,11 @@ treated as covered by `(..., hi]`). -/
 def Instant.bucketEndsAtOrBefore {s : ClockScale} (x hi : Instant s) : Prop :=
   x.ticksNs + (x.precision.stepNs : Int) ≤ hi.ticksNs + (hi.precision.stepNs : Int)
 
-/-- Base physical or financial dimension of a numeric field or quantity. -/
+/-- Base physical or financial dimension of a numeric field or quantity (`evidence-statement`
+Departure 13: `BaseDimension.contracts` is retired because every listing is an instrument asset
+`AssetKind.instrument`, so its quantity is an amount of its own asset). -/
 inductive BaseDimension where
   | asset (a : Name .asset)
-  | contracts
   | timeNs
   | ratio
   | probability
@@ -231,7 +232,7 @@ packages). -/
 structure AgreementSpec where
   agreement : Name .agreement
   constitutingSource : Name .source
-  params : List (String × ParamValue)
+  params : List (Name .quantity × ParamValue)
   legs : List Leg
   deriving DecidableEq
 
@@ -331,8 +332,8 @@ inductive PayInput where
   | fillQty
   | fillNotional
   | fillMultiplier
-  | stepField (fieldName : String)
-  | param (paramName : String)
+  | stepField (fieldName : Name .quantity)
+  | param (paramName : Name .quantity)
   | slot (slotId : Nat)
   | passOneNet
   | accountBalance (asset : Name .asset)
@@ -487,11 +488,14 @@ inductive Conduct where
       (pass : Nat)
   /-- Keeping balances in `asset` on an account. -/
   | keep (asset : Name .asset)
-  /-- Trading an asset or multi-leg package under a protocol with tick, increment, minimum, and
-  admissible sides. -/
+  /-- Trading an asset or multi-leg package under a protocol with explicit price and quantity units
+  (fixing what `tick`, `qtyIncrement`, and `minQty` are measured in — `evidence-statement`
+  Departure 13), tick, increment, minimum, and admissible sides. -/
   | trade
       (subject : TradeSubject)
       (protocol : Name .protocol)
+      (priceUnit : UnitSpec)
+      (quantityUnit : UnitSpec)
       (tick : Quantum)
       (qtyIncrement : Quantum)
       (minQty : Quantum)
