@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use sha2::{Digest as _, Sha256};
-use tape::record::{Digest, Seq};
+use tape::record::{Digest, Seq, StreamId};
 
 use crate::capture::plan::ChosenSetSignal;
 use crate::capture::statements::{
@@ -959,13 +959,103 @@ impl ChosenLegSetTracker {
 
 // --- Bounded-Slot Permutation Without Replacement (`worZeroHitDepletion`) ------------------------
 
+/// Verified source observation evidence tying a tape `What::Received` occurrence strictly within
+/// the applied prefix (`0 < evidence_seq < applied_cut`) to a specific stream, plan entry, slot,
+/// epoch, and decoded subject.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservationEvidence {
+    evidence_seq: Seq,
+    stream: StreamId,
+    entry_id: String,
+    slot_index: usize,
+    epoch: u64,
+    subject: String,
+    applied_cut: Seq,
+}
+
+impl ObservationEvidence {
+    /// Construct verified observation evidence, refusing record 0 (`Began`), future/absent
+    /// references (`evidence_seq >= applied_cut`), or empty identifiers.
+    pub fn new(
+        evidence_seq: Seq,
+        stream: StreamId,
+        entry_id: impl Into<String>,
+        slot_index: usize,
+        epoch: u64,
+        subject: impl Into<String>,
+        applied_cut: Seq,
+    ) -> Result<Self, GraphError> {
+        let entry_id = entry_id.into();
+        let subject = subject.into();
+        if evidence_seq.0 == 0 {
+            return Err(GraphError(
+                "observation evidence cannot refer to seq 0 (Began)".to_owned(),
+            ));
+        }
+        if evidence_seq >= applied_cut {
+            return Err(GraphError(format!(
+                "observation evidence seq {} is outside applied prefix < {}",
+                evidence_seq.0, applied_cut.0
+            )));
+        }
+        if entry_id.trim().is_empty() {
+            return Err(GraphError(
+                "observation evidence requires non-empty entry_id".to_owned(),
+            ));
+        }
+        if subject.trim().is_empty() {
+            return Err(GraphError(
+                "observation evidence requires non-empty subject".to_owned(),
+            ));
+        }
+        Ok(Self {
+            evidence_seq,
+            stream,
+            entry_id,
+            slot_index,
+            epoch,
+            subject,
+            applied_cut,
+        })
+    }
+
+    pub fn evidence_seq(&self) -> Seq {
+        self.evidence_seq
+    }
+
+    pub fn stream(&self) -> StreamId {
+        self.stream
+    }
+
+    pub fn entry_id(&self) -> &str {
+        &self.entry_id
+    }
+
+    pub fn slot_index(&self) -> usize {
+        self.slot_index
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
+
+    pub fn applied_cut(&self) -> Seq {
+        self.applied_cut
+    }
+}
+
 /// Deterministic without-replacement rotator over a frozen versioned finite population.
 ///
 /// Designed for allowance-capped depth streams (e.g. IBKR's 3 concurrent `reqMktDepth` lines):
 /// completing one epoch visits every distinct member of the frozen population exactly once,
 /// realizing `worZeroHitDepletion`: keeps **issued requests** (`requested_in_epoch`) strictly
 /// separate from **source-established observations** (`observed_in_epoch`), so `epoch_complete()`
-/// holds ONLY once every distinct member of the frozen population has an evidenced observation.
+/// holds ONLY once every distinct member of the frozen population has verified
+/// [`ObservationEvidence`] tied to its requested slot, subject, and epoch.
 #[derive(Debug, Clone)]
 pub struct SlotRotator {
     entry_id: String,
@@ -976,6 +1066,7 @@ pub struct SlotRotator {
     cursor: usize,
     active_slots: Vec<Option<String>>,
     requested_in_epoch: BTreeSet<String>,
+    requested_slot_by_subject: BTreeMap<String, usize>,
     observed_in_epoch: BTreeMap<String, Seq>,
     completed_epochs: u64,
 }
@@ -1008,9 +1099,14 @@ impl SlotRotator {
             cursor: 0,
             active_slots: vec![None; max_slots],
             requested_in_epoch: BTreeSet::new(),
+            requested_slot_by_subject: BTreeMap::new(),
             observed_in_epoch: BTreeMap::new(),
             completed_epochs: 0,
         }
+    }
+
+    pub fn entry_id(&self) -> &str {
+        &self.entry_id
     }
 
     pub fn population_version(&self) -> Digest {
@@ -1054,25 +1150,49 @@ impl SlotRotator {
         !self.order.is_empty() && self.observed_in_epoch.len() == self.order.len()
     }
 
-    /// Record source reply evidence at `evidence_seq` establishing that `subject` was actually
-    /// observed in the current epoch, returning the [`RotationStatement`] to state on tape.
+    /// Record verified source reply evidence establishing that the requested subject was actually
+    /// observed on its requested slot in the current epoch, returning the [`RotationStatement`]
+    /// to state on tape.
     pub fn record_observation(
         &mut self,
-        slot_index: usize,
-        subject: &str,
-        evidence_seq: Seq,
+        evidence: &ObservationEvidence,
         detail: &str,
     ) -> Result<RotationStatement, GraphError> {
-        if slot_index >= self.max_slots {
+        if evidence.entry_id != self.entry_id {
             return Err(GraphError(format!(
-                "slot_index {slot_index} out of bounds for max_slots {}",
-                self.max_slots
+                "observation evidence entry_id {:?} does not match rotator entry {:?}",
+                evidence.entry_id, self.entry_id
             )));
         }
+        if evidence.epoch != self.epoch {
+            return Err(GraphError(format!(
+                "observation evidence epoch {} does not match current epoch {}",
+                evidence.epoch, self.epoch
+            )));
+        }
+        if evidence.slot_index >= self.max_slots {
+            return Err(GraphError(format!(
+                "slot_index {} out of bounds for max_slots {}",
+                evidence.slot_index, self.max_slots
+            )));
+        }
+        if evidence.evidence_seq.0 == 0 || evidence.evidence_seq >= evidence.applied_cut {
+            return Err(GraphError(format!(
+                "observation evidence seq {} is outside applied prefix < {}",
+                evidence.evidence_seq.0, evidence.applied_cut.0
+            )));
+        }
+        let subject = evidence.subject.as_str();
         if !self.requested_in_epoch.contains(subject) {
             return Err(GraphError(format!(
                 "subject {subject:?} was not requested in epoch {}",
                 self.epoch
+            )));
+        }
+        if self.requested_slot_by_subject.get(subject) != Some(&evidence.slot_index) {
+            return Err(GraphError(format!(
+                "subject {subject:?} was not requested on slot {} in epoch {}",
+                evidence.slot_index, self.epoch
             )));
         }
         let step_in_epoch = match self.order.iter().position(|s| s == subject) {
@@ -1085,7 +1205,7 @@ impl SlotRotator {
         };
         let was_complete = self.epoch_complete();
         self.observed_in_epoch
-            .insert(subject.to_owned(), evidence_seq);
+            .insert(subject.to_owned(), evidence.evidence_seq);
         if !was_complete && self.epoch_complete() {
             self.completed_epochs = self
                 .completed_epochs
@@ -1097,10 +1217,14 @@ impl SlotRotator {
             population_version: self.population_version,
             population_size: u64::try_from(self.order.len()).expect("pop size fits u64"),
             draw_law: format!("sha256_wor_permutation_epoch_{}", self.epoch),
-            slot_index: u64::try_from(slot_index).expect("slot fits u64"),
+            slot_index: u64::try_from(evidence.slot_index).expect("slot fits u64"),
             step_in_epoch,
             subject: subject.to_owned(),
-            observation_status: format!("observed_at_seq_{}: {detail}", evidence_seq.0),
+            observation_status: format!(
+                "observed_at_seq_{} (stream {}): {detail}",
+                evidence.evidence_seq.0, evidence.stream.0 .0
+            ),
+            evidence_seq: Some(evidence.evidence_seq),
         })
     }
 
@@ -1135,6 +1259,7 @@ impl SlotRotator {
             self.order = permuted_order(&pop_set, self.population_version, self.epoch);
             self.cursor = 0;
             self.requested_in_epoch.clear();
+            self.requested_slot_by_subject.clear();
             self.observed_in_epoch.clear();
         }
 
@@ -1143,6 +1268,8 @@ impl SlotRotator {
         self.cursor += 1;
         let cancel_subject = self.active_slots[slot_index].replace(next_subject.clone());
         self.requested_in_epoch.insert(next_subject.clone());
+        self.requested_slot_by_subject
+            .insert(next_subject.clone(), slot_index);
 
         let statement = RotationStatement {
             entry_id: self.entry_id.clone(),
@@ -1153,6 +1280,7 @@ impl SlotRotator {
             step_in_epoch,
             subject: next_subject.clone(),
             observation_status: format!("requested: {}", request_status.into()),
+            evidence_seq: None,
         };
 
         Ok(SlotTurn {

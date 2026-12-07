@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use tape::encoding::{put_string, put_varint, Fault, In};
 use tape::receipt::{Clock, Receipt, Shut, Stream};
-use tape::record::{Frame, Why};
+use tape::record::{Frame, Seq, StreamId, Why};
 
 use crate::auth::RedactedCredential;
 use crate::encoding::{Endpoints, PartialUnit};
@@ -130,6 +130,9 @@ pub enum FtpPassword {
 /// Result of retrieving one file via passive binary `RETR`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetrievedFile {
+    pub data_stream_id: StreamId,
+    pub retr_sent_seq: Seq,
+    pub transfer_end_seq: Seq,
     pub bytes: Vec<u8>,
     pub end: TransferEnd,
 }
@@ -173,6 +176,7 @@ pub struct Session {
     pos: usize,
     peer_ip: IpAddr,
     io_timeout: Option<Duration>,
+    last_sent_seq: Option<Seq>,
 }
 
 impl Session {
@@ -231,6 +235,7 @@ impl Session {
             pos: 0,
             peer_ip,
             io_timeout,
+            last_sent_seq: None,
         };
 
         let greeting = sess.read_reply()?;
@@ -333,6 +338,10 @@ impl Session {
         )?;
 
         let retr_reply = self.command_plain(&format!("RETR {remote_path}"))?;
+        let retr_sent_seq = match self.last_sent_seq {
+            Some(s) => s,
+            None => data_stream.name().0,
+        };
         if retr_reply.code != 150 && retr_reply.code != 125 {
             let msg = format!(
                 "ftp RETR {remote_path} rejected with code {}",
@@ -419,7 +428,8 @@ impl Session {
                 reply_code: final_reply.code,
             }
         };
-        data_stream.received(
+        let data_stream_id = data_stream.name();
+        let transfer_end_seq = data_stream.received(
             Frame {
                 kind: KIND_DATA_END,
                 bytes: end.encode(),
@@ -429,6 +439,9 @@ impl Session {
         data_stream.end(Why::Origin, (self.clock)())?;
 
         Ok(RetrievedFile {
+            data_stream_id,
+            retr_sent_seq,
+            transfer_end_seq,
             bytes: file_bytes,
             end,
         })
@@ -543,9 +556,15 @@ impl Session {
         }
     }
 
-    fn record_sent(&self, kind: u8, bytes: Vec<u8>, at: tape::record::Stamp) -> Result<(), Shut> {
+    fn record_sent(
+        &mut self,
+        kind: u8,
+        bytes: Vec<u8>,
+        at: tape::record::Stamp,
+    ) -> Result<(), Shut> {
         if let Some(stream) = &self.stream {
-            stream.sent(Frame { kind, bytes }, at)?;
+            let seq = stream.sent(Frame { kind, bytes }, at)?;
+            self.last_sent_seq = Some(seq);
         }
         Ok(())
     }

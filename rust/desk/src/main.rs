@@ -4,10 +4,10 @@
 //! - `desk tape handover SEGMENT`: what receipt costs the thread that hands a frame over.
 //! - `desk tape import SOURCE TAPE`: the segments of JSON lines in SOURCE onto the tape TAPE.
 //! - `desk tape segments TAPE`: what each segment of a tape holds.
-//! - `desk record --plan PLAN --tape TAPE [--seconds N]`: run the 4-venue capture into TAPE.
+//! - `desk record --plan PLAN --tape TAPE [--seconds N]`: run the capture engine into TAPE.
 //! - `desk capture check-plan PLAN`: validate a capture plan and print its canonical digest.
 //! - `desk capture verify-replay TAPE`: replay every `capture/act` trace against TAPE.
-//! - `desk capture print-default-plan`: emit the canonical 4-venue read-only capture plan JSON.
+//! - `desk capture print-default-plan`: emit the default read-only capture plan JSON.
 //! - `desk host`: what this process states of itself as a writer.
 
 mod tape_commands;

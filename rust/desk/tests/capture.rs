@@ -14,7 +14,7 @@ use aws_lc_rs::digest::{self as aws_digest};
 use base64::Engine as _;
 use desk::capture::graph::{
     hash_key_u64, in_hash_class, ChosenLegSetTracker, EdgeKey, GraphDelta, GraphDiscrepancy,
-    GraphSnapshot, ReleasedObservation, SlotRotator, VersionedGraph,
+    GraphSnapshot, ObservationEvidence, ReleasedObservation, SlotRotator, VersionedGraph,
 };
 use desk::capture::host_disk::{available_bytes, check_disk_guard};
 use desk::capture::plan::{
@@ -22,27 +22,28 @@ use desk::capture::plan::{
     PlanTapeSettings, RootRule, StreamForm, TransportKind,
 };
 use desk::capture::statements::{
-    ActIntent, ActStatement, FrontierStatement, GovernanceRuleStatement, HandoffResult,
-    HandoffStatement, HostDiskDecision, HostReadingStatement, IssuedAuthority, MissingDependency,
-    OutcomeKind, OutcomeStatement, PassedOverStatement, PlanStatement, RotationStatement, SeqSpan,
-    TraceEntry, TraceReply, Trigger, CHANNEL_ACT, CHANNEL_HANDOFF, CHANNEL_HOST,
-    CHANNEL_PASSED_OVER, CHANNEL_PLAN,
+    ActIntent, ActStatement, CursorStatement, EncodedGraphDelta, FrontierStatement,
+    GovernanceRuleStatement, GraphDeltaStatement, HandoffResult, HandoffStatement,
+    HostDiskDecision, HostReadingStatement, IssuedAuthority, MissingDependency, OutcomeKind,
+    OutcomeStatement, PassedOverStatement, PlanStatement, RotationStatement, SeqSpan, TraceEntry,
+    TraceReply, Trigger, CHANNEL_ACT, CHANNEL_GRAPH_DELTA, CHANNEL_HANDOFF, CHANNEL_HOST,
+    CHANNEL_OUTCOME, CHANNEL_PASSED_OVER, CHANNEL_PLAN,
 };
 use desk::capture::stream_runner::{
     FrameProjection, FrameProjector, OutboundPayload, PreFilterTracker, SeqField,
 };
 use desk::capture::supervisor::{
-    check_trace_against_state, replay_verify, IssueOutcome, ReplayMismatch, Supervisor, SyncMode,
-    TraceValidity,
+    check_trace_against_state, replay_verify, IssueOutcome, ReplayMismatch, Supervisor,
+    SupervisorError, SyncMode, TraceValidity,
 };
-use desk::capture::{default_4venue_plan, run_record_session, PlanPolicy, RecordRuntime};
+use desk::capture::{default_plan, run_record_session, PlanPolicy, RecordRuntime};
 use desk::this_run;
 use rustls::ServerConnection;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tape::directory::{self, Next};
 use tape::encoding::Fault;
 use tape::receipt::{self, Clock, Settings};
-use tape::record::{Digest, Seq, Stamp, StreamId, What, Why};
+use tape::record::{Digest, Frame, Seq, Stamp, StreamId, What, Why};
 use wire::tls::TrustStore;
 use wire::ws;
 
@@ -119,10 +120,10 @@ fn sample_plan(mark_every_ms: u64) -> CapturePlan {
 
 #[test]
 fn plan_grammar_divisibility_chain_and_statements_roundtrip() {
-    let default_plan = default_4venue_plan();
+    let default_plan = default_plan();
     let (bytes, digest) = default_plan
         .canonical_bytes_and_digest()
-        .expect("default 4-venue plan is valid");
+        .expect("default plan is valid");
     let (reparsed, reparsed_digest) = CapturePlan::parse_json(&bytes).expect("round-trip JSON");
     assert_eq!(reparsed, default_plan);
     assert_eq!(reparsed_digest, digest);
@@ -268,8 +269,16 @@ fn plan_grammar_divisibility_chain_and_statements_roundtrip() {
         step_in_epoch: 5,
         subject: "CFBTC".to_owned(),
         observation_status: "dwelling".to_owned(),
+        evidence_seq: Some(Seq(88)),
     };
     assert_eq!(RotationStatement::decode(&rot.encode()), Ok(rot));
+
+    let cur = CursorStatement {
+        entry_id: "kalshi_rest_catalog".to_owned(),
+        source_seq: Seq(77),
+        next_target: Some("/trade-api/v2/markets?cursor=abc".to_owned()),
+    };
+    assert_eq!(CursorStatement::decode(&cur.encode()), Ok(cur));
 
     let frontier = FrontierStatement {
         applied_cut: Seq(55),
@@ -436,6 +445,7 @@ fn dbsp_graph_reconciliation_bidirectional_closure_chosen_leg_set_and_rotator() 
     let pop: BTreeSet<String> = (0..7).map(|i| format!("FORECASTX_{i}")).collect();
     let mut rotator = SlotRotator::new("ibkr_l2", 3, &pop);
     let mut requested = BTreeSet::new();
+    let mut requested_slots: Vec<(usize, String)> = Vec::new();
     for step in 0..7usize {
         let slot = step % 3;
         let turn = rotator
@@ -447,6 +457,7 @@ fn dbsp_graph_reconciliation_bidirectional_closure_chosen_leg_set_and_rotator() 
             assert!(turn.cancel_subject.is_some());
         }
         assert!(requested.insert(turn.request_subject.clone()));
+        requested_slots.push((slot, turn.request_subject.clone()));
         assert_eq!(turn.statement.population_size, 7);
         assert_eq!(
             turn.statement.step_in_epoch,
@@ -460,17 +471,24 @@ fn dbsp_graph_reconciliation_bidirectional_closure_chosen_leg_set_and_rotator() 
     assert_eq!(requested, pop);
     assert_eq!(rotator.completed_epochs(), 0);
 
-    // Record source-evidenced observations for all 7 distinct members.
-    for (idx, subject) in requested.iter().enumerate() {
+    // Record source-evidenced observations for all 7 distinct members bound to their requested slots.
+    for (idx, (slot, subject)) in requested_slots.iter().enumerate() {
+        let ev_seq = Seq(100 + u64::try_from(idx).expect("fits"));
+        let evidence = ObservationEvidence::new(
+            ev_seq,
+            StreamId(Seq(10)),
+            "ibkr_l2",
+            *slot,
+            0,
+            subject.as_str(),
+            Seq(200),
+        )
+        .expect("valid observation evidence");
         let obs_stmt = rotator
-            .record_observation(
-                idx % 3,
-                subject,
-                Seq(100 + u64::try_from(idx).expect("fits")),
-                "l2_book_received",
-            )
+            .record_observation(&evidence, "l2_book_received")
             .expect("record observation");
         assert!(obs_stmt.observation_status.starts_with("observed_at_seq_"));
+        assert_eq!(obs_stmt.evidence_seq, Some(ev_seq));
     }
     assert!(rotator.epoch_complete());
     assert_eq!(rotator.completed_epochs(), 1);
@@ -562,12 +580,33 @@ fn act_before_bytes_with_blocked_periodic_mark_negative_control_and_crash_recove
     assert_eq!(recovered.unresolved_attempts().len(), 1);
     assert_eq!(recovered.allowances().in_flight_count("test_ws"), 1);
 
-    // Record AcceptedByTransport + TimedOut: local concurrency releases while external effect stays unresolved!
+    // Open a real stream, record real sent + TimedOut: local concurrency releases while external
+    // effect stays unresolved until a real subsequent origin reply arrives!
+    let stream = receipt
+        .open(
+            "loopback",
+            "loopback/ws:test",
+            "ws",
+            "wss://localhost/ws",
+            clock(),
+        )
+        .expect("open stream");
+    let stream_id = stream.name();
+    let sent_seq = stream
+        .sent(
+            Frame {
+                kind: 0,
+                bytes: b"{\"cmd\":\"subscribe\"}".to_vec(),
+            },
+            clock(),
+        )
+        .expect("sent frame");
+    sup.register_opened_stream(stream_id, "loopback", "loopback/ws:test");
     sup.record_handoff(
         &receipt,
         attempt_id,
-        Some(StreamId(Seq(99))),
-        HandoffResult::AcceptedByTransport { sent_seq: Seq(100) },
+        Some(stream_id),
+        HandoffResult::AcceptedByTransport { sent_seq },
         clock(),
     )
     .expect("handoff");
@@ -590,11 +629,23 @@ fn act_before_bytes_with_blocked_periodic_mark_negative_control_and_crash_recove
     );
     assert_eq!(recovered_after_timeout.unresolved_attempts().len(), 1);
 
-    // SettledByOrigin finally clears the unresolved external effect!
+    // Correlated origin reply finally clears the unresolved external effect!
+    let ack_seq = stream
+        .received(
+            Frame {
+                kind: 0,
+                bytes: b"{\"type\":\"subscribed\"}".to_vec(),
+            },
+            clock(),
+        )
+        .expect("received ack");
+    stream.end(Why::Desk, clock()).expect("end stream");
+    sup.register_received_evidence(ack_seq, stream_id)
+        .expect("register ack");
     sup.record_outcome(
         &receipt,
         attempt_id,
-        OutcomeKind::SettledByOrigin { ack_seq: Seq(105) },
+        OutcomeKind::SettledByOrigin { ack_seq },
         clock(),
     )
     .expect("settled");
@@ -1220,7 +1271,7 @@ fn end_to_end_desk_record_loopback_ws_prefilter_and_disk_floor_stop() {
                 },
             })
         }),
-        projector_factory: Box::new(|_| Box::new(JsonTestProjector)),
+        projector_factory: Box::new(|_| Ok(Box::new(JsonTestProjector))),
     };
 
     let summary = run_record_session(plan.clone(), plan_bytes, plan_digest, &dir, runtime)
@@ -1497,10 +1548,35 @@ fn sierra_control_atomic_graph_batch_and_rotator_observation_separation() {
     let receipt = tape.receipt();
     let mut sup = Supervisor::new(plan, plan_digest).expect("sup");
     sup.state_plan(&receipt, plan_bytes, clock()).expect("plan");
+    // Open a real authority-matching stream and record a real `What::Received` wire occurrence.
+    let stream = receipt
+        .open(
+            "loopback",
+            "loopback/ws:test",
+            "ws",
+            "wss://localhost/ws",
+            clock(),
+        )
+        .expect("open stream");
+    let stream_id = stream.name();
+    let wire_seq = stream
+        .received(
+            Frame {
+                kind: 0,
+                bytes: b"{\"m\":\"M1\"}".to_vec(),
+            },
+            clock(),
+        )
+        .expect("wire received");
+    stream.end(Why::Desk, clock()).expect("end stream");
+    sup.register_opened_stream(stream_id, "loopback", "loopback/ws:test");
+    sup.register_received_evidence(wire_seq, stream_id)
+        .expect("register wire evidence");
+
     sup.state_graph_deltas(
         &receipt,
-        "catalog",
-        Some(Seq(1)),
+        "stream_a",
+        wire_seq,
         &[
             GraphDelta::insert_node("M1"),
             GraphDelta::insert_node("E1"),
@@ -1513,8 +1589,8 @@ fn sierra_control_atomic_graph_batch_and_rotator_observation_separation() {
     assert!(sup
         .state_graph_deltas(
             &receipt,
-            "catalog",
-            None,
+            "stream_a",
+            wire_seq,
             &[
                 GraphDelta::insert_node("GHOST"),
                 GraphDelta::Node {
@@ -1537,7 +1613,7 @@ fn sierra_control_atomic_graph_batch_and_rotator_observation_separation() {
 
     // --- 1-subject SlotRotator: request != observation ---
     let pop1: BTreeSet<String> = ["ONLY_ONE".to_owned()].into_iter().collect();
-    let mut rot = SlotRotator::new("ibkr_l2", 1, &pop1);
+    let mut rot = SlotRotator::new("stream_a", 1, &pop1);
     let turn = rot.rotate_slot(0, "sent_req_mkt_depth").expect("request 1");
     assert_eq!(turn.request_subject, "ONLY_ONE");
     assert!(rot.all_requested_in_epoch());
@@ -1548,13 +1624,17 @@ fn sierra_control_atomic_graph_batch_and_rotator_observation_separation() {
     assert!(rot.observed_in_epoch().is_empty());
     assert_eq!(rot.completed_epochs(), 0);
 
+    let ev = recovered
+        .verify_observation_evidence("stream_a", 0, 0, wire_seq, "ONLY_ONE")
+        .expect("verified observation evidence");
     let obs = rot
-        .record_observation(0, "ONLY_ONE", Seq(42), "depth_snapshot_delivered")
+        .record_observation(&ev, "depth_snapshot_delivered")
         .expect("record obs");
     assert_eq!(obs.subject, "ONLY_ONE");
+    assert_eq!(obs.evidence_seq, Some(wire_seq));
     assert!(rot.epoch_complete());
     assert_eq!(rot.completed_epochs(), 1);
-    assert_eq!(rot.observed_in_epoch().get("ONLY_ONE"), Some(&Seq(42)));
+    assert_eq!(rot.observed_in_epoch().get("ONLY_ONE"), Some(&wire_seq));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1808,7 +1888,7 @@ fn end_to_end_http1_paged_read_and_graph_delta_replay() {
                 decision: HostDiskDecision::Continue,
             })
         }),
-        projector_factory: Box::new(|_| Box::new(PagedCatalogProjector)),
+        projector_factory: Box::new(|_| Ok(Box::new(PagedCatalogProjector))),
     };
 
     let summary =
@@ -1833,4 +1913,918 @@ fn end_to_end_http1_paged_read_and_graph_delta_replay() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// =================================================================================================
+// 13. Sierra 296 control 1: cursor continuation respects StopDesk & window allowance boundary
+// =================================================================================================
+
+fn tape_contains_stop_desk(tape_dir: &std::path::Path) -> bool {
+    let mut reader = directory::Reader::open(tape_dir);
+    loop {
+        match reader.next_item() {
+            Ok(Next::Record(rec)) => {
+                if let What::Stated { channel, bytes, .. } = &rec.what {
+                    if channel == CHANNEL_ACT {
+                        if let Ok(act) = ActStatement::decode(bytes) {
+                            if matches!(act.intent, ActIntent::StopDesk { .. }) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Next::Marked { .. }) => {}
+            Ok(Next::End(_)) | Err(_) => return false,
+        }
+    }
+}
+
+#[test]
+fn sierra_296_paged_cursor_respects_stop_desk_and_window_allowance() {
+    // --- Subtest A: peer holds Page 1 until StopDesk hits disk -> ZERO 2nd GET, Page 1 kept! ---
+    {
+        let dir = fresh_temp_dir("sierra296-stop-before-page2");
+        let (server_cfg, trust) = generate_self_signed_tls();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        listener
+            .set_nonblocking(false)
+            .expect("blocking accept for page 1");
+
+        let gets_received = Arc::new(AtomicU64::new(0));
+        let gets_s = gets_received.clone();
+        let dir_s = dir.clone();
+
+        let server = thread::spawn(move || {
+            let (tcp, _) = listener.accept().expect("accept page 1");
+            let conn = ServerConnection::new(server_cfg.clone()).expect("tls");
+            let mut tls = rustls::StreamOwned::new(conn, tcp);
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 2048];
+            while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tls.read(&mut tmp).expect("read page 1 req");
+                assert!(n > 0);
+                req_buf.extend_from_slice(&tmp[..n]);
+            }
+            gets_s.fetch_add(1, Ordering::SeqCst);
+
+            // Hold response until the disk-floor StopDesk is synced on tape!
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !tape_contains_stop_desk(&dir_s) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                tape_contains_stop_desk(&dir_s),
+                "expected StopDesk to be durable on tape before releasing page 1"
+            );
+
+            let body = r#"{"node":"ESTABLISHED_PAGE_1","next":"/page2"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            tls.write_all(resp.as_bytes()).expect("write page 1 resp");
+            tls.flush().expect("flush page 1 resp");
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+
+            // Briefly watch for any illegal 2nd GET after StopDesk!
+            listener.set_nonblocking(true).expect("nonblocking");
+            let watch_until = Instant::now() + Duration::from_millis(150);
+            while Instant::now() < watch_until {
+                if let Ok((_tcp2, _)) = listener.accept() {
+                    gets_s.fetch_add(1, Ordering::SeqCst);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let mut plan = sample_plan(2_000);
+        plan.disk_guard.check_every_ms = 25;
+        plan.allowances = vec![AllowanceSpec {
+            key: "paged_one".to_owned(),
+            max_concurrent: 1,
+            max_per_window: 1,
+            window_ms: 60_000,
+        }];
+        plan.entries = vec![PlanEntry {
+            id: "catalog_paged".to_owned(),
+            origin: "loopback".to_owned(),
+            channel: "loopback/rest:markets".to_owned(),
+            form: StreamForm::PagedRead,
+            transport: TransportKind::Http1Tls,
+            endpoint: format!("https://localhost:{}/page1", addr.port()),
+            connect_addr: addr.to_string(),
+            server_name: "localhost".to_owned(),
+            allowance_key: "paged_one".to_owned(),
+            authority: EntryAuthority::ReadOnly {
+                account: "public".to_owned(),
+            },
+            root_rule: RootRule::Whole,
+            silence_timeout_ms: 5_000,
+            refresh_every_secs: None,
+            max_subjects_per_connection: None,
+        }];
+        let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+
+        let probe_calls = Arc::new(AtomicU64::new(0));
+        let probe_calls_c = probe_calls.clone();
+        let runtime = RecordRuntime {
+            trust,
+            clock: Arc::new(this_run::now),
+            max_duration: Some(Duration::from_secs(5)),
+            disk_probe: Box::new(move |path, guard| {
+                let n = probe_calls_c.fetch_add(1, Ordering::SeqCst);
+                let (free_bytes, decision) = if n == 0 {
+                    (10_000_000_000, HostDiskDecision::Continue)
+                } else {
+                    (100_000, HostDiskDecision::StopNearFloor)
+                };
+                Ok(HostReadingStatement {
+                    volume_path: path.display().to_string(),
+                    free_bytes,
+                    floor_bytes: guard.free_floor_bytes,
+                    margin_bytes: guard.margin_bytes,
+                    decision,
+                })
+            }),
+            projector_factory: Box::new(|_| Ok(Box::new(PagedCatalogProjector))),
+        };
+
+        let summary =
+            run_record_session(plan.clone(), plan_bytes, plan_digest, &dir, runtime).expect("run");
+        server.join().expect("server joined");
+
+        assert!(summary.stopped_on_disk_floor);
+        assert_eq!(
+            gets_received.load(Ordering::SeqCst),
+            1,
+            "ZERO continuation GETs may be sent after StopDesk!"
+        );
+
+        let recovered = Supervisor::recover_from_tape(&dir).expect("recover");
+        assert!(
+            recovered.graph().has_node("ESTABLISHED_PAGE_1"),
+            "traversal established by Page 1 response MUST be preserved"
+        );
+        assert_eq!(recovered.pending_cursor("catalog_paged"), Some("/page2"));
+
+        let replay = replay_verify(&dir, &PlanPolicy::new(plan)).expect("replay");
+        assert!(
+            replay.mismatches.is_empty(),
+            "stop-before-page2 replay mismatches: {:?}",
+            replay.mismatches
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Subtest B: max_per_window = 1 without stop -> supervisor refuses page 2 cleanly ---
+    {
+        let dir = fresh_temp_dir("sierra296-allowance-page1-only");
+        let (server_cfg, trust) = generate_self_signed_tls();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+
+        let gets_received = Arc::new(AtomicU64::new(0));
+        let gets_s = gets_received.clone();
+        let server = thread::spawn(move || {
+            let (tcp, _) = listener.accept().expect("accept page 1");
+            let conn = ServerConnection::new(server_cfg.clone()).expect("tls");
+            let mut tls = rustls::StreamOwned::new(conn, tcp);
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 2048];
+            while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tls.read(&mut tmp).expect("read req");
+                assert!(n > 0);
+                req_buf.extend_from_slice(&tmp[..n]);
+            }
+            gets_s.fetch_add(1, Ordering::SeqCst);
+            let body = r#"{"node":"ALLOWANCE_PAGE_1","next":"/page2"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            tls.write_all(resp.as_bytes()).expect("write resp");
+            tls.flush().expect("flush resp");
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+
+            listener.set_nonblocking(true).expect("nonblocking");
+            let watch_until = Instant::now() + Duration::from_millis(200);
+            while Instant::now() < watch_until {
+                if let Ok((_tcp2, _)) = listener.accept() {
+                    gets_s.fetch_add(1, Ordering::SeqCst);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let mut plan = sample_plan(2_000);
+        plan.allowances = vec![AllowanceSpec {
+            key: "paged_one".to_owned(),
+            max_concurrent: 1,
+            max_per_window: 1,
+            window_ms: 60_000,
+        }];
+        plan.entries = vec![PlanEntry {
+            id: "catalog_paged".to_owned(),
+            origin: "loopback".to_owned(),
+            channel: "loopback/rest:markets".to_owned(),
+            form: StreamForm::PagedRead,
+            transport: TransportKind::Http1Tls,
+            endpoint: format!("https://localhost:{}/page1", addr.port()),
+            connect_addr: addr.to_string(),
+            server_name: "localhost".to_owned(),
+            allowance_key: "paged_one".to_owned(),
+            authority: EntryAuthority::ReadOnly {
+                account: "public".to_owned(),
+            },
+            root_rule: RootRule::Whole,
+            silence_timeout_ms: 5_000,
+            refresh_every_secs: None,
+            max_subjects_per_connection: None,
+        }];
+        let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+
+        let runtime = RecordRuntime {
+            trust,
+            clock: Arc::new(this_run::now),
+            max_duration: Some(Duration::from_millis(300)),
+            disk_probe: Box::new(|path, guard| {
+                Ok(HostReadingStatement {
+                    volume_path: path.display().to_string(),
+                    free_bytes: 10_000_000_000,
+                    floor_bytes: guard.free_floor_bytes,
+                    margin_bytes: guard.margin_bytes,
+                    decision: HostDiskDecision::Continue,
+                })
+            }),
+            projector_factory: Box::new(|_| Ok(Box::new(PagedCatalogProjector))),
+        };
+
+        let summary =
+            run_record_session(plan.clone(), plan_bytes, plan_digest, &dir, runtime).expect("run");
+        server.join().expect("server joined");
+
+        assert_eq!(
+            gets_received.load(Ordering::SeqCst),
+            1,
+            "max_per_window=1 MUST block page 2 continuation!"
+        );
+        // Only Startup (page 1) + Shutdown (StopDesk) acts were issued.
+        assert_eq!(summary.acts_issued, 2);
+
+        let recovered = Supervisor::recover_from_tape(&dir).expect("recover");
+        assert!(recovered.graph().has_node("ALLOWANCE_PAGE_1"));
+        assert_eq!(recovered.pending_cursor("catalog_paged"), Some("/page2"));
+
+        let replay = replay_verify(&dir, &PlanPolicy::new(plan)).expect("replay");
+        assert!(
+            replay.mismatches.is_empty(),
+            "allowance-bounded replay mismatches: {:?}",
+            replay.mismatches
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// =================================================================================================
+// 14. Sierra 296 control 2: two-entry plan catches unissued 2nd entry & window-bound DiskCheck
+// =================================================================================================
+
+#[test]
+fn sierra_296_two_entry_plan_replay_catches_unissued_second_entry_and_unbound_disk() {
+    // --- Subtest A: 2-entry plan issues only entry_1 + ConnectFailed -> replay catches entry_2 ---
+    {
+        let dir = fresh_temp_dir("sierra296-two-entry");
+        let mut plan = sample_plan(2_000);
+        let mut entry2 = plan.entries[0].clone();
+        entry2.id = "stream_b".to_owned();
+        entry2.endpoint = "wss://localhost/ws2".to_owned();
+        plan.entries.push(entry2);
+
+        let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+        let clock = fixed_clock(500_000);
+        let (tape, _) = receipt::open(
+            &dir,
+            &plan.tape.to_receipt_settings(0),
+            this_run::run().expect("run"),
+            clock.clone(),
+        )
+        .expect("open");
+        let receipt = tape.receipt();
+        let policy = PlanPolicy::new(plan.clone());
+        let mut sup = Supervisor::new(plan.clone(), plan_digest).expect("sup");
+        sup.state_plan(&receipt, plan_bytes, clock()).expect("plan");
+
+        // Issue ONLY entry_1 (`stream_a`), record ConnectFailed, and NEVER issue `stream_b`!
+        let a1 = match sup
+            .evaluate_and_issue(&receipt, &policy, Trigger::Startup, clock())
+            .expect("eval")
+            .expect("issued")
+        {
+            IssueOutcome::Issued { attempt_id, .. } => attempt_id,
+            IssueOutcome::RefusedLocalCapability { reason, .. } => panic!("refused: {reason}"),
+        };
+        sup.record_outcome(
+            &receipt,
+            a1,
+            OutcomeKind::ConnectFailed("connection refused".to_owned()),
+            clock(),
+        )
+        .expect("connect failed");
+        tape.close().expect("close");
+
+        let report = replay_verify(&dir, &policy).expect("replay");
+        assert!(
+            report.mismatches.iter().any(|m| matches!(
+                m,
+                ReplayMismatch::MissingRequiredAct {
+                    trigger: Trigger::Startup,
+                    expected_intent: ActIntent::OpenStream { entry_id, .. },
+                    ..
+                } if entry_id == "stream_b"
+            )),
+            "expected MissingRequiredAct for unissued stream_b, got {:?}",
+            report.mismatches
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Subtest B: DiskCheck StopNearFloor followed by another capture/host before StopDesk ---
+    {
+        let dir = fresh_temp_dir("sierra296-disk-window");
+        let plan = sample_plan(2_000);
+        let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+        let clock = fixed_clock(600_000);
+        let (tape, _) = receipt::open(
+            &dir,
+            &plan.tape.to_receipt_settings(0),
+            this_run::run().expect("run"),
+            clock.clone(),
+        )
+        .expect("open");
+        let receipt = tape.receipt();
+        let policy = PlanPolicy::new(plan.clone());
+        let mut sup = Supervisor::new(plan.clone(), plan_digest).expect("sup");
+        sup.state_plan(&receipt, plan_bytes, clock()).expect("plan");
+
+        // First StopNearFloor with NO StopDesk issued!
+        let first_floor_seq = sup
+            .state_host_reading(
+                &receipt,
+                HostReadingStatement {
+                    volume_path: "/tmp".to_owned(),
+                    free_bytes: 100_000,
+                    floor_bytes: 600_000_000,
+                    margin_bytes: 200_000_000,
+                    decision: HostDiskDecision::StopNearFloor,
+                },
+                clock(),
+            )
+            .expect("host 1");
+        // Next capture/host reading closes the first DiskCheck trigger window!
+        let second_at = clock();
+        sup.state_host_reading(
+            &receipt,
+            HostReadingStatement {
+                volume_path: "/tmp".to_owned(),
+                free_bytes: 100_000,
+                floor_bytes: 600_000_000,
+                margin_bytes: 200_000_000,
+                decision: HostDiskDecision::StopNearFloor,
+            },
+            second_at,
+        )
+        .expect("host 2");
+        // Only the SECOND reading issues StopDesk — MUST NOT excuse the omitted first StopDesk!
+        let _ = sup
+            .evaluate_and_issue(&receipt, &policy, Trigger::DiskCheck, second_at)
+            .expect("stop 2");
+        tape.close().expect("close");
+
+        let report = replay_verify(&dir, &policy).expect("replay");
+        assert!(
+            report.mismatches.iter().any(|m| matches!(
+                m,
+                ReplayMismatch::MissingRequiredAct {
+                    trigger: Trigger::DiskCheck,
+                    expected_at_cut,
+                    expected_intent: ActIntent::StopDesk { .. },
+                    ..
+                } if *expected_at_cut == Seq(first_floor_seq.0 + 1)
+            )),
+            "expected MissingRequiredAct bound to first StopNearFloor cut {}, got {:?}",
+            first_floor_seq.0 + 1,
+            report.mismatches
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// =================================================================================================
+// 15. Sierra 296 control 3: rejects future/absent source_seq on graph deltas and rotation
+// =================================================================================================
+
+#[test]
+fn sierra_296_rejects_future_or_absent_source_seq_on_graph_and_rotation() {
+    let dir = fresh_temp_dir("sierra296-future-seq");
+    let plan = sample_plan(2_000);
+    let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+    let clock = fixed_clock(700_000);
+    let (tape, _) = receipt::open(
+        &dir,
+        &plan.tape.to_receipt_settings(0),
+        this_run::run().expect("run"),
+        clock.clone(),
+    )
+    .expect("open");
+    let receipt = tape.receipt();
+    let mut sup = Supervisor::new(plan.clone(), plan_digest).expect("sup");
+    sup.state_plan(&receipt, plan_bytes, clock()).expect("plan");
+
+    // 1. Live state_graph_deltas rejects future/absent Seq(999) with zero mutation!
+    let live_err = sup
+        .state_graph_deltas(
+            &receipt,
+            "stream_a",
+            Seq(999),
+            &[GraphDelta::insert_node("FUTURE_NODE")],
+            clock(),
+        )
+        .expect_err("Seq(999) must fail live");
+    assert!(matches!(
+        live_err,
+        SupervisorError::InvalidEvidenceProvenance { .. }
+    ));
+    assert!(!sup.graph().has_node("FUTURE_NODE"));
+
+    // 2. SlotRotator + ObservationEvidence reject future Seq(999) & wrong slot!
+    let pop1: BTreeSet<String> = ["ONLY_ONE".to_owned()].into_iter().collect();
+    let mut rot = SlotRotator::new("stream_a", 2, &pop1);
+    let _ = rot.rotate_slot(0, "requested").expect("rotate 0");
+    assert!(
+        ObservationEvidence::new(
+            Seq(999),
+            StreamId(Seq(2)),
+            "stream_a",
+            0,
+            0,
+            "ONLY_ONE",
+            Seq(10)
+        )
+        .is_err(),
+        "ObservationEvidence must reject seq >= applied_cut"
+    );
+    assert!(
+        sup.verify_observation_evidence("stream_a", 0, 0, Seq(999), "ONLY_ONE")
+            .is_err(),
+        "Supervisor must reject absent/future rotation evidence"
+    );
+    // Valid evidence on the WRONG slot (slot 1 when requested on slot 0) is also rejected!
+    let wrong_slot_ev = ObservationEvidence::new(
+        Seq(5),
+        StreamId(Seq(2)),
+        "stream_a",
+        1,
+        0,
+        "ONLY_ONE",
+        Seq(10),
+    )
+    .expect("constructed");
+    assert!(rot
+        .record_observation(&wrong_slot_ev, "wrong_slot")
+        .is_err());
+    assert!(
+        !rot.epoch_complete(),
+        "rotator must remain incomplete after rejected evidence"
+    );
+
+    // 3. Adversarial raw `capture/graph_delta` referring to future Seq(999) fails recovery!
+    let forged = GraphDeltaStatement {
+        source_entry_id: "stream_a".to_owned(),
+        source_seq: Some(Seq(999)),
+        deltas: vec![EncodedGraphDelta::Node {
+            id: "FORGED_FUTURE".to_owned(),
+            weight: 1,
+        }],
+    };
+    receipt
+        .state(CHANNEL_GRAPH_DELTA, forged.encode(), clock())
+        .expect("write raw forged delta");
+    tape.close().expect("close");
+
+    let rec_err = Supervisor::recover_from_tape(&dir)
+        .expect_err("recovery MUST reject graph delta citing future Seq(999)");
+    assert!(matches!(
+        rec_err,
+        SupervisorError::InvalidEvidenceProvenance { .. }
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// =================================================================================================
+// 16. Sierra 296 control 4: rejects uncorrelated Seq(0) discharge & incomplete FTP TransferEnd
+// =================================================================================================
+
+fn spawn_loopback_ftp_server(
+    payload: Vec<u8>,
+    completion_reply: &'static str,
+) -> (std::net::SocketAddr, thread::JoinHandle<()>) {
+    let ctrl_listener = TcpListener::bind("127.0.0.1:0").expect("bind ftp ctrl");
+    let ctrl_addr = ctrl_listener.local_addr().expect("ctrl addr");
+    let handle = thread::spawn(move || {
+        let (mut ctrl, _) = ctrl_listener.accept().expect("accept ftp ctrl");
+        ctrl.write_all(b"220 loopback-ftp ready\r\n")
+            .expect("greeting");
+        let mut buf = [0u8; 1024];
+        let mut pending_data: Option<TcpListener> = None;
+
+        loop {
+            let n = match ctrl.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            let cmd = String::from_utf8_lossy(&buf[..n]);
+            for line in cmd.lines() {
+                let upper = line.trim();
+                if upper.starts_with("USER ") {
+                    let _ = ctrl.write_all(b"331 password ok\r\n");
+                } else if upper.starts_with("PASS ") {
+                    let _ = ctrl.write_all(b"230 logged in\r\n");
+                } else if upper.starts_with("TYPE ") {
+                    let _ = ctrl.write_all(b"200 binary mode\r\n");
+                } else if upper == "PASV" {
+                    let dl = TcpListener::bind("127.0.0.1:0").expect("bind data");
+                    let p = dl.local_addr().expect("data addr").port();
+                    let p1 = p / 256;
+                    let p2 = p % 256;
+                    pending_data = Some(dl);
+                    let _ = ctrl.write_all(
+                        format!("227 Entering Passive Mode (127,0,0,1,{p1},{p2})\r\n").as_bytes(),
+                    );
+                } else if upper.starts_with("RETR ") {
+                    let _ = ctrl.write_all(b"150 opening binary data connection\r\n");
+                    if let Some(dl) = pending_data.take() {
+                        if let Ok((mut ds, _)) = dl.accept() {
+                            let _ = ds.write_all(&payload);
+                            let _ = ds.flush();
+                        }
+                    }
+                    let _ = ctrl.write_all(completion_reply.as_bytes());
+                } else if upper == "QUIT" {
+                    let _ = ctrl.write_all(b"221 bye\r\n");
+                    return;
+                }
+            }
+        }
+    });
+    (ctrl_addr, handle)
+}
+
+struct LineCountDocProjector;
+
+impl FrameProjector for LineCountDocProjector {
+    fn project_bytes(&mut self, bytes: &[u8]) -> FrameProjection {
+        let mut deltas = Vec::new();
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                deltas.push(GraphDelta::insert_node(format!("ftp_row:{line}")));
+            }
+        }
+        FrameProjection {
+            subscription_id: None,
+            seq: SeqField::Unsequenced,
+            subject_key: None,
+            used_field_dependencies: Vec::new(),
+            next_cursor: None,
+            graph_deltas: deltas,
+        }
+    }
+
+    fn encode_intent(&mut self, _intent: &ActIntent) -> Result<Option<OutboundPayload>, String> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn sierra_296_rejects_uncorrelated_seq0_discharge_and_incomplete_ftp_transfer() {
+    // --- Subtest A: SettledByOrigin { ack_seq: Seq(0) } rejected both live and on recovery ---
+    {
+        let dir = fresh_temp_dir("sierra296-seq0-live");
+        let plan = sample_plan(2_000);
+        let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+        let clock = fixed_clock(800_000);
+        let (tape, _) = receipt::open(
+            &dir,
+            &plan.tape.to_receipt_settings(0),
+            this_run::run().expect("run"),
+            clock.clone(),
+        )
+        .expect("open");
+        let receipt = tape.receipt();
+        let mut sup = Supervisor::new(plan.clone(), plan_digest).expect("sup");
+        sup.state_plan(&receipt, plan_bytes, clock()).expect("plan");
+
+        let auth = IssuedAuthority {
+            route: "wss://localhost/ws".to_owned(),
+            account: "DUR416015".to_owned(),
+            operation: "subscribe".to_owned(),
+            max_cash_effect_micros: 0,
+            allowance_key: "test_ws".to_owned(),
+            allowance_cost: 1,
+            read_only_enforced: true,
+        };
+        let intent = ActIntent::Subscribe {
+            entry_id: "stream_a".to_owned(),
+            subjects: vec!["M1".to_owned()],
+        };
+        let a1 = match sup
+            .issue_act(
+                &receipt,
+                Some("stream_a"),
+                Trigger::Startup,
+                clock(),
+                auth,
+                Vec::new(),
+                intent,
+            )
+            .expect("issue")
+        {
+            IssueOutcome::Issued { attempt_id, .. } => attempt_id,
+            IssueOutcome::RefusedLocalCapability { reason, .. } => panic!("refused: {reason}"),
+        };
+        let stream = receipt
+            .open("test", "test/ws", "ws", "wss://localhost/ws", clock())
+            .expect("open stream");
+        let stream_id = stream.name();
+        sup.register_opened_stream(stream_id, "test", "test/ws");
+        sup.record_handoff(
+            &receipt,
+            a1,
+            Some(stream_id),
+            HandoffResult::IndeterminateTransport {
+                reason: "broken pipe after write".to_owned(),
+            },
+            clock(),
+        )
+        .expect("indeterminate");
+
+        // Attempting to discharge with Seq(0) (Began) MUST fail live and leave effect unresolved!
+        let err = sup
+            .record_outcome(
+                &receipt,
+                a1,
+                OutcomeKind::SettledByOrigin { ack_seq: Seq(0) },
+                clock(),
+            )
+            .expect_err("Seq(0) discharge MUST fail");
+        assert!(matches!(
+            err,
+            SupervisorError::InvalidEvidenceProvenance { .. }
+        ));
+        assert!(
+            sup.attempts()
+                .get(&a1)
+                .expect("a1")
+                .unresolved_external_effect
+        );
+
+        // Now deliver a genuine subsequent origin reply on the same stream -> cleanly settles!
+        let real_ack_seq = stream
+            .received(
+                Frame {
+                    kind: 0,
+                    bytes: b"{\"type\":\"subscribed\"}".to_vec(),
+                },
+                clock(),
+            )
+            .expect("real ack");
+        stream.end(Why::Desk, clock()).expect("end stream");
+        sup.register_received_evidence(real_ack_seq, stream_id)
+            .expect("reg ack");
+        sup.record_outcome(
+            &receipt,
+            a1,
+            OutcomeKind::SettledByOrigin {
+                ack_seq: real_ack_seq,
+            },
+            clock(),
+        )
+        .expect("correlated discharge succeeds");
+        assert!(
+            !sup.attempts()
+                .get(&a1)
+                .expect("a1")
+                .unresolved_external_effect
+        );
+        tape.close().expect("close");
+
+        let recovered = Supervisor::recover_from_tape(&dir).expect("recover correlated");
+        assert!(
+            !recovered
+                .attempts()
+                .get(&a1)
+                .expect("rec a1")
+                .unresolved_external_effect
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Raw adversarial `SettledByOrigin { ack_seq: Seq(0) }` written directly on tape fails recovery!
+    {
+        let dir = fresh_temp_dir("sierra296-seq0-raw-tape");
+        let plan = sample_plan(2_000);
+        let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+        let clock = fixed_clock(850_000);
+        let (tape, _) = receipt::open(
+            &dir,
+            &plan.tape.to_receipt_settings(0),
+            this_run::run().expect("run"),
+            clock.clone(),
+        )
+        .expect("open");
+        let receipt = tape.receipt();
+        let mut sup = Supervisor::new(plan, plan_digest).expect("sup");
+        sup.state_plan(&receipt, plan_bytes, clock()).expect("plan");
+        let a1 = match sup
+            .issue_act(
+                &receipt,
+                Some("stream_a"),
+                Trigger::Startup,
+                clock(),
+                IssuedAuthority {
+                    route: "wss://localhost/ws".to_owned(),
+                    account: "DUR416015".to_owned(),
+                    operation: "subscribe".to_owned(),
+                    max_cash_effect_micros: 0,
+                    allowance_key: "test_ws".to_owned(),
+                    allowance_cost: 1,
+                    read_only_enforced: true,
+                },
+                Vec::new(),
+                ActIntent::Subscribe {
+                    entry_id: "stream_a".to_owned(),
+                    subjects: vec!["M1".to_owned()],
+                },
+            )
+            .expect("issue")
+        {
+            IssueOutcome::Issued { attempt_id, .. } => attempt_id,
+            IssueOutcome::RefusedLocalCapability { reason, .. } => panic!("refused: {reason}"),
+        };
+        sup.record_handoff(
+            &receipt,
+            a1,
+            None,
+            HandoffResult::IndeterminateTransport {
+                reason: "reset".to_owned(),
+            },
+            clock(),
+        )
+        .expect("handoff");
+        let forged_outcome = OutcomeStatement {
+            attempt_id: a1,
+            outcome: OutcomeKind::SettledByOrigin { ack_seq: Seq(0) },
+        };
+        receipt
+            .state(CHANNEL_OUTCOME, forged_outcome.encode(), clock())
+            .expect("write raw outcome");
+        tape.close().expect("close");
+
+        let rec_err = Supervisor::recover_from_tape(&dir)
+            .expect_err("recovery MUST reject raw Seq(0) discharge");
+        assert!(matches!(
+            rec_err,
+            SupervisorError::InvalidEvidenceProvenance { .. }
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Subtest B: FTP 426 EofWithoutPositiveCompletion vs 226 CompletedWith226 ---
+    {
+        // Case 1: FTP 426 aborted -> ZERO graph deltas, attempt stays unresolved!
+        let dir = fresh_temp_dir("sierra296-ftp-426");
+        let (addr, server) = spawn_loopback_ftp_server(
+            b"PARTIAL_ROW_DO_NOT_PROJECT\n".to_vec(),
+            "426 Connection closed; transfer aborted\r\n",
+        );
+        let mut plan = sample_plan(2_000);
+        plan.entries = vec![PlanEntry {
+            id: "cme_ftp".to_owned(),
+            origin: "cme".to_owned(),
+            channel: "cme/ftp-product-file".to_owned(),
+            form: StreamForm::Document,
+            transport: TransportKind::FtpPassive,
+            endpoint: format!("ftp://127.0.0.1:{}/fprf/csv/ec.csv", addr.port()),
+            connect_addr: addr.to_string(),
+            server_name: "127.0.0.1".to_owned(),
+            allowance_key: "test_ws".to_owned(),
+            authority: EntryAuthority::ReadOnly {
+                account: "anonymous".to_owned(),
+            },
+            root_rule: RootRule::Whole,
+            silence_timeout_ms: 5_000,
+            refresh_every_secs: None,
+            max_subjects_per_connection: None,
+        }];
+        let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+        let runtime = RecordRuntime {
+            trust: TrustStore::webpki_mozilla(),
+            clock: Arc::new(this_run::now),
+            max_duration: Some(Duration::from_millis(300)),
+            disk_probe: Box::new(|path, guard| {
+                Ok(HostReadingStatement {
+                    volume_path: path.display().to_string(),
+                    free_bytes: 10_000_000_000,
+                    floor_bytes: guard.free_floor_bytes,
+                    margin_bytes: guard.margin_bytes,
+                    decision: HostDiskDecision::Continue,
+                })
+            }),
+            projector_factory: Box::new(|_| Ok(Box::new(LineCountDocProjector))),
+        };
+        let _ =
+            run_record_session(plan.clone(), plan_bytes, plan_digest, &dir, runtime).expect("run");
+        server.join().expect("ftp server");
+
+        let recovered = Supervisor::recover_from_tape(&dir).expect("recover ftp 426");
+        assert!(
+            !recovered
+                .graph()
+                .has_node("ftp_row:PARTIAL_ROW_DO_NOT_PROJECT"),
+            "incomplete FTP 426 bytes MUST NOT be projected into graph deltas!"
+        );
+        assert_eq!(
+            recovered.unresolved_attempts().len(),
+            1,
+            "incomplete FTP 426 MUST leave external effect unresolved!"
+        );
+        let replay = replay_verify(&dir, &PlanPolicy::new(plan)).expect("replay ftp 426");
+        assert!(replay.mismatches.is_empty(), "{:?}", replay.mismatches);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    {
+        // Case 2: FTP 226 positive completion -> graph deltas projected & correlated discharge!
+        let dir = fresh_temp_dir("sierra296-ftp-226");
+        let (addr, server) =
+            spawn_loopback_ftp_server(b"COMPLETE_ROW_226\n".to_vec(), "226 Transfer complete\r\n");
+        let mut plan = sample_plan(2_000);
+        plan.entries = vec![PlanEntry {
+            id: "cme_ftp".to_owned(),
+            origin: "cme".to_owned(),
+            channel: "cme/ftp-product-file".to_owned(),
+            form: StreamForm::Document,
+            transport: TransportKind::FtpPassive,
+            endpoint: format!("ftp://127.0.0.1:{}/fprf/csv/ec.csv", addr.port()),
+            connect_addr: addr.to_string(),
+            server_name: "127.0.0.1".to_owned(),
+            allowance_key: "test_ws".to_owned(),
+            authority: EntryAuthority::ReadOnly {
+                account: "anonymous".to_owned(),
+            },
+            root_rule: RootRule::Whole,
+            silence_timeout_ms: 5_000,
+            refresh_every_secs: None,
+            max_subjects_per_connection: None,
+        }];
+        let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+        let runtime = RecordRuntime {
+            trust: TrustStore::webpki_mozilla(),
+            clock: Arc::new(this_run::now),
+            max_duration: Some(Duration::from_millis(300)),
+            disk_probe: Box::new(|path, guard| {
+                Ok(HostReadingStatement {
+                    volume_path: path.display().to_string(),
+                    free_bytes: 10_000_000_000,
+                    floor_bytes: guard.free_floor_bytes,
+                    margin_bytes: guard.margin_bytes,
+                    decision: HostDiskDecision::Continue,
+                })
+            }),
+            projector_factory: Box::new(|_| Ok(Box::new(LineCountDocProjector))),
+        };
+        let _ =
+            run_record_session(plan.clone(), plan_bytes, plan_digest, &dir, runtime).expect("run");
+        server.join().expect("ftp server");
+
+        let recovered = Supervisor::recover_from_tape(&dir).expect("recover ftp 226");
+        assert!(recovered.graph().has_node("ftp_row:COMPLETE_ROW_226"));
+        assert!(
+            recovered.unresolved_attempts().is_empty(),
+            "FTP 226 MUST settle cleanly with correlated transfer_end_seq!"
+        );
+        let replay = replay_verify(&dir, &PlanPolicy::new(plan)).expect("replay ftp 226");
+        assert!(replay.mismatches.is_empty(), "{:?}", replay.mismatches);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

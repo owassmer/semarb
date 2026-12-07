@@ -31,7 +31,7 @@ use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::Duration;
 
 use tape::receipt::{Clock, Receipt, Shut};
-use tape::record::{Frame, Stamp, Why};
+use tape::record::{Frame, Seq, Stamp, StreamId, Why};
 
 use crate::encoding::{Endpoints, PartialUnit};
 
@@ -49,6 +49,9 @@ const NANOS_PER_SEC: u128 = 1_000_000_000;
 /// Verified NTPv4 datagram reading and host-clock offset bound.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reading {
+    pub stream_id: StreamId,
+    pub sent_seq: Seq,
+    pub reply_seq: Seq,
     pub sent_at: Stamp,
     pub received_at: Stamp,
     pub leap_indicator: u8,
@@ -172,7 +175,8 @@ pub fn exchange(
         let _ = stream.end(Why::Failed(format!("ntp send: {err}")), clock());
         return Err(Error::Io(err));
     }
-    stream.sent(
+    let stream_id = stream.name();
+    let sent_seq = stream.sent(
         Frame {
             kind: KIND_CLIENT_DATAGRAM,
             bytes: req.to_vec(),
@@ -208,7 +212,7 @@ pub fn exchange(
         return Err(Error::Protocol(reason));
     }
 
-    stream.received(
+    let reply_seq = stream.received(
         Frame {
             kind: KIND_SERVER_DATAGRAM,
             bytes: reply.clone(),
@@ -216,7 +220,15 @@ pub fn exchange(
         received_at,
     )?;
 
-    let reading = match parse_server_reply(&reply, tx_ntp, sent_at, received_at) {
+    let reading = match parse_server_reply(
+        &reply,
+        tx_ntp,
+        stream_id,
+        sent_seq,
+        reply_seq,
+        sent_at,
+        received_at,
+    ) {
         Ok(reading) => reading,
         Err(reason) => {
             let partial = PartialUnit {
@@ -242,6 +254,9 @@ pub fn exchange(
 fn parse_server_reply(
     reply: &[u8],
     expected_origin_ntp: u64,
+    stream_id: StreamId,
+    sent_seq: Seq,
+    reply_seq: Seq,
     sent_at: Stamp,
     received_at: Stamp,
 ) -> Result<Reading, String> {
@@ -290,6 +305,9 @@ fn parse_server_reply(
     };
 
     Ok(Reading {
+        stream_id,
+        sent_seq,
+        reply_seq,
         sent_at,
         received_at,
         leap_indicator: li,

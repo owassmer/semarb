@@ -19,6 +19,7 @@ pub const CHANNEL_ROTATION: &str = "capture/rotation";
 pub const CHANNEL_FRONTIER: &str = "capture/frontier";
 pub const CHANNEL_GOVERNANCE: &str = "capture/governance";
 pub const CHANNEL_GRAPH_DELTA: &str = "capture/graph_delta";
+pub const CHANNEL_CURSOR: &str = "capture/cursor";
 
 /// The plan's exact bytes and digest, stated at start and at every revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -520,6 +521,9 @@ pub struct RotationStatement {
     pub step_in_epoch: u64,
     pub subject: String,
     pub observation_status: String,
+    /// `None` on slot request turns; `Some(seq)` on source-evidenced observation statements
+    /// pointing to a verified `What::Received` occurrence strictly within the applied prefix.
+    pub evidence_seq: Option<Seq>,
 }
 
 impl RotationStatement {
@@ -533,6 +537,13 @@ impl RotationStatement {
         put_varint(&mut out, self.step_in_epoch);
         put_string(&mut out, &self.subject);
         put_string(&mut out, &self.observation_status);
+        match self.evidence_seq {
+            None => out.push(0),
+            Some(seq) => {
+                out.push(1);
+                put_varint(&mut out, seq.0);
+            }
+        }
         out
     }
 
@@ -546,6 +557,11 @@ impl RotationStatement {
         let step_in_epoch = input.varint()?;
         let subject = input.string()?;
         let observation_status = input.string()?;
+        let evidence_seq = match input.byte()? {
+            0 => None,
+            1 => Some(Seq(input.varint()?)),
+            other => return Err(Fault::Tag(other)),
+        };
         input.end()?;
         Ok(Self {
             entry_id,
@@ -556,6 +572,7 @@ impl RotationStatement {
             step_in_epoch,
             subject,
             observation_status,
+            evidence_seq,
         })
     }
 }
@@ -797,6 +814,39 @@ impl GraphDeltaStatement {
             source_entry_id,
             source_seq,
             deltas,
+        })
+    }
+}
+
+/// Evidenced pagination continuation cursor observed from an origin reply (`source_seq`) on a
+/// `PagedRead` entry. The single supervisor consumes this statement to decide, reserve allowance,
+/// and durably issue the next `ActIntent::PagedRead` — workers NEVER loop autonomously!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorStatement {
+    pub entry_id: String,
+    pub source_seq: Seq,
+    pub next_target: Option<String>,
+}
+
+impl CursorStatement {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_string(&mut out, &self.entry_id);
+        put_varint(&mut out, self.source_seq.0);
+        put_opt_string(&mut out, &self.next_target);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Fault> {
+        let mut input = In { bytes };
+        let entry_id = input.string()?;
+        let source_seq = Seq(input.varint()?);
+        let next_target = take_opt_string(&mut input)?;
+        input.end()?;
+        Ok(Self {
+            entry_id,
+            source_seq,
+            next_target,
         })
     }
 }

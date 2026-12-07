@@ -17,14 +17,17 @@ use tape::directory::{self, Next};
 use tape::receipt::{Receipt, Shut};
 use tape::record::{Digest, Record, Seq, Stamp, StreamId, What};
 
-use crate::capture::graph::{ClosureResult, GraphDelta, GraphError, VersionedGraph};
+use crate::capture::graph::{
+    ClosureResult, GraphDelta, GraphError, ObservationEvidence, SlotRotator, VersionedGraph,
+};
 use crate::capture::plan::{AllowanceSpec, CapturePlan, EntryAuthority, PlanEntry, PlanError};
 use crate::capture::statements::{
-    ActIntent, ActStatement, FrontierStatement, GovernanceRuleStatement, GraphDeltaStatement,
-    HandoffResult, HandoffStatement, HostDiskDecision, HostReadingStatement, IssuedAuthority,
-    OutcomeKind, OutcomeStatement, PlanStatement, RotationStatement, TraceEntry, TraceReply,
-    Trigger, CHANNEL_ACT, CHANNEL_FRONTIER, CHANNEL_GOVERNANCE, CHANNEL_GRAPH_DELTA,
-    CHANNEL_HANDOFF, CHANNEL_HOST, CHANNEL_OUTCOME, CHANNEL_PLAN, CHANNEL_ROTATION,
+    ActIntent, ActStatement, CursorStatement, FrontierStatement, GovernanceRuleStatement,
+    GraphDeltaStatement, HandoffResult, HandoffStatement, HostDiskDecision, HostReadingStatement,
+    IssuedAuthority, OutcomeKind, OutcomeStatement, PlanStatement, RotationStatement, TraceEntry,
+    TraceReply, Trigger, CHANNEL_ACT, CHANNEL_CURSOR, CHANNEL_FRONTIER, CHANNEL_GOVERNANCE,
+    CHANNEL_GRAPH_DELTA, CHANNEL_HANDOFF, CHANNEL_HOST, CHANNEL_OUTCOME, CHANNEL_PLAN,
+    CHANNEL_ROTATION,
 };
 
 /// Closed set of operation names admissible under [`EntryAuthority::ReadOnly`].
@@ -82,6 +85,10 @@ pub enum SupervisorError {
         channel: String,
         detail: String,
     },
+    InvalidEvidenceProvenance {
+        context: String,
+        detail: String,
+    },
     NoPlanOnTape,
 }
 
@@ -102,6 +109,9 @@ impl fmt::Display for SupervisorError {
                 channel,
                 detail,
             } => write!(f, "corrupt {channel} at seq {}: {detail}", seq.0),
+            SupervisorError::InvalidEvidenceProvenance { context, detail } => {
+                write!(f, "invalid evidence provenance in {context}: {detail}")
+            }
             SupervisorError::NoPlanOnTape => {
                 write!(f, "tape contains no capture/plan statement")
             }
@@ -212,8 +222,8 @@ struct AllowanceState {
     spec: AllowanceSpec,
     /// Active concurrent reservations keyed by `attempt_id`.
     in_flight: BTreeMap<u64, u64>,
-    /// Sliding-window usage `(mono_ns, cost)` over `spec.window_ms`.
-    window_uses: VecDeque<(u64, u64)>,
+    /// Sliding-window usage `(attempt_id, mono_ns, cost)` over `spec.window_ms`.
+    window_uses: VecDeque<(u64, u64, u64)>,
 }
 
 impl AllowanceState {
@@ -238,7 +248,7 @@ impl AllowanceState {
         let Some(cutoff) = self.window_cutoff(now_mono_ns) else {
             return;
         };
-        while let Some(&(ts, _)) = self.window_uses.front() {
+        while let Some(&(_, ts, _)) = self.window_uses.front() {
             if ts < cutoff {
                 self.window_uses.pop_front();
             } else {
@@ -259,7 +269,7 @@ impl AllowanceState {
 
     fn current_window_used(&self) -> u64 {
         let mut total = 0u64;
-        for &(_, cost) in &self.window_uses {
+        for &(_, _, cost) in &self.window_uses {
             total = total
                 .checked_add(cost)
                 .expect("window allowance total fits u64");
@@ -284,7 +294,7 @@ impl AllowanceState {
         }
 
         let mut active_window = 0u64;
-        for &(ts, used) in &self.window_uses {
+        for &(_, ts, used) in &self.window_uses {
             let in_window = match cutoff {
                 Some(c) => ts >= c,
                 None => true,
@@ -315,13 +325,18 @@ impl AllowanceState {
         self.check_available(cost, now_mono_ns)?;
         self.in_flight.insert(attempt_id, cost);
         if cost > 0 {
-            self.window_uses.push_back((now_mono_ns, cost));
+            self.window_uses.push_back((attempt_id, now_mono_ns, cost));
         }
         Ok(())
     }
 
     fn release_concurrent(&mut self, attempt_id: u64) {
         self.in_flight.remove(&attempt_id);
+    }
+
+    fn refund_refused(&mut self, attempt_id: u64) {
+        self.in_flight.remove(&attempt_id);
+        self.window_uses.retain(|&(aid, _, _)| aid != attempt_id);
     }
 }
 
@@ -373,6 +388,12 @@ impl AllowanceLedger {
     pub fn release_concurrent(&mut self, key: &str, attempt_id: u64) {
         if let Some(state) = self.by_key.get_mut(key) {
             state.release_concurrent(attempt_id);
+        }
+    }
+
+    pub fn refund_refused(&mut self, key: &str, attempt_id: u64) {
+        if let Some(state) = self.by_key.get_mut(key) {
+            state.refund_refused(attempt_id);
         }
     }
 
@@ -485,6 +506,51 @@ impl<'a, V: StateView + ?Sized> RecordingView<'a, V> {
         }
     }
 
+    pub fn desk_stopped(&mut self) -> bool {
+        match self.read("desk_stopped", "") {
+            TraceReply::Bool(b) => b,
+            TraceReply::Empty
+            | TraceReply::Count(_)
+            | TraceReply::Text(_)
+            | TraceReply::Digest(_)
+            | TraceReply::List(_) => false,
+        }
+    }
+
+    pub fn entry_started(&mut self, entry_id: &str) -> bool {
+        match self.read("entry_started", entry_id) {
+            TraceReply::Bool(b) => b,
+            TraceReply::Empty
+            | TraceReply::Count(_)
+            | TraceReply::Text(_)
+            | TraceReply::Digest(_)
+            | TraceReply::List(_) => false,
+        }
+    }
+
+    pub fn pending_cursor(&mut self, entry_id: &str) -> Option<String> {
+        match self.read("pending_cursor", entry_id) {
+            TraceReply::Text(target) => Some(target),
+            TraceReply::Empty
+            | TraceReply::Bool(_)
+            | TraceReply::Count(_)
+            | TraceReply::Digest(_)
+            | TraceReply::List(_) => None,
+        }
+    }
+
+    pub fn allowance_available(&mut self, key: &str, cost: u64, now_mono_ns: u64) -> bool {
+        let arg = format!("{key}:{cost}:{now_mono_ns}");
+        match self.read("allowance_available", &arg) {
+            TraceReply::Bool(b) => b,
+            TraceReply::Empty
+            | TraceReply::Count(_)
+            | TraceReply::Text(_)
+            | TraceReply::Digest(_)
+            | TraceReply::List(_) => false,
+        }
+    }
+
     pub fn into_trace(self) -> Vec<TraceEntry> {
         self.trace
     }
@@ -570,6 +636,11 @@ pub struct Supervisor {
     desired_scopes: BTreeMap<String, BTreeSet<String>>,
     active_scopes: BTreeMap<String, BTreeSet<String>>,
     attempts: BTreeMap<u64, TrackedAttempt>,
+    started_entries: BTreeSet<String>,
+    pending_cursors: BTreeMap<String, String>,
+    known_received: BTreeMap<Seq, StreamId>,
+    known_streams: BTreeMap<StreamId, (String, String)>,
+    desk_stopped: bool,
     next_attempt_id: u64,
     applied_cut: Seq,
     last_disk: Option<HostReadingStatement>,
@@ -592,6 +663,11 @@ impl Supervisor {
             desired_scopes: BTreeMap::new(),
             active_scopes: BTreeMap::new(),
             attempts: BTreeMap::new(),
+            started_entries: BTreeSet::new(),
+            pending_cursors: BTreeMap::new(),
+            known_received: BTreeMap::new(),
+            known_streams: BTreeMap::new(),
+            desk_stopped: false,
             next_attempt_id: 1,
             applied_cut: Seq(0),
             last_disk: None,
@@ -649,6 +725,260 @@ impl Supervisor {
 
     pub fn unresolved_attempts(&self) -> Vec<&TrackedAttempt> {
         self.attempts.values().filter(|a| a.is_open()).collect()
+    }
+
+    pub fn desk_stopped(&self) -> bool {
+        self.desk_stopped
+    }
+
+    pub fn started_entries(&self) -> &BTreeSet<String> {
+        &self.started_entries
+    }
+
+    pub fn pending_cursor(&self, entry_id: &str) -> Option<&str> {
+        self.pending_cursors.get(entry_id).map(String::as_str)
+    }
+
+    /// Record stream-open provenance (`origin`, `channel`) for a live transport stream so
+    /// subsequent graph deltas, cursors, rotation observations, and origin discharges are checked
+    /// against the authority-licensed entry.
+    pub fn register_opened_stream(
+        &mut self,
+        stream: StreamId,
+        origin: impl Into<String>,
+        channel: impl Into<String>,
+    ) {
+        self.known_streams
+            .insert(stream, (origin.into(), channel.into()));
+    }
+
+    /// Register a real `What::Received` wire occurrence written onto the live tape by a transport
+    /// worker on `stream`, advancing `applied_cut` past `seq`. Refuses record 0 (`Began`).
+    pub fn register_received_evidence(
+        &mut self,
+        seq: Seq,
+        stream: StreamId,
+    ) -> Result<(), SupervisorError> {
+        if seq.0 == 0 {
+            return Err(SupervisorError::InvalidEvidenceProvenance {
+                context: "register_received_evidence".to_owned(),
+                detail: "seq 0 is Began, not a received wire record".to_owned(),
+            });
+        }
+        self.known_received.insert(seq, stream);
+        self.advance_applied_cut(Seq(seq.0 + 1));
+        Ok(())
+    }
+
+    /// Verify that `source_seq` names a genuine `What::Received` occurrence strictly before
+    /// `cut_limit` on a stream matching `entry_id`'s authorized `(origin, channel)`.
+    fn verify_source_received(
+        &self,
+        entry_id: &str,
+        source_seq: Seq,
+        cut_limit: Seq,
+        context: &str,
+    ) -> Result<StreamId, SupervisorError> {
+        if source_seq.0 == 0 {
+            return Err(SupervisorError::InvalidEvidenceProvenance {
+                context: context.to_owned(),
+                detail: "source_seq 0 is Began, not origin evidence".to_owned(),
+            });
+        }
+        if source_seq >= cut_limit {
+            return Err(SupervisorError::InvalidEvidenceProvenance {
+                context: context.to_owned(),
+                detail: format!(
+                    "source_seq {} is outside applied prefix < {}",
+                    source_seq.0, cut_limit.0
+                ),
+            });
+        }
+        let Some(&stream_id) = self.known_received.get(&source_seq) else {
+            return Err(SupervisorError::InvalidEvidenceProvenance {
+                context: context.to_owned(),
+                detail: format!(
+                    "source_seq {} has no received wire record in applied prefix",
+                    source_seq.0
+                ),
+            });
+        };
+        let Some(entry) = self.entry_by_id(entry_id) else {
+            return Err(SupervisorError::UnknownEntry(entry_id.to_owned()));
+        };
+        if let Some((origin, channel)) = self.known_streams.get(&stream_id) {
+            if origin != &entry.origin || channel != &entry.channel {
+                return Err(SupervisorError::InvalidEvidenceProvenance {
+                    context: context.to_owned(),
+                    detail: format!(
+                        "stream {} ({origin:?}/{channel:?}) does not match entry {entry_id:?} ({:?}/{:?})",
+                        stream_id.0 .0, entry.origin, entry.channel
+                    ),
+                });
+            }
+        }
+        Ok(stream_id)
+    }
+
+    /// Construct verified [`ObservationEvidence`] from an actual `What::Received` wire occurrence
+    /// strictly within the applied prefix, checked against `entry_id`'s authority.
+    pub fn verify_observation_evidence(
+        &self,
+        entry_id: &str,
+        slot_index: usize,
+        epoch: u64,
+        evidence_seq: Seq,
+        subject: &str,
+    ) -> Result<ObservationEvidence, SupervisorError> {
+        let stream_id = self.verify_source_received(
+            entry_id,
+            evidence_seq,
+            self.applied_cut,
+            "rotation_observation",
+        )?;
+        Ok(ObservationEvidence::new(
+            evidence_seq,
+            stream_id,
+            entry_id,
+            slot_index,
+            epoch,
+            subject,
+            self.applied_cut,
+        )?)
+    }
+
+    /// Verify source evidence, record the observation on `rotator`, and state `capture/rotation`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_rotation_observation(
+        &mut self,
+        receipt: &Receipt,
+        rotator: &mut SlotRotator,
+        slot_index: usize,
+        evidence_seq: Seq,
+        subject: &str,
+        detail: &str,
+        at: Stamp,
+    ) -> Result<Seq, SupervisorError> {
+        let evidence = self.verify_observation_evidence(
+            rotator.entry_id(),
+            slot_index,
+            rotator.epoch(),
+            evidence_seq,
+            subject,
+        )?;
+        let stmt = rotator.record_observation(&evidence, detail)?;
+        self.state_rotation(receipt, &stmt, at)
+    }
+
+    /// Verify that `SettledByOrigin { ack_seq }` names a real, causally subsequent, correlated
+    /// `What::Received` reply for `attempt_id`.
+    fn verify_correlated_origin_reply(
+        &self,
+        attempt_id: u64,
+        ack_seq: Seq,
+        cut_limit: Seq,
+    ) -> Result<(), SupervisorError> {
+        let Some(tracked) = self.attempts.get(&attempt_id) else {
+            return Err(SupervisorError::InvalidEvidenceProvenance {
+                context: "capture/outcome".to_owned(),
+                detail: format!("unknown attempt_id {attempt_id}"),
+            });
+        };
+        if ack_seq.0 == 0 {
+            return Err(SupervisorError::InvalidEvidenceProvenance {
+                context: "capture/outcome".to_owned(),
+                detail: "ack_seq 0 is Began, not a correlated origin reply".to_owned(),
+            });
+        }
+        if ack_seq <= tracked.act_seq {
+            return Err(SupervisorError::InvalidEvidenceProvenance {
+                context: "capture/outcome".to_owned(),
+                detail: format!(
+                    "ack_seq {} does not follow act_seq {}",
+                    ack_seq.0, tracked.act_seq.0
+                ),
+            });
+        }
+        if ack_seq >= cut_limit {
+            return Err(SupervisorError::InvalidEvidenceProvenance {
+                context: "capture/outcome".to_owned(),
+                detail: format!(
+                    "ack_seq {} is outside applied prefix < {}",
+                    ack_seq.0, cut_limit.0
+                ),
+            });
+        }
+        let Some(&reply_stream) = self.known_received.get(&ack_seq) else {
+            return Err(SupervisorError::InvalidEvidenceProvenance {
+                context: "capture/outcome".to_owned(),
+                detail: format!(
+                    "ack_seq {} has no received wire record in applied prefix",
+                    ack_seq.0
+                ),
+            });
+        };
+        let Some(handoff) = &tracked.handoff else {
+            return Err(SupervisorError::InvalidEvidenceProvenance {
+                context: "capture/outcome".to_owned(),
+                detail: format!(
+                    "attempt {attempt_id} has no recorded transport handoff to correlate ack_seq {}",
+                    ack_seq.0
+                ),
+            });
+        };
+        match &handoff.result {
+            HandoffResult::AcceptedByTransport { sent_seq } => {
+                if ack_seq <= *sent_seq {
+                    return Err(SupervisorError::InvalidEvidenceProvenance {
+                        context: "capture/outcome".to_owned(),
+                        detail: format!(
+                            "ack_seq {} does not follow handoff sent_seq {}",
+                            ack_seq.0, sent_seq.0
+                        ),
+                    });
+                }
+                if let Some(bound_stream) = handoff.stream {
+                    if reply_stream != bound_stream {
+                        return Err(SupervisorError::InvalidEvidenceProvenance {
+                            context: "capture/outcome".to_owned(),
+                            detail: format!(
+                                "ack_seq {} arrived on stream {}, expected bound stream {}",
+                                ack_seq.0, reply_stream.0 .0, bound_stream.0 .0
+                            ),
+                        });
+                    }
+                }
+            }
+            HandoffResult::Partial { .. } | HandoffResult::IndeterminateTransport { .. } => {
+                let same_stream = handoff.stream == Some(reply_stream);
+                let same_origin = match intent_entry_id(&tracked.act.intent)
+                    .and_then(|eid| self.entry_by_id(eid))
+                    .zip(self.known_streams.get(&reply_stream))
+                {
+                    Some((entry, (origin, _channel))) => origin == &entry.origin,
+                    None => false,
+                };
+                if !same_stream && !same_origin {
+                    return Err(SupervisorError::InvalidEvidenceProvenance {
+                        context: "capture/outcome".to_owned(),
+                        detail: format!(
+                            "ack_seq {} on stream {} is not correlated with attempt {attempt_id}'s stream or origin",
+                            ack_seq.0, reply_stream.0 .0
+                        ),
+                    });
+                }
+            }
+            HandoffResult::RefusedLocalCapability { .. }
+            | HandoffResult::FailedBeforeWire { .. } => {
+                return Err(SupervisorError::InvalidEvidenceProvenance {
+                    context: "capture/outcome".to_owned(),
+                    detail: format!(
+                        "attempt {attempt_id} never left the desk and cannot be SettledByOrigin"
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 
     pub fn entry_by_id(&self, entry_id: &str) -> Option<&PlanEntry> {
@@ -727,32 +1057,72 @@ impl Supervisor {
         Ok(seq)
     }
 
-    /// Atomically validate, state onto `capture/graph_delta`, and integrate a signed DBSP graph
-    /// transition so live supervisor state and tape replay derive the exact same versioned graph.
+    /// Atomically validate provenance & graph integrity, state onto `capture/graph_delta`, and
+    /// integrate a signed DBSP graph transition so live supervisor state and tape replay derive
+    /// the exact same versioned graph.
     ///
-    /// If any delta in `deltas` overflows, `Err` is returned with ZERO tape records written and
-    /// ZERO mutations to `self.graph`.
+    /// If `source_seq` is absent/future/unlicensed or any delta overflows, `Err` is returned with
+    /// ZERO tape records written and ZERO mutations to `self.graph`.
     pub fn state_graph_deltas(
         &mut self,
         receipt: &Receipt,
         source_entry_id: impl Into<String>,
-        source_seq: Option<Seq>,
+        source_seq: Seq,
         deltas: &[GraphDelta],
         at: Stamp,
     ) -> Result<Seq, SupervisorError> {
+        let source_entry_id = source_entry_id.into();
+        let _ = self.verify_source_received(
+            &source_entry_id,
+            source_seq,
+            self.applied_cut,
+            "capture/graph_delta",
+        )?;
+
         // Pre-validate atomically before committing anything onto the tape.
         let mut preview = self.graph.clone();
         preview.apply_batch(self.applied_cut, deltas)?;
 
         let stmt = GraphDeltaStatement {
-            source_entry_id: source_entry_id.into(),
-            source_seq,
+            source_entry_id,
+            source_seq: Some(source_seq),
             deltas: deltas.iter().map(GraphDelta::to_encoded).collect(),
         };
         let seq = receipt.state(CHANNEL_GRAPH_DELTA, stmt.encode(), at)?;
         let next_cut = Seq(seq.0 + 1);
         self.graph.apply_batch(next_cut, deltas)?;
         self.advance_applied_cut(next_cut);
+        Ok(seq)
+    }
+
+    /// State an evidenced pagination continuation cursor observed from an origin reply onto
+    /// `capture/cursor`, updating `pending_cursors` for the single supervisor issuer.
+    pub fn state_cursor(
+        &mut self,
+        receipt: &Receipt,
+        entry_id: impl Into<String>,
+        source_seq: Seq,
+        next_target: Option<String>,
+        at: Stamp,
+    ) -> Result<Seq, SupervisorError> {
+        let entry_id = entry_id.into();
+        let _ =
+            self.verify_source_received(&entry_id, source_seq, self.applied_cut, "capture/cursor")?;
+        let stmt = CursorStatement {
+            entry_id: entry_id.clone(),
+            source_seq,
+            next_target: next_target.clone(),
+        };
+        let seq = receipt.state(CHANNEL_CURSOR, stmt.encode(), at)?;
+        match next_target {
+            Some(target) => {
+                self.pending_cursors.insert(entry_id, target);
+            }
+            None => {
+                self.pending_cursors.remove(&entry_id);
+            }
+        }
+        self.advance_applied_cut(Seq(seq.0 + 1));
         Ok(seq)
     }
 
@@ -885,6 +1255,22 @@ impl Supervisor {
             if self.sync_mode == SyncMode::DurableBeforeBytes {
                 receipt.sync()?;
             }
+            if act.trigger == Trigger::Startup {
+                if let Some(eid) = intent_entry_id(&act.intent) {
+                    self.started_entries.insert(eid.to_owned());
+                }
+            }
+            if let ActIntent::PagedRead {
+                entry_id,
+                cursor: Some(_),
+                ..
+            } = &act.intent
+            {
+                self.pending_cursors.remove(entry_id);
+            }
+            if matches!(act.intent, ActIntent::StopDesk { .. }) {
+                self.desk_stopped = true;
+            }
             self.attempts.insert(
                 attempt_id,
                 TrackedAttempt {
@@ -929,6 +1315,22 @@ impl Supervisor {
             SyncMode::UnsyncedNegativeControl => None,
         };
 
+        if act.trigger == Trigger::Startup {
+            if let Some(eid) = intent_entry_id(&act.intent) {
+                self.started_entries.insert(eid.to_owned());
+            }
+        }
+        if let ActIntent::PagedRead {
+            entry_id,
+            cursor: Some(_),
+            ..
+        } = &act.intent
+        {
+            self.pending_cursors.remove(entry_id);
+        }
+        if matches!(intent, ActIntent::StopDesk { .. }) {
+            self.desk_stopped = true;
+        }
         let has_external_effect = !matches!(intent, ActIntent::StopDesk { .. });
         self.attempts.insert(
             attempt_id,
@@ -970,8 +1372,8 @@ impl Supervisor {
         Ok(seq)
     }
 
-    /// Record outcome evidence on `capture/outcome`, updating unresolved external effect status
-    /// and releasing concurrent allowance when appropriate.
+    /// Record outcome evidence on `capture/outcome`, verifying origin-reply correlation before
+    /// discharging external effects and releasing concurrent allowance when appropriate.
     pub fn record_outcome(
         &mut self,
         receipt: &Receipt,
@@ -979,6 +1381,9 @@ impl Supervisor {
         outcome: OutcomeKind,
         at: Stamp,
     ) -> Result<Seq, SupervisorError> {
+        if let OutcomeKind::SettledByOrigin { ack_seq } = &outcome {
+            self.verify_correlated_origin_reply(attempt_id, *ack_seq, self.applied_cut)?;
+        }
         let stmt = OutcomeStatement {
             attempt_id,
             outcome,
@@ -1018,6 +1423,7 @@ impl Supervisor {
         // clear `unresolved_external_effect`. `AcceptedByTransport`, `Partial`, and
         // `IndeterminateTransport` (socket write/flush error after bytes may have left) MUST
         // carry the unresolved external effect forward until origin evidence settles it!
+        let refused_locally = matches!(stmt.result, HandoffResult::RefusedLocalCapability { .. });
         let failed_strictly_before_wire = matches!(
             stmt.result,
             HandoffResult::RefusedLocalCapability { .. } | HandoffResult::FailedBeforeWire { .. }
@@ -1028,8 +1434,12 @@ impl Supervisor {
             if failed_strictly_before_wire {
                 tracked.unresolved_external_effect = false;
                 if !allowance_key.is_empty() {
-                    self.allowances
-                        .release_concurrent(&allowance_key, attempt_id);
+                    if refused_locally {
+                        self.allowances.refund_refused(&allowance_key, attempt_id);
+                    } else {
+                        self.allowances
+                            .release_concurrent(&allowance_key, attempt_id);
+                    }
                 }
             }
         }
@@ -1121,6 +1531,32 @@ impl StateView for Supervisor {
                 TraceReply::Count(u64::try_from(count).expect("count fits u64"))
             }
             "allowance_in_flight" => TraceReply::Count(self.allowances.in_flight_count(argument)),
+            "desk_stopped" => TraceReply::Bool(self.desk_stopped),
+            "entry_started" => TraceReply::Bool(self.started_entries.contains(argument)),
+            "pending_cursor" => match self.pending_cursors.get(argument) {
+                Some(target) => TraceReply::Text(target.clone()),
+                None => TraceReply::Empty,
+            },
+            "allowance_available" => {
+                let Some((key_and_cost, mono_str)) = argument.rsplit_once(':') else {
+                    return TraceReply::Bool(false);
+                };
+                let Some((key, cost_str)) = key_and_cost.rsplit_once(':') else {
+                    return TraceReply::Bool(false);
+                };
+                let (Ok(cost), Ok(now_mono_ns)) =
+                    (cost_str.parse::<u64>(), mono_str.parse::<u64>())
+                else {
+                    return TraceReply::Bool(false);
+                };
+                if key.is_empty() {
+                    return TraceReply::Bool(true);
+                }
+                match self.allowances.is_available(key, cost, now_mono_ns) {
+                    Ok(avail) => TraceReply::Bool(avail),
+                    Err(_) => TraceReply::Bool(false),
+                }
+            }
             _ => TraceReply::Empty,
         }
     }
@@ -1190,6 +1626,22 @@ fn apply_record_to_option(
                     );
                 }
                 let has_external_effect = !matches!(act.intent, ActIntent::StopDesk { .. });
+                if act.trigger == Trigger::Startup {
+                    if let Some(eid) = intent_entry_id(&act.intent) {
+                        sup.started_entries.insert(eid.to_owned());
+                    }
+                }
+                if let ActIntent::PagedRead {
+                    entry_id,
+                    cursor: Some(_),
+                    ..
+                } = &act.intent
+                {
+                    sup.pending_cursors.remove(entry_id);
+                }
+                if matches!(act.intent, ActIntent::StopDesk { .. }) {
+                    sup.desk_stopped = true;
+                }
                 sup.attempts.insert(
                     act.attempt_id,
                     TrackedAttempt {
@@ -1227,6 +1679,9 @@ fn apply_record_to_option(
                         detail: format!("{err:?}"),
                     }
                 })?;
+                if let OutcomeKind::SettledByOrigin { ack_seq } = stmt.outcome {
+                    sup.verify_correlated_origin_reply(stmt.attempt_id, ack_seq, record.seq)?;
+                }
                 sup.apply_outcome_local(stmt);
                 sup.advance_applied_cut(next_cut);
             }
@@ -1290,15 +1745,70 @@ fn apply_record_to_option(
                         detail: format!("{err:?}"),
                     }
                 })?;
+                let Some(src_seq) = stmt.source_seq else {
+                    return Err(SupervisorError::InvalidEvidenceProvenance {
+                        context: "capture/graph_delta".to_owned(),
+                        detail: format!("graph delta at seq {} has no source_seq", record.seq.0),
+                    });
+                };
+                let _ = sup.verify_source_received(
+                    &stmt.source_entry_id,
+                    src_seq,
+                    record.seq,
+                    "capture/graph_delta",
+                )?;
                 let deltas: Vec<GraphDelta> =
                     stmt.deltas.iter().map(GraphDelta::from_encoded).collect();
                 sup.graph.apply_batch(next_cut, &deltas)?;
                 sup.advance_applied_cut(next_cut);
             }
-            CHANNEL_ROTATION => {
-                if let Some(sup) = sup_slot.as_mut() {
-                    sup.advance_applied_cut(next_cut);
+            CHANNEL_CURSOR => {
+                let Some(sup) = sup_slot.as_mut() else {
+                    return Err(SupervisorError::NoPlanOnTape);
+                };
+                let stmt = CursorStatement::decode(bytes).map_err(|err| {
+                    SupervisorError::CorruptStatement {
+                        seq: record.seq,
+                        channel: channel.clone(),
+                        detail: format!("{err:?}"),
+                    }
+                })?;
+                let _ = sup.verify_source_received(
+                    &stmt.entry_id,
+                    stmt.source_seq,
+                    record.seq,
+                    "capture/cursor",
+                )?;
+                match stmt.next_target {
+                    Some(target) => {
+                        sup.pending_cursors.insert(stmt.entry_id, target);
+                    }
+                    None => {
+                        sup.pending_cursors.remove(&stmt.entry_id);
+                    }
                 }
+                sup.advance_applied_cut(next_cut);
+            }
+            CHANNEL_ROTATION => {
+                let Some(sup) = sup_slot.as_mut() else {
+                    return Err(SupervisorError::NoPlanOnTape);
+                };
+                let stmt = RotationStatement::decode(bytes).map_err(|err| {
+                    SupervisorError::CorruptStatement {
+                        seq: record.seq,
+                        channel: channel.clone(),
+                        detail: format!("{err:?}"),
+                    }
+                })?;
+                if let Some(ev_seq) = stmt.evidence_seq {
+                    let _ = sup.verify_source_received(
+                        &stmt.entry_id,
+                        ev_seq,
+                        record.seq,
+                        "capture/rotation",
+                    )?;
+                }
+                sup.advance_applied_cut(next_cut);
             }
             _ => {
                 if let Some(sup) = sup_slot.as_mut() {
@@ -1306,12 +1816,22 @@ fn apply_record_to_option(
                 }
             }
         },
-        What::Began(_)
-        | What::Stopped { .. }
-        | What::Opened(_)
-        | What::Received { .. }
-        | What::Sent { .. }
-        | What::Ended { .. } => {
+        What::Opened(opened) => {
+            if let Some(sup) = sup_slot.as_mut() {
+                sup.known_streams.insert(
+                    StreamId(record.seq),
+                    (opened.origin.clone(), opened.channel.clone()),
+                );
+                sup.advance_applied_cut(next_cut);
+            }
+        }
+        What::Received { stream, .. } => {
+            if let Some(sup) = sup_slot.as_mut() {
+                sup.known_received.insert(record.seq, *stream);
+                sup.advance_applied_cut(next_cut);
+            }
+        }
+        What::Began(_) | What::Stopped { .. } | What::Sent { .. } | What::Ended { .. } => {
             if let Some(sup) = sup_slot.as_mut() {
                 sup.advance_applied_cut(next_cut);
             }
@@ -1446,9 +1966,70 @@ pub fn replay_verify(
     let mut required_triggers_checked = 0u64;
     let mut mismatches = Vec::new();
     let mut state_at_prefix: Option<Supervisor> = None;
-    let mut stopped_at_disk_floor = false;
+    let mut consumed_trigger_acts: BTreeSet<Seq> = BTreeSet::new();
+    let mut startup_checked_for_plan = false;
 
-    for record in &all_records {
+    for (idx, record) in all_records.iter().enumerate() {
+        // Before replacing an active plan, applying a Shutdown StopDesk, or applying a later
+        // post-startup disk floor, verify that every eligible Startup entry of the active plan
+        // was actually issued before shutdown/replacement!
+        if let What::Stated { channel, bytes, .. } = &record.what {
+            if channel == CHANNEL_PLAN {
+                if !startup_checked_for_plan {
+                    if let Some(prev_sup) = &state_at_prefix {
+                        check_missing_startup_acts(
+                            prev_sup,
+                            record.seq,
+                            record.at,
+                            policy,
+                            &mut required_triggers_checked,
+                            &mut mismatches,
+                        );
+                    }
+                }
+                startup_checked_for_plan = false;
+            } else if channel == CHANNEL_HOST && !startup_checked_for_plan {
+                if let Ok(host_stmt) = HostReadingStatement::decode(bytes) {
+                    if host_stmt.decision == HostDiskDecision::StopNearFloor {
+                        if let Some(prev_sup) = &state_at_prefix {
+                            if !prev_sup.started_entries().is_empty() {
+                                check_missing_startup_acts(
+                                    prev_sup,
+                                    record.seq,
+                                    record.at,
+                                    policy,
+                                    &mut required_triggers_checked,
+                                    &mut mismatches,
+                                );
+                                startup_checked_for_plan = true;
+                            }
+                        }
+                    }
+                }
+            } else if channel == CHANNEL_ACT {
+                let act = ActStatement::decode(bytes).map_err(|err| {
+                    SupervisorError::CorruptStatement {
+                        seq: record.seq,
+                        channel: channel.clone(),
+                        detail: format!("{err:?}"),
+                    }
+                })?;
+                if matches!(act.intent, ActIntent::StopDesk { .. }) && !startup_checked_for_plan {
+                    if let Some(prev_sup) = &state_at_prefix {
+                        check_missing_startup_acts(
+                            prev_sup,
+                            record.seq,
+                            record.at,
+                            policy,
+                            &mut required_triggers_checked,
+                            &mut mismatches,
+                        );
+                        startup_checked_for_plan = true;
+                    }
+                }
+            }
+        }
+
         // 1. Soundness check for every recorded `capture/act`.
         if let What::Stated { channel, bytes, .. } = &record.what {
             if channel == CHANNEL_ACT {
@@ -1520,13 +2101,12 @@ pub fn replay_verify(
         // Advance evidenced state through `record`.
         apply_record_to_option(&mut state_at_prefix, record)?;
 
-        // 2. Completeness check on evidenced `capture/host` triggers: whenever the policy
-        //    requires a decision after a host disk reading (e.g. `StopDesk` on `StopNearFloor`),
-        //    verify that a matching `capture/act` actually exists at or after this cut!
-        if let What::Stated { channel, .. } = &record.what {
+        // 2. Window-bound, single-consumption completeness checks on evidenced triggers.
+        if let What::Stated { channel, bytes, .. } = &record.what {
             if channel == CHANNEL_HOST {
                 if let Some(sup) = &state_at_prefix {
                     let after_cut = Seq(record.seq.0 + 1);
+                    let window_end = next_trigger_boundary(&all_records[idx + 1..], None);
                     let state_ref: &dyn StateView = sup;
                     let mut recording = RecordingView::new(state_ref);
                     let required =
@@ -1534,20 +2114,80 @@ pub fn replay_verify(
                     let expected_trace = recording.into_trace();
                     required_triggers_checked += 1;
                     if let Some(proposed) = required {
-                        stopped_at_disk_floor = true;
-                        let matched = recorded_acts.iter().any(|(seq, act)| {
-                            *seq >= after_cut
+                        let matched_seq = recorded_acts.iter().find_map(|(seq, act)| {
+                            if *seq >= after_cut
+                                && *seq < window_end
+                                && !consumed_trigger_acts.contains(seq)
+                                && act.applied_cut >= after_cut
+                                && act.applied_cut <= *seq
                                 && act.trigger == Trigger::DiskCheck
                                 && act.intent == proposed.intent
                                 && act.authority == proposed.authority
+                            {
+                                Some(*seq)
+                            } else {
+                                None
+                            }
                         });
-                        if !matched {
-                            mismatches.push(ReplayMismatch::MissingRequiredAct {
+                        match matched_seq {
+                            Some(seq) => {
+                                consumed_trigger_acts.insert(seq);
+                            }
+                            None => mismatches.push(ReplayMismatch::MissingRequiredAct {
                                 trigger: Trigger::DiskCheck,
                                 expected_at_cut: after_cut,
                                 expected_intent: proposed.intent,
                                 expected_trace,
-                            });
+                            }),
+                        }
+                    }
+                }
+            } else if channel == CHANNEL_CURSOR {
+                let cursor_stmt = CursorStatement::decode(bytes).map_err(|err| {
+                    SupervisorError::CorruptStatement {
+                        seq: record.seq,
+                        channel: channel.clone(),
+                        detail: format!("{err:?}"),
+                    }
+                })?;
+                if let Some(sup) = &state_at_prefix {
+                    let after_cut = Seq(record.seq.0 + 1);
+                    let window_end = next_trigger_boundary(
+                        &all_records[idx + 1..],
+                        Some(cursor_stmt.entry_id.as_str()),
+                    );
+                    let trigger = Trigger::Record(record.seq);
+                    let state_ref: &dyn StateView = sup;
+                    let mut recording = RecordingView::new(state_ref);
+                    let required = policy.decide(&trigger, after_cut, record.at, &mut recording);
+                    let expected_trace = recording.into_trace();
+                    required_triggers_checked += 1;
+                    if let Some(proposed) = required {
+                        let matched_seq = recorded_acts.iter().find_map(|(seq, act)| {
+                            if *seq >= after_cut
+                                && *seq < window_end
+                                && !consumed_trigger_acts.contains(seq)
+                                && act.applied_cut >= after_cut
+                                && act.applied_cut <= *seq
+                                && act.trigger == trigger
+                                && act.intent == proposed.intent
+                                && act.authority == proposed.authority
+                            {
+                                Some(*seq)
+                            } else {
+                                None
+                            }
+                        });
+                        match matched_seq {
+                            Some(seq) => {
+                                consumed_trigger_acts.insert(seq);
+                            }
+                            None => mismatches.push(ReplayMismatch::MissingRequiredAct {
+                                trigger,
+                                expected_at_cut: after_cut,
+                                expected_intent: proposed.intent,
+                                expected_trace,
+                            }),
                         }
                     }
                 }
@@ -1555,10 +2195,9 @@ pub fn replay_verify(
         }
     }
 
-    // 3. Completeness check for required `Startup` decisions: if a plan was stated and no disk
-    //    floor halted startup, verify that the policy does not still require an unissued `Startup`
-    //    act at the end of the tape!
-    if !stopped_at_disk_floor {
+    // 3. Final Startup completeness check for the active plan if not already checked before a
+    //    StopDesk / plan replacement.
+    if !startup_checked_for_plan {
         if let Some(final_sup) = &state_at_prefix {
             let final_cut = final_sup.applied_cut();
             let last_stamp = match all_records.last() {
@@ -1568,28 +2207,14 @@ pub fn replay_verify(
                     monotonic_ns: 0,
                 },
             };
-            let state_ref: &dyn StateView = final_sup;
-            let mut recording = RecordingView::new(state_ref);
-            let still_required =
-                policy.decide(&Trigger::Startup, final_cut, last_stamp, &mut recording);
-            let expected_trace = recording.into_trace();
-            required_triggers_checked += 1;
-            if let Some(proposed) = still_required {
-                // Only flag as missing if the required entry was NEVER issued on Startup earlier
-                // (an entry that already ran and settled cleanly on a one-shot read has
-                // `pending_attempts == 0` at tape end, which is NOT an omitted startup act!).
-                let already_issued_on_startup = recorded_acts.iter().any(|(_, act)| {
-                    act.trigger == Trigger::Startup && act.intent == proposed.intent
-                });
-                if !already_issued_on_startup {
-                    mismatches.push(ReplayMismatch::MissingRequiredAct {
-                        trigger: Trigger::Startup,
-                        expected_at_cut: final_cut,
-                        expected_intent: proposed.intent,
-                        expected_trace,
-                    });
-                }
-            }
+            check_missing_startup_acts(
+                final_sup,
+                final_cut,
+                last_stamp,
+                policy,
+                &mut required_triggers_checked,
+                &mut mismatches,
+            );
         }
     }
 
@@ -1599,6 +2224,73 @@ pub fn replay_verify(
         required_triggers_checked,
         mismatches,
     })
+}
+
+fn next_trigger_boundary(tail: &[Record], cursor_entry: Option<&str>) -> Seq {
+    for rec in tail {
+        if let What::Stated { channel, bytes, .. } = &rec.what {
+            if channel == CHANNEL_PLAN {
+                return rec.seq;
+            }
+            if cursor_entry.is_none() && channel == CHANNEL_HOST {
+                return rec.seq;
+            }
+            if let Some(entry_id) = cursor_entry {
+                if channel == CHANNEL_CURSOR {
+                    if let Ok(stmt) = CursorStatement::decode(bytes) {
+                        if stmt.entry_id == entry_id {
+                            return rec.seq;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Seq(u64::MAX)
+}
+
+fn check_missing_startup_acts(
+    sup: &Supervisor,
+    at_cut: Seq,
+    at_stamp: Stamp,
+    policy: &dyn AcquisitionPolicy,
+    required_triggers_checked: &mut u64,
+    mismatches: &mut Vec<ReplayMismatch>,
+) {
+    if sup.desk_stopped() {
+        return;
+    }
+    if let Some(disk) = sup.last_disk() {
+        if disk.decision == HostDiskDecision::StopNearFloor {
+            return;
+        }
+    }
+    let mut probe = sup.clone();
+    let max_steps = probe.plan().entries.len().max(1);
+    for _ in 0..max_steps {
+        let state_ref: &dyn StateView = &probe;
+        let mut recording = RecordingView::new(state_ref);
+        let still_required = policy.decide(&Trigger::Startup, at_cut, at_stamp, &mut recording);
+        let expected_trace = recording.into_trace();
+        *required_triggers_checked += 1;
+        match still_required {
+            None => break,
+            Some(proposed) => {
+                mismatches.push(ReplayMismatch::MissingRequiredAct {
+                    trigger: Trigger::Startup,
+                    expected_at_cut: at_cut,
+                    expected_intent: proposed.intent.clone(),
+                    expected_trace,
+                });
+                match intent_entry_id(&proposed.intent) {
+                    Some(eid) => {
+                        probe.started_entries.insert(eid.to_owned());
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
 }
 
 /// Reconstruct the exact supervisor state strictly from all records with `record.seq < cut`.

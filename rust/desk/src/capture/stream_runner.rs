@@ -117,13 +117,22 @@ pub enum StreamEvent {
     Outcome {
         entry_id: String,
         attempt_id: u64,
+        stream: Option<StreamId>,
         outcome: OutcomeKind,
         at: Stamp,
     },
     GraphDeltas {
         entry_id: String,
-        source_seq: Option<Seq>,
+        stream_id: StreamId,
+        source_seq: Seq,
         deltas: Vec<GraphDelta>,
+        at: Stamp,
+    },
+    PageCursor {
+        entry_id: String,
+        stream_id: StreamId,
+        source_seq: Seq,
+        next_target: String,
         at: Stamp,
     },
     Ended {
@@ -524,6 +533,7 @@ pub fn run_ws_stream(
                     let _ = events.send(StreamEvent::Outcome {
                         entry_id: entry_id.clone(),
                         attempt_id: aid,
+                        stream: Some(stream_id),
                         outcome: OutcomeKind::StoppedByDesk {
                             at_seq: Seq(stream_id.0 .0),
                             why: reason.clone(),
@@ -568,6 +578,7 @@ pub fn run_ws_stream(
                 let _ = events.send(StreamEvent::Outcome {
                     entry_id: entry_id.clone(),
                     attempt_id: cfg.open_attempt_id,
+                    stream: Some(stream_id),
                     outcome: OutcomeKind::TimedOut {
                         after_ms: cfg.entry.silence_timeout_ms,
                     },
@@ -632,12 +643,15 @@ pub fn run_ws_stream(
             Ok(FilteredDelivery::Kept(delivered)) => {
                 last_inbound = Instant::now();
                 if !pending_deltas.is_empty() {
-                    let _ = events.send(StreamEvent::GraphDeltas {
-                        entry_id: entry_id.clone(),
-                        source_seq: conn.last_received_seq(),
-                        deltas: pending_deltas,
-                        at: delivered.at,
-                    });
+                    if let Some(source_seq) = conn.last_received_seq() {
+                        let _ = events.send(StreamEvent::GraphDeltas {
+                            entry_id: entry_id.clone(),
+                            stream_id,
+                            source_seq,
+                            deltas: pending_deltas,
+                            at: delivered.at,
+                        });
+                    }
                 }
                 match delivered.message {
                     Message::Ping(payload) => {
@@ -680,16 +694,8 @@ pub fn run_ws_stream(
                     Message::Text(_) | Message::Binary(_) | Message::Pong(_) => {}
                 }
             }
-            Ok(FilteredDelivery::PassedOver { at, .. }) => {
+            Ok(FilteredDelivery::PassedOver { .. }) => {
                 last_inbound = Instant::now();
-                if !pending_deltas.is_empty() {
-                    let _ = events.send(StreamEvent::GraphDeltas {
-                        entry_id: entry_id.clone(),
-                        source_seq: None,
-                        deltas: pending_deltas,
-                        at,
-                    });
-                }
             }
             Err(ws::Error::Tape(shut)) => {
                 let _ = events.send(StreamEvent::TapeShut { entry_id, shut });
@@ -904,6 +910,7 @@ pub fn run_tws_stream(
                         let _ = events.send(StreamEvent::Outcome {
                             entry_id: entry_id.clone(),
                             attempt_id: aid,
+                            stream: Some(stream_id),
                             outcome: OutcomeKind::StoppedByDesk {
                                 at_seq: Seq(stream_id.0 .0),
                                 why: reason.clone(),
@@ -1000,6 +1007,7 @@ pub fn run_tws_stream(
                 let _ = events.send(StreamEvent::Outcome {
                     entry_id: entry_id.clone(),
                     attempt_id: cfg.open_attempt_id,
+                    stream: Some(stream_id),
                     outcome: OutcomeKind::TimedOut {
                         after_ms: cfg.entry.silence_timeout_ms,
                     },
@@ -1041,12 +1049,15 @@ pub fn run_tws_stream(
                 last_inbound = Instant::now();
                 let proj = projector.project_bytes(&delivered.payload);
                 if !proj.graph_deltas.is_empty() {
-                    let _ = events.send(StreamEvent::GraphDeltas {
-                        entry_id: entry_id.clone(),
-                        source_seq: conn.last_received_seq(),
-                        deltas: proj.graph_deltas,
-                        at: delivered.at,
-                    });
+                    if let Some(source_seq) = conn.last_received_seq() {
+                        let _ = events.send(StreamEvent::GraphDeltas {
+                            entry_id: entry_id.clone(),
+                            stream_id,
+                            source_seq,
+                            deltas: proj.graph_deltas,
+                            at: delivered.at,
+                        });
+                    }
                 }
             }
             Err(tws::Error::Tape(shut)) => {
@@ -1131,19 +1142,47 @@ pub fn run_http1_read(
     let stream_id = conn.stream_id();
     match conn.exchange(req, max_body_bytes) {
         Ok(resp) => {
-            let sent_seq = match conn.last_sent_seq() {
-                Some(s) => s,
-                None => Seq(0),
+            let Some(sent_seq) = conn.last_sent_seq() else {
+                let _ = conn.close();
+                return Err(Http1ReadErr::Indeterminate {
+                    stream_id,
+                    reason: format!("attempt {attempt_id} missing sent_seq after http exchange"),
+                });
             };
-            let ack_seq = match conn.last_received_seq() {
-                Some(s) => s,
-                None => sent_seq,
+            let Some(ack_seq) = conn.last_received_seq() else {
+                let _ = conn.close();
+                return Err(Http1ReadErr::Indeterminate {
+                    stream_id,
+                    reason: format!(
+                        "attempt {attempt_id} missing received ack_seq after http exchange"
+                    ),
+                });
             };
             let _ = conn.close();
+            // RFC 9112 §6.3: ConnectionClose carries no completeness guarantee from the origin;
+            // only explicitly framed responses (`StatedLength`, `FinalChunk`, `NoBody`) discharge
+            // the attempt and permit body projection or cursor derivation.
+            let (handoff, outcome) = match &resp.body_end {
+                http1::BodyEnd::StatedLength(_)
+                | http1::BodyEnd::FinalChunk { .. }
+                | http1::BodyEnd::NoBody => (
+                    HandoffResult::AcceptedByTransport { sent_seq },
+                    OutcomeKind::SettledByOrigin { ack_seq },
+                ),
+                http1::BodyEnd::ConnectionClose { total_bytes } => (
+                    HandoffResult::Partial {
+                        bytes_written: *total_bytes,
+                        reason: format!(
+                            "http1 response ended by connection close without explicit framing ({total_bytes} bytes)"
+                        ),
+                    },
+                    OutcomeKind::StillOpen,
+                ),
+            };
             Ok(Http1ReadOk {
                 stream_id,
-                handoff: HandoffResult::AcceptedByTransport { sent_seq },
-                outcome: OutcomeKind::SettledByOrigin { ack_seq },
+                handoff,
+                outcome,
                 response: resp,
             })
         }
