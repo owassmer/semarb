@@ -1,7 +1,17 @@
 # Everything that runs: one workspace, one binary, one configuration.
 [workspace]
 resolver = "2"
-members = ["exact", "tape", "wire", "codec", "desk", "xtask"]
+members = [
+    "exact",
+    "tape",
+    "wire",
+    "codec",
+    "dataset",
+    "reading",
+    "latent",
+    "desk",
+    "xtask",
+]
 exclude = [
     "xtask/controls/unmodeled_external",
     "xtask/controls/signed_rem_divergence",

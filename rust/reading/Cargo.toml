@@ -1,0 +1,21 @@
+# System One: structured rulebook compilation, bidirectional pull-push closure,
+# Catala default-bilattice merge, and typed leaf judgments as ONE feed into `rust/latent`.
+#
+# Zero regex (`TID251`), zero unsafe, zero direct HTTP client (uses injected recorded
+# `DecisionModelTransport` over `wire::http1` + `tape::receipt` in `desk`).
+[package]
+name = "reading"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+dataset = { path = "../dataset" }
+sha2 = "0.10"
+tape = { path = "../tape" }
+
+[dev-dependencies]
+codec = { path = "../codec" }
+
+[lints]
+workspace = true

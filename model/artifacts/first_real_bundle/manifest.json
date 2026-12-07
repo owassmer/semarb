@@ -1,0 +1,446 @@
+{
+  "architecture_version": "semarb-zstar-v1",
+  "model_id": "semarb-zstar-bge384-mlx-v1",
+  "spec": {
+    "d_sem": 384,
+    "d_z": 128,
+    "d_g": 64,
+    "d_h": 128,
+    "d_obs": 24,
+    "d_act": 16,
+    "d_exog": 16,
+    "num_heads": 4,
+    "max_hypotheses": 4
+  },
+  "evaluator_version_digest": "b3cd7c5dabe9ed588a42c506922ad3b7dee10df2246e9afd8021e5a6e6094559",
+  "parent_bundle_digest": null,
+  "information_term": {
+    "kind": "restricted",
+    "term_id": "pmus.rule_5_3_n_vii",
+    "party": "desk",
+    "purpose": "latent_general_pricing",
+    "source_authority_ref": "Polymarket US Rulebook Rule 5.3(n)(vii)"
+  },
+  "permitted_training_digest": "3b23b54dbe632f70fc159d9d337738f3287fa3bb0e4dca91f3751cb7a5325227",
+  "weights_sha256": "f342318f5c111262946963a6a873123c0ee3ad587358b186b8e0f80be20c03a1",
+  "tensors": [
+    {
+      "name": "src.blk1.w",
+      "shape": [
+        128,
+        384
+      ],
+      "offset_floats": 0,
+      "len_floats": 49152
+    },
+    {
+      "name": "src.blk1.b",
+      "shape": [
+        128
+      ],
+      "offset_floats": 49152,
+      "len_floats": 128
+    },
+    {
+      "name": "src.blk2.w",
+      "shape": [
+        128,
+        128
+      ],
+      "offset_floats": 49280,
+      "len_floats": 16384
+    },
+    {
+      "name": "src.blk2.b",
+      "shape": [
+        128
+      ],
+      "offset_floats": 65664,
+      "len_floats": 128
+    },
+    {
+      "name": "src.ln_blk.gamma",
+      "shape": [
+        128
+      ],
+      "offset_floats": 65792,
+      "len_floats": 128
+    },
+    {
+      "name": "src.ln_blk.beta",
+      "shape": [
+        128
+      ],
+      "offset_floats": 65920,
+      "len_floats": 128
+    },
+    {
+      "name": "src.pool_q",
+      "shape": [
+        128
+      ],
+      "offset_floats": 66048,
+      "len_floats": 128
+    },
+    {
+      "name": "src.wk.w",
+      "shape": [
+        128,
+        128
+      ],
+      "offset_floats": 66176,
+      "len_floats": 16384
+    },
+    {
+      "name": "src.wk.b",
+      "shape": [
+        128
+      ],
+      "offset_floats": 82560,
+      "len_floats": 128
+    },
+    {
+      "name": "src.wv.w",
+      "shape": [
+        128,
+        128
+      ],
+      "offset_floats": 82688,
+      "len_floats": 16384
+    },
+    {
+      "name": "src.wv.b",
+      "shape": [
+        128
+      ],
+      "offset_floats": 99072,
+      "len_floats": 128
+    },
+    {
+      "name": "src.wo.w",
+      "shape": [
+        128,
+        128
+      ],
+      "offset_floats": 99200,
+      "len_floats": 16384
+    },
+    {
+      "name": "src.wo.b",
+      "shape": [
+        128
+      ],
+      "offset_floats": 115584,
+      "len_floats": 128
+    },
+    {
+      "name": "src.ln_out.gamma",
+      "shape": [
+        128
+      ],
+      "offset_floats": 115712,
+      "len_floats": 128
+    },
+    {
+      "name": "src.ln_out.beta",
+      "shape": [
+        128
+      ],
+      "offset_floats": 115840,
+      "len_floats": 128
+    },
+    {
+      "name": "init.w1",
+      "shape": [
+        128,
+        320
+      ],
+      "offset_floats": 115968,
+      "len_floats": 40960
+    },
+    {
+      "name": "init.b1",
+      "shape": [
+        128
+      ],
+      "offset_floats": 156928,
+      "len_floats": 128
+    },
+    {
+      "name": "ssm.log_lambda",
+      "shape": [
+        128
+      ],
+      "offset_floats": 157056,
+      "len_floats": 128
+    },
+    {
+      "name": "ssm.gate.w",
+      "shape": [
+        128,
+        218
+      ],
+      "offset_floats": 157184,
+      "len_floats": 27904
+    },
+    {
+      "name": "ssm.gate.b",
+      "shape": [
+        128
+      ],
+      "offset_floats": 185088,
+      "len_floats": 128
+    },
+    {
+      "name": "ssm.cand.w",
+      "shape": [
+        128,
+        218
+      ],
+      "offset_floats": 185216,
+      "len_floats": 27904
+    },
+    {
+      "name": "ssm.cand.b",
+      "shape": [
+        128
+      ],
+      "offset_floats": 213120,
+      "len_floats": 128
+    },
+    {
+      "name": "ssm.g_log_lambda",
+      "shape": [
+        64
+      ],
+      "offset_floats": 213248,
+      "len_floats": 64
+    },
+    {
+      "name": "ssm.f_to_g.w",
+      "shape": [
+        64,
+        128
+      ],
+      "offset_floats": 213312,
+      "len_floats": 8192
+    },
+    {
+      "name": "ssm.f_to_g.b",
+      "shape": [
+        64
+      ],
+      "offset_floats": 221504,
+      "len_floats": 64
+    },
+    {
+      "name": "ssm.g_gate.w",
+      "shape": [
+        64,
+        88
+      ],
+      "offset_floats": 221568,
+      "len_floats": 5632
+    },
+    {
+      "name": "ssm.g_gate.b",
+      "shape": [
+        64
+      ],
+      "offset_floats": 227200,
+      "len_floats": 64
+    },
+    {
+      "name": "dyn.hidden.w",
+      "shape": [
+        128,
+        225
+      ],
+      "offset_floats": 227264,
+      "len_floats": 28800
+    },
+    {
+      "name": "dyn.hidden.b",
+      "shape": [
+        128
+      ],
+      "offset_floats": 256064,
+      "len_floats": 128
+    },
+    {
+      "name": "dyn.mu.w",
+      "shape": [
+        128,
+        128
+      ],
+      "offset_floats": 256192,
+      "len_floats": 16384
+    },
+    {
+      "name": "dyn.mu.b",
+      "shape": [
+        128
+      ],
+      "offset_floats": 272576,
+      "len_floats": 128
+    },
+    {
+      "name": "dyn.logvar.w",
+      "shape": [
+        128,
+        128
+      ],
+      "offset_floats": 272704,
+      "len_floats": 16384
+    },
+    {
+      "name": "dyn.logvar.b",
+      "shape": [
+        128
+      ],
+      "offset_floats": 289088,
+      "len_floats": 128
+    },
+    {
+      "name": "reas.init.w",
+      "shape": [
+        128,
+        192
+      ],
+      "offset_floats": 289216,
+      "len_floats": 24576
+    },
+    {
+      "name": "reas.init.b",
+      "shape": [
+        128
+      ],
+      "offset_floats": 313792,
+      "len_floats": 128
+    },
+    {
+      "name": "reas.gate.w",
+      "shape": [
+        128,
+        328
+      ],
+      "offset_floats": 313920,
+      "len_floats": 41984
+    },
+    {
+      "name": "reas.gate.b",
+      "shape": [
+        128
+      ],
+      "offset_floats": 355904,
+      "len_floats": 128
+    },
+    {
+      "name": "reas.cand.w",
+      "shape": [
+        128,
+        328
+      ],
+      "offset_floats": 356032,
+      "len_floats": 41984
+    },
+    {
+      "name": "reas.cand.b",
+      "shape": [
+        128
+      ],
+      "offset_floats": 398016,
+      "len_floats": 128
+    },
+    {
+      "name": "reas.voi.w",
+      "shape": [
+        2,
+        128
+      ],
+      "offset_floats": 398144,
+      "len_floats": 256
+    },
+    {
+      "name": "reas.voi.b",
+      "shape": [
+        2
+      ],
+      "offset_floats": 398400,
+      "len_floats": 2
+    },
+    {
+      "name": "read.prob.w",
+      "shape": [
+        1,
+        192
+      ],
+      "offset_floats": 398402,
+      "len_floats": 192
+    },
+    {
+      "name": "read.prob.b",
+      "shape": [
+        1
+      ],
+      "offset_floats": 398594,
+      "len_floats": 1
+    },
+    {
+      "name": "read.cash.w",
+      "shape": [
+        2,
+        192
+      ],
+      "offset_floats": 398595,
+      "len_floats": 384
+    },
+    {
+      "name": "read.cash.b",
+      "shape": [
+        2
+      ],
+      "offset_floats": 398979,
+      "len_floats": 2
+    },
+    {
+      "name": "val.cont.w",
+      "shape": [
+        2,
+        208
+      ],
+      "offset_floats": 398981,
+      "len_floats": 416
+    },
+    {
+      "name": "val.cont.b",
+      "shape": [
+        2
+      ],
+      "offset_floats": 399397,
+      "len_floats": 2
+    }
+  ],
+  "calibration": [
+    {
+      "scope_id": "kalshi_pmus_pid67618_resolved_v1",
+      "population_id": "chronological_strict_oos_20261207",
+      "causal_selected_step": 856834,
+      "causal_issued_step": 884984,
+      "causal_revealed_step": 1379561,
+      "proper_brier": "68546046897/5150000000000",
+      "escrow_e_value": "1099143/1000000",
+      "kl_certificate": {
+        "sample_count_t": 103,
+        "min_observed_likelihood": "82669/200000",
+        "log_regret_bound_r": "1/1000",
+        "survival_alpha": "1/20",
+        "kl_radius_upper_rho": "73/2500",
+        "scope_id": "kalshi_pmus_pid67618_resolved_v1",
+        "population_id": "chronological_strict_oos_20261207"
+      },
+      "realized_net_cash_usd": null
+    }
+  ],
+  "bundle_digest": "fef1239c110f443c12399191428f994a79619a983c9979b6a0ad95091c846ba1"
+}

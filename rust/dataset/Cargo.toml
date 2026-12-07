@@ -1,0 +1,12 @@
+[package]
+name = "dataset"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+sha2 = "0.10"
+tape = { path = "../tape" }
+
+[lints]
+workspace = true
