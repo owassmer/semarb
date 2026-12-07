@@ -142,7 +142,7 @@ theorem tranche_update_invariants
   · intro f
     by_cases hfe : f = e
     · subst hfe
-      simp only [q', Function.update_same]
+      simp only [q', Function.update_self]
       exact ⟨by linarith [(hq.1 f).1], hδ_depth⟩
     · simp only [q', Function.update_of_ne hfe]
       exact hq.1 f
@@ -255,7 +255,7 @@ theorem capacityMap_unique_fixed_point_and_upper_bound
   -- Upper bound on H(C) for all C ≥ 0: H(C) ≤ B0 + ∑_e G_e(D_e)
   let totalProfit : ℝ := ∑ e : E, G e (D e)
   have htot_nn : 0 ≤ totalProfit := Finset.sum_nonneg fun e _ => by
-    rw [← hG0 e]; exact hG_mono e le_rfl (hD e) (hD e)
+    rw [← hG0 e]; exact hG_mono e Set.self_mem_Ici (hD e) (hD e)
   have hH_le : ∀ C : ℝ, 0 ≤ C → H C ≤ B0 + totalProfit := fun C hC => by
     dsimp only [H, totalProfit]; unfold capacityMap
     refine add_le_add_right (Finset.sum_le_sum fun e _ => ?_) B0
@@ -270,7 +270,7 @@ theorem capacityMap_unique_fixed_point_and_upper_bound
   have hΦ_cont : ContinuousOn Φ (Set.Icc 0 C_hi) := by
     have hH_cont : ContinuousOn H (Set.Ici 0) := by
       dsimp only [H]; unfold capacityMap
-      refine continuousOn_const.add (continuousOn_finset_sum Finset.univ fun e _ => ?_)
+      refine continuousOn_const.add (continuousOn_finsetSum Finset.univ fun e _ => ?_)
       refine (hG_cont e).comp
         (continuous_const.min (continuous_id.div_const (r e))).continuousOn ?_
       intro C hC
@@ -293,8 +293,8 @@ theorem capacityMap_unique_fixed_point_and_upper_bound
     have ht_lt1 : t < 1 := (div_lt_one hC_pos).mpr hgt
     have h1mt_pos : 0 < 1 - t := sub_pos.mpr ht_lt1
     have hcomb : (1 - t) * 0 + t * C = C_star := by
-      dsimp only [t]; field_simp [ne_of_gt hC_pos]
-    have hc := hΦ_conc.2 (Set.left_mem_Ici) (le_of_lt hC_pos) (le_of_lt h1mt_pos) (le_of_lt ht_pos) (by ring)
+      dsimp only [t]; field_simp [ne_of_gt hC_pos]; ring
+    have hc := hΦ_conc.2 (Set.self_mem_Ici) (le_of_lt hC_pos) (le_of_lt h1mt_pos) (le_of_lt ht_pos) (by ring)
     simp only [smul_eq_mul, hcomb, hΦ_Cs] at hc
     have hprod : 0 < (1 - t) * Φ 0 := mul_pos h1mt_pos hΦ0
     have htΦ : t * Φ C < 0 := by linarith
@@ -307,8 +307,8 @@ theorem capacityMap_unique_fixed_point_and_upper_bound
     have ht_lt1 : t < 1 := (div_lt_one hCs_pos).mpr hlt
     have h1mt_pos : 0 < 1 - t := sub_pos.mpr ht_lt1
     have hcomb : (1 - t) * 0 + t * C_star = C := by
-      dsimp only [t]; field_simp [ne_of_gt hCs_pos]
-    have hc := hΦ_conc.2 (Set.left_mem_Ici) (le_of_lt hCs_pos) (le_of_lt h1mt_pos) ht_nn (by ring)
+      dsimp only [t]; field_simp [ne_of_gt hCs_pos]; ring
+    have hc := hΦ_conc.2 (Set.self_mem_Ici) (le_of_lt hCs_pos) (le_of_lt h1mt_pos) ht_nn (by ring)
     simp only [smul_eq_mul, hcomb, hΦ_Cs] at hc
     have hprod : 0 < (1 - t) * Φ 0 := mul_pos h1mt_pos hΦ0
     linarith
@@ -346,7 +346,7 @@ theorem full_depth_reachability_iff
   have htot_nn : 0 ≤ totalProfit := Finset.sum_nonneg fun e _ => by
     rcases eq_or_lt_of_le (hD e) with h0 | hpos
     · rw [← h0, hG0 e]
-    · rw [← hG0 e]; exact le_of_lt (hG_strict e le_rfl (hD e) hpos)
+    · rw [← hG0 e]; exact le_of_lt (hG_strict e Set.self_mem_Ici (hD e) hpos)
   constructor
   · intro hfix e
     by_contra hgt; push_neg at hgt
@@ -392,6 +392,7 @@ theorem linear_breadth_threshold_multiplier
     have h1 : ∀ e : E, ε e * min (D e) (C_star / r e) = C_star * (ε e / r e) := fun e => by
       rw [min_eq_right (h_unbounded e)]; ring
     simp_rw [h1, ← Finset.mul_sum]
+    rfl
   unfold capacityMap at hfix
   rw [hsum] at hfix
   field_simp [ne_of_gt hB0, h1m]
@@ -445,7 +446,7 @@ theorem whole_contract_100x_no_deadlock
   intro C b
   have hsum_b : ∑ e : Fin 20, b e = 200 := by
     calc ∑ e : Fin 20, (C - (q e : ℝ))
-        = (∑ _e : Fin 20, C) - ∑ e : Fin 20, (q e : ℝ) := Finset.sum_sub_distrib
+        = (∑ _e : Fin 20, C) - ∑ e : Fin 20, (q e : ℝ) := Finset.sum_sub_distrib _ _
       _ = 20 * C - ∑ e : Fin 20, (q e : ℝ) := by
           rw [Finset.sum_const, Finset.card_univ, Fintype.card_fin, nsmul_eq_mul]; norm_num
       _ = 200 := by dsimp only [C]; ring
@@ -493,7 +494,7 @@ def run100xChunked (st : List ℕ × ℕ × ℕ) : List ℕ × ℕ × ℕ :=
   let s5 := iterStep100x 250 s4
   s5
 
-set_option maxRecDepth 4000 in
+set_option maxRecDepth 16000 in
 /-- Theorem 6.1h (**Machine-Checked Exact 1,003-Tranche Whole-Contract `$10 → $1,000` Certificate**):
     Starting from `B0 = $10.00` (`1,000¢`), exact whole-contract round-robin execution completes
     ALL `19,800` units (`20 × 990`) in **exact `1,003` tranches** and reaches **exact `$1,000.00`**
@@ -784,7 +785,7 @@ lemma weighted_log_le_log_sum
     have hrew : ∀ s : S, w s * (z s / M - 1) = (w s * z s) / M - w s := fun s => by ring
     simp_rw [hrew, Finset.sum_sub_distrib, ← Finset.sum_div, hw.2]
     change M / M - 1 = 0
-    field_simp [ne_of_gt hS_pos]
+    rw [div_self (show M ≠ 0 from ne_of_gt hS_pos), sub_self]
   have hlhs : (∑ s : S, if w s = 0 then 0 else w s * (Real.log (z s) - Real.log M)) =
       (∑ s : S, if w s = 0 then 0 else w s * Real.log (z s)) - Real.log M := by
     have hsplit : ∀ s : S,
@@ -834,7 +835,7 @@ theorem reverse_kl_robust_log_growth_weak_duality
       have hp_pos : 0 < p s := hp_supp s h0
       have hl_pos : 0 < ℓ s + ν := hpos s h0
       have hfrac : p s * (ℓ s + ν) / pHat s = (ℓ s + ν) / (pHat s / p s) := by
-        field_simp [ne_of_gt hpHat_pos, ne_of_gt hp_pos]; ring
+        field_simp [ne_of_gt hpHat_pos, ne_of_gt hp_pos]
       rw [hfrac, Real.log_div (ne_of_gt hl_pos) (ne_of_gt (div_pos hpHat_pos hp_pos))]
       ring
   -- Simplify RHS sum: ∑ pHat * z ≤ ∑ p * (ℓ + ν) = (∑ p * ℓ) + ν
@@ -944,7 +945,6 @@ theorem reverse_kl_robust_log_growth_attainment
         rw [hpStar_on_supp s h0]
         have hratio : pHat s / (lam * pHat s / (ℓ s + ν)) = (ℓ s + ν) / lam := by
           field_simp [h0, ne_of_gt hlam_pos, ne_of_gt (hpos s h0)]
-          ring
         rw [hratio, Real.log_div (ne_of_gt (hpos s h0)) (ne_of_gt hlam_pos)]
         ring
     simp_rw [hterm, Finset.sum_sub_distrib, ← Finset.sum_mul, hpHat.2, one_mul, hlog_lam]
@@ -1167,7 +1167,7 @@ theorem log_optimal_numeraire_inequality
       dsimp only [δ]
       calc ∑ s : S, q s * (X s / X_q s - 1)
           = (∑ s : S, q s * (X s / X_q s)) - ∑ s : S, q s * 1 := by
-            simp_rw [mul_sub]; exact Finset.sum_sub_distrib
+            simp_rw [mul_sub]; exact Finset.sum_sub_distrib _ _
         _ = (∑ s : S, q s * (X s / X_q s)) - 1 := by simp [hq.2]
     linarith
   let r : S → ℝ := fun s => X s / X_q s - 1
@@ -1191,11 +1191,11 @@ theorem log_optimal_numeraire_inequality
       linarith
     · have h1 : min (1 / (2 * M)) (δ / (4 * M * M)) ≤ 1 / (2 * M) := min_le_left _ _
       have h2 := mul_le_mul_of_nonneg_right h1 (le_of_lt hM_pos)
-      have hsimp : 1 / (2 * M) * M = 1 / 2 := by field_simp [ne_of_gt hM_pos]; ring
+      have hsimp : 1 / (2 * M) * M = 1 / 2 := by field_simp [ne_of_gt hM_pos]
       linarith
     · have h1 : min (1 / (2 * M)) (δ / (4 * M * M)) ≤ δ / (4 * M * M) := min_le_right _ _
       have h2 := mul_le_mul_of_nonneg_right h1 (by positivity : (0 : ℝ) ≤ M * M)
-      have hsimp : δ / (4 * M * M) * (M * M) = δ / 4 := by field_simp [ne_of_gt hM_pos]; ring
+      have hsimp : δ / (4 * M * M) * (M * M) = δ / 4 := by field_simp [ne_of_gt hM_pos]
       have _ : min (1 / (2 * M)) (δ / (4 * M * M)) * M * M =
           min (1 / (2 * M)) (δ / (4 * M * M)) * (M * M) := by ring
       linarith
@@ -1230,7 +1230,7 @@ theorem log_optimal_numeraire_inequality
       have habs : |r s| ≤ M := hr_le_M s
       have hr2 : (r s) ^ 2 ≤ M ^ 2 := by
         rw [← sq_abs (r s)]
-        exact pow_le_pow_left (abs_nonneg _) habs 2
+        exact pow_le_pow_left₀ (abs_nonneg _) habs 2
       have hmul := mul_le_mul_of_nonneg_left hr2 (by positivity : (0 : ℝ) ≤ t ^ 2)
       nlinarith only [hmul]
     have herr : (t * r s) ^ 2 / (1 + t * r s) ≤ 2 * t * t * M * M := by
@@ -1257,7 +1257,7 @@ theorem log_optimal_numeraire_inequality
       _ ≤ ∑ s : S, q s * (Real.log (Xt s) - Real.log (X_q s)) :=
           Finset.sum_le_sum fun s _ => mul_le_mul_of_nonneg_left (hdiff_ge s) (hq.1 s)
       _ = (∑ s : S, q s * Real.log (Xt s)) - ∑ s : S, q s * Real.log (X_q s) := by
-          simp_rw [mul_sub]; exact Finset.sum_sub_distrib
+          simp_rw [mul_sub]; exact Finset.sum_sub_distrib _ _
   have hpos_gain : 0 < t * δ - 2 * t * t * M * M := by
     have hmul : 2 * t * (t * M * M) ≤ 2 * t * (δ / 4) :=
       mul_le_mul_of_nonneg_left htM2_le (by linarith only [ht_pos])
@@ -1307,7 +1307,7 @@ theorem funded_bregman_regret_le_kl
       rw [hlog_eq] at hlog
       have hmul := mul_le_mul_of_nonneg_left hlog (le_of_lt hp_pos)
       have hsimp : p s * ((q s * X_p s) / (p s * X_q s) - 1) = q s * (X_p s / X_q s) - p s := by
-        field_simp [ne_of_gt hp_pos, ne_of_gt hXq_pos]; ring
+        field_simp [ne_of_gt hp_pos, ne_of_gt hXq_pos]
       linarith
   have hsum := Finset.sum_le_sum fun s (_ : s ∈ Finset.univ) => hterm s
   have hlhs : (∑ s : S, if p s = 0 then 0 else p s * (Real.log (X_p s) - Real.log (X_q s) - Real.log (p s / q s))) =
