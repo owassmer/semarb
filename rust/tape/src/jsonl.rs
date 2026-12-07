@@ -1,6 +1,7 @@
 //! Segments of JSON lines: the format `semarb/live/record_tape.py` writes, read exactly.
 //!
-//! A segment is one zstd frame of JSON lines.
+//! A segment is one zstd frame of JSON lines, in a file named `records-<nanoseconds>.jsonl.zst`
+//! for the wall instant at which its writer began it.
 //!
 //! - The first line is the header: the format's number (`"record_tape": 1`), the names of a
 //!   record's fields, the process that wrote the segment, what its two clocks are, and the keep
@@ -10,10 +11,13 @@
 //! - A line `{"available_wall_ns": ..., "available_monotonic_ns": ...}` ends each block the
 //!   writer flushed: the records before it were readable from disk by that instant.
 //!
+//! Every instant is an unsigned integer below 2^64, written without a fraction or an exponent.
+//! A key written twice in one object takes its last value. A record of the recorder's own (a
+//! connection, a request sent, a keep rule, a count) has the origin [`OWN`].
+//!
 //! This module gives back what a segment states, in the format's own terms, and nothing else
-//! knows the format. A frame's bytes come back as they arrived. What the desk holds of a record
-//! beyond that (its digest, its connection, its place in the tape's one order) the format does
-//! not state, and the tape establishes it when it imports a segment.
+//! knows the format. A frame's bytes come back as they arrived. The format states no connection
+//! and nothing of its writer but its process and its clocks.
 //!
 //! How a segment's bytes stop is part of what is read.
 //!
@@ -26,12 +30,12 @@
 //! - Anything else is an error with its place: a line that is neither a record nor a marker, a
 //!   header of another format, bytes that are not a zstd frame, a checksum that does not match,
 //!   bytes after the frame's end. Lines can have been given before the error. An error is never
-//!   read as a closed segment.
+//!   read as a closed segment: after it, the reader gives that error again and nothing else.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Chain, Cursor, Read};
 use std::path::Path;
 
 use base64::engine::general_purpose::STANDARD;
@@ -55,6 +59,32 @@ pub const WALL_CLOCK: &str = "unix nanoseconds, time.time_ns";
 /// recorder's host, and so among the records one process wrote.
 pub const MONOTONIC_CLOCK: &str = "nanoseconds of this host's monotonic clock, time.monotonic_ns";
 
+/// The origin under which the recorder writes records of its own.
+pub const OWN: &str = "desk";
+
+/// The four bytes a zstd frame begins with.
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+
+/// The wall instant a file's name states its segment was begun at. None for a name that is not
+/// a segment's: the recorder names a segment `records-<nanoseconds>.jsonl.zst`, the nanoseconds
+/// in decimal digits.
+pub fn begun(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix("records-")?.strip_suffix(".jsonl.zst")?;
+    if digits.is_empty() {
+        return None;
+    }
+    let mut instant = 0u64;
+    for digit in digits.bytes() {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        instant = instant
+            .checked_mul(10)?
+            .checked_add(u64::from(digit - b'0'))?;
+    }
+    Some(instant)
+}
+
 /// What a segment's first line states beyond the format itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Header {
@@ -65,11 +95,25 @@ pub struct Header {
     pub keeps: BTreeMap<String, String>,
 }
 
-pub use crate::record::Frame;
+/// A frame as a line states it: text, or binary as its base64.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Frame {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+impl Frame {
+    /// The frame's bytes. A text frame's are its UTF-8.
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Frame::Text(text) => text.as_bytes(),
+            Frame::Binary(bytes) => bytes,
+        }
+    }
+}
 
 /// One frame received from one origin over one channel, with its two receipt instants. The
-/// recorder's own acts (a connection, a request sent, a keep rule, a count) are records of the
-/// origin `desk`.
+/// recorder's own acts are records of the origin [`OWN`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
     /// On the header's wall clock, at receipt.
@@ -135,10 +179,13 @@ pub enum Fault {
     Unterminated,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// The bytes could not be read, are not a zstd frame, or do not match the frame's checksum.
-    Io(io::Error),
+    Io {
+        kind: io::ErrorKind,
+        message: String,
+    },
     Header(HeaderFault),
     Line {
         number: u64,
@@ -151,7 +198,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Io(error) => write!(f, "{error}"),
+            Error::Io { message, .. } => write!(f, "{message}"),
             Error::Header(fault) => write!(f, "header: {fault:?}"),
             Error::Line { number, fault } => write!(f, "line {number}: {fault:?}"),
             Error::AfterFrame => write!(f, "bytes follow the frame's end"),
@@ -161,23 +208,48 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+fn io_error(error: &io::Error) -> Error {
+    Error::Io {
+        kind: error.kind(),
+        message: error.to_string(),
+    }
+}
+
 /// What the first line of a segment's bytes is.
 pub enum Opened<R: Read> {
     /// The bytes ran out before a first line ended: the writer has flushed nothing yet.
     Empty,
     /// A header. The lines follow from [`Segment::next_line`].
-    Segment(Segment<R>),
+    Segment(Box<Segment<R>>),
 }
 
 /// Read the first line of the segment at a path.
 pub fn open(path: &Path) -> Result<Opened<File>, Error> {
-    read(File::open(path).map_err(Error::Io)?)
+    read(File::open(path).map_err(|error| io_error(&error))?)
 }
 
 /// Read the first line of a segment's bytes.
-pub fn read<R: Read>(reader: R) -> Result<Opened<R>, Error> {
-    let decoder = zstd::stream::read::Decoder::new(reader)
-        .map_err(Error::Io)?
+pub fn read<R: Read>(mut reader: R) -> Result<Opened<R>, Error> {
+    // A file shorter than a frame's first four bytes is the beginning of a segment only if
+    // what is there is the beginning of those four.
+    let mut first = Vec::with_capacity(4);
+    while first.len() < 4 {
+        let mut byte = [0u8; 1];
+        match reader.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => first.push(byte[0]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(io_error(&error)),
+        }
+    }
+    if first[..] != ZSTD_MAGIC[..first.len()] && first.len() < 4 {
+        return Err(Error::Io {
+            kind: io::ErrorKind::InvalidData,
+            message: "not a zstd frame".to_owned(),
+        });
+    }
+    let decoder = zstd::stream::read::Decoder::new(Cursor::new(first).chain(reader))
+        .map_err(|error| io_error(&error))?
         .single_frame();
     let mut lines = BufReader::with_capacity(1 << 20, decoder);
     let mut buffer = Vec::new();
@@ -185,29 +257,35 @@ pub fn read<R: Read>(reader: R) -> Result<Opened<R>, Error> {
         Step::End(End::Open) => Ok(Opened::Empty),
         Step::End(End::Closed) => Err(Error::Header(HeaderFault::Missing)),
         Step::Line => {
-            let header = parse_header(&buffer).map_err(Error::Header)?;
-            Ok(Opened::Segment(Segment {
+            let header = header_of(&buffer).map_err(Error::Header)?;
+            Ok(Opened::Segment(Box::new(Segment {
                 lines,
+                header_line: buffer.clone(),
                 buffer,
                 header,
                 number: 1,
                 end: None,
-            }))
+                failed: None,
+            })))
         }
     }
 }
 
 /// The lines of one frame, decompressed as they are read.
-type Lines<R> = BufReader<zstd::stream::read::Decoder<'static, BufReader<R>>>;
+type Lines<R> =
+    BufReader<zstd::stream::read::Decoder<'static, BufReader<Chain<Cursor<Vec<u8>>, R>>>>;
 
 /// A segment whose header has been read, giving its lines in order.
 pub struct Segment<R: Read> {
     lines: Lines<R>,
     buffer: Vec<u8>,
     header: Header,
+    header_line: Vec<u8>,
     /// Lines read so far, the header included.
     number: u64,
     end: Option<End>,
+    /// The first error, which every later call gives again.
+    failed: Option<Error>,
 }
 
 impl<R: Read> Segment<R> {
@@ -215,23 +293,36 @@ impl<R: Read> Segment<R> {
         &self.header
     }
 
+    /// The header's line as it stands in the segment, without its newline.
+    pub fn header_line(&self) -> &[u8] {
+        &self.header_line
+    }
+
     /// The next line, or how the bytes stopped. Once they have stopped, every call says so
-    /// again. After an error the segment is read no further.
+    /// again. After an error every call gives the error.
     pub fn next_line(&mut self) -> Result<Next, Error> {
+        if let Some(error) = &self.failed {
+            return Err(error.clone());
+        }
         if let Some(end) = self.end {
             return Ok(Next::End(end));
         }
         let number = self.number + 1;
-        match read_line(&mut self.lines, &mut self.buffer, number)? {
-            Step::End(end) => {
+        let next = match read_line(&mut self.lines, &mut self.buffer, number) {
+            Ok(Step::End(end)) => {
                 self.end = Some(end);
                 Ok(Next::End(end))
             }
-            Step::Line => {
+            Ok(Step::Line) => {
                 self.number = number;
                 parse_line(&self.buffer).map_err(|fault| Error::Line { number, fault })
             }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = &next {
+            self.failed = Some(error.clone());
         }
+        next
     }
 }
 
@@ -250,7 +341,11 @@ fn read_line<R: Read>(
     match lines.read_until(b'\n', buffer) {
         Ok(0) => {
             // The frame has ended and its checksum matched. A segment's bytes end there too.
-            let after = lines.get_mut().get_mut().fill_buf().map_err(Error::Io)?;
+            let after = lines
+                .get_mut()
+                .get_mut()
+                .fill_buf()
+                .map_err(|error| io_error(&error))?;
             if after.is_empty() {
                 Ok(Step::End(End::Closed))
             } else {
@@ -271,11 +366,12 @@ fn read_line<R: Read>(
         // The decoder reports bytes that run out inside a frame as an unexpected end. What it
         // decoded of a line before that is a part of a line, and is left.
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(Step::End(End::Open)),
-        Err(error) => Err(Error::Io(error)),
+        Err(error) => Err(io_error(&error)),
     }
 }
 
-fn parse_header(line: &[u8]) -> Result<Header, HeaderFault> {
+/// What a header's line states.
+pub fn header_of(line: &[u8]) -> Result<Header, HeaderFault> {
     let value: Value = serde_json::from_slice(line).map_err(|_| HeaderFault::NotJson)?;
     let Value::Object(map) = value else {
         return Err(HeaderFault::NotAnObject);
@@ -397,25 +493,62 @@ fn frame(text: Value) -> Result<Frame, Fault> {
     }
 }
 
-/// The digest by which two readers of one segment are compared: SHA-256 over every record, in
-/// order, of `wall_ns "\n" monotonic_ns "\n" origin "\n" channel "\n" byte_length "\n" bytes`.
-#[derive(Default)]
-pub struct RecordsDigest {
+/// The digest by which two readers of one segment are compared: a SHA-256 over everything a
+/// reader reads of it. Every number is 8 bytes, little-endian, and every string and frame is
+/// its length in bytes as such a number, then its bytes.
+///
+/// - The header: its process; the number of its keep rules; then each rule in ascending order
+///   of its key's bytes, the key and the rule.
+/// - Each line after it, in order. A record: the byte `R`, its two instants, its origin, its
+///   channel, the byte `T` for a text frame or `B` for a binary one, and the frame. An
+///   availability marker: the byte `A` and its two instants.
+pub struct SegmentDigest {
     sha256: Sha256,
 }
 
-impl RecordsDigest {
+impl SegmentDigest {
+    /// The digest of a segment that states this header and, so far, no line after it.
+    pub fn of(header: &Header) -> SegmentDigest {
+        let mut digest = SegmentDigest {
+            sha256: Sha256::new(),
+        };
+        digest.sha256.update(header.host_pid.to_le_bytes());
+        digest.length(header.keeps.len());
+        for (key, rule) in &header.keeps {
+            digest.bytes(key.as_bytes());
+            digest.bytes(rule.as_bytes());
+        }
+        digest
+    }
+
+    fn length(&mut self, length: usize) {
+        let length = u64::try_from(length).expect("a length in memory fits 64 bits");
+        self.sha256.update(length.to_le_bytes());
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        self.length(bytes.len());
+        self.sha256.update(bytes);
+    }
+
     pub fn record(&mut self, record: &Record) {
-        let frame = record.frame.bytes();
-        self.sha256.update(format!(
-            "{}\n{}\n{}\n{}\n{}\n",
-            record.received_wall_ns,
-            record.received_monotonic_ns,
-            record.origin,
-            record.channel,
-            frame.len()
-        ));
-        self.sha256.update(frame);
+        self.sha256.update(b"R");
+        self.sha256.update(record.received_wall_ns.to_le_bytes());
+        self.sha256
+            .update(record.received_monotonic_ns.to_le_bytes());
+        self.bytes(record.origin.as_bytes());
+        self.bytes(record.channel.as_bytes());
+        self.sha256.update(match record.frame {
+            Frame::Text(_) => b"T",
+            Frame::Binary(_) => b"B",
+        });
+        self.bytes(record.frame.bytes());
+    }
+
+    pub fn available(&mut self, available: &Available) {
+        self.sha256.update(b"A");
+        self.sha256.update(available.wall_ns.to_le_bytes());
+        self.sha256.update(available.monotonic_ns.to_le_bytes());
     }
 
     /// The digest in lowercase hexadecimal.
@@ -436,7 +569,7 @@ mod tests {
     const HEADER: &str = r#"{"record_tape": 1, "fields": ["received_wall_ns", "received_monotonic_ns", "origin", "channel", "text"], "host_pid": 7, "wall_clock": "unix nanoseconds, time.time_ns", "monotonic_clock": "nanoseconds of this host's monotonic clock, time.monotonic_ns""#;
 
     fn header(open: &str, rest: &str) -> Result<Header, HeaderFault> {
-        parse_header(format!("{open}{rest}}}").as_bytes())
+        header_of(format!("{open}{rest}}}").as_bytes())
     }
 
     fn binary(encoded: &str) -> Result<Next, Fault> {
@@ -590,7 +723,119 @@ mod tests {
             header(HEADER, r#", "host": "x""#),
             Err(HeaderFault::UnknownKey("host".into()))
         );
-        assert_eq!(parse_header(b"[]"), Err(HeaderFault::NotAnObject));
-        assert_eq!(parse_header(b"{"), Err(HeaderFault::NotJson));
+        assert_eq!(header_of(b"[]"), Err(HeaderFault::NotAnObject));
+        assert_eq!(header_of(b"{"), Err(HeaderFault::NotJson));
+    }
+
+    #[test]
+    fn the_digest_tells_apart_what_the_lines_tell_apart() {
+        let header = |keeps: &[(&str, &str)]| Header {
+            host_pid: 7,
+            keeps: keeps
+                .iter()
+                .map(|(key, rule)| ((*key).to_owned(), (*rule).to_owned()))
+                .collect(),
+        };
+        let of = |header: &Header, records: &[(&str, &str, Frame)], marker: Option<u64>| {
+            let mut digest = SegmentDigest::of(header);
+            for (origin, channel, frame) in records {
+                digest.record(&Record {
+                    received_wall_ns: 1,
+                    received_monotonic_ns: 2,
+                    origin: (*origin).to_owned(),
+                    channel: (*channel).to_owned(),
+                    frame: frame.clone(),
+                });
+            }
+            if let Some(at) = marker {
+                digest.available(&Available {
+                    wall_ns: at,
+                    monotonic_ns: at,
+                });
+            }
+            digest.hex()
+        };
+        let text = Frame::Text("abc".to_owned());
+        let plain = header(&[]);
+        let base = of(&plain, &[("a", "b", text.clone())], None);
+        // A text frame and a binary frame of the same bytes.
+        let binary = Frame::Binary(b"abc".to_vec());
+        assert_ne!(of(&plain, &[("a", "b", binary)], None), base);
+        // The same characters divided otherwise between origin and channel.
+        assert_ne!(
+            of(&plain, &[("a\nb", "c", text.clone())], None),
+            of(&plain, &[("a", "b\nc", text.clone())], None)
+        );
+        assert_ne!(of(&plain, &[("ab", "", text.clone())], None), base);
+        // A keep rule, a marker, and a marker at another instant.
+        let kept = header(&[("a/b", "one in 20")]);
+        assert_ne!(of(&kept, &[("a", "b", text.clone())], None), base);
+        let marked = of(&plain, &[("a", "b", text.clone())], Some(5));
+        assert_ne!(marked, base);
+        assert_ne!(of(&plain, &[("a", "b", text.clone())], Some(6)), marked);
+        // The header, then `R`, two instants, two strings, `T` and the frame.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&7u64.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.push(b'R');
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        bytes.extend_from_slice(&2u64.to_le_bytes());
+        for field in [&b"a"[..], b"b"] {
+            bytes.extend_from_slice(&1u64.to_le_bytes());
+            bytes.extend_from_slice(field);
+        }
+        bytes.push(b'T');
+        bytes.extend_from_slice(&3u64.to_le_bytes());
+        bytes.extend_from_slice(b"abc");
+        let expected: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(base, expected);
+    }
+
+    #[test]
+    fn a_segment_s_name_states_when_it_was_begun() {
+        assert_eq!(
+            begun("records-1796545630513333000.jsonl.zst"),
+            Some(1_796_545_630_513_333_000)
+        );
+        assert_eq!(begun("records-0.jsonl.zst"), Some(0));
+        for other in [
+            "records-.jsonl.zst",
+            "records-12a.jsonl.zst",
+            "records-18446744073709551616.jsonl.zst",
+            "records-12.jsonl",
+            "notes-12.jsonl.zst",
+            "records--12.jsonl.zst",
+        ] {
+            assert_eq!(begun(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_key_written_twice_takes_its_last_value() {
+        assert_eq!(
+            parse_line(
+                br#"{"available_wall_ns": 1, "available_wall_ns": 5, "available_monotonic_ns": 6}"#
+            ),
+            Ok(Next::Available(Available {
+                wall_ns: 5,
+                monotonic_ns: 6
+            }))
+        );
+        // An instant is an unsigned integer written as one.
+        for instant in ["-0", "1.0", "1e3", "18446744073709551616"] {
+            assert_eq!(
+                parse_line(format!(r#"[{instant}, 2, "a", "b", ""]"#).as_bytes()),
+                Err(Fault::Field("received_wall_ns")),
+                "{instant}"
+            );
+        }
+        assert!(parse_line(br#"[18446744073709551615, 2, "a", "b", ""]"#).is_ok());
+        assert_eq!(
+            parse_line(br#"[1, 2, "\ud800", "b", ""]"#),
+            Err(Fault::NotJson)
+        );
     }
 }

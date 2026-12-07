@@ -3,8 +3,9 @@
 //! `desk tape check PATH` reads every segment of JSON lines at PATH (one segment, or a
 //! directory of them, in name order) through to where its bytes stop. For each it prints the
 //! process that wrote it, its number of records and of availability markers, whether it is
-//! closed or open, and the digest of its records. It exits 1 if a segment could not be read as
-//! that format, and 2 if PATH could not be listed.
+//! closed or open, the digest of everything read of it, and the channels its header states a
+//! keep rule for. It exits 1 if a segment could not be read as that format, and 2 if PATH could
+//! not be listed.
 //!
 //! `desk tape handover SEGMENT` measures what receipt costs the thread that hands a frame
 //! over. It takes the first frames of a segment of JSON lines and offers them at twenty times
@@ -12,6 +13,16 @@
 //! and, as controls, appended and compressed in the offering thread itself at zstd level 3 and
 //! at level 19. For each it prints how long an offer took and how late each offer began, which
 //! is what a slow offer does to the receipt after it. Then it times `sync`.
+//!
+//! `desk tape import SOURCE` imports the segments of JSON lines in the directory SOURCE that the
+//! tape does not hold yet. The tape is the directory `tape` beside SOURCE. It prints what it
+//! imported and what it left, then rebuilds every line of every imported file from the tape,
+//! holds each file to its digest, and prints the bytes each form takes.
+//!
+//! `desk tape segments TAPE` prints, for each segment of a tape's directory, its first
+//! record's number, its records by kind, its marks, the cut of its last mark, and whether it is
+//! closed or open. It reads each file by itself: that the files are one chain is what a reader
+//! of the directory checks, as `desk tape import` does when it rebuilds.
 
 use std::fs;
 use std::io;
@@ -22,9 +33,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tape::directory::{self, Appender};
-use tape::jsonl::{self, End, Next, Opened, RecordsDigest};
+use tape::import::{BINARY, TEXT};
+use tape::jsonl::{self, End, Next, Opened, SegmentDigest};
 use tape::receipt::{self, Clock, Settings, HELD};
-use tape::record::{Frame, Identity, Opened as Connection, Run, RunId, Stamp, What, Why};
+use tape::record::{Frame, Opened as Stream, Run, RunId, Stamp, StreamId, What, Why};
 
 pub fn check(path: &Path) -> ExitCode {
     let segments = match segments(path) {
@@ -81,7 +93,7 @@ fn check_one(path: &Path) -> Result<String, jsonl::Error> {
         Opened::Empty => return Ok("no line yet  open".to_owned()),
         Opened::Segment(segment) => segment,
     };
-    let mut digest = RecordsDigest::default();
+    let mut digest = SegmentDigest::of(segment.header());
     let mut records = 0u64;
     let mut markers = 0u64;
     let end = loop {
@@ -90,7 +102,10 @@ fn check_one(path: &Path) -> Result<String, jsonl::Error> {
                 digest.record(&record);
                 records += 1;
             }
-            Next::Available(_) => markers += 1,
+            Next::Available(available) => {
+                digest.available(&available);
+                markers += 1;
+            }
             Next::End(end) => break end,
         }
     };
@@ -98,8 +113,14 @@ fn check_one(path: &Path) -> Result<String, jsonl::Error> {
         End::Closed => "closed",
         End::Open => "open",
     };
+    let keeps: Vec<&str> = segment.header().keeps.keys().map(String::as_str).collect();
+    let keeps = if keeps.is_empty() {
+        "-".to_owned()
+    } else {
+        keeps.join(",")
+    };
     Ok(format!(
-        "pid {}  records {records}  markers {markers}  {end}  sha256 {}",
+        "pid {}  records {records}  markers {markers}  {end}  sha256 {}  keeps {keeps}",
         segment.header().host_pid,
         digest.hex()
     ))
@@ -134,7 +155,16 @@ fn load(path: &Path) -> Result<Vec<Offer>, jsonl::Error> {
                         wall_ns: record.received_wall_ns,
                         monotonic_ns: record.received_monotonic_ns,
                     },
-                    frame: record.frame,
+                    frame: match record.frame {
+                        jsonl::Frame::Text(text) => Frame {
+                            kind: TEXT,
+                            bytes: text.into_bytes(),
+                        },
+                        jsonl::Frame::Binary(bytes) => Frame {
+                            kind: BINARY,
+                            bytes,
+                        },
+                    },
                 });
             }
             Next::Available(_) => {}
@@ -226,12 +256,11 @@ fn bytes_under(directory: &Path) -> io::Result<u64> {
     Ok(total)
 }
 
-fn run() -> Run {
-    Run {
-        process: u64::from(std::process::id()),
-        monotonic_clock: "nanoseconds since this process began its run".to_owned(),
-        identity: Identity::JsonLines,
-    }
+/// This process as a writer, stamping on the clock [`clock`] gives.
+fn run() -> io::Result<Run> {
+    let mut run = crate::this_run::run()?;
+    run.monotonic_clock = "nanoseconds since this process began its run".to_owned();
+    Ok(run)
 }
 
 fn report(name: &str, times: Times, on_disk: u64, note: &str) {
@@ -255,25 +284,25 @@ fn through_receipt(offers: Vec<Offer>) -> Result<(), Box<dyn std::error::Error>>
         feeds: 1,
     };
     let clock = clock();
-    let (tape, mut feeds) = receipt::open(&directory, &settings, run(), clock.clone())?;
+    let (tape, mut feeds) = receipt::open(&directory, &settings, run()?, clock.clone())?;
     let feed = feeds.pop().expect("one feed was asked for");
     let consumer = thread::spawn(move || feed.count());
     let receipt = tape.receipt();
-    let connection = receipt.open("recorded", "recorded", "", clock())?;
+    let stream = receipt.open("recorded", "recorded", "recorded frames", "", clock())?;
     let mut stopped = None;
     let times = offer_all(offers, |offer| {
-        if let Err(error) = connection.received(offer.frame, offer.at) {
+        if let Err(error) = stream.received(offer.frame, offer.at) {
             stopped = Some(error);
         }
     });
-    connection.end(Why::Desk, clock())?;
+    stream.end(Why::Desk, clock())?;
     tape.close()?;
     if let Some(error) = stopped {
         return Err(error.into());
     }
     let fed = consumer.join().map_err(|_| "the consumer panicked")?;
     let mut holds = 0;
-    let mut reader = directory::Reader::open(&directory)?;
+    let mut reader = directory::Reader::open(&directory);
     loop {
         match reader.next_item()? {
             directory::Next::Record(record) => {
@@ -301,19 +330,20 @@ fn inline(offers: Vec<Offer>, level: i32) -> Result<(), Box<dyn std::error::Erro
     let directory = scratch(&format!("inline-{level}"))?;
     let clock = clock();
     let mut appender = Appender::open(&directory, level, 64 << 20)?;
-    let began = RunId(appender.append(clock(), &What::Began(run()))?);
-    let opened = What::Opened(Connection {
+    let began = RunId(appender.append(clock(), &What::Began(run()?))?);
+    let opened = What::Opened(Stream {
         run: began,
         origin: "recorded".to_owned(),
         channel: "recorded".to_owned(),
+        transport: "recorded frames".to_owned(),
         endpoint: String::new(),
     });
-    let connection = tape::record::ConnectionId(appender.append(clock(), &opened)?);
+    let stream = StreamId(appender.append(clock(), &opened)?);
     let mut fault = None;
     let mut marked = Instant::now();
     let times = offer_all(offers, |offer| {
         let received = What::Received {
-            connection,
+            stream,
             frame: offer.frame,
         };
         let mut step = || -> Result<(), directory::Error> {
@@ -349,7 +379,7 @@ fn sync_times() -> Result<(), Box<dyn std::error::Error>> {
         feeds: 0,
     };
     let clock = clock();
-    let (tape, _) = receipt::open(&directory, &settings, run(), clock.clone())?;
+    let (tape, _) = receipt::open(&directory, &settings, run()?, clock.clone())?;
     let receipt = tape.receipt();
     let mut took = Vec::new();
     for _ in 0..300 {
@@ -365,10 +395,151 @@ fn sync_times() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+pub fn import(source: &Path) -> ExitCode {
+    let run = || -> Result<bool, Box<dyn std::error::Error>> {
+        let tape = match source.parent() {
+            Some(beside) => beside.join("tape"),
+            None => return Err("SOURCE has no directory beside it".into()),
+        };
+        let began = Instant::now();
+        let report = tape::import::import(
+            source,
+            &tape,
+            crate::this_run::run()?,
+            3,
+            64 << 20,
+            &crate::this_run::now,
+        )?;
+        for file in &report.imported {
+            println!(
+                "imported  {}  pid {}  records {}  markers {}  sha256 {}",
+                file.name, file.process, file.records, file.markers, file.digest
+            );
+        }
+        for (name, why) in &report.left {
+            println!("left      {name}  {why}");
+        }
+        println!(
+            "{} files imported, {} left, {} records appended in {:.1} s; the tape stops at record {} ({})",
+            report.imported.len(),
+            report.left.len(),
+            report.appended,
+            began.elapsed().as_secs_f64(),
+            report.closed.next.0,
+            report.closed.digest
+        );
+        let began = Instant::now();
+        let checked = tape::import::verify(&tape)?;
+        let mut held = 0;
+        let mut source_bytes = 0;
+        let mut records = 0;
+        for file in &checked {
+            if file.holds() {
+                held += 1;
+            } else {
+                println!(
+                    "DIFFERS   {}: stated {} records, {} markers, {}; rebuilt {:?}",
+                    file.stated.name,
+                    file.stated.records,
+                    file.stated.markers,
+                    file.stated.digest,
+                    file.rebuilt
+                );
+            }
+            records += file.stated.records;
+            source_bytes += fs::metadata(source.join(&file.stated.name))?.len();
+        }
+        let tape_bytes = bytes_under(&tape)?;
+        println!(
+            "{} of {} imported files rebuilt from the tape to their digests in {:.1} s",
+            held,
+            checked.len(),
+            began.elapsed().as_secs_f64()
+        );
+        println!(
+            "{records} records: {source_bytes} bytes as JSON lines, {tape_bytes} bytes on the tape"
+        );
+        Ok(held == checked.len())
+    };
+    match run() {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(1),
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+pub fn segments_of(directory: &Path) -> ExitCode {
+    let list = || -> Result<(), Box<dyn std::error::Error>> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            if let Some(name) = entry.file_name().to_str() {
+                if name.ends_with(".tape") {
+                    names.push((name.to_owned(), entry.path()));
+                }
+            }
+        }
+        names.sort();
+        for (name, path) in names {
+            let mut reader = match tape::segment::read(fs::File::open(path)?)? {
+                tape::segment::Opening::Unwritten => {
+                    println!("{name}  no header yet");
+                    continue;
+                }
+                tape::segment::Opening::Segment(reader) => reader,
+            };
+            let mut first = None;
+            // Began, stopped, opened, received, sent, ended, stated.
+            let mut kinds = [0u64; 7];
+            let mut marks = 0u64;
+            let end = loop {
+                match reader.next_item()? {
+                    tape::segment::Next::Header(header) => first = Some(header.start.next.0),
+                    tape::segment::Next::Record(record) => {
+                        kinds[match record.what {
+                            What::Began(_) => 0,
+                            What::Stopped { .. } => 1,
+                            What::Opened(_) => 2,
+                            What::Received { .. } => 3,
+                            What::Sent { .. } => 4,
+                            What::Ended { .. } => 5,
+                            What::Stated { .. } => 6,
+                        }] += 1;
+                    }
+                    tape::segment::Next::Marked { .. } => marks += 1,
+                    tape::segment::Next::End(end) => break end,
+                }
+            };
+            let (Some(first), Some(cut), how) = (match end {
+                tape::segment::End::Closed(cut) => (first, Some(cut), "closed"),
+                tape::segment::End::Open(cut) => (first, cut, "open"),
+            }) else {
+                println!("{name}  no mark yet  open");
+                continue;
+            };
+            println!(
+                "{name}  first {first}  began {} stopped {} opened {} received {} sent {} ended {} stated {}  marks {marks}  next {} digest {}  {how}",
+                kinds[0], kinds[1], kinds[2], kinds[3], kinds[4], kinds[5], kinds[6], cut.next.0, cut.digest
+            );
+        }
+        Ok(())
+    };
+    match list() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 pub fn handover(path: &Path) -> ExitCode {
     let measure = || -> Result<(), Box<dyn std::error::Error>> {
         let offers = load(path)?;
-        let bytes: usize = offers.iter().map(|offer| offer.frame.bytes().len()).sum();
+        let bytes: usize = offers.iter().map(|offer| offer.frame.bytes.len()).sum();
         let span = match (offers.first(), offers.last()) {
             (Some(first), Some(last)) => last.at.monotonic_ns.saturating_sub(first.at.monotonic_ns),
             _ => 0,

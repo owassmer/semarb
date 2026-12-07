@@ -3,13 +3,17 @@
 //! Every byte the desk receives or sends is a record, kept exactly, with when and from where.
 //! Every other table is a fold of the tape, and a decision is replayed as of a cut of it.
 //!
-//! - `record`: what the tape holds.
+//! - `record`: what the tape holds, what is live at a place of it, and the name of a cut.
 //! - `segment`: one file of the tape, written and read.
 //! - `directory`: the tape as a directory of segments: its one appender, and its reader.
-//! - `receipt`: the one way a record enters the tape, from any thread, and the feed of them.
+//! - `receipt`: the one way a record enters the tape as it happens, from any thread, and the
+//!   feed of them.
 //! - `jsonl`: segments of JSON lines, the format `semarb/live/record_tape.py` writes.
+//! - `import`: what a recorder wrote as JSON lines, onto the tape as what those lines state.
 
 pub mod directory;
+mod encoding;
+pub mod import;
 pub mod jsonl;
 pub mod receipt;
 pub mod record;

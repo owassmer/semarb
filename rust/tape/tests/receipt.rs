@@ -10,8 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tape::directory::{End, Next, Reader};
-use tape::receipt::{self, Clock, Settings, Stopped, HELD};
-use tape::record::{Frame, Identity, Record, Run, Seq, Stamp, What, Why};
+use tape::receipt::{self, Clock, Settings, Shut, HELD};
+use tape::record::{Digest, Frame, Identity, Record, Run, RunId, Seq, Stamp, What, Why};
 
 /// A directory of this test's own, empty.
 fn scratch(name: &str) -> PathBuf {
@@ -41,7 +41,18 @@ fn run() -> Run {
     Run {
         process: u64::from(std::process::id()),
         monotonic_clock: "nanoseconds since the test began".to_owned(),
-        identity: Identity::JsonLines,
+        identity: Identity::AtReceipt {
+            host: "host".to_owned(),
+            boot: "boot".to_owned(),
+            binary: Digest::of(b"a test"),
+        },
+    }
+}
+
+fn text(words: String) -> Frame {
+    Frame {
+        kind: 1,
+        bytes: words.into_bytes(),
     }
 }
 
@@ -57,7 +68,7 @@ fn settings(feeds: usize) -> Settings {
 
 /// Everything a reader of the directory is given, and where the tape stops.
 fn read(directory: &Path) -> (Vec<Record>, End) {
-    let mut reader = Reader::open(directory).unwrap();
+    let mut reader = Reader::open(directory);
     let mut records = Vec::new();
     loop {
         match reader.next_item().unwrap() {
@@ -83,18 +94,24 @@ fn every_consumer_is_fed_the_tape_and_each_thread_s_order_is_kept() {
             let clock = clock.clone();
             thread::spawn(move || {
                 let origin = format!("origin-{thread_number}");
-                let connection = receipt
-                    .open(&origin, "ws", "wss://example", clock())
+                let stream = receipt
+                    .open(
+                        &origin,
+                        "ws",
+                        "a test's transport",
+                        "wss://example",
+                        clock(),
+                    )
                     .unwrap();
                 for n in 0..2_000u64 {
-                    let frame = Frame::Text(format!("{thread_number}:{n}"));
+                    let frame = text(format!("{thread_number}:{n}"));
                     if n % 97 == 0 {
-                        connection.sent(frame, clock()).unwrap();
+                        stream.sent(frame, clock()).unwrap();
                     } else {
-                        connection.received(frame, clock()).unwrap();
+                        stream.received(frame, clock()).unwrap();
                     }
                 }
-                connection.end(Why::Desk, clock()).unwrap();
+                stream.end(Why::Desk, clock()).unwrap();
             })
         })
         .collect();
@@ -109,9 +126,15 @@ fn every_consumer_is_fed_the_tape_and_each_thread_s_order_is_kept() {
 
     let (records, end) = read(&directory);
     assert_eq!(end, End::Closed(closed));
-    // The writer's beginning, then for each of six threads an opening, 2,000 frames and an end.
-    assert_eq!(records.len(), 1 + 6 * 2_002);
+    // The writer's beginning, for each of six threads an opening, 2,000 frames and an end, and
+    // the writer's word that it stopped.
+    assert_eq!(records.len(), 1 + 6 * 2_002 + 1);
     assert!(matches!(records[0].what, What::Began(_)));
+    let me = RunId(Seq(0));
+    assert_eq!(
+        records.last().map(|record| &record.what),
+        Some(&What::Stopped { run: me, by: me })
+    );
     for (place, record) in records.iter().enumerate() {
         assert_eq!(record.seq, Seq(u64::try_from(place).unwrap()));
     }
@@ -123,9 +146,7 @@ fn every_consumer_is_fed_the_tape_and_each_thread_s_order_is_kept() {
         let (What::Received { frame, .. } | What::Sent { frame, .. }) = &record.what else {
             continue;
         };
-        let Frame::Text(text) = frame else {
-            panic!("a text frame was handed over");
-        };
+        let text = std::str::from_utf8(&frame.bytes).unwrap();
         let (thread_number, n) = text.split_once(':').unwrap();
         let slot = &mut last[thread_number.parse::<usize>().unwrap()];
         let n: u64 = n.parse().unwrap();
@@ -162,13 +183,14 @@ fn a_sync_returns_when_what_was_handed_over_is_on_the_tape() {
     assert_eq!(synced, Seq(51));
     let (records, end) = read(&directory);
     assert_eq!(records.len(), 51);
-    assert!(matches!(end, End::Open(cut) if cut.next == Seq(51)));
+    assert!(matches!(end, End::Open(Some(cut)) if cut.next == Seq(51)));
+    // Closing appends the writer's word that it stopped.
     let closed = tape.close().unwrap();
-    assert_eq!(closed.next, Seq(51));
+    assert_eq!(closed.next, Seq(52));
     // A closed tape takes nothing more, and says so.
     assert!(matches!(
         receipt.state("clock", Vec::new(), clock()),
-        Err(Stopped { .. })
+        Err(Shut { .. })
     ));
     assert!(receipt.sync().is_err());
     fs::remove_dir_all(&directory).unwrap();
@@ -208,8 +230,9 @@ fn a_hand_over_that_waits_says_for_how_long() {
         .filter(|record| matches!(&record.what, What::Stated { channel, .. } if channel == HELD))
         .collect();
     assert!(!holds.is_empty());
-    // Every frame handed over is there, with the holds among them.
-    assert_eq!(records.len(), 1 + 40 + holds.len());
+    // Every frame handed over is there, with the holds among them, between the writer's
+    // beginning and its stop.
+    assert_eq!(records.len(), 1 + 40 + holds.len() + 1);
     let mut waited = 0;
     for hold in holds {
         let What::Stated { bytes, .. } = &hold.what else {
@@ -304,12 +327,29 @@ fn a_killed_writer_has_on_its_tape_everything_it_said_was_synced() {
         assert!(matches!(end, End::Open(_)), "round {round}: {end:?}");
         total = given;
     }
-    // Twelve writers began, each continuing the one killed before it.
+    // Twelve writers began, each continuing the one killed before it, and each but the first
+    // said, as its second record, that the one before it had stopped.
     let (records, _) = read(&directory);
-    let began = records
+    let began: Vec<RunId> = records
         .iter()
         .filter(|record| matches!(record.what, What::Began(_)))
+        .map(|record| RunId(record.seq))
+        .collect();
+    assert_eq!(began.len(), 12);
+    for pair in began.windows(2) {
+        let after = usize::try_from(pair[1].0 .0).unwrap() + 1;
+        assert_eq!(
+            records[after].what,
+            What::Stopped {
+                run: pair[0],
+                by: pair[1]
+            }
+        );
+    }
+    let stopped = records
+        .iter()
+        .filter(|record| matches!(record.what, What::Stopped { .. }))
         .count();
-    assert_eq!(began, 12);
+    assert_eq!(stopped, 11);
     fs::remove_dir_all(&directory).unwrap();
 }

@@ -1,4 +1,4 @@
-//! Receipt: the one way a record enters the tape.
+//! Receipt: the one way a record enters the tape as it happens.
 //!
 //! A world of the desk is a prefix of the tape, and receipt is where the world steps: something
 //! that happened at the desk's boundary becomes the record at the next place in the order.
@@ -13,18 +13,24 @@
 //!   within an interval marks and gives the file to the drive.
 //!
 //! One hand-over feeds the file and the consumers, so what a consumer is fed is what a reader
-//! of the tape is given: the same records in the same order.
+//! of the tape is given: the same records in the same order, from the writer's beginning. A
+//! consumer's cut is the number of the last record it took, and a mark says when records were
+//! with the drive, which is another thing.
 //!
 //! **Output commit.** Records are not held back until they are with the drive; a consumer has
-//! them at once. What waits is an act: before the desk puts bytes on a connection, it states
-//! its instruction and calls [`Receipt::sync`], which returns once everything handed over
-//! before the call is with the drive. So whatever left the desk, the tape holds what it
-//! depended on, and a writer that stops takes with it only records that nothing sent rested on.
+//! them at once. What waits is an act: before the desk puts bytes on a stream, it states its
+//! instruction and calls [`Receipt::sync`], which returns once everything handed over before
+//! the call is with the drive. So whatever left the desk, the tape holds what it depended on,
+//! and a writer that stops takes with it only records that nothing sent rested on.
 //!
 //! **A hold.** If more is handed over than the writer has appended and the consumers have
 //! taken, beyond a bound, the hand-over waits, and then says so: a statement on the channel
 //! [`HELD`] with the instants the wait began and ended. Receipts stamped after a wait began may
 //! have waited in the transport, and the tape says for how long.
+//!
+//! **Beginning and stopping.** A writer's first record is its beginning. If a writer at
+//! receipt before it stopped without saying so, its next records say that it has. Its last
+//! record, when the tape is closed, says that it stopped, which ends every stream it held.
 
 use std::fmt;
 use std::path::Path;
@@ -35,7 +41,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::directory::{self, Appender};
-use crate::record::{ConnectionId, Cut, Frame, Opened, Record, Run, RunId, Seq, Stamp, What, Why};
+use crate::record::{Cut, Frame, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What, Why};
 
 /// The channel of a hold. Its bytes are four little-endian 64-bit numbers: the wall and
 /// monotonic instants at which the hand-over began to wait, and those at which it went on.
@@ -57,22 +63,23 @@ pub struct Settings {
     pub feeds: usize,
 }
 
-/// The source of the stamps receipt makes itself: of a mark, of a hold, of a writer's beginning.
+/// The source of the stamps receipt makes itself: of a mark, of a hold, of a writer's beginning
+/// and its stop.
 pub type Clock = Arc<dyn Fn() -> Stamp + Send + Sync>;
 
-/// The tape takes nothing more, and why.
+/// The tape is shut: it takes nothing more, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Stopped {
+pub struct Shut {
     pub why: String,
 }
 
-impl fmt::Display for Stopped {
+impl fmt::Display for Shut {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "the tape takes nothing more: {}", self.why)
     }
 }
 
-impl std::error::Error for Stopped {}
+impl std::error::Error for Shut {}
 
 enum Message {
     Record(Arc<Record>),
@@ -113,9 +120,9 @@ struct Shared {
 /// What a record counts for against the bound of a hold.
 fn weight(what: &What) -> u64 {
     let bytes = match what {
-        What::Received { frame, .. } | What::Sent { frame, .. } => frame.bytes().len(),
+        What::Received { frame, .. } | What::Sent { frame, .. } => frame.bytes.len(),
         What::Stated { bytes, .. } => bytes.len(),
-        What::Began(_) | What::Opened(_) | What::Ended { .. } => 0,
+        What::Began(_) | What::Stopped { .. } | What::Opened(_) | What::Ended { .. } => 0,
     };
     64 + u64::try_from(bytes).expect("a length in memory fits 64 bits")
 }
@@ -133,12 +140,12 @@ impl Shared {
             .expect("no thread panics holding the progress")
     }
 
-    fn stopped(&self) -> Stopped {
+    fn shut(&self) -> Shut {
         let why = match &self.progress().stopped {
             Some(why) => why.clone(),
             None => "it is closed".to_owned(),
         };
-        Stopped { why }
+        Shut { why }
     }
 
     /// The bytes handed over that the writer has not appended or some consumer has not taken.
@@ -151,16 +158,16 @@ impl Shared {
     }
 
     /// Give a record its place, and give it to the writer and to every consumer.
-    fn place(&self, order: &mut Order, at: Stamp, what: What) -> Result<Seq, Stopped> {
+    fn place(&self, order: &mut Order, at: Stamp, what: What) -> Result<Seq, Shut> {
         let Some(writer) = &order.writer else {
-            return Err(self.stopped());
+            return Err(self.shut());
         };
         let seq = Seq(order.next);
         let bytes = weight(&what);
         let record = Arc::new(Record { seq, at, what });
         if writer.send(Message::Record(record.clone())).is_err() {
             order.writer = None;
-            return Err(self.stopped());
+            return Err(self.shut());
         }
         // A consumer that has gone is fed no more, and no hold waits for it.
         order
@@ -171,7 +178,7 @@ impl Shared {
         Ok(seq)
     }
 
-    fn hand(&self, run: RunId, at: Stamp, what: What) -> Result<Seq, Stopped> {
+    fn hand(&self, run: RunId, at: Stamp, what: What) -> Result<Seq, Shut> {
         let bytes = weight(&what);
         let mut order = self.order();
         if self.outstanding(&order) > 0 && self.outstanding(&order) + bytes > self.hold_bytes {
@@ -179,7 +186,7 @@ impl Shared {
             while self.outstanding(&order) > 0 && self.outstanding(&order) + bytes > self.hold_bytes
             {
                 if order.writer.is_none() || self.progress().stopped.is_some() {
-                    return Err(self.stopped());
+                    return Err(self.shut());
                 }
                 // A consumer taking a record signals nobody, so the wait also ends by itself.
                 order = self
@@ -217,30 +224,34 @@ impl Receipt {
         self.run
     }
 
-    /// A connection opened, at an instant.
+    /// A stream opened, at an instant: one connection of a transport to an origin, on which
+    /// bytes arrive in one grammar. The transport is named in the writer's words, and it says
+    /// what the kinds of the stream's frames mean.
     pub fn open(
         &self,
         origin: &str,
         channel: &str,
+        transport: &str,
         endpoint: &str,
         at: Stamp,
-    ) -> Result<Connection, Stopped> {
+    ) -> Result<Stream, Shut> {
         let opened = What::Opened(Opened {
             run: self.run,
             origin: origin.to_owned(),
             channel: channel.to_owned(),
+            transport: transport.to_owned(),
             endpoint: endpoint.to_owned(),
         });
         let seq = self.shared.hand(self.run, at, opened)?;
-        Ok(Connection {
+        Ok(Stream {
             receipt: self.clone(),
-            name: ConnectionId(seq),
+            name: StreamId(seq),
             ended: false,
         })
     }
 
-    /// The desk states something of its own, on one of its own channels.
-    pub fn state(&self, channel: &str, bytes: Vec<u8>, at: Stamp) -> Result<Seq, Stopped> {
+    /// The writer states something of its own, on one of its own channels.
+    pub fn state(&self, channel: &str, bytes: Vec<u8>, at: Stamp) -> Result<Seq, Shut> {
         let stated = What::Stated {
             run: self.run,
             channel: channel.to_owned(),
@@ -251,14 +262,14 @@ impl Receipt {
 
     /// Return once every record handed over before this call is with the drive. The number of
     /// records that then are.
-    pub fn sync(&self) -> Result<Seq, Stopped> {
+    pub fn sync(&self) -> Result<Seq, Shut> {
         let wanted = {
             let order = self.shared.order();
             let Some(writer) = &order.writer else {
-                return Err(self.shared.stopped());
+                return Err(self.shared.shut());
             };
             if writer.send(Message::Sync).is_err() {
-                return Err(self.shared.stopped());
+                return Err(self.shared.shut());
             }
             order.next
         };
@@ -268,7 +279,7 @@ impl Receipt {
                 return Ok(Seq(progress.synced));
             }
             if let Some(why) = &progress.stopped {
-                return Err(Stopped { why: why.clone() });
+                return Err(Shut { why: why.clone() });
             }
             progress = self
                 .shared
@@ -279,60 +290,61 @@ impl Receipt {
     }
 }
 
-/// An open connection. Ending it gives it up, so nothing is received on it afterwards.
-pub struct Connection {
+/// An open stream: one connection of a transport. Ending it gives it up, so nothing is
+/// received on it afterwards.
+pub struct Stream {
     receipt: Receipt,
-    name: ConnectionId,
+    name: StreamId,
     ended: bool,
 }
 
-impl Connection {
-    /// The connection's name on the tape.
-    pub fn name(&self) -> ConnectionId {
+impl Stream {
+    /// The stream's name on the tape.
+    pub fn name(&self) -> StreamId {
         self.name
     }
 
-    /// Bytes arrived on the connection, at an instant.
-    pub fn received(&self, frame: Frame, at: Stamp) -> Result<Seq, Stopped> {
+    /// A frame arrived on the stream, at an instant.
+    pub fn received(&self, frame: Frame, at: Stamp) -> Result<Seq, Shut> {
         let received = What::Received {
-            connection: self.name,
+            stream: self.name,
             frame,
         };
         self.receipt.shared.hand(self.receipt.run, at, received)
     }
 
-    /// The desk put bytes on the connection, at an instant.
-    pub fn sent(&self, frame: Frame, at: Stamp) -> Result<Seq, Stopped> {
+    /// The writer put a frame on the stream, at an instant.
+    pub fn sent(&self, frame: Frame, at: Stamp) -> Result<Seq, Shut> {
         let sent = What::Sent {
-            connection: self.name,
+            stream: self.name,
             frame,
         };
         self.receipt.shared.hand(self.receipt.run, at, sent)
     }
 
-    /// Reading of the connection ended, at an instant.
-    pub fn end(mut self, why: Why, at: Stamp) -> Result<Seq, Stopped> {
+    /// Reading of the stream ended, at an instant.
+    pub fn end(mut self, why: Why, at: Stamp) -> Result<Seq, Shut> {
         self.ended = true;
         let ended = What::Ended {
-            connection: self.name,
+            stream: self.name,
             why,
         };
         self.receipt.shared.hand(self.receipt.run, at, ended)
     }
 }
 
-impl Drop for Connection {
-    /// A connection given up without its end stated has ended all the same: whatever held it
-    /// reads it no more.
+impl Drop for Stream {
+    /// A stream given up without its end stated has ended all the same: whatever held it reads
+    /// it no more.
     fn drop(&mut self) {
         if !self.ended {
             let ended = What::Ended {
-                connection: self.name,
-                why: Why::Failed("the connection was given up without its end stated".to_owned()),
+                stream: self.name,
+                why: Why::Failed("the stream was given up without its end stated".to_owned()),
             };
             let at = (self.receipt.shared.clock)();
-            // A tape that takes nothing more cannot take this either, and there is nobody to
-            // tell.
+            // A tape that takes nothing more cannot take this either. Its writer's stop has
+            // ended the stream, and there is nobody to tell.
             let _ = self.receipt.shared.hand(self.receipt.run, at, ended);
         }
     }
@@ -379,8 +391,8 @@ pub struct Tape {
     writer: JoinHandle<Result<Cut, directory::Error>>,
 }
 
-/// Open the tape of a directory for one writer. The writer's beginning is its first record,
-/// and its place is the writer's name.
+/// Open the tape of a directory for one writer at receipt. The writer's beginning is its first
+/// record, and its place is the writer's name.
 pub fn open(
     directory: &Path,
     settings: &Settings,
@@ -389,6 +401,7 @@ pub fn open(
 ) -> Result<(Tape, Vec<Feed>), directory::Error> {
     let appender = Appender::open(directory, settings.level, settings.segment_bytes)?;
     let name = RunId(appender.next());
+    let beginning = appender.beginning(run);
     let (to_writer, inbox) = mpsc::channel();
     let mut feeds = Vec::new();
     let mut senders = Vec::new();
@@ -435,11 +448,16 @@ pub fn open(
             .map_err(directory::Error::Io)?
     };
     let receipt = Receipt { shared, run: name };
+    // Its beginning, and of each writer before it that did not say it stopped, that it has.
     let began = (receipt.shared.clock)();
-    let first = receipt.shared.hand(name, began, What::Began(run));
+    let mut first = None;
+    for what in beginning {
+        let handed = receipt.shared.hand(name, began, what);
+        first = first.or(Some(handed));
+    }
     assert_eq!(
         first,
-        Ok(name.0),
+        Some(Ok(name.0)),
         "the writer's beginning is its first record"
     );
     Ok((Tape { receipt, writer }, feeds))
@@ -451,21 +469,29 @@ impl Tape {
         self.receipt.clone()
     }
 
-    /// Close the tape: nothing more is taken, the writer appends what was handed over, marks,
-    /// and closes its segment, and every consumer's feed ends. The cut the tape stops at.
-    /// Connections are ended before this, or their ends are not on the tape.
-    pub fn close(self) -> Result<Cut, Stopped> {
+    /// Close the tape: the writer says it stopped, which ends every stream it still held, and
+    /// nothing more is taken. The writer thread appends what was handed over, marks, and
+    /// closes its segment, and every consumer's feed ends. The cut the tape stops at.
+    pub fn close(self) -> Result<Cut, Shut> {
         {
-            let mut order = self.receipt.shared.order();
+            let shared = &self.receipt.shared;
+            let mut order = shared.order();
+            let stopped = What::Stopped {
+                run: self.receipt.run,
+                by: self.receipt.run,
+            };
+            // A writer thread that has stopped takes this no more than anything else, and the
+            // join below says why.
+            let _ = shared.place(&mut order, (shared.clock)(), stopped);
             order.writer = None;
             order.feeds.clear();
         }
         match self.writer.join() {
             Ok(Ok(cut)) => Ok(cut),
-            Ok(Err(error)) => Err(Stopped {
+            Ok(Err(error)) => Err(Shut {
                 why: error.to_string(),
             }),
-            Err(_) => Err(Stopped {
+            Err(_) => Err(Shut {
                 why: "the writer thread panicked".to_owned(),
             }),
         }

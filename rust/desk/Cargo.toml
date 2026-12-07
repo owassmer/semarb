@@ -6,6 +6,8 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+# The host's monotonic clock as a number.
+rustix = { version = "1", features = ["time"] }
 tape = { path = "../tape" }
 
 [lints]

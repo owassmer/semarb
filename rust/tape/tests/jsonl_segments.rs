@@ -1,17 +1,23 @@
-//! Real segments, cut by `.agents/tools/record_tape_head.py`, which printed the counts and
-//! digests below from Python's own reading of the same lines.
+//! Real segments, cut by `.agents/tools/record_tape_head.py`, which printed the counts below
+//! from Python's own reading of the same lines. The digests pin this reader's reading of the
+//! two files, by the definition at `jsonl::SegmentDigest`.
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 
-use tape::jsonl::{self, End, Error, Header, Next, Opened, Record, RecordsDigest};
+use tape::jsonl::{self, End, Error, Fault, Header, Next, Opened, Record, SegmentDigest};
 
 /// A segment the recorder closed.
 const CLOSED: &str = "closed.jsonl.zst";
 /// A segment as it is while its writer is in the middle of a line: a flushed block, half of a
 /// further line, and no end of frame.
 const OPEN: &str = "open.jsonl.zst";
+
+/// The digest of each fixture.
+const CLOSED_DIGEST: &str = "fc1e5fd3b5bdf38ab17791188a7384bda67ffde5ef7923275821fe6312cd8622";
+const OPEN_DIGEST: &str = "4a9f309a6a850783edeaa6ad39cd983da107664776e645cfda6e24824ff1e5eb";
 
 fn fixture(name: &str) -> Vec<u8> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -25,6 +31,8 @@ struct Seen {
     header: Header,
     records: Vec<Record>,
     markers: u64,
+    /// The digest of everything read: the header, and each record and marker in order.
+    digest: String,
     end: Result<End, Error>,
 }
 
@@ -36,18 +44,30 @@ fn read(bytes: &[u8]) -> Result<Option<Seen>, Error> {
     };
     let mut records = Vec::new();
     let mut markers = 0;
+    let mut digest = SegmentDigest::of(segment.header());
     let end = loop {
         match segment.next_line() {
-            Ok(Next::Record(record)) => records.push(record),
-            Ok(Next::Available(_)) => markers += 1,
+            Ok(Next::Record(record)) => {
+                digest.record(&record);
+                records.push(record);
+            }
+            Ok(Next::Available(available)) => {
+                digest.available(&available);
+                markers += 1;
+            }
             Ok(Next::End(end)) => break Ok(end),
-            Err(error) => break Err(error),
+            Err(error) => {
+                // An error is given again, and nothing after it.
+                assert_eq!(segment.next_line(), Err(error.clone()));
+                break Err(error);
+            }
         }
     };
     Ok(Some(Seen {
         header: segment.header().clone(),
         records,
         markers,
+        digest: digest.hex(),
         end,
     }))
 }
@@ -66,14 +86,6 @@ fn by_channel(records: &[Record]) -> BTreeMap<String, u64> {
             .or_insert(0) += 1;
     }
     counts
-}
-
-fn sha256(records: &[Record]) -> String {
-    let mut digest = RecordsDigest::default();
-    for record in records {
-        digest.record(record);
-    }
-    digest.hex()
 }
 
 fn counts(pairs: &[(&str, u64)]) -> BTreeMap<String, u64> {
@@ -107,10 +119,7 @@ fn a_closed_segment_reads_to_its_frame_end() {
             ("polymarket-us/ws/private:rfq", 107),
         ])
     );
-    assert_eq!(
-        sha256(&seen.records),
-        "6f0dd0bdec7cf64b19bf715bd8eaeff26ad001930c7d1c90d9c27822dd32bb71"
-    );
+    assert_eq!(seen.digest, CLOSED_DIGEST);
     assert!(matches!(seen.end, Ok(End::Closed)), "{:?}", seen.end);
 }
 
@@ -135,10 +144,7 @@ fn a_segment_still_being_written_reads_to_its_last_whole_line_and_says_it_is_ope
             ("polymarket-us/ws/private:rfq", 692),
         ])
     );
-    assert_eq!(
-        sha256(&seen.records),
-        "4056fba08f7e50b0a2f2f207a528e0de9308c5e114ce7bacb4a5e795b1dce80f"
-    );
+    assert_eq!(seen.digest, OPEN_DIGEST);
     assert!(matches!(seen.end, Ok(End::Open)), "{:?}", seen.end);
 }
 
@@ -190,11 +196,11 @@ fn a_frame_whose_checksum_does_not_match_is_an_error_and_never_a_closed_segment(
     let last = bytes.len() - 1;
     bytes[last] ^= 1;
     match read(&bytes) {
-        Err(Error::Io(_)) => {}
+        Err(Error::Io { .. }) => {}
         Err(error) => panic!("{error:?}"),
         Ok(None) => panic!("read as a segment with no line yet"),
         Ok(Some(seen)) => {
-            assert!(matches!(seen.end, Err(Error::Io(_))), "{:?}", seen.end);
+            assert!(matches!(seen.end, Err(Error::Io { .. })), "{:?}", seen.end);
             assert!(seen.records.len() <= all.records.len());
             assert_eq!(seen.records[..], all.records[..seen.records.len()]);
         }
@@ -209,6 +215,64 @@ fn a_segment_is_one_frame_and_bytes_after_its_end_are_an_error() {
     let seen = whole(&two);
     assert!(matches!(seen.end, Err(Error::AfterFrame)), "{:?}", seen.end);
     assert_eq!(seen.records, all.records);
+}
+
+/// A closed segment of the given lines after a header as the recorder writes it.
+fn segment_of(lines: &[&str]) -> Vec<u8> {
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+    encoder.include_checksum(true).unwrap();
+    let header = serde_json::json!({
+        "record_tape": 1,
+        "fields": jsonl::FIELDS,
+        "host_pid": 7,
+        "wall_clock": jsonl::WALL_CLOCK,
+        "monotonic_clock": jsonl::MONOTONIC_CLOCK,
+    });
+    writeln!(encoder, "{header}").unwrap();
+    for line in lines {
+        writeln!(encoder, "{line}").unwrap();
+    }
+    encoder.finish().unwrap()
+}
+
+#[test]
+fn after_a_line_that_is_not_one_nothing_more_is_read() {
+    let valid = r#"[1, 2, "kalshi", "ws/v2:trade", "{}"]"#;
+    let seen = whole(&segment_of(&[valid, "NOT_JSON", valid]));
+    assert_eq!(seen.records.len(), 1);
+    assert_eq!(
+        seen.end,
+        Err(Error::Line {
+            number: 3,
+            fault: Fault::NotJson
+        })
+    );
+    // Without the line that is not one, the segment reads to its end.
+    let seen = whole(&segment_of(&[valid, valid]));
+    assert_eq!(seen.records.len(), 2);
+    assert_eq!(seen.end, Ok(End::Closed));
+}
+
+#[test]
+fn bytes_that_do_not_begin_as_a_frame_are_an_error_however_few() {
+    let bytes = fixture(CLOSED);
+    // The beginning of a frame's first four bytes is a segment with no line yet.
+    for length in 0..4 {
+        assert!(
+            matches!(read(&bytes[..length]), Ok(None)),
+            "{length} bytes of a frame"
+        );
+    }
+    // Anything else is not a segment.
+    for other in [
+        &b"X"[..],
+        b"\x28X",
+        b"\x28\xb5\x2fX",
+        b"XXXX",
+        b"NOT A FRAME AT ALL",
+    ] {
+        assert!(matches!(read(other), Err(Error::Io { .. })), "{other:?}");
+    }
 }
 
 #[test]
