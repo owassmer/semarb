@@ -3348,7 +3348,7 @@ fn sierra_a66_refused_subscribe_does_not_latch_and_stream_end_clears_state() {
     .expect("handoff");
     assert!(sup.is_entry_connected("stream_a"));
     assert!(!sup.has_disconnected_streaming_entry());
-    sup.mark_stream_ended("stream_a", Some(StreamId(Seq(6))));
+    sup.mark_stream_ended("stream_a", Some(StreamId(Seq(6))), Some(Seq(7)));
     assert!(!sup.is_entry_connected("stream_a"));
     assert!(!sup.is_entry_subscribed("stream_a"));
     assert!(sup.started_entries().contains("stream_a"));
@@ -3469,4 +3469,1158 @@ fn sierra_a66_startup_recovers_prior_tape_prefix_and_preserves_state() {
         s2.acts_issued
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// =================================================================================================
+// 23-27. Sierra 384d763 controls: crash-before-handoff restart, unacked Subscribe reconnect,
+// allowance-deferred Timer startup + cursor survival, cold cache-miss tape lookup,
+// and pre-Ended StaleAppliedCut + send-preceding-act provenance rejection.
+// =================================================================================================
+
+struct CorrelatedSubProjector {
+    next_req_id: u64,
+}
+
+impl FrameProjector for CorrelatedSubProjector {
+    fn project_bytes(&mut self, bytes: &[u8]) -> FrameProjection {
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+            return FrameProjection::unsequenced_whole();
+        };
+        let ack_id = val
+            .get("ack")
+            .and_then(|v| v.as_u64())
+            .map(|id| id.to_string());
+        FrameProjection {
+            subscription_id: None,
+            seq: SeqField::Unsequenced,
+            subject_key: None,
+            used_field_dependencies: Vec::new(),
+            next_cursor: None,
+            graph_deltas: Vec::new(),
+            ack_correlation_id: ack_id,
+        }
+    }
+
+    fn encode_intent(&mut self, intent: &ActIntent) -> Result<Option<OutboundPayload>, String> {
+        Ok(self.encode_intent_correlated(intent)?.map(|(out, _)| out))
+    }
+
+    fn encode_intent_correlated(
+        &mut self,
+        intent: &ActIntent,
+    ) -> Result<Option<(OutboundPayload, Option<String>)>, String> {
+        match intent {
+            ActIntent::Subscribe { subjects, .. } => {
+                self.next_req_id += 1;
+                let id = self.next_req_id;
+                let payload = format!(
+                    r#"{{"op":"sub","id":{id},"subjects":{}}}"#,
+                    serde_json::to_string(subjects).expect("serialize subjects")
+                );
+                Ok(Some((
+                    OutboundPayload::WsText(payload),
+                    Some(id.to_string()),
+                )))
+            }
+            ActIntent::OpenStream { .. }
+            | ActIntent::Unsubscribe { .. }
+            | ActIntent::RotateDepthSlot { .. }
+            | ActIntent::PagedRead { .. }
+            | ActIntent::FetchDocument { .. }
+            | ActIntent::NtpSync { .. }
+            | ActIntent::CloseStream { .. }
+            | ActIntent::StopDesk { .. } => Ok(None),
+        }
+    }
+}
+
+fn read_masked_ws_text_frame(
+    tls: &mut rustls::StreamOwned<ServerConnection, std::net::TcpStream>,
+) -> Result<String, String> {
+    let mut hdr = [0u8; 2];
+    tls.read_exact(&mut hdr).map_err(|e| e.to_string())?;
+    let masked = (hdr[1] & 0x80) != 0;
+    let len_byte = hdr[1] & 0x7F;
+    let payload_len = match len_byte {
+        0..=125 => usize::from(len_byte),
+        126 => {
+            let mut ext = [0u8; 2];
+            tls.read_exact(&mut ext).map_err(|e| e.to_string())?;
+            usize::from(u16::from_be_bytes(ext))
+        }
+        _ => return Err(format!("unsupported ws len byte {len_byte}")),
+    };
+    let mut mask = [0u8; 4];
+    if masked {
+        tls.read_exact(&mut mask).map_err(|e| e.to_string())?;
+    }
+    let mut buf = vec![0u8; payload_len];
+    tls.read_exact(&mut buf).map_err(|e| e.to_string())?;
+    if masked {
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b ^= mask[i % 4];
+        }
+    }
+    String::from_utf8(buf).map_err(|e| e.to_string())
+}
+
+#[test]
+fn sierra_384_restart_recovers_unhanded_open_stream_under_writer_lock() {
+    let dir = fresh_temp_dir("sierra-384-crash-open");
+    let (server_cfg, trust) = generate_self_signed_tls();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ws");
+    let addr = listener.local_addr().expect("addr");
+
+    let accepted = Arc::new(AtomicU64::new(0));
+    let accepted_s = accepted.clone();
+    let server = thread::spawn(move || {
+        let (tcp, _) = listener.accept().expect("accept replacement open");
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
+        let conn = ServerConnection::new(server_cfg).expect("tls");
+        let mut tls = rustls::StreamOwned::new(conn, tcp);
+        let mut req_buf = Vec::new();
+        let mut tmp = [0u8; 2048];
+        while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = tls.read(&mut tmp).expect("read upgrade");
+            assert!(n > 0);
+            req_buf.extend_from_slice(&tmp[..n]);
+        }
+        let req_str = String::from_utf8(req_buf).expect("utf8");
+        let key = req_str
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.eq_ignore_ascii_case("sec-websocket-key") {
+                    Some(v.trim().to_owned())
+                } else {
+                    None
+                }
+            })
+            .expect("ws key");
+        let accept = compute_ws_accept(&key);
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        tls.write_all(resp.as_bytes()).expect("write 101");
+        tls.flush().expect("flush 101");
+        accepted_s.fetch_add(1, Ordering::SeqCst);
+        let mut drain = [0u8; 64];
+        let _ = tls.read(&mut drain);
+    });
+
+    let mut plan = sample_plan(2_000);
+    plan.entries[0].connect_addr = addr.to_string();
+    plan.entries[0].endpoint = format!("wss://localhost:{}/ws", addr.port());
+    let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+
+    // 1. Write a genuine crashed marked tape prefix ending IMMEDIATELY after the synced
+    //    `OpenStream` `capture/act` (no handoff, no `What::Stopped`), then drop `Appender` to
+    //    simulate hard process death while releasing the directory lock.
+    {
+        let clock = fixed_clock(1_200_000);
+        let mut appender =
+            directory::Appender::open(&dir, 3, 64 * 1024 * 1024).expect("open appender");
+        let run1 = tape::record::RunId(appender.next());
+        let beginning = appender.beginning(this_run::run().expect("run"));
+        for what in beginning {
+            appender.append(clock(), &what).expect("append began");
+        }
+        let plan_stmt = PlanStatement {
+            plan_digest,
+            plan_bytes: plan_bytes.clone(),
+        };
+        let plan_seq = appender
+            .append(
+                clock(),
+                &What::Stated {
+                    run: run1,
+                    channel: CHANNEL_PLAN.to_owned(),
+                    bytes: plan_stmt.encode(),
+                },
+            )
+            .expect("append plan");
+        let host_stmt = HostReadingStatement {
+            volume_path: dir.display().to_string(),
+            free_bytes: 10_000_000_000,
+            floor_bytes: plan.disk_guard.free_floor_bytes,
+            margin_bytes: plan.disk_guard.margin_bytes,
+            decision: HostDiskDecision::Continue,
+        };
+        let host_seq = appender
+            .append(
+                clock(),
+                &What::Stated {
+                    run: run1,
+                    channel: CHANNEL_HOST.to_owned(),
+                    bytes: host_stmt.encode(),
+                },
+            )
+            .expect("append host");
+
+        appender.mark(clock()).expect("mark before open act");
+        // Evaluate `PlanPolicy` on the exact marked prefix to emit the genuine `OpenStream` act.
+        let sup1 = Supervisor::recover_from_tape(&dir).expect("recover prefix before open act");
+        let act_clock = clock();
+        let state_ref: &dyn desk::capture::supervisor::StateView = &sup1;
+        let mut rec_view = desk::capture::supervisor::RecordingView::new(state_ref);
+        let policy1 = PlanPolicy::new(plan.clone());
+        let proposed = desk::capture::supervisor::AcquisitionPolicy::decide(
+            &policy1,
+            &Trigger::Startup,
+            Seq(host_seq.0 + 1),
+            act_clock,
+            &mut rec_view,
+        )
+        .expect("startup proposes open");
+        let _ = plan_seq;
+        let act_stmt = ActStatement {
+            attempt_id: 1,
+            trigger: Trigger::Startup,
+            applied_cut: Seq(host_seq.0 + 1),
+            clock_at_choice: act_clock,
+            plan_digest,
+            rows_version: plan.rows_version.clone(),
+            authority: proposed.authority,
+            trace: rec_view.into_trace(),
+            intent: proposed.intent,
+        };
+        appender
+            .append(
+                act_clock,
+                &What::Stated {
+                    run: run1,
+                    channel: CHANNEL_ACT.to_owned(),
+                    bytes: act_stmt.encode(),
+                },
+            )
+            .expect("append open act");
+        appender.mark(clock()).expect("mark crashed prefix");
+        // Drop `appender` WITHOUT `close` so the prefix ends right after synced `OpenStream`!
+    }
+
+    // 2. Run a normal `run_record_session` on the crashed tape dir: it MUST recover under the
+    //    writer lock, clear the dead process's unhanded `OpenStream` local work, issue a
+    //    replacement `OpenStream`, connect to our TLS server, and pass `replay_verify`!
+    let runtime = RecordRuntime {
+        trust,
+        clock: Arc::new(this_run::now),
+        max_duration: Some(Duration::from_millis(250)),
+        disk_probe: Box::new(|path, guard| {
+            Ok(HostReadingStatement {
+                volume_path: path.display().to_string(),
+                free_bytes: 10_000_000_000,
+                floor_bytes: guard.free_floor_bytes,
+                margin_bytes: guard.margin_bytes,
+                decision: HostDiskDecision::Continue,
+            })
+        }),
+        projector_factory: Box::new(|_| Ok(Box::new(JsonTestProjector))),
+    };
+    let summary =
+        run_record_session(plan.clone(), plan_bytes, plan_digest, &dir, runtime).expect("run 2");
+    server.join().expect("server joined");
+
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "restarted runner MUST issue replacement OpenStream after crash-before-handoff"
+    );
+    assert!(
+        summary.acts_issued >= 3,
+        "expected crashed act #1 + replacement OpenStream #2 + StopDesk #3, got {}",
+        summary.acts_issued
+    );
+
+    let report = desk::capture::supervisor::replay_verify_with_policy_factory(&dir, &|p| {
+        Box::new(PlanPolicy::new(p.clone()))
+    })
+    .expect("replay across crashed prefix and restarted run");
+    assert!(
+        report.mismatches.is_empty(),
+        "replay mismatches across crash-before-handoff restart: {:?}",
+        report.mismatches
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sierra_384_unacked_subscribe_on_closed_tls_stream_allows_timer_reconnect() {
+    let dir = fresh_temp_dir("sierra-384-unacked-sub-reconnect");
+    let (server_cfg, trust) = generate_self_signed_tls();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ws");
+    let addr = listener.local_addr().expect("addr");
+
+    let connections = Arc::new(AtomicU64::new(0));
+    let connections_s = connections.clone();
+    let second_sub_acked = Arc::new(AtomicBool::new(false));
+    let second_sub_acked_s = second_sub_acked.clone();
+
+    let server = thread::spawn(move || {
+        for conn_idx in 0..2u64 {
+            let (tcp, _) = listener.accept().expect("accept ws");
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(3)));
+            let conn = ServerConnection::new(server_cfg.clone()).expect("tls");
+            let mut tls = rustls::StreamOwned::new(conn, tcp);
+
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 2048];
+            while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tls.read(&mut tmp).expect("read upgrade");
+                assert!(n > 0);
+                req_buf.extend_from_slice(&tmp[..n]);
+            }
+            let req_str = String::from_utf8(req_buf).expect("utf8");
+            let key = req_str
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.eq_ignore_ascii_case("sec-websocket-key") {
+                        Some(v.trim().to_owned())
+                    } else {
+                        None
+                    }
+                })
+                .expect("ws key");
+            let accept = compute_ws_accept(&key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            tls.write_all(resp.as_bytes()).expect("write 101");
+            tls.flush().expect("flush 101");
+            connections_s.fetch_add(1, Ordering::SeqCst);
+
+            // Wait for the client's Subscribe frame.
+            let sub_msg = read_masked_ws_text_frame(&mut tls).expect("read client subscribe");
+            let parsed: serde_json::Value =
+                serde_json::from_str(&sub_msg).expect("parse subscribe json");
+            let req_id = parsed
+                .get("id")
+                .and_then(|v| v.as_u64())
+                .expect("subscribe id");
+
+            if conn_idx == 0 {
+                // Connection 1: immediately drop the socket WITHOUT sending an ack!
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+                drop(tls);
+            } else {
+                // Connection 2 (after Timer reconnect): acknowledge the Subscribe cleanly!
+                let ack = format!(r#"{{"ack":{req_id}}}"#);
+                tls.write_all(&ws_server_frame(true, 0x1, ack.as_bytes()))
+                    .expect("write ack");
+                tls.flush().expect("flush ack");
+                second_sub_acked_s.store(true, Ordering::SeqCst);
+                let mut drain = [0u8; 64];
+                let _ = tls.read(&mut drain);
+            }
+        }
+    });
+
+    let mut plan = sample_plan(2_000);
+    plan.entries[0].connect_addr = addr.to_string();
+    plan.entries[0].endpoint = format!("wss://localhost:{}/ws", addr.port());
+    plan.entries[0].feed = Some("test_sub".to_owned());
+    plan.entries[0].initial_subjects = vec!["BTC-USD".to_owned()];
+    let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+
+    let runtime = RecordRuntime {
+        trust,
+        clock: Arc::new(this_run::now),
+        max_duration: Some(Duration::from_millis(500)),
+        disk_probe: Box::new(|path, guard| {
+            Ok(HostReadingStatement {
+                volume_path: path.display().to_string(),
+                free_bytes: 10_000_000_000,
+                floor_bytes: guard.free_floor_bytes,
+                margin_bytes: guard.margin_bytes,
+                decision: HostDiskDecision::Continue,
+            })
+        }),
+        projector_factory: Box::new(|_| Ok(Box::new(CorrelatedSubProjector { next_req_id: 0 }))),
+    };
+
+    let _ = run_record_session(plan.clone(), plan_bytes, plan_digest, &dir, runtime).expect("run");
+    server.join().expect("server joined");
+
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        2,
+        "Timer MUST reconnect automatically after socket closed on unacked Subscribe"
+    );
+    assert!(second_sub_acked.load(Ordering::SeqCst));
+
+    let recovered = Supervisor::recover_from_tape(&dir).expect("recover");
+    let open_sub_attempts: Vec<_> = recovered
+        .attempts()
+        .values()
+        .filter(|a| matches!(a.act.intent, ActIntent::Subscribe { .. }))
+        .collect();
+    assert!(
+        open_sub_attempts.len() >= 2,
+        "expected both connection 1 unacked Subscribe and connection 2 acked Subscribe, got {}",
+        open_sub_attempts.len()
+    );
+    assert!(
+        open_sub_attempts[0].unresolved_external_effect,
+        "connection 1 unacked Subscribe MUST preserve unresolved_external_effect = true"
+    );
+    assert!(
+        !open_sub_attempts[0].local_work_active,
+        "connection 1 unacked Subscribe MUST release local_work_active when its socket ends"
+    );
+    assert!(
+        !open_sub_attempts[1].unresolved_external_effect,
+        "connection 2 Subscribe MUST settle cleanly by origin ack"
+    );
+
+    let report = replay_verify(&dir, &PlanPolicy::new(plan)).expect("replay reconnect tape");
+    assert!(
+        report.mismatches.is_empty(),
+        "reconnect after unacked Subscribe MUST replay with 0 mismatches (including applied_cut > Ended): {:?}",
+        report.mismatches
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sierra_384_timer_launches_allowance_deferred_entry_and_cursor_survives_refusal() {
+    // --- Part A: 2-entry plan sharing max_concurrent = 1 -> entry 2 deferred at Startup,
+    //     then launched cleanly by Trigger::Timer once entry 1 finishes! ---
+    {
+        let dir = fresh_temp_dir("sierra-384-timer-deferred-entry");
+        let (server_cfg, trust) = generate_self_signed_tls();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind http");
+        let addr = listener.local_addr().expect("addr");
+
+        let served = Arc::new(AtomicU64::new(0));
+        let served_s = served.clone();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (tcp, _) = listener.accept().expect("accept");
+                let conn = ServerConnection::new(server_cfg.clone()).expect("tls");
+                let mut tls = rustls::StreamOwned::new(conn, tcp);
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = tls.read(&mut tmp).expect("read");
+                    assert!(n > 0);
+                    req_buf.extend_from_slice(&tmp[..n]);
+                }
+                let req_str = String::from_utf8(req_buf).expect("utf8");
+                let first = req_str.lines().next().expect("req line");
+                let body = if first.contains("/doc1") {
+                    r#"{"node":"DEFERRED_DOC_1","next":null}"#
+                } else {
+                    r#"{"node":"DEFERRED_DOC_2","next":null}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                tls.write_all(resp.as_bytes()).expect("write");
+                tls.flush().expect("flush");
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+                served_s.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let mut plan = sample_plan(2_000);
+        plan.allowances = vec![AllowanceSpec {
+            key: "shared_slot".to_owned(),
+            max_concurrent: 1,
+            max_per_window: 10,
+            window_ms: 60_000,
+        }];
+        let make_doc_entry = |id: &str, path: &str| PlanEntry {
+            id: id.to_owned(),
+            origin: "loopback".to_owned(),
+            channel: "loopback/rest:docs".to_owned(),
+            form: StreamForm::Document,
+            transport: TransportKind::Http1Tls,
+            endpoint: format!("https://localhost:{}{path}", addr.port()),
+            connect_addr: addr.to_string(),
+            server_name: "localhost".to_owned(),
+            allowance_key: "shared_slot".to_owned(),
+            authority: EntryAuthority::ReadOnly {
+                account: "public".to_owned(),
+            },
+            root_rule: RootRule::Whole,
+            silence_timeout_ms: 5_000,
+            refresh_every_secs: None,
+            max_subjects_per_connection: None,
+            auth: None,
+            feed: None,
+            initial_subjects: Vec::new(),
+        };
+        plan.entries = vec![
+            make_doc_entry("doc_1", "/doc1"),
+            make_doc_entry("doc_2", "/doc2"),
+        ];
+        let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+        let runtime = RecordRuntime {
+            trust,
+            clock: Arc::new(this_run::now),
+            max_duration: Some(Duration::from_millis(450)),
+            disk_probe: Box::new(|path, guard| {
+                Ok(HostReadingStatement {
+                    volume_path: path.display().to_string(),
+                    free_bytes: 10_000_000_000,
+                    floor_bytes: guard.free_floor_bytes,
+                    margin_bytes: guard.margin_bytes,
+                    decision: HostDiskDecision::Continue,
+                })
+            }),
+            projector_factory: Box::new(|_| Ok(Box::new(PagedCatalogProjector))),
+        };
+        let _ =
+            run_record_session(plan.clone(), plan_bytes, plan_digest, &dir, runtime).expect("run");
+        server.join().expect("server");
+
+        assert_eq!(served.load(Ordering::SeqCst), 2);
+        let recovered = Supervisor::recover_from_tape(&dir).expect("recover");
+        assert!(recovered.graph().has_node("DEFERRED_DOC_1"));
+        assert!(recovered.graph().has_node("DEFERRED_DOC_2"));
+        assert!(recovered.started_entries().contains("doc_1"));
+        assert!(recovered.started_entries().contains("doc_2"));
+
+        let report = replay_verify(&dir, &PlanPolicy::new(plan)).expect("replay deferred");
+        assert!(report.mismatches.is_empty(), "{:?}", report.mismatches);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Part B: Cursor survives RefusedLocalCapability, FailedBeforeWire, ConnectFailed, and
+    //     resumes at Startup ahead of page 1 after recovery! ---
+    {
+        let dir = fresh_temp_dir("sierra-384-cursor-survival");
+        let mut plan = sample_plan(2_000);
+        plan.entries = vec![PlanEntry {
+            id: "cat_paged".to_owned(),
+            origin: "loopback".to_owned(),
+            channel: "loopback/rest:markets".to_owned(),
+            form: StreamForm::PagedRead,
+            transport: TransportKind::Http1Tls,
+            endpoint: "https://localhost:443/page1".to_owned(),
+            connect_addr: "127.0.0.1:443".to_owned(),
+            server_name: "localhost".to_owned(),
+            allowance_key: "test_ws".to_owned(),
+            authority: EntryAuthority::ReadOnly {
+                account: "public".to_owned(),
+            },
+            root_rule: RootRule::Whole,
+            silence_timeout_ms: 5_000,
+            refresh_every_secs: None,
+            max_subjects_per_connection: None,
+            auth: None,
+            feed: None,
+            initial_subjects: Vec::new(),
+        }];
+        let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+        let clock = fixed_clock(1_300_000);
+        let (tape, _) = receipt::open(
+            &dir,
+            &plan.tape.to_receipt_settings(0),
+            this_run::run().expect("run"),
+            clock.clone(),
+        )
+        .expect("open");
+        let receipt = tape.receipt();
+        let mut sup = Supervisor::new(plan.clone(), plan_digest).expect("sup");
+        sup.state_plan(&receipt, plan_bytes, clock()).expect("plan");
+        sup.state_host_reading(
+            &receipt,
+            HostReadingStatement {
+                volume_path: dir.display().to_string(),
+                free_bytes: 10_000_000_000,
+                floor_bytes: 1_024,
+                margin_bytes: 1_024,
+                decision: HostDiskDecision::Continue,
+            },
+            clock(),
+        )
+        .expect("host");
+
+        let stream = receipt
+            .open(
+                "loopback",
+                "loopback/rest:markets",
+                "http1",
+                "https://localhost:443/page1",
+                clock(),
+            )
+            .expect("open");
+        let sid = stream.name();
+        let recv_seq = stream
+            .received(
+                Frame {
+                    kind: 0,
+                    bytes: b"{\"next\":\"/page2\"}".to_vec(),
+                },
+                clock(),
+            )
+            .expect("recv");
+        stream.end(Why::Desk, clock()).expect("end");
+        sup.register_opened_stream(sid, "loopback", "loopback/rest:markets");
+        sup.register_received_evidence(recv_seq, sid)
+            .expect("reg recv");
+        sup.state_cursor(
+            &receipt,
+            "cat_paged",
+            recv_seq,
+            Some("/page2".to_owned()),
+            clock(),
+        )
+        .expect("state cursor");
+        assert_eq!(sup.pending_cursor("cat_paged"), Some("/page2"));
+
+        // 1. RefusedLocalCapability MUST keep pending_cursor intact!
+        let refused = sup
+            .issue_act(
+                &receipt,
+                Some("cat_paged"),
+                Trigger::Record(recv_seq),
+                clock(),
+                IssuedAuthority {
+                    route: "https://localhost:443/page1".to_owned(),
+                    account: "public".to_owned(),
+                    operation: "paged_read".to_owned(),
+                    max_cash_effect_micros: 500,
+                    allowance_key: "test_ws".to_owned(),
+                    allowance_cost: 1,
+                    read_only_enforced: true,
+                },
+                Vec::new(),
+                ActIntent::PagedRead {
+                    entry_id: "cat_paged".to_owned(),
+                    target: "https://localhost:443/page1".to_owned(),
+                    cursor: Some("/page2".to_owned()),
+                },
+            )
+            .expect("refuse cleanly");
+        assert!(matches!(
+            refused,
+            IssueOutcome::RefusedLocalCapability { .. }
+        ));
+        assert_eq!(
+            sup.pending_cursor("cat_paged"),
+            Some("/page2"),
+            "RefusedLocalCapability MUST preserve pending_cursor"
+        );
+
+        // 2. FailedBeforeWire MUST restore pending_cursor!
+        let a_fbw = match sup
+            .issue_act(
+                &receipt,
+                Some("cat_paged"),
+                Trigger::Record(recv_seq),
+                clock(),
+                IssuedAuthority {
+                    route: "https://localhost:443/page1".to_owned(),
+                    account: "public".to_owned(),
+                    operation: "paged_read".to_owned(),
+                    max_cash_effect_micros: 0,
+                    allowance_key: "test_ws".to_owned(),
+                    allowance_cost: 1,
+                    read_only_enforced: true,
+                },
+                Vec::new(),
+                ActIntent::PagedRead {
+                    entry_id: "cat_paged".to_owned(),
+                    target: "https://localhost:443/page1".to_owned(),
+                    cursor: Some("/page2".to_owned()),
+                },
+            )
+            .expect("issue fbw")
+        {
+            IssueOutcome::Issued { attempt_id, .. } => attempt_id,
+            IssueOutcome::RefusedLocalCapability { reason, .. } => panic!("refused: {reason}"),
+        };
+        assert_eq!(sup.pending_cursor("cat_paged"), None);
+        sup.record_handoff(
+            &receipt,
+            a_fbw,
+            None,
+            HandoffResult::FailedBeforeWire {
+                reason: "pre_send_encode_err".to_owned(),
+            },
+            clock(),
+        )
+        .expect("record fbw");
+        assert_eq!(
+            sup.pending_cursor("cat_paged"),
+            Some("/page2"),
+            "FailedBeforeWire MUST restore pending_cursor"
+        );
+
+        // 3. ConnectFailed MUST restore pending_cursor!
+        let a_cf = match sup
+            .issue_act(
+                &receipt,
+                Some("cat_paged"),
+                Trigger::Record(recv_seq),
+                clock(),
+                IssuedAuthority {
+                    route: "https://localhost:443/page1".to_owned(),
+                    account: "public".to_owned(),
+                    operation: "paged_read".to_owned(),
+                    max_cash_effect_micros: 0,
+                    allowance_key: "test_ws".to_owned(),
+                    allowance_cost: 1,
+                    read_only_enforced: true,
+                },
+                Vec::new(),
+                ActIntent::PagedRead {
+                    entry_id: "cat_paged".to_owned(),
+                    target: "https://localhost:443/page1".to_owned(),
+                    cursor: Some("/page2".to_owned()),
+                },
+            )
+            .expect("issue cf")
+        {
+            IssueOutcome::Issued { attempt_id, .. } => attempt_id,
+            IssueOutcome::RefusedLocalCapability { reason, .. } => panic!("refused: {reason}"),
+        };
+        sup.record_outcome(
+            &receipt,
+            a_cf,
+            OutcomeKind::ConnectFailed("tcp_refused".to_owned()),
+            clock(),
+        )
+        .expect("record cf");
+        assert_eq!(
+            sup.pending_cursor("cat_paged"),
+            Some("/page2"),
+            "ConnectFailed MUST restore pending_cursor"
+        );
+        tape.close().expect("close");
+
+        // 4. Cold recovery preserves `/page2` AND Startup resumes `/page2` instead of page 1!
+        let mut recovered = Supervisor::recover_from_tape(&dir).expect("recover");
+        recovered.on_new_run_began();
+        assert_eq!(recovered.pending_cursor("cat_paged"), Some("/page2"));
+        let policy = PlanPolicy::new(plan);
+        let state_ref: &dyn desk::capture::supervisor::StateView = &recovered;
+        let mut rv = desk::capture::supervisor::RecordingView::new(state_ref);
+        let startup_prop = desk::capture::supervisor::AcquisitionPolicy::decide(
+            &policy,
+            &Trigger::Startup,
+            recovered.applied_cut(),
+            clock(),
+            &mut rv,
+        )
+        .expect("startup proposes resumed paged read");
+        assert_eq!(
+            startup_prop.intent,
+            ActIntent::PagedRead {
+                entry_id: "cat_paged".to_owned(),
+                target: "https://localhost:443/page1".to_owned(),
+                cursor: Some("/page2".to_owned()),
+            },
+            "Startup after recovery MUST resume pending_cursor `/page2` ahead of page 1"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn sierra_384_evicted_received_cursor_survives_cold_recovery_and_replay() {
+    let dir = fresh_temp_dir("sierra-384-cache-miss-lookup");
+    let mut plan = sample_plan(2_000);
+    plan.entries = vec![PlanEntry {
+        id: "cat_paged".to_owned(),
+        origin: "loopback".to_owned(),
+        channel: "loopback/rest:markets".to_owned(),
+        form: StreamForm::PagedRead,
+        transport: TransportKind::Http1Tls,
+        endpoint: "https://localhost:443/page1".to_owned(),
+        connect_addr: "127.0.0.1:443".to_owned(),
+        server_name: "localhost".to_owned(),
+        allowance_key: "test_ws".to_owned(),
+        authority: EntryAuthority::ReadOnly {
+            account: "public".to_owned(),
+        },
+        root_rule: RootRule::Whole,
+        silence_timeout_ms: 5_000,
+        refresh_every_secs: None,
+        max_subjects_per_connection: None,
+        auth: None,
+        feed: None,
+        initial_subjects: Vec::new(),
+    }];
+    let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+    let clock = fixed_clock(1_400_000);
+    let (tape, _) = receipt::open(
+        &dir,
+        &plan.tape.to_receipt_settings(0),
+        this_run::run().expect("run"),
+        clock.clone(),
+    )
+    .expect("open");
+    let receipt = tape.receipt();
+    let mut sup = Supervisor::new(plan.clone(), plan_digest).expect("sup");
+    sup.set_tape_dir(&dir);
+    sup.state_plan(&receipt, plan_bytes, clock()).expect("plan");
+    sup.state_host_reading(
+        &receipt,
+        HostReadingStatement {
+            volume_path: dir.display().to_string(),
+            free_bytes: 10_000_000_000,
+            floor_bytes: 1_024,
+            margin_bytes: 1_024,
+            decision: HostDiskDecision::Continue,
+        },
+        clock(),
+    )
+    .expect("host");
+
+    // Stream 1 writes genuine `What::Received` at `old_reply_seq` and immediately ends!
+    let s1 = receipt
+        .open(
+            "loopback",
+            "loopback/rest:markets",
+            "http1",
+            "https://localhost:443/page1",
+            clock(),
+        )
+        .expect("open s1");
+    let s1_id = s1.name();
+    let old_reply_seq = s1
+        .received(
+            Frame {
+                kind: 0,
+                bytes: b"{\"next\":\"/page2\"}".to_vec(),
+            },
+            clock(),
+        )
+        .expect("recv s1");
+    let s1_ended_seq = s1.end(Why::Desk, clock()).expect("end s1");
+    sup.register_opened_stream(s1_id, "loopback", "loopback/rest:markets");
+    sup.register_received_evidence(old_reply_seq, s1_id)
+        .expect("reg old reply");
+    sup.mark_stream_ended("cat_paged", Some(s1_id), Some(s1_ended_seq));
+
+    // Stream 2 writes 65,540 intervening `What::Received` frames, completely evicting
+    // `old_reply_seq` from the 65,536-entry `BoundedSeqIndex` ring AND `latest_per_stream`!
+    let s2 = receipt
+        .open(
+            "loopback",
+            "loopback/ws:other",
+            "ws",
+            "wss://localhost/other",
+            clock(),
+        )
+        .expect("open s2");
+    let s2_id = s2.name();
+    for _ in 0..(desk::capture::supervisor::MAX_SEQ_INDEX_WINDOW + 4) {
+        let seq = s2
+            .received(
+                Frame {
+                    kind: 0,
+                    bytes: b"x".to_vec(),
+                },
+                clock(),
+            )
+            .expect("recv s2");
+        sup.register_received_evidence(seq, s2_id).expect("reg s2");
+    }
+    s2.end(Why::Desk, clock()).expect("end s2");
+
+    // Sync the tape so the segment containing `old_reply_seq` is marked & readable on disk, then
+    // cite `old_reply_seq` in `capture/graph_delta` AND `capture/cursor` AFTER cache eviction!
+    receipt.sync().expect("sync before cold lookup");
+    assert!(
+        sup.known_received_len() <= desk::capture::supervisor::MAX_SEQ_INDEX_WINDOW + 4,
+        "live known_received_len must stay bounded"
+    );
+
+    sup.state_graph_deltas(
+        &receipt,
+        "cat_paged",
+        old_reply_seq,
+        &[GraphDelta::insert_node("EVICTED_REF_NODE")],
+        clock(),
+    )
+    .expect("live graph_delta MUST resolve evicted source_seq via tape lookup");
+    let cursor_seq = sup
+        .state_cursor(
+            &receipt,
+            "cat_paged",
+            old_reply_seq,
+            Some("/page2".to_owned()),
+            clock(),
+        )
+        .expect("live cursor MUST resolve evicted source_seq via tape lookup");
+
+    // Issue the required continuation act so `replay_verify` has 0 mismatches!
+    let policy = PlanPolicy::new(plan.clone());
+    let _ = sup
+        .evaluate_and_issue(&receipt, &policy, Trigger::Record(cursor_seq), clock())
+        .expect("issue cursor continuation")
+        .expect("continuation proposed");
+    let _ = sup
+        .evaluate_and_issue(&receipt, &policy, Trigger::Shutdown, clock())
+        .expect("shutdown")
+        .expect("stop");
+    tape.close().expect("close");
+
+    // Cold recovery MUST succeed across the 65,540-frame eviction gap while keeping RAM bounded!
+    let recovered = Supervisor::recover_from_tape(&dir).expect("cold recovery across eviction gap");
+    assert!(recovered.graph().has_node("EVICTED_REF_NODE"));
+    assert!(
+        recovered.known_received_len() <= desk::capture::supervisor::MAX_SEQ_INDEX_WINDOW + 4,
+        "recovered known_received_len grew unbounded: {}",
+        recovered.known_received_len()
+    );
+
+    let report = replay_verify(&dir, &policy).expect("replay across eviction gap");
+    assert!(
+        report.mismatches.is_empty(),
+        "replay across eviction gap mismatches: {:?}",
+        report.mismatches
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sierra_384_replay_rejects_pre_ended_cut_and_rejects_send_preceding_act() {
+    // --- Part A: Reconnect act claiming applied_cut == ended_seq (excluding What::Ended) while
+    //     reading `entry_connected == false` MUST be rejected with StaleAppliedCut! ---
+    {
+        let dir = fresh_temp_dir("sierra-384-pre-ended-cut");
+        let plan = sample_plan(2_000);
+        let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+        let clock = fixed_clock(1_500_000);
+        let (tape, _) = receipt::open(
+            &dir,
+            &plan.tape.to_receipt_settings(0),
+            this_run::run().expect("run"),
+            clock.clone(),
+        )
+        .expect("open");
+        let receipt = tape.receipt();
+        let policy = PlanPolicy::new(plan.clone());
+        let mut sup = Supervisor::new(plan.clone(), plan_digest).expect("sup");
+        sup.state_plan(&receipt, plan_bytes, clock()).expect("plan");
+        sup.state_host_reading(
+            &receipt,
+            HostReadingStatement {
+                volume_path: dir.display().to_string(),
+                free_bytes: 10_000_000_000,
+                floor_bytes: 1_024,
+                margin_bytes: 1_024,
+                decision: HostDiskDecision::Continue,
+            },
+            clock(),
+        )
+        .expect("host");
+
+        let open_id = match sup
+            .evaluate_and_issue(&receipt, &policy, Trigger::Startup, clock())
+            .expect("startup")
+            .expect("open")
+        {
+            IssueOutcome::Issued { attempt_id, .. } => attempt_id,
+            IssueOutcome::RefusedLocalCapability { reason, .. } => panic!("refused: {reason}"),
+        };
+        let stream = receipt
+            .open(
+                "loopback",
+                "loopback/ws:test",
+                "ws",
+                "wss://localhost/ws",
+                clock(),
+            )
+            .expect("open stream");
+        let sid = stream.name();
+        sup.register_opened_stream(sid, "loopback", "loopback/ws:test");
+        sup.record_handoff(
+            &receipt,
+            open_id,
+            Some(sid),
+            HandoffResult::AcceptedByTransport { sent_seq: sid.0 },
+            clock(),
+        )
+        .expect("handoff");
+
+        // End the stream at `ended_seq` (the cut including `What::Ended` is `ended_seq + 1`),
+        // then fabricate a reconnect act that claims stale `applied_cut = ended_seq`!
+        let ended_seq = stream.end(Why::Desk, clock()).expect("end stream");
+        sup.mark_stream_ended("stream_a", Some(sid), Some(ended_seq));
+        let t_clock = clock();
+        let trigger = Trigger::Timer {
+            deadline_mono_ns: t_clock.monotonic_ns,
+        };
+        let state_ref: &dyn desk::capture::supervisor::StateView = &sup;
+        let mut rv = desk::capture::supervisor::RecordingView::new(state_ref);
+        let proposed = desk::capture::supervisor::AcquisitionPolicy::decide(
+            &policy, &trigger, ended_seq, t_clock, &mut rv,
+        )
+        .expect("reconnect proposed");
+        let stale_act = ActStatement {
+            attempt_id: 2,
+            trigger,
+            applied_cut: ended_seq, // BUGGY: excludes `What::Ended` at `ended_seq`!
+            clock_at_choice: t_clock,
+            plan_digest,
+            rows_version: plan.rows_version.clone(),
+            authority: proposed.authority,
+            trace: rv.into_trace(),
+            intent: proposed.intent,
+        };
+        receipt
+            .state(CHANNEL_ACT, stale_act.encode(), t_clock)
+            .expect("write stale reconnect act");
+        tape.close().expect("close");
+
+        let report = replay_verify(&dir, &policy).expect("replay");
+        assert!(
+            report.mismatches.iter().any(|m| matches!(
+                m,
+                ReplayMismatch::StaleAppliedCut {
+                    attempt_id: 2,
+                    applied_cut,
+                    minimum_cut,
+                    ..
+                } if *applied_cut == ended_seq && *minimum_cut == Seq(ended_seq.0 + 1)
+            )),
+            "replay MUST reject reconnect act claiming applied_cut == ended_seq with StaleAppliedCut, got {:?}",
+            report.mismatches
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Part B: A witnessed `What::Sent` PRECEDING the Subscribe `capture/act` MUST NOT
+    //     discharge the Subscribe attempt either live or on cold recovery! ---
+    {
+        let dir = fresh_temp_dir("sierra-384-send-before-act");
+        let plan = sample_plan(2_000);
+        let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+        let clock = fixed_clock(1_600_000);
+        let (tape, _) = receipt::open(
+            &dir,
+            &plan.tape.to_receipt_settings(0),
+            this_run::run().expect("run"),
+            clock.clone(),
+        )
+        .expect("open");
+        let receipt = tape.receipt();
+        let mut sup = Supervisor::new(plan, plan_digest).expect("sup");
+        sup.state_plan(&receipt, plan_bytes, clock()).expect("plan");
+
+        let stream = receipt
+            .open(
+                "loopback",
+                "loopback/ws:test",
+                "ws",
+                "wss://localhost/ws",
+                clock(),
+            )
+            .expect("open stream");
+        let sid = stream.name();
+        // Earlier send BEFORE the Subscribe act exists!
+        let earlier_send_seq = stream
+            .sent(
+                Frame {
+                    kind: 0,
+                    bytes: b"{\"op\":\"earlier\"}".to_vec(),
+                },
+                clock(),
+            )
+            .expect("earlier send");
+        sup.register_opened_stream(sid, "loopback", "loopback/ws:test");
+        sup.register_sent_evidence(earlier_send_seq, sid)
+            .expect("reg earlier send");
+
+        // Now issue a later Subscribe act (`act_seq > earlier_send_seq`).
+        let sub_id = match sup
+            .issue_act(
+                &receipt,
+                Some("stream_a"),
+                Trigger::Record(earlier_send_seq),
+                clock(),
+                IssuedAuthority {
+                    route: "wss://localhost/ws".to_owned(),
+                    account: "DUR416015".to_owned(),
+                    operation: "subscribe".to_owned(),
+                    max_cash_effect_micros: 0,
+                    allowance_key: "test_ws".to_owned(),
+                    allowance_cost: 1,
+                    read_only_enforced: true,
+                },
+                Vec::new(),
+                ActIntent::Subscribe {
+                    entry_id: "stream_a".to_owned(),
+                    subjects: vec!["LATER_SUB".to_owned()],
+                },
+            )
+            .expect("issue sub")
+        {
+            IssueOutcome::Issued { attempt_id, .. } => attempt_id,
+            IssueOutcome::RefusedLocalCapability { reason, .. } => panic!("refused: {reason}"),
+        };
+
+        // Handoff falsely cites `earlier_send_seq < act_seq`, followed by a later ack frame.
+        sup.record_handoff(
+            &receipt,
+            sub_id,
+            Some(sid),
+            HandoffResult::AcceptedByTransport {
+                sent_seq: earlier_send_seq,
+            },
+            clock(),
+        )
+        .expect("handoff citing earlier send");
+        let ack_seq = stream
+            .received(
+                Frame {
+                    kind: 0,
+                    bytes: b"{\"ack\":1}".to_vec(),
+                },
+                clock(),
+            )
+            .expect("ack");
+        sup.register_received_evidence(ack_seq, sid)
+            .expect("reg ack");
+
+        // Live `record_outcome` MUST reject `sent_seq <= act_seq`!
+        let live_err = sup
+            .record_outcome(
+                &receipt,
+                sub_id,
+                OutcomeKind::SettledByOrigin { ack_seq },
+                clock(),
+            )
+            .expect_err("live discharge MUST reject sent_seq <= act_seq");
+        assert!(matches!(
+            live_err,
+            SupervisorError::InvalidEvidenceProvenance { .. }
+        ));
+        assert!(
+            !sup.active_scope("stream_a").contains("LATER_SUB"),
+            "rejected discharge MUST NOT mark LATER_SUB active"
+        );
+
+        // Even if written raw onto tape, cold recovery MUST reject it too!
+        let bad_outcome = OutcomeStatement {
+            attempt_id: sub_id,
+            outcome: OutcomeKind::SettledByOrigin { ack_seq },
+        };
+        receipt
+            .state(CHANNEL_OUTCOME, bad_outcome.encode(), clock())
+            .expect("raw bad outcome");
+        stream.end(Why::Desk, clock()).expect("end");
+        tape.close().expect("close");
+
+        let cold_err = Supervisor::recover_from_tape(&dir)
+            .expect_err("cold recovery MUST reject sent_seq <= act_seq");
+        assert!(matches!(
+            cold_err,
+            SupervisorError::InvalidEvidenceProvenance { .. }
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

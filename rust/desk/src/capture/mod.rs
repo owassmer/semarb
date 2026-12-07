@@ -199,7 +199,7 @@ impl AcquisitionPolicy for PlanPolicy {
                     if gov.as_deref() == Some("halt") {
                         continue;
                     }
-                    if view.pending_attempt_count(&entry.id) > 0 {
+                    if view.pending_local_work(&entry.id) > 0 {
                         continue;
                     }
                     if !view.allowance_available(&entry.allowance_key, 1, clock.monotonic_ns) {
@@ -239,7 +239,7 @@ impl AcquisitionPolicy for PlanPolicy {
                     if gov.as_deref() == Some("halt") {
                         continue;
                     }
-                    if view.pending_attempt_count(&entry.id) > 0 {
+                    if view.pending_local_work(&entry.id) > 0 {
                         continue;
                     }
                     if !view.allowance_available(&entry.allowance_key, 1, clock.monotonic_ns) {
@@ -268,7 +268,91 @@ impl AcquisitionPolicy for PlanPolicy {
                     });
                 }
 
-                // 2. Reconnect any started streaming entry whose transport ended while the desk is
+                // 2. Launch any unstarted entry that was initially blocked on shared allowance or
+                //    governance at `Trigger::Startup` once it becomes eligible.
+                for entry in &self.plan.entries {
+                    if view.entry_started(&entry.id) {
+                        continue;
+                    }
+                    let gov = view.governance_rule(&entry.id);
+                    if gov.as_deref() == Some("halt") {
+                        continue;
+                    }
+                    if view.pending_local_work(&entry.id) > 0 {
+                        continue;
+                    }
+                    if !view.allowance_available(&entry.allowance_key, 1, clock.monotonic_ns) {
+                        continue;
+                    }
+                    let account = match &entry.authority {
+                        EntryAuthority::ReadOnly { account } => account.clone(),
+                        EntryAuthority::AuthorizedEffect { account, .. } => account.clone(),
+                    };
+                    let (op, intent) = match entry.transport {
+                        TransportKind::NtpUdp => (
+                            "ntp_sync",
+                            ActIntent::NtpSync {
+                                entry_id: entry.id.clone(),
+                                peer: entry.connect_addr.clone(),
+                            },
+                        ),
+                        TransportKind::Http1Tls => match entry.form {
+                            StreamForm::PagedRead => {
+                                let resumed = view.pending_cursor(&entry.id);
+                                (
+                                    "paged_read",
+                                    ActIntent::PagedRead {
+                                        entry_id: entry.id.clone(),
+                                        target: entry.endpoint.clone(),
+                                        cursor: resumed,
+                                    },
+                                )
+                            }
+                            StreamForm::Document
+                            | StreamForm::NumberedPerSubscription
+                            | StreamForm::Unnumbered
+                            | StreamForm::NumberedPerConnection
+                            | StreamForm::RequestScopedCallbacks => (
+                                "fetch_document",
+                                ActIntent::FetchDocument {
+                                    entry_id: entry.id.clone(),
+                                    target: entry.endpoint.clone(),
+                                },
+                            ),
+                        },
+                        TransportKind::FtpPassive => (
+                            "fetch_document",
+                            ActIntent::FetchDocument {
+                                entry_id: entry.id.clone(),
+                                target: entry.endpoint.clone(),
+                            },
+                        ),
+                        TransportKind::WebSocketTls | TransportKind::TwsTcp => (
+                            "open_stream",
+                            ActIntent::OpenStream {
+                                entry_id: entry.id.clone(),
+                                origin: entry.origin.clone(),
+                                channel: entry.channel.clone(),
+                                endpoint: entry.endpoint.clone(),
+                            },
+                        ),
+                    };
+                    return Some(ProposedAct {
+                        entry_id: Some(entry.id.clone()),
+                        authority: IssuedAuthority {
+                            route: entry.endpoint.clone(),
+                            account,
+                            operation: op.to_owned(),
+                            max_cash_effect_micros: 0,
+                            allowance_key: entry.allowance_key.clone(),
+                            allowance_cost: 1,
+                            read_only_enforced: true,
+                        },
+                        intent,
+                    });
+                }
+
+                // 3. Reconnect any started streaming entry whose transport ended while the desk is
                 //    active, under governance and centralized allowance.
                 for entry in &self.plan.entries {
                     let is_streaming = matches!(
@@ -285,7 +369,7 @@ impl AcquisitionPolicy for PlanPolicy {
                     if gov.as_deref() == Some("halt") {
                         continue;
                     }
-                    if view.pending_attempt_count(&entry.id) > 0 {
+                    if view.pending_local_work(&entry.id) > 0 {
                         continue;
                     }
                     if !view.allowance_available(&entry.allowance_key, 1, clock.monotonic_ns) {
@@ -315,7 +399,7 @@ impl AcquisitionPolicy for PlanPolicy {
                     });
                 }
 
-                // 3. Advance connected streaming entries whose desired scope became ready after
+                // 4. Advance connected streaming entries whose desired scope became ready after
                 //    initial connect.
                 for entry in &self.plan.entries {
                     let is_streaming = matches!(
@@ -371,8 +455,8 @@ impl AcquisitionPolicy for PlanPolicy {
                 None
             }
             Trigger::Startup => {
-                // Find the first unstarted entry without a governance halt, open attempt, or
-                // exhausted allowance.
+                // Find the first unstarted entry without a governance halt, active local work, or
+                // exhausted allowance (resuming any recovered continuation cursor ahead of page 1).
                 for entry in &self.plan.entries {
                     let gov = view.governance_rule(&entry.id);
                     if gov.as_deref() == Some("halt") {
@@ -381,7 +465,7 @@ impl AcquisitionPolicy for PlanPolicy {
                     if view.entry_started(&entry.id) {
                         continue;
                     }
-                    if view.pending_attempt_count(&entry.id) > 0 {
+                    if view.pending_local_work(&entry.id) > 0 {
                         continue;
                     }
                     if !view.allowance_available(&entry.allowance_key, 1, clock.monotonic_ns) {
@@ -400,14 +484,17 @@ impl AcquisitionPolicy for PlanPolicy {
                             },
                         ),
                         TransportKind::Http1Tls => match entry.form {
-                            StreamForm::PagedRead => (
-                                "paged_read",
-                                ActIntent::PagedRead {
-                                    entry_id: entry.id.clone(),
-                                    target: entry.endpoint.clone(),
-                                    cursor: None,
-                                },
-                            ),
+                            StreamForm::PagedRead => {
+                                let resumed = view.pending_cursor(&entry.id);
+                                (
+                                    "paged_read",
+                                    ActIntent::PagedRead {
+                                        entry_id: entry.id.clone(),
+                                        target: entry.endpoint.clone(),
+                                        cursor: resumed,
+                                    },
+                                )
+                            }
                             StreamForm::Document
                             | StreamForm::NumberedPerSubscription
                             | StreamForm::Unnumbered
@@ -526,30 +613,41 @@ pub fn run_record_session(
             return Err(SupervisorError::Plan(plan::PlanError(reason)));
         }
     }
-    // Recover prior supervisor state when resuming an existing non-empty tape directory so pending
-    // attempts, unresolved external effects, graph state, and cursors carry across restarts.
-    let prior_supervisor = match Supervisor::recover_from_tape(tape_dir) {
-        Ok(recovered) => Some(recovered),
-        Err(SupervisorError::NoPlanOnTape) => None,
-        Err(err) => return Err(err),
-    };
-
+    // Acquire the tape writer lock FIRST so recovery is strictly bound under the exclusive lock
+    // to the exact committed predecessor cut (`predecessor_cut = receipt.run().0`).
     let run_id = this_run::run()
         .map_err(|err| SupervisorError::Directory(tape::directory::Error::Io(err)))?;
     let settings = plan.tape.to_receipt_settings(0);
     let (tape, _feeds) = receipt::open(tape_dir, &settings, run_id, runtime.clock.clone())?;
     let receipt = tape.receipt();
+    let predecessor_cut = receipt.run().0;
 
-    let mut supervisor = match prior_supervisor {
-        Some(mut recovered) => {
-            // `receipt::open` just emitted `What::Began(run_id)`; apply the exact same new-run
-            // transition as `apply_record_to_option` before stating the active plan!
-            recovered.on_new_run_began();
-            recovered.replace_plan(plan.clone(), plan_digest)?;
-            recovered
+    let mut supervisor = if predecessor_cut.0 > 0 {
+        match Supervisor::recover_from_tape_up_to(tape_dir, predecessor_cut) {
+            Ok(mut recovered) => {
+                // `receipt::open` just wrote `What::Began` at `predecessor_cut`; apply the exact
+                // same new-run transition as `apply_record_to_option` before stating the plan!
+                recovered.on_new_run_began();
+                recovered.advance_applied_cut(Seq(predecessor_cut.0 + 1));
+                recovered.replace_plan(plan.clone(), plan_digest)?;
+                recovered
+            }
+            Err(SupervisorError::NoPlanOnTape) => {
+                let mut fresh = Supervisor::new(plan.clone(), plan_digest)?;
+                fresh.advance_applied_cut(Seq(predecessor_cut.0 + 1));
+                fresh
+            }
+            Err(err) => {
+                let _ = tape.close();
+                return Err(err);
+            }
         }
-        None => Supervisor::new(plan.clone(), plan_digest)?,
+    } else {
+        let mut fresh = Supervisor::new(plan.clone(), plan_digest)?;
+        fresh.advance_applied_cut(Seq(1));
+        fresh
     };
+    supervisor.set_tape_dir(tape_dir);
     supervisor.state_plan(&receipt, plan_bytes, (runtime.clock)())?;
 
     // Check host volume free space immediately before opening any socket.
@@ -668,16 +766,18 @@ pub fn run_record_session(
             }
         }
 
-        // Non-starving monotonic timer tick: advances parked cursors, reconnects ended streaming
-        // entries, and issues newly ready scope subscriptions even under continuous inbound traffic
-        // where `ev_rx.recv_timeout` never hits `Timeout`.
+        // Non-starving monotonic timer tick: advances parked cursors, launches allowance-deferred
+        // startup entries, reconnects ended streaming entries, and issues newly ready scope
+        // subscriptions even under continuous inbound traffic where `ev_rx.recv_timeout` never
+        // hits `Timeout`.
         if last_timer_tick.elapsed() >= timer_every {
             last_timer_tick = Instant::now();
+            let tick_at = (runtime.clock)();
             if supervisor.has_pending_cursors()
+                || supervisor.has_unstarted_eligible_entry(tick_at.monotonic_ns)
                 || supervisor.has_disconnected_streaming_entry()
                 || supervisor.has_pending_subscription()
             {
-                let tick_at = (runtime.clock)();
                 match supervisor.evaluate_and_issue(
                     &receipt,
                     &policy,
@@ -898,9 +998,12 @@ pub fn run_record_session(
                     }
                 }
                 StreamEvent::Ended {
-                    entry_id, stream, ..
+                    entry_id,
+                    stream,
+                    ended_seq,
+                    ..
                 } => {
-                    supervisor.mark_stream_ended(&entry_id, stream);
+                    supervisor.mark_stream_ended(&entry_id, stream, ended_seq);
                     if let Some(mut handle) = live_streams.remove(&entry_id) {
                         if let Some(j) = handle.join.take() {
                             let _ = j.join();
@@ -922,11 +1025,12 @@ pub fn run_record_session(
             },
             Err(RecvTimeoutError::Timeout) => {
                 // Idle fallback tick (the monotonic non-starving tick above already runs under load).
+                let tick_at = (runtime.clock)();
                 if supervisor.has_pending_cursors()
+                    || supervisor.has_unstarted_eligible_entry(tick_at.monotonic_ns)
                     || supervisor.has_disconnected_streaming_entry()
                     || supervisor.has_pending_subscription()
                 {
-                    let tick_at = (runtime.clock)();
                     match supervisor.evaluate_and_issue(
                         &receipt,
                         &policy,
