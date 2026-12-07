@@ -113,9 +113,12 @@ impl EstablishedAssertion {
         }
     }
 
-    /// True iff this assertion is both received before and usable by `cut` (`World/Evidence.lean`).
+    /// True iff this assertion is public (not `QueryHyp`), received before `cut`, and usable by `cut`
+    /// (`World/Evidence.lean` + `reviews/sierra-world-b3ff4b5.md` public-stratum guard).
     pub fn is_usable_at(&self, cut: Cut) -> bool {
-        self.record_seq < cut.next && self.available_at <= cut.next
+        self.stratum != ProvenanceStratum::QueryHyp
+            && self.record_seq < cut.next
+            && self.available_at <= cut.next
     }
 }
 

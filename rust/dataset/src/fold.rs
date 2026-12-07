@@ -372,6 +372,14 @@ impl<'a, E: EvidenceEvaluator, P: PosingRule, C: Fn(&Record) -> RecordClearance>
 
         let mut tentative_new_tracked = Vec::with_capacity(new_assertions.len());
         for a in new_assertions {
+            if a.stratum == crate::evaluator::ProvenanceStratum::QueryHyp {
+                return Err(DatasetError::ContractViolation {
+                    detail: format!(
+                        "evaluator emitted question-local QueryHyp assertion at record {} into public fold",
+                        record.seq.0
+                    ),
+                });
+            }
             if a.record_seq != record.seq {
                 return Err(DatasetError::ContractViolation {
                     detail: format!(

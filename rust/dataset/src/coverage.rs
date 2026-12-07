@@ -20,6 +20,9 @@ use tape::record::{
     Carried, Cut, Identity, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What, Why,
 };
 
+use crate::clock::{ClockDomain, Instant};
+use crate::objects::Dataset;
+
 /// Identifier for a recorded coverage claim referenced by assessments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CoverageClaimId(pub u64);
@@ -31,17 +34,95 @@ pub struct ProjectionSpec {
     pub fields: Vec<String>,
 }
 
-/// Valid-time window covered by a coverage statement (`World/Evidence.lean` `TimeWindow`).
+/// Positive MECE classification of a precision-bounded instant relative to a [`TimeWindow`]
+/// (`reviews/sierra-world-b3ff4b5.md`: coarse buckets straddling a boundary stay open!).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TimeWindow {
-    pub start_wall_ns: u64,
-    pub end_wall_ns: u64,
+pub enum WindowMembership {
+    /// Every compatible nanosecond in the instant's precision bucket lies inside `[start_ns, end_ns)`.
+    CertainlyInside,
+    /// The precision bucket straddles a window boundary: cannot assert exclusion or inclusion.
+    BoundaryOverlap,
+    /// Every compatible nanosecond lies strictly outside `[start_ns, end_ns)`.
+    CertainlyOutside,
+    /// Instant and window belong to different clock domains.
+    DifferentDomain,
 }
 
-/// Structured checkpoint and sequence continuity evidence (`World/Evidence.lean` `CheckpointEvidence`).
+/// Valid-time half-open window `[start_ns, end_ns)` on an explicit [`ClockDomain`]
+/// (`World/Evidence.lean` `TimeWindow`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimeWindow {
+    pub domain: ClockDomain,
+    pub start_ns: i128,
+    pub end_ns: i128,
+}
+
+impl TimeWindow {
+    /// Classify a closed nanosecond bucket `[lo_ns, lo_ns + width_ns - 1]` against `[start_ns, end_ns)`.
+    pub fn classify_bucket(
+        &self,
+        domain: &ClockDomain,
+        lo_ns: i128,
+        width_ns: i128,
+    ) -> WindowMembership {
+        if &self.domain != domain {
+            return WindowMembership::DifferentDomain;
+        }
+        if self.end_ns <= self.start_ns || width_ns <= 0 {
+            return WindowMembership::CertainlyOutside;
+        }
+        let hi_ns = lo_ns + (width_ns - 1);
+        if lo_ns >= self.start_ns && hi_ns < self.end_ns {
+            WindowMembership::CertainlyInside
+        } else if hi_ns < self.start_ns || lo_ns >= self.end_ns {
+            WindowMembership::CertainlyOutside
+        } else {
+            WindowMembership::BoundaryOverlap
+        }
+    }
+
+    /// Classify a typed [`Instant`] at its full stated precision interval.
+    pub fn classify_instant(&self, instant: &Instant) -> WindowMembership {
+        self.classify_bucket(
+            &instant.domain,
+            instant.value_ns,
+            instant.precision.quantum_ns(),
+        )
+    }
+
+    /// Strict whole-range containment (`certainlyContains`): `true` ONLY when every instant
+    /// compatible with the precision bucket lies inside `[start_ns, end_ns)`.
+    pub fn certainly_contains(&self, instant: &Instant) -> bool {
+        self.classify_instant(instant) == WindowMembership::CertainlyInside
+    }
+
+    /// Strict containment for an arbitrary bucket `[lo_ns, lo_ns + width_ns)` (e.g. `sierra`'s
+    /// witness: window `[10, 20)` does NOT certainly contain `[9, 11)`).
+    pub fn certainly_contains_bucket(
+        &self,
+        domain: &ClockDomain,
+        lo_ns: i128,
+        width_ns: i128,
+    ) -> bool {
+        self.classify_bucket(domain, lo_ns, width_ns) == WindowMembership::CertainlyInside
+    }
+}
+
+/// Authenticated checkpoint and sequence continuity evidence (`World/Evidence.lean`
+/// `CheckpointEvidence`, hardened against `reviews/sierra-world-b3ff4b5.md` witness 1).
+///
+/// Binds the checkpoint to an authenticated tape prefix [`Cut`], an actual opened [`StreamId`]
+/// matching `(origin, channel)`, its subscription epoch, and its covered tape-ordinal interval
+/// `[covered_from_seq, covered_to_seq)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckpointEvidence {
-    pub checkpoint_seq: Seq,
+    pub checkpoint_cut: Cut,
+    pub stream_id: StreamId,
+    pub origin: String,
+    pub channel: String,
+    pub subscription_id: u64,
+    pub covered_from_seq: Seq,
+    pub covered_to_seq: Seq,
     pub first_seq: u64,
     pub last_seq: u64,
     pub frames_observed: u64,
@@ -51,9 +132,55 @@ pub struct CheckpointEvidence {
 }
 
 impl CheckpointEvidence {
-    /// True iff this checkpoint + sequence span licenses whole post-checkpoint continuity:
-    /// zero breaks, zero unsequenced frames, and exact span count match.
-    pub fn licenses_whole(&self) -> bool {
+    /// True iff this checkpoint is cryptographically authenticated on `dataset`, matches an actual
+    /// opened, attested, hold-free stream in `coverage` over `[covered_from_seq, covered_to_seq)`,
+    /// AND holds exact break-free sequence span continuity (`reviews/sierra-world-b3ff4b5.md`).
+    pub fn licenses_whole_on(&self, dataset: &Dataset, coverage: &CoverageState) -> bool {
+        if dataset
+            .assert_authenticated_cut(self.checkpoint_cut)
+            .is_err()
+        {
+            return false;
+        }
+        if self.covered_to_seq <= self.covered_from_seq
+            || self.covered_to_seq > coverage.tape_cut.next
+            || self.checkpoint_cut.next > self.covered_to_seq
+        {
+            return false;
+        }
+        let Some(cov) = coverage.streams.get(&self.stream_id) else {
+            return false;
+        };
+        if cov.origin != self.origin || cov.channel != self.channel {
+            return false;
+        }
+        if cov.opened_seq > self.covered_from_seq || cov.opened_seq >= self.checkpoint_cut.next {
+            return false;
+        }
+        if let Some((end_seq, _, _)) = &cov.ended {
+            if *end_seq < self.covered_to_seq {
+                return false;
+            }
+        }
+        if let Some(held) = coverage.held_events_by_run.get(&cov.run_id) {
+            if held
+                .iter()
+                .any(|&s| s >= self.covered_from_seq && s < self.covered_to_seq)
+            {
+                return false;
+            }
+        }
+        match &cov.basis {
+            WriterCoverageBasis::NativeAtReceipt { .. } => {}
+            WriterCoverageBasis::ImportedRequiresAttestation {
+                attestation_ref: Some(_),
+                ..
+            } => {}
+            WriterCoverageBasis::ImportedRequiresAttestation {
+                attestation_ref: None,
+                ..
+            } => return false,
+        }
         if self.frames_observed == 0 || self.breaks != 0 || self.unsequenced_frames != 0 {
             return false;
         }

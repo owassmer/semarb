@@ -28,7 +28,7 @@ use dataset::clock::{
 use dataset::coverage::{
     check_join_completeness, classify_sequence_span, CheckpointEvidence, ContinuityProof,
     CoverageClaimId, CoverageState, JoinCompleteness, JoinScope, KeepClass, SequenceSpanReport,
-    WriterCoverageBasis, TAPE_HELD_CHANNEL,
+    TimeWindow, WindowMembership, WriterCoverageBasis, TAPE_HELD_CHANNEL,
 };
 use dataset::evaluator::{
     AssertionForce, EstablishedAssertion, EvaluatedQuery, EvidenceEvaluator,
@@ -1004,22 +1004,14 @@ fn coverage_real_slice_tape_interval_bounds_sequence_breaks_and_holes() {
             span_delta_mismatch: false,
         }
     );
-    let ckpt_ok = CheckpointEvidence {
-        checkpoint_seq: Seq(2),
-        first_seq: 1,
-        last_seq: 100,
-        frames_observed: 100,
-        breaks: 0,
-        unsequenced_frames: 0,
-        sequence_law_ref: "kalshi.ws_v2.sid_seq".to_owned(),
-    };
-    assert!(ckpt_ok.licenses_whole());
-    let mut ckpt_bad = ckpt_ok;
-    ckpt_bad.breaks = 1;
-    assert!(!ckpt_bad.licenses_whole());
-
-    // 3. Sierra Probe 5: 1-frame report on a 4-record tape MUST NOT certify [2..100)!
+    // 3. Sierra Probe 5 + b3ff4b5 authenticated CheckpointEvidence, TimeWindow certainlyContains,
+    //    and QueryHyp public-stratum rejection witnesses.
     let mut cov = CoverageState::new();
+    let mut ds_cov = Dataset::new(
+        oracle.version_digest(),
+        TriggerPosingRule.rule_digest(),
+        Digest::of(b"cov"),
+    );
     let base_recs = vec![
         Record {
             seq: Seq(0),
@@ -1066,7 +1058,7 @@ fn coverage_real_slice_tape_interval_bounds_sequence_breaks_and_holes() {
     ];
     let mut c = Cut::empty();
     for r in &base_recs {
-        c = c.after(r.at, &r.what).expect("cut");
+        c = ds_cov.step_authenticated_cut(r.at, &r.what).expect("cut");
         cov.take_record(r, c);
     }
     let one_frame_span = SequenceSpanReport {
@@ -1088,6 +1080,138 @@ fn coverage_real_slice_tape_interval_bounds_sequence_breaks_and_holes() {
     assert!(
         !cov.stream_covers_unbroken(StreamId(Seq(1)), Seq(2), Seq(100)),
         "1-frame span on 4-record tape MUST NOT certify [2..100)!"
+    );
+
+    // Sierra b3ff4b5 Witness 1: Authenticated CheckpointEvidence rejects stream 999 and forged
+    // digest at the same ordinal, while accepting the authenticated checkpoint on stream 1!
+    let auth_cut_4 = ds_cov.authenticated_cut_at(Seq(4)).expect("cut 4");
+    let ckpt_ok = CheckpointEvidence {
+        checkpoint_cut: auth_cut_4,
+        stream_id: StreamId(Seq(1)),
+        origin: "kalshi".to_owned(),
+        channel: "ws/v2:trade".to_owned(),
+        subscription_id: 1,
+        covered_from_seq: Seq(3),
+        covered_to_seq: Seq(4),
+        first_seq: 1,
+        last_seq: 1,
+        frames_observed: 1,
+        breaks: 0,
+        unsequenced_frames: 0,
+        sequence_law_ref: "kalshi.ws_v2.sid_seq".to_owned(),
+    };
+    assert!(ckpt_ok.licenses_whole_on(&ds_cov, &cov));
+    let mut ckpt_forged_digest = ckpt_ok.clone();
+    ckpt_forged_digest.checkpoint_cut = Cut {
+        next: auth_cut_4.next,
+        digest: Digest::of(b"forged-checkpoint-digest-same-ordinal"),
+    };
+    assert!(
+        !ckpt_forged_digest.licenses_whole_on(&ds_cov, &cov),
+        "forged checkpoint digest at same ordinal MUST NOT license whole!"
+    );
+    let mut ckpt_stream_999 = ckpt_ok.clone();
+    ckpt_stream_999.stream_id = StreamId(Seq(999));
+    assert!(
+        !ckpt_stream_999.licenses_whole_on(&ds_cov, &cov),
+        "unopened stream 999 MUST NOT license whole!"
+    );
+    let mut ckpt_bad_breaks = ckpt_ok;
+    ckpt_bad_breaks.breaks = 1;
+    assert!(!ckpt_bad_breaks.licenses_whole_on(&ds_cov, &cov));
+
+    // Sierra b3ff4b5 Witness 3: TimeWindow::certainly_contains keeps coarse straddling buckets open!
+    let domain = ClockDomain::OriginClock {
+        origin: "kalshi".to_owned(),
+        clock_name: "utc".to_owned(),
+    };
+    let win = TimeWindow {
+        domain: domain.clone(),
+        start_ns: 10,
+        end_ns: 20,
+    };
+    assert_eq!(
+        win.classify_bucket(&domain, 9, 2),
+        WindowMembership::BoundaryOverlap,
+        "bucket [9, 11) straddles window [10, 20) boundary and MUST NOT be certainly contained"
+    );
+    assert!(!win.certainly_contains_bucket(&domain, 9, 2));
+    assert!(win.certainly_contains_bucket(&domain, 10, 2));
+    let sec_win = TimeWindow {
+        domain: domain.clone(),
+        start_ns: 10_000_000_000,
+        end_ns: 11_000_000_000,
+    };
+    let whole_sec = Instant {
+        domain: domain.clone(),
+        value_ns: 10_000_000_000,
+        precision: TimePrecision::Seconds,
+    };
+    assert!(sec_win.certainly_contains(&whole_sec));
+    let tighter_win = TimeWindow {
+        domain,
+        start_ns: 10_000_000_001,
+        end_ns: 11_000_000_000,
+    };
+    assert_eq!(
+        tighter_win.classify_instant(&whole_sec),
+        WindowMembership::BoundaryOverlap
+    );
+    assert!(!tighter_win.certainly_contains(&whole_sec));
+
+    // Sierra b3ff4b5 Witness 2: QueryHyp assertion MUST NOT enter public Fold (rejected atomically)!
+    struct QueryHypLeakyEvaluator;
+    impl EvidenceEvaluator for QueryHypLeakyEvaluator {
+        fn version_digest(&self) -> Digest {
+            Digest::of(b"leaky-queryhyp")
+        }
+        fn evaluate_record(
+            &self,
+            record: &Record,
+            _run: Option<&Run>,
+            stream: Option<&Opened>,
+            cut_after_record: Cut,
+        ) -> Result<Vec<EstablishedAssertion>, DatasetError> {
+            if stream.is_some() && matches!(record.what, What::Received { .. }) {
+                return Ok(vec![EstablishedAssertion {
+                    record_seq: record.seq,
+                    available_at: cut_after_record.next,
+                    row_id: "leaky:hyp".to_owned(),
+                    authority: "kalshi".to_owned(),
+                    target_mechanism_writer: "kalshi".to_owned(),
+                    stratum: ProvenanceStratum::QueryHyp,
+                    lineage: vec!["query_hyp".to_owned()],
+                    subject: SubjectId::new("kalshi.ticker", "KXBTC"),
+                    arrival: None,
+                    releases_condition: None,
+                }]);
+            }
+            Ok(Vec::new())
+        }
+        fn assess_posing(
+            &self,
+            _posing: &Posing,
+            _version_rule: &VersionRule,
+            _evaluation_cut: Cut,
+            _usable: &[EstablishedAssertion],
+            _coverage: &CoverageState,
+        ) -> Result<EvaluatedQuery, DatasetError> {
+            unreachable!()
+        }
+    }
+    let mut hyp_fold = Fold::new(&QueryHypLeakyEvaluator, &TriggerPosingRule, &term);
+    hyp_fold.step_record(&base_recs[0]).expect("began");
+    hyp_fold.step_record(&base_recs[1]).expect("opened 1");
+    hyp_fold.step_record(&base_recs[2]).expect("opened 2");
+    let cut_before_hyp = hyp_fold.cut();
+    assert!(matches!(
+        hyp_fold.step_record(&base_recs[3]),
+        Err(DatasetError::ContractViolation { .. })
+    ));
+    assert_eq!(
+        hyp_fold.cut(),
+        cut_before_hyp,
+        "QueryHyp rejection must leave fold cut untouched"
     );
 
     // Keep-filtered vs lost check.
