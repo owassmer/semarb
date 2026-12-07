@@ -42,6 +42,31 @@ pub enum AvailabilityBound {
     },
 }
 
+/// Positive MECE flush-completion usability status distinguishing `AtReceipt` completed marks
+/// from `Imported` flush-request markers (`sierra-centre-a399a10.md` §1 &
+/// `2026-12-07-python-recorder-attestation.md:44`: the imported recorder dates `jsonl/available`
+/// BEFORE write and flush complete, so completion wall-time requires an attested lag bound!).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlushUsabilityStatus {
+    /// Native `AtReceipt` writer whose tape mark established completed drive sync by `marked_at`.
+    AtReceiptMarked { marked_at: Stamp },
+    /// Imported writer whose `jsonl/available` marker plus attested `attested_max_stamp_lag_ns`
+    /// establishes flush completion no later than `earliest_completed_wall_ns`.
+    ImportedFlushCompleted {
+        marker_at: Stamp,
+        attested_max_stamp_lag_ns: u64,
+        earliest_completed_wall_ns: u64,
+    },
+    /// Imported writer emitted a flush-request marker, but NO attested lag bound exists for this
+    /// PID/run: completion wall-time remains open and MUST NOT be treated as instant readability!
+    ImportedFlushRequestOnly {
+        marker_at: Stamp,
+        open_premise: String,
+    },
+    /// Record is not yet covered by any tape mark or `jsonl/available` marker.
+    Unmarked { acquisition_job: String },
+}
+
 /// Tracks per-writer availability and usable-record watermarks directly from `tape::record`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AvailabilityTracker {
@@ -130,6 +155,99 @@ impl AvailabilityTracker {
     pub fn is_record_usable(&self, writer: RunId, record_seq: Seq) -> bool {
         match self.usable_through_by_writer.get(&writer) {
             Some(&usable_until) => record_seq < usable_until,
+            None => false,
+        }
+    }
+
+    /// Return the positive MECE flush-completion usability status for `(writer, record_seq)`.
+    ///
+    /// For `Imported` writers, `jsonl/available` is stamped at flush *request* time before write
+    /// and flush complete; completion wall-time is licensed ONLY when `attested_max_stamp_lag_ns`
+    /// is recorded for that writer (`earliest_completed_wall_ns = marker_at.wall_ns + lag_ns`).
+    pub fn flush_usability_status(&self, writer: RunId, record_seq: Seq) -> FlushUsabilityStatus {
+        if !self.is_record_usable(writer, record_seq) {
+            return FlushUsabilityStatus::Unmarked {
+                acquisition_job: format!(
+                    "await covering tape mark or jsonl/available marker for writer {} seq {}",
+                    writer.0 .0, record_seq.0
+                ),
+            };
+        }
+        match self.by_writer.get(&writer) {
+            Some(AvailabilityBound::MarkedAtReceipt { written_at, .. }) => {
+                FlushUsabilityStatus::AtReceiptMarked {
+                    marked_at: *written_at,
+                }
+            }
+            Some(AvailabilityBound::ImportedFlushRequestMarker {
+                marker_at,
+                attested_max_stamp_lag_ns,
+                ..
+            }) => {
+                let resolved_lag = match attested_max_stamp_lag_ns {
+                    Some(lag) => Some(*lag),
+                    None => self
+                        .run_pids
+                        .get(&writer)
+                        .and_then(|pid| self.attested_lag_ns_by_pid.get(pid))
+                        .copied(),
+                };
+                match resolved_lag {
+                    Some(lag_ns) => match marker_at.wall_ns.checked_add(lag_ns) {
+                        Some(done_ns) => FlushUsabilityStatus::ImportedFlushCompleted {
+                            marker_at: *marker_at,
+                            attested_max_stamp_lag_ns: lag_ns,
+                            earliest_completed_wall_ns: done_ns,
+                        },
+                        None => FlushUsabilityStatus::ImportedFlushRequestOnly {
+                            marker_at: *marker_at,
+                            open_premise: "attested lag overflowed u64 wall_ns".to_owned(),
+                        },
+                    },
+                    None => FlushUsabilityStatus::ImportedFlushRequestOnly {
+                        marker_at: *marker_at,
+                        open_premise: format!(
+                            "imported writer {} has flush-request marker only; attested max flush/stamp lag is required before treating request wall_ns as completed readability",
+                            writer.0 .0
+                        ),
+                    },
+                }
+            }
+            Some(AvailabilityBound::Unmarked {
+                acquisition_job, ..
+            }) => FlushUsabilityStatus::Unmarked {
+                acquisition_job: acquisition_job.clone(),
+            },
+            None => FlushUsabilityStatus::Unmarked {
+                acquisition_job: format!("unknown writer {}", writer.0 .0),
+            },
+        }
+    }
+
+    /// Earliest wall-clock nanosecond at which `(writer, record_seq)` is attested flush-completed.
+    /// Returns `None` for unmarked records OR imported records lacking an attested flush-lag bound!
+    pub fn earliest_completed_wall_ns(&self, writer: RunId, record_seq: Seq) -> Option<u64> {
+        match self.flush_usability_status(writer, record_seq) {
+            FlushUsabilityStatus::AtReceiptMarked { marked_at } => Some(marked_at.wall_ns),
+            FlushUsabilityStatus::ImportedFlushCompleted {
+                earliest_completed_wall_ns,
+                ..
+            } => Some(earliest_completed_wall_ns),
+            FlushUsabilityStatus::ImportedFlushRequestOnly { .. }
+            | FlushUsabilityStatus::Unmarked { .. } => None,
+        }
+    }
+
+    /// True ONLY when `(writer, record_seq)` is covered AND its attested flush completion wall-time
+    /// is `<= query_wall_ns` (strictly refusing pre-completion imported flush-request timestamps!).
+    pub fn is_flush_completed_by_wall_ns(
+        &self,
+        writer: RunId,
+        record_seq: Seq,
+        query_wall_ns: u64,
+    ) -> bool {
+        match self.earliest_completed_wall_ns(writer, record_seq) {
+            Some(done_ns) => done_ns <= query_wall_ns,
             None => false,
         }
     }

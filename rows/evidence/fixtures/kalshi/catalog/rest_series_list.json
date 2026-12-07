@@ -1,0 +1,68 @@
+{
+  "fixture_id": "kalshi/catalog/rest_series_list",
+  "origin": "kalshi",
+  "channel": "kalshi/trade-api/v2",
+  "encoding": "json",
+  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
+  "source_ref": "GET https://api.elections.kalshi.com/trade-api/v2/series (live read-only capture, first 2 series)",
+  "coordinate_basis": "Live Kalshi series catalog declaring governing fee_type, fee_multiplier, contract_terms_url, and settlement_sources",
+  "payload": {
+    "series": [
+      {
+        "additional_prohibitions": [
+          "Persons who are employed by any of the Source Agencies are not permitted to trade on the Contract.",
+          "Persons who hold any material, non-public information on the Underlying are not permitted to trade on the Contract."
+        ],
+        "categories": [
+          "Entertainment"
+        ],
+        "category": "Entertainment",
+        "contract_terms_url": "https://assets.kalshi.com/contract_terms/ACMA.pdf",
+        "contract_url": "https://assets.kalshi.com/regulatory/product-certifications/ACMA.pdf",
+        "exchange_index": 0,
+        "fee_multiplier": 1,
+        "fee_type": "quadratic",
+        "frequency": "annual",
+        "last_updated_ts": "2026-10-15T08:14:10.229686Z",
+        "settlement_sources": [
+          {
+            "name": "Academy of Country Music",
+            "url": "https://www.acmcountry.com/"
+          }
+        ],
+        "tags": [
+          "ACMs",
+          "Awards"
+        ],
+        "ticker": "KXACMAGOTY",
+        "title": "ACMA Group of the Year"
+      },
+      {
+        "additional_prohibitions": [
+          "Persons who are employed by any of the Source Agencies are not permitted to trade on the Contract.",
+          "Persons who hold any material, non-public information on the Underlying are not permitted to trade on the Contract."
+        ],
+        "categories": [
+          "Politics"
+        ],
+        "category": "Politics",
+        "contract_terms_url": "https://assets.kalshi.com/contract_terms/PMLEAVE.pdf",
+        "contract_url": "https://assets.kalshi.com/regulatory/product-certifications/PMLEAVE.pdf",
+        "exchange_index": 0,
+        "fee_multiplier": 1,
+        "fee_type": "quadratic",
+        "frequency": "custom",
+        "last_updated_ts": "2026-11-25T21:27:44.887975Z",
+        "settlement_sources": [
+          {
+            "name": "The New York Times",
+            "url": "https://www.nytimes.com/"
+          }
+        ],
+        "tags": null,
+        "ticker": "KXCAPMLEAVE",
+        "title": "CANADA PM leaving"
+      }
+    ]
+  }
+}

@@ -1,0 +1,82 @@
+{
+  "fixture_id": "coinbase/account/rest_accounts",
+  "origin": "coinbase",
+  "channel": "coinbase/api/v3/brokerage",
+  "encoding": "json",
+  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
+  "source_ref": "GET https://api.coinbase.com/api/v3/brokerage/accounts?limit=3 (live read-only capture)",
+  "coordinate_basis": "Live Coinbase brokerage accounts balance & hold attestation",
+  "payload": {
+    "accounts": [
+      {
+        "uuid": "c7007cf3-ae2a-57d1-b3d5-406de86aed3b",
+        "name": "CBETH Wallet",
+        "currency": "CBETH",
+        "available_balance": {
+          "value": "0.0000000042673136",
+          "currency": "CBETH"
+        },
+        "default": true,
+        "active": true,
+        "created_at": "2025-11-20T20:38:13.037Z",
+        "updated_at": "2026-10-06T14:21:33.263Z",
+        "deleted_at": null,
+        "type": "ACCOUNT_TYPE_CRYPTO",
+        "ready": true,
+        "hold": {
+          "value": "0",
+          "currency": "CBETH"
+        },
+        "retail_portfolio_id": "e0cd504f-c8ab-5b4a-b4c7-03cec5733faf",
+        "platform": "ACCOUNT_PLATFORM_CONSUMER"
+      },
+      {
+        "uuid": "f8af9991-0b92-5230-aefb-9dc088011ac7",
+        "name": "ETH2 Wallet",
+        "currency": "ETH2",
+        "available_balance": {
+          "value": "0",
+          "currency": "ETH2"
+        },
+        "default": true,
+        "active": true,
+        "created_at": "2025-11-20T20:38:13.039Z",
+        "updated_at": "2026-10-06T14:21:33.263Z",
+        "deleted_at": null,
+        "type": "ACCOUNT_TYPE_CRYPTO",
+        "ready": false,
+        "hold": {
+          "value": "0",
+          "currency": "ETH2"
+        },
+        "retail_portfolio_id": "e0cd504f-c8ab-5b4a-b4c7-03cec5733faf",
+        "platform": "ACCOUNT_PLATFORM_CONSUMER"
+      },
+      {
+        "uuid": "598199da-498d-5a55-b19c-bba00857eaf6",
+        "name": "DOGE Wallet",
+        "currency": "DOGE",
+        "available_balance": {
+          "value": "0",
+          "currency": "DOGE"
+        },
+        "default": true,
+        "active": true,
+        "created_at": "2025-01-19T22:45:16.660Z",
+        "updated_at": "2026-10-06T08:22:36.590Z",
+        "deleted_at": null,
+        "type": "ACCOUNT_TYPE_CRYPTO",
+        "ready": true,
+        "hold": {
+          "value": "0",
+          "currency": "DOGE"
+        },
+        "retail_portfolio_id": "e0cd504f-c8ab-5b4a-b4c7-03cec5733faf",
+        "platform": "ACCOUNT_PLATFORM_CONSUMER"
+      }
+    ],
+    "has_next": true,
+    "cursor": "99506d89-d2e0-5c35-8b07-d62ef4e5649e",
+    "size": 3
+  }
+}

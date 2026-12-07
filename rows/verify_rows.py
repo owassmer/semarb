@@ -62,6 +62,7 @@ VALID_CONDUCTS = {
 }
 VALID_ROUNDING = {"down", "up", "halfUp", "halfEven"}
 VALID_LEG_COMBINE = {"sum", "product", "least", "greatest"}
+VALID_NORMALIZED_OPS = {"create", "cancel", "modify", "confirm", "preview"}
 
 
 def can_establish_whole(cov: dict[str, Any]) -> bool:
@@ -305,6 +306,25 @@ def decode_binary_header(fixture: dict[str, Any]) -> dict[str, Any]:
             out.update({"handshake": True, "serverVersion": int(parts[0]), "connectionTime": parts[1]})
         elif parts and parts[0].isdigit():
             out.update({"handshake": False, "msgId": int(parts[0]), "fields": parts})
+    elif enc == "binary":
+        if len(raw) >= 48 and fixture.get("channel") == "ntp/v4":
+            li = (raw[0] >> 6) & 0x03
+            vn = (raw[0] >> 3) & 0x07
+            mode = raw[0] & 0x07
+            stratum = raw[1]
+            root_delay, root_disp = struct.unpack_from("!iI", raw, 4)
+            orig_ts, recv_ts, xmit_ts = struct.unpack_from("!QQQ", raw, 24)
+            out.update({
+                "li": li,
+                "version": vn,
+                "mode": mode,
+                "stratum": stratum,
+                "rootDelay": root_delay,
+                "rootDispersion": root_disp,
+                "originTs": orig_ts,
+                "receiveTs": recv_ts,
+                "transmitTs": xmit_ts,
+            })
     if "decoded_wire_fields" in fixture:
         for k, v in fixture["decoded_wire_fields"].items():
             out.setdefault(k, v)
@@ -486,14 +506,45 @@ def main() -> int:
         check_scoped_name(c["clock"], f"world.clocks[{idx}]", errors)
         if c["precision"]["stepNs"] <= 0:
             errors.append(f"world.clocks[{idx}]: non-positive stepNs")
+    world_passages = 0
     for idx, mg in enumerate(world["marginGroups"]):
         check_scoped_name(mg["group"], f"world.marginGroups[{idx}]", errors)
         check_passage(mg["passage"], doc_bytes_by_sha, f"world.marginGroups[{idx}].passage", errors)
+        world_passages += 1
+    protocol_steps_checked = 0
     for idx, proto in enumerate(world["protocols"]):
         check_scoped_name(proto["protocol"], f"world.protocols[{idx}]", errors)
         check_passage(proto["passage"], doc_bytes_by_sha, f"world.protocols[{idx}].passage", errors)
+        world_passages += 1
         for sidx, st in enumerate(proto["steps"]):
             check_amount_expr_ast(st["validity"], f"world.protocols[{idx}].steps[{sidx}].validity", errors)
+            wb = st.get("wireBinding")
+            ctx = f"world.protocols[{idx}].steps[{sidx}].wireBinding"
+            if not isinstance(wb, dict):
+                errors.append(f"{ctx}: missing required wireBinding metadata")
+            else:
+                protocol_steps_checked += 1
+                if wb.get("normalizedOp") not in VALID_NORMALIZED_OPS:
+                    errors.append(f"{ctx}: invalid normalizedOp {wb.get('normalizedOp')!r}")
+                wl = wb.get("writesLog")
+                rw = wb.get("retryOnIndeterminateWrite")
+                if not isinstance(wl, bool) or not isinstance(rw, bool):
+                    errors.append(f"{ctx}: writesLog and retryOnIndeterminateWrite must be bool")
+                elif wl and rw:
+                    errors.append(f"{ctx}: log-writing step MUST NOT set retryOnIndeterminateWrite=true")
+                tr = wb.get("transport")
+                if not isinstance(tr, str) or not tr:
+                    errors.append(f"{ctx}: missing transport")
+                elif tr == "http1_tls":
+                    if not isinstance(wb.get("httpMethod"), str) or not wb["httpMethod"]:
+                        errors.append(f"{ctx}: http1_tls requires non-empty httpMethod")
+                    if not isinstance(wb.get("pathTemplate"), str) or not wb["pathTemplate"]:
+                        errors.append(f"{ctx}: http1_tls requires non-empty pathTemplate")
+                elif tr == "tws_tcp":
+                    if not isinstance(wb.get("twsMsgKind"), str) or not wb["twsMsgKind"]:
+                        errors.append(f"{ctx}: tws_tcp requires non-empty twsMsgKind")
+                check_passage(wb.get("bindingPassage"), doc_bytes_by_sha, f"{ctx}.bindingPassage", errors)
+                world_passages += 1
 
     prov_by_locator: dict[str, dict[str, Any]] = {}
     for idx, prov in enumerate(world["provisions"]):
@@ -592,6 +643,110 @@ def main() -> int:
     assert eval_amount_expr(ibkr_acc, {"stepField:qty": F(5), "stepField:limitPrice": F(60, 100), "param:fee_per_contract": F(2, 100), "accountBalance:USD": F(310, 100)}) == F(0)
     spec_checks += 1
 
+    # 3g. Kalshi direct-member $0.0001 signed balance-alignment + capped-rebate posting transition
+    #     (Sierra $0.981 200 x 0.01 ct witness: $1.9800 total debit vs $1.9647 single-fill debit)
+    #     and Kalshi FCM $0.01 worked examples from docs.kalshi.com/getting_started/fee_rounding.md.
+    k_post_direct = prov_by_locator[
+        "Fee Rounding — Direct Member Per-Fill $0.0001 Signed Balance-Alignment & Capped Rebate Posting Transition"
+    ]["content"]["conduct"]["amount"]
+    p_981 = F(981, 1000)
+    q_001 = F(1, 100)
+    acc = F(0)
+    total_debit = F(0)
+    for _ in range(200):
+        env_fill = {
+            "fillPrice": p_981,
+            "fillQty": q_001,
+            "fillMultiplier": F(1),
+            "param:fee_coeff": F(7, 100),
+            "param:revenue_sign": F(-1),
+            "slot:0": acc,
+        }
+        net_fee = eval_amount_expr(k_post_direct, env_fill)
+        # Per-fill: trade_fee=$0.000014, aligned_change=-$0.009900, rounding_fee=$0.000076,
+        # gross_fee=$0.000090 < $0.000100 => rebate=$0 on every single fill!
+        trade_fee = round_apply("up", F(1, 1000000), F(7, 100) * q_001 * p_981 * (F(1) - p_981))
+        raw_delta = -(p_981 * q_001) - trade_fee
+        aligned = round_apply("down", F(1, 10000), raw_delta)
+        rounding_fee = raw_delta - aligned
+        gross_fee = trade_fee + rounding_fee
+        rebate = round_apply("down", F(1, 10000), min(acc + rounding_fee, gross_fee))
+        assert rebate == F(0)
+        assert net_fee == F(90, 1000000)
+        acc = acc + rounding_fee - rebate
+        total_debit += p_981 * q_001 + net_fee
+    assert total_debit == F(198, 100)  # Exact $1.9800!
+    single_2ct_fee = eval_amount_expr(k_post_direct, {
+        "fillPrice": p_981,
+        "fillQty": F(2),
+        "fillMultiplier": F(1),
+        "param:fee_coeff": F(7, 100),
+        "param:revenue_sign": F(-1),
+        "slot:0": F(0),
+    })
+    assert F(2) * p_981 + single_2ct_fee == F(19647, 10000)  # Exact $1.9647 single-fill debit!
+
+    # FCM $0.01 worked example: signed revenue -$0.055 (0.1 ct @ $0.55), coeff chosen so model_fee=$0.00363825
+    k_post_fcm = prov_by_locator[
+        "Fee Rounding — FCM-Cleared Member Per-Fill $0.01 Signed Balance-Alignment & Capped Rebate Posting Transition"
+    ]["content"]["conduct"]["amount"]
+    # At P=0.55, C=0.1, P*(1-P)*C = 0.02475; coeff = 0.00363825 / 0.02475 = 0.147
+    fcm_net_fee = eval_amount_expr(k_post_fcm, {
+        "fillPrice": F(55, 100),
+        "fillQty": F(1, 10),
+        "fillMultiplier": F(1),
+        "param:fee_coeff": F(147, 1000),
+        "param:revenue_sign": F(-1),
+        "slot:0": F(0),
+    })
+    assert fcm_net_fee == F(5, 1000)  # $0.003639 + $0.001361 = $0.005 exact -> -$0.06 balance change!
+    # 3-fill rebate check: when prior accumulator is $0.008 and gross_fee is $0.012, rebate == $0.010!
+    fcm_rebated_fee = eval_amount_expr(k_post_fcm, {
+        "fillPrice": F(50, 100),
+        "fillQty": F(1),
+        "fillMultiplier": F(1),
+        "param:fee_coeff": F(48, 1000),  # model_fee = 0.048 * 0.25 = $0.012 -> raw_delta=-0.512 -> aligned=-0.52, rounding=$0.008, gross=$0.020
+        "param:revenue_sign": F(-1),
+        "slot:0": F(4, 1000),  # prior acc $0.004 + rounding $0.008 = $0.012 -> rebate $0.010 -> net $0.010!
+    })
+    assert fcm_rebated_fee == F(1, 100)
+    spec_checks += 1
+
+    # 3h. Coinbase Advanced Trade tiered fee + CDE BIP-20DEC30-CDE initial margin & hourly funding
+    cb_fee = prov_by_locator[
+        "Coinbase Advanced Trade Spot & Derivatives Tiered Maker/Taker Fee Law (Transaction Summary Attested Rates)"
+    ]["content"]["conduct"]["amount"]
+    assert eval_amount_expr(cb_fee, {"fillPrice": F(50000), "fillQty": F(1, 100), "param:tier_fee_rate": F(9, 1000)}) == F(45, 10)
+    assert eval_amount_expr(cb_fee, {"fillPrice": F(50000), "fillQty": F(1, 100), "param:tier_fee_rate": F(5, 1000)}) == F(25, 10)
+
+    cde_margin = prov_by_locator[
+        "Coinbase Derivatives (CDE) Initial Margin Admission (Intraday vs Overnight Margin Window)"
+    ]["content"]["conduct"]["shortfall"]
+    # Real BIP-20DEC30-CDE: 1 ct * 0.01 BTC * $46,825 * 0.100079 intraday = $46.86199175
+    exact_intraday = F(1) * F(1, 100) * F(46825) * F(100079, 1000000)
+    assert eval_amount_expr(cde_margin, {
+        "stepField:qty": F(1), "param:contract_size": F(1, 100), "stepField:limitPrice": F(46825),
+        "param:margin_rate": F(100079, 1000000), "accountBalance:USD": exact_intraday,
+    }) == F(0)
+    assert eval_amount_expr(cde_margin, {
+        "stepField:qty": F(1), "param:contract_size": F(1, 100), "stepField:limitPrice": F(46825),
+        "param:margin_rate": F(100079, 1000000), "accountBalance:USD": exact_intraday - F(1, 100),
+    }) == F(1, 100)
+    # Overnight margin rate 0.21025 > intraday 0.100079 -> same balance fails overnight admission!
+    assert eval_amount_expr(cde_margin, {
+        "stepField:qty": F(1), "param:contract_size": F(1, 100), "stepField:limitPrice": F(46825),
+        "param:margin_rate": F(21025, 100000), "accountBalance:USD": exact_intraday,
+    }) > F(0)
+
+    cde_funding = prov_by_locator[
+        "Coinbase Derivatives (CDE) Perpetual-Style Futures Hourly Funding Transfer"
+    ]["content"]["conduct"]["amount"]
+    assert eval_amount_expr(cde_funding, {
+        "fillQty": F(1), "param:contract_size": F(1, 100),
+        "param:index_price": F(4687103399, 100000), "param:funding_rate": F(3, 1000000),
+    }) == F(4687103399, 100000) * F(3, 100000000)
+    spec_checks += 1
+
     # 4. Load and validate establishes.json (1:1 SemArb.World.Establishes)
     est_doc = json.loads((ROWS_DIR / "establishes.json").read_text())
     rows = est_doc["rows"]
@@ -673,6 +828,12 @@ def main() -> int:
                 if fr not in field_roles:
                     errors.append(f"ROW {rid}.outputs[{oidx}]: unknown fieldRole {fr!r}")
             force = derive_force(r["origin"]["code"], tgt, rid, world["writerAttributions"])
+            if tgt.get("kind") == "publisherReport":
+                expected_force = "constitutive" if r["origin"]["code"] == tgt["publisher"]["code"] else "reportive"
+                if force != expected_force:
+                    errors.append(
+                        f"ROW {rid}.outputs[{oidx}]: publisherReport force mismatch: expected={expected_force} actual={force}"
+                    )
             if force == "reportive":
                 reportive_rows.append(rid)
 
@@ -687,22 +848,32 @@ def main() -> int:
             check_passage(p, doc_bytes_by_sha, f"{rid}.passages[{pidx}]", errors)
             total_passages += 1
 
-    # Verify derived forceOf sanity (wrong-system witness #6: ONLY relayed external reports derive reportive!)
-    expected_reportive_set = {
-        "kalshi.ws_v2.cfbenchmarks_1hz",
-        "kalshi.ws_v2.cfbenchmarks_5hz",
-        "kalshi.sbe.cfbenchmarks_5hz",
-        "kalshi.ws_v2.milestone_updated",
-    }
-    if set(reportive_rows) != expected_reportive_set:
-        errors.append(f"DERIVED FORCE MISMATCH: expected={sorted(expected_reportive_set)} actual={sorted(set(reportive_rows))}")
+    # Verify derived forceOf structurally (non-vacuous check: both relayed reportive AND direct
+    # constitutive publisher reports must be present; zero hardcoded row-ID lists!).
+    direct_pub_rows = [
+        r["rowId"]["code"]
+        for r in rows
+        for o in r.get("outputs") or []
+        if o["target"]["kind"] == "publisherReport" and r["origin"]["code"] == o["target"]["publisher"]["code"]
+    ]
+    relayed_pub_rows = [
+        r["rowId"]["code"]
+        for r in rows
+        for o in r.get("outputs") or []
+        if o["target"]["kind"] == "publisherReport" and r["origin"]["code"] != o["target"]["publisher"]["code"]
+    ]
+    if not relayed_pub_rows or not direct_pub_rows:
+        errors.append(f"DERIVED FORCE NON-VACUITY FAILED: direct={len(direct_pub_rows)} relayed={len(relayed_pub_rows)}")
+    if set(reportive_rows) != set(relayed_pub_rows):
+        errors.append(f"DERIVED FORCE MISMATCH: expected_relayed={sorted(set(relayed_pub_rows))} actual_reportive={sorted(set(reportive_rows))}")
 
-    # 5. Verify all 75 archived wire fixtures against canonical establishes.json (MECE unique match + positive types)
+    # 5. Verify ALL archived wire fixtures against canonical establishes.json (MECE unique match + positive types)
     enc_fixture_to_lean = {
         "json": "json",
         "sbe": "sbe",
         "tws_text": "twsText",
         "tws_proto": "twsProto",
+        "binary": "binary",
     }
     fixture_files = sorted(FIXTURES_DIR.rglob("*.json"))
     matched_by_row: dict[str, set[str]] = {rid: set() for rid in row_by_code}
@@ -804,9 +975,11 @@ def main() -> int:
         f"establishes_rows={len(rows)} "
         f"world_provisions={len(world['provisions'])} "
         f"world_protocols={len(world['protocols'])} "
-        f"verified_passages={total_passages} "
+        f"protocol_steps={protocol_steps_checked} "
+        f"verified_passages={total_passages + world_passages} "
         f"fixtures={len(fixture_files)} "
-        f"reportive_derived={len(reportive_rows)} "
+        f"reportive_derived={len(set(reportive_rows))} "
+        f"direct_publishers={len(set(direct_pub_rows))} "
         f"non_whole_protocols={len(cannot_whole_rows)} "
         f"spec_tests={spec_checks} "
         f"errors=0"

@@ -26,9 +26,10 @@ use dataset::clock::{
     compare_instants, ClockBridge, ClockDomain, Instant, TemporalOrder, TimePrecision,
 };
 use dataset::coverage::{
-    check_join_completeness, classify_sequence_span, CheckpointEvidence, ContinuityProof,
-    CoverageClaimId, CoverageState, JoinCompleteness, JoinScope, KeepClass, ProjectionSpec,
-    SequenceSpanReport, TimeWindow, WindowMembership, WriterCoverageBasis, TAPE_HELD_CHANNEL,
+    check_join_completeness, classify_sequence_span, CatalogSnapshotCoverage, CheckpointEvidence,
+    ContinuityProof, CoverageClaimId, CoverageState, JoinCompleteness, JoinScope, KeepClass,
+    ProjectionSpec, SequenceSpanReport, TimeWindow, WindowMembership, WriterCoverageBasis,
+    TAPE_HELD_CHANNEL,
 };
 use dataset::evaluator::{
     AssertionContent, AssertionForce, EstablishedAssertion, EvaluatedPermittedQuery,
@@ -38,15 +39,17 @@ use dataset::evaluator::{
 };
 use dataset::fold::{
     assert_no_posing_erased, verify_prefix_agreement, verify_reencoding_semantic_equivalence, Fold,
+    PermittedDatasetExporter,
 };
 use dataset::objects::{
-    AnswerSupport, AnswerType, AnswerValue, Assessment, Censoring, Dataset, Finality, Forecast,
-    ForecastId, OccurrenceId, OpenPremise, PosingId, Query, QueryId, SubjectId, ValidTimeTarget,
-    VersionRule,
+    AnswerSupport, AnswerType, AnswerValue, Assessment, CausalEvaluationRole, Censoring, Dataset,
+    DecisionPopulation, Finality, Forecast, ForecastId, HistoricalReplayForecast, OccurrenceId,
+    OpenPremise, PosingId, PosingIssuance, Query, QueryId, RecordedForecastIssuance, SubjectId,
+    ValidTimeTarget, VersionRule,
 };
 use dataset::permission::{
-    project_permitted_prefix, verify_factored_composition, CompositionLineage, InformationTerm,
-    RecordClearance,
+    project_permitted_prefix, verify_factored_composition, AvailabilityTracker, CompositionLineage,
+    FlushUsabilityStatus, InformationTerm, RecordClearance,
 };
 use dataset::rat::ExactRat;
 use dataset::scoring::{
@@ -55,6 +58,8 @@ use dataset::scoring::{
     CapitalRecovery, EconomicAssessment, EscrowEProcess, EvidenceGrade, JointNullAtom,
     LikelihoodKlBallCertificate, NullLawCheck, OutcomePayoffRule, PayoffSchedule,
     PublishedPriceBaseline, ScheduleNullAtom, ScheduleNullLaw, ScoredUnit, TicketId, TicketOpening,
+    TrajectoryConditioningPredicate, TrajectoryCredalLaw, TrajectoryLawTransportCertificate,
+    TrajectoryOutcome,
 };
 use dataset::DatasetError;
 use tape::record::{
@@ -271,18 +276,18 @@ impl RestrictedAssessor for SpecRestrictedAssessor {
         let mut evidence_projected_indices = Vec::new();
 
         for a in permitted_view.entries() {
-            if &a.subject != target_subject {
+            if a.subject() != target_subject {
                 continue;
             }
             if a.force() != AssertionForce::Constitutive {
                 continue;
             }
             if matches!(posing.version_rule, VersionRule::FixedAtInputCut)
-                && a.exposed_at_permitted_step > posing_permitted_step
+                && a.exposed_at_permitted_step() > posing_permitted_step
             {
                 continue;
             }
-            if a.row_id != "pmus.settlement.v1" {
+            if a.row_id() != "pmus.settlement.v1" {
                 continue;
             }
             if let AssertionContent::Settlement {
@@ -290,12 +295,12 @@ impl RestrictedAssessor for SpecRestrictedAssessor {
                 is_preliminary,
                 payout,
                 ..
-            } = a.content
+            } = *a.content()
             {
                 match is_preliminary {
                     Some(true) => {
-                        preliminary = Some((payout, a.projected_index));
-                        evidence_projected_indices.push(a.projected_index);
+                        preliminary = Some((payout, a.projected_index()));
+                        evidence_projected_indices.push(a.projected_index());
                     }
                     Some(false) => {
                         let licensed = if self.require_both_pmus_conditions {
@@ -304,8 +309,8 @@ impl RestrictedAssessor for SpecRestrictedAssessor {
                             true
                         };
                         if licensed {
-                            finals.push((payout, a.projected_index));
-                            evidence_projected_indices.push(a.projected_index);
+                            finals.push((payout, a.projected_index()));
+                            evidence_projected_indices.push(a.projected_index());
                         }
                     }
                     None => {}
@@ -426,11 +431,11 @@ impl PosingRule for TriggerPosingRule {
     ) -> Result<Vec<PosingProposal>, DatasetError> {
         let mut out = Vec::new();
         for a in permitted_view.newly_visible() {
-            if a.row_id == "pmus.posing_trigger.v1"
+            if a.row_id() == "pmus.posing_trigger.v1"
                 && matches!(
-                    a.content,
+                    a.content(),
                     AssertionContent::Trigger {
-                        ref trigger_kind, ..
+                        trigger_kind, ..
                     } if trigger_kind == "pose_settlement"
                 )
             {
@@ -441,13 +446,13 @@ impl PosingRule for TriggerPosingRule {
                     query: Query {
                         id: QueryId(id.0),
                         schema_kind: "settlement_value".to_owned(),
-                        subjects: vec![a.subject.clone()],
+                        subjects: vec![a.subject().clone()],
                         answer_type: AnswerType::GradedRational {
                             unit: "usd_per_contract".to_owned(),
                         },
                         target: ValidTimeTarget::Determination {
                             horizon_end: None,
-                            authority_namespace: a.authority.clone(),
+                            authority_namespace: a.authority().to_owned(),
                         },
                     },
                     version_rule: VersionRule::GoverningTargetAtEvaluation {
@@ -555,11 +560,11 @@ fn meaning_perturbed_row_and_conflict_readback_controls() {
         f_one.step_record(r).expect("one");
     }
     assert_eq!(
-        f_zero.permitted_view().entries()[1].row_id,
+        f_zero.permitted_view().entries()[1].row_id(),
         "pmus.settlement.v1"
     );
     assert_eq!(
-        f_one.permitted_view().entries()[1].row_id,
+        f_one.permitted_view().entries()[1].row_id(),
         "pmus.settlement.v1"
     );
     assert_ne!(
@@ -988,17 +993,17 @@ fn permitted_information_fold_gating_unmarked_imports_and_source_distinction() {
     let sim_subjects: Vec<&str> = sim_view
         .entries()
         .iter()
-        .map(|e| e.subject.key.as_str())
+        .map(|e| e.subject().key.as_str())
         .collect();
     assert_eq!(
         sim_subjects,
         vec!["rfq-sim", "mkt-a1", "mkt-a2", "rfq-sim"],
         "simultaneous imported flush must emit [release(B), A1, A2, B] identically!"
     );
-    assert_eq!(sim_view.entries()[0].row_id, "pmus.rfq_closure.v1");
-    assert_eq!(sim_view.entries()[1].row_id, "pmus.posing_trigger.v1");
-    assert_eq!(sim_view.entries()[2].row_id, "pmus.posing_trigger.v1");
-    assert_eq!(sim_view.entries()[3].row_id, "pmus.raw_observation.v1");
+    assert_eq!(sim_view.entries()[0].row_id(), "pmus.rfq_closure.v1");
+    assert_eq!(sim_view.entries()[1].row_id(), "pmus.posing_trigger.v1");
+    assert_eq!(sim_view.entries()[2].row_id(), "pmus.posing_trigger.v1");
+    assert_eq!(sim_view.entries()[3].row_id(), "pmus.raw_observation.v1");
 
     let (cold_sim_raw, _) = project_permitted_prefix(
         term.clone(),
@@ -1083,7 +1088,7 @@ fn permitted_information_fold_gating_unmarked_imports_and_source_distinction() {
             let mut out = Vec::new();
             if permitted_view.permitted_step() % 2 == 1 {
                 for a in permitted_view.newly_visible() {
-                    if a.row_id == "pmus.posing_trigger.v1" {
+                    if a.row_id() == "pmus.posing_trigger.v1" {
                         let id = PosingId(*next_posing_id);
                         *next_posing_id += 1;
                         out.push(PosingProposal {
@@ -1091,13 +1096,13 @@ fn permitted_information_fold_gating_unmarked_imports_and_source_distinction() {
                             query: Query {
                                 id: QueryId(id.0),
                                 schema_kind: "settlement_value".to_owned(),
-                                subjects: vec![a.subject.clone()],
+                                subjects: vec![a.subject().clone()],
                                 answer_type: AnswerType::GradedRational {
                                     unit: "usd_per_contract".to_owned(),
                                 },
                                 target: ValidTimeTarget::Determination {
                                     horizon_end: None,
-                                    authority_namespace: a.authority.clone(),
+                                    authority_namespace: a.authority().to_owned(),
                                 },
                             },
                             version_rule: VersionRule::GoverningTargetAtEvaluation {
@@ -1184,12 +1189,12 @@ fn permitted_information_fold_gating_unmarked_imports_and_source_distinction() {
     let fold_subjects: Vec<&str> = view_order
         .entries()
         .iter()
-        .map(|e| e.subject.key.as_str())
+        .map(|e| e.subject().key.as_str())
         .collect();
     assert_eq!(fold_subjects, vec!["mkt-a", "rfq-b", "rfq-b"]);
-    assert_eq!(view_order.entries()[0].row_id, "pmus.posing_trigger.v1");
-    assert_eq!(view_order.entries()[1].row_id, "pmus.rfq_closure.v1");
-    assert_eq!(view_order.entries()[2].row_id, "pmus.raw_observation.v1");
+    assert_eq!(view_order.entries()[0].row_id(), "pmus.posing_trigger.v1");
+    assert_eq!(view_order.entries()[1].row_id(), "pmus.rfq_closure.v1");
+    assert_eq!(view_order.entries()[2].row_id(), "pmus.raw_observation.v1");
 
     // --- Sierra 08cdd4e Probe S1b: Coverage transition updates permitted_step, projection_digest,
     //     and exposes full `(ProjectionSpec, TimeWindow, PermittedCheckpointSummary)`!
@@ -1879,6 +1884,8 @@ fn clock_precision_overlap_and_unbridged_domains() {
     assert_eq!(
         compare_instants(&det, &host_receipt, &[bridge]),
         TemporalOrder::StrictlyBefore {
+            min_gap_ns: 3_950_000_001,
+            max_gap_ns: 5_050_000_000,
             evidence_seqs: vec![Seq(12)]
         }
     );
@@ -2188,9 +2195,11 @@ fn three_claim_scoring_schedule_bound_escrow_and_exact_rat_256bit() {
         "d=1/8 gives 2*d^2 = 1/32 >= 1/40 -> valid outer Pinsker radius!"
     );
 
-    // LikelihoodKlBallCertificate requires T>0, min_likelihood>0, and rho >= (ln_hi(1/alpha)+R)/T.
-    assert!(LikelihoodKlBallCertificate::verified(
-        0,
+    // LikelihoodKlBallCertificate is sealed to observation-level verification ONLY (`sierra-a399a10` §3):
+    // refuses empty observations and too-small rho, and records exact verified empirical rate + digest.
+    assert!(LikelihoodKlBallCertificate::verified_from_observations(
+        &[],
+        &[],
         half,
         ExactRat::ZERO,
         ExactRat::new(1, 20).expect("0.05"),
@@ -2199,27 +2208,34 @@ fn three_claim_scoring_schedule_bound_escrow_and_exact_rat_256bit() {
         "pop"
     )
     .is_err());
-    assert!(LikelihoodKlBallCertificate::verified(
-        200,
-        ExactRat::new(1, 10).expect("0.1"),
-        ExactRat::from_int(1),
+    let yes200 = vec![true; 200];
+    let pred200 = vec![ExactRat::new(99, 100).expect("0.99"); 200];
+    assert!(LikelihoodKlBallCertificate::verified_from_observations(
+        &yes200,
+        &pred200,
+        ExactRat::new(99, 100).expect("0.99"),
+        ExactRat::from_int(3),
         ExactRat::new(1, 20).expect("0.05"),
         ExactRat::new(1, 1000).expect("too small"),
         "scope",
         "pop"
     )
     .is_err());
-    let cert = LikelihoodKlBallCertificate::verified(
-        200,
-        ExactRat::new(1, 10).expect("0.1"),
-        ExactRat::from_int(1),
+    let cert = LikelihoodKlBallCertificate::verified_from_observations(
+        &yes200,
+        &pred200,
+        ExactRat::new(99, 100).expect("0.99"),
+        ExactRat::from_int(3),
         ExactRat::new(1, 20).expect("0.05"),
-        ExactRat::new(1, 40).expect("1/40 >= (ln(20)+1)/200 ≈ 0.01998"),
+        ExactRat::new(1, 20).expect("1/20 >= (ln(20)+3)/200 ≈ 0.03"),
         "kalshi.15m",
         "oos_pop",
     )
-    .expect("valid KL-ball certificate");
-    assert_eq!(cert.kl_radius_upper_rho, rho);
+    .expect("valid obs-verified KL-ball certificate");
+    assert!(cert.is_observation_verified());
+    assert_eq!(cert.empirical_yes_rate(), ExactRat::ONE);
+    assert_eq!(cert.cand_yes_prob(), ExactRat::new(99, 100).expect("0.99"));
+    assert_ne!(cert.observations_digest(), Digest([0u8; 32]));
 
     // Exact witness: empirical (1/2, 1/2), candidate (3/5, 2/5) at rho = 1/40 -> D_KL < 1/40,
     // so certified outer enclosure MUST strictly contain 3/5 (while additive 1/2 + 1/40 drops it)!
@@ -2290,7 +2306,13 @@ fn three_claim_scoring_schedule_bound_escrow_and_exact_rat_256bit() {
         "pop",
     )
     .expect("surviving obs-verified KL cert");
-    assert_eq!(obs_cert.sample_count_t, 4);
+    assert_eq!(obs_cert.sample_count_t(), 4);
+    assert!(obs_cert.is_observation_verified());
+    assert_eq!(
+        obs_cert.empirical_yes_rate(),
+        ExactRat::new(3, 4).expect("3/4")
+    );
+    assert_eq!(obs_cert.cand_yes_prob(), ExactRat::new(3, 4).expect("3/4"));
 }
 
 #[test]
@@ -2402,4 +2424,962 @@ fn reencoding_preserves_semantic_assessments_including_censoring() {
         &[PosingId(1)]
     )
     .is_err());
+}
+
+#[test]
+fn wave1_sierra_a399a10_controls_clock_auth_transform_posing_exporter_and_transport() {
+    // --- Control A: Multi-hop acyclic clock-bridge composition + exact `+100s` shifted-clock gap! ---
+    let clk_a = ClockDomain::OriginClock {
+        origin: "kalshi".to_owned(),
+        clock_name: "ws_ms".to_owned(),
+    };
+    let clk_mid = ClockDomain::HostWallUtc {
+        host: "desk-host".to_owned(),
+    };
+    let clk_b = ClockDomain::OriginClock {
+        origin: "pmus".to_owned(),
+        clock_name: "shifted_plus_100s".to_owned(),
+    };
+    let bridges = vec![
+        // Exact 2-hop chain `A -> Mid (+40s) -> B (+60s)` => exact `+100s` total (width 0).
+        ClockBridge {
+            from_domain: clk_a.clone(),
+            to_domain: clk_mid.clone(),
+            min_offset_ns: 40_000_000_000,
+            max_offset_ns: 40_000_000_000,
+            evidence_seqs: vec![Seq(3)],
+        },
+        ClockBridge {
+            from_domain: clk_mid,
+            to_domain: clk_b.clone(),
+            min_offset_ns: 60_000_000_000,
+            max_offset_ns: 60_000_000_000,
+            evidence_seqs: vec![Seq(5)],
+        },
+        // Wider 1-hop bridge `[+95s, +105s]` MUST lose to the tighter 2-hop path!
+        ClockBridge {
+            from_domain: clk_a.clone(),
+            to_domain: clk_b.clone(),
+            min_offset_ns: 95_000_000_000,
+            max_offset_ns: 105_000_000_000,
+            evidence_seqs: vec![Seq(9)],
+        },
+    ];
+    let t0_a = Instant {
+        domain: clk_a.clone(),
+        value_ns: 10_000_000_000,
+        precision: TimePrecision::Nanoseconds,
+    };
+    let t12_a = Instant {
+        domain: clk_a,
+        value_ns: 22_000_000_000,
+        precision: TimePrecision::Nanoseconds,
+    };
+    let t12_b = Instant {
+        domain: clk_b.clone(),
+        value_ns: 122_000_000_000,
+        precision: TimePrecision::Nanoseconds,
+    };
+    let t0_b = Instant {
+        domain: clk_b,
+        value_ns: 110_000_000_000,
+        precision: TimePrecision::Nanoseconds,
+    };
+    assert_eq!(
+        compare_instants(&t0_a, &t12_a, &bridges),
+        TemporalOrder::StrictlyBefore {
+            min_gap_ns: 12_000_000_000,
+            max_gap_ns: 12_000_000_000,
+            evidence_seqs: Vec::new(),
+        }
+    );
+    assert_eq!(
+        compare_instants(&t0_a, &t12_b, &bridges),
+        TemporalOrder::StrictlyBefore {
+            min_gap_ns: 12_000_000_000,
+            max_gap_ns: 12_000_000_000,
+            evidence_seqs: vec![Seq(3), Seq(5)],
+        }
+    );
+    assert_eq!(
+        compare_instants(&t12_b, &t0_a, &bridges),
+        TemporalOrder::StrictlyAfter {
+            min_gap_ns: 12_000_000_000,
+            max_gap_ns: 12_000_000_000,
+            evidence_seqs: vec![Seq(3), Seq(5)],
+        }
+    );
+    assert_eq!(
+        compare_instants(&t0_a, &t0_b, &bridges),
+        TemporalOrder::ExactEqual {
+            evidence_seqs: vec![Seq(3), Seq(5)],
+        }
+    );
+
+    // --- Control B: Imported flush-request marker vs attested flush-completion usability! ---
+    let mut avail = AvailabilityTracker::default();
+    let imp_began = Record {
+        seq: Seq(0),
+        at: stamp(1_796_600_000, 1_000),
+        what: What::Began(Run {
+            process: 67_618,
+            monotonic_clock: tape::jsonl::MONOTONIC_CLOCK.to_owned(),
+            identity: Identity::Imported {
+                format: tape::jsonl::FORMAT.to_owned(),
+            },
+        }),
+    };
+    let imp_mark = Record {
+        seq: Seq(2),
+        at: stamp(1_796_600_010, 2_000),
+        what: What::Stated {
+            run: RunId(Seq(0)),
+            channel: tape::import::AVAILABLE.to_owned(),
+            bytes: Vec::new(),
+        },
+    };
+    avail.observe_record(&imp_began);
+    avail.observe_record(&imp_mark);
+    // Without attested lag, flush-request wall_ns CANNOT certify flush completion!
+    assert!(matches!(
+        avail.flush_usability_status(RunId(Seq(0)), Seq(1)),
+        FlushUsabilityStatus::ImportedFlushRequestOnly { .. }
+    ));
+    assert_eq!(
+        avail.earliest_completed_wall_ns(RunId(Seq(0)), Seq(1)),
+        None
+    );
+    assert!(!avail.is_flush_completed_by_wall_ns(
+        RunId(Seq(0)),
+        Seq(1),
+        1_796_600_010 * 1_000_000_000
+    ));
+    // With attested 15s max lag, completion holds at `marker_wall_ns + 15s`, NOT before!
+    avail.attested_lag_ns_by_pid.insert(67_618, 15_000_000_000);
+    assert!(!avail.is_flush_completed_by_wall_ns(
+        RunId(Seq(0)),
+        Seq(1),
+        1_796_600_024 * 1_000_000_000
+    ));
+    assert!(avail.is_flush_completed_by_wall_ns(
+        RunId(Seq(0)),
+        Seq(1),
+        1_796_600_025 * 1_000_000_000
+    ));
+
+    // --- Control C & D: `What::Began` & non-constitutive force refused for auth/transform;
+    //     conflicting transform refused atomically; valid auth/transform preserved under restrict_to_cut! ---
+    struct AuthTransformEval {
+        emit_on_began: bool,
+        reportive_auth: bool,
+    }
+    impl RawRecordEvaluator for AuthTransformEval {
+        fn version_digest(&self) -> Digest {
+            Digest::of(b"auth-transform-eval-v1")
+        }
+
+        fn evaluate_record(
+            &self,
+            record: &Record,
+            _run: Option<&Run>,
+            _stream: Option<&Opened>,
+            next_cut: Cut,
+        ) -> Result<Vec<EstablishedAssertion>, DatasetError> {
+            match &record.what {
+                What::Began(_) if self.emit_on_began => Ok(vec![EstablishedAssertion {
+                    record_seq: record.seq,
+                    available_at: next_cut.next,
+                    row_id: "bad.began.auth".to_owned(),
+                    content: AssertionContent::WeightActivationAuthorization {
+                        bundle_digest: Digest::of(b"bundle-v1"),
+                        authorized_scope: "live.all".to_owned(),
+                        authorization_digest: Digest::of(b"auth-1"),
+                    },
+                    occurrence_id: None,
+                    revision_key: None,
+                    permitted_source_instant: None,
+                    authority: "desk.governance".to_owned(),
+                    target_mechanism_writer: "desk.governance".to_owned(),
+                    stratum: ProvenanceStratum::CorpusDecl,
+                    lineage: vec!["desk.governance".to_owned()],
+                    subject: SubjectId::new("model", "bundle-v1"),
+                    arrival: None,
+                    releases_condition: None,
+                }]),
+                What::Stated { channel, bytes, .. } if channel == "desk/auth" => {
+                    let target = if self.reportive_auth {
+                        "other.authority"
+                    } else {
+                        "desk.governance"
+                    };
+                    Ok(vec![EstablishedAssertion {
+                        record_seq: record.seq,
+                        available_at: next_cut.next,
+                        row_id: "desk.weight_auth".to_owned(),
+                        content: AssertionContent::WeightActivationAuthorization {
+                            bundle_digest: Digest::of(b"bundle-v1"),
+                            authorized_scope: String::from_utf8_lossy(bytes).into_owned(),
+                            authorization_digest: Digest::of(bytes),
+                        },
+                        occurrence_id: None,
+                        revision_key: None,
+                        permitted_source_instant: None,
+                        authority: "desk.governance".to_owned(),
+                        target_mechanism_writer: target.to_owned(),
+                        stratum: ProvenanceStratum::CorpusDecl,
+                        lineage: vec!["desk.governance".to_owned()],
+                        subject: SubjectId::new("model", "bundle-v1"),
+                        arrival: None,
+                        releases_condition: None,
+                    }])
+                }
+                What::Stated { channel, bytes, .. } if channel == "desk/transform" => {
+                    let out_dig = Digest::of(bytes);
+                    Ok(vec![EstablishedAssertion {
+                        record_seq: record.seq,
+                        available_at: next_cut.next,
+                        row_id: "desk.transform_att".to_owned(),
+                        content: AssertionContent::TransformAttestation {
+                            encoder_digest: Digest::of(b"bge-small-fp16"),
+                            payload_digest: Digest::of(b"rule-doc-1"),
+                            output_blocks_digest: out_dig,
+                            transform_digest: Digest::of(&[out_dig.0, [7u8; 32]].concat()),
+                        },
+                        occurrence_id: None,
+                        revision_key: None,
+                        permitted_source_instant: None,
+                        authority: "desk.encoder".to_owned(),
+                        target_mechanism_writer: "desk.encoder".to_owned(),
+                        stratum: ProvenanceStratum::CorpusDecl,
+                        lineage: vec!["desk.encoder".to_owned()],
+                        subject: SubjectId::new("source", "rule-doc-1"),
+                        arrival: None,
+                        releases_condition: None,
+                    }])
+                }
+                What::Stated { channel, bytes, .. } if channel == "desk/forecast" => {
+                    let fid = if bytes == b"pre_det" {
+                        ForecastId(101)
+                    } else {
+                        ForecastId(102)
+                    };
+                    let target = if self.reportive_auth {
+                        "other.authority"
+                    } else {
+                        "desk.model"
+                    };
+                    Ok(vec![EstablishedAssertion {
+                        record_seq: record.seq,
+                        available_at: next_cut.next,
+                        row_id: "desk.forecast_issuance".to_owned(),
+                        content: AssertionContent::ForecastIssuance {
+                            posing_id: PosingId(1),
+                            forecast_id: fid,
+                            model_bundle_digest: Digest::of(b"bundle-v1"),
+                            scope_id: "scope.all".to_owned(),
+                            predicted_answer: AnswerValue::Distribution(vec![
+                                ("full_hedge".to_owned(), ExactRat::new(1, 2).expect("1/2")),
+                                ("partial_fill".to_owned(), ExactRat::new(1, 4).expect("1/4")),
+                                ("hedge_miss".to_owned(), ExactRat::new(1, 4).expect("1/4")),
+                            ]),
+                            credal_family_digest: Digest::of(b"credal-family-k-v1"),
+                            lineage_digest: Digest::of(bytes),
+                        },
+                        occurrence_id: None,
+                        revision_key: None,
+                        permitted_source_instant: None,
+                        authority: "desk.model".to_owned(),
+                        target_mechanism_writer: target.to_owned(),
+                        stratum: ProvenanceStratum::CorpusDecl,
+                        lineage: vec!["desk.model".to_owned()],
+                        subject: SubjectId::new("market", "mkt-1"),
+                        arrival: None,
+                        releases_condition: None,
+                    }])
+                }
+                What::Received { frame, .. } => {
+                    let s = String::from_utf8_lossy(&frame.bytes);
+                    if s == "OBS:mkt-1" {
+                        Ok(vec![EstablishedAssertion {
+                            record_seq: record.seq,
+                            available_at: next_cut.next,
+                            row_id: "kalshi.book".to_owned(),
+                            content: AssertionContent::OrderBookSnapshot {
+                                bids: vec![(
+                                    ExactRat::new(48, 100).expect("0.48"),
+                                    ExactRat::from_int(10),
+                                )],
+                                asks: vec![(
+                                    ExactRat::new(52, 100).expect("0.52"),
+                                    ExactRat::from_int(12),
+                                )],
+                                unit: "usd_yes".to_owned(),
+                            },
+                            occurrence_id: None,
+                            revision_key: None,
+                            permitted_source_instant: None,
+                            authority: "kalshi".to_owned(),
+                            target_mechanism_writer: "kalshi".to_owned(),
+                            stratum: ProvenanceStratum::RecordObs,
+                            lineage: vec!["kalshi.ws".to_owned()],
+                            subject: SubjectId::new("market", "mkt-1"),
+                            arrival: None,
+                            releases_condition: None,
+                        }])
+                    } else if s == "REF:BTC" {
+                        Ok(vec![EstablishedAssertion {
+                            record_seq: record.seq,
+                            available_at: next_cut.next,
+                            row_id: "coinbase.spot".to_owned(),
+                            content: AssertionContent::ReferenceQuote {
+                                value: ExactRat::from_int(90_000),
+                                unit: "usd".to_owned(),
+                                metric_kind: "spot_mid".to_owned(),
+                            },
+                            occurrence_id: None,
+                            revision_key: None,
+                            permitted_source_instant: None,
+                            authority: "coinbase".to_owned(),
+                            target_mechanism_writer: "coinbase".to_owned(),
+                            stratum: ProvenanceStratum::RecordObs,
+                            lineage: vec!["coinbase.ws".to_owned()],
+                            subject: SubjectId::new("reference", "BTC-USD"),
+                            arrival: None,
+                            releases_condition: None,
+                        }])
+                    } else if s == "POSE:mkt-1" {
+                        Ok(vec![EstablishedAssertion {
+                            record_seq: record.seq,
+                            available_at: next_cut.next,
+                            row_id: "pmus.posing_trigger.v1".to_owned(),
+                            content: AssertionContent::Trigger {
+                                trigger_kind: "pose_settlement".to_owned(),
+                                payload_digest: Digest::of(&frame.bytes),
+                            },
+                            occurrence_id: None,
+                            revision_key: None,
+                            permitted_source_instant: None,
+                            authority: "kalshi".to_owned(),
+                            target_mechanism_writer: "kalshi".to_owned(),
+                            stratum: ProvenanceStratum::RecordObs,
+                            lineage: vec!["desk.pose".to_owned()],
+                            subject: SubjectId::new("market", "mkt-1"),
+                            arrival: None,
+                            releases_condition: None,
+                        }])
+                    } else if s == "SETTLE:mkt-1:1" {
+                        Ok(vec![EstablishedAssertion {
+                            record_seq: record.seq,
+                            available_at: next_cut.next,
+                            row_id: "pmus.settlement.v1".to_owned(),
+                            content: AssertionContent::Settlement {
+                                method: "EVENT_TIER_1".to_owned(),
+                                is_preliminary: Some(false),
+                                payout: ExactRat::ONE,
+                                unit: "usd_per_contract".to_owned(),
+                            },
+                            occurrence_id: None,
+                            revision_key: None,
+                            permitted_source_instant: None,
+                            authority: "kalshi".to_owned(),
+                            target_mechanism_writer: "kalshi".to_owned(),
+                            stratum: ProvenanceStratum::RecordObs,
+                            lineage: vec!["kalshi.settlement".to_owned()],
+                            subject: SubjectId::new("market", "mkt-1"),
+                            arrival: None,
+                            releases_condition: None,
+                        }])
+                    } else {
+                        Ok(Vec::new())
+                    }
+                }
+                What::Began(_)
+                | What::Stopped { .. }
+                | What::Opened(_)
+                | What::Sent { .. }
+                | What::Ended { .. }
+                | What::Stated { .. } => Ok(Vec::new()),
+            }
+        }
+    }
+
+    let assessor = SpecRestrictedAssessor::strict();
+    let rec_began = Record {
+        seq: Seq(0),
+        at: stamp(1_796_600_000, 1_000),
+        what: What::Began(at_receipt_run(42)),
+    };
+    // 1. `What::Began` MUST NOT establish a WeightActivationAuthorization!
+    let bad_began_eval = AuthTransformEval {
+        emit_on_began: true,
+        reportive_auth: false,
+    };
+    let mut bad_fold = Fold::unrestricted(&bad_began_eval, &assessor, &TriggerPosingRule);
+    assert!(bad_fold.step_record(&rec_began).is_err());
+    assert_eq!(bad_fold.cut(), Cut::empty());
+
+    // 2. Non-constitutive (reportive) force MUST NOT establish a WeightActivationAuthorization!
+    let rep_eval = AuthTransformEval {
+        emit_on_began: false,
+        reportive_auth: true,
+    };
+    let mut rep_fold = Fold::unrestricted(&rep_eval, &assessor, &TriggerPosingRule);
+    rep_fold.step_record(&rec_began).expect("began");
+    let rec_auth = Record {
+        seq: Seq(1),
+        at: stamp(1_796_600_001, 2_000),
+        what: What::Stated {
+            run: RunId(Seq(0)),
+            channel: "desk/auth".to_owned(),
+            bytes: b"scope.all".to_vec(),
+        },
+    };
+    assert!(rep_fold.step_record(&rec_auth).is_err());
+    assert_eq!(rep_fold.cut().next, Seq(1));
+
+    // 3. Valid constitutive auth + transform + book/ref/pose stream through PermittedDatasetExporter!
+    let ok_eval = AuthTransformEval {
+        emit_on_began: false,
+        reportive_auth: false,
+    };
+    let records = vec![
+        rec_began.clone(),
+        rec_auth.clone(),
+        Record {
+            seq: Seq(2),
+            at: stamp(1_796_600_002, 3_000),
+            what: What::Stated {
+                run: RunId(Seq(0)),
+                channel: "desk/transform".to_owned(),
+                bytes: b"blocks-v1".to_vec(),
+            },
+        },
+        Record {
+            seq: Seq(3),
+            at: stamp(1_796_600_003, 4_000),
+            what: What::Opened(Opened {
+                run: RunId(Seq(0)),
+                origin: "kalshi".to_owned(),
+                channel: "ws/v2".to_owned(),
+                carried: Carried::Unstated,
+            }),
+        },
+        Record {
+            seq: Seq(4),
+            at: stamp(1_796_600_010, 5_000),
+            what: What::Received {
+                stream: StreamId(Seq(3)),
+                frame: Frame {
+                    kind: tape::import::TEXT,
+                    bytes: b"OBS:mkt-1".to_vec(),
+                },
+            },
+        },
+        Record {
+            seq: Seq(5),
+            at: stamp(1_796_600_012, 6_000),
+            what: What::Received {
+                stream: StreamId(Seq(3)),
+                frame: Frame {
+                    kind: tape::import::TEXT,
+                    bytes: b"REF:BTC".to_vec(),
+                },
+            },
+        },
+        Record {
+            seq: Seq(6),
+            at: stamp(1_796_600_040, 7_000),
+            what: What::Received {
+                stream: StreamId(Seq(3)),
+                frame: Frame {
+                    kind: tape::import::TEXT,
+                    bytes: b"POSE:mkt-1".to_vec(),
+                },
+            },
+        },
+        // Pre-determination constitutive forecast issuance (`seq = 7`, cut = 8 < det_cut = 9)
+        Record {
+            seq: Seq(7),
+            at: stamp(1_796_600_045, 8_000),
+            what: What::Stated {
+                run: RunId(Seq(0)),
+                channel: "desk/forecast".to_owned(),
+                bytes: b"pre_det".to_vec(),
+            },
+        },
+        // Settlement determination (`seq = 8`, cut = 9)
+        Record {
+            seq: Seq(8),
+            at: stamp(1_796_600_060, 9_000),
+            what: What::Received {
+                stream: StreamId(Seq(3)),
+                frame: Frame {
+                    kind: tape::import::TEXT,
+                    bytes: b"SETTLE:mkt-1:1".to_vec(),
+                },
+            },
+        },
+        // Post-determination forecast issuance (`seq = 9`, cut = 10 > det_cut = 9 -> MUST be refused!)
+        Record {
+            seq: Seq(9),
+            at: stamp(1_796_600_070, 10_000),
+            what: What::Stated {
+                run: RunId(Seq(0)),
+                channel: "desk/forecast".to_owned(),
+                bytes: b"post_det".to_vec(),
+            },
+        },
+    ];
+
+    let fold_exp = Fold::unrestricted(&ok_eval, &assessor, &TriggerPosingRule);
+    let mut exporter = PermittedDatasetExporter::new(fold_exp, records.iter().cloned().map(Ok));
+    let mut batches = Vec::new();
+    while let Some(batch) = exporter.next_transition().expect("export step") {
+        // Record the establishing assessment right at the settlement cut (`seq = 8`, cut = 9)!
+        if batch.tape_cut.next == Seq(9) {
+            let det_assess = exporter
+                .fold_mut()
+                .assess_at_current_cut(PosingId(1), None, None)
+                .expect("assess determination");
+            assert!(matches!(
+                det_assess.support,
+                AnswerSupport::Established { .. }
+            ));
+        }
+        batches.push(batch);
+    }
+    assert_eq!(batches.len(), records.len());
+
+    // Direct Fold must match PermittedDatasetExporter's projection_digest bit-for-bit!
+    let mut direct_fold = Fold::unrestricted(&ok_eval, &assessor, &TriggerPosingRule);
+    for r in &records {
+        direct_fold.step_record(r).expect("direct step");
+    }
+    assert_eq!(
+        exporter.fold().permitted_view().projection_digest(),
+        direct_fold.permitted_view().projection_digest()
+    );
+
+    // Check recorded auth & transform & prefix restriction!
+    let ds = exporter.fold().dataset();
+    let rec_auth_row = ds
+        .recorded_authorization(Seq(1))
+        .expect("recorded auth at seq 1");
+    assert_eq!(rec_auth_row.bundle_digest(), Digest::of(b"bundle-v1"));
+    assert_eq!(rec_auth_row.authorized_scope(), "scope.all");
+    let cut_before_auth = ds.authenticated_cut_at(Seq(1)).expect("cut 1");
+    assert!(ds
+        .restrict_to_cut(cut_before_auth)
+        .expect("restrict 1")
+        .recorded_authorization(Seq(1))
+        .is_none());
+    assert_eq!(
+        ds.verified_transform_output_digest(
+            Digest::of(b"bge-small-fp16"),
+            Digest::of(b"rule-doc-1")
+        ),
+        Some(Digest::of(b"blocks-v1"))
+    );
+
+    // Conflicting transform for the SAME `(encoder, payload)` with DIFFERENT output MUST fail atomically!
+    let pre_cut = direct_fold.cut();
+    let conflicting_transform = Record {
+        seq: Seq(10),
+        at: stamp(1_796_600_071, 11_000),
+        what: What::Stated {
+            run: RunId(Seq(0)),
+            channel: "desk/transform".to_owned(),
+            bytes: b"blocks-FORGED-v2".to_vec(),
+        },
+    };
+    assert!(direct_fold.step_record(&conflicting_transform).is_err());
+    assert_eq!(direct_fold.cut(), pre_cut);
+
+    // --- Control E: PosingIssuance at actual posing cut (refuses backdating!) + Cut-indexed
+    //     DecisionPopulation (ZERO arbitrary thresholds!) + non-scalar AnswerValue matching! ---
+    let pose_batch = &batches[6];
+    assert_eq!(pose_batch.new_issuances.len(), 1);
+    let issuance = &pose_batch.new_issuances[0];
+    assert_eq!(issuance.issued_cut(), pose_batch.tape_cut);
+    assert_eq!(issuance.issued_wall_ns(), 1_796_600_040 * 1_000_000_000);
+    // Prior observation on `mkt-1` was at 1_796_600_010 -> exact 30s observation age!
+    assert_eq!(issuance.observation_age_ns(), Some(30_000_000_000));
+    // Attempting to backdate issuance to observation cut `Seq(5)` MUST fail!
+    let earlier_cut = ds.authenticated_cut_at(Seq(5)).expect("cut 5");
+    assert!(PosingIssuance::verified_on(
+        ds,
+        issuance.posing_id(),
+        earlier_cut,
+        issuance.issued_permitted_step(),
+        1_796_600_010 * 1_000_000_000,
+        None,
+    )
+    .is_err());
+
+    let sel_cut = ds.authenticated_cut_at(Seq(5)).expect("sel cut 5");
+    let pop = DecisionPopulation::authenticated_on(
+        ds,
+        "prequential.all_markets",
+        Digest::of(b"pose-rule-v1"),
+        sel_cut,
+        None,
+    )
+    .expect("decision pop");
+    assert_eq!(
+        pop.classify_issuance(issuance),
+        Some(CausalEvaluationRole::OutOfSampleFromSelectionCut)
+    );
+
+    // Non-scalar AnswerType/AnswerValue checks:
+    let cc_ty = AnswerType::CashCompletionVector { claim_count: 2 };
+    assert!(
+        AnswerValue::CashCompletionVector(vec![ExactRat::ONE, ExactRat::ZERO]).matches_type(&cc_ty)
+    );
+    assert!(!AnswerValue::CashCompletionVector(vec![ExactRat::ONE]).matches_type(&cc_ty));
+    let dist_ty = AnswerType::Distribution {
+        labels: vec!["yes".to_owned(), "no".to_owned()],
+    };
+    assert!(AnswerValue::Distribution(vec![
+        ("yes".to_owned(), ExactRat::new(3, 4).expect("3/4")),
+        ("no".to_owned(), ExactRat::new(1, 4).expect("1/4")),
+    ])
+    .matches_type(&dist_ty));
+    assert!(!AnswerValue::Distribution(vec![
+        ("yes".to_owned(), ExactRat::new(3, 4).expect("3/4")),
+        ("no".to_owned(), ExactRat::new(3, 4).expect("3/4")),
+    ])
+    .matches_type(&dist_ty));
+
+    // --- Control F: CatalogSnapshotCoverage authentication & page-cap refusal ---
+    let whole_cat = CatalogSnapshotCoverage {
+        authority: "kalshi.rest".to_owned(),
+        scope_description: "all open non-MVE markets".to_owned(),
+        snapshot_digest: Digest::of(b"catalog-snap-1"),
+        observed_at_cut: ds.tape_cut,
+        observed_instant: Instant {
+            domain: ClockDomain::HostWallUtc {
+                host: "desk".to_owned(),
+            },
+            value_ns: 1_796_600_040_000_000_000,
+            precision: TimePrecision::Nanoseconds,
+        },
+        pagination_complete: true,
+        record_seqs: vec![Seq(4)],
+        missing_premise: None,
+    };
+    assert!(whole_cat.licenses_whole_snapshot_on(ds).expect("whole"));
+    let capped_cat = CatalogSnapshotCoverage {
+        pagination_complete: false,
+        missing_premise: Some("page budget capped at 80 pages".to_owned()),
+        ..whole_cat
+    };
+    assert!(!capped_cat.licenses_whole_snapshot_on(ds).expect("capped"));
+
+    // --- Control G: LCF-sealed RecordedForecastIssuance vs HistoricalReplayForecast +
+    //     General multi-outcome TrajectoryLawTransportCertificate (payoff + downside + open conditioning) ---
+    let cut_pre_det = ds.authenticated_cut_at(Seq(8)).expect("cut 8");
+    let cut_det = ds.authenticated_cut_at(Seq(9)).expect("cut 9");
+    let issued_cut = ds.tape_cut;
+
+    // 1. Pre-determination constitutive forecast at seq 7 authenticates cleanly (cuts derived from `ds`!):
+    let rec_issuance =
+        RecordedForecastIssuance::verified_on(ds, PosingId(1), ForecastId(101), Seq(7))
+            .expect("pre-determination recorded forecast issuance");
+    assert_eq!(rec_issuance.forecast_cut(), cut_pre_det);
+    assert_eq!(rec_issuance.first_determination_cut(), Some(cut_det));
+
+    // 2. Post-determination forecast at seq 9 (cut 10 >= det_cut 9) MUST be refused!
+    assert!(
+        RecordedForecastIssuance::verified_on(ds, PosingId(1), ForecastId(102), Seq(9)).is_err()
+    );
+    // 3. Non-forecast record seq 4 MUST be refused!
+    assert!(
+        RecordedForecastIssuance::verified_on(ds, PosingId(1), ForecastId(101), Seq(4)).is_err()
+    );
+
+    // 4. Offline HistoricalReplayForecast is a completely distinct type (zero conversion into
+    //    RecordedForecastIssuance; passing it to TrajectoryLawTransportCertificate is a compile error!).
+    let _offline_replay = HistoricalReplayForecast {
+        posing_id: PosingId(1),
+        replayed_input_cut: pose_batch.tape_cut,
+        replay_code_digest: Digest::of(b"offline-replay-v1"),
+        model_bundle_digest: Digest::of(b"bundle-v1"),
+        scope_id: "scope.all".to_owned(),
+        predicted_answer: AnswerValue::Distribution(vec![
+            ("full_hedge".to_owned(), ExactRat::new(1, 2).expect("1/2")),
+            ("partial_fill".to_owned(), ExactRat::new(1, 4).expect("1/4")),
+            ("hedge_miss".to_owned(), ExactRat::new(1, 4).expect("1/4")),
+        ]),
+        credal_family_digest: Digest::of(b"credal-family-k-v1"),
+    };
+
+    // 5. Open TrajectoryConditioningPredicate & TrajectoryOutcome & TrajectoryCredalLaw invariants:
+    assert!(TrajectoryConditioningPredicate::verified("", "desc", Digest::of(b"p")).is_err());
+    assert!(TrajectoryConditioningPredicate::verified("id", "desc", Digest([0u8; 32])).is_err());
+    assert!(
+        TrajectoryOutcome::new("bad_downside", ExactRat::ONE, ExactRat::from_int(-1), 1_000)
+            .is_err()
+    );
+    assert!(TrajectoryCredalLaw::new(
+        "bad_sum",
+        vec![
+            ExactRat::new(1, 2).expect("1/2"),
+            ExactRat::new(1, 3).expect("1/3")
+        ]
+    )
+    .is_err());
+
+    let multi_leg_cond = TrajectoryConditioningPredicate::verified(
+        "cross_venue.leg1_passive_leg2_recovery_v1",
+        "All reachable multi-leg execution trajectories: full hedge, partial fill, and unhedged recovery",
+        Digest::of(b"cond:cross_venue_multi_leg_v1"),
+    )
+    .expect("open trajectory predicate");
+
+    let multi_outcomes = vec![
+        TrajectoryOutcome::new(
+            "full_hedge",
+            ExactRat::from_int(2),
+            ExactRat::from_int(1),
+            5_000_000_000,
+        )
+        .expect("full_hedge"),
+        TrajectoryOutcome::new(
+            "partial_fill",
+            ExactRat::new(1, 2).expect("1/2"),
+            ExactRat::from_int(3),
+            30_000_000_000,
+        )
+        .expect("partial_fill"),
+        TrajectoryOutcome::new(
+            "hedge_miss",
+            ExactRat::from_int(-4),
+            ExactRat::from_int(6),
+            120_000_000_000,
+        )
+        .expect("hedge_miss"),
+    ];
+    let multi_family = vec![
+        TrajectoryCredalLaw::new(
+            "mu_optimistic",
+            vec![
+                ExactRat::new(3, 5).expect("3/5"),
+                ExactRat::new(1, 5).expect("1/5"),
+                ExactRat::new(1, 5).expect("1/5"),
+            ],
+        )
+        .expect("mu_1"),
+        TrajectoryCredalLaw::new(
+            "mu_conservative",
+            vec![
+                ExactRat::new(1, 2).expect("1/2"),
+                ExactRat::new(1, 4).expect("1/4"),
+                ExactRat::new(1, 4).expect("1/4"),
+            ],
+        )
+        .expect("mu_2"),
+    ];
+
+    // Negative controls on TrajectoryLawTransportCertificate:
+    // - empty issuances refused:
+    assert!(TrajectoryLawTransportCertificate::verified_on(
+        ds,
+        Digest::of(b"bundle-v1"),
+        "scope.all",
+        "pop",
+        sel_cut,
+        issued_cut,
+        multi_leg_cond.clone(),
+        multi_outcomes.clone(),
+        multi_family.clone(),
+        ExactRat::new(1, 20).expect("0.05"),
+        (ExactRat::ZERO, ExactRat::ONE),
+        Digest::of(b"proof"),
+        &[],
+    )
+    .is_err());
+    // - zero model digest refused:
+    assert!(TrajectoryLawTransportCertificate::verified_on(
+        ds,
+        Digest([0u8; 32]),
+        "scope.all",
+        "pop",
+        sel_cut,
+        issued_cut,
+        multi_leg_cond.clone(),
+        multi_outcomes.clone(),
+        multi_family.clone(),
+        ExactRat::new(1, 20).expect("0.05"),
+        (ExactRat::ZERO, ExactRat::ONE),
+        Digest::of(b"proof"),
+        std::slice::from_ref(&rec_issuance),
+    )
+    .is_err());
+    // - acausal selected_cut > issued_cut refused:
+    assert!(TrajectoryLawTransportCertificate::verified_on(
+        ds,
+        Digest::of(b"bundle-v1"),
+        "scope.all",
+        "pop",
+        issued_cut,
+        sel_cut,
+        multi_leg_cond.clone(),
+        multi_outcomes.clone(),
+        multi_family.clone(),
+        ExactRat::new(1, 20).expect("0.05"),
+        (ExactRat::ZERO, ExactRat::ONE),
+        Digest::of(b"proof"),
+        std::slice::from_ref(&rec_issuance),
+    )
+    .is_err());
+    // - issued_cut BEFORE determination (`cut_pre_det`, zero resolved issuances) refused:
+    assert!(TrajectoryLawTransportCertificate::verified_on(
+        ds,
+        Digest::of(b"bundle-v1"),
+        "scope.all",
+        "pop",
+        sel_cut,
+        cut_pre_det,
+        multi_leg_cond.clone(),
+        multi_outcomes.clone(),
+        multi_family.clone(),
+        ExactRat::new(1, 20).expect("0.05"),
+        (ExactRat::ZERO, ExactRat::ONE),
+        Digest::of(b"proof"),
+        std::slice::from_ref(&rec_issuance),
+    )
+    .is_err());
+    // - duplicate RecordedForecastIssuance refused:
+    assert!(TrajectoryLawTransportCertificate::verified_on(
+        ds,
+        Digest::of(b"bundle-v1"),
+        "scope.all",
+        "pop",
+        sel_cut,
+        issued_cut,
+        multi_leg_cond.clone(),
+        multi_outcomes.clone(),
+        multi_family.clone(),
+        ExactRat::new(1, 20).expect("0.05"),
+        (ExactRat::ZERO, ExactRat::ONE),
+        Digest::of(b"proof"),
+        &[rec_issuance.clone(), rec_issuance.clone()],
+    )
+    .is_err());
+
+    // 6. Valid 3-outcome multi-leg/partial-fill/hedge-miss trajectory certificate:
+    let multi_transport = TrajectoryLawTransportCertificate::verified_on(
+        ds,
+        Digest::of(b"bundle-v1"),
+        "scope.all",
+        "pop",
+        sel_cut,
+        issued_cut,
+        multi_leg_cond,
+        multi_outcomes,
+        multi_family,
+        ExactRat::new(1, 20).expect("0.05"),
+        (
+            ExactRat::new(1, 100).expect("0.01"),
+            ExactRat::new(2, 100).expect("0.02"),
+        ),
+        Digest::of(b"transport-proof-multi-v1"),
+        std::slice::from_ref(&rec_issuance),
+    )
+    .expect("valid 3-outcome trajectory law transport cert");
+    assert_eq!(multi_transport.recorded_issuance_count(), 1);
+    assert_eq!(multi_transport.resolved_issuance_count(), 1);
+    assert_eq!(multi_transport.censored_issuance_count(), 0);
+    // Exact Kantorovich-Rubinstein bracket:
+    // E_mu1 = 1/2, E_mu2 = 1/8, span = 2 - (-4) = 6, tv * span = 3/10 => [-7/40, 4/5]!
+    assert_eq!(
+        multi_transport
+            .net_cash_expectation_bracket()
+            .expect("KR bracket"),
+        (
+            ExactRat::new(-7, 40).expect("-7/40"),
+            ExactRat::new(4, 5).expect("4/5"),
+        )
+    );
+    assert_eq!(
+        multi_transport.worst_prefix_downside_upper_bound(),
+        ExactRat::from_int(6)
+    );
+    assert_eq!(
+        multi_transport
+            .binary_probability_enclosure()
+            .expect("non-binary returns None"),
+        None
+    );
+
+    // 7. 2-outcome binary settlement special case projects cleanly from the EXACT SAME type!
+    let binary_cond = TrajectoryConditioningPredicate::verified(
+        "settlement_hold.binary_v1",
+        "Binary $1/$0 contract held to final determination",
+        Digest::of(b"cond:binary_hold_v1"),
+    )
+    .expect("binary cond");
+    let binary_outcomes = vec![
+        TrajectoryOutcome::new("yes", ExactRat::ONE, ExactRat::ZERO, 60_000_000_000).expect("yes"),
+        TrajectoryOutcome::new("no", ExactRat::ZERO, ExactRat::ONE, 60_000_000_000).expect("no"),
+    ];
+    let binary_family = vec![
+        TrajectoryCredalLaw::new(
+            "p_lo",
+            vec![
+                ExactRat::new(40, 100).expect("0.40"),
+                ExactRat::new(60, 100).expect("0.60"),
+            ],
+        )
+        .expect("p_lo"),
+        TrajectoryCredalLaw::new(
+            "p_hi",
+            vec![
+                ExactRat::new(60, 100).expect("0.60"),
+                ExactRat::new(40, 100).expect("0.40"),
+            ],
+        )
+        .expect("p_hi"),
+    ];
+    let binary_transport = TrajectoryLawTransportCertificate::verified_on(
+        ds,
+        Digest::of(b"bundle-v1"),
+        "scope.all",
+        "pop",
+        sel_cut,
+        issued_cut,
+        binary_cond,
+        binary_outcomes,
+        binary_family,
+        ExactRat::new(1, 20).expect("0.05"),
+        (
+            ExactRat::new(1, 100).expect("0.01"),
+            ExactRat::new(2, 100).expect("0.02"),
+        ),
+        Digest::of(b"transport-proof-binary-v1"),
+        std::slice::from_ref(&rec_issuance),
+    )
+    .expect("valid binary special-case trajectory transport cert");
+    assert_eq!(
+        binary_transport
+            .binary_probability_enclosure()
+            .expect("binary projection"),
+        Some((
+            ExactRat::new(35, 100).expect("0.35"),
+            ExactRat::new(65, 100).expect("0.65"),
+        ))
+    );
+    assert_eq!(
+        binary_transport
+            .net_cash_expectation_bracket()
+            .expect("binary KR bracket"),
+        (
+            ExactRat::new(35, 100).expect("0.35"),
+            ExactRat::new(65, 100).expect("0.65"),
+        )
+    );
+    assert_eq!(
+        binary_transport.worst_prefix_downside_upper_bound(),
+        ExactRat::ONE
+    );
 }

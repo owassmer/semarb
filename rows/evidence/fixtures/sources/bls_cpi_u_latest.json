@@ -1,0 +1,33 @@
+{
+  "fixture_id": "sources/bls_cpi_u_latest",
+  "origin": "bls",
+  "channel": "bls/api_v2",
+  "encoding": "json",
+  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
+  "source_ref": "GET https://api.bls.gov/publicAPI/v2/timeseries/data/CUSR0000SA0?latest=true (live read-only capture)",
+  "coordinate_basis": "Live U.S. Bureau of Labor Statistics CPI-U release",
+  "payload": {
+    "status": "REQUEST_SUCCEEDED",
+    "responseTime": 15,
+    "message": [],
+    "Results": {
+      "series": [
+        {
+          "seriesID": "CUSR0000SA0",
+          "data": [
+            {
+              "year": "2026",
+              "period": "M10",
+              "periodName": "October",
+              "latest": "true",
+              "value": "337.476",
+              "footnotes": [
+                {}
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

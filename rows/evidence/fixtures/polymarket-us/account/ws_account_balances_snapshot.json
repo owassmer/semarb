@@ -1,0 +1,22 @@
+{
+  "fixture_id": "polymarket-us/account/ws_account_balances_snapshot",
+  "origin": "polymarket-us",
+  "channel": "polymarket-us/v1/ws/private",
+  "encoding": "json",
+  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
+  "source_ref": "docs.polymarket.us/api-reference/websocket/private.md (archived primary example)",
+  "coordinate_basis": "PMUS private WS accountBalancesSnapshot attestation",
+  "payload": {
+    "requestId": "balance-sub-1",
+    "subscriptionType": "SUBSCRIPTION_TYPE_ACCOUNT_BALANCE",
+    "accountBalancesSnapshot": {
+      "balances": [
+        {
+          "currentBalance": 1000.0,
+          "currency": "USD",
+          "buyingPower": 850.0
+        }
+      ]
+    }
+  }
+}

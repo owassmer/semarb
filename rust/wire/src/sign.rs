@@ -5,14 +5,16 @@
 //! so the socket receives the live signature/token while the tape records only its positive
 //! authorized representation (scheme, scoped version, reusability, and byte length).
 //!
-//! Supported signing schemes (matching `semarb/live/auth.py` and primary venue specifications):
-//! - **Polymarket US (`PolymarketUsSigner`)**: Ed25519 over `"{timestamp_ms}{METHOD}{clean_path}"`
-//!   emitting `X-PM-Access-Key`, `X-PM-Timestamp`, `X-PM-Signature`.
-//! - **Kalshi (`KalshiSigner`)**: RSA-PSS SHA-256 (salt length = digest length = 32) or Ed25519
-//!   over `"{timestamp_ms}{METHOD}{clean_path}"` emitting `KALSHI-ACCESS-KEY`,
-//!   `KALSHI-ACCESS-TIMESTAMP`, `KALSHI-ACCESS-SIGNATURE`.
-//! - **Coinbase CDP (`CoinbaseCdpSigner`)**: Short-lived JWT (`EdDSA` or `ES256`) emitting
-//!   `Authorization: Bearer <jwt>` for REST and redacted JSON-injectable JWTs for User WebSocket.
+//! Orthogonal signing schemes (zero venue-specific branching):
+//! - **[`TimestampMethodPathSigner`]**: RSA-PSS SHA-256 (salt length = 32) or Ed25519 over
+//!   `"{timestamp_ms}{METHOD}{clean_path}"` emitting caller-configured key/timestamp/signature headers.
+//! - **[`JwtBearerSigner`]**: Short-lived JWT (`EdDSA` or `ES256`) emitting
+//!   `Authorization: Bearer <jwt>` for REST and redacted JSON-injectable JWTs for authenticated WS.
+//! - **[`ApiKeyHeaderSigner`] & [`user_agent_header`]**: Redacted static API-key / Bearer headers
+//!   and explicit plain `User-Agent` headers for external primary sources (e.g. SEC EDGAR, NOAA/NWS, FRED).
+//!
+//! Thin compatibility aliases (`KalshiSigner`, `PolymarketUsSigner`, `CoinbaseCdpSigner`) delegate
+//! directly to these orthogonal signers for existing callers until Wave 2 finishes migration.
 
 use std::fmt;
 
@@ -117,100 +119,31 @@ fn load_ed25519_keypair(secret: &str) -> Result<Ed25519KeyPair, SignError> {
     }
 }
 
-/// Polymarket US Ed25519 signer for REST and WebSocket upgrade headers.
-pub struct PolymarketUsSigner {
-    key_id: String,
-    credential_version: String,
-    keypair: Ed25519KeyPair,
-}
-
-impl fmt::Debug for PolymarketUsSigner {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PolymarketUsSigner")
-            .field("credential_version", &self.credential_version)
-            .field("key_id_len", &self.key_id.len())
-            .finish()
-    }
-}
-
-impl PolymarketUsSigner {
-    pub fn new(
-        key_id: impl Into<String>,
-        secret_key: &str,
-        credential_version: impl Into<String>,
-    ) -> Result<Self, SignError> {
-        let key_id = key_id.into().trim().to_owned();
-        if key_id.is_empty() || secret_key.trim().is_empty() {
-            return Err(SignError::InvalidInput(
-                "PMUS key_id and secret_key must be non-empty".to_owned(),
-            ));
-        }
-        let keypair = load_ed25519_keypair(secret_key)?;
-        Ok(Self {
-            key_id,
-            credential_version: credential_version.into(),
-            keypair,
-        })
-    }
-
-    /// Public key bytes (for verification tests).
-    pub fn public_key_bytes(&self) -> &[u8] {
-        self.keypair.public_key().as_ref()
-    }
-
-    /// Build authorized `X-PM-*` headers for `"{timestamp_ms}{METHOD}{clean_path}"`.
-    pub fn sign_headers(&self, method: &str, path: &str, timestamp_ms: u64) -> Vec<Header> {
-        let ts = timestamp_ms.to_string();
-        let msg = format!("{ts}{}{}", method.to_ascii_uppercase(), clean_path(path));
-        let sig = self.keypair.sign(msg.as_bytes());
-        let sig_b64 = base64::engine::general_purpose::STANDARD.encode(sig.as_ref());
-        vec![
-            Header::secret(
-                "X-PM-Access-Key",
-                RedactedCredential::new(
-                    "PMUS-KEY-ID",
-                    &self.credential_version,
-                    true,
-                    &self.key_id,
-                ),
-            ),
-            Header::plain("X-PM-Timestamp", ts),
-            Header::secret(
-                "X-PM-Signature",
-                RedactedCredential::new("PMUS-ED25519", &self.credential_version, false, sig_b64),
-            ),
-        ]
-    }
-}
-
-enum KalshiKey {
+enum TimestampMethodPathKey {
     Rsa(RsaKeyPair),
     Ed25519(Ed25519KeyPair),
 }
 
-/// Kalshi RSA-PSS SHA-256 / Ed25519 signer for REST and WebSocket upgrade headers.
-pub struct KalshiSigner {
+/// Orthogonal timestamp+method+path request signer supporting RSA-PSS-SHA256 and Ed25519 over
+/// `"{timestamp_ms}{METHOD}{clean_path}"` with caller-supplied header names and scheme prefix.
+pub struct TimestampMethodPathSigner {
     key_id: String,
     credential_version: String,
-    key: KalshiKey,
+    key: TimestampMethodPathKey,
     rng: SystemRandom,
 }
 
-impl fmt::Debug for KalshiSigner {
+impl fmt::Debug for TimestampMethodPathSigner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let alg = match &self.key {
-            KalshiKey::Rsa(_) => "RSA-PSS-SHA256",
-            KalshiKey::Ed25519(_) => "Ed25519",
-        };
-        f.debug_struct("KalshiSigner")
+        f.debug_struct("TimestampMethodPathSigner")
             .field("credential_version", &self.credential_version)
-            .field("alg", &alg)
+            .field("alg", &self.algorithm())
             .field("key_id_len", &self.key_id.len())
             .finish()
     }
 }
 
-impl KalshiSigner {
+impl TimestampMethodPathSigner {
     pub fn new(
         key_id: impl Into<String>,
         private_key_text: &str,
@@ -219,30 +152,30 @@ impl KalshiSigner {
         let key_id = key_id.into().trim().to_owned();
         if key_id.is_empty() || private_key_text.trim().is_empty() {
             return Err(SignError::InvalidInput(
-                "Kalshi key_id and private_key must be non-empty".to_owned(),
+                "signer key_id and private_key must be non-empty".to_owned(),
             ));
         }
         let cleaned = private_key_text.trim().replace("\\n", "\n");
         let key = if cleaned.contains("-----BEGIN ") {
             let (label, der) = decode_pem_block(&cleaned)?;
             if label == "RSA PRIVATE KEY" {
-                KalshiKey::Rsa(
+                TimestampMethodPathKey::Rsa(
                     RsaKeyPair::from_der(&der)
-                        .map_err(|err| SignError::Key(format!("kalshi rsa pkcs1: {err}")))?,
+                        .map_err(|err| SignError::Key(format!("rsa pkcs1: {err}")))?,
                 )
             } else if let Ok(rsa_kp) = RsaKeyPair::from_pkcs8(&der) {
-                KalshiKey::Rsa(rsa_kp)
+                TimestampMethodPathKey::Rsa(rsa_kp)
             } else if let Ok(ed_kp) = Ed25519KeyPair::from_pkcs8(&der)
                 .or_else(|_| Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der))
             {
-                KalshiKey::Ed25519(ed_kp)
+                TimestampMethodPathKey::Ed25519(ed_kp)
             } else {
                 return Err(SignError::Key(format!(
-                    "unsupported Kalshi PEM key label {label:?}"
+                    "unsupported PEM key label {label:?}"
                 )));
             }
         } else {
-            KalshiKey::Ed25519(load_ed25519_keypair(&cleaned)?)
+            TimestampMethodPathKey::Ed25519(load_ed25519_keypair(&cleaned)?)
         };
         Ok(Self {
             key_id,
@@ -252,34 +185,23 @@ impl KalshiSigner {
         })
     }
 
-    /// Public key DER bytes (for RSA SubjectPublicKeyInfo/PKCS1 or Ed25519 raw bytes in tests).
+    pub fn algorithm(&self) -> &'static str {
+        match &self.key {
+            TimestampMethodPathKey::Rsa(_) => "RSA-PSS-SHA256",
+            TimestampMethodPathKey::Ed25519(_) => "Ed25519",
+        }
+    }
+
+    /// Public key DER bytes (for RSA SubjectPublicKeyInfo/PKCS1) or raw 32-byte Ed25519 key.
     pub fn public_key_bytes(&self) -> Result<Vec<u8>, SignError> {
         match &self.key {
-            KalshiKey::Rsa(rsa_kp) => rsa_kp
+            TimestampMethodPathKey::Rsa(rsa_kp) => rsa_kp
                 .public_key()
                 .as_der()
                 .map(|d| d.as_ref().to_vec())
                 .map_err(|err| SignError::Crypto(format!("rsa pubkey der: {err}"))),
-            KalshiKey::Ed25519(ed_kp) => Ok(ed_kp.public_key().as_ref().to_vec()),
+            TimestampMethodPathKey::Ed25519(ed_kp) => Ok(ed_kp.public_key().as_ref().to_vec()),
         }
-    }
-
-    /// Build authorized `KALSHI-ACCESS-*` headers for `"{timestamp_ms}{METHOD}{clean_path}"`.
-    pub fn sign_headers(
-        &self,
-        method: &str,
-        path: &str,
-        timestamp_ms: u64,
-    ) -> Result<Vec<Header>, SignError> {
-        self.sign_custom_headers(
-            "KALSHI-ACCESS-KEY",
-            "KALSHI-ACCESS-TIMESTAMP",
-            "KALSHI-ACCESS-SIGNATURE",
-            "KALSHI",
-            method,
-            path,
-            timestamp_ms,
-        )
     }
 
     /// Build orthogonal timestamp+method+path signed headers (`"{timestamp_ms}{METHOD}{clean_path}"`)
@@ -298,14 +220,14 @@ impl KalshiSigner {
         let ts = timestamp_ms.to_string();
         let msg = format!("{ts}{}{}", method.to_ascii_uppercase(), clean_path(path));
         let (alg_tag, sig_bytes) = match &self.key {
-            KalshiKey::Rsa(rsa_kp) => {
+            TimestampMethodPathKey::Rsa(rsa_kp) => {
                 let mut sig = vec![0u8; rsa_kp.public_modulus_len()];
                 rsa_kp
                     .sign(&RSA_PSS_SHA256, &self.rng, msg.as_bytes(), &mut sig)
                     .map_err(|err| SignError::Crypto(format!("rsa-pss sign: {err}")))?;
                 ("RSA-PSS", sig)
             }
-            KalshiKey::Ed25519(ed_kp) => {
+            TimestampMethodPathKey::Ed25519(ed_kp) => {
                 let sig = ed_kp.sign(msg.as_bytes());
                 ("ED25519", sig.as_ref().to_vec())
             }
@@ -335,22 +257,205 @@ impl KalshiSigner {
     }
 }
 
-enum CoinbaseKey {
+/// Static redacted API-key / Bearer header signer for arbitrary authenticated REST origins
+/// (e.g., FRED, hosted decision-model endpoints, market-data providers).
+pub struct ApiKeyHeaderSigner {
+    header_name: String,
+    scheme: String,
+    credential_version: String,
+    value_prefix: String,
+    secret_value: String,
+    user_agent: Option<String>,
+}
+
+impl fmt::Debug for ApiKeyHeaderSigner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiKeyHeaderSigner")
+            .field("header_name", &self.header_name)
+            .field("scheme", &self.scheme)
+            .field("credential_version", &self.credential_version)
+            .field("secret_len", &self.secret_value.len())
+            .field("user_agent", &self.user_agent)
+            .finish()
+    }
+}
+
+impl ApiKeyHeaderSigner {
+    pub fn new(
+        header_name: impl Into<String>,
+        scheme: impl Into<String>,
+        credential_version: impl Into<String>,
+        value_prefix: impl Into<String>,
+        secret_value: impl Into<String>,
+        user_agent: Option<String>,
+    ) -> Result<Self, SignError> {
+        let header_name = header_name.into().trim().to_owned();
+        let secret_value = secret_value.into().trim().to_owned();
+        if header_name.is_empty() || secret_value.is_empty() {
+            return Err(SignError::InvalidInput(
+                "ApiKeyHeaderSigner header_name and secret_value must be non-empty".to_owned(),
+            ));
+        }
+        Ok(Self {
+            header_name,
+            scheme: scheme.into(),
+            credential_version: credential_version.into(),
+            value_prefix: value_prefix.into(),
+            secret_value,
+            user_agent,
+        })
+    }
+
+    pub fn headers(&self) -> Vec<Header> {
+        let mut out = vec![Header::secret(
+            &self.header_name,
+            RedactedCredential::new(
+                &self.scheme,
+                &self.credential_version,
+                true,
+                format!("{}{}", self.value_prefix, self.secret_value),
+            ),
+        )];
+        if let Some(ua) = &self.user_agent {
+            out.push(user_agent_header(ua.clone()));
+        }
+        out
+    }
+}
+
+/// Construct a plain `User-Agent` header for external primary sources that require declared
+/// caller identification (e.g., SEC EDGAR, NOAA/NWS, BLS).
+pub fn user_agent_header(value: impl Into<String>) -> Header {
+    Header::plain("User-Agent", value)
+}
+
+/// Compatibility wrapper over [`TimestampMethodPathSigner`] for Polymarket US `X-PM-*` headers.
+pub struct PolymarketUsSigner {
+    inner: TimestampMethodPathSigner,
+    pub_bytes: Vec<u8>,
+}
+
+impl fmt::Debug for PolymarketUsSigner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PolymarketUsSigner")
+            .field("inner", &self.inner)
+            .finish()
+    }
+}
+
+impl PolymarketUsSigner {
+    pub fn new(
+        key_id: impl Into<String>,
+        secret_key: &str,
+        credential_version: impl Into<String>,
+    ) -> Result<Self, SignError> {
+        let inner = TimestampMethodPathSigner::new(key_id, secret_key, credential_version)?;
+        let pub_bytes = inner.public_key_bytes()?;
+        Ok(Self { inner, pub_bytes })
+    }
+
+    /// Public key bytes (for verification tests).
+    pub fn public_key_bytes(&self) -> &[u8] {
+        &self.pub_bytes
+    }
+
+    /// Build authorized `X-PM-*` headers for `"{timestamp_ms}{METHOD}{clean_path}"`.
+    pub fn sign_headers(&self, method: &str, path: &str, timestamp_ms: u64) -> Vec<Header> {
+        self.inner
+            .sign_custom_headers(
+                "X-PM-Access-Key",
+                "X-PM-Timestamp",
+                "X-PM-Signature",
+                "PMUS",
+                method,
+                path,
+                timestamp_ms,
+            )
+            .expect("ed25519 signing is infallible")
+    }
+}
+
+/// Compatibility wrapper over [`TimestampMethodPathSigner`] for Kalshi `KALSHI-ACCESS-*` headers.
+#[derive(Debug)]
+pub struct KalshiSigner {
+    inner: TimestampMethodPathSigner,
+}
+
+impl KalshiSigner {
+    pub fn new(
+        key_id: impl Into<String>,
+        private_key_text: &str,
+        credential_version: impl Into<String>,
+    ) -> Result<Self, SignError> {
+        Ok(Self {
+            inner: TimestampMethodPathSigner::new(key_id, private_key_text, credential_version)?,
+        })
+    }
+
+    pub fn public_key_bytes(&self) -> Result<Vec<u8>, SignError> {
+        self.inner.public_key_bytes()
+    }
+
+    /// Build authorized `KALSHI-ACCESS-*` headers for `"{timestamp_ms}{METHOD}{clean_path}"`.
+    pub fn sign_headers(
+        &self,
+        method: &str,
+        path: &str,
+        timestamp_ms: u64,
+    ) -> Result<Vec<Header>, SignError> {
+        self.inner.sign_custom_headers(
+            "KALSHI-ACCESS-KEY",
+            "KALSHI-ACCESS-TIMESTAMP",
+            "KALSHI-ACCESS-SIGNATURE",
+            "KALSHI",
+            method,
+            path,
+            timestamp_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_custom_headers(
+        &self,
+        key_header: &str,
+        timestamp_header: &str,
+        signature_header: &str,
+        scheme_prefix: &str,
+        method: &str,
+        path: &str,
+        timestamp_ms: u64,
+    ) -> Result<Vec<Header>, SignError> {
+        self.inner.sign_custom_headers(
+            key_header,
+            timestamp_header,
+            signature_header,
+            scheme_prefix,
+            method,
+            path,
+            timestamp_ms,
+        )
+    }
+}
+
+enum JwtKey {
     Ed25519(Ed25519KeyPair),
     Es256(EcdsaKeyPair),
 }
 
-/// Coinbase Developer Platform (CDP) JWT signer (`EdDSA` or `ES256`) for REST and User WS.
-pub struct CoinbaseCdpSigner {
+/// Orthogonal short-lived JWT Bearer signer (`EdDSA` or `ES256`) for REST and authenticated WS.
+pub struct JwtBearerSigner {
     key_name: String,
     credential_version: String,
-    key: CoinbaseKey,
+    key: JwtKey,
     rng: SystemRandom,
 }
 
-impl fmt::Debug for CoinbaseCdpSigner {
+/// Compatibility alias preserving existing `CoinbaseCdpSigner` imports until Wave 2 migration.
+pub type CoinbaseCdpSigner = JwtBearerSigner;
+
+impl fmt::Debug for JwtBearerSigner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CoinbaseCdpSigner")
+        f.debug_struct("JwtBearerSigner")
             .field("credential_version", &self.credential_version)
             .field("alg", &self.algorithm())
             .field("key_name_len", &self.key_name.len())
@@ -358,7 +463,7 @@ impl fmt::Debug for CoinbaseCdpSigner {
     }
 }
 
-impl CoinbaseCdpSigner {
+impl JwtBearerSigner {
     pub fn new(
         key_name: impl Into<String>,
         private_key_text: &str,
@@ -367,32 +472,32 @@ impl CoinbaseCdpSigner {
         let key_name = key_name.into().trim().to_owned();
         if key_name.is_empty() || private_key_text.trim().is_empty() {
             return Err(SignError::InvalidInput(
-                "Coinbase CDP key_name and private_key must be non-empty".to_owned(),
+                "JwtBearerSigner key_name and private_key must be non-empty".to_owned(),
             ));
         }
         let cleaned = private_key_text.trim().replace("\\n", "\n");
         let key = if cleaned.contains("-----BEGIN ") {
             let (label, der) = decode_pem_block(&cleaned)?;
             if label == "EC PRIVATE KEY" {
-                CoinbaseKey::Es256(
+                JwtKey::Es256(
                     EcdsaKeyPair::from_private_key_der(&ECDSA_P256_SHA256_FIXED_SIGNING, &der)
-                        .map_err(|err| SignError::Key(format!("coinbase ec sec1: {err}")))?,
+                        .map_err(|err| SignError::Key(format!("ec sec1: {err}")))?,
                 )
             } else if let Ok(ec_kp) =
                 EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &der)
             {
-                CoinbaseKey::Es256(ec_kp)
+                JwtKey::Es256(ec_kp)
             } else if let Ok(ed_kp) = Ed25519KeyPair::from_pkcs8(&der)
                 .or_else(|_| Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der))
             {
-                CoinbaseKey::Ed25519(ed_kp)
+                JwtKey::Ed25519(ed_kp)
             } else {
                 return Err(SignError::Key(format!(
-                    "unsupported Coinbase CDP PEM key label {label:?}"
+                    "unsupported JWT PEM key label {label:?}"
                 )));
             }
         } else {
-            CoinbaseKey::Ed25519(load_ed25519_keypair(&cleaned)?)
+            JwtKey::Ed25519(load_ed25519_keypair(&cleaned)?)
         };
         Ok(Self {
             key_name,
@@ -404,19 +509,19 @@ impl CoinbaseCdpSigner {
 
     pub fn algorithm(&self) -> &'static str {
         match &self.key {
-            CoinbaseKey::Ed25519(_) => "EdDSA",
-            CoinbaseKey::Es256(_) => "ES256",
+            JwtKey::Ed25519(_) => "EdDSA",
+            JwtKey::Es256(_) => "ES256",
         }
     }
 
     pub fn public_key_bytes(&self) -> Vec<u8> {
         match &self.key {
-            CoinbaseKey::Ed25519(kp) => kp.public_key().as_ref().to_vec(),
-            CoinbaseKey::Es256(kp) => kp.public_key().as_ref().to_vec(),
+            JwtKey::Ed25519(kp) => kp.public_key().as_ref().to_vec(),
+            JwtKey::Es256(kp) => kp.public_key().as_ref().to_vec(),
         }
     }
 
-    /// Build a redacted `Authorization: Bearer <jwt>` header for Coinbase REST.
+    /// Build a redacted `Authorization: Bearer <jwt>` header for REST.
     pub fn sign_rest_header(
         &self,
         method: &str,
@@ -438,7 +543,7 @@ impl CoinbaseCdpSigner {
         ))
     }
 
-    /// Build a Coinbase User WebSocket `subscribe` JSON pair `(wire_json, tape_json)` where the
+    /// Build an authenticated WebSocket `subscribe` JSON pair `(wire_json, tape_json)` where the
     /// live JWT goes ONLY into `wire_json` and `tape_json` holds the authorized redacted marker.
     pub fn build_ws_subscribe_with_redaction(
         &self,
@@ -508,8 +613,8 @@ impl CoinbaseCdpSigner {
             b64.encode(payload_json.as_bytes())
         );
         let sig_bytes: Vec<u8> = match &self.key {
-            CoinbaseKey::Ed25519(kp) => kp.sign(signing_input.as_bytes()).as_ref().to_vec(),
-            CoinbaseKey::Es256(kp) => kp
+            JwtKey::Ed25519(kp) => kp.sign(signing_input.as_bytes()).as_ref().to_vec(),
+            JwtKey::Es256(kp) => kp
                 .sign(&self.rng, signing_input.as_bytes())
                 .map_err(|err| SignError::Crypto(format!("es256 sign: {err}")))?
                 .as_ref()
@@ -655,5 +760,29 @@ mod tests {
         assert!(wire_json.contains(r#""jwt":"eyJ"#));
         assert!(!tape_json.contains("eyJ"));
         assert!(tape_json.contains("<redacted scheme=CDP-WS-JWT-EdDSA"));
+    }
+
+    #[test]
+    fn orthogonal_api_key_and_user_agent_redacts_secret() {
+        let signer = ApiKeyHeaderSigner::new(
+            "X-API-Key",
+            "FRED-API-KEY",
+            "fred-v1",
+            "",
+            "super-secret-fred-token",
+            Some("SemArb-Research/1.0 (ops@semarb.local)".to_owned()),
+        )
+        .expect("api key signer");
+        assert!(!format!("{signer:?}").contains("super-secret-fred-token"));
+        let hdrs = signer.headers();
+        assert_eq!(hdrs.len(), 2);
+        assert_eq!(hdrs[0].name, "X-API-Key");
+        assert_eq!(hdrs[0].wire_value(), "super-secret-fred-token");
+        assert!(!hdrs[0].tape_value().contains("super-secret-fred-token"));
+        assert_eq!(hdrs[1].name, "User-Agent");
+        assert_eq!(
+            hdrs[1].tape_value(),
+            "SemArb-Research/1.0 (ops@semarb.local)"
+        );
     }
 }

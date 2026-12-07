@@ -26,9 +26,12 @@ namespace World
 
 /-! ## 1. Act scopes and issued mandates -/
 
-/-- A concrete class of desk action that a mandate can authorize. -/
+/-- A concrete class of desk action that a mandate can authorize.
+Note: `cancelOnRoute` is a distinct orthogonal scope so a cancel-only mandate can NEVER admit a
+`create_order` effect (`sierra-prelive-c791237` §2). -/
 inductive ActScope where
   | orderOnRoute (route : Route) (protocol : Name .protocol) (step : Name .step)
+  | cancelOnRoute (route : Route) (protocol : Name .protocol)
   | transferOnRail
       (rail : Name .agreement)
       (fromAccount : Name .agreement)
@@ -83,12 +86,14 @@ def StopScope.coversAct (scope : StopScope) (act : ActScope) : Bool :=
   | .account a =>
     match act with
     | .orderOnRoute r _ _ => decide (r.account = a)
+    | .cancelOnRoute r _ => decide (r.account = a)
     | .transferOnRail _ fromAcc toAcc _ => decide (fromAcc = a || toAcc = a)
     | .exercise acc _ _ => decide (acc = a)
     | .deskWork _ _ => false
   | .route r =>
     match act with
     | .orderOnRoute r' _ _ => decide (r' = r)
+    | .cancelOnRoute r' _ => decide (r' = r)
     | .transferOnRail _ _ _ _ => false
     | .exercise _ _ _ => false
     | .deskWork _ _ => false
@@ -241,6 +246,41 @@ theorem coarse_straddling_dispatch_instant_unauthorized
     ¬ LiveDispatchAuthorized auth act cut utc notional loss basis := by
   rintro ⟨m, hm, _, _, _, _, _, _, _, _, hEnd, _⟩
   exact absurd (hStraddle m hm) (not_lt_of_ge hEnd)
+
+/-- **Pre-handoff continuation recheck (`HandoffRecheckAuthorized`, closing `sierra-prelive-c791237` §2).**
+Validates that an ALREADY-CHARGED attempt under `mandateId` still has no active principal stop at
+`handoffCut` and that its `handoffUtc` bucket (incorporating live NTP clock-offset and handoff
+latency bounds) still lies strictly within `[validFromUtc, validUntilUtc]` — WITHOUT double-counting
+`attemptsUsed` or `cumulativeWorstLoss`! -/
+def HandoffRecheckAuthorized
+    (auth : AuthorityState) (mandateId : ScopedName) (act : ActScope)
+    (handoffCut : Cut) (handoffUtc : Instant .utc) : Prop :=
+  ∃ m ∈ auth.mandates,
+    m.mandateId = mandateId ∧
+    m.issuer = auth.principal ∧
+    m.issuedAtCut.next ≤ handoffCut.next ∧
+    ¬ StopActive auth m act handoffCut ∧
+    act ∈ m.coveredActs ∧
+    Instant.bucketStartsAtOrAfter m.bounds.validFromUtc handoffUtc ∧
+    Instant.bucketEndsAtOrBefore handoffUtc m.bounds.validUntilUtc
+
+/-- **Closing witness (`sierra-prelive-c791237` §2):** Charging an already-authorized 1-attempt
+mandate (leaving `attemptsUsed = 1 = maxAttempts`) does NOT invalidate `HandoffRecheckAuthorized`
+at the same cut/time, whereas a second fresh `LiveDispatchAuthorized` IS blocked! -/
+theorem handoff_recheck_does_not_double_charge
+    (auth : AuthorityState) (m : Mandate)
+    (act : ActScope) (cut : Cut) (utc : Instant .utc)
+    (hm : m ∈ auth.mandates) (hiss : m.issuer = auth.principal)
+    (hcut : m.issuedAtCut.next ≤ cut.next)
+    (hnostop : ¬ StopActive auth m act cut)
+    (hcov : act ∈ m.coveredActs)
+    (hstart : Instant.bucketStartsAtOrAfter m.bounds.validFromUtc utc)
+    (hend : Instant.bucketEndsAtOrBefore utc m.bounds.validUntilUtc) :
+    HandoffRecheckAuthorized
+      { auth with
+          attemptsUsed := fun id => if id = m.mandateId then m.bounds.maxAttempts else auth.attemptsUsed id }
+      m.mandateId act cut utc := by
+  refine ⟨m, hm, rfl, hiss, hcut, hnostop, hcov, hstart, hend⟩
 
 end World
 end SemArb

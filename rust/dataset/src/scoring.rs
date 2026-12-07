@@ -16,9 +16,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use tape::record::Cut;
+use sha2::{Digest as _, Sha256};
+use tape::record::{Cut, Digest};
 
-use crate::objects::{ForecastId, PosingId};
+use crate::objects::{Dataset, ForecastId, PosingId, RecordedForecastIssuance};
 use crate::rat::ExactRat;
 use crate::DatasetError;
 
@@ -660,34 +661,49 @@ impl EconomicAssessment {
 
 /// Verified likelihood-regret KL-ball certificate carrying ALL FOUR premises required by
 /// `EndogenousGrowth.eprocess_implies_empirical_kl_ball` (distinct from a payoff escrow e-value!).
+///
+/// Sealed so external callers CANNOT forge a certificate via struct literal or bare scalar
+/// arithmetic (`sierra-centre-a399a10.md` §3): every public certificate MUST be minted through
+/// [`Self::verified_from_observations`], committing to actual observed outcomes, sequential
+/// predictor probabilities, empirical rate, and candidate Bernoulli law!
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LikelihoodKlBallCertificate {
-    pub sample_count_t: u64,
-    pub min_observed_likelihood: ExactRat,
-    pub log_regret_bound_r: ExactRat,
-    pub survival_alpha: ExactRat,
+    sample_count_t: u64,
+    min_observed_likelihood: ExactRat,
+    log_regret_bound_r: ExactRat,
+    survival_alpha: ExactRat,
     /// Certified rational upper bound `rho >= (ln(1/alpha) + R_T) / T`.
-    pub kl_radius_upper_rho: ExactRat,
-    pub scope_id: String,
-    pub population_id: String,
+    kl_radius_upper_rho: ExactRat,
+    scope_id: String,
+    population_id: String,
+    /// Sealed observation-level proof fields (private so external crates cannot forge!).
+    observations_verified: bool,
+    empirical_yes_rate: ExactRat,
+    cand_yes_prob: ExactRat,
+    observations_digest: Digest,
 }
 
 impl LikelihoodKlBallCertificate {
-    /// Construct a verified KL-ball certificate checking every mathematical premise:
-    /// `T > 0`, `min_observed_likelihood > 0`, `R_T >= 0`, `0 < alpha < 1`, and exact rational
-    /// proof that `kl_radius_upper_rho >= (ln_upper(1/alpha) + R_T) / T`!
-    pub fn verified(
+    /// Internal algebraic premise check used strictly inside [`Self::verified_from_observations`]
+    /// (NEVER exposed publicly so manifests/runtime cannot bypass observation verification!).
+    fn verify_algebraic_premises(
         sample_count_t: u64,
         min_observed_likelihood: ExactRat,
         log_regret_bound_r: ExactRat,
         survival_alpha: ExactRat,
         kl_radius_upper_rho: ExactRat,
-        scope_id: impl Into<String>,
-        population_id: impl Into<String>,
-    ) -> Result<Self, DatasetError> {
+        scope_id: &str,
+        population_id: &str,
+    ) -> Result<(), DatasetError> {
         if sample_count_t == 0 {
             return Err(DatasetError::ScoringViolation {
                 detail: "KL-ball certificate requires positive count T > 0".to_owned(),
+            });
+        }
+        if scope_id.is_empty() || population_id.is_empty() {
+            return Err(DatasetError::ScoringViolation {
+                detail: "KL-ball certificate requires non-empty scope_id and population_id"
+                    .to_owned(),
             });
         }
         if min_observed_likelihood <= ExactRat::ZERO {
@@ -719,22 +735,15 @@ impl LikelihoodKlBallCertificate {
                 ),
             });
         }
-        Ok(LikelihoodKlBallCertificate {
-            sample_count_t,
-            min_observed_likelihood,
-            log_regret_bound_r,
-            survival_alpha,
-            kl_radius_upper_rho,
-            scope_id: scope_id.into(),
-            population_id: population_id.into(),
-        })
+        Ok(())
     }
 
     /// Construct an **observation-verified** KL-ball certificate tied directly to the actual
     /// observed binary outcomes `outcomes`, sequential predictor YES probabilities
     /// `pred_yes_probs` (`q_t`), and fixed Bernoulli candidate law `cand_yes_prob` (`P`), verifying
     /// BOTH premises of `EndogenousGrowth.eprocess_implies_empirical_kl_ball` (`EndogenousGrowth.lean:944`)
-    /// in their **sufficient** outward-rounded directions (`sierra-centre-4170bd1.md` §3):
+    /// in their **sufficient** outward-rounded directions (`sierra-centre-4170bd1.md` §3,
+    /// `sierra-centre-a399a10.md` §3):
     /// 1. Every observed predictor likelihood `q_t(y_t)` and candidate likelihood `P(y_t)` lies in `(0, 1]`;
     /// 2. **Empirical MLE Regret (`hregret`):** `L_emp_hi - logQ_lo <= log_regret_bound_r`, where
     ///    `L_emp = k * ln(k/T) + (T-k) * ln((T-k)/T)` is the exact empirical maximum-likelihood
@@ -757,6 +766,8 @@ impl LikelihoodKlBallCertificate {
         scope_id: impl Into<String>,
         population_id: impl Into<String>,
     ) -> Result<Self, DatasetError> {
+        let scope_id = scope_id.into();
+        let population_id = population_id.into();
         if outcomes.is_empty() || outcomes.len() != pred_yes_probs.len() {
             return Err(DatasetError::ScoringViolation {
                 detail: "outcomes and pred_yes_probs must be non-empty and equal length".to_owned(),
@@ -781,12 +792,22 @@ impl LikelihoodKlBallCertificate {
         let mut log_q_hi = ExactRat::ZERO;
         let mut log_p_lo = ExactRat::ZERO;
 
+        let mut obs_hasher = Sha256::new();
+        obs_hasher.update(b"semarb/kl_observations/v1\0");
+        obs_hasher.update(t_count.to_le_bytes());
+        obs_hasher.update(cand_yes_prob.num().to_le_bytes());
+        obs_hasher.update(cand_yes_prob.den().to_le_bytes());
+
         for (&y, &p_yes) in outcomes.iter().zip(pred_yes_probs.iter()) {
             if p_yes < ExactRat::ZERO || p_yes > ExactRat::ONE {
                 return Err(DatasetError::ScoringViolation {
                     detail: format!("predictor YES probability {p_yes} outside [0, 1]"),
                 });
             }
+            obs_hasher.update([u8::from(y)]);
+            obs_hasher.update(p_yes.num().to_le_bytes());
+            obs_hasher.update(p_yes.den().to_le_bytes());
+
             let q_t = if y {
                 yes_count += 1;
                 p_yes
@@ -819,12 +840,12 @@ impl LikelihoodKlBallCertificate {
         // Exact empirical maximum-likelihood log-likelihood UPPER bound `L_emp_hi >= L_emp`:
         // `L_emp = k * ln(k/T) + (T - k) * ln((T - k)/T)`, with `0 * ln(0) = 0`.
         let no_count = t_count - yes_count;
+        let empirical_yes_rate =
+            ExactRat::from_u64(yes_count).checked_div(ExactRat::from_u64(t_count))?;
         let mut l_emp_hi = ExactRat::ZERO;
         if yes_count > 0 && yes_count < t_count {
-            let p_hat_yes =
-                ExactRat::from_u64(yes_count).checked_div(ExactRat::from_u64(t_count))?;
             let p_hat_no = ExactRat::from_u64(no_count).checked_div(ExactRat::from_u64(t_count))?;
-            let (_, ln_yes_hi) = exact_ln_bounds(p_hat_yes)?;
+            let (_, ln_yes_hi) = exact_ln_bounds(empirical_yes_rate)?;
             let (_, ln_no_hi) = exact_ln_bounds(p_hat_no)?;
             let term_yes = ExactRat::from_u64(yes_count).checked_mul(ln_yes_hi)?;
             let term_no = ExactRat::from_u64(no_count).checked_mul(ln_no_hi)?;
@@ -855,15 +876,658 @@ impl LikelihoodKlBallCertificate {
             });
         }
 
-        Self::verified(
+        Self::verify_algebraic_premises(
             t_count,
             min_lik,
             log_regret_bound_r,
             survival_alpha,
             kl_radius_upper_rho,
+            &scope_id,
+            &population_id,
+        )?;
+
+        let mut obs_digest = [0u8; 32];
+        obs_digest.copy_from_slice(&obs_hasher.finalize());
+
+        Ok(LikelihoodKlBallCertificate {
+            sample_count_t: t_count,
+            min_observed_likelihood: min_lik,
+            log_regret_bound_r,
+            survival_alpha,
+            kl_radius_upper_rho,
             scope_id,
             population_id,
-        )
+            observations_verified: true,
+            empirical_yes_rate,
+            cand_yes_prob,
+            observations_digest: Digest(obs_digest),
+        })
+    }
+
+    pub fn sample_count_t(&self) -> u64 {
+        self.sample_count_t
+    }
+
+    pub fn min_observed_likelihood(&self) -> ExactRat {
+        self.min_observed_likelihood
+    }
+
+    pub fn log_regret_bound_r(&self) -> ExactRat {
+        self.log_regret_bound_r
+    }
+
+    pub fn survival_alpha(&self) -> ExactRat {
+        self.survival_alpha
+    }
+
+    pub fn kl_radius_upper_rho(&self) -> ExactRat {
+        self.kl_radius_upper_rho
+    }
+
+    pub fn scope_id(&self) -> &str {
+        &self.scope_id
+    }
+
+    pub fn population_id(&self) -> &str {
+        &self.population_id
+    }
+
+    pub fn is_observation_verified(&self) -> bool {
+        self.observations_verified
+    }
+
+    pub fn empirical_yes_rate(&self) -> ExactRat {
+        self.empirical_yes_rate
+    }
+
+    pub fn cand_yes_prob(&self) -> ExactRat {
+        self.cand_yes_prob
+    }
+
+    pub fn observations_digest(&self) -> Digest {
+        self.observations_digest
+    }
+}
+
+/// **Sealed** open trajectory-conditioning predicate describing which execution/continuation
+/// trajectory class a calibrated credal law applies to (NOT a closed 4-label enum! Covers
+/// arbitrary multi-leg, partial-fill, hedge-miss, recovery, resting-maker, crossing-taker,
+/// options/futures, and settlement continuations across all venues and asset classes!).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TrajectoryConditioningPredicate {
+    predicate_id: String,
+    scope_description: String,
+    /// Non-zero SHA-256 digest committing to the canonical specification of the conditioning predicate.
+    predicate_digest: Digest,
+}
+
+impl TrajectoryConditioningPredicate {
+    pub fn verified(
+        predicate_id: impl Into<String>,
+        scope_description: impl Into<String>,
+        predicate_digest: Digest,
+    ) -> Result<Self, DatasetError> {
+        let predicate_id = predicate_id.into();
+        let scope_description = scope_description.into();
+        if predicate_id.is_empty() || scope_description.is_empty() {
+            return Err(DatasetError::ScoringViolation {
+                detail: "TrajectoryConditioningPredicate requires non-empty predicate_id and scope_description".to_owned(),
+            });
+        }
+        if predicate_digest == Digest([0u8; 32]) {
+            return Err(DatasetError::ScoringViolation {
+                detail: "TrajectoryConditioningPredicate refuses all-zero predicate_digest"
+                    .to_owned(),
+            });
+        }
+        Ok(TrajectoryConditioningPredicate {
+            predicate_id,
+            scope_description,
+            predicate_digest,
+        })
+    }
+
+    pub fn predicate_id(&self) -> &str {
+        &self.predicate_id
+    }
+
+    pub fn scope_description(&self) -> &str {
+        &self.scope_description
+    }
+
+    pub fn predicate_digest(&self) -> Digest {
+        self.predicate_digest
+    }
+}
+
+/// **Sealed** discrete trajectory outcome in a general multi-leg, partial-fill, hedge-miss,
+/// recovery, or settlement outcome space (`sierra` master-plan review: carries BOTH after-fee
+/// cash payoff AND worst-prefix downside + capital occupancy, with binary `$1/$0` as a 2-outcome
+/// special case!).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrajectoryOutcome {
+    outcome_id: String,
+    /// After-fee realized net cash payoff along this trajectory (exact rational USD/currency).
+    net_cash_payoff: ExactRat,
+    /// Peak worst-prefix downside / drawdown (`>= 0`) encountered along any execution prefix.
+    worst_prefix_downside: ExactRat,
+    /// Capital occupancy duration in nanoseconds until cash/collateral release.
+    capital_occupancy_ns: u64,
+}
+
+impl TrajectoryOutcome {
+    pub fn new(
+        outcome_id: impl Into<String>,
+        net_cash_payoff: ExactRat,
+        worst_prefix_downside: ExactRat,
+        capital_occupancy_ns: u64,
+    ) -> Result<Self, DatasetError> {
+        let outcome_id = outcome_id.into();
+        if outcome_id.is_empty() {
+            return Err(DatasetError::ScoringViolation {
+                detail: "TrajectoryOutcome requires non-empty outcome_id".to_owned(),
+            });
+        }
+        if worst_prefix_downside < ExactRat::ZERO {
+            return Err(DatasetError::ScoringViolation {
+                detail: format!(
+                    "TrajectoryOutcome `{outcome_id}` worst_prefix_downside ({worst_prefix_downside}) must be >= 0"
+                ),
+            });
+        }
+        Ok(TrajectoryOutcome {
+            outcome_id,
+            net_cash_payoff,
+            worst_prefix_downside,
+            capital_occupancy_ns,
+        })
+    }
+
+    pub fn outcome_id(&self) -> &str {
+        &self.outcome_id
+    }
+
+    pub fn net_cash_payoff(&self) -> ExactRat {
+        self.net_cash_payoff
+    }
+
+    pub fn worst_prefix_downside(&self) -> ExactRat {
+        self.worst_prefix_downside
+    }
+
+    pub fn capital_occupancy_ns(&self) -> u64 {
+        self.capital_occupancy_ns
+    }
+}
+
+/// One normalized probability distribution `mu` over the trajectory outcomes in a non-convex credal
+/// family `K = {mu_1, ..., mu_m}` (all weights `>= 0`, summing exactly to `1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrajectoryCredalLaw {
+    law_id: String,
+    probabilities: Vec<ExactRat>,
+}
+
+impl TrajectoryCredalLaw {
+    pub fn new(
+        law_id: impl Into<String>,
+        probabilities: Vec<ExactRat>,
+    ) -> Result<Self, DatasetError> {
+        let law_id = law_id.into();
+        if law_id.is_empty() || probabilities.is_empty() {
+            return Err(DatasetError::ScoringViolation {
+                detail: "TrajectoryCredalLaw requires non-empty law_id and probabilities"
+                    .to_owned(),
+            });
+        }
+        let mut sum = ExactRat::ZERO;
+        for &p in &probabilities {
+            if p < ExactRat::ZERO || p > ExactRat::ONE {
+                return Err(DatasetError::ScoringViolation {
+                    detail: format!("TrajectoryCredalLaw `{law_id}` entry {p} outside [0, 1]"),
+                });
+            }
+            sum = sum.checked_add(p)?;
+        }
+        if sum != ExactRat::ONE {
+            return Err(DatasetError::ScoringViolation {
+                detail: format!("TrajectoryCredalLaw `{law_id}` sums to {sum}, expected 1"),
+            });
+        }
+        Ok(TrajectoryCredalLaw {
+            law_id,
+            probabilities,
+        })
+    }
+
+    pub fn law_id(&self) -> &str {
+        &self.law_id
+    }
+
+    pub fn probabilities(&self) -> &[ExactRat] {
+        &self.probabilities
+    }
+}
+
+/// **Sealed** calibrated trajectory-law transport certificate carrying an inhabited non-convex
+/// credal family `K` over arbitrary multi-leg, partial-fill, hedge-miss, recovery, and settlement
+/// [`TrajectoryOutcome`]s under an open [`TrajectoryConditioningPredicate`], authenticated against
+/// non-empty tape-recorded pre-determination [`RecordedForecastIssuance`]s (LCF Rules 2-3,
+/// `sierra-centre-a399a10.md` §§1, 3, `sierra-prelive-c791237.md` §4).
+///
+/// All fields are strictly private (read-only getters only), and [`Self::verified_on`] accepts ONLY
+/// `&[RecordedForecastIssuance]` — making passing a retrospective `HistoricalReplayForecast` a
+/// **compile-time type error**! Zero binary ceiling, zero closed 4-case enum, zero arbitrary thresholds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrajectoryLawTransportCertificate {
+    model_bundle_digest: Digest,
+    scope_id: String,
+    population_id: String,
+    selected_cut: Cut,
+    issued_cut: Cut,
+    conditioning: TrajectoryConditioningPredicate,
+    outcomes: Vec<TrajectoryOutcome>,
+    calibrated_credal_family: Vec<TrajectoryCredalLaw>,
+    /// Certified nonnegative rational outer total-variation bound (`in [0, 1]`) from the
+    /// calibration population to the decision's trajectory outcome law.
+    tv_transport_bound: ExactRat,
+    /// Exact assumption-free censoring bracket `(lo, hi)` on the evaluation population (`0 <= lo <= hi <= 1`).
+    censoring_bracket: (ExactRat, ExactRat),
+    /// Non-zero SHA-256 digest committing to the transport derivation / assessment population.
+    transport_proof_digest: Digest,
+    /// Count of verified tape-recorded [`RecordedForecastIssuance`] witnesses supporting this transport.
+    recorded_issuance_count: u64,
+    /// Count of supporting issuances whose first establishing determination occurred strictly after
+    /// `forecast_cut` and at or before `issued_cut` (must be `>= 1`).
+    resolved_issuance_count: u64,
+    /// Count of supporting issuances still right-censored as of `issued_cut` (kept in population!).
+    censored_issuance_count: u64,
+    /// Canonical SHA-256 digest over the supporting [`RecordedForecastIssuance`] witness records.
+    recorded_issuances_digest: Digest,
+}
+
+impl TrajectoryLawTransportCertificate {
+    /// Construct and verify a [`TrajectoryLawTransportCertificate`] strictly against `dataset`'s
+    /// authenticated cut chain, an inhabited credal family over trajectory outcomes, and a
+    /// non-empty slice of tape-recorded pre-determination [`RecordedForecastIssuance`] witnesses
+    /// (compile-time refusal of `HistoricalReplayForecast`!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verified_on(
+        dataset: &Dataset,
+        model_bundle_digest: Digest,
+        scope_id: impl Into<String>,
+        population_id: impl Into<String>,
+        selected_cut: Cut,
+        issued_cut: Cut,
+        conditioning: TrajectoryConditioningPredicate,
+        outcomes: Vec<TrajectoryOutcome>,
+        calibrated_credal_family: Vec<TrajectoryCredalLaw>,
+        tv_transport_bound: ExactRat,
+        censoring_bracket: (ExactRat, ExactRat),
+        transport_proof_digest: Digest,
+        recorded_issuances: &[RecordedForecastIssuance],
+    ) -> Result<Self, DatasetError> {
+        let scope_id = scope_id.into();
+        let population_id = population_id.into();
+        if scope_id.is_empty() || population_id.is_empty() {
+            return Err(DatasetError::ScoringViolation {
+                detail:
+                    "TrajectoryLawTransportCertificate requires non-empty scope_id and population_id"
+                        .to_owned(),
+            });
+        }
+        let zero_digest = Digest([0u8; 32]);
+        if model_bundle_digest == zero_digest {
+            return Err(DatasetError::ScoringViolation {
+                detail: "TrajectoryLawTransportCertificate refuses all-zero model_bundle_digest"
+                    .to_owned(),
+            });
+        }
+        if transport_proof_digest == zero_digest {
+            return Err(DatasetError::ScoringViolation {
+                detail: "TrajectoryLawTransportCertificate refuses all-zero transport_proof_digest"
+                    .to_owned(),
+            });
+        }
+        if outcomes.is_empty() {
+            return Err(DatasetError::ScoringViolation {
+                detail: "TrajectoryLawTransportCertificate requires at least one TrajectoryOutcome"
+                    .to_owned(),
+            });
+        }
+        if calibrated_credal_family.is_empty() {
+            return Err(DatasetError::ScoringViolation {
+                detail: "TrajectoryLawTransportCertificate requires inhabited credal family K"
+                    .to_owned(),
+            });
+        }
+        for law in &calibrated_credal_family {
+            if law.probabilities.len() != outcomes.len() {
+                return Err(DatasetError::ScoringViolation {
+                    detail: format!(
+                        "TrajectoryCredalLaw `{}` length {} != outcomes count {}",
+                        law.law_id,
+                        law.probabilities.len(),
+                        outcomes.len()
+                    ),
+                });
+            }
+        }
+        if recorded_issuances.is_empty() {
+            return Err(DatasetError::ScoringViolation {
+                detail: "TrajectoryLawTransportCertificate requires at least one tape-recorded pre-determination RecordedForecastIssuance".to_owned(),
+            });
+        }
+        dataset.assert_authenticated_cut(selected_cut)?;
+        dataset.assert_authenticated_cut(issued_cut)?;
+        if selected_cut.next > issued_cut.next {
+            return Err(DatasetError::CutViolation {
+                detail: format!(
+                    "TrajectoryLawTransportCertificate selected_cut ({}) post-dates issued_cut ({})",
+                    selected_cut.next.0, issued_cut.next.0
+                ),
+            });
+        }
+        if tv_transport_bound < ExactRat::ZERO || tv_transport_bound > ExactRat::ONE {
+            return Err(DatasetError::ScoringViolation {
+                detail: format!(
+                    "tv_transport_bound {} must lie in [0, 1]",
+                    tv_transport_bound
+                ),
+            });
+        }
+        let (c_lo, c_hi) = censoring_bracket;
+        if c_lo < ExactRat::ZERO || c_hi > ExactRat::ONE || c_lo > c_hi {
+            return Err(DatasetError::ScoringViolation {
+                detail: format!("invalid censoring_bracket [{c_lo}, {c_hi}]"),
+            });
+        }
+
+        let mut iss_hasher = Sha256::new();
+        iss_hasher.update(b"semarb/trajectory_transport_issuances/v1\0");
+        iss_hasher.update(conditioning.predicate_digest.0);
+        let mut seen_issuances: BTreeSet<(PosingId, ForecastId)> = BTreeSet::new();
+        let mut resolved_issuance_count: u64 = 0;
+        let mut censored_issuance_count: u64 = 0;
+        for iss in recorded_issuances {
+            if !seen_issuances.insert((iss.posing_id(), iss.forecast_id())) {
+                return Err(DatasetError::ScoringViolation {
+                    detail: format!(
+                        "duplicate RecordedForecastIssuance (posing={}, forecast={})",
+                        iss.posing_id().0,
+                        iss.forecast_id().0
+                    ),
+                });
+            }
+            // Re-authenticate against `dataset` itself so an issuance minted on a different tape
+            // or invalidated by a determination before `forecast_cut` is refused unconditionally!
+            let Some(stmt) = dataset.recorded_forecast_statement(iss.forecast_record_seq()) else {
+                return Err(DatasetError::ContractViolation {
+                    detail: format!(
+                        "RecordedForecastIssuance seq {} not found on dataset",
+                        iss.forecast_record_seq().0
+                    ),
+                });
+            };
+            if stmt.posing_id() != iss.posing_id()
+                || stmt.forecast_id() != iss.forecast_id()
+                || stmt.recorded_at_cut() != iss.forecast_cut()
+                || stmt.model_bundle_digest() != iss.model_bundle_digest()
+                || stmt.scope_id() != iss.scope_id()
+                || stmt.lineage_digest() != iss.lineage_digest()
+            {
+                return Err(DatasetError::ContractViolation {
+                    detail: format!(
+                        "RecordedForecastIssuance at seq {} does not match dataset statement",
+                        iss.forecast_record_seq().0
+                    ),
+                });
+            }
+            dataset.assert_authenticated_cut(iss.forecast_cut())?;
+            if iss.model_bundle_digest() != model_bundle_digest {
+                return Err(DatasetError::ScoringViolation {
+                    detail: format!(
+                        "RecordedForecastIssuance model_bundle_digest {} != certificate {}",
+                        iss.model_bundle_digest(),
+                        model_bundle_digest
+                    ),
+                });
+            }
+            if iss.scope_id() != scope_id {
+                return Err(DatasetError::ScoringViolation {
+                    detail: format!(
+                        "RecordedForecastIssuance scope `{}` != certificate scope `{scope_id}`",
+                        iss.scope_id()
+                    ),
+                });
+            }
+            if iss.forecast_cut().next < selected_cut.next {
+                return Err(DatasetError::CutViolation {
+                    detail: format!(
+                        "RecordedForecastIssuance forecast_cut ({}) precedes selected_cut ({})",
+                        iss.forecast_cut().next.0,
+                        selected_cut.next.0
+                    ),
+                });
+            }
+            if iss.forecast_cut().next > issued_cut.next {
+                return Err(DatasetError::CutViolation {
+                    detail: format!(
+                        "RecordedForecastIssuance forecast_cut ({}) post-dates issued_cut ({})",
+                        iss.forecast_cut().next.0,
+                        issued_cut.next.0
+                    ),
+                });
+            }
+            if let Some(est) = dataset.first_establishing_assessment(iss.posing_id()) {
+                dataset.assert_authenticated_cut(est.evaluation_cut)?;
+                if iss.forecast_cut().next >= est.evaluation_cut.next {
+                    return Err(DatasetError::CutViolation {
+                        detail: format!(
+                            "RecordedForecastIssuance forecast_cut ({}) does not strictly precede first_establishing_assessment ({})",
+                            iss.forecast_cut().next.0,
+                            est.evaluation_cut.next.0
+                        ),
+                    });
+                }
+                if est.evaluation_cut.next <= issued_cut.next {
+                    resolved_issuance_count += 1;
+                    iss_hasher.update([1u8]);
+                    iss_hasher.update(est.evaluation_cut.digest.0);
+                } else {
+                    censored_issuance_count += 1;
+                    iss_hasher.update([0u8]);
+                }
+            } else {
+                censored_issuance_count += 1;
+                iss_hasher.update([0u8]);
+            }
+            iss_hasher.update(iss.posing_id().0.to_le_bytes());
+            iss_hasher.update(iss.forecast_id().0.to_le_bytes());
+            iss_hasher.update(iss.forecast_record_seq().0.to_le_bytes());
+            iss_hasher.update(iss.forecast_cut().digest.0);
+        }
+        if resolved_issuance_count == 0 {
+            return Err(DatasetError::ScoringViolation {
+                detail: "TrajectoryLawTransportCertificate requires at least one resolved pre-determination RecordedForecastIssuance by issued_cut".to_owned(),
+            });
+        }
+        let mut iss_digest = [0u8; 32];
+        iss_digest.copy_from_slice(&iss_hasher.finalize());
+
+        Ok(TrajectoryLawTransportCertificate {
+            model_bundle_digest,
+            scope_id,
+            population_id,
+            selected_cut,
+            issued_cut,
+            conditioning,
+            outcomes,
+            calibrated_credal_family,
+            tv_transport_bound,
+            censoring_bracket,
+            transport_proof_digest,
+            recorded_issuance_count: u64::try_from(recorded_issuances.len())
+                .expect("issuances len fits u64"),
+            resolved_issuance_count,
+            censored_issuance_count,
+            recorded_issuances_digest: Digest(iss_digest),
+        })
+    }
+
+    pub fn model_bundle_digest(&self) -> Digest {
+        self.model_bundle_digest
+    }
+
+    pub fn scope_id(&self) -> &str {
+        &self.scope_id
+    }
+
+    pub fn population_id(&self) -> &str {
+        &self.population_id
+    }
+
+    pub fn selected_cut(&self) -> Cut {
+        self.selected_cut
+    }
+
+    pub fn issued_cut(&self) -> Cut {
+        self.issued_cut
+    }
+
+    pub fn conditioning(&self) -> &TrajectoryConditioningPredicate {
+        &self.conditioning
+    }
+
+    pub fn outcomes(&self) -> &[TrajectoryOutcome] {
+        &self.outcomes
+    }
+
+    pub fn calibrated_credal_family(&self) -> &[TrajectoryCredalLaw] {
+        &self.calibrated_credal_family
+    }
+
+    pub fn tv_transport_bound(&self) -> ExactRat {
+        self.tv_transport_bound
+    }
+
+    pub fn censoring_bracket(&self) -> (ExactRat, ExactRat) {
+        self.censoring_bracket
+    }
+
+    pub fn transport_proof_digest(&self) -> Digest {
+        self.transport_proof_digest
+    }
+
+    pub fn recorded_issuance_count(&self) -> u64 {
+        self.recorded_issuance_count
+    }
+
+    pub fn resolved_issuance_count(&self) -> u64 {
+        self.resolved_issuance_count
+    }
+
+    pub fn censored_issuance_count(&self) -> u64 {
+        self.censored_issuance_count
+    }
+
+    pub fn recorded_issuances_digest(&self) -> Digest {
+        self.recorded_issuances_digest
+    }
+
+    /// Universal Kantorovich-Rubinstein / bounded-TV credal expectation bracket over ALL laws
+    /// within `tv_transport_bound` of `calibrated_credal_family`:
+    /// `[min_{mu in K} E_mu[payoff] - tv * span, max_{mu in K} E_mu[payoff] + tv * span]`
+    /// clamped to `[min_payoff, max_payoff]`, where `span = max_payoff - min_payoff`.
+    pub fn net_cash_expectation_bracket(&self) -> Result<(ExactRat, ExactRat), DatasetError> {
+        let mut min_pay = self.outcomes[0].net_cash_payoff;
+        let mut max_pay = min_pay;
+        for o in &self.outcomes[1..] {
+            if o.net_cash_payoff < min_pay {
+                min_pay = o.net_cash_payoff;
+            }
+            if o.net_cash_payoff > max_pay {
+                max_pay = o.net_cash_payoff;
+            }
+        }
+        let span = max_pay.checked_sub(min_pay)?;
+        let shift = self.tv_transport_bound.checked_mul(span)?;
+
+        let mut min_exp: Option<ExactRat> = None;
+        let mut max_exp: Option<ExactRat> = None;
+        for law in &self.calibrated_credal_family {
+            let mut acc = ExactRat::ZERO;
+            for (&p, o) in law.probabilities.iter().zip(self.outcomes.iter()) {
+                acc = acc.checked_add(p.checked_mul(o.net_cash_payoff)?)?;
+            }
+            min_exp = match min_exp {
+                None => Some(acc),
+                Some(cur) if acc < cur => Some(acc),
+                Some(cur) => Some(cur),
+            };
+            max_exp = match max_exp {
+                None => Some(acc),
+                Some(cur) if acc > cur => Some(acc),
+                Some(cur) => Some(cur),
+            };
+        }
+        let lo_raw = min_exp.expect("inhabited K").checked_sub(shift)?;
+        let hi_raw = max_exp.expect("inhabited K").checked_add(shift)?;
+        let lo = if lo_raw < min_pay { min_pay } else { lo_raw };
+        let hi = if hi_raw > max_pay { max_pay } else { hi_raw };
+        Ok((lo, hi))
+    }
+
+    /// Exact worst-prefix downside upper bound across every trajectory reachable under the
+    /// transported credal family (`max_i worst_prefix_downside_i` over positive-support outcomes,
+    /// or across ALL outcomes whenever `tv_transport_bound > 0`!).
+    pub fn worst_prefix_downside_upper_bound(&self) -> ExactRat {
+        let mut worst = ExactRat::ZERO;
+        for (idx, o) in self.outcomes.iter().enumerate() {
+            let reachable = self.tv_transport_bound > ExactRat::ZERO
+                || self
+                    .calibrated_credal_family
+                    .iter()
+                    .any(|law| law.probabilities[idx] > ExactRat::ZERO);
+            if reachable && o.worst_prefix_downside > worst {
+                worst = o.worst_prefix_downside;
+            }
+        }
+        worst
+    }
+
+    /// Two-outcome special case projection: when `outcomes.len() == 2`, returns the TV-widened
+    /// probability enclosure `[lo, hi]` for outcome 0 (clamped to `[0, 1]`). Returns `None` for
+    /// multi-outcome (`!= 2`) trajectory families!
+    pub fn binary_probability_enclosure(
+        &self,
+    ) -> Result<Option<(ExactRat, ExactRat)>, DatasetError> {
+        if self.outcomes.len() != 2 {
+            return Ok(None);
+        }
+        let mut p_min = self.calibrated_credal_family[0].probabilities[0];
+        let mut p_max = p_min;
+        for law in &self.calibrated_credal_family[1..] {
+            let p = law.probabilities[0];
+            if p < p_min {
+                p_min = p;
+            }
+            if p > p_max {
+                p_max = p;
+            }
+        }
+        let lo = if p_min > self.tv_transport_bound {
+            p_min.checked_sub(self.tv_transport_bound)?
+        } else {
+            ExactRat::ZERO
+        };
+        let hi_sum = p_max.checked_add(self.tv_transport_bound)?;
+        let hi = if hi_sum > ExactRat::ONE {
+            ExactRat::ONE
+        } else {
+            hi_sum
+        };
+        Ok(Some((lo, hi)))
     }
 }
 

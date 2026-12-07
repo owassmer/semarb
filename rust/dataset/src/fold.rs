@@ -27,14 +27,15 @@ use tape::record::{Cut, Digest, Identity, Live, Record, RunId, Seq, StreamId, Wh
 use crate::clock::{compare_instants, ClockBridge, ClockDomain, Instant, TemporalOrder};
 use crate::coverage::{CoverageState, KeepClass, ProjectionSpec, TimeWindow, WriterCoverageBasis};
 use crate::evaluator::{
-    AssertionContent, EstablishedAssertion, PermittedAssertion, PermittedAssertionView,
-    PermittedCensoring, PermittedCheckpointSummary, PermittedCoverageSummary, PermittedFinality,
-    PermittedStreamCoverage, PermittedSupport, PosingProposal, PosingRule, ProvenanceStratum,
-    RawRecordEvaluator, RestrictedAssessor,
+    AssertionContent, AssertionForce, EstablishedAssertion, PermittedAssertion,
+    PermittedAssertionView, PermittedCensoring, PermittedCheckpointSummary,
+    PermittedCoverageSummary, PermittedFinality, PermittedStreamCoverage, PermittedSupport,
+    PosingProposal, PosingRule, ProvenanceStratum, RawRecordEvaluator, RestrictedAssessor,
 };
 use crate::objects::{
     AnswerSupport, AnswerValue, Assessment, Censoring, Dataset, DeskActionAttribution, Finality,
-    OccurrenceArrival, OpenPremise, Posing, PosingId,
+    OccurrenceArrival, OpenPremise, Posing, PosingId, PosingIssuance, RecordedAuthorization,
+    RecordedForecastStatement, RecordedTransformAttestation, SubjectId,
 };
 use crate::permission::{AvailabilityTracker, InformationTerm, RecordClearance};
 use crate::rat::ExactRat;
@@ -101,9 +102,139 @@ pub struct Fold<
     last_newly_visible_start: usize,
     released_conditions: BTreeMap<String, Seq>,
     posing_proposals: BTreeMap<PosingId, (PosingProposal, u64)>,
+    last_obs_wall_ns_by_subject: BTreeMap<SubjectId, u64>,
     clock_bridges: Vec<ClockBridge>,
     next_posing_id: u64,
     dataset: Dataset,
+}
+
+/// One authenticated permitted transition emitted by [`Fold::step_record_transition`] and
+/// [`PermittedDatasetExporter`], consumed identically by live `desk` and offline
+/// `desk dataset export-permitted` (`sierra-centre-a399a10.md` §1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermittedTransitionBatch {
+    pub tape_cut: Cut,
+    pub record_wall_ns: u64,
+    pub permitted_step: u64,
+    pub projection_digest: Digest,
+    pub newly_visible: Vec<PermittedAssertion>,
+    pub coverage: PermittedCoverageSummary,
+    pub clock_bridges: Vec<ClockBridge>,
+    pub new_posings: Vec<Posing>,
+    pub new_issuances: Vec<PosingIssuance>,
+}
+
+/// Streaming exporter stepping a [`Fold`] over any sequence or tape [`Reader`] of [`Record`]s,
+/// yielding exact authenticated [`PermittedTransitionBatch`]es one record at a time.
+pub struct PermittedDatasetExporter<
+    'a,
+    E: RawRecordEvaluator,
+    A: RestrictedAssessor,
+    P: PosingRule,
+    C: Fn(&Record) -> RecordClearance,
+    I: Iterator<Item = Result<Record, DatasetError>>,
+> {
+    fold: Fold<'a, E, A, P, C>,
+    records: I,
+}
+
+impl<
+        'a,
+        E: RawRecordEvaluator,
+        A: RestrictedAssessor,
+        P: PosingRule,
+        C: Fn(&Record) -> RecordClearance,
+        I: Iterator<Item = Result<Record, DatasetError>>,
+    > PermittedDatasetExporter<'a, E, A, P, C, I>
+{
+    pub fn new(fold: Fold<'a, E, A, P, C>, records: I) -> Self {
+        PermittedDatasetExporter { fold, records }
+    }
+
+    /// Advance the underlying [`Fold`] by one record and emit its authenticated permitted transition.
+    pub fn next_transition(&mut self) -> Result<Option<PermittedTransitionBatch>, DatasetError> {
+        let Some(rec_res) = self.records.next() else {
+            return Ok(None);
+        };
+        let rec = rec_res?;
+        let batch = self.fold.step_record_transition(&rec)?;
+        Ok(Some(batch))
+    }
+
+    pub fn fold(&self) -> &Fold<'a, E, A, P, C> {
+        &self.fold
+    }
+
+    pub fn fold_mut(&mut self) -> &mut Fold<'a, E, A, P, C> {
+        &mut self.fold
+    }
+
+    pub fn into_fold(self) -> Fold<'a, E, A, P, C> {
+        self.fold
+    }
+}
+
+/// Streaming exporter stepping a [`Fold`] directly over a `tape::directory::Reader`, faithfully
+/// observing `directory::Next::Marked` drive-sync watermarks and emitting one authenticated
+/// [`PermittedTransitionBatch`] per [`Record`]!
+pub struct PermittedTapeExporter<
+    'a,
+    E: RawRecordEvaluator,
+    A: RestrictedAssessor,
+    P: PosingRule,
+    C: Fn(&Record) -> RecordClearance,
+> {
+    fold: Fold<'a, E, A, P, C>,
+    reader: Reader,
+}
+
+impl<
+        'a,
+        E: RawRecordEvaluator,
+        A: RestrictedAssessor,
+        P: PosingRule,
+        C: Fn(&Record) -> RecordClearance,
+    > PermittedTapeExporter<'a, E, A, P, C>
+{
+    pub fn open(fold: Fold<'a, E, A, P, C>, tape_dir: &Path) -> Self {
+        PermittedTapeExporter {
+            fold,
+            reader: Reader::open(tape_dir),
+        }
+    }
+
+    /// Advance until the next tape [`Record`] (updating `AtReceipt` availability on every `Marked`
+    /// item along the way) and return its authenticated [`PermittedTransitionBatch`], or `Ok(None)`
+    /// at the current end of the tape.
+    pub fn next_transition(&mut self) -> Result<Option<PermittedTransitionBatch>, DatasetError> {
+        loop {
+            match self.reader.next_item().map_err(|e| DatasetError::Tape {
+                detail: e.to_string(),
+            })? {
+                directory::Next::Record(record) => {
+                    let batch = self.fold.step_record_transition(&record)?;
+                    return Ok(Some(batch));
+                }
+                directory::Next::Marked { cut, written } => {
+                    let active = self.fold.live.at_receipt();
+                    self.fold.availability.observe_mark(cut, written, &active);
+                }
+                directory::Next::End(_) => return Ok(None),
+            }
+        }
+    }
+
+    pub fn fold(&self) -> &Fold<'a, E, A, P, C> {
+        &self.fold
+    }
+
+    pub fn fold_mut(&mut self) -> &mut Fold<'a, E, A, P, C> {
+        &mut self.fold
+    }
+
+    pub fn into_fold(self) -> Fold<'a, E, A, P, C> {
+        self.fold
+    }
 }
 
 fn allow_all_unrestricted(_record: &Record) -> RecordClearance {
@@ -180,6 +311,21 @@ fn hash_answer_value(h: &mut Sha256, v: &AnswerValue) {
             h.update([3u8]);
             hash_str(h, vocabulary);
             hash_str(h, token);
+        }
+        AnswerValue::CashCompletionVector(vec) => {
+            h.update([4u8]);
+            h.update(u64::try_from(vec.len()).expect("len").to_le_bytes());
+            for &r in vec {
+                hash_rat(h, r);
+            }
+        }
+        AnswerValue::Distribution(entries) => {
+            h.update([5u8]);
+            h.update(u64::try_from(entries.len()).expect("len").to_le_bytes());
+            for (lbl, p) in entries {
+                hash_str(h, lbl);
+                hash_rat(h, *p);
+            }
         }
     }
 }
@@ -315,6 +461,201 @@ fn hash_content(h: &mut Sha256, content: &AssertionContent) {
                     .to_le_bytes(),
             );
             h.update(canonical_bytes);
+        }
+        AssertionContent::WeightActivationAuthorization {
+            bundle_digest,
+            authorized_scope,
+            authorization_digest,
+        } => {
+            h.update([9u8]);
+            h.update(bundle_digest.0);
+            hash_str(h, authorized_scope);
+            h.update(authorization_digest.0);
+        }
+        AssertionContent::TransformAttestation {
+            encoder_digest,
+            payload_digest,
+            output_blocks_digest,
+            transform_digest,
+        } => {
+            h.update([10u8]);
+            h.update(encoder_digest.0);
+            h.update(payload_digest.0);
+            h.update(output_blocks_digest.0);
+            h.update(transform_digest.0);
+        }
+        AssertionContent::SourceBindingAdmission {
+            authority,
+            source_key,
+            version_id,
+            payload_digest,
+            valid_from,
+            valid_until,
+            precedence,
+        } => {
+            h.update([11u8]);
+            hash_str(h, authority);
+            hash_str(h, source_key);
+            hash_str(h, version_id);
+            h.update(payload_digest.0);
+            match valid_from {
+                Some(inst) => {
+                    h.update([1u8]);
+                    hash_instant(h, inst);
+                }
+                None => h.update([0u8]),
+            }
+            match valid_until {
+                Some(inst) => {
+                    h.update([1u8]);
+                    hash_instant(h, inst);
+                }
+                None => h.update([0u8]),
+            }
+            h.update(precedence.to_le_bytes());
+        }
+        AssertionContent::SourceWithdrawal {
+            authority,
+            source_key,
+            version_id,
+            reason,
+        } => {
+            h.update([12u8]);
+            hash_str(h, authority);
+            hash_str(h, source_key);
+            hash_str(h, version_id);
+            hash_str(h, reason);
+        }
+        AssertionContent::SystemOneReply {
+            question_digest,
+            request_digest,
+            reply_digest,
+            deployment_id,
+            model_version,
+            payload_bytes,
+        } => {
+            h.update([13u8]);
+            h.update(question_digest.0);
+            h.update(request_digest.0);
+            h.update(reply_digest.0);
+            hash_str(h, deployment_id);
+            hash_str(h, model_version);
+            h.update(
+                u64::try_from(payload_bytes.len())
+                    .expect("len")
+                    .to_le_bytes(),
+            );
+            h.update(payload_bytes);
+        }
+        AssertionContent::OrderBookSnapshot { bids, asks, unit } => {
+            h.update([14u8]);
+            hash_str(h, unit);
+            h.update(u64::try_from(bids.len()).expect("len").to_le_bytes());
+            for &(p, s) in bids {
+                hash_rat(h, p);
+                hash_rat(h, s);
+            }
+            h.update(u64::try_from(asks.len()).expect("len").to_le_bytes());
+            for &(p, s) in asks {
+                hash_rat(h, p);
+                hash_rat(h, s);
+            }
+        }
+        AssertionContent::ReferenceQuote {
+            value,
+            unit,
+            metric_kind,
+        } => {
+            h.update([15u8]);
+            hash_rat(h, *value);
+            hash_str(h, unit);
+            hash_str(h, metric_kind);
+        }
+        AssertionContent::AccountStatement {
+            account_key,
+            currency,
+            free_cash,
+            reserved_cash,
+            statement_digest,
+        } => {
+            h.update([16u8]);
+            hash_str(h, account_key);
+            hash_str(h, currency);
+            hash_rat(h, *free_cash);
+            hash_rat(h, *reserved_cash);
+            h.update(statement_digest.0);
+        }
+        AssertionContent::OrderEvent {
+            account_key,
+            client_order_id,
+            venue_order_id,
+            instrument_id,
+            side,
+            limit_price,
+            requested_qty,
+            filled_qty,
+            remaining_qty,
+            status,
+        } => {
+            h.update([17u8]);
+            hash_str(h, account_key);
+            hash_str(h, client_order_id);
+            match venue_order_id {
+                Some(vid) => {
+                    h.update([1u8]);
+                    hash_str(h, vid);
+                }
+                None => h.update([0u8]),
+            }
+            hash_str(h, instrument_id);
+            hash_str(h, side);
+            hash_rat(h, *limit_price);
+            hash_rat(h, *requested_qty);
+            hash_rat(h, *filled_qty);
+            hash_rat(h, *remaining_qty);
+            hash_str(h, status);
+        }
+        AssertionContent::FillPosting {
+            account_key,
+            client_order_id,
+            fill_id,
+            instrument_id,
+            side,
+            fill_price,
+            fill_qty,
+            fee_charged,
+            balance_delta,
+            currency,
+        } => {
+            h.update([18u8]);
+            hash_str(h, account_key);
+            hash_str(h, client_order_id);
+            hash_str(h, fill_id);
+            hash_str(h, instrument_id);
+            hash_str(h, side);
+            hash_rat(h, *fill_price);
+            hash_rat(h, *fill_qty);
+            hash_rat(h, *fee_charged);
+            hash_rat(h, *balance_delta);
+            hash_str(h, currency);
+        }
+        AssertionContent::ForecastIssuance {
+            posing_id,
+            forecast_id,
+            model_bundle_digest,
+            scope_id,
+            predicted_answer,
+            credal_family_digest,
+            lineage_digest,
+        } => {
+            h.update([19u8]);
+            h.update(posing_id.0.to_le_bytes());
+            h.update(forecast_id.0.to_le_bytes());
+            h.update(model_bundle_digest.0);
+            hash_str(h, scope_id);
+            hash_answer_value(h, predicted_answer);
+            h.update(credal_family_digest.0);
+            h.update(lineage_digest.0);
         }
     }
 }
@@ -461,6 +802,7 @@ impl<
             last_newly_visible_start: 0,
             released_conditions: BTreeMap::new(),
             posing_proposals: BTreeMap::new(),
+            last_obs_wall_ns_by_subject: BTreeMap::new(),
             clock_bridges: Vec::new(),
             next_posing_id: 1,
             dataset,
@@ -641,6 +983,10 @@ impl<
         self.clock_bridges.push(bridge);
     }
 
+    pub fn clock_bridges(&self) -> &[ClockBridge] {
+        &self.clock_bridges
+    }
+
     fn is_tracked_usable_with_delta(
         tracked: &TrackedAssertion,
         cut: Cut,
@@ -720,6 +1066,16 @@ impl<
     /// Advance the fold atomically in O(1) amortized using the unified 2-phase causal batch pass
     /// (identical to cold `project_permitted_prefix` even on simultaneous imported flushes!).
     pub fn step_record(&mut self, record: &Record) -> Result<(), DatasetError> {
+        let _ = self.step_record_transition(record)?;
+        Ok(())
+    }
+
+    /// Advance the fold atomically and return the exact authenticated [`PermittedTransitionBatch`]
+    /// emitted on this step (consumed identically by live `desk` and `desk dataset export-permitted`!).
+    pub fn step_record_transition(
+        &mut self,
+        record: &Record,
+    ) -> Result<PermittedTransitionBatch, DatasetError> {
         if record.seq != self.cut.next {
             return Err(DatasetError::CutViolation {
                 detail: format!(
@@ -810,6 +1166,32 @@ impl<
                     ),
                 });
             }
+            // Sierra a399a10 §2 + LCF Rules 2-3: `What::Began` and non-constitutive assertions can
+            // NEVER establish a WeightBundle activation authorization, semantic-block transform
+            // attestation, or recorded live forecast issuance!
+            if matches!(
+                a.content,
+                AssertionContent::WeightActivationAuthorization { .. }
+                    | AssertionContent::TransformAttestation { .. }
+                    | AssertionContent::ForecastIssuance { .. }
+            ) {
+                if matches!(record.what, What::Began(_)) {
+                    return Err(DatasetError::ContractViolation {
+                        detail: format!(
+                            "What::Began record at seq {} cannot establish a WeightActivationAuthorization, TransformAttestation, or ForecastIssuance",
+                            record.seq.0
+                        ),
+                    });
+                }
+                if a.force() != AssertionForce::Constitutive {
+                    return Err(DatasetError::ContractViolation {
+                        detail: format!(
+                            "assertion at seq {} requires Constitutive writer force to establish authorization, transform attestation, or recorded forecast issuance",
+                            record.seq.0
+                        ),
+                    });
+                }
+            }
             tentative_new_tracked.push(TrackedAssertion {
                 writer: writer_id,
                 writer_is_imported,
@@ -858,22 +1240,11 @@ impl<
              next_proj_idx: &mut u64,
              entries: &mut Vec<PermittedAssertion>,
              custody: &mut Vec<(Seq, Cut, Option<OccurrenceArrival>)>| {
-                entries.push(PermittedAssertion {
-                    projected_index: *next_proj_idx,
-                    exposed_at_permitted_step: next_permitted_step,
-                    newly_visible_at_cut: true,
-                    row_id: a.row_id.clone(),
-                    content: a.content.clone(),
-                    occurrence_id: a.occurrence_id.clone(),
-                    revision_key: a.revision_key.clone(),
-                    permitted_source_instant: a.permitted_source_instant.clone(),
-                    authority: a.authority.clone(),
-                    target_mechanism_writer: a.target_mechanism_writer.clone(),
-                    stratum: a.stratum,
-                    lineage: a.lineage.clone(),
-                    subject: a.subject.clone(),
-                    releases_condition: a.releases_condition.clone(),
-                });
+                entries.push(PermittedAssertion::from_established(
+                    *next_proj_idx,
+                    next_permitted_step,
+                    a,
+                ));
                 custody.push((a.record_seq, next_cut, a.arrival.clone()));
                 *next_proj_idx += 1;
             };
@@ -1058,6 +1429,150 @@ impl<
             }
         }
 
+        // Phase 1b: Validate any newly exposed constitutive authorizations, transform attestations,
+        // or recorded forecast issuances BEFORE mutating state (preserving O(Δ) atomic rollback!).
+        let mut validated_auths: Vec<RecordedAuthorization> = Vec::new();
+        let mut validated_transforms: Vec<RecordedTransformAttestation> = Vec::new();
+        let mut validated_forecasts: Vec<RecordedForecastStatement> = Vec::new();
+        let mut batch_auth_seqs: BTreeMap<Seq, RecordedAuthorization> = BTreeMap::new();
+        let mut batch_transform_seqs: BTreeMap<Seq, RecordedTransformAttestation> = BTreeMap::new();
+        let mut batch_forecast_seqs: BTreeMap<Seq, RecordedForecastStatement> = BTreeMap::new();
+        let mut batch_transform_map: BTreeMap<([u8; 32], [u8; 32]), Digest> = BTreeMap::new();
+        for (entry, &(ev_seq, _, _)) in newly_exposed_entries
+            .iter()
+            .zip(newly_exposed_custody.iter())
+        {
+            match &entry.content {
+                AssertionContent::WeightActivationAuthorization {
+                    bundle_digest,
+                    authorized_scope,
+                    authorization_digest,
+                } => {
+                    let auth = RecordedAuthorization {
+                        record_seq: ev_seq,
+                        recorded_at_cut: next_cut,
+                        authority: entry.authority.clone(),
+                        bundle_digest: *bundle_digest,
+                        authorized_scope: authorized_scope.clone(),
+                        authorization_digest: *authorization_digest,
+                    };
+                    self.dataset.validate_recorded_authorization(&auth)?;
+                    if let Some(prev) = batch_auth_seqs.get(&ev_seq) {
+                        if prev != &auth {
+                            return Err(DatasetError::ContractViolation {
+                                detail: format!(
+                                    "conflicting RecordedAuthorization in same step at seq {}",
+                                    ev_seq.0
+                                ),
+                            });
+                        }
+                    } else {
+                        batch_auth_seqs.insert(ev_seq, auth.clone());
+                        validated_auths.push(auth);
+                    }
+                }
+                AssertionContent::TransformAttestation {
+                    encoder_digest,
+                    payload_digest,
+                    output_blocks_digest,
+                    transform_digest,
+                } => {
+                    let att = RecordedTransformAttestation {
+                        record_seq: ev_seq,
+                        recorded_at_cut: next_cut,
+                        authority: entry.authority.clone(),
+                        encoder_digest: *encoder_digest,
+                        payload_digest: *payload_digest,
+                        output_blocks_digest: *output_blocks_digest,
+                        transform_digest: *transform_digest,
+                    };
+                    self.dataset.validate_recorded_transform(&att)?;
+                    if let Some(prev) = batch_transform_seqs.get(&ev_seq) {
+                        if prev != &att {
+                            return Err(DatasetError::ContractViolation {
+                                detail: format!(
+                                    "conflicting RecordedTransformAttestation in same step at seq {}",
+                                    ev_seq.0
+                                ),
+                            });
+                        }
+                    }
+                    let key = (encoder_digest.0, payload_digest.0);
+                    if let Some(&prev_out) = batch_transform_map.get(&key) {
+                        if prev_out != *output_blocks_digest {
+                            return Err(DatasetError::ContractViolation {
+                                detail: format!(
+                                    "conflicting semantic-block transform in same step for encoder {} on payload {}",
+                                    encoder_digest, payload_digest
+                                ),
+                            });
+                        }
+                    } else {
+                        batch_transform_map.insert(key, *output_blocks_digest);
+                    }
+                    if let std::collections::btree_map::Entry::Vacant(e) =
+                        batch_transform_seqs.entry(ev_seq)
+                    {
+                        e.insert(att.clone());
+                        validated_transforms.push(att);
+                    }
+                }
+                AssertionContent::ForecastIssuance {
+                    posing_id,
+                    forecast_id,
+                    model_bundle_digest,
+                    scope_id,
+                    predicted_answer,
+                    credal_family_digest,
+                    lineage_digest,
+                } => {
+                    let stmt = RecordedForecastStatement {
+                        record_seq: ev_seq,
+                        recorded_at_cut: next_cut,
+                        authority: entry.authority.clone(),
+                        posing_id: *posing_id,
+                        forecast_id: *forecast_id,
+                        model_bundle_digest: *model_bundle_digest,
+                        scope_id: scope_id.clone(),
+                        predicted_answer: predicted_answer.clone(),
+                        credal_family_digest: *credal_family_digest,
+                        lineage_digest: *lineage_digest,
+                    };
+                    self.dataset.validate_recorded_forecast_statement(&stmt)?;
+                    if let Some(prev) = batch_forecast_seqs.get(&ev_seq) {
+                        if prev != &stmt {
+                            return Err(DatasetError::ContractViolation {
+                                detail: format!(
+                                    "conflicting RecordedForecastStatement in same step at seq {}",
+                                    ev_seq.0
+                                ),
+                            });
+                        }
+                    } else {
+                        batch_forecast_seqs.insert(ev_seq, stmt.clone());
+                        validated_forecasts.push(stmt);
+                    }
+                }
+                AssertionContent::Scalar(_)
+                | AssertionContent::CashCompletion { .. }
+                | AssertionContent::Settlement { .. }
+                | AssertionContent::OrderBookLevel { .. }
+                | AssertionContent::TradePrint { .. }
+                | AssertionContent::CoverageUpdate { .. }
+                | AssertionContent::ClockBridgeUpdate { .. }
+                | AssertionContent::Trigger { .. }
+                | AssertionContent::StructuredSchema { .. }
+                | AssertionContent::SourceBindingAdmission { .. }
+                | AssertionContent::SourceWithdrawal { .. }
+                | AssertionContent::SystemOneReply { .. }
+                | AssertionContent::OrderBookSnapshot { .. }
+                | AssertionContent::ReferenceQuote { .. }
+                | AssertionContent::AccountStatement { .. }
+                | AssertionContent::OrderEvent { .. }
+                | AssertionContent::FillPosting { .. } => {}
+            }
+        }
+
         // Invoke `PosingRule::propose_posings` ONLY when a permitted transition actually occurred!
         let has_permitted_transition = !newly_exposed_entries.is_empty();
         let orig_cache_len = self.permitted_cache.len();
@@ -1193,7 +1708,18 @@ impl<
                     | AssertionContent::OrderBookLevel { .. }
                     | AssertionContent::TradePrint { .. }
                     | AssertionContent::Trigger { .. }
-                    | AssertionContent::StructuredSchema { .. } => {}
+                    | AssertionContent::StructuredSchema { .. }
+                    | AssertionContent::WeightActivationAuthorization { .. }
+                    | AssertionContent::TransformAttestation { .. }
+                    | AssertionContent::SourceBindingAdmission { .. }
+                    | AssertionContent::SourceWithdrawal { .. }
+                    | AssertionContent::SystemOneReply { .. }
+                    | AssertionContent::OrderBookSnapshot { .. }
+                    | AssertionContent::ReferenceQuote { .. }
+                    | AssertionContent::AccountStatement { .. }
+                    | AssertionContent::OrderEvent { .. }
+                    | AssertionContent::FillPosting { .. }
+                    | AssertionContent::ForecastIssuance { .. } => {}
                 }
             }
             self.permitted_custody.extend(newly_exposed_custody);
@@ -1216,12 +1742,47 @@ impl<
             .step_authenticated_cut(record.at, &record.what)
             .expect("pre-validated cut step cannot fail");
         debug_assert_eq!(committed_cut, next_cut);
+        for auth in validated_auths {
+            self.dataset.insert_recorded_authorization(auth);
+        }
+        for att in validated_transforms {
+            self.dataset.insert_recorded_transform(att);
+        }
+        for stmt in validated_forecasts {
+            self.dataset.insert_recorded_forecast_statement(stmt);
+        }
+        let mut new_issuances = Vec::with_capacity(new_posings.len());
+        let mut emitted_posings = Vec::with_capacity(new_posings.len());
         for (prop, bound) in proposals.into_iter().zip(new_posings) {
+            let last_obs = bound
+                .query
+                .subjects
+                .first()
+                .and_then(|s| self.last_obs_wall_ns_by_subject.get(s).copied())
+                .filter(|&obs_ns| obs_ns <= record.at.wall_ns);
             self.posing_proposals
                 .insert(prop.id, (prop, self.permitted_step));
+            let pid = bound.id;
             self.dataset
-                .add_posing(bound)
+                .add_posing(bound.clone())
                 .expect("pre-validated posing batch cannot fail");
+            let issuance = PosingIssuance::verified_on(
+                &self.dataset,
+                pid,
+                next_cut,
+                self.permitted_step,
+                record.at.wall_ns,
+                last_obs,
+            )
+            .expect("freshly inserted posing at next_cut always yields valid issuance");
+            new_issuances.push(issuance);
+            emitted_posings.push(bound);
+        }
+        if has_permitted_transition {
+            for entry in &self.permitted_cache[orig_cache_len..] {
+                self.last_obs_wall_ns_by_subject
+                    .insert(entry.subject.clone(), record.at.wall_ns);
+            }
         }
         self.coverage.take_record(record, self.cut);
         self.availability.observe_record(record);
@@ -1272,7 +1833,23 @@ impl<
         }
 
         self.next_posing_id = tentative_next_id;
-        Ok(())
+        let newly_visible = if has_permitted_transition {
+            self.permitted_cache[orig_cache_len..].to_vec()
+        } else {
+            Vec::new()
+        };
+        let coverage = self.permitted_coverage_summary();
+        Ok(PermittedTransitionBatch {
+            tape_cut: next_cut,
+            record_wall_ns: record.at.wall_ns,
+            permitted_step: self.permitted_step,
+            projection_digest: self.permitted_digest,
+            newly_visible,
+            coverage,
+            clock_bridges: self.clock_bridges.clone(),
+            new_posings: emitted_posings,
+            new_issuances,
+        })
     }
 
     /// Evaluate and record an immutable [`Assessment`] for `posing_id` at the current fold cut
