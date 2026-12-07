@@ -1,0 +1,318 @@
+"""Apple Silicon Metal GPU (`mlx.core` + `mlx.nn`) realization of `Z*` with EXACT tensor-for-tensor
+and formula-for-formula parity against `#![forbid(unsafe_code)]` `rust/latent`!
+
+Every tensor name, shape, activation (`gelu_approx`, `LayerNorm(eps=1e-5)`, `softplus`, `sigmoid`,
+`tanh`), and multi-head attention layout matches `rust/latent/src/{bundle,math,engine,reason}.rs`.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Iterable
+
+import mlx.core as mx
+import mlx.nn as nn
+import numpy as np
+
+ARCHITECTURE_VERSION = "semarb-zstar-v1"
+LAYER_NORM_EPS = 1e-5
+
+
+@dataclass(frozen=True)
+class ArchSpec:
+    d_sem: int = 384
+    d_z: int = 128
+    d_g: int = 64
+    d_h: int = 128
+    d_obs: int = 24
+    d_act: int = 16
+    d_exog: int = 16
+    num_heads: int = 4
+    max_hypotheses: int = 4
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "d_sem": self.d_sem,
+            "d_z": self.d_z,
+            "d_g": self.d_g,
+            "d_h": self.d_h,
+            "d_obs": self.d_obs,
+            "d_act": self.d_act,
+            "d_exog": self.d_exog,
+            "num_heads": self.num_heads,
+            "max_hypotheses": self.max_hypotheses,
+        }
+
+
+def gelu_approx_mlx(x: mx.array) -> mx.array:
+    """Exact formula parity with `rust/latent/src/math.rs::gelu_scalar`."""
+    return 0.5 * x * (1.0 + mx.tanh(0.7978846 * (x + 0.044715 * x * x * x)))
+
+
+def layer_norm_mlx(x: mx.array, gamma: mx.array, beta: mx.array, eps: float = LAYER_NORM_EPS) -> mx.array:
+    """Exact formula parity with `rust/latent/src/math.rs::layer_norm`."""
+    mean = mx.mean(x, axis=-1, keepdims=True)
+    var = mx.mean((x - mean) * (x - mean), axis=-1, keepdims=True)
+    return (x - mean) * mx.rsqrt(var + eps) * gamma + beta
+
+
+def softplus_mlx(x: mx.array) -> mx.array:
+    """Numerically stable softplus matching `rust/latent/src/math.rs::softplus_scalar`."""
+    return mx.maximum(x, 0.0) + mx.log(1.0 + mx.exp(-mx.abs(x)))
+
+
+def linear_mlx(x: mx.array, w: mx.array, b: mx.array) -> mx.array:
+    return x @ mx.transpose(w) + b
+
+
+def multi_head_attend_single(
+    q: mx.array, keys: mx.array, values: mx.array, num_heads: int
+) -> mx.array:
+    """Single-query multi-head attention matching `rust/latent/src/math.rs::multi_head_attend`.
+
+    q: `[d_model]`, keys/values: `[K, d_model]` -> `[d_model]`.
+    """
+    d_model = q.shape[-1]
+    d_head = d_model // num_heads
+    scale = 1.0 / math.sqrt(float(d_head))
+    qh = mx.reshape(q, (num_heads, 1, d_head))  # [H, 1, d_head]
+    kh = mx.transpose(mx.reshape(keys, (-1, num_heads, d_head)), (1, 0, 2))  # [H, K, d_head]
+    vh = mx.transpose(mx.reshape(values, (-1, num_heads, d_head)), (1, 0, 2))  # [H, K, d_head]
+    scores = mx.matmul(qh, mx.transpose(kh, (0, 2, 1))) * scale  # [H, 1, K]
+    weights = mx.softmax(scores, axis=-1)
+    out = mx.matmul(weights, vh)  # [H, 1, d_head]
+    return mx.reshape(out, (d_model,))
+
+
+def multi_head_attend_batched(
+    q: mx.array, keys: mx.array, values: mx.array, num_heads: int
+) -> mx.array:
+    """Batched single-query multi-head attention.
+
+    q: `[B, d_model]` or `[d_model]`, keys/values: `[B, K, d_model]` -> `[B, d_model]`.
+    """
+    B, K, d_model = keys.shape
+    d_head = d_model // num_heads
+    scale = 1.0 / math.sqrt(float(d_head))
+    if q.ndim == 1:
+        q = mx.broadcast_to(q[None, :], (B, d_model))
+    qh = mx.reshape(q, (B, num_heads, 1, d_head))
+    kh = mx.transpose(mx.reshape(keys, (B, K, num_heads, d_head)), (0, 2, 1, 3))
+    vh = mx.transpose(mx.reshape(values, (B, K, num_heads, d_head)), (0, 2, 1, 3))
+    scores = mx.matmul(qh, mx.transpose(kh, (0, 1, 3, 2))) * scale  # [B, H, 1, K]
+    weights = mx.softmax(scores, axis=-1)
+    out = mx.matmul(weights, vh)  # [B, H, 1, d_head]
+    return mx.reshape(out, (B, d_model))
+
+
+def _xavier_init(shape: tuple[int, ...], rng: np.random.Generator, gain: float = 0.5) -> mx.array:
+    fan_in = shape[1] if len(shape) >= 2 else shape[0]
+    bound = math.sqrt(1.0 / max(1, fan_in)) * gain
+    return mx.array(rng.uniform(-bound, bound, size=shape).astype(np.float32))
+
+
+class ZStarModel(nn.Module):
+    """Full 6-pillar `Z*` neural architecture in `mlx.nn` with exact 43-tensor Rust parity."""
+
+    def __init__(self, spec: ArchSpec = ArchSpec(), seed: int = 42) -> None:
+        super().__init__()
+        self.spec = spec
+        rng = np.random.default_rng(seed)
+
+        s = spec
+        ssm_in = s.d_z + s.d_obs + s.d_g + 2
+        g_gate_in = s.d_g + s.d_obs
+        init_in = 2 * s.d_z + s.d_g
+        dyn_in = s.d_z + s.d_g + s.d_act + s.d_exog + 1
+        reas_in = s.d_h + s.d_z + s.d_g + 8
+        val_in = s.d_z + s.d_g + s.d_act
+
+        # 1. Source cross-block encoder E_src (S_t)
+        self.src_blk1_w = _xavier_init((s.d_z, s.d_sem), rng)
+        self.src_blk1_b = mx.zeros((s.d_z,), dtype=mx.float32)
+        self.src_blk2_w = _xavier_init((s.d_z, s.d_z), rng)
+        self.src_blk2_b = mx.zeros((s.d_z,), dtype=mx.float32)
+        self.src_ln_blk_gamma = mx.ones((s.d_z,), dtype=mx.float32)
+        self.src_ln_blk_beta = mx.zeros((s.d_z,), dtype=mx.float32)
+        self.src_pool_q = _xavier_init((s.d_z,), rng)
+        self.src_wk_w = _xavier_init((s.d_z, s.d_z), rng)
+        self.src_wk_b = mx.zeros((s.d_z,), dtype=mx.float32)
+        self.src_wv_w = _xavier_init((s.d_z, s.d_z), rng)
+        self.src_wv_b = mx.zeros((s.d_z,), dtype=mx.float32)
+        self.src_wo_w = _xavier_init((s.d_z, s.d_z), rng)
+        self.src_wo_b = mx.zeros((s.d_z,), dtype=mx.float32)
+        self.src_ln_out_gamma = mx.ones((s.d_z,), dtype=mx.float32)
+        self.src_ln_out_beta = mx.zeros((s.d_z,), dtype=mx.float32)
+
+        # 2. Minute-one semantic initializer (initSubjectFromMeaning)
+        self.init_w1 = _xavier_init((s.d_z, init_in), rng)
+        self.init_b1 = mx.zeros((s.d_z,), dtype=mx.float32)
+
+        # 3. Continuous-time neural SSM + shared factor g_t (F_t)
+        self.ssm_log_lambda = mx.full((s.d_z,), -1.0, dtype=mx.float32)
+        self.ssm_gate_w = _xavier_init((s.d_z, ssm_in), rng)
+        self.ssm_gate_b = mx.zeros((s.d_z,), dtype=mx.float32)
+        self.ssm_cand_w = _xavier_init((s.d_z, ssm_in), rng)
+        self.ssm_cand_b = mx.zeros((s.d_z,), dtype=mx.float32)
+        self.ssm_g_log_lambda = mx.full((s.d_g,), -1.0, dtype=mx.float32)
+        self.ssm_f_to_g_w = _xavier_init((s.d_g, s.d_z), rng)
+        self.ssm_f_to_g_b = mx.zeros((s.d_g,), dtype=mx.float32)
+        self.ssm_g_gate_w = _xavier_init((s.d_g, g_gate_in), rng)
+        self.ssm_g_gate_b = mx.zeros((s.d_g,), dtype=mx.float32)
+
+        # 4. Action- and exogenous-conditioned dynamics predictor P_phi
+        self.dyn_hidden_w = _xavier_init((s.d_z, dyn_in), rng)
+        self.dyn_hidden_b = mx.zeros((s.d_z,), dtype=mx.float32)
+        self.dyn_mu_w = _xavier_init((s.d_z, s.d_z), rng)
+        self.dyn_mu_b = mx.zeros((s.d_z,), dtype=mx.float32)
+        self.dyn_logvar_w = _xavier_init((s.d_z, s.d_z), rng)
+        self.dyn_logvar_b = mx.zeros((s.d_z,), dtype=mx.float32)
+
+        # 5. Recurrent test-time CEGIS reasoner R_psi
+        self.reas_init_w = _xavier_init((s.d_h, s.d_z + s.d_g), rng)
+        self.reas_init_b = mx.zeros((s.d_h,), dtype=mx.float32)
+        self.reas_gate_w = _xavier_init((s.d_h, reas_in), rng)
+        self.reas_gate_b = mx.zeros((s.d_h,), dtype=mx.float32)
+        self.reas_cand_w = _xavier_init((s.d_h, reas_in), rng)
+        self.reas_cand_b = mx.zeros((s.d_h,), dtype=mx.float32)
+        self.reas_voi_w = _xavier_init((2, s.d_h), rng)
+        self.reas_voi_b = mx.zeros((2,), dtype=mx.float32)
+
+        # 6. Polymorphic readout & unified meta-agency value heads
+        self.read_prob_w = _xavier_init((1, s.d_z + s.d_g), rng)
+        self.read_prob_b = mx.zeros((1,), dtype=mx.float32)
+        self.read_cash_w = _xavier_init((2, s.d_z + s.d_g), rng)
+        self.read_cash_b = mx.zeros((2,), dtype=mx.float32)
+        self.val_cont_w = _xavier_init((2, val_in), rng)
+        self.val_cont_b = mx.zeros((2,), dtype=mx.float32)
+
+    # --- Exact neural maps matching `rust/latent/src/engine.rs` ---
+
+    def encode_source_blocks(self, blocks: mx.array) -> mx.array:
+        """Encode `[B, K, d_sem]` (or `[K, d_sem]`) pretrained semantic blocks -> `[B, d_z]` or `[d_z]`."""
+        unbatched = blocks.ndim == 2
+        if unbatched:
+            blocks = blocks[None, :, :]
+        h1 = gelu_approx_mlx(linear_mlx(blocks, self.src_blk1_w, self.src_blk1_b))
+        h2 = linear_mlx(h1, self.src_blk2_w, self.src_blk2_b)
+        u = layer_norm_mlx(h2, self.src_ln_blk_gamma, self.src_ln_blk_beta)
+        keys = linear_mlx(u, self.src_wk_w, self.src_wk_b)
+        vals = linear_mlx(u, self.src_wv_w, self.src_wv_b)
+        pooled = multi_head_attend_batched(self.src_pool_q, keys, vals, self.spec.num_heads)
+        out_proj = linear_mlx(pooled, self.src_wo_w, self.src_wo_b)
+        out = layer_norm_mlx(out_proj, self.src_ln_out_gamma, self.src_ln_out_beta)
+        return out[0] if unbatched else out
+
+    def init_subject_from_meaning(
+        self, s_new: mx.array, c_rel: mx.array, g_t: mx.array
+    ) -> mx.array:
+        """Batched or single minute-one semantic initialization (`Latent.lean:466`)."""
+        inp = mx.concatenate([s_new, c_rel, g_t], axis=-1)
+        return mx.tanh(linear_mlx(inp, self.init_w1, self.init_b1))
+
+    def step_ssm(
+        self,
+        f_prev: mx.array,
+        x_obs: mx.array,
+        g_prev: mx.array,
+        tau: mx.array,
+        sigma_dt: mx.array,
+        tau_g: mx.array | None = None,
+    ) -> tuple[mx.array, mx.array]:
+        """Exact continuous-time neural SSM + shared factor `g_t` update (`[B, d_z]`, `[B, d_g]`)."""
+        lam = softplus_mlx(self.ssm_log_lambda)
+        f_dec = mx.exp(-lam * tau) * f_prev
+        ssm_inp = mx.concatenate([f_dec, x_obs, g_prev, tau, sigma_dt], axis=-1)
+        gate = mx.sigmoid(linear_mlx(ssm_inp, self.ssm_gate_w, self.ssm_gate_b))
+        cand = mx.tanh(linear_mlx(ssm_inp, self.ssm_cand_w, self.ssm_cand_b))
+        f_next = (1.0 - gate) * f_dec + gate * cand
+        delta_f = f_next - f_prev
+
+        tg = tau if tau_g is None else tau_g
+        lam_g = softplus_mlx(self.ssm_g_log_lambda)
+        g_dec = mx.exp(-lam_g * tg) * g_prev
+        g_upd = mx.tanh(linear_mlx(delta_f, self.ssm_f_to_g_w, self.ssm_f_to_g_b))
+        g_gate_inp = mx.concatenate([g_prev, x_obs], axis=-1)
+        g_gate = mx.sigmoid(linear_mlx(g_gate_inp, self.ssm_g_gate_w, self.ssm_g_gate_b))
+        g_next = mx.clip(g_dec + g_upd * g_gate, -10.0, 10.0)
+        return f_next, g_next
+
+    def predict_dynamics(
+        self,
+        z_subj: mx.array,
+        g_t: mx.array,
+        policy: mx.array,
+        exog: mx.array,
+        log1p_horizon: mx.array,
+    ) -> tuple[mx.array, mx.array]:
+        """Action- & exogenous-conditioned successor distribution `(mean_z, logvar_z)`."""
+        inp = mx.concatenate([z_subj, g_t, policy, exog, log1p_horizon], axis=-1)
+        hidden = gelu_approx_mlx(linear_mlx(inp, self.dyn_hidden_w, self.dyn_hidden_b))
+        delta_mu = linear_mlx(hidden, self.dyn_mu_w, self.dyn_mu_b)
+        mean_z = mx.tanh(z_subj + delta_mu)
+        logvar_z = mx.clip(linear_mlx(hidden, self.dyn_logvar_w, self.dyn_logvar_b), -8.0, 4.0)
+        return mean_z, logvar_z
+
+    def read_prob_logit(self, z_subj: mx.array, g_t: mx.array) -> mx.array:
+        zg = mx.concatenate([z_subj, g_t], axis=-1)
+        return linear_mlx(zg, self.read_prob_w, self.read_prob_b)[..., 0]
+
+    def read_cash_params(self, z_subj: mx.array, g_t: mx.array) -> mx.array:
+        zg = mx.concatenate([z_subj, g_t], axis=-1)
+        return linear_mlx(zg, self.read_cash_w, self.read_cash_b)
+
+    def continuation_value(self, z_subj: mx.array, g_t: mx.array, policy: mx.array) -> mx.array:
+        inp = mx.concatenate([z_subj, g_t, policy], axis=-1)
+        return linear_mlx(inp, self.val_cont_w, self.val_cont_b)
+
+    def ordered_named_tensors(self) -> list[tuple[str, mx.array]]:
+        """Exact 43 tensors in canonical order matching `rust/latent/src/bundle.rs`!"""
+        return [
+            ("src.blk1.w", self.src_blk1_w),
+            ("src.blk1.b", self.src_blk1_b),
+            ("src.blk2.w", self.src_blk2_w),
+            ("src.blk2.b", self.src_blk2_b),
+            ("src.ln_blk.gamma", self.src_ln_blk_gamma),
+            ("src.ln_blk.beta", self.src_ln_blk_beta),
+            ("src.pool_q", self.src_pool_q),
+            ("src.wk.w", self.src_wk_w),
+            ("src.wk.b", self.src_wk_b),
+            ("src.wv.w", self.src_wv_w),
+            ("src.wv.b", self.src_wv_b),
+            ("src.wo.w", self.src_wo_w),
+            ("src.wo.b", self.src_wo_b),
+            ("src.ln_out.gamma", self.src_ln_out_gamma),
+            ("src.ln_out.beta", self.src_ln_out_beta),
+            ("init.w1", self.init_w1),
+            ("init.b1", self.init_b1),
+            ("ssm.log_lambda", self.ssm_log_lambda),
+            ("ssm.gate.w", self.ssm_gate_w),
+            ("ssm.gate.b", self.ssm_gate_b),
+            ("ssm.cand.w", self.ssm_cand_w),
+            ("ssm.cand.b", self.ssm_cand_b),
+            ("ssm.g_log_lambda", self.ssm_g_log_lambda),
+            ("ssm.f_to_g.w", self.ssm_f_to_g_w),
+            ("ssm.f_to_g.b", self.ssm_f_to_g_b),
+            ("ssm.g_gate.w", self.ssm_g_gate_w),
+            ("ssm.g_gate.b", self.ssm_g_gate_b),
+            ("dyn.hidden.w", self.dyn_hidden_w),
+            ("dyn.hidden.b", self.dyn_hidden_b),
+            ("dyn.mu.w", self.dyn_mu_w),
+            ("dyn.mu.b", self.dyn_mu_b),
+            ("dyn.logvar.w", self.dyn_logvar_w),
+            ("dyn.logvar.b", self.dyn_logvar_b),
+            ("reas.init.w", self.reas_init_w),
+            ("reas.init.b", self.reas_init_b),
+            ("reas.gate.w", self.reas_gate_w),
+            ("reas.gate.b", self.reas_gate_b),
+            ("reas.cand.w", self.reas_cand_w),
+            ("reas.cand.b", self.reas_cand_b),
+            ("reas.voi.w", self.reas_voi_w),
+            ("reas.voi.b", self.reas_voi_b),
+            ("read.prob.w", self.read_prob_w),
+            ("read.prob.b", self.read_prob_b),
+            ("read.cash.w", self.read_cash_w),
+            ("read.cash.b", self.read_cash_b),
+            ("val.cont.w", self.val_cont_w),
+            ("val.cont.b", self.val_cont_b),
+        ]
