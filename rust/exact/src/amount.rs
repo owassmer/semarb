@@ -443,12 +443,12 @@ mod tests {
     use super::{Dimensioned, Inputs, Rounding, ScalarExpr, Shapes};
     use crate::name::{Asset, Scoped};
     use crate::num::{PosMag, PosQ, Sign, Q};
-    use crate::unit::{Denominator, Dimension, Shape, Unit};
+    use crate::unit::{Denominator, Dimension, Shape, UnitSpec};
 
     /// Fields by number, each with a value and, where it is known, a unit.
     struct Fields {
         values: Vec<Q>,
-        units: Vec<Option<Unit>>,
+        units: Vec<Option<UnitSpec>>,
     }
 
     impl Inputs<usize> for Fields {
@@ -459,7 +459,7 @@ mod tests {
 
     impl Shapes<usize> for Fields {
         fn shape(&self, input: &usize) -> Option<Shape> {
-            self.units[*input].as_ref().map(Unit::shape)
+            self.units[*input].as_ref().map(UnitSpec::shape)
         }
     }
 
@@ -501,11 +501,18 @@ mod tests {
         }
     }
 
-    fn per_contract() -> Unit {
-        Unit::of(
+    /// A listing's instrument: what a number of its contracts is an amount of.
+    fn instrument() -> Dimension {
+        Dimension::Asset {
+            asset: Asset::of(Scoped::of(b"asset", b"a listing's instrument")),
+        }
+    }
+
+    fn per_contract() -> UnitSpec {
+        UnitSpec::of(
             dollars(),
             Denominator::Of {
-                dimension: Dimension::Contracts,
+                dimension: instrument(),
             },
             PosQ::one(),
         )
@@ -516,11 +523,7 @@ mod tests {
         Fields {
             values: vec![Q::from_u64(100), ratio(1, 2), Q::one(), Q::one()],
             units: vec![
-                Some(Unit::of(
-                    Dimension::Contracts,
-                    Denominator::One,
-                    PosQ::one(),
-                )),
+                Some(UnitSpec::of(instrument(), Denominator::One, PosQ::one())),
                 Some(per_contract()),
                 Some(per_contract()),
                 None,
@@ -529,7 +532,7 @@ mod tests {
     }
 
     fn amount() -> Shape {
-        Unit::of(dollars(), Denominator::One, PosQ::one()).shape()
+        UnitSpec::of(dollars(), Denominator::One, PosQ::one()).shape()
     }
 
     /// The expression has this shape.

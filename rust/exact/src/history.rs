@@ -36,7 +36,7 @@ use crate::schema::{
     AccountEntitlement, AgreementSpec, Leg, Param, PostingTarget, ProvisionId, Route, SourceVersion,
 };
 use crate::text::Text;
-use crate::unit::Unit;
+use crate::unit::UnitSpec;
 
 /// An independent mechanism of the world, which writes its own log.
 #[derive(Clone, PartialEq, Eq)]
@@ -109,7 +109,7 @@ pub struct NamedNumber {
 #[derive(Clone, PartialEq, Eq)]
 pub struct ReportEntry {
     pub value: Q,
-    pub unit: Unit,
+    pub unit: UnitSpec,
     pub revises: Opt<Scoped>,
 }
 
@@ -128,7 +128,7 @@ pub enum ExerciseEntry {
     /// value, and whether it is preliminary is said only where the source says.
     Fix {
         value: Q,
-        unit: Unit,
+        unit: UnitSpec,
         basis: FixBasis,
         preliminary: Opt<bool>,
         revises: Opt<Scoped>,
@@ -255,7 +255,7 @@ pub enum KeeperEntry {
         asset: Asset,
         valuation_basis: Quantity,
         value: Q,
-        unit: Unit,
+        unit: UnitSpec,
         prospective_act: Opt<Scoped>,
     },
     /// The keeper's statement of what the account is entitled to.
