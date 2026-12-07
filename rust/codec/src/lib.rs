@@ -8,15 +8,17 @@
 //!    order/quote operations), carrying a closed [`NormalizedOperationKind`] and enforcing
 //!    documented structural bounds at construction. Authorization of log-writing operations belongs
 //!    strictly to the LCF move-consumed `(Handoff, Synced)` / `Authorized*` witness boundary.
-//! 2. **Wire projections:** project raw wire bytes directly into [`exact::tree::Builder`] (the
-//!    desk's single canonical §2 [`exact::tree::Tree`], zero duplicate representation) alongside
-//!    typed session grammar projections for transport routing, sequence continuity, and pull edges.
+//! 2. **Wire projections:** project raw wire bytes directly into [`exact::tree::Node`] (the
+//!    desk's single canonical §2 tree type, zero duplicate representation, zero builder misuse)
+//!    alongside typed session grammar projections for transport routing, sequence continuity, and
+//!    pull edges.
 //!
-//! This crate depends solely on `exact` (for [`exact::tree::Builder`] / [`exact::tree::Tree`]). It
+//! This crate depends solely on `exact` (for [`exact::tree::Node`]). It
 //! makes no claim about what a message establishes in the world: meaning belongs strictly to
 //! `exact`'s single `Establishes` evaluator. Absent wire fields stay `None` (an absent field
-//! asserts nothing), duplicate JSON object keys are refused, and unknown message types or variants
-//! return a typed [`Refusal`].
+//! asserts nothing), duplicate JSON object keys are preserved in [`exact::tree::Node`] so path
+//! reading refuses them per §2 (and refused in `codec::json`), and unknown message types or
+//! variants return a typed [`Refusal`].
 
 #![forbid(unsafe_code)]
 
@@ -241,7 +243,7 @@ impl EncodedHttpRequest {
     }
 }
 
-/// Closed MECE enumeration of every wire encoding projected directly into [`exact::tree::Builder`].
+/// Closed MECE enumeration of every wire encoding projected directly into [`exact::tree::Node`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WireEncoding {
     Json,
@@ -271,65 +273,96 @@ impl WireEncoding {
     }
 }
 
-/// Stream one raw wire frame directly into [`exact::tree::Builder`] using its typed [`WireEncoding`].
-pub fn project_encoding_into(
-    encoding: WireEncoding,
-    bytes: &[u8],
-    builder: &mut exact::tree::Builder,
-) {
+/// Project one raw wire frame directly into [`exact::tree::Node`] using its typed [`WireEncoding`].
+pub fn project_encoding_node(encoding: WireEncoding, bytes: &[u8]) -> exact::tree::Node {
     match encoding {
-        WireEncoding::Json => tree::parse_json_into(bytes, builder),
-        WireEncoding::Sbe => kalshi_ws_sbe_v1::project_into(bytes, builder),
-        WireEncoding::Tws => ibkr_tws::project_into(bytes, builder),
-        WireEncoding::NtpV4 => primary_sources::project_ntp_v4_into(bytes, builder),
-        WireEncoding::Csv => catalog_sources::project_csv_into(bytes, builder),
-        WireEncoding::S3ListXml => catalog_sources::project_s3_list_xml_into(bytes, builder),
-        WireEncoding::FtpNlst => catalog_sources::project_ftp_nlst_into(bytes, builder),
-        WireEncoding::OpaqueDocument => primary_sources::project_opaque_bytes_into(bytes, builder),
+        WireEncoding::Json => tree::parse_json_node(bytes),
+        WireEncoding::Sbe => kalshi_ws_sbe_v1::project_node(bytes),
+        WireEncoding::Tws => ibkr_tws::project_node(bytes),
+        WireEncoding::NtpV4 => primary_sources::project_ntp_v4_node(bytes),
+        WireEncoding::Csv => catalog_sources::project_csv_node(bytes),
+        WireEncoding::S3ListXml => catalog_sources::project_s3_list_xml_node(bytes),
+        WireEncoding::FtpNlst => catalog_sources::project_ftp_nlst_node(bytes),
+        WireEncoding::OpaqueDocument => primary_sources::project_opaque_bytes_node(bytes),
     }
 }
 
-/// Project one raw wire frame directly into [`exact::tree::Tree`] using its typed [`WireEncoding`].
-pub fn project_encoding_tree(encoding: WireEncoding, bytes: &[u8]) -> exact::tree::Tree {
-    tree::build_tree(|b| project_encoding_into(encoding, bytes, b))
-}
-
-/// Stream one raw wire frame directly into [`exact::tree::Builder`] dispatched by wire encoding label.
-pub fn project_wire_into(encoding: &str, bytes: &[u8], builder: &mut exact::tree::Builder) {
+/// Project one raw wire frame directly into [`exact::tree::Node`] dispatched by wire encoding label.
+pub fn project_wire_node(encoding: &str, bytes: &[u8]) -> exact::tree::Node {
     match WireEncoding::parse(encoding) {
-        Some(enc) => project_encoding_into(enc, bytes, builder),
+        Some(enc) => project_encoding_node(enc, bytes),
         None => {
             let reason = format!("unsupported_wire_encoding:{encoding}");
-            builder.refused(reason.as_bytes());
+            tree::node_refused(reason.as_bytes())
         }
     }
 }
 
-/// Project one raw wire frame directly into the canonical [`exact::tree::Tree`].
-pub fn project_wire_tree(encoding: &str, bytes: &[u8]) -> exact::tree::Tree {
-    tree::build_tree(|b| project_wire_into(encoding, bytes, b))
+/// Project one raw wire frame directly into [`exact::tree::Node`] using its origin grammar channel
+/// (`Opened.channel`), applying that grammar's own date-time token slicing (§3.3 & §9).
+pub fn project_channel_node(channel: &str, bytes: &[u8]) -> exact::tree::Node {
+    match channel {
+        kalshi_ws_v2::GRAMMAR => kalshi_ws_v2::project_node(bytes),
+        kalshi_ws_sbe_v1::GRAMMAR => kalshi_ws_sbe_v1::project_node(bytes),
+        kalshi_rest_v2::GRAMMAR => kalshi_rest_v2::project_node(bytes),
+        pmus_ws_retail::GRAMMAR_MARKETS | pmus_ws_retail::GRAMMAR_PRIVATE => {
+            pmus_ws_retail::project_node(bytes)
+        }
+        pmus_rest_retail::GRAMMAR => pmus_rest_retail::project_node(bytes),
+        coinbase_ws_advanced::GRAMMAR_PUBLIC | coinbase_ws_advanced::GRAMMAR_USER => {
+            coinbase_ws_advanced::project_node(bytes)
+        }
+        coinbase_rest_v3::GRAMMAR => coinbase_rest_v3::project_node(bytes),
+        ibkr_tws::GRAMMAR => ibkr_tws::project_node(bytes),
+        catalog_sources::GRAMMAR_FORECASTEX_S3 => catalog_sources::project_forecastex_node(bytes),
+        catalog_sources::GRAMMAR_CME_FTP => catalog_sources::project_cme_ftp_node(bytes),
+        primary_sources::GRAMMAR_NTP_V4 => primary_sources::project_ntp_v4_node(bytes),
+        primary_sources::GRAMMAR_NWS_API => primary_sources::project_nws_node(bytes),
+        primary_sources::GRAMMAR_BISON_REPLY
+        | primary_sources::GRAMMAR_SEC_EDGAR
+        | primary_sources::GRAMMAR_BLS_API_V2
+        | primary_sources::GRAMMAR_PYTH_HERMES
+        | primary_sources::GRAMMAR_CHAINLINK_STREAMS => {
+            primary_sources::project_json_source_node(bytes)
+        }
+        primary_sources::GRAMMAR_HTTP_DOCUMENT => primary_sources::project_opaque_bytes_node(bytes),
+        other => {
+            let reason = format!("unsupported_channel_grammar:{other}");
+            tree::node_refused(reason.as_bytes())
+        }
+    }
 }
 
-/// Decode one percent-encoded HTTP query component (zero regex; invalid `%XX` sequences pass verbatim).
-pub fn percent_decode(raw: &str) -> String {
+/// Strictly decode one percent-encoded HTTP query component (zero regex, zero UTF-8 fallback).
+///
+/// Refuses truncated or non-hex `%XX` escapes with [`Refusal::BadFraming`] and non-UTF-8 decoded
+/// byte sequences with [`Refusal::InvalidUtf8`].
+pub fn percent_decode(raw: &str) -> Result<String, Refusal> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(Refusal::BadFraming {
+                    part: "percent_encoding",
+                    detail: format!("truncated percent-escape at byte {i}"),
+                });
             }
+            let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) else {
+                return Err(Refusal::BadFraming {
+                    part: "percent_encoding",
+                    detail: format!("non-hex percent-escape at byte {i}"),
+                });
+            };
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
     }
-    match String::from_utf8(out) {
-        Ok(s) => s,
-        Err(_) => raw.to_owned(),
-    }
+    String::from_utf8(out).map_err(|_| Refusal::InvalidUtf8)
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -342,7 +375,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
 }
 
 /// Parse an HTTP request-target's query string into ordered decoded `(key, value)` pairs (zero regex).
-pub fn parse_query(target_or_query: &str) -> Vec<(String, String)> {
+pub fn parse_query(target_or_query: &str) -> Result<Vec<(String, String)>, Refusal> {
     let query = match target_or_query.split_once('?') {
         Some((_, q)) => q,
         None => target_or_query,
@@ -353,22 +386,25 @@ pub fn parse_query(target_or_query: &str) -> Vec<(String, String)> {
             continue;
         }
         match part.split_once('=') {
-            Some((k, v)) => pairs.push((percent_decode(k), percent_decode(v))),
-            None => pairs.push((percent_decode(part), String::new())),
+            Some((k, v)) => pairs.push((percent_decode(k)?, percent_decode(v)?)),
+            None => pairs.push((percent_decode(part)?, String::new())),
         }
     }
-    pairs
+    Ok(pairs)
 }
 
 /// Rebuild an HTTP request-target by preserving path + existing query parameters while setting
 /// or replacing `updates` (preserving parameter order and appending new keys at the end).
-pub fn target_with_query_updates(target: &str, updates: &[(&str, String)]) -> String {
+pub fn target_with_query_updates(
+    target: &str,
+    updates: &[(&str, String)],
+) -> Result<String, Refusal> {
     let (path, existing_query) = match target.split_once('?') {
         Some((p, q)) => (p, Some(q)),
         None => (target, None),
     };
     let mut pairs: Vec<(String, String)> = match existing_query {
-        Some(q) => parse_query(q),
+        Some(q) => parse_query(q)?,
         None => Vec::new(),
     };
     for (k, v) in updates {
@@ -381,8 +417,8 @@ pub fn target_with_query_updates(target: &str, updates: &[(&str, String)]) -> St
     let borrowed: Vec<(&str, String)> =
         pairs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
     match encode_query(&borrowed) {
-        Some(q) => format!("{path}?{q}"),
-        None => path.to_owned(),
+        Some(q) => Ok(format!("{path}?{q}")),
+        None => Ok(path.to_owned()),
     }
 }
 

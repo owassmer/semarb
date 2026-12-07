@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use crate::json::parse_object;
-use crate::tree::{build_tree, parse_json_into, Builder, Tree};
+use crate::tree::{member, node_flag, node_refused, node_text, parse_json_node, Node};
 use crate::{EncodedHttpRequest, PullReference, Refusal, SourceInstant, SubjectKey};
 
 pub const GRAMMAR_FORECASTEX_S3: &str = "forecastex/public-s3";
@@ -546,131 +546,176 @@ pub fn select_latest_cme_event_contracts(entries: &[String]) -> Option<String> {
     best.map(|(_, entry)| entry.to_owned())
 }
 
-/// Stream one parsed CSV row `(headers, values)` directly into [`Builder`].
-pub fn csv_row_into(headers: &[String], values: &[String], builder: &mut Builder) {
+/// Project one parsed CSV row `(headers, values)` directly into [`Node`].
+pub fn csv_row_to_node(headers: &[String], values: &[String]) -> Node {
     if headers.len() != values.len() {
         let r = format!(
             "csv_column_mismatch:headers_{}_values_{}",
             headers.len(),
             values.len()
         );
-        builder.refused(r.as_bytes());
-        return;
+        return node_refused(r.as_bytes());
     }
-    builder.open_object();
-    for (h, v) in headers.iter().zip(values.iter()) {
-        builder.key(h.as_bytes());
-        builder.text(v.as_bytes());
-    }
-    builder.close();
+    let members = headers
+        .iter()
+        .zip(values.iter())
+        .map(|(h, v)| member(h.as_bytes(), node_text(v.as_bytes())))
+        .collect();
+    Node::Object { members }
 }
 
-/// Project one parsed CSV row `(headers, values)` directly into [`Tree`].
-pub fn csv_row_to_tree(headers: &[String], values: &[String]) -> Tree {
-    build_tree(|b| csv_row_into(headers, values, b))
-}
-
-/// Stream a complete UTF-8 RFC 4180 CSV document (`headers` + `rows` array) directly into [`Builder`].
-pub fn project_csv_into(bytes: &[u8], builder: &mut Builder) {
+/// Project a complete UTF-8 RFC 4180 CSV document (`headers` + `rows` array) directly into [`Node`].
+pub fn project_csv_node(bytes: &[u8]) -> Node {
     let text = match std::str::from_utf8(bytes) {
         Ok(t) => t,
-        Err(_) => {
-            builder.refused(b"csv_invalid_utf8");
-            return;
-        }
+        Err(_) => return node_refused(b"csv_invalid_utf8"),
     };
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
     let Some(header_line) = lines.next() else {
-        builder.refused(b"csv_empty");
-        return;
+        return node_refused(b"csv_empty");
     };
     let headers = match parse_csv_line(header_line) {
         Ok(h) => h,
-        Err(e) => {
-            builder.refused(e.to_string().as_bytes());
-            return;
-        }
+        Err(e) => return node_refused(e.to_string().as_bytes()),
     };
-    let mut rows = Vec::new();
+    let mut row_nodes = Vec::new();
     for line in lines {
         match parse_csv_line(line) {
-            Ok(vals) if vals.len() == headers.len() => rows.push(vals),
+            Ok(vals) if vals.len() == headers.len() => {
+                row_nodes.push(csv_row_to_node(&headers, &vals));
+            }
             Ok(vals) => {
                 let r = format!(
                     "csv_column_mismatch:headers_{}_values_{}",
                     headers.len(),
                     vals.len()
                 );
-                builder.refused(r.as_bytes());
-                return;
+                return node_refused(r.as_bytes());
             }
-            Err(e) => {
-                builder.refused(e.to_string().as_bytes());
-                return;
-            }
+            Err(e) => return node_refused(e.to_string().as_bytes()),
         }
     }
-    builder.open_object();
-    builder.key(b"headers");
-    builder.open_array();
-    for h in &headers {
-        builder.text(h.as_bytes());
+    let header_items = headers.iter().map(|h| node_text(h.as_bytes())).collect();
+    Node::Object {
+        members: vec![
+            member(
+                b"headers",
+                Node::Array {
+                    items: header_items,
+                },
+            ),
+            member(b"rows", Node::Array { items: row_nodes }),
+        ],
     }
-    builder.close();
-    builder.key(b"rows");
-    builder.open_array();
-    for vals in &rows {
-        csv_row_into(&headers, vals, builder);
-    }
-    builder.close();
-    builder.close();
 }
 
-/// Stream an S3 `ListObjectsV2` XML response directly into [`Builder`].
-pub fn project_s3_list_xml_into(bytes: &[u8], builder: &mut Builder) {
+/// Project an S3 `ListObjectsV2` XML response directly into [`Node`].
+pub fn project_s3_list_xml_node(bytes: &[u8]) -> Node {
     let list = match parse_s3_list_bucket_xml(bytes) {
         Ok(l) => l,
-        Err(e) => {
-            builder.refused(e.to_string().as_bytes());
-            return;
-        }
+        Err(e) => return node_refused(e.to_string().as_bytes()),
     };
-    builder.open_object();
-    builder.key(b"isTruncated");
-    builder.flag(list.is_truncated);
+    let mut members = vec![member(b"isTruncated", node_flag(list.is_truncated))];
     if let Some(ref tok) = list.next_continuation_token {
-        builder.key(b"nextContinuationToken");
-        builder.text(tok.as_bytes());
+        members.push(member(b"nextContinuationToken", node_text(tok.as_bytes())));
     }
-    builder.key(b"keys");
-    builder.open_array();
-    for key in &list.keys {
-        builder.text(key.as_bytes());
-    }
-    builder.close();
-    builder.close();
+    members.push(member(
+        b"keys",
+        Node::Array {
+            items: list.keys.iter().map(|k| node_text(k.as_bytes())).collect(),
+        },
+    ));
+    Node::Object { members }
 }
 
-/// Stream an RFC 959 FTP `NLST` directory listing directly into [`Builder`].
-pub fn project_ftp_nlst_into(bytes: &[u8], builder: &mut Builder) {
+/// Project an RFC 959 FTP `NLST` directory listing directly into [`Node`].
+pub fn project_ftp_nlst_node(bytes: &[u8]) -> Node {
     let entries = match parse_ftp_nlst_entries(bytes) {
         Ok(e) => e,
-        Err(e) => {
-            builder.refused(e.to_string().as_bytes());
-            return;
-        }
+        Err(e) => return node_refused(e.to_string().as_bytes()),
     };
-    builder.open_object();
-    builder.key(b"entries");
-    builder.open_array();
-    for entry in &entries {
-        builder.text(entry.as_bytes());
+    Node::Object {
+        members: vec![member(
+            b"entries",
+            Node::Array {
+                items: entries.iter().map(|e| node_text(e.as_bytes())).collect(),
+            },
+        )],
     }
-    builder.close();
-    builder.close();
 }
 
-/// Project a JSON-encoded catalog row directly into [`Tree`].
-pub fn project_json_tree(bytes: &[u8]) -> Tree {
-    build_tree(|b| parse_json_into(bytes, b))
+/// Project a JSON-encoded catalog row directly into [`Node`], slicing ForecastEx RFC 3339
+/// timestamps (`expiration_date`, `pair_time`) into verbatim calendar field tokens (§3.3).
+pub fn project_json_node(bytes: &[u8]) -> Node {
+    use crate::tree::{slice_datetime_fields, DateTimeGrammar, SliceStep};
+    const DT_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[
+        (
+            &[SliceStep::Key(b"expiration_date")],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (&[SliceStep::Key(b"pair_time")], DateTimeGrammar::Rfc3339),
+    ];
+    let mut node = parse_json_node(bytes);
+    slice_datetime_fields(&mut node, DT_PATHS);
+    node
+}
+
+/// Project one ForecastEx public S3 wire payload (S3 `ListObjectsV2` XML, RFC 4180 CSV with
+/// RFC 3339 `expiration_date`/`pair_time` slicing on every row, or a JSON-encoded catalog row)
+/// directly into [`Node`].
+pub fn project_forecastex_node(bytes: &[u8]) -> Node {
+    use crate::tree::{slice_datetime_fields, DateTimeGrammar, SliceStep};
+    let Some(first) = bytes.iter().copied().find(|b| !b.is_ascii_whitespace()) else {
+        return node_refused(b"forecastex_empty_payload");
+    };
+    if first == b'<' {
+        return project_s3_list_xml_node(bytes);
+    }
+    if first == b'{' || first == b'[' {
+        return project_json_node(bytes);
+    }
+    const CSV_DT_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[
+        (
+            &[
+                SliceStep::Key(b"rows"),
+                SliceStep::EachElement,
+                SliceStep::Key(b"expiration_date"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[
+                SliceStep::Key(b"rows"),
+                SliceStep::EachElement,
+                SliceStep::Key(b"pair_time"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+    ];
+    let mut node = project_csv_node(bytes);
+    slice_datetime_fields(&mut node, CSV_DT_PATHS);
+    node
+}
+
+/// Project one CME Group FTP wire payload (JSON catalog row, RFC 4180 CSV, or RFC 959 `NLST`
+/// directory listing) directly into [`Node`].
+pub fn project_cme_ftp_node(bytes: &[u8]) -> Node {
+    let Some(first) = bytes.iter().copied().find(|b| !b.is_ascii_whitespace()) else {
+        return node_refused(b"cme_ftp_empty_payload");
+    };
+    if first == b'{' || first == b'[' {
+        return parse_json_node(bytes);
+    }
+    let text = match std::str::from_utf8(bytes) {
+        Ok(t) => t,
+        Err(_) => return node_refused(b"cme_ftp_invalid_utf8"),
+    };
+    let Some(first_line) = text.lines().find(|l| !l.trim().is_empty()) else {
+        return node_refused(b"cme_ftp_empty_payload");
+    };
+    if first_line.contains(',') {
+        project_csv_node(bytes)
+    } else {
+        project_ftp_nlst_node(bytes)
+    }
 }

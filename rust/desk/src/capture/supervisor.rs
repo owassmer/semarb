@@ -699,6 +699,24 @@ impl SyncedActWitness {
         &self.0.intent
     }
 
+    /// Verify read-only authority and causal monotonic ordering (`gate_at >= issued_at`) at a
+    /// pre-write transport gate, consuming this linear witness.
+    pub fn verify_read_only_at(self, gate_at: Stamp, transport: &str) -> Result<(), String> {
+        if !self.0.authority.read_only_enforced {
+            return Err(format!(
+                "attempt {} refused at {transport} pre-write gate: read_only_enforced=false",
+                self.0.attempt_id
+            ));
+        }
+        if gate_at.monotonic_ns < self.0.issued_at.monotonic_ns {
+            return Err(format!(
+                "attempt {} refused at {transport} pre-write gate: gate_at monotonic_ns {} precedes issued_at {}",
+                self.0.attempt_id, gate_at.monotonic_ns, self.0.issued_at.monotonic_ns
+            ));
+        }
+        Ok(())
+    }
+
     /// Consume this act witness linearly and partition it into `count` single-use unit send
     /// tokens (for multi-unit protocol batches such as multi-subject TWS subscribe/rotation).
     pub fn split_for_batch(self, count: usize) -> Vec<UnitSendToken> {

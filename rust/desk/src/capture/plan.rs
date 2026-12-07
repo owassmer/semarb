@@ -244,6 +244,11 @@ pub struct PlanEntry {
     /// Optional RFC 6455 WebSocket subprotocol token negotiated via `Sec-WebSocket-Protocol`.
     #[serde(default)]
     pub subprotocol: Option<String>,
+    /// Optional plain (non-secret) HTTP/WS request headers (e.g. `User-Agent`, `Accept`).
+    /// Validated strictly inside [`CapturePlan::validate`]; credential-bearing header names are
+    /// refused here so secrets enter exclusively through [`Self::auth`].
+    #[serde(default)]
+    pub request_headers: BTreeMap<String, String>,
     /// Open orthogonal map of grammar-native parameters validated strictly by the entry's own
     /// grammar adapter at preflight (zero venue-specific fields or rules in `plan.rs`).
     #[serde(default)]
@@ -307,6 +312,64 @@ impl PlanEntry {
                 )),
             },
         }
+    }
+
+    /// Validate and build plain (non-secret) HTTP/WS request headers declared in
+    /// `self.request_headers`. Refuses invalid header syntax (empty/CR/LF/`:`) and positively
+    /// refuses credential-bearing header names so secrets enter exclusively through [`Self::auth`].
+    pub fn validated_request_headers(&self) -> Result<Vec<wire::auth::Header>, String> {
+        const FORBIDDEN_PLAIN_HEADERS: &[&str] = &[
+            "authorization",
+            "proxy-authorization",
+            "cookie",
+            "x-api-key",
+            "kalshi-access-signature",
+            "x-pm-signature",
+            "cb-access-sign",
+        ];
+        let mut out = Vec::with_capacity(self.request_headers.len());
+        for (name, val) in &self.request_headers {
+            if name.trim().is_empty()
+                || name.contains('\r')
+                || name.contains('\n')
+                || name.contains(':')
+            {
+                return Err(format!(
+                    "entry {:?} request_headers contains invalid header name {name:?}",
+                    self.id
+                ));
+            }
+            let lower = name.to_ascii_lowercase();
+            if FORBIDDEN_PLAIN_HEADERS.contains(&lower.as_str()) {
+                return Err(format!(
+                    "entry {:?} request_headers cannot carry credential header {name:?} (use `auth`)",
+                    self.id
+                ));
+            }
+            if let Some(AuthSpec::TimestampMethodPath {
+                key_header,
+                signature_header,
+                ..
+            }) = &self.auth
+            {
+                if name.eq_ignore_ascii_case(key_header)
+                    || name.eq_ignore_ascii_case(signature_header)
+                {
+                    return Err(format!(
+                        "entry {:?} request_headers cannot collide with AuthSpec header {name:?}",
+                        self.id
+                    ));
+                }
+            }
+            if val.contains('\r') || val.contains('\n') {
+                return Err(format!(
+                    "entry {:?} request_headers.{name} contains CR/LF",
+                    self.id
+                ));
+            }
+            out.push(wire::auth::Header::plain(name.clone(), val.clone()));
+        }
+        Ok(out)
     }
 }
 
@@ -494,6 +557,9 @@ impl CapturePlan {
                         }
                     }
                 }
+            }
+            if let Err(err) = entry.validated_request_headers() {
+                return Err(PlanError(err));
             }
             match &entry.root_rule {
                 RootRule::Whole => {}

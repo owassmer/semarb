@@ -1391,8 +1391,9 @@ fn run_opened_session(
     })
 }
 
-/// Sign orthogonal authentication headers strictly from the entry's [`AuthSpec`] and environment
-/// variables inside the credential boundary. Zero secrets ever appear in plans or on tape.
+/// Build declarative plain headers (`entry.request_headers`) plus orthogonal authentication
+/// headers signed strictly from the entry's [`AuthSpec`] and environment variables inside the
+/// credential boundary. Zero secrets ever appear in plans or on tape.
 pub fn sign_headers_for_entry(
     entry: &PlanEntry,
     method: &str,
@@ -1400,10 +1401,11 @@ pub fn sign_headers_for_entry(
     path: &str,
     wall_ns: u64,
 ) -> Result<Vec<wire::auth::Header>, String> {
+    let mut headers = entry.validated_request_headers()?;
     let Some(auth) = &entry.auth else {
-        return Ok(Vec::new());
+        return Ok(headers);
     };
-    match auth {
+    let signed = match auth {
         AuthSpec::TimestampMethodPath {
             key_id_env,
             secret_env,
@@ -1455,7 +1457,7 @@ pub fn sign_headers_for_entry(
                     path,
                     timestamp_ms,
                 )
-                .map_err(|err| err.to_string())
+                .map_err(|err| err.to_string())?
         }
         AuthSpec::JwtBearer {
             key_name_env,
@@ -1489,9 +1491,11 @@ pub fn sign_headers_for_entry(
             let header = signer
                 .sign_rest_header(method, host, path, now_secs, ttl_secs)
                 .map_err(|err| err.to_string())?;
-            Ok(vec![header])
+            vec![header]
         }
-    }
+    };
+    headers.extend(signed);
+    Ok(headers)
 }
 
 fn register_entry_stream(
@@ -1661,6 +1665,7 @@ pub fn default_plan() -> CapturePlan {
                 initial_subjects: Vec::new(),
                 subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                request_headers: BTreeMap::new(),
                 grammar_params: BTreeMap::new(),
             },
             PlanEntry {
@@ -1685,6 +1690,7 @@ pub fn default_plan() -> CapturePlan {
                 initial_subjects: Vec::new(),
                 subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                request_headers: BTreeMap::new(),
                 grammar_params: BTreeMap::new(),
             },
             PlanEntry {
@@ -1713,6 +1719,7 @@ pub fn default_plan() -> CapturePlan {
                 initial_subjects: Vec::new(),
                 subscription_mode: SubscriptionMode::SubjectScoped,
                 subprotocol: None,
+                request_headers: BTreeMap::new(),
                 grammar_params: BTreeMap::from([(
                     "update_interval_ms".to_owned(),
                     serde_json::json!(100),
@@ -1744,6 +1751,7 @@ pub fn default_plan() -> CapturePlan {
                 initial_subjects: Vec::new(),
                 subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                request_headers: BTreeMap::new(),
                 grammar_params: BTreeMap::new(),
             },
             PlanEntry {
@@ -1771,6 +1779,7 @@ pub fn default_plan() -> CapturePlan {
                 initial_subjects: Vec::new(),
                 subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                request_headers: BTreeMap::new(),
                 grammar_params: BTreeMap::new(),
             },
             PlanEntry {
@@ -1796,6 +1805,7 @@ pub fn default_plan() -> CapturePlan {
                 initial_subjects: Vec::new(),
                 subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                request_headers: BTreeMap::new(),
                 grammar_params: BTreeMap::new(),
             },
             // --- Polymarket US ---
@@ -1821,6 +1831,7 @@ pub fn default_plan() -> CapturePlan {
                 initial_subjects: Vec::new(),
                 subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                request_headers: BTreeMap::new(),
                 grammar_params: BTreeMap::new(),
             },
             PlanEntry {
@@ -1845,6 +1856,7 @@ pub fn default_plan() -> CapturePlan {
                 initial_subjects: Vec::new(),
                 subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                request_headers: BTreeMap::new(),
                 grammar_params: BTreeMap::new(),
             },
             PlanEntry {
@@ -1873,6 +1885,7 @@ pub fn default_plan() -> CapturePlan {
                 initial_subjects: Vec::new(),
                 subscription_mode: SubscriptionMode::SubjectScoped,
                 subprotocol: None,
+                request_headers: BTreeMap::new(),
                 grammar_params: BTreeMap::from([(
                     "responses_debounced".to_owned(),
                     serde_json::json!(true),
@@ -1900,11 +1913,12 @@ pub fn default_plan() -> CapturePlan {
                 silence_timeout_ms: 60_000,
                 refresh_every_secs: None,
                 max_subjects_per_connection: Some(100),
-                auth: pmus_auth,
+                auth: pmus_auth.clone(),
                 feed: Some("books".to_owned()),
                 initial_subjects: Vec::new(),
                 subscription_mode: SubscriptionMode::SubjectScoped,
                 subprotocol: None,
+                request_headers: BTreeMap::new(),
                 grammar_params: BTreeMap::from([(
                     "responses_debounced".to_owned(),
                     serde_json::json!(true),
@@ -1927,11 +1941,12 @@ pub fn default_plan() -> CapturePlan {
                 silence_timeout_ms: 30_000,
                 refresh_every_secs: Some(21_600),
                 max_subjects_per_connection: None,
-                auth: None,
+                auth: pmus_auth,
                 feed: None,
                 initial_subjects: Vec::new(),
                 subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                request_headers: BTreeMap::new(),
                 grammar_params: BTreeMap::new(),
             },
             // --- IBKR (Multi-Asset Read-Only + Public ForecastEx S3 & CME FTP) ---
@@ -1957,6 +1972,7 @@ pub fn default_plan() -> CapturePlan {
                 initial_subjects: Vec::new(),
                 subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                request_headers: BTreeMap::new(),
                 grammar_params: BTreeMap::from([
                     ("client_id".to_owned(), serde_json::json!(11)),
                     (
@@ -1990,6 +2006,7 @@ pub fn default_plan() -> CapturePlan {
                 initial_subjects: Vec::new(),
                 subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                request_headers: BTreeMap::new(),
                 grammar_params: BTreeMap::from([
                     ("client_id".to_owned(), serde_json::json!(12)),
                     (
@@ -2023,6 +2040,7 @@ pub fn default_plan() -> CapturePlan {
                 initial_subjects: Vec::new(),
                 subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                request_headers: BTreeMap::new(),
                 grammar_params: BTreeMap::new(),
             },
             PlanEntry {
@@ -2047,6 +2065,7 @@ pub fn default_plan() -> CapturePlan {
                 initial_subjects: Vec::new(),
                 subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                request_headers: BTreeMap::new(),
                 grammar_params: BTreeMap::new(),
             },
             // --- Coinbase Advanced (CDE Regulated Futures + USD Spot) ---
@@ -2072,6 +2091,7 @@ pub fn default_plan() -> CapturePlan {
                 initial_subjects: Vec::new(),
                 subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                request_headers: BTreeMap::new(),
                 grammar_params: BTreeMap::new(),
             },
             PlanEntry {
@@ -2096,6 +2116,7 @@ pub fn default_plan() -> CapturePlan {
                 initial_subjects: Vec::new(),
                 subscription_mode: SubscriptionMode::SubjectScoped,
                 subprotocol: None,
+                request_headers: BTreeMap::new(),
                 grammar_params: BTreeMap::new(),
             },
             PlanEntry {
@@ -2124,6 +2145,7 @@ pub fn default_plan() -> CapturePlan {
                 initial_subjects: Vec::new(),
                 subscription_mode: SubscriptionMode::SubjectScoped,
                 subprotocol: None,
+                request_headers: BTreeMap::new(),
                 grammar_params: BTreeMap::new(),
             },
             PlanEntry {
@@ -2149,6 +2171,7 @@ pub fn default_plan() -> CapturePlan {
                 initial_subjects: Vec::new(),
                 subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                request_headers: BTreeMap::new(),
                 grammar_params: BTreeMap::new(),
             },
             PlanEntry {
@@ -2174,6 +2197,7 @@ pub fn default_plan() -> CapturePlan {
                 initial_subjects: Vec::new(),
                 subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                request_headers: BTreeMap::new(),
                 grammar_params: BTreeMap::new(),
             },
             // --- Time Authority (NTPv4) ---
@@ -2199,6 +2223,7 @@ pub fn default_plan() -> CapturePlan {
                 initial_subjects: Vec::new(),
                 subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                request_headers: BTreeMap::new(),
                 grammar_params: BTreeMap::new(),
             },
         ],

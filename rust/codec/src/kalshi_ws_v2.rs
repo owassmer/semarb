@@ -960,12 +960,22 @@ pub fn extract_index_list(bytes: &[u8]) -> Result<Vec<String>, Refusal> {
     Ok(out)
 }
 
-/// Stream one Kalshi WS v2 JSON frame directly into [`exact::tree::Builder`].
-pub fn project_into(bytes: &[u8], builder: &mut crate::tree::Builder) {
-    crate::tree::parse_json_into(bytes, builder);
-}
-
-/// Project one Kalshi WS v2 JSON frame into the canonical §2 [`exact::tree::Tree`].
-pub fn project_tree(bytes: &[u8]) -> crate::tree::Tree {
-    crate::tree::parse_json_tree(bytes)
+/// Project one Kalshi WS v2 JSON frame into the canonical §2 [`exact::tree::Node`], slicing
+/// Kalshi's RFC 3339 communication timestamps (`msg.created_ts`, `msg.deleted_ts`) into verbatim
+/// calendar field tokens (§3.3).
+pub fn project_node(bytes: &[u8]) -> crate::tree::Node {
+    use crate::tree::{slice_datetime_fields, DateTimeGrammar, SliceStep};
+    const DT_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[
+        (
+            &[SliceStep::Key(b"msg"), SliceStep::Key(b"created_ts")],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[SliceStep::Key(b"msg"), SliceStep::Key(b"deleted_ts")],
+            DateTimeGrammar::Rfc3339,
+        ),
+    ];
+    let mut node = crate::tree::parse_json_node(bytes);
+    slice_datetime_fields(&mut node, DT_PATHS);
+    node
 }

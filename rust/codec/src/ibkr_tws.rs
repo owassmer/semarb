@@ -9,12 +9,15 @@
 //! `CancelOrder`), carrying its closed [`NormalizedOperationKind`]. Log-writing requests require
 //! the LCF move-consumed `AuthorizedUnit` / `(Handoff, Synced)` boundary in `wire::tws`.
 //!
-//! Inbound decoder and [`project_into`] (streaming directly into [`exact::tree::Builder`]) handle:
+//! Inbound decoder and [`project_node`] (constructing [`exact::tree::Node`] directly) handle:
 //! - Handshake reply (`<server_version>\0<connection_time>\0`);
 //! - Native protobuf frames (`v226..228`: `[u32_be wire_msg_id][protobuf]`, `wire_msg_id > 200`);
 //! - Legacy NUL-delimited ASCII frames (`v100..187`).
 
-use crate::tree::{build_tree, validate_exact_decimal, Builder, Tree};
+use crate::tree::{
+    member, node_flag, node_num, node_number_bytes, node_refused, node_text,
+    validate_exact_decimal, Member, Node,
+};
 use crate::{NormalizedOperationKind, Refusal, SourceInstant, SubjectKey};
 
 /// Grammar identifier for IBKR TWS API sessions.
@@ -1667,29 +1670,25 @@ pub fn decode_v187_text(payload: &[u8]) -> Result<Projection, Refusal> {
     })
 }
 
-fn emit_num(builder: &mut Builder, key: &[u8], val: impl ToString) {
-    builder.key(key);
-    let s = val.to_string();
-    builder.number(s.as_bytes());
+fn push_num(members: &mut Vec<Member>, key: &[u8], val: impl ToString) {
+    members.push(member(key, node_num(val)));
 }
 
-fn emit_text(builder: &mut Builder, key: &[u8], val: &str) {
-    builder.key(key);
-    builder.text(val.as_bytes());
+fn push_text(members: &mut Vec<Member>, key: &[u8], val: &str) {
+    members.push(member(key, node_text(val.as_bytes())));
 }
 
-fn emit_fixed64(builder: &mut Builder, key: &[u8], val: f64) {
-    builder.key(key);
+fn push_fixed64(members: &mut Vec<Member>, key: &[u8], val: f64) {
     if !val.is_finite() {
-        builder.refused(b"non_finite_fixed64");
+        members.push(member(key, node_refused(b"non_finite_fixed64")));
         return;
     }
     if val == 0.0 {
-        builder.number(b"0");
+        members.push(member(key, node_number_bytes(b"0")));
         return;
     }
     let s = val.to_string();
-    builder.number(s.as_bytes());
+    members.push(member(key, node_number_bytes(s.as_bytes())));
 }
 
 fn pb_as_f64(val: PbValue<'_>, field: &'static str) -> Result<f64, Refusal> {
@@ -1726,70 +1725,59 @@ fn is_handshake_payload(payload: &[u8]) -> Option<(u32, String)> {
     Some((server_version, fields[1].to_owned()))
 }
 
-fn project_v187_text_into(payload: &[u8], builder: &mut Builder) {
+fn project_v187_text_node(payload: &[u8]) -> Node {
     let fields = match split_nul_fields(payload) {
         Ok(f) => f,
-        Err(e) => {
-            let r = e.to_string();
-            builder.refused(r.as_bytes());
-            return;
-        }
+        Err(e) => return node_refused(e.to_string().as_bytes()),
     };
     let first = match fields.first() {
         Some(f) => *f,
-        None => {
-            builder.refused(b"tws_v187_empty");
-            return;
-        }
+        None => return node_refused(b"tws_v187_empty"),
     };
     let msg_id = match first.parse::<u32>() {
         Ok(id) => id,
-        Err(_) => {
-            builder.refused(b"tws_v187_invalid_msg_id");
-            return;
-        }
+        Err(_) => return node_refused(b"tws_v187_invalid_msg_id"),
     };
     if !is_documented_canonical_id(msg_id) {
         let r = format!("unknown_tws_v187_msg_id:{msg_id}");
-        builder.refused(r.as_bytes());
-        return;
+        return node_refused(r.as_bytes());
     }
-    builder.open_object();
-    emit_num(builder, b"raw_len", payload.len());
-    builder.key(b"handshake");
-    builder.flag(false);
-    emit_num(builder, b"msgId", msg_id);
-    builder.key(b"fields");
-    builder.open_array();
-    for f in &fields {
-        builder.text(f.as_bytes());
-    }
-    builder.close();
+    let mut members = vec![
+        member(b"raw_len", node_num(payload.len())),
+        member(b"handshake", node_flag(false)),
+        member(b"msgId", node_num(msg_id)),
+        member(
+            b"fields",
+            Node::Array {
+                items: fields.iter().map(|f| node_text(f.as_bytes())).collect(),
+            },
+        ),
+    ];
     match msg_id {
         15 => {
             if let Some(accts) = fields.get(2) {
-                emit_text(builder, b"accountsList", accts);
+                push_text(&mut members, b"accountsList", accts);
             }
         }
         9 => {
             if let Some(oid_str) = fields.get(2) {
                 if let Ok(oid) = oid_str.parse::<i32>() {
-                    emit_num(builder, b"orderId", oid);
+                    push_num(&mut members, b"orderId", oid);
                 }
             }
         }
         4 if fields.len() >= 5 => {
             if let Ok(id) = fields[2].parse::<i32>() {
-                emit_num(builder, b"id", id);
+                push_num(&mut members, b"id", id);
             }
             if let Ok(code) = fields[3].parse::<i32>() {
-                emit_num(builder, b"errorCode", code);
+                push_num(&mut members, b"errorCode", code);
             }
-            emit_text(builder, b"errorMsg", fields[4]);
+            push_text(&mut members, b"errorMsg", fields[4]);
         }
         _ => {}
     }
-    builder.close();
+    Node::Object { members }
 }
 
 enum TwsProtoFields<'a> {
@@ -2353,66 +2341,58 @@ fn parse_v228_proto_fields<'a>(
     }
 }
 
-/// Stream one raw IBKR TWS frame (handshake, `v100..187` NUL-delimited text, or `v226..228`
-/// native protobuf) directly into [`exact::tree::Builder`].
-pub fn project_into(payload: &[u8], builder: &mut Builder) {
+/// Project one raw IBKR TWS frame (handshake, `v100..187` NUL-delimited text, or `v226..228`
+/// native protobuf) directly into [`exact::tree::Node`].
+pub fn project_node(payload: &[u8]) -> Node {
     if let Some((server_version, connection_time)) = is_handshake_payload(payload) {
-        builder.open_object();
-        emit_num(builder, b"raw_len", payload.len());
-        builder.key(b"handshake");
-        builder.flag(true);
-        emit_num(builder, b"serverVersion", server_version);
-        emit_text(builder, b"connectionTime", &connection_time);
-        builder.close();
-        return;
+        return Node::Object {
+            members: vec![
+                member(b"raw_len", node_num(payload.len())),
+                member(b"handshake", node_flag(true)),
+                member(b"serverVersion", node_num(server_version)),
+                member(b"connectionTime", node_text(connection_time.as_bytes())),
+            ],
+        };
     }
 
     if let Some(&first) = payload.first() {
         if first.is_ascii_digit() && payload.contains(&0u8) {
-            project_v187_text_into(payload, builder);
-            return;
+            return project_v187_text_node(payload);
         }
     }
 
     if payload.len() < 4 {
         let r = format!("tws_v228_truncated:needed_4_actual_{}", payload.len());
-        builder.refused(r.as_bytes());
-        return;
+        return node_refused(r.as_bytes());
     }
     let wire_id = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
     if wire_id <= PROTOBUF_MSG_ID_OFFSET {
         let r = format!("tws_v228_wire_id_below_offset:{wire_id}");
-        builder.refused(r.as_bytes());
-        return;
+        return node_refused(r.as_bytes());
     }
     let canonical_id = wire_id - PROTOBUF_MSG_ID_OFFSET;
     let parsed = match parse_v228_proto_fields(canonical_id, &payload[4..]) {
         Ok(p) => p,
-        Err(refusal) => {
-            let r = refusal.to_string();
-            builder.refused(r.as_bytes());
-            return;
-        }
+        Err(refusal) => return node_refused(refusal.to_string().as_bytes()),
     };
 
-    builder.open_object();
-    emit_num(builder, b"raw_len", payload.len());
-    builder.key(b"handshake");
-    builder.flag(false);
-    emit_num(builder, b"wireMsgId", wire_id);
-    emit_num(builder, b"canonicalMsgId", canonical_id);
-    builder.key(b"isProtobuf");
-    builder.flag(true);
+    let mut members = vec![
+        member(b"raw_len", node_num(payload.len())),
+        member(b"handshake", node_flag(false)),
+        member(b"wireMsgId", node_num(wire_id)),
+        member(b"canonicalMsgId", node_num(canonical_id)),
+        member(b"isProtobuf", node_flag(true)),
+    ];
 
     match parsed {
         TwsProtoFields::ManagedAccounts { accounts_list } => {
             if let Some(s) = accounts_list {
-                emit_text(builder, b"accountsList", s);
+                push_text(&mut members, b"accountsList", s);
             }
         }
         TwsProtoFields::NextValidId { order_id } => {
             if let Some(v) = order_id {
-                emit_num(builder, b"orderId", v);
+                push_num(&mut members, b"orderId", v);
             }
         }
         TwsProtoFields::ErrorMessage {
@@ -2422,16 +2402,16 @@ pub fn project_into(payload: &[u8], builder: &mut Builder) {
             error_msg,
         } => {
             if let Some(v) = id {
-                emit_num(builder, b"id", v);
+                push_num(&mut members, b"id", v);
             }
             if let Some(v) = error_time {
-                emit_num(builder, b"errorTime", v);
+                push_num(&mut members, b"errorTime", v);
             }
             if let Some(v) = error_code {
-                emit_num(builder, b"errorCode", v);
+                push_num(&mut members, b"errorCode", v);
             }
             if let Some(s) = error_msg {
-                emit_text(builder, b"errorMsg", s);
+                push_text(&mut members, b"errorMsg", s);
             }
         }
         TwsProtoFields::OrderStatus {
@@ -2443,22 +2423,22 @@ pub fn project_into(payload: &[u8], builder: &mut Builder) {
             perm_id,
         } => {
             if let Some(v) = order_id {
-                emit_num(builder, b"orderId", v);
+                push_num(&mut members, b"orderId", v);
             }
             if let Some(s) = status {
-                emit_text(builder, b"status", s);
+                push_text(&mut members, b"status", s);
             }
             if let Some(s) = filled {
-                emit_text(builder, b"filled", s);
+                push_text(&mut members, b"filled", s);
             }
             if let Some(s) = remaining {
-                emit_text(builder, b"remaining", s);
+                push_text(&mut members, b"remaining", s);
             }
             if let Some(v) = avg_fill_price {
-                emit_fixed64(builder, b"avgFillPrice", v);
+                push_fixed64(&mut members, b"avgFillPrice", v);
             }
             if let Some(v) = perm_id {
-                emit_num(builder, b"permId", v);
+                push_num(&mut members, b"permId", v);
             }
         }
         TwsProtoFields::OpenOrder {
@@ -2471,13 +2451,15 @@ pub fn project_into(payload: &[u8], builder: &mut Builder) {
             commission_and_fees,
         } => {
             if let Some(v) = order_id {
-                emit_num(builder, b"orderId", v);
+                push_num(&mut members, b"orderId", v);
             }
             if let Some(acct) = order_account {
-                builder.key(b"order");
-                builder.open_object();
-                emit_text(builder, b"account", acct);
-                builder.close();
+                members.push(member(
+                    b"order",
+                    Node::Object {
+                        members: vec![member(b"account", node_text(acct.as_bytes()))],
+                    },
+                ));
             }
             if what_if_status.is_some()
                 || init_margin_change.is_some()
@@ -2485,24 +2467,23 @@ pub fn project_into(payload: &[u8], builder: &mut Builder) {
                 || equity_with_loan_change.is_some()
                 || commission_and_fees.is_some()
             {
-                builder.key(b"whatIfSummary");
-                builder.open_object();
+                let mut wi = Vec::new();
                 if let Some(s) = what_if_status {
-                    emit_text(builder, b"status", s);
+                    push_text(&mut wi, b"status", s);
                 }
                 if let Some(v) = init_margin_change {
-                    emit_fixed64(builder, b"initMarginChange", v);
+                    push_fixed64(&mut wi, b"initMarginChange", v);
                 }
                 if let Some(v) = maint_margin_change {
-                    emit_fixed64(builder, b"maintMarginChange", v);
+                    push_fixed64(&mut wi, b"maintMarginChange", v);
                 }
                 if let Some(v) = equity_with_loan_change {
-                    emit_fixed64(builder, b"equityWithLoanChange", v);
+                    push_fixed64(&mut wi, b"equityWithLoanChange", v);
                 }
                 if let Some(v) = commission_and_fees {
-                    emit_fixed64(builder, b"commissionAndFees", v);
+                    push_fixed64(&mut wi, b"commissionAndFees", v);
                 }
-                builder.close();
+                members.push(member(b"whatIfSummary", Node::Object { members: wi }));
             }
         }
         TwsProtoFields::AccountValue {
@@ -2512,16 +2493,16 @@ pub fn project_into(payload: &[u8], builder: &mut Builder) {
             account,
         } => {
             if let Some(s) = key {
-                emit_text(builder, b"key", s);
+                push_text(&mut members, b"key", s);
             }
             if let Some(s) = value {
-                emit_text(builder, b"value", s);
+                push_text(&mut members, b"value", s);
             }
             if let Some(s) = currency {
-                emit_text(builder, b"currency", s);
+                push_text(&mut members, b"currency", s);
             }
             if let Some(s) = account {
-                emit_text(builder, b"account", s);
+                push_text(&mut members, b"account", s);
             }
         }
         TwsProtoFields::ExecutionDetails {
@@ -2532,19 +2513,19 @@ pub fn project_into(payload: &[u8], builder: &mut Builder) {
             account,
         } => {
             if let Some(v) = req_id {
-                emit_num(builder, b"reqId", v);
+                push_num(&mut members, b"reqId", v);
             }
             if let Some(v) = order_id {
-                emit_num(builder, b"orderId", v);
+                push_num(&mut members, b"orderId", v);
             }
             if let Some(s) = exec_id {
-                emit_text(builder, b"execId", s);
+                push_text(&mut members, b"execId", s);
             }
             if let Some(s) = time {
-                emit_text(builder, b"time", s);
+                push_text(&mut members, b"time", s);
             }
             if let Some(s) = account {
-                emit_text(builder, b"account", s);
+                push_text(&mut members, b"account", s);
             }
         }
         TwsProtoFields::MarketDepth {
@@ -2556,7 +2537,7 @@ pub fn project_into(payload: &[u8], builder: &mut Builder) {
             size,
         } => {
             if let Some(v) = req_id {
-                emit_num(builder, b"reqId", v);
+                push_num(&mut members, b"reqId", v);
             }
             if position.is_some()
                 || operation.is_some()
@@ -2564,24 +2545,23 @@ pub fn project_into(payload: &[u8], builder: &mut Builder) {
                 || price.is_some()
                 || size.is_some()
             {
-                builder.key(b"marketDepthData");
-                builder.open_object();
+                let mut md = Vec::new();
                 if let Some(v) = position {
-                    emit_num(builder, b"position", v);
+                    push_num(&mut md, b"position", v);
                 }
                 if let Some(v) = operation {
-                    emit_num(builder, b"operation", v);
+                    push_num(&mut md, b"operation", v);
                 }
                 if let Some(v) = side {
-                    emit_num(builder, b"side", v);
+                    push_num(&mut md, b"side", v);
                 }
                 if let Some(v) = price {
-                    emit_fixed64(builder, b"price", v);
+                    push_fixed64(&mut md, b"price", v);
                 }
                 if let Some(s) = size {
-                    emit_text(builder, b"size", s);
+                    push_text(&mut md, b"size", s);
                 }
-                builder.close();
+                members.push(member(b"marketDepthData", Node::Object { members: md }));
             }
         }
         TwsProtoFields::TickPrice {
@@ -2590,13 +2570,13 @@ pub fn project_into(payload: &[u8], builder: &mut Builder) {
             price,
         } => {
             if let Some(v) = req_id {
-                emit_num(builder, b"reqId", v);
+                push_num(&mut members, b"reqId", v);
             }
             if let Some(v) = tick_type {
-                emit_num(builder, b"tickType", v);
+                push_num(&mut members, b"tickType", v);
             }
             if let Some(v) = price {
-                emit_fixed64(builder, b"price", v);
+                push_fixed64(&mut members, b"price", v);
             }
         }
         TwsProtoFields::TickSize {
@@ -2605,13 +2585,13 @@ pub fn project_into(payload: &[u8], builder: &mut Builder) {
             size,
         } => {
             if let Some(v) = req_id {
-                emit_num(builder, b"reqId", v);
+                push_num(&mut members, b"reqId", v);
             }
             if let Some(v) = tick_type {
-                emit_num(builder, b"tickType", v);
+                push_num(&mut members, b"tickType", v);
             }
             if let Some(s) = size {
-                emit_text(builder, b"size", s);
+                push_text(&mut members, b"size", s);
             }
         }
         TwsProtoFields::TickString {
@@ -2620,13 +2600,13 @@ pub fn project_into(payload: &[u8], builder: &mut Builder) {
             value,
         } => {
             if let Some(v) = req_id {
-                emit_num(builder, b"reqId", v);
+                push_num(&mut members, b"reqId", v);
             }
             if let Some(v) = tick_type {
-                emit_num(builder, b"tickType", v);
+                push_num(&mut members, b"tickType", v);
             }
             if let Some(s) = value {
-                emit_text(builder, b"value", s);
+                push_text(&mut members, b"value", s);
             }
         }
         TwsProtoFields::MarketDataType {
@@ -2634,10 +2614,10 @@ pub fn project_into(payload: &[u8], builder: &mut Builder) {
             market_data_type,
         } => {
             if let Some(v) = req_id {
-                emit_num(builder, b"reqId", v);
+                push_num(&mut members, b"reqId", v);
             }
             if let Some(v) = market_data_type {
-                emit_num(builder, b"marketDataType", v);
+                push_num(&mut members, b"marketDataType", v);
             }
         }
         TwsProtoFields::Position {
@@ -2648,19 +2628,19 @@ pub fn project_into(payload: &[u8], builder: &mut Builder) {
             avg_cost,
         } => {
             if let Some(s) = account {
-                emit_text(builder, b"account", s);
+                push_text(&mut members, b"account", s);
             }
             if let Some(v) = con_id {
-                emit_num(builder, b"conId", v);
+                push_num(&mut members, b"conId", v);
             }
             if let Some(s) = symbol {
-                emit_text(builder, b"symbol", s);
+                push_text(&mut members, b"symbol", s);
             }
             if let Some(s) = position {
-                emit_text(builder, b"position", s);
+                push_text(&mut members, b"position", s);
             }
             if let Some(v) = avg_cost {
-                emit_fixed64(builder, b"avgCost", v);
+                push_fixed64(&mut members, b"avgCost", v);
             }
         }
         TwsProtoFields::AccountSummary {
@@ -2671,19 +2651,19 @@ pub fn project_into(payload: &[u8], builder: &mut Builder) {
             currency,
         } => {
             if let Some(v) = req_id {
-                emit_num(builder, b"reqId", v);
+                push_num(&mut members, b"reqId", v);
             }
             if let Some(s) = account {
-                emit_text(builder, b"account", s);
+                push_text(&mut members, b"account", s);
             }
             if let Some(s) = tag {
-                emit_text(builder, b"tag", s);
+                push_text(&mut members, b"tag", s);
             }
             if let Some(s) = value {
-                emit_text(builder, b"value", s);
+                push_text(&mut members, b"value", s);
             }
             if let Some(s) = currency {
-                emit_text(builder, b"currency", s);
+                push_text(&mut members, b"currency", s);
             }
         }
         TwsProtoFields::ContractData {
@@ -2692,13 +2672,13 @@ pub fn project_into(payload: &[u8], builder: &mut Builder) {
             symbol,
         } => {
             if let Some(v) = req_id {
-                emit_num(builder, b"reqId", v);
+                push_num(&mut members, b"reqId", v);
             }
             if let Some(v) = con_id {
-                emit_num(builder, b"conId", v);
+                push_num(&mut members, b"conId", v);
             }
             if let Some(s) = symbol {
-                emit_text(builder, b"symbol", s);
+                push_text(&mut members, b"symbol", s);
             }
         }
         TwsProtoFields::SecDefOptParameter {
@@ -2706,41 +2686,36 @@ pub fn project_into(payload: &[u8], builder: &mut Builder) {
             underlying_con_id,
         } => {
             if let Some(v) = req_id {
-                emit_num(builder, b"reqId", v);
+                push_num(&mut members, b"reqId", v);
             }
             if let Some(v) = underlying_con_id {
-                emit_num(builder, b"underlyingConId", v);
+                push_num(&mut members, b"underlyingConId", v);
             }
         }
         TwsProtoFields::CurrentTime { current_time } => {
             if let Some(v) = current_time {
-                emit_num(builder, b"currentTime", v);
+                push_num(&mut members, b"currentTime", v);
             }
         }
         TwsProtoFields::CurrentTimeInMillis {
             current_time_in_millis,
         } => {
             if let Some(v) = current_time_in_millis {
-                emit_num(builder, b"currentTimeInMillis", v);
+                push_num(&mut members, b"currentTimeInMillis", v);
             }
         }
         TwsProtoFields::EndWithReqId { req_id } => {
             if let Some(v) = req_id {
-                emit_num(builder, b"reqId", v);
+                push_num(&mut members, b"reqId", v);
             }
         }
         TwsProtoFields::EndWithAccount { account_name } => {
             if let Some(s) = account_name {
-                emit_text(builder, b"accountName", s);
+                push_text(&mut members, b"accountName", s);
             }
         }
         TwsProtoFields::Other => {}
     }
 
-    builder.close();
-}
-
-/// Project one raw IBKR TWS frame directly into the canonical [`exact::tree::Tree`].
-pub fn project_tree(payload: &[u8]) -> Tree {
-    build_tree(|b| project_into(payload, b))
+    Node::Object { members }
 }

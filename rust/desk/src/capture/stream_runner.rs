@@ -175,6 +175,28 @@ pub trait FrameProjector: Send {
         self.project_bytes(bytes)
     }
 
+    /// Project a complete HTTP/1.1 response carrying its authoritative HTTP status code.
+    /// Non-2xx error responses never emit catalog graph deltas or advance pagination cursors.
+    fn project_http_response(
+        &mut self,
+        status: u16,
+        request_target: &str,
+        bytes: &[u8],
+    ) -> FrameProjection {
+        if !(200..=299).contains(&status) {
+            return FrameProjection {
+                subscription_id: None,
+                seq: SeqField::Unreadable,
+                subject_key: None,
+                used_field_dependencies: Vec::new(),
+                next_cursor: None,
+                graph_deltas: Vec::new(),
+                ack_correlation_id: None,
+            };
+        }
+        self.project_response(request_target, bytes)
+    }
+
     /// Select one target filename from a raw directory listing (e.g. RFC 959 FTP `NLST`).
     /// Defaults to the lexicographically greatest non-empty entry; origin grammars with structured
     /// naming conventions override this without leaking into `stream_runner`.
@@ -2117,7 +2139,31 @@ impl ProtocolWorkerPool {
                 if let Ok(worker) = thread::Builder::new()
                     .name(format!("ntp-{entry_id_owned}"))
                     .spawn(move || {
-                        let _consumed_witness = witness;
+                        let gate_at = clock_c();
+                        if !matches!(witness.intent(), ActIntent::NtpSync { .. }) {
+                            let _ = ev_c.send(StreamEvent::Handoff {
+                                entry_id: entry_id_owned,
+                                attempt_id,
+                                stream: None,
+                                result: HandoffResult::FailedBeforeWire {
+                                    reason: format!(
+                                        "attempt {attempt_id} refused at NTP pre-write gate: non-NtpSync intent"
+                                    ),
+                                },
+                                at: gate_at,
+                            });
+                            return;
+                        }
+                        if let Err(reason) = witness.verify_read_only_at(gate_at, "NTP") {
+                            let _ = ev_c.send(StreamEvent::Handoff {
+                                entry_id: entry_id_owned,
+                                attempt_id,
+                                stream: None,
+                                result: HandoffResult::FailedBeforeWire { reason },
+                                at: gate_at,
+                            });
+                            return;
+                        }
                         let timeout = Duration::from_millis(entry.silence_timeout_ms);
                         let res = run_ntp_read(&entry, timeout, &receipt_c, clock_c.clone());
                         let at = clock_c();
@@ -2285,8 +2331,11 @@ impl ProtocolWorkerPool {
                                 };
                                 let mut next_cursor: Option<String> = None;
                                 if let Some((stream_id, source_seq)) = settled_source {
-                                    let proj = projector
-                                        .project_response(&request_target, &ok.response.body);
+                                    let proj = projector.project_http_response(
+                                        ok.response.status,
+                                        &request_target,
+                                        &ok.response.body,
+                                    );
                                     if !proj.graph_deltas.is_empty() {
                                         let _ = ev_c.send(StreamEvent::GraphDeltas {
                                             entry_id: entry_id_owned.clone(),
@@ -2365,7 +2414,31 @@ impl ProtocolWorkerPool {
                 if let Ok(worker) = thread::Builder::new()
                     .name(format!("ftp-{entry_id_owned}"))
                     .spawn(move || {
-                        let _consumed_witness = witness;
+                        let gate_at = clock_c();
+                        if !matches!(witness.intent(), ActIntent::FetchDocument { .. }) {
+                            let _ = ev_c.send(StreamEvent::Handoff {
+                                entry_id: entry_id_owned,
+                                attempt_id,
+                                stream: None,
+                                result: HandoffResult::FailedBeforeWire {
+                                    reason: format!(
+                                        "attempt {attempt_id} refused at FTP pre-write gate: non-FetchDocument intent"
+                                    ),
+                                },
+                                at: gate_at,
+                            });
+                            return;
+                        }
+                        if let Err(reason) = witness.verify_read_only_at(gate_at, "FTP") {
+                            let _ = ev_c.send(StreamEvent::Handoff {
+                                entry_id: entry_id_owned,
+                                attempt_id,
+                                stream: None,
+                                result: HandoffResult::FailedBeforeWire { reason },
+                                at: gate_at,
+                            });
+                            return;
+                        }
                         match run_ftp_read(
                             &entry,
                             &*projector,

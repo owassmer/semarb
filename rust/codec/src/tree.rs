@@ -1,60 +1,107 @@
-//! Canonical §2 wire-to-tree projection (`2026-12-07-evidence-statement.md` §2) feeding
-//! [`exact::tree::Builder`] directly — ONE tree representation (`exact::tree::Tree`) across the
-//! entire desk, with zero duplicate tree type and zero translation layer.
+//! Canonical §2 wire-to-tree projection (`2026-12-07-evidence-statement.md` §2) constructing
+//! [`exact::tree::Node`] directly as a value — ONE tree representation across the entire desk,
+//! with zero duplicate tree type, zero builder misuse state, and zero translation layer.
 //!
 //! Zero regex. Zero `unsafe`. Zero `as` casts. Zero artificial nesting-depth cliff (uses an
 //! explicit heap frame stack).
 
 use std::collections::BTreeSet;
 
-pub use exact::tree::{Builder, Built, Kind, Misuse, Reading, Segment, Tree};
+pub use exact::text::Text;
+pub use exact::tree::{Member, Node, Reading, Segment};
 
 use crate::json::JsonFault;
 use crate::Refusal;
 
-/// Build a [`Tree`] by driving an [`exact::tree::Builder`].
-///
-/// If a codec closure ever leaves a malformed builder state, wraps the [`Misuse`] tag as a single
-/// root `Refused` node so callers never panic.
-pub fn build_tree<F: FnOnce(&mut Builder)>(emit: F) -> Tree {
-    let mut builder = Builder::empty();
-    emit(&mut builder);
-    match builder.finish() {
-        Built::Tree { tree } => tree,
-        Built::Misbuilt { misuse } => {
-            let reason: &[u8] = match misuse {
-                Misuse::SecondRoot => b"builder_misuse:second_root",
-                Misuse::ValueWithoutKey => b"builder_misuse:value_without_key",
-                Misuse::KeyOutOfPlace => b"builder_misuse:key_out_of_place",
-                Misuse::CloseOutOfPlace => b"builder_misuse:close_out_of_place",
-                Misuse::Unfinished => b"builder_misuse:unfinished",
-            };
-            let mut fallback = Builder::empty();
-            fallback.refused(reason);
-            match fallback.finish() {
-                Built::Tree { tree } => tree,
-                Built::Misbuilt { .. } => unreachable!("single root refused node is always sound"),
-            }
-        }
+/// Construct a [`Node::Text`] from UTF-8 or raw bytes.
+pub fn node_text(bytes: &[u8]) -> Node {
+    Node::Text {
+        bytes: Text::from_bytes(bytes),
     }
 }
 
-/// Returns true iff any node in `tree` is `Kind::Refused` (iterative stack, zero recursion cliff).
-pub fn tree_contains_refused(tree: &Tree) -> bool {
-    let mut stack = vec![tree.root()];
-    while let Some(idx) = stack.pop() {
-        match tree.kind(idx) {
-            Some(Kind::Refused) => return true,
-            Some(Kind::Object | Kind::Array) => {
-                if let Some(cnt) = tree.count(idx) {
-                    for pos in 0..cnt {
-                        if let Some(child) = tree.child(idx, pos) {
-                            stack.push(child);
-                        }
-                    }
+/// Construct a [`Node::Number`] from verbatim exact decimal bytes.
+pub fn node_number_bytes(bytes: &[u8]) -> Node {
+    Node::Number {
+        bytes: Text::from_bytes(bytes),
+    }
+}
+
+/// Construct a [`Node::Number`] from any integer/displayable exact decimal value.
+pub fn node_num(val: impl ToString) -> Node {
+    let s = val.to_string();
+    Node::Number {
+        bytes: Text::of(s.into_bytes()),
+    }
+}
+
+/// Construct a [`Node::Flag`].
+pub fn node_flag(value: bool) -> Node {
+    Node::Flag { value }
+}
+
+/// Construct a [`Node::Refused`] carrying the codec's reason bytes.
+pub fn node_refused(reason: &[u8]) -> Node {
+    Node::Refused {
+        reason: Text::from_bytes(reason),
+    }
+}
+
+/// Construct one object [`Member`] from a byte key and [`Node`] value.
+pub fn member(key: &[u8], value: Node) -> Member {
+    Member {
+        key: Text::from_bytes(key),
+        value,
+    }
+}
+
+/// Returns true iff any node in `root` is [`Node::Refused`] (iterative stack, zero recursion cliff).
+pub fn node_contains_refused(root: &Node) -> bool {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            Node::Refused { .. } => return true,
+            Node::Object { members } => {
+                for m in members {
+                    stack.push(&m.value);
                 }
             }
-            Some(Kind::Text | Kind::Number | Kind::Flag { .. } | Kind::Null) | None => {}
+            Node::Array { items } => {
+                for item in items {
+                    stack.push(item);
+                }
+            }
+            Node::Text { .. } | Node::Number { .. } | Node::Flag { .. } | Node::Null => {}
+        }
+    }
+    false
+}
+
+/// Returns true iff any [`Node::Object`] inside `root` holds the same key more than once
+/// (iterative stack, zero recursion cliff).
+pub fn node_has_duplicate_keys(root: &Node) -> bool {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            Node::Object { members } => {
+                let mut seen: BTreeSet<&[u8]> = BTreeSet::new();
+                for m in members {
+                    if !seen.insert(m.key.bytes()) {
+                        return true;
+                    }
+                    stack.push(&m.value);
+                }
+            }
+            Node::Array { items } => {
+                for item in items {
+                    stack.push(item);
+                }
+            }
+            Node::Text { .. }
+            | Node::Number { .. }
+            | Node::Flag { .. }
+            | Node::Null
+            | Node::Refused { .. } => {}
         }
     }
     false
@@ -138,16 +185,11 @@ pub fn validate_exact_decimal(raw: &str, field: &'static str) -> Result<(), Refu
     Ok(())
 }
 
-/// Stream an HTTP response (status, headers, and a body closure) directly into [`Builder`].
+/// Build an owned [`Node`] representing an HTTP response (`status`, `headers`, `body`).
 ///
 /// Header names are lowercased into unique keys (repeated headers emit as an array) so status
 /// and headers are normal tree nodes with no second place (§2).
-pub fn http_response_into<F: FnOnce(&mut Builder)>(
-    status: u16,
-    headers: &[(String, String)],
-    emit_body: F,
-    builder: &mut Builder,
-) {
+pub fn http_response_node(status: u16, headers: &[(String, String)], body: Node) -> Node {
     let mut grouped: Vec<(String, Vec<&str>)> = Vec::new();
     for (name, val) in headers {
         let lower = name.to_ascii_lowercase();
@@ -156,44 +198,39 @@ pub fn http_response_into<F: FnOnce(&mut Builder)>(
             None => grouped.push((lower, vec![val.as_str()])),
         }
     }
-    builder.open_object();
-    builder.key(b"status");
-    let status_str = status.to_string();
-    builder.number(status_str.as_bytes());
-    builder.key(b"headers");
-    builder.open_object();
+    let mut header_members = Vec::with_capacity(grouped.len());
     for (k, vals) in grouped {
-        builder.key(k.as_bytes());
-        if vals.len() == 1 {
-            builder.text(vals[0].as_bytes());
+        let value = if vals.len() == 1 {
+            node_text(vals[0].as_bytes())
         } else {
-            builder.open_array();
-            for v in vals {
-                builder.text(v.as_bytes());
+            Node::Array {
+                items: vals.into_iter().map(|v| node_text(v.as_bytes())).collect(),
             }
-            builder.close();
-        }
+        };
+        header_members.push(Member {
+            key: Text::of(k.into_bytes()),
+            value,
+        });
     }
-    builder.close();
-    builder.key(b"body");
-    emit_body(builder);
-    builder.close();
+    Node::Object {
+        members: vec![
+            member(b"status", node_num(status)),
+            member(
+                b"headers",
+                Node::Object {
+                    members: header_members,
+                },
+            ),
+            member(b"body", body),
+        ],
+    }
 }
 
-/// Build an owned [`Tree`] for an HTTP response (status, headers, and body emitter).
-pub fn http_response_to_tree<F: FnOnce(&mut Builder)>(
-    status: u16,
-    headers: &[(String, String)],
-    emit_body: F,
-) -> Tree {
-    build_tree(|b| http_response_into(status, headers, emit_body, b))
-}
-
-// --- Iterative RFC 8259 JSON parser (validates whole frame before streaming cleanly into Builder) -
+// --- Iterative RFC 8259 JSON scanner shared across `codec::tree` and `codec::json` ---------------
 
 enum ParseFrame {
     Array,
-    Object { seen: BTreeSet<String> },
+    Object { seen: Option<BTreeSet<String>> },
 }
 
 pub(crate) enum JsonEvent {
@@ -211,14 +248,16 @@ struct JsonScanner<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    reject_duplicate_keys: bool,
 }
 
 impl<'a> JsonScanner<'a> {
-    fn new(src: &'a str) -> Self {
+    fn new(src: &'a str, reject_duplicate_keys: bool) -> Self {
         JsonScanner {
             src,
             bytes: src.as_bytes(),
             pos: 0,
+            reject_duplicate_keys,
         }
     }
 
@@ -426,8 +465,10 @@ impl<'a> JsonScanner<'a> {
                                     return Err(self.syntax("expected string key in object"));
                                 }
                                 let key = self.parse_string()?;
-                                if !seen.insert(key.clone()) {
-                                    return Err(Refusal::Json(JsonFault::DuplicateKey(key)));
+                                if let Some(set) = seen.as_mut() {
+                                    if !set.insert(key.clone()) {
+                                        return Err(Refusal::Json(JsonFault::DuplicateKey(key)));
+                                    }
                                 }
                                 self.skip_ws();
                                 if self.bump() != Some(b':') {
@@ -465,8 +506,13 @@ impl<'a> JsonScanner<'a> {
                             return Err(self.syntax("expected string key in object"));
                         }
                         let key = self.parse_string()?;
-                        let mut seen = BTreeSet::new();
-                        seen.insert(key.clone());
+                        let seen = if self.reject_duplicate_keys {
+                            let mut set = BTreeSet::new();
+                            set.insert(key.clone());
+                            Some(set)
+                        } else {
+                            None
+                        };
                         self.skip_ws();
                         if self.bump() != Some(b':') {
                             return Err(self.syntax("expected ':' after object key"));
@@ -523,37 +569,349 @@ impl<'a> JsonScanner<'a> {
 /// `codec::json` (unbounded heap stack, duplicate-key refusal, verbatim decimal tokens).
 pub(crate) fn scan_json_events(bytes: &[u8]) -> Result<Vec<JsonEvent>, Refusal> {
     let text = std::str::from_utf8(bytes).map_err(|_| Refusal::InvalidUtf8)?;
-    JsonScanner::new(text).scan()
+    JsonScanner::new(text, true).scan()
 }
 
-/// Strictly project UTF-8 RFC 8259 JSON bytes straight into [`exact::tree::Builder`].
-///
-/// Atomic on faults: if UTF-8, syntax, or duplicate-key validation fails anywhere in the value,
-/// emits a single well-formed `builder.refused(reason)` with zero dangling open containers.
-pub fn parse_json_into(bytes: &[u8], builder: &mut Builder) {
-    match scan_json_events(bytes) {
-        Ok(events) => {
-            for ev in events {
-                match ev {
-                    JsonEvent::OpenObject => builder.open_object(),
-                    JsonEvent::OpenArray => builder.open_array(),
-                    JsonEvent::Key(k) => builder.key(k.as_bytes()),
-                    JsonEvent::Text(s) => builder.text(s.as_bytes()),
-                    JsonEvent::Number(n) => builder.number(n.as_bytes()),
-                    JsonEvent::Flag(b) => builder.flag(b),
-                    JsonEvent::Null => builder.null(),
-                    JsonEvent::Close => builder.close(),
-                }
-            }
+fn scan_json_events_preserving_dups(bytes: &[u8]) -> Result<Vec<JsonEvent>, Refusal> {
+    let text = std::str::from_utf8(bytes).map_err(|_| Refusal::InvalidUtf8)?;
+    JsonScanner::new(text, false).scan()
+}
+
+enum NodeBuildFrame {
+    Array(Vec<Node>),
+    Object {
+        members: Vec<Member>,
+        pending_key: Option<Text>,
+    },
+}
+
+fn attach_node(
+    stack: &mut [NodeBuildFrame],
+    root: &mut Option<Node>,
+    node: Node,
+) -> Result<(), &'static str> {
+    match stack.last_mut() {
+        None => {
+            *root = Some(node);
+            Ok(())
         }
-        Err(refusal) => {
-            let reason = refusal.to_string();
-            builder.refused(reason.as_bytes());
+        Some(NodeBuildFrame::Array(items)) => {
+            items.push(node);
+            Ok(())
+        }
+        Some(NodeBuildFrame::Object {
+            members,
+            pending_key,
+        }) => {
+            let key = pending_key.take().ok_or("missing_key_for_object_member")?;
+            members.push(Member { key, value: node });
+            Ok(())
         }
     }
 }
 
-/// Project UTF-8 RFC 8259 JSON bytes directly into an owned [`exact::tree::Tree`].
-pub fn parse_json_tree(bytes: &[u8]) -> Tree {
-    build_tree(|b| parse_json_into(bytes, b))
+/// Project UTF-8 RFC 8259 JSON bytes directly into an owned [`exact::tree::Node`].
+///
+/// Per `2026-12-07-evidence-statement.md` §2:
+/// - Preserves every numeric token's exact bytes verbatim.
+/// - Preserves member order and any duplicate object keys verbatim so [`Node::read`] returns
+///   [`Reading::Refused`] on a duplicated key while sibling keys remain readable.
+/// - Uses an iterative heap stack (zero recursion-depth cliff).
+/// - On UTF-8 or RFC 8259 syntax faults, returns a single [`Node::Refused`] naming the fault.
+pub fn parse_json_node(bytes: &[u8]) -> Node {
+    let events = match scan_json_events_preserving_dups(bytes) {
+        Ok(ev) => ev,
+        Err(refusal) => return node_refused(refusal.to_string().as_bytes()),
+    };
+
+    let mut stack: Vec<NodeBuildFrame> = Vec::new();
+    let mut root: Option<Node> = None;
+
+    for ev in events {
+        let res = match ev {
+            JsonEvent::OpenObject => {
+                stack.push(NodeBuildFrame::Object {
+                    members: Vec::new(),
+                    pending_key: None,
+                });
+                Ok(())
+            }
+            JsonEvent::OpenArray => {
+                stack.push(NodeBuildFrame::Array(Vec::new()));
+                Ok(())
+            }
+            JsonEvent::Key(k) => match stack.last_mut() {
+                Some(NodeBuildFrame::Object { pending_key, .. }) => {
+                    *pending_key = Some(Text::of(k.into_bytes()));
+                    Ok(())
+                }
+                _ => Err("unexpected_key_outside_object"),
+            },
+            JsonEvent::Text(s) => attach_node(
+                &mut stack,
+                &mut root,
+                Node::Text {
+                    bytes: Text::of(s.into_bytes()),
+                },
+            ),
+            JsonEvent::Number(n) => attach_node(
+                &mut stack,
+                &mut root,
+                Node::Number {
+                    bytes: Text::of(n.into_bytes()),
+                },
+            ),
+            JsonEvent::Flag(value) => attach_node(&mut stack, &mut root, Node::Flag { value }),
+            JsonEvent::Null => attach_node(&mut stack, &mut root, Node::Null),
+            JsonEvent::Close => match stack.pop() {
+                Some(NodeBuildFrame::Array(items)) => {
+                    attach_node(&mut stack, &mut root, Node::Array { items })
+                }
+                Some(NodeBuildFrame::Object { members, .. }) => {
+                    attach_node(&mut stack, &mut root, Node::Object { members })
+                }
+                None => Err("unmatched_close_event"),
+            },
+        };
+        if let Err(reason) = res {
+            return node_refused(reason.as_bytes());
+        }
+    }
+
+    match root {
+        Some(node) if stack.is_empty() => node,
+        _ => node_refused(b"incomplete_json_event_stream"),
+    }
+}
+
+// --- Pure compute-nothing date-time grammar slicers (§3.3 & §9) ----------------------------------
+//
+// No calendar arithmetic or range judgment happens here: the codec slices a written date-time
+// string according to its origin's own syntax separators into raw field tokens (`year`, `month`,
+// `day`, `hour`, `minute`, `second`, `offsetDirection`, `offsetHours`, `offsetMinutes`) so `exact`
+// proves and runs the single universal calendar arithmetic for every source.
+
+/// One step along a codec's known formatted date-time field path inside a [`Node`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SliceStep {
+    Key(&'static [u8]),
+    EachElement,
+}
+
+/// Which date-time string grammar to slice at a leaf [`Node::Text`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DateTimeGrammar {
+    /// RFC 3339 timestamp: `YYYY-MM-DD[Tt]hh:mm:ss(.frac)?(Z|z|[+-]hh:mm)`.
+    Rfc3339,
+    /// ISO calendar date: `YYYY-MM-DD`.
+    IsoDate,
+    /// IBKR TWS timestamp: `YYYYMMDD  HH:MM:SS[ <tz>]` or `YYYYMMDD-HH:MM:SS`.
+    IbkrDateTime,
+}
+
+fn all_ascii_digits(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && bytes.iter().all(u8::is_ascii_digit)
+}
+
+/// Slice an RFC 3339 date-time token into verbatim field tokens (zero calendar arithmetic, zero regex).
+///
+/// Only validates wire syntax (separators, digit positions, non-empty fraction after `.`, offset
+/// syntax); calendar range checks, leap seconds, and sub-nanosecond precision belong strictly to
+/// `exact`'s calendar evaluator.
+pub fn slice_rfc3339_node(raw: &str) -> Node {
+    let b = raw.as_bytes();
+    // Minimum length: "YYYY-MM-DDThh:mm:ssZ" = 20 bytes.
+    if b.len() < 20 {
+        return node_refused(b"rfc3339_syntax:too_short");
+    }
+    if b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't') {
+        return node_refused(b"rfc3339_syntax:date_separator");
+    }
+    let year = &b[0..4];
+    let month = &b[5..7];
+    let day = &b[8..10];
+    if !all_ascii_digits(year) || !all_ascii_digits(month) || !all_ascii_digits(day) {
+        return node_refused(b"rfc3339_syntax:date_digits");
+    }
+
+    let rest = &b[11..];
+    let (time_part, off_dir, off_h, off_m): (&[u8], &[u8], &[u8], &[u8]) =
+        if matches!(rest.last(), Some(b'Z' | b'z')) {
+            let dir = &rest[rest.len() - 1..];
+            (&rest[..rest.len() - 1], dir, b"00", b"00")
+        } else if rest.len() >= 6
+            && matches!(rest[rest.len() - 6], b'+' | b'-')
+            && rest[rest.len() - 3] == b':'
+        {
+            let dir_idx = rest.len() - 6;
+            let oh = &rest[dir_idx + 1..dir_idx + 3];
+            let om = &rest[dir_idx + 4..];
+            if !all_ascii_digits(oh) || !all_ascii_digits(om) {
+                return node_refused(b"rfc3339_syntax:offset_digits");
+            }
+            (&rest[..dir_idx], &rest[dir_idx..dir_idx + 1], oh, om)
+        } else {
+            return node_refused(b"rfc3339_syntax:missing_offset");
+        };
+
+    if time_part.len() < 8 || time_part[2] != b':' || time_part[5] != b':' {
+        return node_refused(b"rfc3339_syntax:time_separator");
+    }
+    let hour = &time_part[0..2];
+    let minute = &time_part[3..5];
+    let sec_whole = &time_part[6..8];
+    if !all_ascii_digits(hour) || !all_ascii_digits(minute) || !all_ascii_digits(sec_whole) {
+        return node_refused(b"rfc3339_syntax:time_digits");
+    }
+    let second = &time_part[6..];
+    if second.len() > 2 && (second[2] != b'.' || !all_ascii_digits(&second[3..])) {
+        return node_refused(b"rfc3339_syntax:fraction_digits");
+    }
+
+    Node::Object {
+        members: vec![
+            member(b"year", node_text(year)),
+            member(b"month", node_text(month)),
+            member(b"day", node_text(day)),
+            member(b"hour", node_text(hour)),
+            member(b"minute", node_text(minute)),
+            member(b"second", node_text(second)),
+            member(b"offsetDirection", node_text(off_dir)),
+            member(b"offsetHours", node_text(off_h)),
+            member(b"offsetMinutes", node_text(off_m)),
+        ],
+    }
+}
+
+/// Slice an ISO `YYYY-MM-DD` date token into verbatim `{year, month, day}` tokens (zero arithmetic).
+pub fn slice_iso_date_node(raw: &str) -> Node {
+    let b = raw.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return node_refused(b"iso_date_syntax");
+    }
+    let year = &b[0..4];
+    let month = &b[5..7];
+    let day = &b[8..10];
+    if !all_ascii_digits(year) || !all_ascii_digits(month) || !all_ascii_digits(day) {
+        return node_refused(b"iso_date_syntax:digits");
+    }
+    Node::Object {
+        members: vec![
+            member(b"year", node_text(year)),
+            member(b"month", node_text(month)),
+            member(b"day", node_text(day)),
+        ],
+    }
+}
+
+/// Slice an IBKR TWS timestamp (`YYYYMMDD  HH:MM:SS[ <tz>]` or `YYYYMMDD-HH:MM:SS`) into verbatim
+/// calendar field tokens (zero arithmetic, zero timezone conversion).
+pub fn slice_ibkr_datetime_node(raw: &str) -> Node {
+    let trimmed = raw.trim();
+    let b = trimmed.as_bytes();
+    if b.len() < 17 {
+        return node_refused(b"ibkr_datetime_syntax:too_short");
+    }
+    let year = &b[0..4];
+    let month = &b[4..6];
+    let day = &b[6..8];
+    if !all_ascii_digits(year) || !all_ascii_digits(month) || !all_ascii_digits(day) {
+        return node_refused(b"ibkr_datetime_syntax:date_digits");
+    }
+    let mut pos = 8usize;
+    if b.get(pos) == Some(&b'-') {
+        pos += 1;
+    } else if b.get(pos) == Some(&b' ') {
+        while b.get(pos) == Some(&b' ') {
+            pos += 1;
+        }
+    } else {
+        return node_refused(b"ibkr_datetime_syntax:separator");
+    }
+    if pos + 8 > b.len() || b[pos + 2] != b':' || b[pos + 5] != b':' {
+        return node_refused(b"ibkr_datetime_syntax:time_separator");
+    }
+    let hour = &b[pos..pos + 2];
+    let minute = &b[pos + 3..pos + 5];
+    let second = &b[pos + 6..pos + 8];
+    if !all_ascii_digits(hour) || !all_ascii_digits(minute) || !all_ascii_digits(second) {
+        return node_refused(b"ibkr_datetime_syntax:time_digits");
+    }
+    let mut members = vec![
+        member(b"year", node_text(year)),
+        member(b"month", node_text(month)),
+        member(b"day", node_text(day)),
+        member(b"hour", node_text(hour)),
+        member(b"minute", node_text(minute)),
+        member(b"second", node_text(second)),
+    ];
+    let rest = trimmed[pos + 8..].trim();
+    if !rest.is_empty() {
+        members.push(member(b"zone", node_text(rest.as_bytes())));
+    }
+    Node::Object { members }
+}
+
+/// Apply a codec's known formatted date-time slicing rules to matching leaf [`Node::Text`] fields
+/// in place (skipping absent or `Null` fields cleanly without inventing values).
+pub fn slice_datetime_fields(root: &mut Node, specs: &[(&[SliceStep], DateTimeGrammar)]) {
+    for (path, grammar) in specs {
+        slice_path_in_place(root, path, *grammar);
+    }
+}
+
+fn slice_path_in_place(node: &mut Node, path: &[SliceStep], grammar: DateTimeGrammar) {
+    let Some((first, rest)) = path.split_first() else {
+        if let Node::Text { bytes } = node {
+            match std::str::from_utf8(bytes.bytes()) {
+                Ok("") => {
+                    *node = match grammar {
+                        DateTimeGrammar::Rfc3339 => node_refused(b"rfc3339_syntax:empty"),
+                        DateTimeGrammar::IsoDate => node_refused(b"iso_date_syntax:empty"),
+                        DateTimeGrammar::IbkrDateTime => {
+                            node_refused(b"ibkr_datetime_syntax:empty")
+                        }
+                    };
+                }
+                Ok(s) => {
+                    *node = match grammar {
+                        DateTimeGrammar::Rfc3339 => slice_rfc3339_node(s),
+                        DateTimeGrammar::IsoDate => slice_iso_date_node(s),
+                        DateTimeGrammar::IbkrDateTime => slice_ibkr_datetime_node(s),
+                    };
+                }
+                Err(_) => *node = node_refused(b"datetime_invalid_utf8"),
+            }
+        }
+        return;
+    };
+
+    match first {
+        SliceStep::Key(key) => {
+            if let Node::Object { members } = node {
+                let mut matches = 0usize;
+                for m in members.iter() {
+                    if m.key.is(key) {
+                        matches += 1;
+                    }
+                }
+                // Preserve duplicate keys untouched so `Node::read` refuses them per §2.
+                if matches == 1 {
+                    for m in members.iter_mut() {
+                        if m.key.is(key) {
+                            slice_path_in_place(&mut m.value, rest, grammar);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        SliceStep::EachElement => {
+            if let Node::Array { items } = node {
+                for item in items.iter_mut() {
+                    slice_path_in_place(item, rest, grammar);
+                }
+            }
+        }
+    }
 }

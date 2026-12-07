@@ -120,6 +120,7 @@ fn sample_plan(mark_every_ms: u64) -> CapturePlan {
             initial_subjects: Vec::new(),
             subscription_mode: SubscriptionMode::WholeChannel,
             subprotocol: None,
+            request_headers: BTreeMap::new(),
             grammar_params: BTreeMap::new(),
         }],
     }
@@ -1895,6 +1896,7 @@ fn end_to_end_http1_paged_read_and_graph_delta_replay() {
         initial_subjects: Vec::new(),
         subscription_mode: SubscriptionMode::WholeChannel,
         subprotocol: None,
+        request_headers: BTreeMap::new(),
         grammar_params: BTreeMap::new(),
     }];
     let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
@@ -2055,6 +2057,7 @@ fn sierra_296_paged_cursor_respects_stop_desk_and_window_allowance() {
             initial_subjects: Vec::new(),
             subscription_mode: SubscriptionMode::WholeChannel,
             subprotocol: None,
+            request_headers: BTreeMap::new(),
             grammar_params: BTreeMap::new(),
         }];
         let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
@@ -2182,6 +2185,7 @@ fn sierra_296_paged_cursor_respects_stop_desk_and_window_allowance() {
             initial_subjects: Vec::new(),
             subscription_mode: SubscriptionMode::WholeChannel,
             subprotocol: None,
+            request_headers: BTreeMap::new(),
             grammar_params: BTreeMap::new(),
         }];
         let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
@@ -2794,6 +2798,7 @@ fn sierra_296_rejects_uncorrelated_seq0_discharge_and_incomplete_ftp_transfer() 
             initial_subjects: Vec::new(),
             subscription_mode: SubscriptionMode::WholeChannel,
             subprotocol: None,
+            request_headers: BTreeMap::new(),
             grammar_params: BTreeMap::new(),
         }];
         let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
@@ -2861,6 +2866,7 @@ fn sierra_296_rejects_uncorrelated_seq0_discharge_and_incomplete_ftp_transfer() 
             initial_subjects: Vec::new(),
             subscription_mode: SubscriptionMode::WholeChannel,
             subprotocol: None,
+            request_headers: BTreeMap::new(),
             grammar_params: BTreeMap::new(),
         }];
         let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
@@ -3002,6 +3008,7 @@ fn sierra_44d_ntp_after_send_timeout_preserves_unresolved_effect() {
         initial_subjects: Vec::new(),
         subscription_mode: SubscriptionMode::WholeChannel,
         subprotocol: None,
+        request_headers: BTreeMap::new(),
         grammar_params: BTreeMap::new(),
     }];
     let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
@@ -3129,6 +3136,7 @@ fn sierra_44d_timer_resumes_parked_cursor_after_allowance_window() {
         initial_subjects: Vec::new(),
         subscription_mode: SubscriptionMode::WholeChannel,
         subprotocol: None,
+        request_headers: BTreeMap::new(),
         grammar_params: BTreeMap::new(),
     }];
     let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
@@ -3443,6 +3451,7 @@ fn sierra_a66_startup_recovers_prior_tape_prefix_and_preserves_state() {
         initial_subjects: Vec::new(),
         subscription_mode: SubscriptionMode::WholeChannel,
         subprotocol: None,
+        request_headers: BTreeMap::new(),
         grammar_params: BTreeMap::new(),
     }];
     let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
@@ -3988,6 +3997,7 @@ fn sierra_384_timer_launches_allowance_deferred_entry_and_cursor_survives_refusa
             initial_subjects: Vec::new(),
             subscription_mode: SubscriptionMode::WholeChannel,
             subprotocol: None,
+            request_headers: BTreeMap::new(),
             grammar_params: BTreeMap::new(),
         };
         plan.entries = vec![
@@ -4053,6 +4063,7 @@ fn sierra_384_timer_launches_allowance_deferred_entry_and_cursor_survives_refusa
             initial_subjects: Vec::new(),
             subscription_mode: SubscriptionMode::WholeChannel,
             subprotocol: None,
+            request_headers: BTreeMap::new(),
             grammar_params: BTreeMap::new(),
         }];
         let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
@@ -4289,6 +4300,7 @@ fn sierra_384_evicted_received_cursor_survives_cold_recovery_and_replay() {
         initial_subjects: Vec::new(),
         subscription_mode: SubscriptionMode::WholeChannel,
         subprotocol: None,
+        request_headers: BTreeMap::new(),
         grammar_params: BTreeMap::new(),
     }];
     let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
@@ -4810,6 +4822,7 @@ fn wave2_live_feed_fanout_keepalive_refresh_and_checkpoint_tamper() {
             initial_subjects: Vec::new(),
             subscription_mode: SubscriptionMode::WholeChannel,
             subprotocol: None,
+            request_headers: BTreeMap::new(),
             grammar_params: BTreeMap::new(),
         }];
         let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
@@ -5078,6 +5091,7 @@ fn meta_philosophy_warm_pool_entry_timeout_subscription_mode_and_gate_at_signing
             initial_subjects: Vec::new(),
             subscription_mode: SubscriptionMode::WholeChannel,
             subprotocol: None,
+            request_headers: BTreeMap::new(),
             grammar_params: BTreeMap::new(),
         }];
         let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
@@ -5290,6 +5304,7 @@ fn meta_philosophy_warm_pool_entry_timeout_subscription_mode_and_gate_at_signing
             initial_subjects: Vec::new(),
             subscription_mode: SubscriptionMode::WholeChannel,
             subprotocol: None,
+            request_headers: BTreeMap::new(),
             grammar_params: BTreeMap::new(),
         }];
         let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
@@ -5349,6 +5364,139 @@ fn meta_philosophy_warm_pool_entry_timeout_subscription_mode_and_gate_at_signing
         );
         std::env::remove_var("SEMARB_TEST_TMP_KEY_ID");
         std::env::remove_var("SEMARB_TEST_TMP_SECRET");
+        let _ = tape.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 29d. Declarative `grammar_params.headers` (`User-Agent`, `Accept`) reach the wire cleanly
+    //      through `sign_headers_for_entry` -> `WitnessedHttpRequest`, and malformed headers fail preflight.
+    {
+        let dir = fresh_temp_dir("declarative-headers-wire");
+        let (server_cfg, trust) = generate_self_signed_tls();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind hdr srv");
+        let addr = listener.local_addr().expect("addr");
+        let seen_req = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen_req_srv = seen_req.clone();
+        let srv = thread::spawn(move || {
+            let (tcp, _) = listener.accept().expect("accept");
+            let conn = ServerConnection::new(server_cfg).expect("tls");
+            let mut tls = rustls::StreamOwned::new(conn, tcp);
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 2048];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tls.read(&mut tmp).expect("read");
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            *seen_req_srv.lock().expect("lock") = String::from_utf8(buf).expect("utf8");
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                .expect("write");
+            tls.flush().expect("flush");
+        });
+
+        let mut plan = sample_plan(2_000);
+        plan.entries = vec![PlanEntry {
+            id: "primary_source_headers".to_owned(),
+            origin: "nws".to_owned(),
+            channel: codec::primary_sources::GRAMMAR_NWS_API.to_owned(),
+            form: StreamForm::Document,
+            transport: TransportKind::Http1Tls,
+            endpoint: format!("https://localhost:{}/stations/KNYC", addr.port()),
+            connect_addr: addr.to_string(),
+            server_name: "localhost".to_owned(),
+            allowance_key: "test_ws".to_owned(),
+            authority: EntryAuthority::ReadOnly {
+                account: "public".to_owned(),
+            },
+            root_rule: RootRule::Whole,
+            silence_timeout_ms: 2_000,
+            refresh_every_secs: None,
+            max_subjects_per_connection: None,
+            auth: None,
+            feed: None,
+            initial_subjects: Vec::new(),
+            subscription_mode: SubscriptionMode::WholeChannel,
+            subprotocol: None,
+            request_headers: BTreeMap::from([
+                (
+                    "User-Agent".to_owned(),
+                    "SemArb-Research/1.0 (contact@semarb.local)".to_owned(),
+                ),
+                ("Accept".to_owned(), "application/geo+json".to_owned()),
+            ]),
+            grammar_params: BTreeMap::new(),
+        }];
+        assert!(plan.validate().is_ok());
+        assert!(desk::capture::grammars::validate_plan_grammars(&plan).is_ok());
+
+        // Malformed headers (CR/LF injection) AND credential-bearing plain headers (`Authorization`,
+        // `Cookie`, `X-Api-Key`) MUST be refused directly inside `CapturePlan::validate()`.
+        let mut bad_crlf = plan.clone();
+        bad_crlf.entries[0]
+            .request_headers
+            .insert("User-Agent".to_owned(), "bad\r\nInjected: 1".to_owned());
+        assert!(bad_crlf.validate().is_err());
+
+        for forbidden in ["Authorization", "Cookie", "X-Api-Key"] {
+            let mut bad_secret = plan.clone();
+            bad_secret.entries[0]
+                .request_headers
+                .insert(forbidden.to_owned(), "secret-should-fail".to_owned());
+            assert!(
+                bad_secret.validate().is_err(),
+                "plain request_headers MUST refuse credential header {forbidden}"
+            );
+        }
+
+        let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+        let (tape, _) = receipt::open(
+            &dir,
+            &plan.tape.to_receipt_settings(0),
+            this_run::run().expect("run"),
+            Arc::new(this_run::now),
+        )
+        .expect("open");
+        let receipt = tape.receipt();
+        let mut sup = Supervisor::new(plan.clone(), plan_digest).expect("sup");
+        sup.state_plan(&receipt, plan_bytes, this_run::now())
+            .expect("plan");
+        let policy = PlanPolicy::new(plan.clone());
+        let IssueOutcome::Issued { witness, .. } = sup
+            .evaluate_and_issue(&receipt, &policy, Trigger::Startup, this_run::now())
+            .expect("issue")
+            .expect("some")
+        else {
+            panic!("expected Issued");
+        };
+        let pool = wire::http1::KeepAlivePool::new(
+            trust,
+            Duration::from_secs(5),
+            None,
+            Duration::from_secs(60),
+            2,
+        );
+        let ok = run_http1_read_pooled(
+            &pool,
+            &plan.entries[0],
+            witness,
+            &format!("localhost:{}", addr.port()),
+            "/stations/KNYC",
+            1024 * 1024,
+            &receipt,
+            Arc::new(this_run::now),
+        )
+        .expect("pooled http read with declarative headers");
+        assert_eq!(ok.response.body, b"OK");
+        srv.join().expect("join");
+        let raw_req = seen_req.lock().expect("lock").clone();
+        assert!(
+            raw_req.contains("User-Agent: SemArb-Research/1.0 (contact@semarb.local)\r\n"),
+            "expected User-Agent header on wire, got:\n{raw_req}"
+        );
+        assert!(
+            raw_req.contains("Accept: application/geo+json\r\n"),
+            "expected Accept header on wire, got:\n{raw_req}"
+        );
         let _ = tape.close();
         let _ = std::fs::remove_dir_all(&dir);
     }

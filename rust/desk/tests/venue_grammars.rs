@@ -143,6 +143,7 @@ fn entry_for(
         initial_subjects: Vec::new(),
         subscription_mode: SubscriptionMode::WholeChannel,
         subprotocol: None,
+        request_headers: BTreeMap::new(),
         grammar_params: BTreeMap::new(),
     }
 }
@@ -377,8 +378,12 @@ fn all_registered_grammars_project_real_archived_venue_fixtures() {
             "markets": [mkt_obj],
             "cursor": "CUR_TOKEN_42"
         });
-        let p = proj.project_bytes(&serde_json::to_vec(&page).expect("json"));
-        assert!(!p.graph_deltas.is_empty());
+        let page_bytes = serde_json::to_vec(&page).expect("json");
+        let p_empty = proj.project_bytes(&page_bytes);
+        assert_eq!(p_empty.seq, SeqField::Unreadable);
+        assert_eq!(p_empty.next_cursor, None);
+        let p = proj.project_response("/trade-api/v2/markets?limit=1000", &page_bytes);
+        assert_eq!(p.seq, SeqField::Unsequenced);
         assert_eq!(
             p.next_cursor.as_deref(),
             Some("/trade-api/v2/markets?limit=1000&cursor=CUR_TOKEN_42")
@@ -490,17 +495,33 @@ fn all_registered_grammars_project_real_archived_venue_fixtures() {
             .expect("encode ReqMktDepth");
         assert!(matches!(encoded, Some(OutboundPayload::TwsUnit(ref b)) if b.len() > 4));
 
-        // Orthogonal multi-asset IBKR contract parsing (zero hardcoded ForecastEx narrowing!).
-        let opt = parse_ibkr_contract_spec("XSP:OPT:SMART:USD");
+        // Orthogonal multi-asset IBKR contract parsing (zero hardcoded ForecastEx narrowing and
+        // zero silent SMART/USD fallback on malformed descriptors!).
+        let opt = parse_ibkr_contract_spec("XSP:OPT:SMART:USD").expect("XSP opt");
         assert_eq!(opt.symbol.as_deref(), Some("XSP"));
         assert_eq!(opt.sec_type.as_deref(), Some("OPT"));
         assert_eq!(opt.exchange.as_deref(), Some("SMART"));
-        let fut = parse_ibkr_contract_spec("ZQ:FUT:CBOT:USD");
+        let fut = parse_ibkr_contract_spec("ZQ:FUT:CBOT:USD").expect("ZQ fut");
         assert_eq!(fut.symbol.as_deref(), Some("ZQ"));
         assert_eq!(fut.exchange.as_deref(), Some("CBOT"));
-        let fx = parse_ibkr_contract_spec("conid:751234567@FORECASTX");
+        let fx = parse_ibkr_contract_spec("conid:751234567@FORECASTX").expect("FORECASTX conid");
         assert_eq!(fx.con_id, Some(751_234_567));
         assert_eq!(fx.exchange.as_deref(), Some("FORECASTX"));
+        assert!(
+            parse_ibkr_contract_spec("conid:bad_id@FORECASTX").is_err(),
+            "malformed conid must refuse"
+        );
+        assert!(
+            parse_ibkr_contract_spec("XSP:OPT").is_err(),
+            "incomplete IBKR tuple must refuse"
+        );
+        assert!(
+            parse_ibkr_contract_spec("conid:123@").is_err(),
+            "empty exchange must refuse"
+        );
+        // Corrupt binary TWS frame must report SeqField::Unreadable (never silent Unsequenced).
+        let corrupt_tws = proj_v228.project_bytes(&[0x00, 0x00, 0x03, 0xE7]);
+        assert_eq!(corrupt_tws.seq, SeqField::Unreadable);
 
         // Legacy v187 text handshake + frame also project cleanly.
         let mut proj_v187 = projector_for_entry(&entry).expect("ibkr tws v187");
@@ -807,6 +828,7 @@ fn end_to_end_live_loopback_desk_record_with_kalshi_ws_v2_grammar() {
             initial_subjects: Vec::new(),
             subscription_mode: SubscriptionMode::WholeChannel,
             subprotocol: None,
+            request_headers: BTreeMap::new(),
             grammar_params: BTreeMap::new(),
         }],
     };
@@ -1177,7 +1199,11 @@ fn wave2_grammar_fixes_primary_sources_and_ftp_nlst_loopback() {
             }],
             "nextPageToken": "NEXT_PMUS_TOK"
         });
-        let p = pmus_proj.project_bytes(&serde_json::to_vec(&pmus_page).expect("json"));
+        let pmus_bytes = serde_json::to_vec(&pmus_page).expect("json");
+        let p_empty = pmus_proj.project_bytes(&pmus_bytes);
+        assert_eq!(p_empty.seq, SeqField::Unreadable);
+        assert_eq!(p_empty.next_cursor, None);
+        let p = pmus_proj.project_response("/v1/markets?closed=false&limit=100", &pmus_bytes);
         assert!(
             p.next_cursor
                 .as_deref()
@@ -1332,8 +1358,12 @@ fn wave2_grammar_fixes_primary_sources_and_ftp_nlst_loopback() {
   <NextContinuationToken>TOK/2</NextContinuationToken>
   <Contents><Key>prices/daily_prices_20261207.csv</Key></Contents>
 </ListBucketResult>"#;
-        let p_s3 = s3_proj.project_bytes(s3_xml);
-        assert!(p_s3.graph_deltas.iter().any(|d| matches!(
+        let p_s3_empty = s3_proj.project_bytes(s3_xml);
+        assert_eq!(p_s3_empty.seq, SeqField::Unreadable);
+        assert_eq!(p_s3_empty.next_cursor, None);
+        let p_s3 = s3_proj.project_response("/?list-type=2&prefix=prices/", s3_xml);
+        assert_eq!(p_s3.seq, SeqField::Unsequenced);
+        assert!(p_s3_empty.graph_deltas.iter().any(|d| matches!(
             d,
             GraphDelta::Node { id, weight: 1 } if id == "forecastex.s3_key:prices/daily_prices_20261207.csv"
         )));
@@ -1509,5 +1539,109 @@ fn wave2_grammar_fixes_primary_sources_and_ftp_nlst_loopback() {
             replay.mismatches
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- Live-wire Fix #2 & #3 regressions: Coinbase nested `pagination` + PMUS offset pagination ---
+    {
+        // Coinbase live production nests `has_next` + `next_cursor` under `"pagination"`.
+        let cb_entry = entry_for(
+            coinbase_rest_v3::GRAMMAR,
+            TransportKind::Http1Tls,
+            StreamForm::PagedRead,
+            RootRule::Whole,
+        );
+        let p1_body = serde_json::json!({
+            "products": [
+                {"product_id": "BIP-20DEC30-CDE", "product_type": "FUTURE"},
+                {"product_id": "ETP-20DEC30-CDE", "product_type": "FUTURE"}
+            ],
+            "num_products": 2,
+            "pagination": {"prev_cursor": "", "next_cursor": "c2", "has_next": true, "has_prev": false}
+        });
+        let p2_body = serde_json::json!({
+            "products": [
+                {"product_id": "GOL-27JAN27-CDE", "product_type": "FUTURE"}
+            ],
+            "num_products": 1,
+            "pagination": {"prev_cursor": "c1", "next_cursor": "", "has_next": false, "has_prev": true}
+        });
+        let mut fresh_1 = projector_for_entry(&cb_entry).expect("cb fresh 1");
+        let r1 = fresh_1.project_response(
+            "/api/v3/brokerage/market/products?product_type=FUTURE&limit=2",
+            &serde_json::to_vec(&p1_body).expect("json"),
+        );
+        assert_eq!(
+            r1.next_cursor.as_deref(),
+            Some("/api/v3/brokerage/market/products?product_type=FUTURE&limit=2&offset=2")
+        );
+        let mut fresh_2 = projector_for_entry(&cb_entry).expect("cb fresh 2");
+        let r2 = fresh_2.project_response(
+            r1.next_cursor.as_deref().expect("cursor"),
+            &serde_json::to_vec(&p2_body).expect("json"),
+        );
+        assert_eq!(r2.next_cursor, None);
+
+        // PMUS live `/v1/markets` paginates via `offset` (no `nextPageToken`) and requires auth in default_plan().
+        let pmus_entry = entry_for(
+            pmus_rest_retail::GRAMMAR,
+            TransportKind::Http1Tls,
+            StreamForm::PagedRead,
+            RootRule::Whole,
+        );
+        let pmus_p1 = serde_json::json!({
+            "markets": [
+                {"slug": "m-1", "closed": false},
+                {"slug": "m-2", "closed": false}
+            ]
+        });
+        let pmus_p2 = serde_json::json!({
+            "markets": [
+                {"slug": "m-3", "closed": false}
+            ]
+        });
+        let mut pf1 = projector_for_entry(&pmus_entry).expect("pmus fresh 1");
+        let pr1 = pf1.project_response(
+            "/v1/markets?closed=false&limit=2",
+            &serde_json::to_vec(&pmus_p1).expect("json"),
+        );
+        assert_eq!(
+            pr1.next_cursor.as_deref(),
+            Some("/v1/markets?closed=false&limit=2&offset=2")
+        );
+        let mut pf2 = projector_for_entry(&pmus_entry).expect("pmus fresh 2");
+        let pr2 = pf2.project_response(
+            pr1.next_cursor.as_deref().expect("pmus cursor"),
+            &serde_json::to_vec(&pmus_p2).expect("json"),
+        );
+        assert_eq!(pr2.next_cursor, None);
+
+        let def_plan = desk::capture::default_plan();
+        let pmus_rest = def_plan
+            .entries
+            .iter()
+            .find(|e| e.id == "pmus_rest_markets")
+            .expect("pmus_rest_markets in default_plan");
+        assert!(
+            pmus_rest.auth.is_some(),
+            "pmus_rest_markets must carry pmus_auth so GET /v1/markets does not 401"
+        );
+
+        // Non-2xx HTTP error responses MUST never emit catalog deltas or advance pagination cursors.
+        let mut cb_err = projector_for_entry(&cb_entry).expect("cb err");
+        let err_403 = cb_err.project_http_response(
+            403,
+            "/api/v3/brokerage/market/products?product_type=FUTURE&limit=2",
+            &serde_json::to_vec(&p1_body).expect("json"),
+        );
+        assert_eq!(err_403.seq, SeqField::Unreadable);
+        assert!(err_403.graph_deltas.is_empty());
+        assert_eq!(err_403.next_cursor, None);
+
+        // Pagination without request_target must report Unreadable (zero hardcoded URL fallback!).
+        let mut cb_no_target = projector_for_entry(&cb_entry).expect("cb no target");
+        let no_tgt =
+            cb_no_target.project_response("", &serde_json::to_vec(&p1_body).expect("json"));
+        assert_eq!(no_tgt.seq, SeqField::Unreadable);
+        assert_eq!(no_tgt.next_cursor, None);
     }
 }

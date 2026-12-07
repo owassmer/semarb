@@ -6,7 +6,7 @@
 //! quotes), all encoding to [`EncodedHttpRequest`].
 
 use crate::json::parse_object;
-use crate::tree::{build_tree, parse_json_into, validate_exact_decimal, Builder, Tree};
+use crate::tree::{parse_json_node, validate_exact_decimal, Node};
 use crate::{
     encode_query, percent_encode, EncodedHttpRequest, NormalizedOperationKind, PullReference,
     Refusal, SubjectKey,
@@ -703,12 +703,44 @@ pub fn decode_settlement(http_status: u16, bytes: &[u8]) -> Result<SettlementPro
     }
 }
 
-/// Stream one PMUS Retail REST JSON body directly into [`Builder`].
-pub fn project_into(bytes: &[u8], builder: &mut Builder) {
-    parse_json_into(bytes, builder);
-}
-
-/// Project one PMUS Retail REST JSON body directly into [`Tree`].
-pub fn project_tree(bytes: &[u8]) -> Tree {
-    build_tree(|b| parse_json_into(bytes, b))
+/// Project one PMUS Retail REST JSON body directly into [`Node`], slicing PMUS RFC 3339
+/// timestamps into verbatim calendar field tokens (§3.3).
+pub fn project_node(bytes: &[u8]) -> Node {
+    use crate::tree::{slice_datetime_fields, DateTimeGrammar, SliceStep};
+    const DT_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[
+        (
+            &[SliceStep::Key(b"market"), SliceStep::Key(b"updatedAt")],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[
+                SliceStep::Key(b"activities"),
+                SliceStep::EachElement,
+                SliceStep::Key(b"accountBalanceChange"),
+                SliceStep::Key(b"updateTime"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[
+                SliceStep::Key(b"activities"),
+                SliceStep::EachElement,
+                SliceStep::Key(b"trade"),
+                SliceStep::Key(b"aggressorExecution"),
+                SliceStep::Key(b"transactTime"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[
+                SliceStep::Key(b"markets"),
+                SliceStep::EachElement,
+                SliceStep::Key(b"createdAt"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+    ];
+    let mut node = parse_json_node(bytes);
+    slice_datetime_fields(&mut node, DT_PATHS);
+    node
 }

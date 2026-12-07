@@ -1,6 +1,6 @@
 # Origin-named session grammars: typed request forms and canonical wire-to-tree projections.
 #
-# Depends solely on `exact` so every codec projects wire bytes directly into `exact::tree::Builder`
+# Depends solely on `exact` so every codec builds `exact::tree::Node` directly as a value
 # (one single tree representation across the desk — zero duplicate tree or translation layer).
 # Makes no claim about what a message establishes: meaning belongs strictly to `exact`'s evaluator.
 [package]

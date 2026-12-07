@@ -6,7 +6,7 @@
 //! [`EncodedHttpRequest`].
 
 use crate::json::{parse_object, JsonObject};
-use crate::tree::{build_tree, parse_json_into, validate_exact_decimal, Builder, Tree};
+use crate::tree::{parse_json_node, validate_exact_decimal, Node};
 use crate::{
     encode_query, percent_encode, EncodedHttpRequest, NormalizedOperationKind, PullReference,
     Refusal, SubjectKey,
@@ -499,6 +499,10 @@ pub fn decode_product(bytes: &[u8]) -> Result<ProductProjection, Refusal> {
 }
 
 /// Decode a `GET /api/v3/brokerage/market/products` response body.
+///
+/// Production Coinbase Advanced Trade nests `has_next` and `next_cursor` inside `"pagination"`,
+/// while older responses placed `has_next`/`cursor` at top level. Reads both and refuses any
+/// contradictory pair rather than silently preferring one over the other.
 pub fn decode_products_page(bytes: &[u8]) -> Result<ProductsPage, Refusal> {
     let root = parse_object(bytes)?;
     let arr = root.req_array("products")?;
@@ -507,8 +511,35 @@ pub fn decode_products_page(bytes: &[u8]) -> Result<ProductsPage, Refusal> {
         products.push(decode_product_object(item.as_obj("products[]")?)?);
     }
     let num_products = root.opt_u64("num_products")?;
-    let has_next = root.opt_bool("has_next")?;
-    let cursor = root.opt_nonempty_str("cursor")?.map(str::to_owned);
+    let (pag_has_next, pag_next_cursor) = match root.opt_obj("pagination")? {
+        Some(pag) => (
+            pag.opt_bool("has_next")?,
+            pag.opt_nonempty_str("next_cursor")?.map(str::to_owned),
+        ),
+        None => (None, None),
+    };
+    let top_has_next = root.opt_bool("has_next")?;
+    let top_cursor = root.opt_nonempty_str("cursor")?.map(str::to_owned);
+    if let (Some(p), Some(t)) = (pag_has_next, top_has_next) {
+        if p != t {
+            return Err(Refusal::BadFraming {
+                part: "pagination.has_next",
+                detail: format!("contradictory pagination.has_next={p} vs top-level has_next={t}"),
+            });
+        }
+    }
+    if let (Some(ref p), Some(ref t)) = (&pag_next_cursor, &top_cursor) {
+        if p != t {
+            return Err(Refusal::BadFraming {
+                part: "pagination.next_cursor",
+                detail: format!(
+                    "contradictory pagination.next_cursor={p:?} vs top-level cursor={t:?}"
+                ),
+            });
+        }
+    }
+    let has_next = pag_has_next.or(top_has_next);
+    let cursor = pag_next_cursor.or(top_cursor);
     Ok(ProductsPage {
         products,
         num_products,
@@ -517,12 +548,19 @@ pub fn decode_products_page(bytes: &[u8]) -> Result<ProductsPage, Refusal> {
     })
 }
 
-/// Stream one Coinbase Advanced Trade REST v3 JSON body directly into [`Builder`].
-pub fn project_into(bytes: &[u8], builder: &mut Builder) {
-    parse_json_into(bytes, builder);
-}
-
-/// Project one Coinbase Advanced Trade REST v3 JSON body directly into [`Tree`].
-pub fn project_tree(bytes: &[u8]) -> Tree {
-    build_tree(|b| parse_json_into(bytes, b))
+/// Project one Coinbase Advanced Trade REST v3 JSON body directly into [`Node`], slicing
+/// Coinbase's RFC 3339 timestamps (`accounts[*].updated_at`) into verbatim calendar field tokens (§3.3).
+pub fn project_node(bytes: &[u8]) -> Node {
+    use crate::tree::{slice_datetime_fields, DateTimeGrammar, SliceStep};
+    const DT_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[(
+        &[
+            SliceStep::Key(b"accounts"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"updated_at"),
+        ],
+        DateTimeGrammar::Rfc3339,
+    )];
+    let mut node = parse_json_node(bytes);
+    slice_datetime_fields(&mut node, DT_PATHS);
+    node
 }

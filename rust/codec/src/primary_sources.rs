@@ -1,5 +1,5 @@
-//! Primary-source and time-authority wire projections streaming directly into [`exact::tree::Builder`]
-//! (one canonical [`exact::tree::Tree`] representation across the desk).
+//! Primary-source and time-authority wire projections constructing [`exact::tree::Node`] directly
+//! (one canonical tree representation across the desk).
 //!
 //! Covers every direct primary-source protocol currently wired alongside arbitrary opaque
 //! HTTP primary-source documents (no arbitrary RFC ceiling):
@@ -12,7 +12,9 @@
 //! - `chainlink/streams`: Chainlink Data Streams V3 verified reports JSON
 //! - `http/document-sha256`: arbitrary primary-source HTTP response bytes (PDF, HTML, CSV, XML, etc.)
 
-use crate::tree::{build_tree, http_response_into, parse_json_into, Builder, Tree};
+use crate::tree::{
+    http_response_node, member, node_num, node_refused, node_text, parse_json_node, Node,
+};
 
 pub const GRAMMAR_NTP_V4: &str = "ntp/v4";
 pub const GRAMMAR_BISON_REPLY: &str = "bison/reply";
@@ -53,21 +55,14 @@ fn read_u64_be(bytes: &[u8], off: usize) -> Option<u64> {
     Some(u64::from_be_bytes(arr))
 }
 
-fn emit_num(builder: &mut Builder, key: &[u8], val: impl ToString) {
-    builder.key(key);
-    let s = val.to_string();
-    builder.number(s.as_bytes());
-}
-
-/// Stream one raw 48-byte NTPv4 binary UDP datagram directly into [`Builder`].
-pub fn project_ntp_v4_into(bytes: &[u8], builder: &mut Builder) {
+/// Project one raw 48-byte NTPv4 binary UDP datagram directly into [`Node`].
+pub fn project_ntp_v4_node(bytes: &[u8]) -> Node {
     if bytes.len() < NTP_V4_HEADER_LEN {
         let r = format!(
             "ntp_v4_truncated:needed_{NTP_V4_HEADER_LEN}_actual_{}",
             bytes.len()
         );
-        builder.refused(r.as_bytes());
-        return;
+        return node_refused(r.as_bytes());
     }
     let first = bytes[0];
     let li = (first >> 6) & 0x03;
@@ -90,92 +85,76 @@ pub fn project_ntp_v4_into(bytes: &[u8], builder: &mut Builder) {
             (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f), Some(g)) => {
                 (a, b, c, d, e, f, g)
             }
-            _ => {
-                builder.refused(b"ntp_v4_header_truncated");
-                return;
-            }
+            _ => return node_refused(b"ntp_v4_header_truncated"),
         };
 
-    builder.open_object();
-    emit_num(builder, b"li", li);
-    emit_num(builder, b"version", version);
-    emit_num(builder, b"mode", mode);
-    emit_num(builder, b"stratum", stratum);
-    emit_num(builder, b"poll", i32::from(poll));
-    emit_num(builder, b"precision", i32::from(precision));
-    emit_num(builder, b"rootDelay", root_delay);
-    emit_num(builder, b"rootDispersion", root_dispersion);
-    emit_num(builder, b"refId", ref_id);
-    emit_num(builder, b"referenceTs", reference_ts);
-    emit_num(builder, b"originTs", origin_ts);
-    emit_num(builder, b"receiveTs", receive_ts);
-    emit_num(builder, b"transmitTs", transmit_ts);
-    emit_num(builder, b"raw_len", bytes.len());
-    builder.close();
+    Node::Object {
+        members: vec![
+            member(b"li", node_num(li)),
+            member(b"version", node_num(version)),
+            member(b"mode", node_num(mode)),
+            member(b"stratum", node_num(stratum)),
+            member(b"poll", node_num(i32::from(poll))),
+            member(b"precision", node_num(i32::from(precision))),
+            member(b"rootDelay", node_num(root_delay)),
+            member(b"rootDispersion", node_num(root_dispersion)),
+            member(b"refId", node_num(ref_id)),
+            member(b"referenceTs", node_num(reference_ts)),
+            member(b"originTs", node_num(origin_ts)),
+            member(b"receiveTs", node_num(receive_ts)),
+            member(b"transmitTs", node_num(transmit_ts)),
+            member(b"raw_len", node_num(bytes.len())),
+        ],
+    }
 }
 
-/// Project one raw 48-byte NTPv4 binary UDP datagram directly into [`Tree`].
-pub fn project_ntp_v4_tree(bytes: &[u8]) -> Tree {
-    build_tree(|b| project_ntp_v4_into(bytes, b))
+/// Project any JSON primary-source payload directly into [`Node`].
+pub fn project_json_source_node(bytes: &[u8]) -> Node {
+    parse_json_node(bytes)
 }
 
-/// Stream any JSON primary-source payload directly into [`Builder`].
-pub fn project_json_source_into(bytes: &[u8], builder: &mut Builder) {
-    parse_json_into(bytes, builder);
+/// Project an NOAA NWS API observation payload directly into [`Node`], slicing
+/// `properties.timestamp` (RFC 3339) into verbatim calendar field tokens (§3.3).
+pub fn project_nws_node(bytes: &[u8]) -> Node {
+    use crate::tree::{slice_datetime_fields, DateTimeGrammar, SliceStep};
+    const DT_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[(
+        &[SliceStep::Key(b"properties"), SliceStep::Key(b"timestamp")],
+        DateTimeGrammar::Rfc3339,
+    )];
+    let mut node = parse_json_node(bytes);
+    slice_datetime_fields(&mut node, DT_PATHS);
+    node
 }
 
-/// Project any JSON primary-source payload directly into [`Tree`].
-pub fn project_json_source_tree(bytes: &[u8]) -> Tree {
-    build_tree(|b| parse_json_into(bytes, b))
+/// Project an arbitrary opaque primary-source document payload (PDF, HTML, binary, text) directly
+/// into [`Node`] without imposing any format ceiling.
+pub fn project_opaque_bytes_node(bytes: &[u8]) -> Node {
+    let mut members = vec![member(b"byteLength", node_num(bytes.len()))];
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        members.push(member(b"utf8Text", node_text(text.as_bytes())));
+    }
+    Node::Object { members }
 }
 
-/// Stream an arbitrary HTTP primary-source document (PDF, HTML, XML, CSV, plain text, binary)
-/// directly into [`Builder`] without imposing any format restriction.
-pub fn project_http_document_into(
+/// Project an arbitrary HTTP primary-source document directly into [`Node`].
+pub fn project_http_document_node(
     status: u16,
     headers: &[(String, String)],
     body_bytes: &[u8],
     body_sha256_hex: Option<&str>,
-    builder: &mut Builder,
-) {
-    http_response_into(
+) -> Node {
+    let mut body_members = vec![member(b"byteLength", node_num(body_bytes.len()))];
+    if let Some(sha) = body_sha256_hex {
+        body_members.push(member(b"sha256", node_text(sha.as_bytes())));
+    }
+    if let Ok(text) = std::str::from_utf8(body_bytes) {
+        body_members.push(member(b"utf8Text", node_text(text.as_bytes())));
+    }
+    http_response_node(
         status,
         headers,
-        |b| {
-            b.open_object();
-            emit_num(b, b"byteLength", body_bytes.len());
-            if let Some(sha) = body_sha256_hex {
-                b.key(b"sha256");
-                b.text(sha.as_bytes());
-            }
-            if let Ok(text) = std::str::from_utf8(body_bytes) {
-                b.key(b"utf8Text");
-                b.text(text.as_bytes());
-            }
-            b.close();
+        Node::Object {
+            members: body_members,
         },
-        builder,
-    );
-}
-
-/// Stream an arbitrary opaque primary-source document payload (PDF, HTML, binary, text) directly
-/// into [`Builder`] without imposing any format ceiling.
-pub fn project_opaque_bytes_into(bytes: &[u8], builder: &mut Builder) {
-    builder.open_object();
-    emit_num(builder, b"byteLength", bytes.len());
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        builder.key(b"utf8Text");
-        builder.text(text.as_bytes());
-    }
-    builder.close();
-}
-
-/// Project an arbitrary HTTP primary-source document directly into [`Tree`].
-pub fn project_http_document_tree(
-    status: u16,
-    headers: &[(String, String)],
-    body_bytes: &[u8],
-    body_sha256_hex: Option<&str>,
-) -> Tree {
-    build_tree(|b| project_http_document_into(status, headers, body_bytes, body_sha256_hex, b))
+    )
 }

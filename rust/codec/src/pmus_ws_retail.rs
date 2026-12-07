@@ -737,12 +737,66 @@ pub fn decode(bytes: &[u8]) -> Result<Projection, Refusal> {
     })
 }
 
-/// Stream one Polymarket US Retail WS JSON frame directly into [`exact::tree::Builder`].
-pub fn project_into(bytes: &[u8], builder: &mut crate::tree::Builder) {
-    crate::tree::parse_json_into(bytes, builder);
-}
-
-/// Project one Polymarket US Retail WS JSON frame into the canonical §2 [`exact::tree::Tree`].
-pub fn project_tree(bytes: &[u8]) -> crate::tree::Tree {
-    crate::tree::parse_json_tree(bytes)
+/// Project one Polymarket US Retail WS JSON frame into the canonical §2 [`exact::tree::Node`],
+/// slicing PMUS RFC 3339 timestamps into verbatim calendar field tokens (§3.3).
+pub fn project_node(bytes: &[u8]) -> crate::tree::Node {
+    use crate::tree::{slice_datetime_fields, DateTimeGrammar, SliceStep};
+    const DT_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[
+        (
+            &[SliceStep::Key(b"trade"), SliceStep::Key(b"tradeTime")],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[
+                SliceStep::Key(b"marketData"),
+                SliceStep::Key(b"transactTime"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[
+                SliceStep::Key(b"rfqEvent"),
+                SliceStep::Key(b"rfqCreated"),
+                SliceStep::Key(b"rfq"),
+                SliceStep::Key(b"createdTime"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[
+                SliceStep::Key(b"rfqEvent"),
+                SliceStep::Key(b"rfqClosed"),
+                SliceStep::Key(b"rfq"),
+                SliceStep::Key(b"createdTime"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[
+                SliceStep::Key(b"rfqEvent"),
+                SliceStep::Key(b"rfqTrade"),
+                SliceStep::Key(b"trade"),
+                SliceStep::Key(b"executedTime"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[
+                SliceStep::Key(b"positionSubscription"),
+                SliceStep::Key(b"updateTime"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[
+                SliceStep::Key(b"accountBalancesUpdate"),
+                SliceStep::Key(b"balanceChange"),
+                SliceStep::Key(b"updateTime"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+    ];
+    let mut node = crate::tree::parse_json_node(bytes);
+    slice_datetime_fields(&mut node, DT_PATHS);
+    node
 }

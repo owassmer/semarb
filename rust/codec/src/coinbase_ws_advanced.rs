@@ -406,12 +406,35 @@ pub fn decode(bytes: &[u8]) -> Result<Projection, Refusal> {
     })
 }
 
-/// Stream one Coinbase Advanced Trade WS JSON frame directly into [`exact::tree::Builder`].
-pub fn project_into(bytes: &[u8], builder: &mut crate::tree::Builder) {
-    crate::tree::parse_json_into(bytes, builder);
-}
-
-/// Project one Coinbase Advanced Trade WS JSON frame into the canonical §2 [`exact::tree::Tree`].
-pub fn project_tree(bytes: &[u8]) -> crate::tree::Tree {
-    crate::tree::parse_json_tree(bytes)
+/// Project one Coinbase Advanced Trade WS JSON frame into the canonical §2 [`exact::tree::Node`],
+/// slicing Coinbase's RFC 3339 timestamps (`timestamp`, `events[*].trades[*].time`,
+/// `events[*].updates[*].event_time`) into verbatim calendar field tokens (§3.3).
+pub fn project_node(bytes: &[u8]) -> crate::tree::Node {
+    use crate::tree::{slice_datetime_fields, DateTimeGrammar, SliceStep};
+    const DT_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[
+        (&[SliceStep::Key(b"timestamp")], DateTimeGrammar::Rfc3339),
+        (
+            &[
+                SliceStep::Key(b"events"),
+                SliceStep::EachElement,
+                SliceStep::Key(b"trades"),
+                SliceStep::EachElement,
+                SliceStep::Key(b"time"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[
+                SliceStep::Key(b"events"),
+                SliceStep::EachElement,
+                SliceStep::Key(b"updates"),
+                SliceStep::EachElement,
+                SliceStep::Key(b"event_time"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+    ];
+    let mut node = crate::tree::parse_json_node(bytes);
+    slice_datetime_fields(&mut node, DT_PATHS);
+    node
 }

@@ -42,6 +42,7 @@ pub const GRAMMAR_RAW_PASSTHROUGH: &str = "raw/passthrough";
 /// (`Opened.channel`). Unknown channels return an explicit error rather than silently falling
 /// back to pass-through.
 pub fn projector_for_entry(entry: &PlanEntry) -> Result<Box<dyn FrameProjector>, String> {
+    let _ = entry.validated_request_headers()?;
     let key_domain = match &entry.root_rule {
         RootRule::HashMod { key_domain, .. } => Some(key_domain.clone()),
         RootRule::Whole
@@ -135,6 +136,7 @@ pub fn projector_for_entry(entry: &PlanEntry) -> Result<Box<dyn FrameProjector>,
 pub fn validate_cross_entry_grammars(plan: &CapturePlan) -> Result<(), String> {
     let mut ibkr_clients: BTreeSet<(String, i32)> = BTreeSet::new();
     for entry in &plan.entries {
+        let _ = entry.validated_request_headers()?;
         if entry.channel == ibkr_tws::GRAMMAR {
             let explicit = entry.grammar_param_i32("client_id")?;
             let resolved = IbkrTwsProjector::resolve_client_id(&entry.id, explicit);
@@ -684,6 +686,7 @@ impl FrameProjector for KalshiRestV2Projector {
     fn project_response(&mut self, request_target: &str, bytes: &[u8]) -> FrameProjection {
         let mut graph_deltas = Vec::new();
         let mut next_cursor = None;
+        let mut seq = SeqField::Unsequenced;
 
         if let Ok(page) = kalshi_rest_v2::decode_markets_page(bytes) {
             for mkt in &page.markets {
@@ -694,22 +697,13 @@ impl FrameProjector for KalshiRestV2Projector {
                 );
             }
             if let Some(cursor) = page.cursor {
-                if !request_target.is_empty() {
-                    next_cursor = Some(target_with_query_updates(
-                        request_target,
-                        &[("cursor", cursor)],
-                    ));
-                } else if let Ok(req) = (kalshi_rest_v2::Request::Markets {
-                    status: None,
-                    tickers: None,
-                    event_ticker: None,
-                    series_ticker: None,
-                    limit: kalshi_rest_v2::MAX_MARKETS_LIMIT,
-                    cursor: Some(cursor),
-                })
-                .to_http()
-                {
-                    next_cursor = Some(req.target());
+                if request_target.is_empty() {
+                    seq = SeqField::Unreadable;
+                } else {
+                    match target_with_query_updates(request_target, &[("cursor", cursor)]) {
+                        Ok(next) => next_cursor = Some(next),
+                        Err(_) => seq = SeqField::Unreadable,
+                    }
                 }
             }
         } else if let Ok(page) = kalshi_rest_v2::decode_events_page(bytes) {
@@ -720,19 +714,13 @@ impl FrameProjector for KalshiRestV2Projector {
                 }
             }
             if let Some(cursor) = page.cursor {
-                if !request_target.is_empty() {
-                    next_cursor = Some(target_with_query_updates(
-                        request_target,
-                        &[("cursor", cursor)],
-                    ));
-                } else if let Ok(req) = (kalshi_rest_v2::Request::Events {
-                    status: None,
-                    limit: kalshi_rest_v2::MAX_EVENTS_LIMIT,
-                    cursor: Some(cursor),
-                })
-                .to_http()
-                {
-                    next_cursor = Some(req.target());
+                if request_target.is_empty() {
+                    seq = SeqField::Unreadable;
+                } else {
+                    match target_with_query_updates(request_target, &[("cursor", cursor)]) {
+                        Ok(next) => next_cursor = Some(next),
+                        Err(_) => seq = SeqField::Unreadable,
+                    }
                 }
             }
         } else if let Ok(mkt) = kalshi_rest_v2::decode_market(bytes) {
@@ -741,11 +729,13 @@ impl FrameProjector for KalshiRestV2Projector {
                 &mkt.pull_references,
                 &mut graph_deltas,
             );
+        } else if codec::json::parse_object(bytes).is_err() {
+            seq = SeqField::Unreadable;
         }
 
         FrameProjection {
             subscription_id: None,
-            seq: SeqField::Unsequenced,
+            seq,
             subject_key: None,
             used_field_dependencies: Vec::new(),
             next_cursor,
@@ -983,6 +973,7 @@ impl FrameProjector for PmusRestRetailProjector {
     fn project_response(&mut self, request_target: &str, bytes: &[u8]) -> FrameProjection {
         let mut graph_deltas = Vec::new();
         let mut next_cursor = None;
+        let mut seq = SeqField::Unsequenced;
         if let Ok(page) = pmus_rest_retail::decode_markets_catalog_page(bytes) {
             for mkt in &page.markets {
                 self.deduper.emit_subject_and_refs(
@@ -992,20 +983,50 @@ impl FrameProjector for PmusRestRetailProjector {
                 );
             }
             if let Some(token) = page.next_page_token {
-                if !request_target.is_empty() {
-                    next_cursor = Some(target_with_query_updates(
-                        request_target,
-                        &[("pageToken", token)],
-                    ));
-                } else if let Ok(req) = (pmus_rest_retail::Request::Markets {
-                    closed: Some(false),
-                    limit: 100,
-                    offset: 0,
-                    page_token: Some(token),
-                })
-                .to_http()
-                {
-                    next_cursor = Some(req.target());
+                if request_target.is_empty() {
+                    seq = SeqField::Unreadable;
+                } else {
+                    match target_with_query_updates(request_target, &[("pageToken", token)]) {
+                        Ok(next) => next_cursor = Some(next),
+                        Err(_) => seq = SeqField::Unreadable,
+                    }
+                }
+            } else if !request_target.is_empty() && !page.markets.is_empty() {
+                // Live PMUS `GET /v1/markets` paginates by `offset` (omitting `nextPageToken`):
+                // when a page returns at least the requested `limit`, advance `offset` equivariantly
+                // from the requested target URL without hidden per-projector state.
+                match parse_query(request_target) {
+                    Ok(pairs) => {
+                        let mut limit: Option<usize> = None;
+                        let mut current_offset = 0usize;
+                        for (k, v) in pairs {
+                            if k == "limit" {
+                                if let Ok(n) = v.parse::<usize>() {
+                                    limit = Some(n);
+                                }
+                            } else if k == "offset" {
+                                if let Ok(n) = v.parse::<usize>() {
+                                    current_offset = n;
+                                }
+                            }
+                        }
+                        if let Some(lim) = limit {
+                            if lim > 0 && page.markets.len() >= lim {
+                                if let Some(next_off) =
+                                    current_offset.checked_add(page.markets.len())
+                                {
+                                    match target_with_query_updates(
+                                        request_target,
+                                        &[("offset", next_off.to_string())],
+                                    ) {
+                                        Ok(next) => next_cursor = Some(next),
+                                        Err(_) => seq = SeqField::Unreadable,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => seq = SeqField::Unreadable,
                 }
             }
         } else if let Ok(proj) = pmus_rest_retail::decode_market_slug(bytes) {
@@ -1014,10 +1035,12 @@ impl FrameProjector for PmusRestRetailProjector {
                 &proj.pull_references,
                 &mut graph_deltas,
             );
+        } else if codec::json::parse_object(bytes).is_err() {
+            seq = SeqField::Unreadable;
         }
         FrameProjection {
             subscription_id: None,
-            seq: SeqField::Unsequenced,
+            seq,
             subject_key: None,
             used_field_dependencies: Vec::new(),
             next_cursor,
@@ -1033,47 +1056,57 @@ impl FrameProjector for PmusRestRetailProjector {
 
 // --- 6. IBKR TWS API (`ibkr/tws-api`, v226..228 protobuf + v100..187 text) -----------------------
 
-/// Parse a canonical multi-asset IBKR contract descriptor with zero exchange narrowing:
+/// Strictly parse a canonical multi-asset IBKR contract descriptor with zero exchange narrowing
+/// and zero silent fallback:
 /// - `"conid:<id>@<exchange>"` (e.g. `"conid:751234567@FORECASTX"`, `"conid:495512552@CME"`)
+/// - `"conid:<id>"` (routes via `"SMART"`)
 /// - `"<symbol>:<sec_type>:<exchange>:<currency>"` (e.g. `"XSP:OPT:SMART:USD"`, `"ZQ:FUT:CBOT:USD"`)
-/// - `"<con_id>"` (routes via `"SMART"`)
-pub fn parse_ibkr_contract_spec(raw: &str) -> ibkr_tws::ContractSpec {
+/// - `"<con_id>"` (bare integer `con_id`, routes via `"SMART"`)
+pub fn parse_ibkr_contract_spec(raw: &str) -> Result<ibkr_tws::ContractSpec, String> {
     if let Some(rest) = raw.strip_prefix("conid:") {
         let (id_str, exch) = match rest.split_once('@') {
-            Some((id, ex)) => (id, Some(ex.to_owned())),
-            None => (rest, Some("SMART".to_owned())),
+            Some((id, ex)) if !ex.trim().is_empty() => (id, ex.to_owned()),
+            Some(_) => {
+                return Err(format!(
+                    "invalid IBKR contract descriptor {raw:?}: empty exchange after `@`"
+                ));
+            }
+            None => (rest, "SMART".to_owned()),
         };
-        if let Ok(id) = id_str.parse::<i32>() {
-            return ibkr_tws::ContractSpec {
-                con_id: Some(id),
-                exchange: exch,
-                ..ibkr_tws::ContractSpec::default()
-            };
-        }
+        let id = id_str.parse::<i32>().map_err(|_| {
+            format!("invalid IBKR contract descriptor {raw:?}: non-integer conid `{id_str}`")
+        })?;
+        return Ok(ibkr_tws::ContractSpec {
+            con_id: Some(id),
+            exchange: Some(exch),
+            ..ibkr_tws::ContractSpec::default()
+        });
     }
     let parts: Vec<&str> = raw.split(':').collect();
     if parts.len() == 4 {
-        return ibkr_tws::ContractSpec {
+        if parts.iter().any(|p| p.trim().is_empty()) {
+            return Err(format!(
+                "invalid IBKR contract descriptor {raw:?}: empty component in `<symbol>:<sec_type>:<exchange>:<currency>`"
+            ));
+        }
+        return Ok(ibkr_tws::ContractSpec {
             symbol: Some(parts[0].to_owned()),
             sec_type: Some(parts[1].to_owned()),
             exchange: Some(parts[2].to_owned()),
             currency: Some(parts[3].to_owned()),
             ..ibkr_tws::ContractSpec::default()
-        };
+        });
     }
-    match raw.parse::<i32>() {
-        Ok(id) => ibkr_tws::ContractSpec {
+    if let Ok(id) = raw.parse::<i32>() {
+        return Ok(ibkr_tws::ContractSpec {
             con_id: Some(id),
             exchange: Some("SMART".to_owned()),
             ..ibkr_tws::ContractSpec::default()
-        },
-        Err(_) => ibkr_tws::ContractSpec {
-            symbol: Some(raw.to_owned()),
-            exchange: Some("SMART".to_owned()),
-            currency: Some("USD".to_owned()),
-            ..ibkr_tws::ContractSpec::default()
-        },
+        });
     }
+    Err(format!(
+        "invalid IBKR contract descriptor {raw:?}: expected `conid:<id>[@<exchange>]`, `<symbol>:<sec_type>:<exchange>:<currency>`, or integer `<con_id>`"
+    ))
 }
 
 pub struct IbkrTwsProjector {
@@ -1195,7 +1228,15 @@ impl FrameProjector for IbkrTwsProjector {
                     ack_correlation_id,
                 }
             }
-            Err(_) => FrameProjection::unsequenced_whole(),
+            Err(_) => FrameProjection {
+                subscription_id: None,
+                seq: SeqField::Unreadable,
+                subject_key: None,
+                used_field_dependencies: Vec::new(),
+                next_cursor: None,
+                graph_deltas: Vec::new(),
+                ack_correlation_id: None,
+            },
         }
     }
 
@@ -1235,7 +1276,7 @@ impl FrameProjector for IbkrTwsProjector {
                         .next_req_id
                         .checked_add(1)
                         .ok_or_else(|| "IBKR req_id overflow".to_owned())?;
-                    let contract = parse_ibkr_contract_spec(subject);
+                    let contract = parse_ibkr_contract_spec(subject)?;
                     let req = match self.feed.as_deref() {
                         Some("mkt_depth") => ibkr_tws::Request::ReqMktDepth {
                             req_id,
@@ -1301,7 +1342,7 @@ impl FrameProjector for IbkrTwsProjector {
                         .map_err(|err| err.to_string())?;
                     out.push((OutboundPayload::TwsUnit(cancel_payload), None));
                 }
-                let contract = parse_ibkr_contract_spec(request_subject);
+                let contract = parse_ibkr_contract_spec(request_subject)?;
                 let req = ibkr_tws::Request::ReqMktDepth {
                     req_id,
                     contract,
@@ -1647,6 +1688,7 @@ impl FrameProjector for CoinbaseRestV3Projector {
     fn project_response(&mut self, request_target: &str, bytes: &[u8]) -> FrameProjection {
         let mut graph_deltas = Vec::new();
         let mut next_cursor = None;
+        let mut seq = SeqField::Unsequenced;
         if let Ok(page) = coinbase_rest_v3::decode_products_page(bytes) {
             for prod in &page.products {
                 self.deduper.emit_subject_and_refs(
@@ -1657,28 +1699,33 @@ impl FrameProjector for CoinbaseRestV3Projector {
             }
             if page.has_next == Some(true) && !page.products.is_empty() {
                 // Derive current offset equivariantly from the actual requested HTTP target
-                // (never hidden mutable per-projector state), preserving all other query params.
-                let mut current_offset = 0u32;
-                if !request_target.is_empty() {
-                    for (k, v) in parse_query(request_target) {
-                        if k == "offset" {
-                            if let Ok(parsed) = v.parse::<u32>() {
-                                current_offset = parsed;
+                // (never hidden mutable per-projector state, never a hardcoded URL fallback).
+                if request_target.is_empty() {
+                    seq = SeqField::Unreadable;
+                } else {
+                    match parse_query(request_target) {
+                        Ok(pairs) => {
+                            let mut current_offset = 0u32;
+                            for (k, v) in pairs {
+                                if k == "offset" {
+                                    if let Ok(parsed) = v.parse::<u32>() {
+                                        current_offset = parsed;
+                                    }
+                                }
+                            }
+                            if let Ok(page_len) = u32::try_from(page.products.len()) {
+                                if let Some(next_off) = current_offset.checked_add(page_len) {
+                                    match target_with_query_updates(
+                                        request_target,
+                                        &[("offset", next_off.to_string())],
+                                    ) {
+                                        Ok(next) => next_cursor = Some(next),
+                                        Err(_) => seq = SeqField::Unreadable,
+                                    }
+                                }
                             }
                         }
-                    }
-                }
-                if let Ok(page_len) = u32::try_from(page.products.len()) {
-                    if let Some(next_off) = current_offset.checked_add(page_len) {
-                        let base = if request_target.is_empty() {
-                            "/api/v3/brokerage/market/products"
-                        } else {
-                            request_target
-                        };
-                        next_cursor = Some(target_with_query_updates(
-                            base,
-                            &[("offset", next_off.to_string())],
-                        ));
+                        Err(_) => seq = SeqField::Unreadable,
                     }
                 }
             }
@@ -1688,10 +1735,12 @@ impl FrameProjector for CoinbaseRestV3Projector {
                 &prod.pull_references,
                 &mut graph_deltas,
             );
+        } else if codec::json::parse_object(bytes).is_err() {
+            seq = SeqField::Unreadable;
         }
         FrameProjection {
             subscription_id: None,
-            seq: SeqField::Unsequenced,
+            seq,
             subject_key: None,
             used_field_dependencies: Vec::new(),
             next_cursor,
@@ -1708,21 +1757,12 @@ impl FrameProjector for CoinbaseRestV3Projector {
 // --- 9. ForecastEx public S3 (`forecastex/public-s3`) --------------------------------------------
 
 pub struct ForecastExS3Projector {
-    base_prefix: String,
     deduper: DeltaDeduper,
 }
 
 impl ForecastExS3Projector {
-    pub fn new(endpoint: String) -> Self {
-        let mut base_prefix = String::new();
-        for (k, v) in parse_query(&endpoint) {
-            if k == "prefix" {
-                base_prefix = v;
-                break;
-            }
-        }
+    pub fn new(_endpoint: String) -> Self {
         Self {
-            base_prefix,
             deduper: DeltaDeduper::default(),
         }
     }
@@ -1742,39 +1782,44 @@ impl FrameProjector for ForecastExS3Projector {
     fn project_response(&mut self, request_target: &str, bytes: &[u8]) -> FrameProjection {
         let mut graph_deltas = Vec::new();
         let mut next_cursor = None;
+        let mut seq = SeqField::Unsequenced;
         let trimmed = bytes.iter().position(|b| !b.is_ascii_whitespace());
         if let Some(pos) = trimmed {
             if bytes[pos] == b'<' {
-                if let Ok(list) = parse_s3_list_bucket_xml(bytes) {
-                    for key in &list.keys {
-                        let sk = SubjectKey::new("forecastex.s3_key", key.clone());
-                        let url = format!("https://{}/{key}", catalog_sources::FORECASTEX_S3_HOST);
-                        let pr = PullReference::new("s3_object", "forecastex.s3_url", url);
-                        self.deduper
-                            .emit_subject_and_refs(&[sk], &[pr], &mut graph_deltas);
-                    }
-                    if list.is_truncated {
-                        if let Some(tok) = list.next_continuation_token {
-                            if !request_target.is_empty() {
-                                next_cursor = Some(target_with_query_updates(
-                                    request_target,
-                                    &[("list-type", "2".to_owned()), ("continuation-token", tok)],
-                                ));
-                            } else if let Ok(req) =
-                                (catalog_sources::ForecastExRequest::ListPrefix {
-                                    prefix: self.base_prefix.clone(),
-                                    continuation_token: Some(tok),
-                                })
-                                .to_http()
-                            {
-                                next_cursor = Some(req.target());
+                match parse_s3_list_bucket_xml(bytes) {
+                    Ok(list) => {
+                        for key in &list.keys {
+                            let sk = SubjectKey::new("forecastex.s3_key", key.clone());
+                            let url =
+                                format!("https://{}/{key}", catalog_sources::FORECASTEX_S3_HOST);
+                            let pr = PullReference::new("s3_object", "forecastex.s3_url", url);
+                            self.deduper
+                                .emit_subject_and_refs(&[sk], &[pr], &mut graph_deltas);
+                        }
+                        if list.is_truncated {
+                            if let Some(tok) = list.next_continuation_token {
+                                if request_target.is_empty() {
+                                    seq = SeqField::Unreadable;
+                                } else {
+                                    match target_with_query_updates(
+                                        request_target,
+                                        &[
+                                            ("list-type", "2".to_owned()),
+                                            ("continuation-token", tok),
+                                        ],
+                                    ) {
+                                        Ok(next) => next_cursor = Some(next),
+                                        Err(_) => seq = SeqField::Unreadable,
+                                    }
+                                }
                             }
                         }
                     }
+                    Err(_) => seq = SeqField::Unreadable,
                 }
                 return FrameProjection {
                     subscription_id: None,
-                    seq: SeqField::Unsequenced,
+                    seq,
                     subject_key: None,
                     used_field_dependencies: Vec::new(),
                     next_cursor,
@@ -1783,33 +1828,41 @@ impl FrameProjector for ForecastExS3Projector {
                 };
             }
         }
-        if let Ok(text) = std::str::from_utf8(bytes) {
-            let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-            if let Some(header_line) = lines.next() {
-                if let Ok(headers) = parse_csv_line(header_line) {
-                    for line in lines {
-                        if let Ok(map) = csv_row_map(&headers, line) {
-                            if let Ok(row) = project_forecastex_daily_price(&map) {
-                                self.deduper.emit_subject_and_refs(
-                                    &row.subject_keys,
-                                    &[],
-                                    &mut graph_deltas,
-                                );
-                            } else if let Ok(row) = project_forecastex_pair(&map) {
-                                self.deduper.emit_subject_and_refs(
-                                    &row.subject_keys,
-                                    &[],
-                                    &mut graph_deltas,
-                                );
+        match std::str::from_utf8(bytes) {
+            Ok(text) => {
+                let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+                if let Some(header_line) = lines.next() {
+                    match parse_csv_line(header_line) {
+                        Ok(headers) => {
+                            for line in lines {
+                                if let Ok(map) = csv_row_map(&headers, line) {
+                                    if let Ok(row) = project_forecastex_daily_price(&map) {
+                                        self.deduper.emit_subject_and_refs(
+                                            &row.subject_keys,
+                                            &[],
+                                            &mut graph_deltas,
+                                        );
+                                    } else if let Ok(row) = project_forecastex_pair(&map) {
+                                        self.deduper.emit_subject_and_refs(
+                                            &row.subject_keys,
+                                            &[],
+                                            &mut graph_deltas,
+                                        );
+                                    }
+                                }
                             }
                         }
+                        Err(_) => seq = SeqField::Unreadable,
                     }
+                } else {
+                    seq = SeqField::Unreadable;
                 }
             }
+            Err(_) => seq = SeqField::Unreadable,
         }
         FrameProjection {
             subscription_id: None,
-            seq: SeqField::Unsequenced,
+            seq,
             subject_key: None,
             used_field_dependencies: Vec::new(),
             next_cursor,
@@ -1839,35 +1892,52 @@ impl CmeFtpProjector {
 impl FrameProjector for CmeFtpProjector {
     fn project_bytes(&mut self, bytes: &[u8]) -> FrameProjection {
         let mut graph_deltas = Vec::new();
-        if let Ok(text) = std::str::from_utf8(bytes) {
-            let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-            if let Some(header_line) = lines.next() {
-                if header_line.contains(',') {
-                    if let Ok(headers) = parse_csv_line(header_line) {
-                        for line in lines {
-                            if let Ok(map) = csv_row_map(&headers, line) {
-                                if let Ok(row) = project_cme_event_contract(&map) {
+        let mut seq = SeqField::Unsequenced;
+        match std::str::from_utf8(bytes) {
+            Ok(text) => {
+                let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+                if let Some(header_line) = lines.next() {
+                    if header_line.contains(',') {
+                        match parse_csv_line(header_line) {
+                            Ok(headers) => {
+                                for line in lines {
+                                    if let Ok(map) = csv_row_map(&headers, line) {
+                                        if let Ok(row) = project_cme_event_contract(&map) {
+                                            self.deduper.emit_subject_and_refs(
+                                                &row.subject_keys,
+                                                &row.pull_references,
+                                                &mut graph_deltas,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            Err(_) => seq = SeqField::Unreadable,
+                        }
+                    } else {
+                        match parse_ftp_nlst_entries(bytes) {
+                            Ok(entries) => {
+                                for entry in entries {
+                                    let sk = SubjectKey::new("cme.ftp_entry", entry);
                                     self.deduper.emit_subject_and_refs(
-                                        &row.subject_keys,
-                                        &row.pull_references,
+                                        &[sk],
+                                        &[],
                                         &mut graph_deltas,
                                     );
                                 }
                             }
+                            Err(_) => seq = SeqField::Unreadable,
                         }
                     }
-                } else if let Ok(entries) = parse_ftp_nlst_entries(bytes) {
-                    for entry in entries {
-                        let sk = SubjectKey::new("cme.ftp_entry", entry);
-                        self.deduper
-                            .emit_subject_and_refs(&[sk], &[], &mut graph_deltas);
-                    }
+                } else {
+                    seq = SeqField::Unreadable;
                 }
             }
+            Err(_) => seq = SeqField::Unreadable,
         }
         FrameProjection {
             subscription_id: None,
-            seq: SeqField::Unsequenced,
+            seq,
             subject_key: None,
             used_field_dependencies: Vec::new(),
             next_cursor: None,
