@@ -394,6 +394,10 @@ parties_entries!(template_of);
 
 /// A mechanism and an entry of its kind, as slots: `history::Written`'s. The rail's entry and
 /// the entries that hold an agreement's parameters are not here yet.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a description is built once and read by reference"
+)]
 pub enum Template {
     Publisher {
         party: NameSlot,

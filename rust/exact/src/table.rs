@@ -203,6 +203,10 @@ macro_rules! template_of {
             => $done:expr ; )*
     ) => {
         /// An entry as slots: one variant for each line of its table in `table.rs`.
+        #[allow(
+            clippy::large_enum_variant,
+            reason = "a description is built once and read by reference"
+        )]
         pub enum $template {
             $( $variant { $( $field : slot_type!($kind) ),* } ),*
         }

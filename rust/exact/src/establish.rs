@@ -147,10 +147,7 @@ fn digest_is_said(env: &[Values], place: DigestAt) -> bool {
 }
 
 fn was_said<T>(held: Option<T>) -> bool {
-    match held {
-        Some(_) => true,
-        None => false,
-    }
+    held.is_some()
 }
 
 /// Whether the binding at a place was said.
@@ -366,7 +363,7 @@ fn optional_count_of(place: &Opt<CountAt>, env: &[Values]) -> Opt<Mag> {
 // An entry's key. Its identifier is each part's bytes after their length, written in decimal
 // and a colon, so that the parts `ab`, `c` and the parts `a`, `bc` are two identifiers.
 
-const DIGITS: [u8; 10] = [b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9'];
+const DIGITS: [u8; 10] = *b"0123456789";
 
 /// The decimal digits of a length, least significant first.
 fn digits_of(length: usize) -> Vec<u8> {
@@ -1137,7 +1134,12 @@ mod tests {
     fn venue_entry(given: &Given) -> (&Agreement, &VenueEntry) {
         match &given.occurrence.written {
             Entry::Venue { listing, entry } => (listing, entry),
-            _ => panic!("the entry is a venue's"),
+            Entry::Publisher { .. }
+            | Entry::Power { .. }
+            | Entry::Rail { .. }
+            | Entry::Keeper { .. }
+            | Entry::Issuer { .. }
+            | Entry::Parties { .. } => panic!("the entry is a venue's"),
         }
     }
 
@@ -1536,7 +1538,16 @@ mod tests {
                 assert!(legs[0].signed_qty == Q::from_u64(54).neg());
                 assert!(matches!(legs[0].price, Opt::None));
             }
-            _ => panic!("the first entry is the trade"),
+            VenueEntry::BookSnapshot { .. }
+            | VenueEntry::LevelNow { .. }
+            | VenueEntry::LevelChange { .. }
+            | VenueEntry::RowInserted { .. }
+            | VenueEntry::RowUpdated { .. }
+            | VenueEntry::RowDeleted { .. }
+            | VenueEntry::Fill { .. }
+            | VenueEntry::InterestStep { .. }
+            | VenueEntry::Refusal { .. }
+            | VenueEntry::ListingTerms { .. } => panic!("the first entry is the trade"),
         }
         // Kalshi's own example of a change: fifty-four fewer, entered as that.
         let change = VenueEntry::LevelChange {
@@ -1750,7 +1761,12 @@ mod tests {
                 let status = Scoped::of(b"milestone status", b"scheduled");
                 assert!(entry.reported == Reported::Code { code: status });
             }
-            _ => panic!("the second entry is a report"),
+            Entry::Power { .. }
+            | Entry::Venue { .. }
+            | Entry::Rail { .. }
+            | Entry::Keeper { .. }
+            | Entry::Issuer { .. }
+            | Entry::Parties { .. } => panic!("the second entry is a report"),
         }
 
         match &all.given[2].occurrence.written {
@@ -1771,7 +1787,12 @@ mod tests {
                 };
                 assert!(*entry == fixed);
             }
-            _ => panic!("the third entry is a fix"),
+            Entry::Publisher { .. }
+            | Entry::Venue { .. }
+            | Entry::Rail { .. }
+            | Entry::Keeper { .. }
+            | Entry::Issuer { .. }
+            | Entry::Parties { .. } => panic!("the third entry is a fix"),
         }
 
         // The step holds the named numbers the frame says: the price, and not the count.
@@ -1791,7 +1812,16 @@ mod tests {
                 assert!(fields[0].quantity == quantity("price"));
                 assert!(fields[0].value == ratio(Sign::Pos, 42, 100));
             }
-            _ => panic!("the fourth entry is a step"),
+            VenueEntry::BookSnapshot { .. }
+            | VenueEntry::LevelNow { .. }
+            | VenueEntry::LevelChange { .. }
+            | VenueEntry::RowInserted { .. }
+            | VenueEntry::RowUpdated { .. }
+            | VenueEntry::RowDeleted { .. }
+            | VenueEntry::Trade { .. }
+            | VenueEntry::Fill { .. }
+            | VenueEntry::Refusal { .. }
+            | VenueEntry::ListingTerms { .. } => panic!("the fourth entry is a step"),
         }
     }
 }

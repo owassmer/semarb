@@ -103,6 +103,10 @@ pub struct Scope {
 
 /// Whether a frame is as its row describes: bound in every part, or not, with a place where it
 /// is not.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "what is bound is the usual answer and is moved once; a box would be an allocation for every frame"
+)]
 pub enum Fitted {
     As { scope: Scope },
     Not { place: Vec<Segment> },
@@ -149,6 +153,10 @@ struct WalkedList {
 
 /// Whether a node is as its shape describes, so far as the shape goes: bound, or not, with the
 /// place gathered from the part outward.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "what is bound is the usual answer of each step; a box would be an allocation at every node"
+)]
 enum Walked {
     As { walking: Walking },
     Not { place: Vec<Segment> },
@@ -1757,29 +1765,59 @@ mod tests {
         matches!(value, Opt::None)
     }
 
-    /// A place as a person reads it.
-    fn shown(place: &[Segment]) -> String {
-        place
-            .iter()
-            .map(|segment| match segment {
-                Segment::Key { name } => String::from_utf8_lossy(name.bytes()).into_owned(),
-                Segment::Position { position } => position.to_string(),
-            })
-            .collect::<Vec<_>>()
-            .join("/")
+    /// A place, to compare with one written as its keys and positions with `/` between them,
+    /// and to show a person where an assertion fails.
+    struct At(Vec<Segment>);
+
+    fn is_segment(segment: &Segment, written: &str) -> bool {
+        match segment {
+            Segment::Key { name } => name.is(written.as_bytes()),
+            Segment::Position { position } => written.parse::<usize>() == Ok(*position),
+        }
+    }
+
+    impl PartialEq<&str> for At {
+        fn eq(&self, written: &&str) -> bool {
+            if written.is_empty() {
+                return self.0.is_empty();
+            }
+            let parts: Vec<&str> = written.split('/').collect();
+            parts.len() == self.0.len()
+                && self
+                    .0
+                    .iter()
+                    .zip(parts)
+                    .all(|(segment, part)| is_segment(segment, part))
+        }
+    }
+
+    impl std::fmt::Debug for At {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let mut shown = Ok(());
+            for (i, segment) in self.0.iter().enumerate() {
+                if i > 0 {
+                    shown = shown.and(f.write_str("/"));
+                }
+                shown = shown.and(match segment {
+                    Segment::Key { name } => write!(f, "{}", name.bytes().escape_ascii()),
+                    Segment::Position { position } => write!(f, "{position}"),
+                });
+            }
+            shown
+        }
     }
 
     fn as_described(group: &Group, frame: &Node) -> Scope {
         match fit_group(group, frame) {
             Fitted::As { scope } => scope,
-            Fitted::Not { place } => panic!("the frame is not as described at {}", shown(&place)),
+            Fitted::Not { place } => panic!("the frame is not as described at {:?}", At(place)),
         }
     }
 
     /// The place given with the answer that a frame is not as described.
-    fn not_as_described(group: &Group, frame: &Node) -> String {
+    fn not_as_described(group: &Group, frame: &Node) -> At {
         match fit_group(group, frame) {
-            Fitted::Not { place } => shown(&place),
+            Fitted::Not { place } => At(place),
             Fitted::As { .. } => panic!("the frame is as described"),
         }
     }
@@ -2381,14 +2419,14 @@ mod tests {
     fn row_of(frame: &Node) -> usize {
         match kind_of(&telling(), frame) {
             Kinded::Row { row } => row,
-            Kinded::Not { place } => panic!("the telling leads to no row at {}", shown(&place)),
+            Kinded::Not { place } => panic!("the telling leads to no row at {:?}", At(place)),
         }
     }
 
     /// The path the telling read where it leads to no row for a frame.
-    fn untold(telling: &Telling, frame: &Node) -> String {
+    fn untold(telling: &Telling, frame: &Node) -> At {
         match kind_of(telling, frame) {
-            Kinded::Not { place } => shown(&place),
+            Kinded::Not { place } => At(place),
             Kinded::Row { row } => panic!("the frame is of row {row}"),
         }
     }

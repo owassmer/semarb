@@ -12,6 +12,9 @@
 //! - **A name has equality and nothing else.** No order, no arithmetic, no literal form. Nothing
 //!   outside this crate can make one from bytes, so no code outside it can test a name against a
 //!   name it wrote down. A name is obtained from the rows or from the view.
+//! - **A kind nothing gives has no constructor.** Every kind of the schema has its type. A kind
+//!   has a constructor once something in this crate gives a name of it (`constructors!`), so of
+//!   a kind that is not there yet, no name exists.
 //! - **The bytes behind a name can be read back**, for a person and for an encoder. No law reads
 //!   them: what the kernel decides is the same under any renaming of every name at once.
 
@@ -54,13 +57,22 @@ macro_rules! kinds {
             }
 
             impl $name {
-                pub(crate) fn of(id: Scoped) -> $name {
-                    $name { id }
-                }
-
                 /// What the name is, in its writer's own registry and code.
                 pub fn id(&self) -> &Scoped {
                     &self.id
+                }
+            }
+        )+
+    };
+}
+
+/// The one way a name of a kind is made, for each kind that something in this crate gives.
+macro_rules! constructors {
+    ($( $name:ident ),+ $(,)?) => {
+        $(
+            impl $name {
+                pub(crate) fn of(id: Scoped) -> $name {
+                    $name { id }
                 }
             }
         )+
@@ -97,6 +109,10 @@ kinds! {
     /// A registry, as the one who issues its codes is named.
     Registry;
 }
+
+// A state, an occurrence, a margin group and a registry are given by nothing yet: the entries
+// that hold them have no line in `table.rs`.
+constructors!(Party, Source, Agreement, Role, Asset, Clock, Protocol, Step, Interest, Quantity);
 
 #[cfg(test)]
 mod tests {

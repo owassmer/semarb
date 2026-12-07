@@ -19,3 +19,9 @@ as_conversions = "deny"
 float_arithmetic = "deny"
 disallowed_methods = "deny"
 disallowed_types = "deny"
+# Aeneas translates no closure (nightly-2026.12.06), so where `Option::map` would take one the
+# match is written out. This lint asks for the closure.
+manual_map = "allow"
+# `clippy.toml` bans saturating arithmetic: a bound reached is a case, and is written as one.
+# This lint asks for `saturating_sub` where the case is written out.
+implicit_saturating_sub = "allow"
