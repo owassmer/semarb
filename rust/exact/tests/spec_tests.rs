@@ -3,13 +3,11 @@
 //! Uses explicit `assert!(lhs == rhs)` because `exact` intentionally omits `core::fmt::Debug` on
 //! its proved types so Aeneas extracts zero `core::fmt` external templates.
 
-use exact::amount::{
-    CauseEnv, CauseInput, Expr, LegCombine, LegEnv, LegInput, LegScalarExpr, LegScopeInput,
-    Quantum, Rounding,
-};
+use exact::amount::{Expr, LegCombine, Quantum, Rounding, ScalarExpr, Scoped};
 use exact::fees::{
     accumulated_round_up_step, capped_bankers_step, eval_scalar_expr, linear_funding_requirement,
-    per_contract_fee, quadratic_exact_fee, quadratic_fee_expr,
+    per_contract_fee, quadratic_exact_fee, quadratic_fee_expr, CauseEnv, CauseInput, LegEnv,
+    LegInput,
 };
 use exact::num::{Cmp, Mag, PosMag, Sign, Q};
 
@@ -195,14 +193,14 @@ fn forecastex_cme_and_over_legs_evaluation() {
         b: Box::new(Expr::OverLegs {
             combine: LegCombine::Sum,
             empty_value: Q::zero(),
-            body: LegScalarExpr::Mul {
-                a: Box::new(LegScalarExpr::Input {
-                    name: LegScopeInput::Leg {
+            body: ScalarExpr::Mul {
+                a: Box::new(ScalarExpr::Input {
+                    name: Scoped::Leg {
                         input: LegInput::LegRatio,
                     },
                 }),
-                b: Box::new(LegScalarExpr::Input {
-                    name: LegScopeInput::Leg {
+                b: Box::new(ScalarExpr::Input {
+                    name: Scoped::Leg {
                         input: LegInput::LegDetermined,
                     },
                 }),

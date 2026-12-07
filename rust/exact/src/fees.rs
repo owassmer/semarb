@@ -5,8 +5,84 @@
 //! parameterized by sourced coefficients, quanta, and prior accumulator state. Venue schedules
 //! enter strictly as parameter rows.
 
-use crate::amount::{CauseEnv, CauseInput, Expr, Quantum, Rounding};
+use crate::amount::{Expr, Inputs, Quantum, Rounding};
 use crate::num::Q;
+
+/// The inputs of the fee expressions this module builds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CauseInput {
+    FillPrice,
+    FillQty,
+    FillNotional,
+    FillMultiplier,
+    SeriesMultiplier,
+    PriorExactSum,
+    PriorChargedSum,
+    PriorQtyAtPrice,
+    PassOneNet,
+    PeriodDurationNs,
+}
+
+/// A value for each `CauseInput`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CauseEnv {
+    pub fill_price: Q,
+    pub fill_qty: Q,
+    pub fill_notional: Q,
+    pub fill_multiplier: Q,
+    pub series_multiplier: Q,
+    pub prior_exact_sum: Q,
+    pub prior_charged_sum: Q,
+    pub prior_qty_at_price: Q,
+    pub pass_one_net: Q,
+    pub period_duration_ns: Q,
+}
+
+impl Inputs<CauseInput> for CauseEnv {
+    fn value(&self, input: &CauseInput) -> Q {
+        match *input {
+            CauseInput::FillPrice => self.fill_price.clone(),
+            CauseInput::FillQty => self.fill_qty.clone(),
+            CauseInput::FillNotional => self.fill_notional.clone(),
+            CauseInput::FillMultiplier => self.fill_multiplier.clone(),
+            CauseInput::SeriesMultiplier => self.series_multiplier.clone(),
+            CauseInput::PriorExactSum => self.prior_exact_sum.clone(),
+            CauseInput::PriorChargedSum => self.prior_charged_sum.clone(),
+            CauseInput::PriorQtyAtPrice => self.prior_qty_at_price.clone(),
+            CauseInput::PassOneNet => self.pass_one_net.clone(),
+            CauseInput::PeriodDurationNs => self.period_duration_ns.clone(),
+        }
+    }
+}
+
+/// The inputs one leg supplies. `Schema.lean`'s `LegInput`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LegInput {
+    LegRatio,
+    LegPrice,
+    LegQty,
+    LegDetermined,
+}
+
+/// A value for each `LegInput`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LegEnv {
+    pub leg_ratio: Q,
+    pub leg_price: Q,
+    pub leg_qty: Q,
+    pub leg_determined: Q,
+}
+
+impl Inputs<LegInput> for LegEnv {
+    fn value(&self, input: &LegInput) -> Q {
+        match *input {
+            LegInput::LegRatio => self.leg_ratio.clone(),
+            LegInput::LegPrice => self.leg_price.clone(),
+            LegInput::LegQty => self.leg_qty.clone(),
+            LegInput::LegDetermined => self.leg_determined.clone(),
+        }
+    }
+}
 
 /// Updated accumulator state and incremental charge emitted by a fill fee rule.
 #[derive(Clone, PartialEq, Eq)]
@@ -28,7 +104,11 @@ pub fn quadratic_exact_fee(coeff: &Q, price: &Q, qty: &Q) -> Q {
 
 /// Build the `Expr` AST corresponding to `coeff * FillQty * FillPrice * (1 - FillPrice)`,
 /// rounded by `(mode, quantum)`.
-pub fn quadratic_fee_expr(coeff: Q, mode: Rounding, quantum: Quantum) -> Expr {
+pub fn quadratic_fee_expr(
+    coeff: Q,
+    mode: Rounding,
+    quantum: Quantum,
+) -> Expr<CauseInput, LegInput> {
     let one = Expr::Const { value: Q::one() };
     let p = Expr::Input {
         name: CauseInput::FillPrice,
@@ -115,6 +195,7 @@ pub fn linear_funding_requirement(limit_price: &Q, fee_per_contract: &Q, qty: &Q
 }
 
 /// Evaluate an `Expr` over a `CauseEnv` with zero legs.
-pub fn eval_scalar_expr(expr: &Expr, env: &CauseEnv) -> Q {
-    expr.eval(env, &[])
+pub fn eval_scalar_expr(expr: &Expr<CauseInput, LegInput>, env: &CauseEnv) -> Q {
+    let no_legs: [LegEnv; 0] = [];
+    expr.eval(env, &no_legs)
 }
