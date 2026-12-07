@@ -115,10 +115,10 @@ pub enum ParamValue {
     Legs { items: Vec<Leg> },
 }
 
-/// A parameter of an agreement: its name, and what it holds.
+/// A parameter of an agreement: the quantity it is, by name, and what it holds.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Param {
-    pub name: Quantity,
+    pub quantity: Quantity,
     pub value: ParamValue,
 }
 
