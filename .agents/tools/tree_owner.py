@@ -3,16 +3,19 @@
 Usage: tree_owner.py DIR [DIR ...]
 
 For each DIR: its entries two levels down with sizes and modification instants (UTC), the
-total allocated size, and `lsof +D DIR` (this user's processes only).
+total allocated size, and `lsof +D DIR` (this user's processes only). A GB is 10^9 bytes
+(disk_read.py).
 """
 
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from disk_read import gb  # noqa: E402
 
 
 def stamp(path: Path) -> str:
@@ -20,13 +23,15 @@ def stamp(path: Path) -> str:
 
 
 def main() -> None:
+    if len(sys.argv) < 2:
+        raise SystemExit(__doc__)
     for name in sys.argv[1:]:
         root = Path(name)
         total = 0
         for path in root.rglob("*"):
             if path.is_file() and not path.is_symlink():
                 total += path.lstat().st_blocks * 512
-        print(f"{root}: created/modified {stamp(root)}, {total / 1e9:.3f} GB allocated in all")
+        print(f"{root}: created/modified {stamp(root)}, {gb(total, 3)} allocated in all")
         for child in sorted(root.iterdir()):
             print(f"  {stamp(child)}  {child.name}{'/' if child.is_dir() else f' {child.lstat().st_size:,} bytes'}")
             if child.is_dir() and not child.is_symlink():

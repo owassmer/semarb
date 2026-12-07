@@ -14,6 +14,9 @@ Read-only, from the operating system's own accounts on macOS:
   not private), and its clone reference count, from `getattrlist`;
 - `lsof -nP +L1`: deleted files a process still holds open, at least MIN_MB (default 50) each;
 - the container's free space three times, 30 seconds apart, for its present rate of change.
+
+A GB is 10^9 bytes and an MB 10^6 (disk_read.py). A program's standard error is never read as
+part of its output; it is passed on to this program's standard error.
 """
 
 from __future__ import annotations
@@ -38,7 +41,9 @@ SYSTEM_DIRECTORIES = (
     "/private/var/MobileSoftwareUpdate",
     "/System/Volumes/Update",
 )
-GB = 1 << 30
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from disk_read import GB, MB, du_text, mb  # noqa: E402
 
 # <sys/attr.h>
 ATTR_BIT_MAP_COUNT = 5
@@ -84,11 +89,15 @@ def clone_facts(path: str) -> tuple[int | None, int | None, int | None]:
 
 
 def run(*argv: str) -> str:
+    """A program's standard output; what it writes to standard error goes to ours, apart."""
     try:
         done = subprocess.run(argv, capture_output=True, text=True, timeout=120)
     except (OSError, subprocess.TimeoutExpired) as error:
-        return f"{' '.join(argv)}: {error}"
-    return (done.stdout + done.stderr).strip()
+        print(f"{' '.join(argv)}: {error}", file=sys.stderr)
+        return ""
+    if done.stderr.strip():
+        print(f"{' '.join(argv)}: {done.stderr.strip()}", file=sys.stderr)
+    return done.stdout.strip()
 
 
 def volumes() -> None:
@@ -120,11 +129,11 @@ def files_under(paths: list[str], floor: int) -> list[str]:
 
 def main() -> None:
     args = sys.argv[1:]
-    floor = (int(args.pop(0)) if args and args[0].isdigit() else 50) << 20
+    floor = (int(args.pop(0)) if args and args[0].isdigit() else 50) * MB
     volumes()
     print(run("/usr/sbin/sysctl", "vm.swapusage"))
     for directory in SYSTEM_DIRECTORIES:
-        print(run("/usr/bin/du", "-sk", directory).splitlines()[-1])
+        print(du_text(directory))
     for volume in ("/", "/System/Volumes/Data"):
         print(f"local snapshots of {volume}:\n  " + run("/usr/bin/tmutil", "listlocalsnapshots", volume).replace("\n", "\n  "))
     for path in files_under(args, floor):
@@ -142,7 +151,7 @@ def main() -> None:
         parts = line.split()
         if len(parts) >= 9 and parts[6].isdigit():
             held.append((int(parts[6]), line))
-    print(f"deleted files still open: {len(held)}, {sum(s for s, _ in held) / GB:.2f} GB; at least {floor >> 20} MB:")
+    print(f"deleted files still open: {len(held)}, {sum(s for s, _ in held) / GB:.2f} GB; at least {mb(floor, 0)}:")
     for size, line in sorted(held, reverse=True):
         if size >= floor:
             print(f"  {size / GB:6.2f} GB  {line}")

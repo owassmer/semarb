@@ -8,7 +8,8 @@ the bytes read back have the length and SHA-256 of the bytes read from FILE. unp
 reverse and keeps FILE.zst. Both stop, removing what they were writing, if the volume's free
 space falls below 1.2 GB while they write, and neither overwrites a file that exists.
 
-It prints each file's size before and after and the SHA-256 of its uncompressed bytes.
+It prints each file's size before and after and the SHA-256 of its uncompressed bytes. A GB is
+10^9 bytes (disk_read.py).
 """
 
 from __future__ import annotations
@@ -20,7 +21,10 @@ from pathlib import Path
 
 import zstandard
 
-FLOOR = 1200 * (1 << 20)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from disk_read import GB, gb  # noqa: E402
+
+FLOOR = 12 * GB // 10
 CHUNK = 8 << 20
 
 
@@ -37,7 +41,7 @@ def copy(source, sink, out: Path) -> tuple[int, str]:
         if sink is not None:
             sink.write(data)
             if shutil.disk_usage(out.parent).free < FLOOR:
-                raise OSError(f"free space fell below {FLOOR >> 20} MB")
+                raise OSError(f"free space fell below {gb(FLOOR, 1)}")
 
 
 def pack(path: Path) -> None:
@@ -79,12 +83,12 @@ def unpack(path: Path) -> None:
 
 
 def main() -> None:
-    act = {"pack": pack, "unpack": unpack}.get(sys.argv[1])
-    if act is None or len(sys.argv) < 3:
+    if len(sys.argv) < 3 or sys.argv[1] not in ("pack", "unpack"):
         raise SystemExit(__doc__)
+    act = {"pack": pack, "unpack": unpack}[sys.argv[1]]
     for name in sys.argv[2:]:
         act(Path(name))
-        print(f"  free now: {shutil.disk_usage(Path(name).parent).free / (1 << 30):.2f} GB", flush=True)
+        print(f"  free now: {gb(shutil.disk_usage(Path(name).parent).free)}", flush=True)
 
 
 if __name__ == "__main__":

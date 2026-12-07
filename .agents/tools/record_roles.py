@@ -15,6 +15,8 @@ from pathlib import Path
 
 
 def main() -> None:
+    if len(sys.argv) < 3:
+        raise SystemExit(__doc__)
     path, wanted = Path(sys.argv[1]), tuple(sys.argv[2:])
     messages: list[tuple[str, str, list[str]]] = []
     for line in path.read_text(encoding="utf-8").splitlines():
