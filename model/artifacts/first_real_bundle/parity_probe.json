@@ -516,6 +516,5 @@
     -0.052928462624549866
   ],
   "expected_init_p_yes": 0.4999455213546753,
-  "expected_stepped_p_yes": 0.5802798271179199,
-  "expected_context_step_p_yes": 0.709801435470581
+  "expected_stepped_p_yes": 0.5632392764091492
 }

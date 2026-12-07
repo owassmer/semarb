@@ -58,6 +58,20 @@ impl DependencyGraph {
             .insert(amender);
     }
 
+    /// Remove a previously recorded `Pull` edge (`from -> target`).
+    pub fn remove_pull(&mut self, from: &WriterScopedSourceId, target: &WriterScopedSourceId) {
+        if let Some(set) = self.pull.get_mut(from) {
+            set.remove(target);
+        }
+    }
+
+    /// Remove a previously recorded `Push` edge (`amender -> target`).
+    pub fn remove_push(&mut self, amender: &WriterScopedSourceId, target: &WriterScopedSourceId) {
+        if let Some(set) = self.incoming_push.get_mut(target) {
+            set.remove(amender);
+        }
+    }
+
     pub fn nodes(&self) -> &BTreeSet<WriterScopedSourceId> {
         &self.nodes
     }
@@ -394,5 +408,33 @@ impl<V: Clone + PartialEq> DbspClosureIndex<V> {
             recomputed_questions,
             preserved_zero_work_questions,
         }
+    }
+
+    /// Incrementally invalidate and recompute affected cyclic closures from explicit graph edge
+    /// additions/removals (`added_pulls`, `removed_pulls`, `added_pushes`, `removed_pushes`) plus
+    /// modified node payloads, matching cold `bi_closure` recomputation bit-for-bit!
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_edge_delta(
+        &mut self,
+        modified_nodes: &BTreeSet<WriterScopedSourceId>,
+        added_pulls: &[(WriterScopedSourceId, WriterScopedSourceId)],
+        removed_pulls: &[(WriterScopedSourceId, WriterScopedSourceId)],
+        added_pushes: &[(WriterScopedSourceId, WriterScopedSourceId)],
+        removed_pushes: &[(WriterScopedSourceId, WriterScopedSourceId)],
+        new_graph: &DependencyGraph,
+        new_coverage: &IncomingPushCoverage,
+        coverage_changed: bool,
+        eval: impl FnMut(&ClosureResult) -> V,
+    ) -> DbspDeltaReport {
+        let mut changed = modified_nodes.clone();
+        for (from, target) in added_pulls.iter().chain(removed_pulls.iter()) {
+            changed.insert(from.clone());
+            changed.insert(target.clone());
+        }
+        for (amender, target) in added_pushes.iter().chain(removed_pushes.iter()) {
+            changed.insert(amender.clone());
+            changed.insert(target.clone());
+        }
+        self.apply_delta(&changed, new_graph, new_coverage, coverage_changed, eval)
     }
 }

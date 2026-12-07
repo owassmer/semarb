@@ -211,25 +211,28 @@ pub struct WeightBundle {
     tensor_index: BTreeMap<String, (usize, usize)>,
 }
 
-/// Cut-authenticated authorization activating a specific [`WeightBundle`] for desk use.
+/// **LCF-sealed** cut-authenticated authorization activating a specific [`WeightBundle`] for desk
+/// use (`sierra-centre-a399a10.md` §2, `2026-12-07-lcf-kernel-spec.md` §2).
 ///
-/// Binds `bundle_digest`, `authorization_digest`, AND the explicit `recorded_authorization_seq`
-/// issued strictly before `activated_at_cut` (`sierra-centre-4170bd1.md` §2: refuses empty cuts
-/// and unissued authorizations!).
+/// Constructible ONLY via [`Self::verify_on`], which authenticates an actual constitutive
+/// [`dataset::objects::RecordedAuthorization`] committed on [`Dataset`] at
+/// `recorded_authorization_seq < activated_at_cut.next` (refusing `What::Began`-only prefixes,
+/// unrecorded seqs, empty cuts, and mismatched bundle digests!). Derives `authorized_scope` and
+/// `authorization_digest` directly from `Dataset` — zero caller-supplied authority facts!
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizedActivation {
     bundle_digest: Digest,
+    authorized_scope: String,
     authorization_digest: Digest,
     recorded_authorization_seq: Seq,
     activated_at_cut: Cut,
 }
 
 impl AuthorizedActivation {
-    /// Authenticate activation against the folded [`Dataset`] cut history (`Latent.lean`,
-    /// `sierra-centre-4170bd1.md` §2).
+    /// Authenticate activation strictly against a constitutive [`dataset::objects::RecordedAuthorization`]
+    /// on `dataset` (`Latent.lean`, `sierra-centre-a399a10.md` §2).
     pub fn verify_on(
         bundle: &WeightBundle,
-        authorization_digest: Digest,
         recorded_authorization_seq: Seq,
         activated_at_cut: Cut,
         dataset: &Dataset,
@@ -254,9 +257,37 @@ impl AuthorizedActivation {
             .map_err(|err| LatentError::UnauthorizedActivation {
                 detail: format!("activation cut not authenticated on dataset: {err}"),
             })?;
+        let Some(rec_auth) = dataset.recorded_authorization(recorded_authorization_seq) else {
+            return Err(LatentError::UnauthorizedActivation {
+                detail: format!(
+                    "no constitutive RecordedAuthorization exists on dataset at seq {} (What::Began alone is never authorization!)",
+                    recorded_authorization_seq.0
+                ),
+            });
+        };
+        if rec_auth.recorded_at_cut().next > activated_at_cut.next {
+            return Err(LatentError::UnauthorizedActivation {
+                detail: format!(
+                    "RecordedAuthorization at seq {} became usable at cut {} > activation cut {}",
+                    recorded_authorization_seq.0,
+                    rec_auth.recorded_at_cut().next.0,
+                    activated_at_cut.next.0
+                ),
+            });
+        }
+        if rec_auth.bundle_digest() != bundle.bundle_digest {
+            return Err(LatentError::UnauthorizedActivation {
+                detail: format!(
+                    "RecordedAuthorization bundle_digest {} != loaded bundle {}",
+                    rec_auth.bundle_digest(),
+                    bundle.bundle_digest
+                ),
+            });
+        }
         Ok(AuthorizedActivation {
             bundle_digest: bundle.bundle_digest,
-            authorization_digest,
+            authorized_scope: rec_auth.authorized_scope().to_owned(),
+            authorization_digest: rec_auth.authorization_digest(),
             recorded_authorization_seq,
             activated_at_cut,
         })
@@ -264,6 +295,10 @@ impl AuthorizedActivation {
 
     pub fn bundle_digest(&self) -> Digest {
         self.bundle_digest
+    }
+
+    pub fn authorized_scope(&self) -> &str {
+        &self.authorized_scope
     }
 
     pub fn authorization_digest(&self) -> Digest {

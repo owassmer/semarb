@@ -93,8 +93,10 @@ impl PayloadStore {
         Ok(digest)
     }
 
-    /// Insert an explicit digest->bytes mapping ONLY for testing explicit collision refusal controls.
-    pub fn admit_with_explicit_digest_for_collision_control(
+    /// Insert an explicit digest->bytes mapping strictly in unit tests (`#[cfg(test)]`) to verify
+    /// collision refusal without exposing forged digest->bytes bindings in non-test builds!
+    #[cfg(test)]
+    fn admit_with_explicit_digest_for_collision_control(
         &mut self,
         digest: Digest,
         bytes: Vec<u8>,
@@ -316,6 +318,46 @@ impl Passage {
             detail: e.to_string(),
         })
     }
+
+    /// Verify that this passage's `binding_id` exists in `bindings`, is currently
+    /// [`SourceStatus::Active`] (not withdrawn!), matches `binding.payload_digest`, and resolves
+    /// to valid UTF-8 admitted bytes in `payloads`.
+    pub fn verify_active_on(
+        &self,
+        payloads: &PayloadStore,
+        bindings: &SourceBindingMap,
+    ) -> Result<(), ReadingError> {
+        let Some(binding) = bindings.get(&self.binding_id) else {
+            return Err(ReadingError::UnboundSource {
+                detail: format!(
+                    "passage references unknown binding {}/{}/{}",
+                    self.binding_id.authority,
+                    self.binding_id.source_key,
+                    self.binding_id.version_id
+                ),
+            });
+        };
+        if !matches!(binding.status, SourceStatus::Active) {
+            return Err(ReadingError::UnboundSource {
+                detail: format!(
+                    "passage references withdrawn binding {}/{}/{}",
+                    self.binding_id.authority,
+                    self.binding_id.source_key,
+                    self.binding_id.version_id
+                ),
+            });
+        }
+        if binding.payload_digest != self.payload_digest {
+            return Err(ReadingError::UnboundSource {
+                detail: format!(
+                    "passage payload_digest {} != active binding digest {}",
+                    self.payload_digest, binding.payload_digest
+                ),
+            });
+        }
+        let _ = self.text(payloads)?;
+        Ok(())
+    }
 }
 
 /// Lossless zero-regex byte-span unitizer over an admitted UTF-8 source binding.
@@ -372,4 +414,133 @@ pub fn unitize_lossless(
         });
     }
     Ok(passages)
+}
+
+/// Lossless, variable-length UTF-8 byte-span block extractor with **ZERO `max_blocks` cap**!
+///
+/// Groups consecutive [`unitize_lossless`] spans into contiguous blocks targeting at most
+/// `target_block_bytes` per block (splitting any individual line exceeding `target_block_bytes`
+/// strictly along valid UTF-8 character boundaries), guaranteeing:
+/// 1. Every byte of any arbitrarily long rulebook, filing, or agreement is covered (late void,
+///    discretion, and escalation clauses are NEVER truncated!);
+/// 2. Concatenating `p.text(payloads)` over the returned spans reproduces the admitted bytes
+///    byte-for-byte!
+pub fn extract_block_spans(
+    payloads: &PayloadStore,
+    binding: &SourceVersionBinding,
+    target_block_bytes: usize,
+) -> Result<Vec<Passage>, ReadingError> {
+    if target_block_bytes == 0 {
+        return Err(ReadingError::EmptyNonemptyWitness {
+            detail: "extract_block_spans requires target_block_bytes > 0".to_owned(),
+        });
+    }
+    let Some(bytes) = payloads.fetch_by_digest(binding.payload_digest) else {
+        return Err(ReadingError::UnboundSource {
+            detail: format!("payload digest {} not admitted", binding.payload_digest),
+        });
+    };
+    let text = std::str::from_utf8(bytes).map_err(|e| ReadingError::InvalidUtf8 {
+        detail: e.to_string(),
+    })?;
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let unit_spans = unitize_lossless(payloads, binding)?;
+    let mut blocks: Vec<Passage> = Vec::new();
+    let mut cur_start: Option<usize> = None;
+    let mut cur_end: usize = 0;
+
+    for span in unit_spans {
+        let s = usize::try_from(span.start_byte).map_err(|_| ReadingError::InvalidUtf8 {
+            detail: "start_byte exceeds addressable range".to_owned(),
+        })?;
+        let e = usize::try_from(span.end_byte).map_err(|_| ReadingError::InvalidUtf8 {
+            detail: "end_byte exceeds addressable range".to_owned(),
+        })?;
+        let len = e - s;
+        if len > target_block_bytes {
+            if let Some(cs) = cur_start.take() {
+                blocks.push(Passage {
+                    binding_id: binding.id.clone(),
+                    payload_digest: binding.payload_digest,
+                    start_byte: u64::try_from(cs).expect("start fits u64"),
+                    end_byte: u64::try_from(cur_end).expect("end fits u64"),
+                    extraction_ref: binding.extraction_ref,
+                });
+            }
+            let mut pos = s;
+            while pos < e {
+                let mut next_end = (pos + target_block_bytes).min(e);
+                while next_end > pos && !text.is_char_boundary(next_end) {
+                    next_end -= 1;
+                }
+                if next_end == pos {
+                    let mut step = pos + 1;
+                    while step < e && !text.is_char_boundary(step) {
+                        step += 1;
+                    }
+                    next_end = step;
+                }
+                blocks.push(Passage {
+                    binding_id: binding.id.clone(),
+                    payload_digest: binding.payload_digest,
+                    start_byte: u64::try_from(pos).expect("pos fits u64"),
+                    end_byte: u64::try_from(next_end).expect("next_end fits u64"),
+                    extraction_ref: binding.extraction_ref,
+                });
+                pos = next_end;
+            }
+        } else {
+            match cur_start {
+                None => {
+                    cur_start = Some(s);
+                    cur_end = e;
+                }
+                Some(cs) if e - cs <= target_block_bytes => {
+                    cur_end = e;
+                }
+                Some(cs) => {
+                    blocks.push(Passage {
+                        binding_id: binding.id.clone(),
+                        payload_digest: binding.payload_digest,
+                        start_byte: u64::try_from(cs).expect("start fits u64"),
+                        end_byte: u64::try_from(cur_end).expect("end fits u64"),
+                        extraction_ref: binding.extraction_ref,
+                    });
+                    cur_start = Some(s);
+                    cur_end = e;
+                }
+            }
+        }
+    }
+    if let Some(cs) = cur_start {
+        blocks.push(Passage {
+            binding_id: binding.id.clone(),
+            payload_digest: binding.payload_digest,
+            start_byte: u64::try_from(cs).expect("start fits u64"),
+            end_byte: u64::try_from(cur_end).expect("end fits u64"),
+            extraction_ref: binding.extraction_ref,
+        });
+    }
+    Ok(blocks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_digest_collision_control_is_refused() {
+        let mut col_store = PayloadStore::new();
+        let d = Digest::of(b"payload-1");
+        col_store
+            .admit_with_explicit_digest_for_collision_control(d, b"payload-1".to_vec())
+            .expect("first ok");
+        assert_eq!(
+            col_store.admit_with_explicit_digest_for_collision_control(d, b"payload-2".to_vec()),
+            Err(ReadingError::DigestCollision { digest: d })
+        );
+    }
 }

@@ -15,7 +15,8 @@
 
 use dataset::rat::ExactRat;
 
-use crate::passage::Passage;
+use crate::closure::ClosureResult;
+use crate::passage::{Passage, PayloadStore, SourceBindingMap};
 use crate::ReadingError;
 
 /// Positive MECE dispositions a governing text can support for answer type `A` (`World/Judgment.lean`).
@@ -248,9 +249,13 @@ pub struct CashCompletionCorrespondence {
 pub enum TableBracketGrade {
     /// Minimum/maximum over caller-supplied worlds (may omit admissible worlds or lack citations).
     SuppliedTableOnly,
-    /// Minimum/maximum over worlds where every listed row cites at least one admitted [`Passage`]
-    /// (still does NOT by itself prove semantic completeness of the world list over all `Γ`!).
+    /// Minimum/maximum over worlds where every listed row cites at least one [`Passage`]
+    /// (still does NOT by itself verify binding activity, closure coverage, or full `Γ`!).
     PassageCitedTableOnly,
+    /// Minimum/maximum over worlds where every listed row's cited passages are verified active in
+    /// `SourceBindingMap`, backed by admitted bytes in `PayloadStore`, and enclosed in a licensed
+    /// `ClosureResult` (honestly graded as table-scoped — full `Γ` completeness still lives in `exact`!).
+    ClosureVerifiedTableOnly,
 }
 
 /// Finite-table payoff bracket `min/max_{omega in table} <w, C(omega)> - execution_cost` together
@@ -371,6 +376,56 @@ impl CashCompletionCorrespondence {
         }
         let mut br = self.evaluate_portfolio_bracket(weights, execution_cost)?;
         br.grade = TableBracketGrade::PassageCitedTableOnly;
+        Ok(br)
+    }
+
+    /// Evaluate a **closure-verified, active-provenance** finite-table payoff bracket checking:
+    /// 1. `closure.licenses_full_corpus_closure()` (zero open incoming-amendment premises!);
+    /// 2. Every world in `self` has non-empty `citing_passages`;
+    /// 3. Every cited passage is **active** (`SourceStatus::Active`, NOT withdrawn!), backed by
+    ///    admitted bytes in `payloads` (`verify_active_on`), and belongs to `closure.closed_nodes`!
+    pub fn evaluate_checked_provenance_bracket(
+        &self,
+        weights: &[ExactRat],
+        execution_cost: ExactRat,
+        payloads: &PayloadStore,
+        bindings: &SourceBindingMap,
+        closure: &ClosureResult,
+    ) -> Result<TablePayoffBracket, ReadingError> {
+        if !closure.licenses_full_corpus_closure() {
+            return Err(ReadingError::UnboundSource {
+                detail: format!(
+                    "closure does not license full corpus closure ({} open premises)",
+                    closure.open_premises.len()
+                ),
+            });
+        }
+        for world in &self.admissible_completions {
+            if world.citing_passages.is_empty() {
+                return Err(ReadingError::EmptyNonemptyWitness {
+                    detail: format!(
+                        "world `{}` lacks citing_passages provenance for closure-verified bracket",
+                        world.world_id
+                    ),
+                });
+            }
+            for p in &world.citing_passages {
+                p.verify_active_on(payloads, bindings)?;
+                if !closure.closed_nodes.contains(&p.binding_id) {
+                    return Err(ReadingError::UnboundSource {
+                        detail: format!(
+                            "world `{}` cites passage {}/{}/{} outside closure.closed_nodes",
+                            world.world_id,
+                            p.binding_id.authority,
+                            p.binding_id.source_key,
+                            p.binding_id.version_id
+                        ),
+                    });
+                }
+            }
+        }
+        let mut br = self.evaluate_portfolio_bracket(weights, execution_cost)?;
+        br.grade = TableBracketGrade::ClosureVerifiedTableOnly;
         Ok(br)
     }
 }

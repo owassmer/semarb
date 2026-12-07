@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use dataset::clock::Instant;
+use dataset::clock::{compare_instants, ClockBridge, Instant, TemporalOrder};
 use dataset::evaluator::{PermittedCoverageSummary, ProvenanceStratum};
 use dataset::objects::SubjectId;
 use dataset::permission::InformationTerm;
@@ -27,7 +27,7 @@ use sha2::{Digest as _, Sha256};
 use tape::record::Digest;
 
 use crate::bundle::ArchSpec;
-use crate::math::{f32_to_exact_rat, l2_distance};
+use crate::math::{f32_to_exact_rat, i128_to_f32, l2_distance};
 use crate::LatentError;
 
 /// Pretrained semantic block representation + neural cross-block-attended source state (`S_t`).
@@ -50,11 +50,35 @@ pub struct CorpusState {
     pub encoded: BTreeMap<WriterScopedSourceId, EncodedSource>,
     /// Optional subject-to-source links connecting contracts/listings to their governing sources.
     pub subject_sources: BTreeMap<SubjectId, BTreeSet<WriterScopedSourceId>>,
+    /// Functional uniqueness table `(encoder_digest.0, payload_digest.0) -> output_blocks_digest`
+    /// (`sierra-centre-a399a10.md` §2: forbids distinct semantic blocks on identical `(encoder, bytes)`!).
+    transform_outputs: BTreeMap<([u8; 32], [u8; 32]), Digest>,
 }
 
 impl CorpusState {
     pub fn new() -> Self {
         CorpusState::default()
+    }
+
+    /// Enforce functional uniqueness `(encoder_digest, payload_digest) -> output_blocks_digest`.
+    pub fn verify_and_record_transform(
+        &mut self,
+        encoder_digest: Digest,
+        payload_digest: Digest,
+        output_blocks_digest: Digest,
+    ) -> Result<(), LatentError> {
+        let key = (encoder_digest.0, payload_digest.0);
+        if let Some(&prev) = self.transform_outputs.get(&key) {
+            if prev != output_blocks_digest {
+                return Err(LatentError::DigestMismatch {
+                    expected: prev,
+                    actual: output_blocks_digest,
+                });
+            }
+        } else {
+            self.transform_outputs.insert(key, output_blocks_digest);
+        }
+        Ok(())
     }
 
     /// Recover exact raw bytes strictly over the finite collision-checked admitted payload store
@@ -263,18 +287,38 @@ impl LatentState {
     }
 
     /// Canonical behavioral latent distance `distZ(z_1, z_2)` as an exact rational (`ExactRat` on
-    /// grid `1_000_000`), comparing ONLY the behavioral representation `(S_t, F_t)` (completely
-    /// invariant to raw tape gauge, insertion order, and ephemeral query hypotheses!).
+    /// grid `1_000_000`), comparing ONLY the behavioral representation `(S_t, F_t)` including
+    /// clock-bridge-aware temporal coordinates (delegates to [`Self::state_distance_with_bridges`]
+    /// with `&[]`).
     pub fn state_distance(&self, other: &Self) -> Result<ExactRat, LatentError> {
+        self.state_distance_with_bridges(other, &[])
+    }
+
+    /// Clock-bridge-aware behavioral latent distance `distZ(z_1, z_2 | bridges)`
+    /// (`sierra-centre-a399a10.md` §4):
+    /// - Strictly `0` when two histories differ ONLY by a shifted clock domain linked by an exact
+    ///   attested [`ClockBridge`] (gauge-equivalent shifted clocks collapse!);
+    /// - Strictly `> 0` when two prefixes have distinct `last_instant` or `last_global_instant`
+    ///   (e.g. `t = 0` vs `t = 100s`), matching behavioral separation under any common future event!
+    pub fn state_distance_with_bridges(
+        &self,
+        other: &Self,
+        bridges: &[ClockBridge],
+    ) -> Result<ExactRat, LatentError> {
         if self.spec != other.spec {
             return Err(LatentError::TensorShape {
                 detail: "cannot compare LatentStates with distinct ArchSpecs".to_owned(),
             });
         }
         let mut total = l2_distance(&self.streams.market_factor, &other.streams.market_factor)?;
+        total += instant_behavioral_distance(
+            self.streams.last_global_instant.as_ref(),
+            other.streams.last_global_instant.as_ref(),
+            bridges,
+        );
         let zero_z = vec![0.0f32; self.spec.d_z];
 
-        // Compare subject stream latents across the union of tracked subjects.
+        // Compare subject stream latents, uncertainty, price hints, and bridged instants across union.
         let mut all_subjects: BTreeSet<&SubjectId> = BTreeSet::new();
         for s in self.streams.subjects.keys() {
             all_subjects.insert(s);
@@ -283,21 +327,23 @@ impl LatentState {
             all_subjects.insert(s);
         }
         for s in all_subjects {
-            let (a, va, pa) = match self.streams.subjects.get(s) {
+            let (a, va, pa, ia) = match self.streams.subjects.get(s) {
                 Some(st) => (
                     st.latent.as_slice(),
                     st.uncertainty_var.as_slice(),
                     st.last_price_hint,
+                    st.last_instant.as_ref(),
                 ),
-                None => (zero_z.as_slice(), zero_z.as_slice(), None),
+                None => (zero_z.as_slice(), zero_z.as_slice(), None, None),
             };
-            let (b, vb, pb) = match other.streams.subjects.get(s) {
+            let (b, vb, pb, ib) = match other.streams.subjects.get(s) {
                 Some(st) => (
                     st.latent.as_slice(),
                     st.uncertainty_var.as_slice(),
                     st.last_price_hint,
+                    st.last_instant.as_ref(),
                 ),
-                None => (zero_z.as_slice(), zero_z.as_slice(), None),
+                None => (zero_z.as_slice(), zero_z.as_slice(), None, None),
             };
             total += l2_distance(a, b)?;
             total += l2_distance(va, vb)?;
@@ -306,6 +352,7 @@ impl LatentState {
                 (Some(_), None) | (None, Some(_)) => 1.0,
                 (None, None) => 0.0,
             };
+            total += instant_behavioral_distance(ia, ib, bridges);
         }
 
         // Compare active corpus source vectors across the union of source bindings.
@@ -329,6 +376,54 @@ impl LatentState {
         }
 
         f32_to_exact_rat(total, 1_000_000)
+    }
+}
+
+/// Symmetric clock-bridge-aware behavioral distance between two optional [`Instant`]s:
+/// `0.0` iff both are `None` or `compare_instants` yields `ExactEqual`; strictly `> 0.0` for any
+/// positive bridged separation, precision overlap discrepancy, or unbridged domain mismatch.
+fn instant_behavioral_distance(
+    a: Option<&Instant>,
+    b: Option<&Instant>,
+    bridges: &[ClockBridge],
+) -> f32 {
+    match (a, b) {
+        (None, None) => 0.0,
+        (Some(_), None) | (None, Some(_)) => 1.0,
+        (Some(lhs), Some(rhs)) => match compare_instants(lhs, rhs, bridges) {
+            TemporalOrder::ExactEqual { .. } => 0.0,
+            TemporalOrder::StrictlyBefore {
+                min_gap_ns,
+                max_gap_ns,
+                ..
+            }
+            | TemporalOrder::StrictlyAfter {
+                min_gap_ns,
+                max_gap_ns,
+                ..
+            } => {
+                let min_s = i128_to_f32(min_gap_ns.max(0)) / 1e9;
+                let max_s = i128_to_f32(max_gap_ns.max(min_gap_ns)) / 1e9;
+                let mid_s = 0.5 * (min_s + max_s);
+                let width_s = (max_s - min_s).max(0.0);
+                // Ensure any positive nanosecond gap yields a strictly positive finite float distance.
+                let raw = mid_s.ln_1p() + width_s.ln_1p();
+                if raw > 0.0 {
+                    raw
+                } else {
+                    1e-6
+                }
+            }
+            TemporalOrder::BoundedOverlap {
+                min_diff_ns,
+                max_diff_ns,
+                ..
+            } => {
+                let width_s = i128_to_f32((max_diff_ns - min_diff_ns).max(0)) / 1e9;
+                width_s.ln_1p()
+            }
+            TemporalOrder::Uncomparable { .. } => 1.0,
+        },
     }
 }
 

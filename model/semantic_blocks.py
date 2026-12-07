@@ -1,31 +1,180 @@
-"""Real pretrained semantic text backbones for `S_t` (ZERO hashed n-grams!):
-1. Local CoreML-accelerated `bge-small-en-v1.5` 33M-param transformer ONNX (`384`-d block vectors)
-   with an exact pure-Python WordPiece tokenizer over `tokenizer.json`;
-2. Desk-native hosted System One (`bison-1` / `groundhog-1`) client matching the Baseten
-   `POST /v1/systemone` wire protocol with canonical request/reply SHA-256 digests and explicit
-   spend authorization gate (NEVER logs or prints `BASETEN_API_KEY`).
+"""Lossless, variable-length pretrained semantic text backbone for `S_t` (ZERO hashed n-grams,
+ZERO `max_blocks` truncation cap, ZERO live network HTTP I/O!).
+
+1. Byte-exact lossless UTF-8 span chunker (`extract_utf8_block_spans`) matching
+   `rust/reading/src/passage.rs::extract_block_spans` — every byte of arbitrarily long
+   rulebooks, legal filings, prospectuses, and amendments is covered verbatim (late void,
+   discretion, and escalation clauses are NEVER truncated!);
+2. Pure-Python WordPiece tokenizer (`WordPieceTokenizer`) emitting unbounded variable-length
+   token blocks covering 100% of tokens with zero `max_blocks` cap;
+3. Native Apple Silicon Metal GPU (`mlx`) `bge-small-en-v1.5` (33M-param 12-layer BERT-small)
+   encoder computing canonical `output_blocks_digest` and `transform_digest` byte-for-byte
+   identical to `rust/latent/src/engine.rs::BoundSemanticBlocks`.
+
+Taped `SystemOneReply` judgments enter strictly through `PermittedTransitionBatch` records
+exported by `rust/dataset` (protocol workers in `wire`/`desk` own network I/O).
 """
 from __future__ import annotations
 
 import hashlib
 import json
-import os
+import struct
 import time
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-DEFAULT_BGE_DIR = Path("/Users/owenwassmer/dev/semarb/data/models/bge-small-en-v1.5")
-SYSTEMONE_URL = "https://inference.baseten.co/v1/systemone"
-SYSTEMONE_MODELS = {
-    "bison": "decision-models/baseten-bison-latest",
-    "groundhog": "decision-models/baseten-groundhog-latest",
-}
+def resolve_default_bge_dir() -> Path:
+    """Resolve local `bge-small-en-v1.5` directory from `SEMARB_BGE_DIR` or repo-relative paths
+    (ZERO hardcoded username/machine paths!)."""
+    import os
+
+    env_dir = os.environ.get("SEMARB_BGE_DIR")
+    if env_dir:
+        return Path(env_dir)
+    repo_root = Path(__file__).resolve().parent.parent
+    local = repo_root / "data/models/bge-small-en-v1.5"
+    if local.exists():
+        return local
+    sibling = repo_root.parent / "semarb/data/models/bge-small-en-v1.5"
+    if sibling.exists():
+        return sibling
+    return local
+
+
+DEFAULT_BGE_DIR = resolve_default_bge_dir()
+
+
+@dataclass(frozen=True)
+class Utf8BlockSpan:
+    """One lossless UTF-8 byte-span slice matching `rust/reading/src/passage.rs::Passage`."""
+
+    start_byte: int
+    end_byte: int
+    text: str
+
+
+def unitize_lossless_utf8(text: str) -> list[Utf8BlockSpan]:
+    """Lossless zero-regex byte-span unitizer matching `reading::passage::unitize_lossless`.
+
+    Splits along newline runs (`\\n+`) without dropping or altering a single byte:
+    `"".join(s.text for s in unitize_lossless_utf8(text)) == text` always holds!
+    """
+    raw = text.encode("utf-8")
+    if not raw:
+        return []
+    spans: list[Utf8BlockSpan] = []
+    start = 0
+    i = 0
+    n = len(raw)
+    while i < n:
+        if raw[i] == 0x0A:
+            end = i + 1
+            while end < n and raw[end] == 0x0A:
+                end += 1
+            spans.append(Utf8BlockSpan(start, end, raw[start:end].decode("utf-8")))
+            start = end
+            i = end
+        else:
+            i += 1
+    if start < n:
+        spans.append(Utf8BlockSpan(start, n, raw[start:n].decode("utf-8")))
+    return spans
+
+
+def _is_utf8_char_boundary(raw: bytes, idx: int) -> bool:
+    if idx == 0 or idx == len(raw):
+        return True
+    # UTF-8 continuation bytes have top two bits 10 (0x80..=0xBF).
+    return (raw[idx] & 0xC0) != 0x80
+
+
+def extract_utf8_block_spans(text: str, target_block_bytes: int = 512) -> list[Utf8BlockSpan]:
+    """Lossless variable-length UTF-8 block span extractor with ZERO `max_blocks` cap!
+
+    Exact byte-for-byte mirror of `rust/reading/src/passage.rs::extract_block_spans`:
+    groups consecutive `unitize_lossless_utf8` spans up to `target_block_bytes` and splits
+    any individual line exceeding `target_block_bytes` strictly on UTF-8 character boundaries.
+    """
+    if target_block_bytes <= 0:
+        raise ValueError("extract_utf8_block_spans requires target_block_bytes > 0")
+    raw = text.encode("utf-8")
+    if not raw:
+        return []
+
+    unit_spans = unitize_lossless_utf8(text)
+    blocks: list[Utf8BlockSpan] = []
+    cur_start: int | None = None
+    cur_end = 0
+
+    for span in unit_spans:
+        s, e = span.start_byte, span.end_byte
+        length = e - s
+        if length > target_block_bytes:
+            if cur_start is not None:
+                blocks.append(
+                    Utf8BlockSpan(cur_start, cur_end, raw[cur_start:cur_end].decode("utf-8"))
+                )
+                cur_start = None
+            pos = s
+            while pos < e:
+                next_end = min(pos + target_block_bytes, e)
+                while next_end > pos and not _is_utf8_char_boundary(raw, next_end):
+                    next_end -= 1
+                if next_end == pos:
+                    step = pos + 1
+                    while step < e and not _is_utf8_char_boundary(raw, step):
+                        step += 1
+                    next_end = step
+                blocks.append(Utf8BlockSpan(pos, next_end, raw[pos:next_end].decode("utf-8")))
+                pos = next_end
+        else:
+            if cur_start is None:
+                cur_start = s
+                cur_end = e
+            elif e - cur_start <= target_block_bytes:
+                cur_end = e
+            else:
+                blocks.append(
+                    Utf8BlockSpan(cur_start, cur_end, raw[cur_start:cur_end].decode("utf-8"))
+                )
+                cur_start = s
+                cur_end = e
+
+    if cur_start is not None:
+        blocks.append(Utf8BlockSpan(cur_start, cur_end, raw[cur_start:cur_end].decode("utf-8")))
+    return blocks
+
+
+def compute_blocks_digest(blocks: np.ndarray) -> str:
+    """Canonical SHA-256 hex digest matching `rust/latent/src/engine.rs::BoundSemanticBlocks::compute_blocks_digest`."""
+    arr = np.ascontiguousarray(np.asarray(blocks, dtype="<f4"))
+    if arr.ndim != 2 or arr.shape[0] == 0:
+        raise ValueError(f"Expected non-empty 2D float32 block matrix, got shape {arr.shape}")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("Semantic blocks contain non-finite coordinates")
+    h = hashlib.sha256()
+    h.update(b"semarb/semantic_blocks/v1\0")
+    h.update(struct.pack("<Q", int(arr.shape[0])))
+    for row in arr:
+        h.update(struct.pack("<Q", int(row.shape[0])))
+        h.update(row.tobytes())
+    return h.hexdigest()
+
+
+def compute_transform_digest(
+    encoder_digest_hex: str, payload_digest_hex: str, output_blocks_digest_hex: str
+) -> str:
+    """Canonical SHA-256 hex digest matching `BoundSemanticBlocks::compute_digest`."""
+    h = hashlib.sha256()
+    h.update(bytes.fromhex(encoder_digest_hex))
+    h.update(bytes.fromhex(payload_digest_hex))
+    h.update(bytes.fromhex(output_blocks_digest_hex))
+    return h.hexdigest()
 
 
 class WordPieceTokenizer:
@@ -45,7 +194,6 @@ class WordPieceTokenizer:
 
     @staticmethod
     def _basic_tokenize(text: str) -> list[str]:
-        # Standard BERT/BGE uncased normalization: strip accents + split whitespace & punctuation.
         norm = unicodedata.normalize("NFD", text.lower())
         cleaned = "".join(ch for ch in norm if unicodedata.category(ch) != "Mn")
         tokens: list[str] = []
@@ -95,9 +243,9 @@ class WordPieceTokenizer:
         *,
         max_tokens_per_block: int = 128,
         stride: int = 96,
-        max_blocks: int = 4,
     ) -> list[list[int]]:
-        """Split governing text into overlapping token blocks wrapped in `[CLS] ... [SEP]`."""
+        """Split governing text into variable-length overlapping `[CLS] ... [SEP]` token blocks
+        covering 100% of tokens with ZERO `max_blocks` cap!"""
         piece_ids: list[int] = []
         for tok in self._basic_tokenize(text):
             piece_ids.extend(self._wordpiece(tok))
@@ -106,13 +254,36 @@ class WordPieceTokenizer:
             return [[self.cls_id, self.sep_id]]
         blocks: list[list[int]] = []
         pos = 0
-        while pos < len(piece_ids) and len(blocks) < max_blocks:
+        step = max(1, min(stride, inner_cap))
+        while pos < len(piece_ids):
             chunk = piece_ids[pos : pos + inner_cap]
             blocks.append([self.cls_id, *chunk, self.sep_id])
             if pos + inner_cap >= len(piece_ids):
                 break
-            pos += min(stride, inner_cap)
+            pos += step
         return blocks
+
+    def encode_lossless_span_blocks(
+        self,
+        text: str,
+        *,
+        target_block_bytes: int = 512,
+        max_tokens_per_block: int = 128,
+        stride: int = 96,
+    ) -> tuple[list[Utf8BlockSpan], list[list[int]]]:
+        """Extract lossless UTF-8 spans (matching `reading::passage::extract_block_spans`) and
+        tokenize EVERY span completely into variable-length `[CLS] ... [SEP]` token blocks."""
+        spans = extract_utf8_block_spans(text, target_block_bytes=target_block_bytes)
+        if not spans:
+            return [], [[self.cls_id, self.sep_id]]
+        out_blocks: list[list[int]] = []
+        for sp in spans:
+            out_blocks.extend(
+                self.encode_blocks(
+                    sp.text, max_tokens_per_block=max_tokens_per_block, stride=stride
+                )
+            )
+        return spans, out_blocks
 
 
 def _iter_pb_fields(buf: bytes, start: int = 0, end: int | None = None):
@@ -219,17 +390,23 @@ def _mlx_bert_layernorm(x: mx.array, w: mx.array, b: mx.array) -> mx.array:
 class BgeSemanticBlockEncoder:
     """Apple Silicon Metal GPU (`mlx`) `bge-small-en-v1.5` (33M-param 12-layer BERT-small) encoder.
 
-    Loads the exact 149 fp16 tensors verbatim from pinned `model_optimized.onnx` and executes
-    fused Flash-SDPA (`mx.fast.scaled_dot_product_attention`) natively on Metal GPU:
-    - Verified `cosine > 0.999998`, `max_abs_diff < 2.5e-4` against ONNX Runtime CPU reference!
-    - ~30x faster than CoreML ONNX on dynamic sequence lengths (`~70s` vs `2,116s` for 22,700 blocks)!
+    Produces unbounded variable-length `[K_i, 384]` float32 block matrices covering 100% of every
+    admitted governing text with ZERO `max_blocks` cap, and exposes a pinned cryptographic
+    `encoder_digest` matching `rust/latent/src/engine.rs::BoundSemanticBlocks`.
     """
 
     def __init__(self, model_dir: Path = DEFAULT_BGE_DIR) -> None:
         self.model_dir = Path(model_dir)
-        self.tokenizer = WordPieceTokenizer(self.model_dir / "tokenizer.json")
-        self._w = _load_bge_fp16_weights_to_mlx(self.model_dir / "model_optimized.onnx")
-        self._cache: dict[str, np.ndarray] = {}
+        tok_path = self.model_dir / "tokenizer.json"
+        onnx_path = self.model_dir / "model_optimized.onnx"
+        self.tokenizer = WordPieceTokenizer(tok_path)
+        self._w = _load_bge_fp16_weights_to_mlx(onnx_path)
+        self._cache: dict[tuple[str, int, int, int], np.ndarray] = {}
+        h = hashlib.sha256()
+        h.update(b"semarb/bge-small-en-v1.5/mlx-lossless-v1\0")
+        h.update(hashlib.sha256(tok_path.read_bytes()).digest())
+        h.update(hashlib.sha256(onnx_path.read_bytes()).digest())
+        self.encoder_digest: str = h.hexdigest()
 
     def _forward_mlx(self, input_ids: mx.array, attn_mask: mx.array) -> mx.array:
         W = self._w
@@ -244,7 +421,7 @@ class BgeSemanticBlockEncoder:
             x, W["embeddings.LayerNorm.weight"], W["embeddings.LayerNorm.bias"]
         )
         mask = ((1.0 - attn_mask.astype(mx.float32)) * -1e4).astype(mx.float16)[:, None, None, :]
-        scale = float(1.0 / (32.0**0.5))  # 12 heads x 32 dim = 384!
+        scale = float(1.0 / (32.0**0.5))
         for i in range(12):
             qkv = mx.matmul(x, W[f"Attention_{i}_qkv_weight"]) + W[f"Attention_{i}_qkv_bias"]
             q, k, v = mx.split(qkv, 3, axis=-1)
@@ -299,45 +476,57 @@ class BgeSemanticBlockEncoder:
         self,
         text: str,
         *,
+        target_block_bytes: int = 512,
         max_tokens_per_block: int = 128,
-        max_blocks: int = 3,
+        stride: int = 96,
     ) -> np.ndarray:
-        """Return cached `[K, 384]` float32 semantic block matrix for `text`."""
-        key = hashlib.sha256(text.encode("utf-8")).hexdigest()
-        cached = self._cache.get(key)
+        """Return cached variable-length `[K, 384]` float32 semantic block matrix covering 100%
+        of `text` (ZERO `max_blocks` cap!)."""
+        payload_digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        cache_key = (payload_digest, target_block_bytes, max_tokens_per_block, stride)
+        cached = self._cache.get(cache_key)
         if cached is not None:
             return cached
-        blocks = self.tokenizer.encode_blocks(
-            text, max_tokens_per_block=max_tokens_per_block, max_blocks=max_blocks
+        _, blocks = self.tokenizer.encode_lossless_span_blocks(
+            text,
+            target_block_bytes=target_block_bytes,
+            max_tokens_per_block=max_tokens_per_block,
+            stride=stride,
         )
         vecs = self.embed_token_blocks(blocks)
-        self._cache[key] = vecs
+        self._cache[cache_key] = vecs
         return vecs
 
     def encode_many_texts(
         self,
         texts: list[str],
         *,
-        max_tokens_per_block: int = 96,
-        max_blocks: int = 2,
+        target_block_bytes: int = 512,
+        max_tokens_per_block: int = 128,
+        stride: int = 96,
         batch_size: int = 256,
     ) -> dict[str, np.ndarray]:
-        """Batch-encode many governing texts cleanly on Metal GPU, deduplicating by SHA-256."""
-        pending_spans: list[tuple[str, int, int]] = []
+        """Batch-encode arbitrarily long governing texts cleanly on Metal GPU with ZERO
+        `max_blocks` truncation cap, deduplicating by exact UTF-8 SHA-256."""
+        pending_spans: list[tuple[tuple[str, int, int, int], int, int]] = []
         flat_blocks: list[list[int]] = []
-        seen_pending: set[str] = set()
+        seen_pending: set[tuple[str, int, int, int]] = set()
 
         for text in texts:
-            key = hashlib.sha256(text.encode("utf-8")).hexdigest()
-            if key in self._cache or key in seen_pending:
+            payload_digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            ckey = (payload_digest, target_block_bytes, max_tokens_per_block, stride)
+            if ckey in self._cache or ckey in seen_pending:
                 continue
-            seen_pending.add(key)
-            blocks = self.tokenizer.encode_blocks(
-                text, max_tokens_per_block=max_tokens_per_block, max_blocks=max_blocks
+            seen_pending.add(ckey)
+            _, blocks = self.tokenizer.encode_lossless_span_blocks(
+                text,
+                target_block_bytes=target_block_bytes,
+                max_tokens_per_block=max_tokens_per_block,
+                stride=stride,
             )
             start = len(flat_blocks)
             flat_blocks.extend(blocks)
-            pending_spans.append((key, start, len(flat_blocks)))
+            pending_spans.append((ckey, start, len(flat_blocks)))
 
         if flat_blocks:
             t0 = time.perf_counter()
@@ -353,80 +542,11 @@ class BgeSemanticBlockEncoder:
                         flush=True,
                     )
             stacked = np.concatenate(all_vecs, axis=0)
-            for key, start, end in pending_spans:
-                self._cache[key] = stacked[start:end]
+            for ckey, start, end in pending_spans:
+                self._cache[ckey] = stacked[start:end]
 
-        return {
-            hashlib.sha256(t.encode("utf-8")).hexdigest(): self._cache[
-                hashlib.sha256(t.encode("utf-8")).hexdigest()
-            ]
-            for t in texts
-        }
-
-
-@dataclass(frozen=True)
-class RecordedSystemOneReply:
-    model_slug: str
-    deployment_version: str | None
-    request_digest: str
-    reply_digest: str
-    answers: dict[str, Any]
-    input_tokens: int
-
-
-class DeskSystemOneClient:
-    """Desk-native recorded client for hosted Baseten System One (`bison-1` / `groundhog-1`).
-
-    Requires explicit `authorize_spend=True` for any live network request; reads `BASETEN_API_KEY`
-    strictly at call time from environment or `~/dev/scenario-ledger/.env` without logging it.
-    """
-
-    def __init__(self, *, authorize_spend: bool = False, timeout_s: float = 60.0) -> None:
-        self.authorize_spend = authorize_spend
-        self.timeout_s = timeout_s
-
-    @staticmethod
-    def _load_api_key() -> str:
-        val = os.environ.get("BASETEN_API_KEY")
-        if val:
-            return val.strip()
-        env_path = Path.home() / "dev/scenario-ledger/.env"
-        if env_path.exists():
-            for line in env_path.read_text(encoding="utf-8").splitlines():
-                s = line.strip()
-                if s.startswith("BASETEN_API_KEY="):
-                    return s.split("=", 1)[1].strip().strip('"').strip("'")
-        raise RuntimeError("BASETEN_API_KEY not present in env or ~/dev/scenario-ledger/.env")
-
-    def ask(
-        self,
-        model: str,
-        state_text: str,
-        questions: dict[str, dict[str, Any]],
-    ) -> RecordedSystemOneReply:
-        if not self.authorize_spend:
-            raise PermissionError(
-                "Hosted System One call refused: explicit authorize_spend=True required"
-            )
-        import httpx
-
-        slug = SYSTEMONE_MODELS[model]
-        body = {"model": slug, "state": state_text, "questions": questions}
-        req_bytes = json.dumps(body, ensure_ascii=False, sort_keys=True).encode("utf-8")
-        req_digest = hashlib.sha256(req_bytes).hexdigest()
-
-        headers = {"Authorization": f"Bearer {self._load_api_key()}"}
-        with httpx.Client(timeout=self.timeout_s) as client:
-            resp = client.post(SYSTEMONE_URL, json=body, headers=headers)
-            resp.raise_for_status()
-            raw_reply = resp.content
-            data = resp.json()
-        usage = data.get("usage") or {}
-        return RecordedSystemOneReply(
-            model_slug=slug,
-            deployment_version=resp.headers.get("x-baseten-model-version-id"),
-            request_digest=req_digest,
-            reply_digest=hashlib.sha256(raw_reply).hexdigest(),
-            answers=data.get("answers") or {},
-            input_tokens=int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0),
-        )
+        result: dict[str, np.ndarray] = {}
+        for t in texts:
+            pd = hashlib.sha256(t.encode("utf-8")).hexdigest()
+            result[pd] = self._cache[(pd, target_block_bytes, max_tokens_per_block, stride)]
+        return result

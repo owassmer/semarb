@@ -398,8 +398,7 @@ fn hash_content(h: &mut Sha256, content: &AssertionContent) {
             hash_str(h, unit);
         }
         AssertionContent::OrderBookLevel { side, price, size } => {
-            h.update([3u8]);
-            hash_str(h, side);
+            h.update([3u8, side.as_tag()]);
             hash_rat(h, *price);
             hash_rat(h, *size);
         }
@@ -413,10 +412,7 @@ fn hash_content(h: &mut Sha256, content: &AssertionContent) {
             hash_rat(h, *size);
             match aggressor_side {
                 None => h.update([0u8]),
-                Some(s) => {
-                    h.update([1u8]);
-                    hash_str(h, s);
-                }
+                Some(s) => h.update([1u8, s.as_tag()]),
             }
         }
         AssertionContent::CoverageUpdate {

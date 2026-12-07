@@ -7,13 +7,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
+use dataset::clock::{ClockDomain, Instant, TimePrecision};
 use dataset::coverage::CoverageClaimId;
-use dataset::objects::{Dataset, SubjectId};
+use dataset::evaluator::{
+    AssertionContent, EstablishedAssertion, EvaluatedPermittedQuery, PermittedAssertionView,
+    PermittedCensoring, PermittedCoverageSummary, PermittedSupport, PosingProposal, PosingRule,
+    ProvenanceStratum, RawRecordEvaluator, RestrictedAssessor,
+};
+use dataset::fold::Fold;
+use dataset::objects::{Dataset, OpenPremise, SubjectId};
 use dataset::rat::ExactRat;
+use dataset::DatasetError;
 use reading::bilattice::{ev_merge, norm_merge, override_with, EpistemicValue};
 use reading::client::{
-    leaf_judgment_from_reply, DecisionModelTransport, FramingConservativity, JudgmentPublication,
-    RecordedModelReply, RecordedModelRequest, WellPosedQuestion,
+    leaf_judgment_from_taped_reply, FramingConservativity, JudgmentPublication, RecordedModelReply,
+    WellPosedQuestion,
 };
 use reading::closure::{
     bi_closure, pull_only_closure, viterbi_reachability, DbspClosureIndex, DependencyGraph,
@@ -22,29 +30,52 @@ use reading::closure::{
 use reading::compose::{
     evaluate_credal_choices, frechet_and, frechet_or, kleene_and, kleene_not, kleene_or,
     CashCompletionCorrespondence, CashCompletionWorld, FiniteCredalFamily, Kleene3,
-    TextDisposition,
+    TableBracketGrade, TextDisposition,
 };
 use reading::passage::{
-    unitize_lossless, PayloadStore, SourceBindingMap, SourceStatus, SourceVersionBinding,
-    WriterScopedSourceId,
+    extract_block_spans, unitize_lossless, PayloadStore, SourceBindingMap, SourceStatus,
+    SourceVersionBinding, WriterScopedSourceId,
 };
 use reading::tail::{
-    evaluate_tail_decisiveness, JointTighteningWitness, OmittedInfluenceCertificate,
-    OmittedInfluenceEvent, OutcomeBracket, ScoutSignal, TailDecision,
+    evaluate_tail_decisiveness, OmittedInfluenceCertificate, OmittedInfluenceEvent, OutcomeBracket,
+    ProvenanceAtom, ScoutSignal, TailDecision,
 };
 use reading::ReadingError;
-use tape::record::{Cut, Digest, Identity, Record, Run, RunId, Seq, Stamp, What};
+use tape::record::{
+    Carried, Cut, Digest, Frame, Identity, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What,
+};
 
 fn rat(n: i128, d: i128) -> ExactRat {
     ExactRat::new(n, d).expect("valid rational")
 }
 
+fn repo_doc_path(rel: &str) -> std::path::PathBuf {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let local = manifest_dir
+        .parent()
+        .expect("rust/")
+        .parent()
+        .expect("repo root")
+        .join(rel);
+    if local.exists() {
+        return local;
+    }
+    manifest_dir
+        .parent()
+        .expect("rust/")
+        .parent()
+        .expect("repo root")
+        .parent()
+        .expect("dev/")
+        .join("semarb")
+        .join(rel)
+}
+
 #[test]
 fn payload_store_collision_lossless_unitizer_and_148_real_kalshi_rule_variants() {
-    let rules_path = Path::new(
-        "/Users/owenwassmer/dev/semarb/docs/local/audits/code-review/scripts/148_baskets_verbatim_rules.txt",
-    );
-    let raw_text = fs::read_to_string(rules_path).expect("read 148_baskets_verbatim_rules.txt");
+    let rules_path =
+        repo_doc_path("docs/local/audits/code-review/scripts/148_baskets_verbatim_rules.txt");
+    let raw_text = fs::read_to_string(&rules_path).expect("read 148_baskets_verbatim_rules.txt");
 
     // Extract every `-- Variant ... --` real verbatim rule body across all 59 series.
     let mut variants: Vec<(String, String)> = Vec::new();
@@ -103,9 +134,39 @@ fn payload_store_collision_lossless_unitizer_and_148_real_kalshi_rule_variants()
             body.as_bytes(),
             "unitize_lossless MUST reconstruct real Kalshi rule body byte-for-byte!"
         );
+        // Variable-length lossless block extraction with ZERO max_blocks cap:
+        let blocks = extract_block_spans(&payloads, &b, 128).expect("extract_block_spans");
+        assert!(!blocks.is_empty());
+        let mut block_reconstructed = String::new();
+        for blk in &blocks {
+            block_reconstructed.push_str(blk.text(&payloads).expect("block text"));
+        }
+        assert_eq!(
+            block_reconstructed.as_bytes(),
+            body.as_bytes(),
+            "extract_block_spans MUST cover 100% of bytes with zero max_blocks truncation!"
+        );
         bindings_fwd.upsert(b.clone(), &payloads).expect("upsert");
         binding_list.push(b);
     }
+    // Verify long rule body produces arbitrarily many blocks (> 2, no K=2 cap!) and zero target fails:
+    let long_binding = binding_list
+        .iter()
+        .find(|b| {
+            payloads
+                .fetch_by_digest(b.payload_digest)
+                .expect("bytes")
+                .len()
+                > 600
+        })
+        .expect("at least one real Kalshi rule > 600 bytes");
+    let many_blocks = extract_block_spans(&payloads, long_binding, 128).expect("many blocks");
+    assert!(
+        many_blocks.len() >= 5,
+        "long rulebook must emit >=5 blocks without truncation, got {}",
+        many_blocks.len()
+    );
+    assert!(extract_block_spans(&payloads, long_binding, 0).is_err());
 
     // 2. Permutation invariance across reverse & strided insertion orders (`Eq4` corpus set).
     let expected_digest = bindings_fwd.state_digest();
@@ -181,17 +242,6 @@ fn payload_store_collision_lossless_unitizer_and_148_real_kalshi_rule_variants()
         dual_map.get(&id_b).expect("b").status,
         SourceStatus::Active,
         "withdrawing binding A MUST NOT affect binding B sharing identical bytes!"
-    );
-
-    // 4. Sierra §4 control: Explicit digest collision refusal when distinct bytes share a digest!
-    let mut col_store = PayloadStore::new();
-    let d = Digest::of(b"payload-1");
-    col_store
-        .admit_with_explicit_digest_for_collision_control(d, b"payload-1".to_vec())
-        .expect("first ok");
-    assert_eq!(
-        col_store.admit_with_explicit_digest_for_collision_control(d, b"payload-2".to_vec()),
-        Err(ReadingError::DigestCollision { digest: d })
     );
 }
 
@@ -302,7 +352,7 @@ fn bidirectional_closure_incoming_push_coverage_viterbi_and_dbsp() {
     let mut graph_v2 = graph.clone();
     graph_v2.add_push(emergency_notice.clone(), control.clone());
     let mut changed = BTreeSet::new();
-    changed.insert(control);
+    changed.insert(control.clone());
     let report = dbsp.apply_delta(&changed, &graph_v2, &full_cov, false, |c| {
         c.closed_nodes.len()
     });
@@ -311,9 +361,32 @@ fn bidirectional_closure_incoming_push_coverage_viterbi_and_dbsp() {
         report.preserved_zero_work_questions,
         vec!["q_unrelated".to_owned()]
     );
-    let cold_combo = bi_closure(&graph_v2, &[combo], full_cov);
+    let cold_combo = bi_closure(&graph_v2, std::slice::from_ref(&combo), full_cov.clone());
     assert_eq!(dbsp.get("q_combo").expect("q_combo").0, &cold_combo);
     assert_eq!(*dbsp.get("q_combo").expect("q_combo").1, 5);
+
+    // 7. Cyclic edge removal invalidation via `apply_edge_delta` matches cold `bi_closure` bit-for-bit!
+    let mut graph_v3 = graph_v2.clone();
+    graph_v3.remove_push(&emergency_notice, &control);
+    let rem_report = dbsp.apply_edge_delta(
+        &BTreeSet::new(),
+        &[],
+        &[],
+        &[],
+        &[(emergency_notice, control)],
+        &graph_v3,
+        &full_cov,
+        false,
+        |c| c.closed_nodes.len(),
+    );
+    assert_eq!(rem_report.recomputed_questions, vec!["q_combo".to_owned()]);
+    assert_eq!(
+        rem_report.preserved_zero_work_questions,
+        vec!["q_unrelated".to_owned()]
+    );
+    let cold_combo_v3 = bi_closure(&graph_v3, &[combo], full_cov);
+    assert_eq!(dbsp.get("q_combo").expect("q_combo").0, &cold_combo_v3);
+    assert_eq!(*dbsp.get("q_combo").expect("q_combo").1, 4);
 }
 
 #[test]
@@ -328,94 +401,158 @@ fn premised_tail_widening_scout_separation_and_joint_provenance_tightening() {
         OutcomeBracket::new(rat(2, 10), rat(3, 10)).expect("ok"),
     );
 
+    let unacq_3: BTreeSet<String> = ["clause-1", "clause-2", "clause-3"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let unacq_2: BTreeSet<String> = ["clause-1", "clause-2"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
     // 1. Sierra §4 control: Scout signals alone cannot license a tail bound; unacquired passages
-    //    with `certificate = None` stay `UnboundedOmittedInfluence`!
+    //    with `certificate = None` stay `UnboundedOmittedInfluence` naming every uncovered key!
     let _scout = ScoutSignal {
         passage_key: "clause-99".to_owned(),
         priority_score: rat(1, 100),
     };
-    let unbounded = evaluate_tail_decisiveness(&brackets, 3, None, "fetch 3 unread clauses")
+    let unbounded = evaluate_tail_decisiveness(&brackets, &unacq_3, None, "fetch 3 unread clauses")
         .expect("unbounded");
     assert!(matches!(
         unbounded,
         TailDecision::UnboundedOmittedInfluence {
-            unacquired_count: 3,
+            ref uncovered_passages,
             ..
-        }
+        } if uncovered_passages.len() == 3
     ));
 
-    // 2. Certificate without `covers_difference_event = true` is REFUSED!
+    // 2. Certificate without `covers_difference_event = true` or with empty covering atoms is REFUSED!
+    let atom_small = ProvenanceAtom::new("atom:small", rat(1, 20), "family:v1").expect("atom");
     assert!(matches!(
-        OmittedInfluenceCertificate::new(
-            vec![OmittedInfluenceEvent {
-                event_id: "e1".to_owned(),
-                covers_difference_event: false,
-                max_prob_in_admitted_family: rat(1, 20),
-                law_family_ref: "family:v1".to_owned(),
-            }],
-            None,
-        ),
+        OmittedInfluenceCertificate::new(vec![OmittedInfluenceEvent {
+            event_id: "e1".to_owned(),
+            covers_difference_event: false,
+            covered_passages: unacq_2.clone(),
+            covering_atoms: vec![atom_small.clone()],
+        }]),
+        Err(ReadingError::UnlicensedOmittedInfluence { .. })
+    ));
+    assert!(matches!(
+        OmittedInfluenceCertificate::new(vec![OmittedInfluenceEvent {
+            event_id: "e-empty-atoms".to_owned(),
+            covers_difference_event: true,
+            covered_passages: unacq_2.clone(),
+            covering_atoms: Vec::new(),
+        }]),
         Err(ReadingError::UnlicensedOmittedInfluence { .. })
     ));
 
-    // 3. Union bound = 1/4 => 2 * eps = 1/2 >= raw_gap (7/10 - 3/10 = 4/10) => Indecisive!
-    let evs = vec![
+    // 3. Sierra a399a10 §3 disjoint equal-mass control: two disjoint atoms `{a1: 1/2}` and `{a2: 1/2}`
+    //    MUST yield constructive bound `min(1, 1/2 + 1/2) = 1` — IMPOSSIBLE to claim `1/2`!
+    let a1 = ProvenanceAtom::new("atom:disjoint_1", rat(1, 2), "family:v1").expect("a1");
+    let a2 = ProvenanceAtom::new("atom:disjoint_2", rat(1, 2), "family:v1").expect("a2");
+    let disjoint_cert = OmittedInfluenceCertificate::new(vec![
+        OmittedInfluenceEvent {
+            event_id: "d1".to_owned(),
+            covers_difference_event: true,
+            covered_passages: ["clause-1"].into_iter().map(str::to_owned).collect(),
+            covering_atoms: vec![a1],
+        },
+        OmittedInfluenceEvent {
+            event_id: "d2".to_owned(),
+            covers_difference_event: true,
+            covered_passages: ["clause-2"].into_iter().map(str::to_owned).collect(),
+            covering_atoms: vec![a2],
+        },
+    ])
+    .expect("disjoint cert");
+    assert_eq!(disjoint_cert.omitted_mass_bound(), ExactRat::ONE);
+    assert_eq!(disjoint_cert.union_bound(), ExactRat::ONE);
+    assert_eq!(disjoint_cert.unique_atom_count(), 2);
+
+    // 4. Disjoint atoms `3/20` and `2/20`: constructive bound = `5/20 = 1/4` => `2*eps = 1/2 >= gap 4/10` -> Indecisive!
+    let u1_atom = ProvenanceAtom::new("atom:u1", rat(3, 20), "family:v1").expect("u1");
+    let u2_atom = ProvenanceAtom::new("atom:u2", rat(2, 20), "family:v1").expect("u2");
+    let cert_union = OmittedInfluenceCertificate::new(vec![
         OmittedInfluenceEvent {
             event_id: "u1".to_owned(),
             covers_difference_event: true,
-            max_prob_in_admitted_family: rat(3, 20),
-            law_family_ref: "family:v1".to_owned(),
+            covered_passages: ["clause-1"].into_iter().map(str::to_owned).collect(),
+            covering_atoms: vec![u1_atom.clone()],
         },
         OmittedInfluenceEvent {
             event_id: "u2".to_owned(),
             covers_difference_event: true,
-            max_prob_in_admitted_family: rat(2, 20),
-            law_family_ref: "family:v1".to_owned(),
+            covered_passages: ["clause-2"].into_iter().map(str::to_owned).collect(),
+            covering_atoms: vec![u2_atom],
         },
-    ];
-    let cert_union = OmittedInfluenceCertificate::new(evs.clone(), None).expect("union cert");
+    ])
+    .expect("union cert");
+    assert_eq!(cert_union.omitted_mass_bound(), rat(1, 4));
     assert!(matches!(
-        evaluate_tail_decisiveness(&brackets, 2, Some(&cert_union), "fetch u1/u2").expect("eval"),
+        evaluate_tail_decisiveness(&brackets, &unacq_2, Some(&cert_union), "fetch u1/u2")
+            .expect("eval"),
         TailDecision::IndecisiveFetchMore { .. }
     ));
 
-    // 4. Sierra 4170bd1 §3 control: ANY sub-marginal joint bound (< max_marginal = 3/20) MUST be
-    //    refused by universal Fréchet law (zero boolean vacuity bypasses)!
+    // 5. Uncovered passage set check (`sierra-a399a10` §3): certificate covering `{clause-1, clause-2}`
+    //    MUST NOT widen over `{clause-1, clause-2, clause-3}` — returns exact uncovered `["clause-3"]`!
+    let partial_cov =
+        evaluate_tail_decisiveness(&brackets, &unacq_3, Some(&cert_union), "fetch missing")
+            .expect("partial");
     assert!(matches!(
-        OmittedInfluenceCertificate::new(
-            evs.clone(),
-            Some(JointTighteningWitness {
-                bound: ExactRat::ZERO,
-                law_family_ref: "family:v1".to_owned(),
-                proof_digest: Digest::of(b"unverified"),
-            })
-        ),
-        Err(ReadingError::UnlicensedOmittedInfluence { .. })
+        partial_cov,
+        TailDecision::UnboundedOmittedInfluence {
+            ref uncovered_passages,
+            ..
+        } if uncovered_passages == &vec!["clause-3".to_owned()]
     ));
+
+    // 6. Conflicting probabilities for the SAME shared atom_id across events MUST be refused!
+    let conflict_atom = ProvenanceAtom::new("atom:u1", rat(1, 20), "family:v1").expect("conflict");
     assert!(matches!(
-        OmittedInfluenceCertificate::new(
-            evs.clone(),
-            Some(JointTighteningWitness {
-                bound: rat(1, 20), // strictly < max_marginal = 3/20!
-                law_family_ref: "family:v1".to_owned(),
-                proof_digest: Digest::of(b"unverified-sub-marginal"),
-            })
-        ),
+        OmittedInfluenceCertificate::new(vec![
+            OmittedInfluenceEvent {
+                event_id: "c1".to_owned(),
+                covers_difference_event: true,
+                covered_passages: ["clause-1"].into_iter().map(str::to_owned).collect(),
+                covering_atoms: vec![u1_atom.clone()],
+            },
+            OmittedInfluenceEvent {
+                event_id: "c2".to_owned(),
+                covers_difference_event: true,
+                covered_passages: ["clause-2"].into_iter().map(str::to_owned).collect(),
+                covering_atoms: vec![conflict_atom],
+            },
+        ]),
         Err(ReadingError::UnlicensedOmittedInfluence { .. })
     ));
 
-    // 5. Tighter Fréchet-valid joint provenance bound `max_marginal(3/20) <= 3/20 < union(5/20)`: `2*eps = 3/10 < 4/10` => Decisive!
-    let cert_joint = OmittedInfluenceCertificate::new(
-        evs,
-        Some(JointTighteningWitness {
-            bound: rat(3, 20),
-            law_family_ref: "family:v1".to_owned(),
-            proof_digest: Digest::of(b"joint-provenance-proof-v1"),
-        }),
-    )
-    .expect("joint cert");
-    let dec =
-        evaluate_tail_decisiveness(&brackets, 2, Some(&cert_joint), "fetch u1/u2").expect("eval");
+    // 7. Constructive shared-provenance tightening (`provenanceEventStrictlyTighterThanUnionBound`):
+    //    BOTH events share ONE common provenance atom `atom:shared_amendment` (mass `3/20`) ->
+    //    naive Boole sum = `6/20`, constructive atom-union = `3/20`, `2*eps = 3/10 < 4/10` -> Decisive!
+    let shared_atom =
+        ProvenanceAtom::new("atom:shared_amendment", rat(3, 20), "family:v1").expect("shared");
+    let cert_shared = OmittedInfluenceCertificate::new(vec![
+        OmittedInfluenceEvent {
+            event_id: "s1".to_owned(),
+            covers_difference_event: true,
+            covered_passages: ["clause-1"].into_iter().map(str::to_owned).collect(),
+            covering_atoms: vec![shared_atom.clone()],
+        },
+        OmittedInfluenceEvent {
+            event_id: "s2".to_owned(),
+            covers_difference_event: true,
+            covered_passages: ["clause-2"].into_iter().map(str::to_owned).collect(),
+            covering_atoms: vec![shared_atom],
+        },
+    ])
+    .expect("shared cert");
+    assert_eq!(cert_shared.union_bound(), rat(6, 20));
+    assert_eq!(cert_shared.omitted_mass_bound(), rat(3, 20));
+    assert_eq!(cert_shared.unique_atom_count(), 1);
+    let dec = evaluate_tail_decisiveness(&brackets, &unacq_2, Some(&cert_shared), "fetch u1/u2")
+        .expect("eval");
     assert!(matches!(
         dec,
         TailDecision::Decisive {
@@ -567,6 +704,98 @@ fn kleene_frechet_credal_choices_and_real_148_kalshi_buy_baskets() {
     assert_eq!(sp_br.min_gross_payout, ExactRat::ZERO);
     assert_eq!(sp_br.max_gross_payout, rat(10, 1));
     assert_eq!(sp_br.table_net_floor, rat(1, 2));
+
+    // (c) Provenance-checked & closure-verified bracket (`evaluate_checked_provenance_bracket`):
+    //     checks active binding, admitted payload bytes, AND licensed closure!
+    let mut pstore = PayloadStore::new();
+    let pd = pstore
+        .admit(b"Call spread governing settlement terms.".to_vec())
+        .expect("admit");
+    let src_id = WriterScopedSourceId::new("occ", "XSP-CALL-TERMS", "v1");
+    let binding = SourceVersionBinding {
+        id: src_id.clone(),
+        payload_digest: pd,
+        valid_from: None,
+        valid_until: None,
+        precedence: 1,
+        status: SourceStatus::Active,
+        extraction_ref: None,
+        licensed_dependencies: Vec::new(),
+    };
+    let mut bmap = SourceBindingMap::new();
+    bmap.upsert(binding.clone(), &pstore).expect("upsert");
+    let cited = unitize_lossless(&pstore, &binding).expect("unitize");
+    let mut g = DependencyGraph::new();
+    g.add_node(src_id.clone());
+    let mut auths = BTreeSet::new();
+    auths.insert("occ".to_owned());
+    let ok_closure = bi_closure(
+        &g,
+        std::slice::from_ref(&src_id),
+        IncomingPushCoverage::Covered {
+            governing_authorities: auths,
+            coverage_claim_ids: vec![CoverageClaimId(1)],
+            permitted_step: 1,
+        },
+    );
+    let uncovered_closure = bi_closure(
+        &g,
+        std::slice::from_ref(&src_id),
+        IncomingPushCoverage::Uncovered {
+            missing_authorities: vec!["occ".to_owned()],
+            acquisition_job: "fetch occ notices".to_owned(),
+        },
+    );
+    let cited_corr = CashCompletionCorrespondence::new(
+        vec!["CALL_100".to_owned(), "CALL_110".to_owned()],
+        vec![
+            CashCompletionWorld {
+                world_id: "S_95".to_owned(),
+                payout_vector: vec![rat(0, 1), rat(0, 1)],
+                citing_passages: cited.clone(),
+            },
+            CashCompletionWorld {
+                world_id: "S_120".to_owned(),
+                payout_vector: vec![rat(20, 1), rat(10, 1)],
+                citing_passages: cited,
+            },
+        ],
+    )
+    .expect("cited corr");
+    let checked_br = cited_corr
+        .evaluate_checked_provenance_bracket(
+            &[rat(1, 1), rat(-1, 1)],
+            rat(-1, 2),
+            &pstore,
+            &bmap,
+            &ok_closure,
+        )
+        .expect("closure-verified bracket");
+    assert_eq!(
+        checked_br.grade,
+        TableBracketGrade::ClosureVerifiedTableOnly
+    );
+    // Uncovered closure MUST be refused:
+    assert!(cited_corr
+        .evaluate_checked_provenance_bracket(
+            &[rat(1, 1), rat(-1, 1)],
+            rat(-1, 2),
+            &pstore,
+            &bmap,
+            &uncovered_closure,
+        )
+        .is_err());
+    // Withdrawing the governing source MUST invalidate the checked bracket!
+    bmap.withdraw(&src_id, 2, "superseded").expect("withdraw");
+    assert!(cited_corr
+        .evaluate_checked_provenance_bracket(
+            &[rat(1, 1), rat(-1, 1)],
+            rat(-1, 2),
+            &pstore,
+            &bmap,
+            &ok_closure,
+        )
+        .is_err());
 }
 
 #[test]
@@ -586,71 +815,381 @@ fn well_posed_question_tie_preservation_and_authenticated_publication() {
         licensed_dependencies: Vec::new(),
     };
     let passages = unitize_lossless(&payloads, &binding).expect("passages");
+    let mut binding_map = SourceBindingMap::new();
+    binding_map
+        .upsert(binding.clone(), &payloads)
+        .expect("upsert binding");
 
-    // 1. Unverified framing without structural conservativity witness refused (`NonConservativeFraming`)!
-    assert!(matches!(
-        WellPosedQuestion::<String>::new(
-            "q-bad",
-            vec![SubjectId::new("kalshi.event", "KXRPRESPRIMARY-28NV")],
-            passages.clone(),
-            "exhaustiveness",
-            "Does one listed market resolve Yes?",
-            FramingConservativity::Unverified {
-                reason: "omits all-No admissible world from disposition space".to_owned(),
+    // Helper emitting a constitutive ontology-schema assertion strictly through `dataset::Fold`!
+    struct SchemaEval {
+        schema_tag: String,
+        canonical_bytes: Vec<u8>,
+        authority: String,
+        target: String,
+        stratum: ProvenanceStratum,
+    }
+    impl RawRecordEvaluator for SchemaEval {
+        fn version_digest(&self) -> Digest {
+            Digest::of(b"reading.schema_eval.v1")
+        }
+        fn evaluate_record(
+            &self,
+            record: &Record,
+            _run: Option<&Run>,
+            _stream: Option<&Opened>,
+            next_cut: Cut,
+        ) -> Result<Vec<EstablishedAssertion>, DatasetError> {
+            if !matches!(record.what, What::Received { .. }) {
+                return Ok(Vec::new());
+            }
+            Ok(vec![EstablishedAssertion {
+                record_seq: record.seq,
+                available_at: next_cut.next,
+                row_id: "ontology.schema.v1".to_owned(),
+                content: AssertionContent::StructuredSchema {
+                    schema_tag: self.schema_tag.clone(),
+                    canonical_bytes: self.canonical_bytes.clone(),
+                },
+                occurrence_id: None,
+                revision_key: None,
+                permitted_source_instant: None,
+                authority: self.authority.clone(),
+                target_mechanism_writer: self.target.clone(),
+                stratum: self.stratum,
+                lineage: vec!["ontology".to_owned()],
+                subject: SubjectId::new("kalshi.event", "KXRPRESPRIMARY-28NV"),
+                arrival: None,
+                releases_condition: None,
+            }])
+        }
+    }
+    struct DummyAssessor;
+    impl RestrictedAssessor for DummyAssessor {
+        fn assessor_digest(&self) -> Digest {
+            Digest::of(b"dummy.assessor")
+        }
+        fn assess_posing(
+            &self,
+            _posing: &PosingProposal,
+            _posing_permitted_step: u64,
+            _permitted_view: &PermittedAssertionView<'_>,
+            _permitted_coverage: &PermittedCoverageSummary,
+        ) -> Result<EvaluatedPermittedQuery, DatasetError> {
+            Ok(EvaluatedPermittedQuery {
+                support: PermittedSupport::Enclosure {
+                    lower: None,
+                    upper: None,
+                    compatible_values: None,
+                    open_premises: vec![OpenPremise {
+                        premise: "none".to_owned(),
+                        job: "none".to_owned(),
+                    }],
+                },
+                censoring: PermittedCensoring::Uncensored,
+                coverage_refs: Vec::new(),
+                evidence_projected_indices: Vec::new(),
+                authority_lineage: Vec::new(),
+            })
+        }
+    }
+    struct DummyPosingRule;
+    impl PosingRule for DummyPosingRule {
+        fn rule_id(&self) -> &str {
+            "dummy"
+        }
+        fn rule_version(&self) -> &str {
+            "1"
+        }
+        fn rule_digest(&self) -> Digest {
+            Digest::of(b"dummy.rule")
+        }
+        fn propose_posings(
+            &self,
+            _permitted_view: &PermittedAssertionView<'_>,
+            _next_posing_id: &mut u64,
+        ) -> Result<Vec<PosingProposal>, DatasetError> {
+            Ok(Vec::new())
+        }
+    }
+
+    let make_schema_assertion = |schema_tag: &str, authority: &str, target: &str| {
+        let ev = SchemaEval {
+            schema_tag: schema_tag.to_owned(),
+            canonical_bytes: b"MECE_DISPOSITION_SCHEMA_V1".to_vec(),
+            authority: authority.to_owned(),
+            target: target.to_owned(),
+            stratum: ProvenanceStratum::CorpusDecl,
+        };
+        let mut f = Fold::unrestricted(&ev, &DummyAssessor, &DummyPosingRule);
+        let recs = [
+            Record {
+                seq: Seq(0),
+                at: Stamp {
+                    wall_ns: 100,
+                    monotonic_ns: 10,
+                },
+                what: What::Began(Run {
+                    process: 1,
+                    monotonic_clock: "CLOCK_MONOTONIC".to_owned(),
+                    identity: Identity::AtReceipt {
+                        host: "h".to_owned(),
+                        boot: "b".to_owned(),
+                        binary: Digest::of(b"bin"),
+                    },
+                }),
             },
-            None,
-            1,
-            Vec::new(),
+            Record {
+                seq: Seq(1),
+                at: Stamp {
+                    wall_ns: 110,
+                    monotonic_ns: 20,
+                },
+                what: What::Opened(Opened {
+                    run: RunId(Seq(0)),
+                    origin: "ontology".to_owned(),
+                    channel: "schema".to_owned(),
+                    carried: Carried::Unstated,
+                }),
+            },
+            Record {
+                seq: Seq(2),
+                at: Stamp {
+                    wall_ns: 120,
+                    monotonic_ns: 30,
+                },
+                what: What::Received {
+                    stream: StreamId(Seq(1)),
+                    frame: Frame {
+                        kind: tape::import::TEXT,
+                        bytes: b"schema".to_vec(),
+                    },
+                },
+            },
+        ];
+        let mut last = None;
+        for r in &recs {
+            last = Some(f.step_record_transition(r).expect("step schema"));
+        }
+        last.expect("batch").newly_visible.remove(0)
+    };
+
+    // 1. LCF-sealed FramingConservativity refuses Reportive assertions, mismatched schema tags,
+    //    and withdrawn source passages!
+    let reportive_schema = make_schema_assertion(
+        "semarb.ontology.cash_completion_support.v1",
+        "relay",
+        "ontology",
+    );
+    assert!(matches!(
+        FramingConservativity::verify_from_ontology_schema(
+            "semarb.ontology.cash_completion_support.v1",
+            &reportive_schema,
+            &passages,
+            &payloads,
+            &binding_map,
         ),
         Err(ReadingError::NonConservativeFraming { .. })
     ));
+    let good_schema = make_schema_assertion(
+        "semarb.ontology.cash_completion_support.v1",
+        "ontology",
+        "ontology",
+    );
+    assert!(matches!(
+        FramingConservativity::verify_from_ontology_schema(
+            "semarb.ontology.other.v1",
+            &good_schema,
+            &passages,
+            &payloads,
+            &binding_map,
+        ),
+        Err(ReadingError::NonConservativeFraming { .. })
+    ));
+    let conserv = FramingConservativity::verify_from_ontology_schema(
+        "semarb.ontology.cash_completion_support.v1",
+        &good_schema,
+        &passages,
+        &payloads,
+        &binding_map,
+    )
+    .expect("verified framing conservativity");
 
-    // 2. Positively certified ontology-grounded question + recorded DecisionModelTransport preserving exact tie!
+    // 2. `valid_time_target.domain` MUST be hashed into `question_digest()`!
+    let q_host = WellPosedQuestion::<String>::new(
+        "q-good",
+        vec![SubjectId::new("kalshi.event", "KXRPRESPRIMARY-28NV")],
+        passages.clone(),
+        "cash_completion_support",
+        "Under the cited rule text, what graded cash completions are admitted?",
+        conserv.clone(),
+        Some(Instant {
+            domain: ClockDomain::HostWallUtc {
+                host: "desk-a".to_owned(),
+            },
+            value_ns: 1_796_600_000_000_000_000,
+            precision: TimePrecision::Seconds,
+        }),
+        1,
+        Vec::new(),
+    )
+    .expect("q_host");
+    let q_origin = WellPosedQuestion::<String>::new(
+        "q-good",
+        vec![SubjectId::new("kalshi.event", "KXRPRESPRIMARY-28NV")],
+        passages.clone(),
+        "cash_completion_support",
+        "Under the cited rule text, what graded cash completions are admitted?",
+        conserv.clone(),
+        Some(Instant {
+            domain: ClockDomain::OriginClock {
+                origin: "kalshi".to_owned(),
+                clock_name: "utc".to_owned(),
+            },
+            value_ns: 1_796_600_000_000_000_000,
+            precision: TimePrecision::Seconds,
+        }),
+        1,
+        Vec::new(),
+    )
+    .expect("q_origin");
+    assert_ne!(
+        q_host.question_digest(),
+        q_origin.question_digest(),
+        "distinct ClockDomains on valid_time_target MUST yield distinct question_digests!"
+    );
+
+    // 3. 100% I/O-free request-as-data + taped `AssertionContent::SystemOneReply` via `Fold`:
     let q = WellPosedQuestion::<String>::new(
         "q-good",
         vec![SubjectId::new("kalshi.event", "KXRPRESPRIMARY-28NV")],
         passages,
         "cash_completion_support",
         "Under the cited rule text, what graded cash completions are admitted?",
-        FramingConservativity::OntologyGrounded {
-            ontology_projection_id: "semarb.ontology.cash_completion_support.v1".to_owned(),
-            witness_digest: Digest::of(b"mece-disposition-witness"),
-        },
+        conserv,
         None,
         1,
         Vec::new(),
     )
     .expect("conservative question");
 
-    struct TiedReplayTransport;
-    impl DecisionModelTransport for TiedReplayTransport {
-        fn invoke(
+    let labels = vec!["EXHAUSTIVE".to_owned(), "NON_EXHAUSTIVE".to_owned()];
+    let req = q
+        .build_request(
+            Digest::of(b"owen-approved-hosted-bison1"),
+            "bison-1",
+            labels,
+        )
+        .expect("pure data request");
+    let payload_bytes =
+        RecordedModelReply::encode_canonical_payload(&[rat(3, 8), rat(3, 8)], rat(1, 4));
+    let reply_digest = Digest::of(&payload_bytes);
+
+    struct ReplyEval {
+        question_digest: Digest,
+        request_digest: Digest,
+        reply_digest: Digest,
+        payload_bytes: Vec<u8>,
+    }
+    impl RawRecordEvaluator for ReplyEval {
+        fn version_digest(&self) -> Digest {
+            Digest::of(b"reading.reply_eval.v1")
+        }
+        fn evaluate_record(
             &self,
-            request: &RecordedModelRequest,
-        ) -> Result<RecordedModelReply, ReadingError> {
-            Ok(RecordedModelReply {
-                deployment_id: "bison-1-hosted-replay".to_owned(),
-                model_version: "2026-12-03".to_owned(),
-                request_digest: request.canonical_digest(),
-                reply_digest: Digest::of(b"tied-reply"),
-                // Exact 0.125-grid tie between option 0 and option 1 (`3/8` each) + `1/4` abstention!
-                probability_grid: vec![rat(3, 8), rat(3, 8)],
-                abstention_mass: rat(1, 4),
-            })
+            record: &Record,
+            _run: Option<&Run>,
+            _stream: Option<&Opened>,
+            next_cut: Cut,
+        ) -> Result<Vec<EstablishedAssertion>, DatasetError> {
+            if !matches!(record.what, What::Received { .. }) {
+                return Ok(Vec::new());
+            }
+            Ok(vec![EstablishedAssertion {
+                record_seq: record.seq,
+                available_at: next_cut.next,
+                row_id: "reading.system_one_reply.v1".to_owned(),
+                content: AssertionContent::SystemOneReply {
+                    question_digest: self.question_digest,
+                    request_digest: self.request_digest,
+                    reply_digest: self.reply_digest,
+                    deployment_id: "bison-1-hosted-replay".to_owned(),
+                    model_version: "2026-12-03".to_owned(),
+                    payload_bytes: self.payload_bytes.clone(),
+                },
+                occurrence_id: None,
+                revision_key: None,
+                permitted_source_instant: None,
+                authority: "baseten.bison1".to_owned(),
+                target_mechanism_writer: "baseten.bison1".to_owned(),
+                stratum: ProvenanceStratum::RecordObs,
+                lineage: vec!["system_one".to_owned()],
+                subject: SubjectId::new("kalshi.event", "KXRPRESPRIMARY-28NV"),
+                arrival: None,
+                releases_condition: None,
+            }])
         }
     }
 
-    let labels = vec!["EXHAUSTIVE".to_owned(), "NON_EXHAUSTIVE".to_owned()];
-    let req = RecordedModelRequest {
-        authorization_digest: Digest::of(b"owen-approved-hosted-bison1"),
-        model_id: "bison-1".to_owned(),
+    let reply_eval = ReplyEval {
         question_digest: q.question_digest(),
-        prompt_text: q.prompt_text.clone(),
-        candidate_labels: labels.clone(),
+        request_digest: req.canonical_digest(),
+        reply_digest,
+        payload_bytes: payload_bytes.clone(),
     };
-    let reply = TiedReplayTransport.invoke(&req).expect("invoke");
+    let mut fold = Fold::unrestricted(&reply_eval, &DummyAssessor, &DummyPosingRule);
+    let reply_recs = [
+        Record {
+            seq: Seq(0),
+            at: Stamp {
+                wall_ns: 100,
+                monotonic_ns: 10,
+            },
+            what: What::Began(Run {
+                process: 1,
+                monotonic_clock: "CLOCK_MONOTONIC".to_owned(),
+                identity: Identity::AtReceipt {
+                    host: "h".to_owned(),
+                    boot: "b".to_owned(),
+                    binary: Digest::of(b"bin"),
+                },
+            }),
+        },
+        Record {
+            seq: Seq(1),
+            at: Stamp {
+                wall_ns: 110,
+                monotonic_ns: 20,
+            },
+            what: What::Opened(Opened {
+                run: RunId(Seq(0)),
+                origin: "baseten.bison1".to_owned(),
+                channel: "http/reply".to_owned(),
+                carried: Carried::Unstated,
+            }),
+        },
+        Record {
+            seq: Seq(2),
+            at: Stamp {
+                wall_ns: 120,
+                monotonic_ns: 30,
+            },
+            what: What::Received {
+                stream: StreamId(Seq(1)),
+                frame: Frame {
+                    kind: tape::import::TEXT,
+                    bytes: payload_bytes.clone(),
+                },
+            },
+        },
+    ];
+    let mut last_batch = None;
+    for r in &reply_recs {
+        last_batch = Some(fold.step_record_transition(r).expect("step"));
+    }
+    let taped_assertion = &last_batch.expect("batch").newly_visible[0];
     let leaf =
-        leaf_judgment_from_reply(&q, &req, &reply, vec!["kalshi.rules".to_owned()]).expect("leaf");
+        leaf_judgment_from_taped_reply(&q, &req, taped_assertion, vec!["kalshi.rules".to_owned()])
+            .expect("leaf from taped SystemOneReply");
     // Sierra c1ddd7d §2: keep the tied settled distribution intact (`3/8` EXHAUSTIVE, `3/8`
     // NON_EXHAUSTIVE) AND keep affirmative `NotSettledByText` strictly from `abstention_mass` (`1/4`)!
     assert_eq!(leaf.outcomes.len(), 3);
@@ -671,15 +1210,53 @@ fn well_posed_question_tie_preservation_and_authenticated_publication() {
             if alternatives.len() == 2 && *m == rat(1, 4)
     ));
 
-    // Sierra c1ddd7d §2 control: unrelated reply request_digest MUST be refused!
-    let mut unrelated_reply = reply.clone();
-    unrelated_reply.request_digest = Digest::of(b"unrelated-request");
+    // Sierra c1ddd7d §2 control: taped SystemOneReply carrying an unrelated request_digest MUST be refused!
+    let unrelated_eval = ReplyEval {
+        question_digest: q.question_digest(),
+        request_digest: Digest::of(b"unrelated-request"),
+        reply_digest,
+        payload_bytes,
+    };
+    let mut unrel_fold = Fold::unrestricted(&unrelated_eval, &DummyAssessor, &DummyPosingRule);
+    let mut unrel_batch = None;
+    for r in &reply_recs {
+        unrel_batch = Some(unrel_fold.step_record_transition(r).expect("step"));
+    }
+    let unrelated_assertion = &unrel_batch.expect("batch").newly_visible[0];
     assert!(matches!(
-        leaf_judgment_from_reply(&q, &req, &unrelated_reply, vec!["kalshi.rules".to_owned()]),
+        leaf_judgment_from_taped_reply(
+            &q,
+            &req,
+            unrelated_assertion,
+            vec!["kalshi.rules".to_owned()]
+        ),
         Err(ReadingError::Transport { .. })
     ));
 
-    // 3. Sierra §2 control: `JudgmentPublication` authenticates actual prefix on `Dataset`,
+    // Tampered payload bytes on taped assertion MUST be refused!
+    let tampered_eval = ReplyEval {
+        question_digest: q.question_digest(),
+        request_digest: req.canonical_digest(),
+        reply_digest, // mismatches tampered payload!
+        payload_bytes: b"S1RPLY01tampered".to_vec(),
+    };
+    let mut bad_fold = Fold::unrestricted(&tampered_eval, &DummyAssessor, &DummyPosingRule);
+    let mut bad_batch = None;
+    for r in &reply_recs {
+        bad_batch = Some(bad_fold.step_record_transition(r).expect("step"));
+    }
+    let tampered_assertion = &bad_batch.expect("batch").newly_visible[0];
+    assert!(matches!(
+        leaf_judgment_from_taped_reply(
+            &q,
+            &req,
+            tampered_assertion,
+            vec!["kalshi.rules".to_owned()]
+        ),
+        Err(ReadingError::Transport { .. })
+    ));
+
+    // 4. Sierra §2 control: LCF-sealed `JudgmentPublication` authenticates actual prefix on `Dataset`,
     //    rejecting forged digest at same ordinal and backwards availability cut!
     let mut ds = Dataset::new(Digest::of(b"ev"), Digest::of(b"pr"), Digest::of(b"proj"));
     let rec0 = Record {
@@ -717,17 +1294,20 @@ fn well_posed_question_tie_preservation_and_authenticated_publication() {
         .step_authenticated_cut(rec1.at, &rec1.what)
         .expect("cut2");
 
-    JudgmentPublication::authenticated(
+    let pub_ok = JudgmentPublication::authenticated(
         &ds,
         "j-1",
         q.question_digest(),
-        reply.reply_digest,
+        reply_digest,
         vec![d],
         cut1,
         cut2,
         vec!["kalshi.rules".to_owned()],
     )
     .expect("valid authenticated publication");
+    assert_eq!(pub_ok.judgment_id(), "j-1");
+    assert_eq!(pub_ok.input_cut(), cut1);
+    assert_eq!(pub_ok.availability_cut(), cut2);
 
     // Backwards cut refused!
     assert!(matches!(
@@ -735,7 +1315,7 @@ fn well_posed_question_tie_preservation_and_authenticated_publication() {
             &ds,
             "j-bad-order",
             q.question_digest(),
-            reply.reply_digest,
+            reply_digest,
             vec![d],
             cut2,
             cut1,
@@ -754,7 +1334,7 @@ fn well_posed_question_tie_preservation_and_authenticated_publication() {
             &ds,
             "j-forged",
             q.question_digest(),
-            reply.reply_digest,
+            reply_digest,
             vec![d],
             forged_cut1,
             cut2,

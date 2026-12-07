@@ -2,12 +2,19 @@
 //! 3-direction `DiscoveryTrigger`, 4-kind `ProposalKind`, and unified meta-agency `DeskMove`
 //! (`lean/SemArb/Realization/Latent.lean` §§1, 3, 6).
 
-use dataset::objects::{AnswerType, AnswerValue, OpenPremise, SubjectId};
+use dataset::objects::{
+    AnswerSupport, AnswerType, AnswerValue, Dataset, OpenPremise, PosingId, SubjectId,
+};
 use dataset::rat::ExactRat;
-use dataset::scoring::{CertifiedBinaryKlEnclosure, LikelihoodKlBallCertificate};
+use dataset::scoring::{
+    CertifiedBinaryKlEnclosure, LikelihoodKlBallCertificate, TrajectoryLawTransportCertificate,
+};
+use reading::closure::ClosureResult;
 use reading::compose::CashCompletionCorrespondence;
-use reading::passage::{Passage, WriterScopedSourceId};
-use tape::record::Digest;
+use reading::passage::{Passage, PayloadStore, SourceBindingMap, WriterScopedSourceId};
+use tape::record::{Cut, Digest};
+
+use crate::LatentError;
 
 /// Every admissible move competing under one long-run bankroll-growth objective in `Z*`
 /// (`Latent.lean:183`, `NORTH_STAR_AND_REALITY.md` §2).
@@ -22,24 +29,28 @@ pub enum DeskMove {
     /// Acquire missing governing text, authoritative settlement read-back, or market stream.
     AcquireSource {
         job_id: String,
+        subjects: Vec<SubjectId>,
         premise: OpenPremise,
         estimated_cost_usd: ExactRat,
     },
     /// Execute one additional test-time recurrent CEGIS reasoning step on a scope.
     ReasonStep {
         scope_id: String,
+        subjects: Vec<SubjectId>,
         step_index: u64,
         latency_decay_usd: ExactRat,
     },
     /// Submit a typed proposal to `exact` for machine-checked verification.
     VerifyWithExact {
         scope_id: String,
+        subjects: Vec<SubjectId>,
         proposal_kind: ProposalKind,
         compute_cost_usd: ExactRat,
     },
     /// Train, adapt, or scale model weights / compute capacity on earned capital.
     TrainOrScaleModel {
         target_model_id: String,
+        subjects: Vec<SubjectId>,
         cost_asset: String,
         cost_usd: ExactRat,
     },
@@ -137,11 +148,13 @@ pub enum LatentQuery {
         scope_id: String,
         subjects: Vec<SubjectId>,
     },
-    /// Scoped credal probability distribution with optional certified KL-ball outer enclosure.
+    /// Scoped credal probability / trajectory law query with optional observation-verified
+    /// KL-ball certificate AND/OR general calibrated [`TrajectoryLawTransportCertificate`].
     CredalDistribution {
         scope_id: String,
         subject: SubjectId,
         kl_certificate: Option<LikelihoodKlBallCertificate>,
+        trajectory_certificate: Option<TrajectoryLawTransportCertificate>,
     },
     /// Continuation value and capital velocity under an admissible policy feature vector.
     ContinuationValue {
@@ -198,11 +211,11 @@ impl LatentQuery {
             | LatentQuery::ArbitraryArityScope { subjects, .. }
             | LatentQuery::DualProposal { subjects, .. } => subjects.first(),
             LatentQuery::FundedVoI { desk_move } => match desk_move {
-                DeskMove::VenueAct { subjects, .. } => subjects.first(),
-                DeskMove::AcquireSource { .. }
-                | DeskMove::ReasonStep { .. }
-                | DeskMove::VerifyWithExact { .. }
-                | DeskMove::TrainOrScaleModel { .. } => None,
+                DeskMove::VenueAct { subjects, .. }
+                | DeskMove::AcquireSource { subjects, .. }
+                | DeskMove::ReasonStep { subjects, .. }
+                | DeskMove::VerifyWithExact { subjects, .. }
+                | DeskMove::TrainOrScaleModel { subjects, .. } => subjects.first(),
             },
         }
     }
@@ -432,17 +445,238 @@ pub struct ReadResult<A> {
     pub governed: GovernedAnswer<A>,
 }
 
-/// Realizes `Latent.lean:510` `governingAnswer`: exact governs unconditionally when established;
-/// on an open query, `learned` is admitted iff `enclosure.contains(&learned)`.
+/// **LCF-sealed** checker-bound exact answer (`sierra-centre-a399a10.md` §3,
+/// `2026-12-07-lcf-kernel-spec.md`):
+///
+/// External callers CANNOT forge contradictory `Boolean(true)` and `Boolean(false)` exact
+/// overrides for the same `(query, state)`. Every [`CheckedExactAnswer`] is minted strictly from
+/// an authenticated [`Dataset`] `AnswerSupport::Established` assessment (NEVER from a bare value
+/// or public caller-constructible enum!), bound to `(query_id, permitted_step, projection_digest)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedExactAnswer {
+    query_id: String,
+    permitted_step: u64,
+    projection_digest: Digest,
+    answer: LatentAnswer,
+    source_digest: Digest,
+}
+
+impl CheckedExactAnswer {
+    /// Mint a [`CheckedExactAnswer`] strictly from an authenticated [`Dataset`] assessment whose
+    /// support is [`AnswerSupport::Established`] and matches `query`'s typed answer family!
+    pub fn from_established_assessment(
+        dataset: &Dataset,
+        posing_id: PosingId,
+        evaluation_cut: Cut,
+        query: &LatentQuery,
+        permitted_step: u64,
+        projection_digest: Digest,
+    ) -> Result<Self, LatentError> {
+        dataset.assert_authenticated_cut(evaluation_cut)?;
+        let Some(assessment) = dataset.assessment_at(posing_id, evaluation_cut.next) else {
+            return Err(LatentError::QueryError {
+                detail: format!(
+                    "no authenticated Assessment for posing {} at cut {}",
+                    posing_id.0, evaluation_cut.next.0
+                ),
+            });
+        };
+        let AnswerSupport::Established { ref value, .. } = assessment.support else {
+            return Err(LatentError::QueryError {
+                detail: format!(
+                    "Assessment for posing {} at cut {} is not Established",
+                    posing_id.0, evaluation_cut.next.0
+                ),
+            });
+        };
+        let answer = LatentAnswer::Scalar(value.clone());
+        if !answer.matches_query(query) {
+            return Err(LatentError::QueryError {
+                detail: format!(
+                    "established Assessment value {:?} does not match query `{}` answer family",
+                    value,
+                    query.query_id()
+                ),
+            });
+        }
+        Ok(CheckedExactAnswer {
+            query_id: query.query_id(),
+            permitted_step,
+            projection_digest,
+            answer,
+            source_digest: evaluation_cut.digest,
+        })
+    }
+
+    pub fn query_id(&self) -> &str {
+        &self.query_id
+    }
+
+    pub fn permitted_step(&self) -> u64 {
+        self.permitted_step
+    }
+
+    pub fn projection_digest(&self) -> Digest {
+        self.projection_digest
+    }
+
+    pub fn answer(&self) -> &LatentAnswer {
+        &self.answer
+    }
+
+    pub fn source_digest(&self) -> Digest {
+        self.source_digest
+    }
+}
+
+/// **LCF-sealed** checker-bound enclosure (`sierra-centre-a399a10.md` §3,
+/// `2026-12-07-lcf-kernel-spec.md`):
+///
+/// Constructible ONLY via [`Self::unbounded_open`], [`Self::from_dataset_assessment`], or
+/// [`Self::from_checked_correspondence`] — never from bare caller-chosen numbers or unsealed
+/// enums — and cryptographically bound to `(permitted_step, projection_digest)`!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedAnswerEnclosure {
+    enclosure: AnswerEnclosure,
+    permitted_step: u64,
+    projection_digest: Digest,
+    source_digest: Digest,
+}
+
+impl CheckedAnswerEnclosure {
+    /// Explicitly attested open scope when `exact` imposes no tighter bound at `(permitted_step, projection_digest)`.
+    pub fn unbounded_open(permitted_step: u64, projection_digest: Digest) -> Self {
+        CheckedAnswerEnclosure {
+            enclosure: AnswerEnclosure::UnboundedOpen,
+            permitted_step,
+            projection_digest,
+            source_digest: projection_digest,
+        }
+    }
+
+    /// Derive a [`CheckedAnswerEnclosure`] strictly from an authenticated [`Dataset`] assessment.
+    pub fn from_dataset_assessment(
+        dataset: &Dataset,
+        posing_id: PosingId,
+        evaluation_cut: Cut,
+        permitted_step: u64,
+        projection_digest: Digest,
+    ) -> Result<Self, LatentError> {
+        dataset.assert_authenticated_cut(evaluation_cut)?;
+        let Some(assessment) = dataset.assessment_at(posing_id, evaluation_cut.next) else {
+            return Err(LatentError::QueryError {
+                detail: format!(
+                    "no authenticated Assessment for posing {} at cut {}",
+                    posing_id.0, evaluation_cut.next.0
+                ),
+            });
+        };
+        let enclosure = match &assessment.support {
+            AnswerSupport::Enclosure {
+                lower: Some(lo),
+                upper: Some(hi),
+                ..
+            } => {
+                if lo > hi {
+                    return Err(LatentError::QueryError {
+                        detail: format!("inverted dataset enclosure [{lo}, {hi}]"),
+                    });
+                }
+                AnswerEnclosure::RationalInterval { lo: *lo, hi: *hi }
+            }
+            AnswerSupport::Established {
+                value: AnswerValue::GradedRational { value, .. },
+                ..
+            } => AnswerEnclosure::RationalInterval {
+                lo: *value,
+                hi: *value,
+            },
+            AnswerSupport::Enclosure { .. }
+            | AnswerSupport::Established { .. }
+            | AnswerSupport::Conflict { .. } => AnswerEnclosure::UnboundedOpen,
+        };
+        Ok(CheckedAnswerEnclosure {
+            enclosure,
+            permitted_step,
+            projection_digest,
+            source_digest: evaluation_cut.digest,
+        })
+    }
+
+    /// Derive exact per-claim `CashBounds` strictly from a closure-verified, active-provenance
+    /// [`CashCompletionCorrespondence`]!
+    pub fn from_checked_correspondence(
+        correspondence: &CashCompletionCorrespondence,
+        payloads: &PayloadStore,
+        bindings: &SourceBindingMap,
+        closure: &ClosureResult,
+        permitted_step: u64,
+        projection_digest: Digest,
+    ) -> Result<Self, LatentError> {
+        // Re-use `reading`'s active-provenance + full-closure verifier with zero-weight probe.
+        let zeros = vec![ExactRat::ZERO; correspondence.claim_ids.len()];
+        let _ = correspondence.evaluate_checked_provenance_bracket(
+            &zeros,
+            ExactRat::ZERO,
+            payloads,
+            bindings,
+            closure,
+        )?;
+        let n = correspondence.claim_ids.len();
+        let mut mins = correspondence.admissible_completions[0]
+            .payout_vector
+            .clone();
+        let mut maxs = mins.clone();
+        for w in &correspondence.admissible_completions[1..] {
+            for i in 0..n {
+                if w.payout_vector[i] < mins[i] {
+                    mins[i] = w.payout_vector[i];
+                }
+                if w.payout_vector[i] > maxs[i] {
+                    maxs[i] = w.payout_vector[i];
+                }
+            }
+        }
+        Ok(CheckedAnswerEnclosure {
+            enclosure: AnswerEnclosure::CashBounds {
+                min_per_claim: mins,
+                max_per_claim: maxs,
+            },
+            permitted_step,
+            projection_digest,
+            source_digest: bindings.state_digest(),
+        })
+    }
+
+    pub fn enclosure(&self) -> &AnswerEnclosure {
+        &self.enclosure
+    }
+
+    pub fn permitted_step(&self) -> u64 {
+        self.permitted_step
+    }
+
+    pub fn projection_digest(&self) -> Digest {
+        self.projection_digest
+    }
+
+    pub fn source_digest(&self) -> Digest {
+        self.source_digest
+    }
+}
+
+/// Realizes `Latent.lean:510` `governingAnswer` over LCF-sealed [`CheckedAnswerEnclosure`] and
+/// [`CheckedExactAnswer`]: exact governs unconditionally when established; on an open query,
+/// `learned` is admitted iff `enclosure.contains(&learned)`.
 pub fn govern_answer(
-    enclosure: &AnswerEnclosure,
-    exact_opt: Option<LatentAnswer>,
+    enclosure: &CheckedAnswerEnclosure,
+    exact_opt: Option<CheckedExactAnswer>,
     raw_learned: LatentAnswer,
 ) -> ReadResult<LatentAnswer> {
     let governed = match exact_opt {
-        Some(exact_val) => GovernedAnswer::Exact(exact_val),
+        Some(exact_val) => GovernedAnswer::Exact(exact_val.answer),
         None => {
-            if enclosure.contains(&raw_learned) {
+            if enclosure.enclosure.contains(&raw_learned) {
                 GovernedAnswer::WithinEnclosure(raw_learned.clone())
             } else {
                 GovernedAnswer::RejectedOutsideEnclosure {

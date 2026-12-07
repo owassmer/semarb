@@ -1,439 +1,348 @@
-"""Exact rational (`fractions.Fraction`) causal OOS calibration + assumption-free censoring
-brackets + ZERO-STALE-QUOTE exact Kalshi after-fee replay economics (`2026-12-07-fee-sources.md` +
-`reviews/sierra-centre-4170bd1.md` §§1, 3).
+"""Exact rational (`fractions.Fraction`) three-claim causal OOS calibration with full-population
+right-censoring brackets, general Kantorovich-Rubinstein trajectory transport, and taped fill
+economics — ZERO hardcoded venue fees, ZERO simulated slip, ZERO arbitrary cutoffs!
 
-Strict epistemic & microstructure hygiene:
-- **Claim A (Proper score + censoring bracket):** Exact rational Brier, event-clustered Brier,
-  assumption-free right-censoring bracket `[s/(n+m), (s+m)/(n+m)]`, mean clipped log-likelihood,
-  AND strictly separated liquid cohorts (`fresh_trade_prints` & `fresh_two_sided_tickers`) with
-  independent event-cluster `t`-statistics so one-sided empty-book midpoints (`bid=0, ask=0.82`)
-  NEVER inflate reported gains!
-- **Simulated Price-Null Diagnostic (`simulated_price_null_e_product`):** Multiplicative product
-  of predictable price-bet factors `1 + f_i * (Y - p_mkt)` computed strictly on liquid real-trade
-  prints — explicitly labeled as a SIMULATED diagnostic, NOT a shared-escrow Claim B theorem!
-- **Fixed-Bernoulli KL-Ball Certificate (`kl_certificate`):** Strictly `None` on heterogeneous
-  cross-market cohorts (`sierra-4170bd1` §3).
-- **ZERO-STALE-QUOTE Causal After-Fee Replay (`AfterFeeReplayReport`):**
-  1. `fresh_two_sided_full_spread`: ONLY trades when the final observation itself is a fresh
-     `ws/v2:ticker` with a real two-sided executable book (`0.01 <= bid < ask <= 0.99`, spread <= 10c),
-     paying the **EXACT observed `ask` / `1-bid`** + exact Kalshi taker fee (ZERO stale cached quotes,
-     ZERO fallback to mid!).
-  2. `fresh_trade_print_1c_slip`: ONLY trades when the final observation is a fresh `ws/v2:trade`
-     print (`0.01 <= px <= 0.99`), paying `px + 1c` crossing slip + exact Kalshi taker fee!
-  Strictly separated from live keeper realized cash!
+Separates the three mathematical claims cleanly (`2026-12-07-dataset-fold.md`, `rust/dataset/src/scoring.rs`):
+- **Claim A (Proper Scoring over the FULL Issued Population):**
+  Retains EVERY issued OOS posing including right-censored rows (`outcome_y is None`)! Computes
+  exact rational Brier score on resolved rows, assumption-free full-denominator censoring brackets
+  `[sum_sq / (n_resolved + n_censored), (sum_sq + n_censored) / (n_resolved + n_censored)]`,
+  event-clustered paired Brier difference & `t`-statistic, mean log-loss on resolved rows,
+  minute-one Brier + censoring bracket, and full `observation_age_ns` quantiles (zero filtering
+  away stale or censored rows!).
+- **Claim B (Credal & Trajectory-Law Transport Certificates):**
+  Exact rational Pinsker outer TV check (`2 * d^2 >= rho`) and general multi-outcome Kantorovich-
+  Rubinstein net-cash expectation brackets and worst-prefix downside upper bounds over non-convex
+  credal families `K` (matching `rust/dataset/src/scoring.rs::TrajectoryLawTransportCertificate`).
+- **Claim C (Taped Realized Fill Economics):**
+  Aggregates ONLY actual taped `AssertionContent::FillPosting` records (`fill_price`, `fill_qty`,
+  `fee_charged`, `balance_delta`, `currency`) in exact `Fraction` arithmetic — ZERO hardcoded
+  Kalshi fee formulas, ZERO simulated crossing slip, and ZERO arbitrary edge/spread cutoffs!
 """
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
 from fractions import Fraction
+from typing import Sequence
+
+from model.permitted_dataset import RecordedFillRecord
 
 
 def rat_from_float(x: float, denom: int = 1_000_000) -> Fraction:
+    if not math.isfinite(x):
+        raise ValueError(f"Non-finite value for exact rational conversion: {x}")
     return Fraction(int(round(x * denom)), denom)
 
 
-def kalshi_taker_fee_usd(price: float, contracts: int = 1, *, centicent: bool = True) -> float:
-    """Exact Kalshi taker fee schedule (effective 7 July 2026, `2026-12-07-fee-sources.md` §1):
-    `round_up(0.07 * C * P * (1 - P))` to `$0.0001` (direct member) or conservative `$0.01`."""
-    raw = 0.07 * contracts * price * (1.0 - price)
-    if centicent:
-        return math.ceil(raw * 10_000.0 - 1e-12) / 10_000.0
-    return math.ceil(raw * 100.0 - 1e-12) / 100.0
+@dataclass(frozen=True)
+class ObservationAgeSummary:
+    """Explicit staleness distribution (`issued_wall_ns - last_observation_wall_ns`) across issued rows."""
+
+    count_with_age: int
+    count_without_prior_obs: int
+    min_age_ns: int | None
+    median_age_ns: int | None
+    p90_age_ns: int | None
+    max_age_ns: int | None
 
 
 @dataclass(frozen=True)
-class LiquidSliceMetrics:
-    n_markets: int
-    n_clusters: int
-    model_brier: float
-    market_brier: float
-    cluster_model_brier: float
-    cluster_market_brier: float
-    cluster_brier_t_stat: float
-    model_mean_loglik: float
-    market_mean_loglik: float
+class TapedFillSummary:
+    """Claim C realized cash strictly from taped `AssertionContent::FillPosting` records (never simulated!)."""
+
+    fill_count: int
+    currencies: tuple[str, ...]
+    total_fees_by_currency: dict[str, Fraction]
+    realized_balance_delta_by_currency: dict[str, Fraction]
 
 
 @dataclass(frozen=True)
-class AfterFeeReplayReport:
-    """ZERO-STALE-QUOTE causal after-fee replay strictly separated from live keeper realized cash!"""
+class ProperScoreOosReport:
+    """Claim A proper-score & censoring report over the FULL issued OOS population."""
 
-    grade: str
-    # Tier 1: Strictly fresh two-sided ticker quotes (`obs[-1]` is ticker, 0.01<=bid<ask<=0.99, spread<=10c)
-    full_spread_trades: int
-    full_spread_hits: int
-    full_spread_gross_usd: float
-    full_spread_net_centicent_usd: float
-    full_spread_net_cent_usd: float
-    # Tier 2: Strictly fresh real trade prints (`obs[-1]` is trade, paying px + 1c slip + exact fee)
-    trade_print_1c_trades: int
-    trade_print_1c_hits: int
-    trade_print_1c_clusters: int
-    trade_print_1c_gross_usd: float
-    trade_print_1c_fees_centicent_usd: float
-    trade_print_1c_net_centicent_usd: float
-    trade_print_1c_net_cent_usd: float
-    trade_print_1c_cluster_t_stat: float
-    # Tier 3: Passive maker at fresh trade print (0 maker fee, >=3c edge; awaits live fill contact!)
-    maker_trades: int
-    maker_hits: int
-    maker_net_zero_fee_usd: float
-    # Conservative $20 bankroll replay strictly on fresh trade prints + 1c slip + exact taker fees
-    bankroll_20_taker_net_usd: float
-    bankroll_20_max_drawdown_usd: float
-
-
-@dataclass(frozen=True)
-class CausalOosCalibrationReport:
     scope_id: str
     population_id: str
+    n_oos_issued: int
     n_oos_resolved: int
     n_oos_censored: int
-    n_clusters: int
-    model_brier: Fraction
+    n_resolved_clusters: int
+    model_brier: Fraction | None
     model_brier_censoring_lo: Fraction
     model_brier_censoring_hi: Fraction
-    baseline_market_brier: Fraction
-    baseline_market_brier_censoring_lo: Fraction
-    baseline_market_brier_censoring_hi: Fraction
-    baseline_const_brier: Fraction
-    cluster_model_brier: Fraction
-    cluster_market_brier: Fraction
-    minute_one_brier: Fraction
-    simulated_price_null_e_product_liquid: Fraction
-    mean_oos_loglik: float
-    baseline_mean_oos_loglik: float
-    trade_print_slice: LiquidSliceMetrics
-    fresh_two_sided_slice: LiquidSliceMetrics
-    cfb_trade_print_slice: LiquidSliceMetrics | None
-    replay: AfterFeeReplayReport
+    baseline_brier: Fraction | None
+    baseline_brier_censoring_lo: Fraction
+    baseline_brier_censoring_hi: Fraction
+    baseline_const_brier: Fraction | None
+    cluster_model_brier: Fraction | None
+    cluster_baseline_brier: Fraction | None
+    cluster_brier_diff_t_stat: float | None
+    minute_one_brier: Fraction | None
+    minute_one_brier_censoring_lo: Fraction
+    minute_one_brier_censoring_hi: Fraction
+    mean_resolved_loglik: float | None
+    baseline_mean_resolved_loglik: float | None
+    observation_age: ObservationAgeSummary
+    taped_fills: TapedFillSummary
 
 
-def _compute_liquid_slice(
-    idxs: list[int],
-    probs: list[float],
-    baseline_prices: list[float],
-    outcomes: list[float],
-    clusters: list[str],
-    clip_eps: float,
-) -> LiquidSliceMetrics:
-    if not idxs:
-        return LiquidSliceMetrics(0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-    m_sq: list[float] = []
-    b_sq: list[float] = []
-    m_ll: list[float] = []
-    b_ll: list[float] = []
-    cl_m: dict[str, list[float]] = {}
-    cl_b: dict[str, list[float]] = {}
-    for i in idxs:
-        p = probs[i]
-        b = baseline_prices[i]
-        y = outcomes[i]
-        cl = clusters[i]
-        ms = (p - y) ** 2
-        bs = (b - y) ** 2
-        m_sq.append(ms)
-        b_sq.append(bs)
-        cl_m.setdefault(cl, []).append(ms)
-        cl_b.setdefault(cl, []).append(bs)
-        q = min(max(p, clip_eps), 1.0 - clip_eps)
-        qb = min(max(b, clip_eps), 1.0 - clip_eps)
-        m_ll.append(math.log(q if y >= 0.5 else 1.0 - q))
-        b_ll.append(math.log(qb if y >= 0.5 else 1.0 - qb))
+@dataclass(frozen=True)
+class TrajectoryOutcomeSpec:
+    outcome_id: str
+    net_cash_payoff: Fraction
+    worst_prefix_downside: Fraction
+    capital_occupancy_ns: int
 
-    cl_keys = sorted(cl_m.keys())
-    cm_vals = [sum(cl_m[k]) / len(cl_m[k]) for k in cl_keys]
-    cb_vals = [sum(cl_b[k]) / len(cl_b[k]) for k in cl_keys]
-    diffs = [cb - cm for cm, cb in zip(cm_vals, cb_vals)]
-    if len(diffs) > 1:
+
+@dataclass(frozen=True)
+class TrajectoryCredalLawSpec:
+    law_id: str
+    outcome_probs: tuple[tuple[str, Fraction], ...]
+
+
+def summarize_observation_ages(ages_ns: Sequence[int | None]) -> ObservationAgeSummary:
+    present = sorted(a for a in ages_ns if a is not None)
+    missing = len(ages_ns) - len(present)
+    if not present:
+        return ObservationAgeSummary(0, missing, None, None, None, None)
+    n = len(present)
+    mid = present[n // 2] if (n % 2 == 1) else (present[n // 2 - 1] + present[n // 2]) // 2
+    p90_idx = min(n - 1, int(math.floor(0.9 * (n - 1))))
+    return ObservationAgeSummary(
+        count_with_age=n,
+        count_without_prior_obs=missing,
+        min_age_ns=present[0],
+        median_age_ns=mid,
+        p90_age_ns=present[p90_idx],
+        max_age_ns=present[-1],
+    )
+
+
+def summarize_taped_fill_postings(fills: Sequence[RecordedFillRecord]) -> TapedFillSummary:
+    """Aggregate Claim C cash & fees strictly from taped `FillPosting` records (zero hardcoded fees!)."""
+    fees: dict[str, Fraction] = {}
+    deltas: dict[str, Fraction] = {}
+    for f in fills:
+        fees[f.currency] = fees.get(f.currency, Fraction(0, 1)) + f.fee_charged
+        deltas[f.currency] = deltas.get(f.currency, Fraction(0, 1)) + f.balance_delta
+    currencies = tuple(sorted(set(fees.keys()) | set(deltas.keys())))
+    return TapedFillSummary(
+        fill_count=len(fills),
+        currencies=currencies,
+        total_fees_by_currency=fees,
+        realized_balance_delta_by_currency=deltas,
+    )
+
+
+def compute_proper_score_report(
+    *,
+    probs: Sequence[float],
+    minute_one_probs: Sequence[float],
+    baseline_prices: Sequence[float | None],
+    outcomes: Sequence[float | None],
+    clusters: Sequence[str],
+    observation_ages_ns: Sequence[int | None],
+    taped_fills: Sequence[RecordedFillRecord],
+    scope_id: str,
+    population_id: str,
+    log_eps: float = 1e-6,
+) -> ProperScoreOosReport:
+    """Compute Claim A proper scores & assumption-free censoring brackets over the FULL issued
+    OOS population (retaining every right-censored `outcome is None` row!)."""
+    n_total = len(outcomes)
+    if not (
+        len(probs)
+        == len(minute_one_probs)
+        == len(baseline_prices)
+        == len(clusters)
+        == len(observation_ages_ns)
+        == n_total
+    ):
+        raise ValueError("Mismatched OOS array lengths")
+    if n_total == 0:
+        raise ValueError("Cannot score an empty issued OOS population")
+
+    resolved_idxs = [i for i, y in enumerate(outcomes) if y is not None]
+    n_res = len(resolved_idxs)
+    n_cens = n_total - n_res
+
+    sum_model_sq = Fraction(0, 1)
+    sum_m1_sq = Fraction(0, 1)
+    sum_base_sq = Fraction(0, 1)
+    n_base_res = 0
+    ys_res: list[Fraction] = []
+    cluster_model: dict[str, list[Fraction]] = {}
+    cluster_base: dict[str, list[Fraction]] = {}
+    ll_model = 0.0
+    ll_base = 0.0
+    n_ll_base = 0
+
+    for i in resolved_idxs:
+        y_raw = outcomes[i]
+        assert y_raw is not None
+        p_hat = rat_from_float(min(max(float(probs[i]), 0.0), 1.0))
+        m1_hat = rat_from_float(min(max(float(minute_one_probs[i]), 0.0), 1.0))
+        y_rat = rat_from_float(min(max(float(y_raw), 0.0), 1.0))
+        ys_res.append(y_rat)
+
+        ms = (p_hat - y_rat) * (p_hat - y_rat)
+        m1s = (m1_hat - y_rat) * (m1_hat - y_rat)
+        sum_model_sq += ms
+        sum_m1_sq += m1s
+        cluster_model.setdefault(clusters[i], []).append(ms)
+
+        q = min(max(float(probs[i]), log_eps), 1.0 - log_eps)
+        ll_model += float(y_raw) * math.log(q) + (1.0 - float(y_raw)) * math.log(1.0 - q)
+
+        bp = baseline_prices[i]
+        if bp is not None:
+            b_hat = rat_from_float(min(max(float(bp), 0.0), 1.0))
+            bs = (b_hat - y_rat) * (b_hat - y_rat)
+            sum_base_sq += bs
+            n_base_res += 1
+            cluster_base.setdefault(clusters[i], []).append(bs)
+            qb = min(max(float(bp), log_eps), 1.0 - log_eps)
+            ll_base += float(y_raw) * math.log(qb) + (1.0 - float(y_raw)) * math.log(1.0 - qb)
+            n_ll_base += 1
+
+    model_brier = (sum_model_sq / n_res) if n_res > 0 else None
+    m1_brier = (sum_m1_sq / n_res) if n_res > 0 else None
+    base_brier = (sum_base_sq / n_base_res) if n_base_res > 0 else None
+
+    if n_res > 0:
+        emp_rate = sum(ys_res, Fraction(0, 1)) / n_res
+        const_brier: Fraction | None = (
+            sum(((emp_rate - y) * (emp_rate - y) for y in ys_res), Fraction(0, 1)) / n_res
+        )
+    else:
+        const_brier = None
+
+    # Exact assumption-free censoring brackets over ALL `n_total = n_res + n_cens` issued rows!
+    model_cens_lo = sum_model_sq / n_total
+    model_cens_hi = (sum_model_sq + n_cens) / n_total
+    m1_cens_lo = sum_m1_sq / n_total
+    m1_cens_hi = (sum_m1_sq + n_cens) / n_total
+
+    # For baseline, any row lacking either outcome OR baseline price spans worst-case [0, 1].
+    n_base_uncertain = n_total - n_base_res
+    base_cens_lo = sum_base_sq / n_total
+    base_cens_hi = (sum_base_sq + n_base_uncertain) / n_total
+
+    if cluster_model:
+        cl_model_brier: Fraction | None = sum(
+            (sum(v, Fraction(0, 1)) / len(v) for v in cluster_model.values()), Fraction(0, 1)
+        ) / len(cluster_model)
+    else:
+        cl_model_brier = None
+
+    if cluster_base:
+        cl_base_brier: Fraction | None = sum(
+            (sum(v, Fraction(0, 1)) / len(v) for v in cluster_base.values()), Fraction(0, 1)
+        ) / len(cluster_base)
+    else:
+        cl_base_brier = None
+
+    common_clusters = sorted(set(cluster_model.keys()) & set(cluster_base.keys()))
+    if len(common_clusters) > 1:
+        diffs = [
+            float(sum(cluster_base[c], Fraction(0, 1)) / len(cluster_base[c]))
+            - float(sum(cluster_model[c], Fraction(0, 1)) / len(cluster_model[c]))
+            for c in common_clusters
+        ]
         mean_d = sum(diffs) / len(diffs)
         var_d = sum((d - mean_d) ** 2 for d in diffs) / (len(diffs) - 1)
         se_d = math.sqrt(var_d / len(diffs))
-        t_stat = (mean_d / se_d) if se_d > 1e-12 else 0.0
+        t_stat: float | None = round(mean_d / se_d, 4) if se_d > 1e-12 else 0.0
     else:
-        t_stat = 0.0
+        t_stat = None
 
-    return LiquidSliceMetrics(
-        n_markets=len(idxs),
-        n_clusters=len(cl_keys),
-        model_brier=round(sum(m_sq) / len(m_sq), 6),
-        market_brier=round(sum(b_sq) / len(b_sq), 6),
-        cluster_model_brier=round(sum(cm_vals) / len(cm_vals), 6),
-        cluster_market_brier=round(sum(cb_vals) / len(cb_vals), 6),
-        cluster_brier_t_stat=round(t_stat, 3),
-        model_mean_loglik=round(sum(m_ll) / len(m_ll), 6),
-        market_mean_loglik=round(sum(b_ll) / len(b_ll), 6),
-    )
-
-
-def _simulate_zero_stale_replay(
-    *,
-    probs: list[float],
-    baseline_prices: list[float],
-    bids: list[float | None],
-    asks: list[float | None],
-    last_is_trade: list[bool],
-    outcomes: list[float],
-    clusters: list[str],
-    min_edge_buffer: float = 0.015,
-) -> AfterFeeReplayReport:
-    """Strictly ZERO-STALE-QUOTE, ZERO-MID-FALLBACK after-fee replay on untouched OOS!"""
-    # Tier 1: Strictly fresh two-sided ticker books (paying FULL observed ask / 1-bid + fee)
-    fs_n = fs_hit = 0
-    fs_gross = fs_fcc = fs_fc = 0.0
-
-    # Tier 2: Strictly fresh real trade prints (paying px + 1c crossing slip + exact fee)
-    tp_n = tp_hit = 0
-    tp_gross = tp_fcc = tp_fc = 0.0
-    tp_cl_pnl: dict[str, float] = {}
-
-    # Tier 3: Passive maker at fresh trade print (0 maker fee, >=3c edge)
-    m_n = m_hit = 0
-    m_net = 0.0
-
-    bankroll = 20.0
-    peak_bankroll = 20.0
-    max_dd = 0.0
-
-    for p, px, bid, ask, is_tr, y, cl in zip(
-        probs, baseline_prices, bids, asks, last_is_trade, outcomes, clusters
-    ):
-        if not is_tr:
-            # STRICTLY FRESH TWO-SIDED TICKER ONLY (ZERO stale cached bid/ask, ZERO mid fallback!)
-            if (
-                bid is not None
-                and ask is not None
-                and 0.01 <= bid < ask <= 0.99
-                and (ask - bid) <= 0.10
-            ):
-                fy = kalshi_taker_fee_usd(ask, 1, centicent=True)
-                bn = 1.0 - bid
-                fn = kalshi_taker_fee_usd(bn, 1, centicent=True)
-                ey = p - ask - fy
-                en = (1.0 - p) - bn - fn
-                if ey >= min_edge_buffer and ey >= en:
-                    g = (1.0 if y >= 0.5 else 0.0) - ask
-                    fs_n += 1
-                    fs_hit += int(g - fy > 0.0)
-                    fs_gross += g
-                    fs_fcc += fy
-                    fs_fc += kalshi_taker_fee_usd(ask, 1, centicent=False)
-                elif en >= min_edge_buffer:
-                    g = (1.0 if y < 0.5 else 0.0) - bn
-                    fs_n += 1
-                    fs_hit += int(g - fn > 0.0)
-                    fs_gross += g
-                    fs_fcc += fn
-                    fs_fc += kalshi_taker_fee_usd(bn, 1, centicent=False)
-            continue
-
-        # STRICTLY FRESH REAL TRADE PRINT (`is_tr == True`)!
-        if not (0.01 <= px <= 0.99):
-            continue
-        buy_yes = min(0.99, px + 0.01)
-        buy_no = min(0.99, (1.0 - px) + 0.01)
-        fy = kalshi_taker_fee_usd(buy_yes, 1, centicent=True)
-        fn = kalshi_taker_fee_usd(buy_no, 1, centicent=True)
-        ey = p - buy_yes - fy
-        en = (1.0 - p) - buy_no - fn
-
-        if ey >= min_edge_buffer and ey >= en:
-            g = (1.0 if y >= 0.5 else 0.0) - buy_yes
-            net_1 = g - fy
-            tp_n += 1
-            tp_hit += int(net_1 > 0.0)
-            tp_gross += g
-            tp_fcc += fy
-            tp_fc += kalshi_taker_fee_usd(buy_yes, 1, centicent=False)
-            tp_cl_pnl[cl] = tp_cl_pnl.get(cl, 0.0) + net_1
-            # Conservative quarter-Kelly on $20 bankroll (max $1.00 risk/trade, whole contracts)
-            denom = max(0.05, 1.0 - buy_yes)
-            kelly = min(0.05, max(0.0, 0.25 * ey / denom))
-            qty = max(1, int(min(1.0, bankroll * kelly) / max(0.05, buy_yes)))
-            bankroll += qty * g - kalshi_taker_fee_usd(buy_yes, qty, centicent=True)
-        elif en >= min_edge_buffer:
-            g = (1.0 if y < 0.5 else 0.0) - buy_no
-            net_1 = g - fn
-            tp_n += 1
-            tp_hit += int(net_1 > 0.0)
-            tp_gross += g
-            tp_fcc += fn
-            tp_fc += kalshi_taker_fee_usd(buy_no, 1, centicent=False)
-            tp_cl_pnl[cl] = tp_cl_pnl.get(cl, 0.0) + net_1
-            denom = max(0.05, 1.0 - buy_no)
-            kelly = min(0.05, max(0.0, 0.25 * en / denom))
-            qty = max(1, int(min(1.0, bankroll * kelly) / max(0.05, buy_no)))
-            bankroll += qty * g - kalshi_taker_fee_usd(buy_no, qty, centicent=True)
-
-        if bankroll > peak_bankroll:
-            peak_bankroll = bankroll
-        max_dd = max(max_dd, peak_bankroll - bankroll)
-
-        if (p - px) >= 0.03:
-            g = (1.0 if y >= 0.5 else 0.0) - px
-            m_n += 1
-            m_hit += int(g > 0.0)
-            m_net += g
-        elif (px - p) >= 0.03:
-            g = (1.0 if y < 0.5 else 0.0) - (1.0 - px)
-            m_n += 1
-            m_hit += int(g > 0.0)
-            m_net += g
-
-    cl_vals = list(tp_cl_pnl.values())
-    if len(cl_vals) > 1:
-        m_c = sum(cl_vals) / len(cl_vals)
-        v_c = sum((x - m_c) ** 2 for x in cl_vals) / (len(cl_vals) - 1)
-        se_c = math.sqrt(v_c / len(cl_vals))
-        tp_t = (m_c / se_c) if se_c > 1e-12 else 0.0
-    else:
-        tp_t = 0.0
-
-    return AfterFeeReplayReport(
-        grade="CausalReplay(zero_stale_quotes_kalshi_exact_fees)",
-        full_spread_trades=fs_n,
-        full_spread_hits=fs_hit,
-        full_spread_gross_usd=round(fs_gross, 4),
-        full_spread_net_centicent_usd=round(fs_gross - fs_fcc, 4),
-        full_spread_net_cent_usd=round(fs_gross - fs_fc, 4),
-        trade_print_1c_trades=tp_n,
-        trade_print_1c_hits=tp_hit,
-        trade_print_1c_clusters=len(cl_vals),
-        trade_print_1c_gross_usd=round(tp_gross, 4),
-        trade_print_1c_fees_centicent_usd=round(tp_fcc, 4),
-        trade_print_1c_net_centicent_usd=round(tp_gross - tp_fcc, 4),
-        trade_print_1c_net_cent_usd=round(tp_gross - tp_fc, 4),
-        trade_print_1c_cluster_t_stat=round(tp_t, 3),
-        maker_trades=m_n,
-        maker_hits=m_hit,
-        maker_net_zero_fee_usd=round(m_net, 4),
-        bankroll_20_taker_net_usd=round(bankroll - 20.0, 4),
-        bankroll_20_max_drawdown_usd=round(max_dd, 4),
-    )
-
-
-def compute_causal_oos_calibration(
-    *,
-    probs: list[float],
-    minute_one_probs: list[float],
-    baseline_prices: list[float],
-    bids: list[float | None],
-    asks: list[float | None],
-    last_is_trade: list[bool],
-    outcomes: list[float],
-    clusters: list[str],
-    has_cfb_flags: list[bool],
-    n_oos_censored: int,
-    scope_id: str,
-    population_id: str,
-    clip_eps: float = 0.005,
-) -> CausalOosCalibrationReport:
-    n = len(outcomes)
-    if n == 0 or not (len(probs) == len(minute_one_probs) == len(baseline_prices) == len(clusters) == n):
-        raise ValueError("mismatched or empty OOS arrays")
-
-    p_hats = [rat_from_float(min(max(p, 0.0), 1.0)) for p in probs]
-    m1_hats = [rat_from_float(min(max(p, 0.0), 1.0)) for p in minute_one_probs]
-    b_hats = [rat_from_float(min(max(p, 0.0), 1.0)) for p in baseline_prices]
-    ys = [Fraction(1, 1) if y >= 0.5 else Fraction(0, 1) for y in outcomes]
-
-    sum_model_sq = sum((p - y) * (p - y) for p, y in zip(p_hats, ys))
-    sum_mkt_sq = sum((b - y) * (b - y) for b, y in zip(b_hats, ys))
-    model_brier = sum_model_sq / n
-    market_brier = sum_mkt_sq / n
-    m1_brier = sum((p - y) * (p - y) for p, y in zip(m1_hats, ys)) / n
-    emp_rate = sum(ys) / n
-    const_brier = sum((emp_rate - y) * (emp_rate - y) for y in ys) / n
-
-    n_total = n + max(0, n_oos_censored)
-    model_cens_lo = sum_model_sq / n_total
-    model_cens_hi = (sum_model_sq + max(0, n_oos_censored)) / n_total
-    mkt_cens_lo = sum_mkt_sq / n_total
-    mkt_cens_hi = (sum_mkt_sq + max(0, n_oos_censored)) / n_total
-
-    cluster_model: dict[str, list[Fraction]] = {}
-    cluster_mkt: dict[str, list[Fraction]] = {}
-    for cl, p, b, y in zip(clusters, p_hats, b_hats, ys):
-        cluster_model.setdefault(cl, []).append((p - y) * (p - y))
-        cluster_mkt.setdefault(cl, []).append((b - y) * (b - y))
-    cluster_model_brier = sum(sum(v) / len(v) for v in cluster_model.values()) / len(cluster_model)
-    cluster_market_brier = sum(sum(v) / len(v) for v in cluster_mkt.values()) / len(cluster_mkt)
-
-    # Strictly liquid slices (`fresh_trade_prints`, `fresh_two_sided_tickers`, `cfb_trade_prints`)!
-    tp_idxs = [i for i, is_tr in enumerate(last_is_trade) if is_tr]
-    cfb_tp_idxs = [i for i in tp_idxs if has_cfb_flags[i]]
-    fs_idxs = [
-        i
-        for i in range(n)
-        if (not last_is_trade[i])
-        and bids[i] is not None
-        and asks[i] is not None
-        and 0.01 <= bids[i] < asks[i] <= 0.99
-        and (asks[i] - bids[i]) <= 0.10
-    ]
-
-    # Simulated price-null multiplicative product STRICTLY on liquid real trade prints
-    # (never inflated by empty-book one-sided midpoints; still explicitly NOT an escrow Claim B certificate!).
-    wealth = Fraction(1, 1)
-    for i in tp_idxs:
-        p, b, y = p_hats[i], b_hats[i], ys[i]
-        diff = p - b
-        f_i = max(Fraction(-9, 20), min(Fraction(9, 20), diff * Fraction(4, 5)))
-        factor_yes = Fraction(1, 1) + f_i * (Fraction(1, 1) - b)
-        factor_no = Fraction(1, 1) - f_i * b
-        assert factor_yes >= 0 and factor_no >= 0
-        assert b * factor_yes + (Fraction(1, 1) - b) * factor_no == Fraction(1, 1)
-        wealth *= factor_yes if y == 1 else factor_no
-    sim_e_prod_liquid = Fraction(int(math.floor(float(wealth) * 1_000_000)), 1_000_000)
-
-    sum_log_pred = 0.0
-    sum_log_base = 0.0
-    for p_f, b_f, y_f in zip(probs, baseline_prices, outcomes):
-        q = min(max(p_f, clip_eps), 1.0 - clip_eps)
-        qb = min(max(b_f, clip_eps), 1.0 - clip_eps)
-        sum_log_pred += math.log(q if y_f >= 0.5 else (1.0 - q))
-        sum_log_base += math.log(qb if y_f >= 0.5 else (1.0 - qb))
-
-    tp_slice = _compute_liquid_slice(tp_idxs, probs, baseline_prices, outcomes, clusters, clip_eps)
-    fs_slice = _compute_liquid_slice(fs_idxs, probs, baseline_prices, outcomes, clusters, clip_eps)
-    cfb_tp_slice = (
-        _compute_liquid_slice(cfb_tp_idxs, probs, baseline_prices, outcomes, clusters, clip_eps)
-        if cfb_tp_idxs
-        else None
-    )
-
-    replay = _simulate_zero_stale_replay(
-        probs=probs,
-        baseline_prices=baseline_prices,
-        bids=bids,
-        asks=asks,
-        last_is_trade=last_is_trade,
-        outcomes=outcomes,
-        clusters=clusters,
-    )
-
-    return CausalOosCalibrationReport(
+    return ProperScoreOosReport(
         scope_id=scope_id,
         population_id=population_id,
-        n_oos_resolved=n,
-        n_oos_censored=n_oos_censored,
-        n_clusters=len(cluster_model),
+        n_oos_issued=n_total,
+        n_oos_resolved=n_res,
+        n_oos_censored=n_cens,
+        n_resolved_clusters=len(cluster_model),
         model_brier=model_brier,
         model_brier_censoring_lo=model_cens_lo,
         model_brier_censoring_hi=model_cens_hi,
-        baseline_market_brier=market_brier,
-        baseline_market_brier_censoring_lo=mkt_cens_lo,
-        baseline_market_brier_censoring_hi=mkt_cens_hi,
+        baseline_brier=base_brier,
+        baseline_brier_censoring_lo=base_cens_lo,
+        baseline_brier_censoring_hi=base_cens_hi,
         baseline_const_brier=const_brier,
-        cluster_model_brier=cluster_model_brier,
-        cluster_market_brier=cluster_market_brier,
+        cluster_model_brier=cl_model_brier,
+        cluster_baseline_brier=cl_base_brier,
+        cluster_brier_diff_t_stat=t_stat,
         minute_one_brier=m1_brier,
-        simulated_price_null_e_product_liquid=sim_e_prod_liquid,
-        mean_oos_loglik=sum_log_pred / n,
-        baseline_mean_oos_loglik=sum_log_base / n,
-        trade_print_slice=tp_slice,
-        fresh_two_sided_slice=fs_slice,
-        cfb_trade_print_slice=cfb_tp_slice,
-        replay=replay,
+        minute_one_brier_censoring_lo=m1_cens_lo,
+        minute_one_brier_censoring_hi=m1_cens_hi,
+        mean_resolved_loglik=(ll_model / n_res) if n_res > 0 else None,
+        baseline_mean_resolved_loglik=(ll_base / n_ll_base) if n_ll_base > 0 else None,
+        observation_age=summarize_observation_ages(observation_ages_ns),
+        taped_fills=summarize_taped_fill_postings(taped_fills),
     )
+
+
+def verify_pinsker_outer_tv_radius(kl_radius_upper_rho: Fraction, tv_outer_radius_d: Fraction) -> bool:
+    """Exact certified outward Pinsker check (`2 * d^2 >= rho`, matching `rust/dataset/src/scoring.rs`)."""
+    if kl_radius_upper_rho < 0 or tv_outer_radius_d < 0:
+        return False
+    return Fraction(2, 1) * tv_outer_radius_d * tv_outer_radius_d >= kl_radius_upper_rho
+
+
+def trajectory_kr_net_cash_bracket(
+    outcomes: Sequence[TrajectoryOutcomeSpec],
+    credal_laws: Sequence[TrajectoryCredalLawSpec],
+    *,
+    wasserstein_radius: Fraction,
+    payoff_lipschitz: Fraction,
+) -> tuple[Fraction, Fraction]:
+    """Exact Kantorovich-Rubinstein net-cash expectation bracket over a non-convex credal family `K`
+    matching `rust/dataset/src/scoring.rs::TrajectoryLawTransportCertificate::net_cash_expectation_bracket`."""
+    if not outcomes or not credal_laws:
+        raise ValueError("outcomes and credal_laws must be non-empty")
+    if wasserstein_radius < 0 or payoff_lipschitz < 0:
+        raise ValueError("wasserstein_radius and payoff_lipschitz must be non-negative")
+    payoff_by_id = {o.outcome_id: o.net_cash_payoff for o in outcomes}
+    exps: list[Fraction] = []
+    for law in credal_laws:
+        p_sum = Fraction(0, 1)
+        exp_val = Fraction(0, 1)
+        for oid, prob in law.outcome_probs:
+            if prob < 0 or oid not in payoff_by_id:
+                raise ValueError(f"Invalid law {law.law_id} outcome {oid!r} prob {prob}")
+            p_sum += prob
+            exp_val += prob * payoff_by_id[oid]
+        if p_sum != Fraction(1, 1):
+            raise ValueError(f"Law {law.law_id} probabilities sum to {p_sum} != 1")
+        exps.append(exp_val)
+    shift = payoff_lipschitz * wasserstein_radius
+    return min(exps) - shift, max(exps) + shift
+
+
+def trajectory_worst_prefix_downside_upper_bound(
+    outcomes: Sequence[TrajectoryOutcomeSpec],
+    credal_laws: Sequence[TrajectoryCredalLawSpec],
+    *,
+    wasserstein_radius: Fraction,
+    downside_lipschitz: Fraction,
+) -> Fraction:
+    """Exact Kantorovich-Rubinstein upper bound on expected worst-prefix downside over `K`."""
+    if not outcomes or not credal_laws:
+        raise ValueError("outcomes and credal_laws must be non-empty")
+    if wasserstein_radius < 0 or downside_lipschitz < 0:
+        raise ValueError("wasserstein_radius and downside_lipschitz must be non-negative")
+    down_by_id = {o.outcome_id: o.worst_prefix_downside for o in outcomes}
+    exps: list[Fraction] = []
+    for law in credal_laws:
+        p_sum = Fraction(0, 1)
+        exp_val = Fraction(0, 1)
+        for oid, prob in law.outcome_probs:
+            if prob < 0 or oid not in down_by_id:
+                raise ValueError(f"Invalid law {law.law_id} outcome {oid!r} prob {prob}")
+            p_sum += prob
+            exp_val += prob * down_by_id[oid]
+        if p_sum != Fraction(1, 1):
+            raise ValueError(f"Law {law.law_id} probabilities sum to {p_sum} != 1")
+        exps.append(exp_val)
+    return max(exps) + downside_lipschitz * wasserstein_radius

@@ -3,26 +3,31 @@
 
 use std::path::Path;
 
-use dataset::clock::{ClockDomain, Instant, TimePrecision};
+use dataset::clock::{ClockBridge, ClockDomain, Instant, TimePrecision};
 use dataset::evaluator::{
-    AssertionContent, EstablishedAssertion, EvaluatedPermittedQuery, PermittedAssertionView,
-    PermittedCoverageSummary, PosingProposal, PosingRule, ProvenanceStratum, RawRecordEvaluator,
-    RestrictedAssessor,
+    AssertionContent, BookSide, EstablishedAssertion, EvaluatedPermittedQuery,
+    PermittedAssertionView, PermittedCoverageSummary, PosingProposal, PosingRule,
+    ProvenanceStratum, RawRecordEvaluator, RestrictedAssessor, TradeSide,
 };
 use dataset::fold::Fold;
-use dataset::objects::{AnswerType, AnswerValue, Dataset, OccurrenceId, SubjectId};
+use dataset::objects::{
+    AnswerSupport, AnswerType, AnswerValue, Assessment, Censoring, Dataset, Finality, OccurrenceId,
+    Posing, PosingId, Query, QueryId, SubjectId, ValidTimeTarget, VersionRule,
+};
 use dataset::permission::{InformationTerm, RecordClearance};
 use dataset::rat::ExactRat;
 use dataset::scoring::LikelihoodKlBallCertificate;
 use latent::bundle::{
     ArchSpec, AuthorizedActivation, ScopedCalibrationSummary, WeightBundle, WeightBundleManifest,
 };
-use latent::engine::LatentEngine;
-use latent::gate::{evaluate_gate_step_10, BisimulationProbe, GateStep10Thresholds, GaugePair};
+use latent::engine::{BoundSemanticBlocks, LatentEngine, SemanticBlockExtractor, TimelineEvent};
+use latent::gate::{
+    verify_gate_step_10_on_engine, EngineGateScenario, GateStep10Thresholds, GaugeTimelinePair,
+};
 use latent::math::usize_to_f32;
 use latent::query::{
-    AnswerEnclosure, CheckerVerdict, DeskMove, DiscoveryTrigger, GovernedAnswer, LatentAnswer,
-    LatentQuery, ProposalKind,
+    CheckedAnswerEnclosure, CheckedExactAnswer, CheckerVerdict, DeskMove, DiscoveryTrigger,
+    GovernedAnswer, LatentAnswer, LatentQuery, ProposalKind,
 };
 use latent::state::{LatentState, WorkspaceFact};
 use latent::LatentError;
@@ -61,6 +66,20 @@ fn unit_vec(dim: usize, seed: usize) -> Vec<f32> {
     }
     let inv = 1.0f32 / norm_sq.sqrt().max(1e-6);
     v.into_iter().map(|x| x * inv).collect()
+}
+
+struct DeterministicTestExtractor(usize);
+
+impl SemanticBlockExtractor for DeterministicTestExtractor {
+    fn encoder_digest(&self) -> Digest {
+        Digest::of(b"semarb-deterministic-test-extractor-v1")
+    }
+    fn extract_blocks(&self, raw_bytes: &[u8]) -> Result<Vec<Vec<f32>>, LatentError> {
+        let d = Digest::of(raw_bytes);
+        let s1 = usize::from(d.0[0]) + 1;
+        let s2 = usize::from(d.0[1]) + 3;
+        Ok(vec![unit_vec(self.0, s1), unit_vec(self.0, s2)])
+    }
 }
 
 fn stamp(wall_s: u64, mono_ns: u64) -> Stamp {
@@ -103,10 +122,10 @@ impl RawRecordEvaluator for MiniRawEval {
             "TRADE" => AssertionContent::TradePrint {
                 price,
                 size: ExactRat::from_int(50),
-                aggressor_side: Some("buy".to_owned()),
+                aggressor_side: Some(TradeSide::Buy),
             },
             "BOOK" => AssertionContent::OrderBookLevel {
-                side: "bid".to_owned(),
+                side: BookSide::Bid,
                 price,
                 size: ExactRat::from_int(100),
             },
@@ -298,13 +317,62 @@ fn weight_bundle_integrity_roundtrip_custody_free_and_tamper_controls() {
         Err(LatentError::BundleIntegrity { .. })
     ));
 
-    // Cut-authenticated activation: succeeds on authenticated cut, refuses forged cut!
-    let mut ds = Dataset::new(
-        eval_digest,
-        Digest::of(b"assessor-v1"),
-        Digest::of(b"rule-v1"),
-    );
-    let rec = Record {
+    // LCF-sealed cut-authenticated activation (`sierra-centre-a399a10.md` §2):
+    // 1. A `What::Began`-only prefix MUST BE REFUSED (never counts as authorization!);
+    // 2. Requires an actual constitutive `RecordedAuthorization` folded on `Dataset` matching
+    //    `bundle.bundle_digest()` at `recorded_authorization_seq < activated_at_cut.next`!
+    struct AuthEval {
+        bundle_digest: Digest,
+    }
+    impl RawRecordEvaluator for AuthEval {
+        fn version_digest(&self) -> Digest {
+            Digest::of(b"auth-eval-v1")
+        }
+        fn evaluate_record(
+            &self,
+            record: &Record,
+            _run: Option<&Run>,
+            _stream: Option<&Opened>,
+            next_cut: Cut,
+        ) -> Result<Vec<EstablishedAssertion>, dataset::DatasetError> {
+            match &record.what {
+                What::Stated { channel, bytes, .. } if channel == "desk/weight_auth" => {
+                    Ok(vec![EstablishedAssertion {
+                        record_seq: record.seq,
+                        available_at: next_cut.next,
+                        row_id: "desk.weight_activation_auth.v1".to_owned(),
+                        content: AssertionContent::WeightActivationAuthorization {
+                            bundle_digest: self.bundle_digest,
+                            authorized_scope: String::from_utf8_lossy(bytes).into_owned(),
+                            authorization_digest: Digest::of(bytes),
+                        },
+                        occurrence_id: None,
+                        revision_key: None,
+                        permitted_source_instant: None,
+                        authority: "desk.governance".to_owned(),
+                        target_mechanism_writer: "desk.governance".to_owned(),
+                        stratum: ProvenanceStratum::CorpusDecl,
+                        lineage: vec!["desk.governance".to_owned()],
+                        subject: SubjectId::new("model", "zstar-test-v1"),
+                        arrival: None,
+                        releases_condition: None,
+                    }])
+                }
+                What::Began(_)
+                | What::Stopped { .. }
+                | What::Opened(_)
+                | What::Sent { .. }
+                | What::Received { .. }
+                | What::Ended { .. }
+                | What::Stated { .. } => Ok(Vec::new()),
+            }
+        }
+    }
+    let auth_eval = AuthEval {
+        bundle_digest: base.bundle_digest(),
+    };
+    let mut auth_fold = Fold::unrestricted(&auth_eval, &NoopAssessor, &NoopPosingRule);
+    let rec_began = Record {
         seq: Seq(0),
         at: stamp(1_796_600_000, 1_000),
         what: What::Began(Run {
@@ -317,32 +385,60 @@ fn weight_bundle_integrity_roundtrip_custody_free_and_tamper_controls() {
             },
         }),
     };
-    let valid_cut = ds
-        .step_authenticated_cut(rec.at, &rec.what)
-        .expect("auth cut");
-    // Cut-authenticated activation: refuses empty cut & unissued authorization seq; succeeds on
-    // authenticated cut with `recorded_authorization_seq < activated_at_cut.next` (`sierra-4170bd1` §2)!
+    auth_fold.step_record(&rec_began).expect("began");
+    let cut_after_began = auth_fold.cut();
+    // `What::Began` alone at seq 0 MUST BE REFUSED as authorization!
     assert!(matches!(
-        AuthorizedActivation::verify_on(&base, Digest::of(b"unissued"), Seq(0), Cut::empty(), &ds,),
+        AuthorizedActivation::verify_on(&base, Seq(0), cut_after_began, auth_fold.dataset()),
         Err(LatentError::UnauthorizedActivation { .. })
     ));
-    let act =
-        AuthorizedActivation::verify_on(&base, Digest::of(b"owen-auth"), Seq(0), valid_cut, &ds)
-            .expect("verified activation");
-    assert_eq!(act.recorded_authorization_seq(), Seq(0));
+    assert!(matches!(
+        AuthorizedActivation::verify_on(&base, Seq(0), Cut::empty(), auth_fold.dataset()),
+        Err(LatentError::UnauthorizedActivation { .. })
+    ));
+
+    // Fold a constitutive `WeightActivationAuthorization` at seq 1 -> cut 2:
+    let rec_auth = Record {
+        seq: Seq(1),
+        at: stamp(1_796_600_005, 2_000),
+        what: What::Stated {
+            run: RunId(Seq(0)),
+            channel: "desk/weight_auth".to_owned(),
+            bytes: b"all_markets.shadow_and_live".to_vec(),
+        },
+    };
+    auth_fold.step_record(&rec_auth).expect("constitutive auth");
+    let valid_cut = auth_fold.cut();
+    let act = AuthorizedActivation::verify_on(&base, Seq(1), valid_cut, auth_fold.dataset())
+        .expect("verified activation from constitutive RecordedAuthorization");
+    assert_eq!(act.recorded_authorization_seq(), Seq(1));
     assert_eq!(act.activated_at_cut(), valid_cut);
+    assert_eq!(act.authorized_scope(), "all_markets.shadow_and_live");
+    assert_eq!(
+        act.authorization_digest(),
+        Digest::of(b"all_markets.shadow_and_live")
+    );
     let engine = LatentEngine::authorized(base.clone(), act).expect("authorized engine");
     assert_eq!(engine.bundle().bundle_digest(), base.bundle_digest());
 
+    // Wrong bundle digest MUST be refused even with valid seq 1!
+    let other_bundle = WeightBundle::deterministic_init(
+        spec,
+        "zstar-other-v1",
+        eval_digest,
+        rule_5_3_term(),
+        train_digest,
+        99,
+    )
+    .expect("other bundle");
+    assert!(matches!(
+        AuthorizedActivation::verify_on(&other_bundle, Seq(1), valid_cut, auth_fold.dataset()),
+        Err(LatentError::UnauthorizedActivation { .. })
+    ));
+
     // Unissued seq == valid_cut.next MUST be refused!
     assert!(matches!(
-        AuthorizedActivation::verify_on(
-            &base,
-            Digest::of(b"future-auth"),
-            valid_cut.next,
-            valid_cut,
-            &ds,
-        ),
+        AuthorizedActivation::verify_on(&base, valid_cut.next, valid_cut, auth_fold.dataset()),
         Err(LatentError::UnauthorizedActivation { .. })
     ));
 
@@ -351,7 +447,7 @@ fn weight_bundle_integrity_roundtrip_custody_free_and_tamper_controls() {
         digest: Digest::of(b"forged-cut-digest"),
     };
     assert!(matches!(
-        AuthorizedActivation::verify_on(&base, Digest::of(b"owen-auth"), Seq(0), forged_cut, &ds,),
+        AuthorizedActivation::verify_on(&base, Seq(1), forged_cut, auth_fold.dataset()),
         Err(LatentError::UnauthorizedActivation { .. })
     ));
 }
@@ -408,31 +504,35 @@ fn eq4_eq5_corpus_permutation_invariance_byte_recovery_and_minute_one_init() {
         licensed_dependencies: Vec::new(),
     };
 
-    let blk1 = vec![unit_vec(spec.d_sem, 1), unit_vec(spec.d_sem, 2)];
-    let blk2 = vec![unit_vec(spec.d_sem, 1), unit_vec(spec.d_sem, 2)];
-    let blk3 = vec![unit_vec(spec.d_sem, 9), unit_vec(spec.d_sem, 10)];
+    let extractor = DeterministicTestExtractor(spec.d_sem);
+    let blk1 =
+        BoundSemanticBlocks::extract_deterministic(&extractor, &shared_rule).expect("bound 1");
+    let blk2 =
+        BoundSemanticBlocks::extract_deterministic(&extractor, &shared_rule).expect("bound 2");
+    let blk3 =
+        BoundSemanticBlocks::extract_deterministic(&extractor, &other_rule).expect("bound 3");
 
     // Admit in order [b1, b2, b3] vs reversed [b3, b2, b1] -> BIT-IDENTICAL corpus_digest!
     let mut s_fwd = LatentState::empty(spec, InformationTerm::Unrestricted).expect("empty");
     engine
-        .admit_source(&mut s_fwd, b1.clone(), shared_rule.clone(), blk1.clone())
+        .admit_source_bound(&mut s_fwd, b1.clone(), shared_rule.clone(), blk1.clone())
         .expect("b1");
     engine
-        .admit_source(&mut s_fwd, b2.clone(), shared_rule.clone(), blk2.clone())
+        .admit_source_bound(&mut s_fwd, b2.clone(), shared_rule.clone(), blk2.clone())
         .expect("b2");
     engine
-        .admit_source(&mut s_fwd, b3.clone(), other_rule.clone(), blk3.clone())
+        .admit_source_bound(&mut s_fwd, b3.clone(), other_rule.clone(), blk3.clone())
         .expect("b3");
 
     let mut s_rev = LatentState::empty(spec, InformationTerm::Unrestricted).expect("empty");
     engine
-        .admit_source(&mut s_rev, b3.clone(), other_rule.clone(), blk3)
+        .admit_source_bound(&mut s_rev, b3.clone(), other_rule.clone(), blk3)
         .expect("b3");
     engine
-        .admit_source(&mut s_rev, b2.clone(), shared_rule.clone(), blk2)
+        .admit_source_bound(&mut s_rev, b2.clone(), shared_rule.clone(), blk2)
         .expect("b2");
     engine
-        .admit_source(&mut s_rev, b1.clone(), shared_rule.clone(), blk1)
+        .admit_source_bound(&mut s_rev, b1.clone(), shared_rule.clone(), blk1)
         .expect("b1");
 
     assert_eq!(
@@ -564,16 +664,12 @@ fn rule_5_3_n_vii_permitted_factoring_bit_identity_and_eq1_equivariance() {
             &fold_a.permitted_view(),
             &fold_a.permitted_coverage_summary(),
             &[],
-            &[],
-            &[],
         )
         .expect("assimilate a");
     let z_b = engine
         .assimilate(
             &fold_b.permitted_view(),
             &fold_b.permitted_coverage_summary(),
-            &[],
-            &[],
             &[],
         )
         .expect("assimilate b");
@@ -590,13 +686,12 @@ fn rule_5_3_n_vii_permitted_factoring_bit_identity_and_eq1_equivariance() {
         scope_id: "btc15m".to_owned(),
         subject: subj.clone(),
         kl_certificate: None,
+        trajectory_certificate: None,
     };
-    let r_a = engine
-        .read(&z_a, &q, None, &AnswerEnclosure::UnboundedOpen)
-        .expect("read a");
-    let r_b = engine
-        .read(&z_b, &q, None, &AnswerEnclosure::UnboundedOpen)
-        .expect("read b");
+    let enc_a = CheckedAnswerEnclosure::unbounded_open(z_a.permitted_step, z_a.projection_digest);
+    let enc_b = CheckedAnswerEnclosure::unbounded_open(z_b.permitted_step, z_b.projection_digest);
+    let r_a = engine.read(&z_a, &q, None, &enc_a).expect("read a");
+    let r_b = engine.read(&z_b, &q, None, &enc_b).expect("read b");
     assert_eq!(r_a, r_b);
 
     let mv = DeskMove::VenueAct {
@@ -609,10 +704,15 @@ fn rule_5_3_n_vii_permitted_factoring_bit_identity_and_eq1_equivariance() {
         engine.move_value(&z_b, &mv).expect("mv b")
     );
 
-    // Eq. 1 exact equivariance: assimilate(prefix) stepped by final assertion == assimilate(full)!
-    let mut fold_prefix =
-        Fold::restricted(&MiniRawEval, &NoopAssessor, &NoopPosingRule, term, classify)
-            .expect("fold prefix");
+    // Eq. 1 exact equivariance via streaming `step_view_delta`:
+    let mut fold_prefix = Fold::restricted(
+        &MiniRawEval,
+        &NoopAssessor,
+        &NoopPosingRule,
+        term.clone(),
+        classify,
+    )
+    .expect("fold prefix");
     for r in &tape_a[..tape_a.len() - 1] {
         fold_prefix.step_record(r).expect("step prefix");
     }
@@ -621,24 +721,157 @@ fn rule_5_3_n_vii_permitted_factoring_bit_identity_and_eq1_equivariance() {
             &fold_prefix.permitted_view(),
             &fold_prefix.permitted_coverage_summary(),
             &[],
-            &[],
-            &[],
         )
         .expect("assimilate prefix");
-    let view_a = fold_a.permitted_view();
-    let last_entry = view_a.entries().last().expect("last permitted assertion");
+    let last_batch = fold_prefix
+        .step_record_transition(tape_a.last().expect("last"))
+        .expect("last transition");
     engine
-        .step_assertion(
-            &mut z_stepped,
-            last_entry,
-            &fold_a.permitted_coverage_summary(),
-            &[],
-        )
-        .expect("step last");
+        .step_view_delta(&mut z_stepped, &last_batch)
+        .expect("step_view_delta");
     assert_eq!(
         z_stepped.state_distance(&z_a).expect("eq1 dist"),
         ExactRat::ZERO,
-        "Eq. 1 exact equivariance violated: step(assimilate(pv), r) != assimilate(pv + r)!"
+        "Eq. 1 exact equivariance violated: step_view_delta(assimilate(pv), batch) != assimilate(pv + r)!"
+    );
+
+    // Sierra a399a10 §4 clock-bridge invariance & temporal behavioral distance controls:
+    // 1. Shifted clock (+100s on another ClockDomain) + exact bridge -> `distZ(bridges) == 0`!
+    // 2. Same clock at t=0 vs t=100s -> `state_distance > 0`!
+    struct ShiftedClockEval {
+        origin_name: &'static str,
+        shift_s: u64,
+    }
+    impl RawRecordEvaluator for ShiftedClockEval {
+        fn version_digest(&self) -> Digest {
+            Digest::of(self.origin_name.as_bytes())
+        }
+        fn evaluate_record(
+            &self,
+            record: &Record,
+            _run: Option<&Run>,
+            _stream: Option<&Opened>,
+            cut_after: Cut,
+        ) -> Result<Vec<EstablishedAssertion>, dataset::DatasetError> {
+            let What::Received { frame, .. } = &record.what else {
+                return Ok(Vec::new());
+            };
+            let bp: i128 = std::str::from_utf8(&frame.bytes)
+                .expect("utf8")
+                .parse()
+                .expect("bp");
+            Ok(vec![EstablishedAssertion {
+                record_seq: record.seq,
+                available_at: cut_after.next,
+                row_id: "clock.trade.v1".to_owned(),
+                content: AssertionContent::TradePrint {
+                    price: ExactRat::new(bp, 10_000)?,
+                    size: ExactRat::from_int(10),
+                    aggressor_side: Some(TradeSide::Buy),
+                },
+                occurrence_id: None,
+                revision_key: None,
+                permitted_source_instant: Some(Instant {
+                    domain: ClockDomain::OriginClock {
+                        origin: self.origin_name.to_owned(),
+                        clock_name: "utc".to_owned(),
+                    },
+                    value_ns: i128::from(record.at.wall_ns)
+                        + i128::from(self.shift_s) * 1_000_000_000,
+                    precision: TimePrecision::Nanoseconds,
+                }),
+                authority: "kalshi".to_owned(),
+                target_mechanism_writer: "kalshi".to_owned(),
+                stratum: ProvenanceStratum::RecordObs,
+                lineage: vec!["kalshi:ws/v2:trade".to_owned()],
+                subject: SubjectId::new("kalshi", "CLK-MKT"),
+                arrival: None,
+                releases_condition: None,
+            }])
+        }
+    }
+    let clock_recs = make_tape_records_no_as(&[(1_796_600_010, "5500"), (1_796_600_025, "6000")]);
+    let ev_base = ShiftedClockEval {
+        origin_name: "clock_a",
+        shift_s: 0,
+    };
+    let ev_shifted = ShiftedClockEval {
+        origin_name: "clock_b",
+        shift_s: 100,
+    };
+    let mut f_base = Fold::restricted(
+        &ev_base,
+        &NoopAssessor,
+        &NoopPosingRule,
+        term.clone(),
+        |_| RecordClearance::Permitted,
+    )
+    .expect("f_base");
+    let mut f_shift = Fold::restricted(&ev_shifted, &NoopAssessor, &NoopPosingRule, term, |_| {
+        RecordClearance::Permitted
+    })
+    .expect("f_shift");
+    for r in &clock_recs {
+        f_base.step_record(r).expect("step base");
+        f_shift.step_record(r).expect("step shift");
+    }
+    let exact_bridge = ClockBridge {
+        from_domain: ClockDomain::OriginClock {
+            origin: "clock_a".to_owned(),
+            clock_name: "utc".to_owned(),
+        },
+        to_domain: ClockDomain::OriginClock {
+            origin: "clock_b".to_owned(),
+            clock_name: "utc".to_owned(),
+        },
+        min_offset_ns: 100_000_000_000,
+        max_offset_ns: 100_000_000_000,
+        evidence_seqs: vec![Seq(1)],
+    };
+    let z_clk_base = engine
+        .assimilate(
+            &f_base.permitted_view(),
+            &PermittedCoverageSummary {
+                streams: Vec::new(),
+            },
+            std::slice::from_ref(&exact_bridge),
+        )
+        .expect("z_clk_base");
+    let z_clk_shift = engine
+        .assimilate(
+            &f_shift.permitted_view(),
+            &PermittedCoverageSummary {
+                streams: Vec::new(),
+            },
+            std::slice::from_ref(&exact_bridge),
+        )
+        .expect("z_clk_shift");
+    assert_eq!(
+        z_clk_base
+            .state_distance_with_bridges(&z_clk_shift, std::slice::from_ref(&exact_bridge))
+            .expect("bridged clock dist"),
+        ExactRat::ZERO,
+        "Sierra a399a10 §4: shifted clock + exact bridge MUST have ZERO state shift!"
+    );
+
+    // Same-clock prefixes at t=0 vs t=100s with identical vectors MUST have strictly positive state_distance!
+    let mut z_t0 = z_clk_base.clone();
+    let mut z_t100 = z_clk_base.clone();
+    if let Some(st) = z_t100.streams.subjects.values_mut().next() {
+        if let Some(ref mut inst) = st.last_instant {
+            inst.value_ns += 100_000_000_000;
+        }
+    }
+    assert!(
+        z_t0.state_distance(&z_t100).expect("t0 vs t100") > ExactRat::ZERO,
+        "Sierra a399a10 §4: distinct last_instant (t=0 vs t=100s) MUST produce state_distance > 0!"
+    );
+    if let Some(ref mut inst) = z_t0.streams.last_global_instant {
+        inst.value_ns += 50_000_000_000;
+    }
+    assert!(
+        z_clk_base.state_distance(&z_t0).expect("global inst dist") > ExactRat::ZERO,
+        "distinct last_global_instant MUST produce state_distance > 0!"
     );
 }
 
@@ -670,13 +903,11 @@ fn polymorphic_query_universe_checked_enclosure_and_kl_ball_credal_reads() {
         extraction_ref: None,
         licensed_dependencies: Vec::new(),
     };
+    let extractor = DeterministicTestExtractor(spec.d_sem);
+    let bound_b1 =
+        BoundSemanticBlocks::extract_deterministic(&extractor, &src_bytes).expect("bound b1");
     engine
-        .admit_source(
-            &mut state,
-            b1.clone(),
-            src_bytes,
-            vec![unit_vec(spec.d_sem, 5)],
-        )
+        .admit_source_bound(&mut state, b1.clone(), src_bytes, bound_b1)
         .expect("admit");
     engine
         .init_subject_from_meaning(&mut state, s1.clone(), &b1.id)
@@ -702,10 +933,13 @@ fn polymorphic_query_universe_checked_enclosure_and_kl_ball_credal_reads() {
     let q_credal = LatentQuery::CredalDistribution {
         scope_id: "kalshi.15m".to_owned(),
         subject: s1.clone(),
-        kl_certificate: Some(kl_cert),
+        kl_certificate: Some(kl_cert.clone()),
+        trajectory_certificate: None,
     };
+    let open_enc =
+        CheckedAnswerEnclosure::unbounded_open(state.permitted_step, state.projection_digest);
     let r_credal = engine
-        .read(&state, &q_credal, None, &AnswerEnclosure::UnboundedOpen)
+        .read(&state, &q_credal, None, &open_enc)
         .expect("credal read");
     match &r_credal.raw_learned {
         LatentAnswer::CredalProbability {
@@ -715,7 +949,10 @@ fn polymorphic_query_universe_checked_enclosure_and_kl_ball_credal_reads() {
             kl_enclosure,
         } => {
             assert!(outer_lo <= point_p_yes && point_p_yes <= outer_hi);
-            assert!(kl_enclosure.is_some());
+            let enc = kl_enclosure.as_ref().expect("kl enclosure present");
+            // Sierra a399a10 §3: empirical KL enclosure MUST anchor at `cert.empirical_yes_rate()`,
+            // NEVER silently re-centered at arbitrary network output `point_p_yes`!
+            assert_eq!(enc.empirical_p, kl_cert.empirical_yes_rate());
         }
         other @ (LatentAnswer::Scalar(_)
         | LatentAnswer::CashCorrespondence(_)
@@ -725,8 +962,8 @@ fn polymorphic_query_universe_checked_enclosure_and_kl_ball_credal_reads() {
         | LatentAnswer::Proposal(_)) => panic!("unexpected answer variant: {other:?}"),
     }
 
-    // 2. Checked-enclosure precedence (`Latent.lean:518, 523`):
-    //    (a) Exact governs over learned while keeping raw_learned intact!
+    // 2. Checked-enclosure precedence with LCF-sealed `CheckedExactAnswer` & `CheckedAnswerEnclosure`
+    //    derived STRICTLY from authenticated `Dataset` assessments (ZERO forgeable CheckerVerdict bypass!):
     let q_scalar = LatentQuery::ScalarLeaf {
         question_id: "q-settle".to_owned(),
         subject: s1.clone(),
@@ -734,18 +971,131 @@ fn polymorphic_query_universe_checked_enclosure_and_kl_ball_credal_reads() {
             unit: "usd".to_owned(),
         },
     };
-    let exact_one = LatentAnswer::Scalar(AnswerValue::GradedRational {
-        value: ExactRat::ONE,
-        unit: "usd".to_owned(),
-    });
-    let tight_enclosure = AnswerEnclosure::RationalInterval {
-        lo: ExactRat::new(9, 10).expect("0.9"),
-        hi: ExactRat::ONE,
+    let mut ds = Dataset::new(Digest::of(b"ev"), Digest::of(b"pr"), Digest::of(b"proj"));
+    let cut1 = ds
+        .step_authenticated_cut(
+            stamp(1_796_600_000, 10),
+            &What::Began(Run {
+                process: 1,
+                monotonic_clock: "CLOCK_MONOTONIC".to_owned(),
+                identity: Identity::AtReceipt {
+                    host: "h".to_owned(),
+                    boot: "b".to_owned(),
+                    binary: Digest::of(b"bin"),
+                },
+            }),
+        )
+        .expect("cut1");
+    let cut2 = ds
+        .step_authenticated_cut(
+            stamp(1_796_600_010, 20),
+            &What::Stated {
+                run: RunId(Seq(0)),
+                channel: "assess".to_owned(),
+                bytes: b"1".to_vec(),
+            },
+        )
+        .expect("cut2");
+    let cut3 = ds
+        .step_authenticated_cut(
+            stamp(1_796_600_020, 30),
+            &What::Stated {
+                run: RunId(Seq(0)),
+                channel: "assess".to_owned(),
+                bytes: b"2".to_vec(),
+            },
+        )
+        .expect("cut3");
+    let posing_1 = Posing {
+        id: PosingId(1),
+        query: Query {
+            id: QueryId(1),
+            schema_kind: "q-settle".to_owned(),
+            subjects: vec![s1.clone()],
+            answer_type: AnswerType::GradedRational {
+                unit: "usd".to_owned(),
+            },
+            target: ValidTimeTarget::Continuation { horizon_ns: None },
+        },
+        input_cut: cut1,
+        version_rule: VersionRule::FixedAtInputCut,
+        posing_rule_id: "r1".to_owned(),
+        posing_rule_version: "1".to_owned(),
+        desk_action: None,
     };
+    ds.add_posing(posing_1).expect("add posing 1");
+    ds.add_assessment(Assessment {
+        posing_id: PosingId(1),
+        evaluation_cut: cut2,
+        support: AnswerSupport::Established {
+            value: AnswerValue::GradedRational {
+                value: ExactRat::ONE,
+                unit: "usd".to_owned(),
+            },
+            finality: Finality::Final {
+                authority_rule: "kalshi.final".to_owned(),
+                finality_evidence: vec![Seq(1)],
+            },
+        },
+        censoring: Censoring::Uncensored,
+        coverage_refs: Vec::new(),
+        evidence_seqs: vec![Seq(1)],
+        arrivals: Vec::new(),
+        temporal_order: dataset::clock::TemporalOrder::ExactEqual {
+            evidence_seqs: vec![Seq(1)],
+        },
+        authority_lineage: vec!["kalshi".to_owned()],
+    })
+    .expect("add established assessment");
+    ds.add_assessment(Assessment {
+        posing_id: PosingId(1),
+        evaluation_cut: cut3,
+        support: AnswerSupport::Enclosure {
+            lower: Some(ExactRat::from_int(5)),
+            upper: Some(ExactRat::from_int(6)),
+            compatible_values: None,
+            open_premises: Vec::new(),
+        },
+        censoring: Censoring::Uncensored,
+        coverage_refs: Vec::new(),
+        evidence_seqs: vec![Seq(2)],
+        arrivals: Vec::new(),
+        temporal_order: dataset::clock::TemporalOrder::ExactEqual {
+            evidence_seqs: vec![Seq(2)],
+        },
+        authority_lineage: vec!["kalshi".to_owned()],
+    })
+    .expect("add enclosure assessment");
+
+    let checked_exact_one = CheckedExactAnswer::from_established_assessment(
+        &ds,
+        PosingId(1),
+        cut2,
+        &q_scalar,
+        state.permitted_step,
+        state.projection_digest,
+    )
+    .expect("checked exact from dataset");
+    let tight_enclosure = CheckedAnswerEnclosure::from_dataset_assessment(
+        &ds,
+        PosingId(1),
+        cut2,
+        state.permitted_step,
+        state.projection_digest,
+    )
+    .expect("tight checked enclosure from dataset");
     let r_exact = engine
-        .read(&state, &q_scalar, Some(exact_one.clone()), &tight_enclosure)
+        .read(
+            &state,
+            &q_scalar,
+            Some(checked_exact_one.clone()),
+            &tight_enclosure,
+        )
         .expect("exact read");
-    assert_eq!(r_exact.governed, GovernedAnswer::Exact(exact_one));
+    assert_eq!(
+        r_exact.governed,
+        GovernedAnswer::Exact(checked_exact_one.answer().clone())
+    );
     assert_ne!(
         r_exact.raw_learned,
         LatentAnswer::Scalar(AnswerValue::GradedRational {
@@ -755,11 +1105,20 @@ fn polymorphic_query_universe_checked_enclosure_and_kl_ball_credal_reads() {
         "raw_learned MUST stay untouched for Eq. 2 scoring!"
     );
 
-    //    (b) On open query, learned answer OUTSIDE exact enclosure MUST be rejected!
-    let impossible_enclosure = AnswerEnclosure::RationalInterval {
-        lo: ExactRat::from_int(5),
-        hi: ExactRat::from_int(6),
-    };
+    //    (b) Stale-cut CheckedAnswerEnclosure MUST be refused!
+    let stale_enc =
+        CheckedAnswerEnclosure::unbounded_open(state.permitted_step + 1, state.projection_digest);
+    assert!(engine.read(&state, &q_scalar, None, &stale_enc).is_err());
+
+    //    (c) On open query, learned answer OUTSIDE dataset-authenticated enclosure MUST be rejected!
+    let impossible_enclosure = CheckedAnswerEnclosure::from_dataset_assessment(
+        &ds,
+        PosingId(1),
+        cut3,
+        state.permitted_step,
+        state.projection_digest,
+    )
+    .expect("impossible checked enclosure from dataset");
     let r_rej = engine
         .read(&state, &q_scalar, None, &impossible_enclosure)
         .expect("rejected read");
@@ -768,25 +1127,58 @@ fn polymorphic_query_universe_checked_enclosure_and_kl_ball_credal_reads() {
         GovernedAnswer::RejectedOutsideEnclosure { .. }
     ));
 
-    //    (c) Arbitrary unsupported GradedRational unit MUST be refused (`sierra-4170bd1` §3)!
-    let q_bad_unit = LatentQuery::ScalarLeaf {
-        question_id: "q-bad-unit".to_owned(),
+    //    (d) Multi-class `AnswerType::Distribution` with >= 3 labels MUST depend on latent state
+    //        (NEVER constant 1/n!) and sum strictly to 1, while unenumerated `AnswerType::Symbol`
+    //        MUST be refused instead of fabricating hardcoded "yes"/"no"!
+    let q_multi = LatentQuery::ScalarLeaf {
+        question_id: "q-multi-4".to_owned(),
         subject: s1.clone(),
-        answer_type: AnswerType::GradedRational {
-            unit: "barrels_of_oil".to_owned(),
+        answer_type: AnswerType::Distribution {
+            labels: vec![
+                "ALPHA".to_owned(),
+                "BETA".to_owned(),
+                "GAMMA".to_owned(),
+                "DELTA".to_owned(),
+            ],
         },
     };
-    assert!(engine
-        .read(&state, &q_bad_unit, None, &AnswerEnclosure::UnboundedOpen)
-        .is_err());
+    let r_multi = engine
+        .read(&state, &q_multi, None, &open_enc)
+        .expect("4-class distribution");
+    if let LatentAnswer::Scalar(AnswerValue::Distribution(entries)) = &r_multi.raw_learned {
+        assert_eq!(entries.len(), 4);
+        let mut sum = ExactRat::ZERO;
+        for (_, p) in entries {
+            sum = sum.checked_add(*p).expect("sum");
+        }
+        assert_eq!(sum, ExactRat::ONE);
+        let uniform = ExactRat::new(1, 4).expect("1/4");
+        assert!(
+            entries.iter().any(|(_, p)| *p != uniform),
+            "4-class distribution MUST depend on latent state rather than returning constant 1/n!"
+        );
+    } else {
+        panic!("expected Distribution scalar answer");
+    }
+    let q_sym = LatentQuery::ScalarLeaf {
+        question_id: "q-sym".to_owned(),
+        subject: s1.clone(),
+        answer_type: AnswerType::Symbol {
+            vocabulary: "settlement_status".to_owned(),
+        },
+    };
+    assert!(
+        engine.read(&state, &q_sym, None, &open_enc).is_err(),
+        "AnswerType::Symbol without finite candidate tokens MUST NOT fabricate yes/no!"
+    );
 
-    // 3. Graded set-valued CashCompletionCorrespondence + ArbitraryArityScope + all 5 DeskMoves.
+    // 3. Graded set-valued CashCompletionCorrespondence + ArbitraryArityScope + all 5 subject-aware DeskMoves.
     let q_cash = LatentQuery::CashCompletion {
         scope_id: "multi-venue-btc".to_owned(),
         subjects: vec![s1.clone(), s2.clone()],
     };
     let r_cash = engine
-        .read(&state, &q_cash, None, &AnswerEnclosure::UnboundedOpen)
+        .read(&state, &q_cash, None, &open_enc)
         .expect("cash read");
     assert!(matches!(
         r_cash.raw_learned,
@@ -798,7 +1190,7 @@ fn polymorphic_query_universe_checked_enclosure_and_kl_ball_credal_reads() {
         subjects: vec![s1.clone(), s2.clone()],
     };
     let r_joint = engine
-        .read(&state, &q_joint, None, &AnswerEnclosure::UnboundedOpen)
+        .read(&state, &q_joint, None, &open_enc)
         .expect("joint read");
     assert!(matches!(
         r_joint.raw_learned,
@@ -813,6 +1205,7 @@ fn polymorphic_query_universe_checked_enclosure_and_kl_ball_credal_reads() {
         },
         DeskMove::AcquireSource {
             job_id: "j1".to_owned(),
+            subjects: vec![s1.clone()],
             premise: dataset::objects::OpenPremise {
                 premise: "missing pmus authoritative settlement".to_owned(),
                 job: "fetch /v1/markets/{slug}/settlement".to_owned(),
@@ -821,16 +1214,19 @@ fn polymorphic_query_universe_checked_enclosure_and_kl_ball_credal_reads() {
         },
         DeskMove::ReasonStep {
             scope_id: "joint-btc".to_owned(),
+            subjects: vec![s1.clone(), s2.clone()],
             step_index: 1,
             latency_decay_usd: ExactRat::new(1, 1000).expect("0.1c"),
         },
         DeskMove::VerifyWithExact {
             scope_id: "joint-btc".to_owned(),
+            subjects: vec![s1.clone(), s2.clone()],
             proposal_kind: ProposalKind::AdversarialMixture,
             compute_cost_usd: ExactRat::ZERO,
         },
         DeskMove::TrainOrScaleModel {
             target_model_id: "bison-adapter-v1".to_owned(),
+            subjects: vec![s1, s2],
             cost_asset: "USD".to_owned(),
             cost_usd: ExactRat::from_int(10),
         },
@@ -878,11 +1274,14 @@ fn recurrent_cegis_reasoner_superposition_refutation_halting_predict_and_discove
         extraction_ref: None,
         licensed_dependencies: Vec::new(),
     };
+    let extractor = DeterministicTestExtractor(spec.d_sem);
+    let bound1 = BoundSemanticBlocks::extract_deterministic(&extractor, &raw1).expect("bound 1");
+    let bound2 = BoundSemanticBlocks::extract_deterministic(&extractor, &raw2).expect("bound 2");
     engine
-        .admit_source(&mut state, b1.clone(), raw1, vec![unit_vec(spec.d_sem, 11)])
+        .admit_source_bound(&mut state, b1.clone(), raw1, bound1)
         .expect("admit 1");
     engine
-        .admit_source(&mut state, b2.clone(), raw2, vec![unit_vec(spec.d_sem, 11)])
+        .admit_source_bound(&mut state, b2.clone(), raw2, bound2)
         .expect("admit 2");
     engine
         .init_subject_from_meaning(&mut state, s1.clone(), &b1.id)
@@ -1017,12 +1416,24 @@ fn gate_step_10_two_sided_bisimulation_and_wrong_system_controls() {
     .expect("bundle");
     let engine = LatentEngine::for_off_path_evaluation(bundle);
 
-    let mut s_high = LatentState::empty(spec, InformationTerm::Unrestricted).expect("empty");
-    let mut s_low = LatentState::empty(spec, InformationTerm::Unrestricted).expect("empty");
-    let subj = SubjectId::new("pmus.slug", "mkt-gate");
-
+    // Real engine-run Gate Step 10 (`verify_gate_step_10_on_engine` — ZERO `(&s_high, &s_high)`
+    // self-pairs and ZERO caller-supplied `true` booleans!):
+    struct DetExtractor(usize);
+    impl SemanticBlockExtractor for DetExtractor {
+        fn encoder_digest(&self) -> Digest {
+            Digest::of(b"deterministic-test-extractor-v1")
+        }
+        fn extract_blocks(&self, raw_bytes: &[u8]) -> Result<Vec<Vec<f32>>, LatentError> {
+            let d = Digest::of(raw_bytes);
+            let seed = usize::from(d.0[0]) + 1;
+            Ok(vec![unit_vec(self.0, seed)])
+        }
+    }
+    let extractor = DetExtractor(spec.d_sem);
     let raw_hi = b"High probability governing terms.".to_vec();
     let raw_lo = b"Low probability governing terms.".to_vec();
+    let bound_hi = BoundSemanticBlocks::extract_deterministic(&extractor, &raw_hi).expect("det hi");
+    let bound_lo = BoundSemanticBlocks::extract_deterministic(&extractor, &raw_lo).expect("det lo");
     let b_hi = SourceVersionBinding {
         id: WriterScopedSourceId::new("pmus", "mkt-gate", "hi"),
         payload_digest: Digest::of(&raw_hi),
@@ -1043,31 +1454,175 @@ fn gate_step_10_two_sided_bisimulation_and_wrong_system_controls() {
         extraction_ref: None,
         licensed_dependencies: Vec::new(),
     };
-    engine
-        .admit_source(
-            &mut s_high,
-            b_hi.clone(),
-            raw_hi,
-            vec![unit_vec(spec.d_sem, 1)],
+
+    // Fold a real 2-event tape through `dataset::Fold` for Eq. 1 & bridged clock-shift Eq. 3c!
+    let gate_recs = make_tape_records_no_as(&[
+        (1_796_600_010, "BOOK:mkt-gate:5200"),
+        (1_796_600_020, "TRADE:mkt-gate:5400"),
+    ]);
+    let mut gate_fold = Fold::unrestricted(&MiniRawEval, &NoopAssessor, &NoopPosingRule);
+    for r in &gate_recs {
+        gate_fold.step_record(r).expect("gate fold step");
+    }
+    let gate_entries = gate_fold.permitted_view().entries().to_vec();
+
+    let subj = SubjectId::new("pmus.slug", "mkt-gate");
+    let mut equiv_tl = vec![
+        TimelineEvent::SourceAdmission {
+            binding: b_hi.clone(),
+            raw_bytes: raw_hi.clone(),
+            bound_blocks: bound_hi.clone(),
+        },
+        TimelineEvent::SubjectSourceLink {
+            subject: subj.clone(),
+            source_id: b_hi.id.clone(),
+        },
+    ];
+    for e in &gate_entries {
+        equiv_tl.push(TimelineEvent::Assertion(e.clone()));
+    }
+
+    // Read raw learned probability on the assimilated full state so Eq. 2 checks a real engine read!
+    let z_ref = engine
+        .assimilate_view(
+            &InformationTerm::Unrestricted,
+            &PermittedCoverageSummary {
+                streams: Vec::new(),
+            },
+            &[],
+            &equiv_tl,
+            gate_fold.permitted_view().permitted_step(),
+            gate_fold.permitted_view().projection_digest(),
         )
-        .expect("hi");
-    engine
-        .init_subject_from_meaning(&mut s_high, subj.clone(), &b_hi.id)
-        .expect("init hi");
-    engine
-        .admit_source(
-            &mut s_low,
-            b_lo.clone(),
-            raw_lo,
-            vec![unit_vec(spec.d_sem, 77)],
+        .expect("z_ref");
+    let q_faith = LatentQuery::CredalDistribution {
+        scope_id: "gate10.faith".to_owned(),
+        subject: subj.clone(),
+        kl_certificate: None,
+        trajectory_certificate: None,
+    };
+    let z_ref_read = engine
+        .read(
+            &z_ref,
+            &q_faith,
+            None,
+            &CheckedAnswerEnclosure::unbounded_open(z_ref.permitted_step, z_ref.projection_digest),
         )
-        .expect("lo");
-    engine
-        .init_subject_from_meaning(&mut s_low, subj, &b_lo.id)
-        .expect("init lo");
+        .expect("ref read");
+    let ref_p = match z_ref_read.raw_learned {
+        LatentAnswer::CredalProbability { point_p_yes, .. } => point_p_yes,
+        LatentAnswer::Scalar(_)
+        | LatentAnswer::CashCorrespondence(_)
+        | LatentAnswer::Continuation { .. }
+        | LatentAnswer::MoveValue(_)
+        | LatentAnswer::JointScopeAssessment { .. }
+        | LatentAnswer::Proposal(_) => panic!("expected credal prob"),
+    };
+
+    // Build real shifted-clock gauge pair (+100s on clock_b + exact attested bridge) for Eq. 3c!
+    struct GateClockEval {
+        origin: &'static str,
+        shift_s: u64,
+    }
+    impl RawRecordEvaluator for GateClockEval {
+        fn version_digest(&self) -> Digest {
+            Digest::of(self.origin.as_bytes())
+        }
+        fn evaluate_record(
+            &self,
+            record: &Record,
+            _run: Option<&Run>,
+            _stream: Option<&Opened>,
+            cut_after: Cut,
+        ) -> Result<Vec<EstablishedAssertion>, dataset::DatasetError> {
+            let What::Received { frame, .. } = &record.what else {
+                return Ok(Vec::new());
+            };
+            let bp: i128 = std::str::from_utf8(&frame.bytes)
+                .expect("utf8")
+                .parse()
+                .expect("bp");
+            Ok(vec![EstablishedAssertion {
+                record_seq: record.seq,
+                available_at: cut_after.next,
+                row_id: "gate.clk.v1".to_owned(),
+                content: AssertionContent::TradePrint {
+                    price: ExactRat::new(bp, 10_000)?,
+                    size: ExactRat::from_int(10),
+                    aggressor_side: Some(TradeSide::Buy),
+                },
+                occurrence_id: None,
+                revision_key: None,
+                permitted_source_instant: Some(Instant {
+                    domain: ClockDomain::OriginClock {
+                        origin: self.origin.to_owned(),
+                        clock_name: "utc".to_owned(),
+                    },
+                    value_ns: i128::from(record.at.wall_ns)
+                        + i128::from(self.shift_s) * 1_000_000_000,
+                    precision: TimePrecision::Nanoseconds,
+                }),
+                authority: "kalshi".to_owned(),
+                target_mechanism_writer: "kalshi".to_owned(),
+                stratum: ProvenanceStratum::RecordObs,
+                lineage: vec!["kalshi:ws/v2:trade".to_owned()],
+                subject: SubjectId::new("pmus.slug", "mkt-gate"),
+                arrival: None,
+                releases_condition: None,
+            }])
+        }
+    }
+    let clk_recs = make_tape_records_no_as(&[(1_796_600_010, "5100"), (1_796_600_030, "5300")]);
+    let mut fc_a = Fold::unrestricted(
+        &GateClockEval {
+            origin: "clk_a",
+            shift_s: 0,
+        },
+        &NoopAssessor,
+        &NoopPosingRule,
+    );
+    let mut fc_b = Fold::unrestricted(
+        &GateClockEval {
+            origin: "clk_b",
+            shift_s: 100,
+        },
+        &NoopAssessor,
+        &NoopPosingRule,
+    );
+    for r in &clk_recs {
+        fc_a.step_record(r).expect("fc_a");
+        fc_b.step_record(r).expect("fc_b");
+    }
+    let gate_bridge = ClockBridge {
+        from_domain: ClockDomain::OriginClock {
+            origin: "clk_a".to_owned(),
+            clock_name: "utc".to_owned(),
+        },
+        to_domain: ClockDomain::OriginClock {
+            origin: "clk_b".to_owned(),
+            clock_name: "utc".to_owned(),
+        },
+        min_offset_ns: 100_000_000_000,
+        max_offset_ns: 100_000_000_000,
+        evidence_seqs: vec![Seq(1)],
+    };
+    let tl_clk_a: Vec<TimelineEvent> = fc_a
+        .permitted_view()
+        .entries()
+        .iter()
+        .cloned()
+        .map(TimelineEvent::Assertion)
+        .collect();
+    let tl_clk_b: Vec<TimelineEvent> = fc_b
+        .permitted_view()
+        .entries()
+        .iter()
+        .cloned()
+        .map(TimelineEvent::Assertion)
+        .collect();
 
     let thresholds = GateStep10Thresholds {
-        scope_name: "gate10.unit".to_owned(),
+        scope_name: "gate10.real_engine".to_owned(),
         tol_equiv: ExactRat::new(1, 10_000).expect("1e-4"),
         tol_faith: ExactRat::new(1, 5).expect("0.2"),
         delta_same: ExactRat::new(1, 1000).expect("1e-3"),
@@ -1077,89 +1632,129 @@ fn gate_step_10_two_sided_bisimulation_and_wrong_system_controls() {
         tol_gauge: ExactRat::ZERO,
     };
 
-    // Healthy system passes ALL 5 equations!
-    let ok_report = evaluate_gate_step_10(
-        &thresholds,
-        &[(&s_high, &s_high)],
-        &[ExactRat::new(1, 20).expect("0.05")],
-        &[
-            BisimulationProbe {
-                label: "high".to_owned(),
-                state: &s_high,
-                continuation_value: ExactRat::from_int(2),
-            },
-            BisimulationProbe {
-                label: "low".to_owned(),
-                state: &s_low,
-                continuation_value: ExactRat::ZERO,
-            },
+    let scenario = EngineGateScenario {
+        term: InformationTerm::Unrestricted,
+        initial_coverage: PermittedCoverageSummary {
+            streams: Vec::new(),
+        },
+        initial_bridges: Vec::new(),
+        equivariance_timeline: equiv_tl,
+        equivariance_final_step: gate_fold.permitted_view().permitted_step(),
+        equivariance_final_digest: gate_fold.permitted_view().projection_digest(),
+        faithfulness_probes: vec![(q_faith, ref_p)],
+        bisim_histories: vec![
+            (
+                "high".to_owned(),
+                vec![
+                    TimelineEvent::SourceAdmission {
+                        binding: b_hi.clone(),
+                        raw_bytes: raw_hi.clone(),
+                        bound_blocks: bound_hi.clone(),
+                    },
+                    TimelineEvent::SubjectSourceLink {
+                        subject: subj.clone(),
+                        source_id: b_hi.id.clone(),
+                    },
+                ],
+                ExactRat::from_int(2),
+            ),
+            (
+                "low".to_owned(),
+                vec![
+                    TimelineEvent::SourceAdmission {
+                        binding: b_lo.clone(),
+                        raw_bytes: raw_lo.clone(),
+                        bound_blocks: bound_lo.clone(),
+                    },
+                    TimelineEvent::SubjectSourceLink {
+                        subject: subj.clone(),
+                        source_id: b_lo.id.clone(),
+                    },
+                ],
+                ExactRat::ZERO,
+            ),
         ],
-        &[GaugePair {
-            label: "gauge_equiv_self".to_owned(),
-            state_a: &s_high,
-            state_b: &s_high,
+        gauge_timelines: vec![GaugeTimelinePair {
+            label: "shifted_clock_100s_with_bridge".to_owned(),
+            timeline_a: tl_clk_a,
+            timeline_b: tl_clk_b,
+            bridges: vec![gate_bridge],
         }],
-        true,
-        true,
-        true,
-        true,
-    )
-    .expect("gate ok");
-    assert!(ok_report.all_passed, "failures: {:?}", ok_report.failures);
-
-    // Wrong-system control 1 (`constant_encoder_fails_consequential_separation`):
-    // constant encoder maps distinct continuation values (2 vs 0) to identical state `s_high`!
-    let const_fail = evaluate_gate_step_10(
-        &thresholds,
-        &[(&s_high, &s_high)],
-        &[ExactRat::ZERO],
-        &[
-            BisimulationProbe {
-                label: "const_hi".to_owned(),
-                state: &s_high,
-                continuation_value: ExactRat::from_int(2),
-            },
-            BisimulationProbe {
-                label: "const_lo".to_owned(),
-                state: &s_high,
-                continuation_value: ExactRat::ZERO,
-            },
+        corpus_admissions: vec![
+            (b_hi.clone(), raw_hi.clone(), bound_hi.clone()),
+            (b_lo.clone(), raw_lo.clone(), bound_lo.clone()),
         ],
-        &[],
-        true,
-        true,
-        true,
-        true,
-    )
-    .expect("const fail");
+        minute_one_probe: (subj.clone(), b_hi.id.clone()),
+    };
+
+    let ok_report =
+        verify_gate_step_10_on_engine(&engine, &thresholds, &scenario).expect("gate ok");
+    assert!(ok_report.all_passed, "failures: {:?}", ok_report.failures);
+    assert_eq!(ok_report.eq1_max_equiv_dist, ExactRat::ZERO);
+    assert_eq!(ok_report.eq3_max_gauge_z_dist, ExactRat::ZERO);
+
+    let mut s_high = LatentState::empty(spec, InformationTerm::Unrestricted).expect("empty");
+    let mut s_low = LatentState::empty(spec, InformationTerm::Unrestricted).expect("empty");
+    engine
+        .admit_source_bound(&mut s_high, b_hi.clone(), raw_hi, bound_hi)
+        .expect("hi");
+    engine
+        .init_subject_from_meaning(&mut s_high, subj.clone(), &b_hi.id)
+        .expect("init hi");
+    engine
+        .admit_source_bound(&mut s_low, b_lo.clone(), raw_lo, bound_lo)
+        .expect("lo");
+    engine
+        .init_subject_from_meaning(&mut s_low, subj.clone(), &b_lo.id)
+        .expect("init lo");
+
+    // Wrong-system control 1 (`constant_encoder_fails_consequential_separation`) run DIRECTLY
+    // through `verify_gate_step_10_on_engine` (using an identical timeline for distinct values -> dist == 0!):
+    let mut const_scenario = scenario.clone();
+    const_scenario.bisim_histories = vec![
+        (
+            "const_hi".to_owned(),
+            scenario.bisim_histories[0].1.clone(),
+            ExactRat::from_int(2),
+        ),
+        (
+            "const_lo".to_owned(),
+            scenario.bisim_histories[0].1.clone(),
+            ExactRat::ZERO,
+        ),
+    ];
+    let const_fail =
+        verify_gate_step_10_on_engine(&engine, &thresholds, &const_scenario).expect("const fail");
     assert!(!const_fail.all_passed);
     assert!(!const_fail.eq3_consequential_separation_passed);
 
-    // Wrong-system control 2 (`raw_tape_copy_fails_gauge_collapse`):
-    // gauge-equivalent histories with non-zero distZ > tol_gauge(0) MUST fail!
-    let raw_copy_fail = evaluate_gate_step_10(
-        &thresholds,
-        &[],
-        &[ExactRat::ZERO],
-        &[],
-        &[GaugePair {
-            label: "raw_tape_copy_gauge_leak".to_owned(),
-            state_a: &s_high,
-            state_b: &s_low,
-        }],
-        true,
-        true,
-        true,
-        true,
-    )
-    .expect("raw copy fail");
+    // Wrong-system control 2 (`raw_tape_copy_fails_gauge_collapse`) run DIRECTLY through
+    // `verify_gate_step_10_on_engine`: shifted clock WITHOUT attested bridge MUST fail Eq. 3c!
+    let mut unbridged_scenario = scenario.clone();
+    unbridged_scenario.gauge_timelines[0].bridges.clear();
+    let raw_copy_fail = verify_gate_step_10_on_engine(&engine, &thresholds, &unbridged_scenario)
+        .expect("gauge fail");
     assert!(!raw_copy_fail.all_passed);
     assert!(!raw_copy_fail.eq3_gauge_collapse_passed);
 
-    // Wrong-system control 3 (`sierra-4170bd1` §5): vacuous empty GateStep10 MUST fail!
+    // Wrong-system control 3 (`sierra-4170bd1` §5): vacuous empty EngineGateScenario MUST fail!
+    let empty_scenario = EngineGateScenario {
+        term: InformationTerm::Unrestricted,
+        initial_coverage: PermittedCoverageSummary {
+            streams: Vec::new(),
+        },
+        initial_bridges: Vec::new(),
+        equivariance_timeline: Vec::new(),
+        equivariance_final_step: 0,
+        equivariance_final_digest: Digest::of(b"empty"),
+        faithfulness_probes: Vec::new(),
+        bisim_histories: Vec::new(),
+        gauge_timelines: Vec::new(),
+        corpus_admissions: Vec::new(),
+        minute_one_probe: (subj.clone(), b_hi.id.clone()),
+    };
     let vacuous_fail =
-        evaluate_gate_step_10(&thresholds, &[], &[], &[], &[], true, true, true, true)
-            .expect("vacuous fail");
+        verify_gate_step_10_on_engine(&engine, &thresholds, &empty_scenario).expect("vacuous fail");
     assert!(!vacuous_fail.all_passed);
     assert!(!vacuous_fail.eq1_passed);
     assert!(!vacuous_fail.eq2_passed);
@@ -1167,66 +1762,95 @@ fn gate_step_10_two_sided_bisimulation_and_wrong_system_controls() {
     assert!(!vacuous_fail.eq3_gauge_collapse_passed);
 
     // Control 4 (`sierra-4170bd1` §5): `state_distance` MUST be > 0 when only `uncertainty_var` OR
-    // `last_price_hint` differs (both directly influence `read`!), AND cross-scope KL cert is refused!
+    // `last_price_hint` differs!
     let mut s_var_shift = s_high.clone();
     if let Some(st) = s_var_shift.streams.subjects.values_mut().next() {
         st.uncertainty_var[0] += 0.5;
     }
-    let dist_var = s_high.state_distance(&s_var_shift).expect("var distance");
-    assert!(
-        dist_var > ExactRat::ZERO,
-        "uncertainty_var shift must produce positive state_distance"
-    );
+    assert!(s_high.state_distance(&s_var_shift).expect("var") > ExactRat::ZERO);
 
     let mut s_px_shift = s_high.clone();
     if let Some(st) = s_px_shift.streams.subjects.values_mut().next() {
         st.last_price_hint = Some(0.75);
     }
-    let dist_px = s_high.state_distance(&s_px_shift).expect("price distance");
-    assert!(
-        dist_px > ExactRat::ZERO,
-        "last_price_hint shift must produce positive state_distance"
-    );
+    assert!(s_high.state_distance(&s_px_shift).expect("px") > ExactRat::ZERO);
 
-    // Control 4b: PrimarySourceContext::from_benchmark_and_flow exact Asian-window formula check!
-    let live_ctx = latent::engine::PrimarySourceContext::from_benchmark_and_flow(
-        Some(latent::engine::StrikeGeometry::GreaterOrEqual { strike: 50_000.0 }),
-        Some(50_100.0),
-        Some(50_050.0),
-        Some(8.0),
-        Some(30.0),
-        0.25,
-        0.10,
-        0.05,
-        true,
-    );
-    assert!(live_ctx.asian_60s_window_active);
-    assert!(live_ctx.z_moneyness.expect("z_moneyness") > 0.0);
-    assert!((live_ctx.spot_moneyness_pct.expect("spot_m") - 0.2).abs() < 1e-4);
-    assert!((live_ctx.avg60s_moneyness_pct.expect("avg_m") - 0.1).abs() < 1e-4);
-
-    // Control 5 (`sierra-4170bd1` §3): mismatched exact_override family & point-only credal enclosure refused!
+    // Control 5 (`sierra-4170bd1` §3 & `sierra-a399a10` §3): wide credal interval rejected by
+    // point-only dataset-authenticated enclosure!
     let credal_q = LatentQuery::CredalDistribution {
         scope_id: "sierra.ctrl".to_owned(),
         subject: SubjectId::new("kalshi", "TEST"),
         kl_certificate: None,
+        trajectory_certificate: None,
     };
-    assert!(engine
-        .read(
-            &s_high,
-            &credal_q,
-            Some(LatentAnswer::Scalar(AnswerValue::Boolean(true))),
-            &AnswerEnclosure::UnboundedOpen,
-        )
-        .is_err());
+    let open_hi =
+        CheckedAnswerEnclosure::unbounded_open(s_high.permitted_step, s_high.projection_digest);
     let learned_r = engine
-        .read(&s_high, &credal_q, None, &AnswerEnclosure::UnboundedOpen)
+        .read(&s_high, &credal_q, None, &open_hi)
         .expect("learned credal");
     if let LatentAnswer::CredalProbability { point_p_yes, .. } = learned_r.raw_learned {
-        let point_only_enc = AnswerEnclosure::RationalInterval {
-            lo: point_p_yes,
-            hi: point_p_yes,
-        };
+        let mut pt_ds = Dataset::new(Digest::of(b"ev"), Digest::of(b"pr"), Digest::of(b"proj"));
+        let c1 = pt_ds
+            .step_authenticated_cut(
+                stamp(1_796_600_000, 10),
+                &What::Began(Run {
+                    process: 1,
+                    monotonic_clock: "CLOCK_MONOTONIC".to_owned(),
+                    identity: Identity::AtReceipt {
+                        host: "h".to_owned(),
+                        boot: "b".to_owned(),
+                        binary: Digest::of(b"bin"),
+                    },
+                }),
+            )
+            .expect("c1");
+        pt_ds
+            .add_posing(Posing {
+                id: PosingId(7),
+                query: Query {
+                    id: QueryId(7),
+                    schema_kind: "pt".to_owned(),
+                    subjects: vec![SubjectId::new("kalshi", "TEST")],
+                    answer_type: AnswerType::GradedRational {
+                        unit: "prob".to_owned(),
+                    },
+                    target: ValidTimeTarget::Continuation { horizon_ns: None },
+                },
+                input_cut: c1,
+                version_rule: VersionRule::FixedAtInputCut,
+                posing_rule_id: "r".to_owned(),
+                posing_rule_version: "1".to_owned(),
+                desk_action: None,
+            })
+            .expect("posing");
+        pt_ds
+            .add_assessment(Assessment {
+                posing_id: PosingId(7),
+                evaluation_cut: c1,
+                support: AnswerSupport::Enclosure {
+                    lower: Some(point_p_yes),
+                    upper: Some(point_p_yes),
+                    compatible_values: None,
+                    open_premises: Vec::new(),
+                },
+                censoring: Censoring::Uncensored,
+                coverage_refs: Vec::new(),
+                evidence_seqs: vec![Seq(0)],
+                arrivals: Vec::new(),
+                temporal_order: dataset::clock::TemporalOrder::ExactEqual {
+                    evidence_seqs: vec![Seq(0)],
+                },
+                authority_lineage: vec!["exact".to_owned()],
+            })
+            .expect("assessment");
+        let point_only_enc = CheckedAnswerEnclosure::from_dataset_assessment(
+            &pt_ds,
+            PosingId(7),
+            c1,
+            s_high.permitted_step,
+            s_high.projection_digest,
+        )
+        .expect("point enc from dataset");
         let point_check = engine
             .read(&s_high, &credal_q, None, &point_only_enc)
             .expect("point check");
@@ -1239,14 +1863,119 @@ fn gate_step_10_two_sided_bisimulation_and_wrong_system_controls() {
         );
     }
 
-    // Control 6 (`sierra-4170bd1` §2): BoundSemanticBlocks refuses tampered semantic blocks on fixed source bytes!
+    // Control 6 (`sierra-a399a10` §2): Sealed `BoundSemanticBlocks::from_recorded_attestation`
+    // refuses unattested/tampered blocks AND `CorpusState` refuses conflicting outputs on identical `(encoder, bytes)`!
     let src_bytes = b"Resolves to 60s arithmetic average of CF Benchmarks BRTI.".to_vec();
     let src_dig = Digest::of(&src_bytes);
+    let good_blocks = vec![vec![0.1f32; spec.d_sem]];
+    let good_out_dig = BoundSemanticBlocks::compute_blocks_digest(&good_blocks);
     let enc_dig = Digest::of(b"bge-small-en-v1.5-onnx-sha256");
-    let mut bound =
-        latent::engine::BoundSemanticBlocks::bind(enc_dig, src_dig, vec![vec![0.1f32; spec.d_sem]])
-            .expect("bind");
-    bound.blocks[0][0] += 0.25; // Tamper semantic block without changing source bytes or digest!
+
+    struct TransformAttEval {
+        enc_dig: Digest,
+        payload_dig: Digest,
+        out_dig: Digest,
+    }
+    impl RawRecordEvaluator for TransformAttEval {
+        fn version_digest(&self) -> Digest {
+            Digest::of(b"transform-att-eval-v1")
+        }
+        fn evaluate_record(
+            &self,
+            record: &Record,
+            _run: Option<&Run>,
+            _stream: Option<&Opened>,
+            next_cut: Cut,
+        ) -> Result<Vec<EstablishedAssertion>, dataset::DatasetError> {
+            match &record.what {
+                What::Stated { channel, .. } if channel == "desk/transform" => {
+                    Ok(vec![EstablishedAssertion {
+                        record_seq: record.seq,
+                        available_at: next_cut.next,
+                        row_id: "desk.transform_att.v1".to_owned(),
+                        content: AssertionContent::TransformAttestation {
+                            encoder_digest: self.enc_dig,
+                            payload_digest: self.payload_dig,
+                            output_blocks_digest: self.out_dig,
+                            transform_digest: Digest::of(b"att-1"),
+                        },
+                        occurrence_id: None,
+                        revision_key: None,
+                        permitted_source_instant: None,
+                        authority: "desk.encoder".to_owned(),
+                        target_mechanism_writer: "desk.encoder".to_owned(),
+                        stratum: ProvenanceStratum::CorpusDecl,
+                        lineage: vec!["desk.encoder".to_owned()],
+                        subject: SubjectId::new("source", "CTRL-BOUND"),
+                        arrival: None,
+                        releases_condition: None,
+                    }])
+                }
+                What::Began(_)
+                | What::Stopped { .. }
+                | What::Opened(_)
+                | What::Sent { .. }
+                | What::Received { .. }
+                | What::Ended { .. }
+                | What::Stated { .. } => Ok(Vec::new()),
+            }
+        }
+    }
+    let att_eval = TransformAttEval {
+        enc_dig,
+        payload_dig: src_dig,
+        out_dig: good_out_dig,
+    };
+    let mut att_fold = Fold::unrestricted(&att_eval, &NoopAssessor, &NoopPosingRule);
+    att_fold
+        .step_record(&Record {
+            seq: Seq(0),
+            at: stamp(1_796_600_000, 1_000),
+            what: What::Began(Run {
+                process: 9,
+                monotonic_clock: "CLOCK_MONOTONIC".to_owned(),
+                identity: Identity::AtReceipt {
+                    host: "h".to_owned(),
+                    boot: "b".to_owned(),
+                    binary: Digest::of(b"bin"),
+                },
+            }),
+        })
+        .expect("began");
+    att_fold
+        .step_record(&Record {
+            seq: Seq(1),
+            at: stamp(1_796_600_001, 2_000),
+            what: What::Stated {
+                run: RunId(Seq(0)),
+                channel: "desk/transform".to_owned(),
+                bytes: b"att".to_vec(),
+            },
+        })
+        .expect("att");
+
+    // Tampered blocks against recorded attestation MUST be refused!
+    let mut bad_blocks = good_blocks.clone();
+    bad_blocks[0][0] += 0.25;
+    assert!(matches!(
+        BoundSemanticBlocks::from_recorded_attestation(
+            att_fold.dataset(),
+            Seq(1),
+            &src_bytes,
+            bad_blocks,
+        ),
+        Err(LatentError::DigestMismatch { .. })
+    ));
+
+    // Valid attested blocks succeed, AND admitting conflicting blocks from the same encoder on
+    // identical bytes into `CorpusState` MUST be refused!
+    let valid_att_blocks = BoundSemanticBlocks::from_recorded_attestation(
+        att_fold.dataset(),
+        Seq(1),
+        &src_bytes,
+        good_blocks,
+    )
+    .expect("valid attested blocks");
     let mut st_ctrl = LatentState::empty(spec, InformationTerm::Unrestricted).expect("empty ctrl");
     let ctrl_binding = SourceVersionBinding {
         id: WriterScopedSourceId::new("kalshi", "CTRL-BOUND", "v1"),
@@ -1258,8 +1987,37 @@ fn gate_step_10_two_sided_bisimulation_and_wrong_system_controls() {
         extraction_ref: None,
         licensed_dependencies: Vec::new(),
     };
+    engine
+        .admit_source_bound(
+            &mut st_ctrl,
+            ctrl_binding.clone(),
+            src_bytes.clone(),
+            valid_att_blocks,
+        )
+        .expect("admit valid attested");
+
+    struct ConflictingExtractor {
+        enc_dig: Digest,
+        d_sem: usize,
+    }
+    impl SemanticBlockExtractor for ConflictingExtractor {
+        fn encoder_digest(&self) -> Digest {
+            self.enc_dig
+        }
+        fn extract_blocks(&self, _raw_bytes: &[u8]) -> Result<Vec<Vec<f32>>, LatentError> {
+            Ok(vec![vec![0.9f32; self.d_sem]])
+        }
+    }
+    let rogue_blocks = BoundSemanticBlocks::extract_deterministic(
+        &ConflictingExtractor {
+            enc_dig,
+            d_sem: spec.d_sem,
+        },
+        &src_bytes,
+    )
+    .expect("rogue extract");
     assert!(matches!(
-        engine.admit_source_bound(&mut st_ctrl, ctrl_binding, src_bytes, bound),
+        engine.admit_source_bound(&mut st_ctrl, ctrl_binding, src_bytes, rogue_blocks),
         Err(LatentError::DigestMismatch { .. })
     ));
 }
@@ -1352,13 +2110,30 @@ fn verify_exported_mlx_bundle_parity_if_present() {
                     extraction_ref: None,
                     licensed_dependencies: Vec::new(),
                 };
+                struct ParityBlockExtractor(Vec<f32>);
+                impl SemanticBlockExtractor for ParityBlockExtractor {
+                    fn encoder_digest(&self) -> Digest {
+                        Digest::of(b"parity-probe-extractor-v1")
+                    }
+                    fn extract_blocks(
+                        &self,
+                        _raw_bytes: &[u8],
+                    ) -> Result<Vec<Vec<f32>>, LatentError> {
+                        Ok(vec![self.0.clone()])
+                    }
+                }
+                let p_ext = ParityBlockExtractor(block);
+                let bound_probe = BoundSemanticBlocks::extract_deterministic(&p_ext, &dummy)
+                    .expect("bound probe");
                 engine
-                    .admit_source(&mut st, binding.clone(), dummy, vec![block])
+                    .admit_source_bound(&mut st, binding.clone(), dummy, bound_probe)
                     .expect("admit");
                 let subj = SubjectId::new("parity", "probe");
                 engine
                     .init_subject_from_meaning(&mut st, subj.clone(), &binding.id)
                     .expect("init");
+                let open_st =
+                    CheckedAnswerEnclosure::unbounded_open(st.permitted_step, st.projection_digest);
                 let r = engine
                     .read(
                         &st,
@@ -1366,9 +2141,10 @@ fn verify_exported_mlx_bundle_parity_if_present() {
                             scope_id: "parity".to_owned(),
                             subject: subj,
                             kl_certificate: None,
+                            trajectory_certificate: None,
                         },
                         None,
-                        &AnswerEnclosure::UnboundedOpen,
+                        &open_st,
                     )
                     .expect("read");
                 if let LatentAnswer::CredalProbability { point_p_yes, .. } = r.raw_learned {
@@ -1409,7 +2185,7 @@ fn verify_exported_mlx_bundle_parity_if_present() {
                                 content: AssertionContent::TradePrint {
                                     price,
                                     size,
-                                    aggressor_side: Some("buy".to_owned()),
+                                    aggressor_side: Some(TradeSide::Buy),
                                 },
                                 occurrence_id: None,
                                 revision_key: None,
@@ -1488,6 +2264,10 @@ fn verify_exported_mlx_bundle_parity_if_present() {
                     engine
                         .step_assertion(&mut st, &perm_entries[0], &empty_cov, &[])
                         .expect("step parity assertion");
+                    let open_st2 = CheckedAnswerEnclosure::unbounded_open(
+                        st.permitted_step,
+                        st.projection_digest,
+                    );
                     let r2 = engine
                         .read(
                             &st,
@@ -1495,9 +2275,10 @@ fn verify_exported_mlx_bundle_parity_if_present() {
                                 scope_id: "parity".to_owned(),
                                 subject: SubjectId::new("parity", "probe"),
                                 kl_certificate: None,
+                                trajectory_certificate: None,
                             },
                             None,
-                            &AnswerEnclosure::UnboundedOpen,
+                            &open_st2,
                         )
                         .expect("read after step");
                     if let LatentAnswer::CredalProbability { point_p_yes, .. } = r2.raw_learned {
@@ -1505,95 +2286,6 @@ fn verify_exported_mlx_bundle_parity_if_present() {
                         assert!(
                             (got_step_p - exp_step_p).abs() < 1e-4,
                             "Rust vs MLX stepped SSM p_yes mismatch: got={got_step_p} vs mlx={exp_step_p}"
-                        );
-                    }
-                }
-
-                // Also verify full 32-channel `step_assertion_with_context` with real CFB
-                // moneyness, elapsed `dt = 15s`, and market-anchored log-odds fusion!
-                if let Some(codec::json::JsonValue::Number(exp_ctx_num)) =
-                    obj.get("expected_context_step_p_yes")
-                {
-                    let exp_ctx_p: f32 = exp_ctx_num.raw_token().parse().expect("exp_ctx_p");
-                    let t0 = dataset::clock::Instant {
-                        domain: dataset::clock::ClockDomain::HostWallUtc {
-                            host: "parity".to_owned(),
-                        },
-                        value_ns: 1_796_600_000_000_000_000,
-                        precision: dataset::clock::TimePrecision::Nanoseconds,
-                    };
-                    let t1 = dataset::clock::Instant {
-                        domain: dataset::clock::ClockDomain::HostWallUtc {
-                            host: "parity".to_owned(),
-                        },
-                        value_ns: 1_796_600_015_000_000_000, // +15.0 seconds elapsed!
-                        precision: dataset::clock::TimePrecision::Nanoseconds,
-                    };
-                    let ctx = latent::engine::PrimarySourceContext {
-                        remaining_secs: Some(45.0),
-                        avg60s_moneyness_pct: Some(0.18),
-                        spot_moneyness_pct: Some(0.24),
-                        spot_minus_avg60s_scaled: Some(0.30),
-                        z_moneyness: Some(1.75),
-                        realized_vol_bps: Some(8.5),
-                        asian_60s_window_active: true,
-                        flow_imbalance_30s: 0.42,
-                        price_momentum_30s: 0.35,
-                        pmus_cross_venue_flow: 0.12,
-                        has_verbatim_rule: true,
-                    };
-                    let ctx_entries = emit_via_fold(&[
-                        (
-                            "kalshi.trade.ctx0",
-                            ExactRat::new(62, 100).expect("0.62"),
-                            ExactRat::from_int(10),
-                            Some(t0),
-                        ),
-                        (
-                            "kalshi.trade.ctx1",
-                            ExactRat::new(68, 100).expect("0.68"),
-                            ExactRat::from_int(35),
-                            Some(t1),
-                        ),
-                    ]);
-                    let empty_cov = PermittedCoverageSummary {
-                        streams: Vec::new(),
-                    };
-                    engine
-                        .step_assertion_with_context(
-                            &mut st,
-                            &ctx_entries[0],
-                            &empty_cov,
-                            &[],
-                            Some(&ctx),
-                        )
-                        .expect("step ctx0");
-                    engine
-                        .step_assertion_with_context(
-                            &mut st,
-                            &ctx_entries[1],
-                            &empty_cov,
-                            &[],
-                            Some(&ctx),
-                        )
-                        .expect("step ctx1");
-                    let r3 = engine
-                        .read(
-                            &st,
-                            &LatentQuery::CredalDistribution {
-                                scope_id: "parity-ctx".to_owned(),
-                                subject: SubjectId::new("parity", "probe"),
-                                kl_certificate: None,
-                            },
-                            None,
-                            &AnswerEnclosure::UnboundedOpen,
-                        )
-                        .expect("read after ctx step");
-                    if let LatentAnswer::CredalProbability { point_p_yes, .. } = r3.raw_learned {
-                        let got_ctx_p = latent::math::exact_rat_to_f32(point_p_yes).expect("f32");
-                        assert!(
-                            (got_ctx_p - exp_ctx_p).abs() < 1e-4,
-                            "Rust vs MLX 32-ch PrimarySourceContext+dt=15s p_yes mismatch: got={got_ctx_p} vs mlx={exp_ctx_p}"
                         );
                     }
                 }

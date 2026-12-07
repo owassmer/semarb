@@ -111,6 +111,38 @@ impl AssertionForce {
     }
 }
 
+/// Typed resting order-book side (eliminates downstream surface-string matching).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BookSide {
+    Bid,
+    Ask,
+}
+
+impl BookSide {
+    pub fn as_tag(self) -> u8 {
+        match self {
+            BookSide::Bid => 0,
+            BookSide::Ask => 1,
+        }
+    }
+}
+
+/// Typed executed trade aggressor side (eliminates downstream surface-string matching).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TradeSide {
+    Buy,
+    Sell,
+}
+
+impl TradeSide {
+    pub fn as_tag(self) -> u8 {
+        match self {
+            TradeSide::Buy => 0,
+            TradeSide::Sell => 1,
+        }
+    }
+}
+
 /// Custody-free checkpoint summary exposed inside [`PermittedStreamCoverage`] (carries sequence
 /// span & wholeness status with ZERO raw tape `Seq` or `Cut`!).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,17 +177,17 @@ pub enum AssertionContent {
         payout: ExactRat,
         unit: String,
     },
-    /// Order-book level update in exact rationals.
+    /// Order-book level update in exact rationals with typed [`BookSide`].
     OrderBookLevel {
-        side: String,
+        side: BookSide,
         price: ExactRat,
         size: ExactRat,
     },
-    /// Executed trade print in exact rationals.
+    /// Executed trade print in exact rationals with optional typed [`TradeSide`].
     TradePrint {
         price: ExactRat,
         size: ExactRat,
-        aggressor_side: Option<String>,
+        aggressor_side: Option<TradeSide>,
     },
     /// Coverage projection / window / checkpoint attestation on a permitted stream.
     CoverageUpdate {

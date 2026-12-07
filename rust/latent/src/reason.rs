@@ -18,6 +18,7 @@
 //! 5. **All four `ProposalKind`s:** extracts exact-checkable `PrimalAndDual`, `AdversarialMixture`,
 //!    `FundingInvariant`, and `Custom(tag)` proposals.
 
+use dataset::objects::SubjectId;
 use dataset::rat::ExactRat;
 
 use crate::bundle::WeightBundle;
@@ -94,8 +95,9 @@ impl<'a> RecurrentReasoner<'a> {
         zg
     }
 
-    /// Initialize `max_hypotheses` distinct orthogonal perturbations in superposition at fixed
-    /// `&LatentState` (`Latent.lean:221` `RecurrentReasoner.init`).
+    /// Initialize `max_hypotheses` distinct alternatives in superposition at fixed `&LatentState`
+    /// strictly via the bundle's OWN learned GRU parameters (`reas.init`, `reas.gate`, `reas.cand`)
+    /// over orthogonal unit hypothesis slots — ZERO hardcoded `sin()` phase jitter!
     pub fn init(
         &self,
         state: &LatentState,
@@ -107,19 +109,30 @@ impl<'a> RecurrentReasoner<'a> {
             self.bundle.tensor("reas.init.w")?,
             self.bundle.tensor("reas.init.b")?,
         )?);
+        let w_gate = self.bundle.tensor("reas.gate.w")?;
+        let b_gate = self.bundle.tensor("reas.gate.b")?;
+        let w_cand = self.bundle.tensor("reas.cand.w")?;
+        let b_cand = self.bundle.tensor("reas.cand.b")?;
         let m = self.bundle.spec().max_hypotheses;
         let d_h = self.bundle.spec().d_h;
         let mut hypotheses = Vec::with_capacity(m);
         for idx in 0..m {
-            let mut h = base_h.clone();
-            // Deterministic orthogonal phase perturbation separating alternatives in superposition.
-            let phase = usize_to_f32(idx + 1) * 0.17;
-            for (j, val) in h.iter_mut().enumerate() {
-                let sign = if (j + idx) % 2 == 0 { 1.0f32 } else { -1.0f32 };
-                let jitter = (usize_to_f32((j % 7) + 1) * 0.03 + phase).sin() * 0.08 * sign;
-                *val = (*val + jitter).tanh();
+            // Orthogonal unit-slot basis in the 8-dim feedback channel routed through learned GRU!
+            let mut slot_fb = [0.0f32; 8];
+            slot_fb[idx % 8] = 1.0;
+            if idx >= 8 {
+                slot_fb[(idx / 8) % 8] += 1.0;
             }
-            debug_assert_eq!(h.len(), d_h);
+            let mut inp = Vec::with_capacity(base_h.len() + zg.len() + slot_fb.len());
+            inp.extend_from_slice(&base_h);
+            inp.extend_from_slice(&zg);
+            inp.extend_from_slice(&slot_fb);
+            let gate = sigmoid(&linear(&inp, w_gate, b_gate)?);
+            let cand = tanh_vec(&linear(&inp, w_cand, b_cand)?);
+            let mut h = Vec::with_capacity(d_h);
+            for j in 0..d_h {
+                h.push((1.0 - gate[j]) * base_h[j] + gate[j] * cand[j]);
+            }
             hypotheses.push(ReasoningHypothesis {
                 hypothesis_id: format!("hyp-{idx}"),
                 latent_h: h,
@@ -135,7 +148,61 @@ impl<'a> RecurrentReasoner<'a> {
         })
     }
 
-    /// Advance one recurrent test-time CEGIS step at fixed `&LatentState` (`Latent.lean:222`).
+    fn query_subjects(query: &LatentQuery) -> Vec<SubjectId> {
+        match query {
+            LatentQuery::CashCompletion { subjects, .. }
+            | LatentQuery::ArbitraryArityScope { subjects, .. }
+            | LatentQuery::DualProposal { subjects, .. } => subjects.clone(),
+            LatentQuery::ScalarLeaf { subject, .. }
+            | LatentQuery::CredalDistribution { subject, .. }
+            | LatentQuery::ContinuationValue { subject, .. } => vec![subject.clone()],
+            LatentQuery::FundedVoI { desk_move } => match desk_move {
+                crate::query::DeskMove::VenueAct { subjects, .. }
+                | crate::query::DeskMove::AcquireSource { subjects, .. }
+                | crate::query::DeskMove::ReasonStep { subjects, .. }
+                | crate::query::DeskMove::VerifyWithExact { subjects, .. }
+                | crate::query::DeskMove::TrainOrScaleModel { subjects, .. } => subjects.clone(),
+            },
+        }
+    }
+
+    /// Project hypothesis `hyp` + subject `claim_idx`'s latent state through the bundle's OWN
+    /// learned `read.cash` head to obtain an unbounded graded cash payout in `R` (ZERO magic
+    /// `(i * 3) % len` stride and ZERO forced `[0, 1]` sigmoid clipping!).
+    fn hypothesis_claim_payout_f32(
+        &self,
+        state: &LatentState,
+        subjects: &[SubjectId],
+        hyp_h: &[f32],
+        claim_idx: usize,
+    ) -> Result<f32, LatentError> {
+        let spec = self.bundle.spec();
+        let subj_z = match subjects.get(claim_idx) {
+            Some(s) => match state.streams.subjects.get(s) {
+                Some(st) => st.latent.clone(),
+                None => vec![0.0f32; spec.d_z],
+            },
+            None => vec![0.0f32; spec.d_z],
+        };
+        // Combine hypothesis state `hyp_h` and claim latent `subj_z` into `d_z + d_g` for `read.cash`.
+        let mut zg = Vec::with_capacity(spec.d_z + spec.d_g);
+        let h_len = hyp_h.len().max(1);
+        for j in 0..spec.d_z {
+            let hj = hyp_h[(j + claim_idx) % h_len];
+            zg.push(subj_z[j] + hj);
+        }
+        zg.extend_from_slice(&state.streams.market_factor);
+        let out = linear(
+            &zg,
+            self.bundle.tensor("read.cash.w")?,
+            self.bundle.tensor("read.cash.b")?,
+        )?;
+        Ok(out[0])
+    }
+
+    /// Advance one recurrent test-time CEGIS step at fixed `&LatentState` (`Latent.lean:222`),
+    /// updating hypothesis weights strictly from learned `reas.voi` projections and exact counterexample
+    /// witness discrepancy (ZERO hardcoded `-1.25 / +0.25 / +0.5` heuristics!).
     pub fn step(
         &self,
         state: &LatentState,
@@ -150,9 +217,9 @@ impl<'a> RecurrentReasoner<'a> {
         let b_gate = self.bundle.tensor("reas.gate.b")?;
         let w_cand = self.bundle.tensor("reas.cand.w")?;
         let b_cand = self.bundle.tensor("reas.cand.b")?;
+        let w_voi = self.bundle.tensor("reas.voi.w")?;
+        let b_voi = self.bundle.tensor("reas.voi.b")?;
 
-        // Track the first maximal hypothesis before refutation so CEGIS explicitly penalizes the
-        // refuted leading hypothesis in superposition and rotates mass to surviving hypotheses!
         let mut dominant_idx: Option<usize> = None;
         let mut best_weight = f32::NEG_INFINITY;
         for (idx, hyp) in rstate.hypotheses.iter().enumerate() {
@@ -162,6 +229,7 @@ impl<'a> RecurrentReasoner<'a> {
             }
         }
 
+        let subjects = Self::query_subjects(query);
         for (idx, hyp) in rstate.hypotheses.iter_mut().enumerate() {
             let mut inp = Vec::with_capacity(hyp.latent_h.len() + zg.len() + fb_vec.len());
             inp.extend_from_slice(&hyp.latent_h);
@@ -174,21 +242,44 @@ impl<'a> RecurrentReasoner<'a> {
                 hyp.latent_h[j] = (1.0 - gate[j]) * hyp.latent_h[j] + gate[j] * cand[j];
             }
 
+            let voi_out = linear(&hyp.latent_h, w_voi, b_voi)?;
+            let learned_logit = voi_out[0] - voi_out[1];
             if let Some(verdict) = feedback {
                 match verdict {
-                    CheckerVerdict::Refuted { witness_id, .. } => {
+                    CheckerVerdict::Refuted {
+                        witness_id,
+                        witness_payout_vector,
+                        ..
+                    } => {
                         hyp.refuted_witnesses.push(witness_id.clone());
-                        if dominant_idx == Some(idx) {
-                            // Penalize the refuted leading hypothesis so alternatives take over.
-                            hyp.log_weight -= 1.25;
+                        // Exact graded witness-discrepancy L1 distance between this hypothesis's
+                        // `read.cash`-projected graded payout vector and the refuting witness!
+                        let mut l1_discrepancy = 0.0f32;
+                        for (i, &w_pay) in witness_payout_vector.iter().enumerate() {
+                            let pred = self.hypothesis_claim_payout_f32(
+                                state,
+                                &subjects,
+                                &hyp.latent_h,
+                                i,
+                            )?;
+                            let wf = exact_rat_to_f32(w_pay)?;
+                            l1_discrepancy += (pred - wf).abs();
+                        }
+                        let mean_disc = if witness_payout_vector.is_empty() {
+                            1.0f32
                         } else {
-                            hyp.log_weight += 0.25;
+                            l1_discrepancy / usize_to_f32(witness_payout_vector.len())
+                        };
+                        if dominant_idx == Some(idx) {
+                            // Down-weight the refuted dominant hypothesis by its exact witness discrepancy
+                            // (strictly > 0 whenever witness disagrees, or unit log-odds when empty).
+                            hyp.log_weight -= (1.0 + mean_disc).ln() + mean_disc;
+                        } else {
+                            hyp.log_weight += learned_logit.tanh() * (1.0 / (1.0 + mean_disc));
                         }
                     }
                     CheckerVerdict::Established { .. } => {
-                        if dominant_idx == Some(idx) {
-                            hyp.log_weight += 0.5;
-                        }
+                        hyp.log_weight += softplus_scalar(learned_logit);
                     }
                     CheckerVerdict::Rejected { .. } => {}
                 }
@@ -201,7 +292,7 @@ impl<'a> RecurrentReasoner<'a> {
 
     /// Expected marginal funded VoI of taking one more reasoning step (`ExactRat >= 0`).
     ///
-    /// Monotonically incorporates remaining hypothesis entropy/dispersion and neural VoI head.
+    /// Diminishes as `1 / (1 + step_index)` scaled strictly by the learned `reas.voi` head.
     pub fn marginal_voi(
         &self,
         _state: &LatentState,
@@ -214,9 +305,8 @@ impl<'a> RecurrentReasoner<'a> {
             self.bundle.tensor("reas.voi.w")?,
             self.bundle.tensor("reas.voi.b")?,
         )?;
-        // Diminishing returns with step_index (`1 / (1 + step_index)`) scaled by neural VoI head.
         let step_f = usize_to_f32(usize::try_from(rstate.step_index).unwrap_or_max());
-        let raw_voi = softplus_scalar(out[0]) / (1.0 + 0.5 * step_f);
+        let raw_voi = softplus_scalar(out[0]) / (1.0 + step_f);
         f32_to_exact_rat(raw_voi, 1_000_000)
     }
 
@@ -234,7 +324,7 @@ impl<'a> RecurrentReasoner<'a> {
             self.bundle.tensor("reas.voi.b")?,
         )?;
         let elapsed_secs = f32_from_u64_ms(rstate.elapsed_latency_ms);
-        let raw_decay = softplus_scalar(out[1]) * (0.25 + elapsed_secs);
+        let raw_decay = softplus_scalar(out[1]) * elapsed_secs;
         f32_to_exact_rat(raw_decay, 1_000_000)
     }
 
@@ -339,14 +429,14 @@ impl<'a> RecurrentReasoner<'a> {
             }
         }
 
-        // Emit one candidate adversarial world vector per active hypothesis in superposition.
+        // Emit one unbounded graded candidate world payout vector per active hypothesis in
+        // superposition via the bundle's OWN `read.cash` head (ZERO `[0, 1]` clipping!).
+        let subjects = Self::query_subjects(query);
         let mut candidate_world_payouts = Vec::with_capacity(rstate.hypotheses.len());
         for hyp in &rstate.hypotheses {
             let mut payout_vec = Vec::with_capacity(n_claims);
             for i in 0..n_claims {
-                // Smoothly mapped into [0, 1] candidate unit payout (or unbounded graded via head).
-                let raw = hyp.latent_h[(i * 3) % hyp.latent_h.len()];
-                let p = 1.0f32 / (1.0 + (-raw).exp());
+                let p = self.hypothesis_claim_payout_f32(state, &subjects, &hyp.latent_h, i)?;
                 payout_vec.push(f32_to_exact_rat(p, 10_000)?);
             }
             candidate_world_payouts.push((hyp.hypothesis_id.clone(), payout_vec));
@@ -401,8 +491,8 @@ fn encode_feedback(
                 ..
             } => {
                 v[1] = 1.0;
-                v[4] = exact_rat_to_f32(*verified_lower_bound)?.clamp(-10.0, 10.0);
-                v[5] = exact_rat_to_f32(*verified_upper_bound)?.clamp(-10.0, 10.0);
+                v[4] = exact_rat_to_f32(*verified_lower_bound)?.asinh();
+                v[5] = exact_rat_to_f32(*verified_upper_bound)?.asinh();
             }
             CheckerVerdict::Refuted {
                 witness_payout_vector,
@@ -414,7 +504,7 @@ fn encode_feedback(
                     let mut min_p = f32::MAX;
                     let mut max_p = f32::MIN;
                     for &p in witness_payout_vector {
-                        let pf = exact_rat_to_f32(p)?.clamp(-10.0, 10.0);
+                        let pf = exact_rat_to_f32(p)?.asinh();
                         sum += pf;
                         if pf < min_p {
                             min_p = pf;
