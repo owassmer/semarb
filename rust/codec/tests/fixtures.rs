@@ -751,4 +751,42 @@ fn negative_controls_fail_for_their_stated_reasons() {
             ..
         })
     ));
+
+    // 5. Sierra's exact decimal-token witness: `0.1` and `0.10000000000000001` MUST NOT collapse
+    //    through IEEE-754 f64; verbatim wire tokens survive intact into `req_number_string`.
+    let d1 = codec::json::parse_object(br#"{"settlement": 0.1, "slug": "a"}"#).expect("d1");
+    let d2 = codec::json::parse_object(br#"{"settlement": 0.10000000000000001, "slug": "a"}"#)
+        .expect("d2");
+    assert_eq!(d1.req_number_string("settlement").expect("s1"), "0.1");
+    assert_eq!(
+        d2.req_number_string("settlement").expect("s2"),
+        "0.10000000000000001"
+    );
+    assert_ne!(d1, d2);
+    // Exact settlement projection also preserves full wire precision without f64 rounding.
+    let s_exact = pmus_rest_retail::decode_settlement(
+        200,
+        br#"{"slug":"x","settlement":0.10000000000000001}"#,
+    )
+    .expect("exact settlement");
+    assert_eq!(
+        s_exact,
+        SettlementProjection::Resolved {
+            slug: "x".to_owned(),
+            settlement_decimal: "0.10000000000000001".to_owned(),
+        }
+    );
+    // Strict RFC 8259 syntax controls: leading zero, lone surrogate, trailing garbage refused.
+    assert!(matches!(
+        codec::json::parse_object(br#"{"n": 01}"#),
+        Err(Refusal::Json(JsonFault::Syntax(_)))
+    ));
+    assert!(matches!(
+        codec::json::parse_object(br#"{"s": "\uD800"}"#),
+        Err(Refusal::Json(JsonFault::Syntax(_)))
+    ));
+    assert!(matches!(
+        codec::json::parse_object(br#"{"a": 1} trailing"#),
+        Err(Refusal::Json(JsonFault::Syntax(_)))
+    ));
 }
