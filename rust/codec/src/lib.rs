@@ -241,15 +241,65 @@ impl EncodedHttpRequest {
     }
 }
 
-/// Stream one raw wire frame directly into [`exact::tree::Builder`] dispatched by wire encoding kind.
-pub fn project_wire_into(encoding: &str, bytes: &[u8], builder: &mut exact::tree::Builder) {
+/// Closed MECE enumeration of every wire encoding projected directly into [`exact::tree::Builder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WireEncoding {
+    Json,
+    Sbe,
+    Tws,
+    NtpV4,
+    Csv,
+    S3ListXml,
+    FtpNlst,
+    OpaqueDocument,
+}
+
+impl WireEncoding {
+    /// Parse a wire encoding label from data (`establishes.json`, fixtures, or capture metadata).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "json" => Some(WireEncoding::Json),
+            "sbe" => Some(WireEncoding::Sbe),
+            "tws_proto" | "tws_text" | "tws" => Some(WireEncoding::Tws),
+            "ntp_v4" => Some(WireEncoding::NtpV4),
+            "csv" => Some(WireEncoding::Csv),
+            "s3_list_xml" => Some(WireEncoding::S3ListXml),
+            "ftp_nlst" => Some(WireEncoding::FtpNlst),
+            "opaque_document" | "document" => Some(WireEncoding::OpaqueDocument),
+            _ => None,
+        }
+    }
+}
+
+/// Stream one raw wire frame directly into [`exact::tree::Builder`] using its typed [`WireEncoding`].
+pub fn project_encoding_into(
+    encoding: WireEncoding,
+    bytes: &[u8],
+    builder: &mut exact::tree::Builder,
+) {
     match encoding {
-        "json" => tree::parse_json_into(bytes, builder),
-        "sbe" => kalshi_ws_sbe_v1::project_into(bytes, builder),
-        "tws_proto" | "tws_text" | "tws" => ibkr_tws::project_into(bytes, builder),
-        "ntp_v4" => primary_sources::project_ntp_v4_into(bytes, builder),
-        other => {
-            let reason = format!("unsupported_wire_encoding:{other}");
+        WireEncoding::Json => tree::parse_json_into(bytes, builder),
+        WireEncoding::Sbe => kalshi_ws_sbe_v1::project_into(bytes, builder),
+        WireEncoding::Tws => ibkr_tws::project_into(bytes, builder),
+        WireEncoding::NtpV4 => primary_sources::project_ntp_v4_into(bytes, builder),
+        WireEncoding::Csv => catalog_sources::project_csv_into(bytes, builder),
+        WireEncoding::S3ListXml => catalog_sources::project_s3_list_xml_into(bytes, builder),
+        WireEncoding::FtpNlst => catalog_sources::project_ftp_nlst_into(bytes, builder),
+        WireEncoding::OpaqueDocument => primary_sources::project_opaque_bytes_into(bytes, builder),
+    }
+}
+
+/// Project one raw wire frame directly into [`exact::tree::Tree`] using its typed [`WireEncoding`].
+pub fn project_encoding_tree(encoding: WireEncoding, bytes: &[u8]) -> exact::tree::Tree {
+    tree::build_tree(|b| project_encoding_into(encoding, bytes, b))
+}
+
+/// Stream one raw wire frame directly into [`exact::tree::Builder`] dispatched by wire encoding label.
+pub fn project_wire_into(encoding: &str, bytes: &[u8], builder: &mut exact::tree::Builder) {
+    match WireEncoding::parse(encoding) {
+        Some(enc) => project_encoding_into(enc, bytes, builder),
+        None => {
+            let reason = format!("unsupported_wire_encoding:{encoding}");
             builder.refused(reason.as_bytes());
         }
     }
@@ -258,6 +308,82 @@ pub fn project_wire_into(encoding: &str, bytes: &[u8], builder: &mut exact::tree
 /// Project one raw wire frame directly into the canonical [`exact::tree::Tree`].
 pub fn project_wire_tree(encoding: &str, bytes: &[u8]) -> exact::tree::Tree {
     tree::build_tree(|b| project_wire_into(encoding, bytes, b))
+}
+
+/// Decode one percent-encoded HTTP query component (zero regex; invalid `%XX` sequences pass verbatim).
+pub fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    match String::from_utf8(out) {
+        Ok(s) => s,
+        Err(_) => raw.to_owned(),
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Parse an HTTP request-target's query string into ordered decoded `(key, value)` pairs (zero regex).
+pub fn parse_query(target_or_query: &str) -> Vec<(String, String)> {
+    let query = match target_or_query.split_once('?') {
+        Some((_, q)) => q,
+        None => target_or_query,
+    };
+    let mut pairs = Vec::new();
+    for part in query.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        match part.split_once('=') {
+            Some((k, v)) => pairs.push((percent_decode(k), percent_decode(v))),
+            None => pairs.push((percent_decode(part), String::new())),
+        }
+    }
+    pairs
+}
+
+/// Rebuild an HTTP request-target by preserving path + existing query parameters while setting
+/// or replacing `updates` (preserving parameter order and appending new keys at the end).
+pub fn target_with_query_updates(target: &str, updates: &[(&str, String)]) -> String {
+    let (path, existing_query) = match target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (target, None),
+    };
+    let mut pairs: Vec<(String, String)> = match existing_query {
+        Some(q) => parse_query(q),
+        None => Vec::new(),
+    };
+    for (k, v) in updates {
+        if let Some(slot) = pairs.iter_mut().find(|(ek, _)| ek == k) {
+            slot.1 = v.clone();
+        } else {
+            pairs.push(((*k).to_owned(), v.clone()));
+        }
+    }
+    let borrowed: Vec<(&str, String)> =
+        pairs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+    match encode_query(&borrowed) {
+        Some(q) => format!("{path}?{q}"),
+        None => path.to_owned(),
+    }
 }
 
 /// Encode a percent-encoded HTTP query component (RFC 3986 unreserved characters kept verbatim).

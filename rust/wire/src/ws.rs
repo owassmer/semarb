@@ -58,7 +58,7 @@ pub const KIND_CLOSE: u8 = 8;
 pub const KIND_PARTIAL_OR_MALFORMED: u8 = 9;
 
 const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-const MAX_UPGRADE_HEAD_BYTES: usize = 32 * 1024;
+pub const DEFAULT_MAX_UPGRADE_HEAD_BYTES: usize = 32 * 1024;
 
 /// Outbound WebSocket payload produced by a move-consumed [`AuthorizedMessage`] witness.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,6 +198,7 @@ pub struct Connection {
     pos: usize,
     frag: Option<(FragKind, Vec<u8>)>,
     max_message_bytes: usize,
+    max_upgrade_head_bytes: usize,
     endpoints: Endpoints,
     peer_verification: PeerVerification,
     last_sent_seq: Option<Seq>,
@@ -264,6 +265,45 @@ impl Connection {
         max_message_bytes: usize,
         clock: Clock,
     ) -> Result<Self, Error> {
+        Self::connect_with_limits(
+            receipt,
+            origin,
+            channel,
+            endpoint_label,
+            connect_addr,
+            server_name,
+            host_header,
+            target,
+            extra_headers,
+            subprotocols,
+            trust,
+            connect_timeout,
+            max_message_bytes,
+            DEFAULT_MAX_UPGRADE_HEAD_BYTES,
+            clock,
+        )
+    }
+
+    /// Open a TLS WebSocket connection with explicit subprotocols and configurable upgrade header
+    /// byte bound (zero hardcoded transport ceilings).
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_with_limits(
+        receipt: &Receipt,
+        origin: &str,
+        channel: &str,
+        endpoint_label: &str,
+        connect_addr: &str,
+        server_name: &str,
+        host_header: &str,
+        target: &str,
+        extra_headers: &[Header],
+        subprotocols: &[&str],
+        trust: &TrustStore,
+        connect_timeout: Duration,
+        max_message_bytes: usize,
+        max_upgrade_head_bytes: usize,
+        clock: Clock,
+    ) -> Result<Self, Error> {
         let stream = receipt.open(origin, channel, TRANSPORT, endpoint_label, clock())?;
         let conn = match connect_tls(connect_addr, server_name, trust, connect_timeout) {
             Ok(conn) => conn,
@@ -328,6 +368,7 @@ impl Connection {
             pos: 0,
             frag: None,
             max_message_bytes,
+            max_upgrade_head_bytes,
             endpoints: conn.endpoints,
             peer_verification: conn.peer_verification,
             last_sent_seq: None,
@@ -895,11 +936,14 @@ impl Connection {
                 self.consume(end_idx);
                 return Ok(head);
             }
-            if self.available().len() > MAX_UPGRADE_HEAD_BYTES {
+            if self.available().len() > self.max_upgrade_head_bytes {
                 let obs = self.available().to_vec();
                 self.consume(obs.len());
                 return Err((
-                    format!("ws upgrade response exceeded {MAX_UPGRADE_HEAD_BYTES} bytes"),
+                    format!(
+                        "ws upgrade response exceeded {} bytes",
+                        self.max_upgrade_head_bytes
+                    ),
                     obs,
                 ));
             }

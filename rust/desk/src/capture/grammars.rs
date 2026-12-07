@@ -11,6 +11,7 @@ use std::num::NonZeroU64;
 use codec::catalog_sources::{
     self, csv_row_map, parse_csv_line, parse_ftp_nlst_entries, parse_s3_list_bucket_xml,
     project_cme_event_contract, project_forecastex_daily_price, project_forecastex_pair,
+    select_latest_cme_event_contracts,
 };
 use codec::coinbase_rest_v3;
 use codec::coinbase_ws_advanced;
@@ -21,10 +22,11 @@ use codec::kalshi_ws_v2;
 use codec::pmus_rest_retail;
 use codec::pmus_ws_retail;
 use codec::primary_sources;
-use codec::{PullReference, Refusal, SubjectKey};
+use codec::{parse_query, target_with_query_updates, PullReference, Refusal, SubjectKey};
+use tape::record::Stamp;
 
 use crate::capture::graph::{hash_key_u64, GraphDelta, ReleasedObservation};
-use crate::capture::plan::{AuthSpec, PlanEntry, RootRule};
+use crate::capture::plan::{AuthSpec, CapturePlan, PlanEntry, RootRule};
 use crate::capture::statements::ActIntent;
 use crate::capture::stream_runner::{
     FrameProjection, FrameProjector, OutboundPayload, SeqField, WholePassThroughProjector,
@@ -53,50 +55,61 @@ pub fn projector_for_entry(entry: &PlanEntry) -> Result<Box<dyn FrameProjector>,
             key_domain,
             entry.root_rule.clone(),
             entry.feed.clone(),
-            entry.update_interval_ms,
-        ))),
+            entry.grammar_param_u64("update_interval_ms")?,
+            entry.max_subjects_per_connection,
+        )?)),
         kalshi_ws_sbe_v1::GRAMMAR => Ok(Box::new(KalshiWsSbeV1Projector::new(
             key_domain,
             entry.root_rule.clone(),
             entry.feed.clone(),
-            entry.update_interval_ms,
-        ))),
+            entry.grammar_param_u64("update_interval_ms")?,
+            entry.max_subjects_per_connection,
+        )?)),
         kalshi_rest_v2::GRAMMAR => Ok(Box::new(KalshiRestV2Projector::new())),
         pmus_ws_retail::GRAMMAR_MARKETS => Ok(Box::new(PmusWsRetailProjector::new(
             false,
             key_domain,
             entry.feed.clone(),
-            entry.responses_debounced,
+            entry.grammar_param_bool("responses_debounced")?,
+            entry.max_subjects_per_connection,
         ))),
         pmus_ws_retail::GRAMMAR_PRIVATE => Ok(Box::new(PmusWsRetailProjector::new(
             true,
             key_domain,
             entry.feed.clone(),
-            entry.responses_debounced,
+            entry.grammar_param_bool("responses_debounced")?,
+            entry.max_subjects_per_connection,
         ))),
         pmus_rest_retail::GRAMMAR => Ok(Box::new(PmusRestRetailProjector::new())),
-        ibkr_tws::GRAMMAR => Ok(Box::new(IbkrTwsProjector::new(
-            entry.id.clone(),
-            entry.feed.clone(),
-            entry.client_id,
-        ))),
+        ibkr_tws::GRAMMAR => {
+            let _ = entry.grammar_param_str("version_range")?;
+            Ok(Box::new(IbkrTwsProjector::new(
+                entry.id.clone(),
+                entry.feed.clone(),
+                entry.grammar_param_i32("client_id")?,
+                entry.grammar_param_i32("depth_rows")?,
+                entry.grammar_param_bool("is_smart_depth")?,
+            )?))
+        }
         coinbase_ws_advanced::GRAMMAR_PUBLIC => Ok(Box::new(CoinbaseWsProjector::new(
             false,
             key_domain,
             entry.feed.clone(),
             entry.auth.clone(),
             entry.id.clone(),
-        ))),
+            entry.max_subjects_per_connection,
+            entry.grammar_param_u64("jwt_ttl_secs")?,
+        )?)),
         coinbase_ws_advanced::GRAMMAR_USER => Ok(Box::new(CoinbaseWsProjector::new(
             true,
             key_domain,
             entry.feed.clone(),
             entry.auth.clone(),
             entry.id.clone(),
-        ))),
-        coinbase_rest_v3::GRAMMAR => Ok(Box::new(CoinbaseRestV3Projector::new(
-            entry.endpoint.clone(),
-        ))),
+            entry.max_subjects_per_connection,
+            entry.grammar_param_u64("jwt_ttl_secs")?,
+        )?)),
+        coinbase_rest_v3::GRAMMAR => Ok(Box::new(CoinbaseRestV3Projector::new())),
         catalog_sources::GRAMMAR_FORECASTEX_S3 => {
             Ok(Box::new(ForecastExS3Projector::new(entry.endpoint.clone())))
         }
@@ -115,6 +128,35 @@ pub fn projector_for_entry(entry: &PlanEntry) -> Result<Box<dyn FrameProjector>,
             entry.id
         )),
     }
+}
+
+/// Validate cross-entry grammar invariants (such as distinct IBKR TWS `client_id` per
+/// `connect_addr`) without requiring custom test channels to be registered globally.
+pub fn validate_cross_entry_grammars(plan: &CapturePlan) -> Result<(), String> {
+    let mut ibkr_clients: BTreeSet<(String, i32)> = BTreeSet::new();
+    for entry in &plan.entries {
+        if entry.channel == ibkr_tws::GRAMMAR {
+            let explicit = entry.grammar_param_i32("client_id")?;
+            let resolved = IbkrTwsProjector::resolve_client_id(&entry.id, explicit);
+            if !ibkr_clients.insert((entry.connect_addr.clone(), resolved)) {
+                return Err(format!(
+                    "duplicate IBKR TWS client_id {resolved} on connect_addr {:?} (entry {:?})",
+                    entry.connect_addr, entry.id
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate all grammar-owned invariants across a [`CapturePlan`] before any socket opens:
+/// - every entry's `channel` and `grammar_params` construct a valid [`FrameProjector`]
+/// - cross-entry grammar constraints (such as distinct IBKR TWS `client_id` per `connect_addr`)
+pub fn validate_plan_grammars(plan: &CapturePlan) -> Result<(), String> {
+    for entry in &plan.entries {
+        let _ = projector_for_entry(entry)?;
+    }
+    validate_cross_entry_grammars(plan)
 }
 
 /// Extract a Rule 5.3(n)(vii)-clean [`ReleasedObservation`] strictly from a Polymarket US
@@ -238,6 +280,7 @@ pub struct KalshiWsV2Projector {
     root_rule: RootRule,
     feed: Option<String>,
     update_interval_ms: kalshi_ws_v2::UpdateIntervalMs,
+    max_subjects: Option<usize>,
     next_cmd_id: u64,
     active_sid: Option<u64>,
     deduper: DeltaDeduper,
@@ -249,20 +292,28 @@ impl KalshiWsV2Projector {
         root_rule: RootRule,
         feed: Option<String>,
         update_interval_ms: Option<u64>,
-    ) -> Self {
+        max_subjects: Option<usize>,
+    ) -> Result<Self, String> {
         let interval = match update_interval_ms {
             Some(0) => kalshi_ws_v2::UpdateIntervalMs::Ms0,
-            Some(_) | None => kalshi_ws_v2::UpdateIntervalMs::Ms100,
+            Some(100) | None => kalshi_ws_v2::UpdateIntervalMs::Ms100,
+            Some(1_000) => kalshi_ws_v2::UpdateIntervalMs::Ms1000,
+            Some(other) => {
+                return Err(format!(
+                    "Kalshi WS v2 update_interval_ms must be 0, 100, or 1000, got {other}"
+                ));
+            }
         };
-        Self {
+        Ok(Self {
             key_domain,
             root_rule,
             feed,
             update_interval_ms: interval,
+            max_subjects,
             next_cmd_id: 1,
             active_sid: None,
             deduper: DeltaDeduper::default(),
-        }
+        })
     }
 
     fn channel_spec_for(&self, subjects: &[String]) -> Result<kalshi_ws_v2::ChannelSpec, String> {
@@ -516,7 +567,9 @@ impl FrameProjector for KalshiWsV2Projector {
             | ActIntent::CloseStream { .. }
             | ActIntent::StopDesk { .. } => return Ok(None),
         };
-        let bytes = req.to_json_bytes().map_err(|err| err.to_string())?;
+        let bytes = req
+            .to_json_bytes_bounded(self.max_subjects)
+            .map_err(|err| err.to_string())?;
         let text = String::from_utf8(bytes).map_err(|err| err.to_string())?;
         Ok(Some((
             OutboundPayload::WsText(text),
@@ -537,10 +590,17 @@ impl KalshiWsSbeV1Projector {
         root_rule: RootRule,
         feed: Option<String>,
         update_interval_ms: Option<u64>,
-    ) -> Self {
-        Self {
-            json_control: KalshiWsV2Projector::new(key_domain, root_rule, feed, update_interval_ms),
-        }
+        max_subjects: Option<usize>,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            json_control: KalshiWsV2Projector::new(
+                key_domain,
+                root_rule,
+                feed,
+                update_interval_ms,
+                max_subjects,
+            )?,
+        })
     }
 }
 
@@ -584,6 +644,23 @@ impl FrameProjector for KalshiWsSbeV1Projector {
     ) -> Result<Option<(OutboundPayload, Option<String>)>, String> {
         self.json_control.encode_intent_correlated(intent)
     }
+
+    fn encode_intent_correlated_at(
+        &mut self,
+        intent: &ActIntent,
+        gate_at: Stamp,
+    ) -> Result<Option<(OutboundPayload, Option<String>)>, String> {
+        self.json_control
+            .encode_intent_correlated_at(intent, gate_at)
+    }
+
+    fn encode_intent_batch_at(
+        &mut self,
+        intent: &ActIntent,
+        gate_at: Stamp,
+    ) -> Result<Vec<(OutboundPayload, Option<String>)>, String> {
+        self.json_control.encode_intent_batch_at(intent, gate_at)
+    }
 }
 
 // --- 3. Kalshi REST v2 (`kalshi/trade-api/v2`) ---------------------------------------------------
@@ -601,6 +678,10 @@ impl KalshiRestV2Projector {
 
 impl FrameProjector for KalshiRestV2Projector {
     fn project_bytes(&mut self, bytes: &[u8]) -> FrameProjection {
+        self.project_response("", bytes)
+    }
+
+    fn project_response(&mut self, request_target: &str, bytes: &[u8]) -> FrameProjection {
         let mut graph_deltas = Vec::new();
         let mut next_cursor = None;
 
@@ -613,7 +694,12 @@ impl FrameProjector for KalshiRestV2Projector {
                 );
             }
             if let Some(cursor) = page.cursor {
-                if let Ok(req) = (kalshi_rest_v2::Request::Markets {
+                if !request_target.is_empty() {
+                    next_cursor = Some(target_with_query_updates(
+                        request_target,
+                        &[("cursor", cursor)],
+                    ));
+                } else if let Ok(req) = (kalshi_rest_v2::Request::Markets {
                     status: None,
                     tickers: None,
                     event_ticker: None,
@@ -634,7 +720,12 @@ impl FrameProjector for KalshiRestV2Projector {
                 }
             }
             if let Some(cursor) = page.cursor {
-                if let Ok(req) = (kalshi_rest_v2::Request::Events {
+                if !request_target.is_empty() {
+                    next_cursor = Some(target_with_query_updates(
+                        request_target,
+                        &[("cursor", cursor)],
+                    ));
+                } else if let Ok(req) = (kalshi_rest_v2::Request::Events {
                     status: None,
                     limit: kalshi_rest_v2::MAX_EVENTS_LIMIT,
                     cursor: Some(cursor),
@@ -675,6 +766,7 @@ pub struct PmusWsRetailProjector {
     key_domain: Option<String>,
     feed: Option<String>,
     responses_debounced: bool,
+    max_subjects: Option<usize>,
     next_req_id: u64,
     deduper: DeltaDeduper,
 }
@@ -685,12 +777,14 @@ impl PmusWsRetailProjector {
         key_domain: Option<String>,
         feed: Option<String>,
         responses_debounced: Option<bool>,
+        max_subjects: Option<usize>,
     ) -> Self {
         Self {
             is_private,
             key_domain,
             feed,
             responses_debounced: responses_debounced != Some(false),
+            max_subjects,
             next_req_id: 1,
             deduper: DeltaDeduper::default(),
         }
@@ -860,7 +954,9 @@ impl FrameProjector for PmusWsRetailProjector {
             | ActIntent::CloseStream { .. }
             | ActIntent::StopDesk { .. } => return Ok(None),
         };
-        let bytes = req.to_json_bytes().map_err(|err| err.to_string())?;
+        let bytes = req
+            .to_json_bytes_bounded(self.max_subjects)
+            .map_err(|err| err.to_string())?;
         let text = String::from_utf8(bytes).map_err(|err| err.to_string())?;
         Ok(Some((OutboundPayload::WsText(text), corr_id)))
     }
@@ -881,6 +977,10 @@ impl PmusRestRetailProjector {
 
 impl FrameProjector for PmusRestRetailProjector {
     fn project_bytes(&mut self, bytes: &[u8]) -> FrameProjection {
+        self.project_response("", bytes)
+    }
+
+    fn project_response(&mut self, request_target: &str, bytes: &[u8]) -> FrameProjection {
         let mut graph_deltas = Vec::new();
         let mut next_cursor = None;
         if let Ok(page) = pmus_rest_retail::decode_markets_catalog_page(bytes) {
@@ -892,7 +992,12 @@ impl FrameProjector for PmusRestRetailProjector {
                 );
             }
             if let Some(token) = page.next_page_token {
-                if let Ok(req) = (pmus_rest_retail::Request::Markets {
+                if !request_target.is_empty() {
+                    next_cursor = Some(target_with_query_updates(
+                        request_target,
+                        &[("pageToken", token)],
+                    ));
+                } else if let Ok(req) = (pmus_rest_retail::Request::Markets {
                     closed: Some(false),
                     limit: 100,
                     offset: 0,
@@ -975,30 +1080,53 @@ pub struct IbkrTwsProjector {
     server_version: Option<u32>,
     feed: Option<String>,
     client_id: i32,
+    depth_rows: i32,
+    is_smart_depth: bool,
     next_req_id: i32,
     subject_req_ids: BTreeMap<String, i32>,
     deduper: DeltaDeduper,
 }
 
 impl IbkrTwsProjector {
-    pub fn new(entry_id: String, feed: Option<String>, explicit_client_id: Option<i32>) -> Self {
-        let client_id = match explicit_client_id {
+    pub fn resolve_client_id(entry_id: &str, explicit_client_id: Option<i32>) -> i32 {
+        match explicit_client_id {
             Some(cid) => cid,
             None => {
                 // Deterministic non-colliding client_id in 100..=30_099 derived from entry_id hash.
-                let hashed = hash_key_u64(&entry_id) % 30_000;
+                let hashed = hash_key_u64(entry_id) % 30_000;
                 let offset = i32::try_from(hashed).expect("modulo 30_000 fits i32");
                 100 + offset
             }
+        }
+    }
+
+    pub fn new(
+        entry_id: String,
+        feed: Option<String>,
+        explicit_client_id: Option<i32>,
+        depth_rows: Option<i32>,
+        is_smart_depth: Option<bool>,
+    ) -> Result<Self, String> {
+        let resolved_depth_rows = match depth_rows {
+            Some(rows) if rows >= 1 => rows,
+            Some(other) => {
+                return Err(format!(
+                    "IBKR TWS entry {entry_id:?} depth_rows must be >= 1, got {other}"
+                ));
+            }
+            None => 10,
         };
-        Self {
+        let client_id = Self::resolve_client_id(&entry_id, explicit_client_id);
+        Ok(Self {
             server_version: None,
             feed,
             client_id,
+            depth_rows: resolved_depth_rows,
+            is_smart_depth: is_smart_depth == Some(true),
             next_req_id: 2_000,
             subject_req_ids: BTreeMap::new(),
             deduper: DeltaDeduper::default(),
-        }
+        })
     }
 
     pub fn client_id(&self) -> i32 {
@@ -1012,7 +1140,8 @@ impl IbkrTwsProjector {
 
 impl Default for IbkrTwsProjector {
     fn default() -> Self {
-        Self::new("ibkr_default".to_owned(), None, None)
+        Self::new("ibkr_default".to_owned(), None, None, None, None)
+            .expect("default IBKR TWS projector parameters are valid")
     }
 }
 
@@ -1111,8 +1240,8 @@ impl FrameProjector for IbkrTwsProjector {
                         Some("mkt_depth") => ibkr_tws::Request::ReqMktDepth {
                             req_id,
                             contract,
-                            num_rows: 10,
-                            is_smart_depth: false,
+                            num_rows: self.depth_rows,
+                            is_smart_depth: self.is_smart_depth,
                         },
                         Some(_) | None => ibkr_tws::Request::ReqMktData {
                             req_id,
@@ -1140,7 +1269,7 @@ impl FrameProjector for IbkrTwsProjector {
                     let req = if is_depth {
                         ibkr_tws::Request::CancelMktDepth {
                             req_id,
-                            is_smart_depth: false,
+                            is_smart_depth: self.is_smart_depth,
                         }
                     } else {
                         ibkr_tws::Request::CancelMktData { req_id }
@@ -1165,7 +1294,7 @@ impl FrameProjector for IbkrTwsProjector {
                     let _ = self.subject_req_ids.remove(old_subj);
                     let cancel_req = ibkr_tws::Request::CancelMktDepth {
                         req_id,
-                        is_smart_depth: false,
+                        is_smart_depth: self.is_smart_depth,
                     };
                     let cancel_payload = cancel_req
                         .to_v228_payload()
@@ -1176,8 +1305,8 @@ impl FrameProjector for IbkrTwsProjector {
                 let req = ibkr_tws::Request::ReqMktDepth {
                     req_id,
                     contract,
-                    num_rows: 10,
-                    is_smart_depth: false,
+                    num_rows: self.depth_rows,
+                    is_smart_depth: self.is_smart_depth,
                 };
                 let payload = req.to_v228_payload().map_err(|err| err.to_string())?;
                 self.subject_req_ids.insert(request_subject.clone(), req_id);
@@ -1195,6 +1324,14 @@ impl FrameProjector for IbkrTwsProjector {
             | ActIntent::StopDesk { .. } => Ok(Vec::new()),
         }
     }
+
+    fn encode_intent_batch_at(
+        &mut self,
+        intent: &ActIntent,
+        _gate_at: Stamp,
+    ) -> Result<Vec<(OutboundPayload, Option<String>)>, String> {
+        self.encode_intent_batch(intent)
+    }
 }
 
 // --- 7. Coinbase Advanced Trade WS (`coinbase/advanced-trade/ws/{public,user}`) ------------------
@@ -1205,6 +1342,8 @@ pub struct CoinbaseWsProjector {
     feed: Option<String>,
     auth: Option<AuthSpec>,
     entry_id: String,
+    max_subjects: Option<usize>,
+    jwt_ttl_secs: u64,
 }
 
 impl CoinbaseWsProjector {
@@ -1214,14 +1353,27 @@ impl CoinbaseWsProjector {
         feed: Option<String>,
         auth: Option<AuthSpec>,
         entry_id: String,
-    ) -> Self {
-        Self {
+        max_subjects: Option<usize>,
+        jwt_ttl_secs: Option<u64>,
+    ) -> Result<Self, String> {
+        let ttl = match jwt_ttl_secs {
+            Some(secs) if secs >= 1 => secs,
+            Some(other) => {
+                return Err(format!(
+                    "Coinbase WS entry {entry_id:?} jwt_ttl_secs must be >= 1, got {other}"
+                ));
+            }
+            None => 120,
+        };
+        Ok(Self {
             is_user,
             key_domain,
             feed,
             auth,
             entry_id,
-        }
+            max_subjects,
+            jwt_ttl_secs: ttl,
+        })
     }
 
     fn channel_spec_for(
@@ -1275,6 +1427,7 @@ impl CoinbaseWsProjector {
         &self,
         msg_type: &str,
         channel: &coinbase_ws_advanced::ChannelSpec,
+        gate_at: Stamp,
     ) -> Result<(String, String), String> {
         let Some(AuthSpec::JwtBearer {
             key_name_env,
@@ -1300,10 +1453,7 @@ impl CoinbaseWsProjector {
         })?;
         let signer = wire::sign::JwtBearerSigner::new(key_name, &private_key, &self.entry_id)
             .map_err(|err| err.to_string())?;
-        let now_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|err| format!("system clock before epoch: {err}"))?
-            .as_secs();
+        let now_secs = gate_at.wall_ns / 1_000_000_000;
         let (ch_name, products): (&str, &[String]) = match channel {
             coinbase_ws_advanced::ChannelSpec::Heartbeats => ("heartbeats", &[]),
             coinbase_ws_advanced::ChannelSpec::Ticker { product_ids } => ("ticker", product_ids),
@@ -1323,7 +1473,13 @@ impl CoinbaseWsProjector {
         };
         let product_refs: Vec<&str> = products.iter().map(String::as_str).collect();
         signer
-            .build_ws_frame_with_redaction(msg_type, ch_name, &product_refs, now_secs, 120)
+            .build_ws_frame_with_redaction(
+                msg_type,
+                ch_name,
+                &product_refs,
+                now_secs,
+                self.jwt_ttl_secs,
+            )
             .map_err(|err| err.to_string())
     }
 }
@@ -1390,6 +1546,42 @@ impl FrameProjector for CoinbaseWsProjector {
         &mut self,
         intent: &ActIntent,
     ) -> Result<Option<(OutboundPayload, Option<String>)>, String> {
+        if self.is_user {
+            return Err(
+                "Coinbase user WS signing requires an explicit gate_at Stamp via encode_intent_correlated_at"
+                    .to_owned(),
+            );
+        }
+        let req = match intent {
+            ActIntent::Subscribe { subjects, .. } => coinbase_ws_advanced::Request::Subscribe {
+                channel: self.channel_spec_for(subjects)?,
+            },
+            ActIntent::Unsubscribe { subjects, .. } => coinbase_ws_advanced::Request::Unsubscribe {
+                channel: self.channel_spec_for(subjects)?,
+            },
+            ActIntent::OpenStream { .. }
+            | ActIntent::RotateDepthSlot { .. }
+            | ActIntent::PagedRead { .. }
+            | ActIntent::FetchDocument { .. }
+            | ActIntent::NtpSync { .. }
+            | ActIntent::CloseStream { .. }
+            | ActIntent::StopDesk { .. } => return Ok(None),
+        };
+        let bytes = req
+            .to_json_bytes_bounded(None, self.max_subjects)
+            .map_err(|err| err.to_string())?;
+        let text = String::from_utf8(bytes).map_err(|err| err.to_string())?;
+        Ok(Some((
+            OutboundPayload::WsText(text),
+            Some("subscriptions".to_owned()),
+        )))
+    }
+
+    fn encode_intent_correlated_at(
+        &mut self,
+        intent: &ActIntent,
+        gate_at: Stamp,
+    ) -> Result<Option<(OutboundPayload, Option<String>)>, String> {
         let req = match intent {
             ActIntent::Subscribe { subjects, .. } => coinbase_ws_advanced::Request::Subscribe {
                 channel: self.channel_spec_for(subjects)?,
@@ -1406,15 +1598,15 @@ impl FrameProjector for CoinbaseWsProjector {
             | ActIntent::StopDesk { .. } => return Ok(None),
         };
         if self.is_user {
-            // Validate codec bounds (product count, channel shape) before sealing JWT in `wire`.
+            // Validate codec syntax + plan subject bound before sealing JWT in `wire` at `gate_at`.
             let _ = req
-                .to_json_bytes(Some("validation-placeholder"))
+                .to_json_bytes_bounded(Some("validation-placeholder"), self.max_subjects)
                 .map_err(|err| err.to_string())?;
             let (msg_type, channel) = match &req {
                 coinbase_ws_advanced::Request::Subscribe { channel } => ("subscribe", channel),
                 coinbase_ws_advanced::Request::Unsubscribe { channel } => ("unsubscribe", channel),
             };
-            let (wire_text, tape_text) = self.sign_user_ws_frame(msg_type, channel)?;
+            let (wire_text, tape_text) = self.sign_user_ws_frame(msg_type, channel, gate_at)?;
             return Ok(Some((
                 OutboundPayload::WsRedactedText {
                     wire_text,
@@ -1423,7 +1615,9 @@ impl FrameProjector for CoinbaseWsProjector {
                 Some("subscriptions".to_owned()),
             )));
         }
-        let bytes = req.to_json_bytes(None).map_err(|err| err.to_string())?;
+        let bytes = req
+            .to_json_bytes_bounded(None, self.max_subjects)
+            .map_err(|err| err.to_string())?;
         let text = String::from_utf8(bytes).map_err(|err| err.to_string())?;
         Ok(Some((
             OutboundPayload::WsText(text),
@@ -1434,37 +1628,23 @@ impl FrameProjector for CoinbaseWsProjector {
 
 // --- 8. Coinbase REST v3 (`coinbase/api/v3/brokerage`) -------------------------------------------
 
+#[derive(Default)]
 pub struct CoinbaseRestV3Projector {
-    product_type: Option<coinbase_rest_v3::ProductType>,
-    seen_offset: u32,
     deduper: DeltaDeduper,
 }
 
 impl CoinbaseRestV3Projector {
-    pub fn new(endpoint: String) -> Self {
-        let product_type = if endpoint.contains("product_type=FUTURE") {
-            Some(coinbase_rest_v3::ProductType::Future)
-        } else if endpoint.contains("product_type=SPOT") {
-            Some(coinbase_rest_v3::ProductType::Spot)
-        } else {
-            None
-        };
-        Self {
-            product_type,
-            seen_offset: 0,
-            deduper: DeltaDeduper::default(),
-        }
-    }
-}
-
-impl Default for CoinbaseRestV3Projector {
-    fn default() -> Self {
-        Self::new(String::new())
+    pub fn new() -> Self {
+        Self::default()
     }
 }
 
 impl FrameProjector for CoinbaseRestV3Projector {
     fn project_bytes(&mut self, bytes: &[u8]) -> FrameProjection {
+        self.project_response("", bytes)
+    }
+
+    fn project_response(&mut self, request_target: &str, bytes: &[u8]) -> FrameProjection {
         let mut graph_deltas = Vec::new();
         let mut next_cursor = None;
         if let Ok(page) = coinbase_rest_v3::decode_products_page(bytes) {
@@ -1476,18 +1656,29 @@ impl FrameProjector for CoinbaseRestV3Projector {
                 );
             }
             if page.has_next == Some(true) && !page.products.is_empty() {
-                if let Ok(page_len) = u32::try_from(page.products.len()) {
-                    if let Some(next_off) = self.seen_offset.checked_add(page_len) {
-                        self.seen_offset = next_off;
-                        if let Ok(req) = (coinbase_rest_v3::Request::PublicProducts {
-                            product_type: self.product_type,
-                            limit: 1_000,
-                            offset: Some(next_off),
-                        })
-                        .to_http()
-                        {
-                            next_cursor = Some(req.target());
+                // Derive current offset equivariantly from the actual requested HTTP target
+                // (never hidden mutable per-projector state), preserving all other query params.
+                let mut current_offset = 0u32;
+                if !request_target.is_empty() {
+                    for (k, v) in parse_query(request_target) {
+                        if k == "offset" {
+                            if let Ok(parsed) = v.parse::<u32>() {
+                                current_offset = parsed;
+                            }
                         }
+                    }
+                }
+                if let Ok(page_len) = u32::try_from(page.products.len()) {
+                    if let Some(next_off) = current_offset.checked_add(page_len) {
+                        let base = if request_target.is_empty() {
+                            "/api/v3/brokerage/market/products"
+                        } else {
+                            request_target
+                        };
+                        next_cursor = Some(target_with_query_updates(
+                            base,
+                            &[("offset", next_off.to_string())],
+                        ));
                     }
                 }
             }
@@ -1523,13 +1714,13 @@ pub struct ForecastExS3Projector {
 
 impl ForecastExS3Projector {
     pub fn new(endpoint: String) -> Self {
-        let base_prefix = match endpoint.split_once("prefix=") {
-            Some((_, rest)) => match rest.split_once('&') {
-                Some((p, _)) => p.to_owned(),
-                None => rest.to_owned(),
-            },
-            None => String::new(),
-        };
+        let mut base_prefix = String::new();
+        for (k, v) in parse_query(&endpoint) {
+            if k == "prefix" {
+                base_prefix = v;
+                break;
+            }
+        }
         Self {
             base_prefix,
             deduper: DeltaDeduper::default(),
@@ -1545,6 +1736,10 @@ impl Default for ForecastExS3Projector {
 
 impl FrameProjector for ForecastExS3Projector {
     fn project_bytes(&mut self, bytes: &[u8]) -> FrameProjection {
+        self.project_response("", bytes)
+    }
+
+    fn project_response(&mut self, request_target: &str, bytes: &[u8]) -> FrameProjection {
         let mut graph_deltas = Vec::new();
         let mut next_cursor = None;
         let trimmed = bytes.iter().position(|b| !b.is_ascii_whitespace());
@@ -1560,11 +1755,17 @@ impl FrameProjector for ForecastExS3Projector {
                     }
                     if list.is_truncated {
                         if let Some(tok) = list.next_continuation_token {
-                            if let Ok(req) = (catalog_sources::ForecastExRequest::ListPrefix {
-                                prefix: self.base_prefix.clone(),
-                                continuation_token: Some(tok),
-                            })
-                            .to_http()
+                            if !request_target.is_empty() {
+                                next_cursor = Some(target_with_query_updates(
+                                    request_target,
+                                    &[("list-type", "2".to_owned()), ("continuation-token", tok)],
+                                ));
+                            } else if let Ok(req) =
+                                (catalog_sources::ForecastExRequest::ListPrefix {
+                                    prefix: self.base_prefix.clone(),
+                                    continuation_token: Some(tok),
+                                })
+                                .to_http()
                             {
                                 next_cursor = Some(req.target());
                             }
@@ -1673,6 +1874,11 @@ impl FrameProjector for CmeFtpProjector {
             graph_deltas,
             ack_correlation_id: None,
         }
+    }
+
+    fn select_directory_entry(&self, listing_bytes: &[u8]) -> Result<Option<String>, String> {
+        let entries = parse_ftp_nlst_entries(listing_bytes).map_err(|err| err.to_string())?;
+        Ok(select_latest_cme_event_contracts(&entries))
     }
 
     fn encode_intent(&mut self, _intent: &ActIntent) -> Result<Option<OutboundPayload>, String> {

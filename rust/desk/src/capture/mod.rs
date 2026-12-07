@@ -22,7 +22,9 @@ pub mod stream_runner;
 pub mod supervisor;
 
 pub use stream_runner::{AcquisitionEffect, ProtocolWorkerPool};
+pub use supervisor::{SyncedActWitness, UnitSendToken};
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -38,7 +40,7 @@ use wire::tls::TrustStore;
 use crate::capture::host_disk::check_disk_guard;
 use crate::capture::plan::{
     AllowanceSpec, AuthSpec, CapturePlan, ChosenSetSignal, DiskGuard, EntryAuthority, PlanEntry,
-    PlanTapeSettings, RootRule, StreamForm, TransportKind,
+    PlanTapeSettings, RootRule, StreamForm, SubscriptionMode, TransportConfig, TransportKind,
 };
 use crate::capture::statements::{
     ActIntent, HostDiskDecision, HostReadingStatement, IssuedAuthority, OutcomeKind, Trigger,
@@ -64,20 +66,6 @@ impl PlanPolicy {
     pub fn new(plan: CapturePlan) -> Self {
         Self { plan }
     }
-}
-
-fn feed_requires_subjects(feed: &str) -> bool {
-    matches!(
-        feed,
-        "orderbook_delta"
-            | "books"
-            | "level2"
-            | "ticker"
-            | "ticker_batch"
-            | "market_trades"
-            | "mkt_data"
-            | "mkt_depth"
-    )
 }
 
 impl AcquisitionPolicy for PlanPolicy {
@@ -146,10 +134,11 @@ impl AcquisitionPolicy for PlanPolicy {
                         Some(desired) if !desired.is_empty() => desired,
                         Some(_) | None => entry.initial_subjects.clone(),
                     };
-                    let ready_to_sub = match entry.feed.as_deref() {
-                        Some(feed) if feed_requires_subjects(feed) => !subjects.is_empty(),
-                        Some(_) => true,
-                        None => !subjects.is_empty(),
+                    let ready_to_sub = match entry.subscription_mode {
+                        SubscriptionMode::SubjectScoped => !subjects.is_empty(),
+                        SubscriptionMode::WholeChannel => {
+                            entry.feed.is_some() || !subjects.is_empty()
+                        }
                     };
                     if !ready_to_sub {
                         continue;
@@ -414,10 +403,11 @@ impl AcquisitionPolicy for PlanPolicy {
                         Some(desired) if !desired.is_empty() => desired,
                         Some(_) | None => entry.initial_subjects.clone(),
                     };
-                    let ready_to_sub = match entry.feed.as_deref() {
-                        Some(feed) if feed_requires_subjects(feed) => !subjects.is_empty(),
-                        Some(_) => true,
-                        None => !subjects.is_empty(),
+                    let ready_to_sub = match entry.subscription_mode {
+                        SubscriptionMode::SubjectScoped => !subjects.is_empty(),
+                        SubscriptionMode::WholeChannel => {
+                            entry.feed.is_some() || !subjects.is_empty()
+                        }
                     };
                     if !ready_to_sub {
                         continue;
@@ -768,8 +758,11 @@ fn prepare_session(
     extra_feeds: usize,
 ) -> Result<(Supervisor, Tape, Vec<Feed>), SupervisorError> {
     plan.validate()?;
+    if let Err(reason) = grammars::validate_cross_entry_grammars(plan) {
+        return Err(SupervisorError::Plan(plan::PlanError(reason)));
+    }
     // Preflight grammar resolution for every entry BEFORE opening the tape or any socket so an
-    // unregistered channel fails immediately with zero side effects.
+    // unregistered channel or invalid grammar parameter fails immediately with zero side effects.
     for entry in &plan.entries {
         if let Err(reason) = (runtime.projector_factory)(entry) {
             return Err(SupervisorError::Plan(plan::PlanError(reason)));
@@ -842,45 +835,42 @@ pub fn run_record_session(
     )
 }
 
-fn intent_to_acquisition_effect(
+fn witness_to_acquisition_effect(
     plan: &CapturePlan,
-    attempt_id: u64,
-    intent: &ActIntent,
+    witness: SyncedActWitness,
 ) -> Option<AcquisitionEffect> {
-    match intent {
+    match witness.intent().clone() {
         ActIntent::OpenStream { entry_id, .. } => {
-            let entry = plan.entries.iter().find(|e| &e.id == entry_id).cloned()?;
-            Some(AcquisitionEffect::OpenStream { entry, attempt_id })
+            let entry = plan.entries.iter().find(|e| e.id == entry_id).cloned()?;
+            Some(AcquisitionEffect::OpenStream { entry, witness })
         }
         ActIntent::Subscribe { entry_id, .. }
         | ActIntent::Unsubscribe { entry_id, .. }
-        | ActIntent::RotateDepthSlot { entry_id, .. } => Some(AcquisitionEffect::SendOnStream {
-            entry_id: entry_id.clone(),
-            attempt_id,
-            intent: intent.clone(),
-        }),
+        | ActIntent::RotateDepthSlot { entry_id, .. } => {
+            Some(AcquisitionEffect::SendOnStream { entry_id, witness })
+        }
         ActIntent::PagedRead {
             entry_id, cursor, ..
         } => {
-            let entry = plan.entries.iter().find(|e| &e.id == entry_id).cloned()?;
+            let entry = plan.entries.iter().find(|e| e.id == entry_id).cloned()?;
             Some(AcquisitionEffect::PagedRead {
                 entry,
-                attempt_id,
-                cursor: cursor.clone(),
+                witness,
+                cursor,
             })
         }
         ActIntent::FetchDocument { entry_id, .. } => {
-            let entry = plan.entries.iter().find(|e| &e.id == entry_id).cloned()?;
-            Some(AcquisitionEffect::FetchDocument { entry, attempt_id })
+            let entry = plan.entries.iter().find(|e| e.id == entry_id).cloned()?;
+            Some(AcquisitionEffect::FetchDocument { entry, witness })
         }
         ActIntent::NtpSync { entry_id, .. } => {
-            let entry = plan.entries.iter().find(|e| &e.id == entry_id).cloned()?;
-            Some(AcquisitionEffect::NtpPoll { entry, attempt_id })
+            let entry = plan.entries.iter().find(|e| e.id == entry_id).cloned()?;
+            Some(AcquisitionEffect::NtpPoll { entry, witness })
         }
         ActIntent::CloseStream { entry_id, reason } => Some(AcquisitionEffect::CloseStream {
-            entry_id: entry_id.clone(),
-            attempt_id: Some(attempt_id),
-            reason: reason.clone(),
+            entry_id,
+            witness: Some(witness),
+            reason,
         }),
         ActIntent::StopDesk { .. } => None,
     }
@@ -929,7 +919,13 @@ fn run_opened_session(
     }
 
     let (ev_tx, ev_rx): (Sender<StreamEvent>, Receiver<StreamEvent>) = mpsc::channel();
-    let mut workers = ProtocolWorkerPool::new(trust, clock.clone(), projector_factory, ev_tx);
+    let mut workers = ProtocolWorkerPool::new(
+        trust,
+        clock.clone(),
+        plan.transport_config.clone(),
+        projector_factory,
+        ev_tx,
+    );
 
     // Launch all startup entries through the supervisor's durable act-before-bytes path.
     for _ in 0..plan.entries.len() {
@@ -937,10 +933,8 @@ fn run_opened_session(
         match supervisor.evaluate_and_issue(&receipt, &policy, Trigger::Startup, clock_now)? {
             None => break,
             Some(IssueOutcome::RefusedLocalCapability { .. }) => continue,
-            Some(IssueOutcome::Issued {
-                attempt_id, intent, ..
-            }) => {
-                if let Some(effect) = intent_to_acquisition_effect(&plan, attempt_id, &intent) {
+            Some(IssueOutcome::Issued { witness, .. }) => {
+                if let Some(effect) = witness_to_acquisition_effect(&plan, witness) {
                     workers.dispatch(effect, &receipt);
                 }
             }
@@ -1040,12 +1034,8 @@ fn run_opened_session(
                     },
                     tick_at,
                 ) {
-                    Ok(Some(IssueOutcome::Issued {
-                        attempt_id, intent, ..
-                    })) => {
-                        if let Some(effect) =
-                            intent_to_acquisition_effect(&plan, attempt_id, &intent)
-                        {
+                    Ok(Some(IssueOutcome::Issued { witness, .. })) => {
+                        if let Some(effect) = witness_to_acquisition_effect(&plan, witness) {
                             workers.dispatch(effect, &receipt);
                         }
                     }
@@ -1085,11 +1075,8 @@ fn run_opened_session(
                             Trigger::Record(handoff_seq),
                             at,
                         ) {
-                            Ok(Some(IssueOutcome::Issued {
-                                attempt_id, intent, ..
-                            })) => {
-                                if let Some(effect) =
-                                    intent_to_acquisition_effect(&plan, attempt_id, &intent)
+                            Ok(Some(IssueOutcome::Issued { witness, .. })) => {
+                                if let Some(effect) = witness_to_acquisition_effect(&plan, witness)
                                 {
                                     workers.dispatch(effect, &receipt);
                                 }
@@ -1208,11 +1195,9 @@ fn run_opened_session(
                                     Trigger::Record(cursor_seq),
                                     at,
                                 ) {
-                                    Ok(Some(IssueOutcome::Issued {
-                                        attempt_id, intent, ..
-                                    })) => {
+                                    Ok(Some(IssueOutcome::Issued { witness, .. })) => {
                                         if let Some(effect) =
-                                            intent_to_acquisition_effect(&plan, attempt_id, &intent)
+                                            witness_to_acquisition_effect(&plan, witness)
                                         {
                                             workers.dispatch(effect, &receipt);
                                         }
@@ -1275,12 +1260,8 @@ fn run_opened_session(
                         },
                         tick_at,
                     ) {
-                        Ok(Some(IssueOutcome::Issued {
-                            attempt_id, intent, ..
-                        })) => {
-                            if let Some(effect) =
-                                intent_to_acquisition_effect(&plan, attempt_id, &intent)
-                            {
+                        Ok(Some(IssueOutcome::Issued { witness, .. })) => {
+                            if let Some(effect) = witness_to_acquisition_effect(&plan, witness) {
                                 workers.dispatch(effect, &receipt);
                             }
                         }
@@ -1461,7 +1442,7 @@ pub fn sign_headers_for_entry(
                     }
                 },
             };
-            let signer = wire::sign::KalshiSigner::new(key_id, &secret, &entry.id)
+            let signer = wire::sign::TimestampMethodPathSigner::new(key_id, &secret, &entry.id)
                 .map_err(|err| err.to_string())?;
             let timestamp_ms = wall_ns / 1_000_000;
             signer
@@ -1494,9 +1475,19 @@ pub fn sign_headers_for_entry(
             })?;
             let signer = wire::sign::JwtBearerSigner::new(key_name, &private_key, &entry.id)
                 .map_err(|err| err.to_string())?;
+            let ttl_secs = match entry.grammar_param_u64("jwt_ttl_secs")? {
+                Some(v) if v >= 1 => v,
+                Some(other) => {
+                    return Err(format!(
+                        "entry {:?} grammar_params.jwt_ttl_secs must be >= 1, got {other}",
+                        entry.id
+                    ));
+                }
+                None => 120,
+            };
             let now_secs = wall_ns / 1_000_000_000;
             let header = signer
-                .sign_rest_header(method, host, path, now_secs, 120)
+                .sign_rest_header(method, host, path, now_secs, ttl_secs)
                 .map_err(|err| err.to_string())?;
             Ok(vec![header])
         }
@@ -1583,6 +1574,7 @@ pub fn default_plan() -> CapturePlan {
             margin_bytes: 200 * 1024 * 1024,
             check_every_ms: 5_000,
         },
+        transport_config: TransportConfig::default(),
         allowances: vec![
             AllowanceSpec {
                 key: "kalshi_ws".to_owned(),
@@ -1667,10 +1659,9 @@ pub fn default_plan() -> CapturePlan {
                 auth: kalshi_auth.clone(),
                 feed: Some("market_lifecycle_v2".to_owned()),
                 initial_subjects: Vec::new(),
-                update_interval_ms: None,
-                responses_debounced: None,
-                client_id: None,
+                subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                grammar_params: BTreeMap::new(),
             },
             PlanEntry {
                 id: "kalshi_ws_trade".to_owned(),
@@ -1692,10 +1683,9 @@ pub fn default_plan() -> CapturePlan {
                 auth: kalshi_auth.clone(),
                 feed: Some("trade".to_owned()),
                 initial_subjects: Vec::new(),
-                update_interval_ms: None,
-                responses_debounced: None,
-                client_id: None,
+                subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                grammar_params: BTreeMap::new(),
             },
             PlanEntry {
                 id: "kalshi_ws_ob_cohort".to_owned(),
@@ -1721,10 +1711,12 @@ pub fn default_plan() -> CapturePlan {
                 auth: kalshi_auth.clone(),
                 feed: Some("orderbook_delta".to_owned()),
                 initial_subjects: Vec::new(),
-                update_interval_ms: Some(100),
-                responses_debounced: None,
-                client_id: None,
+                subscription_mode: SubscriptionMode::SubjectScoped,
                 subprotocol: None,
+                grammar_params: BTreeMap::from([(
+                    "update_interval_ms".to_owned(),
+                    serde_json::json!(100),
+                )]),
             },
             PlanEntry {
                 id: "kalshi_ws_mve_lifecycle".to_owned(),
@@ -1750,10 +1742,9 @@ pub fn default_plan() -> CapturePlan {
                 auth: kalshi_auth.clone(),
                 feed: Some("multivariate_market_lifecycle".to_owned()),
                 initial_subjects: Vec::new(),
-                update_interval_ms: None,
-                responses_debounced: None,
-                client_id: None,
+                subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                grammar_params: BTreeMap::new(),
             },
             PlanEntry {
                 id: "kalshi_ws_communications".to_owned(),
@@ -1778,10 +1769,9 @@ pub fn default_plan() -> CapturePlan {
                 auth: kalshi_auth,
                 feed: Some("communications".to_owned()),
                 initial_subjects: Vec::new(),
-                update_interval_ms: None,
-                responses_debounced: None,
-                client_id: None,
+                subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                grammar_params: BTreeMap::new(),
             },
             PlanEntry {
                 id: "kalshi_rest_catalog".to_owned(),
@@ -1804,10 +1794,9 @@ pub fn default_plan() -> CapturePlan {
                 auth: None,
                 feed: None,
                 initial_subjects: Vec::new(),
-                update_interval_ms: None,
-                responses_debounced: None,
-                client_id: None,
+                subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                grammar_params: BTreeMap::new(),
             },
             // --- Polymarket US ---
             PlanEntry {
@@ -1830,10 +1819,9 @@ pub fn default_plan() -> CapturePlan {
                 auth: pmus_auth.clone(),
                 feed: Some("trades".to_owned()),
                 initial_subjects: Vec::new(),
-                update_interval_ms: None,
-                responses_debounced: None,
-                client_id: None,
+                subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                grammar_params: BTreeMap::new(),
             },
             PlanEntry {
                 id: "pmus_ws_private_rfq".to_owned(),
@@ -1855,10 +1843,9 @@ pub fn default_plan() -> CapturePlan {
                 auth: pmus_auth.clone(),
                 feed: Some("rfq".to_owned()),
                 initial_subjects: Vec::new(),
-                update_interval_ms: None,
-                responses_debounced: None,
-                client_id: None,
+                subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                grammar_params: BTreeMap::new(),
             },
             PlanEntry {
                 id: "pmus_ws_combo_uniform_sample".to_owned(),
@@ -1880,14 +1867,16 @@ pub fn default_plan() -> CapturePlan {
                 },
                 silence_timeout_ms: 60_000,
                 refresh_every_secs: None,
-                max_subjects_per_connection: Some(1_000),
+                max_subjects_per_connection: Some(100),
                 auth: pmus_auth.clone(),
                 feed: Some("books".to_owned()),
                 initial_subjects: Vec::new(),
-                update_interval_ms: None,
-                responses_debounced: Some(true),
-                client_id: None,
+                subscription_mode: SubscriptionMode::SubjectScoped,
                 subprotocol: None,
+                grammar_params: BTreeMap::from([(
+                    "responses_debounced".to_owned(),
+                    serde_json::json!(true),
+                )]),
             },
             PlanEntry {
                 id: "pmus_ws_chosen_leg_set".to_owned(),
@@ -1910,14 +1899,16 @@ pub fn default_plan() -> CapturePlan {
                 },
                 silence_timeout_ms: 60_000,
                 refresh_every_secs: None,
-                max_subjects_per_connection: Some(1_000),
+                max_subjects_per_connection: Some(100),
                 auth: pmus_auth,
                 feed: Some("books".to_owned()),
                 initial_subjects: Vec::new(),
-                update_interval_ms: None,
-                responses_debounced: Some(true),
-                client_id: None,
+                subscription_mode: SubscriptionMode::SubjectScoped,
                 subprotocol: None,
+                grammar_params: BTreeMap::from([(
+                    "responses_debounced".to_owned(),
+                    serde_json::json!(true),
+                )]),
             },
             PlanEntry {
                 id: "pmus_rest_markets".to_owned(),
@@ -1939,10 +1930,9 @@ pub fn default_plan() -> CapturePlan {
                 auth: None,
                 feed: None,
                 initial_subjects: Vec::new(),
-                update_interval_ms: None,
-                responses_debounced: None,
-                client_id: None,
+                subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                grammar_params: BTreeMap::new(),
             },
             // --- IBKR (Multi-Asset Read-Only + Public ForecastEx S3 & CME FTP) ---
             PlanEntry {
@@ -1965,10 +1955,15 @@ pub fn default_plan() -> CapturePlan {
                 auth: None,
                 feed: Some("start_api".to_owned()),
                 initial_subjects: Vec::new(),
-                update_interval_ms: None,
-                responses_debounced: None,
-                client_id: Some(11),
+                subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                grammar_params: BTreeMap::from([
+                    ("client_id".to_owned(), serde_json::json!(11)),
+                    (
+                        "version_range".to_owned(),
+                        serde_json::json!("v226..228 +PACEAPI"),
+                    ),
+                ]),
             },
             PlanEntry {
                 id: "ibkr_tws_l2_rotator".to_owned(),
@@ -1993,10 +1988,16 @@ pub fn default_plan() -> CapturePlan {
                 auth: None,
                 feed: Some("start_api".to_owned()),
                 initial_subjects: Vec::new(),
-                update_interval_ms: None,
-                responses_debounced: None,
-                client_id: Some(12),
+                subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                grammar_params: BTreeMap::from([
+                    ("client_id".to_owned(), serde_json::json!(12)),
+                    (
+                        "version_range".to_owned(),
+                        serde_json::json!("v226..228 +PACEAPI"),
+                    ),
+                    ("depth_rows".to_owned(), serde_json::json!(10)),
+                ]),
             },
             PlanEntry {
                 id: "forecastex_s3_catalog".to_owned(),
@@ -2020,10 +2021,9 @@ pub fn default_plan() -> CapturePlan {
                 auth: None,
                 feed: None,
                 initial_subjects: Vec::new(),
-                update_interval_ms: None,
-                responses_debounced: None,
-                client_id: None,
+                subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                grammar_params: BTreeMap::new(),
             },
             PlanEntry {
                 id: "cme_ftp_event_contracts".to_owned(),
@@ -2045,10 +2045,9 @@ pub fn default_plan() -> CapturePlan {
                 auth: None,
                 feed: None,
                 initial_subjects: Vec::new(),
-                update_interval_ms: None,
-                responses_debounced: None,
-                client_id: None,
+                subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                grammar_params: BTreeMap::new(),
             },
             // --- Coinbase Advanced (CDE Regulated Futures + USD Spot) ---
             PlanEntry {
@@ -2071,10 +2070,9 @@ pub fn default_plan() -> CapturePlan {
                 auth: None,
                 feed: Some("heartbeats".to_owned()),
                 initial_subjects: Vec::new(),
-                update_interval_ms: None,
-                responses_debounced: None,
-                client_id: None,
+                subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                grammar_params: BTreeMap::new(),
             },
             PlanEntry {
                 id: "coinbase_ws_ticker_batch".to_owned(),
@@ -2096,10 +2094,9 @@ pub fn default_plan() -> CapturePlan {
                 auth: None,
                 feed: Some("ticker_batch".to_owned()),
                 initial_subjects: Vec::new(),
-                update_interval_ms: None,
-                responses_debounced: None,
-                client_id: None,
+                subscription_mode: SubscriptionMode::SubjectScoped,
                 subprotocol: None,
+                grammar_params: BTreeMap::new(),
             },
             PlanEntry {
                 id: "coinbase_ws_l2_cohort".to_owned(),
@@ -2125,10 +2122,9 @@ pub fn default_plan() -> CapturePlan {
                 auth: None,
                 feed: Some("level2".to_owned()),
                 initial_subjects: Vec::new(),
-                update_interval_ms: None,
-                responses_debounced: None,
-                client_id: None,
+                subscription_mode: SubscriptionMode::SubjectScoped,
                 subprotocol: None,
+                grammar_params: BTreeMap::new(),
             },
             PlanEntry {
                 id: "coinbase_rest_products".to_owned(),
@@ -2151,10 +2147,9 @@ pub fn default_plan() -> CapturePlan {
                 auth: None,
                 feed: None,
                 initial_subjects: Vec::new(),
-                update_interval_ms: None,
-                responses_debounced: None,
-                client_id: None,
+                subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                grammar_params: BTreeMap::new(),
             },
             PlanEntry {
                 id: "coinbase_rest_futures".to_owned(),
@@ -2177,10 +2172,9 @@ pub fn default_plan() -> CapturePlan {
                 auth: None,
                 feed: None,
                 initial_subjects: Vec::new(),
-                update_interval_ms: None,
-                responses_debounced: None,
-                client_id: None,
+                subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                grammar_params: BTreeMap::new(),
             },
             // --- Time Authority (NTPv4) ---
             PlanEntry {
@@ -2203,10 +2197,9 @@ pub fn default_plan() -> CapturePlan {
                 auth: None,
                 feed: None,
                 initial_subjects: Vec::new(),
-                update_interval_ms: None,
-                responses_debounced: None,
-                client_id: None,
+                subscription_mode: SubscriptionMode::WholeChannel,
                 subprotocol: None,
+                grammar_params: BTreeMap::new(),
             },
         ],
     }
@@ -2244,6 +2237,10 @@ pub fn cli_check_plan(path: &Path) -> ExitCode {
     };
     match CapturePlan::parse_json(&bytes) {
         Ok((plan, digest)) => {
+            if let Err(err) = grammars::validate_plan_grammars(&plan) {
+                eprintln!("{}: invalid plan grammars: {err}", path.display());
+                return ExitCode::from(1);
+            }
             println!(
                 "valid plan v{} | rows={} | entries={} | allowances={} | chain={:?} | digest={digest}",
                 plan.plan_version,

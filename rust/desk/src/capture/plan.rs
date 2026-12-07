@@ -4,7 +4,7 @@
 //! and root rule is a closed enumeration, and the plan validates its own divisibility chains,
 //! non-zero limits, and disk safety margin before a single socket opens.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -155,7 +155,63 @@ pub enum AuthSpec {
     },
 }
 
-/// One configured acquisition entry in the plan.
+/// Positive MECE declaration of whether a streaming entry's opening subscription may fire on
+/// connect with an empty subject set or requires non-empty subjects (`desired_scope` or
+/// `initial_subjects`) first. Eliminates closed feed-name tables from generic acquisition policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionMode {
+    /// May subscribe immediately on connect whenever `feed` is set or subjects are non-empty.
+    #[default]
+    WholeChannel,
+    /// Requires non-empty `desired_scope` or `initial_subjects` before issuing `Subscribe`.
+    SubjectScoped,
+}
+
+/// Explicit, data-driven transport and worker-pool bounds declared in the capture plan
+/// (zero scattered magic constants inside transport runners).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransportConfig {
+    pub connect_timeout_ms: u64,
+    pub max_ws_message_bytes: usize,
+    pub max_ws_upgrade_head_bytes: usize,
+    pub max_tws_unit_bytes: usize,
+    pub max_http_body_bytes: usize,
+    pub max_http_head_bytes: usize,
+    pub max_http_chunk_line_bytes: usize,
+    pub max_ftp_file_bytes: usize,
+    pub max_ftp_listing_bytes: usize,
+    pub max_ftp_control_line_bytes: usize,
+    pub flush_passed_over_every: u64,
+    pub http_pool_idle_secs: u64,
+    pub http_pool_max_idle_per_key: usize,
+    pub seq_index_window: usize,
+}
+
+impl Default for TransportConfig {
+    fn default() -> Self {
+        Self {
+            connect_timeout_ms: 10_000,
+            max_ws_message_bytes: 16 * 1024 * 1024,
+            max_ws_upgrade_head_bytes: wire::ws::DEFAULT_MAX_UPGRADE_HEAD_BYTES,
+            max_tws_unit_bytes: 16 * 1024 * 1024,
+            max_http_body_bytes: 64 * 1024 * 1024,
+            max_http_head_bytes: wire::http1::DEFAULT_MAX_HEAD_BYTES,
+            max_http_chunk_line_bytes: wire::http1::DEFAULT_MAX_CHUNK_LINE_BYTES,
+            max_ftp_file_bytes: 64 * 1024 * 1024,
+            max_ftp_listing_bytes: 1024 * 1024,
+            max_ftp_control_line_bytes: wire::ftp::DEFAULT_MAX_CONTROL_LINE_BYTES,
+            flush_passed_over_every: 10_000,
+            http_pool_idle_secs: 60,
+            http_pool_max_idle_per_key: 4,
+            seq_index_window: 65_536,
+        }
+    }
+}
+
+/// One configured acquisition entry in the plan (strictly orthogonal coordinates: zero venue names
+/// or origin-specific fields shape this struct; grammar-specific options enter via `grammar_params`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanEntry {
@@ -176,29 +232,82 @@ pub struct PlanEntry {
     /// Orthogonal authentication scheme (env-var references only; never holds secret bytes).
     #[serde(default)]
     pub auth: Option<AuthSpec>,
-    /// Optional grammar-native feed/channel selector issued on stream connect (e.g.,
-    /// `"market_lifecycle_v2"`, `"cfbenchmarks_value_5hz"`, `"rfq"`, `"trades"`, `"heartbeats"`,
-    /// `"ticker_batch"`, `"level2"`, `"start_api"`).
+    /// Optional grammar-native feed/channel selector issued on stream connect.
     #[serde(default)]
     pub feed: Option<String>,
     /// Optional initial subjects/instruments for the entry's opening subscription.
     #[serde(default)]
     pub initial_subjects: Vec<String>,
-    /// Optional grammar-native update interval in milliseconds (e.g., Kalshi `orderbook_delta`
-    /// `0` for `Ms0` or `100` for `Ms100`).
+    /// Positive declaration of whether opening subscription waits for non-empty subjects.
     #[serde(default)]
-    pub update_interval_ms: Option<u64>,
-    /// Optional grammar-native debounce toggle (e.g., PMUS `market_data` `responsesDebounced`).
-    #[serde(default)]
-    pub responses_debounced: Option<bool>,
-    /// Optional session client identifier (e.g., distinct IBKR TWS `StartApi` `client_id` per
-    /// entry so concurrent TWS sessions never collide).
-    #[serde(default)]
-    pub client_id: Option<i32>,
-    /// Optional WebSocket subprotocol token negotiated via `Sec-WebSocket-Protocol`
-    /// (e.g., `"kalshi.predictions.sbe.v1"`).
+    pub subscription_mode: SubscriptionMode,
+    /// Optional RFC 6455 WebSocket subprotocol token negotiated via `Sec-WebSocket-Protocol`.
     #[serde(default)]
     pub subprotocol: Option<String>,
+    /// Open orthogonal map of grammar-native parameters validated strictly by the entry's own
+    /// grammar adapter at preflight (zero venue-specific fields or rules in `plan.rs`).
+    #[serde(default)]
+    pub grammar_params: BTreeMap<String, serde_json::Value>,
+}
+
+impl PlanEntry {
+    pub fn grammar_param_u64(&self, key: &str) -> Result<Option<u64>, String> {
+        match self.grammar_params.get(key) {
+            None => Ok(None),
+            Some(val) => match val.as_u64() {
+                Some(n) => Ok(Some(n)),
+                None => Err(format!(
+                    "entry {:?} grammar_params.{key} must be an unsigned integer",
+                    self.id
+                )),
+            },
+        }
+    }
+
+    pub fn grammar_param_i32(&self, key: &str) -> Result<Option<i32>, String> {
+        match self.grammar_params.get(key) {
+            None => Ok(None),
+            Some(val) => match val.as_i64() {
+                Some(n) => match i32::try_from(n) {
+                    Ok(v) => Ok(Some(v)),
+                    Err(_) => Err(format!(
+                        "entry {:?} grammar_params.{key} exceeds i32 range",
+                        self.id
+                    )),
+                },
+                None => Err(format!(
+                    "entry {:?} grammar_params.{key} must be an i32 integer",
+                    self.id
+                )),
+            },
+        }
+    }
+
+    pub fn grammar_param_bool(&self, key: &str) -> Result<Option<bool>, String> {
+        match self.grammar_params.get(key) {
+            None => Ok(None),
+            Some(val) => match val.as_bool() {
+                Some(b) => Ok(Some(b)),
+                None => Err(format!(
+                    "entry {:?} grammar_params.{key} must be a boolean",
+                    self.id
+                )),
+            },
+        }
+    }
+
+    pub fn grammar_param_str(&self, key: &str) -> Result<Option<&str>, String> {
+        match self.grammar_params.get(key) {
+            None => Ok(None),
+            Some(val) => match val.as_str() {
+                Some(s) if !s.trim().is_empty() => Ok(Some(s)),
+                Some(_) | None => Err(format!(
+                    "entry {:?} grammar_params.{key} must be a non-empty string",
+                    self.id
+                )),
+            },
+        }
+    }
 }
 
 /// Top-level versioned capture plan.
@@ -210,6 +319,8 @@ pub struct CapturePlan {
     pub divisibility_chain: Vec<u64>,
     pub tape: PlanTapeSettings,
     pub disk_guard: DiskGuard,
+    #[serde(default)]
+    pub transport_config: TransportConfig,
     pub allowances: Vec<AllowanceSpec>,
     pub entries: Vec<PlanEntry>,
 }
@@ -261,6 +372,23 @@ impl CapturePlan {
                 "disk_guard.check_every_ms must be > 0".to_owned(),
             ));
         }
+        let tc = &self.transport_config;
+        if tc.connect_timeout_ms == 0
+            || tc.max_ws_message_bytes == 0
+            || tc.max_ws_upgrade_head_bytes == 0
+            || tc.max_tws_unit_bytes == 0
+            || tc.max_http_body_bytes == 0
+            || tc.max_http_head_bytes == 0
+            || tc.max_http_chunk_line_bytes == 0
+            || tc.max_ftp_file_bytes == 0
+            || tc.max_ftp_listing_bytes == 0
+            || tc.max_ftp_control_line_bytes == 0
+            || tc.seq_index_window == 0
+        {
+            return Err(PlanError(
+                "transport_config limits and connect_timeout_ms must all be > 0".to_owned(),
+            ));
+        }
         // Validate divisibility chain: strictly ascending, >= 1, each element divides the next!
         let mut chain_set = BTreeSet::new();
         let mut prev: Option<u64> = None;
@@ -299,7 +427,6 @@ impl CapturePlan {
             return Err(PlanError("plan must declare at least one entry".to_owned()));
         }
         let mut entry_ids = BTreeSet::new();
-        let mut tws_client_ids: BTreeSet<(String, i32)> = BTreeSet::new();
         for entry in &self.entries {
             if entry.id.trim().is_empty()
                 || entry.origin.trim().is_empty()
@@ -312,30 +439,6 @@ impl CapturePlan {
             }
             if !entry_ids.insert(entry.id.clone()) {
                 return Err(PlanError(format!("duplicate entry id {:?}", entry.id)));
-            }
-            if let Some(interval) = entry.update_interval_ms {
-                if interval != 0 && interval != 100 {
-                    return Err(PlanError(format!(
-                        "entry {:?} update_interval_ms must be 0 or 100, got {interval}",
-                        entry.id
-                    )));
-                }
-            }
-            if let Some(cid) = entry.client_id {
-                if cid < 0 {
-                    return Err(PlanError(format!(
-                        "entry {:?} client_id must be >= 0, got {cid}",
-                        entry.id
-                    )));
-                }
-                if entry.transport == TransportKind::TwsTcp
-                    && !tws_client_ids.insert((entry.connect_addr.clone(), cid))
-                {
-                    return Err(PlanError(format!(
-                        "entry {:?} duplicates TWS client_id {cid} on {}",
-                        entry.id, entry.connect_addr
-                    )));
-                }
             }
             if let Some(ref sp) = entry.subprotocol {
                 if sp.trim().is_empty() {

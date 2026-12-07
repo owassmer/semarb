@@ -47,10 +47,10 @@ pub struct Shard {
 
 impl Shard {
     pub fn new(factor: u16, key: u16) -> Result<Self, Refusal> {
-        if factor == 0 || factor > MAX_SHARD_FACTOR {
+        if factor == 0 {
             return Err(Refusal::RequestBound {
                 parameter: "shard_factor",
-                detail: format!("must be in 1..={MAX_SHARD_FACTOR}, got {factor}"),
+                detail: "shard_factor must be >= 1".to_owned(),
             });
         }
         if key >= factor {
@@ -162,7 +162,7 @@ pub enum Request {
 fn validate_nonempty_tickers(
     parameter: &'static str,
     tickers: &[String],
-    max: usize,
+    max: Option<usize>,
 ) -> Result<(), Refusal> {
     if tickers.is_empty() {
         return Err(Refusal::RequestBound {
@@ -170,11 +170,16 @@ fn validate_nonempty_tickers(
             detail: "must contain at least one ticker".to_owned(),
         });
     }
-    if tickers.len() > max {
-        return Err(Refusal::RequestBound {
-            parameter,
-            detail: format!("contains {} tickers, exceeding limit {max}", tickers.len()),
-        });
+    if let Some(limit) = max {
+        if tickers.len() > limit {
+            return Err(Refusal::RequestBound {
+                parameter,
+                detail: format!(
+                    "contains {} tickers, exceeding configured limit {limit}",
+                    tickers.len()
+                ),
+            });
+        }
     }
     Ok(())
 }
@@ -199,8 +204,15 @@ fn indices_to_json_array(indices: &IndexSelection) -> Result<Value, Refusal> {
 }
 
 impl Request {
-    /// Encode this typed command to canonical JSON UTF-8 bytes for transmission.
+    /// Encode this typed command to canonical JSON UTF-8 bytes (pure wire grammar validation;
+    /// pass operational plan quotas via [`Self::to_json_bytes_bounded`]).
     pub fn to_json_bytes(&self) -> Result<Vec<u8>, Refusal> {
+        self.to_json_bytes_bounded(None)
+    }
+
+    /// Encode this typed command to canonical JSON UTF-8 bytes enforcing an optional data-driven
+    /// operational `max_subjects` cap from the active plan / world specification.
+    pub fn to_json_bytes_bounded(&self, max_subjects: Option<usize>) -> Result<Vec<u8>, Refusal> {
         let mut root = Map::new();
         match self {
             Request::Subscribe { id, channel } => {
@@ -212,11 +224,7 @@ impl Request {
                         market_tickers,
                         update_interval_ms,
                     } => {
-                        validate_nonempty_tickers(
-                            "market_tickers",
-                            market_tickers,
-                            MAX_ORDERBOOK_MARKETS_PER_SUB,
-                        )?;
+                        validate_nonempty_tickers("market_tickers", market_tickers, max_subjects)?;
                         params.insert(
                             "market_tickers".to_owned(),
                             strings_to_json_array(market_tickers),
@@ -229,11 +237,7 @@ impl Request {
                     }
                     ChannelSpec::Trade { market_tickers } => {
                         if let Some(list) = market_tickers {
-                            validate_nonempty_tickers(
-                                "market_tickers",
-                                list,
-                                MAX_ORDERBOOK_MARKETS_PER_SUB,
-                            )?;
+                            validate_nonempty_tickers("market_tickers", list, max_subjects)?;
                             params.insert("market_tickers".to_owned(), strings_to_json_array(list));
                         }
                         "trade"
@@ -243,11 +247,7 @@ impl Request {
                         send_initial_snapshot,
                     } => {
                         if let Some(list) = market_tickers {
-                            validate_nonempty_tickers(
-                                "market_tickers",
-                                list,
-                                MAX_ORDERBOOK_MARKETS_PER_SUB,
-                            )?;
+                            validate_nonempty_tickers("market_tickers", list, max_subjects)?;
                             params.insert("market_tickers".to_owned(), strings_to_json_array(list));
                         }
                         if *send_initial_snapshot {
@@ -290,33 +290,21 @@ impl Request {
                     }
                     ChannelSpec::Fill { market_tickers } => {
                         if let Some(list) = market_tickers {
-                            validate_nonempty_tickers(
-                                "market_tickers",
-                                list,
-                                MAX_ORDERBOOK_MARKETS_PER_SUB,
-                            )?;
+                            validate_nonempty_tickers("market_tickers", list, max_subjects)?;
                             params.insert("market_tickers".to_owned(), strings_to_json_array(list));
                         }
                         "fill"
                     }
                     ChannelSpec::UserOrders { market_tickers } => {
                         if let Some(list) = market_tickers {
-                            validate_nonempty_tickers(
-                                "market_tickers",
-                                list,
-                                MAX_ORDERBOOK_MARKETS_PER_SUB,
-                            )?;
+                            validate_nonempty_tickers("market_tickers", list, max_subjects)?;
                             params.insert("market_tickers".to_owned(), strings_to_json_array(list));
                         }
                         "user_orders"
                     }
                     ChannelSpec::MarketPositions { market_tickers } => {
                         if let Some(list) = market_tickers {
-                            validate_nonempty_tickers(
-                                "market_tickers",
-                                list,
-                                MAX_ORDERBOOK_MARKETS_PER_SUB,
-                            )?;
+                            validate_nonempty_tickers("market_tickers", list, max_subjects)?;
                             params.insert("market_tickers".to_owned(), strings_to_json_array(list));
                         }
                         "market_positions"
@@ -355,11 +343,7 @@ impl Request {
                 params.insert("sid".to_owned(), Value::from(*sid));
                 match action {
                     UpdateAction::AddMarkets { market_tickers } => {
-                        validate_nonempty_tickers(
-                            "market_tickers",
-                            market_tickers,
-                            MAX_ORDERBOOK_MARKETS_PER_SUB,
-                        )?;
+                        validate_nonempty_tickers("market_tickers", market_tickers, max_subjects)?;
                         params.insert("action".to_owned(), Value::String("add_markets".to_owned()));
                         params.insert(
                             "market_tickers".to_owned(),
@@ -367,11 +351,7 @@ impl Request {
                         );
                     }
                     UpdateAction::DeleteMarkets { market_tickers } => {
-                        validate_nonempty_tickers(
-                            "market_tickers",
-                            market_tickers,
-                            MAX_ORDERBOOK_MARKETS_PER_SUB,
-                        )?;
+                        validate_nonempty_tickers("market_tickers", market_tickers, max_subjects)?;
                         params.insert(
                             "action".to_owned(),
                             Value::String("delete_markets".to_owned()),
@@ -387,11 +367,7 @@ impl Request {
                             Value::String("get_snapshot".to_owned()),
                         );
                         if let Some(list) = market_tickers {
-                            validate_nonempty_tickers(
-                                "market_tickers",
-                                list,
-                                MAX_ORDERBOOK_MARKETS_PER_SUB,
-                            )?;
+                            validate_nonempty_tickers("market_tickers", list, max_subjects)?;
                             params.insert("market_tickers".to_owned(), strings_to_json_array(list));
                         }
                     }

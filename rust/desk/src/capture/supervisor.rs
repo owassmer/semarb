@@ -653,15 +653,126 @@ impl TrackedAttempt {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct SyncedActWitnessInner {
+    attempt_id: u64,
+    act_seq: Seq,
+    synced_cut: Option<Seq>,
+    issued_at: Stamp,
+    authority: IssuedAuthority,
+    intent: ActIntent,
+}
+
+/// Unforgeable, single-use linear witness minted exclusively by [`Supervisor::issue_act`]
+/// AFTER the local capability gate passes, centralized allowance is reserved, `capture/act`
+/// is stated on tape, and `receipt.sync()` establishes the durable output commit.
+///
+/// Non-`Clone`, non-`Copy`, with private fields: no code outside [`Supervisor::issue_act`]
+/// can mint or duplicate a [`SyncedActWitness`]. Moving it into [`ProtocolWorkerPool::dispatch`]
+/// and onward into a `wire::*::Authorized*` implementation enforces act-before-bytes at the
+/// Rust type level.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SyncedActWitness(Box<SyncedActWitnessInner>);
+
+impl SyncedActWitness {
+    pub fn attempt_id(&self) -> u64 {
+        self.0.attempt_id
+    }
+
+    pub fn act_seq(&self) -> Seq {
+        self.0.act_seq
+    }
+
+    pub fn synced_cut(&self) -> Option<Seq> {
+        self.0.synced_cut
+    }
+
+    pub fn issued_at(&self) -> Stamp {
+        self.0.issued_at
+    }
+
+    pub fn authority(&self) -> &IssuedAuthority {
+        &self.0.authority
+    }
+
+    pub fn intent(&self) -> &ActIntent {
+        &self.0.intent
+    }
+
+    /// Consume this act witness linearly and partition it into `count` single-use unit send
+    /// tokens (for multi-unit protocol batches such as multi-subject TWS subscribe/rotation).
+    pub fn split_for_batch(self, count: usize) -> Vec<UnitSendToken> {
+        let inner = self.0;
+        let mut out = Vec::with_capacity(count);
+        for unit_index in 0..count {
+            out.push(UnitSendToken {
+                attempt_id: inner.attempt_id,
+                act_seq: inner.act_seq,
+                synced_cut: inner.synced_cut,
+                issued_at: inner.issued_at,
+                unit_index,
+                unit_count: count,
+                read_only_enforced: inner.authority.read_only_enforced,
+            });
+        }
+        out
+    }
+}
+
+/// Single-use linear token derived by partitioning a [`SyncedActWitness`] for one outbound
+/// transport frame inside an authorized multi-unit batch. Non-`Clone`, non-`Copy`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnitSendToken {
+    attempt_id: u64,
+    act_seq: Seq,
+    synced_cut: Option<Seq>,
+    issued_at: Stamp,
+    unit_index: usize,
+    unit_count: usize,
+    read_only_enforced: bool,
+}
+
+impl UnitSendToken {
+    pub fn attempt_id(&self) -> u64 {
+        self.attempt_id
+    }
+
+    pub fn act_seq(&self) -> Seq {
+        self.act_seq
+    }
+
+    pub fn synced_cut(&self) -> Option<Seq> {
+        self.synced_cut
+    }
+
+    pub fn issued_at(&self) -> Stamp {
+        self.issued_at
+    }
+
+    pub fn unit_index(&self) -> usize {
+        self.unit_index
+    }
+
+    pub fn unit_count(&self) -> usize {
+        self.unit_count
+    }
+
+    pub fn read_only_enforced(&self) -> bool {
+        self.read_only_enforced
+    }
+}
+
 /// Result returned by [`Supervisor::issue_act`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum IssueOutcome {
-    /// Durable `capture/act` written and synced (`synced_cut`) BEFORE transport handoff.
+    /// Durable `capture/act` written and synced (`synced_cut`) BEFORE transport handoff,
+    /// returning the single-use linear [`SyncedActWitness`] required by `ProtocolWorkerPool`.
     Issued {
         attempt_id: u64,
         act_seq: Seq,
         synced_cut: Option<Seq>,
         intent: ActIntent,
+        witness: SyncedActWitness,
     },
     /// Local capability gate refused the act BEFORE any bytes touched a transport.
     RefusedLocalCapability {
@@ -814,6 +925,7 @@ impl Supervisor {
     pub fn new(plan: CapturePlan, plan_digest: Digest) -> Result<Self, SupervisorError> {
         plan.validate()?;
         let allowances = AllowanceLedger::from_specs(&plan.allowances);
+        let seq_window = plan.transport_config.seq_index_window;
         Ok(Self {
             plan,
             plan_digest,
@@ -829,8 +941,8 @@ impl Supervisor {
             subscribed_entries: BTreeSet::new(),
             pending_cursors: BTreeMap::new(),
             last_entry_act_mono_ns: BTreeMap::new(),
-            known_sent: BoundedSeqIndex::new(MAX_SEQ_INDEX_WINDOW),
-            known_received: BoundedSeqIndex::new(MAX_SEQ_INDEX_WINDOW),
+            known_sent: BoundedSeqIndex::new(seq_window),
+            known_received: BoundedSeqIndex::new(seq_window),
             known_streams: BTreeMap::new(),
             stream_to_entry: BTreeMap::new(),
             verified_cuts: BTreeMap::new(),
@@ -1111,24 +1223,35 @@ impl Supervisor {
         })
     }
 
-    /// True when a connected streaming entry has not yet subscribed and now has subjects ready
-    /// via `desired_scopes` or `initial_subjects`.
+    /// True when a connected streaming entry has not yet subscribed and satisfies its
+    /// [`crate::capture::plan::SubscriptionMode`] (`WholeChannel` vs `SubjectScoped`).
     pub fn has_pending_subscription(&self) -> bool {
         if self.desk_stopped {
             return false;
         }
         self.plan.entries.iter().any(|entry| {
-            matches!(
+            let is_streaming = matches!(
                 entry.transport,
                 crate::capture::plan::TransportKind::WebSocketTls
                     | crate::capture::plan::TransportKind::TwsTcp
-            ) && self.connected_entries.contains(&entry.id)
-                && !self.subscribed_entries.contains(&entry.id)
-                && (self
-                    .desired_scopes
-                    .get(&entry.id)
-                    .is_some_and(|s| !s.is_empty())
-                    || !entry.initial_subjects.is_empty())
+            );
+            if !is_streaming
+                || !self.connected_entries.contains(&entry.id)
+                || self.subscribed_entries.contains(&entry.id)
+            {
+                return false;
+            }
+            let has_subjects = self
+                .desired_scopes
+                .get(&entry.id)
+                .is_some_and(|s| !s.is_empty())
+                || !entry.initial_subjects.is_empty();
+            match entry.subscription_mode {
+                crate::capture::plan::SubscriptionMode::SubjectScoped => has_subjects,
+                crate::capture::plan::SubscriptionMode::WholeChannel => {
+                    entry.feed.is_some() || has_subjects
+                }
+            }
         })
     }
 
@@ -1974,11 +2097,21 @@ impl Supervisor {
         );
         self.advance_applied_cut(Seq(act_seq.0 + 1));
 
+        let witness = SyncedActWitness(Box::new(SyncedActWitnessInner {
+            attempt_id,
+            act_seq,
+            synced_cut,
+            issued_at: clock_at_choice,
+            authority,
+            intent: intent.clone(),
+        }));
+
         Ok(IssueOutcome::Issued {
             attempt_id,
             act_seq,
             synced_cut,
             intent,
+            witness,
         })
     }
 

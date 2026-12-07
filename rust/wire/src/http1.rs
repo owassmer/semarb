@@ -51,9 +51,25 @@ pub const KIND_BODY_PART: u8 = 4;
 pub const KIND_BODY_END: u8 = 5;
 pub const KIND_PARTIAL_OR_MALFORMED: u8 = 6;
 
-const MAX_HEAD_BYTES: usize = 64 * 1024;
-const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
+pub const DEFAULT_MAX_HEAD_BYTES: usize = 64 * 1024;
+pub const DEFAULT_MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
 const READ_SLICE_BYTES: usize = 64 * 1024;
+
+/// Configurable HTTP/1.1 framing safety limits (replaces silent compile-time constants).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FramingLimits {
+    pub max_head_bytes: usize,
+    pub max_chunk_line_bytes: usize,
+}
+
+impl Default for FramingLimits {
+    fn default() -> Self {
+        Self {
+            max_head_bytes: DEFAULT_MAX_HEAD_BYTES,
+            max_chunk_line_bytes: DEFAULT_MAX_CHUNK_LINE_BYTES,
+        }
+    }
+}
 
 /// How an HTTP/1.1 response body ended (RFC 9112 §6.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,6 +250,7 @@ pub struct Connection {
     reusable: bool,
     endpoints: Endpoints,
     peer_verification: PeerVerification,
+    limits: FramingLimits,
     last_sent_seq: Option<Seq>,
     last_received_seq: Option<Seq>,
 }
@@ -289,6 +306,7 @@ impl Connection {
                     reusable: true,
                     endpoints: conn.endpoints,
                     peer_verification: conn.peer_verification,
+                    limits: FramingLimits::default(),
                     last_sent_seq: None,
                     last_received_seq: None,
                 })
@@ -324,6 +342,17 @@ impl Connection {
 
     pub fn peer_verification(&self) -> &PeerVerification {
         &self.peer_verification
+    }
+
+    /// Override framing safety limits on this connection.
+    pub fn set_limits(&mut self, limits: FramingLimits) {
+        self.limits = limits;
+    }
+
+    /// Update read/write I/O timeout on the underlying socket (applied per pooled request).
+    pub fn set_io_timeout(&self, io_timeout: Option<Duration>) -> io::Result<()> {
+        self.tls.sock.set_read_timeout(io_timeout)?;
+        self.tls.sock.set_write_timeout(io_timeout)
     }
 
     pub fn is_reusable(&self) -> bool {
@@ -781,11 +810,14 @@ impl Connection {
                 self.consume(end_idx);
                 return Ok(head);
             }
-            if self.available().len() > MAX_HEAD_BYTES {
+            if self.available().len() > self.limits.max_head_bytes {
                 let observed = self.available().to_vec();
                 self.consume(observed.len());
                 return Err(HeadError::MalformedOrTruncated {
-                    reason: format!("response head exceeded {MAX_HEAD_BYTES} bytes"),
+                    reason: format!(
+                        "response head exceeded {} bytes",
+                        self.limits.max_head_bytes
+                    ),
                     observed,
                 });
             }
@@ -854,7 +886,7 @@ impl Connection {
         body: &mut Vec<u8>,
     ) -> Result<Vec<u8>, BodyReadError> {
         loop {
-            let line = self.read_crlf_line(MAX_CHUNK_LINE_BYTES, "chunk size line")?;
+            let line = self.read_crlf_line(self.limits.max_chunk_line_bytes, "chunk size line")?;
             let size_hex = match line.split(|b| *b == b';').next() {
                 Some(part) => part,
                 None => &line[..],
@@ -881,13 +913,14 @@ impl Connection {
                 // Read optional trailer headers terminated by an empty CRLF line.
                 let mut trailers = Vec::new();
                 loop {
-                    let tline = self.read_crlf_line(MAX_CHUNK_LINE_BYTES, "chunk trailer line")?;
+                    let tline = self
+                        .read_crlf_line(self.limits.max_chunk_line_bytes, "chunk trailer line")?;
                     if tline.is_empty() {
                         return Ok(trailers);
                     }
                     trailers.extend_from_slice(&tline);
                     trailers.extend_from_slice(b"\r\n");
-                    if trailers.len() > MAX_HEAD_BYTES {
+                    if trailers.len() > self.limits.max_head_bytes {
                         return Err(BodyReadError::Truncated {
                             reason: "chunk trailers exceeded limit".to_owned(),
                             observed: trailers,
@@ -1290,6 +1323,7 @@ pub struct KeepAlivePool {
     io_timeout: Option<Duration>,
     idle_ttl: Duration,
     max_idle_per_key: usize,
+    limits: FramingLimits,
     idle: Mutex<BTreeMap<PoolKey, VecDeque<PooledConn>>>,
 }
 
@@ -1307,8 +1341,15 @@ impl KeepAlivePool {
             io_timeout,
             idle_ttl,
             max_idle_per_key,
+            limits: FramingLimits::default(),
             idle: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Configure explicit framing safety limits applied to every pooled HTTP/1.1 connection.
+    pub fn with_limits(mut self, limits: FramingLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// Number of currently idle pooled connections held for `key`.
@@ -1359,8 +1400,42 @@ impl KeepAlivePool {
     where
         A: AuthorizedRequest,
     {
+        self.exchange_authorized_with_timeout(
+            key,
+            host_header,
+            endpoint_label,
+            receipt,
+            clock,
+            auth,
+            self.io_timeout,
+            max_body_bytes,
+            decode_policy,
+        )
+    }
+
+    /// Execute one authorized HTTP/1.1 exchange with an explicit per-request `io_timeout` applied
+    /// directly to the checked-out warm (or freshly opened) TLS socket before transmitting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn exchange_authorized_with_timeout<A>(
+        &self,
+        key: &PoolKey,
+        host_header: &str,
+        endpoint_label: &str,
+        receipt: &Receipt,
+        clock: Clock,
+        auth: A,
+        io_timeout: Option<Duration>,
+        max_body_bytes: usize,
+        decode_policy: ContentDecodePolicy,
+    ) -> Result<Response, Error>
+    where
+        A: AuthorizedRequest,
+    {
         let mut conn = match self.take_live_idle(key) {
-            Some(live) => live,
+            Some(live) => {
+                let _ = live.set_io_timeout(io_timeout);
+                live
+            }
             None => Connection::connect(
                 receipt,
                 &key.origin,
@@ -1371,10 +1446,11 @@ impl KeepAlivePool {
                 host_header,
                 &self.trust,
                 self.connect_timeout,
-                self.io_timeout,
+                io_timeout,
                 clock,
             )?,
         };
+        conn.set_limits(self.limits);
         match conn.exchange_authorized(auth, max_body_bytes, decode_policy) {
             Ok(resp) => {
                 self.put_idle(key, conn);

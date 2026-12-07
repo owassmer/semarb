@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 
 pub use exact::tree::{Builder, Built, Kind, Misuse, Reading, Segment, Tree};
 
+use crate::json::JsonFault;
 use crate::Refusal;
 
 /// Build a [`Tree`] by driving an [`exact::tree::Builder`].
@@ -195,7 +196,7 @@ enum ParseFrame {
     Object { seen: BTreeSet<String> },
 }
 
-enum JsonEvent {
+pub(crate) enum JsonEvent {
     OpenObject,
     OpenArray,
     Key(String),
@@ -221,6 +222,14 @@ impl<'a> JsonScanner<'a> {
         }
     }
 
+    fn syntax(&self, msg: impl Into<String>) -> Refusal {
+        Refusal::Json(JsonFault::Syntax(format!(
+            "{} at byte {}",
+            msg.into(),
+            self.pos
+        )))
+    }
+
     fn skip_ws(&mut self) {
         while let Some(&b) = self.bytes.get(self.pos) {
             match b {
@@ -240,9 +249,9 @@ impl<'a> JsonScanner<'a> {
         Some(b)
     }
 
-    fn parse_string(&mut self) -> Result<String, String> {
+    fn parse_string(&mut self) -> Result<String, Refusal> {
         if self.bump() != Some(b'"') {
-            return Err(format!("expected '\"' at byte {}", self.pos));
+            return Err(self.syntax("expected '\"'"));
         }
         let mut out = String::new();
         let mut chunk_start = self.pos;
@@ -258,7 +267,7 @@ impl<'a> JsonScanner<'a> {
                     self.pos += 1;
                     let esc = match self.bump() {
                         Some(c) => c,
-                        None => return Err(format!("unterminated escape at byte {}", self.pos)),
+                        None => return Err(self.syntax("unterminated escape")),
                     };
                     match esc {
                         b'"' => out.push('"'),
@@ -273,18 +282,12 @@ impl<'a> JsonScanner<'a> {
                             let code = self.parse_hex4()?;
                             if (0xD800..=0xDBFF).contains(&code) {
                                 if !self.bytes[self.pos..].starts_with(b"\\u") {
-                                    return Err(format!(
-                                        "lone high surrogate at byte {}",
-                                        self.pos
-                                    ));
+                                    return Err(self.syntax("lone high UTF-16 surrogate"));
                                 }
                                 self.pos += 2;
                                 let low = self.parse_hex4()?;
                                 if !(0xDC00..=0xDFFF).contains(&low) {
-                                    return Err(format!(
-                                        "invalid low surrogate at byte {}",
-                                        self.pos
-                                    ));
+                                    return Err(self.syntax("invalid low UTF-16 surrogate"));
                                 }
                                 let scalar = 0x10000u32
                                     + ((u32::from(code) - 0xD800) << 10)
@@ -292,63 +295,54 @@ impl<'a> JsonScanner<'a> {
                                 match char::from_u32(scalar) {
                                     Some(ch) => out.push(ch),
                                     None => {
-                                        return Err(format!(
-                                            "invalid surrogate scalar at byte {}",
-                                            self.pos
-                                        ))
+                                        return Err(self.syntax("invalid surrogate scalar"));
                                     }
                                 }
                             } else if (0xDC00..=0xDFFF).contains(&code) {
-                                return Err(format!("lone low surrogate at byte {}", self.pos));
+                                return Err(self.syntax("lone low UTF-16 surrogate"));
                             } else {
                                 match char::from_u32(u32::from(code)) {
                                     Some(ch) => out.push(ch),
                                     None => {
-                                        return Err(format!(
-                                            "invalid unicode escape at byte {}",
-                                            self.pos
-                                        ))
+                                        return Err(self.syntax("invalid unicode escape"));
                                     }
                                 }
                             }
                         }
-                        _ => return Err(format!("invalid escape at byte {}", self.pos)),
+                        _ => return Err(self.syntax("invalid escape sequence")),
                     }
                     chunk_start = self.pos;
                 }
                 0x00..=0x1F => {
-                    return Err(format!(
-                        "unescaped control byte 0x{b:02x} at byte {}",
-                        self.pos
-                    ));
+                    return Err(self.syntax(format!("unescaped control byte 0x{b:02x}")));
                 }
                 _ => {
                     self.pos += 1;
                 }
             }
         }
-        Err(format!("unterminated string at byte {}", self.pos))
+        Err(self.syntax("unterminated JSON string"))
     }
 
-    fn parse_hex4(&mut self) -> Result<u16, String> {
+    fn parse_hex4(&mut self) -> Result<u16, Refusal> {
         let mut acc = 0u16;
         for _ in 0..4 {
             let b = match self.bump() {
                 Some(b) => b,
-                None => return Err(format!("truncated \\u escape at byte {}", self.pos)),
+                None => return Err(self.syntax("truncated \\uXXXX escape")),
             };
             let digit: u16 = match b {
                 b'0'..=b'9' => u16::from(b - b'0'),
                 b'a'..=b'f' => u16::from(b - b'a') + 10,
                 b'A'..=b'F' => u16::from(b - b'A') + 10,
-                _ => return Err(format!("non-hex \\u digit at byte {}", self.pos)),
+                _ => return Err(self.syntax("non-hex digit in \\uXXXX escape")),
             };
             acc = (acc << 4) | digit;
         }
         Ok(acc)
     }
 
-    fn parse_number(&mut self) -> Result<String, String> {
+    fn parse_number(&mut self) -> Result<String, Refusal> {
         let start = self.pos;
         if self.peek() == Some(b'-') {
             self.pos += 1;
@@ -357,7 +351,7 @@ impl<'a> JsonScanner<'a> {
             Some(b'0') => {
                 self.pos += 1;
                 if matches!(self.peek(), Some(b'0'..=b'9')) {
-                    return Err(format!("leading zero at byte {}", self.pos));
+                    return Err(self.syntax("leading zero in JSON number"));
                 }
             }
             Some(b'1'..=b'9') => {
@@ -366,12 +360,12 @@ impl<'a> JsonScanner<'a> {
                     self.pos += 1;
                 }
             }
-            Some(_) | None => return Err(format!("expected digit at byte {}", self.pos)),
+            Some(_) | None => return Err(self.syntax("expected digit in JSON number")),
         }
         if self.peek() == Some(b'.') {
             self.pos += 1;
             if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(format!("expected fraction digit at byte {}", self.pos));
+                return Err(self.syntax("expected fractional digit after '.'"));
             }
             while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.pos += 1;
@@ -383,7 +377,7 @@ impl<'a> JsonScanner<'a> {
                 self.pos += 1;
             }
             if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(format!("expected exponent digit at byte {}", self.pos));
+                return Err(self.syntax("expected exponent digit"));
             }
             while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.pos += 1;
@@ -392,7 +386,7 @@ impl<'a> JsonScanner<'a> {
         Ok(self.src[start..self.pos].to_owned())
     }
 
-    fn scan(mut self) -> Result<Vec<JsonEvent>, String> {
+    fn scan(mut self) -> Result<Vec<JsonEvent>, Refusal> {
         let mut events = Vec::new();
         let mut stack: Vec<ParseFrame> = Vec::new();
         let mut value_done = false;
@@ -404,7 +398,7 @@ impl<'a> JsonScanner<'a> {
                     None => {
                         self.skip_ws();
                         if self.pos != self.bytes.len() {
-                            return Err(format!("trailing_json_bytes_at_{}", self.pos));
+                            return Err(self.syntax("trailing characters after JSON value"));
                         }
                         return Ok(events);
                     }
@@ -419,7 +413,7 @@ impl<'a> JsonScanner<'a> {
                                 continue;
                             }
                             Some(_) | None => {
-                                return Err(format!("expected_comma_or_rbracket_at_{}", self.pos));
+                                return Err(self.syntax("expected ',' or ']' in array"));
                             }
                         }
                     }
@@ -429,15 +423,15 @@ impl<'a> JsonScanner<'a> {
                             Some(b',') => {
                                 self.skip_ws();
                                 if self.peek() != Some(b'"') {
-                                    return Err(format!("expected_object_key_at_{}", self.pos));
+                                    return Err(self.syntax("expected string key in object"));
                                 }
                                 let key = self.parse_string()?;
                                 if !seen.insert(key.clone()) {
-                                    return Err(format!("duplicate_key:{key}"));
+                                    return Err(Refusal::Json(JsonFault::DuplicateKey(key)));
                                 }
                                 self.skip_ws();
                                 if self.bump() != Some(b':') {
-                                    return Err(format!("expected_colon_at_{}", self.pos));
+                                    return Err(self.syntax("expected ':' after object key"));
                                 }
                                 events.push(JsonEvent::Key(key));
                                 continue;
@@ -449,7 +443,7 @@ impl<'a> JsonScanner<'a> {
                                 continue;
                             }
                             Some(_) | None => {
-                                return Err(format!("expected_comma_or_rbrace_at_{}", self.pos));
+                                return Err(self.syntax("expected ',' or '}' in object"));
                             }
                         }
                     }
@@ -468,14 +462,14 @@ impl<'a> JsonScanner<'a> {
                         value_done = true;
                     } else {
                         if self.peek() != Some(b'"') {
-                            return Err(format!("expected_object_key_at_{}", self.pos));
+                            return Err(self.syntax("expected string key in object"));
                         }
                         let key = self.parse_string()?;
                         let mut seen = BTreeSet::new();
                         seen.insert(key.clone());
                         self.skip_ws();
                         if self.bump() != Some(b':') {
-                            return Err(format!("expected_colon_at_{}", self.pos));
+                            return Err(self.syntax("expected ':' after object key"));
                         }
                         events.push(JsonEvent::Key(key));
                         stack.push(ParseFrame::Object { seen });
@@ -517,12 +511,19 @@ impl<'a> JsonScanner<'a> {
                     value_done = true;
                 }
                 Some(other) => {
-                    return Err(format!("unexpected_byte_0x{other:02x}_at_{}", self.pos));
+                    return Err(self.syntax(format!("unexpected byte 0x{other:02x}")));
                 }
-                None => return Err(format!("unexpected_eof_at_{}", self.pos)),
+                None => return Err(self.syntax("unexpected end of input")),
             }
         }
     }
+}
+
+/// The single canonical iterative RFC 8259 JSON scanner shared across `codec::tree` and
+/// `codec::json` (unbounded heap stack, duplicate-key refusal, verbatim decimal tokens).
+pub(crate) fn scan_json_events(bytes: &[u8]) -> Result<Vec<JsonEvent>, Refusal> {
+    let text = std::str::from_utf8(bytes).map_err(|_| Refusal::InvalidUtf8)?;
+    JsonScanner::new(text).scan()
 }
 
 /// Strictly project UTF-8 RFC 8259 JSON bytes straight into [`exact::tree::Builder`].
@@ -530,14 +531,7 @@ impl<'a> JsonScanner<'a> {
 /// Atomic on faults: if UTF-8, syntax, or duplicate-key validation fails anywhere in the value,
 /// emits a single well-formed `builder.refused(reason)` with zero dangling open containers.
 pub fn parse_json_into(bytes: &[u8], builder: &mut Builder) {
-    let text = match std::str::from_utf8(bytes) {
-        Ok(t) => t,
-        Err(_) => {
-            builder.refused(b"invalid_utf8");
-            return;
-        }
-    };
-    match JsonScanner::new(text).scan() {
+    match scan_json_events(bytes) {
         Ok(events) => {
             for ev in events {
                 match ev {
@@ -552,7 +546,10 @@ pub fn parse_json_into(bytes: &[u8], builder: &mut Builder) {
                 }
             }
         }
-        Err(reason) => builder.refused(reason.as_bytes()),
+        Err(refusal) => {
+            let reason = refusal.to_string();
+            builder.refused(reason.as_bytes());
+        }
     }
 }
 

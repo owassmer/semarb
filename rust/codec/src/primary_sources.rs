@@ -158,6 +158,18 @@ pub fn project_http_document_into(
     );
 }
 
+/// Stream an arbitrary opaque primary-source document payload (PDF, HTML, binary, text) directly
+/// into [`Builder`] without imposing any format ceiling.
+pub fn project_opaque_bytes_into(bytes: &[u8], builder: &mut Builder) {
+    builder.open_object();
+    emit_num(builder, b"byteLength", bytes.len());
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        builder.key(b"utf8Text");
+        builder.text(text.as_bytes());
+    }
+    builder.close();
+}
+
 /// Project an arbitrary HTTP primary-source document directly into [`Tree`].
 pub fn project_http_document_tree(
     status: u16,

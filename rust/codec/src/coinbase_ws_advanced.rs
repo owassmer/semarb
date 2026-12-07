@@ -69,9 +69,19 @@ fn validate_products(
 }
 
 impl Request {
-    /// Encode to JSON bytes for public channels (or user channels when `jwt` is supplied inside
-    /// `wire`'s credential boundary).
+    /// Encode to JSON bytes (pure wire grammar validation; pass operational plan quotas via
+    /// [`Self::to_json_bytes_bounded`]).
     pub fn to_json_bytes(&self, jwt: Option<&str>) -> Result<Vec<u8>, Refusal> {
+        self.to_json_bytes_bounded(jwt, None)
+    }
+
+    /// Encode to JSON bytes enforcing an optional data-driven `max_products` cap from the active
+    /// plan / world specification.
+    pub fn to_json_bytes_bounded(
+        &self,
+        jwt: Option<&str>,
+        max_products: Option<usize>,
+    ) -> Result<Vec<u8>, Refusal> {
         let (req_type, channel) = match self {
             Request::Subscribe { channel } => ("subscribe", channel),
             Request::Unsubscribe { channel } => ("unsubscribe", channel),
@@ -83,39 +93,35 @@ impl Request {
             ChannelSpec::Ticker { product_ids } => {
                 root.insert(
                     "product_ids".to_owned(),
-                    validate_products("product_ids", product_ids, None)?,
+                    validate_products("product_ids", product_ids, max_products)?,
                 );
                 ("ticker", false)
             }
             ChannelSpec::TickerBatch { product_ids } => {
                 root.insert(
                     "product_ids".to_owned(),
-                    validate_products("product_ids", product_ids, None)?,
+                    validate_products("product_ids", product_ids, max_products)?,
                 );
                 ("ticker_batch", false)
             }
             ChannelSpec::MarketTrades { product_ids } => {
                 root.insert(
                     "product_ids".to_owned(),
-                    validate_products("product_ids", product_ids, None)?,
+                    validate_products("product_ids", product_ids, max_products)?,
                 );
                 ("market_trades", false)
             }
             ChannelSpec::Level2 { product_ids } => {
                 root.insert(
                     "product_ids".to_owned(),
-                    validate_products(
-                        "product_ids",
-                        product_ids,
-                        Some(MAX_LEVEL2_PRODUCTS_PER_SESSION),
-                    )?,
+                    validate_products("product_ids", product_ids, max_products)?,
                 );
                 ("level2", false)
             }
             ChannelSpec::Status { product_ids } => {
                 root.insert(
                     "product_ids".to_owned(),
-                    validate_products("product_ids", product_ids, None)?,
+                    validate_products("product_ids", product_ids, max_products)?,
                 );
                 ("status", false)
             }

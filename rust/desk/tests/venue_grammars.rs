@@ -3,7 +3,7 @@
 //! fixtures, Rule 5.3(n)(vii) release gating, documented request bounds, and live TLS 1.3 loopback
 //! capture with pre-filter continuity, evidenced graph deltas, and replay verification.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
@@ -14,7 +14,9 @@ use std::thread;
 use std::time::Duration;
 
 use aws_lc_rs::digest::{self as aws_digest};
-use base64::engine::general_purpose::STANDARD;
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::Ed25519KeyPair;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use codec::{
     catalog_sources, coinbase_rest_v3, coinbase_ws_advanced, ibkr_tws, kalshi_rest_v2,
@@ -22,11 +24,12 @@ use codec::{
 };
 use desk::capture::grammars::{
     parse_ibkr_contract_spec, pmus_released_observation, projector_for_entry,
+    validate_plan_grammars,
 };
 use desk::capture::graph::{hash_key_u64, GraphDelta, ReleasedObservation};
 use desk::capture::plan::{
-    AllowanceSpec, CapturePlan, DiskGuard, EntryAuthority, PlanEntry, PlanTapeSettings, RootRule,
-    StreamForm, TransportKind,
+    AllowanceSpec, AuthSpec, CapturePlan, DiskGuard, EntryAuthority, PlanEntry, PlanTapeSettings,
+    RootRule, StreamForm, SubscriptionMode, TransportConfig, TransportKind,
 };
 use desk::capture::statements::{
     ActIntent, HostDiskDecision, HostReadingStatement, PassedOverStatement, CHANNEL_PASSED_OVER,
@@ -39,7 +42,7 @@ use rustls::ServerConnection;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::Value;
 use tape::directory::{self, Next};
-use tape::record::What;
+use tape::record::{Stamp, What};
 use wire::tls::TrustStore;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -138,10 +141,9 @@ fn entry_for(
         auth: None,
         feed: None,
         initial_subjects: Vec::new(),
-        update_interval_ms: None,
-        responses_debounced: None,
-        client_id: None,
+        subscription_mode: SubscriptionMode::WholeChannel,
         subprotocol: None,
+        grammar_params: BTreeMap::new(),
     }
 }
 
@@ -230,6 +232,7 @@ fn send_ws_frame(io: &mut impl std::io::Write, opcode: u8, payload: &[u8]) {
 fn default_plan_resolves_every_grammar_and_rejects_unknown_channel() {
     let plan = default_plan();
     plan.validate().expect("default_plan must validate");
+    validate_plan_grammars(&plan).expect("default_plan grammars must validate");
     for entry in &plan.entries {
         if let Err(err) = projector_for_entry(entry) {
             panic!("entry {:?} ({:?}) failed: {err}", entry.id, entry.channel);
@@ -253,6 +256,7 @@ fn default_plan_resolves_every_grammar_and_rejects_unknown_channel() {
             margin_bytes: 100_000,
             check_every_ms: 1_000,
         },
+        transport_config: TransportConfig::default(),
         allowances: vec![AllowanceSpec {
             key: "test".to_owned(),
             max_concurrent: 1,
@@ -421,13 +425,14 @@ fn all_registered_grammars_project_real_archived_venue_fixtures() {
             "live rfqCreated MUST NEVER produce a ChosenLegSet ReleasedObservation (Rule 5.3(n)(vii))"
         );
 
-        // Markets WS enforces documented 100-slug subscription bound.
-        let mkt_entry = entry_for(
+        // Markets WS enforces plan-configured `max_subjects_per_connection` (zero compile-time cliff).
+        let mut mkt_entry = entry_for(
             pmus_ws_retail::GRAMMAR_MARKETS,
             TransportKind::WebSocketTls,
             StreamForm::Unnumbered,
             RootRule::Whole,
         );
+        mkt_entry.max_subjects_per_connection = Some(pmus_ws_retail::MAX_SLUGS_PER_SUB);
         let mut mkt_proj = projector_for_entry(&mkt_entry).expect("pmus markets ws");
         let too_many: Vec<String> = (0..101).map(|i| format!("slug-{i}")).collect();
         assert!(
@@ -437,7 +442,7 @@ fn all_registered_grammars_project_real_archived_venue_fixtures() {
                     subjects: too_many,
                 })
                 .is_err(),
-            "PMUS WS >100 explicit slugs MUST be refused by codec"
+            "PMUS WS >100 explicit slugs MUST be refused when plan sets max_subjects_per_connection=100"
         );
     }
 
@@ -506,9 +511,9 @@ fn all_registered_grammars_project_real_archived_venue_fixtures() {
         assert_eq!(p_f0.seq, SeqField::Unsequenced);
     }
 
-    // --- 7. Coinbase Advanced Trade WS (public + user + 25-product L2 bound) ---
+    // --- 7. Coinbase Advanced Trade WS (public + user + plan-driven L2 subject bound) ---
     {
-        let entry = entry_for(
+        let mut entry = entry_for(
             coinbase_ws_advanced::GRAMMAR_PUBLIC,
             TransportKind::WebSocketTls,
             StreamForm::NumberedPerConnection,
@@ -518,6 +523,8 @@ fn all_registered_grammars_project_real_archived_venue_fixtures() {
                 remainder: 0,
             },
         );
+        entry.max_subjects_per_connection =
+            Some(coinbase_ws_advanced::MAX_LEVEL2_PRODUCTS_PER_SESSION);
         let mut proj = projector_for_entry(&entry).expect("coinbase ws public");
         let hb = load_fixture_json("coinbase/ws_heartbeat.json");
         let p_hb = proj.project_bytes(&payload_bytes(&hb));
@@ -536,7 +543,7 @@ fn all_registered_grammars_project_real_archived_venue_fixtures() {
                 subjects: too_many,
             })
             .is_err(),
-            "Coinbase L2 >25 products MUST be refused by codec"
+            "Coinbase L2 >25 products MUST be refused when plan sets max_subjects_per_connection=25"
         );
 
         let user_entry = entry_for(
@@ -767,6 +774,7 @@ fn end_to_end_live_loopback_desk_record_with_kalshi_ws_v2_grammar() {
             margin_bytes: 200 * 1024 * 1024,
             check_every_ms: 100,
         },
+        transport_config: TransportConfig::default(),
         allowances: vec![AllowanceSpec {
             key: "kalshi_ws".to_owned(),
             max_concurrent: 4,
@@ -797,10 +805,9 @@ fn end_to_end_live_loopback_desk_record_with_kalshi_ws_v2_grammar() {
             auth: None,
             feed: Some("market_lifecycle_v2".to_owned()),
             initial_subjects: Vec::new(),
-            update_interval_ms: None,
-            responses_debounced: None,
-            client_id: None,
+            subscription_mode: SubscriptionMode::WholeChannel,
             subprotocol: None,
+            grammar_params: BTreeMap::new(),
         }],
     };
     let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
@@ -931,8 +938,9 @@ fn wave2_grammar_fixes_primary_sources_and_ftp_nlst_loopback() {
         assert_eq!(p_bad.seq, SeqField::Unreadable);
     }
 
-    // 2. Plan-driven `responses_debounced: Some(false)` + `"books"` alias on PMUS WS and
-    //    `update_interval_ms: Some(0)` (`Ms0`) on Kalshi WS + validation rejects bad interval.
+    // 2. Plan-driven `grammar_params`: `responses_debounced` + `"books"` alias on PMUS WS,
+    //    plan-driven `max_subjects_per_connection` enforcement, and Kalshi `update_interval_ms`
+    //    (`0`, `100`, `1000` accepted; `50` rejected by grammar validation, NOT generic `plan.rs`!).
     {
         let mut pmus_entry = entry_for(
             pmus_ws_retail::GRAMMAR_MARKETS,
@@ -941,7 +949,9 @@ fn wave2_grammar_fixes_primary_sources_and_ftp_nlst_loopback() {
             RootRule::Whole,
         );
         pmus_entry.feed = Some("books".to_owned());
-        pmus_entry.responses_debounced = Some(false);
+        pmus_entry
+            .grammar_params
+            .insert("responses_debounced".to_owned(), serde_json::json!(false));
         let mut pmus_proj = projector_for_entry(&pmus_entry).expect("pmus books");
         let encoded = pmus_proj
             .encode_intent(&ActIntent::Subscribe {
@@ -960,14 +970,17 @@ fn wave2_grammar_fixes_primary_sources_and_ftp_nlst_loopback() {
             None,
             "responses_debounced=false must omit responsesDebounced"
         );
-        pmus_entry.responses_debounced = Some(true);
+        pmus_entry
+            .grammar_params
+            .insert("responses_debounced".to_owned(), serde_json::json!(true));
+        pmus_entry.max_subjects_per_connection = Some(2);
         let mut pmus_proj_deb = projector_for_entry(&pmus_entry).expect("pmus books debounced");
         let encoded_deb = pmus_proj_deb
             .encode_intent(&ActIntent::Subscribe {
                 entry_id: pmus_entry.id.clone(),
-                subjects: vec!["btc-up-or-down".to_owned()],
+                subjects: vec!["btc-up-or-down".to_owned(), "eth-up-or-down".to_owned()],
             })
-            .expect("encode pmus books debounced");
+            .expect("encode 2 subjects within plan bound");
         let OutboundPayload::WsText(pmus_text_deb) = encoded_deb.expect("ws text") else {
             panic!("expected WsText");
         };
@@ -979,6 +992,29 @@ fn wave2_grammar_fixes_primary_sources_and_ftp_nlst_loopback() {
                 .and_then(Value::as_bool),
             Some(true)
         );
+        // 3 subjects fails plan-driven `max_subjects_per_connection = Some(2)`:
+        assert!(
+            pmus_proj_deb
+                .encode_intent(&ActIntent::Subscribe {
+                    entry_id: pmus_entry.id.clone(),
+                    subjects: vec!["a".to_owned(), "b".to_owned(), "c".to_owned()],
+                })
+                .is_err(),
+            "3 subjects must exceed plan max_subjects_per_connection=2"
+        );
+        // Unbounded plan (`max_subjects_per_connection = None`) encodes 150 subjects cleanly:
+        pmus_entry.max_subjects_per_connection = None;
+        let mut pmus_unbounded = projector_for_entry(&pmus_entry).expect("pmus unbounded");
+        let many: Vec<String> = (0..150).map(|i| format!("slug-{i}")).collect();
+        assert!(
+            pmus_unbounded
+                .encode_intent(&ActIntent::Subscribe {
+                    entry_id: pmus_entry.id.clone(),
+                    subjects: many,
+                })
+                .is_ok(),
+            "unbounded plan must not hit hardcoded codec subject cliff"
+        );
 
         let mut kalshi_entry = entry_for(
             kalshi_ws_v2::GRAMMAR,
@@ -987,7 +1023,9 @@ fn wave2_grammar_fixes_primary_sources_and_ftp_nlst_loopback() {
             RootRule::Whole,
         );
         kalshi_entry.feed = Some("orderbook_delta".to_owned());
-        kalshi_entry.update_interval_ms = Some(0);
+        kalshi_entry
+            .grammar_params
+            .insert("update_interval_ms".to_owned(), serde_json::json!(0));
         let mut kalshi_proj = projector_for_entry(&kalshi_entry).expect("kalshi ms0");
         let k_out = kalshi_proj
             .encode_intent(&ActIntent::Subscribe {
@@ -1006,16 +1044,29 @@ fn wave2_grammar_fixes_primary_sources_and_ftp_nlst_loopback() {
                 .and_then(Value::as_u64),
             Some(0)
         );
+        // Kalshi 1000ms is also valid:
+        kalshi_entry
+            .grammar_params
+            .insert("update_interval_ms".to_owned(), serde_json::json!(1_000));
+        assert!(projector_for_entry(&kalshi_entry).is_ok());
 
+        // Kalshi invalid interval `50` fails in `validate_plan_grammars` (grammar layer), while
+        // generic `CapturePlan::validate()` stays 100% origin-free!
         let mut bad_plan = default_plan();
-        bad_plan.entries[0].update_interval_ms = Some(50);
+        bad_plan.entries[0]
+            .grammar_params
+            .insert("update_interval_ms".to_owned(), serde_json::json!(50));
         assert!(
-            bad_plan.validate().is_err(),
-            "update_interval_ms outside {{0, 100}} must fail validation"
+            bad_plan.validate().is_ok(),
+            "generic CapturePlan::validate must remain origin-free"
+        );
+        assert!(
+            validate_plan_grammars(&bad_plan).is_err(),
+            "Kalshi update_interval_ms outside {{0, 100, 1000}} must fail grammar validation"
         );
     }
 
-    // 3. IBKR TWS: distinct client_id per entry, duplicate client_id rejected by validate(),
+    // 3. IBKR TWS: distinct client_id per entry rejected by `validate_plan_grammars`,
     //    multi-subject Subscribe + Unsubscribe + 2-frame RotateDepthSlot (`[Cancel, Req]`).
     {
         let mut e1 = entry_for(
@@ -1026,10 +1077,16 @@ fn wave2_grammar_fixes_primary_sources_and_ftp_nlst_loopback() {
         );
         e1.id = "ibkr_a".to_owned();
         e1.connect_addr = "127.0.0.1:4001".to_owned();
-        e1.client_id = Some(41);
+        e1.grammar_params
+            .insert("client_id".to_owned(), serde_json::json!(41));
+        e1.grammar_params.insert(
+            "version_range".to_owned(),
+            serde_json::json!("v226..228 +PACEAPI"),
+        );
         let mut e2 = e1.clone();
         e2.id = "ibkr_b".to_owned();
-        e2.client_id = Some(41);
+        e2.grammar_params
+            .insert("client_id".to_owned(), serde_json::json!(41));
 
         let dup_plan = CapturePlan {
             plan_version: 1,
@@ -1046,6 +1103,7 @@ fn wave2_grammar_fixes_primary_sources_and_ftp_nlst_loopback() {
                 margin_bytes: 100_000,
                 check_every_ms: 1_000,
             },
+            transport_config: TransportConfig::default(),
             allowances: vec![AllowanceSpec {
                 key: "test".to_owned(),
                 max_concurrent: 4,
@@ -1055,8 +1113,8 @@ fn wave2_grammar_fixes_primary_sources_and_ftp_nlst_loopback() {
             entries: vec![e1.clone(), e2],
         };
         assert!(
-            dup_plan.validate().is_err(),
-            "duplicate (connect_addr, client_id) on TwsTcp must fail validation"
+            validate_plan_grammars(&dup_plan).is_err(),
+            "duplicate (connect_addr, client_id) on IBKR TWS must fail grammar validation"
         );
 
         let mut proj = projector_for_entry(&e1).expect("ibkr proj");
@@ -1128,6 +1186,9 @@ fn wave2_grammar_fixes_primary_sources_and_ftp_nlst_loopback() {
             p.next_cursor
         );
 
+        // Bug #1 Regression Proof: Coinbase REST multi-page pagination MUST advance equivariantly
+        // across FRESH projectors per page (matching `ProtocolWorkerPool::spawn_http_or_ftp`),
+        // preserving all query parameters (`product_type=FUTURE&limit=2`) with zero hidden state!
         let mut cb_rest = entry_for(
             coinbase_rest_v3::GRAMMAR,
             TransportKind::Http1Tls,
@@ -1135,22 +1196,125 @@ fn wave2_grammar_fixes_primary_sources_and_ftp_nlst_loopback() {
             RootRule::Whole,
         );
         cb_rest.endpoint =
-            "https://api.coinbase.com/api/v3/brokerage/market/products?product_type=FUTURE&limit=1000"
+            "https://api.coinbase.com/api/v3/brokerage/market/products?product_type=FUTURE&limit=2"
                 .to_owned();
-        let mut cb_proj = projector_for_entry(&cb_rest).expect("coinbase rest futures");
         let cde_obj = load_fixture_json("coinbase/rest_product_cde_future.json");
-        let cb_page = serde_json::json!({
-            "products": [cde_obj.get("payload").expect("payload")],
+        let cde_item = cde_obj.get("payload").expect("payload");
+        let page1_body = serde_json::to_vec(&serde_json::json!({
+            "products": [cde_item, cde_item],
             "has_next": true
-        });
-        let p_cb = cb_proj.project_bytes(&serde_json::to_vec(&cb_page).expect("json"));
-        assert!(
-            p_cb.next_cursor
-                .as_deref()
-                .is_some_and(|c| c.contains("product_type=FUTURE") && c.contains("offset=1")),
-            "expected Coinbase FUTURE cursor with offset=1, got {:?}",
-            p_cb.next_cursor
+        }))
+        .expect("json");
+        let page2_body = serde_json::to_vec(&serde_json::json!({
+            "products": [cde_item, cde_item],
+            "has_next": true
+        }))
+        .expect("json");
+        let page3_body = serde_json::to_vec(&serde_json::json!({
+            "products": [cde_item],
+            "has_next": false
+        }))
+        .expect("json");
+
+        let target1 = "/api/v3/brokerage/market/products?product_type=FUTURE&limit=2";
+        let mut cb_proj_1 = projector_for_entry(&cb_rest).expect("fresh proj 1");
+        let p1 = cb_proj_1.project_response(target1, &page1_body);
+        let target2 = p1.next_cursor.expect("page 1 emits offset=2");
+        assert_eq!(
+            target2,
+            "/api/v3/brokerage/market/products?product_type=FUTURE&limit=2&offset=2"
         );
+
+        let mut cb_proj_2 = projector_for_entry(&cb_rest).expect("fresh proj 2");
+        let p2 = cb_proj_2.project_response(&target2, &page2_body);
+        let target3 = p2.next_cursor.expect("page 2 emits offset=4");
+        assert_eq!(
+            target3,
+            "/api/v3/brokerage/market/products?product_type=FUTURE&limit=2&offset=4"
+        );
+
+        let mut cb_proj_3 = projector_for_entry(&cb_rest).expect("fresh proj 3");
+        let p3 = cb_proj_3.project_response(&target3, &page3_body);
+        assert_eq!(p3.next_cursor, None, "page 3 has_next=false ends cleanly");
+
+        // Clock Equivariance Proof: Coinbase User WS signs JWT strictly from `gate_at: Stamp`
+        // (zero `SystemTime::now()`), refuses unsigned/unclocked `encode_intent_correlated`, and
+        // redacts the JWT cleanly in `tape_text`.
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("ed25519 pkcs8");
+        let pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            STANDARD.encode(pkcs8.as_ref())
+        );
+        std::env::set_var(
+            "SEMARB_TEST_CB_JWT_KEY_NAME",
+            "organizations/test/apiKeys/1",
+        );
+        std::env::set_var("SEMARB_TEST_CB_JWT_PRIVATE_KEY", &pem);
+        let mut cb_user = entry_for(
+            coinbase_ws_advanced::GRAMMAR_USER,
+            TransportKind::WebSocketTls,
+            StreamForm::NumberedPerConnection,
+            RootRule::Whole,
+        );
+        cb_user.feed = Some("user".to_owned());
+        cb_user.auth = Some(AuthSpec::JwtBearer {
+            key_name_env: "SEMARB_TEST_CB_JWT_KEY_NAME".to_owned(),
+            private_key_env: "SEMARB_TEST_CB_JWT_PRIVATE_KEY".to_owned(),
+        });
+        cb_user
+            .grammar_params
+            .insert("jwt_ttl_secs".to_owned(), serde_json::json!(90));
+        let mut cb_user_proj = projector_for_entry(&cb_user).expect("cb user ws proj");
+        let sub_intent = ActIntent::Subscribe {
+            entry_id: cb_user.id.clone(),
+            subjects: vec!["BTC-USD".to_owned()],
+        };
+        assert!(
+            cb_user_proj.encode_intent_correlated(&sub_intent).is_err(),
+            "user WS MUST refuse unclocked encode_intent_correlated (zero SystemTime::now fallback)"
+        );
+        let fixed_gate = Stamp {
+            wall_ns: 1_800_000_000_000_000_000,
+            monotonic_ns: 42,
+        };
+        let (ws_payload, corr) = cb_user_proj
+            .encode_intent_correlated_at(&sub_intent, fixed_gate)
+            .expect("clocked jwt encode")
+            .expect("some payload");
+        assert_eq!(corr.as_deref(), Some("subscriptions"));
+        let OutboundPayload::WsRedactedText {
+            wire_text,
+            tape_text,
+        } = ws_payload
+        else {
+            panic!("expected WsRedactedText for Coinbase user WS");
+        };
+        let wire_v: Value = serde_json::from_str(&wire_text).expect("valid wire json");
+        let jwt = wire_v
+            .get("jwt")
+            .and_then(Value::as_str)
+            .expect("wire_text has jwt");
+        assert!(
+            !tape_text.contains(jwt),
+            "tape_text MUST redact raw JWT secret"
+        );
+        let jwt_parts: Vec<&str> = jwt.split('.').collect();
+        assert_eq!(jwt_parts.len(), 3, "valid 3-part JWT");
+        let claims_bytes = URL_SAFE_NO_PAD
+            .decode(jwt_parts[1])
+            .expect("decode jwt claims");
+        let claims: Value = serde_json::from_slice(&claims_bytes).expect("claims json");
+        assert_eq!(
+            claims.get("nbf").and_then(Value::as_u64),
+            Some(1_800_000_000)
+        );
+        assert_eq!(
+            claims.get("exp").and_then(Value::as_u64),
+            Some(1_800_000_090)
+        );
+        std::env::remove_var("SEMARB_TEST_CB_JWT_KEY_NAME");
+        std::env::remove_var("SEMARB_TEST_CB_JWT_PRIVATE_KEY");
 
         let mut s3_entry = entry_for(
             catalog_sources::GRAMMAR_FORECASTEX_S3,
@@ -1303,6 +1467,7 @@ fn wave2_grammar_fixes_primary_sources_and_ftp_nlst_loopback() {
                 margin_bytes: 100_000,
                 check_every_ms: 500,
             },
+            transport_config: TransportConfig::default(),
             allowances: vec![AllowanceSpec {
                 key: "test".to_owned(),
                 max_concurrent: 4,

@@ -457,214 +457,217 @@ def pb_parse_fields(buf: bytes) -> list[tuple[int, str, Any]]:
 
 
 def decode_binary_tree(fixture: dict[str, Any], raw_bytes: bytes) -> dict[str, Any]:
-    """Pure raw-byte §2 binary projector (ZERO decoded_wire_fields fallback!)."""
+    """Pure raw-byte §2 binary projector (ZERO decoded_wire_fields fallback, strict UTF-8/ASCII refusal)."""
     enc = fixture["encoding"]
     fields: dict[str, Any] = {"raw_len": len(raw_bytes)}
-    if enc == "sbe":
-        if len(raw_bytes) >= 40:
-            bl, tid, sch, ver = struct.unpack_from("<HHHH", raw_bytes, 0)
-            sid, seq, send_ts, req_id = struct.unpack_from("<QQqQ", raw_bytes, 8)
-            fields.update({
-                "blockLength": bl, "templateId": tid, "schemaId": sch, "version": ver,
-                "sid": sid, "seq": seq, "sendingTsMs": send_ts, "requestId": req_id,
-            })
-            off = 8 + bl
-            if tid == 1 and off <= len(raw_bytes):
-                for _gname in ("yes_levels", "no_levels"):
-                    if off + 6 <= len(raw_bytes):
-                        gbl, gcnt = struct.unpack_from("<HI", raw_bytes, off)
-                        off += 6 + gbl * gcnt
-                if off + 4 <= len(raw_bytes):
+    try:
+        if enc == "sbe":
+            if len(raw_bytes) >= 40:
+                bl, tid, sch, ver = struct.unpack_from("<HHHH", raw_bytes, 0)
+                sid, seq, send_ts, req_id = struct.unpack_from("<QQqQ", raw_bytes, 8)
+                fields.update({
+                    "blockLength": bl, "templateId": tid, "schemaId": sch, "version": ver,
+                    "sid": sid, "seq": seq, "sendingTsMs": send_ts, "requestId": req_id,
+                })
+                off = 8 + bl
+                if tid == 1 and off <= len(raw_bytes):
+                    for _gname in ("yes_levels", "no_levels"):
+                        if off + 6 <= len(raw_bytes):
+                            gbl, gcnt = struct.unpack_from("<HI", raw_bytes, off)
+                            off += 6 + gbl * gcnt
+                    if off + 4 <= len(raw_bytes):
+                        slen = struct.unpack_from("<I", raw_bytes, off)[0]
+                        off += 4
+                        if off + slen <= len(raw_bytes):
+                            fields["market_ticker"] = raw_bytes[off:off + slen].decode("utf-8")
+                elif tid in (2, 4) and off + 4 <= len(raw_bytes):
                     slen = struct.unpack_from("<I", raw_bytes, off)[0]
                     off += 4
                     if off + slen <= len(raw_bytes):
-                        fields["market_ticker"] = raw_bytes[off:off + slen].decode("utf-8", errors="replace")
-            elif tid in (2, 4) and off + 4 <= len(raw_bytes):
-                slen = struct.unpack_from("<I", raw_bytes, off)[0]
-                off += 4
-                if off + slen <= len(raw_bytes):
-                    fields["market_ticker"] = raw_bytes[off:off + slen].decode("utf-8", errors="replace")
-            elif tid == 33 and off + 4 <= len(raw_bytes):
-                slen = struct.unpack_from("<I", raw_bytes, off)[0]
-                off += 4
-                if off + slen <= len(raw_bytes):
-                    fields["index_name"] = raw_bytes[off:off + slen].decode("utf-8", errors="replace")
-            elif tid == 34 and len(raw_bytes) >= 64:
-                # Template 34 (PythValue): i64@40 = rawPrice, i64@48 = sourceTsMs, i64@56 = publishTsMs
-                raw_px, src_ts_ms, pub_ts_ms = struct.unpack_from("<qqq", raw_bytes, 40)
-                fields.update({"rawPrice": raw_px, "sourceTsMs": src_ts_ms, "publishTsMs": pub_ts_ms})
-    elif enc == "tws_proto":
-        if raw_bytes.endswith(b"\x00") and raw_bytes.count(b"\x00") == 2 and raw_bytes.split(b"\x00")[0].isdigit():
-            parts = raw_bytes.decode("ascii", errors="replace").split("\x00")[:-1]
-            fields.update({"handshake": True, "serverVersion": int(parts[0]), "connectionTime": parts[1]})
-        elif len(raw_bytes) >= 4:
-            wmid = struct.unpack(">I", raw_bytes[:4])[0]
-            cmid = wmid - 200 if wmid > 200 else wmid
-            fields.update({"handshake": False, "wireMsgId": wmid, "canonicalMsgId": cmid, "isProtobuf": wmid > 200})
-            pfields = pb_parse_fields(raw_bytes[4:])
-            if cmid == 15:  # ManagedAccounts
-                for fn, ft, fv in pfields:
-                    if fn == 1 and ft == "bytes":
-                        fields["accountsList"] = fv.decode("utf-8", errors="replace")
-            elif cmid == 9:  # NextValidId
-                for fn, ft, fv in pfields:
-                    if fn == 1 and ft == "varint":
-                        fields["orderId"] = fv
-            elif cmid == 4:  # ErrorMessage
-                for fn, ft, fv in pfields:
-                    if fn == 1 and ft == "varint":
-                        fields["id"] = fv - (1 << 64) if fv >= (1 << 63) else fv
-                    elif fn == 2 and ft == "varint":
-                        fields["errorTime"] = fv
-                    elif fn == 3 and ft == "varint":
-                        fields["errorCode"] = fv
-                    elif fn == 4 and ft == "bytes":
-                        fields["errorMsg"] = fv.decode("utf-8", errors="replace")
-            elif cmid == 3:  # OrderStatus
-                for fn, ft, fv in pfields:
-                    if fn == 1 and ft == "varint":
-                        fields["orderId"] = fv
-                    elif fn == 2 and ft == "bytes":
-                        fields["status"] = fv.decode("utf-8", errors="replace")
-                    elif fn == 3 and ft == "bytes":
-                        fields["filled"] = fv.decode("utf-8", errors="replace")
-                    elif fn == 4 and ft == "bytes":
-                        fields["remaining"] = fv.decode("utf-8", errors="replace")
-                    elif fn == 5 and ft == "fixed64":
-                        fields["avgFillPrice"] = repr(fv)
-                    elif fn == 6 and ft == "varint":
-                        fields["permId"] = fv
-            elif cmid == 6:  # AccountValue
-                for fn, ft, fv in pfields:
-                    if fn == 1 and ft == "bytes":
-                        fields["key"] = fv.decode("utf-8", errors="replace")
-                    elif fn == 2 and ft == "bytes":
-                        fields["value"] = fv.decode("utf-8", errors="replace")
-                    elif fn == 3 and ft == "bytes":
-                        fields["currency"] = fv.decode("utf-8", errors="replace")
-                    elif fn == 4 and ft == "bytes":
-                        fields["account"] = fv.decode("utf-8", errors="replace")
-            elif cmid == 11:  # ExecutionDetails
-                for fn, ft, fv in pfields:
-                    if fn == 1 and ft == "varint":
-                        fields["reqId"] = fv
-                    elif fn == 3 and ft == "bytes":
-                        for sfn, sft, sfv in pb_parse_fields(fv):
-                            if sfn == 1 and sft == "varint":
-                                fields["orderId"] = sfv
-                            elif sfn == 2 and sft == "bytes":
-                                fields["execId"] = sfv.decode("utf-8", errors="replace")
-                            elif sfn == 3 and sft == "bytes":
-                                fields["time"] = sfv.decode("utf-8", errors="replace")
-                            elif sfn == 4 and sft == "bytes":
-                                fields["account"] = sfv.decode("utf-8", errors="replace")
-            elif cmid == 61:  # Position
-                for fn, ft, fv in pfields:
-                    if fn == 1 and ft == "bytes":
-                        fields["account"] = fv.decode("utf-8", errors="replace")
-                    elif fn == 2 and ft == "bytes":
-                        for sfn, sft, sfv in pb_parse_fields(fv):
-                            if sfn == 1 and sft == "varint":
-                                fields["conId"] = sfv
-                            elif sfn == 2 and sft == "bytes":
-                                fields["symbol"] = sfv.decode("utf-8", errors="replace")
-                    elif fn == 3 and ft == "bytes":
-                        fields["position"] = fv.decode("utf-8", errors="replace")
-                    elif fn == 4 and ft == "fixed64":
-                        fields["avgCost"] = repr(fv)
-            elif cmid == 63:  # AccountSummary
-                for fn, ft, fv in pfields:
-                    if fn == 1 and ft == "varint":
-                        fields["reqId"] = fv
-                    elif fn == 2 and ft == "bytes":
-                        fields["account"] = fv.decode("utf-8", errors="replace")
-                    elif fn == 3 and ft == "bytes":
-                        fields["tag"] = fv.decode("utf-8", errors="replace")
-                    elif fn == 4 and ft == "bytes":
-                        fields["value"] = fv.decode("utf-8", errors="replace")
-                    elif fn == 5 and ft == "bytes":
-                        fields["currency"] = fv.decode("utf-8", errors="replace")
-            elif cmid in (1, 2, 46, 58, 12):  # TickPrice, TickSize, TickString, MarketDataType, MarketDepth
-                for fn, ft, fv in pfields:
-                    if fn == 1 and ft == "varint":
-                        fields["reqId"] = fv
-                    elif fn == 2 and ft == "varint":
-                        fields["marketDataType" if cmid == 58 else "tickType"] = fv
-                    elif fn == 2 and ft == "bytes" and cmid == 12:
-                        depth_obj: dict[str, Any] = {}
-                        for sfn, sft, sfv in pb_parse_fields(fv):
-                            if sfn == 1 and sft == "varint":
-                                depth_obj["position"] = sfv
-                            elif sfn == 2 and sft == "varint":
-                                depth_obj["operation"] = sfv
-                            elif sfn == 3 and sft == "varint":
-                                depth_obj["side"] = sfv
-                            elif sfn == 4 and sft == "fixed64":
-                                depth_obj["price"] = repr(sfv)
-                            elif sfn == 5 and sft == "bytes":
-                                depth_obj["size"] = sfv.decode("utf-8", errors="replace")
-                        if depth_obj:
-                            fields["marketDepthData"] = depth_obj
-                    elif fn == 3 and ft == "fixed64" and cmid == 1:
-                        fields["price"] = repr(fv)
-                    elif fn == 3 and ft == "bytes" and cmid in (2, 46):
-                        fields["size" if cmid == 2 else "value"] = fv.decode("utf-8", errors="replace")
-            elif cmid == 5:  # OpenOrder (incl. whatIf OrderState)
-                for fn, ft, fv in pfields:
-                    if fn == 1 and ft == "varint":
-                        fields["orderId"] = fv
-                    elif fn == 3 and ft == "bytes":
-                        ord_obj: dict[str, Any] = {}
-                        for sfn, sft, sfv in pb_parse_fields(fv):
-                            if sfn == 12 and sft == "bytes":
-                                ord_obj["account"] = sfv.decode("utf-8", errors="replace")
-                        if ord_obj:
-                            fields["order"] = ord_obj
-                    elif fn == 4 and ft == "bytes":
-                        st_obj: dict[str, Any] = {}
-                        for sfn, sft, sfv in pb_parse_fields(fv):
-                            if sfn == 1 and sft == "bytes":
-                                st_obj["status"] = sfv.decode("utf-8", errors="replace")
-                            elif sfn == 5 and sft == "fixed64":
-                                st_obj["initMarginChange"] = repr(sfv)
-                            elif sfn == 6 and sft == "fixed64":
-                                st_obj["maintMarginChange"] = repr(sfv)
-                            elif sfn == 7 and sft == "fixed64":
-                                st_obj["equityWithLoanChange"] = repr(sfv)
-                            elif sfn == 11 and sft == "fixed64":
-                                st_obj["commissionAndFees"] = repr(sfv)
-                        if st_obj:
-                            fields["whatIfSummary"] = st_obj
-    elif enc == "tws_text":
-        parts = raw_bytes.decode("ascii", errors="replace").split("\x00")
-        if parts and parts[-1] == "":
-            parts = parts[:-1]
-        if len(parts) == 2 and parts[0].isdigit() and len(parts[1]) >= 15 and " " in parts[1]:
-            fields.update({"handshake": True, "serverVersion": int(parts[0]), "connectionTime": parts[1]})
-        elif parts and parts[0].isdigit():
-            mid = int(parts[0])
-            fields.update({"handshake": False, "msgId": mid, "fields": parts})
-            if mid == 15 and len(parts) >= 3:
-                fields["accountsList"] = parts[2]
-            elif mid == 9 and len(parts) >= 3 and parts[2].isdigit():
-                fields["orderId"] = int(parts[2])
-            elif mid == 4 and len(parts) >= 5:
-                fields["id"] = int(parts[2])
-                fields["errorCode"] = int(parts[3])
-                fields["errorMsg"] = parts[4]
-    elif enc == "binary":
-        if len(raw_bytes) >= 48 and fixture.get("channel") == "ntp/v4":
-            li = (raw_bytes[0] >> 6) & 0x03
-            vn = (raw_bytes[0] >> 3) & 0x07
-            mode = raw_bytes[0] & 0x07
-            stratum = raw_bytes[1]
-            root_delay, root_disp = struct.unpack_from("!iI", raw_bytes, 4)
-            orig_ts, recv_ts, xmit_ts = struct.unpack_from("!QQQ", raw_bytes, 24)
-            fields.update({
-                "li": li, "version": vn, "mode": mode, "stratum": stratum,
-                "rootDelay": root_delay, "rootDispersion": root_disp,
-                "originTs": orig_ts, "receiveTs": recv_ts, "transmitTs": xmit_ts,
-            })
+                        fields["market_ticker"] = raw_bytes[off:off + slen].decode("utf-8")
+                elif tid == 33 and off + 4 <= len(raw_bytes):
+                    slen = struct.unpack_from("<I", raw_bytes, off)[0]
+                    off += 4
+                    if off + slen <= len(raw_bytes):
+                        fields["index_name"] = raw_bytes[off:off + slen].decode("utf-8")
+                elif tid == 34 and len(raw_bytes) >= 64:
+                    # Template 34 (PythValue): i64@40 = rawPrice, i64@48 = sourceTsMs, i64@56 = publishTsMs
+                    raw_px, src_ts_ms, pub_ts_ms = struct.unpack_from("<qqq", raw_bytes, 40)
+                    fields.update({"rawPrice": raw_px, "sourceTsMs": src_ts_ms, "publishTsMs": pub_ts_ms})
+        elif enc == "tws_proto":
+            if raw_bytes.endswith(b"\x00") and raw_bytes.count(b"\x00") == 2 and raw_bytes.split(b"\x00")[0].isdigit():
+                parts = raw_bytes.decode("ascii").split("\x00")[:-1]
+                fields.update({"handshake": True, "serverVersion": int(parts[0]), "connectionTime": parts[1]})
+            elif len(raw_bytes) >= 4:
+                wmid = struct.unpack(">I", raw_bytes[:4])[0]
+                cmid = wmid - 200 if wmid > 200 else wmid
+                fields.update({"handshake": False, "wireMsgId": wmid, "canonicalMsgId": cmid, "isProtobuf": wmid > 200})
+                pfields = pb_parse_fields(raw_bytes[4:])
+                if cmid == 15:  # ManagedAccounts
+                    for fn, ft, fv in pfields:
+                        if fn == 1 and ft == "bytes":
+                            fields["accountsList"] = fv.decode("utf-8")
+                elif cmid == 9:  # NextValidId
+                    for fn, ft, fv in pfields:
+                        if fn == 1 and ft == "varint":
+                            fields["orderId"] = fv
+                elif cmid == 4:  # ErrorMessage
+                    for fn, ft, fv in pfields:
+                        if fn == 1 and ft == "varint":
+                            fields["id"] = fv - (1 << 64) if fv >= (1 << 63) else fv
+                        elif fn == 2 and ft == "varint":
+                            fields["errorTime"] = fv
+                        elif fn == 3 and ft == "varint":
+                            fields["errorCode"] = fv
+                        elif fn == 4 and ft == "bytes":
+                            fields["errorMsg"] = fv.decode("utf-8")
+                elif cmid == 3:  # OrderStatus
+                    for fn, ft, fv in pfields:
+                        if fn == 1 and ft == "varint":
+                            fields["orderId"] = fv
+                        elif fn == 2 and ft == "bytes":
+                            fields["status"] = fv.decode("utf-8")
+                        elif fn == 3 and ft == "bytes":
+                            fields["filled"] = fv.decode("utf-8")
+                        elif fn == 4 and ft == "bytes":
+                            fields["remaining"] = fv.decode("utf-8")
+                        elif fn == 5 and ft == "fixed64":
+                            fields["avgFillPrice"] = repr(fv)
+                        elif fn == 6 and ft == "varint":
+                            fields["permId"] = fv
+                elif cmid == 6:  # AccountValue
+                    for fn, ft, fv in pfields:
+                        if fn == 1 and ft == "bytes":
+                            fields["key"] = fv.decode("utf-8")
+                        elif fn == 2 and ft == "bytes":
+                            fields["value"] = fv.decode("utf-8")
+                        elif fn == 3 and ft == "bytes":
+                            fields["currency"] = fv.decode("utf-8")
+                        elif fn == 4 and ft == "bytes":
+                            fields["account"] = fv.decode("utf-8")
+                elif cmid == 11:  # ExecutionDetails
+                    for fn, ft, fv in pfields:
+                        if fn == 1 and ft == "varint":
+                            fields["reqId"] = fv
+                        elif fn == 3 and ft == "bytes":
+                            for sfn, sft, sfv in pb_parse_fields(fv):
+                                if sfn == 1 and sft == "varint":
+                                    fields["orderId"] = sfv
+                                elif sfn == 2 and sft == "bytes":
+                                    fields["execId"] = sfv.decode("utf-8")
+                                elif sfn == 3 and sft == "bytes":
+                                    fields["time"] = sfv.decode("utf-8")
+                                elif sfn == 4 and sft == "bytes":
+                                    fields["account"] = sfv.decode("utf-8")
+                elif cmid == 61:  # Position
+                    for fn, ft, fv in pfields:
+                        if fn == 1 and ft == "bytes":
+                            fields["account"] = fv.decode("utf-8")
+                        elif fn == 2 and ft == "bytes":
+                            for sfn, sft, sfv in pb_parse_fields(fv):
+                                if sfn == 1 and sft == "varint":
+                                    fields["conId"] = sfv
+                                elif sfn == 2 and sft == "bytes":
+                                    fields["symbol"] = sfv.decode("utf-8")
+                        elif fn == 3 and ft == "bytes":
+                            fields["position"] = fv.decode("utf-8")
+                        elif fn == 4 and ft == "fixed64":
+                            fields["avgCost"] = repr(fv)
+                elif cmid == 63:  # AccountSummary
+                    for fn, ft, fv in pfields:
+                        if fn == 1 and ft == "varint":
+                            fields["reqId"] = fv
+                        elif fn == 2 and ft == "bytes":
+                            fields["account"] = fv.decode("utf-8")
+                        elif fn == 3 and ft == "bytes":
+                            fields["tag"] = fv.decode("utf-8")
+                        elif fn == 4 and ft == "bytes":
+                            fields["value"] = fv.decode("utf-8")
+                        elif fn == 5 and ft == "bytes":
+                            fields["currency"] = fv.decode("utf-8")
+                elif cmid in (1, 2, 46, 58, 12):  # TickPrice, TickSize, TickString, MarketDataType, MarketDepth
+                    for fn, ft, fv in pfields:
+                        if fn == 1 and ft == "varint":
+                            fields["reqId"] = fv
+                        elif fn == 2 and ft == "varint":
+                            fields["marketDataType" if cmid == 58 else "tickType"] = fv
+                        elif fn == 2 and ft == "bytes" and cmid == 12:
+                            depth_obj: dict[str, Any] = {}
+                            for sfn, sft, sfv in pb_parse_fields(fv):
+                                if sfn == 1 and sft == "varint":
+                                    depth_obj["position"] = sfv
+                                elif sfn == 2 and sft == "varint":
+                                    depth_obj["operation"] = sfv
+                                elif sfn == 3 and sft == "varint":
+                                    depth_obj["side"] = sfv
+                                elif sfn == 4 and sft == "fixed64":
+                                    depth_obj["price"] = repr(sfv)
+                                elif sfn == 5 and sft == "bytes":
+                                    depth_obj["size"] = sfv.decode("utf-8")
+                            if depth_obj:
+                                fields["marketDepthData"] = depth_obj
+                        elif fn == 3 and ft == "fixed64" and cmid == 1:
+                            fields["price"] = repr(fv)
+                        elif fn == 3 and ft == "bytes" and cmid in (2, 46):
+                            fields["size" if cmid == 2 else "value"] = fv.decode("utf-8")
+                elif cmid == 5:  # OpenOrder (incl. whatIf OrderState)
+                    for fn, ft, fv in pfields:
+                        if fn == 1 and ft == "varint":
+                            fields["orderId"] = fv
+                        elif fn == 3 and ft == "bytes":
+                            ord_obj: dict[str, Any] = {}
+                            for sfn, sft, sfv in pb_parse_fields(fv):
+                                if sfn == 12 and sft == "bytes":
+                                    ord_obj["account"] = sfv.decode("utf-8")
+                            if ord_obj:
+                                fields["order"] = ord_obj
+                        elif fn == 4 and ft == "bytes":
+                            st_obj: dict[str, Any] = {}
+                            for sfn, sft, sfv in pb_parse_fields(fv):
+                                if sfn == 1 and sft == "bytes":
+                                    st_obj["status"] = sfv.decode("utf-8")
+                                elif sfn == 5 and sft == "fixed64":
+                                    st_obj["initMarginChange"] = repr(sfv)
+                                elif sfn == 6 and sft == "fixed64":
+                                    st_obj["maintMarginChange"] = repr(sfv)
+                                elif sfn == 7 and sft == "fixed64":
+                                    st_obj["equityWithLoanChange"] = repr(sfv)
+                                elif sfn == 11 and sft == "fixed64":
+                                    st_obj["commissionAndFees"] = repr(sfv)
+                            if st_obj:
+                                fields["whatIfSummary"] = st_obj
+        elif enc == "tws_text":
+            parts = raw_bytes.decode("ascii").split("\x00")
+            if parts and parts[-1] == "":
+                parts = parts[:-1]
+            if len(parts) == 2 and parts[0].isdigit() and len(parts[1]) >= 15 and " " in parts[1]:
+                fields.update({"handshake": True, "serverVersion": int(parts[0]), "connectionTime": parts[1]})
+            elif parts and parts[0].isdigit():
+                mid = int(parts[0])
+                fields.update({"handshake": False, "msgId": mid, "fields": parts})
+                if mid == 15 and len(parts) >= 3:
+                    fields["accountsList"] = parts[2]
+                elif mid == 9 and len(parts) >= 3 and parts[2].isdigit():
+                    fields["orderId"] = int(parts[2])
+                elif mid == 4 and len(parts) >= 5:
+                    fields["id"] = int(parts[2])
+                    fields["errorCode"] = int(parts[3])
+                    fields["errorMsg"] = parts[4]
+        elif enc == "binary":
+            if len(raw_bytes) >= 48 and fixture.get("channel") == "ntp/v4":
+                li = (raw_bytes[0] >> 6) & 0x03
+                vn = (raw_bytes[0] >> 3) & 0x07
+                mode = raw_bytes[0] & 0x07
+                stratum = raw_bytes[1]
+                root_delay, root_disp = struct.unpack_from("!iI", raw_bytes, 4)
+                orig_ts, recv_ts, xmit_ts = struct.unpack_from("!QQQ", raw_bytes, 24)
+                fields.update({
+                    "li": li, "version": vn, "mode": mode, "stratum": stratum,
+                    "rootDelay": root_delay, "rootDispersion": root_disp,
+                    "originTs": orig_ts, "receiveTs": recv_ts, "transmitTs": xmit_ts,
+                })
+    except UnicodeDecodeError as e:
+        return t_refused(f"invalid_utf8:{e}")
     return py_to_tree(fields)
 
 
@@ -2294,6 +2297,12 @@ def run_negative_controls(
     assert st_hi == "unreadable" and str(det_hi).startswith("beyond_form:")
     st_mal, det_mal = read_binding(b_sci, t_obj([("p", t_tok("text", "1e"))]))
     assert st_mal == "unreadable" and str(det_mal).startswith("malformed:")
+    passed += 1
+
+    # Control 19 (Strict UTF-8/ASCII refusal in binary projector, zero silent replacement):
+    bad_sbe = struct.pack("<HHHHQQqQI", 32, 4, 1, 1, 1, 1, 0, 0, 2) + b"\xff\xfe"
+    t_bad_utf8 = decode_binary_tree({"encoding": "sbe"}, bad_sbe)
+    assert t_bad_utf8["kind"] == "refused" and str(t_bad_utf8.get("reason", "")).startswith("invalid_utf8:")
     passed += 1
 
     return passed

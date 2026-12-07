@@ -570,6 +570,106 @@ pub fn csv_row_to_tree(headers: &[String], values: &[String]) -> Tree {
     build_tree(|b| csv_row_into(headers, values, b))
 }
 
+/// Stream a complete UTF-8 RFC 4180 CSV document (`headers` + `rows` array) directly into [`Builder`].
+pub fn project_csv_into(bytes: &[u8], builder: &mut Builder) {
+    let text = match std::str::from_utf8(bytes) {
+        Ok(t) => t,
+        Err(_) => {
+            builder.refused(b"csv_invalid_utf8");
+            return;
+        }
+    };
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let Some(header_line) = lines.next() else {
+        builder.refused(b"csv_empty");
+        return;
+    };
+    let headers = match parse_csv_line(header_line) {
+        Ok(h) => h,
+        Err(e) => {
+            builder.refused(e.to_string().as_bytes());
+            return;
+        }
+    };
+    let mut rows = Vec::new();
+    for line in lines {
+        match parse_csv_line(line) {
+            Ok(vals) if vals.len() == headers.len() => rows.push(vals),
+            Ok(vals) => {
+                let r = format!(
+                    "csv_column_mismatch:headers_{}_values_{}",
+                    headers.len(),
+                    vals.len()
+                );
+                builder.refused(r.as_bytes());
+                return;
+            }
+            Err(e) => {
+                builder.refused(e.to_string().as_bytes());
+                return;
+            }
+        }
+    }
+    builder.open_object();
+    builder.key(b"headers");
+    builder.open_array();
+    for h in &headers {
+        builder.text(h.as_bytes());
+    }
+    builder.close();
+    builder.key(b"rows");
+    builder.open_array();
+    for vals in &rows {
+        csv_row_into(&headers, vals, builder);
+    }
+    builder.close();
+    builder.close();
+}
+
+/// Stream an S3 `ListObjectsV2` XML response directly into [`Builder`].
+pub fn project_s3_list_xml_into(bytes: &[u8], builder: &mut Builder) {
+    let list = match parse_s3_list_bucket_xml(bytes) {
+        Ok(l) => l,
+        Err(e) => {
+            builder.refused(e.to_string().as_bytes());
+            return;
+        }
+    };
+    builder.open_object();
+    builder.key(b"isTruncated");
+    builder.flag(list.is_truncated);
+    if let Some(ref tok) = list.next_continuation_token {
+        builder.key(b"nextContinuationToken");
+        builder.text(tok.as_bytes());
+    }
+    builder.key(b"keys");
+    builder.open_array();
+    for key in &list.keys {
+        builder.text(key.as_bytes());
+    }
+    builder.close();
+    builder.close();
+}
+
+/// Stream an RFC 959 FTP `NLST` directory listing directly into [`Builder`].
+pub fn project_ftp_nlst_into(bytes: &[u8], builder: &mut Builder) {
+    let entries = match parse_ftp_nlst_entries(bytes) {
+        Ok(e) => e,
+        Err(e) => {
+            builder.refused(e.to_string().as_bytes());
+            return;
+        }
+    };
+    builder.open_object();
+    builder.key(b"entries");
+    builder.open_array();
+    for entry in &entries {
+        builder.text(entry.as_bytes());
+    }
+    builder.close();
+    builder.close();
+}
+
 /// Project a JSON-encoded catalog row directly into [`Tree`].
 pub fn project_json_tree(bytes: &[u8]) -> Tree {
     build_tree(|b| parse_json_into(bytes, b))

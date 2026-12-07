@@ -40,7 +40,7 @@ pub const KIND_DATA_CHUNK: u8 = 2;
 pub const KIND_DATA_END: u8 = 3;
 pub const KIND_PARTIAL_OR_MALFORMED: u8 = 4;
 
-const MAX_CONTROL_LINE_BYTES: usize = 8 * 1024;
+pub const DEFAULT_MAX_CONTROL_LINE_BYTES: usize = 8 * 1024;
 const DATA_CHUNK_BYTES: usize = 64 * 1024;
 
 /// How an FTP data transfer ended.
@@ -189,6 +189,7 @@ pub struct Session {
     pos: usize,
     peer_ip: IpAddr,
     io_timeout: Option<Duration>,
+    max_control_line_bytes: usize,
     last_sent_seq: Option<Seq>,
 }
 
@@ -248,6 +249,7 @@ impl Session {
             pos: 0,
             peer_ip,
             io_timeout,
+            max_control_line_bytes: DEFAULT_MAX_CONTROL_LINE_BYTES,
             last_sent_seq: None,
         };
 
@@ -290,6 +292,11 @@ impl Session {
         }
 
         Ok(sess)
+    }
+
+    /// Override the maximum FTP control reply line length on this session.
+    pub fn set_max_control_line_bytes(&mut self, max_bytes: usize) {
+        self.max_control_line_bytes = max_bytes;
     }
 
     /// Retrieve one binary file via `PASV` + `RETR <path>`.
@@ -594,10 +601,13 @@ impl Session {
                 self.record_received(KIND_CONTROL_LINE, raw_line.clone(), (self.clock)())?;
                 return Ok(raw_line);
             }
-            if avail.len() > MAX_CONTROL_LINE_BYTES {
+            if avail.len() > self.max_control_line_bytes {
                 let obs = avail.to_vec();
                 self.consume(obs.len());
-                let reason = format!("ftp control line exceeded {MAX_CONTROL_LINE_BYTES} bytes");
+                let reason = format!(
+                    "ftp control line exceeded {} bytes",
+                    self.max_control_line_bytes
+                );
                 self.record_partial(&reason, obs)?;
                 return Err(Error::Protocol(reason));
             }

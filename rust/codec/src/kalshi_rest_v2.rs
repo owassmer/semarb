@@ -214,12 +214,10 @@ impl Request {
                 limit,
                 cursor,
             } => {
-                if *limit == 0 || *limit > MAX_EVENTS_LIMIT {
+                if *limit == 0 {
                     return Err(Refusal::RequestBound {
                         parameter: "limit",
-                        detail: format!(
-                            "events limit must be in 1..={MAX_EVENTS_LIMIT}, got {limit}"
-                        ),
+                        detail: "events limit must be >= 1".to_owned(),
                     });
                 }
                 let mut pairs = Vec::new();
@@ -261,12 +259,10 @@ impl Request {
                 limit,
                 cursor,
             } => {
-                if *limit == 0 || *limit > MAX_MARKETS_LIMIT {
+                if *limit == 0 {
                     return Err(Refusal::RequestBound {
                         parameter: "limit",
-                        detail: format!(
-                            "markets limit must be in 1..={MAX_MARKETS_LIMIT}, got {limit}"
-                        ),
+                        detail: "markets limit must be >= 1".to_owned(),
                     });
                 }
                 let mut pairs = Vec::new();
@@ -274,13 +270,10 @@ impl Request {
                     pairs.push(("status", st.as_str().to_owned()));
                 }
                 if let Some(list) = tickers {
-                    if list.is_empty() || list.len() > MAX_MARKETS_TICKERS_BATCH {
+                    if list.is_empty() {
                         return Err(Refusal::RequestBound {
                             parameter: "tickers",
-                            detail: format!(
-                                "tickers batch must have 1..={MAX_MARKETS_TICKERS_BATCH} items, got {}",
-                                list.len()
-                            ),
+                            detail: "tickers batch must contain at least 1 item".to_owned(),
                         });
                     }
                     pairs.push(("tickers", list.join(",")));

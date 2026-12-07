@@ -78,21 +78,23 @@ fn validate_request_id(request_id: &str) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn validate_slugs(list: &[String]) -> Result<Value, Refusal> {
+fn validate_slugs(list: &[String], max_subjects: Option<usize>) -> Result<Value, Refusal> {
     if list.is_empty() {
         return Err(Refusal::RequestBound {
             parameter: "marketSlugs",
             detail: "explicit marketSlugs list must not be empty".to_owned(),
         });
     }
-    if list.len() > MAX_SLUGS_PER_SUB {
-        return Err(Refusal::RequestBound {
-            parameter: "marketSlugs",
-            detail: format!(
-                "contains {} slugs, exceeding documented cap {MAX_SLUGS_PER_SUB}",
-                list.len()
-            ),
-        });
+    if let Some(cap) = max_subjects {
+        if list.len() > cap {
+            return Err(Refusal::RequestBound {
+                parameter: "marketSlugs",
+                detail: format!(
+                    "contains {} slugs, exceeding configured cap {cap}",
+                    list.len()
+                ),
+            });
+        }
     }
     Ok(Value::Array(
         list.iter().map(|s| Value::String(s.clone())).collect(),
@@ -100,8 +102,15 @@ fn validate_slugs(list: &[String]) -> Result<Value, Refusal> {
 }
 
 impl Request {
-    /// Encode this typed command to canonical JSON UTF-8 bytes.
+    /// Encode this typed command to canonical JSON UTF-8 bytes (pure wire grammar validation;
+    /// pass operational plan quotas via [`Self::to_json_bytes_bounded`]).
     pub fn to_json_bytes(&self) -> Result<Vec<u8>, Refusal> {
+        self.to_json_bytes_bounded(None)
+    }
+
+    /// Encode this typed command to canonical JSON UTF-8 bytes enforcing an optional data-driven
+    /// operational `max_subjects` cap from the active plan / world specification.
+    pub fn to_json_bytes_bounded(&self, max_subjects: Option<usize>) -> Result<Vec<u8>, Refusal> {
         let mut root = Map::new();
         match self {
             Request::SubscribeMarkets {
@@ -121,7 +130,7 @@ impl Request {
                             Value::String("SUBSCRIPTION_TYPE_MARKET_DATA".to_owned()),
                         );
                         let slugs_val = match slugs {
-                            MarketSlugScope::Explicit(list) => validate_slugs(list)?,
+                            MarketSlugScope::Explicit(list) => validate_slugs(list, max_subjects)?,
                             MarketSlugScope::AllUnfiltered => Value::Array(Vec::new()),
                         };
                         sub.insert("marketSlugs".to_owned(), slugs_val);
@@ -138,7 +147,7 @@ impl Request {
                             Value::String("SUBSCRIPTION_TYPE_MARKET_DATA_LITE".to_owned()),
                         );
                         let slugs_val = match slugs {
-                            MarketSlugScope::Explicit(list) => validate_slugs(list)?,
+                            MarketSlugScope::Explicit(list) => validate_slugs(list, max_subjects)?,
                             MarketSlugScope::AllUnfiltered => Value::Array(Vec::new()),
                         };
                         sub.insert("marketSlugs".to_owned(), slugs_val);
@@ -152,7 +161,10 @@ impl Request {
                             Value::String("SUBSCRIPTION_TYPE_TRADE".to_owned()),
                         );
                         if let Some(list) = slugs {
-                            sub.insert("marketSlugs".to_owned(), validate_slugs(list)?);
+                            sub.insert(
+                                "marketSlugs".to_owned(),
+                                validate_slugs(list, max_subjects)?,
+                            );
                         }
                     }
                 }
@@ -172,7 +184,10 @@ impl Request {
                             Value::String("SUBSCRIPTION_TYPE_ORDER".to_owned()),
                         );
                         if let Some(list) = market_slugs {
-                            sub.insert("marketSlugs".to_owned(), validate_slugs(list)?);
+                            sub.insert(
+                                "marketSlugs".to_owned(),
+                                validate_slugs(list, max_subjects)?,
+                            );
                         }
                     }
                     PrivateSubscription::OrderSnapshot { market_slugs } => {
@@ -181,7 +196,10 @@ impl Request {
                             Value::String("SUBSCRIPTION_TYPE_ORDER_SNAPSHOT".to_owned()),
                         );
                         if let Some(list) = market_slugs {
-                            sub.insert("marketSlugs".to_owned(), validate_slugs(list)?);
+                            sub.insert(
+                                "marketSlugs".to_owned(),
+                                validate_slugs(list, max_subjects)?,
+                            );
                         }
                     }
                     PrivateSubscription::Position { market_slugs } => {
@@ -190,7 +208,10 @@ impl Request {
                             Value::String("SUBSCRIPTION_TYPE_POSITION".to_owned()),
                         );
                         if let Some(list) = market_slugs {
-                            sub.insert("marketSlugs".to_owned(), validate_slugs(list)?);
+                            sub.insert(
+                                "marketSlugs".to_owned(),
+                                validate_slugs(list, max_subjects)?,
+                            );
                         }
                     }
                     PrivateSubscription::AccountBalance => {

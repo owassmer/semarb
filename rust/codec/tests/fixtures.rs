@@ -48,7 +48,10 @@ use codec::pmus_ws_retail::{
 };
 use codec::primary_sources;
 use codec::tree::{http_response_to_tree, parse_json_into, parse_json_tree, tree_contains_refused};
-use codec::{project_wire_tree, NormalizedOperationKind, Refusal, SourceInstant};
+use codec::{
+    parse_query, project_encoding_tree, project_wire_tree, target_with_query_updates,
+    NormalizedOperationKind, Refusal, SourceInstant, WireEncoding,
+};
 
 fn fixtures_root() -> PathBuf {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/evidence/fixtures");
@@ -714,10 +717,10 @@ fn all_75_top_level_venue_fixtures_decode_typed_grammars() {
 fn unified_request_forms_encode_and_refuse_bound_violations() {
     let one = NonZeroU64::new(1).expect("1 != 0");
 
-    // Kalshi communications shard bounds + PythValue channel.
+    // Kalshi communications shard modular invariants (no compile-time factor ceiling) + PythValue channel.
     assert!(Shard::new(0, 0).is_err());
-    assert!(Shard::new(101, 0).is_err());
     assert!(Shard::new(10, 10).is_err());
+    assert!(Shard::new(200, 0).is_ok());
     let sh = Shard::new(100, 0).expect("valid shard");
     let comm_bytes = kalshi_ws_v2::Request::Subscribe {
         id: one,
@@ -864,17 +867,19 @@ fn unified_request_forms_encode_and_refuse_bound_violations() {
         .expect("utf8")
         .contains("\"reduceOnly\":true"));
 
-    // PMUS WS bounds.
+    // PMUS WS data-driven bounds: wire encoder accepts >100 when unbounded, refuses when plan cap set.
     let too_many: Vec<String> = (0..101).map(|i| format!("slug-{i}")).collect();
-    assert!(pmus_ws_retail::Request::SubscribeMarkets {
+    let pmus_sub = pmus_ws_retail::Request::SubscribeMarkets {
         request_id: "sub-1".to_owned(),
         subscription: MarketsSubscription::MarketData {
             slugs: MarketSlugScope::Explicit(too_many),
             responses_debounced: true,
         },
-    }
-    .to_json_bytes()
-    .is_err());
+    };
+    assert!(pmus_sub.to_json_bytes().is_ok());
+    assert!(pmus_sub
+        .to_json_bytes_bounded(Some(pmus_ws_retail::MAX_SLUGS_PER_SUB))
+        .is_err());
 
     let pmus_priv = pmus_ws_retail::Request::SubscribePrivate {
         request_id: "rfq-1".to_owned(),
@@ -918,11 +923,16 @@ fn unified_request_forms_encode_and_refuse_bound_violations() {
     assert!(!cb_preview.writes_log);
 
     let cb_26: Vec<String> = (0..26).map(|i| format!("P{i}-USD")).collect();
-    assert!(coinbase_ws_advanced::Request::Subscribe {
+    let cb_sub = coinbase_ws_advanced::Request::Subscribe {
         channel: CbChannel::Level2 { product_ids: cb_26 },
-    }
-    .to_json_bytes(None)
-    .is_err());
+    };
+    assert!(cb_sub.to_json_bytes(None).is_ok());
+    assert!(cb_sub
+        .to_json_bytes_bounded(
+            None,
+            Some(coinbase_ws_advanced::MAX_LEVEL2_PRODUCTS_PER_SESSION)
+        )
+        .is_err());
     assert!(coinbase_ws_advanced::Request::Subscribe {
         channel: CbChannel::FuturesBalanceSummary,
     }
@@ -1075,6 +1085,47 @@ fn unified_request_forms_encode_and_refuse_bound_violations() {
         &["P1".to_owned(), "YES".to_owned()],
     );
     assert_eq!(read_str(&csv_tree, &["pair_id"]), "P1");
+
+    // Complete MECE WireEncoding projection across Csv, S3ListXml, FtpNlst, OpaqueDocument +
+    // zero-regex URL query updater + unbounded iterative JSON depth (>300 levels).
+    let csv_doc_tree = project_encoding_tree(WireEncoding::Csv, b"a,b\n1,2\n3,4\n");
+    assert!(!tree_contains_refused(&csv_doc_tree));
+    let xml_doc_tree = project_encoding_tree(WireEncoding::S3ListXml, s3_xml);
+    assert!(!tree_contains_refused(&xml_doc_tree));
+    let nlst_doc_tree = project_encoding_tree(WireEncoding::FtpNlst, nlst);
+    assert!(!tree_contains_refused(&nlst_doc_tree));
+    let opaque_tree = project_encoding_tree(WireEncoding::OpaqueDocument, b"\xff\xfe\x00pdf");
+    assert!(!tree_contains_refused(&opaque_tree));
+    assert_eq!(read_str(&opaque_tree, &["byteLength"]), "6");
+
+    let updated = target_with_query_updates(
+        "/v3/products?product_type=FUTURE&limit=250&offset=500",
+        &[("offset", "750".to_owned())],
+    );
+    assert_eq!(
+        updated,
+        "/v3/products?product_type=FUTURE&limit=250&offset=750"
+    );
+    assert_eq!(
+        parse_query(&updated),
+        vec![
+            ("product_type".to_owned(), "FUTURE".to_owned()),
+            ("limit".to_owned(), "250".to_owned()),
+            ("offset".to_owned(), "750".to_owned()),
+        ]
+    );
+
+    let mut deep_json = String::new();
+    for _ in 0..320 {
+        deep_json.push('[');
+    }
+    deep_json.push('1');
+    for _ in 0..320 {
+        deep_json.push(']');
+    }
+    assert!(codec::json::parse_value(deep_json.as_bytes()).is_ok());
+    let deep_tree = parse_json_tree(deep_json.as_bytes());
+    assert!(!tree_contains_refused(&deep_tree));
 }
 
 #[test]
