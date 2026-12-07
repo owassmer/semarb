@@ -182,8 +182,17 @@ checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 name = "desk"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
+ "base64",
+ "rcgen",
  "rustix",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
  "tape",
+ "wire",
 ]
 
 [[package]]

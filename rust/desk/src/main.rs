@@ -4,14 +4,19 @@
 //! - `desk tape handover SEGMENT`: what receipt costs the thread that hands a frame over.
 //! - `desk tape import SOURCE TAPE`: the segments of JSON lines in SOURCE onto the tape TAPE.
 //! - `desk tape segments TAPE`: what each segment of a tape holds.
+//! - `desk record --plan PLAN --tape TAPE [--seconds N]`: run the 4-venue capture into TAPE.
+//! - `desk capture check-plan PLAN`: validate a capture plan and print its canonical digest.
+//! - `desk capture verify-replay TAPE`: replay every `capture/act` trace against TAPE.
+//! - `desk capture print-default-plan`: emit the canonical 4-venue read-only capture plan JSON.
 //! - `desk host`: what this process states of itself as a writer.
 
 mod tape_commands;
-mod this_run;
 
 use std::env;
 use std::path::Path;
 use std::process::ExitCode;
+
+use desk::{capture, this_run};
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = env::args().skip(1).collect();
@@ -23,6 +28,21 @@ fn main() -> ExitCode {
             tape_commands::import(Path::new(source), Path::new(tape))
         }
         ["tape", "segments", path] => tape_commands::segments_of(Path::new(path)),
+        ["record", "--plan", plan, "--tape", tape] => {
+            capture::cli_record(Path::new(plan), Path::new(tape), None)
+        }
+        ["record", "--plan", plan, "--tape", tape, "--seconds", secs] => {
+            match secs.parse::<u64>() {
+                Ok(s) => capture::cli_record(Path::new(plan), Path::new(tape), Some(s)),
+                Err(err) => {
+                    eprintln!("invalid --seconds {secs:?}: {err}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        ["capture", "check-plan", plan] => capture::cli_check_plan(Path::new(plan)),
+        ["capture", "verify-replay", tape] => capture::cli_verify_replay(Path::new(tape)),
+        ["capture", "print-default-plan"] => capture::cli_print_default_plan(),
         ["host"] => match this_run::run() {
             Ok(run) => {
                 println!("{run:#?}");
@@ -35,7 +55,7 @@ fn main() -> ExitCode {
         },
         _ => {
             eprintln!(
-                "usage: desk tape check PATH | tape handover SEGMENT | tape import SOURCE TAPE | tape segments TAPE | host"
+                "usage: desk tape check PATH | tape handover SEGMENT | tape import SOURCE TAPE | tape segments TAPE | record --plan PLAN --tape TAPE [--seconds N] | capture check-plan PLAN | capture verify-replay TAPE | capture print-default-plan | host"
             );
             ExitCode::from(2)
         }

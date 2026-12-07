@@ -1,0 +1,1445 @@
+//! Single-threaded capture supervisor, local capability gate, centralized allowance ledger,
+//! act-before-bytes output commit (`receipt.sync()`), crash recovery from tape, and exact
+//! read-trace replay verification (`2026-12-07-capture.md` §§1, 3.1, 3.6, 4;
+//! `2026-12-07-capture-review.md` §§2, 4, 8).
+//!
+//! Theorems directly realized here:
+//! - `readTraceCertificateSound`: every policy read passes through [`RecordingView`], recording
+//!   exact `(accessor, argument, reply)` entries on `capture/act`.
+//! - `emptyGovernanceReadDetectsNewRule`: absent lookups explicitly emit [`TraceReply::Empty`], so
+//!   a governance rule added at a later cut flips the recorded reply and invalidates cached reuse.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
+use std::path::Path;
+
+use tape::directory::{self, Next};
+use tape::receipt::{Receipt, Shut};
+use tape::record::{Digest, Record, Seq, Stamp, StreamId, What};
+
+use crate::capture::graph::{ClosureResult, GraphDelta, GraphError, VersionedGraph};
+use crate::capture::plan::{AllowanceSpec, CapturePlan, EntryAuthority, PlanEntry, PlanError};
+use crate::capture::statements::{
+    ActIntent, ActStatement, FrontierStatement, GovernanceRuleStatement, HandoffResult,
+    HandoffStatement, HostDiskDecision, HostReadingStatement, IssuedAuthority, OutcomeKind,
+    OutcomeStatement, PlanStatement, RotationStatement, TraceEntry, TraceReply, Trigger,
+    CHANNEL_ACT, CHANNEL_FRONTIER, CHANNEL_GOVERNANCE, CHANNEL_HANDOFF, CHANNEL_HOST,
+    CHANNEL_OUTCOME, CHANNEL_PLAN, CHANNEL_ROTATION,
+};
+
+/// Closed set of operation names admissible under [`EntryAuthority::ReadOnly`].
+pub const READ_ONLY_OPERATIONS: &[&str] = &[
+    "open_stream",
+    "subscribe",
+    "unsubscribe",
+    "rotate_depth_slot",
+    "paged_read",
+    "fetch_document",
+    "ntp_sync",
+    "close_stream",
+    "stop_desk",
+];
+
+/// Canonical operation name matching an [`ActIntent`].
+pub fn canonical_operation_for_intent(intent: &ActIntent) -> &'static str {
+    match intent {
+        ActIntent::OpenStream { .. } => "open_stream",
+        ActIntent::Subscribe { .. } => "subscribe",
+        ActIntent::Unsubscribe { .. } => "unsubscribe",
+        ActIntent::RotateDepthSlot { .. } => "rotate_depth_slot",
+        ActIntent::PagedRead { .. } => "paged_read",
+        ActIntent::FetchDocument { .. } => "fetch_document",
+        ActIntent::NtpSync { .. } => "ntp_sync",
+        ActIntent::CloseStream { .. } => "close_stream",
+        ActIntent::StopDesk { .. } => "stop_desk",
+    }
+}
+
+/// Output-commit sync mode. Production capture ALWAYS uses [`SyncMode::DurableBeforeBytes`];
+/// [`SyncMode::UnsyncedNegativeControl`] exists strictly for the §4/§8 negative-control witness
+/// proving that removing explicit `receipt.sync()` causes an observable failure when periodic
+/// marks are blocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncMode {
+    DurableBeforeBytes,
+    UnsyncedNegativeControl,
+}
+
+#[derive(Debug)]
+pub enum SupervisorError {
+    Tape(Shut),
+    Directory(directory::Error),
+    Plan(PlanError),
+    Graph(GraphError),
+    AllowanceExhausted {
+        key: String,
+        reason: String,
+    },
+    UnknownEntry(String),
+    UnknownAllowance(String),
+    CorruptStatement {
+        seq: Seq,
+        channel: String,
+        detail: String,
+    },
+    NoPlanOnTape,
+}
+
+impl fmt::Display for SupervisorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SupervisorError::Tape(shut) => write!(f, "tape shut: {shut}"),
+            SupervisorError::Directory(err) => write!(f, "tape directory error: {err}"),
+            SupervisorError::Plan(err) => write!(f, "{err}"),
+            SupervisorError::Graph(err) => write!(f, "{err}"),
+            SupervisorError::AllowanceExhausted { key, reason } => {
+                write!(f, "allowance {key:?} exhausted: {reason}")
+            }
+            SupervisorError::UnknownEntry(id) => write!(f, "unknown plan entry {id:?}"),
+            SupervisorError::UnknownAllowance(key) => write!(f, "unknown allowance key {key:?}"),
+            SupervisorError::CorruptStatement {
+                seq,
+                channel,
+                detail,
+            } => write!(f, "corrupt {channel} at seq {}: {detail}", seq.0),
+            SupervisorError::NoPlanOnTape => {
+                write!(f, "tape contains no capture/plan statement")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SupervisorError {}
+
+impl From<Shut> for SupervisorError {
+    fn from(value: Shut) -> Self {
+        SupervisorError::Tape(value)
+    }
+}
+
+impl From<directory::Error> for SupervisorError {
+    fn from(value: directory::Error) -> Self {
+        SupervisorError::Directory(value)
+    }
+}
+
+impl From<PlanError> for SupervisorError {
+    fn from(value: PlanError) -> Self {
+        SupervisorError::Plan(value)
+    }
+}
+
+impl From<GraphError> for SupervisorError {
+    fn from(value: GraphError) -> Self {
+        SupervisorError::Graph(value)
+    }
+}
+
+// --- Local Capability Gate (§3.1, review §2 & §8) ------------------------------------------------
+
+/// Verifies at the local dispatch boundary that `(issued, intent)` strictly refines the entry's
+/// authorized [`EntryAuthority`] BEFORE any bytes touch a transport.
+pub fn check_local_capability(
+    entry_authority: &EntryAuthority,
+    issued: &IssuedAuthority,
+    intent: &ActIntent,
+) -> Result<(), String> {
+    let expected_op = canonical_operation_for_intent(intent);
+    if issued.operation != expected_op {
+        return Err(format!(
+            "issued operation {:?} does not match intent operation {:?}",
+            issued.operation, expected_op
+        ));
+    }
+
+    match entry_authority {
+        EntryAuthority::ReadOnly { account } => {
+            if !issued.read_only_enforced {
+                return Err(
+                    "entry is ReadOnly but issued authority has read_only_enforced=false"
+                        .to_owned(),
+                );
+            }
+            if issued.max_cash_effect_micros != 0 {
+                return Err(format!(
+                    "entry is ReadOnly but issued max_cash_effect_micros={} > 0",
+                    issued.max_cash_effect_micros
+                ));
+            }
+            if &issued.account != account {
+                return Err(format!(
+                    "issued account {:?} does not match authorized ReadOnly account {:?}",
+                    issued.account, account
+                ));
+            }
+            if !READ_ONLY_OPERATIONS.contains(&issued.operation.as_str()) {
+                return Err(format!(
+                    "operation {:?} is outside the ReadOnly capability set",
+                    issued.operation
+                ));
+            }
+            Ok(())
+        }
+        EntryAuthority::AuthorizedEffect {
+            account,
+            max_cash_effect_micros,
+            authorization_ref,
+        } => {
+            if authorization_ref.trim().is_empty() {
+                return Err("AuthorizedEffect requires non-empty authorization_ref".to_owned());
+            }
+            if &issued.account != account {
+                return Err(format!(
+                    "issued account {:?} does not match authorized account {:?}",
+                    issued.account, account
+                ));
+            }
+            if issued.max_cash_effect_micros > *max_cash_effect_micros {
+                return Err(format!(
+                    "issued cash effect {} exceeds authorized ceiling {}",
+                    issued.max_cash_effect_micros, max_cash_effect_micros
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+// --- Centralized Allowance Ledger (§3.6) ---------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct AllowanceState {
+    spec: AllowanceSpec,
+    /// Active concurrent reservations keyed by `attempt_id`.
+    in_flight: BTreeMap<u64, u64>,
+    /// Sliding-window usage `(mono_ns, cost)` over `spec.window_ms`.
+    window_uses: VecDeque<(u64, u64)>,
+}
+
+impl AllowanceState {
+    fn new(spec: AllowanceSpec) -> Self {
+        Self {
+            spec,
+            in_flight: BTreeMap::new(),
+            window_uses: VecDeque::new(),
+        }
+    }
+
+    fn window_cutoff(&self, now_mono_ns: u64) -> Option<u64> {
+        let window_ns = self
+            .spec
+            .window_ms
+            .checked_mul(1_000_000)
+            .expect("allowance window_ms in ns fits u64");
+        now_mono_ns.checked_sub(window_ns)
+    }
+
+    fn prune_window(&mut self, now_mono_ns: u64) {
+        let Some(cutoff) = self.window_cutoff(now_mono_ns) else {
+            return;
+        };
+        while let Some(&(ts, _)) = self.window_uses.front() {
+            if ts < cutoff {
+                self.window_uses.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn current_in_flight(&self) -> u64 {
+        let mut total = 0u64;
+        for &cost in self.in_flight.values() {
+            total = total
+                .checked_add(cost)
+                .expect("in-flight allowance total fits u64");
+        }
+        total
+    }
+
+    fn current_window_used(&self) -> u64 {
+        let mut total = 0u64;
+        for &(_, cost) in &self.window_uses {
+            total = total
+                .checked_add(cost)
+                .expect("window allowance total fits u64");
+        }
+        total
+    }
+
+    fn check_available(&self, cost: u64, now_mono_ns: u64) -> Result<(), String> {
+        let cutoff = self.window_cutoff(now_mono_ns);
+        let in_flight = self.current_in_flight();
+        let next_in_flight = match in_flight.checked_add(cost) {
+            Some(v) => v,
+            None => {
+                return Err("concurrent allowance overflow".to_owned());
+            }
+        };
+        if next_in_flight > self.spec.max_concurrent {
+            return Err(format!(
+                "concurrent usage {in_flight} + {cost} > max_concurrent {}",
+                self.spec.max_concurrent
+            ));
+        }
+
+        let mut active_window = 0u64;
+        for &(ts, used) in &self.window_uses {
+            let in_window = match cutoff {
+                Some(c) => ts >= c,
+                None => true,
+            };
+            if in_window {
+                active_window = active_window
+                    .checked_add(used)
+                    .expect("active window allowance fits u64");
+            }
+        }
+        let next_window = match active_window.checked_add(cost) {
+            Some(v) => v,
+            None => {
+                return Err("window allowance overflow".to_owned());
+            }
+        };
+        if next_window > self.spec.max_per_window {
+            return Err(format!(
+                "window usage {active_window} + {cost} > max_per_window {} ({}ms)",
+                self.spec.max_per_window, self.spec.window_ms
+            ));
+        }
+        Ok(())
+    }
+
+    fn reserve(&mut self, attempt_id: u64, cost: u64, now_mono_ns: u64) -> Result<(), String> {
+        self.prune_window(now_mono_ns);
+        self.check_available(cost, now_mono_ns)?;
+        self.in_flight.insert(attempt_id, cost);
+        if cost > 0 {
+            self.window_uses.push_back((now_mono_ns, cost));
+        }
+        Ok(())
+    }
+
+    fn release_concurrent(&mut self, attempt_id: u64) {
+        self.in_flight.remove(&attempt_id);
+    }
+}
+
+/// Centralized allowance ledger owned strictly by the single supervisor thread.
+#[derive(Debug, Clone)]
+pub struct AllowanceLedger {
+    by_key: BTreeMap<String, AllowanceState>,
+}
+
+impl AllowanceLedger {
+    pub fn from_specs(specs: &[AllowanceSpec]) -> Self {
+        let mut by_key = BTreeMap::new();
+        for spec in specs {
+            by_key.insert(spec.key.clone(), AllowanceState::new(spec.clone()));
+        }
+        Self { by_key }
+    }
+
+    pub fn is_available(
+        &self,
+        key: &str,
+        cost: u64,
+        now_mono_ns: u64,
+    ) -> Result<bool, SupervisorError> {
+        let Some(state) = self.by_key.get(key) else {
+            return Err(SupervisorError::UnknownAllowance(key.to_owned()));
+        };
+        Ok(state.check_available(cost, now_mono_ns).is_ok())
+    }
+
+    pub fn reserve(
+        &mut self,
+        key: &str,
+        attempt_id: u64,
+        cost: u64,
+        now_mono_ns: u64,
+    ) -> Result<(), SupervisorError> {
+        let Some(state) = self.by_key.get_mut(key) else {
+            return Err(SupervisorError::UnknownAllowance(key.to_owned()));
+        };
+        state
+            .reserve(attempt_id, cost, now_mono_ns)
+            .map_err(|reason| SupervisorError::AllowanceExhausted {
+                key: key.to_owned(),
+                reason,
+            })
+    }
+
+    pub fn release_concurrent(&mut self, key: &str, attempt_id: u64) {
+        if let Some(state) = self.by_key.get_mut(key) {
+            state.release_concurrent(attempt_id);
+        }
+    }
+
+    pub fn in_flight_count(&self, key: &str) -> u64 {
+        match self.by_key.get(key) {
+            Some(state) => state.current_in_flight(),
+            None => 0,
+        }
+    }
+
+    pub fn window_used(&self, key: &str) -> u64 {
+        match self.by_key.get(key) {
+            Some(state) => state.current_window_used(),
+            None => 0,
+        }
+    }
+}
+
+// --- Read-Trace Recording View (`readTraceCertificateSound`, `emptyGovernanceReadDetectsNewRule`)
+
+/// Read-only view of the supervisor's state at an evidenced cut.
+/// Every policy query passes through [`RecordingView`] so every reply — including
+/// [`TraceReply::Empty`] — is captured verbatim in the act's trace certificate.
+pub trait StateView {
+    fn query_state(&self, accessor: &str, argument: &str) -> TraceReply;
+}
+
+/// Wraps any [`StateView`] and records every accessor call in exact evaluation order.
+pub struct RecordingView<'a, V: StateView + ?Sized> {
+    inner: &'a V,
+    trace: Vec<TraceEntry>,
+}
+
+impl<'a, V: StateView + ?Sized> RecordingView<'a, V> {
+    pub fn new(inner: &'a V) -> Self {
+        Self {
+            inner,
+            trace: Vec::new(),
+        }
+    }
+
+    /// Execute one state lookup and record its exact `(accessor, argument, reply)` — including
+    /// [`TraceReply::Empty`] when absent.
+    pub fn read(&mut self, accessor: &str, argument: &str) -> TraceReply {
+        let reply = self.inner.query_state(accessor, argument);
+        self.trace.push(TraceEntry {
+            accessor: accessor.to_owned(),
+            argument: argument.to_owned(),
+            reply: reply.clone(),
+        });
+        reply
+    }
+
+    pub fn plan_digest(&mut self) -> TraceReply {
+        self.read("plan_digest", "")
+    }
+
+    pub fn governance_rule(&mut self, scope_key: &str) -> Option<String> {
+        match self.read("governance_rule", scope_key) {
+            TraceReply::Empty => None,
+            TraceReply::Text(rule) => Some(rule),
+            TraceReply::Bool(_)
+            | TraceReply::Count(_)
+            | TraceReply::Digest(_)
+            | TraceReply::List(_) => None,
+        }
+    }
+
+    pub fn desired_scope(&mut self, entry_id: &str) -> Option<Vec<String>> {
+        match self.read("desired_scope", entry_id) {
+            TraceReply::Empty => None,
+            TraceReply::List(items) => Some(items),
+            TraceReply::Bool(_)
+            | TraceReply::Count(_)
+            | TraceReply::Text(_)
+            | TraceReply::Digest(_) => None,
+        }
+    }
+
+    pub fn active_scope(&mut self, entry_id: &str) -> Vec<String> {
+        match self.read("active_scope", entry_id) {
+            TraceReply::List(items) => items,
+            TraceReply::Empty
+            | TraceReply::Bool(_)
+            | TraceReply::Count(_)
+            | TraceReply::Text(_)
+            | TraceReply::Digest(_) => Vec::new(),
+        }
+    }
+
+    pub fn disk_decision(&mut self) -> Option<String> {
+        match self.read("disk_decision", "") {
+            TraceReply::Text(s) => Some(s),
+            TraceReply::Empty
+            | TraceReply::Bool(_)
+            | TraceReply::Count(_)
+            | TraceReply::Digest(_)
+            | TraceReply::List(_) => None,
+        }
+    }
+
+    pub fn pending_attempt_count(&mut self, entry_id: &str) -> u64 {
+        match self.read("pending_attempts", entry_id) {
+            TraceReply::Count(n) => n,
+            TraceReply::Empty
+            | TraceReply::Bool(_)
+            | TraceReply::Text(_)
+            | TraceReply::Digest(_)
+            | TraceReply::List(_) => 0,
+        }
+    }
+
+    pub fn into_trace(self) -> Vec<TraceEntry> {
+        self.trace
+    }
+}
+
+/// Proposed act emitted by a deterministic [`AcquisitionPolicy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposedAct {
+    pub entry_id: Option<String>,
+    pub authority: IssuedAuthority,
+    pub intent: ActIntent,
+}
+
+/// Pure, deterministic acquisition policy evaluated on `(trigger, applied_cut, clock, view)`.
+/// Both live execution and tape replay run the EXACT same [`AcquisitionPolicy`] implementation.
+pub trait AcquisitionPolicy {
+    fn decide(
+        &self,
+        trigger: &Trigger,
+        applied_cut: Seq,
+        clock: Stamp,
+        view: &mut RecordingView<'_, dyn StateView>,
+    ) -> Option<ProposedAct>;
+}
+
+// --- Supervisor State & Attempt Tracking ---------------------------------------------------------
+
+/// Tracked lifecycle of one issued act, keeping the four claims apart (§3.1):
+/// durable instruction (`act`), transport hand-off (`handoff`), origin/local outcome (`outcome`),
+/// and whether an external effect remains unresolved (`unresolved_external_effect`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackedAttempt {
+    pub act_seq: Seq,
+    pub act: ActStatement,
+    pub handoff: Option<HandoffStatement>,
+    pub outcome: Option<OutcomeStatement>,
+    pub unresolved_external_effect: bool,
+}
+
+impl TrackedAttempt {
+    pub fn is_open(&self) -> bool {
+        match &self.outcome {
+            None => true,
+            Some(stmt) => match stmt.outcome {
+                OutcomeKind::StillOpen => true,
+                OutcomeKind::ConnectFailed(_)
+                | OutcomeKind::TimedOut { .. }
+                | OutcomeKind::StoppedByDesk { .. }
+                | OutcomeKind::SettledByOrigin { .. } => self.unresolved_external_effect,
+            },
+        }
+    }
+}
+
+/// Result returned by [`Supervisor::issue_act`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IssueOutcome {
+    /// Durable `capture/act` written and synced (`synced_cut`) BEFORE transport handoff.
+    Issued {
+        attempt_id: u64,
+        act_seq: Seq,
+        synced_cut: Option<Seq>,
+        intent: ActIntent,
+    },
+    /// Local capability gate refused the act BEFORE any bytes touched a transport.
+    RefusedLocalCapability {
+        attempt_id: u64,
+        act_seq: Seq,
+        handoff_seq: Seq,
+        reason: String,
+    },
+}
+
+/// Single-owner supervisor holding the plan, versioned graph, governance rules, scopes,
+/// centralized allowances, and attempt ledger.
+#[derive(Debug, Clone)]
+pub struct Supervisor {
+    plan: CapturePlan,
+    plan_digest: Digest,
+    graph: VersionedGraph,
+    allowances: AllowanceLedger,
+    governance_rules: BTreeMap<String, String>,
+    desired_scopes: BTreeMap<String, BTreeSet<String>>,
+    active_scopes: BTreeMap<String, BTreeSet<String>>,
+    attempts: BTreeMap<u64, TrackedAttempt>,
+    next_attempt_id: u64,
+    applied_cut: Seq,
+    last_disk: Option<HostReadingStatement>,
+    last_frontier: Option<FrontierStatement>,
+    sync_mode: SyncMode,
+}
+
+impl Supervisor {
+    /// Construct a fresh supervisor for `plan` (`plan_digest = Digest::of(plan_bytes)`).
+    /// Always defaults to [`SyncMode::DurableBeforeBytes`].
+    pub fn new(plan: CapturePlan, plan_digest: Digest) -> Result<Self, SupervisorError> {
+        plan.validate()?;
+        let allowances = AllowanceLedger::from_specs(&plan.allowances);
+        Ok(Self {
+            plan,
+            plan_digest,
+            graph: VersionedGraph::new(),
+            allowances,
+            governance_rules: BTreeMap::new(),
+            desired_scopes: BTreeMap::new(),
+            active_scopes: BTreeMap::new(),
+            attempts: BTreeMap::new(),
+            next_attempt_id: 1,
+            applied_cut: Seq(0),
+            last_disk: None,
+            last_frontier: None,
+            sync_mode: SyncMode::DurableBeforeBytes,
+        })
+    }
+
+    /// Override output-commit sync mode strictly for the §4/§8 negative-control witness test.
+    pub fn set_sync_mode(&mut self, mode: SyncMode) {
+        self.sync_mode = mode;
+    }
+
+    pub fn plan(&self) -> &CapturePlan {
+        &self.plan
+    }
+
+    pub fn plan_digest(&self) -> Digest {
+        self.plan_digest
+    }
+
+    pub fn graph(&self) -> &VersionedGraph {
+        &self.graph
+    }
+
+    pub fn graph_mut(&mut self) -> &mut VersionedGraph {
+        &mut self.graph
+    }
+
+    pub fn allowances(&self) -> &AllowanceLedger {
+        &self.allowances
+    }
+
+    pub fn applied_cut(&self) -> Seq {
+        self.applied_cut
+    }
+
+    pub fn advance_applied_cut(&mut self, cut: Seq) {
+        if cut > self.applied_cut {
+            self.applied_cut = cut;
+        }
+    }
+
+    pub fn last_disk(&self) -> Option<&HostReadingStatement> {
+        self.last_disk.as_ref()
+    }
+
+    pub fn last_frontier(&self) -> Option<&FrontierStatement> {
+        self.last_frontier.as_ref()
+    }
+
+    pub fn attempts(&self) -> &BTreeMap<u64, TrackedAttempt> {
+        &self.attempts
+    }
+
+    pub fn unresolved_attempts(&self) -> Vec<&TrackedAttempt> {
+        self.attempts.values().filter(|a| a.is_open()).collect()
+    }
+
+    pub fn entry_by_id(&self, entry_id: &str) -> Option<&PlanEntry> {
+        self.plan.entries.iter().find(|e| e.id == entry_id)
+    }
+
+    pub fn set_desired_scope(&mut self, entry_id: impl Into<String>, subjects: BTreeSet<String>) {
+        self.desired_scopes.insert(entry_id.into(), subjects);
+    }
+
+    pub fn set_active_scope(&mut self, entry_id: impl Into<String>, subjects: BTreeSet<String>) {
+        self.active_scopes.insert(entry_id.into(), subjects);
+    }
+
+    pub fn active_scope(&self, entry_id: &str) -> BTreeSet<String> {
+        match self.active_scopes.get(entry_id) {
+            Some(s) => s.clone(),
+            None => BTreeSet::new(),
+        }
+    }
+
+    /// Apply a signed DBSP graph batch and recompute closure for `roots`.
+    pub fn integrate_graph_deltas(
+        &mut self,
+        cut: Seq,
+        deltas: &[GraphDelta],
+        roots: &BTreeSet<String>,
+    ) -> Result<ClosureResult, SupervisorError> {
+        self.graph.apply_batch(cut, deltas)?;
+        self.advance_applied_cut(cut);
+        Ok(self.graph.closure_of(roots))
+    }
+
+    /// State the plan onto `capture/plan` and sync it durably.
+    pub fn state_plan(
+        &mut self,
+        receipt: &Receipt,
+        plan_bytes: Vec<u8>,
+        at: Stamp,
+    ) -> Result<Seq, SupervisorError> {
+        let stmt = PlanStatement {
+            plan_digest: self.plan_digest,
+            plan_bytes,
+        };
+        let seq = receipt.state(CHANNEL_PLAN, stmt.encode(), at)?;
+        if self.sync_mode == SyncMode::DurableBeforeBytes {
+            receipt.sync()?;
+        }
+        self.advance_applied_cut(Seq(seq.0 + 1));
+        Ok(seq)
+    }
+
+    /// State a governance rule update onto `capture/governance` and update supervisor state.
+    pub fn state_governance_rule(
+        &mut self,
+        receipt: &Receipt,
+        scope_key: impl Into<String>,
+        rule_body: Option<String>,
+        at: Stamp,
+    ) -> Result<Seq, SupervisorError> {
+        let scope_key = scope_key.into();
+        let stmt = GovernanceRuleStatement {
+            scope_key: scope_key.clone(),
+            rule_body: rule_body.clone(),
+        };
+        let seq = receipt.state(CHANNEL_GOVERNANCE, stmt.encode(), at)?;
+        match rule_body {
+            Some(body) => {
+                self.governance_rules.insert(scope_key, body);
+            }
+            None => {
+                self.governance_rules.remove(&scope_key);
+            }
+        }
+        self.advance_applied_cut(Seq(seq.0 + 1));
+        Ok(seq)
+    }
+
+    /// State a host volume disk reading onto `capture/host`.
+    pub fn state_host_reading(
+        &mut self,
+        receipt: &Receipt,
+        reading: HostReadingStatement,
+        at: Stamp,
+    ) -> Result<Seq, SupervisorError> {
+        let seq = receipt.state(CHANNEL_HOST, reading.encode(), at)?;
+        self.last_disk = Some(reading);
+        self.advance_applied_cut(Seq(seq.0 + 1));
+        Ok(seq)
+    }
+
+    /// State a closure frontier onto `capture/frontier`.
+    pub fn state_frontier(
+        &mut self,
+        receipt: &Receipt,
+        frontier: FrontierStatement,
+        at: Stamp,
+    ) -> Result<Seq, SupervisorError> {
+        let seq = receipt.state(CHANNEL_FRONTIER, frontier.encode(), at)?;
+        self.last_frontier = Some(frontier);
+        self.advance_applied_cut(Seq(seq.0 + 1));
+        Ok(seq)
+    }
+
+    /// State a bounded-slot rotation onto `capture/rotation`.
+    pub fn state_rotation(
+        &mut self,
+        receipt: &Receipt,
+        rotation: &RotationStatement,
+        at: Stamp,
+    ) -> Result<Seq, SupervisorError> {
+        let seq = receipt.state(CHANNEL_ROTATION, rotation.encode(), at)?;
+        self.advance_applied_cut(Seq(seq.0 + 1));
+        Ok(seq)
+    }
+
+    /// Evaluate `policy` through a [`RecordingView`] at `self.applied_cut`, then if it proposes an
+    /// act, check local capability, reserve allowance, record `capture/act`, and sync durably
+    /// BEFORE returning the issued act for transport handoff.
+    pub fn evaluate_and_issue(
+        &mut self,
+        receipt: &Receipt,
+        policy: &dyn AcquisitionPolicy,
+        trigger: Trigger,
+        clock: Stamp,
+    ) -> Result<Option<IssueOutcome>, SupervisorError> {
+        let cut = self.applied_cut;
+        let (proposal, trace) = {
+            let state_ref: &dyn StateView = self;
+            let mut recording = RecordingView::new(state_ref);
+            let proposal = policy.decide(&trigger, cut, clock, &mut recording);
+            (proposal, recording.into_trace())
+        };
+        let Some(proposed) = proposal else {
+            return Ok(None);
+        };
+        let outcome = self.issue_act(
+            receipt,
+            proposed.entry_id.as_deref(),
+            trigger,
+            clock,
+            proposed.authority,
+            trace,
+            proposed.intent,
+        )?;
+        Ok(Some(outcome))
+    }
+
+    /// Issue one act directly with its recorded trace certificate:
+    /// 1. Validates local capability against the entry's [`EntryAuthority`] (refusing BEFORE
+    ///    transport handoff if violated, recording `HandoffResult::RefusedLocalCapability`).
+    /// 2. Reserves the centralized allowance under `authority.allowance_key`.
+    /// 3. Writes `capture/act` onto `receipt`.
+    /// 4. Calls `receipt.sync()` (output commit: act durable on disk BEFORE bytes touch any socket).
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_act(
+        &mut self,
+        receipt: &Receipt,
+        entry_id: Option<&str>,
+        trigger: Trigger,
+        clock_at_choice: Stamp,
+        authority: IssuedAuthority,
+        trace: Vec<TraceEntry>,
+        intent: ActIntent,
+    ) -> Result<IssueOutcome, SupervisorError> {
+        let entry_auth = match entry_id {
+            Some(id) => match self.entry_by_id(id) {
+                Some(entry) => entry.authority.clone(),
+                None => return Err(SupervisorError::UnknownEntry(id.to_owned())),
+            },
+            None => EntryAuthority::ReadOnly {
+                account: authority.account.clone(),
+            },
+        };
+
+        let attempt_id = self.next_attempt_id;
+        self.next_attempt_id = self
+            .next_attempt_id
+            .checked_add(1)
+            .expect("attempt_id fits u64");
+
+        let act = ActStatement {
+            attempt_id,
+            plan_digest: self.plan_digest,
+            rows_version: self.plan.rows_version.clone(),
+            applied_cut: self.applied_cut,
+            clock_at_choice,
+            trigger,
+            authority: authority.clone(),
+            trace,
+            intent: intent.clone(),
+        };
+
+        // Step 1: Local capability gate BEFORE any transport hand-off!
+        if let Err(reason) = check_local_capability(&entry_auth, &authority, &intent) {
+            let act_seq = receipt.state(CHANNEL_ACT, act.encode(), clock_at_choice)?;
+            let handoff = HandoffStatement {
+                attempt_id,
+                stream: None,
+                result: HandoffResult::RefusedLocalCapability {
+                    reason: reason.clone(),
+                },
+            };
+            let handoff_seq = receipt.state(CHANNEL_HANDOFF, handoff.encode(), clock_at_choice)?;
+            if self.sync_mode == SyncMode::DurableBeforeBytes {
+                receipt.sync()?;
+            }
+            self.attempts.insert(
+                attempt_id,
+                TrackedAttempt {
+                    act_seq,
+                    act,
+                    handoff: Some(handoff),
+                    outcome: Some(OutcomeStatement {
+                        attempt_id,
+                        outcome: OutcomeKind::StoppedByDesk {
+                            at_seq: handoff_seq,
+                            why: format!("refused_local_capability: {reason}"),
+                        },
+                    }),
+                    unresolved_external_effect: false,
+                },
+            );
+            self.advance_applied_cut(Seq(handoff_seq.0 + 1));
+            return Ok(IssueOutcome::RefusedLocalCapability {
+                attempt_id,
+                act_seq,
+                handoff_seq,
+                reason,
+            });
+        }
+
+        // Step 2: Reserve allowance centrally in the single supervisor before stating the act.
+        if !authority.allowance_key.is_empty() {
+            self.allowances.reserve(
+                &authority.allowance_key,
+                attempt_id,
+                authority.allowance_cost,
+                clock_at_choice.monotonic_ns,
+            )?;
+        }
+
+        // Step 3: State the durable instruction onto `capture/act`.
+        let act_seq = receipt.state(CHANNEL_ACT, act.encode(), clock_at_choice)?;
+
+        // Step 4: Output commit — sync the tape BEFORE returning so bytes never leave ahead of act.
+        let synced_cut = match self.sync_mode {
+            SyncMode::DurableBeforeBytes => Some(receipt.sync()?),
+            SyncMode::UnsyncedNegativeControl => None,
+        };
+
+        self.attempts.insert(
+            attempt_id,
+            TrackedAttempt {
+                act_seq,
+                act,
+                handoff: None,
+                outcome: None,
+                unresolved_external_effect: true,
+            },
+        );
+        self.advance_applied_cut(Seq(act_seq.0 + 1));
+
+        Ok(IssueOutcome::Issued {
+            attempt_id,
+            act_seq,
+            synced_cut,
+            intent,
+        })
+    }
+
+    /// Record transport hand-off evidence on `capture/handoff`.
+    pub fn record_handoff(
+        &mut self,
+        receipt: &Receipt,
+        attempt_id: u64,
+        stream: Option<StreamId>,
+        result: HandoffResult,
+        at: Stamp,
+    ) -> Result<Seq, SupervisorError> {
+        let stmt = HandoffStatement {
+            attempt_id,
+            stream,
+            result: result.clone(),
+        };
+        let seq = receipt.state(CHANNEL_HANDOFF, stmt.encode(), at)?;
+        self.apply_handoff_local(stmt);
+        self.advance_applied_cut(Seq(seq.0 + 1));
+        Ok(seq)
+    }
+
+    /// Record outcome evidence on `capture/outcome`, updating unresolved external effect status
+    /// and releasing concurrent allowance when appropriate.
+    pub fn record_outcome(
+        &mut self,
+        receipt: &Receipt,
+        attempt_id: u64,
+        outcome: OutcomeKind,
+        at: Stamp,
+    ) -> Result<Seq, SupervisorError> {
+        let stmt = OutcomeStatement {
+            attempt_id,
+            outcome,
+        };
+        let seq = receipt.state(CHANNEL_OUTCOME, stmt.encode(), at)?;
+        self.apply_outcome_local(stmt);
+        self.advance_applied_cut(Seq(seq.0 + 1));
+        Ok(seq)
+    }
+
+    /// Reconstruct full supervisor state (plan, governance rules, allowances, active/pending
+    /// attempts, unresolved effects, disk state, and consumed cut) from a durable tape directory
+    /// after a crash or orderly restart (`2026-12-07-capture.md` §3.6, review §4).
+    pub fn recover_from_tape(tape_dir: &Path) -> Result<Self, SupervisorError> {
+        let mut reader = directory::Reader::open(tape_dir);
+        let mut sup: Option<Supervisor> = None;
+
+        loop {
+            match reader.next_item()? {
+                Next::Record(record) => {
+                    apply_record_to_option(&mut sup, &record)?;
+                }
+                Next::Marked { .. } => {}
+                Next::End(_) => break,
+            }
+        }
+
+        match sup {
+            Some(s) => Ok(s),
+            None => Err(SupervisorError::NoPlanOnTape),
+        }
+    }
+
+    fn apply_handoff_local(&mut self, stmt: HandoffStatement) {
+        let attempt_id = stmt.attempt_id;
+        let failed_before_wire = matches!(
+            stmt.result,
+            HandoffResult::RefusedLocalCapability { .. } | HandoffResult::Failed { .. }
+        );
+        if let Some(tracked) = self.attempts.get_mut(&attempt_id) {
+            let allowance_key = tracked.act.authority.allowance_key.clone();
+            tracked.handoff = Some(stmt);
+            if failed_before_wire {
+                tracked.unresolved_external_effect = false;
+                if !allowance_key.is_empty() {
+                    self.allowances
+                        .release_concurrent(&allowance_key, attempt_id);
+                }
+            }
+        }
+    }
+
+    fn apply_outcome_local(&mut self, stmt: OutcomeStatement) {
+        let attempt_id = stmt.attempt_id;
+        let (release_concurrent, clears_external) = match &stmt.outcome {
+            OutcomeKind::ConnectFailed(_) => (true, true),
+            OutcomeKind::SettledByOrigin { .. } => (true, true),
+            // Per §3.1 & review §2: local timeout or desk stop after handoff ends the local wait
+            // and frees local slot concurrency, yet carries unresolved external effect until
+            // origin evidence settles it!
+            OutcomeKind::TimedOut { .. } | OutcomeKind::StoppedByDesk { .. } => (true, false),
+            OutcomeKind::StillOpen => (false, false),
+        };
+        if let Some(tracked) = self.attempts.get_mut(&attempt_id) {
+            let allowance_key = tracked.act.authority.allowance_key.clone();
+            let handoff_never_left = match &tracked.handoff {
+                Some(h) => matches!(
+                    h.result,
+                    HandoffResult::RefusedLocalCapability { .. } | HandoffResult::Failed { .. }
+                ),
+                None => false,
+            };
+            tracked.outcome = Some(stmt);
+            if clears_external || handoff_never_left {
+                tracked.unresolved_external_effect = false;
+            }
+            if release_concurrent && !allowance_key.is_empty() {
+                self.allowances
+                    .release_concurrent(&allowance_key, attempt_id);
+            }
+        }
+    }
+}
+
+impl StateView for Supervisor {
+    fn query_state(&self, accessor: &str, argument: &str) -> TraceReply {
+        match accessor {
+            "plan_digest" => TraceReply::Digest(self.plan_digest),
+            "rows_version" => TraceReply::Text(self.plan.rows_version.clone()),
+            "governance_rule" => match self.governance_rules.get(argument) {
+                Some(rule) => TraceReply::Text(rule.clone()),
+                None => TraceReply::Empty,
+            },
+            "graph_has_node" => TraceReply::Bool(self.graph.has_node(argument)),
+            "desired_scope" => match self.desired_scopes.get(argument) {
+                Some(set) => TraceReply::List(set.iter().cloned().collect()),
+                None => TraceReply::Empty,
+            },
+            "active_scope" => match self.active_scopes.get(argument) {
+                Some(set) => TraceReply::List(set.iter().cloned().collect()),
+                None => TraceReply::Empty,
+            },
+            "disk_decision" => match &self.last_disk {
+                Some(d) => match d.decision {
+                    HostDiskDecision::Continue => TraceReply::Text("continue".to_owned()),
+                    HostDiskDecision::StopNearFloor => {
+                        TraceReply::Text("stop_near_floor".to_owned())
+                    }
+                },
+                None => TraceReply::Empty,
+            },
+            "pending_attempts" => {
+                let count = self
+                    .attempts
+                    .values()
+                    .filter(|a| {
+                        a.is_open()
+                            && (argument.is_empty()
+                                || intent_entry_id(&a.act.intent) == Some(argument))
+                    })
+                    .count();
+                TraceReply::Count(u64::try_from(count).expect("count fits u64"))
+            }
+            "allowance_in_flight" => TraceReply::Count(self.allowances.in_flight_count(argument)),
+            _ => TraceReply::Empty,
+        }
+    }
+}
+
+fn intent_entry_id(intent: &ActIntent) -> Option<&str> {
+    match intent {
+        ActIntent::OpenStream { entry_id, .. }
+        | ActIntent::Subscribe { entry_id, .. }
+        | ActIntent::Unsubscribe { entry_id, .. }
+        | ActIntent::RotateDepthSlot { entry_id, .. }
+        | ActIntent::PagedRead { entry_id, .. }
+        | ActIntent::FetchDocument { entry_id, .. }
+        | ActIntent::NtpSync { entry_id, .. }
+        | ActIntent::CloseStream { entry_id, .. } => Some(entry_id.as_str()),
+        ActIntent::StopDesk { .. } => None,
+    }
+}
+
+fn apply_record_to_option(
+    sup_slot: &mut Option<Supervisor>,
+    record: &Record,
+) -> Result<(), SupervisorError> {
+    let next_cut = Seq(record.seq.0 + 1);
+    match &record.what {
+        What::Stated { channel, bytes, .. } => match channel.as_str() {
+            CHANNEL_PLAN => {
+                let stmt = PlanStatement::decode(bytes).map_err(|err| {
+                    SupervisorError::CorruptStatement {
+                        seq: record.seq,
+                        channel: channel.clone(),
+                        detail: format!("{err:?}"),
+                    }
+                })?;
+                let (plan, computed_digest) = CapturePlan::parse_json(&stmt.plan_bytes)?;
+                if computed_digest != stmt.plan_digest {
+                    return Err(SupervisorError::CorruptStatement {
+                        seq: record.seq,
+                        channel: channel.clone(),
+                        detail: "plan_digest mismatch against plan_bytes".to_owned(),
+                    });
+                }
+                let mut sup = Supervisor::new(plan, stmt.plan_digest)?;
+                sup.advance_applied_cut(next_cut);
+                *sup_slot = Some(sup);
+            }
+            CHANNEL_ACT => {
+                let Some(sup) = sup_slot.as_mut() else {
+                    return Err(SupervisorError::NoPlanOnTape);
+                };
+                let act = ActStatement::decode(bytes).map_err(|err| {
+                    SupervisorError::CorruptStatement {
+                        seq: record.seq,
+                        channel: channel.clone(),
+                        detail: format!("{err:?}"),
+                    }
+                })?;
+                if act.attempt_id >= sup.next_attempt_id {
+                    sup.next_attempt_id = act.attempt_id + 1;
+                }
+                if !act.authority.allowance_key.is_empty() {
+                    let _ = sup.allowances.reserve(
+                        &act.authority.allowance_key,
+                        act.attempt_id,
+                        act.authority.allowance_cost,
+                        act.clock_at_choice.monotonic_ns,
+                    );
+                }
+                sup.attempts.insert(
+                    act.attempt_id,
+                    TrackedAttempt {
+                        act_seq: record.seq,
+                        act,
+                        handoff: None,
+                        outcome: None,
+                        unresolved_external_effect: true,
+                    },
+                );
+                sup.advance_applied_cut(next_cut);
+            }
+            CHANNEL_HANDOFF => {
+                let Some(sup) = sup_slot.as_mut() else {
+                    return Err(SupervisorError::NoPlanOnTape);
+                };
+                let stmt = HandoffStatement::decode(bytes).map_err(|err| {
+                    SupervisorError::CorruptStatement {
+                        seq: record.seq,
+                        channel: channel.clone(),
+                        detail: format!("{err:?}"),
+                    }
+                })?;
+                sup.apply_handoff_local(stmt);
+                sup.advance_applied_cut(next_cut);
+            }
+            CHANNEL_OUTCOME => {
+                let Some(sup) = sup_slot.as_mut() else {
+                    return Err(SupervisorError::NoPlanOnTape);
+                };
+                let stmt = OutcomeStatement::decode(bytes).map_err(|err| {
+                    SupervisorError::CorruptStatement {
+                        seq: record.seq,
+                        channel: channel.clone(),
+                        detail: format!("{err:?}"),
+                    }
+                })?;
+                sup.apply_outcome_local(stmt);
+                sup.advance_applied_cut(next_cut);
+            }
+            CHANNEL_HOST => {
+                let Some(sup) = sup_slot.as_mut() else {
+                    return Err(SupervisorError::NoPlanOnTape);
+                };
+                let stmt = HostReadingStatement::decode(bytes).map_err(|err| {
+                    SupervisorError::CorruptStatement {
+                        seq: record.seq,
+                        channel: channel.clone(),
+                        detail: format!("{err:?}"),
+                    }
+                })?;
+                sup.last_disk = Some(stmt);
+                sup.advance_applied_cut(next_cut);
+            }
+            CHANNEL_FRONTIER => {
+                let Some(sup) = sup_slot.as_mut() else {
+                    return Err(SupervisorError::NoPlanOnTape);
+                };
+                let stmt = FrontierStatement::decode(bytes).map_err(|err| {
+                    SupervisorError::CorruptStatement {
+                        seq: record.seq,
+                        channel: channel.clone(),
+                        detail: format!("{err:?}"),
+                    }
+                })?;
+                sup.last_frontier = Some(stmt);
+                sup.advance_applied_cut(next_cut);
+            }
+            CHANNEL_GOVERNANCE => {
+                let Some(sup) = sup_slot.as_mut() else {
+                    return Err(SupervisorError::NoPlanOnTape);
+                };
+                let stmt = GovernanceRuleStatement::decode(bytes).map_err(|err| {
+                    SupervisorError::CorruptStatement {
+                        seq: record.seq,
+                        channel: channel.clone(),
+                        detail: format!("{err:?}"),
+                    }
+                })?;
+                match stmt.rule_body {
+                    Some(body) => {
+                        sup.governance_rules.insert(stmt.scope_key, body);
+                    }
+                    None => {
+                        sup.governance_rules.remove(&stmt.scope_key);
+                    }
+                }
+                sup.advance_applied_cut(next_cut);
+            }
+            CHANNEL_ROTATION => {
+                if let Some(sup) = sup_slot.as_mut() {
+                    sup.advance_applied_cut(next_cut);
+                }
+            }
+            _ => {
+                if let Some(sup) = sup_slot.as_mut() {
+                    sup.advance_applied_cut(next_cut);
+                }
+            }
+        },
+        What::Began(_)
+        | What::Stopped { .. }
+        | What::Opened(_)
+        | What::Received { .. }
+        | What::Sent { .. }
+        | What::Ended { .. } => {
+            if let Some(sup) = sup_slot.as_mut() {
+                sup.advance_applied_cut(next_cut);
+            }
+        }
+    }
+    Ok(())
+}
+
+// --- Read-Trace Replay Verifier & Governance Cache-Invalidation Check (§4, review §8) ------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TraceValidity {
+    /// Every entry in the recorded trace (empty reads included) still yields the identical reply.
+    StillValid,
+    /// At least one recorded entry's reply changed under the state at the new cut!
+    Invalidated {
+        entry_index: usize,
+        accessor: String,
+        argument: String,
+        recorded_reply: TraceReply,
+        reply_now: TraceReply,
+    },
+}
+
+/// Check whether every recorded read-trace entry (including [`TraceReply::Empty`]) agrees with
+/// `state` (`readTraceCertificateSound` & `emptyGovernanceReadDetectsNewRule`).
+pub fn check_trace_against_state(trace: &[TraceEntry], state: &dyn StateView) -> TraceValidity {
+    for (idx, entry) in trace.iter().enumerate() {
+        let now = state.query_state(&entry.accessor, &entry.argument);
+        if now != entry.reply {
+            return TraceValidity::Invalidated {
+                entry_index: idx,
+                accessor: entry.accessor.clone(),
+                argument: entry.argument.clone(),
+                recorded_reply: entry.reply.clone(),
+                reply_now: now,
+            };
+        }
+    }
+    TraceValidity::StillValid
+}
+
+/// One replay mismatch discovered by [`replay_verify`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplayMismatch {
+    /// Recorded act's `applied_cut` exceeded the act's own sequence number.
+    FutureAppliedCut {
+        act_seq: Seq,
+        attempt_id: u64,
+        applied_cut: Seq,
+    },
+    /// Replay returned `None` when the tape recorded an act.
+    MissingDecision { act_seq: Seq, attempt_id: u64 },
+    /// Replayed read trace differed from the recorded trace (e.g. a dropped empty read).
+    TraceDiff {
+        act_seq: Seq,
+        attempt_id: u64,
+        recorded: Vec<TraceEntry>,
+        replayed: Vec<TraceEntry>,
+    },
+    /// Replayed intent differed from the recorded intent.
+    IntentDiff {
+        act_seq: Seq,
+        attempt_id: u64,
+        recorded: ActIntent,
+        replayed: ActIntent,
+    },
+    /// Replayed authority differed from the recorded authority.
+    AuthorityDiff {
+        act_seq: Seq,
+        attempt_id: u64,
+        recorded: IssuedAuthority,
+        replayed: IssuedAuthority,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayReport {
+    pub records_read: u64,
+    pub acts_checked: u64,
+    pub mismatches: Vec<ReplayMismatch>,
+}
+
+/// Replay every `capture/act` on the tape in `tape_dir` using `policy` at the exact state of each
+/// act's `applied_cut`, verifying trace equality (including empty reads!), intent equality, and
+/// authority equality (`2026-12-07-capture.md` §4 & review §8).
+pub fn replay_verify(
+    tape_dir: &Path,
+    policy: &dyn AcquisitionPolicy,
+) -> Result<ReplayReport, SupervisorError> {
+    let mut reader = directory::Reader::open(tape_dir);
+    let mut all_records: Vec<Record> = Vec::new();
+    loop {
+        match reader.next_item()? {
+            Next::Record(rec) => all_records.push(rec),
+            Next::Marked { .. } => {}
+            Next::End(_) => break,
+        }
+    }
+
+    let mut acts_checked = 0u64;
+    let mut mismatches = Vec::new();
+    let mut state_at_prefix: Option<Supervisor> = None;
+
+    for record in &all_records {
+        if let What::Stated { channel, bytes, .. } = &record.what {
+            if channel == CHANNEL_ACT {
+                acts_checked += 1;
+                let act = ActStatement::decode(bytes).map_err(|err| {
+                    SupervisorError::CorruptStatement {
+                        seq: record.seq,
+                        channel: channel.clone(),
+                        detail: format!("{err:?}"),
+                    }
+                })?;
+
+                if act.applied_cut > record.seq {
+                    mismatches.push(ReplayMismatch::FutureAppliedCut {
+                        act_seq: record.seq,
+                        attempt_id: act.attempt_id,
+                        applied_cut: act.applied_cut,
+                    });
+                } else {
+                    // Build exact view at `act.applied_cut` (reconstructing strictly from prefix `< applied_cut`).
+                    let view_sup = reconstruct_at_cut(&all_records, act.applied_cut)?;
+                    let Some(view_sup) = view_sup else {
+                        return Err(SupervisorError::NoPlanOnTape);
+                    };
+                    let state_ref: &dyn StateView = &view_sup;
+                    let mut recording = RecordingView::new(state_ref);
+                    let decision = policy.decide(
+                        &act.trigger,
+                        act.applied_cut,
+                        act.clock_at_choice,
+                        &mut recording,
+                    );
+                    let replayed_trace = recording.into_trace();
+                    match decision {
+                        None => mismatches.push(ReplayMismatch::MissingDecision {
+                            act_seq: record.seq,
+                            attempt_id: act.attempt_id,
+                        }),
+                        Some(proposed) => {
+                            if replayed_trace != act.trace {
+                                mismatches.push(ReplayMismatch::TraceDiff {
+                                    act_seq: record.seq,
+                                    attempt_id: act.attempt_id,
+                                    recorded: act.trace.clone(),
+                                    replayed: replayed_trace,
+                                });
+                            }
+                            if proposed.intent != act.intent {
+                                mismatches.push(ReplayMismatch::IntentDiff {
+                                    act_seq: record.seq,
+                                    attempt_id: act.attempt_id,
+                                    recorded: act.intent.clone(),
+                                    replayed: proposed.intent,
+                                });
+                            }
+                            if proposed.authority != act.authority {
+                                mismatches.push(ReplayMismatch::AuthorityDiff {
+                                    act_seq: record.seq,
+                                    attempt_id: act.attempt_id,
+                                    recorded: act.authority.clone(),
+                                    replayed: proposed.authority,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        apply_record_to_option(&mut state_at_prefix, record)?;
+    }
+
+    Ok(ReplayReport {
+        records_read: u64::try_from(all_records.len()).expect("len fits u64"),
+        acts_checked,
+        mismatches,
+    })
+}
+
+/// Reconstruct the exact supervisor state strictly from all records with `record.seq < cut`.
+pub fn reconstruct_at_cut(
+    records: &[Record],
+    cut: Seq,
+) -> Result<Option<Supervisor>, SupervisorError> {
+    let mut sup: Option<Supervisor> = None;
+    for rec in records {
+        if rec.seq >= cut {
+            break;
+        }
+        apply_record_to_option(&mut sup, rec)?;
+    }
+    Ok(sup)
+}

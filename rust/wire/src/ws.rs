@@ -35,7 +35,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use rustls::{ClientConnection, StreamOwned};
 use tape::receipt::{Clock, Receipt, Shut, Stream};
-use tape::record::{Frame, Stamp, Why};
+use tape::record::{Frame, Seq, Stamp, StreamId, Why};
 
 use crate::auth::{redact_response_head, Header};
 use crate::backlog::{socket_pending_bytes, BacklogTracker};
@@ -76,6 +76,21 @@ pub enum Message {
 pub struct Delivered {
     pub at: Stamp,
     pub message: Message,
+}
+
+/// Retention choice evaluated before a data unit's full payload is written to the tape.
+/// Control frames (`Ping`, `Pong`, `Close`) and malformed/partial units are always kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterDecision {
+    Keep,
+    PassOver,
+}
+
+/// Result of [`Connection::recv_filtered`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilteredDelivery {
+    Kept(Delivered),
+    PassedOver { at: Stamp, bytes_len: usize },
 }
 
 #[derive(Debug)]
@@ -128,6 +143,8 @@ pub struct Connection {
     max_message_bytes: usize,
     endpoints: Endpoints,
     peer_verification: PeerVerification,
+    last_sent_seq: Option<Seq>,
+    last_received_seq: Option<Seq>,
 }
 
 impl Connection {
@@ -216,6 +233,8 @@ impl Connection {
             max_message_bytes,
             endpoints: conn.endpoints,
             peer_verification: conn.peer_verification,
+            last_sent_seq: None,
+            last_received_seq: None,
         };
 
         if let Err(err) = ws.tls.write_all(&wire_req).and_then(|()| ws.tls.flush()) {
@@ -255,6 +274,18 @@ impl Connection {
 
     pub fn peer_verification(&self) -> &PeerVerification {
         &self.peer_verification
+    }
+
+    pub fn stream_id(&self) -> Option<StreamId> {
+        self.stream.as_ref().map(Stream::name)
+    }
+
+    pub fn last_sent_seq(&self) -> Option<Seq> {
+        self.last_sent_seq
+    }
+
+    pub fn last_received_seq(&self) -> Option<Seq> {
+        self.last_received_seq
     }
 
     /// Wait until either decrypted/buffered bytes are already ready, the socket is readable or
@@ -330,6 +361,23 @@ impl Connection {
     /// Read the next completed message or control frame in arrival order, stamping at completion
     /// and handing it to the tape BEFORE returning it.
     pub fn recv(&mut self) -> Result<Delivered, Error> {
+        match self.recv_filtered(|_| FilterDecision::Keep)? {
+            FilteredDelivery::Kept(delivered) => Ok(delivered),
+            FilteredDelivery::PassedOver { .. } => {
+                unreachable!("Keep filter never passes over a unit")
+            }
+        }
+    }
+
+    /// Read the next completed message or control frame, letting `decide` exclude data payloads
+    /// outside a stream's retention class BEFORE writing their full bytes to the tape.
+    ///
+    /// Control frames (`Ping`, `Pong`, `Close`) and malformed/partial units are always kept and
+    /// handed to the tape unconditionally. Kept data units are recorded BEFORE returning.
+    pub fn recv_filtered<F>(&mut self, mut decide: F) -> Result<FilteredDelivery, Error>
+    where
+        F: FnMut(&Message) -> FilterDecision,
+    {
         loop {
             let frame = match self.read_raw_frame() {
                 Ok(frame) => frame,
@@ -390,7 +438,7 @@ impl Connection {
             }
 
             match frame.opcode {
-                // Control frames: may arrive interleaved inside a fragmented message!
+                // Control frames: may arrive interleaved inside a fragmented message! Always kept.
                 0x8..=0xA => {
                     if !frame.fin {
                         let reason = format!("fragmented control frame opcode {:#x}", frame.opcode);
@@ -432,7 +480,7 @@ impl Connection {
                     let at = (self.clock)();
                     self.record_received(kind, frame.payload, at)?;
                     self.observe_backlog(at)?;
-                    return Ok(Delivered { at, message: msg });
+                    return Ok(FilteredDelivery::Kept(Delivered { at, message: msg }));
                 }
                 // New data frame (Text or Binary).
                 0x1 | 0x2 => {
@@ -453,7 +501,7 @@ impl Connection {
                         FragKind::Binary
                     };
                     if frame.fin {
-                        return self.deliver_data(fkind, frame.payload);
+                        return self.deliver_data(fkind, frame.payload, &mut decide);
                     }
                     self.frag = Some((fkind, frame.payload));
                 }
@@ -482,7 +530,7 @@ impl Connection {
                     }
                     acc.extend_from_slice(&frame.payload);
                     if frame.fin {
-                        return self.deliver_data(fkind, acc);
+                        return self.deliver_data(fkind, acc, &mut decide);
                     }
                     self.frag = Some((fkind, acc));
                 }
@@ -501,17 +549,39 @@ impl Connection {
         self.finish_stream(Why::Desk)
     }
 
-    fn deliver_data(&mut self, kind: FragKind, bytes: Vec<u8>) -> Result<Delivered, Error> {
+    fn deliver_data<F>(
+        &mut self,
+        kind: FragKind,
+        bytes: Vec<u8>,
+        decide: &mut F,
+    ) -> Result<FilteredDelivery, Error>
+    where
+        F: FnMut(&Message) -> FilterDecision,
+    {
         match kind {
             FragKind::Text => match String::from_utf8(bytes) {
                 Ok(text) => {
                     let at = (self.clock)();
-                    self.record_received(KIND_TEXT, text.as_bytes().to_vec(), at)?;
-                    self.observe_backlog(at)?;
-                    Ok(Delivered {
-                        at,
-                        message: Message::Text(text),
-                    })
+                    let bytes_len = text.len();
+                    let msg = Message::Text(text);
+                    match decide(&msg) {
+                        FilterDecision::Keep => {
+                            let payload = match &msg {
+                                Message::Text(s) => s.as_bytes().to_vec(),
+                                Message::Binary(_)
+                                | Message::Ping(_)
+                                | Message::Pong(_)
+                                | Message::Close(_) => unreachable!("Text message"),
+                            };
+                            self.record_received(KIND_TEXT, payload, at)?;
+                            self.observe_backlog(at)?;
+                            Ok(FilteredDelivery::Kept(Delivered { at, message: msg }))
+                        }
+                        FilterDecision::PassOver => {
+                            self.observe_backlog(at)?;
+                            Ok(FilteredDelivery::PassedOver { at, bytes_len })
+                        }
+                    }
                 }
                 Err(err) => {
                     let reason = "websocket text message is not valid UTF-8".to_owned();
@@ -522,12 +592,26 @@ impl Connection {
             },
             FragKind::Binary => {
                 let at = (self.clock)();
-                self.record_received(KIND_BINARY, bytes.clone(), at)?;
-                self.observe_backlog(at)?;
-                Ok(Delivered {
-                    at,
-                    message: Message::Binary(bytes),
-                })
+                let bytes_len = bytes.len();
+                let msg = Message::Binary(bytes);
+                match decide(&msg) {
+                    FilterDecision::Keep => {
+                        let payload = match &msg {
+                            Message::Binary(b) => b.clone(),
+                            Message::Text(_)
+                            | Message::Ping(_)
+                            | Message::Pong(_)
+                            | Message::Close(_) => unreachable!("Binary message"),
+                        };
+                        self.record_received(KIND_BINARY, payload, at)?;
+                        self.observe_backlog(at)?;
+                        Ok(FilteredDelivery::Kept(Delivered { at, message: msg }))
+                    }
+                    FilterDecision::PassOver => {
+                        self.observe_backlog(at)?;
+                        Ok(FilteredDelivery::PassedOver { at, bytes_len })
+                    }
+                }
             }
         }
     }
@@ -549,21 +633,23 @@ impl Connection {
         }
     }
 
-    fn record_sent(&self, kind: u8, bytes: Vec<u8>, at: Stamp) -> Result<(), Shut> {
+    fn record_sent(&mut self, kind: u8, bytes: Vec<u8>, at: Stamp) -> Result<(), Shut> {
         if let Some(stream) = &self.stream {
-            stream.sent(Frame { kind, bytes }, at)?;
+            let seq = stream.sent(Frame { kind, bytes }, at)?;
+            self.last_sent_seq = Some(seq);
         }
         Ok(())
     }
 
-    fn record_received(&self, kind: u8, bytes: Vec<u8>, at: Stamp) -> Result<(), Shut> {
+    fn record_received(&mut self, kind: u8, bytes: Vec<u8>, at: Stamp) -> Result<(), Shut> {
         if let Some(stream) = &self.stream {
-            stream.received(Frame { kind, bytes }, at)?;
+            let seq = stream.received(Frame { kind, bytes }, at)?;
+            self.last_received_seq = Some(seq);
         }
         Ok(())
     }
 
-    fn record_partial(&self, reason: &str, observed: Vec<u8>) -> Result<(), Shut> {
+    fn record_partial(&mut self, reason: &str, observed: Vec<u8>) -> Result<(), Shut> {
         let partial = PartialUnit {
             reason: reason.to_owned(),
             observed,

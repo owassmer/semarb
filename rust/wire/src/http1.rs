@@ -32,7 +32,7 @@ use std::time::Duration;
 use rustls::{ClientConnection, StreamOwned};
 use tape::encoding::{put_varint, Fault, In};
 use tape::receipt::{Clock, Receipt, Shut, Stream};
-use tape::record::{Frame, Why};
+use tape::record::{Frame, Seq, StreamId, Why};
 
 use crate::auth::{redact_response_head, Header};
 use crate::encoding::{Endpoints, PartialUnit, PeerVerification};
@@ -177,6 +177,8 @@ pub struct Connection {
     reusable: bool,
     endpoints: Endpoints,
     peer_verification: PeerVerification,
+    last_sent_seq: Option<Seq>,
+    last_received_seq: Option<Seq>,
 }
 
 impl Connection {
@@ -230,6 +232,8 @@ impl Connection {
                     reusable: true,
                     endpoints: conn.endpoints,
                     peer_verification: conn.peer_verification,
+                    last_sent_seq: None,
+                    last_received_seq: None,
                 })
             }
             Err(err) => {
@@ -267,6 +271,18 @@ impl Connection {
 
     pub fn is_reusable(&self) -> bool {
         self.reusable && self.stream.is_some()
+    }
+
+    pub fn stream_id(&self) -> Option<StreamId> {
+        self.stream.as_ref().map(Stream::name)
+    }
+
+    pub fn last_sent_seq(&self) -> Option<Seq> {
+        self.last_sent_seq
+    }
+
+    pub fn last_received_seq(&self) -> Option<Seq> {
+        self.last_received_seq
     }
 
     /// Perform one HTTP/1.1 exchange on this connection.
@@ -440,26 +456,33 @@ impl Connection {
         self.finish_stream(Why::Desk)
     }
 
-    fn record_sent(&self, kind: u8, bytes: Vec<u8>, at: tape::record::Stamp) -> Result<(), Shut> {
-        if let Some(stream) = &self.stream {
-            stream.sent(Frame { kind, bytes }, at)?;
-        }
-        Ok(())
-    }
-
-    fn record_received(
-        &self,
+    fn record_sent(
+        &mut self,
         kind: u8,
         bytes: Vec<u8>,
         at: tape::record::Stamp,
     ) -> Result<(), Shut> {
         if let Some(stream) = &self.stream {
-            stream.received(Frame { kind, bytes }, at)?;
+            let seq = stream.sent(Frame { kind, bytes }, at)?;
+            self.last_sent_seq = Some(seq);
         }
         Ok(())
     }
 
-    fn record_partial(&self, reason: &str, observed: Vec<u8>) -> Result<(), Shut> {
+    fn record_received(
+        &mut self,
+        kind: u8,
+        bytes: Vec<u8>,
+        at: tape::record::Stamp,
+    ) -> Result<(), Shut> {
+        if let Some(stream) = &self.stream {
+            let seq = stream.received(Frame { kind, bytes }, at)?;
+            self.last_received_seq = Some(seq);
+        }
+        Ok(())
+    }
+
+    fn record_partial(&mut self, reason: &str, observed: Vec<u8>) -> Result<(), Shut> {
         let partial = PartialUnit {
             reason: reason.to_owned(),
             observed,

@@ -1,0 +1,1136 @@
+//! `desk record`: the unified, observer-free 4-venue capture engine (`2026-12-07-capture.md`).
+//!
+//! Modules:
+//! - [`plan`]: strict versioned capture plan grammar (`deny_unknown_fields`, divisibility chain).
+//! - [`statements`]: lossless binary codecs for every `capture/*` tape statement channel.
+//! - [`host_disk`]: zero-`unsafe` `statvfs` volume free-space guard (`capture/host`).
+//! - [`graph`]: signed DBSP `VersionedGraph`, snapshot reconciliation, exact bidirectional
+//!   pull+push closure, Rule 5.3(n)(vii)-clean `ChosenLegSetTracker`, and `SlotRotator`.
+//! - [`supervisor`]: single-owner supervisor, local capability gate, centralized allowances,
+//!   act-before-bytes (`receipt.sync()`), crash recovery, and read-trace replay verification.
+//! - [`stream_runner`]: blocking wakeable OS stream threads, pre-filter continuity accounting,
+//!   and the [`stream_runner::FrameProjector`] seam where `rust/codec` grammars attach.
+
+pub mod graph;
+pub mod host_disk;
+pub mod plan;
+pub mod statements;
+pub mod stream_runner;
+pub mod supervisor;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use tape::receipt::{self, Clock, Receipt, Shut};
+use tape::record::{Seq, Stamp};
+use wire::tls::TrustStore;
+
+use crate::capture::host_disk::check_disk_guard;
+use crate::capture::plan::{
+    AllowanceSpec, CapturePlan, ChosenSetSignal, DiskGuard, EntryAuthority, PlanEntry,
+    PlanTapeSettings, RootRule, StreamForm, TransportKind,
+};
+use crate::capture::statements::{
+    ActIntent, HostDiskDecision, HostReadingStatement, IssuedAuthority, OutcomeKind, Trigger,
+};
+use crate::capture::stream_runner::{
+    run_ntp_read, run_tws_stream, run_ws_stream, FrameProjector, StreamCommand, StreamEvent,
+    TwsStreamConfig, WholePassThroughProjector, WsStreamConfig,
+};
+use crate::capture::supervisor::{
+    replay_verify, AcquisitionPolicy, IssueOutcome, ProposedAct, RecordingView, StateView,
+    Supervisor, SupervisorError,
+};
+use crate::this_run;
+
+/// Canonical deterministic policy used by both live `desk record` and `desk capture verify-replay`.
+///
+/// Every read passes through [`RecordingView`], explicitly reading `plan_digest`, `disk_decision`,
+/// and `governance_rule(entry_id)` (producing [`statements::TraceReply::Empty`] when no override
+/// exists, so a later governance rule invalidates reuse per `emptyGovernanceReadDetectsNewRule`).
+#[derive(Debug, Clone)]
+pub struct PlanPolicy {
+    plan: CapturePlan,
+}
+
+impl PlanPolicy {
+    pub fn new(plan: CapturePlan) -> Self {
+        Self { plan }
+    }
+}
+
+impl AcquisitionPolicy for PlanPolicy {
+    fn decide(
+        &self,
+        trigger: &Trigger,
+        _applied_cut: Seq,
+        _clock: Stamp,
+        view: &mut RecordingView<'_, dyn StateView>,
+    ) -> Option<ProposedAct> {
+        let _ = view.plan_digest();
+
+        // Check global disk-floor decision first on every trigger.
+        if view.disk_decision().as_deref() == Some("stop_near_floor") {
+            return Some(ProposedAct {
+                entry_id: None,
+                authority: IssuedAuthority {
+                    route: "desk/local".to_owned(),
+                    account: "desk".to_owned(),
+                    operation: "stop_desk".to_owned(),
+                    max_cash_effect_micros: 0,
+                    allowance_key: String::new(),
+                    allowance_cost: 0,
+                    read_only_enforced: true,
+                },
+                intent: ActIntent::StopDesk {
+                    reason: "host_disk_near_floor".to_owned(),
+                },
+            });
+        }
+
+        match trigger {
+            Trigger::DiskCheck => None,
+            Trigger::Shutdown => Some(ProposedAct {
+                entry_id: None,
+                authority: IssuedAuthority {
+                    route: "desk/local".to_owned(),
+                    account: "desk".to_owned(),
+                    operation: "stop_desk".to_owned(),
+                    max_cash_effect_micros: 0,
+                    allowance_key: String::new(),
+                    allowance_cost: 0,
+                    read_only_enforced: true,
+                },
+                intent: ActIntent::StopDesk {
+                    reason: "requested_shutdown".to_owned(),
+                },
+            }),
+            Trigger::Startup | Trigger::Timer { .. } | Trigger::Record(_) => {
+                // Find the first configured entry without an open attempt and without a governance halt.
+                for entry in &self.plan.entries {
+                    let gov = view.governance_rule(&entry.id);
+                    if gov.as_deref() == Some("halt") {
+                        continue;
+                    }
+                    if view.pending_attempt_count(&entry.id) > 0 {
+                        continue;
+                    }
+                    let account = match &entry.authority {
+                        EntryAuthority::ReadOnly { account } => account.clone(),
+                        EntryAuthority::AuthorizedEffect { account, .. } => account.clone(),
+                    };
+                    let (op, intent) = match entry.transport {
+                        TransportKind::NtpUdp => (
+                            "ntp_sync",
+                            ActIntent::NtpSync {
+                                entry_id: entry.id.clone(),
+                                peer: entry.connect_addr.clone(),
+                            },
+                        ),
+                        TransportKind::Http1Tls => match entry.form {
+                            StreamForm::PagedRead => (
+                                "paged_read",
+                                ActIntent::PagedRead {
+                                    entry_id: entry.id.clone(),
+                                    target: entry.endpoint.clone(),
+                                    cursor: None,
+                                },
+                            ),
+                            StreamForm::Document
+                            | StreamForm::NumberedPerSubscription
+                            | StreamForm::Unnumbered
+                            | StreamForm::NumberedPerConnection
+                            | StreamForm::RequestScopedCallbacks => (
+                                "fetch_document",
+                                ActIntent::FetchDocument {
+                                    entry_id: entry.id.clone(),
+                                    target: entry.endpoint.clone(),
+                                },
+                            ),
+                        },
+                        TransportKind::FtpPassive => (
+                            "fetch_document",
+                            ActIntent::FetchDocument {
+                                entry_id: entry.id.clone(),
+                                target: entry.endpoint.clone(),
+                            },
+                        ),
+                        TransportKind::WebSocketTls | TransportKind::TwsTcp => (
+                            "open_stream",
+                            ActIntent::OpenStream {
+                                entry_id: entry.id.clone(),
+                                origin: entry.origin.clone(),
+                                channel: entry.channel.clone(),
+                                endpoint: entry.endpoint.clone(),
+                            },
+                        ),
+                    };
+                    return Some(ProposedAct {
+                        entry_id: Some(entry.id.clone()),
+                        authority: IssuedAuthority {
+                            route: entry.endpoint.clone(),
+                            account,
+                            operation: op.to_owned(),
+                            max_cash_effect_micros: 0,
+                            allowance_key: entry.allowance_key.clone(),
+                            allowance_cost: 1,
+                            read_only_enforced: true,
+                        },
+                        intent,
+                    });
+                }
+                None
+            }
+        }
+    }
+}
+
+/// Summary returned when [`run_record_session`] stops cleanly or on disk/storage floor.
+#[derive(Debug, Clone)]
+pub struct RecordSummary {
+    pub stop_reason: String,
+    pub final_cut_next: Seq,
+    pub acts_issued: usize,
+    pub stopped_on_disk_floor: bool,
+    pub tape_shut_seen: bool,
+}
+
+pub type DiskProbeFn =
+    Box<dyn Fn(&Path, &DiskGuard) -> std::io::Result<HostReadingStatement> + Send>;
+pub type ProjectorFactoryFn = Box<dyn Fn(&PlanEntry) -> Box<dyn FrameProjector> + Send>;
+
+/// Injectable runtime hooks so production `desk record` and deterministic loopback tests share
+/// 100% of the same supervisor loop and stream machinery.
+pub struct RecordRuntime {
+    pub trust: TrustStore,
+    pub clock: Clock,
+    pub max_duration: Option<Duration>,
+    pub disk_probe: DiskProbeFn,
+    pub projector_factory: ProjectorFactoryFn,
+}
+
+impl RecordRuntime {
+    pub fn live() -> Result<Self, String> {
+        let trust = TrustStore::webpki_mozilla();
+        let clock: Clock = Arc::new(this_run::now);
+        Ok(Self {
+            trust,
+            clock,
+            max_duration: None,
+            disk_probe: Box::new(check_disk_guard),
+            projector_factory: Box::new(|_| Box::new(WholePassThroughProjector)),
+        })
+    }
+}
+
+struct LiveStreamHandle {
+    tx: Sender<StreamCommand>,
+    wake: wire::poll::WakeHandle,
+    join: Option<JoinHandle<()>>,
+}
+
+/// Run a full `desk record` session for `plan` into `tape_dir` using `runtime`.
+///
+/// Guarantees:
+/// 1. States `capture/plan` and syncs durably before any socket opens.
+/// 2. Checks the host volume disk floor (`capture/host`) before startup and periodically.
+/// 3. Runs the single supervisor loop: every act is stated and synced (`receipt.sync()`) BEFORE
+///    its transport command leaves on the stream thread.
+/// 4. On disk floor trigger, `max_duration`, or storage `Shut`, wakes every stream thread to close
+///    with `Why::Desk`, joins every thread, and closes the `Tape` with its final durable mark.
+pub fn run_record_session(
+    plan: CapturePlan,
+    plan_bytes: Vec<u8>,
+    plan_digest: tape::record::Digest,
+    tape_dir: &Path,
+    runtime: RecordRuntime,
+) -> Result<RecordSummary, SupervisorError> {
+    plan.validate()?;
+    let run_id = this_run::run()
+        .map_err(|err| SupervisorError::Directory(tape::directory::Error::Io(err)))?;
+    let settings = plan.tape.to_receipt_settings(0);
+    let (tape, _feeds) = receipt::open(tape_dir, &settings, run_id, runtime.clock.clone())?;
+    let receipt = tape.receipt();
+
+    let mut supervisor = Supervisor::new(plan.clone(), plan_digest)?;
+    supervisor.state_plan(&receipt, plan_bytes, (runtime.clock)())?;
+
+    // Check host volume free space immediately before opening any socket.
+    let initial_disk = (runtime.disk_probe)(tape_dir, &plan.disk_guard)
+        .map_err(|err| SupervisorError::Directory(tape::directory::Error::Io(err)))?;
+    let initial_stop = initial_disk.decision == HostDiskDecision::StopNearFloor;
+    supervisor.state_host_reading(&receipt, initial_disk, (runtime.clock)())?;
+
+    let policy = PlanPolicy::new(plan.clone());
+    if initial_stop {
+        let _ = supervisor.evaluate_and_issue(
+            &receipt,
+            &policy,
+            Trigger::DiskCheck,
+            (runtime.clock)(),
+        )?;
+        let cut = tape.close()?;
+        return Ok(RecordSummary {
+            stop_reason: "host_disk_near_floor_at_startup".to_owned(),
+            final_cut_next: cut.next,
+            acts_issued: supervisor.attempts().len(),
+            stopped_on_disk_floor: true,
+            tape_shut_seen: false,
+        });
+    }
+
+    let (ev_tx, ev_rx): (Sender<StreamEvent>, Receiver<StreamEvent>) = mpsc::channel();
+    let mut live_streams: BTreeMap<String, LiveStreamHandle> = BTreeMap::new();
+
+    // Launch all startup entries through the supervisor's durable act-before-bytes path.
+    for _ in 0..plan.entries.len() {
+        let clock_now = (runtime.clock)();
+        match supervisor.evaluate_and_issue(&receipt, &policy, Trigger::Startup, clock_now)? {
+            None => break,
+            Some(IssueOutcome::RefusedLocalCapability { .. }) => continue,
+            Some(IssueOutcome::Issued {
+                attempt_id, intent, ..
+            }) => {
+                spawn_for_intent(
+                    &plan,
+                    attempt_id,
+                    &intent,
+                    &receipt,
+                    &runtime,
+                    &ev_tx,
+                    &mut live_streams,
+                );
+            }
+        }
+    }
+
+    let started = Instant::now();
+    let disk_every = Duration::from_millis(plan.disk_guard.check_every_ms);
+    let mut last_disk_check = Instant::now();
+    let mut stop_reason = "completed".to_owned();
+    let mut stopped_on_disk_floor = false;
+    let mut tape_shut_seen = false;
+
+    // Single supervisor event loop: handles stream handoffs/outcomes/graph deltas and disk guard.
+    loop {
+        if let Some(max_dur) = runtime.max_duration {
+            if started.elapsed() >= max_dur {
+                stop_reason = "max_duration_elapsed".to_owned();
+                let _ = supervisor.evaluate_and_issue(
+                    &receipt,
+                    &policy,
+                    Trigger::Shutdown,
+                    (runtime.clock)(),
+                );
+                break;
+            }
+        }
+
+        if last_disk_check.elapsed() >= disk_every {
+            last_disk_check = Instant::now();
+            match (runtime.disk_probe)(tape_dir, &plan.disk_guard) {
+                Ok(reading) => {
+                    let near_floor = reading.decision == HostDiskDecision::StopNearFloor;
+                    if let Err(SupervisorError::Tape(shut)) =
+                        supervisor.state_host_reading(&receipt, reading, (runtime.clock)())
+                    {
+                        stop_reason = format!("tape_shut: {shut}");
+                        tape_shut_seen = true;
+                        break;
+                    }
+                    if near_floor {
+                        stopped_on_disk_floor = true;
+                        stop_reason = "host_disk_near_floor".to_owned();
+                        let _ = supervisor.evaluate_and_issue(
+                            &receipt,
+                            &policy,
+                            Trigger::DiskCheck,
+                            (runtime.clock)(),
+                        );
+                        break;
+                    }
+                }
+                Err(err) => {
+                    stop_reason = format!("disk_probe_failed: {err}");
+                    break;
+                }
+            }
+        }
+
+        let wait_timeout = Duration::from_millis(50);
+        match ev_rx.recv_timeout(wait_timeout) {
+            Ok(event) => match event {
+                StreamEvent::Connected {
+                    open_attempt_id,
+                    stream_id,
+                    at,
+                    ..
+                } => {
+                    let _ = supervisor.record_handoff(
+                        &receipt,
+                        open_attempt_id,
+                        Some(stream_id),
+                        statements::HandoffResult::AcceptedByTransport {
+                            sent_seq: stream_id.0,
+                        },
+                        at,
+                    );
+                }
+                StreamEvent::ConnectFailed {
+                    entry_id,
+                    open_attempt_id,
+                    reason,
+                    at,
+                } => {
+                    let _ = supervisor.record_outcome(
+                        &receipt,
+                        open_attempt_id,
+                        OutcomeKind::ConnectFailed(reason),
+                        at,
+                    );
+                    live_streams.remove(&entry_id);
+                }
+                StreamEvent::Handoff {
+                    attempt_id,
+                    stream,
+                    result,
+                    at,
+                    ..
+                } => {
+                    let _ = supervisor.record_handoff(&receipt, attempt_id, stream, result, at);
+                }
+                StreamEvent::Outcome {
+                    attempt_id,
+                    outcome,
+                    at,
+                    ..
+                } => {
+                    let _ = supervisor.record_outcome(&receipt, attempt_id, outcome, at);
+                }
+                StreamEvent::GraphDeltas { deltas, .. } => {
+                    let cut = supervisor.applied_cut();
+                    let _ = supervisor.graph_mut().apply_batch(cut, &deltas);
+                }
+                StreamEvent::Ended { entry_id, .. } => {
+                    if let Some(mut handle) = live_streams.remove(&entry_id) {
+                        if let Some(j) = handle.join.take() {
+                            let _ = j.join();
+                        }
+                    }
+                    if live_streams.is_empty() && runtime.max_duration.is_none() {
+                        stop_reason = "all_streams_ended".to_owned();
+                        break;
+                    }
+                }
+                StreamEvent::TapeShut { shut, .. } => {
+                    stop_reason = format!("tape_shut: {shut}");
+                    tape_shut_seen = true;
+                    break;
+                }
+            },
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    // Orderly stop: wake every live stream thread so each closes with `Why::Desk` and flushes
+    // final `capture/passed_over`, then join all threads before closing the tape.
+    for (_entry_id, mut handle) in live_streams {
+        let _ = handle.tx.send(StreamCommand::Stop {
+            attempt_id: None,
+            reason: stop_reason.clone(),
+        });
+        let _ = handle.wake.wake();
+        if let Some(j) = handle.join.take() {
+            let _ = j.join();
+        }
+    }
+
+    // Drain any final events emitted while joining.
+    while let Ok(event) = ev_rx.try_recv() {
+        if let StreamEvent::TapeShut { .. } = event {
+            tape_shut_seen = true;
+        }
+    }
+
+    let final_cut_next = match tape.close() {
+        Ok(cut) => cut.next,
+        Err(Shut::Closed | Shut::Failed(_) | Shut::Panicked) => {
+            tape_shut_seen = true;
+            supervisor.applied_cut()
+        }
+    };
+
+    Ok(RecordSummary {
+        stop_reason,
+        final_cut_next,
+        acts_issued: supervisor.attempts().len(),
+        stopped_on_disk_floor,
+        tape_shut_seen,
+    })
+}
+
+fn spawn_for_intent(
+    plan: &CapturePlan,
+    attempt_id: u64,
+    intent: &ActIntent,
+    receipt: &Receipt,
+    runtime: &RecordRuntime,
+    ev_tx: &Sender<StreamEvent>,
+    live_streams: &mut BTreeMap<String, LiveStreamHandle>,
+) {
+    match intent {
+        ActIntent::OpenStream { entry_id, .. } => {
+            let Some(entry) = plan.entries.iter().find(|e| &e.id == entry_id).cloned() else {
+                return;
+            };
+            let Ok((poll, wake)) = wire::poll::WakeablePoll::new() else {
+                return;
+            };
+            let (cmd_tx, cmd_rx) = mpsc::channel();
+            let receipt_c = receipt.clone();
+            let clock_c = runtime.clock.clone();
+            let ev_c = ev_tx.clone();
+            let projector = (runtime.projector_factory)(&entry);
+
+            let join = match entry.transport {
+                TransportKind::WebSocketTls => {
+                    let (host_header, target_path) = split_endpoint_host_and_target(&entry);
+                    let cfg = WsStreamConfig {
+                        entry,
+                        open_attempt_id: attempt_id,
+                        host_header,
+                        target_path,
+                        extra_headers: Vec::new(),
+                        trust: runtime.trust.clone(),
+                        connect_timeout: Duration::from_secs(10),
+                        max_message_bytes: 16 * 1024 * 1024,
+                        flush_passed_over_every: 10_000,
+                    };
+                    thread::Builder::new()
+                        .name(format!("ws-{entry_id}"))
+                        .spawn(move || {
+                            run_ws_stream(cfg, receipt_c, clock_c, poll, cmd_rx, ev_c, projector);
+                        })
+                }
+                TransportKind::TwsTcp => {
+                    let cfg = TwsStreamConfig {
+                        entry,
+                        open_attempt_id: attempt_id,
+                        version_range: "v100..187 +PACEAPI".to_owned(),
+                        connect_timeout: Duration::from_secs(10),
+                        max_unit_bytes: 16 * 1024 * 1024,
+                    };
+                    thread::Builder::new()
+                        .name(format!("tws-{entry_id}"))
+                        .spawn(move || {
+                            run_tws_stream(cfg, receipt_c, clock_c, poll, cmd_rx, ev_c, projector);
+                        })
+                }
+                TransportKind::Http1Tls | TransportKind::FtpPassive | TransportKind::NtpUdp => {
+                    return;
+                }
+            };
+
+            if let Ok(join) = join {
+                live_streams.insert(
+                    entry_id.clone(),
+                    LiveStreamHandle {
+                        tx: cmd_tx,
+                        wake,
+                        join: Some(join),
+                    },
+                );
+            }
+        }
+        ActIntent::NtpSync { entry_id, .. } => {
+            let Some(entry) = plan.entries.iter().find(|e| &e.id == entry_id).cloned() else {
+                return;
+            };
+            let entry_id_owned = entry_id.clone();
+            let receipt_c = receipt.clone();
+            let clock_c = runtime.clock.clone();
+            let ev_c = ev_tx.clone();
+            let _ = thread::Builder::new()
+                .name(format!("ntp-{entry_id}"))
+                .spawn(move || {
+                    let res =
+                        run_ntp_read(&entry, Duration::from_secs(5), &receipt_c, clock_c.clone());
+                    let at = clock_c();
+                    match res {
+                        Ok(_reading) => {
+                            let _ = ev_c.send(StreamEvent::Outcome {
+                                entry_id: entry_id_owned,
+                                attempt_id,
+                                outcome: OutcomeKind::SettledByOrigin { ack_seq: Seq(0) },
+                                at,
+                            });
+                        }
+                        Err(wire::ntp::Error::Tape(shut)) => {
+                            let _ = ev_c.send(StreamEvent::TapeShut {
+                                entry_id: entry_id_owned,
+                                shut,
+                            });
+                        }
+                        Err(err) => {
+                            let _ = ev_c.send(StreamEvent::Outcome {
+                                entry_id: entry_id_owned,
+                                attempt_id,
+                                outcome: OutcomeKind::ConnectFailed(err.to_string()),
+                                at,
+                            });
+                        }
+                    }
+                });
+        }
+        ActIntent::Subscribe { .. }
+        | ActIntent::Unsubscribe { .. }
+        | ActIntent::RotateDepthSlot { .. }
+        | ActIntent::PagedRead { .. }
+        | ActIntent::FetchDocument { .. }
+        | ActIntent::CloseStream { .. }
+        | ActIntent::StopDesk { .. } => {}
+    }
+}
+
+fn split_endpoint_host_and_target(entry: &PlanEntry) -> (String, String) {
+    let stripped = match entry
+        .endpoint
+        .strip_prefix("wss://")
+        .or_else(|| entry.endpoint.strip_prefix("https://"))
+    {
+        Some(rest) => rest,
+        None => entry.endpoint.as_str(),
+    };
+    match stripped.find('/') {
+        Some(idx) => (stripped[..idx].to_owned(), stripped[idx..].to_owned()),
+        None => (entry.server_name.clone(), "/".to_owned()),
+    }
+}
+
+/// Canonical 4-venue read-only capture plan sized for the measured 6 GB rolling budget on this
+/// host (`2026-12-07-capture.md` §§3.4, 3.10; `2026-12-07-chosen-leg-set.md`).
+///
+/// Every hash modulus lies on ONE strict divisibility chain `[1, 20, 40, 200, 2000, 10000]`.
+pub fn default_4venue_plan() -> CapturePlan {
+    CapturePlan {
+        plan_version: 1,
+        rows_version: "2026-12-07-provisional-v1".to_owned(),
+        divisibility_chain: vec![1, 20, 40, 200, 2_000, 10_000],
+        tape: PlanTapeSettings {
+            level: 3,
+            segment_bytes: 64 * 1024 * 1024,
+            mark_every_ms: 2_000,
+            hold_bytes: 64 * 1024 * 1024,
+        },
+        disk_guard: DiskGuard {
+            free_floor_bytes: 600 * 1024 * 1024,
+            margin_bytes: 200 * 1024 * 1024,
+            check_every_ms: 5_000,
+        },
+        allowances: vec![
+            AllowanceSpec {
+                key: "kalshi_ws".to_owned(),
+                max_concurrent: 200,
+                max_per_window: 1_000,
+                window_ms: 60_000,
+            },
+            AllowanceSpec {
+                key: "kalshi_rest".to_owned(),
+                max_concurrent: 8,
+                max_per_window: 20,
+                window_ms: 1_000,
+            },
+            AllowanceSpec {
+                key: "pmus_ws".to_owned(),
+                max_concurrent: 20,
+                max_per_window: 300,
+                window_ms: 60_000,
+            },
+            AllowanceSpec {
+                key: "pmus_rest".to_owned(),
+                max_concurrent: 8,
+                max_per_window: 20,
+                window_ms: 1_000,
+            },
+            AllowanceSpec {
+                key: "ibkr_tws_lines".to_owned(),
+                max_concurrent: 100,
+                max_per_window: 50,
+                window_ms: 1_000,
+            },
+            AllowanceSpec {
+                key: "ibkr_tws_depth".to_owned(),
+                max_concurrent: 3,
+                max_per_window: 10,
+                window_ms: 60_000,
+            },
+            AllowanceSpec {
+                key: "coinbase_ws".to_owned(),
+                max_concurrent: 20,
+                max_per_window: 200,
+                window_ms: 60_000,
+            },
+            AllowanceSpec {
+                key: "coinbase_rest".to_owned(),
+                max_concurrent: 8,
+                max_per_window: 15,
+                window_ms: 1_000,
+            },
+            AllowanceSpec {
+                key: "public_catalog".to_owned(),
+                max_concurrent: 4,
+                max_per_window: 20,
+                window_ms: 60_000,
+            },
+            AllowanceSpec {
+                key: "ntp_udp".to_owned(),
+                max_concurrent: 2,
+                max_per_window: 10,
+                window_ms: 60_000,
+            },
+        ],
+        entries: vec![
+            // --- Kalshi ---
+            PlanEntry {
+                id: "kalshi_ws_core".to_owned(),
+                origin: "kalshi".to_owned(),
+                channel: "kalshi/ws/v2:core".to_owned(),
+                form: StreamForm::NumberedPerSubscription,
+                transport: TransportKind::WebSocketTls,
+                endpoint: "wss://api.elections.kalshi.com/trade-api/ws/v2".to_owned(),
+                connect_addr: "api.elections.kalshi.com:443".to_owned(),
+                server_name: "api.elections.kalshi.com".to_owned(),
+                allowance_key: "kalshi_ws".to_owned(),
+                authority: EntryAuthority::ReadOnly {
+                    account: "kalshi-read".to_owned(),
+                },
+                root_rule: RootRule::Whole,
+                silence_timeout_ms: 35_000,
+                refresh_every_secs: None,
+                max_subjects_per_connection: None,
+            },
+            PlanEntry {
+                id: "kalshi_ws_ob_cohort".to_owned(),
+                origin: "kalshi".to_owned(),
+                channel: "kalshi/ws/v2:orderbook_delta".to_owned(),
+                form: StreamForm::NumberedPerSubscription,
+                transport: TransportKind::WebSocketTls,
+                endpoint: "wss://api.elections.kalshi.com/trade-api/ws/v2".to_owned(),
+                connect_addr: "api.elections.kalshi.com:443".to_owned(),
+                server_name: "api.elections.kalshi.com".to_owned(),
+                allowance_key: "kalshi_ws".to_owned(),
+                authority: EntryAuthority::ReadOnly {
+                    account: "kalshi-read".to_owned(),
+                },
+                root_rule: RootRule::HashMod {
+                    key_domain: "kalshi:event_ticker".to_owned(),
+                    modulus: 40,
+                    remainder: 0,
+                },
+                silence_timeout_ms: 35_000,
+                refresh_every_secs: None,
+                max_subjects_per_connection: Some(25_000),
+            },
+            PlanEntry {
+                id: "kalshi_ws_mve_lifecycle".to_owned(),
+                origin: "kalshi".to_owned(),
+                channel: "kalshi/ws/v2:multivariate_market_lifecycle".to_owned(),
+                form: StreamForm::NumberedPerSubscription,
+                transport: TransportKind::WebSocketTls,
+                endpoint: "wss://api.elections.kalshi.com/trade-api/ws/v2".to_owned(),
+                connect_addr: "api.elections.kalshi.com:443".to_owned(),
+                server_name: "api.elections.kalshi.com".to_owned(),
+                allowance_key: "kalshi_ws".to_owned(),
+                authority: EntryAuthority::ReadOnly {
+                    account: "kalshi-read".to_owned(),
+                },
+                root_rule: RootRule::HashMod {
+                    key_domain: "kalshi:market_ticker".to_owned(),
+                    modulus: 20,
+                    remainder: 0,
+                },
+                silence_timeout_ms: 35_000,
+                refresh_every_secs: None,
+                max_subjects_per_connection: None,
+            },
+            PlanEntry {
+                id: "kalshi_ws_communications".to_owned(),
+                origin: "kalshi".to_owned(),
+                channel: "kalshi/ws/v2:communications".to_owned(),
+                form: StreamForm::NumberedPerSubscription,
+                transport: TransportKind::WebSocketTls,
+                endpoint: "wss://api.elections.kalshi.com/trade-api/ws/v2".to_owned(),
+                connect_addr: "api.elections.kalshi.com:443".to_owned(),
+                server_name: "api.elections.kalshi.com".to_owned(),
+                allowance_key: "kalshi_ws".to_owned(),
+                authority: EntryAuthority::ReadOnly {
+                    account: "kalshi-read".to_owned(),
+                },
+                root_rule: RootRule::OriginSharded {
+                    shard_factor: 100,
+                    shard_key: 0,
+                },
+                silence_timeout_ms: 35_000,
+                refresh_every_secs: None,
+                max_subjects_per_connection: None,
+            },
+            PlanEntry {
+                id: "kalshi_rest_catalog".to_owned(),
+                origin: "kalshi".to_owned(),
+                channel: "kalshi/rest/v2:markets".to_owned(),
+                form: StreamForm::PagedRead,
+                transport: TransportKind::Http1Tls,
+                endpoint: "https://api.elections.kalshi.com/trade-api/v2/markets?limit=1000"
+                    .to_owned(),
+                connect_addr: "api.elections.kalshi.com:443".to_owned(),
+                server_name: "api.elections.kalshi.com".to_owned(),
+                allowance_key: "kalshi_rest".to_owned(),
+                authority: EntryAuthority::ReadOnly {
+                    account: "kalshi-read".to_owned(),
+                },
+                root_rule: RootRule::Whole,
+                silence_timeout_ms: 30_000,
+                refresh_every_secs: Some(21_600),
+                max_subjects_per_connection: None,
+            },
+            // --- Polymarket US ---
+            PlanEntry {
+                id: "pmus_ws_trades_and_rfq".to_owned(),
+                origin: "polymarket-us".to_owned(),
+                channel: "polymarket-us/ws:trades_and_rfq".to_owned(),
+                form: StreamForm::Unnumbered,
+                transport: TransportKind::WebSocketTls,
+                endpoint: "wss://api.polymarket.us/v1/ws/markets".to_owned(),
+                connect_addr: "api.polymarket.us:443".to_owned(),
+                server_name: "api.polymarket.us".to_owned(),
+                allowance_key: "pmus_ws".to_owned(),
+                authority: EntryAuthority::ReadOnly {
+                    account: "pmus-read".to_owned(),
+                },
+                root_rule: RootRule::Whole,
+                silence_timeout_ms: 60_000,
+                refresh_every_secs: None,
+                max_subjects_per_connection: None,
+            },
+            PlanEntry {
+                id: "pmus_ws_combo_uniform_sample".to_owned(),
+                origin: "polymarket-us".to_owned(),
+                channel: "polymarket-us/ws/markets:leg-books-uniform".to_owned(),
+                form: StreamForm::Unnumbered,
+                transport: TransportKind::WebSocketTls,
+                endpoint: "wss://api.polymarket.us/v1/ws/markets".to_owned(),
+                connect_addr: "api.polymarket.us:443".to_owned(),
+                server_name: "api.polymarket.us".to_owned(),
+                allowance_key: "pmus_ws".to_owned(),
+                authority: EntryAuthority::ReadOnly {
+                    account: "pmus-read".to_owned(),
+                },
+                root_rule: RootRule::HashMod {
+                    key_domain: "pmus:combo_symbol".to_owned(),
+                    modulus: 2_000,
+                    remainder: 0,
+                },
+                silence_timeout_ms: 60_000,
+                refresh_every_secs: None,
+                max_subjects_per_connection: Some(1_000),
+            },
+            PlanEntry {
+                id: "pmus_ws_chosen_leg_set".to_owned(),
+                origin: "polymarket-us".to_owned(),
+                channel: "polymarket-us/ws/markets:leg-books-chosen".to_owned(),
+                form: StreamForm::Unnumbered,
+                transport: TransportKind::WebSocketTls,
+                endpoint: "wss://api.polymarket.us/v1/ws/markets".to_owned(),
+                connect_addr: "api.polymarket.us:443".to_owned(),
+                server_name: "api.polymarket.us".to_owned(),
+                allowance_key: "pmus_ws".to_owned(),
+                authority: EntryAuthority::ReadOnly {
+                    account: "pmus-read".to_owned(),
+                },
+                root_rule: RootRule::ChosenLegSet {
+                    size_k: 1_000,
+                    lookback_secs: 3_600,
+                    cadence_secs: 900,
+                    signal: ChosenSetSignal::PrintsOnly,
+                },
+                silence_timeout_ms: 60_000,
+                refresh_every_secs: None,
+                max_subjects_per_connection: Some(1_000),
+            },
+            // --- IBKR (Paper Read-Only + Public ForecastEx S3 & CME FTP) ---
+            PlanEntry {
+                id: "ibkr_tws_l1".to_owned(),
+                origin: "ibkr".to_owned(),
+                channel: "ibkr/tws/v187:market_data".to_owned(),
+                form: StreamForm::RequestScopedCallbacks,
+                transport: TransportKind::TwsTcp,
+                endpoint: "tws://127.0.0.1:4001".to_owned(),
+                connect_addr: "127.0.0.1:4001".to_owned(),
+                server_name: "127.0.0.1".to_owned(),
+                allowance_key: "ibkr_tws_lines".to_owned(),
+                authority: EntryAuthority::ReadOnly {
+                    account: "DUR416015".to_owned(),
+                },
+                root_rule: RootRule::Whole,
+                silence_timeout_ms: 60_000,
+                refresh_every_secs: None,
+                max_subjects_per_connection: Some(90),
+            },
+            PlanEntry {
+                id: "ibkr_tws_forecastx_l2_rotator".to_owned(),
+                origin: "ibkr".to_owned(),
+                channel: "ibkr/tws/v187:market_depth".to_owned(),
+                form: StreamForm::RequestScopedCallbacks,
+                transport: TransportKind::TwsTcp,
+                endpoint: "tws://127.0.0.1:4001".to_owned(),
+                connect_addr: "127.0.0.1:4001".to_owned(),
+                server_name: "127.0.0.1".to_owned(),
+                allowance_key: "ibkr_tws_depth".to_owned(),
+                authority: EntryAuthority::ReadOnly {
+                    account: "DUR416015".to_owned(),
+                },
+                root_rule: RootRule::RotatingSlots {
+                    max_slots: 3,
+                    dwell_secs: 60,
+                },
+                silence_timeout_ms: 60_000,
+                refresh_every_secs: None,
+                max_subjects_per_connection: Some(3),
+            },
+            PlanEntry {
+                id: "forecastex_s3_catalog".to_owned(),
+                origin: "forecastex".to_owned(),
+                channel: "forecastex/s3:daily_prices".to_owned(),
+                form: StreamForm::Document,
+                transport: TransportKind::Http1Tls,
+                endpoint:
+                    "https://forecastex-public-data.s3.amazonaws.com/?list-type=2&prefix=prices/"
+                        .to_owned(),
+                connect_addr: "forecastex-public-data.s3.amazonaws.com:443".to_owned(),
+                server_name: "forecastex-public-data.s3.amazonaws.com".to_owned(),
+                allowance_key: "public_catalog".to_owned(),
+                authority: EntryAuthority::ReadOnly {
+                    account: "public".to_owned(),
+                },
+                root_rule: RootRule::Whole,
+                silence_timeout_ms: 30_000,
+                refresh_every_secs: Some(43_200),
+                max_subjects_per_connection: None,
+            },
+            PlanEntry {
+                id: "cme_ftp_event_contracts".to_owned(),
+                origin: "cme".to_owned(),
+                channel: "cme/ftp:event_contracts".to_owned(),
+                form: StreamForm::Document,
+                transport: TransportKind::FtpPassive,
+                endpoint: "ftp://ftp.cmegroup.com/fprf/csv/".to_owned(),
+                connect_addr: "ftp.cmegroup.com:21".to_owned(),
+                server_name: "ftp.cmegroup.com".to_owned(),
+                allowance_key: "public_catalog".to_owned(),
+                authority: EntryAuthority::ReadOnly {
+                    account: "anonymous".to_owned(),
+                },
+                root_rule: RootRule::Whole,
+                silence_timeout_ms: 30_000,
+                refresh_every_secs: Some(86_400),
+                max_subjects_per_connection: None,
+            },
+            // --- Coinbase Advanced (CDE Regulated Futures + USD Spot) ---
+            PlanEntry {
+                id: "coinbase_ws_cde_and_spot_batch".to_owned(),
+                origin: "coinbase".to_owned(),
+                channel: "coinbase/ws:cde_and_spot".to_owned(),
+                form: StreamForm::NumberedPerConnection,
+                transport: TransportKind::WebSocketTls,
+                endpoint: "wss://advanced-trade-ws.coinbase.com/".to_owned(),
+                connect_addr: "advanced-trade-ws.coinbase.com:443".to_owned(),
+                server_name: "advanced-trade-ws.coinbase.com".to_owned(),
+                allowance_key: "coinbase_ws".to_owned(),
+                authority: EntryAuthority::ReadOnly {
+                    account: "coinbase-public".to_owned(),
+                },
+                root_rule: RootRule::Whole,
+                silence_timeout_ms: 15_000,
+                refresh_every_secs: None,
+                max_subjects_per_connection: None,
+            },
+            PlanEntry {
+                id: "coinbase_ws_l2_cohort".to_owned(),
+                origin: "coinbase".to_owned(),
+                channel: "coinbase/ws:level2".to_owned(),
+                form: StreamForm::NumberedPerConnection,
+                transport: TransportKind::WebSocketTls,
+                endpoint: "wss://advanced-trade-ws.coinbase.com/".to_owned(),
+                connect_addr: "advanced-trade-ws.coinbase.com:443".to_owned(),
+                server_name: "advanced-trade-ws.coinbase.com".to_owned(),
+                allowance_key: "coinbase_ws".to_owned(),
+                authority: EntryAuthority::ReadOnly {
+                    account: "coinbase-public".to_owned(),
+                },
+                root_rule: RootRule::HashMod {
+                    key_domain: "coinbase:product_root".to_owned(),
+                    modulus: 20,
+                    remainder: 0,
+                },
+                silence_timeout_ms: 15_000,
+                refresh_every_secs: None,
+                max_subjects_per_connection: Some(25),
+            },
+            // --- Time Authority (NTPv4) ---
+            PlanEntry {
+                id: "ntp_cloudflare".to_owned(),
+                origin: "time.cloudflare.com".to_owned(),
+                channel: "ntp/v4:offset".to_owned(),
+                form: StreamForm::Document,
+                transport: TransportKind::NtpUdp,
+                endpoint: "ntp://time.cloudflare.com:123".to_owned(),
+                connect_addr: "time.cloudflare.com:123".to_owned(),
+                server_name: "time.cloudflare.com".to_owned(),
+                allowance_key: "ntp_udp".to_owned(),
+                authority: EntryAuthority::ReadOnly {
+                    account: "public".to_owned(),
+                },
+                root_rule: RootRule::Whole,
+                silence_timeout_ms: 5_000,
+                refresh_every_secs: Some(300),
+                max_subjects_per_connection: None,
+            },
+        ],
+    }
+}
+
+// --- CLI Entrypoints -----------------------------------------------------------------------------
+
+pub fn cli_print_default_plan() -> ExitCode {
+    let plan = default_4venue_plan();
+    match plan.canonical_bytes_and_digest() {
+        Ok((bytes, _digest)) => match String::from_utf8(bytes) {
+            Ok(text) => {
+                println!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("utf8 error: {err}");
+                ExitCode::from(1)
+            }
+        },
+        Err(err) => {
+            eprintln!("{err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+pub fn cli_check_plan(path: &Path) -> ExitCode {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("{}: {err}", path.display());
+            return ExitCode::from(2);
+        }
+    };
+    match CapturePlan::parse_json(&bytes) {
+        Ok((plan, digest)) => {
+            println!(
+                "valid plan v{} | rows={} | entries={} | allowances={} | chain={:?} | digest={digest}",
+                plan.plan_version,
+                plan.rows_version,
+                plan.entries.len(),
+                plan.allowances.len(),
+                plan.divisibility_chain
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}: {err}", path.display());
+            ExitCode::from(1)
+        }
+    }
+}
+
+pub fn cli_verify_replay(tape_dir: &Path) -> ExitCode {
+    let recovered = match Supervisor::recover_from_tape(tape_dir) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("recover {}: {err}", tape_dir.display());
+            return ExitCode::from(1);
+        }
+    };
+    let policy = PlanPolicy::new(recovered.plan().clone());
+    match replay_verify(tape_dir, &policy) {
+        Ok(report) => {
+            println!(
+                "replay {}: records={} acts_checked={} mismatches={}",
+                tape_dir.display(),
+                report.records_read,
+                report.acts_checked,
+                report.mismatches.len()
+            );
+            for mismatch in &report.mismatches {
+                eprintln!("  mismatch: {mismatch:?}");
+            }
+            if report.mismatches.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Err(err) => {
+            eprintln!("replay {}: {err}", tape_dir.display());
+            ExitCode::from(1)
+        }
+    }
+}
+
+pub fn cli_record(plan_path: &Path, tape_dir: &Path, seconds: Option<u64>) -> ExitCode {
+    let bytes = match fs::read(plan_path) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("{}: {err}", plan_path.display());
+            return ExitCode::from(2);
+        }
+    };
+    let (plan, digest) = match CapturePlan::parse_json(&bytes) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("{}: {err}", plan_path.display());
+            return ExitCode::from(2);
+        }
+    };
+    let mut runtime = match RecordRuntime::live() {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("runtime init: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    runtime.max_duration = seconds.map(Duration::from_secs);
+    match run_record_session(plan, bytes, digest, tape_dir, runtime) {
+        Ok(summary) => {
+            println!(
+                "desk record stopped ({}) | cut={} | acts={} | disk_floor={} | tape_shut={}",
+                summary.stop_reason,
+                summary.final_cut_next.0,
+                summary.acts_issued,
+                summary.stopped_on_disk_floor,
+                summary.tape_shut_seen
+            );
+            if summary.tape_shut_seen {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(err) => {
+            eprintln!("desk record failed: {err}");
+            ExitCode::from(1)
+        }
+    }
+}

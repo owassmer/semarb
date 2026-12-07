@@ -25,7 +25,7 @@ use std::net::TcpStream;
 use std::time::Duration;
 
 use tape::receipt::{Clock, Receipt, Shut, Stream};
-use tape::record::{Frame, Stamp, Why};
+use tape::record::{Frame, Seq, Stamp, StreamId, Why};
 
 use crate::backlog::{socket_pending_bytes, BacklogTracker};
 use crate::encoding::{Endpoints, PartialUnit};
@@ -87,6 +87,8 @@ pub struct Connection {
     pos: usize,
     max_unit_bytes: usize,
     endpoints: Endpoints,
+    last_sent_seq: Option<Seq>,
+    last_received_seq: Option<Seq>,
 }
 
 impl Connection {
@@ -158,6 +160,8 @@ impl Connection {
             pos: 0,
             max_unit_bytes,
             endpoints,
+            last_sent_seq: None,
+            last_received_seq: None,
         };
 
         if let Err(err) = conn
@@ -175,6 +179,18 @@ impl Connection {
 
     pub fn endpoints(&self) -> &Endpoints {
         &self.endpoints
+    }
+
+    pub fn stream_id(&self) -> Option<StreamId> {
+        self.stream.as_ref().map(Stream::name)
+    }
+
+    pub fn last_sent_seq(&self) -> Option<Seq> {
+        self.last_sent_seq
+    }
+
+    pub fn last_received_seq(&self) -> Option<Seq> {
+        self.last_received_seq
     }
 
     pub fn wait(&self, poll: &WakeablePoll, timeout: Option<Duration>) -> io::Result<Ready> {
@@ -322,21 +338,23 @@ impl Connection {
         }
     }
 
-    fn record_sent(&self, kind: u8, bytes: Vec<u8>, at: Stamp) -> Result<(), Shut> {
+    fn record_sent(&mut self, kind: u8, bytes: Vec<u8>, at: Stamp) -> Result<(), Shut> {
         if let Some(stream) = &self.stream {
-            stream.sent(Frame { kind, bytes }, at)?;
+            let seq = stream.sent(Frame { kind, bytes }, at)?;
+            self.last_sent_seq = Some(seq);
         }
         Ok(())
     }
 
-    fn record_received(&self, kind: u8, bytes: Vec<u8>, at: Stamp) -> Result<(), Shut> {
+    fn record_received(&mut self, kind: u8, bytes: Vec<u8>, at: Stamp) -> Result<(), Shut> {
         if let Some(stream) = &self.stream {
-            stream.received(Frame { kind, bytes }, at)?;
+            let seq = stream.received(Frame { kind, bytes }, at)?;
+            self.last_received_seq = Some(seq);
         }
         Ok(())
     }
 
-    fn record_partial(&self, reason: &str, observed: Vec<u8>) -> Result<(), Shut> {
+    fn record_partial(&mut self, reason: &str, observed: Vec<u8>) -> Result<(), Shut> {
         let partial = PartialUnit {
             reason: reason.to_owned(),
             observed,
