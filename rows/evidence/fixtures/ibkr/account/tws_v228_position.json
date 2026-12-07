@@ -1,0 +1,21 @@
+{
+  "fixture_id": "ibkr/account/tws_v228_position",
+  "origin": "ibkr",
+  "channel": "ibkr/tws-api",
+  "encoding": "tws_proto",
+  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
+  "source_ref": "interactivebrokers.github.io/tws-api/positions.html (TWS v228 canonicalMsgId=61 Position)",
+  "coordinate_basis": "IBKR TWS v228 Position attestation protobuf frame",
+  "payload_len": 42,
+  "payload_sha256": "42839c80df95cebdc3e6e7732b26af749f77a53d7d9f9d2a3043c354e5c193f6",
+  "payload_b64": "AAABBQoJRFVSNDE2MDE1Eg0Ih9yb5gISBUNGQlRDGgE1IVK4HoXrUeA/",
+  "decoded_wire_fields": {
+    "handshake": false,
+    "wireMsgId": 261,
+    "canonicalMsgId": 61,
+    "isProtobuf": true,
+    "account": "DUR416015",
+    "conId": 751234567,
+    "position": "5"
+  }
+}

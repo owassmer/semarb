@@ -1,0 +1,33 @@
+{
+  "fixture_id": "kalshi/account/ws_user_order",
+  "origin": "kalshi",
+  "channel": "kalshi/trade-api/ws/v2",
+  "encoding": "json",
+  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
+  "source_ref": "docs.kalshi.com/websockets/user-orders.md (archived primary AsyncAPI example)",
+  "coordinate_basis": "Kalshi authenticated WS user_order lifecycle frame",
+  "payload": {
+    "type": "user_order",
+    "sending_ts_ms": 1669149841234,
+    "sid": 22,
+    "msg": {
+      "order_id": "ee587a1c-8b87-4dcf-b721-9f6f790619fa",
+      "user_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+      "ticker": "FED-23DEC-T3.00",
+      "exchange_index": 2,
+      "status": "resting",
+      "side": "yes",
+      "is_yes": true,
+      "outcome_side": "yes",
+      "book_side": "bid",
+      "yes_price_dollars": "0.3500",
+      "fill_count_fp": "0.00",
+      "remaining_count_fp": "10.00",
+      "initial_count_fp": "10.00",
+      "taker_fill_cost_dollars": "0.000000",
+      "maker_fill_cost_dollars": "0.000000",
+      "taker_fees_dollars": "0.000000",
+      "maker_fees_dollars": "0.000000"
+    }
+  }
+}

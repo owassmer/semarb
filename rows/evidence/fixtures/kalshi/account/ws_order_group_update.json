@@ -1,0 +1,21 @@
+{
+  "fixture_id": "kalshi/account/ws_order_group_update",
+  "origin": "kalshi",
+  "channel": "kalshi/trade-api/ws/v2",
+  "encoding": "json",
+  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
+  "source_ref": "docs.kalshi.com/websockets/order-group-updates.md (archived primary AsyncAPI example)",
+  "coordinate_basis": "Kalshi authenticated WS order_group_updates rolling-limit entitlement frame",
+  "payload": {
+    "type": "order_group_updates",
+    "sending_ts_ms": 1733047200123,
+    "sid": 21,
+    "seq": 7,
+    "msg": {
+      "event_type": "limit_updated",
+      "order_group_id": "og_123",
+      "contracts_limit_fp": "150.00",
+      "ts_ms": 1733047200000
+    }
+  }
+}

@@ -7,7 +7,7 @@
     "lean/SemArb/SpecTests.lean"
   ],
   "schemaVersion": 1,
-  "generatedUtc": "2026-12-07T06:56:51.884614+00:00",
+  "generatedUtc": "2026-12-07T17:10:00.333426+00:00",
   "parties": [
     {
       "party": {
@@ -128,6 +128,66 @@
         "kind": "legalPerson"
       },
       "name": "Owen (account principal & mandate issuer)"
+    },
+    {
+      "party": {
+        "registry": "party",
+        "code": "nws"
+      },
+      "kind": {
+        "kind": "legalPerson"
+      },
+      "name": "NOAA National Weather Service"
+    },
+    {
+      "party": {
+        "registry": "party",
+        "code": "sec_edgar"
+      },
+      "kind": {
+        "kind": "legalPerson"
+      },
+      "name": "U.S. Securities and Exchange Commission (EDGAR)"
+    },
+    {
+      "party": {
+        "registry": "party",
+        "code": "bls"
+      },
+      "kind": {
+        "kind": "legalPerson"
+      },
+      "name": "U.S. Bureau of Labor Statistics"
+    },
+    {
+      "party": {
+        "registry": "party",
+        "code": "pyth"
+      },
+      "kind": {
+        "kind": "legalPerson"
+      },
+      "name": "Pyth Data Association"
+    },
+    {
+      "party": {
+        "registry": "party",
+        "code": "chainlink"
+      },
+      "kind": {
+        "kind": "legalPerson"
+      },
+      "name": "Chainlink Labs (Data Streams)"
+    },
+    {
+      "party": {
+        "registry": "party",
+        "code": "bison_reader"
+      },
+      "kind": {
+        "kind": "legalPerson"
+      },
+      "name": "Decision Model Reader (bison-1 / Gemma 4 31B)"
     }
   ],
   "assets": [
@@ -328,6 +388,102 @@
       "clock": {
         "registry": "clock",
         "code": "cfbenchmarks_utc"
+      },
+      "scale": {
+        "kind": "utc"
+      },
+      "precision": {
+        "stepNs": 1000000
+      }
+    },
+    {
+      "clock": {
+        "registry": "clock",
+        "code": "kalshi_matching_engine"
+      },
+      "scale": {
+        "kind": "utc"
+      },
+      "precision": {
+        "stepNs": 1000000
+      }
+    },
+    {
+      "clock": {
+        "registry": "clock",
+        "code": "cloudflare_ntp_utc"
+      },
+      "scale": {
+        "kind": "utc"
+      },
+      "precision": {
+        "stepNs": 1
+      }
+    },
+    {
+      "clock": {
+        "registry": "clock",
+        "code": "nws_observation_utc"
+      },
+      "scale": {
+        "kind": "utc"
+      },
+      "precision": {
+        "stepNs": 1000000000
+      }
+    },
+    {
+      "clock": {
+        "registry": "clock",
+        "code": "sec_filing_date_utc"
+      },
+      "scale": {
+        "kind": "utc"
+      },
+      "precision": {
+        "stepNs": 86400000000000
+      }
+    },
+    {
+      "clock": {
+        "registry": "clock",
+        "code": "bls_release_utc"
+      },
+      "scale": {
+        "kind": "utc"
+      },
+      "precision": {
+        "stepNs": 1000000
+      }
+    },
+    {
+      "clock": {
+        "registry": "clock",
+        "code": "pyth_publish_utc"
+      },
+      "scale": {
+        "kind": "utc"
+      },
+      "precision": {
+        "stepNs": 1000000000
+      }
+    },
+    {
+      "clock": {
+        "registry": "clock",
+        "code": "chainlink_streams_utc"
+      },
+      "scale": {
+        "kind": "utc"
+      },
+      "precision": {
+        "stepNs": 1000000000
+      }
+    },
+    {
+      "clock": {
+        "registry": "clock",
+        "code": "bison_reply_utc"
       },
       "scale": {
         "kind": "utc"
@@ -648,7 +804,33 @@
               "den": 1
             }
           },
-          "spawns": null
+          "spawns": null,
+          "wireBinding": {
+            "transport": "http1_tls",
+            "httpMethod": "POST",
+            "twsMsgKind": null,
+            "pathTemplate": "/trade-api/v2/portfolio/events/orders",
+            "normalizedOp": "create",
+            "writesLog": true,
+            "retryOnIndeterminateWrite": false,
+            "idempotencyField": "client_order_id",
+            "priceGridSource": "kalshi.rest.market_catalog:price_ranges",
+            "qtyGridSource": "kalshi.rest.market_catalog:fractional_trading_enabled",
+            "accountShardField": "exchange_index",
+            "bindingPassage": {
+              "version": {
+                "source": {
+                  "registry": "source",
+                  "code": "kalshi_rest_create_order_v2"
+                },
+                "digest": "5971c797b0ffaf00ac4a9e3d678d2bb19d1b8202e89a8050b99ab9e8c461f514"
+              },
+              "span": {
+                "start": 2458,
+                "stop": 2958
+              }
+            }
+          }
         },
         {
           "step": {
@@ -675,7 +857,123 @@
               "den": 1
             }
           },
-          "spawns": null
+          "spawns": null,
+          "wireBinding": {
+            "transport": "http1_tls",
+            "httpMethod": "DELETE",
+            "twsMsgKind": null,
+            "pathTemplate": "/trade-api/v2/portfolio/events/orders/{order_id}",
+            "normalizedOp": "cancel",
+            "writesLog": true,
+            "retryOnIndeterminateWrite": false,
+            "idempotencyField": "order_id",
+            "priceGridSource": null,
+            "qtyGridSource": null,
+            "accountShardField": "exchange_index",
+            "bindingPassage": {
+              "version": {
+                "source": {
+                  "registry": "source",
+                  "code": "kalshi_rest_cancel_order_v2"
+                },
+                "digest": "292e394b904de173215c2cefee407f3606c3e7d9072cdddf073a990dd56415c1"
+              },
+              "span": {
+                "start": 2673,
+                "stop": 3173
+              }
+            }
+          }
+        },
+        {
+          "step": {
+            "registry": "step",
+            "code": "amend_order"
+          },
+          "fromState": {
+            "registry": "state",
+            "code": "resting"
+          },
+          "toState": {
+            "registry": "state",
+            "code": "resting"
+          },
+          "senderRole": {
+            "registry": "role",
+            "code": "participant"
+          },
+          "fields": [
+            {
+              "name": "price",
+              "unit": {
+                "numerator": {
+                  "kind": "asset",
+                  "asset": {
+                    "registry": "asset",
+                    "code": "USD"
+                  }
+                },
+                "denominator": {
+                  "kind": "contracts"
+                },
+                "scale": {
+                  "num": 1,
+                  "den": 10000
+                }
+              },
+              "origin": "stated",
+              "required": true
+            },
+            {
+              "name": "count",
+              "unit": {
+                "numerator": {
+                  "kind": "contracts"
+                },
+                "denominator": null,
+                "scale": {
+                  "num": 1,
+                  "den": 100
+                }
+              },
+              "origin": "stated",
+              "required": true
+            }
+          ],
+          "validity": {
+            "kind": "const",
+            "value": {
+              "num": 1,
+              "den": 1
+            }
+          },
+          "spawns": null,
+          "wireBinding": {
+            "transport": "http1_tls",
+            "httpMethod": "POST",
+            "twsMsgKind": null,
+            "pathTemplate": "/trade-api/v2/portfolio/events/orders/{order_id}/amend",
+            "normalizedOp": "modify",
+            "writesLog": true,
+            "retryOnIndeterminateWrite": false,
+            "idempotencyField": "client_order_id",
+            "priceGridSource": "kalshi.rest.market_catalog:price_ranges",
+            "qtyGridSource": "kalshi.rest.market_catalog:fractional_trading_enabled",
+            "accountShardField": "exchange_index",
+            "bindingPassage": {
+              "version": {
+                "source": {
+                  "registry": "source",
+                  "code": "kalshi_rest_amend_order_v2"
+                },
+                "digest": "5590a808118558eeeeaec67ef0af1318ba607e041a19ff6cdfa76c805b744c8c"
+              },
+              "span": {
+                "start": 2491,
+                "stop": 2991
+              }
+            }
+          }
         }
       ],
       "priority": "priceTime",
@@ -810,7 +1108,33 @@
               "den": 1
             }
           },
-          "spawns": null
+          "spawns": null,
+          "wireBinding": {
+            "transport": "http1_tls",
+            "httpMethod": "POST",
+            "twsMsgKind": null,
+            "pathTemplate": "/trade-api/v2/communications/quotes",
+            "normalizedOp": "create",
+            "writesLog": true,
+            "retryOnIndeterminateWrite": false,
+            "idempotencyField": "rfq_id",
+            "priceGridSource": "kalshi.rest.market_catalog:price_ranges",
+            "qtyGridSource": "kalshi.rest.market_catalog:fractional_trading_enabled",
+            "accountShardField": "subaccount",
+            "bindingPassage": {
+              "version": {
+                "source": {
+                  "registry": "source",
+                  "code": "kalshi_rfqs_guide"
+                },
+                "digest": "5d473ad1972bc6e088e49880d424c51afb8bb22fd9395569f5ac0e4c4dc07256"
+              },
+              "span": {
+                "start": 11375,
+                "stop": 11825
+              }
+            }
+          }
         },
         {
           "step": {
@@ -837,7 +1161,33 @@
               "den": 1
             }
           },
-          "spawns": null
+          "spawns": null,
+          "wireBinding": {
+            "transport": "http1_tls",
+            "httpMethod": "PUT",
+            "twsMsgKind": null,
+            "pathTemplate": "/trade-api/v2/communications/quotes/{quote_id}/confirm",
+            "normalizedOp": "confirm",
+            "writesLog": true,
+            "retryOnIndeterminateWrite": false,
+            "idempotencyField": "quote_id",
+            "priceGridSource": null,
+            "qtyGridSource": null,
+            "accountShardField": "subaccount",
+            "bindingPassage": {
+              "version": {
+                "source": {
+                  "registry": "source",
+                  "code": "kalshi_rfqs_guide"
+                },
+                "digest": "5d473ad1972bc6e088e49880d424c51afb8bb22fd9395569f5ac0e4c4dc07256"
+              },
+              "span": {
+                "start": 480,
+                "stop": 930
+              }
+            }
+          }
         }
       ],
       "priority": "rfqSelection",
@@ -953,7 +1303,33 @@
               "den": 1
             }
           },
-          "spawns": null
+          "spawns": null,
+          "wireBinding": {
+            "transport": "http1_tls",
+            "httpMethod": "POST",
+            "twsMsgKind": null,
+            "pathTemplate": "/v1/orders",
+            "normalizedOp": "create",
+            "writesLog": true,
+            "retryOnIndeterminateWrite": false,
+            "idempotencyField": "clientOrderId",
+            "priceGridSource": "pmus.rest.markets_catalog:priceTick",
+            "qtyGridSource": "pmus.rest.markets_catalog:quantityIncrement",
+            "accountShardField": null,
+            "bindingPassage": {
+              "version": {
+                "source": {
+                  "registry": "source",
+                  "code": "pmus_orders_openapi"
+                },
+                "digest": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007"
+              },
+              "span": {
+                "start": 469,
+                "stop": 969
+              }
+            }
+          }
         },
         {
           "step": {
@@ -1002,7 +1378,33 @@
               "den": 1
             }
           },
-          "spawns": null
+          "spawns": null,
+          "wireBinding": {
+            "transport": "http1_tls",
+            "httpMethod": "POST",
+            "twsMsgKind": null,
+            "pathTemplate": "/v1/order/{orderId}/modify",
+            "normalizedOp": "modify",
+            "writesLog": true,
+            "retryOnIndeterminateWrite": false,
+            "idempotencyField": "orderId",
+            "priceGridSource": "pmus.rest.markets_catalog:priceTick",
+            "qtyGridSource": "pmus.rest.markets_catalog:quantityIncrement",
+            "accountShardField": null,
+            "bindingPassage": {
+              "version": {
+                "source": {
+                  "registry": "source",
+                  "code": "pmus_orders_openapi"
+                },
+                "digest": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007"
+              },
+              "span": {
+                "start": 12014,
+                "stop": 12514
+              }
+            }
+          }
         },
         {
           "step": {
@@ -1029,7 +1431,120 @@
               "den": 1
             }
           },
-          "spawns": null
+          "spawns": null,
+          "wireBinding": {
+            "transport": "http1_tls",
+            "httpMethod": "POST",
+            "twsMsgKind": null,
+            "pathTemplate": "/v1/order/{orderId}/cancel",
+            "normalizedOp": "cancel",
+            "writesLog": true,
+            "retryOnIndeterminateWrite": false,
+            "idempotencyField": "orderId",
+            "priceGridSource": null,
+            "qtyGridSource": null,
+            "accountShardField": null,
+            "bindingPassage": {
+              "version": {
+                "source": {
+                  "registry": "source",
+                  "code": "pmus_orders_openapi"
+                },
+                "digest": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007"
+              },
+              "span": {
+                "start": 10496,
+                "stop": 10996
+              }
+            }
+          }
+        },
+        {
+          "step": {
+            "registry": "step",
+            "code": "preview_order"
+          },
+          "fromState": null,
+          "toState": {
+            "registry": "state",
+            "code": "open"
+          },
+          "senderRole": {
+            "registry": "role",
+            "code": "participant"
+          },
+          "fields": [
+            {
+              "name": "price",
+              "unit": {
+                "numerator": {
+                  "kind": "asset",
+                  "asset": {
+                    "registry": "asset",
+                    "code": "USD"
+                  }
+                },
+                "denominator": {
+                  "kind": "contracts"
+                },
+                "scale": {
+                  "num": 1,
+                  "den": 10000
+                }
+              },
+              "origin": "stated",
+              "required": true
+            },
+            {
+              "name": "quantity",
+              "unit": {
+                "numerator": {
+                  "kind": "contracts"
+                },
+                "denominator": null,
+                "scale": {
+                  "num": 1,
+                  "den": 100
+                }
+              },
+              "origin": "stated",
+              "required": true
+            }
+          ],
+          "validity": {
+            "kind": "const",
+            "value": {
+              "num": 1,
+              "den": 1
+            }
+          },
+          "spawns": null,
+          "wireBinding": {
+            "transport": "http1_tls",
+            "httpMethod": "POST",
+            "twsMsgKind": null,
+            "pathTemplate": "/v1/order/preview",
+            "normalizedOp": "preview",
+            "writesLog": false,
+            "retryOnIndeterminateWrite": true,
+            "idempotencyField": null,
+            "priceGridSource": "pmus.rest.markets_catalog:priceTick",
+            "qtyGridSource": "pmus.rest.markets_catalog:quantityIncrement",
+            "accountShardField": null,
+            "bindingPassage": {
+              "version": {
+                "source": {
+                  "registry": "source",
+                  "code": "pmus_orders_openapi"
+                },
+                "digest": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007"
+              },
+              "span": {
+                "start": 13595,
+                "stop": 14095
+              }
+            }
+          }
         }
       ],
       "priority": "priceTime",
@@ -1192,7 +1707,33 @@
               "den": 1
             }
           },
-          "spawns": null
+          "spawns": null,
+          "wireBinding": {
+            "transport": "http1_tls",
+            "httpMethod": "POST",
+            "twsMsgKind": null,
+            "pathTemplate": "/v1/rfqs/quotes",
+            "normalizedOp": "create",
+            "writesLog": true,
+            "retryOnIndeterminateWrite": false,
+            "idempotencyField": "rfqId",
+            "priceGridSource": "pmus.ws_private.rfq_created:tickSize",
+            "qtyGridSource": "pmus.ws_private.rfq_created:qtyDecimal",
+            "accountShardField": null,
+            "bindingPassage": {
+              "version": {
+                "source": {
+                  "registry": "source",
+                  "code": "pmus_ws_private"
+                },
+                "digest": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46"
+              },
+              "span": {
+                "start": 5959,
+                "stop": 6409
+              }
+            }
+          }
         },
         {
           "step": {
@@ -1228,6 +1769,32 @@
               "registry": "step",
               "code": "create_order"
             }
+          },
+          "wireBinding": {
+            "transport": "http1_tls",
+            "httpMethod": "POST",
+            "twsMsgKind": null,
+            "pathTemplate": "/v1/rfqs/quotes/{quoteId}/confirm",
+            "normalizedOp": "confirm",
+            "writesLog": true,
+            "retryOnIndeterminateWrite": false,
+            "idempotencyField": "quoteId",
+            "priceGridSource": null,
+            "qtyGridSource": null,
+            "accountShardField": null,
+            "bindingPassage": {
+              "version": {
+                "source": {
+                  "registry": "source",
+                  "code": "pmus_ws_private"
+                },
+                "digest": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46"
+              },
+              "span": {
+                "start": 6615,
+                "stop": 7065
+              }
+            }
           }
         },
         {
@@ -1255,7 +1822,33 @@
               "den": 1
             }
           },
-          "spawns": null
+          "spawns": null,
+          "wireBinding": {
+            "transport": "http1_tls",
+            "httpMethod": "DELETE",
+            "twsMsgKind": null,
+            "pathTemplate": "/v1/rfqs/quotes/{quoteId}",
+            "normalizedOp": "cancel",
+            "writesLog": true,
+            "retryOnIndeterminateWrite": false,
+            "idempotencyField": "quoteId",
+            "priceGridSource": null,
+            "qtyGridSource": null,
+            "accountShardField": null,
+            "bindingPassage": {
+              "version": {
+                "source": {
+                  "registry": "source",
+                  "code": "pmus_ws_private"
+                },
+                "digest": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46"
+              },
+              "span": {
+                "start": 6041,
+                "stop": 6491
+              }
+            }
+          }
         }
       ],
       "priority": "rfqSelection",
@@ -1371,7 +1964,86 @@
               "den": 1
             }
           },
-          "spawns": null
+          "spawns": null,
+          "wireBinding": {
+            "transport": "tws_tcp",
+            "httpMethod": null,
+            "twsMsgKind": "placeOrder",
+            "pathTemplate": null,
+            "normalizedOp": "create",
+            "writesLog": true,
+            "retryOnIndeterminateWrite": false,
+            "idempotencyField": "orderId",
+            "priceGridSource": "ibkr.tws.contract_details:minTick",
+            "qtyGridSource": "ibkr.tws.contract_details:minSize",
+            "accountShardField": "account",
+            "bindingPassage": {
+              "version": {
+                "source": {
+                  "registry": "source",
+                  "code": "ibkr_tws_order_submission"
+                },
+                "digest": "c6d29c53bb1716f53da3868a1928cdf68b01640edc62ba286ce9e3716893be85"
+              },
+              "span": {
+                "start": 7944,
+                "stop": 8394
+              }
+            }
+          }
+        },
+        {
+          "step": {
+            "registry": "step",
+            "code": "cancel_order"
+          },
+          "fromState": {
+            "registry": "state",
+            "code": "open"
+          },
+          "toState": {
+            "registry": "state",
+            "code": "canceled"
+          },
+          "senderRole": {
+            "registry": "role",
+            "code": "participant"
+          },
+          "fields": [],
+          "validity": {
+            "kind": "const",
+            "value": {
+              "num": 1,
+              "den": 1
+            }
+          },
+          "spawns": null,
+          "wireBinding": {
+            "transport": "tws_tcp",
+            "httpMethod": null,
+            "twsMsgKind": "cancelOrder",
+            "pathTemplate": null,
+            "normalizedOp": "cancel",
+            "writesLog": true,
+            "retryOnIndeterminateWrite": false,
+            "idempotencyField": "orderId",
+            "priceGridSource": null,
+            "qtyGridSource": null,
+            "accountShardField": "account",
+            "bindingPassage": {
+              "version": {
+                "source": {
+                  "registry": "source",
+                  "code": "ibkr_tws_cancel_order"
+                },
+                "digest": "30fefe7597224fc48eed646ce233cadedec1e1257ca7722e3989e8c4e34a3de2"
+              },
+              "span": {
+                "start": 6764,
+                "stop": 7214
+              }
+            }
+          }
         }
       ],
       "priority": "priceTime",
@@ -1487,7 +2159,173 @@
               "den": 1
             }
           },
-          "spawns": null
+          "spawns": null,
+          "wireBinding": {
+            "transport": "tws_tcp",
+            "httpMethod": null,
+            "twsMsgKind": "placeOrder",
+            "pathTemplate": null,
+            "normalizedOp": "create",
+            "writesLog": true,
+            "retryOnIndeterminateWrite": false,
+            "idempotencyField": "orderId",
+            "priceGridSource": "ibkr.tws.contract_details:minTick",
+            "qtyGridSource": "ibkr.tws.contract_details:minSize",
+            "accountShardField": "account",
+            "bindingPassage": {
+              "version": {
+                "source": {
+                  "registry": "source",
+                  "code": "ibkr_tws_order_submission"
+                },
+                "digest": "c6d29c53bb1716f53da3868a1928cdf68b01640edc62ba286ce9e3716893be85"
+              },
+              "span": {
+                "start": 7944,
+                "stop": 8394
+              }
+            }
+          }
+        },
+        {
+          "step": {
+            "registry": "step",
+            "code": "cancel_order"
+          },
+          "fromState": {
+            "registry": "state",
+            "code": "open"
+          },
+          "toState": {
+            "registry": "state",
+            "code": "canceled"
+          },
+          "senderRole": {
+            "registry": "role",
+            "code": "participant"
+          },
+          "fields": [],
+          "validity": {
+            "kind": "const",
+            "value": {
+              "num": 1,
+              "den": 1
+            }
+          },
+          "spawns": null,
+          "wireBinding": {
+            "transport": "tws_tcp",
+            "httpMethod": null,
+            "twsMsgKind": "cancelOrder",
+            "pathTemplate": null,
+            "normalizedOp": "cancel",
+            "writesLog": true,
+            "retryOnIndeterminateWrite": false,
+            "idempotencyField": "orderId",
+            "priceGridSource": null,
+            "qtyGridSource": null,
+            "accountShardField": "account",
+            "bindingPassage": {
+              "version": {
+                "source": {
+                  "registry": "source",
+                  "code": "ibkr_tws_cancel_order"
+                },
+                "digest": "30fefe7597224fc48eed646ce233cadedec1e1257ca7722e3989e8c4e34a3de2"
+              },
+              "span": {
+                "start": 6764,
+                "stop": 7214
+              }
+            }
+          }
+        },
+        {
+          "step": {
+            "registry": "step",
+            "code": "whatif_preview"
+          },
+          "fromState": null,
+          "toState": {
+            "registry": "state",
+            "code": "open"
+          },
+          "senderRole": {
+            "registry": "role",
+            "code": "participant"
+          },
+          "fields": [
+            {
+              "name": "limitPrice",
+              "unit": {
+                "numerator": {
+                  "kind": "asset",
+                  "asset": {
+                    "registry": "asset",
+                    "code": "USD"
+                  }
+                },
+                "denominator": {
+                  "kind": "contracts"
+                },
+                "scale": {
+                  "num": 1,
+                  "den": 10000
+                }
+              },
+              "origin": "stated",
+              "required": true
+            },
+            {
+              "name": "qty",
+              "unit": {
+                "numerator": {
+                  "kind": "contracts"
+                },
+                "denominator": null,
+                "scale": {
+                  "num": 1,
+                  "den": 1
+                }
+              },
+              "origin": "stated",
+              "required": true
+            }
+          ],
+          "validity": {
+            "kind": "const",
+            "value": {
+              "num": 1,
+              "den": 1
+            }
+          },
+          "spawns": null,
+          "wireBinding": {
+            "transport": "tws_tcp",
+            "httpMethod": null,
+            "twsMsgKind": "placeOrder:whatIf",
+            "pathTemplate": null,
+            "normalizedOp": "preview",
+            "writesLog": false,
+            "retryOnIndeterminateWrite": true,
+            "idempotencyField": "orderId",
+            "priceGridSource": "ibkr.tws.contract_details:minTick",
+            "qtyGridSource": "ibkr.tws.contract_details:minSize",
+            "accountShardField": "account",
+            "bindingPassage": {
+              "version": {
+                "source": {
+                  "registry": "source",
+                  "code": "ibkr_tws_margin"
+                },
+                "digest": "1e9d9fc61060bd13688a08f2af02fbbe3c32e67f9fe4e4acc68deeea1ec342f7"
+              },
+              "span": {
+                "start": 6800,
+                "stop": 7250
+              }
+            }
+          }
         }
       ],
       "priority": "priceTime",
@@ -1601,7 +2439,259 @@
               "den": 1
             }
           },
-          "spawns": null
+          "spawns": null,
+          "wireBinding": {
+            "transport": "http1_tls",
+            "httpMethod": "POST",
+            "twsMsgKind": null,
+            "pathTemplate": "/api/v3/brokerage/orders",
+            "normalizedOp": "create",
+            "writesLog": true,
+            "retryOnIndeterminateWrite": false,
+            "idempotencyField": "client_order_id",
+            "priceGridSource": "coinbase.rest.product:quote_increment|price_increment",
+            "qtyGridSource": "coinbase.rest.product:base_increment",
+            "accountShardField": "retail_portfolio_id",
+            "bindingPassage": {
+              "version": {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_rest_create_order"
+                },
+                "digest": "0d27ade6bc9b4759eac921283ff7b3ab7fde4fc0716c9fad34d9125441769457"
+              },
+              "span": {
+                "start": 1082,
+                "stop": 1582
+              }
+            }
+          }
+        },
+        {
+          "step": {
+            "registry": "step",
+            "code": "cancel_order"
+          },
+          "fromState": {
+            "registry": "state",
+            "code": "open"
+          },
+          "toState": {
+            "registry": "state",
+            "code": "canceled"
+          },
+          "senderRole": {
+            "registry": "role",
+            "code": "participant"
+          },
+          "fields": [],
+          "validity": {
+            "kind": "const",
+            "value": {
+              "num": 1,
+              "den": 1
+            }
+          },
+          "spawns": null,
+          "wireBinding": {
+            "transport": "http1_tls",
+            "httpMethod": "POST",
+            "twsMsgKind": null,
+            "pathTemplate": "/api/v3/brokerage/orders/batch_cancel",
+            "normalizedOp": "cancel",
+            "writesLog": true,
+            "retryOnIndeterminateWrite": false,
+            "idempotencyField": "order_ids",
+            "priceGridSource": null,
+            "qtyGridSource": null,
+            "accountShardField": null,
+            "bindingPassage": {
+              "version": {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_rest_cancel_order"
+                },
+                "digest": "e48358ee64536eb7fa0710d2ebfede043c19c66f100f2a433a38ca7136361087"
+              },
+              "span": {
+                "start": 660,
+                "stop": 1160
+              }
+            }
+          }
+        },
+        {
+          "step": {
+            "registry": "step",
+            "code": "edit_order"
+          },
+          "fromState": {
+            "registry": "state",
+            "code": "open"
+          },
+          "toState": {
+            "registry": "state",
+            "code": "open"
+          },
+          "senderRole": {
+            "registry": "role",
+            "code": "participant"
+          },
+          "fields": [
+            {
+              "name": "limitPrice",
+              "unit": {
+                "numerator": {
+                  "kind": "asset",
+                  "asset": {
+                    "registry": "asset",
+                    "code": "USD"
+                  }
+                },
+                "denominator": null,
+                "scale": {
+                  "num": 1,
+                  "den": 10000
+                }
+              },
+              "origin": "stated",
+              "required": true
+            },
+            {
+              "name": "size",
+              "unit": {
+                "numerator": {
+                  "kind": "contracts"
+                },
+                "denominator": null,
+                "scale": {
+                  "num": 1,
+                  "den": 100
+                }
+              },
+              "origin": "stated",
+              "required": true
+            }
+          ],
+          "validity": {
+            "kind": "const",
+            "value": {
+              "num": 1,
+              "den": 1
+            }
+          },
+          "spawns": null,
+          "wireBinding": {
+            "transport": "http1_tls",
+            "httpMethod": "POST",
+            "twsMsgKind": null,
+            "pathTemplate": "/api/v3/brokerage/orders/edit",
+            "normalizedOp": "modify",
+            "writesLog": true,
+            "retryOnIndeterminateWrite": false,
+            "idempotencyField": "order_id",
+            "priceGridSource": "coinbase.rest.product:quote_increment|price_increment",
+            "qtyGridSource": "coinbase.rest.product:base_increment",
+            "accountShardField": null,
+            "bindingPassage": {
+              "version": {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_rest_edit_order"
+                },
+                "digest": "df73e043449a3d78b760837e28111a8cfbb85e6a4ed697b34b8560ba18c047f9"
+              },
+              "span": {
+                "start": 485,
+                "stop": 985
+              }
+            }
+          }
+        },
+        {
+          "step": {
+            "registry": "step",
+            "code": "preview_order"
+          },
+          "fromState": null,
+          "toState": {
+            "registry": "state",
+            "code": "open"
+          },
+          "senderRole": {
+            "registry": "role",
+            "code": "participant"
+          },
+          "fields": [
+            {
+              "name": "limitPrice",
+              "unit": {
+                "numerator": {
+                  "kind": "asset",
+                  "asset": {
+                    "registry": "asset",
+                    "code": "USD"
+                  }
+                },
+                "denominator": null,
+                "scale": {
+                  "num": 1,
+                  "den": 10000
+                }
+              },
+              "origin": "stated",
+              "required": true
+            },
+            {
+              "name": "size",
+              "unit": {
+                "numerator": {
+                  "kind": "contracts"
+                },
+                "denominator": null,
+                "scale": {
+                  "num": 1,
+                  "den": 100
+                }
+              },
+              "origin": "stated",
+              "required": true
+            }
+          ],
+          "validity": {
+            "kind": "const",
+            "value": {
+              "num": 1,
+              "den": 1
+            }
+          },
+          "spawns": null,
+          "wireBinding": {
+            "transport": "http1_tls",
+            "httpMethod": "POST",
+            "twsMsgKind": null,
+            "pathTemplate": "/api/v3/brokerage/orders/preview",
+            "normalizedOp": "preview",
+            "writesLog": false,
+            "retryOnIndeterminateWrite": true,
+            "idempotencyField": null,
+            "priceGridSource": "coinbase.rest.product:quote_increment|price_increment",
+            "qtyGridSource": "coinbase.rest.product:base_increment",
+            "accountShardField": "retail_portfolio_id",
+            "bindingPassage": {
+              "version": {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_rest_preview_orders"
+                },
+                "digest": "0b3a11ab4bb6eb252822d5c9e27addeeb5ecb14b0a452b8376ecc64721a5a45c"
+              },
+              "span": {
+                "start": 450,
+                "stop": 950
+              }
+            }
+          }
         }
       ],
       "priority": "priceTime",
@@ -4142,6 +5232,1998 @@
         }
       },
       "summary": "Kalshi Rule 2.8: temporary emergency rule requiring written authorization of 2 management officers (halt or TRO forced liquidation)."
+    },
+    {
+      "id": {
+        "source": {
+          "registry": "source",
+          "code": "kalshi_fee_rounding"
+        },
+        "locator": "Fee Rounding \u2014 Direct Member Per-Fill $0.0001 Signed Balance-Alignment & Capped Rebate Posting Transition"
+      },
+      "appliesTo": {
+        "registry": "agreement",
+        "code": "kalshi_direct_account"
+      },
+      "passage": {
+        "version": {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_fee_rounding"
+          },
+          "digest": "de3dc0453cfe2ff17b4694211464fa98b7d1f00ec64e4f1797c3ee05f0ea87ce"
+        },
+        "span": {
+          "start": 1757,
+          "stop": 2707
+        }
+      },
+      "additionalPassages": [
+        {
+          "version": {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_fee_rounding"
+            },
+            "digest": "de3dc0453cfe2ff17b4694211464fa98b7d1f00ec64e4f1797c3ee05f0ea87ce"
+          },
+          "span": {
+            "start": 2328,
+            "stop": 3228
+          }
+        }
+      ],
+      "content": {
+        "relation": "duty",
+        "holder": {
+          "registry": "role",
+          "code": "direct_member"
+        },
+        "counterparty": {
+          "registry": "role",
+          "code": "exchange"
+        },
+        "conduct": {
+          "kind": "pay",
+          "cause": {
+            "kind": "fill",
+            "liquidityRole": {
+              "registry": "role",
+              "code": "any_fill"
+            }
+          },
+          "asset": {
+            "registry": "asset",
+            "code": "USD"
+          },
+          "amount": {
+            "kind": "add",
+            "a": {
+              "kind": "add",
+              "a": {
+                "kind": "round",
+                "mode": "up",
+                "quantum": {
+                  "num": 1,
+                  "den": 1000000
+                },
+                "a": {
+                  "kind": "mul",
+                  "a": {
+                    "kind": "mul",
+                    "a": {
+                      "kind": "input",
+                      "name": {
+                        "kind": "param",
+                        "paramName": "fee_coeff"
+                      }
+                    },
+                    "b": {
+                      "kind": "input",
+                      "name": {
+                        "kind": "fillMultiplier"
+                      }
+                    }
+                  },
+                  "b": {
+                    "kind": "mul",
+                    "a": {
+                      "kind": "input",
+                      "name": {
+                        "kind": "fillQty"
+                      }
+                    },
+                    "b": {
+                      "kind": "mul",
+                      "a": {
+                        "kind": "input",
+                        "name": {
+                          "kind": "fillPrice"
+                        }
+                      },
+                      "b": {
+                        "kind": "add",
+                        "a": {
+                          "kind": "const",
+                          "value": {
+                            "num": 1,
+                            "den": 1
+                          }
+                        },
+                        "b": {
+                          "kind": "neg",
+                          "a": {
+                            "kind": "input",
+                            "name": {
+                              "kind": "fillPrice"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "b": {
+                "kind": "add",
+                "a": {
+                  "kind": "add",
+                  "a": {
+                    "kind": "mul",
+                    "a": {
+                      "kind": "input",
+                      "name": {
+                        "kind": "param",
+                        "paramName": "revenue_sign"
+                      }
+                    },
+                    "b": {
+                      "kind": "mul",
+                      "a": {
+                        "kind": "input",
+                        "name": {
+                          "kind": "fillPrice"
+                        }
+                      },
+                      "b": {
+                        "kind": "input",
+                        "name": {
+                          "kind": "fillQty"
+                        }
+                      }
+                    }
+                  },
+                  "b": {
+                    "kind": "neg",
+                    "a": {
+                      "kind": "round",
+                      "mode": "up",
+                      "quantum": {
+                        "num": 1,
+                        "den": 1000000
+                      },
+                      "a": {
+                        "kind": "mul",
+                        "a": {
+                          "kind": "mul",
+                          "a": {
+                            "kind": "input",
+                            "name": {
+                              "kind": "param",
+                              "paramName": "fee_coeff"
+                            }
+                          },
+                          "b": {
+                            "kind": "input",
+                            "name": {
+                              "kind": "fillMultiplier"
+                            }
+                          }
+                        },
+                        "b": {
+                          "kind": "mul",
+                          "a": {
+                            "kind": "input",
+                            "name": {
+                              "kind": "fillQty"
+                            }
+                          },
+                          "b": {
+                            "kind": "mul",
+                            "a": {
+                              "kind": "input",
+                              "name": {
+                                "kind": "fillPrice"
+                              }
+                            },
+                            "b": {
+                              "kind": "add",
+                              "a": {
+                                "kind": "const",
+                                "value": {
+                                  "num": 1,
+                                  "den": 1
+                                }
+                              },
+                              "b": {
+                                "kind": "neg",
+                                "a": {
+                                  "kind": "input",
+                                  "name": {
+                                    "kind": "fillPrice"
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                "b": {
+                  "kind": "neg",
+                  "a": {
+                    "kind": "round",
+                    "mode": "down",
+                    "quantum": {
+                      "num": 1,
+                      "den": 10000
+                    },
+                    "a": {
+                      "kind": "add",
+                      "a": {
+                        "kind": "mul",
+                        "a": {
+                          "kind": "input",
+                          "name": {
+                            "kind": "param",
+                            "paramName": "revenue_sign"
+                          }
+                        },
+                        "b": {
+                          "kind": "mul",
+                          "a": {
+                            "kind": "input",
+                            "name": {
+                              "kind": "fillPrice"
+                            }
+                          },
+                          "b": {
+                            "kind": "input",
+                            "name": {
+                              "kind": "fillQty"
+                            }
+                          }
+                        }
+                      },
+                      "b": {
+                        "kind": "neg",
+                        "a": {
+                          "kind": "round",
+                          "mode": "up",
+                          "quantum": {
+                            "num": 1,
+                            "den": 1000000
+                          },
+                          "a": {
+                            "kind": "mul",
+                            "a": {
+                              "kind": "mul",
+                              "a": {
+                                "kind": "input",
+                                "name": {
+                                  "kind": "param",
+                                  "paramName": "fee_coeff"
+                                }
+                              },
+                              "b": {
+                                "kind": "input",
+                                "name": {
+                                  "kind": "fillMultiplier"
+                                }
+                              }
+                            },
+                            "b": {
+                              "kind": "mul",
+                              "a": {
+                                "kind": "input",
+                                "name": {
+                                  "kind": "fillQty"
+                                }
+                              },
+                              "b": {
+                                "kind": "mul",
+                                "a": {
+                                  "kind": "input",
+                                  "name": {
+                                    "kind": "fillPrice"
+                                  }
+                                },
+                                "b": {
+                                  "kind": "add",
+                                  "a": {
+                                    "kind": "const",
+                                    "value": {
+                                      "num": 1,
+                                      "den": 1
+                                    }
+                                  },
+                                  "b": {
+                                    "kind": "neg",
+                                    "a": {
+                                      "kind": "input",
+                                      "name": {
+                                        "kind": "fillPrice"
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "b": {
+              "kind": "neg",
+              "a": {
+                "kind": "round",
+                "mode": "down",
+                "quantum": {
+                  "num": 1,
+                  "den": 10000
+                },
+                "a": {
+                  "kind": "least",
+                  "a": {
+                    "kind": "add",
+                    "a": {
+                      "kind": "input",
+                      "name": {
+                        "kind": "slot",
+                        "slotId": 0
+                      }
+                    },
+                    "b": {
+                      "kind": "add",
+                      "a": {
+                        "kind": "add",
+                        "a": {
+                          "kind": "mul",
+                          "a": {
+                            "kind": "input",
+                            "name": {
+                              "kind": "param",
+                              "paramName": "revenue_sign"
+                            }
+                          },
+                          "b": {
+                            "kind": "mul",
+                            "a": {
+                              "kind": "input",
+                              "name": {
+                                "kind": "fillPrice"
+                              }
+                            },
+                            "b": {
+                              "kind": "input",
+                              "name": {
+                                "kind": "fillQty"
+                              }
+                            }
+                          }
+                        },
+                        "b": {
+                          "kind": "neg",
+                          "a": {
+                            "kind": "round",
+                            "mode": "up",
+                            "quantum": {
+                              "num": 1,
+                              "den": 1000000
+                            },
+                            "a": {
+                              "kind": "mul",
+                              "a": {
+                                "kind": "mul",
+                                "a": {
+                                  "kind": "input",
+                                  "name": {
+                                    "kind": "param",
+                                    "paramName": "fee_coeff"
+                                  }
+                                },
+                                "b": {
+                                  "kind": "input",
+                                  "name": {
+                                    "kind": "fillMultiplier"
+                                  }
+                                }
+                              },
+                              "b": {
+                                "kind": "mul",
+                                "a": {
+                                  "kind": "input",
+                                  "name": {
+                                    "kind": "fillQty"
+                                  }
+                                },
+                                "b": {
+                                  "kind": "mul",
+                                  "a": {
+                                    "kind": "input",
+                                    "name": {
+                                      "kind": "fillPrice"
+                                    }
+                                  },
+                                  "b": {
+                                    "kind": "add",
+                                    "a": {
+                                      "kind": "const",
+                                      "value": {
+                                        "num": 1,
+                                        "den": 1
+                                      }
+                                    },
+                                    "b": {
+                                      "kind": "neg",
+                                      "a": {
+                                        "kind": "input",
+                                        "name": {
+                                          "kind": "fillPrice"
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      },
+                      "b": {
+                        "kind": "neg",
+                        "a": {
+                          "kind": "round",
+                          "mode": "down",
+                          "quantum": {
+                            "num": 1,
+                            "den": 10000
+                          },
+                          "a": {
+                            "kind": "add",
+                            "a": {
+                              "kind": "mul",
+                              "a": {
+                                "kind": "input",
+                                "name": {
+                                  "kind": "param",
+                                  "paramName": "revenue_sign"
+                                }
+                              },
+                              "b": {
+                                "kind": "mul",
+                                "a": {
+                                  "kind": "input",
+                                  "name": {
+                                    "kind": "fillPrice"
+                                  }
+                                },
+                                "b": {
+                                  "kind": "input",
+                                  "name": {
+                                    "kind": "fillQty"
+                                  }
+                                }
+                              }
+                            },
+                            "b": {
+                              "kind": "neg",
+                              "a": {
+                                "kind": "round",
+                                "mode": "up",
+                                "quantum": {
+                                  "num": 1,
+                                  "den": 1000000
+                                },
+                                "a": {
+                                  "kind": "mul",
+                                  "a": {
+                                    "kind": "mul",
+                                    "a": {
+                                      "kind": "input",
+                                      "name": {
+                                        "kind": "param",
+                                        "paramName": "fee_coeff"
+                                      }
+                                    },
+                                    "b": {
+                                      "kind": "input",
+                                      "name": {
+                                        "kind": "fillMultiplier"
+                                      }
+                                    }
+                                  },
+                                  "b": {
+                                    "kind": "mul",
+                                    "a": {
+                                      "kind": "input",
+                                      "name": {
+                                        "kind": "fillQty"
+                                      }
+                                    },
+                                    "b": {
+                                      "kind": "mul",
+                                      "a": {
+                                        "kind": "input",
+                                        "name": {
+                                          "kind": "fillPrice"
+                                        }
+                                      },
+                                      "b": {
+                                        "kind": "add",
+                                        "a": {
+                                          "kind": "const",
+                                          "value": {
+                                            "num": 1,
+                                            "den": 1
+                                          }
+                                        },
+                                        "b": {
+                                          "kind": "neg",
+                                          "a": {
+                                            "kind": "input",
+                                            "name": {
+                                              "kind": "fillPrice"
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "b": {
+                    "kind": "add",
+                    "a": {
+                      "kind": "round",
+                      "mode": "up",
+                      "quantum": {
+                        "num": 1,
+                        "den": 1000000
+                      },
+                      "a": {
+                        "kind": "mul",
+                        "a": {
+                          "kind": "mul",
+                          "a": {
+                            "kind": "input",
+                            "name": {
+                              "kind": "param",
+                              "paramName": "fee_coeff"
+                            }
+                          },
+                          "b": {
+                            "kind": "input",
+                            "name": {
+                              "kind": "fillMultiplier"
+                            }
+                          }
+                        },
+                        "b": {
+                          "kind": "mul",
+                          "a": {
+                            "kind": "input",
+                            "name": {
+                              "kind": "fillQty"
+                            }
+                          },
+                          "b": {
+                            "kind": "mul",
+                            "a": {
+                              "kind": "input",
+                              "name": {
+                                "kind": "fillPrice"
+                              }
+                            },
+                            "b": {
+                              "kind": "add",
+                              "a": {
+                                "kind": "const",
+                                "value": {
+                                  "num": 1,
+                                  "den": 1
+                                }
+                              },
+                              "b": {
+                                "kind": "neg",
+                                "a": {
+                                  "kind": "input",
+                                  "name": {
+                                    "kind": "fillPrice"
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "b": {
+                      "kind": "add",
+                      "a": {
+                        "kind": "add",
+                        "a": {
+                          "kind": "mul",
+                          "a": {
+                            "kind": "input",
+                            "name": {
+                              "kind": "param",
+                              "paramName": "revenue_sign"
+                            }
+                          },
+                          "b": {
+                            "kind": "mul",
+                            "a": {
+                              "kind": "input",
+                              "name": {
+                                "kind": "fillPrice"
+                              }
+                            },
+                            "b": {
+                              "kind": "input",
+                              "name": {
+                                "kind": "fillQty"
+                              }
+                            }
+                          }
+                        },
+                        "b": {
+                          "kind": "neg",
+                          "a": {
+                            "kind": "round",
+                            "mode": "up",
+                            "quantum": {
+                              "num": 1,
+                              "den": 1000000
+                            },
+                            "a": {
+                              "kind": "mul",
+                              "a": {
+                                "kind": "mul",
+                                "a": {
+                                  "kind": "input",
+                                  "name": {
+                                    "kind": "param",
+                                    "paramName": "fee_coeff"
+                                  }
+                                },
+                                "b": {
+                                  "kind": "input",
+                                  "name": {
+                                    "kind": "fillMultiplier"
+                                  }
+                                }
+                              },
+                              "b": {
+                                "kind": "mul",
+                                "a": {
+                                  "kind": "input",
+                                  "name": {
+                                    "kind": "fillQty"
+                                  }
+                                },
+                                "b": {
+                                  "kind": "mul",
+                                  "a": {
+                                    "kind": "input",
+                                    "name": {
+                                      "kind": "fillPrice"
+                                    }
+                                  },
+                                  "b": {
+                                    "kind": "add",
+                                    "a": {
+                                      "kind": "const",
+                                      "value": {
+                                        "num": 1,
+                                        "den": 1
+                                      }
+                                    },
+                                    "b": {
+                                      "kind": "neg",
+                                      "a": {
+                                        "kind": "input",
+                                        "name": {
+                                          "kind": "fillPrice"
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      },
+                      "b": {
+                        "kind": "neg",
+                        "a": {
+                          "kind": "round",
+                          "mode": "down",
+                          "quantum": {
+                            "num": 1,
+                            "den": 10000
+                          },
+                          "a": {
+                            "kind": "add",
+                            "a": {
+                              "kind": "mul",
+                              "a": {
+                                "kind": "input",
+                                "name": {
+                                  "kind": "param",
+                                  "paramName": "revenue_sign"
+                                }
+                              },
+                              "b": {
+                                "kind": "mul",
+                                "a": {
+                                  "kind": "input",
+                                  "name": {
+                                    "kind": "fillPrice"
+                                  }
+                                },
+                                "b": {
+                                  "kind": "input",
+                                  "name": {
+                                    "kind": "fillQty"
+                                  }
+                                }
+                              }
+                            },
+                            "b": {
+                              "kind": "neg",
+                              "a": {
+                                "kind": "round",
+                                "mode": "up",
+                                "quantum": {
+                                  "num": 1,
+                                  "den": 1000000
+                                },
+                                "a": {
+                                  "kind": "mul",
+                                  "a": {
+                                    "kind": "mul",
+                                    "a": {
+                                      "kind": "input",
+                                      "name": {
+                                        "kind": "param",
+                                        "paramName": "fee_coeff"
+                                      }
+                                    },
+                                    "b": {
+                                      "kind": "input",
+                                      "name": {
+                                        "kind": "fillMultiplier"
+                                      }
+                                    }
+                                  },
+                                  "b": {
+                                    "kind": "mul",
+                                    "a": {
+                                      "kind": "input",
+                                      "name": {
+                                        "kind": "fillQty"
+                                      }
+                                    },
+                                    "b": {
+                                      "kind": "mul",
+                                      "a": {
+                                        "kind": "input",
+                                        "name": {
+                                          "kind": "fillPrice"
+                                        }
+                                      },
+                                      "b": {
+                                        "kind": "add",
+                                        "a": {
+                                          "kind": "const",
+                                          "value": {
+                                            "num": 1,
+                                            "den": 1
+                                          }
+                                        },
+                                        "b": {
+                                          "kind": "neg",
+                                          "a": {
+                                            "kind": "input",
+                                            "name": {
+                                              "kind": "fillPrice"
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "slots": [
+            {
+              "slotId": 0,
+              "name": "order_rounding_accumulator",
+              "scope": {
+                "kind": "perOrder"
+              },
+              "initial": {
+                "num": 0,
+                "den": 1
+              }
+            }
+          ]
+        }
+      },
+      "precedence": 1,
+      "note": "Exact per-fill Kalshi direct-member posting law: trade_fee=ceil_6dp(model_fee), aligned_change=floor_0.0001(signed_revenue - trade_fee), rounding_fee=(signed_revenue - trade_fee) - aligned_change, rebate=floor_0.0001(min(acc + rounding_fee, trade_fee + rounding_fee)), net_fee=trade_fee + rounding_fee - rebate >= 0. Explains and proves the $0.981 200x0.01ct -> $1.9800 total debit vs $1.9647 single-fill debit."
+    },
+    {
+      "id": {
+        "source": {
+          "registry": "source",
+          "code": "kalshi_fee_rounding"
+        },
+        "locator": "Fee Rounding \u2014 FCM-Cleared Member Per-Fill $0.01 Signed Balance-Alignment & Capped Rebate Posting Transition"
+      },
+      "appliesTo": {
+        "registry": "agreement",
+        "code": "kalshi_fcm_account"
+      },
+      "passage": {
+        "version": {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_fee_rounding"
+          },
+          "digest": "de3dc0453cfe2ff17b4694211464fa98b7d1f00ec64e4f1797c3ee05f0ea87ce"
+        },
+        "span": {
+          "start": 2858,
+          "stop": 3958
+        }
+      },
+      "additionalPassages": [],
+      "content": {
+        "relation": "duty",
+        "holder": {
+          "registry": "role",
+          "code": "fcm_member"
+        },
+        "counterparty": {
+          "registry": "role",
+          "code": "exchange"
+        },
+        "conduct": {
+          "kind": "pay",
+          "cause": {
+            "kind": "fill",
+            "liquidityRole": {
+              "registry": "role",
+              "code": "any_fill"
+            }
+          },
+          "asset": {
+            "registry": "asset",
+            "code": "USD"
+          },
+          "amount": {
+            "kind": "add",
+            "a": {
+              "kind": "add",
+              "a": {
+                "kind": "round",
+                "mode": "up",
+                "quantum": {
+                  "num": 1,
+                  "den": 1000000
+                },
+                "a": {
+                  "kind": "mul",
+                  "a": {
+                    "kind": "mul",
+                    "a": {
+                      "kind": "input",
+                      "name": {
+                        "kind": "param",
+                        "paramName": "fee_coeff"
+                      }
+                    },
+                    "b": {
+                      "kind": "input",
+                      "name": {
+                        "kind": "fillMultiplier"
+                      }
+                    }
+                  },
+                  "b": {
+                    "kind": "mul",
+                    "a": {
+                      "kind": "input",
+                      "name": {
+                        "kind": "fillQty"
+                      }
+                    },
+                    "b": {
+                      "kind": "mul",
+                      "a": {
+                        "kind": "input",
+                        "name": {
+                          "kind": "fillPrice"
+                        }
+                      },
+                      "b": {
+                        "kind": "add",
+                        "a": {
+                          "kind": "const",
+                          "value": {
+                            "num": 1,
+                            "den": 1
+                          }
+                        },
+                        "b": {
+                          "kind": "neg",
+                          "a": {
+                            "kind": "input",
+                            "name": {
+                              "kind": "fillPrice"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "b": {
+                "kind": "add",
+                "a": {
+                  "kind": "add",
+                  "a": {
+                    "kind": "mul",
+                    "a": {
+                      "kind": "input",
+                      "name": {
+                        "kind": "param",
+                        "paramName": "revenue_sign"
+                      }
+                    },
+                    "b": {
+                      "kind": "mul",
+                      "a": {
+                        "kind": "input",
+                        "name": {
+                          "kind": "fillPrice"
+                        }
+                      },
+                      "b": {
+                        "kind": "input",
+                        "name": {
+                          "kind": "fillQty"
+                        }
+                      }
+                    }
+                  },
+                  "b": {
+                    "kind": "neg",
+                    "a": {
+                      "kind": "round",
+                      "mode": "up",
+                      "quantum": {
+                        "num": 1,
+                        "den": 1000000
+                      },
+                      "a": {
+                        "kind": "mul",
+                        "a": {
+                          "kind": "mul",
+                          "a": {
+                            "kind": "input",
+                            "name": {
+                              "kind": "param",
+                              "paramName": "fee_coeff"
+                            }
+                          },
+                          "b": {
+                            "kind": "input",
+                            "name": {
+                              "kind": "fillMultiplier"
+                            }
+                          }
+                        },
+                        "b": {
+                          "kind": "mul",
+                          "a": {
+                            "kind": "input",
+                            "name": {
+                              "kind": "fillQty"
+                            }
+                          },
+                          "b": {
+                            "kind": "mul",
+                            "a": {
+                              "kind": "input",
+                              "name": {
+                                "kind": "fillPrice"
+                              }
+                            },
+                            "b": {
+                              "kind": "add",
+                              "a": {
+                                "kind": "const",
+                                "value": {
+                                  "num": 1,
+                                  "den": 1
+                                }
+                              },
+                              "b": {
+                                "kind": "neg",
+                                "a": {
+                                  "kind": "input",
+                                  "name": {
+                                    "kind": "fillPrice"
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                "b": {
+                  "kind": "neg",
+                  "a": {
+                    "kind": "round",
+                    "mode": "down",
+                    "quantum": {
+                      "num": 1,
+                      "den": 100
+                    },
+                    "a": {
+                      "kind": "add",
+                      "a": {
+                        "kind": "mul",
+                        "a": {
+                          "kind": "input",
+                          "name": {
+                            "kind": "param",
+                            "paramName": "revenue_sign"
+                          }
+                        },
+                        "b": {
+                          "kind": "mul",
+                          "a": {
+                            "kind": "input",
+                            "name": {
+                              "kind": "fillPrice"
+                            }
+                          },
+                          "b": {
+                            "kind": "input",
+                            "name": {
+                              "kind": "fillQty"
+                            }
+                          }
+                        }
+                      },
+                      "b": {
+                        "kind": "neg",
+                        "a": {
+                          "kind": "round",
+                          "mode": "up",
+                          "quantum": {
+                            "num": 1,
+                            "den": 1000000
+                          },
+                          "a": {
+                            "kind": "mul",
+                            "a": {
+                              "kind": "mul",
+                              "a": {
+                                "kind": "input",
+                                "name": {
+                                  "kind": "param",
+                                  "paramName": "fee_coeff"
+                                }
+                              },
+                              "b": {
+                                "kind": "input",
+                                "name": {
+                                  "kind": "fillMultiplier"
+                                }
+                              }
+                            },
+                            "b": {
+                              "kind": "mul",
+                              "a": {
+                                "kind": "input",
+                                "name": {
+                                  "kind": "fillQty"
+                                }
+                              },
+                              "b": {
+                                "kind": "mul",
+                                "a": {
+                                  "kind": "input",
+                                  "name": {
+                                    "kind": "fillPrice"
+                                  }
+                                },
+                                "b": {
+                                  "kind": "add",
+                                  "a": {
+                                    "kind": "const",
+                                    "value": {
+                                      "num": 1,
+                                      "den": 1
+                                    }
+                                  },
+                                  "b": {
+                                    "kind": "neg",
+                                    "a": {
+                                      "kind": "input",
+                                      "name": {
+                                        "kind": "fillPrice"
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "b": {
+              "kind": "neg",
+              "a": {
+                "kind": "round",
+                "mode": "down",
+                "quantum": {
+                  "num": 1,
+                  "den": 100
+                },
+                "a": {
+                  "kind": "least",
+                  "a": {
+                    "kind": "add",
+                    "a": {
+                      "kind": "input",
+                      "name": {
+                        "kind": "slot",
+                        "slotId": 0
+                      }
+                    },
+                    "b": {
+                      "kind": "add",
+                      "a": {
+                        "kind": "add",
+                        "a": {
+                          "kind": "mul",
+                          "a": {
+                            "kind": "input",
+                            "name": {
+                              "kind": "param",
+                              "paramName": "revenue_sign"
+                            }
+                          },
+                          "b": {
+                            "kind": "mul",
+                            "a": {
+                              "kind": "input",
+                              "name": {
+                                "kind": "fillPrice"
+                              }
+                            },
+                            "b": {
+                              "kind": "input",
+                              "name": {
+                                "kind": "fillQty"
+                              }
+                            }
+                          }
+                        },
+                        "b": {
+                          "kind": "neg",
+                          "a": {
+                            "kind": "round",
+                            "mode": "up",
+                            "quantum": {
+                              "num": 1,
+                              "den": 1000000
+                            },
+                            "a": {
+                              "kind": "mul",
+                              "a": {
+                                "kind": "mul",
+                                "a": {
+                                  "kind": "input",
+                                  "name": {
+                                    "kind": "param",
+                                    "paramName": "fee_coeff"
+                                  }
+                                },
+                                "b": {
+                                  "kind": "input",
+                                  "name": {
+                                    "kind": "fillMultiplier"
+                                  }
+                                }
+                              },
+                              "b": {
+                                "kind": "mul",
+                                "a": {
+                                  "kind": "input",
+                                  "name": {
+                                    "kind": "fillQty"
+                                  }
+                                },
+                                "b": {
+                                  "kind": "mul",
+                                  "a": {
+                                    "kind": "input",
+                                    "name": {
+                                      "kind": "fillPrice"
+                                    }
+                                  },
+                                  "b": {
+                                    "kind": "add",
+                                    "a": {
+                                      "kind": "const",
+                                      "value": {
+                                        "num": 1,
+                                        "den": 1
+                                      }
+                                    },
+                                    "b": {
+                                      "kind": "neg",
+                                      "a": {
+                                        "kind": "input",
+                                        "name": {
+                                          "kind": "fillPrice"
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      },
+                      "b": {
+                        "kind": "neg",
+                        "a": {
+                          "kind": "round",
+                          "mode": "down",
+                          "quantum": {
+                            "num": 1,
+                            "den": 100
+                          },
+                          "a": {
+                            "kind": "add",
+                            "a": {
+                              "kind": "mul",
+                              "a": {
+                                "kind": "input",
+                                "name": {
+                                  "kind": "param",
+                                  "paramName": "revenue_sign"
+                                }
+                              },
+                              "b": {
+                                "kind": "mul",
+                                "a": {
+                                  "kind": "input",
+                                  "name": {
+                                    "kind": "fillPrice"
+                                  }
+                                },
+                                "b": {
+                                  "kind": "input",
+                                  "name": {
+                                    "kind": "fillQty"
+                                  }
+                                }
+                              }
+                            },
+                            "b": {
+                              "kind": "neg",
+                              "a": {
+                                "kind": "round",
+                                "mode": "up",
+                                "quantum": {
+                                  "num": 1,
+                                  "den": 1000000
+                                },
+                                "a": {
+                                  "kind": "mul",
+                                  "a": {
+                                    "kind": "mul",
+                                    "a": {
+                                      "kind": "input",
+                                      "name": {
+                                        "kind": "param",
+                                        "paramName": "fee_coeff"
+                                      }
+                                    },
+                                    "b": {
+                                      "kind": "input",
+                                      "name": {
+                                        "kind": "fillMultiplier"
+                                      }
+                                    }
+                                  },
+                                  "b": {
+                                    "kind": "mul",
+                                    "a": {
+                                      "kind": "input",
+                                      "name": {
+                                        "kind": "fillQty"
+                                      }
+                                    },
+                                    "b": {
+                                      "kind": "mul",
+                                      "a": {
+                                        "kind": "input",
+                                        "name": {
+                                          "kind": "fillPrice"
+                                        }
+                                      },
+                                      "b": {
+                                        "kind": "add",
+                                        "a": {
+                                          "kind": "const",
+                                          "value": {
+                                            "num": 1,
+                                            "den": 1
+                                          }
+                                        },
+                                        "b": {
+                                          "kind": "neg",
+                                          "a": {
+                                            "kind": "input",
+                                            "name": {
+                                              "kind": "fillPrice"
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "b": {
+                    "kind": "add",
+                    "a": {
+                      "kind": "round",
+                      "mode": "up",
+                      "quantum": {
+                        "num": 1,
+                        "den": 1000000
+                      },
+                      "a": {
+                        "kind": "mul",
+                        "a": {
+                          "kind": "mul",
+                          "a": {
+                            "kind": "input",
+                            "name": {
+                              "kind": "param",
+                              "paramName": "fee_coeff"
+                            }
+                          },
+                          "b": {
+                            "kind": "input",
+                            "name": {
+                              "kind": "fillMultiplier"
+                            }
+                          }
+                        },
+                        "b": {
+                          "kind": "mul",
+                          "a": {
+                            "kind": "input",
+                            "name": {
+                              "kind": "fillQty"
+                            }
+                          },
+                          "b": {
+                            "kind": "mul",
+                            "a": {
+                              "kind": "input",
+                              "name": {
+                                "kind": "fillPrice"
+                              }
+                            },
+                            "b": {
+                              "kind": "add",
+                              "a": {
+                                "kind": "const",
+                                "value": {
+                                  "num": 1,
+                                  "den": 1
+                                }
+                              },
+                              "b": {
+                                "kind": "neg",
+                                "a": {
+                                  "kind": "input",
+                                  "name": {
+                                    "kind": "fillPrice"
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "b": {
+                      "kind": "add",
+                      "a": {
+                        "kind": "add",
+                        "a": {
+                          "kind": "mul",
+                          "a": {
+                            "kind": "input",
+                            "name": {
+                              "kind": "param",
+                              "paramName": "revenue_sign"
+                            }
+                          },
+                          "b": {
+                            "kind": "mul",
+                            "a": {
+                              "kind": "input",
+                              "name": {
+                                "kind": "fillPrice"
+                              }
+                            },
+                            "b": {
+                              "kind": "input",
+                              "name": {
+                                "kind": "fillQty"
+                              }
+                            }
+                          }
+                        },
+                        "b": {
+                          "kind": "neg",
+                          "a": {
+                            "kind": "round",
+                            "mode": "up",
+                            "quantum": {
+                              "num": 1,
+                              "den": 1000000
+                            },
+                            "a": {
+                              "kind": "mul",
+                              "a": {
+                                "kind": "mul",
+                                "a": {
+                                  "kind": "input",
+                                  "name": {
+                                    "kind": "param",
+                                    "paramName": "fee_coeff"
+                                  }
+                                },
+                                "b": {
+                                  "kind": "input",
+                                  "name": {
+                                    "kind": "fillMultiplier"
+                                  }
+                                }
+                              },
+                              "b": {
+                                "kind": "mul",
+                                "a": {
+                                  "kind": "input",
+                                  "name": {
+                                    "kind": "fillQty"
+                                  }
+                                },
+                                "b": {
+                                  "kind": "mul",
+                                  "a": {
+                                    "kind": "input",
+                                    "name": {
+                                      "kind": "fillPrice"
+                                    }
+                                  },
+                                  "b": {
+                                    "kind": "add",
+                                    "a": {
+                                      "kind": "const",
+                                      "value": {
+                                        "num": 1,
+                                        "den": 1
+                                      }
+                                    },
+                                    "b": {
+                                      "kind": "neg",
+                                      "a": {
+                                        "kind": "input",
+                                        "name": {
+                                          "kind": "fillPrice"
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      },
+                      "b": {
+                        "kind": "neg",
+                        "a": {
+                          "kind": "round",
+                          "mode": "down",
+                          "quantum": {
+                            "num": 1,
+                            "den": 100
+                          },
+                          "a": {
+                            "kind": "add",
+                            "a": {
+                              "kind": "mul",
+                              "a": {
+                                "kind": "input",
+                                "name": {
+                                  "kind": "param",
+                                  "paramName": "revenue_sign"
+                                }
+                              },
+                              "b": {
+                                "kind": "mul",
+                                "a": {
+                                  "kind": "input",
+                                  "name": {
+                                    "kind": "fillPrice"
+                                  }
+                                },
+                                "b": {
+                                  "kind": "input",
+                                  "name": {
+                                    "kind": "fillQty"
+                                  }
+                                }
+                              }
+                            },
+                            "b": {
+                              "kind": "neg",
+                              "a": {
+                                "kind": "round",
+                                "mode": "up",
+                                "quantum": {
+                                  "num": 1,
+                                  "den": 1000000
+                                },
+                                "a": {
+                                  "kind": "mul",
+                                  "a": {
+                                    "kind": "mul",
+                                    "a": {
+                                      "kind": "input",
+                                      "name": {
+                                        "kind": "param",
+                                        "paramName": "fee_coeff"
+                                      }
+                                    },
+                                    "b": {
+                                      "kind": "input",
+                                      "name": {
+                                        "kind": "fillMultiplier"
+                                      }
+                                    }
+                                  },
+                                  "b": {
+                                    "kind": "mul",
+                                    "a": {
+                                      "kind": "input",
+                                      "name": {
+                                        "kind": "fillQty"
+                                      }
+                                    },
+                                    "b": {
+                                      "kind": "mul",
+                                      "a": {
+                                        "kind": "input",
+                                        "name": {
+                                          "kind": "fillPrice"
+                                        }
+                                      },
+                                      "b": {
+                                        "kind": "add",
+                                        "a": {
+                                          "kind": "const",
+                                          "value": {
+                                            "num": 1,
+                                            "den": 1
+                                          }
+                                        },
+                                        "b": {
+                                          "kind": "neg",
+                                          "a": {
+                                            "kind": "input",
+                                            "name": {
+                                              "kind": "fillPrice"
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "slots": [
+            {
+              "slotId": 0,
+              "name": "order_rounding_accumulator",
+              "scope": {
+                "kind": "perOrder"
+              },
+              "initial": {
+                "num": 0,
+                "den": 1
+              }
+            }
+          ]
+        }
+      },
+      "precedence": 1,
+      "note": "Exact per-fill Kalshi FCM-cleared ($0.01 balance quantum) posting law reproducing both worked examples in docs.kalshi.com/getting_started/fee_rounding.md."
+    },
+    {
+      "id": {
+        "source": {
+          "registry": "source",
+          "code": "coinbase_rest_tx_summary"
+        },
+        "locator": "Coinbase Advanced Trade Spot & Derivatives Tiered Maker/Taker Fee Law (Transaction Summary Attested Rates)"
+      },
+      "appliesTo": {
+        "registry": "agreement",
+        "code": "coinbase_advanced_account"
+      },
+      "passage": {
+        "version": {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_rest_tx_summary"
+          },
+          "digest": "2c819c6cecfa52e983e7ca968e0682129f1261de17526bd7e0d80db3322f1cd7"
+        },
+        "span": {
+          "start": 7239,
+          "stop": 7889
+        }
+      },
+      "additionalPassages": [],
+      "content": {
+        "relation": "duty",
+        "holder": {
+          "registry": "role",
+          "code": "participant"
+        },
+        "counterparty": {
+          "registry": "role",
+          "code": "exchange"
+        },
+        "conduct": {
+          "kind": "pay",
+          "cause": {
+            "kind": "fill",
+            "liquidityRole": {
+              "registry": "role",
+              "code": "any_fill"
+            }
+          },
+          "asset": {
+            "registry": "asset",
+            "code": "USD"
+          },
+          "amount": {
+            "kind": "mul",
+            "a": {
+              "kind": "mul",
+              "a": {
+                "kind": "input",
+                "name": {
+                  "kind": "fillPrice"
+                }
+              },
+              "b": {
+                "kind": "input",
+                "name": {
+                  "kind": "fillQty"
+                }
+              }
+            },
+            "b": {
+              "kind": "input",
+              "name": {
+                "kind": "param",
+                "paramName": "tier_fee_rate"
+              }
+            }
+          },
+          "slots": []
+        }
+      },
+      "precedence": 1,
+      "note": "Account-attested proportional fee law parameterized by live fee_tier.taker_fee_rate / fee_tier.maker_fee_rate from GET /api/v3/brokerage/transaction_summary (e.g. Intro tier 0.009 taker / 0.005 maker); never hardcodes a single tier."
+    },
+    {
+      "id": {
+        "source": {
+          "registry": "source",
+          "code": "coinbase_rest_future_products"
+        },
+        "locator": "Coinbase Derivatives (CDE) Initial Margin Admission (Intraday vs Overnight Margin Window)"
+      },
+      "appliesTo": {
+        "registry": "agreement",
+        "code": "coinbase_cde_future"
+      },
+      "passage": {
+        "version": {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_rest_future_products"
+          },
+          "digest": "0d01c7258d9488bb038e88ec2e5fa33787e2275f024509fd6212117b578a0ae2"
+        },
+        "span": {
+          "start": 2289,
+          "stop": 2789
+        }
+      },
+      "additionalPassages": [
+        {
+          "version": {
+            "source": {
+              "registry": "source",
+              "code": "coinbase_rest_margin_window"
+            },
+            "digest": "2c20c005c35dad03d4d49b796af1c1fb8cfb92000b20c0483024ae91450173f8"
+          },
+          "span": {
+            "start": 186,
+            "stop": 686
+          }
+        }
+      ],
+      "content": {
+        "relation": "power",
+        "holder": {
+          "registry": "role",
+          "code": "keeper"
+        },
+        "counterparty": {
+          "registry": "role",
+          "code": "participant"
+        },
+        "conduct": {
+          "kind": "accept",
+          "marginGroup": {
+            "registry": "margin_group",
+            "code": "coinbase_cde_futures_margin"
+          },
+          "shortfall": {
+            "kind": "greatest",
+            "a": {
+              "kind": "const",
+              "value": {
+                "num": 0,
+                "den": 1
+              }
+            },
+            "b": {
+              "kind": "add",
+              "a": {
+                "kind": "mul",
+                "a": {
+                  "kind": "mul",
+                  "a": {
+                    "kind": "mul",
+                    "a": {
+                      "kind": "input",
+                      "name": {
+                        "kind": "stepField",
+                        "fieldName": "qty"
+                      }
+                    },
+                    "b": {
+                      "kind": "input",
+                      "name": {
+                        "kind": "param",
+                        "paramName": "contract_size"
+                      }
+                    }
+                  },
+                  "b": {
+                    "kind": "input",
+                    "name": {
+                      "kind": "stepField",
+                      "fieldName": "limitPrice"
+                    }
+                  }
+                },
+                "b": {
+                  "kind": "input",
+                  "name": {
+                    "kind": "param",
+                    "paramName": "margin_rate"
+                  }
+                }
+              },
+              "b": {
+                "kind": "neg",
+                "a": {
+                  "kind": "input",
+                  "name": {
+                    "kind": "accountBalance",
+                    "asset": {
+                      "registry": "asset",
+                      "code": "USD"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "precedence": 1,
+      "note": "CDE US regulated futures initial margin requirement: qty * contract_size * price * active_window_margin_rate (intraday_margin_rate vs overnight_margin_rate, long vs short) against FCM futures_buying_power."
+    },
+    {
+      "id": {
+        "source": {
+          "registry": "source",
+          "code": "coinbase_rest_future_products"
+        },
+        "locator": "Coinbase Derivatives (CDE) Perpetual-Style Futures Hourly Funding Transfer"
+      },
+      "appliesTo": {
+        "registry": "agreement",
+        "code": "coinbase_cde_future"
+      },
+      "passage": {
+        "version": {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_rest_future_products"
+          },
+          "digest": "0d01c7258d9488bb038e88ec2e5fa33787e2275f024509fd6212117b578a0ae2"
+        },
+        "span": {
+          "start": 2118,
+          "stop": 2618
+        }
+      },
+      "additionalPassages": [],
+      "content": {
+        "relation": "duty",
+        "holder": {
+          "registry": "role",
+          "code": "long_holder"
+        },
+        "counterparty": {
+          "registry": "role",
+          "code": "short_holder"
+        },
+        "conduct": {
+          "kind": "pay",
+          "cause": {
+            "kind": "clockPeriod",
+            "clock": {
+              "registry": "clock",
+              "code": "coinbase_exchange"
+            },
+            "period": {
+              "ns": 3600000000000
+            }
+          },
+          "asset": {
+            "registry": "asset",
+            "code": "USD"
+          },
+          "amount": {
+            "kind": "mul",
+            "a": {
+              "kind": "mul",
+              "a": {
+                "kind": "mul",
+                "a": {
+                  "kind": "input",
+                  "name": {
+                    "kind": "fillQty"
+                  }
+                },
+                "b": {
+                  "kind": "input",
+                  "name": {
+                    "kind": "param",
+                    "paramName": "contract_size"
+                  }
+                }
+              },
+              "b": {
+                "kind": "input",
+                "name": {
+                  "kind": "param",
+                  "paramName": "index_price"
+                }
+              }
+            },
+            "b": {
+              "kind": "input",
+              "name": {
+                "kind": "param",
+                "paramName": "funding_rate"
+              }
+            }
+          },
+          "slots": []
+        }
+      },
+      "precedence": 1,
+      "note": "Hourly (3600s) funding transfer on CDE 24/7 perpetual-style futures (BIP/ETP/SLP): position_contracts * contract_size * index_price * funding_rate (positive => longs pay shorts)."
     }
   ],
   "writerAttributions": [
@@ -4311,6 +7393,86 @@
       "writer": {
         "registry": "party",
         "code": "kalshi_milestone_provider"
+      }
+    },
+    {
+      "mechanismKind": "keeper",
+      "scopePrefix": "coinbase-cde",
+      "writer": {
+        "registry": "party",
+        "code": "coinbase-cde"
+      }
+    },
+    {
+      "mechanismKind": "venue",
+      "scopePrefix": "coinbase-cde",
+      "writer": {
+        "registry": "party",
+        "code": "coinbase-cde"
+      }
+    },
+    {
+      "mechanismKind": "issuer",
+      "scopePrefix": "pyth_",
+      "writer": {
+        "registry": "party",
+        "code": "pyth"
+      }
+    },
+    {
+      "mechanismKind": "publisher",
+      "scopePrefix": "pyth",
+      "writer": {
+        "registry": "party",
+        "code": "pyth"
+      }
+    },
+    {
+      "mechanismKind": "publisher",
+      "scopePrefix": "chainlink",
+      "writer": {
+        "registry": "party",
+        "code": "chainlink"
+      }
+    },
+    {
+      "mechanismKind": "publisher",
+      "scopePrefix": "nws",
+      "writer": {
+        "registry": "party",
+        "code": "nws"
+      }
+    },
+    {
+      "mechanismKind": "publisher",
+      "scopePrefix": "sec_edgar",
+      "writer": {
+        "registry": "party",
+        "code": "sec_edgar"
+      }
+    },
+    {
+      "mechanismKind": "publisher",
+      "scopePrefix": "bls",
+      "writer": {
+        "registry": "party",
+        "code": "bls"
+      }
+    },
+    {
+      "mechanismKind": "publisher",
+      "scopePrefix": "cloudflare_ntp",
+      "writer": {
+        "registry": "party",
+        "code": "cloudflare_ntp"
+      }
+    },
+    {
+      "mechanismKind": "publisher",
+      "scopePrefix": "bison_reader",
+      "writer": {
+        "registry": "party",
+        "code": "bison_reader"
       }
     }
   ]

@@ -138,6 +138,18 @@ pub struct RetrievedFile {
     pub end: TransferEnd,
 }
 
+/// Result of listing one remote directory via passive `NLST`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryListing {
+    pub control_stream_id: StreamId,
+    pub data_stream_id: StreamId,
+    pub list_sent_seq: Seq,
+    pub transfer_end_seq: Seq,
+    pub entries: Vec<String>,
+    pub raw_bytes: Vec<u8>,
+    pub end: TransferEnd,
+}
+
 #[derive(Debug)]
 pub enum Error {
     Tape(Shut),
@@ -290,6 +302,70 @@ impl Session {
         data_connect_timeout: Duration,
         max_file_bytes: usize,
     ) -> Result<RetrievedFile, Error> {
+        self.passive_transfer(
+            &format!("RETR {remote_path}"),
+            remote_path,
+            data_connect_timeout,
+            max_file_bytes,
+        )
+    }
+
+    /// List entries in `remote_dir` via `PASV` + `NLST <remote_dir>` (or bare `NLST` when empty),
+    /// recording both control and passive data streams onto `receipt` under the same framing and
+    /// completion rules as [`Session::retrieve_binary`].
+    pub fn list_directory(
+        &mut self,
+        remote_dir: &str,
+        data_connect_timeout: Duration,
+        max_listing_bytes: usize,
+    ) -> Result<DirectoryListing, Error> {
+        let cmd = if remote_dir.trim().is_empty() {
+            "NLST".to_owned()
+        } else {
+            format!("NLST {}", remote_dir.trim())
+        };
+        let label = if remote_dir.trim().is_empty() {
+            "/"
+        } else {
+            remote_dir.trim()
+        };
+        let transfer =
+            self.passive_transfer(&cmd, label, data_connect_timeout, max_listing_bytes)?;
+        let text = std::str::from_utf8(&transfer.bytes)
+            .map_err(|_| Error::Protocol("ftp NLST listing is not valid UTF-8".to_owned()))?;
+        let entries = text
+            .lines()
+            .map(|line| {
+                let trimmed = match line.strip_suffix('\r') {
+                    Some(s) => s,
+                    None => line,
+                };
+                trimmed.trim()
+            })
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Ok(DirectoryListing {
+            control_stream_id: transfer.control_stream_id,
+            data_stream_id: transfer.data_stream_id,
+            list_sent_seq: transfer.retr_sent_seq,
+            transfer_end_seq: transfer.transfer_end_seq,
+            entries,
+            raw_bytes: transfer.bytes,
+            end: transfer.end,
+        })
+    }
+
+    /// Execute any passive data-channel FTP command (`RETR`, `NLST`, `LIST`, `MLSD`, or
+    /// origin-specific passive transfers), recording both control and passive data streams on
+    /// `receipt`.
+    pub fn passive_transfer(
+        &mut self,
+        command: &str,
+        endpoint_target: &str,
+        data_connect_timeout: Duration,
+        max_file_bytes: usize,
+    ) -> Result<RetrievedFile, Error> {
         let pasv = self.command_plain("PASV")?;
         if pasv.code != 227 {
             let msg = format!("ftp PASV failed with code {}", pasv.code);
@@ -303,7 +379,7 @@ impl Session {
             }
         };
 
-        let data_endpoint = format!("ftp-data://{data_addr}/{remote_path}");
+        let data_endpoint = format!("ftp-data://{data_addr}/{endpoint_target}");
         let data_stream = self.receipt.open(
             &self.origin,
             &self.channel,
@@ -338,16 +414,13 @@ impl Session {
             (self.clock)(),
         )?;
 
-        let retr_reply = self.command_plain(&format!("RETR {remote_path}"))?;
+        let retr_reply = self.command_plain(command)?;
         let retr_sent_seq = match self.last_sent_seq {
             Some(s) => s,
             None => data_stream.name().0,
         };
         if retr_reply.code != 150 && retr_reply.code != 125 {
-            let msg = format!(
-                "ftp RETR {remote_path} rejected with code {}",
-                retr_reply.code
-            );
+            let msg = format!("ftp {command} rejected with code {}", retr_reply.code);
             let end = TransferEnd::Interrupted {
                 total_bytes: 0,
                 reason: msg.clone(),

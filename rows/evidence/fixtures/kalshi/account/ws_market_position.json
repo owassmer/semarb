@@ -1,0 +1,24 @@
+{
+  "fixture_id": "kalshi/account/ws_market_position",
+  "origin": "kalshi",
+  "channel": "kalshi/trade-api/ws/v2",
+  "encoding": "json",
+  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
+  "source_ref": "docs.kalshi.com/websockets/market-positions.md (archived primary AsyncAPI example)",
+  "coordinate_basis": "Kalshi authenticated WS unsequenced market_position attestation",
+  "payload": {
+    "type": "market_position",
+    "sending_ts_ms": 1669149841234,
+    "sid": 14,
+    "msg": {
+      "user_id": "user123",
+      "market_ticker": "FED-23DEC-T3.00",
+      "position_fp": "100.00",
+      "position_cost_dollars": "50.0000",
+      "realized_pnl_dollars": "10.0000",
+      "fees_paid_dollars": "1.0000",
+      "position_fee_cost_dollars": "0.5000",
+      "volume_fp": "15.00"
+    }
+  }
+}

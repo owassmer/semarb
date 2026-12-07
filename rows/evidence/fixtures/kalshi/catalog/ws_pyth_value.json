@@ -1,0 +1,21 @@
+{
+  "fixture_id": "kalshi/catalog/ws_pyth_value",
+  "origin": "kalshi",
+  "channel": "kalshi/trade-api/ws/v2",
+  "encoding": "json",
+  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
+  "source_ref": "docs.kalshi.com/websockets/pyth-value.md (archived primary AsyncAPI example)",
+  "coordinate_basis": "Kalshi-relayed Pyth value update (reportive force derived from origin=kalshi != publisher=pyth)",
+  "payload": {
+    "type": "pyth_value",
+    "sending_ts_ms": 1669149841234,
+    "sid": 1,
+    "seq": 42,
+    "msg": {
+      "underlying_ticker": "Commodities.Index.PYTHOIL/USD",
+      "value_usd": "82.12345000",
+      "source_ts_ms": 1710000000100,
+      "received_at": 1710000000123
+    }
+  }
+}

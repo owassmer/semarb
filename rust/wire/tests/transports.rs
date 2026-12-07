@@ -761,7 +761,13 @@ fn http1_tls_content_length_chunked_close_and_truncation() {
             1024 * 1024,
         )
         .expect_err("truncated content-length must fault");
-    assert!(matches!(err, http1::Error::Protocol(_)));
+    assert!(matches!(
+        err,
+        http1::Error::AfterWrite {
+            response_bytes_received,
+            ..
+        } if response_bytes_received > 0
+    ));
     srv.join().expect("srv join");
 
     let records = test_tape.close_and_read_all();
@@ -1186,6 +1192,560 @@ fn websocket_protocol_violation_witnesses_unoffered_extension_and_bad_utf8() {
     assert_eq!(partials[1].observed, vec![0xff, 0xfe, 0xfd]);
 }
 
+#[test]
+fn http1_keepalive_pool_hook_stale_retry_non_idempotent_and_gzip() {
+    let certs = make_test_tls_certs("localhost");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind http1 pool");
+    let addr = listener.local_addr().expect("addr");
+    let srv_cfg = certs.server_config.clone();
+
+    // Real zlib dynamic-Huffman gzip payload (925 B JSON -> 137 B compressed).
+    let expected_json = (0..12)
+        .map(|i| {
+            format!(
+                "{{\"ticker\": \"KXBTC15M-26DEC07-{i:02}\", \"yes_bid\": \"0.5100\", \"no_bid\": \"0.4800\"}}"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let expected_body = format!("{{\"markets\": [{expected_json}]}}");
+    let gzip_payload: [u8; 137] = [
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 171, 86, 202, 77, 44, 202, 78, 45, 41, 86, 178, 82, 136,
+        174, 86, 42, 201, 76, 206, 78, 45, 2, 178, 149, 188, 35, 156, 66, 156, 13, 77, 125, 117,
+        141, 204, 92, 92, 157, 13, 204, 117, 13, 12, 148, 116, 20, 148, 42, 83, 139, 227, 147, 50,
+        83, 64, 42, 12, 244, 76, 13, 33, 130, 121, 249, 8, 49, 19, 11, 160, 88, 173, 142, 2, 126,
+        179, 12, 169, 104, 150, 17, 21, 205, 50, 166, 162, 89, 38, 84, 52, 203, 148, 138, 102, 153,
+        81, 209, 44, 115, 42, 154, 101, 65, 69, 179, 44, 169, 103, 150, 33, 21, 211, 189, 33, 41,
+        233, 62, 182, 22, 0, 7, 238, 181, 92, 157, 3, 0, 0,
+    ];
+    let accepts = Arc::new(AtomicU64::new(0));
+    let accepts_srv = accepts.clone();
+
+    let srv = thread::spawn(move || {
+        // Conn 1: serves 2 keep-alive requests (plain + gzip), then drops immediately to simulate
+        // server-side idle keep-alive close before the 3rd request.
+        {
+            let (tcp, _) = listener.accept().expect("accept 1");
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let mut tls =
+                StreamOwned::new(ServerConnection::new(srv_cfg.clone()).expect("s1"), tcp);
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+
+            // Req 1 (plain GET)
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tls.read(&mut tmp).expect("r1");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let h1 = buf.windows(4).position(|w| w == b"\r\n\r\n").expect("h1") + 4;
+            buf.drain(..h1);
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nwarm")
+                .expect("w1");
+            tls.flush().expect("f1");
+
+            // Req 2 (gzip GET on same warm socket after pre_write_check refused an earlier try)
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tls.read(&mut tmp).expect("r2");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let h2 = buf.windows(4).position(|w| w == b"\r\n\r\n").expect("h2") + 4;
+            buf.drain(..h2);
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+                gzip_payload.len()
+            );
+            tls.write_all(hdr.as_bytes()).expect("w2h");
+            tls.write_all(&gzip_payload).expect("w2b");
+            tls.flush().expect("f2");
+            // Drop socket abruptly -> idle connection in pool becomes stale!
+        }
+
+        // Conn 2: handles the idempotent GET auto-retry cleanly, then drops before POST!
+        {
+            let (tcp, _) = listener.accept().expect("accept 2");
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let mut tls =
+                StreamOwned::new(ServerConnection::new(srv_cfg.clone()).expect("s2"), tcp);
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tls.read(&mut tmp).expect("r3");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nretried")
+                .expect("w3");
+            tls.flush().expect("f3");
+            // Drop immediately so the following POST hits stale EOF and MUST NOT auto-retry!
+        }
+    });
+
+    let test_tape = TestTape::new("http1_pool_and_gzip");
+    let pool = http1::KeepAlivePool::new(
+        certs.trust_store.clone(),
+        Duration::from_secs(5),
+        Some(Duration::from_secs(5)),
+        Duration::from_secs(60),
+        2,
+    );
+    let key = http1::PoolKey {
+        connect_addr: addr.to_string(),
+        server_name: "localhost".to_owned(),
+        origin: "test-origin".to_owned(),
+        channel: "http/pool".to_owned(),
+    };
+
+    // 1. First GET opens Conn 1 and returns it warm to the pool.
+    let r1 = pool
+        .exchange(
+            &key,
+            "localhost",
+            "https://localhost/pool",
+            &test_tape.receipt(),
+            test_tape.clock(),
+            &http1::Request {
+                method: "GET".to_owned(),
+                target: "/v1/warm".to_owned(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            },
+            1024 * 1024,
+            http1::StaleConnectionPolicy::RetryOnceBeforeResponseBytes,
+        )
+        .expect("r1");
+    assert_eq!(r1.body, b"warm");
+    assert_eq!(pool.idle_count(&key), 1);
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+    // 2. Pre-write hook rejects on warm Conn 1: zero bytes written, connection stays idle!
+    let mut hook_seen_mono = 0u64;
+    let err_hook = pool
+        .exchange_with_hook(
+            &key,
+            "localhost",
+            "https://localhost/pool",
+            &test_tape.receipt(),
+            test_tape.clock(),
+            &http1::Request {
+                method: "POST".to_owned(),
+                target: "/v1/orders".to_owned(),
+                headers: Vec::new(),
+                body: b"{\"qty\":1}".to_vec(),
+            },
+            1024 * 1024,
+            http1::StaleConnectionPolicy::NeverRetry,
+            |stamp| {
+                hook_seen_mono = stamp.monotonic_ns;
+                Err("mandate_window_closed".to_owned())
+            },
+        )
+        .expect_err("hook must refuse before socket write");
+    assert!(
+        matches!(err_hook, http1::Error::PreWriteRejected(ref m) if m == "mandate_window_closed")
+    );
+    assert!(hook_seen_mono > 0);
+    assert_eq!(pool.idle_count(&key), 1);
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+    // 3. Second GET reuses warm Conn 1 (still only 1 TCP accept!) and decodes Content-Encoding: gzip.
+    let r2 = pool
+        .exchange(
+            &key,
+            "localhost",
+            "https://localhost/pool",
+            &test_tape.receipt(),
+            test_tape.clock(),
+            &http1::Request {
+                method: "GET".to_owned(),
+                target: "/v1/gzip".to_owned(),
+                headers: vec![Header::plain("Accept-Encoding", "gzip")],
+                body: Vec::new(),
+            },
+            1024 * 1024,
+            http1::StaleConnectionPolicy::RetryOnceBeforeResponseBytes,
+        )
+        .expect("r2 gzip");
+    assert_eq!(r2.body, expected_body.as_bytes());
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+    // Give server thread a beat to close Conn 1 so Conn 1 is stale.
+    thread::sleep(Duration::from_millis(30));
+
+    // 4. Idempotent GET hits stale EOF on Conn 1 -> retries ONCE on fresh Conn 2!
+    let r3 = pool
+        .exchange(
+            &key,
+            "localhost",
+            "https://localhost/pool",
+            &test_tape.receipt(),
+            test_tape.clock(),
+            &http1::Request {
+                method: "GET".to_owned(),
+                target: "/v1/retry".to_owned(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            },
+            1024 * 1024,
+            http1::StaleConnectionPolicy::RetryOnceBeforeResponseBytes,
+        )
+        .expect("idempotent GET retries stale EOF once");
+    assert_eq!(r3.body, b"retried");
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
+
+    thread::sleep(Duration::from_millis(30));
+
+    // 5. Non-idempotent POST hits stale EOF on Conn 2 -> MUST NOT retry; returns AfterWrite!
+    let err_post = pool
+        .exchange(
+            &key,
+            "localhost",
+            "https://localhost/pool",
+            &test_tape.receipt(),
+            test_tape.clock(),
+            &http1::Request {
+                method: "POST".to_owned(),
+                target: "/v1/orders".to_owned(),
+                headers: Vec::new(),
+                body: b"{\"qty\":5}".to_vec(),
+            },
+            1024 * 1024,
+            http1::StaleConnectionPolicy::NeverRetry,
+        )
+        .expect_err("POST must never auto-retry");
+    let post_sent_seq = match err_post {
+        http1::Error::AfterWrite {
+            sent_seq,
+            response_bytes_received,
+            ..
+        } => {
+            assert_eq!(response_bytes_received, 0);
+            sent_seq
+        }
+        other @ (http1::Error::Tape(_)
+        | http1::Error::Connect(_)
+        | http1::Error::Io(_)
+        | http1::Error::Protocol(_)
+        | http1::Error::ConnectionClosed
+        | http1::Error::PreWriteRejected(_)) => {
+            panic!("expected AfterWrite for POST stale EOF, got {other:?}")
+        }
+    };
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
+    pool.close_all();
+    srv.join().expect("srv join");
+
+    let records = test_tape.close_and_read_all();
+    // Verify the POST KIND_REQUEST was witnessed at `post_sent_seq`, and the refused pre-write
+    // POST never wrote a KIND_REQUEST frame.
+    let sent_reqs = sent_frames(&records, http1::KIND_REQUEST);
+    assert!(sent_reqs
+        .iter()
+        .any(|b| b.windows(9).any(|w| w == b"{\"qty\":5}")));
+    assert!(!sent_reqs
+        .iter()
+        .any(|b| b.windows(9).any(|w| w == b"{\"qty\":1}")));
+    assert!(records.iter().any(|r| {
+        r.seq == post_sent_seq
+            && matches!(&r.what, What::Sent { frame, .. } if frame.kind == http1::KIND_REQUEST)
+    }));
+    // Raw gzip wire bytes remain verbatim on tape (`KIND_BODY_PART`).
+    assert!(received_frames(&records, http1::KIND_BODY_PART)
+        .iter()
+        .any(|b| b == &gzip_payload.as_slice()));
+}
+
+#[test]
+fn ws_subprotocol_negotiation_and_rejection_witness() {
+    let certs = make_test_tls_certs("localhost");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ws subproto");
+    let addr = listener.local_addr().expect("addr");
+    let srv_cfg = certs.server_config.clone();
+
+    let srv = thread::spawn(move || {
+        // Conn 1: echoes offered subprotocol `kalshi.predictions.sbe.v1`.
+        {
+            let (tcp, _) = listener.accept().expect("a1");
+            let mut tls =
+                StreamOwned::new(ServerConnection::new(srv_cfg.clone()).expect("s1"), tcp);
+            let mut req = Vec::new();
+            let mut tmp = [0u8; 1024];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tls.read(&mut tmp).expect("r1");
+                req.extend_from_slice(&tmp[..n]);
+            }
+            let req_str = String::from_utf8(req).expect("utf8");
+            assert!(req_str.contains("Sec-WebSocket-Protocol: kalshi.predictions.sbe.v1"));
+            let ws_key = req_str
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("sec-websocket-key:"))
+                .expect("key")
+                .split_once(':')
+                .expect("colon")
+                .1
+                .trim();
+            let accept = ws::compute_accept_key(ws_key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: {accept}\r\n\
+                 Sec-WebSocket-Protocol: kalshi.predictions.sbe.v1\r\n\r\n"
+            );
+            tls.write_all(resp.as_bytes()).expect("w1");
+            tls.flush().expect("f1");
+            let _ = read_client_ws_frame(&mut tls);
+        }
+        // Conn 2: echoes unoffered subprotocol -> client MUST reject!
+        {
+            let (tcp, _) = listener.accept().expect("a2");
+            let mut tls = StreamOwned::new(ServerConnection::new(srv_cfg).expect("s2"), tcp);
+            let mut req = Vec::new();
+            let mut tmp = [0u8; 1024];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tls.read(&mut tmp).expect("r2");
+                req.extend_from_slice(&tmp[..n]);
+            }
+            let req_str = String::from_utf8(req).expect("utf8");
+            let ws_key = req_str
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("sec-websocket-key:"))
+                .expect("key")
+                .split_once(':')
+                .expect("colon")
+                .1
+                .trim();
+            let accept = ws::compute_accept_key(ws_key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: {accept}\r\n\
+                 Sec-WebSocket-Protocol: bogus.v99\r\n\r\n"
+            );
+            tls.write_all(resp.as_bytes()).expect("w2");
+            tls.flush().expect("f2");
+        }
+    });
+
+    let test_tape = TestTape::new("ws_subproto");
+    let mut conn1 = ws::Connection::connect_with_subprotocols(
+        &test_tape.receipt(),
+        "kalshi",
+        "kalshi.predictions.sbe.v1",
+        "wss://localhost/sbe",
+        &addr.to_string(),
+        "localhost",
+        "localhost",
+        "/trade-api/ws/v2",
+        &[],
+        &["kalshi.predictions.sbe.v1"],
+        &certs.trust_store,
+        Duration::from_secs(5),
+        1024 * 1024,
+        test_tape.clock(),
+    )
+    .expect("sbe subproto handshake");
+    assert_eq!(
+        conn1.negotiated_protocol(),
+        Some("kalshi.predictions.sbe.v1")
+    );
+    // Exercise move-consumed `AuthorizedMessage` on WS.
+    struct OneShotWsClose;
+    impl ws::AuthorizedMessage for OneShotWsClose {
+        type Rejection = String;
+        fn materialize_at(self, _gate_at: Stamp) -> Result<Message, String> {
+            Ok(Message::Close(Vec::new()))
+        }
+    }
+    let (_close_seq, _close_at) = conn1
+        .send_authorized(OneShotWsClose)
+        .expect("authorized close");
+    conn1.close().expect("close c1");
+
+    let err2 = ws::Connection::connect_with_subprotocols(
+        &test_tape.receipt(),
+        "kalshi",
+        "kalshi.predictions.sbe.v1",
+        "wss://localhost/sbe",
+        &addr.to_string(),
+        "localhost",
+        "localhost",
+        "/trade-api/ws/v2",
+        &[],
+        &["kalshi.predictions.sbe.v1"],
+        &certs.trust_store,
+        Duration::from_secs(5),
+        1024 * 1024,
+        test_tape.clock(),
+    );
+    assert!(matches!(err2, Err(ws::Error::Upgrade(_))));
+    srv.join().expect("srv join");
+    let _ = test_tape.close_and_read_all();
+}
+
+#[test]
+fn tws_send_unit_checked_separates_before_wire_and_after_write() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind tws checked");
+    let addr = listener.local_addr().expect("addr");
+
+    let srv = thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().expect("accept");
+        let mut hdr = [0u8; 8];
+        tcp.read_exact(&mut hdr).expect("opening hdr");
+        let vlen =
+            usize::try_from(u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]])).expect("vlen");
+        let mut ver = vec![0u8; vlen];
+        tcp.read_exact(&mut ver).expect("ver");
+
+        // Read one accepted unit cleanly, then close socket.
+        let mut ulen_b = [0u8; 4];
+        tcp.read_exact(&mut ulen_b).expect("u1 len");
+        let ulen = usize::try_from(u32::from_be_bytes(ulen_b)).expect("u1");
+        let mut u1 = vec![0u8; ulen];
+        tcp.read_exact(&mut u1).expect("u1 body");
+        assert_eq!(u1, b"placeOrder-ok");
+    });
+
+    let test_tape = TestTape::new("tws_checked");
+    let mut conn = tws::Connection::connect(
+        &test_tape.receipt(),
+        "ibkr",
+        "ibkr/tws-api",
+        "tws://127.0.0.1",
+        &addr.to_string(),
+        "v226..228 +PACEAPI",
+        Duration::from_secs(5),
+        1024 * 1024,
+        test_tape.clock(),
+    )
+    .expect("tws connect");
+
+    // 1. Pre-write hook rejection -> BeforeWire, zero bytes sent, zero KIND_UNIT recorded.
+    let err_pre = conn
+        .send_unit_with_hook(b"refused-order", |_| Err("authority_refused".to_owned()))
+        .expect_err("hook rejects");
+    assert!(matches!(
+        err_pre,
+        tws::SendError::BeforeWire(tws::Error::Protocol(_))
+    ));
+
+    // 2. Move-consumed `AuthorizedUnit` succeeds and returns witnessed (Seq, Stamp).
+    struct OneShotTwsOrder(Vec<u8>);
+    impl tws::AuthorizedUnit for OneShotTwsOrder {
+        type Rejection = String;
+        fn materialize_at(self, _gate_at: Stamp) -> Result<Vec<u8>, String> {
+            Ok(self.0)
+        }
+    }
+    let (ok_seq, _at) = conn
+        .send_unit_authorized(OneShotTwsOrder(b"placeOrder-ok".to_vec()))
+        .expect("authorized send ok");
+    srv.join().expect("srv join");
+
+    // 3. After closing connection cleanly, sending returns BeforeWire(Closed).
+    conn.close().expect("close tws");
+
+    let records = test_tape.close_and_read_all();
+    let units = sent_frames(&records, tws::KIND_UNIT);
+    assert_eq!(units, vec![b"placeOrder-ok".as_slice()]);
+    assert!(records.iter().any(|r| r.seq == ok_seq));
+}
+
+#[test]
+fn ftp_passive_list_directory_and_ntp_clock_bridge_bounds() {
+    // 1. Passive FTP NLST witness
+    let ctrl_listener = TcpListener::bind("127.0.0.1:0").expect("bind ftp ctrl");
+    let ctrl_addr = ctrl_listener.local_addr().expect("ctrl addr");
+    let data_listener = TcpListener::bind("127.0.0.1:0").expect("bind ftp data");
+    let data_port = data_listener.local_addr().expect("data addr").port();
+
+    let ftp_srv = thread::spawn(move || {
+        let (mut ctrl, _) = ctrl_listener.accept().expect("ctrl accept");
+        ctrl.write_all(b"220 CME FTP ready\r\n").expect("220");
+        let mut line = [0u8; 256];
+        let _ = ctrl.read(&mut line).expect("USER");
+        ctrl.write_all(b"331 Password ok\r\n").expect("331");
+        let _ = ctrl.read(&mut line).expect("PASS");
+        ctrl.write_all(b"230 Logged in\r\n").expect("230");
+        let _ = ctrl.read(&mut line).expect("TYPE");
+        ctrl.write_all(b"200 Binary mode\r\n").expect("200");
+        let _ = ctrl.read(&mut line).expect("PASV");
+        let p1 = data_port >> 8;
+        let p2 = data_port & 0xff;
+        ctrl.write_all(format!("227 Entering Passive Mode (127,0,0,1,{p1},{p2})\r\n").as_bytes())
+            .expect("227");
+        let (mut data, _) = data_listener.accept().expect("data accept");
+        let n = ctrl.read(&mut line).expect("NLST");
+        assert!(std::str::from_utf8(&line[..n])
+            .expect("utf8")
+            .starts_with("NLST /fprf/csv"));
+        ctrl.write_all(b"150 Opening listing\r\n").expect("150");
+        data.write_all(b"CME.EventContracts.20261207.csv\r\ncmeg.fut.prf.csv.zip\r\n")
+            .expect("list bytes");
+        drop(data);
+        ctrl.write_all(b"226 Transfer complete\r\n").expect("226");
+        let _ = ctrl.read(&mut line);
+        ctrl.write_all(b"221 Bye\r\n").expect("221");
+    });
+
+    let test_tape = TestTape::new("ftp_nlst_and_ntp_bounds");
+    let mut sess = ftp::Session::connect_and_login(
+        &test_tape.receipt(),
+        "cme",
+        "cmegroup/fprf-ftp",
+        "ftp://127.0.0.1/fprf/csv",
+        &ctrl_addr.to_string(),
+        "anonymous",
+        &FtpPassword::Anonymous("semarb@localhost".to_owned()),
+        Duration::from_secs(5),
+        Some(Duration::from_secs(5)),
+        test_tape.clock(),
+    )
+    .expect("ftp login");
+    let listing = sess
+        .list_directory("/fprf/csv", Duration::from_secs(5), 1024 * 1024)
+        .expect("nlst");
+    assert_eq!(
+        listing.entries,
+        vec![
+            "CME.EventContracts.20261207.csv".to_owned(),
+            "cmeg.fut.prf.csv.zip".to_owned(),
+        ]
+    );
+    assert!(matches!(listing.end, TransferEnd::CompletedWith226 { .. }));
+    sess.quit().expect("ftp quit");
+    ftp_srv.join().expect("ftp srv");
+
+    // 2. NTP clock_bridge_bounds exact arithmetic check
+    let sample = ntp::Reading {
+        stream_id: tape::record::StreamId(Seq(1)),
+        sent_seq: Seq(2),
+        reply_seq: Seq(3),
+        sent_at: Stamp {
+            wall_ns: 1_000,
+            monotonic_ns: 100,
+        },
+        received_at: Stamp {
+            wall_ns: 1_011,
+            monotonic_ns: 111,
+        },
+        leap_indicator: 0,
+        stratum: 2,
+        root_delay_ns: 4_000_000,      // half = 2_000_000
+        root_dispersion_ns: 2_000_000, // full = 2_000_000
+        server_receive_wall_ns: 0,
+        server_transmit_wall_ns: 0,
+        offset_ns: -3_000_000,
+        round_trip_delay_ns: 10_000_001, // ceil(10_000_001 / 2) = 5_000_001
+        host_monotonic_rtt_ns: 10_000_001,
+    };
+    let (min_off, max_off) = sample.clock_bridge_bounds();
+    // half_width = 5_000_001 + 2_000_000 + 2_000_000 = 9_000_001
+    assert_eq!(min_off, -12_000_001);
+    assert_eq!(max_off, 6_000_001);
+
+    let _ = test_tape.close_and_read_all();
+}
+
 /// Optional live read-only production interop smoke test (`cargo test -p wire -- --ignored`).
 /// Verifies real `webpki-roots` TLS 1.3 HTTP/1.1 against Kalshi public REST, real TLS WebSocket
 /// against Coinbase public WS (`heartbeats`), and real UDP NTPv4 against `time.cloudflare.com:123`.
@@ -1268,4 +1828,177 @@ fn live_readonly_smoke_kalshi_http_coinbase_ws_and_cloudflare_ntp() {
 
     let records = test_tape.close_and_read_all();
     assert!(records.len() >= 15);
+}
+
+#[test]
+fn http1_authorized_handoff_stale_eviction_and_open_content_encodings() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let certs = make_test_tls_certs("localhost");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind auth http1");
+    let addr = listener.local_addr().expect("addr");
+    let srv_cfg = certs.server_config.clone();
+
+    let deflate_plain = b"{\"deflate\":true}";
+    let len_u16 = u16::try_from(deflate_plain.len()).expect("fits u16");
+    let nlen_u16 = !len_u16;
+    let mut zlib_body = vec![0x78, 0x01, 0x01];
+    zlib_body.extend_from_slice(&len_u16.to_le_bytes());
+    zlib_body.extend_from_slice(&nlen_u16.to_le_bytes());
+    zlib_body.extend_from_slice(deflate_plain);
+    zlib_body.extend_from_slice(&wire::gzip::adler32(deflate_plain).to_be_bytes());
+    let zlib_body_srv = zlib_body.clone();
+    let custom_raw = b"VENDOR_CUSTOM_COMPRESSED_BYTES".to_vec();
+    let custom_raw_srv = custom_raw.clone();
+
+    let srv = thread::spawn(move || {
+        // Conn 1: serves one keep-alive response, then server closes connection (making it stale).
+        {
+            let (tcp, _) = listener.accept().expect("a1");
+            let mut tls =
+                StreamOwned::new(ServerConnection::new(srv_cfg.clone()).expect("s1"), tcp);
+            let mut req = Vec::new();
+            let mut tmp = [0u8; 1024];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tls.read(&mut tmp).expect("r1");
+                req.extend_from_slice(&tmp[..n]);
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nContent-Length: {}\r\n\r\n",
+                zlib_body_srv.len()
+            );
+            tls.write_all(resp.as_bytes()).expect("w1h");
+            tls.write_all(&zlib_body_srv).expect("w1b");
+            tls.flush().expect("f1");
+            // Drop Conn 1 -> sends TLS close_notify / TCP FIN while client holds it idle!
+        }
+        // Conn 2: serves non-RFC custom `Content-Encoding: x-vendor-zstd` on keep-alive.
+        {
+            let (tcp, _) = listener.accept().expect("a2");
+            let mut tls = StreamOwned::new(ServerConnection::new(srv_cfg).expect("s2"), tcp);
+            for _ in 0..2 {
+                let mut req = Vec::new();
+                let mut tmp = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = tls.read(&mut tmp).expect("r2");
+                    if n == 0 {
+                        return;
+                    }
+                    req.extend_from_slice(&tmp[..n]);
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: x-vendor-zstd\r\nContent-Length: {}\r\n\r\n",
+                    custom_raw_srv.len()
+                );
+                tls.write_all(resp.as_bytes()).expect("w2h");
+                tls.write_all(&custom_raw_srv).expect("w2b");
+                tls.flush().expect("f2");
+            }
+        }
+    });
+
+    let test_tape = TestTape::new("http1_auth_open");
+    let pool = http1::KeepAlivePool::new(
+        certs.trust_store,
+        Duration::from_secs(5),
+        Some(Duration::from_secs(5)),
+        Duration::from_secs(30),
+        2,
+    );
+    let key = http1::PoolKey {
+        connect_addr: addr.to_string(),
+        server_name: "localhost".to_owned(),
+        origin: "venue".to_owned(),
+        channel: "rest/orders".to_owned(),
+    };
+
+    // Single-use, non-Clone LCF handoff witness.
+    struct OneShotHttpWrite {
+        target: String,
+        invocations: Arc<AtomicUsize>,
+    }
+    impl http1::AuthorizedRequest for OneShotHttpWrite {
+        type Rejection = String;
+        fn materialize_at(self, _gate_at: Stamp) -> Result<http1::Request, String> {
+            self.invocations.fetch_add(1, Ordering::SeqCst);
+            Ok(http1::Request {
+                method: "POST".to_owned(),
+                target: self.target,
+                headers: vec![Header::plain(
+                    "Accept-Encoding",
+                    "gzip, deflate, x-vendor-zstd",
+                )],
+                body: Vec::new(),
+            })
+        }
+    }
+
+    // 1. Warm pool with deflate response (Conn 1).
+    let calls1 = Arc::new(AtomicUsize::new(0));
+    let r1 = pool
+        .exchange_authorized(
+            &key,
+            "localhost",
+            "https://localhost/orders",
+            &test_tape.receipt(),
+            test_tape.clock(),
+            OneShotHttpWrite {
+                target: "/v1/orders/1".to_owned(),
+                invocations: Arc::clone(&calls1),
+            },
+            1024 * 1024,
+            http1::ContentDecodePolicy::BuiltInOrRaw,
+        )
+        .expect("r1 deflate");
+    assert_eq!(r1.body, deflate_plain);
+    assert_eq!(calls1.load(Ordering::SeqCst), 1);
+
+    // Give server thread a moment to drop Conn 1 (sending FIN/close_notify).
+    thread::sleep(Duration::from_millis(50));
+
+    // 2. Pool evicts stale Conn 1 BEFORE consuming OneShotHttpWrite, opens Conn 2, and
+    //    passes non-RFC `x-vendor-zstd` raw bytes cleanly under `BuiltInOrRaw`.
+    let calls2 = Arc::new(AtomicUsize::new(0));
+    let r2 = pool
+        .exchange_authorized(
+            &key,
+            "localhost",
+            "https://localhost/orders",
+            &test_tape.receipt(),
+            test_tape.clock(),
+            OneShotHttpWrite {
+                target: "/v1/orders/2".to_owned(),
+                invocations: Arc::clone(&calls2),
+            },
+            1024 * 1024,
+            http1::ContentDecodePolicy::BuiltInOrRaw,
+        )
+        .expect("r2 custom encoding passthrough");
+    assert_eq!(r2.body, custom_raw);
+    assert_eq!(calls2.load(Ordering::SeqCst), 1);
+
+    // 3. Strict `BuiltInOnly` refuses unknown encoding explicitly.
+    let calls3 = Arc::new(AtomicUsize::new(0));
+    let err3 = pool
+        .exchange_authorized(
+            &key,
+            "localhost",
+            "https://localhost/orders",
+            &test_tape.receipt(),
+            test_tape.clock(),
+            OneShotHttpWrite {
+                target: "/v1/orders/3".to_owned(),
+                invocations: Arc::clone(&calls3),
+            },
+            1024 * 1024,
+            http1::ContentDecodePolicy::BuiltInOnly,
+        )
+        .expect_err("BuiltInOnly refuses unknown encoding");
+    assert!(matches!(err3, http1::Error::AfterWrite { .. }));
+    assert_eq!(calls3.load(Ordering::SeqCst), 1);
+
+    pool.close_all();
+    srv.join().expect("srv join");
+    let _ = test_tape.close_and_read_all();
 }

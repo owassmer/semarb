@@ -16,6 +16,7 @@ pub mod auth;
 pub mod backlog;
 pub mod encoding;
 pub mod ftp;
+pub mod gzip;
 pub mod http1;
 pub mod ntp;
 pub mod poll;

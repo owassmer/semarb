@@ -1,0 +1,21 @@
+{
+  "fixture_id": "ibkr/account/tws_v228_execution_details",
+  "origin": "ibkr",
+  "channel": "ibkr/tws-api",
+  "encoding": "tws_proto",
+  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
+  "source_ref": "interactivebrokers.github.io/tws-api/executions_commissions.html (TWS v228 canonicalMsgId=11 ExecutionDetails)",
+  "coordinate_basis": "IBKR TWS v228 ExecutionDetails fill posting protobuf frame",
+  "payload_len": 70,
+  "payload_sha256": "3e95ffb670a61ec394db354f313f5af56b757df215d3bc47c032d36b1897d62d",
+  "payload_b64": "AAAA0wjZNho9CGUSFzAwMDFmNGU4LjY3NTQwMWEwLjAxLjAxGhUyMDI2MTIwNyAxNjo1MDowMCBVVEMiCURVUjQxNjAxNQ==",
+  "decoded_wire_fields": {
+    "handshake": false,
+    "wireMsgId": 211,
+    "canonicalMsgId": 11,
+    "isProtobuf": true,
+    "reqId": 7001,
+    "execId": "0001f4e8.675401a0.01.01",
+    "account": "DUR416015"
+  }
+}
