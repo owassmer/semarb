@@ -3,9 +3,9 @@
 //! It is asked once, here, and it has two answers (evidence statement, sections 0 and 4.1).
 //!
 //! - **It is.** Then every part of the frame is bound: a value for each binding of the row's
-//!   shape, or that its source did not say it, and for each list one such set for each element.
-//!   What the record establishes is a total function of this, with no case for a part that
-//!   could not be read, because there is none.
+//!   shape, or that its source did not say it; each instant the row makes of them; and for each
+//!   list one such set for each element. What the record establishes is a total function of
+//!   this, with no case for a part that could not be read, because there is none.
 //! - **It is not.** Then nothing of the frame is read.
 //!
 //! That a frame is not as described is not a state of the source's message. The frame's bytes
@@ -19,6 +19,8 @@
 //! frame and its description part company. It is for whoever repairs the description, who has
 //! the frame, the shape and that path, and so has the reason. Nothing reads it, and where a
 //! frame parts from its description in several places nothing is claimed of which one is given.
+//! Where what parts company is an instant (its parts are said and are no instant), the place is
+//! the root.
 //!
 //! What it is for a node to be as a shape describes:
 //!
@@ -26,57 +28,66 @@
 //!   the member's presence allows, and what it holds there is as the member's shape describes;
 //!   and it holds no other key, unless the shape says its source's protocol provides for keys a
 //!   client does not read;
-//! - a **list**: the node is an array, each element as the one shape describes;
+//! - a **list**: the node is an array, each element as the list's group describes;
 //! - a **tuple**: the node is an array of that many elements, each as its own shape describes;
-//! - a **binding**: the node is a token of the binding's kind and form;
+//! - a **token**: the node is a token of each binding it is read as, in kind and form;
 //! - a **telling part** and a part **not held**: any node.
+//!
+//! And a frame is as a group describes when its node is as the group's shape describes and each
+//! instant of the group whose parts are all said is an instant.
+//!
+//! ## What is bound
+//!
+//! A group's bindings are bound by type (`Values`): its keys together, its numbers together,
+//! and so on, each in the order the shape lists them, so the place of a binding among those of
+//! its type is the place of its value. What reads the third number of a group is given a number
+//! or that it was not said, and can be given nothing else.
+//!
+//! A place may be in a group around the one it is read from. The groups around are read from
+//! copies of their values, outermost first (`within`). Aeneas does not translate a vector of
+//! borrows (nightly-2026.12.06: "unsupported nested borrows").
 
 use alloc::vec::Vec;
 
 use crate::decimal::{read, Exponents};
-use crate::name::{Kind, Named, Scoped};
-use crate::num::{Mag, PosQ, Sign, Q};
+use crate::history::{FixBasis, Side};
+use crate::instant::{civil, counted, Date, Offset, Time, TimeOfDay, UtcInstant};
+use crate::name::{Clock, Scoped};
+use crate::num::{Int, Mag, Sign, Q};
 use crate::opt::Opt;
 use crate::schema::Digest;
 use crate::shape::{
-    Additional, Binding, Choice, Part, Presence, Shape, Symbol, Telling, Token, Told, Written,
+    Additional, Binding, Choice, Code, CountAt, Direction, DirectionAt, Group, Instant, Made,
+    NumberAt, OffsetFrom, Part, Presence, Shape, Telling, Token, Told, Written,
 };
 use crate::text::Text;
 use crate::tree::{held_under, Held, Member, Node, Segment};
 
-/// What a binding gives.
-#[derive(Clone, PartialEq, Eq)]
-pub enum Value {
-    Name { name: Named },
-    Number { quantity: Q },
-    Count { value: Mag },
-    Text { bytes: Text },
-    Symbol { symbol: Symbol },
-    Flag { value: bool },
-    Digest { digest: Digest },
+/// What a group's bindings give, by type, each in the order the shape lists the bindings of
+/// that type; and the instants made of them, in the order the group lists those.
+#[derive(Clone)]
+pub struct Values {
+    pub keys: Vec<Opt<Scoped>>,
+    pub numbers: Vec<Opt<Q>>,
+    pub counts: Vec<Opt<Mag>>,
+    pub texts: Vec<Opt<Text>>,
+    pub flags: Vec<Opt<bool>>,
+    pub sides: Vec<Opt<Side>>,
+    pub bases: Vec<Opt<FixBasis>>,
+    pub directions: Vec<Opt<Direction>>,
+    pub digests: Vec<Opt<Digest>>,
+    pub instants: Vec<Opt<UtcInstant>>,
 }
 
-/// A binding of the row, and what it is bound to: a value, or that its source did not say it.
-pub struct Bound {
-    pub binding: usize,
-    pub value: Opt<Value>,
-}
-
-/// A list of the row, and its elements, each with what is bound within it; or that the list is
-/// within a part its source did not say.
-pub struct BoundList {
-    pub list: usize,
-    pub elements: Opt<Vec<Scope>>,
-}
-
-/// What is bound at the root, or within one element of a list.
+/// What is bound in one group: its values, and for each of its lists the group of each
+/// element, or that the list is within a part its source did not say.
 pub struct Scope {
-    pub bound: Vec<Bound>,
-    pub lists: Vec<BoundList>,
+    pub values: Values,
+    pub lists: Vec<Opt<Vec<Scope>>>,
 }
 
-/// Whether a frame is as its row's shape describes: bound in every part, or not, with a place
-/// where it is not.
+/// Whether a frame is as its row describes: bound in every part, or not, with a place where it
+/// is not.
 pub enum Fitted {
     As { scope: Scope },
     Not { place: Vec<Segment> },
@@ -89,56 +100,168 @@ pub enum Kinded {
     Not { place: Vec<Segment> },
 }
 
-fn nothing_bound() -> Scope {
-    Scope {
-        bound: Vec::new(),
+/// The values of a group and of the groups around it, outermost first, so that the group
+/// `out` groups outward from the last is at `len - 1 - out`.
+pub(crate) fn within(around: &[Values], own: &Values) -> Vec<Values> {
+    let mut env: Vec<Values> = Vec::new();
+    let mut i: usize = 0;
+    while i < around.len() {
+        env.push(around[i].clone());
+        i += 1;
+    }
+    env.push(own.clone());
+    env
+}
+
+/// The values of the group `out` groups outward from the innermost.
+pub(crate) fn group_at(env: &[Values], out: usize) -> &Values {
+    &env[env.len() - 1 - out]
+}
+
+// What is bound while a shape is being walked: a group's values, and its lists. A list keeps
+// the instants its elements' groups make until every group around them is whole, since an
+// instant may be made of what a group around it binds.
+
+struct Walking {
+    values: Values,
+    lists: Vec<WalkedList>,
+}
+
+struct WalkedList {
+    instants: Vec<Instant>,
+    elements: Opt<Vec<Walking>>,
+}
+
+/// Whether a node is as its shape describes, so far as the shape goes: bound, or not, with the
+/// place gathered from the part outward.
+enum Walked {
+    As { walking: Walking },
+    Not { place: Vec<Segment> },
+}
+
+fn nothing_bound() -> Walking {
+    Walking {
+        values: Values {
+            keys: Vec::new(),
+            numbers: Vec::new(),
+            counts: Vec::new(),
+            texts: Vec::new(),
+            flags: Vec::new(),
+            sides: Vec::new(),
+            bases: Vec::new(),
+            directions: Vec::new(),
+            digests: Vec::new(),
+            instants: Vec::new(),
+        },
         lists: Vec::new(),
     }
 }
 
-/// A scope, and one more binding bound in it.
-fn bind(scope: Scope, binding: usize, value: Opt<Value>) -> Scope {
-    let mut scope = scope;
-    scope.bound.push(Bound { binding, value });
-    scope
+// One more binding bound, of each type.
+
+fn with_key(walking: Walking, value: Opt<Scoped>) -> Walking {
+    let mut walking = walking;
+    walking.values.keys.push(value);
+    walking
 }
 
-/// A scope, and one more list bound in it.
-fn bind_list(scope: Scope, list: usize, elements: Opt<Vec<Scope>>) -> Scope {
-    let mut scope = scope;
-    scope.lists.push(BoundList { list, elements });
-    scope
+fn with_number(walking: Walking, value: Opt<Q>) -> Walking {
+    let mut walking = walking;
+    walking.values.numbers.push(value);
+    walking
+}
+
+fn with_count(walking: Walking, value: Opt<Mag>) -> Walking {
+    let mut walking = walking;
+    walking.values.counts.push(value);
+    walking
+}
+
+fn with_text(walking: Walking, value: Opt<Text>) -> Walking {
+    let mut walking = walking;
+    walking.values.texts.push(value);
+    walking
+}
+
+fn with_flag(walking: Walking, value: Opt<bool>) -> Walking {
+    let mut walking = walking;
+    walking.values.flags.push(value);
+    walking
+}
+
+fn with_side(walking: Walking, value: Opt<Side>) -> Walking {
+    let mut walking = walking;
+    walking.values.sides.push(value);
+    walking
+}
+
+fn with_basis(walking: Walking, value: Opt<FixBasis>) -> Walking {
+    let mut walking = walking;
+    walking.values.bases.push(value);
+    walking
+}
+
+fn with_direction(walking: Walking, value: Opt<Direction>) -> Walking {
+    let mut walking = walking;
+    walking.values.directions.push(value);
+    walking
+}
+
+fn with_digest(walking: Walking, value: Opt<Digest>) -> Walking {
+    let mut walking = walking;
+    walking.values.digests.push(value);
+    walking
+}
+
+fn copied_instants(instants: &[Instant]) -> Vec<Instant> {
+    let mut out: Vec<Instant> = Vec::new();
+    let mut i: usize = 0;
+    while i < instants.len() {
+        out.push(instants[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// One more list bound: the instants its elements' groups make, and its elements.
+fn with_list(walking: Walking, element: &Group, elements: Opt<Vec<Walking>>) -> Walking {
+    let mut walking = walking;
+    walking.lists.push(WalkedList {
+        instants: copied_instants(&element.instants),
+        elements,
+    });
+    walking
 }
 
 // A place is gathered on the way out of the shape, from the part outward, and only where the
 // answer is that the frame is not as described: a frame that is, costs no path.
 
 /// Not as described, at this very node.
-fn not_here() -> Fitted {
-    Fitted::Not { place: Vec::new() }
+fn not_here() -> Walked {
+    Walked::Not { place: Vec::new() }
 }
 
 /// A member's answer as its object's: where it is not as described, the place is under the key.
-fn under_key(fitted: Fitted, key: &Text) -> Fitted {
-    match fitted {
-        Fitted::As { scope } => Fitted::As { scope },
-        Fitted::Not { place } => {
+fn under_key(walked: Walked, key: &Text) -> Walked {
+    match walked {
+        Walked::As { walking } => Walked::As { walking },
+        Walked::Not { place } => {
             let mut place = place;
             place.push(Segment::Key { name: key.clone() });
-            Fitted::Not { place }
+            Walked::Not { place }
         }
     }
 }
 
 /// An element's answer as its array's: where it is not as described, the place is at the
 /// position.
-fn at_position(fitted: Fitted, position: usize) -> Fitted {
-    match fitted {
-        Fitted::As { scope } => Fitted::As { scope },
-        Fitted::Not { place } => {
+fn at_position(walked: Walked, position: usize) -> Walked {
+    match walked {
+        Walked::As { walking } => Walked::As { walking },
+        Walked::Not { place } => {
             let mut place = place;
             place.push(Segment::Position { position });
-            Fitted::Not { place }
+            Walked::Not { place }
         }
     }
 }
@@ -172,27 +295,23 @@ fn written_bytes(written: Written, node: &Node) -> Option<&[u8]> {
     }
 }
 
-/// A numeral's value times its binding's scale, where the bytes are a numeral its source writes.
-fn read_number(bytes: &[u8], exponents: Exponents, scale: &PosQ) -> Option<Value> {
-    match read(bytes, exponents) {
-        Some(value) => Some(Value::Number {
-            quantity: value.scaled(Sign::Pos, scale),
-        }),
+/// The value of a token that is a numeral its source writes.
+fn numeral(written: Written, exponents: Exponents, node: &Node) -> Option<Q> {
+    match written_bytes(written, node) {
+        Some(bytes) => read(bytes, exponents),
         None => None,
     }
 }
 
 /// A rational as a natural number, where it is one.
-fn natural(value: Q) -> Option<Value> {
+fn natural(value: Q) -> Option<Mag> {
     match value {
-        Q::Zero => Some(Value::Count { value: Mag::zero() }),
+        Q::Zero => Some(Mag::zero()),
         Q::Of { sign, size } => match sign {
             Sign::Neg => None,
             Sign::Pos => {
                 if size.denom().is_one() {
-                    Some(Value::Count {
-                        value: size.numer().as_mag().clone(),
-                    })
+                    Some(size.numer().as_mag().clone())
                 } else {
                     None
                 }
@@ -201,16 +320,10 @@ fn natural(value: Q) -> Option<Value> {
     }
 }
 
-fn read_count(bytes: &[u8], exponents: Exponents) -> Option<Value> {
-    match read(bytes, exponents) {
+/// The value of a token that is a numeral of a natural number.
+fn count(written: Written, exponents: Exponents, node: &Node) -> Option<Mag> {
+    match numeral(written, exponents, node) {
         Some(value) => natural(value),
-        None => None,
-    }
-}
-
-fn read_digest(bytes: &[u8]) -> Option<Value> {
-    match Digest::from_bytes(bytes) {
-        Some(digest) => Some(Value::Digest { digest }),
         None => None,
     }
 }
@@ -278,7 +391,8 @@ fn looked(entry: Entry, place: usize, is_it: bool) -> Entry {
     }
 }
 
-fn read_choice(table: &[Choice], node: &Node) -> Option<Value> {
+/// Which entry of a choice's table a frame's token is.
+fn chosen<S>(table: &[Choice<S>], node: &Node) -> Entry {
     let mut entry = Entry::NotYet;
     let mut i: usize = 0;
     while i < table.len() {
@@ -286,129 +400,232 @@ fn read_choice(table: &[Choice], node: &Node) -> Option<Value> {
         entry = looked(entry, i, is_it);
         i += 1;
     }
-    match entry {
-        Entry::At { place } => Some(Value::Symbol {
-            symbol: table[place].symbol.clone(),
-        }),
-        Entry::NotYet => None,
-    }
+    entry
 }
 
-fn read_key(kind: Kind, registry: &Text, written: Written, node: &Node) -> Option<Value> {
-    match written_bytes(written, node) {
-        Some(bytes) => Some(Value::Name {
-            name: Named::of(kind, Scoped::of(registry.bytes(), bytes)),
-        }),
-        None => None,
-    }
+fn bound(walking: Walking) -> Walked {
+    Walked::As { walking }
 }
 
-fn read_text(node: &Node) -> Option<Value> {
-    match node {
-        Node::Text { bytes } => Some(Value::Text {
-            bytes: bytes.clone(),
-        }),
-        Node::Number { bytes: _ }
-        | Node::Flag { value: _ }
-        | Node::Null
-        | Node::Object { members: _ }
-        | Node::Array { items: _ } => None,
-    }
-}
-
-fn read_flag(node: &Node) -> Option<Value> {
-    match node {
-        Node::Flag { value } => Some(Value::Flag { value: *value }),
-        Node::Text { bytes: _ }
-        | Node::Number { bytes: _ }
-        | Node::Null
-        | Node::Object { members: _ }
-        | Node::Array { items: _ } => None,
-    }
-}
-
-fn read_digest_token(node: &Node) -> Option<Value> {
-    match node {
-        Node::Text { bytes } => read_digest(bytes.bytes()),
-        Node::Number { bytes: _ }
-        | Node::Flag { value: _ }
-        | Node::Null
-        | Node::Object { members: _ }
-        | Node::Array { items: _ } => None,
-    }
-}
-
-/// What a token gives as a binding, where it is of the binding's kind and form.
-fn read_binding(kind: &Binding, node: &Node) -> Option<Value> {
+/// A token read as one binding: of the binding's kind and form, and bound; or not.
+fn fit_reading(kind: &Binding, node: &Node, walking: Walking) -> Walked {
     match kind {
-        Binding::Key {
-            kind,
-            registry,
-            written,
-        } => read_key(*kind, registry, *written, node),
+        Binding::Key { registry, written } => match written_bytes(*written, node) {
+            Some(bytes) => bound(with_key(
+                walking,
+                Opt::Some {
+                    value: Scoped::of(registry.bytes(), bytes),
+                },
+            )),
+            None => not_here(),
+        },
         Binding::Number {
             written,
             exponents,
             scale,
-        } => match written_bytes(*written, node) {
-            Some(bytes) => read_number(bytes, *exponents, scale),
-            None => None,
+            measure: _,
+        } => match numeral(*written, *exponents, node) {
+            Some(value) => bound(with_number(
+                walking,
+                Opt::Some {
+                    value: value.scaled(Sign::Pos, scale),
+                },
+            )),
+            None => not_here(),
         },
-        Binding::Count { written, exponents } => match written_bytes(*written, node) {
-            Some(bytes) => read_count(bytes, *exponents),
-            None => None,
+        Binding::Count { written, exponents } => match count(*written, *exponents, node) {
+            Some(value) => bound(with_count(walking, Opt::Some { value })),
+            None => not_here(),
         },
-        Binding::Text => read_text(node),
-        Binding::Choice { table } => read_choice(table, node),
-        Binding::Flag => read_flag(node),
-        Binding::Digest => read_digest_token(node),
+        Binding::Text => match node {
+            Node::Text { bytes } => bound(with_text(
+                walking,
+                Opt::Some {
+                    value: bytes.clone(),
+                },
+            )),
+            Node::Number { bytes: _ }
+            | Node::Flag { value: _ }
+            | Node::Null
+            | Node::Object { members: _ }
+            | Node::Array { items: _ } => not_here(),
+        },
+        Binding::Flag => match node {
+            Node::Flag { value } => bound(with_flag(walking, Opt::Some { value: *value })),
+            Node::Text { bytes: _ }
+            | Node::Number { bytes: _ }
+            | Node::Null
+            | Node::Object { members: _ }
+            | Node::Array { items: _ } => not_here(),
+        },
+        Binding::Digest => match node {
+            Node::Text { bytes } => match Digest::from_bytes(bytes.bytes()) {
+                Some(digest) => bound(with_digest(walking, Opt::Some { value: digest })),
+                None => not_here(),
+            },
+            Node::Number { bytes: _ }
+            | Node::Flag { value: _ }
+            | Node::Null
+            | Node::Object { members: _ }
+            | Node::Array { items: _ } => not_here(),
+        },
+        Binding::KeyOf { registry, table } => match chosen(table, node) {
+            Entry::At { place } => bound(with_key(
+                walking,
+                Opt::Some {
+                    value: Scoped::of(registry.bytes(), table[place].symbol.bytes()),
+                },
+            )),
+            Entry::NotYet => not_here(),
+        },
+        Binding::CountOf { table } => match chosen(table, node) {
+            Entry::At { place } => bound(with_count(
+                walking,
+                Opt::Some {
+                    value: table[place].symbol.clone(),
+                },
+            )),
+            Entry::NotYet => not_here(),
+        },
+        Binding::FlagOf { table } => match chosen(table, node) {
+            Entry::At { place } => bound(with_flag(
+                walking,
+                Opt::Some {
+                    value: table[place].symbol,
+                },
+            )),
+            Entry::NotYet => not_here(),
+        },
+        Binding::SideOf { table } => match chosen(table, node) {
+            Entry::At { place } => bound(with_side(
+                walking,
+                Opt::Some {
+                    value: table[place].symbol,
+                },
+            )),
+            Entry::NotYet => not_here(),
+        },
+        Binding::BasisOf { table } => match chosen(table, node) {
+            Entry::At { place } => bound(with_basis(
+                walking,
+                Opt::Some {
+                    value: table[place].symbol,
+                },
+            )),
+            Entry::NotYet => not_here(),
+        },
+        Binding::DirectionOf { table } => match chosen(table, node) {
+            Entry::At { place } => bound(with_direction(
+                walking,
+                Opt::Some {
+                    value: table[place].symbol,
+                },
+            )),
+            Entry::NotYet => not_here(),
+        },
     }
 }
 
-/// A scope, and what a shape binds where its source did not say the part: each binding in it
-/// not said, and each list in it not said.
-fn unsaid(shape: &Shape, scope: Scope) -> Scope {
+/// What was read of a token so far, and one more binding it is read as.
+fn and_reading(so_far: Walked, kind: &Binding, node: &Node) -> Walked {
+    match so_far {
+        Walked::Not { place } => Walked::Not { place },
+        Walked::As { walking } => fit_reading(kind, node, walking),
+    }
+}
+
+fn fit_token(read: &Binding, also: &[Binding], node: &Node, walking: Walking) -> Walked {
+    let mut so_far = fit_reading(read, node, walking);
+    let mut i: usize = 0;
+    while i < also.len() {
+        so_far = and_reading(so_far, &also[i], node);
+        i += 1;
+    }
+    so_far
+}
+
+/// One binding bound as not said.
+fn unsaid_reading(kind: &Binding, walking: Walking) -> Walking {
+    match kind {
+        Binding::Key {
+            registry: _,
+            written: _,
+        }
+        | Binding::KeyOf {
+            registry: _,
+            table: _,
+        } => with_key(walking, Opt::None),
+        Binding::Number {
+            written: _,
+            exponents: _,
+            scale: _,
+            measure: _,
+        } => with_number(walking, Opt::None),
+        Binding::Count {
+            written: _,
+            exponents: _,
+        }
+        | Binding::CountOf { table: _ } => with_count(walking, Opt::None),
+        Binding::Text => with_text(walking, Opt::None),
+        Binding::Flag | Binding::FlagOf { table: _ } => with_flag(walking, Opt::None),
+        Binding::Digest => with_digest(walking, Opt::None),
+        Binding::SideOf { table: _ } => with_side(walking, Opt::None),
+        Binding::BasisOf { table: _ } => with_basis(walking, Opt::None),
+        Binding::DirectionOf { table: _ } => with_direction(walking, Opt::None),
+    }
+}
+
+/// What a shape binds where its source did not say the part: each binding in it not said, and
+/// each list in it not said.
+fn unsaid(shape: &Shape, walking: Walking) -> Walking {
     match shape {
-        Shape::Binding { binding, kind: _ } => bind(scope, *binding, Opt::None),
-        Shape::List { list, element: _ } => bind_list(scope, *list, Opt::None),
+        Shape::Token { read, also } => {
+            let mut walking = unsaid_reading(read, walking);
+            let mut i: usize = 0;
+            while i < also.len() {
+                walking = unsaid_reading(&also[i], walking);
+                i += 1;
+            }
+            walking
+        }
+        Shape::List { element } => with_list(walking, element, Opt::None),
         Shape::Object {
             members,
             additional: _,
         } => {
-            let mut scope = scope;
+            let mut walking = walking;
             let mut i: usize = 0;
             while i < members.len() {
-                scope = unsaid_part(&members[i], scope);
+                walking = unsaid_part(&members[i], walking);
                 i += 1;
             }
-            scope
+            walking
         }
         Shape::Tuple { parts } => {
-            let mut scope = scope;
+            let mut walking = walking;
             let mut i: usize = 0;
             while i < parts.len() {
-                scope = unsaid(&parts[i], scope);
+                walking = unsaid(&parts[i], walking);
                 i += 1;
             }
-            scope
+            walking
         }
-        Shape::Telling | Shape::NotHeld => scope,
+        Shape::Telling | Shape::NotHeld => walking,
     }
 }
 
-fn unsaid_part(part: &Part, scope: Scope) -> Scope {
+fn unsaid_part(part: &Part, walking: Walking) -> Walking {
     match part {
         Part::Of {
             key: _,
             presence: _,
             shape,
-        } => unsaid(shape, scope),
+        } => unsaid(shape, walking),
         Part::ListOrNone {
             key: _,
-            list,
-            element: _,
+            element,
             by: _,
-        } => bind_list(scope, *list, Opt::None),
+        } => with_list(walking, element, Opt::None),
     }
 }
 
@@ -439,7 +656,7 @@ fn is_null(node: &Node) -> bool {
 }
 
 /// A member of the shape whose key the node does not hold.
-fn fit_left_out(part: &Part, scope: Scope) -> Fitted {
+fn fit_left_out(part: &Part, walking: Walking) -> Walked {
     match part {
         Part::Of {
             key: _,
@@ -447,26 +664,21 @@ fn fit_left_out(part: &Part, scope: Scope) -> Fitted {
             shape,
         } => {
             if may_be_left_out(*presence) {
-                Fitted::As {
-                    scope: unsaid(shape, scope),
-                }
+                bound(unsaid(shape, walking))
             } else {
                 not_here()
             }
         }
         Part::ListOrNone {
             key: _,
-            list,
-            element: _,
+            element,
             by: _,
-        } => Fitted::As {
-            scope: bind_list(scope, *list, Opt::Some { value: Vec::new() }),
-        },
+        } => bound(with_list(walking, element, Opt::Some { value: Vec::new() })),
     }
 }
 
 /// A member of the shape whose key the node holds once, with what it holds.
-fn fit_held(part: &Part, value: &Node, scope: Scope) -> Fitted {
+fn fit_held(part: &Part, value: &Node, walking: Walking) -> Walked {
     match part {
         Part::Of {
             key: _,
@@ -475,40 +687,37 @@ fn fit_held(part: &Part, value: &Node, scope: Scope) -> Fitted {
         } => {
             if is_null(value) {
                 if may_be_null(*presence) {
-                    Fitted::As {
-                        scope: unsaid(shape, scope),
-                    }
+                    bound(unsaid(shape, walking))
                 } else {
-                    fit_onto(shape, value, scope)
+                    fit_onto(shape, value, walking)
                 }
             } else {
-                fit_onto(shape, value, scope)
+                fit_onto(shape, value, walking)
             }
         }
         Part::ListOrNone {
             key: _,
-            list,
             element,
             by: _,
-        } => fit_list(*list, element, value, scope),
+        } => fit_list(element, value, walking),
     }
 }
 
 /// One member of an object's shape against the members a node holds, by how often the node
 /// holds its key.
-fn fit_keyed(part: &Part, held: &[Member], scope: Scope) -> Fitted {
+fn fit_keyed(part: &Part, held: &[Member], walking: Walking) -> Walked {
     match held_under(held, part.key().bytes()) {
         Held::Twice => not_here(),
-        Held::Never => fit_left_out(part, scope),
-        Held::Once { value } => fit_held(part, value, scope),
+        Held::Never => fit_left_out(part, walking),
+        Held::Once { value } => fit_held(part, value, walking),
     }
 }
 
 /// What was fitted so far, and one more member of the shape.
-fn and_part(so_far: Fitted, part: &Part, held: &[Member]) -> Fitted {
+fn and_part(so_far: Walked, part: &Part, held: &[Member]) -> Walked {
     match so_far {
-        Fitted::Not { place } => Fitted::Not { place },
-        Fitted::As { scope } => under_key(fit_keyed(part, held, scope), part.key()),
+        Walked::Not { place } => Walked::Not { place },
+        Walked::As { walking } => under_key(fit_keyed(part, held, walking), part.key()),
     }
 }
 
@@ -533,12 +742,12 @@ fn has_key(parts: &[Part], key: &[u8]) -> bool {
 }
 
 /// What was fitted so far, and one more member of the node, which the shape has or lacks.
-fn and_described(so_far: Fitted, member: &Member, parts: &[Part]) -> Fitted {
+fn and_described(so_far: Walked, member: &Member, parts: &[Part]) -> Walked {
     match so_far {
-        Fitted::Not { place } => Fitted::Not { place },
-        Fitted::As { scope } => {
+        Walked::Not { place } => Walked::Not { place },
+        Walked::As { walking } => {
             if has_key(parts, member.key.bytes()) {
-                Fitted::As { scope }
+                Walked::As { walking }
             } else {
                 under_key(not_here(), &member.key)
             }
@@ -547,8 +756,8 @@ fn and_described(so_far: Fitted, member: &Member, parts: &[Part]) -> Fitted {
 }
 
 /// What was fitted of an object, and that the node holds no key its shape lacks.
-fn and_no_other(fitted: Fitted, parts: &[Part], held: &[Member]) -> Fitted {
-    let mut so_far = fitted;
+fn and_no_other(walked: Walked, parts: &[Part], held: &[Member]) -> Walked {
+    let mut so_far = walked;
     let mut j: usize = 0;
     while j < held.len() {
         so_far = and_described(so_far, &held[j], parts);
@@ -557,8 +766,13 @@ fn and_no_other(fitted: Fitted, parts: &[Part], held: &[Member]) -> Fitted {
     so_far
 }
 
-fn fit_object(parts: &[Part], additional: &Additional, held: &[Member], scope: Scope) -> Fitted {
-    let mut so_far = Fitted::As { scope };
+fn fit_object(
+    parts: &[Part],
+    additional: &Additional,
+    held: &[Member],
+    walking: Walking,
+) -> Walked {
+    let mut so_far = Walked::As { walking };
     let mut i: usize = 0;
     while i < parts.len() {
         so_far = and_part(so_far, &parts[i], held);
@@ -572,44 +786,42 @@ fn fit_object(parts: &[Part], additional: &Additional, held: &[Member], scope: S
 
 /// The elements of a list fitted so far, or that one is not as described.
 enum Elements {
-    As { scopes: Vec<Scope> },
+    As { groups: Vec<Walking> },
     Not { place: Vec<Segment> },
 }
 
-fn and_element(so_far: Elements, element: &Shape, item: &Node, position: usize) -> Elements {
+fn and_element(so_far: Elements, element: &Group, item: &Node, position: usize) -> Elements {
     match so_far {
         Elements::Not { place } => Elements::Not { place },
-        Elements::As { scopes } => {
-            match at_position(fit_onto(element, item, nothing_bound()), position) {
-                Fitted::As { scope } => {
-                    let mut scopes = scopes;
-                    scopes.push(scope);
-                    Elements::As { scopes }
+        Elements::As { groups } => {
+            match at_position(fit_onto(&element.shape, item, nothing_bound()), position) {
+                Walked::As { walking } => {
+                    let mut groups = groups;
+                    groups.push(walking);
+                    Elements::As { groups }
                 }
-                Fitted::Not { place } => Elements::Not { place },
+                Walked::Not { place } => Elements::Not { place },
             }
         }
     }
 }
 
-fn fit_elements(list: usize, element: &Shape, items: &[Node], scope: Scope) -> Fitted {
-    let mut so_far = Elements::As { scopes: Vec::new() };
+fn fit_elements(element: &Group, items: &[Node], walking: Walking) -> Walked {
+    let mut so_far = Elements::As { groups: Vec::new() };
     let mut i: usize = 0;
     while i < items.len() {
         so_far = and_element(so_far, element, &items[i], i);
         i += 1;
     }
     match so_far {
-        Elements::As { scopes } => Fitted::As {
-            scope: bind_list(scope, list, Opt::Some { value: scopes }),
-        },
-        Elements::Not { place } => Fitted::Not { place },
+        Elements::As { groups } => bound(with_list(walking, element, Opt::Some { value: groups })),
+        Elements::Not { place } => Walked::Not { place },
     }
 }
 
-fn fit_list(list: usize, element: &Shape, node: &Node, scope: Scope) -> Fitted {
+fn fit_list(element: &Group, node: &Node, walking: Walking) -> Walked {
     match node {
-        Node::Array { items } => fit_elements(list, element, items, scope),
+        Node::Array { items } => fit_elements(element, items, walking),
         Node::Object { members: _ }
         | Node::Text { bytes: _ }
         | Node::Number { bytes: _ }
@@ -619,16 +831,16 @@ fn fit_list(list: usize, element: &Shape, node: &Node, scope: Scope) -> Fitted {
 }
 
 /// What was fitted so far, and one more part of a tuple.
-fn and_position(so_far: Fitted, part: &Shape, item: &Node, position: usize) -> Fitted {
+fn and_position(so_far: Walked, part: &Shape, item: &Node, position: usize) -> Walked {
     match so_far {
-        Fitted::Not { place } => Fitted::Not { place },
-        Fitted::As { scope } => at_position(fit_onto(part, item, scope), position),
+        Walked::Not { place } => Walked::Not { place },
+        Walked::As { walking } => at_position(fit_onto(part, item, walking), position),
     }
 }
 
-fn fit_tuple(parts: &[Shape], items: &[Node], scope: Scope) -> Fitted {
+fn fit_tuple(parts: &[Shape], items: &[Node], walking: Walking) -> Walked {
     if items.len() == parts.len() {
-        let mut so_far = Fitted::As { scope };
+        let mut so_far = Walked::As { walking };
         let mut i: usize = 0;
         while i < parts.len() {
             so_far = and_position(so_far, &parts[i], &items[i], i);
@@ -640,28 +852,19 @@ fn fit_tuple(parts: &[Shape], items: &[Node], scope: Scope) -> Fitted {
     }
 }
 
-fn fit_binding(binding: usize, kind: &Binding, node: &Node, scope: Scope) -> Fitted {
-    match read_binding(kind, node) {
-        Some(value) => Fitted::As {
-            scope: bind(scope, binding, Opt::Some { value }),
-        },
-        None => not_here(),
-    }
-}
-
-/// A scope, and what a node binds as its shape describes; or that the node is not as described,
-/// with the place from the part outward.
-fn fit_onto(shape: &Shape, node: &Node, scope: Scope) -> Fitted {
+/// What a node binds as its shape describes, after what was bound before it; or that the node
+/// is not as described, with the place from the part outward.
+fn fit_onto(shape: &Shape, node: &Node, walking: Walking) -> Walked {
     match shape {
-        Shape::NotHeld => Fitted::As { scope },
-        Shape::Telling => Fitted::As { scope },
-        Shape::Binding { binding, kind } => fit_binding(*binding, kind, node, scope),
-        Shape::List { list, element } => fit_list(*list, element, node, scope),
+        Shape::NotHeld => Walked::As { walking },
+        Shape::Telling => Walked::As { walking },
+        Shape::Token { read, also } => fit_token(read, also, node, walking),
+        Shape::List { element } => fit_list(element, node, walking),
         Shape::Object {
             members,
             additional,
         } => match node {
-            Node::Object { members: held } => fit_object(members, additional, held, scope),
+            Node::Object { members: held } => fit_object(members, additional, held, walking),
             Node::Array { items: _ }
             | Node::Text { bytes: _ }
             | Node::Number { bytes: _ }
@@ -669,7 +872,7 @@ fn fit_onto(shape: &Shape, node: &Node, scope: Scope) -> Fitted {
             | Node::Null => not_here(),
         },
         Shape::Tuple { parts } => match node {
-            Node::Array { items } => fit_tuple(parts, items, scope),
+            Node::Array { items } => fit_tuple(parts, items, walking),
             Node::Object { members: _ }
             | Node::Text { bytes: _ }
             | Node::Number { bytes: _ }
@@ -679,13 +882,324 @@ fn fit_onto(shape: &Shape, node: &Node, scope: Scope) -> Fitted {
     }
 }
 
-/// Whether a frame is the message its row's shape describes: what it binds, or that it is not.
-pub fn fit(shape: &Shape, root: &Node) -> Fitted {
-    match fit_onto(shape, root, nothing_bound()) {
-        Fitted::As { scope } => Fitted::As { scope },
-        Fitted::Not { place } => Fitted::Not {
+// Instants. Each is made once every group is bound, from the group's values and those of the
+// groups around it.
+
+/// What an instant's parts are: an instant, in nanoseconds; not all said; or said and no
+/// instant, which makes the frame not as described.
+enum Stamp {
+    At { ns: Int },
+    NotSaid,
+    Not,
+}
+
+/// A count binding's value, where it is said.
+fn said_count(env: &[Values], place: CountAt) -> Option<Mag> {
+    match &group_at(env, place.out).counts[place.at] {
+        Opt::Some { value } => Some(value.clone()),
+        Opt::None => None,
+    }
+}
+
+/// A number binding's value, where it is said.
+fn said_number(env: &[Values], place: NumberAt) -> Option<Q> {
+    match &group_at(env, place.out).numbers[place.at] {
+        Opt::Some { value } => Some(value.clone()),
+        Opt::None => None,
+    }
+}
+
+/// A direction binding's value, where it is said.
+fn said_direction(env: &[Values], place: DirectionAt) -> Option<Direction> {
+    match &group_at(env, place.out).directions[place.at] {
+        Opt::Some { value } => Some(*value),
+        Opt::None => None,
+    }
+}
+
+/// A date, where its three numbers are said.
+fn date_of(env: &[Values], year: CountAt, month: CountAt, day: CountAt) -> Option<Date> {
+    match said_count(env, year) {
+        None => None,
+        Some(year) => match said_count(env, month) {
+            None => None,
+            Some(month) => match said_count(env, day) {
+                None => None,
+                Some(day) => Some(Date { year, month, day }),
+            },
+        },
+    }
+}
+
+/// A time of day, where its three numbers are said.
+fn time_of(env: &[Values], hour: CountAt, minute: CountAt, second: NumberAt) -> Option<Time> {
+    match said_count(env, hour) {
+        None => None,
+        Some(hour) => match said_count(env, minute) {
+            None => None,
+            Some(minute) => match said_number(env, second) {
+                None => None,
+                Some(second) => Some(Time::At {
+                    time: TimeOfDay {
+                        hour,
+                        minute,
+                        second,
+                    },
+                }),
+            },
+        },
+    }
+}
+
+/// The hours and minutes of an offset, where both are said.
+struct Size {
+    hours: Mag,
+    minutes: Mag,
+}
+
+fn size_of(env: &[Values], hours: CountAt, minutes: CountAt) -> Option<Size> {
+    match said_count(env, hours) {
+        None => None,
+        Some(hours) => match said_count(env, minutes) {
+            None => None,
+            Some(minutes) => Some(Size { hours, minutes }),
+        },
+    }
+}
+
+/// An offset, where what gives it is said. Hours and minutes are read where the direction is
+/// ahead or behind.
+fn offset_of(env: &[Values], from: &OffsetFrom) -> Option<Offset> {
+    match from {
+        OffsetFrom::Stated { offset } => Some(offset.clone()),
+        OffsetFrom::Message {
+            direction,
+            hours,
+            minutes,
+        } => match said_direction(env, *direction) {
+            None => None,
+            Some(direction) => match direction {
+                Direction::Universal => Some(Offset::Universal),
+                Direction::Ahead => match size_of(env, *hours, *minutes) {
+                    Some(size) => Some(Offset::Ahead {
+                        hours: size.hours,
+                        minutes: size.minutes,
+                    }),
+                    None => None,
+                },
+                Direction::Behind => match size_of(env, *hours, *minutes) {
+                    Some(size) => Some(Offset::Behind {
+                        hours: size.hours,
+                        minutes: size.minutes,
+                    }),
+                    None => None,
+                },
+            },
+        },
+    }
+}
+
+/// What a date, a time and an offset are, each said or not.
+fn stamp_of(date: Option<Date>, time: Option<Time>, offset: Option<Offset>) -> Stamp {
+    match date {
+        None => Stamp::NotSaid,
+        Some(date) => match time {
+            None => Stamp::NotSaid,
+            Some(time) => match offset {
+                None => Stamp::NotSaid,
+                Some(offset) => match civil(&date, &time, &offset) {
+                    Some(ns) => Stamp::At { ns },
+                    None => Stamp::Not,
+                },
+            },
+        },
+    }
+}
+
+fn stamp(made: &Made, env: &[Values]) -> Stamp {
+    match made {
+        Made::Count { count, step } => match said_number(env, *count) {
+            None => Stamp::NotSaid,
+            Some(value) => match counted(&value, step) {
+                Some(ns) => Stamp::At { ns },
+                None => Stamp::Not,
+            },
+        },
+        Made::Date {
+            year,
+            month,
+            day,
+            offset,
+        } => stamp_of(
+            date_of(env, *year, *month, *day),
+            Some(Time::StartOfDay),
+            offset_of(env, offset),
+        ),
+        Made::DateTime {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            offset,
+        } => stamp_of(
+            date_of(env, *year, *month, *day),
+            time_of(env, *hour, *minute, *second),
+            offset_of(env, offset),
+        ),
+    }
+}
+
+/// The name a description's code is, as a clock.
+fn clock_of(code: &Code) -> Clock {
+    Clock::of(Scoped::of(code.registry.bytes(), code.code.bytes()))
+}
+
+/// The instants made so far in a group, or that one's parts are said and are no instant.
+enum Instants {
+    So { made: Vec<Opt<UtcInstant>> },
+    Not,
+}
+
+fn and_instant(so_far: Instants, instant: &Instant, env: &[Values]) -> Instants {
+    match so_far {
+        Instants::Not => Instants::Not,
+        Instants::So { made } => match stamp(&instant.made, env) {
+            Stamp::At { ns } => {
+                let mut made = made;
+                made.push(Opt::Some {
+                    value: UtcInstant::on(clock_of(&instant.clock), ns, instant.precision.clone()),
+                });
+                Instants::So { made }
+            }
+            Stamp::NotSaid => {
+                let mut made = made;
+                made.push(Opt::None);
+                Instants::So { made }
+            }
+            Stamp::Not => Instants::Not,
+        },
+    }
+}
+
+fn instants_of(instants: &[Instant], env: &[Values]) -> Instants {
+    let mut so_far = Instants::So { made: Vec::new() };
+    let mut i: usize = 0;
+    while i < instants.len() {
+        so_far = and_instant(so_far, &instants[i], env);
+        i += 1;
+    }
+    so_far
+}
+
+fn with_instants(values: Values, instants: Vec<Opt<UtcInstant>>) -> Values {
+    let mut values = values;
+    values.instants = instants;
+    values
+}
+
+/// The groups of a list made so far.
+fn and_made(
+    so_far: Option<Vec<Scope>>,
+    element: Walking,
+    instants: &[Instant],
+    around: &[Values],
+) -> Option<Vec<Scope>> {
+    match so_far {
+        None => None,
+        Some(scopes) => match made(element, instants, around) {
+            None => None,
+            Some(scope) => {
+                let mut scopes = scopes;
+                scopes.push(scope);
+                Some(scopes)
+            }
+        },
+    }
+}
+
+fn elements_made(
+    elements: Vec<Walking>,
+    instants: &[Instant],
+    around: &[Values],
+) -> Option<Vec<Scope>> {
+    let mut so_far: Option<Vec<Scope>> = Some(Vec::new());
+    for element in elements {
+        so_far = and_made(so_far, element, instants, around);
+    }
+    so_far
+}
+
+/// The lists of a group made so far.
+fn and_list(
+    so_far: Option<Vec<Opt<Vec<Scope>>>>,
+    list: WalkedList,
+    around: &[Values],
+) -> Option<Vec<Opt<Vec<Scope>>>> {
+    match so_far {
+        None => None,
+        Some(lists) => {
+            let WalkedList { instants, elements } = list;
+            match elements {
+                Opt::None => {
+                    let mut lists = lists;
+                    lists.push(Opt::None);
+                    Some(lists)
+                }
+                Opt::Some { value } => match elements_made(value, &instants, around) {
+                    None => None,
+                    Some(scopes) => {
+                        let mut lists = lists;
+                        lists.push(Opt::Some { value: scopes });
+                        Some(lists)
+                    }
+                },
+            }
+        }
+    }
+}
+
+fn lists_made(lists: Vec<WalkedList>, around: &[Values]) -> Option<Vec<Opt<Vec<Scope>>>> {
+    let mut so_far: Option<Vec<Opt<Vec<Scope>>>> = Some(Vec::new());
+    for list in lists {
+        so_far = and_list(so_far, list, around);
+    }
+    so_far
+}
+
+/// A group with its instants made, and those of every group within it; or that some instant's
+/// parts are said and are no instant.
+fn made(walking: Walking, instants: &[Instant], around: &[Values]) -> Option<Scope> {
+    let Walking { values, lists } = walking;
+    let env = within(around, &values);
+    match instants_of(instants, &env) {
+        Instants::Not => None,
+        Instants::So { made: own } => {
+            let values = with_instants(values, own);
+            let env = within(around, &values);
+            match lists_made(lists, &env) {
+                None => None,
+                Some(lists) => Some(Scope { values, lists }),
+            }
+        }
+    }
+}
+
+/// Whether a frame is the message a group describes: what it binds, or that it is not. The
+/// group's places are those `compile` has established.
+pub(crate) fn fit_group(group: &Group, root: &Node) -> Fitted {
+    match fit_onto(&group.shape, root, nothing_bound()) {
+        Walked::Not { place } => Fitted::Not {
             place: from_the_root(&place),
         },
+        Walked::As { walking } => {
+            let around: Vec<Values> = Vec::new();
+            match made(walking, &group.instants, &around) {
+                Some(scope) => Fitted::As { scope },
+                None => Fitted::Not { place: Vec::new() },
+            }
+        }
     }
 }
 
@@ -734,15 +1248,18 @@ pub fn kind_of(telling: &Telling, root: &Node) -> Kinded {
 mod tests {
     //! Claims about fitting, on frames as venues send them and names only this crate can give.
 
-    use super::{fit, kind_of, Bound, Fitted, Kinded, Scope, Value};
+    use super::{fit_group, kind_of, Fitted, Kinded, Scope};
     use crate::decimal::Exponents;
-    use crate::history::Side;
-    use crate::name::{Agreement, Kind, Named, Scoped, Source};
-    use crate::num::{Mag, PosMag, PosQ, Sign, Q};
+    use crate::history::{FixBasis, Side};
+    use crate::instant::{Offset, Precision};
+    use crate::name::Scoped;
+    use crate::num::{Int, Mag, PosMag, PosQ, Sign, Q};
     use crate::opt::Opt;
-    use crate::schema::{ByteSpan, Digest, Passage, SourceVersion};
+    use crate::schema::{ByteSpan, Digest};
     use crate::shape::{
-        Additional, Binding, Choice, Part, Presence, Shape, Symbol, Telling, Token, Told, Written,
+        Additional, Binding, Choice, Citation, Code, CountAt, Direction, DirectionAt, Group,
+        Instant, Made, Measure, NumberAt, OffsetFrom, Part, Presence, Shape, Telling, Token, Told,
+        Written,
     };
     use crate::text::Text;
     use crate::tree::{Member, Node, Segment};
@@ -777,15 +1294,28 @@ mod tests {
         Node::Array { items }
     }
 
+    fn code(registry: &str, code: &str) -> Code {
+        Code {
+            registry: held(registry),
+            code: held(code),
+        }
+    }
+
     /// A passage of a source's documentation, as a row cites one.
-    fn passage() -> Passage {
-        Passage {
-            version: SourceVersion {
-                source: Source::of(Scoped::of(b"sources", b"a venue's API reference")),
-                digest: Digest::from_bytes(&[7u8; 32]).expect("32 bytes are a digest"),
-            },
+    fn passage() -> Citation {
+        Citation {
+            source: code("sources", "a venue's API reference"),
+            version: Digest::from_bytes(&[7u8; 32]).expect("32 bytes are a digest"),
             span: ByteSpan::of(Mag::from_u64(120), Mag::from_u64(310))
                 .expect("the span starts before it stops"),
+        }
+    }
+
+    /// A group that makes no instants.
+    fn group(shape: Shape) -> Group {
+        Group {
+            shape,
+            instants: Vec::new(),
         }
     }
 
@@ -813,15 +1343,19 @@ mod tests {
         }
     }
 
-    fn bind(binding: usize, kind: Binding) -> Shape {
-        Shape::Binding { binding, kind }
+    fn token(read: Binding) -> Shape {
+        Shape::Token {
+            read,
+            also: Vec::new(),
+        }
     }
 
-    fn dollars_as_text() -> Binding {
+    fn dollars_as_text(measure: Measure) -> Binding {
         Binding::Number {
             written: Written::Text,
             exponents: Exponents::None,
             scale: PosQ::one(),
+            measure,
         }
     }
 
@@ -832,52 +1366,49 @@ mod tests {
         }
     }
 
+    /// A level of a book as Kalshi writes one: a price and a quantity, by position, as text.
+    fn level() -> Group {
+        group(Shape::Tuple {
+            parts: vec![
+                token(dollars_as_text(Measure::SubjectPrice)),
+                token(dollars_as_text(Measure::SubjectQuantity)),
+            ],
+        })
+    }
+
+    // The places of a snapshot's bindings: its counts are `sid` then `seq`, its one key is the
+    // ticker, its lists are the yes side then the no side, and a level's numbers are its price
+    // then its quantity.
+    const SID: usize = 0;
+    const SEQ: usize = 1;
     const TICKER: usize = 0;
-    const SID: usize = 1;
-    const SEQ: usize = 2;
-    const PRICE: usize = 3;
-    const QUANTITY: usize = 4;
     const YES: usize = 0;
     const NO: usize = 1;
-
-    /// A level of a book as Kalshi writes one: a price and a quantity, by position, as text.
-    fn level() -> Shape {
-        Shape::Tuple {
-            parts: vec![
-                bind(PRICE, dollars_as_text()),
-                bind(QUANTITY, dollars_as_text()),
-            ],
-        }
-    }
+    const PRICE: usize = 0;
+    const QUANTITY: usize = 1;
 
     fn snapshot_members() -> Vec<Part> {
         vec![
             always("type", Shape::Telling),
-            always("sid", bind(SID, count())),
-            always("seq", bind(SEQ, count())),
+            always("sid", token(count())),
+            always("seq", token(count())),
             always(
                 "msg",
                 of(vec![
                     always(
                         "market_ticker",
-                        bind(
-                            TICKER,
-                            Binding::Key {
-                                kind: Kind::Agreement,
-                                registry: held("kalshi market"),
-                                written: Written::Text,
-                            },
-                        ),
+                        token(Binding::Key {
+                            registry: held("kalshi market"),
+                            written: Written::Text,
+                        }),
                     ),
                     Part::ListOrNone {
                         key: held("yes_dollars_fp"),
-                        list: YES,
                         element: level(),
                         by: passage(),
                     },
                     Part::ListOrNone {
                         key: held("no_dollars_fp"),
-                        list: NO,
                         element: level(),
                         by: passage(),
                     },
@@ -888,8 +1419,8 @@ mod tests {
     }
 
     /// A book snapshot as Kalshi sends one. A side with no levels is left out.
-    fn snapshot_shape() -> Shape {
-        of(snapshot_members())
+    fn snapshot_shape() -> Group {
+        group(of(snapshot_members()))
     }
 
     /// A snapshot frame with this `sid` and these levels on its yes side.
@@ -939,30 +1470,15 @@ mod tests {
         }
     }
 
-    fn bound(scope: &Scope, binding: usize) -> &Opt<Value> {
-        let found: Vec<&Bound> = scope
-            .bound
-            .iter()
-            .filter(|one| one.binding == binding)
-            .collect();
-        assert!(found.len() == 1, "a binding is bound once in its scope");
-        &found[0].value
-    }
-
-    fn said(scope: &Scope, binding: usize) -> &Value {
-        match bound(scope, binding) {
+    fn said<T>(value: &Opt<T>) -> &T {
+        match value {
             Opt::Some { value } => value,
-            Opt::None => panic!("the binding is not said"),
+            Opt::None => panic!("it is not said"),
         }
     }
 
-    fn elements(scope: &Scope, list: usize) -> &Vec<Scope> {
-        let found: Vec<_> = scope.lists.iter().filter(|one| one.list == list).collect();
-        assert!(found.len() == 1, "a list is bound once in its scope");
-        match &found[0].elements {
-            Opt::Some { value } => value,
-            Opt::None => panic!("the list is not said"),
-        }
+    fn not_said<T>(value: &Opt<T>) -> bool {
+        matches!(value, Opt::None)
     }
 
     /// A place as a person reads it.
@@ -977,16 +1493,16 @@ mod tests {
             .join("/")
     }
 
-    fn as_described(shape: &Shape, frame: &Node) -> Scope {
-        match fit(shape, frame) {
+    fn as_described(group: &Group, frame: &Node) -> Scope {
+        match fit_group(group, frame) {
             Fitted::As { scope } => scope,
             Fitted::Not { place } => panic!("the frame is not as described at {}", shown(&place)),
         }
     }
 
     /// The place given with the answer that a frame is not as described.
-    fn not_as_described(shape: &Shape, frame: &Node) -> String {
-        match fit(shape, frame) {
+    fn not_as_described(group: &Group, frame: &Node) -> String {
+        match fit_group(group, frame) {
             Fitted::Not { place } => shown(&place),
             Fitted::As { .. } => panic!("the frame is as described"),
         }
@@ -996,56 +1512,27 @@ mod tests {
         Q::from_u64_ratio(Sign::Pos, numer, PosMag::from_u64(denom).expect("not zero"))
     }
 
-    /// A frame that is the message described is bound in every part.
+    /// A frame that is the message described is bound in every part, each value with those of
+    /// its type and in the shape's order.
     #[test]
     fn a_frame_as_described_is_bound_whole() {
         let scope = as_described(&snapshot_shape(), &snapshot());
-        let listing = Named::Agreement {
-            name: Agreement::of(Scoped::of(b"kalshi market", b"KXBTC15M-26DEC071215-15")),
-        };
-        assert!(*said(&scope, TICKER) == Value::Name { name: listing });
-        assert!(
-            *said(&scope, SID)
-                == Value::Count {
-                    value: Mag::from_u64(7)
-                }
-        );
-        assert!(
-            *said(&scope, SEQ)
-                == Value::Count {
-                    value: Mag::from_u64(1)
-                }
-        );
-        let yes = elements(&scope, YES);
+        let ticker = Scoped::of(b"kalshi market", b"KXBTC15M-26DEC071215-15");
+        assert!(*said(&scope.values.keys[TICKER]) == ticker);
+        assert!(*said(&scope.values.counts[SID]) == Mag::from_u64(7));
+        assert!(*said(&scope.values.counts[SEQ]) == Mag::from_u64(1));
+        let yes = said(&scope.lists[YES]);
         assert!(yes.len() == 2);
-        assert!(
-            *said(&yes[0], PRICE)
-                == Value::Number {
-                    quantity: ratio(53, 100)
-                }
-        );
-        assert!(
-            *said(&yes[0], QUANTITY)
-                == Value::Number {
-                    quantity: ratio(12, 1)
-                }
-        );
-        assert!(
-            *said(&yes[1], PRICE)
-                == Value::Number {
-                    quantity: ratio(52, 100)
-                }
-        );
-        assert!(
-            *said(&yes[1], QUANTITY)
-                == Value::Number {
-                    quantity: ratio(7, 2)
-                }
-        );
+        assert!(*said(&yes[0].values.numbers[PRICE]) == ratio(53, 100));
+        assert!(*said(&yes[0].values.numbers[QUANTITY]) == ratio(12, 1));
+        assert!(*said(&yes[1].values.numbers[PRICE]) == ratio(52, 100));
+        assert!(*said(&yes[1].values.numbers[QUANTITY]) == ratio(7, 2));
         // The side its source left out has no levels, which is what leaving it out says.
-        assert!(elements(&scope, NO).is_empty());
+        assert!(said(&scope.lists[NO]).is_empty());
         // Every binding of the root is bound, and nothing else is.
-        assert!(scope.bound.len() == 3 && scope.lists.len() == 2);
+        assert!(scope.values.keys.len() == 1 && scope.values.counts.len() == 2);
+        assert!(scope.values.numbers.is_empty() && scope.lists.len() == 2);
+        assert!(yes[0].values.numbers.len() == 2 && yes[0].lists.is_empty());
     }
 
     /// A part of the frame that the row does not have is not passed over: the source has written
@@ -1061,20 +1548,19 @@ mod tests {
     /// held to its description as before.
     #[test]
     fn a_key_its_source_s_protocol_provides_for_is_no_part_of_the_message() {
-        let provided_for = Shape::Object {
+        let provided_for = group(Shape::Object {
             members: snapshot_members(),
             additional: Additional::Unread { by: passage() },
-        };
+        });
         let frame = with_member(snapshot(), "preliminary", Node::Flag { value: true });
         let scope = as_described(&provided_for, &frame);
-        assert!(scope.bound.len() == 3 && scope.lists.len() == 2);
+        assert!(scope.values.counts.len() == 2 && scope.lists.len() == 2);
         // Twice, it is still not read.
         let twice = with_member(frame, "preliminary", Node::Null);
-        assert!(as_described(&provided_for, &twice).bound.len() == 3);
+        assert!(as_described(&provided_for, &twice).values.counts.len() == 2);
 
         // The object within it lists its members with nothing beside them, and is held to that.
-        let within = snapshot_with(number("7"), two_levels());
-        let within = match within {
+        let within = match snapshot() {
             Node::Object { members } => Node::Object {
                 members: members
                     .into_iter()
@@ -1178,47 +1664,59 @@ mod tests {
         assert_eq!(not_as_described(&shape, &array(vec![])), "");
     }
 
-    const RESULT: usize = 0;
-    const FINAL: usize = 1;
-    const NOTE: usize = 2;
-    const LEGS: usize = 0;
-    const LEG: usize = 3;
-
-    /// A determination, with parts its source may leave out or write null for.
-    fn determined_shape() -> Shape {
-        let side = |token: &str, side: Side| Choice {
+    /// A determination, with parts its source may leave out or write null for. Its result is
+    /// read twice: as the label its source gives it, and by a table as the basis of the fix.
+    fn determined_shape() -> Group {
+        let basis = |token: &str, basis: FixBasis| Choice {
             token: Token::Text { bytes: held(token) },
-            symbol: Symbol::Side { side },
+            symbol: basis,
         };
-        of(vec![
+        group(of(vec![
             always(
                 "result",
-                bind(
-                    RESULT,
-                    Binding::Choice {
-                        table: vec![side("yes", Side::Buy), side("no", Side::Sell)],
-                    },
-                ),
+                Shape::Token {
+                    read: Binding::Text,
+                    also: vec![Binding::BasisOf {
+                        table: vec![
+                            basis("yes", FixBasis::Nominal),
+                            basis("no", FixBasis::Nominal),
+                            basis("void", FixBasis::Fallback),
+                        ],
+                    }],
+                },
             ),
-            may("final", Presence::MayBeLeftOut, bind(FINAL, Binding::Flag)),
-            may(
-                "note",
-                Presence::MayBeLeftOutOrNull,
-                bind(NOTE, Binding::Text),
-            ),
+            may("final", Presence::MayBeLeftOut, token(Binding::Flag)),
+            may("note", Presence::MayBeLeftOutOrNull, token(Binding::Text)),
             may(
                 "legs",
                 Presence::MayBeNull,
                 Shape::List {
-                    list: LEGS,
-                    element: Box::new(bind(LEG, Binding::Text)),
+                    element: Box::new(group(token(Binding::Text))),
                 },
             ),
-        ])
+        ]))
+    }
+
+    // The places of a determination's bindings: its texts are the result's label then the note.
+    const LABEL: usize = 0;
+    const NOTE: usize = 1;
+
+    /// One token is read as each binding the row reads it as.
+    #[test]
+    fn a_token_is_read_as_each_of_its_bindings() {
+        let shape = determined_shape();
+        let frame = object(vec![("result", text("void")), ("legs", Node::Null)]);
+        let scope = as_described(&shape, &frame);
+        assert!(said(&scope.values.texts[LABEL]).is(b"void"));
+        assert!(*said(&scope.values.bases[0]) == FixBasis::Fallback);
+        // A token that is of one reading and not of another is not of the part.
+        let unknown = object(vec![("result", text("scalar")), ("legs", Node::Null)]);
+        assert_eq!(not_as_described(&shape, &unknown), "result");
     }
 
     /// Not said is a value of its own: a flag its source left out is neither false nor true, and
-    /// a list within a part that was not said is not a list of no elements.
+    /// a list within a part that was not said is not a list of no elements. What is not said
+    /// keeps its place, so the bindings after it keep theirs.
     #[test]
     fn what_its_source_did_not_say_is_not_said() {
         let shape = determined_shape();
@@ -1226,15 +1724,11 @@ mod tests {
             &shape,
             &object(vec![("result", text("yes")), ("legs", Node::Null)]),
         );
-        assert!(
-            *said(&bare, RESULT)
-                == Value::Symbol {
-                    symbol: Symbol::Side { side: Side::Buy }
-                }
-        );
-        assert!(matches!(bound(&bare, FINAL), Opt::None));
-        assert!(matches!(bound(&bare, NOTE), Opt::None));
-        assert!(matches!(bare.lists[0].elements, Opt::None));
+        assert!(said(&bare.values.texts[LABEL]).is(b"yes"));
+        assert!(not_said(&bare.values.flags[0]));
+        assert!(not_said(&bare.values.texts[NOTE]));
+        assert!(not_said(&bare.lists[0]));
+        assert!(bare.values.texts.len() == 2 && bare.values.flags.len() == 1);
 
         let full = as_described(
             &shape,
@@ -1245,9 +1739,10 @@ mod tests {
                 ("legs", array(vec![text("a"), text("b")])),
             ]),
         );
-        assert!(*said(&full, FINAL) == Value::Flag { value: false });
-        assert!(matches!(bound(&full, NOTE), Opt::None));
-        assert!(elements(&full, LEGS).len() == 2);
+        assert!(!*said(&full.values.flags[0]));
+        assert!(not_said(&full.values.texts[NOTE]));
+        let legs = said(&full.lists[0]);
+        assert!(legs.len() == 2 && said(&legs[1].values.texts[0]).is(b"b"));
 
         // What may be left out may not, for that, be null; and what may be null must be there.
         let null_flag = object(vec![
@@ -1263,8 +1758,315 @@ mod tests {
     /// A value the source writes that the table does not have is not passed into a default.
     #[test]
     fn a_token_outside_its_table_makes_the_frame_not_as_described() {
-        let frame = object(vec![("result", text("void")), ("legs", Node::Null)]);
-        assert_eq!(not_as_described(&determined_shape(), &frame), "result");
+        let shape = group(of(vec![always(
+            "taker_side",
+            token(Binding::SideOf {
+                table: vec![
+                    Choice {
+                        token: Token::Text { bytes: held("yes") },
+                        symbol: Side::Buy,
+                    },
+                    Choice {
+                        token: Token::Text { bytes: held("no") },
+                        symbol: Side::Sell,
+                    },
+                ],
+            }),
+        )]));
+        let sold = as_described(&shape, &object(vec![("taker_side", text("no"))]));
+        assert!(*said(&sold.values.sides[0]) == Side::Sell);
+        let neither = object(vec![("taker_side", text("both"))]);
+        assert_eq!(not_as_described(&shape, &neither), "taker_side");
+    }
+
+    fn nanoseconds(step: u64) -> Precision {
+        Precision::of(PosMag::from_u64(step).expect("a step is not zero"))
+    }
+
+    fn whole(ns: u64) -> Int {
+        Int::of(Sign::Pos, Mag::from_u64(ns))
+    }
+
+    /// A trade whose time is a count of milliseconds, in a frame that also gives a date as its
+    /// codec sliced it, with the offset the message states.
+    fn timed_shape(second_precision: u64) -> Group {
+        let field = |key: &str| always(key, token(count()));
+        Group {
+            shape: of(vec![
+                always(
+                    "ts_ms",
+                    token(Binding::Number {
+                        written: Written::Number,
+                        exponents: Exponents::None,
+                        scale: PosQ::one(),
+                        measure: Measure::Stated {
+                            numerator: crate::shape::StatedDimension::Count,
+                            denominator: Opt::None,
+                        },
+                    }),
+                ),
+                may(
+                    "sent",
+                    Presence::MayBeLeftOut,
+                    of(vec![
+                        field("year"),
+                        field("month"),
+                        field("day"),
+                        field("hour"),
+                        field("minute"),
+                        always(
+                            "second",
+                            token(Binding::Number {
+                                written: Written::Either,
+                                exponents: Exponents::None,
+                                scale: PosQ::one(),
+                                measure: Measure::Stated {
+                                    numerator: crate::shape::StatedDimension::Ratio,
+                                    denominator: Opt::None,
+                                },
+                            }),
+                        ),
+                        always(
+                            "direction",
+                            token(Binding::DirectionOf {
+                                table: vec![
+                                    Choice {
+                                        token: Token::Text { bytes: held("Z") },
+                                        symbol: Direction::Universal,
+                                    },
+                                    Choice {
+                                        token: Token::Text { bytes: held("+") },
+                                        symbol: Direction::Ahead,
+                                    },
+                                    Choice {
+                                        token: Token::Text { bytes: held("-") },
+                                        symbol: Direction::Behind,
+                                    },
+                                ],
+                            }),
+                        ),
+                        may("offset_hours", Presence::MayBeLeftOut, token(count())),
+                        may("offset_minutes", Presence::MayBeLeftOut, token(count())),
+                    ]),
+                ),
+            ]),
+            instants: vec![
+                Instant {
+                    clock: code("clock", "a venue's matching engine"),
+                    precision: nanoseconds(1_000_000),
+                    made: Made::Count {
+                        count: NumberAt { out: 0, at: 0 },
+                        step: nanoseconds(1_000_000),
+                    },
+                },
+                Instant {
+                    clock: code("clock", "a venue's gateway"),
+                    precision: nanoseconds(second_precision),
+                    made: Made::DateTime {
+                        year: CountAt { out: 0, at: 0 },
+                        month: CountAt { out: 0, at: 1 },
+                        day: CountAt { out: 0, at: 2 },
+                        hour: CountAt { out: 0, at: 3 },
+                        minute: CountAt { out: 0, at: 4 },
+                        second: NumberAt { out: 0, at: 1 },
+                        offset: OffsetFrom::Message {
+                            direction: DirectionAt { out: 0, at: 0 },
+                            hours: CountAt { out: 0, at: 5 },
+                            minutes: CountAt { out: 0, at: 6 },
+                        },
+                    },
+                },
+            ],
+        }
+    }
+
+    fn sent(second: &str, direction: &str, offset: Option<(&str, &str)>) -> Node {
+        let mut members = vec![
+            ("year", number("2026")),
+            ("month", number("12")),
+            ("day", number("07")),
+            ("hour", number("16")),
+            ("minute", number("32")),
+            ("second", number(second)),
+            ("direction", text(direction)),
+        ];
+        if let Some((hours, minutes)) = offset {
+            members.push(("offset_hours", number(hours)));
+            members.push(("offset_minutes", number(minutes)));
+        }
+        object(members)
+    }
+
+    /// 2026-12-07T16:32:03Z, in seconds from the epoch.
+    const AT_1632_03: u64 = 1_796_661_123;
+
+    /// An instant is made of what its group binds, by the calendar's arithmetic, and is bound
+    /// with the group's other values.
+    #[test]
+    fn an_instant_is_made_of_the_bindings_its_row_names() {
+        let shape = timed_shape(1);
+        let frame = object(vec![
+            ("ts_ms", number("1796661123787")),
+            ("sent", sent("03.787", "Z", None)),
+        ]);
+        let scope = as_described(&shape, &frame);
+        let millis = whole(AT_1632_03 * 1_000_000_000 + 787_000_000);
+        let counted = said(&scope.values.instants[0]);
+        let dated = said(&scope.values.instants[1]);
+        assert!(*counted.ticks_ns() == millis);
+        assert!(*dated.ticks_ns() == millis);
+        assert_eq!(counted.clock().id().code(), b"a venue's matching engine");
+        assert_eq!(dated.clock().id().code(), b"a venue's gateway");
+
+        // An offset the message gives is applied: 11:32:03.787 five hours behind is the same.
+        let behind = object(vec![
+            ("ts_ms", number("1796661123787")),
+            (
+                "sent",
+                object(vec![
+                    ("year", number("2026")),
+                    ("month", number("12")),
+                    ("day", number("7")),
+                    ("hour", number("11")),
+                    ("minute", number("32")),
+                    ("second", number("3.787")),
+                    ("direction", text("-")),
+                    ("offset_hours", number("5")),
+                    ("offset_minutes", number("0")),
+                ]),
+            ),
+        ]);
+        let scope = as_described(&shape, &behind);
+        assert!(*said(&scope.values.instants[1]).ticks_ns() == millis);
+    }
+
+    /// An instant whose parts are not all said is not said. One whose parts are said and are no
+    /// instant makes the frame not as described.
+    #[test]
+    fn parts_that_are_no_instant_make_the_frame_not_as_described() {
+        let shape = timed_shape(1);
+        // The date-time its source left out: the instant made of it is not said, and the other
+        // is.
+        let bare = as_described(&shape, &object(vec![("ts_ms", number("5"))]));
+        assert!(*said(&bare.values.instants[0]).ticks_ns() == whole(5_000_000));
+        assert!(not_said(&bare.values.instants[1]));
+
+        // A direction ahead with no hours said: not said. Universal reads no hours.
+        let ahead_of_nothing = object(vec![
+            ("ts_ms", number("5")),
+            ("sent", sent("03", "+", None)),
+        ]);
+        assert!(not_said(
+            &as_described(&shape, &ahead_of_nothing).values.instants[1]
+        ));
+
+        // A thirteenth month, a second of sixty, a count of half a millisecond's thousandth.
+        let with_sent = |sent: Node| object(vec![("ts_ms", number("5")), ("sent", sent)]);
+        let thirteenth = object(vec![
+            ("year", number("2026")),
+            ("month", number("13")),
+            ("day", number("7")),
+            ("hour", number("16")),
+            ("minute", number("32")),
+            ("second", number("3")),
+            ("direction", text("Z")),
+        ]);
+        assert_eq!(not_as_described(&shape, &with_sent(thirteenth)), "");
+        assert_eq!(
+            not_as_described(&shape, &with_sent(sent("60", "Z", None))),
+            ""
+        );
+        let too_fine = object(vec![("ts_ms", number("5.0000001"))]);
+        assert_eq!(not_as_described(&shape, &too_fine), "");
+        // An offset whose minutes are sixty.
+        assert_eq!(
+            not_as_described(&shape, &with_sent(sent("3", "+", Some(("5", "60"))))),
+            ""
+        );
+    }
+
+    /// An instant made within a list may be made of what a group around it binds: here each
+    /// row's time of day, on the date its file states once.
+    #[test]
+    fn an_instant_may_be_made_of_what_a_group_around_it_binds() {
+        let field = |key: &str| always(key, token(count()));
+        let row = Group {
+            shape: of(vec![
+                field("hour"),
+                field("minute"),
+                always(
+                    "second",
+                    token(Binding::Number {
+                        written: Written::Number,
+                        exponents: Exponents::None,
+                        scale: PosQ::one(),
+                        measure: Measure::Stated {
+                            numerator: crate::shape::StatedDimension::Ratio,
+                            denominator: Opt::None,
+                        },
+                    }),
+                ),
+            ]),
+            instants: vec![Instant {
+                clock: code("clock", "an exchange's settlement clock"),
+                precision: nanoseconds(1_000_000_000),
+                made: Made::DateTime {
+                    year: CountAt { out: 1, at: 0 },
+                    month: CountAt { out: 1, at: 1 },
+                    day: CountAt { out: 1, at: 2 },
+                    hour: CountAt { out: 0, at: 0 },
+                    minute: CountAt { out: 0, at: 1 },
+                    second: NumberAt { out: 0, at: 0 },
+                    offset: OffsetFrom::Stated {
+                        offset: Offset::Universal,
+                    },
+                },
+            }],
+        };
+        // The rows are listed before the day, which is bound after them: an instant is made
+        // once every group is bound.
+        let file = group(of(vec![
+            field("year"),
+            field("month"),
+            always(
+                "rows",
+                Shape::List {
+                    element: Box::new(row),
+                },
+            ),
+            field("day"),
+        ]));
+        let at = |hour: &str, minute: &str, second: &str| {
+            object(vec![
+                ("hour", number(hour)),
+                ("minute", number(minute)),
+                ("second", number(second)),
+            ])
+        };
+        let frame = object(vec![
+            ("year", number("2026")),
+            ("month", number("12")),
+            (
+                "rows",
+                array(vec![at("16", "32", "3"), at("16", "32", "4")]),
+            ),
+            ("day", number("7")),
+        ]);
+        let scope = as_described(&file, &frame);
+        let rows = said(&scope.lists[0]);
+        assert!(*said(&rows[0].values.instants[0]).ticks_ns() == whole(AT_1632_03 * 1_000_000_000));
+        assert!(
+            *said(&rows[1].values.instants[0]).ticks_ns()
+                == whole((AT_1632_03 + 1) * 1_000_000_000)
+        );
+        // A row whose time is no time of day makes the frame not as described.
+        let late = object(vec![
+            ("year", number("2026")),
+            ("month", number("12")),
+            ("rows", array(vec![at("25", "0", "0")])),
+            ("day", number("7")),
+        ]);
+        assert_eq!(not_as_described(&file, &late), "");
     }
 
     fn told(token: &str, telling: Telling) -> Told {
