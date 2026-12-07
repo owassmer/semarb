@@ -16,7 +16,7 @@ use std::env;
 use std::path::Path;
 use std::process::ExitCode;
 
-use desk::{capture, engine, this_run};
+use desk::{capture, this_run};
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = env::args().skip(1).collect();
@@ -43,109 +43,6 @@ fn main() -> ExitCode {
         ["capture", "check-plan", plan] => capture::cli_check_plan(Path::new(plan)),
         ["capture", "verify-replay", tape] => capture::cli_verify_replay(Path::new(tape)),
         ["capture", "print-default-plan"] => capture::cli_print_default_plan(),
-        ["engine", "verify-rows", rows_dir] => engine::cli_verify_rows(Path::new(rows_dir)),
-        ["engine", "check-bundle", bundle_dir] => engine::cli_check_bundle(Path::new(bundle_dir)),
-        ["engine", "reconcile", "--tape", tape] => engine::cli_reconcile(Path::new(tape)),
-        [
-            "engine",
-            "paper-crossvenue",
-            "--rows",
-            rows,
-            "--bundle",
-            bundle,
-            "--mandate",
-            mandate,
-            "--pairs",
-            pairs,
-            "--tape",
-            tape,
-        ] => engine::cli_paper_crossvenue(
-            Path::new(rows),
-            Path::new(bundle),
-            Path::new(mandate),
-            Path::new(pairs),
-            Path::new(tape),
-        ),
-        [
-            "engine",
-            "live-crossvenue",
-            "--mode",
-            mode,
-            "--rows",
-            rows,
-            "--bundle",
-            bundle,
-            "--mandate",
-            mandate,
-            "--tape",
-            tape,
-            "--duration",
-            secs,
-        ] => match (*mode, secs.parse::<u64>()) {
-            ("paper", Ok(d)) => engine::cli_live_crossvenue(
-                false,
-                Path::new(rows),
-                Path::new(bundle),
-                Path::new(mandate),
-                Path::new(tape),
-                d,
-                None,
-            ),
-            ("live", Ok(d)) => engine::cli_live_crossvenue(
-                true,
-                Path::new(rows),
-                Path::new(bundle),
-                Path::new(mandate),
-                Path::new(tape),
-                d,
-                None,
-            ),
-            _ => {
-                eprintln!("invalid --mode {mode:?} (expected paper|live) or --duration {secs:?}");
-                ExitCode::from(2)
-            }
-        },
-        [
-            "engine",
-            "live-crossvenue",
-            "--mode",
-            mode,
-            "--rows",
-            rows,
-            "--bundle",
-            bundle,
-            "--mandate",
-            mandate,
-            "--tape",
-            tape,
-            "--duration",
-            secs,
-            "--log",
-            log_path,
-        ] => match (*mode, secs.parse::<u64>()) {
-            ("paper", Ok(d)) => engine::cli_live_crossvenue(
-                false,
-                Path::new(rows),
-                Path::new(bundle),
-                Path::new(mandate),
-                Path::new(tape),
-                d,
-                Some(Path::new(log_path)),
-            ),
-            ("live", Ok(d)) => engine::cli_live_crossvenue(
-                true,
-                Path::new(rows),
-                Path::new(bundle),
-                Path::new(mandate),
-                Path::new(tape),
-                d,
-                Some(Path::new(log_path)),
-            ),
-            _ => {
-                eprintln!("invalid --mode {mode:?} (expected paper|live) or --duration {secs:?}");
-                ExitCode::from(2)
-            }
-        },
         ["host"] => match this_run::run() {
             Ok(run) => {
                 println!("{run:#?}");

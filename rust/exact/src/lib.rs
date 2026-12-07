@@ -4,17 +4,27 @@
 //! model equal to the specification in `lean/SemArb/World/`. A law has no failure case, and no
 //! public function has a precondition its argument types do not carry.
 //!
+//! A value of a type here is a thing that can exist. Where a type would admit a value that is
+//! nothing (a zero with a sign, an index that points nowhere, a tree half built), the type is
+//! changed until it does not, and no function is written to answer for such a value.
+//!
 //! What the crate may not call or name is in `Cargo.toml` (lints) and `clippy.toml` (methods and
 //! types), each entry with what it would let through.
+//!
+//! The kernel's types have no constructor outside the crate, so a claim about one that needs a
+//! value of it is tested in a `#[cfg(test)]` module beside it. Those modules are the only code
+//! here that sees `std`, and they are not part of what is built or extracted.
 
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 
 pub mod amount;
-pub mod authority;
-pub mod certificate;
-pub mod fees;
-pub mod funding;
+pub mod decimal;
+pub mod instant;
+pub mod name;
 pub mod num;
+pub mod text;
+pub mod tree;
+pub mod unit;
