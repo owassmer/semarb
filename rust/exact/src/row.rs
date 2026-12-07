@@ -340,7 +340,7 @@ fn instants_are_placed(instants: &[Instant], env: &[Counts]) -> bool {
 
 /// Two tokens of a table are one token: text of the same bytes, numbers of one value, the same
 /// flag, or null and null.
-fn same_token(left: &Token, right: &Token) -> bool {
+pub(crate) fn same_token(left: &Token, right: &Token) -> bool {
     match left {
         Token::Text { bytes } => match right {
             Token::Text { bytes: other } => bytes.is(other.bytes()),

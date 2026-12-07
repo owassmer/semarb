@@ -1,0 +1,1377 @@
+//! What a record establishes.
+//!
+//! `establishes(descriptions, arrived)` is the one evaluator of a frame. It asks one question,
+//! once: is this frame the message its description says it is? And it gives exactly one of two
+//! things (evidence statement, sections 1 and 4):
+//!
+//! - **what the record establishes**: an assertion for each entry its row gives over what the
+//!   frame bound, each with the record's position on the tape and the party who speaks on its
+//!   channel;
+//! - **that the frame is not as described**: the codec said it is not of its grammar, no
+//!   description is of its flow, its channel's telling leads to no row for it, or it is not the
+//!   message its row describes.
+//!
+//! There is nothing between the two, and no frame the desk passes over. A frame of a kind its
+//! channel's table does not have is not as described, whatever its source tells a client it
+//! may ignore: what a message the desk did not read would have established is not known, and a
+//! function that answered "nothing" for it would be answering for the desk's own description.
+//!
+//! That a frame is not as described is not a state of the source's message. The frame's bytes
+//! are in the desk's hands. It is the desk's description of the source that is wrong, or the
+//! source that has left its protocol: a defect of the desk's construction, to be repaired.
+//! Nothing is read of such a frame. With the answer goes which description was being read and
+//! a place, for whoever repairs it; nothing reads either.
+//!
+//! The function is total and deterministic, and it reads the frame and the descriptions and
+//! nothing else: no clock, no earlier record. It assigns no force and no time of use. Force is
+//! derived in the view from who writes the mechanism's log, and the cut from which a record's
+//! assertions are usable is the view's, from the tape.
+//!
+//! ## What is a fact here
+//!
+//! Three types of this module have no public field and one way to be made.
+//!
+//! **The descriptions in force** (`Descriptions`) are made by `in_force`. What it establishes
+//! is what lets `establishes` be total, and one frame have one reading:
+//!
+//! - every description is a row (`row::compile`);
+//! - one description is of a flow: no two channels are of the same frames;
+//! - every row a telling names is one of the rows;
+//! - a telling's table has no token twice, and a table of keys no key twice;
+//! - on each way a telling leads to a row, the row's shape has the telling's part exactly where
+//!   the telling reads a token, and nowhere else; and where the telling reads which key an
+//!   object holds, the row's shape has that key always and none of the table's others.
+//!
+//! **A record that arrived** (`Arrived`) is made by `Arrived::from_delivered`, from what the
+//! tape's reader delivered and what the codec of its channel made of its bytes. Rust has no
+//! visibility that admits one other crate, so that function is public, and what holds it to
+//! one caller is the gate's count of its call sites (kernel spec, section 6).
+//!
+//! **An assertion** (`Assertion`) is made by `establishes` and by nothing else, so to hold one
+//! is to hold that the record at its position established it.
+
+use alloc::vec::Vec;
+
+use crate::description::{Code, Description, Part, Presence, Shape, Telling, Told, ToldByKey};
+use crate::establish::{establish, Given};
+use crate::fit::{fit, kind_of, Fitted, Kinded};
+use crate::history::Occurrence;
+use crate::instant::UtcInstant;
+use crate::name::{Party, Scoped};
+use crate::num::Mag;
+use crate::opt::Opt;
+use crate::row::{compile, same_token, Row};
+use crate::text::Text;
+use crate::tree::{Node, Segment};
+
+/// The frames a description is of, and that a record is one of.
+pub enum Flow {
+    /// What an origin sent on the streams of that origin and channel, each by the bytes the
+    /// tape's `opened` record states.
+    Received { origin: Text, channel: Text },
+    /// What the desk sent that origin on those streams.
+    Sent { origin: Text, channel: Text },
+    /// What a writer stated on this channel of its own.
+    Stated { channel: Text },
+}
+
+/// A channel as it is described: the frames it is of, the party who speaks in them, and how
+/// its kinds of message are told apart.
+pub struct Channel {
+    pub flow: Flow,
+    pub party: Code,
+    pub telling: Telling,
+}
+
+/// The descriptions in force: rows, and the channels whose tellings lead to them.
+pub struct Descriptions {
+    rows: Vec<Row>,
+    channels: Vec<Channel>,
+}
+
+/// What a codec made of a frame: its tree, or that the frame is not of the codec's grammar.
+pub enum Projected {
+    Tree { root: Node },
+    NotOfItsGrammar,
+}
+
+/// A record that arrived: its position on the tape, which is the number of records before it;
+/// the frames it is one of; and what its codec made of its bytes.
+pub struct Arrived {
+    position: Mag,
+    flow: Flow,
+    frame: Projected,
+}
+
+impl Arrived {
+    /// A record the tape's reader delivered, with what the codec of its channel made of its
+    /// bytes. An `Arrived` is made in no other way.
+    pub fn from_delivered(position: Mag, flow: Flow, frame: Projected) -> Arrived {
+        Arrived {
+            position,
+            flow,
+            frame,
+        }
+    }
+}
+
+/// One thing a record establishes: an occurrence in a mechanism's log, the instant it is valid
+/// at where the message says one, the position of the record that established it, and the
+/// party who speaks on that record's channel.
+pub struct Assertion {
+    occurrence: Occurrence,
+    valid: Opt<UtcInstant>,
+    position: Mag,
+    party: Party,
+}
+
+impl Assertion {
+    pub fn occurrence(&self) -> &Occurrence {
+        &self.occurrence
+    }
+
+    pub fn valid(&self) -> &Opt<UtcInstant> {
+        &self.valid
+    }
+
+    pub fn position(&self) -> &Mag {
+        &self.position
+    }
+
+    pub fn party(&self) -> &Party {
+        &self.party
+    }
+}
+
+/// Which description was being read where a frame is not as described.
+pub enum Reading {
+    /// The codec's grammar.
+    Codec,
+    /// The channel's: no description is of the record's flow, or its telling leads to no row.
+    Channel,
+    /// A row.
+    Row { index: usize },
+}
+
+/// What a record establishes, or that its frame is not as described.
+pub enum Establishes {
+    What { assertions: Vec<Assertion> },
+    NotAsDescribed { of: Reading, place: Vec<Segment> },
+}
+
+fn both(left: bool, right: bool) -> bool {
+    if left {
+        right
+    } else {
+        false
+    }
+}
+
+fn either(left: bool, right: bool) -> bool {
+    if left {
+        true
+    } else {
+        right
+    }
+}
+
+fn same_stream(origin: &Text, channel: &Text, other_origin: &Text, other_channel: &Text) -> bool {
+    let of_origin = origin.is(other_origin.bytes());
+    let of_channel = channel.is(other_channel.bytes());
+    both(of_origin, of_channel)
+}
+
+/// Two flows are of the same frames: the same way, on the same origin and channel bytes.
+fn same_flow(left: &Flow, right: &Flow) -> bool {
+    match left {
+        Flow::Received { origin, channel } => match right {
+            Flow::Received {
+                origin: other_origin,
+                channel: other_channel,
+            } => same_stream(origin, channel, other_origin, other_channel),
+            Flow::Sent {
+                origin: _,
+                channel: _,
+            }
+            | Flow::Stated { channel: _ } => false,
+        },
+        Flow::Sent { origin, channel } => match right {
+            Flow::Sent {
+                origin: other_origin,
+                channel: other_channel,
+            } => same_stream(origin, channel, other_origin, other_channel),
+            Flow::Received {
+                origin: _,
+                channel: _,
+            }
+            | Flow::Stated { channel: _ } => false,
+        },
+        Flow::Stated { channel } => match right {
+            Flow::Stated {
+                channel: other_channel,
+            } => channel.is(other_channel.bytes()),
+            Flow::Received {
+                origin: _,
+                channel: _,
+            }
+            | Flow::Sent {
+                origin: _,
+                channel: _,
+            } => false,
+        },
+    }
+}
+
+fn described_before(channels: &[Channel], before: usize, flow: &Flow) -> bool {
+    let mut found = false;
+    let mut j: usize = 0;
+    while j < before {
+        let same = same_flow(&channels[j].flow, flow);
+        found = either(found, same);
+        j += 1;
+    }
+    found
+}
+
+/// One description is of a flow.
+fn flows_are_distinct(channels: &[Channel]) -> bool {
+    let mut twice = false;
+    let mut i: usize = 0;
+    while i < channels.len() {
+        let again = described_before(channels, i, &channels[i].flow);
+        twice = either(twice, again);
+        i += 1;
+    }
+    !twice
+}
+
+fn told_before(kinds: &[Told], before: usize, told: &Told) -> bool {
+    let mut found = false;
+    let mut j: usize = 0;
+    while j < before {
+        let same = same_token(&kinds[j].token, &told.token);
+        found = either(found, same);
+        j += 1;
+    }
+    found
+}
+
+fn tokens_are_distinct(kinds: &[Told]) -> bool {
+    let mut twice = false;
+    let mut i: usize = 0;
+    while i < kinds.len() {
+        let again = told_before(kinds, i, &kinds[i]);
+        twice = either(twice, again);
+        i += 1;
+    }
+    !twice
+}
+
+fn keyed_before(kinds: &[ToldByKey], before: usize, key: &[u8]) -> bool {
+    let mut found = false;
+    let mut j: usize = 0;
+    while j < before {
+        let same = kinds[j].key.is(key);
+        found = either(found, same);
+        j += 1;
+    }
+    found
+}
+
+fn keys_are_distinct(kinds: &[ToldByKey]) -> bool {
+    let mut twice = false;
+    let mut i: usize = 0;
+    while i < kinds.len() {
+        let again = keyed_before(kinds, i, kinds[i].key.bytes());
+        twice = either(twice, again);
+        i += 1;
+    }
+    !twice
+}
+
+// A row's shape against the way a telling led to it.
+
+/// Where a member of this key is among an object's members, so far.
+#[derive(Clone, Copy)]
+enum Found {
+    NotYet,
+    At { place: usize },
+}
+
+fn looked(found: Found, place: usize, is_it: bool) -> Found {
+    match found {
+        Found::At { place: at } => Found::At { place: at },
+        Found::NotYet => {
+            if is_it {
+                Found::At { place }
+            } else {
+                Found::NotYet
+            }
+        }
+    }
+}
+
+fn member_of(members: &[Part], key: &[u8]) -> Found {
+    let mut found = Found::NotYet;
+    let mut i: usize = 0;
+    while i < members.len() {
+        let is_it = members[i].key().is(key);
+        found = looked(found, i, is_it);
+        i += 1;
+    }
+    found
+}
+
+/// What a path is to end at in a row's shape: the telling's part, or an object that holds one
+/// key of a table and none of its others.
+enum Wanted {
+    TellingPart,
+    Holding { keys: Vec<Text>, chosen: usize },
+}
+
+/// Whether the shape a path ends at is the one wanted.
+fn is_wanted(shape: &Shape, wanted: &Wanted) -> bool {
+    match wanted {
+        Wanted::TellingPart => match shape {
+            Shape::Telling => true,
+            Shape::Object {
+                members: _,
+                additional: _,
+            }
+            | Shape::List { element: _ }
+            | Shape::Map { key: _, element: _ }
+            | Shape::Tuple { parts: _ }
+            | Shape::Token {
+                read: _,
+                also: _,
+                unsaid: _,
+            }
+            | Shape::NotHeld => false,
+        },
+        Wanted::Holding { keys, chosen } => match shape {
+            Shape::Object {
+                members,
+                additional: _,
+            } => chosen_only(members, keys, *chosen),
+            Shape::Telling
+            | Shape::List { element: _ }
+            | Shape::Map { key: _, element: _ }
+            | Shape::Tuple { parts: _ }
+            | Shape::Token {
+                read: _,
+                also: _,
+                unsaid: _,
+            }
+            | Shape::NotHeld => false,
+        },
+    }
+}
+
+// Whether a path leads, through objects by key and tuples by position, to the shape wanted.
+// These call one another, and neither goes over a sequence.
+
+fn under_member(part: &Part, path: &[Segment], from: usize, wanted: &Wanted) -> bool {
+    match part {
+        Part::Of {
+            key: _,
+            presence: _,
+            shape,
+        } => leads_to(shape, path, from, wanted),
+        Part::ListOrNone {
+            key: _,
+            element: _,
+            by: _,
+        } => false,
+    }
+}
+
+fn under_key(members: &[Part], key: &[u8], path: &[Segment], from: usize, wanted: &Wanted) -> bool {
+    match member_of(members, key) {
+        Found::At { place } => under_member(&members[place], path, from, wanted),
+        Found::NotYet => false,
+    }
+}
+
+fn at_position(
+    parts: &[Shape],
+    position: usize,
+    path: &[Segment],
+    from: usize,
+    wanted: &Wanted,
+) -> bool {
+    if position < parts.len() {
+        leads_to(&parts[position], path, from, wanted)
+    } else {
+        false
+    }
+}
+
+fn leads_to(shape: &Shape, path: &[Segment], from: usize, wanted: &Wanted) -> bool {
+    if from < path.len() {
+        match shape {
+            Shape::Object {
+                members,
+                additional: _,
+            } => match &path[from] {
+                Segment::Key { name: key } => {
+                    under_key(members, key.bytes(), path, from + 1, wanted)
+                }
+                Segment::Position { position: _ } => false,
+            },
+            Shape::Tuple { parts } => match &path[from] {
+                Segment::Position { position } => {
+                    at_position(parts, *position, path, from + 1, wanted)
+                }
+                Segment::Key { name: _ } => false,
+            },
+            Shape::List { element: _ }
+            | Shape::Map { key: _, element: _ }
+            | Shape::Token {
+                read: _,
+                also: _,
+                unsaid: _,
+            }
+            | Shape::Telling
+            | Shape::NotHeld => false,
+        }
+    } else {
+        is_wanted(shape, wanted)
+    }
+}
+
+// How many telling parts a shape has within its own group. These call one another, so each
+// goes over a sequence by calling itself on the rest (see `fit`).
+
+fn telling_parts(shape: &Shape, so_far: usize) -> usize {
+    match shape {
+        Shape::Telling => so_far + 1,
+        Shape::Object {
+            members,
+            additional: _,
+        } => telling_parts_of_members(members, 0, so_far),
+        Shape::Tuple { parts } => telling_parts_of_parts(parts, 0, so_far),
+        Shape::List { element: _ }
+        | Shape::Map { key: _, element: _ }
+        | Shape::Token {
+            read: _,
+            also: _,
+            unsaid: _,
+        }
+        | Shape::NotHeld => so_far,
+    }
+}
+
+fn telling_parts_of_part(part: &Part, so_far: usize) -> usize {
+    match part {
+        Part::Of {
+            key: _,
+            presence: _,
+            shape,
+        } => telling_parts(shape, so_far),
+        Part::ListOrNone {
+            key: _,
+            element: _,
+            by: _,
+        } => so_far,
+    }
+}
+
+fn telling_parts_of_members(members: &[Part], from: usize, so_far: usize) -> usize {
+    if from < members.len() {
+        telling_parts_of_members(
+            members,
+            from + 1,
+            telling_parts_of_part(&members[from], so_far),
+        )
+    } else {
+        so_far
+    }
+}
+
+fn telling_parts_of_parts(parts: &[Shape], from: usize, so_far: usize) -> usize {
+    if from < parts.len() {
+        telling_parts_of_parts(parts, from + 1, telling_parts(&parts[from], so_far))
+    } else {
+        so_far
+    }
+}
+
+fn always_there(part: &Part) -> bool {
+    match part {
+        Part::Of {
+            key: _,
+            presence,
+            shape: _,
+        } => *presence == Presence::Always,
+        Part::ListOrNone {
+            key: _,
+            element: _,
+            by: _,
+        } => false,
+    }
+}
+
+// A telling against the rows. `routes` is what the telling has read on the way to where it
+// stands. These call one another, so each goes over a table by calling itself on the rest.
+
+fn telling_is_sound(telling: &Telling, rows: &[Row], routes: &Routes) -> bool {
+    match telling {
+        Telling::Row { row: index } => {
+            if *index < rows.len() {
+                way_is_as_told(&rows[*index].written().message.shape, routes)
+            } else {
+                false
+            }
+        }
+        Telling::ByToken { path, kinds } => {
+            let distinct = tokens_are_distinct(kinds);
+            let within = tokens_are_sound(kinds, 0, rows, &with_token(routes, path));
+            both(distinct, within)
+        }
+        Telling::ByKey { path, kinds } => {
+            let distinct = keys_are_distinct(kinds);
+            let within = keys_are_sound(path, kinds, 0, rows, routes);
+            both(distinct, within)
+        }
+    }
+}
+
+fn tokens_are_sound(kinds: &[Told], from: usize, rows: &[Row], routes: &Routes) -> bool {
+    if from < kinds.len() {
+        let this = telling_is_sound(&kinds[from].telling, rows, routes);
+        let rest = tokens_are_sound(kinds, from + 1, rows, routes);
+        both(this, rest)
+    } else {
+        true
+    }
+}
+
+fn keys_are_sound(
+    path: &[Segment],
+    kinds: &[ToldByKey],
+    from: usize,
+    rows: &[Row],
+    routes: &Routes,
+) -> bool {
+    if from < kinds.len() {
+        let this = telling_is_sound(
+            &kinds[from].telling,
+            rows,
+            &with_key(routes, path, kinds, from),
+        );
+        let rest = keys_are_sound(path, kinds, from + 1, rows, routes);
+        both(this, rest)
+    } else {
+        true
+    }
+}
+
+/// What a telling has read on the way to where it stands: the paths of the tokens it read, and
+/// for each object it told by key, the path, the table's keys and which of them led here.
+struct Routes {
+    tokens: Vec<Vec<Segment>>,
+    keyed: Vec<Keyed>,
+}
+
+struct Keyed {
+    path: Vec<Segment>,
+    keys: Vec<Text>,
+    chosen: usize,
+}
+
+fn copied(path: &[Segment]) -> Vec<Segment> {
+    let mut out: Vec<Segment> = Vec::new();
+    let mut i: usize = 0;
+    while i < path.len() {
+        out.push(path[i].clone());
+        i += 1;
+    }
+    out
+}
+
+fn copied_paths(paths: &[Vec<Segment>]) -> Vec<Vec<Segment>> {
+    let mut out: Vec<Vec<Segment>> = Vec::new();
+    let mut i: usize = 0;
+    while i < paths.len() {
+        out.push(copied(&paths[i]));
+        i += 1;
+    }
+    out
+}
+
+fn copied_keys(keys: &[Text]) -> Vec<Text> {
+    let mut out: Vec<Text> = Vec::new();
+    let mut i: usize = 0;
+    while i < keys.len() {
+        out.push(keys[i].clone());
+        i += 1;
+    }
+    out
+}
+
+fn copied_keyed(keyed: &[Keyed]) -> Vec<Keyed> {
+    let mut out: Vec<Keyed> = Vec::new();
+    let mut i: usize = 0;
+    while i < keyed.len() {
+        out.push(Keyed {
+            path: copied(&keyed[i].path),
+            keys: copied_keys(&keyed[i].keys),
+            chosen: keyed[i].chosen,
+        });
+        i += 1;
+    }
+    out
+}
+
+fn with_token(routes: &Routes, path: &[Segment]) -> Routes {
+    let mut tokens = copied_paths(&routes.tokens);
+    tokens.push(copied(path));
+    Routes {
+        tokens,
+        keyed: copied_keyed(&routes.keyed),
+    }
+}
+
+fn keys_of(kinds: &[ToldByKey]) -> Vec<Text> {
+    let mut out: Vec<Text> = Vec::new();
+    let mut i: usize = 0;
+    while i < kinds.len() {
+        out.push(kinds[i].key.clone());
+        i += 1;
+    }
+    out
+}
+
+fn with_key(routes: &Routes, path: &[Segment], kinds: &[ToldByKey], chosen: usize) -> Routes {
+    let mut keyed = copied_keyed(&routes.keyed);
+    keyed.push(Keyed {
+        path: copied(path),
+        keys: keys_of(kinds),
+        chosen,
+    });
+    Routes {
+        tokens: copied_paths(&routes.tokens),
+        keyed,
+    }
+}
+
+fn is_always_member(members: &[Part], key: &[u8]) -> bool {
+    match member_of(members, key) {
+        Found::At { place } => always_there(&members[place]),
+        Found::NotYet => false,
+    }
+}
+
+fn is_member(members: &[Part], key: &[u8]) -> bool {
+    match member_of(members, key) {
+        Found::At { place: _ } => true,
+        Found::NotYet => false,
+    }
+}
+
+/// The chosen key is always a member, and no other key of the table is a member.
+fn chosen_only(members: &[Part], keys: &[Text], chosen: usize) -> bool {
+    let mut all = true;
+    let mut i: usize = 0;
+    while i < keys.len() {
+        let as_told = key_is_as_told(members, keys[i].bytes(), i == chosen);
+        all = both(all, as_told);
+        i += 1;
+    }
+    all
+}
+
+/// The chosen key is always a member; any other key of the table is no member.
+fn key_is_as_told(members: &[Part], key: &[u8], is_chosen: bool) -> bool {
+    if is_chosen {
+        is_always_member(members, key)
+    } else {
+        !is_member(members, key)
+    }
+}
+
+/// A row's shape is as the way to it needs: a telling part at each path a token was read at,
+/// no telling part anywhere else, and each object told by key holding its key and no other.
+fn way_is_as_told(shape: &Shape, routes: &Routes) -> bool {
+    let mut all = telling_parts(shape, 0) == routes.tokens.len();
+    let mut i: usize = 0;
+    while i < routes.tokens.len() {
+        let part = leads_to(shape, &routes.tokens[i], 0, &Wanted::TellingPart);
+        all = both(all, part);
+        i += 1;
+    }
+    let mut j: usize = 0;
+    while j < routes.keyed.len() {
+        let holding = Wanted::Holding {
+            keys: copied_keys(&routes.keyed[j].keys),
+            chosen: routes.keyed[j].chosen,
+        };
+        let keyed = leads_to(shape, &routes.keyed[j].path, 0, &holding);
+        all = both(all, keyed);
+        j += 1;
+    }
+    all
+}
+
+fn channels_are_sound(channels: &[Channel], rows: &[Row]) -> bool {
+    let mut all = flows_are_distinct(channels);
+    let mut i: usize = 0;
+    while i < channels.len() {
+        let start = Routes {
+            tokens: Vec::new(),
+            keyed: Vec::new(),
+        };
+        let sound = telling_is_sound(&channels[i].telling, rows, &start);
+        all = both(all, sound);
+        i += 1;
+    }
+    all
+}
+
+/// The rows compiled so far, and one more description as a row, where each is one.
+fn and_row(so_far: Option<Vec<Row>>, written: Description) -> Option<Vec<Row>> {
+    match so_far {
+        None => None,
+        Some(rows) => match compile(written) {
+            None => None,
+            Some(compiled) => {
+                let mut rows = rows;
+                rows.push(compiled);
+                Some(rows)
+            }
+        },
+    }
+}
+
+fn compiled(descriptions: Vec<Description>) -> Option<Vec<Row>> {
+    let mut so_far: Option<Vec<Row>> = Some(Vec::new());
+    for written in descriptions {
+        so_far = and_row(so_far, written);
+    }
+    so_far
+}
+
+/// These channels and descriptions as the descriptions in force, where they are a set that one
+/// frame has one reading under.
+pub fn in_force(channels: Vec<Channel>, descriptions: Vec<Description>) -> Option<Descriptions> {
+    match compiled(descriptions) {
+        None => None,
+        Some(rows) => {
+            if channels_are_sound(&channels, &rows) {
+                Some(Descriptions { rows, channels })
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Whether a channel's description is of the frames a record is one of.
+fn is_of(channel: &Channel, flow: &Flow) -> bool {
+    same_flow(&channel.flow, flow)
+}
+
+fn channel_of(channels: &[Channel], flow: &Flow) -> Found {
+    let mut found = Found::NotYet;
+    let mut i: usize = 0;
+    while i < channels.len() {
+        let is_it = is_of(&channels[i], flow);
+        found = looked(found, i, is_it);
+        i += 1;
+    }
+    found
+}
+
+fn nowhere() -> Vec<Segment> {
+    Vec::new()
+}
+
+/// The name a description's code is, as a party.
+fn party_of(code: &Code) -> Party {
+    Party::of(Scoped::of(code.registry.bytes(), code.code.bytes()))
+}
+
+/// Each entry a row gave, as an assertion of the record at this position, spoken by this party.
+fn stamped(entries: Vec<Given>, position: &Mag, party: &Party) -> Vec<Assertion> {
+    let mut assertions: Vec<Assertion> = Vec::new();
+    for entry in entries {
+        let Given { occurrence, valid } = entry;
+        assertions.push(Assertion {
+            occurrence,
+            valid,
+            position: position.clone(),
+            party: party.clone(),
+        });
+    }
+    assertions
+}
+
+/// What a frame fitted to its row establishes.
+fn of_row(
+    described: &Row,
+    index: usize,
+    position: &Mag,
+    party: &Party,
+    root: &Node,
+) -> Establishes {
+    match fit(described, root) {
+        Fitted::As { scope } => Establishes::What {
+            assertions: stamped(establish(described, &scope).entries, position, party),
+        },
+        Fitted::Not { place } => Establishes::NotAsDescribed {
+            of: Reading::Row { index },
+            place,
+        },
+    }
+}
+
+fn of_tree(
+    descriptions: &Descriptions,
+    channel: &Channel,
+    position: &Mag,
+    root: &Node,
+) -> Establishes {
+    match kind_of(&channel.telling, root) {
+        Kinded::Row { row: index } => {
+            let party = party_of(&channel.party);
+            of_row(&descriptions.rows[index], index, position, &party, root)
+        }
+        Kinded::Not { place } => Establishes::NotAsDescribed {
+            of: Reading::Channel,
+            place,
+        },
+    }
+}
+
+/// What a record establishes under the descriptions in force.
+pub fn establishes(descriptions: &Descriptions, arrived: &Arrived) -> Establishes {
+    match &arrived.frame {
+        Projected::NotOfItsGrammar => Establishes::NotAsDescribed {
+            of: Reading::Codec,
+            place: nowhere(),
+        },
+        Projected::Tree { root } => match channel_of(&descriptions.channels, &arrived.flow) {
+            Found::NotYet => Establishes::NotAsDescribed {
+                of: Reading::Channel,
+                place: nowhere(),
+            },
+            Found::At { place } => of_tree(
+                descriptions,
+                &descriptions.channels[place],
+                &arrived.position,
+                root,
+            ),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Claims about what a record establishes, and about which descriptions can be in force.
+
+    use super::{
+        establishes, in_force, Arrived, Assertion, Channel, Descriptions, Establishes, Flow,
+        Projected, Reading,
+    };
+    use crate::amount::ScalarExpr;
+    use crate::decimal::Exponents;
+    use crate::description::{
+        Additional, Binding, Code, Condition, Description, Group, Key, KeyAt, Measure, NameSlot,
+        NumberAt, NumberSlot, Output, Part, Presence, Shape, SideSlot, Telling, Template, Token,
+        Told, ToldByKey, VenueTemplate, Written,
+    };
+    use crate::history::{Side, VenueEntry};
+    use crate::num::{Mag, PosMag, PosQ, Sign, Q};
+    use crate::opt::Opt;
+    use crate::text::Text;
+    use crate::tree::{Member, Node, Segment};
+
+    fn held(text: &str) -> Text {
+        Text::from_bytes(text.as_bytes())
+    }
+
+    fn text(value: &str) -> Node {
+        Node::Text { bytes: held(value) }
+    }
+
+    fn object(members: Vec<(&str, Node)>) -> Node {
+        Node::Object {
+            members: members
+                .into_iter()
+                .map(|(key, value)| Member {
+                    key: held(key),
+                    value,
+                })
+                .collect(),
+        }
+    }
+
+    fn code(registry: &str, code: &str) -> Code {
+        Code {
+            registry: held(registry),
+            code: held(code),
+        }
+    }
+
+    fn ratio(numer: u64, denom: u64) -> Q {
+        Q::from_u64_ratio(Sign::Pos, numer, PosMag::from_u64(denom).expect("not zero"))
+    }
+
+    fn always(key: &str, shape: Shape) -> Part {
+        Part::Of {
+            key: held(key),
+            presence: Presence::Always,
+            shape,
+        }
+    }
+
+    fn token(read: Binding) -> Shape {
+        Shape::Token {
+            read,
+            also: Vec::new(),
+            unsaid: Opt::None,
+        }
+    }
+
+    fn number(measure: Measure) -> Shape {
+        token(Binding::Number {
+            written: Written::Text,
+            exponents: Exponents::None,
+            scale: PosQ::one(),
+            measure,
+        })
+    }
+
+    fn the_number(at: usize) -> NumberSlot {
+        NumberSlot {
+            inputs: vec![NumberAt { out: 0, at }],
+            expr: ScalarExpr::Input { name: 0 },
+        }
+    }
+
+    /// A level of a book, in an object whose first member is `kind_part`.
+    fn level(kind_part: Part) -> Description {
+        Description {
+            message: Group {
+                shape: Shape::Object {
+                    members: vec![
+                        kind_part,
+                        always(
+                            "id",
+                            token(Binding::Key {
+                                registry: held("listing"),
+                                written: Written::Text,
+                            }),
+                        ),
+                        always("price", number(Measure::SubjectPrice)),
+                        always("qty", number(Measure::SubjectQuantity)),
+                    ],
+                    additional: Additional::Absent,
+                },
+                instants: Vec::new(),
+            },
+            outputs: vec![Output {
+                scope: Vec::new(),
+                condition: Condition::Always,
+                key: Key {
+                    registry: held("levels"),
+                    first: KeyAt { out: 0, at: 0 },
+                    more: Vec::new(),
+                    at: Opt::None,
+                    seq: Opt::None,
+                },
+                valid: Opt::None,
+                written: Template::Venue {
+                    listing: NameSlot::At {
+                        key: KeyAt { out: 0, at: 0 },
+                    },
+                    entry: VenueTemplate::LevelNow {
+                        protocol: NameSlot::Stated {
+                            code: code("protocol", "a book"),
+                        },
+                        side: SideSlot::Stated { side: Side::Buy },
+                        price: the_number(0),
+                        qty: the_number(1),
+                    },
+                },
+            }],
+        }
+    }
+
+    /// The level's row as a channel that tells its kinds by `type` reaches it.
+    fn typed() -> Description {
+        level(always("type", Shape::Telling))
+    }
+
+    /// The level's row with no telling part: its `type` is a part the desk does not hold.
+    fn untyped() -> Description {
+        level(always("type", Shape::NotHeld))
+    }
+
+    fn by_type(row: usize) -> Telling {
+        Telling::ByToken {
+            path: vec![Segment::Key { name: held("type") }],
+            kinds: vec![Told {
+                token: Token::Text {
+                    bytes: held("level"),
+                },
+                telling: Telling::Row { row },
+            }],
+        }
+    }
+
+    /// A table that tells no kind.
+    fn no_kinds() -> Telling {
+        Telling::ByToken {
+            path: vec![Segment::Key { name: held("type") }],
+            kinds: Vec::new(),
+        }
+    }
+
+    /// A telling by which of these keys the root holds, each leading to the first row.
+    fn by_keys(keys: &[&str]) -> Telling {
+        Telling::ByKey {
+            path: Vec::new(),
+            kinds: keys
+                .iter()
+                .map(|key| ToldByKey {
+                    key: held(key),
+                    telling: Telling::Row { row: 0 },
+                })
+                .collect(),
+        }
+    }
+
+    fn received(name: &str) -> Flow {
+        Flow::Received {
+            origin: held("a venue"),
+            channel: held(name),
+        }
+    }
+
+    fn sent(name: &str) -> Flow {
+        Flow::Sent {
+            origin: held("a venue"),
+            channel: held(name),
+        }
+    }
+
+    fn stated(name: &str) -> Flow {
+        Flow::Stated {
+            channel: held(name),
+        }
+    }
+
+    /// What a venue sends on one of its channels, as it is described.
+    fn channel(name: &str, telling: Telling) -> Channel {
+        Channel {
+            flow: received(name),
+            party: code("party", "a venue"),
+            telling,
+        }
+    }
+
+    /// The record at position 41 of the tape, received from the venue on a channel.
+    fn arrived(name: &str, frame: Projected) -> Arrived {
+        Arrived::from_delivered(Mag::from_u64(41), received(name), frame)
+    }
+
+    fn tree(members: Vec<(&str, Node)>) -> Projected {
+        Projected::Tree {
+            root: object(members),
+        }
+    }
+
+    fn a_level() -> Vec<(&'static str, Node)> {
+        vec![
+            ("type", text("level")),
+            ("id", text("KXBTC")),
+            ("price", text("0.42")),
+            ("qty", text("7")),
+        ]
+    }
+
+    /// A frame of a kind the channel's table does not have.
+    fn an_auction() -> Vec<(&'static str, Node)> {
+        let mut frame = a_level();
+        frame[0] = ("type", text("auction"));
+        frame
+    }
+
+    fn is_set(channels: Vec<Channel>, rows: Vec<Description>) -> bool {
+        in_force(channels, rows).is_some()
+    }
+
+    /// One channel, whose `type` tells one kind, and that kind's row.
+    fn closed() -> Descriptions {
+        in_force(vec![channel("levels", by_type(0))], vec![typed()])
+            .expect("the descriptions are a set")
+    }
+
+    /// The one assertion a record establishes.
+    fn the_one(set: &Descriptions, record: Arrived) -> Assertion {
+        match establishes(set, &record) {
+            Establishes::What { assertions } => {
+                let mut assertions = assertions;
+                assert!(assertions.len() == 1);
+                assertions.remove(0)
+            }
+            Establishes::NotAsDescribed { .. } => panic!("the frame is as described"),
+        }
+    }
+
+    fn not_as_described(set: &Descriptions, record: Arrived) -> (Reading, usize) {
+        match establishes(set, &record) {
+            Establishes::NotAsDescribed { of, place } => (of, place.len()),
+            Establishes::What { .. } => panic!("it is not as described"),
+        }
+    }
+
+    /// A frame on a described flow, of a kind its channel tells, that is as its row describes,
+    /// gives what the row establishes.
+    #[test]
+    fn a_record_establishes_what_its_row_gives() {
+        let assertion = the_one(&closed(), arrived("levels", tree(a_level())));
+        assert!(matches!(
+            &assertion.occurrence().written,
+            crate::history::Written::Venue {
+                listing,
+                entry: VenueEntry::LevelNow {
+                    side: Side::Buy,
+                    price,
+                    qty,
+                    ..
+                },
+            } if listing.id().code() == b"KXBTC" && *price == ratio(42, 100) && *qty == ratio(7, 1)
+        ));
+        assert!(matches!(assertion.valid(), Opt::None));
+    }
+
+    /// An assertion is of the record that established it: it has that record's position.
+    #[test]
+    fn an_assertion_is_at_its_record_s_position() {
+        let assertion = the_one(&closed(), arrived("levels", tree(a_level())));
+        assert!(*assertion.position() == Mag::from_u64(41));
+    }
+
+    /// And it is spoken by the party its channel's description names.
+    #[test]
+    fn an_assertion_is_spoken_by_its_channel_s_party() {
+        let assertion = the_one(&closed(), arrived("levels", tree(a_level())));
+        assert_eq!(assertion.party().id().registry(), b"party");
+        assert_eq!(assertion.party().id().code(), b"a venue");
+    }
+
+    /// A frame that is not as described is given as that, with the description that was being
+    /// read: the codec's grammar, the channel's (no description is of the flow, or its telling
+    /// has no row for the kind), or the row's. A kind the table does not have is one of these,
+    /// and not a frame the desk passes over.
+    #[test]
+    fn a_frame_not_as_described_goes_with_the_description_that_was_read() {
+        let set = closed();
+        assert!(matches!(
+            not_as_described(&set, arrived("levels", Projected::NotOfItsGrammar)),
+            (Reading::Codec, 0)
+        ));
+        assert!(matches!(
+            not_as_described(&set, arrived("trades", tree(a_level()))),
+            (Reading::Channel, 0)
+        ));
+        assert!(matches!(
+            not_as_described(&set, arrived("levels", tree(an_auction()))),
+            (Reading::Channel, 1)
+        ));
+        let mut no_quantity = a_level();
+        no_quantity.pop();
+        assert!(matches!(
+            not_as_described(&set, arrived("levels", tree(no_quantity))),
+            (Reading::Row { index: 0 }, 1)
+        ));
+    }
+
+    /// A description is of one flow. What the desk sent an origin is not what the origin sent,
+    /// and neither is what a writer stated on a channel of that name.
+    #[test]
+    fn a_description_is_of_one_flow() {
+        let set = closed();
+        let as_sent = Arrived::from_delivered(Mag::from_u64(42), sent("levels"), tree(a_level()));
+        assert!(matches!(
+            not_as_described(&set, as_sent),
+            (Reading::Channel, 0)
+        ));
+        let as_stated =
+            Arrived::from_delivered(Mag::from_u64(43), stated("levels"), tree(a_level()));
+        assert!(matches!(
+            not_as_described(&set, as_stated),
+            (Reading::Channel, 0)
+        ));
+        // So the two ways of one stream are two flows, each with its own description, and a
+        // statement is read under the description of its channel's statements.
+        let of = |flow: Flow| Channel {
+            flow,
+            party: code("party", "the desk"),
+            telling: by_type(0),
+        };
+        let each = in_force(
+            vec![
+                channel("levels", by_type(0)),
+                of(sent("levels")),
+                of(stated("levels")),
+            ],
+            vec![typed()],
+        )
+        .expect("the descriptions are a set");
+        let as_stated =
+            Arrived::from_delivered(Mag::from_u64(44), stated("levels"), tree(a_level()));
+        let assertion = the_one(&each, as_stated);
+        assert_eq!(assertion.party().id().code(), b"the desk");
+    }
+
+    /// Every description in force is a row.
+    #[test]
+    fn a_description_that_is_no_row_is_not_in_force() {
+        assert!(is_set(Vec::new(), vec![typed()]));
+        // An output filed under a key the message does not bind.
+        let mut reads_no_binding = typed();
+        reads_no_binding.outputs[0].key.first = KeyAt { out: 0, at: 7 };
+        assert!(!is_set(Vec::new(), vec![reads_no_binding]));
+    }
+
+    /// One description is of a flow, and one row may serve two.
+    #[test]
+    fn one_description_is_of_a_flow() {
+        assert!(is_set(
+            vec![
+                channel("levels", by_type(0)),
+                channel("levels of another key", by_type(0)),
+            ],
+            vec![typed()]
+        ));
+        assert!(!is_set(
+            vec![channel("levels", by_type(0)), channel("levels", by_type(0))],
+            vec![typed()]
+        ));
+    }
+
+    /// Every row a telling names is one of the rows.
+    #[test]
+    fn a_telling_names_a_row_there_is() {
+        assert!(is_set(vec![channel("levels", by_type(0))], vec![typed()]));
+        assert!(!is_set(vec![channel("levels", by_type(1))], vec![typed()]));
+    }
+
+    /// A table with a token twice has two readings of one frame.
+    #[test]
+    fn a_table_of_tokens_has_no_token_twice() {
+        let level_told = || Told {
+            token: Token::Text {
+                bytes: held("level"),
+            },
+            telling: Telling::Row { row: 0 },
+        };
+        let twice = Telling::ByToken {
+            path: vec![Segment::Key { name: held("type") }],
+            kinds: vec![level_told(), level_told()],
+        };
+        assert!(!is_set(vec![channel("levels", twice)], vec![typed()]));
+    }
+
+    /// So has a table of keys with a key twice, whatever follows the key.
+    #[test]
+    fn a_table_of_keys_has_no_key_twice() {
+        let keyed = |keys: &[&str]| Telling::ByKey {
+            path: Vec::new(),
+            kinds: keys
+                .iter()
+                .map(|key| ToldByKey {
+                    key: held(key),
+                    telling: no_kinds(),
+                })
+                .collect(),
+        };
+        assert!(is_set(
+            vec![channel("levels", keyed(&["type", "error"]))],
+            Vec::new()
+        ));
+        assert!(!is_set(
+            vec![channel("levels", keyed(&["type", "type"]))],
+            Vec::new()
+        ));
+    }
+
+    /// A row reached by a token has the telling's part where the telling read that token.
+    #[test]
+    fn a_row_has_the_telling_s_part_where_the_telling_reads() {
+        assert!(is_set(vec![channel("levels", by_type(0))], vec![typed()]));
+        // No telling part.
+        assert!(!is_set(
+            vec![channel("levels", by_type(0))],
+            vec![untyped()]
+        ));
+        // One telling part, at another key than the telling reads.
+        let mut elsewhere = untyped();
+        if let Shape::Object { members, .. } = &mut elsewhere.message.shape {
+            members.push(always("subtype", Shape::Telling));
+        }
+        assert!(!is_set(
+            vec![channel("levels", by_type(0))],
+            vec![elsewhere]
+        ));
+    }
+
+    /// And it has a telling's part nowhere else: a second one, or one in a row that every frame
+    /// of its channel is of, is a part no telling read.
+    #[test]
+    fn a_row_has_a_telling_s_part_nowhere_else() {
+        assert!(is_set(
+            vec![channel("levels", Telling::Row { row: 0 })],
+            vec![untyped()]
+        ));
+        assert!(!is_set(
+            vec![channel("levels", Telling::Row { row: 0 })],
+            vec![typed()]
+        ));
+        let mut marked_twice = typed();
+        if let Shape::Object { members, .. } = &mut marked_twice.message.shape {
+            members.push(always("subtype", Shape::Telling));
+        }
+        assert!(!is_set(
+            vec![channel("levels", by_type(0))],
+            vec![marked_twice]
+        ));
+    }
+
+    /// A row reached by a key holds that key, always.
+    #[test]
+    fn a_row_told_by_a_key_holds_that_key_always() {
+        assert!(is_set(
+            vec![channel("levels", by_keys(&["type"]))],
+            vec![untyped()]
+        ));
+        // Told by `type` or by `error`, and the row does not hold `error`.
+        assert!(!is_set(
+            vec![channel("levels", by_keys(&["type", "error"]))],
+            vec![untyped()]
+        ));
+        // The key that told it is one its source may leave out.
+        let may_leave_out = level(Part::Of {
+            key: held("type"),
+            presence: Presence::MayBeLeftOut,
+            shape: Shape::NotHeld,
+        });
+        assert!(!is_set(
+            vec![channel("levels", by_keys(&["type"]))],
+            vec![may_leave_out]
+        ));
+    }
+
+    /// And it holds no other key of the table, or two entries of the table would be of one frame.
+    #[test]
+    fn a_row_told_by_a_key_holds_no_other_key_of_the_table() {
+        // The level's row holds `type` and `id`, always.
+        assert!(!is_set(
+            vec![channel("levels", by_keys(&["type", "id"]))],
+            vec![untyped()]
+        ));
+    }
+}

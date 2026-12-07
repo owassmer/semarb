@@ -16,10 +16,10 @@
 //!   are of one frame and there is no frame of which it cannot be told. A source tells its kinds
 //!   apart by a token at a path (a `type`, a template's number), or by which one of several keys
 //!   an object holds (a `oneof`), and a telling is a table of the one or of the other.
-//! - **A kind outside the table is of no row**, with the one exception that is the source's own:
-//!   where its protocol says it may add kinds of message and that a client does not read a kind
-//!   it does not know, the telling says so with the passage (`Others::Unread`), and a frame of
-//!   such a kind establishes nothing and is as its channel describes.
+//! - **A kind outside the table is of no row.** The source has sent a kind of message the
+//!   description does not have, and the frame is not as described. There is no kind the desk
+//!   passes over: what a message it did not read would have established is not known, whatever
+//!   its source tells a client it may ignore.
 //! - **A shape is of the whole message.** An object's shape lists its members, and a frame
 //!   holding a key the shape lacks is not the message described. The one exception is the
 //!   source's own: where its protocol says it may add keys and that a client does not read a key
@@ -131,7 +131,6 @@ pub enum Telling {
     ByToken {
         path: Vec<Segment>,
         kinds: Vec<Told>,
-        others: Others,
     },
     /// By which one of these keys the object at a path holds. The object holds exactly one of
     /// them, once.
@@ -151,15 +150,6 @@ pub struct Told {
 pub struct ToldByKey {
     pub key: Text,
     pub telling: Telling,
-}
-
-/// What a telling by token makes of a token its table does not have.
-pub enum Others {
-    /// Nothing: the source has sent a kind of message the description does not have.
-    Absent,
-    /// Kinds its source's protocol lets it add, which by that protocol a client does not read.
-    /// `by` is the passage of the source that states it.
-    Unread { by: Citation },
 }
 
 /// Tokens a source writes where it has nothing to say, by the passage that says what they mean.

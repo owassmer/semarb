@@ -66,8 +66,7 @@ use alloc::vec::Vec;
 use crate::decimal::{read, Exponents};
 use crate::description::{
     Additional, Binding, Choice, Code, CountAt, Direction, DirectionAt, Group, Instant, Made,
-    NumberAt, OffsetFrom, Others, Part, Presence, Shape, Telling, Token, Told, ToldByKey, Unsaid,
-    Written,
+    NumberAt, OffsetFrom, Part, Presence, Shape, Telling, Token, Told, ToldByKey, Unsaid, Written,
 };
 use crate::history::{FixBasis, Side};
 use crate::instant::{civil, counted, Date, Offset, Time, TimeOfDay, UtcInstant};
@@ -109,12 +108,10 @@ pub enum Fitted {
     Not { place: Vec<Segment> },
 }
 
-/// Which row is of a frame; or that the frame is of a kind its source's protocol lets a client
-/// not read, so that it establishes nothing and is as its channel describes; or that the
-/// channel's telling leads to no row for it, with the place the telling read.
+/// Which row is of a frame; or that the channel's telling leads to no row for it, with the
+/// place the telling read.
 pub enum Kinded {
     Row { row: usize },
-    Unread,
     Not { place: Vec<Segment> },
 }
 
@@ -1451,37 +1448,12 @@ fn untold(path: &[Segment]) -> Kinded {
     Kinded::Not { place }
 }
 
-/// Whether a node is a code a source could tell a kind by: text, or a number.
-fn is_a_code(node: &Node) -> bool {
-    match node {
-        Node::Text { bytes: _ } | Node::Number { bytes: _ } => true,
-        Node::Flag { value: _ }
-        | Node::Null
-        | Node::Object { members: _ }
-        | Node::Array { items: _ } => false,
-    }
-}
-
-/// What a telling makes of a token its table does not have: a kind its source's protocol lets
-/// a client not read, where the telling says so and the token is a code; no row otherwise.
-fn outside(others: &Others, path: &[Segment], node: &Node) -> Kinded {
-    match others {
-        Others::Absent => untold(path),
-        Others::Unread { by: _ } => {
-            if is_a_code(node) {
-                Kinded::Unread
-            } else {
-                untold(path)
-            }
-        }
-    }
-}
-
-/// The row the telling's table leads to for the token it read.
-fn kind_by(kinds: &[Told], others: &Others, path: &[Segment], node: &Node, root: &Node) -> Kinded {
+/// The row the telling's table leads to for the token it read. A token the table does not have
+/// leads to none: the source has sent a kind of message the description does not have.
+fn kind_by(kinds: &[Told], path: &[Segment], node: &Node, root: &Node) -> Kinded {
     match kind_among(kinds, node) {
         Entry::At { place } => kind_of(&kinds[place].telling, root),
-        Entry::NotYet => outside(others, path, node),
+        Entry::NotYet => untold(path),
     }
 }
 
@@ -1536,13 +1508,9 @@ fn kind_by_key(kinds: &[ToldByKey], path: &[Segment], node: &Node, root: &Node) 
 pub fn kind_of(telling: &Telling, root: &Node) -> Kinded {
     match telling {
         Telling::Row { row } => Kinded::Row { row: *row },
-        Telling::ByToken {
-            path,
-            kinds,
-            others,
-        } => match root.follow(path) {
+        Telling::ByToken { path, kinds } => match root.follow(path) {
             None => untold(path),
-            Some(node) => kind_by(kinds, others, path, node, root),
+            Some(node) => kind_by(kinds, path, node, root),
         },
         Telling::ByKey { path, kinds } => match root.follow(path) {
             None => untold(path),
@@ -1559,8 +1527,8 @@ mod tests {
     use crate::decimal::Exponents;
     use crate::description::{
         Additional, Binding, Choice, Citation, Code, CountAt, Direction, DirectionAt, Group,
-        Instant, Made, Measure, NumberAt, OffsetFrom, Others, Part, Presence, Shape, Telling,
-        Token, Told, ToldByKey, Unsaid, Written,
+        Instant, Made, Measure, NumberAt, OffsetFrom, Part, Presence, Shape, Telling, Token, Told,
+        ToldByKey, Unsaid, Written,
     };
     use crate::history::{FixBasis, Side};
     use crate::instant::{Offset, Precision};
@@ -2404,18 +2372,15 @@ mod tests {
                             told("determined", Telling::Row { row: 2 }),
                             told("settled", Telling::Row { row: 3 }),
                         ],
-                        others: Others::Absent,
                     },
                 ),
             ],
-            others: Others::Absent,
         }
     }
 
     fn row_of(frame: &Node) -> usize {
         match kind_of(&telling(), frame) {
             Kinded::Row { row } => row,
-            Kinded::Unread => panic!("the frame is of a kind that is not read"),
             Kinded::Not { place } => panic!("the telling leads to no row at {}", shown(&place)),
         }
     }
@@ -2424,7 +2389,6 @@ mod tests {
     fn untold(telling: &Telling, frame: &Node) -> String {
         match kind_of(telling, frame) {
             Kinded::Not { place } => shown(&place),
-            Kinded::Unread => panic!("the frame is of a kind that is not read"),
             Kinded::Row { row } => panic!("the frame is of row {row}"),
         }
     }
@@ -2498,7 +2462,6 @@ mod tests {
                     telling: Telling::Row { row: 1 },
                 },
             ],
-            others: Others::Absent,
         };
         let template = |digits: &str| object(vec![("template", number(digits))]);
         assert!(matches!(
@@ -2528,7 +2491,6 @@ mod tests {
                     telling: Telling::Row { row: 1 },
                 },
             ],
-            others: Others::Absent,
         };
         let flagged = |value: bool| object(vec![("snapshot", Node::Flag { value })]);
         assert!(matches!(
@@ -2575,7 +2537,6 @@ mod tests {
                     },
                 ),
             ],
-            others: Others::Absent,
         }
     }
 
@@ -2594,7 +2555,7 @@ mod tests {
         };
         let row = |frame: &Node| match kind_of(&telling, frame) {
             Kinded::Row { row } => row,
-            Kinded::Unread | Kinded::Not { .. } => panic!("the telling leads to no row"),
+            Kinded::Not { .. } => panic!("the telling leads to no row"),
         };
         assert!(row(&market(vec![("marketData", object(vec![]))])) == 0);
         assert!(row(&market(vec![("error", text("no such market"))])) == 1);
@@ -2619,46 +2580,6 @@ mod tests {
         assert_eq!(untold(&telling, &rfq(text("rfqCreated"))), "rfqEvent");
         let no_event = object(vec![("subscriptionType", text("SUBSCRIPTION_TYPE_RFQ"))]);
         assert_eq!(untold(&telling, &no_event), "rfqEvent");
-    }
-
-    /// Where a source's protocol says a client does not read a kind it does not know, a frame
-    /// of such a kind is as its channel describes and establishes nothing. Without that passage
-    /// it is of no row.
-    #[test]
-    fn a_kind_its_source_s_protocol_lets_a_client_not_read() {
-        let kinds = || vec![told("trade", Telling::Row { row: 0 })];
-        let forward = Telling::ByToken {
-            path: vec![key("type")],
-            kinds: kinds(),
-            others: Others::Unread { by: passage() },
-        };
-        let typed = |token: Node| object(vec![("type", token)]);
-        assert!(matches!(
-            kind_of(&forward, &typed(text("trade"))),
-            Kinded::Row { row: 0 }
-        ));
-        assert!(matches!(
-            kind_of(&forward, &typed(text("rfq_batch_created"))),
-            Kinded::Unread
-        ));
-        assert!(matches!(
-            kind_of(&forward, &typed(number("9"))),
-            Kinded::Unread
-        ));
-        // No part that tells the kind, or one that is no code, is not a kind of message at all.
-        assert_eq!(
-            untold(&forward, &object(vec![("sid", number("7"))])),
-            "type"
-        );
-        assert_eq!(untold(&forward, &typed(Node::Null)), "type");
-        assert_eq!(untold(&forward, &typed(object(vec![]))), "type");
-
-        let closed = Telling::ByToken {
-            path: vec![key("type")],
-            kinds: kinds(),
-            others: Others::Absent,
-        };
-        assert_eq!(untold(&closed, &typed(text("rfq_batch_created"))), "type");
     }
 
     /// An object whose keys are data: positions by market, as Polymarket US returns them.
