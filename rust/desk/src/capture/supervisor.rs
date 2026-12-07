@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tape::directory::{self, Next};
 use tape::receipt::{Receipt, Shut};
@@ -506,6 +506,17 @@ impl<'a, V: StateView + ?Sized> RecordingView<'a, V> {
         }
     }
 
+    pub fn pending_local_work(&mut self, entry_id: &str) -> u64 {
+        match self.read("pending_local_work", entry_id) {
+            TraceReply::Count(n) => n,
+            TraceReply::Empty
+            | TraceReply::Bool(_)
+            | TraceReply::Text(_)
+            | TraceReply::Digest(_)
+            | TraceReply::List(_) => 0,
+        }
+    }
+
     pub fn desk_stopped(&mut self) -> bool {
         match self.read("desk_stopped", "") {
             TraceReply::Bool(b) => b,
@@ -610,6 +621,9 @@ pub struct TrackedAttempt {
     pub handoff: Option<HandoffStatement>,
     pub outcome: Option<OutcomeStatement>,
     pub unresolved_external_effect: bool,
+    /// Orthogonal to `unresolved_external_effect`: true ONLY while a live local worker in the
+    /// current process run is actively servicing this attempt on a live transport.
+    pub local_work_active: bool,
 }
 
 impl TrackedAttempt {
@@ -762,6 +776,7 @@ pub struct Supervisor {
     desired_scopes: BTreeMap<String, BTreeSet<String>>,
     active_scopes: BTreeMap<String, BTreeSet<String>>,
     attempts: BTreeMap<u64, TrackedAttempt>,
+    active_local_work: BTreeMap<String, BTreeSet<u64>>,
     started_entries: BTreeSet<String>,
     connected_entries: BTreeSet<String>,
     subscribed_entries: BTreeSet<String>,
@@ -770,6 +785,7 @@ pub struct Supervisor {
     known_received: BoundedSeqIndex,
     known_streams: BTreeMap<StreamId, (String, String)>,
     stream_to_entry: BTreeMap<StreamId, (String, u64)>,
+    tape_dir: Option<PathBuf>,
     desk_stopped: bool,
     next_attempt_id: u64,
     applied_cut: Seq,
@@ -793,6 +809,7 @@ impl Supervisor {
             desired_scopes: BTreeMap::new(),
             active_scopes: BTreeMap::new(),
             attempts: BTreeMap::new(),
+            active_local_work: BTreeMap::new(),
             started_entries: BTreeSet::new(),
             connected_entries: BTreeSet::new(),
             subscribed_entries: BTreeSet::new(),
@@ -801,6 +818,7 @@ impl Supervisor {
             known_received: BoundedSeqIndex::new(MAX_SEQ_INDEX_WINDOW),
             known_streams: BTreeMap::new(),
             stream_to_entry: BTreeMap::new(),
+            tape_dir: None,
             desk_stopped: false,
             next_attempt_id: 1,
             applied_cut: Seq(0),
@@ -810,10 +828,32 @@ impl Supervisor {
         })
     }
 
+    /// Attach the authenticated tape directory for cold segment lookup on [`BoundedSeqIndex`]
+    /// cache miss (`O(1)` segment jump via `tape::directory::Reader::from`).
+    pub fn set_tape_dir(&mut self, tape_dir: impl Into<PathBuf>) {
+        self.tape_dir = Some(tape_dir.into());
+    }
+
+    fn clear_local_work(&mut self, attempt_id: u64) {
+        if let Some(tracked) = self.attempts.get_mut(&attempt_id) {
+            if tracked.local_work_active {
+                tracked.local_work_active = false;
+                if let Some(eid) = intent_entry_id(&tracked.act.intent) {
+                    if let Some(set) = self.active_local_work.get_mut(eid) {
+                        set.remove(&attempt_id);
+                        if set.is_empty() {
+                            self.active_local_work.remove(eid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Reset process-local ephemeral latches when a new `desk record` process run begins
-    /// (`What::Began` on tape), while preserving all durable cross-run state (graph, attempts,
-    /// non-socket unresolved external effects, pending cursors, governance rules, allowances,
-    /// desired scopes, and pinned wire evidence).
+    /// (`What::Began` on tape), ending dead-process local worker ownership while preserving all
+    /// durable cross-run state (graph, attempts, unresolved external effects, pending cursors,
+    /// governance rules, rate windows, desired scopes, and pinned wire evidence).
     pub fn on_new_run_began(&mut self) {
         self.desk_stopped = false;
         self.connected_entries.clear();
@@ -821,15 +861,27 @@ impl Supervisor {
         self.active_scopes.clear();
         self.started_entries.clear();
         let ended_streams = std::mem::take(&mut self.stream_to_entry);
-        for (sid, (_entry_id, open_attempt_id)) in ended_streams {
+        for (sid, _) in ended_streams {
             self.known_received.on_stream_ended(sid);
             self.known_sent.on_stream_ended(sid);
-            if let Some(tracked) = self.attempts.get_mut(&open_attempt_id) {
-                tracked.unresolved_external_effect = false;
-                let allowance_key = tracked.act.authority.allowance_key.clone();
-                if !allowance_key.is_empty() {
-                    self.allowances
-                        .release_concurrent(&allowance_key, open_attempt_id);
+        }
+        // Every OS worker thread and socket from the prior process run has terminated: clear local
+        // worker activity & release local concurrency slots, while PRESERVING unresolved origin
+        // effects on attempts whose bytes may have left the desk.
+        let dead_local = std::mem::take(&mut self.active_local_work);
+        for (_eid, aids) in dead_local {
+            for aid in aids {
+                if let Some(tracked) = self.attempts.get_mut(&aid) {
+                    tracked.local_work_active = false;
+                    let is_connection_open =
+                        matches!(tracked.act.intent, ActIntent::OpenStream { .. });
+                    if is_connection_open {
+                        tracked.unresolved_external_effect = false;
+                    }
+                    let allowance_key = tracked.act.authority.allowance_key.clone();
+                    if !allowance_key.is_empty() {
+                        self.allowances.release_concurrent(&allowance_key, aid);
+                    }
                 }
             }
         }
@@ -949,7 +1001,7 @@ impl Supervisor {
     }
 
     /// True when at least one streaming entry was started in this run, is currently disconnected,
-    /// and has no pending attempt (so a periodic timer tick should evaluate reconnect).
+    /// and has no active local worker (so a periodic timer tick should evaluate reconnect).
     pub fn has_disconnected_streaming_entry(&self) -> bool {
         if self.desk_stopped {
             return false;
@@ -961,9 +1013,31 @@ impl Supervisor {
                     | crate::capture::plan::TransportKind::TwsTcp
             ) && self.started_entries.contains(&entry.id)
                 && !self.connected_entries.contains(&entry.id)
-                && !self.attempts.values().any(|a| {
-                    a.is_open() && intent_entry_id(&a.act.intent) == Some(entry.id.as_str())
-                })
+                && self
+                    .active_local_work
+                    .get(&entry.id)
+                    .is_none_or(BTreeSet::is_empty)
+        })
+    }
+
+    /// True when an unstarted entry (e.g. initially blocked on shared allowance at startup) is now
+    /// eligible to launch under governance and allowance.
+    pub fn has_unstarted_eligible_entry(&self, now_mono_ns: u64) -> bool {
+        if self.desk_stopped {
+            return false;
+        }
+        self.plan.entries.iter().any(|entry| {
+            !self.started_entries.contains(&entry.id)
+                && self.governance_rules.get(&entry.id).map(String::as_str) != Some("halt")
+                && self
+                    .active_local_work
+                    .get(&entry.id)
+                    .is_none_or(BTreeSet::is_empty)
+                && matches!(
+                    self.allowances
+                        .is_available(&entry.allowance_key, 1, now_mono_ns),
+                    Ok(true)
+                )
         })
     }
 
@@ -988,20 +1062,24 @@ impl Supervisor {
         })
     }
 
-    /// Clear live connection/subscription latches when a streaming connection ends so the
-    /// scheduler can reconnect and re-subscribe cleanly under allowance when the desk is active,
-    /// while keeping `started_entries` strictly monotonic for `Trigger::Startup`.
-    pub fn mark_stream_ended(&mut self, entry_id: &str, stream: Option<StreamId>) {
+    /// Clear live connection/subscription latches and socket-bound local worker ownership when a
+    /// streaming connection ends, advancing `applied_cut` past `ended_seq` when witnessed.
+    ///
+    /// Preserves `unresolved_external_effect` on any sent-but-unacknowledged subscription while
+    /// freeing local worker ownership so `Trigger::Timer` can reconnect cleanly under allowance.
+    pub fn mark_stream_ended(
+        &mut self,
+        entry_id: &str,
+        stream: Option<StreamId>,
+        ended_seq: Option<Seq>,
+    ) {
         self.connected_entries.remove(entry_id);
         self.subscribed_entries.remove(entry_id);
         self.active_scopes.remove(entry_id);
-        let mut closed_open_attempt: Option<u64> = None;
         if let Some(sid) = stream {
             self.known_received.on_stream_ended(sid);
             self.known_sent.on_stream_ended(sid);
-            if let Some((_, aid)) = self.stream_to_entry.remove(&sid) {
-                closed_open_attempt = Some(aid);
-            }
+            self.stream_to_entry.remove(&sid);
         } else {
             let matching: Vec<StreamId> = self
                 .stream_to_entry
@@ -1011,38 +1089,66 @@ impl Supervisor {
             for sid in matching {
                 self.known_received.on_stream_ended(sid);
                 self.known_sent.on_stream_ended(sid);
-                if let Some((_, aid)) = self.stream_to_entry.remove(&sid) {
-                    closed_open_attempt = Some(aid);
-                }
+                self.stream_to_entry.remove(&sid);
             }
         }
-        if let Some(open_attempt_id) = closed_open_attempt {
-            if let Some(tracked) = self.attempts.get_mut(&open_attempt_id) {
-                tracked.unresolved_external_effect = false;
-                let allowance_key = tracked.act.authority.allowance_key.clone();
-                if !allowance_key.is_empty() {
-                    self.allowances
-                        .release_concurrent(&allowance_key, open_attempt_id);
+        self.release_socket_local_work(entry_id);
+        if let Some(seq) = ended_seq {
+            self.advance_applied_cut(Seq(seq.0 + 1));
+        }
+    }
+
+    /// Release local worker ownership for connection-scoped attempts on `entry_id` whose socket
+    /// just ended, while keeping `unresolved_external_effect` intact for unacknowledged writes.
+    fn release_socket_local_work(&mut self, entry_id: &str) {
+        let candidate_aids: Vec<u64> = match self.active_local_work.get(entry_id) {
+            Some(set) => set.iter().copied().collect(),
+            None => Vec::new(),
+        };
+        for aid in candidate_aids {
+            let is_socket_scoped = match self.attempts.get(&aid) {
+                Some(t) => matches!(
+                    t.act.intent,
+                    ActIntent::OpenStream { .. }
+                        | ActIntent::Subscribe { .. }
+                        | ActIntent::Unsubscribe { .. }
+                        | ActIntent::RotateDepthSlot { .. }
+                        | ActIntent::CloseStream { .. }
+                ),
+                None => false,
+            };
+            if is_socket_scoped {
+                let is_open_stream = self
+                    .attempts
+                    .get(&aid)
+                    .is_some_and(|t| matches!(t.act.intent, ActIntent::OpenStream { .. }));
+                self.clear_local_work(aid);
+                if let Some(tracked) = self.attempts.get_mut(&aid) {
+                    if is_open_stream {
+                        tracked.unresolved_external_effect = false;
+                    }
+                    let allowance_key = tracked.act.authority.allowance_key.clone();
+                    if !allowance_key.is_empty() {
+                        self.allowances.release_concurrent(&allowance_key, aid);
+                    }
                 }
             }
         }
     }
 
-    fn mark_stream_ended_by_stream(&mut self, stream: StreamId) {
+    /// Apply `What::Ended` on replay/recovery, returning the affected `entry_id` if this stream
+    /// mutated live connection state.
+    fn mark_stream_ended_by_stream(&mut self, stream: StreamId) -> Option<String> {
         self.known_received.on_stream_ended(stream);
         self.known_sent.on_stream_ended(stream);
-        if let Some((entry_id, open_attempt_id)) = self.stream_to_entry.remove(&stream) {
+        if let Some((entry_id, _open_attempt_id)) = self.stream_to_entry.remove(&stream) {
             self.connected_entries.remove(&entry_id);
             self.subscribed_entries.remove(&entry_id);
             self.active_scopes.remove(&entry_id);
-            if let Some(tracked) = self.attempts.get_mut(&open_attempt_id) {
-                tracked.unresolved_external_effect = false;
-                let allowance_key = tracked.act.authority.allowance_key.clone();
-                if !allowance_key.is_empty() {
-                    self.allowances
-                        .release_concurrent(&allowance_key, open_attempt_id);
-                }
-            }
+            self.release_socket_local_work(&entry_id);
+            Some(entry_id)
+        } else {
+            None
         }
     }
 
@@ -1095,6 +1201,47 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Resolve `source_seq` from the O(1) bounded in-memory cache, falling back on cache miss to
+    /// an authenticated tape-segment seek (`tape::directory::Reader::from`) so evicted historical
+    /// receipts never fail cold recovery or live validation.
+    fn resolve_received_stream(
+        &self,
+        source_seq: Seq,
+        tape_dir: Option<&Path>,
+    ) -> Result<Option<StreamId>, SupervisorError> {
+        if let Some(sid) = self.known_received.get(&source_seq) {
+            return Ok(Some(sid));
+        }
+        let dir = match tape_dir {
+            Some(d) => Some(d),
+            None => self.tape_dir.as_deref(),
+        };
+        match dir {
+            Some(d) => lookup_record_stream_on_tape(d, source_seq, false),
+            None => Ok(None),
+        }
+    }
+
+    /// Resolve `sent_seq` from the O(1) bounded in-memory cache, falling back on cache miss to
+    /// an authenticated tape-segment seek (`tape::directory::Reader::from`).
+    fn resolve_sent_stream(
+        &self,
+        sent_seq: Seq,
+        tape_dir: Option<&Path>,
+    ) -> Result<Option<StreamId>, SupervisorError> {
+        if let Some(sid) = self.known_sent.get(&sent_seq) {
+            return Ok(Some(sid));
+        }
+        let dir = match tape_dir {
+            Some(d) => Some(d),
+            None => self.tape_dir.as_deref(),
+        };
+        match dir {
+            Some(d) => lookup_record_stream_on_tape(d, sent_seq, true),
+            None => Ok(None),
+        }
+    }
+
     /// Verify that `source_seq` names a genuine `What::Received` occurrence strictly before
     /// `cut_limit` on a stream matching `entry_id`'s authorized `(origin, channel)`.
     fn verify_source_received(
@@ -1103,6 +1250,7 @@ impl Supervisor {
         source_seq: Seq,
         cut_limit: Seq,
         context: &str,
+        tape_dir: Option<&Path>,
     ) -> Result<StreamId, SupervisorError> {
         if source_seq.0 == 0 {
             return Err(SupervisorError::InvalidEvidenceProvenance {
@@ -1119,7 +1267,7 @@ impl Supervisor {
                 ),
             });
         }
-        let Some(stream_id) = self.known_received.get(&source_seq) else {
+        let Some(stream_id) = self.resolve_received_stream(source_seq, tape_dir)? else {
             return Err(SupervisorError::InvalidEvidenceProvenance {
                 context: context.to_owned(),
                 detail: format!(
@@ -1160,6 +1308,7 @@ impl Supervisor {
             evidence_seq,
             self.applied_cut,
             "rotation_observation",
+            None,
         )?;
         Ok(ObservationEvidence::new(
             evidence_seq,
@@ -1202,6 +1351,7 @@ impl Supervisor {
         attempt_id: u64,
         ack_seq: Seq,
         cut_limit: Seq,
+        tape_dir: Option<&Path>,
     ) -> Result<(), SupervisorError> {
         let Some(tracked) = self.attempts.get(&attempt_id) else {
             return Err(SupervisorError::InvalidEvidenceProvenance {
@@ -1233,7 +1383,7 @@ impl Supervisor {
                 ),
             });
         }
-        let Some(reply_stream) = self.known_received.get(&ack_seq) else {
+        let Some(reply_stream) = self.resolve_received_stream(ack_seq, tape_dir)? else {
             return Err(SupervisorError::InvalidEvidenceProvenance {
                 context: "capture/outcome".to_owned(),
                 detail: format!(
@@ -1263,7 +1413,16 @@ impl Supervisor {
                     });
                 }
                 if !matches!(tracked.act.intent, ActIntent::OpenStream { .. }) {
-                    let Some(sent_stream) = self.known_sent.get(sent_seq) else {
+                    if *sent_seq <= tracked.act_seq {
+                        return Err(SupervisorError::InvalidEvidenceProvenance {
+                            context: "capture/outcome".to_owned(),
+                            detail: format!(
+                                "handoff sent_seq {} does not follow act_seq {}",
+                                sent_seq.0, tracked.act_seq.0
+                            ),
+                        });
+                    }
+                    let Some(sent_stream) = self.resolve_sent_stream(*sent_seq, tape_dir)? else {
                         return Err(SupervisorError::InvalidEvidenceProvenance {
                             context: "capture/outcome".to_owned(),
                             detail: format!(
@@ -1451,6 +1610,7 @@ impl Supervisor {
             source_seq,
             self.applied_cut,
             "capture/graph_delta",
+            None,
         )?;
 
         // Pre-validate atomically on touched keys with ZERO full-graph clone before committing.
@@ -1479,8 +1639,13 @@ impl Supervisor {
         at: Stamp,
     ) -> Result<Seq, SupervisorError> {
         let entry_id = entry_id.into();
-        let _ =
-            self.verify_source_received(&entry_id, source_seq, self.applied_cut, "capture/cursor")?;
+        let _ = self.verify_source_received(
+            &entry_id,
+            source_seq,
+            self.applied_cut,
+            "capture/cursor",
+            None,
+        )?;
         let stmt = CursorStatement {
             entry_id: entry_id.clone(),
             source_seq,
@@ -1633,14 +1798,6 @@ impl Supervisor {
                     self.started_entries.insert(eid.to_owned());
                 }
             }
-            if let ActIntent::PagedRead {
-                entry_id,
-                cursor: Some(_),
-                ..
-            } = &act.intent
-            {
-                self.pending_cursors.remove(entry_id);
-            }
             if matches!(act.intent, ActIntent::StopDesk { .. }) {
                 self.desk_stopped = true;
             }
@@ -1658,6 +1815,7 @@ impl Supervisor {
                         },
                     }),
                     unresolved_external_effect: false,
+                    local_work_active: false,
                 },
             );
             self.advance_applied_cut(Seq(handoff_seq.0 + 1));
@@ -1688,7 +1846,16 @@ impl Supervisor {
             SyncMode::UnsyncedNegativeControl => None,
         };
 
-        if act.trigger == Trigger::Startup {
+        if act.trigger == Trigger::Startup
+            || (matches!(act.trigger, Trigger::Timer { .. })
+                && matches!(
+                    &act.intent,
+                    ActIntent::OpenStream { .. }
+                        | ActIntent::NtpSync { .. }
+                        | ActIntent::FetchDocument { .. }
+                        | ActIntent::PagedRead { .. }
+                ))
+        {
             if let Some(eid) = intent_entry_id(&act.intent) {
                 self.started_entries.insert(eid.to_owned());
             }
@@ -1708,6 +1875,14 @@ impl Supervisor {
             self.desk_stopped = true;
         }
         let has_external_effect = !matches!(intent, ActIntent::StopDesk { .. });
+        if has_external_effect {
+            if let Some(eid) = intent_entry_id(&act.intent) {
+                self.active_local_work
+                    .entry(eid.to_owned())
+                    .or_default()
+                    .insert(attempt_id);
+            }
+        }
         self.attempts.insert(
             attempt_id,
             TrackedAttempt {
@@ -1716,6 +1891,7 @@ impl Supervisor {
                 handoff: None,
                 outcome: None,
                 unresolved_external_effect: has_external_effect,
+                local_work_active: has_external_effect,
             },
         );
         self.advance_applied_cut(Seq(act_seq.0 + 1));
@@ -1758,7 +1934,7 @@ impl Supervisor {
         at: Stamp,
     ) -> Result<Seq, SupervisorError> {
         if let OutcomeKind::SettledByOrigin { ack_seq } = &outcome {
-            self.verify_correlated_origin_reply(attempt_id, *ack_seq, self.applied_cut)?;
+            self.verify_correlated_origin_reply(attempt_id, *ack_seq, self.applied_cut, None)?;
         }
         let stmt = OutcomeStatement {
             attempt_id,
@@ -1774,13 +1950,34 @@ impl Supervisor {
     /// attempts, unresolved effects, disk state, and consumed cut) from a durable tape directory
     /// after a crash or orderly restart (`2026-12-07-capture.md` §3.6, review §4).
     pub fn recover_from_tape(tape_dir: &Path) -> Result<Self, SupervisorError> {
+        Self::recover_from_tape_bounded(tape_dir, None)
+    }
+
+    /// Reconstruct full supervisor state strictly from all records with `record.seq < stop_before`,
+    /// bound under the active appender's writer lock to its exact committed predecessor cut.
+    pub fn recover_from_tape_up_to(
+        tape_dir: &Path,
+        stop_before: Seq,
+    ) -> Result<Self, SupervisorError> {
+        Self::recover_from_tape_bounded(tape_dir, Some(stop_before))
+    }
+
+    fn recover_from_tape_bounded(
+        tape_dir: &Path,
+        stop_before: Option<Seq>,
+    ) -> Result<Self, SupervisorError> {
         let mut reader = directory::Reader::open(tape_dir);
         let mut sup: Option<Supervisor> = None;
 
         loop {
             match reader.next_item()? {
                 Next::Record(record) => {
-                    apply_record_to_option(&mut sup, &record)?;
+                    if let Some(limit) = stop_before {
+                        if record.seq >= limit {
+                            break;
+                        }
+                    }
+                    let _ = apply_record_to_option(&mut sup, &record, Some(tape_dir))?;
                 }
                 Next::Marked { .. } => {}
                 Next::End(_) => break,
@@ -1788,7 +1985,10 @@ impl Supervisor {
         }
 
         match sup {
-            Some(s) => Ok(s),
+            Some(mut s) => {
+                s.set_tape_dir(tape_dir);
+                Ok(s)
+            }
             None => Err(SupervisorError::NoPlanOnTape),
         }
     }
@@ -1852,6 +2052,26 @@ impl Supervisor {
                     }
                 }
             }
+            let restore_cursor = if failed_strictly_before_wire {
+                match &tracked.act.intent {
+                    ActIntent::PagedRead {
+                        entry_id,
+                        cursor: Some(target),
+                        ..
+                    } => Some((entry_id.clone(), target.clone())),
+                    ActIntent::PagedRead { cursor: None, .. }
+                    | ActIntent::OpenStream { .. }
+                    | ActIntent::Subscribe { .. }
+                    | ActIntent::Unsubscribe { .. }
+                    | ActIntent::RotateDepthSlot { .. }
+                    | ActIntent::FetchDocument { .. }
+                    | ActIntent::NtpSync { .. }
+                    | ActIntent::CloseStream { .. }
+                    | ActIntent::StopDesk { .. } => None,
+                }
+            } else {
+                None
+            };
             if failed_strictly_before_wire {
                 if let Some(eid) = sub_entry_id {
                     self.subscribed_entries.remove(&eid);
@@ -1864,6 +2084,10 @@ impl Supervisor {
                         self.allowances
                             .release_concurrent(&allowance_key, attempt_id);
                     }
+                }
+                self.clear_local_work(attempt_id);
+                if let Some((eid, target)) = restore_cursor {
+                    self.pending_cursors.entry(eid).or_insert(target);
                 }
             }
         }
@@ -1927,6 +2151,27 @@ impl Supervisor {
                 },
                 None => None,
             };
+            let restore_cursor_on_connect_fail =
+                if matches!(stmt.outcome, OutcomeKind::ConnectFailed(_)) {
+                    match &tracked.act.intent {
+                        ActIntent::PagedRead {
+                            entry_id,
+                            cursor: Some(target),
+                            ..
+                        } => Some((entry_id.clone(), target.clone())),
+                        ActIntent::PagedRead { cursor: None, .. }
+                        | ActIntent::OpenStream { .. }
+                        | ActIntent::Subscribe { .. }
+                        | ActIntent::Unsubscribe { .. }
+                        | ActIntent::RotateDepthSlot { .. }
+                        | ActIntent::FetchDocument { .. }
+                        | ActIntent::NtpSync { .. }
+                        | ActIntent::CloseStream { .. }
+                        | ActIntent::StopDesk { .. } => None,
+                    }
+                } else {
+                    None
+                };
             tracked.outcome = Some(stmt);
             if settled_by_origin
                 || handoff_never_left
@@ -1943,9 +2188,15 @@ impl Supervisor {
                     entry_active.insert(s);
                 }
             }
-            if release_concurrent && !allowance_key.is_empty() {
-                self.allowances
-                    .release_concurrent(&allowance_key, attempt_id);
+            if release_concurrent {
+                self.clear_local_work(attempt_id);
+                if !allowance_key.is_empty() {
+                    self.allowances
+                        .release_concurrent(&allowance_key, attempt_id);
+                }
+            }
+            if let Some((eid, target)) = restore_cursor_on_connect_fail {
+                self.pending_cursors.entry(eid).or_insert(target);
             }
         }
     }
@@ -1988,6 +2239,17 @@ impl StateView for Supervisor {
                                 || intent_entry_id(&a.act.intent) == Some(argument))
                     })
                     .count();
+                TraceReply::Count(u64::try_from(count).expect("count fits u64"))
+            }
+            "pending_local_work" => {
+                let count = if argument.is_empty() {
+                    self.active_local_work.values().map(BTreeSet::len).sum()
+                } else {
+                    match self.active_local_work.get(argument) {
+                        Some(set) => set.len(),
+                        None => 0,
+                    }
+                };
                 TraceReply::Count(u64::try_from(count).expect("count fits u64"))
             }
             "allowance_in_flight" => TraceReply::Count(self.allowances.in_flight_count(argument)),
@@ -2038,10 +2300,51 @@ fn intent_entry_id(intent: &ActIntent) -> Option<&str> {
     }
 }
 
+/// Authenticated tape-segment lookup used strictly on [`BoundedSeqIndex`] cache miss (>65,536
+/// intervening records) so memory stays O(active + 65_536) while historical references remain
+/// resolvable against the committed tape prefix via `tape::directory::Reader::from`.
+fn lookup_record_stream_on_tape(
+    tape_dir: &Path,
+    target_seq: Seq,
+    want_sent: bool,
+) -> Result<Option<StreamId>, SupervisorError> {
+    let mut reader = directory::Reader::from(tape_dir, target_seq);
+    loop {
+        match reader.next_item()? {
+            Next::Record(rec) => {
+                if rec.seq < target_seq {
+                    continue;
+                }
+                if rec.seq > target_seq {
+                    return Ok(None);
+                }
+                return Ok(match (&rec.what, want_sent) {
+                    (What::Sent { stream, .. }, true) => Some(*stream),
+                    (What::Received { stream, .. }, false) => Some(*stream),
+                    (
+                        What::Began(_)
+                        | What::Stopped { .. }
+                        | What::Opened(_)
+                        | What::Received { .. }
+                        | What::Sent { .. }
+                        | What::Ended { .. }
+                        | What::Stated { .. },
+                        _,
+                    ) => None,
+                });
+            }
+            Next::Marked { .. } => {}
+            Next::End(_) => return Ok(None),
+        }
+    }
+}
+
 fn apply_record_to_option(
     sup_slot: &mut Option<Supervisor>,
     record: &Record,
-) -> Result<(), SupervisorError> {
+    tape_dir: Option<&Path>,
+) -> Result<Option<String>, SupervisorError> {
+    let mut ended_entry: Option<String> = None;
     let next_cut = Seq(record.seq.0 + 1);
     match &record.what {
         What::Stated { channel, bytes, .. } => match channel.as_str() {
@@ -2096,7 +2399,16 @@ fn apply_record_to_option(
                     );
                 }
                 let has_external_effect = !matches!(act.intent, ActIntent::StopDesk { .. });
-                if act.trigger == Trigger::Startup {
+                if act.trigger == Trigger::Startup
+                    || (matches!(act.trigger, Trigger::Timer { .. })
+                        && matches!(
+                            &act.intent,
+                            ActIntent::OpenStream { .. }
+                                | ActIntent::NtpSync { .. }
+                                | ActIntent::FetchDocument { .. }
+                                | ActIntent::PagedRead { .. }
+                        ))
+                {
                     if let Some(eid) = intent_entry_id(&act.intent) {
                         sup.started_entries.insert(eid.to_owned());
                     }
@@ -2115,6 +2427,14 @@ fn apply_record_to_option(
                 if matches!(act.intent, ActIntent::StopDesk { .. }) {
                     sup.desk_stopped = true;
                 }
+                if has_external_effect {
+                    if let Some(eid) = intent_entry_id(&act.intent) {
+                        sup.active_local_work
+                            .entry(eid.to_owned())
+                            .or_default()
+                            .insert(act.attempt_id);
+                    }
+                }
                 sup.attempts.insert(
                     act.attempt_id,
                     TrackedAttempt {
@@ -2123,6 +2443,7 @@ fn apply_record_to_option(
                         handoff: None,
                         outcome: None,
                         unresolved_external_effect: has_external_effect,
+                        local_work_active: has_external_effect,
                     },
                 );
                 sup.advance_applied_cut(next_cut);
@@ -2153,7 +2474,12 @@ fn apply_record_to_option(
                     }
                 })?;
                 if let OutcomeKind::SettledByOrigin { ack_seq } = stmt.outcome {
-                    sup.verify_correlated_origin_reply(stmt.attempt_id, ack_seq, record.seq)?;
+                    sup.verify_correlated_origin_reply(
+                        stmt.attempt_id,
+                        ack_seq,
+                        record.seq,
+                        tape_dir,
+                    )?;
                 }
                 sup.apply_outcome_local(stmt);
                 sup.advance_applied_cut(next_cut);
@@ -2229,6 +2555,7 @@ fn apply_record_to_option(
                     src_seq,
                     record.seq,
                     "capture/graph_delta",
+                    tape_dir,
                 )?;
                 let deltas: Vec<GraphDelta> =
                     stmt.deltas.iter().map(GraphDelta::from_encoded).collect();
@@ -2251,6 +2578,7 @@ fn apply_record_to_option(
                     stmt.source_seq,
                     record.seq,
                     "capture/cursor",
+                    tape_dir,
                 )?;
                 match stmt.next_target {
                     Some(target) => {
@@ -2279,6 +2607,7 @@ fn apply_record_to_option(
                         ev_seq,
                         record.seq,
                         "capture/rotation",
+                        tape_dir,
                     )?;
                 }
                 sup.advance_applied_cut(next_cut);
@@ -2312,7 +2641,7 @@ fn apply_record_to_option(
         }
         What::Ended { stream, .. } => {
             if let Some(sup) = sup_slot.as_mut() {
-                sup.mark_stream_ended_by_stream(*stream);
+                ended_entry = sup.mark_stream_ended_by_stream(*stream);
                 sup.advance_applied_cut(next_cut);
             }
         }
@@ -2328,7 +2657,7 @@ fn apply_record_to_option(
             }
         }
     }
-    Ok(())
+    Ok(ended_entry)
 }
 
 // --- Read-Trace Replay Verifier & Governance Cache-Invalidation Check (§4, review §8) ------------
@@ -2476,6 +2805,7 @@ fn replay_verify_streaming(
     let mut state_at_prefix: Option<Supervisor> = None;
     let mut dynamic_policy: Option<Box<dyn AcquisitionPolicy>> = None;
     let mut last_supervisor_cut = Seq(0);
+    let mut ended_cut_by_entry: BTreeMap<String, Seq> = BTreeMap::new();
     let mut last_stamp = Stamp {
         wall_ns: 0,
         monotonic_ns: 0,
@@ -2578,6 +2908,7 @@ fn replay_verify_streaming(
                 }
                 startup_checked_for_plan = true;
             }
+            ended_cut_by_entry.clear();
         }
 
         // Pre-record checks against active plan & policy.
@@ -2677,18 +3008,37 @@ fn replay_verify_streaming(
                 }
 
                 // 1. Cut, plan, allowance, and exact single-pass policy decision checks.
+                // Any entry whose live connection state was mutated by `What::Ended` at `ended_cut`
+                // cannot be read by an act claiming `applied_cut < ended_cut`!
+                let mut required_entry_cut = last_supervisor_cut;
+                for te in &act.trace {
+                    if matches!(
+                        te.accessor.as_str(),
+                        "entry_connected"
+                            | "entry_subscribed"
+                            | "active_scope"
+                            | "pending_local_work"
+                            | "pending_attempts"
+                    ) {
+                        if let Some(&ended_cut) = ended_cut_by_entry.get(&te.argument) {
+                            if ended_cut > required_entry_cut {
+                                required_entry_cut = ended_cut;
+                            }
+                        }
+                    }
+                }
                 if act.applied_cut > record.seq {
                     mismatches.push(ReplayMismatch::FutureAppliedCut {
                         act_seq: record.seq,
                         attempt_id: act.attempt_id,
                         applied_cut: act.applied_cut,
                     });
-                } else if act.applied_cut < last_supervisor_cut {
+                } else if act.applied_cut < required_entry_cut {
                     mismatches.push(ReplayMismatch::StaleAppliedCut {
                         act_seq: record.seq,
                         attempt_id: act.attempt_id,
                         applied_cut: act.applied_cut,
-                        minimum_cut: last_supervisor_cut,
+                        minimum_cut: required_entry_cut,
                     });
                 } else {
                     if act.plan_digest != view_sup.plan_digest()
@@ -2818,7 +3168,11 @@ fn replay_verify_streaming(
         }
 
         // Advance evidenced state through `record`.
-        apply_record_to_option(&mut state_at_prefix, &record)?;
+        if let Some(ended_eid) =
+            apply_record_to_option(&mut state_at_prefix, &record, Some(tape_dir))?
+        {
+            ended_cut_by_entry.insert(ended_eid, Seq(record.seq.0 + 1));
+        }
 
         // Update `last_supervisor_cut` on every supervisor-authored state record so no subsequent
         // act can claim an `applied_cut` predating an already-applied supervisor transition.
@@ -3041,7 +3395,7 @@ pub fn reconstruct_at_cut(
         if rec.seq >= cut {
             break;
         }
-        apply_record_to_option(&mut sup, rec)?;
+        let _ = apply_record_to_option(&mut sup, rec, None)?;
     }
     Ok(sup)
 }

@@ -145,6 +145,7 @@ pub struct Connection {
     peer_verification: PeerVerification,
     last_sent_seq: Option<Seq>,
     last_received_seq: Option<Seq>,
+    last_ended_seq: Option<Seq>,
 }
 
 impl Connection {
@@ -235,6 +236,7 @@ impl Connection {
             peer_verification: conn.peer_verification,
             last_sent_seq: None,
             last_received_seq: None,
+            last_ended_seq: None,
         };
 
         if let Err(err) = ws.tls.write_all(&wire_req).and_then(|()| ws.tls.flush()) {
@@ -286,6 +288,10 @@ impl Connection {
 
     pub fn last_received_seq(&self) -> Option<Seq> {
         self.last_received_seq
+    }
+
+    pub fn last_ended_seq(&self) -> Option<Seq> {
+        self.last_ended_seq
     }
 
     /// Wait until either decrypted/buffered bytes are already ready, the socket is readable or
@@ -549,6 +555,13 @@ impl Connection {
         self.finish_stream(Why::Desk)
     }
 
+    /// End the WebSocket stream by desk rule if still open, returning the witnessed `What::Ended`
+    /// sequence number (including when an earlier read/write fault already ended the stream).
+    pub fn close_with_seq(mut self) -> Result<Option<Seq>, Shut> {
+        self.finish_stream(Why::Desk)?;
+        Ok(self.last_ended_seq)
+    }
+
     fn deliver_data<F>(
         &mut self,
         kind: FragKind,
@@ -661,7 +674,8 @@ impl Connection {
         let at = (self.clock)();
         self.backlog.flush(at, &self.receipt)?;
         if let Some(stream) = self.stream.take() {
-            stream.end(why, at)?;
+            let ended = stream.end(why, at)?;
+            self.last_ended_seq = Some(ended);
         }
         Ok(())
     }

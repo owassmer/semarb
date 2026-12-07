@@ -89,6 +89,7 @@ pub struct Connection {
     endpoints: Endpoints,
     last_sent_seq: Option<Seq>,
     last_received_seq: Option<Seq>,
+    last_ended_seq: Option<Seq>,
 }
 
 impl Connection {
@@ -162,6 +163,7 @@ impl Connection {
             endpoints,
             last_sent_seq: None,
             last_received_seq: None,
+            last_ended_seq: None,
         };
 
         if let Err(err) = conn
@@ -191,6 +193,10 @@ impl Connection {
 
     pub fn last_received_seq(&self) -> Option<Seq> {
         self.last_received_seq
+    }
+
+    pub fn last_ended_seq(&self) -> Option<Seq> {
+        self.last_ended_seq
     }
 
     pub fn wait(&self, poll: &WakeablePoll, timeout: Option<Duration>) -> io::Result<Ready> {
@@ -321,6 +327,13 @@ impl Connection {
         self.finish_stream(Why::Desk)
     }
 
+    /// Close the TWS session explicitly by desk rule if still open, returning the witnessed
+    /// `What::Ended` sequence number (including when an earlier read/write fault already ended it).
+    pub fn close_with_seq(mut self) -> Result<Option<Seq>, Shut> {
+        self.finish_stream(Why::Desk)?;
+        Ok(self.last_ended_seq)
+    }
+
     fn observe_backlog(&mut self, at: Stamp) -> Result<(), Shut> {
         let user_pending = u64::try_from(self.available().len()).expect("usize fits u64");
         match socket_pending_bytes(&self.sock) {
@@ -366,7 +379,8 @@ impl Connection {
         let at = (self.clock)();
         self.backlog.flush(at, &self.receipt)?;
         if let Some(stream) = self.stream.take() {
-            stream.end(why, at)?;
+            let ended = stream.end(why, at)?;
+            self.last_ended_seq = Some(ended);
         }
         Ok(())
     }

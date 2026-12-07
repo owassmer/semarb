@@ -149,6 +149,7 @@ pub enum StreamEvent {
     Ended {
         entry_id: String,
         stream: Option<StreamId>,
+        ended_seq: Option<Seq>,
         why: String,
         at: Stamp,
     },
@@ -551,10 +552,13 @@ pub fn run_ws_stream(
                     return;
                 }
                 let _ = conn.send(&Message::Close(Vec::new()));
-                if let Err(shut) = conn.close() {
-                    let _ = events.send(StreamEvent::TapeShut { entry_id, shut });
-                    return;
-                }
+                let ended_seq = match conn.close_with_seq() {
+                    Ok(seq) => seq,
+                    Err(shut) => {
+                        let _ = events.send(StreamEvent::TapeShut { entry_id, shut });
+                        return;
+                    }
+                };
                 if let Some(aid) = attempt_id {
                     let _ = events.send(StreamEvent::Outcome {
                         entry_id: entry_id.clone(),
@@ -570,6 +574,7 @@ pub fn run_ws_stream(
                 let _ = events.send(StreamEvent::Ended {
                     entry_id,
                     stream: Some(stream_id),
+                    ended_seq,
                     why: format!("desk_stop: {reason}"),
                     at: clock(),
                 });
@@ -581,9 +586,17 @@ pub fn run_ws_stream(
             }
             CommandLoop::TransportFailed(reason) => {
                 let _ = tracker.flush_to_tape(stream_id, &receipt, clock());
+                let ended_seq = match conn.close_with_seq() {
+                    Ok(seq) => seq,
+                    Err(shut) => {
+                        let _ = events.send(StreamEvent::TapeShut { entry_id, shut });
+                        return;
+                    }
+                };
                 let _ = events.send(StreamEvent::Ended {
                     entry_id,
                     stream: Some(stream_id),
+                    ended_seq,
                     why: reason,
                     at: clock(),
                 });
@@ -597,10 +610,13 @@ pub fn run_ws_stream(
             None => {
                 let at = clock();
                 let _ = tracker.flush_to_tape(stream_id, &receipt, at);
-                if let Err(shut) = conn.close() {
-                    let _ = events.send(StreamEvent::TapeShut { entry_id, shut });
-                    return;
-                }
+                let ended_seq = match conn.close_with_seq() {
+                    Ok(seq) => seq,
+                    Err(shut) => {
+                        let _ = events.send(StreamEvent::TapeShut { entry_id, shut });
+                        return;
+                    }
+                };
                 let _ = events.send(StreamEvent::Outcome {
                     entry_id: entry_id.clone(),
                     attempt_id: cfg.open_attempt_id,
@@ -613,6 +629,7 @@ pub fn run_ws_stream(
                 let _ = events.send(StreamEvent::Ended {
                     entry_id,
                     stream: Some(stream_id),
+                    ended_seq,
                     why: format!("silence timeout after {}ms", cfg.entry.silence_timeout_ms),
                     at,
                 });
@@ -625,10 +642,17 @@ pub fn run_ws_stream(
             Err(err) => {
                 let at = clock();
                 let _ = tracker.flush_to_tape(stream_id, &receipt, at);
-                let _ = conn.close();
+                let ended_seq = match conn.close_with_seq() {
+                    Ok(seq) => seq,
+                    Err(shut) => {
+                        let _ = events.send(StreamEvent::TapeShut { entry_id, shut });
+                        return;
+                    }
+                };
                 let _ = events.send(StreamEvent::Ended {
                     entry_id,
                     stream: Some(stream_id),
+                    ended_seq,
                     why: format!("poll error: {err}"),
                     at,
                 });
@@ -714,9 +738,18 @@ pub fn run_ws_stream(
                                 | ws::Error::Protocol(_)
                                 | ws::Error::Closed => {
                                     let _ = tracker.flush_to_tape(stream_id, &receipt, clock());
+                                    let ended_seq = match conn.close_with_seq() {
+                                        Ok(seq) => seq,
+                                        Err(shut) => {
+                                            let _ = events
+                                                .send(StreamEvent::TapeShut { entry_id, shut });
+                                            return;
+                                        }
+                                    };
                                     let _ = events.send(StreamEvent::Ended {
                                         entry_id,
                                         stream: Some(stream_id),
+                                        ended_seq,
                                         why: format!("pong write failed: {err}"),
                                         at: clock(),
                                     });
@@ -729,10 +762,17 @@ pub fn run_ws_stream(
                         let at = clock();
                         let _ = tracker.flush_to_tape(stream_id, &receipt, at);
                         let _ = conn.send(&Message::Close(Vec::new()));
-                        let _ = conn.close();
+                        let ended_seq = match conn.close_with_seq() {
+                            Ok(seq) => seq,
+                            Err(shut) => {
+                                let _ = events.send(StreamEvent::TapeShut { entry_id, shut });
+                                return;
+                            }
+                        };
                         let _ = events.send(StreamEvent::Ended {
                             entry_id,
                             stream: Some(stream_id),
+                            ended_seq,
                             why: "peer_close_frame".to_owned(),
                             at,
                         });
@@ -751,9 +791,17 @@ pub fn run_ws_stream(
             Err(ws::Error::Closed) => {
                 let at = clock();
                 let _ = tracker.flush_to_tape(stream_id, &receipt, at);
+                let ended_seq = match conn.close_with_seq() {
+                    Ok(seq) => seq,
+                    Err(shut) => {
+                        let _ = events.send(StreamEvent::TapeShut { entry_id, shut });
+                        return;
+                    }
+                };
                 let _ = events.send(StreamEvent::Ended {
                     entry_id,
                     stream: Some(stream_id),
+                    ended_seq,
                     why: "origin_closed".to_owned(),
                     at,
                 });
@@ -762,9 +810,17 @@ pub fn run_ws_stream(
             Err(err) => {
                 let at = clock();
                 let _ = tracker.flush_to_tape(stream_id, &receipt, at);
+                let ended_seq = match conn.close_with_seq() {
+                    Ok(seq) => seq,
+                    Err(shut) => {
+                        let _ = events.send(StreamEvent::TapeShut { entry_id, shut });
+                        return;
+                    }
+                };
                 let _ = events.send(StreamEvent::Ended {
                     entry_id,
                     stream: Some(stream_id),
+                    ended_seq,
                     why: err.to_string(),
                     at,
                 });
@@ -958,15 +1014,20 @@ pub fn run_tws_stream(
 
     let silence_limit = Duration::from_millis(cfg.entry.silence_timeout_ms);
     let mut last_inbound = Instant::now();
+    let mut pending_tws_requests: std::collections::BTreeMap<String, u64> =
+        std::collections::BTreeMap::new();
 
     loop {
         loop {
             match commands.try_recv() {
                 Ok(StreamCommand::Stop { attempt_id, reason }) => {
-                    if let Err(shut) = conn.close() {
-                        let _ = events.send(StreamEvent::TapeShut { entry_id, shut });
-                        return;
-                    }
+                    let ended_seq = match conn.close_with_seq() {
+                        Ok(seq) => seq,
+                        Err(shut) => {
+                            let _ = events.send(StreamEvent::TapeShut { entry_id, shut });
+                            return;
+                        }
+                    };
                     if let Some(aid) = attempt_id {
                         let _ = events.send(StreamEvent::Outcome {
                             entry_id: entry_id.clone(),
@@ -982,53 +1043,68 @@ pub fn run_tws_stream(
                     let _ = events.send(StreamEvent::Ended {
                         entry_id,
                         stream: Some(stream_id),
+                        ended_seq,
                         why: format!("desk_stop: {reason}"),
                         at: clock(),
                     });
                     return;
                 }
                 Ok(StreamCommand::SendAuthorized { attempt_id, intent }) => {
-                    match projector.encode_intent(&intent) {
-                        Ok(Some(OutboundPayload::TwsUnit(payload))) => match conn.send(&payload) {
-                            Ok(at) => {
-                                let sent_seq = match conn.last_sent_seq() {
-                                    Some(seq) => seq,
-                                    None => Seq(stream_id.0 .0),
-                                };
-                                let _ = events.send(StreamEvent::Handoff {
-                                    entry_id: entry_id.clone(),
-                                    attempt_id,
-                                    stream: Some(stream_id),
-                                    result: HandoffResult::AcceptedByTransport { sent_seq },
-                                    at,
-                                });
+                    match projector.encode_intent_correlated(&intent) {
+                        Ok(Some((OutboundPayload::TwsUnit(payload), corr_id))) => {
+                            match conn.send(&payload) {
+                                Ok(at) => {
+                                    let sent_seq = match conn.last_sent_seq() {
+                                        Some(seq) => seq,
+                                        None => Seq(stream_id.0 .0),
+                                    };
+                                    if let Some(cid) = corr_id {
+                                        pending_tws_requests.insert(cid, attempt_id);
+                                    }
+                                    let _ = events.send(StreamEvent::Handoff {
+                                        entry_id: entry_id.clone(),
+                                        attempt_id,
+                                        stream: Some(stream_id),
+                                        result: HandoffResult::AcceptedByTransport { sent_seq },
+                                        at,
+                                    });
+                                }
+                                Err(tws::Error::Tape(shut)) => {
+                                    let _ = events.send(StreamEvent::TapeShut { entry_id, shut });
+                                    return;
+                                }
+                                Err(err) => {
+                                    // Socket write/flush errors may follow bytes leaving: mark
+                                    // indeterminate so external effects remain unresolved until settled.
+                                    let reason = err.to_string();
+                                    let _ = events.send(StreamEvent::Handoff {
+                                        entry_id: entry_id.clone(),
+                                        attempt_id,
+                                        stream: Some(stream_id),
+                                        result: HandoffResult::IndeterminateTransport {
+                                            reason: reason.clone(),
+                                        },
+                                        at: clock(),
+                                    });
+                                    let ended_seq = match conn.close_with_seq() {
+                                        Ok(seq) => seq,
+                                        Err(shut) => {
+                                            let _ = events
+                                                .send(StreamEvent::TapeShut { entry_id, shut });
+                                            return;
+                                        }
+                                    };
+                                    let _ = events.send(StreamEvent::Ended {
+                                        entry_id,
+                                        stream: Some(stream_id),
+                                        ended_seq,
+                                        why: reason,
+                                        at: clock(),
+                                    });
+                                    return;
+                                }
                             }
-                            Err(tws::Error::Tape(shut)) => {
-                                let _ = events.send(StreamEvent::TapeShut { entry_id, shut });
-                                return;
-                            }
-                            Err(err) => {
-                                // Socket write/flush errors may follow bytes leaving: mark
-                                // indeterminate so external effects remain unresolved until settled.
-                                let reason = err.to_string();
-                                let _ = events.send(StreamEvent::Handoff {
-                                    entry_id: entry_id.clone(),
-                                    attempt_id,
-                                    stream: Some(stream_id),
-                                    result: HandoffResult::IndeterminateTransport {
-                                        reason: reason.clone(),
-                                    },
-                                    at: clock(),
-                                });
-                                let _ = events.send(StreamEvent::Ended {
-                                    entry_id,
-                                    stream: Some(stream_id),
-                                    why: reason,
-                                    at: clock(),
-                                });
-                                return;
-                            }
-                        },
+                        }
                         Ok(Some(_)) => {
                             let _ = events.send(StreamEvent::Handoff {
                                 entry_id: entry_id.to_owned(),
@@ -1064,7 +1140,13 @@ pub fn run_tws_stream(
             Some(rem) => rem,
             None => {
                 let at = clock();
-                let _ = conn.close();
+                let ended_seq = match conn.close_with_seq() {
+                    Ok(seq) => seq,
+                    Err(shut) => {
+                        let _ = events.send(StreamEvent::TapeShut { entry_id, shut });
+                        return;
+                    }
+                };
                 let _ = events.send(StreamEvent::Outcome {
                     entry_id: entry_id.clone(),
                     attempt_id: cfg.open_attempt_id,
@@ -1077,6 +1159,7 @@ pub fn run_tws_stream(
                 let _ = events.send(StreamEvent::Ended {
                     entry_id,
                     stream: Some(stream_id),
+                    ended_seq,
                     why: format!(
                         "tws silence timeout after {}ms",
                         cfg.entry.silence_timeout_ms
@@ -1090,10 +1173,17 @@ pub fn run_tws_stream(
         let ready = match conn.wait(&poll, Some(remaining)) {
             Ok(ready) => ready,
             Err(err) => {
-                let _ = conn.close();
+                let ended_seq = match conn.close_with_seq() {
+                    Ok(seq) => seq,
+                    Err(shut) => {
+                        let _ = events.send(StreamEvent::TapeShut { entry_id, shut });
+                        return;
+                    }
+                };
                 let _ = events.send(StreamEvent::Ended {
                     entry_id,
                     stream: Some(stream_id),
+                    ended_seq,
                     why: format!("tws poll error: {err}"),
                     at: clock(),
                 });
@@ -1109,13 +1199,25 @@ pub fn run_tws_stream(
             Ok(delivered) => {
                 last_inbound = Instant::now();
                 let proj = projector.project_bytes(&delivered.payload);
+                let source_seq_opt = conn.last_received_seq();
                 if !proj.graph_deltas.is_empty() {
-                    if let Some(source_seq) = conn.last_received_seq() {
+                    if let Some(source_seq) = source_seq_opt {
                         let _ = events.send(StreamEvent::GraphDeltas {
                             entry_id: entry_id.clone(),
                             stream_id,
                             source_seq,
                             deltas: proj.graph_deltas,
+                            at: delivered.at,
+                        });
+                    }
+                }
+                if let (Some(corr), Some(ack_seq)) = (proj.ack_correlation_id, source_seq_opt) {
+                    if let Some(settled_attempt) = pending_tws_requests.remove(&corr) {
+                        let _ = events.send(StreamEvent::Outcome {
+                            entry_id: entry_id.clone(),
+                            attempt_id: settled_attempt,
+                            stream: Some(stream_id),
+                            outcome: OutcomeKind::SettledByOrigin { ack_seq },
                             at: delivered.at,
                         });
                     }
@@ -1126,18 +1228,34 @@ pub fn run_tws_stream(
                 return;
             }
             Err(tws::Error::Closed) => {
+                let ended_seq = match conn.close_with_seq() {
+                    Ok(seq) => seq,
+                    Err(shut) => {
+                        let _ = events.send(StreamEvent::TapeShut { entry_id, shut });
+                        return;
+                    }
+                };
                 let _ = events.send(StreamEvent::Ended {
                     entry_id,
                     stream: Some(stream_id),
+                    ended_seq,
                     why: "origin_closed".to_owned(),
                     at: clock(),
                 });
                 return;
             }
             Err(err) => {
+                let ended_seq = match conn.close_with_seq() {
+                    Ok(seq) => seq,
+                    Err(shut) => {
+                        let _ = events.send(StreamEvent::TapeShut { entry_id, shut });
+                        return;
+                    }
+                };
                 let _ = events.send(StreamEvent::Ended {
                     entry_id,
                     stream: Some(stream_id),
+                    ended_seq,
                     why: err.to_string(),
                     at: clock(),
                 });
