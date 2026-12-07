@@ -47,6 +47,7 @@ pub struct Member {
 }
 
 /// One step of a path.
+#[derive(Clone)]
 pub enum Segment {
     Key { name: Text },
     Position { position: usize },

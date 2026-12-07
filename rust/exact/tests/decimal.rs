@@ -1,8 +1,8 @@
-//! Claims about `exact::decimal::read`: a number is the rational its digits denote, bytes that
-//! are not a number are refused at the byte where they stop being one, and which exponents are
-//! read is what the source is stated to write.
+//! Claims about `exact::decimal::read`: a numeral is the rational its digits denote, bytes that
+//! are not a numeral are not read as a number, and which exponents are read is what the source
+//! is stated to write.
 
-use exact::decimal::{read, Decimal, Exponents};
+use exact::decimal::{read, Exponents};
 use exact::num::{Mag, PosMag, Sign, Q};
 
 /// A source that writes exponents to three hundred and eight, as one that prints doubles does.
@@ -18,9 +18,8 @@ fn ratio(sign: Sign, numer: u64, denom: u64) -> Q {
 
 fn value_under(text: &str, exponents: Exponents) -> Q {
     match read(text.as_bytes(), exponents) {
-        Decimal::Value { value } => value,
-        Decimal::Malformed { at } => panic!("{text:?} was refused at {at}"),
-        Decimal::Beyond => panic!("{text:?} was beyond what the source writes"),
+        Some(value) => value,
+        None => panic!("{text:?} was not read as a numeral"),
     }
 }
 
@@ -28,16 +27,13 @@ fn value_of(text: &str) -> Q {
     value_under(text, DOUBLES)
 }
 
-fn refused_under(text: &str, exponents: Exponents) -> usize {
-    match read(text.as_bytes(), exponents) {
-        Decimal::Malformed { at } => at,
-        Decimal::Value { .. } => panic!("{text:?} was read as a number"),
-        Decimal::Beyond => panic!("{text:?} was beyond what the source writes, not malformed"),
-    }
+/// These bytes are no numeral of a source that writes these exponents.
+fn no_numeral_under(text: &str, exponents: Exponents) -> bool {
+    read(text.as_bytes(), exponents).is_none()
 }
 
-fn refused_at(text: &str) -> usize {
-    refused_under(text, DOUBLES)
+fn no_numeral(text: &str) -> bool {
+    no_numeral_under(text, DOUBLES)
 }
 
 #[test]
@@ -102,26 +98,13 @@ fn an_integer_wider_than_a_word_is_exact() {
 }
 
 #[test]
-fn what_is_not_a_number_is_refused_where_it_fails() {
-    assert_eq!(refused_at(""), 0);
-    assert_eq!(refused_at("-"), 1);
-    assert_eq!(refused_at("+"), 1);
-    assert_eq!(refused_at("."), 1);
-    assert_eq!(refused_at("-."), 2);
-    assert_eq!(refused_at("+-1"), 1);
-    assert_eq!(refused_at("--1"), 1);
-    assert_eq!(refused_at("e3"), 0);
-    assert_eq!(refused_at(".e3"), 1);
-    assert_eq!(refused_at("1..2"), 2);
-    assert_eq!(refused_at("1e"), 2);
-    assert_eq!(refused_at("1e+"), 3);
-    assert_eq!(refused_at("1 "), 1);
-    assert_eq!(refused_at(" 1"), 0);
-    assert_eq!(refused_at("1.2.3"), 3);
-    assert_eq!(refused_at("0x10"), 1);
-    assert_eq!(refused_at("NaN"), 0);
-    assert_eq!(refused_at("Infinity"), 0);
-    assert_eq!(refused_at("1,000"), 1);
+fn what_is_not_a_numeral_is_not_read_as_a_number() {
+    for text in [
+        "", "-", "+", ".", "-.", "+-1", "--1", "e3", ".e3", "1..2", "1e", "1e+", "1 ", " 1",
+        "1.2.3", "0x10", "NaN", "Infinity", "1,000", "1e3x", "1_000", "١",
+    ] {
+        assert!(no_numeral(text), "{text:?}");
+    }
 }
 
 /// A source that writes plain decimals writes no exponent: the mark of one is where its number
@@ -130,37 +113,33 @@ fn what_is_not_a_number_is_refused_where_it_fails() {
 fn a_source_of_plain_decimals_writes_no_exponent() {
     assert!(value_under("0.5300", Exponents::None) == ratio(Sign::Pos, 53, 100));
     assert!(value_under("-12", Exponents::None) == ratio(Sign::Neg, 12, 1));
-    assert_eq!(refused_under("1e3", Exponents::None), 1);
-    assert_eq!(refused_under("1.5E-2", Exponents::None), 3);
-    assert_eq!(refused_under("1e0", Exponents::None), 1);
+    assert!(no_numeral_under("1e3", Exponents::None));
+    assert!(no_numeral_under("1.5E-2", Exponents::None));
+    assert!(no_numeral_under("1e0", Exponents::None));
 }
 
 /// The greatest exponent read is the one the row states of its source, and nothing else bounds
-/// it: the same token is a number under one statement and beyond another.
+/// it: the same token is a numeral of one source and no numeral of another.
 #[test]
 fn the_exponent_is_held_to_what_the_source_is_stated_to_write() {
     let to = |greatest: usize| Exponents::UpTo { greatest };
     assert!(value_under("1e3", to(3)) == ratio(Sign::Pos, 1000, 1));
-    assert!(matches!(read(b"1e4", to(3)), Decimal::Beyond));
+    assert!(no_numeral_under("1e4", to(3)));
     assert!(value_under("1e-3", to(3)) == ratio(Sign::Pos, 1, 1000));
-    assert!(matches!(read(b"1e-4", to(3)), Decimal::Beyond));
-    assert!(matches!(read(b"1e309", DOUBLES), Decimal::Beyond));
-    assert!(matches!(read(b"1e309", to(309)), Decimal::Value { .. }));
+    assert!(no_numeral_under("1e-4", to(3)));
+    assert!(no_numeral_under("1e309", DOUBLES));
+    assert!(read(b"1e309", to(309)).is_some());
     assert!(value_under("0e0", to(0)) == Q::zero());
-    assert!(matches!(read(b"1e1", to(0)), Decimal::Beyond));
+    assert!(no_numeral_under("1e1", to(0)));
 
     // Leading zeros of an exponent are digits of it and do not carry it past.
     assert!(value_under("1e0003", to(3)) == ratio(Sign::Pos, 1000, 1));
 
-    // An exponent too long for a word is past any greatest, and is still read to its end.
-    assert!(matches!(
-        read(b"1e99999999999999999999999999999999", to(usize::MAX)),
-        Decimal::Beyond
+    // An exponent too long for a word is past any greatest a row can state.
+    assert!(no_numeral_under(
+        "1e99999999999999999999999999999999",
+        to(usize::MAX)
     ));
-    assert_eq!(
-        refused_under("1e99999999999999999999999999999999x", to(usize::MAX)),
-        34
-    );
 }
 
 /// Fraction digits have no bound: they cost what the token costs.

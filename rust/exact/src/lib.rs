@@ -22,12 +22,14 @@ extern crate alloc;
 
 pub mod amount;
 pub mod decimal;
+pub mod fit;
 pub mod history;
 pub mod instant;
 pub mod name;
 pub mod num;
 pub mod opt;
 pub mod schema;
+pub mod shape;
 pub mod text;
 pub mod tree;
 pub mod unit;

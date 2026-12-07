@@ -64,6 +64,27 @@ macro_rules! kinds {
                 }
             }
         )+
+
+        /// A kind of thing the schema names.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub enum Kind {
+            $( $name, )+
+        }
+
+        /// A name of one of the kinds.
+        #[derive(Clone, PartialEq, Eq)]
+        pub enum Named {
+            $( $name { name: $name }, )+
+        }
+
+        impl Named {
+            /// The name of this kind that a registry and a code are.
+            pub(crate) fn of(kind: Kind, id: Scoped) -> Named {
+                match kind {
+                    $( Kind::$name => Named::$name { name: $name::of(id) }, )+
+                }
+            }
+        }
     };
 }
 
