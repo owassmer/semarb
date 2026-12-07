@@ -685,13 +685,16 @@ fn polymorphic_query_universe_checked_enclosure_and_kl_ball_credal_reads() {
         .init_subject_from_meaning(&mut state, s2.clone(), &b1.id)
         .expect("init s2");
 
-    // 1. CredalDistribution with verified LikelihoodKlBallCertificate (`rho = 1/40`).
-    let kl_cert = LikelihoodKlBallCertificate::verified(
-        200,
-        ExactRat::new(1, 10).expect("0.1"),
-        ExactRat::from_int(1),
+    // 1. CredalDistribution with observation-verified LikelihoodKlBallCertificate (`rho = 1/40`).
+    let kl_outcomes = vec![true; 200];
+    let kl_preds = vec![ExactRat::new(99, 100).expect("0.99"); 200];
+    let kl_cert = LikelihoodKlBallCertificate::verified_from_observations(
+        &kl_outcomes,
+        &kl_preds,
+        ExactRat::new(99, 100).expect("0.99"),
+        ExactRat::from_int(3),
         ExactRat::new(1, 20).expect("0.05"),
-        ExactRat::new(1, 40).expect("1/40"),
+        ExactRat::new(1, 20).expect("1/20"),
         "kalshi.15m",
         "oos",
     )
@@ -1376,36 +1379,114 @@ fn verify_exported_mlx_bundle_parity_if_present() {
                     );
                 }
 
+                // Helper emitting sealed `PermittedAssertion`s strictly through `dataset::fold::Fold`!
+                let emit_via_fold = |trades: &[(&str, ExactRat, ExactRat, Option<dataset::clock::Instant>)]|
+                 -> Vec<dataset::evaluator::PermittedAssertion> {
+                    struct ParityEval<'a>(&'a [(&'a str, ExactRat, ExactRat, Option<dataset::clock::Instant>)]);
+                    impl RawRecordEvaluator for ParityEval<'_> {
+                        fn version_digest(&self) -> Digest {
+                            Digest::of(b"parity-fold-eval-v1")
+                        }
+                        fn evaluate_record(
+                            &self,
+                            record: &Record,
+                            _run: Option<&Run>,
+                            _stream: Option<&Opened>,
+                            next_cut: Cut,
+                        ) -> Result<Vec<EstablishedAssertion>, dataset::DatasetError> {
+                            let What::Received { frame, .. } = &record.what else {
+                                return Ok(Vec::new());
+                            };
+                            let idx: usize = std::str::from_utf8(&frame.bytes)
+                                .expect("utf8 idx")
+                                .parse()
+                                .expect("usize idx");
+                            let (row_id, price, size, ref inst) = self.0[idx];
+                            Ok(vec![EstablishedAssertion {
+                                record_seq: record.seq,
+                                available_at: next_cut.next,
+                                row_id: row_id.to_owned(),
+                                content: AssertionContent::TradePrint {
+                                    price,
+                                    size,
+                                    aggressor_side: Some("buy".to_owned()),
+                                },
+                                occurrence_id: None,
+                                revision_key: None,
+                                permitted_source_instant: inst.clone(),
+                                authority: "kalshi".to_owned(),
+                                target_mechanism_writer: "kalshi".to_owned(),
+                                stratum: ProvenanceStratum::RecordObs,
+                                lineage: vec!["kalshi:ws/v2:trade".to_owned()],
+                                subject: SubjectId::new("parity", "probe"),
+                                arrival: None,
+                                releases_condition: None,
+                            }])
+                        }
+                    }
+                    let ev = ParityEval(trades);
+                    let mut f = Fold::unrestricted(&ev, &NoopAssessor, &NoopPosingRule);
+                    let mut recs = vec![
+                        Record {
+                            seq: Seq(0),
+                            at: stamp(1_796_600_000, 1_000),
+                            what: What::Began(Run {
+                                process: 7,
+                                monotonic_clock: "CLOCK_MONOTONIC".to_owned(),
+                                identity: Identity::AtReceipt {
+                                    host: "desk-host".to_owned(),
+                                    boot: "boot-1".to_owned(),
+                                    binary: Digest::of(b"parity-test"),
+                                },
+                            }),
+                        },
+                        Record {
+                            seq: Seq(1),
+                            at: stamp(1_796_600_001, 2_000),
+                            what: What::Opened(Opened {
+                                run: RunId(Seq(0)),
+                                origin: "kalshi".to_owned(),
+                                channel: "ws/v2:trade".to_owned(),
+                                carried: Carried::Unstated,
+                            }),
+                        },
+                    ];
+                    for (i, _) in trades.iter().enumerate() {
+                        let seq_n = u64::try_from(i + 2).expect("seq");
+                        recs.push(Record {
+                            seq: Seq(seq_n),
+                            at: stamp(1_796_600_002 + seq_n, (seq_n + 1) * 1_000),
+                            what: What::Received {
+                                stream: StreamId(Seq(1)),
+                                frame: Frame {
+                                    kind: tape::import::TEXT,
+                                    bytes: i.to_string().into_bytes(),
+                                },
+                            },
+                        });
+                    }
+                    for r in &recs {
+                        f.step_record(r).expect("parity fold step");
+                    }
+                    f.permitted_view().entries().to_vec()
+                };
+
                 // Also verify continuous-time SSM `step_assertion` parity against MLX if present!
                 if let Some(codec::json::JsonValue::Number(exp_step_num)) =
                     obj.get("expected_stepped_p_yes")
                 {
                     let exp_step_p: f32 = exp_step_num.raw_token().parse().expect("exp_step_p");
-                    let perm_entry = dataset::evaluator::PermittedAssertion {
-                        projected_index: 0,
-                        exposed_at_permitted_step: 1,
-                        newly_visible_at_cut: true,
-                        row_id: "kalshi.trade.v1".to_owned(),
-                        content: AssertionContent::TradePrint {
-                            price: ExactRat::new(65, 100).expect("0.65"),
-                            size: ExactRat::from_int(25),
-                            aggressor_side: Some("buy".to_owned()),
-                        },
-                        occurrence_id: None,
-                        revision_key: None,
-                        permitted_source_instant: None,
-                        authority: "kalshi".to_owned(),
-                        target_mechanism_writer: "kalshi".to_owned(),
-                        stratum: ProvenanceStratum::RecordObs,
-                        lineage: vec!["kalshi:ws/v2:trade".to_owned()],
-                        subject: SubjectId::new("parity", "probe"),
-                        releases_condition: None,
-                    };
+                    let perm_entries = emit_via_fold(&[(
+                        "kalshi.trade.v1",
+                        ExactRat::new(65, 100).expect("0.65"),
+                        ExactRat::from_int(25),
+                        None,
+                    )]);
                     let empty_cov = PermittedCoverageSummary {
                         streams: Vec::new(),
                     };
                     engine
-                        .step_assertion(&mut st, &perm_entry, &empty_cov, &[])
+                        .step_assertion(&mut st, &perm_entries[0], &empty_cov, &[])
                         .expect("step parity assertion");
                     let r2 = engine
                         .read(
@@ -1461,54 +1542,40 @@ fn verify_exported_mlx_bundle_parity_if_present() {
                         pmus_cross_venue_flow: 0.12,
                         has_verbatim_rule: true,
                     };
-                    let p0 = dataset::evaluator::PermittedAssertion {
-                        projected_index: 1,
-                        exposed_at_permitted_step: 2,
-                        newly_visible_at_cut: true,
-                        row_id: "kalshi.trade.ctx0".to_owned(),
-                        content: AssertionContent::TradePrint {
-                            price: ExactRat::new(62, 100).expect("0.62"),
-                            size: ExactRat::from_int(10),
-                            aggressor_side: Some("buy".to_owned()),
-                        },
-                        occurrence_id: None,
-                        revision_key: None,
-                        permitted_source_instant: Some(t0),
-                        authority: "kalshi".to_owned(),
-                        target_mechanism_writer: "kalshi".to_owned(),
-                        stratum: ProvenanceStratum::RecordObs,
-                        lineage: vec!["kalshi:ws/v2:trade".to_owned()],
-                        subject: SubjectId::new("parity", "probe"),
-                        releases_condition: None,
-                    };
-                    let p1 = dataset::evaluator::PermittedAssertion {
-                        projected_index: 2,
-                        exposed_at_permitted_step: 3,
-                        newly_visible_at_cut: true,
-                        row_id: "kalshi.trade.ctx1".to_owned(),
-                        content: AssertionContent::TradePrint {
-                            price: ExactRat::new(68, 100).expect("0.68"),
-                            size: ExactRat::from_int(35),
-                            aggressor_side: Some("buy".to_owned()),
-                        },
-                        occurrence_id: None,
-                        revision_key: None,
-                        permitted_source_instant: Some(t1),
-                        authority: "kalshi".to_owned(),
-                        target_mechanism_writer: "kalshi".to_owned(),
-                        stratum: ProvenanceStratum::RecordObs,
-                        lineage: vec!["kalshi:ws/v2:trade".to_owned()],
-                        subject: SubjectId::new("parity", "probe"),
-                        releases_condition: None,
-                    };
+                    let ctx_entries = emit_via_fold(&[
+                        (
+                            "kalshi.trade.ctx0",
+                            ExactRat::new(62, 100).expect("0.62"),
+                            ExactRat::from_int(10),
+                            Some(t0),
+                        ),
+                        (
+                            "kalshi.trade.ctx1",
+                            ExactRat::new(68, 100).expect("0.68"),
+                            ExactRat::from_int(35),
+                            Some(t1),
+                        ),
+                    ]);
                     let empty_cov = PermittedCoverageSummary {
                         streams: Vec::new(),
                     };
                     engine
-                        .step_assertion_with_context(&mut st, &p0, &empty_cov, &[], Some(&ctx))
+                        .step_assertion_with_context(
+                            &mut st,
+                            &ctx_entries[0],
+                            &empty_cov,
+                            &[],
+                            Some(&ctx),
+                        )
                         .expect("step ctx0");
                     engine
-                        .step_assertion_with_context(&mut st, &p1, &empty_cov, &[], Some(&ctx))
+                        .step_assertion_with_context(
+                            &mut st,
+                            &ctx_entries[1],
+                            &empty_cov,
+                            &[],
+                            Some(&ctx),
+                        )
                         .expect("step ctx1");
                     let r3 = engine
                         .read(

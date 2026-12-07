@@ -23,8 +23,8 @@ use tape::record::{Cut, Digest, Opened, Record, Run, Seq};
 use crate::clock::{ClockDomain, Instant};
 use crate::coverage::{CoverageClaimId, KeepClass, ProjectionSpec, TimeWindow};
 use crate::objects::{
-    AnswerValue, OccurrenceArrival, OccurrenceId, OpenPremise, PosingId, Query, SubjectId,
-    VersionRule,
+    AnswerValue, ForecastId, OccurrenceArrival, OccurrenceId, OpenPremise, PosingId, Query,
+    SubjectId, VersionRule,
 };
 use crate::permission::InformationTerm;
 use crate::rat::ExactRat;
@@ -180,6 +180,111 @@ pub enum AssertionContent {
         schema_tag: String,
         canonical_bytes: Vec<u8>,
     },
+    /// Constitutive authorization activating a specific `WeightBundle` for an authorized scope
+    /// (`sierra-centre-a399a10.md` §2: recorded on tape as an explicit statement, never `What::Began`!).
+    WeightActivationAuthorization {
+        bundle_digest: Digest,
+        authorized_scope: String,
+        authorization_digest: Digest,
+    },
+    /// Constitutive attestation recording a deterministic semantic-block transform from an
+    /// identified encoder on exact input bytes (`sierra-centre-a399a10.md` §2).
+    TransformAttestation {
+        encoder_digest: Digest,
+        payload_digest: Digest,
+        output_blocks_digest: Digest,
+        transform_digest: Digest,
+    },
+    /// Governing source version admission (binding writer-scoped identity to admitted payload digest
+    /// and valid-time window strictly at its own permitted cut).
+    SourceBindingAdmission {
+        authority: String,
+        source_key: String,
+        version_id: String,
+        payload_digest: Digest,
+        valid_from: Option<Instant>,
+        valid_until: Option<Instant>,
+        precedence: u32,
+    },
+    /// Governing source version withdrawal strictly at its own permitted cut.
+    SourceWithdrawal {
+        authority: String,
+        source_key: String,
+        version_id: String,
+        reason: String,
+    },
+    /// Tape-recorded System One decision-model reply (`bison-1` / `groundhog-1`) binding question,
+    /// request, reply digests, deployment metadata, and exact response payload bytes.
+    SystemOneReply {
+        question_digest: Digest,
+        request_digest: Digest,
+        reply_digest: Digest,
+        deployment_id: String,
+        model_version: String,
+        payload_bytes: Vec<u8>,
+    },
+    /// Full two-sided order-book ladder snapshot in exact rationals (`(price, size)` per level)
+    /// carrying explicit price unit (never conflated with `TradePrint`!).
+    OrderBookSnapshot {
+        bids: Vec<(ExactRat, ExactRat)>,
+        asks: Vec<(ExactRat, ExactRat)>,
+        unit: String,
+    },
+    /// Primary-source / cross-asset reference measurement (e.g. CFB 5Hz / 60s avg, Coinbase spot,
+    /// Treasury yields, NWS temperature, option IV) with explicit unit & metric kind — never
+    /// colliding with `[0, 1]` binary contract price channels!
+    ReferenceQuote {
+        value: ExactRat,
+        unit: String,
+        metric_kind: String,
+    },
+    /// Private account cash/reserve statement reconciled from venue/keeper evidence.
+    AccountStatement {
+        account_key: String,
+        currency: String,
+        free_cash: ExactRat,
+        reserved_cash: ExactRat,
+        statement_digest: Digest,
+    },
+    /// Private venue order lifecycle event (submission ack, working remainder, cancel, terminal).
+    OrderEvent {
+        account_key: String,
+        client_order_id: String,
+        venue_order_id: Option<String>,
+        instrument_id: String,
+        side: String,
+        limit_price: ExactRat,
+        requested_qty: ExactRat,
+        filled_qty: ExactRat,
+        remaining_qty: ExactRat,
+        status: String,
+    },
+    /// Private venue fill and cash-posting debit/credit record.
+    FillPosting {
+        account_key: String,
+        client_order_id: String,
+        fill_id: String,
+        instrument_id: String,
+        side: String,
+        fill_price: ExactRat,
+        fill_qty: ExactRat,
+        fee_charged: ExactRat,
+        balance_delta: ExactRat,
+        currency: String,
+    },
+    /// Constitutive live forecast recorded onto tape BEFORE determination (`sierra-centre-a399a10` §1,
+    /// LCF Rule 3: distinct from offline `HistoricalReplayForecast` so `TrajectoryLawTransportCertificate`
+    /// accepts ONLY tape-recorded pre-determination forecast issuances across arbitrary typed answer
+    /// spaces — zero binary-only ceiling!).
+    ForecastIssuance {
+        posing_id: PosingId,
+        forecast_id: ForecastId,
+        model_bundle_digest: Digest,
+        scope_id: String,
+        predicted_answer: AnswerValue,
+        credal_family_digest: Digest,
+        lineage_digest: Digest,
+    },
 }
 
 /// One licensed assertion emitted by [`RawRecordEvaluator`] from a raw tape record (custody-side).
@@ -232,31 +337,114 @@ impl EstablishedAssertion {
     }
 }
 
-/// One permitted assertion exposed to restricted consumers (`PosingRule`, `RestrictedAssessor`,
-/// `rust/latent`, `model/`): carries full typed schema content, occurrence/revision identity,
-/// permitted clock bounds, and provenance — with ZERO raw tape `Seq`/`Cut`!
+/// **Sealed** permitted assertion exposed to restricted consumers (`PosingRule`,
+/// `RestrictedAssessor`, `rust/latent`, `model/`): carries full typed schema content,
+/// occurrence/revision identity, permitted clock bounds, and provenance — with ZERO raw tape
+/// `Seq`/`Cut` and **ONE** `pub(crate)` constructor strictly inside `dataset::fold::Fold`!
+///
+/// External crates CANNOT hand-fabricate a `PermittedAssertion` or smuggle a book quote as a
+/// `TradePrint` (compile-time LCF enforcement!).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermittedAssertion {
     /// Dense index within the permitted assertion stream (`0, 1, 2, ...` — leaks zero barred count!).
-    pub projected_index: u64,
+    pub(crate) projected_index: u64,
     /// Dense permitted transition step at which this assertion first became usable & permitted.
-    pub exposed_at_permitted_step: u64,
+    pub(crate) exposed_at_permitted_step: u64,
     /// True iff this permitted assertion became newly visible on the latest permitted transition.
-    pub newly_visible_at_cut: bool,
-    pub row_id: String,
-    pub content: AssertionContent,
-    pub occurrence_id: Option<OccurrenceId>,
-    pub revision_key: Option<String>,
-    pub permitted_source_instant: Option<Instant>,
-    pub authority: String,
-    pub target_mechanism_writer: String,
-    pub stratum: ProvenanceStratum,
-    pub lineage: Vec<String>,
-    pub subject: SubjectId,
-    pub releases_condition: Option<String>,
+    pub(crate) newly_visible_at_cut: bool,
+    pub(crate) row_id: String,
+    pub(crate) content: AssertionContent,
+    pub(crate) occurrence_id: Option<OccurrenceId>,
+    pub(crate) revision_key: Option<String>,
+    pub(crate) permitted_source_instant: Option<Instant>,
+    pub(crate) authority: String,
+    pub(crate) target_mechanism_writer: String,
+    pub(crate) stratum: ProvenanceStratum,
+    pub(crate) lineage: Vec<String>,
+    pub(crate) subject: SubjectId,
+    pub(crate) releases_condition: Option<String>,
 }
 
 impl PermittedAssertion {
+    pub(crate) fn from_established(
+        projected_index: u64,
+        exposed_at_permitted_step: u64,
+        a: &EstablishedAssertion,
+    ) -> Self {
+        PermittedAssertion {
+            projected_index,
+            exposed_at_permitted_step,
+            newly_visible_at_cut: true,
+            row_id: a.row_id.clone(),
+            content: a.content.clone(),
+            occurrence_id: a.occurrence_id.clone(),
+            revision_key: a.revision_key.clone(),
+            permitted_source_instant: a.permitted_source_instant.clone(),
+            authority: a.authority.clone(),
+            target_mechanism_writer: a.target_mechanism_writer.clone(),
+            stratum: a.stratum,
+            lineage: a.lineage.clone(),
+            subject: a.subject.clone(),
+            releases_condition: a.releases_condition.clone(),
+        }
+    }
+
+    pub fn projected_index(&self) -> u64 {
+        self.projected_index
+    }
+
+    pub fn exposed_at_permitted_step(&self) -> u64 {
+        self.exposed_at_permitted_step
+    }
+
+    pub fn newly_visible_at_cut(&self) -> bool {
+        self.newly_visible_at_cut
+    }
+
+    pub fn row_id(&self) -> &str {
+        &self.row_id
+    }
+
+    pub fn content(&self) -> &AssertionContent {
+        &self.content
+    }
+
+    pub fn occurrence_id(&self) -> Option<&OccurrenceId> {
+        self.occurrence_id.as_ref()
+    }
+
+    pub fn revision_key(&self) -> Option<&str> {
+        self.revision_key.as_deref()
+    }
+
+    pub fn permitted_source_instant(&self) -> Option<&Instant> {
+        self.permitted_source_instant.as_ref()
+    }
+
+    pub fn authority(&self) -> &str {
+        &self.authority
+    }
+
+    pub fn target_mechanism_writer(&self) -> &str {
+        &self.target_mechanism_writer
+    }
+
+    pub fn stratum(&self) -> ProvenanceStratum {
+        self.stratum
+    }
+
+    pub fn lineage(&self) -> &[String] {
+        &self.lineage
+    }
+
+    pub fn subject(&self) -> &SubjectId {
+        &self.subject
+    }
+
+    pub fn releases_condition(&self) -> Option<&str> {
+        self.releases_condition.as_deref()
+    }
+
     pub fn force(&self) -> AssertionForce {
         if self.authority == self.target_mechanism_writer {
             AssertionForce::Constitutive

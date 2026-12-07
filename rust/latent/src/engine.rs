@@ -538,7 +538,7 @@ impl LatentEngine {
         clock_bridges: &[ClockBridge],
         context: Option<&PrimarySourceContext>,
     ) -> Result<(), LatentError> {
-        if assertion.stratum == ProvenanceStratum::QueryHyp {
+        if assertion.stratum() == ProvenanceStratum::QueryHyp {
             return Err(LatentError::StratumViolation {
                 detail: "QueryHyp assertion cannot step persistent LatentState".to_owned(),
             });
@@ -547,18 +547,18 @@ impl LatentEngine {
 
         // If this subject has an admitted governing source and has not been initialized yet,
         // initialize it from meaning first!
-        if !state.streams.subjects.contains_key(&assertion.subject) {
+        if !state.streams.subjects.contains_key(assertion.subject()) {
             let linked_source = state
                 .corpus
                 .subject_sources
-                .get(&assertion.subject)
+                .get(assertion.subject())
                 .and_then(|set| set.iter().next())
                 .cloned();
             if let Some(src_id) = linked_source {
-                self.init_subject_from_meaning(state, assertion.subject.clone(), &src_id)?;
+                self.init_subject_from_meaning(state, assertion.subject().clone(), &src_id)?;
             } else {
                 state.streams.subjects.insert(
-                    assertion.subject.clone(),
+                    assertion.subject().clone(),
                     SubjectFilterState {
                         latent: vec![0.0f32; spec.d_z],
                         uncertainty_var: vec![0.25f32; spec.d_z],
@@ -577,13 +577,13 @@ impl LatentEngine {
         let prev_subject = state
             .streams
             .subjects
-            .get(&assertion.subject)
+            .get(assertion.subject())
             .expect("subject initialized above")
             .clone();
 
         let (dt_mid_s, dt_width_s) = elapsed_interval_seconds(
             prev_subject.last_instant.as_ref(),
-            assertion.permitted_source_instant.as_ref(),
+            assertion.permitted_source_instant(),
             clock_bridges,
         );
         let tau = (1.0 + dt_mid_s.max(0.0)).ln();
@@ -632,7 +632,7 @@ impl LatentEngine {
         // Update shared multi-venue market-factor summary `g_t` (cross-coordinate coupling!).
         let (dt_g_mid, _) = elapsed_interval_seconds(
             state.streams.last_global_instant.as_ref(),
-            assertion.permitted_source_instant.as_ref(),
+            assertion.permitted_source_instant(),
             clock_bridges,
         );
         let tau_g = (1.0 + dt_g_mid.max(0.0)).ln();
@@ -654,7 +654,7 @@ impl LatentEngine {
             let g_dec = (-lambda_g[i] * tau_g).exp() * state.streams.market_factor[i];
             state.streams.market_factor[i] = (g_dec + g_upd[i] * g_gate[i]).clamp(-10.0, 10.0);
         }
-        if let Some(inst) = &assertion.permitted_source_instant {
+        if let Some(inst) = assertion.permitted_source_instant() {
             state.streams.last_global_instant = Some(inst.clone());
         }
 
@@ -662,8 +662,8 @@ impl LatentEngine {
             latent: f_next,
             uncertainty_var: var_next,
             last_instant: assertion
-                .permitted_source_instant
-                .clone()
+                .permitted_source_instant()
+                .cloned()
                 .or(prev_subject.last_instant),
             last_price_hint: price_hint.or(prev_subject.last_price_hint),
             initialized_from_meaning: prev_subject.initialized_from_meaning,
@@ -672,15 +672,15 @@ impl LatentEngine {
         state
             .streams
             .subjects
-            .insert(assertion.subject.clone(), updated_subject);
+            .insert(assertion.subject().clone(), updated_subject);
 
-        state.permitted_step = assertion.exposed_at_permitted_step;
+        state.permitted_step = assertion.exposed_at_permitted_step();
         state.active_coverage = coverage.clone();
         state.workspace.insert_checked(WorkspaceFact {
-            fact_id: format!("obs:{}:{}", assertion.row_id, assertion.projected_index),
-            stratum: assertion.stratum,
-            payload_digest: Digest::of(assertion.row_id.as_bytes()),
-            source_strata: vec![assertion.stratum],
+            fact_id: format!("obs:{}:{}", assertion.row_id(), assertion.projected_index()),
+            stratum: assertion.stratum(),
+            payload_digest: Digest::of(assertion.row_id().as_bytes()),
+            source_strata: vec![assertion.stratum()],
         })?;
         Ok(())
     }
@@ -866,6 +866,30 @@ impl LatentEngine {
                             "no".to_owned()
                         },
                     },
+                    AnswerType::CashCompletionVector { claim_count } => {
+                        let (lo, hi) = self.subject_cash_interval(state, subject)?;
+                        let mid = lo.checked_add(hi)?.checked_div(ExactRat::from_u64(2))?;
+                        AnswerValue::CashCompletionVector(vec![mid; *claim_count])
+                    }
+                    AnswerType::Distribution { labels } => {
+                        if labels.is_empty() {
+                            return Err(LatentError::QueryError {
+                                detail: "Distribution query requires non-empty labels".to_owned(),
+                            });
+                        }
+                        let p_rat = f32_to_exact_rat(p_yes, 1_000_000)?;
+                        let entries = if labels.len() == 2 {
+                            vec![
+                                (labels[0].clone(), p_rat),
+                                (labels[1].clone(), ExactRat::ONE.checked_sub(p_rat)?),
+                            ]
+                        } else {
+                            let n = u64::try_from(labels.len()).expect("len fits u64");
+                            let base = ExactRat::ONE.checked_div(ExactRat::from_u64(n))?;
+                            labels.iter().map(|l| (l.clone(), base)).collect()
+                        };
+                        AnswerValue::Distribution(entries)
+                    }
                 };
                 Ok(LatentAnswer::Scalar(ans))
             }
@@ -913,16 +937,16 @@ impl LatentEngine {
 
                 let (outer_lo, outer_hi, kl_enclosure) = match kl_certificate {
                     Some(cert) => {
-                        if cert.scope_id != *scope_id {
+                        if cert.scope_id() != scope_id.as_str() {
                             return Err(LatentError::QueryError {
                                 detail: format!(
                                     "KL-ball certificate scope `{}` does not match query scope `{scope_id}`",
-                                    cert.scope_id
+                                    cert.scope_id()
                                 ),
                             });
                         }
                         let enc =
-                            certify_binary_kl_enclosure(point_p, cert.kl_radius_upper_rho, 12)?;
+                            certify_binary_kl_enclosure(point_p, cert.kl_radius_upper_rho(), 12)?;
                         let lo = if enc.lo_outer > epistemic_half {
                             enc.lo_outer.checked_sub(epistemic_half)?
                         } else {
@@ -1509,7 +1533,7 @@ pub fn encode_permitted_assertion_with_context(
     let mut price_hint: Option<f32> = None;
 
     // Channels 0..9: AssertionContent variant one-hot + typed numerical payloads in channels 9..16.
-    match &assertion.content {
+    match assertion.content() {
         AssertionContent::Scalar(val) => {
             x[0] = 1.0;
             match val {
@@ -1526,6 +1550,24 @@ pub fn encode_permitted_assertion_with_context(
                 AnswerValue::Instant(_) => x[10] = 1.0,
                 AnswerValue::Symbol { token, .. } => {
                     x[10] = (usize_to_f32(token.len()) + 1.0).ln() * 0.1;
+                }
+                AnswerValue::CashCompletionVector(vec) => {
+                    if !vec.is_empty() {
+                        let mut sum = 0.0f32;
+                        for &r in vec {
+                            sum += exact_rat_to_f32(r)?.clamp(-100.0, 100.0);
+                        }
+                        x[9] = sum / usize_to_f32(vec.len());
+                        x[10] = (usize_to_f32(vec.len()) + 1.0).ln();
+                    }
+                }
+                AnswerValue::Distribution(entries) => {
+                    if let Some((_, first_p)) = entries.first() {
+                        let pf = exact_rat_to_f32(*first_p)?.clamp(0.0, 1.0);
+                        x[9] = pf;
+                        price_hint = Some(pf);
+                    }
+                    x[10] = (usize_to_f32(entries.len()) + 1.0).ln();
                 }
             }
         }
@@ -1619,6 +1661,53 @@ pub fn encode_permitted_assertion_with_context(
             x[8] = 1.0;
             x[9] = (usize_to_f32(canonical_bytes.len()) + 1.0).ln() * 0.1;
         }
+        AssertionContent::OrderBookSnapshot { bids, asks, .. } => {
+            x[3] = 1.0;
+            let best_bid = bids
+                .first()
+                .map(|&(p, _)| exact_rat_to_f32(p))
+                .transpose()?;
+            let best_ask = asks
+                .first()
+                .map(|&(p, _)| exact_rat_to_f32(p))
+                .transpose()?;
+            let mid = match (best_bid, best_ask) {
+                (Some(b), Some(a)) => Some(0.5 * (b + a)),
+                (Some(b), None) => Some(b),
+                (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+            if let Some(m) = mid {
+                x[9] = m.clamp(-100.0, 100.0);
+                price_hint = Some(m);
+            }
+            let bid_sz = match bids.first() {
+                Some(&(_, s)) => exact_rat_to_f32(s)?,
+                None => 0.0,
+            };
+            let ask_sz = match asks.first() {
+                Some(&(_, s)) => exact_rat_to_f32(s)?,
+                None => 0.0,
+            };
+            let total_sz = bid_sz + ask_sz;
+            x[10] = (1.0 + total_sz.max(0.0)).ln();
+        }
+        AssertionContent::ReferenceQuote { value, .. } => {
+            x[8] = 1.0;
+            let vf = exact_rat_to_f32(*value)?;
+            x[9] = vf.signum() * (1.0 + vf.abs()).ln();
+        }
+        AssertionContent::WeightActivationAuthorization { .. }
+        | AssertionContent::TransformAttestation { .. }
+        | AssertionContent::SourceBindingAdmission { .. }
+        | AssertionContent::SourceWithdrawal { .. }
+        | AssertionContent::SystemOneReply { .. }
+        | AssertionContent::AccountStatement { .. }
+        | AssertionContent::OrderEvent { .. }
+        | AssertionContent::FillPosting { .. }
+        | AssertionContent::ForecastIssuance { .. } => {
+            x[8] = 1.0;
+        }
     }
 
     // Channels 16..20: Force + Stratum.
@@ -1626,7 +1715,7 @@ pub fn encode_permitted_assertion_with_context(
         AssertionForce::Constitutive => 1.0,
         AssertionForce::Reportive => -1.0,
     };
-    match assertion.stratum {
+    match assertion.stratum() {
         ProvenanceStratum::RecordObs => x[17] = 1.0,
         ProvenanceStratum::CorpusDecl => x[18] = 1.0,
         ProvenanceStratum::DefEq => x[19] = 1.0,
@@ -1653,7 +1742,7 @@ pub fn encode_permitted_assertion_with_context(
     }
 
     // Channel 12 (when not already used by CashCompletion): continuous market log-odds!
-    if !matches!(assertion.content, AssertionContent::CashCompletion { .. }) {
+    if !matches!(assertion.content(), AssertionContent::CashCompletion { .. }) {
         if let Some(p) = price_hint {
             if p > 0.0 && p < 1.0 && p.is_finite() {
                 let pc = p.clamp(0.002, 0.998);
@@ -1710,13 +1799,13 @@ fn elapsed_interval_seconds(
     };
     let cmp = compare_instants(a, b, bridges);
     match cmp {
-        TemporalOrder::StrictlyBefore { .. } => {
-            let (a_lo, a_hi) = a.interval_ns();
-            let (b_lo, b_hi) = b.interval_ns();
-            let min_gap = (b_lo - a_hi).max(0);
-            let max_gap = (b_hi - a_lo).max(min_gap);
-            let min_s = i128_to_f32(min_gap) / 1e9;
-            let max_s = i128_to_f32(max_gap) / 1e9;
+        TemporalOrder::StrictlyBefore {
+            min_gap_ns,
+            max_gap_ns,
+            ..
+        } => {
+            let min_s = i128_to_f32(min_gap_ns.max(0)) / 1e9;
+            let max_s = i128_to_f32(max_gap_ns.max(min_gap_ns)) / 1e9;
             (0.5 * (min_s + max_s), (max_s - min_s).max(0.0))
         }
         TemporalOrder::ExactEqual { .. } | TemporalOrder::StrictlyAfter { .. } => (0.0, 0.0),
@@ -1752,20 +1841,20 @@ fn apply_causal_meta_transition(
     running_cov: &mut PermittedCoverageSummary,
     running_bridges: &mut Vec<ClockBridge>,
 ) {
-    match &entry.content {
+    match entry.content() {
         AssertionContent::CoverageUpdate {
             projection,
             window,
             checkpoint,
         } => {
-            let channel = match entry.lineage.first() {
+            let channel = match entry.lineage().first() {
                 Some(ch) => ch.clone(),
-                None => entry.row_id.clone(),
+                None => entry.row_id().to_owned(),
             };
             if let Some(existing) = running_cov
                 .streams
                 .iter_mut()
-                .find(|s| s.origin == entry.authority && s.channel == channel)
+                .find(|s| s.origin == entry.authority() && s.channel == channel)
             {
                 existing.licensed_projections.push(projection.clone());
                 existing.licensed_windows.push(window.clone());
@@ -1775,7 +1864,7 @@ fn apply_causal_meta_transition(
                 let next_id = u64::try_from(running_cov.streams.len()).expect("len fits u64");
                 running_cov.streams.push(PermittedStreamCoverage {
                     projected_stream_id: next_id,
-                    origin: entry.authority.clone(),
+                    origin: entry.authority().to_owned(),
                     channel,
                     keep_class: KeepClass::Whole,
                     has_attested_basis: true,
@@ -1796,7 +1885,7 @@ fn apply_causal_meta_transition(
                 to_domain: to_domain.clone(),
                 min_offset_ns: *min_offset_ns,
                 max_offset_ns: *max_offset_ns,
-                evidence_seqs: vec![Seq(entry.projected_index)],
+                evidence_seqs: vec![Seq(entry.projected_index())],
             });
         }
         AssertionContent::Scalar(_)
@@ -1805,6 +1894,17 @@ fn apply_causal_meta_transition(
         | AssertionContent::OrderBookLevel { .. }
         | AssertionContent::TradePrint { .. }
         | AssertionContent::Trigger { .. }
-        | AssertionContent::StructuredSchema { .. } => {}
+        | AssertionContent::StructuredSchema { .. }
+        | AssertionContent::WeightActivationAuthorization { .. }
+        | AssertionContent::TransformAttestation { .. }
+        | AssertionContent::SourceBindingAdmission { .. }
+        | AssertionContent::SourceWithdrawal { .. }
+        | AssertionContent::SystemOneReply { .. }
+        | AssertionContent::OrderBookSnapshot { .. }
+        | AssertionContent::ReferenceQuote { .. }
+        | AssertionContent::AccountStatement { .. }
+        | AssertionContent::OrderEvent { .. }
+        | AssertionContent::FillPosting { .. }
+        | AssertionContent::ForecastIssuance { .. } => {}
     }
 }

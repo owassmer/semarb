@@ -12,9 +12,13 @@ use std::time::{Duration, Instant as MonoInstant};
 
 use dataset::clock::{ClockDomain, Instant, TimePrecision};
 use dataset::evaluator::{
-    AssertionContent, PermittedAssertion, PermittedCoverageSummary, ProvenanceStratum,
+    AssertionContent, EstablishedAssertion, EvaluatedPermittedQuery, PermittedAssertionView,
+    PermittedCensoring, PermittedCoverageSummary, PermittedSupport, PosingProposal, PosingRule,
+    ProvenanceStratum, RawRecordEvaluator, RestrictedAssessor,
 };
-use dataset::objects::{AnswerValue, OccurrenceId, SubjectId};
+use dataset::fold::Fold;
+use dataset::objects::{AnswerValue, OccurrenceId, OpenPremise, SubjectId};
+use dataset::DatasetError;
 use exact::certificate::{check_binary_kl_risk_budget, check_certified_floor, CheckerVerdict};
 use exact::funding::{fee_and_worst_prefix, FeeSchedule, Side};
 use exact::num::{Cmp, Q};
@@ -25,7 +29,9 @@ use latent::state::LatentState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tape::receipt::{Clock, Receipt};
-use tape::record::{Digest, Stamp};
+use tape::record::{
+    Carried, Cut, Digest, Frame, Identity, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What,
+};
 
 use crate::engine::ledger::{
     format_decimal_q_lossy, mag_from_u128, parse_decimal_q, q_to_f64_telemetry, AccountState,
@@ -81,10 +87,10 @@ pub struct CertifiedCrossVenuePlan {
 pub fn load_verified_weight_bundle(bundle_dir: &Path) -> Result<WeightBundle, String> {
     let manifest_path = bundle_dir.join("manifest.json");
     let weights_path = bundle_dir.join("weights.bin");
-    let manifest_bytes = fs::read(&manifest_path)
-        .map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
-    let weights_bytes = fs::read(&weights_path)
-        .map_err(|e| format!("read {}: {e}", weights_path.display()))?;
+    let manifest_bytes =
+        fs::read(&manifest_path).map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
+    let weights_bytes =
+        fs::read(&weights_path).map_err(|e| format!("read {}: {e}", weights_path.display()))?;
     WeightBundle::load_and_verify(&manifest_bytes, &weights_bytes)
         .map_err(|e| format!("verify WeightBundle {}: {e}", bundle_dir.display()))
 }
@@ -97,9 +103,9 @@ pub fn load_verified_weight_bundle(bundle_dir: &Path) -> Result<WeightBundle, St
 pub fn verified_bundle_pinsker_d(bundle: &WeightBundle) -> Result<Q, String> {
     for cal in &bundle.manifest().calibration {
         if let Some(cert) = &cal.kl_certificate {
-            let num_u = u128::try_from(cert.kl_radius_upper_rho.num().max(0))
+            let num_u = u128::try_from(cert.kl_radius_upper_rho().num().max(0))
                 .map_err(|_| "negative rho num")?;
-            let den_u = cert.kl_radius_upper_rho.den().max(1);
+            let den_u = cert.kl_radius_upper_rho().den().max(1);
             let num_m = mag_from_u128(num_u);
             let den_m = mag_from_u128(den_u);
             // Smallest k in 0..=10_000 with 2 * k^2 * den >= num * 100_000_000.
@@ -286,14 +292,11 @@ pub fn evaluate_certified_cross_venue_pair(
         };
         let m_fee = fee_and_worst_prefix(&m_sched, &m_px, qty).worst_prefix_fee;
         let h_fee = fee_and_worst_prefix(&h_sched, &h_px, qty).worst_prefix_fee;
-        let total_cost = qty
-            .mul(&m_uo)
-            .add(&qty.mul(&h_uo))
-            .add(&m_fee)
-            .add(&h_fee);
+        let total_cost = qty.mul(&m_uo).add(&qty.mul(&h_uo)).add(&m_fee).add(&h_fee);
 
         let worlds = [qty.clone(), qty.clone()];
-        let pair_verdict = check_certified_floor(&worlds, &total_cost, min_completed_pair_surplus_usd);
+        let pair_verdict =
+            check_certified_floor(&worlds, &total_cost, min_completed_pair_surplus_usd);
 
         // Also check single-leg risk-budgeted edge under `legging_uncertainty_d` so Leg 1 alone
         // has a genuine positive expected value even before Leg 2 executes!
@@ -595,44 +598,172 @@ pub fn step_latent_trade_observation_with_context(
     step_idx: u64,
     context: Option<&PrimarySourceContext>,
 ) -> Result<(), String> {
-    let price = parse_exact_rat_dec(price_str)
-        .ok_or_else(|| format!("bad price decimal {price_str:?}"))?;
+    let price =
+        parse_exact_rat_dec(price_str).ok_or_else(|| format!("bad price decimal {price_str:?}"))?;
     let size =
         parse_exact_rat_dec(size_str).ok_or_else(|| format!("bad size decimal {size_str:?}"))?;
-    let assertion = PermittedAssertion {
-        projected_index: step_idx,
-        exposed_at_permitted_step: step_idx,
-        newly_visible_at_cut: true,
-        row_id: "desk.live.trade".to_owned(),
+    // Wave 1 LCF compatibility adapter: produces sealed `PermittedAssertion` strictly through
+    // `dataset::fold::Fold` (retired in Wave 2 when live `desk` runs one persistent `Fold`).
+    struct SingleObsEval {
+        content: AssertionContent,
+        occurrence_id: OccurrenceId,
+        instant: Instant,
+        subject: SubjectId,
+    }
+    impl RawRecordEvaluator for SingleObsEval {
+        fn version_digest(&self) -> Digest {
+            Digest::of(b"desk.live.single_obs_fold_adapter.v1")
+        }
+        fn evaluate_record(
+            &self,
+            record: &Record,
+            _run: Option<&Run>,
+            _stream: Option<&Opened>,
+            next_cut: Cut,
+        ) -> Result<Vec<EstablishedAssertion>, DatasetError> {
+            if !matches!(record.what, What::Received { .. }) {
+                return Ok(Vec::new());
+            }
+            Ok(vec![EstablishedAssertion {
+                record_seq: record.seq,
+                available_at: next_cut.next,
+                row_id: "desk.live.trade".to_owned(),
+                content: self.content.clone(),
+                occurrence_id: Some(self.occurrence_id.clone()),
+                revision_key: None,
+                permitted_source_instant: Some(self.instant.clone()),
+                authority: "venue.public".to_owned(),
+                target_mechanism_writer: "venue.public".to_owned(),
+                stratum: ProvenanceStratum::RecordObs,
+                lineage: vec!["public.market_data".to_owned()],
+                subject: self.subject.clone(),
+                arrival: None,
+                releases_condition: None,
+            }])
+        }
+    }
+    struct NoopAssessor;
+    impl RestrictedAssessor for NoopAssessor {
+        fn assessor_digest(&self) -> Digest {
+            Digest::of(b"desk.noop_assessor.v1")
+        }
+        fn assess_posing(
+            &self,
+            _posing: &PosingProposal,
+            _posing_permitted_step: u64,
+            _permitted_view: &PermittedAssertionView<'_>,
+            _permitted_coverage: &PermittedCoverageSummary,
+        ) -> Result<EvaluatedPermittedQuery, DatasetError> {
+            Ok(EvaluatedPermittedQuery {
+                support: PermittedSupport::Enclosure {
+                    lower: None,
+                    upper: None,
+                    compatible_values: None,
+                    open_premises: vec![OpenPremise {
+                        premise: "live observation step".to_owned(),
+                        job: "none".to_owned(),
+                    }],
+                },
+                censoring: PermittedCensoring::Uncensored,
+                coverage_refs: Vec::new(),
+                evidence_projected_indices: Vec::new(),
+                authority_lineage: Vec::new(),
+            })
+        }
+    }
+    struct NoopPosingRule;
+    impl PosingRule for NoopPosingRule {
+        fn rule_id(&self) -> &str {
+            "desk.noop"
+        }
+        fn rule_version(&self) -> &str {
+            "1"
+        }
+        fn rule_digest(&self) -> Digest {
+            Digest::of(b"desk.noop.v1")
+        }
+        fn propose_posings(
+            &self,
+            _permitted_view: &PermittedAssertionView<'_>,
+            _next_posing_id: &mut u64,
+        ) -> Result<Vec<PosingProposal>, DatasetError> {
+            Ok(Vec::new())
+        }
+    }
+    let eval = SingleObsEval {
         content: AssertionContent::TradePrint {
             price,
             size,
             aggressor_side,
         },
-        occurrence_id: Some(OccurrenceId {
+        occurrence_id: OccurrenceId {
             authority: "venue.public".to_owned(),
             occurrence_key: format!("obs:{step_idx}"),
-        }),
-        revision_key: None,
-        permitted_source_instant: Some(Instant {
+        },
+        instant: Instant {
             domain: ClockDomain::HostWallUtc {
                 host: "desk".to_owned(),
             },
             value_ns: i128::from(wall_ns),
             precision: TimePrecision::Nanoseconds,
-        }),
-        authority: "venue.public".to_owned(),
-        target_mechanism_writer: "venue.public".to_owned(),
-        stratum: ProvenanceStratum::RecordObs,
-        lineage: vec!["public.market_data".to_owned()],
+        },
         subject: subject.clone(),
-        releases_condition: None,
     };
-    let cov = PermittedCoverageSummary {
-        streams: Vec::new(),
+    let mut fold = Fold::unrestricted(&eval, &NoopAssessor, &NoopPosingRule);
+    let st = Stamp {
+        wall_ns,
+        monotonic_ns: step_idx,
     };
+    let recs = [
+        Record {
+            seq: Seq(0),
+            at: st,
+            what: What::Began(Run {
+                process: 0,
+                monotonic_clock: "CLOCK_MONOTONIC".to_owned(),
+                identity: Identity::AtReceipt {
+                    host: "desk".to_owned(),
+                    boot: "live".to_owned(),
+                    binary: Digest::of(b"desk"),
+                },
+            }),
+        },
+        Record {
+            seq: Seq(1),
+            at: st,
+            what: What::Opened(Opened {
+                run: RunId(Seq(0)),
+                origin: "venue.public".to_owned(),
+                channel: "public.market_data".to_owned(),
+                carried: Carried::Unstated,
+            }),
+        },
+        Record {
+            seq: Seq(2),
+            at: st,
+            what: What::Received {
+                stream: StreamId(Seq(1)),
+                frame: Frame {
+                    kind: tape::import::TEXT,
+                    bytes: format!("{price_str}:{size_str}").into_bytes(),
+                },
+            },
+        },
+    ];
+    let mut batch = None;
+    for r in &recs {
+        batch = Some(
+            fold.step_record_transition(r)
+                .map_err(|e| format!("Fold step_record_transition: {e}"))?,
+        );
+    }
+    let b = batch.ok_or_else(|| "missing fold batch".to_owned())?;
+    let assertion = b
+        .newly_visible
+        .first()
+        .ok_or_else(|| "fold emitted zero permitted assertions".to_owned())?;
     engine
-        .step_assertion_with_context(state, &assertion, &cov, &[], context)
+        .step_assertion_with_context(state, assertion, &b.coverage, &b.clock_bridges, context)
         .map_err(|e| format!("LatentEngine step_assertion_with_context: {e}"))
 }
 
