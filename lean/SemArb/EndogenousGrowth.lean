@@ -432,7 +432,9 @@ inductive OfficeState where
   | bal
   | officeA
   | officeB
-  deriving DecidableEq, Fintype
+  deriving DecidableEq
+
+instance : Fintype OfficeState := derive_fintype% _
 
 /-- Actions available in each office state:
     `arb` (balanced cross-venue arb → 50/50 sends cash to A or B),
@@ -444,7 +446,9 @@ inductive OfficeAction where
   | idle
   | bridge
   | teleport
-  deriving DecidableEq, Fintype
+  deriving DecidableEq
+
+instance : Fintype OfficeAction := derive_fintype% _
 
 lemma sum_officeState (f : OfficeState → ℝ) :
     (∑ s : OfficeState, f s) = f .bal + f .officeA + f .officeB := by
@@ -548,8 +552,9 @@ theorem exploit_endogenous_two_office_teleportation :
   · intro s a
     cases s <;> cases a <;> (simp [sum_officeState]; norm_num)
   · intro μ' hocc'
-    refine semi_markov_weak_duality _ μ' (9 / 200)
-      (fun s => match s with | .bal => 11 / 200 | _ => 0) hocc' ?_
+    have key := semi_markov_weak_duality _ μ' (9 / 200)
+      (fun s => match s with | .bal => 11 / 200 | _ => 0) hocc'
+    apply key
     intro s a
     cases s <;> cases a <;> (simp [sum_officeState]; norm_num)
 
@@ -870,7 +875,7 @@ theorem universal_wealth_causal_telescoping {Θ : Type*} [Fintype Θ]
     rw [Finset.mul_sum]
     refine Finset.sum_congr rfl fun θ _ => ?_
     rw [Fin.prod_univ_castSucc]
-    field_simp [ne_of_gt hprev_pos]; ring
+    field_simp [ne_of_gt hprev_pos]
 
 theorem universal_mixture_log_growth_regret {Θ : Type*} [Fintype Θ]
     (π W : Θ → ℝ)
