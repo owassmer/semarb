@@ -26,7 +26,8 @@ use exact::funding::{
 };
 use exact::num::{Cmp, Q};
 use latent::bundle::WeightBundle;
-use latent::engine::LatentEngine;
+use latent::engine::{LatentEngine, PrimarySourceContext};
+use latent::query::{AnswerEnclosure, LatentAnswer, LatentQuery};
 use latent::state::LatentState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -34,7 +35,8 @@ use tape::receipt::{Clock, Receipt};
 
 use crate::engine::controller::{
     evaluate_certified_cross_venue_pair, hex32, ledger_from_balances, reconcile_live_balances,
-    step_latent_trade_observation, VenueTouch, VerbatimIdenticalPair,
+    step_latent_trade_observation, step_latent_trade_observation_with_context, VenueTouch,
+    VerbatimIdenticalPair,
 };
 use crate::engine::ledger::{format_decimal_q_lossy, parse_decimal_q, DeskLedger};
 use crate::engine::live_order::{
@@ -44,6 +46,41 @@ use crate::engine::live_order::{
 use crate::engine::rows_loader::CanonicalRows;
 
 pub const COINBASE_EXCHANGE_HOST: &str = "api.exchange.coinbase.com";
+
+fn f64_to_f32_total(v: f64) -> f32 {
+    match format!("{v:.6}").parse::<f32>() {
+        Ok(x) if x.is_finite() => x,
+        Ok(_) | Err(_) => 0.0,
+    }
+}
+
+fn usize_to_f64_total(v: usize) -> f64 {
+    match u32::try_from(v) {
+        Ok(u) => f64::from(u),
+        Err(_) => f64::from(u32::MAX),
+    }
+}
+
+fn u64_to_f32_total(v: u64) -> f32 {
+    match format!("{v}").parse::<f32>() {
+        Ok(x) if x.is_finite() => x,
+        Ok(_) | Err(_) => 0.0,
+    }
+}
+
+fn i128_to_f64_total(v: i128) -> f64 {
+    match format!("{v}").parse::<f64>() {
+        Ok(x) if x.is_finite() => x,
+        Ok(_) | Err(_) => 0.0,
+    }
+}
+
+fn u128_to_f64_total(v: u128) -> f64 {
+    match format!("{v}").parse::<f64>() {
+        Ok(x) if x.is_finite() => x,
+        Ok(_) | Err(_) => 1.0,
+    }
+}
 
 /// Runtime configuration for the continuous cross-venue + `Z*` engine.
 #[derive(Clone, Debug)]
@@ -135,6 +172,7 @@ struct KalshiOpen15m {
     ticker: String,
     open_time: String,
     close_time: String,
+    floor_strike: Option<f64>,
     exchange_index: u64,
     best_bid_yes: String,
     best_bid_qty: String,
@@ -202,6 +240,7 @@ fn fetch_kalshi_open_15m(
         .get("exchange_index")
         .and_then(Value::as_u64)
         .ok_or_else(|| format!("Kalshi market {ticker} missing exchange_index"))?;
+    let floor_strike = m.get("floor_strike").and_then(Value::as_f64);
 
     let ob_path = format!("/trade-api/v2/markets/{ticker}/orderbook?depth=3");
     let ob_resp = signers.signed_get(receipt, clock, "kalshi", &ob_path)?;
@@ -217,6 +256,7 @@ fn fetch_kalshi_open_15m(
         ticker: ticker.to_owned(),
         open_time: open_time.to_owned(),
         close_time: close_time.to_owned(),
+        floor_strike,
         exchange_index,
         best_bid_yes: yb,
         best_bid_qty: ybq,
@@ -675,8 +715,8 @@ pub fn run_live_crossvenue_loop(
 
     let engine = LatentEngine::for_off_path_evaluation(bundle.clone());
     let mut z_state = LatentState::empty(
-        bundle.manifest.spec,
-        bundle.manifest.information_term.clone(),
+        bundle.manifest().spec,
+        bundle.manifest().information_term.clone(),
     )
     .map_err(|e| format!("LatentState::empty: {e}"))?;
 
@@ -688,6 +728,7 @@ pub fn run_live_crossvenue_loop(
     let max_unhedged_downside = parse_decimal_q(&cfg.max_unhedged_downside_usd)?;
 
     let mut prev_cb_mid: BTreeMap<String, f64> = BTreeMap::new();
+    let mut cb_history_60s: BTreeMap<String, Vec<(u64, f64)>> = BTreeMap::new();
     let mut active_makers: BTreeMap<String, ActiveMakerLeg> = BTreeMap::new();
 
     let mut cycles: u64 = 0;
@@ -725,6 +766,36 @@ pub fn run_live_crossvenue_loop(
                 _ => 0.0,
             };
             prev_cb_mid.insert(spec.coinbase_product.to_owned(), cb_mid);
+            let hist = cb_history_60s
+                .entry(spec.coinbase_product.to_owned())
+                .or_default();
+            hist.push((cycle_ns, cb_mid));
+            hist.retain(|(t, _)| *t + 60_000_000_000 >= cycle_ns);
+            let avg_60s = {
+                let mut sum = 0.0f64;
+                for &(_, p) in hist.iter() {
+                    sum += p;
+                }
+                sum / usize_to_f64_total(hist.len().max(1))
+            };
+            let realized_vol_bps = if hist.len() >= 2 {
+                let mut sq_sum = 0.0f64;
+                let mut cnt = 0usize;
+                for w in hist.windows(2) {
+                    if w[0].1 > 0.0 {
+                        let r_bps = ((w[1].1 - w[0].1) / w[0].1) * 10_000.0;
+                        sq_sum += r_bps * r_bps;
+                        cnt += 1;
+                    }
+                }
+                if cnt > 0 {
+                    (sq_sum / usize_to_f64_total(cnt)).sqrt()
+                } else {
+                    5.0
+                }
+            } else {
+                5.0
+            };
             let cb_quiet = move_bps <= cfg.coinbase_quiet_bps;
 
             // Step Z* on Coinbase real-time spot observation.
@@ -769,29 +840,125 @@ pub fn run_live_crossvenue_loop(
                 quiet_slices += 1;
             }
 
-            // Step Z* on live Kalshi & PMUS touches.
-            let _ = step_latent_trade_observation(
+            // Step Z* v2 with LIVE PrimarySourceContext (Coinbase/CFB spot + 60s rolling Asian
+            // moneyness vs governing `floor_strike` + `remaining_secs` + cross-venue mid lead)!
+            let k_mid = match (
+                km.best_bid_yes.parse::<f64>(),
+                km.best_ask_yes.parse::<f64>(),
+            ) {
+                (Ok(b), Ok(a)) => 0.5 * (b + a),
+                _ => 0.5,
+            };
+            let p_mid = match (pb.parse::<f64>(), pa.parse::<f64>()) {
+                (Ok(b), Ok(a)) => 0.5 * (b + a),
+                _ => k_mid,
+            };
+            let ps_ctx = {
+                let rem = u64_to_f32_total(secs_to_close);
+                let (avg_m, spot_m, lead_s, z_m) = match km.floor_strike {
+                    Some(strike) if strike > 0.0 && avg_60s > 0.0 => {
+                        let am = ((avg_60s - strike) / strike) * 100.0;
+                        let sm = ((cb_mid - strike) / strike) * 100.0;
+                        let ls = (((cb_mid - avg_60s) / avg_60s) * 10_000.0) / 20.0;
+                        let denom_pct = ((realized_vol_bps.max(1.0) / 100.0)
+                            * (f64::from(rem.max(1.0)) / 60.0).sqrt())
+                        .max(0.01);
+                        let zm = (sm / denom_pct).clamp(-6.0, 6.0);
+                        (
+                            Some(f64_to_f32_total(am)),
+                            Some(f64_to_f32_total(sm)),
+                            Some(f64_to_f32_total(ls)),
+                            Some(f64_to_f32_total(zm)),
+                        )
+                    }
+                    _ => (None, None, None, None),
+                };
+                PrimarySourceContext {
+                    remaining_secs: Some(rem),
+                    avg60s_moneyness_pct: avg_m,
+                    spot_moneyness_pct: spot_m,
+                    spot_minus_avg60s_scaled: lead_s,
+                    z_moneyness: z_m,
+                    realized_vol_bps: Some(f64_to_f32_total(realized_vol_bps)),
+                    asian_60s_window_active: secs_to_close <= 60,
+                    flow_imbalance_30s: 0.0,
+                    price_momentum_30s: 0.0,
+                    pmus_cross_venue_flow: f64_to_f32_total(((p_mid - k_mid) * 10.0).clamp(-3.0, 3.0)),
+                    has_verbatim_rule: true,
+                }
+            };
+            let k_subj = SubjectId::new("kalshi.market", &km.ticker);
+            let k_mid_str = format!("{k_mid:.4}");
+            let _ = step_latent_trade_observation_with_context(
                 &engine,
                 &mut z_state,
-                &SubjectId::new("kalshi.market", &km.ticker),
-                &km.best_bid_yes,
+                &k_subj,
+                &k_mid_str,
                 &km.best_bid_qty,
                 None,
                 cycle_ns,
                 seq_counter,
+                Some(&ps_ctx),
             );
             seq_counter += 1;
-            let _ = step_latent_trade_observation(
+            let p_subj = SubjectId::new("pmus.market", &pmus_slug);
+            let p_mid_str = format!("{p_mid:.4}");
+            let _ = step_latent_trade_observation_with_context(
                 &engine,
                 &mut z_state,
-                &SubjectId::new("pmus.market", &pmus_slug),
-                &pb,
+                &p_subj,
+                &p_mid_str,
                 &pbq,
                 None,
                 cycle_ns,
                 seq_counter,
+                Some(&ps_ctx),
             );
             seq_counter += 1;
+
+            // Emit non-disturbing Z* v2 probability read for live shadow OOS scoring!
+            let zstar_p_yes: Option<f64> = match engine.read(
+                &z_state,
+                &LatentQuery::CredalDistribution {
+                    scope_id: format!("live:{}", km.ticker),
+                    subject: k_subj,
+                    kl_certificate: None,
+                },
+                None,
+                &AnswerEnclosure::UnboundedOpen,
+            ) {
+                Ok(r) => match r.raw_learned {
+                    LatentAnswer::CredalProbability { point_p_yes, .. } => {
+                        Some(i128_to_f64_total(point_p_yes.num()) / u128_to_f64_total(point_p_yes.den().max(1)))
+                    }
+                    LatentAnswer::Scalar(_)
+                    | LatentAnswer::CashCorrespondence(_)
+                    | LatentAnswer::Continuation { .. }
+                    | LatentAnswer::MoveValue(_)
+                    | LatentAnswer::JointScopeAssessment { .. }
+                    | LatentAnswer::Proposal(_) => None,
+                },
+                Err(_) => None,
+            };
+            if let Some(zp) = zstar_p_yes {
+                log_event(&serde_json::json!({
+                    "ts_ns": cycle_ns,
+                    "kind": "zstar_v2_live_slice",
+                    "asset": spec.asset,
+                    "kalshi_ticker": km.ticker,
+                    "pmus_slug": pmus_slug,
+                    "floor_strike": km.floor_strike,
+                    "cb_mid": cb_mid,
+                    "cb_avg_60s": avg_60s,
+                    "cb_move_bps": move_bps,
+                    "kalshi_bid": km.best_bid_yes,
+                    "kalshi_ask": km.best_ask_yes,
+                    "pmus_bid": pb,
+                    "pmus_ask": pa,
+                    "zstar_p_yes": zp,
+                    "secs_to_close": secs_to_close,
+                }));
+            }
 
             let pair = VerbatimIdenticalPair {
                 pair_id: format!("{}:{}<->{}", spec.asset, km.ticker, pmus_slug),
@@ -1165,7 +1332,7 @@ pub fn run_live_crossvenue_loop(
             "paper_crossvenue".to_owned()
         },
         rows_version_sha256: hex32(rows.version_digest),
-        bundle_digest_sha256: hex32(bundle.bundle_digest),
+        bundle_digest_sha256: hex32(bundle.bundle_digest()),
         cycles_completed: cycles,
         slices_observed,
         quiet_slices,

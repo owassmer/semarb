@@ -18,7 +18,7 @@ use exact::certificate::{check_binary_kl_risk_budget, check_certified_floor, Che
 use exact::funding::{fee_and_worst_prefix, FeeSchedule, Side};
 use exact::num::{Cmp, Q};
 use latent::bundle::WeightBundle;
-use latent::engine::LatentEngine;
+use latent::engine::{LatentEngine, PrimarySourceContext};
 use latent::query::{AnswerEnclosure, LatentAnswer, LatentQuery};
 use latent::state::LatentState;
 use serde::{Deserialize, Serialize};
@@ -93,7 +93,7 @@ pub fn load_verified_weight_bundle(bundle_dir: &Path) -> Result<WeightBundle, St
 /// Computes exact conservative rational upper bound `d` satisfying `2 * d^2 >= rho` via exact
 /// `exact::num::Mag` arithmetic and binary search over `10_000`ths (ZERO floats, ZERO saturation).
 pub fn verified_bundle_pinsker_d(bundle: &WeightBundle) -> Result<Q, String> {
-    for cal in &bundle.manifest.calibration {
+    for cal in &bundle.manifest().calibration {
         if let Some(cert) = &cal.kl_certificate {
             let num_u = u128::try_from(cert.kl_radius_upper_rho.num().max(0))
                 .map_err(|_| "negative rho num")?;
@@ -371,7 +371,7 @@ pub fn evaluate_zstar_risk_budgeted_quote(
     let pinsker_d = verified_bundle_pinsker_d(engine.bundle())?;
     let kl_cert = engine
         .bundle()
-        .manifest
+        .manifest()
         .calibration
         .iter()
         .find_map(|c| c.kl_certificate.clone());
@@ -532,6 +532,33 @@ pub fn step_latent_trade_observation(
     wall_ns: u64,
     step_idx: u64,
 ) -> Result<(), String> {
+    step_latent_trade_observation_with_context(
+        engine,
+        state,
+        subject,
+        price_str,
+        size_str,
+        aggressor_side,
+        wall_ns,
+        step_idx,
+        None,
+    )
+}
+
+/// Feed one decoded price observation with live [`PrimarySourceContext`] (60s Asian moneyness,
+/// spot lead, realized vol, remaining time-to-close, cross-venue flow) into `LatentEngine` (`Z*` v2).
+#[allow(clippy::too_many_arguments)]
+pub fn step_latent_trade_observation_with_context(
+    engine: &LatentEngine,
+    state: &mut LatentState,
+    subject: &SubjectId,
+    price_str: &str,
+    size_str: &str,
+    aggressor_side: Option<String>,
+    wall_ns: u64,
+    step_idx: u64,
+    context: Option<&PrimarySourceContext>,
+) -> Result<(), String> {
     let price = parse_exact_rat_dec(price_str)
         .ok_or_else(|| format!("bad price decimal {price_str:?}"))?;
     let size =
@@ -569,8 +596,8 @@ pub fn step_latent_trade_observation(
         streams: Vec::new(),
     };
     engine
-        .step_assertion(state, &assertion, &cov, &[])
-        .map_err(|e| format!("LatentEngine step_assertion: {e}"))
+        .step_assertion_with_context(state, &assertion, &cov, &[], context)
+        .map_err(|e| format!("LatentEngine step_assertion_with_context: {e}"))
 }
 
 /// Summary JSON emitted by `desk engine` CLI runs (`check-bundle`, `reconcile`, `paper`, `live`).
@@ -607,8 +634,8 @@ pub fn run_cross_venue_cycle(
     let t0 = MonoInstant::now();
     let engine = LatentEngine::for_off_path_evaluation(bundle.clone());
     let mut z_state = LatentState::empty(
-        bundle.manifest.spec,
-        bundle.manifest.information_term.clone(),
+        bundle.manifest().spec,
+        bundle.manifest().information_term.clone(),
     )
     .map_err(|e| format!("LatentState::empty: {e}"))?;
 
@@ -679,7 +706,7 @@ pub fn run_cross_venue_cycle(
     Ok(EngineRunReport {
         mode: mode.to_owned(),
         rows_version_sha256: hex32(rows.version_digest),
-        bundle_digest_sha256: hex32(bundle.bundle_digest),
+        bundle_digest_sha256: hex32(bundle.bundle_digest()),
         accounts_free_cash_usd,
         realized_pnl_usd: format_decimal_q_lossy(&ledger.total_realized_pnl(), 6),
         total_fees_usd: format_decimal_q_lossy(&ledger.total_fees_paid(), 6),

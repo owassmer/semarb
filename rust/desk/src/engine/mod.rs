@@ -59,12 +59,12 @@ pub fn cli_check_bundle(bundle_dir: &Path) -> ExitCode {
             };
             let out = serde_json::json!({
                 "status": "ok",
-                "model_id": bundle.manifest.model_id,
-                "architecture_version": bundle.manifest.architecture_version,
-                "bundle_digest": hex32(bundle.bundle_digest),
-                "weights_sha256": hex32(bundle.manifest.weights_sha256),
-                "tensor_count": bundle.manifest.tensors.len(),
-                "calibration_entries": bundle.manifest.calibration.len(),
+                "model_id": bundle.manifest().model_id,
+                "architecture_version": bundle.manifest().architecture_version,
+                "bundle_digest": hex32(bundle.bundle_digest()),
+                "weights_sha256": hex32(bundle.manifest().weights_sha256),
+                "tensor_count": bundle.manifest().tensors.len(),
+                "calibration_entries": bundle.manifest().calibration.len(),
                 "verified_pinsker_outer_d": pinsker,
             });
             if let Ok(s) = serde_json::to_string_pretty(&out) {

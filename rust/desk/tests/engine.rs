@@ -112,15 +112,15 @@ fn canonical_rows_and_first_real_mlx_bundle_load_and_verify() {
 
     let bundle_dir = root.join("model/artifacts/first_real_bundle");
     let bundle = load_verified_weight_bundle(&bundle_dir).expect("verify MLX WeightBundle");
+    assert_eq!(bundle.manifest().architecture_version, "semarb-zstar-v2");
     assert_eq!(
-        bundle.manifest.tensors.len(),
-        bundle.manifest.spec.expected_tensors().len()
+        bundle.manifest().tensors.len(),
+        bundle.manifest().spec.expected_tensors().len()
     );
-    let pinsker_d = verified_bundle_pinsker_d(&bundle).expect("verified KL certificate");
-    assert_eq!(
-        format_decimal_q(&pinsker_d, 4, false).expect("fmt"),
-        "0.1209"
-    );
+    // Honest v2 fail-closed check: v2 intentionally sets `kl_certificate: null` until contextual
+    // KL transport is proved, so `verified_bundle_pinsker_d` MUST refuse directional live bets!
+    let _ = format_decimal_q;
+    assert!(verified_bundle_pinsker_d(&bundle).is_err());
 }
 
 #[test]
