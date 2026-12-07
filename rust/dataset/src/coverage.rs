@@ -24,6 +24,46 @@ use tape::record::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CoverageClaimId(pub u64);
 
+/// Typed entry projection licensed by a coverage statement (`World/Evidence.lean` `ProjectionSpec`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectionSpec {
+    pub projection_id: String,
+    pub fields: Vec<String>,
+}
+
+/// Valid-time window covered by a coverage statement (`World/Evidence.lean` `TimeWindow`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeWindow {
+    pub start_wall_ns: u64,
+    pub end_wall_ns: u64,
+}
+
+/// Structured checkpoint and sequence continuity evidence (`World/Evidence.lean` `CheckpointEvidence`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointEvidence {
+    pub checkpoint_seq: Seq,
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub frames_observed: u64,
+    pub breaks: u64,
+    pub unsequenced_frames: u64,
+    pub sequence_law_ref: String,
+}
+
+impl CheckpointEvidence {
+    /// True iff this checkpoint + sequence span licenses whole post-checkpoint continuity:
+    /// zero breaks, zero unsequenced frames, and exact span count match.
+    pub fn licenses_whole(&self) -> bool {
+        if self.frames_observed == 0 || self.breaks != 0 || self.unsequenced_frames != 0 {
+            return false;
+        }
+        self.last_seq
+            .checked_sub(self.first_seq)
+            .and_then(|d| d.checked_add(1))
+            == Some(self.frames_observed)
+    }
+}
+
 /// What subset of subjects/events a stream's keep rule retains (orthogonal to continuity!).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeepClass {
@@ -49,7 +89,8 @@ pub enum KeepClass {
     Unstated,
 }
 
-/// Sequence-number observation across a subscription epoch (`[first, last, frames, breaks]`).
+/// Sequence-number observation across a subscription epoch (`[first, last, frames, breaks]`)
+/// bound explicitly to the tape-ordinal interval `[covered_from_seq, covered_to_seq)` it covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SequenceSpanReport {
     pub subscription_id: u64,
@@ -59,18 +100,24 @@ pub struct SequenceSpanReport {
     /// Number of adjacent observations where `seq != prev + 1` (`None` for PID `33610` 3-tuples!).
     pub breaks: Option<u64>,
     pub unsequenced_frames: u64,
+    /// Tape ordinal interval `[covered_from_seq, covered_to_seq)` actually spanned by these frames.
+    pub covered_from_seq: Seq,
+    pub covered_to_seq: Seq,
 }
 
 /// Positive MECE proof state of frame continuity on one stream epoch (§4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContinuityProof {
-    /// Proven contiguous: `breaks == Some(0)`, `unsequenced == 0`, `last - first + 1 == frames`,
-    /// backed by a sourced sequence law for this channel.
+    /// Proven contiguous strictly over `[covered_from_seq, covered_to_seq)`: `breaks == Some(0)`,
+    /// `unsequenced == 0`, `last - first + 1 == frames`, backed by a sourced sequence law.
     ContiguousSequence {
         sequence_law_ref: String,
+        subscription_id: u64,
         first_seq: u64,
         last_seq: u64,
         frames_observed: u64,
+        covered_from_seq: Seq,
+        covered_to_seq: Seq,
     },
     /// Sequence span lacked a `breaks` counter (e.g. PID `33610` 3-tuple `[first, last, frames]`):
     /// a lost frame paired with a duplicate frame produces the same span and count (`sierra`).
@@ -102,7 +149,7 @@ pub fn classify_sequence_span(
     report: SequenceSpanReport,
     sequence_law_ref: impl Into<String>,
 ) -> ContinuityProof {
-    if report.frames_observed == 0 {
+    if report.frames_observed == 0 || report.covered_to_seq <= report.covered_from_seq {
         return ContinuityProof::GapOrDuplicateDetected {
             breaks: 0,
             unsequenced_frames: report.unsequenced_frames,
@@ -124,8 +171,6 @@ pub fn classify_sequence_span(
                     span_delta_mismatch: !span_matches,
                 }
             } else {
-                // Even when `last - first + 1 == frames`, without `breaks` a drop + duplicate
-                // produces identical `(first, last, frames)`.
                 ContinuityProof::UnverifiedBreaks {
                     first_seq: report.first_seq,
                     last_seq: report.last_seq,
@@ -136,9 +181,12 @@ pub fn classify_sequence_span(
         Some(0) if span_matches && report.unsequenced_frames == 0 => {
             ContinuityProof::ContiguousSequence {
                 sequence_law_ref: sequence_law_ref.into(),
+                subscription_id: report.subscription_id,
                 first_seq: report.first_seq,
                 last_seq: report.last_seq,
                 frames_observed: report.frames_observed,
+                covered_from_seq: report.covered_from_seq,
+                covered_to_seq: report.covered_to_seq,
             }
         }
         Some(breaks) => ContinuityProof::GapOrDuplicateDetected {
@@ -374,9 +422,16 @@ impl CoverageState {
         }
     }
 
-    /// True iff `stream` has zero `tape/held` backpressure events AND unbroken coverage over
-    /// `[from_seq, to_seq)` (refusing to treat capture holes or unattested imports as whole!).
+    /// True iff `stream` has zero `tape/held` backpressure events inside `[from_seq, to_seq)` AND
+    /// unbroken attested continuity whose covered tape interval actually spans `[from_seq, to_seq)`
+    /// within the folded tape (`to_seq <= self.tape_cut.next`).
+    ///
+    /// A one-frame report over `[2..3)` or a 4-record tape can NEVER certify `[2..100)`, and a
+    /// later clean span NEVER erases an earlier `tape/held` hole inside `[from_seq, to_seq)`.
     pub fn stream_covers_unbroken(&self, stream: StreamId, from_seq: Seq, to_seq: Seq) -> bool {
+        if to_seq <= from_seq || to_seq > self.tape_cut.next {
+            return false;
+        }
         let Some(cov) = self.streams.get(&stream) else {
             return false;
         };
@@ -385,6 +440,11 @@ impl CoverageState {
         }
         if let Some((end_seq, _, _)) = &cov.ended {
             if *end_seq < to_seq {
+                return false;
+            }
+        }
+        if let Some(held) = self.held_events_by_run.get(&cov.run_id) {
+            if held.iter().any(|&s| s >= from_seq && s < to_seq) {
                 return false;
             }
         }
@@ -400,7 +460,11 @@ impl CoverageState {
             } => return false,
         }
         match &cov.continuity {
-            ContinuityProof::ContiguousSequence { .. } => true,
+            ContinuityProof::ContiguousSequence {
+                covered_from_seq,
+                covered_to_seq,
+                ..
+            } => *covered_from_seq <= from_seq && to_seq <= *covered_to_seq,
             ContinuityProof::UnverifiedBreaks { .. }
             | ContinuityProof::GapOrDuplicateDetected { .. }
             | ContinuityProof::UnnumberedChannel { .. }

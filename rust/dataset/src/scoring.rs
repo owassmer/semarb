@@ -4,16 +4,17 @@
 //!    revealed cohort AND exact population censoring brackets `[s / n, (s + m) / n]` over the full
 //!    eligible denominator `n = revealed + missing`, preserving shared-outcome cluster counts.
 //! 2. **Claim B ([`EscrowEProcess`]):** Escrow-grounded anytime e-process wealth (`ESREscrowState`
-//!    / `FundedTicketLedger` semantics) in exact rationals, enforcing nonnegative free capital and
-//!    exact conditional supermartingale verification `E_P[factor | F_t] <= 1` over every null law
-//!    in the joint filtration — explicitly rejecting `sierra`'s selective-refund (`3/2`) and
-//!    correlated-product (`2`) witnesses.
+//!    / `FundedTicketLedger` semantics) in exact rationals. Every opened ticket commits to one
+//!    predictable [`PayoffSchedule`] (outcome → exact settled factor + disclosure/refund rule),
+//!    verified at opening against every null law in the joint filtration. Settlement takes ONLY
+//!    the observed outcome key and applies the ticket's committed factor — making arbitrary
+//!    caller-substituted multipliers impossible by construction!
 //! 3. **Claim C ([`EconomicAssessment`]):** Keeper-tied economic assessment carrying explicit
 //!    [`EvidenceGrade`] (realized keeper cash vs. causal replay vs. modeled), deduplicated
 //!    executable depth, fees, incomplete-trade losses, funding obligations, capital recovery, and
 //!    named published-price baselines.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use tape::record::Cut;
 
@@ -78,8 +79,26 @@ pub fn score_proper_population(
     let mut missing_min_brier_sum = ExactRat::ZERO;
     let mut missing_max_brier_sum = ExactRat::ZERO;
     let mut cluster_counts: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut seen_posings: BTreeSet<PosingId> = BTreeSet::new();
+    let mut seen_forecasts: BTreeSet<ForecastId> = BTreeSet::new();
 
     for u in units {
+        if !seen_posings.insert(u.posing_id) {
+            return Err(DatasetError::ScoringViolation {
+                detail: format!(
+                    "duplicate posing {} in eligible scoring population",
+                    u.posing_id.0
+                ),
+            });
+        }
+        if !seen_forecasts.insert(u.forecast_id) {
+            return Err(DatasetError::ScoringViolation {
+                detail: format!(
+                    "duplicate forecast {} in eligible scoring population",
+                    u.forecast_id.0
+                ),
+            });
+        }
         if u.issued_prob < ExactRat::ZERO || u.issued_prob > ExactRat::ONE {
             return Err(DatasetError::ScoringViolation {
                 detail: format!(
@@ -112,13 +131,10 @@ pub fn score_proper_population(
             }
             None => {
                 missing_n += 1;
-                // Best possible completion in [0, 1] has y = p -> Brier = 0;
-                // worst possible completion in [0, 1] is at y = 0 or y = 1.
                 let b0 = u.issued_prob.checked_mul(u.issued_prob)?;
                 let one_minus_p = ExactRat::ONE.checked_sub(u.issued_prob)?;
                 let b1 = one_minus_p.checked_mul(one_minus_p)?;
                 let worst = if b0 >= b1 { b0 } else { b1 };
-                // `missing_min_brier_sum` stays + 0 for continuous [0,1] outcomes.
                 missing_min_brier_sum = missing_min_brier_sum.checked_add(ExactRat::ZERO)?;
                 missing_max_brier_sum = missing_max_brier_sum.checked_add(worst)?;
             }
@@ -155,18 +171,109 @@ pub fn score_proper_population(
 }
 
 // =================================================================================================
-// Claim B: Escrow-grounded anytime e-process wealth (ESREscrowState / FundedTicketLedger)
+// Claim B: Schedule-bound Escrow-grounded Anytime E-Process (ESREscrowState / FundedTicketLedger)
 // =================================================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TicketId(pub u64);
 
-/// One joint state of a discrete null law `(prob, factor_when_applied)` in the common filtration.
+/// Predictable payoff and unrevealed-disclosure rule committed at ticket opening for one outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutcomePayoffRule {
+    /// Nonnegative multiplicative payout factor applied when this outcome is revealed.
+    pub settled_factor: ExactRat,
+    /// Multiplicative factor applied if this outcome is NOT revealed (typically `0` = forfeited, or
+    /// `1` = refunded ONLY when proved valid under every joint null law at opening!).
+    pub unrevealed_factor: ExactRat,
+}
+
+/// Complete predictable payoff & disclosure map bound immutably to an open escrow ticket.
 ///
-/// For a single ticket with selective refund on non-revelation (`R in {0,1}`):
-/// `effective_factor = if R == 1 { B } else { 1 }` (i.e. `1 + R * (B - 1)`).
-/// For concurrent tickets sharing an outcome (`Y_1 = Y_2`):
-/// `effective_factor = joint_product_or_portfolio_return`.
+/// Settlement looks up the observed outcome strictly in this schedule — the settlement caller
+/// CANNOT supply an arbitrary multiplier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PayoffSchedule {
+    pub outcomes: BTreeMap<String, OutcomePayoffRule>,
+}
+
+impl PayoffSchedule {
+    pub fn new(outcomes: BTreeMap<String, OutcomePayoffRule>) -> Result<Self, DatasetError> {
+        if outcomes.is_empty() {
+            return Err(DatasetError::ScoringViolation {
+                detail: "payoff schedule must specify at least one outcome".to_owned(),
+            });
+        }
+        for (k, rule) in &outcomes {
+            if rule.settled_factor.is_negative() || rule.unrevealed_factor.is_negative() {
+                return Err(DatasetError::ScoringViolation {
+                    detail: format!(
+                        "outcome `{k}` has negative factor (settled={}, unrevealed={})",
+                        rule.settled_factor, rule.unrevealed_factor
+                    ),
+                });
+            }
+        }
+        Ok(PayoffSchedule { outcomes })
+    }
+
+    /// True iff EVERY outcome in the schedule was verified with `unrevealed_factor == 1` (refund).
+    pub fn permits_unconditional_refund(&self) -> bool {
+        self.outcomes
+            .values()
+            .all(|r| r.unrevealed_factor == ExactRat::ONE)
+    }
+
+    /// Look up the committed settled factor for `observed_outcome`.
+    pub fn settled_factor_for(&self, observed_outcome: &str) -> Result<ExactRat, DatasetError> {
+        self.outcomes
+            .get(observed_outcome)
+            .map(|r| r.settled_factor)
+            .ok_or_else(|| DatasetError::ScoringViolation {
+                detail: format!(
+                    "observed outcome `{observed_outcome}` is not committed in ticket's opening PayoffSchedule"
+                ),
+            })
+    }
+
+    /// Effective factor realized in joint state `(outcome_key, revealed)`.
+    pub fn effective_factor(
+        &self,
+        outcome_key: &str,
+        revealed: bool,
+    ) -> Result<ExactRat, DatasetError> {
+        let Some(rule) = self.outcomes.get(outcome_key) else {
+            return Err(DatasetError::ScoringViolation {
+                detail: format!(
+                    "null-law atom references outcome `{outcome_key}` absent from PayoffSchedule"
+                ),
+            });
+        };
+        Ok(if revealed {
+            rule.settled_factor
+        } else {
+            rule.unrevealed_factor
+        })
+    }
+}
+
+/// One atom `(outcome_key, revealed, probability)` of a null law in the filtration, whose
+/// effective factor is derived directly from the committed [`PayoffSchedule`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleNullAtom {
+    pub outcome_key: String,
+    pub revealed: bool,
+    pub probability: ExactRat,
+}
+
+/// One null law over `(outcome, revelation)` verified directly against a ticket's [`PayoffSchedule`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleNullLaw {
+    pub null_law_name: String,
+    pub atoms: Vec<ScheduleNullAtom>,
+}
+
+/// One joint state of a discrete multi-ticket null law `(prob, effective_factor)` in the common
+/// filtration (used to check concurrent coupled tickets such as correlated-product witnesses).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JointNullAtom {
     pub state_label: String,
@@ -175,7 +282,7 @@ pub struct JointNullAtom {
     pub effective_factor: ExactRat,
 }
 
-/// One null law in the filtration against which Ville's inequality must hold (`E_P[factor] <= 1`).
+/// One joint null law in the filtration against which Ville's inequality must hold (`E_P[factor] <= 1`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NullLawCheck {
     pub null_law_name: String,
@@ -184,10 +291,6 @@ pub struct NullLawCheck {
 
 /// Verify exact nonnegative supermartingale premise (`sum(p) == 1`, every `factor >= 0`, and
 /// `E_P[factor] <= 1`) across every null law in `null_laws`.
-///
-/// Directly catches both of `sierra`'s witnesses from `2026-12-07-dataset-fold.md` §5:
-/// - Selective refund (`Y ~ Bern(1/2)`, `B = 2Y`, `R = Y` -> `E[1 + R(B-1)] = 3/2 > 1`);
-/// - Correlated product (`Y_1 = Y_2 ~ Bern(1/2)`, factors `2Y_1` & `2Y_2` -> `E[4 Y_1 Y_2] = 2 > 1`).
 pub fn verify_supermartingale_null_laws(null_laws: &[NullLawCheck]) -> Result<(), DatasetError> {
     if null_laws.is_empty() {
         return Err(DatasetError::ScoringViolation {
@@ -243,13 +346,48 @@ pub fn verify_supermartingale_null_laws(null_laws: &[NullLawCheck]) -> Result<()
     Ok(())
 }
 
-/// An open escrowed ticket awaiting settlement or verified refund.
+/// Derive exact [`NullLawCheck`]s directly from a committed [`PayoffSchedule`] and verify
+/// `E_P[effective_factor(schedule)] <= 1` across every null law in `null_laws`.
+pub fn verify_schedule_under_null_laws(
+    schedule: &PayoffSchedule,
+    null_laws: &[ScheduleNullLaw],
+) -> Result<(), DatasetError> {
+    if null_laws.is_empty() {
+        return Err(DatasetError::ScoringViolation {
+            detail: "ticket opening requires at least one null law over its PayoffSchedule"
+                .to_owned(),
+        });
+    }
+    let mut derived = Vec::with_capacity(null_laws.len());
+    for law in null_laws {
+        let mut atoms = Vec::with_capacity(law.atoms.len());
+        for a in &law.atoms {
+            let factor = schedule.effective_factor(&a.outcome_key, a.revealed)?;
+            atoms.push(JointNullAtom {
+                state_label: format!("{}(revealed={})", a.outcome_key, a.revealed),
+                probability: a.probability,
+                effective_factor: factor,
+            });
+        }
+        derived.push(NullLawCheck {
+            null_law_name: law.null_law_name.clone(),
+            atoms,
+        });
+    }
+    verify_supermartingale_null_laws(&derived)
+}
+
+/// An open escrowed ticket immutably bound to the [`PayoffSchedule`] verified at opening.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenEscrowTicket {
     pub id: TicketId,
     pub posing_id: PosingId,
     pub opened_cut: Cut,
     pub escrowed_stake: ExactRat,
+    /// Committed predictable payoff & disclosure map checked at opening.
+    pub schedule: PayoffSchedule,
+    /// Names of the null laws verified at opening.
+    pub verified_null_laws: Vec<String>,
 }
 
 /// Settled or refunded ticket record retained in the escrow ledger.
@@ -258,6 +396,8 @@ pub enum TicketResolution {
     Settled {
         ticket_id: TicketId,
         settled_cut: Cut,
+        observed_outcome: String,
+        applied_factor: ExactRat,
         stake: ExactRat,
         payout: ExactRat,
     },
@@ -276,6 +416,16 @@ pub struct EscrowEProcess {
     pub free_wealth: ExactRat,
     pub open_tickets: BTreeMap<TicketId, OpenEscrowTicket>,
     pub resolutions: Vec<TicketResolution>,
+}
+
+/// Parameters for opening a schedule-bound escrowed ticket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TicketOpening {
+    pub id: TicketId,
+    pub posing_id: PosingId,
+    pub opened_cut: Cut,
+    pub stake: ExactRat,
+    pub schedule: PayoffSchedule,
 }
 
 impl EscrowEProcess {
@@ -302,63 +452,67 @@ impl EscrowEProcess {
         Ok(total)
     }
 
-    /// Open a predictable ticket by reserving `stake <= free_wealth` into escrow, after verifying
-    /// the joint filtration's supermartingale null laws (including any concurrent open tickets!).
+    /// Open a predictable ticket by reserving `opening.stake <= free_wealth` into escrow and
+    /// binding it immutably to `opening.schedule`, verified directly against `schedule_null_laws`
+    /// (and any joint concurrent-ticket checks in `joint_portfolio_null_laws`).
     pub fn open_ticket(
         &mut self,
-        id: TicketId,
-        posing_id: PosingId,
-        opened_cut: Cut,
-        stake: ExactRat,
-        joint_null_laws: &[NullLawCheck],
+        opening: TicketOpening,
+        schedule_null_laws: &[ScheduleNullLaw],
+        joint_portfolio_null_laws: Option<&[NullLawCheck]>,
     ) -> Result<(), DatasetError> {
-        if self.open_tickets.contains_key(&id) {
+        if self.open_tickets.contains_key(&opening.id) {
             return Err(DatasetError::ScoringViolation {
-                detail: format!("ticket {} already open", id.0),
+                detail: format!("ticket {} already open", opening.id.0),
             });
         }
-        if stake.is_negative() || stake.is_zero() {
-            return Err(DatasetError::ScoringViolation {
-                detail: format!("ticket {} stake must be positive, got {stake}", id.0),
-            });
-        }
-        if stake > self.free_wealth {
+        if opening.stake.is_negative() || opening.stake.is_zero() {
             return Err(DatasetError::ScoringViolation {
                 detail: format!(
-                    "ticket {} stake {stake} exceeds free wealth {} (nonnegative capital violated)",
-                    id.0, self.free_wealth
+                    "ticket {} stake must be positive, got {}",
+                    opening.id.0, opening.stake
                 ),
             });
         }
-        verify_supermartingale_null_laws(joint_null_laws)?;
-        self.free_wealth = self.free_wealth.checked_sub(stake)?;
+        if opening.stake > self.free_wealth {
+            return Err(DatasetError::ScoringViolation {
+                detail: format!(
+                    "ticket {} stake {} exceeds free wealth {} (nonnegative capital violated)",
+                    opening.id.0, opening.stake, self.free_wealth
+                ),
+            });
+        }
+        verify_schedule_under_null_laws(&opening.schedule, schedule_null_laws)?;
+        if let Some(joint) = joint_portfolio_null_laws {
+            verify_supermartingale_null_laws(joint)?;
+        }
+        let verified_null_laws: Vec<String> = schedule_null_laws
+            .iter()
+            .map(|l| l.null_law_name.clone())
+            .collect();
+        self.free_wealth = self.free_wealth.checked_sub(opening.stake)?;
         self.open_tickets.insert(
-            id,
+            opening.id,
             OpenEscrowTicket {
-                id,
-                posing_id,
-                opened_cut,
-                escrowed_stake: stake,
+                id: opening.id,
+                posing_id: opening.posing_id,
+                opened_cut: opening.opened_cut,
+                escrowed_stake: opening.stake,
+                schedule: opening.schedule,
+                verified_null_laws,
             },
         );
         Ok(())
     }
 
-    /// Settle an open ticket with realized nonnegative `factor` (`payout = stake * factor`).
+    /// Settle an open ticket strictly by looking up `observed_outcome` in the ticket's committed
+    /// opening [`PayoffSchedule`]. The settlement caller CANNOT supply an arbitrary multiplier.
     pub fn settle_ticket(
         &mut self,
         id: TicketId,
         settled_cut: Cut,
-        realized_factor: ExactRat,
+        observed_outcome: &str,
     ) -> Result<ExactRat, DatasetError> {
-        if realized_factor.is_negative() {
-            return Err(DatasetError::ScoringViolation {
-                detail: format!(
-                    "ticket {} realized factor {realized_factor} is negative",
-                    id.0
-                ),
-            });
-        }
         let Some(ticket) = self.open_tickets.remove(&id) else {
             return Err(DatasetError::ScoringViolation {
                 detail: format!("cannot settle unknown or already closed ticket {}", id.0),
@@ -370,27 +524,34 @@ impl EscrowEProcess {
                 detail: format!("ticket {} settled_cut precedes opened_cut", id.0),
             });
         }
-        let payout = ticket.escrowed_stake.checked_mul(realized_factor)?;
+        let factor = match ticket.schedule.settled_factor_for(observed_outcome) {
+            Ok(f) => f,
+            Err(err) => {
+                self.open_tickets.insert(id, ticket);
+                return Err(err);
+            }
+        };
+        let payout = ticket.escrowed_stake.checked_mul(factor)?;
         self.free_wealth = self.free_wealth.checked_add(payout)?;
         self.resolutions.push(TicketResolution::Settled {
             ticket_id: id,
             settled_cut,
+            observed_outcome: observed_outcome.to_owned(),
+            applied_factor: factor,
             stake: ticket.escrowed_stake,
             payout,
         });
         Ok(payout)
     }
 
-    /// Refund an open ticket ONLY after proving the conditional refund drift premise in the joint
-    /// filtration (`verify_supermartingale_null_laws(refund_null_laws)`).
+    /// Refund an open ticket ONLY if its committed opening [`PayoffSchedule`] already proved
+    /// unconditional refund (`unrevealed_factor == 1` across every outcome under every null law!).
     pub fn refund_ticket(
         &mut self,
         id: TicketId,
         refunded_cut: Cut,
-        refund_null_laws: &[NullLawCheck],
         justification: impl Into<String>,
     ) -> Result<(), DatasetError> {
-        verify_supermartingale_null_laws(refund_null_laws)?;
         let Some(ticket) = self.open_tickets.remove(&id) else {
             return Err(DatasetError::ScoringViolation {
                 detail: format!("cannot refund unknown or already closed ticket {}", id.0),
@@ -400,6 +561,15 @@ impl EscrowEProcess {
             self.open_tickets.insert(id, ticket);
             return Err(DatasetError::CutViolation {
                 detail: format!("ticket {} refunded_cut precedes opened_cut", id.0),
+            });
+        }
+        if !ticket.schedule.permits_unconditional_refund() {
+            self.open_tickets.insert(id, ticket);
+            return Err(DatasetError::ScoringViolation {
+                detail: format!(
+                    "ticket {} opening PayoffSchedule did not prove unrevealed_factor == 1 across all outcomes; refund refused",
+                    id.0
+                ),
             });
         }
         self.free_wealth = self.free_wealth.checked_add(ticket.escrowed_stake)?;

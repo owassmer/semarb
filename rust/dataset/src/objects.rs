@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 
-use tape::record::{Cut, Digest, Seq};
+use tape::record::{Cut, Digest, Seq, Stamp, What};
 
 use crate::clock::{Instant, TemporalOrder};
 use crate::coverage::CoverageClaimId;
@@ -300,10 +300,15 @@ pub struct Assessment {
 /// Immutable cut-indexed dataset binding its reconstruction inputs (`2026-12-07-dataset-fold.md` §2).
 ///
 /// Holds references (`Cut`, `Seq`) to tape evidence — never copies raw payloads into feature rows.
+/// Maintains an authenticated cut chain (`cut_history: BTreeMap<Seq, Digest>`) so every posing,
+/// forecast, and assessment cut is authenticated along one tape prefix: two distinct digests at
+/// the same ordinal are impossible by construction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dataset {
     /// The tape cut through which this dataset has been folded.
     pub tape_cut: Cut,
+    /// Authenticated history of `(Seq -> Digest)` along this tape's single prefix chain.
+    cut_history: BTreeMap<Seq, Digest>,
     /// Digest binding the sourced rows / evaluator version used.
     pub evaluator_version_digest: Digest,
     /// Digest binding the posing rule set.
@@ -318,14 +323,18 @@ pub struct Dataset {
 }
 
 impl Dataset {
+    /// Create a fresh dataset anchored at `Cut::empty()` (record 0).
     pub fn new(
-        tape_cut: Cut,
         evaluator_version_digest: Digest,
         posing_rule_digest: Digest,
         projection_digest: Digest,
     ) -> Self {
+        let empty = Cut::empty();
+        let mut cut_history = BTreeMap::new();
+        cut_history.insert(empty.next, empty.digest);
         Dataset {
-            tape_cut,
+            tape_cut: empty,
+            cut_history,
             evaluator_version_digest,
             posing_rule_digest,
             projection_digest,
@@ -336,30 +345,98 @@ impl Dataset {
         }
     }
 
-    /// Advance the dataset's tape cut monotonically.
-    pub fn advance_cut(&mut self, new_cut: Cut) -> Result<(), DatasetError> {
-        if new_cut.next < self.tape_cut.next {
-            return Err(DatasetError::CutViolation {
-                detail: format!(
-                    "cannot regress dataset tape cut from {} to {}",
-                    self.tape_cut.next.0, new_cut.next.0
-                ),
-            });
+    /// Pure read-only preview of `step_authenticated_cut` without mutating `self`.
+    pub fn preview_step_authenticated_cut(
+        &self,
+        at: Stamp,
+        what: &What,
+    ) -> Result<Cut, DatasetError> {
+        self.tape_cut
+            .after(at, what)
+            .ok_or_else(|| DatasetError::CutViolation {
+                detail: "tape sequence space exhausted".to_owned(),
+            })
+    }
+
+    /// Pure read-only validation of a batch of posings that will be inserted immediately after
+    /// advancing the authenticated cut to `next_cut` (enables O(log N) atomic `Fold::step_record`
+    /// with zero `Dataset` cloning).
+    pub fn validate_posing_batch(
+        &self,
+        next_cut: Cut,
+        posings: &[Posing],
+    ) -> Result<(), DatasetError> {
+        let mut batch_seen: BTreeMap<PosingId, &Posing> = BTreeMap::new();
+        for posing in posings {
+            if posing.input_cut != next_cut {
+                self.assert_authenticated_cut(posing.input_cut)?;
+            }
+            if let Some(existing) = self.posings.get(&posing.id) {
+                if existing != posing {
+                    return Err(DatasetError::ContractViolation {
+                        detail: format!(
+                            "posing {} already registered with different definition",
+                            posing.id.0
+                        ),
+                    });
+                }
+            }
+            if let Some(prev) = batch_seen.get(&posing.id) {
+                if *prev != posing {
+                    return Err(DatasetError::ContractViolation {
+                        detail: format!(
+                            "duplicate conflicting posing {} in same fold step",
+                            posing.id.0
+                        ),
+                    });
+                }
+            } else {
+                batch_seen.insert(posing.id, posing);
+            }
         }
-        self.tape_cut = new_cut;
         Ok(())
     }
 
-    /// Register a posing at its `input_cut`. Refuses duplicate conflicting IDs or cuts beyond `tape_cut`.
-    pub fn add_posing(&mut self, posing: Posing) -> Result<(), DatasetError> {
-        if posing.input_cut.next > self.tape_cut.next {
-            return Err(DatasetError::CutViolation {
+    /// Advance the authenticated tape cut by exactly one record (`tape_cut.after(at, what)`).
+    ///
+    /// This is the ONLY way `tape_cut` advances, guaranteeing a single cryptographic chain of
+    /// prefix digests — two distinct digests at the same ordinal can never both be accepted.
+    pub fn step_authenticated_cut(&mut self, at: Stamp, what: &What) -> Result<Cut, DatasetError> {
+        let next = self.preview_step_authenticated_cut(at, what)?;
+        self.cut_history.insert(next.next, next.digest);
+        self.tape_cut = next;
+        Ok(next)
+    }
+
+    /// Verify that `cut` belongs to this dataset's authenticated tape prefix chain.
+    pub fn assert_authenticated_cut(&self, cut: Cut) -> Result<(), DatasetError> {
+        match self.cut_history.get(&cut.next) {
+            Some(expected) if *expected == cut.digest => Ok(()),
+            Some(expected) => Err(DatasetError::CutViolation {
                 detail: format!(
-                    "posing {} input_cut {} exceeds dataset tape_cut {}",
-                    posing.id.0, posing.input_cut.next.0, self.tape_cut.next.0
+                    "cut digest mismatch at ordinal {}: authenticated {expected}, got {}",
+                    cut.next.0, cut.digest
                 ),
-            });
+            }),
+            None => Err(DatasetError::CutViolation {
+                detail: format!(
+                    "cut ordinal {} is not authenticated on this dataset (head={})",
+                    cut.next.0, self.tape_cut.next.0
+                ),
+            }),
         }
+    }
+
+    /// Look up the authenticated cut at ordinal `seq`, if folded.
+    pub fn authenticated_cut_at(&self, seq: Seq) -> Option<Cut> {
+        self.cut_history
+            .get(&seq)
+            .map(|&digest| Cut { next: seq, digest })
+    }
+
+    /// Register a posing at its authenticated `input_cut`.
+    pub fn add_posing(&mut self, posing: Posing) -> Result<(), DatasetError> {
+        self.assert_authenticated_cut(posing.input_cut)?;
         if let Some(existing) = self.posings.get(&posing.id) {
             if existing == &posing {
                 return Ok(());
@@ -375,8 +452,9 @@ impl Dataset {
         Ok(())
     }
 
-    /// Register an issued forecast bound to a known posing and `publication_cut`.
+    /// Register an issued forecast bound to a known posing and authenticated `publication_cut`.
     pub fn add_forecast(&mut self, forecast: Forecast) -> Result<(), DatasetError> {
+        self.assert_authenticated_cut(forecast.publication_cut)?;
         let Some(posing) = self.posings.get(&forecast.posing_id) else {
             return Err(DatasetError::ContractViolation {
                 detail: format!(
@@ -424,14 +502,9 @@ impl Dataset {
         Ok(())
     }
 
-    /// Record an assessment at `evaluation_cut` without ever mutating an earlier cut's assessment.
-    ///
-    /// Enforces:
-    /// - `evaluation_cut.next >= posing.input_cut.next` (coinciding cuts allowed per §0);
-    /// - Every `evidence_seq` lies strictly before `evaluation_cut.next` (zero future leakage!);
-    /// - Established answer value matches the query's declared `AnswerType`;
-    /// - Re-recording the same `(posing_id, evaluation_cut)` must be identical (immutability).
+    /// Record an assessment at authenticated `evaluation_cut` without mutating earlier cuts.
     pub fn add_assessment(&mut self, assessment: Assessment) -> Result<(), DatasetError> {
+        self.assert_authenticated_cut(assessment.evaluation_cut)?;
         let Some(posing) = self.posings.get(&assessment.posing_id) else {
             return Err(DatasetError::ContractViolation {
                 detail: format!(
@@ -445,14 +518,6 @@ impl Dataset {
                 detail: format!(
                     "assessment evaluation_cut {} precedes posing {} input_cut {}",
                     assessment.evaluation_cut.next.0, posing.id.0, posing.input_cut.next.0
-                ),
-            });
-        }
-        if assessment.evaluation_cut.next > self.tape_cut.next {
-            return Err(DatasetError::CutViolation {
-                detail: format!(
-                    "assessment evaluation_cut {} exceeds dataset tape_cut {}",
-                    assessment.evaluation_cut.next.0, self.tape_cut.next.0
                 ),
             });
         }
@@ -544,17 +609,26 @@ impl Dataset {
         })
     }
 
-    /// Return a restricted prefix view of all posings and assessments with cut `<= prefix_cut.next`.
-    ///
-    /// Used to check the §8 "Nothing later" invariant: folding `[0..k)` must equal projecting
-    /// `[0..N)` onto cuts `<= k`.
-    pub fn restrict_to_cut(&self, prefix_cut: Cut) -> Dataset {
-        let mut sub = Dataset::new(
-            prefix_cut,
-            self.evaluator_version_digest,
-            self.posing_rule_digest,
-            self.projection_digest,
-        );
+    /// Return a restricted prefix view of all posings and assessments with cut `<= prefix_cut.next`,
+    /// after authenticating `prefix_cut` against this dataset's cut chain.
+    pub fn restrict_to_cut(&self, prefix_cut: Cut) -> Result<Dataset, DatasetError> {
+        self.assert_authenticated_cut(prefix_cut)?;
+        let cut_history: BTreeMap<Seq, Digest> = self
+            .cut_history
+            .range(..=prefix_cut.next)
+            .map(|(&s, &d)| (s, d))
+            .collect();
+        let mut sub = Dataset {
+            tape_cut: prefix_cut,
+            cut_history,
+            evaluator_version_digest: self.evaluator_version_digest,
+            posing_rule_digest: self.posing_rule_digest,
+            projection_digest: self.projection_digest,
+            posings: BTreeMap::new(),
+            forecasts: BTreeMap::new(),
+            assessments: BTreeMap::new(),
+            identity_links: self.identity_links.clone(),
+        };
         for (id, p) in &self.posings {
             if p.input_cut.next <= prefix_cut.next {
                 sub.posings.insert(*id, p.clone());
@@ -570,7 +644,6 @@ impl Dataset {
                 sub.assessments.insert((*pid, *cseq), a.clone());
             }
         }
-        sub.identity_links = self.identity_links.clone();
-        sub
+        Ok(sub)
     }
 }
