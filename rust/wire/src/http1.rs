@@ -167,6 +167,9 @@ pub struct Response {
     pub body: Vec<u8>,
     pub body_end: BodyEnd,
     pub peer_requested_close: bool,
+    pub stream_id: Option<StreamId>,
+    pub sent_seq: Option<Seq>,
+    pub received_seq: Option<Seq>,
 }
 
 #[derive(Debug)]
@@ -362,59 +365,11 @@ impl Connection {
         self.last_received_seq
     }
 
-    /// Perform one HTTP/1.1 exchange on this connection.
-    ///
-    /// Records the authorized (redacted) request immediately on write entry, then records the
-    /// response head, every raw body part, and the body ending (or partial/malformed extent)
-    /// before returning (decoding `Content-Encoding: gzip` on the returned `Response.body` while
-    /// keeping the raw wire bytes on tape).
-    pub fn exchange(&mut self, req: &Request, max_body_bytes: usize) -> Result<Response, Error> {
-        self.exchange_with_hook(req, max_body_bytes, |_| Ok(()))
-    }
-
-    /// Perform one HTTP/1.1 exchange with a `pre_write_check` hook evaluated AFTER the TLS
-    /// connection is warm and microseconds BEFORE `write_all` touches the socket.
-    ///
-    /// - If `pre_write_check` returns `Err(reason)`, returns `Err(Error::PreWriteRejected(reason))`
-    ///   with zero bytes written to the socket and the connection remaining reusable.
-    /// - Once `pre_write_check` passes, records `KIND_REQUEST` (`What::Sent`) immediately on write
-    ///   entry so any subsequent write/read/framing/decompression failure surfaces as
-    ///   `Error::AfterWrite { stream_id, sent_seq, response_bytes_received, cause }`.
-    pub fn exchange_with_hook<F>(
-        &mut self,
-        req: &Request,
-        max_body_bytes: usize,
-        pre_write_check: F,
-    ) -> Result<Response, Error>
-    where
-        F: FnOnce(Stamp) -> Result<(), String>,
-    {
-        struct BorrowedHookedRequest<'a, F> {
-            req: &'a Request,
-            hook: F,
-        }
-        impl<F> AuthorizedRequest for BorrowedHookedRequest<'_, F>
-        where
-            F: FnOnce(Stamp) -> Result<(), String>,
-        {
-            type Rejection = String;
-            fn materialize_at(self, gate_at: Stamp) -> Result<Request, String> {
-                (self.hook)(gate_at)?;
-                Ok(self.req.clone())
-            }
-        }
-        self.exchange_authorized(
-            BorrowedHookedRequest {
-                req,
-                hook: pre_write_check,
-            },
-            max_body_bytes,
-            ContentDecodePolicy::BuiltInOrRaw,
-        )
-    }
-
     /// Perform one HTTP/1.1 exchange consuming a single-use [`AuthorizedRequest`] witness right
     /// before socket `write_all`, under an explicit [`ContentDecodePolicy`].
+    ///
+    /// This is the sole outbound transmission method on [`Connection`]: every HTTP request must
+    /// pass through a move-consumed [`AuthorizedRequest`] witness evaluated AFTER TLS is warm.
     pub fn exchange_authorized<A>(
         &mut self,
         auth: A,
@@ -734,6 +689,9 @@ impl Connection {
             body: final_body,
             body_end,
             peer_requested_close,
+            stream_id: Some(stream_id),
+            sent_seq: Some(sent_seq),
+            received_seq: self.last_received_seq,
         })
     }
 
@@ -1323,23 +1281,9 @@ struct PooledConn {
     last_used: Instant,
 }
 
-/// Explicit caller-supplied policy for a reused idle pooled connection that faults with
-/// `Error::AfterWrite { response_bytes_received: 0, .. }` before any response byte arrives.
-///
-/// Chosen from the operation's actual semantics (e.g. `NormalizedOperationKind` in `rows/world.json`),
-/// NEVER guessed from HTTP method strings (e.g. a read-only `POST` query may opt into retry, while
-/// any state-mutating request passes `NeverRetry`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StaleConnectionPolicy {
-    /// Never auto-retry: surface `Error::AfterWrite` immediately so indeterminate state is retained.
-    NeverRetry,
-    /// Safe read-only operation: open at most ONE fresh connection and retry once if a reused idle
-    /// socket closed before any response byte arrived.
-    RetryOnceBeforeResponseBytes,
-}
-
 /// Persistent HTTP/1.1-over-TLS keep-alive pool keyed by `(connect_addr, server_name, origin,
-/// channel)` with idle-TTL expiration and strict idempotent-only stale-EOF retry.
+/// channel)` with idle-TTL expiration, `probe_alive()` eviction before witness consumption, and
+/// move-consumed [`AuthorizedRequest`] dispatch.
 pub struct KeepAlivePool {
     trust: TrustStore,
     connect_timeout: Duration,
@@ -1393,111 +1337,13 @@ impl KeepAlivePool {
         }
     }
 
-    /// Execute one HTTP/1.1 exchange using a warm pooled connection (or opening a new one) under
-    /// an explicit [`StaleConnectionPolicy`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn exchange(
-        &self,
-        key: &PoolKey,
-        host_header: &str,
-        endpoint_label: &str,
-        receipt: &Receipt,
-        clock: Clock,
-        req: &Request,
-        max_body_bytes: usize,
-        stale_policy: StaleConnectionPolicy,
-    ) -> Result<Response, Error> {
-        self.exchange_with_hook(
-            key,
-            host_header,
-            endpoint_label,
-            receipt,
-            clock,
-            req,
-            max_body_bytes,
-            stale_policy,
-            |_| Ok(()),
-        )
-    }
-
-    /// Execute one HTTP/1.1 exchange with an explicit [`StaleConnectionPolicy`] and a
-    /// `pre_write_check` hook evaluated AFTER acquiring a warm TLS connection and microseconds
-    /// BEFORE socket `write_all`.
-    ///
-    /// - Under [`StaleConnectionPolicy::RetryOnceBeforeResponseBytes`], retries ONCE on a fresh
-    ///   connection if a reused idle socket fails with `Error::AfterWrite { response_bytes_received: 0, .. }`.
-    /// - Under [`StaleConnectionPolicy::NeverRetry`], NEVER auto-retries; any fault after write
-    ///   entry returns `Error::AfterWrite` immediately so the caller retains indeterminate state
-    ///   until exchange read-back.
-    #[allow(clippy::too_many_arguments)]
-    pub fn exchange_with_hook<F>(
-        &self,
-        key: &PoolKey,
-        host_header: &str,
-        endpoint_label: &str,
-        receipt: &Receipt,
-        clock: Clock,
-        req: &Request,
-        max_body_bytes: usize,
-        stale_policy: StaleConnectionPolicy,
-        mut pre_write_check: F,
-    ) -> Result<Response, Error>
-    where
-        F: FnMut(Stamp) -> Result<(), String>,
-    {
-        if let Some(mut pooled) = self.take_idle(key) {
-            match pooled.exchange_with_hook(req, max_body_bytes, &mut pre_write_check) {
-                Ok(resp) => {
-                    self.put_idle(key, pooled);
-                    return Ok(resp);
-                }
-                Err(Error::PreWriteRejected(reason)) => {
-                    self.put_idle(key, pooled);
-                    return Err(Error::PreWriteRejected(reason));
-                }
-                Err(Error::AfterWrite {
-                    response_bytes_received: 0,
-                    ..
-                }) if stale_policy == StaleConnectionPolicy::RetryOnceBeforeResponseBytes => {
-                    // Reused idle connection closed by peer before any response bytes arrived;
-                    // caller explicitly declared this operation safe to retry once.
-                }
-                Err(err) => return Err(err),
-            }
-        }
-
-        let mut fresh = Connection::connect(
-            receipt,
-            &key.origin,
-            &key.channel,
-            endpoint_label,
-            &key.connect_addr,
-            &key.server_name,
-            host_header,
-            &self.trust,
-            self.connect_timeout,
-            self.io_timeout,
-            clock,
-        )?;
-        match fresh.exchange_with_hook(req, max_body_bytes, pre_write_check) {
-            Ok(resp) => {
-                self.put_idle(key, fresh);
-                Ok(resp)
-            }
-            Err(Error::PreWriteRejected(reason)) => {
-                self.put_idle(key, fresh);
-                Err(Error::PreWriteRejected(reason))
-            }
-            Err(err) => Err(err),
-        }
-    }
-
     /// Execute one HTTP/1.1 exchange consuming a single-use [`AuthorizedRequest`] witness strictly
     /// ONCE on a warm, liveness-probed TLS connection (zero silent retry on move-consumed writes).
     ///
-    /// Any idle pooled connections that have been closed by the peer (`!conn.probe_alive()`) are
-    /// closed and evicted BEFORE `auth.materialize_at(gate_at)` is invoked; if none remain live,
-    /// a fresh warm TLS connection is established BEFORE consuming `auth`.
+    /// This is the sole outbound transmission method on [`KeepAlivePool`]. Any idle pooled
+    /// connections closed by the peer (`!conn.probe_alive()`) are closed and evicted BEFORE
+    /// `auth.materialize_at(gate_at)` is invoked; if none remain live, a fresh warm TLS connection
+    /// is established BEFORE consuming `auth`.
     #[allow(clippy::too_many_arguments)]
     pub fn exchange_authorized<A>(
         &self,

@@ -11,11 +11,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
-use tape::directory::{self, Next};
+use tape::directory::{self, End, Next};
 use tape::receipt::{Receipt, Shut};
-use tape::record::{Digest, Record, Seq, Stamp, StreamId, What};
+use tape::record::{Cut, Digest, Record, Seq, Stamp, StreamId, What};
 
 use crate::capture::graph::{
     ClosureResult, GraphDelta, GraphError, ObservationEvidence, SlotRotator, VersionedGraph,
@@ -550,6 +551,17 @@ impl<'a, V: StateView + ?Sized> RecordingView<'a, V> {
         }
     }
 
+    pub fn last_entry_act_mono_ns(&mut self, entry_id: &str) -> Option<u64> {
+        match self.read("last_entry_act_mono_ns", entry_id) {
+            TraceReply::Count(ns) => Some(ns),
+            TraceReply::Empty
+            | TraceReply::Bool(_)
+            | TraceReply::Text(_)
+            | TraceReply::Digest(_)
+            | TraceReply::List(_) => None,
+        }
+    }
+
     pub fn allowance_available(&mut self, key: &str, cost: u64, now_mono_ns: u64) -> bool {
         let arg = format!("{key}:{cost}:{now_mono_ns}");
         match self.read("allowance_available", &arg) {
@@ -781,10 +793,12 @@ pub struct Supervisor {
     connected_entries: BTreeSet<String>,
     subscribed_entries: BTreeSet<String>,
     pending_cursors: BTreeMap<String, String>,
+    last_entry_act_mono_ns: BTreeMap<String, u64>,
     known_sent: BoundedSeqIndex,
     known_received: BoundedSeqIndex,
     known_streams: BTreeMap<StreamId, (String, String)>,
     stream_to_entry: BTreeMap<StreamId, (String, u64)>,
+    verified_cuts: BTreeMap<Seq, Digest>,
     tape_dir: Option<PathBuf>,
     desk_stopped: bool,
     next_attempt_id: u64,
@@ -814,10 +828,12 @@ impl Supervisor {
             connected_entries: BTreeSet::new(),
             subscribed_entries: BTreeSet::new(),
             pending_cursors: BTreeMap::new(),
+            last_entry_act_mono_ns: BTreeMap::new(),
             known_sent: BoundedSeqIndex::new(MAX_SEQ_INDEX_WINDOW),
             known_received: BoundedSeqIndex::new(MAX_SEQ_INDEX_WINDOW),
             known_streams: BTreeMap::new(),
             stream_to_entry: BTreeMap::new(),
+            verified_cuts: BTreeMap::new(),
             tape_dir: None,
             desk_stopped: false,
             next_attempt_id: 1,
@@ -828,10 +844,64 @@ impl Supervisor {
         })
     }
 
-    /// Attach the authenticated tape directory for cold segment lookup on [`BoundedSeqIndex`]
-    /// cache miss (`O(1)` segment jump via `tape::directory::Reader::from`).
+    /// Attach the authenticated tape directory for outer-checkpoint-verified cold segment lookup
+    /// on [`BoundedSeqIndex`] cache miss.
     pub fn set_tape_dir(&mut self, tape_dir: impl Into<PathBuf>) {
         self.tape_dir = Some(tape_dir.into());
+    }
+
+    /// Record a chain-authenticated [`Cut`] observed from `receipt.sync()` or an outer
+    /// `directory::Reader::open` scan so cold cache-miss lookups bind strictly to the verified
+    /// hash chain rooted at `Seq(0)`.
+    pub fn record_verified_cut(&mut self, cut: Cut) {
+        self.verified_cuts.insert(cut.next, cut.digest);
+    }
+
+    /// True iff any started non-streaming entry declaring `refresh_every_secs` is due for a
+    /// periodic re-poll at `now_mono_ns` with zero active local work and no pending cursor.
+    pub fn has_due_refresh_entry(&self, now_mono_ns: u64) -> bool {
+        if self.desk_stopped {
+            return false;
+        }
+        self.plan.entries.iter().any(|entry| {
+            let Some(secs) = entry.refresh_every_secs else {
+                return false;
+            };
+            if secs == 0
+                || matches!(
+                    entry.transport,
+                    crate::capture::plan::TransportKind::WebSocketTls
+                        | crate::capture::plan::TransportKind::TwsTcp
+                )
+            {
+                return false;
+            }
+            if !self.started_entries.contains(&entry.id)
+                || self.pending_cursors.contains_key(&entry.id)
+                || self.governance_rules.get(&entry.id).map(String::as_str) == Some("halt")
+                || self
+                    .active_local_work
+                    .get(&entry.id)
+                    .is_some_and(|s| !s.is_empty())
+            {
+                return false;
+            }
+            let Some(&last_ns) = self.last_entry_act_mono_ns.get(&entry.id) else {
+                return false;
+            };
+            let interval_ns = match secs.checked_mul(1_000_000_000) {
+                Some(v) => v,
+                None => return false,
+            };
+            now_mono_ns
+                .checked_sub(last_ns)
+                .is_some_and(|elapsed| elapsed >= interval_ns)
+                && matches!(
+                    self.allowances
+                        .is_available(&entry.allowance_key, 1, now_mono_ns),
+                    Ok(true)
+                )
+        })
     }
 
     fn clear_local_work(&mut self, attempt_id: u64) {
@@ -1217,13 +1287,13 @@ impl Supervisor {
             None => self.tape_dir.as_deref(),
         };
         match dir {
-            Some(d) => lookup_record_stream_on_tape(d, source_seq, false),
+            Some(d) => lookup_record_stream_on_tape(d, source_seq, false, &self.verified_cuts),
             None => Ok(None),
         }
     }
 
     /// Resolve `sent_seq` from the O(1) bounded in-memory cache, falling back on cache miss to
-    /// an authenticated tape-segment seek (`tape::directory::Reader::from`).
+    /// an outer-checkpoint-verified tape-segment lookup.
     fn resolve_sent_stream(
         &self,
         sent_seq: Seq,
@@ -1237,7 +1307,7 @@ impl Supervisor {
             None => self.tape_dir.as_deref(),
         };
         match dir {
-            Some(d) => lookup_record_stream_on_tape(d, sent_seq, true),
+            Some(d) => lookup_record_stream_on_tape(d, sent_seq, true, &self.verified_cuts),
             None => Ok(None),
         }
     }
@@ -1793,6 +1863,10 @@ impl Supervisor {
             if self.sync_mode == SyncMode::DurableBeforeBytes {
                 receipt.sync()?;
             }
+            if let Some(eid) = intent_entry_id(&act.intent) {
+                self.last_entry_act_mono_ns
+                    .insert(eid.to_owned(), act.clock_at_choice.monotonic_ns);
+            }
             if act.trigger == Trigger::Startup {
                 if let Some(eid) = intent_entry_id(&act.intent) {
                     self.started_entries.insert(eid.to_owned());
@@ -1845,6 +1919,10 @@ impl Supervisor {
             SyncMode::DurableBeforeBytes => Some(receipt.sync()?),
             SyncMode::UnsyncedNegativeControl => None,
         };
+        if let Some(eid) = intent_entry_id(&act.intent) {
+            self.last_entry_act_mono_ns
+                .insert(eid.to_owned(), act.clock_at_choice.monotonic_ns);
+        }
 
         if act.trigger == Trigger::Startup
             || (matches!(act.trigger, Trigger::Timer { .. })
@@ -1968,6 +2046,7 @@ impl Supervisor {
     ) -> Result<Self, SupervisorError> {
         let mut reader = directory::Reader::open(tape_dir);
         let mut sup: Option<Supervisor> = None;
+        let mut pending_cuts: Vec<Cut> = Vec::new();
 
         loop {
             match reader.next_item()? {
@@ -1978,9 +2057,27 @@ impl Supervisor {
                         }
                     }
                     let _ = apply_record_to_option(&mut sup, &record, Some(tape_dir))?;
+                    if let Some(s) = sup.as_mut() {
+                        for cut in pending_cuts.drain(..) {
+                            s.record_verified_cut(cut);
+                        }
+                    }
                 }
-                Next::Marked { .. } => {}
-                Next::End(_) => break,
+                Next::Marked { cut, .. } => {
+                    if let Some(s) = sup.as_mut() {
+                        s.record_verified_cut(cut);
+                    } else {
+                        pending_cuts.push(cut);
+                    }
+                }
+                Next::End(end) => {
+                    if let End::Closed(cut) = end {
+                        if let Some(s) = sup.as_mut() {
+                            s.record_verified_cut(cut);
+                        }
+                    }
+                    break;
+                }
             }
         }
 
@@ -2261,6 +2358,10 @@ impl StateView for Supervisor {
                 Some(target) => TraceReply::Text(target.clone()),
                 None => TraceReply::Empty,
             },
+            "last_entry_act_mono_ns" => match self.last_entry_act_mono_ns.get(argument) {
+                Some(&ns) => TraceReply::Count(ns),
+                None => TraceReply::Empty,
+            },
             "allowance_available" => {
                 let Some((key_and_cost, mono_str)) = argument.rsplit_once(':') else {
                     return TraceReply::Bool(false);
@@ -2300,41 +2401,102 @@ fn intent_entry_id(intent: &ActIntent) -> Option<&str> {
     }
 }
 
-/// Authenticated tape-segment lookup used strictly on [`BoundedSeqIndex`] cache miss (>65,536
-/// intervening records) so memory stays O(active + 65_536) while historical references remain
-/// resolvable against the committed tape prefix via `tape::directory::Reader::from`.
+/// Outer-checkpoint-verified tape-segment lookup used strictly on [`BoundedSeqIndex`] cache miss
+/// (>65,536 intervening records).
+///
+/// `tape::directory::Reader::from(tape_dir, target_seq)` starts from the segment holding
+/// `target_seq` and takes a nonzero segment's header restatement as given. To bind that seek back
+/// to the outer reader's full `Seq(0)` hash chain, we continue reading strictly to the first mark
+/// (`Next::Marked` or `Next::End(End::Closed)`) with `cut.next > target_seq` and verify its digest
+/// matches `verified_cuts` (whenever the outer chain has recorded a verified mark past `target_seq`).
 fn lookup_record_stream_on_tape(
     tape_dir: &Path,
     target_seq: Seq,
     want_sent: bool,
+    verified_cuts: &BTreeMap<Seq, Digest>,
 ) -> Result<Option<StreamId>, SupervisorError> {
+    let has_outer_checkpoint = verified_cuts
+        .range((Bound::Included(Seq(target_seq.0 + 1)), Bound::Unbounded))
+        .next()
+        .is_some();
     let mut reader = directory::Reader::from(tape_dir, target_seq);
+    let mut found: Option<Option<StreamId>> = None;
     loop {
         match reader.next_item()? {
             Next::Record(rec) => {
                 if rec.seq < target_seq {
                     continue;
                 }
-                if rec.seq > target_seq {
+                if rec.seq == target_seq {
+                    let sid = match (&rec.what, want_sent) {
+                        (What::Sent { stream, .. }, true) => Some(*stream),
+                        (What::Received { stream, .. }, false) => Some(*stream),
+                        (
+                            What::Began(_)
+                            | What::Stopped { .. }
+                            | What::Opened(_)
+                            | What::Received { .. }
+                            | What::Sent { .. }
+                            | What::Ended { .. }
+                            | What::Stated { .. },
+                            _,
+                        ) => None,
+                    };
+                    if !has_outer_checkpoint {
+                        return Ok(sid);
+                    }
+                    found = Some(sid);
+                } else if !has_outer_checkpoint {
                     return Ok(None);
                 }
-                return Ok(match (&rec.what, want_sent) {
-                    (What::Sent { stream, .. }, true) => Some(*stream),
-                    (What::Received { stream, .. }, false) => Some(*stream),
-                    (
-                        What::Began(_)
-                        | What::Stopped { .. }
-                        | What::Opened(_)
-                        | What::Received { .. }
-                        | What::Sent { .. }
-                        | What::Ended { .. }
-                        | What::Stated { .. },
-                        _,
-                    ) => None,
-                });
             }
-            Next::Marked { .. } => {}
-            Next::End(_) => return Ok(None),
+            Next::Marked { cut, .. } => {
+                if cut.next > target_seq {
+                    if let Some(&expected) = verified_cuts.get(&cut.next) {
+                        if cut.digest != expected {
+                            return Err(SupervisorError::InvalidEvidenceProvenance {
+                                context: "cold_cache_miss_lookup".to_owned(),
+                                detail: format!(
+                                    "segment checkpoint digest mismatch at cut {} for target_seq {}",
+                                    cut.next.0, target_seq.0
+                                ),
+                            });
+                        }
+                        if let Some(res) = found {
+                            return Ok(res);
+                        }
+                        return Ok(None);
+                    }
+                }
+            }
+            Next::End(end) => {
+                if let End::Closed(cut) = end {
+                    if cut.next > target_seq {
+                        if let Some(&expected) = verified_cuts.get(&cut.next) {
+                            if cut.digest != expected {
+                                return Err(SupervisorError::InvalidEvidenceProvenance {
+                                    context: "cold_cache_miss_lookup".to_owned(),
+                                    detail: format!(
+                                        "closed segment checkpoint digest mismatch at cut {} for target_seq {}",
+                                        cut.next.0, target_seq.0
+                                    ),
+                                });
+                            }
+                            return Ok(found.flatten());
+                        }
+                    }
+                }
+                if has_outer_checkpoint {
+                    return Err(SupervisorError::InvalidEvidenceProvenance {
+                        context: "cold_cache_miss_lookup".to_owned(),
+                        detail: format!(
+                            "cold lookup for seq {} failed to meet any outer-verified checkpoint",
+                            target_seq.0
+                        ),
+                    });
+                }
+                return Ok(found.flatten());
+            }
         }
     }
 }
@@ -2389,6 +2551,10 @@ fn apply_record_to_option(
                 })?;
                 if act.attempt_id >= sup.next_attempt_id {
                     sup.next_attempt_id = act.attempt_id + 1;
+                }
+                if let Some(eid) = intent_entry_id(&act.intent) {
+                    sup.last_entry_act_mono_ns
+                        .insert(eid.to_owned(), act.clock_at_choice.monotonic_ns);
                 }
                 if !act.authority.allowance_key.is_empty() {
                     let _ = sup.allowances.reserve(
@@ -2846,12 +3012,25 @@ fn replay_verify_streaming(
         }
     };
 
+    let mut pending_cuts_replay: Vec<Cut> = Vec::new();
     loop {
         let record = match reader.next_item()? {
             Next::Record(rec) => rec,
-            Next::Marked { .. } => continue,
+            Next::Marked { cut, .. } => {
+                if let Some(sup) = state_at_prefix.as_mut() {
+                    sup.record_verified_cut(cut);
+                } else {
+                    pending_cuts_replay.push(cut);
+                }
+                continue;
+            }
             Next::End(_) => break,
         };
+        if let Some(sup) = state_at_prefix.as_mut() {
+            for cut in pending_cuts_replay.drain(..) {
+                sup.record_verified_cut(cut);
+            }
+        }
         records_read += 1;
         last_stamp = record.at;
 

@@ -3,18 +3,20 @@
 //! Each module corresponds to one session grammar as its origin names it and serves two roles
 //! at the desk's capture and decode boundary:
 //!
-//! 1. **Request forms:** construct wire bytes for read/subscription operations permitted by the
-//!    origin's grammar, enforcing documented structural bounds at construction (shard bounds,
-//!    per-subscription market limits, per-session L2 limits, `regulatorySnapshot = false`).
-//!    Order-submission and order-preview operations have no constructor in these capture grammars.
-//! 2. **Wire projections:** decode received transport units into closed grammar enumerations
-//!    carrying the origin's subscription/request identity, sequence number, subject keys, pull
-//!    references, source instants (with explicit clock unit), end markers, and cursors.
+//! 1. **Request forms:** ONE unified `Request` enum per origin covering every operation the
+//!    origin's protocol grammar admits (reads, subscriptions, margin previews, and log-writing
+//!    order/quote operations), carrying a closed [`NormalizedOperationKind`] and enforcing
+//!    documented structural bounds at construction. Authorization of log-writing operations belongs
+//!    strictly to the LCF move-consumed `(Handoff, Synced)` / `Authorized*` witness boundary.
+//! 2. **Wire projections:** project raw wire bytes directly into [`exact::tree::Builder`] (the
+//!    desk's single canonical §2 [`exact::tree::Tree`], zero duplicate representation) alongside
+//!    typed session grammar projections for transport routing, sequence continuity, and pull edges.
 //!
-//! This crate depends on nothing of ours (`tape`, `wire`, `exact`). It makes no claim about what
-//! a message establishes in the world: meaning belongs strictly to `exact`'s single `Establishes`
-//! evaluator. Absent wire fields stay `None` (an absent field asserts nothing), duplicate JSON
-//! object keys are refused, and unknown message types or variants return a typed [`Refusal`].
+//! This crate depends solely on `exact` (for [`exact::tree::Builder`] / [`exact::tree::Tree`]). It
+//! makes no claim about what a message establishes in the world: meaning belongs strictly to
+//! `exact`'s single `Establishes` evaluator. Absent wire fields stay `None` (an absent field
+//! asserts nothing), duplicate JSON object keys are refused, and unknown message types or variants
+//! return a typed [`Refusal`].
 
 #![forbid(unsafe_code)]
 
@@ -28,6 +30,8 @@ pub mod kalshi_ws_sbe_v1;
 pub mod kalshi_ws_v2;
 pub mod pmus_rest_retail;
 pub mod pmus_ws_retail;
+pub mod primary_sources;
+pub mod tree;
 
 use std::fmt;
 
@@ -152,20 +156,82 @@ impl PullReference {
     }
 }
 
-/// A read-only HTTP GET request produced by a REST session grammar.
+/// Closed normalized protocol operation kind (derived strictly from the typed request encoder,
+/// never from caller-supplied labels — binds directly to `MaySend` authority checks and `world.json`
+/// `wireBinding.normalizedOp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NormalizedOperationKind {
+    Read,
+    CreateOrder,
+    CancelOrder,
+    ModifyOrder,
+    CreateQuote,
+    ConfirmQuote,
+    DeleteQuote,
+    PreviewMargin,
+}
+
+impl NormalizedOperationKind {
+    /// Whether executing this operation can mutate counterparty state / write the venue log.
+    pub fn writes_log(self) -> bool {
+        match self {
+            NormalizedOperationKind::Read | NormalizedOperationKind::PreviewMargin => false,
+            NormalizedOperationKind::CreateOrder
+            | NormalizedOperationKind::CancelOrder
+            | NormalizedOperationKind::ModifyOrder
+            | NormalizedOperationKind::CreateQuote
+            | NormalizedOperationKind::ConfirmQuote
+            | NormalizedOperationKind::DeleteQuote => true,
+        }
+    }
+}
+
+/// The single canonical HTTP/1.1 protocol request produced by every REST/catalog grammar.
+///
+/// Unifies read, margin-preview, and log-writing operations under one type carrying its closed
+/// [`NormalizedOperationKind`]; authorization for log-writing operations belongs to the LCF
+/// move-consumed `AuthorizedRequest` / `(Handoff, Synced)` boundary, never to duplicate enums.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HttpGetRequest {
-    /// Target host (without scheme).
-    pub host: &'static str,
-    /// Path component without query string (the exact string used in Kalshi/PMUS signatures).
+pub struct EncodedHttpRequest {
+    pub op: NormalizedOperationKind,
+    /// True iff this request can write the counterparty's log (never auto-retried on indeterminate write).
+    pub writes_log: bool,
+    /// Explicit retry policy matching `rows/world.json` (`writes_log => !retry_on_indeterminate_write`).
+    pub retry_on_indeterminate_write: bool,
+    pub host: String,
+    pub method: String,
+    /// Path component without query string (exact string signed by TimestampMethodPath signers).
     pub path: String,
     /// Optional encoded query string without leading `?`.
     pub query: Option<String>,
-    /// Whether the endpoint requires authenticated signing headers from `wire`.
+    /// Extra content headers (e.g. `Content-Type: application/json`), excluding auth secrets.
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
     pub auth_required: bool,
 }
 
-impl HttpGetRequest {
+impl EncodedHttpRequest {
+    /// Build a read-only GET request (idempotent, `writes_log = false`).
+    pub fn get(
+        host: impl Into<String>,
+        path: impl Into<String>,
+        query: Option<String>,
+        auth_required: bool,
+    ) -> Self {
+        EncodedHttpRequest {
+            op: NormalizedOperationKind::Read,
+            writes_log: false,
+            retry_on_indeterminate_write: true,
+            host: host.into(),
+            method: "GET".to_owned(),
+            path: path.into(),
+            query,
+            headers: Vec::new(),
+            body: Vec::new(),
+            auth_required,
+        }
+    }
+
     /// Full HTTP/1.1 request-target (`path` or `path?query`).
     pub fn target(&self) -> String {
         match &self.query {
@@ -173,6 +239,25 @@ impl HttpGetRequest {
             Some(_) | None => self.path.clone(),
         }
     }
+}
+
+/// Stream one raw wire frame directly into [`exact::tree::Builder`] dispatched by wire encoding kind.
+pub fn project_wire_into(encoding: &str, bytes: &[u8], builder: &mut exact::tree::Builder) {
+    match encoding {
+        "json" => tree::parse_json_into(bytes, builder),
+        "sbe" => kalshi_ws_sbe_v1::project_into(bytes, builder),
+        "tws_proto" | "tws_text" | "tws" => ibkr_tws::project_into(bytes, builder),
+        "ntp_v4" => primary_sources::project_ntp_v4_into(bytes, builder),
+        other => {
+            let reason = format!("unsupported_wire_encoding:{other}");
+            builder.refused(reason.as_bytes());
+        }
+    }
+}
+
+/// Project one raw wire frame directly into the canonical [`exact::tree::Tree`].
+pub fn project_wire_tree(encoding: &str, bytes: &[u8]) -> exact::tree::Tree {
+    tree::build_tree(|b| project_wire_into(encoding, bytes, b))
 }
 
 /// Encode a percent-encoded HTTP query component (RFC 3986 unreserved characters kept verbatim).

@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -56,13 +56,13 @@ fn fresh_temp_dir(tag: &str) -> PathBuf {
 }
 
 fn fixtures_root() -> PathBuf {
-    let primary = Path::new("/Users/owenwassmer/dev/semarb/rows/evidence/fixtures");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rows/evidence/fixtures");
     assert!(
-        primary.is_dir(),
+        root.is_dir(),
         "expected archived venue fixtures at {}",
-        primary.display()
+        root.display()
     );
-    primary.to_path_buf()
+    root
 }
 
 fn load_fixture_json(rel: &str) -> Value {
@@ -138,6 +138,10 @@ fn entry_for(
         auth: None,
         feed: None,
         initial_subjects: Vec::new(),
+        update_interval_ms: None,
+        responses_debounced: None,
+        client_id: None,
+        subprotocol: None,
     }
 }
 
@@ -793,6 +797,10 @@ fn end_to_end_live_loopback_desk_record_with_kalshi_ws_v2_grammar() {
             auth: None,
             feed: Some("market_lifecycle_v2".to_owned()),
             initial_subjects: Vec::new(),
+            update_interval_ms: None,
+            responses_debounced: None,
+            client_id: None,
+            subprotocol: None,
         }],
     };
     let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
@@ -893,4 +901,448 @@ fn end_to_end_live_loopback_desk_record_with_kalshi_ws_v2_grammar() {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+// =================================================================================================
+// 4. Wave 2 grammar fixes: Rule 5.3(n)(vii) isolation, plan-driven params, IBKR multi-subject &
+//    distinct client_id, PMUS/Coinbase/ForecastEx S3 pagination, primary sources, & CME FTP NLST
+// =================================================================================================
+
+#[test]
+fn wave2_grammar_fixes_primary_sources_and_ftp_nlst_loopback() {
+    // 1. Rule 5.3(n)(vii) isolation: `rfqCreated` MUST emit 0 DBSP graph deltas (only `rfqClosed`
+    //    may emit `combo_leg`), and corrupt JSON emits `SeqField::Unreadable`.
+    {
+        let entry = entry_for(
+            pmus_ws_retail::GRAMMAR_PRIVATE,
+            TransportKind::WebSocketTls,
+            StreamForm::Unnumbered,
+            RootRule::Whole,
+        );
+        let mut proj = projector_for_entry(&entry).expect("pmus private ws");
+        let rfq_created = load_fixture_json("polymarket-us/rfq_created.json");
+        let p_created = proj.project_bytes(&payload_bytes(&rfq_created));
+        assert!(
+            p_created.graph_deltas.is_empty(),
+            "Rule 5.3(n)(vii): rfqCreated MUST NOT emit DBSP graph deltas, got {:?}",
+            p_created.graph_deltas
+        );
+        let p_bad = proj.project_bytes(b"{not valid json");
+        assert_eq!(p_bad.seq, SeqField::Unreadable);
+    }
+
+    // 2. Plan-driven `responses_debounced: Some(false)` + `"books"` alias on PMUS WS and
+    //    `update_interval_ms: Some(0)` (`Ms0`) on Kalshi WS + validation rejects bad interval.
+    {
+        let mut pmus_entry = entry_for(
+            pmus_ws_retail::GRAMMAR_MARKETS,
+            TransportKind::WebSocketTls,
+            StreamForm::Unnumbered,
+            RootRule::Whole,
+        );
+        pmus_entry.feed = Some("books".to_owned());
+        pmus_entry.responses_debounced = Some(false);
+        let mut pmus_proj = projector_for_entry(&pmus_entry).expect("pmus books");
+        let encoded = pmus_proj
+            .encode_intent(&ActIntent::Subscribe {
+                entry_id: pmus_entry.id.clone(),
+                subjects: vec!["btc-up-or-down".to_owned()],
+            })
+            .expect("encode pmus books");
+        let OutboundPayload::WsText(pmus_text) = encoded.expect("ws text") else {
+            panic!("expected WsText");
+        };
+        let pmus_json: Value = serde_json::from_str(&pmus_text).expect("valid pmus json");
+        assert_eq!(
+            pmus_json
+                .get("subscribe")
+                .and_then(|s| s.get("responsesDebounced")),
+            None,
+            "responses_debounced=false must omit responsesDebounced"
+        );
+        pmus_entry.responses_debounced = Some(true);
+        let mut pmus_proj_deb = projector_for_entry(&pmus_entry).expect("pmus books debounced");
+        let encoded_deb = pmus_proj_deb
+            .encode_intent(&ActIntent::Subscribe {
+                entry_id: pmus_entry.id.clone(),
+                subjects: vec!["btc-up-or-down".to_owned()],
+            })
+            .expect("encode pmus books debounced");
+        let OutboundPayload::WsText(pmus_text_deb) = encoded_deb.expect("ws text") else {
+            panic!("expected WsText");
+        };
+        let pmus_json_deb: Value = serde_json::from_str(&pmus_text_deb).expect("valid pmus json");
+        assert_eq!(
+            pmus_json_deb
+                .get("subscribe")
+                .and_then(|s| s.get("responsesDebounced"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+
+        let mut kalshi_entry = entry_for(
+            kalshi_ws_v2::GRAMMAR,
+            TransportKind::WebSocketTls,
+            StreamForm::NumberedPerSubscription,
+            RootRule::Whole,
+        );
+        kalshi_entry.feed = Some("orderbook_delta".to_owned());
+        kalshi_entry.update_interval_ms = Some(0);
+        let mut kalshi_proj = projector_for_entry(&kalshi_entry).expect("kalshi ms0");
+        let k_out = kalshi_proj
+            .encode_intent(&ActIntent::Subscribe {
+                entry_id: kalshi_entry.id.clone(),
+                subjects: vec!["KXBTC-TEST".to_owned()],
+            })
+            .expect("encode kalshi ms0");
+        let OutboundPayload::WsText(k_text) = k_out.expect("ws text") else {
+            panic!("expected WsText");
+        };
+        let k_json: Value = serde_json::from_str(&k_text).expect("valid kalshi json");
+        assert_eq!(
+            k_json
+                .get("params")
+                .and_then(|p| p.get("update_interval_ms"))
+                .and_then(Value::as_u64),
+            Some(0)
+        );
+
+        let mut bad_plan = default_plan();
+        bad_plan.entries[0].update_interval_ms = Some(50);
+        assert!(
+            bad_plan.validate().is_err(),
+            "update_interval_ms outside {{0, 100}} must fail validation"
+        );
+    }
+
+    // 3. IBKR TWS: distinct client_id per entry, duplicate client_id rejected by validate(),
+    //    multi-subject Subscribe + Unsubscribe + 2-frame RotateDepthSlot (`[Cancel, Req]`).
+    {
+        let mut e1 = entry_for(
+            ibkr_tws::GRAMMAR,
+            TransportKind::TwsTcp,
+            StreamForm::RequestScopedCallbacks,
+            RootRule::Whole,
+        );
+        e1.id = "ibkr_a".to_owned();
+        e1.connect_addr = "127.0.0.1:4001".to_owned();
+        e1.client_id = Some(41);
+        let mut e2 = e1.clone();
+        e2.id = "ibkr_b".to_owned();
+        e2.client_id = Some(41);
+
+        let dup_plan = CapturePlan {
+            plan_version: 1,
+            rows_version: "test".to_owned(),
+            divisibility_chain: vec![1],
+            tape: PlanTapeSettings {
+                level: 3,
+                segment_bytes: 1024 * 1024,
+                mark_every_ms: 2_000,
+                hold_bytes: 1024 * 1024,
+            },
+            disk_guard: DiskGuard {
+                free_floor_bytes: 100_000,
+                margin_bytes: 100_000,
+                check_every_ms: 1_000,
+            },
+            allowances: vec![AllowanceSpec {
+                key: "test".to_owned(),
+                max_concurrent: 4,
+                max_per_window: 100,
+                window_ms: 1_000,
+            }],
+            entries: vec![e1.clone(), e2],
+        };
+        assert!(
+            dup_plan.validate().is_err(),
+            "duplicate (connect_addr, client_id) on TwsTcp must fail validation"
+        );
+
+        let mut proj = projector_for_entry(&e1).expect("ibkr proj");
+        let sub_batch = proj
+            .encode_intent_batch(&ActIntent::Subscribe {
+                entry_id: e1.id.clone(),
+                subjects: vec![
+                    "conid:751234567@FORECASTX".to_owned(),
+                    "XSP:OPT:SMART:USD".to_owned(),
+                ],
+            })
+            .expect("multi-subject subscribe");
+        assert_eq!(
+            sub_batch.len(),
+            2,
+            "multi-subject IBKR Subscribe must emit one ReqMktData unit per subject"
+        );
+        let unsub_batch = proj
+            .encode_intent_batch(&ActIntent::Unsubscribe {
+                entry_id: e1.id.clone(),
+                subjects: vec![
+                    "conid:751234567@FORECASTX".to_owned(),
+                    "XSP:OPT:SMART:USD".to_owned(),
+                ],
+            })
+            .expect("multi-subject unsubscribe");
+        assert_eq!(unsub_batch.len(), 2);
+
+        let rot_batch = proj
+            .encode_intent_batch(&ActIntent::RotateDepthSlot {
+                entry_id: e1.id.clone(),
+                slot: 0,
+                cancel_subject: Some("conid:751234567@FORECASTX".to_owned()),
+                request_subject: "conid:751234568@FORECASTX".to_owned(),
+            })
+            .expect("rotate depth slot");
+        assert_eq!(
+            rot_batch.len(),
+            2,
+            "RotateDepthSlot with cancel_subject must emit [CancelMktDepth, ReqMktDepth]"
+        );
+    }
+
+    // 4. PMUS REST markets pagination, Coinbase REST FUTURE pagination, ForecastEx S3 XML `<Key>`,
+    //    and all registered primary-source channels.
+    {
+        let pmus_rest = entry_for(
+            pmus_rest_retail::GRAMMAR,
+            TransportKind::Http1Tls,
+            StreamForm::PagedRead,
+            RootRule::Whole,
+        );
+        let mut pmus_proj = projector_for_entry(&pmus_rest).expect("pmus rest");
+        let pmus_page = serde_json::json!({
+            "markets": [{
+                "slug": "test-pmus-slug",
+                "marketSides": [{"id": "s1", "long": true}],
+                "active": true,
+                "closed": false
+            }],
+            "nextPageToken": "NEXT_PMUS_TOK"
+        });
+        let p = pmus_proj.project_bytes(&serde_json::to_vec(&pmus_page).expect("json"));
+        assert!(
+            p.next_cursor
+                .as_deref()
+                .is_some_and(|c| c.contains("pageToken=NEXT_PMUS_TOK")),
+            "expected PMUS nextPageToken cursor, got {:?}",
+            p.next_cursor
+        );
+
+        let mut cb_rest = entry_for(
+            coinbase_rest_v3::GRAMMAR,
+            TransportKind::Http1Tls,
+            StreamForm::PagedRead,
+            RootRule::Whole,
+        );
+        cb_rest.endpoint =
+            "https://api.coinbase.com/api/v3/brokerage/market/products?product_type=FUTURE&limit=1000"
+                .to_owned();
+        let mut cb_proj = projector_for_entry(&cb_rest).expect("coinbase rest futures");
+        let cde_obj = load_fixture_json("coinbase/rest_product_cde_future.json");
+        let cb_page = serde_json::json!({
+            "products": [cde_obj.get("payload").expect("payload")],
+            "has_next": true
+        });
+        let p_cb = cb_proj.project_bytes(&serde_json::to_vec(&cb_page).expect("json"));
+        assert!(
+            p_cb.next_cursor
+                .as_deref()
+                .is_some_and(|c| c.contains("product_type=FUTURE") && c.contains("offset=1")),
+            "expected Coinbase FUTURE cursor with offset=1, got {:?}",
+            p_cb.next_cursor
+        );
+
+        let mut s3_entry = entry_for(
+            catalog_sources::GRAMMAR_FORECASTEX_S3,
+            TransportKind::Http1Tls,
+            StreamForm::PagedRead,
+            RootRule::Whole,
+        );
+        s3_entry.endpoint =
+            "https://forecastex-public-data.s3.amazonaws.com/?list-type=2&prefix=prices/"
+                .to_owned();
+        let mut s3_proj = projector_for_entry(&s3_entry).expect("forecastex s3");
+        let s3_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult>
+  <IsTruncated>true</IsTruncated>
+  <NextContinuationToken>TOK/2</NextContinuationToken>
+  <Contents><Key>prices/daily_prices_20261207.csv</Key></Contents>
+</ListBucketResult>"#;
+        let p_s3 = s3_proj.project_bytes(s3_xml);
+        assert!(p_s3.graph_deltas.iter().any(|d| matches!(
+            d,
+            GraphDelta::Node { id, weight: 1 } if id == "forecastex.s3_key:prices/daily_prices_20261207.csv"
+        )));
+        assert!(
+            p_s3.next_cursor
+                .as_deref()
+                .is_some_and(|c| c.contains("continuation-token=TOK%2F2")),
+            "expected S3 continuation cursor, got {:?}",
+            p_s3.next_cursor
+        );
+
+        for primary_ch in [
+            codec::primary_sources::GRAMMAR_BISON_REPLY,
+            codec::primary_sources::GRAMMAR_NWS_API,
+            codec::primary_sources::GRAMMAR_SEC_EDGAR,
+            codec::primary_sources::GRAMMAR_BLS_API_V2,
+            codec::primary_sources::GRAMMAR_PYTH_HERMES,
+            codec::primary_sources::GRAMMAR_CHAINLINK_STREAMS,
+            codec::primary_sources::GRAMMAR_HTTP_DOCUMENT,
+        ] {
+            let pe = entry_for(
+                primary_ch,
+                TransportKind::Http1Tls,
+                StreamForm::Document,
+                RootRule::Whole,
+            );
+            assert!(
+                projector_for_entry(&pe).is_ok(),
+                "primary source channel {primary_ch:?} must resolve cleanly"
+            );
+        }
+    }
+
+    // 5. CME FTP directory listing (`remote_path` ending with `/`): PASV + NLST -> latest CSV ->
+    //    PASV + RETR -> DBSP graph delta + replay_verify 0 mismatches!
+    {
+        let dir = fresh_temp_dir("cme-ftp-nlst-e2e");
+        let cme_csv =
+            json_object_to_csv_bytes(&load_fixture_json("ibkr/cme_ftp_event_contract_row.json"));
+        let ctrl_listener = TcpListener::bind("127.0.0.1:0").expect("bind ftp ctrl");
+        let ctrl_addr = ctrl_listener.local_addr().expect("ctrl addr");
+
+        let csv_for_server = cme_csv.clone();
+        let ftp_server = thread::spawn(move || {
+            let (mut ctrl, _) = ctrl_listener.accept().expect("accept ftp ctrl");
+            let _ = ctrl.set_read_timeout(Some(Duration::from_secs(5)));
+            ctrl.write_all(b"220 CME Loopback FTP ready\r\n")
+                .expect("write 220");
+            ctrl.flush().expect("flush");
+
+            let mut reader = std::io::BufReader::new(ctrl.try_clone().expect("clone ctrl"));
+            let mut pending_data: Option<TcpListener> = None;
+            loop {
+                let mut line = String::new();
+                let n = std::io::BufRead::read_line(&mut reader, &mut line).expect("read cmd");
+                if n == 0 {
+                    break;
+                }
+                let trimmed = line.trim();
+                if trimmed.starts_with("USER ") {
+                    ctrl.write_all(b"331 Password required\r\n").expect("331");
+                } else if trimmed.starts_with("PASS ") {
+                    ctrl.write_all(b"230 Logged in\r\n").expect("230");
+                } else if trimmed == "TYPE I" {
+                    ctrl.write_all(b"200 Binary mode\r\n").expect("200");
+                } else if trimmed == "PASV" {
+                    let dl = TcpListener::bind("127.0.0.1:0").expect("bind pasv");
+                    let p = dl.local_addr().expect("pasv addr").port();
+                    let p1 = p / 256;
+                    let p2 = p % 256;
+                    let msg = format!("227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\r\n");
+                    pending_data = Some(dl);
+                    ctrl.write_all(msg.as_bytes()).expect("227");
+                } else if trimmed.starts_with("NLST ") {
+                    let dl = pending_data.take().expect("pasv before nlst");
+                    ctrl.write_all(b"150 Listing\r\n").expect("150");
+                    ctrl.flush().expect("flush 150");
+                    let (mut ds, _) = dl.accept().expect("accept nlst data");
+                    ds.write_all(
+                        b"CME.EventContracts.20261206.csv\r\nCME.EventContracts.20261207.csv\r\n",
+                    )
+                    .expect("write nlst");
+                    drop(ds);
+                    ctrl.write_all(b"226 Transfer complete\r\n").expect("226");
+                } else if trimmed == "RETR /fprf/csv/CME.EventContracts.20261207.csv" {
+                    let dl = pending_data.take().expect("pasv before retr");
+                    ctrl.write_all(b"150 Opening binary mode\r\n").expect("150");
+                    ctrl.flush().expect("flush 150");
+                    let (mut ds, _) = dl.accept().expect("accept retr data");
+                    ds.write_all(&csv_for_server).expect("write csv");
+                    drop(ds);
+                    ctrl.write_all(b"226 Transfer complete\r\n").expect("226");
+                } else if trimmed == "QUIT" {
+                    ctrl.write_all(b"221 Goodbye\r\n").expect("221");
+                    ctrl.flush().expect("flush 221");
+                    break;
+                } else {
+                    panic!("unexpected FTP command: {trimmed:?}");
+                }
+                ctrl.flush().expect("flush reply");
+            }
+        });
+
+        let mut ftp_entry = entry_for(
+            catalog_sources::GRAMMAR_CME_FTP,
+            TransportKind::FtpPassive,
+            StreamForm::Document,
+            RootRule::Whole,
+        );
+        ftp_entry.id = "cme_ftp_dir".to_owned();
+        ftp_entry.origin = "cme".to_owned();
+        ftp_entry.endpoint = format!("ftp://127.0.0.1:{}/fprf/csv/", ctrl_addr.port());
+        ftp_entry.connect_addr = ctrl_addr.to_string();
+        ftp_entry.server_name = "127.0.0.1".to_owned();
+        ftp_entry.authority = EntryAuthority::ReadOnly {
+            account: "anonymous".to_owned(),
+        };
+
+        let plan = CapturePlan {
+            plan_version: 1,
+            rows_version: "2026-12-07-canonical-v4".to_owned(),
+            divisibility_chain: vec![1],
+            tape: PlanTapeSettings {
+                level: 3,
+                segment_bytes: 16 * 1024 * 1024,
+                mark_every_ms: 2_000,
+                hold_bytes: 16 * 1024 * 1024,
+            },
+            disk_guard: DiskGuard {
+                free_floor_bytes: 100_000,
+                margin_bytes: 100_000,
+                check_every_ms: 500,
+            },
+            allowances: vec![AllowanceSpec {
+                key: "test".to_owned(),
+                max_concurrent: 4,
+                max_per_window: 100,
+                window_ms: 60_000,
+            }],
+            entries: vec![ftp_entry],
+        };
+        let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+        let runtime = RecordRuntime {
+            trust: TrustStore::webpki_mozilla(),
+            clock: Arc::new(this_run::now),
+            max_duration: Some(Duration::from_millis(350)),
+            disk_probe: Box::new(|path, guard| {
+                Ok(HostReadingStatement {
+                    volume_path: path.display().to_string(),
+                    free_bytes: 10_000_000_000,
+                    floor_bytes: guard.free_floor_bytes,
+                    margin_bytes: guard.margin_bytes,
+                    decision: HostDiskDecision::Continue,
+                })
+            }),
+            projector_factory: Box::new(projector_for_entry),
+        };
+        let summary =
+            run_record_session(plan.clone(), plan_bytes, plan_digest, &dir, runtime).expect("run");
+        ftp_server.join().expect("ftp server joined");
+        assert!(!summary.tape_shut_seen);
+
+        let recovered = Supervisor::recover_from_tape(&dir).expect("recover ftp dir tape");
+        assert!(
+            recovered.graph().has_node("cme.gbx_id:42281364"),
+            "expected NLST-selected latest CME CSV to project gbx_id:42281364"
+        );
+        let replay = replay_verify(&dir, &PlanPolicy::new(plan)).expect("replay ftp dir");
+        assert!(
+            replay.mismatches.is_empty(),
+            "ftp dir replay mismatches: {:?}",
+            replay.mismatches
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

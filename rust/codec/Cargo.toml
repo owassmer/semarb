@@ -1,9 +1,8 @@
-# Origin-named session grammars: typed read-only request forms and wire projections.
+# Origin-named session grammars: typed request forms and canonical wire-to-tree projections.
 #
-# Depends on nothing of ours (`tape`, `wire`, `exact`). Decodes wire bytes into closed grammar
-# enumerations and typed request bytes, with zero defaults, zero wildcard arms, and zero reading
-# of what a message establishes (meaning belongs strictly to `exact`'s single `Establishes`
-# evaluator).
+# Depends solely on `exact` so every codec projects wire bytes directly into `exact::tree::Builder`
+# (one single tree representation across the desk — zero duplicate tree or translation layer).
+# Makes no claim about what a message establishes: meaning belongs strictly to `exact`'s evaluator.
 [package]
 name = "codec"
 version.workspace = true
@@ -11,6 +10,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+exact = { path = "../exact" }
 serde_json = "1"
 
 [dev-dependencies]

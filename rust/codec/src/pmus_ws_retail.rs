@@ -715,3 +715,13 @@ pub fn decode(bytes: &[u8]) -> Result<Projection, Refusal> {
         value: found.join(","),
     })
 }
+
+/// Stream one Polymarket US Retail WS JSON frame directly into [`exact::tree::Builder`].
+pub fn project_into(bytes: &[u8], builder: &mut crate::tree::Builder) {
+    crate::tree::parse_json_into(bytes, builder);
+}
+
+/// Project one Polymarket US Retail WS JSON frame into the canonical §2 [`exact::tree::Tree`].
+pub fn project_tree(bytes: &[u8]) -> crate::tree::Tree {
+    crate::tree::parse_json_tree(bytes)
+}

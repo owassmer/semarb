@@ -60,12 +60,33 @@ pub const KIND_PARTIAL_OR_MALFORMED: u8 = 9;
 const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_UPGRADE_HEAD_BYTES: usize = 32 * 1024;
 
-/// Move-consumed authorization witness for outbound WebSocket frames.
+/// Outbound WebSocket payload produced by a move-consumed [`AuthorizedMessage`] witness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutboundMessage {
+    /// Standard unredacted frame (wire bytes == tape bytes).
+    Plain(Message),
+    /// UTF-8 text frame whose wire payload contains a credential (e.g. a CDP WebSocket JWT) while
+    /// ONLY `tape_text` is recorded on the tape.
+    RedactedText {
+        wire_text: String,
+        tape_text: String,
+    },
+}
+
+/// Transport-layer RFC 6455 control frame (`Ping`, `Pong`, `Close`) carrying no application data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlFrame {
+    Ping(Vec<u8>),
+    Pong(Vec<u8>),
+    Close(Vec<u8>),
+}
+
+/// Move-consumed authorization witness for outbound WebSocket application frames.
 pub trait AuthorizedMessage {
     type Rejection: Into<String>;
 
-    /// Consume the authorization token at `gate_at` and yield the outbound [`Message`] to transmit.
-    fn materialize_at(self, gate_at: Stamp) -> Result<Message, Self::Rejection>;
+    /// Consume the authorization token at `gate_at` and yield the [`OutboundMessage`] to transmit.
+    fn materialize_at(self, gate_at: Stamp) -> Result<OutboundMessage, Self::Rejection>;
 }
 
 /// Checked WebSocket send fault separating pre-wire refusals from post-write-entry socket errors.
@@ -394,8 +415,11 @@ impl Connection {
     }
 
     /// Send one WebSocket frame consuming a single-use [`AuthorizedMessage`] witness immediately
-    /// before socket `write_all`, recording the unmasked frame on write entry and separating
-    /// pre-wire refusals (`SendError::BeforeWire`) from post-write faults (`SendError::AfterWrite`).
+    /// before socket `write_all`, recording the unmasked (or redacted) frame on write entry and
+    /// separating pre-wire refusals (`SendError::BeforeWire`) from post-write faults
+    /// (`SendError::AfterWrite`).
+    ///
+    /// This is the sole outbound application-data transmission method on [`Connection`].
     pub fn send_authorized<A>(&mut self, auth: A) -> Result<(Seq, Stamp), SendError>
     where
         A: AuthorizedMessage,
@@ -404,39 +428,54 @@ impl Connection {
             return Err(SendError::BeforeWire(Error::Closed));
         };
         let gate_at = (self.clock)();
-        let message = match auth.materialize_at(gate_at) {
+        let outbound = match auth.materialize_at(gate_at) {
             Ok(msg) => msg,
             Err(rejection) => {
                 return Err(SendError::BeforeWire(Error::Protocol(rejection.into())));
             }
         };
-        let (opcode, kind, payload): (u8, u8, Vec<u8>) = match message {
-            Message::Text(text) => (0x1, KIND_TEXT, text.into_bytes()),
-            Message::Binary(bytes) => (0x2, KIND_BINARY, bytes),
-            Message::Ping(bytes) => {
+        let (opcode, kind, wire_payload, tape_payload): (u8, u8, Vec<u8>, Vec<u8>) = match outbound
+        {
+            OutboundMessage::Plain(Message::Text(text)) => {
+                let bytes = text.into_bytes();
+                (0x1, KIND_TEXT, bytes.clone(), bytes)
+            }
+            OutboundMessage::Plain(Message::Binary(bytes)) => {
+                (0x2, KIND_BINARY, bytes.clone(), bytes)
+            }
+            OutboundMessage::Plain(Message::Ping(bytes)) => {
                 if bytes.len() > 125 {
                     return Err(SendError::BeforeWire(Error::Protocol(
                         "ping payload exceeds 125 bytes".to_owned(),
                     )));
                 }
-                (0x9, KIND_PING, bytes)
+                (0x9, KIND_PING, bytes.clone(), bytes)
             }
-            Message::Pong(bytes) => {
+            OutboundMessage::Plain(Message::Pong(bytes)) => {
                 if bytes.len() > 125 {
                     return Err(SendError::BeforeWire(Error::Protocol(
                         "pong payload exceeds 125 bytes".to_owned(),
                     )));
                 }
-                (0xA, KIND_PONG, bytes)
+                (0xA, KIND_PONG, bytes.clone(), bytes)
             }
-            Message::Close(bytes) => {
+            OutboundMessage::Plain(Message::Close(bytes)) => {
                 if bytes.len() > 125 || bytes.len() == 1 {
                     return Err(SendError::BeforeWire(Error::Protocol(
                         "invalid close payload length".to_owned(),
                     )));
                 }
-                (0x8, KIND_CLOSE, bytes)
+                (0x8, KIND_CLOSE, bytes.clone(), bytes)
             }
+            OutboundMessage::RedactedText {
+                wire_text,
+                tape_text,
+            } => (
+                0x1,
+                KIND_TEXT,
+                wire_text.into_bytes(),
+                tape_text.into_bytes(),
+            ),
         };
 
         let mut mask = [0u8; 4];
@@ -445,9 +484,9 @@ impl Connection {
                 "getrandom mask: {err}"
             ))));
         }
-        let encoded = encode_client_frame(opcode, &payload, mask);
+        let encoded = encode_client_frame(opcode, &wire_payload, mask);
         let at = (self.clock)();
-        if let Err(shut) = self.record_sent(kind, payload, at) {
+        if let Err(shut) = self.record_sent(kind, tape_payload, at) {
             return Err(SendError::BeforeWire(Error::Tape(shut)));
         }
         let sent_seq = self.last_sent_seq;
@@ -464,60 +503,41 @@ impl Connection {
         Ok((seq, at))
     }
 
-    /// Send one WebSocket frame (client-masked per RFC 6455 §5.3), recording the unmasked frame
-    /// bytes onto the tape.
-    pub fn send(&mut self, message: &Message) -> Result<Stamp, Error> {
-        let (opcode, kind, payload): (u8, u8, &[u8]) = match message {
-            Message::Text(text) => (0x1, KIND_TEXT, text.as_bytes()),
-            Message::Binary(bytes) => (0x2, KIND_BINARY, bytes.as_slice()),
-            Message::Ping(bytes) => {
+    /// Send one transport-layer RFC 6455 control frame (`Ping`, `Pong`, or `Close`), recording
+    /// the unmasked frame bytes onto the tape. Cannot transmit application text or binary data.
+    pub fn send_control(&mut self, frame: ControlFrame) -> Result<Stamp, Error> {
+        let (opcode, kind, payload): (u8, u8, Vec<u8>) = match frame {
+            ControlFrame::Ping(bytes) => {
                 if bytes.len() > 125 {
                     return Err(Error::Protocol("ping payload exceeds 125 bytes".to_owned()));
                 }
-                (0x9, KIND_PING, bytes.as_slice())
+                (0x9, KIND_PING, bytes)
             }
-            Message::Pong(bytes) => {
+            ControlFrame::Pong(bytes) => {
                 if bytes.len() > 125 {
                     return Err(Error::Protocol("pong payload exceeds 125 bytes".to_owned()));
                 }
-                (0xA, KIND_PONG, bytes.as_slice())
+                (0xA, KIND_PONG, bytes)
             }
-            Message::Close(bytes) => {
+            ControlFrame::Close(bytes) => {
                 if bytes.len() > 125 || bytes.len() == 1 {
                     return Err(Error::Protocol("invalid close payload length".to_owned()));
                 }
-                (0x8, KIND_CLOSE, bytes.as_slice())
+                (0x8, KIND_CLOSE, bytes)
             }
         };
 
         let mut mask = [0u8; 4];
         getrandom::fill(&mut mask)
             .map_err(|err| Error::Protocol(format!("getrandom mask: {err}")))?;
-        let encoded = encode_client_frame(opcode, payload, mask);
+        let encoded = encode_client_frame(opcode, &payload, mask);
         if let Err(err) = self.tls.write_all(&encoded).and_then(|()| self.tls.flush()) {
             let msg = format!("ws write: {err}");
             self.finish_stream(Why::Failed(msg))?;
             return Err(Error::Io(err));
         }
         let at = (self.clock)();
-        self.record_sent(kind, payload.to_vec(), at)?;
-        Ok(at)
-    }
-
-    /// Send a UTF-8 WebSocket text message whose wire payload contains a credential (such as a
-    /// Coinbase CDP WebSocket JWT), while recording ONLY the authorized redacted text on the tape.
-    pub fn send_redacted_text(&mut self, wire_text: &str, tape_text: &str) -> Result<Stamp, Error> {
-        let mut mask = [0u8; 4];
-        getrandom::fill(&mut mask)
-            .map_err(|err| Error::Protocol(format!("getrandom mask: {err}")))?;
-        let encoded = encode_client_frame(0x1, wire_text.as_bytes(), mask);
-        if let Err(err) = self.tls.write_all(&encoded).and_then(|()| self.tls.flush()) {
-            let msg = format!("ws write: {err}");
-            self.finish_stream(Why::Failed(msg))?;
-            return Err(Error::Io(err));
-        }
-        let at = (self.clock)();
-        self.record_sent(KIND_TEXT, tape_text.as_bytes().to_vec(), at)?;
+        self.record_sent(kind, payload, at)?;
         Ok(at)
     }
 

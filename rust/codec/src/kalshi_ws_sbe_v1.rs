@@ -7,6 +7,7 @@
 //!   does not assign a sequence), `sendingTsMs: i64`, `requestId: u64`.
 //! - Control commands and acknowledgments travel as JSON text frames decoded by [`crate::kalshi_ws_v2`].
 
+use crate::tree::{build_tree, parse_json_into, Builder, Tree};
 use crate::{Refusal, SourceInstant};
 
 /// WebSocket `Sec-WebSocket-Protocol` token and grammar identifier.
@@ -250,4 +251,230 @@ pub fn decode(bytes: &[u8]) -> Result<Projection, Refusal> {
         },
         source_instant,
     })
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset + 4)?;
+    let arr: [u8; 4] = match slice.try_into() {
+        Ok(a) => a,
+        Err(_) => return None,
+    };
+    Some(u32::from_le_bytes(arr))
+}
+
+fn read_sbe_var_str(bytes: &[u8], offset: usize) -> Result<(String, usize), String> {
+    let len_u32 = match read_u32_le(bytes, offset) {
+        Some(v) => v,
+        None => return Err(format!("sbe_var_str_len_truncated_at_{offset}")),
+    };
+    let len = match usize::try_from(len_u32) {
+        Ok(v) => v,
+        Err(_) => return Err("sbe_var_str_len_overflow".to_owned()),
+    };
+    let start = offset + 4;
+    let end = match start.checked_add(len) {
+        Some(v) => v,
+        None => return Err("sbe_var_str_end_overflow".to_owned()),
+    };
+    let slice = match bytes.get(start..end) {
+        Some(s) => s,
+        None => {
+            return Err(format!(
+                "sbe_var_str_truncated:needed_{end}_actual_{}",
+                bytes.len()
+            ))
+        }
+    };
+    match std::str::from_utf8(slice) {
+        Ok(s) => Ok((s.to_owned(), end)),
+        Err(_) => Err(format!("sbe_var_str_invalid_utf8_at_{start}")),
+    }
+}
+
+fn emit_num(sink: &mut Builder, key: &[u8], val: impl ToString) {
+    sink.key(key);
+    let s = val.to_string();
+    sink.number(s.as_bytes());
+}
+
+/// Stream one Kalshi Predictions SBE v1 binary frame directly into [`exact::tree::Builder`].
+///
+/// Header, delivery fields, repeating groups (`yes_levels`/`no_levels`), variable-length strings
+/// (`market_ticker`, `index_name`, embedded JSON), and Template 34 (`PythValue`) fixed-block
+/// timestamps/values (`rawPrice`, `sourceTsMs`, `publishTsMs`) are decoded directly from raw bytes;
+/// corrupt trailing subtrees emit `sink.refused(...)` while the header stands.
+pub fn project_into(bytes: &[u8], sink: &mut Builder) {
+    let proj = match decode(bytes) {
+        Ok(p) => p,
+        Err(refusal) => {
+            let r = refusal.to_string();
+            sink.refused(r.as_bytes());
+            return;
+        }
+    };
+    sink.open_object();
+    emit_num(sink, b"blockLength", proj.block_length);
+    emit_num(sink, b"templateId", proj.template.id());
+    emit_num(sink, b"schemaId", proj.schema_id);
+    emit_num(sink, b"version", proj.version);
+    emit_num(sink, b"sid", proj.sid);
+    emit_num(sink, b"seq", proj.raw_seq);
+    emit_num(sink, b"sendingTsMs", proj.sending_ts_ms);
+    emit_num(sink, b"raw_len", bytes.len());
+    if let Some(req_id) = proj.request_id {
+        emit_num(sink, b"requestId", req_id);
+    }
+
+    let mut off = SBE_HEADER_LEN + usize::from(proj.block_length);
+    match proj.template {
+        Template::OrderbookSnapshot => {
+            let mut groups_ok = true;
+            for gname in ["yes_levels", "no_levels"] {
+                sink.key(gname.as_bytes());
+                let gbl = match read_u16_le(bytes, off) {
+                    Ok(v) => usize::from(v),
+                    Err(e) => {
+                        let r = e.to_string();
+                        sink.refused(r.as_bytes());
+                        groups_ok = false;
+                        break;
+                    }
+                };
+                let gcnt = match read_u32_le(bytes, off + 2) {
+                    Some(v) => match usize::try_from(v) {
+                        Ok(n) => n,
+                        Err(_) => {
+                            sink.refused(b"sbe_group_count_overflow");
+                            groups_ok = false;
+                            break;
+                        }
+                    },
+                    None => {
+                        let r = format!("sbe_group_header_truncated_at_{off}");
+                        sink.refused(r.as_bytes());
+                        groups_ok = false;
+                        break;
+                    }
+                };
+                off += 6;
+                let total_group_bytes = match gbl.checked_mul(gcnt) {
+                    Some(n) => n,
+                    None => {
+                        sink.refused(b"sbe_group_size_overflow");
+                        groups_ok = false;
+                        break;
+                    }
+                };
+                let end = match off.checked_add(total_group_bytes) {
+                    Some(e) if e <= bytes.len() => e,
+                    Some(_) | None => {
+                        let r = format!("sbe_group_body_truncated:{gname}");
+                        sink.refused(r.as_bytes());
+                        groups_ok = false;
+                        break;
+                    }
+                };
+                sink.open_array();
+                if gbl >= 10 {
+                    for idx in 0..gcnt {
+                        let base = off + idx * gbl;
+                        match (read_u16_le(bytes, base), read_u64_le(bytes, base + 2)) {
+                            (Ok(px_raw), Ok(qty_raw)) => {
+                                sink.open_array();
+                                let p_s = px_raw.to_string();
+                                sink.number(p_s.as_bytes());
+                                let q_s = qty_raw.to_string();
+                                sink.number(q_s.as_bytes());
+                                sink.close();
+                            }
+                            (Err(e), _) | (_, Err(e)) => {
+                                let r = e.to_string();
+                                sink.refused(r.as_bytes());
+                            }
+                        }
+                    }
+                }
+                sink.close();
+                off = end;
+            }
+            if groups_ok && off < bytes.len() {
+                sink.key(b"market_ticker");
+                match read_sbe_var_str(bytes, off) {
+                    Ok((ticker, _)) => sink.text(ticker.as_bytes()),
+                    Err(reason) => sink.refused(reason.as_bytes()),
+                }
+            }
+        }
+        Template::OrderbookDelta | Template::OrderbookDeltaUser | Template::Trade => {
+            if let Some(SourceInstant::UnixMillis(ts)) = proj.source_instant {
+                emit_num(sink, b"sourceTsMs", ts);
+            }
+            if off < bytes.len() {
+                sink.key(b"market_ticker");
+                match read_sbe_var_str(bytes, off) {
+                    Ok((ticker, _)) => sink.text(ticker.as_bytes()),
+                    Err(reason) => sink.refused(reason.as_bytes()),
+                }
+            }
+        }
+        Template::CfBenchmarksValue | Template::CfBenchmarksValue5Hz => {
+            if off < bytes.len() {
+                sink.key(b"index_name");
+                match read_sbe_var_str(bytes, off) {
+                    Ok((index_name, next_off)) => {
+                        sink.text(index_name.as_bytes());
+                        if next_off < bytes.len() {
+                            sink.key(b"payload");
+                            match read_sbe_var_str(bytes, next_off) {
+                                Ok((json_text, _)) => parse_json_into(json_text.as_bytes(), sink),
+                                Err(reason) => sink.refused(reason.as_bytes()),
+                            }
+                        }
+                    }
+                    Err(reason) => sink.refused(reason.as_bytes()),
+                }
+            }
+        }
+        Template::PythValue => {
+            // Fixed block offsets 40..64: i64 rawPrice, i64 sourceTsMs, i64 publishTsMs.
+            if bytes.len() >= 64 {
+                if let (Ok(raw_px), Ok(src_ts), Ok(pub_ts)) = (
+                    read_i64_le(bytes, 40),
+                    read_i64_le(bytes, 48),
+                    read_i64_le(bytes, 56),
+                ) {
+                    emit_num(sink, b"rawPrice", raw_px);
+                    emit_num(sink, b"sourceTsMs", src_ts);
+                    emit_num(sink, b"publishTsMs", pub_ts);
+                }
+            }
+            if off < bytes.len() {
+                sink.key(b"symbol");
+                match read_sbe_var_str(bytes, off) {
+                    Ok((symbol, _)) => sink.text(symbol.as_bytes()),
+                    Err(reason) => sink.refused(reason.as_bytes()),
+                }
+            }
+        }
+        Template::Ticker
+        | Template::Fill
+        | Template::UserOrders
+        | Template::MarketPositions
+        | Template::OrderGroupUpdates
+        | Template::RfqCreated
+        | Template::RfqDeleted
+        | Template::QuoteCreated
+        | Template::QuoteAccepted
+        | Template::QuoteExecuted
+        | Template::RfqBatchCreated
+        | Template::RfqBatchDeleted
+        | Template::CommunicationsOther(_) => {}
+    }
+
+    sink.close();
+}
+
+/// Project one Kalshi Predictions SBE v1 binary frame directly into [`Tree`].
+pub fn project_tree(bytes: &[u8]) -> Tree {
+    build_tree(|b| project_into(bytes, b))
 }

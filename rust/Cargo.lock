@@ -133,6 +133,7 @@ name = "codec"
 version = "0.0.0"
 dependencies = [
  "base64",
+ "exact",
  "serde_json",
  "tape",
 ]

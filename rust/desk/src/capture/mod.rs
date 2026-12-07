@@ -21,17 +21,18 @@ pub mod statements;
 pub mod stream_runner;
 pub mod supervisor;
 
-use std::collections::BTreeMap;
+pub use stream_runner::{AcquisitionEffect, ProtocolWorkerPool};
+
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use tape::receipt::{self, Clock, Receipt, Shut};
-use tape::record::{Seq, Stamp};
+use tape::receipt::{self, Clock, Feed, Receipt, Shut, Tape};
+use tape::record::{Digest, Seq, Stamp};
 use wire::tls::TrustStore;
 
 use crate::capture::host_disk::check_disk_guard;
@@ -42,10 +43,7 @@ use crate::capture::plan::{
 use crate::capture::statements::{
     ActIntent, HostDiskDecision, HostReadingStatement, IssuedAuthority, OutcomeKind, Trigger,
 };
-use crate::capture::stream_runner::{
-    run_ftp_read, run_http1_read, run_ntp_read, run_tws_stream, run_ws_stream, FrameProjector,
-    Http1ReadErr, StreamCommand, StreamEvent, TwsStreamConfig, WsStreamConfig,
-};
+use crate::capture::stream_runner::{FrameProjector, StreamEvent};
 use crate::capture::supervisor::{
     replay_verify_with_policy_factory, AcquisitionPolicy, IssueOutcome, ProposedAct, RecordingView,
     StateView, Supervisor, SupervisorError,
@@ -452,6 +450,106 @@ impl AcquisitionPolicy for PlanPolicy {
                         },
                     });
                 }
+
+                // 5. Re-poll started non-streaming entries whose declared `refresh_every_secs`
+                //    interval has elapsed with zero active local work and no pending cursor.
+                for entry in &self.plan.entries {
+                    let Some(secs) = entry.refresh_every_secs else {
+                        continue;
+                    };
+                    if secs == 0
+                        || matches!(
+                            entry.transport,
+                            TransportKind::WebSocketTls | TransportKind::TwsTcp
+                        )
+                    {
+                        continue;
+                    }
+                    if !view.entry_started(&entry.id) {
+                        continue;
+                    }
+                    if view.pending_cursor(&entry.id).is_some() {
+                        continue;
+                    }
+                    let gov = view.governance_rule(&entry.id);
+                    if gov.as_deref() == Some("halt") {
+                        continue;
+                    }
+                    if view.pending_local_work(&entry.id) > 0 {
+                        continue;
+                    }
+                    let Some(last_ns) = view.last_entry_act_mono_ns(&entry.id) else {
+                        continue;
+                    };
+                    let Some(interval_ns) = secs.checked_mul(1_000_000_000) else {
+                        continue;
+                    };
+                    if !clock
+                        .monotonic_ns
+                        .checked_sub(last_ns)
+                        .is_some_and(|elapsed| elapsed >= interval_ns)
+                    {
+                        continue;
+                    }
+                    if !view.allowance_available(&entry.allowance_key, 1, clock.monotonic_ns) {
+                        continue;
+                    }
+                    let account = match &entry.authority {
+                        EntryAuthority::ReadOnly { account } => account.clone(),
+                        EntryAuthority::AuthorizedEffect { account, .. } => account.clone(),
+                    };
+                    let (op, intent) = match entry.transport {
+                        TransportKind::NtpUdp => (
+                            "ntp_sync",
+                            ActIntent::NtpSync {
+                                entry_id: entry.id.clone(),
+                                peer: entry.connect_addr.clone(),
+                            },
+                        ),
+                        TransportKind::Http1Tls => match entry.form {
+                            StreamForm::PagedRead => (
+                                "paged_read",
+                                ActIntent::PagedRead {
+                                    entry_id: entry.id.clone(),
+                                    target: entry.endpoint.clone(),
+                                    cursor: None,
+                                },
+                            ),
+                            StreamForm::Document
+                            | StreamForm::NumberedPerSubscription
+                            | StreamForm::Unnumbered
+                            | StreamForm::NumberedPerConnection
+                            | StreamForm::RequestScopedCallbacks => (
+                                "fetch_document",
+                                ActIntent::FetchDocument {
+                                    entry_id: entry.id.clone(),
+                                    target: entry.endpoint.clone(),
+                                },
+                            ),
+                        },
+                        TransportKind::FtpPassive => (
+                            "fetch_document",
+                            ActIntent::FetchDocument {
+                                entry_id: entry.id.clone(),
+                                target: entry.endpoint.clone(),
+                            },
+                        ),
+                        TransportKind::WebSocketTls | TransportKind::TwsTcp => continue,
+                    };
+                    return Some(ProposedAct {
+                        entry_id: Some(entry.id.clone()),
+                        authority: IssuedAuthority {
+                            route: entry.endpoint.clone(),
+                            account,
+                            operation: op.to_owned(),
+                            max_cash_effect_micros: 0,
+                            allowance_key: entry.allowance_key.clone(),
+                            allowance_cost: 1,
+                            read_only_enforced: true,
+                        },
+                        intent,
+                    });
+                }
                 None
             }
             Trigger::Startup => {
@@ -583,28 +681,92 @@ impl RecordRuntime {
     }
 }
 
-struct LiveStreamHandle {
-    tx: Sender<StreamCommand>,
-    wake: wire::poll::WakeHandle,
-    join: Option<JoinHandle<()>>,
+/// Live handle to an active [`CaptureEngine`] session running in the background while streaming
+/// every committed tape record to zero or more live [`tape::receipt::Feed`] consumers.
+pub struct CaptureHandle {
+    receipt: Receipt,
+    stop_tx: Sender<String>,
+    join: JoinHandle<Result<RecordSummary, SupervisorError>>,
 }
 
-/// Run a full `desk record` session for `plan` into `tape_dir` using `runtime`.
-///
-/// Guarantees:
-/// 1. States `capture/plan` and syncs durably before any socket opens.
-/// 2. Checks the host volume disk floor (`capture/host`) before startup and periodically.
-/// 3. Runs the single supervisor loop: every act is stated and synced (`receipt.sync()`) BEFORE
-///    its transport command leaves on the stream thread.
-/// 4. On disk floor trigger, `max_duration`, or storage `Shut`, wakes every stream thread to close
-///    with `Why::Desk`, joins every thread, and closes the `Tape` with its final durable mark.
-pub fn run_record_session(
-    plan: CapturePlan,
+impl CaptureHandle {
+    /// Shared receipt for appending additional desk statements onto the same single tape.
+    pub fn receipt(&self) -> &Receipt {
+        &self.receipt
+    }
+
+    /// Request an orderly `Trigger::Shutdown` stop (`Why::Desk` on every live transport).
+    pub fn request_stop(&self, reason: impl Into<String>) {
+        let _ = self.stop_tx.send(reason.into());
+    }
+
+    /// Wait for the capture session to finish cleanly and return its final [`RecordSummary`].
+    pub fn join(self) -> Result<RecordSummary, SupervisorError> {
+        let Self {
+            receipt: _keep_receipt,
+            stop_tx: _keep_stop_tx,
+            join,
+        } = self;
+        match join.join() {
+            Ok(res) => res,
+            Err(_) => Err(SupervisorError::Plan(plan::PlanError(
+                "capture session thread panicked".to_owned(),
+            ))),
+        }
+    }
+}
+
+/// Entrypoint for launching a live `desk record` capture engine with live [`tape::receipt::Feed`]
+/// fan-out to downstream consumers (`exact` view, latent space, trading loop) over the single tape.
+pub struct CaptureEngine;
+
+impl CaptureEngine {
+    /// Validate `plan`, preflight all grammar projectors, open the single tape with `extra_feeds`
+    /// live consumer feeds, state `capture/plan` durably, and start the supervisor + stateless
+    /// [`ProtocolWorkerPool`] thread.
+    pub fn start(
+        plan: CapturePlan,
+        plan_bytes: Vec<u8>,
+        plan_digest: Digest,
+        tape_dir: PathBuf,
+        runtime: RecordRuntime,
+        extra_feeds: usize,
+    ) -> Result<(CaptureHandle, Vec<Feed>), SupervisorError> {
+        let (supervisor, tape, feeds) = prepare_session(
+            &plan,
+            plan_bytes,
+            plan_digest,
+            &tape_dir,
+            &runtime,
+            extra_feeds,
+        )?;
+        let receipt = tape.receipt();
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let join = thread::Builder::new()
+            .name("capture-supervisor".to_owned())
+            .spawn(move || {
+                run_opened_session(plan, supervisor, tape, tape_dir, runtime, Some(stop_rx))
+            })
+            .map_err(|err| SupervisorError::Directory(tape::directory::Error::Io(err)))?;
+        Ok((
+            CaptureHandle {
+                receipt,
+                stop_tx,
+                join,
+            },
+            feeds,
+        ))
+    }
+}
+
+fn prepare_session(
+    plan: &CapturePlan,
     plan_bytes: Vec<u8>,
-    plan_digest: tape::record::Digest,
+    plan_digest: Digest,
     tape_dir: &Path,
-    runtime: RecordRuntime,
-) -> Result<RecordSummary, SupervisorError> {
+    runtime: &RecordRuntime,
+    extra_feeds: usize,
+) -> Result<(Supervisor, Tape, Vec<Feed>), SupervisorError> {
     plan.validate()?;
     // Preflight grammar resolution for every entry BEFORE opening the tape or any socket so an
     // unregistered channel fails immediately with zero side effects.
@@ -617,8 +779,8 @@ pub fn run_record_session(
     // to the exact committed predecessor cut (`predecessor_cut = receipt.run().0`).
     let run_id = this_run::run()
         .map_err(|err| SupervisorError::Directory(tape::directory::Error::Io(err)))?;
-    let settings = plan.tape.to_receipt_settings(0);
-    let (tape, _feeds) = receipt::open(tape_dir, &settings, run_id, runtime.clock.clone())?;
+    let settings = plan.tape.to_receipt_settings(extra_feeds);
+    let (tape, feeds) = receipt::open(tape_dir, &settings, run_id, runtime.clock.clone())?;
     let receipt = tape.receipt();
     let predecessor_cut = receipt.run().0;
 
@@ -649,12 +811,103 @@ pub fn run_record_session(
     };
     supervisor.set_tape_dir(tape_dir);
     supervisor.state_plan(&receipt, plan_bytes, (runtime.clock)())?;
+    Ok((supervisor, tape, feeds))
+}
+
+/// Run a full `desk record` session for `plan` into `tape_dir` using `runtime`.
+///
+/// Guarantees:
+/// 1. States `capture/plan` and syncs durably before any socket opens.
+/// 2. Checks the host volume disk floor (`capture/host`) before startup and periodically.
+/// 3. Runs the single supervisor loop + stateless [`ProtocolWorkerPool`]: every act is stated and
+///    synced (`receipt.sync()`) BEFORE its transport command leaves on the worker thread.
+/// 4. On disk floor trigger, `max_duration`, or storage `Shut`, wakes every stream thread to close
+///    with `Why::Desk`, joins every thread, and closes the `Tape` with its final durable mark.
+pub fn run_record_session(
+    plan: CapturePlan,
+    plan_bytes: Vec<u8>,
+    plan_digest: Digest,
+    tape_dir: &Path,
+    runtime: RecordRuntime,
+) -> Result<RecordSummary, SupervisorError> {
+    let (supervisor, tape, _feeds) =
+        prepare_session(&plan, plan_bytes, plan_digest, tape_dir, &runtime, 0)?;
+    run_opened_session(
+        plan,
+        supervisor,
+        tape,
+        tape_dir.to_path_buf(),
+        runtime,
+        None,
+    )
+}
+
+fn intent_to_acquisition_effect(
+    plan: &CapturePlan,
+    attempt_id: u64,
+    intent: &ActIntent,
+) -> Option<AcquisitionEffect> {
+    match intent {
+        ActIntent::OpenStream { entry_id, .. } => {
+            let entry = plan.entries.iter().find(|e| &e.id == entry_id).cloned()?;
+            Some(AcquisitionEffect::OpenStream { entry, attempt_id })
+        }
+        ActIntent::Subscribe { entry_id, .. }
+        | ActIntent::Unsubscribe { entry_id, .. }
+        | ActIntent::RotateDepthSlot { entry_id, .. } => Some(AcquisitionEffect::SendOnStream {
+            entry_id: entry_id.clone(),
+            attempt_id,
+            intent: intent.clone(),
+        }),
+        ActIntent::PagedRead {
+            entry_id, cursor, ..
+        } => {
+            let entry = plan.entries.iter().find(|e| &e.id == entry_id).cloned()?;
+            Some(AcquisitionEffect::PagedRead {
+                entry,
+                attempt_id,
+                cursor: cursor.clone(),
+            })
+        }
+        ActIntent::FetchDocument { entry_id, .. } => {
+            let entry = plan.entries.iter().find(|e| &e.id == entry_id).cloned()?;
+            Some(AcquisitionEffect::FetchDocument { entry, attempt_id })
+        }
+        ActIntent::NtpSync { entry_id, .. } => {
+            let entry = plan.entries.iter().find(|e| &e.id == entry_id).cloned()?;
+            Some(AcquisitionEffect::NtpPoll { entry, attempt_id })
+        }
+        ActIntent::CloseStream { entry_id, reason } => Some(AcquisitionEffect::CloseStream {
+            entry_id: entry_id.clone(),
+            attempt_id: Some(attempt_id),
+            reason: reason.clone(),
+        }),
+        ActIntent::StopDesk { .. } => None,
+    }
+}
+
+fn run_opened_session(
+    plan: CapturePlan,
+    mut supervisor: Supervisor,
+    tape: Tape,
+    tape_dir: PathBuf,
+    runtime: RecordRuntime,
+    stop_rx: Option<Receiver<String>>,
+) -> Result<RecordSummary, SupervisorError> {
+    let receipt = tape.receipt();
+    let RecordRuntime {
+        trust,
+        clock,
+        max_duration,
+        disk_probe,
+        projector_factory,
+    } = runtime;
 
     // Check host volume free space immediately before opening any socket.
-    let initial_disk = (runtime.disk_probe)(tape_dir, &plan.disk_guard)
+    let initial_disk = (disk_probe)(&tape_dir, &plan.disk_guard)
         .map_err(|err| SupervisorError::Directory(tape::directory::Error::Io(err)))?;
     let initial_stop = initial_disk.decision == HostDiskDecision::StopNearFloor;
-    let initial_disk_at = (runtime.clock)();
+    let initial_disk_at = (clock)();
     supervisor.state_host_reading(&receipt, initial_disk, initial_disk_at)?;
 
     let policy = PlanPolicy::new(plan.clone());
@@ -676,28 +929,20 @@ pub fn run_record_session(
     }
 
     let (ev_tx, ev_rx): (Sender<StreamEvent>, Receiver<StreamEvent>) = mpsc::channel();
-    let mut live_streams: BTreeMap<String, LiveStreamHandle> = BTreeMap::new();
-    let mut oneshot_workers: Vec<JoinHandle<()>> = Vec::new();
+    let mut workers = ProtocolWorkerPool::new(trust, clock.clone(), projector_factory, ev_tx);
 
     // Launch all startup entries through the supervisor's durable act-before-bytes path.
     for _ in 0..plan.entries.len() {
-        let clock_now = (runtime.clock)();
+        let clock_now = (clock)();
         match supervisor.evaluate_and_issue(&receipt, &policy, Trigger::Startup, clock_now)? {
             None => break,
             Some(IssueOutcome::RefusedLocalCapability { .. }) => continue,
             Some(IssueOutcome::Issued {
                 attempt_id, intent, ..
             }) => {
-                spawn_for_intent(
-                    &plan,
-                    attempt_id,
-                    &intent,
-                    &receipt,
-                    &runtime,
-                    &ev_tx,
-                    &mut live_streams,
-                    &mut oneshot_workers,
-                );
+                if let Some(effect) = intent_to_acquisition_effect(&plan, attempt_id, &intent) {
+                    workers.dispatch(effect, &receipt);
+                }
             }
         }
     }
@@ -719,27 +964,35 @@ pub fn run_record_session(
     });
 
     // Single supervisor event loop: handles stream handoffs/outcomes/graph deltas, non-starving
-    // periodic timer ticks, and disk guard.
+    // periodic timer ticks (including `refresh_every_secs`), worker reaping, external stop signals,
+    // and disk guard.
     loop {
-        if let Some(max_dur) = runtime.max_duration {
+        workers.reap_finished_workers();
+
+        if let Some(ref rx) = stop_rx {
+            if let Ok(reason) = rx.try_recv() {
+                stop_reason = reason;
+                let _ =
+                    supervisor.evaluate_and_issue(&receipt, &policy, Trigger::Shutdown, (clock)());
+                break;
+            }
+        }
+
+        if let Some(max_dur) = max_duration {
             if started.elapsed() >= max_dur {
                 stop_reason = "max_duration_elapsed".to_owned();
-                let _ = supervisor.evaluate_and_issue(
-                    &receipt,
-                    &policy,
-                    Trigger::Shutdown,
-                    (runtime.clock)(),
-                );
+                let _ =
+                    supervisor.evaluate_and_issue(&receipt, &policy, Trigger::Shutdown, (clock)());
                 break;
             }
         }
 
         if last_disk_check.elapsed() >= disk_every {
             last_disk_check = Instant::now();
-            match (runtime.disk_probe)(tape_dir, &plan.disk_guard) {
+            match (disk_probe)(&tape_dir, &plan.disk_guard) {
                 Ok(reading) => {
                     let near_floor = reading.decision == HostDiskDecision::StopNearFloor;
-                    let disk_at = (runtime.clock)();
+                    let disk_at = (clock)();
                     if let Err(SupervisorError::Tape(shut)) =
                         supervisor.state_host_reading(&receipt, reading, disk_at)
                     {
@@ -767,16 +1020,17 @@ pub fn run_record_session(
         }
 
         // Non-starving monotonic timer tick: advances parked cursors, launches allowance-deferred
-        // startup entries, reconnects ended streaming entries, and issues newly ready scope
-        // subscriptions even under continuous inbound traffic where `ev_rx.recv_timeout` never
-        // hits `Timeout`.
+        // startup entries, reconnects ended streaming entries, issues newly ready scope
+        // subscriptions, and schedules due `refresh_every_secs` polls even under continuous inbound
+        // traffic where `ev_rx.recv_timeout` never hits `Timeout`.
         if last_timer_tick.elapsed() >= timer_every {
             last_timer_tick = Instant::now();
-            let tick_at = (runtime.clock)();
+            let tick_at = (clock)();
             if supervisor.has_pending_cursors()
                 || supervisor.has_unstarted_eligible_entry(tick_at.monotonic_ns)
                 || supervisor.has_disconnected_streaming_entry()
                 || supervisor.has_pending_subscription()
+                || supervisor.has_due_refresh_entry(tick_at.monotonic_ns)
             {
                 match supervisor.evaluate_and_issue(
                     &receipt,
@@ -789,16 +1043,11 @@ pub fn run_record_session(
                     Ok(Some(IssueOutcome::Issued {
                         attempt_id, intent, ..
                     })) => {
-                        spawn_for_intent(
-                            &plan,
-                            attempt_id,
-                            &intent,
-                            &receipt,
-                            &runtime,
-                            &ev_tx,
-                            &mut live_streams,
-                            &mut oneshot_workers,
-                        );
+                        if let Some(effect) =
+                            intent_to_acquisition_effect(&plan, attempt_id, &intent)
+                        {
+                            workers.dispatch(effect, &receipt);
+                        }
                     }
                     Ok(Some(IssueOutcome::RefusedLocalCapability { .. })) | Ok(None) => {}
                     Err(SupervisorError::Tape(shut)) => {
@@ -839,16 +1088,11 @@ pub fn run_record_session(
                             Ok(Some(IssueOutcome::Issued {
                                 attempt_id, intent, ..
                             })) => {
-                                spawn_for_intent(
-                                    &plan,
-                                    attempt_id,
-                                    &intent,
-                                    &receipt,
-                                    &runtime,
-                                    &ev_tx,
-                                    &mut live_streams,
-                                    &mut oneshot_workers,
-                                );
+                                if let Some(effect) =
+                                    intent_to_acquisition_effect(&plan, attempt_id, &intent)
+                                {
+                                    workers.dispatch(effect, &receipt);
+                                }
                             }
                             Ok(Some(IssueOutcome::RefusedLocalCapability { .. })) | Ok(None) => {}
                             Err(SupervisorError::Tape(shut)) => {
@@ -872,7 +1116,7 @@ pub fn run_record_session(
                         OutcomeKind::ConnectFailed(reason),
                         at,
                     );
-                    live_streams.remove(&entry_id);
+                    workers.remove_ended_stream(&entry_id);
                 }
                 StreamEvent::SentOnStream {
                     entry_id,
@@ -967,16 +1211,11 @@ pub fn run_record_session(
                                     Ok(Some(IssueOutcome::Issued {
                                         attempt_id, intent, ..
                                     })) => {
-                                        spawn_for_intent(
-                                            &plan,
-                                            attempt_id,
-                                            &intent,
-                                            &receipt,
-                                            &runtime,
-                                            &ev_tx,
-                                            &mut live_streams,
-                                            &mut oneshot_workers,
-                                        );
+                                        if let Some(effect) =
+                                            intent_to_acquisition_effect(&plan, attempt_id, &intent)
+                                        {
+                                            workers.dispatch(effect, &receipt);
+                                        }
                                     }
                                     Ok(Some(IssueOutcome::RefusedLocalCapability { .. }))
                                     | Ok(None) => {}
@@ -1004,14 +1243,10 @@ pub fn run_record_session(
                     ..
                 } => {
                     supervisor.mark_stream_ended(&entry_id, stream, ended_seq);
-                    if let Some(mut handle) = live_streams.remove(&entry_id) {
-                        if let Some(j) = handle.join.take() {
-                            let _ = j.join();
-                        }
-                    }
+                    workers.remove_ended_stream(&entry_id);
                     if !has_streaming_entries
-                        && live_streams.is_empty()
-                        && runtime.max_duration.is_none()
+                        && workers.live_stream_count() == 0
+                        && max_duration.is_none()
                     {
                         stop_reason = "all_streams_ended".to_owned();
                         break;
@@ -1025,11 +1260,12 @@ pub fn run_record_session(
             },
             Err(RecvTimeoutError::Timeout) => {
                 // Idle fallback tick (the monotonic non-starving tick above already runs under load).
-                let tick_at = (runtime.clock)();
+                let tick_at = (clock)();
                 if supervisor.has_pending_cursors()
                     || supervisor.has_unstarted_eligible_entry(tick_at.monotonic_ns)
                     || supervisor.has_disconnected_streaming_entry()
                     || supervisor.has_pending_subscription()
+                    || supervisor.has_due_refresh_entry(tick_at.monotonic_ns)
                 {
                     match supervisor.evaluate_and_issue(
                         &receipt,
@@ -1042,16 +1278,11 @@ pub fn run_record_session(
                         Ok(Some(IssueOutcome::Issued {
                             attempt_id, intent, ..
                         })) => {
-                            spawn_for_intent(
-                                &plan,
-                                attempt_id,
-                                &intent,
-                                &receipt,
-                                &runtime,
-                                &ev_tx,
-                                &mut live_streams,
-                                &mut oneshot_workers,
-                            );
+                            if let Some(effect) =
+                                intent_to_acquisition_effect(&plan, attempt_id, &intent)
+                            {
+                                workers.dispatch(effect, &receipt);
+                            }
                         }
                         Ok(Some(IssueOutcome::RefusedLocalCapability { .. })) | Ok(None) => {}
                         Err(SupervisorError::Tape(shut)) => {
@@ -1068,20 +1299,8 @@ pub fn run_record_session(
     }
 
     // Orderly stop: wake every live stream thread so each closes with `Why::Desk` and flushes
-    // final `capture/passed_over`, then join all stream and one-shot worker threads before closing.
-    for (_entry_id, mut handle) in live_streams {
-        let _ = handle.tx.send(StreamCommand::Stop {
-            attempt_id: None,
-            reason: stop_reason.clone(),
-        });
-        let _ = handle.wake.wake();
-        if let Some(j) = handle.join.take() {
-            let _ = j.join();
-        }
-    }
-    for worker in oneshot_workers {
-        let _ = worker.join();
-    }
+    // final `capture/passed_over`, close pooled HTTP keep-alive sockets, and join all worker threads.
+    workers.stop_all(&stop_reason);
 
     // Drain any final events emitted while joining so every handoff, outcome, evidenced graph
     // delta, and unconsumed continuation cursor established by in-flight responses reaches the
@@ -1191,533 +1410,6 @@ pub fn run_record_session(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_for_intent(
-    plan: &CapturePlan,
-    attempt_id: u64,
-    intent: &ActIntent,
-    receipt: &Receipt,
-    runtime: &RecordRuntime,
-    ev_tx: &Sender<StreamEvent>,
-    live_streams: &mut BTreeMap<String, LiveStreamHandle>,
-    oneshot_workers: &mut Vec<JoinHandle<()>>,
-) {
-    match intent {
-        ActIntent::OpenStream { entry_id, .. } => {
-            let Some(entry) = plan.entries.iter().find(|e| &e.id == entry_id).cloned() else {
-                return;
-            };
-            let Ok((poll, wake)) = wire::poll::WakeablePoll::new() else {
-                return;
-            };
-            let (cmd_tx, cmd_rx) = mpsc::channel();
-            let receipt_c = receipt.clone();
-            let clock_c = runtime.clock.clone();
-            let ev_c = ev_tx.clone();
-            let projector = match (runtime.projector_factory)(&entry) {
-                Ok(p) => p,
-                Err(reason) => {
-                    let _ = ev_tx.send(StreamEvent::Handoff {
-                        entry_id: entry_id.clone(),
-                        attempt_id,
-                        stream: None,
-                        result: statements::HandoffResult::FailedBeforeWire { reason },
-                        at: (runtime.clock)(),
-                    });
-                    return;
-                }
-            };
-
-            let join = match entry.transport {
-                TransportKind::WebSocketTls => {
-                    let (host_header, target_path) = split_endpoint_host_and_target(&entry);
-                    let extra_headers = match sign_headers_for_entry(
-                        &entry,
-                        "GET",
-                        &host_header,
-                        &target_path,
-                        (runtime.clock)().wall_ns,
-                    ) {
-                        Ok(h) => h,
-                        Err(reason) => {
-                            let _ = ev_tx.send(StreamEvent::Handoff {
-                                entry_id: entry_id.clone(),
-                                attempt_id,
-                                stream: None,
-                                result: statements::HandoffResult::FailedBeforeWire { reason },
-                                at: (runtime.clock)(),
-                            });
-                            return;
-                        }
-                    };
-                    let cfg = WsStreamConfig {
-                        entry,
-                        open_attempt_id: attempt_id,
-                        host_header,
-                        target_path,
-                        extra_headers,
-                        trust: runtime.trust.clone(),
-                        connect_timeout: Duration::from_secs(10),
-                        max_message_bytes: 16 * 1024 * 1024,
-                        flush_passed_over_every: 10_000,
-                    };
-                    thread::Builder::new()
-                        .name(format!("ws-{entry_id}"))
-                        .spawn(move || {
-                            run_ws_stream(cfg, receipt_c, clock_c, poll, cmd_rx, ev_c, projector);
-                        })
-                }
-                TransportKind::TwsTcp => {
-                    let cfg = TwsStreamConfig {
-                        entry,
-                        open_attempt_id: attempt_id,
-                        version_range: "v226..228 +PACEAPI".to_owned(),
-                        connect_timeout: Duration::from_secs(10),
-                        max_unit_bytes: 16 * 1024 * 1024,
-                    };
-                    thread::Builder::new()
-                        .name(format!("tws-{entry_id}"))
-                        .spawn(move || {
-                            run_tws_stream(cfg, receipt_c, clock_c, poll, cmd_rx, ev_c, projector);
-                        })
-                }
-                TransportKind::Http1Tls | TransportKind::FtpPassive | TransportKind::NtpUdp => {
-                    return;
-                }
-            };
-
-            if let Ok(join) = join {
-                live_streams.insert(
-                    entry_id.clone(),
-                    LiveStreamHandle {
-                        tx: cmd_tx,
-                        wake,
-                        join: Some(join),
-                    },
-                );
-            }
-        }
-        ActIntent::NtpSync { entry_id, .. } => {
-            let Some(entry) = plan.entries.iter().find(|e| &e.id == entry_id).cloned() else {
-                return;
-            };
-            let entry_id_owned = entry_id.clone();
-            let receipt_c = receipt.clone();
-            let clock_c = runtime.clock.clone();
-            let ev_c = ev_tx.clone();
-            if let Ok(worker) = thread::Builder::new()
-                .name(format!("ntp-{entry_id}"))
-                .spawn(move || {
-                    let timeout = Duration::from_millis(entry.silence_timeout_ms);
-                    let res = run_ntp_read(&entry, timeout, &receipt_c, clock_c.clone());
-                    let at = clock_c();
-                    match res {
-                        Ok(reading) => {
-                            let _ = ev_c.send(StreamEvent::Handoff {
-                                entry_id: entry_id_owned.clone(),
-                                attempt_id,
-                                stream: Some(reading.stream_id),
-                                result: statements::HandoffResult::AcceptedByTransport {
-                                    sent_seq: reading.sent_seq,
-                                },
-                                at,
-                            });
-                            let _ = ev_c.send(StreamEvent::Outcome {
-                                entry_id: entry_id_owned,
-                                attempt_id,
-                                stream: Some(reading.stream_id),
-                                outcome: OutcomeKind::SettledByOrigin {
-                                    ack_seq: reading.reply_seq,
-                                },
-                                at,
-                            });
-                        }
-                        Err(wire::ntp::Error::Tape(shut)) => {
-                            let _ = ev_c.send(StreamEvent::TapeShut {
-                                entry_id: entry_id_owned,
-                                shut,
-                            });
-                        }
-                        Err(wire::ntp::Error::AfterSend {
-                            stream_id,
-                            sent_seq,
-                            timed_out,
-                            reason: _,
-                        }) => {
-                            // Request datagram was witnessed on wire: record AcceptedByTransport
-                            // so `unresolved_external_effect` stays true across live & recovery!
-                            let _ = ev_c.send(StreamEvent::Handoff {
-                                entry_id: entry_id_owned.clone(),
-                                attempt_id,
-                                stream: Some(stream_id),
-                                result: statements::HandoffResult::AcceptedByTransport { sent_seq },
-                                at,
-                            });
-                            if timed_out {
-                                let _ = ev_c.send(StreamEvent::Outcome {
-                                    entry_id: entry_id_owned,
-                                    attempt_id,
-                                    stream: Some(stream_id),
-                                    outcome: OutcomeKind::TimedOut {
-                                        after_ms: entry.silence_timeout_ms,
-                                    },
-                                    at,
-                                });
-                            }
-                        }
-                        Err(err) => {
-                            let _ = ev_c.send(StreamEvent::Outcome {
-                                entry_id: entry_id_owned,
-                                attempt_id,
-                                stream: None,
-                                outcome: OutcomeKind::ConnectFailed(err.to_string()),
-                                at,
-                            });
-                        }
-                    }
-                })
-            {
-                oneshot_workers.push(worker);
-            }
-        }
-        ActIntent::PagedRead { entry_id, .. } | ActIntent::FetchDocument { entry_id, .. } => {
-            let cursor_override = match intent {
-                ActIntent::PagedRead { cursor, .. } => cursor.clone(),
-                ActIntent::OpenStream { .. }
-                | ActIntent::Subscribe { .. }
-                | ActIntent::Unsubscribe { .. }
-                | ActIntent::RotateDepthSlot { .. }
-                | ActIntent::FetchDocument { .. }
-                | ActIntent::NtpSync { .. }
-                | ActIntent::CloseStream { .. }
-                | ActIntent::StopDesk { .. } => None,
-            };
-            let Some(entry) = plan.entries.iter().find(|e| &e.id == entry_id).cloned() else {
-                return;
-            };
-            let entry_id_owned = entry_id.clone();
-            let receipt_c = receipt.clone();
-            let clock_c = runtime.clock.clone();
-            let ev_c = ev_tx.clone();
-            let trust_c = runtime.trust.clone();
-            let mut projector = match (runtime.projector_factory)(&entry) {
-                Ok(p) => p,
-                Err(reason) => {
-                    let _ = ev_tx.send(StreamEvent::Handoff {
-                        entry_id: entry_id_owned,
-                        attempt_id,
-                        stream: None,
-                        result: statements::HandoffResult::FailedBeforeWire { reason },
-                        at: (runtime.clock)(),
-                    });
-                    return;
-                }
-            };
-            let is_paged = matches!(intent, ActIntent::PagedRead { .. });
-
-            match entry.transport {
-                TransportKind::Http1Tls => {
-                    let (default_host, default_target) = split_endpoint_host_and_target(&entry);
-                    let (host_header, request_target) = match cursor_override {
-                        Some(ref cur) => {
-                            if cur.starts_with("https://") || cur.starts_with("wss://") {
-                                split_url_host_and_target(cur, &entry.server_name)
-                            } else {
-                                (default_host, cur.clone())
-                            }
-                        }
-                        None => (default_host, default_target),
-                    };
-                    let io_timeout = Duration::from_millis(entry.silence_timeout_ms);
-                    // One issued act executes STRICTLY ONE HTTP GET. Any continuation cursor is
-                    // reported back to the single supervisor, which checks stop & allowance state
-                    // before durably issuing a separate `capture/act` for the next page.
-                    if let Ok(worker) = thread::Builder::new()
-                        .name(format!("http-{entry_id}-{attempt_id}"))
-                        .spawn(move || {
-                            let headers = match sign_headers_for_entry(
-                                &entry,
-                                "GET",
-                                &host_header,
-                                &request_target,
-                                clock_c().wall_ns,
-                            ) {
-                                Ok(h) => h,
-                                Err(reason) => {
-                                    let _ = ev_c.send(StreamEvent::Handoff {
-                                        entry_id: entry_id_owned,
-                                        attempt_id,
-                                        stream: None,
-                                        result: statements::HandoffResult::FailedBeforeWire {
-                                            reason,
-                                        },
-                                        at: clock_c(),
-                                    });
-                                    return;
-                                }
-                            };
-                            let req = wire::http1::Request {
-                                method: "GET".to_owned(),
-                                target: request_target,
-                                headers,
-                                body: Vec::new(),
-                            };
-                            match run_http1_read(
-                                &entry,
-                                attempt_id,
-                                &host_header,
-                                &req,
-                                &trust_c,
-                                Duration::from_secs(10),
-                                io_timeout,
-                                64 * 1024 * 1024,
-                                &receipt_c,
-                                clock_c.clone(),
-                            ) {
-                                Ok(ok) => {
-                                    let at = clock_c();
-                                    let _ = ev_c.send(StreamEvent::Handoff {
-                                        entry_id: entry_id_owned.clone(),
-                                        attempt_id,
-                                        stream: ok.stream_id,
-                                        result: ok.handoff,
-                                        at,
-                                    });
-                                    let settled_source = match (ok.stream_id, &ok.outcome) {
-                                        (Some(sid), OutcomeKind::SettledByOrigin { ack_seq }) => {
-                                            Some((sid, *ack_seq))
-                                        }
-                                        _ => None,
-                                    };
-                                    let mut next_cursor: Option<String> = None;
-                                    if let Some((stream_id, source_seq)) = settled_source {
-                                        let proj = projector.project_bytes(&ok.response.body);
-                                        if !proj.graph_deltas.is_empty() {
-                                            let _ = ev_c.send(StreamEvent::GraphDeltas {
-                                                entry_id: entry_id_owned.clone(),
-                                                stream_id,
-                                                source_seq,
-                                                deltas: proj.graph_deltas,
-                                                at,
-                                            });
-                                        }
-                                        if is_paged {
-                                            next_cursor = proj.next_cursor;
-                                        }
-                                    }
-                                    let _ = ev_c.send(StreamEvent::Outcome {
-                                        entry_id: entry_id_owned.clone(),
-                                        attempt_id,
-                                        stream: ok.stream_id,
-                                        outcome: ok.outcome,
-                                        at,
-                                    });
-                                    if let (Some((stream_id, source_seq)), Some(next_target)) =
-                                        (settled_source, next_cursor)
-                                    {
-                                        let _ = ev_c.send(StreamEvent::PageCursor {
-                                            entry_id: entry_id_owned,
-                                            stream_id,
-                                            source_seq,
-                                            next_target,
-                                            at: clock_c(),
-                                        });
-                                    }
-                                }
-                                Err(Http1ReadErr::Tape(shut)) => {
-                                    let _ = ev_c.send(StreamEvent::TapeShut {
-                                        entry_id: entry_id_owned,
-                                        shut,
-                                    });
-                                }
-                                Err(Http1ReadErr::ConnectFailed(reason)) => {
-                                    let at = clock_c();
-                                    let _ = ev_c.send(StreamEvent::Outcome {
-                                        entry_id: entry_id_owned,
-                                        attempt_id,
-                                        stream: None,
-                                        outcome: OutcomeKind::ConnectFailed(reason),
-                                        at,
-                                    });
-                                }
-                                Err(Http1ReadErr::Indeterminate { stream_id, reason }) => {
-                                    let at = clock_c();
-                                    let _ = ev_c.send(StreamEvent::Handoff {
-                                        entry_id: entry_id_owned,
-                                        attempt_id,
-                                        stream: stream_id,
-                                        result: statements::HandoffResult::IndeterminateTransport {
-                                            reason,
-                                        },
-                                        at,
-                                    });
-                                }
-                            }
-                        })
-                    {
-                        oneshot_workers.push(worker);
-                    }
-                }
-                TransportKind::FtpPassive => {
-                    let remote_path = ftp_remote_path(&entry);
-                    let io_timeout = Duration::from_millis(entry.silence_timeout_ms);
-                    if let Ok(worker) = thread::Builder::new()
-                        .name(format!("ftp-{entry_id}"))
-                        .spawn(move || {
-                            match run_ftp_read(
-                                &entry,
-                                &remote_path,
-                                Duration::from_secs(10),
-                                io_timeout,
-                                64 * 1024 * 1024,
-                                &receipt_c,
-                                clock_c.clone(),
-                            ) {
-                                Ok(file) => {
-                                    let at = clock_c();
-                                    match file.end {
-                                        wire::ftp::TransferEnd::CompletedWith226 { .. } => {
-                                            let _ = ev_c.send(StreamEvent::SentOnStream {
-                                                entry_id: entry_id_owned.clone(),
-                                                stream_id: file.control_stream_id,
-                                                sent_seq: file.retr_sent_seq,
-                                            });
-                                            let _ = ev_c.send(StreamEvent::Handoff {
-                                                entry_id: entry_id_owned.clone(),
-                                                attempt_id,
-                                                stream: Some(file.data_stream_id),
-                                                result:
-                                                    statements::HandoffResult::AcceptedByTransport {
-                                                        sent_seq: file.retr_sent_seq,
-                                                    },
-                                                at,
-                                            });
-                                            let proj = projector.project_bytes(&file.bytes);
-                                            if !proj.graph_deltas.is_empty() {
-                                                let _ = ev_c.send(StreamEvent::GraphDeltas {
-                                                    entry_id: entry_id_owned.clone(),
-                                                    stream_id: file.data_stream_id,
-                                                    source_seq: file.transfer_end_seq,
-                                                    deltas: proj.graph_deltas,
-                                                    at,
-                                                });
-                                            }
-                                            let _ = ev_c.send(StreamEvent::Outcome {
-                                                entry_id: entry_id_owned,
-                                                attempt_id,
-                                                stream: Some(file.data_stream_id),
-                                                outcome: OutcomeKind::SettledByOrigin {
-                                                    ack_seq: file.transfer_end_seq,
-                                                },
-                                                at,
-                                            });
-                                        }
-                                        wire::ftp::TransferEnd::EofWithoutPositiveCompletion {
-                                            total_bytes,
-                                            reply_code,
-                                        } => {
-                                            // Do NOT project unverified bytes and do NOT discharge!
-                                            let _ = ev_c.send(StreamEvent::Handoff {
-                                                entry_id: entry_id_owned,
-                                                attempt_id,
-                                                stream: Some(file.data_stream_id),
-                                                result:
-                                                    statements::HandoffResult::IndeterminateTransport {
-                                                        reason: format!(
-                                                            "ftp transfer ended without positive completion (reply {reply_code}, {total_bytes} bytes)"
-                                                        ),
-                                                    },
-                                                at,
-                                            });
-                                        }
-                                        wire::ftp::TransferEnd::Interrupted {
-                                            total_bytes,
-                                            reason,
-                                        } => {
-                                            let _ = ev_c.send(StreamEvent::Handoff {
-                                                entry_id: entry_id_owned,
-                                                attempt_id,
-                                                stream: Some(file.data_stream_id),
-                                                result: statements::HandoffResult::Partial {
-                                                    bytes_written: total_bytes,
-                                                    reason: format!(
-                                                        "ftp transfer interrupted after {total_bytes} bytes: {reason}"
-                                                    ),
-                                                },
-                                                at,
-                                            });
-                                        }
-                                    }
-                                }
-                                Err(wire::ftp::Error::Tape(shut)) => {
-                                    let _ = ev_c.send(StreamEvent::TapeShut {
-                                        entry_id: entry_id_owned,
-                                        shut,
-                                    });
-                                }
-                                Err(wire::ftp::Error::Connect(reason)) => {
-                                    let _ = ev_c.send(StreamEvent::Outcome {
-                                        entry_id: entry_id_owned,
-                                        attempt_id,
-                                        stream: None,
-                                        outcome: OutcomeKind::ConnectFailed(reason),
-                                        at: clock_c(),
-                                    });
-                                }
-                                Err(err) => {
-                                    let _ = ev_c.send(StreamEvent::Handoff {
-                                        entry_id: entry_id_owned,
-                                        attempt_id,
-                                        stream: None,
-                                        result: statements::HandoffResult::IndeterminateTransport {
-                                            reason: err.to_string(),
-                                        },
-                                        at: clock_c(),
-                                    });
-                                }
-                            }
-                        })
-                    {
-                        oneshot_workers.push(worker);
-                    }
-                }
-                TransportKind::WebSocketTls | TransportKind::TwsTcp | TransportKind::NtpUdp => {}
-            }
-        }
-        ActIntent::Subscribe { entry_id, .. }
-        | ActIntent::Unsubscribe { entry_id, .. }
-        | ActIntent::RotateDepthSlot { entry_id, .. } => {
-            if let Some(handle) = live_streams.get(entry_id) {
-                let _ = handle.tx.send(StreamCommand::SendAuthorized {
-                    attempt_id,
-                    intent: intent.clone(),
-                });
-                let _ = handle.wake.wake();
-            } else {
-                let _ = ev_tx.send(StreamEvent::Handoff {
-                    entry_id: entry_id.clone(),
-                    attempt_id,
-                    stream: None,
-                    result: statements::HandoffResult::FailedBeforeWire {
-                        reason: format!("no live stream handle open for entry {entry_id:?}"),
-                    },
-                    at: (runtime.clock)(),
-                });
-            }
-        }
-        ActIntent::CloseStream { entry_id, reason } => {
-            if let Some(handle) = live_streams.get(entry_id) {
-                let _ = handle.tx.send(StreamCommand::Stop {
-                    attempt_id: Some(attempt_id),
-                    reason: reason.clone(),
-                });
-                let _ = handle.wake.wake();
-            }
-        }
-        ActIntent::StopDesk { .. } => {}
-    }
-}
-
 /// Sign orthogonal authentication headers strictly from the entry's [`AuthSpec`] and environment
 /// variables inside the credential boundary. Zero secrets ever appear in plans or on tape.
 pub fn sign_headers_for_entry(
@@ -1800,7 +1492,7 @@ pub fn sign_headers_for_entry(
                     entry.id
                 )
             })?;
-            let signer = wire::sign::CoinbaseCdpSigner::new(key_name, &private_key, &entry.id)
+            let signer = wire::sign::JwtBearerSigner::new(key_name, &private_key, &entry.id)
                 .map_err(|err| err.to_string())?;
             let now_secs = wall_ns / 1_000_000_000;
             let header = signer
@@ -1823,7 +1515,7 @@ fn register_entry_stream(
     }
 }
 
-fn ftp_remote_path(entry: &PlanEntry) -> String {
+pub(crate) fn ftp_remote_path(entry: &PlanEntry) -> String {
     let stripped = match entry.endpoint.strip_prefix("ftp://") {
         Some(rest) => rest,
         None => entry.endpoint.as_str(),
@@ -1834,11 +1526,11 @@ fn ftp_remote_path(entry: &PlanEntry) -> String {
     }
 }
 
-fn split_endpoint_host_and_target(entry: &PlanEntry) -> (String, String) {
+pub(crate) fn split_endpoint_host_and_target(entry: &PlanEntry) -> (String, String) {
     split_url_host_and_target(&entry.endpoint, &entry.server_name)
 }
 
-fn split_url_host_and_target(url: &str, fallback_host: &str) -> (String, String) {
+pub(crate) fn split_url_host_and_target(url: &str, fallback_host: &str) -> (String, String) {
     let stripped = match url
         .strip_prefix("wss://")
         .or_else(|| url.strip_prefix("https://"))
@@ -1878,7 +1570,7 @@ pub fn default_plan() -> CapturePlan {
     });
     CapturePlan {
         plan_version: 1,
-        rows_version: "2026-12-07-canonical-v3".to_owned(),
+        rows_version: "2026-12-07-canonical-v4".to_owned(),
         divisibility_chain: vec![1, 20, 40, 200, 2_000, 10_000],
         tape: PlanTapeSettings {
             level: 3,
@@ -1975,6 +1667,35 @@ pub fn default_plan() -> CapturePlan {
                 auth: kalshi_auth.clone(),
                 feed: Some("market_lifecycle_v2".to_owned()),
                 initial_subjects: Vec::new(),
+                update_interval_ms: None,
+                responses_debounced: None,
+                client_id: None,
+                subprotocol: None,
+            },
+            PlanEntry {
+                id: "kalshi_ws_trade".to_owned(),
+                origin: "kalshi".to_owned(),
+                channel: codec::kalshi_ws_v2::GRAMMAR.to_owned(),
+                form: StreamForm::NumberedPerSubscription,
+                transport: TransportKind::WebSocketTls,
+                endpoint: "wss://api.elections.kalshi.com/trade-api/ws/v2".to_owned(),
+                connect_addr: "api.elections.kalshi.com:443".to_owned(),
+                server_name: "api.elections.kalshi.com".to_owned(),
+                allowance_key: "kalshi_ws".to_owned(),
+                authority: EntryAuthority::ReadOnly {
+                    account: "kalshi-read".to_owned(),
+                },
+                root_rule: RootRule::Whole,
+                silence_timeout_ms: 35_000,
+                refresh_every_secs: None,
+                max_subjects_per_connection: None,
+                auth: kalshi_auth.clone(),
+                feed: Some("trade".to_owned()),
+                initial_subjects: Vec::new(),
+                update_interval_ms: None,
+                responses_debounced: None,
+                client_id: None,
+                subprotocol: None,
             },
             PlanEntry {
                 id: "kalshi_ws_ob_cohort".to_owned(),
@@ -2000,6 +1721,10 @@ pub fn default_plan() -> CapturePlan {
                 auth: kalshi_auth.clone(),
                 feed: Some("orderbook_delta".to_owned()),
                 initial_subjects: Vec::new(),
+                update_interval_ms: Some(100),
+                responses_debounced: None,
+                client_id: None,
+                subprotocol: None,
             },
             PlanEntry {
                 id: "kalshi_ws_mve_lifecycle".to_owned(),
@@ -2025,6 +1750,10 @@ pub fn default_plan() -> CapturePlan {
                 auth: kalshi_auth.clone(),
                 feed: Some("multivariate_market_lifecycle".to_owned()),
                 initial_subjects: Vec::new(),
+                update_interval_ms: None,
+                responses_debounced: None,
+                client_id: None,
+                subprotocol: None,
             },
             PlanEntry {
                 id: "kalshi_ws_communications".to_owned(),
@@ -2049,6 +1778,10 @@ pub fn default_plan() -> CapturePlan {
                 auth: kalshi_auth,
                 feed: Some("communications".to_owned()),
                 initial_subjects: Vec::new(),
+                update_interval_ms: None,
+                responses_debounced: None,
+                client_id: None,
+                subprotocol: None,
             },
             PlanEntry {
                 id: "kalshi_rest_catalog".to_owned(),
@@ -2071,6 +1804,10 @@ pub fn default_plan() -> CapturePlan {
                 auth: None,
                 feed: None,
                 initial_subjects: Vec::new(),
+                update_interval_ms: None,
+                responses_debounced: None,
+                client_id: None,
+                subprotocol: None,
             },
             // --- Polymarket US ---
             PlanEntry {
@@ -2093,6 +1830,10 @@ pub fn default_plan() -> CapturePlan {
                 auth: pmus_auth.clone(),
                 feed: Some("trades".to_owned()),
                 initial_subjects: Vec::new(),
+                update_interval_ms: None,
+                responses_debounced: None,
+                client_id: None,
+                subprotocol: None,
             },
             PlanEntry {
                 id: "pmus_ws_private_rfq".to_owned(),
@@ -2114,6 +1855,10 @@ pub fn default_plan() -> CapturePlan {
                 auth: pmus_auth.clone(),
                 feed: Some("rfq".to_owned()),
                 initial_subjects: Vec::new(),
+                update_interval_ms: None,
+                responses_debounced: None,
+                client_id: None,
+                subprotocol: None,
             },
             PlanEntry {
                 id: "pmus_ws_combo_uniform_sample".to_owned(),
@@ -2139,6 +1884,10 @@ pub fn default_plan() -> CapturePlan {
                 auth: pmus_auth.clone(),
                 feed: Some("books".to_owned()),
                 initial_subjects: Vec::new(),
+                update_interval_ms: None,
+                responses_debounced: Some(true),
+                client_id: None,
+                subprotocol: None,
             },
             PlanEntry {
                 id: "pmus_ws_chosen_leg_set".to_owned(),
@@ -2165,6 +1914,35 @@ pub fn default_plan() -> CapturePlan {
                 auth: pmus_auth,
                 feed: Some("books".to_owned()),
                 initial_subjects: Vec::new(),
+                update_interval_ms: None,
+                responses_debounced: Some(true),
+                client_id: None,
+                subprotocol: None,
+            },
+            PlanEntry {
+                id: "pmus_rest_markets".to_owned(),
+                origin: "polymarket-us".to_owned(),
+                channel: codec::pmus_rest_retail::GRAMMAR.to_owned(),
+                form: StreamForm::PagedRead,
+                transport: TransportKind::Http1Tls,
+                endpoint: "https://api.polymarket.us/v1/markets?closed=false&limit=100".to_owned(),
+                connect_addr: "api.polymarket.us:443".to_owned(),
+                server_name: "api.polymarket.us".to_owned(),
+                allowance_key: "pmus_rest".to_owned(),
+                authority: EntryAuthority::ReadOnly {
+                    account: "pmus-read".to_owned(),
+                },
+                root_rule: RootRule::Whole,
+                silence_timeout_ms: 30_000,
+                refresh_every_secs: Some(21_600),
+                max_subjects_per_connection: None,
+                auth: None,
+                feed: None,
+                initial_subjects: Vec::new(),
+                update_interval_ms: None,
+                responses_debounced: None,
+                client_id: None,
+                subprotocol: None,
             },
             // --- IBKR (Multi-Asset Read-Only + Public ForecastEx S3 & CME FTP) ---
             PlanEntry {
@@ -2187,6 +1965,10 @@ pub fn default_plan() -> CapturePlan {
                 auth: None,
                 feed: Some("start_api".to_owned()),
                 initial_subjects: Vec::new(),
+                update_interval_ms: None,
+                responses_debounced: None,
+                client_id: Some(11),
+                subprotocol: None,
             },
             PlanEntry {
                 id: "ibkr_tws_l2_rotator".to_owned(),
@@ -2211,6 +1993,10 @@ pub fn default_plan() -> CapturePlan {
                 auth: None,
                 feed: Some("start_api".to_owned()),
                 initial_subjects: Vec::new(),
+                update_interval_ms: None,
+                responses_debounced: None,
+                client_id: Some(12),
+                subprotocol: None,
             },
             PlanEntry {
                 id: "forecastex_s3_catalog".to_owned(),
@@ -2234,6 +2020,10 @@ pub fn default_plan() -> CapturePlan {
                 auth: None,
                 feed: None,
                 initial_subjects: Vec::new(),
+                update_interval_ms: None,
+                responses_debounced: None,
+                client_id: None,
+                subprotocol: None,
             },
             PlanEntry {
                 id: "cme_ftp_event_contracts".to_owned(),
@@ -2255,6 +2045,10 @@ pub fn default_plan() -> CapturePlan {
                 auth: None,
                 feed: None,
                 initial_subjects: Vec::new(),
+                update_interval_ms: None,
+                responses_debounced: None,
+                client_id: None,
+                subprotocol: None,
             },
             // --- Coinbase Advanced (CDE Regulated Futures + USD Spot) ---
             PlanEntry {
@@ -2277,6 +2071,35 @@ pub fn default_plan() -> CapturePlan {
                 auth: None,
                 feed: Some("heartbeats".to_owned()),
                 initial_subjects: Vec::new(),
+                update_interval_ms: None,
+                responses_debounced: None,
+                client_id: None,
+                subprotocol: None,
+            },
+            PlanEntry {
+                id: "coinbase_ws_ticker_batch".to_owned(),
+                origin: "coinbase".to_owned(),
+                channel: codec::coinbase_ws_advanced::GRAMMAR_PUBLIC.to_owned(),
+                form: StreamForm::NumberedPerConnection,
+                transport: TransportKind::WebSocketTls,
+                endpoint: "wss://advanced-trade-ws.coinbase.com/".to_owned(),
+                connect_addr: "advanced-trade-ws.coinbase.com:443".to_owned(),
+                server_name: "advanced-trade-ws.coinbase.com".to_owned(),
+                allowance_key: "coinbase_ws".to_owned(),
+                authority: EntryAuthority::ReadOnly {
+                    account: "coinbase-public".to_owned(),
+                },
+                root_rule: RootRule::Whole,
+                silence_timeout_ms: 15_000,
+                refresh_every_secs: None,
+                max_subjects_per_connection: None,
+                auth: None,
+                feed: Some("ticker_batch".to_owned()),
+                initial_subjects: Vec::new(),
+                update_interval_ms: None,
+                responses_debounced: None,
+                client_id: None,
+                subprotocol: None,
             },
             PlanEntry {
                 id: "coinbase_ws_l2_cohort".to_owned(),
@@ -2302,6 +2125,10 @@ pub fn default_plan() -> CapturePlan {
                 auth: None,
                 feed: Some("level2".to_owned()),
                 initial_subjects: Vec::new(),
+                update_interval_ms: None,
+                responses_debounced: None,
+                client_id: None,
+                subprotocol: None,
             },
             PlanEntry {
                 id: "coinbase_rest_products".to_owned(),
@@ -2324,6 +2151,36 @@ pub fn default_plan() -> CapturePlan {
                 auth: None,
                 feed: None,
                 initial_subjects: Vec::new(),
+                update_interval_ms: None,
+                responses_debounced: None,
+                client_id: None,
+                subprotocol: None,
+            },
+            PlanEntry {
+                id: "coinbase_rest_futures".to_owned(),
+                origin: "coinbase".to_owned(),
+                channel: codec::coinbase_rest_v3::GRAMMAR.to_owned(),
+                form: StreamForm::PagedRead,
+                transport: TransportKind::Http1Tls,
+                endpoint: "https://api.coinbase.com/api/v3/brokerage/market/products?product_type=FUTURE&limit=1000"
+                    .to_owned(),
+                connect_addr: "api.coinbase.com:443".to_owned(),
+                server_name: "api.coinbase.com".to_owned(),
+                allowance_key: "coinbase_rest".to_owned(),
+                authority: EntryAuthority::ReadOnly {
+                    account: "coinbase-public".to_owned(),
+                },
+                root_rule: RootRule::Whole,
+                silence_timeout_ms: 30_000,
+                refresh_every_secs: Some(21_600),
+                max_subjects_per_connection: None,
+                auth: None,
+                feed: None,
+                initial_subjects: Vec::new(),
+                update_interval_ms: None,
+                responses_debounced: None,
+                client_id: None,
+                subprotocol: None,
             },
             // --- Time Authority (NTPv4) ---
             PlanEntry {
@@ -2346,6 +2203,10 @@ pub fn default_plan() -> CapturePlan {
                 auth: None,
                 feed: None,
                 initial_subjects: Vec::new(),
+                update_interval_ms: None,
+                responses_debounced: None,
+                client_id: None,
+                subprotocol: None,
             },
         ],
     }

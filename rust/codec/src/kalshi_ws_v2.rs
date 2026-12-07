@@ -112,6 +112,9 @@ pub enum ChannelSpec {
     CfBenchmarksValue5Hz {
         indices: IndexSelection,
     },
+    PythValue {
+        symbols: Option<Vec<String>>,
+    },
     Fill {
         market_tickers: Option<Vec<String>>,
     },
@@ -278,6 +281,12 @@ impl Request {
                     ChannelSpec::CfBenchmarksValue5Hz { indices } => {
                         params.insert("index_ids".to_owned(), indices_to_json_array(indices)?);
                         "cfbenchmarks_value_5hz"
+                    }
+                    ChannelSpec::PythValue { symbols } => {
+                        if let Some(list) = symbols {
+                            params.insert("symbols".to_owned(), strings_to_json_array(list));
+                        }
+                        "pyth_value"
                     }
                     ChannelSpec::Fill { market_tickers } => {
                         if let Some(list) = market_tickers {
@@ -500,6 +509,9 @@ pub enum MessageKind {
     },
     CfBenchmarksValue5Hz {
         index_id: String,
+    },
+    PythValue {
+        symbol: Option<String>,
     },
     RfqCreated {
         rfq_id: String,
@@ -789,6 +801,15 @@ pub fn decode(bytes: &[u8]) -> Result<Projection, Refusal> {
             source_instant = extract_cfb_source_instant(msg)?;
             MessageKind::CfBenchmarksValue5Hz { index_id }
         }
+        "pyth_value" => {
+            let msg = root.req_obj("msg")?;
+            let symbol = msg.opt_nonempty_str("symbol")?.map(str::to_owned);
+            if let Some(ref sym) = symbol {
+                subject_keys.push(SubjectKey::new("pyth.symbol", sym.clone()));
+            }
+            source_instant = msg.opt_i64("source_ts_ms")?.map(SourceInstant::UnixMillis);
+            MessageKind::PythValue { symbol }
+        }
         "rfq_created" => {
             let msg = root.req_obj("msg")?;
             let rfq_id = msg.req_str("id")?.to_owned();
@@ -961,4 +982,14 @@ pub fn extract_index_list(bytes: &[u8]) -> Result<Vec<String>, Refusal> {
         }
     }
     Ok(out)
+}
+
+/// Stream one Kalshi WS v2 JSON frame directly into [`exact::tree::Builder`].
+pub fn project_into(bytes: &[u8], builder: &mut crate::tree::Builder) {
+    crate::tree::parse_json_into(bytes, builder);
+}
+
+/// Project one Kalshi WS v2 JSON frame into the canonical §2 [`exact::tree::Tree`].
+pub fn project_tree(bytes: &[u8]) -> crate::tree::Tree {
+    crate::tree::parse_json_tree(bytes)
 }

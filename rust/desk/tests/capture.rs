@@ -36,14 +36,14 @@ use desk::capture::supervisor::{
     check_trace_against_state, replay_verify, IssueOutcome, ReplayMismatch, Supervisor,
     SupervisorError, SyncMode, TraceValidity,
 };
-use desk::capture::{default_plan, run_record_session, PlanPolicy, RecordRuntime};
+use desk::capture::{default_plan, run_record_session, CaptureEngine, PlanPolicy, RecordRuntime};
 use desk::this_run;
 use rustls::ServerConnection;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tape::directory::{self, Next};
 use tape::encoding::Fault;
 use tape::receipt::{self, Clock, Settings};
-use tape::record::{Digest, Frame, Seq, Stamp, StreamId, What, Why};
+use tape::record::{Cut, Digest, Frame, Seq, Stamp, StreamId, What, Why};
 use wire::tls::TrustStore;
 use wire::ws;
 
@@ -113,6 +113,10 @@ fn sample_plan(mark_every_ms: u64) -> CapturePlan {
             auth: None,
             feed: None,
             initial_subjects: Vec::new(),
+            update_interval_ms: None,
+            responses_debounced: None,
+            client_id: None,
+            subprotocol: None,
         }],
     }
 }
@@ -1885,6 +1889,10 @@ fn end_to_end_http1_paged_read_and_graph_delta_replay() {
         auth: None,
         feed: None,
         initial_subjects: Vec::new(),
+        update_interval_ms: None,
+        responses_debounced: None,
+        client_id: None,
+        subprotocol: None,
     }];
     let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
 
@@ -2042,6 +2050,10 @@ fn sierra_296_paged_cursor_respects_stop_desk_and_window_allowance() {
             auth: None,
             feed: None,
             initial_subjects: Vec::new(),
+            update_interval_ms: None,
+            responses_debounced: None,
+            client_id: None,
+            subprotocol: None,
         }];
         let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
 
@@ -2166,6 +2178,10 @@ fn sierra_296_paged_cursor_respects_stop_desk_and_window_allowance() {
             auth: None,
             feed: None,
             initial_subjects: Vec::new(),
+            update_interval_ms: None,
+            responses_debounced: None,
+            client_id: None,
+            subprotocol: None,
         }];
         let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
 
@@ -2775,6 +2791,10 @@ fn sierra_296_rejects_uncorrelated_seq0_discharge_and_incomplete_ftp_transfer() 
             auth: None,
             feed: None,
             initial_subjects: Vec::new(),
+            update_interval_ms: None,
+            responses_debounced: None,
+            client_id: None,
+            subprotocol: None,
         }];
         let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
         let runtime = RecordRuntime {
@@ -2839,6 +2859,10 @@ fn sierra_296_rejects_uncorrelated_seq0_discharge_and_incomplete_ftp_transfer() 
             auth: None,
             feed: None,
             initial_subjects: Vec::new(),
+            update_interval_ms: None,
+            responses_debounced: None,
+            client_id: None,
+            subprotocol: None,
         }];
         let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
         let runtime = RecordRuntime {
@@ -2977,6 +3001,10 @@ fn sierra_44d_ntp_after_send_timeout_preserves_unresolved_effect() {
         auth: None,
         feed: None,
         initial_subjects: Vec::new(),
+        update_interval_ms: None,
+        responses_debounced: None,
+        client_id: None,
+        subprotocol: None,
     }];
     let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
     let runtime = RecordRuntime {
@@ -3101,6 +3129,10 @@ fn sierra_44d_timer_resumes_parked_cursor_after_allowance_window() {
         auth: None,
         feed: None,
         initial_subjects: Vec::new(),
+        update_interval_ms: None,
+        responses_debounced: None,
+        client_id: None,
+        subprotocol: None,
     }];
     let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
     let runtime = RecordRuntime {
@@ -3412,6 +3444,10 @@ fn sierra_a66_startup_recovers_prior_tape_prefix_and_preserves_state() {
         auth: None,
         feed: None,
         initial_subjects: Vec::new(),
+        update_interval_ms: None,
+        responses_debounced: None,
+        client_id: None,
+        subprotocol: None,
     }];
     let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
     let make_runtime = || RecordRuntime {
@@ -3954,6 +3990,10 @@ fn sierra_384_timer_launches_allowance_deferred_entry_and_cursor_survives_refusa
             auth: None,
             feed: None,
             initial_subjects: Vec::new(),
+            update_interval_ms: None,
+            responses_debounced: None,
+            client_id: None,
+            subprotocol: None,
         };
         plan.entries = vec![
             make_doc_entry("doc_1", "/doc1"),
@@ -4016,6 +4056,10 @@ fn sierra_384_timer_launches_allowance_deferred_entry_and_cursor_survives_refusa
             auth: None,
             feed: None,
             initial_subjects: Vec::new(),
+            update_interval_ms: None,
+            responses_debounced: None,
+            client_id: None,
+            subprotocol: None,
         }];
         let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
         let clock = fixed_clock(1_300_000);
@@ -4249,6 +4293,10 @@ fn sierra_384_evicted_received_cursor_survives_cold_recovery_and_replay() {
         auth: None,
         feed: None,
         initial_subjects: Vec::new(),
+        update_interval_ms: None,
+        responses_debounced: None,
+        client_id: None,
+        subprotocol: None,
     }];
     let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
     let clock = fixed_clock(1_400_000);
@@ -4621,6 +4669,323 @@ fn sierra_384_replay_rejects_pre_ended_cut_and_rejects_send_preceding_act() {
             cold_err,
             SupervisorError::InvalidEvidenceProvenance { .. }
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn wave2_live_feed_fanout_keepalive_refresh_and_checkpoint_tamper() {
+    // Part A: `CaptureEngine::start(..., extra_feeds = 1)` streams exact record-for-record live
+    // `Feed` parity with cold `directory::Reader`, reuses ONE warm TLS socket in `KeepAlivePool`
+    // across multi-page `PagedRead` + `refresh_every_secs: Some(1)`, reaps finished workers, and
+    // verifies cleanly under `replay_verify` with ZERO mismatches!
+    {
+        let dir = fresh_temp_dir("wave2-live-feed-keepalive-refresh");
+        let (server_cfg, trust) = generate_self_signed_tls();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind keepalive server");
+        let addr = listener.local_addr().expect("server addr");
+        let connections_accepted = Arc::new(AtomicU64::new(0));
+        let requests_served = Arc::new(AtomicU64::new(0));
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let conns_s = connections_accepted.clone();
+        let reqs_s = requests_served.clone();
+        let stop_s = stop_server.clone();
+
+        let server = thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !stop_s.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((tcp, _)) => {
+                        conns_s.fetch_add(1, Ordering::SeqCst);
+                        let _ = tcp.set_nonblocking(false);
+                        let _ = tcp.set_read_timeout(Some(Duration::from_millis(200)));
+                        let conn = ServerConnection::new(server_cfg.clone()).expect("tls");
+                        let mut tls = rustls::StreamOwned::new(conn, tcp);
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        while !stop_s.load(Ordering::SeqCst) {
+                            match tls.read(&mut tmp) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&tmp[..n]);
+                                    while let Some(end) =
+                                        buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        let req_bytes: Vec<u8> = buf.drain(..end + 4).collect();
+                                        let req_str =
+                                            String::from_utf8_lossy(&req_bytes).into_owned();
+                                        let first_line =
+                                            req_str.lines().next().expect("http request line");
+                                        let target = first_line
+                                            .split_whitespace()
+                                            .nth(1)
+                                            .expect("http request target");
+                                        let body = if target.contains("page1") {
+                                            r#"{"items":["ITEM_1"],"next":"/page2"}"#
+                                        } else {
+                                            r#"{"items":["ITEM_2"],"next":null}"#
+                                        };
+                                        let resp = format!(
+                                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                                            body.len(),
+                                            body
+                                        );
+                                        if tls.write_all(resp.as_bytes()).is_err() {
+                                            break;
+                                        }
+                                        let _ = tls.flush();
+                                        reqs_s.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                }
+                                Err(err)
+                                    if matches!(
+                                        err.kind(),
+                                        std::io::ErrorKind::WouldBlock
+                                            | std::io::ErrorKind::TimedOut
+                                    ) =>
+                                {
+                                    continue;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        struct SimplePageProjector;
+        impl FrameProjector for SimplePageProjector {
+            fn project_bytes(&mut self, bytes: &[u8]) -> FrameProjection {
+                let mut deltas = Vec::new();
+                let mut next_cursor = None;
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) {
+                    if let Some(items) = v.get("items").and_then(|x| x.as_array()) {
+                        for it in items {
+                            if let Some(s) = it.as_str() {
+                                deltas.push(GraphDelta::insert_node(s));
+                            }
+                        }
+                    }
+                    if let Some(next) = v.get("next").and_then(|x| x.as_str()) {
+                        next_cursor = Some(next.to_owned());
+                    }
+                }
+                FrameProjection {
+                    subscription_id: None,
+                    seq: SeqField::Unsequenced,
+                    subject_key: None,
+                    used_field_dependencies: Vec::new(),
+                    next_cursor,
+                    graph_deltas: deltas,
+                    ack_correlation_id: None,
+                }
+            }
+
+            fn encode_intent(
+                &mut self,
+                _intent: &ActIntent,
+            ) -> Result<Option<OutboundPayload>, String> {
+                Ok(None)
+            }
+        }
+
+        let mut plan = sample_plan(2_000);
+        plan.entries = vec![PlanEntry {
+            id: "keepalive_paged".to_owned(),
+            origin: "loopback".to_owned(),
+            channel: "loopback/rest:keepalive".to_owned(),
+            form: StreamForm::PagedRead,
+            transport: TransportKind::Http1Tls,
+            endpoint: format!("https://localhost:{}/page1", addr.port()),
+            connect_addr: addr.to_string(),
+            server_name: "localhost".to_owned(),
+            allowance_key: "test_ws".to_owned(),
+            authority: EntryAuthority::ReadOnly {
+                account: "public".to_owned(),
+            },
+            root_rule: RootRule::Whole,
+            silence_timeout_ms: 5_000,
+            refresh_every_secs: Some(1),
+            max_subjects_per_connection: None,
+            auth: None,
+            feed: None,
+            initial_subjects: Vec::new(),
+            update_interval_ms: None,
+            responses_debounced: None,
+            client_id: None,
+            subprotocol: None,
+        }];
+        let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+        let runtime = RecordRuntime {
+            trust,
+            clock: Arc::new(this_run::now),
+            max_duration: None,
+            disk_probe: Box::new(|path, guard| {
+                Ok(HostReadingStatement {
+                    volume_path: path.display().to_string(),
+                    free_bytes: 10_000_000_000,
+                    floor_bytes: guard.free_floor_bytes,
+                    margin_bytes: guard.margin_bytes,
+                    decision: HostDiskDecision::Continue,
+                })
+            }),
+            projector_factory: Box::new(|_| Ok(Box::new(SimplePageProjector))),
+        };
+
+        let (handle, mut feeds) = CaptureEngine::start(
+            plan.clone(),
+            plan_bytes,
+            plan_digest,
+            dir.clone(),
+            runtime,
+            1,
+        )
+        .expect("start capture engine with live feed");
+        assert_eq!(feeds.len(), 1);
+        let feed = feeds.remove(0);
+        let feed_reader = thread::spawn(move || feed.collect::<Vec<_>>());
+
+        // Wait up to 4s for initial 2 pages + at least 1 `refresh_every_secs: Some(1)` re-poll
+        // (>= 3 HTTP requests total) before requesting orderly shutdown.
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while requests_served.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
+        handle.request_stop("test_live_feed_done");
+        let summary = handle.join().expect("join capture handle");
+        stop_server.store(true, Ordering::SeqCst);
+        server.join().expect("join keepalive server");
+
+        let live_records = feed_reader.join().expect("join live feed consumer");
+        assert!(!summary.tape_shut_seen);
+        assert_eq!(summary.stop_reason, "test_live_feed_done");
+        let total_reqs = requests_served.load(Ordering::SeqCst);
+        let total_conns = connections_accepted.load(Ordering::SeqCst);
+        assert!(
+            total_reqs >= 3,
+            "expected >= 3 requests (page1 + page2 + refresh_every_secs=1), got {total_reqs}"
+        );
+        assert_eq!(
+            total_conns, 1,
+            "KeepAlivePool MUST reuse 1 warm TLS connection across paged sweeps & refresh, got {total_conns}"
+        );
+
+        // Live Feed MUST match cold `directory::Reader::open` record-for-record!
+        let mut cold_records = Vec::new();
+        let mut reader = directory::Reader::open(&dir);
+        loop {
+            match reader.next_item().expect("read cold tape") {
+                Next::Record(r) => cold_records.push(r),
+                Next::Marked { .. } => {}
+                Next::End(_) => break,
+            }
+        }
+        assert_eq!(
+            live_records.len(),
+            cold_records.len(),
+            "live Feed record count must equal cold tape record count"
+        );
+        for (live, cold) in live_records.iter().zip(cold_records.iter()) {
+            assert_eq!(live.seq, cold.seq);
+            assert_eq!(live.at, cold.at);
+            assert_eq!(live.what, cold.what);
+        }
+
+        // Deterministic replay verification across initial paged sweep + periodic refresh!
+        let replay = replay_verify(&dir, &PlanPolicy::new(plan)).expect("replay live feed tape");
+        assert!(
+            replay.mismatches.is_empty(),
+            "live feed + refresh replay mismatches: {:?}",
+            replay.mismatches
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Part B: Outer-checkpoint-verified cold cache-miss lookup rejects tampered checkpoint digest!
+    {
+        let dir = fresh_temp_dir("wave2-checkpoint-tamper");
+        let plan = sample_plan(2_000);
+        let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+        let clock = fixed_clock(1_600_000);
+        let (tape, _) = receipt::open(
+            &dir,
+            &plan.tape.to_receipt_settings(0),
+            this_run::run().expect("run"),
+            clock.clone(),
+        )
+        .expect("open");
+        let receipt = tape.receipt();
+        let mut sup = Supervisor::new(plan, plan_digest).expect("sup");
+        sup.set_tape_dir(&dir);
+        sup.state_plan(&receipt, plan_bytes, clock()).expect("plan");
+        let s1 = receipt
+            .open(
+                "loopback",
+                "loopback/ws:test",
+                "ws",
+                "wss://localhost/ws",
+                clock(),
+            )
+            .expect("open s1");
+        let s1_id = s1.name();
+        let old_seq = s1
+            .received(
+                Frame {
+                    kind: 0,
+                    bytes: b"hello".to_vec(),
+                },
+                clock(),
+            )
+            .expect("recv");
+        s1.end(Why::Desk, clock()).expect("end");
+        sup.register_opened_stream(s1_id, "loopback", "loopback/ws:test");
+        sup.advance_applied_cut(Seq(old_seq.0 + 10));
+        let closed_cut = tape.close().expect("close tape");
+
+        // Re-open with a fresh supervisor that has NO in-memory cache entry for `old_seq` (forcing
+        // cold tape lookup) and inject a mismatched outer checkpoint digest at `closed_cut.next`!
+        let (tape2, _) = receipt::open(
+            &dir,
+            &Settings {
+                level: 3,
+                segment_bytes: 16 * 1024 * 1024,
+                mark_every: Duration::from_millis(2_000),
+                hold_bytes: 16 * 1024 * 1024,
+                feeds: 0,
+            },
+            this_run::run().expect("run2"),
+            clock.clone(),
+        )
+        .expect("reopen");
+        let receipt2 = tape2.receipt();
+        sup.record_verified_cut(Cut {
+            next: closed_cut.next,
+            digest: Digest::of(b"tampered-outer-checkpoint-digest"),
+        });
+        let err = sup
+            .state_cursor(
+                &receipt2,
+                "stream_a",
+                old_seq,
+                Some("/next".to_owned()),
+                clock(),
+            )
+            .expect_err("tampered outer checkpoint digest MUST reject cold cache-miss lookup");
+        assert!(
+            matches!(
+                err,
+                SupervisorError::InvalidEvidenceProvenance { ref detail, .. }
+                if detail.contains("checkpoint digest mismatch")
+            ),
+            "expected checkpoint digest mismatch error, got {err:?}"
+        );
+        let _ = tape2.close();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

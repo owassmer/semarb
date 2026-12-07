@@ -6,7 +6,8 @@
 use std::collections::BTreeMap;
 
 use crate::json::parse_object;
-use crate::{HttpGetRequest, PullReference, Refusal, SourceInstant, SubjectKey};
+use crate::tree::{build_tree, parse_json_into, Builder, Tree};
+use crate::{EncodedHttpRequest, PullReference, Refusal, SourceInstant, SubjectKey};
 
 pub const GRAMMAR_FORECASTEX_S3: &str = "forecastex/public-s3";
 pub const GRAMMAR_CME_FTP: &str = "cmegroup/fprf-ftp";
@@ -27,56 +28,83 @@ fn validate_yyyymmdd(date: &str) -> Result<(), Refusal> {
 /// Typed read-only HTTP GET requests for ForecastEx public S3 artifacts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForecastExRequest {
-    DailyPrices { date_yyyymmdd: String },
-    DailySummary { date_yyyymmdd: String },
-    Pairs { date_yyyymmdd: String },
+    DailyPrices {
+        date_yyyymmdd: String,
+    },
+    DailySummary {
+        date_yyyymmdd: String,
+    },
+    Pairs {
+        date_yyyymmdd: String,
+    },
     ProductFilingsIndex,
+    ListPrefix {
+        prefix: String,
+        continuation_token: Option<String>,
+    },
     RulebookPdf,
-    ObjectPath { key: String },
+    ObjectPath {
+        key: String,
+    },
 }
 
 impl ForecastExRequest {
-    pub fn to_http_get(&self) -> Result<HttpGetRequest, Refusal> {
+    pub fn to_http(&self) -> Result<EncodedHttpRequest, Refusal> {
         match self {
             ForecastExRequest::DailyPrices { date_yyyymmdd } => {
                 validate_yyyymmdd(date_yyyymmdd)?;
-                Ok(HttpGetRequest {
-                    host: FORECASTEX_S3_HOST,
-                    path: format!("/prices/daily_prices_{date_yyyymmdd}.csv"),
-                    query: None,
-                    auth_required: false,
-                })
+                Ok(EncodedHttpRequest::get(
+                    FORECASTEX_S3_HOST,
+                    format!("/prices/daily_prices_{date_yyyymmdd}.csv"),
+                    None,
+                    false,
+                ))
             }
             ForecastExRequest::DailySummary { date_yyyymmdd } => {
                 validate_yyyymmdd(date_yyyymmdd)?;
-                Ok(HttpGetRequest {
-                    host: FORECASTEX_S3_HOST,
-                    path: format!("/daily_summary/daily_summary_{date_yyyymmdd}.csv"),
-                    query: None,
-                    auth_required: false,
-                })
+                Ok(EncodedHttpRequest::get(
+                    FORECASTEX_S3_HOST,
+                    format!("/daily_summary/daily_summary_{date_yyyymmdd}.csv"),
+                    None,
+                    false,
+                ))
             }
             ForecastExRequest::Pairs { date_yyyymmdd } => {
                 validate_yyyymmdd(date_yyyymmdd)?;
-                Ok(HttpGetRequest {
-                    host: FORECASTEX_S3_HOST,
-                    path: format!("/pairs/pairs_{date_yyyymmdd}.csv"),
-                    query: None,
-                    auth_required: false,
-                })
+                Ok(EncodedHttpRequest::get(
+                    FORECASTEX_S3_HOST,
+                    format!("/pairs/pairs_{date_yyyymmdd}.csv"),
+                    None,
+                    false,
+                ))
             }
-            ForecastExRequest::ProductFilingsIndex => Ok(HttpGetRequest {
-                host: FORECASTEX_S3_HOST,
-                path: "/".to_owned(),
-                query: Some("list-type=2&prefix=product_filings/".to_owned()),
-                auth_required: false,
-            }),
-            ForecastExRequest::RulebookPdf => Ok(HttpGetRequest {
-                host: FORECASTEX_S3_HOST,
-                path: "/regulatory/ForecastEx_LLC_Rulebook.pdf".to_owned(),
-                query: None,
-                auth_required: false,
-            }),
+            ForecastExRequest::ProductFilingsIndex => Ok(EncodedHttpRequest::get(
+                FORECASTEX_S3_HOST,
+                "/",
+                Some("list-type=2&prefix=product_filings/".to_owned()),
+                false,
+            )),
+            ForecastExRequest::ListPrefix {
+                prefix,
+                continuation_token,
+            } => {
+                let mut pairs = vec![("list-type", "2".to_owned()), ("prefix", prefix.clone())];
+                if let Some(tok) = continuation_token {
+                    pairs.push(("continuation-token", tok.clone()));
+                }
+                Ok(EncodedHttpRequest::get(
+                    FORECASTEX_S3_HOST,
+                    "/",
+                    crate::encode_query(&pairs),
+                    false,
+                ))
+            }
+            ForecastExRequest::RulebookPdf => Ok(EncodedHttpRequest::get(
+                FORECASTEX_S3_HOST,
+                "/regulatory/ForecastEx_LLC_Rulebook.pdf",
+                None,
+                false,
+            )),
             ForecastExRequest::ObjectPath { key } => {
                 if key.is_empty() || key.contains("..") {
                     return Err(Refusal::RequestBound {
@@ -89,12 +117,12 @@ impl ForecastExRequest {
                 } else {
                     format!("/{key}")
                 };
-                Ok(HttpGetRequest {
-                    host: FORECASTEX_S3_HOST,
+                Ok(EncodedHttpRequest::get(
+                    FORECASTEX_S3_HOST,
                     path,
-                    query: None,
-                    auth_required: false,
-                })
+                    None,
+                    false,
+                ))
             }
         }
     }
@@ -374,4 +402,175 @@ pub fn project_cme_event_contract(
 pub fn decode_cme_event_contract_json(bytes: &[u8]) -> Result<CmeEventContractRow, Refusal> {
     let map = decode_row_map(bytes)?;
     project_cme_event_contract(&map)
+}
+
+/// Decode XML character entities inside an S3 `<Key>` element without regex.
+fn decode_xml_entities(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(stripped) = after.strip_prefix("&amp;") {
+            out.push('&');
+            rest = stripped;
+        } else if let Some(stripped) = after.strip_prefix("&lt;") {
+            out.push('<');
+            rest = stripped;
+        } else if let Some(stripped) = after.strip_prefix("&gt;") {
+            out.push('>');
+            rest = stripped;
+        } else if let Some(stripped) = after.strip_prefix("&quot;") {
+            out.push('"');
+            rest = stripped;
+        } else if let Some(stripped) = after.strip_prefix("&apos;") {
+            out.push('\'');
+            rest = stripped;
+        } else {
+            out.push('&');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Parsed S3 `ListBucketResult` XML response (keys + optional pagination `NextContinuationToken`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct S3ListBucketResult {
+    pub keys: Vec<String>,
+    pub is_truncated: bool,
+    pub next_continuation_token: Option<String>,
+}
+
+/// Extract `<Key>`, `<IsTruncated>`, and `<NextContinuationToken>` from an S3 XML listing
+/// response without regex.
+pub fn parse_s3_list_bucket_xml(bytes: &[u8]) -> Result<S3ListBucketResult, Refusal> {
+    let text = std::str::from_utf8(bytes).map_err(|_| Refusal::InvalidUtf8)?;
+    if !text.contains("<ListBucketResult") {
+        return Err(Refusal::BadFraming {
+            part: "s3_xml",
+            detail: "missing <ListBucketResult root element".to_owned(),
+        });
+    }
+    let mut keys = Vec::new();
+    let mut cursor = text;
+    while let Some(open) = cursor.find("<Key>") {
+        let after_open = &cursor[open + 5..];
+        let close = after_open
+            .find("</Key>")
+            .ok_or_else(|| Refusal::BadFraming {
+                part: "s3_xml_key",
+                detail: "unterminated <Key> element".to_owned(),
+            })?;
+        let key = decode_xml_entities(&after_open[..close]);
+        if !key.is_empty() {
+            keys.push(key);
+        }
+        cursor = &after_open[close + 6..];
+    }
+
+    let is_truncated = match text.find("<IsTruncated>") {
+        Some(open) => {
+            let after = &text[open + 13..];
+            match after.find("</IsTruncated>") {
+                Some(close) => after[..close].trim().eq_ignore_ascii_case("true"),
+                None => false,
+            }
+        }
+        None => false,
+    };
+
+    let next_continuation_token = match text.find("<NextContinuationToken>") {
+        Some(open) => {
+            let after = &text[open + 23..];
+            let close =
+                after
+                    .find("</NextContinuationToken>")
+                    .ok_or_else(|| Refusal::BadFraming {
+                        part: "s3_xml_token",
+                        detail: "unterminated <NextContinuationToken> element".to_owned(),
+                    })?;
+            let tok = decode_xml_entities(after[..close].trim());
+            if tok.is_empty() {
+                None
+            } else {
+                Some(tok)
+            }
+        }
+        None => None,
+    };
+
+    Ok(S3ListBucketResult {
+        keys,
+        is_truncated,
+        next_continuation_token,
+    })
+}
+
+/// Parse an FTP `NLST` directory listing into clean non-empty entry names (zero regex).
+pub fn parse_ftp_nlst_entries(bytes: &[u8]) -> Result<Vec<String>, Refusal> {
+    let text = std::str::from_utf8(bytes).map_err(|_| Refusal::InvalidUtf8)?;
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            entries.push(trimmed.to_owned());
+        }
+    }
+    Ok(entries)
+}
+
+/// Select the latest `CME.EventContracts.YYYYMMDD.csv` file from an FTP `NLST` directory listing.
+pub fn select_latest_cme_event_contracts(entries: &[String]) -> Option<String> {
+    let mut best: Option<(&str, &str)> = None;
+    for entry in entries {
+        let basename = match entry.rsplit_once('/') {
+            Some((_, tail)) => tail,
+            None => entry.as_str(),
+        };
+        let rest = match basename.strip_prefix("CME.EventContracts.") {
+            Some(r) => r,
+            None => continue,
+        };
+        let date = match rest.strip_suffix(".csv") {
+            Some(d) if d.len() == 8 && d.bytes().all(|b| b.is_ascii_digit()) => d,
+            Some(_) | None => continue,
+        };
+        match best {
+            None => best = Some((date, entry.as_str())),
+            Some((best_date, _)) if date > best_date => best = Some((date, entry.as_str())),
+            Some(_) => {}
+        }
+    }
+    best.map(|(_, entry)| entry.to_owned())
+}
+
+/// Stream one parsed CSV row `(headers, values)` directly into [`Builder`].
+pub fn csv_row_into(headers: &[String], values: &[String], builder: &mut Builder) {
+    if headers.len() != values.len() {
+        let r = format!(
+            "csv_column_mismatch:headers_{}_values_{}",
+            headers.len(),
+            values.len()
+        );
+        builder.refused(r.as_bytes());
+        return;
+    }
+    builder.open_object();
+    for (h, v) in headers.iter().zip(values.iter()) {
+        builder.key(h.as_bytes());
+        builder.text(v.as_bytes());
+    }
+    builder.close();
+}
+
+/// Project one parsed CSV row `(headers, values)` directly into [`Tree`].
+pub fn csv_row_to_tree(headers: &[String], values: &[String]) -> Tree {
+    build_tree(|b| csv_row_into(headers, values, b))
+}
+
+/// Project a JSON-encoded catalog row directly into [`Tree`].
+pub fn project_json_tree(bytes: &[u8]) -> Tree {
+    build_tree(|b| parse_json_into(bytes, b))
 }

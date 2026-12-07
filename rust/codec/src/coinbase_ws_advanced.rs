@@ -399,3 +399,13 @@ pub fn decode(bytes: &[u8]) -> Result<Projection, Refusal> {
         subject_keys,
     })
 }
+
+/// Stream one Coinbase Advanced Trade WS JSON frame directly into [`exact::tree::Builder`].
+pub fn project_into(bytes: &[u8], builder: &mut crate::tree::Builder) {
+    crate::tree::parse_json_into(bytes, builder);
+}
+
+/// Project one Coinbase Advanced Trade WS JSON frame into the canonical §2 [`exact::tree::Tree`].
+pub fn project_tree(bytes: &[u8]) -> crate::tree::Tree {
+    crate::tree::parse_json_tree(bytes)
+}

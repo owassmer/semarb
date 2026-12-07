@@ -552,6 +552,19 @@ impl JwtBearerSigner {
         now_secs: u64,
         ttl_secs: u64,
     ) -> Result<(String, String), SignError> {
+        self.build_ws_frame_with_redaction("subscribe", channel, product_ids, now_secs, ttl_secs)
+    }
+
+    /// Build an authenticated WebSocket JSON command pair `(wire_json, tape_json)` (`"subscribe"`
+    /// or `"unsubscribe"`) keeping raw JWT bytes strictly sealed inside `wire::sign`.
+    pub fn build_ws_frame_with_redaction(
+        &self,
+        msg_type: &str,
+        channel: &str,
+        product_ids: &[&str],
+        now_secs: u64,
+        ttl_secs: u64,
+    ) -> Result<(String, String), SignError> {
         let jwt = self.build_jwt(None, now_secs, ttl_secs)?;
         let cred = RedactedCredential::new(
             format!("CDP-WS-JWT-{}", self.algorithm()),
@@ -559,18 +572,26 @@ impl JwtBearerSigner {
             true,
             &jwt,
         );
+        let type_esc = escape_json_str(msg_type);
+        let ch_esc = escape_json_str(channel);
+        let marker = escape_json_str(&cred.authorized_marker());
+        if product_ids.is_empty() {
+            let wire_json =
+                format!(r#"{{"type":"{type_esc}","channel":"{ch_esc}","jwt":"{jwt}"}}"#);
+            let tape_json =
+                format!(r#"{{"type":"{type_esc}","channel":"{ch_esc}","jwt":"{marker}"}}"#);
+            return Ok((wire_json, tape_json));
+        }
         let products_json: String = product_ids
             .iter()
             .map(|p| format!("\"{}\"", escape_json_str(p)))
             .collect::<Vec<_>>()
             .join(",");
-        let ch_esc = escape_json_str(channel);
         let wire_json = format!(
-            r#"{{"type":"subscribe","channel":"{ch_esc}","product_ids":[{products_json}],"jwt":"{jwt}"}}"#
+            r#"{{"type":"{type_esc}","channel":"{ch_esc}","product_ids":[{products_json}],"jwt":"{jwt}"}}"#
         );
-        let marker = escape_json_str(&cred.authorized_marker());
         let tape_json = format!(
-            r#"{{"type":"subscribe","channel":"{ch_esc}","product_ids":[{products_json}],"jwt":"{marker}"}}"#
+            r#"{{"type":"{type_esc}","channel":"{ch_esc}","product_ids":[{products_json}],"jwt":"{marker}"}}"#
         );
         Ok((wire_json, tape_json))
     }

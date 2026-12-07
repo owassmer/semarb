@@ -184,6 +184,21 @@ pub struct PlanEntry {
     /// Optional initial subjects/instruments for the entry's opening subscription.
     #[serde(default)]
     pub initial_subjects: Vec<String>,
+    /// Optional grammar-native update interval in milliseconds (e.g., Kalshi `orderbook_delta`
+    /// `0` for `Ms0` or `100` for `Ms100`).
+    #[serde(default)]
+    pub update_interval_ms: Option<u64>,
+    /// Optional grammar-native debounce toggle (e.g., PMUS `market_data` `responsesDebounced`).
+    #[serde(default)]
+    pub responses_debounced: Option<bool>,
+    /// Optional session client identifier (e.g., distinct IBKR TWS `StartApi` `client_id` per
+    /// entry so concurrent TWS sessions never collide).
+    #[serde(default)]
+    pub client_id: Option<i32>,
+    /// Optional WebSocket subprotocol token negotiated via `Sec-WebSocket-Protocol`
+    /// (e.g., `"kalshi.predictions.sbe.v1"`).
+    #[serde(default)]
+    pub subprotocol: Option<String>,
 }
 
 /// Top-level versioned capture plan.
@@ -284,6 +299,7 @@ impl CapturePlan {
             return Err(PlanError("plan must declare at least one entry".to_owned()));
         }
         let mut entry_ids = BTreeSet::new();
+        let mut tws_client_ids: BTreeSet<(String, i32)> = BTreeSet::new();
         for entry in &self.entries {
             if entry.id.trim().is_empty()
                 || entry.origin.trim().is_empty()
@@ -296,6 +312,38 @@ impl CapturePlan {
             }
             if !entry_ids.insert(entry.id.clone()) {
                 return Err(PlanError(format!("duplicate entry id {:?}", entry.id)));
+            }
+            if let Some(interval) = entry.update_interval_ms {
+                if interval != 0 && interval != 100 {
+                    return Err(PlanError(format!(
+                        "entry {:?} update_interval_ms must be 0 or 100, got {interval}",
+                        entry.id
+                    )));
+                }
+            }
+            if let Some(cid) = entry.client_id {
+                if cid < 0 {
+                    return Err(PlanError(format!(
+                        "entry {:?} client_id must be >= 0, got {cid}",
+                        entry.id
+                    )));
+                }
+                if entry.transport == TransportKind::TwsTcp
+                    && !tws_client_ids.insert((entry.connect_addr.clone(), cid))
+                {
+                    return Err(PlanError(format!(
+                        "entry {:?} duplicates TWS client_id {cid} on {}",
+                        entry.id, entry.connect_addr
+                    )));
+                }
+            }
+            if let Some(ref sp) = entry.subprotocol {
+                if sp.trim().is_empty() {
+                    return Err(PlanError(format!(
+                        "entry {:?} subprotocol must be non-empty when set",
+                        entry.id
+                    )));
+                }
             }
             if !allowance_keys.contains(&entry.allowance_key) {
                 return Err(PlanError(format!(
