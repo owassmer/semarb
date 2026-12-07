@@ -13,7 +13,13 @@
 //! What the types cannot say is as much the point as what they can:
 //!
 //! - **A telling leads to one row.** It is a table and not a list of conditions, so no two rows
-//!   are of one frame and there is no frame of which it cannot be told.
+//!   are of one frame and there is no frame of which it cannot be told. A source tells its kinds
+//!   apart by a token at a path (a `type`, a template's number), or by which one of several keys
+//!   an object holds (a `oneof`), and a telling is a table of the one or of the other.
+//! - **A kind outside the table is of no row**, with the one exception that is the source's own:
+//!   where its protocol says it may add kinds of message and that a client does not read a kind
+//!   it does not know, the telling says so with the passage (`Others::Unread`), and a frame of
+//!   such a kind establishes nothing and is as its channel describes.
 //! - **A shape is of the whole message.** An object's shape lists its members, and a frame
 //!   holding a key the shape lacks is not the message described. The one exception is the
 //!   source's own: where its protocol says it may add keys and that a client does not read a key
@@ -25,6 +31,12 @@
 //!   that states it, since it reads a part that is not there as a statement.
 //! - **A binding gives a value of one type**, and says what token is of it. A token may be read
 //!   as more than one binding: a result's token is its label, and by a table its basis.
+//! - **A token its source writes where it has nothing to say is not said.** A zero that means
+//!   "unspecified", an empty string for an identifier not yet given: the shape lists those
+//!   tokens with the passage that says what they mean (`Unsaid`), and none is read as a value.
+//! - **An object whose keys are data is a map** (`Shape::Map`): each member is a group of its
+//!   own, its key read as a binding. That keys are data is the message's structure, so it is
+//!   said here and not arranged for in a codec.
 //!
 //! ## Groups, and places
 //!
@@ -118,6 +130,13 @@ pub enum Telling {
     ByToken {
         path: Vec<Segment>,
         kinds: Vec<Told>,
+        others: Others,
+    },
+    /// By which one of these keys the object at a path holds. The object holds exactly one of
+    /// them, once.
+    ByKey {
+        path: Vec<Segment>,
+        kinds: Vec<ToldByKey>,
     },
 }
 
@@ -125,6 +144,27 @@ pub enum Telling {
 pub struct Told {
     pub token: Token,
     pub telling: Telling,
+}
+
+/// One entry of a telling by key: a key, and what follows for a frame whose object holds it.
+pub struct ToldByKey {
+    pub key: Text,
+    pub telling: Telling,
+}
+
+/// What a telling by token makes of a token its table does not have.
+pub enum Others {
+    /// Nothing: the source has sent a kind of message the description does not have.
+    Absent,
+    /// Kinds its source's protocol lets it add, which by that protocol a client does not read.
+    /// `by` is the passage of the source that states it.
+    Unread { by: Citation },
+}
+
+/// Tokens a source writes where it has nothing to say, by the passage that says what they mean.
+pub struct Unsaid {
+    pub tokens: Vec<Token>,
+    pub by: Citation,
 }
 
 /// How a source writes a member of an object.
@@ -166,8 +206,16 @@ pub enum Shape {
     List { element: Box<Group> },
     /// An array of exactly these, in order.
     Tuple { parts: Vec<Shape> },
-    /// A token, read as a binding, and as each further binding the row reads it as.
-    Token { read: Binding, also: Vec<Binding> },
+    /// A token, read as a binding, and as each further binding the row reads it as; and the
+    /// tokens its source writes here where it has nothing to say.
+    Token {
+        read: Binding,
+        also: Vec<Binding>,
+        unsaid: Opt<Unsaid>,
+    },
+    /// An object whose keys are data: each member a group of its own, in which its key is read
+    /// as this binding (the first of its type there) and what it holds is of the element's shape.
+    Map { key: Binding, element: Box<Group> },
     /// The token the channel's telling read.
     Telling,
     /// A part the row says the desk does not hold.

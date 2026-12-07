@@ -30,7 +30,10 @@
 //!   client does not read;
 //! - a **list**: the node is an array, each element as the list's group describes;
 //! - a **tuple**: the node is an array of that many elements, each as its own shape describes;
-//! - a **token**: the node is a token of each binding it is read as, in kind and form;
+//! - a **token**: the node is a token of each binding it is read as, in kind and form, or is
+//!   one of the tokens its source writes there where it has nothing to say;
+//! - a **map**: the node is an object, and each of its members has a key the object holds once,
+//!   which is of the map's key binding, and holds what the map's element describes;
 //! - a **telling part** and a part **not held**: any node.
 //!
 //! And a frame is as a group describes when its node is as the group's shape describes and each
@@ -63,7 +66,8 @@ use alloc::vec::Vec;
 use crate::decimal::{read, Exponents};
 use crate::description::{
     Additional, Binding, Choice, Code, CountAt, Direction, DirectionAt, Group, Instant, Made,
-    NumberAt, OffsetFrom, Part, Presence, Shape, Telling, Token, Told, Written,
+    NumberAt, OffsetFrom, Others, Part, Presence, Shape, Telling, Token, Told, ToldByKey, Unsaid,
+    Written,
 };
 use crate::history::{FixBasis, Side};
 use crate::instant::{civil, counted, Date, Offset, Time, TimeOfDay, UtcInstant};
@@ -104,10 +108,12 @@ pub enum Fitted {
     Not { place: Vec<Segment> },
 }
 
-/// Which row is of a frame, or that the channel's telling leads to none for it, with the place
-/// the telling read.
+/// Which row is of a frame; or that the frame is of a kind its source's protocol lets a client
+/// not read, so that it establishes nothing and is as its channel describes; or that the
+/// channel's telling leads to no row for it, with the place the telling read.
 pub enum Kinded {
     Row { row: usize },
+    Unread,
     Not { place: Vec<Segment> },
 }
 
@@ -545,7 +551,8 @@ fn and_reading(so_far: Walked, kind: &Binding, node: &Node) -> Walked {
     }
 }
 
-fn fit_token(read: &Binding, also: &[Binding], node: &Node, walking: Walking) -> Walked {
+/// A token read as each of its bindings.
+fn said_token(read: &Binding, also: &[Binding], node: &Node, walking: Walking) -> Walked {
     let mut so_far = fit_reading(read, node, walking);
     let mut i: usize = 0;
     while i < also.len() {
@@ -553,6 +560,53 @@ fn fit_token(read: &Binding, also: &[Binding], node: &Node, walking: Walking) ->
         i += 1;
     }
     so_far
+}
+
+/// Whether a node is one of these tokens.
+fn among(tokens: &[Token], node: &Node) -> bool {
+    let mut found = false;
+    let mut i: usize = 0;
+    while i < tokens.len() {
+        let is_it = is_token(&tokens[i], node);
+        found = either(found, is_it);
+        i += 1;
+    }
+    found
+}
+
+/// Whether a frame's token is one its source writes where it has nothing to say.
+fn is_unsaid(sentinels: &Opt<Unsaid>, node: &Node) -> bool {
+    match sentinels {
+        Opt::None => false,
+        Opt::Some { value } => among(&value.tokens, node),
+    }
+}
+
+/// Each binding of a token bound as not said.
+fn unsaid_token(read: &Binding, also: &[Binding], walking: Walking) -> Walking {
+    let mut walking = unsaid_reading(read, walking);
+    let mut i: usize = 0;
+    while i < also.len() {
+        walking = unsaid_reading(&also[i], walking);
+        i += 1;
+    }
+    walking
+}
+
+/// A token: not said, where it is one its source writes for that; read as each of its
+/// bindings otherwise.
+fn fit_token(
+    read: &Binding,
+    also: &[Binding],
+    sentinels: &Opt<Unsaid>,
+    node: &Node,
+    walking: Walking,
+) -> Walked {
+    if is_unsaid(sentinels, node) {
+        bound(unsaid_token(read, also, walking))
+    } else {
+        said_token(read, also, node, walking)
+    }
 }
 
 /// One binding bound as not said.
@@ -590,16 +644,13 @@ fn unsaid_reading(kind: &Binding, walking: Walking) -> Walking {
 /// each list in it not said.
 fn unsaid(shape: &Shape, walking: Walking) -> Walking {
     match shape {
-        Shape::Token { read, also } => {
-            let mut walking = unsaid_reading(read, walking);
-            let mut i: usize = 0;
-            while i < also.len() {
-                walking = unsaid_reading(&also[i], walking);
-                i += 1;
-            }
-            walking
-        }
+        Shape::Token {
+            read,
+            also,
+            unsaid: _,
+        } => unsaid_token(read, also, walking),
         Shape::List { element } => with_list(walking, element, Opt::None),
+        Shape::Map { key: _, element } => with_list(walking, element, Opt::None),
         Shape::Object {
             members,
             additional: _,
@@ -844,6 +895,97 @@ fn fit_elements(element: &Group, items: &[Node], walking: Walking) -> Walked {
     }
 }
 
+/// What a key bound, and what the key holds as a shape describes.
+fn and_held(so_far: Walked, shape: &Shape, value: &Node) -> Walked {
+    match so_far {
+        Walked::Not { place } => Walked::Not { place },
+        Walked::As { walking } => fit_onto(shape, value, walking),
+    }
+}
+
+/// Whether an object holds this member's key once.
+fn held_once(members: &[Member], member: &Member) -> bool {
+    match held_under(members, member.key.bytes()) {
+        Held::Once { value: _ } => true,
+        Held::Never | Held::Twice => false,
+    }
+}
+
+/// One member of a map as a group of its own: its key read as the map's key binding, then what
+/// it holds as the element's shape describes. A key the object holds twice is not of a map.
+/// Where the member is not as described, the place is under its key.
+fn fit_member(key: &Binding, element: &Group, members: &[Member], member: &Member) -> Walked {
+    if held_once(members, member) {
+        let written = Node::Text {
+            bytes: member.key.clone(),
+        };
+        under_key(
+            and_held(
+                fit_reading(key, &written, nothing_bound()),
+                &element.shape,
+                &member.value,
+            ),
+            &member.key,
+        )
+    } else {
+        under_key(not_here(), &member.key)
+    }
+}
+
+fn and_member(
+    so_far: Elements,
+    key: &Binding,
+    element: &Group,
+    members: &[Member],
+    member: &Member,
+) -> Elements {
+    match so_far {
+        Elements::Not { place } => Elements::Not { place },
+        Elements::As { groups } => match fit_member(key, element, members, member) {
+            Walked::As { walking } => {
+                let mut groups = groups;
+                groups.push(walking);
+                Elements::As { groups }
+            }
+            Walked::Not { place } => Elements::Not { place },
+        },
+    }
+}
+
+/// The members of a map from `from` on, each fitted after those before it.
+fn members_from(
+    key: &Binding,
+    element: &Group,
+    members: &[Member],
+    from: usize,
+    so_far: Elements,
+) -> Elements {
+    if from < members.len() {
+        members_from(
+            key,
+            element,
+            members,
+            from + 1,
+            and_member(so_far, key, element, members, &members[from]),
+        )
+    } else {
+        so_far
+    }
+}
+
+fn fit_map(key: &Binding, element: &Group, members: &[Member], walking: Walking) -> Walked {
+    match members_from(
+        key,
+        element,
+        members,
+        0,
+        Elements::As { groups: Vec::new() },
+    ) {
+        Elements::As { groups } => bound(with_list(walking, element, Opt::Some { value: groups })),
+        Elements::Not { place } => Walked::Not { place },
+    }
+}
+
 fn fit_list(element: &Group, node: &Node, walking: Walking) -> Walked {
     match node {
         Node::Array { items } => fit_elements(element, items, walking),
@@ -892,8 +1034,20 @@ fn fit_onto(shape: &Shape, node: &Node, walking: Walking) -> Walked {
     match shape {
         Shape::NotHeld => Walked::As { walking },
         Shape::Telling => Walked::As { walking },
-        Shape::Token { read, also } => fit_token(read, also, node, walking),
+        Shape::Token {
+            read,
+            also,
+            unsaid: sentinels,
+        } => fit_token(read, also, sentinels, node, walking),
         Shape::List { element } => fit_list(element, node, walking),
+        Shape::Map { key, element } => match node {
+            Node::Object { members } => fit_map(key, element, members, walking),
+            Node::Array { items: _ }
+            | Node::Text { bytes: _ }
+            | Node::Number { bytes: _ }
+            | Node::Flag { value: _ }
+            | Node::Null => not_here(),
+        },
         Shape::Object {
             members,
             additional,
@@ -1289,11 +1443,84 @@ fn untold(path: &[Segment]) -> Kinded {
     Kinded::Not { place }
 }
 
+/// Whether a node is a code a source could tell a kind by: text, or a number.
+fn is_a_code(node: &Node) -> bool {
+    match node {
+        Node::Text { bytes: _ } | Node::Number { bytes: _ } => true,
+        Node::Flag { value: _ }
+        | Node::Null
+        | Node::Object { members: _ }
+        | Node::Array { items: _ } => false,
+    }
+}
+
+/// What a telling makes of a token its table does not have: a kind its source's protocol lets
+/// a client not read, where the telling says so and the token is a code; no row otherwise.
+fn outside(others: &Others, path: &[Segment], node: &Node) -> Kinded {
+    match others {
+        Others::Absent => untold(path),
+        Others::Unread { by: _ } => {
+            if is_a_code(node) {
+                Kinded::Unread
+            } else {
+                untold(path)
+            }
+        }
+    }
+}
+
 /// The row the telling's table leads to for the token it read.
-fn kind_by(kinds: &[Told], path: &[Segment], node: &Node, root: &Node) -> Kinded {
+fn kind_by(kinds: &[Told], others: &Others, path: &[Segment], node: &Node, root: &Node) -> Kinded {
     match kind_among(kinds, node) {
         Entry::At { place } => kind_of(&kinds[place].telling, root),
-        Entry::NotYet => untold(path),
+        Entry::NotYet => outside(others, path, node),
+    }
+}
+
+/// How many of a table's keys an object holds, so far: none yet, one (the entry at this place),
+/// or not exactly one.
+#[derive(Clone, Copy)]
+enum Keyed {
+    NotYet,
+    One { place: usize },
+    Not,
+}
+
+/// One more of the table's keys looked for among an object's members. A key held twice is not
+/// held once, and a second key held is one too many.
+fn keyed(so_far: Keyed, place: usize, key: &Text, members: &[Member]) -> Keyed {
+    match held_under(members, key.bytes()) {
+        Held::Never => so_far,
+        Held::Twice => Keyed::Not,
+        Held::Once { value: _ } => match so_far {
+            Keyed::NotYet => Keyed::One { place },
+            Keyed::One { place: _ } | Keyed::Not => Keyed::Not,
+        },
+    }
+}
+
+fn key_among(kinds: &[ToldByKey], members: &[Member]) -> Keyed {
+    let mut so_far = Keyed::NotYet;
+    let mut i: usize = 0;
+    while i < kinds.len() {
+        so_far = keyed(so_far, i, &kinds[i].key, members);
+        i += 1;
+    }
+    so_far
+}
+
+/// The row the telling's table leads to for the one of its keys the object holds.
+fn kind_by_key(kinds: &[ToldByKey], path: &[Segment], node: &Node, root: &Node) -> Kinded {
+    match node {
+        Node::Object { members } => match key_among(kinds, members) {
+            Keyed::One { place } => kind_of(&kinds[place].telling, root),
+            Keyed::NotYet | Keyed::Not => untold(path),
+        },
+        Node::Array { items: _ }
+        | Node::Text { bytes: _ }
+        | Node::Number { bytes: _ }
+        | Node::Flag { value: _ }
+        | Node::Null => untold(path),
     }
 }
 
@@ -1301,9 +1528,17 @@ fn kind_by(kinds: &[Told], path: &[Segment], node: &Node, root: &Node) -> Kinded
 pub fn kind_of(telling: &Telling, root: &Node) -> Kinded {
     match telling {
         Telling::Row { row } => Kinded::Row { row: *row },
-        Telling::ByToken { path, kinds } => match root.follow(path) {
+        Telling::ByToken {
+            path,
+            kinds,
+            others,
+        } => match root.follow(path) {
             None => untold(path),
-            Some(node) => kind_by(kinds, path, node, root),
+            Some(node) => kind_by(kinds, others, path, node, root),
+        },
+        Telling::ByKey { path, kinds } => match root.follow(path) {
+            None => untold(path),
+            Some(node) => kind_by_key(kinds, path, node, root),
         },
     }
 }
@@ -1316,8 +1551,8 @@ mod tests {
     use crate::decimal::Exponents;
     use crate::description::{
         Additional, Binding, Choice, Citation, Code, CountAt, Direction, DirectionAt, Group,
-        Instant, Made, Measure, NumberAt, OffsetFrom, Part, Presence, Shape, Telling, Token, Told,
-        Written,
+        Instant, Made, Measure, NumberAt, OffsetFrom, Others, Part, Presence, Shape, Telling,
+        Token, Told, ToldByKey, Unsaid, Written,
     };
     use crate::history::{FixBasis, Side};
     use crate::instant::{Offset, Precision};
@@ -1411,6 +1646,7 @@ mod tests {
         Shape::Token {
             read,
             also: Vec::new(),
+            unsaid: Opt::None,
         }
     }
 
@@ -1747,6 +1983,7 @@ mod tests {
                             basis("void", FixBasis::Fallback),
                         ],
                     }],
+                    unsaid: Opt::None,
                 },
             ),
             may("final", Presence::MayBeLeftOut, token(Binding::Flag)),
@@ -2159,15 +2396,18 @@ mod tests {
                             told("determined", Telling::Row { row: 2 }),
                             told("settled", Telling::Row { row: 3 }),
                         ],
+                        others: Others::Absent,
                     },
                 ),
             ],
+            others: Others::Absent,
         }
     }
 
     fn row_of(frame: &Node) -> usize {
         match kind_of(&telling(), frame) {
             Kinded::Row { row } => row,
+            Kinded::Unread => panic!("the frame is of a kind that is not read"),
             Kinded::Not { place } => panic!("the telling leads to no row at {}", shown(&place)),
         }
     }
@@ -2176,6 +2416,7 @@ mod tests {
     fn untold(telling: &Telling, frame: &Node) -> String {
         match kind_of(telling, frame) {
             Kinded::Not { place } => shown(&place),
+            Kinded::Unread => panic!("the frame is of a kind that is not read"),
             Kinded::Row { row } => panic!("the frame is of row {row}"),
         }
     }
@@ -2249,6 +2490,7 @@ mod tests {
                     telling: Telling::Row { row: 1 },
                 },
             ],
+            others: Others::Absent,
         };
         let template = |digits: &str| object(vec![("template", number(digits))]);
         assert!(matches!(
@@ -2278,6 +2520,7 @@ mod tests {
                     telling: Telling::Row { row: 1 },
                 },
             ],
+            others: Others::Absent,
         };
         let flagged = |value: bool| object(vec![("snapshot", Node::Flag { value })]);
         assert!(matches!(
@@ -2288,5 +2531,254 @@ mod tests {
             kind_of(&by_flag, &flagged(false)),
             Kinded::Row { row: 1 }
         ));
+    }
+
+    fn told_by_key(key: &str, telling: Telling) -> ToldByKey {
+        ToldByKey {
+            key: held(key),
+            telling,
+        }
+    }
+
+    /// Polymarket US's streams, as proto3 writes a `oneof`: the kind is which key is held.
+    fn by_key() -> Telling {
+        Telling::ByToken {
+            path: vec![key("subscriptionType")],
+            kinds: vec![
+                told(
+                    "SUBSCRIPTION_TYPE_MARKET_DATA",
+                    Telling::ByKey {
+                        path: Vec::new(),
+                        kinds: vec![
+                            told_by_key("marketData", Telling::Row { row: 0 }),
+                            told_by_key("error", Telling::Row { row: 1 }),
+                        ],
+                    },
+                ),
+                told(
+                    "SUBSCRIPTION_TYPE_RFQ",
+                    Telling::ByKey {
+                        path: vec![key("rfqEvent")],
+                        kinds: vec![
+                            told_by_key("rfqCreated", Telling::Row { row: 2 }),
+                            told_by_key("rfqClosed", Telling::Row { row: 3 }),
+                            told_by_key("rfqTrade", Telling::Row { row: 4 }),
+                        ],
+                    },
+                ),
+            ],
+            others: Others::Absent,
+        }
+    }
+
+    /// A source may tell its kinds apart by which one of several keys an object holds. The
+    /// object holds exactly one of them, once.
+    #[test]
+    fn a_kind_is_told_by_which_one_of_its_keys_an_object_holds() {
+        let telling = by_key();
+        let market = |members: Vec<(&str, Node)>| {
+            let mut all = vec![
+                ("requestId", text("r1")),
+                ("subscriptionType", text("SUBSCRIPTION_TYPE_MARKET_DATA")),
+            ];
+            all.extend(members);
+            object(all)
+        };
+        let row = |frame: &Node| match kind_of(&telling, frame) {
+            Kinded::Row { row } => row,
+            Kinded::Unread | Kinded::Not { .. } => panic!("the telling leads to no row"),
+        };
+        assert!(row(&market(vec![("marketData", object(vec![]))])) == 0);
+        assert!(row(&market(vec![("error", text("no such market"))])) == 1);
+        let rfq = |event: Node| {
+            object(vec![
+                ("subscriptionType", text("SUBSCRIPTION_TYPE_RFQ")),
+                ("rfqEvent", event),
+            ])
+        };
+        assert!(row(&rfq(object(vec![("rfqClosed", object(vec![]))]))) == 3);
+        assert!(row(&rfq(object(vec![("rfqTrade", object(vec![]))]))) == 4);
+        // What the key holds is the row's to describe: a null under it still tells the kind.
+        assert!(row(&market(vec![("marketData", Node::Null)])) == 0);
+
+        // None of the keys, two of them, one of them twice, or no object there: no row.
+        assert_eq!(untold(&telling, &market(vec![])), "");
+        let both = market(vec![("marketData", object(vec![])), ("error", text("x"))]);
+        assert_eq!(untold(&telling, &both), "");
+        let twice = market(vec![("error", text("x")), ("error", text("y"))]);
+        assert_eq!(untold(&telling, &twice), "");
+        assert_eq!(untold(&telling, &rfq(object(vec![]))), "rfqEvent");
+        assert_eq!(untold(&telling, &rfq(text("rfqCreated"))), "rfqEvent");
+        let no_event = object(vec![("subscriptionType", text("SUBSCRIPTION_TYPE_RFQ"))]);
+        assert_eq!(untold(&telling, &no_event), "rfqEvent");
+    }
+
+    /// Where a source's protocol says a client does not read a kind it does not know, a frame
+    /// of such a kind is as its channel describes and establishes nothing. Without that passage
+    /// it is of no row.
+    #[test]
+    fn a_kind_its_source_s_protocol_lets_a_client_not_read() {
+        let kinds = || vec![told("trade", Telling::Row { row: 0 })];
+        let forward = Telling::ByToken {
+            path: vec![key("type")],
+            kinds: kinds(),
+            others: Others::Unread { by: passage() },
+        };
+        let typed = |token: Node| object(vec![("type", token)]);
+        assert!(matches!(
+            kind_of(&forward, &typed(text("trade"))),
+            Kinded::Row { row: 0 }
+        ));
+        assert!(matches!(
+            kind_of(&forward, &typed(text("rfq_batch_created"))),
+            Kinded::Unread
+        ));
+        assert!(matches!(
+            kind_of(&forward, &typed(number("9"))),
+            Kinded::Unread
+        ));
+        // No part that tells the kind, or one that is no code, is not a kind of message at all.
+        assert_eq!(
+            untold(&forward, &object(vec![("sid", number("7"))])),
+            "type"
+        );
+        assert_eq!(untold(&forward, &typed(Node::Null)), "type");
+        assert_eq!(untold(&forward, &typed(object(vec![]))), "type");
+
+        let closed = Telling::ByToken {
+            path: vec![key("type")],
+            kinds: kinds(),
+            others: Others::Absent,
+        };
+        assert_eq!(untold(&closed, &typed(text("rfq_batch_created"))), "type");
+    }
+
+    /// An object whose keys are data: positions by market, as Polymarket US returns them.
+    fn positions_shape() -> Group {
+        group(of(vec![
+            always(
+                "positions",
+                Shape::Map {
+                    key: Binding::Key {
+                        registry: held("pmus market"),
+                        written: Written::Text,
+                    },
+                    element: Box::new(group(of(vec![always(
+                        "netPosition",
+                        token(dollars_as_text(Measure::SubjectQuantity)),
+                    )]))),
+                },
+            ),
+            always("eof", token(Binding::Flag)),
+        ]))
+    }
+
+    /// Each member of a map is a group of its own, with its key read as the map's binding.
+    #[test]
+    fn a_map_s_members_are_groups_and_their_keys_are_read() {
+        let shape = positions_shape();
+        let frame = |positions: Node| {
+            object(vec![
+                ("positions", positions),
+                ("eof", Node::Flag { value: true }),
+            ])
+        };
+        let position = |net: &str| object(vec![("netPosition", text(net))]);
+        let two = frame(object(vec![
+            ("slug-a", position("3")),
+            ("slug-b", position("-1.5")),
+        ]));
+        let scope = as_described(&shape, &two);
+        let positions = said(&scope.lists[0]);
+        assert!(positions.len() == 2);
+        assert!(*said(&positions[0].values.keys[0]) == Scoped::of(b"pmus market", b"slug-a"));
+        assert!(*said(&positions[0].values.numbers[0]) == ratio(3, 1));
+        assert!(*said(&positions[1].values.keys[0]) == Scoped::of(b"pmus market", b"slug-b"));
+        let short = Q::from_u64_ratio(Sign::Neg, 3, PosMag::from_u64(2).expect("not zero"));
+        assert!(*said(&positions[1].values.numbers[0]) == short);
+        // A map of no members is said, and has none: it is not a part its source left out.
+        let none = as_described(&shape, &frame(object(vec![])));
+        assert!(said(&none.lists[0]).is_empty());
+        assert!(*said(&none.values.flags[0]));
+
+        // A key held twice, a member not of the element's shape, and a node that is no object.
+        let twice = frame(object(vec![
+            ("slug-a", position("3")),
+            ("slug-a", position("4")),
+        ]));
+        assert_eq!(not_as_described(&shape, &twice), "positions/slug-a");
+        let malformed = frame(object(vec![
+            ("slug-a", position("3")),
+            ("slug-b", position("many")),
+        ]));
+        assert_eq!(
+            not_as_described(&shape, &malformed),
+            "positions/slug-b/netPosition"
+        );
+        assert_eq!(not_as_described(&shape, &frame(array(vec![]))), "positions");
+    }
+
+    /// A token its source writes where it has nothing to say is not said, and is not read as a
+    /// value: a liquidity code of 0 that means unspecified, an identifier written as an empty
+    /// string.
+    #[test]
+    fn a_token_that_means_nothing_to_say_is_not_said() {
+        let role = |code: u64, name: &str| Choice {
+            token: Token::Number {
+                value: Q::from_u64(code),
+            },
+            symbol: held(name),
+        };
+        let nothing = |token: Token| Opt::Some {
+            value: Unsaid {
+                tokens: vec![token],
+                by: passage(),
+            },
+        };
+        let shape = group(of(vec![
+            always(
+                "lastLiquidity",
+                Shape::Token {
+                    read: Binding::KeyOf {
+                        registry: held("ibkr liquidity"),
+                        table: vec![role(1, "added"), role(2, "removed"), role(3, "routed out")],
+                    },
+                    also: Vec::new(),
+                    unsaid: nothing(Token::Number { value: Q::zero() }),
+                },
+            ),
+            always(
+                "market_id",
+                Shape::Token {
+                    read: Binding::Key {
+                        registry: held("kalshi market id"),
+                        written: Written::Text,
+                    },
+                    also: vec![Binding::Text],
+                    unsaid: nothing(Token::Text { bytes: held("") }),
+                },
+            ),
+        ]));
+        let frame = |liquidity: &str, market: &str| {
+            object(vec![
+                ("lastLiquidity", number(liquidity)),
+                ("market_id", text(market)),
+            ])
+        };
+        let filled = as_described(&shape, &frame("2", "01a2"));
+        assert!(*said(&filled.values.keys[0]) == Scoped::of(b"ibkr liquidity", b"removed"));
+        assert!(*said(&filled.values.keys[1]) == Scoped::of(b"kalshi market id", b"01a2"));
+        assert!(said(&filled.values.texts[0]).is(b"01a2"));
+
+        // Every binding of such a token is not said, and each keeps its place.
+        let silent = as_described(&shape, &frame("0", ""));
+        assert!(not_said(&silent.values.keys[0]));
+        assert!(not_said(&silent.values.keys[1]) && not_said(&silent.values.texts[0]));
+        assert!(silent.values.keys.len() == 2 && silent.values.texts.len() == 1);
+        // A token that is neither in the table nor one of those is still not of the binding.
+        assert_eq!(
+            not_as_described(&shape, &frame("7", "01a2")),
+            "lastLiquidity"
+        );
     }
 }
