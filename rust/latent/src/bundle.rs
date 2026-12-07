@@ -382,13 +382,13 @@ pub fn compute_bundle_digest(m: &WeightBundleManifest) -> Digest {
         match &c.kl_certificate {
             Some(kl) => {
                 h.update([1u8]);
-                h.update(kl.sample_count_t.to_le_bytes());
-                hash_rat(&mut h, kl.min_observed_likelihood);
-                hash_rat(&mut h, kl.log_regret_bound_r);
-                hash_rat(&mut h, kl.survival_alpha);
-                hash_rat(&mut h, kl.kl_radius_upper_rho);
-                hash_str(&mut h, &kl.scope_id);
-                hash_str(&mut h, &kl.population_id);
+                h.update(kl.sample_count_t().to_le_bytes());
+                hash_rat(&mut h, kl.min_observed_likelihood());
+                hash_rat(&mut h, kl.log_regret_bound_r());
+                hash_rat(&mut h, kl.survival_alpha());
+                hash_rat(&mut h, kl.kl_radius_upper_rho());
+                hash_str(&mut h, kl.scope_id());
+                hash_str(&mut h, kl.population_id());
             }
             None => h.update([0u8]),
         }
@@ -696,16 +696,39 @@ impl WeightBundle {
             let kl_certificate = match req_field(c_obj, "kl_certificate")? {
                 JsonValue::Null => None,
                 JsonValue::Object(kl_obj) => {
-                    let sample_count_t = req_u64(kl_obj, "sample_count_t")?;
-                    let min_lik = req_rat(kl_obj, "min_observed_likelihood")?;
+                    let outcomes_arr = as_array(req_field(kl_obj, "outcomes")?, "outcomes")?;
+                    let mut outcomes = Vec::with_capacity(outcomes_arr.len());
+                    for ov in outcomes_arr {
+                        match ov {
+                            JsonValue::Bool(b) => outcomes.push(*b),
+                            JsonValue::Null
+                            | JsonValue::Number(_)
+                            | JsonValue::String(_)
+                            | JsonValue::Array(_)
+                            | JsonValue::Object(_) => {
+                                return Err(LatentError::BundleIntegrity {
+                                    detail: "kl_certificate.outcomes must contain booleans"
+                                        .to_owned(),
+                                });
+                            }
+                        }
+                    }
+                    let probs_arr =
+                        as_array(req_field(kl_obj, "pred_yes_probs")?, "pred_yes_probs")?;
+                    let mut pred_yes_probs = Vec::with_capacity(probs_arr.len());
+                    for pv in probs_arr {
+                        pred_yes_probs.push(parse_rat_value(pv, "pred_yes_prob")?);
+                    }
+                    let cand_yes_prob = req_rat(kl_obj, "cand_yes_prob")?;
                     let regret_r = req_rat(kl_obj, "log_regret_bound_r")?;
                     let alpha = req_rat(kl_obj, "survival_alpha")?;
                     let rho = req_rat(kl_obj, "kl_radius_upper_rho")?;
                     let kl_scope = req_str(kl_obj, "scope_id")?;
                     let kl_pop = req_str(kl_obj, "population_id")?;
-                    let cert = LikelihoodKlBallCertificate::verified(
-                        sample_count_t,
-                        min_lik,
+                    let cert = LikelihoodKlBallCertificate::verified_from_observations(
+                        &outcomes,
+                        &pred_yes_probs,
+                        cand_yes_prob,
                         regret_r,
                         alpha,
                         rho,
@@ -896,13 +919,13 @@ impl WeightBundle {
             let kl_json = match &c.kl_certificate {
                 Some(kl) => format!(
                     "{{\"sample_count_t\": {}, \"min_observed_likelihood\": \"{}\", \"log_regret_bound_r\": \"{}\", \"survival_alpha\": \"{}\", \"kl_radius_upper_rho\": \"{}\", \"scope_id\": \"{}\", \"population_id\": \"{}\"}}",
-                    kl.sample_count_t,
-                    rat_str(kl.min_observed_likelihood),
-                    rat_str(kl.log_regret_bound_r),
-                    rat_str(kl.survival_alpha),
-                    rat_str(kl.kl_radius_upper_rho),
-                    escape_json(&kl.scope_id),
-                    escape_json(&kl.population_id)
+                    kl.sample_count_t(),
+                    rat_str(kl.min_observed_likelihood()),
+                    rat_str(kl.log_regret_bound_r()),
+                    rat_str(kl.survival_alpha()),
+                    rat_str(kl.kl_radius_upper_rho()),
+                    escape_json(kl.scope_id()),
+                    escape_json(kl.population_id())
                 ),
                 None => "null".to_owned(),
             };
@@ -1102,6 +1125,19 @@ fn parse_rat_str(s: &str) -> Result<ExactRat, LatentError> {
 
 fn req_rat(obj: &JsonObject, key: &str) -> Result<ExactRat, LatentError> {
     parse_rat_str(&req_str(obj, key)?)
+}
+
+fn parse_rat_value(v: &JsonValue, label: &str) -> Result<ExactRat, LatentError> {
+    match v {
+        JsonValue::String(s) => parse_rat_str(s),
+        JsonValue::Null
+        | JsonValue::Bool(_)
+        | JsonValue::Number(_)
+        | JsonValue::Array(_)
+        | JsonValue::Object(_) => Err(LatentError::BundleIntegrity {
+            detail: format!("expected rational string for {label}"),
+        }),
+    }
 }
 
 fn opt_rat(v: &JsonValue) -> Result<Option<ExactRat>, LatentError> {

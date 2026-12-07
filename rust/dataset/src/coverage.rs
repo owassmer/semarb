@@ -17,11 +17,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use tape::record::{
-    Carried, Cut, Identity, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What, Why,
+    Carried, Cut, Digest, Identity, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What, Why,
 };
 
 use crate::clock::{ClockDomain, Instant};
 use crate::objects::Dataset;
+use crate::DatasetError;
 
 /// Identifier for a recorded coverage claim referenced by assessments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -676,5 +677,52 @@ pub fn check_join_completeness(
         }
     } else {
         JoinCompleteness::Incomplete { reasons }
+    }
+}
+
+/// Cut-authenticated coverage claim for a recorded catalog / rulebook snapshot
+/// (`sierra-centre-a399a10.md` §1: eliminates timeless un-cut REST caches by binding every
+/// universe/rulebook snapshot to an authenticated tape cut, explicit observation clock, exact
+/// snapshot digest, and pagination completeness!).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogSnapshotCoverage {
+    pub authority: String,
+    pub scope_description: String,
+    pub snapshot_digest: Digest,
+    pub observed_at_cut: Cut,
+    pub observed_instant: Instant,
+    pub pagination_complete: bool,
+    pub record_seqs: Vec<Seq>,
+    /// Explicit missing premise whenever `pagination_complete == false` (e.g. page budget cap).
+    pub missing_premise: Option<String>,
+}
+
+impl CatalogSnapshotCoverage {
+    /// Authenticate this catalog snapshot against `dataset`'s folded cut history.
+    ///
+    /// Returns `Ok(true)` ONLY when `observed_at_cut` is authenticated on `dataset`,
+    /// `record_seqs` is non-empty with every sequence `< observed_at_cut.next`,
+    /// `pagination_complete == true`, and `missing_premise.is_none()`.
+    pub fn licenses_whole_snapshot_on(&self, dataset: &Dataset) -> Result<bool, DatasetError> {
+        dataset.assert_authenticated_cut(self.observed_at_cut)?;
+        if self.authority.is_empty() || self.scope_description.is_empty() {
+            return Ok(false);
+        }
+        if self.record_seqs.is_empty() {
+            return Ok(false);
+        }
+        if self
+            .record_seqs
+            .iter()
+            .any(|&s| s >= self.observed_at_cut.next)
+        {
+            return Err(DatasetError::CutViolation {
+                detail: format!(
+                    "catalog snapshot for `{}` cites record seq >= observed_at_cut {}",
+                    self.authority, self.observed_at_cut.next.0
+                ),
+            });
+        }
+        Ok(self.pagination_complete && self.missing_premise.is_none())
     }
 }

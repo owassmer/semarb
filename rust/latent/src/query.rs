@@ -124,6 +124,7 @@ pub struct DiscoveredScope {
 
 /// Open polymorphic query universe of `Z*` (`Latent.lean:69–98`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum LatentQuery {
     /// Embedded `ScalarLeafUniverse` (`Boolean | GradedRational | Instant | Symbol`).
     ScalarLeaf {
@@ -392,7 +393,11 @@ impl AnswerEnclosure {
             (
                 AnswerEnclosure::RationalInterval { .. },
                 LatentAnswer::Scalar(
-                    AnswerValue::Boolean(_) | AnswerValue::Instant(_) | AnswerValue::Symbol { .. },
+                    AnswerValue::Boolean(_)
+                    | AnswerValue::Instant(_)
+                    | AnswerValue::Symbol { .. }
+                    | AnswerValue::CashCompletionVector(_)
+                    | AnswerValue::Distribution(_),
                 )
                 | LatentAnswer::CashCorrespondence(_)
                 | LatentAnswer::JointScopeAssessment { .. }
