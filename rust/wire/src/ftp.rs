@@ -130,6 +130,7 @@ pub enum FtpPassword {
 /// Result of retrieving one file via passive binary `RETR`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetrievedFile {
+    pub control_stream_id: StreamId,
     pub data_stream_id: StreamId,
     pub retr_sent_seq: Seq,
     pub transfer_end_seq: Seq,
@@ -428,6 +429,10 @@ impl Session {
                 reply_code: final_reply.code,
             }
         };
+        let control_stream_id = match self.stream.as_ref() {
+            Some(s) => s.name(),
+            None => data_stream.name(),
+        };
         let data_stream_id = data_stream.name();
         let transfer_end_seq = data_stream.received(
             Frame {
@@ -439,6 +444,7 @@ impl Session {
         data_stream.end(Why::Origin, (self.clock)())?;
 
         Ok(RetrievedFile {
+            control_stream_id,
             data_stream_id,
             retr_sent_seq,
             transfer_end_seq,

@@ -68,6 +68,20 @@ impl PlanPolicy {
     }
 }
 
+fn feed_requires_subjects(feed: &str) -> bool {
+    matches!(
+        feed,
+        "orderbook_delta"
+            | "books"
+            | "level2"
+            | "ticker"
+            | "ticker_batch"
+            | "market_trades"
+            | "mkt_data"
+            | "mkt_depth"
+    )
+}
+
 impl AcquisitionPolicy for PlanPolicy {
     fn decide(
         &self,
@@ -120,15 +134,26 @@ impl AcquisitionPolicy for PlanPolicy {
                 },
             }),
             Trigger::Record(_) => {
-                // 1. Connected streaming entries declaring a feed or initial subjects need their
-                //    authorized opening subscription issued before data arrives.
+                // 1. Connected streaming entries declaring a feed or initial/desired subjects
+                //    need their authorized opening subscription issued before data arrives.
                 for entry in &self.plan.entries {
-                    let needs_initial_sub = matches!(
+                    let is_streaming = matches!(
                         entry.transport,
                         TransportKind::WebSocketTls | TransportKind::TwsTcp
-                    ) && (entry.feed.is_some()
-                        || !entry.initial_subjects.is_empty());
-                    if !needs_initial_sub {
+                    );
+                    if !is_streaming {
+                        continue;
+                    }
+                    let subjects: Vec<String> = match view.desired_scope(&entry.id) {
+                        Some(desired) if !desired.is_empty() => desired,
+                        Some(_) | None => entry.initial_subjects.clone(),
+                    };
+                    let ready_to_sub = match entry.feed.as_deref() {
+                        Some(feed) if feed_requires_subjects(feed) => !subjects.is_empty(),
+                        Some(_) => true,
+                        None => !subjects.is_empty(),
+                    };
+                    if !ready_to_sub {
                         continue;
                     }
                     if !view.entry_connected(&entry.id) || view.entry_subscribed(&entry.id) {
@@ -158,7 +183,7 @@ impl AcquisitionPolicy for PlanPolicy {
                         },
                         intent: ActIntent::Subscribe {
                             entry_id: entry.id.clone(),
-                            subjects: entry.initial_subjects.clone(),
+                            subjects,
                         },
                     });
                 }
@@ -205,7 +230,7 @@ impl AcquisitionPolicy for PlanPolicy {
                 None
             }
             Trigger::Timer { .. } => {
-                // Resume any evidenced pending cursor whose allowance window has reopened.
+                // 1. Resume any evidenced pending cursor whose allowance window has reopened.
                 for entry in &self.plan.entries {
                     let Some(next_target) = view.pending_cursor(&entry.id) else {
                         continue;
@@ -239,6 +264,107 @@ impl AcquisitionPolicy for PlanPolicy {
                             entry_id: entry.id.clone(),
                             target: entry.endpoint.clone(),
                             cursor: Some(next_target),
+                        },
+                    });
+                }
+
+                // 2. Reconnect any started streaming entry whose transport ended while the desk is
+                //    active, under governance and centralized allowance.
+                for entry in &self.plan.entries {
+                    let is_streaming = matches!(
+                        entry.transport,
+                        TransportKind::WebSocketTls | TransportKind::TwsTcp
+                    );
+                    if !is_streaming {
+                        continue;
+                    }
+                    if !view.entry_started(&entry.id) || view.entry_connected(&entry.id) {
+                        continue;
+                    }
+                    let gov = view.governance_rule(&entry.id);
+                    if gov.as_deref() == Some("halt") {
+                        continue;
+                    }
+                    if view.pending_attempt_count(&entry.id) > 0 {
+                        continue;
+                    }
+                    if !view.allowance_available(&entry.allowance_key, 1, clock.monotonic_ns) {
+                        continue;
+                    }
+                    let account = match &entry.authority {
+                        EntryAuthority::ReadOnly { account } => account.clone(),
+                        EntryAuthority::AuthorizedEffect { account, .. } => account.clone(),
+                    };
+                    return Some(ProposedAct {
+                        entry_id: Some(entry.id.clone()),
+                        authority: IssuedAuthority {
+                            route: entry.endpoint.clone(),
+                            account,
+                            operation: "open_stream".to_owned(),
+                            max_cash_effect_micros: 0,
+                            allowance_key: entry.allowance_key.clone(),
+                            allowance_cost: 1,
+                            read_only_enforced: true,
+                        },
+                        intent: ActIntent::OpenStream {
+                            entry_id: entry.id.clone(),
+                            origin: entry.origin.clone(),
+                            channel: entry.channel.clone(),
+                            endpoint: entry.endpoint.clone(),
+                        },
+                    });
+                }
+
+                // 3. Advance connected streaming entries whose desired scope became ready after
+                //    initial connect.
+                for entry in &self.plan.entries {
+                    let is_streaming = matches!(
+                        entry.transport,
+                        TransportKind::WebSocketTls | TransportKind::TwsTcp
+                    );
+                    if !is_streaming {
+                        continue;
+                    }
+                    if !view.entry_connected(&entry.id) || view.entry_subscribed(&entry.id) {
+                        continue;
+                    }
+                    let subjects: Vec<String> = match view.desired_scope(&entry.id) {
+                        Some(desired) if !desired.is_empty() => desired,
+                        Some(_) | None => entry.initial_subjects.clone(),
+                    };
+                    let ready_to_sub = match entry.feed.as_deref() {
+                        Some(feed) if feed_requires_subjects(feed) => !subjects.is_empty(),
+                        Some(_) => true,
+                        None => !subjects.is_empty(),
+                    };
+                    if !ready_to_sub {
+                        continue;
+                    }
+                    let gov = view.governance_rule(&entry.id);
+                    if gov.as_deref() == Some("halt") {
+                        continue;
+                    }
+                    if !view.allowance_available(&entry.allowance_key, 1, clock.monotonic_ns) {
+                        continue;
+                    }
+                    let account = match &entry.authority {
+                        EntryAuthority::ReadOnly { account } => account.clone(),
+                        EntryAuthority::AuthorizedEffect { account, .. } => account.clone(),
+                    };
+                    return Some(ProposedAct {
+                        entry_id: Some(entry.id.clone()),
+                        authority: IssuedAuthority {
+                            route: entry.endpoint.clone(),
+                            account,
+                            operation: "subscribe".to_owned(),
+                            max_cash_effect_micros: 0,
+                            allowance_key: entry.allowance_key.clone(),
+                            allowance_cost: 1,
+                            read_only_enforced: true,
+                        },
+                        intent: ActIntent::Subscribe {
+                            entry_id: entry.id.clone(),
+                            subjects,
                         },
                     });
                 }
@@ -400,13 +526,30 @@ pub fn run_record_session(
             return Err(SupervisorError::Plan(plan::PlanError(reason)));
         }
     }
+    // Recover prior supervisor state when resuming an existing non-empty tape directory so pending
+    // attempts, unresolved external effects, graph state, and cursors carry across restarts.
+    let prior_supervisor = match Supervisor::recover_from_tape(tape_dir) {
+        Ok(recovered) => Some(recovered),
+        Err(SupervisorError::NoPlanOnTape) => None,
+        Err(err) => return Err(err),
+    };
+
     let run_id = this_run::run()
         .map_err(|err| SupervisorError::Directory(tape::directory::Error::Io(err)))?;
     let settings = plan.tape.to_receipt_settings(0);
     let (tape, _feeds) = receipt::open(tape_dir, &settings, run_id, runtime.clock.clone())?;
     let receipt = tape.receipt();
 
-    let mut supervisor = Supervisor::new(plan.clone(), plan_digest)?;
+    let mut supervisor = match prior_supervisor {
+        Some(mut recovered) => {
+            // `receipt::open` just emitted `What::Began(run_id)`; apply the exact same new-run
+            // transition as `apply_record_to_option` before stating the active plan!
+            recovered.on_new_run_began();
+            recovered.replace_plan(plan.clone(), plan_digest)?;
+            recovered
+        }
+        None => Supervisor::new(plan.clone(), plan_digest)?,
+    };
     supervisor.state_plan(&receipt, plan_bytes, (runtime.clock)())?;
 
     // Check host volume free space immediately before opening any socket.
@@ -464,11 +607,21 @@ pub fn run_record_session(
     let started = Instant::now();
     let disk_every = Duration::from_millis(plan.disk_guard.check_every_ms);
     let mut last_disk_check = Instant::now();
+    let timer_every = Duration::from_millis(50);
+    let mut last_timer_tick = Instant::now();
     let mut stop_reason = "completed".to_owned();
     let mut stopped_on_disk_floor = false;
     let mut tape_shut_seen = false;
 
-    // Single supervisor event loop: handles stream handoffs/outcomes/graph deltas and disk guard.
+    let has_streaming_entries = plan.entries.iter().any(|e| {
+        matches!(
+            e.transport,
+            TransportKind::WebSocketTls | TransportKind::TwsTcp
+        )
+    });
+
+    // Single supervisor event loop: handles stream handoffs/outcomes/graph deltas, non-starving
+    // periodic timer ticks, and disk guard.
     loop {
         if let Some(max_dur) = runtime.max_duration {
             if started.elapsed() >= max_dur {
@@ -511,6 +664,49 @@ pub fn run_record_session(
                 Err(err) => {
                     stop_reason = format!("disk_probe_failed: {err}");
                     break;
+                }
+            }
+        }
+
+        // Non-starving monotonic timer tick: advances parked cursors, reconnects ended streaming
+        // entries, and issues newly ready scope subscriptions even under continuous inbound traffic
+        // where `ev_rx.recv_timeout` never hits `Timeout`.
+        if last_timer_tick.elapsed() >= timer_every {
+            last_timer_tick = Instant::now();
+            if supervisor.has_pending_cursors()
+                || supervisor.has_disconnected_streaming_entry()
+                || supervisor.has_pending_subscription()
+            {
+                let tick_at = (runtime.clock)();
+                match supervisor.evaluate_and_issue(
+                    &receipt,
+                    &policy,
+                    Trigger::Timer {
+                        deadline_mono_ns: tick_at.monotonic_ns,
+                    },
+                    tick_at,
+                ) {
+                    Ok(Some(IssueOutcome::Issued {
+                        attempt_id, intent, ..
+                    })) => {
+                        spawn_for_intent(
+                            &plan,
+                            attempt_id,
+                            &intent,
+                            &receipt,
+                            &runtime,
+                            &ev_tx,
+                            &mut live_streams,
+                            &mut oneshot_workers,
+                        );
+                    }
+                    Ok(Some(IssueOutcome::RefusedLocalCapability { .. })) | Ok(None) => {}
+                    Err(SupervisorError::Tape(shut)) => {
+                        stop_reason = format!("tape_shut: {shut}");
+                        tape_shut_seen = true;
+                        break;
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -578,6 +774,14 @@ pub fn run_record_session(
                     );
                     live_streams.remove(&entry_id);
                 }
+                StreamEvent::SentOnStream {
+                    entry_id,
+                    stream_id,
+                    sent_seq,
+                } => {
+                    register_entry_stream(&mut supervisor, &entry_id, stream_id);
+                    let _ = supervisor.register_sent_evidence(sent_seq, stream_id);
+                }
                 StreamEvent::Handoff {
                     entry_id,
                     attempt_id,
@@ -589,7 +793,7 @@ pub fn run_record_session(
                         register_entry_stream(&mut supervisor, &entry_id, sid);
                         if let statements::HandoffResult::AcceptedByTransport { sent_seq } = &result
                         {
-                            if *sent_seq != sid.0 {
+                            if *sent_seq != sid.0 && !supervisor.is_sent_witnessed(*sent_seq) {
                                 let _ = supervisor.register_sent_evidence(*sent_seq, sid);
                             }
                         }
@@ -693,13 +897,19 @@ pub fn run_record_session(
                         }
                     }
                 }
-                StreamEvent::Ended { entry_id, .. } => {
+                StreamEvent::Ended {
+                    entry_id, stream, ..
+                } => {
+                    supervisor.mark_stream_ended(&entry_id, stream);
                     if let Some(mut handle) = live_streams.remove(&entry_id) {
                         if let Some(j) = handle.join.take() {
                             let _ = j.join();
                         }
                     }
-                    if live_streams.is_empty() && runtime.max_duration.is_none() {
+                    if !has_streaming_entries
+                        && live_streams.is_empty()
+                        && runtime.max_duration.is_none()
+                    {
                         stop_reason = "all_streams_ended".to_owned();
                         break;
                     }
@@ -711,8 +921,11 @@ pub fn run_record_session(
                 }
             },
             Err(RecvTimeoutError::Timeout) => {
-                // Resume any evidenced pending cursor once its allowance window reopens.
-                if supervisor.has_pending_cursors() {
+                // Idle fallback tick (the monotonic non-starving tick above already runs under load).
+                if supervisor.has_pending_cursors()
+                    || supervisor.has_disconnected_streaming_entry()
+                    || supervisor.has_pending_subscription()
+                {
                     let tick_at = (runtime.clock)();
                     match supervisor.evaluate_and_issue(
                         &receipt,
@@ -771,6 +984,14 @@ pub fn run_record_session(
     // tape before `Tape::close()`. NEVER issue or spawn new acts during shutdown drain!
     while let Ok(event) = ev_rx.try_recv() {
         match event {
+            StreamEvent::SentOnStream {
+                entry_id,
+                stream_id,
+                sent_seq,
+            } => {
+                register_entry_stream(&mut supervisor, &entry_id, stream_id);
+                let _ = supervisor.register_sent_evidence(sent_seq, stream_id);
+            }
             StreamEvent::Handoff {
                 entry_id,
                 attempt_id,
@@ -781,7 +1002,7 @@ pub fn run_record_session(
                 if let Some(sid) = stream {
                     register_entry_stream(&mut supervisor, &entry_id, sid);
                     if let statements::HandoffResult::AcceptedByTransport { sent_seq } = &result {
-                        if *sent_seq != sid.0 {
+                        if *sent_seq != sid.0 && !supervisor.is_sent_witnessed(*sent_seq) {
                             let _ = supervisor.register_sent_evidence(*sent_seq, sid);
                         }
                     }
@@ -1252,6 +1473,11 @@ fn spawn_for_intent(
                                     let at = clock_c();
                                     match file.end {
                                         wire::ftp::TransferEnd::CompletedWith226 { .. } => {
+                                            let _ = ev_c.send(StreamEvent::SentOnStream {
+                                                entry_id: entry_id_owned.clone(),
+                                                stream_id: file.control_stream_id,
+                                                sent_seq: file.retr_sent_seq,
+                                            });
                                             let _ = ev_c.send(StreamEvent::Handoff {
                                                 entry_id: entry_id_owned.clone(),
                                                 attempt_id,
@@ -1539,8 +1765,8 @@ pub fn default_plan() -> CapturePlan {
         signature_header: "KALSHI-ACCESS-SIGNATURE".to_owned(),
     });
     let pmus_auth = Some(AuthSpec::TimestampMethodPath {
-        key_id_env: "POLYMARKET_US_API_KEY_ID".to_owned(),
-        secret_env: "POLYMARKET_US_PRIVATE_KEY".to_owned(),
+        key_id_env: "PMUS_API_KEY_ID".to_owned(),
+        secret_env: "PMUS_SECRET_KEY".to_owned(),
         secret_path_env: None,
         key_header: "X-PM-Access-Key".to_owned(),
         timestamp_header: "X-PM-Timestamp".to_owned(),
@@ -1548,7 +1774,7 @@ pub fn default_plan() -> CapturePlan {
     });
     CapturePlan {
         plan_version: 1,
-        rows_version: "2026-12-07-provisional-v1".to_owned(),
+        rows_version: "2026-12-07-canonical-v3".to_owned(),
         divisibility_chain: vec![1, 20, 40, 200, 2_000, 10_000],
         tape: PlanTapeSettings {
             level: 3,
@@ -1668,7 +1894,7 @@ pub fn default_plan() -> CapturePlan {
                 refresh_every_secs: None,
                 max_subjects_per_connection: Some(25_000),
                 auth: kalshi_auth.clone(),
-                feed: None,
+                feed: Some("orderbook_delta".to_owned()),
                 initial_subjects: Vec::new(),
             },
             PlanEntry {
@@ -1807,7 +2033,7 @@ pub fn default_plan() -> CapturePlan {
                 refresh_every_secs: None,
                 max_subjects_per_connection: Some(1_000),
                 auth: pmus_auth.clone(),
-                feed: None,
+                feed: Some("books".to_owned()),
                 initial_subjects: Vec::new(),
             },
             PlanEntry {
@@ -1833,7 +2059,7 @@ pub fn default_plan() -> CapturePlan {
                 refresh_every_secs: None,
                 max_subjects_per_connection: Some(1_000),
                 auth: pmus_auth,
-                feed: None,
+                feed: Some("books".to_owned()),
                 initial_subjects: Vec::new(),
             },
             // --- IBKR (Multi-Asset Read-Only + Public ForecastEx S3 & CME FTP) ---
@@ -1970,7 +2196,7 @@ pub fn default_plan() -> CapturePlan {
                 refresh_every_secs: None,
                 max_subjects_per_connection: Some(25),
                 auth: None,
-                feed: None,
+                feed: Some("level2".to_owned()),
                 initial_subjects: Vec::new(),
             },
             PlanEntry {

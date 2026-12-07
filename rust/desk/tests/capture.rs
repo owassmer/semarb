@@ -3133,3 +3133,340 @@ fn sierra_44d_timer_resumes_parked_cursor_after_allowance_window() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// =================================================================================================
+// 20-22. Bounded O(active+W) SeqIndex + zero-clone graph validation + refused-sub latch + restart
+// =================================================================================================
+
+#[test]
+fn sierra_a66_bounded_seq_index_caps_memory_and_zero_clone_graph_validates() {
+    let dir = fresh_temp_dir("sierra-a66-bounded-ram");
+    let plan = sample_plan(2_000);
+    let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+    let clock = fixed_clock(1_000_000);
+    let (tape, _) = receipt::open(
+        &dir,
+        &plan.tape.to_receipt_settings(0),
+        this_run::run().expect("run"),
+        clock.clone(),
+    )
+    .expect("open");
+    let receipt = tape.receipt();
+    let mut sup = Supervisor::new(plan.clone(), plan_digest).expect("sup");
+    sup.state_plan(&receipt, plan_bytes, clock()).expect("plan");
+
+    let sid = StreamId(Seq(5));
+    sup.register_opened_stream(sid, "loopback", "loopback/ws:test");
+
+    // Issue and hand off an open Subscribe attempt whose sent_seq = Seq(10) MUST stay pinned even
+    // after 70,000 subsequent wire frames evict unpinned entries from the bounded ring!
+    let issue = sup
+        .issue_act(
+            &receipt,
+            Some("stream_a"),
+            Trigger::Record(Seq(4)),
+            clock(),
+            IssuedAuthority {
+                route: "wss://localhost/ws".to_owned(),
+                account: "DUR416015".to_owned(),
+                operation: "subscribe".to_owned(),
+                max_cash_effect_micros: 0,
+                allowance_key: "test_ws".to_owned(),
+                allowance_cost: 1,
+                read_only_enforced: true,
+            },
+            vec![],
+            ActIntent::Subscribe {
+                entry_id: "stream_a".to_owned(),
+                subjects: vec!["MKT_A".to_owned()],
+            },
+        )
+        .expect("issue sub");
+    let attempt_id = match issue {
+        IssueOutcome::Issued { attempt_id, .. } => attempt_id,
+        IssueOutcome::RefusedLocalCapability { reason, .. } => {
+            panic!("unexpected refusal: {reason}")
+        }
+    };
+    sup.register_sent_evidence(Seq(10), sid).expect("reg sent");
+    sup.record_handoff(
+        &receipt,
+        attempt_id,
+        Some(sid),
+        HandoffResult::AcceptedByTransport { sent_seq: Seq(10) },
+        clock(),
+    )
+    .expect("handoff");
+    assert_eq!(sup.pinned_sent_len(), 1);
+
+    // Push 70,000 received and 70,000 sent wire seqs — memory MUST remain bounded by
+    // MAX_SEQ_INDEX_WINDOW (65_536) + pinned entries!
+    for i in 100u64..70_100u64 {
+        sup.register_received_evidence(Seq(i), sid).expect("rec");
+        sup.register_sent_evidence(Seq(i + 100_000), sid)
+            .expect("sent");
+    }
+    assert!(
+        sup.known_received_len() <= desk::capture::supervisor::MAX_SEQ_INDEX_WINDOW + 4,
+        "known_received_len grew unbounded: {}",
+        sup.known_received_len()
+    );
+    assert!(
+        sup.known_sent_len() <= desk::capture::supervisor::MAX_SEQ_INDEX_WINDOW + 4,
+        "known_sent_len grew unbounded: {}",
+        sup.known_sent_len()
+    );
+
+    // Pinned sent_seq Seq(10) MUST still settle cleanly against recent ack Seq(70_099), then unpin!
+    sup.record_outcome(
+        &receipt,
+        attempt_id,
+        OutcomeKind::SettledByOrigin {
+            ack_seq: Seq(70_099),
+        },
+        clock(),
+    )
+    .expect("settle pinned attempt across 70k frames");
+    assert_eq!(sup.pinned_sent_len(), 0);
+    assert!(
+        sup.active_scope("stream_a").contains("MKT_A"),
+        "settled Subscribe MUST record acknowledged active_scope"
+    );
+
+    // Zero-clone validate_batch must reject i64 overflow with zero mutation to graph.
+    sup.graph_mut()
+        .apply_batch(
+            Seq(200_000),
+            &[GraphDelta::Node {
+                id: "MAX_NODE".to_owned(),
+                weight: i64::MAX,
+            }],
+        )
+        .expect("seed max");
+    let err = sup
+        .state_graph_deltas(
+            &receipt,
+            "stream_a",
+            Seq(70_099),
+            &[GraphDelta::Node {
+                id: "MAX_NODE".to_owned(),
+                weight: 1,
+            }],
+            clock(),
+        )
+        .expect_err("overflow must fail in validate_batch");
+    assert!(matches!(err, SupervisorError::Graph(_)));
+    assert_eq!(sup.graph().version(), 1);
+
+    tape.close().expect("close");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sierra_a66_refused_subscribe_does_not_latch_and_stream_end_clears_state() {
+    let dir = fresh_temp_dir("sierra-a66-refuse-latch");
+    let plan = sample_plan(2_000);
+    let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+    let clock = fixed_clock(1_100_000);
+    let (tape, _) = receipt::open(
+        &dir,
+        &plan.tape.to_receipt_settings(0),
+        this_run::run().expect("run"),
+        clock.clone(),
+    )
+    .expect("open");
+    let receipt = tape.receipt();
+    let mut sup = Supervisor::new(plan.clone(), plan_digest).expect("sup");
+    sup.state_plan(&receipt, plan_bytes, clock()).expect("plan");
+
+    // Attempt a Subscribe with forbidden non-zero cash effect -> RefusedLocalCapability!
+    let res = sup
+        .issue_act(
+            &receipt,
+            Some("stream_a"),
+            Trigger::Record(Seq(2)),
+            clock(),
+            IssuedAuthority {
+                route: "wss://localhost/ws".to_owned(),
+                account: "DUR416015".to_owned(),
+                operation: "subscribe".to_owned(),
+                max_cash_effect_micros: 1_000,
+                allowance_key: "test_ws".to_owned(),
+                allowance_cost: 1,
+                read_only_enforced: true,
+            },
+            vec![],
+            ActIntent::Subscribe {
+                entry_id: "stream_a".to_owned(),
+                subjects: vec!["MKT_X".to_owned()],
+            },
+        )
+        .expect("refuse cleanly");
+    assert!(matches!(res, IssueOutcome::RefusedLocalCapability { .. }));
+    assert!(
+        !sup.is_entry_subscribed("stream_a"),
+        "RefusedLocalCapability MUST NOT latch entry_subscribed!"
+    );
+
+    // Valid OpenStream -> Connected -> mark_stream_ended clears connected/subscribed/active_scope,
+    // keeps started_entries monotonic, frees pending attempt, and lets Timer reconnect!
+    let open = sup
+        .issue_act(
+            &receipt,
+            Some("stream_a"),
+            Trigger::Startup,
+            clock(),
+            IssuedAuthority {
+                route: "wss://localhost/ws".to_owned(),
+                account: "DUR416015".to_owned(),
+                operation: "open_stream".to_owned(),
+                max_cash_effect_micros: 0,
+                allowance_key: "test_ws".to_owned(),
+                allowance_cost: 1,
+                read_only_enforced: true,
+            },
+            vec![],
+            ActIntent::OpenStream {
+                entry_id: "stream_a".to_owned(),
+                origin: "loopback".to_owned(),
+                channel: "loopback/ws:test".to_owned(),
+                endpoint: "wss://localhost/ws".to_owned(),
+            },
+        )
+        .expect("open");
+    let open_id = match open {
+        IssueOutcome::Issued { attempt_id, .. } => attempt_id,
+        IssueOutcome::RefusedLocalCapability { .. } => panic!("unexpected refusal"),
+    };
+    sup.record_handoff(
+        &receipt,
+        open_id,
+        Some(StreamId(Seq(6))),
+        HandoffResult::AcceptedByTransport { sent_seq: Seq(6) },
+        clock(),
+    )
+    .expect("handoff");
+    assert!(sup.is_entry_connected("stream_a"));
+    assert!(!sup.has_disconnected_streaming_entry());
+    sup.mark_stream_ended("stream_a", Some(StreamId(Seq(6))));
+    assert!(!sup.is_entry_connected("stream_a"));
+    assert!(!sup.is_entry_subscribed("stream_a"));
+    assert!(sup.started_entries().contains("stream_a"));
+    assert!(sup.has_disconnected_streaming_entry());
+
+    // Timer trigger MUST now propose a clean reconnect `OpenStream` under allowance!
+    let policy = PlanPolicy::new(plan);
+    let reconnect = sup
+        .evaluate_and_issue(
+            &receipt,
+            &policy,
+            Trigger::Timer {
+                deadline_mono_ns: clock().monotonic_ns,
+            },
+            clock(),
+        )
+        .expect("timer reconnect")
+        .expect("must propose reconnect");
+    match reconnect {
+        IssueOutcome::Issued { intent, .. } => {
+            assert!(matches!(
+                intent,
+                ActIntent::OpenStream { ref entry_id, .. } if entry_id == "stream_a"
+            ));
+        }
+        IssueOutcome::RefusedLocalCapability { reason, .. } => {
+            panic!("unexpected refusal on reconnect: {reason}")
+        }
+    }
+
+    tape.close().expect("close");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sierra_a66_startup_recovers_prior_tape_prefix_and_preserves_state() {
+    let dir = fresh_temp_dir("sierra-a66-restart-recover");
+    let mut plan = sample_plan(2_000);
+    // Use an entry that connects to a closed local port so session 1 finishes cleanly with a recorded
+    // attempt, then session 2 reopens the SAME tape_dir and MUST recover attempt_id continuity!
+    let listener = TcpListener::bind("127.0.0.1:0").expect("ephemeral port");
+    let closed_port = listener.local_addr().expect("addr").port();
+    drop(listener);
+    plan.entries = vec![PlanEntry {
+        id: "oneshot_closed".to_owned(),
+        origin: "loopback".to_owned(),
+        channel: "loopback/rest:markets".to_owned(),
+        form: StreamForm::Document,
+        transport: TransportKind::Http1Tls,
+        endpoint: format!("https://127.0.0.1:{closed_port}/doc"),
+        connect_addr: format!("127.0.0.1:{closed_port}"),
+        server_name: "localhost".to_owned(),
+        allowance_key: "test_ws".to_owned(),
+        authority: EntryAuthority::ReadOnly {
+            account: "public".to_owned(),
+        },
+        root_rule: RootRule::Whole,
+        silence_timeout_ms: 1_000,
+        refresh_every_secs: None,
+        max_subjects_per_connection: None,
+        auth: None,
+        feed: None,
+        initial_subjects: Vec::new(),
+    }];
+    let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+    let make_runtime = || RecordRuntime {
+        trust: TrustStore::webpki_mozilla(),
+        clock: Arc::new(this_run::now),
+        max_duration: Some(Duration::from_millis(150)),
+        disk_probe: Box::new(|path, guard| {
+            Ok(HostReadingStatement {
+                volume_path: path.display().to_string(),
+                free_bytes: 10_000_000_000,
+                floor_bytes: guard.free_floor_bytes,
+                margin_bytes: guard.margin_bytes,
+                decision: HostDiskDecision::Continue,
+            })
+        }),
+        projector_factory: Box::new(|_| {
+            Ok(Box::new(
+                desk::capture::stream_runner::WholePassThroughProjector,
+            ))
+        }),
+    };
+
+    let s1 = run_record_session(
+        plan.clone(),
+        plan_bytes.clone(),
+        plan_digest,
+        &dir,
+        make_runtime(),
+    )
+    .expect("session 1");
+    assert!(s1.acts_issued >= 2);
+
+    let s2 = run_record_session(plan.clone(), plan_bytes, plan_digest, &dir, make_runtime())
+        .expect("session 2 recovers prior tape");
+    assert!(
+        s2.acts_issued > s1.acts_issued,
+        "restarted supervisor MUST carry prior attempts forward (s1={}, s2={})",
+        s1.acts_issued,
+        s2.acts_issued
+    );
+
+    let recovered = Supervisor::recover_from_tape(&dir).expect("recover combined tape");
+    assert_eq!(recovered.attempts().len(), s2.acts_issued);
+    let report = desk::capture::supervisor::replay_verify_with_policy_factory(&dir, &|p| {
+        Box::new(PlanPolicy::new(p.clone()))
+    })
+    .expect("replay verify across both restarted runs");
+    assert!(
+        report.mismatches.is_empty(),
+        "restarted multi-run tape MUST replay cleanly: {:?}",
+        report.mismatches
+    );
+    assert_eq!(
+        usize::try_from(report.acts_checked).expect("acts fit usize"),
+        s2.acts_issued
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -118,6 +118,13 @@ pub enum StreamEvent {
         result: HandoffResult,
         at: Stamp,
     },
+    /// Witnesses a protocol-licensed send on a separate control stream (e.g., RFC 959 FTP `RETR`
+    /// on the control stream while file bytes arrive on the passive data stream).
+    SentOnStream {
+        entry_id: String,
+        stream_id: StreamId,
+        sent_seq: Seq,
+    },
     Outcome {
         entry_id: String,
         attempt_id: u64,

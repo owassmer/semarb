@@ -356,6 +356,62 @@ impl VersionedGraph {
         self.applied_cut
     }
 
+    /// Pre-validate a batch of signed deltas in `O(|deltas| log |graph|)` touching ONLY affected
+    /// keys with ZERO full-graph clone. Returns `Err` iff version or any touched multiplicity
+    /// would overflow.
+    pub fn validate_batch(&self, deltas: &[GraphDelta]) -> Result<(), GraphError> {
+        let _ = self
+            .version
+            .checked_add(1)
+            .ok_or_else(|| GraphError("graph version overflowed u64".to_owned()))?;
+        let mut staged_nodes: BTreeMap<String, i64> = BTreeMap::new();
+        let mut staged_pulls: BTreeMap<EdgeKey, i64> = BTreeMap::new();
+        let mut staged_pushes: BTreeMap<EdgeKey, i64> = BTreeMap::new();
+        for delta in deltas {
+            match delta {
+                GraphDelta::Node { id, weight } => {
+                    stage_signed(&self.nodes, &mut staged_nodes, id.clone(), *weight)?;
+                }
+                GraphDelta::PullEdge {
+                    from,
+                    relation,
+                    to,
+                    weight,
+                } => {
+                    stage_signed(
+                        &self.pull_edges,
+                        &mut staged_pulls,
+                        EdgeKey {
+                            from: from.clone(),
+                            relation: relation.clone(),
+                            to: to.clone(),
+                        },
+                        *weight,
+                    )?;
+                }
+                GraphDelta::PushDependency {
+                    authority,
+                    relation,
+                    target,
+                    weight,
+                } => {
+                    stage_signed(
+                        &self.push_deps,
+                        &mut staged_pushes,
+                        EdgeKey {
+                            from: authority.clone(),
+                            relation: relation.clone(),
+                            to: target.clone(),
+                        },
+                        *weight,
+                    )?;
+                }
+                GraphDelta::MarkPushScopeOpen { .. } | GraphDelta::ClosePushScope { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Integrate one batch of signed changes at `cut` **atomically**, advancing the graph version.
     ///
     /// If ANY delta in the batch overflows `i64` (or `version` overflows `u64`), `Err` is

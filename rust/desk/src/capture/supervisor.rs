@@ -646,6 +646,110 @@ pub enum IssueOutcome {
     },
 }
 
+/// Maximum recent `(Seq, StreamId)` pairs retained in the sliding evidence ring before evicting
+/// unpinned entries (`O(active + 65_536)` RAM cap — `< 4 MiB` even across 100M+ frame tapes).
+pub const MAX_SEQ_INDEX_WINDOW: usize = 65_536;
+
+/// Bounded sliding-window index of witnessed wire sequence numbers (`What::Received` / `What::Sent`)
+/// that keeps recent frames plus all explicitly pinned unresolved-attempt / active-stream references
+/// in strictly bounded memory (`O(active + max_window)`).
+#[derive(Debug, Clone)]
+struct BoundedSeqIndex {
+    max_window: usize,
+    recent_order: VecDeque<Seq>,
+    recent: BTreeMap<Seq, StreamId>,
+    latest_per_stream: BTreeMap<StreamId, Seq>,
+    pinned: BTreeMap<Seq, (StreamId, u32)>,
+}
+
+impl BoundedSeqIndex {
+    fn new(max_window: usize) -> Self {
+        Self {
+            max_window,
+            recent_order: VecDeque::new(),
+            recent: BTreeMap::new(),
+            latest_per_stream: BTreeMap::new(),
+            pinned: BTreeMap::new(),
+        }
+    }
+
+    fn insert(&mut self, seq: Seq, stream: StreamId) {
+        self.latest_per_stream.insert(stream, seq);
+        if self.recent.insert(seq, stream).is_none() {
+            self.recent_order.push_back(seq);
+            while self.recent_order.len() > self.max_window {
+                if let Some(oldest) = self.recent_order.pop_front() {
+                    self.recent.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    fn pin(&mut self, seq: Seq, stream: StreamId) {
+        match self.pinned.get_mut(&seq) {
+            Some((_, count)) => {
+                *count = count.checked_add(1).expect("pin count fits u32");
+            }
+            None => {
+                self.pinned.insert(seq, (stream, 1));
+            }
+        }
+    }
+
+    fn pin_if_witnessed(&mut self, seq: Seq) -> bool {
+        if let Some(actual_stream) = self.get(&seq) {
+            self.pin(seq, actual_stream);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn unpin(&mut self, seq: Seq) {
+        let remove_entry = match self.pinned.get_mut(&seq) {
+            Some((_, count)) => {
+                if *count <= 1 {
+                    true
+                } else {
+                    *count -= 1;
+                    false
+                }
+            }
+            None => false,
+        };
+        if remove_entry {
+            self.pinned.remove(&seq);
+        }
+    }
+
+    fn on_stream_ended(&mut self, stream: StreamId) {
+        self.latest_per_stream.remove(&stream);
+    }
+
+    fn get(&self, seq: &Seq) -> Option<StreamId> {
+        if let Some((sid, _)) = self.pinned.get(seq) {
+            return Some(*sid);
+        }
+        if let Some(&sid) = self.recent.get(seq) {
+            return Some(sid);
+        }
+        for (&sid, &latest) in &self.latest_per_stream {
+            if latest == *seq {
+                return Some(sid);
+            }
+        }
+        None
+    }
+
+    fn len(&self) -> usize {
+        self.recent.len() + self.pinned.len()
+    }
+
+    fn pinned_len(&self) -> usize {
+        self.pinned.len()
+    }
+}
+
 /// Single-owner supervisor holding the plan, versioned graph, governance rules, scopes,
 /// centralized allowances, and attempt ledger.
 #[derive(Debug, Clone)]
@@ -662,9 +766,10 @@ pub struct Supervisor {
     connected_entries: BTreeSet<String>,
     subscribed_entries: BTreeSet<String>,
     pending_cursors: BTreeMap<String, String>,
-    known_sent: BTreeMap<Seq, StreamId>,
-    known_received: BTreeMap<Seq, StreamId>,
+    known_sent: BoundedSeqIndex,
+    known_received: BoundedSeqIndex,
     known_streams: BTreeMap<StreamId, (String, String)>,
+    stream_to_entry: BTreeMap<StreamId, (String, u64)>,
     desk_stopped: bool,
     next_attempt_id: u64,
     applied_cut: Seq,
@@ -692,9 +797,10 @@ impl Supervisor {
             connected_entries: BTreeSet::new(),
             subscribed_entries: BTreeSet::new(),
             pending_cursors: BTreeMap::new(),
-            known_sent: BTreeMap::new(),
-            known_received: BTreeMap::new(),
+            known_sent: BoundedSeqIndex::new(MAX_SEQ_INDEX_WINDOW),
+            known_received: BoundedSeqIndex::new(MAX_SEQ_INDEX_WINDOW),
             known_streams: BTreeMap::new(),
+            stream_to_entry: BTreeMap::new(),
             desk_stopped: false,
             next_attempt_id: 1,
             applied_cut: Seq(0),
@@ -704,9 +810,34 @@ impl Supervisor {
         })
     }
 
+    /// Reset process-local ephemeral latches when a new `desk record` process run begins
+    /// (`What::Began` on tape), while preserving all durable cross-run state (graph, attempts,
+    /// non-socket unresolved external effects, pending cursors, governance rules, allowances,
+    /// desired scopes, and pinned wire evidence).
+    pub fn on_new_run_began(&mut self) {
+        self.desk_stopped = false;
+        self.connected_entries.clear();
+        self.subscribed_entries.clear();
+        self.active_scopes.clear();
+        self.started_entries.clear();
+        let ended_streams = std::mem::take(&mut self.stream_to_entry);
+        for (sid, (_entry_id, open_attempt_id)) in ended_streams {
+            self.known_received.on_stream_ended(sid);
+            self.known_sent.on_stream_ended(sid);
+            if let Some(tracked) = self.attempts.get_mut(&open_attempt_id) {
+                tracked.unresolved_external_effect = false;
+                let allowance_key = tracked.act.authority.allowance_key.clone();
+                if !allowance_key.is_empty() {
+                    self.allowances
+                        .release_concurrent(&allowance_key, open_attempt_id);
+                }
+            }
+        }
+    }
+
     /// Replace the active plan during recovery/replay while carrying forward open attempts,
     /// unresolved effects, stream provenance, graph state, and active subscriptions.
-    fn replace_plan(
+    pub fn replace_plan(
         &mut self,
         new_plan: CapturePlan,
         new_digest: Digest,
@@ -801,6 +932,120 @@ impl Supervisor {
         self.subscribed_entries.contains(entry_id)
     }
 
+    pub fn known_received_len(&self) -> usize {
+        self.known_received.len()
+    }
+
+    pub fn known_sent_len(&self) -> usize {
+        self.known_sent.len()
+    }
+
+    pub fn pinned_sent_len(&self) -> usize {
+        self.known_sent.pinned_len()
+    }
+
+    pub fn is_sent_witnessed(&self, seq: Seq) -> bool {
+        self.known_sent.get(&seq).is_some()
+    }
+
+    /// True when at least one streaming entry was started in this run, is currently disconnected,
+    /// and has no pending attempt (so a periodic timer tick should evaluate reconnect).
+    pub fn has_disconnected_streaming_entry(&self) -> bool {
+        if self.desk_stopped {
+            return false;
+        }
+        self.plan.entries.iter().any(|entry| {
+            matches!(
+                entry.transport,
+                crate::capture::plan::TransportKind::WebSocketTls
+                    | crate::capture::plan::TransportKind::TwsTcp
+            ) && self.started_entries.contains(&entry.id)
+                && !self.connected_entries.contains(&entry.id)
+                && !self.attempts.values().any(|a| {
+                    a.is_open() && intent_entry_id(&a.act.intent) == Some(entry.id.as_str())
+                })
+        })
+    }
+
+    /// True when a connected streaming entry has not yet subscribed and now has subjects ready
+    /// via `desired_scopes` or `initial_subjects`.
+    pub fn has_pending_subscription(&self) -> bool {
+        if self.desk_stopped {
+            return false;
+        }
+        self.plan.entries.iter().any(|entry| {
+            matches!(
+                entry.transport,
+                crate::capture::plan::TransportKind::WebSocketTls
+                    | crate::capture::plan::TransportKind::TwsTcp
+            ) && self.connected_entries.contains(&entry.id)
+                && !self.subscribed_entries.contains(&entry.id)
+                && (self
+                    .desired_scopes
+                    .get(&entry.id)
+                    .is_some_and(|s| !s.is_empty())
+                    || !entry.initial_subjects.is_empty())
+        })
+    }
+
+    /// Clear live connection/subscription latches when a streaming connection ends so the
+    /// scheduler can reconnect and re-subscribe cleanly under allowance when the desk is active,
+    /// while keeping `started_entries` strictly monotonic for `Trigger::Startup`.
+    pub fn mark_stream_ended(&mut self, entry_id: &str, stream: Option<StreamId>) {
+        self.connected_entries.remove(entry_id);
+        self.subscribed_entries.remove(entry_id);
+        self.active_scopes.remove(entry_id);
+        let mut closed_open_attempt: Option<u64> = None;
+        if let Some(sid) = stream {
+            self.known_received.on_stream_ended(sid);
+            self.known_sent.on_stream_ended(sid);
+            if let Some((_, aid)) = self.stream_to_entry.remove(&sid) {
+                closed_open_attempt = Some(aid);
+            }
+        } else {
+            let matching: Vec<StreamId> = self
+                .stream_to_entry
+                .iter()
+                .filter_map(|(&sid, (eid, _))| (eid == entry_id).then_some(sid))
+                .collect();
+            for sid in matching {
+                self.known_received.on_stream_ended(sid);
+                self.known_sent.on_stream_ended(sid);
+                if let Some((_, aid)) = self.stream_to_entry.remove(&sid) {
+                    closed_open_attempt = Some(aid);
+                }
+            }
+        }
+        if let Some(open_attempt_id) = closed_open_attempt {
+            if let Some(tracked) = self.attempts.get_mut(&open_attempt_id) {
+                tracked.unresolved_external_effect = false;
+                let allowance_key = tracked.act.authority.allowance_key.clone();
+                if !allowance_key.is_empty() {
+                    self.allowances
+                        .release_concurrent(&allowance_key, open_attempt_id);
+                }
+            }
+        }
+    }
+
+    fn mark_stream_ended_by_stream(&mut self, stream: StreamId) {
+        self.known_received.on_stream_ended(stream);
+        self.known_sent.on_stream_ended(stream);
+        if let Some((entry_id, open_attempt_id)) = self.stream_to_entry.remove(&stream) {
+            self.connected_entries.remove(&entry_id);
+            self.subscribed_entries.remove(&entry_id);
+            self.active_scopes.remove(&entry_id);
+            if let Some(tracked) = self.attempts.get_mut(&open_attempt_id) {
+                tracked.unresolved_external_effect = false;
+                let allowance_key = tracked.act.authority.allowance_key.clone();
+                if !allowance_key.is_empty() {
+                    self.allowances
+                        .release_concurrent(&allowance_key, open_attempt_id);
+                }
+            }
+        }
+    }
+
     /// Record stream-open provenance (`origin`, `channel`) for a live transport stream so
     /// subsequent graph deltas, cursors, rotation observations, and origin discharges are checked
     /// against the authority-licensed entry.
@@ -874,7 +1119,7 @@ impl Supervisor {
                 ),
             });
         }
-        let Some(&stream_id) = self.known_received.get(&source_seq) else {
+        let Some(stream_id) = self.known_received.get(&source_seq) else {
             return Err(SupervisorError::InvalidEvidenceProvenance {
                 context: context.to_owned(),
                 detail: format!(
@@ -988,7 +1233,7 @@ impl Supervisor {
                 ),
             });
         }
-        let Some(&reply_stream) = self.known_received.get(&ack_seq) else {
+        let Some(reply_stream) = self.known_received.get(&ack_seq) else {
             return Err(SupervisorError::InvalidEvidenceProvenance {
                 context: "capture/outcome".to_owned(),
                 detail: format!(
@@ -1017,16 +1262,45 @@ impl Supervisor {
                         ),
                     });
                 }
-                if !matches!(tracked.act.intent, ActIntent::OpenStream { .. })
-                    && !self.known_sent.contains_key(sent_seq)
-                {
-                    return Err(SupervisorError::InvalidEvidenceProvenance {
-                        context: "capture/outcome".to_owned(),
-                        detail: format!(
-                            "handoff sent_seq {} has no witnessed What::Sent wire record in applied prefix",
-                            sent_seq.0
-                        ),
-                    });
+                if !matches!(tracked.act.intent, ActIntent::OpenStream { .. }) {
+                    let Some(sent_stream) = self.known_sent.get(sent_seq) else {
+                        return Err(SupervisorError::InvalidEvidenceProvenance {
+                            context: "capture/outcome".to_owned(),
+                            detail: format!(
+                                "handoff sent_seq {} has no witnessed What::Sent wire record in applied prefix",
+                                sent_seq.0
+                            ),
+                        });
+                    };
+                    if let Some(bound_stream) = handoff.stream {
+                        if sent_stream != bound_stream {
+                            // RFC 959 Passive FTP licenses `RETR` on the control stream while file
+                            // bytes & `KIND_DATA_END` arrive on the passive data stream of the same
+                            // authorized `(origin, channel)`. Single-stream transports require exact
+                            // `sent_stream == bound_stream`.
+                            let licensed_dual_stream = intent_entry_id(&tracked.act.intent)
+                                .and_then(|eid| self.entry_by_id(eid))
+                                .is_some_and(|entry| {
+                                    entry.transport
+                                        == crate::capture::plan::TransportKind::FtpPassive
+                                        && self.known_streams.get(&sent_stream).is_some_and(
+                                            |(o, c)| o == &entry.origin && c == &entry.channel,
+                                        )
+                                        && self.known_streams.get(&bound_stream).is_some_and(
+                                            |(o, c)| o == &entry.origin && c == &entry.channel,
+                                        )
+                                });
+                            if !licensed_dual_stream {
+                                return Err(SupervisorError::InvalidEvidenceProvenance {
+                                    context: "capture/outcome".to_owned(),
+                                    detail: format!(
+                                        "handoff sent_seq {} was sent on stream {}, expected bound stream {}",
+                                        sent_seq.0, sent_stream.0 .0, bound_stream.0 .0
+                                    ),
+                                });
+                            }
+                        }
+                    }
                 }
                 if ack_seq <= *sent_seq {
                     return Err(SupervisorError::InvalidEvidenceProvenance {
@@ -1179,9 +1453,8 @@ impl Supervisor {
             "capture/graph_delta",
         )?;
 
-        // Pre-validate atomically before committing anything onto the tape.
-        let mut preview = self.graph.clone();
-        preview.apply_batch(self.applied_cut, deltas)?;
+        // Pre-validate atomically on touched keys with ZERO full-graph clone before committing.
+        self.graph.validate_batch(deltas)?;
 
         let stmt = GraphDeltaStatement {
             source_entry_id,
@@ -1368,9 +1641,6 @@ impl Supervisor {
             {
                 self.pending_cursors.remove(entry_id);
             }
-            if let ActIntent::Subscribe { entry_id, .. } = &act.intent {
-                self.subscribed_entries.insert(entry_id.clone());
-            }
             if matches!(act.intent, ActIntent::StopDesk { .. }) {
                 self.desk_stopped = true;
             }
@@ -1548,13 +1818,44 @@ impl Supervisor {
                 | ActIntent::CloseStream { .. }
                 | ActIntent::StopDesk { .. } => None,
             };
+            let sub_entry_id = match &tracked.act.intent {
+                ActIntent::Subscribe { entry_id, .. } => Some(entry_id.clone()),
+                ActIntent::OpenStream { .. }
+                | ActIntent::Unsubscribe { .. }
+                | ActIntent::RotateDepthSlot { .. }
+                | ActIntent::PagedRead { .. }
+                | ActIntent::FetchDocument { .. }
+                | ActIntent::NtpSync { .. }
+                | ActIntent::CloseStream { .. }
+                | ActIntent::StopDesk { .. } => None,
+            };
+            let pin_sent = match &stmt.result {
+                HandoffResult::AcceptedByTransport { sent_seq } if open_entry_id.is_none() => {
+                    Some(*sent_seq)
+                }
+                HandoffResult::AcceptedByTransport { .. }
+                | HandoffResult::Partial { .. }
+                | HandoffResult::IndeterminateTransport { .. }
+                | HandoffResult::RefusedLocalCapability { .. }
+                | HandoffResult::FailedBeforeWire { .. } => None,
+            };
+            let bound_stream = stmt.stream;
             tracked.handoff = Some(stmt);
+            if let Some(sent_seq) = pin_sent {
+                let _ = self.known_sent.pin_if_witnessed(sent_seq);
+            }
             if accepted {
                 if let Some(eid) = open_entry_id {
-                    self.connected_entries.insert(eid);
+                    self.connected_entries.insert(eid.clone());
+                    if let Some(sid) = bound_stream {
+                        self.stream_to_entry.insert(sid, (eid, attempt_id));
+                    }
                 }
             }
             if failed_strictly_before_wire {
+                if let Some(eid) = sub_entry_id {
+                    self.subscribed_entries.remove(&eid);
+                }
                 tracked.unresolved_external_effect = false;
                 if !allowance_key.is_empty() {
                     if refused_locally {
@@ -1599,12 +1900,48 @@ impl Supervisor {
                 None => false,
             };
             let settled_by_origin = matches!(stmt.outcome, OutcomeKind::SettledByOrigin { .. });
+            let settled_sub = if settled_by_origin {
+                match &tracked.act.intent {
+                    ActIntent::Subscribe { entry_id, subjects } => {
+                        Some((entry_id.clone(), subjects.clone()))
+                    }
+                    ActIntent::OpenStream { .. }
+                    | ActIntent::Unsubscribe { .. }
+                    | ActIntent::RotateDepthSlot { .. }
+                    | ActIntent::PagedRead { .. }
+                    | ActIntent::FetchDocument { .. }
+                    | ActIntent::NtpSync { .. }
+                    | ActIntent::CloseStream { .. }
+                    | ActIntent::StopDesk { .. } => None,
+                }
+            } else {
+                None
+            };
+            let unpin_sent = match &tracked.handoff {
+                Some(h) => match h.result {
+                    HandoffResult::AcceptedByTransport { sent_seq } => Some(sent_seq),
+                    HandoffResult::Partial { .. }
+                    | HandoffResult::IndeterminateTransport { .. }
+                    | HandoffResult::RefusedLocalCapability { .. }
+                    | HandoffResult::FailedBeforeWire { .. } => None,
+                },
+                None => None,
+            };
             tracked.outcome = Some(stmt);
             if settled_by_origin
                 || handoff_never_left
                 || (clears_external && !handoff_indeterminate_or_sent)
             {
                 tracked.unresolved_external_effect = false;
+                if let Some(sent_seq) = unpin_sent {
+                    self.known_sent.unpin(sent_seq);
+                }
+            }
+            if let Some((eid, subjects)) = settled_sub {
+                let entry_active = self.active_scopes.entry(eid).or_default();
+                for s in subjects {
+                    entry_active.insert(s);
+                }
             }
             if release_concurrent && !allowance_key.is_empty() {
                 self.allowances
@@ -1973,7 +2310,19 @@ fn apply_record_to_option(
                 sup.advance_applied_cut(next_cut);
             }
         }
-        What::Began(_) | What::Stopped { .. } | What::Ended { .. } => {
+        What::Ended { stream, .. } => {
+            if let Some(sup) = sup_slot.as_mut() {
+                sup.mark_stream_ended_by_stream(*stream);
+                sup.advance_applied_cut(next_cut);
+            }
+        }
+        What::Began(_) => {
+            if let Some(sup) = sup_slot.as_mut() {
+                sup.on_new_run_began();
+                sup.advance_applied_cut(next_cut);
+            }
+        }
+        What::Stopped { .. } => {
             if let Some(sup) = sup_slot.as_mut() {
                 sup.advance_applied_cut(next_cut);
             }
@@ -2199,6 +2548,35 @@ fn replay_verify_streaming(
             };
             if !is_local_refusal {
                 mismatches.push(mismatch);
+            }
+        }
+
+        // When a subsequent process run begins (`What::Began` after an earlier plan), finalize
+        // pending obligations of the ending run before `apply_record_to_option` resets ephemeral
+        // per-run latches via `on_new_run_began()`.
+        if matches!(&record.what, What::Began(_)) && state_at_prefix.is_some() {
+            let active_policy: Option<&dyn AcquisitionPolicy> = match fixed_policy {
+                Some(p) => Some(p),
+                None => dynamic_policy.as_deref(),
+            };
+            flush_pending_triggers(
+                &mut pending_disk_trigger,
+                &mut pending_cursor_triggers,
+                &mut pending_connect_triggers,
+                &mut mismatches,
+            );
+            if !startup_checked_for_plan {
+                if let (Some(prev_sup), Some(pol)) = (&state_at_prefix, active_policy) {
+                    check_missing_startup_acts(
+                        prev_sup,
+                        record.seq,
+                        record.at,
+                        pol,
+                        &mut required_triggers_checked,
+                        &mut mismatches,
+                    );
+                }
+                startup_checked_for_plan = true;
             }
         }
 

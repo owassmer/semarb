@@ -981,7 +981,7 @@ impl FrameProjector for IbkrTwsProjector {
     ) -> Result<Option<(OutboundPayload, Option<String>)>, String> {
         match intent {
             ActIntent::Subscribe { subjects, .. } => {
-                if self.feed.as_deref() == Some("start_api") || subjects.is_empty() {
+                if subjects.is_empty() {
                     let req = ibkr_tws::Request::StartApi {
                         client_id: 1,
                         optional_capabilities: String::new(),
@@ -996,11 +996,19 @@ impl FrameProjector for IbkrTwsProjector {
                     .checked_add(1)
                     .ok_or_else(|| "IBKR req_id overflow".to_owned())?;
                 let contract = parse_ibkr_contract_spec(subject);
-                let req = ibkr_tws::Request::ReqMktData {
-                    req_id,
-                    contract,
-                    generic_tick_list: String::new(),
-                    snapshot: false,
+                let req = match self.feed.as_deref() {
+                    Some("mkt_depth") => ibkr_tws::Request::ReqMktDepth {
+                        req_id,
+                        contract,
+                        num_rows: 10,
+                        is_smart_depth: false,
+                    },
+                    Some(_) | None => ibkr_tws::Request::ReqMktData {
+                        req_id,
+                        contract,
+                        generic_tick_list: String::new(),
+                        snapshot: false,
+                    },
                 };
                 let payload = req.to_v228_payload().map_err(|err| err.to_string())?;
                 Ok(Some((
