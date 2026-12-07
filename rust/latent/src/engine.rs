@@ -120,6 +120,18 @@ impl BoundSemanticBlocks {
     }
 }
 
+/// Contract strike geometry read strictly from immutable governing contract terms (`rules_primary`,
+/// `floor_strike`, `cap_strike`, `strike_type`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StrikeGeometry {
+    /// Pays YES when benchmark settles at/above `strike` (`greater` / `greater_or_equal`).
+    GreaterOrEqual { strike: f32 },
+    /// Pays YES when benchmark settles at/below `strike` (`less` / `less_or_equal`).
+    LessOrEqual { strike: f32 },
+    /// Pays YES when benchmark settles inside `[floor_strike, cap_strike]` (`between`).
+    Between { floor_strike: f32, cap_strike: f32 },
+}
+
 /// Exact causal primary-source, contract-geometry, and microstructure context observed at or before
 /// a [`PermittedAssertion`] (`semarb-zstar-v2`: exact parity with `model/real_tape_dataset.py`).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -146,6 +158,104 @@ pub struct PrimarySourceContext {
     pub pmus_cross_venue_flow: f32,
     /// True iff real verbatim governing rule text was retrieved (false = positively absent).
     pub has_verbatim_rule: bool,
+}
+
+impl PrimarySourceContext {
+    /// Canonical single-source constructor computing exact Asian-option moneyness, spot-vs-60s-avg
+    /// lead, and realized-vol `z_moneyness` formula-for-formula with `model/real_tape_dataset.py`!
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_benchmark_and_flow(
+        geometry: Option<StrikeGeometry>,
+        spot: Option<f32>,
+        avg_60s: Option<f32>,
+        realized_vol_bps: Option<f32>,
+        remaining_secs: Option<f32>,
+        flow_imbalance_30s: f32,
+        price_momentum_30s: f32,
+        pmus_cross_venue_flow: f32,
+        has_verbatim_rule: bool,
+    ) -> Self {
+        let mut ctx = PrimarySourceContext {
+            remaining_secs,
+            realized_vol_bps,
+            flow_imbalance_30s,
+            price_momentum_30s,
+            pmus_cross_venue_flow,
+            has_verbatim_rule,
+            ..PrimarySourceContext::default()
+        };
+        let (Some(geom), Some(s)) = (geometry, spot) else {
+            return ctx;
+        };
+        if !s.is_finite() || s <= 0.0 {
+            return ctx;
+        }
+        let valid_avg = match avg_60s {
+            Some(a) if a.is_finite() && a > 0.0 => Some(a),
+            Some(_) | None => None,
+        };
+        let (spot_m, avg_m, sign) = match geom {
+            StrikeGeometry::Between {
+                floor_strike,
+                cap_strike,
+            } if floor_strike > 0.0 && cap_strike > floor_strike => {
+                let mid_k = 0.5 * (floor_strike + cap_strike);
+                let half_w = 0.5 * (cap_strike - floor_strike);
+                let sm = (half_w - (s - mid_k).abs()) / mid_k * 100.0;
+                let am = valid_avg.map(|a| (half_w - (a - mid_k).abs()) / mid_k * 100.0);
+                (sm, am, 1.0f32)
+            }
+            StrikeGeometry::GreaterOrEqual { strike } if strike > 0.0 => {
+                let sm = ((s - strike) / strike) * 100.0;
+                let am = valid_avg.map(|a| ((a - strike) / strike) * 100.0);
+                (sm, am, 1.0f32)
+            }
+            StrikeGeometry::LessOrEqual { strike } if strike > 0.0 => {
+                let sm = -((s - strike) / strike) * 100.0;
+                let am = valid_avg.map(|a| -((a - strike) / strike) * 100.0);
+                (sm, am, -1.0f32)
+            }
+            StrikeGeometry::Between { .. }
+            | StrikeGeometry::GreaterOrEqual { .. }
+            | StrikeGeometry::LessOrEqual { .. } => return ctx,
+        };
+
+        let lead_scaled = valid_avg.map(|a| sign * ((s - a) / a) * 1.0e4 / 20.0);
+        let vol_bps = match realized_vol_bps {
+            Some(v) if v.is_finite() && v >= 0.0 => v,
+            Some(_) | None => 5.0,
+        };
+        let asian_active = matches!(remaining_secs, Some(r) if r > 0.0 && r <= 65.0);
+        let z_m = match remaining_secs {
+            Some(r) if r.is_finite() && r > 0.0 => {
+                if asian_active {
+                    if let Some(am) = avg_m {
+                        let w_rem = (r / 60.0).min(1.0);
+                        let eff_m_bps = ((1.0 - w_rem) * am + w_rem * spot_m) * 100.0;
+                        let denom = (vol_bps * ((w_rem * r / 30.0).max(0.05)).sqrt()).max(1.0);
+                        Some(eff_m_bps / denom)
+                    } else {
+                        let eff_m_bps = spot_m * 100.0;
+                        let denom = (vol_bps * ((r / 30.0).max(0.2)).sqrt()).max(2.0);
+                        Some(eff_m_bps / denom)
+                    }
+                } else {
+                    let eff_m_bps = spot_m * 100.0;
+                    let denom = (vol_bps * ((r / 30.0).max(0.2)).sqrt()).max(2.0);
+                    Some(eff_m_bps / denom)
+                }
+            }
+            Some(_) | None => None,
+        };
+
+        ctx.spot_moneyness_pct = Some(spot_m);
+        ctx.avg60s_moneyness_pct = avg_m;
+        ctx.spot_minus_avg60s_scaled = lead_scaled;
+        ctx.z_moneyness = z_m;
+        ctx.realized_vol_bps = Some(vol_bps);
+        ctx.asian_60s_window_active = asian_active;
+        ctx
+    }
 }
 
 /// Calibrated market-anchored log-odds fusion (`semarb-zstar-v2`):
@@ -791,9 +901,9 @@ impl LatentEngine {
                 Ok(LatentAnswer::CashCorrespondence(corr))
             }
             LatentQuery::CredalDistribution {
+                scope_id,
                 subject,
                 kl_certificate,
-                ..
             } => {
                 let p_f = self.subject_probability_f32(state, subject)?;
                 let point_p = f32_to_exact_rat(p_f, 1_000_000)?;
@@ -803,6 +913,14 @@ impl LatentEngine {
 
                 let (outer_lo, outer_hi, kl_enclosure) = match kl_certificate {
                     Some(cert) => {
+                        if cert.scope_id != *scope_id {
+                            return Err(LatentError::QueryError {
+                                detail: format!(
+                                    "KL-ball certificate scope `{}` does not match query scope `{scope_id}`",
+                                    cert.scope_id
+                                ),
+                            });
+                        }
                         let enc =
                             certify_binary_kl_enclosure(point_p, cert.kl_radius_upper_rho, 12)?;
                         let lo = if enc.lo_outer > epistemic_half {
