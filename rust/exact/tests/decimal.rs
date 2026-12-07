@@ -55,6 +55,25 @@ fn digits_denote_their_rational() {
     assert!(value_of("1e0") == Q::one());
 }
 
+/// A numeral is positional notation, and each of these is a way of writing a number in it. A
+/// format's own rule for writing one (no leading zero, no `+`, a digit on each side of the
+/// point) is that format's.
+#[test]
+fn the_same_number_written_other_ways_is_the_same_number() {
+    assert!(value_of("+1") == Q::one());
+    assert!(value_of("01") == Q::one());
+    assert!(value_of("007") == ratio(Sign::Pos, 7, 1));
+    assert!(value_of("-01") == ratio(Sign::Neg, 1, 1));
+    assert!(value_of(".5") == ratio(Sign::Pos, 1, 2));
+    assert!(value_of("-.5") == ratio(Sign::Neg, 1, 2));
+    assert!(value_of("1.") == Q::one());
+    assert!(value_of("1.e3") == ratio(Sign::Pos, 1000, 1));
+    assert!(value_of("+.5e1") == ratio(Sign::Pos, 5, 1));
+    assert!(value_of("03.787") == ratio(Sign::Pos, 3787, 1000));
+    assert!(value_of("+0") == Q::zero());
+    assert!(value_of("000.000") == Q::zero());
+}
+
 /// The witness that a path through a binary fraction fails: these two tokens are different
 /// numbers, and a 64-bit float reads them as one.
 #[test]
@@ -86,12 +105,14 @@ fn an_integer_wider_than_a_word_is_exact() {
 fn what_is_not_a_number_is_refused_where_it_fails() {
     assert_eq!(refused_at(""), 0);
     assert_eq!(refused_at("-"), 1);
-    assert_eq!(refused_at("+1"), 0);
-    assert_eq!(refused_at(".5"), 0);
-    assert_eq!(refused_at("01"), 1);
-    assert_eq!(refused_at("-01"), 2);
-    assert_eq!(refused_at("1."), 2);
-    assert_eq!(refused_at("1.e3"), 2);
+    assert_eq!(refused_at("+"), 1);
+    assert_eq!(refused_at("."), 1);
+    assert_eq!(refused_at("-."), 2);
+    assert_eq!(refused_at("+-1"), 1);
+    assert_eq!(refused_at("--1"), 1);
+    assert_eq!(refused_at("e3"), 0);
+    assert_eq!(refused_at(".e3"), 1);
+    assert_eq!(refused_at("1..2"), 2);
     assert_eq!(refused_at("1e"), 2);
     assert_eq!(refused_at("1e+"), 3);
     assert_eq!(refused_at("1 "), 1);

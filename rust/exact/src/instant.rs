@@ -9,21 +9,32 @@
 //! is a negative one, and there is no latest instant a reading can hold.
 //!
 //! This module holds instants on the UTC scale, which is the scale every entry of the world's
-//! logs is stated on, with `Schema.lean`'s four comparisons, and the two forms a source writes one
-//! in:
+//! logs is stated on, with `Schema.lean`'s four comparisons, and the two ways a source says one:
 //!
-//! - **a count since the Unix epoch**, in a step the row states (seconds, milliseconds, ...): the
+//! - **a count** from the Unix epoch, in a step the row states (seconds, milliseconds, ...): the
 //!   count times the step must be a whole number of nanoseconds;
-//! - **RFC 3339**: `date "T" time offset`, of the proleptic Gregorian calendar, with the offset
-//!   applied. A second of `60` is refused as a leap second, which this scale of 86,400-second
-//!   days cannot hold. A fraction finer than a nanosecond is refused unless its further digits
-//!   are zeros.
+//! - **a date**, with or without a time of day, of the proleptic Gregorian calendar, and how far
+//!   it is from universal time.
 //!
-//! Both readings are total: bytes or a number that is not an instant in the form give the reason.
-//! A reading gives nanoseconds only. The clock and the precision are the row's to state, and
-//! only this crate puts the three together.
+//! No source's layout of a date or a time is here. A codec, which holds its source's grammar,
+//! slices what was written into fields as it slices a frame into tokens, and this module is
+//! given the fields as numbers: a year, a month, a day, an hour, a minute, a second. What it
+//! holds is the calendar's arithmetic, which is the same for every source.
+//!
+//! - A year is a natural number of any size; 0 is the calendar's year 0, a leap year.
+//! - A month is 1 to 12, and a day is 1 to the days of that month.
+//! - An hour is 0 to 23, or 24 with a minute and a second of zero, which is the end of that day.
+//! - A minute is 0 to 59, of the time and of the offset alike.
+//! - A second is at least 0 and less than 60. One of 60 or more and less than 61 is a leap
+//!   second, which this scale of 86,400-second days cannot hold, and is refused as that.
+//! - A date with no time of day reads as the first instant of that day.
+//!
+//! Both readings are total, and every number in them is exact and of any size: a field that is
+//! out of its range, a leap second, or a reading that is not a whole number of nanoseconds is
+//! given as that. A reading gives nanoseconds only. The clock and the precision are the row's to
+//! state, and only this crate puts the three together.
 
-use crate::decimal::digit;
+use crate::decimal::ten_to;
 use crate::name::Clock;
 use crate::num::{Cmp, Int, Mag, PosMag, PosQ, Sign, Q};
 
@@ -109,7 +120,24 @@ impl UtcInstant {
     }
 }
 
-/// What a count since the Unix epoch is, as nanoseconds.
+/// A number of seconds as nanoseconds, where that is a whole number of them.
+fn whole_nanoseconds(seconds: &Q) -> Option<Int> {
+    match seconds.scaled(Sign::Pos, &PosQ::whole(ten_to(9))) {
+        Q::Zero => Some(Int::Zero),
+        Q::Of { sign, size } => {
+            if size.denom().is_one() {
+                Some(Int::Of {
+                    sign,
+                    mag: size.numer().clone(),
+                })
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// What a count from the Unix epoch is, as nanoseconds.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Counted {
     /// An instant, this many nanoseconds from the epoch.
@@ -118,7 +146,7 @@ pub enum Counted {
     NotWhole,
 }
 
-/// A count of `step`s since the Unix epoch, as nanoseconds.
+/// A count of `step`s from the Unix epoch, as nanoseconds.
 pub fn counted(count: &Q, step: &Precision) -> Counted {
     match count.scaled(Sign::Pos, &PosQ::whole(step.step_ns.clone())) {
         Q::Zero => Counted::At { ns: Int::Zero },
@@ -137,278 +165,355 @@ pub fn counted(count: &Q, step: &Precision) -> Counted {
     }
 }
 
-/// What the bytes of an RFC 3339 timestamp are, as nanoseconds.
+/// A date of the proleptic Gregorian calendar, as its three numbers.
 #[derive(Clone, PartialEq, Eq)]
-pub enum Stamped {
+pub struct Date {
+    pub year: Mag,
+    pub month: Mag,
+    pub day: Mag,
+}
+
+/// A time of day, as its three numbers.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TimeOfDay {
+    pub hour: Mag,
+    pub minute: Mag,
+    pub second: Q,
+}
+
+/// What a source writes with a date: nothing, which is the day's first instant, or a time of day.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Time {
+    StartOfDay,
+    At { time: TimeOfDay },
+}
+
+/// How far what was written is from universal time.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Offset {
+    /// It is universal time.
+    Universal,
+    /// It is ahead of universal time by this much, and so that much later than the instant.
+    Ahead { hours: Mag, minutes: Mag },
+    /// It is behind universal time by this much.
+    Behind { hours: Mag, minutes: Mag },
+}
+
+/// A field of a date or a time that has a range.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    Month,
+    Day,
+    Hour,
+    Minute,
+    Second,
+    OffsetMinutes,
+}
+
+/// What a date, a time and an offset are, as nanoseconds.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Civil {
     /// An instant, this many nanoseconds from the epoch.
     At { ns: Int },
-    /// Not a timestamp: `at` is the first position at which the grammar or a field's range fails.
-    Malformed { at: usize },
-    /// The second is `60`.
+    /// A field is outside its range: the first that is, of month, day, hour, minute, second and
+    /// the offset's minutes.
+    OutOfRange { field: Field },
+    /// The second is 60 or more and less than 61.
     LeapSecond,
-    /// The fraction has a digit other than zero past the ninth.
+    /// The instant is not a whole number of nanoseconds.
     TooFine,
 }
 
-/// A field of `width` digits at `at`, or the first position that is not a digit.
-enum Field {
-    Value { value: u64 },
-    Bad { at: usize },
-}
+// A test of a field below is bound to a name before it is combined with another, and `both`
+// and `either` combine them. Aeneas cannot join the sides of a short-circuit `&&` or `||` whose
+// operands borrow (nightly-2026.12.06).
 
-fn field(bytes: &[u8], at: usize, width: usize) -> Field {
-    let mut value: u64 = 0;
-    let mut i: usize = 0;
-    while i < width {
-        if at + i >= bytes.len() {
-            return Field::Bad { at: bytes.len() };
-        }
-        match digit(bytes[at + i]) {
-            Some(d) => {
-                value = value * 10 + d.word;
-                i += 1;
-            }
-            None => return Field::Bad { at: at + i },
-        }
-    }
-    Field::Value { value }
-}
-
-/// Whether the byte at `at` is `one` or `other`.
-fn is_either(bytes: &[u8], at: usize, one: u8, other: u8) -> bool {
-    at < bytes.len() && (bytes[at] == one || bytes[at] == other)
-}
-
-fn days_in_month(year: u64, month: u64) -> u64 {
-    if month == 2 {
-        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-        if leap {
-            29
-        } else {
-            28
-        }
-    } else if month == 4 || month == 6 || month == 9 || month == 11 {
-        30
+fn both(left: bool, right: bool) -> bool {
+    if left {
+        right
     } else {
-        31
+        false
     }
 }
 
-/// Days from the first of March four hundred years before the year 0 to the given date of the
-/// proleptic Gregorian calendar.
+fn either(left: bool, right: bool) -> bool {
+    if left {
+        true
+    } else {
+        right
+    }
+}
+
+/// A natural number as a rational.
+fn natural(n: &Mag) -> Q {
+    Int::of(Sign::Pos, n.clone()).to_q()
+}
+
+/// A word as a natural number.
+fn of_word(value: u64) -> Mag {
+    Mag::from_u64(value)
+}
+
+/// The remainder of a natural number by the number after `one_less`.
+fn remainder(n: &Mag, one_less: u64) -> Mag {
+    n.div_rem(&PosMag::after(&of_word(one_less))).rem
+}
+
+/// How often the number after `one_less` goes into a natural number.
+fn quotient(n: &Mag, one_less: u64) -> Mag {
+    n.div_rem(&PosMag::after(&of_word(one_less))).quot
+}
+
+/// Whether a year of the proleptic Gregorian calendar has a 29th of February: one that four
+/// divides and a hundred does not, or that four hundred divides. What a year leaves of four
+/// hundred leaves the same of four and of a hundred as the year does.
+fn is_leap(year: &Mag) -> bool {
+    let of_400 = remainder(year, 399);
+    let by_4 = remainder(&of_400, 3).is_zero();
+    let by_100 = remainder(&of_400, 99).is_zero();
+    let by_400 = of_400.is_zero();
+    either(both(by_4, !by_100), by_400)
+}
+
+/// A month, in a year counted from the first of March so that a leap day is its last day: how
+/// many days of that year are before the month, how many the month has, and whether the month is
+/// January or February, which are counted in the year that began the March before.
+struct Month {
+    days_before: u64,
+    days: u64,
+    in_year_before: bool,
+}
+
+/// A month from March to December, which is counted in its own year.
+fn from_march(days_before: u64, days: u64) -> Month {
+    Month {
+        days_before,
+        days,
+        in_year_before: false,
+    }
+}
+
+fn month(number: &Mag, leap: bool) -> Option<Month> {
+    match number {
+        Mag::Wide { limbs: _ } => None,
+        Mag::Small { value } => match *value {
+            1 => Some(Month {
+                days_before: 306,
+                days: 31,
+                in_year_before: true,
+            }),
+            2 => Some(Month {
+                days_before: 337,
+                days: if leap { 29 } else { 28 },
+                in_year_before: true,
+            }),
+            3 => Some(from_march(0, 31)),
+            4 => Some(from_march(31, 30)),
+            5 => Some(from_march(61, 31)),
+            6 => Some(from_march(92, 30)),
+            7 => Some(from_march(122, 31)),
+            8 => Some(from_march(153, 31)),
+            9 => Some(from_march(184, 30)),
+            10 => Some(from_march(214, 31)),
+            11 => Some(from_march(245, 30)),
+            12 => Some(from_march(275, 31)),
+            _ => None,
+        },
+    }
+}
+
+/// Whether a natural number is 1 to `most`.
+fn is_one_to(n: &Mag, most: u64) -> bool {
+    match n {
+        Mag::Wide { limbs: _ } => false,
+        Mag::Small { value } => {
+            let word = *value;
+            both(word >= 1, word <= most)
+        }
+    }
+}
+
+/// Whether a number is less than this word.
+fn is_under(q: &Q, word: u64) -> bool {
+    match q.compare(&Q::from_u64(word)) {
+        Cmp::Less => true,
+        Cmp::Equal | Cmp::Greater => false,
+    }
+}
+
+/// Whether a natural number is this word.
+fn is_word(n: &Mag, word: u64) -> bool {
+    match n {
+        Mag::Wide { limbs: _ } => false,
+        Mag::Small { value } => *value == word,
+    }
+}
+
+/// Whether a natural number is at most `most`.
+fn is_at_most(n: &Mag, most: u64) -> bool {
+    match n {
+        Mag::Wide { limbs: _ } => false,
+        Mag::Small { value } => *value <= most,
+    }
+}
+
+/// The days of a date, as two natural numbers whose difference is the days from 1970-01-01 to
+/// it: what is counted towards it, and what is counted away.
 ///
-/// The count runs from a March so that a leap day is the last day of its year, and from four
-/// hundred years before the calendar's year 0 so that the January and February of year 0, which
-/// count in the year before, are after its start. Four hundred years are a whole number of days
-/// and of leap cycles, so the dates of a year and of the year four hundred later fall alike.
-fn days_from_origin(year: u64, month: u64, day: u64) -> u64 {
-    let shifted = year + 400;
-    let counted_year = if month <= 2 { shifted - 1 } else { shifted };
-    let era = counted_year / 400;
-    let year_of_era = counted_year - era * 400;
-    let month_from_march = if month > 2 { month - 3 } else { month + 9 };
-    let day_of_year = (153 * month_from_march + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era
+/// Days are counted from the first of March four hundred years before the calendar's year 0, so
+/// that the January and February of year 0, which count in the year before, are after the start.
+/// Four hundred years are 146,097 days and a whole number of leap cycles. Within them a year
+/// counted from March is 365 days, one more for each fourth year, one fewer for each hundredth;
+/// the one fewer is counted away, with the day that a date's own number is ahead of the days
+/// before it, and with the 865,565 days from the start to 1970-01-01 (146,097 and 719,468).
+struct Days {
+    towards: Mag,
+    away: Mag,
 }
 
-/// Days from that origin to 1970-01-01: the 146,097 days of four hundred years, and the 719,468
-/// from the March of year 0.
-const EPOCH_DAYS_FROM_ORIGIN: u64 = 146_097 + 719_468;
-
-/// The fraction's digits from `start` on, as nanoseconds, with whether a digit past the ninth
-/// was other than zero, how many digits there were and where they stop.
-struct Fraction {
-    ns: u64,
-    too_fine: bool,
-    count: usize,
-    end: usize,
+fn days(year: &Mag, of_month: &Month, day: &Mag) -> Days {
+    let shift: u64 = if of_month.in_year_before { 399 } else { 400 };
+    let counted_year = year.add(&of_word(shift));
+    let eras = quotient(&counted_year, 399);
+    let year_of_era = remainder(&counted_year, 399);
+    let towards = eras
+        .mul(&of_word(146_097))
+        .add(&year_of_era.mul(&of_word(365)))
+        .add(&quotient(&year_of_era, 3))
+        .add(&of_word(of_month.days_before))
+        .add(day);
+    let away = quotient(&year_of_era, 99).add(&of_word(1 + 865_565));
+    Days { towards, away }
 }
 
-fn fraction(bytes: &[u8], start: usize) -> Fraction {
-    let mut ns: u64 = 0;
-    let mut too_fine = false;
-    let mut count: usize = 0;
-    let mut i: usize = start;
-    while i < bytes.len() {
-        match digit(bytes[i]) {
-            Some(d) => {
-                if count < 9 {
-                    ns = ns * 10 + d.word;
-                } else if d.word != 0 {
-                    too_fine = true;
-                }
-                count += 1;
-                i += 1;
+/// An offset's size in seconds, where its minutes are in their range.
+fn offset_seconds(hours: &Mag, minutes: &Mag) -> Option<Mag> {
+    if is_at_most(minutes, 59) {
+        Some(hours.mul(&of_word(3600)).add(&minutes.mul(&of_word(60))))
+    } else {
+        None
+    }
+}
+
+/// The seconds an offset adds to each side of the difference that gives the instant: an offset
+/// behind universal time to what is counted towards, one ahead of it to what is counted away.
+struct Shift {
+    towards: Mag,
+    away: Mag,
+}
+
+fn shift(offset: &Offset) -> Option<Shift> {
+    match offset {
+        Offset::Universal => Some(Shift {
+            towards: Mag::zero(),
+            away: Mag::zero(),
+        }),
+        Offset::Ahead { hours, minutes } => match offset_seconds(hours, minutes) {
+            Some(seconds) => Some(Shift {
+                towards: Mag::zero(),
+                away: seconds,
+            }),
+            None => None,
+        },
+        Offset::Behind { hours, minutes } => match offset_seconds(hours, minutes) {
+            Some(seconds) => Some(Shift {
+                towards: seconds,
+                away: Mag::zero(),
+            }),
+            None => None,
+        },
+    }
+}
+
+/// A time of day as seconds from the day's start, or the field that is out of its range, or that
+/// its second is a leap second. A leap second is told apart here and refused by the caller after
+/// every range is checked.
+enum Clocked {
+    Seconds { seconds: Q, leap_second: bool },
+    OutOfRange { field: Field },
+}
+
+fn clocked(time: &Time) -> Clocked {
+    match time {
+        Time::StartOfDay => Clocked::Seconds {
+            seconds: Q::zero(),
+            leap_second: false,
+        },
+        Time::At { time } => {
+            let hour_of_a_day = is_at_most(&time.hour, 23);
+            let hour_is_24 = is_word(&time.hour, 24);
+            let no_minute = time.minute.is_zero();
+            let no_second = time.second.is_zero();
+            let end_of_day = both(hour_is_24, both(no_minute, no_second));
+            if !either(hour_of_a_day, end_of_day) {
+                return Clocked::OutOfRange { field: Field::Hour };
             }
-            None => {
-                return Fraction {
-                    ns,
-                    too_fine,
-                    count,
-                    end: i,
+            let minute_of_an_hour = is_at_most(&time.minute, 59);
+            if !minute_of_an_hour {
+                return Clocked::OutOfRange {
+                    field: Field::Minute,
                 };
             }
+            let not_negative = !time.second.is_negative();
+            let under_sixty_one = is_under(&time.second, 61);
+            if !both(not_negative, under_sixty_one) {
+                return Clocked::OutOfRange {
+                    field: Field::Second,
+                };
+            }
+            let leap_second = !is_under(&time.second, 60);
+            let seconds = natural(&time.hour.mul(&of_word(3600)))
+                .add(&natural(&time.minute.mul(&of_word(60))))
+                .add(&time.second);
+            Clocked::Seconds {
+                seconds,
+                leap_second,
+            }
         }
-    }
-    Fraction {
-        ns,
-        too_fine,
-        count,
-        end: i,
     }
 }
 
-/// `ns` as read from `count` digits, where `count` is fewer than nine: the digits are the
-/// leading ones of nine.
-fn scaled_to_nine(ns: u64, count: usize) -> u64 {
-    let mut out = ns;
-    let mut i: usize = count;
-    while i < 9 {
-        out *= 10;
-        i += 1;
-    }
-    out
-}
-
-/// The instant an RFC 3339 timestamp denotes, as nanoseconds from the Unix epoch.
-pub fn stamped(bytes: &[u8]) -> Stamped {
-    // full-date "T" partial-time, at fixed positions.
-    let year = match field(bytes, 0, 4) {
-        Field::Value { value } => value,
-        Field::Bad { at } => return Stamped::Malformed { at },
-    };
-    if !is_either(bytes, 4, 45, 45) {
-        return Stamped::Malformed { at: 4 };
-    }
-    let month = match field(bytes, 5, 2) {
-        Field::Value { value } => value,
-        Field::Bad { at } => return Stamped::Malformed { at },
-    };
-    if !is_either(bytes, 7, 45, 45) {
-        return Stamped::Malformed { at: 7 };
-    }
-    let day = match field(bytes, 8, 2) {
-        Field::Value { value } => value,
-        Field::Bad { at } => return Stamped::Malformed { at },
-    };
-    if !is_either(bytes, 10, 84, 116) {
-        return Stamped::Malformed { at: 10 };
-    }
-    let hour = match field(bytes, 11, 2) {
-        Field::Value { value } => value,
-        Field::Bad { at } => return Stamped::Malformed { at },
-    };
-    if !is_either(bytes, 13, 58, 58) {
-        return Stamped::Malformed { at: 13 };
-    }
-    let minute = match field(bytes, 14, 2) {
-        Field::Value { value } => value,
-        Field::Bad { at } => return Stamped::Malformed { at },
-    };
-    if !is_either(bytes, 16, 58, 58) {
-        return Stamped::Malformed { at: 16 };
-    }
-    let second = match field(bytes, 17, 2) {
-        Field::Value { value } => value,
-        Field::Bad { at } => return Stamped::Malformed { at },
-    };
-    let mut at: usize = 19;
-
-    // An optional fraction of a second.
-    let mut fraction_ns: u64 = 0;
-    let mut too_fine = false;
-    if is_either(bytes, at, 46, 46) {
-        let read = fraction(bytes, at + 1);
-        if read.count == 0 {
-            return Stamped::Malformed { at: at + 1 };
+/// The instant a date, a time and an offset denote, as nanoseconds from the Unix epoch.
+pub fn civil(date: &Date, time: &Time, offset: &Offset) -> Civil {
+    let of_month = match month(&date.month, is_leap(&date.year)) {
+        Some(of_month) => of_month,
+        None => {
+            return Civil::OutOfRange {
+                field: Field::Month,
+            }
         }
-        fraction_ns = if read.count < 9 {
-            scaled_to_nine(read.ns, read.count)
-        } else {
-            read.ns
-        };
-        too_fine = read.too_fine;
-        at = read.end;
-    }
-
-    // The offset: "Z", or a sign, hours, ":" and minutes.
-    let mut offset_ahead = true;
-    let mut offset_seconds: u64 = 0;
-    if is_either(bytes, at, 90, 122) {
-        at += 1;
-    } else if is_either(bytes, at, 43, 45) {
-        offset_ahead = bytes[at] == 43;
-        let offset_hour = match field(bytes, at + 1, 2) {
-            Field::Value { value } => value,
-            Field::Bad { at } => return Stamped::Malformed { at },
-        };
-        if !is_either(bytes, at + 3, 58, 58) {
-            return Stamped::Malformed { at: at + 3 };
-        }
-        let offset_minute = match field(bytes, at + 4, 2) {
-            Field::Value { value } => value,
-            Field::Bad { at } => return Stamped::Malformed { at },
-        };
-        if offset_hour > 23 {
-            return Stamped::Malformed { at: at + 1 };
-        }
-        if offset_minute > 59 {
-            return Stamped::Malformed { at: at + 4 };
-        }
-        offset_seconds = offset_hour * 3600 + offset_minute * 60;
-        at += 6;
-    } else {
-        return Stamped::Malformed { at };
-    }
-    if at < bytes.len() {
-        return Stamped::Malformed { at };
-    }
-
-    // Each field in its range.
-    if month == 0 || month > 12 {
-        return Stamped::Malformed { at: 5 };
-    }
-    if day == 0 || day > days_in_month(year, month) {
-        return Stamped::Malformed { at: 8 };
-    }
-    if hour > 23 {
-        return Stamped::Malformed { at: 11 };
-    }
-    if minute > 59 {
-        return Stamped::Malformed { at: 14 };
-    }
-    if second == 60 {
-        return Stamped::LeapSecond;
-    }
-    if second > 60 {
-        return Stamped::Malformed { at: 17 };
-    }
-    if too_fine {
-        return Stamped::TooFine;
-    }
-
-    // The instant is the stated date and time less the offset, less the epoch. Both sides are
-    // counted in seconds from the origin, with an offset behind universal time added to the
-    // stated side and one ahead of it to the epoch's, so that one difference of two natural
-    // numbers gives the integer.
-    let stated = days_from_origin(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second;
-    let epoch = EPOCH_DAYS_FROM_ORIGIN * 86_400;
-    let stated_side = if offset_ahead {
-        stated
-    } else {
-        stated + offset_seconds
     };
-    let epoch_side = if offset_ahead {
-        epoch + offset_seconds
-    } else {
-        epoch
+    if !is_one_to(&date.day, of_month.days) {
+        return Civil::OutOfRange { field: Field::Day };
+    }
+    let (seconds_of_day, leap_second) = match clocked(time) {
+        Clocked::Seconds {
+            seconds,
+            leap_second,
+        } => (seconds, leap_second),
+        Clocked::OutOfRange { field } => return Civil::OutOfRange { field },
     };
-    let stated_ns =
-        Mag::from_u128(u128::from(stated_side) * 1_000_000_000 + u128::from(fraction_ns));
-    let epoch_ns = Mag::from_u128(u128::from(epoch_side) * 1_000_000_000);
-    Stamped::At {
-        ns: stated_ns.difference(&epoch_ns),
+    let shift = match shift(offset) {
+        Some(shift) => shift,
+        None => {
+            return Civil::OutOfRange {
+                field: Field::OffsetMinutes,
+            }
+        }
+    };
+    if leap_second {
+        return Civil::LeapSecond;
+    }
+
+    // The instant is what is counted towards it less what is counted away, in seconds: the days
+    // at 86,400 seconds each, the time of day, and the offset on the side it belongs to.
+    let days = days(&date.year, &of_month, &date.day);
+    let day_seconds = of_word(86_400);
+    let towards = natural(&days.towards.mul(&day_seconds).add(&shift.towards)).add(&seconds_of_day);
+    let away = natural(&days.away.mul(&day_seconds).add(&shift.away));
+    match whole_nanoseconds(&towards.sub(&away)) {
+        Some(ns) => Civil::At { ns },
+        None => Civil::TooFine,
     }
 }
 

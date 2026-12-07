@@ -1,9 +1,12 @@
-//! Claims about the two forms a source writes an instant in: a count since the Unix epoch, and
-//! RFC 3339. The expected instants come by a second route: a day count that walks the calendar a
-//! year and a month at a time, either way from 1970, where the reader uses a closed formula.
+//! Claims about the two ways a source says an instant: a count from the Unix epoch, and a date
+//! with or without a time of day. The expected instants come by a second route: a day count
+//! that walks the calendar a year and a month at a time, either way from 1970, where the reader
+//! counts days in closed form.
 
 use exact::decimal::{read, Decimal, Exponents};
-use exact::instant::{counted, stamped, Counted, Precision, Stamped};
+use exact::instant::{
+    civil, counted, Civil, Counted, Date, Field, Offset, Precision, Time, TimeOfDay,
+};
 use exact::num::{Int, Mag, PosMag, Sign, Q};
 
 fn leap(year: i128) -> bool {
@@ -53,27 +56,73 @@ fn whole(ns: i128) -> Int {
     Int::of(sign, Mag::from_u128(ns.unsigned_abs()))
 }
 
-fn at(text: &str) -> Int {
-    match stamped(text.as_bytes()) {
-        Stamped::At { ns } => ns,
-        Stamped::Malformed { at } => panic!("{text:?} was refused at {at}"),
-        Stamped::LeapSecond => panic!("{text:?} was read as a leap second"),
-        Stamped::TooFine => panic!("{text:?} was read as too fine"),
-    }
-}
-
-fn refused_at(text: &str) -> usize {
-    match stamped(text.as_bytes()) {
-        Stamped::Malformed { at } => at,
-        Stamped::At { .. } => panic!("{text:?} was read as an instant"),
-        Stamped::LeapSecond | Stamped::TooFine => panic!("{text:?} was refused for another reason"),
-    }
-}
-
 fn number(text: &str) -> Q {
     match read(text.as_bytes(), Exponents::None) {
         Decimal::Value { value } => value,
         Decimal::Malformed { .. } | Decimal::Beyond => panic!("{text:?} is not a number"),
+    }
+}
+
+fn n(value: u64) -> Mag {
+    Mag::from_u64(value)
+}
+
+fn date(year: u64, month: u64, day: u64) -> Date {
+    Date {
+        year: n(year),
+        month: n(month),
+        day: n(day),
+    }
+}
+
+/// A time of day, its second as a source writes it.
+fn time(hour: u64, minute: u64, second: &str) -> Time {
+    Time::At {
+        time: TimeOfDay {
+            hour: n(hour),
+            minute: n(minute),
+            second: number(second),
+        },
+    }
+}
+
+fn ahead(hours: u64, minutes: u64) -> Offset {
+    Offset::Ahead {
+        hours: n(hours),
+        minutes: n(minutes),
+    }
+}
+
+fn behind(hours: u64, minutes: u64) -> Offset {
+    Offset::Behind {
+        hours: n(hours),
+        minutes: n(minutes),
+    }
+}
+
+fn at(date: &Date, time: &Time, offset: &Offset) -> Int {
+    match civil(date, time, offset) {
+        Civil::At { ns } => ns,
+        Civil::OutOfRange { .. } => panic!("a field was out of range"),
+        Civil::LeapSecond => panic!("it was read as a leap second"),
+        Civil::TooFine => panic!("it was read as too fine"),
+    }
+}
+
+fn utc(year: u64, month: u64, day: u64, hour: u64, minute: u64, second: &str) -> Int {
+    at(
+        &date(year, month, day),
+        &time(hour, minute, second),
+        &Offset::Universal,
+    )
+}
+
+fn out_of_range(date: &Date, time: &Time, offset: &Offset) -> Field {
+    match civil(date, time, offset) {
+        Civil::OutOfRange { field } => field,
+        Civil::At { .. } | Civil::LeapSecond | Civil::TooFine => {
+            panic!("no field was out of range")
+        }
     }
 }
 
@@ -83,14 +132,14 @@ fn step(step_ns: u64) -> Precision {
 
 #[test]
 fn the_epoch_and_two_dates_everyone_knows() {
-    assert!(at("1970-01-01T00:00:00Z") == Int::Zero);
-    assert!(at("2000-01-01T00:00:00Z") == whole(946_684_800 * 1_000_000_000));
-    assert!(at("2038-01-19T03:14:07Z") == whole(2_147_483_647 * 1_000_000_000));
+    assert!(utc(1970, 1, 1, 0, 0, "0") == Int::Zero);
+    assert!(utc(2000, 1, 1, 0, 0, "0") == whole(946_684_800 * 1_000_000_000));
+    assert!(utc(2038, 1, 19, 3, 14, "7") == whole(2_147_483_647 * 1_000_000_000));
 }
 
 #[test]
-fn the_formula_agrees_with_walking_the_calendar() {
-    let dates = [
+fn the_count_of_days_agrees_with_walking_the_calendar() {
+    let dates: [(u64, u64, u64); 26] = [
         (0, 1, 1),
         (0, 2, 29),
         (0, 3, 1),
@@ -119,32 +168,87 @@ fn the_formula_agrees_with_walking_the_calendar() {
         (9999, 12, 31),
     ];
     for (year, month, day) in dates {
-        let text = format!("{year:04}-{month:02}-{day:02}T16:32:03.787Z");
-        let walked = ns_walked((year, month, day), (16, 32, 3), 787_000_000);
-        assert!(at(&text) == whole(walked), "{text}");
+        let walked = ns_walked(
+            (i128::from(year), i128::from(month), i128::from(day)),
+            (16, 32, 3),
+            787_000_000,
+        );
+        assert!(
+            utc(year, month, day, 16, 32, "03.787") == whole(walked),
+            "{year}-{month}-{day}"
+        );
     }
+}
+
+/// Every day of four years that hold a leap day and a century that has none, against the walk.
+#[test]
+fn every_day_of_some_years_agrees_with_walking() {
+    for year in [1899u64, 1900, 1901, 1999, 2000, 2001, 2024, 2100] {
+        for month in 1..=12u64 {
+            let days = match month {
+                2 if leap(i128::from(year)) => 29,
+                2 => 28,
+                4 | 6 | 9 | 11 => 30,
+                _ => 31,
+            };
+            for day in 1..=days {
+                let walked = ns_walked(
+                    (i128::from(year), i128::from(month), i128::from(day)),
+                    (0, 0, 0),
+                    0,
+                );
+                assert!(
+                    at(
+                        &date(year, month, day),
+                        &Time::StartOfDay,
+                        &Offset::Universal
+                    ) == whole(walked),
+                    "{year}-{month}-{day}"
+                );
+            }
+        }
+    }
+}
+
+/// A year is a natural number of any size: four hundred years are 146,097 days wherever they
+/// are, so a date that many years on is that many days on.
+#[test]
+fn a_year_of_any_size_is_read() {
+    let cycles = Mag::from_u128(10u128.pow(30));
+    let far = Date {
+        year: cycles.mul(&n(400)).add(&n(2026)),
+        month: n(12),
+        day: n(7),
+    };
+    let near = utc(2026, 12, 7, 16, 32, "03.787");
+    let days_on = cycles.mul(&n(146_097));
+    let ns_on = days_on.mul(&n(86_400)).mul(&n(1_000_000_000));
+    assert!(at(&far, &time(16, 32, "03.787"), &Offset::Universal) == near.plus(&ns_on));
 }
 
 #[test]
 fn an_offset_is_applied() {
-    assert!(at("1970-01-01T01:00:00+01:00") == Int::Zero);
-    assert!(at("1969-12-31T23:00:00-01:00") == Int::Zero);
-    assert!(at("2026-12-07T11:32:03-05:00") == at("2026-12-07T16:32:03Z"));
-    assert!(at("2026-12-07T22:02:03+05:30") == at("2026-12-07T16:32:03Z"));
-    assert!(at("2026-12-07T16:32:03-00:00") == at("2026-12-07T16:32:03Z"));
+    assert!(at(&date(1970, 1, 1), &time(1, 0, "0"), &ahead(1, 0)) == Int::Zero);
+    assert!(at(&date(1969, 12, 31), &time(23, 0, "0"), &behind(1, 0)) == Int::Zero);
+    let universal = utc(2026, 12, 7, 16, 32, "3");
+    assert!(at(&date(2026, 12, 7), &time(11, 32, "3"), &behind(5, 0)) == universal);
+    assert!(at(&date(2026, 12, 7), &time(22, 2, "3"), &ahead(5, 30)) == universal);
+    assert!(at(&date(2026, 12, 7), &time(16, 32, "3"), &behind(0, 0)) == universal);
+    assert!(at(&date(2026, 12, 7), &time(16, 32, "3"), &ahead(0, 0)) == universal);
+    // An offset's hours are any natural number.
+    assert!(at(&date(2026, 12, 8), &time(16, 32, "3"), &ahead(24, 0)) == universal);
 }
 
 /// An instant before the epoch is an instant: a negative number of nanoseconds.
 #[test]
 fn before_the_epoch_is_negative() {
-    assert!(at("1969-12-31T23:59:59Z") == whole(-1_000_000_000));
-    assert!(at("1970-01-01T00:00:00+00:01") == whole(-60 * 1_000_000_000));
-    assert!(at("1969-12-31T23:59:59.999999999Z") == whole(-1));
-    assert!(at("1947-01-01T00:00:00Z") == whole(ns_walked((1947, 1, 1), (0, 0, 0), 0)));
-    assert!(at("0000-01-01T00:00:00Z") == whole(ns_walked((0, 1, 1), (0, 0, 0), 0)));
-    // The first instant of year 0, read an offset further back still.
+    assert!(utc(1969, 12, 31, 23, 59, "59") == whole(-1_000_000_000));
+    assert!(at(&date(1970, 1, 1), &time(0, 0, "0"), &ahead(0, 1)) == whole(-60 * 1_000_000_000));
+    assert!(utc(1969, 12, 31, 23, 59, "59.999999999") == whole(-1));
+    assert!(utc(1947, 1, 1, 0, 0, "0") == whole(ns_walked((1947, 1, 1), (0, 0, 0), 0)));
+    assert!(utc(0, 1, 1, 0, 0, "0") == whole(ns_walked((0, 1, 1), (0, 0, 0), 0)));
     assert!(
-        at("0000-01-01T00:00:00+23:59")
+        at(&date(0, 1, 1), &time(0, 0, "0"), &ahead(23, 59))
             == whole(ns_walked((0, 1, 1), (0, 0, 0), 0) - (23 * 3600 + 59 * 60) * 1_000_000_000)
     );
 }
@@ -152,63 +256,121 @@ fn before_the_epoch_is_negative() {
 /// There is no latest instant: one past what 64 bits of nanoseconds hold is read as it is.
 #[test]
 fn past_a_word_of_nanoseconds_is_an_instant() {
-    assert!(at("2554-07-21T23:34:33.709551615Z") == whole(i128::from(u64::MAX)));
-    assert!(at("2554-07-21T23:34:33.709551616Z") == whole(i128::from(u64::MAX) + 1));
+    assert!(utc(2554, 7, 21, 23, 34, "33.709551615") == whole(i128::from(u64::MAX)));
+    assert!(utc(2554, 7, 21, 23, 34, "33.709551616") == whole(i128::from(u64::MAX) + 1));
+}
+
+/// A date with no time of day is the day's first instant.
+#[test]
+fn a_date_alone_is_the_start_of_its_day() {
+    let start = at(&date(2026, 12, 7), &Time::StartOfDay, &Offset::Universal);
+    assert!(start == utc(2026, 12, 7, 0, 0, "0"));
     assert!(
-        at("9999-12-31T23:59:59.999999999Z")
-            == whole(ns_walked((9999, 12, 31), (23, 59, 59), 999_999_999))
+        at(&date(2026, 12, 7), &Time::StartOfDay, &behind(5, 0)) == utc(2026, 12, 7, 5, 0, "0")
     );
 }
 
+/// An hour of 24 with nothing after it is the end of the day, which is the start of the next,
+/// across a month's end and a year's.
 #[test]
-fn a_fraction_is_nanoseconds_and_no_finer() {
-    let whole_second = ns_walked((2026, 12, 7), (16, 32, 3), 0);
-    assert!(at("2026-12-07T16:32:03.5Z") == whole(whole_second + 500_000_000));
-    assert!(at("2026-12-07T16:32:03.000000001Z") == whole(whole_second + 1));
-    assert!(at("2026-12-07T16:32:03.123456789Z") == whole(whole_second + 123_456_789));
-    assert!(at("2026-12-07T16:32:03.1234567890000Z") == whole(whole_second + 123_456_789));
-    assert!(matches!(
-        stamped(b"2026-12-07T16:32:03.1234567891Z"),
-        Stamped::TooFine
-    ));
+fn the_end_of_a_day_is_the_start_of_the_next() {
+    assert!(utc(2026, 12, 7, 24, 0, "0") == utc(2026, 12, 8, 0, 0, "0"));
+    assert!(utc(2026, 12, 31, 24, 0, "0.000") == utc(2027, 1, 1, 0, 0, "0"));
+    assert!(utc(2024, 2, 28, 24, 0, "0") == utc(2024, 2, 29, 0, 0, "0"));
+    let day = date(2026, 12, 7);
+    assert!(out_of_range(&day, &time(24, 0, "0.5"), &Offset::Universal) == Field::Hour);
+    assert!(out_of_range(&day, &time(24, 30, "0"), &Offset::Universal) == Field::Hour);
+    assert!(out_of_range(&day, &time(25, 0, "0"), &Offset::Universal) == Field::Hour);
 }
 
+#[test]
+fn a_field_out_of_its_range_is_named() {
+    let noon = time(12, 0, "0");
+    let universal = Offset::Universal;
+    assert!(out_of_range(&date(2026, 0, 7), &noon, &universal) == Field::Month);
+    assert!(out_of_range(&date(2026, 13, 7), &noon, &universal) == Field::Month);
+    assert!(out_of_range(&date(2026, 12, 0), &noon, &universal) == Field::Day);
+    assert!(out_of_range(&date(2026, 12, 32), &noon, &universal) == Field::Day);
+    assert!(out_of_range(&date(2026, 4, 31), &noon, &universal) == Field::Day);
+    assert!(out_of_range(&date(2026, 2, 29), &noon, &universal) == Field::Day);
+    assert!(out_of_range(&date(2100, 2, 29), &noon, &universal) == Field::Day);
+    assert!(out_of_range(&date(2024, 2, 30), &noon, &universal) == Field::Day);
+    let day = date(2026, 12, 7);
+    assert!(out_of_range(&day, &time(12, 60, "0"), &universal) == Field::Minute);
+    assert!(out_of_range(&day, &time(12, 0, "61"), &universal) == Field::Second);
+    assert!(out_of_range(&day, &time(12, 0, "61.5"), &universal) == Field::Second);
+    assert!(out_of_range(&day, &time(12, 0, "-1"), &universal) == Field::Second);
+    assert!(out_of_range(&day, &time(12, 0, "-0.000000001"), &universal) == Field::Second);
+    assert!(out_of_range(&day, &noon, &ahead(5, 60)) == Field::OffsetMinutes);
+    assert!(out_of_range(&day, &noon, &behind(0, 60)) == Field::OffsetMinutes);
+
+    // A number too wide for a word is out of range like any other that is too great.
+    let wide = Mag::from_u128(1u128 << 64);
+    let with = |month: Mag, day: Mag| Date {
+        year: n(2026),
+        month,
+        day,
+    };
+    assert!(out_of_range(&with(wide.clone(), n(1)), &noon, &universal) == Field::Month);
+    assert!(out_of_range(&with(n(12), wide.clone()), &noon, &universal) == Field::Day);
+    let at_hour = Time::At {
+        time: TimeOfDay {
+            hour: wide,
+            minute: n(0),
+            second: Q::zero(),
+        },
+    };
+    assert!(out_of_range(&day, &at_hour, &universal) == Field::Hour);
+}
+
+/// Where several fields are out of range, the first is named: month, day, hour, minute, second,
+/// the offset's minutes.
+#[test]
+fn the_first_field_out_of_range_is_the_one_named() {
+    let bad_offset = ahead(0, 60);
+    assert!(out_of_range(&date(2026, 13, 40), &time(25, 60, "61"), &bad_offset) == Field::Month);
+    assert!(out_of_range(&date(2026, 12, 40), &time(25, 60, "61"), &bad_offset) == Field::Day);
+    assert!(out_of_range(&date(2026, 12, 7), &time(25, 60, "61"), &bad_offset) == Field::Hour);
+    assert!(out_of_range(&date(2026, 12, 7), &time(23, 60, "61"), &bad_offset) == Field::Minute);
+    assert!(out_of_range(&date(2026, 12, 7), &time(23, 59, "61"), &bad_offset) == Field::Second);
+    assert!(
+        out_of_range(&date(2026, 12, 7), &time(23, 59, "59"), &bad_offset) == Field::OffsetMinutes
+    );
+}
+
+/// A second of 60 up to 61 is a leap second, refused as one once every field is in its range.
 #[test]
 fn a_leap_second_is_refused_as_one() {
+    let day = date(2016, 12, 31);
     assert!(matches!(
-        stamped(b"2016-12-31T23:59:60Z"),
-        Stamped::LeapSecond
+        civil(&day, &time(23, 59, "60"), &Offset::Universal),
+        Civil::LeapSecond
     ));
-    assert_eq!(refused_at("2016-12-31T23:59:61Z"), 17);
+    assert!(matches!(
+        civil(&day, &time(23, 59, "60.999999999"), &Offset::Universal),
+        Civil::LeapSecond
+    ));
+    assert!(matches!(
+        civil(&day, &time(23, 59, "59.999999999"), &Offset::Universal),
+        Civil::At { .. }
+    ));
+    // A field out of its range is said first.
+    assert!(out_of_range(&day, &time(23, 59, "60"), &ahead(0, 60)) == Field::OffsetMinutes);
 }
 
 #[test]
-fn what_is_not_a_timestamp_is_refused_where_it_fails() {
-    assert_eq!(refused_at(""), 0);
-    assert_eq!(refused_at("2026-12-07"), 10);
-    assert_eq!(refused_at("2026-12-07 16:32:03Z"), 10);
-    assert_eq!(refused_at("2026-12-07T16:32:03"), 19);
-    assert_eq!(refused_at("2026-12-07T16:32:03.Z"), 20);
-    assert_eq!(refused_at("2026-12-07T16:32:03Zx"), 20);
-    assert_eq!(refused_at("2026-12-07T16:32:03+05"), 22);
-    assert_eq!(refused_at("2026-12-07T16:32:03+0530"), 22);
-    assert_eq!(refused_at("2026-12-07T16:32:03+24:00"), 20);
-    assert_eq!(refused_at("2026-12-07T16:32:03+05:60"), 23);
-    assert_eq!(refused_at("2026-13-07T16:32:03Z"), 5);
-    assert_eq!(refused_at("2026-00-07T16:32:03Z"), 5);
-    assert_eq!(refused_at("2026-02-29T00:00:00Z"), 8);
-    assert_eq!(refused_at("2100-02-29T00:00:00Z"), 8);
-    assert_eq!(refused_at("2026-04-31T00:00:00Z"), 8);
-    assert_eq!(refused_at("2026-12-00T00:00:00Z"), 8);
-    assert_eq!(refused_at("2026-12-07T24:00:00Z"), 11);
-    assert_eq!(refused_at("2026-12-07T16:60:00Z"), 14);
-    assert_eq!(refused_at("26-12-07T16:32:03Z"), 2);
-    assert_eq!(refused_at("2026/12/07T16:32:03Z"), 4);
-}
-
-#[test]
-fn lower_case_marks_are_the_same_marks() {
-    assert!(at("2026-12-07t16:32:03z") == at("2026-12-07T16:32:03Z"));
+fn a_second_is_nanoseconds_and_no_finer() {
+    let whole_second = ns_walked((2026, 12, 7), (16, 32, 3), 0);
+    assert!(utc(2026, 12, 7, 16, 32, "3.5") == whole(whole_second + 500_000_000));
+    assert!(utc(2026, 12, 7, 16, 32, "03.000000001") == whole(whole_second + 1));
+    assert!(utc(2026, 12, 7, 16, 32, "03.123456789") == whole(whole_second + 123_456_789));
+    assert!(utc(2026, 12, 7, 16, 32, "03.1234567890000") == whole(whole_second + 123_456_789));
+    let too_fine = civil(
+        &date(2026, 12, 7),
+        &time(16, 32, "03.1234567891"),
+        &Offset::Universal,
+    );
+    assert!(matches!(too_fine, Civil::TooFine));
 }
 
 #[test]
@@ -231,16 +393,16 @@ fn a_count_is_a_whole_number_of_nanoseconds() {
     assert!(counted(&number("18446744074"), &seconds) == at_ns(18_446_744_074_000_000_000));
 }
 
-/// The two forms agree on one instant, on either side of the epoch.
+/// The two ways of saying one instant agree, on either side of the epoch.
 #[test]
-fn a_count_and_a_timestamp_of_one_instant_agree() {
+fn a_count_and_a_date_of_one_instant_agree() {
     let milliseconds = step(1_000_000);
     let after = days_walked(2026, 12, 7) * 86_400 + 3600 + 15 * 60;
     let count = format!("{}", after * 1000 + 48);
     assert!(
         counted(&number(&count), &milliseconds)
             == Counted::At {
-                ns: at("2026-12-07T01:15:00.048Z")
+                ns: utc(2026, 12, 7, 1, 15, "00.048")
             }
     );
 
@@ -249,7 +411,7 @@ fn a_count_and_a_timestamp_of_one_instant_agree() {
     assert!(
         counted(&number(&count), &milliseconds)
             == Counted::At {
-                ns: at("1947-06-01T01:15:00.048Z")
+                ns: utc(1947, 6, 1, 1, 15, "00.048")
             }
     );
 }
