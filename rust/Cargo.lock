@@ -129,6 +129,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "codec"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "serde_json",
+ "zstd",
+]
+
+[[package]]
 name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -184,6 +193,7 @@ version = "0.0.0"
 dependencies = [
  "aws-lc-rs",
  "base64",
+ "codec",
  "rcgen",
  "rustix",
  "rustls",
