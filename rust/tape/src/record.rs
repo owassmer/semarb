@@ -73,18 +73,17 @@ impl Cut {
     }
 }
 
-/// The name of a writer on a tape.
+/// The name of a writer on a tape: the place of the record at which it began.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RunId(pub u64);
+pub struct RunId(pub Seq);
 
-/// The name of a connection on a tape.
+/// The name of a connection on a tape: the place of the record that opened it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ConnectionId(pub u64);
+pub struct ConnectionId(pub Seq);
 
 /// A writer of records: one process, from its start to its end.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
-    pub id: RunId,
     /// The process, as its host numbers it.
     pub process: u64,
     /// The clock its monotonic instants are on, in the writer's own words.
@@ -111,7 +110,6 @@ pub enum Identity {
 /// them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Opened {
-    pub connection: ConnectionId,
     /// The writer that holds the connection.
     pub run: RunId,
     /// Who is at the other end.

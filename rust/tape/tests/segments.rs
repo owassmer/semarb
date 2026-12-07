@@ -105,7 +105,6 @@ impl Dice {
 
     fn run(&mut self) -> Run {
         Run {
-            id: RunId(self.below(1 << 40)),
             process: self.below(100_000),
             monotonic_clock: self.text(),
             identity: if self.below(2) == 0 {
@@ -122,8 +121,7 @@ impl Dice {
 
     fn opened(&mut self) -> Opened {
         Opened {
-            connection: ConnectionId(self.roll()),
-            run: RunId(self.below(9)),
+            run: RunId(Seq(self.below(9))),
             origin: self.text(),
             channel: self.text(),
             endpoint: self.text(),
@@ -135,11 +133,11 @@ impl Dice {
             0 => What::Began(self.run()),
             1 => What::Opened(self.opened()),
             2 => What::Sent {
-                connection: ConnectionId(self.below(50)),
+                connection: ConnectionId(Seq(self.below(50))),
                 frame: self.frame(),
             },
             3 => What::Ended {
-                connection: ConnectionId(self.below(50)),
+                connection: ConnectionId(Seq(self.below(50))),
                 why: match self.below(3) {
                     0 => Why::Desk,
                     1 => Why::Origin,
@@ -147,12 +145,12 @@ impl Dice {
                 },
             },
             4 => What::Stated {
-                run: RunId(self.below(9)),
+                run: RunId(Seq(self.below(9))),
                 channel: self.text(),
                 bytes: self.bytes(),
             },
             _ => What::Received {
-                connection: ConnectionId(self.below(50)),
+                connection: ConnectionId(Seq(self.below(50))),
                 frame: self.frame(),
             },
         }
@@ -169,8 +167,12 @@ impl Dice {
         };
         Header {
             start,
-            runs: (0..self.below(3)).map(|_| self.run()).collect(),
-            connections: (0..self.below(4)).map(|_| self.opened()).collect(),
+            runs: (0..self.below(3))
+                .map(|_| (RunId(Seq(self.roll())), self.run()))
+                .collect(),
+            connections: (0..self.below(4))
+                .map(|_| (ConnectionId(Seq(self.roll())), self.opened()))
+                .collect(),
         }
     }
 }
@@ -381,7 +383,7 @@ fn a_segment_continues_from_the_cut_the_one_before_it_closed_at() {
         monotonic_ns: 9,
     };
     let what = What::Stated {
-        run: RunId(0),
+        run: RunId(Seq(0)),
         channel: "clock".to_owned(),
         bytes: Vec::new(),
     };
@@ -445,15 +447,14 @@ fn from_json_lines(bytes: &[u8]) -> (Vec<u8>, usize) {
                 let connection = match connections.get(&key) {
                     Some(connection) => *connection,
                     None => {
-                        let connection = ConnectionId(u64::try_from(connections.len()).unwrap());
                         let opened = What::Opened(Opened {
-                            connection,
-                            run: RunId(0),
+                            run: RunId(Seq(0)),
                             origin: record.origin,
                             channel: record.channel,
                             endpoint: String::new(),
                         });
-                        writer.append(at, &opened).unwrap();
+                        // A connection's name is the place of the record that opened it.
+                        let connection = ConnectionId(writer.append(at, &opened).unwrap());
                         connections.insert(key, connection);
                         connection
                     }
@@ -510,7 +511,7 @@ fn real_frames_come_back_byte_for_byte_in_no_more_room() {
             match record.what {
                 What::Opened(connection) => {
                     opened.insert(
-                        connection.connection,
+                        ConnectionId(record.seq),
                         (connection.origin, connection.channel),
                     );
                 }

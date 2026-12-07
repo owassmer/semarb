@@ -13,13 +13,15 @@
 //! header-length := the length of header         u32
 //! header   := next digest runs connections
 //!   next, digest   the cut the segment continues from: a varint and a digest
-//!   runs           a varint count, then that many runs
-//!   connections    a varint count, then that many connections
+//!   runs           a varint count, then for each its name (a varint) and the run
+//!   connections    a varint count, then for each its name (a varint) and the connection
 //! frame    := one zstd frame whose content is items
 //! item     := varint length, then that many bytes: a tag byte and the tag's fields
 //! ```
 //!
-//! An item with tag 0 is a mark; the other tags are records.
+//! An item with tag 0 is a mark; the other tags are records. A record's number is the header's
+//! `next` plus the number of records before it in the segment. A run's name is the number of
+//! its `began` record, and a connection's the number of its `opened` record.
 //!
 //! ```text
 //! mark     := 0 next written-wall written-monotonic digest     three varints and a digest
@@ -31,13 +33,13 @@
 //!                      this is small
 //!   1 began      run
 //!   2 opened     connection
-//!   3 received   connection-id (varint), frame
-//!   4 sent       connection-id (varint), frame
-//!   5 ended      connection-id (varint), then 0 (the desk), 1 (the origin), or 2 and a string
-//!   6 stated     run-id (varint), channel (string), then its bytes, to the end of the item
-//! run        := id process (varints), monotonic-clock (string), then 0 host boot (strings)
+//!   3 received   connection's name (varint), frame
+//!   4 sent       connection's name (varint), frame
+//!   5 ended      connection's name (varint), then 0 (the desk), 1 (the origin), or 2 and a string
+//!   6 stated     run's name (varint), channel (string), then its bytes, to the end of the item
+//! run        := process (varint), monotonic-clock (string), then 0 host boot (strings)
 //!               binary (digest) for a desk binary, or 1 for a writer known from JSON lines
-//! connection := id run-id (varints), origin channel endpoint (strings)
+//! connection := run's name (varint), origin channel endpoint (strings)
 //! frame      := 0 for text or 1 for binary, then its bytes, to the end of the item (an item
 //!               states its own length, so what ends an item states none)
 //! ```
@@ -90,9 +92,9 @@ pub struct Header {
     /// The cut the segment continues from. Its first record is `start.next`.
     pub start: Cut,
     /// The writers that began before the segment and hold a connection or state something in it.
-    pub runs: Vec<Run>,
+    pub runs: Vec<(RunId, Run)>,
     /// The connections open at its start.
-    pub connections: Vec<Opened>,
+    pub connections: Vec<(ConnectionId, Opened)>,
 }
 
 /// What a reader gives next.
@@ -211,7 +213,6 @@ fn undo_delta(from: u64, coded: u64) -> u64 {
 }
 
 fn put_run(out: &mut Vec<u8>, run: &Run) {
-    put_varint(out, run.id.0);
     put_varint(out, run.process);
     put_bytes(out, run.monotonic_clock.as_bytes());
     match &run.identity {
@@ -226,8 +227,7 @@ fn put_run(out: &mut Vec<u8>, run: &Run) {
 }
 
 fn put_opened(out: &mut Vec<u8>, opened: &Opened) {
-    put_varint(out, opened.connection.0);
-    put_varint(out, opened.run.0);
+    put_varint(out, opened.run.0 .0);
     put_bytes(out, opened.origin.as_bytes());
     put_bytes(out, opened.channel.as_bytes());
     put_bytes(out, opened.endpoint.as_bytes());
@@ -265,11 +265,11 @@ fn put_record(out: &mut Vec<u8>, last: Stamp, at: Stamp, what: &What) {
         What::Began(run) => put_run(out, run),
         What::Opened(opened) => put_opened(out, opened),
         What::Received { connection, frame } | What::Sent { connection, frame } => {
-            put_varint(out, connection.0);
+            put_varint(out, connection.0 .0);
             put_frame(out, frame);
         }
         What::Ended { connection, why } => {
-            put_varint(out, connection.0);
+            put_varint(out, connection.0 .0);
             match why {
                 Why::Desk => out.push(0),
                 Why::Origin => out.push(1),
@@ -284,7 +284,7 @@ fn put_record(out: &mut Vec<u8>, last: Stamp, at: Stamp, what: &What) {
             channel,
             bytes,
         } => {
-            put_varint(out, run.0);
+            put_varint(out, run.0 .0);
             put_bytes(out, channel.as_bytes());
             out.extend_from_slice(bytes);
         }
@@ -300,14 +300,16 @@ fn header_bytes(header: &Header) -> Vec<u8> {
         &mut body,
         u64::try_from(header.runs.len()).expect("a count in memory fits 64 bits"),
     );
-    for run in &header.runs {
+    for (name, run) in &header.runs {
+        put_varint(&mut body, name.0 .0);
         put_run(&mut body, run);
     }
     put_varint(
         &mut body,
         u64::try_from(header.connections.len()).expect("a count in memory fits 64 bits"),
     );
-    for opened in &header.connections {
+    for (name, opened) in &header.connections {
+        put_varint(&mut body, name.0 .0);
         put_opened(&mut body, opened);
     }
     let length = u32::try_from(body.len()).expect("a header is shorter than 4 GiB");
@@ -414,8 +416,15 @@ impl<'a> In<'a> {
         }
     }
 
+    fn run_name(&mut self) -> Result<RunId, Fault> {
+        Ok(RunId(Seq(self.varint()?)))
+    }
+
+    fn connection_name(&mut self) -> Result<ConnectionId, Fault> {
+        Ok(ConnectionId(Seq(self.varint()?)))
+    }
+
     fn run(&mut self) -> Result<Run, Fault> {
-        let id = RunId(self.varint()?);
         let process = self.varint()?;
         let monotonic_clock = self.string()?;
         let identity = match self.byte()? {
@@ -428,7 +437,6 @@ impl<'a> In<'a> {
             other => return Err(Fault::Tag(other)),
         };
         Ok(Run {
-            id,
             process,
             monotonic_clock,
             identity,
@@ -437,8 +445,7 @@ impl<'a> In<'a> {
 
     fn opened(&mut self) -> Result<Opened, Fault> {
         Ok(Opened {
-            connection: ConnectionId(self.varint()?),
-            run: RunId(self.varint()?),
+            run: self.run_name()?,
             origin: self.string()?,
             channel: self.string()?,
             endpoint: self.string()?,
@@ -472,15 +479,15 @@ impl<'a> In<'a> {
             BEGAN => What::Began(self.run()?),
             OPENED => What::Opened(self.opened()?),
             RECEIVED => What::Received {
-                connection: ConnectionId(self.varint()?),
+                connection: self.connection_name()?,
                 frame: self.frame()?,
             },
             SENT => What::Sent {
-                connection: ConnectionId(self.varint()?),
+                connection: self.connection_name()?,
                 frame: self.frame()?,
             },
             ENDED => What::Ended {
-                connection: ConnectionId(self.varint()?),
+                connection: self.connection_name()?,
                 why: match self.byte()? {
                     0 => Why::Desk,
                     1 => Why::Origin,
@@ -489,7 +496,7 @@ impl<'a> In<'a> {
                 },
             },
             STATED => What::Stated {
-                run: RunId(self.varint()?),
+                run: self.run_name()?,
                 channel: self.string()?,
                 bytes: self.rest(),
             },
@@ -509,11 +516,11 @@ impl<'a> In<'a> {
         }
         let mut runs = Vec::new();
         for _ in 0..self.varint()? {
-            runs.push(self.run()?);
+            runs.push((self.run_name()?, self.run()?));
         }
         let mut connections = Vec::new();
         for _ in 0..self.varint()? {
-            connections.push(self.opened()?);
+            connections.push((self.connection_name()?, self.opened()?));
         }
         self.end()?;
         Ok(Header {
@@ -939,7 +946,7 @@ mod tests {
 
     fn stated() -> What {
         What::Stated {
-            run: RunId(0),
+            run: RunId(Seq(0)),
             channel: "clock".to_owned(),
             bytes: b"reading".to_vec(),
         }

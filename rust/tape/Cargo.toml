@@ -8,6 +8,8 @@ publish.workspace = true
 [dependencies]
 # Without its default SIMD engines the crate forbids unsafe code.
 base64 = { version = "0.23", default-features = false, features = ["std"] }
+# The plain fsync, which the standard library does not offer on macOS.
+rustix = { version = "1", features = ["fs"] }
 serde_json = "1"
 sha2 = "0.11"
 zstd = "0.14"

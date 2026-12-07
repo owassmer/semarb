@@ -5,8 +5,12 @@
 //!
 //! - `record`: what the tape holds.
 //! - `segment`: one file of the tape, written and read.
+//! - `directory`: the tape as a directory of segments: its one appender, and its reader.
+//! - `receipt`: the one way a record enters the tape, from any thread, and the feed of them.
 //! - `jsonl`: segments of JSON lines, the format `semarb/live/record_tape.py` writes.
 
+pub mod directory;
 pub mod jsonl;
+pub mod receipt;
 pub mod record;
 pub mod segment;
