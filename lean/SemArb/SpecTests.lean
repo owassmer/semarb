@@ -126,5 +126,35 @@ theorem over_legs_sum_exact :
     Sum.elim]
   norm_num
 
+/-- Kalshi direct-member balance-alignment posting law (`sierra-prelive-c791237` §3):
+2 contracts bought at `$0.981` in 200 × `0.01`-ct fills with `coeff = 0.07`, `$0.000001` microdollar
+fee quantum, and `$0.0001` balance-alignment quantum debits EXACTLY `$1.9800` (`198 / 100`),
+and 2 contracts bought at `$0.47` in 200 × `0.01`-ct fills has exact partition supremum `$0.9800`
+(`98 / 100 ≥ 9750 / 10000`). -/
+theorem kalshi_balance_aligned_posting_exact :
+    let law : KeeperPostingLaw := {
+      coeff := 7 / 100
+      coeff_nonneg := by norm_num
+      coeff_le_one := by norm_num
+      feeMicroQuantum := ⟨1 / 1000000, by norm_num⟩
+      alignQuantum := ⟨1 / 10000, by norm_num⟩
+      minFillQty := 1 / 100
+      minFillQty_pos := by norm_num
+    }
+    law.worstPartitionDebit (981 / 1000) (981 / 1000) 200 = 198 / 100 ∧
+    law.worstPartitionDebit (47 / 100) (47 / 100) 200 = 98 / 100 := by
+  refine ⟨kalshi_0981_200_fills_exact, ?_⟩
+  dsimp only [KeeperPostingLaw.worstPartitionDebit, KeeperPostingLaw.atomicFillDebit,
+    KeeperPostingLaw.fillAlignedDebit, quadraticRawFee, Rounding.apply, Rounding.steps]
+  have h1 : ⌈(7 / 100 * (1 / 100) * (47 / 100) * (1 - 47 / 100) : ℚ) / (1 / 1000000)⌉ = 175 := by
+    rw [Int.ceil_eq_iff]
+    norm_num
+  rw [h1]
+  have h2 : ⌈((1 / 100 : ℚ) * (47 / 100) + (1 / 1000000) * ((175 : ℤ) : ℚ)) / (1 / 10000)⌉ = 49 := by
+    rw [Int.ceil_eq_iff]
+    norm_num
+  rw [h2]
+  norm_num
+
 end SpecTests
 end SemArb

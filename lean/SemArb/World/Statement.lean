@@ -460,5 +460,77 @@ theorem certified_implies_riskBudgeted
   · exact le_trans hmin (hsupp.2.1 payoff floor (fun h hh => hcert.2 h hh))
   · exact hsupp.2.2 downsideLoss lossBudget hloss
 
+/-! ## 5. General trajectory-law transport (`sierra` master-plan review §2, `sierra-centre-a399a10` §3, `sierra-prelive-c791237` §4) -/
+
+/-- **General trajectory-law transport (`TrajectoryLawTransport`):**
+Binds ONE fitted model (`bundleDigest`), ONE pre-declared causal cohort (`populationId`),
+strictly causal selection and issuance cuts (`selectedCut ≤ issuedCut`), an open conditioning
+predicate `conditioning : History → Prop` over admissible trajectories (covering settlement holds,
+crossing takes, passive maker fills, multi-leg hedge/recovery continuations, or any future market
+regime without a closed enum or scalar binary ceiling), and a calibrated credal law family
+`law : CredalLaw` covering BOTH payoff and downside! -/
+structure TrajectoryLawTransport where
+  bundleDigest : List UInt8
+  populationId : String
+  selectedCut : Cut
+  issuedCut : Cut
+  selected_le_issued : selectedCut.next ≤ issuedCut.next
+  conditioning : History → Prop
+  law : CredalLaw
+
+/-- A `TrajectoryLawTransport` admits a risk-budgeted decision on `(view, cs, targetConditioning,
+payoff, downsideLoss, minExpected, lossBudget)` iff:
+1. It was issued at or before `view.cut`;
+2. Every admissible trajectory satisfying `targetConditioning` lies inside the calibrated
+   `t.conditioning` regime (so conditioning mismatch is impossible!);
+3. Every law `μ ∈ t.law.laws` is supported on the conditioned admissible trajectories;
+4. `RiskBudgeted view cs t.law payoff minExpected downsideLoss lossBudget` holds across the
+   entire calibrated family for BOTH `payoff` and `downsideLoss`. -/
+def TrajectoryLawTransport.admitsDecision
+    (t : TrajectoryLawTransport) (view : View) (cs : List Constraint)
+    (targetConditioning : History → Prop)
+    (payoff downsideLoss : History → ℚ) (minExpected lossBudget : ℚ) : Prop :=
+  t.issuedCut.next ≤ view.cut.next ∧
+  (∀ h ∈ admittedBy view cs, targetConditioning h → t.conditioning h) ∧
+  (∀ μ ∈ t.law.laws, μ.supportedOn { h | h ∈ admittedBy view cs ∧ targetConditioning h }) ∧
+  RiskBudgeted view cs t.law payoff minExpected downsideLoss lossBudget
+
+/-- **Positive companion (`certified_floor_admits_trajectory_transport`):** A causally calibrated,
+properly conditioned `TrajectoryLawTransport` over a certified floor satisfies `admitsDecision`. -/
+theorem certified_floor_admits_trajectory_transport
+    (t : TrajectoryLawTransport) (view : View) (cs : List Constraint)
+    (targetConditioning : History → Prop)
+    (payoff downsideLoss : History → ℚ) (floor minExpected lossBudget : ℚ)
+    (hiss : t.issuedCut.next ≤ view.cut.next)
+    (hcov : ∀ h ∈ admittedBy view cs, targetConditioning h → t.conditioning h)
+    (hcondSupp : ∀ μ ∈ t.law.laws, μ.supportedOn { h | h ∈ admittedBy view cs ∧ targetConditioning h })
+    (hcert : CertifiedFloor view cs payoff floor)
+    (hCal : t.law.calibration.causalAt view)
+    (hScopePay : t.law.scopePred payoff)
+    (hScopeDown : t.law.scopePred downsideLoss)
+    (hK_ne : ∃ μ, μ ∈ t.law.laws)
+    (hK_supp : t.law.supportedOnView view cs)
+    (hK_ball : t.law.containsKlBallOn (admittedBy view cs))
+    (hmin : minExpected ≤ floor)
+    (hloss : ∀ h ∈ admittedBy view cs, downsideLoss h ≤ lossBudget) :
+    t.admitsDecision view cs targetConditioning payoff downsideLoss minExpected lossBudget :=
+  ⟨hiss, hcov, hcondSupp,
+    certified_implies_riskBudgeted view cs t.law payoff downsideLoss floor minExpected lossBudget
+      hcert hCal hScopePay hScopeDown hK_ne hK_supp hK_ball hmin hloss⟩
+
+/-- **Wrong-system witness (`sierra-prelive-c791237` §4 & master-plan review §2):** If any
+admissible trajectory in `targetConditioning` (e.g. a passive-fill continuation) falls outside the
+transported law's calibrated `t.conditioning` regime (e.g. a crossing-taker cohort),
+`TrajectoryLawTransport.admitsDecision` FAILS! -/
+theorem unconditioned_trajectory_fails_transport
+    (t : TrajectoryLawTransport) (view : View) (cs : List Constraint)
+    (targetConditioning : History → Prop)
+    (payoff downsideLoss : History → ℚ) (minExpected lossBudget : ℚ)
+    (h : History) (hh : h ∈ admittedBy view cs)
+    (htarget : targetConditioning h) (houtside : ¬ t.conditioning h) :
+    ¬ t.admitsDecision view cs targetConditioning payoff downsideLoss minExpected lossBudget := by
+  rintro ⟨_, hcov, _, _⟩
+  exact houtside (hcov h hh htarget)
+
 end World
 end SemArb

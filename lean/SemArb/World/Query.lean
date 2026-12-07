@@ -78,7 +78,7 @@ inductive Intent where
 def Intent.actScope (intent : Intent) : ActScope :=
   match intent with
   | .order r p s _ _ _ _ _ => .orderOnRoute r p s
-  | .cancel r p s _ _ => .orderOnRoute r p s
+  | .cancel r p _ _ _ => .cancelOnRoute r p
   | .transfer rail fromAcc toAcc asset _ _ => .transferOnRail rail fromAcc toAcc asset
   | .exercise acc ag prov _ => .exercise acc ag prov
   | .deskWork kind asset _ _ => .deskWork kind asset
@@ -155,13 +155,30 @@ interests, and open post-fill obligations) governed by a policy `π`:
 - `worldStep s s'` models any concurrent transition allowed by the rules (fills, cancellations,
   settlements, post-fill assignments, deliveries, variation margin, clock funding, or keeper
   liquidation);
-- `maintenanceHolds s p` states that pool `p`'s sourced cash and maintenance predicates hold at `s`. -/
+- `maintenanceShortfall s p` is `≤ 0` iff pool `p`'s sourced cash and maintenance predicates hold
+  at `s`, and its positive part is the pool's exact maintenance impairment (derived from `sys`,
+  never supplied by the caller);
+- `poolEquity s p` is the pool's exact equity at `s`. -/
 structure EconomicSystem (S : Type) where
   viewOf : S → View
   pools : List (Name .agreement)
   deskStep : Policy → S → S → Prop
   worldStep : S → S → Prop
-  maintenanceHolds : S → Name .agreement → Prop
+  maintenanceShortfall : S → Name .agreement → ℚ
+  poolEquity : S → Name .agreement → ℚ
+
+/-- Pool `p`'s maintenance holds at `s` iff its shortfall is non-positive. -/
+def EconomicSystem.maintenanceHolds {S : Type} (sys : EconomicSystem S)
+    (s : S) (p : Name .agreement) : Prop :=
+  sys.maintenanceShortfall s p ≤ 0
+
+/-- Total maintenance impairment across `sys.pools`, derived directly from `sys`. -/
+def EconomicSystem.totalShortfall {S : Type} (sys : EconomicSystem S) (s : S) : ℚ :=
+  (sys.pools.map (fun p => max 0 (sys.maintenanceShortfall s p))).sum
+
+/-- Total pool equity across `sys.pools`, derived directly from `sys`. -/
+def EconomicSystem.totalEquity {S : Type} (sys : EconomicSystem S) (s : S) : ℚ :=
+  (sys.pools.map (fun p => sys.poolEquity s p)).sum
 
 /-- One step of the economic transition relation under `policy`: either a desk act chosen by
 `policy` or an admissible concurrent world/venue/keeper transition. -/
@@ -214,7 +231,8 @@ theorem ack_check_misses_post_ack_deficit (attr : WriterAttribution) :
         pools := [witnessPool]
         deskStep := fun _ x y => x = 0 ∧ y = 1
         worldStep := fun x y => x = 1 ∧ y = 2
-        maintenanceHolds := fun t _ => 0 ≤ Witnesses.freeCash t }
+        maintenanceShortfall := fun t _ => -(Witnesses.freeCash t : ℚ)
+        poolEquity := fun t _ => (Witnesses.freeCash t : ℚ) }
     let policy : Policy := fun _ => none
     (∀ s, sys.deskStep policy 0 s → ∀ p ∈ sys.pools, sys.maintenanceHolds s p) ∧
     ¬ Funded sys policy 0 := by
@@ -222,18 +240,19 @@ theorem ack_check_misses_post_ack_deficit (attr : WriterAttribution) :
   constructor
   · intro s ⟨_, hs1⟩ p _
     subst hs1
-    show (0 : Int) ≤ Witnesses.freeCash 1
-    decide
+    show -(Witnesses.freeCash 1 : ℚ) ≤ 0
+    have hfc : Witnesses.freeCash 1 = 0 := by decide
+    rw [hfc]; norm_num
   · intro hfunded
     have h01 : Reaches sys policy 0 1 :=
       .advance .initial (Or.inl ⟨rfl, rfl⟩)
     have h02 : Reaches sys policy 0 2 :=
       .advance h01 (Or.inr ⟨rfl, rfl⟩)
     have h2 := hfunded 2 h02 witnessPool (List.mem_cons_self ..)
-    change (0 : Int) ≤ Witnesses.freeCash 2 at h2
+    change -(Witnesses.freeCash 2 : ℚ) ≤ 0 at h2
     have hneg : Witnesses.freeCash 2 = -1 := by decide
     rw [hneg] at h2
-    omega
+    norm_num at h2
 
 /-- **Witness 2 (Order close does not discharge post-fill assignment):** Closing an order leaves
 a short option assignment obligation active; when assignment arrives on a later reachable prefix
@@ -249,7 +268,8 @@ theorem order_close_does_not_discharge_assignment_obligation (attr : WriterAttri
         -- Keeper exercises assignment while assignmentOpen = true, debiting 10
         worldStep := fun s₁ s₂ =>
           s₁.2.1 = true ∧ s₂ = (s₁.1, false, s₁.2.2 - 10)
-        maintenanceHolds := fun s _ => 0 ≤ s.2.2 }
+        maintenanceShortfall := fun s _ => -(s.2.2 : ℚ)
+        poolEquity := fun s _ => (s.2.2 : ℚ) }
     let start : Bool × Bool × Int := (true, true, 5)
     let policy : Policy := fun _ => none
     (∀ s, sys.deskStep policy start s → ∀ p ∈ sys.pools, sys.maintenanceHolds s p) ∧
@@ -258,16 +278,16 @@ theorem order_close_does_not_discharge_assignment_obligation (attr : WriterAttri
   constructor
   · intro s ⟨_, hs⟩ p _
     subst hs
-    show (0 : Int) ≤ 5
-    omega
+    show -((5 : Int) : ℚ) ≤ 0
+    norm_num
   · intro hfunded
     have h1 : Reaches sys policy start (false, true, 5) :=
       .advance .initial (Or.inl ⟨rfl, rfl⟩)
     have h2 : Reaches sys policy start (false, false, -5) :=
       .advance h1 (Or.inr ⟨rfl, rfl⟩)
     have hbad := hfunded (false, false, -5) h2 witnessPool (List.mem_cons_self ..)
-    change (0 : Int) ≤ -5 at hbad
-    omega
+    change -((-5 : Int) : ℚ) ≤ 0 at hbad
+    norm_num at hbad
 
 /-- **Witness 3 (No exempt acts — a cancel that removes a hedge fails `Funded`):** Canceling a
 protective hedge order leaves the remaining exposure unhedged, raising margin requirement above
@@ -280,7 +300,8 @@ theorem cancel_raising_exposure_fails_funded (attr : WriterAttribution) :
         deskStep := fun _ s₁ s₂ =>
           s₁ = (true, 2) ∧ s₂ = (false, 2)
         worldStep := fun _ _ => False
-        maintenanceHolds := fun s _ => (if s.1 then 1 else 5) ≤ s.2 }
+        maintenanceShortfall := fun s _ => ((if s.1 then 1 else 5) - s.2 : ℚ)
+        poolEquity := fun s _ => (s.2 : ℚ) }
     let start : Bool × Int := (true, 2)
     let policy : Policy := fun _ => none
     (∀ p ∈ sys.pools, sys.maintenanceHolds start p) ∧
@@ -288,24 +309,98 @@ theorem cancel_raising_exposure_fails_funded (attr : WriterAttribution) :
   intro sys start policy
   constructor
   · intro p _
-    show (1 : Int) ≤ 2
-    omega
+    show ((1 : ℚ) - (2 : ℚ)) ≤ 0
+    norm_num
   · intro hfunded
     have h1 : Reaches sys policy start (false, 2) :=
       .advance .initial (Or.inl ⟨rfl, rfl⟩)
     have hbad := hfunded (false, 2) h1 witnessPool (List.mem_cons_self ..)
-    change (5 : Int) ≤ 2 at hbad
-    omega
+    change ((5 : ℚ) - (2 : ℚ)) ≤ 0 at hbad
+    norm_num at hbad
 
-/-! ## 4. `maySend`: unified dispatch gate with information-use factoring -/
+/-! ## 4. `MaySend`: unified dispatch gate derived from `(spec, prefixRecs, policy)` -/
 
-/-- **Distressed recovery funding (`RecoveryFunded`, closing `sierra-world-c88f39b.md` §1):**
-A distressed recovery policy on an initially impaired account `account` is governed by its own
-recovery invariant `recoveryInv` (covering impairment reduction and bounded transition effects
-across every reachable successor state) without requiring ordinary maintenance at `start`. -/
+/-- **Distressed recovery funding (`RecoveryFunded`, hardened per `delta` §4 & `sierra-prelive-0f4e914` §5):**
+Impairment (`sys.totalShortfall`) and equity (`sys.totalEquity`) are derived directly from `sys` —
+NEVER supplied by the caller! Every reachable successor state MUST have non-increasing maintenance
+shortfall AND equity drawdown bounded by `maxRecoveryLoss`. -/
 def RecoveryFunded {S : Type} (sys : EconomicSystem S) (policy : Policy) (start : S)
-    (recoveryInv : S → Prop) : Prop :=
-  ∀ s, Reaches sys policy start s → recoveryInv s
+    (maxRecoveryLoss : ℚ) : Prop :=
+  0 ≤ maxRecoveryLoss ∧
+  ∀ s, Reaches sys policy start s →
+    sys.totalShortfall s ≤ sys.totalShortfall start ∧
+    sys.totalEquity start - sys.totalEquity s ≤ maxRecoveryLoss
+
+/-- **Positive companion (`good_recovery_satisfies_recoveryFunded`):** A risk-reducing recovery
+moving `(shortfall = 5, equity = 10)` to `(shortfall = 0, equity = 9)` satisfies `RecoveryFunded`
+with `maxRecoveryLoss = 2`. -/
+theorem good_recovery_satisfies_recoveryFunded (attr : WriterAttribution) :
+    let sys : EconomicSystem (ℚ × ℚ) := {
+      viewOf := fun _ => emptyCutView attr
+      pools := [witnessPool]
+      deskStep := fun _ s s' => s = (5, 10) ∧ s' = (0, 9)
+      worldStep := fun _ _ => False
+      maintenanceShortfall := fun s _ => s.1
+      poolEquity := fun s _ => s.2
+    }
+    let policy : Policy := fun _ => none
+    RecoveryFunded sys policy (5, 10) 2 := by
+  intro sys policy
+  refine ⟨by norm_num, ?_⟩
+  intro s hreach
+  have hmem : s = (5, 10) ∨ s = (0, 9) := by
+    induction hreach with
+    | initial => exact Or.inl rfl
+    | @advance y z _ hstep ih =>
+      rcases hstep with ⟨hy, hz⟩ | hfalse
+      · exact Or.inr hz
+      · exact False.elim hfalse
+  rcases hmem with rfl | rfl
+  · simp [EconomicSystem.totalShortfall, EconomicSystem.totalEquity, sys]
+  · simp only [EconomicSystem.totalShortfall, EconomicSystem.totalEquity, sys, List.map_cons,
+      List.map_nil, List.sum_cons, List.sum_nil, add_zero]
+    norm_num
+
+/-- **Negative companion 1 (`impairment_increasing_recovery_fails`):** A recovery step that raises
+pool maintenance shortfall from `5` to `8` fails `RecoveryFunded` even with `maxRecoveryLoss = 10`. -/
+theorem impairment_increasing_recovery_fails (attr : WriterAttribution) :
+    let sys : EconomicSystem (ℚ × ℚ) := {
+      viewOf := fun _ => emptyCutView attr
+      pools := [witnessPool]
+      deskStep := fun _ s s' => s = (5, 10) ∧ s' = (8, 10)
+      worldStep := fun _ _ => False
+      maintenanceShortfall := fun s _ => s.1
+      poolEquity := fun s _ => s.2
+    }
+    let policy : Policy := fun _ => none
+    ¬ RecoveryFunded sys policy (5, 10) 10 := by
+  intro sys policy hrf
+  have h1 : Reaches sys policy (5, 10) (8, 10) := .advance .initial (Or.inl ⟨rfl, rfl⟩)
+  have hle := (hrf.2 (8, 10) h1).1
+  simp only [EconomicSystem.totalShortfall, sys, List.map_cons, List.map_nil, List.sum_cons,
+    List.sum_nil, add_zero] at hle
+  norm_num at hle
+
+/-- **Negative companion 2 (`excess_drawdown_recovery_fails`):** A recovery step that clears
+maintenance shortfall (`5 → 0`) while losing `4` of pool equity (`10 → 6`) fails `RecoveryFunded`
+when `maxRecoveryLoss = 2`, proving `maxRecoveryLoss` genuinely constrains recovery drawdown. -/
+theorem excess_drawdown_recovery_fails (attr : WriterAttribution) :
+    let sys : EconomicSystem (ℚ × ℚ) := {
+      viewOf := fun _ => emptyCutView attr
+      pools := [witnessPool]
+      deskStep := fun _ s s' => s = (5, 10) ∧ s' = (0, 6)
+      worldStep := fun _ _ => False
+      maintenanceShortfall := fun s _ => s.1
+      poolEquity := fun s _ => s.2
+    }
+    let policy : Policy := fun _ => none
+    ¬ RecoveryFunded sys policy (5, 10) 2 := by
+  intro sys policy hrf
+  have h1 : Reaches sys policy (5, 10) (0, 6) := .advance .initial (Or.inl ⟨rfl, rfl⟩)
+  have hle := (hrf.2 (0, 6) h1).2
+  simp only [EconomicSystem.totalEquity, sys, List.map_cons, List.map_nil, List.sum_cons,
+    List.sum_nil, add_zero] at hle
+  norm_num at hle
 
 /-- A refrain obligation attached to a route/intent, evaluated against compatible histories `Γ`.
 - `.unconditional`: always bars the act (`False`);
@@ -325,90 +420,202 @@ def RefrainSatisfied {Permitted : Type}
   | .purposiveIndependentOf coveredClasses _ =>
     Witnesses.Independent compatible (permittedOf coveredClasses) choose
 
-/-- **Unified dispatch gate (`maySend`, Plan §1.3 & §1.6, hardened per `sierra-world-c88f39b.md` §1).**
-Binds ONE actual `intent` chosen by `policy (sys.viewOf start)` to its authorization, funding,
-route admission, and refrain obligations:
-1. `policySelected`: `policy` actually selects `intent` at `sys.viewOf start` (preventing borrowing
-   an idle/unrelated policy's funding proof);
-2. Active route permission (`hasPermission`) and pool/venue admission (`poolAdmits`);
-3. Every governing `RefrainCondition` satisfied (including genuine projection independence for
-   purposive rules such as PMUS Rule 5.3(n)(vii));
-4. Either ordinary prefix-closed `Funded` + `LiveDispatchAuthorized` OR distressed `RecoveryFunded`
-   + `RecoveryDispatchAuthorized`, across EVERY `Intent` including `.exercise`. -/
-structure MaySendObligations {S Permitted : Type}
-    (sys : EconomicSystem S)
-    (policy : Policy)
-    (start : S)
-    (auth : AuthorityState)
-    (intent : Intent)
-    (dispatchCut : Cut)
-    (dispatchUtc : Instant .utc)
-    (actNotional actWorstLoss : ℚ)
-    (basis : ClaimBasis)
-    (hasPermission poolAdmits : Prop)
-    (compatible : History → Prop)
-    (permittedOf : List String → History → Permitted)
-    (whileStateClear : Name .state → Prop)
-    (chooseHistory : History → Option Intent)
-    (refrainRules : List RefrainCondition)
-    (recoveryInv : S → Prop) : Prop where
-  policySelected : policy (sys.viewOf start) = some intent
-  routePermitted : hasPermission
-  admitted : poolAdmits
-  refrainsHold :
-    ∀ r ∈ refrainRules, RefrainSatisfied compatible permittedOf whileStateClear chooseHistory r
-  fundedAndAuthorized :
-    (Funded sys policy start ∧
-      LiveDispatchAuthorized auth intent.actScope dispatchCut dispatchUtc
-        actNotional actWorstLoss basis) ∨
-    (∃ acc,
-      RecoveryFunded sys policy start recoveryInv ∧
-      RecoveryDispatchAuthorized auth acc intent.actScope dispatchCut dispatchUtc actWorstLoss)
+/-- Closed world-and-rows specification deriving EVERY fact required by `MaySend` purely as a
+function of the tape prefix `prefixRecs : List Record` (and the chosen intent), leaving ZERO
+caller-supplied `Prop` parameters, authority states, notionals, or refrain lists (`delta` §4 rule). -/
+structure DeskSpec (S Permitted : Type) where
+  sys : EconomicSystem S
+  startOf : List Record → S
+  viewOfPrefix : List Record → View
+  start_view_eq : ∀ p, sys.viewOf (startOf p) = viewOfPrefix p
+  authorityOf : List Record → AuthorityState
+  dispatchUtcOf : List Record → Instant .utc
+  notionalOf : List Record → Intent → ℚ
+  worstLossOf : List Record → Intent → ℚ
+  basisOf : List Record → Intent → ClaimBasis
+  routePermitted : List Record → Intent → Prop
+  poolAdmits : List Record → Intent → Prop
+  compatibleOf : List Record → History → Prop
+  viewOfHistory : History → View
+  permittedOf : List String → History → Permitted
+  whileStateClear : List Record → Name .state → Prop
+  refrainRulesOf : List Record → Intent → List RefrainCondition
 
-/-- **Wrong-system witness (Information use):** A policy whose choice varies across two compatible
-histories that share the exact same permitted projection (differing only in a forbidden live-RFQ
-class) fails `RefrainSatisfied` for `.purposiveIndependentOf ["pmus.rfq.live"] _`, and therefore
-fails `MaySendObligations`. -/
+/-- **Unified dispatch gate (`MaySend`, hardened per `delta` §4 & `sierra` master-plan review):**
+Quantifies strictly over `(spec, prefixRecs, policy)` — every view, authority state, UTC instant,
+notional, worst loss, permission, admission, refrain list, and maintenance shortfall is derived
+directly from `(spec, prefixRecs)`! -/
+def MaySend {S Permitted : Type}
+    (spec : DeskSpec S Permitted)
+    (prefixRecs : List Record)
+    (policy : Policy) : Prop :=
+  ∃ intent,
+    policy (spec.viewOfPrefix prefixRecs) = some intent ∧
+    spec.routePermitted prefixRecs intent ∧
+    spec.poolAdmits prefixRecs intent ∧
+    (∀ r ∈ spec.refrainRulesOf prefixRecs intent,
+      RefrainSatisfied (spec.compatibleOf prefixRecs) spec.permittedOf
+        (spec.whileStateClear prefixRecs) (fun h => policy (spec.viewOfHistory h)) r) ∧
+    ((Funded spec.sys policy (spec.startOf prefixRecs) ∧
+      LiveDispatchAuthorized (spec.authorityOf prefixRecs) intent.actScope
+        (spec.viewOfPrefix prefixRecs).cut (spec.dispatchUtcOf prefixRecs)
+        (spec.notionalOf prefixRecs intent) (spec.worstLossOf prefixRecs intent)
+        (spec.basisOf prefixRecs intent)) ∨
+     (∃ acc,
+      RecoveryFunded spec.sys policy (spec.startOf prefixRecs) (spec.worstLossOf prefixRecs intent) ∧
+      RecoveryDispatchAuthorized (spec.authorityOf prefixRecs) acc intent.actScope
+        (spec.viewOfPrefix prefixRecs).cut (spec.dispatchUtcOf prefixRecs)
+        (spec.worstLossOf prefixRecs intent)))
+
+/-- **Positive companion (`clean_deskSpec_satisfies_maySend`):** A funded, mandated, refrain-clean
+`DeskSpec` and policy selecting a covered order intent satisfies `MaySend`. -/
+theorem clean_deskSpec_satisfies_maySend (attr : WriterAttribution) :
+    let principal : Name .party := ⟨⟨"desk", "principal"⟩⟩
+    let acc : Name .agreement := ⟨⟨"venue", "acc"⟩⟩
+    let listing : Name .agreement := ⟨⟨"venue", "m1"⟩⟩
+    let route : Route := {
+      account := acc
+      agreements := [acc]
+      listing := listing
+    }
+    let proto : Name .protocol := ⟨⟨"venue", "clob"⟩⟩
+    let step : Name .step := ⟨⟨"venue", "create"⟩⟩
+    let idem : ScopedName := ⟨"desk", "ord-1"⟩
+    let intent : Intent := .order route proto step listing .buy (1 / 2) 2 idem
+    let utc : Instant .utc := {
+      clock := ⟨⟨"desk", "utc"⟩⟩
+      ticksNs := 1000
+      precision := ⟨1, Nat.zero_lt_one⟩
+    }
+    let mandate : Mandate := {
+      mandateId := ⟨"desk", "m-1"⟩
+      issuer := principal
+      issuedAtCut := Cut.empty
+      coveredActs := [intent.actScope]
+      bounds := {
+        maxLoss := 20
+        maxLoss_nonneg := by norm_num
+        maxNotionalPerAct := 10
+        maxNotional_pos := by norm_num
+        maxAttempts := 5
+        maxAttempts_pos := by norm_num
+        validFromUtc := utc
+        validUntilUtc := utc
+        admitsRiskBudgeted := false
+        riskBudgetLimit := 0
+      }
+    }
+    let auth : AuthorityState := {
+      principal := principal
+      mandates := [mandate]
+      stops := []
+      recoveryMandates := []
+      attemptsUsed := fun _ => 0
+      cumulativeWorstLoss := fun _ => 0
+    }
+    let spec : DeskSpec Unit Unit := {
+      sys := {
+        viewOf := fun _ => emptyCutView attr
+        pools := [witnessPool]
+        deskStep := fun _ _ _ => False
+        worldStep := fun _ _ => False
+        maintenanceShortfall := fun _ _ => -10
+        poolEquity := fun _ _ => 10
+      }
+      startOf := fun _ => ()
+      viewOfPrefix := fun _ => emptyCutView attr
+      start_view_eq := fun _ => rfl
+      authorityOf := fun _ => auth
+      dispatchUtcOf := fun _ => utc
+      notionalOf := fun _ _ => 1
+      worstLossOf := fun _ _ => 1
+      basisOf := fun _ _ => .certified
+      routePermitted := fun _ _ => True
+      poolAdmits := fun _ _ => True
+      compatibleOf := fun _ _ => True
+      viewOfHistory := fun _ => emptyCutView attr
+      permittedOf := fun _ _ => ()
+      whileStateClear := fun _ _ => True
+      refrainRulesOf := fun _ _ => [.purposiveIndependentOf ["pmus.rfq.live"] "closed"]
+    }
+    let policy : Policy := fun _ => some intent
+    MaySend spec [] policy := by
+  intro principal acc route proto step listing idem intent utc mandate auth spec policy
+  refine ⟨intent, rfl, trivial, trivial, ?_, Or.inl ⟨?_, ?_⟩⟩
+  · intro r hr
+    simp only [spec, List.mem_singleton] at hr
+    subst hr
+    intro _ _ _ _ _
+    rfl
+  · intro s _ p _
+    show (-10 : ℚ) ≤ 0
+    norm_num
+  · refine ⟨mandate, List.mem_cons_self .., rfl, le_rfl, ?_, List.mem_cons_self .., ?_, ?_, ?_, ?_, ?_, trivial⟩
+    · rintro ⟨s, hs, _⟩
+      cases hs
+    · norm_num [auth, mandate]
+    · norm_num [spec, mandate]
+    · norm_num [auth, spec, mandate]
+    · unfold Instant.bucketStartsAtOrAfter; exact le_rfl
+    · unfold Instant.bucketEndsAtOrBefore; exact le_rfl
+
+/-- **Wrong-system witness 1 (Information use):** A policy whose choice varies across two compatible
+histories sharing the permitted projection (differing only in a forbidden live-RFQ class) fails
+`MaySend` whenever `spec.refrainRulesOf` includes `.purposiveIndependentOf ["pmus.rfq.live"] _`. -/
 theorem unfactored_rfq_signal_fails_maySend
-    {Permitted : Type}
-    (compatible : History → Prop)
-    (permittedOf : List String → History → Permitted)
-    (whileStateClear : Name .state → Prop)
-    (choose : History → Option Intent)
+    {S Permitted : Type}
+    (spec : DeskSpec S Permitted) (prefixRecs : List Record) (policy : Policy)
     (h₁ h₂ : History)
-    (hc₁ : compatible h₁) (hc₂ : compatible h₂)
-    (hSamePerm : permittedOf ["pmus.rfq.live"] h₁ = permittedOf ["pmus.rfq.live"] h₂)
-    (hDiffChoice : choose h₁ ≠ choose h₂) :
-    ¬ RefrainSatisfied compatible permittedOf whileStateClear choose
-        (.purposiveIndependentOf ["pmus.rfq.live"] "closed_or_printed_or_expired") := by
-  intro hind
+    (hc₁ : spec.compatibleOf prefixRecs h₁) (hc₂ : spec.compatibleOf prefixRecs h₂)
+    (hSamePerm : spec.permittedOf ["pmus.rfq.live"] h₁ = spec.permittedOf ["pmus.rfq.live"] h₂)
+    (hDiffChoice : policy (spec.viewOfHistory h₁) ≠ policy (spec.viewOfHistory h₂))
+    (hRule : ∀ intent,
+      .purposiveIndependentOf ["pmus.rfq.live"] "closed_or_printed_or_expired" ∈
+        spec.refrainRulesOf prefixRecs intent) :
+    ¬ MaySend spec prefixRecs policy := by
+  rintro ⟨intent, _, _, _, hrefrains, _⟩
+  have hind := hrefrains _ (hRule intent)
   exact hDiffChoice (hind h₁ h₂ hc₁ hc₂ hSamePerm)
 
-/-- **Closing witness (`sierra-world-c88f39b.md` §1):** An `.exercise` intent with empty authority
-(`mandates = []` and `recoveryMandates = []`) CANNOT pass `MaySendObligations`. -/
+/-- **Wrong-system witness 2 (`sierra-world-c88f39b` §1):** An `.exercise` intent selected under a
+`DeskSpec` whose derived authority has empty `mandates` and `recoveryMandates` CANNOT pass `MaySend`. -/
 theorem exercise_without_mandate_fails_maySend
     {S Permitted : Type}
-    (sys : EconomicSystem S) (policy : Policy) (start : S)
-    (auth : AuthorityState)
-    (hNoM : auth.mandates = []) (hNoR : auth.recoveryMandates = [])
+    (spec : DeskSpec S Permitted) (prefixRecs : List Record) (policy : Policy)
     (acc ag : Name .agreement) (prov : ProvisionId) (idem : ScopedName)
-    (dispatchCut : Cut) (dispatchUtc : Instant .utc)
-    (notional loss : ℚ) (basis : ClaimBasis)
-    (hasPermission poolAdmits : Prop)
-    (compatible : History → Prop)
-    (permittedOf : List String → History → Permitted)
-    (whileStateClear : Name .state → Prop)
-    (chooseHistory : History → Option Intent)
-    (refrainRules : List RefrainCondition)
-    (recoveryInv : S → Prop) :
-    ¬ MaySendObligations sys policy start auth (.exercise acc ag prov idem)
-        dispatchCut dispatchUtc notional loss basis hasPermission poolAdmits
-        compatible permittedOf whileStateClear chooseHistory refrainRules recoveryInv := by
-  intro h
-  rcases h.fundedAndAuthorized with ⟨_, hLive⟩ | ⟨_, _, hRec⟩
-  · exact dispatch_without_mandate_unauthorized auth hNoM _ dispatchCut dispatchUtc notional loss basis hLive
+    (hSel : policy (spec.viewOfPrefix prefixRecs) = some (.exercise acc ag prov idem))
+    (hNoM : (spec.authorityOf prefixRecs).mandates = [])
+    (hNoR : (spec.authorityOf prefixRecs).recoveryMandates = []) :
+    ¬ MaySend spec prefixRecs policy := by
+  rintro ⟨intent, hpol, _, _, _, hAuth⟩
+  rw [hSel, Option.some.injEq] at hpol
+  subst hpol
+  rcases hAuth with ⟨_, hLive⟩ | ⟨_, _, hRec⟩
+  · exact dispatch_without_mandate_unauthorized _ hNoM _ _ _ _ _ _ hLive
   · rcases hRec with ⟨rm, hrm, _⟩
     rw [hNoR] at hrm
+    cases hrm
+
+/-- **Wrong-system witness 3 (`sierra-prelive-c791237` §2 & `delta` §4.1):** A cancel-only mandate
+(covering ONLY `ActScope.cancelOnRoute`) CANNOT authorize an `.order` intent under `MaySend` —
+`Intent.actScope` separates `.cancel` (`cancelOnRoute`) from `.order` (`orderOnRoute`) orthogonally! -/
+theorem cancel_only_mandate_fails_order_maySend
+    {S Permitted : Type}
+    (spec : DeskSpec S Permitted) (prefixRecs : List Record) (policy : Policy)
+    (r : Route) (p : Name .protocol) (s : Name .step) (l : Name .agreement)
+    (side : Side) (px qty : ℚ) (idem : ScopedName)
+    (hSel : policy (spec.viewOfPrefix prefixRecs) = some (.order r p s l side px qty idem))
+    (hCancelOnly : ∀ m ∈ (spec.authorityOf prefixRecs).mandates,
+      ∀ a ∈ m.coveredActs, ∃ r' p', a = .cancelOnRoute r' p')
+    (hNoR : (spec.authorityOf prefixRecs).recoveryMandates = []) :
+    ¬ MaySend spec prefixRecs policy := by
+  rintro ⟨intent, hpol, _, _, _, hAuth⟩
+  rw [hSel, Option.some.injEq] at hpol
+  subst hpol
+  rcases hAuth with ⟨_, ⟨m, hm, _, _, _, hcov, _⟩⟩ | ⟨_, _, ⟨rm, hrm, _⟩⟩
+  · rcases hCancelOnly m hm _ hcov with ⟨r', p', heq⟩
+    simp [Intent.actScope] at heq
+  · rw [hNoR] at hrm
     cases hrm
 
 /-! ## 5. `Certificate` and enclosure lifting -/
