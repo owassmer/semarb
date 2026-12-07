@@ -155,6 +155,158 @@ fn records_appended_across_segments_read_back_as_one_tape() {
 }
 
 #[test]
+fn a_reader_begins_at_any_record_and_knows_what_is_open_there() {
+    let directory = scratch("from");
+    let mut appender = Appender::open(&directory, 3, 64 << 10).unwrap();
+    let began = RunId(appender.append(stamp(0), &What::Began(run())).unwrap());
+    let opened = Opened {
+        run: began,
+        origin: "kalshi".to_owned(),
+        channel: "ws/v2".to_owned(),
+        endpoint: "wss://example".to_owned(),
+    };
+    let connection = ConnectionId(
+        appender
+            .append(stamp(1), &What::Opened(opened.clone()))
+            .unwrap(),
+    );
+    for n in 2..200 {
+        let received = What::Received {
+            connection,
+            frame: frame(n),
+        };
+        appender.append(stamp(n), &received).unwrap();
+        if n % 10 == 0 {
+            appender.mark(stamp(n)).unwrap();
+        }
+    }
+    appender.close(stamp(200)).unwrap();
+    assert!(segment_files(&directory).len() > 2);
+    let (all, _, end) = read(&directory);
+
+    // From a record in a later segment: the same records from there on, and the connection
+    // opened long before is known, from what the segment restates.
+    for from in [0u64, 1, 2, 57, 150, 199] {
+        let mut reader = Reader::from(&directory, Seq(from)).unwrap();
+        let mut records = Vec::new();
+        let stopped = loop {
+            match reader.next_item().unwrap() {
+                Next::Record(record) => {
+                    if let What::Received { connection, .. } = &record.what {
+                        assert_eq!(reader.connection(*connection), Some(&opened));
+                    }
+                    records.push(record);
+                }
+                Next::Marked { cut, .. } => assert!(cut.next > Seq(from)),
+                Next::End(end) => break end,
+            }
+        };
+        assert_eq!(
+            records[..],
+            all[usize::try_from(from).unwrap()..],
+            "from {from}"
+        );
+        assert_eq!(stopped, end);
+        assert_eq!(reader.run(began), Some(&run()));
+    }
+    // From beyond its end the tape gives nothing, yet.
+    let mut reader = Reader::from(&directory, Seq(500)).unwrap();
+    assert_eq!(reader.next_item().unwrap(), Next::End(end));
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn a_reader_follows_the_tape_as_it_is_written_and_from_one_writer_to_the_next() {
+    let directory = scratch("follow");
+    fs::create_dir_all(&directory).unwrap();
+    let mut reader = Reader::open(&directory).unwrap();
+    // Nothing is written.
+    assert_eq!(
+        reader.next_item().unwrap(),
+        Next::End(End::Closed(Cut::empty()))
+    );
+
+    let mut appender = Appender::open(&directory, 3, 1 << 30).unwrap();
+    let began = RunId(appender.append(stamp(0), &What::Began(run())).unwrap());
+    let stated = |n: u64| What::Stated {
+        run: began,
+        channel: "clock".to_owned(),
+        bytes: n.to_le_bytes().to_vec(),
+    };
+    appender.append(stamp(1), &stated(1)).unwrap();
+    // Appended and not marked: a reader is given nothing.
+    let mut given = Vec::new();
+    let mut take = |reader: &mut Reader| loop {
+        match reader.next_item().unwrap() {
+            Next::Record(record) => given.push(record.seq.0),
+            Next::Marked { .. } => {}
+            Next::End(end) => break (end, given.clone()),
+        }
+    };
+    let (end, seen) = take(&mut reader);
+    assert!(
+        matches!(end, End::Open(cut) if cut == Cut::empty()),
+        "{end:?}"
+    );
+    assert!(seen.is_empty());
+    let first = appender.mark(stamp(2)).unwrap();
+    let (end, seen) = take(&mut reader);
+    assert_eq!(end, End::Open(first));
+    assert_eq!(seen, [0, 1]);
+    appender.append(stamp(3), &stated(3)).unwrap();
+    let closed = appender.close(stamp(4)).unwrap();
+    let (end, seen) = take(&mut reader);
+    assert_eq!(end, End::Closed(closed));
+    assert_eq!(seen, [0, 1, 2]);
+
+    // Another writer takes the tape up; the same reader goes on into its segment.
+    let mut appender = Appender::open(&directory, 3, 1 << 30).unwrap();
+    appender.append(stamp(5), &What::Began(run())).unwrap();
+    let second = appender.mark(stamp(6)).unwrap();
+    let (end, seen) = take(&mut reader);
+    assert_eq!(end, End::Open(second));
+    assert_eq!(seen, [0, 1, 2, 3]);
+    appender.close(stamp(7)).unwrap();
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn a_frame_on_a_connection_that_is_not_open_is_a_fault() {
+    let directory = scratch("dangling");
+    let mut appender = Appender::open(&directory, 3, 1 << 30).unwrap();
+    let began = RunId(appender.append(stamp(0), &What::Began(run())).unwrap());
+    let opened = What::Opened(Opened {
+        run: began,
+        origin: "kalshi".to_owned(),
+        channel: "ws/v2".to_owned(),
+        endpoint: String::new(),
+    });
+    let connection = ConnectionId(appender.append(stamp(1), &opened).unwrap());
+    let received = What::Received {
+        connection,
+        frame: frame(2),
+    };
+    appender.append(stamp(2), &received).unwrap();
+    let ended = What::Ended {
+        connection,
+        why: Why::Origin,
+    };
+    appender.append(stamp(3), &ended).unwrap();
+    appender.append(stamp(4), &received).unwrap();
+    appender.close(stamp(5)).unwrap();
+    let mut reader = Reader::open(&directory).unwrap();
+    let fault = loop {
+        match reader.next_item() {
+            Ok(Next::End(end)) => panic!("read to {end:?}"),
+            Ok(_) => {}
+            Err(error) => break error,
+        }
+    };
+    assert!(matches!(fault, Error::Dangling { seq: Seq(4) }), "{fault}");
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
 fn one_process_appends_at_a_time() {
     let directory = scratch("lock");
     let first = Appender::open(&directory, 3, 1 << 20).unwrap();

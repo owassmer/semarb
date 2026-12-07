@@ -13,6 +13,12 @@
 //! what follows the mark in the old file is never read. The one file a writer removes is a last
 //! segment that gives a reader no record (its writer stopped before its first mark covered
 //! one): its name is the name the next segment takes.
+//!
+//! A reader gives the tape from any record on, and goes on giving as the tape grows: where it
+//! says the tape gives no more, asking again gives what has been written since. It gives only
+//! records a mark has covered. A cut of the tape for a decision is a record's number; reading
+//! up to it is reading a prefix every record of which was checked, and the digest that names
+//! that prefix is the first mark's at or after it.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -41,6 +47,15 @@ pub enum Error {
     Chain {
         name: String,
     },
+    /// The tape does not hold the record a reader was asked to begin from: its first segment
+    /// begins later.
+    Before {
+        first: Seq,
+    },
+    /// A record names a writer that has not begun, or a connection that is not open.
+    Dangling {
+        seq: Seq,
+    },
 }
 
 impl fmt::Display for Error {
@@ -53,6 +68,14 @@ impl fmt::Display for Error {
             Error::Chain { name } => {
                 write!(f, "{name}: does not continue from the segment before it")
             }
+            Error::Before { first } => {
+                write!(f, "the tape's first segment begins at record {}", first.0)
+            }
+            Error::Dangling { seq } => write!(
+                f,
+                "record {} names a writer that has not begun or a connection that is not open",
+                seq.0
+            ),
         }
     }
 }
@@ -208,6 +231,14 @@ impl Appender {
         self.marked
     }
 
+    /// A writer that began on the tape before this appender took it, and a connection of its
+    /// that is still open, go on in what this appender writes: the next segment restates them.
+    /// An appender begins with none, which is right for a writer that is a new process.
+    pub fn carry(&mut self, run: RunId, began: Run, connections: Vec<(ConnectionId, Opened)>) {
+        self.runs.insert(run, began);
+        self.connections.extend(connections);
+    }
+
     /// Append a record, and say which record of the tape it is.
     pub fn append(&mut self, at: Stamp, what: &What) -> Result<Seq, Error> {
         let writer = match &mut self.writer {
@@ -300,50 +331,124 @@ impl Appender {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Next {
     Record(Record),
-    /// A mark matched: every record before `cut` has been given and is as it was written.
+    /// A mark matched: every record before `cut` is as it was written.
     Marked {
         cut: Cut,
         written: Stamp,
     },
-    /// The tape as it stands gives no more.
+    /// The tape as it stands gives no more. Asking again gives what is written after.
     End(End),
 }
 
-/// Where the tape stops, and how its last segment's bytes stopped.
+/// Where the tape stops for now, and how its last segment's bytes stand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
-    /// Its writer closed it.
+    /// Its writer closed it. A tape with no segment stops so at the cut before any record.
     Closed(Cut),
     /// Its writer is still writing, or stopped without closing.
     Open(Cut),
 }
 
-/// The tape of a directory, read from its first record.
+/// The segment a reader is in.
+struct Current {
+    name: String,
+    reader: Box<segment::Reader<File>>,
+}
+
+/// The tape of a directory, read from one of its records on, and followed as it grows.
 pub struct Reader {
-    /// The segments not yet begun, last first.
-    rest: Vec<(Seq, PathBuf)>,
-    current: Option<(String, Box<segment::Reader<File>>)>,
-    /// The cut the records given so far reach, and how the segment that held them stopped.
-    reached: End,
+    directory: PathBuf,
+    /// Records before this one are passed over.
+    from: Seq,
+    current: Option<Current>,
+    /// The cut the segments read so far reach. None before the first.
+    at: Option<Cut>,
+    /// The writers that have begun, and the connections that are open, at the reader's place.
+    runs: BTreeMap<RunId, Run>,
+    connections: BTreeMap<ConnectionId, Opened>,
 }
 
 impl Reader {
+    /// Read the tape from its first record.
     pub fn open(directory: &Path) -> Result<Reader, Error> {
-        let mut rest = segments(directory).map_err(Error::Io)?;
-        rest.reverse();
+        Reader::from(directory, Seq(0))
+    }
+
+    /// Read the tape from one of its records on. Reading begins at the segment that holds the
+    /// record, and takes that segment's header as given for what came before it: every segment
+    /// after is checked against the one before, and a check of the whole tape begins at its
+    /// first record.
+    pub fn from(directory: &Path, from: Seq) -> Result<Reader, Error> {
         Ok(Reader {
-            rest,
+            directory: directory.to_owned(),
+            from,
             current: None,
-            reached: End::Closed(Cut::empty()),
+            at: None,
+            runs: BTreeMap::new(),
+            connections: BTreeMap::new(),
         })
     }
 
-    /// The next record or matched mark, or where the tape stops.
+    /// The connection of a name, if it is open at the reader's place.
+    pub fn connection(&self, name: ConnectionId) -> Option<&Opened> {
+        self.connections.get(&name)
+    }
+
+    /// The writer of a name, if it has begun before the reader's place.
+    pub fn run(&self, name: RunId) -> Option<&Run> {
+        self.runs.get(&name)
+    }
+
+    /// The segment to read next: the one that holds the first record wanted, or the one that
+    /// continues from the cut reached.
+    fn following(&self) -> Result<Option<(Seq, PathBuf)>, Error> {
+        let found = segments(&self.directory).map_err(Error::Io)?;
+        match self.at {
+            Some(cut) => Ok(found.into_iter().find(|(first, _)| *first == cut.next)),
+            None => match found.iter().rposition(|(first, _)| *first <= self.from) {
+                Some(place) => Ok(found.into_iter().nth(place)),
+                None => match found.first() {
+                    Some((first, _)) => Err(Error::Before { first: *first }),
+                    None => Ok(None),
+                },
+            },
+        }
+    }
+
+    /// Take a record into the reader's account of who has begun and what is open.
+    fn pass(&mut self, record: &Record) -> Result<(), Error> {
+        let known = match &record.what {
+            What::Began(run) => {
+                self.runs.insert(RunId(record.seq), run.clone());
+                true
+            }
+            What::Opened(opened) => {
+                self.connections
+                    .insert(ConnectionId(record.seq), opened.clone());
+                self.runs.contains_key(&opened.run)
+            }
+            What::Received { connection, .. } | What::Sent { connection, .. } => {
+                self.connections.contains_key(connection)
+            }
+            What::Ended { connection, .. } => self.connections.remove(connection).is_some(),
+            What::Stated { run, .. } => self.runs.contains_key(run),
+        };
+        if known {
+            Ok(())
+        } else {
+            Err(Error::Dangling { seq: record.seq })
+        }
+    }
+
+    /// The next record or matched mark, or where the tape stops for now.
     pub fn next_item(&mut self) -> Result<Next, Error> {
         loop {
-            let Some((name, reader)) = &mut self.current else {
-                let Some((first, path)) = self.rest.pop() else {
-                    return Ok(Next::End(self.reached));
+            let Some(current) = &mut self.current else {
+                let Some((first, path)) = self.following()? else {
+                    return Ok(Next::End(End::Closed(match self.at {
+                        Some(cut) => cut,
+                        None => Cut::empty(),
+                    })));
                 };
                 let name = name_of(first);
                 let file = File::open(&path).map_err(Error::Io)?;
@@ -352,40 +457,62 @@ impl Reader {
                     error,
                 })?;
                 let reader = match opening {
-                    // A file with no whole header: its writer has written nothing yet. Only
-                    // the last file of a tape can be one.
-                    Opening::Unwritten if self.rest.is_empty() => {
-                        return Ok(Next::End(match self.reached {
-                            End::Closed(cut) | End::Open(cut) => End::Open(cut),
-                        }))
+                    // Its writer has created the file and written nothing whole to it yet.
+                    Opening::Unwritten => {
+                        return Ok(Next::End(End::Open(match self.at {
+                            Some(cut) => cut,
+                            None => Cut::empty(),
+                        })))
                     }
-                    Opening::Unwritten => return Err(Error::Chain { name }),
                     Opening::Segment(reader) => reader,
                 };
-                if reader.header().start.next != first {
+                let header = reader.header();
+                if header.start.next != first {
                     return Err(Error::Named { name });
                 }
-                let before = match self.reached {
-                    End::Closed(cut) | End::Open(cut) => cut,
-                };
-                if reader.header().start != before {
+                if self.at.is_some_and(|cut| cut != header.start) {
                     return Err(Error::Chain { name });
                 }
-                self.current = Some((name, reader));
+                // What a segment restates is what is live at its start: a writer that stopped
+                // took its connections with it.
+                self.runs = header.runs.iter().cloned().collect();
+                self.connections = header.connections.iter().cloned().collect();
+                self.current = Some(Current { name, reader });
                 continue;
             };
-            let next = reader.next_item().map_err(|error| Error::Segment {
-                name: name.clone(),
+            let next = current.reader.next_item().map_err(|error| Error::Segment {
+                name: current.name.clone(),
                 error,
             })?;
             match next {
-                segment::Next::Record(record) => return Ok(Next::Record(record)),
-                segment::Next::Marked { cut, written } => return Ok(Next::Marked { cut, written }),
-                segment::Next::End(end) => {
-                    self.reached = match end {
-                        segment::End::Closed(cut) => End::Closed(cut),
-                        segment::End::Open(cut) => End::Open(cut),
-                    };
+                segment::Next::Record(record) => {
+                    self.pass(&record)?;
+                    if record.seq >= self.from {
+                        return Ok(Next::Record(record));
+                    }
+                }
+                segment::Next::Marked { cut, written } => {
+                    if cut.next > self.from {
+                        return Ok(Next::Marked { cut, written });
+                    }
+                }
+                segment::Next::End(segment::End::Closed(cut)) => {
+                    self.at = Some(cut);
+                    self.current = None;
+                }
+                segment::Next::End(segment::End::Open(cut)) => {
+                    // If another segment continues from this one's last mark, its writer
+                    // stopped there. Otherwise it may yet write more.
+                    let continued = segments(&self.directory)
+                        .map_err(Error::Io)?
+                        .into_iter()
+                        .any(|(first, _)| {
+                            first == cut.next && cut.next != current.reader.header().start.next
+                        });
+                    if !continued {
+                        return Ok(Next::End(End::Open(cut)));
+                    }
+                    self.at = Some(cut);
                     self.current = None;
                 }
             }
