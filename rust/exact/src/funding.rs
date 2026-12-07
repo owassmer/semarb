@@ -9,6 +9,28 @@ use crate::amount::{Quantum, Rounding};
 use crate::fees::{per_contract_fee, quadratic_exact_fee};
 use crate::num::{Cmp, Q};
 
+/// Exact worst-prefix Kalshi quadratic fee upper bound across EVERY admissible `0.01`-contract
+/// fractional-fill partition under direct-member microdollar (`$0.000001`) per-fill accumulation
+/// plus balance-alignment quantum (`$0.0001`).
+///
+/// For `n_max = ceil(100 * qty)` fractional fills, each fill incurs `< $0.000001` rounding excess,
+/// so `sum_i ceil_microdollar(raw_i) <= raw_total + n_max * $0.000001`. Rounding UP `raw_total +
+/// n_max * $0.000001` to `quantum` dominates both single-fill and every admissible fractional-fill
+/// debit prefix (closing `sierra-prelive-0f4e914.md` §4's `$0.9749` vs `$0.9750` control on
+/// `2 ct @ $0.47` with `M = 0.07`).
+fn kalshi_fractional_partition_upper(exact_total: &Q, qty: &Q, quantum: &Quantum) -> Q {
+    if !exact_total.is_positive() {
+        return Q::zero();
+    }
+    let hundred = Q::from_u64(100);
+    let max_fills = Rounding::Up.apply(&Quantum::one(), &qty.mul(&hundred));
+    let microdollar = Q::one().div_or(&Q::from_u64(1_000_000), &Q::one());
+    let partition_excess = max_fills.mul(&microdollar);
+    let single_fee = Rounding::Up.apply(quantum, exact_total);
+    let part_fee = Rounding::Up.apply(quantum, &exact_total.add(&partition_excess));
+    single_fee.max(&part_fee)
+}
+
 /// Economic side of a binary/contract order (`Buy` = long YES / outlay `P`, `Sell` = short YES /
 /// outlay `1 - P`).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -70,9 +92,10 @@ pub fn fee_and_worst_prefix(schedule: &FeeSchedule, price: &Q, qty: &Q) -> FeeRe
         FeeSchedule::QuadraticRoundUp { coeff, quantum } => {
             let exact = quadratic_exact_fee(coeff, price, qty);
             let fee = Rounding::Up.apply(quantum, &exact);
+            let worst = kalshi_fractional_partition_upper(&exact, qty, quantum);
             FeeReserve {
-                expected_fee: fee.clone(),
-                worst_prefix_fee: fee,
+                expected_fee: fee,
+                worst_prefix_fee: worst,
             }
         }
         FeeSchedule::TwoPassQuadraticRoundUp {
@@ -82,9 +105,10 @@ pub fn fee_and_worst_prefix(schedule: &FeeSchedule, price: &Q, qty: &Q) -> FeeRe
         } => {
             let e0 = quadratic_exact_fee(pass0_coeff, price, qty);
             let e1 = quadratic_exact_fee(pass1_coeff, price, qty);
-            let pass0 = Rounding::Up.apply(quantum, &e0);
             let pass1 = Rounding::Up.apply(quantum, &e1);
-            let worst = pass0.max(&pass1);
+            let worst0 = kalshi_fractional_partition_upper(&e0, qty, quantum);
+            let worst1 = kalshi_fractional_partition_upper(&e1, qty, quantum);
+            let worst = worst0.max(&worst1);
             FeeReserve {
                 expected_fee: pass1,
                 worst_prefix_fee: worst,

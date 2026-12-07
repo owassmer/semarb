@@ -5067,29 +5067,61 @@ def fees.eval_scalar_expr
   let s ← lift (Array.to_slice (Std.Array.empty amount.LegEnv))
   amount.Expr.eval expr env s
 
+/-- [exact::num::{exact::num::Q}::from_u64]:
+    Source: 'exact/src/num.rs', lines 653:4-659:5
+    Visibility: public -/
+def num.Q.from_u64 (value : Std.U64) : Result num.Q := do
+  let m ← num.Mag.from_u64 value
+  let pm ← num.PosMag.one
+  ok { sign := num.Sign.NonNeg, numer := m, denom := pm }
+
+/-- [exact::funding::kalshi_fractional_partition_upper]:
+    Source: 'exact/src/funding.rs', lines 21:0-32:1 -/
+def funding.kalshi_fractional_partition_upper
+  (exact_total : num.Q) (qty : num.Q) (quantum : amount.Quantum) :
+  Result num.Q
+  := do
+  let b ← num.Q.is_positive exact_total
+  if b
+  then
+    let hundred ← num.Q.from_u64 100#u64
+    let q ← amount.Quantum.one
+    let q1 ← num.Q.mul qty hundred
+    let max_fills ← amount.Rounding.apply amount.Rounding.Up q q1
+    let q2 ← num.Q.one
+    let q3 ← num.Q.from_u64 1000000#u64
+    let microdollar ← num.Q.div_or q2 q3 q2
+    let partition_excess ← num.Q.mul max_fills microdollar
+    let single_fee ←
+      amount.Rounding.apply amount.Rounding.Up quantum exact_total
+    let q4 ← num.Q.add exact_total partition_excess
+    let part_fee ← amount.Rounding.apply amount.Rounding.Up quantum q4
+    num.Q.max single_fee part_fee
+  else num.Q.zero
+
 /-- [exact::funding::{impl core::clone::Clone for exact::funding::Side}::clone]:
-    Source: 'exact/src/funding.rs', lines 14:9-14:14
+    Source: 'exact/src/funding.rs', lines 36:9-36:14
     Visibility: public -/
 def funding.Side.Insts.CoreCloneClone.clone
   (self : funding.Side) : Result funding.Side := do
   ok self
 
 /-- Trait implementation: [exact::funding::{impl core::clone::Clone for exact::funding::Side}]
-    Source: 'exact/src/funding.rs', lines 14:9-14:14 -/
+    Source: 'exact/src/funding.rs', lines 36:9-36:14 -/
 @[reducible]
 def funding.Side.Insts.CoreCloneClone : core.clone.Clone funding.Side := {
   clone := funding.Side.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [exact::funding::{impl core::marker::Copy for exact::funding::Side}]
-    Source: 'exact/src/funding.rs', lines 14:16-14:20 -/
+    Source: 'exact/src/funding.rs', lines 36:16-36:20 -/
 @[reducible]
 def funding.Side.Insts.CoreMarkerCopy : core.marker.Copy funding.Side := {
   cloneInst := funding.Side.Insts.CoreCloneClone
 }
 
 /-- [exact::funding::{impl core::cmp::PartialEq<exact::funding::Side> for exact::funding::Side}::eq]:
-    Source: 'exact/src/funding.rs', lines 14:22-14:31
+    Source: 'exact/src/funding.rs', lines 36:22-36:31
     Visibility: public -/
 def funding.Side.Insts.CoreCmpPartialEqSide.eq
   (self : funding.Side) (other : funding.Side) : Result Bool := do
@@ -5098,7 +5130,7 @@ def funding.Side.Insts.CoreCmpPartialEqSide.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [exact::funding::{impl core::cmp::PartialEq<exact::funding::Side> for exact::funding::Side}]
-    Source: 'exact/src/funding.rs', lines 14:22-14:31 -/
+    Source: 'exact/src/funding.rs', lines 36:22-36:31 -/
 @[reducible]
 def funding.Side.Insts.CoreCmpPartialEqSide : core.cmp.PartialEq funding.Side
   funding.Side := {
@@ -5106,14 +5138,14 @@ def funding.Side.Insts.CoreCmpPartialEqSide : core.cmp.PartialEq funding.Side
 }
 
 /-- Trait implementation: [exact::funding::{impl core::marker::StructuralPartialEq for exact::funding::Side}]
-    Source: 'exact/src/funding.rs', lines 14:22-14:31 -/
+    Source: 'exact/src/funding.rs', lines 36:22-36:31 -/
 @[reducible]
 def funding.Side.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq funding.Side := {
 }
 
 /-- Trait implementation: [exact::funding::{impl core::cmp::Eq for exact::funding::Side}]
-    Source: 'exact/src/funding.rs', lines 14:33-14:35 -/
+    Source: 'exact/src/funding.rs', lines 36:33-36:35 -/
 @[reducible]
 impl_def funding.Side.Insts.CoreCmpEq : core.cmp.Eq funding.Side := {
   partialEqInst := funding.Side.Insts.CoreCmpPartialEqSide
@@ -5122,7 +5154,7 @@ impl_def funding.Side.Insts.CoreCmpEq : core.cmp.Eq funding.Side := {
 }
 
 /-- [exact::funding::{impl core::clone::Clone for exact::funding::FeeSchedule}::clone]:
-    Source: 'exact/src/funding.rs', lines 21:9-21:14
+    Source: 'exact/src/funding.rs', lines 43:9-43:14
     Visibility: public -/
 def funding.FeeSchedule.Insts.CoreCloneClone.clone
   (self : funding.FeeSchedule) : Result funding.FeeSchedule := do
@@ -5153,7 +5185,7 @@ def funding.FeeSchedule.Insts.CoreCloneClone.clone
     ok (funding.FeeSchedule.LinearPerContract q r q1)
 
 /-- Trait implementation: [exact::funding::{impl core::clone::Clone for exact::funding::FeeSchedule}]
-    Source: 'exact/src/funding.rs', lines 21:9-21:14 -/
+    Source: 'exact/src/funding.rs', lines 43:9-43:14 -/
 @[reducible]
 def funding.FeeSchedule.Insts.CoreCloneClone : core.clone.Clone
   funding.FeeSchedule := {
@@ -5161,7 +5193,7 @@ def funding.FeeSchedule.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::funding::{impl core::cmp::PartialEq<exact::funding::FeeSchedule> for exact::funding::FeeSchedule}::eq]:
-    Source: 'exact/src/funding.rs', lines 21:16-21:25
+    Source: 'exact/src/funding.rs', lines 43:16-43:25
     Visibility: public -/
 def funding.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule.eq
   (self : funding.FeeSchedule) (other : funding.FeeSchedule) :
@@ -5254,7 +5286,7 @@ def funding.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule.eq
   else ok false
 
 /-- Trait implementation: [exact::funding::{impl core::cmp::PartialEq<exact::funding::FeeSchedule> for exact::funding::FeeSchedule}]
-    Source: 'exact/src/funding.rs', lines 21:16-21:25 -/
+    Source: 'exact/src/funding.rs', lines 43:16-43:25 -/
 @[reducible]
 def funding.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule : core.cmp.PartialEq
   funding.FeeSchedule funding.FeeSchedule := {
@@ -5262,21 +5294,21 @@ def funding.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::funding::{impl core::marker::StructuralPartialEq for exact::funding::FeeSchedule}]
-    Source: 'exact/src/funding.rs', lines 21:16-21:25 -/
+    Source: 'exact/src/funding.rs', lines 43:16-43:25 -/
 @[reducible]
 def funding.FeeSchedule.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq funding.FeeSchedule := {
 }
 
 /-- [exact::funding::{impl core::cmp::Eq for exact::funding::FeeSchedule}::assert_fields_are_eq]:
-    Source: 'exact/src/funding.rs', lines 21:27-21:29
+    Source: 'exact/src/funding.rs', lines 43:27-43:29
     Visibility: public -/
 def funding.FeeSchedule.Insts.CoreCmpEq.assert_fields_are_eq
   (self : funding.FeeSchedule) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::funding::{impl core::cmp::Eq for exact::funding::FeeSchedule}]
-    Source: 'exact/src/funding.rs', lines 21:27-21:29 -/
+    Source: 'exact/src/funding.rs', lines 43:27-43:29 -/
 @[reducible]
 def funding.FeeSchedule.Insts.CoreCmpEq : core.cmp.Eq funding.FeeSchedule := {
   partialEqInst := funding.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule
@@ -5285,7 +5317,7 @@ def funding.FeeSchedule.Insts.CoreCmpEq : core.cmp.Eq funding.FeeSchedule := {
 }
 
 /-- [exact::funding::{impl core::clone::Clone for exact::funding::FeeReserve}::clone]:
-    Source: 'exact/src/funding.rs', lines 57:9-57:14
+    Source: 'exact/src/funding.rs', lines 79:9-79:14
     Visibility: public -/
 def funding.FeeReserve.Insts.CoreCloneClone.clone
   (self : funding.FeeReserve) : Result funding.FeeReserve := do
@@ -5294,7 +5326,7 @@ def funding.FeeReserve.Insts.CoreCloneClone.clone
   ok { expected_fee := q, worst_prefix_fee := q1 }
 
 /-- Trait implementation: [exact::funding::{impl core::clone::Clone for exact::funding::FeeReserve}]
-    Source: 'exact/src/funding.rs', lines 57:9-57:14 -/
+    Source: 'exact/src/funding.rs', lines 79:9-79:14 -/
 @[reducible]
 def funding.FeeReserve.Insts.CoreCloneClone : core.clone.Clone
   funding.FeeReserve := {
@@ -5302,7 +5334,7 @@ def funding.FeeReserve.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::funding::{impl core::cmp::PartialEq<exact::funding::FeeReserve> for exact::funding::FeeReserve}::eq]:
-    Source: 'exact/src/funding.rs', lines 57:16-57:25
+    Source: 'exact/src/funding.rs', lines 79:16-79:25
     Visibility: public -/
 def funding.FeeReserve.Insts.CoreCmpPartialEqFeeReserve.eq
   (self : funding.FeeReserve) (other : funding.FeeReserve) : Result Bool := do
@@ -5315,7 +5347,7 @@ def funding.FeeReserve.Insts.CoreCmpPartialEqFeeReserve.eq
   else ok false
 
 /-- Trait implementation: [exact::funding::{impl core::cmp::PartialEq<exact::funding::FeeReserve> for exact::funding::FeeReserve}]
-    Source: 'exact/src/funding.rs', lines 57:16-57:25 -/
+    Source: 'exact/src/funding.rs', lines 79:16-79:25 -/
 @[reducible]
 def funding.FeeReserve.Insts.CoreCmpPartialEqFeeReserve : core.cmp.PartialEq
   funding.FeeReserve funding.FeeReserve := {
@@ -5323,21 +5355,21 @@ def funding.FeeReserve.Insts.CoreCmpPartialEqFeeReserve : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::funding::{impl core::marker::StructuralPartialEq for exact::funding::FeeReserve}]
-    Source: 'exact/src/funding.rs', lines 57:16-57:25 -/
+    Source: 'exact/src/funding.rs', lines 79:16-79:25 -/
 @[reducible]
 def funding.FeeReserve.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq funding.FeeReserve := {
 }
 
 /-- [exact::funding::{impl core::cmp::Eq for exact::funding::FeeReserve}::assert_fields_are_eq]:
-    Source: 'exact/src/funding.rs', lines 57:27-57:29
+    Source: 'exact/src/funding.rs', lines 79:27-79:29
     Visibility: public -/
 def funding.FeeReserve.Insts.CoreCmpEq.assert_fields_are_eq
   (self : funding.FeeReserve) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::funding::{impl core::cmp::Eq for exact::funding::FeeReserve}]
-    Source: 'exact/src/funding.rs', lines 57:27-57:29 -/
+    Source: 'exact/src/funding.rs', lines 79:27-79:29 -/
 @[reducible]
 def funding.FeeReserve.Insts.CoreCmpEq : core.cmp.Eq funding.FeeReserve := {
   partialEqInst := funding.FeeReserve.Insts.CoreCmpPartialEqFeeReserve
@@ -5345,16 +5377,8 @@ def funding.FeeReserve.Insts.CoreCmpEq : core.cmp.Eq funding.FeeReserve := {
     funding.FeeReserve.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
-/-- [exact::num::{exact::num::Q}::from_u64]:
-    Source: 'exact/src/num.rs', lines 653:4-659:5
-    Visibility: public -/
-def num.Q.from_u64 (value : Std.U64) : Result num.Q := do
-  let m ← num.Mag.from_u64 value
-  let pm ← num.PosMag.one
-  ok { sign := num.Sign.NonNeg, numer := m, denom := pm }
-
 /-- [exact::funding::fee_and_worst_prefix]:
-    Source: 'exact/src/funding.rs', lines 64:0-136:1
+    Source: 'exact/src/funding.rs', lines 86:0-160:1
     Visibility: public -/
 def funding.fee_and_worst_prefix
   (schedule : funding.FeeSchedule) (price : num.Q) (qty : num.Q) :
@@ -5367,15 +5391,16 @@ def funding.fee_and_worst_prefix
   | funding.FeeSchedule.QuadraticRoundUp coeff quantum =>
     let exact ← fees.quadratic_exact_fee coeff price qty
     let fee ← amount.Rounding.apply amount.Rounding.Up quantum exact
-    let q ← num.Q.Insts.CoreCloneClone.clone fee
-    ok { expected_fee := q, worst_prefix_fee := fee }
+    let worst ← funding.kalshi_fractional_partition_upper exact qty quantum
+    ok { expected_fee := fee, worst_prefix_fee := worst }
   | funding.FeeSchedule.TwoPassQuadraticRoundUp pass0_coeff pass1_coeff quantum
     =>
     let e0 ← fees.quadratic_exact_fee pass0_coeff price qty
     let e1 ← fees.quadratic_exact_fee pass1_coeff price qty
-    let pass0 ← amount.Rounding.apply amount.Rounding.Up quantum e0
     let pass1 ← amount.Rounding.apply amount.Rounding.Up quantum e1
-    let worst ← num.Q.max pass0 pass1
+    let worst0 ← funding.kalshi_fractional_partition_upper e0 qty quantum
+    let worst1 ← funding.kalshi_fractional_partition_upper e1 qty quantum
+    let worst ← num.Q.max worst0 worst1
     ok { expected_fee := pass1, worst_prefix_fee := worst }
   | funding.FeeSchedule.QuadraticCappedBankers coeff quantum =>
     let exact ← fees.quadratic_exact_fee coeff price qty
@@ -5408,7 +5433,7 @@ def funding.fee_and_worst_prefix
     ok { expected_fee := q, worst_prefix_fee := fee }
 
 /-- [exact::funding::unit_outlay]:
-    Source: 'exact/src/funding.rs', lines 139:0-144:1
+    Source: 'exact/src/funding.rs', lines 163:0-168:1
     Visibility: public -/
 def funding.unit_outlay
   (side : funding.Side) (limit_price : num.Q) : Result num.Q := do
@@ -5418,7 +5443,7 @@ def funding.unit_outlay
                          num.Q.sub q limit_price
 
 /-- [exact::funding::{impl core::clone::Clone for exact::funding::FundingStep}::clone]:
-    Source: 'exact/src/funding.rs', lines 147:9-147:14
+    Source: 'exact/src/funding.rs', lines 171:9-171:14
     Visibility: public -/
 def funding.FundingStep.Insts.CoreCloneClone.clone
   (self : funding.FundingStep) : Result funding.FundingStep := do
@@ -5437,7 +5462,7 @@ def funding.FundingStep.Insts.CoreCloneClone.clone
     }
 
 /-- Trait implementation: [exact::funding::{impl core::clone::Clone for exact::funding::FundingStep}]
-    Source: 'exact/src/funding.rs', lines 147:9-147:14 -/
+    Source: 'exact/src/funding.rs', lines 171:9-171:14 -/
 @[reducible]
 def funding.FundingStep.Insts.CoreCloneClone : core.clone.Clone
   funding.FundingStep := {
@@ -5445,7 +5470,7 @@ def funding.FundingStep.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::funding::{impl core::cmp::PartialEq<exact::funding::FundingStep> for exact::funding::FundingStep}::eq]:
-    Source: 'exact/src/funding.rs', lines 147:16-147:25
+    Source: 'exact/src/funding.rs', lines 171:16-171:25
     Visibility: public -/
 def funding.FundingStep.Insts.CoreCmpPartialEqFundingStep.eq
   (self : funding.FundingStep) (other : funding.FundingStep) :
@@ -5471,7 +5496,7 @@ def funding.FundingStep.Insts.CoreCmpPartialEqFundingStep.eq
   else ok false
 
 /-- Trait implementation: [exact::funding::{impl core::cmp::PartialEq<exact::funding::FundingStep> for exact::funding::FundingStep}]
-    Source: 'exact/src/funding.rs', lines 147:16-147:25 -/
+    Source: 'exact/src/funding.rs', lines 171:16-171:25 -/
 @[reducible]
 def funding.FundingStep.Insts.CoreCmpPartialEqFundingStep : core.cmp.PartialEq
   funding.FundingStep funding.FundingStep := {
@@ -5479,21 +5504,21 @@ def funding.FundingStep.Insts.CoreCmpPartialEqFundingStep : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::funding::{impl core::marker::StructuralPartialEq for exact::funding::FundingStep}]
-    Source: 'exact/src/funding.rs', lines 147:16-147:25 -/
+    Source: 'exact/src/funding.rs', lines 171:16-171:25 -/
 @[reducible]
 def funding.FundingStep.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq funding.FundingStep := {
 }
 
 /-- [exact::funding::{impl core::cmp::Eq for exact::funding::FundingStep}::assert_fields_are_eq]:
-    Source: 'exact/src/funding.rs', lines 147:27-147:29
+    Source: 'exact/src/funding.rs', lines 171:27-171:29
     Visibility: public -/
 def funding.FundingStep.Insts.CoreCmpEq.assert_fields_are_eq
   (self : funding.FundingStep) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::funding::{impl core::cmp::Eq for exact::funding::FundingStep}]
-    Source: 'exact/src/funding.rs', lines 147:27-147:29 -/
+    Source: 'exact/src/funding.rs', lines 171:27-171:29 -/
 @[reducible]
 def funding.FundingStep.Insts.CoreCmpEq : core.cmp.Eq funding.FundingStep := {
   partialEqInst := funding.FundingStep.Insts.CoreCmpPartialEqFundingStep
@@ -5502,7 +5527,7 @@ def funding.FundingStep.Insts.CoreCmpEq : core.cmp.Eq funding.FundingStep := {
 }
 
 /-- [exact::funding::{impl core::clone::Clone for exact::funding::PrefixFundingVerdict}::clone]:
-    Source: 'exact/src/funding.rs', lines 157:9-157:14
+    Source: 'exact/src/funding.rs', lines 181:9-181:14
     Visibility: public -/
 def funding.PrefixFundingVerdict.Insts.CoreCloneClone.clone
   (self : funding.PrefixFundingVerdict) :
@@ -5528,7 +5553,7 @@ def funding.PrefixFundingVerdict.Insts.CoreCloneClone.clone
     ok (funding.PrefixFundingVerdict.RefusedPrefixCashDeficit q)
 
 /-- Trait implementation: [exact::funding::{impl core::clone::Clone for exact::funding::PrefixFundingVerdict}]
-    Source: 'exact/src/funding.rs', lines 157:9-157:14 -/
+    Source: 'exact/src/funding.rs', lines 181:9-181:14 -/
 @[reducible]
 def funding.PrefixFundingVerdict.Insts.CoreCloneClone : core.clone.Clone
   funding.PrefixFundingVerdict := {
@@ -5536,7 +5561,7 @@ def funding.PrefixFundingVerdict.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::funding::{impl core::cmp::PartialEq<exact::funding::PrefixFundingVerdict> for exact::funding::PrefixFundingVerdict}::eq]:
-    Source: 'exact/src/funding.rs', lines 157:16-157:25
+    Source: 'exact/src/funding.rs', lines 181:16-181:25
     Visibility: public -/
 def funding.PrefixFundingVerdict.Insts.CoreCmpPartialEqPrefixFundingVerdict.eq
   (self : funding.PrefixFundingVerdict) (other : funding.PrefixFundingVerdict)
@@ -5587,7 +5612,7 @@ def funding.PrefixFundingVerdict.Insts.CoreCmpPartialEqPrefixFundingVerdict.eq
   else ok false
 
 /-- Trait implementation: [exact::funding::{impl core::cmp::PartialEq<exact::funding::PrefixFundingVerdict> for exact::funding::PrefixFundingVerdict}]
-    Source: 'exact/src/funding.rs', lines 157:16-157:25 -/
+    Source: 'exact/src/funding.rs', lines 181:16-181:25 -/
 @[reducible]
 def funding.PrefixFundingVerdict.Insts.CoreCmpPartialEqPrefixFundingVerdict :
   core.cmp.PartialEq funding.PrefixFundingVerdict funding.PrefixFundingVerdict
@@ -5597,21 +5622,21 @@ def funding.PrefixFundingVerdict.Insts.CoreCmpPartialEqPrefixFundingVerdict :
 }
 
 /-- Trait implementation: [exact::funding::{impl core::marker::StructuralPartialEq for exact::funding::PrefixFundingVerdict}]
-    Source: 'exact/src/funding.rs', lines 157:16-157:25 -/
+    Source: 'exact/src/funding.rs', lines 181:16-181:25 -/
 @[reducible]
 def funding.PrefixFundingVerdict.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq funding.PrefixFundingVerdict := {
 }
 
 /-- [exact::funding::{impl core::cmp::Eq for exact::funding::PrefixFundingVerdict}::assert_fields_are_eq]:
-    Source: 'exact/src/funding.rs', lines 157:27-157:29
+    Source: 'exact/src/funding.rs', lines 181:27-181:29
     Visibility: public -/
 def funding.PrefixFundingVerdict.Insts.CoreCmpEq.assert_fields_are_eq
   (self : funding.PrefixFundingVerdict) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::funding::{impl core::cmp::Eq for exact::funding::PrefixFundingVerdict}]
-    Source: 'exact/src/funding.rs', lines 157:27-157:29 -/
+    Source: 'exact/src/funding.rs', lines 181:27-181:29 -/
 @[reducible]
 def funding.PrefixFundingVerdict.Insts.CoreCmpEq : core.cmp.Eq
   funding.PrefixFundingVerdict := {
@@ -5622,7 +5647,7 @@ def funding.PrefixFundingVerdict.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::funding::q_le]:
-    Source: 'exact/src/funding.rs', lines 175:0-180:1 -/
+    Source: 'exact/src/funding.rs', lines 199:0-204:1 -/
 def funding.q_le (a : num.Q) (b : num.Q) : Result Bool := do
   let c ← num.Q.compare a b
   match c with
@@ -5631,7 +5656,7 @@ def funding.q_le (a : num.Q) (b : num.Q) : Result Bool := do
   | num.Cmp.Greater => ok false
 
 /-- [exact::funding::check_prefix_funded]:
-    Source: 'exact/src/funding.rs', lines 185:0-216:1
+    Source: 'exact/src/funding.rs', lines 209:0-240:1
     Visibility: public -/
 def funding.check_prefix_funded
   (free_cash : num.Q) (step : funding.FundingStep) :
@@ -5713,7 +5738,7 @@ def funding.check_prefix_funded
     else ok funding.PrefixFundingVerdict.RefusedInvalidPrice
 
 /-- [exact::funding::{impl core::clone::Clone for exact::funding::SequenceFundingVerdict}::clone]:
-    Source: 'exact/src/funding.rs', lines 219:9-219:14
+    Source: 'exact/src/funding.rs', lines 243:9-243:14
     Visibility: public -/
 def funding.SequenceFundingVerdict.Insts.CoreCloneClone.clone
   (self : funding.SequenceFundingVerdict) :
@@ -5732,7 +5757,7 @@ def funding.SequenceFundingVerdict.Insts.CoreCloneClone.clone
     ok (funding.SequenceFundingVerdict.RefusedAtLeg i pfv)
 
 /-- Trait implementation: [exact::funding::{impl core::clone::Clone for exact::funding::SequenceFundingVerdict}]
-    Source: 'exact/src/funding.rs', lines 219:9-219:14 -/
+    Source: 'exact/src/funding.rs', lines 243:9-243:14 -/
 @[reducible]
 def funding.SequenceFundingVerdict.Insts.CoreCloneClone : core.clone.Clone
   funding.SequenceFundingVerdict := {
@@ -5740,7 +5765,7 @@ def funding.SequenceFundingVerdict.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::funding::{impl core::cmp::PartialEq<exact::funding::SequenceFundingVerdict> for exact::funding::SequenceFundingVerdict}::eq]:
-    Source: 'exact/src/funding.rs', lines 219:16-219:25
+    Source: 'exact/src/funding.rs', lines 243:16-243:25
     Visibility: public -/
 def
   funding.SequenceFundingVerdict.Insts.CoreCmpPartialEqSequenceFundingVerdict.eq
@@ -5780,7 +5805,7 @@ def
   else ok false
 
 /-- Trait implementation: [exact::funding::{impl core::cmp::PartialEq<exact::funding::SequenceFundingVerdict> for exact::funding::SequenceFundingVerdict}]
-    Source: 'exact/src/funding.rs', lines 219:16-219:25 -/
+    Source: 'exact/src/funding.rs', lines 243:16-243:25 -/
 @[reducible]
 def funding.SequenceFundingVerdict.Insts.CoreCmpPartialEqSequenceFundingVerdict
   : core.cmp.PartialEq funding.SequenceFundingVerdict
@@ -5790,21 +5815,21 @@ def funding.SequenceFundingVerdict.Insts.CoreCmpPartialEqSequenceFundingVerdict
 }
 
 /-- Trait implementation: [exact::funding::{impl core::marker::StructuralPartialEq for exact::funding::SequenceFundingVerdict}]
-    Source: 'exact/src/funding.rs', lines 219:16-219:25 -/
+    Source: 'exact/src/funding.rs', lines 243:16-243:25 -/
 @[reducible]
 def funding.SequenceFundingVerdict.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq funding.SequenceFundingVerdict := {
 }
 
 /-- [exact::funding::{impl core::cmp::Eq for exact::funding::SequenceFundingVerdict}::assert_fields_are_eq]:
-    Source: 'exact/src/funding.rs', lines 219:27-219:29
+    Source: 'exact/src/funding.rs', lines 243:27-243:29
     Visibility: public -/
 def funding.SequenceFundingVerdict.Insts.CoreCmpEq.assert_fields_are_eq
   (self : funding.SequenceFundingVerdict) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::funding::{impl core::cmp::Eq for exact::funding::SequenceFundingVerdict}]
-    Source: 'exact/src/funding.rs', lines 219:27-219:29 -/
+    Source: 'exact/src/funding.rs', lines 243:27-243:29 -/
 @[reducible]
 def funding.SequenceFundingVerdict.Insts.CoreCmpEq : core.cmp.Eq
   funding.SequenceFundingVerdict := {
@@ -5815,7 +5840,7 @@ def funding.SequenceFundingVerdict.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- [exact::funding::check_sequence_prefix_funded]: loop body 0:
-    Source: 'exact/src/funding.rs', lines 242:4-272:1
+    Source: 'exact/src/funding.rs', lines 266:4-296:1
     Visibility: public -/
 @[rust_loop_body]
 def funding.check_sequence_prefix_funded_loop.body
@@ -5855,7 +5880,7 @@ def funding.check_sequence_prefix_funded_loop.body
       total_notional total_worst_loss))
 
 /-- [exact::funding::check_sequence_prefix_funded]: loop 0:
-    Source: 'exact/src/funding.rs', lines 242:4-272:1
+    Source: 'exact/src/funding.rs', lines 266:4-296:1
     Visibility: public -/
 @[rust_loop]
 def funding.check_sequence_prefix_funded_loop
@@ -5871,7 +5896,7 @@ def funding.check_sequence_prefix_funded_loop
     (cur_cash, total_notional, total_worst_loss, i, leg_index)
 
 /-- [exact::funding::check_sequence_prefix_funded]:
-    Source: 'exact/src/funding.rs', lines 233:0-272:1
+    Source: 'exact/src/funding.rs', lines 257:0-296:1
     Visibility: public -/
 def funding.check_sequence_prefix_funded
   (initial_free_cash : num.Q) (steps : Slice funding.FundingStep) :

@@ -119,10 +119,6 @@ impl CanonicalRows {
                 coeff: parse_decimal_q("0.0695")?,
                 quantum: q_cent,
             }),
-            "pmus_straight_taker_net_rebated" => Ok(FeeSchedule::QuadraticCappedBankers {
-                coeff: parse_decimal_q("0.02085")?,
-                quantum: q_cent,
-            }),
             "pmus_combo_maker" => Ok(FeeSchedule::QuadraticCappedBankers {
                 coeff: parse_decimal_q("0.03")?,
                 quantum: q_cent,

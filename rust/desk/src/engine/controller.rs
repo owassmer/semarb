@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant as MonoInstant};
 
 use dataset::clock::{ClockDomain, Instant, TimePrecision};
@@ -31,8 +32,8 @@ use crate::engine::ledger::{
     DeskLedger,
 };
 use crate::engine::live_order::{
-    dispatch_order_may_send, now_unix_ns, AuthorityGate, CertificateInputs, LiveSigners,
-    OrderProposal, TimeInForce,
+    dispatch_order_may_send, next_client_order_id, now_unix_ns, AuthorityGate, CertificateInputs,
+    LiveSigners, OrderProposal, TimeInForce,
 };
 use crate::engine::rows_loader::{parse_exact_rat_dec, CanonicalRows};
 
@@ -49,8 +50,9 @@ pub struct VenueTouch {
     pub best_ask_yes: String,
     pub best_ask_qty: String,
     pub maker_fee_rule: String,
+    pub maker_fee_multiplier: String,
     pub taker_fee_rule: String,
-    pub fee_multiplier: String,
+    pub taker_fee_multiplier: String,
 }
 
 /// Verified identical-payoff cross-venue contract pair (ONLY admitted when verbatim governing
@@ -121,18 +123,20 @@ pub fn verified_bundle_pinsker_d(bundle: &WeightBundle) -> Result<Q, String> {
     Err("WeightBundle carries no verified LikelihoodKlBallCertificate".to_owned())
 }
 
+/// Minimum required verified SHA-256 hex digest length for `rule_equivalence_digest`.
+pub const RULE_EQUIV_DIGEST_HEX_LEN: usize = 64;
+
 /// Evaluate a verbatim-identical cross-venue pair (`C(YES) = $1.00`, `C(NO) = $1.00` across both
 /// completed legs) for a **risk-budgeted** cross-venue maker-on-A + immediate-hedge-on-B plan.
 ///
-/// Honest Layer-0 classification (`sierra` review of `0f4e914`): because Leg 1 and Leg 2 execute
-/// across two separate venues non-atomically, an unhedged Leg-1 fill IS a reachable continuation.
-/// Therefore:
-/// 1. We verify positive completed-pair surplus via `check_certified_floor(&[qty, qty], total_cost,
+/// Honest Layer-0 classification (`sierra-prelive-0f4e914.md`):
+/// 1. Refuses empty or malformed `rule_equivalence_digest` (must be a 64-char SHA-256 hex digest
+///    binding the verbatim rulebook equivalence proof);
+/// 2. Enforces opposite-venue executable depth `>= max(min_opposite_depth, 5 * qty)`;
+/// 3. Verifies positive completed-pair surplus via `check_certified_floor(&[qty, qty], total_cost,
 ///    min_completed_pair_surplus)` as a necessary economic screen; AND
-/// 2. Each individual non-atomic leg carries `CertificateInputs::BinaryKlRiskBudget` (NEVER copying
-///    a two-leg completed `Certified` verdict onto a single unhedged leg!), verified at the write
-///    boundary against the opposite venue's implied fair probability, conservative `outer_d`
-///    uncertainty/adverse-selection radius, and FULL unhedged worst-case downside `max_downside_budget`!
+/// 4. Each individual non-atomic leg carries `CertificateInputs::BinaryKlRiskBudget` (Leg 1) or
+///    `CertificateInputs::CertifiedHedgeOfOpenLot` (Leg 2 verified against confirmed Leg-1 fill!).
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_certified_cross_venue_pair(
     pair: &VerbatimIdenticalPair,
@@ -141,8 +145,18 @@ pub fn evaluate_certified_cross_venue_pair(
     min_completed_pair_surplus_usd: &Q,
     legging_uncertainty_d: &Q,
     max_unhedged_downside_usd: &Q,
+    min_opposite_depth: &Q,
+    pmus_maker_only: bool,
     order_seq: u64,
 ) -> Result<Option<CertifiedCrossVenuePlan>, String> {
+    if pair.rule_equivalence_digest.len() != RULE_EQUIV_DIGEST_HEX_LEN
+        || !pair
+            .rule_equivalence_digest
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+    {
+        return Ok(None);
+    }
     if !pair.coinbase_quiet_500ms {
         return Ok(None);
     }
@@ -151,13 +165,24 @@ pub fn evaluate_certified_cross_venue_pair(
     let ask_a = parse_decimal_q(&pair.venue_a.best_ask_yes)?;
     let bid_b = parse_decimal_q(&pair.venue_b.best_bid_yes)?;
     let ask_b = parse_decimal_q(&pair.venue_b.best_ask_yes)?;
+    let bid_qty_a = parse_decimal_q(&pair.venue_a.best_bid_qty)?;
+    let ask_qty_a = parse_decimal_q(&pair.venue_a.best_ask_qty)?;
+    let bid_qty_b = parse_decimal_q(&pair.venue_b.best_bid_qty)?;
+    let ask_qty_b = parse_decimal_q(&pair.venue_b.best_ask_qty)?;
+    let five_qty = qty.mul(&parse_decimal_q("5")?);
+    let required_depth = match min_opposite_depth.compare(&five_qty) {
+        Cmp::Greater | Cmp::Equal => min_opposite_depth.clone(),
+        Cmp::Less => five_qty,
+    };
 
-    let mult_a = parse_decimal_q(&pair.venue_a.fee_multiplier)?;
-    let mult_b = parse_decimal_q(&pair.venue_b.fee_multiplier)?;
-    let maker_sched_a = rows.fee_schedule(&pair.venue_a.maker_fee_rule, &mult_a)?;
-    let taker_sched_b = rows.fee_schedule(&pair.venue_b.taker_fee_rule, &mult_b)?;
-    let maker_sched_b = rows.fee_schedule(&pair.venue_b.maker_fee_rule, &mult_b)?;
-    let taker_sched_a = rows.fee_schedule(&pair.venue_a.taker_fee_rule, &mult_a)?;
+    let m_mult_a = parse_decimal_q(&pair.venue_a.maker_fee_multiplier)?;
+    let t_mult_a = parse_decimal_q(&pair.venue_a.taker_fee_multiplier)?;
+    let m_mult_b = parse_decimal_q(&pair.venue_b.maker_fee_multiplier)?;
+    let t_mult_b = parse_decimal_q(&pair.venue_b.taker_fee_multiplier)?;
+    let maker_sched_a = rows.fee_schedule(&pair.venue_a.maker_fee_rule, &m_mult_a)?;
+    let taker_sched_b = rows.fee_schedule(&pair.venue_b.taker_fee_rule, &t_mult_b)?;
+    let maker_sched_b = rows.fee_schedule(&pair.venue_b.maker_fee_rule, &m_mult_b)?;
+    let taker_sched_a = rows.fee_schedule(&pair.venue_a.taker_fee_rule, &t_mult_a)?;
 
     struct PairCandidate<'a> {
         m_venue: &'a VenueTouch,
@@ -167,6 +192,7 @@ pub fn evaluate_certified_cross_venue_pair(
         h_venue: &'a VenueTouch,
         h_side: Side,
         h_px: Q,
+        h_depth: Q,
         h_sched: FeeSchedule,
         /// Implied fair probability of YES from the opposite venue's executable hedge quote.
         opp_implied_yes: Q,
@@ -181,6 +207,7 @@ pub fn evaluate_certified_cross_venue_pair(
             h_venue: &pair.venue_b,
             h_side: Side::Sell,
             h_px: bid_b.clone(),
+            h_depth: bid_qty_b,
             h_sched: taker_sched_b.clone(),
             opp_implied_yes: bid_b.clone(),
         },
@@ -192,6 +219,7 @@ pub fn evaluate_certified_cross_venue_pair(
             h_venue: &pair.venue_b,
             h_side: Side::Buy,
             h_px: ask_b.clone(),
+            h_depth: ask_qty_b,
             h_sched: taker_sched_b,
             opp_implied_yes: ask_b.clone(),
         },
@@ -203,6 +231,7 @@ pub fn evaluate_certified_cross_venue_pair(
             h_venue: &pair.venue_a,
             h_side: Side::Sell,
             h_px: bid_a.clone(),
+            h_depth: bid_qty_a,
             h_sched: taker_sched_a.clone(),
             opp_implied_yes: bid_a,
         },
@@ -214,6 +243,7 @@ pub fn evaluate_certified_cross_venue_pair(
             h_venue: &pair.venue_a,
             h_side: Side::Buy,
             h_px: ask_a.clone(),
+            h_depth: ask_qty_a,
             h_sched: taker_sched_a,
             opp_implied_yes: ask_a,
         },
@@ -222,6 +252,12 @@ pub fn evaluate_certified_cross_venue_pair(
     let mut best_plan: Option<CertifiedCrossVenuePlan> = None;
 
     for (idx, c) in candidates.into_iter().enumerate() {
+        if pmus_maker_only && c.m_venue.venue != "pmus" {
+            continue;
+        }
+        if matches!(c.h_depth.compare(&required_depth), Cmp::Less) {
+            continue;
+        }
         let (m_venue, m_side, m_px, m_sched, h_venue, h_side, h_px, h_sched, opp_yes) = (
             c.m_venue,
             c.m_side,
@@ -284,7 +320,7 @@ pub fn evaluate_certified_cross_venue_pair(
                 ),
             };
             if dominates {
-                let maker_id = format!("semarb-xvm-{order_seq}-{idx}");
+                let maker_id = next_client_order_id(&format!("semarb-xvm-{order_seq}-{idx}"));
                 let maker_leg = OrderProposal {
                     client_order_id: maker_id.clone(),
                     account_key: m_venue.account_key.clone(),
@@ -317,7 +353,7 @@ pub fn evaluate_certified_cross_venue_pair(
                 // both worlds `{YES, NO}` against `prior_cost + leg2_cost` (verified right inside
                 // `MaySend` via `CertifiedHedgeOfOpenLot`!).
                 let hedge_leg = OrderProposal {
-                    client_order_id: format!("semarb-xvh-{order_seq}-{idx}"),
+                    client_order_id: next_client_order_id(&format!("semarb-xvh-{order_seq}-{idx}")),
                     account_key: h_venue.account_key.clone(),
                     route_key: format!("{}:{}", h_venue.venue, h_venue.protocol),
                     protocol: h_venue.protocol.clone(),
@@ -398,7 +434,7 @@ pub fn evaluate_zstar_risk_budgeted_quote(
         }
     };
 
-    let mult = parse_decimal_q(&touch.fee_multiplier)?;
+    let mult = parse_decimal_q(&touch.maker_fee_multiplier)?;
     let maker_sched = rows.fee_schedule(&touch.maker_fee_rule, &mult)?;
     let bid_px = parse_decimal_q(&touch.best_bid_yes)?;
     let ask_px = parse_decimal_q(&touch.best_ask_yes)?;
@@ -422,7 +458,7 @@ pub fn evaluate_zstar_risk_budgeted_quote(
         );
         if matches!(verdict, CheckerVerdict::RiskBudgetedEstablished { .. }) {
             let proposal = OrderProposal {
-                client_order_id: format!("semarb-zrb-{order_seq}-{tag}"),
+                client_order_id: next_client_order_id(&format!("semarb-zrb-{order_seq}-{tag}")),
                 account_key: touch.account_key.clone(),
                 route_key: format!("{}:{}", touch.venue, touch.protocol),
                 protocol: touch.protocol.clone(),
@@ -670,8 +706,9 @@ pub fn run_cross_venue_cycle(
         );
         seq_counter += 1;
 
-        let legg_d = parse_decimal_q("0.01")?;
-        let max_down = parse_decimal_q("10.00")?;
+        let legg_d = parse_decimal_q("0.005")?;
+        let max_down = parse_decimal_q("5.00")?;
+        let min_opp_depth = parse_decimal_q("50")?;
         if let Some(plan) = evaluate_certified_cross_venue_pair(
             pair,
             rows,
@@ -679,6 +716,8 @@ pub fn run_cross_venue_cycle(
             min_certified_floor_usd,
             &legg_d,
             &max_down,
+            &min_opp_depth,
+            true,
             seq_counter,
         )? {
             let dispatch_utc_ns = now_unix_ns();
@@ -725,11 +764,13 @@ pub fn hex32(digest: Digest) -> String {
     s
 }
 
-/// Build a canonical monotonic + wall-clock `Stamp` closure for `tape::receipt::Receipt`.
+/// Build a canonical true-monotonic + wall-clock `Stamp` closure for `tape::receipt::Receipt`.
 pub fn make_system_clock() -> Clock {
-    std::sync::Arc::new(|| Stamp {
+    static MONO_ANCHOR: OnceLock<MonoInstant> = OnceLock::new();
+    let anchor = *MONO_ANCHOR.get_or_init(MonoInstant::now);
+    std::sync::Arc::new(move || Stamp {
         wall_ns: now_unix_ns(),
-        monotonic_ns: now_unix_ns(),
+        monotonic_ns: u64::try_from(anchor.elapsed().as_nanos()).expect("uptime ns fits u64"),
     })
 }
 

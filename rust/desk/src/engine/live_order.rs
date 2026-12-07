@@ -16,9 +16,10 @@
 //!    records the exact serialized `desk/order_intent` frame onto `tape::receipt::Receipt` and
 //!    calls `receipt.sync()` BEFORE any live HTTP `POST` hits the TLS socket.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use exact::authority::{
@@ -49,6 +50,14 @@ pub const HARD_OVERNIGHT_EXPOSURE_CAP_USD: &str = "20.00";
 pub const EXPECTED_PRINCIPAL: &str = "owen.principal";
 /// Conservative host wall-clock uncertainty bucket (1 second) for whole-bucket mandate window checks.
 pub const CLOCK_UNCERTAINTY_NS: u64 = 1_000_000_000;
+
+static CLIENT_ORDER_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Generate a globally unique client order ID across restarts (`prefix-unix_ns-pid-seq`).
+pub fn next_client_order_id(prefix: &str) -> String {
+    let seq = CLIENT_ORDER_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{}-{}-{seq}", now_unix_ns(), std::process::id())
+}
 
 /// Deterministic 64-bit domain-separated key hash for mapping string IDs into `exact::authority`
 /// `u64` identifiers without strings inside `#![no_std]` `exact`.
@@ -337,9 +346,14 @@ impl AuthorityGate {
         Ok(seq.0)
     }
 
-    /// Replay every marked `desk/order_intent` and `desk/stop_instruction` from an existing tape
-    /// directory BEFORE opening for live dispatch so cumulative `$20.00` worst-case loss, attempt
-    /// counts, and stops survive crashes and restarts with zero amnesia!
+    /// Replay every marked `desk/order_intent`, `desk/order_ack`, `desk/order_rejected_definite`,
+    /// `desk/order_terminal`, and `desk/stop_instruction` from an existing tape directory BEFORE
+    /// dispatching so cumulative `$20.00` worst-case loss, attempt counts, stops, AND unresolved
+    /// live sends survive crashes and restarts with zero amnesia!
+    ///
+    /// If ANY `live: true` intent lacks an ack/reject/terminal record on tape (e.g. crash mid-POST),
+    /// automatically activates a global `StopInstruction("unresolved-restart-intent")` so NO new
+    /// live orders can dispatch until reconciled against the venue!
     pub fn recover_from_tape(&mut self, tape_dir: &Path) -> Result<(u64, u64), String> {
         if !tape_dir.exists() {
             return Ok((0, 0));
@@ -347,69 +361,103 @@ impl AuthorityGate {
         let mut reader = TapeReader::open(tape_dir);
         let mut recovered_intents: u64 = 0;
         let mut recovered_stops: u64 = 0;
+        let mut unresolved_live_coids: BTreeSet<String> = BTreeSet::new();
+        let mut max_seq_seen: u64 = 0;
         loop {
             match reader
                 .next_item()
                 .map_err(|e| format!("tape recovery fault on {}: {e}", tape_dir.display()))?
             {
-                TapeNext::Record(rec) => match &rec.what {
-                    What::Sent { stream, frame } => {
-                        let is_intent = match reader.stream(*stream) {
-                            Some(s) => s.channel == "desk/order_intent",
-                            None => false,
-                        };
-                        if is_intent {
-                            let val: serde_json::Value = serde_json::from_slice(&frame.bytes)
-                                .map_err(|e| format!("parse recovered desk/order_intent: {e}"))?;
-                            let mid = val
-                                .get("mandate_id_hash")
-                                .and_then(serde_json::Value::as_u64)
-                                .ok_or_else(|| "recovered intent missing mandate_id_hash".to_owned())?;
-                            let wl_s = val
-                                .get("worst_loss_usd")
-                                .and_then(serde_json::Value::as_str)
-                                .ok_or_else(|| "recovered intent missing worst_loss_usd".to_owned())?;
-                            let wl = parse_decimal_q(wl_s)?;
-                            self.record_consumption(mid, &wl);
-                            recovered_intents += 1;
-                        }
-                    }
-                    What::Stated { channel, bytes, .. } if channel == "desk/stop_instruction" => {
-                        let val: serde_json::Value = serde_json::from_slice(bytes)
-                            .map_err(|e| format!("parse recovered desk/stop_instruction: {e}"))?;
-                        let label = val
-                            .get("stop_id")
-                            .and_then(serde_json::Value::as_str)
-                            .ok_or_else(|| "recovered stop missing stop_id".to_owned())?;
-                        let scope_str = val
-                            .get("scope")
-                            .and_then(serde_json::Value::as_str)
-                            .ok_or_else(|| "recovered stop missing scope".to_owned())?;
-                        let scope = if scope_str == "allAccounts" {
-                            StopScope::AllAccounts
-                        } else {
-                            StopScope::Account {
-                                account_id: key_id("account", scope_str),
+                TapeNext::Record(rec) => {
+                    max_seq_seen = max_seq_seen.max(rec.seq.0);
+                    match &rec.what {
+                        What::Sent { stream, frame } => {
+                            let is_intent = match reader.stream(*stream) {
+                                Some(s) => s.channel == "desk/order_intent",
+                                None => false,
+                            };
+                            if is_intent {
+                                let val: serde_json::Value = serde_json::from_slice(&frame.bytes)
+                                    .map_err(|e| format!("parse recovered desk/order_intent: {e}"))?;
+                                let mid = val
+                                    .get("mandate_id_hash")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .ok_or_else(|| "recovered intent missing mandate_id_hash".to_owned())?;
+                                let wl_s = val
+                                    .get("worst_loss_usd")
+                                    .and_then(serde_json::Value::as_str)
+                                    .ok_or_else(|| "recovered intent missing worst_loss_usd".to_owned())?;
+                                let wl = parse_decimal_q(wl_s)?;
+                                self.record_consumption(mid, &wl);
+                                recovered_intents += 1;
+                                if val.get("live").and_then(serde_json::Value::as_bool) == Some(true) {
+                                    if let Some(coid) = val
+                                        .get("client_order_id")
+                                        .and_then(serde_json::Value::as_str)
+                                    {
+                                        unresolved_live_coids.insert(coid.to_owned());
+                                    }
+                                }
                             }
-                        };
-                        self.stops.push(StopInstruction {
-                            stop_id: key_id("stop", label),
-                            issuer_id: self.principal_id,
-                            issued_at_cut: rec.seq.0,
-                            scope,
-                        });
-                        recovered_stops += 1;
+                        }
+                        What::Stated { channel, bytes, .. }
+                            if channel == "desk/order_ack"
+                                || channel == "desk/order_rejected_definite"
+                                || channel == "desk/order_rejected_4xx"
+                                || channel == "desk/order_terminal" =>
+                        {
+                            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) {
+                                if let Some(coid) = val
+                                    .get("client_order_id")
+                                    .and_then(serde_json::Value::as_str)
+                                {
+                                    unresolved_live_coids.remove(coid);
+                                }
+                            }
+                        }
+                        What::Stated { channel, bytes, .. }
+                            if channel == "desk/stop_instruction" =>
+                        {
+                            let val: serde_json::Value = serde_json::from_slice(bytes)
+                                .map_err(|e| format!("parse recovered desk/stop_instruction: {e}"))?;
+                            let label = val
+                                .get("stop_id")
+                                .and_then(serde_json::Value::as_str)
+                                .ok_or_else(|| "recovered stop missing stop_id".to_owned())?;
+                            let scope_str = val
+                                .get("scope")
+                                .and_then(serde_json::Value::as_str)
+                                .ok_or_else(|| "recovered stop missing scope".to_owned())?;
+                            let scope = if scope_str == "allAccounts" {
+                                StopScope::AllAccounts
+                            } else {
+                                StopScope::Account {
+                                    account_id: key_id("account", scope_str),
+                                }
+                            };
+                            self.stops.push(StopInstruction {
+                                stop_id: key_id("stop", label),
+                                issuer_id: self.principal_id,
+                                issued_at_cut: rec.seq.0,
+                                scope,
+                            });
+                            recovered_stops += 1;
+                        }
+                        What::Began(_)
+                        | What::Stopped { .. }
+                        | What::Opened(_)
+                        | What::Ended { .. }
+                        | What::Received { .. }
+                        | What::Stated { .. } => {}
                     }
-                    What::Began(_)
-                    | What::Stopped { .. }
-                    | What::Opened(_)
-                    | What::Ended { .. }
-                    | What::Received { .. }
-                    | What::Stated { .. } => {}
-                },
+                }
                 TapeNext::Marked { .. } => {}
                 TapeNext::End(_) => break,
             }
+        }
+        if !unresolved_live_coids.is_empty() {
+            self.issue_global_stop("unresolved-restart-intent", max_seq_seen);
+            recovered_stops += 1;
         }
         Ok((recovered_intents, recovered_stops))
     }
@@ -481,6 +529,66 @@ impl AuthorityGate {
             &self.hard_cap_max_loss,
         )
     }
+
+    /// Authorize a risk-reducing cancellation (`step = "cancel_order"`) strictly through
+    /// `exact::authority::check_live_dispatch_authorized`, enforcing `principal_id`, covered
+    /// route/step scope, UTC validity window, and Rule 5.3(n)(vii) barred lineage (`pmus.rfq.live`)
+    /// while permitting zero-loss risk-reducing cancels even when a stop is active!
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize_cancel(
+        &self,
+        account_key: &str,
+        route_key: &str,
+        protocol: &str,
+        dispatch_cut: u64,
+        dispatch_utc_ns: u64,
+        lineage_classes: &[String],
+    ) -> AuthorityVerdict {
+        let act = ActScope::OrderOnRoute {
+            account_id: key_id("account", account_key),
+            route_id: key_id("route", route_key),
+            protocol_id: key_id("protocol", protocol),
+            step_id: key_id("step", "cancel_order"),
+        };
+        let act_lineage: Vec<u64> = lineage_classes
+            .iter()
+            .map(|c| key_id("lineage", c))
+            .collect();
+        let mut barred = Vec::new();
+        if protocol == "pmus.clob" {
+            barred.push(key_id("lineage", "pmus.rfq.live"));
+        }
+        let zero = Q::zero();
+        check_live_dispatch_authorized(
+            self.principal_id,
+            &self.mandates,
+            &[],
+            &[],
+            act,
+            dispatch_cut,
+            UtcBucket {
+                ticks_ns: dispatch_utc_ns,
+                step_ns: CLOCK_UNCERTAINTY_NS,
+            },
+            &zero,
+            &zero,
+            &ClaimBasis::Certified,
+            &act_lineage,
+            &barred,
+            &self.hard_cap_max_loss,
+        )
+    }
+}
+
+/// Verified cancellation request routed exclusively through `dispatch_cancel_may_send`.
+#[derive(Clone, Debug)]
+pub struct CancelRequest {
+    pub account_key: String,
+    pub route_key: String,
+    pub protocol: String,
+    pub venue_order_id: String,
+    pub instrument_id: String,
+    pub lineage_classes: Vec<String>,
 }
 
 /// Concrete time-in-force mode for live/paper orders.
@@ -603,9 +711,14 @@ pub fn build_kalshi_v2_order_json(
 }
 
 /// Build verified Polymarket US V2 `POST /v2/orders` JSON payload.
+/// Strictly requires EXACT grid representation (`limit_price` exact at 4dp, `qty` exact at 6dp —
+/// ZERO silent truncation!) and rejects unsupported `reduce_only == true` instead of omitting it.
 pub fn build_pmus_v2_order_json(prop: &OrderProposal) -> Result<String, String> {
     if prop.post_only && prop.time_in_force != TimeInForce::Gtc {
         return Err("PMUS post_only requires GTC".to_owned());
+    }
+    if prop.reduce_only {
+        return Err("PMUS /v2/orders does not support reduce_only flag".to_owned());
     }
     let side_str = match prop.side {
         Side::Buy => "BID",
@@ -615,6 +728,10 @@ pub fn build_pmus_v2_order_json(prop: &OrderProposal) -> Result<String, String> 
         TimeInForce::Gtc => "TIME_IN_FORCE_GOOD_TILL_CANCEL",
         TimeInForce::Ioc => "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
     };
+    let _ = format_decimal_q(&prop.qty, 6, true)
+        .map_err(|e| format!("PMUS qty off 6dp grid: {e}"))?;
+    let _ = format_decimal_q(&prop.limit_price, 4, true)
+        .map_err(|e| format!("PMUS limit_price off 4dp grid: {e}"))?;
     let qty_str = format_decimal_q_trimmed(&prop.qty, 6)?;
     let price_str = format_decimal_q_trimmed(&prop.limit_price, 4)?;
     let payload = serde_json::json!({
@@ -629,6 +746,23 @@ pub fn build_pmus_v2_order_json(prop: &OrderProposal) -> Result<String, String> 
         "post_only": prop.post_only
     });
     serde_json::to_string(&payload).map_err(|e| format!("serialize pmus payload: {e}"))
+}
+
+/// Enforce strict 1:1 binding between `account_key`, `protocol`, and Kalshi `exchange_index`
+/// so a Shard-2 balance can NEVER fund a Shard-1 wire order (`sierra-prelive-0f4e914.md` §2).
+pub fn validate_account_route_binding(prop: &OrderProposal) -> Result<(), String> {
+    match (
+        prop.account_key.as_str(),
+        prop.protocol.as_str(),
+        prop.exchange_index,
+    ) {
+        ("kalshi:shard2", "kalshi.clob", Some(2)) => Ok(()),
+        ("kalshi:shard1", "kalshi.clob", Some(1)) => Ok(()),
+        ("pmus:retail", "pmus.clob", None) => Ok(()),
+        (acct, proto, ex) => Err(format!(
+            "MaySend refused: account/protocol/exchange_index mismatch ({acct:?}, {proto:?}, {ex:?})"
+        )),
+    }
 }
 
 /// Credentials held strictly inside the signed HTTP execution boundary.
@@ -849,9 +983,8 @@ impl LiveSigners {
         Ok(resp)
     }
 
-    /// Cancel an open Kalshi order (`DELETE /trade-api/v2/portfolio/events/orders/{order_id}`)
-    /// after committing a durable `desk/cancel_intent` + `receipt.sync()`.
-    pub fn cancel_kalshi_order(
+    /// Cancel an open Kalshi order (private: MUST ONLY be invoked via `dispatch_cancel_may_send`!).
+    fn cancel_kalshi_order(
         &self,
         receipt: &Receipt,
         clock: Clock,
@@ -865,9 +998,8 @@ impl LiveSigners {
         self.signed_write(receipt, clock, "kalshi", "DELETE", &path, "", None)
     }
 
-    /// Cancel an open Polymarket US order (`POST /v1/order/{order_id}/cancel`)
-    /// after committing a durable `desk/cancel_intent` + `receipt.sync()`.
-    pub fn cancel_pmus_order(
+    /// Cancel an open Polymarket US order (private: MUST ONLY be invoked via `dispatch_cancel_may_send`!).
+    fn cancel_pmus_order(
         &self,
         receipt: &Receipt,
         clock: Clock,
@@ -908,13 +1040,108 @@ impl LiveSigners {
     }
 }
 
+/// The single audited `MaySend` gate for cancellations (`step = "cancel_order"`), routing EVERY
+/// live or paper cancel through `exact::authority` (including Rule 5.3(n)(vii) barred lineage!)
+/// before committing `desk/cancel_intent` + `receipt.sync()` + wire cancel.
+pub fn dispatch_cancel_may_send(
+    req: &CancelRequest,
+    gate: &AuthorityGate,
+    receipt: &Receipt,
+    clock: Clock,
+    dispatch_utc_ns: u64,
+    live_signers: Option<&LiveSigners>,
+) -> Result<Option<u16>, String> {
+    let dispatch_cut = receipt.next_seq().0;
+    match gate.authorize_cancel(
+        &req.account_key,
+        &req.route_key,
+        &req.protocol,
+        dispatch_cut,
+        dispatch_utc_ns,
+        &req.lineage_classes,
+    ) {
+        AuthorityVerdict::AuthorizedLive { .. } | AuthorityVerdict::AuthorizedRecovery { .. } => {}
+        AuthorityVerdict::RefusedBarredLineage => {
+            return Err("CancelMaySend refused: Rule 5.3(n)(vii) barred lineage".to_owned());
+        }
+        AuthorityVerdict::RefusedNoMatchingMandate => {
+            return Err("CancelMaySend refused: no matching cancel_order mandate".to_owned());
+        }
+        AuthorityVerdict::RefusedOutsideTimeWindow => {
+            return Err("CancelMaySend refused: cancel UTC bucket outside mandate window".to_owned());
+        }
+        AuthorityVerdict::RefusedInvalidBounds
+        | AuthorityVerdict::RefusedStopped
+        | AuthorityVerdict::RefusedAttemptsExhausted
+        | AuthorityVerdict::RefusedNotionalExceeded
+        | AuthorityVerdict::RefusedLossCapExceeded
+        | AuthorityVerdict::RefusedRiskBudgetUnauthorized => {
+            return Err("CancelMaySend refused by exact::authority".to_owned());
+        }
+    }
+    match live_signers {
+        None => {
+            let stream = receipt
+                .open(
+                    "semarb.desk",
+                    "desk/cancel_intent",
+                    "local/authority",
+                    &req.route_key,
+                    clock(),
+                )
+                .map_err(|e| format!("open paper cancel_intent stream: {e}"))?;
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "account_key": req.account_key,
+                "protocol": req.protocol,
+                "order_id": req.venue_order_id,
+                "instrument_id": req.instrument_id,
+                "live": false,
+            }))
+            .map_err(|e| format!("encode paper cancel_intent: {e}"))?;
+            stream
+                .sent(Frame { kind: 2, bytes }, clock())
+                .map_err(|e| format!("write paper cancel_intent: {e}"))?;
+            let _ = stream.end(Why::Desk, clock());
+            receipt
+                .sync()
+                .map_err(|e| format!("sync paper cancel_intent: {e}"))?;
+            Ok(None)
+        }
+        Some(signers) => {
+            let resp = match req.protocol.as_str() {
+                "kalshi.clob" => signers.cancel_kalshi_order(
+                    receipt,
+                    clock,
+                    &req.venue_order_id,
+                    &req.instrument_id,
+                )?,
+                "pmus.clob" => signers.cancel_pmus_order(
+                    receipt,
+                    clock,
+                    &req.venue_order_id,
+                    &req.instrument_id,
+                )?,
+                other => return Err(format!("unsupported cancel protocol {other:?}")),
+            };
+            Ok(Some(resp.status))
+        }
+    }
+}
+
 /// The single audited `MaySend` gate + durable output-commit + live/paper dispatcher.
 ///
-/// Derives `dispatch_cut` DIRECTLY from `receipt.next_seq().0` (no synthetic caller cuts!),
-/// re-verifies `exact::funding`, `exact::certificate` (including verified `Filled` opposite lot
-/// lookup on hedges), and `exact::authority` right at the write boundary, commits durable
-/// `desk/order_intent` + `receipt.sync()` BEFORE any wire bytes, and handles live HTTP 4xx
-/// rejections vs HTTP 5xx / transport-timeout unknown-order stops honestly.
+/// Enforces EVERY invariant from `sierra-prelive-0f4e914.md`:
+/// 0. Normalizes & validates wire grid (`require_exact = true` on price/qty, no silent truncation,
+///    no omitted `reduce_only`, strict `account_key` <-> `protocol` <-> `exchange_index` binding)
+///    BEFORE funding, certificate, or authority!
+/// 1. Derives `dispatch_cut` DIRECTLY from `receipt.next_seq().0`.
+/// 2. Re-verifies `exact::funding` (including fractional-fill partition reserves), `exact::certificate`
+///    (including live `Filled` opposite lot checks), and `exact::authority` right at the write boundary.
+/// 3. Commits durable `desk/order_intent` + `receipt.sync()` BEFORE any wire bytes.
+/// 4. Re-checks UTC window immediately before live socket handoff.
+/// 5. Releases ledger reservation & `pending_hedge_qty` ONLY on definite non-side-effect rejections
+///    (`400, 401, 403, 404, 422`); treats `408, 409, 429, 5xx`, and transport errors as UNKNOWN
+///    and commits a durable global `StopInstruction` on tape until reconciled!
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_order_may_send(
     proposal: &OrderProposal,
@@ -926,6 +1153,34 @@ pub fn dispatch_order_may_send(
     live_signers: Option<&LiveSigners>,
 ) -> Result<DispatchOutcome, String> {
     let dispatch_cut = receipt.next_seq().0;
+
+    // 0. Validate strict account/protocol/exchange_index binding AND build exact normalized wire
+    //    payload BEFORE funding, certificate, and authority (zero silent truncation!).
+    validate_account_route_binding(proposal)?;
+    let (venue, path, body_json, idem_hdr) = match proposal.protocol.as_str() {
+        "kalshi.clob" => {
+            let ex_idx = proposal
+                .exchange_index
+                .ok_or_else(|| "Kalshi order requires verified exchange_index".to_owned())?;
+            let json = build_kalshi_v2_order_json(proposal, ex_idx)?;
+            (
+                "kalshi",
+                "/trade-api/v2/portfolio/events/orders",
+                json,
+                None,
+            )
+        }
+        "pmus.clob" => {
+            let json = build_pmus_v2_order_json(proposal)?;
+            (
+                "pmus",
+                "/v2/orders",
+                json,
+                Some(proposal.client_order_id.as_str()),
+            )
+        }
+        other => return Err(format!("unsupported live dispatch protocol {other:?}")),
+    };
 
     // 1. Exact-core prefix funding check FIRST (computes authoritative notional, worst_prefix_fee,
     //    and worst-case unhedged outlay `act_worst_loss` directly from `exact::funding`).
@@ -1125,32 +1380,7 @@ pub fn dispatch_order_may_send(
         }
     };
 
-    // 4. Build wire payload & commit durable `desk/order_intent` onto tape + `receipt.sync()` BEFORE wire!
-    let (venue, path, body_json, idem_hdr) = match proposal.protocol.as_str() {
-        "kalshi.clob" => {
-            let ex_idx = proposal
-                .exchange_index
-                .ok_or_else(|| "Kalshi order requires verified exchange_index".to_owned())?;
-            let json = build_kalshi_v2_order_json(proposal, ex_idx)?;
-            (
-                "kalshi",
-                "/trade-api/v2/portfolio/events/orders",
-                json,
-                None,
-            )
-        }
-        "pmus.clob" => {
-            let json = build_pmus_v2_order_json(proposal)?;
-            (
-                "pmus",
-                "/v2/orders",
-                json,
-                Some(proposal.client_order_id.as_str()),
-            )
-        }
-        other => return Err(format!("unsupported live dispatch protocol {other:?}")),
-    };
-
+    // 4. Commit durable `desk/order_intent` onto tape + `receipt.sync()` BEFORE wire!
     let intent_stream = receipt
         .open(
             "semarb.desk",
@@ -1193,7 +1423,7 @@ pub fn dispatch_order_may_send(
         .sync()
         .map_err(|e| format!("durable tape sync before wire send failed: {e}"))?;
 
-    // 5. Reserve cash on ledger & record mandate consumption immediately on durable commit.
+    // 5. Reserve cash on ledger & record pending hedge commitment + mandate consumption on commit.
     let reserved = ledger.reserve_order(
         proposal.client_order_id.clone(),
         &proposal.account_key,
@@ -1203,9 +1433,10 @@ pub fn dispatch_order_may_send(
         proposal.limit_price.clone(),
         proposal.qty.clone(),
         proposal.fee_schedule.clone(),
+        hedged_prior_lot.clone(),
     )?;
     if let Some(prior_id) = &hedged_prior_lot {
-        ledger.record_lot_hedged(prior_id, &proposal.qty)?;
+        ledger.record_lot_pending_hedge(prior_id, &proposal.qty)?;
     }
     gate.record_consumption(mandate_id, &reserved);
     ledger.verify_conservation()?;
@@ -1214,7 +1445,39 @@ pub fn dispatch_order_may_send(
     let (wire_status, wire_body, live_sent) = match live_signers {
         None => (None, None, false),
         Some(signers) => {
-            match signers.signed_write(receipt, clock.clone(), venue, "POST", path, &body_json, idem_hdr) {
+            // Re-verify UTC validity window right before socket handoff!
+            let handoff_utc_ns = now_unix_ns();
+            if !matches!(
+                gate.authorize_order(
+                    &proposal.account_key,
+                    &proposal.route_key,
+                    &proposal.protocol,
+                    &proposal.step,
+                    receipt.next_seq().0,
+                    handoff_utc_ns,
+                    &act_notional,
+                    &act_worst_loss,
+                    &claim_basis,
+                    &proposal.lineage_classes,
+                ),
+                AuthorityVerdict::AuthorizedLive { .. } | AuthorityVerdict::AuthorizedRecovery { .. }
+            ) {
+                let _ = ledger.cancel_unfilled_lot(&proposal.client_order_id);
+                ledger.verify_conservation()?;
+                return Err(format!(
+                    "MaySend aborted before wire send on {}: validity/stop changed during sync",
+                    proposal.client_order_id
+                ));
+            }
+            match signers.signed_write(
+                receipt,
+                clock.clone(),
+                venue,
+                "POST",
+                path,
+                &body_json,
+                idem_hdr,
+            ) {
                 Ok(resp) => {
                     let body_str = String::from_utf8_lossy(&resp.body).into_owned();
                     if (200..300).contains(&resp.status) {
@@ -1227,31 +1490,41 @@ pub fn dispatch_order_may_send(
                         let _ = receipt.state("desk/order_ack", ack_bytes, clock());
                         let _ = receipt.sync();
                         (Some(resp.status), Some(body_str), true)
-                    } else if (400..500).contains(&resp.status) {
-                        // Definite venue rejection with zero fill: record on tape, release ledger
-                        // reservation (keeping mandate usage conservative!), and return Err!
+                    } else if matches!(resp.status, 400 | 401 | 403 | 404 | 422) {
+                        // ONLY definite non-side-effect rejections release the ledger reservation
+                        // and pending_hedge_qty (408/409/429/5xx leave venue effect OPEN!).
                         let rej_bytes = serde_json::to_vec(&serde_json::json!({
                             "client_order_id": proposal.client_order_id,
                             "status": resp.status,
                             "body": body_str,
                         }))
-                        .map_err(|e| format!("encode order_rejected_4xx: {e}"))?;
-                        let _ = receipt.state("desk/order_rejected_4xx", rej_bytes, clock());
+                        .map_err(|e| format!("encode order_rejected_definite: {e}"))?;
+                        let _ = receipt.state("desk/order_rejected_definite", rej_bytes, clock());
                         let _ = receipt.sync();
                         let _ = ledger.cancel_unfilled_lot(&proposal.client_order_id);
                         ledger.verify_conservation()?;
                         return Err(format!(
-                            "venue rejected order {} with HTTP {}: {}",
+                            "venue definitely rejected order {} with HTTP {}: {}",
                             proposal.client_order_id, resp.status, body_str
                         ));
                     } else {
-                        // HTTP 5xx or unexpected status: outcome is UNKNOWN! Keep ledger reserved,
-                        // commit durable global stop on tape, and halt further dispatch!
+                        // HTTP 408 / 409 / 429 / 5xx / unexpected: outcome is UNKNOWN! Keep ledger
+                        // & pending_hedge_qty reserved, commit durable global stop, and halt!
+                        let unk_bytes = serde_json::to_vec(&serde_json::json!({
+                            "client_order_id": proposal.client_order_id,
+                            "status": resp.status,
+                            "body": body_str,
+                        }))
+                        .map_err(|e| format!("encode order_unknown: {e}"))?;
+                        let _ = receipt.state("desk/order_unknown", unk_bytes, clock());
                         let _ = gate.issue_global_stop_on_tape(
                             receipt,
                             clock,
-                            "venue-5xx-unknown-halt",
-                            &format!("order {} returned HTTP {}", proposal.client_order_id, resp.status),
+                            "venue-unknown-status-halt",
+                            &format!(
+                                "order {} returned ambiguous HTTP {}",
+                                proposal.client_order_id, resp.status
+                            ),
                         );
                         return Err(format!(
                             "UNKNOWN order outcome on {} (HTTP {}): global stop issued until reconciled",
@@ -1260,8 +1533,6 @@ pub fn dispatch_order_may_send(
                     }
                 }
                 Err(wire_err) => {
-                    // Transport timeout/disconnect: outcome is UNKNOWN! Keep ledger reserved,
-                    // commit durable global stop on tape, and halt further dispatch!
                     let _ = gate.issue_global_stop_on_tape(
                         receipt,
                         clock,
@@ -1289,7 +1560,8 @@ pub fn dispatch_order_may_send(
 
 /// Verify that `prior_lot_id` exists in `ledger.open_lots`, shares `proposal.settlement_group_id`,
 /// is on the opposite side, has confirmed `LotStatus::Filled { filled_qty }` with sufficient
-/// unhedged quantity for `proposal.qty`, and return its exact pro-rata prior cost.
+/// unhedged quantity (`filled_qty - filled_hedge_qty - pending_hedge_qty >= proposal.qty`),
+/// and return its exact pro-rata prior cost.
 fn verify_hedge_prior_lot(
     ledger: &DeskLedger,
     prior_lot_id: &str,
@@ -1319,7 +1591,10 @@ fn verify_hedge_prior_lot(
             ));
         }
     };
-    let next_hedged = prior.hedged_qty.add(&proposal.qty);
+    let next_hedged = prior
+        .filled_hedge_qty
+        .add(&prior.pending_hedge_qty)
+        .add(&proposal.qty);
     if matches!(next_hedged.compare(filled_qty), Cmp::Greater) {
         return Err(format!(
             "MaySend refused: hedge qty exceeds unhedged filled qty on prior lot {prior_lot_id:?}"

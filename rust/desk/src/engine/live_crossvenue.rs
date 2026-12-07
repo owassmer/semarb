@@ -26,7 +26,7 @@ use exact::funding::{
 };
 use exact::num::{Cmp, Q};
 use latent::bundle::WeightBundle;
-use latent::engine::{LatentEngine, PrimarySourceContext};
+use latent::engine::{LatentEngine, PrimarySourceContext, StrikeGeometry};
 use latent::query::{AnswerEnclosure, LatentAnswer, LatentQuery};
 use latent::state::LatentState;
 use serde::{Deserialize, Serialize};
@@ -36,16 +36,21 @@ use tape::receipt::{Clock, Receipt};
 use crate::engine::controller::{
     evaluate_certified_cross_venue_pair, hex32, ledger_from_balances, reconcile_live_balances,
     step_latent_trade_observation, step_latent_trade_observation_with_context, VenueTouch,
-    VerbatimIdenticalPair,
+    VerbatimIdenticalPair, RULE_EQUIV_DIGEST_HEX_LEN,
 };
 use crate::engine::ledger::{format_decimal_q_lossy, parse_decimal_q, DeskLedger};
 use crate::engine::live_order::{
-    dispatch_order_may_send, now_unix_ns, parse_rfc3339_utc_ns, AuthorityGate, CertificateInputs,
-    LiveSigners, OrderProposal, TimeInForce,
+    dispatch_cancel_may_send, dispatch_order_may_send, next_client_order_id, now_unix_ns,
+    parse_rfc3339_utc_ns, AuthorityGate, CancelRequest, CertificateInputs, LiveSigners,
+    OrderProposal, TimeInForce,
 };
 use crate::engine::rows_loader::CanonicalRows;
 
 pub const COINBASE_EXCHANGE_HOST: &str = "api.exchange.coinbase.com";
+/// Verified SHA-256 digest of `docs/local/audits/code-review/2026-12-07-crossvenue-legging-calibration.md`
+/// binding the 288/288 verbatim rulebook equivalence + 27-minute live empirical calibration.
+pub const VERBATIM_15M_CALIBRATION_SHA256: &str =
+    "92b13134514736669570f4c145ba60c99909d0290c9f149161f29ea09d24c53d";
 
 fn f64_to_f32_total(v: f64) -> f32 {
     match format!("{v:.6}").parse::<f32>() {
@@ -93,9 +98,13 @@ pub struct LiveCrossVenueConfig {
     pub maker_slippage_buffer_usd: String,
     pub legging_uncertainty_d: String,
     pub max_unhedged_downside_usd: String,
+    pub min_opposite_depth: String,
     pub coinbase_quiet_bps: f64,
     pub min_secs_to_close: u64,
     pub allow_maker_hedge: bool,
+    /// Calibrated per `2026-12-07-crossvenue-legging-calibration.md`: restrict maker-hedge to
+    /// upfront-cash-positive `PMUS Maker ($0) -> Kalshi Taker` (`+0.466c` @ 100ms, 0 depletions).
+    pub pmus_maker_only: bool,
 }
 
 impl Default for LiveCrossVenueConfig {
@@ -103,15 +112,17 @@ impl Default for LiveCrossVenueConfig {
         Self {
             live_mode: false,
             duration_secs: 180,
-            poll_interval_ms: 1_000,
+            poll_interval_ms: 250,
             order_qty: "5".to_owned(),
-            min_certified_floor_usd: "0.02".to_owned(),
+            min_certified_floor_usd: "0.025".to_owned(),
             maker_slippage_buffer_usd: "0.005".to_owned(),
-            legging_uncertainty_d: "0.01".to_owned(),
+            legging_uncertainty_d: "0.005".to_owned(),
             max_unhedged_downside_usd: "5.00".to_owned(),
-            coinbase_quiet_bps: 2.0,
-            min_secs_to_close: 120,
+            min_opposite_depth: "50".to_owned(),
+            coinbase_quiet_bps: 1.5,
+            min_secs_to_close: 300,
             allow_maker_hedge: true,
+            pmus_maker_only: true,
         }
     }
 }
@@ -356,10 +367,49 @@ struct ActiveMakerLeg {
     close_ns: u64,
 }
 
+/// Fetch authoritative Kalshi series fee multipliers `(maker_mult, taker_mult)` directly from
+/// `GET /trade-api/v2/series/{series}` (`sierra-prelive-0f4e914.md` §4/§6 — NEVER hardcode `"0"` for taker!).
+fn fetch_kalshi_series_fee_multipliers(
+    signers: &LiveSigners,
+    receipt: &Receipt,
+    clock: Clock,
+    series: &str,
+) -> Result<(String, String), String> {
+    let path = format!("/trade-api/v2/series/{series}");
+    let resp = signers.signed_get(receipt, clock, "kalshi", &path)?;
+    if resp.status != 200 {
+        return Err(format!("Kalshi series {series} returned HTTP {}", resp.status));
+    }
+    let val: Value =
+        serde_json::from_slice(&resp.body).map_err(|e| format!("parse kalshi series {series}: {e}"))?;
+    let s = val
+        .get("series")
+        .ok_or_else(|| format!("Kalshi series {series} missing `series` object"))?;
+    let fee_type = s
+        .get("fee_type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("Kalshi series {series} missing `fee_type`"))?;
+    let mult_str = match s.get("fee_multiplier") {
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::String(st)) => st.clone(),
+        _ => return Err(format!("Kalshi series {series} missing `fee_multiplier`")),
+    };
+    let mult_q = parse_decimal_q(&mult_str)?;
+    if !mult_q.is_positive() {
+        return Err(format!("Kalshi series {series} has non-positive fee_multiplier {mult_str:?}"));
+    }
+    match fee_type {
+        "quadratic" => Ok(("0".to_owned(), mult_str)),
+        "quadratic_with_maker_fees" => Ok((mult_str.clone(), mult_str)),
+        other => Err(format!("unsupported Kalshi series fee_type {other:?} on {series}")),
+    }
+}
+
 /// Evaluate non-atomic Tier-1 Taker-Taker IOC pair across two separate venues.
-/// Leg 1 is honestly classified as `BinaryKlRiskBudget` (checking BOTH completed-pair surplus AND
-/// single-leg risk-budgeted edge under `legging_uncertainty_d` & `max_unhedged_downside_usd`);
-/// Leg 2 is classified as `CertifiedHedgeOfOpenLot` verified against confirmed Leg 1 fill!
+/// Leg 1 is honestly classified as `BinaryKlRiskBudget` (checking BOTH completed-pair surplus,
+/// opposite touch depth >= max(50, 5*qty), AND single-leg risk-budgeted edge under
+/// `legging_uncertainty_d` & `max_unhedged_downside_usd`); Leg 2 is classified as
+/// `CertifiedHedgeOfOpenLot` verified against confirmed Leg 1 fill!
 #[allow(clippy::too_many_arguments)]
 fn check_instant_taker_taker(
     pair: &VerbatimIdenticalPair,
@@ -368,24 +418,46 @@ fn check_instant_taker_taker(
     min_floor_usd: &Q,
     legging_uncertainty_d: &Q,
     max_unhedged_downside_usd: &Q,
+    min_opposite_depth: &Q,
     seq: u64,
 ) -> Result<Option<(OrderProposal, OrderProposal, Q)>, String> {
+    if pair.rule_equivalence_digest.len() != RULE_EQUIV_DIGEST_HEX_LEN
+        || !pair
+            .rule_equivalence_digest
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+    {
+        return Ok(None);
+    }
     let ask_a = parse_decimal_q(&pair.venue_a.best_ask_yes)?;
     let bid_a = parse_decimal_q(&pair.venue_a.best_bid_yes)?;
     let ask_b = parse_decimal_q(&pair.venue_b.best_ask_yes)?;
     let bid_b = parse_decimal_q(&pair.venue_b.best_bid_yes)?;
-    let ma = parse_decimal_q(&pair.venue_a.fee_multiplier)?;
-    let mb = parse_decimal_q(&pair.venue_b.fee_multiplier)?;
-    let ta = rows.fee_schedule(&pair.venue_a.taker_fee_rule, &ma)?;
-    let tb = rows.fee_schedule(&pair.venue_b.taker_fee_rule, &mb)?;
+    let ask_qty_a = parse_decimal_q(&pair.venue_a.best_ask_qty)?;
+    let bid_qty_a = parse_decimal_q(&pair.venue_a.best_bid_qty)?;
+    let ask_qty_b = parse_decimal_q(&pair.venue_b.best_ask_qty)?;
+    let bid_qty_b = parse_decimal_q(&pair.venue_b.best_bid_qty)?;
+    let five_qty = qty.mul(&parse_decimal_q("5")?);
+    let req_depth = match min_opposite_depth.compare(&five_qty) {
+        Cmp::Greater | Cmp::Equal => min_opposite_depth.clone(),
+        Cmp::Less => five_qty,
+    };
+    let tma = parse_decimal_q(&pair.venue_a.taker_fee_multiplier)?;
+    let tmb = parse_decimal_q(&pair.venue_b.taker_fee_multiplier)?;
+    let ta = rows.fee_schedule(&pair.venue_a.taker_fee_rule, &tma)?;
+    let tb = rows.fee_schedule(&pair.venue_b.taker_fee_rule, &tmb)?;
 
     // Dir 1: Buy YES on A @ ask_a + Sell YES (Buy NO) on B @ bid_b (outlay 1 - bid_b)
     // Dir 2: Buy YES on B @ ask_b + Sell YES (Buy NO) on A @ bid_a (outlay 1 - bid_a)
     let dirs = [
-        (&pair.venue_a, Side::Buy, ask_a, ta.clone(), &pair.venue_b, Side::Sell, bid_b.clone(), tb.clone(), bid_b),
-        (&pair.venue_b, Side::Buy, ask_b, tb, &pair.venue_a, Side::Sell, bid_a.clone(), ta, bid_a),
+        (&pair.venue_a, Side::Buy, ask_a, ask_qty_a, ta.clone(), &pair.venue_b, Side::Sell, bid_b.clone(), bid_qty_b, tb.clone(), bid_b),
+        (&pair.venue_b, Side::Buy, ask_b, ask_qty_b, tb, &pair.venue_a, Side::Sell, bid_a.clone(), bid_qty_a, ta, bid_a),
     ];
-    for (idx, (v1, s1, p1, f1, v2, s2, p2, f2, opp_yes)) in dirs.into_iter().enumerate() {
+    for (idx, (v1, s1, p1, d1, f1, v2, s2, p2, d2, f2, opp_yes)) in dirs.into_iter().enumerate() {
+        if matches!(d1.compare(&req_depth), Cmp::Less) || matches!(d2.compare(&req_depth), Cmp::Less)
+        {
+            continue;
+        }
         if !p1.is_positive()
             || !matches!(p1.compare(&Q::one()), Cmp::Less)
             || !p2.is_positive()
@@ -420,7 +492,7 @@ fn check_instant_taker_taker(
             continue;
         }
         if let CheckerVerdict::CertifiedEstablished { certified_floor } = &verdict {
-            let leg1_id = format!("semarb-xvtt-{seq}-{idx}-1");
+            let leg1_id = next_client_order_id(&format!("semarb-xvtt-{seq}-{idx}-1"));
             let leg1 = OrderProposal {
                 client_order_id: leg1_id.clone(),
                 account_key: v1.account_key.clone(),
@@ -449,7 +521,7 @@ fn check_instant_taker_taker(
                 },
             };
             let leg2 = OrderProposal {
-                client_order_id: format!("semarb-xvtt-{seq}-{idx}-2"),
+                client_order_id: next_client_order_id(&format!("semarb-xvtt-{seq}-{idx}-2")),
                 account_key: v2.account_key.clone(),
                 route_key: format!("{}:{}", v2.venue, v2.protocol),
                 protocol: v2.protocol.clone(),
@@ -587,12 +659,14 @@ fn check_live_order_filled_qty(
                 .get("state")
                 .and_then(Value::as_str)
                 .ok_or_else(|| format!("PMUS order {order_id} missing `state`"))?;
-            let filled = match ord.get("cumQuantity").and_then(Value::as_str) {
-                Some(s) => parse_decimal_q(s)?,
-                None => match ord.get("cumQuantity").and_then(Value::as_u64) {
-                    Some(n) => parse_decimal_q(&n.to_string())?,
-                    None => Q::zero(),
-                },
+            let filled = match ord.get("cumQuantity") {
+                Some(Value::String(s)) => parse_decimal_q(s)?,
+                Some(Value::Number(n)) => parse_decimal_q(&n.to_string())?,
+                Some(_) | None => {
+                    return Err(format!(
+                        "PMUS order {order_id} missing or non-numeric `cumQuantity`"
+                    ));
+                }
             };
             let is_terminal = match state {
                 "ORDER_STATE_NEW"
@@ -614,57 +688,93 @@ fn check_live_order_filled_qty(
     }
 }
 
-/// Dispatch Leg-2 hedge against an ALREADY-CONFIRMED-FILLED `prior_lot_id`:
-/// tries `CertifiedHedgeOfOpenLot` first; if Venue B slipped past `$1.00` total pair cost, falls
-/// back honestly to `RiskReducingHedgeOfOpenLot` (capped by `max_unhedged_downside_usd`)!
+/// Dispatch Leg-2 IOC hedge against an ALREADY-CONFIRMED-FILLED `prior_lot_id` and finalize
+/// its actual venue-confirmed fill quantity on `ledger` (`finalize_hedge_lot`)!
+///
+/// If the hedge IOC returns terminal zero fill, `finalize_hedge_lot(..., Q::zero())` releases
+/// `pending_hedge_qty` on `prior_lot_id` cleanly so a replacement hedge can immediately execute!
+/// Returns `Ok(actual_hedge_filled_qty)`.
 #[allow(clippy::too_many_arguments)]
 fn dispatch_confirmed_hedge(
     base_hedge: &OrderProposal,
     prior_lot_id: &str,
-    filled_qty: &Q,
+    unhedged_qty: &Q,
     max_unhedged_downside: &Q,
     gate: &mut AuthorityGate,
     ledger: &mut DeskLedger,
     receipt: &Receipt,
     clock: Clock,
     live_signers: Option<&LiveSigners>,
-) -> Result<(), String> {
+) -> Result<Q, String> {
     let mut hedge = base_hedge.clone();
-    hedge.qty = filled_qty.clone();
+    hedge.client_order_id = next_client_order_id("semarb-xvh");
+    hedge.qty = unhedged_qty.clone();
     hedge.certificate = CertificateInputs::CertifiedHedgeOfOpenLot {
         prior_lot_id: prior_lot_id.to_owned(),
         min_required_floor: Q::zero(),
     };
-    let now_ns = now_unix_ns();
-    if dispatch_order_may_send(
+    let out = match dispatch_order_may_send(
         &hedge,
         gate,
         ledger,
         receipt,
         clock.clone(),
-        now_ns,
-        live_signers,
-    )
-    .is_ok()
-    {
-        return Ok(());
-    }
-    // Adverse slippage beyond `$1.00` total pair cost: route honestly as RiskReducingHedgeOfOpenLot!
-    hedge.client_order_id = format!("{}-rr", hedge.client_order_id);
-    hedge.certificate = CertificateInputs::RiskReducingHedgeOfOpenLot {
-        prior_lot_id: prior_lot_id.to_owned(),
-        max_locked_loss: max_unhedged_downside.clone(),
-    };
-    dispatch_order_may_send(
-        &hedge,
-        gate,
-        ledger,
-        receipt,
-        clock,
         now_unix_ns(),
         live_signers,
-    )
-    .map(|_| ())
+    ) {
+        Ok(o) => o,
+        Err(_) => {
+            // Adverse slippage beyond `$1.00` total pair cost: route honestly as RiskReducingHedgeOfOpenLot!
+            hedge.client_order_id = next_client_order_id("semarb-xvh-rr");
+            hedge.certificate = CertificateInputs::RiskReducingHedgeOfOpenLot {
+                prior_lot_id: prior_lot_id.to_owned(),
+                max_locked_loss: max_unhedged_downside.clone(),
+            };
+            dispatch_order_may_send(
+                &hedge,
+                gate,
+                ledger,
+                receipt,
+                clock.clone(),
+                now_unix_ns(),
+                live_signers,
+            )?
+        }
+    };
+
+    // Reconcile actual IOC hedge fill BEFORE finalizing `pending_hedge_qty` -> `filled_hedge_qty`!
+    match live_signers {
+        None => {
+            ledger.finalize_hedge_lot(&hedge.client_order_id, unhedged_qty.clone())?;
+            Ok(unhedged_qty.clone())
+        }
+        Some(signers) => {
+            let h_venue = if hedge.protocol == "kalshi.clob" {
+                "kalshi"
+            } else {
+                "pmus"
+            };
+            let Some(body) = &out.wire_body else {
+                return Err(format!("hedge {} ack missing body", hedge.client_order_id));
+            };
+            let Some(oid) = parse_order_id_from_response(h_venue, body) else {
+                return Err(format!(
+                    "hedge {} ack missing venue order id",
+                    hedge.client_order_id
+                ));
+            };
+            let (is_term, actual_filled) =
+                check_live_order_filled_qty(signers, receipt, clock, h_venue, &oid)?;
+            if is_term {
+                ledger.finalize_hedge_lot(&hedge.client_order_id, actual_filled.clone())?;
+                Ok(actual_filled)
+            } else {
+                Err(format!(
+                    "IOC hedge {oid} reported non-terminal status after POST"
+                ))
+            }
+        }
+    }
 }
 
 /// Summary report emitted at the end of a live or paper cross-venue run.
@@ -726,9 +836,11 @@ pub fn run_live_crossvenue_loop(
     let maker_req_floor = min_floor.add(&slip_buf);
     let legging_d = parse_decimal_q(&cfg.legging_uncertainty_d)?;
     let max_unhedged_downside = parse_decimal_q(&cfg.max_unhedged_downside_usd)?;
+    let min_opposite_depth = parse_decimal_q(&cfg.min_opposite_depth)?;
 
     let mut prev_cb_mid: BTreeMap<String, f64> = BTreeMap::new();
     let mut cb_history_60s: BTreeMap<String, Vec<(u64, f64)>> = BTreeMap::new();
+    let mut kalshi_fee_mult_cache: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut active_makers: BTreeMap<String, ActiveMakerLeg> = BTreeMap::new();
 
     let mut cycles: u64 = 0;
@@ -853,40 +965,21 @@ pub fn run_live_crossvenue_loop(
                 (Ok(b), Ok(a)) => 0.5 * (b + a),
                 _ => k_mid,
             };
-            let ps_ctx = {
-                let rem = u64_to_f32_total(secs_to_close);
-                let (avg_m, spot_m, lead_s, z_m) = match km.floor_strike {
-                    Some(strike) if strike > 0.0 && avg_60s > 0.0 => {
-                        let am = ((avg_60s - strike) / strike) * 100.0;
-                        let sm = ((cb_mid - strike) / strike) * 100.0;
-                        let ls = (((cb_mid - avg_60s) / avg_60s) * 10_000.0) / 20.0;
-                        let denom_pct = ((realized_vol_bps.max(1.0) / 100.0)
-                            * (f64::from(rem.max(1.0)) / 60.0).sqrt())
-                        .max(0.01);
-                        let zm = (sm / denom_pct).clamp(-6.0, 6.0);
-                        (
-                            Some(f64_to_f32_total(am)),
-                            Some(f64_to_f32_total(sm)),
-                            Some(f64_to_f32_total(ls)),
-                            Some(f64_to_f32_total(zm)),
-                        )
-                    }
-                    _ => (None, None, None, None),
-                };
-                PrimarySourceContext {
-                    remaining_secs: Some(rem),
-                    avg60s_moneyness_pct: avg_m,
-                    spot_moneyness_pct: spot_m,
-                    spot_minus_avg60s_scaled: lead_s,
-                    z_moneyness: z_m,
-                    realized_vol_bps: Some(f64_to_f32_total(realized_vol_bps)),
-                    asian_60s_window_active: secs_to_close <= 60,
-                    flow_imbalance_30s: 0.0,
-                    price_momentum_30s: 0.0,
-                    pmus_cross_venue_flow: f64_to_f32_total(((p_mid - k_mid) * 10.0).clamp(-3.0, 3.0)),
-                    has_verbatim_rule: true,
-                }
-            };
+            let ps_ctx = PrimarySourceContext::from_benchmark_and_flow(
+                km.floor_strike
+                    .filter(|&s| s > 0.0)
+                    .map(|strike| StrikeGeometry::GreaterOrEqual {
+                        strike: f64_to_f32_total(strike),
+                    }),
+                Some(f64_to_f32_total(cb_mid)),
+                Some(f64_to_f32_total(avg_60s)),
+                Some(f64_to_f32_total(realized_vol_bps)),
+                Some(u64_to_f32_total(secs_to_close)),
+                0.0,
+                0.0,
+                f64_to_f32_total(((p_mid - k_mid) * 10.0).clamp(-3.0, 3.0)),
+                true,
+            );
             let k_subj = SubjectId::new("kalshi.market", &km.ticker);
             let k_mid_str = format!("{k_mid:.4}");
             let _ = step_latent_trade_observation_with_context(
@@ -960,9 +1053,26 @@ pub fn run_live_crossvenue_loop(
                 }));
             }
 
+            // Fetch authoritative Kalshi series fee multipliers (cached; fail closed if unavailable!).
+            let (k_maker_mult, k_taker_mult) = match kalshi_fee_mult_cache.get(spec.kalshi_series) {
+                Some(pair_m) => pair_m.clone(),
+                None => {
+                    let Ok(pair_m) = fetch_kalshi_series_fee_multipliers(
+                        signers,
+                        receipt,
+                        clock.clone(),
+                        spec.kalshi_series,
+                    ) else {
+                        continue;
+                    };
+                    kalshi_fee_mult_cache.insert(spec.kalshi_series.to_owned(), pair_m.clone());
+                    pair_m
+                }
+            };
+
             let pair = VerbatimIdenticalPair {
                 pair_id: format!("{}:{}<->{}", spec.asset, km.ticker, pmus_slug),
-                rule_equivalence_digest: "verbatim-288-of-288-0.000000".to_owned(),
+                rule_equivalence_digest: VERBATIM_15M_CALIBRATION_SHA256.to_owned(),
                 venue_a: VenueTouch {
                     venue: "pmus".to_owned(),
                     account_key: "pmus:retail".to_owned(),
@@ -974,8 +1084,9 @@ pub fn run_live_crossvenue_loop(
                     best_ask_yes: pa.clone(),
                     best_ask_qty: paq,
                     maker_fee_rule: "pmus_straight_maker".to_owned(),
-                    taker_fee_rule: "pmus_straight_taker_net_rebated".to_owned(),
-                    fee_multiplier: "1".to_owned(),
+                    maker_fee_multiplier: "1".to_owned(),
+                    taker_fee_rule: "pmus_straight_taker".to_owned(),
+                    taker_fee_multiplier: "1".to_owned(),
                 },
                 venue_b: VenueTouch {
                     venue: "kalshi".to_owned(),
@@ -988,45 +1099,60 @@ pub fn run_live_crossvenue_loop(
                     best_ask_yes: km.best_ask_yes.clone(),
                     best_ask_qty: km.best_ask_qty,
                     maker_fee_rule: "kalshi_maker".to_owned(),
+                    maker_fee_multiplier: k_maker_mult,
                     taker_fee_rule: "kalshi_taker".to_owned(),
-                    fee_multiplier: "0".to_owned(),
+                    taker_fee_multiplier: k_taker_mult,
                 },
                 coinbase_lead_product: spec.coinbase_product.to_owned(),
                 coinbase_quiet_500ms: cb_quiet,
             };
 
             // 4. Manage any active resting maker leg for this asset FIRST!
+            //    NEVER remove from `active_makers` while non-terminal OR while unhedged_qty > 0!
             if let Some(active) = active_makers.get(spec.asset) {
                 let must_cancel = !cb_quiet
                     || secs_to_close + 15 < cfg.min_secs_to_close
                     || active.placed_at.elapsed() > Duration::from_secs(20);
                 if cfg.live_mode {
-                    let (mut is_term, mut filled_qty) = check_live_order_filled_qty(
+                    let (mut is_term, mut filled_qty) = match check_live_order_filled_qty(
                         signers,
                         receipt,
                         clock.clone(),
                         &active.venue,
                         &active.order_id,
-                    )?;
-                    if !is_term && (must_cancel || filled_qty.is_positive()) {
-                        if active.venue == "kalshi" {
-                            let _ = signers.cancel_kalshi_order(
+                    ) {
+                        Ok(res) => res,
+                        Err(e) => {
+                            let _ = gate.issue_global_stop_on_tape(
                                 receipt,
                                 clock.clone(),
-                                &active.order_id,
-                                &active.instrument_id,
+                                "maker-lookup-fault",
+                                &e,
                             );
-                        } else {
-                            let _ = signers.cancel_pmus_order(
-                                receipt,
-                                clock.clone(),
-                                &active.order_id,
-                                &active.instrument_id,
-                            );
+                            continue;
                         }
-                        cancels_issued += 1;
-                        // Re-query authoritative terminal fill state AFTER cancel so a fill in
-                        // the cancel race window is NEVER falsely released as unfilled!
+                    };
+                    if !is_term && (must_cancel || filled_qty.is_positive()) {
+                        let cancel_req = CancelRequest {
+                            account_key: active.maker_leg.account_key.clone(),
+                            route_key: active.maker_leg.route_key.clone(),
+                            protocol: active.maker_leg.protocol.clone(),
+                            venue_order_id: active.order_id.clone(),
+                            instrument_id: active.instrument_id.clone(),
+                            lineage_classes: active.maker_leg.lineage_classes.clone(),
+                        };
+                        if dispatch_cancel_may_send(
+                            &cancel_req,
+                            gate,
+                            receipt,
+                            clock.clone(),
+                            now_unix_ns(),
+                            Some(signers),
+                        )
+                        .is_ok()
+                        {
+                            cancels_issued += 1;
+                        }
                         if let Ok((t2, f2)) = check_live_order_filled_qty(
                             signers,
                             receipt,
@@ -1039,58 +1165,94 @@ pub fn run_live_crossvenue_loop(
                         }
                     }
                     if filled_qty.is_positive() {
-                        ledger.mark_lot_filled(&active.maker_leg.client_order_id, filled_qty.clone())?;
-                        // Refresh hedge limit price to current live opposite touch!
-                        let mut live_hedge = active.hedge_leg.clone();
-                        let fresh_px_str = if live_hedge.protocol == "pmus.clob" {
-                            match live_hedge.side {
-                                Side::Buy => &pa,
-                                Side::Sell => &pb,
+                        ledger
+                            .mark_lot_filled(&active.maker_leg.client_order_id, filled_qty.clone())?;
+                        let unhedged = ledger.unhedged_filled_qty(&active.maker_leg.client_order_id);
+                        if unhedged.is_positive() {
+                            let mut live_hedge = active.hedge_leg.clone();
+                            let fresh_px_str = if live_hedge.protocol == "pmus.clob" {
+                                match live_hedge.side {
+                                    Side::Buy => &pa,
+                                    Side::Sell => &pb,
+                                }
+                            } else {
+                                match live_hedge.side {
+                                    Side::Buy => &km.best_ask_yes,
+                                    Side::Sell => &km.best_bid_yes,
+                                }
+                            };
+                            if let Ok(fp) = parse_decimal_q(fresh_px_str) {
+                                if fp.is_positive() && matches!(fp.compare(&Q::one()), Cmp::Less) {
+                                    live_hedge.limit_price = fp;
+                                }
                             }
-                        } else {
-                            match live_hedge.side {
-                                Side::Buy => &km.best_ask_yes,
-                                Side::Sell => &km.best_bid_yes,
-                            }
-                        };
-                        if let Ok(fp) = parse_decimal_q(fresh_px_str) {
-                            if fp.is_positive() && matches!(fp.compare(&Q::one()), Cmp::Less) {
-                                live_hedge.limit_price = fp;
+                            match dispatch_confirmed_hedge(
+                                &live_hedge,
+                                &active.maker_leg.client_order_id,
+                                &unhedged,
+                                &max_unhedged_downside,
+                                gate,
+                                &mut ledger,
+                                receipt,
+                                clock.clone(),
+                                Some(signers),
+                            ) {
+                                Ok(hedged_now) => {
+                                    orders_dispatched += 1;
+                                    if hedged_now.is_positive() {
+                                        hedges_completed += 1;
+                                        log_event(&serde_json::json!({
+                                            "ts_ns": now_unix_ns(),
+                                            "kind": "maker_fill_hedged",
+                                            "pair": active.pair_id,
+                                            "asset": active.asset,
+                                            "filled_qty": format_decimal_q_lossy(&filled_qty, 4),
+                                            "hedged_now": format_decimal_q_lossy(&hedged_now, 4),
+                                            "target_floor_usd": format_decimal_q_lossy(&active.certified_floor_usd, 6),
+                                            "close_ns": active.close_ns,
+                                        }));
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = gate.issue_global_stop_on_tape(
+                                        receipt,
+                                        clock.clone(),
+                                        "hedge-dispatch-fault",
+                                        &e,
+                                    );
+                                }
                             }
                         }
-                        if dispatch_confirmed_hedge(
-                            &live_hedge,
-                            &active.maker_leg.client_order_id,
-                            &filled_qty,
-                            &max_unhedged_downside,
-                            gate,
-                            &mut ledger,
-                            receipt,
-                            clock.clone(),
-                            Some(signers),
-                        )
-                        .is_ok()
+                        // ONLY remove when BOTH terminal on venue AND 100% of filled_qty is hedged!
+                        if is_term
+                            && ledger
+                                .unhedged_filled_qty(&active.maker_leg.client_order_id)
+                                .is_zero()
                         {
-                            orders_dispatched += 1;
-                            hedges_completed += 1;
-                            log_event(&serde_json::json!({
-                                "ts_ns": now_unix_ns(),
-                                "kind": "maker_fill_hedged",
-                                "pair": active.pair_id,
-                                "asset": active.asset,
-                                "filled_qty": format_decimal_q_lossy(&filled_qty, 4),
-                                "target_floor_usd": format_decimal_q_lossy(&active.certified_floor_usd, 6),
-                                "close_ns": active.close_ns,
-                            }));
+                            active_makers.remove(spec.asset);
                         }
-                        active_makers.remove(spec.asset);
                         continue;
                     } else if is_term {
-                        // Confirmed terminal with ZERO fill -> safe to release ledger reservation!
                         let _ = ledger.cancel_unfilled_lot(&active.maker_leg.client_order_id);
                         active_makers.remove(spec.asset);
                     }
                 } else if must_cancel {
+                    let cancel_req = CancelRequest {
+                        account_key: active.maker_leg.account_key.clone(),
+                        route_key: active.maker_leg.route_key.clone(),
+                        protocol: active.maker_leg.protocol.clone(),
+                        venue_order_id: active.order_id.clone(),
+                        instrument_id: active.instrument_id.clone(),
+                        lineage_classes: active.maker_leg.lineage_classes.clone(),
+                    };
+                    let _ = dispatch_cancel_may_send(
+                        &cancel_req,
+                        gate,
+                        receipt,
+                        clock.clone(),
+                        now_unix_ns(),
+                        None,
+                    );
                     let _ = ledger.cancel_unfilled_lot(&active.maker_leg.client_order_id);
                     cancels_issued += 1;
                     active_makers.remove(spec.asset);
@@ -1109,6 +1271,7 @@ pub fn run_live_crossvenue_loop(
                 &min_floor,
                 &legging_d,
                 &max_unhedged_downside,
+                &min_opposite_depth,
                 seq_counter,
             )? {
                 tt_count += 1;
@@ -1159,15 +1322,23 @@ pub fn run_live_crossvenue_loop(
                                     }
                                     fq
                                 }
-                                Err(_) => Q::zero(),
+                                Err(e) => {
+                                    // Fail closed on IOC read failure: issue durable global stop!
+                                    let _ = gate.issue_global_stop_on_tape(
+                                        receipt,
+                                        clock.clone(),
+                                        "ioc-leg1-read-fault",
+                                        &e,
+                                    );
+                                    Q::zero()
+                                }
                             }
                         } else {
-                            // Paper mode: exercise exact same filled-lot hedge path!
                             leg1.qty.clone()
                         };
                         if leg1_filled.is_positive() {
                             ledger.mark_lot_filled(&leg1.client_order_id, leg1_filled.clone())?;
-                            if dispatch_confirmed_hedge(
+                            if let Ok(hedged_now) = dispatch_confirmed_hedge(
                                 &leg2,
                                 &leg1.client_order_id,
                                 &leg1_filled,
@@ -1177,11 +1348,11 @@ pub fn run_live_crossvenue_loop(
                                 receipt,
                                 clock.clone(),
                                 live_opt,
-                            )
-                            .is_ok()
-                            {
+                            ) {
                                 orders_dispatched += 1;
-                                hedges_completed += 1;
+                                if hedged_now.is_positive() {
+                                    hedges_completed += 1;
+                                }
                             }
                         }
                     }
@@ -1198,6 +1369,8 @@ pub fn run_live_crossvenue_loop(
                     &maker_req_floor,
                     &legging_d,
                     &max_unhedged_downside,
+                    &min_opposite_depth,
+                    cfg.pmus_maker_only,
                     seq_counter,
                 )? {
                     mh_count += 1;
@@ -1263,26 +1436,30 @@ pub fn run_live_crossvenue_loop(
         thread::sleep(Duration::from_millis(cfg.poll_interval_ms));
     }
 
-    // Clean shutdown: cancel any remaining resting maker legs on BOTH venues and verify terminal
-    // fill state (hedging any late fill before releasing ledger encumbrance!).
+    // Clean shutdown: cancel any remaining resting maker legs through `dispatch_cancel_may_send`
+    // and verify terminal fill state (hedging any late unhedged fill before releasing encumbrance!).
     for (_asset, active) in active_makers {
+        let cancel_req = CancelRequest {
+            account_key: active.maker_leg.account_key.clone(),
+            route_key: active.maker_leg.route_key.clone(),
+            protocol: active.maker_leg.protocol.clone(),
+            venue_order_id: active.order_id.clone(),
+            instrument_id: active.instrument_id.clone(),
+            lineage_classes: active.maker_leg.lineage_classes.clone(),
+        };
         if cfg.live_mode {
-            if active.venue == "kalshi" {
-                let _ = signers.cancel_kalshi_order(
-                    receipt,
-                    clock.clone(),
-                    &active.order_id,
-                    &active.instrument_id,
-                );
-            } else {
-                let _ = signers.cancel_pmus_order(
-                    receipt,
-                    clock.clone(),
-                    &active.order_id,
-                    &active.instrument_id,
-                );
+            if dispatch_cancel_may_send(
+                &cancel_req,
+                gate,
+                receipt,
+                clock.clone(),
+                now_unix_ns(),
+                Some(signers),
+            )
+            .is_ok()
+            {
+                cancels_issued += 1;
             }
-            cancels_issued += 1;
             if let Ok((is_t, fq)) = check_live_order_filled_qty(
                 signers,
                 receipt,
@@ -1291,28 +1468,39 @@ pub fn run_live_crossvenue_loop(
                 &active.order_id,
             ) {
                 if fq.is_positive() {
-                    let _ = ledger.mark_lot_filled(&active.maker_leg.client_order_id, fq.clone());
-                    if dispatch_confirmed_hedge(
-                        &active.hedge_leg,
-                        &active.maker_leg.client_order_id,
-                        &fq,
-                        &max_unhedged_downside,
-                        gate,
-                        &mut ledger,
-                        receipt,
-                        clock.clone(),
-                        Some(signers),
-                    )
-                    .is_ok()
-                    {
-                        orders_dispatched += 1;
-                        hedges_completed += 1;
+                    let _ = ledger.mark_lot_filled(&active.maker_leg.client_order_id, fq);
+                    let unhedged = ledger.unhedged_filled_qty(&active.maker_leg.client_order_id);
+                    if unhedged.is_positive() {
+                        if let Ok(hedged_now) = dispatch_confirmed_hedge(
+                            &active.hedge_leg,
+                            &active.maker_leg.client_order_id,
+                            &unhedged,
+                            &max_unhedged_downside,
+                            gate,
+                            &mut ledger,
+                            receipt,
+                            clock.clone(),
+                            Some(signers),
+                        ) {
+                            orders_dispatched += 1;
+                            if hedged_now.is_positive() {
+                                hedges_completed += 1;
+                            }
+                        }
                     }
                 } else if is_t {
                     let _ = ledger.cancel_unfilled_lot(&active.maker_leg.client_order_id);
                 }
             }
         } else {
+            let _ = dispatch_cancel_may_send(
+                &cancel_req,
+                gate,
+                receipt,
+                clock.clone(),
+                now_unix_ns(),
+                None,
+            );
             let _ = ledger.cancel_unfilled_lot(&active.maker_leg.client_order_id);
             cancels_issued += 1;
         }

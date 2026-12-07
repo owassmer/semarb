@@ -363,7 +363,7 @@ inductive certificate.CheckerVerdict where
 | RejectedMissingEvidence : Std.U64 → certificate.CheckerVerdict
 
 /-- [exact::funding::Side]
-    Source: 'exact/src/funding.rs', lines 15:0-18:1
+    Source: 'exact/src/funding.rs', lines 37:0-40:1
     Visibility: public -/
 @[discriminant isize]
 inductive funding.Side where
@@ -380,7 +380,7 @@ structure fees.FillFeeStep where
   next_charged_sum : num.Q
 
 /-- [exact::funding::FeeSchedule]
-    Source: 'exact/src/funding.rs', lines 22:0-54:1
+    Source: 'exact/src/funding.rs', lines 44:0-76:1
     Visibility: public -/
 @[discriminant isize]
 inductive funding.FeeSchedule where
@@ -404,14 +404,14 @@ inductive funding.FeeSchedule where
   funding.FeeSchedule
 
 /-- [exact::funding::FeeReserve]
-    Source: 'exact/src/funding.rs', lines 58:0-61:1
+    Source: 'exact/src/funding.rs', lines 80:0-83:1
     Visibility: public -/
 structure funding.FeeReserve where
   expected_fee : num.Q
   worst_prefix_fee : num.Q
 
 /-- [exact::funding::FundingStep]
-    Source: 'exact/src/funding.rs', lines 148:0-154:1
+    Source: 'exact/src/funding.rs', lines 172:0-178:1
     Visibility: public -/
 structure funding.FundingStep where
   buy_only_venue : Bool
@@ -421,7 +421,7 @@ structure funding.FundingStep where
   schedule : funding.FeeSchedule
 
 /-- [exact::funding::PrefixFundingVerdict]
-    Source: 'exact/src/funding.rs', lines 159:0-173:1
+    Source: 'exact/src/funding.rs', lines 183:0-197:1
     Visibility: public -/
 @[discriminant isize]
 inductive funding.PrefixFundingVerdict where
@@ -438,7 +438,7 @@ inductive funding.PrefixFundingVerdict where
 | RefusedPrefixCashDeficit : num.Q → funding.PrefixFundingVerdict
 
 /-- [exact::funding::SequenceFundingVerdict]
-    Source: 'exact/src/funding.rs', lines 220:0-230:1
+    Source: 'exact/src/funding.rs', lines 244:0-254:1
     Visibility: public -/
 @[discriminant isize]
 inductive funding.SequenceFundingVerdict where

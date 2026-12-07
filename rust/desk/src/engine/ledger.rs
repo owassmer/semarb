@@ -241,7 +241,12 @@ pub struct PositionLot {
     pub fee_paid: Q,
     pub reserved_outlay: Q,
     pub status: LotStatus,
-    pub hedged_qty: Q,
+    /// Quantity committed by currently in-flight hedge orders referencing this lot.
+    pub pending_hedge_qty: Q,
+    /// Quantity confirmed filled by terminal/executed hedge orders referencing this lot.
+    pub filled_hedge_qty: Q,
+    /// If this lot is itself a hedge of an earlier filled lot, records that parent `lot_id`.
+    pub parent_hedged_lot_id: Option<String>,
 }
 
 /// One reconciled venue/shard account state in exact `exact::num::Q`.
@@ -349,6 +354,7 @@ impl DeskLedger {
     }
 
     /// Reserve worst-prefix cash for an order via `exact::funding::check_prefix_funded`.
+    /// Note: does NOT increment `filled_count` (fills are counted ONLY on confirmed venue fills!).
     #[allow(clippy::too_many_arguments)]
     pub fn reserve_order(
         &mut self,
@@ -360,6 +366,7 @@ impl DeskLedger {
         limit_price: Q,
         qty: Q,
         schedule: FeeSchedule,
+        parent_hedged_lot_id: Option<String>,
     ) -> Result<Q, String> {
         let Some(acct) = self.accounts.get_mut(account_key) else {
             return Err(format!("unknown ledger account {account_key:?}"));
@@ -391,9 +398,10 @@ impl DeskLedger {
                     fee_paid: expected_fee,
                     reserved_outlay: act_worst_loss.clone(),
                     status: LotStatus::Working,
-                    hedged_qty: Q::zero(),
+                    pending_hedge_qty: Q::zero(),
+                    filled_hedge_qty: Q::zero(),
+                    parent_hedged_lot_id,
                 });
-                self.filled_count += 1;
                 Ok(act_worst_loss)
             }
             PrefixFundingVerdict::RefusedBuyOnlyVenue => {
@@ -431,12 +439,18 @@ impl DeskLedger {
                 "filled_qty exceeds reserved lot qty on {lot_id:?}"
             ));
         }
+        let was_working = matches!(lot.status, LotStatus::Working);
         lot.status = LotStatus::Filled { filled_qty };
+        if was_working {
+            self.filled_count += 1;
+        }
         Ok(())
     }
 
-    /// Record hedged quantity claimed against an already-filled lot (prevents double-hedging!).
-    pub fn record_lot_hedged(&mut self, lot_id: &str, hedge_qty: &Q) -> Result<(), String> {
+    /// Record in-flight pending hedge commitment against an already-filled lot.
+    /// Separated strictly from `filled_hedge_qty` so a terminal zero-fill IOC hedge frees capacity
+    /// cleanly for a replacement hedge!
+    pub fn record_lot_pending_hedge(&mut self, lot_id: &str, hedge_qty: &Q) -> Result<(), String> {
         let Some(lot) = self.open_lots.iter_mut().find(|l| l.lot_id == lot_id) else {
             return Err(format!("lot {lot_id:?} not found"));
         };
@@ -446,16 +460,93 @@ impl DeskLedger {
                 return Err(format!("cannot hedge unfilled Working lot {lot_id:?}"));
             }
         };
-        let next_hedged = lot.hedged_qty.add(hedge_qty);
-        if matches!(next_hedged.compare(filled_qty), Cmp::Greater) {
-            return Err(format!("hedge_qty exceeds unhedged filled qty on {lot_id:?}"));
+        let next_total = lot
+            .filled_hedge_qty
+            .add(&lot.pending_hedge_qty)
+            .add(hedge_qty);
+        if matches!(next_total.compare(filled_qty), Cmp::Greater) {
+            return Err(format!(
+                "hedge_qty exceeds unhedged filled qty on {lot_id:?}"
+            ));
         }
-        lot.hedged_qty = next_hedged;
+        lot.pending_hedge_qty = lot.pending_hedge_qty.add(hedge_qty);
         Ok(())
     }
 
+    /// Finalize a terminal hedge lot against its venue-confirmed `confirmed_filled_qty`
+    /// (`0 <= confirmed_filled_qty <= hedge_lot.qty`). Releases `pending_hedge_qty` on the parent
+    /// lot and promotes ONLY `confirmed_filled_qty` into `filled_hedge_qty`! If `confirmed_filled_qty == 0`,
+    /// removes the unfilled hedge lot and restores 100% of its encumbered cash, allowing immediate
+    /// replacement hedging (`sierra-prelive-0f4e914.md` §6)!
+    pub fn finalize_hedge_lot(
+        &mut self,
+        hedge_lot_id: &str,
+        confirmed_filled_qty: Q,
+    ) -> Result<(), String> {
+        let Some(pos) = self.open_lots.iter().position(|l| l.lot_id == hedge_lot_id) else {
+            return Err(format!("hedge lot {hedge_lot_id:?} not found"));
+        };
+        if matches!(confirmed_filled_qty.compare(&Q::zero()), Cmp::Less)
+            || matches!(
+                confirmed_filled_qty.compare(&self.open_lots[pos].qty),
+                Cmp::Greater
+            )
+        {
+            return Err(format!(
+                "confirmed_filled_qty out of bounds on hedge lot {hedge_lot_id:?}"
+            ));
+        }
+        let requested_qty = self.open_lots[pos].qty.clone();
+        let parent_id = self.open_lots[pos].parent_hedged_lot_id.clone();
+
+        if confirmed_filled_qty.is_zero() {
+            let lot = self.open_lots.remove(pos);
+            let Some(acct) = self.accounts.get_mut(&lot.account_key) else {
+                return Err(format!("missing account {}", lot.account_key));
+            };
+            acct.encumbered_cash = acct.encumbered_cash.sub(&lot.reserved_outlay);
+            acct.free_cash = acct.free_cash.add(&lot.reserved_outlay);
+        } else {
+            let was_working = matches!(self.open_lots[pos].status, LotStatus::Working);
+            self.open_lots[pos].status = LotStatus::Filled {
+                filled_qty: confirmed_filled_qty.clone(),
+            };
+            if was_working {
+                self.filled_count += 1;
+            }
+        }
+
+        if let Some(pid) = parent_id {
+            if let Some(parent) = self.open_lots.iter_mut().find(|l| l.lot_id == pid) {
+                if matches!(parent.pending_hedge_qty.compare(&requested_qty), Cmp::Less) {
+                    return Err(format!("pending_hedge_qty underflow on parent lot {pid:?}"));
+                }
+                parent.pending_hedge_qty = parent.pending_hedge_qty.sub(&requested_qty);
+                parent.filled_hedge_qty = parent.filled_hedge_qty.add(&confirmed_filled_qty);
+            }
+        }
+        Ok(())
+    }
+
+    /// Remaining unhedged filled quantity on `lot_id` (`filled_qty - filled_hedge_qty - pending_hedge_qty`).
+    pub fn unhedged_filled_qty(&self, lot_id: &str) -> Q {
+        let Some(lot) = self.get_lot(lot_id) else {
+            return Q::zero();
+        };
+        let LotStatus::Filled { filled_qty } = &lot.status else {
+            return Q::zero();
+        };
+        let committed = lot.filled_hedge_qty.add(&lot.pending_hedge_qty);
+        if matches!(filled_qty.compare(&committed), Cmp::Greater) {
+            filled_qty.sub(&committed)
+        } else {
+            Q::zero()
+        }
+    }
+
     /// Cancel an unfilled `Working` reserved lot, releasing 100% of its encumbered cash back to
-    /// free cash. Refuses to cancel a lot that has confirmed fills!
+    /// free cash AND releasing any `pending_hedge_qty` on its parent lot! Refuses to cancel a lot
+    /// that has confirmed fills!
     pub fn cancel_unfilled_lot(&mut self, lot_id: &str) -> Result<(), String> {
         let Some(pos) = self.open_lots.iter().position(|l| l.lot_id == lot_id) else {
             return Err(format!("lot {lot_id:?} not found"));
@@ -466,6 +557,13 @@ impl DeskLedger {
             ));
         }
         let lot = self.open_lots.remove(pos);
+        if let Some(pid) = &lot.parent_hedged_lot_id {
+            if let Some(parent) = self.open_lots.iter_mut().find(|l| l.lot_id == *pid) {
+                if !matches!(parent.pending_hedge_qty.compare(&lot.qty), Cmp::Less) {
+                    parent.pending_hedge_qty = parent.pending_hedge_qty.sub(&lot.qty);
+                }
+            }
+        }
         let Some(acct) = self.accounts.get_mut(&lot.account_key) else {
             return Err(format!("missing account {}", lot.account_key));
         };

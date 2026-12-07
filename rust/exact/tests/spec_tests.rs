@@ -497,4 +497,52 @@ fn authority_funding_and_certificate_enforce_all_live_gates() {
             worst_case_downside: Q::from_u64(5),
         }
     );
+
+    // 13. sierra-prelive-0f4e914 §4 control: Kalshi 2 ct @ $0.47 (M=0.07) under 200 x 0.01-ct
+    //     microdollar-rounded fills incurs >= $0.9750 total debit -> $0.9749 cash MUST be refused!
+    let kalshi_frac_step = FundingStep {
+        buy_only_venue: false,
+        side: Side::Buy,
+        limit_price: rat(47, 100),
+        qty: Q::from_u64(2),
+        schedule: FeeSchedule::QuadraticRoundUp {
+            coeff: rat(7, 100),
+            quantum: q_centicent,
+        },
+    };
+    assert!(matches!(
+        check_prefix_funded(&rat(9749, 10_000), &kalshi_frac_step),
+        PrefixFundingVerdict::RefusedPrefixCashDeficit { .. }
+    ));
+    assert!(matches!(
+        check_prefix_funded(&rat(9751, 10_000), &kalshi_frac_step),
+        PrefixFundingVerdict::Funded { .. }
+    ));
+
+    // 14. sierra-prelive-0f4e914 §4 control: PMUS gross taker 5 ct @ $0.50 incurs $0.09 gross debit
+    //     upfront -> worst_prefix_fee MUST be >= $0.09 ($0.18 partition bound)!
+    let pmus_gross_step = FundingStep {
+        buy_only_venue: false,
+        side: Side::Buy,
+        limit_price: rat(50, 100),
+        qty: Q::from_u64(5),
+        schedule: FeeSchedule::QuadraticCappedBankers {
+            coeff: rat(695, 10_000),
+            quantum: Quantum::unit_fraction(PosMag::from_u64(100).unwrap()),
+        },
+    };
+    match check_prefix_funded(&Q::from_u64(10), &pmus_gross_step) {
+        PrefixFundingVerdict::Funded {
+            expected_fee,
+            worst_prefix_fee,
+            ..
+        } => {
+            assert!(expected_fee == rat(9, 100));
+            assert!(matches!(worst_prefix_fee.compare(&rat(9, 100)), Cmp::Greater | Cmp::Equal));
+        }
+        PrefixFundingVerdict::RefusedBuyOnlyVenue
+        | PrefixFundingVerdict::RefusedInvalidPrice
+        | PrefixFundingVerdict::RefusedNonPositiveQty
+        | PrefixFundingVerdict::RefusedPrefixCashDeficit { .. } => panic!("expected Funded"),
+    }
 }
