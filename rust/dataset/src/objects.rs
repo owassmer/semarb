@@ -1,37 +1,250 @@
-//! The five canonical fold objects (`2026-12-07-dataset-fold.md` §2):
-//! `Query`, `Posing`, `Forecast`, `Assessment`, and `Dataset`.
+//! Kernel-native opaque entity identities and the five canonical fold objects
+//! (`2026-12-07-dataset-fold.md` §2, `2026-12-07-lcf-kernel-spec.md` §3):
+//! `EntityKey`, `Query`, `Posing`, `Forecast`, `Assessment`, and `Dataset`.
 //!
 //! Invariants enforced by construction:
-//! - Assessments accumulate immutably by `(PosingId, evaluation_cut.next)`: later evidence adds
-//!   new assessments at its own cut and never mutates or erases an earlier one.
-//! - First ruling-as-issued cut and first finality cut are distinct queries on the assessment log.
-//! - Scalar/graded values (`ExactRat`) remain distinct from booleans (a scalar `0` or `1` is not
-//!   silently collapsed into binary `false`/`true`, per §7).
-//! - Cross-source identity links carry constitutive evidence or explicit proposed status; no
-//!   prefix or substring of a key is read as meaning.
+//! - **Zero stringly-typed `SubjectId`:** every entity is an opaque [`EntityKey`] extracted
+//!   directly from `exact::name::*` / `exact::history::Mechanism` (bytes used strictly for
+//!   equality/routing — NEVER parsed as meaning, guaranteeing Gate §6.4 renaming equivariance!).
+//! - **Zero `ExactRat` duplication:** every rational is arbitrary-precision `exact::num::Q`.
+//! - **Explicit `revises: Opt<Scoped>` tracking:** `Dataset::revisions_of` preserves the full
+//!   revision chain so an earlier `preliminary == Some(false)` entry is NEVER mistaken for final
+//!   if later revised.
+//! - **Immutable cut-indexed assessments:** later evidence adds assessments at its own cut and
+//!   never mutates or erases earlier cuts.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
+use exact::history::Mechanism;
+use exact::name::{Agreement, Asset, Party, Quantity, Scoped, Source};
+use exact::num::Q;
+use exact::schema::ProvisionId;
 use tape::record::{Cut, Digest, Seq, Stamp, What};
 
-use crate::clock::{Instant, TemporalOrder};
+use crate::clock::{ClockInstant, TemporalOrder};
 use crate::coverage::CoverageClaimId;
-use crate::rat::ExactRat;
+use crate::num_util::{q_gt, q_lt, q_to_ratio_string};
 use crate::DatasetError;
 
-/// Writer-issued identity within its explicit namespace.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SubjectId {
-    pub namespace: String,
-    pub key: String,
+/// Opaque `(registry, code)` bytes extracted from `exact::name::Scoped` solely for map indexing,
+/// revision tracking, and lossless serialization (NEVER inspected as surface meaning!).
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OpaqueScopedKey {
+    registry: Vec<u8>,
+    code: Vec<u8>,
 }
 
-impl SubjectId {
-    pub fn new(namespace: impl Into<String>, key: impl Into<String>) -> Self {
-        SubjectId {
-            namespace: namespace.into(),
-            key: key.into(),
+impl OpaqueScopedKey {
+    pub fn from_scoped(s: &Scoped) -> Self {
+        OpaqueScopedKey {
+            registry: s.registry().to_vec(),
+            code: s.code().to_vec(),
         }
+    }
+
+    pub fn from_bytes(registry: impl Into<Vec<u8>>, code: impl Into<Vec<u8>>) -> Self {
+        OpaqueScopedKey {
+            registry: registry.into(),
+            code: code.into(),
+        }
+    }
+
+    pub fn registry(&self) -> &[u8] {
+        &self.registry
+    }
+
+    pub fn code(&self) -> &[u8] {
+        &self.code
+    }
+}
+
+impl fmt::Debug for OpaqueScopedKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpaqueScopedKey")
+            .field("registry", &String::from_utf8_lossy(&self.registry))
+            .field("code", &String::from_utf8_lossy(&self.code))
+            .finish()
+    }
+}
+
+/// Kind of entity addressed by an opaque [`EntityKey`], matching `exact::history::Mechanism` 1:1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EntityKind {
+    VenueListing,
+    Agreement,
+    Account,
+    Rail,
+    Source,
+    Asset,
+    Party,
+    PublisherQuantity,
+    PowerProvision,
+    Desk,
+    Arrival,
+    Reader,
+}
+
+impl EntityKind {
+    pub fn as_tag(self) -> u8 {
+        match self {
+            EntityKind::VenueListing => 0,
+            EntityKind::Agreement => 1,
+            EntityKind::Account => 2,
+            EntityKind::Rail => 3,
+            EntityKind::Source => 4,
+            EntityKind::Asset => 5,
+            EntityKind::Party => 6,
+            EntityKind::PublisherQuantity => 7,
+            EntityKind::PowerProvision => 8,
+            EntityKind::Desk => 9,
+            EntityKind::Arrival => 10,
+            EntityKind::Reader => 11,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EntityKind::VenueListing => "VenueListing",
+            EntityKind::Agreement => "Agreement",
+            EntityKind::Account => "Account",
+            EntityKind::Rail => "Rail",
+            EntityKind::Source => "Source",
+            EntityKind::Asset => "Asset",
+            EntityKind::Party => "Party",
+            EntityKind::PublisherQuantity => "PublisherQuantity",
+            EntityKind::PowerProvision => "PowerProvision",
+            EntityKind::Desk => "Desk",
+            EntityKind::Arrival => "Arrival",
+            EntityKind::Reader => "Reader",
+        }
+    }
+}
+
+/// Opaque entity identity replacing stringly-typed `SubjectId`: carries ONLY `EntityKind` and
+/// opaque `exact::name` byte-pair keys for equality/routing (zero surface-string inspection!).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EntityKey {
+    kind: EntityKind,
+    primary: OpaqueScopedKey,
+    secondary: Option<OpaqueScopedKey>,
+}
+
+impl EntityKey {
+    pub fn opaque(
+        kind: EntityKind,
+        registry: impl Into<Vec<u8>>,
+        code: impl Into<Vec<u8>>,
+    ) -> Self {
+        EntityKey {
+            kind,
+            primary: OpaqueScopedKey::from_bytes(registry, code),
+            secondary: None,
+        }
+    }
+
+    pub fn opaque_pair(
+        kind: EntityKind,
+        primary: OpaqueScopedKey,
+        secondary: OpaqueScopedKey,
+    ) -> Self {
+        EntityKey {
+            kind,
+            primary,
+            secondary: Some(secondary),
+        }
+    }
+
+    pub fn from_agreement(kind: EntityKind, a: &Agreement) -> Self {
+        EntityKey {
+            kind,
+            primary: OpaqueScopedKey::from_scoped(a.id()),
+            secondary: None,
+        }
+    }
+
+    pub fn from_source(s: &Source) -> Self {
+        EntityKey {
+            kind: EntityKind::Source,
+            primary: OpaqueScopedKey::from_scoped(s.id()),
+            secondary: None,
+        }
+    }
+
+    pub fn from_asset(a: &Asset) -> Self {
+        EntityKey {
+            kind: EntityKind::Asset,
+            primary: OpaqueScopedKey::from_scoped(a.id()),
+            secondary: None,
+        }
+    }
+
+    pub fn from_party(p: &Party) -> Self {
+        EntityKey {
+            kind: EntityKind::Party,
+            primary: OpaqueScopedKey::from_scoped(p.id()),
+            secondary: None,
+        }
+    }
+
+    pub fn from_publisher(party: &Party, quantity: &Quantity) -> Self {
+        EntityKey {
+            kind: EntityKind::PublisherQuantity,
+            primary: OpaqueScopedKey::from_scoped(party.id()),
+            secondary: Some(OpaqueScopedKey::from_scoped(quantity.id())),
+        }
+    }
+
+    pub fn from_power(agreement: &Agreement, provision: &ProvisionId) -> Self {
+        EntityKey {
+            kind: EntityKind::PowerProvision,
+            primary: OpaqueScopedKey::from_scoped(agreement.id()),
+            secondary: Some(OpaqueScopedKey::from_bytes(
+                provision.source.id().code().to_vec(),
+                provision.locator.bytes().to_vec(),
+            )),
+        }
+    }
+
+    /// Exhaustive 1:1 projection from `exact::history::Mechanism` (zero wildcards!).
+    pub fn from_mechanism(m: &Mechanism) -> Self {
+        match m {
+            Mechanism::Publisher { party, quantity } => Self::from_publisher(party, quantity),
+            Mechanism::Power {
+                agreement,
+                provision,
+            } => Self::from_power(agreement, provision),
+            Mechanism::Venue { listing } => Self::from_agreement(EntityKind::VenueListing, listing),
+            Mechanism::Rail { rail_agreement } => {
+                Self::from_agreement(EntityKind::Rail, rail_agreement)
+            }
+            Mechanism::Keeper { account } => Self::from_agreement(EntityKind::Account, account),
+            Mechanism::Issuer { source } => Self::from_source(source),
+            Mechanism::Parties { agreement } => {
+                Self::from_agreement(EntityKind::Agreement, agreement)
+            }
+            Mechanism::Desk => {
+                EntityKey::opaque(EntityKind::Desk, b"desk".to_vec(), b"self".to_vec())
+            }
+            Mechanism::Arrival => {
+                EntityKey::opaque(EntityKind::Arrival, b"desk".to_vec(), b"arrival".to_vec())
+            }
+            Mechanism::Reader => {
+                EntityKey::opaque(EntityKind::Reader, b"desk".to_vec(), b"reader".to_vec())
+            }
+        }
+    }
+
+    pub fn kind(&self) -> EntityKind {
+        self.kind
+    }
+
+    pub fn primary(&self) -> &OpaqueScopedKey {
+        &self.primary
+    }
+
+    pub fn secondary(&self) -> Option<&OpaqueScopedKey> {
+        self.secondary.as_ref()
     }
 }
 
@@ -39,14 +252,14 @@ impl SubjectId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdentityLink {
     Constitutive {
-        lhs: SubjectId,
-        rhs: SubjectId,
+        lhs: EntityKey,
+        rhs: EntityKey,
         authority_row: String,
         evidence_seqs: Vec<Seq>,
     },
     Proposed {
-        lhs: SubjectId,
-        rhs: SubjectId,
+        lhs: EntityKey,
+        rhs: EntityKey,
         proposal_ref: String,
     },
 }
@@ -54,9 +267,7 @@ pub enum IdentityLink {
 /// Which version/authority rule governs a posing's evaluation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum VersionRule {
-    /// Evaluate under governing terms and versions established at the posing's `input_cut`.
     FixedAtInputCut,
-    /// Evaluate under the governing authority and revisions applicable to the target at `evaluation_cut`.
     GoverningTargetAtEvaluation { authority_rule_id: String },
 }
 
@@ -64,11 +275,11 @@ pub enum VersionRule {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AnswerType {
     Boolean,
-    /// Exact graded/scalar payoff in rational units (e.g. `[0, 1]` fractional or scalar settlement).
+    /// Exact graded/scalar payoff in arbitrary-precision `exact::num::Q`.
     GradedRational {
         unit: String,
     },
-    /// Exact timestamp on an origin or host clock.
+    /// Exact timestamp on an explicit clock.
     Instant,
     /// Writer-stated symbolic token (e.g. settlement state or discrete category).
     Symbol {
@@ -84,15 +295,45 @@ pub enum AnswerType {
     },
 }
 
-/// Typed answer value at the precision its writer states.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Typed answer value at the precision its writer states (arbitrary-precision `exact::num::Q`).
+#[derive(Clone, PartialEq, Eq)]
 pub enum AnswerValue {
     Boolean(bool),
-    GradedRational { value: ExactRat, unit: String },
-    Instant(Instant),
+    GradedRational { value: Q, unit: String },
+    Instant(ClockInstant),
     Symbol { vocabulary: String, token: String },
-    CashCompletionVector(Vec<ExactRat>),
-    Distribution(Vec<(String, ExactRat)>),
+    CashCompletionVector(Vec<Q>),
+    Distribution(Vec<(String, Q)>),
+}
+
+impl fmt::Debug for AnswerValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AnswerValue::Boolean(b) => f.debug_tuple("Boolean").field(b).finish(),
+            AnswerValue::GradedRational { value, unit } => f
+                .debug_struct("GradedRational")
+                .field("value", &q_to_ratio_string(value))
+                .field("unit", unit)
+                .finish(),
+            AnswerValue::Instant(i) => f.debug_tuple("Instant").field(i).finish(),
+            AnswerValue::Symbol { vocabulary, token } => f
+                .debug_struct("Symbol")
+                .field("vocabulary", vocabulary)
+                .field("token", token)
+                .finish(),
+            AnswerValue::CashCompletionVector(v) => {
+                let strs: Vec<String> = v.iter().map(q_to_ratio_string).collect();
+                f.debug_tuple("CashCompletionVector").field(&strs).finish()
+            }
+            AnswerValue::Distribution(entries) => {
+                let strs: Vec<(&str, String)> = entries
+                    .iter()
+                    .map(|(k, p)| (k.as_str(), q_to_ratio_string(p)))
+                    .collect();
+                f.debug_tuple("Distribution").field(&strs).finish()
+            }
+        }
+    }
 }
 
 impl AnswerValue {
@@ -115,20 +356,19 @@ impl AnswerValue {
                 if entries.is_empty() || labels.is_empty() {
                     return false;
                 }
-                let mut sum = ExactRat::ZERO;
+                let zero = Q::zero();
+                let one = Q::one();
+                let mut sum = Q::zero();
                 for (lbl, p) in entries {
                     if !labels.iter().any(|allowed| allowed == lbl) {
                         return false;
                     }
-                    if *p < ExactRat::ZERO || *p > ExactRat::ONE {
+                    if q_lt(p, &zero) || q_gt(p, &one) {
                         return false;
                     }
-                    match sum.checked_add(*p) {
-                        Ok(next) => sum = next,
-                        Err(_) => return false,
-                    }
+                    sum = sum.add(p);
                 }
-                sum == ExactRat::ONE
+                sum == one
             }
             (
                 AnswerValue::Boolean(_),
@@ -185,18 +425,16 @@ impl AnswerValue {
 /// Target specification in valid time for a query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValidTimeTarget {
-    /// Point-in-time target at an explicit instant (e.g. market state at cut).
-    AtInstant(Instant),
-    /// Event resolution / determination over a bounded or open valid-time horizon.
+    AtInstant(ClockInstant),
     Determination {
-        horizon_end: Option<Instant>,
+        horizon_end: Option<ClockInstant>,
         authority_namespace: String,
     },
-    /// Continuation over a recorded or declared horizon after `input_cut`.
-    Continuation { horizon_ns: Option<u64> },
+    Continuation {
+        horizon_ns: Option<u64>,
+    },
 }
 
-/// Unique identifier for a query, posing, forecast, or authoritative occurrence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct QueryId(pub u64);
 
@@ -206,27 +444,17 @@ pub struct PosingId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ForecastId(pub u64);
 
-/// Authoritative occurrence identity so multiple reports of one occurrence keep one identity
-/// while retaining separate arrival records (`2026-12-07-dataset-fold.md` §§2, 12).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct OccurrenceId {
-    pub authority: String,
-    pub occurrence_key: String,
-}
-
-/// A typed query of the schema (SPEC §9).
+/// Typed query of the schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Query {
     pub id: QueryId,
     pub schema_kind: String,
-    pub subjects: Vec<SubjectId>,
+    pub entities: Vec<EntityKey>,
     pub answer_type: AnswerType,
     pub target: ValidTimeTarget,
 }
 
 /// A query bound to an input cut, target, and applicable version rule.
-///
-/// Posing reads the prefix up to `input_cut` alone; later evidence never removes an earlier posing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Posing {
     pub id: PosingId,
@@ -235,11 +463,10 @@ pub struct Posing {
     pub version_rule: VersionRule,
     pub posing_rule_id: String,
     pub posing_rule_version: String,
-    /// Optional desk action/policy attribution when the desk's own act resolves or affects the query.
     pub desk_action: Option<DeskActionAttribution>,
 }
 
-/// Attribution when a desk action resolves or influences an assessment (§§5, 12).
+/// Attribution when a desk action resolves or influences an assessment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeskActionAttribution {
     pub action_key: String,
@@ -248,8 +475,8 @@ pub struct DeskActionAttribution {
     pub act_seq: Seq,
 }
 
-/// A prediction issued by a model or baseline at an explicit publication cut.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A prediction issued by a model or baseline at an explicit publication cut (arbitrary-precision `Q`).
+#[derive(Clone, PartialEq, Eq)]
 pub struct Forecast {
     pub id: ForecastId,
     pub posing_id: PosingId,
@@ -257,24 +484,31 @@ pub struct Forecast {
     pub model_version: String,
     pub scope_id: String,
     pub publication_cut: Cut,
-    /// Probability or expected payoff in exact rationals (`[0, 1]` for binary/unit-payout claims).
-    pub point_estimate: ExactRat,
-    /// Credal enclosure `[lower, upper]` matching the law's evidence width (`SPEC §8`).
-    pub credal_lower: ExactRat,
-    pub credal_upper: ExactRat,
-    /// Cryptographic digest binding model weights, terms, evidence, and projection versions.
+    pub point_estimate: Q,
+    pub credal_lower: Q,
+    pub credal_upper: Q,
     pub lineage_digest: Digest,
 }
 
-/// Finality status of an established answer (`2026-12-07-dataset-fold.md` §2).
+impl fmt::Debug for Forecast {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Forecast")
+            .field("id", &self.id)
+            .field("posing_id", &self.posing_id)
+            .field("point_estimate", &q_to_ratio_string(&self.point_estimate))
+            .field("credal_lower", &q_to_ratio_string(&self.credal_lower))
+            .field("credal_upper", &q_to_ratio_string(&self.credal_upper))
+            .finish()
+    }
+}
+
+/// Finality status of an established answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Finality {
-    /// Ruling issued, not yet established final under the target's authority/revision rule.
     Preliminary {
         authority_rule: String,
         remaining_premise: String,
     },
-    /// Established final under the target's authority and revision rule.
     Final {
         authority_rule: String,
         finality_evidence: Vec<Seq>,
@@ -288,47 +522,66 @@ pub struct OpenPremise {
     pub job: String,
 }
 
-/// What evidence at an evaluation cut establishes for a posing (`2026-12-07-dataset-fold.md` §2).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What evidence at an evaluation cut establishes for a posing.
+#[derive(Clone, PartialEq, Eq)]
 pub enum AnswerSupport {
-    /// Compatible histories are inhabited and all yield `value`.
     Established {
         value: AnswerValue,
         finality: Finality,
     },
-    /// Compatible histories are inhabited and span a warranted enclosure; open premises name jobs.
     Enclosure {
-        lower: Option<ExactRat>,
-        upper: Option<ExactRat>,
+        lower: Option<Q>,
+        upper: Option<Q>,
         compatible_values: Option<Vec<AnswerValue>>,
         open_premises: Vec<OpenPremise>,
     },
-    /// Conflicting source-licensed assertions for the same instrument and instant (§7): retain
-    /// every conflicting record and request authoritative read-back rather than silently picking one.
     Conflict {
         conflicting_seqs: Vec<Seq>,
         readback_job: String,
     },
 }
 
-/// Censoring state of an observation at an evaluation cut (§2).
-///
-/// Enforces the exact epistemic rules:
-/// - A lower bound on occurrence time requires positive evidence of prior absence.
-/// - A finite horizon establishes absence only when coverage excludes occurrence across the interval.
+impl fmt::Debug for AnswerSupport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AnswerSupport::Established { value, finality } => f
+                .debug_struct("Established")
+                .field("value", value)
+                .field("finality", finality)
+                .finish(),
+            AnswerSupport::Enclosure {
+                lower,
+                upper,
+                compatible_values,
+                open_premises,
+            } => f
+                .debug_struct("Enclosure")
+                .field("lower", &lower.as_ref().map(q_to_ratio_string))
+                .field("upper", &upper.as_ref().map(q_to_ratio_string))
+                .field("compatible_values", compatible_values)
+                .field("open_premises", open_premises)
+                .finish(),
+            AnswerSupport::Conflict {
+                conflicting_seqs,
+                readback_job,
+            } => f
+                .debug_struct("Conflict")
+                .field("conflicting_seqs", conflicting_seqs)
+                .field("readback_job", readback_job)
+                .finish(),
+        }
+    }
+}
+
+/// Censoring state of an observation at an evaluation cut.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Censoring {
-    /// Target occurrence is observed/established by this cut.
     Uncensored,
-    /// Target occurrence is not established by `endpoint_cut`.
     RightCensored {
         endpoint_cut: Cut,
-        /// `Some` only when evidence positively excludes prior occurrence up to `endpoint_cut`.
         prior_absence_evidence: Option<Vec<CoverageClaimId>>,
-        /// `Some` when whole coverage to a horizon establishes determination was still due.
-        still_due_horizon: Option<Instant>,
+        still_due_horizon: Option<ClockInstant>,
     },
-    /// Target occurrence is bounded between `lower_cut` and `upper_cut`.
     IntervalCensored {
         lower_cut: Cut,
         upper_cut: Cut,
@@ -336,14 +589,14 @@ pub enum Censoring {
     },
 }
 
-/// Separate arrival record for one authoritative occurrence (§2).
+/// Separate arrival record for one authoritative occurrence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OccurrenceArrival {
-    pub occurrence: OccurrenceId,
+    pub occurrence: OpaqueScopedKey,
     pub record_seq: Seq,
     pub writer_origin: String,
     pub channel: String,
-    pub source_instant: Option<Instant>,
+    pub source_instant: Option<ClockInstant>,
 }
 
 /// What the evidence supports for a posing at one specific `evaluation_cut`.
@@ -356,20 +609,16 @@ pub struct Assessment {
     pub coverage_refs: Vec<CoverageClaimId>,
     pub evidence_seqs: Vec<Seq>,
     pub arrivals: Vec<OccurrenceArrival>,
-    /// Evidenced temporal relation between input/issuance and target/publication instants.
     pub temporal_order: TemporalOrder,
-    /// Governing row/authority identifiers that warranted this assessment.
     pub authority_lineage: Vec<String>,
 }
 
 /// **Sealed** constitutive `WeightBundle` activation authorization witness recorded onto `Dataset`
-/// strictly through `Fold::step_record` from a non-`Began` constitutive statement (LCF Rule 2,
-/// `sierra-centre-a399a10.md` §2: private fields, impossible to construct outside `dataset`!).
+/// strictly through `Fold::step_record`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedAuthorization {
     pub(crate) record_seq: Seq,
     pub(crate) recorded_at_cut: Cut,
-    pub(crate) authority: String,
     pub(crate) bundle_digest: Digest,
     pub(crate) authorized_scope: String,
     pub(crate) authorization_digest: Digest,
@@ -382,10 +631,6 @@ impl RecordedAuthorization {
 
     pub fn recorded_at_cut(&self) -> Cut {
         self.recorded_at_cut
-    }
-
-    pub fn authority(&self) -> &str {
-        &self.authority
     }
 
     pub fn bundle_digest(&self) -> Digest {
@@ -401,14 +646,11 @@ impl RecordedAuthorization {
     }
 }
 
-/// **Sealed** constitutive semantic-block transform attestation witness recorded onto `Dataset`
-/// strictly through `Fold::step_record`, enforcing functional determinism
-/// `(encoder_digest, payload_digest) -> output_blocks_digest` (LCF Rule 2, `sierra-centre-a399a10.md` §2).
+/// **Sealed** constitutive semantic-block transform attestation witness recorded onto `Dataset`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedTransformAttestation {
     pub(crate) record_seq: Seq,
     pub(crate) recorded_at_cut: Cut,
-    pub(crate) authority: String,
     pub(crate) encoder_digest: Digest,
     pub(crate) payload_digest: Digest,
     pub(crate) output_blocks_digest: Digest,
@@ -422,10 +664,6 @@ impl RecordedTransformAttestation {
 
     pub fn recorded_at_cut(&self) -> Cut {
         self.recorded_at_cut
-    }
-
-    pub fn authority(&self) -> &str {
-        &self.authority
     }
 
     pub fn encoder_digest(&self) -> Digest {
@@ -445,13 +683,11 @@ impl RecordedTransformAttestation {
     }
 }
 
-/// **Sealed** recorded pre-determination forecast statement stored strictly by `Fold::step_record`
-/// from a non-`Began`, constitutive `AssertionContent::ForecastIssuance` record.
+/// **Sealed** recorded pre-determination forecast statement stored strictly by `Fold::step_record`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedForecastStatement {
     pub(crate) record_seq: Seq,
     pub(crate) recorded_at_cut: Cut,
-    pub(crate) authority: String,
     pub(crate) posing_id: PosingId,
     pub(crate) forecast_id: ForecastId,
     pub(crate) model_bundle_digest: Digest,
@@ -468,10 +704,6 @@ impl RecordedForecastStatement {
 
     pub fn recorded_at_cut(&self) -> Cut {
         self.recorded_at_cut
-    }
-
-    pub fn authority(&self) -> &str {
-        &self.authority
     }
 
     pub fn posing_id(&self) -> PosingId {
@@ -503,17 +735,52 @@ impl RecordedForecastStatement {
     }
 }
 
-/// **Sealed** tape-recorded pre-determination forecast issuance witness (LCF Rules 1 & 3,
-/// `sierra-centre-a399a10.md` §1):
-///
-/// Constructible ONLY via [`Self::verified_on`], which derives BOTH `forecast_cut` (from the
-/// constitutive `AssertionContent::ForecastIssuance` record on `Dataset`) AND
-/// `first_determination_cut` (from `Dataset::first_establishing_assessment`, NEVER caller-supplied!)
-/// and enforces `posing.input_cut <= forecast_cut < first_determination_cut` whenever a
-/// determination exists.
-///
-/// Structurally distinct from [`HistoricalReplayForecast`] so passing an offline replay into
-/// [`crate::scoring::TrajectoryLawTransportCertificate`] is a **compile-time type error**!
+/// **Sealed** constitutive law-family provenance-atom upper bound recorded onto `Dataset` in `exact::num::Q`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RecordedLawAtomBound {
+    pub(crate) record_seq: Seq,
+    pub(crate) recorded_at_cut: Cut,
+    pub(crate) atom_id: String,
+    pub(crate) law_family_digest: Digest,
+    pub(crate) max_prob_in_admitted_family: Q,
+}
+
+impl fmt::Debug for RecordedLawAtomBound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecordedLawAtomBound")
+            .field("record_seq", &self.record_seq)
+            .field("atom_id", &self.atom_id)
+            .field(
+                "max_prob_in_admitted_family",
+                &q_to_ratio_string(&self.max_prob_in_admitted_family),
+            )
+            .finish()
+    }
+}
+
+impl RecordedLawAtomBound {
+    pub fn record_seq(&self) -> Seq {
+        self.record_seq
+    }
+
+    pub fn recorded_at_cut(&self) -> Cut {
+        self.recorded_at_cut
+    }
+
+    pub fn atom_id(&self) -> &str {
+        &self.atom_id
+    }
+
+    pub fn law_family_digest(&self) -> Digest {
+        self.law_family_digest
+    }
+
+    pub fn max_prob_in_admitted_family(&self) -> &Q {
+        &self.max_prob_in_admitted_family
+    }
+}
+
+/// **Sealed** tape-recorded pre-determination forecast issuance witness.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedForecastIssuance {
     posing_id: PosingId,
@@ -529,14 +796,6 @@ pub struct RecordedForecastIssuance {
 }
 
 impl RecordedForecastIssuance {
-    /// Authenticate a recorded pre-determination forecast issuance strictly from `dataset`
-    /// (zero caller-supplied cuts!):
-    /// 1. `posing_id` is registered on `dataset`;
-    /// 2. `dataset` holds a constitutive [`RecordedForecastStatement`] at `forecast_record_seq`
-    ///    matching `(posing_id, forecast_id)`, with authenticated `forecast_cut` satisfying
-    ///    `posing.input_cut.next <= forecast_cut.next` and `forecast_record_seq < forecast_cut.next`;
-    /// 3. If `dataset.first_establishing_assessment(posing_id)` exists at `det_cut`, verifies
-    ///    `forecast_cut.next < det_cut.next` (refusing post-determination forecasts unconditionally!).
     pub fn verified_on(
         dataset: &Dataset,
         posing_id: PosingId,
@@ -654,11 +913,7 @@ impl RecordedForecastIssuance {
     }
 }
 
-/// Offline / historical replay forecast computed retrospectively over a recorded prefix (LCF Rule 3,
-/// `sierra-centre-a399a10.md` §1).
-///
-/// Deliberately carries **ZERO** conversion into [`RecordedForecastIssuance`] so retrospective
-/// replay evaluations can NEVER enter [`crate::scoring::TrajectoryLawTransportCertificate`]!
+/// Offline / historical replay forecast computed retrospectively (NEVER convertible into `RecordedForecastIssuance`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoricalReplayForecast {
     pub posing_id: PosingId,
@@ -670,23 +925,17 @@ pub struct HistoricalReplayForecast {
     pub credal_family_digest: Digest,
 }
 
-/// **Sealed** causal issuance record stamping a posing strictly at its actual posing transition cut
-/// (NEVER backdated to an earlier market observation's timestamp! `sierra-centre-a399a10.md` §1).
+/// **Sealed** causal issuance record stamping a posing strictly at its actual posing transition cut.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PosingIssuance {
     posing_id: PosingId,
-    /// Exact tape cut where the posing rule actually fired.
     issued_cut: Cut,
     issued_permitted_step: u64,
-    /// Wall-clock timestamp of the posing transition cut.
     issued_wall_ns: u64,
-    /// Optional timestamp of the most recent prior observation for the posing's primary subject,
-    /// kept strictly separate from `issued_wall_ns` so quote staleness is always explicit!
     last_observation_wall_ns: Option<u64>,
 }
 
 impl PosingIssuance {
-    /// Construct a verified [`PosingIssuance`] anchored strictly to `posing.input_cut` on `dataset`.
     pub fn verified_on(
         dataset: &Dataset,
         posing_id: PosingId,
@@ -707,7 +956,7 @@ impl PosingIssuance {
         if issued_cut != posing.input_cut {
             return Err(DatasetError::CutViolation {
                 detail: format!(
-                    "posing {} issuance cut ({}, {}) must equal posing.input_cut ({}, {}); backdating to an earlier observation cut is forbidden",
+                    "posing {} issuance cut ({}, {}) must equal posing.input_cut ({}, {}); backdating forbidden",
                     posing_id.0,
                     issued_cut.next.0,
                     issued_cut.digest,
@@ -755,46 +1004,29 @@ impl PosingIssuance {
         self.last_observation_wall_ns
     }
 
-    /// Elapsed nanoseconds between the last prior observation and the actual issuance cut.
     pub fn observation_age_ns(&self) -> Option<u64> {
         self.last_observation_wall_ns
             .and_then(|obs| self.issued_wall_ns.checked_sub(obs))
     }
 }
 
-/// Causal epistemic role of a posing relative to a model checkpoint's authenticated
-/// `selection_cut` (`World/Statement.lean`, `NORTH_STAR_AND_REALITY.md` §2: continuous prequential
-/// learning with ZERO arbitrary percentage or wall-clock split thresholds!).
+/// Causal epistemic role of a posing relative to a model checkpoint's `selection_cut`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CausalEvaluationRole {
-    /// Posing was issued strictly before `selection_cut`: eligible for fitting/selection ONLY on
-    /// assessments whose `evaluation_cut <= selection_cut` (never peeking at later revelations!).
     PriorToSelectionCut,
-    /// Posing was issued at or after `selection_cut`: causally out-of-sample for any model
-    /// checkpoint selected using information strictly up to `selection_cut` (retaining BOTH
-    /// resolved and right-censored posings with zero dependence on future resolution!).
     OutOfSampleFromSelectionCut,
 }
 
-/// Cut-authenticated causal evaluation population bound to a posing rule and checkpoint
-/// `selection_cut` (`sierra-centre-a399a10.md` §1; zero arbitrary split thresholds).
-///
-/// Supports both single-checkpoint evaluation and continuous prequential/rolling checkpoint
-/// schedules (`selection_cut_1 <= selection_cut_2 <= ...`) where every posing is scored under the
-/// latest checkpoint selected strictly at or before its `issued_cut`.
+/// Cut-authenticated causal evaluation population bound to a posing rule and checkpoint `selection_cut`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecisionPopulation {
     pub population_id: String,
     pub posing_rule_digest: Digest,
-    /// Authenticated tape cut up to which model weights / checkpoints may be fitted and selected.
     pub selection_cut: Cut,
-    /// Optional authenticated upper cut closing an evaluation window (for rolling/prequential
-    /// windows `[selection_cut, end_cut)`). `None` keeps the evaluation horizon open-ended.
     pub window_end_cut: Option<Cut>,
 }
 
 impl DecisionPopulation {
-    /// Construct and authenticate a [`DecisionPopulation`] strictly against `dataset`'s cut chain.
     pub fn authenticated_on(
         dataset: &Dataset,
         population_id: impl Into<String>,
@@ -828,8 +1060,6 @@ impl DecisionPopulation {
         })
     }
 
-    /// Classify a posing strictly by its authenticated `issued_cut` relative to `selection_cut`
-    /// (ZERO dependence on future outcome revelation and ZERO arbitrary wall-clock thresholds!).
     pub fn classify_issuance(&self, issuance: &PosingIssuance) -> Option<CausalEvaluationRole> {
         if issuance.issued_cut.next < self.selection_cut.next {
             return Some(CausalEvaluationRole::PriorToSelectionCut);
@@ -842,48 +1072,56 @@ impl DecisionPopulation {
         Some(CausalEvaluationRole::OutOfSampleFromSelectionCut)
     }
 
-    /// True iff `assessment` is causally visible to a model selected at `self.selection_cut`
-    /// without peeking past `selection_cut` (`assessment.evaluation_cut.next <= selection_cut.next`).
     pub fn assessment_visible_at_selection(&self, assessment: &Assessment) -> bool {
         assessment.evaluation_cut.next <= self.selection_cut.next
     }
 }
 
-/// Immutable cut-indexed dataset binding its reconstruction inputs (`2026-12-07-dataset-fold.md` §2).
-///
-/// Holds references (`Cut`, `Seq`) to tape evidence — never copies raw payloads into feature rows.
-/// Maintains an authenticated cut chain (`cut_history: BTreeMap<Seq, Digest>`) so every posing,
-/// forecast, assessment, authorization, and transform cut is authenticated along one tape prefix:
-/// two distinct digests at the same ordinal are impossible by construction.
+/// One revision link recording that `revising_seq` / `revising_id` revised `target_id`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevisionRecord {
+    pub revising_seq: Seq,
+    pub recorded_at_cut: Cut,
+    pub revising_id: OpaqueScopedKey,
+}
+
+/// Immutable cut-indexed dataset binding its reconstruction inputs and revision chains.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Dataset {
-    /// The tape cut through which this dataset has been folded.
     pub tape_cut: Cut,
-    /// Authenticated history of `(Seq -> Digest)` along this tape's single prefix chain.
     cut_history: BTreeMap<Seq, Digest>,
-    /// Digest binding the sourced rows / evaluator version used.
     pub evaluator_version_digest: Digest,
-    /// Digest binding the posing rule set.
     pub posing_rule_digest: Digest,
-    /// Digest binding the permitted-information projection term.
     pub projection_digest: Digest,
     posings: BTreeMap<PosingId, Posing>,
     forecasts: BTreeMap<ForecastId, Forecast>,
-    /// Keyed by `(posing_id, evaluation_cut.next)` so earlier assessments are NEVER overwritten.
     assessments: BTreeMap<(PosingId, Seq), Assessment>,
     identity_links: Vec<IdentityLink>,
-    /// Constitutive `WeightBundle` authorizations recorded strictly via `Fold::step_record`.
     recorded_authorizations: BTreeMap<Seq, RecordedAuthorization>,
-    /// Constitutive semantic-block transform attestations recorded strictly via `Fold::step_record`.
     recorded_transforms: BTreeMap<Seq, RecordedTransformAttestation>,
-    /// Functional uniqueness map `(encoder_digest.0, payload_digest.0) -> output_blocks_digest`.
     transforms_by_input: BTreeMap<([u8; 32], [u8; 32]), Digest>,
-    /// Constitutive live pre-determination forecast issuances recorded strictly via `Fold::step_record`.
     recorded_forecast_statements: BTreeMap<Seq, RecordedForecastStatement>,
+    recorded_law_atoms: BTreeMap<Seq, RecordedLawAtomBound>,
+    law_atoms_by_id: BTreeMap<String, (Digest, Q)>,
+    /// Explicit revision chain `superseded_occurrence_id -> Vec<RevisionRecord>` populated from
+    /// `exact::history::ReportEntry.revises` and `ExerciseEntry::Fix.revises` (so an earlier
+    /// entry claiming `preliminary == Some(false)` is never mistaken for final once revised!).
+    revisions_by_target: BTreeMap<OpaqueScopedKey, Vec<RevisionRecord>>,
+}
+
+impl fmt::Debug for Dataset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Dataset")
+            .field("tape_cut", &self.tape_cut)
+            .field("posings", &self.posings.len())
+            .field("forecasts", &self.forecasts.len())
+            .field("assessments", &self.assessments.len())
+            .field("revisions_by_target", &self.revisions_by_target.len())
+            .finish()
+    }
 }
 
 impl Dataset {
-    /// Create a fresh dataset anchored at `Cut::empty()` (record 0).
     pub fn new(
         evaluator_version_digest: Digest,
         posing_rule_digest: Digest,
@@ -906,7 +1144,30 @@ impl Dataset {
             recorded_transforms: BTreeMap::new(),
             transforms_by_input: BTreeMap::new(),
             recorded_forecast_statements: BTreeMap::new(),
+            recorded_law_atoms: BTreeMap::new(),
+            law_atoms_by_id: BTreeMap::new(),
+            revisions_by_target: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn record_revision(&mut self, target: OpaqueScopedKey, record: RevisionRecord) {
+        let list = self.revisions_by_target.entry(target).or_default();
+        if !list.iter().any(|r| r == &record) {
+            list.push(record);
+        }
+    }
+
+    /// All recorded revisions superseding `target` up to `self.tape_cut`.
+    pub fn revisions_of(&self, target: &OpaqueScopedKey) -> &[RevisionRecord] {
+        match self.revisions_by_target.get(target) {
+            Some(v) => v.as_slice(),
+            None => &[],
+        }
+    }
+
+    /// True iff any recorded entry has revised `target` at or before `self.tape_cut`.
+    pub fn is_revised(&self, target: &OpaqueScopedKey) -> bool {
+        !self.revisions_of(target).is_empty()
     }
 
     pub(crate) fn validate_recorded_authorization(
@@ -1040,21 +1301,25 @@ impl Dataset {
                     detail: "RecordedForecastStatement Distribution cannot be empty".to_owned(),
                 });
             }
-            let mut sum = ExactRat::ZERO;
+            let q0 = Q::zero();
+            let q1 = Q::one();
+            let mut sum = Q::zero();
             for (lbl, p) in entries {
-                if lbl.is_empty() || *p < ExactRat::ZERO || *p > ExactRat::ONE {
+                if lbl.is_empty() || q_lt(p, &q0) || q_gt(p, &q1) {
                     return Err(DatasetError::ContractViolation {
                         detail: format!(
-                            "RecordedForecastStatement invalid Distribution entry ({lbl:?}, {p})"
+                            "RecordedForecastStatement invalid Distribution entry ({lbl:?}, {})",
+                            q_to_ratio_string(p)
                         ),
                     });
                 }
-                sum = sum.checked_add(*p)?;
+                sum = sum.add(p);
             }
-            if sum != ExactRat::ONE {
+            if sum != q1 {
                 return Err(DatasetError::ContractViolation {
                     detail: format!(
-                        "RecordedForecastStatement Distribution sums to {sum}, expected 1"
+                        "RecordedForecastStatement Distribution sums to {}, expected 1",
+                        q_to_ratio_string(&sum)
                     ),
                 });
             }
@@ -1077,7 +1342,91 @@ impl Dataset {
             .insert(stmt.record_seq, stmt);
     }
 
-    /// Look up a recorded constitutive pre-determination forecast statement at `seq`.
+    pub(crate) fn validate_recorded_law_atom(
+        &self,
+        atom: &RecordedLawAtomBound,
+    ) -> Result<(), DatasetError> {
+        let zero = Digest([0u8; 32]);
+        if atom.atom_id.is_empty() {
+            return Err(DatasetError::ContractViolation {
+                detail: "RecordedLawAtomBound requires non-empty atom_id".to_owned(),
+            });
+        }
+        if atom.law_family_digest == zero {
+            return Err(DatasetError::ContractViolation {
+                detail: format!(
+                    "RecordedLawAtomBound `{}` refuses all-zero law_family_digest",
+                    atom.atom_id
+                ),
+            });
+        }
+        let q0 = Q::zero();
+        let q1 = Q::one();
+        if q_lt(&atom.max_prob_in_admitted_family, &q0)
+            || q_gt(&atom.max_prob_in_admitted_family, &q1)
+        {
+            return Err(DatasetError::ContractViolation {
+                detail: format!(
+                    "RecordedLawAtomBound `{}` probability {} outside [0, 1]",
+                    atom.atom_id,
+                    q_to_ratio_string(&atom.max_prob_in_admitted_family)
+                ),
+            });
+        }
+        if atom.record_seq >= atom.recorded_at_cut.next {
+            return Err(DatasetError::CutViolation {
+                detail: format!(
+                    "RecordedLawAtomBound seq {} >= recorded_at_cut {}",
+                    atom.record_seq.0, atom.recorded_at_cut.next.0
+                ),
+            });
+        }
+        if let Some(existing) = self.recorded_law_atoms.get(&atom.record_seq) {
+            if existing != atom {
+                return Err(DatasetError::ContractViolation {
+                    detail: format!(
+                        "conflicting RecordedLawAtomBound at seq {}",
+                        atom.record_seq.0
+                    ),
+                });
+            }
+        }
+        if let Some((prev_fam, prev_prob)) = self.law_atoms_by_id.get(&atom.atom_id) {
+            if *prev_fam != atom.law_family_digest || *prev_prob != atom.max_prob_in_admitted_family
+            {
+                return Err(DatasetError::ContractViolation {
+                    detail: format!(
+                        "conflicting RecordedLawAtomBound for atom `{}`: existing ({prev_fam}, {}) vs new ({}, {})",
+                        atom.atom_id,
+                        q_to_ratio_string(prev_prob),
+                        atom.law_family_digest,
+                        q_to_ratio_string(&atom.max_prob_in_admitted_family)
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn insert_recorded_law_atom(&mut self, atom: RecordedLawAtomBound) {
+        self.law_atoms_by_id.insert(
+            atom.atom_id.clone(),
+            (
+                atom.law_family_digest,
+                atom.max_prob_in_admitted_family.clone(),
+            ),
+        );
+        self.recorded_law_atoms.insert(atom.record_seq, atom);
+    }
+
+    pub fn recorded_law_atom(&self, seq: Seq) -> Option<&RecordedLawAtomBound> {
+        self.recorded_law_atoms.get(&seq)
+    }
+
+    pub fn recorded_law_atoms(&self) -> &BTreeMap<Seq, RecordedLawAtomBound> {
+        &self.recorded_law_atoms
+    }
+
     pub fn recorded_forecast_statement(&self, seq: Seq) -> Option<&RecordedForecastStatement> {
         self.recorded_forecast_statements.get(&seq)
     }
@@ -1086,7 +1435,6 @@ impl Dataset {
         &self.recorded_forecast_statements
     }
 
-    /// Look up a recorded constitutive `WeightBundle` authorization at `seq`.
     pub fn recorded_authorization(&self, seq: Seq) -> Option<&RecordedAuthorization> {
         self.recorded_authorizations.get(&seq)
     }
@@ -1095,7 +1443,6 @@ impl Dataset {
         &self.recorded_authorizations
     }
 
-    /// Look up a recorded constitutive semantic-block transform attestation at `seq`.
     pub fn recorded_transform(&self, seq: Seq) -> Option<&RecordedTransformAttestation> {
         self.recorded_transforms.get(&seq)
     }
@@ -1104,7 +1451,6 @@ impl Dataset {
         &self.recorded_transforms
     }
 
-    /// Look up the uniquely attested `output_blocks_digest` for `(encoder_digest, payload_digest)`.
     pub fn verified_transform_output_digest(
         &self,
         encoder_digest: Digest,
@@ -1115,7 +1461,6 @@ impl Dataset {
             .copied()
     }
 
-    /// Pure read-only preview of `step_authenticated_cut` without mutating `self`.
     pub fn preview_step_authenticated_cut(
         &self,
         at: Stamp,
@@ -1128,9 +1473,6 @@ impl Dataset {
             })
     }
 
-    /// Pure read-only validation of a batch of posings that will be inserted immediately after
-    /// advancing the authenticated cut to `next_cut` (enables O(log N) atomic `Fold::step_record`
-    /// with zero `Dataset` cloning).
     pub fn validate_posing_batch(
         &self,
         next_cut: Cut,
@@ -1167,10 +1509,6 @@ impl Dataset {
         Ok(())
     }
 
-    /// Advance the authenticated tape cut by exactly one record (`tape_cut.after(at, what)`).
-    ///
-    /// This is the ONLY way `tape_cut` advances, guaranteeing a single cryptographic chain of
-    /// prefix digests — two distinct digests at the same ordinal can never both be accepted.
     pub fn step_authenticated_cut(&mut self, at: Stamp, what: &What) -> Result<Cut, DatasetError> {
         let next = self.preview_step_authenticated_cut(at, what)?;
         self.cut_history.insert(next.next, next.digest);
@@ -1178,7 +1516,6 @@ impl Dataset {
         Ok(next)
     }
 
-    /// Verify that `cut` belongs to this dataset's authenticated tape prefix chain.
     pub fn assert_authenticated_cut(&self, cut: Cut) -> Result<(), DatasetError> {
         match self.cut_history.get(&cut.next) {
             Some(expected) if *expected == cut.digest => Ok(()),
@@ -1197,14 +1534,12 @@ impl Dataset {
         }
     }
 
-    /// Look up the authenticated cut at ordinal `seq`, if folded.
     pub fn authenticated_cut_at(&self, seq: Seq) -> Option<Cut> {
         self.cut_history
             .get(&seq)
             .map(|&digest| Cut { next: seq, digest })
     }
 
-    /// Register a posing at its authenticated `input_cut`.
     pub fn add_posing(&mut self, posing: Posing) -> Result<(), DatasetError> {
         self.assert_authenticated_cut(posing.input_cut)?;
         if let Some(existing) = self.posings.get(&posing.id) {
@@ -1222,7 +1557,6 @@ impl Dataset {
         Ok(())
     }
 
-    /// Register an issued forecast bound to a known posing and authenticated `publication_cut`.
     pub fn add_forecast(&mut self, forecast: Forecast) -> Result<(), DatasetError> {
         self.assert_authenticated_cut(forecast.publication_cut)?;
         let Some(posing) = self.posings.get(&forecast.posing_id) else {
@@ -1244,16 +1578,16 @@ impl Dataset {
                 ),
             });
         }
-        if forecast.credal_lower > forecast.point_estimate
-            || forecast.point_estimate > forecast.credal_upper
+        if q_gt(&forecast.credal_lower, &forecast.point_estimate)
+            || q_gt(&forecast.point_estimate, &forecast.credal_upper)
         {
             return Err(DatasetError::ContractViolation {
                 detail: format!(
                     "forecast {} point estimate {} outside credal interval [{}, {}]",
                     forecast.id.0,
-                    forecast.point_estimate,
-                    forecast.credal_lower,
-                    forecast.credal_upper
+                    q_to_ratio_string(&forecast.point_estimate),
+                    q_to_ratio_string(&forecast.credal_lower),
+                    q_to_ratio_string(&forecast.credal_upper)
                 ),
             });
         }
@@ -1272,7 +1606,6 @@ impl Dataset {
         Ok(())
     }
 
-    /// Record an assessment at authenticated `evaluation_cut` without mutating earlier cuts.
     pub fn add_assessment(&mut self, assessment: Assessment) -> Result<(), DatasetError> {
         self.assert_authenticated_cut(assessment.evaluation_cut)?;
         let Some(posing) = self.posings.get(&assessment.posing_id) else {
@@ -1343,12 +1676,10 @@ impl Dataset {
         &self.identity_links
     }
 
-    /// Retrieve the exact assessment at `(posing_id, cut_seq)`, if recorded.
     pub fn assessment_at(&self, posing_id: PosingId, cut_seq: Seq) -> Option<&Assessment> {
         self.assessments.get(&(posing_id, cut_seq))
     }
 
-    /// All assessments recorded for a posing in ascending evaluation-cut order.
     pub fn assessments_for(&self, posing_id: PosingId) -> Vec<&Assessment> {
         self.assessments
             .range((posing_id, Seq(0))..=(posing_id, Seq(u64::MAX)))
@@ -1356,17 +1687,12 @@ impl Dataset {
             .collect()
     }
 
-    /// The least evaluation cut at or after `posing.input_cut` that establishes an answer
-    /// (preliminary or final), per §2.
     pub fn first_establishing_assessment(&self, posing_id: PosingId) -> Option<&Assessment> {
         self.assessments_for(posing_id)
             .into_iter()
             .find(|a| matches!(a.support, AnswerSupport::Established { .. }))
     }
 
-    /// The least evaluation cut that establishes a **final** answer under the authority's
-    /// revision rule — distinct from [`Self::first_establishing_assessment`] when a ruling is
-    /// initially preliminary or revised (§2).
     pub fn first_final_assessment(&self, posing_id: PosingId) -> Option<&Assessment> {
         self.assessments_for(posing_id).into_iter().find(|a| {
             matches!(
@@ -1379,8 +1705,6 @@ impl Dataset {
         })
     }
 
-    /// Return a restricted prefix view of all posings and assessments with cut `<= prefix_cut.next`,
-    /// after authenticating `prefix_cut` against this dataset's cut chain.
     pub fn restrict_to_cut(&self, prefix_cut: Cut) -> Result<Dataset, DatasetError> {
         self.assert_authenticated_cut(prefix_cut)?;
         let cut_history: BTreeMap<Seq, Digest> = self
@@ -1402,6 +1726,9 @@ impl Dataset {
             recorded_transforms: BTreeMap::new(),
             transforms_by_input: BTreeMap::new(),
             recorded_forecast_statements: BTreeMap::new(),
+            recorded_law_atoms: BTreeMap::new(),
+            law_atoms_by_id: BTreeMap::new(),
+            revisions_by_target: BTreeMap::new(),
         };
         for (&seq, auth) in &self.recorded_authorizations {
             if seq < prefix_cut.next && auth.recorded_at_cut.next <= prefix_cut.next {
@@ -1420,6 +1747,30 @@ impl Dataset {
         for (&seq, stmt) in &self.recorded_forecast_statements {
             if seq < prefix_cut.next && stmt.recorded_at_cut.next <= prefix_cut.next {
                 sub.recorded_forecast_statements.insert(seq, stmt.clone());
+            }
+        }
+        for (&seq, atom) in &self.recorded_law_atoms {
+            if seq < prefix_cut.next && atom.recorded_at_cut.next <= prefix_cut.next {
+                sub.law_atoms_by_id.insert(
+                    atom.atom_id.clone(),
+                    (
+                        atom.law_family_digest,
+                        atom.max_prob_in_admitted_family.clone(),
+                    ),
+                );
+                sub.recorded_law_atoms.insert(seq, atom.clone());
+            }
+        }
+        for (target, revs) in &self.revisions_by_target {
+            let kept: Vec<RevisionRecord> = revs
+                .iter()
+                .filter(|r| {
+                    r.revising_seq < prefix_cut.next && r.recorded_at_cut.next <= prefix_cut.next
+                })
+                .cloned()
+                .collect();
+            if !kept.is_empty() {
+                sub.revisions_by_target.insert(target.clone(), kept);
             }
         }
         for (id, p) in &self.posings {

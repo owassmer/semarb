@@ -15,8 +15,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use dataset::coverage::CoverageClaimId;
+use dataset::num_util::{q_gt, q_lt, q_to_ratio_string};
 use dataset::objects::OpenPremise;
-use dataset::rat::ExactRat;
+use exact::num::Q;
 
 use crate::passage::WriterScopedSourceId;
 use crate::ReadingError;
@@ -56,6 +57,20 @@ impl DependencyGraph {
             .entry(target)
             .or_default()
             .insert(amender);
+    }
+
+    /// Remove a previously recorded `Pull` edge (`from -> target`).
+    pub fn remove_pull(&mut self, from: &WriterScopedSourceId, target: &WriterScopedSourceId) {
+        if let Some(set) = self.pull.get_mut(from) {
+            set.remove(target);
+        }
+    }
+
+    /// Remove a previously recorded `Push` edge (`amender -> target`).
+    pub fn remove_push(&mut self, amender: &WriterScopedSourceId, target: &WriterScopedSourceId) {
+        if let Some(set) = self.incoming_push.get_mut(target) {
+            set.remove(amender);
+        }
     }
 
     pub fn nodes(&self) -> &BTreeSet<WriterScopedSourceId> {
@@ -256,36 +271,42 @@ pub fn pull_only_closure(
 pub fn viterbi_reachability(
     graph: &DependencyGraph,
     roots: &[WriterScopedSourceId],
-    edge_weights: &BTreeMap<(WriterScopedSourceId, WriterScopedSourceId), ExactRat>,
-) -> Result<BTreeMap<WriterScopedSourceId, ExactRat>, ReadingError> {
-    for ((u, v), &w) in edge_weights {
-        if w < ExactRat::ZERO || w > ExactRat::ONE {
+    edge_weights: &BTreeMap<(WriterScopedSourceId, WriterScopedSourceId), Q>,
+) -> Result<BTreeMap<WriterScopedSourceId, Q>, ReadingError> {
+    let q0 = Q::zero();
+    let q1 = Q::one();
+    for ((u, v), w) in edge_weights {
+        if q_lt(w, &q0) || q_gt(w, &q1) {
             return Err(ReadingError::InvalidProbability {
                 detail: format!(
-                    "Viterbi edge weight ({}/{} -> {}/{}) = {w} outside [0, 1]",
-                    u.authority, u.source_key, v.authority, v.source_key
+                    "Viterbi edge weight ({}/{} -> {}/{}) = {} outside [0, 1]",
+                    u.authority,
+                    u.source_key,
+                    v.authority,
+                    v.source_key,
+                    q_to_ratio_string(w)
                 ),
             });
         }
     }
 
-    let mut scores: BTreeMap<WriterScopedSourceId, ExactRat> = BTreeMap::new();
+    let mut scores: BTreeMap<WriterScopedSourceId, Q> = BTreeMap::new();
     for r in roots {
-        scores.insert(r.clone(), ExactRat::ONE);
+        scores.insert(r.clone(), Q::one());
     }
 
     let max_rounds = graph.nodes().len() + 1;
     for _ in 0..max_rounds {
         let mut changed = false;
-        let current: Vec<(WriterScopedSourceId, ExactRat)> =
-            scores.iter().map(|(k, &v)| (k.clone(), v)).collect();
+        let current: Vec<(WriterScopedSourceId, Q)> =
+            scores.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         for (u, su) in current {
             if let Some(pulled) = graph.pulls_of(&u) {
                 for v in pulled {
-                    if let Some(&w) = edge_weights.get(&(u.clone(), v.clone())) {
-                        let cand = su.checked_mul(w)?;
-                        let prev = scores.get(v).copied();
-                        if prev.is_none_or(|p| cand > p) {
+                    if let Some(w) = edge_weights.get(&(u.clone(), v.clone())) {
+                        let cand = su.mul(w);
+                        let prev = scores.get(v);
+                        if prev.is_none_or(|p| q_gt(&cand, p)) {
                             scores.insert(v.clone(), cand);
                             changed = true;
                         }
@@ -294,10 +315,10 @@ pub fn viterbi_reachability(
             }
             if let Some(pushers) = graph.incoming_pushes_of(&u) {
                 for w_node in pushers {
-                    if let Some(&w) = edge_weights.get(&(w_node.clone(), u.clone())) {
-                        let cand = su.checked_mul(w)?;
-                        let prev = scores.get(w_node).copied();
-                        if prev.is_none_or(|p| cand > p) {
+                    if let Some(w) = edge_weights.get(&(w_node.clone(), u.clone())) {
+                        let cand = su.mul(w);
+                        let prev = scores.get(w_node);
+                        if prev.is_none_or(|p| q_gt(&cand, p)) {
                             scores.insert(w_node.clone(), cand);
                             changed = true;
                         }
@@ -394,5 +415,33 @@ impl<V: Clone + PartialEq> DbspClosureIndex<V> {
             recomputed_questions,
             preserved_zero_work_questions,
         }
+    }
+
+    /// Incrementally invalidate and recompute affected cyclic closures from explicit graph edge
+    /// additions/removals (`added_pulls`, `removed_pulls`, `added_pushes`, `removed_pushes`) plus
+    /// modified node payloads, matching cold `bi_closure` recomputation bit-for-bit!
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_edge_delta(
+        &mut self,
+        modified_nodes: &BTreeSet<WriterScopedSourceId>,
+        added_pulls: &[(WriterScopedSourceId, WriterScopedSourceId)],
+        removed_pulls: &[(WriterScopedSourceId, WriterScopedSourceId)],
+        added_pushes: &[(WriterScopedSourceId, WriterScopedSourceId)],
+        removed_pushes: &[(WriterScopedSourceId, WriterScopedSourceId)],
+        new_graph: &DependencyGraph,
+        new_coverage: &IncomingPushCoverage,
+        coverage_changed: bool,
+        eval: impl FnMut(&ClosureResult) -> V,
+    ) -> DbspDeltaReport {
+        let mut changed = modified_nodes.clone();
+        for (from, target) in added_pulls.iter().chain(removed_pulls.iter()) {
+            changed.insert(from.clone());
+            changed.insert(target.clone());
+        }
+        for (amender, target) in added_pushes.iter().chain(removed_pushes.iter()) {
+            changed.insert(amender.clone());
+            changed.insert(target.clone());
+        }
+        self.apply_delta(&changed, new_graph, new_coverage, coverage_changed, eval)
     }
 }

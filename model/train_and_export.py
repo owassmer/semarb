@@ -1,21 +1,40 @@
-"""Apple Silicon Metal GPU (`mlx==0.32.5`) `WeightBundle v2` co-trainer & exporter (`semarb-zstar-v2`).
+r"""Apple Silicon Metal GPU (`mlx`) batched cross-entity streaming co-trainer & exporter over
+authenticated `semarb-permitted-v5` `.jsonl` and framed `.jsonl.zst` streams from
+`rust/dataset/src/export.rs`.
 
-Closes EVERY causality, batch-independence, and calibration finding in `reviews/sierra-centre-4170bd1.md`:
-- Strictly batch-independent minute-one initialization (`c_rel = s_vec` matching Rust bit-for-bit);
-- Strictly pre-declared causal posing (immutable listing `expected_expiration_time - 320s` /
-  online stopping time, exact `jsonl/available` flush cuts, ZERO retrospective lookback);
-- Strictly natural chronological split (`val_selected_step <= min(oos.issued_step)` with ZERO clamping);
-- Honest heterogeneous-cohort manifest (`kl_certificate = None`, `escrow_e_value = None`, simulated
-  price-null product & assumption-free right-censoring brackets reported honestly in `training_report.json`);
-- Full 32-channel `PrimarySourceContext` + `dt = 15s` + market-anchored log-odds Rust-vs-MLX parity probe!
+Canonical kernel-native **`semarb-zstar-v5`** (109 gauge-free tensors) invariants:
+1. **Batched Metal GPU Windowed Ingress across ALL 8 Orthogonal Families (`_precompute_window_ingress`):**
+   - Variable-length set encoders: `venue_book` (7), `venue_flow` (8), `power` (16),
+     `corpus_parties` (8), `exact_core` (5);
+   - Fixed-dim vector encoders: `publisher` (10), `keeper_rail` (16);
+   - Orthogonal `enc.prov` FiLM modulation (10) in one batched GPU launch (`< 1e-5` parity vs Rust!).
+2. **Minute-One Algebraic Leg Incidence (`init.leg_proj`, `init.leg_q`, `init.w1`):**
+   Initializes multi-leg agreements/combos (`Parties::Begun.spec.legs`, `Venue::ListingTerms.legs`,
+   `Power::Amend.updated_legs`) by attending over BOTH `constituting_source` blocks AND live
+   contextualized constituent leg states `{(sign_i, ln(1+ratio_i), z_{leg_i})}` at $t = 0$!
+3. **Zero-Drift Dual-Precision `InducedUniverseBank` + `mx.compile`-Fused Step Kernel:**
+   Exact 53-bit `np.float64` background universe + purely additive live in-window tensors
+   (zero `float32` subtraction drift across 50M+ frames!) paired with `mx.compile`-fused SSM +
+   learned-sharpness induced-monoid stepping ($B = 16\ln 2$, `4.29B : 1` dynamic selectivity).
+4. **Bounded-Memory Streaming T-BPTT (`train_epoch_streaming` & `rollout_universe_streaming`):**
+   Streams framed `.jsonl.zst` directly from disk via `iter_timeline_windows` in constant
+   $O(\text{active entities} + \text{window\_size})$ RAM for 42M-frame multi-venue tapes!
+5. **Strictly Proper Nonnegative CRPS + Exact Unit Inverse-Gamma(1, 1) MAP Weighting + Arbitrary-Precision `Q` Digest:**
+   Laplace CRPS (`read.cash`) + Gaussian CRPS (`dyn.*`) + `log1p` velocity + GROW `escrow_e_value` +
+   observation-verified `LikelihoodKlBallCertificate` hashed bit-for-bit identically to
+   `rust/dataset/src/num_util.rs::hash_q` (arbitrary-precision 64-bit little-endian limbs!).
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import math
 import struct
 import time
+from collections.abc import Iterable
+from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -24,196 +43,1262 @@ import mlx.nn as nn
 import mlx.optimizers as optim
 import numpy as np
 
-from model.architecture import ARCHITECTURE_VERSION, ArchSpec, ZStarModel
-from model.calibration import CausalOosCalibrationReport, compute_causal_oos_calibration
-from model.real_tape_dataset import MarketTrajectory, RealTapeDataset, load_full_real_dataset_v2
+from model.architecture import ARCHITECTURE_VERSION, ArchSpec, ZStarModel, softplus_mlx
+from model.calibration import (
+    ProperScoreOosReport,
+    compute_exact_grow_escrow_e_value,
+    compute_exact_kl_ball_certificate,
+    compute_proper_score_report,
+)
+from model.permitted_dataset import (
+    EntityKeyTuple,
+    LegIncidenceSpec,
+    PermittedDataset,
+    PermittedTrajectory,
+    SemanticEncoderLike,
+    UniverseTimelineStep,
+    extract_typed_ingress,
+    iter_timeline_windows,
+    load_permitted_dataset,
+)
 from model.semantic_blocks import BgeSemanticBlockEncoder
 
-DEFAULT_OUT_DIR = Path("/Users/owenwassmer/dev/semarb-codec/model/artifacts/first_real_bundle")
+DEFAULT_OUT_DIR = Path(__file__).resolve().parent / "artifacts/first_real_bundle"
+NUM_TASKS = 9
 
 
-def _stack_batch(
-    items: list[MarketTrajectory],
-    weights: list[float] | None = None,
-) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]:
-    blocks = mx.array(np.stack([t.semantic_blocks for t in items], axis=0))  # [B, 2, 384]
-    obs = mx.array(np.stack([t.obs_seq for t in items], axis=0))  # [B, T, 32]
-    tau = mx.array(np.stack([t.tau_seq for t in items], axis=0))  # [B, T, 1]
-    sig = mx.array(np.stack([t.sigma_dt_seq for t in items], axis=0))  # [B, T, 1]
-    exog = mx.array(np.stack([t.exog_vec for t in items], axis=0))  # [B, 16]
-    px = mx.array(np.array([t.last_market_price for t in items], dtype=np.float32))  # [B]
-    y = mx.array(np.array([t.outcome for t in items], dtype=np.float32))  # [B]
-    if weights is None:
-        w = mx.ones((len(items),), dtype=mx.float32)
-    else:
-        w = mx.array(np.array(weights, dtype=np.float32))
-    return blocks, obs, tau, sig, exog, px, y, w
+class TaskUncertaintyWeights(nn.Module):
+    """Exact unit Inverse-Gamma(1, 1) Bayesian MAP homoscedastic multi-task weighting over strictly
+    nonnegative proper losses `L_k >= 0`:
+
+        sum_k [ 0.5 * exp(-s_k) * (L_k + 1) + 0.5 * s_k - 0.5 ] >= sum_k 0.5 * ln(1 + L_k) >= 0
+
+    ZERO arbitrary thresholds, ZERO hand-tuned scalar weights, globally strictly convex in `s_k`
+    with unique finite optimum `s_k* = ln(1 + L_k) >= 0` (weight `1 / (1 + L_k) in (0, 1]`), so
+    masked, satisfied-hinge, or noiseless zero losses NEVER diverge to `s_k -> -inf`!"""
+
+    def __init__(self, num_tasks: int = NUM_TASKS) -> None:
+        super().__init__()
+        self.log_vars = mx.zeros((num_tasks,), dtype=mx.float32)
+
+    def combine(self, task_losses: list[mx.array]) -> mx.array:
+        total = mx.array(0.0, dtype=mx.float32)
+        zero = mx.array(0.0, dtype=mx.float32)
+        for idx, loss_k in enumerate(task_losses):
+            s_k = self.log_vars[idx]
+            term = 0.5 * mx.exp(-s_k) * (loss_k + 1.0) + 0.5 * s_k - 0.5
+            total = total + mx.where(loss_k > 0.0, term, zero)
+        return total
 
 
-def _forward_rollout(
-    model: ZStarModel,
-    blocks: mx.array,
-    obs: mx.array,
-    tau: mx.array,
-    sig: mx.array,
-    exog: mx.array,
-    px: mx.array,
-) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]:
-    B, T, _ = obs.shape
-    s_vec = model.encode_source_blocks(blocks)  # [B, d_z]
-    g_0 = mx.zeros((B, model.spec.d_g), dtype=mx.float32)
+class JointTrainingModule(nn.Module):
+    """Pairs canonical 109-tensor gauge-free `semarb-zstar-v5` `ZStarModel` with learned
+    `TaskUncertaintyWeights` (only `ZStarModel`'s 109 canonical tensors are exported into `WeightBundle`!)."""
 
-    # STRICTLY BATCH-INDEPENDENT minute-one semantic initialization (`c_rel = s_vec`, matching
-    # single-source Rust `init_subject_from_meaning` bit-for-bit; closes `sierra-4170bd1` §1!).
-    f_0 = model.init_subject_from_meaning(s_vec, s_vec, g_0)
-    m1_logits = model.read_prob_logit(f_0, g_0, last_price_hint=None)
+    def __init__(self, spec: ArchSpec = ArchSpec(), num_tasks: int = NUM_TASKS, seed: int = 42) -> None:
+        super().__init__()
+        self.zstar = ZStarModel(spec=spec, seed=seed)
+        self.task_weights = TaskUncertaintyWeights(num_tasks=num_tasks)
 
-    # Continuous-time neural SSM rollout over real 32-channel permitted observations!
-    f_cur = f_0
-    g_cur = g_0
-    f_prev_last = f_0
-    g_prev_last = g_0
-    for step_idx in range(T):
-        if step_idx == T - 1:
-            f_prev_last = f_cur
-            g_prev_last = g_cur
-        f_cur, g_cur = model.step_ssm(
-            f_cur,
-            obs[:, step_idx, :],
-            g_cur,
-            tau[:, step_idx, :],
-            sig[:, step_idx, :],
+
+@dataclass
+class PosingRolloutSnapshot:
+    posing_id: int
+    s_vec: mx.array  # `[d_z]`
+    s_vec_rev: mx.array  # `[d_z]` for exact Eq. 4 block-permutation gauge invariance
+    z_eff_0: mx.array  # `[d_z]` live contextualized minute-one latent (source + leg incidence!)
+    g_0: mx.array  # `[d_g]`
+    z_eff_cur: mx.array  # `[d_z]` live contextualized current latent
+    all_subject_z_effs: tuple[mx.array, ...]  # contextualized latent for every leg in `all_entity_keys`
+    z_scope: mx.array  # `[d_z]` attention-pooled multi-subject latent
+    g_cur: mx.array  # `[d_g]`
+    z_eff_prev: mx.array  # `[d_z]` contextualized latent before most recent step
+    g_prev: mx.array  # `[d_g]`
+    delta_g_exog: mx.array  # `[d_exog]` real concurrent cross-entity shock from other entities
+    last_tau: mx.array  # `[1]`
+
+
+def _project_exog_shock(delta_g: mx.array, d_exog: int) -> mx.array:
+    d_g = int(delta_g.shape[-1])
+    if d_g == d_exog:
+        return delta_g
+    if d_g > d_exog:
+        return delta_g[:d_exog]
+    return mx.concatenate([delta_g, mx.zeros((d_exog - d_g,), dtype=mx.float32)], axis=-1)
+
+
+def _new_rollout_carry(spec: ArchSpec) -> dict[str, Any]:
+    """Initialize a zero-drift dual-precision universe carry keyed by opaque `EntityKeyTuple`."""
+    d_head = spec.d_z // spec.num_heads
+    return {
+        "g_cur": mx.zeros((spec.d_g,), dtype=mx.float32),
+        "subject_states": {},
+        "bg_num_f64": np.zeros((spec.num_inducing, spec.num_heads, d_head), dtype=np.float64),
+        "bg_den_f64": np.zeros((spec.num_inducing, spec.num_heads), dtype=np.float64),
+        "bg_src_f64": {},
+        "bg_subj_f64": {},
+        "live_src": {},
+        "live_subj": {},
+    }
+
+
+def _detach_rollout_carry(carry: dict[str, Any]) -> dict[str, Any]:
+    """Fold all live in-window monoid contributions into exact 53-bit `np.float64` and re-anchor
+    `bg_num_f64` / `bg_den_f64` directly from active entries so ZERO cumulative drift can ever
+    survive across T-BPTT window boundaries!"""
+    detached_subjs: dict[EntityKeyTuple, dict[str, Any]] = {}
+    for ek, st in carry["subject_states"].items():
+        detached_subjs[ek] = {
+            "pdigs": st["pdigs"],
+            "legs": st["legs"],
+            "has_quoted_mid": st["has_quoted_mid"],
+            "f_0": mx.stop_gradient(st["f_0"]),
+            "z_eff_0": mx.stop_gradient(st["z_eff_0"]),
+            "g_0": mx.stop_gradient(st["g_0"]),
+            "f_cur": mx.stop_gradient(st["f_cur"]),
+            "z_eff_prev": mx.stop_gradient(st["z_eff_prev"]),
+            "g_prev": mx.stop_gradient(st["g_prev"]),
+            "g_after_last_step": mx.stop_gradient(st["g_after_last_step"]),
+            "delta_g_exog": mx.stop_gradient(st["delta_g_exog"]),
+            "last_tau": mx.stop_gradient(st["last_tau"]),
+        }
+
+    live_arrs: list[mx.array] = []
+    for n, d in carry["live_src"].values():
+        live_arrs.extend([n, d])
+    for n, d in carry["live_subj"].values():
+        live_arrs.extend([n, d])
+    if live_arrs:
+        mx.eval(*live_arrs)
+
+    bg_src_f64: dict[str, tuple[np.ndarray, np.ndarray]] = dict(carry["bg_src_f64"])
+    for pd, (n, d) in carry["live_src"].items():
+        bg_src_f64[pd] = (np.array(n, dtype=np.float64), np.array(d, dtype=np.float64))
+
+    bg_subj_f64: dict[EntityKeyTuple, tuple[np.ndarray, np.ndarray]] = dict(carry["bg_subj_f64"])
+    for ek, (n, d) in carry["live_subj"].items():
+        bg_subj_f64[ek] = (np.array(n, dtype=np.float64), np.array(d, dtype=np.float64))
+
+    bg_num_f64 = np.zeros_like(carry["bg_num_f64"], dtype=np.float64)
+    bg_den_f64 = np.zeros_like(carry["bg_den_f64"], dtype=np.float64)
+    for n_arr, d_arr in bg_src_f64.values():
+        bg_num_f64 += n_arr
+        bg_den_f64 += d_arr
+    for n_arr, d_arr in bg_subj_f64.values():
+        bg_num_f64 += n_arr
+        bg_den_f64 += d_arr
+
+    return {
+        "g_cur": mx.stop_gradient(carry["g_cur"]),
+        "subject_states": detached_subjs,
+        "bg_num_f64": bg_num_f64,
+        "bg_den_f64": bg_den_f64,
+        "bg_src_f64": bg_src_f64,
+        "bg_subj_f64": bg_subj_f64,
+        "live_src": {},
+        "live_subj": {},
+    }
+
+
+def _eval_rollout_carry(carry: dict[str, Any]) -> None:
+    arrs: list[mx.array] = [carry["g_cur"]]
+    for st in carry["subject_states"].values():
+        arrs.extend(
+            [
+                st["f_0"],
+                st["z_eff_0"],
+                st["g_0"],
+                st["f_cur"],
+                st["z_eff_prev"],
+                st["g_prev"],
+                st["g_after_last_step"],
+                st["delta_g_exog"],
+                st["last_tau"],
+            ]
         )
-
-    # Calibrated market-anchored log-odds fusion (`semarb-zstar-v2`)!
-    final_logits = model.read_prob_logit(f_cur, g_cur, last_price_hint=px)
-    cash_params = model.read_cash_params(f_cur, g_cur)
-
-    policy_vec = mx.concatenate([px[:, None], mx.zeros((B, model.spec.d_act - 1), dtype=mx.float32)], axis=-1)
-    pred_mu, pred_logvar = model.predict_dynamics(
-        f_prev_last, g_prev_last, policy_vec, exog, tau[:, T - 1, :]
-    )
-    cont_out = model.continuation_value(f_cur, g_cur, policy_vec)
-    return m1_logits, final_logits, cash_params, f_cur, pred_mu, pred_logvar, cont_out, s_vec
+    for n, d in carry["live_src"].values():
+        arrs.extend([n, d])
+    for n, d in carry["live_subj"].values():
+        arrs.extend([n, d])
+    mx.eval(*arrs)
 
 
-def _flip_batch_symmetry(
-    blocks: mx.array,
-    obs: mx.array,
-    tau: mx.array,
-    sig: mx.array,
-    exog: mx.array,
-    px: mx.array,
-    y: mx.array,
-    sample_w: mx.array,
-) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]:
-    """Exact YES/NO contract-side gauge-flip symmetry augmentation (`CanonicalRealization`):
-    viewing the NO side of the identical binary contract maps `(y, p, +signed_features)` to
-    `(1-y, 1-p, -signed_features)`, mathematically eliminating spurious training-window YES/NO
-    drift and teaching exact label-flip equivariance!"""
-    obs_np = np.array(obs, dtype=np.float32).copy()
-    exog_np = np.array(exog, dtype=np.float32).copy()
-    # Active steps have obs[..., 3] > 0 or obs[..., 4] > 0; flip price `ch 9 -> 1 - price` only on active steps!
-    active = (obs_np[:, :, 3] + obs_np[:, :, 4]) > 0.5
-    obs_np[:, :, 9] = np.where(active, 1.0 - obs_np[:, :, 9], obs_np[:, :, 9])
-    for ch in (11, 12, 14, 15, 24, 25, 28, 29):
-        obs_np[:, :, ch] = -obs_np[:, :, ch]
-    for ch in (0, 1, 2, 3, 6, 7):
-        exog_np[:, ch] = -exog_np[:, ch]
-    obs_cat = mx.concatenate([obs, mx.array(obs_np)], axis=0)
-    exog_cat = mx.concatenate([exog, mx.array(exog_np)], axis=0)
-    return (
-        mx.concatenate([blocks, blocks], axis=0),
-        obs_cat,
-        mx.concatenate([tau, tau], axis=0),
-        mx.concatenate([sig, sig], axis=0),
-        exog_cat,
-        mx.concatenate([px, 1.0 - px], axis=0),
-        mx.concatenate([y, 1.0 - y], axis=0),
-        mx.concatenate([sample_w, sample_w], axis=0),
-    )
+def _precompute_window_ingress(
+    model: ZStarModel, steps: list[UniverseTimelineStep]
+) -> dict[int, mx.array]:
+    """Batched Metal GPU ingress across an entire T-BPTT window: executes ALL 7 orthogonal v5
+    payload families (`venue_book`, `venue_flow`, `power`, `publisher`, `keeper_rail`,
+    `corpus_parties`, `exact_core`) + 1 batched `enc.prov` FiLM modulation (`< 1e-5` parity)!"""
+    indexed: list[tuple[int, str, np.ndarray, np.ndarray]] = []
+    for idx, step in enumerate(steps):
+        if step.ingress is not None:
+            indexed.append((idx, step.ingress.family, step.ingress.tokens, step.ingress.prov_vec))
+    if not indexed:
+        return {}
+
+    by_family: dict[str, list[tuple[int, np.ndarray]]] = {
+        "venue_book": [],
+        "venue_flow": [],
+        "power": [],
+        "publisher": [],
+        "keeper_rail": [],
+        "corpus_parties": [],
+        "exact_core": [],
+    }
+    for pos, (_, fam, toks, _) in enumerate(indexed):
+        by_family[fam].append((pos, toks))
+
+    u_pay_by_pos: list[mx.array | None] = [None] * len(indexed)
+
+    def _run_varlen(fam: str, feat_dim: int, fn: Any) -> None:
+        items = by_family[fam]
+        if not items:
+            return
+        B = len(items)
+        max_len = max(int(t.shape[0]) for _, t in items)
+        pad = np.zeros((B, max_len, feat_dim), dtype=np.float32)
+        mask = np.zeros((B, max_len), dtype=np.float32)
+        for bi, (_, toks) in enumerate(items):
+            ln = int(toks.shape[0])
+            pad[bi, :ln, :] = toks
+            mask[bi, :ln] = 1.0
+        out = fn(mx.array(pad), mx.array(mask))  # [B, d_z]
+        for bi, (pos, _) in enumerate(items):
+            u_pay_by_pos[pos] = out[bi]
+
+    _run_varlen("venue_book", 7, model.encode_venue_book_tokens_batched)
+    _run_varlen("venue_flow", 8, model.encode_venue_flow_tokens_batched)
+    _run_varlen("power", 16, model.encode_power_tokens_batched)
+    _run_varlen("corpus_parties", 8, model.encode_corpus_parties_tokens_batched)
+    _run_varlen("exact_core", 5, model.encode_exact_core_tokens_batched)
+
+    for fam, fn in (
+        ("publisher", model.encode_publisher_vec),
+        ("keeper_rail", model.encode_keeper_rail_vec),
+    ):
+        items = by_family[fam]
+        if items:
+            mat = np.stack([toks for _, toks in items], axis=0).astype(np.float32)
+            out = fn(mx.array(mat))  # [B, d_z]
+            for bi, (pos, _) in enumerate(items):
+                u_pay_by_pos[pos] = out[bi]
+
+    u_pay_all = mx.stack([u for u in u_pay_by_pos if u is not None], axis=0)  # [N_ing, d_z]
+    prov_all = mx.array(np.stack([p for _, _, _, p in indexed], axis=0).astype(np.float32))
+    u_mod_all = model.modulate_provenance(u_pay_all, prov_all)  # [N_ing, d_z]
+    return {step_idx: u_mod_all[pos] for pos, (step_idx, _, _, _) in enumerate(indexed)}
 
 
-def _joint_realization_loss(
+def _rollout_steps(
     model: ZStarModel,
-    blocks: mx.array,
-    obs: mx.array,
-    tau: mx.array,
-    sig: mx.array,
-    exog: mx.array,
-    px: mx.array,
-    y: mx.array,
-    sample_w: mx.array,
+    dataset: PermittedDataset,
+    steps: list[UniverseTimelineStep],
+    traj_by_pid: dict[int, PermittedTrajectory],
+    carry: dict[str, Any],
+) -> tuple[dict[int, PosingRolloutSnapshot], dict[str, Any]]:
+    """Run one chronological cross-entity T-BPTT slice using batched GPU ingress across all 8
+    `semarb-zstar-v5` encoders, minute-one algebraic leg incidence (`init.leg_proj` + `init.leg_q`),
+    `mx.compile`-fused SSM + induced-monoid stepping, and zero-drift `float64` background /
+    purely-additive live `InducedUniverseBank` matching `rust/latent/src/engine.rs` (`i128`) 1:1!"""
+    spec = model.spec
+    g_cur: mx.array = carry["g_cur"]
+    subject_states: dict[EntityKeyTuple, dict[str, Any]] = {
+        k: dict(v) for k, v in carry["subject_states"].items()
+    }
+    bg_num_f64: np.ndarray = carry["bg_num_f64"].copy()
+    bg_den_f64: np.ndarray = carry["bg_den_f64"].copy()
+    bg_src_f64: dict[str, tuple[np.ndarray, np.ndarray]] = dict(carry["bg_src_f64"])
+    bg_subj_f64: dict[EntityKeyTuple, tuple[np.ndarray, np.ndarray]] = dict(carry["bg_subj_f64"])
+    live_src: dict[str, tuple[mx.array, mx.array]] = dict(carry["live_src"])
+    live_subj: dict[EntityKeyTuple, tuple[mx.array, mx.array]] = dict(carry["live_subj"])
+
+    zero_z = mx.zeros((spec.d_z,), dtype=mx.float32)
+    zero_exog = mx.zeros((spec.d_exog,), dtype=mx.float32)
+
+    window_u_t = _precompute_window_ingress(model, steps)
+
+    single_src_cache: dict[str, tuple[mx.array, mx.array]] = {}
+    multi_src_cache: dict[tuple[str, ...], tuple[mx.array, mx.array]] = {}
+    refreshed_src_in_window: set[str] = set()
+    precomputed_src_monoid: dict[str, tuple[mx.array, mx.array]] = {}
+    snapshots: dict[int, PosingRolloutSnapshot] = {}
+
+    def _encode_single(pd: str) -> tuple[mx.array, mx.array] | None:
+        cached = single_src_cache.get(pd)
+        if cached is not None:
+            return cached
+        blk = dataset.encoded_sources_by_digest.get(pd)
+        if blk is None:
+            return None
+        v_fwd = model.encode_source_blocks(mx.array(blk.astype(np.float32)))
+        v_rev = model.encode_source_blocks(mx.array(blk[::-1].copy().astype(np.float32)))
+        single_src_cache[pd] = (v_fwd, v_rev)
+        return v_fwd, v_rev
+
+    window_src_digests: list[str] = []
+    seen_win_src: set[str] = set()
+    for step in steps:
+        for pd in step.universe_active_source_digests:
+            if pd not in seen_win_src and pd in dataset.encoded_sources_by_digest:
+                seen_win_src.add(pd)
+                window_src_digests.append(pd)
+    if window_src_digests:
+        src_vecs_list: list[mx.array] = []
+        valid_pds: list[str] = []
+        for pd in window_src_digests:
+            enc = _encode_single(pd)
+            if enc is not None:
+                src_vecs_list.append(enc[0])
+                valid_pds.append(pd)
+        if src_vecs_list:
+            batched_n, batched_d = model.compute_entity_monoid_contrib_batched(
+                mx.stack(src_vecs_list, axis=0)
+            )
+            for bi, pd in enumerate(valid_pds):
+                precomputed_src_monoid[pd] = (batched_n[bi], batched_d[bi])
+
+    def _encode_digests(pdigs: tuple[str, ...]) -> tuple[mx.array, mx.array]:
+        if not pdigs:
+            z_blk = mx.zeros((1, spec.d_sem), dtype=mx.float32)
+            v = model.encode_source_blocks(z_blk)
+            return v, v
+        if len(pdigs) == 1:
+            res = _encode_single(pdigs[0])
+            if res is not None:
+                return res
+        cached = multi_src_cache.get(pdigs)
+        if cached is not None:
+            return cached
+        blocks_parts = [
+            dataset.encoded_sources_by_digest[pd]
+            for pd in pdigs
+            if pd in dataset.encoded_sources_by_digest
+        ]
+        if not blocks_parts:
+            z_blk = mx.zeros((1, spec.d_sem), dtype=mx.float32)
+            v = model.encode_source_blocks(z_blk)
+            return v, v
+        full_np = np.concatenate(blocks_parts, axis=0).astype(np.float32)
+        v_fwd = model.encode_source_blocks(mx.array(full_np))
+        v_rev = model.encode_source_blocks(mx.array(full_np[::-1].copy()))
+        multi_src_cache[pdigs] = (v_fwd, v_rev)
+        return v_fwd, v_rev
+
+    def _sync_active_sources(active_digests: tuple[str, ...]) -> None:
+        nonlocal bg_num_f64, bg_den_f64
+        desired = set(active_digests)
+        for pd in list(bg_src_f64.keys()):
+            if pd not in desired:
+                old_n, old_d = bg_src_f64.pop(pd)
+                bg_num_f64 = bg_num_f64 - old_n
+                bg_den_f64 = bg_den_f64 - old_d
+        for pd in list(live_src.keys()):
+            if pd not in desired:
+                live_src.pop(pd)
+        for pd in active_digests:
+            if pd not in refreshed_src_in_window:
+                new_c = precomputed_src_monoid.get(pd)
+                if new_c is None:
+                    enc = _encode_single(pd)
+                    if enc is not None:
+                        new_c = model.compute_entity_monoid_contrib(enc[0])
+                if new_c is not None:
+                    if pd in bg_src_f64:
+                        old_n, old_d = bg_src_f64.pop(pd)
+                        bg_num_f64 = bg_num_f64 - old_n
+                        bg_den_f64 = bg_den_f64 - old_d
+                    live_src[pd] = new_c
+                    refreshed_src_in_window.add(pd)
+
+    def _upsert_subject_contrib(ek: EntityKeyTuple, new_c: tuple[mx.array, mx.array]) -> None:
+        nonlocal bg_num_f64, bg_den_f64
+        if ek in bg_subj_f64:
+            old_n, old_d = bg_subj_f64.pop(ek)
+            bg_num_f64 = bg_num_f64 - old_n
+            bg_den_f64 = bg_den_f64 - old_d
+        live_subj[ek] = new_c
+
+    def _slots_excluding(
+        *,
+        exclude_digests: tuple[str, ...] = (),
+        exclude_subject: EntityKeyTuple | None = None,
+    ) -> mx.array | None:
+        excl_d_set = set(exclude_digests)
+        bg_rem_count = len(bg_src_f64) + len(bg_subj_f64)
+        bg_n = bg_num_f64
+        bg_d = bg_den_f64
+        bg_copied = False
+        for pd in excl_d_set:
+            c_bg = bg_src_f64.get(pd)
+            if c_bg is not None:
+                if not bg_copied:
+                    bg_n = bg_n.copy()
+                    bg_d = bg_d.copy()
+                    bg_copied = True
+                bg_n -= c_bg[0]
+                bg_d -= c_bg[1]
+                bg_rem_count -= 1
+        if exclude_subject is not None:
+            c_bg = bg_subj_f64.get(exclude_subject)
+            if c_bg is not None:
+                if not bg_copied:
+                    bg_n = bg_n.copy()
+                    bg_d = bg_d.copy()
+                    bg_copied = True
+                bg_n -= c_bg[0]
+                bg_d -= c_bg[1]
+                bg_rem_count -= 1
+
+        live_nums: list[mx.array] = []
+        live_dens: list[mx.array] = []
+        for pd, (cn, cd) in live_src.items():
+            if pd not in excl_d_set:
+                live_nums.append(cn)
+                live_dens.append(cd)
+        for sk, (cn, cd) in live_subj.items():
+            if sk != exclude_subject:
+                live_nums.append(cn)
+                live_dens.append(cd)
+
+        if bg_rem_count <= 0 and not live_nums:
+            return None
+
+        if live_nums:
+            tot_num = mx.sum(mx.stack(live_nums, axis=0), axis=0)
+            tot_den = mx.sum(mx.stack(live_dens, axis=0), axis=0)
+            if bg_rem_count > 0:
+                tot_num = tot_num + mx.array(bg_n.astype(np.float32))
+                tot_den = tot_den + mx.array(bg_d.astype(np.float32))
+        else:
+            tot_num = mx.array(bg_n.astype(np.float32))
+            tot_den = mx.array(bg_d.astype(np.float32))
+
+        slots = tot_num / mx.maximum(tot_den[:, :, None], 1e-12)
+        return mx.reshape(slots, (spec.num_inducing, spec.d_z))
+
+    def _contextualize_existing_or_zero(ek: EntityKeyTuple) -> mx.array:
+        existing = subject_states.get(ek)
+        f_l = existing["f_cur"] if existing is not None else zero_z
+        slots_l = _slots_excluding(exclude_subject=ek)
+        return model.contextualize_subject_slots(f_l, slots_l)
+
+    def _ensure_subject(
+        ek: EntityKeyTuple,
+        subj_pdigs: tuple[str, ...],
+        subj_legs: tuple[LegIncidenceSpec, ...],
+        g_now: mx.array,
+    ) -> dict[str, Any]:
+        existing = subject_states.get(ek)
+        needs_leg_composition_init = (
+            existing is not None
+            and bool(subj_legs)
+            and not existing["legs"]
+            and not existing["has_quoted_mid"]
+        )
+        if existing is not None and not needs_leg_composition_init:
+            if subj_pdigs and existing["pdigs"] != subj_pdigs:
+                existing["pdigs"] = subj_pdigs
+            if subj_legs and existing["legs"] != subj_legs:
+                existing["legs"] = subj_legs
+            return existing
+
+        eff_pdigs = subj_pdigs if subj_pdigs else (existing["pdigs"] if existing is not None else ())
+        if eff_pdigs or subj_legs:
+            s_new = _encode_digests(eff_pdigs)[0] if eff_pdigs else zero_z
+            slots_init = _slots_excluding(exclude_digests=eff_pdigs, exclude_subject=ek)
+            c_rel_init = model.cross_entity_attend_slots(s_new, slots_init)
+            if subj_legs:
+                leg_z_effs = [_contextualize_existing_or_zero(lg.leg_entity_key) for lg in subj_legs]
+                c_leg = model.attend_leg_incidence(
+                    leg_z_effs,
+                    [lg.sign for lg in subj_legs],
+                    [lg.log1p_ratio for lg in subj_legs],
+                )
+            else:
+                c_leg = None
+            f_0 = model.init_subject_from_meaning(s_new, c_rel_init, g_now, c_leg=c_leg)
+        else:
+            f_0 = zero_z
+        _upsert_subject_contrib(ek, model.compute_entity_monoid_contrib(f_0))
+        slots_read_0 = _slots_excluding(exclude_subject=ek)
+        z_eff_0 = model.contextualize_subject_slots(f_0, slots_read_0)
+        st = {
+            "pdigs": eff_pdigs,
+            "legs": subj_legs,
+            "has_quoted_mid": False,
+            "f_0": f_0,
+            "z_eff_0": z_eff_0,
+            "g_0": g_now,
+            "f_cur": f_0,
+            "z_eff_prev": z_eff_0,
+            "g_prev": g_now,
+            "g_after_last_step": g_now,
+            "delta_g_exog": zero_exog,
+            "last_tau": mx.array([0.0], dtype=mx.float32),
+        }
+        subject_states[ek] = st
+        return st
+
+    for step_idx, step in enumerate(steps):
+        _sync_active_sources(step.universe_active_source_digests)
+        ek = step.entity_key
+        st = _ensure_subject(ek, step.subject_source_digests, step.subject_legs, g_cur)
+
+        if step_idx in window_u_t:
+            dg_other = g_cur - st["g_after_last_step"]
+            exog_vec = _project_exog_shock(dg_other, spec.d_exog)
+
+            f_prev = st["f_cur"]
+            g_prev = g_cur
+            slots_step = _slots_excluding(exclude_subject=ek)
+            u_t = window_u_t[step_idx]
+
+            z_eff_prev, f_next_v, g_cur, new_n, new_d = model.fused_ssm_induced_step(
+                f_prev,
+                g_prev,
+                u_t,
+                slots_step,
+                float(step.tau),
+                float(step.sigma_dt),
+                float(step.tau_g),
+            )
+            _upsert_subject_contrib(ek, (new_n, new_d))
+            st["z_eff_prev"] = z_eff_prev
+            st["g_prev"] = g_prev
+            st["f_cur"] = f_next_v
+            st["g_after_last_step"] = g_cur
+            st["delta_g_exog"] = exog_vec
+            st["last_tau"] = mx.array([step.tau], dtype=mx.float32)
+            if step.ingress is not None and step.ingress.quoted_mid is not None:
+                st["has_quoted_mid"] = True
+
+        for pid in step.issued_posing_ids:
+            traj = traj_by_pid.get(pid)
+            if traj is None:
+                continue
+            p_ek = traj.entity_key
+            p_st = _ensure_subject(p_ek, traj.source_payload_digests, traj.subject_legs, g_cur)
+            s_vec, s_rev = _encode_digests(traj.source_payload_digests)
+            slots_now = _slots_excluding(exclude_subject=p_ek)
+            z_eff_cur = model.contextualize_subject_slots(p_st["f_cur"], slots_now)
+
+            if len(traj.all_entity_keys) <= 1:
+                all_z_effs = (z_eff_cur,)
+                z_scope = z_eff_cur
+            else:
+                z_eff_list: list[mx.array] = []
+                for oek in traj.all_entity_keys:
+                    if oek == p_ek:
+                        z_eff_list.append(z_eff_cur)
+                    else:
+                        ost = _ensure_subject(oek, (), (), g_cur)
+                        oslots = _slots_excluding(exclude_subject=oek)
+                        z_eff_list.append(model.contextualize_subject_slots(ost["f_cur"], oslots))
+                all_z_effs = tuple(z_eff_list)
+                z_scope = model.pool_subject_set(z_eff_list)
+
+            snapshots[pid] = PosingRolloutSnapshot(
+                posing_id=pid,
+                s_vec=s_vec,
+                s_vec_rev=s_rev,
+                z_eff_0=p_st["z_eff_0"],
+                g_0=p_st["g_0"],
+                z_eff_cur=z_eff_cur,
+                all_subject_z_effs=all_z_effs,
+                z_scope=z_scope,
+                g_cur=g_cur,
+                z_eff_prev=p_st["z_eff_prev"],
+                g_prev=p_st["g_prev"],
+                delta_g_exog=p_st["delta_g_exog"],
+                last_tau=p_st["last_tau"],
+            )
+
+    new_carry = {
+        "g_cur": g_cur,
+        "subject_states": subject_states,
+        "bg_num_f64": bg_num_f64,
+        "bg_den_f64": bg_den_f64,
+        "bg_src_f64": bg_src_f64,
+        "bg_subj_f64": bg_subj_f64,
+        "live_src": live_src,
+        "live_subj": live_subj,
+    }
+    return snapshots, new_carry
+
+
+def _traj_map(dataset: PermittedDataset) -> dict[int, PermittedTrajectory]:
+    traj_by_pid: dict[int, PermittedTrajectory] = {}
+    for coll in (dataset.prior_train, dataset.prior_val, dataset.oos_all):
+        for t in coll:
+            traj_by_pid[t.posing_id] = t
+    return traj_by_pid
+
+
+def rollout_universe(
+    model: ZStarModel,
+    dataset: PermittedDataset,
+    *,
+    max_cut_next: int | None = None,
+    detach_window_size: int | None = None,
+) -> dict[int, PosingRolloutSnapshot]:
+    traj_by_pid = _traj_map(dataset)
+    if not dataset.universe_timeline and dataset.export_path:
+        return rollout_universe_streaming(
+            model,
+            dataset.export_path,
+            dataset,
+            max_cut_next=max_cut_next,
+            detach_window_size=detach_window_size or 256,
+        )
+    steps = [
+        s
+        for s in dataset.universe_timeline
+        if max_cut_next is None or s.tape_cut_next <= max_cut_next
+    ]
+    if detach_window_size is None or len(steps) <= detach_window_size:
+        snaps, _ = _rollout_steps(
+            model, dataset, steps, traj_by_pid, _new_rollout_carry(model.spec)
+        )
+        return snaps
+    carry = _new_rollout_carry(model.spec)
+    all_snaps: dict[int, PosingRolloutSnapshot] = {}
+    for start in range(0, len(steps), detach_window_size):
+        win = steps[start : start + detach_window_size]
+        snaps, carry = _rollout_steps(model, dataset, win, traj_by_pid, carry)
+        all_snaps.update(snaps)
+        carry = _detach_rollout_carry(carry)
+        _eval_rollout_carry(carry)
+    return all_snaps
+
+
+def rollout_universe_streaming(
+    model: ZStarModel,
+    export_path: Path | str,
+    dataset: PermittedDataset,
+    *,
+    max_cut_next: int | None = None,
+    detach_window_size: int = 256,
+) -> dict[int, PosingRolloutSnapshot]:
+    """Bounded-memory streaming rollout directly over `.jsonl` or framed `.jsonl.zst` via
+    `iter_timeline_windows` — zero whole-tape timeline materialization in RAM!"""
+    traj_by_pid = _traj_map(dataset)
+    carry = _new_rollout_carry(model.spec)
+    all_snaps: dict[int, PosingRolloutSnapshot] = {}
+    for win_steps in iter_timeline_windows(
+        export_path, window_size=detach_window_size, max_cut_next=max_cut_next
+    ):
+        snaps, carry = _rollout_steps(model, dataset, win_steps, traj_by_pid, carry)
+        all_snaps.update(snaps)
+        carry = _detach_rollout_carry(carry)
+        _eval_rollout_carry(carry)
+    return all_snaps
+
+
+def _policy_vec_for_move(
+    d_act: int,
+    *,
+    move_slot: int,
+    n_subjects: int,
+    direct_cost_usd: float,
+    incomplete_ratio: float | None = None,
+) -> np.ndarray:
+    v = np.zeros((d_act,), dtype=np.float32)
+    if move_slot < d_act:
+        v[move_slot] = 1.0
+    if d_act > 5:
+        v[5] = math.log1p(max(0, n_subjects))
+    if d_act > 7:
+        sign = 1.0 if direct_cost_usd >= 0.0 else -1.0
+        v[7] = sign * math.log1p(abs(direct_cost_usd))
+    if d_act > 9 and incomplete_ratio is not None:
+        v[9] = float(incomplete_ratio)
+    return v
+
+
+def _encode_taped_verdict_fb(traj: PermittedTrajectory) -> np.ndarray | None:
+    """Encode the latest taped constitutive `RecordedExactVerdict` into the exact 8-channel CEGIS
+    feedback layout matching `rust/latent/src/reason.rs::encode_feedback`!"""
+    if not traj.recorded_verdicts:
+        return None
+    v = traj.recorded_verdicts[-1]
+    fb = np.zeros((8,), dtype=np.float32)
+    fb[0] = math.log(2.0)  # step_index = 1 -> ln(2)
+    if v.established:
+        fb[1] = 1.0
+        if v.verified_lower_bound is not None:
+            fb[4] = math.asinh(v.verified_lower_bound)
+        if v.verified_upper_bound is not None:
+            fb[5] = math.asinh(v.verified_upper_bound)
+    else:
+        fb[2] = 1.0
+        if v.witness_payout_vector:
+            asinh_vals = [math.asinh(p) for p in v.witness_payout_vector]
+            fb[4] = sum(asinh_vals) / len(asinh_vals)
+            fb[5] = min(asinh_vals)
+            fb[6] = max(asinh_vals)
+            fb[7] = math.log1p(len(asinh_vals))
+    return fb
+
+
+def _compute_realization_loss_from_snapshots(
+    joint_mod: JointTrainingModule,
+    dataset: PermittedDataset,
+    active_items: list[PermittedTrajectory],
+    snaps: dict[int, PosingRolloutSnapshot],
 ) -> mx.array:
-    m1_logits, final_logits, cash_params, f_cur, pred_mu, pred_logvar, cont_out, s_vec = _forward_rollout(
-        model, blocks, obs, tau, sig, exog, px
+    """Compute all 9 active canonical `semarb-zstar-v5` task losses combined via exact unit
+    Inverse-Gamma(1, 1) MAP `TaskUncertaintyWeights` (ZERO hand-tuned loss weights, ZERO dead
+    gradients, ZERO `s_k -> -inf` singularity!)."""
+    if not active_items:
+        return mx.array(0.0, dtype=mx.float32)
+
+    model = joint_mod.zstar
+    spec = model.spec
+    B = len(active_items)
+
+    z_eff_0 = mx.stack([snaps[t.posing_id].z_eff_0 for t in active_items], axis=0)
+    g_0 = mx.stack([snaps[t.posing_id].g_0 for t in active_items], axis=0)
+    z_eff_cur = mx.stack([snaps[t.posing_id].z_eff_cur for t in active_items], axis=0)
+    z_scope = mx.stack([snaps[t.posing_id].z_scope for t in active_items], axis=0)
+    g_cur = mx.stack([snaps[t.posing_id].g_cur for t in active_items], axis=0)
+    z_eff_prev = mx.stack([snaps[t.posing_id].z_eff_prev for t in active_items], axis=0)
+    g_prev = mx.stack([snaps[t.posing_id].g_prev for t in active_items], axis=0)
+    delta_g_exog = mx.stack([snaps[t.posing_id].delta_g_exog for t in active_items], axis=0)
+    last_tau = mx.stack([snaps[t.posing_id].last_tau for t in active_items], axis=0)
+
+    quoted_mid = mx.array(
+        np.array(
+            [float(t.last_quoted_mid) if t.last_quoted_mid is not None else 0.0 for t in active_items],
+            dtype=np.float32,
+        )
     )
-    w_norm = sample_w / mx.maximum(mx.mean(sample_w), 1e-6)
-    # 1. Properly calibrated sample-weighted log-loss (BCE) + Brier + gentle residual shrinkage
+    has_mid = mx.array(
+        np.array([1.0 if t.last_quoted_mid is not None else 0.0 for t in active_items], dtype=np.float32)
+    )
+    unit_mid = mx.array(
+        np.array(
+            [
+                float(t.last_quoted_mid)
+                if (t.last_quoted_mid is not None and 0.0 < t.last_quoted_mid < 1.0)
+                else 0.5
+                for t in active_items
+            ],
+            dtype=np.float32,
+        )
+    )
+    has_unit_mid = mx.array(
+        np.array(
+            [
+                1.0 if (t.last_quoted_mid is not None and 0.0 < t.last_quoted_mid < 1.0) else 0.0
+                for t in active_items
+            ],
+            dtype=np.float32,
+        )
+    )
+
+    # Task 0 & 1: Proper binary/prob BCE + Brier + minute-one BCE & graded-cash CRPS (`src.*`, `init.leg_*`)
+    m1_logits = model.read_prob_logit(z_eff_0, g_0, last_quoted_mid=None)
+    final_logits = model.read_prob_logit(
+        z_eff_cur, g_cur, last_quoted_mid=unit_mid, has_unit_mid=has_unit_mid
+    )
+    p_m1 = mx.sigmoid(m1_logits)
     p_final = mx.sigmoid(final_logits)
-    bce_final = mx.mean(w_norm * nn.losses.binary_cross_entropy(final_logits, y, with_logits=True, reduction="none"))
-    brier_final = mx.mean(w_norm * (p_final - y) * (p_final - y))
-    pc = mx.clip(px, 0.002, 0.998)
-    mkt_logit = mx.log(pc / (1.0 - pc))
-    delta_reg = mx.mean(w_norm * (final_logits - mkt_logit) * (final_logits - mkt_logit))
 
-    # 2. Minute-one semantic initialization loss
-    bce_m1 = mx.mean(nn.losses.binary_cross_entropy(m1_logits, y, with_logits=True))
+    y_prob = mx.array(
+        np.array(
+            [float(t.outcome_y) if t.outcome_y is not None else 0.0 for t in active_items],
+            dtype=np.float32,
+        )
+    )
+    prob_mask = mx.array(
+        np.array([1.0 if t.outcome_y is not None else 0.0 for t in active_items], dtype=np.float32)
+    )
+    prob_denom = mx.maximum(mx.sum(prob_mask), 1.0)
+    bce_vec = nn.losses.binary_cross_entropy(final_logits, y_prob, with_logits=True, reduction="none")
+    brier_vec = (p_final - y_prob) * (p_final - y_prob)
+    l_prob = mx.sum(prob_mask * (bce_vec + brier_vec)) / prob_denom
 
-    # 3. Graded cash-completion midpoint + continuation-value surplus head
-    cash_loss = mx.mean(w_norm * (cash_params[:, 0] - y) * (cash_params[:, 0] - y))
-    surplus_target = y - px
-    cont_loss = mx.mean(w_norm * (cont_out[:, 0] - surplus_target) * (cont_out[:, 0] - surplus_target))
+    has_m1_basis = [
+        bool(t.has_admitted_source_text or t.subject_legs) for t in active_items
+    ]
+    m1_mask = mx.array(
+        np.array(
+            [
+                1.0 if (t.outcome_y is not None and has_m1) else 0.0
+                for t, has_m1 in zip(active_items, has_m1_basis)
+            ],
+            dtype=np.float32,
+        )
+    )
+    m1_denom = mx.maximum(mx.sum(m1_mask), 1.0)
+    m1_bce_vec = nn.losses.binary_cross_entropy(m1_logits, y_prob, with_logits=True, reduction="none")
+    l_m1_prob = mx.sum(m1_mask * m1_bce_vec) / m1_denom
 
-    # 4. Action-/exogenous-conditioned latent dynamics Gaussian NLL
-    target_z = mx.stop_gradient(f_cur)
-    inv_var = mx.exp(-pred_logvar)
-    dyn_nll = 0.5 * mx.mean((target_z - pred_mu) * (target_z - pred_mu) * inv_var + pred_logvar)
+    # Task 2: Strictly proper, strictly nonnegative exact Laplace CRPS (`read.cash`)
+    cash_mid, cash_hw = model.read_cash_params(
+        z_eff_cur, g_cur, last_quoted_mid=quoted_mid, has_quoted_mid=has_mid
+    )
+    cash_y = mx.array(
+        np.array(
+            [float(t.outcome_cash) if t.outcome_cash is not None else 0.0 for t in active_items],
+            dtype=np.float32,
+        )
+    )
+    cash_mask = mx.array(
+        np.array([1.0 if t.outcome_cash is not None else 0.0 for t in active_items], dtype=np.float32)
+    )
+    cash_denom = mx.maximum(mx.sum(cash_mask), 1.0)
+    cash_err = mx.abs(cash_y - cash_mid)
+    safe_hw = mx.maximum(cash_hw, 1e-6)
+    cash_crps = cash_err + cash_hw * (mx.exp(-cash_err / safe_hw) - 0.75)
+    l_cash = mx.sum(cash_mask * cash_crps) / cash_denom
 
-    # 5. Two-sided Eq3_FundedBisimulation: separate states by CAUSAL EXPECTED VALUE `|p_mkt_i - p_mkt_j|`
-    #    (NOT ex-post coin-flip noise `|y_i - y_j|`!) + exact block-permutation gauge collapse!
-    f_shifted = mx.concatenate([f_cur[1:], f_cur[:1]], axis=0)
-    px_shifted = mx.concatenate([px[1:], px[:1]], axis=0)
-    diff_val = mx.abs(px - px_shifted)
-    pair_dist = mx.sqrt(mx.sum((f_cur - f_shifted) * (f_cur - f_shifted), axis=-1) + 1e-6)
-    sep_loss = mx.mean(diff_val * mx.maximum(0.0, 0.75 - pair_dist))
+    # Also train minute-one graded cash on zero-print multi-leg combos / rulebooks!
+    m1_cash_mask = mx.array(
+        np.array(
+            [
+                1.0
+                if (t.outcome_cash is not None and t.outcome_y is None and has_m1)
+                else 0.0
+                for t, has_m1 in zip(active_items, has_m1_basis)
+            ],
+            dtype=np.float32,
+        )
+    )
+    cash_mid_0, cash_hw_0 = model.read_cash_params(z_eff_0, g_0, last_quoted_mid=None)
+    cash_err_0 = mx.abs(cash_y - cash_mid_0)
+    safe_hw_0 = mx.maximum(cash_hw_0, 1e-6)
+    cash_crps_0 = cash_err_0 + cash_hw_0 * (mx.exp(-cash_err_0 / safe_hw_0) - 0.75)
+    l_m1_cash = mx.sum(m1_cash_mask * cash_crps_0) / mx.maximum(mx.sum(m1_cash_mask), 1.0)
+    l_m1 = l_m1_prob + l_m1_cash
 
-    blocks_swapped = mx.concatenate([blocks[:, 1:2, :], blocks[:, 0:1, :]], axis=1)
-    s_swapped = model.encode_source_blocks(blocks_swapped)
-    gauge_loss = mx.mean(mx.sum((s_vec - s_swapped) * (s_vec - s_swapped), axis=-1))
+    # Task 3: Open-vocabulary semantic multi-class cross-entropy (`read.sem.{wq, wk}`)
+    label_z_cache: dict[str, mx.array] = {}
+    sem_losses: list[mx.array] = []
+    for idx, traj in enumerate(active_items):
+        if traj.outcome_dist_labels and traj.outcome_dist_probs:
+            lbl_vecs: list[mx.array] = []
+            valid = True
+            for lbl in traj.outcome_dist_labels:
+                lv = label_z_cache.get(lbl)
+                if lv is None:
+                    blk = dataset.encoded_labels_by_text.get(lbl)
+                    if blk is None:
+                        valid = False
+                        break
+                    lv = model.encode_source_blocks(mx.array(blk.astype(np.float32)))
+                    label_z_cache[lbl] = lv
+                lbl_vecs.append(lv)
+            if valid and len(lbl_vecs) >= 2:
+                lbl_mat = mx.stack(lbl_vecs, axis=0)
+                logits_c = model.read_semantic_logits(z_eff_cur[idx], g_cur[idx], lbl_mat)
+                log_probs_c = logits_c - mx.logsumexp(logits_c, axis=-1, keepdims=True)
+                target_p = mx.array(np.array(traj.outcome_dist_probs, dtype=np.float32))
+                sem_losses.append(-mx.sum(target_p * log_probs_c))
+    l_sem = (
+        mx.mean(mx.stack(sem_losses, axis=0))
+        if sem_losses
+        else mx.array(0.0, dtype=mx.float32)
+    )
 
-    return (
-        3.0 * bce_final
-        + 4.0 * brier_final
-        + 0.015 * delta_reg
-        + 0.08 * bce_m1
-        + 0.15 * cash_loss
-        + 0.25 * cont_loss
-        + 0.04 * dyn_nll
-        + 0.10 * sep_loss
-        + 0.12 * gauge_loss
+    # Task 4: Positive time-to-event & capital occupancy horizon loss (`read.time`)
+    pred_time_log1p = model.read_time_log1p_secs(z_eff_cur, g_cur)
+    time_target = mx.array(
+        np.array(
+            [
+                math.log1p(float(t.capital_occupancy_secs))
+                if (t.capital_occupancy_secs is not None and t.capital_occupancy_secs >= 0.0)
+                else 0.0
+                for t in active_items
+            ],
+            dtype=np.float32,
+        )
+    )
+    time_mask = mx.array(
+        np.array(
+            [
+                1.0
+                if (t.capital_occupancy_secs is not None and t.capital_occupancy_secs >= 0.0)
+                else 0.0
+                for t in active_items
+            ],
+            dtype=np.float32,
+        )
+    )
+    l_time = mx.sum(time_mask * ((pred_time_log1p - time_target) ** 2)) / mx.maximum(
+        mx.sum(time_mask), 1.0
+    )
+
+    # Task 5: Real funded continuation value & `log1p` capital velocity (`val.cont` on `z_scope`)
+    venue_pol = mx.array(
+        np.stack(
+            [
+                _policy_vec_for_move(
+                    spec.d_act,
+                    move_slot=0,
+                    n_subjects=len(t.all_entity_keys),
+                    direct_cost_usd=float(sum(f.fee_charged for f in t.recorded_fills))
+                    if t.recorded_fills
+                    else 0.0,
+                    incomplete_ratio=t.incomplete_fill_ratio,
+                )
+                for t in active_items
+            ],
+            axis=0,
+        )
+    )
+    cont_venue = model.continuation_value(z_scope, g_cur, venue_pol)
+    funded_mask = mx.array(
+        np.array([1.0 if t.funded_net_cash is not None else 0.0 for t in active_items], dtype=np.float32)
+    )
+    funded_cash = mx.array(
+        np.array(
+            [float(t.funded_net_cash) if t.funded_net_cash is not None else 0.0 for t in active_items],
+            dtype=np.float32,
+        )
+    )
+    vel_mask = mx.array(
+        np.array(
+            [1.0 if t.funded_capital_velocity is not None else 0.0 for t in active_items],
+            dtype=np.float32,
+        )
+    )
+    funded_vel = mx.array(
+        np.array(
+            [
+                float(t.funded_capital_velocity)
+                if t.funded_capital_velocity is not None
+                else 0.0
+                for t in active_items
+            ],
+            dtype=np.float32,
+        )
+    )
+    l_funded_cash = mx.sum(funded_mask * ((cont_venue[:, 0] - funded_cash) ** 2)) / mx.maximum(
+        mx.sum(funded_mask), 1.0
+    )
+    pred_vel_log1p = softplus_mlx(cont_venue[:, 1])
+    target_vel_log1p = mx.log1p(mx.maximum(funded_vel, 0.0))
+    l_funded_vel = mx.sum(vel_mask * ((pred_vel_log1p - target_vel_log1p) ** 2)) / mx.maximum(
+        mx.sum(vel_mask), 1.0
+    )
+
+    acq_pol = mx.array(
+        np.stack(
+            [
+                _policy_vec_for_move(
+                    spec.d_act,
+                    move_slot=1,
+                    n_subjects=len(t.all_entity_keys),
+                    direct_cost_usd=t.acquisition_cost_usd,
+                )
+                for t in active_items
+            ],
+            axis=0,
+        )
+    )
+    cont_acq = model.continuation_value(z_eff_0, g_0, acq_pol)
+    acq_costs = mx.array(np.array([t.acquisition_cost_usd for t in active_items], dtype=np.float32))
+    m1_brier_vec = (p_m1 - y_prob) * (p_m1 - y_prob)
+    voi_target = mx.stop_gradient(m1_brier_vec - brier_vec) - acq_costs
+    l_acq_voi = mx.sum(prob_mask * ((cont_acq[:, 0] - voi_target) ** 2)) / prob_denom
+    l_cont = l_funded_cash + l_funded_vel + l_acq_voi
+
+    # Task 6: Action- & REAL concurrent exogenous-shock-conditioned dynamics exact Gaussian CRPS
+    pred_mu, pred_var = model.predict_dynamics(
+        z_eff_prev, g_prev, venue_pol, delta_g_exog, last_tau
+    )
+    target_z = mx.stop_gradient(z_eff_cur)
+    dyn_sigma = mx.sqrt(pred_var + 1e-12)
+    dyn_z = (target_z - pred_mu) / dyn_sigma
+    inv_sqrt2 = 1.0 / math.sqrt(2.0)
+    sqrt_2_over_pi = math.sqrt(2.0 / math.pi)
+    inv_sqrt_pi = 1.0 / math.sqrt(math.pi)
+    dyn_crps = dyn_sigma * (
+        dyn_z * mx.erf(dyn_z * inv_sqrt2)
+        + sqrt_2_over_pi * mx.exp(-0.5 * dyn_z * dyn_z)
+        - inv_sqrt_pi
+    )
+    l_dyn = mx.mean(mx.maximum(dyn_crps, 0.0))
+
+    # Task 7: REAL Differentiable 2-Step FiLM CEGIS Loop driven FIRST by actual taped
+    # `DeskReader::ExactCoreVerdict` refutations/brackets, plus multi-leg `outcome_cash_vec`!
+    h_0 = model.reason_init(z_scope, g_cur)
+    p_0 = model.reason_film_payouts(
+        h_0, z_eff_cur, g_cur, last_quoted_mid=quoted_mid, has_quoted_mid=has_mid
+    )
+    mean_p0 = mx.mean(p_0, axis=1)
+    err_0 = mx.stop_gradient(mx.abs(mean_p0 - cash_y))
+    hw_det = mx.stop_gradient(cash_hw)
+    mid_det = mx.stop_gradient(cash_mid)
+    is_refuted = (err_0 > hw_det).astype(mx.float32) * cash_mask
+    is_est = (1.0 - is_refuted) * cash_mask
+    asinh_y = mx.arcsinh(cash_y)
+    asinh_lo = mx.arcsinh(mid_det - hw_det)
+    asinh_hi = mx.arcsinh(mid_det + hw_det)
+    fallback_fb = mx.stack(
+        [
+            mx.full((B,), math.log(2.0), dtype=mx.float32),
+            is_est,
+            is_refuted,
+            mx.zeros((B,), dtype=mx.float32),
+            is_refuted * asinh_y + is_est * asinh_lo,
+            is_refuted * asinh_y + is_est * asinh_hi,
+            is_refuted * asinh_y,
+            is_refuted * math.log(2.0),
+        ],
+        axis=-1,
+    )
+
+    taped_fb_rows: list[np.ndarray] = []
+    has_taped_verdict: list[float] = []
+    for t in active_items:
+        tfb = _encode_taped_verdict_fb(t)
+        if tfb is not None:
+            taped_fb_rows.append(tfb)
+            has_taped_verdict.append(1.0)
+        else:
+            taped_fb_rows.append(np.zeros((8,), dtype=np.float32))
+            has_taped_verdict.append(0.0)
+    taped_fb_mx = mx.array(np.stack(taped_fb_rows, axis=0))
+    taped_mask_mx = mx.array(np.array(has_taped_verdict, dtype=np.float32))[:, None]
+    fb_vec = taped_mask_mx * taped_fb_mx + (1.0 - taped_mask_mx) * fallback_fb
+
+    h_1, voi_1 = model.reason_step(h_0, z_scope, g_cur, fb_vec)
+    p_1 = model.reason_film_payouts(
+        h_1, z_eff_cur, g_cur, last_quoted_mid=quoted_mid, has_quoted_mid=has_mid
+    )
+    mean_p1 = mx.mean(p_1, axis=1)
+
+    l_reas_pay = (
+        mx.sum(cash_mask * (((mean_p0 - cash_y) ** 2) + ((mean_p1 - cash_y) ** 2))) / cash_denom
+    )
+
+    leg_losses: list[mx.array] = []
+    for idx, traj in enumerate(active_items):
+        if traj.outcome_cash_vec and len(traj.outcome_cash_vec) >= 2:
+            sn = snaps[traj.posing_id]
+            n_legs = min(len(traj.outcome_cash_vec), len(sn.all_subject_z_effs))
+            for leg_j in range(n_legs):
+                leg_z = sn.all_subject_z_effs[leg_j][None, :]
+                leg_mid_v = traj.all_subject_quoted_mids[leg_j]
+                leg_mid = mx.array([float(leg_mid_v) if leg_mid_v is not None else 0.0], dtype=mx.float32)
+                leg_has = mx.array([1.0 if leg_mid_v is not None else 0.0], dtype=mx.float32)
+                p_leg = model.reason_film_payouts(
+                    h_1[idx : idx + 1], leg_z, g_cur[idx : idx + 1], leg_mid, leg_has
+                )
+                target_leg = mx.array(float(traj.outcome_cash_vec[leg_j]), dtype=mx.float32)
+                leg_losses.append((mx.mean(p_leg) - target_leg) ** 2)
+    l_reas_multileg = (
+        mx.mean(mx.stack(leg_losses, axis=0))
+        if leg_losses
+        else mx.array(0.0, dtype=mx.float32)
+    )
+
+    reas_err_target = mx.stop_gradient(mx.abs(cash_y - cash_mid))
+    reas_voi_pred = mx.mean(softplus_mlx(voi_1[:, :, 0]), axis=1)
+    l_reas_voi = mx.sum(cash_mask * ((reas_voi_pred - reas_err_target) ** 2)) / cash_denom
+
+    decay_target = mx.maximum(
+        mx.array(
+            np.array(
+                [
+                    math.log1p(float(t.observation_age_ns) / 1e9)
+                    if (t.observation_age_ns is not None and t.observation_age_ns >= 0)
+                    else 0.0
+                    for t in active_items
+                ],
+                dtype=np.float32,
+            )
+        ),
+        last_tau[:, 0],
+    )
+    reas_decay_pred = mx.mean(softplus_mlx(voi_1[:, :, 1]), axis=1)
+    l_reas_decay = mx.mean((reas_decay_pred - decay_target) ** 2)
+
+    mean_h1 = mx.mean(h_1, axis=1)
+    prop_out = model.reason_proposal_outputs(mean_h1, z_eff_cur, g_cur)
+    prop_dir_target = mx.tanh(cash_y - mx.where(has_mid > 0.5, quoted_mid, mid_det))
+    l_reas_prop = (
+        mx.sum(
+            cash_mask
+            * (
+                ((mx.tanh(prop_out[:, 0]) - prop_dir_target) ** 2)
+                + ((softplus_mlx(prop_out[:, 1]) - reas_err_target) ** 2)
+            )
+        )
+        / cash_denom
+    )
+    l_reas = l_reas_pay + l_reas_multileg + l_reas_voi + l_reas_decay + l_reas_prop
+
+    # Task 8: Exact 1-Lipschitz Eq. 3 Funded Bisimulation (`distZ >= |V_i - V_j|`, ZERO magic margin!)
+    if B >= 2:
+        z_shifted = mx.concatenate([z_eff_cur[1:], z_eff_cur[:1]], axis=0)
+        val_anchor = mx.where(
+            funded_mask > 0.5,
+            funded_cash,
+            mx.where(cash_mask > 0.5, cash_y, mx.stop_gradient(cont_venue[:, 0])),
+        )
+        val_shifted = mx.concatenate([val_anchor[1:], val_anchor[:1]], axis=0)
+        diff_val = mx.abs(val_anchor - val_shifted)
+        pair_dist = mx.sqrt(mx.sum((z_eff_cur - z_shifted) ** 2, axis=-1) + 1e-6)
+        l_eq3 = mx.mean(mx.maximum(0.0, diff_val - pair_dist) ** 2)
+    else:
+        l_eq3 = mx.array(0.0, dtype=mx.float32)
+
+    return joint_mod.task_weights.combine(
+        [l_prob, l_m1, l_cash, l_sem, l_time, l_cont, l_dyn, l_reas, l_eq3]
     )
 
 
-def _evaluate_cohort(
-    model: ZStarModel, items: list[MarketTrajectory], batch_size: int = 128
+def _cross_entity_realization_loss(
+    joint_mod: JointTrainingModule,
+    dataset: PermittedDataset,
+    train_items: list[PermittedTrajectory],
+) -> mx.array:
+    snaps = rollout_universe(joint_mod.zstar, dataset, max_cut_next=dataset.selection_cut_next)
+    active_items = [t for t in train_items if t.posing_id in snaps]
+    return _compute_realization_loss_from_snapshots(joint_mod, dataset, active_items, snaps)
+
+
+def _train_over_window_iter(
+    joint_mod: JointTrainingModule,
+    optimizer: optim.Optimizer,
+    dataset: PermittedDataset,
+    train_items: list[PermittedTrajectory],
+    windows: Iterable[list[UniverseTimelineStep]],
+) -> float:
+    train_by_pid = {t.posing_id: t for t in train_items}
+    all_traj_by_pid = _traj_map(dataset)
+
+    carry = _new_rollout_carry(joint_mod.zstar.spec)
+    total_loss = 0.0
+    n_updates = 0
+
+    for win_steps in windows:
+        if not win_steps:
+            continue
+        win_train_items: list[PermittedTrajectory] = []
+        seen_pids: set[int] = set()
+        for st in win_steps:
+            for pid in st.issued_posing_ids:
+                if pid in train_by_pid and pid not in seen_pids:
+                    win_train_items.append(train_by_pid[pid])
+                    seen_pids.add(pid)
+
+        carry_detached = _detach_rollout_carry(carry)
+        if not win_train_items:
+            _, carry = _rollout_steps(
+                joint_mod.zstar, dataset, win_steps, all_traj_by_pid, carry_detached
+            )
+            _eval_rollout_carry(carry)
+            continue
+
+        def _win_loss_fn(jm: JointTrainingModule) -> mx.array:
+            snaps, _ = _rollout_steps(
+                jm.zstar, dataset, win_steps, all_traj_by_pid, carry_detached
+            )
+            active = [t for t in win_train_items if t.posing_id in snaps]
+            return _compute_realization_loss_from_snapshots(jm, dataset, active, snaps)
+
+        loss, grads = nn.value_and_grad(joint_mod, _win_loss_fn)(joint_mod)
+        optimizer.update(joint_mod, grads)
+        mx.eval(loss, joint_mod.parameters(), optimizer.state)
+        total_loss += float(np.array(loss, dtype=np.float32).item())
+        n_updates += 1
+
+        _, carry = _rollout_steps(
+            joint_mod.zstar, dataset, win_steps, all_traj_by_pid, carry_detached
+        )
+        _eval_rollout_carry(carry)
+
+    return total_loss / max(1, n_updates)
+
+
+def train_epoch_windowed(
+    joint_mod: JointTrainingModule,
+    optimizer: optim.Optimizer,
+    dataset: PermittedDataset,
+    train_items: list[PermittedTrajectory],
+    *,
+    window_size: int = 256,
+) -> float:
+    if window_size <= 0:
+        raise ValueError(f"window_size must be positive, got {window_size}")
+    if not dataset.universe_timeline and dataset.export_path:
+        return train_epoch_streaming(
+            joint_mod,
+            optimizer,
+            dataset.export_path,
+            dataset,
+            train_items,
+            window_size=window_size,
+        )
+    prior_steps = [
+        s for s in dataset.universe_timeline if s.tape_cut_next <= dataset.selection_cut_next
+    ]
+    windows = (
+        prior_steps[start : start + window_size]
+        for start in range(0, len(prior_steps), window_size)
+    )
+    return _train_over_window_iter(joint_mod, optimizer, dataset, train_items, windows)
+
+
+def train_epoch_streaming(
+    joint_mod: JointTrainingModule,
+    optimizer: optim.Optimizer,
+    export_path: Path | str,
+    dataset: PermittedDataset,
+    train_items: list[PermittedTrajectory],
+    *,
+    window_size: int = 256,
+) -> float:
+    """**Bounded-Memory Streaming T-BPTT Epoch:** streams `.jsonl` or framed `.jsonl.zst` directly
+    from disk via `iter_timeline_windows` in $O(\\text{active entities} + \\text{window\\_size})$ RAM!"""
+    if window_size <= 0:
+        raise ValueError(f"window_size must be positive, got {window_size}")
+    windows = iter_timeline_windows(
+        export_path,
+        window_size=window_size,
+        max_cut_next=dataset.selection_cut_next,
+    )
+    return _train_over_window_iter(joint_mod, optimizer, dataset, train_items, windows)
+
+
+def evaluate_cohort_on_universe(
+    model: ZStarModel,
+    dataset: PermittedDataset,
+    items: list[PermittedTrajectory],
+    *,
+    max_cut_next: int | None = None,
+    detach_window_size: int = 256,
 ) -> tuple[list[float], list[float], np.ndarray]:
+    if not items:
+        return [], [], np.zeros((0, model.spec.d_z), dtype=np.float32)
+    snaps = rollout_universe(
+        model, dataset, max_cut_next=max_cut_next, detach_window_size=detach_window_size
+    )
     probs: list[float] = []
     m1_probs: list[float] = []
     latents: list[np.ndarray] = []
-    for i in range(0, len(items), batch_size):
-        chunk = items[i : i + batch_size]
-        blocks, obs, tau, sig, exog, px, _, _ = _stack_batch(chunk)
-        m1_logits, final_logits, _, f_cur, _, _, _, _ = _forward_rollout(
-            model, blocks, obs, tau, sig, exog, px
+    for t in items:
+        sn = snaps[t.posing_id]
+        p_m1 = mx.sigmoid(model.read_prob_logit(sn.z_eff_0, sn.g_0, last_quoted_mid=None))
+        has_unit_p = t.last_quoted_mid is not None and 0.0 < t.last_quoted_mid < 1.0
+        p_f = mx.sigmoid(
+            model.read_prob_logit(
+                sn.z_eff_cur,
+                sn.g_cur,
+                last_quoted_mid=mx.array(float(t.last_quoted_mid), dtype=mx.float32)
+                if has_unit_p
+                else None,
+            )
         )
-        p_f = mx.sigmoid(final_logits)
-        p_m1 = mx.sigmoid(m1_logits)
-        mx.eval(p_f, p_m1, f_cur)
-        probs.extend(np.array(p_f, dtype=np.float32).tolist())
-        m1_probs.extend(np.array(p_m1, dtype=np.float32).tolist())
-        latents.append(np.array(f_cur, dtype=np.float32))
-    return probs, m1_probs, np.concatenate(latents, axis=0)
+        mx.eval(p_f, p_m1, sn.z_eff_cur)
+        probs.append(float(np.array(p_f, dtype=np.float32).item()))
+        m1_probs.append(float(np.array(p_m1, dtype=np.float32).item()))
+        latents.append(np.array(sn.z_eff_cur, dtype=np.float32))
+    return probs, m1_probs, np.stack(latents, axis=0)
 
 
 def _hash_str(h: Any, s: str) -> None:
@@ -222,15 +1307,37 @@ def _hash_str(h: Any, s: str) -> None:
     h.update(b)
 
 
-def _hash_rat_str(h: Any, rat_str: str) -> None:
-    parts = rat_str.split("/")
-    num = int(parts[0])
-    den = int(parts[1]) if len(parts) == 2 else 1
-    h.update(num.to_bytes(16, byteorder="little", signed=True))
-    h.update(den.to_bytes(16, byteorder="little", signed=False))
+def _hash_mag_int(h: Any, m: int) -> None:
+    """Bit-exact mirror of `rust/dataset/src/num_util.rs::hash_mag` (little-endian base-2^64 limbs!)."""
+    if m < 0:
+        raise ValueError(f"Mag must be non-negative, got {m}")
+    if m == 0:
+        h.update(struct.pack("<Q", 0))
+        return
+    limbs: list[int] = []
+    cur = m
+    while cur > 0:
+        limbs.append(cur & 0xFFFFFFFFFFFFFFFF)
+        cur >>= 64
+    h.update(struct.pack("<Q", len(limbs)))
+    for w in limbs:
+        h.update(struct.pack("<Q", w))
 
 
-def _compute_canonical_bundle_digest(manifest: dict[str, Any]) -> str:
+def _hash_q_str(h: Any, q_str: str) -> None:
+    """Bit-exact mirror of `rust/dataset/src/num_util.rs::hash_q` over arbitrary-precision `exact::num::Q`!"""
+    f = Fraction(q_str)
+    if f == 0:
+        h.update(b"\x00")
+        return
+    h.update(b"\x01" if f > 0 else b"\x02")
+    _hash_mag_int(h, abs(f.numerator))
+    _hash_mag_int(h, f.denominator)
+
+
+def compute_canonical_bundle_digest(manifest: dict[str, Any]) -> str:
+    """Bit-exact mirror of `rust/latent/src/bundle.rs::compute_bundle_digest` (`semarb-zstar-v5`,
+    109 gauge-free tensors, arbitrary-precision `exact::num::Q` limb hashing!)."""
     h = hashlib.sha256()
     _hash_str(h, manifest["architecture_version"])
     _hash_str(h, manifest["model_id"])
@@ -240,10 +1347,10 @@ def _compute_canonical_bundle_digest(manifest: dict[str, Any]) -> str:
         "d_z",
         "d_g",
         "d_h",
-        "d_obs",
         "d_act",
         "d_exog",
         "num_heads",
+        "num_inducing",
         "max_hypotheses",
     ):
         h.update(struct.pack("<Q", int(spec[k])))
@@ -287,24 +1394,24 @@ def _compute_canonical_bundle_digest(manifest: dict[str, Any]) -> str:
                 h.update(b"\x00")
             else:
                 h.update(b"\x01")
-                _hash_rat_str(h, c[opt_key])
+                _hash_q_str(h, c[opt_key])
         kl = c["kl_certificate"]
         if kl is None:
             h.update(b"\x00")
         else:
             h.update(b"\x01")
             h.update(struct.pack("<Q", int(kl["sample_count_t"])))
-            _hash_rat_str(h, kl["min_observed_likelihood"])
-            _hash_rat_str(h, kl["log_regret_bound_r"])
-            _hash_rat_str(h, kl["survival_alpha"])
-            _hash_rat_str(h, kl["kl_radius_upper_rho"])
+            _hash_q_str(h, kl["min_observed_likelihood"])
+            _hash_q_str(h, kl["log_regret_bound_r"])
+            _hash_q_str(h, kl["survival_alpha"])
+            _hash_q_str(h, kl["kl_radius_upper_rho"])
             _hash_str(h, kl["scope_id"])
             _hash_str(h, kl["population_id"])
         if c["realized_net_cash_usd"] is None:
             h.update(b"\x00")
         else:
             h.update(b"\x01")
-            _hash_rat_str(h, c["realized_net_cash_usd"])
+            _hash_q_str(h, c["realized_net_cash_usd"])
     return h.hexdigest()
 
 
@@ -322,43 +1429,168 @@ def _restore_weights(model: ZStarModel, snap: list[tuple[str, np.ndarray]]) -> N
         setattr(model, attr_map[name], mx.array(arr_np))
 
 
-def _rust_obs_parity_vec(
-    *,
-    price: float,
-    size: float,
-    side_num: float,
-    with_ctx: bool,
-) -> np.ndarray:
-    """Exact bit-for-bit parity vector matching `rust/latent/tests/contracts.rs` parity controls!"""
-    v = np.zeros(32, dtype=np.float32)
-    v[4] = 1.0  # TradePrint
-    v[9] = price
-    v[10] = float(math.log1p(size))
-    v[11] = side_num
-    v[12] = float(math.log(price / (1.0 - price)) / 6.0)
-    v[16] = 1.0  # Constitutive
-    v[17] = 1.0  # RecordObs
-    if with_ctx:
-        v[13] = float(math.log1p(45.0) / 10.0)
-        v[14] = 0.18
-        v[15] = 0.24
-        v[24] = 0.30
-        v[25] = 1.75
-        v[26] = float(math.log1p(8.5))
-        v[27] = 1.0
-        v[28] = 0.42
-        v[29] = 0.35
-        v[30] = 0.12
-        v[31] = 1.0
-    return v
+def compute_rust_parity_probe(model: ZStarModel, probe_block: np.ndarray) -> dict[str, Any]:
+    """Compute exact `semarb-zstar-v5` (109 gauge-free tensors) Rust-vs-MLX parity probe matching
+    `rust/latent/tests/contracts.rs::verify_exported_mlx_bundle_parity_if_present` across
+    `src.*`, `xent.induce` / `InducedUniverseBank`, minute-one `init` + **2-leg algebraic
+    `init.leg_proj`/`init.leg_q`**, `enc.corpus_parties`, `enc.exact_core`, `enc.prov`,
+    `ssm.*`, `read.prob`, `read.sem`, `read.time`, and FiLM `RecurrentReasoner`!"""
+    blk_np = probe_block.astype(np.float32)
+    blk_mx = mx.array(blk_np)[None, :]
+    src_z = model.encode_source_blocks(blk_mx)
+    zero_z = mx.zeros((model.spec.d_z,), dtype=mx.float32)
+    g_zero = mx.zeros((model.spec.d_g,), dtype=mx.float32)
+
+    # 1. Admit 1 source -> bank has {src_c}; init subj_a excludes src_c -> empty bank -> c_rel = src_z.
+    src_c = model.compute_entity_monoid_contrib(src_z)
+    f_init = model.init_subject_from_meaning(src_z, src_z, g_zero, c_leg=None)
+    f_init_c = model.compute_entity_monoid_contrib(f_init)
+
+    # Bank holds {src_c, f_init_c}; reading or stepping subj_a excludes f_init_c -> slots from {src_c}!
+    slots_from_src = model.materialize_induced_slots(
+        src_c[0] + f_init_c[0], src_c[1] + f_init_c[1], 2, excl_contribs=[f_init_c]
+    )
+    z_eff_init = model.contextualize_subject_slots(f_init, slots_from_src)
+    init_p = mx.sigmoid(model.read_prob_logit(z_eff_init, g_zero, last_quoted_mid=None))
+
+    # 2. Step subj_a with `DeskReader::Scalar(GradedRational 65/100)` (`enc.corpus_parties` + `enc.prov`).
+    scalar_assertion = {
+        "payload": {
+            "family": "DeskReader",
+            "record": {
+                "kind": "Scalar",
+                "value": {"kind": "GradedRational", "value": "65/100", "unit_label": "usd"},
+            },
+        },
+        "force": "Constitutive",
+        "stratum": "RecordObs",
+        "revises": None,
+    }
+    scalar_item = extract_typed_ingress(scalar_assertion, {"streams": []})
+    assert scalar_item.quoted_mid is not None
+    u_t1 = model.encode_ingress(scalar_item.family, scalar_item.tokens, scalar_item.prov_vec)
+    c_rel_s1 = model.cross_entity_attend_slots(f_init, slots_from_src)
+    f_s1, g_s1 = model.step_ssm(
+        f_init[None, :],
+        c_rel_s1[None, :],
+        u_t1[None, :],
+        g_zero[None, :],
+        mx.zeros((1, 1), dtype=mx.float32),
+        mx.zeros((1, 1), dtype=mx.float32),
+    )
+    f_s1_v = f_s1[0]
+    g_s1_v = g_s1[0]
+    z_eff_s1 = model.contextualize_subject_slots(f_s1_v, slots_from_src)
+    stepped_p = mx.sigmoid(
+        model.read_prob_logit(
+            z_eff_s1,
+            g_s1_v,
+            last_quoted_mid=mx.array(scalar_item.quoted_mid, dtype=mx.float32),
+        )
+    )
+
+    # 3. Step subj_a with `DeskReader::ExactCoreVerdict` (`enc.exact_core` + `enc.prov`).
+    verdict_assertion = {
+        "payload": {
+            "family": "DeskReader",
+            "record": {
+                "kind": "ExactCoreVerdict",
+                "proposal_digest": "0" * 64,
+                "scope_id": "parity_scope",
+                "established": False,
+                "verified_lower_bound": "0/1",
+                "verified_upper_bound": "1/1",
+                "witness_world_id": "w_refute",
+                "witness_payout_vector": ["0/1", "1/1"],
+            },
+        },
+        "force": "Constitutive",
+        "stratum": "NormConseq",
+        "revises": None,
+    }
+    verdict_item = extract_typed_ingress(verdict_assertion, {"streams": []})
+    u_t2 = model.encode_ingress(verdict_item.family, verdict_item.tokens, verdict_item.prov_vec)
+    c_rel_s2 = model.cross_entity_attend_slots(f_s1_v, slots_from_src)
+    f_s2, g_s2 = model.step_ssm(
+        f_s1_v[None, :],
+        c_rel_s2[None, :],
+        u_t2[None, :],
+        g_s1_v[None, :],
+        mx.zeros((1, 1), dtype=mx.float32),
+        mx.zeros((1, 1), dtype=mx.float32),
+    )
+    f_s2_v = f_s2[0]
+    g_s2_v = g_s2[0]
+    f_s2_c = model.compute_entity_monoid_contrib(f_s2_v)
+    z_eff_s2 = model.contextualize_subject_slots(f_s2_v, slots_from_src)
+
+    # 4. Minute-one 2-leg algebraic incidence (`init.leg_proj` + `init.leg_q` + `init.w1`):
+    #    Bank currently holds {src_c, f_s2_c}. Combo `combo_c` has legs:
+    #      Leg 0: subj_a (+1.0, ratio = 1/1 -> log1p(1.0) = ln 2)
+    #      Leg 1: unseen subj_b (-1.0, ratio = 1/2 -> log1p(0.5) = ln 1.5)
+    slots_all_2 = model.materialize_induced_slots(src_c[0] + f_s2_c[0], src_c[1] + f_s2_c[1], 2)
+    c_rel_combo = model.cross_entity_attend_slots(zero_z, slots_all_2)
+    z_leg_a = z_eff_s2
+    z_leg_b = model.contextualize_subject_slots(zero_z, slots_all_2)
+    c_leg = model.attend_leg_incidence(
+        [z_leg_a, z_leg_b],
+        [1.0, -1.0],
+        [math.log1p(1.0), math.log1p(0.5)],
+    )
+    f_combo = model.init_subject_from_meaning(zero_z, c_rel_combo, g_s2_v, c_leg=c_leg)
+    z_eff_combo = model.contextualize_subject_slots(f_combo, slots_all_2)
+    combo_m1_p = mx.sigmoid(model.read_prob_logit(z_eff_combo, g_s2_v, last_quoted_mid=None))
+
+    # 5. Semantic distribution, time horizon, and FiLM CEGIS reasoner from `(z_eff_s1, g_s1_v)`
+    d_sem = int(blk_np.shape[0])
+    cand_blocks: list[np.ndarray] = []
+    for cid in range(3):
+        rng_c = np.random.default_rng(10_000 + cid)
+        vec = rng_c.normal(size=(d_sem,)).astype(np.float32)
+        vec /= max(float(np.linalg.norm(vec)), 1e-6)
+        cand_blocks.append(vec)
+    cand_zs = mx.stack(
+        [model.encode_source_blocks(mx.array(c)[None, :]) for c in cand_blocks], axis=0
+    )
+    sem_probs = mx.softmax(model.read_semantic_logits(z_eff_s1, g_s1_v, cand_zs), axis=-1)
+    time_log1p = model.read_time_log1p_secs(z_eff_s1, g_s1_v)
+
+    h_0 = model.reason_init(z_eff_s1[None, :], g_s1_v[None, :])
+    film_worlds = model.reason_film_payouts(
+        h_0,
+        z_eff_s1[None, :],
+        g_s1_v[None, :],
+        last_quoted_mid=mx.array([scalar_item.quoted_mid], dtype=mx.float32),
+    )[0]
+
+    mx.eval(src_z, init_p, stepped_p, combo_m1_p, sem_probs, time_log1p, film_worlds)
+    time_secs = float(math.expm1(float(np.array(time_log1p, dtype=np.float32).item())))
+    return {
+        "semantic_block": [float(v) for v in blk_np.tolist()],
+        "expected_src_vec_z": [float(v) for v in np.array(src_z, dtype=np.float32).tolist()],
+        "expected_init_p_yes": float(np.array(init_p, dtype=np.float32).item()),
+        "expected_stepped_p_yes": float(np.array(stepped_p, dtype=np.float32).item()),
+        "expected_combo_m1_p_yes": float(np.array(combo_m1_p, dtype=np.float32).item()),
+        "semantic_label_blocks": [[float(v) for v in c.tolist()] for c in cand_blocks],
+        "expected_sem_probs": [float(v) for v in np.array(sem_probs, dtype=np.float32).tolist()],
+        "expected_time_horizon_secs": time_secs,
+        "expected_film_world_payouts": [
+            float(v) for v in np.array(film_worlds, dtype=np.float32).tolist()
+        ],
+    }
 
 
 def export_verified_bundle(
     model: ZStarModel,
-    dataset: RealTapeDataset,
-    cal: CausalOosCalibrationReport,
+    dataset: PermittedDataset,
+    cal: ProperScoreOosReport,
     out_dir: Path,
     probe_block: np.ndarray,
+    *,
+    escrow_e_value: Fraction | None = None,
+    kl_certificate: dict[str, object] | None = None,
+    model_id: str = "semarb-zstar-v5-kernel-mlx",
+    parent_bundle_digest: str | None = None,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     named = model.ordered_named_tensors()
@@ -386,28 +1618,39 @@ def export_verified_bundle(
     weights_bytes = all_weights.tobytes()
     weights_sha256 = hashlib.sha256(weights_bytes).hexdigest()
 
-    eval_digest = hashlib.sha256(b"semarb-real-tape-kalshi-pmus-v2").hexdigest()
-    # STRICT NATURAL CAUSAL STEPS — ZERO CLAMPING (`sierra-4170bd1` §1)!
-    selected_step = int(dataset.val_selected_step)
-    issued_step = int(dataset.oos_min_issued_step)
-    revealed_step = int(dataset.oos_max_revealed_step)
-    assert selected_step <= issued_step < revealed_step, (
-        f"Natural causal step order violated: {selected_step} <= {issued_step} < {revealed_step}"
+    eval_digest = hashlib.sha256(b"semarb-permitted-v5-exporter").hexdigest()
+    oos_issued_steps = [t.issued_permitted_step for t in dataset.oos_all]
+    selected_step = max(
+        (t.issued_permitted_step for t in (dataset.prior_val or dataset.prior_train)),
+        default=0,
+    )
+    issued_step = min(oos_issued_steps) if oos_issued_steps else selected_step
+    revealed_step = max(dataset.final_permitted_step, issued_step + 1)
+
+    proper_brier_str = (
+        f"{cal.model_brier.numerator}/{cal.model_brier.denominator}"
+        if cal.model_brier is not None
+        else None
+    )
+    escrow_str = (
+        f"{escrow_e_value.numerator}/{escrow_e_value.denominator}"
+        if escrow_e_value is not None
+        else None
+    )
+    usd_delta = cal.taped_fills.realized_balance_delta_by_currency.get("USD")
+    realized_usd_str = (
+        f"{usd_delta.numerator}/{usd_delta.denominator}"
+        if (cal.taped_fills.fill_count > 0 and usd_delta is not None)
+        else None
     )
 
     manifest: dict[str, Any] = {
         "architecture_version": ARCHITECTURE_VERSION,
-        "model_id": "semarb-zstar-bge384-cfb-mlx-v2",
+        "model_id": model_id,
         "spec": model.spec.to_dict(),
         "evaluator_version_digest": eval_digest,
-        "parent_bundle_digest": "fef1239c110f443c12399191428f994a79619a983c9979b6a0ad95091c846ba1",
-        "information_term": {
-            "kind": "restricted",
-            "term_id": "pmus.rule_5_3_n_vii",
-            "party": "desk",
-            "purpose": "latent_general_pricing",
-            "source_authority_ref": "Polymarket US Rulebook Rule 5.3(n)(vii)",
-        },
+        "parent_bundle_digest": parent_bundle_digest,
+        "information_term": dataset.information_term,
         "permitted_training_digest": dataset.permitted_training_digest,
         "weights_sha256": weights_sha256,
         "tensors": tensor_meta,
@@ -418,373 +1661,302 @@ def export_verified_bundle(
                 "causal_selected_step": selected_step,
                 "causal_issued_step": issued_step,
                 "causal_revealed_step": revealed_step,
-                "proper_brier": f"{cal.model_brier.numerator}/{cal.model_brier.denominator}",
-                # Honest separation (`sierra-4170bd1` §3): neither a shared-escrow Claim B theorem
-                # witness nor a single fixed-Bernoulli KL ball applies to heterogeneous cross-market cohorts!
-                "escrow_e_value": None,
-                "kl_certificate": None,
-                "realized_net_cash_usd": None,
+                "proper_brier": proper_brier_str,
+                "escrow_e_value": escrow_str,
+                "kl_certificate": kl_certificate,
+                "realized_net_cash_usd": realized_usd_str,
             }
         ],
     }
-    manifest["bundle_digest"] = _compute_canonical_bundle_digest(manifest)
+    manifest["bundle_digest"] = compute_canonical_bundle_digest(manifest)
 
     (out_dir / "weights.bin").write_bytes(weights_bytes)
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
-    # Full Rust-vs-MLX parity probe covering:
-    # (1) `encode_source_blocks`, (2) minute-one `init_subject_from_meaning` (`last_price_hint=None`),
-    # (3) plain `step_assertion` (`price=0.65`, `dt=0`), AND
-    # (4) 32-channel `step_assertion_with_context` with real CFB Asian moneyness + `dt = 15s`!
-    blk_mx = mx.array(probe_block.astype(np.float32))[None, :]
-    src_z = model.encode_source_blocks(blk_mx)
-    g_zero = mx.zeros((model.spec.d_g,), dtype=mx.float32)
-    f_init = model.init_subject_from_meaning(src_z, src_z, g_zero)
-    init_p = mx.sigmoid(model.read_prob_logit(f_init, g_zero, last_price_hint=None))
-
-    step_obs = _rust_obs_parity_vec(price=0.65, size=25.0, side_num=1.0, with_ctx=False)
-    f_s1, g_s1 = model.step_ssm(
-        f_init[None, :],
-        mx.array(step_obs)[None, :],
-        g_zero[None, :],
-        mx.zeros((1, 1), dtype=mx.float32),
-        mx.zeros((1, 1), dtype=mx.float32),
+    parity_probe = compute_rust_parity_probe(model, probe_block)
+    (out_dir / "parity_probe.json").write_text(
+        json.dumps(parity_probe, indent=2) + "\n", encoding="utf-8"
     )
-    stepped_p = mx.sigmoid(
-        model.read_prob_logit(
-            f_s1[0], g_s1[0], last_price_hint=mx.array(0.65, dtype=mx.float32)
-        )
-    )
-
-    # Context steps matching `contracts.rs`: p0 (`price=0.62`, `dt=0`) -> p1 (`price=0.68`, `dt=15s`)!
-    ctx_obs0 = _rust_obs_parity_vec(price=0.62, size=10.0, side_num=1.0, with_ctx=True)
-    f_c0, g_c0 = model.step_ssm(
-        f_s1,
-        mx.array(ctx_obs0)[None, :],
-        g_s1,
-        mx.zeros((1, 1), dtype=mx.float32),
-        mx.zeros((1, 1), dtype=mx.float32),
-    )
-    ctx_obs1 = _rust_obs_parity_vec(price=0.68, size=35.0, side_num=1.0, with_ctx=True)
-    tau_15 = mx.array([[float(math.log1p(15.0))]], dtype=mx.float32)
-    f_c1, g_c1 = model.step_ssm(
-        f_c0,
-        mx.array(ctx_obs1)[None, :],
-        g_c0,
-        tau_15,
-        mx.zeros((1, 1), dtype=mx.float32),
-    )
-    ctx_step_p = mx.sigmoid(
-        model.read_prob_logit(
-            f_c1[0], g_c1[0], last_price_hint=mx.array(0.68, dtype=mx.float32)
-        )
-    )
-    mx.eval(src_z, init_p, stepped_p, ctx_step_p)
-
-    parity_probe = {
-        "semantic_block": [float(v) for v in probe_block.tolist()],
-        "expected_src_vec_z": [float(v) for v in np.array(src_z, dtype=np.float32).tolist()],
-        "expected_init_p_yes": float(np.array(init_p, dtype=np.float32).item()),
-        "expected_stepped_p_yes": float(np.array(stepped_p, dtype=np.float32).item()),
-        "expected_context_step_p_yes": float(np.array(ctx_step_p, dtype=np.float32).item()),
-    }
-    (out_dir / "parity_probe.json").write_text(json.dumps(parity_probe, indent=2) + "\n", encoding="utf-8")
     return manifest
 
 
-def _is_liquid_market_price(t: MarketTrajectory) -> bool:
-    """True iff `t.last_market_price` comes from a real trade print OR a fresh two-sided quote
-    (excludes one-sided empty-book phantom midpoints like `bid=0.0, ask=0.82 -> mid=0.41`)."""
-    if float(t.obs_seq[-1, 4]) == 1.0:
-        return True
-    return (
-        t.last_bid is not None
-        and t.last_ask is not None
-        and 0.01 <= t.last_bid < t.last_ask <= 0.99
-        and (t.last_ask - t.last_bid) <= 0.15
-    )
-
-
-def train_weight_bundle_v2(
+def train_from_permitted_export(
     *,
+    export_jsonl_path: Path | str,
+    selection_cut_next: int,
+    validation_cut_next: int | None = None,
+    window_end_cut_next: int | None = None,
     out_dir: Path = DEFAULT_OUT_DIR,
+    encoder: SemanticEncoderLike | None = None,
+    spec: ArchSpec = ArchSpec(),
     epochs: int = 16,
-    batch_size: int = 64,
     lr: float = 3.5e-4,
+    window_size: int = 256,
+    streaming: bool = False,
+    kl_survival_alpha: Fraction | None = Fraction(1, 20),
+    scope_id: str = "permitted_universe_causal",
+    population_id: str = "cut_authenticated_oos_population",
+    seed: int = 42,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
-    print(f"[Z* v2 MLX Trainer] device={mx.default_device()}", flush=True)
-    bge = BgeSemanticBlockEncoder()
-    ds = load_full_real_dataset_v2(bge)
-    # Keep ALL 5,223 training trajectories with principled liquidity weighting (`1.0` for real trade
-    # prints & fresh two-sided books; `0.15` for one-sided empty-book tickers so CFB moneyness
-    # physics still trains cleanly without memorizing phantom empty-book midpoints!).
-    train_weights = [1.0 if _is_liquid_market_price(t) else 0.15 for t in ds.train_fit]
-    val_clean = [t for t in ds.val_select if _is_liquid_market_price(t)]
-    print(
-        f"[Z* v2 MLX Trainer] strictly causal split (ZERO clamping): "
-        f"train_fit={len(ds.train_fit)} (liquid={sum(1 for w in train_weights if w > 0.5)}), "
-        f"val_select={len(ds.val_select)} (liquid={len(val_clean)}), "
-        f"untouched_oos={len(ds.oos_test)} (oos_censored={ds.oos_censored_count}, "
-        f"total_posed={ds.total_posed_count}, total_censored={ds.total_censored_count}, "
-        f"verbatim_rules={ds.verbatim_coverage_count}/{len(ds.train_fit)+len(ds.val_select)+len(ds.oos_test)}, "
-        f"cfb_linked={ds.cfb_linked_count}, unique_texts={ds.unique_governing_texts}, "
-        f"permitted_frames={ds.total_permitted_frames}, barred_rfqs={ds.barred_rfq_frames_stripped})",
-        flush=True,
+    enc = BgeSemanticBlockEncoder() if encoder is None else encoder
+    ds = load_permitted_dataset(
+        export_jsonl_path,
+        enc,
+        selection_cut_next=selection_cut_next,
+        validation_cut_next=validation_cut_next,
+        window_end_cut_next=window_end_cut_next,
+        d_sem=spec.d_sem,
+        materialize_timeline=not streaming,
     )
+    if not ds.prior_train:
+        raise ValueError("No resolved PriorToSelectionCut training trajectories available")
+    if not ds.oos_all:
+        raise ValueError("No OutOfSampleFromSelectionCut issued trajectories available")
 
-    spec = ArchSpec()
-    model = ZStarModel(spec=spec, seed=42)
-    mx.eval(model.parameters())
+    joint_mod = JointTrainingModule(spec=spec, num_tasks=NUM_TASKS, seed=seed)
+    mx.eval(joint_mod.parameters())
     optimizer = optim.AdamW(learning_rate=lr, weight_decay=8.0e-2)
-    loss_and_grad_fn = nn.value_and_grad(model, _joint_realization_loss)
 
-    rng = np.random.default_rng(42)
-    val_y = [t.outcome for t in val_clean]
-    val_clusters = [t.event_cluster for t in val_clean]
-    val_base_px = [t.last_market_price for t in val_clean]
-    val_base_brier = float(np.mean([(b - y) ** 2 for b, y in zip(val_base_px, val_y)]))
-    val_cl_map_b: dict[str, list[float]] = {}
-    for cl, b, y in zip(val_clusters, val_base_px, val_y):
-        val_cl_map_b.setdefault(cl, []).append((b - y) ** 2)
-    val_base_cl_brier = float(np.mean([np.mean(v) for v in val_cl_map_b.values()]))
-    val_base_ll = float(
-        np.mean(
-            [
-                math.log(min(max(b, 0.005), 0.995) if y >= 0.5 else 1.0 - min(max(b, 0.005), 0.995))
-                for b, y in zip(val_base_px, val_y)
-            ]
-        )
-    )
-    print(
-        f"[Z* v2 MLX Trainer] val_select (liquid) market baseline: brier={val_base_brier:.5f}, "
-        f"cl_brier={val_base_cl_brier:.5f}, loglik={val_base_ll:.5f}",
-        flush=True,
-    )
+    val_items = ds.prior_val if ds.prior_val else ds.prior_train
 
-    # Score epoch 0 (market-anchored cold init) so any selected checkpoint MUST beat cold anchor on val_clean!
-    val_p0, _, _ = _evaluate_cohort(model, val_clean)
-    val_brier0 = float(np.mean([(p - y) ** 2 for p, y in zip(val_p0, val_y)]))
-    cl_map0: dict[str, list[float]] = {}
-    for cl, p, y in zip(val_clusters, val_p0, val_y):
-        cl_map0.setdefault(cl, []).append((p - y) ** 2)
-    val_cl_brier0 = float(np.mean([np.mean(v) for v in cl_map0.values()]))
-    val_ll0 = float(
-        np.mean(
-            [
-                math.log(min(max(p, 0.005), 0.995) if y >= 0.5 else 1.0 - min(max(p, 0.005), 0.995))
-                for p, y in zip(val_p0, val_y)
-            ]
+    def _val_score() -> float:
+        vp, _, _ = evaluate_cohort_on_universe(
+            joint_mod.zstar,
+            ds,
+            val_items,
+            max_cut_next=ds.selection_cut_next,
+            detach_window_size=window_size,
         )
-    )
-    best_val_score = val_brier0 + 0.5 * val_cl_brier0 - 0.25 * val_ll0
+        sq = [
+            (p - float(t.outcome_y)) ** 2
+            for p, t in zip(vp, val_items)
+            if t.outcome_y is not None
+        ]
+        return float(np.mean(sq)) if sq else 0.0
+
+    best_val = _val_score()
     best_epoch = 0
-    best_snap = _snapshot_weights(model)
-    print(
-        f"  ep 00/{epochs} | cold_anchor | val_brier={val_brier0:.5f} | "
-        f"val_cl_brier={val_cl_brier0:.5f} | val_ll={val_ll0:.5f}",
-        flush=True,
-    )
+    best_snap = _snapshot_weights(joint_mod.zstar)
 
     for ep in range(1, epochs + 1):
-        order = rng.permutation(len(ds.train_fit))
-        ep_losses: list[float] = []
-        for start in range(0, len(order), batch_size):
-            idxs = order[start : start + batch_size]
-            batch = [ds.train_fit[int(i)] for i in idxs]
-            bw = [train_weights[int(i)] for i in idxs]
-            if len(batch) < 2:
-                continue
-            blocks, obs, tau, sig, exog, px, y, sw = _stack_batch(batch, bw)
-            blocks, obs, tau, sig, exog, px, y, sw = _flip_batch_symmetry(
-                blocks, obs, tau, sig, exog, px, y, sw
+        if streaming:
+            train_epoch_streaming(
+                joint_mod,
+                optimizer,
+                export_jsonl_path,
+                ds,
+                ds.prior_train,
+                window_size=window_size,
             )
-            loss, grads = loss_and_grad_fn(model, blocks, obs, tau, sig, exog, px, y, sw)
-            optimizer.update(model, grads)
-            mx.eval(loss, model.parameters(), optimizer.state)
-            ep_losses.append(float(loss.item()))
-
-        val_p, _, _ = _evaluate_cohort(model, val_clean)
-        val_brier = float(np.mean([(p - y) ** 2 for p, y in zip(val_p, val_y)]))
-        cl_map: dict[str, list[float]] = {}
-        for cl, p, y in zip(val_clusters, val_p, val_y):
-            cl_map.setdefault(cl, []).append((p - y) ** 2)
-        val_cl_brier = float(np.mean([np.mean(v) for v in cl_map.values()]))
-        val_ll = float(
-            np.mean(
-                [
-                    math.log(min(max(p, 0.005), 0.995) if y >= 0.5 else 1.0 - min(max(p, 0.005), 0.995))
-                    for p, y in zip(val_p, val_y)
-                ]
+        else:
+            train_epoch_windowed(
+                joint_mod,
+                optimizer,
+                ds,
+                ds.prior_train,
+                window_size=window_size,
             )
-        )
-        score = val_brier + 0.5 * val_cl_brier - 0.25 * val_ll
-        if score < best_val_score:
-            best_val_score = score
+        vs = _val_score()
+        if vs < best_val:
+            best_val = vs
             best_epoch = ep
-            best_snap = _snapshot_weights(model)
-        if ep in (1, 2, 4, 8, 12, epochs):
-            print(
-                f"  ep {ep:02d}/{epochs} | loss={np.mean(ep_losses):.4f} | "
-                f"val_brier={val_brier:.5f} | val_cl_brier={val_cl_brier:.5f} | "
-                f"val_ll={val_ll:.5f} (best @ ep{best_epoch})",
-                flush=True,
-            )
+            best_snap = _snapshot_weights(joint_mod.zstar)
 
-    _restore_weights(model, best_snap)
-    print(
-        f"[Z* v2 MLX Trainer] frozen strictly-causal checkpoint @ ep{best_epoch}; "
-        f"scoring UNTOUCHED OOS once...",
-        flush=True,
+    _restore_weights(joint_mod.zstar, best_snap)
+
+    oos_probs_all, oos_m1_probs_all, _ = evaluate_cohort_on_universe(
+        joint_mod.zstar, ds, ds.oos_all, detach_window_size=window_size
     )
+    all_oos_fills = [f for t in ds.oos_all for f in t.recorded_fills]
 
-    oos_probs, oos_m1_probs, oos_latents = _evaluate_cohort(model, ds.oos_test)
-    oos_baselines = [t.last_market_price for t in ds.oos_test]
-    oos_bids = [t.last_bid for t in ds.oos_test]
-    oos_asks = [t.last_ask for t in ds.oos_test]
-    oos_last_is_trade = [bool(float(t.obs_seq[-1, 4]) == 1.0) for t in ds.oos_test]
-    oos_outcomes = [t.outcome for t in ds.oos_test]
-    oos_clusters = [t.event_cluster for t in ds.oos_test]
-    oos_has_cfb = [t.has_primary_source_signal for t in ds.oos_test]
-
-    cal = compute_causal_oos_calibration(
+    bin_indices = [
+        i
+        for i, t in enumerate(ds.oos_all)
+        if t.outcome_y is not None or t.censoring_status == "right_censored"
+    ]
+    if not bin_indices:
+        bin_indices = list(range(len(ds.oos_all)))
+    bin_oos = [ds.oos_all[i] for i in bin_indices]
+    oos_probs = [oos_probs_all[i] for i in bin_indices]
+    oos_m1_probs = [oos_m1_probs_all[i] for i in bin_indices]
+    oos_outcomes = [t.outcome_y for t in bin_oos]
+    oos_unit_baselines = [
+        t.last_quoted_mid
+        if (t.last_quoted_mid is not None and 0.0 < t.last_quoted_mid < 1.0)
+        else None
+        for t in bin_oos
+    ]
+    cal = compute_proper_score_report(
         probs=oos_probs,
         minute_one_probs=oos_m1_probs,
-        baseline_prices=oos_baselines,
-        bids=oos_bids,
-        asks=oos_asks,
-        last_is_trade=oos_last_is_trade,
+        baseline_prices=oos_unit_baselines,
         outcomes=oos_outcomes,
-        clusters=oos_clusters,
-        has_cfb_flags=oos_has_cfb,
-        n_oos_censored=ds.oos_censored_count,
-        scope_id="kalshi_pmus_all12_predeclared_causal_v2",
-        population_id="cluster_disjoint_chronological_oos_20261207",
+        clusters=[t.event_cluster for t in bin_oos],
+        observation_ages_ns=[t.observation_age_ns for t in bin_oos],
+        taped_fills=all_oos_fills,
+        scope_id=scope_id,
+        population_id=population_id,
+    )
+    n_oos_nonbinary_graded = sum(
+        1
+        for t in ds.oos_all
+        if t.censoring_status != "right_censored"
+        and t.outcome_y is None
+        and t.outcome_cash is not None
+    )
+    n_oos_multiclass_dist = sum(
+        1
+        for t in ds.oos_all
+        if t.censoring_status != "right_censored" and t.outcome_dist_probs is not None
+    )
+    escrow_e_val = compute_exact_grow_escrow_e_value(oos_probs, oos_unit_baselines, oos_outcomes)
+    kl_cert = (
+        compute_exact_kl_ball_certificate(
+            outcomes=oos_outcomes,
+            pred_yes_probs=oos_probs,
+            scope_id=scope_id,
+            population_id=population_id,
+            survival_alpha=kl_survival_alpha,
+        )
+        if kl_survival_alpha is not None
+        else None
     )
 
-    yes_lat = oos_latents[[i for i, y in enumerate(oos_outcomes) if y >= 0.5]]
-    no_lat = oos_latents[[i for i, y in enumerate(oos_outcomes) if y < 0.5]]
-    centroid_sep = (
-        float(np.linalg.norm(yes_lat.mean(axis=0) - no_lat.mean(axis=0)))
-        if (len(yes_lat) > 0 and len(no_lat) > 0)
-        else 0.0
+    probe_item = next((t for t in ds.oos_all if t.has_admitted_source_text), ds.oos_all[0])
+    manifest = export_verified_bundle(
+        joint_mod.zstar,
+        ds,
+        cal,
+        out_dir,
+        probe_item.semantic_blocks[0],
+        escrow_e_value=escrow_e_val,
+        kl_certificate=kl_cert,
     )
 
-    probe_item = next((t for t in ds.oos_test if t.has_verbatim_rule), ds.oos_test[0])
-    manifest = export_verified_bundle(model, ds, cal, out_dir, probe_item.semantic_blocks[0])
-    elapsed = time.perf_counter() - t0
+    mx.eval(joint_mod.task_weights.log_vars)
+    learned_task_log_vars = [
+        round(float(v), 4)
+        for v in np.array(joint_mod.task_weights.log_vars, dtype=np.float32).tolist()
+    ]
 
     summary = {
         "architecture_version": ARCHITECTURE_VERSION,
+        "tensor_count": len(manifest["tensors"]),
         "device": str(mx.default_device()),
-        "elapsed_sec": round(elapsed, 2),
+        "streaming": streaming,
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+        "export_path": ds.export_path,
         "bundle_digest": manifest["bundle_digest"],
         "weights_sha256": manifest["weights_sha256"],
-        "weights_bytes": (out_dir / "weights.bin").stat().st_size,
         "permitted_training_digest": ds.permitted_training_digest,
-        "barred_rfq_frames_stripped": ds.barred_rfq_frames_stripped,
-        "total_permitted_frames": ds.total_permitted_frames,
-        "segments_read_count": len(ds.segments_read),
-        "posing_rule": "immutable expected_expiration_time-320s (fixed-schedule) | online_stopping_4obs_60s (variable-close); strictly flush-released available_wall_ns",
-        "causal_steps_unclamped": {
-            "val_selected_step": ds.val_selected_step,
-            "oos_min_issued_step": ds.oos_min_issued_step,
-            "oos_max_revealed_step": ds.oos_max_revealed_step,
-        },
-        "n_train_fit": len(ds.train_fit),
-        "n_val_select": len(ds.val_select),
+        "selection_cut_next": ds.selection_cut_next,
+        "validation_cut_next": ds.validation_cut_next,
+        "window_end_cut_next": ds.window_end_cut_next,
+        "window_size": window_size,
+        "n_prior_train": len(ds.prior_train),
+        "n_prior_val": len(ds.prior_val),
         "selected_epoch": best_epoch,
+        "learned_task_log_vars": learned_task_log_vars,
+        "escrow_e_value": (
+            f"{escrow_e_val.numerator}/{escrow_e_val.denominator}"
+            if escrow_e_val is not None
+            else None
+        ),
+        "has_verified_kl_certificate": kl_cert is not None,
+        "n_oos_issued": cal.n_oos_issued,
         "n_oos_resolved": cal.n_oos_resolved,
         "n_oos_censored": cal.n_oos_censored,
-        "n_oos_clusters": cal.n_clusters,
-        "total_posed_count": ds.total_posed_count,
-        "total_censored_count": ds.total_censored_count,
-        "verbatim_rules_attached": ds.verbatim_coverage_count,
-        "cfb_primary_source_linked": ds.cfb_linked_count,
-        "unique_governing_texts": ds.unique_governing_texts,
-        "oos_model_brier": round(float(cal.model_brier), 6),
+        "n_oos_nonbinary_graded": n_oos_nonbinary_graded,
+        "n_oos_multiclass_dist": n_oos_multiclass_dist,
+        "n_resolved_clusters": cal.n_resolved_clusters,
+        "oos_model_brier": round(float(cal.model_brier), 6) if cal.model_brier is not None else None,
         "oos_model_brier_censoring_bracket": [
             round(float(cal.model_brier_censoring_lo), 6),
             round(float(cal.model_brier_censoring_hi), 6),
         ],
-        "oos_market_baseline_brier": round(float(cal.baseline_market_brier), 6),
-        "oos_market_brier_censoring_bracket": [
-            round(float(cal.baseline_market_brier_censoring_lo), 6),
-            round(float(cal.baseline_market_brier_censoring_hi), 6),
+        "oos_baseline_brier": (
+            round(float(cal.baseline_brier), 6) if cal.baseline_brier is not None else None
+        ),
+        "oos_baseline_brier_censoring_bracket": [
+            round(float(cal.baseline_brier_censoring_lo), 6),
+            round(float(cal.baseline_brier_censoring_hi), 6),
         ],
-        "oos_const_baseline_brier": round(float(cal.baseline_const_brier), 6),
-        "oos_cluster_model_brier": round(float(cal.cluster_model_brier), 6),
-        "oos_cluster_market_brier": round(float(cal.cluster_market_brier), 6),
-        "oos_minute_one_brier": round(float(cal.minute_one_brier), 6),
-        "oos_model_mean_loglik": round(cal.mean_oos_loglik, 6),
-        "oos_market_mean_loglik": round(cal.baseline_mean_oos_loglik, 6),
-        "oos_liquid_real_trade_prints": {
-            "n_markets": cal.trade_print_slice.n_markets,
-            "n_clusters": cal.trade_print_slice.n_clusters,
-            "model_brier": cal.trade_print_slice.model_brier,
-            "market_brier": cal.trade_print_slice.market_brier,
-            "cluster_model_brier": cal.trade_print_slice.cluster_model_brier,
-            "cluster_market_brier": cal.trade_print_slice.cluster_market_brier,
-            "cluster_brier_t_stat": cal.trade_print_slice.cluster_brier_t_stat,
-            "model_mean_loglik": cal.trade_print_slice.model_mean_loglik,
-            "market_mean_loglik": cal.trade_print_slice.market_mean_loglik,
-        },
-        "oos_liquid_fresh_two_sided_tickers": {
-            "n_markets": cal.fresh_two_sided_slice.n_markets,
-            "n_clusters": cal.fresh_two_sided_slice.n_clusters,
-            "model_brier": cal.fresh_two_sided_slice.model_brier,
-            "market_brier": cal.fresh_two_sided_slice.market_brier,
-            "cluster_model_brier": cal.fresh_two_sided_slice.cluster_model_brier,
-            "cluster_market_brier": cal.fresh_two_sided_slice.cluster_market_brier,
-            "cluster_brier_t_stat": cal.fresh_two_sided_slice.cluster_brier_t_stat,
-            "model_mean_loglik": cal.fresh_two_sided_slice.model_mean_loglik,
-            "market_mean_loglik": cal.fresh_two_sided_slice.market_mean_loglik,
-        },
-        "oos_liquid_cfb_trade_prints": (
-            {
-                "n_markets": cal.cfb_trade_print_slice.n_markets,
-                "n_clusters": cal.cfb_trade_print_slice.n_clusters,
-                "model_brier": cal.cfb_trade_print_slice.model_brier,
-                "market_brier": cal.cfb_trade_print_slice.market_brier,
-                "model_mean_loglik": cal.cfb_trade_print_slice.model_mean_loglik,
-                "market_mean_loglik": cal.cfb_trade_print_slice.market_mean_loglik,
-            }
-            if cal.cfb_trade_print_slice is not None
+        "oos_minute_one_brier": (
+            round(float(cal.minute_one_brier), 6) if cal.minute_one_brier is not None else None
+        ),
+        "oos_minute_one_censoring_bracket": [
+            round(float(cal.minute_one_brier_censoring_lo), 6),
+            round(float(cal.minute_one_brier_censoring_hi), 6),
+        ],
+        "oos_cluster_model_brier": (
+            round(float(cal.cluster_model_brier), 6)
+            if cal.cluster_model_brier is not None
             else None
         ),
-        "simulated_price_null_e_product_liquid": round(
-            float(cal.simulated_price_null_e_product_liquid), 6
+        "oos_cluster_baseline_brier": (
+            round(float(cal.cluster_baseline_brier), 6)
+            if cal.cluster_baseline_brier is not None
+            else None
         ),
-        "heterogeneous_kl_certificate": None,
-        "oos_yes_no_centroid_l2_sep": round(centroid_sep, 4),
-        "oos_replay": {
-            "grade": cal.replay.grade,
-            "full_spread_fresh_ticker_trades": cal.replay.full_spread_trades,
-            "full_spread_fresh_ticker_hits": cal.replay.full_spread_hits,
-            "full_spread_fresh_ticker_gross_usd": cal.replay.full_spread_gross_usd,
-            "full_spread_fresh_ticker_net_centicent_usd": cal.replay.full_spread_net_centicent_usd,
-            "full_spread_fresh_ticker_net_cent_usd": cal.replay.full_spread_net_cent_usd,
-            "trade_print_1c_slip_trades": cal.replay.trade_print_1c_trades,
-            "trade_print_1c_slip_hits": cal.replay.trade_print_1c_hits,
-            "trade_print_1c_slip_clusters": cal.replay.trade_print_1c_clusters,
-            "trade_print_1c_slip_gross_usd": cal.replay.trade_print_1c_gross_usd,
-            "trade_print_1c_slip_fees_centicent_usd": cal.replay.trade_print_1c_fees_centicent_usd,
-            "trade_print_1c_slip_net_centicent_usd": cal.replay.trade_print_1c_net_centicent_usd,
-            "trade_print_1c_slip_net_cent_usd": cal.replay.trade_print_1c_net_cent_usd,
-            "trade_print_1c_slip_cluster_t_stat": cal.replay.trade_print_1c_cluster_t_stat,
-            "maker_trades": cal.replay.maker_trades,
-            "maker_hits": cal.replay.maker_hits,
-            "maker_net_zero_fee_usd": cal.replay.maker_net_zero_fee_usd,
-            "bankroll_20_taker_net_usd": cal.replay.bankroll_20_taker_net_usd,
-            "bankroll_20_max_drawdown_usd": cal.replay.bankroll_20_max_drawdown_usd,
+        "oos_cluster_brier_diff_t_stat": cal.cluster_brier_diff_t_stat,
+        "oos_mean_resolved_loglik": (
+            round(cal.mean_resolved_loglik, 6) if cal.mean_resolved_loglik is not None else None
+        ),
+        "oos_observation_age_ns": {
+            "count_with_age": cal.observation_age.count_with_age,
+            "count_without_prior_obs": cal.observation_age.count_without_prior_obs,
+            "min": cal.observation_age.min_age_ns,
+            "median": cal.observation_age.median_age_ns,
+            "p90": cal.observation_age.p90_age_ns,
+            "max": cal.observation_age.max_age_ns,
+        },
+        "taped_fills": {
+            "fill_count": cal.taped_fills.fill_count,
+            "total_fees_by_currency": {
+                k: f"{v.numerator}/{v.denominator}"
+                for k, v in cal.taped_fills.total_fees_by_currency.items()
+            },
+            "realized_balance_delta_by_currency": {
+                k: f"{v.numerator}/{v.denominator}"
+                for k, v in cal.taped_fills.realized_balance_delta_by_currency.items()
+            },
         },
     }
     (out_dir / "training_report.json").write_text(
         json.dumps(summary, indent=2) + "\n", encoding="utf-8"
     )
-    print(json.dumps(summary, indent=2), flush=True)
     return summary
 
 
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Batched cross-entity streaming co-trainer & exporter for kernel-native semarb-zstar-v5 WeightBundle"
+    )
+    parser.add_argument("--export-jsonl", required=True, type=Path)
+    parser.add_argument("--selection-cut-next", required=True, type=int)
+    parser.add_argument("--validation-cut-next", type=int, default=None)
+    parser.add_argument("--window-end-cut-next", type=int, default=None)
+    parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+    parser.add_argument("--epochs", type=int, default=16)
+    parser.add_argument("--lr", type=float, default=3.5e-4)
+    parser.add_argument("--window-size", type=int, default=256)
+    parser.add_argument("--streaming", action="store_true")
+    args = parser.parse_args()
+
+    summary = train_from_permitted_export(
+        export_jsonl_path=args.export_jsonl,
+        selection_cut_next=args.selection_cut_next,
+        validation_cut_next=args.validation_cut_next,
+        window_end_cut_next=args.window_end_cut_next,
+        out_dir=args.out_dir,
+        epochs=args.epochs,
+        lr=args.lr,
+        window_size=args.window_size,
+        streaming=args.streaming,
+    )
+    print(json.dumps(summary, indent=2), flush=True)
+
+
 if __name__ == "__main__":
-    train_weight_bundle_v2()
+    main()

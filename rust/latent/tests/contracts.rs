@@ -1,314 +1,299 @@
-//! Comprehensive contract & wrong-system test suite realizing ALL 6 pillars of
-//! `lean/SemArb/Realization/Latent.lean` (605 lines).
+//! Kernel-native contract, Gate Step 10, Gate §6.4 equivariance, 10k-scale, DBSP closure,
+//! and Rust-vs-Metal-MLX parity suite for `rust/latent` (**`semarb-zstar-v5`**, 109 gauge-free
+//! canonical tensors):
+//!
+//! 1. 109-tensor `WeightBundle` integrity, tamper refusal & LCF `AuthorizedActivation::verify_on`;
+//! 2. Gate Step 10 (`verify_gate_step_10_on_engine`: Eq. 1–5 over real `LatentEngine` + failing
+//!    stratum / unbridged controls);
+//! 3. Gate §6.4 Renaming Equivariance by Construction across arbitrary opaque `EntityKey` &
+//!    `ClockId` bijections (+ failing economic-value control);
+//! 4. Minute-one signed algebraic leg incidence (`init_subject_with_legs`: exact leg-order
+//!    invariance + signed long-short antisymmetry `+LegA - LegB` vs `-LegA + LegB`);
+//! 5. `N = 10,000` distractor non-dilution (`> 90%` share vs `0.01%` uniform) + `1,000`-cycle
+//!    exact `i128` 0-residual drift under `4.29B : 1` churn + exact $O(N \cdot M)$
+//!    Chapman-Kolmogorov 2-hop learned-attention `discover` (zero cosine similarity!);
+//! 6. Pure I/O-free DBSP `CorpusClosureBridge` cyclic invalidation, withdrawal & `Dataset`-sealed
+//!    `OmittedInfluenceCertificate` workspace recording;
+//! 7. Claim-order-permutation-equivariant FiLM `RecurrentReasoner` CEGIS & LCF-sealed
+//!    `CheckedExactAnswer` / `CheckedAnswerEnclosure` governance;
+//! 8. Live cryptographic & `< 1e-4` Rust-vs-Metal-MLX parity check against exported
+//!    `model/artifacts/first_real_bundle/` (`semarb-zstar-v5` 109 tensors, incl. 2-leg
+//!    `init_subject_with_legs`, unit-hypersphere `read.sem`, `read.time`, and FiLM reasoner!).
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::Path;
 
-use dataset::clock::{ClockDomain, Instant, TimePrecision};
+use codec::json::{parse_value, JsonValue};
+use dataset::clock::{precision_ms, precision_ns, ClockBridge, ClockId, ClockInstant};
+use dataset::coverage::CoverageClaimId;
 use dataset::evaluator::{
-    AssertionContent, EstablishedAssertion, EvaluatedPermittedQuery, PermittedAssertionView,
-    PermittedCoverageSummary, PosingProposal, PosingRule, ProvenanceStratum, RawRecordEvaluator,
-    RestrictedAssessor,
+    AssertionForce, AssertionPayload, DeskReaderRecord, EstablishedAssertion,
+    EvaluatedPermittedQuery, PermittedAssertion, PermittedAssertionView, PermittedCensoring,
+    PermittedCoverageSummary, PermittedFinality, PermittedSupport, PosingProposal, PosingRule,
+    ProvenanceStratum, RawRecordEvaluator, RestrictedAssessor, ViewAttribution,
 };
 use dataset::fold::Fold;
-use dataset::objects::{AnswerType, AnswerValue, Dataset, OccurrenceId, SubjectId};
-use dataset::permission::{InformationTerm, RecordClearance};
-use dataset::rat::ExactRat;
-use dataset::scoring::LikelihoodKlBallCertificate;
+use dataset::num_util::{int_from_i64, q_ratio_i128, q_to_ratio_string};
+use dataset::objects::{
+    AnswerType, AnswerValue, EntityKey, EntityKind, OpenPremise, PosingId, Query, QueryId,
+    ValidTimeTarget, VersionRule,
+};
+use dataset::permission::InformationTerm;
+use dataset::scoring::verify_pinsker_outer_radius;
+use dataset::DatasetError;
+use exact::num::Q;
+use latent::bridge::CorpusClosureBridge;
 use latent::bundle::{
-    ArchSpec, AuthorizedActivation, ScopedCalibrationSummary, WeightBundle, WeightBundleManifest,
+    digest_hex, ArchSpec, AuthorizedActivation, WeightBundle, ARCHITECTURE_VERSION,
 };
-use latent::engine::LatentEngine;
-use latent::gate::{evaluate_gate_step_10, BisimulationProbe, GateStep10Thresholds, GaugePair};
-use latent::math::usize_to_f32;
+use latent::engine::{BoundSemanticBlocks, LatentEngine, SemanticBlockExtractor, TimelineEvent};
+use latent::gate::{
+    verify_gate_step_10_on_engine, EngineGateScenario, GateStep10Thresholds, GaugeTimelinePair,
+};
+use latent::math::{exact_q_to_f32, f64_to_fixed_i128, l2_distance};
 use latent::query::{
-    AnswerEnclosure, CheckerVerdict, DeskMove, DiscoveryTrigger, GovernedAnswer, LatentAnswer,
-    LatentQuery, ProposalKind,
+    CheckedAnswerEnclosure, CheckedExactAnswer, CheckerVerdict, DeskMove, DiscoveryTrigger,
+    GovernedAnswer, LatentAnswer, LatentQuery, ProposalKind, SemanticLabelCandidate,
 };
-use latent::state::{LatentState, WorkspaceFact};
+use latent::state::{EntityMonoidContrib, LatentState, LegIncidence, WorkspaceFact};
 use latent::LatentError;
+use reading::client::RecordedModelReply;
+use reading::closure::IncomingPushCoverage;
 use reading::passage::{SourceStatus, SourceVersionBinding, WriterScopedSourceId};
+use reading::tail::{OmittedInfluenceCertificate, OmittedInfluenceEvent, ProvenanceAtom};
 use tape::record::{
     Carried, Cut, Digest, Frame, Identity, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What,
 };
 
-fn test_spec() -> ArchSpec {
-    // Fast schema for unit contracts (d_sem=16, d_z=16, d_g=8, d_h=16); real BGE/MLX uses
-    // ArchSpec::bge_small_default() (d_sem=384, d_z=128, d_g=64, d_h=128).
+fn q(n: i128, d: u128) -> Q {
+    q_ratio_i128(n, d).expect("valid Q")
+}
+
+fn small_spec() -> ArchSpec {
     ArchSpec {
-        d_sem: 16,
+        d_sem: 8,
         d_z: 16,
         d_g: 8,
         d_h: 16,
-        d_obs: 24,
         d_act: 16,
-        d_exog: 16,
-        num_heads: 4,
+        d_exog: 8,
+        num_heads: 2,
+        num_inducing: 4,
         max_hypotheses: 4,
     }
 }
 
-fn rule_5_3_term() -> InformationTerm {
-    InformationTerm::pmus_rule_5_3_n_vii("latent_general_pricing")
+fn ek(reg: &[u8], code: &[u8]) -> EntityKey {
+    EntityKey::opaque(EntityKind::VenueListing, reg.to_vec(), code.to_vec())
 }
 
-fn unit_vec(dim: usize, seed: usize) -> Vec<f32> {
-    let mut v = Vec::with_capacity(dim);
-    let mut norm_sq = 0.0f32;
-    for i in 0..dim {
-        let val = (usize_to_f32((i + 1) * (seed + 3)) * 0.37).sin();
-        norm_sq += val * val;
-        v.push(val);
+struct HashBlockExtractor {
+    d_sem: usize,
+}
+
+impl SemanticBlockExtractor for HashBlockExtractor {
+    fn encoder_digest(&self) -> Digest {
+        Digest::of(b"hash-block-extractor-v5")
     }
-    let inv = 1.0f32 / norm_sq.sqrt().max(1e-6);
-    v.into_iter().map(|x| x * inv).collect()
-}
 
-fn stamp(wall_s: u64, mono_ns: u64) -> Stamp {
-    Stamp {
-        wall_ns: wall_s * 1_000_000_000,
-        monotonic_ns: mono_ns,
+    fn extract_blocks(&self, raw_bytes: &[u8]) -> Result<Vec<Vec<f32>>, LatentError> {
+        let mut out = Vec::new();
+        for chunk in raw_bytes.chunks(48) {
+            let dig = Digest::of(chunk);
+            let mut v = vec![0.0f32; self.d_sem];
+            let mut norm_sq = 0.0f32;
+            for (i, slot) in v.iter_mut().enumerate() {
+                let b = dig.0[i % 32];
+                let x = (f32::from(b) / 127.5) - 1.0;
+                *slot = x;
+                norm_sq += x * x;
+            }
+            let inv = 1.0 / norm_sq.sqrt().max(1e-6);
+            for slot in &mut v {
+                *slot *= inv;
+            }
+            out.push(v);
+        }
+        if out.is_empty() {
+            out.push(vec![0.0f32; self.d_sem]);
+        }
+        Ok(out)
     }
 }
 
-struct MiniRawEval;
+/// Deterministic test evaluator sealing real `PermittedAssertion`s through `dataset::Fold`!
+struct LatentTestEval {
+    items: BTreeMap<u64, EstablishedAssertion>,
+}
 
-impl RawRecordEvaluator for MiniRawEval {
+impl RawRecordEvaluator for LatentTestEval {
     fn version_digest(&self) -> Digest {
-        Digest::of(b"mini-raw-eval-v1")
+        Digest::of(b"latent-test-eval-v5")
     }
 
     fn evaluate_record(
         &self,
         record: &Record,
         _run: Option<&Run>,
-        stream: Option<&Opened>,
-        cut_after: Cut,
-    ) -> Result<Vec<EstablishedAssertion>, dataset::DatasetError> {
-        let Some(opened) = stream else {
-            return Ok(Vec::new());
-        };
-        let What::Received { frame, .. } = &record.what else {
-            return Ok(Vec::new());
-        };
-        let text = std::str::from_utf8(&frame.bytes).expect("utf8");
-        let parts: Vec<&str> = text.split(':').collect();
-        if parts.len() < 3 {
-            return Ok(Vec::new());
+        _stream: Option<&Opened>,
+        _cut_after: Cut,
+    ) -> Result<Vec<EstablishedAssertion>, DatasetError> {
+        match self.items.get(&record.seq.0) {
+            Some(a) => Ok(vec![a.clone()]),
+            None => Ok(Vec::new()),
         }
-        let kind = parts[0];
-        let slug = parts[1];
-        let price_bp: i128 = parts[2].parse().expect("bp");
-        let price = ExactRat::new(price_bp, 10_000)?;
-        let content = match kind {
-            "TRADE" => AssertionContent::TradePrint {
-                price,
-                size: ExactRat::from_int(50),
-                aggressor_side: Some("buy".to_owned()),
-            },
-            "BOOK" => AssertionContent::OrderBookLevel {
-                side: "bid".to_owned(),
-                price,
-                size: ExactRat::from_int(100),
-            },
-            "BARRED_RFQ" => AssertionContent::StructuredSchema {
-                schema_tag: "live_rfq".to_owned(),
-                canonical_bytes: frame.bytes.clone(),
-            },
-            _ => AssertionContent::Settlement {
-                method: "EVENT_TIER_1".to_owned(),
-                is_preliminary: Some(false),
-                payout: price,
-                unit: "usd".to_owned(),
-            },
-        };
-        Ok(vec![EstablishedAssertion {
-            record_seq: record.seq,
-            available_at: cut_after.next,
-            row_id: format!("pmus.{kind}.v1"),
-            content,
-            occurrence_id: Some(OccurrenceId {
-                authority: opened.origin.clone(),
-                occurrence_key: format!("{slug}:{kind}"),
-            }),
-            revision_key: None,
-            permitted_source_instant: Some(Instant {
-                domain: ClockDomain::OriginClock {
-                    origin: opened.origin.clone(),
-                    clock_name: "venue_utc".to_owned(),
-                },
-                value_ns: i128::from(record.at.wall_ns),
-                precision: TimePrecision::Nanoseconds,
-            }),
-            authority: opened.origin.clone(),
-            target_mechanism_writer: opened.origin.clone(),
-            stratum: ProvenanceStratum::RecordObs,
-            lineage: vec![format!("{}:{}", opened.origin, opened.channel)],
-            subject: SubjectId::new("pmus.slug", slug),
-            arrival: None,
-            releases_condition: None,
-        }])
     }
 }
 
-struct NoopAssessor;
-impl RestrictedAssessor for NoopAssessor {
-    fn assessor_digest(&self) -> Digest {
-        Digest::of(b"noop-assessor-v1")
-    }
-    fn assess_posing(
-        &self,
-        _posing: &PosingProposal,
-        _posing_permitted_step: u64,
-        _permitted_view: &PermittedAssertionView<'_>,
-        _coverage: &PermittedCoverageSummary,
-    ) -> Result<EvaluatedPermittedQuery, dataset::DatasetError> {
-        unreachable!("no posings emitted")
-    }
-}
-
-struct NoopPosingRule;
-impl PosingRule for NoopPosingRule {
+struct SimplePosingRule;
+impl PosingRule for SimplePosingRule {
     fn rule_id(&self) -> &str {
-        "noop"
+        "latent_test_posing"
     }
     fn rule_version(&self) -> &str {
-        "v1"
+        "v5"
     }
     fn rule_digest(&self) -> Digest {
-        Digest::of(b"noop-rule-v1")
+        Digest::of(b"latent-test-posing-v5")
     }
     fn propose_posings(
         &self,
-        _permitted_view: &PermittedAssertionView<'_>,
-        _next_posing_id: &mut u64,
-    ) -> Result<Vec<PosingProposal>, dataset::DatasetError> {
-        Ok(Vec::new())
+        view: &PermittedAssertionView<'_>,
+        next_id: &mut u64,
+    ) -> Result<Vec<PosingProposal>, DatasetError> {
+        let mut out = Vec::new();
+        for a in view.newly_visible() {
+            if let AssertionPayload::DeskReader(DeskReaderRecord::Scalar(
+                AnswerValue::GradedRational { .. },
+            )) = a.payload()
+            {
+                let pid = *next_id;
+                *next_id += 1;
+                out.push(PosingProposal {
+                    id: PosingId(pid),
+                    query: Query {
+                        id: QueryId(pid),
+                        schema_kind: "BinarySettlement".to_owned(),
+                        entities: vec![a.entity().clone()],
+                        answer_type: AnswerType::Boolean,
+                        target: ValidTimeTarget::Determination {
+                            horizon_end: None,
+                            authority_namespace: "kalshi".to_owned(),
+                        },
+                    },
+                    version_rule: VersionRule::FixedAtInputCut,
+                    posing_rule_id: self.rule_id().to_owned(),
+                    posing_rule_version: self.rule_version().to_owned(),
+                    desk_action: None,
+                });
+            }
+        }
+        Ok(out)
     }
 }
 
-fn make_tape_records_no_as(events: &[(u64, &str)]) -> Vec<Record> {
-    let mut recs = vec![
-        Record {
-            seq: Seq(0),
-            at: stamp(1_796_600_000, 1_000),
-            what: What::Began(Run {
-                process: 1,
-                monotonic_clock: "CLOCK_MONOTONIC".to_owned(),
-                identity: Identity::AtReceipt {
-                    host: "h".to_owned(),
-                    boot: "b".to_owned(),
-                    binary: Digest::of(b"bin"),
-                },
-            }),
-        },
-        Record {
-            seq: Seq(1),
-            at: stamp(1_796_600_001, 2_000),
-            what: What::Opened(Opened {
-                run: RunId(Seq(0)),
-                origin: "pmus".to_owned(),
-                channel: "ws/markets:trades".to_owned(),
-                carried: Carried::Connection {
-                    transport: "ws".to_owned(),
-                    endpoint: "wss://api.polymarket.us".to_owned(),
-                },
-            }),
-        },
-    ];
-    for (i, &(wall_s, payload)) in events.iter().enumerate() {
-        let idx = u64::try_from(i).expect("idx fits u64");
-        recs.push(Record {
-            seq: Seq(idx + 2),
-            at: stamp(wall_s, (idx + 3) * 1_000_000),
-            what: What::Received {
-                stream: StreamId(Seq(1)),
-                frame: Frame {
-                    kind: 1,
-                    bytes: payload.as_bytes().to_vec(),
-                },
+struct SimpleAssessor;
+impl RestrictedAssessor for SimpleAssessor {
+    fn assessor_digest(&self) -> Digest {
+        Digest::of(b"latent-test-assessor-v5")
+    }
+    fn assess_posing(
+        &self,
+        posing: &PosingProposal,
+        _step: u64,
+        view: &PermittedAssertionView<'_>,
+        _cov: &PermittedCoverageSummary,
+    ) -> Result<EvaluatedPermittedQuery, DatasetError> {
+        let target = &posing.query.entities[0];
+        for a in view.entries() {
+            if a.entity() == target && a.force() == AssertionForce::Constitutive {
+                if let AssertionPayload::DeskReader(DeskReaderRecord::Scalar(
+                    AnswerValue::Boolean(val),
+                )) = a.payload()
+                {
+                    return Ok(EvaluatedPermittedQuery {
+                        support: PermittedSupport::Established {
+                            value: AnswerValue::Boolean(*val),
+                            finality: PermittedFinality::Final {
+                                authority_rule: "test.constitutive".to_owned(),
+                                finality_projected_indices: vec![a.projected_index()],
+                            },
+                        },
+                        censoring: PermittedCensoring::Uncensored,
+                        coverage_refs: Vec::new(),
+                        evidence_projected_indices: vec![a.projected_index()],
+                        authority_lineage: vec!["kalshi".to_owned()],
+                    });
+                }
+            }
+        }
+        Ok(EvaluatedPermittedQuery {
+            support: PermittedSupport::Enclosure {
+                lower: Some(q(2, 10)),
+                upper: Some(q(8, 10)),
+                compatible_values: None,
+                open_premises: vec![OpenPremise {
+                    premise: "open".to_owned(),
+                    job: "await".to_owned(),
+                }],
             },
-        });
+            censoring: PermittedCensoring::RightCensored {
+                prior_absence_evidence: None,
+                still_due_horizon: None,
+            },
+            coverage_refs: Vec::new(),
+            evidence_projected_indices: Vec::new(),
+            authority_lineage: vec!["kalshi".to_owned()],
+        })
     }
-    recs
 }
 
-#[test]
-fn weight_bundle_integrity_roundtrip_custody_free_and_tamper_controls() {
-    let spec = test_spec();
-    let eval_digest = Digest::of(b"exact-establishes-v1");
-    let train_digest = Digest::of(b"permitted-train-prefix-v1");
-    let base = WeightBundle::deterministic_init(
-        spec,
-        "zstar-test-v1",
-        eval_digest,
-        rule_5_3_term(),
-        train_digest,
-        42,
-    )
-    .expect("deterministic init");
-
-    // Round-trip through canonical manifest.json + weights.bin.
-    let (json_bytes, bin_bytes) = base.to_json_and_bytes();
-    let reloaded = WeightBundle::load_and_verify(&json_bytes, &bin_bytes).expect("round-trip load");
-    assert_eq!(base.bundle_digest(), reloaded.bundle_digest());
-
-    // Tampering 1 byte of weights.bin MUST be rejected with DigestMismatch.
-    let mut tampered = bin_bytes.clone();
-    tampered[0] ^= 0xFF;
-    let err =
-        WeightBundle::load_and_verify(&json_bytes, &tampered).expect_err("must reject tamper");
-    assert!(matches!(err, LatentError::DigestMismatch { .. }));
-
-    // NaN weight MUST be rejected even if weights_sha256 matches!
-    let mut nan_bin = bin_bytes.clone();
-    let nan_bytes = f32::NAN.to_le_bytes();
-    nan_bin[0..4].copy_from_slice(&nan_bytes);
-    let mut bad_manifest = base.manifest().clone();
-    bad_manifest.weights_sha256 = Digest::of(&nan_bin);
-    let bad_weights: Vec<f32> = nan_bin
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&c| f32::from_le_bytes(c))
-        .collect();
-    let err_nan = WeightBundle::from_parts(bad_manifest, bad_weights).expect_err("reject NaN");
-    assert!(matches!(err_nan, LatentError::NonFiniteValue { .. }));
-
-    // Non-causal calibration summary (`issued >= revealed`) MUST be refused!
-    let mut non_causal_m: WeightBundleManifest = base.manifest().clone();
-    non_causal_m.calibration.push(ScopedCalibrationSummary {
-        scope_id: "kalshi.15m".to_owned(),
-        population_id: "oos".to_owned(),
-        causal_selected_step: 10,
-        causal_issued_step: 20,
-        causal_revealed_step: 20, // NOT strictly > issued!
-        proper_brier: Some(ExactRat::new(1, 5).expect("1/5")),
-        escrow_e_value: None,
-        kl_certificate: None,
-        realized_net_cash_usd: None,
-    });
-    let weights_clean: Vec<f32> = bin_bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&c| f32::from_le_bytes(c))
-        .collect();
-    assert!(matches!(
-        WeightBundle::from_parts(non_causal_m, weights_clean),
-        Err(LatentError::BundleIntegrity { .. })
-    ));
-
-    // Cut-authenticated activation: succeeds on authenticated cut, refuses forged cut!
-    let mut ds = Dataset::new(
-        eval_digest,
-        Digest::of(b"assessor-v1"),
-        Digest::of(b"rule-v1"),
-    );
-    let rec = Record {
+fn seal_assertions_via_fold(
+    specs: Vec<(
+        EntityKey,
+        AssertionForce,
+        ProvenanceStratum,
+        Option<ClockInstant>,
+        AssertionPayload,
+    )>,
+) -> (Vec<PermittedAssertion>, dataset::objects::Dataset, Cut) {
+    let mut map = BTreeMap::new();
+    for (idx, (entity, force, stratum, valid_time, payload)) in specs.into_iter().enumerate() {
+        let seq = u64::try_from(idx + 2).expect("fits u64");
+        map.insert(
+            seq,
+            EstablishedAssertion {
+                record_seq: Seq(seq),
+                view: ViewAttribution {
+                    force,
+                    usable_from_cut: Seq(seq + 1),
+                    valid_time,
+                    row_id: format!("row_{seq}"),
+                    row_version: "v5".to_owned(),
+                    stratum,
+                    lineage: vec!["test".to_owned()],
+                    releases_condition: None,
+                },
+                entity,
+                payload,
+                occurrence_id: None,
+                revises: None,
+                arrival: None,
+            },
+        );
+    }
+    let count = map.len();
+    let eval = LatentTestEval { items: map };
+    let mut fold = Fold::unrestricted(&eval, &SimpleAssessor, &SimplePosingRule);
+    let r0 = Record {
         seq: Seq(0),
-        at: stamp(1_796_600_000, 1_000),
+        at: Stamp {
+            wall_ns: 1_000_000_000,
+            monotonic_ns: 100,
+        },
         what: What::Began(Run {
-            process: 7,
+            process: 42,
             monotonic_clock: "CLOCK_MONOTONIC".to_owned(),
             identity: Identity::AtReceipt {
                 host: "h".to_owned(),
@@ -317,940 +302,134 @@ fn weight_bundle_integrity_roundtrip_custody_free_and_tamper_controls() {
             },
         }),
     };
-    let valid_cut = ds
-        .step_authenticated_cut(rec.at, &rec.what)
-        .expect("auth cut");
-    // Cut-authenticated activation: refuses empty cut & unissued authorization seq; succeeds on
-    // authenticated cut with `recorded_authorization_seq < activated_at_cut.next` (`sierra-4170bd1` §2)!
-    assert!(matches!(
-        AuthorizedActivation::verify_on(&base, Digest::of(b"unissued"), Seq(0), Cut::empty(), &ds,),
-        Err(LatentError::UnauthorizedActivation { .. })
-    ));
-    let act =
-        AuthorizedActivation::verify_on(&base, Digest::of(b"owen-auth"), Seq(0), valid_cut, &ds)
-            .expect("verified activation");
-    assert_eq!(act.recorded_authorization_seq(), Seq(0));
-    assert_eq!(act.activated_at_cut(), valid_cut);
-    let engine = LatentEngine::authorized(base.clone(), act).expect("authorized engine");
-    assert_eq!(engine.bundle().bundle_digest(), base.bundle_digest());
-
-    // Unissued seq == valid_cut.next MUST be refused!
-    assert!(matches!(
-        AuthorizedActivation::verify_on(
-            &base,
-            Digest::of(b"future-auth"),
-            valid_cut.next,
-            valid_cut,
-            &ds,
-        ),
-        Err(LatentError::UnauthorizedActivation { .. })
-    ));
-
-    let forged_cut = Cut {
-        next: valid_cut.next,
-        digest: Digest::of(b"forged-cut-digest"),
-    };
-    assert!(matches!(
-        AuthorizedActivation::verify_on(&base, Digest::of(b"owen-auth"), Seq(0), forged_cut, &ds,),
-        Err(LatentError::UnauthorizedActivation { .. })
-    ));
-}
-
-#[test]
-fn eq4_eq5_corpus_permutation_invariance_byte_recovery_and_minute_one_init() {
-    let spec = test_spec();
-    let bundle = WeightBundle::deterministic_init(
-        spec,
-        "zstar-corpus-v1",
-        Digest::of(b"eval"),
-        InformationTerm::Unrestricted,
-        Digest::of(b"train"),
-        101,
-    )
-    .expect("bundle");
-    let engine = LatentEngine::for_off_path_evaluation(bundle);
-
-    // Two distinct writer-scoped bindings sharing IDENTICAL verbatim bytes stay independent!
-    let shared_rule = b"If the nominee wins the party primary by certification date, the contract resolves to $1.00; if no named candidate wins, all named contracts resolve to $0.00.".to_vec();
-    let other_rule = b"Resolves to the arithmetic average of the 60 CF Benchmarks BRTI ticks in the final minute prior to expiration.".to_vec();
-
-    let d_shared = Digest::of(&shared_rule);
-    let d_other = Digest::of(&other_rule);
-
-    let b1 = SourceVersionBinding {
-        id: WriterScopedSourceId::new("kalshi", "KXRPRESPRIMARY-A", "v1"),
-        payload_digest: d_shared,
-        valid_from: None,
-        valid_until: None,
-        precedence: 10,
-        status: SourceStatus::Active,
-        extraction_ref: None,
-        licensed_dependencies: Vec::new(),
-    };
-    let b2 = SourceVersionBinding {
-        id: WriterScopedSourceId::new("pmus", "PRIMARY-MIRROR-A", "v1"),
-        payload_digest: d_shared, // IDENTICAL bytes, DIFFERENT writer-scoped binding!
-        valid_from: None,
-        valid_until: None,
-        precedence: 10,
-        status: SourceStatus::Active,
-        extraction_ref: None,
-        licensed_dependencies: Vec::new(),
-    };
-    let b3 = SourceVersionBinding {
-        id: WriterScopedSourceId::new("kalshi", "KXBTC15M-RULES", "v2"),
-        payload_digest: d_other,
-        valid_from: None,
-        valid_until: None,
-        precedence: 20,
-        status: SourceStatus::Active,
-        extraction_ref: None,
-        licensed_dependencies: Vec::new(),
-    };
-
-    let blk1 = vec![unit_vec(spec.d_sem, 1), unit_vec(spec.d_sem, 2)];
-    let blk2 = vec![unit_vec(spec.d_sem, 1), unit_vec(spec.d_sem, 2)];
-    let blk3 = vec![unit_vec(spec.d_sem, 9), unit_vec(spec.d_sem, 10)];
-
-    // Admit in order [b1, b2, b3] vs reversed [b3, b2, b1] -> BIT-IDENTICAL corpus_digest!
-    let mut s_fwd = LatentState::empty(spec, InformationTerm::Unrestricted).expect("empty");
-    engine
-        .admit_source(&mut s_fwd, b1.clone(), shared_rule.clone(), blk1.clone())
-        .expect("b1");
-    engine
-        .admit_source(&mut s_fwd, b2.clone(), shared_rule.clone(), blk2.clone())
-        .expect("b2");
-    engine
-        .admit_source(&mut s_fwd, b3.clone(), other_rule.clone(), blk3.clone())
-        .expect("b3");
-
-    let mut s_rev = LatentState::empty(spec, InformationTerm::Unrestricted).expect("empty");
-    engine
-        .admit_source(&mut s_rev, b3.clone(), other_rule.clone(), blk3)
-        .expect("b3");
-    engine
-        .admit_source(&mut s_rev, b2.clone(), shared_rule.clone(), blk2)
-        .expect("b2");
-    engine
-        .admit_source(&mut s_rev, b1.clone(), shared_rule.clone(), blk1)
-        .expect("b1");
-
-    assert_eq!(
-        s_fwd.corpus.corpus_digest(),
-        s_rev.corpus.corpus_digest(),
-        "Eq. 4 violation: corpus_digest must be bit-exact permutation-invariant!"
-    );
-    assert_eq!(s_fwd.corpus.encoded.len(), 3);
-    assert_eq!(
-        s_fwd.corpus.payloads.len(),
-        2,
-        "identical bytes stored once"
-    );
-    assert_eq!(
-        s_fwd.corpus.fetch_admitted_bytes(d_shared),
-        Some(shared_rule.as_slice()),
-        "Eq. 5 exact admitted byte recovery"
-    );
-
-    // Minute-one semantic initialization BEFORE first trade print!
-    let brand_new = SubjectId::new("kalshi.ticker", "KXBTC15M-NEW-MINUTE1");
-    engine
-        .init_subject_from_meaning(&mut s_fwd, brand_new.clone(), &b3.id)
-        .expect("minute-one init");
-    let st = s_fwd
-        .streams
-        .subjects
-        .get(&brand_new)
-        .expect("initialized subject present");
-    assert!(st.initialized_from_meaning);
-    assert_eq!(st.update_count, 0, "zero prints observed yet");
-    let l2_norm: f32 = st.latent.iter().map(|x| x * x).sum::<f32>().sqrt();
-    assert!(
-        l2_norm > 1e-4,
-        "minute-one initSubjectFromMeaning MUST produce non-zero latent prior before first print!"
-    );
-
-    // ProvenanceWorkspace enforces S1.WorkspaceProvenance: QueryHyp CANNOT flow into RecordObs!
-    let illegal = s_fwd.workspace.insert_checked(WorkspaceFact {
-        fact_id: "bad-downflow".to_owned(),
-        stratum: ProvenanceStratum::RecordObs,
-        payload_digest: d_shared,
-        source_strata: vec![ProvenanceStratum::QueryHyp],
-    });
-    assert!(matches!(illegal, Err(LatentError::StratumViolation { .. })));
-
-    // Forking a QueryHyp leaves persistent workspace untouched!
-    let persistent_before = s_fwd.workspace.persistent_facts().len();
-    let forked = s_fwd
-        .workspace
-        .fork_with_hypothesis(WorkspaceFact {
-            fact_id: "ephemeral-hyp".to_owned(),
-            stratum: ProvenanceStratum::QueryHyp,
-            payload_digest: d_other,
-            source_strata: vec![ProvenanceStratum::CorpusDecl],
-        })
-        .expect("fork hyp");
-    assert_eq!(forked.len(), s_fwd.workspace.len() + 1);
-    assert_eq!(s_fwd.workspace.persistent_facts().len(), persistent_before);
-}
-
-#[test]
-fn rule_5_3_n_vii_permitted_factoring_bit_identity_and_eq1_equivariance() {
-    let spec = test_spec();
-    let term = rule_5_3_term();
-    let classify = |rec: &Record| -> RecordClearance {
-        if let What::Received { frame, .. } = &rec.what {
-            if frame.bytes.starts_with(b"BARRED_RFQ:") {
-                return RecordClearance::BarredUntilReleased {
-                    release_key: "rfq:never".to_owned(),
-                };
-            }
-        }
-        RecordClearance::Permitted
-    };
-
-    // Tape A (clean) vs Tape B (padded with barred live RFQs at other timestamps, identical
-    // permitted events at identical timestamps!).
-    let tape_a = make_tape_records_no_as(&[
-        (1_796_600_010, "BOOK:btc-15m:5200"),
-        (1_796_600_020, "TRADE:btc-15m:5400"),
-        (1_796_600_030, "TRADE:btc-15m:5600"),
-    ]);
-    let tape_b = make_tape_records_no_as(&[
-        (1_796_600_005, "BARRED_RFQ:rfq-1:9900"),
-        (1_796_600_010, "BOOK:btc-15m:5200"),
-        (1_796_600_015, "BARRED_RFQ:rfq-2:1200"),
-        (1_796_600_020, "TRADE:btc-15m:5400"),
-        (1_796_600_025, "BARRED_RFQ:rfq-3:8800"),
-        (1_796_600_030, "TRADE:btc-15m:5600"),
-    ]);
-
-    let mut fold_a = Fold::restricted(
-        &MiniRawEval,
-        &NoopAssessor,
-        &NoopPosingRule,
-        term.clone(),
-        classify,
-    )
-    .expect("fold a");
-    for r in &tape_a {
-        fold_a.step_record(r).expect("step a");
-    }
-    let mut fold_b = Fold::restricted(
-        &MiniRawEval,
-        &NoopAssessor,
-        &NoopPosingRule,
-        term.clone(),
-        classify,
-    )
-    .expect("fold b");
-    for r in &tape_b {
-        fold_b.step_record(r).expect("step b");
-    }
-
-    let bundle = WeightBundle::deterministic_init(
-        spec,
-        "zstar-rfq-clean-v1",
-        Digest::of(b"mini-raw-eval-v1"),
-        term.clone(),
-        fold_a.permitted_view().projection_digest(),
-        77,
-    )
-    .expect("bundle");
-    let engine = LatentEngine::for_off_path_evaluation(bundle);
-
-    let z_a = engine
-        .assimilate(
-            &fold_a.permitted_view(),
-            &fold_a.permitted_coverage_summary(),
-            &[],
-            &[],
-            &[],
-        )
-        .expect("assimilate a");
-    let z_b = engine
-        .assimilate(
-            &fold_b.permitted_view(),
-            &fold_b.permitted_coverage_summary(),
-            &[],
-            &[],
-            &[],
-        )
-        .expect("assimilate b");
-
-    assert_eq!(
-        z_a.state_distance(&z_b).expect("dist"),
-        ExactRat::ZERO,
-        "Rule 5.3(n)(vii) permitted factoring MUST produce distZ == 0 across barred RFQ padding!"
-    );
-
-    // Every readout and move_value MUST be bit-identical across z_a and z_b!
-    let subj = SubjectId::new("pmus.slug", "btc-15m");
-    let q = LatentQuery::CredalDistribution {
-        scope_id: "btc15m".to_owned(),
-        subject: subj.clone(),
-        kl_certificate: None,
-    };
-    let r_a = engine
-        .read(&z_a, &q, None, &AnswerEnclosure::UnboundedOpen)
-        .expect("read a");
-    let r_b = engine
-        .read(&z_b, &q, None, &AnswerEnclosure::UnboundedOpen)
-        .expect("read b");
-    assert_eq!(r_a, r_b);
-
-    let mv = DeskMove::VenueAct {
-        intent_id: "act-1".to_owned(),
-        subjects: vec![subj],
-        estimated_cost_usd: ExactRat::new(1, 100).expect("1c"),
-    };
-    assert_eq!(
-        engine.move_value(&z_a, &mv).expect("mv a"),
-        engine.move_value(&z_b, &mv).expect("mv b")
-    );
-
-    // Eq. 1 exact equivariance: assimilate(prefix) stepped by final assertion == assimilate(full)!
-    let mut fold_prefix =
-        Fold::restricted(&MiniRawEval, &NoopAssessor, &NoopPosingRule, term, classify)
-            .expect("fold prefix");
-    for r in &tape_a[..tape_a.len() - 1] {
-        fold_prefix.step_record(r).expect("step prefix");
-    }
-    let mut z_stepped = engine
-        .assimilate(
-            &fold_prefix.permitted_view(),
-            &fold_prefix.permitted_coverage_summary(),
-            &[],
-            &[],
-            &[],
-        )
-        .expect("assimilate prefix");
-    let view_a = fold_a.permitted_view();
-    let last_entry = view_a.entries().last().expect("last permitted assertion");
-    engine
-        .step_assertion(
-            &mut z_stepped,
-            last_entry,
-            &fold_a.permitted_coverage_summary(),
-            &[],
-        )
-        .expect("step last");
-    assert_eq!(
-        z_stepped.state_distance(&z_a).expect("eq1 dist"),
-        ExactRat::ZERO,
-        "Eq. 1 exact equivariance violated: step(assimilate(pv), r) != assimilate(pv + r)!"
-    );
-}
-
-#[test]
-fn polymorphic_query_universe_checked_enclosure_and_kl_ball_credal_reads() {
-    let spec = test_spec();
-    let bundle = WeightBundle::deterministic_init(
-        spec,
-        "zstar-poly-v1",
-        Digest::of(b"eval"),
-        InformationTerm::Unrestricted,
-        Digest::of(b"train"),
-        99,
-    )
-    .expect("bundle");
-    let engine = LatentEngine::for_off_path_evaluation(bundle);
-    let mut state = LatentState::empty(spec, InformationTerm::Unrestricted).expect("empty");
-
-    let s1 = SubjectId::new("kalshi.ticker", "KXBTC15M-A");
-    let s2 = SubjectId::new("pmus.slug", "btc-5m-mirror");
-    let src_bytes = b"BTC 15m CFB BRTI settlement contract terms.".to_vec();
-    let b1 = SourceVersionBinding {
-        id: WriterScopedSourceId::new("kalshi", "KXBTC15M-A", "v1"),
-        payload_digest: Digest::of(&src_bytes),
-        valid_from: None,
-        valid_until: None,
-        precedence: 10,
-        status: SourceStatus::Active,
-        extraction_ref: None,
-        licensed_dependencies: Vec::new(),
-    };
-    engine
-        .admit_source(
-            &mut state,
-            b1.clone(),
-            src_bytes,
-            vec![unit_vec(spec.d_sem, 5)],
-        )
-        .expect("admit");
-    engine
-        .init_subject_from_meaning(&mut state, s1.clone(), &b1.id)
-        .expect("init s1");
-    engine
-        .init_subject_from_meaning(&mut state, s2.clone(), &b1.id)
-        .expect("init s2");
-
-    // 1. CredalDistribution with observation-verified LikelihoodKlBallCertificate (`rho = 1/40`).
-    let kl_outcomes = vec![true; 200];
-    let kl_preds = vec![ExactRat::new(99, 100).expect("0.99"); 200];
-    let kl_cert = LikelihoodKlBallCertificate::verified_from_observations(
-        &kl_outcomes,
-        &kl_preds,
-        ExactRat::new(99, 100).expect("0.99"),
-        ExactRat::from_int(3),
-        ExactRat::new(1, 20).expect("0.05"),
-        ExactRat::new(1, 20).expect("1/20"),
-        "kalshi.15m",
-        "oos",
-    )
-    .expect("kl cert");
-    let q_credal = LatentQuery::CredalDistribution {
-        scope_id: "kalshi.15m".to_owned(),
-        subject: s1.clone(),
-        kl_certificate: Some(kl_cert),
-    };
-    let r_credal = engine
-        .read(&state, &q_credal, None, &AnswerEnclosure::UnboundedOpen)
-        .expect("credal read");
-    match &r_credal.raw_learned {
-        LatentAnswer::CredalProbability {
-            point_p_yes,
-            outer_lo,
-            outer_hi,
-            kl_enclosure,
-        } => {
-            assert!(outer_lo <= point_p_yes && point_p_yes <= outer_hi);
-            assert!(kl_enclosure.is_some());
-        }
-        other @ (LatentAnswer::Scalar(_)
-        | LatentAnswer::CashCorrespondence(_)
-        | LatentAnswer::Continuation { .. }
-        | LatentAnswer::MoveValue(_)
-        | LatentAnswer::JointScopeAssessment { .. }
-        | LatentAnswer::Proposal(_)) => panic!("unexpected answer variant: {other:?}"),
-    }
-
-    // 2. Checked-enclosure precedence (`Latent.lean:518, 523`):
-    //    (a) Exact governs over learned while keeping raw_learned intact!
-    let q_scalar = LatentQuery::ScalarLeaf {
-        question_id: "q-settle".to_owned(),
-        subject: s1.clone(),
-        answer_type: AnswerType::GradedRational {
-            unit: "usd".to_owned(),
+    let r1 = Record {
+        seq: Seq(1),
+        at: Stamp {
+            wall_ns: 2_000_000_000,
+            monotonic_ns: 200,
         },
-    };
-    let exact_one = LatentAnswer::Scalar(AnswerValue::GradedRational {
-        value: ExactRat::ONE,
-        unit: "usd".to_owned(),
-    });
-    let tight_enclosure = AnswerEnclosure::RationalInterval {
-        lo: ExactRat::new(9, 10).expect("0.9"),
-        hi: ExactRat::ONE,
-    };
-    let r_exact = engine
-        .read(&state, &q_scalar, Some(exact_one.clone()), &tight_enclosure)
-        .expect("exact read");
-    assert_eq!(r_exact.governed, GovernedAnswer::Exact(exact_one));
-    assert_ne!(
-        r_exact.raw_learned,
-        LatentAnswer::Scalar(AnswerValue::GradedRational {
-            value: ExactRat::ONE,
-            unit: "usd".to_owned(),
+        what: What::Opened(Opened {
+            run: RunId(Seq(0)),
+            origin: "kalshi".to_owned(),
+            channel: "ws/v2".to_owned(),
+            carried: Carried::Unstated,
         }),
-        "raw_learned MUST stay untouched for Eq. 2 scoring!"
-    );
-
-    //    (b) On open query, learned answer OUTSIDE exact enclosure MUST be rejected!
-    let impossible_enclosure = AnswerEnclosure::RationalInterval {
-        lo: ExactRat::from_int(5),
-        hi: ExactRat::from_int(6),
     };
-    let r_rej = engine
-        .read(&state, &q_scalar, None, &impossible_enclosure)
-        .expect("rejected read");
-    assert!(matches!(
-        r_rej.governed,
-        GovernedAnswer::RejectedOutsideEnclosure { .. }
-    ));
-
-    //    (c) Arbitrary unsupported GradedRational unit MUST be refused (`sierra-4170bd1` §3)!
-    let q_bad_unit = LatentQuery::ScalarLeaf {
-        question_id: "q-bad-unit".to_owned(),
-        subject: s1.clone(),
-        answer_type: AnswerType::GradedRational {
-            unit: "barrels_of_oil".to_owned(),
-        },
-    };
-    assert!(engine
-        .read(&state, &q_bad_unit, None, &AnswerEnclosure::UnboundedOpen)
-        .is_err());
-
-    // 3. Graded set-valued CashCompletionCorrespondence + ArbitraryArityScope + all 5 DeskMoves.
-    let q_cash = LatentQuery::CashCompletion {
-        scope_id: "multi-venue-btc".to_owned(),
-        subjects: vec![s1.clone(), s2.clone()],
-    };
-    let r_cash = engine
-        .read(&state, &q_cash, None, &AnswerEnclosure::UnboundedOpen)
-        .expect("cash read");
-    assert!(matches!(
-        r_cash.raw_learned,
-        LatentAnswer::CashCorrespondence(_)
-    ));
-
-    let q_joint = LatentQuery::ArbitraryArityScope {
-        scope_id: "joint-btc".to_owned(),
-        subjects: vec![s1.clone(), s2.clone()],
-    };
-    let r_joint = engine
-        .read(&state, &q_joint, None, &AnswerEnclosure::UnboundedOpen)
-        .expect("joint read");
-    assert!(matches!(
-        r_joint.raw_learned,
-        LatentAnswer::JointScopeAssessment { .. }
-    ));
-
-    for mv in [
-        DeskMove::VenueAct {
-            intent_id: "v1".to_owned(),
-            subjects: vec![s1.clone()],
-            estimated_cost_usd: ExactRat::new(1, 100).expect("1c"),
-        },
-        DeskMove::AcquireSource {
-            job_id: "j1".to_owned(),
-            premise: dataset::objects::OpenPremise {
-                premise: "missing pmus authoritative settlement".to_owned(),
-                job: "fetch /v1/markets/{slug}/settlement".to_owned(),
+    fold.step_record(&r0).expect("r0");
+    fold.step_record(&r1).expect("r1");
+    let mut out = Vec::with_capacity(count);
+    for idx in 0..count {
+        let seq = u64::try_from(idx + 2).expect("fits u64");
+        let rec = Record {
+            seq: Seq(seq),
+            at: Stamp {
+                wall_ns: (seq + 1) * 1_000_000_000,
+                monotonic_ns: (seq + 1) * 1_000,
             },
-            estimated_cost_usd: ExactRat::ZERO,
-        },
-        DeskMove::ReasonStep {
-            scope_id: "joint-btc".to_owned(),
-            step_index: 1,
-            latency_decay_usd: ExactRat::new(1, 1000).expect("0.1c"),
-        },
-        DeskMove::VerifyWithExact {
-            scope_id: "joint-btc".to_owned(),
-            proposal_kind: ProposalKind::AdversarialMixture,
-            compute_cost_usd: ExactRat::ZERO,
-        },
-        DeskMove::TrainOrScaleModel {
-            target_model_id: "bison-adapter-v1".to_owned(),
-            cost_asset: "USD".to_owned(),
-            cost_usd: ExactRat::from_int(10),
-        },
-    ] {
-        let _ = engine.move_value(&state, &mv).expect("move value");
-    }
-}
-
-#[test]
-fn recurrent_cegis_reasoner_superposition_refutation_halting_predict_and_discover() {
-    let spec = test_spec();
-    let bundle = WeightBundle::deterministic_init(
-        spec,
-        "zstar-cegis-v1",
-        Digest::of(b"eval"),
-        InformationTerm::Unrestricted,
-        Digest::of(b"train"),
-        314,
-    )
-    .expect("bundle");
-    let engine = LatentEngine::for_off_path_evaluation(bundle);
-    let mut state = LatentState::empty(spec, InformationTerm::Unrestricted).expect("empty");
-
-    let s1 = SubjectId::new("kalshi.ticker", "KXPRIMARY-A");
-    let s2 = SubjectId::new("kalshi.ticker", "KXPRIMARY-B");
-    let raw1 = b"Primary candidate A terms.".to_vec();
-    let raw2 = b"Primary candidate B terms.".to_vec();
-    let b1 = SourceVersionBinding {
-        id: WriterScopedSourceId::new("kalshi", "KXPRIMARY-A", "v1"),
-        payload_digest: Digest::of(&raw1),
-        valid_from: None,
-        valid_until: None,
-        precedence: 10,
-        status: SourceStatus::Active,
-        extraction_ref: None,
-        licensed_dependencies: Vec::new(),
-    };
-    let b2 = SourceVersionBinding {
-        id: WriterScopedSourceId::new("kalshi", "KXPRIMARY-B", "v1"),
-        payload_digest: Digest::of(&raw2),
-        valid_from: None,
-        valid_until: None,
-        precedence: 10,
-        status: SourceStatus::Active,
-        extraction_ref: None,
-        licensed_dependencies: Vec::new(),
-    };
-    engine
-        .admit_source(&mut state, b1.clone(), raw1, vec![unit_vec(spec.d_sem, 11)])
-        .expect("admit 1");
-    engine
-        .admit_source(&mut state, b2.clone(), raw2, vec![unit_vec(spec.d_sem, 11)])
-        .expect("admit 2");
-    engine
-        .init_subject_from_meaning(&mut state, s1.clone(), &b1.id)
-        .expect("init 1");
-    engine
-        .init_subject_from_meaning(&mut state, s2.clone(), &b2.id)
-        .expect("init 2");
-
-    let query = LatentQuery::DualProposal {
-        scope_id: "primary-basket".to_owned(),
-        subjects: vec![s1.clone(), s2.clone()],
-        kind: ProposalKind::AdversarialMixture,
-    };
-    let reasoner = engine.reasoner();
-    let r0 = reasoner.init(&state, &query).expect("init reasoner");
-    assert_eq!(r0.hypotheses.len(), spec.max_hypotheses);
-    let w0 = r0.hypothesis_weights().expect("weights 0");
-
-    // Feed an exact counterexample (`CheckerVerdict::Refuted`) -> test-time CEGIS shifts weight
-    // AWAY from the refuted leading hypothesis!
-    let refuted = CheckerVerdict::Refuted {
-        witness_id: "all_no_unlisted_candidate".to_owned(),
-        violated_claim: "sum(payouts) >= 1".to_owned(),
-        witness_payout_vector: vec![ExactRat::ZERO, ExactRat::ZERO],
-        witness_digest: Digest::of(b"witness-all-no"),
-    };
-    let r1 = reasoner
-        .step(&state, &query, r0, Some(&refuted), 50)
-        .expect("step CEGIS");
-    let w1 = r1.hypothesis_weights().expect("weights 1");
-    assert!(
-        w1[0] < w0[0],
-        "CEGIS refutation MUST down-weight the refuted leading hypothesis ({} < {})!",
-        w1[0],
-        w0[0]
-    );
-    assert_eq!(
-        r1.hypotheses[0].refuted_witnesses,
-        vec!["all_no_unlisted_candidate"]
-    );
-
-    // Verify `halt_sound`: once elapsed latency grows large, decay >= voi => should_continue == false!
-    let mut r_late = r1.clone();
-    r_late.elapsed_latency_ms = 60_000;
-    let voi_late = reasoner.marginal_voi(&state, &query, &r_late).expect("voi");
-    let decay_late = reasoner.decay_cost(&state, &query, &r_late).expect("decay");
-    assert!(voi_late <= decay_late);
-    assert!(
-        !reasoner
-            .should_continue(&state, &query, &r_late)
-            .expect("halt"),
-        "halts_when_voi_le_decay MUST halt when marginalVoI <= decayCost!"
-    );
-
-    // Extract ALL FOUR ProposalKinds!
-    for kind in [
-        ProposalKind::PrimalAndDual,
-        ProposalKind::AdversarialMixture,
-        ProposalKind::FundingInvariant,
-        ProposalKind::Custom("cross_venue_margin_bridge".to_owned()),
-    ] {
-        let prop = reasoner
-            .extract_proposal(&state, &query, &r1, kind.clone())
-            .expect("proposal");
-        assert_eq!(prop.kind, kind);
-        if prop.kind == ProposalKind::AdversarialMixture {
-            let mut sum = ExactRat::ZERO;
-            for w in &prop.weights {
-                sum = sum.checked_add(*w).expect("add");
-            }
-            assert_eq!(
-                sum,
-                ExactRat::ONE,
-                "AdversarialMixture weights must sum to 1"
-            );
-        }
-    }
-
-    // Action- & exogenous-conditioned `predict`.
-    let pred = engine
-        .predict(
-            &state,
-            &s1,
-            &vec![0.1f32; spec.d_act],
-            &vec![-0.2f32; spec.d_exog],
-            30.0,
-        )
-        .expect("predict");
-    assert_eq!(pred.mean_latent.len(), spec.d_z);
-    assert!(pred.variance.iter().all(|&v| v > 0.0 && v.is_finite()));
-
-    // All three directions of `discover`: NewListing, SourceArrival, JointUniverse!
-    let d_new = engine
-        .discover(
-            &state,
-            &DiscoveryTrigger::NewListing {
-                listing: s1.clone(),
-                governing_source: b1.id.clone(),
-                terms: Vec::new(),
+            what: What::Received {
+                stream: StreamId(Seq(1)),
+                frame: Frame {
+                    kind: 1,
+                    bytes: format!("ev-{seq}").into_bytes(),
+                },
             },
-        )
-        .expect("discover new listing");
-    assert!(!d_new.is_empty() && d_new[0].subjects.len() >= 2);
-
-    let d_src = engine
-        .discover(&state, &DiscoveryTrigger::SourceArrival { version: b1.id })
-        .expect("discover source arrival");
-    assert!(!d_src.is_empty() && d_src[0].subjects.len() >= 2);
-
-    let d_joint = engine
-        .discover(
-            &state,
-            &DiscoveryTrigger::JointUniverse {
-                focus: vec![s1, s2],
-            },
-        )
-        .expect("discover joint");
-    assert!(!d_joint.is_empty());
-}
-
-#[test]
-fn gate_step_10_two_sided_bisimulation_and_wrong_system_controls() {
-    let spec = test_spec();
-    let bundle = WeightBundle::deterministic_init(
-        spec,
-        "zstar-gate10-v1",
-        Digest::of(b"eval"),
-        InformationTerm::Unrestricted,
-        Digest::of(b"train"),
-        555,
-    )
-    .expect("bundle");
-    let engine = LatentEngine::for_off_path_evaluation(bundle);
-
-    let mut s_high = LatentState::empty(spec, InformationTerm::Unrestricted).expect("empty");
-    let mut s_low = LatentState::empty(spec, InformationTerm::Unrestricted).expect("empty");
-    let subj = SubjectId::new("pmus.slug", "mkt-gate");
-
-    let raw_hi = b"High probability governing terms.".to_vec();
-    let raw_lo = b"Low probability governing terms.".to_vec();
-    let b_hi = SourceVersionBinding {
-        id: WriterScopedSourceId::new("pmus", "mkt-gate", "hi"),
-        payload_digest: Digest::of(&raw_hi),
-        valid_from: None,
-        valid_until: None,
-        precedence: 10,
-        status: SourceStatus::Active,
-        extraction_ref: None,
-        licensed_dependencies: Vec::new(),
-    };
-    let b_lo = SourceVersionBinding {
-        id: WriterScopedSourceId::new("pmus", "mkt-gate", "lo"),
-        payload_digest: Digest::of(&raw_lo),
-        valid_from: None,
-        valid_until: None,
-        precedence: 10,
-        status: SourceStatus::Active,
-        extraction_ref: None,
-        licensed_dependencies: Vec::new(),
-    };
-    engine
-        .admit_source(
-            &mut s_high,
-            b_hi.clone(),
-            raw_hi,
-            vec![unit_vec(spec.d_sem, 1)],
-        )
-        .expect("hi");
-    engine
-        .init_subject_from_meaning(&mut s_high, subj.clone(), &b_hi.id)
-        .expect("init hi");
-    engine
-        .admit_source(
-            &mut s_low,
-            b_lo.clone(),
-            raw_lo,
-            vec![unit_vec(spec.d_sem, 77)],
-        )
-        .expect("lo");
-    engine
-        .init_subject_from_meaning(&mut s_low, subj, &b_lo.id)
-        .expect("init lo");
-
-    let thresholds = GateStep10Thresholds {
-        scope_name: "gate10.unit".to_owned(),
-        tol_equiv: ExactRat::new(1, 10_000).expect("1e-4"),
-        tol_faith: ExactRat::new(1, 5).expect("0.2"),
-        delta_same: ExactRat::new(1, 1000).expect("1e-3"),
-        tol_val: ExactRat::new(1, 10).expect("0.1"),
-        margin_val: ExactRat::new(1, 2).expect("0.5"),
-        margin_z: ExactRat::new(1, 100).expect("0.01"),
-        tol_gauge: ExactRat::ZERO,
-    };
-
-    // Healthy system passes ALL 5 equations!
-    let ok_report = evaluate_gate_step_10(
-        &thresholds,
-        &[(&s_high, &s_high)],
-        &[ExactRat::new(1, 20).expect("0.05")],
-        &[
-            BisimulationProbe {
-                label: "high".to_owned(),
-                state: &s_high,
-                continuation_value: ExactRat::from_int(2),
-            },
-            BisimulationProbe {
-                label: "low".to_owned(),
-                state: &s_low,
-                continuation_value: ExactRat::ZERO,
-            },
-        ],
-        &[GaugePair {
-            label: "gauge_equiv_self".to_owned(),
-            state_a: &s_high,
-            state_b: &s_high,
-        }],
-        true,
-        true,
-        true,
-        true,
-    )
-    .expect("gate ok");
-    assert!(ok_report.all_passed, "failures: {:?}", ok_report.failures);
-
-    // Wrong-system control 1 (`constant_encoder_fails_consequential_separation`):
-    // constant encoder maps distinct continuation values (2 vs 0) to identical state `s_high`!
-    let const_fail = evaluate_gate_step_10(
-        &thresholds,
-        &[(&s_high, &s_high)],
-        &[ExactRat::ZERO],
-        &[
-            BisimulationProbe {
-                label: "const_hi".to_owned(),
-                state: &s_high,
-                continuation_value: ExactRat::from_int(2),
-            },
-            BisimulationProbe {
-                label: "const_lo".to_owned(),
-                state: &s_high,
-                continuation_value: ExactRat::ZERO,
-            },
-        ],
-        &[],
-        true,
-        true,
-        true,
-        true,
-    )
-    .expect("const fail");
-    assert!(!const_fail.all_passed);
-    assert!(!const_fail.eq3_consequential_separation_passed);
-
-    // Wrong-system control 2 (`raw_tape_copy_fails_gauge_collapse`):
-    // gauge-equivalent histories with non-zero distZ > tol_gauge(0) MUST fail!
-    let raw_copy_fail = evaluate_gate_step_10(
-        &thresholds,
-        &[],
-        &[ExactRat::ZERO],
-        &[],
-        &[GaugePair {
-            label: "raw_tape_copy_gauge_leak".to_owned(),
-            state_a: &s_high,
-            state_b: &s_low,
-        }],
-        true,
-        true,
-        true,
-        true,
-    )
-    .expect("raw copy fail");
-    assert!(!raw_copy_fail.all_passed);
-    assert!(!raw_copy_fail.eq3_gauge_collapse_passed);
-
-    // Wrong-system control 3 (`sierra-4170bd1` §5): vacuous empty GateStep10 MUST fail!
-    let vacuous_fail =
-        evaluate_gate_step_10(&thresholds, &[], &[], &[], &[], true, true, true, true)
-            .expect("vacuous fail");
-    assert!(!vacuous_fail.all_passed);
-    assert!(!vacuous_fail.eq1_passed);
-    assert!(!vacuous_fail.eq2_passed);
-    assert!(!vacuous_fail.eq3_consequential_separation_passed);
-    assert!(!vacuous_fail.eq3_gauge_collapse_passed);
-
-    // Control 4 (`sierra-4170bd1` §5): `state_distance` MUST be > 0 when only `uncertainty_var` OR
-    // `last_price_hint` differs (both directly influence `read`!), AND cross-scope KL cert is refused!
-    let mut s_var_shift = s_high.clone();
-    if let Some(st) = s_var_shift.streams.subjects.values_mut().next() {
-        st.uncertainty_var[0] += 0.5;
-    }
-    let dist_var = s_high.state_distance(&s_var_shift).expect("var distance");
-    assert!(
-        dist_var > ExactRat::ZERO,
-        "uncertainty_var shift must produce positive state_distance"
-    );
-
-    let mut s_px_shift = s_high.clone();
-    if let Some(st) = s_px_shift.streams.subjects.values_mut().next() {
-        st.last_price_hint = Some(0.75);
-    }
-    let dist_px = s_high.state_distance(&s_px_shift).expect("price distance");
-    assert!(
-        dist_px > ExactRat::ZERO,
-        "last_price_hint shift must produce positive state_distance"
-    );
-
-    // Control 4b: PrimarySourceContext::from_benchmark_and_flow exact Asian-window formula check!
-    let live_ctx = latent::engine::PrimarySourceContext::from_benchmark_and_flow(
-        Some(latent::engine::StrikeGeometry::GreaterOrEqual { strike: 50_000.0 }),
-        Some(50_100.0),
-        Some(50_050.0),
-        Some(8.0),
-        Some(30.0),
-        0.25,
-        0.10,
-        0.05,
-        true,
-    );
-    assert!(live_ctx.asian_60s_window_active);
-    assert!(live_ctx.z_moneyness.expect("z_moneyness") > 0.0);
-    assert!((live_ctx.spot_moneyness_pct.expect("spot_m") - 0.2).abs() < 1e-4);
-    assert!((live_ctx.avg60s_moneyness_pct.expect("avg_m") - 0.1).abs() < 1e-4);
-
-    // Control 5 (`sierra-4170bd1` §3): mismatched exact_override family & point-only credal enclosure refused!
-    let credal_q = LatentQuery::CredalDistribution {
-        scope_id: "sierra.ctrl".to_owned(),
-        subject: SubjectId::new("kalshi", "TEST"),
-        kl_certificate: None,
-    };
-    assert!(engine
-        .read(
-            &s_high,
-            &credal_q,
-            Some(LatentAnswer::Scalar(AnswerValue::Boolean(true))),
-            &AnswerEnclosure::UnboundedOpen,
-        )
-        .is_err());
-    let learned_r = engine
-        .read(&s_high, &credal_q, None, &AnswerEnclosure::UnboundedOpen)
-        .expect("learned credal");
-    if let LatentAnswer::CredalProbability { point_p_yes, .. } = learned_r.raw_learned {
-        let point_only_enc = AnswerEnclosure::RationalInterval {
-            lo: point_p_yes,
-            hi: point_p_yes,
         };
-        let point_check = engine
-            .read(&s_high, &credal_q, None, &point_only_enc)
-            .expect("point check");
-        assert!(
-            matches!(
-                point_check.governed,
-                GovernedAnswer::RejectedOutsideEnclosure { .. }
-            ),
-            "wide credal interval [outer_lo, outer_hi] MUST NOT pass point-only enclosure!"
-        );
+        let batch = fold.step_record_transition(&rec).expect("step");
+        out.extend(batch.newly_visible);
     }
+    let cut = fold.cut();
+    (out, fold.dataset().clone(), cut)
+}
 
-    // Control 6 (`sierra-4170bd1` §2): BoundSemanticBlocks refuses tampered semantic blocks on fixed source bytes!
-    let src_bytes = b"Resolves to 60s arithmetic average of CF Benchmarks BRTI.".to_vec();
-    let src_dig = Digest::of(&src_bytes);
-    let enc_dig = Digest::of(b"bge-small-en-v1.5-onnx-sha256");
-    let mut bound =
-        latent::engine::BoundSemanticBlocks::bind(enc_dig, src_dig, vec![vec![0.1f32; spec.d_sem]])
-            .expect("bind");
-    bound.blocks[0][0] += 0.25; // Tamper semantic block without changing source bytes or digest!
-    let mut st_ctrl = LatentState::empty(spec, InformationTerm::Unrestricted).expect("empty ctrl");
-    let ctrl_binding = SourceVersionBinding {
-        id: WriterScopedSourceId::new("kalshi", "CTRL-BOUND", "v1"),
-        payload_digest: src_dig,
+#[test]
+fn weight_bundle_109_tensor_integrity_tamper_refusal_and_lcf_authorized_activation() {
+    let spec = small_spec();
+    assert_eq!(spec.expected_tensors().len(), 109);
+    let bundle = WeightBundle::deterministic_init(
+        spec,
+        "v5-contract-model",
+        Digest::of(b"eval-v5"),
+        InformationTerm::Unrestricted,
+        Digest::of(b"train-v5"),
+        777,
+    )
+    .expect("init");
+    assert_eq!(bundle.manifest().architecture_version, ARCHITECTURE_VERSION);
+    assert_eq!(bundle.manifest().tensors.len(), 109);
+
+    let (json_bytes, bin_bytes) = bundle.to_json_and_bytes();
+    let loaded = WeightBundle::load_and_verify(&json_bytes, &bin_bytes).expect("roundtrip load");
+    assert_eq!(loaded.bundle_digest(), bundle.bundle_digest());
+
+    // Failing control: 1-bit tamper in weights.bin MUST be refused!
+    let mut bad_bin = bin_bytes.clone();
+    bad_bin[0] ^= 0x01;
+    assert!(WeightBundle::load_and_verify(&json_bytes, &bad_bin).is_err());
+
+    // Failing control: 1-byte tamper in manifest bundle_digest MUST be refused!
+    let bad_json = String::from_utf8(json_bytes.clone())
+        .expect("utf8")
+        .replace(
+            &digest_hex(bundle.bundle_digest()),
+            &digest_hex(Digest::of(b"forged")),
+        )
+        .into_bytes();
+    assert!(WeightBundle::load_and_verify(&bad_json, &bin_bytes).is_err());
+
+    // LCF `AuthorizedActivation::verify_on`: succeeds ONLY on constitutive recorded authorization!
+    let (_, ds, cut) = seal_assertions_via_fold(vec![(
+        EntityKey::opaque(EntityKind::Desk, b"desk", b"auth"),
+        AssertionForce::Constitutive,
+        ProvenanceStratum::CorpusDecl,
+        None,
+        AssertionPayload::DeskReader(DeskReaderRecord::WeightActivationAuthorization {
+            bundle_digest: bundle.bundle_digest(),
+            authorized_scope: "prod_v5".to_owned(),
+            authorization_digest: Digest::of(b"sig-v5"),
+        }),
+    )]);
+    let act = AuthorizedActivation::verify_on(&loaded, Seq(2), cut, &ds).expect("auth ok");
+    let eng = LatentEngine::authorized(loaded.clone(), act).expect("authorized engine");
+    assert_eq!(eng.bundle().bundle_digest(), bundle.bundle_digest());
+
+    // Failing controls: What::Began (Seq(0)), unrecorded Seq(1), or mismatched bundle MUST fail!
+    assert!(AuthorizedActivation::verify_on(&loaded, Seq(0), cut, &ds).is_err());
+    assert!(AuthorizedActivation::verify_on(&loaded, Seq(1), cut, &ds).is_err());
+    let other_bundle = WeightBundle::deterministic_init(
+        spec,
+        "other-model",
+        Digest::of(b"eval-v5"),
+        InformationTerm::Unrestricted,
+        Digest::of(b"train-v5"),
+        999,
+    )
+    .expect("other");
+    assert!(AuthorizedActivation::verify_on(&other_bundle, Seq(2), cut, &ds).is_err());
+}
+
+#[test]
+fn gate_step_10_real_engine_equivariance_faithfulness_bisim_gauge_and_non_disturbing_reads() {
+    let spec = small_spec();
+    let bundle = WeightBundle::deterministic_init(
+        spec,
+        "v5-gate10",
+        Digest::of(b"eval-v5"),
+        InformationTerm::Unrestricted,
+        Digest::of(b"train-v5"),
+        2026,
+    )
+    .expect("bundle");
+    let engine = LatentEngine::for_off_path_evaluation(bundle);
+    let extractor = HashBlockExtractor { d_sem: spec.d_sem };
+
+    let raw_rule_a =
+        b"Rule A: contract pays $1.00 iff BTC closes above 90,000 USD at expiry.".to_vec();
+    let raw_rule_b = b"Rule B: contract voids at $0.00 on exchange trading halt.".to_vec();
+    let b_a = BoundSemanticBlocks::extract_deterministic(&extractor, &raw_rule_a).expect("ba");
+    let b_b = BoundSemanticBlocks::extract_deterministic(&extractor, &raw_rule_b).expect("bb");
+    let src_a = SourceVersionBinding {
+        id: WriterScopedSourceId::new("kalshi", "rule_a", "v1"),
+        payload_digest: Digest::of(&raw_rule_a),
         valid_from: None,
         valid_until: None,
         precedence: 1,
@@ -1258,346 +437,1427 @@ fn gate_step_10_two_sided_bisimulation_and_wrong_system_controls() {
         extraction_ref: None,
         licensed_dependencies: Vec::new(),
     };
-    assert!(matches!(
-        engine.admit_source_bound(&mut st_ctrl, ctrl_binding, src_bytes, bound),
-        Err(LatentError::DigestMismatch { .. })
-    ));
+    let src_b = SourceVersionBinding {
+        id: WriterScopedSourceId::new("kalshi", "rule_b", "v1"),
+        payload_digest: Digest::of(&raw_rule_b),
+        valid_from: None,
+        valid_until: None,
+        precedence: 2,
+        status: SourceStatus::Active,
+        extraction_ref: None,
+        licensed_dependencies: Vec::new(),
+    };
+
+    let clk_a = ClockId::ExactClock {
+        registry: b"kalshi".to_vec(),
+        code: b"utc_a".to_vec(),
+    };
+    let clk_b = ClockId::ExactClock {
+        registry: b"kalshi".to_vec(),
+        code: b"utc_b".to_vec(),
+    };
+    let bridge_ab = ClockBridge {
+        from_clock: clk_a.clone(),
+        to_clock: clk_b.clone(),
+        min_offset_ns: int_from_i64(5_000_000_000),
+        max_offset_ns: int_from_i64(5_000_000_000),
+        evidence_seqs: vec![Seq(1)],
+    };
+
+    let subj_a = ek(b"kalshi", b"BTC-90K");
+    let subj_b = ek(b"kalshi", b"BTC-VOID");
+    let t1_a = ClockInstant::new(clk_a.clone(), int_from_i64(10_000_000_000), precision_ns());
+    let t2_a = ClockInstant::new(clk_a.clone(), int_from_i64(12_000_000_000), precision_ns());
+    let t1_b = ClockInstant::new(clk_b.clone(), int_from_i64(15_000_000_000), precision_ns());
+    let t2_b = ClockInstant::new(clk_b.clone(), int_from_i64(17_000_000_000), precision_ns());
+
+    let (pa_eq, _, _) = seal_assertions_via_fold(vec![
+        (
+            subj_a.clone(),
+            AssertionForce::Constitutive,
+            ProvenanceStratum::RecordObs,
+            Some(t1_a.clone()),
+            AssertionPayload::DeskReader(DeskReaderRecord::Scalar(AnswerValue::GradedRational {
+                value: q(60, 100),
+                unit: "usd".to_owned(),
+            })),
+        ),
+        (
+            subj_a.clone(),
+            AssertionForce::Constitutive,
+            ProvenanceStratum::RecordObs,
+            Some(t2_a.clone()),
+            AssertionPayload::DeskReader(DeskReaderRecord::Scalar(AnswerValue::GradedRational {
+                value: q(72, 100),
+                unit: "usd".to_owned(),
+            })),
+        ),
+    ]);
+    let (pa_shifted, _, _) = seal_assertions_via_fold(vec![
+        (
+            subj_a.clone(),
+            AssertionForce::Constitutive,
+            ProvenanceStratum::RecordObs,
+            Some(t1_b),
+            AssertionPayload::DeskReader(DeskReaderRecord::Scalar(AnswerValue::GradedRational {
+                value: q(60, 100),
+                unit: "usd".to_owned(),
+            })),
+        ),
+        (
+            subj_a.clone(),
+            AssertionForce::Constitutive,
+            ProvenanceStratum::RecordObs,
+            Some(t2_b),
+            AssertionPayload::DeskReader(DeskReaderRecord::Scalar(AnswerValue::GradedRational {
+                value: q(72, 100),
+                unit: "usd".to_owned(),
+            })),
+        ),
+    ]);
+    let (pa_low, _, _) = seal_assertions_via_fold(vec![(
+        subj_a.clone(),
+        AssertionForce::Constitutive,
+        ProvenanceStratum::RecordObs,
+        Some(t1_a),
+        AssertionPayload::DeskReader(DeskReaderRecord::Scalar(AnswerValue::GradedRational {
+            value: q(15, 100),
+            unit: "usd".to_owned(),
+        })),
+    )]);
+
+    let tl_high = vec![
+        TimelineEvent::SourceAdmission {
+            binding: Box::new(src_a.clone()),
+            raw_bytes: raw_rule_a.clone(),
+            bound_blocks: b_a.clone(),
+        },
+        TimelineEvent::SubjectSourceLink {
+            subject: subj_a.clone(),
+            source_id: src_a.id.clone(),
+        },
+        TimelineEvent::Assertion(Box::new(pa_eq[0].clone())),
+        TimelineEvent::Assertion(Box::new(pa_eq[1].clone())),
+    ];
+    let tl_shifted = vec![
+        TimelineEvent::SourceAdmission {
+            binding: Box::new(src_a.clone()),
+            raw_bytes: raw_rule_a.clone(),
+            bound_blocks: b_a.clone(),
+        },
+        TimelineEvent::SubjectSourceLink {
+            subject: subj_a.clone(),
+            source_id: src_a.id.clone(),
+        },
+        TimelineEvent::Assertion(Box::new(pa_shifted[0].clone())),
+        TimelineEvent::Assertion(Box::new(pa_shifted[1].clone())),
+    ];
+    let tl_low = vec![
+        TimelineEvent::SourceAdmission {
+            binding: Box::new(src_b.clone()),
+            raw_bytes: raw_rule_b.clone(),
+            bound_blocks: b_b.clone(),
+        },
+        TimelineEvent::SubjectSourceLink {
+            subject: subj_a.clone(),
+            source_id: src_b.id.clone(),
+        },
+        TimelineEvent::Assertion(Box::new(pa_low[0].clone())),
+    ];
+
+    let full_st = engine
+        .assimilate_view(
+            &InformationTerm::Unrestricted,
+            &PermittedCoverageSummary::default(),
+            std::slice::from_ref(&bridge_ab),
+            &tl_high,
+            4,
+            Digest::of(b"gate10-full"),
+        )
+        .expect("full_st");
+    let probe_q = LatentQuery::CredalDistribution {
+        scope_id: "gate10".to_owned(),
+        subject: subj_a.clone(),
+        kl_certificate: None,
+        trajectory_certificate: None,
+    };
+    let open_enc = CheckedAnswerEnclosure::unbounded_open(4, Digest::of(b"gate10-full"));
+    let rr = engine
+        .read(&full_st, &probe_q, None, &open_enc)
+        .expect("probe read");
+    let LatentAnswer::CredalProbability {
+        point_p_yes: target_p,
+        ..
+    } = rr.raw_learned
+    else {
+        panic!("expected CredalProbability probe answer");
+    };
+
+    let scenario = EngineGateScenario {
+        term: InformationTerm::Unrestricted,
+        initial_coverage: PermittedCoverageSummary::default(),
+        initial_bridges: vec![bridge_ab.clone()],
+        equivariance_timeline: tl_high.clone(),
+        equivariance_final_step: 4,
+        equivariance_final_digest: Digest::of(b"gate10-full"),
+        faithfulness_probes: vec![(probe_q, target_p)],
+        bisim_histories: vec![
+            ("high".to_owned(), tl_high.clone(), q(75, 100)),
+            ("low".to_owned(), tl_low, q(20, 100)),
+        ],
+        gauge_timelines: vec![GaugeTimelinePair {
+            label: "bridged_clock_shift".to_owned(),
+            timeline_a: tl_high,
+            timeline_b: tl_shifted,
+            bridges: vec![bridge_ab],
+        }],
+        corpus_admissions: vec![(src_a.clone(), raw_rule_a, b_a), (src_b, raw_rule_b, b_b)],
+        minute_one_probe: (subj_b, src_a.id),
+    };
+    let thresholds = GateStep10Thresholds {
+        scope_name: "v5-gate10".to_owned(),
+        tol_equiv: q(1, 10_000),
+        tol_faith: q(1, 10_000),
+        delta_same: q(1, 1_000),
+        tol_val: q(1, 100),
+        margin_val: q(25, 100),
+        margin_z: q(1, 100),
+        tol_gauge: q(1, 10_000),
+    };
+    let rep = verify_gate_step_10_on_engine(&engine, &thresholds, &scenario).expect("gate10");
+    assert!(rep.all_passed, "Gate Step 10 failed: {:?}", rep.failures);
+    assert!(rep.eq1_passed);
+    assert!(rep.eq2_passed);
+    assert!(rep.eq3_sufficiency_passed);
+    assert!(rep.eq3_consequential_separation_passed);
+    assert!(rep.eq3_gauge_collapse_passed);
+    assert!(rep.eq4_corpus_perm_invariant);
+    assert!(rep.eq4_minute_one_init_nonzero);
+    assert!(rep.eq5_bytes_recoverable);
+    assert!(rep.eq5_read_non_disturbing);
+
+    // Failing control: illegal QueryHyp -> RecordObs provenance flow MUST be refused!
+    let mut ws = full_st.workspace.clone();
+    assert!(ws
+        .insert_checked(WorkspaceFact {
+            fact_id: "illegal_leak".to_owned(),
+            stratum: ProvenanceStratum::RecordObs,
+            payload_digest: Digest::of(b"hyp"),
+            source_strata: vec![ProvenanceStratum::QueryHyp],
+        })
+        .is_err());
+}
+
+#[test]
+fn gate64_renaming_equivariance_by_construction_and_failing_economic_control() {
+    let spec = small_spec();
+    let bundle = WeightBundle::deterministic_init(
+        spec,
+        "v5-gate64",
+        Digest::of(b"eval-v5"),
+        InformationTerm::Unrestricted,
+        Digest::of(b"train-v5"),
+        4242,
+    )
+    .expect("bundle");
+    let engine = LatentEngine::for_off_path_evaluation(bundle);
+    let extractor = HashBlockExtractor { d_sem: spec.d_sem };
+
+    let raw_rule = b"Governing settlement text: $1.00 iff index >= strike.".to_vec();
+    let bound = BoundSemanticBlocks::extract_deterministic(&extractor, &raw_rule).expect("bound");
+
+    // Run identical economics under two completely different opaque name bijections!
+    let run_with_names = |reg: &[u8], code_a: &[u8], code_b: &[u8], code_c: &[u8], val: Q| {
+        let src = SourceVersionBinding {
+            id: WriterScopedSourceId::new("auth", "rule", "v1"),
+            payload_digest: Digest::of(&raw_rule),
+            valid_from: None,
+            valid_until: None,
+            precedence: 1,
+            status: SourceStatus::Active,
+            extraction_ref: None,
+            licensed_dependencies: Vec::new(),
+        };
+        let clk = ClockId::ExactClock {
+            registry: reg.to_vec(),
+            code: code_a.to_vec(),
+        };
+        let sa = ek(reg, code_a);
+        let sb = ek(reg, code_b);
+        let sc = ek(reg, code_c);
+        let t1 = ClockInstant::new(clk.clone(), int_from_i64(5_000_000_000), precision_ms());
+        let t2 = ClockInstant::new(clk, int_from_i64(8_000_000_000), precision_ms());
+        let (pas, _, _) = seal_assertions_via_fold(vec![
+            (
+                sa.clone(),
+                AssertionForce::Constitutive,
+                ProvenanceStratum::RecordObs,
+                Some(t1),
+                AssertionPayload::DeskReader(DeskReaderRecord::Scalar(
+                    AnswerValue::GradedRational {
+                        value: val,
+                        unit: "usd".to_owned(),
+                    },
+                )),
+            ),
+            (
+                sb.clone(),
+                AssertionForce::Constitutive,
+                ProvenanceStratum::NormConseq,
+                Some(t2),
+                AssertionPayload::DeskReader(DeskReaderRecord::ExactCoreVerdict {
+                    proposal_digest: Digest::of(b"prop"),
+                    scope_id: "scope".to_owned(),
+                    established: false,
+                    verified_lower_bound: Some(Q::zero()),
+                    verified_upper_bound: Some(Q::one()),
+                    witness_world_id: Some("w0".to_owned()),
+                    witness_payout_vector: vec![Q::zero(), Q::one()],
+                }),
+            ),
+        ]);
+        let tl = vec![
+            TimelineEvent::SourceAdmission {
+                binding: Box::new(src.clone()),
+                raw_bytes: raw_rule.clone(),
+                bound_blocks: bound.clone(),
+            },
+            TimelineEvent::SubjectSourceLink {
+                subject: sa.clone(),
+                source_id: src.id.clone(),
+            },
+            TimelineEvent::Assertion(Box::new(pas[0].clone())),
+            TimelineEvent::Assertion(Box::new(pas[1].clone())),
+            TimelineEvent::SubjectLegIncidenceLink {
+                subject: sc.clone(),
+                governing_source: Some(src.id),
+                legs: vec![
+                    LegIncidence {
+                        leg_entity: sa.clone(),
+                        sign: 1.0,
+                        log1p_ratio: 2.0f32.ln(),
+                    },
+                    LegIncidence {
+                        leg_entity: sb.clone(),
+                        sign: -1.0,
+                        log1p_ratio: 1.5f32.ln(),
+                    },
+                ],
+            },
+        ];
+        let st = engine
+            .assimilate_view(
+                &InformationTerm::Unrestricted,
+                &PermittedCoverageSummary::default(),
+                &[],
+                &tl,
+                5,
+                Digest::of(b"g64"),
+            )
+            .expect("assimilate");
+        let enc = CheckedAnswerEnclosure::unbounded_open(5, Digest::of(b"g64"));
+        let ans_c = engine
+            .read(
+                &st,
+                &LatentQuery::CredalDistribution {
+                    scope_id: "s".to_owned(),
+                    subject: sc.clone(),
+                    kl_certificate: None,
+                    trajectory_certificate: None,
+                },
+                None,
+                &enc,
+            )
+            .expect("read c");
+        let z_a = st.streams.subjects[&sa].latent.clone();
+        let z_c = st.streams.subjects[&sc].latent.clone();
+        (z_a, z_c, st.streams.market_factor, ans_c.governed)
+    };
+
+    let (za_1, zc_1, g_1, ans_1) = run_with_names(
+        b"kalshi",
+        b"KXBTC-90K",
+        b"KXBTC-95K",
+        b"COMBO-1",
+        q(65, 100),
+    );
+    let (za_2, zc_2, g_2, ans_2) = run_with_names(
+        b"opaque_reg_99",
+        b"x9_alpha",
+        b"y7_beta",
+        b"z3_gamma",
+        q(65, 100),
+    );
+    assert_eq!(
+        za_1, za_2,
+        "Gate §6.4 renaming MUST leave subject latent bit-identical!"
+    );
+    assert_eq!(
+        zc_1, zc_2,
+        "Gate §6.4 renaming MUST leave 2-leg combo latent bit-identical!"
+    );
+    assert_eq!(
+        g_1, g_2,
+        "Gate §6.4 renaming MUST leave market_factor bit-identical!"
+    );
+    assert_eq!(
+        ans_1, ans_2,
+        "Gate §6.4 renaming MUST leave GovernedAnswer bit-identical!"
+    );
+
+    // Failing economic control: changing economic value 65/100 -> 20/100 MUST move latents & answers!
+    let (za_diff, zc_diff, _, ans_diff) = run_with_names(
+        b"kalshi",
+        b"KXBTC-90K",
+        b"KXBTC-95K",
+        b"COMBO-1",
+        q(20, 100),
+    );
+    assert!(l2_distance(&za_1, &za_diff).expect("l2") > 1e-3);
+    assert!(l2_distance(&zc_1, &zc_diff).expect("l2") > 1e-4);
+    assert_ne!(ans_1, ans_diff);
+}
+
+#[test]
+fn minute_one_signed_algebraic_leg_incidence_antisymmetry_and_leg_order_invariance() {
+    let spec = small_spec();
+    let bundle = WeightBundle::deterministic_init(
+        spec,
+        "v5-legs",
+        Digest::of(b"eval-v5"),
+        InformationTerm::Unrestricted,
+        Digest::of(b"train-v5"),
+        31415,
+    )
+    .expect("bundle");
+    let engine = LatentEngine::for_off_path_evaluation(bundle);
+
+    let extractor = HashBlockExtractor { d_sem: spec.d_sem };
+    let raw_a = b"Leg A: pays $1.00 iff BTC closes above 90,000 USD on Friday.".to_vec();
+    let raw_b =
+        b"Leg B: pays $1.00 iff BTC closes above 95,000 USD on Friday; voids on halt.".to_vec();
+    let b_a = BoundSemanticBlocks::extract_deterministic(&extractor, &raw_a).expect("ba");
+    let b_b = BoundSemanticBlocks::extract_deterministic(&extractor, &raw_b).expect("bb");
+    let src_a = SourceVersionBinding {
+        id: WriterScopedSourceId::new("kalshi", "leg_a_rule", "v1"),
+        payload_digest: Digest::of(&raw_a),
+        valid_from: None,
+        valid_until: None,
+        precedence: 1,
+        status: SourceStatus::Active,
+        extraction_ref: None,
+        licensed_dependencies: Vec::new(),
+    };
+    let src_b = SourceVersionBinding {
+        id: WriterScopedSourceId::new("kalshi", "leg_b_rule", "v1"),
+        payload_digest: Digest::of(&raw_b),
+        valid_from: None,
+        valid_until: None,
+        precedence: 1,
+        status: SourceStatus::Active,
+        extraction_ref: None,
+        licensed_dependencies: Vec::new(),
+    };
+
+    let leg_a = ek(b"kalshi", b"LEG-A");
+    let leg_b = ek(b"kalshi", b"LEG-B");
+    let (pas, _, _) = seal_assertions_via_fold(vec![
+        (
+            leg_a.clone(),
+            AssertionForce::Constitutive,
+            ProvenanceStratum::RecordObs,
+            None,
+            AssertionPayload::DeskReader(DeskReaderRecord::Scalar(AnswerValue::GradedRational {
+                value: q(85, 100),
+                unit: "usd".to_owned(),
+            })),
+        ),
+        (
+            leg_b.clone(),
+            AssertionForce::Constitutive,
+            ProvenanceStratum::NormConseq,
+            None,
+            AssertionPayload::DeskReader(DeskReaderRecord::ExactCoreVerdict {
+                proposal_digest: Digest::of(b"refute_b"),
+                scope_id: "scope_b".to_owned(),
+                established: false,
+                verified_lower_bound: Some(Q::zero()),
+                verified_upper_bound: Some(q(1, 10)),
+                witness_world_id: Some("w_void".to_owned()),
+                witness_payout_vector: vec![Q::zero(), Q::one()],
+            }),
+        ),
+    ]);
+    let mut base = engine
+        .assimilate_view(
+            &InformationTerm::Unrestricted,
+            &PermittedCoverageSummary::default(),
+            &[],
+            &[
+                TimelineEvent::SourceAdmission {
+                    binding: Box::new(src_a.clone()),
+                    raw_bytes: raw_a,
+                    bound_blocks: b_a,
+                },
+                TimelineEvent::SourceAdmission {
+                    binding: Box::new(src_b.clone()),
+                    raw_bytes: raw_b,
+                    bound_blocks: b_b,
+                },
+                TimelineEvent::SubjectSourceLink {
+                    subject: leg_a.clone(),
+                    source_id: src_a.id,
+                },
+                TimelineEvent::SubjectSourceLink {
+                    subject: leg_b.clone(),
+                    source_id: src_b.id,
+                },
+                TimelineEvent::Assertion(Box::new(pas[0].clone())),
+                TimelineEvent::Assertion(Box::new(pas[1].clone())),
+            ],
+            6,
+            Digest::of(b"legs-base"),
+        )
+        .expect("base");
+
+    let combo_pos = ek(b"kalshi", b"SPREAD-AB");
+    let combo_perm = ek(b"kalshi", b"SPREAD-BA-PERM");
+    let combo_flip = ek(b"kalshi", b"SPREAD-FLIP");
+    let combo_empty = ek(b"kalshi", b"SPREAD-EMPTY");
+
+    let mut st_pos = base.clone();
+    engine
+        .init_subject_with_legs(
+            &mut st_pos,
+            combo_pos.clone(),
+            None,
+            vec![
+                LegIncidence {
+                    leg_entity: leg_a.clone(),
+                    sign: 1.0,
+                    log1p_ratio: 2.0f32.ln(),
+                },
+                LegIncidence {
+                    leg_entity: leg_b.clone(),
+                    sign: -1.0,
+                    log1p_ratio: 2.0f32.ln(),
+                },
+            ],
+        )
+        .expect("pos");
+
+    let mut st_perm = base.clone();
+    engine
+        .init_subject_with_legs(
+            &mut st_perm,
+            combo_perm.clone(),
+            None,
+            vec![
+                LegIncidence {
+                    leg_entity: leg_b.clone(),
+                    sign: -1.0,
+                    log1p_ratio: 2.0f32.ln(),
+                },
+                LegIncidence {
+                    leg_entity: leg_a.clone(),
+                    sign: 1.0,
+                    log1p_ratio: 2.0f32.ln(),
+                },
+            ],
+        )
+        .expect("perm");
+
+    let mut st_flip = base.clone();
+    engine
+        .init_subject_with_legs(
+            &mut st_flip,
+            combo_flip.clone(),
+            None,
+            vec![
+                LegIncidence {
+                    leg_entity: leg_a,
+                    sign: -1.0,
+                    log1p_ratio: 2.0f32.ln(),
+                },
+                LegIncidence {
+                    leg_entity: leg_b,
+                    sign: 1.0,
+                    log1p_ratio: 2.0f32.ln(),
+                },
+            ],
+        )
+        .expect("flip");
+
+    engine
+        .init_subject_with_legs(&mut base, combo_empty.clone(), None, Vec::new())
+        .expect("empty");
+
+    let z_pos = &st_pos.streams.subjects[&combo_pos].latent;
+    let z_perm = &st_perm.streams.subjects[&combo_perm].latent;
+    let z_flip = &st_flip.streams.subjects[&combo_flip].latent;
+    let z_empty = &base.streams.subjects[&combo_empty].latent;
+
+    let d_perm = l2_distance(z_pos, z_perm).expect("l2");
+    let d_flip = l2_distance(z_pos, z_flip).expect("l2");
+    let d_empty = l2_distance(z_pos, z_empty).expect("l2");
+    assert!(
+        d_perm < 1e-6,
+        "leg-order permutation MUST leave minute-one combo latent invariant (got {d_perm})!"
+    );
+    assert!(
+        d_flip > 1e-3,
+        "signed leg-exposure flip (+A - B vs -A + B) MUST separate minute-one combo latent (got {d_flip})!"
+    );
+    assert!(
+        d_empty > 1e-3,
+        "live constituent legs MUST move minute-one combo latent vs empty legs (got {d_empty})!"
+    );
+}
+
+#[test]
+fn induced_universe_bank_10k_markets_non_dilution_exact_i128_zero_drift_and_ck_discover() {
+    let spec = small_spec();
+    let mut state = LatentState::empty(spec, InformationTerm::Unrestricted).expect("empty");
+
+    // 1. Exact `N = 10,000` distractor non-dilution under `B = 16 ln 2` (2^16 vs 2^-16 = 4.29B : 1)!
+    let m_cnt = spec.num_inducing;
+    let h_cnt = spec.num_heads;
+    let d_z = spec.d_z;
+    let w_hi = f64_to_fixed_i128(65_536.0).expect("2^16");
+    let w_lo = f64_to_fixed_i128(1.0 / 65_536.0).expect("2^-16");
+
+    let make_contrib = |is_signal: bool| -> EntityMonoidContrib {
+        let mut num = vec![0i128; m_cnt * d_z];
+        let mut den = vec![w_lo; m_cnt * h_cnt];
+        if is_signal {
+            for v in den.iter_mut().take(h_cnt) {
+                *v = w_hi;
+            }
+            for v in num.iter_mut().take(d_z) {
+                *v = w_hi;
+            }
+        }
+        EntityMonoidContrib {
+            num_scaled: num,
+            den_scaled: den,
+        }
+    };
+
+    let btc_key = ek(b"coinbase", b"BTC-USD");
+    let btc_c = make_contrib(true);
+    state
+        .induced_bank
+        .upsert_subject(btc_key.clone(), btc_c.clone())
+        .expect("up btc");
+    for i in 0u32..10_000 {
+        let dk = ek(b"distractor", &i.to_le_bytes());
+        state
+            .induced_bank
+            .upsert_subject(dk, make_contrib(false))
+            .expect("up dist");
+    }
+    let shares = state
+        .induced_bank
+        .stage1_attention_share(&btc_c, None, None)
+        .expect("share");
+    assert!(
+        shares[0] > 0.90,
+        "BTC signal MUST retain > 90% slot-0 share across 10,000 distractors (got {:.4})!",
+        shares[0]
+    );
+
+    // 2. 1,000-cycle add/update/remove churn under 4.29B : 1 -> EXACT `0` `i128` residual!
+    let mut churn = LatentState::empty(spec, InformationTerm::Unrestricted).expect("churn");
+    let src_id = WriterScopedSourceId::new("kalshi", "churn_src", "v1");
+    for step in 0u32..1_000 {
+        churn
+            .induced_bank
+            .upsert_source(src_id.clone(), make_contrib(step % 2 == 0))
+            .expect("up churn");
+        churn.induced_bank.remove_source(&src_id).expect("rm churn");
+    }
+    assert_eq!(churn.induced_bank.entity_count, 0);
+    assert!(churn.induced_bank.total_num.iter().all(|&x| x == 0));
+    assert!(churn.induced_bank.total_den.iter().all(|&x| x == 0));
+
+    // 3. Exact O(N * M) Chapman-Kolmogorov 2-hop learned-attention `discover` across all 3 triggers!
+    let bundle = WeightBundle::deterministic_init(
+        spec,
+        "v5-discover",
+        Digest::of(b"eval-v5"),
+        InformationTerm::Unrestricted,
+        Digest::of(b"train-v5"),
+        5150,
+    )
+    .expect("bundle");
+    let engine = LatentEngine::for_off_path_evaluation(bundle);
+    let extractor = HashBlockExtractor { d_sem: spec.d_sem };
+    let raw = b"BTC 15m strike settlement terms.".to_vec();
+    let bound = BoundSemanticBlocks::extract_deterministic(&extractor, &raw).expect("b");
+    let binding = SourceVersionBinding {
+        id: WriterScopedSourceId::new("kalshi", "btc_terms", "v1"),
+        payload_digest: Digest::of(&raw),
+        valid_from: None,
+        valid_until: None,
+        precedence: 1,
+        status: SourceStatus::Active,
+        extraction_ref: None,
+        licensed_dependencies: Vec::new(),
+    };
+    let s1 = ek(b"kalshi", b"BTC-15M-1");
+    let s2 = ek(b"kalshi", b"BTC-15M-2");
+    let mut ds_state = LatentState::empty(spec, InformationTerm::Unrestricted).expect("ds");
+    engine
+        .admit_source_bound(&mut ds_state, binding.clone(), raw, bound)
+        .expect("admit");
+    engine
+        .init_subject_from_meaning(&mut ds_state, s1.clone(), &binding.id)
+        .expect("init s1");
+    engine
+        .init_subject_from_meaning(&mut ds_state, s2.clone(), &binding.id)
+        .expect("init s2");
+
+    let sc_new = engine
+        .discover(
+            &ds_state,
+            &DiscoveryTrigger::NewListing {
+                listing: s1.clone(),
+                governing_source: binding.id.clone(),
+                terms: Vec::new(),
+            },
+        )
+        .expect("discover new");
+    assert!(!sc_new.is_empty() && sc_new[0].subjects.contains(&s2));
+    let sc_src = engine
+        .discover(
+            &ds_state,
+            &DiscoveryTrigger::SourceArrival {
+                version: binding.id,
+            },
+        )
+        .expect("discover src");
+    assert!(!sc_src.is_empty() && sc_src[0].subjects.contains(&s1));
+    let sc_joint = engine
+        .discover(
+            &ds_state,
+            &DiscoveryTrigger::JointUniverse {
+                focus: vec![s1, s2],
+            },
+        )
+        .expect("discover joint");
+    assert_eq!(sc_joint.len(), 1);
+}
+
+#[test]
+fn corpus_closure_bridge_cyclic_invalidation_withdrawal_and_sealed_tail_certificate() {
+    let spec = small_spec();
+    let bundle = WeightBundle::deterministic_init(
+        spec,
+        "v5-bridge",
+        Digest::of(b"eval-v5"),
+        InformationTerm::Unrestricted,
+        Digest::of(b"train-v5"),
+        8080,
+    )
+    .expect("bundle");
+    let engine = LatentEngine::for_off_path_evaluation(bundle);
+    let extractor = HashBlockExtractor { d_sem: spec.d_sem };
+    let mut state = LatentState::empty(spec, InformationTerm::Unrestricted).expect("empty");
+
+    let cov = IncomingPushCoverage::Covered {
+        governing_authorities: BTreeSet::from(["kalshi".to_owned()]),
+        coverage_claim_ids: vec![CoverageClaimId(1)],
+        permitted_step: 1,
+    };
+    let mut bridge = CorpusClosureBridge::new(cov);
+    let base_id = WriterScopedSourceId::new("kalshi", "base", "v1");
+    let amend_id = WriterScopedSourceId::new("kalshi", "amend", "v1");
+    let indep_id = WriterScopedSourceId::new("kalshi", "indep", "v1");
+
+    let subj_dep = ek(b"kalshi", b"DEP");
+    let subj_indep = ek(b"kalshi", b"INDEP");
+
+    for (sid, txt) in [
+        (&base_id, b"Base contract terms.".as_slice()),
+        (&indep_id, b"Unrelated contract terms.".as_slice()),
+    ] {
+        let b = SourceVersionBinding {
+            id: sid.clone(),
+            payload_digest: Digest::of(txt),
+            valid_from: None,
+            valid_until: None,
+            precedence: 1,
+            status: SourceStatus::Active,
+            extraction_ref: None,
+            licensed_dependencies: Vec::new(),
+        };
+        let blk = BoundSemanticBlocks::extract_deterministic(&extractor, txt).expect("blk");
+        let _ = bridge
+            .propagate_source_admission(&engine, &mut state, b, txt.to_vec(), blk, &[], &[])
+            .expect("admit");
+    }
+    bridge.register_subject_roots(subj_dep.clone(), vec![base_id.clone()]);
+    bridge.register_subject_roots(subj_indep.clone(), vec![indep_id]);
+
+    // External push amendment `amend_id -> base_id` invalidates ONLY `subj_dep`, preserving `subj_indep`!
+    let amend_txt = b"Emergency push amendment overriding base settlement.";
+    let amend_bind = SourceVersionBinding {
+        id: amend_id.clone(),
+        payload_digest: Digest::of(amend_txt),
+        valid_from: None,
+        valid_until: None,
+        precedence: 2,
+        status: SourceStatus::Active,
+        extraction_ref: None,
+        licensed_dependencies: Vec::new(),
+    };
+    let amend_blk = BoundSemanticBlocks::extract_deterministic(&extractor, amend_txt).expect("ab");
+    let (_, rep_push) = bridge
+        .propagate_source_admission(
+            &engine,
+            &mut state,
+            amend_bind,
+            amend_txt.to_vec(),
+            amend_blk,
+            &[],
+            &[(amend_id.clone(), base_id)],
+        )
+        .expect("push admit");
+    assert!(rep_push.invalidated_subjects.contains(&subj_dep));
+    assert!(rep_push.preserved_subjects.contains(&subj_indep));
+
+    // Source withdrawal removes from `InducedUniverseBank` and invalidates ONLY `subj_dep`!
+    let count_before = state.induced_bank.entity_count;
+    let rep_wd = bridge
+        .propagate_source_withdrawal(&mut state, &amend_id, 5, "retracted")
+        .expect("withdraw");
+    assert_eq!(state.induced_bank.entity_count, count_before - 1);
+    assert!(rep_wd.invalidated_subjects.contains(&subj_dep));
+    assert!(rep_wd.preserved_subjects.contains(&subj_indep));
+
+    // Record taped `S1RPLY02` SystemOneReply + Dataset-sealed `OmittedInfluenceCertificate`!
+    let payload_bytes =
+        RecordedModelReply::encode_canonical_payload(&[q(80, 100), q(15, 100)], &q(5, 100));
+    let (pas, ds, cut) = seal_assertions_via_fold(vec![
+        (
+            subj_dep.clone(),
+            AssertionForce::Reportive,
+            ProvenanceStratum::NormConseq,
+            None,
+            AssertionPayload::DeskReader(DeskReaderRecord::SystemOneReply {
+                question_digest: Digest::of(b"q_dep"),
+                request_digest: Digest::of(b"req_dep"),
+                reply_digest: Digest::of(&payload_bytes),
+                deployment_id: "bison-prod".to_owned(),
+                model_version: "bison-1".to_owned(),
+                payload_bytes,
+            }),
+        ),
+        (
+            subj_dep,
+            AssertionForce::Constitutive,
+            ProvenanceStratum::NormConseq,
+            None,
+            AssertionPayload::DeskReader(DeskReaderRecord::LawFamilyAtomBound {
+                atom_id: "unseen_amendment".to_owned(),
+                law_family_digest: Digest::of(b"law-v5"),
+                max_prob_in_admitted_family: q(2, 100),
+            }),
+        ),
+    ]);
+    let atom = ProvenanceAtom::verified_on(&ds, Seq(3), cut).expect("atom");
+    let tail_cert = OmittedInfluenceCertificate::new(vec![OmittedInfluenceEvent {
+        event_id: "ev-tail".to_owned(),
+        covers_difference_event: true,
+        covered_passages: BTreeSet::from(["clause:9".to_owned()]),
+        covering_atoms: vec![atom],
+    }])
+    .expect("tail cert");
+    let (reply, bound_q) = bridge
+        .record_taped_reading_with_tail_certificate(&mut state, &pas[0], &tail_cert)
+        .expect("record reading");
+    assert_eq!(reply.probability_grid().len(), 2);
+    assert!(
+        bound_q == q(2, 100),
+        "tail bound mismatch: {}",
+        q_to_ratio_string(&bound_q)
+    );
+}
+
+#[test]
+fn recurrent_reasoner_film_cegis_permutation_equivariance_and_governed_enclosure() {
+    let spec = small_spec();
+    let bundle = WeightBundle::deterministic_init(
+        spec,
+        "v5-reason",
+        Digest::of(b"eval-v5"),
+        InformationTerm::Unrestricted,
+        Digest::of(b"train-v5"),
+        6283,
+    )
+    .expect("bundle");
+    let engine = LatentEngine::for_off_path_evaluation(bundle);
+
+    let sa = ek(b"kalshi", b"CLAIM-A");
+    let sb = ek(b"kalshi", b"CLAIM-B");
+    let (pas, _, _) = seal_assertions_via_fold(vec![
+        (
+            sa.clone(),
+            AssertionForce::Constitutive,
+            ProvenanceStratum::RecordObs,
+            None,
+            AssertionPayload::DeskReader(DeskReaderRecord::Scalar(AnswerValue::GradedRational {
+                value: q(60, 100),
+                unit: "usd".to_owned(),
+            })),
+        ),
+        (
+            sb.clone(),
+            AssertionForce::Constitutive,
+            ProvenanceStratum::RecordObs,
+            None,
+            AssertionPayload::DeskReader(DeskReaderRecord::Scalar(AnswerValue::GradedRational {
+                value: q(35, 100),
+                unit: "usd".to_owned(),
+            })),
+        ),
+        (
+            sa.clone(),
+            AssertionForce::Constitutive,
+            ProvenanceStratum::RecordObs,
+            None,
+            AssertionPayload::DeskReader(DeskReaderRecord::Scalar(AnswerValue::Boolean(true))),
+        ),
+    ]);
+    let state = engine
+        .assimilate_view(
+            &InformationTerm::Unrestricted,
+            &PermittedCoverageSummary::default(),
+            &[],
+            &[
+                TimelineEvent::Assertion(Box::new(pas[0].clone())),
+                TimelineEvent::Assertion(Box::new(pas[1].clone())),
+            ],
+            2,
+            Digest::of(b"reas-st"),
+        )
+        .expect("state");
+
+    // 1. FiLM claim-order permutation equivariance: `[A, B]` payouts == swapped `[B, A]` payouts!
+    let reas = engine.reasoner();
+    let c_ab = reas
+        .joint_cash_correspondence(&state, "sc", &[sa.clone(), sb.clone()])
+        .expect("c_ab");
+    let c_ba = reas
+        .joint_cash_correspondence(&state, "sc", &[sb.clone(), sa.clone()])
+        .expect("c_ba");
+    assert_eq!(
+        c_ab.admissible_completions.len(),
+        c_ba.admissible_completions.len()
+    );
+    for (wab, wba) in c_ab
+        .admissible_completions
+        .iter()
+        .zip(c_ba.admissible_completions.iter())
+    {
+        assert!(wab.payout_vector[0] == wba.payout_vector[1]);
+        assert!(wab.payout_vector[1] == wba.payout_vector[0]);
+    }
+
+    // 2. CEGIS step with `CheckerVerdict::Refuted` records witness & moves hypothesis weights!
+    let q_scope = LatentQuery::CashCompletion {
+        scope_id: "sc".to_owned(),
+        subjects: vec![sa.clone(), sb.clone()],
+    };
+    let r0 = reas.init(&state, &q_scope).expect("r0");
+    let w0 = r0.hypothesis_weights().expect("w0");
+    let r1 = reas
+        .step(
+            &state,
+            &q_scope,
+            r0,
+            Some(&CheckerVerdict::Refuted {
+                witness_id: "w_void".to_owned(),
+                violated_claim: "non_exhaustive".to_owned(),
+                witness_payout_vector: vec![Q::zero(), Q::zero()],
+                witness_digest: Digest::of(b"w_void"),
+            }),
+            5,
+        )
+        .expect("r1");
+    let w1 = r1.hypothesis_weights().expect("w1");
+    assert_eq!(r1.step_index, 1);
+    assert!(r1.hypotheses[0]
+        .refuted_witnesses
+        .contains(&"w_void".to_owned()));
+    assert_ne!(w0, w1);
+
+    // 3. Unified meta-agency `FundedVoI` across `DeskMove` variants!
+    let mv_val = engine
+        .move_value(
+            &state,
+            &DeskMove::VerifyWithExact {
+                scope_id: "sc".to_owned(),
+                subjects: vec![sa.clone(), sb],
+                proposal_kind: ProposalKind::PrimalAndDual,
+                compute_cost_usd: q(1, 100),
+            },
+        )
+        .expect("mv_val");
+    assert!(exact_q_to_f32(&mv_val).expect("f32").is_finite());
+
+    // 4. LCF-sealed `CheckedExactAnswer::from_established_assessment` overrides raw learned answer!
+    let eval = LatentTestEval {
+        items: BTreeMap::from([
+            (
+                2,
+                EstablishedAssertion {
+                    record_seq: Seq(2),
+                    view: ViewAttribution {
+                        force: AssertionForce::Constitutive,
+                        usable_from_cut: Seq(3),
+                        valid_time: None,
+                        row_id: "px".to_owned(),
+                        row_version: "v5".to_owned(),
+                        stratum: ProvenanceStratum::RecordObs,
+                        lineage: vec!["kalshi".to_owned()],
+                        releases_condition: None,
+                    },
+                    entity: sa.clone(),
+                    payload: AssertionPayload::DeskReader(DeskReaderRecord::Scalar(
+                        AnswerValue::GradedRational {
+                            value: q(60, 100),
+                            unit: "usd".to_owned(),
+                        },
+                    )),
+                    occurrence_id: None,
+                    revises: None,
+                    arrival: None,
+                },
+            ),
+            (
+                3,
+                EstablishedAssertion {
+                    record_seq: Seq(3),
+                    view: ViewAttribution {
+                        force: AssertionForce::Constitutive,
+                        usable_from_cut: Seq(4),
+                        valid_time: None,
+                        row_id: "settle".to_owned(),
+                        row_version: "v5".to_owned(),
+                        stratum: ProvenanceStratum::RecordObs,
+                        lineage: vec!["kalshi".to_owned()],
+                        releases_condition: None,
+                    },
+                    entity: sa.clone(),
+                    payload: AssertionPayload::DeskReader(DeskReaderRecord::Scalar(
+                        AnswerValue::Boolean(true),
+                    )),
+                    occurrence_id: None,
+                    revises: None,
+                    arrival: None,
+                },
+            ),
+        ]),
+    };
+    let mut fold = Fold::unrestricted(&eval, &SimpleAssessor, &SimplePosingRule);
+    fold.step_record(&Record {
+        seq: Seq(0),
+        at: Stamp {
+            wall_ns: 1,
+            monotonic_ns: 1,
+        },
+        what: What::Began(Run {
+            process: 1,
+            monotonic_clock: "M".to_owned(),
+            identity: Identity::AtReceipt {
+                host: "h".to_owned(),
+                boot: "b".to_owned(),
+                binary: Digest::of(b"bin"),
+            },
+        }),
+    })
+    .expect("r0");
+    fold.step_record(&Record {
+        seq: Seq(1),
+        at: Stamp {
+            wall_ns: 2,
+            monotonic_ns: 2,
+        },
+        what: What::Opened(Opened {
+            run: RunId(Seq(0)),
+            origin: "kalshi".to_owned(),
+            channel: "ws".to_owned(),
+            carried: Carried::Unstated,
+        }),
+    })
+    .expect("r1");
+    let b_pose = fold
+        .step_record_transition(&Record {
+            seq: Seq(2),
+            at: Stamp {
+                wall_ns: 3,
+                monotonic_ns: 3,
+            },
+            what: What::Received {
+                stream: StreamId(Seq(1)),
+                frame: Frame {
+                    kind: 1,
+                    bytes: b"px".to_vec(),
+                },
+            },
+        })
+        .expect("r2");
+    let pid = b_pose.new_posings[0].id;
+    let _ = fold
+        .assess_at_current_cut(pid, None, None)
+        .expect("open assmt");
+    let open_cut = fold.cut();
+    fold.step_record(&Record {
+        seq: Seq(3),
+        at: Stamp {
+            wall_ns: 4,
+            monotonic_ns: 4,
+        },
+        what: What::Received {
+            stream: StreamId(Seq(1)),
+            frame: Frame {
+                kind: 1,
+                bytes: b"settle".to_vec(),
+            },
+        },
+    })
+    .expect("r3");
+    let _ = fold
+        .assess_at_current_cut(pid, None, None)
+        .expect("final assmt");
+    let final_cut = fold.cut();
+
+    let q_bool = LatentQuery::ScalarLeaf {
+        question_id: "q_bool".to_owned(),
+        subject: sa,
+        answer_type: AnswerType::Boolean,
+    };
+    let checked_exact = CheckedExactAnswer::from_established_assessment(
+        fold.dataset(),
+        pid,
+        final_cut,
+        &q_bool,
+        state.permitted_step,
+        state.projection_digest,
+    )
+    .expect("checked exact");
+    // Failing control: open_cut is Enclosure, NOT Established -> MUST refuse CheckedExactAnswer!
+    assert!(CheckedExactAnswer::from_established_assessment(
+        fold.dataset(),
+        pid,
+        open_cut,
+        &q_bool,
+        state.permitted_step,
+        state.projection_digest,
+    )
+    .is_err());
+
+    let enc = CheckedAnswerEnclosure::unbounded_open(state.permitted_step, state.projection_digest);
+    let res = engine
+        .read(&state, &q_bool, Some(checked_exact), &enc)
+        .expect("governed read");
+    assert_eq!(
+        res.governed,
+        GovernedAnswer::Exact(LatentAnswer::Scalar(AnswerValue::Boolean(true)))
+    );
 }
 
 #[test]
 fn verify_exported_mlx_bundle_parity_if_present() {
-    let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../model/artifacts/first_real_bundle/manifest.json");
-    let weights_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../model/artifacts/first_real_bundle/weights.bin");
-    let parity_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../model/artifacts/first_real_bundle/parity_probe.json");
-
-    if !manifest_path.exists() || !weights_path.exists() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("rust/")
+        .parent()
+        .expect("repo root");
+    let bundle_dir = repo_root.join("model/artifacts/first_real_bundle");
+    let manifest_path = bundle_dir.join("manifest.json");
+    let weights_path = bundle_dir.join("weights.bin");
+    let probe_path = bundle_dir.join("parity_probe.json");
+    if !manifest_path.exists() || !weights_path.exists() || !probe_path.exists() {
         return;
     }
 
-    let manifest_bytes = std::fs::read(&manifest_path).expect("read manifest");
-    let weights_bytes = std::fs::read(&weights_path).expect("read weights");
+    let manifest_bytes = fs::read(&manifest_path).expect("read manifest.json");
+    let weights_bytes = fs::read(&weights_path).expect("read weights.bin");
     let bundle = WeightBundle::load_and_verify(&manifest_bytes, &weights_bytes)
-        .expect("exported MLX bundle must verify cryptographically");
-    let engine = LatentEngine::for_off_path_evaluation(bundle.clone());
+        .expect("Rust WeightBundle::load_and_verify MUST pass on exported v5 bundle");
+    assert_eq!(bundle.manifest().architecture_version, ARCHITECTURE_VERSION);
+    assert_eq!(bundle.manifest().tensors.len(), 109);
 
-    if parity_path.exists() {
-        let probe_bytes = std::fs::read(&parity_path).expect("read parity probe");
-        let parsed = codec::json::parse_value(&probe_bytes).expect("parse parity probe");
-        if let codec::json::JsonValue::Object(obj) = parsed {
-            if let (
-                Some(codec::json::JsonValue::Array(block_arr)),
-                Some(codec::json::JsonValue::Array(exp_z_arr)),
-                Some(codec::json::JsonValue::Number(exp_p_num)),
-            ) = (
-                obj.get("semantic_block"),
-                obj.get("expected_src_vec_z"),
-                obj.get("expected_init_p_yes"),
-            ) {
-                let block: Vec<f32> = block_arr
-                    .iter()
-                    .map(|v| match v {
-                        codec::json::JsonValue::Number(n) => {
-                            n.raw_token().parse::<f32>().expect("f32")
-                        }
-                        codec::json::JsonValue::Null
-                        | codec::json::JsonValue::Bool(_)
-                        | codec::json::JsonValue::String(_)
-                        | codec::json::JsonValue::Array(_)
-                        | codec::json::JsonValue::Object(_) => panic!("expected f32"),
-                    })
-                    .collect();
-                let exp_z: Vec<f32> = exp_z_arr
-                    .iter()
-                    .map(|v| match v {
-                        codec::json::JsonValue::Number(n) => {
-                            n.raw_token().parse::<f32>().expect("f32")
-                        }
-                        codec::json::JsonValue::Null
-                        | codec::json::JsonValue::Bool(_)
-                        | codec::json::JsonValue::String(_)
-                        | codec::json::JsonValue::Array(_)
-                        | codec::json::JsonValue::Object(_) => panic!("expected f32"),
-                    })
-                    .collect();
-                let exp_p: f32 = exp_p_num.raw_token().parse().expect("exp_p");
-
-                let got_z = engine
-                    .encode_source_blocks(std::slice::from_ref(&block))
-                    .expect("encode block");
-                assert_eq!(got_z.len(), exp_z.len());
-                let max_diff = got_z
-                    .iter()
-                    .zip(exp_z.iter())
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0f32, f32::max);
-                assert!(
-                    max_diff < 1e-4,
-                    "Rust vs MLX SourceBlockEncoder max abs diff {max_diff} >= 1e-4!"
-                );
-
-                // Verify minute-one init + probability readout matches MLX to < 1e-4!
-                let mut st = LatentState::empty(bundle.spec(), bundle.information_term().clone())
-                    .expect("empty");
-                let dummy = b"parity-probe-source".to_vec();
-                let binding = SourceVersionBinding {
-                    id: WriterScopedSourceId::new("parity", "probe", "v1"),
-                    payload_digest: Digest::of(&dummy),
-                    valid_from: None,
-                    valid_until: None,
-                    precedence: 1,
-                    status: SourceStatus::Active,
-                    extraction_ref: None,
-                    licensed_dependencies: Vec::new(),
-                };
-                engine
-                    .admit_source(&mut st, binding.clone(), dummy, vec![block])
-                    .expect("admit");
-                let subj = SubjectId::new("parity", "probe");
-                engine
-                    .init_subject_from_meaning(&mut st, subj.clone(), &binding.id)
-                    .expect("init");
-                let r = engine
-                    .read(
-                        &st,
-                        &LatentQuery::CredalDistribution {
-                            scope_id: "parity".to_owned(),
-                            subject: subj,
-                            kl_certificate: None,
-                        },
-                        None,
-                        &AnswerEnclosure::UnboundedOpen,
-                    )
-                    .expect("read");
-                if let LatentAnswer::CredalProbability { point_p_yes, .. } = r.raw_learned {
-                    let got_p = latent::math::exact_rat_to_f32(point_p_yes).expect("f32");
-                    assert!(
-                        (got_p - exp_p).abs() < 1e-4,
-                        "Rust vs MLX minute-one p_yes mismatch: got={got_p} vs mlx={exp_p}"
-                    );
-                }
-
-                // Helper emitting sealed `PermittedAssertion`s strictly through `dataset::fold::Fold`!
-                let emit_via_fold = |trades: &[(&str, ExactRat, ExactRat, Option<dataset::clock::Instant>)]|
-                 -> Vec<dataset::evaluator::PermittedAssertion> {
-                    struct ParityEval<'a>(&'a [(&'a str, ExactRat, ExactRat, Option<dataset::clock::Instant>)]);
-                    impl RawRecordEvaluator for ParityEval<'_> {
-                        fn version_digest(&self) -> Digest {
-                            Digest::of(b"parity-fold-eval-v1")
-                        }
-                        fn evaluate_record(
-                            &self,
-                            record: &Record,
-                            _run: Option<&Run>,
-                            _stream: Option<&Opened>,
-                            next_cut: Cut,
-                        ) -> Result<Vec<EstablishedAssertion>, dataset::DatasetError> {
-                            let What::Received { frame, .. } = &record.what else {
-                                return Ok(Vec::new());
-                            };
-                            let idx: usize = std::str::from_utf8(&frame.bytes)
-                                .expect("utf8 idx")
-                                .parse()
-                                .expect("usize idx");
-                            let (row_id, price, size, ref inst) = self.0[idx];
-                            Ok(vec![EstablishedAssertion {
-                                record_seq: record.seq,
-                                available_at: next_cut.next,
-                                row_id: row_id.to_owned(),
-                                content: AssertionContent::TradePrint {
-                                    price,
-                                    size,
-                                    aggressor_side: Some("buy".to_owned()),
-                                },
-                                occurrence_id: None,
-                                revision_key: None,
-                                permitted_source_instant: inst.clone(),
-                                authority: "kalshi".to_owned(),
-                                target_mechanism_writer: "kalshi".to_owned(),
-                                stratum: ProvenanceStratum::RecordObs,
-                                lineage: vec!["kalshi:ws/v2:trade".to_owned()],
-                                subject: SubjectId::new("parity", "probe"),
-                                arrival: None,
-                                releases_condition: None,
-                            }])
-                        }
-                    }
-                    let ev = ParityEval(trades);
-                    let mut f = Fold::unrestricted(&ev, &NoopAssessor, &NoopPosingRule);
-                    let mut recs = vec![
-                        Record {
-                            seq: Seq(0),
-                            at: stamp(1_796_600_000, 1_000),
-                            what: What::Began(Run {
-                                process: 7,
-                                monotonic_clock: "CLOCK_MONOTONIC".to_owned(),
-                                identity: Identity::AtReceipt {
-                                    host: "desk-host".to_owned(),
-                                    boot: "boot-1".to_owned(),
-                                    binary: Digest::of(b"parity-test"),
-                                },
-                            }),
-                        },
-                        Record {
-                            seq: Seq(1),
-                            at: stamp(1_796_600_001, 2_000),
-                            what: What::Opened(Opened {
-                                run: RunId(Seq(0)),
-                                origin: "kalshi".to_owned(),
-                                channel: "ws/v2:trade".to_owned(),
-                                carried: Carried::Unstated,
-                            }),
-                        },
-                    ];
-                    for (i, _) in trades.iter().enumerate() {
-                        let seq_n = u64::try_from(i + 2).expect("seq");
-                        recs.push(Record {
-                            seq: Seq(seq_n),
-                            at: stamp(1_796_600_002 + seq_n, (seq_n + 1) * 1_000),
-                            what: What::Received {
-                                stream: StreamId(Seq(1)),
-                                frame: Frame {
-                                    kind: tape::import::TEXT,
-                                    bytes: i.to_string().into_bytes(),
-                                },
-                            },
-                        });
-                    }
-                    for r in &recs {
-                        f.step_record(r).expect("parity fold step");
-                    }
-                    f.permitted_view().entries().to_vec()
-                };
-
-                // Also verify continuous-time SSM `step_assertion` parity against MLX if present!
-                if let Some(codec::json::JsonValue::Number(exp_step_num)) =
-                    obj.get("expected_stepped_p_yes")
-                {
-                    let exp_step_p: f32 = exp_step_num.raw_token().parse().expect("exp_step_p");
-                    let perm_entries = emit_via_fold(&[(
-                        "kalshi.trade.v1",
-                        ExactRat::new(65, 100).expect("0.65"),
-                        ExactRat::from_int(25),
-                        None,
-                    )]);
-                    let empty_cov = PermittedCoverageSummary {
-                        streams: Vec::new(),
-                    };
-                    engine
-                        .step_assertion(&mut st, &perm_entries[0], &empty_cov, &[])
-                        .expect("step parity assertion");
-                    let r2 = engine
-                        .read(
-                            &st,
-                            &LatentQuery::CredalDistribution {
-                                scope_id: "parity".to_owned(),
-                                subject: SubjectId::new("parity", "probe"),
-                                kl_certificate: None,
-                            },
-                            None,
-                            &AnswerEnclosure::UnboundedOpen,
-                        )
-                        .expect("read after step");
-                    if let LatentAnswer::CredalProbability { point_p_yes, .. } = r2.raw_learned {
-                        let got_step_p = latent::math::exact_rat_to_f32(point_p_yes).expect("f32");
-                        assert!(
-                            (got_step_p - exp_step_p).abs() < 1e-4,
-                            "Rust vs MLX stepped SSM p_yes mismatch: got={got_step_p} vs mlx={exp_step_p}"
-                        );
-                    }
-                }
-
-                // Also verify full 32-channel `step_assertion_with_context` with real CFB
-                // moneyness, elapsed `dt = 15s`, and market-anchored log-odds fusion!
-                if let Some(codec::json::JsonValue::Number(exp_ctx_num)) =
-                    obj.get("expected_context_step_p_yes")
-                {
-                    let exp_ctx_p: f32 = exp_ctx_num.raw_token().parse().expect("exp_ctx_p");
-                    let t0 = dataset::clock::Instant {
-                        domain: dataset::clock::ClockDomain::HostWallUtc {
-                            host: "parity".to_owned(),
-                        },
-                        value_ns: 1_796_600_000_000_000_000,
-                        precision: dataset::clock::TimePrecision::Nanoseconds,
-                    };
-                    let t1 = dataset::clock::Instant {
-                        domain: dataset::clock::ClockDomain::HostWallUtc {
-                            host: "parity".to_owned(),
-                        },
-                        value_ns: 1_796_600_015_000_000_000, // +15.0 seconds elapsed!
-                        precision: dataset::clock::TimePrecision::Nanoseconds,
-                    };
-                    let ctx = latent::engine::PrimarySourceContext {
-                        remaining_secs: Some(45.0),
-                        avg60s_moneyness_pct: Some(0.18),
-                        spot_moneyness_pct: Some(0.24),
-                        spot_minus_avg60s_scaled: Some(0.30),
-                        z_moneyness: Some(1.75),
-                        realized_vol_bps: Some(8.5),
-                        asian_60s_window_active: true,
-                        flow_imbalance_30s: 0.42,
-                        price_momentum_30s: 0.35,
-                        pmus_cross_venue_flow: 0.12,
-                        has_verbatim_rule: true,
-                    };
-                    let ctx_entries = emit_via_fold(&[
-                        (
-                            "kalshi.trade.ctx0",
-                            ExactRat::new(62, 100).expect("0.62"),
-                            ExactRat::from_int(10),
-                            Some(t0),
-                        ),
-                        (
-                            "kalshi.trade.ctx1",
-                            ExactRat::new(68, 100).expect("0.68"),
-                            ExactRat::from_int(35),
-                            Some(t1),
-                        ),
-                    ]);
-                    let empty_cov = PermittedCoverageSummary {
-                        streams: Vec::new(),
-                    };
-                    engine
-                        .step_assertion_with_context(
-                            &mut st,
-                            &ctx_entries[0],
-                            &empty_cov,
-                            &[],
-                            Some(&ctx),
-                        )
-                        .expect("step ctx0");
-                    engine
-                        .step_assertion_with_context(
-                            &mut st,
-                            &ctx_entries[1],
-                            &empty_cov,
-                            &[],
-                            Some(&ctx),
-                        )
-                        .expect("step ctx1");
-                    let r3 = engine
-                        .read(
-                            &st,
-                            &LatentQuery::CredalDistribution {
-                                scope_id: "parity-ctx".to_owned(),
-                                subject: SubjectId::new("parity", "probe"),
-                                kl_certificate: None,
-                            },
-                            None,
-                            &AnswerEnclosure::UnboundedOpen,
-                        )
-                        .expect("read after ctx step");
-                    if let LatentAnswer::CredalProbability { point_p_yes, .. } = r3.raw_learned {
-                        let got_ctx_p = latent::math::exact_rat_to_f32(point_p_yes).expect("f32");
-                        assert!(
-                            (got_ctx_p - exp_ctx_p).abs() < 1e-4,
-                            "Rust vs MLX 32-ch PrimarySourceContext+dt=15s p_yes mismatch: got={got_ctx_p} vs mlx={exp_ctx_p}"
-                        );
-                    }
-                }
-            }
+    // Verify any embedded observation-verified KL certificate satisfies exact Pinsker!
+    for cal in &bundle.manifest().calibration {
+        if let Some(ref kl) = cal.kl_certificate {
+            assert!(kl.is_observation_verified());
+            assert!(verify_pinsker_outer_radius(&Q::one(), kl.kl_radius_upper_rho()).expect("pk"));
         }
     }
+
+    let probe_bytes = fs::read(&probe_path).expect("read parity_probe.json");
+    let root = parse_value(&probe_bytes).expect("parse parity_probe.json");
+    let JsonValue::Object(obj) = root else {
+        panic!("parity_probe.json root must be object");
+    };
+    let read_f32_vec = |key: &str| -> Vec<f32> {
+        let Some(JsonValue::Array(arr)) = obj.get(key) else {
+            panic!("missing or non-array {key}");
+        };
+        arr.iter()
+            .map(|v| {
+                let JsonValue::Number(n) = v else {
+                    panic!("expected number in {key}");
+                };
+                n.raw_token().parse::<f32>().expect("f32")
+            })
+            .collect()
+    };
+    let read_f32 = |key: &str| -> f32 {
+        let Some(JsonValue::Number(n)) = obj.get(key) else {
+            panic!("missing or non-number {key}");
+        };
+        n.raw_token().parse::<f32>().expect("f32")
+    };
+
+    let probe_block = read_f32_vec("semantic_block");
+    let exp_src_z = read_f32_vec("expected_src_vec_z");
+    let exp_init_p = read_f32("expected_init_p_yes");
+    let exp_step_p = read_f32("expected_stepped_p_yes");
+    let exp_combo_p = read_f32("expected_combo_m1_p_yes");
+    let exp_sem_probs = read_f32_vec("expected_sem_probs");
+    let exp_time_secs = read_f32("expected_time_horizon_secs");
+    let exp_film = read_f32_vec("expected_film_world_payouts");
+    let Some(JsonValue::Array(label_rows)) = obj.get("semantic_label_blocks") else {
+        panic!("missing semantic_label_blocks array");
+    };
+    let label_blocks: Vec<Vec<f32>> = label_rows
+        .iter()
+        .map(|row| {
+            let JsonValue::Array(vals) = row else {
+                panic!("expected array in semantic_label_blocks");
+            };
+            vals.iter()
+                .map(|v| {
+                    let JsonValue::Number(n) = v else {
+                        panic!("expected f32 in semantic_label_blocks");
+                    };
+                    n.raw_token().parse::<f32>().expect("f32")
+                })
+                .collect()
+        })
+        .collect();
+
+    struct FixedBlockExtractor(Vec<f32>);
+    impl SemanticBlockExtractor for FixedBlockExtractor {
+        fn encoder_digest(&self) -> Digest {
+            Digest::of(b"parity-fixed-block-v5")
+        }
+        fn extract_blocks(&self, _raw: &[u8]) -> Result<Vec<Vec<f32>>, LatentError> {
+            Ok(vec![self.0.clone()])
+        }
+    }
+
+    let engine = LatentEngine::for_off_path_evaluation(bundle.clone());
+    let mut state =
+        LatentState::empty(bundle.spec(), bundle.information_term().clone()).expect("empty");
+    let raw_doc = b"parity_doc_v5".to_vec();
+    let src_id = WriterScopedSourceId::new("parity", "doc", "v1");
+    let binding = SourceVersionBinding {
+        id: src_id.clone(),
+        payload_digest: Digest::of(&raw_doc),
+        valid_from: None,
+        valid_until: None,
+        precedence: 1,
+        status: SourceStatus::Active,
+        extraction_ref: None,
+        licensed_dependencies: Vec::new(),
+    };
+    let bound =
+        BoundSemanticBlocks::extract_deterministic(&FixedBlockExtractor(probe_block), &raw_doc)
+            .expect("bound");
+    engine
+        .admit_source_bound(&mut state, binding, raw_doc, bound)
+        .expect("admit");
+    let actual_src_z = &state.corpus.encoded[&src_id].vec_z;
+    assert!(
+        l2_distance(actual_src_z, &exp_src_z).expect("l2") < 1e-4,
+        "src.* Rust-vs-MLX parity exceeded 1e-4!"
+    );
+
+    // 1. Minute-one init of `subj_a`!
+    let subj_a = ek(b"parity", b"subj_a");
+    engine
+        .init_subject_from_meaning(&mut state, subj_a.clone(), &src_id)
+        .expect("init subj_a");
+    let enc0 =
+        CheckedAnswerEnclosure::unbounded_open(state.permitted_step, state.projection_digest);
+    let init_rr = engine
+        .read(
+            &state,
+            &LatentQuery::CredalDistribution {
+                scope_id: "parity".to_owned(),
+                subject: subj_a.clone(),
+                kl_certificate: None,
+                trajectory_certificate: None,
+            },
+            None,
+            &enc0,
+        )
+        .expect("read init");
+    let LatentAnswer::CredalProbability { point_p_yes, .. } = init_rr.raw_learned else {
+        panic!("expected CredalProbability for init_rr");
+    };
+    let init_p = exact_q_to_f32(&point_p_yes).expect("f32");
+    assert!(
+        (init_p - exp_init_p).abs() < 1e-4,
+        "init_p Rust ({init_p}) != MLX ({exp_init_p})"
+    );
+
+    // 2. Step `subj_a` with `DeskReader::Scalar(65/100)` + `DeskReader::ExactCoreVerdict`!
+    let (pas, _, _) = seal_assertions_via_fold(vec![
+        (
+            subj_a.clone(),
+            AssertionForce::Constitutive,
+            ProvenanceStratum::RecordObs,
+            None,
+            AssertionPayload::DeskReader(DeskReaderRecord::Scalar(AnswerValue::GradedRational {
+                value: q(65, 100),
+                unit: "usd".to_owned(),
+            })),
+        ),
+        (
+            subj_a.clone(),
+            AssertionForce::Constitutive,
+            ProvenanceStratum::NormConseq,
+            None,
+            AssertionPayload::DeskReader(DeskReaderRecord::ExactCoreVerdict {
+                proposal_digest: Digest([0u8; 32]),
+                scope_id: "parity_scope".to_owned(),
+                established: false,
+                verified_lower_bound: Some(Q::zero()),
+                verified_upper_bound: Some(Q::one()),
+                witness_world_id: Some("w_refute".to_owned()),
+                witness_payout_vector: vec![Q::zero(), Q::one()],
+            }),
+        ),
+    ]);
+    let empty_cov = PermittedCoverageSummary::default();
+    engine
+        .step_assertion(&mut state, &pas[0], &empty_cov, &[])
+        .expect("step scalar");
+    let enc1 =
+        CheckedAnswerEnclosure::unbounded_open(state.permitted_step, state.projection_digest);
+    let step_rr = engine
+        .read(
+            &state,
+            &LatentQuery::CredalDistribution {
+                scope_id: "parity".to_owned(),
+                subject: subj_a.clone(),
+                kl_certificate: None,
+                trajectory_certificate: None,
+            },
+            None,
+            &enc1,
+        )
+        .expect("read stepped");
+    let LatentAnswer::CredalProbability { point_p_yes, .. } = step_rr.raw_learned else {
+        panic!("expected CredalProbability for step_rr");
+    };
+    let step_p = exact_q_to_f32(&point_p_yes).expect("f32");
+    assert!(
+        (step_p - exp_step_p).abs() < 1e-4,
+        "stepped_p Rust ({step_p}) != MLX ({exp_step_p})"
+    );
+
+    // 5. Semantic distribution, time horizon & FiLM reasoner right after step 1 (matching Python!).
+    let cands: Vec<SemanticLabelCandidate> = label_blocks
+        .into_iter()
+        .enumerate()
+        .map(|(i, blk)| SemanticLabelCandidate {
+            label: format!("L{i}"),
+            semantic_blocks: vec![blk],
+        })
+        .collect();
+    let sem_dist = engine
+        .score_semantic_distribution(&state, &subj_a, &cands)
+        .expect("sem dist");
+    for ((_, pq), &exp_p) in sem_dist.iter().zip(exp_sem_probs.iter()) {
+        let pf = exact_q_to_f32(pq).expect("f32");
+        assert!(
+            (pf - exp_p).abs() < 1e-4,
+            "read.sem Rust ({pf}) != MLX ({exp_p})"
+        );
+    }
+    let time_secs = engine
+        .subject_time_horizon_secs(&state, &subj_a)
+        .expect("time");
+    assert!(
+        (time_secs - exp_time_secs).abs() < 1e-3 * exp_time_secs.abs().max(1.0),
+        "read.time Rust ({time_secs}) != MLX ({exp_time_secs})"
+    );
+    let corr = engine
+        .reasoner()
+        .joint_cash_correspondence(&state, "parity", std::slice::from_ref(&subj_a))
+        .expect("film");
+    assert_eq!(corr.admissible_completions.len(), exp_film.len());
+    for (w, &exp_w) in corr.admissible_completions.iter().zip(exp_film.iter()) {
+        let wf = exact_q_to_f32(&w.payout_vector[0]).expect("f32");
+        assert!(
+            (wf - exp_w).abs() < 1e-4,
+            "FiLM reasoner Rust ({wf}) != MLX ({exp_w})"
+        );
+    }
+
+    // 3 & 4. Step `ExactCoreVerdict` -> 2-leg `init_subject_with_legs` (`subj_a +1*ln(2), subj_b -1*ln(1.5)`)!
+    engine
+        .step_assertion(&mut state, &pas[1], &empty_cov, &[])
+        .expect("step verdict");
+    let subj_b = ek(b"parity", b"subj_b");
+    let combo_c = ek(b"parity", b"combo_c");
+    engine
+        .init_subject_with_legs(
+            &mut state,
+            combo_c.clone(),
+            None,
+            vec![
+                LegIncidence {
+                    leg_entity: subj_a,
+                    sign: 1.0,
+                    log1p_ratio: 2.0f32.ln(),
+                },
+                LegIncidence {
+                    leg_entity: subj_b,
+                    sign: -1.0,
+                    log1p_ratio: 1.5f32.ln(),
+                },
+            ],
+        )
+        .expect("init combo");
+    let enc2 =
+        CheckedAnswerEnclosure::unbounded_open(state.permitted_step, state.projection_digest);
+    let combo_rr = engine
+        .read(
+            &state,
+            &LatentQuery::CredalDistribution {
+                scope_id: "parity".to_owned(),
+                subject: combo_c,
+                kl_certificate: None,
+                trajectory_certificate: None,
+            },
+            None,
+            &enc2,
+        )
+        .expect("read combo");
+    let LatentAnswer::CredalProbability { point_p_yes, .. } = combo_rr.raw_learned else {
+        panic!("expected CredalProbability for combo_rr");
+    };
+    let combo_p = exact_q_to_f32(&point_p_yes).expect("f32");
+    assert!(
+        (combo_p - exp_combo_p).abs() < 1e-4,
+        "2-leg combo_m1_p Rust ({combo_p}) != MLX ({exp_combo_p})"
+    );
 }

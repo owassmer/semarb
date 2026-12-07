@@ -1,80 +1,158 @@
-//! Well-posed typed question generation, desk-recorded decision-model transport, and
-//! prefix-authenticated `JudgmentPublication` (`lean/SemArb/World/Judgment.lean`,
-//! `reviews/sierra-centre-3a26ad9c.md` §§2, 4 & Release).
-//!
-//! Enforces:
-//! - Questions are indexed by their typed answer family `A` and enforce positive conservative
-//!   framing (`WellPosed` / `FramingConservative`, rejecting counterfactual leading assumptions).
-//! - Decision-model calls (`bison-1` / `groundhog-1`) cross [`DecisionModelTransport`], carrying
-//!   recorded authorization, request/reply digests, deployment ID, and exact rational probability
-//!   grids — preserving exact ties as multi-alternative [`TextDisposition::NotSettledByText`]
-//!   rather than breaking ties arbitrarily to option 0!
-//! - [`JudgmentPublication`] authenticates `input_cut` as an actual prefix of `availability_cut`
-//!   against the folded [`Dataset`] cut chain (NOT ordinal comparison alone!).
+//! Well-posed typed question generation, 100% I/O-free request-as-data / reply-as-record
+//! decision-model boundary on arbitrary-precision `exact::num::Q`, and LCF-sealed
+//! prefix-authenticated [`JudgmentPublication`].
 
+use std::fmt;
 use std::marker::PhantomData;
 
-use dataset::clock::Instant;
-use dataset::objects::{Dataset, SubjectId};
-use dataset::rat::ExactRat;
+use dataset::clock::{ClockId, ClockInstant};
+use dataset::evaluator::{
+    AssertionForce, AssertionPayload, DeskReaderRecord, PermittedAssertion, ProvenanceStratum,
+};
+use dataset::num_util::{hash_int, hash_precision, parse_q_ratio, q_gt, q_lt, q_to_ratio_string};
+use dataset::objects::{Dataset, EntityKey};
+use exact::num::Q;
 use sha2::{Digest as _, Sha256};
 use tape::record::{Cut, Digest};
 
 use crate::compose::{LeafJudgment, TextDisposition};
-use crate::passage::Passage;
+use crate::passage::{Passage, PayloadStore, SourceBindingMap};
 use crate::ReadingError;
 
-/// Positive structural witness certifying that a question's framing is conservative on `Γ(view, cs)`
-/// (`World/Judgment.lean` `FramingConservative` / `S1.IsConservative`: every admissible history
-/// satisfies the framing, with zero heuristic string blacklists!).
+/// **LCF-sealed** positive structural witness certifying conservative framing on `Γ(view, cs)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FramingConservativity {
-    /// Framing is generated directly from an ontology projection whose disposition space is
-    /// positively MECE over `Γ(view, cs)`, bound by its schema/witness digest.
-    OntologyGrounded {
-        ontology_projection_id: String,
-        witness_digest: Digest,
-    },
-    /// Framing has not been certified conservative (e.g. contains ungrounded assumptions or
-    /// counterfactual narrowings): refused from constructing a [`WellPosedQuestion`].
-    Unverified { reason: String },
+pub struct FramingConservativity {
+    ontology_projection_id: String,
+    witness_digest: Digest,
 }
 
-/// Typed question generated from the ontology in writer-scoped identities (`World/Judgment.lean`).
+impl FramingConservativity {
+    pub fn verify_from_ontology_schema(
+        ontology_projection_id: impl Into<String>,
+        schema_assertion: &PermittedAssertion,
+        source_context: &[Passage],
+        payloads: &PayloadStore,
+        bindings: &SourceBindingMap,
+    ) -> Result<Self, ReadingError> {
+        let ontology_projection_id = ontology_projection_id.into();
+        if ontology_projection_id.is_empty() {
+            return Err(ReadingError::NonConservativeFraming {
+                detail: "ontology_projection_id cannot be empty".to_owned(),
+            });
+        }
+        if source_context.is_empty() {
+            return Err(ReadingError::EmptyNonemptyWitness {
+                detail: "FramingConservativity requires non-empty active source_context".to_owned(),
+            });
+        }
+        if schema_assertion.force() != AssertionForce::Constitutive {
+            return Err(ReadingError::NonConservativeFraming {
+                detail: "FramingConservativity requires Constitutive ontology schema assertion"
+                    .to_owned(),
+            });
+        }
+        if !matches!(
+            schema_assertion.stratum(),
+            ProvenanceStratum::CorpusDecl | ProvenanceStratum::DefEq
+        ) {
+            return Err(ReadingError::NonConservativeFraming {
+                detail: "FramingConservativity requires CorpusDecl or DefEq schema assertion"
+                    .to_owned(),
+            });
+        }
+        let AssertionPayload::DeskReader(DeskReaderRecord::OntologySchema {
+            schema_tag,
+            canonical_bytes,
+        }) = schema_assertion.payload()
+        else {
+            return Err(ReadingError::NonConservativeFraming {
+                detail: "FramingConservativity requires DeskReaderRecord::OntologySchema"
+                    .to_owned(),
+            });
+        };
+        if schema_tag != &ontology_projection_id {
+            return Err(ReadingError::NonConservativeFraming {
+                detail: format!(
+                    "schema_tag `{schema_tag}` != ontology_projection_id `{ontology_projection_id}`"
+                ),
+            });
+        }
+        if canonical_bytes.is_empty() {
+            return Err(ReadingError::NonConservativeFraming {
+                detail: "ontology schema canonical_bytes cannot be empty".to_owned(),
+            });
+        }
+        let mut h = Sha256::new();
+        h.update(b"semarb/framing_conservativity/v2\0");
+        hash_str(&mut h, &ontology_projection_id);
+        h.update(
+            u64::try_from(canonical_bytes.len())
+                .expect("len fits u64")
+                .to_le_bytes(),
+        );
+        h.update(canonical_bytes);
+        h.update(
+            u64::try_from(source_context.len())
+                .expect("len fits u64")
+                .to_le_bytes(),
+        );
+        for p in source_context {
+            p.verify_active_on(payloads, bindings)?;
+            hash_str(&mut h, &p.binding_id.authority);
+            hash_str(&mut h, &p.binding_id.source_key);
+            hash_str(&mut h, &p.binding_id.version_id);
+            h.update(p.payload_digest.0);
+            h.update(p.start_byte.to_le_bytes());
+            h.update(p.end_byte.to_le_bytes());
+        }
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&h.finalize());
+        Ok(FramingConservativity {
+            ontology_projection_id,
+            witness_digest: Digest(out),
+        })
+    }
+
+    pub fn ontology_projection_id(&self) -> &str {
+        &self.ontology_projection_id
+    }
+
+    pub fn witness_digest(&self) -> Digest {
+        self.witness_digest
+    }
+}
+
+/// Typed question generated from the ontology in opaque [`EntityKey`] identities.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WellPosedQuestion<A> {
     pub question_id: String,
-    pub subjects: Vec<SubjectId>,
+    pub entities: Vec<EntityKey>,
     pub source_context: Vec<Passage>,
     pub projection: String,
     pub prompt_text: String,
     pub conservativity: FramingConservativity,
-    pub valid_time_target: Option<Instant>,
+    pub valid_time_target: Option<ClockInstant>,
     pub permitted_step: u64,
     pub conditioning: Vec<String>,
     _answer_type: PhantomData<A>,
 }
 
 impl<A> WellPosedQuestion<A> {
-    /// Construct a positively certified conservative, non-empty-context typed question.
-    ///
-    /// Refuses empty `subjects`, empty `source_context`, or unverified framing
-    /// (`FramingConservativity::Unverified`).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         question_id: impl Into<String>,
-        subjects: Vec<SubjectId>,
+        entities: Vec<EntityKey>,
         source_context: Vec<Passage>,
         projection: impl Into<String>,
         prompt_text: impl Into<String>,
         conservativity: FramingConservativity,
-        valid_time_target: Option<Instant>,
+        valid_time_target: Option<ClockInstant>,
         permitted_step: u64,
         conditioning: Vec<String>,
     ) -> Result<Self, ReadingError> {
-        if subjects.is_empty() {
+        if entities.is_empty() {
             return Err(ReadingError::EmptyNonemptyWitness {
-                detail: "WellPosedQuestion requires at least one writer-scoped subject".to_owned(),
+                detail: "WellPosedQuestion requires at least one opaque EntityKey".to_owned(),
             });
         }
         if source_context.is_empty() {
@@ -82,26 +160,16 @@ impl<A> WellPosedQuestion<A> {
                 detail: "WellPosedQuestion requires non-empty cited source_context".to_owned(),
             });
         }
-        match &conservativity {
-            FramingConservativity::OntologyGrounded {
-                ontology_projection_id,
-                ..
-            } => {
-                if ontology_projection_id.is_empty() {
-                    return Err(ReadingError::NonConservativeFraming {
-                        detail: "ontology_projection_id cannot be empty".to_owned(),
-                    });
-                }
-            }
-            FramingConservativity::Unverified { reason } => {
-                return Err(ReadingError::NonConservativeFraming {
-                    detail: format!("framing lacks conservativity witness: {reason}"),
-                });
-            }
+        if conservativity.ontology_projection_id().is_empty()
+            || conservativity.witness_digest() == Digest([0u8; 32])
+        {
+            return Err(ReadingError::NonConservativeFraming {
+                detail: "framing lacks verified ontology conservativity witness".to_owned(),
+            });
         }
         Ok(WellPosedQuestion {
             question_id: question_id.into(),
-            subjects,
+            entities,
             source_context,
             projection: projection.into(),
             prompt_text: prompt_text.into(),
@@ -113,26 +181,38 @@ impl<A> WellPosedQuestion<A> {
         })
     }
 
-    /// Canonical SHA-256 over the question's COMPLETE typed identity, passages (including
-    /// writer-scoped source binding identity!), projection, prompt, valid-time target, and
-    /// conditioning (`sierra-centre-c1ddd7d.md` §2).
     pub fn question_digest(&self) -> Digest {
         let mut h = Sha256::new();
         hash_str(&mut h, &self.question_id);
         hash_str(&mut h, &self.projection);
         hash_str(&mut h, &self.prompt_text);
+        hash_str(&mut h, self.conservativity.ontology_projection_id());
+        h.update(self.conservativity.witness_digest().0);
         h.update(self.permitted_step.to_le_bytes());
         match &self.valid_time_target {
             Some(inst) => {
                 h.update([1u8]);
-                h.update(inst.value_ns.to_le_bytes());
-                let p_tag = match inst.precision {
-                    dataset::clock::TimePrecision::Seconds => 0u8,
-                    dataset::clock::TimePrecision::Milliseconds => 1u8,
-                    dataset::clock::TimePrecision::Microseconds => 2u8,
-                    dataset::clock::TimePrecision::Nanoseconds => 3u8,
-                };
-                h.update([p_tag]);
+                match &inst.clock {
+                    ClockId::ExactClock { registry, code } => {
+                        h.update([0u8]);
+                        hash_bytes(&mut h, registry);
+                        hash_bytes(&mut h, code);
+                    }
+                    ClockId::HostMonotonic {
+                        host_boot,
+                        clock_name,
+                    } => {
+                        h.update([1u8]);
+                        hash_str(&mut h, host_boot);
+                        hash_str(&mut h, clock_name);
+                    }
+                    ClockId::HostWallUtc { host } => {
+                        h.update([2u8]);
+                        hash_str(&mut h, host);
+                    }
+                }
+                hash_int(&mut h, &inst.ticks_ns);
+                hash_precision(&mut h, &inst.precision);
             }
             None => h.update([0u8]),
         }
@@ -141,9 +221,18 @@ impl<A> WellPosedQuestion<A> {
         for c in &self.conditioning {
             hash_str(&mut h, c);
         }
-        for s in &self.subjects {
-            hash_str(&mut h, &s.namespace);
-            hash_str(&mut h, &s.key);
+        for e in &self.entities {
+            h.update([e.kind().as_tag()]);
+            hash_bytes(&mut h, e.primary().registry());
+            hash_bytes(&mut h, e.primary().code());
+            match e.secondary() {
+                Some(sec) => {
+                    h.update([1u8]);
+                    hash_bytes(&mut h, sec.registry());
+                    hash_bytes(&mut h, sec.code());
+                }
+                None => h.update([0u8]),
+            }
         }
         for p in &self.source_context {
             hash_str(&mut h, &p.binding_id.authority);
@@ -157,10 +246,39 @@ impl<A> WellPosedQuestion<A> {
         out.copy_from_slice(&h.finalize());
         Digest(out)
     }
+
+    pub fn build_request(
+        &self,
+        authorization_digest: Digest,
+        model_id: impl Into<String>,
+        candidate_labels: Vec<String>,
+    ) -> Result<RecordedModelRequest, ReadingError> {
+        let model_id = model_id.into();
+        if authorization_digest == Digest([0u8; 32]) {
+            return Err(ReadingError::Transport {
+                detail: "RecordedModelRequest refuses all-zero authorization_digest".to_owned(),
+            });
+        }
+        if model_id.is_empty() {
+            return Err(ReadingError::Transport {
+                detail: "RecordedModelRequest requires non-empty model_id".to_owned(),
+            });
+        }
+        if candidate_labels.is_empty() || candidate_labels.iter().any(String::is_empty) {
+            return Err(ReadingError::EmptyNonemptyWitness {
+                detail: "RecordedModelRequest requires non-empty candidate_labels".to_owned(),
+            });
+        }
+        Ok(RecordedModelRequest {
+            authorization_digest,
+            model_id,
+            question_digest: self.question_digest(),
+            prompt_text: self.prompt_text.clone(),
+            candidate_labels,
+        })
+    }
 }
 
-/// Recorded desk request envelope sent across [`DecisionModelTransport`] (mirrors the desk's
-/// recorded authorization & handoff contract).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedModelRequest {
     pub authorization_digest: Digest,
@@ -171,8 +289,6 @@ pub struct RecordedModelRequest {
 }
 
 impl RecordedModelRequest {
-    /// Canonical SHA-256 committing to authorization, model, question identity, prompt, and the
-    /// exact ordered candidate labels (`sierra-centre-c1ddd7d.md` §2).
     pub fn canonical_digest(&self) -> Digest {
         let mut h = Sha256::new();
         h.update(self.authorization_digest.0);
@@ -190,38 +306,195 @@ impl RecordedModelRequest {
     }
 }
 
-/// Recorded reply returned by [`DecisionModelTransport`] after tape-recorded receipt.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// **LCF-sealed** recorded reply parsed strictly from a taped `DeskReaderRecord::SystemOneReply`
+/// on arbitrary-precision `exact::num::Q` (`S1RPLY02` canonical arbitrary-precision encoding!).
+#[derive(Clone, PartialEq, Eq)]
 pub struct RecordedModelReply {
-    pub deployment_id: String,
-    pub model_version: String,
-    pub request_digest: Digest,
-    pub reply_digest: Digest,
-    /// Exact rational probability grid aligned 1:1 with `candidate_labels` (sum == 1).
-    pub probability_grid: Vec<ExactRat>,
-    /// Optional abstention / not-settled mass directly reported by a trained-abstention model (e.g. bison-1).
-    pub abstention_mass: ExactRat,
+    deployment_id: String,
+    model_version: String,
+    request_digest: Digest,
+    reply_digest: Digest,
+    probability_grid: Vec<Q>,
+    abstention_mass: Q,
 }
 
-/// Abstract desk-recorded transport for hosted decision models (`bison-1` / `groundhog-1`),
-/// realized over `wire::http1` + `tape::receipt` in `desk` and exact replay fixtures in tests.
-pub trait DecisionModelTransport {
-    fn invoke(&self, request: &RecordedModelRequest) -> Result<RecordedModelReply, ReadingError>;
+impl fmt::Debug for RecordedModelReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let grid: Vec<String> = self
+            .probability_grid
+            .iter()
+            .map(q_to_ratio_string)
+            .collect();
+        f.debug_struct("RecordedModelReply")
+            .field("deployment_id", &self.deployment_id)
+            .field("probability_grid", &grid)
+            .field("abstention_mass", &q_to_ratio_string(&self.abstention_mass))
+            .finish()
+    }
 }
 
-/// Convert a [`RecordedModelReply`] into a normalized [`LeafJudgment<String>`] while strictly
-/// binding the reply to the authored [`WellPosedQuestion`] and [`RecordedModelRequest`], and
-/// keeping equal-probability rival settled alternatives DISTINCT from affirmative textual
-/// indeterminacy (`sierra-centre-c1ddd7d.md` §2)!
-///
-/// - Refuses any reply whose `request_digest` does not match `request.canonical_digest()` or
-///   whose `request.question_digest` does not match `question.question_digest()`;
-/// - Preserves EVERY positive-probability settled label intact in `outcomes` (so an exact tie like
-///   `3/8` vs `3/8` over two rival settled meanings remains a genuine distribution over those two
-///   settled dispositions rather than collapsing to option 0 OR fabricating affirmative textual
-///   indeterminacy!);
-/// - Emits `TextDisposition::NotSettledByText` strictly for the model's explicit `abstention_mass`.
-pub fn leaf_judgment_from_reply(
+const CANONICAL_REPLY_MAGIC_V2: &[u8; 8] = b"S1RPLY02";
+
+impl RecordedModelReply {
+    pub fn deployment_id(&self) -> &str {
+        &self.deployment_id
+    }
+
+    pub fn model_version(&self) -> &str {
+        &self.model_version
+    }
+
+    pub fn request_digest(&self) -> Digest {
+        self.request_digest
+    }
+
+    pub fn reply_digest(&self) -> Digest {
+        self.reply_digest
+    }
+
+    pub fn probability_grid(&self) -> &[Q] {
+        &self.probability_grid
+    }
+
+    pub fn abstention_mass(&self) -> &Q {
+        &self.abstention_mass
+    }
+
+    /// Arbitrary-precision canonical binary payload encoding `S1RPLY02`:
+    /// `magic(8) | count(u64 LE) | [u32_le len | utf8("num/den")]*(count + 1)`.
+    pub fn encode_canonical_payload(probability_grid: &[Q], abstention_mass: &Q) -> Vec<u8> {
+        let count = u64::try_from(probability_grid.len()).expect("len fits u64");
+        let mut out = Vec::with_capacity(16 + (probability_grid.len() + 1) * 16);
+        out.extend_from_slice(CANONICAL_REPLY_MAGIC_V2);
+        out.extend_from_slice(&count.to_le_bytes());
+        let push_q_str = |buf: &mut Vec<u8>, q: &Q| {
+            let s = q_to_ratio_string(q);
+            let len = u32::try_from(s.len()).expect("ratio len fits u32");
+            buf.extend_from_slice(&len.to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        for p in probability_grid {
+            push_q_str(&mut out, p);
+        }
+        push_q_str(&mut out, abstention_mass);
+        out
+    }
+
+    /// Decode arbitrary-precision `S1RPLY02` payload bytes into `(probability_grid, abstention_mass)`.
+    pub fn decode_canonical_payload(bytes: &[u8]) -> Result<(Vec<Q>, Q), ReadingError> {
+        if bytes.len() < 16 || &bytes[..8] != CANONICAL_REPLY_MAGIC_V2 {
+            return Err(ReadingError::Transport {
+                detail: "SystemOneReply payload missing canonical S1RPLY02 header".to_owned(),
+            });
+        }
+        let mut len_buf = [0u8; 8];
+        len_buf.copy_from_slice(&bytes[8..16]);
+        let count =
+            usize::try_from(u64::from_le_bytes(len_buf)).map_err(|_| ReadingError::Transport {
+                detail: "SystemOneReply probability_grid count overflows usize".to_owned(),
+            })?;
+        let mut cursor = 16usize;
+        let read_q = |pos: &mut usize| -> Result<Q, ReadingError> {
+            if pos.checked_add(4).is_none_or(|end| end > bytes.len()) {
+                return Err(ReadingError::Transport {
+                    detail: "truncated S1RPLY02 ratio length".to_owned(),
+                });
+            }
+            let mut lb = [0u8; 4];
+            lb.copy_from_slice(&bytes[*pos..*pos + 4]);
+            let slen =
+                usize::try_from(u32::from_le_bytes(lb)).map_err(|_| ReadingError::Transport {
+                    detail: "S1RPLY02 ratio length overflows usize".to_owned(),
+                })?;
+            *pos += 4;
+            if pos.checked_add(slen).is_none_or(|end| end > bytes.len()) {
+                return Err(ReadingError::Transport {
+                    detail: "truncated S1RPLY02 ratio payload".to_owned(),
+                });
+            }
+            let s = std::str::from_utf8(&bytes[*pos..*pos + slen]).map_err(|e| {
+                ReadingError::Transport {
+                    detail: format!("invalid UTF-8 in S1RPLY02 ratio: {e}"),
+                }
+            })?;
+            *pos += slen;
+            Ok(parse_q_ratio(s)?)
+        };
+        let mut grid = Vec::with_capacity(count);
+        for _ in 0..count {
+            grid.push(read_q(&mut cursor)?);
+        }
+        let abstention = read_q(&mut cursor)?;
+        if cursor != bytes.len() {
+            return Err(ReadingError::Transport {
+                detail: format!(
+                    "trailing bytes in S1RPLY02 payload: parsed {cursor} of {}",
+                    bytes.len()
+                ),
+            });
+        }
+        Ok((grid, abstention))
+    }
+
+    pub fn from_system_one_assertion(
+        assertion: &PermittedAssertion,
+    ) -> Result<(Digest, Self), ReadingError> {
+        let AssertionPayload::DeskReader(DeskReaderRecord::SystemOneReply {
+            question_digest,
+            request_digest,
+            reply_digest,
+            deployment_id,
+            model_version,
+            payload_bytes,
+        }) = assertion.payload()
+        else {
+            return Err(ReadingError::Transport {
+                detail: "expected PermittedAssertion with DeskReaderRecord::SystemOneReply"
+                    .to_owned(),
+            });
+        };
+        let actual_digest = Digest::of(payload_bytes);
+        if actual_digest != *reply_digest {
+            return Err(ReadingError::Transport {
+                detail: format!(
+                    "SystemOneReply payload digest {actual_digest} != recorded reply_digest {reply_digest}"
+                ),
+            });
+        }
+        let (probability_grid, abstention_mass) = Self::decode_canonical_payload(payload_bytes)?;
+        Ok((
+            *question_digest,
+            RecordedModelReply {
+                deployment_id: deployment_id.clone(),
+                model_version: model_version.clone(),
+                request_digest: *request_digest,
+                reply_digest: *reply_digest,
+                probability_grid,
+                abstention_mass,
+            },
+        ))
+    }
+}
+
+pub fn leaf_judgment_from_taped_reply(
+    question: &WellPosedQuestion<String>,
+    request: &RecordedModelRequest,
+    assertion: &PermittedAssertion,
+    lineage_classes: Vec<String>,
+) -> Result<LeafJudgment<String>, ReadingError> {
+    let (reply_q_digest, reply) = RecordedModelReply::from_system_one_assertion(assertion)?;
+    let expected_q = question.question_digest();
+    if reply_q_digest != expected_q {
+        return Err(ReadingError::Transport {
+            detail: format!(
+                "SystemOneReply question_digest {reply_q_digest} != authored question digest {expected_q}"
+            ),
+        });
+    }
+    leaf_judgment_from_reply_inner(question, request, &reply, lineage_classes)
+}
+
+fn leaf_judgment_from_reply_inner(
     question: &WellPosedQuestion<String>,
     request: &RecordedModelRequest,
     reply: &RecordedModelReply,
@@ -255,45 +528,52 @@ pub fn leaf_judgment_from_reply(
             ),
         });
     }
-    if reply.abstention_mass < ExactRat::ZERO || reply.abstention_mass > ExactRat::ONE {
-        return Err(ReadingError::InvalidProbability {
-            detail: format!("abstention_mass {} outside [0, 1]", reply.abstention_mass),
-        });
-    }
-
-    let mut grid_sum = ExactRat::ZERO;
-    for &p in &reply.probability_grid {
-        if p < ExactRat::ZERO || p > ExactRat::ONE {
-            return Err(ReadingError::InvalidProbability {
-                detail: format!("grid entry {p} outside [0, 1]"),
-            });
-        }
-        grid_sum = grid_sum.checked_add(p)?;
-    }
-    let grand_total = grid_sum.checked_add(reply.abstention_mass)?;
-    if grand_total != ExactRat::ONE {
+    let q0 = Q::zero();
+    let q1 = Q::one();
+    if q_lt(&reply.abstention_mass, &q0) || q_gt(&reply.abstention_mass, &q1) {
         return Err(ReadingError::InvalidProbability {
             detail: format!(
-                "probability_grid ({grid_sum}) + abstention_mass ({}) = {grand_total}, expected 1",
-                reply.abstention_mass
+                "abstention_mass {} outside [0, 1]",
+                q_to_ratio_string(&reply.abstention_mass)
             ),
         });
     }
 
-    // Keep the full reported distribution intact over every positive settled label — never pick
-    // option 0 on a tie AND never conflate rival settled meanings with affirmative textual
-    // indeterminacy (`NotSettledByText` comes strictly from explicit trained `abstention_mass`)!
-    let mut outcomes: Vec<(TextDisposition<String>, ExactRat)> = Vec::new();
-    for (idx, &p) in reply.probability_grid.iter().enumerate() {
-        if p > ExactRat::ZERO {
-            outcomes.push((TextDisposition::Settled(candidate_labels[idx].clone()), p));
+    let mut grid_sum = Q::zero();
+    for p in &reply.probability_grid {
+        if q_lt(p, &q0) || q_gt(p, &q1) {
+            return Err(ReadingError::InvalidProbability {
+                detail: format!("grid entry {} outside [0, 1]", q_to_ratio_string(p)),
+            });
+        }
+        grid_sum = grid_sum.add(p);
+    }
+    let grand_total = grid_sum.add(&reply.abstention_mass);
+    if grand_total != q1 {
+        return Err(ReadingError::InvalidProbability {
+            detail: format!(
+                "probability_grid ({}) + abstention_mass ({}) = {}, expected 1",
+                q_to_ratio_string(&grid_sum),
+                q_to_ratio_string(&reply.abstention_mass),
+                q_to_ratio_string(&grand_total)
+            ),
+        });
+    }
+
+    let mut outcomes: Vec<(TextDisposition<String>, Q)> = Vec::new();
+    for (idx, p) in reply.probability_grid.iter().enumerate() {
+        if p.is_positive() {
+            outcomes.push((
+                TextDisposition::Settled(candidate_labels[idx].clone()),
+                p.clone(),
+            ));
         }
     }
 
-    if reply.abstention_mass > ExactRat::ZERO {
+    if reply.abstention_mass.is_positive() {
         outcomes.push((
             TextDisposition::not_settled(candidate_labels.to_vec())?,
-            reply.abstention_mass,
+            reply.abstention_mass.clone(),
         ));
     }
 
@@ -307,24 +587,18 @@ pub fn leaf_judgment_from_reply(
     )
 }
 
-/// Prefix-authenticated publication of a System One judgment (`World/Judgment.lean`
-/// `JudgmentPublication`, hardened per `reviews/sierra-centre-3a26ad9c.md` §2 to authenticate
-/// `input_cut` and `availability_cut` on the same tape prefix chain rather than comparing ordinals!).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JudgmentPublication {
-    pub judgment_id: String,
-    pub question_digest: Digest,
-    pub answer_digest: Digest,
-    pub determining_inputs: Vec<Digest>,
-    pub input_cut: Cut,
-    pub availability_cut: Cut,
-    pub source_classes: Vec<String>,
+    judgment_id: String,
+    question_digest: Digest,
+    answer_digest: Digest,
+    determining_inputs: Vec<Digest>,
+    input_cut: Cut,
+    availability_cut: Cut,
+    source_classes: Vec<String>,
 }
 
 impl JudgmentPublication {
-    /// Construct and verify a `JudgmentPublication` strictly against `dataset`'s authenticated
-    /// cut chain (`input_cut` and `availability_cut` MUST both authenticate on `dataset` AND
-    /// satisfy `input_cut.next <= availability_cut.next`!).
     #[allow(clippy::too_many_arguments)]
     pub fn authenticated(
         dataset: &Dataset,
@@ -336,6 +610,12 @@ impl JudgmentPublication {
         availability_cut: Cut,
         source_classes: Vec<String>,
     ) -> Result<Self, ReadingError> {
+        let judgment_id = judgment_id.into();
+        if judgment_id.is_empty() {
+            return Err(ReadingError::EmptyNonemptyWitness {
+                detail: "JudgmentPublication requires non-empty judgment_id".to_owned(),
+            });
+        }
         dataset.assert_authenticated_cut(input_cut).map_err(|e| {
             ReadingError::CausalPrefixViolation {
                 detail: format!("unauthenticated input_cut: {e}"),
@@ -355,7 +635,7 @@ impl JudgmentPublication {
             });
         }
         Ok(JudgmentPublication {
-            judgment_id: judgment_id.into(),
+            judgment_id,
             question_digest,
             answer_digest,
             determining_inputs,
@@ -364,10 +644,42 @@ impl JudgmentPublication {
             source_classes,
         })
     }
+
+    pub fn judgment_id(&self) -> &str {
+        &self.judgment_id
+    }
+
+    pub fn question_digest(&self) -> Digest {
+        self.question_digest
+    }
+
+    pub fn answer_digest(&self) -> Digest {
+        self.answer_digest
+    }
+
+    pub fn determining_inputs(&self) -> &[Digest] {
+        &self.determining_inputs
+    }
+
+    pub fn input_cut(&self) -> Cut {
+        self.input_cut
+    }
+
+    pub fn availability_cut(&self) -> Cut {
+        self.availability_cut
+    }
+
+    pub fn source_classes(&self) -> &[String] {
+        &self.source_classes
+    }
+}
+
+fn hash_bytes(h: &mut Sha256, bytes: &[u8]) {
+    let len = u64::try_from(bytes.len()).expect("len fits u64");
+    h.update(len.to_le_bytes());
+    h.update(bytes);
 }
 
 fn hash_str(h: &mut Sha256, s: &str) {
-    let len = u64::try_from(s.len()).expect("len fits u64");
-    h.update(len.to_le_bytes());
-    h.update(s.as_bytes());
+    hash_bytes(h, s.as_bytes());
 }

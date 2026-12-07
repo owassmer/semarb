@@ -8,6 +8,11 @@
 //! - `desk capture check-plan PLAN`: validate a capture plan and print its canonical digest.
 //! - `desk capture verify-replay TAPE`: replay every `capture/act` trace against TAPE.
 //! - `desk capture print-default-plan`: emit the default read-only capture plan JSON.
+//! - `desk dataset export-permitted --tape TAPE --out OUT.jsonl[.zst] [--level L] [--max-records N]`:
+//!   stream a tape directory through `dataset::Fold` into framed `.jsonl.zst` (or `.jsonl`).
+//! - `desk dataset verify-bundle --bundle DIR [--tape TAPE] [--max-records N]`:
+//!   cryptographically verify a `semarb-zstar-v5` `WeightBundle`, check exact Pinsker TV radius,
+//!   and optionally replay a tape directly through `LatentEngine`.
 //! - `desk host`: what this process states of itself as a writer.
 
 mod tape_commands;
@@ -16,7 +21,7 @@ use std::env;
 use std::path::Path;
 use std::process::ExitCode;
 
-use desk::{capture, this_run};
+use desk::{capture, dataset_commands, this_run};
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = env::args().skip(1).collect();
@@ -43,6 +48,8 @@ fn main() -> ExitCode {
         ["capture", "check-plan", plan] => capture::cli_check_plan(Path::new(plan)),
         ["capture", "verify-replay", tape] => capture::cli_verify_replay(Path::new(tape)),
         ["capture", "print-default-plan"] => capture::cli_print_default_plan(),
+        ["dataset", "export-permitted", rest @ ..] => dataset_commands::cli_export_permitted(rest),
+        ["dataset", "verify-bundle", rest @ ..] => dataset_commands::cli_verify_bundle(rest),
         ["host"] => match this_run::run() {
             Ok(run) => {
                 println!("{run:#?}");
@@ -55,7 +62,7 @@ fn main() -> ExitCode {
         },
         _ => {
             eprintln!(
-                "usage: desk tape check PATH | tape handover SEGMENT | tape import SOURCE TAPE | tape segments TAPE | record --plan PLAN --tape TAPE [--seconds N] | capture check-plan PLAN | capture verify-replay TAPE | capture print-default-plan | host"
+                "usage: desk tape check PATH | tape handover SEGMENT | tape import SOURCE TAPE | tape segments TAPE | record --plan PLAN --tape TAPE [--seconds N] | capture check-plan PLAN | capture verify-replay TAPE | capture print-default-plan | dataset export-permitted --tape TAPE --out OUT.jsonl[.zst] [--level L] [--max-records N] | dataset verify-bundle --bundle DIR [--tape TAPE] [--max-records N] | host"
             );
             ExitCode::from(2)
         }

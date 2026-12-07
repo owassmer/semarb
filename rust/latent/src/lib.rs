@@ -28,6 +28,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bridge;
 pub mod bundle;
 pub mod engine;
 pub mod gate;

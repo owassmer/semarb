@@ -1,19 +1,20 @@
-"""Export strictly causal untouched OOS predictions of `semarb-zstar-v2` into the exact JSONL
-schema expected by `/Users/owenwassmer/dev/semarb/docs/local/audits/code-review/scripts/audit_prelive_gate.py`
-Gate 4 (`--predictions`, `--train-max-det-ns`)!
+"""Export strictly causal, cut-authenticated OOS forecasts over the ENTIRE issued population
+from `PermittedTransitionBatch` JSONL exported by `rust/dataset`!
 
-Emits THREE strictly zero-stale-quote, zero-mid-fallback cohorts:
-1. `gate4_oos_full.jsonl`: ALL `2,948` untouched resolved OOS markets (trades attached strictly on
-   fresh two-sided exact ask/bid OR fresh real trade prints + 1c crossing slip, zero stale quotes);
-2. `gate4_oos_fresh_two_sided.jsonl`: Strictly fresh two-sided liquid tickers (`0.01 <= bid < ask <= 0.99`,
-   spread <= 10c) executing at FULL OBSERVED SPREAD (`ask` for BUY, `bid` for SELL);
-3. `gate4_oos_cfb_primary_source.jsonl`: Strictly CFB primary-source-linked liquid markets (fresh
-   two-sided full-spread tickers + fresh real trade prints with 1c slip).
+Closes every causality & censoring defect (`sierra-centre-a399a10.md` §1, Owen's "no arbitrary thresholds"):
+- **ZERO stale pickle cache / duplicate parser:** loads strictly via `load_permitted_dataset(...)`;
+- **NEVER backdates `t_pose_ns`:** stamps actual `issued_wall_ns` + explicit `observation_age_ns`
+  (`issued_wall_ns - last_observation_wall_ns`) and `issued_cut_next`;
+- **RETAINS ALL RIGHT-CENSORED OOS ROWS:** emits EVERY issued OOS posing including unresolved /
+  right-censored / conflict rows with `"outcome_y": null` and explicit `"censoring_status"` so
+  full-denominator censoring brackets are always reproducible from the exported JSONL;
+- **ZERO hardcoded venue fees or simulated crossing slip:** attaches ONLY actual taped
+  `AssertionContent::FillPosting` records when present (never fabricated simulated trades!).
 """
 from __future__ import annotations
 
+import argparse
 import json
-import pickle
 from pathlib import Path
 from typing import Any
 
@@ -21,14 +22,17 @@ import mlx.core as mx
 import numpy as np
 
 from model.architecture import ArchSpec, ZStarModel
-from model.calibration import kalshi_taker_fee_usd
-from model.real_tape_dataset import DATASET_CACHE_PATH
-from model.train_and_export import DEFAULT_OUT_DIR, _evaluate_cohort
+from model.permitted_dataset import (
+    PermittedTrajectory,
+    SemanticEncoderLike,
+    entity_key_str,
+    load_permitted_dataset,
+)
+from model.semantic_blocks import BgeSemanticBlockEncoder
+from model.train_and_export import DEFAULT_OUT_DIR, evaluate_cohort_on_universe
 
-OUT_DIR = DEFAULT_OUT_DIR
 
-
-def _load_exported_model(bundle_dir: Path) -> ZStarModel:
+def load_exported_model(bundle_dir: Path) -> ZStarModel:
     manifest = json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))
     w_flat = np.frombuffer((bundle_dir / "weights.bin").read_bytes(), dtype="<f4")
     spec = ArchSpec(**manifest["spec"])
@@ -41,136 +45,129 @@ def _load_exported_model(bundle_dir: Path) -> ZStarModel:
     return model
 
 
-def _build_gate4_record(
-    t: Any,
+def build_forecast_record(
+    traj: PermittedTrajectory,
     p_law: float,
+    p_minute_one: float,
+) -> dict[str, Any]:
+    """Build one cut-authenticated OOS forecast record retaining right-censored `outcome_y: null`
+    and explicit `observation_age_ns` (ZERO simulated fees/slip!)."""
+    rec: dict[str, Any] = {
+        "posing_id": int(traj.posing_id),
+        "query_id": traj.query_id,
+        "issued_cut_next": int(traj.issued_cut_next),
+        "issued_cut_digest": traj.issued_cut_digest,
+        "issued_permitted_step": int(traj.issued_permitted_step),
+        "t_pose_ns": int(traj.issued_wall_ns),
+        "last_observation_wall_ns": (
+            int(traj.last_observation_wall_ns)
+            if traj.last_observation_wall_ns is not None
+            else None
+        ),
+        "observation_age_ns": (
+            int(traj.observation_age_ns) if traj.observation_age_ns is not None else None
+        ),
+        "entity_key": entity_key_str(traj.entity_key),
+        "event_id": traj.event_cluster,
+        "p_market": (
+            round(float(traj.last_quoted_mid), 6) if traj.last_quoted_mid is not None else None
+        ),
+        "p_law": round(float(p_law), 6),
+        "p_minute_one": round(float(p_minute_one), 6),
+        "censoring_status": traj.censoring_status,
+        "outcome_y": float(traj.outcome_y) if traj.outcome_y is not None else None,
+        "outcome_cash": float(traj.outcome_cash) if traj.outcome_cash is not None else None,
+        "assessment_evaluation_cut_next": traj.assessment_evaluation_cut_next,
+        "n_semantic_blocks": int(traj.semantic_blocks.shape[0]),
+        "recorded_fills": [
+            {
+                "fill_id": f.fill_id,
+                "instrument_id": f.instrument_id,
+                "side": f.side,
+                "fill_price": f"{f.fill_price.numerator}/{f.fill_price.denominator}",
+                "fill_qty": f"{f.fill_qty.numerator}/{f.fill_qty.denominator}",
+                "fee_charged": f"{f.fee_charged.numerator}/{f.fee_charged.denominator}",
+                "balance_delta": f"{f.balance_delta.numerator}/{f.balance_delta.denominator}",
+                "currency": f.currency,
+                "tape_cut_next": int(f.tape_cut_next),
+            }
+            for f in traj.recorded_fills
+        ],
+    }
+    return rec
+
+
+def export_oos_predictions_jsonl(
     *,
-    min_edge_buffer: float = 0.015,
-) -> tuple[dict[str, Any], bool, bool]:
-    """Return `(record, is_fresh_two_sided, is_fresh_trade_print)` with ZERO stale-quote fallback!"""
-    is_trade = bool(float(t.obs_seq[-1, 4]) == 1.0)
-    bid, ask = t.last_bid, t.last_ask
-    is_fresh_two_sided = (
-        (not is_trade)
-        and bid is not None
-        and ask is not None
-        and 0.01 <= bid < ask <= 0.99
-        and (ask - bid) <= 0.10
+    export_jsonl_path: Path | str,
+    selection_cut_next: int,
+    bundle_dir: Path = DEFAULT_OUT_DIR,
+    out_jsonl_path: Path | None = None,
+    window_end_cut_next: int | None = None,
+    encoder: SemanticEncoderLike | None = None,
+) -> dict[str, Any]:
+    model = load_exported_model(bundle_dir)
+    enc = BgeSemanticBlockEncoder() if encoder is None else encoder
+    ds = load_permitted_dataset(
+        export_jsonl_path,
+        enc,
+        selection_cut_next=selection_cut_next,
+        window_end_cut_next=window_end_cut_next,
+        d_sem=model.spec.d_sem,
+    )
+    probs, m1_probs, _ = evaluate_cohort_on_universe(model, ds, ds.oos_all)
+
+    rows: list[dict[str, Any]] = []
+    n_resolved = 0
+    n_censored = 0
+    for traj, p, p_m1 in zip(ds.oos_all, probs, m1_probs):
+        assert traj.issued_cut_next >= selection_cut_next, (
+            f"Causal violation: issued_cut_next {traj.issued_cut_next} < selection_cut_next {selection_cut_next}"
+        )
+        rec = build_forecast_record(traj, p, p_m1)
+        rows.append(rec)
+        if traj.censoring_status == "right_censored":
+            n_censored += 1
+        else:
+            n_resolved += 1
+
+    target = out_jsonl_path if out_jsonl_path is not None else (bundle_dir / "oos_forecasts_full.jsonl")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        "\n".join(json.dumps(r) for r in rows) + ("\n" if rows else ""),
+        encoding="utf-8",
     )
 
-    p_mkt_clipped = min(max(float(t.last_market_price), 0.001), 0.999)
-    p_law_clipped = min(max(float(p_law), 0.001), 0.999)
-
-    rec: dict[str, Any] = {
-        "t_pose_ns": int(t.issued_wall_ns),
-        "market_id": t.ticker,
-        "event_id": t.event_cluster,
-        "p_market": round(p_mkt_clipped, 6),
-        "p_law": round(p_law_clipped, 6),
-        "outcome_y": float(t.outcome),
+    return {
+        "selection_cut_next": selection_cut_next,
+        "window_end_cut_next": window_end_cut_next,
+        "out_path": str(target),
+        "total_issued": len(rows),
+        "resolved_count": n_resolved,
+        "right_censored_count": n_censored,
     }
 
-    # Attach strictly executable zero-stale-quote taker proposals ONLY!
-    if is_fresh_two_sided:
-        assert bid is not None and ask is not None
-        fy = kalshi_taker_fee_usd(ask, 1, centicent=True)
-        buy_no = 1.0 - bid
-        fn = kalshi_taker_fee_usd(buy_no, 1, centicent=True)
-        ey = p_law_clipped - ask - fy
-        en = (1.0 - p_law_clipped) - buy_no - fn
-        if ey >= min_edge_buffer and ey >= en:
-            rec.update(
-                {
-                    "side": "BUY",
-                    "qty": "1",
-                    "fill_price": f"{ask:.4f}",
-                    "fee_rule": "kalshi_taker",
-                    "fee_multiplier": "1",
-                }
-            )
-        elif en >= min_edge_buffer:
-            # In Gate 4 schema, SELL YES at `fill_price = bid` == BUY NO at `1 - bid`!
-            rec.update(
-                {
-                    "side": "SELL",
-                    "qty": "1",
-                    "fill_price": f"{bid:.4f}",
-                    "fee_rule": "kalshi_taker",
-                    "fee_multiplier": "1",
-                }
-            )
-    elif is_trade and 0.01 <= float(t.last_market_price) <= 0.99:
-        px = float(t.last_market_price)
-        buy_yes = min(0.99, px + 0.01)
-        sell_yes = max(0.01, px - 0.01)  # 1 - sell_yes = (1 - px) + 0.01
-        fy = kalshi_taker_fee_usd(buy_yes, 1, centicent=True)
-        fn = kalshi_taker_fee_usd(1.0 - sell_yes, 1, centicent=True)
-        ey = p_law_clipped - buy_yes - fy
-        en = (1.0 - p_law_clipped) - (1.0 - sell_yes) - fn
-        if ey >= min_edge_buffer and ey >= en:
-            rec.update(
-                {
-                    "side": "BUY",
-                    "qty": "1",
-                    "fill_price": f"{buy_yes:.4f}",
-                    "fee_rule": "kalshi_taker",
-                    "fee_multiplier": "1",
-                }
-            )
-        elif en >= min_edge_buffer:
-            rec.update(
-                {
-                    "side": "SELL",
-                    "qty": "1",
-                    "fill_price": f"{sell_yes:.4f}",
-                    "fee_rule": "kalshi_taker",
-                    "fee_multiplier": "1",
-                }
-            )
 
-    return rec, is_fresh_two_sided, is_trade
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Export full issued OOS predictions (including right-censored outcome_y: null rows)"
+    )
+    parser.add_argument("--export-jsonl", required=True, type=Path)
+    parser.add_argument("--selection-cut-next", required=True, type=int)
+    parser.add_argument("--bundle-dir", type=Path, default=DEFAULT_OUT_DIR)
+    parser.add_argument("--out-jsonl", type=Path, default=None)
+    parser.add_argument("--window-end-cut-next", type=int, default=None)
+    args = parser.parse_args()
 
-
-def export_gate4_jsonl() -> dict[str, Any]:
-    _sig, ds = pickle.loads(DATASET_CACHE_PATH.read_bytes())
-    model = _load_exported_model(OUT_DIR)
-    probs, _, _ = _evaluate_cohort(model, ds.oos_test)
-
-    train_max_det_ns = int(ds.val_cutoff_wall_ns)
-    full_rows: list[dict[str, Any]] = []
-    fresh_2s_rows: list[dict[str, Any]] = []
-    cfb_liquid_rows: list[dict[str, Any]] = []
-
-    for t, p in zip(ds.oos_test, probs):
-        assert int(t.issued_wall_ns) >= train_max_det_ns, (
-            f"Causal violation: {t.issued_wall_ns} < {train_max_det_ns}"
-        )
-        rec, is_2s, is_tr = _build_gate4_record(t, p)
-        full_rows.append(rec)
-        if is_2s:
-            fresh_2s_rows.append(rec)
-        if t.has_primary_source_signal and (is_2s or is_tr):
-            cfb_liquid_rows.append(rec)
-
-    p_full = OUT_DIR / "gate4_oos_full.jsonl"
-    p_2s = OUT_DIR / "gate4_oos_fresh_two_sided.jsonl"
-    p_cfb = OUT_DIR / "gate4_oos_cfb_primary_source.jsonl"
-    for path, rows in ((p_full, full_rows), (p_2s, fresh_2s_rows), (p_cfb, cfb_liquid_rows)):
-        path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
-
-    meta = {
-        "train_max_det_ns": train_max_det_ns,
-        "oos_censored_count_unwritten": int(ds.oos_censored_count),
-        "full_path": str(p_full),
-        "full_count": len(full_rows),
-        "fresh_two_sided_path": str(p_2s),
-        "fresh_two_sided_count": len(fresh_2s_rows),
-        "cfb_liquid_path": str(p_cfb),
-        "cfb_liquid_count": len(cfb_liquid_rows),
-    }
+    meta = export_oos_predictions_jsonl(
+        export_jsonl_path=args.export_jsonl,
+        selection_cut_next=args.selection_cut_next,
+        bundle_dir=args.bundle_dir,
+        out_jsonl_path=args.out_jsonl,
+        window_end_cut_next=args.window_end_cut_next,
+    )
     print(json.dumps(meta, indent=2), flush=True)
-    return meta
 
 
 if __name__ == "__main__":
-    export_gate4_jsonl()
+    main()
