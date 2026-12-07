@@ -17,4 +17,5 @@ pub mod authority;
 pub mod certificate;
 pub mod fees;
 pub mod funding;
+pub mod name;
 pub mod num;
