@@ -240,7 +240,9 @@ pub enum VenueEntry {
         aggressor_side: Side,
         price: Q,
         qty: Q,
-        legs: Vec<LegDelivery>,
+        /// What each leg delivered, where the print says. A print that lists no legs has not
+        /// said that there are none.
+        legs: Opt<Vec<LegDelivery>>,
     },
     /// A trade allotted to an interest and an account.
     Fill {
@@ -250,7 +252,7 @@ pub enum VenueEntry {
         trade_id: Scoped,
         price: Q,
         qty: Q,
-        delivered_legs: Vec<LegDelivery>,
+        delivered_legs: Opt<Vec<LegDelivery>>,
         spawned_interest: Opt<Interest>,
     },
     /// A step in the life of an interest.

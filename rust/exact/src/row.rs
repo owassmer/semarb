@@ -12,6 +12,11 @@
 //! - **A shape has one reading.** No object's shape has a key twice. No table has a token
 //!   twice. No token is both in a binding's table and one of the tokens that mean its source
 //!   has nothing to say.
+//! - **An output is given somewhere, and reads what is there.** Each list of its scope's chain
+//!   is a list of the group before it. Each place its condition, its key, its valid time and
+//!   its slots name is a place of the group it is given in or of one around that; a slot read
+//!   at each element of a list names places from the element's group. An expression reads only
+//!   the inputs its slot gathers.
 //!
 //! Compiling has two answers: this is a row, or it is not one. It keeps no account of the ways
 //! a description fails to be one (evidence statement, sections 0 and 6).
@@ -22,9 +27,12 @@
 
 use alloc::vec::Vec;
 
+use crate::amount::ScalarExpr;
 use crate::description::{
-    Binding, Choice, CountAt, Description, DirectionAt, Group, Instant, Made, NumberAt, OffsetFrom,
-    Part, Shape, Token, Unsaid,
+    BasisAt, Binding, Choice, CodeSlot, Condition, CountAt, CountSlot, Description, DigestAt,
+    DirectionAt, FlagAt, Group, Instant, InstantAt, Key, KeyAt, Legs, Levels, Made, NameSlot,
+    NumberAt, NumberSlot, OffsetFrom, Output, Part, Place, Shape, SideAt, SideSlot, Template,
+    TextAt, Token, Unsaid, VenueTemplate,
 };
 use crate::opt::Opt;
 
@@ -592,10 +600,445 @@ fn shape_is_sound(shape: &Shape, env: &[Counts]) -> bool {
     }
 }
 
+// What an output reads. A group's counts are kept with those of the groups its lists hold, in
+// the lists' order, so that a chain of lists can be followed and an element's places checked.
+
+/// A group's counts, and those of the groups its lists and maps hold, in their order.
+struct Counted {
+    own: Counts,
+    lists: Vec<Counted>,
+}
+
+fn with_tree(so_far: Vec<Counted>, tree: Counted) -> Vec<Counted> {
+    let mut so_far = so_far;
+    so_far.push(tree);
+    so_far
+}
+
+fn tree_of(group: &Group, own: Counts) -> Counted {
+    Counted {
+        own,
+        lists: lists_of(&group.shape, Vec::new()),
+    }
+}
+
+/// The groups a shape's lists and maps hold, after those found before it, in the shape's order.
+fn lists_of(shape: &Shape, so_far: Vec<Counted>) -> Vec<Counted> {
+    match shape {
+        Shape::List { element } => with_tree(so_far, tree_of(element, counts_of(element))),
+        Shape::Map { key, element } => {
+            with_tree(so_far, tree_of(element, counts_of_member(key, element)))
+        }
+        Shape::Object {
+            members,
+            additional: _,
+        } => lists_of_members(members, 0, so_far),
+        Shape::Tuple { parts } => lists_of_parts(parts, 0, so_far),
+        Shape::Token {
+            read: _,
+            also: _,
+            unsaid: _,
+        }
+        | Shape::Telling
+        | Shape::NotHeld => so_far,
+    }
+}
+
+fn lists_of_part(part: &Part, so_far: Vec<Counted>) -> Vec<Counted> {
+    match part {
+        Part::Of {
+            key: _,
+            presence: _,
+            shape,
+        } => lists_of(shape, so_far),
+        Part::ListOrNone {
+            key: _,
+            element,
+            by: _,
+        } => with_tree(so_far, tree_of(element, counts_of(element))),
+    }
+}
+
+fn lists_of_members(members: &[Part], from: usize, so_far: Vec<Counted>) -> Vec<Counted> {
+    if from < members.len() {
+        lists_of_members(members, from + 1, lists_of_part(&members[from], so_far))
+    } else {
+        so_far
+    }
+}
+
+fn lists_of_parts(parts: &[Shape], from: usize, so_far: Vec<Counted>) -> Vec<Counted> {
+    if from < parts.len() {
+        lists_of_parts(parts, from + 1, lists_of(&parts[from], so_far))
+    } else {
+        so_far
+    }
+}
+
+fn is_key(env: &[Counts], place: KeyAt) -> bool {
+    place.at < group_at(env, place.out).keys
+}
+
+fn is_text(env: &[Counts], place: TextAt) -> bool {
+    place.at < group_at(env, place.out).texts
+}
+
+fn is_flag(env: &[Counts], place: FlagAt) -> bool {
+    place.at < group_at(env, place.out).flags
+}
+
+fn is_side(env: &[Counts], place: SideAt) -> bool {
+    place.at < group_at(env, place.out).sides
+}
+
+fn is_basis(env: &[Counts], place: BasisAt) -> bool {
+    place.at < group_at(env, place.out).bases
+}
+
+fn is_digest(env: &[Counts], place: DigestAt) -> bool {
+    place.at < group_at(env, place.out).digests
+}
+
+fn is_instant(env: &[Counts], place: InstantAt) -> bool {
+    place.at < group_at(env, place.out).instants
+}
+
+fn is_a_place(env: &[Counts], place: Place) -> bool {
+    match place {
+        Place::Key { at } => is_key(env, at),
+        Place::Number { at } => is_number(env, at),
+        Place::Count { at } => is_count(env, at),
+        Place::Text { at } => is_text(env, at),
+        Place::Flag { at } => is_flag(env, at),
+        Place::Side { at } => is_side(env, at),
+        Place::Basis { at } => is_basis(env, at),
+        Place::Direction { at } => is_direction(env, at),
+        Place::Digest { at } => is_digest(env, at),
+        Place::Instant { at } => is_instant(env, at),
+    }
+}
+
+/// Every place a condition reads is a place.
+fn condition_is_placed(condition: &Condition, env: &[Counts]) -> bool {
+    match condition {
+        Condition::Always => true,
+        Condition::Said { place } => is_a_place(env, *place),
+        Condition::NotSaid { place } => is_a_place(env, *place),
+        Condition::IsSide { side, is: _ } => is_side(env, *side),
+        Condition::IsFlag { flag, is: _ } => is_flag(env, *flag),
+        Condition::IsBasis { basis, is: _ } => is_basis(env, *basis),
+        Condition::IsDirection { direction, is: _ } => is_direction(env, *direction),
+        Condition::IsCount { count, is: _ } => is_count(env, *count),
+        Condition::IsCode { key, is: _ } => is_key(env, *key),
+        Condition::Both { left, right } => {
+            let of_left = condition_is_placed(left, env);
+            let of_right = condition_is_placed(right, env);
+            both(of_left, of_right)
+        }
+        Condition::Either { left, right } => {
+            let of_left = condition_is_placed(left, env);
+            let of_right = condition_is_placed(right, env);
+            both(of_left, of_right)
+        }
+    }
+}
+
+fn name_is_placed(slot: &NameSlot, env: &[Counts]) -> bool {
+    match slot {
+        NameSlot::At { key } => is_key(env, *key),
+        NameSlot::Stated { code: _ } => true,
+    }
+}
+
+fn code_is_placed(slot: &CodeSlot, env: &[Counts]) -> bool {
+    match slot {
+        CodeSlot::At { key } => is_key(env, *key),
+        CodeSlot::Stated { code: _ } => true,
+    }
+}
+
+fn side_is_placed(slot: &SideSlot, env: &[Counts]) -> bool {
+    match slot {
+        SideSlot::At { side } => is_side(env, *side),
+        SideSlot::Stated { side: _ } => true,
+    }
+}
+
+fn count_is_placed(slot: &CountSlot, env: &[Counts]) -> bool {
+    match slot {
+        CountSlot::At { count } => is_count(env, *count),
+        CountSlot::Stated { count: _ } => true,
+    }
+}
+
+/// An expression reads only inputs before `gathered`, the number its slot gathers.
+fn reads_within(expr: &ScalarExpr<usize>, gathered: usize) -> bool {
+    match expr {
+        ScalarExpr::Const { value: _ } => true,
+        ScalarExpr::Input { name: input } => *input < gathered,
+        ScalarExpr::Neg { a } => reads_within(a, gathered),
+        ScalarExpr::Round {
+            mode: _,
+            quantum: _,
+            a,
+        } => reads_within(a, gathered),
+        ScalarExpr::Add { a, b } => {
+            let of_a = reads_within(a, gathered);
+            let of_b = reads_within(b, gathered);
+            both(of_a, of_b)
+        }
+        ScalarExpr::Mul { a, b } => {
+            let of_a = reads_within(a, gathered);
+            let of_b = reads_within(b, gathered);
+            both(of_a, of_b)
+        }
+        ScalarExpr::Least { a, b } => {
+            let of_a = reads_within(a, gathered);
+            let of_b = reads_within(b, gathered);
+            both(of_a, of_b)
+        }
+        ScalarExpr::Greatest { a, b } => {
+            let of_a = reads_within(a, gathered);
+            let of_b = reads_within(b, gathered);
+            both(of_a, of_b)
+        }
+        ScalarExpr::DivOr { a, b, otherwise } => {
+            let of_a = reads_within(a, gathered);
+            let of_b = reads_within(b, gathered);
+            let of_otherwise = reads_within(otherwise, gathered);
+            both(of_a, both(of_b, of_otherwise))
+        }
+        ScalarExpr::IfLe {
+            a,
+            b,
+            when_le,
+            otherwise,
+        } => {
+            let of_a = reads_within(a, gathered);
+            let of_b = reads_within(b, gathered);
+            let of_when = reads_within(when_le, gathered);
+            let of_otherwise = reads_within(otherwise, gathered);
+            both(both(of_a, of_b), both(of_when, of_otherwise))
+        }
+    }
+}
+
+/// A number slot gathers numbers that are there, and its expression reads only those.
+fn number_is_placed(slot: &NumberSlot, env: &[Counts]) -> bool {
+    let mut all = reads_within(&slot.expr, slot.inputs.len());
+    let mut i: usize = 0;
+    while i < slot.inputs.len() {
+        let placed = is_number(env, slot.inputs[i]);
+        all = both(all, placed);
+        i += 1;
+    }
+    all
+}
+
+fn optional_number_is_placed(slot: &Opt<NumberSlot>, env: &[Counts]) -> bool {
+    match slot {
+        Opt::None => true,
+        Opt::Some { value } => number_is_placed(value, env),
+    }
+}
+
+fn key_is_placed(key: &Key, env: &[Counts]) -> bool {
+    let mut all = is_key(env, key.first);
+    let mut i: usize = 0;
+    while i < key.more.len() {
+        let placed = is_key(env, key.more[i]);
+        all = both(all, placed);
+        i += 1;
+    }
+    let timed = optional_instant_is_placed(&key.at, env);
+    let numbered = optional_count_is_placed(&key.seq, env);
+    both(all, both(timed, numbered))
+}
+
+fn optional_instant_is_placed(at: &Opt<InstantAt>, env: &[Counts]) -> bool {
+    match at {
+        Opt::None => true,
+        Opt::Some { value } => is_instant(env, *value),
+    }
+}
+
+fn optional_count_is_placed(at: &Opt<CountAt>, env: &[Counts]) -> bool {
+    match at {
+        Opt::None => true,
+        Opt::Some { value } => is_count(env, *value),
+    }
+}
+
+/// A side's levels: the list is one the group has, and what is read at each element is placed
+/// from the element's group.
+fn levels_are_placed(levels: &Levels, here: &Counted, env: &[Counts]) -> bool {
+    if levels.list < here.lists.len() {
+        let inner = enclosed(env, here.lists[levels.list].own);
+        let when = condition_is_placed(&levels.when, &inner);
+        let price = number_is_placed(&levels.each.price, &inner);
+        let qty = number_is_placed(&levels.each.qty, &inner);
+        both(when, both(price, qty))
+    } else {
+        false
+    }
+}
+
+fn legs_are_placed(legs: &Legs, here: &Counted, env: &[Counts]) -> bool {
+    if legs.list < here.lists.len() {
+        let inner = enclosed(env, here.lists[legs.list].own);
+        let instrument = name_is_placed(&legs.each.instrument, &inner);
+        let signed_qty = number_is_placed(&legs.each.signed_qty, &inner);
+        let price = optional_number_is_placed(&legs.each.price, &inner);
+        both(instrument, both(signed_qty, price))
+    } else {
+        false
+    }
+}
+
+fn optional_legs_are_placed(legs: &Opt<Legs>, here: &Counted, env: &[Counts]) -> bool {
+    match legs {
+        Opt::None => true,
+        Opt::Some { value } => legs_are_placed(value, here, env),
+    }
+}
+
+fn venue_entry_is_placed(entry: &VenueTemplate, here: &Counted, env: &[Counts]) -> bool {
+    match entry {
+        VenueTemplate::BookSnapshot {
+            protocol,
+            bids,
+            asks,
+        } => {
+            let named = name_is_placed(protocol, env);
+            let of_bids = levels_are_placed(bids, here, env);
+            let of_asks = levels_are_placed(asks, here, env);
+            both(named, both(of_bids, of_asks))
+        }
+        VenueTemplate::LevelNow {
+            protocol,
+            side,
+            price,
+            qty,
+        } => {
+            let named = both(name_is_placed(protocol, env), side_is_placed(side, env));
+            let numbered = both(number_is_placed(price, env), number_is_placed(qty, env));
+            both(named, numbered)
+        }
+        VenueTemplate::LevelChange {
+            protocol,
+            side,
+            price,
+            by,
+        } => {
+            let named = both(name_is_placed(protocol, env), side_is_placed(side, env));
+            let numbered = both(number_is_placed(price, env), number_is_placed(by, env));
+            both(named, numbered)
+        }
+        VenueTemplate::RowInserted {
+            protocol,
+            side,
+            position,
+            price,
+            qty,
+        } => {
+            let named = both(name_is_placed(protocol, env), side_is_placed(side, env));
+            let ranked = count_is_placed(position, env);
+            let numbered = both(number_is_placed(price, env), number_is_placed(qty, env));
+            both(named, both(ranked, numbered))
+        }
+        VenueTemplate::RowUpdated {
+            protocol,
+            side,
+            position,
+            price,
+            qty,
+        } => {
+            let named = both(name_is_placed(protocol, env), side_is_placed(side, env));
+            let ranked = count_is_placed(position, env);
+            let numbered = both(number_is_placed(price, env), number_is_placed(qty, env));
+            both(named, both(ranked, numbered))
+        }
+        VenueTemplate::RowDeleted {
+            protocol,
+            side,
+            position,
+        } => {
+            let named = both(name_is_placed(protocol, env), side_is_placed(side, env));
+            let ranked = count_is_placed(position, env);
+            both(named, ranked)
+        }
+        VenueTemplate::Trade {
+            protocol,
+            trade_id,
+            aggressor_side,
+            price,
+            qty,
+            legs,
+        } => {
+            let named = both(name_is_placed(protocol, env), code_is_placed(trade_id, env));
+            let sided = side_is_placed(aggressor_side, env);
+            let numbered = both(number_is_placed(price, env), number_is_placed(qty, env));
+            let with_legs = optional_legs_are_placed(legs, here, env);
+            both(both(named, sided), both(numbered, with_legs))
+        }
+    }
+}
+
+fn template_is_placed(written: &Template, here: &Counted, env: &[Counts]) -> bool {
+    match written {
+        Template::Venue { listing, entry } => {
+            let named = name_is_placed(listing, env);
+            let filled = venue_entry_is_placed(entry, here, env);
+            both(named, filled)
+        }
+    }
+}
+
+/// An output, in the group its scope's chain leads to: everything it reads is a place.
+fn output_reads_places(output: &Output, here: &Counted, env: &[Counts]) -> bool {
+    let when = condition_is_placed(&output.condition, env);
+    let keyed = key_is_placed(&output.key, env);
+    let timed = optional_instant_is_placed(&output.valid, env);
+    let filled = template_is_placed(&output.written, here, env);
+    both(both(when, keyed), both(timed, filled))
+}
+
+/// An output's scope is followed from `here`, a list at a time, and the output is sound in the
+/// group the chain ends at. A link that is no list of its group is no scope.
+fn output_is_sound(output: &Output, depth: usize, here: &Counted, env: Vec<Counts>) -> bool {
+    if depth < output.scope.len() {
+        let list = output.scope[depth];
+        if list < here.lists.len() {
+            let inner = enclosed(&env, here.lists[list].own);
+            output_is_sound(output, depth + 1, &here.lists[list], inner)
+        } else {
+            false
+        }
+    } else {
+        output_reads_places(output, here, &env)
+    }
+}
+
+fn outputs_are_sound(outputs: &[Output], root: &Counted) -> bool {
+    let mut all = true;
+    let mut i: usize = 0;
+    while i < outputs.len() {
+        let around: Vec<Counts> = Vec::new();
+        let sound = output_is_sound(&outputs[i], 0, root, enclosed(&around, root.own));
+        all = both(all, sound);
+        i += 1;
+    }
+    all
+}
+
 /// A description as a row, where it is one.
 pub fn compile(written: Description) -> Option<Row> {
     let around: Vec<Counts> = Vec::new();
-    if group_is_sound(&written.message, counts_of(&written.message), &around) {
+    let own = counts_of(&written.message);
+    let shaped = group_is_sound(&written.message, own, &around);
+    let root = tree_of(&written.message, own);
+    let given = outputs_are_sound(&written.outputs, &root);
+    if both(shaped, given) {
         Some(Row { written })
     } else {
         None
@@ -692,6 +1135,7 @@ mod tests {
     fn described(shape: Shape, instants: Vec<Instant>) -> Description {
         Description {
             message: Group { shape, instants },
+            outputs: Vec::new(),
         }
     }
 

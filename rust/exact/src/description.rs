@@ -54,6 +54,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use crate::amount::ScalarExpr;
 use crate::decimal::Exponents;
 use crate::history::{FixBasis, Side};
 use crate::instant::{Offset, Precision};
@@ -200,6 +201,219 @@ pub struct Group {
 pub struct Description {
     /// The message, whole: its shape, and the instants made of what the shape binds.
     pub message: Group,
+    /// What a message of this kind establishes.
+    pub outputs: Vec<Output>,
+}
+
+// What a message establishes.
+//
+// An output is given once for each group of its scope: the root's, or each element's of a list
+// (or each member's of a map) reached from the root by a chain of lists. Its places are read
+// from that group, `out` counting outward from it. It is given at a group where its condition
+// holds and every binding its key, its names and its slots that are not optional read is said.
+// That need is not written a second time as a condition: it is what the output reads.
+
+/// A place of any type, for asking whether its binding was said.
+#[derive(Clone, Copy)]
+pub enum Place {
+    Key { at: KeyAt },
+    Number { at: NumberAt },
+    Count { at: CountAt },
+    Text { at: TextAt },
+    Flag { at: FlagAt },
+    Side { at: SideAt },
+    Basis { at: BasisAt },
+    Direction { at: DirectionAt },
+    Digest { at: DigestAt },
+    Instant { at: InstantAt },
+}
+
+/// When an output is given, beside what it needs being said. A test of what a binding gives
+/// is false where the binding is not said.
+pub enum Condition {
+    Always,
+    Said {
+        place: Place,
+    },
+    NotSaid {
+        place: Place,
+    },
+    IsSide {
+        side: SideAt,
+        is: Side,
+    },
+    IsFlag {
+        flag: FlagAt,
+        is: bool,
+    },
+    IsBasis {
+        basis: BasisAt,
+        is: FixBasis,
+    },
+    IsDirection {
+        direction: DirectionAt,
+        is: Direction,
+    },
+    IsCount {
+        count: CountAt,
+        is: Mag,
+    },
+    /// The key binding gives this code, in the binding's own registry.
+    IsCode {
+        key: KeyAt,
+        is: Text,
+    },
+    Both {
+        left: Box<Condition>,
+        right: Box<Condition>,
+    },
+    Either {
+        left: Box<Condition>,
+        right: Box<Condition>,
+    },
+}
+
+/// The key an entry is filed under: its writer's identifier for it, in a registry the row
+/// states, made of one or more key bindings (each one's bytes after their length, so that no
+/// two lists of parts make one identifier); and the instant and the sequence number the writer
+/// states with it, where it states them.
+pub struct Key {
+    pub registry: Text,
+    pub first: KeyAt,
+    pub more: Vec<KeyAt>,
+    pub at: Opt<InstantAt>,
+    pub seq: Opt<CountAt>,
+}
+
+/// What fills a name: a key binding, or a code the row states. The kind of thing named is the
+/// kind of the part being filled.
+pub enum NameSlot {
+    At { key: KeyAt },
+    Stated { code: Code },
+}
+
+/// What fills a number: an expression over number bindings. `Input { name: i }` is the binding
+/// at `inputs[i]`. A constant in the expression is a pure number, and a row states no quantity
+/// of its own: a number the frame does not carry is a term of something, and is read there.
+pub struct NumberSlot {
+    pub inputs: Vec<NumberAt>,
+    pub expr: ScalarExpr<usize>,
+}
+
+pub enum SideSlot {
+    At { side: SideAt },
+    Stated { side: Side },
+}
+
+pub enum CountSlot {
+    At { count: CountAt },
+    Stated { count: Mag },
+}
+
+/// What fills a reference to another entry by its writer's code.
+pub enum CodeSlot {
+    At { key: KeyAt },
+    Stated { code: Code },
+}
+
+/// A level of a book: a price and a quantity.
+pub struct LevelSlots {
+    pub price: NumberSlot,
+    pub qty: NumberSlot,
+}
+
+/// The levels of one side of a book: the elements of a list of the output's group at which
+/// `when` holds, each read as a level. Their places are read from the element's group, so the
+/// output's own group is one group outward there.
+pub struct Levels {
+    pub list: usize,
+    pub when: Condition,
+    pub each: LevelSlots,
+}
+
+/// What a leg of a trade delivered.
+pub struct LegSlots {
+    pub instrument: NameSlot,
+    pub signed_qty: NumberSlot,
+    pub price: Opt<NumberSlot>,
+}
+
+/// The legs of a trade or a fill: the elements of a list of the output's group, each a leg.
+pub struct Legs {
+    pub list: usize,
+    pub each: LegSlots,
+}
+
+/// A venue's entry for a listing, as slots: one for each of `history::VenueEntry`'s that a
+/// description can give so far.
+pub enum VenueTemplate {
+    BookSnapshot {
+        protocol: NameSlot,
+        bids: Levels,
+        asks: Levels,
+    },
+    LevelNow {
+        protocol: NameSlot,
+        side: SideSlot,
+        price: NumberSlot,
+        qty: NumberSlot,
+    },
+    LevelChange {
+        protocol: NameSlot,
+        side: SideSlot,
+        price: NumberSlot,
+        by: NumberSlot,
+    },
+    RowInserted {
+        protocol: NameSlot,
+        side: SideSlot,
+        position: CountSlot,
+        price: NumberSlot,
+        qty: NumberSlot,
+    },
+    RowUpdated {
+        protocol: NameSlot,
+        side: SideSlot,
+        position: CountSlot,
+        price: NumberSlot,
+        qty: NumberSlot,
+    },
+    RowDeleted {
+        protocol: NameSlot,
+        side: SideSlot,
+        position: CountSlot,
+    },
+    /// A trade printed. Where the row fills no legs, or the message does not say them, the
+    /// entry's legs are not said: that is not a trade of no legs.
+    Trade {
+        protocol: NameSlot,
+        trade_id: CodeSlot,
+        aggressor_side: SideSlot,
+        price: NumberSlot,
+        qty: NumberSlot,
+        legs: Opt<Legs>,
+    },
+}
+
+/// A mechanism and an entry of its kind, as slots: `history::Written`'s, for the mechanisms a
+/// description can write so far.
+pub enum Template {
+    Venue {
+        listing: NameSlot,
+        entry: VenueTemplate,
+    },
+}
+
+/// One thing a message of a kind establishes.
+pub struct Output {
+    /// The chain of lists from the root to the group this is given once for each of: each a
+    /// place among the lists of the group before it. Empty for the root.
+    pub scope: Vec<usize>,
+    pub condition: Condition,
+    pub key: Key,
+    /// The instant the entry is valid at, where the message says one.
+    pub valid: Opt<InstantAt>,
+    pub written: Template,
 }
 
 /// What a kind of message is, at one node of its frame.
