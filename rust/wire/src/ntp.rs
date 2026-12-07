@@ -75,6 +75,14 @@ pub enum Error {
     Tape(Shut),
     Io(io::Error),
     Protocol(String),
+    /// A failure (`recv` timeout, I/O error, or malformed server reply) occurring strictly AFTER
+    /// the client datagram was sent on the wire and recorded at `(stream_id, sent_seq)`.
+    AfterSend {
+        stream_id: StreamId,
+        sent_seq: Seq,
+        timed_out: bool,
+        reason: String,
+    },
 }
 
 impl fmt::Display for Error {
@@ -83,6 +91,16 @@ impl fmt::Display for Error {
             Error::Tape(shut) => write!(f, "tape shut: {shut}"),
             Error::Io(err) => write!(f, "ntp udp io error: {err}"),
             Error::Protocol(msg) => write!(f, "ntp protocol fault: {msg}"),
+            Error::AfterSend {
+                stream_id,
+                sent_seq,
+                timed_out,
+                reason,
+            } => write!(
+                f,
+                "ntp after-send fault (stream {}, sent_seq {}, timed_out={timed_out}): {reason}",
+                stream_id.0 .0, sent_seq.0
+            ),
         }
     }
 }
@@ -188,8 +206,18 @@ pub fn exchange(
     let n = match sock.recv(&mut recv_buf) {
         Ok(n) => n,
         Err(err) => {
-            let _ = stream.end(Why::Failed(format!("ntp recv: {err}")), clock());
-            return Err(Error::Io(err));
+            let timed_out = matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            );
+            let reason = format!("ntp recv: {err}");
+            let _ = stream.end(Why::Failed(reason.clone()), clock());
+            return Err(Error::AfterSend {
+                stream_id,
+                sent_seq,
+                timed_out,
+                reason,
+            });
         }
     };
     let received_at = clock();
@@ -209,7 +237,12 @@ pub fn exchange(
             received_at,
         )?;
         stream.end(Why::Failed(reason.clone()), clock())?;
-        return Err(Error::Protocol(reason));
+        return Err(Error::AfterSend {
+            stream_id,
+            sent_seq,
+            timed_out: false,
+            reason,
+        });
     }
 
     let reply_seq = stream.received(
@@ -243,7 +276,12 @@ pub fn exchange(
                 received_at,
             )?;
             stream.end(Why::Failed(reason.clone()), clock())?;
-            return Err(Error::Protocol(reason));
+            return Err(Error::AfterSend {
+                stream_id,
+                sent_seq,
+                timed_out: false,
+                reason,
+            });
         }
     };
 

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{Read as _, Write as _};
-use std::net::TcpListener;
+use std::net::{TcpListener, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -110,6 +110,9 @@ fn sample_plan(mark_every_ms: u64) -> CapturePlan {
             silence_timeout_ms: 5_000,
             refresh_every_secs: None,
             max_subjects_per_connection: None,
+            auth: None,
+            feed: None,
+            initial_subjects: Vec::new(),
         }],
     }
 }
@@ -602,6 +605,8 @@ fn act_before_bytes_with_blocked_periodic_mark_negative_control_and_crash_recove
         )
         .expect("sent frame");
     sup.register_opened_stream(stream_id, "loopback", "loopback/ws:test");
+    sup.register_sent_evidence(sent_seq, stream_id)
+        .expect("register sent");
     sup.record_handoff(
         &receipt,
         attempt_id,
@@ -995,6 +1000,7 @@ fn prefilter_continuity_catches_duplicate_plus_drop_balance() {
             used_field_dependencies: vec!["market_ticker".to_owned()],
             next_cursor: None,
             graph_deltas: Vec::new(),
+            ack_correlation_id: None,
         };
         let _ = ok_tracker.observe_and_decide(&proj, 100, &rule, None);
     }
@@ -1016,6 +1022,7 @@ fn prefilter_continuity_catches_duplicate_plus_drop_balance() {
             used_field_dependencies: vec!["market_ticker".to_owned()],
             next_cursor: None,
             graph_deltas: Vec::new(),
+            ack_correlation_id: None,
         };
         let _ = bad_tracker.observe_and_decide(&proj, 100, &rule, None);
     }
@@ -1035,6 +1042,7 @@ fn prefilter_continuity_catches_duplicate_plus_drop_balance() {
         used_field_dependencies: Vec::new(),
         next_cursor: None,
         graph_deltas: Vec::new(),
+        ack_correlation_id: None,
     };
     let _ = unreadable_tracker.observe_and_decide(&proj_unreadable, 32, &rule, None);
     assert!(!unreadable_tracker.is_strictly_contiguous());
@@ -1080,6 +1088,7 @@ impl FrameProjector for JsonTestProjector {
             used_field_dependencies: deps,
             next_cursor: None,
             graph_deltas: Vec::new(),
+            ack_correlation_id: None,
         }
     }
 
@@ -1804,6 +1813,7 @@ impl FrameProjector for PagedCatalogProjector {
             used_field_dependencies: Vec::new(),
             next_cursor,
             graph_deltas: deltas,
+            ack_correlation_id: None,
         }
     }
 
@@ -1872,6 +1882,9 @@ fn end_to_end_http1_paged_read_and_graph_delta_replay() {
         silence_timeout_ms: 5_000,
         refresh_every_secs: None,
         max_subjects_per_connection: None,
+        auth: None,
+        feed: None,
+        initial_subjects: Vec::new(),
     }];
     let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
 
@@ -2026,6 +2039,9 @@ fn sierra_296_paged_cursor_respects_stop_desk_and_window_allowance() {
             silence_timeout_ms: 5_000,
             refresh_every_secs: None,
             max_subjects_per_connection: None,
+            auth: None,
+            feed: None,
+            initial_subjects: Vec::new(),
         }];
         let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
 
@@ -2147,6 +2163,9 @@ fn sierra_296_paged_cursor_respects_stop_desk_and_window_allowance() {
             silence_timeout_ms: 5_000,
             refresh_every_secs: None,
             max_subjects_per_connection: None,
+            auth: None,
+            feed: None,
+            initial_subjects: Vec::new(),
         }];
         let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
 
@@ -2507,6 +2526,7 @@ impl FrameProjector for LineCountDocProjector {
             used_field_dependencies: Vec::new(),
             next_cursor: None,
             graph_deltas: deltas,
+            ack_correlation_id: None,
         }
     }
 
@@ -2563,10 +2583,27 @@ fn sierra_296_rejects_uncorrelated_seq0_discharge_and_incomplete_ftp_transfer() 
             IssueOutcome::RefusedLocalCapability { reason, .. } => panic!("refused: {reason}"),
         };
         let stream = receipt
-            .open("test", "test/ws", "ws", "wss://localhost/ws", clock())
+            .open(
+                "loopback",
+                "loopback/ws:test",
+                "ws",
+                "wss://localhost/ws",
+                clock(),
+            )
             .expect("open stream");
         let stream_id = stream.name();
-        sup.register_opened_stream(stream_id, "test", "test/ws");
+        let sent_seq = stream
+            .sent(
+                Frame {
+                    kind: 0,
+                    bytes: b"{\"id\":1,\"cmd\":\"subscribe\"}".to_vec(),
+                },
+                clock(),
+            )
+            .expect("sent subscribe");
+        sup.register_opened_stream(stream_id, "loopback", "loopback/ws:test");
+        sup.register_sent_evidence(sent_seq, stream_id)
+            .expect("reg sent");
         sup.record_handoff(
             &receipt,
             a1,
@@ -2735,6 +2772,9 @@ fn sierra_296_rejects_uncorrelated_seq0_discharge_and_incomplete_ftp_transfer() 
             silence_timeout_ms: 5_000,
             refresh_every_secs: None,
             max_subjects_per_connection: None,
+            auth: None,
+            feed: None,
+            initial_subjects: Vec::new(),
         }];
         let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
         let runtime = RecordRuntime {
@@ -2796,6 +2836,9 @@ fn sierra_296_rejects_uncorrelated_seq0_discharge_and_incomplete_ftp_transfer() 
             silence_timeout_ms: 5_000,
             refresh_every_secs: None,
             max_subjects_per_connection: None,
+            auth: None,
+            feed: None,
+            initial_subjects: Vec::new(),
         }];
         let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
         let runtime = RecordRuntime {
@@ -2827,4 +2870,266 @@ fn sierra_296_rejects_uncorrelated_seq0_discharge_and_incomplete_ftp_transfer() 
         assert!(replay.mismatches.is_empty(), "{:?}", replay.mismatches);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+// =================================================================================================
+// 17. Stale applied_cut surplus issuance + allowance violation + NTP AfterSend + Timer resume
+// =================================================================================================
+
+#[test]
+fn sierra_44d_stale_applied_cut_surplus_continuation_and_allowance_violation() {
+    let dir = fresh_temp_dir("sierra44d-stale-cut");
+    let mut plan = sample_plan(2_000);
+    plan.allowances = vec![AllowanceSpec {
+        key: "test_ws".to_owned(),
+        max_concurrent: 2,
+        max_per_window: 2,
+        window_ms: 60_000,
+    }];
+    let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+    let clock = fixed_clock(900_000);
+    let (tape, _) = receipt::open(
+        &dir,
+        &plan.tape.to_receipt_settings(0),
+        this_run::run().expect("run"),
+        clock.clone(),
+    )
+    .expect("open");
+    let receipt = tape.receipt();
+    let policy = PlanPolicy::new(plan.clone());
+    let mut sup = Supervisor::new(plan.clone(), plan_digest).expect("sup");
+    sup.state_plan(&receipt, plan_bytes, clock()).expect("plan");
+
+    // 1. Valid startup act (`applied_cut = Seq(2)`).
+    let _ = sup
+        .evaluate_and_issue(&receipt, &policy, Trigger::Startup, clock())
+        .expect("startup")
+        .expect("issued");
+    let valid_startup_act = sup.attempts().get(&1).expect("a1").act.clone();
+
+    // 2. Valid StopDesk (`Shutdown`).
+    let _ = sup
+        .evaluate_and_issue(&receipt, &policy, Trigger::Shutdown, clock())
+        .expect("shutdown")
+        .expect("stop");
+
+    // 3. Inject a surplus duplicate act AFTER StopDesk reusing the earlier pre-stop `applied_cut`
+    //    and trace! Single-pass replay MUST catch `StaleAppliedCut`!
+    let mut surplus = valid_startup_act;
+    surplus.attempt_id = 99;
+    receipt
+        .state(CHANNEL_ACT, surplus.encode(), clock())
+        .expect("inject surplus act");
+    tape.close().expect("close");
+
+    let report = replay_verify(&dir, &policy).expect("replay");
+    assert!(
+        report
+            .mismatches
+            .iter()
+            .any(|m| matches!(m, ReplayMismatch::StaleAppliedCut { attempt_id: 99, .. })),
+        "expected StaleAppliedCut on surplus post-stop act, got {:?}",
+        report.mismatches
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sierra_44d_ntp_after_send_timeout_preserves_unresolved_effect() {
+    let dir = fresh_temp_dir("sierra44d-ntp-timeout");
+    let silent_udp = UdpSocket::bind("127.0.0.1:0").expect("bind silent udp");
+    let udp_addr = silent_udp.local_addr().expect("udp addr");
+    silent_udp
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("timeout");
+
+    let got_48_bytes = Arc::new(AtomicBool::new(false));
+    let got_s = got_48_bytes.clone();
+    let peer = thread::spawn(move || {
+        let mut buf = [0u8; 64];
+        if let Ok((n, _src)) = silent_udp.recv_from(&mut buf) {
+            if n == 48 {
+                got_s.store(true, Ordering::SeqCst);
+            }
+        }
+        // Intentionally send ZERO reply so NTP times out strictly AFTER witnessed UDP send!
+    });
+
+    let mut plan = sample_plan(2_000);
+    plan.entries = vec![PlanEntry {
+        id: "ntp_silent".to_owned(),
+        origin: "loopback-ntp".to_owned(),
+        channel: "ntp/v4".to_owned(),
+        form: StreamForm::Document,
+        transport: TransportKind::NtpUdp,
+        endpoint: format!("ntp://{udp_addr}"),
+        connect_addr: udp_addr.to_string(),
+        server_name: "127.0.0.1".to_owned(),
+        allowance_key: "test_ws".to_owned(),
+        authority: EntryAuthority::ReadOnly {
+            account: "public".to_owned(),
+        },
+        root_rule: RootRule::Whole,
+        silence_timeout_ms: 120,
+        refresh_every_secs: None,
+        max_subjects_per_connection: None,
+        auth: None,
+        feed: None,
+        initial_subjects: Vec::new(),
+    }];
+    let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+    let runtime = RecordRuntime {
+        trust: TrustStore::webpki_mozilla(),
+        clock: Arc::new(this_run::now),
+        max_duration: Some(Duration::from_millis(320)),
+        disk_probe: Box::new(|path, guard| {
+            Ok(HostReadingStatement {
+                volume_path: path.display().to_string(),
+                free_bytes: 10_000_000_000,
+                floor_bytes: guard.free_floor_bytes,
+                margin_bytes: guard.margin_bytes,
+                decision: HostDiskDecision::Continue,
+            })
+        }),
+        projector_factory: Box::new(desk::capture::grammars::projector_for_entry),
+    };
+
+    let _ = run_record_session(plan.clone(), plan_bytes, plan_digest, &dir, runtime).expect("run");
+    peer.join().expect("udp peer");
+    assert!(
+        got_48_bytes.load(Ordering::SeqCst),
+        "UDP peer must have received the 48-byte NTP request"
+    );
+
+    let recovered = Supervisor::recover_from_tape(&dir).expect("recover ntp timeout");
+    let ntp_attempt = recovered
+        .attempts()
+        .values()
+        .find(|a| matches!(a.act.intent, ActIntent::NtpSync { .. }))
+        .expect("ntp attempt");
+    assert!(
+        matches!(
+            ntp_attempt.handoff.as_ref().map(|h| &h.result),
+            Some(HandoffResult::AcceptedByTransport { .. })
+        ),
+        "witnessed UDP send MUST record AcceptedByTransport"
+    );
+    assert!(
+        matches!(
+            ntp_attempt.outcome.as_ref().map(|o| &o.outcome),
+            Some(OutcomeKind::TimedOut { .. })
+        ),
+        "post-send NTP timeout MUST record TimedOut, never ConnectFailed"
+    );
+    assert!(
+        ntp_attempt.unresolved_external_effect,
+        "post-send NTP timeout MUST preserve unresolved_external_effect = true"
+    );
+
+    let replay = replay_verify(&dir, &PlanPolicy::new(plan)).expect("replay ntp timeout");
+    assert!(replay.mismatches.is_empty(), "{:?}", replay.mismatches);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sierra_44d_timer_resumes_parked_cursor_after_allowance_window() {
+    let dir = fresh_temp_dir("sierra44d-timer-resume");
+    let (server_cfg, trust) = generate_self_signed_tls();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("addr");
+
+    let pages_served = Arc::new(AtomicU64::new(0));
+    let pages_s = pages_served.clone();
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            let (tcp, _) = listener.accept().expect("accept");
+            let conn = ServerConnection::new(server_cfg.clone()).expect("tls");
+            let mut tls = rustls::StreamOwned::new(conn, tcp);
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 2048];
+            while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tls.read(&mut tmp).expect("read req");
+                assert!(n > 0);
+                req_buf.extend_from_slice(&tmp[..n]);
+            }
+            let req_str = String::from_utf8(req_buf).expect("utf8");
+            let first = req_str.lines().next().expect("line");
+            let body = if first.contains("/page1") {
+                r#"{"node":"RESUMED_PAGE_1","next":"/page2"}"#
+            } else {
+                r#"{"node":"RESUMED_PAGE_2","next":null}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            tls.write_all(resp.as_bytes()).expect("write");
+            tls.flush().expect("flush");
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+            pages_s.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let mut plan = sample_plan(2_000);
+    // max_per_window=1 over 80ms: Page 1 exhausts window, parks cursor; Timer resumes Page 2!
+    plan.allowances = vec![AllowanceSpec {
+        key: "fast_window".to_owned(),
+        max_concurrent: 1,
+        max_per_window: 1,
+        window_ms: 80,
+    }];
+    plan.entries = vec![PlanEntry {
+        id: "catalog_resumable".to_owned(),
+        origin: "loopback".to_owned(),
+        channel: "loopback/rest:markets".to_owned(),
+        form: StreamForm::PagedRead,
+        transport: TransportKind::Http1Tls,
+        endpoint: format!("https://localhost:{}/page1", addr.port()),
+        connect_addr: addr.to_string(),
+        server_name: "localhost".to_owned(),
+        allowance_key: "fast_window".to_owned(),
+        authority: EntryAuthority::ReadOnly {
+            account: "public".to_owned(),
+        },
+        root_rule: RootRule::Whole,
+        silence_timeout_ms: 5_000,
+        refresh_every_secs: None,
+        max_subjects_per_connection: None,
+        auth: None,
+        feed: None,
+        initial_subjects: Vec::new(),
+    }];
+    let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+    let runtime = RecordRuntime {
+        trust,
+        clock: Arc::new(this_run::now),
+        max_duration: Some(Duration::from_millis(450)),
+        disk_probe: Box::new(|path, guard| {
+            Ok(HostReadingStatement {
+                volume_path: path.display().to_string(),
+                free_bytes: 10_000_000_000,
+                floor_bytes: guard.free_floor_bytes,
+                margin_bytes: guard.margin_bytes,
+                decision: HostDiskDecision::Continue,
+            })
+        }),
+        projector_factory: Box::new(|_| Ok(Box::new(PagedCatalogProjector))),
+    };
+
+    let _ = run_record_session(plan.clone(), plan_bytes, plan_digest, &dir, runtime).expect("run");
+    server.join().expect("server");
+    assert_eq!(pages_served.load(Ordering::SeqCst), 2);
+
+    let recovered = Supervisor::recover_from_tape(&dir).expect("recover");
+    assert!(recovered.graph().has_node("RESUMED_PAGE_1"));
+    assert!(recovered.graph().has_node("RESUMED_PAGE_2"));
+    assert!(recovered.pending_cursor("catalog_resumable").is_none());
+
+    let replay = replay_verify(&dir, &PlanPolicy::new(plan)).expect("replay timer resume");
+    assert!(replay.mismatches.is_empty(), "{:?}", replay.mismatches);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

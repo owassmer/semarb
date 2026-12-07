@@ -132,6 +132,29 @@ pub struct DiskGuard {
     pub check_every_ms: u64,
 }
 
+/// Orthogonal authentication scheme declared in plan data (zero venue names, zero secret bytes).
+/// Any lawful venue or source speaking one of these schemes authenticates purely through plan data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "scheme", rename_all = "snake_case")]
+pub enum AuthSpec {
+    /// Signed `"{timestamp_ms}{METHOD}{clean_path}"` request headers (RSA-PSS-SHA256 or Ed25519).
+    /// Secret material is loaded exclusively inside the credential boundary from the named env vars.
+    TimestampMethodPath {
+        key_id_env: String,
+        secret_env: String,
+        #[serde(default)]
+        secret_path_env: Option<String>,
+        key_header: String,
+        timestamp_header: String,
+        signature_header: String,
+    },
+    /// Short-lived ES256/EdDSA JWT Bearer token (e.g., CDP-style REST/WS authentication).
+    JwtBearer {
+        key_name_env: String,
+        private_key_env: String,
+    },
+}
+
 /// One configured acquisition entry in the plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -150,6 +173,17 @@ pub struct PlanEntry {
     pub silence_timeout_ms: u64,
     pub refresh_every_secs: Option<u64>,
     pub max_subjects_per_connection: Option<usize>,
+    /// Orthogonal authentication scheme (env-var references only; never holds secret bytes).
+    #[serde(default)]
+    pub auth: Option<AuthSpec>,
+    /// Optional grammar-native feed/channel selector issued on stream connect (e.g.,
+    /// `"market_lifecycle_v2"`, `"cfbenchmarks_value_5hz"`, `"rfq"`, `"trades"`, `"heartbeats"`,
+    /// `"ticker_batch"`, `"level2"`, `"start_api"`).
+    #[serde(default)]
+    pub feed: Option<String>,
+    /// Optional initial subjects/instruments for the entry's opening subscription.
+    #[serde(default)]
+    pub initial_subjects: Vec<String>,
 }
 
 /// Top-level versioned capture plan.
@@ -274,6 +308,41 @@ impl CapturePlan {
                     "entry {:?} silence_timeout_ms must be > 0",
                     entry.id
                 )));
+            }
+            if let Some(auth) = &entry.auth {
+                match auth {
+                    AuthSpec::TimestampMethodPath {
+                        key_id_env,
+                        secret_env,
+                        key_header,
+                        timestamp_header,
+                        signature_header,
+                        ..
+                    } => {
+                        if key_id_env.trim().is_empty()
+                            || secret_env.trim().is_empty()
+                            || key_header.trim().is_empty()
+                            || timestamp_header.trim().is_empty()
+                            || signature_header.trim().is_empty()
+                        {
+                            return Err(PlanError(format!(
+                                "entry {:?} TimestampMethodPath auth requires non-empty env and header names",
+                                entry.id
+                            )));
+                        }
+                    }
+                    AuthSpec::JwtBearer {
+                        key_name_env,
+                        private_key_env,
+                    } => {
+                        if key_name_env.trim().is_empty() || private_key_env.trim().is_empty() {
+                            return Err(PlanError(format!(
+                                "entry {:?} JwtBearer auth requires non-empty env names",
+                                entry.id
+                            )));
+                        }
+                    }
+                }
             }
             match &entry.root_rule {
                 RootRule::Whole => {}

@@ -51,6 +51,9 @@ pub struct FrameProjection {
     pub used_field_dependencies: Vec<String>,
     pub next_cursor: Option<String>,
     pub graph_deltas: Vec<GraphDelta>,
+    /// Protocol request-acknowledgement correlation identifier when this unit settles an outbound
+    /// request (e.g. Kalshi `id`, PMUS `request_id`, Coinbase `subscriptions`, IBKR `req_id`).
+    pub ack_correlation_id: Option<String>,
 }
 
 impl FrameProjection {
@@ -62,6 +65,7 @@ impl FrameProjection {
             used_field_dependencies: Vec::new(),
             next_cursor: None,
             graph_deltas: Vec::new(),
+            ack_correlation_id: None,
         }
     }
 }
@@ -154,6 +158,19 @@ pub trait FrameProjector: Send {
 
     /// Encode an authorized supervisor [`ActIntent`] into outbound transport bytes.
     fn encode_intent(&mut self, intent: &ActIntent) -> Result<Option<OutboundPayload>, String>;
+
+    /// Encode an authorized [`ActIntent`] together with its optional protocol request correlation
+    /// identifier (e.g. Kalshi `id`, PMUS `request_id`, IBKR `req_id`) so an inbound origin reply
+    /// settles strictly the matching request attempt.
+    fn encode_intent_correlated(
+        &mut self,
+        intent: &ActIntent,
+    ) -> Result<Option<(OutboundPayload, Option<String>)>, String> {
+        match self.encode_intent(intent)? {
+            Some(payload) => Ok(Some((payload, None))),
+            None => Ok(None),
+        }
+    }
 }
 
 /// Default zero-interpretation pass-through projector: treats every unit as whole/unsequenced
@@ -503,6 +520,7 @@ pub fn run_ws_stream(
     });
 
     let mut tracker = PreFilterTracker::new();
+    let mut pending_ws_requests: BTreeMap<String, u64> = BTreeMap::new();
     let silence_limit = Duration::from_millis(cfg.entry.silence_timeout_ms);
     let mut last_inbound = Instant::now();
 
@@ -515,6 +533,7 @@ pub fn run_ws_stream(
             &commands,
             &events,
             &mut *projector,
+            &mut pending_ws_requests,
             &clock,
         ) {
             CommandLoop::Continue => {}
@@ -621,11 +640,15 @@ pub fn run_ws_stream(
         // 3. Read one unit through `recv_filtered` so pre-filter continuity is tracked BEFORE
         //    passing over out-of-class data payloads while keeping 100% of control frames & faults.
         let mut pending_deltas: Vec<GraphDelta> = Vec::new();
+        let mut pending_ack_corr: Option<String> = None;
         let recv_res = conn.recv_filtered(|msg| match msg {
             Message::Text(text) => {
                 let proj = projector.project_bytes(text.as_bytes());
                 if !proj.graph_deltas.is_empty() {
                     pending_deltas.extend(proj.graph_deltas.clone());
+                }
+                if proj.ack_correlation_id.is_some() {
+                    pending_ack_corr = proj.ack_correlation_id.clone();
                 }
                 tracker.observe_and_decide(&proj, text.len(), &cfg.entry.root_rule, None)
             }
@@ -633,6 +656,9 @@ pub fn run_ws_stream(
                 let proj = projector.project_bytes(bytes);
                 if !proj.graph_deltas.is_empty() {
                     pending_deltas.extend(proj.graph_deltas.clone());
+                }
+                if proj.ack_correlation_id.is_some() {
+                    pending_ack_corr = proj.ack_correlation_id.clone();
                 }
                 tracker.observe_and_decide(&proj, bytes.len(), &cfg.entry.root_rule, None)
             }
@@ -642,13 +668,27 @@ pub fn run_ws_stream(
         match recv_res {
             Ok(FilteredDelivery::Kept(delivered)) => {
                 last_inbound = Instant::now();
+                let source_seq_opt = conn.last_received_seq();
                 if !pending_deltas.is_empty() {
-                    if let Some(source_seq) = conn.last_received_seq() {
+                    if let Some(source_seq) = source_seq_opt {
                         let _ = events.send(StreamEvent::GraphDeltas {
                             entry_id: entry_id.clone(),
                             stream_id,
                             source_seq,
                             deltas: pending_deltas,
+                            at: delivered.at,
+                        });
+                    }
+                }
+                // Match inbound protocol acknowledgement strictly against the pending outbound
+                // request carrying that exact correlation ID (never settling another attempt!).
+                if let (Some(corr), Some(ack_seq)) = (pending_ack_corr, source_seq_opt) {
+                    if let Some(settled_attempt) = pending_ws_requests.remove(&corr) {
+                        let _ = events.send(StreamEvent::Outcome {
+                            entry_id: entry_id.clone(),
+                            attempt_id: settled_attempt,
+                            stream: Some(stream_id),
+                            outcome: OutcomeKind::SettledByOrigin { ack_seq },
                             at: delivered.at,
                         });
                     }
@@ -746,6 +786,7 @@ enum CommandLoop {
     TransportFailed(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drain_ws_commands(
     entry_id: &str,
     stream_id: StreamId,
@@ -753,6 +794,7 @@ fn drain_ws_commands(
     commands: &Receiver<StreamCommand>,
     events: &Sender<StreamEvent>,
     projector: &mut dyn FrameProjector,
+    pending_ws_requests: &mut BTreeMap<String, u64>,
     clock: &Clock,
 ) -> CommandLoop {
     loop {
@@ -761,8 +803,8 @@ fn drain_ws_commands(
                 return CommandLoop::StopDesk { attempt_id, reason };
             }
             Ok(StreamCommand::SendAuthorized { attempt_id, intent }) => {
-                let encoded = match projector.encode_intent(&intent) {
-                    Ok(Some(payload)) => payload,
+                let (encoded, correlation_id) = match projector.encode_intent_correlated(&intent) {
+                    Ok(Some(pair)) => pair,
                     Ok(None) => continue,
                     Err(reason) => {
                         let _ = events.send(StreamEvent::Handoff {
@@ -797,10 +839,22 @@ fn drain_ws_commands(
                 };
                 match send_res {
                     Ok(at) => {
-                        let sent_seq = match conn.last_sent_seq() {
-                            Some(seq) => seq,
-                            None => Seq(stream_id.0 .0),
+                        let Some(sent_seq) = conn.last_sent_seq() else {
+                            let _ = events.send(StreamEvent::Handoff {
+                                entry_id: entry_id.to_owned(),
+                                attempt_id,
+                                stream: Some(stream_id),
+                                result: HandoffResult::IndeterminateTransport {
+                                    reason: "ws send returned without witnessed sent_seq"
+                                        .to_owned(),
+                                },
+                                at,
+                            });
+                            continue;
                         };
+                        if let Some(corr) = correlation_id {
+                            pending_ws_requests.insert(corr, attempt_id);
+                        }
                         let _ = events.send(StreamEvent::Handoff {
                             entry_id: entry_id.to_owned(),
                             attempt_id,
@@ -1159,25 +1213,16 @@ pub fn run_http1_read(
                 });
             };
             let _ = conn.close();
-            // RFC 9112 §6.3: ConnectionClose carries no completeness guarantee from the origin;
-            // only explicitly framed responses (`StatedLength`, `FinalChunk`, `NoBody`) discharge
-            // the attempt and permit body projection or cursor derivation.
-            let (handoff, outcome) = match &resp.body_end {
+            // RFC 9112 §6.3: the request itself was completely sent (`AcceptedByTransport`),
+            // while `ConnectionClose` carries no origin completeness guarantee for the response
+            // body — so only explicitly framed responses discharge the attempt and permit body
+            // projection or cursor derivation.
+            let handoff = HandoffResult::AcceptedByTransport { sent_seq };
+            let outcome = match &resp.body_end {
                 http1::BodyEnd::StatedLength(_)
                 | http1::BodyEnd::FinalChunk { .. }
-                | http1::BodyEnd::NoBody => (
-                    HandoffResult::AcceptedByTransport { sent_seq },
-                    OutcomeKind::SettledByOrigin { ack_seq },
-                ),
-                http1::BodyEnd::ConnectionClose { total_bytes } => (
-                    HandoffResult::Partial {
-                        bytes_written: *total_bytes,
-                        reason: format!(
-                            "http1 response ended by connection close without explicit framing ({total_bytes} bytes)"
-                        ),
-                    },
-                    OutcomeKind::StillOpen,
-                ),
+                | http1::BodyEnd::NoBody => OutcomeKind::SettledByOrigin { ack_seq },
+                http1::BodyEnd::ConnectionClose { .. } => OutcomeKind::StillOpen,
             };
             Ok(Http1ReadOk {
                 stream_id,

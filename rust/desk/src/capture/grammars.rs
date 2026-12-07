@@ -51,26 +51,36 @@ pub fn projector_for_entry(entry: &PlanEntry) -> Result<Box<dyn FrameProjector>,
         kalshi_ws_v2::GRAMMAR => Ok(Box::new(KalshiWsV2Projector::new(
             key_domain,
             entry.root_rule.clone(),
+            entry.feed.clone(),
         ))),
         kalshi_ws_sbe_v1::GRAMMAR => Ok(Box::new(KalshiWsSbeV1Projector::new(
             key_domain,
             entry.root_rule.clone(),
+            entry.feed.clone(),
         ))),
         kalshi_rest_v2::GRAMMAR => Ok(Box::new(KalshiRestV2Projector::new())),
-        pmus_ws_retail::GRAMMAR_MARKETS => {
-            Ok(Box::new(PmusWsRetailProjector::new(false, key_domain)))
-        }
-        pmus_ws_retail::GRAMMAR_PRIVATE => {
-            Ok(Box::new(PmusWsRetailProjector::new(true, key_domain)))
-        }
+        pmus_ws_retail::GRAMMAR_MARKETS => Ok(Box::new(PmusWsRetailProjector::new(
+            false,
+            key_domain,
+            entry.feed.clone(),
+        ))),
+        pmus_ws_retail::GRAMMAR_PRIVATE => Ok(Box::new(PmusWsRetailProjector::new(
+            true,
+            key_domain,
+            entry.feed.clone(),
+        ))),
         pmus_rest_retail::GRAMMAR => Ok(Box::new(PmusRestRetailProjector::new())),
-        ibkr_tws::GRAMMAR => Ok(Box::new(IbkrTwsProjector::new())),
-        coinbase_ws_advanced::GRAMMAR_PUBLIC => {
-            Ok(Box::new(CoinbaseWsProjector::new(false, key_domain)))
-        }
-        coinbase_ws_advanced::GRAMMAR_USER => {
-            Ok(Box::new(CoinbaseWsProjector::new(true, key_domain)))
-        }
+        ibkr_tws::GRAMMAR => Ok(Box::new(IbkrTwsProjector::new(entry.feed.clone()))),
+        coinbase_ws_advanced::GRAMMAR_PUBLIC => Ok(Box::new(CoinbaseWsProjector::new(
+            false,
+            key_domain,
+            entry.feed.clone(),
+        ))),
+        coinbase_ws_advanced::GRAMMAR_USER => Ok(Box::new(CoinbaseWsProjector::new(
+            true,
+            key_domain,
+            entry.feed.clone(),
+        ))),
         coinbase_rest_v3::GRAMMAR => Ok(Box::new(CoinbaseRestV3Projector::new())),
         catalog_sources::GRAMMAR_FORECASTEX_S3 => Ok(Box::new(ForecastExS3Projector::new())),
         catalog_sources::GRAMMAR_CME_FTP => Ok(Box::new(CmeFtpProjector::new())),
@@ -201,19 +211,112 @@ fn next_nonzero_id(counter: &mut u64) -> NonZeroU64 {
 pub struct KalshiWsV2Projector {
     key_domain: Option<String>,
     root_rule: RootRule,
+    feed: Option<String>,
     next_cmd_id: u64,
     active_sid: Option<u64>,
     deduper: DeltaDeduper,
 }
 
 impl KalshiWsV2Projector {
-    pub fn new(key_domain: Option<String>, root_rule: RootRule) -> Self {
+    pub fn new(key_domain: Option<String>, root_rule: RootRule, feed: Option<String>) -> Self {
         Self {
             key_domain,
             root_rule,
+            feed,
             next_cmd_id: 1,
             active_sid: None,
             deduper: DeltaDeduper::default(),
+        }
+    }
+
+    fn channel_spec_for(&self, subjects: &[String]) -> Result<kalshi_ws_v2::ChannelSpec, String> {
+        let opt_tickers = if subjects.is_empty() {
+            None
+        } else {
+            Some(subjects.to_vec())
+        };
+        let indices = if subjects.is_empty() {
+            kalshi_ws_v2::IndexSelection::All
+        } else {
+            kalshi_ws_v2::IndexSelection::Specific(subjects.to_vec())
+        };
+        let build_shard = |sf: u64, sk: u64| -> Result<kalshi_ws_v2::Shard, String> {
+            let f = u16::try_from(sf).map_err(|_| "shard_factor exceeds u16".to_owned())?;
+            let k = u16::try_from(sk).map_err(|_| "shard_key exceeds u16".to_owned())?;
+            kalshi_ws_v2::Shard::new(f, k).map_err(|err| err.to_string())
+        };
+        match self.feed.as_deref() {
+            Some("market_lifecycle_v2") => Ok(kalshi_ws_v2::ChannelSpec::MarketLifecycleV2),
+            Some("multivariate_market_lifecycle") => {
+                Ok(kalshi_ws_v2::ChannelSpec::MultivariateMarketLifecycle)
+            }
+            Some("cover_market_lifecycle") => Ok(kalshi_ws_v2::ChannelSpec::CoverMarketLifecycle),
+            Some("trade") => Ok(kalshi_ws_v2::ChannelSpec::Trade {
+                market_tickers: opt_tickers,
+            }),
+            Some("ticker") => Ok(kalshi_ws_v2::ChannelSpec::Ticker {
+                market_tickers: opt_tickers,
+                send_initial_snapshot: false,
+            }),
+            Some("cfbenchmarks_value") => {
+                Ok(kalshi_ws_v2::ChannelSpec::CfBenchmarksValue { indices })
+            }
+            Some("cfbenchmarks_value_5hz") => {
+                Ok(kalshi_ws_v2::ChannelSpec::CfBenchmarksValue5Hz { indices })
+            }
+            Some("communications") => {
+                let shard = match &self.root_rule {
+                    RootRule::OriginSharded {
+                        shard_factor,
+                        shard_key,
+                    } => Some(build_shard(*shard_factor, *shard_key)?),
+                    RootRule::Whole
+                    | RootRule::HashMod { .. }
+                    | RootRule::ChosenLegSet { .. }
+                    | RootRule::RotatingSlots { .. } => None,
+                };
+                Ok(kalshi_ws_v2::ChannelSpec::Communications {
+                    shard,
+                    user_filter: kalshi_ws_v2::UserFilter::AllUsers,
+                })
+            }
+            Some("orderbook_delta") => Ok(kalshi_ws_v2::ChannelSpec::OrderbookDelta {
+                market_tickers: subjects.to_vec(),
+                update_interval_ms: kalshi_ws_v2::UpdateIntervalMs::Ms100,
+            }),
+            Some("fill") => Ok(kalshi_ws_v2::ChannelSpec::Fill {
+                market_tickers: opt_tickers,
+            }),
+            Some("user_orders") => Ok(kalshi_ws_v2::ChannelSpec::UserOrders {
+                market_tickers: opt_tickers,
+            }),
+            Some("market_positions") => Ok(kalshi_ws_v2::ChannelSpec::MarketPositions {
+                market_tickers: opt_tickers,
+            }),
+            Some("order_group_updates") => Ok(kalshi_ws_v2::ChannelSpec::OrderGroupUpdates),
+            Some(other) => Err(format!("unknown Kalshi WS v2 feed {other:?}")),
+            None => match &self.root_rule {
+                RootRule::OriginSharded {
+                    shard_factor,
+                    shard_key,
+                } => Ok(kalshi_ws_v2::ChannelSpec::Communications {
+                    shard: Some(build_shard(*shard_factor, *shard_key)?),
+                    user_filter: kalshi_ws_v2::UserFilter::AllUsers,
+                }),
+                RootRule::Whole
+                | RootRule::HashMod { .. }
+                | RootRule::ChosenLegSet { .. }
+                | RootRule::RotatingSlots { .. } => {
+                    if subjects.is_empty() {
+                        Ok(kalshi_ws_v2::ChannelSpec::MarketLifecycleV2)
+                    } else {
+                        Ok(kalshi_ws_v2::ChannelSpec::OrderbookDelta {
+                            market_tickers: subjects.to_vec(),
+                            update_interval_ms: kalshi_ws_v2::UpdateIntervalMs::Ms100,
+                        })
+                    }
+                }
+            },
         }
     }
 }
@@ -227,6 +330,38 @@ impl FrameProjector for KalshiWsV2Projector {
                         self.active_sid = Some(sid);
                     }
                 }
+                let ack_correlation_id = match &proj.kind {
+                    kalshi_ws_v2::MessageKind::Subscribed { cmd_id, .. }
+                    | kalshi_ws_v2::MessageKind::Unsubscribed { cmd_id }
+                    | kalshi_ws_v2::MessageKind::Ok { cmd_id }
+                    | kalshi_ws_v2::MessageKind::ListSubscriptions { cmd_id } => {
+                        cmd_id.map(|id| id.to_string())
+                    }
+                    kalshi_ws_v2::MessageKind::Error { .. }
+                    | kalshi_ws_v2::MessageKind::OrderbookSnapshot { .. }
+                    | kalshi_ws_v2::MessageKind::OrderbookDelta { .. }
+                    | kalshi_ws_v2::MessageKind::Trade { .. }
+                    | kalshi_ws_v2::MessageKind::Ticker
+                    | kalshi_ws_v2::MessageKind::MarketLifecycleV2 { .. }
+                    | kalshi_ws_v2::MessageKind::MultivariateMarketLifecycle { .. }
+                    | kalshi_ws_v2::MessageKind::CoverMarketLifecycle { .. }
+                    | kalshi_ws_v2::MessageKind::EventLifecycle
+                    | kalshi_ws_v2::MessageKind::MilestoneUpdated { .. }
+                    | kalshi_ws_v2::MessageKind::CfBenchmarksValue { .. }
+                    | kalshi_ws_v2::MessageKind::CfBenchmarksValue5Hz { .. }
+                    | kalshi_ws_v2::MessageKind::RfqCreated { .. }
+                    | kalshi_ws_v2::MessageKind::RfqDeleted { .. }
+                    | kalshi_ws_v2::MessageKind::RfqBatchCreated { .. }
+                    | kalshi_ws_v2::MessageKind::RfqBatchDeleted { .. }
+                    | kalshi_ws_v2::MessageKind::QuoteCreated { .. }
+                    | kalshi_ws_v2::MessageKind::QuoteAccepted { .. }
+                    | kalshi_ws_v2::MessageKind::QuoteExecuted { .. }
+                    | kalshi_ws_v2::MessageKind::QuoteDeleted { .. }
+                    | kalshi_ws_v2::MessageKind::Fill { .. }
+                    | kalshi_ws_v2::MessageKind::UserOrder { .. }
+                    | kalshi_ws_v2::MessageKind::MarketPosition
+                    | kalshi_ws_v2::MessageKind::OrderGroupUpdates => None,
+                };
                 let seq = match proj.seq {
                     Some(n) => SeqField::Number(n),
                     None => SeqField::Unsequenced,
@@ -269,6 +404,7 @@ impl FrameProjector for KalshiWsV2Projector {
                     used_field_dependencies: deps,
                     next_cursor: None,
                     graph_deltas,
+                    ack_correlation_id,
                 }
             }
             Err(Refusal::MissingField { field: "seq" })
@@ -279,6 +415,7 @@ impl FrameProjector for KalshiWsV2Projector {
                 used_field_dependencies: vec!["seq".to_owned()],
                 next_cursor: None,
                 graph_deltas: Vec::new(),
+                ack_correlation_id: None,
             },
             Err(_) => FrameProjection {
                 subscription_id: None,
@@ -287,15 +424,23 @@ impl FrameProjector for KalshiWsV2Projector {
                 used_field_dependencies: Vec::new(),
                 next_cursor: None,
                 graph_deltas: Vec::new(),
+                ack_correlation_id: None,
             },
         }
     }
 
     fn encode_intent(&mut self, intent: &ActIntent) -> Result<Option<OutboundPayload>, String> {
-        let req = match intent {
+        Ok(self.encode_intent_correlated(intent)?.map(|(p, _)| p))
+    }
+
+    fn encode_intent_correlated(
+        &mut self,
+        intent: &ActIntent,
+    ) -> Result<Option<(OutboundPayload, Option<String>)>, String> {
+        let (id, req) = match intent {
             ActIntent::Subscribe { subjects, .. } => {
                 let id = next_nonzero_id(&mut self.next_cmd_id);
-                if let Some(sid) = self.active_sid {
+                let req = if let Some(sid) = self.active_sid {
                     kalshi_ws_v2::Request::UpdateSubscription {
                         id,
                         sid,
@@ -304,46 +449,24 @@ impl FrameProjector for KalshiWsV2Projector {
                         },
                     }
                 } else {
-                    let channel = match &self.root_rule {
-                        RootRule::OriginSharded {
-                            shard_factor,
-                            shard_key,
-                        } => {
-                            let f = u16::try_from(*shard_factor)
-                                .map_err(|_| "shard_factor exceeds u16".to_owned())?;
-                            let k = u16::try_from(*shard_key)
-                                .map_err(|_| "shard_key exceeds u16".to_owned())?;
-                            let shard =
-                                kalshi_ws_v2::Shard::new(f, k).map_err(|err| err.to_string())?;
-                            kalshi_ws_v2::ChannelSpec::Communications {
-                                shard: Some(shard),
-                                user_filter: kalshi_ws_v2::UserFilter::AllUsers,
-                            }
-                        }
-                        RootRule::Whole
-                        | RootRule::HashMod { .. }
-                        | RootRule::ChosenLegSet { .. }
-                        | RootRule::RotatingSlots { .. } => {
-                            kalshi_ws_v2::ChannelSpec::OrderbookDelta {
-                                market_tickers: subjects.clone(),
-                                update_interval_ms: kalshi_ws_v2::UpdateIntervalMs::Ms100,
-                            }
-                        }
-                    };
+                    let channel = self.channel_spec_for(subjects)?;
                     kalshi_ws_v2::Request::Subscribe { id, channel }
-                }
+                };
+                (id, req)
             }
             ActIntent::Unsubscribe { subjects, .. } => {
                 let Some(sid) = self.active_sid else {
                     return Err("cannot delete_markets before Kalshi sid is established".to_owned());
                 };
-                kalshi_ws_v2::Request::UpdateSubscription {
-                    id: next_nonzero_id(&mut self.next_cmd_id),
+                let id = next_nonzero_id(&mut self.next_cmd_id);
+                let req = kalshi_ws_v2::Request::UpdateSubscription {
+                    id,
                     sid,
                     action: kalshi_ws_v2::UpdateAction::DeleteMarkets {
                         market_tickers: subjects.clone(),
                     },
-                }
+                };
+                (id, req)
             }
             ActIntent::OpenStream { .. }
             | ActIntent::RotateDepthSlot { .. }
@@ -355,7 +478,10 @@ impl FrameProjector for KalshiWsV2Projector {
         };
         let bytes = req.to_json_bytes().map_err(|err| err.to_string())?;
         let text = String::from_utf8(bytes).map_err(|err| err.to_string())?;
-        Ok(Some(OutboundPayload::WsText(text)))
+        Ok(Some((
+            OutboundPayload::WsText(text),
+            Some(id.get().to_string()),
+        )))
     }
 }
 
@@ -366,9 +492,9 @@ pub struct KalshiWsSbeV1Projector {
 }
 
 impl KalshiWsSbeV1Projector {
-    pub fn new(key_domain: Option<String>, root_rule: RootRule) -> Self {
+    pub fn new(key_domain: Option<String>, root_rule: RootRule, feed: Option<String>) -> Self {
         Self {
-            json_control: KalshiWsV2Projector::new(key_domain, root_rule),
+            json_control: KalshiWsV2Projector::new(key_domain, root_rule, feed),
         }
     }
 }
@@ -389,6 +515,7 @@ impl FrameProjector for KalshiWsSbeV1Projector {
                 used_field_dependencies: vec!["sbe.sid".to_owned(), "sbe.seq".to_owned()],
                 next_cursor: None,
                 graph_deltas: Vec::new(),
+                ack_correlation_id: None,
             },
             Err(_) => FrameProjection {
                 subscription_id: None,
@@ -397,12 +524,20 @@ impl FrameProjector for KalshiWsSbeV1Projector {
                 used_field_dependencies: vec!["sbe.header".to_owned()],
                 next_cursor: None,
                 graph_deltas: Vec::new(),
+                ack_correlation_id: None,
             },
         }
     }
 
     fn encode_intent(&mut self, intent: &ActIntent) -> Result<Option<OutboundPayload>, String> {
         self.json_control.encode_intent(intent)
+    }
+
+    fn encode_intent_correlated(
+        &mut self,
+        intent: &ActIntent,
+    ) -> Result<Option<(OutboundPayload, Option<String>)>, String> {
+        self.json_control.encode_intent_correlated(intent)
     }
 }
 
@@ -479,6 +614,7 @@ impl FrameProjector for KalshiRestV2Projector {
             used_field_dependencies: Vec::new(),
             next_cursor,
             graph_deltas,
+            ack_correlation_id: None,
         }
     }
 
@@ -492,15 +628,17 @@ impl FrameProjector for KalshiRestV2Projector {
 pub struct PmusWsRetailProjector {
     is_private: bool,
     key_domain: Option<String>,
+    feed: Option<String>,
     next_req_id: u64,
     deduper: DeltaDeduper,
 }
 
 impl PmusWsRetailProjector {
-    pub fn new(is_private: bool, key_domain: Option<String>) -> Self {
+    pub fn new(is_private: bool, key_domain: Option<String>, feed: Option<String>) -> Self {
         Self {
             is_private,
             key_domain,
+            feed,
             next_req_id: 1,
             deduper: DeltaDeduper::default(),
         }
@@ -543,6 +681,12 @@ impl FrameProjector for PmusWsRetailProjector {
                     Some(dom) => vec![dom.clone()],
                     None => Vec::new(),
                 };
+                let ack_correlation_id =
+                    if matches!(proj.kind, pmus_ws_retail::MessageKind::Error { .. }) {
+                        None
+                    } else {
+                        proj.request_id.clone()
+                    };
                 FrameProjection {
                     subscription_id: proj.request_id,
                     seq: SeqField::Unsequenced,
@@ -550,6 +694,7 @@ impl FrameProjector for PmusWsRetailProjector {
                     used_field_dependencies: deps,
                     next_cursor: None,
                     graph_deltas,
+                    ack_correlation_id,
                 }
             }
             Err(_) => FrameProjection::unsequenced_whole(),
@@ -557,14 +702,46 @@ impl FrameProjector for PmusWsRetailProjector {
     }
 
     fn encode_intent(&mut self, intent: &ActIntent) -> Result<Option<OutboundPayload>, String> {
-        let req = match intent {
+        Ok(self.encode_intent_correlated(intent)?.map(|(p, _)| p))
+    }
+
+    fn encode_intent_correlated(
+        &mut self,
+        intent: &ActIntent,
+    ) -> Result<Option<(OutboundPayload, Option<String>)>, String> {
+        let (corr_id, req) = match intent {
             ActIntent::Subscribe { subjects, .. } => {
                 let req_id = format!("req-{}", self.next_req_id);
                 self.next_req_id = self.next_req_id.checked_add(1).expect("req_id fits u64");
-                if self.is_private {
+                let req = if self.is_private {
+                    let opt_slugs = if subjects.is_empty() {
+                        None
+                    } else {
+                        Some(subjects.clone())
+                    };
+                    let subscription = match self.feed.as_deref() {
+                        None | Some("rfq") => pmus_ws_retail::PrivateSubscription::Rfq,
+                        Some("order") => pmus_ws_retail::PrivateSubscription::Order {
+                            market_slugs: opt_slugs,
+                        },
+                        Some("order_snapshot") => {
+                            pmus_ws_retail::PrivateSubscription::OrderSnapshot {
+                                market_slugs: opt_slugs,
+                            }
+                        }
+                        Some("position") => pmus_ws_retail::PrivateSubscription::Position {
+                            market_slugs: opt_slugs,
+                        },
+                        Some("account_balance") => {
+                            pmus_ws_retail::PrivateSubscription::AccountBalance
+                        }
+                        Some(other) => {
+                            return Err(format!("unknown PMUS private WS feed {other:?}"));
+                        }
+                    };
                     pmus_ws_retail::Request::SubscribePrivate {
-                        request_id: req_id,
-                        subscription: pmus_ws_retail::PrivateSubscription::Rfq,
+                        request_id: req_id.clone(),
+                        subscription,
                     }
                 } else {
                     let scope = if subjects.is_empty() {
@@ -572,21 +749,47 @@ impl FrameProjector for PmusWsRetailProjector {
                     } else {
                         pmus_ws_retail::MarketSlugScope::Explicit(subjects.clone())
                     };
+                    let opt_slugs = if subjects.is_empty() {
+                        None
+                    } else {
+                        Some(subjects.clone())
+                    };
+                    let subscription = match self.feed.as_deref() {
+                        Some("trade" | "trades") => {
+                            pmus_ws_retail::MarketsSubscription::Trade { slugs: opt_slugs }
+                        }
+                        Some("market_data_lite") => {
+                            pmus_ws_retail::MarketsSubscription::MarketDataLite {
+                                slugs: scope,
+                                responses_debounced: true,
+                            }
+                        }
+                        None | Some("market_data") => {
+                            pmus_ws_retail::MarketsSubscription::MarketData {
+                                slugs: scope,
+                                responses_debounced: true,
+                            }
+                        }
+                        Some(other) => {
+                            return Err(format!("unknown PMUS markets WS feed {other:?}"));
+                        }
+                    };
                     pmus_ws_retail::Request::SubscribeMarkets {
-                        request_id: req_id,
-                        subscription: pmus_ws_retail::MarketsSubscription::MarketData {
-                            slugs: scope,
-                            responses_debounced: true,
-                        },
+                        request_id: req_id.clone(),
+                        subscription,
                     }
-                }
+                };
+                (Some(req_id), req)
             }
             ActIntent::Unsubscribe { subjects, .. } => {
                 let req_id = match subjects.first() {
                     Some(id) => id.clone(),
                     None => return Err("PMUS unsubscribe requires request_id".to_owned()),
                 };
-                pmus_ws_retail::Request::Unsubscribe { request_id: req_id }
+                (
+                    Some(req_id.clone()),
+                    pmus_ws_retail::Request::Unsubscribe { request_id: req_id },
+                )
             }
             ActIntent::OpenStream { .. }
             | ActIntent::RotateDepthSlot { .. }
@@ -598,7 +801,7 @@ impl FrameProjector for PmusWsRetailProjector {
         };
         let bytes = req.to_json_bytes().map_err(|err| err.to_string())?;
         let text = String::from_utf8(bytes).map_err(|err| err.to_string())?;
-        Ok(Some(OutboundPayload::WsText(text)))
+        Ok(Some((OutboundPayload::WsText(text), corr_id)))
     }
 }
 
@@ -632,6 +835,7 @@ impl FrameProjector for PmusRestRetailProjector {
             used_field_dependencies: Vec::new(),
             next_cursor: None,
             graph_deltas,
+            ack_correlation_id: None,
         }
     }
 
@@ -642,15 +846,62 @@ impl FrameProjector for PmusRestRetailProjector {
 
 // --- 6. IBKR TWS API (`ibkr/tws-api`, v226..228 protobuf + v100..187 text) -----------------------
 
+/// Parse a canonical multi-asset IBKR contract descriptor with zero exchange narrowing:
+/// - `"conid:<id>@<exchange>"` (e.g. `"conid:751234567@FORECASTX"`, `"conid:495512552@CME"`)
+/// - `"<symbol>:<sec_type>:<exchange>:<currency>"` (e.g. `"XSP:OPT:SMART:USD"`, `"ZQ:FUT:CBOT:USD"`)
+/// - `"<con_id>"` (routes via `"SMART"`)
+pub fn parse_ibkr_contract_spec(raw: &str) -> ibkr_tws::ContractSpec {
+    if let Some(rest) = raw.strip_prefix("conid:") {
+        let (id_str, exch) = match rest.split_once('@') {
+            Some((id, ex)) => (id, Some(ex.to_owned())),
+            None => (rest, Some("SMART".to_owned())),
+        };
+        if let Ok(id) = id_str.parse::<i32>() {
+            return ibkr_tws::ContractSpec {
+                con_id: Some(id),
+                exchange: exch,
+                ..ibkr_tws::ContractSpec::default()
+            };
+        }
+    }
+    let parts: Vec<&str> = raw.split(':').collect();
+    if parts.len() == 4 {
+        return ibkr_tws::ContractSpec {
+            symbol: Some(parts[0].to_owned()),
+            sec_type: Some(parts[1].to_owned()),
+            exchange: Some(parts[2].to_owned()),
+            currency: Some(parts[3].to_owned()),
+            ..ibkr_tws::ContractSpec::default()
+        };
+    }
+    match raw.parse::<i32>() {
+        Ok(id) => ibkr_tws::ContractSpec {
+            con_id: Some(id),
+            exchange: Some("SMART".to_owned()),
+            ..ibkr_tws::ContractSpec::default()
+        },
+        Err(_) => ibkr_tws::ContractSpec {
+            symbol: Some(raw.to_owned()),
+            exchange: Some("SMART".to_owned()),
+            currency: Some("USD".to_owned()),
+            ..ibkr_tws::ContractSpec::default()
+        },
+    }
+}
+
 pub struct IbkrTwsProjector {
     server_version: Option<u32>,
+    feed: Option<String>,
+    next_req_id: i32,
     deduper: DeltaDeduper,
 }
 
 impl IbkrTwsProjector {
-    pub fn new() -> Self {
+    pub fn new(feed: Option<String>) -> Self {
         Self {
             server_version: None,
+            feed,
+            next_req_id: 2_000,
             deduper: DeltaDeduper::default(),
         }
     }
@@ -662,7 +913,7 @@ impl IbkrTwsProjector {
 
 impl Default for IbkrTwsProjector {
     fn default() -> Self {
-        Self::new()
+        Self::new(None)
     }
 }
 
@@ -678,6 +929,7 @@ impl FrameProjector for IbkrTwsProjector {
                     used_field_dependencies: Vec::new(),
                     next_cursor: None,
                     graph_deltas: Vec::new(),
+                    ack_correlation_id: None,
                 };
             }
         }
@@ -704,13 +956,15 @@ impl FrameProjector for IbkrTwsProjector {
                     self.deduper
                         .emit_subject_and_refs(&proj.subject_keys, &[], &mut graph_deltas);
                 }
+                let ack_correlation_id = proj.req_id.map(|r| format!("req-{r}"));
                 FrameProjection {
-                    subscription_id: proj.req_id.map(|r| format!("req-{r}")),
+                    subscription_id: ack_correlation_id.clone(),
                     seq: SeqField::Unsequenced,
                     subject_key: proj.subject_keys.first().map(|k| k.key.clone()),
                     used_field_dependencies: Vec::new(),
                     next_cursor: None,
                     graph_deltas,
+                    ack_correlation_id,
                 }
             }
             Err(_) => FrameProjection::unsequenced_whole(),
@@ -718,7 +972,42 @@ impl FrameProjector for IbkrTwsProjector {
     }
 
     fn encode_intent(&mut self, intent: &ActIntent) -> Result<Option<OutboundPayload>, String> {
+        Ok(self.encode_intent_correlated(intent)?.map(|(p, _)| p))
+    }
+
+    fn encode_intent_correlated(
+        &mut self,
+        intent: &ActIntent,
+    ) -> Result<Option<(OutboundPayload, Option<String>)>, String> {
         match intent {
+            ActIntent::Subscribe { subjects, .. } => {
+                if self.feed.as_deref() == Some("start_api") || subjects.is_empty() {
+                    let req = ibkr_tws::Request::StartApi {
+                        client_id: 1,
+                        optional_capabilities: String::new(),
+                    };
+                    let payload = req.to_v228_payload().map_err(|err| err.to_string())?;
+                    return Ok(Some((OutboundPayload::TwsUnit(payload), None)));
+                }
+                let subject = &subjects[0];
+                let req_id = self.next_req_id;
+                self.next_req_id = self
+                    .next_req_id
+                    .checked_add(1)
+                    .ok_or_else(|| "IBKR req_id overflow".to_owned())?;
+                let contract = parse_ibkr_contract_spec(subject);
+                let req = ibkr_tws::Request::ReqMktData {
+                    req_id,
+                    contract,
+                    generic_tick_list: String::new(),
+                    snapshot: false,
+                };
+                let payload = req.to_v228_payload().map_err(|err| err.to_string())?;
+                Ok(Some((
+                    OutboundPayload::TwsUnit(payload),
+                    Some(format!("req-{req_id}")),
+                )))
+            }
             ActIntent::RotateDepthSlot {
                 slot,
                 request_subject,
@@ -728,20 +1017,7 @@ impl FrameProjector for IbkrTwsProjector {
                     .map_err(|_| "IBKR slot exceeds i32".to_owned())?
                     .checked_add(1_000)
                     .ok_or_else(|| "IBKR req_id overflow".to_owned())?;
-                let contract = match request_subject.parse::<i32>() {
-                    Ok(id) => ibkr_tws::ContractSpec {
-                        con_id: Some(id),
-                        exchange: Some("FORECASTX".to_owned()),
-                        ..ibkr_tws::ContractSpec::default()
-                    },
-                    Err(_) => ibkr_tws::ContractSpec {
-                        symbol: Some(request_subject.clone()),
-                        sec_type: Some("OPT".to_owned()),
-                        exchange: Some("FORECASTX".to_owned()),
-                        currency: Some("USD".to_owned()),
-                        ..ibkr_tws::ContractSpec::default()
-                    },
-                };
+                let contract = parse_ibkr_contract_spec(request_subject);
                 let req = ibkr_tws::Request::ReqMktDepth {
                     req_id,
                     contract,
@@ -749,10 +1025,12 @@ impl FrameProjector for IbkrTwsProjector {
                     is_smart_depth: false,
                 };
                 let payload = req.to_v228_payload().map_err(|err| err.to_string())?;
-                Ok(Some(OutboundPayload::TwsUnit(payload)))
+                Ok(Some((
+                    OutboundPayload::TwsUnit(payload),
+                    Some(format!("req-{req_id}")),
+                )))
             }
             ActIntent::OpenStream { .. }
-            | ActIntent::Subscribe { .. }
             | ActIntent::Unsubscribe { .. }
             | ActIntent::PagedRead { .. }
             | ActIntent::FetchDocument { .. }
@@ -768,13 +1046,52 @@ impl FrameProjector for IbkrTwsProjector {
 pub struct CoinbaseWsProjector {
     is_user: bool,
     key_domain: Option<String>,
+    feed: Option<String>,
 }
 
 impl CoinbaseWsProjector {
-    pub fn new(is_user: bool, key_domain: Option<String>) -> Self {
+    pub fn new(is_user: bool, key_domain: Option<String>, feed: Option<String>) -> Self {
         Self {
             is_user,
             key_domain,
+            feed,
+        }
+    }
+
+    fn channel_spec_for(
+        &self,
+        subjects: &[String],
+    ) -> Result<coinbase_ws_advanced::ChannelSpec, String> {
+        match self.feed.as_deref() {
+            Some("heartbeats") => Ok(coinbase_ws_advanced::ChannelSpec::Heartbeats),
+            Some("ticker") => Ok(coinbase_ws_advanced::ChannelSpec::Ticker {
+                product_ids: subjects.to_vec(),
+            }),
+            Some("ticker_batch") => Ok(coinbase_ws_advanced::ChannelSpec::TickerBatch {
+                product_ids: subjects.to_vec(),
+            }),
+            Some("market_trades") => Ok(coinbase_ws_advanced::ChannelSpec::MarketTrades {
+                product_ids: subjects.to_vec(),
+            }),
+            Some("status") => Ok(coinbase_ws_advanced::ChannelSpec::Status {
+                product_ids: subjects.to_vec(),
+            }),
+            Some("level2") => Ok(coinbase_ws_advanced::ChannelSpec::Level2 {
+                product_ids: subjects.to_vec(),
+            }),
+            Some("candles") => Ok(coinbase_ws_advanced::ChannelSpec::Candles {
+                product_ids: subjects.to_vec(),
+            }),
+            Some(other) => Err(format!("unknown Coinbase WS feed {other:?}")),
+            None => {
+                if subjects.is_empty() {
+                    Ok(coinbase_ws_advanced::ChannelSpec::Heartbeats)
+                } else {
+                    Ok(coinbase_ws_advanced::ChannelSpec::Level2 {
+                        product_ids: subjects.to_vec(),
+                    })
+                }
+            }
         }
     }
 }
@@ -789,6 +1106,21 @@ impl FrameProjector for CoinbaseWsProjector {
                 };
                 let subject_key =
                     pick_subject_key(self.key_domain.as_deref(), &proj.subject_keys, &[]);
+                let ack_correlation_id = match &proj.kind {
+                    coinbase_ws_advanced::MessageKind::Subscriptions { .. } => {
+                        Some("subscriptions".to_owned())
+                    }
+                    coinbase_ws_advanced::MessageKind::Heartbeats { .. }
+                    | coinbase_ws_advanced::MessageKind::Ticker { .. }
+                    | coinbase_ws_advanced::MessageKind::TickerBatch { .. }
+                    | coinbase_ws_advanced::MessageKind::MarketTrades { .. }
+                    | coinbase_ws_advanced::MessageKind::L2Data { .. }
+                    | coinbase_ws_advanced::MessageKind::Status { .. }
+                    | coinbase_ws_advanced::MessageKind::Candles { .. }
+                    | coinbase_ws_advanced::MessageKind::User
+                    | coinbase_ws_advanced::MessageKind::FuturesBalanceSummary
+                    | coinbase_ws_advanced::MessageKind::Error { .. } => None,
+                };
                 let mut deps = Vec::new();
                 if let Some(ref dom) = self.key_domain {
                     deps.push(dom.clone());
@@ -803,6 +1135,7 @@ impl FrameProjector for CoinbaseWsProjector {
                     used_field_dependencies: deps,
                     next_cursor: None,
                     graph_deltas: Vec::new(),
+                    ack_correlation_id,
                 }
             }
             Err(_) => FrameProjection {
@@ -812,31 +1145,30 @@ impl FrameProjector for CoinbaseWsProjector {
                 used_field_dependencies: vec!["sequence_num".to_owned()],
                 next_cursor: None,
                 graph_deltas: Vec::new(),
+                ack_correlation_id: None,
             },
         }
     }
 
     fn encode_intent(&mut self, intent: &ActIntent) -> Result<Option<OutboundPayload>, String> {
+        Ok(self.encode_intent_correlated(intent)?.map(|(p, _)| p))
+    }
+
+    fn encode_intent_correlated(
+        &mut self,
+        intent: &ActIntent,
+    ) -> Result<Option<(OutboundPayload, Option<String>)>, String> {
         if self.is_user {
             return Err(
                 "Coinbase user WS subscribe requires wire-boundary CDP JWT signer".to_owned(),
             );
         }
         let req = match intent {
-            ActIntent::Subscribe { subjects, .. } => {
-                let channel = if subjects.is_empty() {
-                    coinbase_ws_advanced::ChannelSpec::Heartbeats
-                } else {
-                    coinbase_ws_advanced::ChannelSpec::Level2 {
-                        product_ids: subjects.clone(),
-                    }
-                };
-                coinbase_ws_advanced::Request::Subscribe { channel }
-            }
+            ActIntent::Subscribe { subjects, .. } => coinbase_ws_advanced::Request::Subscribe {
+                channel: self.channel_spec_for(subjects)?,
+            },
             ActIntent::Unsubscribe { subjects, .. } => coinbase_ws_advanced::Request::Unsubscribe {
-                channel: coinbase_ws_advanced::ChannelSpec::Level2 {
-                    product_ids: subjects.clone(),
-                },
+                channel: self.channel_spec_for(subjects)?,
             },
             ActIntent::OpenStream { .. }
             | ActIntent::RotateDepthSlot { .. }
@@ -848,7 +1180,10 @@ impl FrameProjector for CoinbaseWsProjector {
         };
         let bytes = req.to_json_bytes(None).map_err(|err| err.to_string())?;
         let text = String::from_utf8(bytes).map_err(|err| err.to_string())?;
-        Ok(Some(OutboundPayload::WsText(text)))
+        Ok(Some((
+            OutboundPayload::WsText(text),
+            Some("subscriptions".to_owned()),
+        )))
     }
 }
 
@@ -890,6 +1225,7 @@ impl FrameProjector for CoinbaseRestV3Projector {
             used_field_dependencies: Vec::new(),
             next_cursor: None,
             graph_deltas,
+            ack_correlation_id: None,
         }
     }
 
@@ -945,6 +1281,7 @@ impl FrameProjector for ForecastExS3Projector {
             used_field_dependencies: Vec::new(),
             next_cursor: None,
             graph_deltas,
+            ack_correlation_id: None,
         }
     }
 
@@ -994,6 +1331,7 @@ impl FrameProjector for CmeFtpProjector {
             used_field_dependencies: Vec::new(),
             next_cursor: None,
             graph_deltas,
+            ack_correlation_id: None,
         }
     }
 

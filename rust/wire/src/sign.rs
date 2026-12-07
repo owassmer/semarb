@@ -266,36 +266,65 @@ impl KalshiSigner {
         path: &str,
         timestamp_ms: u64,
     ) -> Result<Vec<Header>, SignError> {
+        self.sign_custom_headers(
+            "KALSHI-ACCESS-KEY",
+            "KALSHI-ACCESS-TIMESTAMP",
+            "KALSHI-ACCESS-SIGNATURE",
+            "KALSHI",
+            method,
+            path,
+            timestamp_ms,
+        )
+    }
+
+    /// Build orthogonal timestamp+method+path signed headers (`"{timestamp_ms}{METHOD}{clean_path}"`)
+    /// using RSA-PSS-SHA256 or Ed25519 for any origin speaking this authentication scheme.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_custom_headers(
+        &self,
+        key_header: &str,
+        timestamp_header: &str,
+        signature_header: &str,
+        scheme_prefix: &str,
+        method: &str,
+        path: &str,
+        timestamp_ms: u64,
+    ) -> Result<Vec<Header>, SignError> {
         let ts = timestamp_ms.to_string();
         let msg = format!("{ts}{}{}", method.to_ascii_uppercase(), clean_path(path));
-        let (scheme, sig_bytes) = match &self.key {
+        let (alg_tag, sig_bytes) = match &self.key {
             KalshiKey::Rsa(rsa_kp) => {
                 let mut sig = vec![0u8; rsa_kp.public_modulus_len()];
                 rsa_kp
                     .sign(&RSA_PSS_SHA256, &self.rng, msg.as_bytes(), &mut sig)
                     .map_err(|err| SignError::Crypto(format!("rsa-pss sign: {err}")))?;
-                ("KALSHI-RSA-PSS", sig)
+                ("RSA-PSS", sig)
             }
             KalshiKey::Ed25519(ed_kp) => {
                 let sig = ed_kp.sign(msg.as_bytes());
-                ("KALSHI-ED25519", sig.as_ref().to_vec())
+                ("ED25519", sig.as_ref().to_vec())
             }
         };
         let sig_b64 = base64::engine::general_purpose::STANDARD.encode(&sig_bytes);
         Ok(vec![
             Header::secret(
-                "KALSHI-ACCESS-KEY",
+                key_header,
                 RedactedCredential::new(
-                    "KALSHI-KEY-ID",
+                    format!("{scheme_prefix}-KEY-ID"),
                     &self.credential_version,
                     true,
                     &self.key_id,
                 ),
             ),
-            Header::plain("KALSHI-ACCESS-TIMESTAMP", ts),
+            Header::plain(timestamp_header, ts),
             Header::secret(
-                "KALSHI-ACCESS-SIGNATURE",
-                RedactedCredential::new(scheme, &self.credential_version, false, sig_b64),
+                signature_header,
+                RedactedCredential::new(
+                    format!("{scheme_prefix}-{alg_tag}"),
+                    &self.credential_version,
+                    false,
+                    sig_b64,
+                ),
             ),
         ])
     }

@@ -36,7 +36,7 @@ use wire::tls::TrustStore;
 
 use crate::capture::host_disk::check_disk_guard;
 use crate::capture::plan::{
-    AllowanceSpec, CapturePlan, ChosenSetSignal, DiskGuard, EntryAuthority, PlanEntry,
+    AllowanceSpec, AuthSpec, CapturePlan, ChosenSetSignal, DiskGuard, EntryAuthority, PlanEntry,
     PlanTapeSettings, RootRule, StreamForm, TransportKind,
 };
 use crate::capture::statements::{
@@ -47,8 +47,8 @@ use crate::capture::stream_runner::{
     Http1ReadErr, StreamCommand, StreamEvent, TwsStreamConfig, WsStreamConfig,
 };
 use crate::capture::supervisor::{
-    replay_verify, AcquisitionPolicy, IssueOutcome, ProposedAct, RecordingView, StateView,
-    Supervisor, SupervisorError,
+    replay_verify_with_policy_factory, AcquisitionPolicy, IssueOutcome, ProposedAct, RecordingView,
+    StateView, Supervisor, SupervisorError,
 };
 use crate::this_run;
 
@@ -120,8 +120,52 @@ impl AcquisitionPolicy for PlanPolicy {
                 },
             }),
             Trigger::Record(_) => {
-                // Derive the next single-page continuation act strictly from an evidenced cursor
-                // already committed on tape, respecting governance, open attempts, and allowance.
+                // 1. Connected streaming entries declaring a feed or initial subjects need their
+                //    authorized opening subscription issued before data arrives.
+                for entry in &self.plan.entries {
+                    let needs_initial_sub = matches!(
+                        entry.transport,
+                        TransportKind::WebSocketTls | TransportKind::TwsTcp
+                    ) && (entry.feed.is_some()
+                        || !entry.initial_subjects.is_empty());
+                    if !needs_initial_sub {
+                        continue;
+                    }
+                    if !view.entry_connected(&entry.id) || view.entry_subscribed(&entry.id) {
+                        continue;
+                    }
+                    let gov = view.governance_rule(&entry.id);
+                    if gov.as_deref() == Some("halt") {
+                        continue;
+                    }
+                    if !view.allowance_available(&entry.allowance_key, 1, clock.monotonic_ns) {
+                        continue;
+                    }
+                    let account = match &entry.authority {
+                        EntryAuthority::ReadOnly { account } => account.clone(),
+                        EntryAuthority::AuthorizedEffect { account, .. } => account.clone(),
+                    };
+                    return Some(ProposedAct {
+                        entry_id: Some(entry.id.clone()),
+                        authority: IssuedAuthority {
+                            route: entry.endpoint.clone(),
+                            account,
+                            operation: "subscribe".to_owned(),
+                            max_cash_effect_micros: 0,
+                            allowance_key: entry.allowance_key.clone(),
+                            allowance_cost: 1,
+                            read_only_enforced: true,
+                        },
+                        intent: ActIntent::Subscribe {
+                            entry_id: entry.id.clone(),
+                            subjects: entry.initial_subjects.clone(),
+                        },
+                    });
+                }
+
+                // 2. Derive the next single-page continuation act strictly from an evidenced
+                //    cursor already committed on tape, respecting governance, open attempts, and
+                //    allowance.
                 for entry in &self.plan.entries {
                     let Some(next_target) = view.pending_cursor(&entry.id) else {
                         continue;
@@ -160,7 +204,47 @@ impl AcquisitionPolicy for PlanPolicy {
                 }
                 None
             }
-            Trigger::Startup | Trigger::Timer { .. } => {
+            Trigger::Timer { .. } => {
+                // Resume any evidenced pending cursor whose allowance window has reopened.
+                for entry in &self.plan.entries {
+                    let Some(next_target) = view.pending_cursor(&entry.id) else {
+                        continue;
+                    };
+                    let gov = view.governance_rule(&entry.id);
+                    if gov.as_deref() == Some("halt") {
+                        continue;
+                    }
+                    if view.pending_attempt_count(&entry.id) > 0 {
+                        continue;
+                    }
+                    if !view.allowance_available(&entry.allowance_key, 1, clock.monotonic_ns) {
+                        continue;
+                    }
+                    let account = match &entry.authority {
+                        EntryAuthority::ReadOnly { account } => account.clone(),
+                        EntryAuthority::AuthorizedEffect { account, .. } => account.clone(),
+                    };
+                    return Some(ProposedAct {
+                        entry_id: Some(entry.id.clone()),
+                        authority: IssuedAuthority {
+                            route: entry.endpoint.clone(),
+                            account,
+                            operation: "paged_read".to_owned(),
+                            max_cash_effect_micros: 0,
+                            allowance_key: entry.allowance_key.clone(),
+                            allowance_cost: 1,
+                            read_only_enforced: true,
+                        },
+                        intent: ActIntent::PagedRead {
+                            entry_id: entry.id.clone(),
+                            target: entry.endpoint.clone(),
+                            cursor: Some(next_target),
+                        },
+                    });
+                }
+                None
+            }
+            Trigger::Startup => {
                 // Find the first unstarted entry without a governance halt, open attempt, or
                 // exhausted allowance.
                 for entry in &self.plan.entries {
@@ -441,7 +525,7 @@ pub fn run_record_session(
                     at,
                 } => {
                     register_entry_stream(&mut supervisor, &entry_id, stream_id);
-                    let _ = supervisor.record_handoff(
+                    if let Ok(handoff_seq) = supervisor.record_handoff(
                         &receipt,
                         open_attempt_id,
                         Some(stream_id),
@@ -449,7 +533,36 @@ pub fn run_record_session(
                             sent_seq: stream_id.0,
                         },
                         at,
-                    );
+                    ) {
+                        match supervisor.evaluate_and_issue(
+                            &receipt,
+                            &policy,
+                            Trigger::Record(handoff_seq),
+                            at,
+                        ) {
+                            Ok(Some(IssueOutcome::Issued {
+                                attempt_id, intent, ..
+                            })) => {
+                                spawn_for_intent(
+                                    &plan,
+                                    attempt_id,
+                                    &intent,
+                                    &receipt,
+                                    &runtime,
+                                    &ev_tx,
+                                    &mut live_streams,
+                                    &mut oneshot_workers,
+                                );
+                            }
+                            Ok(Some(IssueOutcome::RefusedLocalCapability { .. })) | Ok(None) => {}
+                            Err(SupervisorError::Tape(shut)) => {
+                                stop_reason = format!("tape_shut: {shut}");
+                                tape_shut_seen = true;
+                                break;
+                            }
+                            Err(_) => {}
+                        }
+                    }
                 }
                 StreamEvent::ConnectFailed {
                     entry_id,
@@ -474,6 +587,12 @@ pub fn run_record_session(
                 } => {
                     if let Some(sid) = stream {
                         register_entry_stream(&mut supervisor, &entry_id, sid);
+                        if let statements::HandoffResult::AcceptedByTransport { sent_seq } = &result
+                        {
+                            if *sent_seq != sid.0 {
+                                let _ = supervisor.register_sent_evidence(*sent_seq, sid);
+                            }
+                        }
                     }
                     let _ = supervisor.record_handoff(&receipt, attempt_id, stream, result, at);
                 }
@@ -591,7 +710,42 @@ pub fn run_record_session(
                     break;
                 }
             },
-            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                // Resume any evidenced pending cursor once its allowance window reopens.
+                if supervisor.has_pending_cursors() {
+                    let tick_at = (runtime.clock)();
+                    match supervisor.evaluate_and_issue(
+                        &receipt,
+                        &policy,
+                        Trigger::Timer {
+                            deadline_mono_ns: tick_at.monotonic_ns,
+                        },
+                        tick_at,
+                    ) {
+                        Ok(Some(IssueOutcome::Issued {
+                            attempt_id, intent, ..
+                        })) => {
+                            spawn_for_intent(
+                                &plan,
+                                attempt_id,
+                                &intent,
+                                &receipt,
+                                &runtime,
+                                &ev_tx,
+                                &mut live_streams,
+                                &mut oneshot_workers,
+                            );
+                        }
+                        Ok(Some(IssueOutcome::RefusedLocalCapability { .. })) | Ok(None) => {}
+                        Err(SupervisorError::Tape(shut)) => {
+                            stop_reason = format!("tape_shut: {shut}");
+                            tape_shut_seen = true;
+                            break;
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
@@ -626,6 +780,11 @@ pub fn run_record_session(
             } => {
                 if let Some(sid) = stream {
                     register_entry_stream(&mut supervisor, &entry_id, sid);
+                    if let statements::HandoffResult::AcceptedByTransport { sent_seq } = &result {
+                        if *sent_seq != sid.0 {
+                            let _ = supervisor.register_sent_evidence(*sent_seq, sid);
+                        }
+                    }
                 }
                 let _ = supervisor.record_handoff(&receipt, attempt_id, stream, result, at);
             }
@@ -747,12 +906,31 @@ fn spawn_for_intent(
             let join = match entry.transport {
                 TransportKind::WebSocketTls => {
                     let (host_header, target_path) = split_endpoint_host_and_target(&entry);
+                    let extra_headers = match sign_headers_for_entry(
+                        &entry,
+                        "GET",
+                        &host_header,
+                        &target_path,
+                        (runtime.clock)().wall_ns,
+                    ) {
+                        Ok(h) => h,
+                        Err(reason) => {
+                            let _ = ev_tx.send(StreamEvent::Handoff {
+                                entry_id: entry_id.clone(),
+                                attempt_id,
+                                stream: None,
+                                result: statements::HandoffResult::FailedBeforeWire { reason },
+                                at: (runtime.clock)(),
+                            });
+                            return;
+                        }
+                    };
                     let cfg = WsStreamConfig {
                         entry,
                         open_attempt_id: attempt_id,
                         host_header,
                         target_path,
-                        extra_headers: Vec::new(),
+                        extra_headers,
                         trust: runtime.trust.clone(),
                         connect_timeout: Duration::from_secs(10),
                         max_message_bytes: 16 * 1024 * 1024,
@@ -805,8 +983,8 @@ fn spawn_for_intent(
             if let Ok(worker) = thread::Builder::new()
                 .name(format!("ntp-{entry_id}"))
                 .spawn(move || {
-                    let res =
-                        run_ntp_read(&entry, Duration::from_secs(5), &receipt_c, clock_c.clone());
+                    let timeout = Duration::from_millis(entry.silence_timeout_ms);
+                    let res = run_ntp_read(&entry, timeout, &receipt_c, clock_c.clone());
                     let at = clock_c();
                     match res {
                         Ok(reading) => {
@@ -834,6 +1012,33 @@ fn spawn_for_intent(
                                 entry_id: entry_id_owned,
                                 shut,
                             });
+                        }
+                        Err(wire::ntp::Error::AfterSend {
+                            stream_id,
+                            sent_seq,
+                            timed_out,
+                            reason: _,
+                        }) => {
+                            // Request datagram was witnessed on wire: record AcceptedByTransport
+                            // so `unresolved_external_effect` stays true across live & recovery!
+                            let _ = ev_c.send(StreamEvent::Handoff {
+                                entry_id: entry_id_owned.clone(),
+                                attempt_id,
+                                stream: Some(stream_id),
+                                result: statements::HandoffResult::AcceptedByTransport { sent_seq },
+                                at,
+                            });
+                            if timed_out {
+                                let _ = ev_c.send(StreamEvent::Outcome {
+                                    entry_id: entry_id_owned,
+                                    attempt_id,
+                                    stream: Some(stream_id),
+                                    outcome: OutcomeKind::TimedOut {
+                                        after_ms: entry.silence_timeout_ms,
+                                    },
+                                    at,
+                                });
+                            }
                         }
                         Err(err) => {
                             let _ = ev_c.send(StreamEvent::Outcome {
@@ -905,10 +1110,31 @@ fn spawn_for_intent(
                     if let Ok(worker) = thread::Builder::new()
                         .name(format!("http-{entry_id}-{attempt_id}"))
                         .spawn(move || {
+                            let headers = match sign_headers_for_entry(
+                                &entry,
+                                "GET",
+                                &host_header,
+                                &request_target,
+                                clock_c().wall_ns,
+                            ) {
+                                Ok(h) => h,
+                                Err(reason) => {
+                                    let _ = ev_c.send(StreamEvent::Handoff {
+                                        entry_id: entry_id_owned,
+                                        attempt_id,
+                                        stream: None,
+                                        result: statements::HandoffResult::FailedBeforeWire {
+                                            reason,
+                                        },
+                                        at: clock_c(),
+                                    });
+                                    return;
+                                }
+                            };
                             let req = wire::http1::Request {
                                 method: "GET".to_owned(),
                                 target: request_target,
-                                headers: Vec::new(),
+                                headers,
                                 body: Vec::new(),
                             };
                             match run_http1_read(
@@ -1128,11 +1354,130 @@ fn spawn_for_intent(
                 TransportKind::WebSocketTls | TransportKind::TwsTcp | TransportKind::NtpUdp => {}
             }
         }
-        ActIntent::Subscribe { .. }
-        | ActIntent::Unsubscribe { .. }
-        | ActIntent::RotateDepthSlot { .. }
-        | ActIntent::CloseStream { .. }
-        | ActIntent::StopDesk { .. } => {}
+        ActIntent::Subscribe { entry_id, .. }
+        | ActIntent::Unsubscribe { entry_id, .. }
+        | ActIntent::RotateDepthSlot { entry_id, .. } => {
+            if let Some(handle) = live_streams.get(entry_id) {
+                let _ = handle.tx.send(StreamCommand::SendAuthorized {
+                    attempt_id,
+                    intent: intent.clone(),
+                });
+                let _ = handle.wake.wake();
+            } else {
+                let _ = ev_tx.send(StreamEvent::Handoff {
+                    entry_id: entry_id.clone(),
+                    attempt_id,
+                    stream: None,
+                    result: statements::HandoffResult::FailedBeforeWire {
+                        reason: format!("no live stream handle open for entry {entry_id:?}"),
+                    },
+                    at: (runtime.clock)(),
+                });
+            }
+        }
+        ActIntent::CloseStream { entry_id, reason } => {
+            if let Some(handle) = live_streams.get(entry_id) {
+                let _ = handle.tx.send(StreamCommand::Stop {
+                    attempt_id: Some(attempt_id),
+                    reason: reason.clone(),
+                });
+                let _ = handle.wake.wake();
+            }
+        }
+        ActIntent::StopDesk { .. } => {}
+    }
+}
+
+/// Sign orthogonal authentication headers strictly from the entry's [`AuthSpec`] and environment
+/// variables inside the credential boundary. Zero secrets ever appear in plans or on tape.
+pub fn sign_headers_for_entry(
+    entry: &PlanEntry,
+    method: &str,
+    host: &str,
+    path: &str,
+    wall_ns: u64,
+) -> Result<Vec<wire::auth::Header>, String> {
+    let Some(auth) = &entry.auth else {
+        return Ok(Vec::new());
+    };
+    match auth {
+        AuthSpec::TimestampMethodPath {
+            key_id_env,
+            secret_env,
+            secret_path_env,
+            key_header,
+            timestamp_header,
+            signature_header,
+        } => {
+            let key_id = std::env::var(key_id_env).map_err(|_| {
+                format!(
+                    "missing required auth env {key_id_env:?} for entry {:?}",
+                    entry.id
+                )
+            })?;
+            let secret = match std::env::var(secret_env) {
+                Ok(val) if !val.trim().is_empty() => val,
+                _ => match secret_path_env {
+                    Some(path_env) => {
+                        let path_val = std::env::var(path_env).map_err(|_| {
+                            format!(
+                                "missing auth secret env {secret_env:?} and path env {path_env:?} for entry {:?}",
+                                entry.id
+                            )
+                        })?;
+                        fs::read_to_string(&path_val).map_err(|err| {
+                            format!(
+                                "failed reading auth key file from {path_env:?} ({path_val:?}): {err}"
+                            )
+                        })?
+                    }
+                    None => {
+                        return Err(format!(
+                            "missing required auth secret env {secret_env:?} for entry {:?}",
+                            entry.id
+                        ));
+                    }
+                },
+            };
+            let signer = wire::sign::KalshiSigner::new(key_id, &secret, &entry.id)
+                .map_err(|err| err.to_string())?;
+            let timestamp_ms = wall_ns / 1_000_000;
+            signer
+                .sign_custom_headers(
+                    key_header,
+                    timestamp_header,
+                    signature_header,
+                    "SIGNED",
+                    method,
+                    path,
+                    timestamp_ms,
+                )
+                .map_err(|err| err.to_string())
+        }
+        AuthSpec::JwtBearer {
+            key_name_env,
+            private_key_env,
+        } => {
+            let key_name = std::env::var(key_name_env).map_err(|_| {
+                format!(
+                    "missing required JWT key env {key_name_env:?} for entry {:?}",
+                    entry.id
+                )
+            })?;
+            let private_key = std::env::var(private_key_env).map_err(|_| {
+                format!(
+                    "missing required JWT private key env {private_key_env:?} for entry {:?}",
+                    entry.id
+                )
+            })?;
+            let signer = wire::sign::CoinbaseCdpSigner::new(key_name, &private_key, &entry.id)
+                .map_err(|err| err.to_string())?;
+            let now_secs = wall_ns / 1_000_000_000;
+            let header = signer
+                .sign_rest_header(method, host, path, now_secs, 120)
+                .map_err(|err| err.to_string())?;
+            Ok(vec![header])
+        }
     }
 }
 
@@ -1185,6 +1530,22 @@ fn split_url_host_and_target(url: &str, fallback_host: &str) -> (String, String)
 /// Every hash modulus lies on ONE strict divisibility chain `[1, 20, 40, 200, 2000, 10000]`, and
 /// every entry's `channel` matches its exact `rust/codec` grammar identifier.
 pub fn default_plan() -> CapturePlan {
+    let kalshi_auth = Some(AuthSpec::TimestampMethodPath {
+        key_id_env: "KALSHI_API_KEY_ID".to_owned(),
+        secret_env: "KALSHI_PRIVATE_KEY".to_owned(),
+        secret_path_env: Some("KALSHI_PRIVATE_KEY_PATH".to_owned()),
+        key_header: "KALSHI-ACCESS-KEY".to_owned(),
+        timestamp_header: "KALSHI-ACCESS-TIMESTAMP".to_owned(),
+        signature_header: "KALSHI-ACCESS-SIGNATURE".to_owned(),
+    });
+    let pmus_auth = Some(AuthSpec::TimestampMethodPath {
+        key_id_env: "POLYMARKET_US_API_KEY_ID".to_owned(),
+        secret_env: "POLYMARKET_US_PRIVATE_KEY".to_owned(),
+        secret_path_env: None,
+        key_header: "X-PM-Access-Key".to_owned(),
+        timestamp_header: "X-PM-Timestamp".to_owned(),
+        signature_header: "X-PM-Signature".to_owned(),
+    });
     CapturePlan {
         plan_version: 1,
         rows_version: "2026-12-07-provisional-v1".to_owned(),
@@ -1281,6 +1642,9 @@ pub fn default_plan() -> CapturePlan {
                 silence_timeout_ms: 35_000,
                 refresh_every_secs: None,
                 max_subjects_per_connection: None,
+                auth: kalshi_auth.clone(),
+                feed: Some("market_lifecycle_v2".to_owned()),
+                initial_subjects: Vec::new(),
             },
             PlanEntry {
                 id: "kalshi_ws_ob_cohort".to_owned(),
@@ -1303,6 +1667,9 @@ pub fn default_plan() -> CapturePlan {
                 silence_timeout_ms: 35_000,
                 refresh_every_secs: None,
                 max_subjects_per_connection: Some(25_000),
+                auth: kalshi_auth.clone(),
+                feed: None,
+                initial_subjects: Vec::new(),
             },
             PlanEntry {
                 id: "kalshi_ws_mve_lifecycle".to_owned(),
@@ -1325,6 +1692,9 @@ pub fn default_plan() -> CapturePlan {
                 silence_timeout_ms: 35_000,
                 refresh_every_secs: None,
                 max_subjects_per_connection: None,
+                auth: kalshi_auth.clone(),
+                feed: Some("multivariate_market_lifecycle".to_owned()),
+                initial_subjects: Vec::new(),
             },
             PlanEntry {
                 id: "kalshi_ws_communications".to_owned(),
@@ -1346,6 +1716,9 @@ pub fn default_plan() -> CapturePlan {
                 silence_timeout_ms: 35_000,
                 refresh_every_secs: None,
                 max_subjects_per_connection: None,
+                auth: kalshi_auth,
+                feed: Some("communications".to_owned()),
+                initial_subjects: Vec::new(),
             },
             PlanEntry {
                 id: "kalshi_rest_catalog".to_owned(),
@@ -1365,6 +1738,9 @@ pub fn default_plan() -> CapturePlan {
                 silence_timeout_ms: 30_000,
                 refresh_every_secs: Some(21_600),
                 max_subjects_per_connection: None,
+                auth: None,
+                feed: None,
+                initial_subjects: Vec::new(),
             },
             // --- Polymarket US ---
             PlanEntry {
@@ -1384,6 +1760,9 @@ pub fn default_plan() -> CapturePlan {
                 silence_timeout_ms: 60_000,
                 refresh_every_secs: None,
                 max_subjects_per_connection: None,
+                auth: pmus_auth.clone(),
+                feed: Some("trades".to_owned()),
+                initial_subjects: Vec::new(),
             },
             PlanEntry {
                 id: "pmus_ws_private_rfq".to_owned(),
@@ -1402,6 +1781,9 @@ pub fn default_plan() -> CapturePlan {
                 silence_timeout_ms: 60_000,
                 refresh_every_secs: None,
                 max_subjects_per_connection: None,
+                auth: pmus_auth.clone(),
+                feed: Some("rfq".to_owned()),
+                initial_subjects: Vec::new(),
             },
             PlanEntry {
                 id: "pmus_ws_combo_uniform_sample".to_owned(),
@@ -1424,6 +1806,9 @@ pub fn default_plan() -> CapturePlan {
                 silence_timeout_ms: 60_000,
                 refresh_every_secs: None,
                 max_subjects_per_connection: Some(1_000),
+                auth: pmus_auth.clone(),
+                feed: None,
+                initial_subjects: Vec::new(),
             },
             PlanEntry {
                 id: "pmus_ws_chosen_leg_set".to_owned(),
@@ -1447,8 +1832,11 @@ pub fn default_plan() -> CapturePlan {
                 silence_timeout_ms: 60_000,
                 refresh_every_secs: None,
                 max_subjects_per_connection: Some(1_000),
+                auth: pmus_auth,
+                feed: None,
+                initial_subjects: Vec::new(),
             },
-            // --- IBKR (Paper Read-Only + Public ForecastEx S3 & CME FTP) ---
+            // --- IBKR (Multi-Asset Read-Only + Public ForecastEx S3 & CME FTP) ---
             PlanEntry {
                 id: "ibkr_tws_l1".to_owned(),
                 origin: "ibkr".to_owned(),
@@ -1466,9 +1854,12 @@ pub fn default_plan() -> CapturePlan {
                 silence_timeout_ms: 60_000,
                 refresh_every_secs: None,
                 max_subjects_per_connection: Some(90),
+                auth: None,
+                feed: Some("start_api".to_owned()),
+                initial_subjects: Vec::new(),
             },
             PlanEntry {
-                id: "ibkr_tws_forecastx_l2_rotator".to_owned(),
+                id: "ibkr_tws_l2_rotator".to_owned(),
                 origin: "ibkr".to_owned(),
                 channel: codec::ibkr_tws::GRAMMAR.to_owned(),
                 form: StreamForm::RequestScopedCallbacks,
@@ -1487,6 +1878,9 @@ pub fn default_plan() -> CapturePlan {
                 silence_timeout_ms: 60_000,
                 refresh_every_secs: None,
                 max_subjects_per_connection: Some(3),
+                auth: None,
+                feed: Some("start_api".to_owned()),
+                initial_subjects: Vec::new(),
             },
             PlanEntry {
                 id: "forecastex_s3_catalog".to_owned(),
@@ -1507,6 +1901,9 @@ pub fn default_plan() -> CapturePlan {
                 silence_timeout_ms: 30_000,
                 refresh_every_secs: Some(43_200),
                 max_subjects_per_connection: None,
+                auth: None,
+                feed: None,
+                initial_subjects: Vec::new(),
             },
             PlanEntry {
                 id: "cme_ftp_event_contracts".to_owned(),
@@ -1525,6 +1922,9 @@ pub fn default_plan() -> CapturePlan {
                 silence_timeout_ms: 30_000,
                 refresh_every_secs: Some(86_400),
                 max_subjects_per_connection: None,
+                auth: None,
+                feed: None,
+                initial_subjects: Vec::new(),
             },
             // --- Coinbase Advanced (CDE Regulated Futures + USD Spot) ---
             PlanEntry {
@@ -1544,6 +1944,9 @@ pub fn default_plan() -> CapturePlan {
                 silence_timeout_ms: 15_000,
                 refresh_every_secs: None,
                 max_subjects_per_connection: None,
+                auth: None,
+                feed: Some("heartbeats".to_owned()),
+                initial_subjects: Vec::new(),
             },
             PlanEntry {
                 id: "coinbase_ws_l2_cohort".to_owned(),
@@ -1566,6 +1969,9 @@ pub fn default_plan() -> CapturePlan {
                 silence_timeout_ms: 15_000,
                 refresh_every_secs: None,
                 max_subjects_per_connection: Some(25),
+                auth: None,
+                feed: None,
+                initial_subjects: Vec::new(),
             },
             PlanEntry {
                 id: "coinbase_rest_products".to_owned(),
@@ -1585,6 +1991,9 @@ pub fn default_plan() -> CapturePlan {
                 silence_timeout_ms: 30_000,
                 refresh_every_secs: Some(21_600),
                 max_subjects_per_connection: None,
+                auth: None,
+                feed: None,
+                initial_subjects: Vec::new(),
             },
             // --- Time Authority (NTPv4) ---
             PlanEntry {
@@ -1604,6 +2013,9 @@ pub fn default_plan() -> CapturePlan {
                 silence_timeout_ms: 5_000,
                 refresh_every_secs: Some(300),
                 max_subjects_per_connection: None,
+                auth: None,
+                feed: None,
+                initial_subjects: Vec::new(),
             },
         ],
     }
@@ -1659,15 +2071,10 @@ pub fn cli_check_plan(path: &Path) -> ExitCode {
 }
 
 pub fn cli_verify_replay(tape_dir: &Path) -> ExitCode {
-    let recovered = match Supervisor::recover_from_tape(tape_dir) {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!("recover {}: {err}", tape_dir.display());
-            return ExitCode::from(1);
-        }
+    let factory = |plan: &CapturePlan| -> Box<dyn AcquisitionPolicy> {
+        Box::new(PlanPolicy::new(plan.clone()))
     };
-    let policy = PlanPolicy::new(recovered.plan().clone());
-    match replay_verify(tape_dir, &policy) {
+    match replay_verify_with_policy_factory(tape_dir, &factory) {
         Ok(report) => {
             println!(
                 "replay {}: records={} acts_checked={} required_triggers_checked={} mismatches={}",

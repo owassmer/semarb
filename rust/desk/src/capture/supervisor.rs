@@ -551,6 +551,28 @@ impl<'a, V: StateView + ?Sized> RecordingView<'a, V> {
         }
     }
 
+    pub fn entry_connected(&mut self, entry_id: &str) -> bool {
+        match self.read("entry_connected", entry_id) {
+            TraceReply::Bool(b) => b,
+            TraceReply::Empty
+            | TraceReply::Count(_)
+            | TraceReply::Text(_)
+            | TraceReply::Digest(_)
+            | TraceReply::List(_) => false,
+        }
+    }
+
+    pub fn entry_subscribed(&mut self, entry_id: &str) -> bool {
+        match self.read("entry_subscribed", entry_id) {
+            TraceReply::Bool(b) => b,
+            TraceReply::Empty
+            | TraceReply::Count(_)
+            | TraceReply::Text(_)
+            | TraceReply::Digest(_)
+            | TraceReply::List(_) => false,
+        }
+    }
+
     pub fn into_trace(self) -> Vec<TraceEntry> {
         self.trace
     }
@@ -637,7 +659,10 @@ pub struct Supervisor {
     active_scopes: BTreeMap<String, BTreeSet<String>>,
     attempts: BTreeMap<u64, TrackedAttempt>,
     started_entries: BTreeSet<String>,
+    connected_entries: BTreeSet<String>,
+    subscribed_entries: BTreeSet<String>,
     pending_cursors: BTreeMap<String, String>,
+    known_sent: BTreeMap<Seq, StreamId>,
     known_received: BTreeMap<Seq, StreamId>,
     known_streams: BTreeMap<StreamId, (String, String)>,
     desk_stopped: bool,
@@ -664,7 +689,10 @@ impl Supervisor {
             active_scopes: BTreeMap::new(),
             attempts: BTreeMap::new(),
             started_entries: BTreeSet::new(),
+            connected_entries: BTreeSet::new(),
+            subscribed_entries: BTreeSet::new(),
             pending_cursors: BTreeMap::new(),
+            known_sent: BTreeMap::new(),
             known_received: BTreeMap::new(),
             known_streams: BTreeMap::new(),
             desk_stopped: false,
@@ -674,6 +702,28 @@ impl Supervisor {
             last_frontier: None,
             sync_mode: SyncMode::DurableBeforeBytes,
         })
+    }
+
+    /// Replace the active plan during recovery/replay while carrying forward open attempts,
+    /// unresolved effects, stream provenance, graph state, and active subscriptions.
+    fn replace_plan(
+        &mut self,
+        new_plan: CapturePlan,
+        new_digest: Digest,
+    ) -> Result<(), SupervisorError> {
+        new_plan.validate()?;
+        let mut next_allowances = AllowanceLedger::from_specs(&new_plan.allowances);
+        for (key, old_state) in &self.allowances.by_key {
+            if let Some(new_state) = next_allowances.by_key.get_mut(key) {
+                new_state.in_flight = old_state.in_flight.clone();
+                new_state.window_uses = old_state.window_uses.clone();
+            }
+        }
+        self.plan = new_plan;
+        self.plan_digest = new_digest;
+        self.allowances = next_allowances;
+        self.started_entries.clear();
+        Ok(())
     }
 
     /// Override output-commit sync mode strictly for the §4/§8 negative-control witness test.
@@ -739,6 +789,18 @@ impl Supervisor {
         self.pending_cursors.get(entry_id).map(String::as_str)
     }
 
+    pub fn has_pending_cursors(&self) -> bool {
+        !self.pending_cursors.is_empty()
+    }
+
+    pub fn is_entry_connected(&self, entry_id: &str) -> bool {
+        self.connected_entries.contains(entry_id)
+    }
+
+    pub fn is_entry_subscribed(&self, entry_id: &str) -> bool {
+        self.subscribed_entries.contains(entry_id)
+    }
+
     /// Record stream-open provenance (`origin`, `channel`) for a live transport stream so
     /// subsequent graph deltas, cursors, rotation observations, and origin discharges are checked
     /// against the authority-licensed entry.
@@ -750,6 +812,24 @@ impl Supervisor {
     ) {
         self.known_streams
             .insert(stream, (origin.into(), channel.into()));
+    }
+
+    /// Register a real `What::Sent` wire occurrence written onto the live tape by a transport
+    /// worker on `stream`, advancing `applied_cut` past `seq`. Refuses record 0 (`Began`).
+    pub fn register_sent_evidence(
+        &mut self,
+        seq: Seq,
+        stream: StreamId,
+    ) -> Result<(), SupervisorError> {
+        if seq.0 == 0 {
+            return Err(SupervisorError::InvalidEvidenceProvenance {
+                context: "register_sent_evidence".to_owned(),
+                detail: "seq 0 is Began, not a sent wire record".to_owned(),
+            });
+        }
+        self.known_sent.insert(seq, stream);
+        self.advance_applied_cut(Seq(seq.0 + 1));
+        Ok(())
     }
 
     /// Register a real `What::Received` wire occurrence written onto the live tape by a transport
@@ -928,6 +1008,26 @@ impl Supervisor {
         };
         match &handoff.result {
             HandoffResult::AcceptedByTransport { sent_seq } => {
+                if sent_seq.0 == 0 || *sent_seq >= cut_limit {
+                    return Err(SupervisorError::InvalidEvidenceProvenance {
+                        context: "capture/outcome".to_owned(),
+                        detail: format!(
+                            "handoff sent_seq {} is outside applied prefix (0, {})",
+                            sent_seq.0, cut_limit.0
+                        ),
+                    });
+                }
+                if !matches!(tracked.act.intent, ActIntent::OpenStream { .. })
+                    && !self.known_sent.contains_key(sent_seq)
+                {
+                    return Err(SupervisorError::InvalidEvidenceProvenance {
+                        context: "capture/outcome".to_owned(),
+                        detail: format!(
+                            "handoff sent_seq {} has no witnessed What::Sent wire record in applied prefix",
+                            sent_seq.0
+                        ),
+                    });
+                }
                 if ack_seq <= *sent_seq {
                     return Err(SupervisorError::InvalidEvidenceProvenance {
                         context: "capture/outcome".to_owned(),
@@ -1268,6 +1368,9 @@ impl Supervisor {
             {
                 self.pending_cursors.remove(entry_id);
             }
+            if let ActIntent::Subscribe { entry_id, .. } = &act.intent {
+                self.subscribed_entries.insert(entry_id.clone());
+            }
             if matches!(act.intent, ActIntent::StopDesk { .. }) {
                 self.desk_stopped = true;
             }
@@ -1327,6 +1430,9 @@ impl Supervisor {
         } = &act.intent
         {
             self.pending_cursors.remove(entry_id);
+        }
+        if let ActIntent::Subscribe { entry_id, .. } = &act.intent {
+            self.subscribed_entries.insert(entry_id.clone());
         }
         if matches!(intent, ActIntent::StopDesk { .. }) {
             self.desk_stopped = true;
@@ -1430,7 +1536,24 @@ impl Supervisor {
         );
         if let Some(tracked) = self.attempts.get_mut(&attempt_id) {
             let allowance_key = tracked.act.authority.allowance_key.clone();
+            let accepted = matches!(stmt.result, HandoffResult::AcceptedByTransport { .. });
+            let open_entry_id = match &tracked.act.intent {
+                ActIntent::OpenStream { entry_id, .. } => Some(entry_id.clone()),
+                ActIntent::Subscribe { .. }
+                | ActIntent::Unsubscribe { .. }
+                | ActIntent::RotateDepthSlot { .. }
+                | ActIntent::PagedRead { .. }
+                | ActIntent::FetchDocument { .. }
+                | ActIntent::NtpSync { .. }
+                | ActIntent::CloseStream { .. }
+                | ActIntent::StopDesk { .. } => None,
+            };
             tracked.handoff = Some(stmt);
+            if accepted {
+                if let Some(eid) = open_entry_id {
+                    self.connected_entries.insert(eid);
+                }
+            }
             if failed_strictly_before_wire {
                 tracked.unresolved_external_effect = false;
                 if !allowance_key.is_empty() {
@@ -1533,6 +1656,8 @@ impl StateView for Supervisor {
             "allowance_in_flight" => TraceReply::Count(self.allowances.in_flight_count(argument)),
             "desk_stopped" => TraceReply::Bool(self.desk_stopped),
             "entry_started" => TraceReply::Bool(self.started_entries.contains(argument)),
+            "entry_connected" => TraceReply::Bool(self.connected_entries.contains(argument)),
+            "entry_subscribed" => TraceReply::Bool(self.subscribed_entries.contains(argument)),
             "pending_cursor" => match self.pending_cursors.get(argument) {
                 Some(target) => TraceReply::Text(target.clone()),
                 None => TraceReply::Empty,
@@ -1599,9 +1724,17 @@ fn apply_record_to_option(
                         detail: "plan_digest mismatch against plan_bytes".to_owned(),
                     });
                 }
-                let mut sup = Supervisor::new(plan, stmt.plan_digest)?;
-                sup.advance_applied_cut(next_cut);
-                *sup_slot = Some(sup);
+                match sup_slot.as_mut() {
+                    Some(existing) => {
+                        existing.replace_plan(plan, stmt.plan_digest)?;
+                        existing.advance_applied_cut(next_cut);
+                    }
+                    None => {
+                        let mut sup = Supervisor::new(plan, stmt.plan_digest)?;
+                        sup.advance_applied_cut(next_cut);
+                        *sup_slot = Some(sup);
+                    }
+                }
             }
             CHANNEL_ACT => {
                 let Some(sup) = sup_slot.as_mut() else {
@@ -1638,6 +1771,9 @@ fn apply_record_to_option(
                 } = &act.intent
                 {
                     sup.pending_cursors.remove(entry_id);
+                }
+                if let ActIntent::Subscribe { entry_id, .. } = &act.intent {
+                    sup.subscribed_entries.insert(entry_id.clone());
                 }
                 if matches!(act.intent, ActIntent::StopDesk { .. }) {
                     sup.desk_stopped = true;
@@ -1831,7 +1967,13 @@ fn apply_record_to_option(
                 sup.advance_applied_cut(next_cut);
             }
         }
-        What::Began(_) | What::Stopped { .. } | What::Sent { .. } | What::Ended { .. } => {
+        What::Sent { stream, .. } => {
+            if let Some(sup) = sup_slot.as_mut() {
+                sup.known_sent.insert(record.seq, *stream);
+                sup.advance_applied_cut(next_cut);
+            }
+        }
+        What::Began(_) | What::Stopped { .. } | What::Ended { .. } => {
             if let Some(sup) = sup_slot.as_mut() {
                 sup.advance_applied_cut(next_cut);
             }
@@ -1883,6 +2025,27 @@ pub enum ReplayMismatch {
         attempt_id: u64,
         applied_cut: Seq,
     },
+    /// Recorded act's `applied_cut` predates an already-applied supervisor state transition
+    /// (preventing surplus issuance from a stale pre-stop or pre-consumption cut).
+    StaleAppliedCut {
+        act_seq: Seq,
+        attempt_id: u64,
+        applied_cut: Seq,
+        minimum_cut: Seq,
+    },
+    /// Recorded act's `plan_digest` or `rows_version` did not match the active plan at that cut.
+    PlanMismatch {
+        act_seq: Seq,
+        attempt_id: u64,
+        recorded_plan: Digest,
+        active_plan: Digest,
+    },
+    /// Recorded act violated the centralized allowance ledger and was not refused locally.
+    AllowanceViolation {
+        act_seq: Seq,
+        attempt_id: u64,
+        reason: String,
+    },
     /// Replay returned `None` when the tape recorded an act.
     MissingDecision { act_seq: Seq, attempt_id: u64 },
     /// Replayed read trace differed from the recorded trace (e.g. a dropped empty read).
@@ -1924,115 +2087,189 @@ pub struct ReplayReport {
     pub mismatches: Vec<ReplayMismatch>,
 }
 
-/// Replay the entire tape in `tape_dir` using `policy`, verifying BOTH:
-/// 1. **Soundness:** every recorded `capture/act` matches `policy.decide(...)` at its `applied_cut`
-///    on exact trace (empty reads included), authority, and intent.
-/// 2. **Completeness:** every evidenced trigger on the tape (`capture/host` disk-floor readings and
-///    post-plan `Startup` obligations) that requires a policy decision has a matching `capture/act`
-///    recorded on the tape (omitting a required `StopDesk` or `Startup` act fails replay!).
+struct PendingTriggerObligation {
+    trigger: Trigger,
+    expected_at_cut: Seq,
+    proposed: ProposedAct,
+    expected_trace: Vec<TraceEntry>,
+}
+
+/// Replay the entire tape in `tape_dir` in a single streaming `O(N)` pass using a fixed `policy`.
 pub fn replay_verify(
     tape_dir: &Path,
     policy: &dyn AcquisitionPolicy,
 ) -> Result<ReplayReport, SupervisorError> {
+    replay_verify_streaming(tape_dir, Some(policy), None)
+}
+
+/// Policy constructor invoked dynamically on each `capture/plan` statement during streaming replay.
+pub type PolicyFactory<'a> = &'a dyn Fn(&CapturePlan) -> Box<dyn AcquisitionPolicy>;
+
+/// Replay the entire tape in `tape_dir` in a single streaming `O(N)` pass, constructing the active
+/// [`AcquisitionPolicy`] dynamically from each `capture/plan` statement as plan revisions occur.
+pub fn replay_verify_with_policy_factory(
+    tape_dir: &Path,
+    factory: PolicyFactory<'_>,
+) -> Result<ReplayReport, SupervisorError> {
+    replay_verify_streaming(tape_dir, None, Some(factory))
+}
+
+fn replay_verify_streaming(
+    tape_dir: &Path,
+    fixed_policy: Option<&dyn AcquisitionPolicy>,
+    policy_factory: Option<PolicyFactory<'_>>,
+) -> Result<ReplayReport, SupervisorError> {
     let mut reader = directory::Reader::open(tape_dir);
-    let mut all_records: Vec<Record> = Vec::new();
-    loop {
-        match reader.next_item()? {
-            Next::Record(rec) => all_records.push(rec),
-            Next::Marked { .. } => {}
-            Next::End(_) => break,
-        }
-    }
-
-    // Index all recorded acts by sequence number so forward completeness checks can match
-    // required triggers cleanly against what was actually stated on the tape.
-    let mut recorded_acts: Vec<(Seq, ActStatement)> = Vec::new();
-    for record in &all_records {
-        if let What::Stated { channel, bytes, .. } = &record.what {
-            if channel == CHANNEL_ACT {
-                let act = ActStatement::decode(bytes).map_err(|err| {
-                    SupervisorError::CorruptStatement {
-                        seq: record.seq,
-                        channel: channel.clone(),
-                        detail: format!("{err:?}"),
-                    }
-                })?;
-                recorded_acts.push((record.seq, act));
-            }
-        }
-    }
-
+    let mut records_read = 0u64;
     let mut acts_checked = 0u64;
     let mut required_triggers_checked = 0u64;
     let mut mismatches = Vec::new();
     let mut state_at_prefix: Option<Supervisor> = None;
-    let mut consumed_trigger_acts: BTreeSet<Seq> = BTreeSet::new();
+    let mut dynamic_policy: Option<Box<dyn AcquisitionPolicy>> = None;
+    let mut last_supervisor_cut = Seq(0);
+    let mut last_stamp = Stamp {
+        wall_ns: 0,
+        monotonic_ns: 0,
+    };
     let mut startup_checked_for_plan = false;
+    let mut pending_disk_trigger: Option<PendingTriggerObligation> = None;
+    let mut pending_cursor_triggers: BTreeMap<String, PendingTriggerObligation> = BTreeMap::new();
+    let mut pending_connect_triggers: BTreeMap<String, PendingTriggerObligation> = BTreeMap::new();
+    let mut pending_allowance_check: Option<(u64, ReplayMismatch)> = None;
 
-    for (idx, record) in all_records.iter().enumerate() {
-        // Before replacing an active plan, applying a Shutdown StopDesk, or applying a later
-        // post-startup disk floor, verify that every eligible Startup entry of the active plan
-        // was actually issued before shutdown/replacement!
+    let flush_pending_triggers = |disk: &mut Option<PendingTriggerObligation>,
+                                  cursors: &mut BTreeMap<String, PendingTriggerObligation>,
+                                  connects: &mut BTreeMap<String, PendingTriggerObligation>,
+                                  out: &mut Vec<ReplayMismatch>| {
+        if let Some(p) = disk.take() {
+            out.push(ReplayMismatch::MissingRequiredAct {
+                trigger: p.trigger,
+                expected_at_cut: p.expected_at_cut,
+                expected_intent: p.proposed.intent,
+                expected_trace: p.expected_trace,
+            });
+        }
+        for (_, p) in std::mem::take(cursors) {
+            out.push(ReplayMismatch::MissingRequiredAct {
+                trigger: p.trigger,
+                expected_at_cut: p.expected_at_cut,
+                expected_intent: p.proposed.intent,
+                expected_trace: p.expected_trace,
+            });
+        }
+        for (_, p) in std::mem::take(connects) {
+            out.push(ReplayMismatch::MissingRequiredAct {
+                trigger: p.trigger,
+                expected_at_cut: p.expected_at_cut,
+                expected_intent: p.proposed.intent,
+                expected_trace: p.expected_trace,
+            });
+        }
+    };
+
+    loop {
+        let record = match reader.next_item()? {
+            Next::Record(rec) => rec,
+            Next::Marked { .. } => continue,
+            Next::End(_) => break,
+        };
+        records_read += 1;
+        last_stamp = record.at;
+
+        // If a previous act failed allowance check and this record is NOT its local refusal
+        // handoff, flush the AllowanceViolation immediately!
+        if let Some((pending_aid, mismatch)) = pending_allowance_check.take() {
+            let is_local_refusal = match &record.what {
+                What::Stated { channel, bytes, .. } if channel == CHANNEL_HANDOFF => {
+                    match HandoffStatement::decode(bytes) {
+                        Ok(h) => {
+                            h.attempt_id == pending_aid
+                                && matches!(h.result, HandoffResult::RefusedLocalCapability { .. })
+                        }
+                        Err(_) => false,
+                    }
+                }
+                What::Began(_)
+                | What::Stopped { .. }
+                | What::Opened(_)
+                | What::Received { .. }
+                | What::Sent { .. }
+                | What::Ended { .. }
+                | What::Stated { .. } => false,
+            };
+            if !is_local_refusal {
+                mismatches.push(mismatch);
+            }
+        }
+
+        // Pre-record checks against active plan & policy.
         if let What::Stated { channel, bytes, .. } = &record.what {
+            let active_policy: Option<&dyn AcquisitionPolicy> = match fixed_policy {
+                Some(p) => Some(p),
+                None => dynamic_policy.as_deref(),
+            };
+
             if channel == CHANNEL_PLAN {
+                flush_pending_triggers(
+                    &mut pending_disk_trigger,
+                    &mut pending_cursor_triggers,
+                    &mut pending_connect_triggers,
+                    &mut mismatches,
+                );
                 if !startup_checked_for_plan {
-                    if let Some(prev_sup) = &state_at_prefix {
+                    if let (Some(prev_sup), Some(pol)) = (&state_at_prefix, active_policy) {
                         check_missing_startup_acts(
                             prev_sup,
                             record.seq,
                             record.at,
-                            policy,
+                            pol,
                             &mut required_triggers_checked,
                             &mut mismatches,
                         );
                     }
                 }
                 startup_checked_for_plan = false;
-            } else if channel == CHANNEL_HOST && !startup_checked_for_plan {
-                if let Ok(host_stmt) = HostReadingStatement::decode(bytes) {
-                    if host_stmt.decision == HostDiskDecision::StopNearFloor {
-                        if let Some(prev_sup) = &state_at_prefix {
-                            if !prev_sup.started_entries().is_empty() {
-                                check_missing_startup_acts(
-                                    prev_sup,
-                                    record.seq,
-                                    record.at,
-                                    policy,
-                                    &mut required_triggers_checked,
-                                    &mut mismatches,
-                                );
-                                startup_checked_for_plan = true;
+            } else if channel == CHANNEL_HOST {
+                // Any unfulfilled DiskCheck obligation from an earlier capture/host reading is now missed!
+                if let Some(prev) = pending_disk_trigger.take() {
+                    mismatches.push(ReplayMismatch::MissingRequiredAct {
+                        trigger: prev.trigger,
+                        expected_at_cut: prev.expected_at_cut,
+                        expected_intent: prev.proposed.intent,
+                        expected_trace: prev.expected_trace,
+                    });
+                }
+                if !startup_checked_for_plan {
+                    if let Ok(host_stmt) = HostReadingStatement::decode(bytes) {
+                        if host_stmt.decision == HostDiskDecision::StopNearFloor {
+                            if let (Some(prev_sup), Some(pol)) = (&state_at_prefix, active_policy) {
+                                if !prev_sup.started_entries().is_empty() {
+                                    check_missing_startup_acts(
+                                        prev_sup,
+                                        record.seq,
+                                        record.at,
+                                        pol,
+                                        &mut required_triggers_checked,
+                                        &mut mismatches,
+                                    );
+                                    startup_checked_for_plan = true;
+                                }
                             }
                         }
                     }
                 }
-            } else if channel == CHANNEL_ACT {
-                let act = ActStatement::decode(bytes).map_err(|err| {
-                    SupervisorError::CorruptStatement {
-                        seq: record.seq,
-                        channel: channel.clone(),
-                        detail: format!("{err:?}"),
-                    }
-                })?;
-                if matches!(act.intent, ActIntent::StopDesk { .. }) && !startup_checked_for_plan {
-                    if let Some(prev_sup) = &state_at_prefix {
-                        check_missing_startup_acts(
-                            prev_sup,
-                            record.seq,
-                            record.at,
-                            policy,
-                            &mut required_triggers_checked,
-                            &mut mismatches,
-                        );
-                        startup_checked_for_plan = true;
+            } else if channel == CHANNEL_CURSOR {
+                if let Ok(cursor_stmt) = CursorStatement::decode(bytes) {
+                    if let Some(prev) = pending_cursor_triggers.remove(&cursor_stmt.entry_id) {
+                        mismatches.push(ReplayMismatch::MissingRequiredAct {
+                            trigger: prev.trigger,
+                            expected_at_cut: prev.expected_at_cut,
+                            expected_intent: prev.proposed.intent,
+                            expected_trace: prev.expected_trace,
+                        });
                     }
                 }
-            }
-        }
-
-        // 1. Soundness check for every recorded `capture/act`.
-        if let What::Stated { channel, bytes, .. } = &record.what {
-            if channel == CHANNEL_ACT {
+            } else if channel == CHANNEL_ACT {
                 acts_checked += 1;
                 let act = ActStatement::decode(bytes).map_err(|err| {
                     SupervisorError::CorruptStatement {
@@ -2042,20 +2279,87 @@ pub fn replay_verify(
                     }
                 })?;
 
+                let Some(view_sup) = &state_at_prefix else {
+                    return Err(SupervisorError::NoPlanOnTape);
+                };
+                let Some(pol) = active_policy else {
+                    return Err(SupervisorError::NoPlanOnTape);
+                };
+
+                if matches!(act.intent, ActIntent::StopDesk { .. }) && !startup_checked_for_plan {
+                    check_missing_startup_acts(
+                        view_sup,
+                        record.seq,
+                        record.at,
+                        pol,
+                        &mut required_triggers_checked,
+                        &mut mismatches,
+                    );
+                    startup_checked_for_plan = true;
+                }
+
+                // 1. Cut, plan, allowance, and exact single-pass policy decision checks.
                 if act.applied_cut > record.seq {
                     mismatches.push(ReplayMismatch::FutureAppliedCut {
                         act_seq: record.seq,
                         attempt_id: act.attempt_id,
                         applied_cut: act.applied_cut,
                     });
+                } else if act.applied_cut < last_supervisor_cut {
+                    mismatches.push(ReplayMismatch::StaleAppliedCut {
+                        act_seq: record.seq,
+                        attempt_id: act.attempt_id,
+                        applied_cut: act.applied_cut,
+                        minimum_cut: last_supervisor_cut,
+                    });
                 } else {
-                    let view_sup = reconstruct_at_cut(&all_records, act.applied_cut)?;
-                    let Some(view_sup) = view_sup else {
-                        return Err(SupervisorError::NoPlanOnTape);
-                    };
-                    let state_ref: &dyn StateView = &view_sup;
+                    if act.plan_digest != view_sup.plan_digest()
+                        || act.rows_version != view_sup.plan().rows_version
+                    {
+                        mismatches.push(ReplayMismatch::PlanMismatch {
+                            act_seq: record.seq,
+                            attempt_id: act.attempt_id,
+                            recorded_plan: act.plan_digest,
+                            active_plan: view_sup.plan_digest(),
+                        });
+                    }
+                    if !act.authority.allowance_key.is_empty() {
+                        match view_sup.allowances().is_available(
+                            &act.authority.allowance_key,
+                            act.authority.allowance_cost,
+                            act.clock_at_choice.monotonic_ns,
+                        ) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                pending_allowance_check = Some((
+                                    act.attempt_id,
+                                    ReplayMismatch::AllowanceViolation {
+                                        act_seq: record.seq,
+                                        attempt_id: act.attempt_id,
+                                        reason: format!(
+                                            "allowance {:?} exhausted at monotonic_ns {}",
+                                            act.authority.allowance_key,
+                                            act.clock_at_choice.monotonic_ns
+                                        ),
+                                    },
+                                ));
+                            }
+                            Err(err) => {
+                                pending_allowance_check = Some((
+                                    act.attempt_id,
+                                    ReplayMismatch::AllowanceViolation {
+                                        act_seq: record.seq,
+                                        attempt_id: act.attempt_id,
+                                        reason: err.to_string(),
+                                    },
+                                ));
+                            }
+                        }
+                    }
+
+                    let state_ref: &dyn StateView = view_sup;
                     let mut recording = RecordingView::new(state_ref);
-                    let decision = policy.decide(
+                    let decision = pol.decide(
                         &act.trigger,
                         act.applied_cut,
                         act.clock_at_choice,
@@ -2094,52 +2398,96 @@ pub fn replay_verify(
                             }
                         }
                     }
+
+                    // Consume matching pending trigger obligation if fulfilled by this valid act!
+                    if let Some(ref p) = pending_disk_trigger {
+                        if act.applied_cut >= p.expected_at_cut
+                            && act.trigger == p.trigger
+                            && act.intent == p.proposed.intent
+                            && act.authority == p.proposed.authority
+                        {
+                            pending_disk_trigger = None;
+                        }
+                    }
+                    if let Some(eid) = intent_entry_id(&act.intent) {
+                        let cursor_matches = match pending_cursor_triggers.get(eid) {
+                            Some(p) => {
+                                act.applied_cut >= p.expected_at_cut
+                                    && act.trigger == p.trigger
+                                    && act.intent == p.proposed.intent
+                                    && act.authority == p.proposed.authority
+                            }
+                            None => false,
+                        };
+                        if cursor_matches {
+                            pending_cursor_triggers.remove(eid);
+                        }
+                        let connect_matches = match pending_connect_triggers.get(eid) {
+                            Some(p) => {
+                                act.applied_cut >= p.expected_at_cut
+                                    && act.trigger == p.trigger
+                                    && act.intent == p.proposed.intent
+                                    && act.authority == p.proposed.authority
+                            }
+                            None => false,
+                        };
+                        if connect_matches {
+                            pending_connect_triggers.remove(eid);
+                        }
+                    }
                 }
             }
         }
 
         // Advance evidenced state through `record`.
-        apply_record_to_option(&mut state_at_prefix, record)?;
+        apply_record_to_option(&mut state_at_prefix, &record)?;
 
-        // 2. Window-bound, single-consumption completeness checks on evidenced triggers.
+        // Update `last_supervisor_cut` on every supervisor-authored state record so no subsequent
+        // act can claim an `applied_cut` predating an already-applied supervisor transition.
         if let What::Stated { channel, bytes, .. } = &record.what {
+            let is_supervisor_state = matches!(
+                channel.as_str(),
+                CHANNEL_PLAN
+                    | CHANNEL_ACT
+                    | CHANNEL_HANDOFF
+                    | CHANNEL_OUTCOME
+                    | CHANNEL_HOST
+                    | CHANNEL_CURSOR
+                    | CHANNEL_GOVERNANCE
+                    | CHANNEL_GRAPH_DELTA
+            );
+            if is_supervisor_state {
+                last_supervisor_cut = Seq(record.seq.0 + 1);
+            }
+
+            if channel == CHANNEL_PLAN {
+                if let (Some(factory), Some(sup)) = (policy_factory, &state_at_prefix) {
+                    dynamic_policy = Some(factory(sup.plan()));
+                }
+            }
+
+            let active_policy: Option<&dyn AcquisitionPolicy> = match fixed_policy {
+                Some(p) => Some(p),
+                None => dynamic_policy.as_deref(),
+            };
+
+            // 2. Register post-record required trigger obligations.
             if channel == CHANNEL_HOST {
-                if let Some(sup) = &state_at_prefix {
+                if let (Some(sup), Some(pol)) = (&state_at_prefix, active_policy) {
                     let after_cut = Seq(record.seq.0 + 1);
-                    let window_end = next_trigger_boundary(&all_records[idx + 1..], None);
                     let state_ref: &dyn StateView = sup;
                     let mut recording = RecordingView::new(state_ref);
                     let required =
-                        policy.decide(&Trigger::DiskCheck, after_cut, record.at, &mut recording);
+                        pol.decide(&Trigger::DiskCheck, after_cut, record.at, &mut recording);
                     let expected_trace = recording.into_trace();
                     required_triggers_checked += 1;
                     if let Some(proposed) = required {
-                        let matched_seq = recorded_acts.iter().find_map(|(seq, act)| {
-                            if *seq >= after_cut
-                                && *seq < window_end
-                                && !consumed_trigger_acts.contains(seq)
-                                && act.applied_cut >= after_cut
-                                && act.applied_cut <= *seq
-                                && act.trigger == Trigger::DiskCheck
-                                && act.intent == proposed.intent
-                                && act.authority == proposed.authority
-                            {
-                                Some(*seq)
-                            } else {
-                                None
-                            }
+                        pending_disk_trigger = Some(PendingTriggerObligation {
+                            trigger: Trigger::DiskCheck,
+                            expected_at_cut: after_cut,
+                            proposed,
+                            expected_trace,
                         });
-                        match matched_seq {
-                            Some(seq) => {
-                                consumed_trigger_acts.insert(seq);
-                            }
-                            None => mismatches.push(ReplayMismatch::MissingRequiredAct {
-                                trigger: Trigger::DiskCheck,
-                                expected_at_cut: after_cut,
-                                expected_intent: proposed.intent,
-                                expected_trace,
-                            }),
-                        }
                     }
                 }
             } else if channel == CHANNEL_CURSOR {
@@ -2150,44 +2498,73 @@ pub fn replay_verify(
                         detail: format!("{err:?}"),
                     }
                 })?;
-                if let Some(sup) = &state_at_prefix {
+                if let (Some(sup), Some(pol)) = (&state_at_prefix, active_policy) {
                     let after_cut = Seq(record.seq.0 + 1);
-                    let window_end = next_trigger_boundary(
-                        &all_records[idx + 1..],
-                        Some(cursor_stmt.entry_id.as_str()),
-                    );
                     let trigger = Trigger::Record(record.seq);
                     let state_ref: &dyn StateView = sup;
                     let mut recording = RecordingView::new(state_ref);
-                    let required = policy.decide(&trigger, after_cut, record.at, &mut recording);
+                    let required = pol.decide(&trigger, after_cut, record.at, &mut recording);
                     let expected_trace = recording.into_trace();
                     required_triggers_checked += 1;
                     if let Some(proposed) = required {
-                        let matched_seq = recorded_acts.iter().find_map(|(seq, act)| {
-                            if *seq >= after_cut
-                                && *seq < window_end
-                                && !consumed_trigger_acts.contains(seq)
-                                && act.applied_cut >= after_cut
-                                && act.applied_cut <= *seq
-                                && act.trigger == trigger
-                                && act.intent == proposed.intent
-                                && act.authority == proposed.authority
-                            {
-                                Some(*seq)
-                            } else {
-                                None
-                            }
-                        });
-                        match matched_seq {
-                            Some(seq) => {
-                                consumed_trigger_acts.insert(seq);
-                            }
-                            None => mismatches.push(ReplayMismatch::MissingRequiredAct {
+                        pending_cursor_triggers.insert(
+                            cursor_stmt.entry_id,
+                            PendingTriggerObligation {
                                 trigger,
                                 expected_at_cut: after_cut,
-                                expected_intent: proposed.intent,
+                                proposed,
                                 expected_trace,
-                            }),
+                            },
+                        );
+                    }
+                }
+            } else if channel == CHANNEL_HANDOFF {
+                let handoff_stmt = HandoffStatement::decode(bytes).map_err(|err| {
+                    SupervisorError::CorruptStatement {
+                        seq: record.seq,
+                        channel: channel.clone(),
+                        detail: format!("{err:?}"),
+                    }
+                })?;
+                if matches!(
+                    handoff_stmt.result,
+                    HandoffResult::AcceptedByTransport { .. }
+                ) {
+                    if let (Some(sup), Some(pol)) = (&state_at_prefix, active_policy) {
+                        let is_open_handoff = match sup.attempts().get(&handoff_stmt.attempt_id) {
+                            Some(t) => match &t.act.intent {
+                                ActIntent::OpenStream { entry_id, .. } => Some(entry_id.clone()),
+                                ActIntent::Subscribe { .. }
+                                | ActIntent::Unsubscribe { .. }
+                                | ActIntent::RotateDepthSlot { .. }
+                                | ActIntent::PagedRead { .. }
+                                | ActIntent::FetchDocument { .. }
+                                | ActIntent::NtpSync { .. }
+                                | ActIntent::CloseStream { .. }
+                                | ActIntent::StopDesk { .. } => None,
+                            },
+                            None => None,
+                        };
+                        if let Some(eid) = is_open_handoff {
+                            let after_cut = Seq(record.seq.0 + 1);
+                            let trigger = Trigger::Record(record.seq);
+                            let state_ref: &dyn StateView = sup;
+                            let mut recording = RecordingView::new(state_ref);
+                            let required =
+                                pol.decide(&trigger, after_cut, record.at, &mut recording);
+                            let expected_trace = recording.into_trace();
+                            required_triggers_checked += 1;
+                            if let Some(proposed) = required {
+                                pending_connect_triggers.insert(
+                                    eid,
+                                    PendingTriggerObligation {
+                                        trigger,
+                                        expected_at_cut: after_cut,
+                                        proposed,
+                                        expected_trace,
+                                    },
+                                );
+                            }
                         }
                     }
                 }
@@ -2195,23 +2572,29 @@ pub fn replay_verify(
         }
     }
 
-    // 3. Final Startup completeness check for the active plan if not already checked before a
-    //    StopDesk / plan replacement.
+    // Flush any pending allowance violation or unfulfilled trigger obligations at end of tape.
+    if let Some((_, mismatch)) = pending_allowance_check.take() {
+        mismatches.push(mismatch);
+    }
+    flush_pending_triggers(
+        &mut pending_disk_trigger,
+        &mut pending_cursor_triggers,
+        &mut pending_connect_triggers,
+        &mut mismatches,
+    );
+
+    // 3. Final Startup completeness check for the active plan if not already checked.
+    let final_policy: Option<&dyn AcquisitionPolicy> = match fixed_policy {
+        Some(p) => Some(p),
+        None => dynamic_policy.as_deref(),
+    };
     if !startup_checked_for_plan {
-        if let Some(final_sup) = &state_at_prefix {
-            let final_cut = final_sup.applied_cut();
-            let last_stamp = match all_records.last() {
-                Some(r) => r.at,
-                None => Stamp {
-                    wall_ns: 0,
-                    monotonic_ns: 0,
-                },
-            };
+        if let (Some(final_sup), Some(pol)) = (&state_at_prefix, final_policy) {
             check_missing_startup_acts(
                 final_sup,
-                final_cut,
+                final_sup.applied_cut(),
                 last_stamp,
-                policy,
+                pol,
                 &mut required_triggers_checked,
                 &mut mismatches,
             );
@@ -2219,34 +2602,11 @@ pub fn replay_verify(
     }
 
     Ok(ReplayReport {
-        records_read: u64::try_from(all_records.len()).expect("len fits u64"),
+        records_read,
         acts_checked,
         required_triggers_checked,
         mismatches,
     })
-}
-
-fn next_trigger_boundary(tail: &[Record], cursor_entry: Option<&str>) -> Seq {
-    for rec in tail {
-        if let What::Stated { channel, bytes, .. } = &rec.what {
-            if channel == CHANNEL_PLAN {
-                return rec.seq;
-            }
-            if cursor_entry.is_none() && channel == CHANNEL_HOST {
-                return rec.seq;
-            }
-            if let Some(entry_id) = cursor_entry {
-                if channel == CHANNEL_CURSOR {
-                    if let Ok(stmt) = CursorStatement::decode(bytes) {
-                        if stmt.entry_id == entry_id {
-                            return rec.seq;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Seq(u64::MAX)
 }
 
 fn check_missing_startup_acts(

@@ -1046,7 +1046,13 @@ fn ntp_udp_offset_bound_and_mismatched_origin_rejection() {
         test_tape.clock(),
     )
     .expect_err("mismatched origin timestamp must fault");
-    assert!(matches!(err, ntp::Error::Protocol(_)));
+    assert!(matches!(
+        err,
+        ntp::Error::AfterSend {
+            timed_out: false,
+            ..
+        }
+    ));
     srv.join().expect("srv join");
 
     let records = test_tape.close_and_read_all();

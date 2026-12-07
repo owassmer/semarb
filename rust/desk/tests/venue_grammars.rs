@@ -20,7 +20,9 @@ use codec::{
     catalog_sources, coinbase_rest_v3, coinbase_ws_advanced, ibkr_tws, kalshi_rest_v2,
     kalshi_ws_sbe_v1, kalshi_ws_v2, pmus_rest_retail, pmus_ws_retail,
 };
-use desk::capture::grammars::{pmus_released_observation, projector_for_entry};
+use desk::capture::grammars::{
+    parse_ibkr_contract_spec, pmus_released_observation, projector_for_entry,
+};
 use desk::capture::graph::{hash_key_u64, GraphDelta, ReleasedObservation};
 use desk::capture::plan::{
     AllowanceSpec, CapturePlan, DiskGuard, EntryAuthority, PlanEntry, PlanTapeSettings, RootRule,
@@ -133,7 +135,39 @@ fn entry_for(
         silence_timeout_ms: 15_000,
         refresh_every_secs: None,
         max_subjects_per_connection: None,
+        auth: None,
+        feed: None,
+        initial_subjects: Vec::new(),
     }
+}
+
+fn read_masked_client_ws_text(io: &mut impl std::io::Read) -> String {
+    let mut hdr = [0u8; 2];
+    io.read_exact(&mut hdr).expect("read client ws hdr");
+    assert_eq!(hdr[0] & 0x0F, 0x1, "expected client text frame");
+    assert_ne!(hdr[1] & 0x80, 0, "RFC 6455 client frames must be masked");
+    let len_code = hdr[1] & 0x7F;
+    let payload_len = match len_code {
+        126 => {
+            let mut b = [0u8; 2];
+            io.read_exact(&mut b).expect("read len16");
+            usize::from(u16::from_be_bytes(b))
+        }
+        127 => {
+            let mut b = [0u8; 8];
+            io.read_exact(&mut b).expect("read len64");
+            usize::try_from(u64::from_be_bytes(b)).expect("fits usize")
+        }
+        n => usize::from(n),
+    };
+    let mut mask = [0u8; 4];
+    io.read_exact(&mut mask).expect("read ws mask");
+    let mut payload = vec![0u8; payload_len];
+    io.read_exact(&mut payload).expect("read ws payload");
+    for (i, byte) in payload.iter_mut().enumerate() {
+        *byte ^= mask[i % 4];
+    }
+    String::from_utf8(payload).expect("valid utf8 client frame")
 }
 
 fn generate_self_signed_tls() -> (Arc<rustls::ServerConfig>, TrustStore) {
@@ -442,10 +476,22 @@ fn all_registered_grammars_project_real_archived_venue_fixtures() {
                 entry_id: entry.id.clone(),
                 slot: 0,
                 cancel_subject: None,
-                request_subject: "751234567".to_owned(),
+                request_subject: "conid:751234567@FORECASTX".to_owned(),
             })
             .expect("encode ReqMktDepth");
         assert!(matches!(encoded, Some(OutboundPayload::TwsUnit(ref b)) if b.len() > 4));
+
+        // Orthogonal multi-asset IBKR contract parsing (zero hardcoded ForecastEx narrowing!).
+        let opt = parse_ibkr_contract_spec("XSP:OPT:SMART:USD");
+        assert_eq!(opt.symbol.as_deref(), Some("XSP"));
+        assert_eq!(opt.sec_type.as_deref(), Some("OPT"));
+        assert_eq!(opt.exchange.as_deref(), Some("SMART"));
+        let fut = parse_ibkr_contract_spec("ZQ:FUT:CBOT:USD");
+        assert_eq!(fut.symbol.as_deref(), Some("ZQ"));
+        assert_eq!(fut.exchange.as_deref(), Some("CBOT"));
+        let fx = parse_ibkr_contract_spec("conid:751234567@FORECASTX");
+        assert_eq!(fx.con_id, Some(751_234_567));
+        assert_eq!(fx.exchange.as_deref(), Some("FORECASTX"));
 
         // Legacy v187 text handshake + frame also project cleanly.
         let mut proj_v187 = projector_for_entry(&entry).expect("ibkr tws v187");
@@ -627,8 +673,26 @@ fn end_to_end_live_loopback_desk_record_with_kalshi_ws_v2_grammar() {
         tls.write_all(resp.as_bytes()).expect("write 101");
         tls.flush().expect("flush 101");
 
-        // 1. Subscribed ack (`sid: 7`).
-        let f0 = r#"{"id":1,"type":"subscribed","msg":{"channel":"multivariate_market_lifecycle","sid":7}}"#;
+        // 0. Wait for the recorder's real authorized `subscribe` frame before releasing any data!
+        let sub_text = read_masked_client_ws_text(&mut tls);
+        let sub_json: Value = serde_json::from_str(&sub_text).expect("valid subscribe JSON");
+        assert_eq!(
+            sub_json.get("cmd").and_then(Value::as_str),
+            Some("subscribe")
+        );
+        assert_eq!(sub_json.get("id").and_then(Value::as_u64), Some(1));
+        assert_eq!(
+            sub_json
+                .get("params")
+                .and_then(|p| p.get("channels"))
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_str),
+            Some("market_lifecycle_v2")
+        );
+
+        // 1. Correlated `subscribed` ack (`id: 1, sid: 7`).
+        let f0 = r#"{"id":1,"type":"subscribed","msg":{"channel":"market_lifecycle_v2","sid":7}}"#;
         send_ws_frame(&mut tls, 0x1, f0.as_bytes());
 
         // 2. seq 1: in-class market_lifecycle_v2 created frame (KEPT + emits DBSP graph_delta!).
@@ -726,6 +790,9 @@ fn end_to_end_live_loopback_desk_record_with_kalshi_ws_v2_grammar() {
             silence_timeout_ms: 5_000,
             refresh_every_secs: None,
             max_subjects_per_connection: None,
+            auth: None,
+            feed: Some("market_lifecycle_v2".to_owned()),
+            initial_subjects: Vec::new(),
         }],
     };
     let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
@@ -803,6 +870,18 @@ fn end_to_end_live_loopback_desk_record_with_kalshi_ws_v2_grammar() {
         cl.reached.contains("kalshi.event_ticker:KXEVT-LIVE-1"),
         "expected bidirectional closure to reach parent event_ticker, got {:?}",
         cl.reached
+    );
+
+    // Verify BOTH OpenStream and Subscribe acts were issued and Subscribe settled cleanly via
+    // correlated `id: 1` ack after real What::Sent bytes left!
+    let subscribe_attempt = recovered
+        .attempts()
+        .values()
+        .find(|a| matches!(a.act.intent, ActIntent::Subscribe { .. }))
+        .expect("expected durable Subscribe act after Connected");
+    assert!(
+        !subscribe_attempt.unresolved_external_effect,
+        "correlated subscribed ack (id=1) MUST settle the Subscribe attempt"
     );
 
     // Full read-trace & completeness replay passes with ZERO mismatches!
