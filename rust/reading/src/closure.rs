@@ -62,6 +62,10 @@ impl DependencyGraph {
         &self.nodes
     }
 
+    pub fn contains_node(&self, node: &WriterScopedSourceId) -> bool {
+        self.nodes.contains(node)
+    }
+
     pub fn pulls_of(&self, node: &WriterScopedSourceId) -> Option<&BTreeSet<WriterScopedSourceId>> {
         self.pull.get(node)
     }
@@ -156,6 +160,21 @@ pub fn bi_closure(
     }
 
     let mut open_premises = Vec::new();
+    // Sierra c1ddd7d §2: An empty held graph or an unadmitted root CANNOT license full-corpus closure!
+    let missing_roots: Vec<String> = root_set
+        .iter()
+        .filter(|r| !graph.contains_node(r))
+        .map(|r| format!("{}/{}/{}", r.authority, r.source_key, r.version_id))
+        .collect();
+    if !missing_roots.is_empty() {
+        open_premises.push(OpenPremise {
+            premise: format!(
+                "closure roots absent from admitted dependency graph: {:?}",
+                missing_roots
+            ),
+            job: format!("admit missing root source versions: {:?}", missing_roots),
+        });
+    }
     match &incoming_coverage {
         IncomingPushCoverage::Covered {
             governing_authorities,

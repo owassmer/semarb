@@ -29,8 +29,8 @@ use reading::passage::{
     WriterScopedSourceId,
 };
 use reading::tail::{
-    evaluate_tail_decisiveness, OmittedInfluenceCertificate, OmittedInfluenceEvent, OutcomeBracket,
-    ScoutSignal, TailDecision,
+    evaluate_tail_decisiveness, JointTighteningWitness, OmittedInfluenceCertificate,
+    OmittedInfluenceEvent, OutcomeBracket, ScoutSignal, TailDecision,
 };
 use reading::ReadingError;
 use tape::record::{Cut, Digest, Identity, Record, Run, RunId, Seq, Stamp, What};
@@ -260,6 +260,14 @@ fn bidirectional_closure_incoming_push_coverage_viterbi_and_dbsp() {
     assert!(closed_ok.licenses_full_corpus_closure());
     assert_eq!(closed_ok.closed_nodes.len(), 4);
 
+    // 4b. Sierra c1ddd7d §2 control: empty held graph with unadmitted root MUST NOT license full closure!
+    let empty_graph = DependencyGraph::new();
+    let missing_root_res = bi_closure(&empty_graph, std::slice::from_ref(&combo), full_cov.clone());
+    assert!(
+        !missing_root_res.licenses_full_corpus_closure(),
+        "empty graph / missing root MUST surface OpenPremise and NOT license full closure!"
+    );
+
     // 5. Viterbi max-product semiring convergence on cyclic graph!
     let mut weights = BTreeMap::new();
     weights.insert((combo.clone(), brpres.clone()), rat(4, 5));
@@ -371,8 +379,31 @@ fn premised_tail_widening_scout_separation_and_joint_provenance_tightening() {
         TailDecision::IndecisiveFetchMore { .. }
     ));
 
-    // 4. Tighter certified joint provenance bound `3/20 < union(5/20)`: `2*eps = 3/10 < 4/10` => Decisive!
-    let cert_joint = OmittedInfluenceCertificate::new(evs, Some(rat(3, 20))).expect("joint cert");
+    // 4. Sierra c1ddd7d §2 control: unsupported joint bound 0 under positive marginal MUST be refused!
+    assert!(matches!(
+        OmittedInfluenceCertificate::new(
+            evs.clone(),
+            Some(JointTighteningWitness {
+                bound: ExactRat::ZERO,
+                law_family_ref: "family:v1".to_owned(),
+                proof_digest: Digest::of(b"unverified"),
+                attests_structural_vacuity: false,
+            })
+        ),
+        Err(ReadingError::UnlicensedOmittedInfluence { .. })
+    ));
+
+    // 5. Tighter certified joint provenance bound `3/20 < union(5/20)` with witness: `2*eps = 3/10 < 4/10` => Decisive!
+    let cert_joint = OmittedInfluenceCertificate::new(
+        evs,
+        Some(JointTighteningWitness {
+            bound: rat(3, 20),
+            law_family_ref: "family:v1".to_owned(),
+            proof_digest: Digest::of(b"joint-provenance-proof-v1"),
+            attests_structural_vacuity: false,
+        }),
+    )
+    .expect("joint cert");
     let dec =
         evaluate_tail_decisiveness(&brackets, 2, Some(&cert_joint), "fetch u1/u2").expect("eval");
     assert!(matches!(
@@ -590,7 +621,7 @@ fn well_posed_question_tie_preservation_and_authenticated_publication() {
             Ok(RecordedModelReply {
                 deployment_id: "bison-1-hosted-replay".to_owned(),
                 model_version: "2026-12-03".to_owned(),
-                request_digest: request.question_digest,
+                request_digest: request.canonical_digest(),
                 reply_digest: Digest::of(b"tied-reply"),
                 // Exact 0.125-grid tie between option 0 and option 1 (`3/8` each) + `1/4` abstention!
                 probability_grid: vec![rat(3, 8), rat(3, 8)],
@@ -608,15 +639,35 @@ fn well_posed_question_tie_preservation_and_authenticated_publication() {
         candidate_labels: labels.clone(),
     };
     let reply = TiedReplayTransport.invoke(&req).expect("invoke");
-    let leaf = leaf_judgment_from_reply(&q, &labels, &reply, vec!["kalshi.rules".to_owned()])
-        .expect("leaf");
-    // Exact tie MUST produce `NotSettledByText(["EXHAUSTIVE", "NON_EXHAUSTIVE"])`, NOT `Settled("EXHAUSTIVE")`!
-    assert!(
-        leaf.outcomes
-            .iter()
-            .all(|(disp, _)| !matches!(disp, TextDisposition::Settled(_))),
-        "exact grid tie MUST NOT collapse to option 0!"
+    let leaf =
+        leaf_judgment_from_reply(&q, &req, &reply, vec!["kalshi.rules".to_owned()]).expect("leaf");
+    // Sierra c1ddd7d §2: keep the tied settled distribution intact (`3/8` EXHAUSTIVE, `3/8`
+    // NON_EXHAUSTIVE) AND keep affirmative `NotSettledByText` strictly from `abstention_mass` (`1/4`)!
+    assert_eq!(leaf.outcomes.len(), 3);
+    assert_eq!(
+        leaf.outcomes[0],
+        (TextDisposition::Settled("EXHAUSTIVE".to_owned()), rat(3, 8))
     );
+    assert_eq!(
+        leaf.outcomes[1],
+        (
+            TextDisposition::Settled("NON_EXHAUSTIVE".to_owned()),
+            rat(3, 8)
+        )
+    );
+    assert!(matches!(
+        &leaf.outcomes[2],
+        (TextDisposition::NotSettledByText { alternatives }, m)
+            if alternatives.len() == 2 && *m == rat(1, 4)
+    ));
+
+    // Sierra c1ddd7d §2 control: unrelated reply request_digest MUST be refused!
+    let mut unrelated_reply = reply.clone();
+    unrelated_reply.request_digest = Digest::of(b"unrelated-request");
+    assert!(matches!(
+        leaf_judgment_from_reply(&q, &req, &unrelated_reply, vec!["kalshi.rules".to_owned()]),
+        Err(ReadingError::Transport { .. })
+    ));
 
     // 3. Sierra §2 control: `JudgmentPublication` authenticates actual prefix on `Dataset`,
     //    rejecting forged digest at same ordinal and backwards availability cut!

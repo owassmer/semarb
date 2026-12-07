@@ -1238,6 +1238,58 @@ fn verify_exported_mlx_bundle_parity_if_present() {
                         "Rust vs MLX minute-one p_yes mismatch: got={got_p} vs mlx={exp_p}"
                     );
                 }
+
+                // Also verify continuous-time SSM `step_assertion` parity against MLX if present!
+                if let Some(codec::json::JsonValue::Number(exp_step_num)) =
+                    obj.get("expected_stepped_p_yes")
+                {
+                    let exp_step_p: f32 = exp_step_num.raw_token().parse().expect("exp_step_p");
+                    let perm_entry = dataset::evaluator::PermittedAssertion {
+                        projected_index: 0,
+                        exposed_at_permitted_step: 1,
+                        newly_visible_at_cut: true,
+                        row_id: "kalshi.trade.v1".to_owned(),
+                        content: AssertionContent::TradePrint {
+                            price: ExactRat::new(65, 100).expect("0.65"),
+                            size: ExactRat::from_int(25),
+                            aggressor_side: Some("buy".to_owned()),
+                        },
+                        occurrence_id: None,
+                        revision_key: None,
+                        permitted_source_instant: None,
+                        authority: "kalshi".to_owned(),
+                        target_mechanism_writer: "kalshi".to_owned(),
+                        stratum: ProvenanceStratum::RecordObs,
+                        lineage: vec!["kalshi:ws/v2:trade".to_owned()],
+                        subject: SubjectId::new("parity", "probe"),
+                        releases_condition: None,
+                    };
+                    let empty_cov = PermittedCoverageSummary {
+                        streams: Vec::new(),
+                    };
+                    engine
+                        .step_assertion(&mut st, &perm_entry, &empty_cov, &[])
+                        .expect("step parity assertion");
+                    let r2 = engine
+                        .read(
+                            &st,
+                            &LatentQuery::CredalDistribution {
+                                scope_id: "parity".to_owned(),
+                                subject: SubjectId::new("parity", "probe"),
+                                kl_certificate: None,
+                            },
+                            None,
+                            &AnswerEnclosure::UnboundedOpen,
+                        )
+                        .expect("read after step");
+                    if let LatentAnswer::CredalProbability { point_p_yes, .. } = r2.raw_learned {
+                        let got_step_p = latent::math::exact_rat_to_f32(point_p_yes).expect("f32");
+                        assert!(
+                            (got_step_p - exp_step_p).abs() < 1e-4,
+                            "Rust vs MLX stepped SSM p_yes mismatch: got={got_step_p} vs mlx={exp_step_p}"
+                        );
+                    }
+                }
             }
         }
     }

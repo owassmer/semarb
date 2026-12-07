@@ -288,8 +288,9 @@ impl CashCompletionCorrespondence {
         })
     }
 
-    /// Evaluate exact worst-case and best-case portfolio payoff across ALL admissible graded
-    /// completions in `Γ`: `pi_cert(w | Γ, B) = min_{omega in Γ} <w, C(omega)> - C_B(w)`.
+    /// Evaluate exact minimum and maximum portfolio payoff strictly **over the supplied table**
+    /// (suitable for tentative proposals, discovery, and adversarial testing — does NOT by itself
+    /// certify all admissible continuations without passage provenance and full closure!).
     pub fn evaluate_portfolio_bracket(
         &self,
         weights: &[ExactRat],
@@ -334,6 +335,27 @@ impl CashCompletionCorrespondence {
             max_net_upside,
             adversarial_witness_world_id: witness_id.to_owned(),
         })
+    }
+
+    /// Evaluate a **provenance-grounded** payoff bracket requiring EVERY admissible world
+    /// completion in `self` to cite at least one admitted [`Passage`] (`sierra-centre-c1ddd7d.md`
+    /// §2: refuses an ungrounded one-world table with empty provenance!).
+    pub fn evaluate_provenance_backed_bracket(
+        &self,
+        weights: &[ExactRat],
+        execution_cost: ExactRat,
+    ) -> Result<CertifiedPayoffBracket, ReadingError> {
+        for world in &self.admissible_completions {
+            if world.citing_passages.is_empty() {
+                return Err(ReadingError::EmptyNonemptyWitness {
+                    detail: format!(
+                        "world `{}` lacks citing_passages provenance for grounded cash bracket",
+                        world.world_id
+                    ),
+                });
+            }
+        }
+        self.evaluate_portfolio_bracket(weights, execution_cost)
     }
 }
 

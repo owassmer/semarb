@@ -37,23 +37,36 @@ pub struct OmittedInfluenceEvent {
     pub law_family_ref: String,
 }
 
+/// Explicit proof witness required whenever claiming a joint omitted-influence bound strictly
+/// tighter than the assumption-free Boole union bound (`sierra-centre-c1ddd7d.md` §2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JointTighteningWitness {
+    pub bound: ExactRat,
+    pub law_family_ref: String,
+    pub proof_digest: tape::record::Digest,
+    /// Must be `true` ONLY when the proof explicitly establishes structural vacuity (zero joint
+    /// difference probability) despite positive individual event upper bounds.
+    pub attests_structural_vacuity: bool,
+}
+
 /// Licensed omitted-influence certificate over unacquired passages `U`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OmittedInfluenceCertificate {
     events: Vec<OmittedInfluenceEvent>,
-    /// Optional tighter joint provenance event bound `Q(M_S) <= sum_j p_j` when structural
-    /// dependence is certified (`provenanceEventStrictlyTighterThanUnionBound`).
-    joint_provenance_bound: Option<ExactRat>,
+    /// Optional tighter joint provenance event bound `Q(M_S) <= sum_j p_j` backed by an explicit
+    /// [`JointTighteningWitness`] (`provenanceEventStrictlyTighterThanUnionBound`).
+    joint_provenance_witness: Option<JointTighteningWitness>,
 }
 
 impl OmittedInfluenceCertificate {
     /// Construct a verified omitted-influence certificate, refusing missing coverage witnesses,
-    /// empty law-family references, out-of-range probabilities, or invalid joint bounds.
+    /// empty law-family references, out-of-range probabilities, or unsupported joint bounds.
     pub fn new(
         events: Vec<OmittedInfluenceEvent>,
-        joint_provenance_bound: Option<ExactRat>,
+        joint_provenance_witness: Option<JointTighteningWitness>,
     ) -> Result<Self, ReadingError> {
         let mut union_sum = ExactRat::ZERO;
+        let mut max_marginal = ExactRat::ZERO;
         for ev in &events {
             if !ev.covers_difference_event {
                 return Err(ReadingError::UnlicensedOmittedInfluence {
@@ -81,6 +94,9 @@ impl OmittedInfluenceCertificate {
                     ),
                 });
             }
+            if ev.max_prob_in_admitted_family > max_marginal {
+                max_marginal = ev.max_prob_in_admitted_family;
+            }
             union_sum = union_sum.checked_add(ev.max_prob_in_admitted_family)?;
         }
         let capped_union = if union_sum > ExactRat::ONE {
@@ -88,18 +104,35 @@ impl OmittedInfluenceCertificate {
         } else {
             union_sum
         };
-        if let Some(jb) = joint_provenance_bound {
-            if jb < ExactRat::ZERO || jb > capped_union {
+        if let Some(ref witness) = joint_provenance_witness {
+            if witness.law_family_ref.is_empty() {
+                return Err(ReadingError::UnlicensedOmittedInfluence {
+                    detail: "joint tightening witness must cite an admitted law family".to_owned(),
+                });
+            }
+            if witness.bound < ExactRat::ZERO || witness.bound > capped_union {
                 return Err(ReadingError::UnlicensedOmittedInfluence {
                     detail: format!(
-                        "joint provenance bound {jb} outside [0, union_bound={capped_union}]"
+                        "joint provenance bound {} outside [0, union_bound={capped_union}]",
+                        witness.bound
+                    ),
+                });
+            }
+            // Refuse unsupported zero (or sub-marginal) joint bound without explicit vacuity proof!
+            if witness.bound == ExactRat::ZERO
+                && max_marginal > ExactRat::ZERO
+                && !witness.attests_structural_vacuity
+            {
+                return Err(ReadingError::UnlicensedOmittedInfluence {
+                    detail: format!(
+                        "joint bound 0 under positive marginal {max_marginal} refused without explicit structural vacuity proof"
                     ),
                 });
             }
         }
         Ok(OmittedInfluenceCertificate {
             events,
-            joint_provenance_bound,
+            joint_provenance_witness,
         })
     }
 
@@ -116,10 +149,10 @@ impl OmittedInfluenceCertificate {
         })
     }
 
-    /// Tightest licensed omitted mass `eps(U)` (either certified joint provenance bound or union bound).
+    /// Tightest licensed omitted mass `eps(U)` (either witnessed joint bound or union bound).
     pub fn omitted_mass_bound(&self) -> Result<ExactRat, ReadingError> {
-        match self.joint_provenance_bound {
-            Some(jb) => Ok(jb),
+        match &self.joint_provenance_witness {
+            Some(w) => Ok(w.bound),
             None => self.union_bound(),
         }
     }

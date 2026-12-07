@@ -203,6 +203,8 @@ impl SourceBindingMap {
             hash_str(&mut h, &id.source_key);
             hash_str(&mut h, &id.version_id);
             h.update(b.payload_digest.0);
+            hash_opt_instant(&mut h, b.valid_from.as_ref());
+            hash_opt_instant(&mut h, b.valid_until.as_ref());
             h.update(b.precedence.to_le_bytes());
             match &b.status {
                 SourceStatus::Active => h.update([1u8]),
@@ -240,6 +242,42 @@ fn hash_str(h: &mut Sha256, s: &str) {
     let len = u64::try_from(s.len()).expect("len fits u64");
     h.update(len.to_le_bytes());
     h.update(s.as_bytes());
+}
+
+fn hash_opt_instant(h: &mut Sha256, opt: Option<&Instant>) {
+    match opt {
+        Some(inst) => {
+            h.update([1u8]);
+            match &inst.domain {
+                dataset::clock::ClockDomain::HostMonotonic {
+                    host_boot,
+                    clock_name,
+                } => {
+                    h.update([0u8]);
+                    hash_str(h, host_boot);
+                    hash_str(h, clock_name);
+                }
+                dataset::clock::ClockDomain::HostWallUtc { host } => {
+                    h.update([1u8]);
+                    hash_str(h, host);
+                }
+                dataset::clock::ClockDomain::OriginClock { origin, clock_name } => {
+                    h.update([2u8]);
+                    hash_str(h, origin);
+                    hash_str(h, clock_name);
+                }
+            }
+            h.update(inst.value_ns.to_le_bytes());
+            let prec_tag = match inst.precision {
+                dataset::clock::TimePrecision::Seconds => 0u8,
+                dataset::clock::TimePrecision::Milliseconds => 1u8,
+                dataset::clock::TimePrecision::Microseconds => 2u8,
+                dataset::clock::TimePrecision::Nanoseconds => 3u8,
+            };
+            h.update([prec_tag]);
+        }
+        None => h.update([0u8]),
+    }
 }
 
 /// One lossless byte-span passage inside an admitted governing source version.

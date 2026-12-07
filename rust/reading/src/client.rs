@@ -113,18 +113,42 @@ impl<A> WellPosedQuestion<A> {
         })
     }
 
-    /// Canonical SHA-256 over the question's typed identity, passages, projection, and prompt.
+    /// Canonical SHA-256 over the question's COMPLETE typed identity, passages (including
+    /// writer-scoped source binding identity!), projection, prompt, valid-time target, and
+    /// conditioning (`sierra-centre-c1ddd7d.md` §2).
     pub fn question_digest(&self) -> Digest {
         let mut h = Sha256::new();
         hash_str(&mut h, &self.question_id);
         hash_str(&mut h, &self.projection);
         hash_str(&mut h, &self.prompt_text);
         h.update(self.permitted_step.to_le_bytes());
+        match &self.valid_time_target {
+            Some(inst) => {
+                h.update([1u8]);
+                h.update(inst.value_ns.to_le_bytes());
+                let p_tag = match inst.precision {
+                    dataset::clock::TimePrecision::Seconds => 0u8,
+                    dataset::clock::TimePrecision::Milliseconds => 1u8,
+                    dataset::clock::TimePrecision::Microseconds => 2u8,
+                    dataset::clock::TimePrecision::Nanoseconds => 3u8,
+                };
+                h.update([p_tag]);
+            }
+            None => h.update([0u8]),
+        }
+        let cond_len = u64::try_from(self.conditioning.len()).expect("len fits u64");
+        h.update(cond_len.to_le_bytes());
+        for c in &self.conditioning {
+            hash_str(&mut h, c);
+        }
         for s in &self.subjects {
             hash_str(&mut h, &s.namespace);
             hash_str(&mut h, &s.key);
         }
         for p in &self.source_context {
+            hash_str(&mut h, &p.binding_id.authority);
+            hash_str(&mut h, &p.binding_id.source_key);
+            hash_str(&mut h, &p.binding_id.version_id);
             h.update(p.payload_digest.0);
             h.update(p.start_byte.to_le_bytes());
             h.update(p.end_byte.to_le_bytes());
@@ -146,6 +170,26 @@ pub struct RecordedModelRequest {
     pub candidate_labels: Vec<String>,
 }
 
+impl RecordedModelRequest {
+    /// Canonical SHA-256 committing to authorization, model, question identity, prompt, and the
+    /// exact ordered candidate labels (`sierra-centre-c1ddd7d.md` §2).
+    pub fn canonical_digest(&self) -> Digest {
+        let mut h = Sha256::new();
+        h.update(self.authorization_digest.0);
+        hash_str(&mut h, &self.model_id);
+        h.update(self.question_digest.0);
+        hash_str(&mut h, &self.prompt_text);
+        let n = u64::try_from(self.candidate_labels.len()).expect("len fits u64");
+        h.update(n.to_le_bytes());
+        for lbl in &self.candidate_labels {
+            hash_str(&mut h, lbl);
+        }
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&h.finalize());
+        Digest(out)
+    }
+}
+
 /// Recorded reply returned by [`DecisionModelTransport`] after tape-recorded receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedModelReply {
@@ -165,18 +209,43 @@ pub trait DecisionModelTransport {
     fn invoke(&self, request: &RecordedModelRequest) -> Result<RecordedModelReply, ReadingError>;
 }
 
-/// Convert a [`RecordedModelReply`] into a normalized [`LeafJudgment<String>`] while **strictly
-/// preserving exact ties**!
+/// Convert a [`RecordedModelReply`] into a normalized [`LeafJudgment<String>`] while strictly
+/// binding the reply to the authored [`WellPosedQuestion`] and [`RecordedModelRequest`], and
+/// keeping equal-probability rival settled alternatives DISTINCT from affirmative textual
+/// indeterminacy (`sierra-centre-c1ddd7d.md` §2)!
 ///
-/// Whenever two or more candidate labels share the exact maximum probability on the grid (e.g. a
-/// `0.125`-step grid tie), they are NEVER broken arbitrarily to option 0 — the tied set is emitted
-/// as a single [`TextDisposition::NotSettledByText`] carrying all tied winners!
+/// - Refuses any reply whose `request_digest` does not match `request.canonical_digest()` or
+///   whose `request.question_digest` does not match `question.question_digest()`;
+/// - Preserves EVERY positive-probability settled label intact in `outcomes` (so an exact tie like
+///   `3/8` vs `3/8` over two rival settled meanings remains a genuine distribution over those two
+///   settled dispositions rather than collapsing to option 0 OR fabricating affirmative textual
+///   indeterminacy!);
+/// - Emits `TextDisposition::NotSettledByText` strictly for the model's explicit `abstention_mass`.
 pub fn leaf_judgment_from_reply(
     question: &WellPosedQuestion<String>,
-    candidate_labels: &[String],
+    request: &RecordedModelRequest,
     reply: &RecordedModelReply,
     lineage_classes: Vec<String>,
 ) -> Result<LeafJudgment<String>, ReadingError> {
+    let expected_q = question.question_digest();
+    if request.question_digest != expected_q {
+        return Err(ReadingError::Transport {
+            detail: format!(
+                "request.question_digest {} != authored question digest {expected_q}",
+                request.question_digest
+            ),
+        });
+    }
+    let expected_req = request.canonical_digest();
+    if reply.request_digest != expected_req {
+        return Err(ReadingError::Transport {
+            detail: format!(
+                "reply.request_digest {} != authorized request digest {expected_req}",
+                reply.request_digest
+            ),
+        });
+    }
+    let candidate_labels = &request.candidate_labels;
     if candidate_labels.is_empty() || candidate_labels.len() != reply.probability_grid.len() {
         return Err(ReadingError::Transport {
             detail: format!(
@@ -211,45 +280,13 @@ pub fn leaf_judgment_from_reply(
         });
     }
 
-    // Detect exact ties at the maximum probability!
-    let max_prob = reply
-        .probability_grid
-        .iter()
-        .copied()
-        .max()
-        .expect("nonempty grid");
-    let tied_max_indices: Vec<usize> = reply
-        .probability_grid
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &p)| {
-            if p == max_prob && p > ExactRat::ZERO {
-                Some(i)
-            } else {
-                None
-            }
-        })
-        .collect();
-
+    // Keep the full reported distribution intact over every positive settled label — never pick
+    // option 0 on a tie AND never conflate rival settled meanings with affirmative textual
+    // indeterminacy (`NotSettledByText` comes strictly from explicit trained `abstention_mass`)!
     let mut outcomes: Vec<(TextDisposition<String>, ExactRat)> = Vec::new();
-    if tied_max_indices.len() > 1 {
-        let mut tied_mass = ExactRat::ZERO;
-        let mut tied_labels = Vec::with_capacity(tied_max_indices.len());
-        for &idx in &tied_max_indices {
-            tied_mass = tied_mass.checked_add(reply.probability_grid[idx])?;
-            tied_labels.push(candidate_labels[idx].clone());
-        }
-        outcomes.push((TextDisposition::not_settled(tied_labels)?, tied_mass));
-        for (idx, &p) in reply.probability_grid.iter().enumerate() {
-            if !tied_max_indices.contains(&idx) && p > ExactRat::ZERO {
-                outcomes.push((TextDisposition::Settled(candidate_labels[idx].clone()), p));
-            }
-        }
-    } else {
-        for (idx, &p) in reply.probability_grid.iter().enumerate() {
-            if p > ExactRat::ZERO {
-                outcomes.push((TextDisposition::Settled(candidate_labels[idx].clone()), p));
-            }
+    for (idx, &p) in reply.probability_grid.iter().enumerate() {
+        if p > ExactRat::ZERO {
+            outcomes.push((TextDisposition::Settled(candidate_labels[idx].clone()), p));
         }
     }
 
