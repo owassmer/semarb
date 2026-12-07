@@ -2,7 +2,7 @@
 
 This document holds the full intended mechanism of SemArb and both sides of where it stands: what is attained and what is available, each measured on real venues. Each entry is one statement with its source. Git holds the history.
 
-**As of** the 2026-12-05 21:46 UTC capture, its recorded replay, the 23:38 UTC Kalshi ladder read, the public model boards of 3 and 4 December, and the reading of the Kalshi baskets' own terms on 2026-12-06.
+**As of** the 2026-12-05 21:46 UTC capture, its recorded replay, the 23:38 UTC Kalshi ladder read, the public model boards of 3 and 4 December, the reading of the Kalshi baskets' own terms on 2026-12-06, and the bankroll's path to 2026-12-07 00:55 UTC.
 
 ---
 
@@ -92,7 +92,9 @@ Success is repeatable growth in reconciled after-fee realized cash across the wh
 
 | Measure | Value | Source |
 |---|---|---|
-| Realized strategy cash | $0 | [Executor state](../data/universal_executor_state.json) |
+| Bankroll in dollars on the three connected venues | $220.460290 at 2026-12-03 09:56 UTC. $183.128451 at 2026-12-07 00:55 UTC (PMUS $155.4499, Kalshi $22.6911, Coinbase $4.987451). The change is −$37.331839. | [Bankroll path](local/audits/code-review/2026-12-07-bankroll-path.md), tied out to the three venues' balances |
+| That change, by cause | Trading before fees −$13.8973 (PMUS +$55.1299 on 1,257 fills and 154 resolutions, Kalshi −$69.0272 on 208 fills and 89 settlements). Venue fees −$44.7617 (PMUS −$31.1700, Kalshi −$13.5917). A PMUS taker-fee rebate +$21.50. A deposit +$10.00. Conversions out of dollars on Coinbase −$10.00. Gas −$0.172839. | same |
+| Realized strategy cash by the current executor | $0 | [Executor state](../data/universal_executor_state.json) |
 | Exchange fills by the current executor | 0 | same |
 | Completed trades | 0 | same |
 | Capital recovery time | awaiting its first observation | same |
