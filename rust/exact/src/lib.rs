@@ -22,6 +22,7 @@ extern crate alloc;
 
 pub mod amount;
 pub mod decimal;
+pub mod guard;
 pub mod history;
 pub mod instant;
 pub mod name;
