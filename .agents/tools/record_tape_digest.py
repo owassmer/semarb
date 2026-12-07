@@ -37,8 +37,9 @@ integer is 8 bytes little-endian unsigned (u64).
   marker:  0x41; available_wall_ns; available_monotonic_ns
 
 With OTHER, a file of another reader's lines of the same form, each closed segment's line is
-followed by whether OTHER has the same line for it; faults on either side are outside the
-comparison and counted apart. The last line counts the segments that agree.
+followed by whether OTHER has the same line for it. A fault on either side, an open segment, and a
+segment OTHER has no line for (one closed after OTHER was written) are outside the comparison and
+said so. The last line counts the segments compared and those that agree.
 
 Read-only. The segments are streamed; nothing is written.
 """
@@ -229,7 +230,7 @@ def main() -> None:
             name, separator, rest = line.partition("  ")
             if separator:
                 other[name] = rest
-    faults = same = compared = 0
+    faults = same = compared = absent = 0
     for segment in segments:
         try:
             found = line_of(segment)
@@ -242,7 +243,10 @@ def main() -> None:
             print(f"{segment.name}  {found}")
             continue
         theirs = other.get(segment.name)
-        if found.startswith("fault") or (theirs or "").startswith("fault"):
+        if theirs is None and not found.startswith("fault"):
+            absent += 1
+            print(f"{segment.name}  {found}  not in the other reader's file, outside the comparison")
+        elif found.startswith("fault") or (theirs or "").startswith("fault"):
             print(f"{segment.name}  {found}  outside the comparison: the other reader has {theirs!r}")
         elif " closed " not in f" {found} ":
             print(f"{segment.name}  {found}  open, outside the comparison")
@@ -254,7 +258,8 @@ def main() -> None:
             compared += 1
             print(f"{segment.name}  {found}  DIFFERS: the other reader has {theirs!r}")
     if other is not None:
-        print(f"{compared} closed segments compared, {same} the same in both readers, {compared - same} not")
+        print(f"{compared} closed segments compared, {same} the same in both readers, {compared - same} not; "
+              f"{absent} not in the other reader's file")
     if faults:
         raise SystemExit(1)
 

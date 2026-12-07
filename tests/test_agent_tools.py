@@ -190,6 +190,22 @@ def test_digest_with_closed_leaves_out_open_segments(tmp_path: Path) -> None:
     assert [line.split("  ")[0] for line in done.stdout.splitlines()] == ["a.jsonl.zst"]
 
 
+def test_digest_compares_with_another_readers_lines(tmp_path: Path) -> None:
+    segments = tmp_path / "segments"
+    segments.mkdir()
+    for name in ("a", "b", "c"):
+        (segments / f"{name}.jsonl.zst").write_bytes(closed(lines_bytes([HEADER, [1, 2, "o", name, "f"]])))
+    ours = run_tool("record_tape_digest.py", "--closed", segments).stdout.splitlines()
+    theirs = tmp_path / "theirs.txt"
+    theirs.write_text(ours[0] + "\n" + ours[1].replace("sha256 ", "sha256 0") + "\n", encoding="utf-8")
+    done = run_tool("record_tape_digest.py", "--closed", segments, theirs)
+    lines = done.stdout.splitlines()
+    assert lines[0].endswith("  same")
+    assert "  DIFFERS: " in lines[1]
+    assert lines[2].endswith("not in the other reader's file, outside the comparison")
+    assert lines[3] == "2 closed segments compared, 1 the same in both readers, 1 not; 1 not in the other reader's file"
+
+
 @pytest.mark.parametrize("data", [b"", b"\x28", b"\x28\xb5\x2f"], ids=["empty", "one-magic-byte", "three-magic-bytes"])
 def test_digest_reads_the_start_of_a_segment_being_written_as_open(tmp_path: Path, data: bytes) -> None:
     done = digest_line(tmp_path, "s.jsonl.zst", data)
