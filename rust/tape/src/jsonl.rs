@@ -65,22 +65,7 @@ pub struct Header {
     pub keeps: BTreeMap<String, String>,
 }
 
-/// A frame as it arrived: text or binary, as the connection delivered it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Frame {
-    Text(String),
-    Binary(Vec<u8>),
-}
-
-impl Frame {
-    /// The frame's bytes. A text frame's are its UTF-8.
-    pub fn bytes(&self) -> &[u8] {
-        match self {
-            Frame::Text(text) => text.as_bytes(),
-            Frame::Binary(bytes) => bytes,
-        }
-    }
-}
+pub use crate::record::Frame;
 
 /// One frame received from one origin over one channel, with its two receipt instants. The
 /// recorder's own acts (a connection, a request sent, a keep rule, a count) are records of the
