@@ -87,84 +87,15 @@ fn settings() -> Settings {
 const PMUS: &str = "polymarket-us";
 const BALANCES: &str = "api.polymarket.us/v1/account/balances";
 
-/// The row of what the desk sends on PMUS's balances: the request of its portfolio document's
-/// `AccountService_GetAccountBalances`.
-const BALANCES_REQUEST: &str = "pmus_portfolio_openapi.AccountService_GetAccountBalances.request";
-
 /// The public identifier of the key the test's reads go under.
 const KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 /// The catalog the desk reads, as committed: the publishers' schemas with the departures their
-/// own captured messages prove. It describes what the desk sends on PMUS's balances as the
-/// operation in PMUS's portfolio document states the request, and states that read as the
-/// compiler will state every operation (`with_the_balances_read`).
+/// own captured messages prove, and what each read asks of its origin under the origin's terms,
+/// PMUS's balances among them.
 fn catalog() -> Vec<u8> {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../rows/compiled/full.json");
-    with_the_balances_read(&fs::read(path).unwrap())
-}
-
-/// A catalog with PMUS's balances read stated as the compiler will state it, until it emits
-/// them: the request row holds `record` as the place framing writes, which no act holds, and says
-/// what its frames ask, the balances step of PMUS's request and reply, for the account the
-/// signing key acts for; and the terms say that step only informs, and put PMUS's request protocol
-/// under a schedule with no pay term on the step, so it costs nothing by closure. Each passage
-/// cited is the operation's own document, standing in for the passages the compiler will cite.
-fn with_the_balances_read(bytes: &[u8]) -> Vec<u8> {
-    let mut catalog: serde_json::Value = serde_json::from_slice(bytes).unwrap();
-    let protocol = serde_json::json!({"registry": "protocol", "code": "polymarket-us request"});
-    let step = serde_json::json!({
-        "registry": "polymarket-us request",
-        "code": "AccountService_GetAccountBalances"
-    });
-    let passage = {
-        let rows = catalog["rows"].as_array_mut().unwrap();
-        let row = rows
-            .iter_mut()
-            .find(|row| row["rowId"]["code"] == BALANCES_REQUEST)
-            .expect("the catalog describes what the desk sends on PMUS's balances");
-        let members = row["group"]["shape"]["members"].as_array_mut().unwrap();
-        let record = members
-            .iter_mut()
-            .find(|member| member["key"] == "record")
-            .expect("a sent request holds the record of its first part");
-        *record = serde_json::json!({
-            "kind": "carries",
-            "key": "record",
-            "coordinate": {"kind": "record"}
-        });
-        row["request"] = serde_json::json!({
-            "protocol": protocol,
-            "step": step,
-            "account": {"kind": "credential", "registry": "polymarket-us credential"},
-            "listing": null,
-            "interest": null,
-            "side": null,
-            "fields": []
-        });
-        let cited = &row["passages"][0];
-        serde_json::json!({
-            "source": cited["version"]["source"],
-            "version": cited["version"]["digest"],
-            "span": cited["span"]
-        })
-    };
-    catalog["terms"] = serde_json::json!({
-        "protocols": [{
-            "protocol": protocol,
-            "states": [{"code": "answered", "terminal": true}],
-            "steps": [{
-                "step": step,
-                "from": null,
-                "to": "answered",
-                "effect": {"kind": "informs"},
-                "passages": [passage]
-            }],
-            "passages": [passage]
-        }],
-        "schedules": [{"protocols": [protocol], "passages": [passage]}],
-        "pay": []
-    });
-    serde_json::to_vec(&catalog).unwrap()
+    fs::read(path).unwrap()
 }
 
 /// The view of the empty prefix of a desk whose channels are the door's, under a catalog's

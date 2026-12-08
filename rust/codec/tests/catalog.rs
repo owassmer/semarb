@@ -205,7 +205,8 @@ fn the_catalog_compiled_from_schemas_alone_is_in_force() {
     // The counts are of the tree as committed, so that a catalog that lost a channel or a row
     // is seen: what 167 channels' origins send; what the desk sends on 163 of them (each
     // request as its operation states it, every operation of the archived API documents at
-    // every server they state, and every stream's commands and subscriptions); and 435 rows.
+    // every server they state, and every stream's commands and subscriptions, Coinbase's
+    // subscribe and unsubscribe each its own row); and 437 rows.
     let flows = |kind: &str| {
         catalog
             .channels
@@ -215,7 +216,7 @@ fn the_catalog_compiled_from_schemas_alone_is_in_force() {
     };
     assert_eq!((flows("received"), flows("sent")), (167, 163));
     assert_eq!(catalog.channels.len(), 330);
-    assert_eq!(catalog.rows.len(), 435);
+    assert_eq!(catalog.rows.len(), 437);
     // The channels whose sent side is not yet described, by name: no stream on them can be
     // read, and that is stated here so that it is seen when it changes.
     let mut unsent: Vec<&str> = catalog

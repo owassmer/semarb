@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 121,
-  "total_bytes": 14138768,
+  "document_count": 125,
+  "total_bytes": 14449048,
   "documents": [
     {
       "doc_key": "kalshi_ws_connection",
@@ -1456,6 +1456,54 @@
       "http_or_ftp_status": 200,
       "content_type": "text/plain; charset=utf-8",
       "bytes": 60889
+    },
+    {
+      "doc_key": "cfr_17_40_1",
+      "sha256": "7afd117d582a9705d3e24b6110cafa51b92d9a27e857342116b119c30445ba64",
+      "file": "7afd117d582a9705d3e24b6110cafa51b92d9a27e857342116b119c30445ba64.html",
+      "origin": "cftc",
+      "issuer": "eCFR (17 CFR 40.1, as of 2026-12-04)",
+      "url": "https://www.ecfr.gov/api/renderer/v1/content/enhanced/2026-12-04/title-17?part=40&section=40.1",
+      "fetched_utc": "2026-12-08T22:41:43.555694+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/html; charset=utf-8",
+      "bytes": 20507
+    },
+    {
+      "doc_key": "cfr_17_40_6",
+      "sha256": "c06c4b34c999499b4ace007791802e0d5e9eb971db46ff4d579fca09c3c874c3",
+      "file": "c06c4b34c999499b4ace007791802e0d5e9eb971db46ff4d579fca09c3c874c3.html",
+      "origin": "cftc",
+      "issuer": "eCFR (17 CFR 40.6, as of 2026-12-04)",
+      "url": "https://www.ecfr.gov/api/renderer/v1/content/enhanced/2026-12-04/title-17?part=40&section=40.6",
+      "fetched_utc": "2026-12-08T22:41:48.009155+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/html; charset=utf-8",
+      "bytes": 33146
+    },
+    {
+      "doc_key": "pmus_participant_agreement_2026_08_06_pdf",
+      "sha256": "06944488d6334af3539f0b99718984feebac6835363dac1c8e8989b4c9cc4993",
+      "file": "06944488d6334af3539f0b99718984feebac6835363dac1c8e8989b4c9cc4993.pdf",
+      "origin": "polymarket-us",
+      "issuer": "QCX LLC d/b/a Polymarket US and QC Clearing LLC",
+      "url": "https://polymarketexchange.com/files/legal/Polymarket%20-%20Individual%20Participant%20and%20Clearing%20Member%20Agreement%20(2026.08.06).pdf",
+      "fetched_utc": "2026-12-08T22:43:12.181771+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "application/pdf",
+      "bytes": 250065
+    },
+    {
+      "doc_key": "pmus_legal_agreements",
+      "sha256": "47c44bdfad443827f7a9b09b63a8ce6c6c711102889aa4083c0b9da2431bce53",
+      "file": "47c44bdfad443827f7a9b09b63a8ce6c6c711102889aa4083c0b9da2431bce53.md",
+      "origin": "polymarket-us",
+      "issuer": "Polymarket US / QCX",
+      "url": "https://docs.polymarket.us/partners/onboarding/legal-agreements.md",
+      "fetched_utc": "2026-12-08T22:43:14.787103+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/markdown; charset=utf-8",
+      "bytes": 6562
     }
   ]
 }

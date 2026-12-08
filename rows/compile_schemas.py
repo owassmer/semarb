@@ -346,7 +346,7 @@ class SchemaStore:
                     "response states no content"
                 )
             if spec.get("wrap_http_exchange", False):
-                request = self.request_of_operation(dk, path_tpl, method)
+                request = self.request_of_operation(dk, path_tpl, method, False)
                 return build_http_exchange_schema(request, int(status), body_schema), dk, span
             if body_schema is None:
                 raise ValueError(f"{dk} {method.upper()} {path_tpl} {status}: no content to describe")
@@ -355,7 +355,7 @@ class SchemaStore:
         if kind == "openapi_request":
             dk = spec["doc_key"]
             _, span = self.load_doc(dk)
-            return self.request_of_operation(dk, spec["openapi_path"], spec["method"]), dk, span
+            return self.request_of_operation(dk, spec["openapi_path"], spec["method"], True), dk, span
 
         if kind == "asyncapi_send":
             # A kind of message the desk sends: the variants the documents state of it, merged.
@@ -402,14 +402,14 @@ class SchemaStore:
             doc_entry = self.manifest[dk]
             span = (0, doc_entry["bytes"])
             if spec.get("wrap_http_exchange", False):
-                request = self.request_of_wire(wkey)
+                request = self.request_of_wire(wkey, False)
                 return build_http_exchange_schema(request, int(spec["status"]), raw_schema), dk, span
             return raw_schema, dk, span
 
         if kind == "wire_request":
             wkey = spec["wire_key"]
             dk = self.wire_schemas[wkey]["doc_key"]
-            return self.request_of_wire(wkey), dk, (0, self.manifest[dk]["bytes"])
+            return self.request_of_wire(wkey, True), dk, (0, self.manifest[dk]["bytes"])
 
         raise ValueError(f"unknown schema source kind {kind!r}")
 
@@ -418,11 +418,14 @@ class SchemaStore:
             return self.resolve_pointer(doc, param["$ref"])
         return param
 
-    def request_of_operation(self, doc_key: str, path_tpl: str, method: str) -> dict[str, Any]:
+    def request_of_operation(
+        self, doc_key: str, path_tpl: str, method: str, carried_record: bool
+    ) -> dict[str, Any]:
         """The request an OpenAPI operation states (OpenAPI 3, section 4.8.10): its method, its
         path (the servers' base path, then the template's segments), each query parameter the
         path item and the operation state (the operation's taking the place of the path item's of
-        the same name), and its JSON body."""
+        the same name), and its JSON body. `carried_record` where the request is a sent row's
+        root, whose `record` carries the act's place on the tape."""
         doc, _ = self.load_doc(doc_key)
         item = doc["paths"][path_tpl]
         op = item[method.lower()]
@@ -474,9 +477,9 @@ class SchemaStore:
                 raise ValueError(f"{doc_key} {path_tpl}: a request body of {sorted(rb_content)}")
             body = self.expand_schema(rb_content["application/json"]["schema"], doc)
             body_required = bool(rb.get("required", False))
-        return build_http_request_schema(method.upper(), segments, query, body, body_required)
+        return build_http_request_schema(method.upper(), segments, query, body, body_required, carried_record)
 
-    def request_of_wire(self, wire_key: str) -> dict[str, Any]:
+    def request_of_wire(self, wire_key: str, carried_record: bool) -> dict[str, Any]:
         """The request a wire schema transcribes from its publisher's document, in the form of
         `request_of_operation`: `{method, segments, query, body?}`."""
         wspec = self.wire_schemas[wire_key]
@@ -499,7 +502,7 @@ class SchemaStore:
         body = None
         if "body" in req:
             body = self.expand_schema(req["body"], wspec)
-        return build_http_request_schema(req["method"], segments, query, body, "body" in req)
+        return build_http_request_schema(req["method"], segments, query, body, "body" in req, carried_record)
 
 
 def template_expressions(segment: str) -> list[str]:
@@ -580,10 +583,12 @@ def build_http_request_schema(
     query: list[dict[str, Any]],
     body: dict[str, Any] | None,
     body_required: bool,
+    carried_record: bool,
 ) -> dict[str, Any]:
     """The tree `codec::tree::http_request_node` builds of a request of this operation:
     `{record, method, path, query, body?}`. `record` is the tape's record number of the
-    request's first sent part; each literal segment of the path is itself and each parameter
+    request's first sent part, which a sent row states as the place that carries the act's
+    record (`carried_record`): framing writes it in the read-back, and the act leaves it out; each literal segment of the path is itself and each parameter
     its value as text; the query holds each key once with the list of its values, a scalar
     parameter one value and a list (exploded, OpenAPI's form style) any number; nothing the
     operation does not state is in a request of it."""
@@ -618,7 +623,7 @@ def build_http_request_schema(
         if q["required"]:
             query_req.append(q["name"])
     props: dict[str, Any] = {
-        "record": {"type": "integer"},
+        "record": {"type": "integer", "_carries": {"kind": "record"}} if carried_record else {"type": "integer"},
         "method": {"type": "string", "enum": [method], "x-enum-name": "method"},
         "path": {
             "type": "array",
@@ -1198,6 +1203,17 @@ def compile_group(
                         )
                         continue
 
+                    # Part::Carries: a place of the root group that carries one of the act's own
+                    # coordinates, which the desk does not write.
+                    if isinstance(prop_sc, dict) and "_carries" in prop_sc:
+                        if "*" in child_path:
+                            raise ValueError(
+                                f"{cpk}: a carried place is a member of the root group's objects only"
+                            )
+                        members.append(
+                            {"kind": "carries", "key": k, "coordinate": copy.deepcopy(prop_sc["_carries"])}
+                        )
+                        continue
                     is_req = k in req_set
                     is_null = is_schema_nullable(prop_sc)
                     on_telling = any(
@@ -1655,6 +1671,18 @@ def const_at(schema: dict[str, Any], keys: list[str]) -> str:
     raise ValueError(f"a message states no one value at {keys}")
 
 
+def values_at(schema: dict[str, Any], keys: list[str]) -> list[str]:
+    """Each value a message's schema states at a path of keys: its `const`, or each of its enum's."""
+    cur = schema
+    for k in keys:
+        cur = cur["properties"][k]
+    if "const" in cur:
+        return [str(cur["const"])]
+    if isinstance(cur.get("enum"), list) and cur["enum"]:
+        return [str(v) for v in cur["enum"]]
+    raise ValueError(f"a message states no value at {keys}")
+
+
 def generated_sent(sources_cfg: dict[str, Any], store: SchemaStore) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """The sent flows `schema_sources.json`'s `sent` section generates: from an AsyncAPI
     document's send messages, one row for each value the messages are told apart by (their
@@ -1671,24 +1699,29 @@ def generated_sent(sources_cfg: dict[str, Any], store: SchemaStore) -> tuple[lis
                 doc, _ = store.load_doc(dk)
                 for m in doc.get("sendMessages") or []:
                     payload = store.expand_schema(m["jsonPayloadSchema"], doc)
-                    value = const_at(payload, spec["tellBy"]) if spec["tellBy"] else None
-                    groups.setdefault(value, []).append({"doc_key": dk, "message_id": m["id"]})
+                    # A message is of each kind its documents state at the telling place: one
+                    # message whose place admits several values is a variant of each of them.
+                    values: list[str | None] = values_at(payload, spec["tellBy"]) if spec["tellBy"] else [None]
+                    for value in values:
+                        groups.setdefault(value, []).append({"doc_key": dk, "message_id": m["id"]})
             for value, messages in groups.items():
                 name = value if value is not None else "message"
-                kinds.append((value, f"{prefix}.{name}", {"source": "asyncapi_send", "messages": messages}))
+                kinds.append((value, f"{prefix}.{name}", {"source": "asyncapi_send", "messages": messages}, name))
             tell_by = spec["tellBy"]
         else:
             tell_by = entry["wire"]["tellBy"]
             for wkey in entry["wire"]["keys"]:
                 value = const_at(store.expand_schema(store.wire_schemas[wkey]["schema"], store.wire_schemas[wkey]), tell_by) if tell_by else None
-                kinds.append((value, f"{prefix}.{wkey}", {"source": "wire_schema", "wire_key": wkey}))
+                kinds.append(
+                    (value, f"{prefix}.{wkey}", {"source": "wire_schema", "wire_key": wkey}, value if value is not None else wkey)
+                )
         if tell_by:
             telling: dict[str, Any] = {
                 "kind": "byToken",
                 "path": [{"key": k} for k in tell_by],
                 "kinds": [
                     {"token": {"kind": "text", "value": value}, "telling": {"kind": "row", "row": row_id}}
-                    for value, row_id, _ in kinds
+                    for value, row_id, _, _ in kinds
                 ],
             }
         else:
@@ -1697,7 +1730,7 @@ def generated_sent(sources_cfg: dict[str, Any], store: SchemaStore) -> tuple[lis
             telling = {"kind": "row", "row": kinds[0][1]}
         for channel in entry["channels"]:
             channels.append(sent_flow(entry["origin"], channel, entry["grammar"], copy.deepcopy(telling)))
-        for _, row_id, schema in kinds:
+        for _, row_id, schema, name in kinds:
             rows.append(
                 {
                     "rowId": row_id,
@@ -1706,6 +1739,13 @@ def generated_sent(sources_cfg: dict[str, Any], store: SchemaStore) -> tuple[lis
                     "schema": schema,
                     "additional": {"kind": "absent"},
                     "fixtures": [],
+                    # The step this kind of message is, as the entry states it by the kind's name.
+                    "sent": {
+                        "kind": name,
+                        "steps": entry.get("steps", {}),
+                        "states": entry.get("states", []),
+                        "account": entry.get("account"),
+                    },
                 }
             )
     return channels, rows
@@ -1842,7 +1882,7 @@ def generated_apis(
                         continue
                     op = item[method]
                     where = f"{dk} {method.upper()} {path_tpl}"
-                    request = store.request_of_operation(dk, path_tpl, method)
+                    request = store.request_of_operation(dk, path_tpl, method, True)
                     replies: dict[str, Any] = {}
                     for status, response in (op.get("responses") or {}).items():
                         code = str(status)
@@ -1900,6 +1940,7 @@ def generated_apis(
                         "schema": {"source": "openapi_request", "doc_key": dk, "openapi_path": entry["path"], "method": method},
                         "additional": {"kind": "absent"},
                         "fixtures": [],
+                        "apiAccount": api.get("account"),
                     }
                 rows[request_row]["channels"].append(name)
                 sent_kinds.append({"token": {"kind": "text", "value": method.upper()}, "telling": {"kind": "row", "row": request_row}})
@@ -1960,6 +2001,181 @@ def generated_apis(
     return channels, list(rows.values()), undescribed
 
 
+# The methods RFC 9110 section 9.2.1 defines to be safe. A request by one asks nothing of its origin
+# but information, which the operation's own document states it returns.
+SAFE_METHODS = ("GET", "HEAD", "OPTIONS", "TRACE")
+
+# An origin's request and reply: one state, answered, which is terminal.
+ANSWERED = [{"code": "answered", "terminal": True}]
+
+
+def code_of(registry: str, code: str) -> dict[str, str]:
+    return {"registry": registry, "code": code}
+
+
+def requires_key(doc: Any, op: dict[str, Any]) -> bool:
+    """Whether an operation is made only under a key: every alternative of its security requirement
+    (OpenAPI 3, section 4.8.10: the operation's, or else the document's) names a scheme. An empty
+    alternative makes the key optional, and no requirement makes it none."""
+    alternatives = op["security"] if "security" in op else doc.get("security") or []
+    return bool(alternatives) and all(len(alternative) > 0 for alternative in alternatives)
+
+
+def path_template(segments: list[dict[str, Any]]) -> str:
+    """A transcribed request's path as a template: each literal segment, and `{name}` for each
+    parameter."""
+    return "/" + "/".join(seg["literal"] if "literal" in seg else "{" + seg["param"] + "}" for seg in segments)
+
+
+def requests_and_terms(
+    sources_cfg: dict[str, Any],
+    store: SchemaStore,
+    manifest: dict[str, dict[str, Any]],
+    sent_rows: set[str],
+    passages_by_row: dict[str, list[dict[str, Any]]],
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any], list[str]]:
+    """What each sent row's frames ask of their origin (the row's `request`), the protocols their
+    steps are of, and the schedules that close what those steps are charged.
+
+    A protocol is the lifecycle of one kind of interest at an origin, named by the origin and the
+    kind: `<origin> request`, an origin's request and reply, for what opens no interest, and
+    `<origin> subscription` for a stream's subscriptions. A protocol is stated by the passages that
+    state its steps, and cites each of them once. A step's code is a name within its
+    protocol, so its registry is the protocol's code. An HTTP operation by a safe method is a step
+    of its origin's request protocol, named by its operationId, or by its method and path template
+    where its document names none, and it informs: the document that states it is its passage. A
+    stream command is the step its entry in `sent` states for its kind. An operation that acts
+    (orders, cancels, transfers) has no request until the protocol of its interest is stated.
+
+    A schedule (`schedules`) names an origin's protocols whose steps are charged exactly their pay
+    terms, with the passages that make it the whole of what the origin charges for them. There are
+    no pay terms yet: no step stated so far is a fee event its schedule names. Returned with the
+    requests and the terms: each sent row that asks nothing stated, and each protocol no schedule
+    closes, by name, with why."""
+    protocols: dict[str, dict[str, Any]] = {}
+    requests: dict[str, dict[str, Any]] = {}
+    notes: list[str] = []
+
+    def protocol(origin: str, kind: str, states: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
+        name = f"{origin} {kind}"
+        found = protocols.setdefault(name, {"states": [], "steps": {}})
+        for state in states:
+            held = [s for s in found["states"] if s["code"] == state["code"]]
+            if not held:
+                found["states"].append(copy.deepcopy(state))
+            elif held[0] != state:
+                raise ValueError(f"{name}: its state {state['code']!r} is stated twice, differently")
+        return name, found
+
+    for rspec in sources_cfg["rows"]:
+        rid = rspec["rowId"]
+        if rid not in sent_rows:
+            continue
+        sch = rspec["schema"]
+        account = None
+        if "sent" in rspec:
+            sent = rspec["sent"]
+            spec = sent["steps"].get(sent["kind"])
+            if spec is None:
+                notes.append(f"not actable: {rid}: no step is stated for its kind {sent['kind']!r}")
+                continue
+            kind = spec["protocol"]
+            states = ANSWERED if kind == "request" else sent["states"]
+            step, before, after = spec.get("step", sent["kind"]), spec["from"], spec["to"]
+            account = sent["account"]
+        elif sch["source"] == "openapi_request":
+            doc, _ = store.load_doc(sch["doc_key"])
+            op = doc["paths"][sch["openapi_path"]][sch["method"].lower()]
+            if sch["method"].upper() not in SAFE_METHODS:
+                notes.append(f"not actable: {rid}: {sch['method'].upper()} acts, and no protocol of its interest is stated")
+                continue
+            kind, states, step, before, after = "request", ANSWERED, op["operationId"], None, "answered"
+            if rspec.get("apiAccount") is not None and requires_key(doc, op):
+                account = rspec["apiAccount"]
+        elif sch["source"] == "wire_request":
+            req = store.wire_schemas[sch["wire_key"]]["request"]
+            method = req["method"].upper()
+            if method not in SAFE_METHODS:
+                notes.append(f"not actable: {rid}: {method} acts, and no protocol of its interest is stated")
+                continue
+            kind, states, step = "request", ANSWERED, f"{method} {path_template(req['segments'])}"
+            before, after = None, "answered"
+        else:
+            raise ValueError(f"{rid}: a sent row of source {sch['source']!r}")
+        name, found = protocol(rspec["origin"], kind, states)
+        passages = passages_by_row[rid]
+        held = found["steps"].get(step)
+        if held is None:
+            found["steps"][step] = {
+                "step": code_of(name, step),
+                "from": before,
+                "to": after,
+                "effect": {"kind": "informs"},
+                "passages": copy.deepcopy(passages),
+            }
+        elif (held["from"], held["to"]) != (before, after):
+            raise ValueError(f"{name}: the step {step!r} is stated twice, between different states")
+        else:
+            held["passages"].extend(p for p in passages if p not in held["passages"])
+        requests[rid] = {
+            "protocol": code_of("protocol", name),
+            "step": code_of(name, step),
+            "account": copy.deepcopy(account),
+            "listing": None,
+            "interest": None,
+            "side": None,
+            "fields": [],
+        }
+
+    for name, found in protocols.items():
+        codes = {s["code"] for s in found["states"]}
+        for step in found["steps"].values():
+            if (step["from"] is not None and step["from"] not in codes) or step["to"] not in codes:
+                raise ValueError(f"{name}: the step {step['step']['code']!r} is between states it does not state")
+
+    schedules: list[dict[str, Any]] = []
+    closed: set[str] = set()
+    for schedule in sources_cfg.get("schedules", []):
+        codes = []
+        for kind in schedule["protocols"]:
+            name = f"{schedule['origin']} {kind}"
+            if name not in protocols:
+                raise ValueError(f"a schedule of {name!r}, which has no step")
+            if name in closed:
+                raise ValueError(f"{name!r} is closed by two schedules")
+            closed.add(name)
+            codes.append(code_of("protocol", name))
+        schedules.append(
+            {"protocols": codes, "passages": [resolve_citation_spec(manifest, p) for p in schedule["passages"]]}
+        )
+    for name in protocols:
+        if name not in closed:
+            notes.append(f"unadmitted: {name}: no schedule closes what its steps are charged")
+
+    def stated_by(found: dict[str, Any]) -> list[dict[str, Any]]:
+        cited: list[dict[str, Any]] = []
+        for step in found["steps"].values():
+            for passage in step["passages"]:
+                if passage not in cited:
+                    cited.append(copy.deepcopy(passage))
+        return cited
+
+    terms = {
+        "protocols": [
+            {
+                "protocol": code_of("protocol", name),
+                "states": found["states"],
+                "steps": list(found["steps"].values()),
+                "passages": stated_by(found),
+            }
+            for name, found in protocols.items()
+        ],
+        "pay": [],
+        "schedules": schedules,
+    }
+    return requests, terms, notes
+
+
 def compile_catalog(
     mode: str,
     sources_path: pathlib.Path,
@@ -2005,6 +2221,8 @@ def compile_catalog(
     telling_paths_by_row, telling_keys_by_row = collect_telling_paths_by_row(channels_out)
 
     rows_out = []
+    passages_by_row: dict[str, list[dict[str, Any]]] = {}
+    row_objs: dict[str, dict[str, Any]] = {}
     for rspec in sources_cfg["rows"]:
         rid = rspec["rowId"]
         origin = rspec["origin"]
@@ -2059,17 +2277,11 @@ def compile_catalog(
         for where in add_policy.get("typed", []):
             print(f"typed extras, closed: {rid}: {where}", file=sys.stderr)
 
-        passages = rspec.get("passages")
-        if not passages:
-            passages = [
-                {
-                    "version": {
-                        "source": {"registry": "source", "code": schema_dk},
-                        "digest": manifest[schema_dk]["sha256"],
-                    },
-                    "span": {"start": schema_span[0], "stop": schema_span[1]},
-                }
-            ]
+        if rspec.get("passages"):
+            passages = [resolve_citation_spec(manifest, p) for p in rspec["passages"]]
+        else:
+            passages = [citation_for_doc(manifest, schema_dk, schema_span[0], schema_span[1])]
+        passages_by_row[rid] = passages
 
         row_obj: dict[str, Any] = {
             "rowId": {"registry": "semarb.rows", "code": rid},
@@ -2085,6 +2297,16 @@ def compile_catalog(
             "outputs": rm.get("outputs", []) if mode == "full" else [],
         }
         rows_out.append(row_obj)
+        row_objs[rid] = row_obj
+
+    sent_rows = {
+        row for ch in channels_out if ch["flow"]["kind"] == "sent" for row in rows_told(ch["telling"])
+    }
+    requests, terms, notes = requests_and_terms(sources_cfg, store, manifest, sent_rows, passages_by_row)
+    for line in notes:
+        print(line, file=sys.stderr)
+    for rid, request in requests.items():
+        row_objs[rid]["request"] = request
 
     return {
         "schema": "semarb.establishes.v6",
@@ -2101,6 +2323,7 @@ def compile_catalog(
         ],
         "channels": channels_out,
         "rows": rows_out,
+        "terms": terms,
     }
 
 

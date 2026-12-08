@@ -32,6 +32,14 @@ const STRESS: &str = "a b/c?d&e=f#g%h\"i\\j\u{e9}";
 /// The record a sent unit's first part is given here.
 const RECORD: u64 = 1;
 
+/// Which tree a witness is: the act, which leaves out each place its row carries (the tape's
+/// record, which framing writes), or the tree framing reads back, which holds it.
+#[derive(Clone, Copy)]
+enum Side {
+    Act,
+    Read,
+}
+
 /// The writer of a record nothing here reads by: the run that began at a tape's first place, on
 /// one clock of one boot of a host.
 fn a_writer() -> Writer {
@@ -126,8 +134,9 @@ fn token_node(token: &Value) -> Node {
     }
 }
 
-/// A tree a shape describes, with the tokens `told` gives at their places.
-fn witness(shape: &Value, at: &mut Place, told: &[(Place, Value)]) -> Node {
+/// A tree a shape describes, with the tokens `told` gives at their places: the act, or the tree
+/// framing reads back (`side`).
+fn witness(shape: &Value, side: Side, at: &mut Place, told: &[(Place, Value)]) -> Node {
     if let Some((_, token)) = told.iter().find(|(place, _)| place == at) {
         return token_node(token);
     }
@@ -137,12 +146,24 @@ fn witness(shape: &Value, at: &mut Place, told: &[(Place, Value)]) -> Node {
                 .as_array()
                 .expect("an object's members")
                 .iter()
-                .map(|m| {
+                .filter_map(|m| {
                     let key = m["key"].as_str().expect("a member's key");
+                    if m["kind"].as_str() == Some("carries") {
+                        return match m["coordinate"]["kind"].as_str() {
+                            Some("record") => match side {
+                                Side::Act => None,
+                                Side::Read => Some(member(
+                                    key.as_bytes(),
+                                    node_number_bytes(RECORD.to_string().as_bytes()),
+                                )),
+                            },
+                            other => panic!("a carried place of coordinate {other:?}"),
+                        };
+                    }
                     at.push(key.to_owned());
-                    let value = witness(&m["shape"], at, told);
+                    let value = witness(&m["shape"], side, at, told);
                     at.pop();
-                    member(key.as_bytes(), value)
+                    Some(member(key.as_bytes(), value))
                 })
                 .collect(),
         },
@@ -154,7 +175,7 @@ fn witness(shape: &Value, at: &mut Place, told: &[(Place, Value)]) -> Node {
                 .enumerate()
                 .map(|(position, part)| {
                     at.push(position.to_string());
-                    let item = witness(part, at, told);
+                    let item = witness(part, side, at, told);
                     at.pop();
                     item
                 })
@@ -162,7 +183,7 @@ fn witness(shape: &Value, at: &mut Place, told: &[(Place, Value)]) -> Node {
         },
         Some("list") => {
             at.push("0".to_owned());
-            let item = witness(&shape["element"]["shape"], at, told);
+            let item = witness(&shape["element"]["shape"], side, at, told);
             at.pop();
             Node::Array { items: vec![item] }
         }
@@ -207,20 +228,14 @@ fn transport_of(
     }
 }
 
-/// The act a witness is: an HTTP request without the tape's place.
-fn act_of(transport_name: &str, witness: Node) -> Node {
-    if transport_name != transport::http1::TRANSPORT {
-        return witness;
-    }
-    let Node::Object { members } = witness else {
-        panic!("a request is an object");
+/// A request written here by hand, its members but the tape's place given as JSON text: the act,
+/// or the tree framing reads back, which holds the record framing writes.
+fn request(side: Side, members: &str) -> Node {
+    let text = match side {
+        Side::Act => format!("{{{members}}}"),
+        Side::Read => format!("{{\"record\":{RECORD},{members}}}"),
     };
-    Node::Object {
-        members: members
-            .into_iter()
-            .filter(|m| !m.key.is(b"record"))
-            .collect(),
-    }
+    parse_json_node(text.as_bytes()).expect("JSON")
 }
 
 /// The frames a unit is on the tape, as each transport records what it writes: an HTTP request
@@ -332,18 +347,18 @@ fn said(result: &Establishes) -> String {
 
 /// Write an act on a channel, read it back from the frames its transport records, and say what it
 /// establishes: the tree read, or why it was not written or not read back as itself. `make` gives
-/// the unit's tree as the channel's row describes it, the tape's place included; a tree is not
-/// copied, so it is made once for the act and once to hold the read against.
+/// the unit's tree as the channel's row describes it: the act, and the tree framing reads back,
+/// with what framing writes at each place the row carries.
 fn write_and_read(
     catalog: &LoadedCatalog,
     origin: &str,
     channel: &str,
     grammar: &str,
-    make: &dyn Fn() -> Node,
+    make: &dyn Fn(Side) -> Node,
 ) -> Result<Establishes, String> {
     let transport_name = transport_of(catalog, origin, channel, grammar);
-    let witness = make();
-    let act = act_of(transport_name, make());
+    let witness = make(Side::Read);
+    let act = make(Side::Act);
     let unit =
         encode::unit(transport_name, grammar, &act).map_err(|err| format!("not written: {err}"))?;
     // A request states its body's media type, and only where it has a body.
@@ -453,7 +468,7 @@ fn every_act_the_catalog_describes_is_written_and_read_back_as_itself() {
         let shape = shapes
             .get(&row)
             .expect("a telling leads to a row the catalog holds");
-        let make = || witness(shape, &mut Vec::new(), &told);
+        let make = |side| witness(shape, side, &mut Vec::new(), &told);
         match write_and_read(&catalog, &origin, &channel, &grammar, &make) {
             Ok(Establishes::What { .. }) => written += 1,
             Ok(result) => failures.push(format!("{origin} | {channel} | {row}: {}", said(&result))),
@@ -466,8 +481,9 @@ fn every_act_the_catalog_describes_is_written_and_read_back_as_itself() {
         failures.len(),
         failures.join("\n")
     );
-    // 163 flows of what the desk sends, and the rows their tellings lead to: 179 acts.
-    assert_eq!(written, 179, "acts written and read back");
+    // 163 flows of what the desk sends, and the rows their tellings lead to (Coinbase's subscribe
+    // and unsubscribe each its own row on both of its sockets): 181 acts.
+    assert_eq!(written, 181, "acts written and read back");
 }
 
 /// The tape's place is the tape's: an act that holds `record` is not written.
@@ -502,11 +518,11 @@ fn an_act_is_written_as_it_is_and_held_to_its_row() {
     let (catalog, _) = full();
     let channel = "api.elections.kalshi.com/trade-api/v2/markets";
     let grammar = codec::kalshi_rest_v2::GRAMMAR;
-    let stated = || {
-        parse_json_node(
-            br#"{"record":1,"method":"GET","path":["trade-api","v2","markets"],"query":{"status":["open"],"limit":["100"]}}"#,
+    let stated = |side| {
+        request(
+            side,
+            r#""method":"GET","path":["trade-api","v2","markets"],"query":{"status":["open"],"limit":["100"]}"#,
         )
-        .expect("JSON")
     };
     let result = write_and_read(&catalog, "kalshi", channel, grammar, &stated).expect("written");
     assert!(
@@ -514,11 +530,11 @@ fn an_act_is_written_as_it_is_and_held_to_its_row() {
         "{}",
         said(&result)
     );
-    let unstated = || {
-        parse_json_node(
-            br#"{"record":1,"method":"GET","path":["trade-api","v2","markets"],"query":{"status":["open"],"bogus":["1"]}}"#,
+    let unstated = |side| {
+        request(
+            side,
+            r#""method":"GET","path":["trade-api","v2","markets"],"query":{"status":["open"],"bogus":["1"]}"#,
         )
-        .expect("JSON")
     };
     let result = write_and_read(&catalog, "kalshi", channel, grammar, &unstated).expect("written");
     assert!(

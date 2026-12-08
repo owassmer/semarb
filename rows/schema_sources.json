@@ -1832,13 +1832,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_connection"
-            },
-            "digest": "0355604c937cd0b8ee721fa7dbb32786a1e57e0d04559e2f9f4e77664f17a5ad"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_connection"
           },
+          "version": "0355604c937cd0b8ee721fa7dbb32786a1e57e0d04559e2f9f4e77664f17a5ad",
           "span": {
             "start": 1345,
             "stop": 1845
@@ -1872,13 +1870,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_trades"
-            },
-            "digest": "97cd5bf33648a4aea864920a5a1f3257e000d8f9b99d6bb9c7947f523ed513e8"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_trades"
           },
+          "version": "97cd5bf33648a4aea864920a5a1f3257e000d8f9b99d6bb9c7947f523ed513e8",
           "span": {
             "start": 178,
             "stop": 758
@@ -1914,13 +1910,11 @@
       },
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_ticker"
-            },
-            "digest": "7e78de8e590da7e26efd0f53df7b142396687157f018a4d69d1a0542441fea50"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_ticker"
           },
+          "version": "7e78de8e590da7e26efd0f53df7b142396687157f018a4d69d1a0542441fea50",
           "span": {
             "start": 178,
             "stop": 962
@@ -1953,13 +1947,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_orderbook"
-            },
-            "digest": "babc73b613e647346349fc197f460a57993cd9ae4283eb26a42ee3d558142e57"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_orderbook"
           },
+          "version": "babc73b613e647346349fc197f460a57993cd9ae4283eb26a42ee3d558142e57",
           "span": {
             "start": 962,
             "stop": 1662
@@ -1995,13 +1987,11 @@
       },
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_orderbook"
-            },
-            "digest": "babc73b613e647346349fc197f460a57993cd9ae4283eb26a42ee3d558142e57"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_orderbook"
           },
+          "version": "babc73b613e647346349fc197f460a57993cd9ae4283eb26a42ee3d558142e57",
           "span": {
             "start": 1007,
             "stop": 1662
@@ -2036,13 +2026,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_lifecycle"
-            },
-            "digest": "f3e2652104384e5c51c3dac86a34de889a0e8faec1e84ad712e8eb689f431212"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_lifecycle"
           },
+          "version": "f3e2652104384e5c51c3dac86a34de889a0e8faec1e84ad712e8eb689f431212",
           "span": {
             "start": 2504,
             "stop": 3021
@@ -2076,13 +2064,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_lifecycle"
-            },
-            "digest": "f3e2652104384e5c51c3dac86a34de889a0e8faec1e84ad712e8eb689f431212"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_lifecycle"
           },
+          "version": "f3e2652104384e5c51c3dac86a34de889a0e8faec1e84ad712e8eb689f431212",
           "span": {
             "start": 2513,
             "stop": 3021
@@ -2116,13 +2102,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_lifecycle"
-            },
-            "digest": "f3e2652104384e5c51c3dac86a34de889a0e8faec1e84ad712e8eb689f431212"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_lifecycle"
           },
+          "version": "f3e2652104384e5c51c3dac86a34de889a0e8faec1e84ad712e8eb689f431212",
           "span": {
             "start": 2524,
             "stop": 3021
@@ -2156,26 +2140,22 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_lifecycle"
-            },
-            "digest": "f3e2652104384e5c51c3dac86a34de889a0e8faec1e84ad712e8eb689f431212"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_lifecycle"
           },
+          "version": "f3e2652104384e5c51c3dac86a34de889a0e8faec1e84ad712e8eb689f431212",
           "span": {
             "start": 2551,
             "stop": 2982
           }
         },
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_mve_lifecycle"
-            },
-            "digest": "c1a00e98a632c960a3d7422b64dba832e86ba7e45199c58fba05de5ab81e0641"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_mve_lifecycle"
           },
+          "version": "c1a00e98a632c960a3d7422b64dba832e86ba7e45199c58fba05de5ab81e0641",
           "span": {
             "start": 776,
             "stop": 1180
@@ -2210,13 +2190,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_lifecycle"
-            },
-            "digest": "f3e2652104384e5c51c3dac86a34de889a0e8faec1e84ad712e8eb689f431212"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_lifecycle"
           },
+          "version": "f3e2652104384e5c51c3dac86a34de889a0e8faec1e84ad712e8eb689f431212",
           "span": {
             "start": 25946,
             "stop": 26386
@@ -2250,26 +2228,22 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_lifecycle"
-            },
-            "digest": "f3e2652104384e5c51c3dac86a34de889a0e8faec1e84ad712e8eb689f431212"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_lifecycle"
           },
+          "version": "f3e2652104384e5c51c3dac86a34de889a0e8faec1e84ad712e8eb689f431212",
           "span": {
             "start": 2571,
             "stop": 3052
           }
         },
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_mve_lifecycle"
-            },
-            "digest": "c1a00e98a632c960a3d7422b64dba832e86ba7e45199c58fba05de5ab81e0641"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_mve_lifecycle"
           },
+          "version": "c1a00e98a632c960a3d7422b64dba832e86ba7e45199c58fba05de5ab81e0641",
           "span": {
             "start": 2188,
             "stop": 2690
@@ -2306,13 +2280,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_lifecycle"
-            },
-            "digest": "f3e2652104384e5c51c3dac86a34de889a0e8faec1e84ad712e8eb689f431212"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_lifecycle"
           },
+          "version": "f3e2652104384e5c51c3dac86a34de889a0e8faec1e84ad712e8eb689f431212",
           "span": {
             "start": 795,
             "stop": 1186
@@ -2346,26 +2318,22 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_lifecycle"
-            },
-            "digest": "f3e2652104384e5c51c3dac86a34de889a0e8faec1e84ad712e8eb689f431212"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_lifecycle"
           },
+          "version": "f3e2652104384e5c51c3dac86a34de889a0e8faec1e84ad712e8eb689f431212",
           "span": {
             "start": 32014,
             "stop": 32521
           }
         },
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_cover_lifecycle"
-            },
-            "digest": "2be8343204ea7f6e8e89f5d87dbcd567e916ea24e29fe886eab80defb5fc64c5"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_cover_lifecycle"
           },
+          "version": "2be8343204ea7f6e8e89f5d87dbcd567e916ea24e29fe886eab80defb5fc64c5",
           "span": {
             "start": 16847,
             "stop": 17354
@@ -2406,13 +2374,11 @@
       },
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_lifecycle"
-            },
-            "digest": "f3e2652104384e5c51c3dac86a34de889a0e8faec1e84ad712e8eb689f431212"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_lifecycle"
           },
+          "version": "f3e2652104384e5c51c3dac86a34de889a0e8faec1e84ad712e8eb689f431212",
           "span": {
             "start": 38952,
             "stop": 39461
@@ -2448,13 +2414,11 @@
       },
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_communications"
-            },
-            "digest": "ecffd4baebc6039b96e565335729f0aa3c3ee4768b43f8f230362a4ab3f5dc41"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_communications"
           },
+          "version": "ecffd4baebc6039b96e565335729f0aa3c3ee4768b43f8f230362a4ab3f5dc41",
           "span": {
             "start": 6777,
             "stop": 7280
@@ -2490,13 +2454,11 @@
       },
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_communications"
-            },
-            "digest": "ecffd4baebc6039b96e565335729f0aa3c3ee4768b43f8f230362a4ab3f5dc41"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_communications"
           },
+          "version": "ecffd4baebc6039b96e565335729f0aa3c3ee4768b43f8f230362a4ab3f5dc41",
           "span": {
             "start": 21041,
             "stop": 21544
@@ -2530,13 +2492,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_cfb_1hz"
-            },
-            "digest": "8375f881ddfda4504a5e1a9a901127317c088ca9083642e19f52a65ac8edf14f"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_cfb_1hz"
           },
+          "version": "8375f881ddfda4504a5e1a9a901127317c088ca9083642e19f52a65ac8edf14f",
           "span": {
             "start": 1757,
             "stop": 2311
@@ -2595,13 +2555,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_cfb_5hz"
-            },
-            "digest": "1de0e2899ebe5741207d9621594ab7ac308fe3e9a6e9d2de1af43b4784ab12f8"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_cfb_5hz"
           },
+          "version": "1de0e2899ebe5741207d9621594ab7ac308fe3e9a6e9d2de1af43b4784ab12f8",
           "span": {
             "start": 1649,
             "stop": 2247
@@ -2660,13 +2618,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_pyth_value"
-            },
-            "digest": "9a7038511139bf94b8cca58489d86d16e90affe0fbd88f145b766bbc5958f231"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_pyth_value"
           },
+          "version": "9a7038511139bf94b8cca58489d86d16e90affe0fbd88f145b766bbc5958f231",
           "span": {
             "start": 180,
             "stop": 680
@@ -2700,13 +2656,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_fills"
-            },
-            "digest": "70b66da9e52493d72e22bf4822bb4d9f7cbb26e831fd2c9189bdfcfa6dd29200"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_fills"
           },
+          "version": "70b66da9e52493d72e22bf4822bb4d9f7cbb26e831fd2c9189bdfcfa6dd29200",
           "span": {
             "start": 180,
             "stop": 680
@@ -2744,13 +2698,11 @@
       },
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_user_orders"
-            },
-            "digest": "4776fb523b38484dfa93ae55cc7ba038c9dd9fd36716d45e5f31f7c8dbfbe5f4"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_user_orders"
           },
+          "version": "4776fb523b38484dfa93ae55cc7ba038c9dd9fd36716d45e5f31f7c8dbfbe5f4",
           "span": {
             "start": 180,
             "stop": 680
@@ -2784,13 +2736,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_market_positions"
-            },
-            "digest": "919a8df1c871c71639ee50562d01b17b853eb8ad217580b2883ab73b0954b50d"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_market_positions"
           },
+          "version": "919a8df1c871c71639ee50562d01b17b853eb8ad217580b2883ab73b0954b50d",
           "span": {
             "start": 558,
             "stop": 1058
@@ -2826,13 +2776,11 @@
       },
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_order_group_updates"
-            },
-            "digest": "fe05cca439253a7b50317bcc27fe83881f4812c62cac963a4f2391885cdb9226"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_order_group_updates"
           },
+          "version": "fe05cca439253a7b50317bcc27fe83881f4812c62cac963a4f2391885cdb9226",
           "span": {
             "start": 180,
             "stop": 680
@@ -2860,13 +2808,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_sbe"
-            },
-            "digest": "1f127070ba85712a2914c3d331c1c0a246b8fb55b54db9ecddf59b49ea40c040"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_sbe"
           },
+          "version": "1f127070ba85712a2914c3d331c1c0a246b8fb55b54db9ecddf59b49ea40c040",
           "span": {
             "start": 755,
             "stop": 1673
@@ -2894,13 +2840,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_sbe"
-            },
-            "digest": "1f127070ba85712a2914c3d331c1c0a246b8fb55b54db9ecddf59b49ea40c040"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_sbe"
           },
+          "version": "1f127070ba85712a2914c3d331c1c0a246b8fb55b54db9ecddf59b49ea40c040",
           "span": {
             "start": 1766,
             "stop": 2353
@@ -2930,13 +2874,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_sbe"
-            },
-            "digest": "1f127070ba85712a2914c3d331c1c0a246b8fb55b54db9ecddf59b49ea40c040"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_sbe"
           },
+          "version": "1f127070ba85712a2914c3d331c1c0a246b8fb55b54db9ecddf59b49ea40c040",
           "span": {
             "start": 1026,
             "stop": 1673
@@ -2965,13 +2907,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_sbe"
-            },
-            "digest": "1f127070ba85712a2914c3d331c1c0a246b8fb55b54db9ecddf59b49ea40c040"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_sbe"
           },
+          "version": "1f127070ba85712a2914c3d331c1c0a246b8fb55b54db9ecddf59b49ea40c040",
           "span": {
             "start": 1238,
             "stop": 1850
@@ -3025,13 +2965,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_ws_sbe"
-            },
-            "digest": "1f127070ba85712a2914c3d331c1c0a246b8fb55b54db9ecddf59b49ea40c040"
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_sbe"
           },
+          "version": "1f127070ba85712a2914c3d331c1c0a246b8fb55b54db9ecddf59b49ea40c040",
           "span": {
             "start": 272,
             "stop": 772
@@ -3060,39 +2998,33 @@
       },
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "pmus_ws_markets"
-            },
-            "digest": "e320f5338459a8508ed33c90c035d65eb8c9c22b258e9a96090b9473dbc231a0"
+          "source": {
+            "registry": "source",
+            "code": "pmus_ws_markets"
           },
+          "version": "e320f5338459a8508ed33c90c035d65eb8c9c22b258e9a96090b9473dbc231a0",
           "span": {
             "start": 754,
             "stop": 1235
           }
         },
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "pmus_markets_openapi"
-            },
-            "digest": "20b06223b277d5cd5b88e6d63aec4848a747bfde5fd35d2d3556b33c39891c54"
+          "source": {
+            "registry": "source",
+            "code": "pmus_markets_openapi"
           },
+          "version": "20b06223b277d5cd5b88e6d63aec4848a747bfde5fd35d2d3556b33c39891c54",
           "span": {
             "start": 52976,
             "stop": 53786
           }
         },
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "pmus_stream_mktdata"
-            },
-            "digest": "e44cc8582b29f8bc18ac34b7ac3c3a905cf988a4d4f49ceee684d276dda98c09"
+          "source": {
+            "registry": "source",
+            "code": "pmus_stream_mktdata"
           },
+          "version": "e44cc8582b29f8bc18ac34b7ac3c3a905cf988a4d4f49ceee684d276dda98c09",
           "span": {
             "start": 28962,
             "stop": 29471
@@ -3127,13 +3059,11 @@
       },
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "pmus_ws_markets"
-            },
-            "digest": "e320f5338459a8508ed33c90c035d65eb8c9c22b258e9a96090b9473dbc231a0"
+          "source": {
+            "registry": "source",
+            "code": "pmus_ws_markets"
           },
+          "version": "e320f5338459a8508ed33c90c035d65eb8c9c22b258e9a96090b9473dbc231a0",
           "span": {
             "start": 896,
             "stop": 1382
@@ -3160,13 +3090,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "pmus_ws_markets"
-            },
-            "digest": "e320f5338459a8508ed33c90c035d65eb8c9c22b258e9a96090b9473dbc231a0"
+          "source": {
+            "registry": "source",
+            "code": "pmus_ws_markets"
           },
+          "version": "e320f5338459a8508ed33c90c035d65eb8c9c22b258e9a96090b9473dbc231a0",
           "span": {
             "start": 1151,
             "stop": 1675
@@ -3195,26 +3123,22 @@
       },
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "pmus_ws_private"
-            },
-            "digest": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46"
+          "source": {
+            "registry": "source",
+            "code": "pmus_ws_private"
           },
+          "version": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
           "span": {
             "start": 1118,
             "stop": 1599
           }
         },
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "pmus_combos_takers"
-            },
-            "digest": "51b9d68b9c4c4225850d8249b8914aff2d25cac6286b0c169bf7bbbe07c46f0d"
+          "source": {
+            "registry": "source",
+            "code": "pmus_combos_takers"
           },
+          "version": "51b9d68b9c4c4225850d8249b8914aff2d25cac6286b0c169bf7bbbe07c46f0d",
           "span": {
             "start": 2495,
             "stop": 2985
@@ -3243,13 +3167,11 @@
       },
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "pmus_ws_private"
-            },
-            "digest": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46"
+          "source": {
+            "registry": "source",
+            "code": "pmus_ws_private"
           },
+          "version": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
           "span": {
             "start": 4969,
             "stop": 5454
@@ -3278,13 +3200,11 @@
       },
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "pmus_ws_private"
-            },
-            "digest": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46"
+          "source": {
+            "registry": "source",
+            "code": "pmus_ws_private"
           },
+          "version": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
           "span": {
             "start": 4969,
             "stop": 5454
@@ -3311,13 +3231,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "pmus_ws_private"
-            },
-            "digest": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46"
+          "source": {
+            "registry": "source",
+            "code": "pmus_ws_private"
           },
+          "version": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
           "span": {
             "start": 1652,
             "stop": 2202
@@ -3344,13 +3262,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "pmus_ws_private"
-            },
-            "digest": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46"
+          "source": {
+            "registry": "source",
+            "code": "pmus_ws_private"
           },
+          "version": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
           "span": {
             "start": 2299,
             "stop": 2849
@@ -3379,13 +3295,11 @@
       },
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "pmus_ws_private"
-            },
-            "digest": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46"
+          "source": {
+            "registry": "source",
+            "code": "pmus_ws_private"
           },
+          "version": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
           "span": {
             "start": 3064,
             "stop": 3614
@@ -3412,13 +3326,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "pmus_ws_private"
-            },
-            "digest": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46"
+          "source": {
+            "registry": "source",
+            "code": "pmus_ws_private"
           },
+          "version": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
           "span": {
             "start": 4157,
             "stop": 4607
@@ -3447,13 +3359,11 @@
       },
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "pmus_ws_private"
-            },
-            "digest": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46"
+          "source": {
+            "registry": "source",
+            "code": "pmus_ws_private"
           },
+          "version": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
           "span": {
             "start": 4474,
             "stop": 4974
@@ -3482,13 +3392,11 @@
       },
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "coinbase_ws_channels"
-            },
-            "digest": "8936b50937d0dbb6d0396f434db357a03f636f865fff3af0b2f46e34a5367f4e"
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_channels"
           },
+          "version": "8936b50937d0dbb6d0396f434db357a03f636f865fff3af0b2f46e34a5367f4e",
           "span": {
             "start": 1083,
             "stop": 1591
@@ -3518,13 +3426,11 @@
       },
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "coinbase_ws_channels"
-            },
-            "digest": "8936b50937d0dbb6d0396f434db357a03f636f865fff3af0b2f46e34a5367f4e"
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_channels"
           },
+          "version": "8936b50937d0dbb6d0396f434db357a03f636f865fff3af0b2f46e34a5367f4e",
           "span": {
             "start": 514,
             "stop": 1108
@@ -3554,13 +3460,11 @@
       },
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "coinbase_ws_channels"
-            },
-            "digest": "8936b50937d0dbb6d0396f434db357a03f636f865fff3af0b2f46e34a5367f4e"
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_channels"
           },
+          "version": "8936b50937d0dbb6d0396f434db357a03f636f865fff3af0b2f46e34a5367f4e",
           "span": {
             "start": 1278,
             "stop": 1768
@@ -3590,13 +3494,11 @@
       },
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "coinbase_ws_channels"
-            },
-            "digest": "8936b50937d0dbb6d0396f434db357a03f636f865fff3af0b2f46e34a5367f4e"
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_channels"
           },
+          "version": "8936b50937d0dbb6d0396f434db357a03f636f865fff3af0b2f46e34a5367f4e",
           "span": {
             "start": 1435,
             "stop": 2070
@@ -3626,13 +3528,11 @@
       },
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "coinbase_ws_channels"
-            },
-            "digest": "8936b50937d0dbb6d0396f434db357a03f636f865fff3af0b2f46e34a5367f4e"
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_channels"
           },
+          "version": "8936b50937d0dbb6d0396f434db357a03f636f865fff3af0b2f46e34a5367f4e",
           "span": {
             "start": 1598,
             "stop": 2085
@@ -3663,13 +3563,11 @@
       },
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "coinbase_ws_level2"
-            },
-            "digest": "922d778d79c1e4a2338678abb2358c15bb8499aa0368b8ac4bbcf8d95a843213"
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_level2"
           },
+          "version": "922d778d79c1e4a2338678abb2358c15bb8499aa0368b8ac4bbcf8d95a843213",
           "span": {
             "start": 329,
             "stop": 862
@@ -3701,13 +3599,11 @@
       },
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "coinbase_ws_channels"
-            },
-            "digest": "8936b50937d0dbb6d0396f434db357a03f636f865fff3af0b2f46e34a5367f4e"
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_channels"
           },
+          "version": "8936b50937d0dbb6d0396f434db357a03f636f865fff3af0b2f46e34a5367f4e",
           "span": {
             "start": 1919,
             "stop": 2442
@@ -3738,13 +3634,11 @@
       },
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "coinbase_ws_user"
-            },
-            "digest": "c3b147524c524353c7550fcfaefe4e3008835ed4ae86262a479164bf72be8864"
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_user"
           },
+          "version": "c3b147524c524353c7550fcfaefe4e3008835ed4ae86262a479164bf72be8864",
           "span": {
             "start": 186,
             "stop": 686
@@ -3774,13 +3668,11 @@
       },
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "coinbase_ws_futures_balance"
-            },
-            "digest": "dde29380ac1f05bd82eeb00f45075a5fbc5cb0314b4c26f791b8de0580ae0925"
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_futures_balance"
           },
+          "version": "dde29380ac1f05bd82eeb00f45075a5fbc5cb0314b4c26f791b8de0580ae0925",
           "span": {
             "start": 186,
             "stop": 686
@@ -3807,13 +3699,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "ibkr_tws_connection"
-            },
-            "digest": "6df4b21b53102440372cd3d945ba3c998dc6b2db352d611101f1047b494f67ea"
+          "source": {
+            "registry": "source",
+            "code": "ibkr_tws_connection"
           },
+          "version": "6df4b21b53102440372cd3d945ba3c998dc6b2db352d611101f1047b494f67ea",
           "span": {
             "start": 7326,
             "stop": 7928
@@ -3841,13 +3731,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "ibkr_tws_managed_accounts"
-            },
-            "digest": "3007e5e6d9b5854cb4f45edeeb5183a4c474986a4bf394d8741f5f9b7776e45b"
+          "source": {
+            "registry": "source",
+            "code": "ibkr_tws_managed_accounts"
           },
+          "version": "3007e5e6d9b5854cb4f45edeeb5183a4c474986a4bf394d8741f5f9b7776e45b",
           "span": {
             "start": 7757,
             "stop": 8254
@@ -3874,13 +3762,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "ibkr_tws_order_submission"
-            },
-            "digest": "c6d29c53bb1716f53da3868a1928cdf68b01640edc62ba286ce9e3716893be85"
+          "source": {
+            "registry": "source",
+            "code": "ibkr_tws_order_submission"
           },
+          "version": "c6d29c53bb1716f53da3868a1928cdf68b01640edc62ba286ce9e3716893be85",
           "span": {
             "start": 6762,
             "stop": 7499
@@ -3907,13 +3793,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "ibkr_tws_message_codes"
-            },
-            "digest": "46cf5bc4e632d0bea2b54e2a25e8ce59b26271cb94a446a637a7e872af96e3ce"
+          "source": {
+            "registry": "source",
+            "code": "ibkr_tws_message_codes"
           },
+          "version": "46cf5bc4e632d0bea2b54e2a25e8ce59b26271cb94a446a637a7e872af96e3ce",
           "span": {
             "start": 11247,
             "stop": 11757
@@ -3940,13 +3824,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "ibkr_tws_managed_accounts"
-            },
-            "digest": "3007e5e6d9b5854cb4f45edeeb5183a4c474986a4bf394d8741f5f9b7776e45b"
+          "source": {
+            "registry": "source",
+            "code": "ibkr_tws_managed_accounts"
           },
+          "version": "3007e5e6d9b5854cb4f45edeeb5183a4c474986a4bf394d8741f5f9b7776e45b",
           "span": {
             "start": 7757,
             "stop": 8254
@@ -3973,13 +3855,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "ibkr_tws_order_submission"
-            },
-            "digest": "c6d29c53bb1716f53da3868a1928cdf68b01640edc62ba286ce9e3716893be85"
+          "source": {
+            "registry": "source",
+            "code": "ibkr_tws_order_submission"
           },
+          "version": "c6d29c53bb1716f53da3868a1928cdf68b01640edc62ba286ce9e3716893be85",
           "span": {
             "start": 6762,
             "stop": 7499
@@ -4006,13 +3886,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "ibkr_tws_message_codes"
-            },
-            "digest": "46cf5bc4e632d0bea2b54e2a25e8ce59b26271cb94a446a637a7e872af96e3ce"
+          "source": {
+            "registry": "source",
+            "code": "ibkr_tws_message_codes"
           },
+          "version": "46cf5bc4e632d0bea2b54e2a25e8ce59b26271cb94a446a637a7e872af96e3ce",
           "span": {
             "start": 11247,
             "stop": 11757
@@ -4039,13 +3917,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "ibkr_tws_md_receive"
-            },
-            "digest": "737c9d0a2034afb367e8d232c5499ee1f9411229318ee41f48f61346a7a6ceb1"
+          "source": {
+            "registry": "source",
+            "code": "ibkr_tws_md_receive"
           },
+          "version": "737c9d0a2034afb367e8d232c5499ee1f9411229318ee41f48f61346a7a6ceb1",
           "span": {
             "start": 7608,
             "stop": 8249
@@ -4072,13 +3948,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "ibkr_tws_md_receive"
-            },
-            "digest": "737c9d0a2034afb367e8d232c5499ee1f9411229318ee41f48f61346a7a6ceb1"
+          "source": {
+            "registry": "source",
+            "code": "ibkr_tws_md_receive"
           },
+          "version": "737c9d0a2034afb367e8d232c5499ee1f9411229318ee41f48f61346a7a6ceb1",
           "span": {
             "start": 7728,
             "stop": 8249
@@ -4105,13 +3979,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "ibkr_tws_tick_types"
-            },
-            "digest": "afd7df86701090ac8de827ef9a461955d1d54e60e5eb2f5ea8122970bf7976f8"
+          "source": {
+            "registry": "source",
+            "code": "ibkr_tws_tick_types"
           },
+          "version": "afd7df86701090ac8de827ef9a461955d1d54e60e5eb2f5ea8122970bf7976f8",
           "span": {
             "start": 8055,
             "stop": 8646
@@ -4138,13 +4010,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "ibkr_tws_market_data_type"
-            },
-            "digest": "cc91997cb6b85286b8ebbea1cecf39f2b59fba95dabb485861fc5ba4c55d2ec7"
+          "source": {
+            "registry": "source",
+            "code": "ibkr_tws_market_data_type"
           },
+          "version": "cc91997cb6b85286b8ebbea1cecf39f2b59fba95dabb485861fc5ba4c55d2ec7",
           "span": {
             "start": 6730,
             "stop": 7270
@@ -4172,13 +4042,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "ibkr_tws_market_depth"
-            },
-            "digest": "94f46e18a56ea79337a4aedb440f752a197005735a6af78fc4a3846829f19e94"
+          "source": {
+            "registry": "source",
+            "code": "ibkr_tws_market_depth"
           },
+          "version": "94f46e18a56ea79337a4aedb440f752a197005735a6af78fc4a3846829f19e94",
           "span": {
             "start": 6806,
             "stop": 7555
@@ -4205,13 +4073,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "ibkr_tws_margin"
-            },
-            "digest": "1e9d9fc61060bd13688a08f2af02fbbe3c32e67f9fe4e4acc68deeea1ec342f7"
+          "source": {
+            "registry": "source",
+            "code": "ibkr_tws_margin"
           },
+          "version": "1e9d9fc61060bd13688a08f2af02fbbe3c32e67f9fe4e4acc68deeea1ec342f7",
           "span": {
             "start": 6800,
             "stop": 7340
@@ -4238,13 +4104,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "ibkr_tws_order_submission"
-            },
-            "digest": "c6d29c53bb1716f53da3868a1928cdf68b01640edc62ba286ce9e3716893be85"
+          "source": {
+            "registry": "source",
+            "code": "ibkr_tws_order_submission"
           },
+          "version": "c6d29c53bb1716f53da3868a1928cdf68b01640edc62ba286ce9e3716893be85",
           "span": {
             "start": 7726,
             "stop": 8226
@@ -4273,13 +4137,11 @@
       },
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "ibkr_tws_executions"
-            },
-            "digest": "5a2d505096c51f7e3d0d8acb7f0bdf351e80b12e8d6e25281ecda695e6c3de8f"
+          "source": {
+            "registry": "source",
+            "code": "ibkr_tws_executions"
           },
+          "version": "5a2d505096c51f7e3d0d8acb7f0bdf351e80b12e8d6e25281ecda695e6c3de8f",
           "span": {
             "start": 6680,
             "stop": 7180
@@ -4306,13 +4168,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "ibkr_tws_positions"
-            },
-            "digest": "b0272ae11b67e999231dbe6b8420da01e8d794373d0621d3bf907776a0a679bf"
+          "source": {
+            "registry": "source",
+            "code": "ibkr_tws_positions"
           },
+          "version": "b0272ae11b67e999231dbe6b8420da01e8d794373d0621d3bf907776a0a679bf",
           "span": {
             "start": 9884,
             "stop": 10384
@@ -4339,13 +4199,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "ibkr_tws_account_summary"
-            },
-            "digest": "98e274d412b312284e444ca6cdbc95a963070c23f3d17a5ce60c42e374b1ab14"
+          "source": {
+            "registry": "source",
+            "code": "ibkr_tws_account_summary"
           },
+          "version": "98e274d412b312284e444ca6cdbc95a963070c23f3d17a5ce60c42e374b1ab14",
           "span": {
             "start": 15212,
             "stop": 15712
@@ -4372,13 +4230,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "ibkr_tws_account_summary"
-            },
-            "digest": "98e274d412b312284e444ca6cdbc95a963070c23f3d17a5ce60c42e374b1ab14"
+          "source": {
+            "registry": "source",
+            "code": "ibkr_tws_account_summary"
           },
+          "version": "98e274d412b312284e444ca6cdbc95a963070c23f3d17a5ce60c42e374b1ab14",
           "span": {
             "start": 427,
             "stop": 927
@@ -4408,13 +4264,11 @@
       },
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "forecastex_s3_pairs_20261206"
-            },
-            "digest": "b7751f66678597b952e0730473b995617db506cce42ed791738e50bcfb260a51"
+          "source": {
+            "registry": "source",
+            "code": "forecastex_s3_pairs_20261206"
           },
+          "version": "b7751f66678597b952e0730473b995617db506cce42ed791738e50bcfb260a51",
           "span": {
             "start": 0,
             "stop": 181
@@ -4441,13 +4295,11 @@
       },
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "forecastex_s3_prices_20261206"
-            },
-            "digest": "0c3dfd294f8c044df08b7b927085227c00f77f9a0aaade80f08f2b590fa17b5a"
+          "source": {
+            "registry": "source",
+            "code": "forecastex_s3_prices_20261206"
           },
+          "version": "0c3dfd294f8c044df08b7b927085227c00f77f9a0aaade80f08f2b590fa17b5a",
           "span": {
             "start": 0,
             "stop": 228
@@ -4472,13 +4324,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "cme_ftp_event_contracts_20261204"
-            },
-            "digest": "0df51fca0a2209667c98996f958864f643202a35c151592c97c26753768e292a"
+          "source": {
+            "registry": "source",
+            "code": "cme_ftp_event_contracts_20261204"
           },
+          "version": "0df51fca0a2209667c98996f958864f643202a35c151592c97c26753768e292a",
           "span": {
             "start": 0,
             "stop": 236
@@ -4503,26 +4353,22 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "ietf_rfc5905_ntpv4"
-            },
-            "digest": "8b7abd903c60202e2953ee012fefa6916666c3b0c71825c748cdd262024fb268"
+          "source": {
+            "registry": "source",
+            "code": "ietf_rfc5905_ntpv4"
           },
+          "version": "8b7abd903c60202e2953ee012fefa6916666c3b0c71825c748cdd262024fb268",
           "span": {
             "start": 4493,
             "stop": 5043
           }
         },
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "cloudflare_ntp_usage"
-            },
-            "digest": "29064ce88cb9112b4da96b6e25083afe44656cf3a6934336e43d2cf1a30ea607"
+          "source": {
+            "registry": "source",
+            "code": "cloudflare_ntp_usage"
           },
+          "version": "29064ce88cb9112b4da96b6e25083afe44656cf3a6934336e43d2cf1a30ea607",
           "span": {
             "start": 1288,
             "stop": 1688
@@ -4549,13 +4395,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "baselabs_bison1_card"
-            },
-            "digest": "de69af7129596a2125250c9b077da6173d7938851d442ed440242bd1f1745964"
+          "source": {
+            "registry": "source",
+            "code": "baselabs_bison1_card"
           },
+          "version": "de69af7129596a2125250c9b077da6173d7938851d442ed440242bd1f1745964",
           "span": {
             "start": 397,
             "stop": 897
@@ -4584,13 +4428,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "sec_edgar_api_doc"
-            },
-            "digest": "edd60f17de1bfc3f6303006a052634336efe2995ba7a491eb347b86a822f28c6"
+          "source": {
+            "registry": "source",
+            "code": "sec_edgar_api_doc"
           },
+          "version": "edd60f17de1bfc3f6303006a052634336efe2995ba7a491eb347b86a822f28c6",
           "span": {
             "start": 52540,
             "stop": 53040
@@ -4619,13 +4461,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "bls_public_api_doc"
-            },
-            "digest": "7b4fd2f53ce1ca27b4a658d6df49f05c4685e4f46d6eaac81a2ff4eb02a554e3"
+          "source": {
+            "registry": "source",
+            "code": "bls_public_api_doc"
           },
+          "version": "7b4fd2f53ce1ca27b4a658d6df49f05c4685e4f46d6eaac81a2ff4eb02a554e3",
           "span": {
             "start": 35823,
             "stop": 36323
@@ -4654,13 +4494,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "pyth_hermes_doc"
-            },
-            "digest": "ffde80a3c724e875a442100399cc52e141b9598ba4b7ad0da83945b973df9c57"
+          "source": {
+            "registry": "source",
+            "code": "pyth_hermes_doc"
           },
+          "version": "ffde80a3c724e875a442100399cc52e141b9598ba4b7ad0da83945b973df9c57",
           "span": {
             "start": 58494,
             "stop": 58994
@@ -4689,13 +4527,11 @@
       "slicedDateTimes": {},
       "passages": [
         {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "chainlink_streams_doc"
-            },
-            "digest": "df4a7a2a6e9bccbcfcccf911adcc7271c97aa9cfc858429defcd680a73b5c20f"
+          "source": {
+            "registry": "source",
+            "code": "chainlink_streams_doc"
           },
+          "version": "df4a7a2a6e9bccbcfcccf911adcc7271c97aa9cfc858429defcd680a73b5c20f",
           "span": {
             "start": 324249,
             "stop": 324749
@@ -4821,11 +4657,7 @@
         "pmus_portfolio_openapi",
         "pmus_orders_openapi",
         "pmus_orders_v2_openapi",
-        "pmus_accounts_openapi",
-        "pmus_settlement_openapi",
-        "pmus_get_settlement",
-        "pmus_rfqs_openapi",
-        "pmus_inst_rfqs_openapi"
+        "pmus_rfqs_openapi"
       ],
       "superseded": [
         {
@@ -4846,7 +4678,11 @@
           ],
           "evidence": "The fixture polymarket-us/catalog/rest_markets_list: GET https://api.polymarket.us/v1/markets?limit=2, a live read-only capture of 2026-12-07T17:10:00Z, answered 200 with a page of markets, where pmus_markets_openapi (markets-schema.json) states gateway.polymarket.us as its only server."
         }
-      ]
+      ],
+      "account": {
+        "kind": "credential",
+        "registry": "polymarket-us credential"
+      }
     },
     {
       "origin": "coinbase",
@@ -4914,6 +4750,42 @@
       "documents": [
         "pyth_hermes_openapi"
       ]
+    },
+    {
+      "origin": "polymarket-exchange",
+      "party": {
+        "registry": "party",
+        "code": "polymarket-exchange"
+      },
+      "grammar": "polymarket-us/v1/rest",
+      "accept": [
+        "application/json"
+      ],
+      "slicedDateTimes": [
+        {
+          "path": "market.updatedAt",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "activities.*.accountBalanceChange.updateTime",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "activities.*.trade.aggressorExecution.transactTime",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "markets.*.createdAt",
+          "grammar": "rfc3339"
+        }
+      ],
+      "documents": [
+        "pmus_accounts_openapi",
+        "pmus_settlement_openapi",
+        "pmus_get_settlement",
+        "pmus_inst_rfqs_openapi"
+      ],
+      "why": "The Exchange API of QCX LLC d/b/a Polymarket US at api.prod.polymarketexchange.com is for direct-access participants, ISVs, introducing brokers and FCMs, and issues credentials of its own, where the retail API's keys are for app users' personal accounts (PMUS's API overview, docs.polymarket.us/trader-guide/api-overview). So it is its own origin: a retail key holds nothing there."
     }
   ],
   "sent": [
@@ -4934,10 +4806,42 @@
         "tellBy": [
           "cmd"
         ]
+      },
+      "states": [
+        {
+          "code": "subscribed",
+          "terminal": false
+        },
+        {
+          "code": "unsubscribed",
+          "terminal": true
+        }
+      ],
+      "steps": {
+        "subscribe": {
+          "protocol": "subscription",
+          "from": null,
+          "to": "subscribed"
+        },
+        "update_subscription": {
+          "protocol": "subscription",
+          "from": "subscribed",
+          "to": "subscribed"
+        },
+        "unsubscribe": {
+          "protocol": "subscription",
+          "from": "subscribed",
+          "to": "unsubscribed"
+        },
+        "list_subscriptions": {
+          "protocol": "request",
+          "from": null,
+          "to": "answered"
+        }
       }
     },
     {
-      "rowPrefix": "coinbase.ws.subscribe",
+      "rowPrefix": "coinbase.ws.command",
       "origin": "coinbase",
       "channels": [
         "coinbase/advanced-trade/ws/public"
@@ -4952,11 +4856,35 @@
           "coinbase_ws_level2",
           "coinbase_ws_market_trades"
         ],
-        "tellBy": []
+        "tellBy": [
+          "type"
+        ]
+      },
+      "states": [
+        {
+          "code": "subscribed",
+          "terminal": false
+        },
+        {
+          "code": "unsubscribed",
+          "terminal": true
+        }
+      ],
+      "steps": {
+        "subscribe": {
+          "protocol": "subscription",
+          "from": null,
+          "to": "subscribed"
+        },
+        "unsubscribe": {
+          "protocol": "subscription",
+          "from": "subscribed",
+          "to": "unsubscribed"
+        }
       }
     },
     {
-      "rowPrefix": "coinbase.ws_user.subscribe",
+      "rowPrefix": "coinbase.ws_user.command",
       "origin": "coinbase",
       "channels": [
         "coinbase/advanced-trade/ws/user"
@@ -4967,7 +4895,31 @@
           "coinbase_ws_user",
           "coinbase_ws_futures_balance"
         ],
-        "tellBy": []
+        "tellBy": [
+          "type"
+        ]
+      },
+      "states": [
+        {
+          "code": "subscribed",
+          "terminal": false
+        },
+        {
+          "code": "unsubscribed",
+          "terminal": true
+        }
+      ],
+      "steps": {
+        "subscribe": {
+          "protocol": "subscription",
+          "from": null,
+          "to": "subscribed"
+        },
+        "unsubscribe": {
+          "protocol": "subscription",
+          "from": "subscribed",
+          "to": "unsubscribed"
+        }
       }
     },
     {
@@ -4982,6 +4934,20 @@
           "pmus_ws_markets_subscribe"
         ],
         "tellBy": []
+      },
+      "states": [
+        {
+          "code": "subscribed",
+          "terminal": false
+        }
+      ],
+      "steps": {
+        "pmus_ws_markets_subscribe": {
+          "protocol": "subscription",
+          "step": "subscribe",
+          "from": null,
+          "to": "subscribed"
+        }
       }
     },
     {
@@ -4996,6 +4962,24 @@
           "pmus_ws_private_subscribe"
         ],
         "tellBy": []
+      },
+      "states": [
+        {
+          "code": "subscribed",
+          "terminal": false
+        }
+      ],
+      "steps": {
+        "pmus_ws_private_subscribe": {
+          "protocol": "subscription",
+          "step": "subscribe",
+          "from": null,
+          "to": "subscribed"
+        }
+      },
+      "account": {
+        "kind": "credential",
+        "registry": "polymarket-us credential"
       }
     },
     {
@@ -5010,6 +4994,14 @@
           "ntp_v4_client_datagram"
         ],
         "tellBy": []
+      },
+      "steps": {
+        "ntp_v4_client_datagram": {
+          "protocol": "request",
+          "step": "client",
+          "from": null,
+          "to": "answered"
+        }
       }
     },
     {
@@ -5048,5 +5040,81 @@
       "from": "6.5.6.  additionalProperties\n\n   The value of",
       "through": "Omitting this keyword has the same behavior as an empty schema."
     }
-  }
+  },
+  "schedules": [
+    {
+      "origin": "polymarket-us",
+      "protocols": [
+        "request",
+        "subscription"
+      ],
+      "why": "The fee schedule names two fee events, trades and deposits. Rule 3.8 imposes fees through the posted schedule and charges transactions at posted rates; the Participant Agreement's section IV charges fees as specified on PMUS's websites; the five documents of the legal set are all the terms there are; and under 17 CFR 40.1 and 40.6(a) a fee is a rule that takes effect only once certified. So at this revision a read and a subscription are charged nothing.",
+      "passages": [
+        {
+          "doc_key": "pmus_fees"
+        },
+        {
+          "doc_key": "pmus_rulebook_2026_09_30_pdf"
+        },
+        {
+          "doc_key": "pmus_participant_agreement_2026_08_06_pdf"
+        },
+        {
+          "doc_key": "pmus_legal_agreements",
+          "from": "## Required documents",
+          "through": "(https://polymarketexchange.com/files/legal/latest/privacy-policy) |"
+        },
+        {
+          "doc_key": "cfr_17_40_1",
+          "from": "<p class=\"indent-1\" data-title=\"40.1 “Rule”\"",
+          "through": "in whatever form adopted.</p>"
+        },
+        {
+          "doc_key": "cfr_17_40_6",
+          "from": "<p class=\"indent-1\" data-title=\"40.6(a)\">",
+          "through": "with the following conditions:</p>"
+        }
+      ]
+    },
+    {
+      "origin": "kalshi",
+      "protocols": [
+        "request",
+        "subscription"
+      ],
+      "why": "The fee schedule names Kalshi's fee events: trades, settlement (none), membership (none), card deposits, crypto processing, and perpetual futures. Rule 3.13 charges trading, settlement and account-activity fees as reflected on Kalshi's website, and imposes no new fee before notice and its filing with the Commission; under 17 CFR 40.1 and 40.6(a) a fee is a rule that takes effect only once certified. So at this revision a read and a subscription are charged nothing.",
+      "passages": [
+        {
+          "doc_key": "kalshi_fee_schedule_pdf"
+        },
+        {
+          "doc_key": "kalshi_rulebook_v1_32_pdf"
+        },
+        {
+          "doc_key": "cfr_17_40_1",
+          "from": "<p class=\"indent-1\" data-title=\"40.1 “Rule”\"",
+          "through": "in whatever form adopted.</p>"
+        },
+        {
+          "doc_key": "cfr_17_40_6",
+          "from": "<p class=\"indent-1\" data-title=\"40.6(a)\">",
+          "through": "with the following conditions:</p>"
+        }
+      ]
+    },
+    {
+      "origin": "cloudflare_ntp",
+      "protocols": [
+        "request"
+      ],
+      "why": "Cloudflare states that it offers its NTP service for free.",
+      "passages": [
+        {
+          "doc_key": "cloudflare_ntp_usage",
+          "from": "Cloudflare offers its version of NTP for free",
+          "through": "Cloudflare offers its version of NTP for free"
+        }
+      ]
+    }
+  ]
 }
