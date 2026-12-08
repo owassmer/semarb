@@ -281,7 +281,9 @@ pub struct Key {
 }
 
 /// What fills a name: a key binding, or a code the row states. The kind of thing named is the
-/// kind of the part being filled.
+/// kind of the part being filled. A measure names an asset, an instrument or a quantity the
+/// same way, its place read from the binding's own group.
+#[derive(Clone)]
 pub enum NameSlot {
     At { key: KeyAt },
     Stated { code: Code },
@@ -559,38 +561,39 @@ pub struct Choice<S> {
     pub symbol: S,
 }
 
-/// The asset a number is an amount of, where a row says it: one it names, or the one a key
-/// binding names.
-#[derive(Clone)]
-pub enum AssetFrom {
-    Stated { asset: Code },
-    Key { key: KeyAt },
-}
-
-/// A dimension a row states: `Schema.lean`'s `BaseDimension`, with an asset as a row says one.
+/// A dimension a row states: `Schema.lean`'s `BaseDimension`, with an asset as a row says one:
+/// one it names, or the one a key binding names, so that a frame that names its own currency is
+/// read in it.
 #[derive(Clone)]
 pub enum StatedDimension {
-    Asset { asset: AssetFrom },
+    Asset { asset: NameSlot },
     Nanoseconds,
     Ratio,
     Probability,
     Count,
 }
 
-/// What a number binding's number is in (evidence statement, section 3.5). A dimension is said
-/// once, by what fixes it, so a row names an asset only where nothing else does.
+/// What a number binding's number is in (evidence statement, section 3.5): what the field is,
+/// by its source's own document. A dimension is said once, by what fixes it, so a row names an
+/// asset only where nothing else does.
+///
+/// A slot of an entry takes a dimension too, which is what that part of the entry is
+/// (`table.rs`). Compiling a row holds each slot's expression, over the measures of the
+/// bindings it reads, to the dimension its slot takes. So a row that wires a quantity into a
+/// price, one currency's amount into another's posting, or one term's number into another
+/// term, is not a row.
 #[derive(Clone)]
 pub enum Measure {
     /// A price of the subject of the entry it fills, in what the subject's terms make a price.
     SubjectPrice,
     /// A quantity of that subject.
     SubjectQuantity,
-    /// A field of a protocol's step, in what the step's terms make that field.
-    StepField { field: Code },
-    /// A parameter of the subject, in what the parameter is.
-    SubjectParameter { parameter: Code },
+    /// The quantity of a name, of that subject, in what the subject's terms make it: a field
+    /// of a protocol's step, a parameter, a quantity its venue states of its own logs. The
+    /// name is one the row states, or the one a key of the frame gives.
+    SubjectNamed { quantity: NameSlot },
     /// A price of an instrument the row names beside it, as a leg's is.
-    PriceOf { instrument: AssetFrom },
+    PriceOf { instrument: NameSlot },
     /// A unit the row states, over another or over nothing.
     Stated {
         numerator: StatedDimension,

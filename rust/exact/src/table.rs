@@ -1,17 +1,18 @@
 //! The entries a description can give, each stated once.
 //!
-//! An entry of the world's logs is given by a description through four things that must agree:
+//! An entry of the world's logs is given by a description through five things that must agree:
 //! the slots a row fills (`description`), the check that every place those slots read exists
+//! and the check that every number they give is of the dimension its part of the entry takes
 //! (`row`), the building of the entry from what was bound (`establish`), and the entry itself
-//! (`history`). Written out by hand they are four copies to keep true to one another. Here each
-//! entry is one line of a table, and the first three are generated from it; the fourth is
+//! (`history`). Written out by hand they are five copies to keep true to one another. Here each
+//! entry is one line of a table, and the first four are generated from it; the fifth is
 //! held to it by the compiler, since the line's right side constructs the entry by its fields.
 //!
 //! A line reads: the template's variant, each of its slots with the kind of slot it is, and the
 //! entry it builds from what the slots give.
 //!
 //! ```text
-//! LevelNow { protocol: name(Protocol), side: side, price: number, qty: number }
+//! LevelNow { protocol: name(Protocol), side: side, price: price, qty: qty }
 //!     => VenueEntry::LevelNow { protocol, side, price, qty };
 //! ```
 //!
@@ -26,9 +27,8 @@
 //! | Kind | Filled by | Gives |
 //! |---|---|---|
 //! | `name(K)` | a key binding or a stated code | the name of kind `K` |
-//! | `opt_agreement`, `opt_interest` | the same, optionally | `Opt` of that name |
+//! | `opt_agreement`, `opt_interest`, `opt_role`, `opt_state` | the same, optionally | `Opt` of that name |
 //! | `code`, `opt_code` | a key binding or a stated code | a writer's code for another entry |
-//! | `number`, `opt_number` | an expression over number bindings | a rational |
 //! | `side`, `flag`, `opt_flag`, `basis`, `count` | a binding or a stated symbol | the symbol |
 //! | `text`, `opt_text` | a text binding or stated text | text |
 //! | `instant`, `opt_instant` | an instant of the group | the instant |
@@ -40,37 +40,56 @@
 //! | `opt_legs` | the elements of a list | what each leg delivered |
 //! | `named` | a fixed list of names, each with a number | those of them that are said |
 //! | `params` | a fixed list of names, each with what it holds | those of them that are said |
-//! | `opt_state` | a key binding or a stated code, optionally | `Opt` of a state's name |
+//!
+//! A number's kind is the dimension its part of the entry takes. Each is filled by an
+//! expression over number bindings and gives a rational, and a row whose expression is of
+//! another dimension is not a row.
+//!
+//! | Kind | The number is |
+//! |---|---|
+//! | `price` | a price of the entry's subject |
+//! | `qty` | a quantity of the entry's subject |
+//! | `amount(slot)`, `opt_amount(slot)` | an amount of the asset the name slot beside it gives |
+//! | `valued(slot)` | in the unit the unit slot beside it states |
+//! | `quantified(slot)` | of the quantity the name slot beside it gives |
+//!
+//! Within the list kinds: a level's price and quantity are the subject's; a leg's quantity is
+//! an amount of the leg's instrument and its price is the price of that instrument; a named
+//! number and a parameter's number are of the quantity each is named for.
 //!
 //! The tables are macros that hand their lines to another macro, so each use (`template_of`,
-//! `placed_of`, `built_of`) reads the same lines.
+//! `placed_of`, `measured_of`, `built_of`) reads the same lines. The tables are exported, so
+//! that a reader of descriptions from another notation, outside this crate, is one more thing
+//! generated from the same lines and stops compiling at a line or a kind it does not have.
 
 /// What a venue writes for a listing.
+#[macro_export]
 macro_rules! venue_entries {
     ($with:ident) => {
         $with! {
-            VenueTemplate => VenueEntry, venue_entry_is_placed, venue_entry_of;
+            VenueTemplate => VenueEntry, venue_entry_is_placed, venue_entry_of,
+                venue_entry_is_measured;
             BookSnapshot { protocol: name(Protocol), bids: levels, asks: levels }
                 => VenueEntry::BookSnapshot { protocol, bids, asks };
-            LevelNow { protocol: name(Protocol), side: side, price: number, qty: number }
+            LevelNow { protocol: name(Protocol), side: side, price: price, qty: qty }
                 => VenueEntry::LevelNow { protocol, side, price, qty };
-            LevelChange { protocol: name(Protocol), side: side, price: number, by: number }
+            LevelChange { protocol: name(Protocol), side: side, price: price, by: qty }
                 => VenueEntry::LevelChange { protocol, side, price, by };
             RowInserted {
-                protocol: name(Protocol), side: side, position: count, price: number, qty: number
+                protocol: name(Protocol), side: side, position: count, price: price, qty: qty
             } => VenueEntry::RowInserted { protocol, side, position, price, qty };
             RowUpdated {
-                protocol: name(Protocol), side: side, position: count, price: number, qty: number
+                protocol: name(Protocol), side: side, position: count, price: price, qty: qty
             } => VenueEntry::RowUpdated { protocol, side, position, price, qty };
             RowDeleted { protocol: name(Protocol), side: side, position: count }
                 => VenueEntry::RowDeleted { protocol, side, position };
             Trade {
-                protocol: name(Protocol), trade_id: code, aggressor_side: side, price: number,
-                qty: number, legs: opt_legs
+                protocol: name(Protocol), trade_id: code, aggressor_side: side, price: price,
+                qty: qty, legs: opt_legs
             } => VenueEntry::Trade { protocol, trade_id, aggressor_side, price, qty, legs };
             Fill {
                 interest: name(Interest), account: name(Agreement), liquidity_role: opt_role,
-                trade_id: code, price: number, qty: number, delivered_legs: opt_legs,
+                trade_id: code, price: price, qty: qty, delivered_legs: opt_legs,
                 spawned_interest: opt_interest
             } => VenueEntry::Fill {
                 interest, account, liquidity_role, trade_id, price, qty, delivered_legs,
@@ -86,21 +105,23 @@ macro_rules! venue_entries {
             };
             Refusal { causing_act: code, code: text, reason: text }
                 => VenueEntry::Refusal { causing_act, code, reason };
-            // No line reads legs yet: no row has a listing's legs to read.
+            // No slot reads legs yet: no row has a listing's legs to read. So the legs are not
+            // said, which is not a listing of no legs.
             ListingTerms { params: params, trading_state: opt_state }
-                => VenueEntry::ListingTerms { params, legs: Vec::new(), trading_state };
-            Attestation { projection: name(Quantity), value: number }
+                => VenueEntry::ListingTerms { params, legs: Opt::None, trading_state };
+            Attestation { projection: name(Quantity), value: quantified(projection) }
                 => VenueEntry::Attestation { projection, value };
         }
     };
 }
 
 /// What a publisher writes of a quantity: a number in a unit, one of its codes, or an instant.
+#[macro_export]
 macro_rules! report_entries {
     ($with:ident) => {
         $with! {
-            ReportTemplate => ReportEntry, report_is_placed, report_of;
-            Number { value: number, in_unit: unit, revises: opt_code }
+            ReportTemplate => ReportEntry, report_is_placed, report_of, report_is_measured;
+            Number { value: valued(in_unit), in_unit: unit, revises: opt_code }
                 => ReportEntry { reported: Reported::Number { value, unit: in_unit }, revises };
             Code { code: code, revises: opt_code }
                 => ReportEntry { reported: Reported::Code { code }, revises };
@@ -111,39 +132,45 @@ macro_rules! report_entries {
 }
 
 /// What the holder of a power writes when it exercises it.
+#[macro_export]
 macro_rules! exercise_entries {
     ($with:ident) => {
         $with! {
-            ExerciseTemplate => ExerciseEntry, exercise_is_placed, exercise_of;
+            ExerciseTemplate => ExerciseEntry, exercise_is_placed, exercise_of,
+                exercise_is_measured;
             Fix {
-                value: number, in_unit: unit, basis: basis, preliminary: opt_flag,
+                value: valued(in_unit), in_unit: unit, basis: basis, preliminary: opt_flag,
                 revises: opt_code, result_label: opt_text
             } => ExerciseEntry::Fix {
                 value, unit: in_unit, basis, preliminary, revises, result_label
             };
             Halt { halted: flag } => ExerciseEntry::Halt { halted };
             Bust { trade_id: code, reason: text } => ExerciseEntry::Bust { trade_id, reason };
+            // As a listing's terms: no slot reads legs yet, so the amendment does not speak of
+            // them.
             Amend { updated_params: params }
-                => ExerciseEntry::Amend { updated_params, updated_legs: Vec::new() };
+                => ExerciseEntry::Amend { updated_params, updated_legs: Opt::None };
             Terminate { effective_at: instant } => ExerciseEntry::Terminate { effective_at };
         }
     };
 }
 
 /// What the keeper of an account writes.
+#[macro_export]
 macro_rules! keeper_entries {
     ($with:ident) => {
         $with! {
-            KeeperTemplate => KeeperEntry, keeper_entry_is_placed, keeper_entry_of;
+            KeeperTemplate => KeeperEntry, keeper_entry_is_placed, keeper_entry_of,
+                keeper_entry_is_measured;
             Posting {
                 term: provision, cause: code, asset: name(Asset), target: target,
-                posted: number, resulting_balance: opt_number
+                posted: amount(asset), resulting_balance: opt_amount(asset)
             } => KeeperEntry::Posting {
                 term, cause, asset, target, amount: posted, resulting_balance
             };
             Attestation {
                 projection: name(Quantity), asset: name(Asset), valuation_basis: name(Quantity),
-                value: number, in_unit: unit, prospective_act: opt_code
+                value: valued(in_unit), in_unit: unit, prospective_act: opt_code
             } => KeeperEntry::Attestation {
                 projection, asset, valuation_basis, value, unit: in_unit, prospective_act
             };
@@ -152,10 +179,12 @@ macro_rules! keeper_entries {
 }
 
 /// What the issuer of a source writes that a message can establish.
+#[macro_export]
 macro_rules! issuer_entries {
     ($with:ident) => {
         $with! {
-            IssuerTemplate => IssuerEntry, issuer_entry_is_placed, issuer_entry_of;
+            IssuerTemplate => IssuerEntry, issuer_entry_is_placed, issuer_entry_of,
+                issuer_entry_is_measured;
             VersionIssued { version: version, effective_at: instant }
                 => IssuerEntry::VersionIssued { version, effective_at };
             Withdrawn { version: version, effective_at: instant }
@@ -165,10 +194,12 @@ macro_rules! issuer_entries {
 }
 
 /// What the parties to an agreement write, of the entries a message's slots can state.
+#[macro_export]
 macro_rules! parties_entries {
     ($with:ident) => {
         $with! {
-            PartiesTemplate => PartiesEntry, parties_entry_is_placed, parties_entry_of;
+            PartiesTemplate => PartiesEntry, parties_entry_is_placed, parties_entry_of,
+                parties_entry_is_measured;
             RoleAssigned { role: name(Role), party: name(Party), effective_at: instant }
                 => PartiesEntry::RoleAssigned { role, party, effective_at };
             Ended { effective_at: instant } => PartiesEntry::Ended { effective_at };
@@ -184,8 +215,12 @@ macro_rules! slot_type {
     (opt_role) => { Opt<NameSlot> };
     (code) => { CodeSlot };
     (opt_code) => { Opt<CodeSlot> };
-    (number) => { NumberSlot };
-    (opt_number) => { Opt<NumberSlot> };
+    (price) => { NumberSlot };
+    (qty) => { NumberSlot };
+    (amount) => { NumberSlot };
+    (opt_amount) => { Opt<NumberSlot> };
+    (valued) => { NumberSlot };
+    (quantified) => { NumberSlot };
     (side) => { SideSlot };
     (flag) => { FlagSlot };
     (opt_flag) => { Opt<FlagSlot> };
@@ -209,7 +244,7 @@ macro_rules! slot_type {
 /// A table's template: one variant a line, each slot of the type its kind is filled by.
 macro_rules! template_of {
     (
-        $template:ident => $entry:ident, $placed:ident, $built:ident;
+        $template:ident => $entry:ident, $placed:ident, $built:ident, $measured:ident;
         $( $variant:ident { $( $field:ident : $kind:ident $( ( $arg:ident ) )? ),* }
             => $done:expr ; )*
     ) => {
@@ -246,11 +281,23 @@ macro_rules! slot_is_placed {
     (opt_code, $slot:ident, $here:ident, $env:ident) => {
         optional_code_is_placed($slot, $env)
     };
-    (number, $slot:ident, $here:ident, $env:ident) => {
+    (price, $slot:ident, $here:ident, $env:ident) => {
         number_is_placed($slot, $env)
     };
-    (opt_number, $slot:ident, $here:ident, $env:ident) => {
+    (qty, $slot:ident, $here:ident, $env:ident) => {
+        number_is_placed($slot, $env)
+    };
+    (amount, $slot:ident, $here:ident, $env:ident) => {
+        number_is_placed($slot, $env)
+    };
+    (opt_amount, $slot:ident, $here:ident, $env:ident) => {
         optional_number_is_placed($slot, $env)
+    };
+    (valued, $slot:ident, $here:ident, $env:ident) => {
+        number_is_placed($slot, $env)
+    };
+    (quantified, $slot:ident, $here:ident, $env:ident) => {
+        number_is_placed($slot, $env)
     };
     (side, $slot:ident, $here:ident, $env:ident) => {
         side_is_placed($slot, $env)
@@ -311,7 +358,7 @@ macro_rules! slot_is_placed {
 /// A table's check: every place each slot of an entry reads is a place.
 macro_rules! placed_of {
     (
-        $template:ident => $entry:ident, $placed:ident, $built:ident;
+        $template:ident => $entry:ident, $placed:ident, $built:ident, $measured:ident;
         $( $variant:ident { $( $field:ident : $kind:ident $( ( $arg:ident ) )? ),* }
             => $done:expr ; )*
     ) => {
@@ -325,6 +372,131 @@ macro_rules! placed_of {
                     $(
                         let placed = slot_is_placed!($kind, $field, here, env);
                         let all = both(all, placed);
+                    )*
+                    all
+                } )*
+            }
+        }
+    };
+}
+
+/// Whether a slot of a kind gives a number of the dimension its part of the entry takes. A
+/// kind that gives no number has nothing to hold to, and each says so here: a kind with no arm
+/// does not compile, so a new kind of number cannot go unmeasured. `$root` is the row's root
+/// group with what its numbers are in, and `$path` the chain of lists to the group the output
+/// is given in.
+macro_rules! slot_is_measured {
+    (price, $slot:ident, $root:ident, $path:ident) => {
+        number_is_a_price($slot, $root, $path)
+    };
+    (qty, $slot:ident, $root:ident, $path:ident) => {
+        number_is_a_quantity($slot, $root, $path)
+    };
+    (amount ( $of:ident ), $slot:ident, $root:ident, $path:ident) => {
+        amount_is_of($slot, $of, $root, $path)
+    };
+    (opt_amount ( $of:ident ), $slot:ident, $root:ident, $path:ident) => {
+        optional_amount_is_of($slot, $of, $root, $path)
+    };
+    (valued ( $of:ident ), $slot:ident, $root:ident, $path:ident) => {
+        number_is_in_unit($slot, $of, $root, $path)
+    };
+    (quantified ( $of:ident ), $slot:ident, $root:ident, $path:ident) => {
+        number_is_of_quantity($slot, $of, $root, $path)
+    };
+    (levels, $slot:ident, $root:ident, $path:ident) => {
+        levels_are_measured($slot, $root, $path)
+    };
+    (opt_legs, $slot:ident, $root:ident, $path:ident) => {
+        optional_legs_are_measured($slot, $root, $path)
+    };
+    (named, $slot:ident, $root:ident, $path:ident) => {
+        named_are_measured($slot, $root, $path)
+    };
+    (params, $slot:ident, $root:ident, $path:ident) => {
+        params_are_measured($slot, $root, $path)
+    };
+    (name ( $kind:ident ), $slot:ident, $root:ident, $path:ident) => {
+        true
+    };
+    (opt_agreement, $slot:ident, $root:ident, $path:ident) => {
+        true
+    };
+    (opt_interest, $slot:ident, $root:ident, $path:ident) => {
+        true
+    };
+    (opt_role, $slot:ident, $root:ident, $path:ident) => {
+        true
+    };
+    (opt_state, $slot:ident, $root:ident, $path:ident) => {
+        true
+    };
+    (code, $slot:ident, $root:ident, $path:ident) => {
+        true
+    };
+    (opt_code, $slot:ident, $root:ident, $path:ident) => {
+        true
+    };
+    (side, $slot:ident, $root:ident, $path:ident) => {
+        true
+    };
+    (flag, $slot:ident, $root:ident, $path:ident) => {
+        true
+    };
+    (opt_flag, $slot:ident, $root:ident, $path:ident) => {
+        true
+    };
+    (basis, $slot:ident, $root:ident, $path:ident) => {
+        true
+    };
+    (count, $slot:ident, $root:ident, $path:ident) => {
+        true
+    };
+    (text, $slot:ident, $root:ident, $path:ident) => {
+        true
+    };
+    (opt_text, $slot:ident, $root:ident, $path:ident) => {
+        true
+    };
+    (instant, $slot:ident, $root:ident, $path:ident) => {
+        true
+    };
+    (opt_instant, $slot:ident, $root:ident, $path:ident) => {
+        true
+    };
+    (unit, $slot:ident, $root:ident, $path:ident) => {
+        true
+    };
+    (provision, $slot:ident, $root:ident, $path:ident) => {
+        true
+    };
+    (target, $slot:ident, $root:ident, $path:ident) => {
+        true
+    };
+    (version, $slot:ident, $root:ident, $path:ident) => {
+        true
+    };
+}
+
+/// A table's second check: every number each slot of an entry gives is of the dimension that
+/// part of the entry takes.
+macro_rules! measured_of {
+    (
+        $template:ident => $entry:ident, $placed:ident, $built:ident, $measured:ident;
+        $( $variant:ident { $( $field:ident : $kind:ident $( ( $arg:ident ) )? ),* }
+            => $done:expr ; )*
+    ) => {
+        // One signature for every table: a table none of whose slots is a number reads
+        // neither the row's numbers nor the chain to its group.
+        #[allow(unused_variables)]
+        fn $measured(entry: &$template, root: &Counted, path: &[usize]) -> bool {
+            match entry {
+                $( $template::$variant { $( $field ),* } => {
+                    let all = true;
+                    $(
+                        let measured =
+                            slot_is_measured!($kind $( ( $arg ) )?, $field, root, path);
+                        let all = both(all, measured);
                     )*
                     all
                 } )*
@@ -368,16 +540,40 @@ macro_rules! said_all {
         let $field = optional_code_of($field, $env);
         said_all!($env, $own ; $done ; $($rest)*)
     }};
-    ( $env:ident, $own:ident ; $done:expr ; $field:ident : number , $($rest:tt)* ) => {
+    ( $env:ident, $own:ident ; $done:expr ; $field:ident : price , $($rest:tt)* ) => {
         match number_of($field, $env) {
             None => None,
             Some($field) => said_all!($env, $own ; $done ; $($rest)*),
         }
     };
-    ( $env:ident, $own:ident ; $done:expr ; $field:ident : opt_number , $($rest:tt)* ) => {{
+    ( $env:ident, $own:ident ; $done:expr ; $field:ident : qty , $($rest:tt)* ) => {
+        match number_of($field, $env) {
+            None => None,
+            Some($field) => said_all!($env, $own ; $done ; $($rest)*),
+        }
+    };
+    ( $env:ident, $own:ident ; $done:expr ; $field:ident : amount ( $of:ident ) , $($rest:tt)* ) => {
+        match number_of($field, $env) {
+            None => None,
+            Some($field) => said_all!($env, $own ; $done ; $($rest)*),
+        }
+    };
+    ( $env:ident, $own:ident ; $done:expr ; $field:ident : opt_amount ( $of:ident ) , $($rest:tt)* ) => {{
         let $field = optional_number_of($field, $env);
         said_all!($env, $own ; $done ; $($rest)*)
     }};
+    ( $env:ident, $own:ident ; $done:expr ; $field:ident : valued ( $of:ident ) , $($rest:tt)* ) => {
+        match number_of($field, $env) {
+            None => None,
+            Some($field) => said_all!($env, $own ; $done ; $($rest)*),
+        }
+    };
+    ( $env:ident, $own:ident ; $done:expr ; $field:ident : quantified ( $of:ident ) , $($rest:tt)* ) => {
+        match number_of($field, $env) {
+            None => None,
+            Some($field) => said_all!($env, $own ; $done ; $($rest)*),
+        }
+    };
     ( $env:ident, $own:ident ; $done:expr ; $field:ident : side , $($rest:tt)* ) => {
         match side_of($field, $env) {
             None => None,
@@ -478,7 +674,7 @@ macro_rules! said_all {
 /// where every slot it needs is said.
 macro_rules! built_of {
     (
-        $template:ident => $entry:ident, $placed:ident, $built:ident;
+        $template:ident => $entry:ident, $placed:ident, $built:ident, $measured:ident;
         $( $variant:ident { $( $field:ident : $kind:ident $( ( $arg:ident ) )? ),* }
             => $done:expr ; )*
     ) => {

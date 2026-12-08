@@ -39,6 +39,9 @@
 //!   bid, the volume traded, the interest open. That is what a ticker is. The Lean has such a
 //!   statement for a keeper alone, so a last price could only be entered as a parameter of the
 //!   listing, which is a term nobody set.
+//! - **A listing's legs, and an amendment's, are said or not said.** A message that publishes
+//!   a tick or a trading state and lists no legs has not said that the listing has none. The
+//!   Lean has a list, whose empty value would state exactly that.
 
 use alloc::vec::Vec;
 
@@ -181,10 +184,11 @@ pub enum ExerciseEntry {
         proceeds_asset: Asset,
         proceeds: Q,
     },
-    /// The agreement's parameters or legs amended.
+    /// The agreement's parameters or legs amended. The legs are said only where the amendment
+    /// speaks of them.
     Amend {
         updated_params: Vec<Param>,
-        updated_legs: Vec<Leg>,
+        updated_legs: Opt<Vec<Leg>>,
     },
     /// The agreement terminated early.
     Terminate { effective_at: UtcInstant },
@@ -276,10 +280,11 @@ pub enum VenueEntry {
         code: Text,
         reason: Text,
     },
-    /// The listing's terms published or changed.
+    /// The listing's terms published or changed: the parameters the message says, its legs
+    /// where the message says them, and the state of trading where it says that.
     ListingTerms {
         params: Vec<Param>,
-        legs: Vec<Leg>,
+        legs: Opt<Vec<Leg>>,
         trading_state: Opt<State>,
     },
     /// The venue's own statement of a quantity of the listing that its logs determine, in

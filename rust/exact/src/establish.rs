@@ -24,7 +24,7 @@ use alloc::vec::Vec;
 
 use crate::amount::Inputs;
 use crate::description::{
-    AssetFrom, BasisAt, BasisSlot, CodeSlot, Condition, CountAt, CountSlot, DigestAt, DirectionAt,
+    BasisAt, BasisSlot, CodeSlot, Condition, CountAt, CountSlot, DigestAt, DirectionAt,
     ExerciseTemplate, FlagAt, FlagSlot, InstantAt, IssuerTemplate, KeeperTemplate, Key, KeyAt,
     Legs, Levels, NameSlot, NamedSlot, NumberAt, NumberSlot, Output, ParamSlot, PartiesTemplate,
     Place, ProvisionSlot, ReportTemplate, SideAt, SideSlot, StatedDimension, TargetSlot, Template,
@@ -666,13 +666,6 @@ fn optional_text_of(slot: &Opt<TextSlot>, env: &[Values]) -> Opt<Text> {
     }
 }
 
-fn asset_of(from: &AssetFrom, env: &[Values]) -> Option<Scoped> {
-    match from {
-        AssetFrom::Stated { asset } => Some(Scoped::of(asset.registry.bytes(), asset.code.bytes())),
-        AssetFrom::Key { key } => key_at(env, *key),
-    }
-}
-
 fn asset_dimension(code: Option<Scoped>) -> Option<Dimension> {
     match code {
         Some(code) => Some(Dimension::Asset {
@@ -686,7 +679,7 @@ fn asset_dimension(code: Option<Scoped>) -> Option<Dimension> {
 /// said.
 fn dimension_of(stated: &StatedDimension, env: &[Values]) -> Option<Dimension> {
     match stated {
-        StatedDimension::Asset { asset } => asset_dimension(asset_of(asset, env)),
+        StatedDimension::Asset { asset } => asset_dimension(code_of_name(asset, env)),
         StatedDimension::Nanoseconds => Some(Dimension::Nanoseconds),
         StatedDimension::Ratio => Some(Dimension::Ratio),
         StatedDimension::Probability => Some(Dimension::Probability),
@@ -1040,10 +1033,10 @@ mod tests {
     use crate::amount::ScalarExpr;
     use crate::decimal::Exponents;
     use crate::description::{
-        Additional, AssetFrom, BasisAt, BasisSlot, Binding, Choice, Citation, Code, CodeSlot,
-        Condition, Description, ExerciseTemplate, FlagAt, FlagSlot, Group, Instant, InstantAt,
-        KeeperTemplate, Key, KeyAt, LegSlots, Legs, LevelSlots, Levels, Made, Measure, NameSlot,
-        NamedSlot, NumberAt, NumberSlot, Output, ParamSlot, Part, Place, Presence, ProvisionSlot,
+        Additional, BasisAt, BasisSlot, Binding, Choice, Citation, Code, CodeSlot, Condition,
+        Description, ExerciseTemplate, FlagAt, FlagSlot, Group, Instant, InstantAt, KeeperTemplate,
+        Key, KeyAt, LegSlots, Legs, LevelSlots, Levels, Made, Measure, NameSlot, NamedSlot,
+        NumberAt, NumberSlot, Output, ParamSlot, Part, Place, Presence, ProvisionSlot,
         ReportTemplate, Shape, SideAt, SideSlot, StatedDimension, Template, TextAt, TextSlot,
         Token, UnitSlot, ValueSlot, VenueTemplate, Written,
     };
@@ -1484,11 +1477,30 @@ mod tests {
     /// frame says, and an optional part that is not said is none while the entry stands.
     #[test]
     fn a_trade_with_legs_and_a_change_of_a_level() {
+        // A leg's quantity is an amount of the instrument the leg names, and its price is the
+        // price of that instrument: each says so by the leg's own key.
+        let its_instrument = || NameSlot::At {
+            key: KeyAt { out: 0, at: 0 },
+        };
         let leg = Group {
             shape: of(vec![
                 always("instrument", key_in("asset", Written::Text)),
-                always("qty", amount(Measure::SubjectQuantity)),
-                member("price", Presence::MayBeNull, amount(Measure::SubjectPrice)),
+                always(
+                    "qty",
+                    amount(Measure::Stated {
+                        numerator: StatedDimension::Asset {
+                            asset: its_instrument(),
+                        },
+                        denominator: Opt::None,
+                    }),
+                ),
+                member(
+                    "price",
+                    Presence::MayBeNull,
+                    amount(Measure::PriceOf {
+                        instrument: its_instrument(),
+                    }),
+                ),
             ]),
             instants: Vec::new(),
         };
@@ -1637,21 +1649,29 @@ mod tests {
         assert!(*venue_entry(&all.given[1]).1 == change);
     }
 
-    fn code(registry: &str, code: &str) -> Code {
-        Code {
-            registry: held(registry),
-            code: held(code),
-        }
-    }
-
     fn dollars() -> UnitSlot {
         UnitSlot {
             numerator: StatedDimension::Asset {
-                asset: AssetFrom::Stated {
-                    asset: code("asset", "USD"),
-                },
+                asset: stated("asset", "USD"),
             },
             denominator: Opt::None,
+        }
+    }
+
+    /// A number in whole dollars.
+    fn in_dollars() -> Measure {
+        Measure::Stated {
+            numerator: StatedDimension::Asset {
+                asset: stated("asset", "USD"),
+            },
+            denominator: Opt::None,
+        }
+    }
+
+    /// A number of the quantity of this name, of the entry's subject.
+    fn named(registry: &str, name: &str) -> Measure {
+        Measure::SubjectNamed {
+            quantity: stated(registry, name),
         }
     }
 
@@ -1678,7 +1698,7 @@ mod tests {
             message: Group {
                 shape: of(vec![
                     always("account", key_in("account", Written::Text)),
-                    always("balance", amount(Measure::SubjectQuantity)),
+                    always("balance", amount(in_dollars())),
                     always("status", key_in("milestone status", Written::Text)),
                     always(
                         "result",
@@ -1693,12 +1713,12 @@ mod tests {
                             unsaid: Opt::None,
                         },
                     ),
-                    always("value", amount(Measure::SubjectQuantity)),
-                    always("price", amount(Measure::SubjectPrice)),
+                    always("value", amount(in_dollars())),
+                    always("price", amount(named("quantity", "price"))),
                     member(
                         "count",
                         Presence::MayBeNull,
-                        amount(Measure::SubjectQuantity),
+                        amount(named("quantity", "count")),
                     ),
                 ]),
                 instants: Vec::new(),
@@ -1912,12 +1932,7 @@ mod tests {
             quantity: stated("term", name),
             value,
         };
-        let term = |name: &str| Measure::SubjectParameter {
-            parameter: Code {
-                registry: held("term"),
-                code: held(name),
-            },
-        };
+        let term = |name: &str| named("term", name);
         let seconds = Precision::of(PosMag::from_u64(1_000_000_000).expect("not zero"));
         Description {
             message: Group {
@@ -2106,7 +2121,8 @@ mod tests {
             &params[4].value,
             ParamValue::Instant { value } if *value.ticks_ns() == expiry
         ));
-        assert!(legs.is_empty());
+        // No slot reads a listing's legs, so they are not said. That is not a listing of none.
+        assert!(matches!(legs, Opt::None));
         let online = State::of(Scoped::of(b"a venue's status", b"online"));
         assert!(trading_state == Opt::Some { value: online });
 
@@ -2149,9 +2165,9 @@ mod tests {
                     member(
                         "price",
                         Presence::MayBeLeftOut,
-                        amount(Measure::SubjectPrice),
+                        amount(named("a venue's statistic", "last price")),
                     ),
-                    always("volume", amount(Measure::SubjectQuantity)),
+                    always("volume", amount(named("a venue's statistic", "volume"))),
                 ]),
                 instants: Vec::new(),
             },
