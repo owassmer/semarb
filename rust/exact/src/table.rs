@@ -39,6 +39,8 @@
 //! | `levels` | the elements of a list at which a condition holds | a side's levels |
 //! | `opt_legs` | the elements of a list | what each leg delivered |
 //! | `named` | a fixed list of names, each with a number | those of them that are said |
+//! | `params` | a fixed list of names, each with what it holds | those of them that are said |
+//! | `opt_state` | a key binding or a stated code, optionally | `Opt` of a state's name |
 //!
 //! The tables are macros that hand their lines to another macro, so each use (`template_of`,
 //! `placed_of`, `built_of`) reads the same lines.
@@ -84,6 +86,11 @@ macro_rules! venue_entries {
             };
             Refusal { causing_act: code, code: text, reason: text }
                 => VenueEntry::Refusal { causing_act, code, reason };
+            // No line reads legs yet: no row has a listing's legs to read.
+            ListingTerms { params: params, trading_state: opt_state }
+                => VenueEntry::ListingTerms { params, legs: Vec::new(), trading_state };
+            Attestation { projection: name(Quantity), value: number }
+                => VenueEntry::Attestation { projection, value };
         }
     };
 }
@@ -116,6 +123,8 @@ macro_rules! exercise_entries {
             };
             Halt { halted: flag } => ExerciseEntry::Halt { halted };
             Bust { trade_id: code, reason: text } => ExerciseEntry::Bust { trade_id, reason };
+            Amend { updated_params: params }
+                => ExerciseEntry::Amend { updated_params, updated_legs: Vec::new() };
             Terminate { effective_at: instant } => ExerciseEntry::Terminate { effective_at };
         }
     };
@@ -193,6 +202,8 @@ macro_rules! slot_type {
     (levels) => { Levels };
     (opt_legs) => { Opt<Legs> };
     (named) => { Vec<NamedSlot> };
+    (params) => { Vec<ParamSlot> };
+    (opt_state) => { Opt<NameSlot> };
 }
 
 /// A table's template: one variant a line, each slot of the type its kind is filled by.
@@ -288,6 +299,12 @@ macro_rules! slot_is_placed {
     };
     (named, $slot:ident, $here:ident, $env:ident) => {
         named_are_placed($slot, $env)
+    };
+    (params, $slot:ident, $here:ident, $env:ident) => {
+        params_are_placed($slot, $env)
+    };
+    (opt_state, $slot:ident, $here:ident, $env:ident) => {
+        optional_name_is_placed($slot, $env)
     };
 }
 
@@ -445,6 +462,14 @@ macro_rules! said_all {
     }};
     ( $env:ident, $own:ident ; $done:expr ; $field:ident : named , $($rest:tt)* ) => {{
         let $field = named_of($field, $env);
+        said_all!($env, $own ; $done ; $($rest)*)
+    }};
+    ( $env:ident, $own:ident ; $done:expr ; $field:ident : params , $($rest:tt)* ) => {{
+        let $field = params_of($field, $env);
+        said_all!($env, $own ; $done ; $($rest)*)
+    }};
+    ( $env:ident, $own:ident ; $done:expr ; $field:ident : opt_state , $($rest:tt)* ) => {{
+        let $field = optional_state_of($field, $env);
         said_all!($env, $own ; $done ; $($rest)*)
     }};
 }

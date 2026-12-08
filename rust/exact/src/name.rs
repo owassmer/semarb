@@ -110,9 +110,11 @@ kinds! {
     Registry;
 }
 
-// A state, an occurrence, a margin group and a registry are given by nothing yet: the entries
-// that hold them have no line in `table.rs`.
-constructors!(Party, Source, Agreement, Role, Asset, Clock, Protocol, Step, Interest, Quantity);
+// An occurrence, a margin group and a registry are given by nothing yet: no entry that holds
+// one has a line in `table.rs`.
+constructors!(
+    Party, Source, Agreement, Role, Asset, Clock, Protocol, State, Step, Interest, Quantity
+);
 
 #[cfg(test)]
 mod tests {

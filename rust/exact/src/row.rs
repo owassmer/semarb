@@ -32,9 +32,9 @@ use crate::description::{
     AssetFrom, BasisAt, BasisSlot, Binding, Choice, CodeSlot, Condition, CountAt, CountSlot,
     Description, DigestAt, DirectionAt, ExerciseTemplate, FlagAt, FlagSlot, Group, Instant,
     InstantAt, IssuerTemplate, KeeperTemplate, Key, KeyAt, Legs, Levels, Made, NameSlot, NamedSlot,
-    NumberAt, NumberSlot, OffsetFrom, Output, Part, PartiesTemplate, Place, ProvisionSlot,
-    ReportTemplate, Shape, SideAt, SideSlot, StatedDimension, TargetSlot, Template, TextAt,
-    TextSlot, Token, UnitSlot, Unsaid, VenueTemplate, VersionSlot,
+    NumberAt, NumberSlot, OffsetFrom, Output, ParamSlot, Part, PartiesTemplate, Place,
+    ProvisionSlot, ReportTemplate, Shape, SideAt, SideSlot, StatedDimension, TargetSlot, Template,
+    TextAt, TextSlot, Token, UnitSlot, Unsaid, ValueSlot, VenueTemplate, VersionSlot,
 };
 use crate::opt::Opt;
 
@@ -1005,6 +1005,28 @@ fn named_are_placed(named: &[NamedSlot], env: &[Counts]) -> bool {
     while i < named.len() {
         let of_quantity = name_is_placed(&named[i].quantity, env);
         let of_value = number_is_placed(&named[i].value, env);
+        all = both(all, both(of_quantity, of_value));
+        i += 1;
+    }
+    all
+}
+
+fn value_is_placed(slot: &ValueSlot, env: &[Counts]) -> bool {
+    match slot {
+        ValueSlot::Number { value } => number_is_placed(value, env),
+        ValueSlot::Instant { at } => is_instant(env, *at),
+        ValueSlot::Asset { asset } => name_is_placed(asset, env),
+        ValueSlot::Quantity { quantity } => name_is_placed(quantity, env),
+        ValueSlot::Flag { flag } => flag_is_placed(flag, env),
+    }
+}
+
+fn params_are_placed(params: &[ParamSlot], env: &[Counts]) -> bool {
+    let mut all = true;
+    let mut i: usize = 0;
+    while i < params.len() {
+        let of_quantity = name_is_placed(&params[i].quantity, env);
+        let of_value = value_is_placed(&params[i].value, env);
         all = both(all, both(of_quantity, of_value));
         i += 1;
     }

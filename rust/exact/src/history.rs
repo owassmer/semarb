@@ -35,6 +35,10 @@
 //!   desk opened it.
 //! - **A report's value is a number in a unit, a code, or an instant.** A status a publisher
 //!   announces is not a number, and entering one as 1 states a value nobody reported.
+//! - **A venue states quantities that its own logs determine**: the last trade's price, the best
+//!   bid, the volume traded, the interest open. That is what a ticker is. The Lean has such a
+//!   statement for a keeper alone, so a last price could only be entered as a parameter of the
+//!   listing, which is a term nobody set.
 
 use alloc::vec::Vec;
 
@@ -278,6 +282,9 @@ pub enum VenueEntry {
         legs: Vec<Leg>,
         trading_state: Opt<State>,
     },
+    /// The venue's own statement of a quantity of the listing that its logs determine, in
+    /// what the listing's terms make that quantity.
+    Attestation { projection: Quantity, value: Q },
 }
 
 /// What a rail writes: one step of a transfer.

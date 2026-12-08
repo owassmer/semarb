@@ -26,9 +26,9 @@ use crate::amount::Inputs;
 use crate::description::{
     AssetFrom, BasisAt, BasisSlot, CodeSlot, Condition, CountAt, CountSlot, DigestAt, DirectionAt,
     ExerciseTemplate, FlagAt, FlagSlot, InstantAt, IssuerTemplate, KeeperTemplate, Key, KeyAt,
-    Legs, Levels, NameSlot, NamedSlot, NumberAt, NumberSlot, Output, PartiesTemplate, Place,
-    ProvisionSlot, ReportTemplate, SideAt, SideSlot, StatedDimension, TargetSlot, Template, TextAt,
-    TextSlot, UnitSlot, VenueTemplate, VersionSlot,
+    Legs, Levels, NameSlot, NamedSlot, NumberAt, NumberSlot, Output, ParamSlot, PartiesTemplate,
+    Place, ProvisionSlot, ReportTemplate, SideAt, SideSlot, StatedDimension, TargetSlot, Template,
+    TextAt, TextSlot, UnitSlot, ValueSlot, VenueTemplate, VersionSlot,
 };
 use crate::fit::{group_at, within, Scope, Values};
 use crate::history::{
@@ -37,12 +37,12 @@ use crate::history::{
 };
 use crate::instant::UtcInstant;
 use crate::name::{
-    Agreement, Asset, Interest, Party, Protocol, Quantity, Role, Scoped, Source, Step,
+    Agreement, Asset, Interest, Party, Protocol, Quantity, Role, Scoped, Source, State, Step,
 };
 use crate::num::{Mag, PosQ, Q};
 use crate::opt::Opt;
 use crate::row::Row;
-use crate::schema::{Digest, PostingTarget, ProvisionId, SourceVersion};
+use crate::schema::{Digest, Param, ParamValue, PostingTarget, ProvisionId, SourceVersion};
 use crate::text::Text;
 use crate::unit::{Denominator, Dimension, UnitSpec};
 
@@ -783,6 +783,81 @@ fn named_of(named: &[NamedSlot], env: &[Values]) -> Vec<NamedNumber> {
     held
 }
 
+fn state_or_none(code: Option<Scoped>) -> Opt<State> {
+    match code {
+        Some(code) => Opt::Some {
+            value: State::of(code),
+        },
+        None => Opt::None,
+    }
+}
+
+fn optional_state_of(slot: &Opt<NameSlot>, env: &[Values]) -> Opt<State> {
+    match slot {
+        Opt::None => Opt::None,
+        Opt::Some { value } => state_or_none(code_of_name(value, env)),
+    }
+}
+
+/// What a parameter holds, where what its slot reads is said.
+fn value_of(slot: &ValueSlot, env: &[Values]) -> Option<ParamValue> {
+    match slot {
+        ValueSlot::Number { value } => match number_of(value, env) {
+            Some(value) => Some(ParamValue::Scalar { value }),
+            None => None,
+        },
+        ValueSlot::Instant { at } => match instant_at(env, *at) {
+            Some(value) => Some(ParamValue::Instant { value }),
+            None => None,
+        },
+        ValueSlot::Asset { asset } => match code_of_name(asset, env) {
+            Some(code) => Some(ParamValue::Asset {
+                asset: Asset::of(code),
+            }),
+            None => None,
+        },
+        ValueSlot::Quantity { quantity } => match code_of_name(quantity, env) {
+            Some(code) => Some(ParamValue::Quantity {
+                quantity: Quantity::of(code),
+            }),
+            None => None,
+        },
+        ValueSlot::Flag { flag } => match flag_of(flag, env) {
+            Some(value) => Some(ParamValue::Flag { value }),
+            None => None,
+        },
+    }
+}
+
+/// The parameters so far, and this one where its name and what it holds are said.
+fn and_param(so_far: Vec<Param>, slot: &ParamSlot, env: &[Values]) -> Vec<Param> {
+    match both_said(
+        code_of_name(&slot.quantity, env),
+        value_of(&slot.value, env),
+    ) {
+        Some(said) => {
+            let mut held = so_far;
+            held.push(Param {
+                quantity: Quantity::of(said.left),
+                value: said.right,
+            });
+            held
+        }
+        None => so_far,
+    }
+}
+
+/// An entry's parameters: those of the row's list that the message says.
+fn params_of(params: &[ParamSlot], env: &[Values]) -> Vec<Param> {
+    let mut held: Vec<Param> = Vec::new();
+    let mut i: usize = 0;
+    while i < params.len() {
+        held = and_param(held, &params[i], env);
+        i += 1;
+    }
+    held
+}
+
 // The builder of each entry, generated from its table in `table.rs`: the entry where every slot
 // it needs is said.
 venue_entries!(built_of);
@@ -966,21 +1041,23 @@ mod tests {
     use crate::decimal::Exponents;
     use crate::description::{
         Additional, AssetFrom, BasisAt, BasisSlot, Binding, Choice, Citation, Code, CodeSlot,
-        Condition, Description, ExerciseTemplate, Group, KeeperTemplate, Key, KeyAt, LegSlots,
-        Legs, LevelSlots, Levels, Measure, NameSlot, NamedSlot, NumberAt, NumberSlot, Output, Part,
-        Place, Presence, ProvisionSlot, ReportTemplate, Shape, SideAt, SideSlot, StatedDimension,
-        Template, TextAt, TextSlot, Token, UnitSlot, VenueTemplate, Written,
+        Condition, Description, ExerciseTemplate, FlagAt, FlagSlot, Group, Instant, InstantAt,
+        KeeperTemplate, Key, KeyAt, LegSlots, Legs, LevelSlots, Levels, Made, Measure, NameSlot,
+        NamedSlot, NumberAt, NumberSlot, Output, ParamSlot, Part, Place, Presence, ProvisionSlot,
+        ReportTemplate, Shape, SideAt, SideSlot, StatedDimension, Template, TextAt, TextSlot,
+        Token, UnitSlot, ValueSlot, VenueTemplate, Written,
     };
     use crate::fit::{fit, Fitted};
     use crate::history::{
         BookLevel, ExerciseEntry, FixBasis, KeeperEntry, Reported, Side, VenueEntry,
         Written as Entry,
     };
-    use crate::name::{Agreement, Asset, Protocol, Quantity, Scoped};
-    use crate::num::{Mag, PosMag, PosQ, Sign, Q};
+    use crate::instant::Precision;
+    use crate::name::{Agreement, Asset, Protocol, Quantity, Scoped, State};
+    use crate::num::{Int, Mag, PosMag, PosQ, Sign, Q};
     use crate::opt::Opt;
     use crate::row::compile;
-    use crate::schema::{ByteSpan, Digest};
+    use crate::schema::{ByteSpan, Digest, Param, ParamValue};
     use crate::text::Text;
     use crate::tree::{Member, Node};
     use crate::unit::{Denominator, Dimension, UnitSpec};
@@ -1547,7 +1624,8 @@ mod tests {
             | VenueEntry::Fill { .. }
             | VenueEntry::InterestStep { .. }
             | VenueEntry::Refusal { .. }
-            | VenueEntry::ListingTerms { .. } => panic!("the first entry is the trade"),
+            | VenueEntry::ListingTerms { .. }
+            | VenueEntry::Attestation { .. } => panic!("the first entry is the trade"),
         }
         // Kalshi's own example of a change: fifty-four fewer, entered as that.
         let change = VenueEntry::LevelChange {
@@ -1821,7 +1899,292 @@ mod tests {
             | VenueEntry::Trade { .. }
             | VenueEntry::Fill { .. }
             | VenueEntry::Refusal { .. }
-            | VenueEntry::ListingTerms { .. } => panic!("the fourth entry is a step"),
+            | VenueEntry::ListingTerms { .. }
+            | VenueEntry::Attestation { .. } => panic!("the fourth entry is a step"),
         }
+    }
+
+    /// A product as a venue's catalog states it: a tick, a floor strike its source may leave
+    /// out, its base asset, the name of its fee formula, whether its event's markets exclude
+    /// one another, when it expires, and its trading state.
+    fn product() -> Description {
+        let param = |name: &str, value: ValueSlot| ParamSlot {
+            quantity: stated("term", name),
+            value,
+        };
+        let term = |name: &str| Measure::SubjectParameter {
+            parameter: Code {
+                registry: held("term"),
+                code: held(name),
+            },
+        };
+        let seconds = Precision::of(PosMag::from_u64(1_000_000_000).expect("not zero"));
+        Description {
+            message: Group {
+                shape: of(vec![
+                    always("product_id", key_in("a venue's product", Written::Text)),
+                    always("base", key_in("a venue's currency", Written::Text)),
+                    always("fee_type", key_in("a venue's fee", Written::Text)),
+                    always("status", key_in("a venue's status", Written::Text)),
+                    always("quote_increment", amount(term("tick"))),
+                    member(
+                        "floor",
+                        Presence::MayBeLeftOut,
+                        amount(term("floor strike")),
+                    ),
+                    always("exclusive", token(Binding::Flag)),
+                    always(
+                        "expires",
+                        token(Binding::Number {
+                            written: Written::Number,
+                            exponents: Exponents::None,
+                            scale: PosQ::one(),
+                            measure: Measure::Stated {
+                                numerator: StatedDimension::Count,
+                                denominator: Opt::None,
+                            },
+                        }),
+                    ),
+                ]),
+                instants: vec![Instant {
+                    clock: Code {
+                        registry: held("clock"),
+                        code: held("a venue's clock"),
+                    },
+                    precision: seconds.clone(),
+                    made: Made::Count {
+                        count: NumberAt { out: 0, at: 2 },
+                        step: seconds,
+                    },
+                }],
+            },
+            outputs: vec![Output {
+                scope: Vec::new(),
+                condition: Condition::Always,
+                key: key(
+                    "a venue's product terms",
+                    KeyAt { out: 0, at: 0 },
+                    Vec::new(),
+                ),
+                valid: Opt::None,
+                written: Template::Venue {
+                    listing: NameSlot::At {
+                        key: KeyAt { out: 0, at: 0 },
+                    },
+                    entry: VenueTemplate::ListingTerms {
+                        params: vec![
+                            param(
+                                "tick",
+                                ValueSlot::Number {
+                                    value: the_number(0, 0),
+                                },
+                            ),
+                            param(
+                                "floor strike",
+                                ValueSlot::Number {
+                                    value: the_number(0, 1),
+                                },
+                            ),
+                            param(
+                                "base asset",
+                                ValueSlot::Asset {
+                                    asset: NameSlot::At {
+                                        key: KeyAt { out: 0, at: 1 },
+                                    },
+                                },
+                            ),
+                            param(
+                                "fee formula",
+                                ValueSlot::Quantity {
+                                    quantity: NameSlot::At {
+                                        key: KeyAt { out: 0, at: 2 },
+                                    },
+                                },
+                            ),
+                            param(
+                                "mutually exclusive",
+                                ValueSlot::Flag {
+                                    flag: FlagSlot::At {
+                                        flag: FlagAt { out: 0, at: 0 },
+                                    },
+                                },
+                            ),
+                            param(
+                                "expiry",
+                                ValueSlot::Instant {
+                                    at: InstantAt { out: 0, at: 0 },
+                                },
+                            ),
+                        ],
+                        trading_state: Opt::Some {
+                            value: NameSlot::At {
+                                key: KeyAt { out: 0, at: 3 },
+                            },
+                        },
+                    },
+                },
+            }],
+        }
+    }
+
+    fn product_frame(floor: Option<&str>) -> Node {
+        let mut members = vec![
+            ("product_id", text("BIT-24DEC26")),
+            ("base", text("BTC")),
+            ("fee_type", text("quadratic")),
+            ("status", text("online")),
+            ("quote_increment", text("5")),
+            ("exclusive", Node::Flag { value: true }),
+            ("expires", number("1798070400")),
+        ];
+        if let Some(floor) = floor {
+            members.push(("floor", text(floor)));
+        }
+        object(members)
+    }
+
+    /// A listing's terms are the parameters its venue's message says, each as what it holds:
+    /// a number, an asset, the name of a quantity, a flag, an instant. A parameter the message
+    /// does not say is not among them, and the state of trading is said where the message says
+    /// it.
+    #[test]
+    fn a_listing_s_terms_are_the_parameters_its_venue_says() {
+        let term = |name: &str| Quantity::of(Scoped::of(b"term", name.as_bytes()));
+        let terms_of = |frame: &Node| {
+            let all = established(product(), frame);
+            assert!(all.given.len() == 1);
+            match venue_entry(&all.given[0]).1.clone() {
+                VenueEntry::ListingTerms {
+                    params,
+                    legs,
+                    trading_state,
+                } => (params, legs, trading_state),
+                VenueEntry::BookSnapshot { .. }
+                | VenueEntry::LevelNow { .. }
+                | VenueEntry::LevelChange { .. }
+                | VenueEntry::RowInserted { .. }
+                | VenueEntry::RowUpdated { .. }
+                | VenueEntry::RowDeleted { .. }
+                | VenueEntry::Trade { .. }
+                | VenueEntry::Fill { .. }
+                | VenueEntry::InterestStep { .. }
+                | VenueEntry::Refusal { .. }
+                | VenueEntry::Attestation { .. } => panic!("the entry is the listing's terms"),
+            }
+        };
+        let (params, legs, trading_state) = terms_of(&product_frame(None));
+        let said = [
+            Param {
+                quantity: term("tick"),
+                value: ParamValue::Scalar {
+                    value: Q::from_u64(5),
+                },
+            },
+            Param {
+                quantity: term("base asset"),
+                value: ParamValue::Asset {
+                    asset: Asset::of(Scoped::of(b"a venue's currency", b"BTC")),
+                },
+            },
+            Param {
+                quantity: term("fee formula"),
+                value: ParamValue::Quantity {
+                    quantity: Quantity::of(Scoped::of(b"a venue's fee", b"quadratic")),
+                },
+            },
+            Param {
+                quantity: term("mutually exclusive"),
+                value: ParamValue::Flag { value: true },
+            },
+        ];
+        // The floor strike its source left out is not a parameter of zero: it is not there.
+        assert!(params.len() == 5);
+        assert!(params[..4] == said);
+        assert!(params[4].quantity == term("expiry"));
+        let expiry = Int::of(Sign::Pos, Mag::from_u64(1_798_070_400_000_000_000));
+        assert!(matches!(
+            &params[4].value,
+            ParamValue::Instant { value } if *value.ticks_ns() == expiry
+        ));
+        assert!(legs.is_empty());
+        let online = State::of(Scoped::of(b"a venue's status", b"online"));
+        assert!(trading_state == Opt::Some { value: online });
+
+        // Said, it is the second of them, where the row lists it.
+        let (params, _, _) = terms_of(&product_frame(Some("0.25")));
+        assert!(params.len() == 6);
+        assert!(params[0] == said[0] && params[2] == said[1]);
+        let floor = Param {
+            quantity: term("floor strike"),
+            value: ParamValue::Scalar {
+                value: ratio(Sign::Pos, 1, 4),
+            },
+        };
+        assert!(params[1] == floor);
+    }
+
+    /// A ticker is its venue's statement of quantities its own logs determine. Each is an
+    /// attestation of its own, given from the frames that say it.
+    #[test]
+    fn a_venue_s_statement_of_a_quantity_of_its_logs_is_an_attestation() {
+        let stated_of = |projection: &str, at: usize| Output {
+            scope: Vec::new(),
+            condition: Condition::Always,
+            key: key(projection, KeyAt { out: 0, at: 0 }, Vec::new()),
+            valid: Opt::None,
+            written: Template::Venue {
+                listing: NameSlot::At {
+                    key: KeyAt { out: 0, at: 0 },
+                },
+                entry: VenueTemplate::Attestation {
+                    projection: stated("a venue's statistic", projection),
+                    value: the_number(0, at),
+                },
+            },
+        };
+        let ticker = || Description {
+            message: Group {
+                shape: of(vec![
+                    always("market_ticker", key_in("kalshi market", Written::Text)),
+                    member(
+                        "price",
+                        Presence::MayBeLeftOut,
+                        amount(Measure::SubjectPrice),
+                    ),
+                    always("volume", amount(Measure::SubjectQuantity)),
+                ]),
+                instants: Vec::new(),
+            },
+            outputs: vec![stated_of("last price", 0), stated_of("volume", 1)],
+        };
+        let statistic =
+            |name: &str| Quantity::of(Scoped::of(b"a venue's statistic", name.as_bytes()));
+        let quiet = object(vec![
+            ("market_ticker", text("KXBTC")),
+            ("volume", text("0")),
+        ]);
+        let all = established(ticker(), &quiet);
+        // No trade yet, so no last price is said, and none is entered. A volume of zero is said.
+        assert!(all.given.len() == 1);
+        let (of_listing, entry) = venue_entry(&all.given[0]);
+        assert!(*of_listing == listing("KXBTC"));
+        let no_volume = VenueEntry::Attestation {
+            projection: statistic("volume"),
+            value: Q::zero(),
+        };
+        assert!(*entry == no_volume);
+
+        let traded = object(vec![
+            ("market_ticker", text("KXBTC")),
+            ("price", text("0.42")),
+            ("volume", text("7")),
+        ]);
+        let all = established(ticker(), &traded);
+        assert!(all.given.len() == 2);
+        let last = VenueEntry::Attestation {
+            projection: statistic("last price"),
+            value: ratio(Sign::Pos, 42, 100),
+        };
+        assert!(*venue_entry(&all.given[0]).1 == last);
     }
 }

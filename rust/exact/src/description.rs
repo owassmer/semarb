@@ -387,6 +387,22 @@ pub struct NamedSlot {
     pub value: NumberSlot,
 }
 
+/// What a parameter of an agreement holds, as a slot.
+pub enum ValueSlot {
+    Number { value: NumberSlot },
+    Instant { at: InstantAt },
+    Asset { asset: NameSlot },
+    Quantity { quantity: NameSlot },
+    Flag { flag: FlagSlot },
+}
+
+/// One parameter of an agreement: the quantity it is, and what it holds. An entry's parameters
+/// are a list of these, and the entry holds those of them that are said.
+pub struct ParamSlot {
+    pub quantity: NameSlot,
+    pub value: ValueSlot,
+}
+
 // The templates. Each is generated from its table in `table.rs`, one variant a line. A legs
 // part that the row does not fill, or that the message does not say, is not said: that is not
 // an entry of no legs.

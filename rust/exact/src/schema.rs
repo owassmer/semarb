@@ -16,6 +16,10 @@
 //! - a span is made only with its start at or before its stop;
 //! - a duration is a `PosMag` of nanoseconds, which is `0 < ns`.
 //!
+//! And one thing a venue's own catalog states that the Lean's parameter cannot hold: a term that
+//! is a flag (an event's markets are mutually exclusive, or are not). Entered as a number it would
+//! be a 0 or a 1 nobody wrote, so `ParamValue` has `Flag` (met in Kalshi's events, 2026-12-07).
+//!
 //! And a string the Lean reads in a law is a name here: a parameter is named by a `Quantity`.
 //! A string no law reads (a locator as its issuer wrote it, a fee tier's label) is `Text`.
 
@@ -112,6 +116,7 @@ pub enum ParamValue {
     Instant { value: UtcInstant },
     Asset { asset: Asset },
     Quantity { quantity: Quantity },
+    Flag { value: bool },
     Legs { items: Vec<Leg> },
 }
 
