@@ -1,6 +1,6 @@
 //! A run of the custodian: the tape before it read through the reader, its own records taken from
 //! its feed the moment they are handed over, the desk's statements taken as submissions, and a
-//! watch that ends the run where its fold stops taking records that wait.
+//! watch that ends the run once a record has waited a bound without its fold taking it.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -265,7 +265,8 @@ fn a_statement_the_desk_submits_reaches_the_run_s_fold_before_any_mark_covers_it
 }
 
 /// A watch on the run's fold is quiet while the fold takes what the run hands over, and ends the
-/// run once a record has waited the bound with the fold taking nothing.
+/// run once a record has waited the bound with the fold taking nothing: no sooner than the bound
+/// after the record was handed over.
 #[test]
 fn a_watch_ends_a_run_whose_fold_stops_taking_records_that_wait() {
     let directory = scratch("watch");
@@ -298,6 +299,56 @@ fn a_watch_ends_a_run_whose_fold_stops_taking_records_that_wait() {
         .recv_timeout(Duration::from_secs(10))
         .expect("the watch ends a run whose fold stalls");
     assert!(ended_at.duration_since(stalled) >= bound);
+    drop(watchdog);
+    while let Some(next) = custodian.take_waiting() {
+        next.unwrap();
+    }
+    custodian.close().unwrap();
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+/// A watch on the run's fold ends a run whose fold never stops taking records but takes them more
+/// slowly than they are handed over: four records come for every one it takes, so its oldest record
+/// waits longer at every take, and once one has waited the bound the run is ended, though the fold
+/// took a record every 20 ms until then.
+#[test]
+fn a_watch_ends_a_run_whose_fold_takes_records_more_slowly_than_they_are_handed_over() {
+    let directory = scratch("behind");
+    let clock = clock();
+    let mut custodian =
+        Custodian::open(&directory, &settings(), run(), clock.clone(), &catalog()).unwrap();
+    while let Some(next) = custodian.take_waiting() {
+        next.unwrap();
+    }
+    let (ended, ends) = mpsc::channel();
+    let bound = Duration::from_millis(200);
+    let watchdog = custodian.watch(bound, move || ended.send(Instant::now()).unwrap());
+    let receipt = custodian.receipt();
+    let started = Instant::now();
+    let mut takes = 0;
+    let ended_at = loop {
+        for _ in 0..4 {
+            receipt.state(HELD, a_hold(&clock), clock()).unwrap();
+        }
+        custodian
+            .take_waiting()
+            .expect("records wait for the fold")
+            .unwrap();
+        takes += 1;
+        if let Ok(at) = ends.try_recv() {
+            break at;
+        }
+        assert!(
+            takes < 500,
+            "the watch never ended a run whose fold fell behind"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(ended_at.duration_since(started) >= bound);
+    assert!(
+        takes >= 10,
+        "the fold took a record every 20 ms until the end"
+    );
     drop(watchdog);
     while let Some(next) = custodian.take_waiting() {
         next.unwrap();

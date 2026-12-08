@@ -21,15 +21,18 @@
 //! The desk's statements reach the run as submissions on the desk's channel, each written as the
 //! run's own record and so taken by its fold like any other.
 //!
-//! A watch on the fold ([`Watchdog`]) ends the run where records wait that the fold has not taken
-//! and it has taken none for a bound: a fold that stalls would keep every connection open while
-//! nothing it holds is acted on, so the run ends instead, and its sockets close with it.
+//! A watch on the fold ([`Watchdog`]) ends the run once a record handed over has waited a bound
+//! without the fold taking it, whether the fold has stopped or takes records more slowly than they
+//! come. Either way the run would keep every connection open while what it holds is acted on late
+//! or never, so the run ends instead, and its sockets close with it, which is what a venue's
+//! cancel on disconnect waits for.
 //!
 //! The act loop (each act the fold admits tied, the fold's verdict on the tie made the right to
 //! send, and the right spent by a transport or a withhold) comes with the kernel's act that sends.
 
 #![forbid(unsafe_code)]
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::path::Path;
@@ -191,8 +194,8 @@ impl Custodian {
         Ok((delivered, took))
     }
 
-    /// A watch on this run's fold, which calls `end` where records wait that the fold has not
-    /// taken and it has taken none for `bound`.
+    /// A watch on this run's fold, which calls `end` once a record handed over has waited `bound`
+    /// without the fold taking it ([`Watchdog`]).
     pub fn watch(&self, bound: Duration, end: impl FnOnce() + Send + 'static) -> Watchdog {
         Watchdog::start(self.receipt.clone(), self.taken.clone(), bound, end)
     }
@@ -205,8 +208,11 @@ impl Custodian {
     }
 }
 
-/// A watch on a run's fold: where records wait that the fold has not taken, and it has taken none
-/// for a bound, the run's end is called, once.
+/// A watch on a run's fold: once the oldest record handed over that the fold has not taken has
+/// waited a bound, the run's end is called, once. It is called no sooner, and no later than five
+/// quarters of the bound after that record was handed over, give or take the scheduler's lateness.
+/// So a fold that has stopped is ended, and so is one that still takes records but more slowly
+/// than they are handed over, whose oldest record has waited longer at every look.
 pub struct Watchdog {
     stop: Arc<AtomicBool>,
     watching: Option<JoinHandle<()>>,
@@ -246,8 +252,8 @@ impl Drop for Watchdog {
     }
 }
 
-/// Look at the fold four times a bound: where it has taken fewer records than were handed over,
-/// and the number it has taken has not moved for the bound, call the end and look no more.
+/// Look at the fold four times a bound, and call the end once the oldest record it has not taken
+/// has waited the bound by the looks ([`Looks`]); then look no more.
 fn watch(
     receipt: &Receipt,
     taken: &AtomicU64,
@@ -255,24 +261,103 @@ fn watch(
     stop: &AtomicBool,
     end: impl FnOnce(),
 ) {
-    let mut last = taken.load(Ordering::SeqCst);
-    let mut since = Instant::now();
+    let mut looks = Looks::default();
     while !stop.load(Ordering::SeqCst) {
         thread::sleep(bound / 4);
-        let now = taken.load(Ordering::SeqCst);
-        if now != last {
-            last = now;
-            since = Instant::now();
-            continue;
-        }
-        let waiting = receipt.next_seq().0 > now;
-        if !waiting {
-            since = Instant::now();
-            continue;
-        }
-        if since.elapsed() >= bound {
+        // The place is read before the instant, so every record before it was handed over by then.
+        let handed = receipt.next_seq().0;
+        let at = Instant::now();
+        let waited = looks.look(handed, at, taken.load(Ordering::SeqCst));
+        if waited.is_some_and(|waited| waited >= bound) {
             end();
             return;
         }
+    }
+}
+
+/// What the watch has seen of a run's tape: as much as says how long the oldest record the fold
+/// has not taken has waited.
+///
+/// Each look notes the place of the next record to be handed over, and the instant by which every
+/// record before that place had been. The oldest record the fold has not taken is at the place of
+/// how many it has taken, and the first look that noted a place past it is the earliest instant it
+/// is known to have been handed over by: the time since that look is how long, at least, it has
+/// waited. A look that found nothing waiting witnesses nothing of a record handed over after it.
+/// With looks a quarter of a bound apart, the first look past a record comes within a quarter
+/// bound of its hand-over, so by the looks its wait reaches the bound no later than five quarters
+/// of the bound after it was handed over.
+#[derive(Default)]
+struct Looks {
+    /// The looks that noted a place past every record the fold had taken at the latest look,
+    /// oldest first: the place noted, and the instant it was noted by.
+    past: VecDeque<(u64, Instant)>,
+    /// The furthest place any look has noted.
+    noted: u64,
+}
+
+impl Looks {
+    /// A look at `at`, which found every record before place `handed` handed over by then, and the
+    /// fold having taken every record before place `taken`: how long, at least, the oldest record
+    /// the fold has not taken has waited, or none where it has taken every one.
+    fn look(&mut self, handed: u64, at: Instant, taken: u64) -> Option<Duration> {
+        if handed > self.noted {
+            self.past.push_back((handed, at));
+            self.noted = handed;
+        }
+        while let Some(&(place, _)) = self.past.front() {
+            if place > taken {
+                break;
+            }
+            self.past.pop_front();
+        }
+        self.past
+            .front()
+            .map(|&(_, first)| at.duration_since(first))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::Looks;
+
+    fn ms(count: u64) -> Duration {
+        Duration::from_millis(count)
+    }
+
+    /// A record handed over just after a look that found nothing waiting has waited only since the
+    /// first look that found it. With looks every 50 ms and a bound of 200 ms, a record handed over
+    /// at 10 ms has waited the bound by the look at 250 ms, and not by the look at 200 ms, when it
+    /// has waited 190: counted from the look before it, it would be ended then, early.
+    #[test]
+    fn a_record_has_waited_since_the_first_look_that_found_it() {
+        let start = Instant::now();
+        let mut looks = Looks::default();
+        assert_eq!(looks.look(5, start, 5), None);
+        assert_eq!(looks.look(6, start + ms(50), 5), Some(ms(0)));
+        assert_eq!(looks.look(6, start + ms(200), 5), Some(ms(150)));
+        assert_eq!(looks.look(6, start + ms(250), 5), Some(ms(200)));
+        assert_eq!(looks.look(6, start + ms(300), 6), None);
+    }
+
+    /// A fold that takes a record at every look while four are handed over between looks leaves
+    /// its oldest record waiting longer as the looks go on, though it never stops taking, until
+    /// that record has waited the bound of 200 ms.
+    #[test]
+    fn a_fold_that_falls_behind_leaves_its_oldest_record_waiting_longer() {
+        let start = Instant::now();
+        let mut looks = Looks::default();
+        let waits: Vec<Duration> = (0..8)
+            .map(|look: u64| {
+                looks
+                    .look(4 * (look + 1), start + ms(50 * look), look + 1)
+                    .expect("records wait at every look")
+            })
+            .collect();
+        assert_eq!(
+            waits,
+            [0, 50, 100, 100, 150, 200, 250, 250].map(ms).to_vec()
+        );
     }
 }
