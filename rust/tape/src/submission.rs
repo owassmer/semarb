@@ -4,7 +4,9 @@
 //! signer) puts a statement on it by submitting the statement to that process: the channel the
 //! statement is on, and its bytes. The appender writes each as a record of its own, a
 //! `What::Stated` on that channel, stamped when it took the submission, and answers with the
-//! record's number. It takes submissions only on the channels it was opened with, so nothing
+//! record's number. The number locates the record in the tape's order, and is not evidence that
+//! the record is on the tape: that is a reader being given it, after a mark covers it, which is
+//! what the submitter's own fold of the tape reads. It takes submissions only on the channels it was opened with, so nothing
 //! submitted is written on a channel of the appender's own. Who made a statement is not the
 //! appender's to say: it is the signature the statement carries, which intake verifies.
 //!
@@ -31,16 +33,11 @@ use std::thread::{self, JoinHandle};
 
 use crate::encoding::{put_string, put_varint, Fault, In};
 use crate::receipt::Receipt;
-use crate::record::Seq;
-use crate::segment::ITEM_BYTES;
+use crate::record::{Seq, What};
+use crate::segment::{self, ITEM_BYTES};
 
 /// The name of the socket in the tape's directory.
 pub const SOCKET: &str = "submissions";
-
-/// The most bytes a stated record's item takes beside its channel and its statement: the tag,
-/// the two steps of its instants, its writer's name and its channel's length, a byte and four
-/// varints of at most ten bytes each.
-const STATED_OVERHEAD: usize = 41;
 
 const WRITTEN: u8 = 0;
 const REFUSED: u8 = 1;
@@ -175,11 +172,17 @@ fn write_statement(
             "this tape takes no submission on the channel {channel}"
         ));
     }
-    // A record with no place in a segment would stop the tape's writer, so it is refused here.
-    if STATED_OVERHEAD + channel.len() + statement.len() > ITEM_BYTES {
+    let stated = What::Stated {
+        run: receipt.run(),
+        channel: channel.to_owned(),
+        bytes: statement.to_vec(),
+    };
+    // A statement from another process is answered: one with no place in a segment is refused
+    // here, and never handed over.
+    if !segment::has_place(&stated) {
         return Answer::Refused("a statement with no place in a record of 2^28 bytes".to_owned());
     }
-    match receipt.state(channel, statement.to_vec(), receipt.stamp()) {
+    match receipt.hand_over(stated, receipt.stamp()) {
         Ok(seq) => Answer::Written(seq),
         Err(shut) => Answer::Refused(shut.to_string()),
     }
@@ -283,7 +286,8 @@ impl Submitter {
         })
     }
 
-    /// Submit a statement on a channel, and wait for the number of the record that holds it.
+    /// Submit a statement on a channel, and wait for the number of the record that holds it in the
+    /// tape's order. That the record is on the tape is what a reader of the tape is given.
     pub fn submit(&mut self, channel: &str, statement: &[u8]) -> Result<Seq, NotWritten> {
         let mut body = Vec::with_capacity(channel.len() + statement.len() + 10);
         put_string(&mut body, channel);

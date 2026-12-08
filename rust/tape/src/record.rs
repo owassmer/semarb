@@ -49,7 +49,7 @@ use std::fmt;
 
 use sha2::{Digest as _, Sha256};
 
-use crate::encoding::{put_string, put_varint, Fault, In};
+use crate::encoding::{put_string, put_varint, Fault, In, Out};
 
 /// A record's place in the tape's one order: the number of records before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -176,7 +176,9 @@ pub struct Opened {
     pub endpoint: String,
 }
 
-/// One unit of a stream, as its transport delivered it or took it.
+/// One unit of a stream, as its transport delivered it or took it. Its record has a place in a
+/// segment (`segment::has_place`): a transport hands over what it read or wrote at once, in
+/// parts the format holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     /// The transport's own kind for it, in the transport's own numbering: a message of text, a
@@ -303,15 +305,15 @@ const SENT: u8 = 5;
 const ENDED: u8 = 6;
 const STATED: u8 = 7;
 
-pub(crate) fn put_run(out: &mut Vec<u8>, run: &Run) {
+pub(crate) fn put_run<O: Out>(out: &mut O, run: &Run) {
     put_varint(out, run.process);
     put_string(out, &run.monotonic_clock);
     put_string(out, &run.host);
     put_string(out, &run.boot);
-    out.extend_from_slice(&run.binary.0);
+    out.put_bytes(&run.binary.0);
 }
 
-pub(crate) fn put_opened(out: &mut Vec<u8>, opened: &Opened) {
+pub(crate) fn put_opened<O: Out>(out: &mut O, opened: &Opened) {
     put_varint(out, opened.run.0 .0);
     put_string(out, &opened.origin);
     put_string(out, &opened.channel);
@@ -351,9 +353,9 @@ pub(crate) fn opened_of(input: &mut In<'_>) -> Result<Opened, Fault> {
     })
 }
 
-fn put_frame(out: &mut Vec<u8>, frame: &Frame) {
-    out.push(frame.kind);
-    out.extend_from_slice(&frame.bytes);
+fn put_frame<O: Out>(out: &mut O, frame: &Frame) {
+    out.put_byte(frame.kind);
+    out.put_bytes(&frame.bytes);
 }
 
 fn frame_of(input: &mut In<'_>) -> Result<Frame, Fault> {
@@ -378,7 +380,7 @@ impl What {
     }
 
     /// The record's fields, after its tag and its instants.
-    pub(crate) fn put_fields(&self, out: &mut Vec<u8>) {
+    pub(crate) fn put_fields<O: Out>(&self, out: &mut O) {
         match self {
             What::Began(run) => put_run(out, run),
             What::Stopped { run, by } => {
@@ -393,10 +395,10 @@ impl What {
             What::Ended { stream, why } => {
                 put_varint(out, stream.0 .0);
                 match why {
-                    Why::Desk => out.push(0),
-                    Why::Origin => out.push(1),
+                    Why::Desk => out.put_byte(0),
+                    Why::Origin => out.put_byte(1),
                     Why::Failed(words) => {
-                        out.push(2);
+                        out.put_byte(2);
                         put_string(out, words);
                     }
                 }
@@ -408,7 +410,7 @@ impl What {
             } => {
                 put_varint(out, run.0 .0);
                 put_string(out, channel);
-                out.extend_from_slice(bytes);
+                out.put_bytes(bytes);
             }
         }
     }

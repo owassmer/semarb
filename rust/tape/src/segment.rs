@@ -122,7 +122,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::compressed::{self, Compressed};
 pub use crate::encoding::Fault;
-use crate::encoding::{put_varint, In, Varint};
+use crate::encoding::{put_varint, In, Length, Varint};
 use crate::record::{
     opened_of, put_opened, put_run, run_of, Cut, Digest, Live, Record, RunId, Seq, Stamp, StreamId,
     What,
@@ -136,6 +136,24 @@ const MARK: u8 = 0;
 pub const HEADER_BYTES: u32 = 1 << 24;
 /// The longest an item may be, in bytes.
 pub const ITEM_BYTES: usize = 1 << 28;
+
+/// The most bytes a record's two instants take in its item: two varints, of ten bytes at most.
+const INSTANTS_BYTES: usize = 20;
+
+/// The most bytes a record's item takes in any segment, whatever record is before it: its tag,
+/// its two instants written as the longest steps, and its fields. The fields are counted as
+/// they are written, and none of their bytes is copied.
+pub fn item_bytes(what: &What) -> usize {
+    let mut length = Length(1 + INSTANTS_BYTES);
+    what.put_fields(&mut length);
+    length.0
+}
+
+/// Whether a record has a place in every segment, wherever it falls: its item takes at most
+/// [`ITEM_BYTES`].
+pub fn has_place(what: &What) -> bool {
+    item_bytes(what) <= ITEM_BYTES
+}
 
 /// What a segment states before its records.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -976,6 +994,36 @@ mod tests {
         encoder.flush().expect("flushed");
         bytes.extend_from_slice(encoder.get_ref());
         assert_eq!(all_of(&bytes).2, fault(Fault::Length));
+    }
+
+    /// The most a record's item takes is its tag, its two instants as the longest steps, and
+    /// its fields as they are written; a record has a place exactly where that is at most
+    /// 2^28 bytes.
+    #[test]
+    fn a_record_has_a_place_where_its_longest_item_fits() {
+        let ended = What::Ended {
+            stream: StreamId(Seq(300)),
+            why: crate::record::Why::Failed("reset".to_owned()),
+        };
+        for what in [stated(), ended] {
+            let mut fields = Vec::new();
+            what.put_fields(&mut fields);
+            assert_eq!(item_bytes(&what), 1 + 20 + fields.len());
+            assert!(has_place(&what));
+        }
+        // A frame on a stream whose name takes two bytes: the tag, the steps, the name, the
+        // kind, then the frame's bytes, which are counted and never touched.
+        let frame_of = |length: usize| What::Received {
+            stream: StreamId(Seq(300)),
+            frame: crate::record::Frame {
+                kind: 4,
+                bytes: vec![0; length],
+            },
+        };
+        let most = ITEM_BYTES - (1 + 20 + 2 + 1);
+        assert_eq!(item_bytes(&frame_of(most)), ITEM_BYTES);
+        assert!(has_place(&frame_of(most)));
+        assert!(!has_place(&frame_of(most + 1)));
     }
 
     #[test]

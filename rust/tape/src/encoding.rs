@@ -28,24 +28,64 @@ pub enum Fault {
     Number,
 }
 
+/// Where a form is written: as its bytes, or only counted. Each form is stated once, by the
+/// function that writes it, and the count of its bytes is that function run on a [`Length`].
+pub trait Out {
+    /// One byte.
+    fn put_byte(&mut self, byte: u8);
+    /// Bytes, in their order.
+    fn put_bytes(&mut self, bytes: &[u8]);
+}
+
+impl Out for Vec<u8> {
+    fn put_byte(&mut self, byte: u8) {
+        self.push(byte);
+    }
+
+    fn put_bytes(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+}
+
+/// How many bytes a form takes, counted without writing them. What a form is written from is
+/// held in memory, so the count fits a word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Length(pub usize);
+
+impl Out for Length {
+    fn put_byte(&mut self, _byte: u8) {
+        self.0 = self
+            .0
+            .checked_add(1)
+            .expect("a form of what memory holds takes fewer bytes than a word counts");
+    }
+
+    fn put_bytes(&mut self, bytes: &[u8]) {
+        self.0 = self
+            .0
+            .checked_add(bytes.len())
+            .expect("a form of what memory holds takes fewer bytes than a word counts");
+    }
+}
+
 /// Write a varint.
-pub fn put_varint(out: &mut Vec<u8>, mut value: u64) {
+pub fn put_varint<O: Out>(out: &mut O, mut value: u64) {
     loop {
         let low = value.to_le_bytes()[0] & 0x7f;
         value >>= 7;
         if value == 0 {
-            out.push(low);
+            out.put_byte(low);
             return;
         }
-        out.push(low | 0x80);
+        out.put_byte(low | 0x80);
     }
 }
 
 /// Write a string: its length in bytes as a varint, then its UTF-8.
-pub fn put_string(out: &mut Vec<u8>, text: &str) {
+pub fn put_string<O: Out>(out: &mut O, text: &str) {
     let length = u64::try_from(text.len()).expect("a length in memory fits 64 bits");
     put_varint(out, length);
-    out.extend_from_slice(text.as_bytes());
+    out.put_bytes(text.as_bytes());
 }
 
 /// A varint as its bytes arrive.

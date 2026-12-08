@@ -200,6 +200,61 @@ fn a_sync_returns_when_what_was_handed_over_is_on_the_tape() {
     fs::remove_dir_all(&directory).unwrap();
 }
 
+/// A record with no place in a segment ends the thread that handed it over, before it takes a
+/// place: no consumer is fed it and the writer never meets it, so the tape takes the records
+/// after it and writes what its consumers were fed.
+#[test]
+fn a_record_with_no_place_ends_the_thread_that_handed_it_over_and_the_tape_goes_on() {
+    let directory = scratch("no-place");
+    let clock = clock();
+    let (tape, mut feeds) = receipt::open(&directory, &settings(1), run(), clock.clone()).unwrap();
+    let feed = feeds.pop().unwrap();
+    let consumer = thread::spawn(move || feed.map(|record| (*record).clone()).collect::<Vec<_>>());
+    let receipt = tape.receipt();
+    let stream = receipt
+        .open("origin", "ws", "a test's transport", "wss://example", clock())
+        .unwrap();
+    // A frame whose bytes alone fill an item. They are counted and never touched.
+    let handed = {
+        let clock = clock.clone();
+        thread::spawn(move || {
+            let whole = Frame {
+                kind: 4,
+                bytes: vec![0; tape::segment::ITEM_BYTES],
+            };
+            stream.received(whole, clock()).unwrap();
+        })
+    };
+    assert!(
+        handed.join().is_err(),
+        "the thread that handed over a record with no place went on"
+    );
+    receipt
+        .state("after", b"still taken".to_vec(), clock())
+        .unwrap();
+    receipt.sync().unwrap();
+    let closed = tape.close().unwrap();
+    let fed = consumer.join().unwrap();
+    let (records, end) = read(&directory);
+    assert_eq!(end, End::Closed(closed));
+    assert_eq!(fed, records);
+    // The writer's beginning, the stream's opening, its end as its thread gave it up, the
+    // statement after, and the writer's stop. No frame.
+    assert_eq!(records.len(), 5);
+    assert!(matches!(records[0].what, What::Began(_)));
+    assert!(matches!(records[1].what, What::Opened(_)));
+    assert!(matches!(
+        &records[2].what,
+        What::Ended {
+            why: Why::Failed(_),
+            ..
+        }
+    ));
+    assert!(matches!(&records[3].what, What::Stated { channel, .. } if channel == "after"));
+    assert!(matches!(records[4].what, What::Stopped { .. }));
+    fs::remove_dir_all(&directory).unwrap();
+}
+
 #[test]
 fn a_tape_that_cannot_be_taken_says_why() {
     let directory = scratch("taken");

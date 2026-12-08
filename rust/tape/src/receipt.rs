@@ -29,6 +29,14 @@
 //! ended. Receipts stamped after a wait began may have waited in the transport, and the tape
 //! says for how long.
 //!
+//! **A record has a place.** Every record handed over has a place in a segment, wherever it
+//! falls ([`segment::has_place`]): a transport hands over what it read or wrote at once, in parts
+//! the format holds, and a statement another process submits is answered with a refusal where
+//! it has none. A record with no place is a defect of the code that handed it over. It ends that
+//! thread at the hand-over, before the record takes a place, so the writer never meets a record
+//! it cannot append and no consumer is fed one the file will not hold; every other thread goes
+//! on.
+//!
 //! **Beginning and stopping.** A writer's first record is its beginning. If the writer before
 //! it stopped without saying so, its next records say that it has. Its last record, when the
 //! tape is closed, says that it stopped, which ends every stream it held.
@@ -43,6 +51,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::directory::{self, Appender};
+use crate::segment;
 use crate::submission::Submissions;
 use crate::record::{Cut, Frame, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What, Why};
 
@@ -209,6 +218,15 @@ impl Shared {
     }
 
     fn hand(&self, run: RunId, at: Stamp, what: What) -> Result<Seq, Shut> {
+        // A record with no place in a segment would stop the writer, and the tape with it,
+        // after its consumers had been fed it. No caller hands one over, so one that does has a
+        // defect, which ends the caller's thread here, before the record takes a place.
+        let item = segment::item_bytes(&what);
+        assert!(
+            item <= segment::ITEM_BYTES,
+            "a record whose item takes {item} bytes was handed over; a segment holds no item \
+             over 2^28 bytes"
+        );
         let bytes = weight(&what);
         let mut order = self.order();
         if self.full(&order, bytes) {
@@ -265,6 +283,11 @@ impl Receipt {
     /// This moment, on the clock the tape was opened with.
     pub(crate) fn stamp(&self) -> Stamp {
         (self.shared.clock)()
+    }
+
+    /// Hand over a record this writer makes, at an instant.
+    pub(crate) fn hand_over(&self, what: What, at: Stamp) -> Result<Seq, Shut> {
+        self.shared.hand(self.run, at, what)
     }
 
     /// A stream opened, at an instant: one connection of a transport to an origin, on which
