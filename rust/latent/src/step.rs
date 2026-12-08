@@ -10,8 +10,11 @@
 //! - **A frame not as described** owes a repair: nothing was read of it, so it is not "nothing
 //!   happened". Every subject an assertion on its flow has moved may have missed a change, and
 //!   each takes the owed record as an input of its own.
-//! - **The desk's own acts** (the principal's statement, the desk's instruction, the custodian's
-//!   tie) are counted, and move no subject: the model has no input for them yet.
+//! - **The desk's own acts**, as the fold judged each (the desk's instruction, and the
+//!   custodian's tie, attempt and withhold of it), are counted, and move no subject: the model has
+//!   no input for them yet. Of these, an attempt is the one whose bytes may have reached a venue,
+//!   so it is the act the state will take first; what the act was is the instruction's, which the
+//!   view keeps under the identity the attempt names.
 //!
 //! A step reads no clock: time is each record's stamp, so a replay gives what the live loop gave.
 
@@ -65,9 +68,10 @@ impl<'a> Record<'a> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum What {
     World,
-    Stated,
     Instructed,
     Tied,
+    Attempted,
+    Withheld,
     Owed,
 }
 
@@ -122,9 +126,19 @@ impl Latent {
                 let records: Vec<Record> = held.iter().map(Record::of).collect();
                 self.advance(state, &records)?
             }
-            Gave::Stated => nothing(What::Stated),
-            Gave::Instructed { released: _ } => nothing(What::Instructed),
-            Gave::Tied { tie: _ } => nothing(What::Tied),
+            Gave::Instructed {
+                instruction: _,
+                judged: _,
+            } => nothing(What::Instructed),
+            Gave::Tied { tie: _, verdict: _ } => nothing(What::Tied),
+            Gave::Attempted {
+                attempt: _,
+                used: _,
+            } => nothing(What::Attempted),
+            Gave::Withheld {
+                withhold: _,
+                used: _,
+            } => nothing(What::Withheld),
             Gave::Owed { owed } => {
                 self.widen(state, owed.flow(), owed.reading(), owed.place().len())?
             }
