@@ -111,6 +111,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "capture"
+version = "0.0.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64",
+ "codec",
+ "rcgen",
+ "rustix",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tape",
+ "wire",
+]
+
+[[package]]
 name = "cc"
 version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -18,26 +18,26 @@ use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::Ed25519KeyPair;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
+use capture::grammars::{
+    parse_ibkr_contract_spec, pmus_released_observation, projector_for_entry,
+    validate_plan_grammars,
+};
+use capture::graph::{hash_key_u64, GraphDelta, ReleasedObservation};
+use capture::plan::{
+    AllowanceSpec, AuthSpec, CapturePlan, DiskGuard, EntryAuthority, PlanEntry, PlanTapeSettings,
+    RootRule, StreamForm, SubscriptionMode, TransportConfig, TransportKind,
+};
+use capture::statements::{
+    ActIntent, HostDiskDecision, HostReadingStatement, PassedOverStatement, CHANNEL_PASSED_OVER,
+};
+use capture::stream_runner::{OutboundPayload, SeqField};
+use capture::supervisor::{replay_verify, Supervisor};
+use capture::this_run;
+use capture::{default_plan, run_record_session, PlanPolicy, RecordRuntime};
 use codec::{
     catalog_sources, coinbase_rest_v3, coinbase_ws_advanced, ibkr_tws, kalshi_rest_v2,
     kalshi_ws_sbe_v1, kalshi_ws_v2, pmus_rest_retail, pmus_ws_retail,
 };
-use desk::capture::grammars::{
-    parse_ibkr_contract_spec, pmus_released_observation, projector_for_entry,
-    validate_plan_grammars,
-};
-use desk::capture::graph::{hash_key_u64, GraphDelta, ReleasedObservation};
-use desk::capture::plan::{
-    AllowanceSpec, AuthSpec, CapturePlan, DiskGuard, EntryAuthority, PlanEntry, PlanTapeSettings,
-    RootRule, StreamForm, SubscriptionMode, TransportConfig, TransportKind,
-};
-use desk::capture::statements::{
-    ActIntent, HostDiskDecision, HostReadingStatement, PassedOverStatement, CHANNEL_PASSED_OVER,
-};
-use desk::capture::stream_runner::{OutboundPayload, SeqField};
-use desk::capture::supervisor::{replay_verify, Supervisor};
-use desk::capture::{default_plan, run_record_session, PlanPolicy, RecordRuntime};
-use desk::this_run;
 use rustls::ServerConnection;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::Value;
@@ -373,20 +373,21 @@ fn all_registered_grammars_project_real_archived_venue_fixtures() {
         );
         let mut proj = projector_for_entry(&entry).expect("kalshi rest v2");
         let mkt = load_fixture_json("kalshi/rest_market_catalog.json");
-        let mkt_obj = mkt.get("payload").expect("payload");
-        let page = serde_json::json!({
-            "markets": [mkt_obj],
-            "cursor": "CUR_TOKEN_42"
-        });
-        let page_bytes = serde_json::to_vec(&page).expect("json");
+        // The fixture is the page as Kalshi sent it, with its own cursor.
+        let page_bytes = payload_bytes(&mkt);
+        let cursor = mkt
+            .get("payload")
+            .and_then(|p| p.get("cursor"))
+            .and_then(Value::as_str)
+            .expect("the page states its cursor");
         let p_empty = proj.project_bytes(&page_bytes);
         assert_eq!(p_empty.seq, SeqField::Unreadable);
         assert_eq!(p_empty.next_cursor, None);
         let p = proj.project_response("/trade-api/v2/markets?limit=1000", &page_bytes);
         assert_eq!(p.seq, SeqField::Unsequenced);
         assert_eq!(
-            p.next_cursor.as_deref(),
-            Some("/trade-api/v2/markets?limit=1000&cursor=CUR_TOKEN_42")
+            p.next_cursor,
+            Some(format!("/trade-api/v2/markets?limit=1000&cursor={cursor}"))
         );
     }
 
@@ -1629,7 +1630,7 @@ fn wave2_grammar_fixes_primary_sources_and_ftp_nlst_loopback() {
         );
         assert_eq!(pr2.next_cursor, None);
 
-        let def_plan = desk::capture::default_plan();
+        let def_plan = capture::default_plan();
         let pmus_rest = def_plan
             .entries
             .iter()

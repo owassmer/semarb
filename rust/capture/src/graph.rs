@@ -17,8 +17,8 @@ use std::fmt;
 use sha2::{Digest as _, Sha256};
 use tape::record::{Digest, Seq, StreamId};
 
-use crate::capture::plan::ChosenSetSignal;
-use crate::capture::statements::{
+use crate::plan::ChosenSetSignal;
+use crate::statements::{
     EncodedGraphDelta, FrontierStatement, MissingDependency, RotationStatement,
 };
 

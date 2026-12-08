@@ -23,13 +23,13 @@ use wire::tls::TrustStore;
 use wire::tws;
 use wire::ws::{self, ControlFrame, FilterDecision, FilteredDelivery, Message, OutboundMessage};
 
-use crate::capture::graph::{in_hash_class, GraphDelta};
-use crate::capture::plan::{PlanEntry, RootRule, TransportConfig, TransportKind};
-use crate::capture::statements::{
+use crate::graph::{in_hash_class, GraphDelta};
+use crate::plan::{PlanEntry, RootRule, TransportConfig, TransportKind};
+use crate::statements::{
     ActIntent, HandoffResult, OutcomeKind, PassedOverStatement, SeqSpan, CHANNEL_PASSED_OVER,
 };
-use crate::capture::supervisor::{SyncedActWitness, UnitSendToken};
-use crate::capture::ProjectorFactoryFn;
+use crate::supervisor::{SyncedActWitness, UnitSendToken};
+use crate::ProjectorFactoryFn;
 
 /// Three-valued wire sequence projection so unreadable or malformed sequence numbers are NEVER
 /// silently dropped or folded into an unsequenced counter.
@@ -419,7 +419,7 @@ impl http1::AuthorizedRequest for WitnessedHttpRequest {
                 self.witness.issued_at().monotonic_ns
             ));
         }
-        let headers = crate::capture::sign_headers_for_entry(
+        let headers = crate::sign_headers_for_entry(
             &self.entry,
             "GET",
             &self.host_header,
@@ -1862,7 +1862,7 @@ pub fn run_ntp_read(
 // --- Stateless Acquisition Effect Protocol Worker Pool (LCF Wave 2 Seam) -------------------------
 
 /// Stateless, linearly witnessed acquisition effect issued exclusively after
-/// [`crate::capture::supervisor::Supervisor::issue_act`] commits `capture/act` and calls
+/// [`crate::supervisor::Supervisor::issue_act`] commits `capture/act` and calls
 /// `receipt.sync()`. Cannot be forged without a [`SyncedActWitness`].
 #[derive(Debug)]
 pub enum AcquisitionEffect {
@@ -2015,8 +2015,8 @@ impl ProtocolWorkerPool {
                 let join = match entry.transport {
                     TransportKind::WebSocketTls => {
                         let (host_header, target_path) =
-                            crate::capture::split_endpoint_host_and_target(&entry);
-                        let extra_headers = match crate::capture::sign_headers_for_entry(
+                            crate::split_endpoint_host_and_target(&entry);
+                        let extra_headers = match crate::sign_headers_for_entry(
                             &entry,
                             "GET",
                             &host_header,
@@ -2289,12 +2289,11 @@ impl ProtocolWorkerPool {
 
         match entry.transport {
             TransportKind::Http1Tls => {
-                let (default_host, default_target) =
-                    crate::capture::split_endpoint_host_and_target(&entry);
+                let (default_host, default_target) = crate::split_endpoint_host_and_target(&entry);
                 let (host_header, request_target) = match cursor_override {
                     Some(ref cur) => {
                         if cur.starts_with("https://") || cur.starts_with("wss://") {
-                            crate::capture::split_url_host_and_target(cur, &entry.server_name)
+                            crate::split_url_host_and_target(cur, &entry.server_name)
                         } else {
                             (default_host, cur.clone())
                         }
@@ -2408,7 +2407,7 @@ impl ProtocolWorkerPool {
                 }
             }
             TransportKind::FtpPassive => {
-                let remote_path = crate::capture::ftp_remote_path(&entry);
+                let remote_path = crate::ftp_remote_path(&entry);
                 let connect_timeout = Duration::from_millis(tc.connect_timeout_ms);
                 let io_timeout = Duration::from_millis(entry.silence_timeout_ms);
                 if let Ok(worker) = thread::Builder::new()

@@ -6,6 +6,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+capture = { path = "../capture" }
 # The host's monotonic clock as a number, and volume free-byte checks (`statvfs`).
 codec = { path = "../codec" }
 dataset = { path = "../dataset" }

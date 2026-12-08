@@ -2,11 +2,12 @@
 # this tree, and the workspace builds whole at every commit.
 #
 # `dataset`, `reading` and `latent` are members again: each builds on the kernel here, passes
-# its tests, and has the edges the gate's table gives it.
+# its tests, and has the edges the gate's table gives it. `capture` is the recorder, a crate
+# and a binary of its own: the one process that holds the keys and the sockets links nothing
+# that decides.
 #
-# `desk` is in the tree and is not a member. It builds on the kernel here, and one of its
-# tests fails: `all_registered_grammars_project_real_archived_venue_fixtures`, in
-# tests/venue_grammars.rs. It is a member again in the commit where its tests pass.
+# `desk` is in the tree and is not a member. It is a member again in the commit where it is
+# the one command over `intake` and the view.
 [workspace]
 resolver = "2"
 members = [
@@ -14,6 +15,7 @@ members = [
     "tape",
     "wire",
     "codec",
+    "capture",
     "dataset",
     "reading",
     "latent",

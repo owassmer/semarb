@@ -18,11 +18,11 @@ use tape::directory::{self, End, Next};
 use tape::receipt::{Receipt, Shut};
 use tape::record::{Cut, Digest, Record, Seq, Stamp, StreamId, What};
 
-use crate::capture::graph::{
+use crate::graph::{
     ClosureResult, GraphDelta, GraphError, ObservationEvidence, SlotRotator, VersionedGraph,
 };
-use crate::capture::plan::{AllowanceSpec, CapturePlan, EntryAuthority, PlanEntry, PlanError};
-use crate::capture::statements::{
+use crate::plan::{AllowanceSpec, CapturePlan, EntryAuthority, PlanEntry, PlanError};
+use crate::statements::{
     ActIntent, ActStatement, CursorStatement, FrontierStatement, GovernanceRuleStatement,
     GraphDeltaStatement, HandoffResult, HandoffStatement, HostDiskDecision, HostReadingStatement,
     IssuedAuthority, OutcomeKind, OutcomeStatement, PlanStatement, RotationStatement, TraceEntry,
@@ -1000,8 +1000,7 @@ impl Supervisor {
             if secs == 0
                 || matches!(
                     entry.transport,
-                    crate::capture::plan::TransportKind::WebSocketTls
-                        | crate::capture::plan::TransportKind::TwsTcp
+                    crate::plan::TransportKind::WebSocketTls | crate::plan::TransportKind::TwsTcp
                 )
             {
                 return false;
@@ -1209,8 +1208,7 @@ impl Supervisor {
         self.plan.entries.iter().any(|entry| {
             matches!(
                 entry.transport,
-                crate::capture::plan::TransportKind::WebSocketTls
-                    | crate::capture::plan::TransportKind::TwsTcp
+                crate::plan::TransportKind::WebSocketTls | crate::plan::TransportKind::TwsTcp
             ) && self.started_entries.contains(&entry.id)
                 && !self.connected_entries.contains(&entry.id)
                 && self
@@ -1242,7 +1240,7 @@ impl Supervisor {
     }
 
     /// True when a connected streaming entry has not yet subscribed and satisfies its
-    /// [`crate::capture::plan::SubscriptionMode`] (`WholeChannel` vs `SubjectScoped`).
+    /// [`crate::plan::SubscriptionMode`] (`WholeChannel` vs `SubjectScoped`).
     pub fn has_pending_subscription(&self) -> bool {
         if self.desk_stopped {
             return false;
@@ -1250,8 +1248,7 @@ impl Supervisor {
         self.plan.entries.iter().any(|entry| {
             let is_streaming = matches!(
                 entry.transport,
-                crate::capture::plan::TransportKind::WebSocketTls
-                    | crate::capture::plan::TransportKind::TwsTcp
+                crate::plan::TransportKind::WebSocketTls | crate::plan::TransportKind::TwsTcp
             );
             if !is_streaming
                 || !self.connected_entries.contains(&entry.id)
@@ -1265,10 +1262,8 @@ impl Supervisor {
                 .is_some_and(|s| !s.is_empty())
                 || !entry.initial_subjects.is_empty();
             match entry.subscription_mode {
-                crate::capture::plan::SubscriptionMode::SubjectScoped => has_subjects,
-                crate::capture::plan::SubscriptionMode::WholeChannel => {
-                    entry.feed.is_some() || has_subjects
-                }
+                crate::plan::SubscriptionMode::SubjectScoped => has_subjects,
+                crate::plan::SubscriptionMode::WholeChannel => entry.feed.is_some() || has_subjects,
             }
         })
     }
@@ -1651,8 +1646,7 @@ impl Supervisor {
                             let licensed_dual_stream = intent_entry_id(&tracked.act.intent)
                                 .and_then(|eid| self.entry_by_id(eid))
                                 .is_some_and(|entry| {
-                                    entry.transport
-                                        == crate::capture::plan::TransportKind::FtpPassive
+                                    entry.transport == crate::plan::TransportKind::FtpPassive
                                         && self.known_streams.get(&sent_stream).is_some_and(
                                             |(o, c)| o == &entry.origin && c == &entry.channel,
                                         )
