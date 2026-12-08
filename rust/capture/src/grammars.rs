@@ -135,9 +135,11 @@ pub fn projector_for_entry(entry: &PlanEntry) -> Result<Box<dyn FrameProjector>,
             entry.max_subjects_per_connection,
             entry.grammar_param_u64("jwt_ttl_secs")?,
         )?)),
-        coinbase_rest_v3::GRAMMAR => Ok(Box::new(CoinbaseRestV3Projector::new())),
+        coinbase_rest_v3::GRAMMAR => Ok(Box::new(CoinbaseRestV3Projector::for_channel(
+            coinbase_rest_v3::GRAMMAR,
+        ))),
         other if other.starts_with("coinbase/api/v3/") => {
-            Ok(Box::new(CoinbaseRestV3Projector::new()))
+            Ok(Box::new(CoinbaseRestV3Projector::for_channel(other)))
         }
         catalog_sources::GRAMMAR_FORECASTEX_S3 => {
             Ok(Box::new(ForecastExS3Projector::new(entry.endpoint.clone())))
@@ -1326,6 +1328,13 @@ pub fn parse_ibkr_contract_spec(raw: &str) -> Result<ibkr_tws::ContractSpec, Str
     ))
 }
 
+/// The request identifiers of the account feed's two requests that take one.
+const IBKR_ACCOUNT_SUMMARY_REQ_ID: i32 = 9_001;
+const IBKR_EXECUTIONS_REQ_ID: i32 = 9_002;
+
+/// The account summary's tags, by the names the TWS API gives them.
+const IBKR_ACCOUNT_SUMMARY_TAGS: &str = "NetLiquidation,TotalCashValue,SettledCash,AvailableFunds,BuyingPower,GrossPositionValue,ExcessLiquidity,FullInitMarginReq,FullMaintMarginReq";
+
 pub struct IbkrTwsProjector {
     server_version: Option<u32>,
     feed: Option<String>,
@@ -1484,7 +1493,46 @@ impl FrameProjector for IbkrTwsProjector {
                         optional_capabilities: String::new(),
                     };
                     let payload = req.to_v228_payload().map_err(|err| err.to_string())?;
-                    return Ok(vec![(OutboundPayload::TwsUnit(payload), None)]);
+                    let mut opening = vec![(OutboundPayload::TwsUnit(payload), None)];
+                    if self.feed.as_deref() == Some("account") {
+                        // The account as its broker states it, read-only: the summary of every
+                        // account the session manages, the positions, and the executions.
+                        let summary = ibkr_tws::Request::ReqAccountSummary {
+                            req_id: IBKR_ACCOUNT_SUMMARY_REQ_ID,
+                            group: "All".to_owned(),
+                            tags: IBKR_ACCOUNT_SUMMARY_TAGS.to_owned(),
+                        };
+                        opening.push((
+                            OutboundPayload::TwsUnit(
+                                summary.to_v228_payload().map_err(|err| err.to_string())?,
+                            ),
+                            Some(format!("req-{IBKR_ACCOUNT_SUMMARY_REQ_ID}")),
+                        ));
+                        opening.push((
+                            OutboundPayload::TwsUnit(
+                                ibkr_tws::Request::ReqPositions
+                                    .to_v228_payload()
+                                    .map_err(|err| err.to_string())?,
+                            ),
+                            None,
+                        ));
+                        let executions = ibkr_tws::Request::ReqExecutions {
+                            req_id: IBKR_EXECUTIONS_REQ_ID,
+                            acct_code: None,
+                            symbol: None,
+                            sec_type: None,
+                            exchange: None,
+                        };
+                        opening.push((
+                            OutboundPayload::TwsUnit(
+                                executions
+                                    .to_v228_payload()
+                                    .map_err(|err| err.to_string())?,
+                            ),
+                            Some(format!("req-{IBKR_EXECUTIONS_REQ_ID}")),
+                        ));
+                    }
+                    return Ok(opening);
                 }
                 let mut out = Vec::with_capacity(subjects.len());
                 for subject in subjects {
@@ -1886,14 +1934,38 @@ impl FrameProjector for CoinbaseWsProjector {
 
 // --- 8. Coinbase REST v3 (`coinbase/api/v3/brokerage`) -------------------------------------------
 
-#[derive(Default)]
+/// The channel of Coinbase's accounts read.
+pub const COINBASE_ACCOUNTS_CHANNEL: &str = "coinbase/api/v3/brokerage/accounts";
+
+/// What a Coinbase accounts page says follows it, or how the reply is not the page Coinbase
+/// describes (`GET /api/v3/brokerage/accounts`): it holds `accounts`; `has_next` says
+/// "whether there are additional pages for this query"; and where there are, `cursor` is the
+/// string to pass in the next call.
+fn coinbase_accounts_following(bytes: &[u8]) -> Result<Following, Refusal> {
+    let page = codec::json::parse_object(bytes)?;
+    let _accounts = page.req_array("accounts")?;
+    if !page.req_bool("has_next")? {
+        return Ok(Following::End);
+    }
+    let cursor = page.req_str("cursor")?;
+    if cursor.is_empty() {
+        return Err(Refusal::MissingField { field: "cursor" });
+    }
+    Ok(Following::Cursor(cursor.to_owned()))
+}
+
 pub struct CoinbaseRestV3Projector {
+    /// The entry's channel without its parameters: the endpoint whose replies this reads.
+    channel: String,
     deduper: DeltaDeduper,
 }
 
 impl CoinbaseRestV3Projector {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn for_channel(channel: &str) -> Self {
+        Self {
+            channel: channel.to_owned(),
+            deduper: DeltaDeduper::default(),
+        }
     }
 }
 
@@ -1906,7 +1978,22 @@ impl FrameProjector for CoinbaseRestV3Projector {
         let mut graph_deltas = Vec::new();
         let mut next_cursor = None;
         let mut seq = SeqField::Unsequenced;
-        if let Ok(page) = coinbase_rest_v3::decode_products_page(bytes) {
+        if self.channel == COINBASE_ACCOUNTS_CHANNEL {
+            match coinbase_accounts_following(bytes) {
+                Ok(Following::End) => {}
+                Ok(Following::Cursor(cursor)) => {
+                    if request_target.is_empty() {
+                        seq = SeqField::Unreadable;
+                    } else {
+                        match target_with_query_updates(request_target, &[("cursor", cursor)]) {
+                            Ok(next) => next_cursor = Some(next),
+                            Err(_) => seq = SeqField::Unreadable,
+                        }
+                    }
+                }
+                Err(_) => seq = SeqField::Unreadable,
+            }
+        } else if let Ok(page) = coinbase_rest_v3::decode_products_page(bytes) {
             for prod in &page.products {
                 self.deduper.emit_subject_and_refs(
                     &prod.subject_keys,

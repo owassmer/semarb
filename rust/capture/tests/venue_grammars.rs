@@ -401,6 +401,52 @@ fn the_committed_plan_is_the_default_plan_and_reads_the_polymarket_us_account() 
         );
         assert!(entry.auth.is_some(), "{id} is signed");
     }
+    // Every entry of the plan is read-only, the accounts' among them.
+    for entry in &plan.entries {
+        assert!(
+            matches!(entry.authority, EntryAuthority::ReadOnly { .. }),
+            "{} is read-only",
+            entry.id
+        );
+    }
+    for id in [
+        "coinbase_rest_accounts",
+        "coinbase_rest_cfm_balance_summary",
+        "coinbase_rest_cfm_positions",
+        "coinbase_rest_transaction_summary",
+    ] {
+        assert!(plan.entries[at(id)].auth.is_some(), "{id} is signed");
+    }
+    assert_eq!(
+        plan.entries[at("sec_edgar_aapl_assets")]
+            .request_headers
+            .get("User-Agent")
+            .map(String::as_str),
+        Some("semarb owassmer1@gmail.com")
+    );
+    // The IBKR account entry opens with the session's start and its three reads.
+    let ibkr_account = &plan.entries[at("ibkr_tws_account")];
+    let mut ibkr_proj = projector_for_entry(ibkr_account).expect("ibkr account");
+    let opening = ibkr_proj
+        .encode_intent_batch(&ActIntent::Subscribe {
+            entry_id: ibkr_account.id.clone(),
+            subjects: Vec::new(),
+        })
+        .expect("encode the account's opening");
+    assert_eq!(opening.len(), 4);
+    assert!(opening
+        .iter()
+        .all(|(payload, _)| matches!(payload, OutboundPayload::TwsUnit(_))));
+    // An IBKR entry with another feed opens with the session's start alone.
+    let mut l1_proj = projector_for_entry(&plan.entries[at("ibkr_tws_l1")]).expect("ibkr l1");
+    let l1_opening = l1_proj
+        .encode_intent_batch(&ActIntent::Subscribe {
+            entry_id: "ibkr_tws_l1".to_owned(),
+            subjects: Vec::new(),
+        })
+        .expect("encode the opening");
+    assert_eq!(l1_opening.len(), 1);
+
     let history = &plan.entries[at("pmus_rest_portfolio_activities")];
     assert_eq!(history.form, StreamForm::PagedRead);
     assert_eq!(
@@ -847,6 +893,38 @@ fn all_registered_grammars_project_real_archived_venue_fixtures() {
             RootRule::Whole,
         );
         let mut proj = projector_for_entry(&entry).expect("coinbase rest v3");
+        // Coinbase's accounts page, as Coinbase sent it: `has_next` and a `cursor`. The page
+        // that says there is no next one is the last; a reply without `has_next` is not the
+        // page.
+        let accounts = load_fixture_json("coinbase/account/rest_accounts.json");
+        let accounts_cursor = accounts
+            .get("payload")
+            .and_then(|p| p.get("cursor"))
+            .and_then(Value::as_str)
+            .expect("the accounts page states its cursor");
+        let accounts_entry = entry_for(
+            capture::grammars::COINBASE_ACCOUNTS_CHANNEL,
+            TransportKind::Http1Tls,
+            StreamForm::PagedRead,
+            RootRule::Whole,
+        );
+        let mut accounts_proj = projector_for_entry(&accounts_entry).expect("coinbase accounts");
+        let accounts_target = "/api/v3/brokerage/accounts?limit=3";
+        let more = accounts_proj.project_response(accounts_target, &payload_bytes(&accounts));
+        assert_eq!(more.seq, SeqField::Unsequenced);
+        assert_eq!(
+            more.next_cursor,
+            Some(format!("{accounts_target}&cursor={accounts_cursor}"))
+        );
+        let done = accounts_proj.project_response(
+            accounts_target,
+            br#"{"accounts":[],"has_next":false,"cursor":"","size":0}"#,
+        );
+        assert_eq!(done.seq, SeqField::Unsequenced);
+        assert_eq!(done.next_cursor, None);
+        let not_it = accounts_proj.project_response(accounts_target, br#"{"accounts":[]}"#);
+        assert_eq!(not_it.seq, SeqField::Unreadable);
+
         let cde = load_fixture_json("coinbase/rest_product_cde_future.json");
         let p = proj.project_bytes(&payload_bytes(&cde));
         assert!(p.graph_deltas.iter().any(|d| matches!(

@@ -296,7 +296,7 @@
       "channel": "kalshi/trade-api/v2/markets",
       "form": "paged_read",
       "transport": "http1_tls",
-      "endpoint": "https://api.elections.kalshi.com/trade-api/v2/markets?limit=1000",
+      "endpoint": "https://api.elections.kalshi.com/trade-api/v2/markets?status=open&limit=1000",
       "connect_addr": "api.elections.kalshi.com:443",
       "server_name": "api.elections.kalshi.com",
       "allowance_key": "kalshi_rest",
@@ -1115,6 +1115,37 @@
       }
     },
     {
+      "id": "ibkr_tws_account",
+      "origin": "ibkr",
+      "channel": "ibkr/tws-api",
+      "form": "request_scoped_callbacks",
+      "transport": "tws_tcp",
+      "endpoint": "tws://127.0.0.1:4001",
+      "connect_addr": "127.0.0.1:4001",
+      "server_name": "127.0.0.1",
+      "allowance_key": "ibkr_tws_lines",
+      "authority": {
+        "mode": "read_only",
+        "account": "ibkr-read"
+      },
+      "root_rule": {
+        "kind": "whole"
+      },
+      "silence_timeout_ms": 60000,
+      "refresh_every_secs": null,
+      "max_subjects_per_connection": null,
+      "auth": null,
+      "feed": "account",
+      "initial_subjects": [],
+      "subscription_mode": "whole_channel",
+      "subprotocol": null,
+      "request_headers": {},
+      "grammar_params": {
+        "client_id": 13,
+        "version_range": "v226..228 +PACEAPI"
+      }
+    },
+    {
       "id": "forecastex_s3_catalog",
       "origin": "forecastex",
       "channel": "forecastex/public-s3",
@@ -1314,6 +1345,134 @@
       "grammar_params": {}
     },
     {
+      "id": "coinbase_rest_accounts",
+      "origin": "coinbase",
+      "channel": "coinbase/api/v3/brokerage/accounts",
+      "form": "paged_read",
+      "transport": "http1_tls",
+      "endpoint": "https://api.coinbase.com/api/v3/brokerage/accounts?limit=250",
+      "connect_addr": "api.coinbase.com:443",
+      "server_name": "api.coinbase.com",
+      "allowance_key": "coinbase_rest",
+      "authority": {
+        "mode": "read_only",
+        "account": "coinbase-read"
+      },
+      "root_rule": {
+        "kind": "whole"
+      },
+      "silence_timeout_ms": 30000,
+      "refresh_every_secs": 300,
+      "max_subjects_per_connection": null,
+      "auth": {
+        "scheme": "jwt_bearer",
+        "key_name_env": "COINBASE_API_NAME",
+        "private_key_env": "COINBASE_PRIVATE_KEY"
+      },
+      "feed": null,
+      "initial_subjects": [],
+      "subscription_mode": "whole_channel",
+      "subprotocol": null,
+      "request_headers": {},
+      "grammar_params": {}
+    },
+    {
+      "id": "coinbase_rest_cfm_balance_summary",
+      "origin": "coinbase",
+      "channel": "coinbase/api/v3/brokerage/cfm/balance_summary",
+      "form": "document",
+      "transport": "http1_tls",
+      "endpoint": "https://api.coinbase.com/api/v3/brokerage/cfm/balance_summary",
+      "connect_addr": "api.coinbase.com:443",
+      "server_name": "api.coinbase.com",
+      "allowance_key": "coinbase_rest",
+      "authority": {
+        "mode": "read_only",
+        "account": "coinbase-read"
+      },
+      "root_rule": {
+        "kind": "whole"
+      },
+      "silence_timeout_ms": 30000,
+      "refresh_every_secs": 60,
+      "max_subjects_per_connection": null,
+      "auth": {
+        "scheme": "jwt_bearer",
+        "key_name_env": "COINBASE_API_NAME",
+        "private_key_env": "COINBASE_PRIVATE_KEY"
+      },
+      "feed": null,
+      "initial_subjects": [],
+      "subscription_mode": "whole_channel",
+      "subprotocol": null,
+      "request_headers": {},
+      "grammar_params": {}
+    },
+    {
+      "id": "coinbase_rest_cfm_positions",
+      "origin": "coinbase",
+      "channel": "coinbase/api/v3/brokerage/cfm/positions",
+      "form": "document",
+      "transport": "http1_tls",
+      "endpoint": "https://api.coinbase.com/api/v3/brokerage/cfm/positions",
+      "connect_addr": "api.coinbase.com:443",
+      "server_name": "api.coinbase.com",
+      "allowance_key": "coinbase_rest",
+      "authority": {
+        "mode": "read_only",
+        "account": "coinbase-read"
+      },
+      "root_rule": {
+        "kind": "whole"
+      },
+      "silence_timeout_ms": 30000,
+      "refresh_every_secs": 60,
+      "max_subjects_per_connection": null,
+      "auth": {
+        "scheme": "jwt_bearer",
+        "key_name_env": "COINBASE_API_NAME",
+        "private_key_env": "COINBASE_PRIVATE_KEY"
+      },
+      "feed": null,
+      "initial_subjects": [],
+      "subscription_mode": "whole_channel",
+      "subprotocol": null,
+      "request_headers": {},
+      "grammar_params": {}
+    },
+    {
+      "id": "coinbase_rest_transaction_summary",
+      "origin": "coinbase",
+      "channel": "coinbase/api/v3/brokerage/transaction_summary",
+      "form": "document",
+      "transport": "http1_tls",
+      "endpoint": "https://api.coinbase.com/api/v3/brokerage/transaction_summary",
+      "connect_addr": "api.coinbase.com:443",
+      "server_name": "api.coinbase.com",
+      "allowance_key": "coinbase_rest",
+      "authority": {
+        "mode": "read_only",
+        "account": "coinbase-read"
+      },
+      "root_rule": {
+        "kind": "whole"
+      },
+      "silence_timeout_ms": 30000,
+      "refresh_every_secs": 3600,
+      "max_subjects_per_connection": null,
+      "auth": {
+        "scheme": "jwt_bearer",
+        "key_name_env": "COINBASE_API_NAME",
+        "private_key_env": "COINBASE_PRIVATE_KEY"
+      },
+      "feed": null,
+      "initial_subjects": [],
+      "subscription_mode": "whole_channel",
+      "subprotocol": null,
+      "request_headers": {},
+      "grammar_params": {}
+    },
+    {
       "id": "ntp_cloudflare",
       "origin": "time.cloudflare.com",
       "channel": "ntp/v4",
@@ -1398,6 +1557,36 @@
       "subprotocol": null,
       "request_headers": {
         "User-Agent": "semarb-capture"
+      },
+      "grammar_params": {}
+    },
+    {
+      "id": "sec_edgar_aapl_assets",
+      "origin": "sec_edgar",
+      "channel": "sec/edgar/xbrl/companyconcept/{cik}/{taxonomy}/{tag}",
+      "form": "document",
+      "transport": "http1_tls",
+      "endpoint": "https://data.sec.gov/api/xbrl/companyconcept/CIK0000320193/us-gaap/Assets.json",
+      "connect_addr": "data.sec.gov:443",
+      "server_name": "data.sec.gov",
+      "allowance_key": "public_catalog",
+      "authority": {
+        "mode": "read_only",
+        "account": "public"
+      },
+      "root_rule": {
+        "kind": "whole"
+      },
+      "silence_timeout_ms": 30000,
+      "refresh_every_secs": 86400,
+      "max_subjects_per_connection": null,
+      "auth": null,
+      "feed": null,
+      "initial_subjects": [],
+      "subscription_mode": "whole_channel",
+      "subprotocol": null,
+      "request_headers": {
+        "User-Agent": "semarb owassmer1@gmail.com"
       },
       "grammar_params": {}
     }

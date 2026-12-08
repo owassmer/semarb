@@ -1706,6 +1706,35 @@ pub fn default_plan() -> CapturePlan {
         request_headers: BTreeMap::new(),
         grammar_params: BTreeMap::new(),
     };
+    let coinbase_account_read =
+        |id: &str, channel: &str, target: &str, form: StreamForm, refresh_secs: u64| PlanEntry {
+            id: id.to_owned(),
+            origin: "coinbase".to_owned(),
+            channel: channel.to_owned(),
+            form,
+            transport: TransportKind::Http1Tls,
+            endpoint: format!("https://api.coinbase.com{target}"),
+            connect_addr: "api.coinbase.com:443".to_owned(),
+            server_name: "api.coinbase.com".to_owned(),
+            allowance_key: "coinbase_rest".to_owned(),
+            authority: EntryAuthority::ReadOnly {
+                account: "coinbase-read".to_owned(),
+            },
+            root_rule: RootRule::Whole,
+            silence_timeout_ms: 30_000,
+            refresh_every_secs: Some(refresh_secs),
+            max_subjects_per_connection: None,
+            auth: Some(AuthSpec::JwtBearer {
+                key_name_env: "COINBASE_API_NAME".to_owned(),
+                private_key_env: "COINBASE_PRIVATE_KEY".to_owned(),
+            }),
+            feed: None,
+            initial_subjects: Vec::new(),
+            subscription_mode: SubscriptionMode::WholeChannel,
+            subprotocol: None,
+            request_headers: BTreeMap::new(),
+            grammar_params: BTreeMap::new(),
+        };
     // A public source read with no key: one document, read again at its interval.
     let public_source = |id: &str,
                          origin: &str,
@@ -2014,7 +2043,9 @@ pub fn default_plan() -> CapturePlan {
                 channel: "kalshi/trade-api/v2/markets".to_owned(),
                 form: StreamForm::PagedRead,
                 transport: TransportKind::Http1Tls,
-                endpoint: "https://api.elections.kalshi.com/trade-api/v2/markets?limit=1000"
+                // The markets that are open: without `status`, the read returns every market
+                // Kalshi holds (886 pages and 3.8 GB on 8 December).
+                endpoint: "https://api.elections.kalshi.com/trade-api/v2/markets?status=open&limit=1000"
                     .to_owned(),
                 connect_addr: "api.elections.kalshi.com:443".to_owned(),
                 server_name: "api.elections.kalshi.com".to_owned(),
@@ -2311,6 +2342,39 @@ pub fn default_plan() -> CapturePlan {
                     ("depth_rows".to_owned(), serde_json::json!(10)),
                 ]),
             },
+            // The brokerage account as IBKR states it, read-only: the summary of the accounts
+            // the session manages, the positions and the executions.
+            PlanEntry {
+                id: "ibkr_tws_account".to_owned(),
+                origin: "ibkr".to_owned(),
+                channel: codec::ibkr_tws::GRAMMAR.to_owned(),
+                form: StreamForm::RequestScopedCallbacks,
+                transport: TransportKind::TwsTcp,
+                endpoint: "tws://127.0.0.1:4001".to_owned(),
+                connect_addr: "127.0.0.1:4001".to_owned(),
+                server_name: "127.0.0.1".to_owned(),
+                allowance_key: "ibkr_tws_lines".to_owned(),
+                authority: EntryAuthority::ReadOnly {
+                    account: "ibkr-read".to_owned(),
+                },
+                root_rule: RootRule::Whole,
+                silence_timeout_ms: 60_000,
+                refresh_every_secs: None,
+                max_subjects_per_connection: None,
+                auth: None,
+                feed: Some("account".to_owned()),
+                initial_subjects: Vec::new(),
+                subscription_mode: SubscriptionMode::WholeChannel,
+                subprotocol: None,
+                request_headers: BTreeMap::new(),
+                grammar_params: BTreeMap::from([
+                    ("client_id".to_owned(), serde_json::json!(13)),
+                    (
+                        "version_range".to_owned(),
+                        serde_json::json!("v226..228 +PACEAPI"),
+                    ),
+                ]),
+            },
             PlanEntry {
                 id: "forecastex_s3_catalog".to_owned(),
                 origin: "forecastex".to_owned(),
@@ -2495,6 +2559,35 @@ pub fn default_plan() -> CapturePlan {
                 request_headers: BTreeMap::new(),
                 grammar_params: BTreeMap::new(),
             },
+            // The Coinbase account as its keeper states it, read-only.
+            coinbase_account_read(
+                "coinbase_rest_accounts",
+                "coinbase/api/v3/brokerage/accounts",
+                "/api/v3/brokerage/accounts?limit=250",
+                StreamForm::PagedRead,
+                300,
+            ),
+            coinbase_account_read(
+                "coinbase_rest_cfm_balance_summary",
+                "coinbase/api/v3/brokerage/cfm/balance_summary",
+                "/api/v3/brokerage/cfm/balance_summary",
+                StreamForm::Document,
+                60,
+            ),
+            coinbase_account_read(
+                "coinbase_rest_cfm_positions",
+                "coinbase/api/v3/brokerage/cfm/positions",
+                "/api/v3/brokerage/cfm/positions",
+                StreamForm::Document,
+                60,
+            ),
+            coinbase_account_read(
+                "coinbase_rest_transaction_summary",
+                "coinbase/api/v3/brokerage/transaction_summary",
+                "/api/v3/brokerage/transaction_summary",
+                StreamForm::Document,
+                3_600,
+            ),
             // --- Time Authority (NTPv4) ---
             PlanEntry {
                 id: "ntp_cloudflare".to_owned(),
@@ -2538,6 +2631,21 @@ pub fn default_plan() -> CapturePlan {
                 "/publicAPI/v2/timeseries/data/CUSR0000SA0?latest=true",
                 3_600,
             ),
+            // SEC EDGAR asks each client to name itself and a contact (its fair-access rule).
+            PlanEntry {
+                request_headers: BTreeMap::from([(
+                    "User-Agent".to_owned(),
+                    "semarb owassmer1@gmail.com".to_owned(),
+                )]),
+                ..public_source(
+                    "sec_edgar_aapl_assets",
+                    "sec_edgar",
+                    "sec/edgar/xbrl/companyconcept/{cik}/{taxonomy}/{tag}",
+                    "data.sec.gov",
+                    "/api/xbrl/companyconcept/CIK0000320193/us-gaap/Assets.json",
+                    86_400,
+                )
+            },
         ],
     }
 }
