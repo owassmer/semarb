@@ -212,7 +212,13 @@ fn a_record_with_no_place_ends_the_thread_that_handed_it_over_and_the_tape_goes_
     let consumer = thread::spawn(move || feed.map(|record| (*record).clone()).collect::<Vec<_>>());
     let receipt = tape.receipt();
     let stream = receipt
-        .open("origin", "ws", "a test's transport", "wss://example", clock())
+        .open(
+            "origin",
+            "ws",
+            "a test's transport",
+            "wss://example",
+            clock(),
+        )
         .unwrap();
     // A frame whose bytes alone fill an item. They are counted and never touched.
     let handed = {
@@ -291,16 +297,15 @@ fn a_statement_stated_synced_is_on_the_tape_when_the_call_returns() {
     let (records, _) = read(&directory);
     assert_eq!(records.len(), 3);
     assert!(matches!(&records[2].what, What::Stated { channel, .. } if channel == "tie"));
-    // The record's stamp is the appender's reading as it took its place, and the drive
-    // confirmed it by the second reading.
-    assert_eq!(records[2].at, synced.placed());
-    assert!(synced.durable_by().monotonic_ns >= synced.placed().monotonic_ns);
     // It is the witness of that record of this tape, and of no other record or tape.
     assert!(synced.witnesses(&receipt, Seq(2)));
     assert!(!synced.witnesses(&receipt, Seq(1)));
     let elsewhere = scratch("state-synced-elsewhere");
     let (other, _) = receipt::open(&elsewhere, &slow, run(), clock.clone()).unwrap();
-    other.receipt().state("before", Vec::new(), clock()).unwrap();
+    other
+        .receipt()
+        .state("before", Vec::new(), clock())
+        .unwrap();
     assert!(!synced.witnesses(&other.receipt(), Seq(2)));
     other.close().unwrap();
     tape.close().unwrap();
@@ -335,6 +340,11 @@ fn a_synced_statement_is_stamped_when_it_takes_its_place() {
     tape.close().unwrap();
     consumer.join().unwrap();
     let (records, _) = read(&directory);
+    let tie = records
+        .iter()
+        .find(|record| record.seq == synced.record())
+        .expect("the witnessed record is on the tape");
+    assert!(matches!(&tie.what, What::Stated { channel, .. } if channel == "tie"));
     let held = records
         .iter()
         .rev()
@@ -350,7 +360,7 @@ fn a_synced_statement_is_stamped_when_it_takes_its_place() {
         .expect("the tie waited for room, and the tape says so");
     assert!(held > asked.monotonic_ns);
     assert!(
-        synced.placed().monotonic_ns >= held,
+        tie.at.monotonic_ns >= held,
         "the tie is stamped before the wait it waited"
     );
     fs::remove_dir_all(&directory).unwrap();
@@ -372,13 +382,38 @@ fn a_hold_is_its_four_instants_and_nothing_else() {
     let bytes = held.bytes();
     assert_eq!(bytes.len(), 32);
     assert_eq!(Held::of(&bytes), Ok(held));
-    assert_eq!(
-        Held::of(&bytes[..31]),
-        Err(tape::encoding::Fault::Short)
-    );
+    assert_eq!(Held::of(&bytes[..31]), Err(tape::encoding::Fault::Short));
     let mut longer = bytes.clone();
     longer.push(0);
     assert_eq!(Held::of(&longer), Err(tape::encoding::Fault::Long));
+    assert_eq!(held.waited_ns(), 2);
+    // A hold that went on, by the monotonic clock, before it began is no hold. The wall clock
+    // may run back during a wait, and a hold that waited no time at all is one.
+    let backward = Held {
+        from: held.to,
+        to: held.from,
+    };
+    assert_eq!(
+        Held::of(&backward.bytes()),
+        Err(tape::encoding::Fault::Order)
+    );
+    let instant = Held {
+        from: held.from,
+        to: held.from,
+    };
+    assert_eq!(Held::of(&instant.bytes()), Ok(instant));
+    assert_eq!(instant.waited_ns(), 0);
+    let wall_set_back = Held {
+        from: Stamp {
+            wall_ns: 9,
+            monotonic_ns: 2,
+        },
+        to: Stamp {
+            wall_ns: 1,
+            monotonic_ns: 4,
+        },
+    };
+    assert_eq!(Held::of(&wall_set_back.bytes()), Ok(wall_set_back));
 }
 
 #[test]

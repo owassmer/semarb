@@ -9,7 +9,14 @@
 //! - **The boot** is the identifier the kernel gives each boot: `kern.bootsessionuuid` on
 //!   macOS, `/proc/sys/kernel/random/boot_id` on Linux.
 //! - **The binary** is the SHA-256 of this process's executable.
-//! - **The monotonic clock** is `CLOCK_MONOTONIC`, as `clock_gettime` names it.
+//! - **The monotonic clock** is the host's continuous clock: one that is never set and goes on
+//!   counting while the host sleeps, so a deadline read on it is a deadline of the world and two
+//!   of its readings in one boot are compared exactly. On macOS that is `CLOCK_MONOTONIC_RAW`,
+//!   `mach_continuous_time` in Apple's Libc. Its `CLOCK_MONOTONIC` is the wall clock less the
+//!   boot's instant (`gettimeofday` minus `mach_boottime_usec`), read to the microsecond, and
+//!   holds still across a setting of the time only by the kernel's bookkeeping of the boot's
+//!   instant. On Linux it is `CLOCK_BOOTTIME`: `CLOCK_MONOTONIC_RAW` stops while the host is
+//!   suspended. Each is named by the name `clock_gettime` gives it.
 
 use std::env;
 use std::fs;
@@ -19,19 +26,56 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::record::{Digest, Run, Stamp};
 
 /// The monotonic clock this process stamps with, by the name `clock_gettime` gives it.
-pub const MONOTONIC_CLOCK: &str = "CLOCK_MONOTONIC";
+#[cfg(target_os = "macos")]
+pub const MONOTONIC_CLOCK: &str = "CLOCK_MONOTONIC_RAW";
+
+/// The monotonic clock this process stamps with, by the name `clock_gettime` gives it.
+#[cfg(target_os = "linux")]
+pub const MONOTONIC_CLOCK: &str = "CLOCK_BOOTTIME";
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+compile_error!("the host's continuous clock is read on macOS and on Linux");
+
+/// A reading of a clock in whole seconds and the nanoseconds past them, as nanoseconds.
+fn nanoseconds(seconds: i64, part: i64) -> u64 {
+    let seconds = u64::try_from(seconds).expect("a monotonic clock counts up from 0");
+    let part = u64::try_from(part).expect("a part of a second is not negative");
+    seconds * 1_000_000_000 + part
+}
+
+/// Nanoseconds on the host's continuous clock.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code, reason = "rustix names no CLOCK_MONOTONIC_RAW on macOS")]
+fn continuous_ns() -> u64 {
+    let mut read = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `clock_gettime` writes one `timespec` through the pointer it is given, which is
+    // to `read`, a `timespec` this function holds, and it reads nothing of this process.
+    let failed = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut read) };
+    assert_eq!(
+        failed, 0,
+        "macOS has read CLOCK_MONOTONIC_RAW since 10.12, and this host did not"
+    );
+    nanoseconds(read.tv_sec, read.tv_nsec)
+}
+
+/// Nanoseconds on the host's continuous clock.
+#[cfg(target_os = "linux")]
+fn continuous_ns() -> u64 {
+    let read = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    nanoseconds(read.tv_sec, read.tv_nsec)
+}
 
 /// This moment on the host's two clocks.
 pub fn now() -> Stamp {
     let wall = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("the wall clock is after 1970");
-    let monotonic = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-    let seconds = u64::try_from(monotonic.tv_sec).expect("a monotonic clock counts up from 0");
-    let nanoseconds = u64::try_from(monotonic.tv_nsec).expect("a part of a second is not negative");
     Stamp {
         wall_ns: u64::try_from(wall.as_nanos()).expect("a year before 2554"),
-        monotonic_ns: seconds * 1_000_000_000 + nanoseconds,
+        monotonic_ns: continuous_ns(),
     }
 }
 
@@ -134,5 +178,18 @@ mod tests {
         assert!(!stated.host.is_empty() && !stated.boot.is_empty());
         assert_ne!(stated.host, stated.boot);
         assert_eq!(run().unwrap(), stated);
+    }
+
+    /// The monotonic clock is read to the nanosecond, never back, and is not macOS's
+    /// `CLOCK_MONOTONIC`, whose every reading is a whole microsecond: among a thousand readings
+    /// one is not.
+    #[test]
+    fn the_monotonic_clock_is_read_to_the_nanosecond_and_never_back() {
+        let readings: Vec<u64> = (0..1_000).map(|_| now().monotonic_ns).collect();
+        assert!(readings.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert!(
+            readings.iter().any(|reading| reading % 1_000 != 0),
+            "every reading is a whole microsecond"
+        );
     }
 }

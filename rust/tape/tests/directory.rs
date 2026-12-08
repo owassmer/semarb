@@ -342,6 +342,52 @@ fn a_record_is_delivered_with_the_stream_it_is_on_where_it_stands() {
     fs::remove_dir_all(&directory).unwrap();
 }
 
+/// A reader delivers each record with the writer whose clocks stamped it: a beginning's own
+/// writer; a stop's sayer, which is the next writer where the one before did not say it stopped,
+/// and a writer itself where it does; and otherwise the writer the record names or that holds the
+/// stream it is on.
+#[test]
+fn a_record_is_delivered_with_the_writer_whose_clocks_stamped_it() {
+    let directory = scratch("writers");
+    let mut appender = Appender::open(&directory, 3, 1 << 30).unwrap();
+    let first = begin(&mut appender, 1, stamp(0));
+    let stream = StreamId(
+        appender
+            .append(stamp(1), &What::Opened(opened(first)))
+            .unwrap(),
+    );
+    let received = What::Received {
+        stream,
+        frame: frame(2),
+    };
+    appender.append(stamp(2), &received).unwrap();
+    appender.append(stamp(3), &stated(first, 3)).unwrap();
+    // The first writer closes its segment without saying it stopped.
+    appender.close(stamp(4)).unwrap();
+    let mut appender = Appender::open(&directory, 3, 1 << 30).unwrap();
+    let second = begin(&mut appender, 2, stamp(5));
+    appender.append(stamp(6), &stated(second, 6)).unwrap();
+    let stopped = What::Stopped {
+        run: second,
+        by: second,
+    };
+    appender.append(stamp(7), &stopped).unwrap();
+    appender.close(stamp(8)).unwrap();
+    let mut reader = Reader::open(&directory);
+    let mut writers = Vec::new();
+    loop {
+        match reader.next_delivered().unwrap() {
+            Delivery::Record(given) => writers.push(given.writer.process),
+            Delivery::Marked { .. } => {}
+            Delivery::End(_) => break,
+        }
+    }
+    // The first writer's beginning, opening, frame and statement; the second's beginning, its
+    // word that the first stopped, its statement and its own stop.
+    assert_eq!(writers, [1, 1, 1, 1, 2, 2, 2, 2]);
+    fs::remove_dir_all(&directory).unwrap();
+}
+
 #[test]
 fn a_reader_follows_the_tape_as_it_is_written_and_from_one_writer_to_the_next() {
     let directory = scratch("follow");

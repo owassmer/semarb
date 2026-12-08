@@ -6,11 +6,26 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-# The plain fsync, which the standard library does not offer on macOS, and the monotonic clock
-# by the name `clock_gettime` gives it.
+# The plain fsync, which the standard library does not offer on macOS, and on Linux the host's
+# continuous clock, `CLOCK_BOOTTIME`, by the name `clock_gettime` gives it.
 rustix = { version = "1", features = ["fs", "time"] }
 sha2 = "0.11"
 zstd = "0.14"
 
-[lints]
-workspace = true
+# On macOS the host's continuous clock is `CLOCK_MONOTONIC_RAW`, which rustix does not name
+# there: `this_run` reads it through `clock_gettime` itself.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+# The workspace's table (`rust/Cargo.toml`) but for one thing. Reading the continuous clock on
+# macOS is one call that is not safe Rust, so `unsafe_code` is denied, which lets that one
+# function allow it, and not forbidden, which would let nothing. No other item of this crate
+# allows it.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+wildcard_enum_match_arm = "deny"
+match_wildcard_for_single_variants = "deny"
+as_conversions = "deny"
+disallowed_methods = "deny"

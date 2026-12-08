@@ -52,9 +52,9 @@ use std::time::{Duration, Instant};
 
 use crate::directory::{self, Appender};
 use crate::encoding::Fault;
+use crate::record::{Cut, Frame, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What, Why};
 use crate::segment;
 use crate::submission::Submissions;
-use crate::record::{Cut, Frame, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What, Why};
 
 /// The channel of a hold, the tape's own: each statement on it is a [`Held`].
 pub const HELD: &str = "tape/held";
@@ -82,7 +82,9 @@ impl Held {
         bytes
     }
 
-    /// The hold a statement's bytes state, where they are one hold's whole.
+    /// The hold a statement's bytes state, where they are one hold's whole: its four instants,
+    /// the monotonic one at which it went on no earlier than the one at which it began. The wall
+    /// clock may be set back during a wait; the monotonic clock is never set.
     pub fn of(bytes: &[u8]) -> Result<Held, Fault> {
         let Ok(instants) = <&[u8; 32]>::try_from(bytes) else {
             return Err(if bytes.len() < 32 {
@@ -96,7 +98,7 @@ impl Held {
             word.copy_from_slice(&instants[place..place + 8]);
             u64::from_le_bytes(word)
         };
-        Ok(Held {
+        let held = Held {
             from: Stamp {
                 wall_ns: at(0),
                 monotonic_ns: at(8),
@@ -105,7 +107,19 @@ impl Held {
                 wall_ns: at(16),
                 monotonic_ns: at(24),
             },
-        })
+        };
+        if held.to.monotonic_ns < held.from.monotonic_ns {
+            return Err(Fault::Order);
+        }
+        Ok(held)
+    }
+
+    /// How long the hand-over waited, in nanoseconds on the monotonic clock.
+    pub fn waited_ns(&self) -> u64 {
+        self.to
+            .monotonic_ns
+            .checked_sub(self.from.monotonic_ns)
+            .expect("a hold of its form ends no earlier than it begins")
     }
 }
 
@@ -134,32 +148,18 @@ pub type Clock = Arc<dyn Fn() -> Stamp + Send + Sync>;
 /// [`Receipt::state_synced`] makes one, once for its record, and only to the writer that handed
 /// the record over. It is neither copied nor cloned, so whatever holds it holds the one witness
 /// of that record, and spends it by taking it by value. It is bound to the tape that made it and
-/// to its record, and it says when the record became durable, between two readings of the
-/// appender's own: when the record took its place, and after the drive confirmed it.
+/// to its record. When the record happened is the record's own stamp, the appender's reading as
+/// it took its place.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Synced {
     tape: u64,
     record: Seq,
-    placed: Stamp,
-    durable_by: Stamp,
 }
 
 impl Synced {
     /// The record it is the witness of.
     pub fn record(&self) -> Seq {
         self.record
-    }
-
-    /// The instant the record took its place, read by the appender as it did: the record's own
-    /// stamp, and the earliest it can have been with the drive.
-    pub fn placed(&self) -> Stamp {
-        self.placed
-    }
-
-    /// An instant the appender read after the drive confirmed the record: by then it was
-    /// durable.
-    pub fn durable_by(&self) -> Stamp {
-        self.durable_by
     }
 
     /// Whether this is the witness of that record of the tape this receipt is the way in to.
@@ -323,11 +323,10 @@ impl Shared {
 
     fn hand(&self, run: RunId, at: Stamp, what: What) -> Result<Seq, Shut> {
         self.hand_when(run, When::At(at), what)
-            .map(|(seq, _)| seq)
     }
 
-    /// Hand a record over, stamped as `when` says, and give its place and its stamp.
-    fn hand_when(&self, run: RunId, when: When, what: What) -> Result<(Seq, Stamp), Shut> {
+    /// Hand a record over, stamped as `when` says, and give its place.
+    fn hand_when(&self, run: RunId, when: When, what: What) -> Result<Seq, Shut> {
         // A record with no place in a segment would stop the writer, and the tape with it,
         // after its consumers had been fed it. No caller hands one over, so one that does has a
         // defect, which ends the caller's thread here, before the record takes a place.
@@ -368,7 +367,7 @@ impl Shared {
             When::At(at) => at,
             When::Placed => (self.clock)(),
         };
-        self.place(&mut order, at, what).map(|seq| (seq, at))
+        self.place(&mut order, at, what)
     }
 }
 
@@ -437,25 +436,21 @@ impl Receipt {
     }
 
     /// The writer states something of its own, on one of its own channels, and returns once the
-    /// record is with the drive: what the one sender states before an act's bytes leave.
-    /// The record is stamped by the appender as it takes its place, and the witness carries that
-    /// reading and one taken after the drive confirmed the record, between which it became
-    /// durable.
+    /// record is with the drive: what the one sender states before an act's bytes leave. The
+    /// record is stamped by the appender as it takes its place, after any wait for room, so its
+    /// stamp says when the commitment happened and not when its caller asked.
     pub fn state_synced(&self, channel: &str, bytes: Vec<u8>) -> Result<Synced, Shut> {
         let stated = What::Stated {
             run: self.run,
             channel: channel.to_owned(),
             bytes,
         };
-        let (record, placed) = self.shared.hand_when(self.run, When::Placed, stated)?;
+        let record = self.shared.hand_when(self.run, When::Placed, stated)?;
         // Every record handed over before the sync is with the drive when it returns.
         self.sync()?;
-        let durable_by = (self.shared.clock)();
         Ok(Synced {
             tape: self.shared.tape,
             record,
-            placed,
-            durable_by,
         })
     }
 

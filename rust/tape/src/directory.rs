@@ -383,8 +383,8 @@ pub enum Next {
 }
 
 /// A record a reader gave, with the stream it is on as that stream was open at the record's
-/// place. Only a reader makes one, so whatever holds one holds a record of the tape as it was
-/// written, under a mark that matched.
+/// place, and the writer whose clocks stamped it. Only a reader makes one, so whatever holds one
+/// holds a record of the tape as it was written, under a mark that matched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Delivered {
@@ -392,9 +392,18 @@ pub struct Delivered {
     /// The stream a frame or an end is on, or the one an opening opens. None for a writer's
     /// beginning, its stop and its statements, which are on no stream.
     pub stream: Option<Opened>,
+    /// The writer whose clocks the record's stamp is on: of a beginning, the writer that
+    /// began; of a stop, the writer that says so; of anything else, the writer it names or that
+    /// holds the stream it is on.
+    pub writer: Run,
 }
 
 /// What a reader delivers next.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one of these is made for a record and taken apart at once by the caller; a box \
+              would add an allocation to every record delivered"
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Delivery {
     Record(Delivered),
@@ -417,6 +426,59 @@ fn stream_at(live: &Live, what: &What) -> Option<Opened> {
         }
         What::Began(_) | What::Stopped { .. } | What::Stated { .. } => None,
     }
+}
+
+/// The writer whose clocks stamp a record, where `live` is what is live at its place. None where
+/// the record names a writer that is not live or a stream that is not open.
+fn writer_at(live: &Live, what: &What) -> Option<Run> {
+    match what {
+        What::Began(run) => Some(run.clone()),
+        What::Stopped { by, .. } => live.runs.get(by).cloned(),
+        What::Opened(opened) => live.runs.get(&opened.run).cloned(),
+        What::Received { stream, .. } | What::Sent { stream, .. } | What::Ended { stream, .. } => {
+            let opened = live.streams.get(stream)?;
+            live.runs.get(&opened.run).cloned()
+        }
+        What::Stated { run, .. } => live.runs.get(run).cloned(),
+    }
+}
+
+/// What a reader takes of a record's place, before it takes the record in: an end takes its
+/// stream away, and a stop its writer.
+trait AtPlace: Sized {
+    /// What is taken where `live` is what is live at the record's place. None where the record
+    /// names a writer that is not live or a stream that is not open.
+    fn at(live: &Live, what: &What) -> Option<Self>;
+}
+
+/// A record given alone.
+impl AtPlace for () {
+    fn at(_live: &Live, _what: &What) -> Option<()> {
+        Some(())
+    }
+}
+
+/// The stream a record is on and its writer.
+struct Place {
+    stream: Option<Opened>,
+    writer: Run,
+}
+
+impl AtPlace for Place {
+    fn at(live: &Live, what: &What) -> Option<Place> {
+        Some(Place {
+            stream: stream_at(live, what),
+            writer: writer_at(live, what)?,
+        })
+    }
+}
+
+/// What reading on comes to: a record, with what was taken of its place; a mark that matched;
+/// or where the tape stops for now.
+enum Item<A> {
+    Record(Record, A),
+    Marked { cut: Cut, written: Stamp },
+    End(End),
 }
 
 /// Where the tape stops for now, and how its last segment's bytes stand.
@@ -556,30 +618,39 @@ impl Reader {
     /// The next record or matched mark, or where the tape stops for now. After a fault every
     /// call says that there was one.
     pub fn next_item(&mut self) -> Result<Next, Error> {
-        self.step(false).map(|(next, _)| next)
-    }
-
-    /// What `next_item` gives, with each record delivered beside the stream it is on as that
-    /// stream was open at the record's place: what intake takes.
-    pub fn next_delivered(&mut self) -> Result<Delivery, Error> {
-        self.step(true).map(|(next, stream)| match next {
-            Next::Record(record) => Delivery::Record(Delivered { record, stream }),
-            Next::Marked { cut, written } => Delivery::Marked { cut, written },
-            Next::End(end) => Delivery::End(end),
+        self.step::<()>().map(|item| match item {
+            Item::Record(record, ()) => Next::Record(record),
+            Item::Marked { cut, written } => Next::Marked { cut, written },
+            Item::End(end) => Next::End(end),
         })
     }
 
-    /// The next item, and, where `streams` is asked for and the item is a record, its stream.
-    fn step(&mut self, streams: bool) -> Result<(Next, Option<Opened>), Error> {
+    /// What `next_item` gives, with each record delivered beside the stream it is on as that
+    /// stream was open at the record's place, and the writer whose clocks stamped it: what
+    /// intake takes.
+    pub fn next_delivered(&mut self) -> Result<Delivery, Error> {
+        self.step::<Place>().map(|item| match item {
+            Item::Record(record, Place { stream, writer }) => Delivery::Record(Delivered {
+                record,
+                stream,
+                writer,
+            }),
+            Item::Marked { cut, written } => Delivery::Marked { cut, written },
+            Item::End(end) => Delivery::End(end),
+        })
+    }
+
+    /// The next item, with what is taken of a record's place.
+    fn step<A: AtPlace>(&mut self) -> Result<Item<A>, Error> {
         if self.faulted {
             return Err(Error::AfterFault);
         }
-        let next = self.read_on(streams);
+        let next = self.read_on::<A>();
         self.faulted = next.is_err();
         next
     }
 
-    fn read_on(&mut self, streams: bool) -> Result<(Next, Option<Opened>), Error> {
+    fn read_on<A: AtPlace>(&mut self) -> Result<Item<A>, Error> {
         loop {
             let Some(mut current) = self.current.take() else {
                 let found = segments(&self.directory).map_err(Error::Io)?;
@@ -590,8 +661,8 @@ impl Reader {
                         Some(cut) if found.iter().any(|(later, _)| *later > cut.next) => {
                             Err(Error::Gap { at: cut.next })
                         }
-                        Some(cut) => Ok((Next::End(End::Closed(cut)), None)),
-                        None => Ok((Next::End(End::Closed(Cut::empty())), None)),
+                        Some(cut) => Ok(Item::End(End::Closed(cut))),
+                        None => Ok(Item::End(End::Closed(Cut::empty()))),
                     };
                 };
                 let name = name_of(first);
@@ -608,7 +679,7 @@ impl Reader {
                             return Err(Error::Gap { at: first });
                         }
                         // Its writer has created the file and written nothing whole to it yet.
-                        return Ok((Next::End(End::Open(self.stands(first))), None));
+                        return Ok(Item::End(End::Open(self.stands(first))));
                     }
                     Opening::Segment(unmarked) => {
                         self.current = Some(Current {
@@ -635,7 +706,7 @@ impl Reader {
                             current.state = State::Unmarked(unmarked);
                             let first = current.first;
                             if !self.ran_out(current)? {
-                                return Ok((Next::End(End::Open(self.stands(first))), None));
+                                return Ok(Item::End(End::Open(self.stands(first))));
                             }
                         }
                         First::Marked(header, reader) => {
@@ -669,27 +740,29 @@ impl Reader {
                         segment::Next::Record(record) => {
                             current.asked_again = false;
                             self.current = Some(current);
-                            let given = record.seq >= self.from;
-                            // The stream is read before the record is taken: an end takes its
-                            // stream away.
-                            let stream = if streams && given {
-                                stream_at(&self.live, &record.what)
-                            } else {
-                                None
+                            let unlawful = Error::Unlawful { seq: record.seq };
+                            if record.seq < self.from {
+                                if !self.live.take(record.seq, &record.what) {
+                                    return Err(unlawful);
+                                }
+                                continue;
+                            }
+                            // What is taken of the record's place is read before the record is
+                            // taken in.
+                            let Some(at) = A::at(&self.live, &record.what) else {
+                                return Err(unlawful);
                             };
                             if !self.live.take(record.seq, &record.what) {
-                                return Err(Error::Unlawful { seq: record.seq });
+                                return Err(unlawful);
                             }
-                            if given {
-                                return Ok((Next::Record(record), stream));
-                            }
+                            return Ok(Item::Record(record, at));
                         }
                         segment::Next::Marked { cut, written } => {
                             current.asked_again = false;
                             self.current = Some(current);
                             self.at = Some(cut);
                             if cut.next > self.from {
-                                return Ok((Next::Marked { cut, written }, None));
+                                return Ok(Item::Marked { cut, written });
                             }
                         }
                         // The reader goes on to the segment that continues from its cut.
@@ -697,7 +770,7 @@ impl Reader {
                         segment::Next::End(segment::End::Open(_)) => {
                             let first = current.first;
                             if !self.ran_out(current)? {
-                                return Ok((Next::End(End::Open(self.stands(first))), None));
+                                return Ok(Item::End(End::Open(self.stands(first))));
                             }
                         }
                     }

@@ -26,6 +26,9 @@ pub enum Fault {
     Tables,
     /// A record's number would pass 2^64 - 1.
     Number,
+    /// Two instants the form states in their order are out of it: a hold that ends, on the
+    /// monotonic clock, before it began.
+    Order,
 }
 
 /// Where a form is written: as its bytes, or only counted. Each form is stated once, by the

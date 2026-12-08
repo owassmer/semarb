@@ -7,13 +7,15 @@
 //! - `encoding`: how the tape writes a number, a string and a digest as bytes.
 //! - `segment`: one file of the tape, written and read.
 //! - `directory`: the tape as a directory of segments: its one appender, and its reader, which
-//!   delivers each record with the stream it is on (`Delivered`).
+//!   delivers each record with the stream it is on and the writer whose clocks stamped it
+//!   (`Delivered`).
 //! - `receipt`: the one way a record enters the tape as it happens, from any thread; the feed of
 //!   them; and a statement that is with the drive before an act's bytes leave (`Synced`).
 //! - `gate`: the right to put an act's bytes on the wire, which the transport that writes spends
 //!   in one of its two uses, an attempt or a withhold.
 //! - `submission`: the statements other processes on the host hand the tape's one appender.
-//! - `this_run`: what the process that writes the tape states of itself, and its clocks.
+//! - `this_run`: what the process that writes the tape states of itself, and its clocks: the
+//!   wall clock, and the host's continuous clock, which is never set and counts through sleep.
 
 mod compressed;
 pub mod directory;
