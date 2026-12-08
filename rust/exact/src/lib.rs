@@ -46,3 +46,4 @@ pub mod schema;
 pub mod text;
 pub mod tree;
 pub mod unit;
+pub mod view;

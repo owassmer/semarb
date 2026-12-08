@@ -65,6 +65,7 @@ use crate::text::Text;
 use crate::tree::{Node, Segment};
 
 /// The frames a description is of, and that a record is one of.
+#[derive(Clone)]
 pub enum Flow {
     /// What an origin sent on the streams of that origin and channel, each by the bytes the
     /// tape's `opened` record states.
@@ -95,23 +96,47 @@ pub enum Projected {
     NotOfItsGrammar,
 }
 
+/// How a record's writer came by it. A writer at receipt wrote the record as the bytes came,
+/// so the record's place on the tape is when the desk had it. An imported writer's records
+/// were written by another process at another time, and the desk had them when its importer
+/// says so and not before.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Taken {
+    AtReceipt,
+    Imported,
+}
+
 /// A record that arrived: its position on the tape, which is the number of records before it;
-/// the frames it is one of; and what its codec made of its bytes.
+/// the frames it is one of; how its writer came by it; and what its codec made of its bytes.
 pub struct Arrived {
     position: Mag,
     flow: Flow,
+    taken: Taken,
     frame: Projected,
 }
 
 impl Arrived {
     /// A record the tape's reader delivered, with what the codec of its channel made of its
     /// bytes. An `Arrived` is made in no other way.
-    pub fn from_delivered(position: Mag, flow: Flow, frame: Projected) -> Arrived {
+    pub fn from_delivered(position: Mag, flow: Flow, taken: Taken, frame: Projected) -> Arrived {
         Arrived {
             position,
             flow,
+            taken,
             frame,
         }
+    }
+
+    pub fn position(&self) -> &Mag {
+        &self.position
+    }
+
+    pub fn flow(&self) -> &Flow {
+        &self.flow
+    }
+
+    pub fn taken(&self) -> Taken {
+        self.taken
     }
 }
 
@@ -871,7 +896,7 @@ mod tests {
 
     use super::{
         establishes, in_force, Arrived, Assertion, Channel, Descriptions, Establishes, Flow,
-        Projected, Reading,
+        Projected, Reading, Taken,
     };
     use crate::amount::ScalarExpr;
     use crate::decimal::Exponents;
@@ -1073,7 +1098,7 @@ mod tests {
 
     /// The record at position 41 of the tape, received from the venue on a channel.
     fn arrived(name: &str, frame: Projected) -> Arrived {
-        Arrived::from_delivered(Mag::from_u64(41), received(name), frame)
+        Arrived::from_delivered(Mag::from_u64(41), received(name), Taken::AtReceipt, frame)
     }
 
     fn tree(members: Vec<(&str, Node)>) -> Projected {
@@ -1194,13 +1219,22 @@ mod tests {
     #[test]
     fn a_description_is_of_one_flow() {
         let set = closed();
-        let as_sent = Arrived::from_delivered(Mag::from_u64(42), sent("levels"), tree(a_level()));
+        let as_sent = Arrived::from_delivered(
+            Mag::from_u64(42),
+            sent("levels"),
+            Taken::AtReceipt,
+            tree(a_level()),
+        );
         assert!(matches!(
             not_as_described(&set, as_sent),
             (Reading::Channel, 0)
         ));
-        let as_stated =
-            Arrived::from_delivered(Mag::from_u64(43), stated("levels"), tree(a_level()));
+        let as_stated = Arrived::from_delivered(
+            Mag::from_u64(43),
+            stated("levels"),
+            Taken::AtReceipt,
+            tree(a_level()),
+        );
         assert!(matches!(
             not_as_described(&set, as_stated),
             (Reading::Channel, 0)
@@ -1221,8 +1255,12 @@ mod tests {
             vec![typed()],
         )
         .expect("the descriptions are a set");
-        let as_stated =
-            Arrived::from_delivered(Mag::from_u64(44), stated("levels"), tree(a_level()));
+        let as_stated = Arrived::from_delivered(
+            Mag::from_u64(44),
+            stated("levels"),
+            Taken::AtReceipt,
+            tree(a_level()),
+        );
         let assertion = the_one(&each, as_stated);
         assert_eq!(assertion.party().id().code(), b"the desk");
     }
