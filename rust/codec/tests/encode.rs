@@ -1,0 +1,507 @@
+//! Every act the catalog describes, written by `codec::encode` and read back by `codec::framing`
+//! from the bytes its transport puts on the tape, is the act, and is as its row describes.
+//!
+//! The acts are made from the rows of `rows/compiled/full.json`, the catalog the desk reads. For
+//! each flow of what the desk sends, and each row its telling leads to, the witness holds every
+//! member the row states (each one that may be left out too), the first token of each table, the
+//! token the channel's telling gives the row at each place it tells by, and, where a place holds
+//! no token of a table, a value that needs every escape the writers know: a text with a space, a
+//! slash, `?`, `&`, `=`, `#`, `%`, a quote, a backslash and a letter outside ASCII; the numeral 1,
+//! written as the place states; and `true`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use codec::encode::{self, Unit};
+use codec::framing::{Read, Stream};
+use codec::rows_description::LoadedCatalog;
+use codec::transport;
+use codec::tree::{member, node_number_bytes, node_text, parse_json_node, same_tree};
+use exact::evidence::{Arrived, Establishes, Flow, Projected, Reading, Stamp};
+use exact::num::Mag;
+use exact::opt::Opt;
+use exact::text::Text;
+use exact::tree::{Node, Segment};
+use serde_json::Value;
+
+/// A text that needs every escape: the URI's reserved characters, `%`, the space, JSON's quote
+/// and backslash, and a letter outside ASCII.
+const STRESS: &str = "a b/c?d&e=f#g%h\"i\\j\u{e9}";
+
+/// The record a sent unit's first part is given here.
+const RECORD: u64 = 1;
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// The catalog the desk reads, loaded, and as JSON for its shapes and tellings.
+fn full() -> (LoadedCatalog, Value) {
+    let path = root().join("rows/compiled/full.json");
+    let bytes = fs::read(&path).expect("rows/compiled/full.json is in the tree");
+    let loaded = match LoadedCatalog::from_json_bytes(&bytes) {
+        Ok(loaded) => loaded,
+        Err(err) => panic!("{} is not in force: {err}", path.display()),
+    };
+    let json: Value = serde_json::from_slice(&bytes).expect("the catalog is JSON");
+    (loaded, json)
+}
+
+/// A place in a tree, as a telling states it: each step a key, or an item's position.
+type Place = Vec<String>;
+
+/// The places a channel's telling tells by on the way to `row`, each with its token.
+fn routes(
+    telling: &Value,
+    row: &str,
+    so_far: &[(Place, Value)],
+    found: &mut Vec<Vec<(Place, Value)>>,
+) {
+    match telling["kind"].as_str() {
+        Some("row") => {
+            if telling["row"].as_str() == Some(row) {
+                found.push(so_far.to_vec());
+            }
+        }
+        Some("byToken") => {
+            let place: Place = telling["path"]
+                .as_array()
+                .expect("a telling's path")
+                .iter()
+                .map(|step| {
+                    step["key"]
+                        .as_str()
+                        .expect("a telling steps by key")
+                        .to_owned()
+                })
+                .collect();
+            for kind in telling["kinds"].as_array().expect("a telling's kinds") {
+                let mut next = so_far.to_vec();
+                next.push((place.clone(), kind["token"].clone()));
+                routes(&kind["telling"], row, &next, found);
+            }
+        }
+        other => panic!("a telling of kind {other:?}"),
+    }
+}
+
+/// Every row a telling leads to, once each, in the order the telling states them.
+fn rows_of(telling: &Value, found: &mut Vec<String>) {
+    match telling["kind"].as_str() {
+        Some("row") => {
+            let row = telling["row"].as_str().expect("a row").to_owned();
+            if !found.contains(&row) {
+                found.push(row);
+            }
+        }
+        Some("byToken") => {
+            for kind in telling["kinds"].as_array().expect("a telling's kinds") {
+                rows_of(&kind["telling"], found);
+            }
+        }
+        other => panic!("a telling of kind {other:?}"),
+    }
+}
+
+fn token_node(token: &Value) -> Node {
+    let value = token["value"].as_str().expect("a token's value");
+    match token["kind"].as_str() {
+        Some("text") => node_text(value.as_bytes()),
+        Some("number") => node_number_bytes(value.as_bytes()),
+        other => panic!("a token of kind {other:?}"),
+    }
+}
+
+/// A tree a shape describes, with the tokens `told` gives at their places.
+fn witness(shape: &Value, at: &mut Place, told: &[(Place, Value)]) -> Node {
+    if let Some((_, token)) = told.iter().find(|(place, _)| place == at) {
+        return token_node(token);
+    }
+    match shape["kind"].as_str() {
+        Some("object") => Node::Object {
+            members: shape["members"]
+                .as_array()
+                .expect("an object's members")
+                .iter()
+                .map(|m| {
+                    let key = m["key"].as_str().expect("a member's key");
+                    at.push(key.to_owned());
+                    let value = witness(&m["shape"], at, told);
+                    at.pop();
+                    member(key.as_bytes(), value)
+                })
+                .collect(),
+        },
+        Some("tuple") => Node::Array {
+            items: shape["parts"]
+                .as_array()
+                .expect("a tuple's parts")
+                .iter()
+                .enumerate()
+                .map(|(position, part)| {
+                    at.push(position.to_string());
+                    let item = witness(part, at, told);
+                    at.pop();
+                    item
+                })
+                .collect(),
+        },
+        Some("list") => {
+            at.push("0".to_owned());
+            let item = witness(&shape["element"]["shape"], at, told);
+            at.pop();
+            Node::Array { items: vec![item] }
+        }
+        Some("token") => token_node(&shape["read"]["table"][0]["token"]),
+        Some("notHeld") => match shape["form"]["kind"].as_str() {
+            Some("text") | Some("any") => node_text(STRESS.as_bytes()),
+            Some("numeral") => match shape["form"]["written"].as_str() {
+                Some("number") => node_number_bytes(b"1"),
+                Some("text") => node_text(b"1"),
+                other => panic!("a numeral written as {other:?}"),
+            },
+            Some("flag") => Node::Flag { value: true },
+            other => panic!("a form of kind {other:?}"),
+        },
+        Some("telling") => panic!("the place {at:?} is told by no token on the way to its row"),
+        other => panic!("a shape of kind {other:?}"),
+    }
+}
+
+/// The transport a stream on a channel is over, by what its channel's units are.
+fn transport_of(
+    catalog: &LoadedCatalog,
+    origin: &str,
+    channel: &str,
+    grammar: &str,
+) -> &'static str {
+    let received = catalog
+        .received_channel(origin, channel)
+        .expect("a channel the desk sends on is one its origin sends on");
+    if received.http_exchange {
+        return transport::http1::TRANSPORT;
+    }
+    match grammar {
+        codec::primary_sources::GRAMMAR_NTP_V4 => transport::ntp::TRANSPORT,
+        codec::catalog_sources::GRAMMAR_CME_FTP => transport::ftp::TRANSPORT,
+        codec::kalshi_ws_v2::GRAMMAR
+        | codec::pmus_ws_retail::GRAMMAR_MARKETS
+        | codec::pmus_ws_retail::GRAMMAR_PRIVATE
+        | codec::coinbase_ws_advanced::GRAMMAR_PUBLIC
+        | codec::coinbase_ws_advanced::GRAMMAR_USER => transport::ws::TRANSPORT,
+        other => panic!("no transport carries what the desk sends in {other}"),
+    }
+}
+
+/// The act a witness is: an HTTP request without the tape's place.
+fn act_of(transport_name: &str, witness: Node) -> Node {
+    if transport_name != transport::http1::TRANSPORT {
+        return witness;
+    }
+    let Node::Object { members } = witness else {
+        panic!("a request is an object");
+    };
+    Node::Object {
+        members: members
+            .into_iter()
+            .filter(|m| !m.key.is(b"record"))
+            .collect(),
+    }
+}
+
+/// The frames a unit is on the tape, as each transport records what it writes: an HTTP request
+/// with the fields of its head that are the transport's.
+fn frames(unit: &Unit) -> Vec<(u8, Vec<u8>)> {
+    match unit {
+        Unit::Http {
+            method,
+            target,
+            body,
+        } => {
+            let mut bytes = format!(
+                "{method} {target} HTTP/1.1\r\nHost: origin.test\r\nAccept-Encoding: gzip, deflate\r\n"
+            )
+            .into_bytes();
+            if let Some(body) = body {
+                bytes.extend_from_slice(
+                    format!(
+                        "Content-Type: {}\r\nContent-Length: {}\r\n",
+                        encode::HTTP_BODY_MEDIA_TYPE,
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+            bytes.extend_from_slice(b"\r\n");
+            if let Some(body) = body {
+                bytes.extend_from_slice(body);
+            }
+            vec![
+                (transport::http1::REQUEST_PART, bytes),
+                (transport::http1::REQUEST_END, Vec::new()),
+            ]
+        }
+        Unit::Text(text) => vec![
+            (transport::ws::MESSAGE_PART, text.as_bytes().to_vec()),
+            (transport::ws::MESSAGE_END, vec![transport::ws::OPCODE_TEXT]),
+        ],
+        Unit::Datagram(datagram) => vec![
+            (transport::ntp::CLIENT_DATAGRAM, datagram.clone()),
+            (transport::ntp::CLIENT_DATAGRAM_END, Vec::new()),
+        ],
+        Unit::Command(line) => vec![
+            (
+                transport::ftp::TRANSFER_COMMAND_PART,
+                format!("{line}\r\n").into_bytes(),
+            ),
+            (transport::ftp::TRANSFER_COMMAND_END, Vec::new()),
+        ],
+    }
+}
+
+/// The tree framing reads of a unit the desk sent on a stream.
+fn read_back(stream: &mut Stream, unit: &Unit) -> Result<Node, String> {
+    let mut whole = None;
+    for (kind, bytes) in frames(unit) {
+        match stream.sent(RECORD, kind, &bytes) {
+            Read::Part => {}
+            Read::Whole { tree } => whole = Some(tree.map_err(|err| format!("not read: {err}"))?),
+            Read::Transport { .. } => {
+                return Err(format!("frame kind {kind} read as the transport's"))
+            }
+            Read::Malformed { .. } => return Err(format!("frame kind {kind} read as malformed")),
+        }
+    }
+    whole.ok_or_else(|| "no unit is whole at the unit's end".to_owned())
+}
+
+/// What a unit the desk sent on `channel` establishes, read against what the desk sends there.
+fn establishes(catalog: &LoadedCatalog, origin: &str, channel: &str, tree: Node) -> Establishes {
+    catalog.establishes(&Arrived::from_delivered(
+        Mag::from_u64(RECORD),
+        Flow::Sent {
+            origin: Text::from_bytes(origin.as_bytes()),
+            channel: Text::from_bytes(channel.as_bytes()),
+        },
+        // Nothing here reads when the record happened, and nobody signed it.
+        Stamp {
+            wall_ns: Mag::from_u64(0),
+            monotonic_ns: Mag::from_u64(0),
+        },
+        Opt::None,
+        Projected::Tree { root: tree },
+    ))
+}
+
+fn said(result: &Establishes) -> String {
+    match result {
+        Establishes::What { .. } => "as described".to_owned(),
+        Establishes::NotAsDescribed { of, place } => {
+            let which = match of {
+                Reading::Codec => "codec".to_owned(),
+                Reading::Channel => "channel".to_owned(),
+                Reading::Row { index } => format!("row {index}"),
+                Reading::Statement => "statement".to_owned(),
+            };
+            let path: Vec<String> = place
+                .iter()
+                .map(|segment| match segment {
+                    Segment::Key { name } => String::from_utf8_lossy(name.bytes()).into_owned(),
+                    Segment::Position { position } => position.to_string(),
+                })
+                .collect();
+            format!("not as described, of {which}, at {}", path.join("."))
+        }
+    }
+}
+
+/// Write an act on a channel, read it back from the frames its transport records, and say what it
+/// establishes: the tree read, or why it was not written or not read back as itself. `make` gives
+/// the unit's tree as the channel's row describes it, the tape's place included; a tree is not
+/// copied, so it is made once for the act and once to hold the read against.
+fn write_and_read(
+    catalog: &LoadedCatalog,
+    origin: &str,
+    channel: &str,
+    grammar: &str,
+    make: &dyn Fn() -> Node,
+) -> Result<Establishes, String> {
+    let transport_name = transport_of(catalog, origin, channel, grammar);
+    let witness = make();
+    let act = act_of(transport_name, make());
+    let unit =
+        encode::unit(transport_name, grammar, &act).map_err(|err| format!("not written: {err}"))?;
+    let mut stream = Stream::of(catalog, origin, channel, transport_name)
+        .map_err(|err| format!("no reader: {err}"))?;
+    let tree = read_back(&mut stream, &unit)?;
+    if !same_tree(&tree, &witness) {
+        return Err("read back as another tree".to_owned());
+    }
+    Ok(establishes(catalog, origin, channel, tree))
+}
+
+/// One row a flow of what the desk sends leads to, with the tokens its telling gives on the way.
+struct SentRow {
+    origin: String,
+    channel: String,
+    grammar: String,
+    row: String,
+    told: Vec<(Place, Value)>,
+}
+
+/// Every flow of what the desk sends, with the rows its telling leads to and the tokens on the way.
+fn sent_rows(json: &Value) -> Vec<SentRow> {
+    let mut found = Vec::new();
+    for channel in json["channels"].as_array().expect("channels") {
+        if channel["flow"]["kind"].as_str() != Some("sent") {
+            continue;
+        }
+        let origin = channel["flow"]["origin"]
+            .as_str()
+            .expect("an origin")
+            .to_owned();
+        let name = channel["flow"]["channel"]
+            .as_str()
+            .expect("a channel")
+            .to_owned();
+        let grammar = channel["grammar"].as_str().expect("a grammar").to_owned();
+        let mut rows = Vec::new();
+        rows_of(&channel["telling"], &mut rows);
+        for row in rows {
+            let mut ways = Vec::new();
+            routes(&channel["telling"], &row, &[], &mut ways);
+            let told = ways
+                .into_iter()
+                .next()
+                .expect("a way to each row it leads to");
+            found.push(SentRow {
+                origin: origin.clone(),
+                channel: name.clone(),
+                grammar: grammar.clone(),
+                row,
+                told,
+            });
+        }
+    }
+    found
+}
+
+fn shapes(json: &Value) -> BTreeMap<String, Value> {
+    json["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|row| {
+            (
+                row["rowId"]["code"]
+                    .as_str()
+                    .expect("a row's code")
+                    .to_owned(),
+                row["group"]["shape"].clone(),
+            )
+        })
+        .collect()
+}
+
+/// The act of every row of every flow of what the desk sends, as its row describes it, is written
+/// for its transport and read back from the frames the transport records as exactly itself, and
+/// as its row describes it. The count is of the catalog as committed, so that a flow or a row that
+/// went missing is seen.
+#[test]
+fn every_act_the_catalog_describes_is_written_and_read_back_as_itself() {
+    let (catalog, json) = full();
+    let shapes = shapes(&json);
+    let mut failures = Vec::new();
+    let mut written = 0usize;
+    for SentRow {
+        origin,
+        channel,
+        grammar,
+        row,
+        told,
+    } in sent_rows(&json)
+    {
+        let shape = shapes
+            .get(&row)
+            .expect("a telling leads to a row the catalog holds");
+        let make = || witness(shape, &mut Vec::new(), &told);
+        match write_and_read(&catalog, &origin, &channel, &grammar, &make) {
+            Ok(Establishes::What { .. }) => written += 1,
+            Ok(result) => failures.push(format!("{origin} | {channel} | {row}: {}", said(&result))),
+            Err(why) => failures.push(format!("{origin} | {channel} | {row}: {why}")),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} acts failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    // 163 flows of what the desk sends, and the rows their tellings lead to: 179 acts.
+    assert_eq!(written, 179, "acts written and read back");
+}
+
+/// The tape's place is the tape's: an act that holds `record` is not written.
+#[test]
+fn an_act_holding_its_record_is_not_written() {
+    let act = parse_json_node(
+        br#"{"record":1,"method":"GET","path":["trade-api","v2","markets"],"query":{}}"#,
+    )
+    .expect("JSON");
+    let refused = encode::unit(
+        transport::http1::TRANSPORT,
+        codec::kalshi_rest_v2::GRAMMAR,
+        &act,
+    );
+    assert!(
+        matches!(
+            refused,
+            Err(codec::Refusal::BadFraming {
+                part: "request.record",
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+}
+
+/// The writer writes what the act holds, and the row decides whether the act is one the desk may
+/// send: Kalshi's markets read with a query key `GetMarkets` does not state is written and read
+/// back as itself, and is not as described, at its row. The same read without that key is.
+#[test]
+fn an_act_is_written_as_it_is_and_held_to_its_row() {
+    let (catalog, _) = full();
+    let channel = "api.elections.kalshi.com/trade-api/v2/markets";
+    let grammar = codec::kalshi_rest_v2::GRAMMAR;
+    let stated = || {
+        parse_json_node(
+            br#"{"record":1,"method":"GET","path":["trade-api","v2","markets"],"query":{"status":["open"],"limit":["100"]}}"#,
+        )
+        .expect("JSON")
+    };
+    let result = write_and_read(&catalog, "kalshi", channel, grammar, &stated).expect("written");
+    assert!(
+        matches!(result, Establishes::What { .. }),
+        "{}",
+        said(&result)
+    );
+    let unstated = || {
+        parse_json_node(
+            br#"{"record":1,"method":"GET","path":["trade-api","v2","markets"],"query":{"status":["open"],"bogus":["1"]}}"#,
+        )
+        .expect("JSON")
+    };
+    let result = write_and_read(&catalog, "kalshi", channel, grammar, &unstated).expect("written");
+    assert!(
+        matches!(
+            result,
+            Establishes::NotAsDescribed {
+                of: Reading::Row { .. },
+                ..
+            }
+        ),
+        "{}",
+        said(&result)
+    );
+}
