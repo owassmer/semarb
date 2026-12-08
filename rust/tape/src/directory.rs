@@ -382,6 +382,43 @@ pub enum Next {
     End(End),
 }
 
+/// A record a reader gave, with the stream it is on as that stream was open at the record's
+/// place. Only a reader makes one, so whatever holds one holds a record of the tape as it was
+/// written, under a mark that matched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Delivered {
+    pub record: Record,
+    /// The stream a frame or an end is on, or the one an opening opens. None for a writer's
+    /// beginning, its stop and its statements, which are on no stream.
+    pub stream: Option<Opened>,
+}
+
+/// What a reader delivers next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Delivery {
+    Record(Delivered),
+    /// A mark matched: every record before `cut` has been delivered and is as it was written.
+    Marked {
+        cut: Cut,
+        written: Stamp,
+    },
+    /// The tape as it stands delivers no more. Asking again delivers what is written after.
+    End(End),
+}
+
+/// The stream a record is on, where `live` is what is live at its place: a frame's or an end's,
+/// or the one an opening opens.
+fn stream_at(live: &Live, what: &What) -> Option<Opened> {
+    match what {
+        What::Opened(opened) => Some(opened.clone()),
+        What::Received { stream, .. } | What::Sent { stream, .. } | What::Ended { stream, .. } => {
+            live.streams.get(stream).cloned()
+        }
+        What::Began(_) | What::Stopped { .. } | What::Stated { .. } => None,
+    }
+}
+
 /// Where the tape stops for now, and how its last segment's bytes stand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
@@ -519,15 +556,30 @@ impl Reader {
     /// The next record or matched mark, or where the tape stops for now. After a fault every
     /// call says that there was one.
     pub fn next_item(&mut self) -> Result<Next, Error> {
+        self.step(false).map(|(next, _)| next)
+    }
+
+    /// What `next_item` gives, with each record delivered beside the stream it is on as that
+    /// stream was open at the record's place: what intake takes.
+    pub fn next_delivered(&mut self) -> Result<Delivery, Error> {
+        self.step(true).map(|(next, stream)| match next {
+            Next::Record(record) => Delivery::Record(Delivered { record, stream }),
+            Next::Marked { cut, written } => Delivery::Marked { cut, written },
+            Next::End(end) => Delivery::End(end),
+        })
+    }
+
+    /// The next item, and, where `streams` is asked for and the item is a record, its stream.
+    fn step(&mut self, streams: bool) -> Result<(Next, Option<Opened>), Error> {
         if self.faulted {
             return Err(Error::AfterFault);
         }
-        let next = self.read_on();
+        let next = self.read_on(streams);
         self.faulted = next.is_err();
         next
     }
 
-    fn read_on(&mut self) -> Result<Next, Error> {
+    fn read_on(&mut self, streams: bool) -> Result<(Next, Option<Opened>), Error> {
         loop {
             let Some(mut current) = self.current.take() else {
                 let found = segments(&self.directory).map_err(Error::Io)?;
@@ -538,8 +590,8 @@ impl Reader {
                         Some(cut) if found.iter().any(|(later, _)| *later > cut.next) => {
                             Err(Error::Gap { at: cut.next })
                         }
-                        Some(cut) => Ok(Next::End(End::Closed(cut))),
-                        None => Ok(Next::End(End::Closed(Cut::empty()))),
+                        Some(cut) => Ok((Next::End(End::Closed(cut)), None)),
+                        None => Ok((Next::End(End::Closed(Cut::empty())), None)),
                     };
                 };
                 let name = name_of(first);
@@ -556,7 +608,7 @@ impl Reader {
                             return Err(Error::Gap { at: first });
                         }
                         // Its writer has created the file and written nothing whole to it yet.
-                        return Ok(Next::End(End::Open(self.stands(first))));
+                        return Ok((Next::End(End::Open(self.stands(first))), None));
                     }
                     Opening::Segment(unmarked) => {
                         self.current = Some(Current {
@@ -583,7 +635,7 @@ impl Reader {
                             current.state = State::Unmarked(unmarked);
                             let first = current.first;
                             if !self.ran_out(current)? {
-                                return Ok(Next::End(End::Open(self.stands(first))));
+                                return Ok((Next::End(End::Open(self.stands(first))), None));
                             }
                         }
                         First::Marked(header, reader) => {
@@ -617,11 +669,19 @@ impl Reader {
                         segment::Next::Record(record) => {
                             current.asked_again = false;
                             self.current = Some(current);
+                            let given = record.seq >= self.from;
+                            // The stream is read before the record is taken: an end takes its
+                            // stream away.
+                            let stream = if streams && given {
+                                stream_at(&self.live, &record.what)
+                            } else {
+                                None
+                            };
                             if !self.live.take(record.seq, &record.what) {
                                 return Err(Error::Unlawful { seq: record.seq });
                             }
-                            if record.seq >= self.from {
-                                return Ok(Next::Record(record));
+                            if given {
+                                return Ok((Next::Record(record), stream));
                             }
                         }
                         segment::Next::Marked { cut, written } => {
@@ -629,7 +689,7 @@ impl Reader {
                             self.current = Some(current);
                             self.at = Some(cut);
                             if cut.next > self.from {
-                                return Ok(Next::Marked { cut, written });
+                                return Ok((Next::Marked { cut, written }, None));
                             }
                         }
                         // The reader goes on to the segment that continues from its cut.
@@ -637,7 +697,7 @@ impl Reader {
                         segment::Next::End(segment::End::Open(_)) => {
                             let first = current.first;
                             if !self.ran_out(current)? {
-                                return Ok(Next::End(End::Open(self.stands(first))));
+                                return Ok((Next::End(End::Open(self.stands(first))), None));
                             }
                         }
                     }

@@ -6,9 +6,10 @@
 //! - `record`: what the tape holds, what is live at a place of it, and the name of a cut.
 //! - `encoding`: how the tape writes a number, a string and a digest as bytes.
 //! - `segment`: one file of the tape, written and read.
-//! - `directory`: the tape as a directory of segments: its one appender, and its reader.
-//! - `receipt`: the one way a record enters the tape as it happens, from any thread, and the
-//!   feed of them.
+//! - `directory`: the tape as a directory of segments: its one appender, and its reader, which
+//!   delivers each record with the stream it is on (`Delivered`).
+//! - `receipt`: the one way a record enters the tape as it happens, from any thread; the feed of
+//!   them; and a statement that is with the drive before an act's bytes leave (`Synced`).
 //! - `submission`: the statements other processes on the host hand the tape's one appender.
 //! - `this_run`: what the process that writes the tape states of itself, and its clocks.
 //! - `blob`: bytes kept once under their digest beside the tape, each binding of a source to

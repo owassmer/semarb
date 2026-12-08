@@ -255,6 +255,30 @@ fn a_record_with_no_place_ends_the_thread_that_handed_it_over_and_the_tape_goes_
     fs::remove_dir_all(&directory).unwrap();
 }
 
+/// A statement stated synced is with the drive when the call returns: a reader is given it,
+/// though the writer would not mark for an hour, and the witness names its record.
+#[test]
+fn a_statement_stated_synced_is_on_the_tape_when_the_call_returns() {
+    let directory = scratch("state-synced");
+    let clock = clock();
+    let slow = Settings {
+        mark_every: Duration::from_secs(3_600),
+        ..settings(0)
+    };
+    let (tape, _) = receipt::open(&directory, &slow, run(), clock.clone()).unwrap();
+    let receipt = tape.receipt();
+    receipt.state("before", Vec::new(), clock()).unwrap();
+    let synced = receipt
+        .state_synced("tie", b"a tie".to_vec(), clock())
+        .unwrap();
+    assert_eq!(synced.record, Seq(2));
+    let (records, _) = read(&directory);
+    assert_eq!(records.len(), 3);
+    assert!(matches!(&records[2].what, What::Stated { channel, .. } if channel == "tie"));
+    tape.close().unwrap();
+    fs::remove_dir_all(&directory).unwrap();
+}
+
 #[test]
 fn a_tape_that_cannot_be_taken_says_why() {
     let directory = scratch("taken");

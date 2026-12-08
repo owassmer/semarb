@@ -79,6 +79,16 @@ pub struct Settings {
 /// and its stop.
 pub type Clock = Arc<dyn Fn() -> Stamp + Send + Sync>;
 
+/// That a record is with the drive: it and every record before it are in the tape's file and
+/// given to the drive. Only [`Receipt::state_synced`] makes one, so whatever holds one holds a
+/// record that a crash of the process or of the host leaves on the tape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Synced {
+    /// The record.
+    pub record: Seq,
+}
+
 /// The tape is shut: it takes nothing more, and why.
 #[derive(Debug, Clone)]
 pub enum Shut {
@@ -324,6 +334,15 @@ impl Receipt {
             bytes,
         };
         self.shared.hand(self.run, at, stated)
+    }
+
+    /// The writer states something of its own, on one of its own channels, and returns once the
+    /// record is with the drive: what the one sender states before an act's bytes leave.
+    pub fn state_synced(&self, channel: &str, bytes: Vec<u8>, at: Stamp) -> Result<Synced, Shut> {
+        let record = self.state(channel, bytes, at)?;
+        // Every record handed over before the sync is with the drive when it returns.
+        self.sync()?;
+        Ok(Synced { record })
     }
 
     /// Return once every record handed over before this call is with the drive. The number of

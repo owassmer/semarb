@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use tape::directory::{Appender, End, Error, Next, Reader};
+use tape::directory::{Appender, Delivery, End, Error, Next, Reader};
 use tape::record::{
     Cut, Digest, Frame, Live, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What, Why,
 };
@@ -289,6 +289,56 @@ fn a_reader_begins_at_any_record_and_knows_what_is_open_there() {
     // From beyond its end the tape gives nothing, yet.
     let mut reader = Reader::from(&directory, Seq(500));
     assert_eq!(reader.next_item().unwrap(), Next::End(end));
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+/// A reader delivers each record beside the stream it is on, as that stream was open at the
+/// record's place: a frame's, an end's (whose stream the end takes away), and the one an
+/// opening opens. A writer's beginning and its statements are on none. The records are the ones
+/// `next_item` gives.
+#[test]
+fn a_record_is_delivered_with_the_stream_it_is_on_where_it_stands() {
+    let directory = scratch("delivered");
+    let mut appender = Appender::open(&directory, 3, 1 << 30).unwrap();
+    let began = begin(&mut appender, 1, stamp(0));
+    let stream = StreamId(
+        appender
+            .append(stamp(1), &What::Opened(opened(began)))
+            .unwrap(),
+    );
+    let received = What::Received {
+        stream,
+        frame: frame(2),
+    };
+    appender.append(stamp(2), &received).unwrap();
+    appender.append(stamp(3), &stated(began, 3)).unwrap();
+    let ended = What::Ended {
+        stream,
+        why: Why::Origin,
+    };
+    appender.append(stamp(4), &ended).unwrap();
+    let closed = appender.close(stamp(5)).unwrap();
+    let mut reader = Reader::open(&directory);
+    let mut delivered = Vec::new();
+    let end = loop {
+        match reader.next_delivered().unwrap() {
+            Delivery::Record(given) => delivered.push(given),
+            Delivery::Marked { .. } => {}
+            Delivery::End(end) => break end,
+        }
+    };
+    assert_eq!(end, End::Closed(closed));
+    let (records, _, _) = read(&directory);
+    assert_eq!(
+        delivered
+            .iter()
+            .map(|given| given.record.clone())
+            .collect::<Vec<_>>(),
+        records
+    );
+    let streams: Vec<_> = delivered.iter().map(|given| given.stream.clone()).collect();
+    let on = Some(opened(began));
+    assert_eq!(streams, [None, on.clone(), on.clone(), None, on]);
     fs::remove_dir_all(&directory).unwrap();
 }
 
