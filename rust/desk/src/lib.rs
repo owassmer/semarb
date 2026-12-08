@@ -2,9 +2,11 @@
 //!
 //! It holds no venue key and no socket. It reads the tape the custodian writes, as the tape grows,
 //! each record once and in the tape's order, through intake's fold: the door, and the desk's own
-//! view of the world. On what each frame of a flow gave the view it steps its learned state,
-//! beside that view. So what the desk decides from is the tape, and a reading of the tape from its
-//! first record is the desk again: live and replay are one fold.
+//! view of the world. Every record steps the view, whose cut and time move past each one. On what
+//! each frame of a flow gave the view it steps its learned state, beside that view, and on every
+//! other record the state takes the view's cut and nothing else, so the state stands at the view's
+//! cut after every record. So what the desk decides from is the tape, and a reading of the tape
+//! from its first record is the desk again: live and replay are one fold.
 //!
 //! It keeps the count of what it has taken, which is the count of the tape read whole.
 //!
@@ -18,8 +20,7 @@ use std::path::Path;
 
 use exact::view::View;
 use intake::count::Count;
-use intake::door::Refused;
-use intake::fold::{Fold, Took};
+use intake::fold::{Fold, NotTaken, Took};
 use latent::{Latent, LatentError, LatentState};
 use tape::directory::{self, Delivery, End, Reader};
 
@@ -28,8 +29,9 @@ use tape::directory::{self, Delivery, End, Reader};
 pub enum Stopped {
     /// The tape could not be read on.
     Tape(directory::Error),
-    /// The tape holds a record no reader reads: the desk folds no tape it cannot read whole.
-    Refused(Refused),
+    /// The fold took a record no further: the tape holds a record no reader reads, and the desk
+    /// folds no tape it cannot read whole; or the fold was given a record past its view's cut.
+    Fold(NotTaken),
     /// The learned state could not take what a record gave.
     Latent(LatentError),
     /// The desk stopped before this call, and reads no further.
@@ -40,9 +42,7 @@ impl fmt::Display for Stopped {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Stopped::Tape(error) => write!(f, "the tape could not be read on: {error}"),
-            Stopped::Refused(refused) => {
-                write!(f, "the tape holds what no reader reads: {refused:?}")
-            }
+            Stopped::Fold(not_taken) => write!(f, "the fold took a record no further: {not_taken}"),
             Stopped::Latent(error) => write!(f, "the learned state did not take a record: {error}"),
             Stopped::Before => write!(f, "the desk stopped before, and reads no further"),
         }
@@ -93,12 +93,18 @@ impl Desk {
         loop {
             match self.reader.next_delivered().map_err(Stopped::Tape)? {
                 Delivery::Record(delivered) => {
-                    let took = self.fold.take(&delivered).map_err(Stopped::Refused)?;
-                    if let Took::Gave { gave, .. } = &took {
-                        self.latent
-                            .step(&mut self.state, self.fold.view(), gave)
-                            .map_err(Stopped::Latent)?;
-                        self.stepped += 1;
+                    let took = self.fold.take(&delivered).map_err(Stopped::Fold)?;
+                    match &took {
+                        Took::Gave { gave, .. } => {
+                            self.latent
+                                .step(&mut self.state, self.fold.view(), gave)
+                                .map_err(Stopped::Latent)?;
+                            self.stepped += 1;
+                        }
+                        Took::Carried { .. } | Took::Custody { .. } => {
+                            self.state.pass(self.fold.view());
+                        }
+                        Took::NotAfter => {}
                     }
                     self.count.took(&took);
                 }

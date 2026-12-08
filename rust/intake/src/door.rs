@@ -2,7 +2,7 @@
 //!
 //! A record is one of five things, and nothing else:
 //!
-//! - **a frame of a flow the kernel reads**, made into the kernel's one input
+//! - **a frame of a flow the kernel reads**, made into the kernel's input for a frame
 //!   (`exact::evidence::Arrived`): a unit of a stream, whole at its end and read by its
 //!   channel's description in its direction (what the origin sent, or the act the desk sent),
 //!   or a statement on one of the desk's own channels, read by the kernel's own form;
@@ -12,6 +12,11 @@
 //! - **the fault a transport recorded**, at the extent it observed;
 //! - **the tape's own custody**: a writer's beginning and its stop, a stream's opening and its
 //!   end, and the tape's statement that a hand-over waited for room.
+//!
+//! Each of the last four is made into the kernel's input for a record that is no frame
+//! (`exact::evidence::Unframed`): it establishes nothing of the world, and the view's cut and the
+//! time the tape proves still move past it. Either input names its record's writer: the run, by
+//! the place of the record that began it, and the clock the record's stamp is on.
 //!
 //! Every frame has its reader. A stream whose channel the catalog does not describe in both
 //! directions, or whose transport is none of the codec's, and a statement on a channel that is
@@ -27,9 +32,10 @@ use std::collections::BTreeMap;
 use codec::framing::{Read, SetUp, Stream};
 use codec::rows_description::LoadedCatalog;
 use codec::Refusal;
-use exact::evidence::{Arrived, BootClock, Flow, Projected, Stamp};
+use exact::evidence::{Arrived, BootClock, Flow, Projected, Stamp, Unframed, Writer};
 use exact::num::Mag;
 use exact::opt::Opt;
+use exact::schema::Digest;
 use exact::text::Text;
 use exact::tree::Node;
 use tape::directory::Delivered;
@@ -64,16 +70,23 @@ pub enum NotOfItsGrammar {
 
 /// What a record is, as the door passes it.
 pub enum Passed {
-    /// A frame of a flow the kernel reads: its one input, with how it is not of its grammar
-    /// where it is not.
+    /// A frame of a flow the kernel reads: its input for a frame, with how it is not of its
+    /// grammar where it is not.
     Arrived {
         arrived: Arrived,
         not_of_its_grammar: Option<NotOfItsGrammar>,
     },
-    /// What a stream carries beside its whole units.
-    Carried(Carried),
-    /// The tape's own custody.
-    Custody(Custody),
+    /// What a stream carries beside its whole units, with the kernel's input for a record that
+    /// is no frame.
+    Carried {
+        carried: Carried,
+        unframed: Unframed,
+    },
+    /// The tape's own custody, with the kernel's input for a record that is no frame.
+    Custody {
+        custody: Custody,
+        unframed: Unframed,
+    },
 }
 
 /// What a stream carries beside its whole units: a part of one, a frame of its transport's own,
@@ -163,33 +176,75 @@ fn clock_of(writer: &Run) -> BootClock {
     }
 }
 
-/// What a frame of a stream is, from what framing read of it.
-fn passed(
-    read: Read,
-    stream: StreamId,
-    way: Way,
-    kind: u8,
-    made: impl FnOnce(Projected) -> Arrived,
-) -> Passed {
+/// A record's writer as the kernel names it: its run, by the place of the record that began it,
+/// and the clock the record's stamp is on.
+fn writer_of(delivered: &Delivered) -> Writer {
+    Writer {
+        run: Mag::from_u64(delivered.run.0 .0),
+        clock: clock_of(&delivered.writer),
+    }
+}
+
+/// Where a record stands for the kernel: its place on the tape, when it happened on its writer's
+/// clocks, and its writer.
+struct At {
+    position: Mag,
+    stamp: Stamp,
+    writer: Writer,
+}
+
+impl At {
+    /// The kernel's input for a frame of a flow at this record: what it is called, where it is a
+    /// statement of the desk's own, and what its codec made of its bytes.
+    fn arrived(self, flow: Flow, identity: Opt<Digest>, frame: Projected) -> Arrived {
+        Arrived::from_delivered(
+            self.position,
+            flow,
+            self.stamp,
+            self.writer,
+            identity,
+            frame,
+        )
+    }
+
+    /// The kernel's input for a record that is no frame, at this record: whether it begins its
+    /// writer's run.
+    fn unframed(self, begins: bool) -> Unframed {
+        Unframed::from_delivered(self.position, self.stamp, self.writer, begins)
+    }
+}
+
+/// What a frame of a stream is, from what framing read of it: a whole unit, the kernel's input
+/// for a frame of its flow; or what the stream carries beside its units.
+fn passed(read: Read, stream: StreamId, way: Way, kind: u8, flow: Flow, at: At) -> Passed {
     match read {
         Read::Whole { tree } => match tree {
             Ok(root) => Passed::Arrived {
-                arrived: made(Projected::Tree { root }),
+                arrived: at.arrived(flow, Opt::None, Projected::Tree { root }),
                 not_of_its_grammar: None,
             },
             Err(refusal) => Passed::Arrived {
-                arrived: made(Projected::NotOfItsGrammar),
+                arrived: at.arrived(flow, Opt::None, Projected::NotOfItsGrammar),
                 not_of_its_grammar: Some(NotOfItsGrammar::Codec(refusal)),
             },
         },
-        Read::Part => Passed::Carried(Carried::Part { stream, way }),
-        Read::Transport { tree } => Passed::Carried(Carried::Transport {
-            stream,
-            way,
-            kind,
-            tree,
-        }),
-        Read::Malformed { tree } => Passed::Carried(Carried::Malformed { stream, tree }),
+        Read::Part => Passed::Carried {
+            carried: Carried::Part { stream, way },
+            unframed: at.unframed(false),
+        },
+        Read::Transport { tree } => Passed::Carried {
+            carried: Carried::Transport {
+                stream,
+                way,
+                kind,
+                tree,
+            },
+            unframed: at.unframed(false),
+        },
+        Read::Malformed { tree } => Passed::Carried {
+            carried: Carried::Malformed { stream, tree },
+            unframed: at.unframed(false),
+        },
     }
 }
 
@@ -211,16 +266,25 @@ impl Door {
     /// What a record is. Records are given in the tape's order, from its first.
     pub fn take(&mut self, delivered: &Delivered) -> Result<Passed, Refused> {
         let record = &delivered.record;
-        let position = Mag::from_u64(record.seq.0);
-        let stamp = stamp_of(record.at);
+        let at = At {
+            position: Mag::from_u64(record.seq.0),
+            stamp: stamp_of(record.at),
+            writer: writer_of(delivered),
+        };
         match &record.what {
-            What::Began(_) => Ok(Passed::Custody(Custody::Began)),
+            What::Began(_) => Ok(Passed::Custody {
+                custody: Custody::Began,
+                unframed: at.unframed(true),
+            }),
             What::Stopped { run, .. } => {
                 self.streams.retain(|_, open| open.run != *run);
                 self.refused.retain(|_, (of, _)| of != run);
-                Ok(Passed::Custody(Custody::Stopped))
+                Ok(Passed::Custody {
+                    custody: Custody::Stopped,
+                    unframed: at.unframed(false),
+                })
             }
-            What::Opened(opened) => self.opened(StreamId(record.seq), opened),
+            What::Opened(opened) => self.opened(StreamId(record.seq), opened, at),
             What::Received { stream, frame } => {
                 let open = self.open(*stream)?;
                 let flow = Flow::Received {
@@ -228,10 +292,7 @@ impl Door {
                     channel: open.channel.clone(),
                 };
                 let read = open.reader.received(frame.kind, &frame.bytes);
-                let clock = clock_of(&delivered.writer);
-                Ok(passed(read, *stream, Way::Received, frame.kind, |frame| {
-                    Arrived::from_delivered(position, flow, stamp, clock, Opt::None, frame)
-                }))
+                Ok(passed(read, *stream, Way::Received, frame.kind, flow, at))
             }
             What::Sent { stream, frame } => {
                 let open = self.open(*stream)?;
@@ -240,27 +301,25 @@ impl Door {
                     channel: open.channel.clone(),
                 };
                 let read = open.reader.sent(record.seq.0, frame.kind, &frame.bytes);
-                let clock = clock_of(&delivered.writer);
-                Ok(passed(read, *stream, Way::Sent, frame.kind, |frame| {
-                    Arrived::from_delivered(position, flow, stamp, clock, Opt::None, frame)
-                }))
+                Ok(passed(read, *stream, Way::Sent, frame.kind, flow, at))
             }
             What::Ended { stream, why } => {
                 self.open(*stream)?;
                 self.streams.remove(stream);
-                Ok(Passed::Custody(Custody::Ended {
-                    stream: *stream,
-                    why: why.clone(),
-                }))
+                Ok(Passed::Custody {
+                    custody: Custody::Ended {
+                        stream: *stream,
+                        why: why.clone(),
+                    },
+                    unframed: at.unframed(false),
+                })
             }
-            What::Stated { channel, bytes, .. } => {
-                stated(channel, bytes, position, stamp, &delivered.writer)
-            }
+            What::Stated { channel, bytes, .. } => stated(channel, bytes, at),
         }
     }
 
     /// A stream opened: its reader, or its refusal by name.
-    fn opened(&mut self, stream: StreamId, opened: &Opened) -> Result<Passed, Refused> {
+    fn opened(&mut self, stream: StreamId, opened: &Opened, at: At) -> Result<Passed, Refused> {
         match Stream::of(
             &self.catalog,
             &opened.origin,
@@ -277,10 +336,13 @@ impl Door {
                         reader,
                     },
                 );
-                Ok(Passed::Custody(Custody::Opened {
-                    stream,
-                    opened: opened.clone(),
-                }))
+                Ok(Passed::Custody {
+                    custody: Custody::Opened {
+                        stream,
+                        opened: opened.clone(),
+                    },
+                    unframed: at.unframed(false),
+                })
             }
             Err(set_up) => {
                 self.refused.insert(stream, (opened.run, set_up.clone()));
@@ -304,16 +366,10 @@ impl Door {
 }
 
 /// What a statement is: a frame of the desk's or the custodian's channel, read by the kernel's
-/// own form, on its writer's clock; the tape's own statement of a hold; or on no channel anything
-/// reads. An instruction is called by the SHA-256 of its bytes, which the door gives beside it,
-/// since the kernel reads trees and not bytes.
-fn stated(
-    channel: &str,
-    bytes: &[u8],
-    position: Mag,
-    stamp: Stamp,
-    writer: &Run,
-) -> Result<Passed, Refused> {
+/// own form; the tape's own statement of a hold; or on no channel anything reads. An instruction
+/// is called by the SHA-256 of its bytes, which the door gives beside it, since the kernel reads
+/// trees and not bytes.
+fn stated(channel: &str, bytes: &[u8], at: At) -> Result<Passed, Refused> {
     if channel == INSTRUCTS_ON || channel == SENDS_ON {
         let (frame, not_of_its_grammar) = match statement::tree_of(bytes) {
             Ok(root) => (Projected::Tree { root }, None),
@@ -332,14 +388,16 @@ fn stated(
         let flow = Flow::Stated {
             channel: text(channel),
         };
-        let clock = clock_of(writer);
         Ok(Passed::Arrived {
-            arrived: Arrived::from_delivered(position, flow, stamp, clock, identity, frame),
+            arrived: at.arrived(flow, identity, frame),
             not_of_its_grammar,
         })
     } else if channel == HELD {
         match Held::of(bytes) {
-            Ok(held) => Ok(Passed::Custody(Custody::Held(held))),
+            Ok(held) => Ok(Passed::Custody {
+                custody: Custody::Held(held),
+                unframed: at.unframed(false),
+            }),
             Err(fault) => Err(Refused::Hold { fault }),
         }
     } else {

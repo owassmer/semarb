@@ -13,11 +13,24 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use codec::rows_description::LoadedCatalog;
-use exact::evidence::{Arrived, Establishes, Flow, Projected, Reading, Stamp};
+use exact::evidence::{Arrived, BootClock, Establishes, Flow, Projected, Reading, Stamp, Writer};
 use exact::num::Mag;
 use exact::opt::Opt;
 use exact::text::Text;
 use exact::tree::{Member, Node, Segment};
+
+/// The writer of a record nothing here reads by: the run that began at a tape's first place, on
+/// one clock of one boot of a host.
+fn a_writer() -> Writer {
+    Writer {
+        run: Mag::from_u64(0),
+        clock: BootClock {
+            host: Text::from_bytes(b"a host"),
+            boot: Text::from_bytes(b"a boot"),
+            clock: Text::from_bytes(b"a clock"),
+        },
+    }
+}
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -88,11 +101,13 @@ fn reply(
             origin: Text::from_bytes(origin.as_bytes()),
             channel: Text::from_bytes(channel.as_bytes()),
         },
-        // Nothing here reads when the record happened, and nobody signed it.
+        // Nothing here reads when the record happened or which run wrote it, and nobody signed
+        // it.
         Stamp {
             wall_ns: Mag::from_u64(0),
             monotonic_ns: Mag::from_u64(0),
         },
+        a_writer(),
         Opt::None,
         Projected::Tree { root: node },
     ))
@@ -108,11 +123,13 @@ fn sent(catalog: &LoadedCatalog, origin: &str, channel: &str, target: &str) -> E
             origin: Text::from_bytes(origin.as_bytes()),
             channel: Text::from_bytes(channel.as_bytes()),
         },
-        // Nothing here reads when the record happened, and nobody signed it.
+        // Nothing here reads when the record happened or which run wrote it, and nobody signed
+        // it.
         Stamp {
             wall_ns: Mag::from_u64(0),
             monotonic_ns: Mag::from_u64(0),
         },
+        a_writer(),
         Opt::None,
         Projected::Tree { root: node },
     ))
@@ -134,11 +151,13 @@ fn sent_frame(catalog: &LoadedCatalog, origin: &str, channel: &str, bytes: &[u8]
             origin: Text::from_bytes(origin.as_bytes()),
             channel: Text::from_bytes(channel.as_bytes()),
         },
-        // Nothing here reads when the record happened, and nobody signed it.
+        // Nothing here reads when the record happened or which run wrote it, and nobody signed
+        // it.
         Stamp {
             wall_ns: Mag::from_u64(0),
             monotonic_ns: Mag::from_u64(0),
         },
+        a_writer(),
         Opt::None,
         Projected::Tree { root: node },
     ))

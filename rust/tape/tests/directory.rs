@@ -342,10 +342,11 @@ fn a_record_is_delivered_with_the_stream_it_is_on_where_it_stands() {
     fs::remove_dir_all(&directory).unwrap();
 }
 
-/// A reader delivers each record with the writer whose clocks stamped it: a beginning's own
-/// writer; a stop's sayer, which is the next writer where the one before did not say it stopped,
-/// and a writer itself where it does; and otherwise the writer the record names or that holds the
-/// stream it is on.
+/// A reader delivers each record with the writer whose clocks stamped it, by its name (the place
+/// of the record that began it) and as it began: a beginning's own writer, named by the
+/// beginning's place; a stop's sayer, which is the next writer where the one before did not say
+/// it stopped, and a writer itself where it does; and otherwise the writer the record names or
+/// that holds the stream it is on.
 #[test]
 fn a_record_is_delivered_with_the_writer_whose_clocks_stamped_it() {
     let directory = scratch("writers");
@@ -377,14 +378,17 @@ fn a_record_is_delivered_with_the_writer_whose_clocks_stamped_it() {
     let mut writers = Vec::new();
     loop {
         match reader.next_delivered().unwrap() {
-            Delivery::Record(given) => writers.push(given.writer.process),
+            Delivery::Record(given) => writers.push((given.run, given.writer.process)),
             Delivery::Marked { .. } => {}
             Delivery::End(_) => break,
         }
     }
     // The first writer's beginning, opening, frame and statement; the second's beginning, its
     // word that the first stopped, its statement and its own stop.
-    assert_eq!(writers, [1, 1, 1, 1, 2, 2, 2, 2]);
+    assert_eq!(first, RunId(Seq(0)));
+    assert_eq!(second, RunId(Seq(4)));
+    let (one, two) = ((first, 1), (second, 2));
+    assert_eq!(writers, [one, one, one, one, two, two, two, two]);
     fs::remove_dir_all(&directory).unwrap();
 }
 

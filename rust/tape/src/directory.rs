@@ -383,8 +383,9 @@ pub enum Next {
 }
 
 /// A record a reader gave, with the stream it is on as that stream was open at the record's
-/// place, and the writer whose clocks stamped it. Only a reader makes one, so whatever holds one
-/// holds a record of the tape as it was written, under a mark that matched.
+/// place, and the writer whose clocks stamped it, by its name and as it began. Only a reader
+/// makes one, so whatever holds one holds a record of the tape as it was written, under a mark
+/// that matched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Delivered {
@@ -392,9 +393,12 @@ pub struct Delivered {
     /// The stream a frame or an end is on, or the one an opening opens. None for a writer's
     /// beginning, its stop and its statements, which are on no stream.
     pub stream: Option<Opened>,
-    /// The writer whose clocks the record's stamp is on: of a beginning, the writer that
-    /// began; of a stop, the writer that says so; of anything else, the writer it names or that
-    /// holds the stream it is on.
+    /// The name of the writer whose clocks the record's stamp is on: the place of the record that
+    /// began it. Of a beginning, the writer that began, so the record's own place; of a stop, the
+    /// writer that says so; of anything else, the writer it names or that holds the stream it is
+    /// on.
+    pub run: RunId,
+    /// That writer, as it began.
     pub writer: Run,
 }
 
@@ -428,47 +432,51 @@ fn stream_at(live: &Live, what: &What) -> Option<Opened> {
     }
 }
 
-/// The writer whose clocks stamp a record, where `live` is what is live at its place. None where
-/// the record names a writer that is not live or a stream that is not open.
-fn writer_at(live: &Live, what: &What) -> Option<Run> {
+/// The writer whose clocks stamp a record, by its name and as it began, where the record stands
+/// at `seq` and `live` is what is live at its place. A beginning names its writer by its own
+/// place. None where the record names a writer that is not live or a stream that is not open.
+fn writer_at(live: &Live, seq: Seq, what: &What) -> Option<(RunId, Run)> {
+    let named = |name: RunId| live.runs.get(&name).map(|run| (name, run.clone()));
     match what {
-        What::Began(run) => Some(run.clone()),
-        What::Stopped { by, .. } => live.runs.get(by).cloned(),
-        What::Opened(opened) => live.runs.get(&opened.run).cloned(),
+        What::Began(run) => Some((RunId(seq), run.clone())),
+        What::Stopped { by, .. } => named(*by),
+        What::Opened(opened) => named(opened.run),
         What::Received { stream, .. } | What::Sent { stream, .. } | What::Ended { stream, .. } => {
-            let opened = live.streams.get(stream)?;
-            live.runs.get(&opened.run).cloned()
+            named(live.streams.get(stream)?.run)
         }
-        What::Stated { run, .. } => live.runs.get(run).cloned(),
+        What::Stated { run, .. } => named(*run),
     }
 }
 
 /// What a reader takes of a record's place, before it takes the record in: an end takes its
 /// stream away, and a stop its writer.
 trait AtPlace: Sized {
-    /// What is taken where `live` is what is live at the record's place. None where the record
+    /// What is taken of a record where `live` is what is live at its place. None where the record
     /// names a writer that is not live or a stream that is not open.
-    fn at(live: &Live, what: &What) -> Option<Self>;
+    fn at(live: &Live, record: &Record) -> Option<Self>;
 }
 
 /// A record given alone.
 impl AtPlace for () {
-    fn at(_live: &Live, _what: &What) -> Option<()> {
+    fn at(_live: &Live, _record: &Record) -> Option<()> {
         Some(())
     }
 }
 
-/// The stream a record is on and its writer.
+/// The stream a record is on, and its writer by name and as it began.
 struct Place {
     stream: Option<Opened>,
+    run: RunId,
     writer: Run,
 }
 
 impl AtPlace for Place {
-    fn at(live: &Live, what: &What) -> Option<Place> {
+    fn at(live: &Live, record: &Record) -> Option<Place> {
+        let (run, writer) = writer_at(live, record.seq, &record.what)?;
         Some(Place {
-            stream: stream_at(live, what),
-            writer: writer_at(live, what)?,
+            stream: stream_at(live, &record.what),
+            run,
+            writer,
         })
     }
 }
@@ -626,13 +634,21 @@ impl Reader {
     }
 
     /// What `next_item` gives, with each record delivered beside the stream it is on as that
-    /// stream was open at the record's place, and the writer whose clocks stamped it: what
-    /// intake takes.
+    /// stream was open at the record's place, and the writer whose clocks stamped it, by its name
+    /// and as it began: what intake takes.
     pub fn next_delivered(&mut self) -> Result<Delivery, Error> {
         self.step::<Place>().map(|item| match item {
-            Item::Record(record, Place { stream, writer }) => Delivery::Record(Delivered {
+            Item::Record(
+                record,
+                Place {
+                    stream,
+                    run,
+                    writer,
+                },
+            ) => Delivery::Record(Delivered {
                 record,
                 stream,
+                run,
                 writer,
             }),
             Item::Marked { cut, written } => Delivery::Marked { cut, written },
@@ -749,7 +765,7 @@ impl Reader {
                             }
                             // What is taken of the record's place is read before the record is
                             // taken in.
-                            let Some(at) = A::at(&self.live, &record.what) else {
+                            let Some(at) = A::at(&self.live, &record) else {
                                 return Err(unlawful);
                             };
                             if !self.live.take(record.seq, &record.what) {

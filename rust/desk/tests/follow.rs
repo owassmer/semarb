@@ -2,7 +2,7 @@
 //! whole reaches.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,8 +11,10 @@ use codec::rows_description::LoadedCatalog;
 use codec::transport::{http1, BodyEnd, Endpoints};
 use desk::Desk;
 use exact::evidence::Descriptions;
-use exact::tree::Node;
+use exact::instruct::{instruction_from, Standing};
+use exact::num::Mag;
 use exact::text::Text;
+use exact::tree::Node;
 use exact::view::{writers, Desk as Channels, View};
 use intake::count::Count;
 use intake::door::{INSTRUCTS_ON, SENDS_ON};
@@ -54,6 +56,14 @@ fn run() -> Run {
     }
 }
 
+/// This test's writer, on a boot of its host.
+fn run_on(boot: &str) -> Run {
+    Run {
+        boot: boot.to_owned(),
+        ..run()
+    }
+}
+
 /// A writer that marks only when it is asked to sync, so what a reader is given is what the test
 /// synced.
 fn settings() -> Settings {
@@ -69,10 +79,11 @@ fn settings() -> Settings {
 const PMUS: &str = "polymarket-us";
 const BALANCES: &str = "api.polymarket.us/v1/account/balances";
 
-/// The compiled catalog as committed: it describes what the desk sends on PMUS's balances as
-/// the operation in PMUS's portfolio document states the request.
+/// The catalog the desk reads, as committed: the publishers' schemas with the departures their
+/// own captured messages prove. It describes what the desk sends on PMUS's balances as the
+/// operation in PMUS's portfolio document states the request.
 fn catalog() -> Vec<u8> {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../rows/compiled/pure.json");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../rows/compiled/full.json");
     fs::read(path).unwrap()
 }
 
@@ -84,6 +95,55 @@ fn view(descriptions: Descriptions) -> View {
         sends_on: Text::from_bytes(SENDS_ON.as_bytes()),
     };
     View::of_desk(descriptions, writers(Vec::new()).unwrap(), channels).unwrap()
+}
+
+/// The desk's instruction to fetch at a cost of at most 0 USD, resting on the law of work that
+/// costs nothing, to be committed by reading `last` of the test's clock on a boot of its host. A
+/// name is the kernel's to make, so the desk states an instruction in the kernel's form, as the
+/// tree it is; the kernel reads this one back with that deadline.
+fn a_fetch(boot: &str, last: u64) -> Node {
+    let number = |digits: &str| Node::Number {
+        bytes: Text::from_bytes(digits.as_bytes()),
+    };
+    let text = |written: &str| Node::Text {
+        bytes: Text::from_bytes(written.as_bytes()),
+    };
+    let array = |items: Vec<Node>| Node::Array { items };
+    let tree = array(vec![
+        array(vec![number("0")]),
+        array(vec![
+            number("4"),
+            number("0"),
+            array(vec![text("iso4217"), text("USD")]),
+            array(vec![number("0"), number("1")]),
+        ]),
+        array(vec![number("0")]),
+        array(vec![
+            array(vec![text("host"), text(boot), text("a test's clock")]),
+            number(&last.to_string()),
+        ]),
+    ]);
+    assert!(instruction_from(&tree).is_some_and(|read| read.deadline.last == Mag::from_u64(last)));
+    tree
+}
+
+/// A desk that reads a tape from its first record to where the tape stands now.
+fn replayed(directory: &Path, catalog: &[u8]) -> Desk {
+    let fold = Fold::of_catalog(catalog, view).unwrap();
+    let mut desk = Desk::new(directory, fold, Latent::new(7));
+    desk.catch_up().unwrap();
+    desk
+}
+
+/// Two desks stand at one cut with one answer: the same cut of the view, the same count, and the
+/// same learned state, which stands at the view's cut.
+fn one_desk(live: &Desk, replay: &Desk) {
+    assert!(live.view().next() == replay.view().next());
+    assert_eq!(live.count(), replay.count());
+    assert_eq!(live.stepped(), replay.stepped());
+    assert!(live.state().cut() == Some(live.view().next()));
+    assert!(replay.state().cut() == live.state().cut());
+    assert_eq!(replay.state().universe(), live.state().universe());
 }
 
 fn frame(kind: u8, bytes: &[u8]) -> Frame {
@@ -214,5 +274,78 @@ fn following_a_tape_as_it_is_written_reaches_what_reading_it_whole_reaches() {
     assert!(again.state().cut() == desk.state().cut());
     assert_eq!(again.state().universe(), desk.state().universe());
     assert!(desk.state().universe().iter().all(|place| *place == 0));
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+/// Where only time moves the view, live and replay reach one cut with one answer. On the tape the
+/// desk follows, one act's deadline is proved over by the tape's statement of a hold, a record
+/// that is no frame, and another's by the beginning of a run on a later boot of the host. At each
+/// of those cuts the desk that followed the tape as it was written and a desk reading it from its
+/// first record stand at the same cut, with each act gone at the very record that proved its
+/// deadline over, and the learned state at the view's cut.
+#[test]
+fn live_and_replay_reach_one_cut_where_only_time_moves_the_view() {
+    let directory = scratch("clock-only");
+    let catalog = catalog();
+    let clock = clock();
+    let (tape, _) = receipt::open(&directory, &settings(), run(), clock.clone()).unwrap();
+    let receipt = tape.receipt();
+    let fold = Fold::of_catalog(&catalog, view).unwrap();
+    let mut desk = Desk::new(&directory, fold, Latent::new(7));
+
+    // A fetch due long after, and one due half a microsecond after its own record. The clock
+    // moves a microsecond each time it is read, so the hold stated next proves the second over.
+    let later = statement::bytes_of(&a_fetch("boot", 1_000_000_000_000));
+    let later_id = statement::identity(&later);
+    receipt.state(INSTRUCTS_ON, later, clock()).unwrap();
+    let at = clock();
+    let soon = statement::bytes_of(&a_fetch("boot", at.monotonic_ns + 500));
+    let soon_id = statement::identity(&soon);
+    receipt.state(INSTRUCTS_ON, soon, at).unwrap();
+    let held = Held {
+        from: Stamp {
+            wall_ns: 1,
+            monotonic_ns: 1,
+        },
+        to: Stamp {
+            wall_ns: 2,
+            monotonic_ns: 2,
+        },
+    };
+    receipt.state(HELD, held.bytes(), clock()).unwrap();
+    let synced = receipt.sync().unwrap();
+    assert!(matches!(desk.catch_up().unwrap(), End::Open(Some(cut)) if cut.next == synced));
+    assert!(*desk.view().next() == Mag::from_u64(synced.0));
+    assert!(desk.view().act(&soon_id).is_none());
+    let standing = |desk: &Desk| desk.view().act(&later_id).map(|act| act.standing());
+    assert!(standing(&desk) == Some(Standing::Admitted));
+    assert_eq!(desk.count().expired, 1);
+    let replay = replayed(&directory, &catalog);
+    one_desk(&desk, &replay);
+    assert!(replay.view().act(&soon_id).is_none());
+    assert!(standing(&replay) == Some(Standing::Admitted));
+
+    // The run stops, and a run on a later boot of the host begins: its beginning ends the
+    // earlier boot's clock, and the act still waiting on it expires there.
+    tape.close().unwrap();
+    let (tape, _) = receipt::open(
+        &directory,
+        &settings(),
+        run_on("a later boot"),
+        clock.clone(),
+    )
+    .unwrap();
+    let synced = tape.receipt().sync().unwrap();
+    assert!(matches!(desk.catch_up().unwrap(), End::Open(Some(cut)) if cut.next == synced));
+    assert!(desk.view().act(&later_id).is_none());
+    assert_eq!(desk.count().expired, 2);
+    assert_eq!(desk.count().custody.began, 2);
+    let replay = replayed(&directory, &catalog);
+    one_desk(&desk, &replay);
+    assert!(replay.view().act(&later_id).is_none());
+
+    let closed = tape.close().unwrap();
+    assert_eq!(desk.catch_up().unwrap(), End::Closed(closed));
+    one_desk(&desk, &replayed(&directory, &catalog));
     fs::remove_dir_all(&directory).unwrap();
 }

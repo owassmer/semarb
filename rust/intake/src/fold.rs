@@ -1,17 +1,25 @@
-//! The fold: each record of a tape through the door, and each frame of a flow into the view.
+//! The fold: each record of a tape through the door, and every record into the view.
 //!
 //! Both processes of the desk fold their tape this one way: the custodian, whose view releases
-//! what it sends, and the desk, whose view and learned state decide. A record is taken once, in
-//! the tape's order, and comes out as what it was: what a frame of a flow gave the view, or that
-//! the view had taken a record at or after it already, or what a stream carries beside its
-//! units, or the tape's own custody.
+//! what it sends, and the desk, whose view and learned state decide. The door, each unit in
+//! progress on its streams, and the view stand at one prefix of the tape. The fold takes only the
+//! record at the view's cut, and each record it takes steps the view once: a frame of a flow by
+//! what it gave, and any other record (a part of a unit, a transport's own frame or fault, the
+//! tape's own custody) by moving the view's cut and the time the tape proves past it, so an act
+//! of the desk's expires at the very record that proves its deadline over, live and replay alike.
+//!
+//! A record before the cut was taken already, and neither the door nor the view moves for it. A
+//! record past the cut means a record before it was never taken, and a record the door refuses
+//! is one no reader reads: each is a fault of the fold, never a state of the world. The fold
+//! takes no record after a fault, and the view claims no prefix it has not applied.
 
 use std::fmt;
 
 use codec::rows_description::LoadedCatalog;
-use exact::evidence::{Descriptions, Flow};
+use exact::evidence::{Descriptions, Flow, Unframed};
+use exact::num::{Cmp, Mag};
 use exact::schema::Digest;
-use exact::view::{Applied, Gave, View};
+use exact::view::{Advanced, Applied, Gave, View};
 use tape::directory::Delivered;
 
 use crate::door::{Carried, Custody, Door, NotOfItsGrammar, Passed, Refused};
@@ -30,16 +38,55 @@ pub enum Took {
         expired: Vec<Digest>,
         not_of_its_grammar: Option<NotOfItsGrammar>,
     },
-    /// A frame of a flow at or before a record the view had applied: the view is as it was.
-    NotAfter {
-        flow: Flow,
-        not_of_its_grammar: Option<NotOfItsGrammar>,
+    /// What a stream carries beside its whole units. The view's cut and time moved past it, and
+    /// its reading expired each of these acts of the desk's.
+    Carried {
+        carried: Carried,
+        expired: Vec<Digest>,
     },
-    /// What a stream carries beside its whole units.
-    Carried(Carried),
-    /// The tape's own custody.
-    Custody(Custody),
+    /// The tape's own custody. The view's cut and time moved past it, and its reading expired
+    /// each of these acts of the desk's.
+    Custody {
+        custody: Custody,
+        expired: Vec<Digest>,
+    },
+    /// A record before the view's cut, taken already: neither the door nor the view moved.
+    NotAfter,
 }
+
+/// Why the fold took a record no further.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotTaken {
+    /// The door refused it: the tape holds what no reader reads.
+    Refused(Refused),
+    /// It stands past the view's cut, at this place on the tape, so a record before it was never
+    /// taken: the reader began past the cut, or the fold was given a record after one it did not
+    /// take.
+    Ahead { position: u64 },
+    /// The view did not take the record at its own cut, at this place, as the next one.
+    Unapplied { position: u64 },
+    /// The fold took a record no further before this call, and takes none after it.
+    Stopped,
+}
+
+impl fmt::Display for NotTaken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NotTaken::Refused(refused) => write!(f, "the door refused a record: {refused:?}"),
+            NotTaken::Ahead { position } => write!(
+                f,
+                "record {position} stands past the view's cut: a record before it was not taken"
+            ),
+            NotTaken::Unapplied { position } => write!(
+                f,
+                "the view did not take record {position}, at its own cut, as the next one"
+            ),
+            NotTaken::Stopped => write!(f, "the fold stopped before, and takes no further record"),
+        }
+    }
+}
+
+impl std::error::Error for NotTaken {}
 
 /// Why a compiled catalog's bytes are no catalog the door can read a tape by: the codec's
 /// words.
@@ -59,8 +106,10 @@ impl std::error::Error for NotACatalog {}
 /// The door and the view, at the record the fold has reached.
 pub struct Fold {
     door: Door,
-    /// The view after every record taken. It is out of its place only while a frame is applied.
+    /// The view after every record taken. It is out of its place only while a record steps it.
     view: Option<View>,
+    /// It took a record no further, and takes none after it.
+    stopped: bool,
 }
 
 fn loaded(catalog: &[u8]) -> Result<LoadedCatalog, NotACatalog> {
@@ -75,6 +124,7 @@ impl Fold {
         Fold {
             door,
             view: Some(view),
+            stopped: false,
         }
     }
 
@@ -96,19 +146,40 @@ impl Fold {
             .expect("the fold holds its view between records")
     }
 
-    /// What a record comes to. Records are given in the tape's order, from its first.
-    pub fn take(&mut self, delivered: &Delivered) -> Result<Took, Refused> {
-        match self.door.take(delivered)? {
+    /// The view, taken out of its place while a record steps it.
+    fn taken(&mut self) -> View {
+        self.view
+            .take()
+            .expect("the fold holds its view between records")
+    }
+
+    /// What a record comes to. Records are given in the tape's order, from its first. Once the
+    /// fold has taken a record no further, it takes none after it.
+    pub fn take(&mut self, delivered: &Delivered) -> Result<Took, NotTaken> {
+        if self.stopped {
+            return Err(NotTaken::Stopped);
+        }
+        let took = self.step(delivered);
+        self.stopped = took.is_err();
+        took
+    }
+
+    /// A record, judged by its place against the view's cut before the door sees it: the door
+    /// and the view move only for the record at the cut.
+    fn step(&mut self, delivered: &Delivered) -> Result<Took, NotTaken> {
+        let position = delivered.record.seq.0;
+        match Mag::from_u64(position).compare(self.view().next()) {
+            Cmp::Less => return Ok(Took::NotAfter),
+            Cmp::Greater => return Err(NotTaken::Ahead { position }),
+            Cmp::Equal => {}
+        }
+        match self.door.take(delivered).map_err(NotTaken::Refused)? {
             Passed::Arrived {
                 arrived,
                 not_of_its_grammar,
             } => {
                 let flow = arrived.flow().clone();
-                let view = self
-                    .view
-                    .take()
-                    .expect("the fold holds its view between records");
-                match view.apply(arrived) {
+                match self.taken().apply(arrived) {
                     Applied::After { now, gave, expired } => {
                         self.view = Some(now);
                         Ok(Took::Gave {
@@ -118,17 +189,34 @@ impl Fold {
                             not_of_its_grammar,
                         })
                     }
-                    Applied::NotAfter { as_it_was } => {
+                    Applied::NotAfter { as_it_was } | Applied::Ahead { as_it_was } => {
                         self.view = Some(as_it_was);
-                        Ok(Took::NotAfter {
-                            flow,
-                            not_of_its_grammar,
-                        })
+                        Err(NotTaken::Unapplied { position })
                     }
                 }
             }
-            Passed::Carried(carried) => Ok(Took::Carried(carried)),
-            Passed::Custody(custody) => Ok(Took::Custody(custody)),
+            Passed::Carried { carried, unframed } => {
+                let expired = self.advance(unframed, position)?;
+                Ok(Took::Carried { carried, expired })
+            }
+            Passed::Custody { custody, unframed } => {
+                let expired = self.advance(unframed, position)?;
+                Ok(Took::Custody { custody, expired })
+            }
+        }
+    }
+
+    /// The view moved past a record at its cut that is no frame: each act its reading expired.
+    fn advance(&mut self, unframed: Unframed, position: u64) -> Result<Vec<Digest>, NotTaken> {
+        match self.taken().advance(unframed) {
+            Advanced::After { now, expired } => {
+                self.view = Some(now);
+                Ok(expired)
+            }
+            Advanced::NotAfter { as_it_was } | Advanced::Ahead { as_it_was } => {
+                self.view = Some(as_it_was);
+                Err(NotTaken::Unapplied { position })
+            }
         }
     }
 }

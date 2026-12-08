@@ -3,9 +3,9 @@
 //! Each record of a tape is counted once, under exactly one of: what the kernel's fold gave of a
 //! frame of a flow (each assertion by its force; a repair owed, by the description that was read;
 //! the desk's instruction as the fold judged it, the custodian's tie by its verdict, and its
-//! attempts and withholds by how the fold judged each use), a frame the view had already taken a
-//! record at or after, a part of a unit, one of a transport's own frames, the fault a transport
-//! recorded, or the tape's own custody. A mark that matched is counted beside them, and so is
+//! attempts and withholds by how the fold judged each use), a record the fold had taken already,
+//! a part of a unit, one of a transport's own frames, the fault a transport recorded, or the
+//! tape's own custody. A mark that matched is counted beside them, and so is
 //! each act a record's reading expired.
 //!
 //! A tape with a channel nobody reads is not counted. Its set-up is refused, naming every such
@@ -25,7 +25,7 @@ use tape::directory::{self, Delivery, Reader};
 use tape::record::{StreamId, Why};
 
 use crate::door::{Carried, Custody, Door, Refused, Way};
-use crate::fold::{Fold, Took};
+use crate::fold::{Fold, NotTaken, Took};
 
 /// Which way a flow goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -234,9 +234,11 @@ pub struct Count {
     pub malformed: BTreeMap<String, OfTransport>,
     /// The tape's own custody.
     pub custody: OfCustody,
-    /// Frames the fold did not apply because they were not after the records it had applied.
+    /// Records before the view's cut, which the fold had taken already: neither the door nor the
+    /// view moved for them.
     pub not_after: u64,
-    /// Acts of the desk's that a record's reading expired while they awaited a tie.
+    /// Acts of the desk's that a record's reading expired while they awaited a tie: a frame's
+    /// reading, or any other record's.
     pub expired: u64,
     /// The stream each frame is on: its received flow's names and its transport.
     streams: BTreeMap<StreamId, (String, String, String)>,
@@ -249,6 +251,8 @@ pub enum NotCounted {
     Tape(directory::Error),
     /// It holds channels nobody reads: each refusal, each channel named once.
     SetUp(Vec<Refused>),
+    /// The fold took one of its records no further.
+    Fold(NotTaken),
 }
 
 impl fmt::Display for NotCounted {
@@ -261,6 +265,9 @@ impl fmt::Display for NotCounted {
                     writeln!(f, "  {one:?}")?;
                 }
                 Ok(())
+            }
+            NotCounted::Fold(not_taken) => {
+                write!(f, "the fold took a record no further: {not_taken}")
             }
         }
     }
@@ -322,9 +329,7 @@ impl Count {
         loop {
             match reader.next_delivered().map_err(NotCounted::Tape)? {
                 Delivery::Record(delivered) => {
-                    let took = fold
-                        .take(&delivered)
-                        .map_err(|refused| NotCounted::SetUp(vec![refused]))?;
+                    let took = fold.take(&delivered).map_err(NotCounted::Fold)?;
                     count.took(&took);
                 }
                 Delivery::Marked { .. } => count.marked(),
@@ -344,15 +349,23 @@ impl Count {
                 not_of_its_grammar: _,
             } => {
                 self.flows.entry(flow_name(flow)).or_default().gave(gave);
-                self.expired += u64::try_from(expired.len()).expect("a count in memory fits 64 bits");
+                self.expire(expired);
             }
-            Took::NotAfter {
-                flow: _,
-                not_of_its_grammar: _,
-            } => self.not_after += 1,
-            Took::Carried(carried) => self.carried(carried),
-            Took::Custody(custody) => self.custody(custody),
+            Took::Carried { carried, expired } => {
+                self.carried(carried);
+                self.expire(expired);
+            }
+            Took::Custody { custody, expired } => {
+                self.custody(custody);
+                self.expire(expired);
+            }
+            Took::NotAfter => self.not_after += 1,
         }
+    }
+
+    /// Acts a record's reading expired.
+    fn expire(&mut self, expired: &[exact::schema::Digest]) {
+        self.expired += u64::try_from(expired.len()).expect("a count in memory fits 64 bits");
     }
 
     /// A mark that matched.
@@ -360,8 +373,8 @@ impl Count {
         self.marks += 1;
     }
 
-    /// The records filed under every class: what the fold gave of each flow's frames, the frames
-    /// it did not apply, the parts, the transports' own frames and faults, and custody. Every
+    /// The records filed under every class: what the fold gave of each flow's frames, the records
+    /// it had taken already, the parts, the transports' own frames and faults, and custody. Every
     /// record is filed once, so this is the number of records.
     pub fn filed(&self) -> u64 {
         let flows: u64 = self.flows.values().map(|of| of.frames).sum();
