@@ -11,9 +11,15 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+codec = { path = "../codec" }
 exact = { path = "../exact" }
 sha2 = "0.11"
 tape = { path = "../tape" }
+
+[dev-dependencies]
+# A test's catalog is the compiled one with a description added, edited as the JSON it is, and
+# an archived reply is read out of its fixture's wrapper.
+serde_json = "1"
 
 [lints]
 workspace = true

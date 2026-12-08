@@ -1,0 +1,396 @@
+//! The count: every record of a tape through the door and the kernel's fold, filed under what it
+//! is.
+//!
+//! Each record of a tape is counted once, under exactly one of: what the kernel's fold gave of a
+//! frame of a flow (each assertion by its force; a repair owed, by the description that was
+//! read; a statement, an instruction or a tie of the desk's own), a part of a unit, one of a
+//! transport's own frames, the fault a transport recorded, or the tape's own custody. A mark
+//! that matched is counted beside them.
+//!
+//! A tape with a channel nobody reads is not counted. Its set-up is refused, naming every such
+//! channel once, and no record of it is folded: what the tape holds is read whole or not read.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::Path;
+
+use codec::rows_description::LoadedCatalog;
+use exact::evidence::{Flow, Reading};
+use exact::opt::Opt;
+use exact::text::Text;
+use exact::view::{Applied, Force, Gave, View};
+use tape::directory::{self, Delivery, Reader};
+use tape::record::{StreamId, Why};
+
+use crate::door::{Custody, Door, Passed, Refused, Way};
+
+/// Which way a flow goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Going {
+    /// What an origin sent.
+    Received,
+    /// What the desk sent an origin: its acts.
+    Sent,
+    /// What a writer stated on a channel of its own.
+    Stated,
+}
+
+fn going(way: Way) -> Going {
+    match way {
+        Way::Received => Going::Received,
+        Way::Sent => Going::Sent,
+    }
+}
+
+/// A flow by its names: which way, the origin (none for a statement), and the channel.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FlowName {
+    pub going: Going,
+    pub origin: String,
+    pub channel: String,
+}
+
+fn name(text: &Text) -> String {
+    String::from_utf8_lossy(text.bytes()).into_owned()
+}
+
+fn flow_name(flow: &Flow) -> FlowName {
+    match flow {
+        Flow::Received { origin, channel } => FlowName {
+            going: Going::Received,
+            origin: name(origin),
+            channel: name(channel),
+        },
+        Flow::Sent { origin, channel } => FlowName {
+            going: Going::Sent,
+            origin: name(origin),
+            channel: name(channel),
+        },
+        Flow::Stated { channel } => FlowName {
+            going: Going::Stated,
+            origin: String::new(),
+            channel: name(channel),
+        },
+    }
+}
+
+/// The description a repair owed is against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Against {
+    /// The codec's grammar.
+    Codec,
+    /// The channel's: no description is of the flow, or its telling leads to no row.
+    Channel,
+    /// A row, by its index.
+    Row(usize),
+    /// The kernel's own form of a statement on one of the desk's own channels.
+    Statement,
+}
+
+fn against(reading: &Reading) -> Against {
+    match reading {
+        Reading::Codec => Against::Codec,
+        Reading::Channel => Against::Channel,
+        Reading::Row { index } => Against::Row(*index),
+        Reading::Statement => Against::Statement,
+    }
+}
+
+/// What the kernel's fold gave of the frames of one flow.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OfFlow {
+    /// Frames of the flow the fold applied.
+    pub frames: u64,
+    /// Assertions those frames established, by their force.
+    pub constitutive: u64,
+    pub reportive: u64,
+    /// Repairs owed, by the description each was read against.
+    pub owed: BTreeMap<Against, u64>,
+    /// A principal's statements taken in.
+    pub stated: u64,
+    /// The desk's instructions: admitted with their hand-off released, and not admitted.
+    pub admitted: u64,
+    pub not_admitted: u64,
+    /// The custodian's ties.
+    pub tied: u64,
+}
+
+impl OfFlow {
+    fn gave(&mut self, gave: &Gave) {
+        self.frames += 1;
+        match gave {
+            Gave::World { held } => {
+                for one in held {
+                    match one.force() {
+                        Force::Constitutive => self.constitutive += 1,
+                        Force::Reportive => self.reportive += 1,
+                    }
+                }
+            }
+            Gave::Owed { owed } => *self.owed.entry(against(owed.reading())).or_insert(0) += 1,
+            Gave::Stated => self.stated += 1,
+            Gave::Instructed { released } => match released {
+                Opt::Some { value: _ } => self.admitted += 1,
+                Opt::None => self.not_admitted += 1,
+            },
+            Gave::Tied { tie: _ } => self.tied += 1,
+        }
+    }
+}
+
+/// A transport's own frames of one kind, or its recorded faults: how many, and how many of them
+/// were not of the transport's form.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OfTransport {
+    pub frames: u64,
+    pub not_of_its_form: u64,
+}
+
+/// How streams ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ends {
+    /// The desk stopped reading, by its own rule.
+    pub desk: u64,
+    /// The origin closed the stream.
+    pub origin: u64,
+    /// The transport failed.
+    pub failed: u64,
+}
+
+/// The tape's own custody.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OfCustody {
+    pub began: u64,
+    pub stopped: u64,
+    pub opened: u64,
+    pub ended: Ends,
+    /// Hand-overs that waited for room, and the nanoseconds they waited on the monotonic clock.
+    pub held: u64,
+    pub held_ns: u64,
+}
+
+/// Every record of a tape, filed under what it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Count {
+    /// Every record the tape's reader delivered.
+    pub records: u64,
+    /// Marks that matched.
+    pub marks: u64,
+    /// What the fold gave of each flow's frames.
+    pub flows: BTreeMap<FlowName, OfFlow>,
+    /// Parts of units, by the flow of the stream they are on.
+    pub parts: BTreeMap<FlowName, u64>,
+    /// A transport's own frames, by the transport, the way they went and the kind.
+    pub transport: BTreeMap<(String, Going, u8), OfTransport>,
+    /// Faults the transports recorded, by the transport.
+    pub malformed: BTreeMap<String, OfTransport>,
+    /// The tape's own custody.
+    pub custody: OfCustody,
+    /// Frames the fold did not apply because they were not after the records it had applied.
+    pub not_after: u64,
+    /// The stream each frame is on: its received flow's names and its transport.
+    streams: BTreeMap<StreamId, (String, String, String)>,
+}
+
+/// Why a tape is not counted.
+#[derive(Debug)]
+pub enum NotCounted {
+    /// Its records could not be read.
+    Tape(directory::Error),
+    /// It holds channels nobody reads: each refusal, each channel named once.
+    SetUp(Vec<Refused>),
+}
+
+impl fmt::Display for NotCounted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NotCounted::Tape(error) => write!(f, "the tape could not be read: {error}"),
+            NotCounted::SetUp(refused) => {
+                writeln!(f, "the tape holds what no reader reads:")?;
+                for one in refused {
+                    writeln!(f, "  {one:?}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for NotCounted {}
+
+/// Whether two refusals name one channel: two streams refused for one reason are one channel
+/// with no reader.
+fn one_channel(seen: &Refused, refused: &Refused) -> bool {
+    match (seen, refused) {
+        (
+            Refused::Stream {
+                stream: _,
+                set_up: seen,
+            },
+            Refused::Stream {
+                stream: _,
+                set_up: refused,
+            },
+        ) => seen == refused,
+        (seen, refused) => seen == refused,
+    }
+}
+
+/// Read every record of a tape through the door, and say whether every channel on it has its
+/// reader. The door back, at the tape's end, where every one has.
+pub fn set_up(tape: &Path, mut door: Door) -> Result<Door, NotCounted> {
+    let mut reader = Reader::open(tape);
+    let mut refusals: Vec<Refused> = Vec::new();
+    loop {
+        match reader.next_delivered().map_err(NotCounted::Tape)? {
+            Delivery::Record(delivered) => {
+                if let Err(refused) = door.take(&delivered) {
+                    if !refusals.iter().any(|seen| one_channel(seen, &refused)) {
+                        refusals.push(refused);
+                    }
+                }
+            }
+            Delivery::Marked { .. } => {}
+            Delivery::End(_) => break,
+        }
+    }
+    if refusals.is_empty() {
+        Ok(door)
+    } else {
+        Err(NotCounted::SetUp(refusals))
+    }
+}
+
+impl Count {
+    /// Every record of a tape, filed under what it is, folded from this view: where every
+    /// channel on the tape has its reader. The catalog is the one the door reads streams by.
+    pub fn of(tape: &Path, catalog: LoadedCatalog, view: View) -> Result<Count, NotCounted> {
+        let door = set_up(tape, Door::new(catalog))?;
+        let mut door = Door::new(door.into_catalog());
+        let mut count = Count::default();
+        let mut view = view;
+        let mut reader = Reader::open(tape);
+        loop {
+            match reader.next_delivered().map_err(NotCounted::Tape)? {
+                Delivery::Record(delivered) => {
+                    count.records += 1;
+                    let passed = door
+                        .take(&delivered)
+                        .map_err(|refused| NotCounted::SetUp(vec![refused]))?;
+                    view = count.file(passed, view);
+                }
+                Delivery::Marked { .. } => count.marks += 1,
+                Delivery::End(_) => return Ok(count),
+            }
+        }
+    }
+
+    /// The records filed under every class: what the fold gave of each flow's frames, the frames
+    /// it did not apply, the parts, the transports' own frames and faults, and custody. Every
+    /// record is filed once, so this is the number of records.
+    pub fn filed(&self) -> u64 {
+        let flows: u64 = self.flows.values().map(|of| of.frames).sum();
+        let parts: u64 = self.parts.values().sum();
+        let transport: u64 = self.transport.values().map(|of| of.frames).sum();
+        let malformed: u64 = self.malformed.values().map(|of| of.frames).sum();
+        let custody = &self.custody;
+        let ended = custody.ended.desk + custody.ended.origin + custody.ended.failed;
+        let custody = custody.began + custody.stopped + custody.opened + ended + custody.held;
+        flows + self.not_after + parts + transport + malformed + custody
+    }
+
+    /// The flow of a frame on a stream, the way it went.
+    fn on(&self, stream: StreamId, way: Way) -> FlowName {
+        match self.streams.get(&stream) {
+            Some((origin, channel, _)) => FlowName {
+                going: going(way),
+                origin: origin.clone(),
+                channel: channel.clone(),
+            },
+            None => unreachable!("the door passes a frame only on a stream it saw open"),
+        }
+    }
+
+    /// The transport of the stream a frame is on.
+    fn transport_of(&self, stream: StreamId) -> String {
+        match self.streams.get(&stream) {
+            Some((_, _, transport)) => transport.clone(),
+            None => unreachable!("the door passes a frame only on a stream it saw open"),
+        }
+    }
+
+    /// File what the door passed, applying a frame of a flow to the view, and give the view on.
+    fn file(&mut self, passed: Passed, view: View) -> View {
+        match passed {
+            Passed::Arrived {
+                arrived,
+                not_of_its_grammar: _,
+            } => {
+                let flow = flow_name(arrived.flow());
+                match view.apply(arrived) {
+                    Applied::After { now, gave } => {
+                        self.flows.entry(flow).or_default().gave(&gave);
+                        now
+                    }
+                    Applied::NotAfter { as_it_was } => {
+                        self.not_after += 1;
+                        as_it_was
+                    }
+                }
+            }
+            Passed::Part { stream, way } => {
+                *self.parts.entry(self.on(stream, way)).or_insert(0) += 1;
+                view
+            }
+            Passed::Transport {
+                stream,
+                way,
+                kind,
+                tree,
+            } => {
+                let of = self
+                    .transport
+                    .entry((self.transport_of(stream), going(way), kind))
+                    .or_default();
+                of.frames += 1;
+                if tree.is_err() {
+                    of.not_of_its_form += 1;
+                }
+                view
+            }
+            Passed::Malformed { stream, tree } => {
+                let of = self.malformed.entry(self.transport_of(stream)).or_default();
+                of.frames += 1;
+                if tree.is_err() {
+                    of.not_of_its_form += 1;
+                }
+                view
+            }
+            Passed::Custody(custody) => {
+                self.custody(custody);
+                view
+            }
+        }
+    }
+
+    fn custody(&mut self, custody: Custody) {
+        match custody {
+            Custody::Began => self.custody.began += 1,
+            Custody::Stopped => self.custody.stopped += 1,
+            Custody::Opened { stream, opened } => {
+                self.custody.opened += 1;
+                self.streams
+                    .insert(stream, (opened.origin, opened.channel, opened.transport));
+            }
+            Custody::Ended { stream: _, why } => match why {
+                Why::Desk => self.custody.ended.desk += 1,
+                Why::Origin => self.custody.ended.origin += 1,
+                Why::Failed(_) => self.custody.ended.failed += 1,
+            },
+            Custody::Held(held) => {
+                self.custody.held += 1;
+                self.custody.held_ns += held.waited_ns();
+            }
+        }
+    }
+}
