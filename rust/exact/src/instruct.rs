@@ -62,9 +62,18 @@
 //! the fold where it admits an instruction; it cannot be copied; and it owns the act it is of
 //! and the act's identity, so the bytes sent are encoded from it and from nothing beside it.
 //! On the wire the act's key is that identity in the venue's key form, a term of the venue's
-//! protocol. Where a venue assigns the key itself as the act is sent, the sender states which
-//! key it put the hand-off under, and that statement is what ties a frame sent back to its
-//! instruction.
+//! protocol. Where a venue assigns the key itself as the act is sent, the key is the one
+//! requested, and the identity also goes in the field the venue echoes back.
+//!
+//! ## A tie
+//!
+//! The custodian, the one process that holds the venue's keys and sockets, ties a hand-off
+//! before its bytes leave: it appends to a channel of its own, and syncs, its statement that
+//! the act goes under this key of the venue's (`Tie`). A hand-off a tie names is spent, and is
+//! never sent again, whatever follows: a death between the tie and the bytes leaves the tie on
+//! the tape. Whether the venue performed the act is then the venue's own log under that key,
+//! read like any other log, by its own step or by a read-back. A retry is a new instruction,
+//! charged as a new attempt.
 //!
 //! ## The instant of an act
 //!
@@ -433,6 +442,30 @@ impl Handoff {
     }
 }
 
+/// The custodian's statement that the act of a hand-off goes under a key of the venue's: the
+/// instruction's identity, and the key.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Tie {
+    pub instruction: Digest,
+    pub key: Scoped,
+}
+
+fn is_of_it(tie: &Tie, instruction: &Digest) -> bool {
+    tie.instruction == *instruction
+}
+
+/// Whether a tie among these names this instruction.
+pub fn tied(ties: &[Tie], instruction: &Digest) -> bool {
+    let mut found = false;
+    let mut i: usize = 0;
+    while i < ties.len() {
+        let names_it = is_of_it(&ties[i], instruction);
+        found = either(found, names_it);
+        i += 1;
+    }
+    found
+}
+
 /// Whether a hand-off may still be put on the wire at a cut and an instant: the mandate it
 /// was charged to still stands for its act. Nothing is charged again.
 pub fn still_authorized(
@@ -692,6 +725,22 @@ pub fn instruction_from(node: &Node) -> Option<Instruction> {
     }
 }
 
+/// The tie a tree is, where it is one: the instruction's identity, and the venue's key.
+pub fn tie_from(node: &Node) -> Option<Tie> {
+    let items = match exactly(node, 2) {
+        Some(items) => items,
+        None => return None,
+    };
+    let instruction = match digest_from(&items[0]) {
+        Some(instruction) => instruction,
+        None => return None,
+    };
+    match scoped_from(&items[1]) {
+        Some(key) => Some(Tie { instruction, key }),
+        None => None,
+    }
+}
+
 /// What a frame on the desk's channel instructs, where it is an instruction beside its
 /// attestation's bytes.
 pub fn desk_stated(root: &Node) -> Option<Instruction> {
@@ -785,6 +834,12 @@ fn claim_to(claim: &Claim) -> Node {
     }
 }
 
+/// The tree of a tie.
+pub fn tie_to(tie: &Tie) -> Node {
+    let items = with_item(Vec::new(), digest_to(&tie.instruction));
+    array(with_item(items, scoped_to(&tie.key)))
+}
+
 /// The tree of an instruction.
 pub fn instruction_to(instruction: &Instruction) -> Node {
     let items = with_item(Vec::new(), head_to(&instruction.follows));
@@ -799,8 +854,8 @@ mod tests {
     //! of an act, and the form of an instruction and of its frame, read back.
 
     use super::{
-        desk_stated, established, held_already, instruction_from, instruction_to, Claim,
-        Instructed, Instruction, Intent, WallClock,
+        desk_stated, established, held_already, instruction_from, instruction_to, tie_from, tie_to,
+        tied, Claim, Instructed, Instruction, Intent, Tie, WallClock,
     };
     use crate::authority::{ActScope, ClaimBasis};
     use crate::description::Code;
@@ -1138,6 +1193,31 @@ mod tests {
         no_mandate[2] = text("01");
         assert!(instruction_from(&Node::Array { items: no_mandate }).is_none());
         assert!(instruction_from(&Node::Null).is_none());
+    }
+
+    /// A tie is read back from its tree as itself, and names the one instruction it ties. A
+    /// tree that is not a tie's form is none.
+    #[test]
+    fn a_tie_names_the_instruction_it_ties() {
+        let tie = Tie {
+            instruction: digest(11),
+            key: scoped("a client order id"),
+        };
+        assert!(tie_from(&tie_to(&tie)) == Some(tie.clone()));
+        let ties = vec![tie];
+        assert!(tied(&ties, &digest(11)));
+        assert!(!tied(&ties, &digest(12)));
+        assert!(!tied(&[], &digest(11)));
+        let mut parts = items(tie_to(&ties[0]));
+        parts.pop();
+        assert!(tie_from(&Node::Array { items: parts }).is_none());
+        let mut not_a_digest = items(tie_to(&ties[0]));
+        not_a_digest[0] = text("11");
+        assert!(tie_from(&Node::Array {
+            items: not_a_digest
+        })
+        .is_none());
+        assert!(tie_from(&Node::Null).is_none());
     }
 
     /// A frame on the desk's channel is an instruction beside its attestation's bytes, both.
