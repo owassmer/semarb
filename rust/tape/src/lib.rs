@@ -14,10 +14,7 @@
 //!   in one of its two uses, an attempt or a withhold.
 //! - `submission`: the statements other processes on the host hand the tape's one appender.
 //! - `this_run`: what the process that writes the tape states of itself, and its clocks.
-//! - `blob`: bytes kept once under their digest beside the tape, each binding of a source to
-//!   them a statement on the tape.
 
-pub mod blob;
 mod compressed;
 pub mod directory;
 pub mod encoding;

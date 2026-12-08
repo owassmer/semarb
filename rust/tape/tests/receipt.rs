@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tape::directory::{End, Next, Reader};
-use tape::receipt::{self, Clock, Polled, Settings, Shut, Synced, HELD};
+use tape::receipt::{self, Clock, Held, Polled, Settings, Shut, Synced, HELD};
 use tape::record::{Digest, Frame, Record, Run, RunId, Seq, Stamp, What, Why};
 
 /// A directory of this test's own, empty.
@@ -342,7 +342,7 @@ fn a_synced_statement_is_stamped_when_it_takes_its_place() {
             if let What::Stated { channel, bytes, .. } = &record.what {
                 if channel == HELD {
                     // The monotonic instant at which the wait ended.
-                    return Some(u64::from_le_bytes(bytes[24..32].try_into().unwrap()));
+                    return Some(Held::of(bytes).unwrap().to.monotonic_ns);
                 }
             }
             None
@@ -354,6 +354,31 @@ fn a_synced_statement_is_stamped_when_it_takes_its_place() {
         "the tie is stamped before the wait it waited"
     );
     fs::remove_dir_all(&directory).unwrap();
+}
+
+/// A hold's statement is its four instants, and bytes of any other length are no hold.
+#[test]
+fn a_hold_is_its_four_instants_and_nothing_else() {
+    let held = Held {
+        from: Stamp {
+            wall_ns: 1,
+            monotonic_ns: 2,
+        },
+        to: Stamp {
+            wall_ns: u64::MAX,
+            monotonic_ns: 4,
+        },
+    };
+    let bytes = held.bytes();
+    assert_eq!(bytes.len(), 32);
+    assert_eq!(Held::of(&bytes), Ok(held));
+    assert_eq!(
+        Held::of(&bytes[..31]),
+        Err(tape::encoding::Fault::Short)
+    );
+    let mut longer = bytes.clone();
+    longer.push(0);
+    assert_eq!(Held::of(&longer), Err(tape::encoding::Fault::Long));
 }
 
 #[test]
@@ -425,17 +450,15 @@ fn a_hand_over_that_waits_says_for_how_long_and_goes_on_when_room_is_made() {
     for record in &records {
         match &record.what {
             What::Stated { channel, bytes, .. } if channel == HELD => {
-                let instant =
-                    |n: usize| u64::from_le_bytes(bytes[n * 8..n * 8 + 8].try_into().unwrap());
-                assert_eq!(bytes.len(), 32);
-                assert!(instant(2) >= instant(0) && instant(3) >= instant(1));
+                // A hold's bytes are one hold's form whole, written the one way.
+                let held = Held::of(bytes).unwrap();
+                assert_eq!(held.bytes(), *bytes);
+                assert!(held.to.wall_ns >= held.from.wall_ns);
+                assert!(held.to.monotonic_ns >= held.from.monotonic_ns);
                 // The hold is stamped when it ended.
-                assert_eq!(
-                    (record.at.wall_ns, record.at.monotonic_ns),
-                    (instant(2), instant(3))
-                );
+                assert_eq!(record.at, held.to);
                 holds += 1;
-                waited += instant(3) - instant(1);
+                waited += held.to.monotonic_ns - held.from.monotonic_ns;
             }
             What::Began(_)
             | What::Stopped { .. }

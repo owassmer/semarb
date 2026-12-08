@@ -51,13 +51,63 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::directory::{self, Appender};
+use crate::encoding::Fault;
 use crate::segment;
 use crate::submission::Submissions;
 use crate::record::{Cut, Frame, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What, Why};
 
-/// The channel of a hold. Its bytes are four little-endian 64-bit numbers: the wall and
-/// monotonic instants at which the hand-over began to wait, and those at which it went on.
+/// The channel of a hold, the tape's own: each statement on it is a [`Held`].
 pub const HELD: &str = "tape/held";
+
+/// A hold: the instant the hand-over began to wait for room, and the instant it went on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Held {
+    pub from: Stamp,
+    pub to: Stamp,
+}
+
+impl Held {
+    /// Its statement's bytes: four little-endian 64-bit numbers, the wall and monotonic
+    /// instants at which the hand-over began to wait, and those at which it went on.
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(32);
+        for instant in [
+            self.from.wall_ns,
+            self.from.monotonic_ns,
+            self.to.wall_ns,
+            self.to.monotonic_ns,
+        ] {
+            bytes.extend_from_slice(&instant.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// The hold a statement's bytes state, where they are one hold's whole.
+    pub fn of(bytes: &[u8]) -> Result<Held, Fault> {
+        let Ok(instants) = <&[u8; 32]>::try_from(bytes) else {
+            return Err(if bytes.len() < 32 {
+                Fault::Short
+            } else {
+                Fault::Long
+            });
+        };
+        let at = |place: usize| {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&instants[place..place + 8]);
+            u64::from_le_bytes(word)
+        };
+        Ok(Held {
+            from: Stamp {
+                wall_ns: at(0),
+                monotonic_ns: at(8),
+            },
+            to: Stamp {
+                wall_ns: at(16),
+                monotonic_ns: at(24),
+            },
+        })
+    }
+}
 
 /// The sizes of a run.
 #[derive(Debug, Clone)]
@@ -307,14 +357,10 @@ impl Shared {
             self.waiting.fetch_sub(1, Ordering::SeqCst);
             waited?;
             let to = (self.clock)();
-            let mut interval = Vec::with_capacity(32);
-            for instant in [from.wall_ns, from.monotonic_ns, to.wall_ns, to.monotonic_ns] {
-                interval.extend_from_slice(&instant.to_le_bytes());
-            }
             let held = What::Stated {
                 run,
                 channel: HELD.to_owned(),
-                bytes: interval,
+                bytes: Held { from, to }.bytes(),
             };
             self.place(&mut order, to, held)?;
         }
