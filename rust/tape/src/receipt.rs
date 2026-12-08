@@ -394,6 +394,12 @@ impl Receipt {
         (self.shared.clock)()
     }
 
+    /// The clock the tape was opened with. Whatever stamps a record of this writer's reads it,
+    /// so every stamp of the run is a reading of the one clock its run names.
+    pub fn clock(&self) -> Clock {
+        self.shared.clock.clone()
+    }
+
     /// Hand over a record this writer makes, at an instant.
     pub(crate) fn hand_over(&self, what: What, at: Stamp) -> Result<Seq, Shut> {
         self.shared.hand(self.run, at, what)
