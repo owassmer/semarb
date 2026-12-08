@@ -11,15 +11,20 @@ act as an opaque effect: whatever an act is, its lifecycle is this one, and an a
 supply the one relation this module takes from outside, whether a record of the origin's under the
 act's key is terminal for it.
 
-**Time is what the tape proves, on the clock it was read on.** Every record carries the reading its
-writer took on the clock its run stamps with: a clock of one boot of one host, which is never set
-and counts through sleep. A reading is exact on its own clock, so readings of one clock are compared
-directly, and readings of two clocks not at all. Records are placed on the tape in an order that is
-not the order their readings were taken, so what the tape knows of the present is, for each clock,
-the greatest reading of it applied so far: each was taken before now. A clock can also end: a run
-on another boot of the same host proves every clock of the earlier boot will never be read again,
-since a host runs one boot at a time and never returns to one. The module takes that relation as a
-parameter, `ends c c'`: a reading of `c'` proves `c` ended.
+**Time is what the tape proves, on the clock it was read on.** Every record is placed by a run of
+the tape's appender, and carries the reading that run took on its clock: a clock of one boot of one
+host, which is never set and counts through sleep. A reading is exact on its own clock, so readings
+of one clock are compared directly, and readings of two clocks not at all. Records are placed on
+the tape in an order that is not the order their readings were taken, so what the tape knows of the
+present is, for each clock, the greatest reading of it applied so far: each was taken before now.
+
+**A clock ends with its boot.** A tape has one appender at a time, so its runs are successive, and a
+host runs one boot at a time and never returns to one. So the beginning of a run (`began`) on a
+boot of a host proves that every clock of every other boot of that host the tape has read will never
+be read again: each was read before this run began, by a run of an earlier boot. Every clock domain
+of the earlier boot ends at that cut, whichever run read it last, while a change of run or of clock
+domain within one boot ends nothing. The module takes the relation as a parameter, `ends c c'`: the
+beginning of a run reading `c'` proves `c` ended.
 
 **An instruction is judged once, at its record.** The desk names each instruction by the digest of
 its bytes, which state its deadline: the last reading of one clock at which its act may be
@@ -32,25 +37,31 @@ again change nothing.
 and the tape makes that statement durable before any of its bytes leave. The tie makes the act
 eligible where, at the tie's place, the act is admitted and not yet tied, and the tie's own reading
 (the appender's, as the tie took its place) is within the deadline. Otherwise the tie spends the
-act. Either way the act is never tied again.
+act. Either way the act is never tied again, and it is bound to the run that wrote the tie.
 
-**An eligible act has one right, with two uses.** The custodian that appended the tie holds the
-tape's witness that the tie is durable, which is linear, and with the eligible verdict it makes the
-one right to send the act. Its use reads the clock after the custodian's last wait (`before`). The
-commitment was durable before the right existed, and the right existed before `before` was read, so
-where `before` is within the deadline, so was the commitment, and no write is begun at a reading
-past it, whatever the custodian waited for in between. There it attempts: it enters the write at
-once, and its record carries `before`, with the stream the write went on and the reading taken after
-the write returned, which with `before` encloses entry. Where `before` is past the deadline, or the
-transport could not enter the write, or the run carries no such act, it withholds, stating that the
-attempt was ruled out before transport entry and why. Neither reading bounds how long entry itself takes, which this
-host does not; where entry must be bounded, the origin's own expiry under its clock does it, as the
-act's protocol terms say. That one right exists per eligible tie is the custody boundary's premise;
-the fold holds its side, that it accepts at most one use per act.
+**An eligible act has one right, with two uses, and only the tying run holds it.** The run that
+appended the tie holds the tape's witness that the tie is durable, which is linear, and with the
+eligible verdict it makes the one right to send the act. The right dies with that run. Its use
+reads the clock after the run's last wait (`before`): the commitment was durable before the right
+existed, and the right existed before `before` was read, so a `before` within the deadline bounds
+the commitment within it, and no write is begun at a reading past it. There the run attempts: it
+enters the write at once, and records `before`, the stream the write went on, and the reading taken
+after the call returned, which with `before` encloses entry. Where `before` is past the deadline,
+the readiness sample was late: the run withholds, and whether the commitment itself was on time is
+not settled unless something else evidences it. It also withholds where the transport could not
+enter the write, or where the run carries no such act, stating why. A use stated by any other run
+changes nothing: that run held no right of the act, so its statement is no evidence of what became
+of the first run's write, and the act's effect stays open. That one right exists per eligible tie
+within the tying run is the custody boundary's premise; the fold holds its side, that it accepts
+at most one use per act, and only from that run.
+
+**What a reading does not bound.** Neither reading bounds how long local entry itself takes, which
+this host does not. An origin's own expiry under its clock bounds the event at the origin that its
+terms govern, and nothing local; a term that governs local entry needs a local bound.
 
 **An admitted act expires** at the first record that proves its deadline over, where no tie has
-reached it: a reading of its clock past the deadline, or a reading that proves its clock ended. The
-desk reads that off its tape and instructs again if it still wants the act.
+reached it: a reading of its clock past the deadline, or the beginning of a run on a later boot of
+its host. The desk reads that off its tape and instructs again if it still wants the act.
 
 **An effect stays open until the origin settles it.** An eligible or attempted act's effect may
 have reached the origin. A record of the origin's under the act's key that its protocol's terms
@@ -100,12 +111,16 @@ inductive DeskRecord (C : Type) where
   /-- A record of the origin's under the act's key, and whether the act's protocol terms make it
   terminal for the act. -/
   | outcome (id : Digest) (terminal : Bool)
+  /-- The beginning of a run of the tape's appender: its reading proves every clock of another boot
+  of its host ended. -/
+  | began
   /-- Any other record: its reading still advances what the tape proves of time. -/
   | other
 
-/-- A record at its place, with its writer's reading. -/
-structure Placed (C : Type) where
+/-- A record at its place: the run that placed it, that run's reading, and the record. -/
+structure Placed (C R : Type) where
   reading : Reading C
+  writer : R
   record : DeskRecord C
 
 /-- Where an act stands. -/
@@ -119,17 +134,18 @@ inductive Standing where
   | settled
   deriving DecidableEq
 
-/-- An act the log keeps: its deadline and where it stands. -/
-structure Entry (C : Type) where
+/-- An act the log keeps: its deadline, where it stands, and the run that tied it, where one did. -/
+structure Entry (C R : Type) where
   deadline : Deadline C
   standing : Standing
+  tiedBy : Option R
 
 /-- The desk's acts at a cut: what the prefix proves of time, and each act it keeps. -/
-structure ActLog (C : Type) where
+structure ActLog (C R : Type) where
   time : Time C
-  acts : Digest → Option (Entry C)
+  acts : Digest → Option (Entry C R)
 
-variable {C : Type} [DecidableEq C]
+variable {C : Type} [DecidableEq C] {R : Type} [DecidableEq R]
 
 /-! ## 2. Time on the tape -/
 
@@ -150,10 +166,10 @@ def pastLast : Option Int → Int → Bool
 
 def Time.empty : Time C := ⟨fun _ => none, fun _ => false⟩
 
-/-- What the prefix proves with one more reading. -/
-def Time.step (ends : C → C → Bool) (t : Time C) (r : Reading C) : Time C where
+/-- What the prefix proves with one more record's reading, and whether that record begins a run. -/
+def Time.step (ends : C → C → Bool) (t : Time C) (r : Reading C) (begins : Bool) : Time C where
   passed := fun c => if c = r.clock then bump (t.passed c) r.ns else t.passed c
-  ended := fun c => t.ended c || ends c r.clock
+  ended := fun c => t.ended c || (begins && ends c r.clock)
 
 /-- Whether a prefix proves a deadline over: its clock read past it, or its clock ended. -/
 def Time.over (t : Time C) (d : Deadline C) : Bool :=
@@ -168,8 +184,8 @@ theorem pastLast_bump (p : Option Int) (n last : Int) (h : pastLast p last = tru
     exact lt_of_lt_of_le h (le_max_left _ _)
 
 /-- What a prefix proves over stays over. -/
-theorem Time.over_step (ends : C → C → Bool) (t : Time C) (r : Reading C) (d : Deadline C)
-    (h : t.over d = true) : (t.step ends r).over d = true := by
+theorem Time.over_step (ends : C → C → Bool) (t : Time C) (r : Reading C) (begins : Bool)
+    (d : Deadline C) (h : t.over d = true) : (t.step ends r begins).over d = true := by
   simp only [Time.over, Time.step, Bool.or_eq_true] at h ⊢
   rcases h with h | h
   · left
@@ -180,9 +196,9 @@ theorem Time.over_step (ends : C → C → Bool) (t : Time C) (r : Reading C) (d
     simp [h]
 
 /-- A prefix's greatest reading of each clock is at or before any bound on every reading of it. -/
-theorem Time.step_passed_le (ends : C → C → Bool) (t : Time C) (r : Reading C) (T : C → Int)
-    (ht : ∀ c p, t.passed c = some p → p ≤ T c) (hr : r.ns ≤ T r.clock) :
-    ∀ c p, (t.step ends r).passed c = some p → p ≤ T c := by
+theorem Time.step_passed_le (ends : C → C → Bool) (t : Time C) (r : Reading C) (begins : Bool)
+    (T : C → Int) (ht : ∀ c p, t.passed c = some p → p ≤ T c) (hr : r.ns ≤ T r.clock) :
+    ∀ c p, (t.step ends r begins).passed c = some p → p ≤ T c := by
   intro c p hp
   simp only [Time.step] at hp
   split at hp
@@ -210,7 +226,18 @@ def DeskRecord.about : DeskRecord C → Option Digest
   | .attempt id _ => some id
   | .withhold id => some id
   | .outcome id _ => some id
+  | .began => none
   | .other => none
+
+/-- Whether a record begins a run. -/
+def DeskRecord.begins : DeskRecord C → Bool
+  | .began => true
+  | .instruction _ _ _ => false
+  | .tie _ => false
+  | .attempt _ _ => false
+  | .withhold _ => false
+  | .outcome _ _ => false
+  | .other => false
 
 /-- Whether an act's effect is closed: nothing more of it can reach the origin. An admitted act no
 tie reached is closed once its deadline is over; eligible and attempted acts are open until the
@@ -224,7 +251,7 @@ def Standing.closed : Standing → Bool
   | .eligible => false
   | .attempted => false
 
-def ActLog.empty : ActLog C := ⟨Time.empty, fun _ => none⟩
+def ActLog.empty : ActLog C R := ⟨Time.empty, fun _ => none⟩
 
 /-! ## 4. The fold -/
 
@@ -233,47 +260,95 @@ def settledBy (terminal : Bool) : Standing :=
   if terminal then .settled else .attempted
 
 /-- What a record does to the one act it is about, given that act as the log holds it, what the
-prefix proves of time with the record's own reading, and that reading. -/
-def judgeOne (t : Time C) (reading : Reading C) (cur : Option (Entry C)) :
-    DeskRecord C → Option (Entry C)
+prefix proves of time with the record's own reading, that reading, and the run that wrote it. -/
+def judgeOne (t : Time C) (reading : Reading C) (writer : R) (cur : Option (Entry C R)) :
+    DeskRecord C → Option (Entry C R)
   | .instruction _ d ok =>
     match cur with
     | some e => some e
     | none =>
       if (decide (d.clock ≠ reading.clock) || t.over d) = true then none
-      else some ⟨d, if ok then .admitted else .refused⟩
+      else some ⟨d, if ok then .admitted else .refused, none⟩
   | .tie _ =>
     match cur with
     | some e =>
       if e.standing = .admitted then
-        some ⟨e.deadline, if reading.within e.deadline then .eligible else .spent⟩
+        some ⟨e.deadline, if reading.within e.deadline then .eligible else .spent, some writer⟩
       else some e
     | none => none
   | .attempt _ _ =>
     match cur with
-    | some e => if e.standing = .eligible then some ⟨e.deadline, .attempted⟩ else some e
+    | some e =>
+      if e.standing = .eligible ∧ e.tiedBy = some writer then
+        some ⟨e.deadline, .attempted, e.tiedBy⟩
+      else some e
     | none => none
   | .withhold _ =>
     match cur with
-    | some e => if e.standing = .eligible then some ⟨e.deadline, .withheld⟩ else some e
+    | some e =>
+      if e.standing = .eligible ∧ e.tiedBy = some writer then
+        some ⟨e.deadline, .withheld, e.tiedBy⟩
+      else some e
     | none => none
   | .outcome _ terminal =>
     match cur with
     | some e =>
       if e.standing = .eligible ∨ e.standing = .attempted then
-        some ⟨e.deadline, settledBy terminal⟩
+        some ⟨e.deadline, settledBy terminal, e.tiedBy⟩
       else some e
     | none => none
+  | .began => cur
   | .other => cur
+
+theorem judgeOne_attempt_of (t : Time C) (reading : Reading C) (writer : R) (e : Entry C R)
+    (id : Digest) (before : Int) (hu : e.standing = .eligible ∧ e.tiedBy = some writer) :
+    judgeOne t reading writer (some e) (.attempt id before) =
+      some ⟨e.deadline, .attempted, e.tiedBy⟩ := by
+  show (if e.standing = .eligible ∧ e.tiedBy = some writer then
+    some ⟨e.deadline, .attempted, e.tiedBy⟩ else some e) = _
+  split
+  · rfl
+  · rename_i h
+    exact absurd hu h
+
+theorem judgeOne_attempt_not (t : Time C) (reading : Reading C) (writer : R) (e : Entry C R)
+    (id : Digest) (before : Int) (hu : ¬ (e.standing = .eligible ∧ e.tiedBy = some writer)) :
+    judgeOne t reading writer (some e) (.attempt id before) = some e := by
+  show (if e.standing = .eligible ∧ e.tiedBy = some writer then
+    some ⟨e.deadline, .attempted, e.tiedBy⟩ else some e) = some e
+  split
+  · rename_i h
+    exact absurd h hu
+  · rfl
+
+theorem judgeOne_withhold_of (t : Time C) (reading : Reading C) (writer : R) (e : Entry C R)
+    (id : Digest) (hu : e.standing = .eligible ∧ e.tiedBy = some writer) :
+    judgeOne t reading writer (some e) (.withhold id) = some ⟨e.deadline, .withheld, e.tiedBy⟩ := by
+  show (if e.standing = .eligible ∧ e.tiedBy = some writer then
+    some ⟨e.deadline, .withheld, e.tiedBy⟩ else some e) = _
+  split
+  · rfl
+  · rename_i h
+    exact absurd hu h
+
+theorem judgeOne_withhold_not (t : Time C) (reading : Reading C) (writer : R) (e : Entry C R)
+    (id : Digest) (hu : ¬ (e.standing = .eligible ∧ e.tiedBy = some writer)) :
+    judgeOne t reading writer (some e) (.withhold id) = some e := by
+  show (if e.standing = .eligible ∧ e.tiedBy = some writer then
+    some ⟨e.deadline, .withheld, e.tiedBy⟩ else some e) = some e
+  split
+  · rename_i h
+    exact absurd h hu
+  · rfl
 
 /-- What the log keeps of an act once a record's reading is applied: a closed act whose deadline
 the tape proves over is read by no law, and goes. -/
-def retainOne (t : Time C) : Option (Entry C) → Option (Entry C)
+def retainOne (t : Time C) : Option (Entry C R) → Option (Entry C R)
   | some e => if (t.over e.deadline && e.standing.closed) = true then none else some e
   | none => none
 
-omit [DecidableEq C] in
-theorem retainOne_drop (t : Time C) (e : Entry C)
+omit [DecidableEq C] [DecidableEq R] in
+theorem retainOne_drop (t : Time C) (e : Entry C R)
     (h : (t.over e.deadline && e.standing.closed) = true) :
     retainOne t (some e) = none := by
   show (if (t.over e.deadline && e.standing.closed) = true then none else some e) = none
@@ -282,8 +357,8 @@ theorem retainOne_drop (t : Time C) (e : Entry C)
   · rename_i hc
     exact absurd h hc
 
-omit [DecidableEq C] in
-theorem retainOne_keep (t : Time C) (e : Entry C)
+omit [DecidableEq C] [DecidableEq R] in
+theorem retainOne_keep (t : Time C) (e : Entry C R)
     (h : ¬ (t.over e.deadline && e.standing.closed) = true) :
     retainOne t (some e) = some e := by
   show (if (t.over e.deadline && e.standing.closed) = true then none else some e) = some e
@@ -292,66 +367,71 @@ theorem retainOne_keep (t : Time C) (e : Entry C)
     exact absurd hc h
   · rfl
 
+/-- What the prefix proves of time with one more record. -/
+def ActLog.timeWith (ends : C → C → Bool) (log : ActLog C R) (r : Placed C R) : Time C :=
+  log.time.step ends r.reading r.record.begins
+
 /-- The act `id` as a record judges it, before the record's reading closes anything. -/
-def ActLog.judged (ends : C → C → Bool) (log : ActLog C) (r : Placed C) (id : Digest) :
-    Option (Entry C) :=
+def ActLog.judged (ends : C → C → Bool) (log : ActLog C R) (r : Placed C R) (id : Digest) :
+    Option (Entry C R) :=
   if r.record.about = some id then
-    judgeOne (log.time.step ends r.reading) r.reading (log.acts id) r.record
+    judgeOne (log.timeWith ends r) r.reading r.writer (log.acts id) r.record
   else log.acts id
 
 /-- The log with one more record. -/
-def ActLog.step (ends : C → C → Bool) (log : ActLog C) (r : Placed C) : ActLog C where
-  time := log.time.step ends r.reading
-  acts := fun id => retainOne (log.time.step ends r.reading) (log.judged ends r id)
+def ActLog.step (ends : C → C → Bool) (log : ActLog C R) (r : Placed C R) : ActLog C R where
+  time := log.timeWith ends r
+  acts := fun id => retainOne (log.timeWith ends r) (log.judged ends r id)
 
 /-- The log of a prefix of the tape. -/
-def ActLog.after (ends : C → C → Bool) (tape : List (Placed C)) : ActLog C :=
+def ActLog.after (ends : C → C → Bool) (tape : List (Placed C R)) : ActLog C R :=
   tape.foldl (ActLog.step ends) ActLog.empty
 
 /-! ## 5. What a record makes eligible, expires, uses and settles -/
 
 /-- A tie that makes its act eligible. -/
-def ActLog.EligibleAt (log : ActLog C) (r : Placed C) (id : Digest) : Prop :=
+def ActLog.EligibleAt (log : ActLog C R) (r : Placed C R) (id : Digest) : Prop :=
   ∃ e, log.acts id = some e ∧ e.standing = .admitted ∧ r.record = .tie id ∧
     r.reading.within e.deadline = true
 
 /-- A record that proves the deadline of an admitted act over before any tie reached it. -/
-def ActLog.ExpiresAt (ends : C → C → Bool) (log : ActLog C) (r : Placed C) (id : Digest) :
+def ActLog.ExpiresAt (ends : C → C → Bool) (log : ActLog C R) (r : Placed C R) (id : Digest) :
     Prop :=
   ∃ e, log.judged ends r id = some e ∧ e.standing = .admitted ∧
-    (log.time.step ends r.reading).over e.deadline = true
+    (log.timeWith ends r).over e.deadline = true
 
-/-- A record that uses an eligible act's right: an attempt, or a withhold. -/
-def ActLog.UsedAt (log : ActLog C) (r : Placed C) (id : Digest) : Prop :=
-  ∃ e, log.acts id = some e ∧ e.standing = .eligible ∧
+/-- A record that uses an eligible act's right: an attempt, or a withhold, by the run that tied
+it. -/
+def ActLog.UsedAt (log : ActLog C R) (r : Placed C R) (id : Digest) : Prop :=
+  ∃ e, log.acts id = some e ∧ e.standing = .eligible ∧ e.tiedBy = some r.writer ∧
     ((∃ s, r.record = .attempt id s) ∨ r.record = .withhold id)
 
-/-- An attempt the right's use permitted: the reading after the custodian's last wait is within
-the deadline. -/
-def ActLog.PermittedAt (log : ActLog C) (r : Placed C) (id : Digest) : Prop :=
-  ∃ e before, log.acts id = some e ∧ e.standing = .eligible ∧
+/-- An attempt the right's use permitted: by the tying run, at a reading after its last wait that
+is within the deadline. -/
+def ActLog.PermittedAt (log : ActLog C R) (r : Placed C R) (id : Digest) : Prop :=
+  ∃ e before, log.acts id = some e ∧ e.standing = .eligible ∧ e.tiedBy = some r.writer ∧
     r.record = .attempt id before ∧
     (⟨r.reading.clock, before⟩ : Reading C).within e.deadline = true
 
 /-- Every instruction of `id` among these records states deadline `d`: an identity is the digest of
 bytes that state the deadline. -/
-def DeadlineOf (tape : List (Placed C)) (id : Digest) (d : Deadline C) : Prop :=
+def DeadlineOf (tape : List (Placed C R)) (id : Digest) (d : Deadline C) : Prop :=
   ∀ r ∈ tape, ∀ d' ok, r.record = .instruction id d' ok → d' = d
 
 /-! ## 6. The act can never await a tie again -/
 
 /-- `id`'s act is past awaiting a tie: the log holds it in another standing, or dropped it once the
 tape proved its deadline over. -/
-def NeverAwaits (t : Time C) (v : Option (Entry C)) (d : Deadline C) : Prop :=
+def NeverAwaits (t : Time C) (v : Option (Entry C R)) (d : Deadline C) : Prop :=
   (∃ e, v = some e ∧ e.deadline = d ∧ e.standing ≠ .admitted) ∨
   (v = none ∧ t.over d = true)
 
-theorem judged_neverAwaits (ends : C → C → Bool) (log : ActLog C) (r : Placed C) (id : Digest)
-    (d : Deadline C) (hd : ∀ d' ok, r.record = .instruction id d' ok → d' = d)
+theorem judged_neverAwaits (ends : C → C → Bool) (log : ActLog C R) (r : Placed C R)
+    (id : Digest) (d : Deadline C) (hd : ∀ d' ok, r.record = .instruction id d' ok → d' = d)
     (h : NeverAwaits log.time (log.acts id) d) :
-    NeverAwaits (log.time.step ends r.reading) (log.judged ends r id) d := by
-  have hmono : ∀ x, log.time.over x = true → (log.time.step ends r.reading).over x = true :=
-    fun x hx => Time.over_step ends log.time r.reading x hx
+    NeverAwaits (log.timeWith ends r) (log.judged ends r id) d := by
+  have hmono : ∀ x, log.time.over x = true → (log.timeWith ends r).over x = true :=
+    fun x hx => Time.over_step ends log.time r.reading r.record.begins x hx
   unfold ActLog.judged
   split
   · rename_i habout
@@ -363,18 +443,23 @@ theorem judged_neverAwaits (ends : C → C → Bool) (log : ActLog C) (r : Place
       | tie id' =>
         exact Or.inl ⟨e, by simp [judgeOne, hes], hed, hes⟩
       | attempt id' s₁ =>
-        by_cases hel : e.standing = .eligible
-        · exact Or.inl ⟨⟨e.deadline, .attempted⟩, by simp [judgeOne, hel], hed, by simp⟩
-        · exact Or.inl ⟨e, by simp [judgeOne, hel], hed, hes⟩
+        by_cases hu : e.standing = .eligible ∧ e.tiedBy = some r.writer
+        · exact Or.inl ⟨⟨e.deadline, .attempted, e.tiedBy⟩, judgeOne_attempt_of _ _ _ _ _ _ hu,
+            hed, by simp⟩
+        · exact Or.inl ⟨e, judgeOne_attempt_not _ _ _ _ _ _ hu, hed, hes⟩
       | withhold id' =>
-        by_cases hel : e.standing = .eligible
-        · exact Or.inl ⟨⟨e.deadline, .withheld⟩, by simp [judgeOne, hel], hed, by simp⟩
-        · exact Or.inl ⟨e, by simp [judgeOne, hel], hed, hes⟩
+        by_cases hu : e.standing = .eligible ∧ e.tiedBy = some r.writer
+        · exact Or.inl ⟨⟨e.deadline, .withheld, e.tiedBy⟩, judgeOne_withhold_of _ _ _ _ _ hu,
+            hed, by simp⟩
+        · exact Or.inl ⟨e, judgeOne_withhold_not _ _ _ _ _ hu, hed, hes⟩
       | outcome id' terminal =>
         by_cases hopen : e.standing = .eligible ∨ e.standing = .attempted
-        · refine Or.inl ⟨⟨e.deadline, settledBy terminal⟩, by simp [judgeOne, hopen], hed, ?_⟩
+        · refine Or.inl ⟨⟨e.deadline, settledBy terminal, e.tiedBy⟩,
+            by simp [judgeOne, hopen], hed, ?_⟩
           cases terminal <;> simp [settledBy]
         · exact Or.inl ⟨e, by simp [judgeOne, hopen], hed, hes⟩
+      | began =>
+        exact Or.inl ⟨e, by simp [judgeOne], hed, hes⟩
       | other =>
         exact Or.inl ⟨e, by simp [judgeOne], hed, hes⟩
     · rw [hn]
@@ -386,26 +471,28 @@ theorem judged_neverAwaits (ends : C → C → Bool) (log : ActLog C) (r : Place
         subst habout
         have hdd := hd d' ok hrec
         subst hdd
-        simp [judgeOne, hmono d' hp]
+        have hover := hmono d' hp
+        simp [judgeOne, hover]
       | tie id' => simp [judgeOne]
       | attempt id' s₁ => simp [judgeOne]
       | withhold id' => simp [judgeOne]
       | outcome id' terminal => simp [judgeOne]
+      | began => simp [judgeOne]
       | other => simp [judgeOne]
   · rcases h with ⟨e, he, hed, hes⟩ | ⟨hn, hp⟩
     · exact Or.inl ⟨e, he, hed, hes⟩
     · exact Or.inr ⟨hn, hmono d hp⟩
 
-theorem step_neverAwaits (ends : C → C → Bool) (log : ActLog C) (r : Placed C) (id : Digest)
-    (d : Deadline C) (hd : ∀ d' ok, r.record = .instruction id d' ok → d' = d)
+theorem step_neverAwaits (ends : C → C → Bool) (log : ActLog C R) (r : Placed C R)
+    (id : Digest) (d : Deadline C) (hd : ∀ d' ok, r.record = .instruction id d' ok → d' = d)
     (h : NeverAwaits log.time (log.acts id) d) :
     NeverAwaits (log.step ends r).time ((log.step ends r).acts id) d := by
   have hj := judged_neverAwaits ends log r id d hd h
-  show NeverAwaits (log.time.step ends r.reading)
-    (retainOne (log.time.step ends r.reading) (log.judged ends r id)) d
+  show NeverAwaits (log.timeWith ends r)
+    (retainOne (log.timeWith ends r) (log.judged ends r id)) d
   rcases hj with ⟨e, he, hed, hes⟩ | ⟨hn, hp⟩
   · rw [he]
-    by_cases hdrop : ((log.time.step ends r.reading).over e.deadline && e.standing.closed) = true
+    by_cases hdrop : ((log.timeWith ends r).over e.deadline && e.standing.closed) = true
     · rw [retainOne_drop _ e hdrop]
       simp only [Bool.and_eq_true] at hdrop
       refine Or.inr ⟨rfl, ?_⟩
@@ -417,7 +504,7 @@ theorem step_neverAwaits (ends : C → C → Bool) (log : ActLog C) (r : Placed 
     exact Or.inr ⟨rfl, hp⟩
 
 theorem foldl_neverAwaits (ends : C → C → Bool) (id : Digest) (d : Deadline C) :
-    ∀ (mid : List (Placed C)) (log : ActLog C), DeadlineOf mid id d →
+    ∀ (mid : List (Placed C R)) (log : ActLog C R), DeadlineOf mid id d →
       NeverAwaits log.time (log.acts id) d →
       NeverAwaits (mid.foldl (ActLog.step ends) log).time
         ((mid.foldl (ActLog.step ends) log).acts id) d
@@ -427,31 +514,32 @@ theorem foldl_neverAwaits (ends : C → C → Bool) (id : Digest) (d : Deadline 
       (fun y hy => hd y (List.mem_cons_of_mem _ hy))
       (step_neverAwaits ends log x id d (hd x List.mem_cons_self) h)
 
-theorem eligibleAt_neverAwaits (ends : C → C → Bool) (log : ActLog C) (r : Placed C)
-    (id : Digest) (e : Entry C) (he : log.acts id = some e) (h : log.EligibleAt r id) :
+theorem eligibleAt_neverAwaits (ends : C → C → Bool) (log : ActLog C R) (r : Placed C R)
+    (id : Digest) (e : Entry C R) (he : log.acts id = some e) (h : log.EligibleAt r id) :
     NeverAwaits (log.step ends r).time ((log.step ends r).acts id) e.deadline := by
   obtain ⟨e', he', hadm, hrec, hwithin⟩ := h
   rw [he] at he'
   cases he'
-  have hjudged : log.judged ends r id = some ⟨e.deadline, .eligible⟩ := by
+  have hjudged : log.judged ends r id = some ⟨e.deadline, .eligible, some r.writer⟩ := by
     unfold ActLog.judged
     rw [hrec]
     simp [DeskRecord.about, judgeOne, he, hadm, hwithin]
-  refine Or.inl ⟨⟨e.deadline, .eligible⟩, ?_, rfl, by simp⟩
-  show retainOne (log.time.step ends r.reading) (log.judged ends r id) = _
+  refine Or.inl ⟨⟨e.deadline, .eligible, some r.writer⟩, ?_, rfl, by simp⟩
+  show retainOne (log.timeWith ends r) (log.judged ends r id) = _
   rw [hjudged]
   exact retainOne_keep _ _ (by simp [Standing.closed])
 
-theorem expiresAt_neverAwaits (ends : C → C → Bool) (log : ActLog C) (r : Placed C)
-    (id : Digest) (e : Entry C) (hj : log.judged ends r id = some e)
-    (hadm : e.standing = .admitted) (hp : (log.time.step ends r.reading).over e.deadline = true) :
+theorem expiresAt_neverAwaits (ends : C → C → Bool) (log : ActLog C R) (r : Placed C R)
+    (id : Digest) (e : Entry C R) (hj : log.judged ends r id = some e)
+    (hadm : e.standing = .admitted) (hp : (log.timeWith ends r).over e.deadline = true) :
     NeverAwaits (log.step ends r).time ((log.step ends r).acts id) e.deadline := by
   refine Or.inr ⟨?_, hp⟩
-  show retainOne (log.time.step ends r.reading) (log.judged ends r id) = none
+  show retainOne (log.timeWith ends r) (log.judged ends r id) = none
   rw [hj]
   exact retainOne_drop _ _ (by simp [hp, hadm, Standing.closed])
 
-theorem not_eligibleAt_of_neverAwaits (log : ActLog C) (r : Placed C) (id : Digest)
+omit [DecidableEq R] in
+theorem not_eligibleAt_of_neverAwaits (log : ActLog C R) (r : Placed C R) (id : Digest)
     (d : Deadline C) (h : NeverAwaits log.time (log.acts id) d) :
     ¬ log.EligibleAt r id := by
   rintro ⟨e, he, hadm, _, _⟩
@@ -462,7 +550,7 @@ theorem not_eligibleAt_of_neverAwaits (log : ActLog C) (r : Placed C) (id : Dige
   · rw [he] at hn
     cases hn
 
-theorem not_expiresAt_of_neverAwaits (ends : C → C → Bool) (log : ActLog C) (r : Placed C)
+theorem not_expiresAt_of_neverAwaits (ends : C → C → Bool) (log : ActLog C R) (r : Placed C R)
     (id : Digest) (d : Deadline C) (hd : ∀ d' ok, r.record = .instruction id d' ok → d' = d)
     (h : NeverAwaits log.time (log.acts id) d) :
     ¬ log.ExpiresAt ends r id := by
@@ -478,16 +566,16 @@ theorem not_expiresAt_of_neverAwaits (ends : C → C → Bool) (log : ActLog C) 
 
 /-- The log after a record, then more records, is the fold of the more from the log after the
 record. -/
-theorem after_append_cons (ends : C → C → Bool) (pre mid : List (Placed C)) (r : Placed C) :
+theorem after_append_cons (ends : C → C → Bool) (pre mid : List (Placed C R)) (r : Placed C R) :
     ActLog.after ends (pre ++ r :: mid) =
       mid.foldl (ActLog.step ends) ((ActLog.after ends pre).step ends r) := by
   simp [ActLog.after, List.foldl_append]
 
 /-- **An act is made eligible at most once.** Once a tie has made an act eligible, no later tie
 does, whatever records follow, since every instruction of the act states its deadline. -/
-theorem eligible_at_most_once (ends : C → C → Bool) (pre mid : List (Placed C)) (r r' : Placed C)
-    (id : Digest) (e : Entry C) (he : (ActLog.after ends pre).acts id = some e)
-    (hd : DeadlineOf mid id e.deadline)
+theorem eligible_at_most_once (ends : C → C → Bool) (pre mid : List (Placed C R))
+    (r r' : Placed C R) (id : Digest) (e : Entry C R)
+    (he : (ActLog.after ends pre).acts id = some e) (hd : DeadlineOf mid id e.deadline)
     (h : (ActLog.after ends pre).EligibleAt r id) :
     ¬ (ActLog.after ends (pre ++ r :: mid)).EligibleAt r' id := by
   rw [after_append_cons]
@@ -495,9 +583,9 @@ theorem eligible_at_most_once (ends : C → C → Bool) (pre mid : List (Placed 
     (foldl_neverAwaits ends id e.deadline mid _ hd (eligibleAt_neverAwaits ends _ r id e he h))
 
 /-- **An eligible act never expires.** -/
-theorem eligible_never_expires (ends : C → C → Bool) (pre mid : List (Placed C)) (r r' : Placed C)
-    (id : Digest) (e : Entry C) (he : (ActLog.after ends pre).acts id = some e)
-    (hd : DeadlineOf (mid ++ [r']) id e.deadline)
+theorem eligible_never_expires (ends : C → C → Bool) (pre mid : List (Placed C R))
+    (r r' : Placed C R) (id : Digest) (e : Entry C R)
+    (he : (ActLog.after ends pre).acts id = some e) (hd : DeadlineOf (mid ++ [r']) id e.deadline)
     (h : (ActLog.after ends pre).EligibleAt r id) :
     ¬ (ActLog.after ends (pre ++ r :: mid)).ExpiresAt ends r' id := by
   rw [after_append_cons]
@@ -510,10 +598,10 @@ theorem eligible_never_expires (ends : C → C → Bool) (pre mid : List (Placed
 /-- **An expired act is never made eligible.** Once a record has proved an untied act's deadline
 over, no tie makes it eligible: the desk that reads the expiry and instructs again cannot have two
 acts on the wire. -/
-theorem expired_never_eligible (ends : C → C → Bool) (pre mid : List (Placed C)) (r r' : Placed C)
-    (id : Digest) (e : Entry C) (hj : (ActLog.after ends pre).judged ends r id = some e)
-    (hadm : e.standing = .admitted)
-    (hp : ((ActLog.after ends pre).time.step ends r.reading).over e.deadline = true)
+theorem expired_never_eligible (ends : C → C → Bool) (pre mid : List (Placed C R))
+    (r r' : Placed C R) (id : Digest) (e : Entry C R)
+    (hj : (ActLog.after ends pre).judged ends r id = some e) (hadm : e.standing = .admitted)
+    (hp : ((ActLog.after ends pre).timeWith ends r).over e.deadline = true)
     (hd : DeadlineOf mid id e.deadline) :
     ¬ (ActLog.after ends (pre ++ r :: mid)).EligibleAt r' id := by
   rw [after_append_cons]
@@ -521,22 +609,22 @@ theorem expired_never_eligible (ends : C → C → Bool) (pre mid : List (Placed
     (foldl_neverAwaits ends id e.deadline mid _ hd
       (expiresAt_neverAwaits ends _ r id e hj hadm hp))
 
-/-! ## 8. One use of the right -/
+/-! ## 8. One use of the right, by the run that tied the act -/
 
 /-- `id`'s right is used: the log holds the act attempted, withheld or settled, or dropped it once
 its deadline was over. -/
-def RightUsed (t : Time C) (v : Option (Entry C)) (d : Deadline C) : Prop :=
+def RightUsed (t : Time C) (v : Option (Entry C R)) (d : Deadline C) : Prop :=
   (∃ e, v = some e ∧ e.deadline = d ∧
     (e.standing = .attempted ∨ e.standing = .withheld ∨ e.standing = .settled)) ∨
   (v = none ∧ t.over d = true)
 
-theorem step_rightUsed (ends : C → C → Bool) (log : ActLog C) (r : Placed C) (id : Digest)
+theorem step_rightUsed (ends : C → C → Bool) (log : ActLog C R) (r : Placed C R) (id : Digest)
     (d : Deadline C) (hd : ∀ d' ok, r.record = .instruction id d' ok → d' = d)
     (h : RightUsed log.time (log.acts id) d) :
     RightUsed (log.step ends r).time ((log.step ends r).acts id) d := by
-  have hmono : ∀ x, log.time.over x = true → (log.time.step ends r.reading).over x = true :=
-    fun x hx => Time.over_step ends log.time r.reading x hx
-  have hj : RightUsed (log.time.step ends r.reading) (log.judged ends r id) d := by
+  have hmono : ∀ x, log.time.over x = true → (log.timeWith ends r).over x = true :=
+    fun x hx => Time.over_step ends log.time r.reading r.record.begins x hx
+  have hj : RightUsed (log.timeWith ends r) (log.judged ends r id) d := by
     unfold ActLog.judged
     split
     · rename_i habout
@@ -546,20 +634,26 @@ theorem step_rightUsed (ends : C → C → Bool) (log : ActLog C) (r : Placed C)
           rcases hes with hes | hes | hes <;> rw [hes] <;> decide
         have hnel : e.standing ≠ .eligible := by
           rcases hes with hes | hes | hes <;> rw [hes] <;> decide
+        have hnu : ¬ (e.standing = .eligible ∧ e.tiedBy = some r.writer) :=
+          fun hu => hnel hu.1
         cases hrec : r.record with
         | instruction id' d' ok => exact Or.inl ⟨e, by simp [judgeOne], hed, hes⟩
         | tie id' => exact Or.inl ⟨e, by simp [judgeOne, hnadm], hed, hes⟩
-        | attempt id' s₁ => exact Or.inl ⟨e, by simp [judgeOne, hnel], hed, hes⟩
-        | withhold id' => exact Or.inl ⟨e, by simp [judgeOne, hnel], hed, hes⟩
+        | attempt id' s₁ =>
+          exact Or.inl ⟨e, judgeOne_attempt_not _ _ _ _ _ _ hnu, hed, hes⟩
+        | withhold id' =>
+          exact Or.inl ⟨e, judgeOne_withhold_not _ _ _ _ _ hnu, hed, hes⟩
         | outcome id' terminal =>
           by_cases hatt : e.standing = .attempted
-          · refine Or.inl ⟨⟨e.deadline, settledBy terminal⟩, by simp [judgeOne, hatt], hed, ?_⟩
+          · refine Or.inl ⟨⟨e.deadline, settledBy terminal, e.tiedBy⟩,
+              by simp [judgeOne, hatt], hed, ?_⟩
             cases terminal <;> simp [settledBy]
           · have hopen : ¬ (e.standing = .eligible ∨ e.standing = .attempted) := by
               rintro (h1 | h1)
               · exact hnel h1
               · exact hatt h1
             exact Or.inl ⟨e, by simp [judgeOne, hopen], hed, hes⟩
+        | began => exact Or.inl ⟨e, by simp [judgeOne], hed, hes⟩
         | other => exact Or.inl ⟨e, by simp [judgeOne], hed, hes⟩
       · rw [hn]
         refine Or.inr ⟨?_, hmono d hp⟩
@@ -570,20 +664,22 @@ theorem step_rightUsed (ends : C → C → Bool) (log : ActLog C) (r : Placed C)
           subst habout
           have hdd := hd d' ok hrec
           subst hdd
-          simp [judgeOne, hmono d' hp]
+          have hover := hmono d' hp
+          simp [judgeOne, hover]
         | tie id' => simp [judgeOne]
         | attempt id' s₁ => simp [judgeOne]
         | withhold id' => simp [judgeOne]
         | outcome id' terminal => simp [judgeOne]
+        | began => simp [judgeOne]
         | other => simp [judgeOne]
     · rcases h with ⟨e, he, hed, hes⟩ | ⟨hn, hp⟩
       · exact Or.inl ⟨e, he, hed, hes⟩
       · exact Or.inr ⟨hn, hmono d hp⟩
-  show RightUsed (log.time.step ends r.reading)
-    (retainOne (log.time.step ends r.reading) (log.judged ends r id)) d
+  show RightUsed (log.timeWith ends r)
+    (retainOne (log.timeWith ends r) (log.judged ends r id)) d
   rcases hj with ⟨e, he, hed, hes⟩ | ⟨hn, hp⟩
   · rw [he]
-    by_cases hdrop : ((log.time.step ends r.reading).over e.deadline && e.standing.closed) = true
+    by_cases hdrop : ((log.timeWith ends r).over e.deadline && e.standing.closed) = true
     · rw [retainOne_drop _ e hdrop]
       simp only [Bool.and_eq_true] at hdrop
       refine Or.inr ⟨rfl, ?_⟩
@@ -595,7 +691,7 @@ theorem step_rightUsed (ends : C → C → Bool) (log : ActLog C) (r : Placed C)
     exact Or.inr ⟨rfl, hp⟩
 
 theorem foldl_rightUsed (ends : C → C → Bool) (id : Digest) (d : Deadline C) :
-    ∀ (mid : List (Placed C)) (log : ActLog C), DeadlineOf mid id d →
+    ∀ (mid : List (Placed C R)) (log : ActLog C R), DeadlineOf mid id d →
       RightUsed log.time (log.acts id) d →
       RightUsed (mid.foldl (ActLog.step ends) log).time
         ((mid.foldl (ActLog.step ends) log).acts id) d
@@ -605,41 +701,45 @@ theorem foldl_rightUsed (ends : C → C → Bool) (id : Digest) (d : Deadline C)
       (fun y hy => hd y (List.mem_cons_of_mem _ hy))
       (step_rightUsed ends log x id d (hd x List.mem_cons_self) h)
 
-theorem usedAt_rightUsed (ends : C → C → Bool) (log : ActLog C) (r : Placed C) (id : Digest)
-    (e : Entry C) (he : log.acts id = some e) (h : log.UsedAt r id) :
+theorem usedAt_rightUsed (ends : C → C → Bool) (log : ActLog C R) (r : Placed C R) (id : Digest)
+    (e : Entry C R) (he : log.acts id = some e) (h : log.UsedAt r id) :
     RightUsed (log.step ends r).time ((log.step ends r).acts id) e.deadline := by
-  obtain ⟨e', he', hel, huse⟩ := h
+  obtain ⟨e', he', hel, htied, huse⟩ := h
   rw [he] at he'
   cases he'
-  have hjudged : log.judged ends r id = some ⟨e.deadline, .attempted⟩ ∨
-      log.judged ends r id = some ⟨e.deadline, .withheld⟩ := by
+  have hjudged : log.judged ends r id = some ⟨e.deadline, .attempted, e.tiedBy⟩ ∨
+      log.judged ends r id = some ⟨e.deadline, .withheld, e.tiedBy⟩ := by
     unfold ActLog.judged
-    rcases huse with ⟨s₁, hrec⟩ | hrec
-    · left
-      rw [hrec]
-      simp [DeskRecord.about, judgeOne, he, hel]
-    · right
-      rw [hrec]
-      simp [DeskRecord.about, judgeOne, he, hel]
-  show RightUsed (log.time.step ends r.reading)
-    (retainOne (log.time.step ends r.reading) (log.judged ends r id)) e.deadline
+    split
+    · rw [he]
+      rcases huse with ⟨s₁, hrec⟩ | hrec
+      · left
+        rw [hrec]
+        exact judgeOne_attempt_of _ _ _ _ _ _ ⟨hel, htied⟩
+      · right
+        rw [hrec]
+        exact judgeOne_withhold_of _ _ _ _ _ ⟨hel, htied⟩
+    · rename_i hnot
+      rcases huse with ⟨s₁, hrec⟩ | hrec <;> simp [hrec, DeskRecord.about] at hnot
+  show RightUsed (log.timeWith ends r)
+    (retainOne (log.timeWith ends r) (log.judged ends r id)) e.deadline
   rcases hjudged with hj | hj
   · rw [hj]
-    exact Or.inl ⟨⟨e.deadline, .attempted⟩, retainOne_keep _ _ (by simp [Standing.closed]), rfl,
-      Or.inl rfl⟩
+    exact Or.inl ⟨⟨e.deadline, .attempted, e.tiedBy⟩,
+      retainOne_keep _ _ (by simp [Standing.closed]), rfl, Or.inl rfl⟩
   · rw [hj]
-    by_cases hdrop : ((log.time.step ends r.reading).over e.deadline &&
+    by_cases hdrop : ((log.timeWith ends r).over e.deadline &&
         (Standing.withheld).closed) = true
-    · rw [retainOne_drop _ ⟨e.deadline, .withheld⟩ hdrop]
+    · rw [retainOne_drop _ ⟨e.deadline, .withheld, e.tiedBy⟩ hdrop]
       simp only [Bool.and_eq_true] at hdrop
       exact Or.inr ⟨rfl, hdrop.1⟩
-    · rw [retainOne_keep _ ⟨e.deadline, .withheld⟩ hdrop]
-      exact Or.inl ⟨⟨e.deadline, .withheld⟩, rfl, rfl, Or.inr (Or.inl rfl)⟩
+    · rw [retainOne_keep _ ⟨e.deadline, .withheld, e.tiedBy⟩ hdrop]
+      exact Or.inl ⟨⟨e.deadline, .withheld, e.tiedBy⟩, rfl, rfl, Or.inr (Or.inl rfl)⟩
 
-omit [DecidableEq C] in
-theorem not_usedAt_of_rightUsed (log : ActLog C) (r : Placed C) (id : Digest) (d : Deadline C)
-    (h : RightUsed log.time (log.acts id) d) : ¬ log.UsedAt r id := by
-  rintro ⟨e, he, hel, _⟩
+omit [DecidableEq C] [DecidableEq R] in
+theorem not_usedAt_of_rightUsed (log : ActLog C R) (r : Placed C R) (id : Digest)
+    (d : Deadline C) (h : RightUsed log.time (log.acts id) d) : ¬ log.UsedAt r id := by
+  rintro ⟨e, he, hel, _, _⟩
   rcases h with ⟨e', he', _, hes⟩ | ⟨hn, _⟩
   · rw [he] at he'
     cases he'
@@ -649,8 +749,8 @@ theorem not_usedAt_of_rightUsed (log : ActLog C) (r : Placed C) (id : Digest) (d
 
 /-- **The right is used at most once.** Once an act's right has been used, by an attempt or a
 withhold, the fold accepts no other use of it, whatever records follow. -/
-theorem right_used_at_most_once (ends : C → C → Bool) (pre mid : List (Placed C))
-    (r r' : Placed C) (id : Digest) (e : Entry C)
+theorem right_used_at_most_once (ends : C → C → Bool) (pre mid : List (Placed C R))
+    (r r' : Placed C R) (id : Digest) (e : Entry C R)
     (he : (ActLog.after ends pre).acts id = some e) (hd : DeadlineOf mid id e.deadline)
     (h : (ActLog.after ends pre).UsedAt r id) :
     ¬ (ActLog.after ends (pre ++ r :: mid)).UsedAt r' id := by
@@ -658,31 +758,56 @@ theorem right_used_at_most_once (ends : C → C → Bool) (pre mid : List (Place
   exact not_usedAt_of_rightUsed _ r' id e.deadline
     (foldl_rightUsed ends id e.deadline mid _ hd (usedAt_rightUsed ends _ r id e he h))
 
-/-- **A withheld act contributes no external exposure.** Where the custodian has stated that an
+/-- **A withheld act contributes no external exposure.** Where the tying run has stated that the
 act's attempt was ruled out before transport entry, the fold accepts no attempt of it afterwards,
 and the act's effect is closed. -/
-theorem withheld_never_attempted (ends : C → C → Bool) (pre mid : List (Placed C))
-    (r r' : Placed C) (id : Digest) (e : Entry C)
+theorem withheld_never_attempted (ends : C → C → Bool) (pre mid : List (Placed C R))
+    (r r' : Placed C R) (id : Digest) (e : Entry C R)
     (he : (ActLog.after ends pre).acts id = some e) (hel : e.standing = .eligible)
-    (hw : r.record = .withhold id) (hd : DeadlineOf mid id e.deadline) :
+    (htied : e.tiedBy = some r.writer) (hw : r.record = .withhold id)
+    (hd : DeadlineOf mid id e.deadline) :
     ¬ (ActLog.after ends (pre ++ r :: mid)).UsedAt r' id :=
-  right_used_at_most_once ends pre mid r r' id e he hd ⟨e, he, hel, Or.inr hw⟩
+  right_used_at_most_once ends pre mid r r' id e he hd ⟨e, he, hel, htied, Or.inr hw⟩
+
+/-- **A use counts only from the run that tied the act.** An attempt or a withhold stated by any
+other run changes nothing: that run held no right of the act, so its statement is no evidence of
+what became of the tying run's write, and an eligible act's effect stays open until the origin
+settles it. -/
+theorem use_by_another_run_changes_nothing (ends : C → C → Bool) (log : ActLog C R)
+    (r : Placed C R) (id : Digest) (e : Entry C R) (he : log.acts id = some e)
+    (hother : e.tiedBy ≠ some r.writer)
+    (huse : (∃ s, r.record = .attempt id s) ∨ r.record = .withhold id) :
+    log.judged ends r id = some e := by
+  have hu : ¬ (e.standing = .eligible ∧ e.tiedBy = some r.writer) := fun h => hother h.2
+  unfold ActLog.judged
+  split
+  · rw [he]
+    rcases huse with ⟨s, hrec⟩ | hrec
+    · rw [hrec]
+      exact judgeOne_attempt_not _ _ _ _ _ _ hu
+    · rw [hrec]
+      exact judgeOne_withhold_not _ _ _ _ _ hu
+  · exact he
 
 /-! ## 9. An open effect until the origin settles it -/
 
 /-- **An open effect is kept until the origin settles it.** Across records none of which is a
 record of the origin's that its protocol terms make terminal for the act, the log keeps an
 attempted act attempted. -/
-theorem attempted_kept_until_settled (ends : C → C → Bool) (id : Digest) (e : Entry C)
+theorem attempted_kept_until_settled (ends : C → C → Bool) (id : Digest) (e : Entry C R)
     (hatt : e.standing = .attempted) :
-    ∀ (mid : List (Placed C)) (log : ActLog C), (∀ x ∈ mid, x.record ≠ .outcome id true) →
+    ∀ (mid : List (Placed C R)) (log : ActLog C R), (∀ x ∈ mid, x.record ≠ .outcome id true) →
       log.acts id = some e → (mid.foldl (ActLog.step ends) log).acts id = some e
   | [], _, _, h => h
   | x :: rest, log, hno, h => by
     apply attempted_kept_until_settled ends id e hatt rest (log.step ends x)
       (fun y hy => hno y (List.mem_cons_of_mem _ hy))
-    show retainOne (log.time.step ends x.reading) (log.judged ends x id) = some e
+    show retainOne (log.timeWith ends x) (log.judged ends x id) = some e
     have hx := hno x List.mem_cons_self
+    have hnu : ¬ (e.standing = .eligible ∧ e.tiedBy = some x.writer) := by
+      rintro ⟨hel, _⟩
+      rw [hatt] at hel
+      cases hel
     have hj : log.judged ends x id = some e := by
       unfold ActLog.judged
       split
@@ -691,8 +816,8 @@ theorem attempted_kept_until_settled (ends : C → C → Bool) (id : Digest) (e 
         cases hrec : x.record with
         | instruction _ _ _ => simp [judgeOne]
         | tie _ => simp [judgeOne, hatt]
-        | attempt _ _ => simp [judgeOne, hatt]
-        | withhold _ => simp [judgeOne, hatt]
+        | attempt _ _ => exact judgeOne_attempt_not _ _ _ _ _ _ hnu
+        | withhold _ => exact judgeOne_withhold_not _ _ _ _ _ hnu
         | outcome id' terminal =>
           rw [hrec] at habout
           simp only [DeskRecord.about, Option.some.injEq] at habout
@@ -701,10 +826,11 @@ theorem attempted_kept_until_settled (ends : C → C → Bool) (id : Digest) (e 
           | true => exact absurd hrec hx
           | false =>
             cases e with
-            | mk dl st =>
+            | mk dl st tb =>
               simp only at hatt
               subst hatt
               simp [judgeOne, settledBy]
+        | began => simp [judgeOne]
         | other => simp [judgeOne]
       · exact h
     rw [hj]
@@ -712,11 +838,11 @@ theorem attempted_kept_until_settled (ends : C → C → Bool) (id : Digest) (e 
 
 /-- **A terminal record of the origin's settles an open effect.** It closes the act, which the log
 then keeps only until the tape proves its deadline over. -/
-theorem terminal_outcome_settles (ends : C → C → Bool) (log : ActLog C) (r : Placed C)
-    (id : Digest) (e : Entry C) (he : log.acts id = some e)
+theorem terminal_outcome_settles (ends : C → C → Bool) (log : ActLog C R) (r : Placed C R)
+    (id : Digest) (e : Entry C R) (he : log.acts id = some e)
     (hopen : e.standing = .eligible ∨ e.standing = .attempted)
     (hrec : r.record = .outcome id true) :
-    log.judged ends r id = some ⟨e.deadline, .settled⟩ := by
+    log.judged ends r id = some ⟨e.deadline, .settled, e.tiedBy⟩ := by
   unfold ActLog.judged
   rw [hrec]
   simp [DeskRecord.about, judgeOne, he, hopen, settledBy]
@@ -726,40 +852,41 @@ theorem terminal_outcome_settles (ends : C → C → Bool) (log : ActLog C) (r :
 /-- What a prefix proves of each clock's reading is at or before any bound on every reading of that
 clock in it. -/
 theorem time_passed_le (ends : C → C → Bool) (T : C → Int) :
-    ∀ (tape : List (Placed C)) (log : ActLog C),
+    ∀ (tape : List (Placed C R)) (log : ActLog C R),
       (∀ c p, log.time.passed c = some p → p ≤ T c) →
       (∀ x ∈ tape, x.reading.ns ≤ T x.reading.clock) →
       ∀ c p, (tape.foldl (ActLog.step ends) log).time.passed c = some p → p ≤ T c
   | [], _, hlog, _ => hlog
   | x :: rest, log, hlog, hread =>
     time_passed_le ends T rest (log.step ends x)
-      (Time.step_passed_le ends log.time x.reading T hlog (hread x List.mem_cons_self))
+      (Time.step_passed_le ends log.time x.reading x.record.begins T hlog
+        (hread x List.mem_cons_self))
       (fun y hy => hread y (List.mem_cons_of_mem _ hy))
 
 /-- **Expiry is sound.** Where a record expires an act, the act's clock had truly read past its
-deadline when the record was placed, or the tape had proved the clock ended. `T c` is clock `c`'s
-value when the record was placed: at or after every reading of it on the prefix, since each was
-taken before its record was placed and the clock is never set back. -/
-theorem expiry_is_sound (ends : C → C → Bool) (pre : List (Placed C)) (r : Placed C)
+deadline when the record was placed, or the beginning of a run on a later boot had proved the clock
+ended. `T c` is clock `c`'s value when the record was placed: at or after every reading of it on the
+prefix, since each was taken before its record was placed and the clock is never set back. -/
+theorem expiry_is_sound (ends : C → C → Bool) (pre : List (Placed C R)) (r : Placed C R)
     (id : Digest) (T : C → Int)
     (hread : ∀ x ∈ pre ++ [r], x.reading.ns ≤ T x.reading.clock)
     (h : (ActLog.after ends pre).ExpiresAt ends r id) :
     ∃ e, (ActLog.after ends pre).judged ends r id = some e ∧
       (e.deadline.last < T e.deadline.clock ∨
-        ((ActLog.after ends pre).time.step ends r.reading).ended e.deadline.clock = true) := by
+        ((ActLog.after ends pre).timeWith ends r).ended e.deadline.clock = true) := by
   obtain ⟨e, hj, _, hp⟩ := h
   refine ⟨e, hj, ?_⟩
   have hpre : ∀ c p, (ActLog.after ends pre).time.passed c = some p → p ≤ T c :=
     time_passed_le ends T pre ActLog.empty
       (fun c p hp' => by simp [ActLog.empty, Time.empty] at hp')
       (fun x hx => hread x (List.mem_append_left _ hx))
-  have hnow := Time.step_passed_le ends (ActLog.after ends pre).time r.reading T hpre
-    (hread r (List.mem_append_right _ List.mem_cons_self))
+  have hnow := Time.step_passed_le ends (ActLog.after ends pre).time r.reading r.record.begins T
+    hpre (hread r (List.mem_append_right _ List.mem_cons_self))
   simp only [Time.over, Bool.or_eq_true] at hp
   rcases hp with hp | hp
   · left
     revert hp
-    cases hq : ((ActLog.after ends pre).time.step ends r.reading).passed e.deadline.clock with
+    cases hq : ((ActLog.after ends pre).timeWith ends r).passed e.deadline.clock with
     | none => simp [pastLast]
     | some q =>
       intro hp
@@ -767,10 +894,11 @@ theorem expiry_is_sound (ends : C → C → Bool) (pre : List (Placed C)) (r : P
       exact lt_of_lt_of_le hp (hnow _ q hq)
   · exact Or.inr hp
 
+omit [DecidableEq R] in
 /-- **A tie that makes its act eligible was placed within the deadline**: the appender's reading
 as the tie took its place is of the deadline's clock and at or before its last reading. -/
-theorem eligible_tie_placed_within_deadline (log : ActLog C) (r : Placed C) (id : Digest)
-    (e : Entry C) (he : log.acts id = some e) (h : log.EligibleAt r id) :
+theorem eligible_tie_placed_within_deadline (log : ActLog C R) (r : Placed C R) (id : Digest)
+    (e : Entry C R) (he : log.acts id = some e) (h : log.EligibleAt r id) :
     r.reading.clock = e.deadline.clock ∧ r.reading.ns ≤ e.deadline.last := by
   obtain ⟨e', he', _, _, hwithin⟩ := h
   rw [he] at he'
@@ -778,17 +906,18 @@ theorem eligible_tie_placed_within_deadline (log : ActLog C) (r : Placed C) (id 
   simp only [Reading.within, Bool.and_eq_true, decide_eq_true_eq] at hwithin
   exact hwithin
 
-/-- **A permitted attempt's commitment completed, and its write was decided, within the
+omit [DecidableEq R] in
+/-- **A permitted attempt's commitment was durable, and its write was decided, within the
 deadline.** The commitment was durable before the right existed, and the right existed before
 `before` was read on the record's clock; so every event of that clock at or before `before`, the
 commitment's completion and the decision to write among them, is within the deadline, whatever the
-custodian waited for in between. -/
-theorem permitted_attempt_within_deadline (log : ActLog C) (r : Placed C) (id : Digest)
-    (e : Entry C) (he : log.acts id = some e) (before : Int)
+tying run waited for in between. -/
+theorem permitted_attempt_within_deadline (log : ActLog C R) (r : Placed C R) (id : Digest)
+    (e : Entry C R) (he : log.acts id = some e) (before : Int)
     (hrec : r.record = .attempt id before) (h : log.PermittedAt r id)
     (K : Int) (hK : K ≤ before) :
     r.reading.clock = e.deadline.clock ∧ K ≤ e.deadline.last := by
-  obtain ⟨e', before', he', _, hrec', hwithin⟩ := h
+  obtain ⟨e', before', he', _, _, hrec', hwithin⟩ := h
   rw [he] at he'
   cases he'
   rw [hrec] at hrec'
@@ -798,24 +927,24 @@ theorem permitted_attempt_within_deadline (log : ActLog C) (r : Placed C) (id : 
 
 /-- **The log keeps a closed act only while its deadline is open.** Every act a log keeps whose
 effect is closed has a deadline the tape does not yet prove over. -/
-theorem kept_closed_is_live (ends : C → C → Bool) (log : ActLog C) (r : Placed C) (id : Digest)
-    (e : Entry C) (he : (log.step ends r).acts id = some e) (hclosed : e.standing.closed = true) :
+theorem kept_closed_is_live (ends : C → C → Bool) (log : ActLog C R) (r : Placed C R)
+    (id : Digest) (e : Entry C R) (he : (log.step ends r).acts id = some e)
+    (hclosed : e.standing.closed = true) :
     (log.step ends r).time.over e.deadline = false := by
-  show (log.time.step ends r.reading).over e.deadline = false
-  have he' : retainOne (log.time.step ends r.reading) (log.judged ends r id) = some e := he
+  show (log.timeWith ends r).over e.deadline = false
+  have he' : retainOne (log.timeWith ends r) (log.judged ends r id) = some e := he
   cases hj : log.judged ends r id with
   | none =>
     rw [hj] at he'
     cases he'
   | some e₀ =>
     rw [hj] at he'
-    by_cases hdrop : ((log.time.step ends r.reading).over e₀.deadline &&
-        e₀.standing.closed) = true
+    by_cases hdrop : ((log.timeWith ends r).over e₀.deadline && e₀.standing.closed) = true
     · rw [retainOne_drop _ e₀ hdrop] at he'
       cases he'
     · rw [retainOne_keep _ e₀ hdrop] at he'
       cases he'
-      cases hp : (log.time.step ends r.reading).over e.deadline with
+      cases hp : (log.timeWith ends r).over e.deadline with
       | false => rfl
       | true => simp [hp, hclosed] at hdrop
 

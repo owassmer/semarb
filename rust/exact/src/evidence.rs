@@ -123,29 +123,38 @@ pub struct BootClock {
     pub clock: Text,
 }
 
+/// The run of the tape's appender that placed a record, by the tape's name for it (the place of
+/// the record that began the run), and the clock that run stamps with. A tape has one appender at
+/// a time, so its runs are successive.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Writer {
+    pub run: Mag,
+    pub clock: BootClock,
+}
+
 /// A record that arrived: its position on the tape, which is the number of records before it;
-/// the frames it is one of; when, on its writer's clocks, and which clock its monotonic
-/// reading is of; what it is called, where it is a statement of the desk's own (the SHA-256 of
-/// its bytes); and what its codec made of its bytes.
+/// the frames it is one of; when, on its writer's clocks, and which run wrote it; what it is
+/// called, where it is a statement of the desk's own (the SHA-256 of its bytes); and what its
+/// codec made of its bytes.
 pub struct Arrived {
     position: Mag,
     flow: Flow,
     stamp: Stamp,
-    clock: BootClock,
+    writer: Writer,
     identity: Opt<Digest>,
     frame: Projected,
 }
 
 impl Arrived {
-    /// A record the tape's reader delivered: its place, its flow, its stamp, and the clock its
-    /// writer's run stamps with; the SHA-256 of its bytes, which the caller supplies for a
-    /// statement of the desk's own; and what the codec of its channel made of its bytes. An
-    /// `Arrived` is made in no other way.
+    /// A record the tape's reader delivered: its place, its flow, its stamp, and the run that
+    /// wrote it; the SHA-256 of its bytes, which the caller supplies for a statement of the
+    /// desk's own; and what the codec of its channel made of its bytes. An `Arrived` is made in
+    /// no other way.
     pub fn from_delivered(
         position: Mag,
         flow: Flow,
         stamp: Stamp,
-        clock: BootClock,
+        writer: Writer,
         identity: Opt<Digest>,
         frame: Projected,
     ) -> Arrived {
@@ -153,7 +162,7 @@ impl Arrived {
             position,
             flow,
             stamp,
-            clock,
+            writer,
             identity,
             frame,
         }
@@ -171,9 +180,9 @@ impl Arrived {
         &self.stamp
     }
 
-    /// The clock its stamp's monotonic reading is of.
-    pub fn clock(&self) -> &BootClock {
-        &self.clock
+    /// The run that wrote it, and the clock its stamp's monotonic reading is of.
+    pub fn writer(&self) -> &Writer {
+        &self.writer
     }
 
     /// What it is called, where it is a statement of the desk's own: the SHA-256 of its bytes.
@@ -184,6 +193,46 @@ impl Arrived {
     /// What was made of its bytes.
     pub(crate) fn frame(&self) -> &Projected {
         &self.frame
+    }
+}
+
+/// A record of the tape that is no frame of a flow: a part of a unit not yet whole, the tape's
+/// own custody, a run's beginning or its stop. It establishes nothing of the world, and its
+/// reading still advances what the tape proves of time: its position, its stamp, the run that
+/// wrote it, and whether it is the beginning of that run.
+pub struct Unframed {
+    position: Mag,
+    stamp: Stamp,
+    writer: Writer,
+    begins: bool,
+}
+
+impl Unframed {
+    /// A record the tape's reader delivered that is no frame of a flow. Made in no other way.
+    pub fn from_delivered(position: Mag, stamp: Stamp, writer: Writer, begins: bool) -> Unframed {
+        Unframed {
+            position,
+            stamp,
+            writer,
+            begins,
+        }
+    }
+
+    pub fn position(&self) -> &Mag {
+        &self.position
+    }
+
+    pub fn stamp(&self) -> &Stamp {
+        &self.stamp
+    }
+
+    pub fn writer(&self) -> &Writer {
+        &self.writer
+    }
+
+    /// Whether it is the beginning of its writer's run.
+    pub fn begins(&self) -> bool {
+        self.begins
     }
 }
 
@@ -972,7 +1021,7 @@ mod tests {
 
     use super::{
         establishes, in_force, Arrived, Assertion, BootClock, Channel, Descriptions, Establishes,
-        Flow, Projected, Reading, Stamp,
+        Flow, Projected, Reading, Stamp, Writer,
     };
     use crate::amount::ScalarExpr;
     use crate::decimal::Exponents;
@@ -1181,12 +1230,15 @@ mod tests {
         }
     }
 
-    /// The clock of a run on one boot of a host.
-    fn the_clock() -> BootClock {
-        BootClock {
-            host: held("a host"),
-            boot: held("a boot"),
-            clock: held("CLOCK_MONOTONIC_RAW"),
+    /// The run that began at place 1 of a tape, on one boot of a host.
+    fn the_writer() -> Writer {
+        Writer {
+            run: Mag::from_u64(1),
+            clock: BootClock {
+                host: held("a host"),
+                boot: held("a boot"),
+                clock: held("CLOCK_MONOTONIC_RAW"),
+            },
         }
     }
 
@@ -1196,7 +1248,7 @@ mod tests {
             Mag::from_u64(position),
             flow,
             clocks(1_700, 9),
-            the_clock(),
+            the_writer(),
             Opt::None,
             frame,
         )
@@ -1291,19 +1343,19 @@ mod tests {
         assert!(*assertion.stamp() == clocks(1_700, 9));
     }
 
-    /// A record carries the clock its monotonic reading is of, and what its caller says it is
-    /// called: the SHA-256 of a statement of the desk's own, and nothing for a frame of the
+    /// A record carries the run that wrote it, with that run's clock, and what its caller says it
+    /// is called: the SHA-256 of a statement of the desk's own, and nothing for a frame of the
     /// world.
     #[test]
-    fn a_record_carries_its_clock_and_what_it_is_called() {
+    fn a_record_carries_its_writer_and_what_it_is_called() {
         let of_the_world = arrived("levels", tree(a_level()));
-        assert!(*of_the_world.clock() == the_clock());
+        assert!(*of_the_world.writer() == the_writer());
         assert!(matches!(of_the_world.identity(), Opt::None));
         let of_the_desk = Arrived::from_delivered(
             Mag::from_u64(41),
             stated("instructions"),
             clocks(1_700, 9),
-            the_clock(),
+            the_writer(),
             Opt::Some {
                 value: Digest::from_bytes(&[7u8; 32]).expect("32 bytes are a digest"),
             },

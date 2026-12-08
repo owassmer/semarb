@@ -72,8 +72,11 @@
 //! ## The fold
 //!
 //! `View::under` is the view of the empty prefix under the descriptions and the writers given,
-//! and `View::of_desk` a desk's. `apply` extends it by one record, where the record is after
-//! every record applied, and hands back what the record gave.
+//! and `View::of_desk` a desk's. Every record of the tape steps it once, in the tape's order: a
+//! frame of a flow by `apply`, which hands back what the record gave, and every other record (a
+//! part of a unit not yet whole, the tape's own custody, a run's beginning or its stop) by
+//! `advance`, which establishes nothing of the world and still moves the cut and time past it.
+//! So live and replay reach the same cut with the same answer, whatever the record was.
 //!
 //! ## The desk's acts
 //!
@@ -85,8 +88,10 @@
 //!
 //! - **Time is what the tape proves, on the clock it was read on.** Every record's monotonic
 //!   reading is of its run's clock, one boot's clock of one host. For each clock the log keeps
-//!   the greatest reading applied, since each was taken before now; and a reading of another
-//!   boot of the same host proves the clock ended.
+//!   the greatest reading applied, since each was taken before now. A tape has one appender at a
+//!   time and a host never returns to a boot, so the beginning of a run on a boot of a host
+//!   proves every clock of every other boot of that host ended, whichever run read it last; a new
+//!   run, or a new clock domain, within one boot ends nothing.
 //! - **An instruction is judged once, at its record.** The same identity again is the act held.
 //!   One whose deadline is of another clock than its record's, or is already proved over, is
 //!   kept by no one. Otherwise it is admitted where its claim's law holds of its act, and
@@ -95,9 +100,11 @@
 //!   its own reading is within the deadline, and spends it otherwise. A tie of an act that
 //!   awaits none changes nothing.
 //! - **An eligible act's right has two uses**, an attempt and a withhold, and the first use
-//!   recorded is the one. The fold says of each whether it was the use the right permits at
-//!   its reading; a use that was not is the custodian's defect, and the act stands as the use
-//!   says all the same.
+//!   recorded is the one. The right is the run's that wrote the tie, and dies with it: a use
+//!   stated by any other run holds no right and changes nothing, so the act's effect stays open
+//!   until the venue settles it. The fold says of each use whether it was the one the right
+//!   permits at its reading; a use that was not is the custodian's defect, and the act stands as
+//!   the use says all the same.
 //! - **An admitted act expires** at the first record that proves its deadline over, and is
 //!   given as expired there. A closed act (refused, spent, withheld) goes once its deadline is
 //!   over, since no law reads it after: until then the same bytes again are the act held. An
@@ -109,13 +116,13 @@ use alloc::vec::Vec;
 use crate::description::{Citation, Code};
 use crate::evidence::{
     establishes, Arrived, Assertion, BootClock, Descriptions, Establishes, Flow, Projected,
-    Reading,
+    Reading, Unframed, Writer,
 };
 use crate::history::{EntryKey, Mechanism, Occurrence, VenueEntry, Written};
 use crate::instant::UtcInstant;
 use crate::instruct::{
     admits, custody_from, instruction_from, numeral, within, Attempt, Custody, Deadline,
-    Instructed, Instruction, Standing, Tie, Why, Withhold,
+    Instructed, Instruction, Standing, Tie, TiedBy, Why, Withhold,
 };
 use crate::name::{Party, Scoped};
 use crate::num::{Cmp, Int, Mag, Sign};
@@ -808,8 +815,9 @@ fn greater(left: &Mag, right: &Mag) -> Mag {
     }
 }
 
-/// Whether a reading of one clock proves another will never be read again: they are clocks of
-/// two boots of one host, which runs one boot at a time and never returns to one.
+/// Whether the beginning of a run on one clock proves another will never be read again: they are
+/// clocks of two boots of one host. A tape has one appender at a time, so the other was read by a
+/// run of an earlier boot, and a host runs one boot at a time and never returns to one.
 fn ends(earlier: &BootClock, later: &BootClock) -> bool {
     let one_host = earlier.host == later.host;
     let one_boot = earlier.boot == later.boot;
@@ -817,8 +825,8 @@ fn ends(earlier: &BootClock, later: &BootClock) -> bool {
 }
 
 /// A clock with one more reading of a record: its greatest reading, where the record was read
-/// on it; ended, where the record was read on another boot of its host.
-fn advanced_one(seen: Seen, clock: &BootClock, reading: &Mag) -> Seen {
+/// on it; ended, where the record begins a run on another boot of its host.
+fn advanced_one(seen: Seen, clock: &BootClock, reading: &Mag, begins: bool) -> Seen {
     let Seen {
         clock: of,
         passed,
@@ -832,7 +840,7 @@ fn advanced_one(seen: Seen, clock: &BootClock, reading: &Mag) -> Seen {
             ended,
             due,
         }
-    } else if ends(&of, clock) {
+    } else if both(begins, ends(&of, clock)) {
         Seen {
             clock: of,
             passed,
@@ -849,14 +857,14 @@ fn advanced_one(seen: Seen, clock: &BootClock, reading: &Mag) -> Seen {
     }
 }
 
-/// The clocks with one more record's reading.
-fn advanced(clocks: Vec<Seen>, clock: &BootClock, reading: &Mag) -> Vec<Seen> {
+/// The clocks with one more record's reading, and whether that record begins a run.
+fn advanced(clocks: Vec<Seen>, clock: &BootClock, reading: &Mag, begins: bool) -> Vec<Seen> {
     let mut found = false;
     let mut out: Vec<Seen> = Vec::new();
     for seen in clocks {
         let same = seen.clock == *clock;
         found = either(found, same);
-        out.push(advanced_one(seen, clock, reading));
+        out.push(advanced_one(seen, clock, reading, begins));
     }
     if !found {
         out.push(Seen {
@@ -937,6 +945,15 @@ fn stands_as(acts: &Map<Instructed>, key: &[u8], standing: Standing) -> bool {
 
 fn is_held(acts: &Map<Instructed>, key: &[u8]) -> bool {
     get(acts, key).is_some()
+}
+
+/// Whether a run holds the right to send an act the log keeps: the act is eligible, and that run
+/// tied it.
+fn holds_right(acts: &Map<Instructed>, key: &[u8], run: &Mag) -> bool {
+    match get(acts, key) {
+        Some(entry) => entry.right_of(run),
+        None => false,
+    }
 }
 
 /// Whether an act's effect is open: it may have reached the venue, which has not settled it.
@@ -1212,16 +1229,17 @@ fn instructed(acts: Map<Instructed>, clocks: Vec<Seen>, arrived: &Arrived) -> Ju
         HeardInstruction::Instruction {
             instruction,
             identity,
-        } => judged_instruction(acts, clocks, instruction, identity, arrived.clock()),
+        } => judged_instruction(acts, clocks, instruction, identity, &arrived.writer().clock),
     }
 }
 
-/// A tie judged at its place, where the record was read at this reading of this clock.
+/// A tie judged at its place, where the record was written by this run at this reading of its
+/// clock. Either way the act is bound to that run and to the tie's key.
 fn tied(
     acts: Map<Instructed>,
     clocks: Vec<Seen>,
     tie: Tie,
-    clock: &BootClock,
+    writer: &Writer,
     reading: &Mag,
 ) -> Judging {
     let key = key_of(&tie.instruction);
@@ -1236,14 +1254,18 @@ fn tied(
             },
         };
     }
+    let bound = TiedBy {
+        run: writer.run.clone(),
+        key: tie.key.clone(),
+    };
     let Taken { rest, value } = take(acts, &key);
     match value {
         Some(entry) => {
-            let in_time = within(entry.deadline(), clock, reading);
+            let in_time = within(entry.deadline(), &writer.clock, reading);
             if in_time {
                 let deadline = entry.deadline().clone();
                 Judging {
-                    acts: put(rest, key, entry.standing_so(Standing::Eligible)),
+                    acts: put(rest, key, entry.tied_so(Standing::Eligible, bound)),
                     clocks,
                     gave: Gave::Tied {
                         tie,
@@ -1252,7 +1274,7 @@ fn tied(
                 }
             } else {
                 Judging {
-                    acts: put(rest, key, entry.standing_so(Standing::Spent)),
+                    acts: put(rest, key, entry.tied_so(Standing::Spent, bound)),
                     clocks,
                     gave: Gave::Tied {
                         tie,
@@ -1272,16 +1294,17 @@ fn tied(
     }
 }
 
-/// An attempt judged at its place, where the record was read on this clock.
+/// An attempt judged at its place, where the record was written by this run. Only the run that
+/// tied the act holds the right it uses.
 fn attempted(
     acts: Map<Instructed>,
     clocks: Vec<Seen>,
     attempt: Attempt,
-    clock: &BootClock,
+    writer: &Writer,
 ) -> Judging {
     let key = key_of(&attempt.instruction);
-    let eligible = stands_as(&acts, &key, Standing::Eligible);
-    if !eligible {
+    let right = holds_right(&acts, &key, &writer.run);
+    if !right {
         return Judging {
             acts,
             clocks,
@@ -1294,7 +1317,7 @@ fn attempted(
     let Taken { rest, value } = take(acts, &key);
     match value {
         Some(entry) => {
-            let permitted = within(entry.deadline(), clock, &attempt.before);
+            let permitted = within(entry.deadline(), &writer.clock, &attempt.before);
             let used = if permitted {
                 Used::Permitted
             } else {
@@ -1333,17 +1356,19 @@ fn withhold_used(why: &Why, deadline: &Deadline, clock: &BootClock) -> Used {
     }
 }
 
-/// A withhold judged at its place, where the record was read on this clock. A withheld act's
-/// effect is closed, so where its deadline is over already no law reads it, and it goes.
+/// A withhold judged at its place, where the record was written by this run. Only the run that
+/// tied the act holds the right it uses: another run's statement that nothing was sent is no
+/// evidence of what became of the tying run's write. A withheld act's effect is closed, so where
+/// its deadline is over already no law reads it, and it goes.
 fn withheld(
     acts: Map<Instructed>,
     clocks: Vec<Seen>,
     withhold: Withhold,
-    clock: &BootClock,
+    writer: &Writer,
 ) -> Judging {
     let key = key_of(&withhold.instruction);
-    let eligible = stands_as(&acts, &key, Standing::Eligible);
-    if !eligible {
+    let right = holds_right(&acts, &key, &writer.run);
+    if !right {
         return Judging {
             acts,
             clocks,
@@ -1356,7 +1381,7 @@ fn withheld(
     let Taken { rest, value } = take(acts, &key);
     match value {
         Some(entry) => {
-            let used = withhold_used(&withhold.why, entry.deadline(), clock);
+            let used = withhold_used(&withhold.why, entry.deadline(), &writer.clock);
             let over = over_in(&clocks, entry.deadline());
             let kept = if over {
                 rest
@@ -1417,11 +1442,11 @@ fn custodied(acts: Map<Instructed>, clocks: Vec<Seen>, arrived: &Arrived) -> Jud
                 acts,
                 clocks,
                 tie,
-                arrived.clock(),
+                arrived.writer(),
                 &arrived.stamp().monotonic_ns,
             ),
-            Custody::Attempt { attempt } => attempted(acts, clocks, attempt, arrived.clock()),
-            Custody::Withhold { withhold } => withheld(acts, clocks, withhold, arrived.clock()),
+            Custody::Attempt { attempt } => attempted(acts, clocks, attempt, arrived.writer()),
+            Custody::Withhold { withhold } => withheld(acts, clocks, withhold, arrived.writer()),
         },
     }
 }
@@ -1511,6 +1536,17 @@ pub enum Applied {
     NotAfter {
         as_it_was: View,
     },
+}
+
+/// A view extended by a record that is no frame, with each act its reading expired; or the view
+/// as it was, where the record is not after those applied.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one of these is made for a record and taken apart at once by the caller"
+)]
+pub enum Advanced {
+    After { now: View, expired: Vec<Digest> },
+    NotAfter { as_it_was: View },
 }
 
 /// A view extended by a record, what the record gave, and each act its reading expired.
@@ -1605,7 +1641,12 @@ fn extended(before: View, arrived: Arrived) -> Extended {
                 acts,
                 clocks,
             } = value;
-            let clocks = advanced(clocks, arrived.clock(), &arrived.stamp().monotonic_ns);
+            let clocks = advanced(
+                clocks,
+                &arrived.writer().clock,
+                &arrived.stamp().monotonic_ns,
+                false,
+            );
             let on_instructions = is_stated_on(&instructs_on, arrived.flow());
             let on_custody = is_stated_on(&sends_on, arrived.flow());
             let Stepped {
@@ -1804,6 +1845,75 @@ impl View {
         }
     }
 
+    /// The view with a record that is no frame of a flow, and each act its reading expired, where
+    /// the record is after every record applied. A part of a unit, the tape's own custody, a run's
+    /// beginning and its stop establish nothing of the world, and each still moves the cut and
+    /// time past it, so an act expires at the very record that proves its deadline over, whatever
+    /// that record is. A record at or before one applied gives the view back as it was.
+    pub fn advance(self, unframed: Unframed) -> Advanced {
+        match unframed.position().compare(&self.next) {
+            Cmp::Less => Advanced::NotAfter { as_it_was: self },
+            Cmp::Equal | Cmp::Greater => {
+                let View {
+                    descriptions,
+                    known,
+                    own,
+                    next: _,
+                    kept,
+                } = self;
+                let after = unframed.position().add(&Mag::one());
+                match own {
+                    Opt::None => Advanced::After {
+                        now: View {
+                            descriptions,
+                            known,
+                            own: Opt::None,
+                            next: after,
+                            kept,
+                        },
+                        expired: Vec::new(),
+                    },
+                    Opt::Some { value } => {
+                        let Own {
+                            instructs_on,
+                            sends_on,
+                            acts,
+                            clocks,
+                        } = value;
+                        let clocks = advanced(
+                            clocks,
+                            &unframed.writer().clock,
+                            &unframed.stamp().monotonic_ns,
+                            unframed.begins(),
+                        );
+                        let Swept {
+                            clocks,
+                            acts,
+                            expired,
+                        } = swept(clocks, acts);
+                        Advanced::After {
+                            now: View {
+                                descriptions,
+                                known,
+                                own: Opt::Some {
+                                    value: Own {
+                                        instructs_on,
+                                        sends_on,
+                                        acts,
+                                        clocks,
+                                    },
+                                },
+                                next: after,
+                                kept,
+                            },
+                            expired,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// The reply to a read.
     pub fn reply(&self, read: &Read) -> Reply {
         match read {
@@ -1841,8 +1951,9 @@ mod tests {
     //! records that would break it.
 
     use super::{
-        kept_with, place_of, under_place, writers, Applied, Desk, Entered, Force, Gave, Held,
-        Judged, LogKind, Owed, Range, Read, Reply, Under, Used, Verdict, View, Wanted, Writes,
+        kept_with, place_of, under_place, writers, Advanced, Applied, Desk, Entered, Force, Gave,
+        Held, Judged, LogKind, Owed, Range, Read, Reply, Under, Used, Verdict, View, Wanted,
+        Writes,
     };
     use crate::amount::ScalarExpr;
     use crate::decimal::Exponents;
@@ -1853,6 +1964,7 @@ mod tests {
     };
     use crate::evidence::{
         in_force, Arrived, BootClock, Channel, Descriptions, Flow, Projected, Reading, Stamp,
+        Unframed, Writer,
     };
     use crate::history::{
         DeskWorkKind, EntryKey, Mechanism, Occurrence, Side, VenueEntry, Written as Entry,
@@ -2114,30 +2226,56 @@ mod tests {
         clock_of("a host", "the first boot")
     }
 
-    /// A record at a place on the tape, read at `ns` on a clock (and its wall clock alike).
+    /// The run that began at a place of the tape, stamping on a clock.
+    fn run_on(run: u64, clock: BootClock) -> Writer {
+        Writer {
+            run: Mag::from_u64(run),
+            clock,
+        }
+    }
+
+    /// A reading at `ns` of a run's clock, and of its wall clock alike.
+    fn read_at(ns: u64) -> Stamp {
+        Stamp {
+            wall_ns: Mag::from_u64(ns),
+            monotonic_ns: Mag::from_u64(ns),
+        }
+    }
+
+    /// A record at a place on the tape, written by a run at a reading of its clock.
     fn record(
         position: u64,
         flow: Flow,
         ns: u64,
-        on: BootClock,
+        writer: Writer,
         identity: Opt<Digest>,
         frame: Projected,
     ) -> Arrived {
         Arrived::from_delivered(
             Mag::from_u64(position),
             flow,
-            Stamp {
-                wall_ns: Mag::from_u64(ns),
-                monotonic_ns: Mag::from_u64(ns),
-            },
-            on,
+            read_at(ns),
+            writer,
             identity,
             frame,
         )
     }
 
+    /// A record that is no frame, at a place on the tape, written by a run at a reading of its
+    /// clock, and whether it begins that run.
+    fn unframed(position: u64, ns: u64, writer: Writer, begins: bool) -> Unframed {
+        Unframed::from_delivered(Mag::from_u64(position), read_at(ns), writer, begins)
+    }
+
     fn arrived(position: u64, channel: &str, frame: Projected) -> Arrived {
-        record(position, received(channel), 9, first_boot(), Opt::None, frame)
+        record(
+            position,
+            received(channel),
+            9,
+            run_on(1, first_boot()),
+            Opt::None,
+            frame,
+        )
     }
 
     /// The view after a record, what the record gave, and each act its reading expired.
@@ -2145,6 +2283,14 @@ mod tests {
         match seen.apply(at) {
             Applied::After { now, gave, expired } => (now, gave, expired),
             Applied::NotAfter { .. } => panic!("the record is after those applied"),
+        }
+    }
+
+    /// The view after a record that is no frame, and each act its reading expired.
+    fn advanced_by(seen: View, at: Unframed) -> (View, Vec<Digest>) {
+        match seen.advance(at) {
+            Advanced::After { now, expired } => (now, expired),
+            Advanced::NotAfter { .. } => panic!("the record is after those applied"),
         }
     }
 
@@ -2574,16 +2720,22 @@ mod tests {
         instructing(work(0), on(first_boot(), last))
     }
 
-    /// The desk's instruction at a place on the tape, read at `ns` on the first boot's clock,
+    /// The desk's instruction at a place on the tape, written by a run at `ns` on its clock,
     /// called by this digest.
-    fn instructed(position: u64, ns: u64, id: u8, instruction: &Instruction) -> Arrived {
+    fn instructed_by(
+        position: u64,
+        ns: u64,
+        writer: Writer,
+        id: u8,
+        instruction: &Instruction,
+    ) -> Arrived {
         record(
             position,
             Flow::Stated {
                 channel: held("the desk's instructions"),
             },
             ns,
-            first_boot(),
+            writer,
             Opt::Some { value: digest(id) },
             Projected::Tree {
                 root: instruction_to(instruction),
@@ -2591,20 +2743,30 @@ mod tests {
         )
     }
 
-    /// A statement of the custodian's at a place on the tape, read at `ns` on a clock.
-    fn custody(position: u64, ns: u64, clock: BootClock, statement: Custody) -> Arrived {
+    /// The same, written by the tape's first run, on the first boot.
+    fn instructed(position: u64, ns: u64, id: u8, instruction: &Instruction) -> Arrived {
+        instructed_by(position, ns, run_on(1, first_boot()), id, instruction)
+    }
+
+    /// A statement of the custodian's at a place on the tape, written by a run at `ns`.
+    fn custody_by(position: u64, ns: u64, writer: Writer, statement: Custody) -> Arrived {
         record(
             position,
             Flow::Stated {
                 channel: held("the custodian's statements"),
             },
             ns,
-            clock,
+            writer,
             Opt::None,
             Projected::Tree {
                 root: custody_to(&statement),
             },
         )
+    }
+
+    /// The same, written by the tape's first run, stamping on a clock.
+    fn custody(position: u64, ns: u64, clock: BootClock, statement: Custody) -> Arrived {
+        custody_by(position, ns, run_on(1, clock), statement)
     }
 
     fn a_tie(id: u8) -> Custody {
@@ -2645,7 +2807,7 @@ mod tests {
             position,
             received("the venue's feed"),
             ns,
-            clock,
+            run_on(1, clock),
             Opt::None,
             a_level("KXBTC", "7"),
         )
@@ -2793,18 +2955,92 @@ mod tests {
         assert!(matches!(judged(&gave), Judged::Unmeetable));
     }
 
-    /// A record read on a later boot of the host proves the earlier boot's clock ended, and
-    /// every act still awaiting a tie on it expires. A record of another host's clock proves
-    /// nothing of this one's.
+    /// The beginning of a run on a later boot of the host proves the earlier boot's clocks
+    /// ended, and every act still awaiting a tie on them expires at that cut. The beginning of a
+    /// run on another host, a new run on the same boot, and a record that begins no run prove
+    /// nothing of this clock.
     #[test]
-    fn a_later_boot_ends_the_clock_of_the_earlier() {
-        let seen = admitted();
-        let (seen, _, expired) = stepped(seen, world_at(1, 5, clock_of("another host", "a boot")));
+    fn a_later_boot_ends_the_clocks_of_the_earlier() {
+        let elsewhere = run_on(2, clock_of("another host", "a boot"));
+        let (seen, expired) = advanced_by(admitted(), unframed(1, 5, elsewhere, true));
+        assert!(expired.is_empty());
+        let restarted = run_on(3, first_boot());
+        let (seen, expired) = advanced_by(seen, unframed(2, 150, restarted, true));
+        assert!(expired.is_empty());
+        let later = run_on(4, clock_of("a host", "a later boot"));
+        let (seen, expired) = advanced_by(seen, unframed(3, 5, later.clone(), false));
         assert!(expired.is_empty());
         assert!(standing(&seen, 11) == Some(Standing::Admitted));
-        let (seen, _, expired) = stepped(seen, world_at(2, 5, clock_of("a host", "a later boot")));
+        let (seen, expired) = advanced_by(seen, unframed(4, 6, later, true));
         assert!(expired == vec![digest(11)]);
         assert!(seen.act(&digest(11)).is_none());
+    }
+
+    /// A new boot ends every clock domain of the boot before it, whichever run read it last: an
+    /// act awaiting a tie on one domain of boot B, then a run on another domain of B, then a run
+    /// on boot C, expires at C's beginning.
+    #[test]
+    fn a_new_boot_ends_every_clock_of_the_boot_before_it() {
+        let domain = |boot: &str, clock: &str| BootClock {
+            host: held("a host"),
+            boot: held(boot),
+            clock: held(clock),
+        };
+        let native = domain("B", "CLOCK_BOOTTIME");
+        let fetch = instructing(work(0), on(native.clone(), 1_000_000));
+        let seen = after(
+            a_desk_s_view(),
+            instructed_by(0, 100, run_on(1, native), 11, &fetch),
+        );
+        let shifted = run_on(2, domain("B", "CLOCK_BOOTTIME offset 3600000000000"));
+        let (seen, expired) = advanced_by(seen, unframed(1, 5, shifted, true));
+        assert!(expired.is_empty());
+        assert!(standing(&seen, 11) == Some(Standing::Admitted));
+        let next_boot = run_on(3, domain("C", "CLOCK_BOOTTIME"));
+        let (seen, expired) = advanced_by(seen, unframed(2, 5, next_boot, true));
+        assert!(expired == vec![digest(11)]);
+        assert!(seen.act(&digest(11)).is_none());
+    }
+
+    /// A record that is no frame (a part of a unit, the tape's own custody) moves the cut and time
+    /// past it, so an act expires at that very record, live and replay alike.
+    #[test]
+    fn a_record_that_is_no_frame_advances_time() {
+        let first = || run_on(1, first_boot());
+        let (seen, expired) = advanced_by(admitted(), unframed(1, 1_000, first(), false));
+        assert!(expired.is_empty());
+        assert!(*seen.next() == Mag::from_u64(2));
+        let (seen, expired) = advanced_by(seen, unframed(2, 1_001, first(), false));
+        assert!(expired == vec![digest(11)]);
+        assert!(seen.act(&digest(11)).is_none());
+        assert!(matches!(
+            seen.advance(unframed(1, 5_000, first(), false)),
+            Advanced::NotAfter { .. }
+        ));
+    }
+
+    /// A use counts only from the run that tied the act. Where the tying run entered the write and
+    /// died before stating it, its successor's withhold or attempt holds no right and changes
+    /// nothing: the effect stays open past its deadline, until the venue settles it.
+    #[test]
+    fn a_use_counts_only_from_the_run_that_tied_the_act() {
+        let seen = eligible();
+        match seen.act(&digest(11)).map(|entry| entry.tied().clone()) {
+            Some(Opt::Some { value }) => {
+                assert!(value.run == Mag::from_u64(1) && matches!(value.key, Opt::None));
+            }
+            Some(Opt::None) | None => panic!("the tie bound the act to its run"),
+        }
+        let successor = run_on(2, first_boot());
+        let (seen, _) = advanced_by(seen, unframed(2, 600, successor.clone(), true));
+        let out_of_scope = a_withhold(11, Why::OutOfScope);
+        let (seen, gave) = applied(seen, custody_by(3, 610, successor.clone(), out_of_scope));
+        assert!(matches!(used(&gave), Used::NoRight));
+        assert!(standing(&seen, 11) == Some(Standing::Eligible));
+        let (seen, gave) = applied(seen, custody_by(4, 620, successor, an_attempt(11, 620)));
+        assert!(matches!(used(&gave), Used::NoRight));
+        let seen = after(seen, world_at(5, 9_000, first_boot()));
+        assert!(standing(&seen, 11) == Some(Standing::Eligible));
     }
 
     /// `eligible_never_expires`, and an open effect is kept: an eligible act, and an attempted
@@ -2946,7 +3182,7 @@ mod tests {
                     channel: held("the desk's instructions"),
                 },
                 100,
-                first_boot(),
+                run_on(1, first_boot()),
                 identity,
                 frame,
             )
@@ -2974,7 +3210,7 @@ mod tests {
                     channel: held("the custodian's statements"),
                 },
                 100,
-                first_boot(),
+                run_on(1, first_boot()),
                 Opt::None,
                 a_level("KXBTC", "7"),
             ),
