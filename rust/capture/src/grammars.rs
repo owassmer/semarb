@@ -99,8 +99,12 @@ pub fn projector_for_entry(entry: &PlanEntry) -> Result<Box<dyn FrameProjector>,
             entry.grammar_param_bool("responses_debounced")?,
             entry.max_subjects_per_connection,
         ))),
-        pmus_rest_retail::GRAMMAR => Ok(Box::new(PmusRestRetailProjector::new())),
-        other if other.starts_with("pmus/v1/") => Ok(Box::new(PmusRestRetailProjector::new())),
+        pmus_rest_retail::GRAMMAR => Ok(Box::new(PmusRestRetailProjector::for_channel(
+            pmus_rest_retail::GRAMMAR,
+        ))),
+        other if other.starts_with("pmus/v1/") => {
+            Ok(Box::new(PmusRestRetailProjector::for_channel(other)))
+        }
         ibkr_tws::GRAMMAR => {
             let _ = entry.grammar_param_str("version_range")?;
             Ok(Box::new(IbkrTwsProjector::new(
@@ -1068,45 +1072,50 @@ impl FrameProjector for PmusWsRetailProjector {
 
 // --- 5. Polymarket US Retail REST (`polymarket-us/v1/rest`) --------------------------------------
 
-/// What a Polymarket US activities page says follows it. The publisher's OpenAPI
-/// (`PortfolioService_GetActivities`, `GET /v1/portfolio/activities`): `eof` says whether
-/// this is the last page, and `nextCursor` is what a client sends as `cursor` to read the
-/// next one.
-enum ActivitiesFollowing {
+/// The channel of the Polymarket US activities read. A REST entry's channel is its endpoint,
+/// so which reply an entry's stream carries is known from the entry and is not guessed from
+/// the reply.
+pub const PMUS_ACTIVITIES_CHANNEL: &str = "pmus/v1/portfolio/activities";
+
+/// What a page of a paged read says follows it.
+enum Following {
+    /// The page says it is the last.
     End,
+    /// The page gives what a client sends to read the next.
     Cursor(String),
-    /// The page does not say it is the last, and gives no cursor to read the next by.
-    NoCursor,
 }
 
-/// What follows this page, where the body is a page of activities.
-fn pmus_activities_following(bytes: &[u8]) -> Option<ActivitiesFollowing> {
-    let page = match codec::json::parse_object(bytes) {
-        Ok(object) => object,
-        Err(_) => return None,
-    };
-    match page.opt_array("activities") {
-        Ok(Some(_)) => {}
-        Ok(None) | Err(_) => return None,
+/// What a Polymarket US activities page says follows it, or how the reply is not the page its
+/// publisher's schema describes (`PortfolioService_GetActivities`, `GET
+/// /v1/portfolio/activities`): it holds `activities`; `eof` says whether it is the last page;
+/// and where it is not, `nextCursor` is what a client sends as `cursor` to read the next one.
+fn pmus_activities_following(bytes: &[u8]) -> Result<Following, Refusal> {
+    let page = codec::json::parse_object(bytes)?;
+    let _activities = page.req_array("activities")?;
+    if page.req_bool("eof")? {
+        return Ok(Following::End);
     }
-    match page.req_bool("eof") {
-        Ok(true) => Some(ActivitiesFollowing::End),
-        Ok(false) => match page.opt_nonempty_str("nextCursor") {
-            Ok(Some(cursor)) => Some(ActivitiesFollowing::Cursor(cursor.to_owned())),
-            Ok(None) | Err(_) => Some(ActivitiesFollowing::NoCursor),
-        },
-        Err(_) => Some(ActivitiesFollowing::NoCursor),
+    let cursor = page.req_str("nextCursor")?;
+    if cursor.is_empty() {
+        return Err(Refusal::MissingField {
+            field: "nextCursor",
+        });
     }
+    Ok(Following::Cursor(cursor.to_owned()))
 }
 
-#[derive(Default)]
 pub struct PmusRestRetailProjector {
+    /// The entry's channel without its parameters: the endpoint whose replies this reads.
+    channel: String,
     deduper: DeltaDeduper,
 }
 
 impl PmusRestRetailProjector {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn for_channel(channel: &str) -> Self {
+        Self {
+            channel: channel.to_owned(),
+            deduper: DeltaDeduper::default(),
+        }
     }
 }
 
@@ -1119,12 +1128,13 @@ impl FrameProjector for PmusRestRetailProjector {
         let mut graph_deltas = Vec::new();
         let mut next_cursor = None;
         let mut seq = SeqField::Unsequenced;
-        if let Some(following) = pmus_activities_following(bytes) {
+        if self.channel == PMUS_ACTIVITIES_CHANNEL {
             // The read goes on from the cursor the reply states until the reply says `eof`,
-            // and holds nothing else from one page to the next.
-            match following {
-                ActivitiesFollowing::End => {}
-                ActivitiesFollowing::Cursor(cursor) => {
+            // and holds nothing else from one page to the next. A reply that is not the page
+            // its endpoint's schema describes is not read on from.
+            match pmus_activities_following(bytes) {
+                Ok(Following::End) => {}
+                Ok(Following::Cursor(cursor)) => {
                     if request_target.is_empty() {
                         seq = SeqField::Unreadable;
                     } else {
@@ -1134,7 +1144,7 @@ impl FrameProjector for PmusRestRetailProjector {
                         }
                     }
                 }
-                ActivitiesFollowing::NoCursor => seq = SeqField::Unreadable,
+                Err(_) => seq = SeqField::Unreadable,
             }
         } else if let Ok(page) = pmus_rest_retail::decode_markets_catalog_page(bytes) {
             for mkt in &page.markets {

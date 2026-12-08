@@ -558,15 +558,23 @@ fn all_registered_grammars_project_real_archived_venue_fixtures() {
 
         // A page of activities, as Polymarket US sent it: `eof` false and a `nextCursor`. The
         // next read is the same target with that cursor as `cursor`, as the publisher's OpenAPI
-        // says. The page that says `eof` is followed by nothing; a page that says neither that
-        // it is the last nor how to read the next is not one the read can go on from.
+        // says. The page that says `eof` is followed by nothing. A reply that is not the page
+        // the schema describes (no `eof`, not the last and no cursor, no `activities`, not
+        // JSON) is not read on from. Which reply a stream carries is its entry's channel, the
+        // endpoint: the same page on the markets endpoint's stream is no activities page.
         let acts = load_fixture_json("polymarket-us/account/rest_portfolio_activities.json");
         let stated = acts
             .get("payload")
             .and_then(|p| p.get("nextCursor"))
             .and_then(Value::as_str)
             .expect("the page states its next cursor");
-        let mut acts_proj = projector_for_entry(&entry).expect("pmus rest");
+        let acts_entry = entry_for(
+            capture::grammars::PMUS_ACTIVITIES_CHANNEL,
+            TransportKind::Http1Tls,
+            StreamForm::PagedRead,
+            RootRule::Whole,
+        );
+        let mut acts_proj = projector_for_entry(&acts_entry).expect("pmus activities");
         let first =
             acts_proj.project_response("/v1/portfolio/activities?limit=2", &payload_bytes(&acts));
         assert_eq!(first.seq, SeqField::Unsequenced);
@@ -586,6 +594,27 @@ fn all_registered_grammars_project_real_archived_venue_fixtures() {
         );
         assert_eq!(lost.seq, SeqField::Unreadable);
         assert_eq!(lost.next_cursor, None);
+        for not_the_page in [
+            br#"{"activities":[],"nextCursor":"c"}"#.as_slice(),
+            br#"{"eof":false,"nextCursor":"c"}"#.as_slice(),
+            br#"{"activities":[],"eof":"no","nextCursor":"c"}"#.as_slice(),
+            b"not json".as_slice(),
+        ] {
+            let refused =
+                acts_proj.project_response("/v1/portfolio/activities?limit=2", not_the_page);
+            assert_eq!(refused.seq, SeqField::Unreadable);
+            assert_eq!(refused.next_cursor, None);
+        }
+        let markets_entry = entry_for(
+            "pmus/v1/markets",
+            TransportKind::Http1Tls,
+            StreamForm::PagedRead,
+            RootRule::Whole,
+        );
+        let mut markets_proj = projector_for_entry(&markets_entry).expect("pmus markets");
+        let elsewhere = markets_proj
+            .project_response("/v1/markets?closed=false&limit=2", &payload_bytes(&acts));
+        assert_eq!(elsewhere.next_cursor, None);
     }
 
     // --- 6. IBKR TWS API (v228 protobuf + v187 text + ReqMktDepth encoding) ---
