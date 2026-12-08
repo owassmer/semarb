@@ -5,12 +5,18 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dataset::coverage::TAPE_HELD_CHANNEL;
-use dataset::permission::InformationTerm;
-use desk::dataset_commands::{export_permitted_tape, verified_scope_map, verify_bundle_artifact};
+use dataset::evaluator::{RawRecordEvaluator, RecordEvaluation};
+use dataset::permission::{InformationTerm, RecordClearance};
+use dataset::DatasetError;
+use desk::dataset_commands::{
+    export_permitted_tape, export_permitted_with_evaluator, verified_scope_map,
+    verify_bundle_artifact, CanonicalCausalPosingRule, CanonicalViewAssessor,
+};
 use latent::bundle::{ArchSpec, WeightBundle, ARCHITECTURE_VERSION};
 use tape::directory::Appender;
 use tape::record::{
-    Carried, Digest, Frame, Identity, Opened, Run, RunId, Seq, Stamp, StreamId, What, Why,
+    Carried, Cut, Digest, Frame, Identity, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What,
+    Why,
 };
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -209,4 +215,82 @@ fn desk_dataset_verify_committed_first_real_bundle_if_present() {
             .any(|s| s.verified_pinsker_tv_d.is_some()),
         "verified bundle MUST carry positive observation-verified Pinsker TV radius!"
     );
+}
+
+struct UndescribedTradeEvaluator;
+
+impl RawRecordEvaluator for UndescribedTradeEvaluator {
+    fn version_digest(&self) -> Digest {
+        Digest::of(b"test-undescribed-eval-v5")
+    }
+
+    fn evaluate_record(
+        &self,
+        record: &Record,
+        _run: Option<&Run>,
+        _stream: Option<&Opened>,
+        _cut_after: Cut,
+    ) -> Result<RecordEvaluation, DatasetError> {
+        match &record.what {
+            What::Received { .. } => Ok(RecordEvaluation::NotAsDescribed {
+                of: "Row(0)".to_owned(),
+                place: "price".to_owned(),
+            }),
+            What::Began(_)
+            | What::Stopped { .. }
+            | What::Opened(_)
+            | What::Sent { .. }
+            | What::Ended { .. }
+            | What::Stated { .. } => Ok(RecordEvaluation::What(Vec::new())),
+        }
+    }
+}
+
+#[test]
+fn desk_dataset_export_counts_not_as_described_per_channel_and_emits_undescribed_frame() {
+    let dir = fresh_temp_dir("undescribed");
+    let tape_dir = dir.join("tape");
+    fs::create_dir_all(&tape_dir).expect("mkdir tape");
+    write_sample_tape(&tape_dir);
+
+    let out_jsonl = dir.join("undescribed.jsonl");
+    let eval = UndescribedTradeEvaluator;
+    let assessor = CanonicalViewAssessor;
+    let posing_rule = CanonicalCausalPosingRule;
+    let sum = export_permitted_with_evaluator(
+        &tape_dir,
+        &out_jsonl,
+        &eval,
+        &assessor,
+        &posing_rule,
+        InformationTerm::Unrestricted,
+        |_| RecordClearance::Permitted,
+        3,
+        None,
+    )
+    .expect("export undescribed");
+
+    assert_eq!(sum.batches_written, 5);
+    assert_eq!(
+        sum.undescribed_by_channel
+            .get(&("kalshi".to_owned(), "ws/v2:trade".to_owned())),
+        Some(&1),
+        "NotAsDescribed MUST be counted per (origin, channel) in ExportSummary!"
+    );
+    // The Received frame emits one Protocol::UndescribedFrame assertion into newly_visible!
+    assert_eq!(sum.total_assertions_emitted, 1);
+
+    let text = fs::read_to_string(&out_jsonl).expect("read jsonl");
+    let parsed: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid json"))
+        .collect();
+    let recv_batch = &parsed[2];
+    assert_eq!(
+        recv_batch["newly_visible"][0]["payload"]["observation"]["kind"],
+        "UndescribedFrame"
+    );
+    assert_eq!(recv_batch["coverage"]["streams"][0]["undescribed_frames"], 1);
+
+    let _ = fs::remove_dir_all(&dir);
 }

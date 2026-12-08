@@ -13,6 +13,7 @@
 
 use std::fmt;
 
+use exact::evidence::Assertion as KernelAssertion;
 use exact::history::{ExerciseEntry, Occurrence, ReportEntry, Written};
 use exact::num::{Int, Q};
 use exact::opt::Opt;
@@ -107,20 +108,30 @@ impl AssertionForce {
     }
 }
 
-/// Explicit view-supplied attribution for an assertion (constructed by `exact::view` / custody
-/// evaluator — `dataset` NEVER derives force or usable cut itself!).
+/// Entry-origin sourcing & provenance metadata derived from `exact::evidence::Assertion` /
+/// `exact::establish::Given` and the sourced row stamp. Kept strictly separate from
+/// [`ViewAttribution`] ("each thing exists once") so entry origin and view force can never disagree.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ViewAttribution {
-    pub force: AssertionForce,
-    /// Least cut sequence at which this assertion becomes usable (`usable_from_cut >= record_seq + 1`).
-    pub usable_from_cut: Seq,
-    /// Optional valid-time instant licensed by the view/entry.
+pub struct EntryOrigin {
+    /// Valid-time instant licensed by the entry (`Assertion::valid()` / `Given.valid`).
     pub valid_time: Option<ClockInstant>,
     /// Stable sourced row stamp `(row_id, row_version)`.
     pub row_id: String,
     pub row_version: String,
     pub stratum: ProvenanceStratum,
     pub lineage: Vec<String>,
+    /// Speaking party when established by `exact::evidence::Assertion::party()`.
+    pub party: Option<OpaqueScopedKey>,
+}
+
+/// Explicit view-supplied attribution for an assertion — carries STRICTLY what `exact::view`
+/// determines (`force`, `usable_from_cut`, `releases_condition`), NEVER duplicating entry origin
+/// and NEVER computed or guessed inside `dataset`!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewAttribution {
+    pub force: AssertionForce,
+    /// Least cut sequence at which this assertion becomes usable (`usable_from_cut >= record_seq + 1`).
+    pub usable_from_cut: Seq,
     /// Named release event (e.g. established RFQ closure/trade under Rule 5.3(n)(vii)).
     pub releases_condition: Option<String>,
 }
@@ -155,6 +166,15 @@ pub enum ProtocolObservation {
     },
     /// Transport notice `(code, detail)` emitted by a wire/protocol frame apart from `Written`.
     TransportNotice { code: String, detail: String },
+    /// Frame was NOT as described (`exact::evidence::Establishes::NotAsDescribed`):
+    /// emitted into the permitted stream so `Z*` widens epistemic uncertainty instead of
+    /// training on false negatives while `CoverageState` breaks stream coverage from this record onward.
+    UndescribedFrame {
+        origin: String,
+        channel: String,
+        of: String,
+        place: String,
+    },
 }
 
 impl fmt::Debug for ProtocolObservation {
@@ -186,6 +206,18 @@ impl fmt::Debug for ProtocolObservation {
                 .debug_struct("TransportNotice")
                 .field("code", code)
                 .field("detail", detail)
+                .finish(),
+            ProtocolObservation::UndescribedFrame {
+                origin,
+                channel,
+                of,
+                place,
+            } => f
+                .debug_struct("UndescribedFrame")
+                .field("origin", origin)
+                .field("channel", channel)
+                .field("of", of)
+                .field("place", place)
                 .finish(),
         }
     }
@@ -455,10 +487,12 @@ pub fn occurrence_revision_links(occ: &Occurrence) -> (OpaqueScopedKey, Option<O
 
 /// One licensed assertion emitted by [`RawRecordEvaluator`] at the custody boundary.
 ///
-/// Force and usable cut come strictly from [`ViewAttribution`] — NEVER computed inside `dataset`!
+/// Entry origin ([`EntryOrigin`]) and view attribution ([`ViewAttribution`]) are kept strictly
+/// separate ("each thing exists once"); force and usable cut come strictly from `exact::view`!
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EstablishedAssertion {
     pub record_seq: Seq,
+    pub origin: EntryOrigin,
     pub view: ViewAttribution,
     pub entity: EntityKey,
     pub payload: AssertionPayload,
@@ -468,23 +502,26 @@ pub struct EstablishedAssertion {
 }
 
 impl EstablishedAssertion {
-    /// Construct from an unmodified `exact::history::Occurrence` + `exact::view` attribution,
-    /// deriving `entity`, `occurrence_id`, `revises`, and `valid_time` canonically!
+    /// Construct from an unmodified `exact::history::Occurrence` + [`EntryOrigin`] +
+    /// [`ViewAttribution`], deriving `entity`, `occurrence_id`, `revises`, and fallback
+    /// `valid_time` canonically!
     pub fn from_world_occurrence(
         record_seq: Seq,
-        mut view: ViewAttribution,
+        mut origin: EntryOrigin,
+        view: ViewAttribution,
         occurrence: Occurrence,
         arrival: Option<OccurrenceArrival>,
     ) -> Self {
         let entity = EntityKey::from_mechanism(&occurrence.written.mechanism());
         let (occ_id, revises) = occurrence_revision_links(&occurrence);
-        if view.valid_time.is_none() {
+        if origin.valid_time.is_none() {
             if let Opt::Some { value } = &occurrence.key.at_utc {
-                view.valid_time = Some(ClockInstant::from_utc(value));
+                origin.valid_time = Some(ClockInstant::from_utc(value));
             }
         }
         EstablishedAssertion {
             record_seq,
+            origin,
             view,
             entity,
             payload: AssertionPayload::World(Box::new(occurrence)),
@@ -494,12 +531,46 @@ impl EstablishedAssertion {
         }
     }
 
+    /// Construct directly from an LCF-sealed `exact::evidence::Assertion` + row stamp +
+    /// `exact::view` attribution — reading `occurrence()`, `valid()`, and `party()` directly!
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_kernel_assertion(
+        record_seq: Seq,
+        assertion: &KernelAssertion,
+        row_id: String,
+        row_version: String,
+        stratum: ProvenanceStratum,
+        lineage: Vec<String>,
+        view: ViewAttribution,
+        arrival: Option<OccurrenceArrival>,
+    ) -> Self {
+        let valid_time = match assertion.valid() {
+            Opt::Some { value } => Some(ClockInstant::from_utc(value)),
+            Opt::None => None,
+        };
+        let origin = EntryOrigin {
+            valid_time,
+            row_id,
+            row_version,
+            stratum,
+            lineage,
+            party: Some(OpaqueScopedKey::from_scoped(assertion.party().id())),
+        };
+        Self::from_world_occurrence(
+            record_seq,
+            origin,
+            view,
+            assertion.occurrence().clone(),
+            arrival,
+        )
+    }
+
     pub fn force(&self) -> AssertionForce {
         self.view.force
     }
 
     pub fn is_usable_at(&self, cut: Cut) -> bool {
-        self.view.stratum != ProvenanceStratum::QueryHyp
+        self.origin.stratum != ProvenanceStratum::QueryHyp
             && self.record_seq < cut.next
             && self.view.usable_from_cut <= cut.next
     }
@@ -519,6 +590,7 @@ pub struct PermittedAssertion {
     pub(crate) stratum: ProvenanceStratum,
     pub(crate) lineage: Vec<String>,
     pub(crate) valid_time: Option<ClockInstant>,
+    pub(crate) party: Option<OpaqueScopedKey>,
     pub(crate) entity: EntityKey,
     pub(crate) payload: AssertionPayload,
     pub(crate) occurrence_id: Option<OpaqueScopedKey>,
@@ -537,11 +609,12 @@ impl PermittedAssertion {
             exposed_at_permitted_step,
             newly_visible_at_cut: true,
             force: a.view.force,
-            row_id: a.view.row_id.clone(),
-            row_version: a.view.row_version.clone(),
-            stratum: a.view.stratum,
-            lineage: a.view.lineage.clone(),
-            valid_time: a.view.valid_time.clone(),
+            row_id: a.origin.row_id.clone(),
+            row_version: a.origin.row_version.clone(),
+            stratum: a.origin.stratum,
+            lineage: a.origin.lineage.clone(),
+            valid_time: a.origin.valid_time.clone(),
+            party: a.origin.party.clone(),
             entity: a.entity.clone(),
             payload: a.payload.clone(),
             occurrence_id: a.occurrence_id.clone(),
@@ -584,6 +657,10 @@ impl PermittedAssertion {
 
     pub fn valid_time(&self) -> Option<&ClockInstant> {
         self.valid_time.as_ref()
+    }
+
+    pub fn party(&self) -> Option<&OpaqueScopedKey> {
+        self.party.as_ref()
     }
 
     pub fn entity(&self) -> &EntityKey {
@@ -663,6 +740,9 @@ pub struct PermittedStreamCoverage {
     pub channel: String,
     pub keep_class: KeepClass,
     pub has_attested_basis: bool,
+    /// Number of `NotAsDescribed` frames encountered on this stream (nonzero breaks unbroken
+    /// coverage from the first undescribed record onward!).
+    pub undescribed_frames: u64,
     pub licensed_projections: Vec<ProjectionSpec>,
     pub licensed_windows: Vec<TimeWindow>,
     pub licensed_checkpoints: Vec<PermittedCheckpointSummary>,
@@ -779,6 +859,19 @@ pub struct EvaluatedPermittedQuery {
     pub authority_lineage: Vec<String>,
 }
 
+/// Positive 2-valued MECE evaluation of one raw tape record, matching
+/// `exact::evidence::Establishes` 1:1 (NO `Unread` kind!).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordEvaluation {
+    /// The record was as described and established these assertions (possibly empty for
+    /// non-asserting records such as heartbeats or lifecycle frames).
+    What(Vec<EstablishedAssertion>),
+    /// The record was NOT as described at `of` / `place`: breaks stream coverage from this record
+    /// onward, counts per `(origin, channel)`, and surfaces `ProtocolObservation::UndescribedFrame`
+    /// into `Z*` so epistemic uncertainty widens rather than training on false negatives.
+    NotAsDescribed { of: String, place: String },
+}
+
 /// Custody-side raw record evaluator (`exact::evidence` / `exact::view` boundary).
 pub trait RawRecordEvaluator {
     fn version_digest(&self) -> Digest;
@@ -789,7 +882,7 @@ pub trait RawRecordEvaluator {
         run: Option<&Run>,
         stream: Option<&Opened>,
         cut_after_record: Cut,
-    ) -> Result<Vec<EstablishedAssertion>, DatasetError>;
+    ) -> Result<RecordEvaluation, DatasetError>;
 }
 
 /// Factored restricted assessment capability (sees ONLY sealed `PermittedAssertionView` & `PermittedCoverageSummary`).

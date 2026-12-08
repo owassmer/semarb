@@ -22,10 +22,10 @@ use std::path::Path;
 use dataset::clock::{precision_ms, ClockId, ClockInstant};
 use dataset::coverage::CoverageClaimId;
 use dataset::evaluator::{
-    AssertionForce, AssertionPayload, DeskReaderRecord, EstablishedAssertion,
+    AssertionForce, AssertionPayload, DeskReaderRecord, EntryOrigin, EstablishedAssertion,
     EvaluatedPermittedQuery, PermittedAssertionView, PermittedCensoring, PermittedCoverageSummary,
     PermittedSupport, PosingProposal, PosingRule, ProvenanceStratum, RawRecordEvaluator,
-    RestrictedAssessor, ViewAttribution,
+    RecordEvaluation, RestrictedAssessor, ViewAttribution,
 };
 use dataset::fold::Fold;
 use dataset::num_util::{int_from_i64, q_ratio_i128, q_to_ratio_string};
@@ -391,26 +391,29 @@ impl RawRecordEvaluator for ReadingTestEval {
         _run: Option<&Run>,
         stream: Option<&Opened>,
         cut_after: Cut,
-    ) -> Result<Vec<EstablishedAssertion>, DatasetError> {
+    ) -> Result<RecordEvaluation, DatasetError> {
         let Some(_opened) = stream else {
-            return Ok(Vec::new());
+            return Ok(RecordEvaluation::What(Vec::new()));
         };
         let What::Received { frame, .. } = &record.what else {
-            return Ok(Vec::new());
+            return Ok(RecordEvaluation::What(Vec::new()));
         };
         let tag = std::str::from_utf8(&frame.bytes).expect("utf8");
         let ent = EntityKey::opaque(EntityKind::VenueListing, b"kalshi", b"MKT-READ");
         match tag {
-            "schema" => Ok(vec![EstablishedAssertion {
+            "schema" => Ok(RecordEvaluation::What(vec![EstablishedAssertion {
                 record_seq: record.seq,
-                view: ViewAttribution {
-                    force: self.schema_force,
-                    usable_from_cut: cut_after.next,
+                origin: EntryOrigin {
                     valid_time: None,
                     row_id: "ont.schema".to_owned(),
                     row_version: "v5".to_owned(),
                     stratum: ProvenanceStratum::CorpusDecl,
                     lineage: vec!["ontology".to_owned()],
+                    party: None,
+                },
+                view: ViewAttribution {
+                    force: self.schema_force,
+                    usable_from_cut: cut_after.next,
                     releases_condition: None,
                 },
                 entity: ent,
@@ -421,17 +424,20 @@ impl RawRecordEvaluator for ReadingTestEval {
                 occurrence_id: None,
                 revises: None,
                 arrival: None,
-            }]),
-            "s1_reply" => Ok(vec![EstablishedAssertion {
+            }])),
+            "s1_reply" => Ok(RecordEvaluation::What(vec![EstablishedAssertion {
                 record_seq: record.seq,
-                view: ViewAttribution {
-                    force: AssertionForce::Reportive,
-                    usable_from_cut: cut_after.next,
+                origin: EntryOrigin {
                     valid_time: None,
                     row_id: "s1.reply".to_owned(),
                     row_version: "v5".to_owned(),
                     stratum: ProvenanceStratum::NormConseq,
                     lineage: vec!["bison-1".to_owned()],
+                    party: None,
+                },
+                view: ViewAttribution {
+                    force: AssertionForce::Reportive,
+                    usable_from_cut: cut_after.next,
                     releases_condition: None,
                 },
                 entity: ent,
@@ -446,17 +452,20 @@ impl RawRecordEvaluator for ReadingTestEval {
                 occurrence_id: None,
                 revises: None,
                 arrival: None,
-            }]),
-            "law_atom" => Ok(vec![EstablishedAssertion {
+            }])),
+            "law_atom" => Ok(RecordEvaluation::What(vec![EstablishedAssertion {
                 record_seq: record.seq,
-                view: ViewAttribution {
-                    force: AssertionForce::Constitutive,
-                    usable_from_cut: cut_after.next,
+                origin: EntryOrigin {
                     valid_time: None,
                     row_id: "law.atom".to_owned(),
                     row_version: "v5".to_owned(),
                     stratum: ProvenanceStratum::NormConseq,
                     lineage: vec!["law".to_owned()],
+                    party: None,
+                },
+                view: ViewAttribution {
+                    force: AssertionForce::Constitutive,
+                    usable_from_cut: cut_after.next,
                     releases_condition: None,
                 },
                 entity: ent,
@@ -468,8 +477,8 @@ impl RawRecordEvaluator for ReadingTestEval {
                 occurrence_id: None,
                 revises: None,
                 arrival: None,
-            }]),
-            _ => Ok(Vec::new()),
+            }])),
+            _ => Ok(RecordEvaluation::What(Vec::new())),
         }
     }
 }

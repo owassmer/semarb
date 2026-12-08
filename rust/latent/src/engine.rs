@@ -6,14 +6,14 @@
 //! 1. **8 Mechanism-Orthogonal Lossless Typed Encoders (`-> R^{d_z}`)** matching EVERY constructor
 //!    of `exact::history::Written` (`Publisher`, `Power`, `Venue`, `Rail`, `Keeper`, `Issuer`,
 //!    `Parties`), `ProtocolObservation`, and `DeskReaderRecord` **exhaustively (zero wildcards!)**:
-//!    - `enc.venue_book` (`[d_z, 7]`): unbounded L2 `BookSnapshot` / `BookDelta` / `Trade` + multi-leg `LegDelivery`
-//!    - `enc.venue_flow` (`[d_z, 8]`): `Fill`, `InterestStep` RFQ firehose, `Refusal`, `ListingTerms`
+//!    - `enc.venue_book` (`[d_z, 7]`): unbounded L2 `BookSnapshot` / `LevelNow` / signed `LevelChange` / ranked `RowInserted|RowUpdated|RowDeleted` / `Trade` (`Opt<Vec<LegDelivery>>`) / `VenueEntry::Attestation`
+//!    - `enc.venue_flow` (`[d_z, 8]`): `Fill` (`Opt<Role>`, `Opt<Vec<LegDelivery>>`), `InterestStep` RFQ firehose, `Refusal`, `ListingTerms` (`ParamValue::Flag`)
 //!    - `enc.power` (`[d_z, 16]`): ALL 7 `ExerciseEntry` variants (`Fix`, `Convert`, `Halt`, `Bust`, `Liquidate`, `Amend`, `Terminate`) + `FixBasis` + trivalent `preliminary` + `revises` + `UnitSpec`
-//!    - `enc.publisher` (`[d_z, 10]`): `ReportEntry` via exact `unit.quantity(&value)` + signed innovation + relative return + `revises` + 5-dim renaming-invariant `Shape`
+//!    - `enc.publisher` (`[d_z, 10]`): `ReportEntry` across ALL 3 `Reported` variants (`Number` via `unit.quantity(&value)` + `Shape`, bijection-invariant `Code` transitions, clock-shift-invariant `Instant` horizons) + `revises`
 //!    - `enc.keeper_rail` (`[d_z, 16]`): `KeeperEntry::{Posting, Attestation, Entitlement}` + `RailEntry` (preserving *unsaid is not zero*)
-//!    - `enc.corpus_parties` (`[d_z, 8]`): `IssuerEntry`, `PartiesEntry`, decoded `S1RPLY02` `SystemOneReply`, scalar/protocol meta
+//!    - `enc.corpus_parties` (`[d_z, 8]`): `IssuerEntry`, `PartiesEntry`, decoded `S1RPLY02` `SystemOneReply`, scalar/protocol meta (`UndescribedFrame`)
 //!    - `enc.exact_core` (`[d_z, 5]`): `ExactCoreVerdict` & arbitrary-arity graded `CashCompletion`
-//!    - `enc.prov` (`[d_z, 10]`): FiLM modulation over `ViewAttribution` force/stratum + coverage + `revises` + `TransportNotice`
+//!    - `enc.prov` (`[d_z, 10]`): FiLM modulation over `ViewAttribution` force/stratum + coverage + `revises` + `TransportNotice`/`UndescribedFrame`
 //! 2. **Gate §6.4 Renaming & Unit-Rescaling Equivariance by Construction:**
 //!    - Opaque `exact::name::*` bytes NEVER enter neural features (routing/equality ONLY);
 //!    - Every unit-bearing value passes through `unit.quantity(&value)` in arbitrary-precision `Q`
@@ -36,12 +36,12 @@ use dataset::evaluator::{
 };
 use dataset::fold::PermittedTransitionBatch;
 use dataset::num_util::{int_add, int_neg, int_sub, q_cmp, q_div, q_floor_on_grid, q_gt, q_lt};
-use dataset::objects::{AnswerType, AnswerValue, Dataset, EntityKey};
+use dataset::objects::{AnswerType, AnswerValue, Dataset, EntityKey, OpaqueScopedKey};
 use dataset::permission::InformationTerm;
 use dataset::scoring::certify_binary_kl_enclosure;
 use exact::history::{
     ExerciseEntry, FixBasis, IssuerEntry, KeeperEntry, LegDelivery, Occurrence, PartiesEntry,
-    RailEntry, ReportEntry, Side, VenueEntry, Written,
+    RailEntry, ReportEntry, Reported, Side, VenueEntry, Written,
 };
 use exact::num::{Int, Mag, Sign, Q};
 use exact::opt::Opt;
@@ -678,23 +678,27 @@ impl LatentEngine {
         coverage: &PermittedCoverageSummary,
         clock_bridges: &[ClockBridge],
         prev_quoted_mid: Option<f32>,
-    ) -> Result<(Vec<f32>, Option<f32>), LatentError> {
-        let (u_payload, quoted_mid, is_transport_notice) = match assertion.payload() {
+        prev_instant: Option<&ClockInstant>,
+        prev_reported_code: Option<&OpaqueScopedKey>,
+    ) -> Result<(Vec<f32>, Option<f32>, Option<OpaqueScopedKey>), LatentError> {
+        let (u_payload, quoted_mid, next_code, disruption_flag) = match assertion.payload() {
             AssertionPayload::World(occ) => {
-                let (u, mid) = self.encode_world_occurrence(
+                let (u, mid, code) = self.encode_world_occurrence(
                     occ,
                     assertion.valid_time(),
+                    prev_instant,
                     clock_bridges,
                     prev_quoted_mid,
+                    prev_reported_code,
                 )?;
-                (u, mid, false)
+                (u, mid, code, 0.0f32)
             }
             AssertionPayload::Protocol(obs) => match obs {
                 ProtocolObservation::CoverageUpdate { checkpoint, .. } => {
                     let whole = if checkpoint.licenses_whole { 1.0 } else { -1.0 };
                     let breaks = (1.0 + u64_to_f32(checkpoint.breaks)).ln();
                     let tok = [[0.0, 0.0, 0.0, 1.0, -1.0, whole, breaks, 0.0]];
-                    (self.encode_corpus_parties_tokens(&tok)?, None, false)
+                    (self.encode_corpus_parties_tokens(&tok)?, None, None, 0.0)
                 }
                 ProtocolObservation::ClockBridgeUpdate {
                     min_offset_ns,
@@ -704,22 +708,26 @@ impl LatentEngine {
                     let diff = int_sub(max_offset_ns, min_offset_ns);
                     let width_s = (exact_int_to_f32(&diff)? / 1e9).max(0.0);
                     let tok = [[0.0, 0.0, 0.0, 1.0, -2.0, (1.0 + width_s).ln(), 0.0, 0.0]];
-                    (self.encode_corpus_parties_tokens(&tok)?, None, false)
+                    (self.encode_corpus_parties_tokens(&tok)?, None, None, 0.0)
                 }
                 ProtocolObservation::TransportNotice { .. } => {
                     let tok = [[0.0, 0.0, 0.0, 1.0, -3.0, 1.0, 0.0, 0.0]];
-                    (self.encode_corpus_parties_tokens(&tok)?, None, true)
+                    (self.encode_corpus_parties_tokens(&tok)?, None, None, 1.0)
+                }
+                ProtocolObservation::UndescribedFrame { .. } => {
+                    let tok = [[0.0, 0.0, 0.0, 1.0, -4.0, 1.0, 0.0, 0.0]];
+                    (self.encode_corpus_parties_tokens(&tok)?, None, None, -1.0)
                 }
             },
             AssertionPayload::DeskReader(rec) => {
                 let (u, mid) = self.encode_desk_reader_record(assertion, rec)?;
-                (u, mid, false)
+                (u, mid, None, 0.0)
             }
         };
 
-        let p_vec = build_prov_features(assertion, coverage, is_transport_notice);
+        let p_vec = build_prov_features(assertion, coverage, disruption_flag);
         let u_t = self.modulate_prov_vec(&u_payload, &p_vec)?;
-        Ok((u_t, quoted_mid))
+        Ok((u_t, quoted_mid, next_code))
     }
 
     /// Exhaustive zero-wildcard dispatch over ALL 7 `exact::history::Written` mechanisms!
@@ -727,9 +735,11 @@ impl LatentEngine {
         &self,
         occ: &Occurrence,
         valid_time: Option<&ClockInstant>,
+        prev_instant: Option<&ClockInstant>,
         clock_bridges: &[ClockBridge],
         prev_quoted_mid: Option<f32>,
-    ) -> Result<(Vec<f32>, Option<f32>), LatentError> {
+        prev_reported_code: Option<&OpaqueScopedKey>,
+    ) -> Result<(Vec<f32>, Option<f32>, Option<OpaqueScopedKey>), LatentError> {
         match &occ.written {
             Written::Venue { entry, .. } => match entry {
                 VenueEntry::BookSnapshot { bids, asks, .. } => {
@@ -785,16 +795,13 @@ impl LatentEngine {
                     if tokens.is_empty() {
                         tokens.push([0.0; 7]);
                     }
-                    Ok((self.encode_venue_book_tokens(&tokens)?, mid))
+                    Ok((self.encode_venue_book_tokens(&tokens)?, mid, None))
                 }
-                VenueEntry::BookDelta {
-                    side,
-                    price,
-                    new_qty,
-                    ..
+                VenueEntry::LevelNow {
+                    side, price, qty, ..
                 } => {
                     let pf = exact_q_to_f32(price)?;
-                    let sf = exact_q_to_f32(new_qty)?.max(0.0);
+                    let sf = exact_q_to_f32(qty)?.max(0.0);
                     let side_sign = match side {
                         Side::Buy => 1.0,
                         Side::Sell => -1.0,
@@ -813,7 +820,109 @@ impl LatentEngine {
                         0.0,
                     ]];
                     let mid = if sf > 0.0 { Some(pf) } else { None };
-                    Ok((self.encode_venue_book_tokens(&tok)?, mid))
+                    Ok((self.encode_venue_book_tokens(&tok)?, mid, None))
+                }
+                VenueEntry::LevelChange {
+                    side, price, by, ..
+                } => {
+                    let pf = exact_q_to_f32(price)?;
+                    let by_f = exact_q_to_f32(by)?;
+                    let side_sign = match side {
+                        Side::Buy => 1.0,
+                        Side::Sell => -1.0,
+                    };
+                    let anchor = match prev_quoted_mid {
+                        Some(prev) if prev.is_finite() => prev,
+                        Some(_) | None => pf,
+                    };
+                    let tok = [[
+                        side_sign,
+                        pf.asinh(),
+                        (pf - anchor).asinh(),
+                        by_f.asinh(),
+                        0.0,
+                        -0.5,
+                        0.0,
+                    ]];
+                    let mid = if by_f > 0.0 { Some(pf) } else { None };
+                    Ok((self.encode_venue_book_tokens(&tok)?, mid, None))
+                }
+                VenueEntry::RowInserted {
+                    side,
+                    position,
+                    price,
+                    qty,
+                    ..
+                } => {
+                    let pf = exact_q_to_f32(price)?;
+                    let sf = exact_q_to_f32(qty)?.max(0.0);
+                    let pos_f = exact_mag_to_f32(position)?.max(0.0);
+                    let side_sign = match side {
+                        Side::Buy => 1.0,
+                        Side::Sell => -1.0,
+                    };
+                    let anchor = match prev_quoted_mid {
+                        Some(prev) if prev.is_finite() => prev,
+                        Some(_) | None => pf,
+                    };
+                    let tok = [[
+                        side_sign,
+                        pf.asinh(),
+                        (pf - anchor).asinh(),
+                        (1.0 + sf).ln(),
+                        (1.0 + pos_f).ln(),
+                        0.25,
+                        1.0,
+                    ]];
+                    let mid = if position.is_zero() && sf > 0.0 {
+                        Some(pf)
+                    } else {
+                        None
+                    };
+                    Ok((self.encode_venue_book_tokens(&tok)?, mid, None))
+                }
+                VenueEntry::RowUpdated {
+                    side,
+                    position,
+                    price,
+                    qty,
+                    ..
+                } => {
+                    let pf = exact_q_to_f32(price)?;
+                    let sf = exact_q_to_f32(qty)?.max(0.0);
+                    let pos_f = exact_mag_to_f32(position)?.max(0.0);
+                    let side_sign = match side {
+                        Side::Buy => 1.0,
+                        Side::Sell => -1.0,
+                    };
+                    let anchor = match prev_quoted_mid {
+                        Some(prev) if prev.is_finite() => prev,
+                        Some(_) | None => pf,
+                    };
+                    let tok = [[
+                        side_sign,
+                        pf.asinh(),
+                        (pf - anchor).asinh(),
+                        (1.0 + sf).ln(),
+                        (1.0 + pos_f).ln(),
+                        0.25,
+                        0.5,
+                    ]];
+                    let mid = if position.is_zero() && sf > 0.0 {
+                        Some(pf)
+                    } else {
+                        None
+                    };
+                    Ok((self.encode_venue_book_tokens(&tok)?, mid, None))
+                }
+                VenueEntry::RowDeleted { side, position, .. } => {
+                    let pos_f = exact_mag_to_f32(position)?.max(0.0);
+                    let side_sign = match side {
+                        Side::Buy => 1.0,
+                        Side::Sell => -1.0,
+                    };
+                    let tok = [[side_sign, 0.0, 0.0, 0.0, (1.0 + pos_f).ln(), 0.25, -1.0]];
+                    Ok((self.encode_venue_book_tokens(&tok)?, None, None))
                 }
                 VenueEntry::Trade {
                     aggressor_side,
@@ -832,17 +941,21 @@ impl LatentEngine {
                         Some(prev) if prev.is_finite() => prev,
                         Some(_) | None => pf,
                     };
-                    let mut tokens: Vec<[f32; 7]> = Vec::with_capacity(1 + legs.len());
+                    let (legs_coord, leg_slice): (f32, &[LegDelivery]) = match legs {
+                        Opt::None => (-1.0, &[]),
+                        Opt::Some { value } => ((1.0 + usize_to_f32(value.len())).ln(), value),
+                    };
+                    let mut tokens: Vec<[f32; 7]> = Vec::with_capacity(1 + leg_slice.len());
                     tokens.push([
                         side_sign,
                         pf.asinh(),
                         (pf - anchor).asinh(),
                         (1.0 + sf).ln(),
-                        0.0,
+                        legs_coord,
                         1.0,
                         0.0,
                     ]);
-                    for (idx, leg) in legs.iter().enumerate() {
+                    for (idx, leg) in leg_slice.iter().enumerate() {
                         let sq = exact_q_to_f32(&leg.signed_qty)?;
                         let (lp, has_lp) = match &leg.price {
                             Opt::Some { value } => (exact_q_to_f32(value)?.asinh(), 1.0),
@@ -858,9 +971,19 @@ impl LatentEngine {
                             1.0,
                         ]);
                     }
-                    Ok((self.encode_venue_book_tokens(&tokens)?, Some(pf)))
+                    Ok((self.encode_venue_book_tokens(&tokens)?, Some(pf), None))
+                }
+                VenueEntry::Attestation { value, .. } => {
+                    let vf = exact_q_to_f32(value)?;
+                    let anchor = match prev_quoted_mid {
+                        Some(prev) if prev.is_finite() => prev,
+                        Some(_) | None => vf,
+                    };
+                    let tok = [[0.0, vf.asinh(), (vf - anchor).asinh(), 0.0, 0.0, -1.0, 1.0]];
+                    Ok((self.encode_venue_book_tokens(&tok)?, None, None))
                 }
                 VenueEntry::Fill {
+                    liquidity_role,
                     price,
                     qty,
                     delivered_legs,
@@ -873,7 +996,15 @@ impl LatentEngine {
                         Opt::Some { .. } => 1.0,
                         Opt::None => 0.0,
                     };
-                    let mut tokens: Vec<[f32; 8]> = Vec::with_capacity(1 + delivered_legs.len());
+                    let has_role = match liquidity_role {
+                        Opt::Some { .. } => 0.5,
+                        Opt::None => 0.0,
+                    };
+                    let (legs_coord, leg_slice): (f32, &[LegDelivery]) = match delivered_legs {
+                        Opt::None => (-1.0, &[]),
+                        Opt::Some { value } => ((1.0 + usize_to_f32(value.len())).ln(), value),
+                    };
+                    let mut tokens: Vec<[f32; 8]> = Vec::with_capacity(1 + leg_slice.len());
                     tokens.push([
                         1.0,
                         0.0,
@@ -881,10 +1012,10 @@ impl LatentEngine {
                         0.0,
                         pf.asinh(),
                         (1.0 + sf).ln(),
-                        (1.0 + usize_to_f32(delivered_legs.len())).ln(),
-                        has_spawned,
+                        legs_coord,
+                        has_spawned + has_role,
                     ]);
-                    for leg in delivered_legs {
+                    for leg in leg_slice {
                         let sq = exact_q_to_f32(&leg.signed_qty)?;
                         let (lp, has_lp) = match &leg.price {
                             Opt::Some { value } => (exact_q_to_f32(value)?.asinh(), 1.0),
@@ -901,7 +1032,7 @@ impl LatentEngine {
                             1.0,
                         ]);
                     }
-                    Ok((self.encode_venue_flow_tokens(&tokens)?, None))
+                    Ok((self.encode_venue_flow_tokens(&tokens)?, None, None))
                 }
                 VenueEntry::InterestStep {
                     account,
@@ -959,11 +1090,11 @@ impl LatentEngine {
                             ]);
                         }
                     }
-                    Ok((self.encode_venue_flow_tokens(&tokens)?, None))
+                    Ok((self.encode_venue_flow_tokens(&tokens)?, None, None))
                 }
                 VenueEntry::Refusal { .. } => {
                     let tok = [[0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0]];
-                    Ok((self.encode_venue_flow_tokens(&tok)?, None))
+                    Ok((self.encode_venue_flow_tokens(&tok)?, None, None))
                 }
                 VenueEntry::ListingTerms {
                     params,
@@ -995,7 +1126,7 @@ impl LatentEngine {
                     if tokens.is_empty() {
                         tokens.push([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, has_state, 0.0]);
                     }
-                    Ok((self.encode_venue_flow_tokens(&tokens)?, None))
+                    Ok((self.encode_venue_flow_tokens(&tokens)?, None, None))
                 }
             },
             Written::Power { entry, .. } => match entry {
@@ -1042,7 +1173,7 @@ impl LatentEngine {
                         sh[3],
                         sh[4],
                     ]];
-                    Ok((self.encode_power_tokens(&tok)?, Some(vf)))
+                    Ok((self.encode_power_tokens(&tok)?, Some(vf), None))
                 }
                 ExerciseEntry::Convert {
                     units,
@@ -1074,7 +1205,7 @@ impl LatentEngine {
                     for leg in delivered_legs {
                         tokens.push(power_leg_delivery_token(1, leg)?);
                     }
-                    Ok((self.encode_power_tokens(&tokens)?, None))
+                    Ok((self.encode_power_tokens(&tokens)?, None, None))
                 }
                 ExerciseEntry::Halt { halted } => {
                     let hv = if *halted { 1.0 } else { -1.0 };
@@ -1082,14 +1213,14 @@ impl LatentEngine {
                         0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, hv, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
                         0.0,
                     ]];
-                    Ok((self.encode_power_tokens(&tok)?, None))
+                    Ok((self.encode_power_tokens(&tok)?, None, None))
                 }
                 ExerciseEntry::Bust { .. } => {
                     let tok = [[
                         0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
                         0.0,
                     ]];
-                    Ok((self.encode_power_tokens(&tok)?, None))
+                    Ok((self.encode_power_tokens(&tok)?, None, None))
                 }
                 ExerciseEntry::Liquidate {
                     closed_legs,
@@ -1119,7 +1250,7 @@ impl LatentEngine {
                     for leg in closed_legs {
                         tokens.push(power_leg_delivery_token(4, leg)?);
                     }
-                    Ok((self.encode_power_tokens(&tokens)?, None))
+                    Ok((self.encode_power_tokens(&tokens)?, None, None))
                 }
                 ExerciseEntry::Amend {
                     updated_params,
@@ -1169,57 +1300,96 @@ impl LatentEngine {
                             0.0, 0.0,
                         ]);
                     }
-                    Ok((self.encode_power_tokens(&tokens)?, None))
+                    Ok((self.encode_power_tokens(&tokens)?, None, None))
                 }
                 ExerciseEntry::Terminate { .. } => {
                     let tok = [[
                         0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
                         0.0,
                     ]];
-                    Ok((self.encode_power_tokens(&tok)?, None))
+                    Ok((self.encode_power_tokens(&tok)?, None, None))
                 }
             },
             Written::Publisher {
-                entry:
-                    ReportEntry {
-                        value,
-                        unit,
-                        revises,
-                    },
+                entry: ReportEntry { reported, revises },
                 ..
             } => {
-                let norm_q = unit.quantity(value);
-                let vf = exact_q_to_f32(&norm_q)?;
-                let (innov_asinh, rel_ret_asinh, has_prev) = match prev_quoted_mid {
-                    Some(prev) if prev.is_finite() => {
-                        let dv = vf - prev;
-                        let rel = if prev.abs() > 0.0 {
-                            dv / prev.abs()
-                        } else {
-                            0.0
-                        };
-                        (dv.asinh(), rel.asinh(), 1.0)
-                    }
-                    Some(_) | None => (0.0, 0.0, 0.0),
-                };
                 let has_rev = match revises {
                     Opt::Some { .. } => 1.0,
                     Opt::None => 0.0,
                 };
-                let sh = unit_shape_features(unit);
-                let x = [
-                    vf.asinh(),
-                    innov_asinh,
-                    rel_ret_asinh,
-                    has_prev,
-                    has_rev,
-                    sh[0],
-                    sh[1],
-                    sh[2],
-                    sh[3],
-                    sh[4],
-                ];
-                Ok((self.encode_publisher_vec(&x)?, Some(vf)))
+                match reported {
+                    Reported::Number { value, unit } => {
+                        let norm_q = unit.quantity(value);
+                        let vf = exact_q_to_f32(&norm_q)?;
+                        let (innov_asinh, rel_ret_asinh, has_prev) = match prev_quoted_mid {
+                            Some(prev) if prev.is_finite() => {
+                                let dv = vf - prev;
+                                let rel = if prev.abs() > 0.0 {
+                                    dv / prev.abs()
+                                } else {
+                                    0.0
+                                };
+                                (dv.asinh(), rel.asinh(), 1.0)
+                            }
+                            Some(_) | None => (0.0, 0.0, 0.0),
+                        };
+                        let sh = unit_shape_features(unit);
+                        let x = [
+                            vf.asinh(),
+                            innov_asinh,
+                            rel_ret_asinh,
+                            has_prev,
+                            has_rev,
+                            sh[0],
+                            sh[1],
+                            sh[2],
+                            sh[3],
+                            sh[4],
+                        ];
+                        Ok((self.encode_publisher_vec(&x)?, Some(vf), None))
+                    }
+                    Reported::Code { code } => {
+                        let cur_key = OpaqueScopedKey::from_scoped(code);
+                        let (code_changed, has_prev_code) = match prev_reported_code {
+                            Some(prev) => (if prev != &cur_key { 1.0 } else { -1.0 }, 1.0),
+                            None => (0.0, 0.0),
+                        };
+                        let x = [
+                            0.0,
+                            code_changed,
+                            0.0,
+                            has_prev_code,
+                            has_rev,
+                            -1.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                        ];
+                        Ok((self.encode_publisher_vec(&x)?, None, Some(cur_key)))
+                    }
+                    Reported::Instant { at } => {
+                        let target = ClockInstant::from_utc(at);
+                        let ref_inst = valid_time.or(prev_instant);
+                        let (signed_tau, sigma_dt, has_ref) =
+                            signed_relative_horizon_and_sigma(ref_inst, &target, clock_bridges);
+                        let step_s = mag_ns_to_secs_f32(at.precision().step_ns().as_mag());
+                        let x = [
+                            signed_tau,
+                            sigma_dt,
+                            (1.0 + step_s).ln(),
+                            has_ref,
+                            has_rev,
+                            -2.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                        ];
+                        Ok((self.encode_publisher_vec(&x)?, None, None))
+                    }
+                }
             }
             Written::Keeper { entry, .. } => {
                 let mut x = [0.0f32; 16];
@@ -1305,32 +1475,30 @@ impl LatentEngine {
                         }
                     }
                 }
-                Ok((self.encode_keeper_rail_vec(&x)?, None))
+                Ok((self.encode_keeper_rail_vec(&x)?, None, None))
             }
             Written::Rail {
                 entry:
                     RailEntry {
-                        amount,
-                        causing_act,
-                        ..
+                        moved, causing_act, ..
                     },
                 ..
             } => {
                 let mut x = [0.0f32; 16];
                 x[3] = 1.0;
-                x[4] = exact_q_to_f32(amount)?.asinh();
+                x[4] = exact_q_to_f32(moved)?.asinh();
                 x[5] = match causing_act {
                     Opt::Some { .. } => 1.0,
                     Opt::None => 0.0,
                 };
-                Ok((self.encode_keeper_rail_vec(&x)?, None))
+                Ok((self.encode_keeper_rail_vec(&x)?, None, None))
             }
             Written::Issuer { entry, .. } => {
                 let tok = match entry {
                     IssuerEntry::VersionIssued { .. } => [[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]],
                     IssuerEntry::Withdrawn { .. } => [[1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0]],
                 };
-                Ok((self.encode_corpus_parties_tokens(&tok)?, None))
+                Ok((self.encode_corpus_parties_tokens(&tok)?, None, None))
             }
             Written::Parties { entry, .. } => match entry {
                 PartiesEntry::Begun { spec, .. } => {
@@ -1362,15 +1530,15 @@ impl LatentEngine {
                         let rf = exact_q_to_f32(&rq)?.max(0.0);
                         tokens.push([0.0, 1.0, 0.0, 0.0, 1.0, sgn, (1.0 + rf).ln(), 1.0]);
                     }
-                    Ok((self.encode_corpus_parties_tokens(&tokens)?, None))
+                    Ok((self.encode_corpus_parties_tokens(&tokens)?, None, None))
                 }
                 PartiesEntry::RoleAssigned { .. } => {
                     let tok = [[0.0, 1.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0]];
-                    Ok((self.encode_corpus_parties_tokens(&tok)?, None))
+                    Ok((self.encode_corpus_parties_tokens(&tok)?, None, None))
                 }
                 PartiesEntry::Ended { .. } => {
                     let tok = [[0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0]];
-                    Ok((self.encode_corpus_parties_tokens(&tok)?, None))
+                    Ok((self.encode_corpus_parties_tokens(&tok)?, None, None))
                 }
             },
         }
@@ -1864,6 +2032,7 @@ impl LatentEngine {
                 uncertainty_var: init_var,
                 last_instant: None,
                 last_quoted_mid: None,
+                last_reported_code: None,
                 initialized_from_meaning: true,
                 update_count: 0,
             },
@@ -2030,6 +2199,7 @@ impl LatentEngine {
                         uncertainty_var: init_var,
                         last_instant: None,
                         last_quoted_mid: None,
+                        last_reported_code: None,
                         initialized_from_meaning: false,
                         update_count: 0,
                     },
@@ -2047,11 +2217,13 @@ impl LatentEngine {
             .expect("entity initialized above")
             .clone();
 
-        let (u_t, quoted_mid) = self.encode_assertion_embedding(
+        let (u_t, quoted_mid, next_code) = self.encode_assertion_embedding(
             assertion,
             coverage,
             clock_bridges,
             prev_subject.last_quoted_mid,
+            prev_subject.last_instant.as_ref(),
+            prev_subject.last_reported_code.as_ref(),
         )?;
 
         let (tau, sigma_dt) = elapsed_tau_and_sigma(
@@ -2145,6 +2317,7 @@ impl LatentEngine {
                 .cloned()
                 .or(prev_subject.last_instant),
             last_quoted_mid: quoted_mid.or(prev_subject.last_quoted_mid),
+            last_reported_code: next_code.or(prev_subject.last_reported_code),
             initialized_from_meaning: prev_subject.initialized_from_meaning,
             update_count: prev_subject.update_count + 1,
         };
@@ -3198,6 +3371,7 @@ fn encode_param_scalar(p: &Param) -> Result<(f32, f32), LatentError> {
         ParamValue::Asset { .. } => Ok((3.0, 1.0)),
         ParamValue::Quantity { .. } => Ok((4.0, 1.0)),
         ParamValue::Legs { items } => Ok((5.0, (1.0 + usize_to_f32(items.len())).ln())),
+        ParamValue::Flag { value } => Ok((6.0, if *value { 1.0 } else { -1.0 })),
     }
 }
 
@@ -3219,7 +3393,7 @@ fn power_leg_delivery_token(kind_idx: usize, leg: &LegDelivery) -> Result<[f32; 
 fn build_prov_features(
     assertion: &PermittedAssertion,
     coverage: &PermittedCoverageSummary,
-    is_transport_notice: bool,
+    disruption_flag: f32,
 ) -> [f32; 10] {
     let mut p_vec = [0.0f32; 10];
     p_vec[0] = match assertion.force() {
@@ -3243,7 +3417,10 @@ fn build_prov_features(
         let whole = coverage
             .streams
             .iter()
-            .filter(|s| s.licensed_checkpoints.iter().any(|c| c.licenses_whole))
+            .filter(|s| {
+                s.undescribed_frames == 0
+                    && s.licensed_checkpoints.iter().any(|c| c.licenses_whole)
+            })
             .count();
         p_vec[5] = usize_to_f32(attested) / usize_to_f32(n_streams);
         p_vec[6] = usize_to_f32(whole) / usize_to_f32(n_streams);
@@ -3254,7 +3431,7 @@ fn build_prov_features(
     } else {
         0.0
     };
-    p_vec[9] = if is_transport_notice { 1.0 } else { 0.0 };
+    p_vec[9] = disruption_flag;
     p_vec
 }
 
@@ -3269,6 +3446,53 @@ fn int_ns_to_secs_f32(x: &Int) -> f32 {
     match exact_int_to_f32(x) {
         Ok(ns) => ns / 1e9,
         Err(_) => 0.0,
+    }
+}
+
+/// Gate §6.4 clock-renaming & bridged-shift invariant signed relative horizon `(signed_tau, sigma_dt, has_ref)`
+/// for `Reported::Instant { at }`: positive for future instants (`target > ref`), negative for past!
+fn signed_relative_horizon_and_sigma(
+    ref_inst: Option<&ClockInstant>,
+    target: &ClockInstant,
+    bridges: &[ClockBridge],
+) -> (f32, f32, f32) {
+    let Some(a) = ref_inst else {
+        return (0.0, 0.0, 0.0);
+    };
+    match compare_instants(a, target, bridges) {
+        TemporalOrder::StrictlyBefore {
+            min_gap_ns,
+            max_gap_ns,
+            ..
+        } => {
+            let min_s = mag_ns_to_secs_f32(&min_gap_ns);
+            let max_s = mag_ns_to_secs_f32(&max_gap_ns).max(min_s);
+            let mid_s = 0.5 * (min_s + max_s);
+            let width_s = (max_s - min_s).max(0.0);
+            ((1.0 + mid_s.max(0.0)).ln(), (1.0 + width_s).ln(), 1.0)
+        }
+        TemporalOrder::StrictlyAfter {
+            min_gap_ns,
+            max_gap_ns,
+            ..
+        } => {
+            let min_s = mag_ns_to_secs_f32(&min_gap_ns);
+            let max_s = mag_ns_to_secs_f32(&max_gap_ns).max(min_s);
+            let mid_s = 0.5 * (min_s + max_s);
+            let width_s = (max_s - min_s).max(0.0);
+            (-((1.0 + mid_s.max(0.0)).ln()), (1.0 + width_s).ln(), 1.0)
+        }
+        TemporalOrder::ExactEqual { .. } => (0.0, 0.0, 1.0),
+        TemporalOrder::BoundedOverlap {
+            min_diff_ns,
+            max_diff_ns,
+            ..
+        } => {
+            let width_int = int_sub(&max_diff_ns, &min_diff_ns);
+            let width_s = int_ns_to_secs_f32(&width_int).max(0.0);
+            (0.0, (1.0 + width_s).ln(), 1.0)
+        }
+        TemporalOrder::Uncomparable { .. } => (0.0, 1.0, 1.0),
     }
 }
 
@@ -3350,6 +3574,7 @@ fn apply_causal_meta_transition(
                     channel,
                     keep_class: KeepClass::Whole,
                     has_attested_basis: true,
+                    undescribed_frames: 0,
                     licensed_projections: vec![projection.clone()],
                     licensed_windows: vec![window.clone()],
                     licensed_checkpoints: vec![checkpoint.clone()],
@@ -3369,6 +3594,32 @@ fn apply_causal_meta_transition(
                 max_offset_ns: max_offset_ns.clone(),
                 evidence_seqs: vec![Seq(entry.projected_index())],
             });
+        }
+        AssertionPayload::Protocol(ProtocolObservation::UndescribedFrame {
+            origin,
+            channel,
+            ..
+        }) => {
+            if let Some(existing) = running_cov
+                .streams
+                .iter_mut()
+                .find(|s| s.origin == *origin && s.channel == *channel)
+            {
+                existing.undescribed_frames += 1;
+            } else {
+                let next_id = u64::try_from(running_cov.streams.len()).expect("len fits u64");
+                running_cov.streams.push(PermittedStreamCoverage {
+                    projected_stream_id: next_id,
+                    origin: origin.clone(),
+                    channel: channel.clone(),
+                    keep_class: KeepClass::Unstated,
+                    has_attested_basis: false,
+                    undescribed_frames: 1,
+                    licensed_projections: Vec::new(),
+                    licensed_windows: Vec::new(),
+                    licensed_checkpoints: Vec::new(),
+                });
+            }
         }
         AssertionPayload::World(_)
         | AssertionPayload::Protocol(ProtocolObservation::TransportNotice { .. })
@@ -3478,6 +3729,7 @@ mod unit_tests {
                 uncertainty_var: vec![0.1; 16],
                 last_instant: None,
                 last_quoted_mid: None,
+                last_reported_code: None,
                 initialized_from_meaning: true,
                 update_count: 1,
             },
@@ -3489,6 +3741,7 @@ mod unit_tests {
                 uncertainty_var: vec![0.1; 16],
                 last_instant: None,
                 last_quoted_mid: None,
+                last_reported_code: None,
                 initialized_from_meaning: true,
                 update_count: 1,
             },

@@ -114,7 +114,7 @@ impl ArchSpec {
             ("src.ln_out.gamma".to_owned(), vec![s.d_z]),
             ("src.ln_out.beta".to_owned(), vec![s.d_z]),
             // 2. Eight mechanism-orthogonal lossless typed ingress encoders -> R^{d_z} (37 tensors)
-            // 2a. Venue Book & TradeFlow (BookSnapshot | BookDelta | Trade + multi-leg deliveries; 5 tensors)
+            // 2a. Venue Book & TradeFlow (BookSnapshot | LevelNow | LevelChange | Row* | Trade | Attestation; 5 tensors)
             ("enc.venue_book.w1".to_owned(), vec![s.d_z, 7]),
             ("enc.venue_book.b1".to_owned(), vec![s.d_z]),
             ("enc.venue_book.pool_q".to_owned(), vec![s.d_z]),
@@ -154,7 +154,7 @@ impl ArchSpec {
             ("enc.exact_core.pool_q".to_owned(), vec![s.d_z]),
             ("enc.exact_core.wo".to_owned(), vec![s.d_z, s.d_z]),
             ("enc.exact_core.bo".to_owned(), vec![s.d_z]),
-            // 2h. Orthogonal ViewAttribution, Coverage, Revision & TransportNotice FiLM modulator (4 tensors)
+            // 2h. Orthogonal ViewAttribution, Coverage, Revision & Transport/Undescribed FiLM modulator (4 tensors)
             ("enc.prov.gw".to_owned(), vec![s.d_z, 10]),
             ("enc.prov.gb".to_owned(), vec![s.d_z]),
             ("enc.prov.bw".to_owned(), vec![s.d_z, 10]),

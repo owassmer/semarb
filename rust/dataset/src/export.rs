@@ -18,7 +18,8 @@ use std::path::Path;
 
 use exact::history::{
     BookLevel, EntryKey, ExerciseEntry, FixBasis, IssuerEntry, KeeperEntry, LegDelivery,
-    NamedNumber, Occurrence, PartiesEntry, RailEntry, ReportEntry, Side, VenueEntry, Written,
+    NamedNumber, Occurrence, PartiesEntry, RailEntry, ReportEntry, Reported, Side, VenueEntry,
+    Written,
 };
 use exact::instant::UtcInstant;
 use exact::name::Scoped;
@@ -26,7 +27,7 @@ use exact::num::{PosQ, Sign, Q};
 use exact::opt::Opt;
 use exact::schema::{
     AccountEntitlement, AgreementSpec, Leg, NettingMode, Param, ParamValue, PostingTarget,
-    ProvisionId, Route, SourceVersion, ValuationRule,
+    ProvisionId, SourceVersion, ValuationRule,
 };
 use exact::unit::{Denominator, Dimension, UnitSpec};
 use tape::record::{Cut, Digest};
@@ -433,8 +434,8 @@ fn push_leg(out: &mut String, l: &Leg) {
 }
 
 fn push_param(out: &mut String, p: &Param) {
-    out.push_str("{\"name\":");
-    push_scoped(out, p.name.id());
+    out.push_str("{\"quantity\":");
+    push_scoped(out, p.quantity.id());
     out.push_str(",\"value\":");
     match &p.value {
         ParamValue::Scalar { value } => {
@@ -467,6 +468,9 @@ fn push_param(out: &mut String, p: &Param) {
             }
             out.push_str("]}");
         }
+        ParamValue::Flag { value } => {
+            let _ = write!(out, "{{\"kind\":\"Flag\",\"value\":{value}}}");
+        }
     }
     out.push('}');
 }
@@ -493,21 +497,6 @@ fn push_agreement_spec(out: &mut String, spec: &AgreementSpec) {
     out.push_str("]}");
 }
 
-fn push_route(out: &mut String, r: &Route) {
-    out.push_str("{\"account\":");
-    push_scoped(out, r.account.id());
-    out.push_str(",\"agreements\":[");
-    for (i, a) in r.agreements.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        push_scoped(out, a.id());
-    }
-    out.push_str("],\"listing\":");
-    push_scoped(out, r.listing.id());
-    out.push('}');
-}
-
 fn push_leg_delivery(out: &mut String, d: &LegDelivery) {
     out.push_str("{\"instrument\":");
     push_scoped(out, d.instrument.id());
@@ -519,6 +508,22 @@ fn push_leg_delivery(out: &mut String, d: &LegDelivery) {
         Opt::Some { value } => push_q(out, value),
     }
     out.push('}');
+}
+
+fn push_opt_leg_deliveries(out: &mut String, legs: &Opt<Vec<LegDelivery>>) {
+    match legs {
+        Opt::None => out.push_str("null"),
+        Opt::Some { value } => {
+            out.push('[');
+            for (i, l) in value.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                push_leg_delivery(out, l);
+            }
+            out.push(']');
+        }
+    }
 }
 
 fn push_book_level(out: &mut String, lv: &BookLevel) {
@@ -537,8 +542,8 @@ fn push_side(out: &mut String, s: Side) {
 }
 
 fn push_named_number(out: &mut String, nn: &NamedNumber) {
-    out.push_str("{\"name\":");
-    push_scoped(out, nn.name.id());
+    out.push_str("{\"quantity\":");
+    push_scoped(out, nn.quantity.id());
     out.push_str(",\"value\":");
     push_q(out, &nn.value);
     out.push('}');
@@ -570,19 +575,31 @@ fn push_occurrence(out: &mut String, occ: &Occurrence) {
             quantity,
             entry,
         } => {
-            let ReportEntry {
-                value,
-                unit,
-                revises,
-            } = entry;
+            let ReportEntry { reported, revises } = entry;
             out.push_str("{\"mechanism\":\"Publisher\",\"party\":");
             push_scoped(out, party.id());
             out.push_str(",\"quantity\":");
             push_scoped(out, quantity.id());
-            out.push_str(",\"value\":");
-            push_q(out, value);
-            out.push_str(",\"unit\":");
-            push_unit_spec(out, unit);
+            out.push_str(",\"reported\":");
+            match reported {
+                Reported::Number { value, unit } => {
+                    out.push_str("{\"kind\":\"Number\",\"value\":");
+                    push_q(out, value);
+                    out.push_str(",\"unit\":");
+                    push_unit_spec(out, unit);
+                    out.push('}');
+                }
+                Reported::Code { code } => {
+                    out.push_str("{\"kind\":\"Code\",\"code\":");
+                    push_scoped(out, code);
+                    out.push('}');
+                }
+                Reported::Instant { at } => {
+                    out.push_str("{\"kind\":\"Instant\",\"at\":");
+                    push_utc_instant(out, at);
+                    out.push('}');
+                }
+            }
             out.push_str(",\"revises\":");
             match revises {
                 Opt::None => out.push_str("null"),
@@ -750,20 +767,87 @@ fn push_occurrence(out: &mut String, occ: &Occurrence) {
                     }
                     out.push_str("]}");
                 }
-                VenueEntry::BookDelta {
+                VenueEntry::LevelNow {
                     protocol,
                     side,
                     price,
-                    new_qty,
+                    qty,
                 } => {
-                    out.push_str("{\"kind\":\"BookDelta\",\"protocol\":");
+                    out.push_str("{\"kind\":\"LevelNow\",\"protocol\":");
                     push_scoped(out, protocol.id());
                     out.push_str(",\"side\":");
                     push_side(out, *side);
                     out.push_str(",\"price\":");
                     push_q(out, price);
-                    out.push_str(",\"new_qty\":");
-                    push_q(out, new_qty);
+                    out.push_str(",\"qty\":");
+                    push_q(out, qty);
+                    out.push('}');
+                }
+                VenueEntry::LevelChange {
+                    protocol,
+                    side,
+                    price,
+                    by,
+                } => {
+                    out.push_str("{\"kind\":\"LevelChange\",\"protocol\":");
+                    push_scoped(out, protocol.id());
+                    out.push_str(",\"side\":");
+                    push_side(out, *side);
+                    out.push_str(",\"price\":");
+                    push_q(out, price);
+                    out.push_str(",\"by\":");
+                    push_q(out, by);
+                    out.push('}');
+                }
+                VenueEntry::RowInserted {
+                    protocol,
+                    side,
+                    position,
+                    price,
+                    qty,
+                } => {
+                    out.push_str("{\"kind\":\"RowInserted\",\"protocol\":");
+                    push_scoped(out, protocol.id());
+                    out.push_str(",\"side\":");
+                    push_side(out, *side);
+                    out.push_str(",\"position\":");
+                    push_json_str(out, &mag_to_decimal_string(position));
+                    out.push_str(",\"price\":");
+                    push_q(out, price);
+                    out.push_str(",\"qty\":");
+                    push_q(out, qty);
+                    out.push('}');
+                }
+                VenueEntry::RowUpdated {
+                    protocol,
+                    side,
+                    position,
+                    price,
+                    qty,
+                } => {
+                    out.push_str("{\"kind\":\"RowUpdated\",\"protocol\":");
+                    push_scoped(out, protocol.id());
+                    out.push_str(",\"side\":");
+                    push_side(out, *side);
+                    out.push_str(",\"position\":");
+                    push_json_str(out, &mag_to_decimal_string(position));
+                    out.push_str(",\"price\":");
+                    push_q(out, price);
+                    out.push_str(",\"qty\":");
+                    push_q(out, qty);
+                    out.push('}');
+                }
+                VenueEntry::RowDeleted {
+                    protocol,
+                    side,
+                    position,
+                } => {
+                    out.push_str("{\"kind\":\"RowDeleted\",\"protocol\":");
+                    push_scoped(out, protocol.id());
+                    out.push_str(",\"side\":");
+                    push_side(out, *side);
+                    out.push_str(",\"position\":");
+                    push_json_str(out, &mag_to_decimal_string(position));
                     out.push('}');
                 }
                 VenueEntry::Trade {
@@ -784,19 +868,13 @@ fn push_occurrence(out: &mut String, occ: &Occurrence) {
                     push_q(out, price);
                     out.push_str(",\"qty\":");
                     push_q(out, qty);
-                    out.push_str(",\"legs\":[");
-                    for (i, l) in legs.iter().enumerate() {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        push_leg_delivery(out, l);
-                    }
-                    out.push_str("]}");
+                    out.push_str(",\"legs\":");
+                    push_opt_leg_deliveries(out, legs);
+                    out.push('}');
                 }
                 VenueEntry::Fill {
                     interest,
                     account,
-                    route,
                     liquidity_role,
                     trade_id,
                     price,
@@ -808,24 +886,20 @@ fn push_occurrence(out: &mut String, occ: &Occurrence) {
                     push_scoped(out, interest.id());
                     out.push_str(",\"account\":");
                     push_scoped(out, account.id());
-                    out.push_str(",\"route\":");
-                    push_route(out, route);
                     out.push_str(",\"liquidity_role\":");
-                    push_scoped(out, liquidity_role.id());
+                    match liquidity_role {
+                        Opt::None => out.push_str("null"),
+                        Opt::Some { value } => push_scoped(out, value.id()),
+                    }
                     out.push_str(",\"trade_id\":");
                     push_scoped(out, trade_id);
                     out.push_str(",\"price\":");
                     push_q(out, price);
                     out.push_str(",\"qty\":");
                     push_q(out, qty);
-                    out.push_str(",\"delivered_legs\":[");
-                    for (i, l) in delivered_legs.iter().enumerate() {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        push_leg_delivery(out, l);
-                    }
-                    out.push_str("],\"spawned_interest\":");
+                    out.push_str(",\"delivered_legs\":");
+                    push_opt_leg_deliveries(out, delivered_legs);
+                    out.push_str(",\"spawned_interest\":");
                     match spawned_interest {
                         Opt::None => out.push_str("null"),
                         Opt::Some { value } => push_scoped(out, value.id()),
@@ -916,6 +990,13 @@ fn push_occurrence(out: &mut String, occ: &Occurrence) {
                     }
                     out.push('}');
                 }
+                VenueEntry::Attestation { projection, value } => {
+                    out.push_str("{\"kind\":\"Attestation\",\"projection\":");
+                    push_scoped(out, projection.id());
+                    out.push_str(",\"value\":");
+                    push_q(out, value);
+                    out.push('}');
+                }
             }
             out.push('}');
         }
@@ -928,7 +1009,7 @@ fn push_occurrence(out: &mut String, occ: &Occurrence) {
                 from_account,
                 to_account,
                 asset,
-                amount,
+                moved,
                 step,
                 causing_act,
             } = entry;
@@ -942,8 +1023,8 @@ fn push_occurrence(out: &mut String, occ: &Occurrence) {
             push_scoped(out, to_account.id());
             out.push_str(",\"asset\":");
             push_scoped(out, asset.id());
-            out.push_str(",\"amount\":");
-            push_q(out, amount);
+            out.push_str(",\"moved\":");
+            push_q(out, moved);
             out.push_str(",\"step\":");
             push_scoped(out, step.id());
             out.push_str(",\"causing_act\":");
@@ -1298,8 +1379,8 @@ fn push_stream_coverage(out: &mut String, s: &PermittedStreamCoverage) {
     push_keep_class(out, &s.keep_class);
     let _ = write!(
         out,
-        ",\"has_attested_basis\":{},\"licensed_projections\":[",
-        s.has_attested_basis
+        ",\"has_attested_basis\":{},\"undescribed_frames\":{},\"licensed_projections\":[",
+        s.has_attested_basis, s.undescribed_frames
     );
     for (i, p) in s.licensed_projections.iter().enumerate() {
         if i > 0 {
@@ -1379,6 +1460,22 @@ fn push_payload(out: &mut String, payload: &AssertionPayload) {
                     push_json_str(out, code);
                     out.push_str(",\"detail\":");
                     push_json_str(out, detail);
+                    out.push('}');
+                }
+                ProtocolObservation::UndescribedFrame {
+                    origin,
+                    channel,
+                    of,
+                    place,
+                } => {
+                    out.push_str("{\"kind\":\"UndescribedFrame\",\"origin\":");
+                    push_json_str(out, origin);
+                    out.push_str(",\"channel\":");
+                    push_json_str(out, channel);
+                    out.push_str(",\"of\":");
+                    push_json_str(out, of);
+                    out.push_str(",\"place\":");
+                    push_json_str(out, place);
                     out.push('}');
                 }
             }
@@ -1642,6 +1739,11 @@ fn push_permitted_assertion(out: &mut String, a: &PermittedAssertion) {
     out.push_str(",\"valid_time\":");
     match a.valid_time() {
         Some(inst) => push_clock_instant(out, inst),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"party\":");
+    match a.party() {
+        Some(party) => push_opaque_scoped(out, party),
         None => out.push_str("null"),
     }
     out.push_str(",\"lineage\":[");

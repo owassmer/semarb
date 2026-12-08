@@ -17,10 +17,10 @@ use std::process::ExitCode;
 
 use dataset::coverage::TAPE_HELD_CHANNEL;
 use dataset::evaluator::{
-    AssertionForce, AssertionPayload, DeskReaderRecord, EstablishedAssertion,
+    AssertionForce, AssertionPayload, DeskReaderRecord, EntryOrigin, EstablishedAssertion,
     EvaluatedPermittedQuery, PermittedAssertionView, PermittedCensoring, PermittedCoverageSummary,
     PermittedFinality, PermittedSupport, PosingProposal, PosingRule, ProtocolObservation,
-    ProvenanceStratum, RawRecordEvaluator, RestrictedAssessor, ViewAttribution,
+    ProvenanceStratum, RawRecordEvaluator, RecordEvaluation, RestrictedAssessor, ViewAttribution,
 };
 use dataset::export::ZstdBatchWriter;
 use dataset::fold::{Fold, PermittedTapeExporter};
@@ -61,19 +61,22 @@ impl RawRecordEvaluator for CustodyEnvelopeEvaluator {
         _run: Option<&Run>,
         stream: Option<&Opened>,
         cut_after: Cut,
-    ) -> Result<Vec<EstablishedAssertion>, DatasetError> {
+    ) -> Result<RecordEvaluation, DatasetError> {
         let usable = cut_after.next;
         match &record.what {
-            What::Opened(o) => Ok(vec![EstablishedAssertion {
+            What::Opened(o) => Ok(RecordEvaluation::What(vec![EstablishedAssertion {
                 record_seq: record.seq,
-                view: ViewAttribution {
-                    force: AssertionForce::Constitutive,
-                    usable_from_cut: usable,
+                origin: EntryOrigin {
                     valid_time: None,
                     row_id: "tape.opened".to_owned(),
                     row_version: "v5".to_owned(),
                     stratum: ProvenanceStratum::RecordObs,
                     lineage: vec![o.origin.clone(), o.channel.clone()],
+                    party: None,
+                },
+                view: ViewAttribution {
+                    force: AssertionForce::Constitutive,
+                    usable_from_cut: usable,
                     releases_condition: None,
                 },
                 entity: EntityKey::opaque(
@@ -88,7 +91,7 @@ impl RawRecordEvaluator for CustodyEnvelopeEvaluator {
                 occurrence_id: None,
                 revises: None,
                 arrival: None,
-            }]),
+            }])),
             What::Ended { why, .. } => {
                 let (origin, channel) = match stream {
                     Some(o) => (o.origin.clone(), o.channel.clone()),
@@ -99,16 +102,19 @@ impl RawRecordEvaluator for CustodyEnvelopeEvaluator {
                     Why::Origin => "origin".to_owned(),
                     Why::Failed(msg) => format!("failed:{msg}"),
                 };
-                Ok(vec![EstablishedAssertion {
+                Ok(RecordEvaluation::What(vec![EstablishedAssertion {
                     record_seq: record.seq,
-                    view: ViewAttribution {
-                        force: AssertionForce::Constitutive,
-                        usable_from_cut: usable,
+                    origin: EntryOrigin {
                         valid_time: None,
                         row_id: "tape.ended".to_owned(),
                         row_version: "v5".to_owned(),
                         stratum: ProvenanceStratum::RecordObs,
                         lineage: vec![origin.clone(), channel.clone()],
+                        party: None,
+                    },
+                    view: ViewAttribution {
+                        force: AssertionForce::Constitutive,
+                        usable_from_cut: usable,
                         releases_condition: None,
                     },
                     entity: EntityKey::opaque(
@@ -123,19 +129,22 @@ impl RawRecordEvaluator for CustodyEnvelopeEvaluator {
                     occurrence_id: None,
                     revises: None,
                     arrival: None,
-                }])
+                }]))
             }
             What::Stated { channel, bytes, .. } if channel == TAPE_HELD_CHANNEL => {
-                Ok(vec![EstablishedAssertion {
+                Ok(RecordEvaluation::What(vec![EstablishedAssertion {
                     record_seq: record.seq,
-                    view: ViewAttribution {
-                        force: AssertionForce::Constitutive,
-                        usable_from_cut: usable,
+                    origin: EntryOrigin {
                         valid_time: None,
                         row_id: "tape.held".to_owned(),
                         row_version: "v5".to_owned(),
                         stratum: ProvenanceStratum::RecordObs,
                         lineage: vec!["tape".to_owned(), channel.clone()],
+                        party: None,
+                    },
+                    view: ViewAttribution {
+                        force: AssertionForce::Constitutive,
+                        usable_from_cut: usable,
                         releases_condition: None,
                     },
                     entity: EntityKey::opaque(EntityKind::Desk, b"tape".to_vec(), b"held".to_vec()),
@@ -146,13 +155,13 @@ impl RawRecordEvaluator for CustodyEnvelopeEvaluator {
                     occurrence_id: None,
                     revises: None,
                     arrival: None,
-                }])
+                }]))
             }
             What::Began(_)
             | What::Stopped { .. }
             | What::Received { .. }
             | What::Sent { .. }
-            | What::Stated { .. } => Ok(Vec::new()),
+            | What::Stated { .. } => Ok(RecordEvaluation::What(Vec::new())),
         }
     }
 }
@@ -170,8 +179,12 @@ impl CanonicalCausalPosingRule {
                     entry,
                     VenueEntry::ListingTerms { .. }
                         | VenueEntry::BookSnapshot { .. }
-                        | VenueEntry::BookDelta { .. }
+                        | VenueEntry::LevelNow { .. }
+                        | VenueEntry::LevelChange { .. }
+                        | VenueEntry::RowInserted { .. }
+                        | VenueEntry::RowUpdated { .. }
                         | VenueEntry::Trade { .. }
+                        | VenueEntry::Attestation { .. }
                 ),
                 Written::Parties { entry, .. } => matches!(entry, PartiesEntry::Begun { .. }),
                 Written::Issuer { entry, .. } => matches!(entry, IssuerEntry::VersionIssued { .. }),
@@ -414,6 +427,8 @@ pub struct ExportSummary {
     pub batches_written: u64,
     pub total_assertions_emitted: u64,
     pub total_posings_emitted: u64,
+    /// Count of `RecordEvaluation::NotAsDescribed` frames per `(origin, channel)`.
+    pub undescribed_by_channel: BTreeMap<(String, String), u64>,
     pub final_cut_next: u64,
     pub final_cut_digest: Digest,
     pub projection_digest: Digest,
@@ -541,6 +556,11 @@ where
     }
 
     let final_cut = exporter.fold().cut();
+    let undescribed_by_channel = exporter
+        .fold()
+        .coverage()
+        .undescribed_counts_by_channel
+        .clone();
     let out_bytes = fs::metadata(out_path)
         .map_err(|e| format!("stat `{}` failed: {e}", out_path.display()))?
         .len();
@@ -548,6 +568,7 @@ where
         batches_written,
         total_assertions_emitted: total_assertions,
         total_posings_emitted: total_posings,
+        undescribed_by_channel,
         final_cut_next: final_cut.next.0,
         final_cut_digest: final_cut.digest,
         projection_digest: last_proj_digest,
@@ -804,16 +825,21 @@ pub fn cli_export_permitted(args: &[&str]) -> ExitCode {
     };
     match export_permitted_tape(Path::new(tape), Path::new(out), level, max_records) {
         Ok(sum) => {
+            let undescribed_total: u64 = sum.undescribed_by_channel.values().sum();
             println!(
-                "batches_written={} assertions={} posings={} final_cut_next={} final_cut_digest={} projection_digest={} out_bytes={}",
+                "batches_written={} assertions={} posings={} undescribed={} final_cut_next={} final_cut_digest={} projection_digest={} out_bytes={}",
                 sum.batches_written,
                 sum.total_assertions_emitted,
                 sum.total_posings_emitted,
+                undescribed_total,
                 sum.final_cut_next,
                 digest_hex(sum.final_cut_digest),
                 digest_hex(sum.projection_digest),
                 sum.out_bytes,
             );
+            for ((origin, channel), count) in &sum.undescribed_by_channel {
+                println!("  undescribed origin={origin} channel={channel} count={count}");
+            }
             ExitCode::SUCCESS
         }
         Err(err) => {

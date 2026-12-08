@@ -31,14 +31,15 @@ use dataset::coverage::{
     WindowMembership, WriterCoverageBasis, TAPE_HELD_CHANNEL,
 };
 use dataset::evaluator::{
-    AssertionForce, AssertionPayload, DeskReaderRecord, EstablishedAssertion,
+    AssertionForce, AssertionPayload, DeskReaderRecord, EntryOrigin, EstablishedAssertion,
     EvaluatedPermittedQuery, PermittedAssertionView, PermittedCensoring, PermittedCoverageSummary,
     PermittedFinality, PermittedSupport, PosingProposal, PosingRule, ProtocolObservation,
-    ProvenanceStratum, RawRecordEvaluator, RestrictedAssessor, ViewAttribution,
+    ProvenanceStratum, RawRecordEvaluator, RecordEvaluation, RestrictedAssessor, ViewAttribution,
 };
 use dataset::export::ZstdBatchWriter;
 use dataset::fold::{
     assert_no_posing_erased, verify_prefix_agreement, verify_reencoding_semantic_equivalence, Fold,
+    PermittedTapeExporter,
 };
 use dataset::num_util::{
     hash_q, int_from_i64, parse_q_ratio, q_cmp, q_ratio_i128, q_ratio_u64, q_to_ratio_string,
@@ -61,9 +62,28 @@ use dataset::scoring::{
     TrajectoryOutcome,
 };
 use dataset::DatasetError;
+use exact::amount::ScalarExpr;
+use exact::decimal::Exponents;
+use exact::description::{
+    Additional, AssetFrom, BasisSlot, Binding, Code, CodeSlot, Condition, CountAt, CountSlot,
+    Description, DigestAt, ExerciseTemplate, FlagAt, FlagSlot, Group, Instant as DescInstant,
+    InstantAt, IssuerTemplate, KeeperTemplate, Key, KeyAt, LegSlots, Legs, LevelSlots, Levels,
+    Made, Measure, NameSlot, NamedSlot, NumberAt, NumberSlot, Output, ParamSlot, Part,
+    PartiesTemplate, Presence, ProvisionSlot, ReportTemplate, Shape, SideSlot, StatedDimension,
+    TargetSlot, Template, TextSlot, UnitSlot, ValueSlot, VenueTemplate, VersionSlot,
+    Written as DescWritten,
+};
+use exact::establish::{establish, Given};
+use exact::fit::{fit, Fitted};
+use exact::history::{FixBasis, Side, Written as HistoryWritten};
 use exact::instant::Precision;
-use exact::num::{Mag, PosMag, Sign, Q};
+use exact::num::{Mag, PosMag, PosQ, Sign, Q};
+use exact::opt::Opt;
+use exact::row::compile as compile_row;
+use exact::text::Text as ExactText;
+use exact::tree::{Member as TreeMember, Node as TreeNode};
 use sha2::{Digest as _, Sha256};
+use tape::directory::Appender;
 use tape::record::{
     Carried, Cut, Digest, Frame, Identity, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What,
 };
@@ -185,17 +205,17 @@ impl RawRecordEvaluator for KernelTestEvaluator {
         _run: Option<&Run>,
         stream: Option<&Opened>,
         cut_after: Cut,
-    ) -> Result<Vec<EstablishedAssertion>, DatasetError> {
+    ) -> Result<RecordEvaluation, DatasetError> {
         if self.fail_once.swap(false, Ordering::SeqCst) {
             return Err(DatasetError::ContractViolation {
                 detail: "injected atomic rollback refusal".to_owned(),
             });
         }
         let Some(opened) = stream else {
-            return Ok(Vec::new());
+            return Ok(RecordEvaluation::What(Vec::new()));
         };
         let What::Received { frame, .. } = &record.what else {
-            return Ok(Vec::new());
+            return Ok(RecordEvaluation::What(Vec::new()));
         };
         let text =
             std::str::from_utf8(&frame.bytes).map_err(|e| DatasetError::ContractViolation {
@@ -203,7 +223,7 @@ impl RawRecordEvaluator for KernelTestEvaluator {
             })?;
         let parts: Vec<&str> = text.split(':').collect();
         if parts.is_empty() {
-            return Ok(Vec::new());
+            return Ok(RecordEvaluation::What(Vec::new()));
         }
         let usable = cut_after.next;
         match parts[0] {
@@ -221,11 +241,9 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                     .get(5)
                     .filter(|s| !s.is_empty())
                     .map(|s| OpaqueScopedKey::from_bytes(b"kalshi", s.as_bytes()));
-                Ok(vec![EstablishedAssertion {
+                Ok(RecordEvaluation::What(vec![EstablishedAssertion {
                     record_seq: record.seq,
-                    view: ViewAttribution {
-                        force,
-                        usable_from_cut: usable,
+                    origin: EntryOrigin {
                         valid_time: Some(ClockInstant::new(
                             clock_kalshi(),
                             int_from_i64(i64::try_from(record.at.wall_ns).expect("fits i64")),
@@ -235,6 +253,11 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                         row_version: "v5".to_owned(),
                         stratum: ProvenanceStratum::RecordObs,
                         lineage: vec![opened.origin.clone(), opened.channel.clone()],
+                        party: None,
+                    },
+                    view: ViewAttribution {
+                        force,
+                        usable_from_cut: usable,
                         releases_condition: None,
                     },
                     entity: ek(slug),
@@ -247,7 +270,7 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                     occurrence_id: Some(occ_id),
                     revises,
                     arrival: None,
-                }])
+                }]))
             }
             // `settle:<slug>:<yes|no>:<force>[:<release_cond>]`
             "settle" => {
@@ -259,11 +282,9 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                     AssertionForce::Reportive
                 };
                 let rel = parts.get(4).map(|s| (*s).to_owned());
-                Ok(vec![EstablishedAssertion {
+                Ok(RecordEvaluation::What(vec![EstablishedAssertion {
                     record_seq: record.seq,
-                    view: ViewAttribution {
-                        force,
-                        usable_from_cut: usable,
+                    origin: EntryOrigin {
                         valid_time: Some(ClockInstant::new(
                             clock_kalshi(),
                             int_from_i64(i64::try_from(record.at.wall_ns).expect("fits i64")),
@@ -273,6 +294,11 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                         row_version: "v5".to_owned(),
                         stratum: ProvenanceStratum::RecordObs,
                         lineage: vec![opened.origin.clone()],
+                        party: None,
+                    },
+                    view: ViewAttribution {
+                        force,
+                        usable_from_cut: usable,
                         releases_condition: rel,
                     },
                     entity: ek(slug),
@@ -285,7 +311,7 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                     )),
                     revises: None,
                     arrival: None,
-                }])
+                }]))
             }
             // `forecast:<posing_id>:<forecast_id>:<scope>:<prob_num>/<prob_den>:<bundle_hex>`
             "forecast" => {
@@ -294,16 +320,19 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                 let scope = parts[3].to_owned();
                 let prob = parse_q_ratio(parts[4])?;
                 let dig = parse_hex_digest(parts[5]);
-                Ok(vec![EstablishedAssertion {
+                Ok(RecordEvaluation::What(vec![EstablishedAssertion {
                     record_seq: record.seq,
-                    view: ViewAttribution {
-                        force: AssertionForce::Constitutive,
-                        usable_from_cut: usable,
+                    origin: EntryOrigin {
                         valid_time: None,
                         row_id: "desk.forecast".to_owned(),
                         row_version: "v5".to_owned(),
                         stratum: ProvenanceStratum::NormConseq,
                         lineage: vec!["desk".to_owned()],
+                        party: None,
+                    },
+                    view: ViewAttribution {
+                        force: AssertionForce::Constitutive,
+                        usable_from_cut: usable,
                         releases_condition: None,
                     },
                     entity: EntityKey::opaque(EntityKind::Desk, b"desk", b"forecast"),
@@ -322,7 +351,7 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                     occurrence_id: None,
                     revises: None,
                     arrival: None,
-                }])
+                }]))
             }
             // `verdict:<slug>:<est|ref>:<lo>:<hi>`
             "verdict" => {
@@ -330,11 +359,9 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                 let established = parts[2] == "est";
                 let lo = parse_q_ratio(parts[3])?;
                 let hi = parse_q_ratio(parts[4])?;
-                Ok(vec![EstablishedAssertion {
+                Ok(RecordEvaluation::What(vec![EstablishedAssertion {
                     record_seq: record.seq,
-                    view: ViewAttribution {
-                        force: AssertionForce::Constitutive,
-                        usable_from_cut: usable,
+                    origin: EntryOrigin {
                         valid_time: Some(ClockInstant::new(
                             clock_kalshi(),
                             int_from_i64(i64::try_from(record.at.wall_ns).expect("fits i64")),
@@ -344,6 +371,11 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                         row_version: "v5".to_owned(),
                         stratum: ProvenanceStratum::NormConseq,
                         lineage: vec!["exact".to_owned()],
+                        party: None,
+                    },
+                    view: ViewAttribution {
+                        force: AssertionForce::Constitutive,
+                        usable_from_cut: usable,
                         releases_condition: None,
                     },
                     entity: ek(slug),
@@ -367,22 +399,25 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                     occurrence_id: None,
                     revises: None,
                     arrival: None,
-                }])
+                }]))
             }
             // `law_atom:<atom_id>:<num>/<den>`
             "law_atom" => {
                 let atom_id = parts[1].to_owned();
                 let bound = parse_q_ratio(parts[2])?;
-                Ok(vec![EstablishedAssertion {
+                Ok(RecordEvaluation::What(vec![EstablishedAssertion {
                     record_seq: record.seq,
-                    view: ViewAttribution {
-                        force: AssertionForce::Constitutive,
-                        usable_from_cut: usable,
+                    origin: EntryOrigin {
                         valid_time: None,
                         row_id: "law.atom".to_owned(),
                         row_version: "v5".to_owned(),
                         stratum: ProvenanceStratum::NormConseq,
                         lineage: vec!["law_family".to_owned()],
+                        party: None,
+                    },
+                    view: ViewAttribution {
+                        force: AssertionForce::Constitutive,
+                        usable_from_cut: usable,
                         releases_condition: None,
                     },
                     entity: EntityKey::opaque(EntityKind::Reader, b"s1", atom_id.as_bytes()),
@@ -394,7 +429,7 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                     occurrence_id: None,
                     revises: None,
                     arrival: None,
-                }])
+                }]))
             }
             // `auth:<scope>:<bundle_hex>:<force>`
             "auth" => {
@@ -405,16 +440,19 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                 } else {
                     AssertionForce::Constitutive
                 };
-                Ok(vec![EstablishedAssertion {
+                Ok(RecordEvaluation::What(vec![EstablishedAssertion {
                     record_seq: record.seq,
-                    view: ViewAttribution {
-                        force,
-                        usable_from_cut: usable,
+                    origin: EntryOrigin {
                         valid_time: None,
                         row_id: "desk.auth".to_owned(),
                         row_version: "v5".to_owned(),
                         stratum: ProvenanceStratum::CorpusDecl,
                         lineage: vec!["desk".to_owned()],
+                        party: None,
+                    },
+                    view: ViewAttribution {
+                        force,
+                        usable_from_cut: usable,
                         releases_condition: None,
                     },
                     entity: EntityKey::opaque(EntityKind::Desk, b"desk", b"auth"),
@@ -428,19 +466,22 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                     occurrence_id: None,
                     revises: None,
                     arrival: None,
-                }])
+                }]))
             }
             // `notice:<code>:<detail>`
-            "notice" => Ok(vec![EstablishedAssertion {
+            "notice" => Ok(RecordEvaluation::What(vec![EstablishedAssertion {
                 record_seq: record.seq,
-                view: ViewAttribution {
-                    force: AssertionForce::Constitutive,
-                    usable_from_cut: usable,
+                origin: EntryOrigin {
                     valid_time: None,
                     row_id: "proto.notice".to_owned(),
                     row_version: "v5".to_owned(),
                     stratum: ProvenanceStratum::RecordObs,
                     lineage: vec![opened.origin.clone()],
+                    party: None,
+                },
+                view: ViewAttribution {
+                    force: AssertionForce::Constitutive,
+                    usable_from_cut: usable,
                     releases_condition: None,
                 },
                 entity: EntityKey::opaque(EntityKind::Desk, b"proto", b"ws"),
@@ -451,8 +492,12 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                 occurrence_id: None,
                 revises: None,
                 arrival: None,
-            }]),
-            _ => Ok(Vec::new()),
+            }])),
+            "undescribed" => Ok(RecordEvaluation::NotAsDescribed {
+                of: parts[1].to_owned(),
+                place: parts[2].to_owned(),
+            }),
+            _ => Ok(RecordEvaluation::What(Vec::new())),
         }
     }
 }
@@ -1342,4 +1387,1111 @@ fn three_claim_scoring_exact_q_censoring_escrow_kl_pinsker_and_kr_transport() {
     assert!(matches!(q_cmp(&net_lo, &net_hi), std::cmp::Ordering::Less));
     assert_q_eq(&kr.worst_prefix_downside_upper_bound(), &q(10, 1));
     assert_eq!(kr.resolved_issuance_count(), 1);
+}
+
+// =================================================================================================
+// 6. LIVE Kernel-Minted `exact::history::Occurrence` End-to-End Integration Across All 6 Templated
+//    Mechanisms (`compile` -> `fit` -> `establish` -> `Fold` -> `ZstdBatchWriter`) + 2-Valued
+//    `RecordEvaluation::NotAsDescribed` Coverage Break (ZERO feature flags, ZERO manual Cut!)
+// =================================================================================================
+
+fn ex_text(s: &str) -> ExactText {
+    ExactText::from_bytes(s.as_bytes())
+}
+
+fn tn_text(s: &str) -> TreeNode {
+    TreeNode::Text { bytes: ex_text(s) }
+}
+
+fn tn_num(s: &str) -> TreeNode {
+    TreeNode::Number { bytes: ex_text(s) }
+}
+
+fn tn_obj(members: Vec<(&str, TreeNode)>) -> TreeNode {
+    TreeNode::Object {
+        members: members
+            .into_iter()
+            .map(|(k, v)| TreeMember {
+                key: ex_text(k),
+                value: v,
+            })
+            .collect(),
+    }
+}
+
+fn tn_arr(items: Vec<TreeNode>) -> TreeNode {
+    TreeNode::Array { items }
+}
+
+fn sh_obj(members: Vec<Part>) -> Shape {
+    Shape::Object {
+        members,
+        additional: Additional::Absent,
+    }
+}
+
+fn sh_always(k: &str, shape: Shape) -> Part {
+    Part::Of {
+        key: ex_text(k),
+        presence: Presence::Always,
+        shape,
+    }
+}
+
+fn sh_tok(read: Binding) -> Shape {
+    Shape::Token {
+        read,
+        also: Vec::new(),
+        unsaid: Opt::None,
+    }
+}
+
+fn sh_key(reg: &str) -> Shape {
+    sh_tok(Binding::Key {
+        registry: ex_text(reg),
+        written: DescWritten::Text,
+    })
+}
+
+fn sh_num(measure: Measure) -> Shape {
+    sh_tok(Binding::Number {
+        written: DescWritten::Text,
+        exponents: Exponents::None,
+        scale: PosQ::one(),
+        measure,
+    })
+}
+
+fn sh_num_count() -> Shape {
+    sh_tok(Binding::Number {
+        written: DescWritten::Number,
+        exponents: Exponents::None,
+        scale: PosQ::one(),
+        measure: Measure::Stated {
+            numerator: StatedDimension::Count,
+            denominator: Opt::None,
+        },
+    })
+}
+
+fn sh_code(reg: &str, code: &str) -> Code {
+    Code {
+        registry: ex_text(reg),
+        code: ex_text(code),
+    }
+}
+
+fn sh_stated(reg: &str, code: &str) -> NameSlot {
+    NameSlot::Stated {
+        code: sh_code(reg, code),
+    }
+}
+
+fn sh_the_num(out: usize, at: usize) -> NumberSlot {
+    NumberSlot {
+        inputs: vec![NumberAt { out, at }],
+        expr: ScalarExpr::Input { name: 0 },
+    }
+}
+
+fn sh_usd_unit() -> UnitSlot {
+    UnitSlot {
+        numerator: StatedDimension::Asset {
+            asset: AssetFrom::Stated {
+                asset: sh_code("asset", "USD"),
+            },
+        },
+        denominator: Opt::None,
+    }
+}
+
+fn sh_sec_instant(clock_code: &str, num_at: usize) -> DescInstant {
+    let sec = Precision::of(PosMag::from_u64(1_000_000_000).expect("1s > 0"));
+    DescInstant {
+        clock: sh_code("clock", clock_code),
+        precision: sec.clone(),
+        made: Made::Count {
+            count: NumberAt { out: 0, at: num_at },
+            step: sec,
+        },
+    }
+}
+
+fn mint_from_kernel(desc: Description, frame: &TreeNode) -> Result<Vec<Given>, String> {
+    let row = compile_row(desc).expect("test description MUST compile cleanly as an exact::Row");
+    match fit(&row, frame) {
+        Fitted::As { scope } => Ok(establish(&row, &scope).entries),
+        Fitted::Not { place } => Err(format!("not_as_described_at_depth_{}", place.len())),
+    }
+}
+
+fn mint_six_mechanism_occurrences() -> Vec<(String, Given)> {
+    let mut out: Vec<(String, Given)> = Vec::new();
+    let root_key = |reg: &str, at: usize| Key {
+        registry: ex_text(reg),
+        first: KeyAt { out: 0, at },
+        more: Vec::new(),
+        at: Opt::None,
+        seq: Opt::None,
+    };
+
+    // 1. Publisher: Number + Code + Instant in ONE kernel-verified frame!
+    let pub_desc = Description {
+        message: Group {
+            shape: sh_obj(vec![
+                sh_always("id", sh_key("pub.id")),
+                sh_always("px", sh_num(Measure::SubjectPrice)),
+                sh_always("status", sh_key("pub.status")),
+                sh_always("ts", sh_num_count()),
+            ]),
+            instants: vec![sh_sec_instant("pub.utc", 1)],
+        },
+        outputs: vec![
+            Output {
+                scope: Vec::new(),
+                condition: Condition::Always,
+                key: root_key("pub.num", 0),
+                valid: Opt::Some {
+                    value: InstantAt { out: 0, at: 0 },
+                },
+                written: Template::Publisher {
+                    party: sh_stated("party", "coinbase"),
+                    quantity: sh_stated("quantity", "BTC-USD"),
+                    entry: ReportTemplate::Number {
+                        value: sh_the_num(0, 0),
+                        in_unit: sh_usd_unit(),
+                        revises: Opt::None,
+                    },
+                },
+            },
+            Output {
+                scope: Vec::new(),
+                condition: Condition::Always,
+                key: root_key("pub.code", 0),
+                valid: Opt::Some {
+                    value: InstantAt { out: 0, at: 0 },
+                },
+                written: Template::Publisher {
+                    party: sh_stated("party", "milestone"),
+                    quantity: sh_stated("quantity", "status"),
+                    entry: ReportTemplate::Code {
+                        code: CodeSlot::At {
+                            key: KeyAt { out: 0, at: 1 },
+                        },
+                        revises: Opt::None,
+                    },
+                },
+            },
+            Output {
+                scope: Vec::new(),
+                condition: Condition::Always,
+                key: root_key("pub.inst", 0),
+                valid: Opt::Some {
+                    value: InstantAt { out: 0, at: 0 },
+                },
+                written: Template::Publisher {
+                    party: sh_stated("party", "schedule"),
+                    quantity: sh_stated("quantity", "expiry"),
+                    entry: ReportTemplate::Instant {
+                        at: InstantAt { out: 0, at: 0 },
+                        revises: Opt::None,
+                    },
+                },
+            },
+        ],
+    };
+    let pub_frame = tn_obj(vec![
+        ("id", tn_text("p1")),
+        ("px", tn_text("90135.25")),
+        ("status", tn_text("scheduled")),
+        ("ts", tn_num("1798070400")),
+    ]);
+    for g in mint_from_kernel(pub_desc, &pub_frame).expect("publisher mint") {
+        out.push(("kernel.publisher".to_owned(), g));
+    }
+
+    // 2. Power: Fix + Halt + Amend (with ParamValue::Flag!)
+    let power_desc = Description {
+        message: Group {
+            shape: sh_obj(vec![
+                sh_always("mkt", sh_key("kalshi.mkt")),
+                sh_always("val", sh_num(Measure::SubjectPrice)),
+                sh_always("halted", sh_tok(Binding::Flag)),
+            ]),
+            instants: Vec::new(),
+        },
+        outputs: vec![
+            Output {
+                scope: Vec::new(),
+                condition: Condition::Always,
+                key: root_key("power.fix", 0),
+                valid: Opt::None,
+                written: Template::Power {
+                    agreement: NameSlot::At {
+                        key: KeyAt { out: 0, at: 0 },
+                    },
+                    provision: ProvisionSlot {
+                        source: sh_stated("source", "kalshi.rules"),
+                        locator: TextSlot::Stated {
+                            stated: ex_text("rule 7.1"),
+                        },
+                    },
+                    entry: ExerciseTemplate::Fix {
+                        value: sh_the_num(0, 0),
+                        in_unit: sh_usd_unit(),
+                        basis: BasisSlot::Stated {
+                            basis: FixBasis::Nominal,
+                        },
+                        preliminary: Opt::Some {
+                            value: FlagSlot::Stated { flag: false },
+                        },
+                        revises: Opt::None,
+                        result_label: Opt::None,
+                    },
+                },
+            },
+            Output {
+                scope: Vec::new(),
+                condition: Condition::Always,
+                key: root_key("power.halt", 0),
+                valid: Opt::None,
+                written: Template::Power {
+                    agreement: NameSlot::At {
+                        key: KeyAt { out: 0, at: 0 },
+                    },
+                    provision: ProvisionSlot {
+                        source: sh_stated("source", "kalshi.rules"),
+                        locator: TextSlot::Stated {
+                            stated: ex_text("rule 8.0"),
+                        },
+                    },
+                    entry: ExerciseTemplate::Halt {
+                        halted: FlagSlot::At {
+                            flag: FlagAt { out: 0, at: 0 },
+                        },
+                    },
+                },
+            },
+            Output {
+                scope: Vec::new(),
+                condition: Condition::Always,
+                key: root_key("power.amend", 0),
+                valid: Opt::None,
+                written: Template::Power {
+                    agreement: NameSlot::At {
+                        key: KeyAt { out: 0, at: 0 },
+                    },
+                    provision: ProvisionSlot {
+                        source: sh_stated("source", "kalshi.rules"),
+                        locator: TextSlot::Stated {
+                            stated: ex_text("rule 9.2"),
+                        },
+                    },
+                    entry: ExerciseTemplate::Amend {
+                        updated_params: vec![ParamSlot {
+                            quantity: sh_stated("term", "exclusive"),
+                            value: ValueSlot::Flag {
+                                flag: FlagSlot::At {
+                                    flag: FlagAt { out: 0, at: 0 },
+                                },
+                            },
+                        }],
+                    },
+                },
+            },
+        ],
+    };
+    let power_frame = tn_obj(vec![
+        ("mkt", tn_text("KXBTC-15M")),
+        ("val", tn_text("1.00")),
+        ("halted", TreeNode::Flag { value: true }),
+    ]);
+    for g in mint_from_kernel(power_desc, &power_frame).expect("power mint") {
+        out.push(("kernel.power".to_owned(), g));
+    }
+
+    // 3. Venue: BookSnapshot + LevelNow + LevelChange + RowInserted + RowDeleted + Trade(legs) +
+    //           Fill + InterestStep + ListingTerms(ParamValue::Flag) + VenueEntry::Attestation!
+    let lvl_group = Group {
+        shape: Shape::Tuple {
+            parts: vec![
+                sh_num(Measure::SubjectPrice),
+                sh_num(Measure::SubjectQuantity),
+            ],
+        },
+        instants: Vec::new(),
+    };
+    let leg_group = Group {
+        shape: sh_obj(vec![
+            sh_always("inst", sh_key("asset")),
+            sh_always("sq", sh_num(Measure::SubjectQuantity)),
+        ]),
+        instants: Vec::new(),
+    };
+    let venue_desc = Description {
+        message: Group {
+            shape: sh_obj(vec![
+                sh_always("mkt", sh_key("kalshi.mkt")),
+                sh_always("tid", sh_key("kalshi.trade")),
+                sh_always("px", sh_num(Measure::SubjectPrice)),
+                sh_always("qty", sh_num(Measure::SubjectQuantity)),
+                sh_always("delta", sh_num(Measure::SubjectQuantity)),
+                sh_always(
+                    "pos",
+                    sh_tok(Binding::Count {
+                        written: DescWritten::Number,
+                        exponents: Exponents::None,
+                    }),
+                ),
+                sh_always("excl", sh_tok(Binding::Flag)),
+                sh_always(
+                    "bids",
+                    Shape::List {
+                        element: Box::new(lvl_group.clone()),
+                    },
+                ),
+                sh_always(
+                    "asks",
+                    Shape::List {
+                        element: Box::new(lvl_group),
+                    },
+                ),
+                sh_always(
+                    "legs",
+                    Shape::List {
+                        element: Box::new(leg_group),
+                    },
+                ),
+            ]),
+            instants: Vec::new(),
+        },
+        outputs: vec![
+            Output {
+                scope: Vec::new(),
+                condition: Condition::Always,
+                key: root_key("v.snap", 0),
+                valid: Opt::None,
+                written: Template::Venue {
+                    listing: NameSlot::At {
+                        key: KeyAt { out: 0, at: 0 },
+                    },
+                    entry: VenueTemplate::BookSnapshot {
+                        protocol: sh_stated("protocol", "clob"),
+                        bids: Levels {
+                            list: 0,
+                            when: Condition::Always,
+                            each: LevelSlots {
+                                price: sh_the_num(0, 0),
+                                qty: sh_the_num(0, 1),
+                            },
+                        },
+                        asks: Levels {
+                            list: 1,
+                            when: Condition::Always,
+                            each: LevelSlots {
+                                price: sh_the_num(0, 0),
+                                qty: sh_the_num(0, 1),
+                            },
+                        },
+                    },
+                },
+            },
+            Output {
+                scope: Vec::new(),
+                condition: Condition::Always,
+                key: root_key("v.lnow", 0),
+                valid: Opt::None,
+                written: Template::Venue {
+                    listing: NameSlot::At {
+                        key: KeyAt { out: 0, at: 0 },
+                    },
+                    entry: VenueTemplate::LevelNow {
+                        protocol: sh_stated("protocol", "clob"),
+                        side: SideSlot::Stated { side: Side::Buy },
+                        price: sh_the_num(0, 0),
+                        qty: sh_the_num(0, 1),
+                    },
+                },
+            },
+            Output {
+                scope: Vec::new(),
+                condition: Condition::Always,
+                key: root_key("v.lchg", 0),
+                valid: Opt::None,
+                written: Template::Venue {
+                    listing: NameSlot::At {
+                        key: KeyAt { out: 0, at: 0 },
+                    },
+                    entry: VenueTemplate::LevelChange {
+                        protocol: sh_stated("protocol", "clob"),
+                        side: SideSlot::Stated { side: Side::Sell },
+                        price: sh_the_num(0, 0),
+                        by: sh_the_num(0, 2),
+                    },
+                },
+            },
+            Output {
+                scope: Vec::new(),
+                condition: Condition::Always,
+                key: root_key("v.rins", 0),
+                valid: Opt::None,
+                written: Template::Venue {
+                    listing: NameSlot::At {
+                        key: KeyAt { out: 0, at: 0 },
+                    },
+                    entry: VenueTemplate::RowInserted {
+                        protocol: sh_stated("protocol", "ibkr.l2"),
+                        side: SideSlot::Stated { side: Side::Buy },
+                        position: CountSlot::At {
+                            count: CountAt { out: 0, at: 0 },
+                        },
+                        price: sh_the_num(0, 0),
+                        qty: sh_the_num(0, 1),
+                    },
+                },
+            },
+            Output {
+                scope: Vec::new(),
+                condition: Condition::Always,
+                key: root_key("v.rdel", 0),
+                valid: Opt::None,
+                written: Template::Venue {
+                    listing: NameSlot::At {
+                        key: KeyAt { out: 0, at: 0 },
+                    },
+                    entry: VenueTemplate::RowDeleted {
+                        protocol: sh_stated("protocol", "ibkr.l2"),
+                        side: SideSlot::Stated { side: Side::Buy },
+                        position: CountSlot::At {
+                            count: CountAt { out: 0, at: 0 },
+                        },
+                    },
+                },
+            },
+            Output {
+                scope: Vec::new(),
+                condition: Condition::Always,
+                key: root_key("v.trade", 1),
+                valid: Opt::None,
+                written: Template::Venue {
+                    listing: NameSlot::At {
+                        key: KeyAt { out: 0, at: 0 },
+                    },
+                    entry: VenueTemplate::Trade {
+                        protocol: sh_stated("protocol", "clob"),
+                        trade_id: CodeSlot::At {
+                            key: KeyAt { out: 0, at: 1 },
+                        },
+                        aggressor_side: SideSlot::Stated { side: Side::Buy },
+                        price: sh_the_num(0, 0),
+                        qty: sh_the_num(0, 1),
+                        legs: Opt::Some {
+                            value: Legs {
+                                list: 2,
+                                each: LegSlots {
+                                    instrument: NameSlot::At {
+                                        key: KeyAt { out: 0, at: 0 },
+                                    },
+                                    signed_qty: sh_the_num(0, 0),
+                                    price: Opt::None,
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+            Output {
+                scope: Vec::new(),
+                condition: Condition::Always,
+                key: root_key("v.fill", 1),
+                valid: Opt::None,
+                written: Template::Venue {
+                    listing: NameSlot::At {
+                        key: KeyAt { out: 0, at: 0 },
+                    },
+                    entry: VenueTemplate::Fill {
+                        interest: sh_stated("order", "ord-1"),
+                        account: sh_stated("account", "acct-1"),
+                        liquidity_role: Opt::Some {
+                            value: sh_stated("role", "maker"),
+                        },
+                        trade_id: CodeSlot::At {
+                            key: KeyAt { out: 0, at: 1 },
+                        },
+                        price: sh_the_num(0, 0),
+                        qty: sh_the_num(0, 1),
+                        delivered_legs: Opt::None,
+                        spawned_interest: Opt::None,
+                    },
+                },
+            },
+            Output {
+                scope: Vec::new(),
+                condition: Condition::Always,
+                key: root_key("v.step", 0),
+                valid: Opt::None,
+                written: Template::Venue {
+                    listing: NameSlot::At {
+                        key: KeyAt { out: 0, at: 0 },
+                    },
+                    entry: VenueTemplate::InterestStep {
+                        interest: sh_stated("rfq", "rfq-1"),
+                        protocol: sh_stated("protocol", "rfq"),
+                        step: sh_stated("step", "created"),
+                        account: Opt::None,
+                        fields: vec![NamedSlot {
+                            quantity: sh_stated("quantity", "price"),
+                            value: sh_the_num(0, 0),
+                        }],
+                        deadline: Opt::None,
+                        causing_act: Opt::None,
+                        spawned_interest: Opt::None,
+                    },
+                },
+            },
+            Output {
+                scope: Vec::new(),
+                condition: Condition::Always,
+                key: root_key("v.terms", 0),
+                valid: Opt::None,
+                written: Template::Venue {
+                    listing: NameSlot::At {
+                        key: KeyAt { out: 0, at: 0 },
+                    },
+                    entry: VenueTemplate::ListingTerms {
+                        params: vec![ParamSlot {
+                            quantity: sh_stated("term", "exclusive"),
+                            value: ValueSlot::Flag {
+                                flag: FlagSlot::At {
+                                    flag: FlagAt { out: 0, at: 0 },
+                                },
+                            },
+                        }],
+                        trading_state: Opt::Some {
+                            value: sh_stated("status", "online"),
+                        },
+                    },
+                },
+            },
+            Output {
+                scope: Vec::new(),
+                condition: Condition::Always,
+                key: root_key("v.att", 0),
+                valid: Opt::None,
+                written: Template::Venue {
+                    listing: NameSlot::At {
+                        key: KeyAt { out: 0, at: 0 },
+                    },
+                    entry: VenueTemplate::Attestation {
+                        projection: sh_stated("stat", "volume"),
+                        value: sh_the_num(0, 1),
+                    },
+                },
+            },
+        ],
+    };
+    let venue_frame = tn_obj(vec![
+        ("mkt", tn_text("KXBTC-15M")),
+        ("tid", tn_text("tr-99")),
+        ("px", tn_text("0.55")),
+        ("qty", tn_text("25")),
+        ("delta", tn_text("-10")),
+        ("pos", tn_num("0")),
+        ("excl", TreeNode::Flag { value: true }),
+        ("bids", tn_arr(vec![tn_arr(vec![tn_text("0.54"), tn_text("100")])])),
+        ("asks", tn_arr(vec![tn_arr(vec![tn_text("0.56"), tn_text("120")])])),
+        (
+            "legs",
+            tn_arr(vec![tn_obj(vec![
+                ("inst", tn_text("KXBTC-YES")),
+                ("sq", tn_text("25")),
+            ])]),
+        ),
+    ]);
+    for g in mint_from_kernel(venue_desc, &venue_frame).expect("venue mint") {
+        out.push(("kernel.venue".to_owned(), g));
+    }
+
+    // 4. Keeper: Posting + Attestation!
+    let keeper_desc = Description {
+        message: Group {
+            shape: sh_obj(vec![
+                sh_always("acct", sh_key("account")),
+                sh_always("cause", sh_key("cause")),
+                sh_always("amt", sh_num(Measure::SubjectQuantity)),
+                sh_always("bal", sh_num(Measure::SubjectQuantity)),
+            ]),
+            instants: Vec::new(),
+        },
+        outputs: vec![
+            Output {
+                scope: Vec::new(),
+                condition: Condition::Always,
+                key: root_key("k.post", 1),
+                valid: Opt::None,
+                written: Template::Keeper {
+                    account: NameSlot::At {
+                        key: KeyAt { out: 0, at: 0 },
+                    },
+                    entry: KeeperTemplate::Posting {
+                        term: ProvisionSlot {
+                            source: sh_stated("source", "fee.sched"),
+                            locator: TextSlot::Stated {
+                                stated: ex_text("sec 2"),
+                            },
+                        },
+                        cause: CodeSlot::At {
+                            key: KeyAt { out: 0, at: 1 },
+                        },
+                        asset: sh_stated("asset", "USD"),
+                        target: TargetSlot::Balance,
+                        posted: sh_the_num(0, 0),
+                        resulting_balance: Opt::Some {
+                            value: sh_the_num(0, 1),
+                        },
+                    },
+                },
+            },
+            Output {
+                scope: Vec::new(),
+                condition: Condition::Always,
+                key: root_key("k.att", 0),
+                valid: Opt::None,
+                written: Template::Keeper {
+                    account: NameSlot::At {
+                        key: KeyAt { out: 0, at: 0 },
+                    },
+                    entry: KeeperTemplate::Attestation {
+                        projection: sh_stated("quantity", "balance"),
+                        asset: sh_stated("asset", "USD"),
+                        valuation_basis: sh_stated("quantity", "cash"),
+                        value: sh_the_num(0, 1),
+                        in_unit: sh_usd_unit(),
+                        prospective_act: Opt::None,
+                    },
+                },
+            },
+        ],
+    };
+    let keeper_frame = tn_obj(vec![
+        ("acct", tn_text("ACCT-MAIN")),
+        ("cause", tn_text("fill-99")),
+        ("amt", tn_text("-0.55")),
+        ("bal", tn_text("154.90")),
+    ]);
+    for g in mint_from_kernel(keeper_desc, &keeper_frame).expect("keeper mint") {
+        out.push(("kernel.keeper".to_owned(), g));
+    }
+
+    // 5. Issuer: VersionIssued + Withdrawn!
+    let issuer_desc = Description {
+        message: Group {
+            shape: sh_obj(vec![
+                sh_always("src", sh_key("source")),
+                sh_always("dig", sh_tok(Binding::Digest)),
+                sh_always("ts", sh_num_count()),
+            ]),
+            instants: vec![sh_sec_instant("issuer.utc", 0)],
+        },
+        outputs: vec![
+            Output {
+                scope: Vec::new(),
+                condition: Condition::Always,
+                key: root_key("iss.issued", 0),
+                valid: Opt::Some {
+                    value: InstantAt { out: 0, at: 0 },
+                },
+                written: Template::Issuer {
+                    source: NameSlot::At {
+                        key: KeyAt { out: 0, at: 0 },
+                    },
+                    entry: IssuerTemplate::VersionIssued {
+                        version: VersionSlot {
+                            source: NameSlot::At {
+                                key: KeyAt { out: 0, at: 0 },
+                            },
+                            digest: DigestAt { out: 0, at: 0 },
+                        },
+                        effective_at: InstantAt { out: 0, at: 0 },
+                    },
+                },
+            },
+            Output {
+                scope: Vec::new(),
+                condition: Condition::Always,
+                key: root_key("iss.withdrawn", 0),
+                valid: Opt::Some {
+                    value: InstantAt { out: 0, at: 0 },
+                },
+                written: Template::Issuer {
+                    source: NameSlot::At {
+                        key: KeyAt { out: 0, at: 0 },
+                    },
+                    entry: IssuerTemplate::Withdrawn {
+                        version: VersionSlot {
+                            source: NameSlot::At {
+                                key: KeyAt { out: 0, at: 0 },
+                            },
+                            digest: DigestAt { out: 0, at: 0 },
+                        },
+                        effective_at: InstantAt { out: 0, at: 0 },
+                    },
+                },
+            },
+        ],
+    };
+    let issuer_frame = tn_obj(vec![
+        ("src", tn_text("kalshi.rules")),
+        (
+            "dig",
+            TreeNode::Text {
+                bytes: ExactText::from_bytes(&[0x3cu8; 32]),
+            },
+        ),
+        ("ts", tn_num("1798070500")),
+    ]);
+    for g in mint_from_kernel(issuer_desc, &issuer_frame).expect("issuer mint") {
+        out.push(("kernel.issuer".to_owned(), g));
+    }
+
+    // 6. Parties: RoleAssigned + Ended!
+    let parties_desc = Description {
+        message: Group {
+            shape: sh_obj(vec![
+                sh_always("ag", sh_key("agreement")),
+                sh_always("ts", sh_num_count()),
+            ]),
+            instants: vec![sh_sec_instant("parties.utc", 0)],
+        },
+        outputs: vec![
+            Output {
+                scope: Vec::new(),
+                condition: Condition::Always,
+                key: root_key("par.role", 0),
+                valid: Opt::Some {
+                    value: InstantAt { out: 0, at: 0 },
+                },
+                written: Template::Parties {
+                    agreement: NameSlot::At {
+                        key: KeyAt { out: 0, at: 0 },
+                    },
+                    entry: PartiesTemplate::RoleAssigned {
+                        role: sh_stated("role", "clearing_house"),
+                        party: sh_stated("party", "OCC"),
+                        effective_at: InstantAt { out: 0, at: 0 },
+                    },
+                },
+            },
+            Output {
+                scope: Vec::new(),
+                condition: Condition::Always,
+                key: root_key("par.ended", 0),
+                valid: Opt::Some {
+                    value: InstantAt { out: 0, at: 0 },
+                },
+                written: Template::Parties {
+                    agreement: NameSlot::At {
+                        key: KeyAt { out: 0, at: 0 },
+                    },
+                    entry: PartiesTemplate::Ended {
+                        effective_at: InstantAt { out: 0, at: 0 },
+                    },
+                },
+            },
+        ],
+    };
+    let parties_frame = tn_obj(vec![
+        ("ag", tn_text("KXBTC-15M")),
+        ("ts", tn_num("1798070600")),
+    ]);
+    for g in mint_from_kernel(parties_desc, &parties_frame).expect("parties mint") {
+        out.push(("kernel.parties".to_owned(), g));
+    }
+
+    out
+}
+
+struct LiveKernelEvaluator {
+    by_seq: BTreeMap<u64, Result<(String, Given), (String, String)>>,
+}
+
+impl RawRecordEvaluator for LiveKernelEvaluator {
+    fn version_digest(&self) -> Digest {
+        Digest::of(b"live-kernel-occurrence-evaluator-v5")
+    }
+
+    fn evaluate_record(
+        &self,
+        record: &Record,
+        _run: Option<&Run>,
+        stream: Option<&Opened>,
+        cut_after: Cut,
+    ) -> Result<RecordEvaluation, DatasetError> {
+        let Some(entry) = self.by_seq.get(&record.seq.0) else {
+            return Ok(RecordEvaluation::What(Vec::new()));
+        };
+        match entry {
+            Ok((row_id, given)) => {
+                let valid_time = match &given.valid {
+                    Opt::Some { value } => Some(ClockInstant::from_utc(value)),
+                    Opt::None => None,
+                };
+                let lineage = match stream {
+                    Some(o) => vec![o.origin.clone(), o.channel.clone()],
+                    None => vec!["kernel".to_owned()],
+                };
+                let ea = EstablishedAssertion::from_world_occurrence(
+                    record.seq,
+                    EntryOrigin {
+                        valid_time,
+                        row_id: row_id.clone(),
+                        row_version: "7e873af".to_owned(),
+                        stratum: ProvenanceStratum::RecordObs,
+                        lineage,
+                        party: None,
+                    },
+                    ViewAttribution {
+                        force: AssertionForce::Constitutive,
+                        usable_from_cut: cut_after.next,
+                        releases_condition: None,
+                    },
+                    given.occurrence.clone(),
+                    None,
+                );
+                Ok(RecordEvaluation::What(vec![ea]))
+            }
+            Err((of, place)) => Ok(RecordEvaluation::NotAsDescribed {
+                of: of.clone(),
+                place: place.clone(),
+            }),
+        }
+    }
+}
+
+#[test]
+fn live_kernel_minted_occurrences_across_all_six_mechanisms_and_not_as_described_coverage_break() {
+    let minted = mint_six_mechanism_occurrences();
+    assert_eq!(
+        minted.len(),
+        20,
+        "expected 20 genuine kernel-minted Occurrences across all 6 templated mechanisms"
+    );
+
+    // Verify all 6 distinct templated mechanisms are genuinely represented!
+    let mut seen_mechs: BTreeSet<&'static str> = BTreeSet::new();
+    for (_, g) in &minted {
+        let m = match &g.occurrence.written {
+            HistoryWritten::Publisher { .. } => "Publisher",
+            HistoryWritten::Power { .. } => "Power",
+            HistoryWritten::Venue { .. } => "Venue",
+            HistoryWritten::Rail { .. } => "Rail",
+            HistoryWritten::Keeper { .. } => "Keeper",
+            HistoryWritten::Issuer { .. } => "Issuer",
+            HistoryWritten::Parties { .. } => "Parties",
+        };
+        seen_mechs.insert(m);
+    }
+    assert_eq!(seen_mechs.len(), 6);
+
+    // Also mint a genuine `Fitted::Not` from `exact::fit::fit` to drive `NotAsDescribed`!
+    let strict_desc = Description {
+        message: Group {
+            shape: sh_obj(vec![sh_always("price", sh_num(Measure::SubjectPrice))]),
+            instants: Vec::new(),
+        },
+        outputs: Vec::new(),
+    };
+    let bad_frame = tn_obj(vec![("price", TreeNode::Flag { value: false })]);
+    let fit_err = mint_from_kernel(strict_desc, &bad_frame)
+        .expect_err("type-mismatched frame MUST fail exact::fit::fit");
+
+    // Write a REAL tape via `tape::directory::Appender` (ZERO manual Cut literals!).
+    let tape_dir = std::env::temp_dir().join(format!(
+        "semarb_dataset_live_kernel_6mech_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tape_dir);
+    std::fs::create_dir_all(&tape_dir).expect("mkdir");
+    let mut app = Appender::open(&tape_dir, 3, 1 << 20).expect("open appender");
+    let s0 = app
+        .append(stamp(100, 100), &What::Began(at_receipt_run(777)))
+        .expect("began");
+    let s1 = app
+        .append(
+            stamp(101, 200),
+            &What::Opened(Opened {
+                run: RunId(s0),
+                origin: "kalshi".to_owned(),
+                channel: "ws/v2:kernel".to_owned(),
+                carried: Carried::Connection {
+                    transport: "wss".to_owned(),
+                    endpoint: "wss://kalshi.test/v2".to_owned(),
+                },
+            }),
+        )
+        .expect("opened");
+    let mut by_seq: BTreeMap<u64, Result<(String, Given), (String, String)>> = BTreeMap::new();
+    let mut seq_cursor = 102u64;
+    for (row_id, g) in minted {
+        let s = app
+            .append(
+                stamp(seq_cursor, seq_cursor * 10),
+                &What::Received {
+                    stream: StreamId(s1),
+                    frame: Frame {
+                        kind: 1,
+                        bytes: row_id.as_bytes().to_vec(),
+                    },
+                },
+            )
+            .expect("append world");
+        by_seq.insert(s.0, Ok((row_id, g)));
+        seq_cursor += 1;
+    }
+    let bad_seq = app
+        .append(
+            stamp(seq_cursor, seq_cursor * 10),
+            &What::Received {
+                stream: StreamId(s1),
+                frame: Frame {
+                    kind: 1,
+                    bytes: b"bad_frame".to_vec(),
+                },
+            },
+        )
+        .expect("append bad");
+    by_seq.insert(bad_seq.0, Err(("Row(0)".to_owned(), fit_err)));
+    seq_cursor += 1;
+    let tail_seq = app
+        .append(
+            stamp(seq_cursor, seq_cursor * 10),
+            &What::Received {
+                stream: StreamId(s1),
+                frame: Frame {
+                    kind: 1,
+                    bytes: b"noop_after_bad".to_vec(),
+                },
+            },
+        )
+        .expect("append tail");
+    let _ = app.mark(stamp(seq_cursor + 1, 9999)).expect("mark");
+    drop(app);
+
+    let eval = LiveKernelEvaluator { by_seq };
+    let assessor = ConstitutiveBooleanAssessor;
+    let posing_rule = FirstPxPosingRule;
+    let fold = Fold::unrestricted(&eval, &assessor, &posing_rule);
+    let mut exporter = PermittedTapeExporter::open(fold, &tape_dir);
+
+    let mut zst_buf = Vec::new();
+    let mut writer = ZstdBatchWriter::new(Cursor::new(&mut zst_buf), 3).expect("zst");
+    let mut total_world_emitted = 0usize;
+    let mut saw_undescribed = false;
+
+    while let Some(batch) = exporter.next_transition().expect("step") {
+        for a in &batch.newly_visible {
+            match a.payload() {
+                AssertionPayload::World(_) => total_world_emitted += 1,
+                AssertionPayload::Protocol(ProtocolObservation::UndescribedFrame { .. }) => {
+                    saw_undescribed = true;
+                }
+                AssertionPayload::Protocol(_) | AssertionPayload::DeskReader(_) => {}
+            }
+        }
+        writer
+            .write_batch(&batch, &InformationTerm::Unrestricted, &[], &[])
+            .expect("write zst");
+    }
+    let _ = writer.finish().expect("finish zst");
+    let mut fold = exporter.into_fold();
+
+    assert_eq!(total_world_emitted, 20);
+    assert!(saw_undescribed);
+    assert_eq!(
+        fold.coverage()
+            .undescribed_counts_by_channel
+            .get(&("kalshi".to_owned(), "ws/v2:kernel".to_owned())),
+        Some(&1)
+    );
+
+    // Even if a contiguous sequence attestation claims to span the whole stream, `NotAsDescribed`
+    // at `bad_seq` MUST keep earlier prefix `[s1..bad_seq)` valid while BREAKING every interval
+    // ending after `bad_seq`!
+    let full_end = Seq(tail_seq.0 + 1);
+    fold.coverage_mut().set_stream_attestation(
+        StreamId(s1),
+        KeepClass::Whole,
+        classify_sequence_span(
+            SequenceSpanReport {
+                subscription_id: 1,
+                first_seq: 1,
+                last_seq: full_end.0 - s1.0,
+                frames_observed: full_end.0 - s1.0,
+                breaks: Some(0),
+                unsequenced_frames: 0,
+                covered_from_seq: s1,
+                covered_to_seq: full_end,
+            },
+            "kalshi.seq.v2",
+        ),
+    );
+    assert!(
+        fold.coverage()
+            .stream_covers_unbroken(StreamId(s1), s1, bad_seq),
+        "clean prefix strictly before NotAsDescribed MUST stay covered"
+    );
+    assert!(
+        !fold
+            .coverage()
+            .stream_covers_unbroken(StreamId(s1), s1, full_end),
+        "NotAsDescribed MUST break stream coverage across any interval reaching it"
+    );
+    assert!(
+        !fold
+            .coverage()
+            .stream_covers_unbroken(StreamId(s1), Seq(bad_seq.0 + 1), full_end),
+        "NotAsDescribed MUST break stream coverage from that record onward"
+    );
+
+    // Decompress `.jsonl.zst` and verify every new 7e873af variant serialized losslessly!
+    let raw_jsonl = zstd::stream::decode_all(Cursor::new(&zst_buf)).expect("decode zst");
+    let jsonl_str = std::str::from_utf8(&raw_jsonl).expect("utf8");
+    for needle in [
+        "\"mechanism\":\"Publisher\"",
+        "\"reported\":{\"kind\":\"Number\"",
+        "\"reported\":{\"kind\":\"Code\"",
+        "\"reported\":{\"kind\":\"Instant\"",
+        "\"mechanism\":\"Power\"",
+        "\"kind\":\"Fix\"",
+        "\"kind\":\"Halt\"",
+        "\"kind\":\"Amend\"",
+        "\"kind\":\"Flag\",\"value\":true",
+        "\"mechanism\":\"Venue\"",
+        "\"kind\":\"BookSnapshot\"",
+        "\"kind\":\"LevelNow\"",
+        "\"kind\":\"LevelChange\"",
+        "\"kind\":\"RowInserted\"",
+        "\"kind\":\"RowDeleted\"",
+        "\"kind\":\"Trade\"",
+        "\"kind\":\"Fill\"",
+        "\"kind\":\"InterestStep\"",
+        "\"kind\":\"ListingTerms\"",
+        "\"kind\":\"Attestation\"",
+        "\"mechanism\":\"Keeper\"",
+        "\"kind\":\"Posting\"",
+        "\"mechanism\":\"Issuer\"",
+        "\"kind\":\"VersionIssued\"",
+        "\"kind\":\"Withdrawn\"",
+        "\"mechanism\":\"Parties\"",
+        "\"kind\":\"RoleAssigned\"",
+        "\"kind\":\"Ended\"",
+        "\"kind\":\"UndescribedFrame\"",
+    ] {
+        assert!(
+            jsonl_str.contains(needle),
+            "decompressed .jsonl.zst missing expected 7e873af payload token: {needle}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tape_dir);
 }

@@ -246,6 +246,46 @@ def elapsed_tau_and_sigma(
     return (math.log1p(mid_s), math.log1p(width_s))
 
 
+def signed_relative_horizon_and_sigma(
+    ref_inst: dict[str, Any] | None,
+    target_inst: dict[str, Any],
+    bridges: list[dict[str, Any]],
+) -> tuple[float, float, float]:
+    """Exact mirror of `rust/latent/src/engine.rs::signed_relative_horizon_and_sigma`!"""
+    if ref_inst is None:
+        return (0.0, 0.0, 0.0)
+    off = resolve_bridge_offset(ref_inst["clock"], target_inst["clock"], bridges)
+    if off is None:
+        return (0.0, 1.0, 1.0)
+    a_lo, a_hi = _instant_bounds_ns(ref_inst)
+    b_lo, b_hi = _instant_bounds_ns(target_inst)
+    adj_a_lo = a_lo + off[0]
+    adj_a_hi = a_hi + off[1]
+
+    if adj_a_hi < b_lo:
+        min_gap_ns = max(0, b_lo - adj_a_hi)
+        max_gap_ns = max(min_gap_ns, b_hi - adj_a_lo)
+        min_s = float(min_gap_ns) / 1e9
+        max_s = float(max_gap_ns) / 1e9
+        mid_s = 0.5 * (min_s + max_s)
+        width_s = max(0.0, max_s - min_s)
+        return (math.log1p(max(0.0, mid_s)), math.log1p(width_s), 1.0)
+    if b_hi < adj_a_lo:
+        min_gap_ns = max(0, adj_a_lo - b_hi)
+        max_gap_ns = max(min_gap_ns, adj_a_hi - b_lo)
+        min_s = float(min_gap_ns) / 1e9
+        max_s = float(max_gap_ns) / 1e9
+        mid_s = 0.5 * (min_s + max_s)
+        width_s = max(0.0, max_s - min_s)
+        return (-math.log1p(max(0.0, mid_s)), math.log1p(width_s), 1.0)
+    if adj_a_lo == adj_a_hi == b_lo == b_hi:
+        return (0.0, 0.0, 1.0)
+    min_diff = adj_a_lo - b_hi
+    max_diff = adj_a_hi - b_lo
+    width_s = max(0.0, float(max_diff - min_diff) / 1e9)
+    return (0.0, math.log1p(width_s), 1.0)
+
+
 def unit_quantity_f32(value_raw: Any, unit_obj: dict[str, Any]) -> float:
     """Exact Gate §6.4 unit-scale normalization: `value * unit.scale` in arbitrary-precision
     `Fraction` BEFORE converting to float32!"""
@@ -311,6 +351,8 @@ def _encode_param_scalar(p: dict[str, Any]) -> tuple[float, float]:
         return (4.0, 1.0)
     if k == "Legs":
         return (5.0, math.log1p(len(val.get("items") or [])))
+    if k == "Flag":
+        return (6.0, 1.0 if bool(val["value"]) else -1.0)
     raise ValueError(f"Unknown ParamValue kind: {k!r}")
 
 
@@ -369,6 +411,7 @@ class TypedIngressItem:
     tokens: np.ndarray  # float32
     prov_vec: np.ndarray  # float32: [10]
     quoted_mid: float | None
+    reported_code: tuple[str, str] | None = None
 
 
 def extract_typed_ingress(
@@ -377,6 +420,8 @@ def extract_typed_ingress(
     *,
     clock_bridges: list[dict[str, Any]] | None = None,
     prev_quoted_mid: float | None = None,
+    prev_instant: dict[str, Any] | None = None,
+    prev_reported_code: tuple[str, str] | None = None,
 ) -> TypedIngressItem:
     """Exact mirror of `rust/latent/src/engine.rs::encode_assertion_embedding` (`semarb-zstar-v5`)!"""
     payload = assertion["payload"]
@@ -384,7 +429,8 @@ def extract_typed_ingress(
     bridges = clock_bridges if clock_bridges is not None else []
     valid_time = assertion.get("valid_time")
     quoted_mid: float | None = None
-    is_transport_notice = False
+    reported_code: tuple[str, str] | None = None
+    disruption_flag = 0.0
 
     if pfam == "World":
         occ = payload["occurrence"]
@@ -428,7 +474,7 @@ def extract_typed_ingress(
                     rows.append([0.0] * 7)
                 family = "venue_book"
                 tokens = np.array(rows, dtype=np.float32)
-            elif ekind == "BookDelta":
+            elif ekind == "LevelNow":
                 side_s = str(ent["side"])
                 if side_s == "Buy":
                     side_sign = 1.0
@@ -437,12 +483,63 @@ def extract_typed_ingress(
                 else:
                     raise ValueError(f"Unknown Side: {side_s!r}")
                 pf = float(parse_exact_rat(ent["price"]))
-                sf = max(0.0, float(parse_exact_rat(ent["new_qty"])))
+                sf = max(0.0, float(parse_exact_rat(ent["qty"])))
                 anchor = float(prev_quoted_mid) if (prev_quoted_mid is not None and math.isfinite(prev_quoted_mid)) else pf
                 quoted_mid = pf if sf > 0.0 else None
                 family = "venue_book"
                 tokens = np.array(
                     [[side_sign, math.asinh(pf), math.asinh(pf - anchor), math.log1p(sf), 0.0, 0.5, 0.0]],
+                    dtype=np.float32,
+                )
+            elif ekind == "LevelChange":
+                side_s = str(ent["side"])
+                if side_s == "Buy":
+                    side_sign = 1.0
+                elif side_s == "Sell":
+                    side_sign = -1.0
+                else:
+                    raise ValueError(f"Unknown Side: {side_s!r}")
+                pf = float(parse_exact_rat(ent["price"]))
+                by_f = float(parse_exact_rat(ent["by"]))
+                anchor = float(prev_quoted_mid) if (prev_quoted_mid is not None and math.isfinite(prev_quoted_mid)) else pf
+                quoted_mid = pf if by_f > 0.0 else None
+                family = "venue_book"
+                tokens = np.array(
+                    [[side_sign, math.asinh(pf), math.asinh(pf - anchor), math.asinh(by_f), 0.0, -0.5, 0.0]],
+                    dtype=np.float32,
+                )
+            elif ekind in ("RowInserted", "RowUpdated"):
+                side_s = str(ent["side"])
+                if side_s == "Buy":
+                    side_sign = 1.0
+                elif side_s == "Sell":
+                    side_sign = -1.0
+                else:
+                    raise ValueError(f"Unknown Side: {side_s!r}")
+                pf = float(parse_exact_rat(ent["price"]))
+                sf = max(0.0, float(parse_exact_rat(ent["qty"])))
+                pos_i = int(ent["position"])
+                pos_f = max(0.0, float(pos_i))
+                anchor = float(prev_quoted_mid) if (prev_quoted_mid is not None and math.isfinite(prev_quoted_mid)) else pf
+                quoted_mid = pf if (pos_i == 0 and sf > 0.0) else None
+                sub_tag = 1.0 if ekind == "RowInserted" else 0.5
+                family = "venue_book"
+                tokens = np.array(
+                    [[side_sign, math.asinh(pf), math.asinh(pf - anchor), math.log1p(sf), math.log1p(pos_f), 0.25, sub_tag]],
+                    dtype=np.float32,
+                )
+            elif ekind == "RowDeleted":
+                side_s = str(ent["side"])
+                if side_s == "Buy":
+                    side_sign = 1.0
+                elif side_s == "Sell":
+                    side_sign = -1.0
+                else:
+                    raise ValueError(f"Unknown Side: {side_s!r}")
+                pos_f = max(0.0, float(int(ent["position"])))
+                family = "venue_book"
+                tokens = np.array(
+                    [[side_sign, 0.0, 0.0, 0.0, math.log1p(pos_f), 0.25, -1.0]],
                     dtype=np.float32,
                 )
             elif ekind == "Trade":
@@ -457,10 +554,17 @@ def extract_typed_ingress(
                 sf = max(0.0, float(parse_exact_rat(ent["qty"])))
                 anchor = float(prev_quoted_mid) if (prev_quoted_mid is not None and math.isfinite(prev_quoted_mid)) else pf
                 quoted_mid = pf
+                raw_legs = ent.get("legs")
+                if raw_legs is None:
+                    legs_coord = -1.0
+                    leg_items: list[dict[str, Any]] = []
+                else:
+                    legs_coord = math.log1p(len(raw_legs))
+                    leg_items = list(raw_legs)
                 rows = [
-                    [side_sign, math.asinh(pf), math.asinh(pf - anchor), math.log1p(sf), 0.0, 1.0, 0.0]
+                    [side_sign, math.asinh(pf), math.asinh(pf - anchor), math.log1p(sf), legs_coord, 1.0, 0.0]
                 ]
-                for idx, leg in enumerate(ent.get("legs") or []):
+                for idx, leg in enumerate(leg_items):
                     sq = float(parse_exact_rat(leg["signed_qty"]))
                     sgn = 1.0 if sq > 0.0 else (-1.0 if sq < 0.0 else 0.0)
                     lp_raw = leg.get("price")
@@ -469,12 +573,27 @@ def extract_typed_ingress(
                     rows.append([sgn, lp, has_lp, math.log1p(abs(sq)), math.log1p(idx), 1.0, 1.0])
                 family = "venue_book"
                 tokens = np.array(rows, dtype=np.float32)
+            elif ekind == "Attestation":
+                vf = float(parse_exact_rat(ent["value"]))
+                anchor = float(prev_quoted_mid) if (prev_quoted_mid is not None and math.isfinite(prev_quoted_mid)) else vf
+                family = "venue_book"
+                tokens = np.array(
+                    [[0.0, math.asinh(vf), math.asinh(vf - anchor), 0.0, 0.0, -1.0, 1.0]],
+                    dtype=np.float32,
+                )
             elif ekind == "Fill":
                 pf = float(parse_exact_rat(ent["price"]))
                 sf = abs(float(parse_exact_rat(ent["qty"])))
-                dlegs = ent.get("delivered_legs") or []
+                raw_dlegs = ent.get("delivered_legs")
+                if raw_dlegs is None:
+                    legs_coord = -1.0
+                    dlegs: list[dict[str, Any]] = []
+                else:
+                    legs_coord = math.log1p(len(raw_dlegs))
+                    dlegs = list(raw_dlegs)
                 has_sp = 1.0 if ent.get("spawned_interest") is not None else 0.0
-                rows = [[1.0, 0.0, 0.0, 0.0, math.asinh(pf), math.log1p(sf), math.log1p(len(dlegs)), has_sp]]
+                has_role = 0.5 if ent.get("liquidity_role") is not None else 0.0
+                rows = [[1.0, 0.0, 0.0, 0.0, math.asinh(pf), math.log1p(sf), legs_coord, has_sp + has_role]]
                 for leg in dlegs:
                     sq = float(parse_exact_rat(leg["signed_qty"]))
                     sgn = 1.0 if sq > 0.0 else (-1.0 if sq < 0.0 else 0.0)
@@ -590,25 +709,55 @@ def extract_typed_ingress(
             tokens = np.array(rows, dtype=np.float32)
 
         elif mech == "Publisher":
-            vf = unit_quantity_f32(w["value"], w["unit"])
-            if prev_quoted_mid is not None and math.isfinite(prev_quoted_mid):
-                dv = vf - float(prev_quoted_mid)
-                rel = (dv / abs(float(prev_quoted_mid))) if abs(float(prev_quoted_mid)) > 0.0 else 0.0
-                innov_asinh = math.asinh(dv)
-                rel_asinh = math.asinh(rel)
-                has_prev = 1.0
-            else:
-                innov_asinh = 0.0
-                rel_asinh = 0.0
-                has_prev = 0.0
             has_rev = 1.0 if w.get("revises") is not None else 0.0
-            sh = unit_shape_features(w["unit"])
-            quoted_mid = vf
+            rep = w["reported"]
+            rkind = str(rep["kind"])
+            if rkind == "Number":
+                vf = unit_quantity_f32(rep["value"], rep["unit"])
+                if prev_quoted_mid is not None and math.isfinite(prev_quoted_mid):
+                    dv = vf - float(prev_quoted_mid)
+                    rel = (dv / abs(float(prev_quoted_mid))) if abs(float(prev_quoted_mid)) > 0.0 else 0.0
+                    innov_asinh = math.asinh(dv)
+                    rel_asinh = math.asinh(rel)
+                    has_prev = 1.0
+                else:
+                    innov_asinh = 0.0
+                    rel_asinh = 0.0
+                    has_prev = 0.0
+                sh = unit_shape_features(rep["unit"])
+                quoted_mid = vf
+                tokens = np.array(
+                    [math.asinh(vf), innov_asinh, rel_asinh, has_prev, has_rev, *sh],
+                    dtype=np.float32,
+                )
+            elif rkind == "Code":
+                cobj = rep["code"]
+                cur_code = (str(cobj["registry_hex"]), str(cobj["code_hex"]))
+                reported_code = cur_code
+                if prev_reported_code is not None:
+                    code_changed = 1.0 if prev_reported_code != cur_code else -1.0
+                    has_prev_code = 1.0
+                else:
+                    code_changed = 0.0
+                    has_prev_code = 0.0
+                tokens = np.array(
+                    [0.0, code_changed, 0.0, has_prev_code, has_rev, -1.0, 0.0, 0.0, 0.0, 0.0],
+                    dtype=np.float32,
+                )
+            elif rkind == "Instant":
+                at_inst = rep["at"]
+                ref_inst = valid_time if valid_time is not None else prev_instant
+                signed_tau, sigma_dt, has_ref = signed_relative_horizon_and_sigma(
+                    ref_inst, at_inst, bridges
+                )
+                step_s = max(0.0, float(int(at_inst["step_ns"])) / 1e9)
+                tokens = np.array(
+                    [signed_tau, sigma_dt, math.log1p(step_s), has_ref, has_rev, -2.0, 0.0, 0.0, 0.0, 0.0],
+                    dtype=np.float32,
+                )
+            else:
+                raise ValueError(f"Unknown Reported kind: {rkind!r}")
             family = "publisher"
-            tokens = np.array(
-                [math.asinh(vf), innov_asinh, rel_asinh, has_prev, has_rev, *sh],
-                dtype=np.float32,
-            )
 
         elif mech == "Keeper":
             ent = w["entry"]
@@ -657,7 +806,7 @@ def extract_typed_ingress(
         elif mech == "Rail":
             x = [0.0] * 16
             x[3] = 1.0
-            x[4] = math.asinh(float(parse_exact_rat(w["amount"])))
+            x[4] = math.asinh(float(parse_exact_rat(w["moved"])))
             x[5] = 1.0 if w.get("causing_act") is not None else 0.0
             family = "keeper_rail"
             tokens = np.array(x, dtype=np.float32)
@@ -712,8 +861,11 @@ def extract_typed_ingress(
             width_s = max(0.0, float(int(obs["max_offset_ns"]) - int(obs["min_offset_ns"])) / 1e9)
             rows = [[0.0, 0.0, 0.0, 1.0, -2.0, math.log1p(width_s), 0.0, 0.0]]
         elif okind == "TransportNotice":
-            is_transport_notice = True
+            disruption_flag = 1.0
             rows = [[0.0, 0.0, 0.0, 1.0, -3.0, 1.0, 0.0, 0.0]]
+        elif okind == "UndescribedFrame":
+            disruption_flag = -1.0
+            rows = [[0.0, 0.0, 0.0, 1.0, -4.0, 1.0, 0.0, 0.0]]
         else:
             raise ValueError(f"Unknown ProtocolObservation kind: {okind!r}")
         family = "corpus_parties"
@@ -870,15 +1022,22 @@ def extract_typed_ingress(
         whole_ckpts = sum(
             1
             for s in streams
-            if any(bool(c.get("licenses_whole")) for c in (s.get("licensed_checkpoints") or []))
+            if int(s.get("undescribed_frames", 0)) == 0
+            and any(bool(c.get("licenses_whole")) for c in (s.get("licensed_checkpoints") or []))
         )
         prov[5] = np.float32(attested / n_streams)
         prov[6] = np.float32(whole_ckpts / n_streams)
         prov[7] = np.float32(math.log1p(n_streams))
     prov[8] = 1.0 if assertion.get("revises") is not None else 0.0
-    prov[9] = 1.0 if is_transport_notice else 0.0
+    prov[9] = np.float32(disruption_flag)
 
-    return TypedIngressItem(family=family, tokens=tokens, prov_vec=prov, quoted_mid=quoted_mid)
+    return TypedIngressItem(
+        family=family,
+        tokens=tokens,
+        prov_vec=prov,
+        quoted_mid=quoted_mid,
+        reported_code=reported_code,
+    )
 
 
 @dataclass(frozen=True)
@@ -1082,6 +1241,7 @@ def iter_timeline_windows(
     subj_last_inst: dict[EntityKeyTuple, dict[str, Any] | None] = {}
     last_global_inst: dict[str, Any] | None = None
     subj_last_mid: dict[EntityKeyTuple, float | None] = {}
+    subj_last_code: dict[EntityKeyTuple, tuple[str, str] | None] = {}
     running_bridges: list[dict[str, Any]] = []
     window_buf: list[UniverseTimelineStep] = []
 
@@ -1157,14 +1317,16 @@ def iter_timeline_windows(
                         }
                     )
 
+            prev_inst = subj_last_inst.get(ek)
             ingress = extract_typed_ingress(
                 assertion,
                 coverage,
                 clock_bridges=running_bridges,
                 prev_quoted_mid=subj_last_mid.get(ek),
+                prev_instant=prev_inst,
+                prev_reported_code=subj_last_code.get(ek),
             )
             curr_inst = assertion.get("valid_time")
-            prev_inst = subj_last_inst.get(ek)
             tau, sigma_dt = elapsed_tau_and_sigma(prev_inst, curr_inst, running_bridges)
             tau_g, _ = elapsed_tau_and_sigma(last_global_inst, curr_inst, running_bridges)
             if curr_inst is not None:
@@ -1172,6 +1334,8 @@ def iter_timeline_windows(
                 last_global_inst = curr_inst
             if ingress.quoted_mid is not None:
                 subj_last_mid[ek] = ingress.quoted_mid
+            if ingress.reported_code is not None:
+                subj_last_code[ek] = ingress.reported_code
 
             subj_pdigs = tuple(
                 active_bindings[bk] for bk in subject_bindings.get(ek, ()) if bk in active_bindings
@@ -1274,6 +1438,7 @@ def load_permitted_dataset(
     subj_last_inst: dict[EntityKeyTuple, dict[str, Any] | None] = {}
     last_global_inst: dict[str, Any] | None = None
     subj_last_mid: dict[EntityKeyTuple, float | None] = {}
+    subj_last_code: dict[EntityKeyTuple, tuple[str, str] | None] = {}
     subj_last_bid: dict[EntityKeyTuple, float | None] = {}
     subj_last_ask: dict[EntityKeyTuple, float | None] = {}
     subj_last_kind: dict[EntityKeyTuple, str | None] = {}
@@ -1416,13 +1581,14 @@ def load_permitted_dataset(
                     elif ekind == "Fill":
                         fp = parse_exact_rat(ent["price"])
                         fq = parse_exact_rat(ent["qty"])
+                        lr = ent.get("liquidity_role")
                         subj_fills.setdefault(ek, []).append(
                             RecordedFillRecord(
                                 account_key=str(ent["account"]["code_hex"]),
                                 client_order_id=str(ent["interest"]["code_hex"]),
                                 fill_id=str(ent["trade_id"]["code_hex"]),
                                 instrument_id=entity_key_str(ek),
-                                side=str(ent["liquidity_role"]["code_hex"]),
+                                side=str(lr["code_hex"]) if lr is not None else "",
                                 fill_price=fp,
                                 fill_qty=fq,
                                 fee_charged=Fraction(0, 1),
@@ -1494,14 +1660,16 @@ def load_permitted_dataset(
                         }
                     )
 
+            prev_inst = subj_last_inst.get(ek)
             ingress = extract_typed_ingress(
                 assertion,
                 coverage,
                 clock_bridges=running_bridges,
                 prev_quoted_mid=subj_last_mid.get(ek),
+                prev_instant=prev_inst,
+                prev_reported_code=subj_last_code.get(ek),
             )
             curr_inst = assertion.get("valid_time")
-            prev_inst = subj_last_inst.get(ek)
             tau, sigma_dt = elapsed_tau_and_sigma(prev_inst, curr_inst, running_bridges)
             tau_g, _ = elapsed_tau_and_sigma(last_global_inst, curr_inst, running_bridges)
             if curr_inst is not None:
@@ -1509,6 +1677,8 @@ def load_permitted_dataset(
                 last_global_inst = curr_inst
             if ingress.quoted_mid is not None:
                 subj_last_mid[ek] = ingress.quoted_mid
+            if ingress.reported_code is not None:
+                subj_last_code[ek] = ingress.reported_code
             subj_last_kind[ek] = label_kind
 
             if materialize_timeline:
