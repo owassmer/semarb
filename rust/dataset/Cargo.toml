@@ -10,5 +10,9 @@ sha2 = "0.10"
 tape = { path = "../tape" }
 zstd = "0.14"
 
+# The tests read the export as JSON, by its grammar.
+[dev-dependencies]
+serde_json = "1"
+
 [lints]
 workspace = true

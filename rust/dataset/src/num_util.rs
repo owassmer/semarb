@@ -310,14 +310,14 @@ pub fn pos_q_to_ratio_string(q: &PosQ) -> String {
     )
 }
 
-/// Parse an unsigned base-10 decimal integer of arbitrary length into `Mag`.
-pub fn parse_mag_decimal(s: &str) -> Result<Mag, DatasetError> {
-    if s.is_empty() {
+/// The natural number these decimal digits are: one digit at least, and nothing else.
+fn mag_of_digits(digits: &[u8]) -> Result<Mag, DatasetError> {
+    if digits.is_empty() {
         return Err(DatasetError::Arithmetic("empty decimal magnitude"));
     }
     let ten = Mag::from_u64(10);
     let mut acc = Mag::zero();
-    for b in s.bytes() {
+    for &b in digits {
         if !b.is_ascii_digit() {
             return Err(DatasetError::Arithmetic("invalid decimal digit in Mag"));
         }
@@ -327,30 +327,32 @@ pub fn parse_mag_decimal(s: &str) -> Result<Mag, DatasetError> {
     Ok(acc)
 }
 
+/// A signed decimal cut at its first byte: the sign that byte is, where it is one, and the
+/// digits after it; otherwise a positive number, all of whose bytes are its digits.
+fn signed_digits(s: &str) -> (Sign, &[u8]) {
+    match s.as_bytes().split_first() {
+        Some((b'-', digits)) => (Sign::Neg, digits),
+        Some((b'+', digits)) => (Sign::Pos, digits),
+        Some(_) | None => (Sign::Pos, s.as_bytes()),
+    }
+}
+
+/// Parse an unsigned base-10 decimal integer of arbitrary length into `Mag`.
+pub fn parse_mag_decimal(s: &str) -> Result<Mag, DatasetError> {
+    mag_of_digits(s.as_bytes())
+}
+
 /// Parse a signed base-10 decimal integer of arbitrary length into `Int`.
 pub fn parse_int_decimal(s: &str) -> Result<Int, DatasetError> {
-    if let Some(rest) = s.strip_prefix('-') {
-        let mag = parse_mag_decimal(rest)?;
-        Ok(Int::of(Sign::Neg, mag))
-    } else if let Some(rest) = s.strip_prefix('+') {
-        let mag = parse_mag_decimal(rest)?;
-        Ok(Int::of(Sign::Pos, mag))
-    } else {
-        let mag = parse_mag_decimal(s)?;
-        Ok(Int::of(Sign::Pos, mag))
-    }
+    let (sign, digits) = signed_digits(s);
+    Ok(Int::of(sign, mag_of_digits(digits)?))
 }
 
 /// Parse an arbitrary-precision `"num/den"` or `"int"` rational string into `exact::num::Q`.
 pub fn parse_q_ratio(s: &str) -> Result<Q, DatasetError> {
     if let Some((num_s, den_s)) = s.split_once('/') {
-        let (sign, num_mag) = match num_s.strip_prefix('-') {
-            Some(rest) => (Sign::Neg, parse_mag_decimal(rest)?),
-            None => match num_s.strip_prefix('+') {
-                Some(rest) => (Sign::Pos, parse_mag_decimal(rest)?),
-                None => (Sign::Pos, parse_mag_decimal(num_s)?),
-            },
-        };
+        let (sign, digits) = signed_digits(num_s);
+        let num_mag = mag_of_digits(digits)?;
         let den_mag = parse_mag_decimal(den_s)?;
         let Some(pos_den) = PosMag::from_mag(den_mag) else {
             return Err(DatasetError::Arithmetic(

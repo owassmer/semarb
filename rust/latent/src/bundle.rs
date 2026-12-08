@@ -530,24 +530,19 @@ impl WeightBundle {
                 })?;
             }
             let offset_floats = weights.len();
-            if name.ends_with(".gamma") {
-                weights.extend(std::iter::repeat_n(1.0f32, len));
-            } else if name.ends_with(".b")
-                || name.ends_with(".b1")
-                || name.ends_with(".b2")
-                || name.ends_with(".bo")
-                || name.ends_with(".gb")
-                || name.ends_with(".bb")
-                || name.ends_with(".beta")
-                || name.ends_with(".log_lambda")
-                || name.ends_with(".g_log_lambda")
-            {
-                let init_v = if name.contains("log_lambda") {
-                    -1.0f32
-                } else {
-                    0.0f32
-                };
-                weights.extend(std::iter::repeat_n(init_v, len));
+            // A tensor's name is its module's parts and then its parameter, cut at each `.`.
+            let parameter: &str = match name.rsplit_once('.') {
+                Some((_, last)) => last,
+                None => &name,
+            };
+            let constant = match parameter {
+                "gamma" => Some(1.0f32),
+                "log_lambda" | "g_log_lambda" => Some(-1.0f32),
+                "b" | "b1" | "b2" | "bo" | "gb" | "bb" | "beta" => Some(0.0f32),
+                _ => None,
+            };
+            if let Some(value) = constant {
+                weights.extend(std::iter::repeat_n(value, len));
             } else {
                 let fan_in = if shape.len() >= 2 { shape[1] } else { shape[0] };
                 let scale = (1.0f32 / usize_to_f32(fan_in).max(1.0)).sqrt() * 0.5;

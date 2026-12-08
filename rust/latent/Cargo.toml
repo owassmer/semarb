@@ -5,7 +5,8 @@
 #
 # The crate graph (kernel spec, section 5): what this crate reads, it reads through `dataset`
 # and `reading`. It depends on neither the tape nor a codec, so it cannot read a record or a
-# frame. A bundle's manifest is JSON, read with `serde_json`. The tests write a tape to read.
+# frame. A bundle's manifest and its parity probe are JSON, read with `serde_json`. The tests
+# write a tape to read.
 [package]
 name = "latent"
 version.workspace = true
@@ -20,7 +21,6 @@ serde_json = "1"
 sha2 = "0.10"
 
 [dev-dependencies]
-codec = { path = "../codec" }
 tape = { path = "../tape" }
 
 [lints]

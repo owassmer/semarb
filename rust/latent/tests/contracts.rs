@@ -24,7 +24,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-use codec::json::{parse_value, JsonValue};
 use dataset::clock::{precision_ms, precision_ns, ClockBridge, ClockId, ClockInstant};
 use dataset::coverage::CoverageClaimId;
 use dataset::evaluator::{
@@ -59,7 +58,7 @@ use latent::engine::{BoundSemanticBlocks, LatentEngine, SemanticBlockExtractor, 
 use latent::gate::{
     verify_gate_step_10_on_engine, EngineGateScenario, GateStep10Thresholds, GaugeTimelinePair,
 };
-use latent::math::{exact_q_to_f32, f64_to_fixed_i128, l2_distance};
+use latent::math::{exact_q_to_f32, f64_to_f32_checked, f64_to_fixed_i128, l2_distance};
 use latent::query::{
     CheckedAnswerEnclosure, CheckedExactAnswer, CheckerVerdict, DeskMove, DiscoveryTrigger,
     GovernedAnswer, LatentAnswer, LatentQuery, ProposalKind, SemanticLabelCandidate,
@@ -1617,28 +1616,29 @@ fn verify_exported_mlx_bundle_parity_if_present() {
     }
 
     let probe_bytes = fs::read(&probe_path).expect("read parity_probe.json");
-    let root = parse_value(&probe_bytes).expect("parse parity_probe.json");
-    let JsonValue::Object(obj) = root else {
+    let root: serde_json::Value =
+        serde_json::from_slice(&probe_bytes).expect("parse parity_probe.json");
+    let serde_json::Value::Object(obj) = root else {
         panic!("parity_probe.json root must be object");
     };
+    // Each number of the probe is read as the f64 its decimal is, then rounded to f32.
+    let as_f32 = |v: &serde_json::Value, key: &str| -> f32 {
+        let Some(wide) = v.as_f64() else {
+            panic!("expected number in {key}");
+        };
+        f64_to_f32_checked(wide).expect("f32")
+    };
     let read_f32_vec = |key: &str| -> Vec<f32> {
-        let Some(JsonValue::Array(arr)) = obj.get(key) else {
+        let Some(serde_json::Value::Array(arr)) = obj.get(key) else {
             panic!("missing or non-array {key}");
         };
-        arr.iter()
-            .map(|v| {
-                let JsonValue::Number(n) = v else {
-                    panic!("expected number in {key}");
-                };
-                n.raw_token().parse::<f32>().expect("f32")
-            })
-            .collect()
+        arr.iter().map(|v| as_f32(v, key)).collect()
     };
     let read_f32 = |key: &str| -> f32 {
-        let Some(JsonValue::Number(n)) = obj.get(key) else {
-            panic!("missing or non-number {key}");
+        let Some(value) = obj.get(key) else {
+            panic!("missing {key}");
         };
-        n.raw_token().parse::<f32>().expect("f32")
+        as_f32(value, key)
     };
 
     let probe_block = read_f32_vec("semantic_block");
@@ -1649,22 +1649,17 @@ fn verify_exported_mlx_bundle_parity_if_present() {
     let exp_sem_probs = read_f32_vec("expected_sem_probs");
     let exp_time_secs = read_f32("expected_time_horizon_secs");
     let exp_film = read_f32_vec("expected_film_world_payouts");
-    let Some(JsonValue::Array(label_rows)) = obj.get("semantic_label_blocks") else {
+    let Some(serde_json::Value::Array(label_rows)) = obj.get("semantic_label_blocks") else {
         panic!("missing semantic_label_blocks array");
     };
     let label_blocks: Vec<Vec<f32>> = label_rows
         .iter()
         .map(|row| {
-            let JsonValue::Array(vals) = row else {
+            let serde_json::Value::Array(vals) = row else {
                 panic!("expected array in semantic_label_blocks");
             };
             vals.iter()
-                .map(|v| {
-                    let JsonValue::Number(n) = v else {
-                        panic!("expected f32 in semantic_label_blocks");
-                    };
-                    n.raw_token().parse::<f32>().expect("f32")
-                })
+                .map(|v| as_f32(v, "semantic_label_blocks"))
                 .collect()
         })
         .collect();

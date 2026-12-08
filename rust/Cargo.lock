@@ -218,6 +218,7 @@ name = "dataset"
 version = "0.0.0"
 dependencies = [
  "exact",
+ "serde_json",
  "sha2 0.10.9",
  "tape",
  "zstd",
@@ -374,7 +375,6 @@ dependencies = [
 name = "latent"
 version = "0.0.0"
 dependencies = [
- "codec",
  "dataset",
  "exact",
  "reading",
@@ -543,7 +543,6 @@ dependencies = [
 name = "reading"
 version = "0.0.0"
 dependencies = [
- "codec",
  "dataset",
  "exact",
  "sha2 0.10.9",

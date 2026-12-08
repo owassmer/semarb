@@ -671,7 +671,7 @@ fn arbitrary_precision_512bit_q_hashing_and_zero_overflow() {
     .expect("wide den > 0");
     let big_q = Q::from_ratio(Sign::Neg, wide_num, wide_den);
     let ratio_s = q_to_ratio_string(&big_q);
-    assert!(ratio_s.starts_with('-'));
+    assert!(ratio_s.as_bytes().first() == Some(&b'-'));
     let parsed = parse_q_ratio(&ratio_s).expect("round-trip parse");
     assert_q_eq(&parsed, &big_q);
 
@@ -850,7 +850,8 @@ fn permitted_release_cut_factoring_existence_leak_and_zstd_streaming_roundtrip()
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 4);
     for line in &lines {
-        assert!(line.contains("\"schema\":\"semarb-permitted-v5\""));
+        let read: serde_json::Value = serde_json::from_str(line).expect("a line is JSON");
+        assert_eq!(read.get("schema"), Some(&json_text("semarb-permitted-v5")));
     }
 
     // Existence-leak invariance control: tape with ONLY [r0, r1] vs tape with [r0, r1, r2(barred)]
@@ -1697,49 +1698,110 @@ fn entries_the_kernel_made_go_through_the_tape_the_fold_and_the_export() {
     // can stand: not said (`null`) and said to be none (`[]`).
     let raw_jsonl = zstd::stream::decode_all(Cursor::new(&zst_buf)).expect("decode zst");
     let jsonl_str = std::str::from_utf8(&raw_jsonl).expect("utf8");
-    for needle in [
-        "\"mechanism\":\"Publisher\"",
-        "\"reported\":{\"kind\":\"Number\"",
-        "\"reported\":{\"kind\":\"Code\"",
-        "\"reported\":{\"kind\":\"Instant\"",
-        "\"mechanism\":\"Power\"",
-        "\"kind\":\"Fix\"",
-        "\"kind\":\"Halt\"",
-        "\"kind\":\"Bust\"",
-        "\"kind\":\"Amend\"",
-        "\"kind\":\"Terminate\"",
-        "\"kind\":\"Flag\",\"value\":true",
-        "\"mechanism\":\"Venue\"",
-        "\"kind\":\"BookSnapshot\"",
-        "\"kind\":\"LevelNow\"",
-        "\"kind\":\"LevelChange\"",
-        "\"kind\":\"RowInserted\"",
-        "\"kind\":\"RowUpdated\"",
-        "\"kind\":\"RowDeleted\"",
-        "\"kind\":\"Trade\"",
-        "\"kind\":\"Fill\"",
-        "\"kind\":\"InterestStep\"",
-        "\"kind\":\"Refusal\"",
-        "\"kind\":\"ListingTerms\"",
-        "\"kind\":\"Attestation\"",
-        "\"mechanism\":\"Keeper\"",
-        "\"kind\":\"Posting\"",
-        "\"mechanism\":\"Issuer\"",
-        "\"kind\":\"VersionIssued\"",
-        "\"kind\":\"Withdrawn\"",
-        "\"mechanism\":\"Parties\"",
-        "\"kind\":\"RoleAssigned\"",
-        "\"kind\":\"Ended\"",
-        "\"kind\":\"UndescribedFrame\"",
-        "\"legs\":null",
-        "\"legs\":[]",
-        "\"updated_legs\":null",
+    let read: Vec<serde_json::Value> = jsonl_str
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a line is JSON"))
+        .collect();
+    let mut objects: Vec<&serde_json::Map<String, serde_json::Value>> = Vec::new();
+    for line in &read {
+        objects_in(line, &mut objects);
+    }
+    let holds = |key: &str, value: &serde_json::Value| {
+        objects.iter().any(|object| object.get(key) == Some(value))
+    };
+    for (key, named) in [
+        ("mechanism", "Publisher"),
+        ("mechanism", "Power"),
+        ("mechanism", "Venue"),
+        ("mechanism", "Keeper"),
+        ("mechanism", "Issuer"),
+        ("mechanism", "Parties"),
+        ("kind", "Fix"),
+        ("kind", "Halt"),
+        ("kind", "Bust"),
+        ("kind", "Amend"),
+        ("kind", "Terminate"),
+        ("kind", "BookSnapshot"),
+        ("kind", "LevelNow"),
+        ("kind", "LevelChange"),
+        ("kind", "RowInserted"),
+        ("kind", "RowUpdated"),
+        ("kind", "RowDeleted"),
+        ("kind", "Trade"),
+        ("kind", "Fill"),
+        ("kind", "InterestStep"),
+        ("kind", "Refusal"),
+        ("kind", "ListingTerms"),
+        ("kind", "Attestation"),
+        ("kind", "Posting"),
+        ("kind", "VersionIssued"),
+        ("kind", "Withdrawn"),
+        ("kind", "RoleAssigned"),
+        ("kind", "Ended"),
+        ("kind", "UndescribedFrame"),
     ] {
         assert!(
-            jsonl_str.contains(needle),
-            "the export does not hold: {needle}"
+            holds(key, &json_text(named)),
+            "the export holds no `{key}` of `{named}`"
         );
     }
+    for reported in ["Number", "Code", "Instant"] {
+        assert!(
+            objects.iter().any(
+                |object| object.get("reported").and_then(|what| what.get("kind"))
+                    == Some(&json_text(reported))
+            ),
+            "the export holds no report of a {reported}"
+        );
+    }
+    assert!(
+        objects
+            .iter()
+            .any(|object| object.get("kind") == Some(&json_text("Flag"))
+                && object.get("value") == Some(&serde_json::Value::Bool(true))),
+        "the export holds no flag that is true"
+    );
+    assert!(
+        holds("legs", &serde_json::Value::Null),
+        "the export holds no legs not said"
+    );
+    assert!(
+        holds("legs", &serde_json::Value::Array(Vec::new())),
+        "the export holds no legs said to be none"
+    );
+    assert!(
+        holds("updated_legs", &serde_json::Value::Null),
+        "the export holds no amendment whose legs are not said"
+    );
 
     let _ = std::fs::remove_dir_all(&tape_dir);
+}
+
+/// A JSON string.
+fn json_text(text: &str) -> serde_json::Value {
+    serde_json::Value::String(text.to_owned())
+}
+
+/// Every object of a JSON value: the value itself where it is one, and each object in it.
+fn objects_in<'a>(
+    value: &'a serde_json::Value,
+    found: &mut Vec<&'a serde_json::Map<String, serde_json::Value>>,
+) {
+    match value {
+        serde_json::Value::Object(members) => {
+            found.push(members);
+            for member in members.values() {
+                objects_in(member, found);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                objects_in(item, found);
+            }
+        }
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => {}
+    }
 }

@@ -102,14 +102,20 @@ fn payload_store_lossless_unitizer_and_148_real_kalshi_rule_variants() {
     let mut variants: Vec<(String, String)> = Vec::new();
     let mut current_key: Option<String> = None;
     let mut current_body = String::new();
+    // A line of the file is cut at its whitespace: a basket's heading is `=== [...]`, and one of
+    // its rule's variants begins `-- Variant`.
     for line in raw_text.lines() {
-        if line.starts_with("=== [") || line.starts_with("  -- Variant ") {
+        let mut words = line.split_whitespace();
+        let (first, second) = (words.next(), words.next());
+        let is_heading = first == Some("===");
+        let is_variant = first == Some("--") && second == Some("Variant");
+        if is_heading || is_variant {
             if let Some(k) = current_key.take() {
                 if !current_body.trim().is_empty() {
                     variants.push((k, std::mem::take(&mut current_body)));
                 }
             }
-            if line.starts_with("  -- Variant ") {
+            if is_variant {
                 current_key = Some(line.trim().to_owned());
             }
         } else if current_key.is_some() {
