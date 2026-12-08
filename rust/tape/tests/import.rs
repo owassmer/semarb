@@ -165,6 +165,21 @@ fn brief(record: &Record) -> String {
     }
 }
 
+/// Whether a record is a statement on one of the import's own two channels.
+fn is_of_the_import(record: &Record) -> bool {
+    matches!(&record.what, What::Stated { channel, .. } if channel == IMPORTING || channel == IMPORTED)
+}
+
+/// Whether a record is a statement the imported writer made of its own: one on a channel that
+/// is neither the import's nor the availability markers'.
+fn is_a_note(record: &Record) -> bool {
+    matches!(
+        &record.what,
+        What::Stated { channel, .. }
+            if channel != IMPORTING && channel != IMPORTED && channel != AVAILABLE
+    )
+}
+
 fn briefs(tape: &Path) -> Vec<String> {
     records(tape).iter().map(brief).collect()
 }
@@ -460,8 +475,8 @@ fn many_connections_under_one_channel_are_one_stream_and_the_recorder_s_own_word
     assert_eq!(frames, 5);
     let notes: Vec<String> = all
         .iter()
+        .filter(|record| is_a_note(record))
         .map(brief)
-        .filter(|brief| brief.contains(" stated "))
         .collect();
     assert_eq!(
         notes,
@@ -527,8 +542,9 @@ fn a_host_that_sleeps_and_boots_again_keeps_its_order_and_its_boots_are_stated()
     let all = records(&tape);
     let frames: Vec<String> = all
         .iter()
+        .filter(|record| !is_of_the_import(record))
         .map(brief)
-        .filter(|brief| !brief.contains("import") && brief != "stopped" && brief != "began 1")
+        .filter(|brief| brief != "stopped" && brief != "began 1")
         .collect();
     assert_eq!(
         frames,
@@ -724,7 +740,9 @@ fn a_file_stated_as_begun_is_gone_on_with_and_not_begun_again() {
             "10 stated ws/a:connected wss://a",
         ]
     );
-    let stated = said.iter().filter(|brief| brief.starts_with("importing"));
+    let stated = all.iter().filter(
+        |record| matches!(&record.what, What::Stated { channel, .. } if channel == IMPORTING),
+    );
     assert_eq!(stated.count(), 1, "{said:?}");
     // The lines are the writer's that the statement named, and the importer found stopped is
     // the one that was killed.

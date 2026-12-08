@@ -132,7 +132,11 @@ fn a_segment_still_being_written_reads_to_its_last_whole_line_and_says_it_is_ope
         seen.header.keeps.keys().collect::<Vec<_>>(),
         ["polymarket-us/ws/private:rfq"]
     );
-    assert!(seen.header.keeps["polymarket-us/ws/private:rfq"].contains("\"one_in\": 20"));
+    // The recorder wrote the rule as a JSON object, and it is read as one.
+    let rule: serde_json::Value =
+        serde_json::from_str(&seen.header.keeps["polymarket-us/ws/private:rfq"])
+            .expect("the keep rule is JSON");
+    assert_eq!(rule["one_in"], 20);
     assert_eq!(seen.records.len(), 2998);
     assert_eq!(seen.markers, 1);
     assert_eq!(

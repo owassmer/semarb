@@ -78,8 +78,11 @@ pub const OWN: &str = "desk";
 /// a segment's: the recorder names a segment `records-<nanoseconds>.jsonl.zst`, the nanoseconds
 /// in decimal digits.
 pub fn begun(name: &str) -> Option<u64> {
-    let digits = name.strip_prefix("records-")?.strip_suffix(".jsonl.zst")?;
-    if digits.is_empty() {
+    // The name is cut at its first hyphen, and what follows at its first period: the word
+    // before the hyphen, the digits, and the extension, each compared whole.
+    let (word, rest) = name.split_once('-')?;
+    let (digits, extension) = rest.split_once('.')?;
+    if word != "records" || extension != "jsonl.zst" || digits.is_empty() {
         return None;
     }
     let mut instant = 0u64;

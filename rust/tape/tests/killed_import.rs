@@ -1,10 +1,11 @@
 //! An import killed in the middle of its work is gone on with by the next, and every line of
 //! every file is then on the tape once.
 //!
-//! This program writes three segments of JSON lines, then starts itself again as an import of
-//! them and kills it once the tape has grown, wherever it then is, again and again until an
-//! import ends by itself. After each kill the tape reads, and every file wholly on it holds to
-//! its digest. It exits 0 if the claim held.
+//! This test writes three segments of JSON lines, then starts its own program again as an
+//! import of them and kills it once the tape has grown, wherever it then is, again and again
+//! until an import ends by itself. After each kill the tape reads, and every file wholly on it
+//! holds to its digest. Which test a run of the program is, is the harness's to say: the import
+//! is this same test, named whole, with the files and the tape given in its environment.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -20,30 +21,20 @@ use tape::import::{self, Imported, Importing, IMPORTED, IMPORTING};
 use tape::jsonl;
 use tape::record::{Digest, Identity, Record, Run, RunId, Stamp, What};
 
-/// What this program is called as a test, for a filter that names it.
+/// This test's name, by which it starts itself again.
 const NAME: &str = "an_import_that_is_killed_is_gone_on_with_and_every_file_holds";
-/// The word that starts it as the import to be killed.
-const IMPORT: &str = "--import-until-killed";
+/// The environment variables that name the files and the tape of the import to be killed. A run
+/// of this test with both set is that import.
+const SOURCE: &str = "SEMARB_TAPE_IMPORT_UNTIL_KILLED_SOURCE";
+const TAPE: &str = "SEMARB_TAPE_IMPORT_UNTIL_KILLED_TAPE";
 
-fn main() {
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
-    if let [role, source, tape] = arguments.as_slice() {
-        if role == IMPORT {
-            import(Path::new(source), Path::new(tape)).unwrap();
-            return;
-        }
-    }
-    // A test harness is given the names to run. This is one test, and runs when no name is
-    // given or one given is part of its own.
-    let filters: Vec<&String> = arguments
-        .iter()
-        .filter(|argument| !argument.starts_with("--"))
-        .collect();
-    if !filters.is_empty() && !filters.iter().any(|filter| NAME.contains(filter.as_str())) {
+#[test]
+fn an_import_that_is_killed_is_gone_on_with_and_every_file_holds() {
+    if let (Some(source), Some(tape)) = (std::env::var_os(SOURCE), std::env::var_os(TAPE)) {
+        import(Path::new(&source), Path::new(&tape)).unwrap();
         return;
     }
     kill_imports();
-    println!("{NAME}: held");
 }
 
 fn import(source: &Path, tape: &Path) -> Result<import::Report, import::Error> {
@@ -143,9 +134,9 @@ fn kill_imports() {
         assert!(kills < 200, "no import ends");
         let before = tape_bytes(&tape);
         let mut child = Command::new(std::env::current_exe().unwrap())
-            .arg(IMPORT)
-            .arg(&source)
-            .arg(&tape)
+            .args(["--exact", NAME])
+            .env(SOURCE, &source)
+            .env(TAPE, &tape)
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()

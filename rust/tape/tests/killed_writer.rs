@@ -1,9 +1,10 @@
 //! A writer killed in the middle of its work has on its tape everything it said was synced, and
 //! the writer after it goes on from there and says the one before it has stopped.
 //!
-//! This program starts itself again as a writer that states numbers and says what is synced,
-//! reads what it says for a while, and kills it wherever it then is: twelve writers, one after
-//! another, over one tape. It exits 0 if the claim held of each.
+//! This test starts its own program again as a writer that states numbers and says what is
+//! synced, reads what it says for a while, and kills it wherever it then is: twelve writers, one
+//! after another, over one tape. Which test a run of the program is, is the harness's to say:
+//! the writer is this same test, named whole, with the tape to write given in its environment.
 
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -16,29 +17,18 @@ use tape::directory::{End, Next, Reader};
 use tape::receipt::{self, Clock, Settings};
 use tape::record::{Digest, Identity, Record, Run, RunId, Stamp, What};
 
-/// What this program is called as a test, for a filter that names it.
+/// This test's name, by which it starts itself again.
 const NAME: &str = "a_killed_writer_has_on_its_tape_everything_it_said_was_synced";
-/// The word that starts it as the writer to be killed.
-const WRITER: &str = "--write-until-killed";
+/// The environment variable that names the tape of the writer to be killed. A run of this test
+/// with it set is that writer.
+const WRITER: &str = "SEMARB_TAPE_WRITE_UNTIL_KILLED";
 
-fn main() {
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
-    if let [role, directory] = arguments.as_slice() {
-        if role == WRITER {
-            write_until_killed(Path::new(directory));
-        }
-    }
-    // A test harness is given the names to run. This is one test, and runs when no name is
-    // given or one given is part of its own.
-    let filters: Vec<&String> = arguments
-        .iter()
-        .filter(|argument| !argument.starts_with("--"))
-        .collect();
-    if !filters.is_empty() && !filters.iter().any(|filter| NAME.contains(filter.as_str())) {
-        return;
+#[test]
+fn a_killed_writer_has_on_its_tape_everything_it_said_was_synced() {
+    if let Some(directory) = std::env::var_os(WRITER) {
+        write_until_killed(Path::new(&directory));
     }
     kill_twelve_writers();
-    println!("{NAME}: held");
 }
 
 fn clock() -> Clock {
@@ -108,9 +98,10 @@ fn kill_twelve_writers() {
     }
     let mut total = 0;
     for round in 0..12u64 {
+        // The harness runs the one test of this name, and lets what it prints through.
         let mut child = Command::new(std::env::current_exe().unwrap())
-            .arg(WRITER)
-            .arg(&directory)
+            .args(["--exact", NAME, "--nocapture"])
+            .env(WRITER, &directory)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -124,7 +115,8 @@ fn kill_twelve_writers() {
             let Some(Ok(line)) = lines.next() else {
                 break;
             };
-            if let Some(count) = line.strip_prefix("synced ") {
+            // A line of the writer's is a word, a space, and a number.
+            if let Some(("synced", count)) = line.split_once(' ') {
                 said = Some(count.parse::<u64>().unwrap());
                 heard += 1;
             }

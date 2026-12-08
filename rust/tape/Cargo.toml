@@ -16,16 +16,5 @@ serde_json = "1"
 sha2 = "0.11"
 zstd = "0.14"
 
-# A writer killed in the middle of its work, and an import killed in the middle of its. Each is
-# a program that starts itself again as the process to be killed, so neither is a test of the
-# harness's: it runs, and exits 0 if what it claims held.
-[[test]]
-name = "killed_writer"
-harness = false
-
-[[test]]
-name = "killed_import"
-harness = false
-
 [lints]
 workspace = true

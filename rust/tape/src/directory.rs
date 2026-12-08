@@ -125,11 +125,16 @@ pub fn segments(directory: &Path) -> io::Result<Vec<(Seq, PathBuf)>> {
     let mut found = Vec::new();
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
+        // A segment's name is twenty digits, a period, and `tape`: it is cut at its period, and
+        // each part is compared whole.
         let name = entry.file_name();
-        let Some(digits) = name.to_str().and_then(|name| name.strip_suffix(".tape")) else {
+        let Some((digits, extension)) = name.to_str().and_then(|name| name.split_once('.')) else {
             continue;
         };
-        if digits.len() != 20 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        if extension != "tape"
+            || digits.len() != 20
+            || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        {
             continue;
         }
         // Twenty digits that are over 2^64 - 1 number no record.
