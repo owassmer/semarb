@@ -277,6 +277,49 @@ fn following_a_tape_as_it_is_written_reaches_what_reading_it_whole_reaches() {
     fs::remove_dir_all(&directory).unwrap();
 }
 
+/// The desk as a program counts a tape as the desk reads it: the same records, every one filed
+/// once, and the learned state stepped as often, under the catalog the desk reads.
+#[test]
+fn the_program_counts_a_tape_as_the_desk_reads_it() {
+    let directory = scratch("program");
+    let clock = clock();
+    let (tape, _) = receipt::open(&directory, &settings(), run(), clock.clone()).unwrap();
+    let receipt = tape.receipt();
+    for round in 0..2 {
+        an_exchange(&receipt, &clock, round);
+    }
+    tape.close().unwrap();
+    let read = replayed(&directory, &catalog());
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_desk"))
+        .arg("count")
+        .arg(&directory)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let printed = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = printed.lines().collect();
+    let count = read.count();
+    let records = format!(
+        "records: {}, filed once each: {}, marks: {}",
+        count.records,
+        count.filed(),
+        count.marks
+    );
+    assert_eq!(lines.get(1).copied(), Some(records.as_str()), "{printed}");
+    let last = format!(
+        "taken already: {}, acts expired: {}, learned state stepped: {}",
+        count.not_after,
+        count.expired,
+        read.stepped()
+    );
+    assert_eq!(lines.last().copied(), Some(last.as_str()), "{printed}");
+    fs::remove_dir_all(&directory).unwrap();
+}
+
 /// Where only time moves the view, live and replay reach one cut with one answer. On the tape the
 /// desk follows, one act's deadline is proved over by the tape's statement of a hold, a record
 /// that is no frame, and another's by the beginning of a run on a later boot of the host. At each
