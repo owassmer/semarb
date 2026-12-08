@@ -2,8 +2,11 @@
 //!
 //! - `desk count <tape>` reads the tape through the desk's fold to where it stands now and prints
 //!   what every record came to.
-//! - `desk follow <tape>` follows the tape as it is written, printing that each time it has grown,
-//!   until its writer closes it.
+//! - `desk follow <tape>` follows the tape as it is written, printing that each time it has grown
+//!   or where it stands has changed, until it is stopped. A tape whose writers have all stopped
+//!   is taken up again by the next one (the custodian's next run), and a writer that has taken a
+//!   tape may not yet have written its beginning, so nothing the tape holds says it is finished,
+//!   and following never ends on its own.
 //!
 //! The catalog it reads by is the one the desk reads, `rows/compiled/full.json`, as it stood when
 //! the program was built: a count is made under the catalog of the commit that built it. The
@@ -167,7 +170,7 @@ fn count(tape: &Path) -> ExitCode {
     }
 }
 
-/// Follow the tape as it is written, until its writer closes it.
+/// Follow the tape as it is written, until the program is stopped.
 fn follow(tape: &Path) -> ExitCode {
     let mut desk = match desk_at(tape) {
         Ok(desk) => desk,
@@ -180,14 +183,10 @@ fn follow(tape: &Path) -> ExitCode {
     loop {
         match desk.catch_up() {
             Ok(end) => {
-                let records = desk.count().records;
-                let closed = matches!(end, End::Closed(_));
-                if closed || printed != Some(records) {
+                let now = (desk.count().records, end);
+                if printed != Some(now) {
                     print(tape, &desk, &end);
-                    printed = Some(records);
-                }
-                if closed {
-                    return ExitCode::SUCCESS;
+                    printed = Some(now);
                 }
                 std::thread::sleep(WAIT);
             }

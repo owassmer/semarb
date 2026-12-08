@@ -2,9 +2,13 @@
 //! whole reaches.
 
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
+use std::thread;
 use std::time::Duration;
 
 use codec::rows_description::LoadedCatalog;
@@ -21,9 +25,9 @@ use intake::door::{INSTRUCTS_ON, SENDS_ON};
 use intake::fold::Fold;
 use intake::statement;
 use latent::Latent;
-use tape::directory::End;
+use tape::directory::{End, Next, Reader};
 use tape::receipt::{self, Clock, Held, Receipt, Settings, HELD};
-use tape::record::{Digest, Frame, Run, Stamp, Why};
+use tape::record::{Cut, Digest, Frame, Run, Stamp, Why};
 
 /// A directory of this test's own, empty.
 fn scratch(name: &str) -> PathBuf {
@@ -320,16 +324,84 @@ fn the_program_counts_a_tape_as_the_desk_reads_it() {
     fs::remove_dir_all(&directory).unwrap();
 }
 
-/// The desk as a program follows a tape whose writer fills a segment and then waits before it
-/// writes on: it stays with the tape for as long as the writer is live, and when the writer writes
-/// on and stops, its last report is of the whole tape, closed where the writer closed it, counted
-/// as the desk reading the tape whole counts it. (Kilo found the program stopping at a full
-/// segment's end, which the reader called a closed tape.)
+/// The program's next report: its lines, from the tape's to the one that says what it took.
+fn next_report(lines: &Receiver<String>) -> Vec<String> {
+    let mut report = Vec::new();
+    loop {
+        let line = lines
+            .recv_timeout(Duration::from_secs(300))
+            .expect("the program reports the tape it follows");
+        let last = line.split_once(": ").map(|(head, _)| head) == Some("taken already");
+        report.push(line);
+        if last {
+            return report;
+        }
+    }
+}
+
+/// The program's first report of the tape standing so, passing over the reports before it.
+fn report_where(lines: &Receiver<String>, directory: &Path, end: End) -> Vec<String> {
+    let opening = format!("tape: {} ({end:?})", directory.display());
+    loop {
+        let report = next_report(lines);
+        if report.first() == Some(&opening) {
+            return report;
+        }
+    }
+}
+
+/// Where a reader of the tape is told the tape stands now.
+fn stands(directory: &Path) -> End {
+    let mut reader = Reader::open(directory);
+    loop {
+        match reader.next_item().unwrap() {
+            Next::End(end) => return end,
+            Next::Record(_) | Next::Marked { .. } => {}
+        }
+    }
+}
+
+/// The program is still following after five of its waits.
+fn still_following(following: &mut Child, after: &str) {
+    thread::sleep(Duration::from_millis(1_000));
+    assert!(
+        following.try_wait().unwrap().is_none(),
+        "the program stopped following {after}"
+    );
+}
+
+/// The desk as a program follows a tape however its writers come and go, and never stops on its
+/// own: it follows a directory no writer has taken yet, a writer that fills a segment and waits
+/// before it writes on, that writer's stop, and the next writer, which takes the tape up after it,
+/// reporting each time the tape has grown or where it stands has changed. Its report of the tape
+/// where the second writer stopped is the tape as the desk reading it whole counts it. (Kilo found
+/// the program stopping at a full segment's end, and at a tape whose writer had taken it and not
+/// yet written its beginning: where the tape stood was taken for the end of the tape.)
 #[test]
-fn the_program_follows_a_writer_that_waits_between_two_segments() {
-    let directory = scratch("follow-full-segment");
+fn the_program_follows_a_tape_however_its_writers_come_and_go() {
+    let directory = scratch("follow-writers");
+    fs::create_dir_all(&directory).unwrap();
     let clock = clock();
-    // Every mark closes the segment it ends, and the writer's next record begins the next one.
+    let mut following = Command::new(env!("CARGO_BIN_EXE_desk"))
+        .arg("follow")
+        .arg(&directory)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let stdout = following.stdout.take().unwrap();
+    let (lines_out, lines) = mpsc::channel();
+    let reading = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if lines_out.send(line.unwrap()).is_err() {
+                return;
+            }
+        }
+    });
+    // No writer has taken the directory: nothing is on the tape, and nothing says it is finished.
+    report_where(&lines, &directory, End::Closed(Cut::empty()));
+    still_following(&mut following, "at a directory no writer has taken");
+    // A writer takes it, fills a segment (every mark closes the segment it ends) and waits.
     let full = Settings {
         segment_bytes: 1,
         ..settings()
@@ -338,74 +410,39 @@ fn the_program_follows_a_writer_that_waits_between_two_segments() {
     let receipt = tape.receipt();
     an_exchange(&receipt, &clock, 0);
     receipt.sync().unwrap();
-    let mut following = std::process::Command::new(env!("CARGO_BIN_EXE_desk"))
-        .arg("follow")
-        .arg(&directory)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit())
-        .spawn()
-        .unwrap();
-    let stdout = following.stdout.take().unwrap();
-    let (lines_out, lines_in) = std::sync::mpsc::channel();
-    let reading = std::thread::spawn(move || {
-        for line in std::io::BufRead::lines(std::io::BufReader::new(stdout)) {
-            if lines_out.send(line.unwrap()).is_err() {
-                return;
-            }
-        }
-    });
-    // The program has read to the full segment's end once it has printed its first report, whose
-    // last line says what it took.
-    let mut printed = Vec::new();
-    loop {
-        let line = lines_in
-            .recv_timeout(Duration::from_secs(300))
-            .expect("the program reports the tape it follows");
-        let reported = line.split_once(": ").map(|(head, _)| head) == Some("taken already");
-        printed.push(line);
-        if reported {
-            break;
-        }
-    }
-    // The writer waits between two segments for five of the program's waits.
-    std::thread::sleep(Duration::from_millis(1_000));
-    assert!(
-        following.try_wait().unwrap().is_none(),
-        "the program stopped following while the tape's writer was live: {printed:#?}"
-    );
+    let sealed = stands(&directory);
+    assert!(matches!(sealed, End::Open(Some(_))), "{sealed:?}");
+    report_where(&lines, &directory, sealed);
+    still_following(&mut following, "at a full segment's end, its writer live");
+    // The writer writes on and stops.
     an_exchange(&receipt, &clock, 1);
-    let closed = tape.close().unwrap();
-    let status = following.wait().unwrap();
+    let first = tape.close().unwrap();
+    report_where(&lines, &directory, End::Closed(first));
+    still_following(&mut following, "at its writer's stop");
+    // The next writer takes the tape up, writes and stops.
+    let (tape, _) = receipt::open(&directory, &full, run(), clock.clone()).unwrap();
+    an_exchange(&tape.receipt(), &clock, 2);
+    let second = tape.close().unwrap();
+    let report = report_where(&lines, &directory, End::Closed(second));
+    following.kill().unwrap();
+    following.wait().unwrap();
     reading.join().unwrap();
-    printed.extend(lines_in.try_iter());
-    assert!(status.success(), "{printed:#?}");
     let read = replayed(&directory, &catalog());
     let count = read.count();
-    let lines: Vec<&str> = printed.iter().map(String::as_str).collect();
-    let printed = printed.join("\n");
-    let tape_closed = format!("tape: {} ({:?})", directory.display(), End::Closed(closed));
-    let last_report = lines
-        .iter()
-        .rposition(|line| *line == tape_closed)
-        .expect("the program's last report is of the tape, closed");
     let records = format!(
         "records: {}, filed once each: {}, marks: {}",
         count.records,
         count.filed(),
         count.marks
     );
-    assert_eq!(
-        lines.get(last_report + 1).copied(),
-        Some(records.as_str()),
-        "{printed}"
-    );
-    let last = format!(
+    assert_eq!(report.get(1), Some(&records), "{report:#?}");
+    let took = format!(
         "taken already: {}, acts expired: {}, learned state stepped: {}",
         count.not_after,
         count.expired,
         read.stepped()
     );
-    assert_eq!(lines.last().copied(), Some(last.as_str()), "{printed}");
+    assert_eq!(report.last(), Some(&took), "{report:#?}");
     fs::remove_dir_all(&directory).unwrap();
 }
 

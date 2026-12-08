@@ -512,8 +512,9 @@ enum Item<A> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
     /// Its last writer said it stopped, at this cut, and no segment follows: no writer is live
-    /// there, so nothing more is written. A tape with no segment stops so at the cut before any
-    /// record.
+    /// there. Nothing more is written until another writer takes the tape up, which any may, so
+    /// this says where the tape stands and not that it is finished. A tape with no segment stops
+    /// so at the cut before any record.
     Closed(Cut),
     /// Its writer is still writing, or stopped without closing. The cut of the last mark the
     /// reader has passed, if it has passed one or the tape has no record before it.
