@@ -43,8 +43,16 @@ publish = false
 overflow-checks = true
 codegen-units = 1
 
+# What the tests build in. Every crate of the workspace keeps its line tables, so a panic's
+# backtrace names the file and line, and no dependency keeps any debug information: nothing here
+# runs a debugger, and on macOS full debug information also keeps every object file of a library
+# beside the library itself, which doubled the largest dependency's share of a build.
 [profile.dev]
 overflow-checks = true
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 # For every crate but `exact`, which states its own, stricter table. What these crates may not
 # call is in `clippy.toml` beside this file.
