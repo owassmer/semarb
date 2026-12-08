@@ -468,9 +468,7 @@ impl KalshiWsV2Projector {
             }
             Some("orderbook_delta") => {
                 let Some(use_yes_price) = self.use_yes_price else {
-                    return Err(
-                        "Kalshi orderbook_delta requires explicit use_yes_price".to_owned()
-                    );
+                    return Err("Kalshi orderbook_delta requires explicit use_yes_price".to_owned());
                 };
                 Ok(kalshi_ws_v2::ChannelSpec::OrderbookDelta {
                     market_tickers: subjects.to_vec(),

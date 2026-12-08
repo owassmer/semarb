@@ -1456,7 +1456,9 @@ fn measure_catalog_fidelity_on_fixtures_and_tapes() {
                                                     .or_insert(0) += 1;
                                                 continue;
                                             };
-                                            if catalog.received_channel(&origin, &canon_ch).is_none()
+                                            if catalog
+                                                .received_channel(&origin, &canon_ch)
+                                                .is_none()
                                             {
                                                 *live_unmapped
                                                     .entry((origin, canon_ch, transport))
@@ -1641,7 +1643,9 @@ fn measure_catalog_fidelity_on_fixtures_and_tapes() {
     let mut rec_by_ch: BTreeMap<(String, String), ChannelFidelity> = BTreeMap::new();
     let mut rec_pos = 1u64;
     if !segs.is_empty() {
-        eprintln!("\n=== PART C: /Users/owenwassmer/dev/semarb/data/records (multi-channel sample) ===");
+        eprintln!(
+            "\n=== PART C: /Users/owenwassmer/dev/semarb/data/records (multi-channel sample) ==="
+        );
         let mut seen_per_legacy_ch: BTreeMap<(String, String), u64> = BTreeMap::new();
         let cap_per_legacy = 3_000u64;
         let start = if segs.len() > 12 { segs.len() - 12 } else { 0 };
@@ -1688,13 +1692,8 @@ fn measure_catalog_fidelity_on_fixtures_and_tapes() {
                         match codec::project_channel_node(canon_ch, txt.as_bytes()) {
                             Ok(node) => {
                                 rec_pos += 1;
-                                let res = eval_received(
-                                    &catalog,
-                                    rec_pos,
-                                    &rec.origin,
-                                    canon_ch,
-                                    node,
-                                );
+                                let res =
+                                    eval_received(&catalog, rec_pos, &rec.origin, canon_ch, node);
                                 if matches!(res, Establishes::NotAsDescribed { .. }) {
                                     let n2 = codec::project_channel_node(canon_ch, txt.as_bytes())
                                         .expect("reproj");

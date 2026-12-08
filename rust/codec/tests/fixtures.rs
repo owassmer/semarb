@@ -143,12 +143,13 @@ fn nodes_equal(a: &Node, b: &Node) -> bool {
 }
 
 #[test]
-fn all_119_fixtures_project_cleanly_into_exact_tree() {
+fn every_fixture_projects_cleanly_into_exact_tree() {
     let root = fixtures_root();
     let mut files = Vec::new();
     collect_json_files(&root, &root, &mut files);
     files.sort();
-    assert_eq!(files.len(), 119, "expected all 119 archived fixtures");
+    // The count is of the tree as committed, so that a walk that finds fewer is seen.
+    assert_eq!(files.len(), 122, "expected all 122 archived fixtures");
 
     let mut binary_checked = 0usize;
     let mut json_checked = 0usize;
@@ -519,7 +520,7 @@ fn all_119_fixtures_project_cleanly_into_exact_tree() {
 }
 
 #[test]
-fn all_75_top_level_venue_fixtures_decode_typed_grammars() {
+fn every_top_level_venue_fixture_decodes_typed_grammars() {
     let root = fixtures_root();
     let mut files = Vec::new();
     for venue in ["coinbase", "ibkr", "kalshi", "polymarket-us"] {
@@ -538,8 +539,8 @@ fn all_75_top_level_venue_fixtures_decode_typed_grammars() {
     files.sort();
     assert_eq!(
         files.len(),
-        75,
-        "expected all 75 top-level captured fixtures"
+        77,
+        "expected all 77 top-level captured fixtures"
     );
 
     for rel in &files {
@@ -1662,7 +1663,8 @@ fn negative_controls_fail_for_their_stated_reasons() {
             name: Text::from_bytes(b"offsetMinutes")
         }])
         .is_none());
-    let off_dt = codec::tree::slice_rfc3339_node("2026-12-07T17:00:31-05:00").expect("valid offset");
+    let off_dt =
+        codec::tree::slice_rfc3339_node("2026-12-07T17:00:31-05:00").expect("valid offset");
     assert!(matches!(
         off_dt.follow(&[Segment::Key {
             name: Text::from_bytes(b"offsetHours")

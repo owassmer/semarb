@@ -813,30 +813,34 @@ pub fn slice_rfc3339_node(raw: &str) -> Result<Node, Refusal> {
 
     let rest = &b[11..];
     let (time_part, off_dir, off_hm) = if matches!(rest.last(), Some(b'Z' | b'z')) {
-            // `Z`/`z` writes universal time directly; omit offsetHours/offsetMinutes (zero
-            // synthesized `"00"` tokens; matches `exact::fit` `Direction::Universal`).
-            let dir = &rest[rest.len() - 1..];
-            (&rest[..rest.len() - 1], dir, None)
-        } else if rest.len() >= 6
-            && matches!(rest[rest.len() - 6], b'+' | b'-')
-            && rest[rest.len() - 3] == b':'
-        {
-            let dir_idx = rest.len() - 6;
-            let oh = &rest[dir_idx + 1..dir_idx + 3];
-            let om = &rest[dir_idx + 4..];
-            if !all_ascii_digits(oh) || !all_ascii_digits(om) {
-                return Err(Refusal::BadFraming {
-                    part: "rfc3339_syntax",
-                    detail: "offset_digits".to_owned(),
-                });
-            }
-            (&rest[..dir_idx], &rest[dir_idx..dir_idx + 1], Some((oh, om)))
-        } else {
+        // `Z`/`z` writes universal time directly; omit offsetHours/offsetMinutes (zero
+        // synthesized `"00"` tokens; matches `exact::fit` `Direction::Universal`).
+        let dir = &rest[rest.len() - 1..];
+        (&rest[..rest.len() - 1], dir, None)
+    } else if rest.len() >= 6
+        && matches!(rest[rest.len() - 6], b'+' | b'-')
+        && rest[rest.len() - 3] == b':'
+    {
+        let dir_idx = rest.len() - 6;
+        let oh = &rest[dir_idx + 1..dir_idx + 3];
+        let om = &rest[dir_idx + 4..];
+        if !all_ascii_digits(oh) || !all_ascii_digits(om) {
             return Err(Refusal::BadFraming {
                 part: "rfc3339_syntax",
-                detail: "missing_offset".to_owned(),
+                detail: "offset_digits".to_owned(),
             });
-        };
+        }
+        (
+            &rest[..dir_idx],
+            &rest[dir_idx..dir_idx + 1],
+            Some((oh, om)),
+        )
+    } else {
+        return Err(Refusal::BadFraming {
+            part: "rfc3339_syntax",
+            detail: "missing_offset".to_owned(),
+        });
+    };
 
     if time_part.len() < 8 || time_part[2] != b':' || time_part[5] != b':' {
         return Err(Refusal::BadFraming {

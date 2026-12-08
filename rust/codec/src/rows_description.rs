@@ -14,14 +14,13 @@ use std::fmt;
 use exact::amount::{Rounding, ScalarExpr};
 use exact::decimal::{read as read_decimal, Exponents};
 use exact::description::{
-    Additional, AssetFrom, BasisAt, BasisSlot, Binding, Choice, Citation, Code, CodeSlot,
-    Condition, CountAt, CountSlot, Description, DigestAt, Direction, DirectionAt, ExerciseTemplate,
-    FlagAt, FlagSlot, Form, Group, Instant, InstantAt, IssuerTemplate, KeeperTemplate, Key, KeyAt,
-    LegSlots, Legs, LevelSlots, Levels, Made, Measure, NameSlot, NamedSlot, NumberAt, NumberSlot,
-    OffsetFrom, Output, ParamSlot, Part, PartiesTemplate, Place, Presence, ProvisionSlot,
-    ReportTemplate, Shape, SideAt, SideSlot, StatedDimension, TargetSlot, Telling, Template,
-    TextAt, TextSlot, Token, Told, ToldByKey, UnitSlot, Unsaid, ValueSlot, VenueTemplate,
-    VersionSlot, Written,
+    Additional, BasisAt, BasisSlot, Binding, Choice, Citation, Code, CodeSlot, Condition, CountAt,
+    CountSlot, Description, DigestAt, Direction, DirectionAt, ExerciseTemplate, FlagAt, FlagSlot,
+    Form, Group, Instant, InstantAt, IssuerTemplate, KeeperTemplate, Key, KeyAt, LegSlots, Legs,
+    LevelSlots, Levels, Made, Measure, NameSlot, NamedSlot, NumberAt, NumberSlot, OffsetFrom,
+    Output, ParamSlot, Part, PartiesTemplate, Place, Presence, ProvisionSlot, ReportTemplate,
+    Shape, SideAt, SideSlot, StatedDimension, TargetSlot, Telling, Template, TextAt, TextSlot,
+    Token, Told, ToldByKey, UnitSlot, Unsaid, ValueSlot, VenueTemplate, VersionSlot, Written,
 };
 use exact::evidence::{establishes, in_force, Arrived, Channel, Descriptions, Establishes, Flow};
 use exact::history::{FixBasis, Side};
@@ -192,8 +191,7 @@ impl LoadedCatalog {
             let party_code = String::from_utf8_lossy(party.code.bytes()).into_owned();
             let http_exchange = req_bool(cm, "httpExchange", &cp)?;
             let telling_node = req_member(cm, "telling", &cp)?;
-            let telling =
-                parse_telling(telling_node, &row_index_by_id, &format!("{cp}.telling"))?;
+            let telling = parse_telling(telling_node, &row_index_by_id, &format!("{cp}.telling"))?;
             collect_telling_rows(&telling, &mut reachable_rows);
             exact_channels.push(Channel {
                 flow,
@@ -294,7 +292,10 @@ impl ScopeBuilder {
         path: &str,
     ) -> Result<(), DescriptionError> {
         if label.is_empty() {
-            return Err(DescriptionError::new(path, "binding label must be non-empty"));
+            return Err(DescriptionError::new(
+                path,
+                "binding label must be non-empty",
+            ));
         }
         let slot_counter = match kind {
             BindingType::Key => &mut self.keys,
@@ -323,7 +324,10 @@ impl ScopeBuilder {
     }
 }
 
-fn binding_node_type<'a>(node: &'a Node, path: &str) -> Result<(&'a str, BindingType), DescriptionError> {
+fn binding_node_type<'a>(
+    node: &'a Node,
+    path: &str,
+) -> Result<(&'a str, BindingType), DescriptionError> {
     let m = expect_object(node, path)?;
     let label = req_str(m, "label", path)?;
     let ty = match req_str(m, "kind", path)? {
@@ -898,7 +902,7 @@ fn parse_group(
     env.extend_from_slice(around);
     env.push(scope_builder.bindings.clone());
 
-    // Pass 2: parse shape (resolving any AssetFrom::Key labels) and nested groups.
+    // Pass 2: parse shape (resolving the key labels its measures name) and nested groups.
     let mut child_lists = Vec::new();
     let shape = parse_shape(shape_node, &env, &mut child_lists, &format!("{path}.shape"))?;
 
@@ -1167,26 +1171,30 @@ fn parse_exponents(node: &Node, path: &str) -> Result<Exponents, DescriptionErro
     }
 }
 
-fn parse_asset_from(
+/// The name a measure or a stated dimension gives an asset, an instrument or a quantity by: a
+/// code the row states, or a key of the binding's own group or of one around it. The JSON is
+/// a name slot's (`{"kind":"at","key":LABEL}` or `{"kind":"stated","code":{...}}`), since
+/// `exact::row::compile` holds a slot and a measure that name one thing to name it one way.
+fn parse_measure_name(
     node: &Node,
     env: &[BTreeMap<String, GroupBindingSlot>],
     path: &str,
-) -> Result<AssetFrom, DescriptionError> {
+) -> Result<NameSlot, DescriptionError> {
     let m = expect_object(node, path)?;
     match req_str(m, "kind", path)? {
-        "stated" => Ok(AssetFrom::Stated {
-            asset: parse_code(req_member(m, "asset", path)?, &format!("{path}.asset"))?,
+        "stated" => Ok(NameSlot::Stated {
+            code: parse_code(req_member(m, "code", path)?, &format!("{path}.code"))?,
         }),
-        "key" => {
+        "at" => {
             let label = req_str(m, "key", path)?;
             let (out, at) = resolve_label(env, label, BindingType::Key, &format!("{path}.key"))?;
-            Ok(AssetFrom::Key {
+            Ok(NameSlot::At {
                 key: KeyAt { out, at },
             })
         }
         other => Err(DescriptionError::new(
             format!("{path}.kind"),
-            format!("unknown AssetFrom kind {other:?}"),
+            format!("unknown name kind {other:?}"),
         )),
     }
 }
@@ -1199,7 +1207,7 @@ fn parse_stated_dimension(
     let m = expect_object(node, path)?;
     match req_str(m, "kind", path)? {
         "asset" => Ok(StatedDimension::Asset {
-            asset: parse_asset_from(
+            asset: parse_measure_name(
                 req_member(m, "asset", path)?,
                 env,
                 &format!("{path}.asset"),
@@ -1225,17 +1233,15 @@ fn parse_measure(
     match req_str(m, "kind", path)? {
         "subjectPrice" => Ok(Measure::SubjectPrice),
         "subjectQuantity" => Ok(Measure::SubjectQuantity),
-        "stepField" => Ok(Measure::StepField {
-            field: parse_code(req_member(m, "field", path)?, &format!("{path}.field"))?,
-        }),
-        "subjectParameter" => Ok(Measure::SubjectParameter {
-            parameter: parse_code(
-                req_member(m, "parameter", path)?,
-                &format!("{path}.parameter"),
+        "subjectNamed" => Ok(Measure::SubjectNamed {
+            quantity: parse_measure_name(
+                req_member(m, "quantity", path)?,
+                env,
+                &format!("{path}.quantity"),
             )?,
         }),
         "priceOf" => Ok(Measure::PriceOf {
-            instrument: parse_asset_from(
+            instrument: parse_measure_name(
                 req_member(m, "instrument", path)?,
                 env,
                 &format!("{path}.instrument"),
@@ -1288,8 +1294,11 @@ fn parse_binding(
                 &format!("{path}.exponents"),
             )?;
             let scale = parse_pos_q(req_member(m, "scale", path)?, &format!("{path}.scale"))?;
-            let measure =
-                parse_measure(req_member(m, "measure", path)?, env, &format!("{path}.measure"))?;
+            let measure = parse_measure(
+                req_member(m, "measure", path)?,
+                env,
+                &format!("{path}.measure"),
+            )?;
             Ok(Binding::Number {
                 written,
                 exponents,
@@ -1539,8 +1548,11 @@ fn parse_instant(
                 BindingType::Count,
                 &format!("{mp}.day"),
             )?;
-            let offset =
-                parse_offset_from(req_member(made_m, "offset", &mp)?, env, &format!("{mp}.offset"))?;
+            let offset = parse_offset_from(
+                req_member(made_m, "offset", &mp)?,
+                env,
+                &format!("{mp}.offset"),
+            )?;
             Made::Date {
                 year: CountAt { out: yo, at: ya },
                 month: CountAt { out: mo, at: ma },
@@ -1585,8 +1597,11 @@ fn parse_instant(
                 BindingType::Number,
                 &format!("{mp}.second"),
             )?;
-            let offset =
-                parse_offset_from(req_member(made_m, "offset", &mp)?, env, &format!("{mp}.offset"))?;
+            let offset = parse_offset_from(
+                req_member(made_m, "offset", &mp)?,
+                env,
+                &format!("{mp}.offset"),
+            )?;
             Made::DateTime {
                 year: CountAt { out: yo, at: ya },
                 month: CountAt { out: mo, at: ma },
@@ -1909,7 +1924,10 @@ fn parse_side_str(s: &str, path: &str) -> Result<Side, DescriptionError> {
     match s {
         "buy" => Ok(Side::Buy),
         "sell" => Ok(Side::Sell),
-        other => Err(DescriptionError::new(path, format!("unknown Side {other:?}"))),
+        other => Err(DescriptionError::new(
+            path,
+            format!("unknown Side {other:?}"),
+        )),
     }
 }
 
@@ -2630,224 +2648,213 @@ where
     }
 }
 
-macro_rules! parse_slot_field {
-    (name, $m:ident, $jkey:literal, $env:ident, $cur:ident, $path:ident) => {
-        parse_name_slot(
-            req_member($m, $jkey, $path)?,
+// The templates are read from `exact`'s own tables (`exact::venue_entries!` and the rest, in
+// `rust/exact/src/table.rs`). Each table hands its lines to the macro named, so this reader is
+// one more thing generated from them: a line added there is a variant read here, and a kind of
+// slot added there stops this file compiling at the arm it lacks. Nothing here lists an entry.
+//
+// The JSON names a variant by its name with a lower first letter (`BookSnapshot` is
+// `"bookSnapshot"`) and a slot by its name in camel case (`trade_id` is `"tradeId"`).
+
+/// A table's variant as the rows JSON names it.
+fn lower_first(name: &str) -> String {
+    let mut rest = name.chars();
+    match rest.next() {
+        Some(first) => first.to_lowercase().chain(rest).collect(),
+        None => String::new(),
+    }
+}
+
+/// A slot's name as the rows JSON keys it.
+fn camel(snake: &str) -> String {
+    let mut out = String::with_capacity(snake.len());
+    let mut raise = false;
+    for letter in snake.chars() {
+        if letter == '_' {
+            raise = true;
+        } else if raise {
+            out.extend(letter.to_uppercase());
+            raise = false;
+        } else {
+            out.push(letter);
+        }
+    }
+    out
+}
+
+/// An entry's template, read from the rows JSON.
+trait ReadTemplate: Sized {
+    fn read(
+        node: &Node,
+        env: &[&GroupLabels],
+        cur: &GroupLabels,
+        path: &str,
+    ) -> Result<Self, DescriptionError>;
+}
+
+/// What reads a slot of each kind the tables name. A number's kind says what its part of the
+/// entry takes, which `exact::row::compile` holds the row to; whatever the kind, what is
+/// written is a number slot.
+macro_rules! slot_read {
+    (@req $read:ident, $m:ident, $key:ident, $env:ident, $path:ident) => {
+        $read(
+            req_member($m, $key, $path)?,
             $env,
-            &format!("{}.{}", $path, $jkey),
+            &format!("{}.{}", $path, $key),
         )?
     };
-    (opt_name, $m:ident, $jkey:literal, $env:ident, $cur:ident, $path:ident) => {
-        parse_opt_slot($m, $jkey, $path, |n, p| parse_name_slot(n, $env, p))?
+    (@opt $read:ident, $m:ident, $key:ident, $env:ident, $path:ident) => {
+        parse_opt_slot($m, $key, $path, |n, p| $read(n, $env, p))?
     };
-    (code, $m:ident, $jkey:literal, $env:ident, $cur:ident, $path:ident) => {
-        parse_code_slot(
-            req_member($m, $jkey, $path)?,
-            $env,
-            &format!("{}.{}", $path, $jkey),
-        )?
+    (name ( $of:ident ), $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        slot_read!(@req parse_name_slot, $m, $key, $env, $path)
     };
-    (opt_code, $m:ident, $jkey:literal, $env:ident, $cur:ident, $path:ident) => {
-        parse_opt_slot($m, $jkey, $path, |n, p| parse_code_slot(n, $env, p))?
+    (opt_agreement, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        slot_read!(@opt parse_name_slot, $m, $key, $env, $path)
     };
-    (number, $m:ident, $jkey:literal, $env:ident, $cur:ident, $path:ident) => {
-        parse_number_slot(
-            req_member($m, $jkey, $path)?,
-            $env,
-            &format!("{}.{}", $path, $jkey),
-        )?
+    (opt_interest, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        slot_read!(@opt parse_name_slot, $m, $key, $env, $path)
     };
-    (opt_number, $m:ident, $jkey:literal, $env:ident, $cur:ident, $path:ident) => {
-        parse_opt_slot($m, $jkey, $path, |n, p| parse_number_slot(n, $env, p))?
+    (opt_role, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        slot_read!(@opt parse_name_slot, $m, $key, $env, $path)
     };
-    (side, $m:ident, $jkey:literal, $env:ident, $cur:ident, $path:ident) => {
-        parse_side_slot(
-            req_member($m, $jkey, $path)?,
-            $env,
-            &format!("{}.{}", $path, $jkey),
-        )?
+    (opt_state, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        slot_read!(@opt parse_name_slot, $m, $key, $env, $path)
     };
-    (flag, $m:ident, $jkey:literal, $env:ident, $cur:ident, $path:ident) => {
-        parse_flag_slot(
-            req_member($m, $jkey, $path)?,
-            $env,
-            &format!("{}.{}", $path, $jkey),
-        )?
+    (code, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        slot_read!(@req parse_code_slot, $m, $key, $env, $path)
     };
-    (opt_flag, $m:ident, $jkey:literal, $env:ident, $cur:ident, $path:ident) => {
-        parse_opt_slot($m, $jkey, $path, |n, p| parse_flag_slot(n, $env, p))?
+    (opt_code, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        slot_read!(@opt parse_code_slot, $m, $key, $env, $path)
     };
-    (basis, $m:ident, $jkey:literal, $env:ident, $cur:ident, $path:ident) => {
-        parse_basis_slot(
-            req_member($m, $jkey, $path)?,
-            $env,
-            &format!("{}.{}", $path, $jkey),
-        )?
+    (price, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        slot_read!(@req parse_number_slot, $m, $key, $env, $path)
     };
-    (count, $m:ident, $jkey:literal, $env:ident, $cur:ident, $path:ident) => {
-        parse_count_slot(
-            req_member($m, $jkey, $path)?,
-            $env,
-            &format!("{}.{}", $path, $jkey),
-        )?
+    (qty, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        slot_read!(@req parse_number_slot, $m, $key, $env, $path)
     };
-    (text, $m:ident, $jkey:literal, $env:ident, $cur:ident, $path:ident) => {
-        parse_text_slot(
-            req_member($m, $jkey, $path)?,
-            $env,
-            &format!("{}.{}", $path, $jkey),
-        )?
+    (amount ( $of:ident ), $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        slot_read!(@req parse_number_slot, $m, $key, $env, $path)
     };
-    (opt_text, $m:ident, $jkey:literal, $env:ident, $cur:ident, $path:ident) => {
-        parse_opt_slot($m, $jkey, $path, |n, p| parse_text_slot(n, $env, p))?
+    (opt_amount ( $of:ident ), $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        slot_read!(@opt parse_number_slot, $m, $key, $env, $path)
     };
-    (instant, $m:ident, $jkey:literal, $env:ident, $cur:ident, $path:ident) => {
+    (valued ( $of:ident ), $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        slot_read!(@req parse_number_slot, $m, $key, $env, $path)
+    };
+    (quantified ( $of:ident ), $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        slot_read!(@req parse_number_slot, $m, $key, $env, $path)
+    };
+    (side, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        slot_read!(@req parse_side_slot, $m, $key, $env, $path)
+    };
+    (flag, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        slot_read!(@req parse_flag_slot, $m, $key, $env, $path)
+    };
+    (opt_flag, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        slot_read!(@opt parse_flag_slot, $m, $key, $env, $path)
+    };
+    (basis, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        slot_read!(@req parse_basis_slot, $m, $key, $env, $path)
+    };
+    (count, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        slot_read!(@req parse_count_slot, $m, $key, $env, $path)
+    };
+    (text, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        slot_read!(@req parse_text_slot, $m, $key, $env, $path)
+    };
+    (opt_text, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        slot_read!(@opt parse_text_slot, $m, $key, $env, $path)
+    };
+    (instant, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
         resolve_instant_label(
             $env,
-            req_str($m, $jkey, $path)?,
-            &format!("{}.{}", $path, $jkey),
+            req_str($m, $key, $path)?,
+            &format!("{}.{}", $path, $key),
         )?
     };
-    (opt_instant, $m:ident, $jkey:literal, $env:ident, $cur:ident, $path:ident) => {
-        parse_opt_slot($m, $jkey, $path, |n, p| {
+    (opt_instant, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        parse_opt_slot($m, $key, $path, |n, p| {
             resolve_instant_label($env, expect_str(n, p)?, p)
         })?
     };
-    (unit, $m:ident, $jkey:literal, $env:ident, $cur:ident, $path:ident) => {
-        parse_unit_slot(
-            req_member($m, $jkey, $path)?,
-            $env,
-            &format!("{}.{}", $path, $jkey),
-        )?
+    (unit, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        slot_read!(@req parse_unit_slot, $m, $key, $env, $path)
     };
-    (provision, $m:ident, $jkey:literal, $env:ident, $cur:ident, $path:ident) => {
-        parse_provision_slot(
-            req_member($m, $jkey, $path)?,
-            $env,
-            &format!("{}.{}", $path, $jkey),
-        )?
+    (provision, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        slot_read!(@req parse_provision_slot, $m, $key, $env, $path)
     };
-    (target, $m:ident, $jkey:literal, $env:ident, $cur:ident, $path:ident) => {
-        parse_target_slot(
-            req_member($m, $jkey, $path)?,
-            $env,
-            &format!("{}.{}", $path, $jkey),
-        )?
+    (target, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        slot_read!(@req parse_target_slot, $m, $key, $env, $path)
     };
-    (version, $m:ident, $jkey:literal, $env:ident, $cur:ident, $path:ident) => {
-        parse_version_slot(
-            req_member($m, $jkey, $path)?,
-            $env,
-            &format!("{}.{}", $path, $jkey),
-        )?
+    (version, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        slot_read!(@req parse_version_slot, $m, $key, $env, $path)
     };
-    (levels, $m:ident, $jkey:literal, $env:ident, $cur:ident, $path:ident) => {
+    (levels, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
         parse_levels(
-            req_member($m, $jkey, $path)?,
+            req_member($m, $key, $path)?,
             $env,
             $cur,
-            &format!("{}.{}", $path, $jkey),
+            &format!("{}.{}", $path, $key),
         )?
     };
-    (opt_legs, $m:ident, $jkey:literal, $env:ident, $cur:ident, $path:ident) => {
-        parse_opt_slot($m, $jkey, $path, |n, p| parse_legs(n, $env, $cur, p))?
+    (opt_legs, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        parse_opt_slot($m, $key, $path, |n, p| parse_legs(n, $env, $cur, p))?
     };
-    (named, $m:ident, $jkey:literal, $env:ident, $cur:ident, $path:ident) => {
-        parse_named_slots(
-            req_member($m, $jkey, $path)?,
-            $env,
-            &format!("{}.{}", $path, $jkey),
-        )?
+    (named, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        slot_read!(@req parse_named_slots, $m, $key, $env, $path)
     };
-    (params, $m:ident, $jkey:literal, $env:ident, $cur:ident, $path:ident) => {
-        parse_param_slots(
-            req_member($m, $jkey, $path)?,
-            $env,
-            &format!("{}.{}", $path, $jkey),
-        )?
+    (params, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        slot_read!(@req parse_param_slots, $m, $key, $env, $path)
     };
 }
 
-macro_rules! parse_table {
+/// A table's reader: the variant the JSON names, each of its slots read by its kind. The
+/// entry a line builds is `exact`'s to build and is not read here.
+macro_rules! reader_of {
     (
-        $fn_name:ident => $enum_ty:ident;
-        $(
-            $jkind:literal => $variant:ident { $( $jkey:literal => $field:ident : $skind:ident ),* $(,)? }
-        );* $(;)?
+        $template:ident => $entry:ident, $placed:ident, $built:ident, $measured:ident;
+        $( $variant:ident { $( $field:ident : $kind:ident $( ( $arg:ident ) )? ),* }
+            => $done:expr ; )*
     ) => {
-        #[allow(unused_variables)]
-        fn $fn_name(
-            node: &Node,
-            env: &[&GroupLabels],
-            cur: &GroupLabels,
-            path: &str,
-        ) -> Result<$enum_ty, DescriptionError> {
-            let m = expect_object(node, path)?;
-            match req_str(m, "kind", path)? {
+        impl ReadTemplate for $template {
+            // One signature for every table: a table none of whose slots is a list does not
+            // read the labels of the output's own group.
+            #[allow(unused_variables)]
+            fn read(
+                node: &Node,
+                env: &[&GroupLabels],
+                cur: &GroupLabels,
+                path: &str,
+            ) -> Result<Self, DescriptionError> {
+                let m = expect_object(node, path)?;
+                let kind = req_str(m, "kind", path)?;
                 $(
-                    $jkind => Ok($enum_ty::$variant {
-                        $( $field: parse_slot_field!($skind, m, $jkey, env, cur, path) ),*
-                    }),
+                    if kind == lower_first(stringify!($variant)) {
+                        return Ok($template::$variant {
+                            $( $field: {
+                                let key = camel(stringify!($field));
+                                let key = key.as_str();
+                                slot_read!($kind $( ( $arg ) )?, m, key, env, cur, path)
+                            } ),*
+                        });
+                    }
                 )*
-                other => Err(DescriptionError::new(
+                Err(DescriptionError::new(
                     format!("{path}.kind"),
-                    format!("unknown {} kind {other:?}", stringify!($enum_ty)),
-                )),
+                    format!("unknown {} kind {kind:?}", stringify!($template)),
+                ))
             }
         }
     };
 }
 
-parse_table! {
-    parse_venue_template => VenueTemplate;
-    "bookSnapshot" => BookSnapshot { "protocol" => protocol: name, "bids" => bids: levels, "asks" => asks: levels };
-    "levelNow" => LevelNow { "protocol" => protocol: name, "side" => side: side, "price" => price: number, "qty" => qty: number };
-    "levelChange" => LevelChange { "protocol" => protocol: name, "side" => side: side, "price" => price: number, "by" => by: number };
-    "rowInserted" => RowInserted { "protocol" => protocol: name, "side" => side: side, "position" => position: count, "price" => price: number, "qty" => qty: number };
-    "rowUpdated" => RowUpdated { "protocol" => protocol: name, "side" => side: side, "position" => position: count, "price" => price: number, "qty" => qty: number };
-    "rowDeleted" => RowDeleted { "protocol" => protocol: name, "side" => side: side, "position" => position: count };
-    "trade" => Trade { "protocol" => protocol: name, "tradeId" => trade_id: code, "aggressorSide" => aggressor_side: side, "price" => price: number, "qty" => qty: number, "legs" => legs: opt_legs };
-    "fill" => Fill { "interest" => interest: name, "account" => account: name, "liquidityRole" => liquidity_role: opt_name, "tradeId" => trade_id: code, "price" => price: number, "qty" => qty: number, "deliveredLegs" => delivered_legs: opt_legs, "spawnedInterest" => spawned_interest: opt_name };
-    "interestStep" => InterestStep { "interest" => interest: name, "protocol" => protocol: name, "step" => step: name, "account" => account: opt_name, "fields" => fields: named, "deadline" => deadline: opt_instant, "causingAct" => causing_act: opt_code, "spawnedInterest" => spawned_interest: opt_name };
-    "refusal" => Refusal { "causingAct" => causing_act: code, "code" => code: text, "reason" => reason: text };
-    "listingTerms" => ListingTerms { "params" => params: params, "tradingState" => trading_state: opt_name };
-    "attestation" => Attestation { "projection" => projection: name, "value" => value: number };
-}
-
-parse_table! {
-    parse_report_template => ReportTemplate;
-    "number" => Number { "value" => value: number, "inUnit" => in_unit: unit, "revises" => revises: opt_code };
-    "code" => Code { "code" => code: code, "revises" => revises: opt_code };
-    "instant" => Instant { "at" => at: instant, "revises" => revises: opt_code };
-}
-
-parse_table! {
-    parse_exercise_template => ExerciseTemplate;
-    "fix" => Fix { "value" => value: number, "inUnit" => in_unit: unit, "basis" => basis: basis, "preliminary" => preliminary: opt_flag, "revises" => revises: opt_code, "resultLabel" => result_label: opt_text };
-    "halt" => Halt { "halted" => halted: flag };
-    "bust" => Bust { "tradeId" => trade_id: code, "reason" => reason: text };
-    "amend" => Amend { "updatedParams" => updated_params: params };
-    "terminate" => Terminate { "effectiveAt" => effective_at: instant };
-}
-
-parse_table! {
-    parse_keeper_template => KeeperTemplate;
-    "posting" => Posting { "term" => term: provision, "cause" => cause: code, "asset" => asset: name, "target" => target: target, "posted" => posted: number, "resultingBalance" => resulting_balance: opt_number };
-    "attestation" => Attestation { "projection" => projection: name, "asset" => asset: name, "valuationBasis" => valuation_basis: name, "value" => value: number, "inUnit" => in_unit: unit, "prospectiveAct" => prospective_act: opt_code };
-}
-
-parse_table! {
-    parse_issuer_template => IssuerTemplate;
-    "versionIssued" => VersionIssued { "version" => version: version, "effectiveAt" => effective_at: instant };
-    "withdrawn" => Withdrawn { "version" => version: version, "effectiveAt" => effective_at: instant };
-}
-
-parse_table! {
-    parse_parties_template => PartiesTemplate;
-    "roleAssigned" => RoleAssigned { "role" => role: name, "party" => party: name, "effectiveAt" => effective_at: instant };
-    "ended" => Ended { "effectiveAt" => effective_at: instant };
-}
+exact::venue_entries!(reader_of);
+exact::report_entries!(reader_of);
+exact::exercise_entries!(reader_of);
+exact::keeper_entries!(reader_of);
+exact::issuer_entries!(reader_of);
+exact::parties_entries!(reader_of);
 
 fn parse_template(
     node: &Node,
@@ -2864,7 +2871,7 @@ fn parse_template(
                 env,
                 &format!("{path}.quantity"),
             )?,
-            entry: parse_report_template(
+            entry: ReportTemplate::read(
                 req_member(m, "entry", path)?,
                 env,
                 cur,
@@ -2882,7 +2889,7 @@ fn parse_template(
                 env,
                 &format!("{path}.provision"),
             )?,
-            entry: parse_exercise_template(
+            entry: ExerciseTemplate::read(
                 req_member(m, "entry", path)?,
                 env,
                 cur,
@@ -2895,7 +2902,7 @@ fn parse_template(
                 env,
                 &format!("{path}.listing"),
             )?,
-            entry: parse_venue_template(
+            entry: VenueTemplate::read(
                 req_member(m, "entry", path)?,
                 env,
                 cur,
@@ -2908,7 +2915,7 @@ fn parse_template(
                 env,
                 &format!("{path}.account"),
             )?,
-            entry: parse_keeper_template(
+            entry: KeeperTemplate::read(
                 req_member(m, "entry", path)?,
                 env,
                 cur,
@@ -2921,7 +2928,7 @@ fn parse_template(
                 env,
                 &format!("{path}.source"),
             )?,
-            entry: parse_issuer_template(
+            entry: IssuerTemplate::read(
                 req_member(m, "entry", path)?,
                 env,
                 cur,
@@ -2934,7 +2941,7 @@ fn parse_template(
                 env,
                 &format!("{path}.agreement"),
             )?,
-            entry: parse_parties_template(
+            entry: PartiesTemplate::read(
                 req_member(m, "entry", path)?,
                 env,
                 cur,

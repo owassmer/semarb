@@ -27,7 +27,6 @@ from __future__ import annotations
 import argparse
 import copy
 import csv
-import datetime
 import io
 import json
 import pathlib
@@ -1335,7 +1334,6 @@ def compile_catalog(
             "Exact.Establish",
             "Exact.Evidence",
         ],
-        "generatedUtc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "channels": channels_out,
         "rows": rows_out,
     }
